@@ -500,6 +500,46 @@
 .desktopTitle { display: none; }
 .nativeWorkspace, .nativeColumns, .nativeControls, .nativeActivity, .nativeFieldPair { display: grid; gap: 12px; min-width: 0; align-content: start; }
 .nativeControls > button { justify-self: start; }
+.nativeMemoryCard {
+  display: grid;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  background: var(--bg);
+  min-width: 0;
+}
+.nativeMemoryHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.nativeMemoryTitle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.8rem;
+  font-weight: 600;
+  color: var(--text-2);
+}
+.nativeMemoryGrid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+.nativeMemoryItem {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+}
+.nativeMemoryValue {
+  font-size: 0.88rem;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
 .activityStatusRow { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
 .activityStatusText { display: inline-flex; align-items: center; gap: 6px; font-weight: 500; }
 .activityGpuTag {

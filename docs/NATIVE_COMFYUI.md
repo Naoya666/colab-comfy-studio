@@ -138,6 +138,9 @@ AI-Studio/<owner>/
 - 专用 Key 可用 `GET /_studio/api/status` 检查网关及会话就绪状态，也可获取 `/system_stats`、`/object_info` 和模型列表。生成顺序为 `POST /prompt`、`GET /history/{prompt_id}`，再按历史返回的 `filename`、`subfolder`、`type` 请求 `GET /view`。状态和取图权限归属提交 Key 及原生会话。该模式的共享队列、取消、Manager 和 WebSocket 操作需要管理员原生会话。
 - 「限定已批准的工作流」要求节点图和固定输入与保存的模板一致。只在管理员已确认可变的输入位置放完整占位符。支持 `%prompt%`、`%negative_prompt%`、`%nl%`、`%seed%`、`%width%`、`%height%`。管理员应审核模板节点及固定输入，文本占位符适用于提示词输入。自管客户端可使用「信任客户端提交的工作流」权限。每把专用 Key 最多提交 20 次/分钟，最多同时有 4 个未完成任务。
 - 自动启动默认为关闭。开启后，获准开机的 Key 发送有效 `POST /prompt` 可按保存的账号、GPU 和回收参数启动。连接探测与轮询不会开机。启动请求共用现有调度和预算，已有实例沿用自己的配置。网关最多等待启动 25 秒。若返回 `503 NATIVE_STARTING`，说明工作流尚未提交，后台仍在启动。调用方可等待就绪后重发。未修改的柏宝绘需手动重试。初次配置柏宝绘时可先在原生页启动实例，再测试连接和加载模型。
+- **显存与节点缓存管理**：
+  - 在 Studio「原生 ComfyUI」页面就绪后，实时显示当前显存（VRAM）与系统内存（RAM）占用及队列状态，并提供「释放显存与节点缓存」按钮（调用 `POST /api/gpu/native/free-memory` → 内部转发 ComfyUI `POST /free` `{"unload_models": true, "free_memory": true}`），不重启进程、不删除磁盘或 Drive 中的模型文件。
+  - 在「原生 ComfyUI → API 设置」提供可选开关 `auto_free_on_workflow_switch`（**API 切换工作流或模型前自动释放显存与节点缓存**，默认关闭）。开启后，网关记录同一租约最近提交的工作流结构与模型依赖指纹；当外部 API 提交的新工作流/模型与上次不同且当前队列空闲时，自动先执行一次 `/free` 卸载驻留模型与节点缓存，再提交新任务；同工作流连续生图不受影响。
 
 ## 自动测试与真实验收
 

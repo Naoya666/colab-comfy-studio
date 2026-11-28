@@ -819,6 +819,26 @@ export interface NativeTelemetryResponse {
 export const getNativeTelemetry = (refresh = false, signal?: AbortSignal) =>
   apiFetch<NativeTelemetryResponse>(`/api/gpu/native/telemetry${refresh ? '?refresh=true' : ''}`, { cache: 'no-store', signal });
 
+export interface NativeFreeMemoryResponse {
+  ok: boolean;
+  unload_models: boolean;
+  free_memory: boolean;
+  deferred_by_queue: boolean;
+  before: NativeTelemetry | null;
+  after: NativeTelemetry | null;
+  vram_freed_bytes: number | null;
+  ram_freed_bytes: number | null;
+}
+
+export const freeNativeMemory = (options?: { unload_models?: boolean; free_memory?: boolean }) =>
+  apiFetch<NativeFreeMemoryResponse>('/api/gpu/native/free-memory', {
+    method: 'POST',
+    body: JSON.stringify({
+      unload_models: options?.unload_models ?? true,
+      free_memory: options?.free_memory ?? true,
+    }),
+  }, 30_000);
+
 export interface NativeOutputAsset {
   id: string;
   filename: string;

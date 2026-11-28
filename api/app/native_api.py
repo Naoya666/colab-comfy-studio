@@ -12,7 +12,7 @@ from urllib.parse import parse_qsl
 from .api_access import AUTH_MODES, normalize_origins, validate_listen_port
 from .common import APIError
 from .db import utc_isoformat, utcnow
-from .gpu import native
+from .gpu import model_dependencies, native
 from .gpu.manifest import digest
 from .gpu.specs import spec_key
 
@@ -46,6 +46,7 @@ def policy(store, owner):
         "weak_workflow_mode": "trusted",
         "weak_workflow": None,
         "allowed_origins": [],
+        "auto_free_on_workflow_switch": False,
         **native.timeout_options()["defaults"],
         **native.model_storage_defaults(),
         **saved,
@@ -59,6 +60,8 @@ def validate_policy(repo, owner, body):
     merged = {**previous, **body}
     if type(merged.get("auto_start")) is not bool:
         raise APIError("NATIVE_API_INPUT", "API 启动设置无效")
+    if type(merged.get("auto_free_on_workflow_switch")) is not bool:
+        raise APIError("NATIVE_API_INPUT", "切换工作流自动清理开关必须为布尔值")
     if merged.get("auth_mode") not in AUTH_MODES:
         raise APIError("NATIVE_API_INPUT", "鉴权模式无效")
     if type(merged.get("allow_lan")) is not bool:
@@ -121,6 +124,7 @@ def validate_policy(repo, owner, body):
         "weak_workflow_mode": weak_mode,
         "weak_workflow": weak_graph,
         "allowed_origins": allowed_origins,
+        "auto_free_on_workflow_switch": merged["auto_free_on_workflow_switch"],
         **timeouts,
         **native.model_storage(merged, validate=True),
     }
@@ -220,6 +224,43 @@ def is_graph(graph):
         isinstance(node, dict) and isinstance(node.get("class_type"), str)
         and isinstance(node.get("inputs"), dict) for node in graph.values()
     )
+
+
+def workflow_switch_fingerprint(body) -> str | None:
+    """Compute a stable fingerprint of workflow topology and active model references.
+
+    Dynamic generation inputs (prompt text, seed, steps, dimensions, input image name)
+    are intentionally excluded so repeated runs of the same workflow keep the same
+    fingerprint while switching workflows or swapping checkpoints/LoRAs/VAEs/CLIPs
+    produces a distinct fingerprint.
+    """
+    graph = body.get("prompt") if isinstance(body, dict) and "prompt" in body else body
+    if not is_graph(graph):
+        return None
+    structure = []
+    for node_id, node in sorted(graph.items(), key=lambda item: str(item[0])):
+        inputs = node.get("inputs") or {}
+        links = sorted(
+            [str(field), str(val[0]), int(val[1])]
+            for field, val in inputs.items()
+            if isinstance(val, list)
+            and len(val) == 2
+            and isinstance(val[0], (str, int))
+            and not isinstance(val[0], bool)
+            and type(val[1]) is int
+        )
+        structure.append([str(node_id), str(node.get("class_type") or ""), links])
+    models: set[tuple[str, str]] = set()
+    try:
+        for dep in model_dependencies.scan({"api_graph": graph}, include_hints=True):
+            if dep.get("required") is False:
+                continue
+            ref = dep.get("reference")
+            if isinstance(ref, str) and ref.strip():
+                models.add((str(dep.get("model_type") or ""), ref.strip()))
+    except Exception:
+        pass
+    return digest({"structure": structure, "models": sorted(models)})
 
 
 def _matches(template, value, *, allow_markers=False):

@@ -1,12 +1,15 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ArrowLeftRight, ArrowUpRight, FolderKanban, Loader2 } from 'lucide-react';
+import { Activity, ArrowLeftRight, ArrowUpRight, FolderKanban, Loader2, MemoryStick, RefreshCw, Trash2 } from 'lucide-react';
 import {
   apiFetch,
   apiMessage,
   cancelGpuJob,
   cancelRecoveryPlan,
+  freeNativeMemory,
+  getNativeTelemetry,
   type AllocationRetryState,
   type GpuUsage,
+  type NativeTelemetry,
   type RecoveryPlan,
 } from '../lib/gpu-api';
 import {
@@ -95,6 +98,17 @@ function formatEventClock(value?: string): string {
   const date = new Date(value);
   if (Number.isNaN(date.getTime())) return '';
   return date.toLocaleTimeString('zh-CN', { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' });
+}
+
+function formatGiB(bytes?: number | null, digits = 1): string {
+  if (bytes == null || !Number.isFinite(bytes)) return '—';
+  return `${(bytes / 1024 ** 3).toFixed(digits)} GiB`;
+}
+
+function memoryTone(pct: number): 'normal' | 'warn' | 'danger' {
+  if (pct >= 95) return 'danger';
+  if (pct >= 85) return 'warn';
+  return 'normal';
 }
 
 type RestartPhase = 'checking' | 'syncing' | 'rebooting' | 'recovering' | 'succeeded' | 'failed';
@@ -285,6 +299,10 @@ export function NativeComfyPage({ usage, accounts, accountsLoaded, instances, de
   const [stopConfirm, setStopConfirm] = useState(false);
   const [submittingRestart, setSubmittingRestart] = useState(false);
   const [pendingRestart, setPendingRestart] = useState<{ id: string; previous?: string }>();
+  const [telemetry, setTelemetry] = useState<NativeTelemetry | null>(null);
+  const [refreshingTelemetry, setRefreshingTelemetry] = useState(false);
+  const [freeingMemory, setFreeingMemory] = useState(false);
+  const [freeNotice, setFreeNotice] = useState('');
   const [cancellingRecovery, setCancellingRecovery] = useState(false);
   const [cancellingRetry, setCancellingRetry] = useState(false);
   const [recoveryClockSec, setRecoveryClockSec] = useState(() => Math.floor(Date.now() / 1000));
@@ -473,6 +491,89 @@ export function NativeComfyPage({ usage, accounts, accountsLoaded, instances, de
     const controller = new AbortController();
     void pollStatus(controller.signal);
   }, [pollStatus]);
+
+  const shouldPollMemory = Boolean(status?.ready && !restartInProgress);
+  const pollMemory = useCallback(async (signal?: AbortSignal, force = false) => {
+    try {
+      const res = await getNativeTelemetry(force, signal);
+      if (!signal?.aborted) {
+        setTelemetry(res.ready ? res.telemetry : null);
+      }
+    } catch {
+      // Keep last sampled memory snapshot on transient network error.
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!shouldPollMemory) {
+      setTelemetry(null);
+      setFreeNotice('');
+    }
+  }, [shouldPollMemory]);
+
+  useSmartPoll(
+    useCallback((signal) => pollMemory(signal, false), [pollMemory]),
+    {
+      enabled: shouldPollMemory,
+      active: shouldPollMemory,
+      activeMs: 5000,
+      idleMs: 15000,
+    },
+  );
+
+  async function refreshMemoryNow() {
+    if (refreshingTelemetry || !shouldPollMemory) return;
+    setRefreshingTelemetry(true);
+    try {
+      await pollMemory(undefined, true);
+    } finally {
+      setRefreshingTelemetry(false);
+    }
+  }
+
+  async function handleFreeMemory() {
+    if (freeingMemory || !status?.ready || restartInProgress) return;
+    setFreeingMemory(true);
+    setError('');
+    setFreeNotice('');
+    try {
+      const result = await freeNativeMemory({ unload_models: true, free_memory: true });
+      if (result.after) setTelemetry(result.after);
+      if (result.deferred_by_queue) {
+        setFreeNotice('已发送清理指令；当前有任务执行中，将在当前任务完成后自动释放显存与节点缓存。');
+      } else {
+        const parts: string[] = [];
+        if (result.vram_freed_bytes != null && result.vram_freed_bytes >= 32 * 1024 * 1024) {
+          parts.push(`显存释放 ${formatGiB(result.vram_freed_bytes, 2)}`);
+        }
+        if (result.ram_freed_bytes != null && result.ram_freed_bytes >= 32 * 1024 * 1024) {
+          parts.push(`内存释放 ${formatGiB(result.ram_freed_bytes, 2)}`);
+        }
+        if (parts.length > 0) {
+          setFreeNotice(`已释放显存与节点缓存（${parts.join('，')}；不删除磁盘模型文件）。`);
+        } else if (result.after) {
+          setFreeNotice(
+            `已执行显存与节点缓存清理（当前显存 ${formatGiB(result.after.vram_used_bytes)}，内存 ${formatGiB(result.after.ram_used_bytes)}；不删除磁盘模型文件）。`,
+          );
+        } else {
+          setFreeNotice('已发送显存与节点缓存清理指令（不删除磁盘模型文件）。');
+        }
+      }
+    } catch (cause) {
+      setError(apiMessage(cause));
+    } finally {
+      setFreeingMemory(false);
+    }
+  }
+
+  const vramPct = telemetry?.vram_total_bytes && telemetry.vram_used_bytes != null
+    ? Math.max(0, Math.min(100, (telemetry.vram_used_bytes / telemetry.vram_total_bytes) * 100))
+    : null;
+  const ramPct = telemetry?.ram_total_bytes && telemetry.ram_used_bytes != null
+    ? Math.max(0, Math.min(100, (telemetry.ram_used_bytes / telemetry.ram_total_bytes) * 100))
+    : null;
+  const queueRunning = telemetry?.queue_running ?? 0;
+  const queuePending = telemetry?.queue_pending ?? 0;
 
   async function handleCancelRecovery() {
     if (!recoveryPlan?.plan_id || cancellingRecovery) return;
@@ -763,6 +864,69 @@ export function NativeComfyPage({ usage, accounts, accountsLoaded, instances, de
           {status?.disk?.disk_free_bytes !== undefined && <p>本地磁盘剩余 {(status.disk.disk_free_bytes / 1024 ** 3).toFixed(2)} GiB</p>}
           <p className="muted small">修改模型存储模式和缓存参数需停止当前实例后重新启动。</p>
         </div>}
+        {status?.ready && !restartInProgress && (
+          <div className={styles.nativeMemoryCard} aria-label="显存与系统内存实时占用">
+            <div className={styles.nativeMemoryHead}>
+              <span className={styles.nativeMemoryTitle}>
+                <span className={styles.liveDot} data-busy={Boolean(telemetry?.busy)} aria-hidden />
+                显存 / 内存占用
+              </span>
+              <div className={styles.telemetryMeta}>
+                <span className="pill" data-busy={queueRunning > 0 || queuePending > 0}>
+                  {queueRunning > 0 || queuePending > 0 ? `运行 ${queueRunning} · 排队 ${queuePending}` : '队列空闲'}
+                </span>
+                <button
+                  type="button"
+                  className={styles.iconGhost}
+                  aria-label="刷新显存与内存状态"
+                  title="刷新显存与内存状态"
+                  disabled={refreshingTelemetry}
+                  onClick={() => void refreshMemoryNow()}
+                >
+                  <RefreshCw size={13} className={refreshingTelemetry ? styles.spin : undefined} aria-hidden />
+                </button>
+              </div>
+            </div>
+            <div className={styles.nativeMemoryGrid}>
+              <div className={styles.nativeMemoryItem}>
+                <div className={styles.telemetryTileHead}>
+                  <span className={styles.telemetryLabel}><Activity size={13} strokeWidth={1.7} aria-hidden />显存 VRAM</span>
+                  {vramPct !== null && (
+                    <span className={styles.telemetryPct} data-tone={memoryTone(vramPct)}>{Math.round(vramPct)}%</span>
+                  )}
+                </div>
+                <strong className={styles.nativeMemoryValue}>
+                  {telemetry?.vram_used_bytes != null && telemetry?.vram_total_bytes != null
+                    ? `${formatGiB(telemetry.vram_used_bytes)} / ${formatGiB(telemetry.vram_total_bytes)}`
+                    : '读取中…'}
+                </strong>
+                {vramPct !== null && (
+                  <div className={styles.meterTrack} aria-hidden="true">
+                    <span className={styles.meterFill} data-tone={memoryTone(vramPct)} style={{ width: `${vramPct}%` }} />
+                  </div>
+                )}
+              </div>
+              <div className={styles.nativeMemoryItem}>
+                <div className={styles.telemetryTileHead}>
+                  <span className={styles.telemetryLabel}><MemoryStick size={13} strokeWidth={1.7} aria-hidden />系统内存 RAM</span>
+                  {ramPct !== null && (
+                    <span className={styles.telemetryPct} data-tone={memoryTone(ramPct)}>{Math.round(ramPct)}%</span>
+                  )}
+                </div>
+                <strong className={styles.nativeMemoryValue}>
+                  {telemetry?.ram_used_bytes != null && telemetry?.ram_total_bytes != null
+                    ? `${formatGiB(telemetry.ram_used_bytes)} / ${formatGiB(telemetry.ram_total_bytes)}`
+                    : '读取中…'}
+                </strong>
+                {ramPct !== null && (
+                  <div className={styles.meterTrack} aria-hidden="true">
+                    <span className={styles.meterFill} data-tone={memoryTone(ramPct)} style={{ width: `${ramPct}%` }} />
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
         {status?.ready && effective?.model_storage_mode === 'local' && <NativeModelPreparation />}
         {(status?.ready || restartInProgress || (status?.instance_id && restart)) ? <>
           <div className="actions">
@@ -776,9 +940,20 @@ export function NativeComfyPage({ usage, accounts, accountsLoaded, instances, de
                 补充网页域名以打开官方 UI
               </button>
             )}
+            <button
+              type="button"
+              className="button secondary"
+              disabled={!status?.ready || restartInProgress || freeingMemory}
+              title="卸载 ComfyUI 显存/内存中驻留的模型和节点缓存（不删除磁盘或 Drive 中的模型文件）"
+              onClick={() => void handleFreeMemory()}
+            >
+              {freeingMemory ? <Loader2 size={15} className={styles.spin} aria-hidden /> : <Trash2 size={15} aria-hidden />}
+              {freeingMemory ? '正在释放缓存…' : '释放显存与节点缓存'}
+            </button>
             <button className="button secondary" disabled={!status?.can_restart || restartInProgress}
               onClick={() => restartDialog.current?.showModal()}>{restartInProgress ? '正在重启…' : '重启原生 ComfyUI'}</button>
           </div>
+          {freeNotice && <p className="status" role="status">{freeNotice}</p>}
           {recoveryPlan && recoveryRestoringModels && recoveryPlan.model_restore && (
             <div className={styles.recoveryRestoreBar} role="status" aria-label="后台恢复本地模型进度">
               <div className={styles.recoveryRestoreHead}>

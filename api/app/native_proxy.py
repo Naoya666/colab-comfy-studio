@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import http.cookiejar
 import json
+import logging
 import posixpath
 import secrets
 import time
@@ -50,6 +51,8 @@ _GATEWAY_OWNED_RESPONSE_HEADERS = {
     "access-control-max-age",
 }
 _LOOPBACK_STUDIO_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+_AUTO_FREE_SETTLE_SECONDS = 0.35
+_log = logging.getLogger("studio.native.proxy")
 
 
 class _NoStoreCookieJar(http.cookiejar.CookieJar):
@@ -181,6 +184,75 @@ class NativeGateway:
         self._http_client = None
         self._upstream_failures: dict[str, list[float]] = {}
         self._used_handoff_jtis: dict[str, float] = {}
+        self._last_prompt_fingerprints: dict[str, str] = {}
+        self._workflow_switch_locks: dict[str, asyncio.Lock] = {}
+
+    def reset_workflow_fingerprint(self, lease_id: str | None) -> None:
+        if lease_id:
+            self._last_prompt_fingerprints.pop(str(lease_id), None)
+
+    def record_workflow_fingerprint(self, lease_id: str | None, fingerprint: str | None) -> None:
+        if not lease_id or not fingerprint:
+            return
+        lid = str(lease_id)
+        if len(self._last_prompt_fingerprints) >= 32 and lid not in self._last_prompt_fingerprints:
+            self._last_prompt_fingerprints.pop(next(iter(self._last_prompt_fingerprints)), None)
+        self._last_prompt_fingerprints[lid] = fingerprint
+
+    async def _maybe_auto_free_on_workflow_switch(
+        self,
+        client: httpx.AsyncClient,
+        base: str,
+        auth: dict[str, str],
+        lease: dict,
+        fingerprint: str | None,
+    ) -> bool:
+        lid = str(lease.get("id") or "")
+        if not lid or not fingerprint:
+            return False
+        lock = self._workflow_switch_locks.setdefault(lid, asyncio.Lock())
+        async with lock:
+            previous = self._last_prompt_fingerprints.get(lid)
+            if not previous or previous == fingerprint:
+                return False
+            try:
+                q_req = client.build_request("GET", base + "/queue", headers=auth, timeout=5)
+                q_req.headers.pop("cookie", None)
+                q_res = await client.send(q_req)
+                if not q_res.is_success:
+                    return False
+                q_data = json.loads(q_res.content)
+                running = q_data.get("queue_running") if isinstance(q_data, dict) else None
+                pending = q_data.get("queue_pending") if isinstance(q_data, dict) else None
+                if not isinstance(running, list) or not isinstance(pending, list):
+                    return False
+                if running or pending:
+                    _log.info(
+                        "Skipping auto-free on workflow switch for lease %s: queue busy (running=%d, pending=%d)",
+                        lid, len(running), len(pending),
+                    )
+                    return False
+                free_headers = {**auth, "Origin": base, "Content-Type": "application/json"}
+                f_req = client.build_request(
+                    "POST",
+                    base + "/free",
+                    headers=free_headers,
+                    content=json.dumps({"unload_models": True, "free_memory": True}).encode(),
+                    timeout=15,
+                )
+                f_req.headers.pop("cookie", None)
+                f_res = await client.send(f_req)
+                if not f_res.is_success:
+                    _log.warning("Auto-free on workflow switch returned HTTP %s for lease %s", f_res.status_code, lid)
+                    return False
+                self._last_prompt_fingerprints.pop(lid, None)
+                if _AUTO_FREE_SETTLE_SECONDS > 0:
+                    await asyncio.sleep(_AUTO_FREE_SETTLE_SECONDS)
+                _log.info("Auto-freed models and node cache on API workflow switch for lease %s", lid)
+                return True
+            except Exception as exc:
+                _log.warning("Auto-free on workflow switch failed for lease %s: %s", lid, exc)
+                return False
 
     def _note_upstream_failure(self, repo, lease: dict | None) -> None:
         if not isinstance(lease, dict) or not lease.get("id") or not lease.get("owner_id"):
@@ -413,11 +485,27 @@ class NativeGateway:
             if submit or (request.method == "GET" and model_listing):
                 storage = await asyncio.to_thread(native.lease_storage, repo, lease)
                 local = storage["model_storage_mode"] == "local"
-            if local and submit and payload is None:
+            auto_free_enabled = False
+            prompt_fingerprint = None
+            is_api_prompt = bool(key or weak_policy is not None or is_admin_token)
+            if submit:
+                if weak_policy is not None:
+                    auto_free_enabled = bool(weak_policy.get("auto_free_on_workflow_switch"))
+                else:
+                    pol = await asyncio.to_thread(native_api.policy, repo.store, owner)
+                    auto_free_enabled = bool(pol.get("auto_free_on_workflow_switch"))
+            if (local or auto_free_enabled) and submit and payload is None:
                 payload, _ = await self.read_prompt(request, limit=16 * 1024**2)
+            if submit and auto_free_enabled and payload is not None:
+                try:
+                    prompt_fingerprint = native_api.workflow_switch_fingerprint(json.loads(payload))
+                except (ValueError, TypeError):
+                    prompt_fingerprint = None
             return await self.http(
                 request, lease, scope, receive, send,
                 key=key, path=path, file=file, payload=payload, local=local, cors_headers=cors_headers,
+                prompt_fingerprint=prompt_fingerprint,
+                auto_free_on_switch=bool(auto_free_enabled and is_api_prompt),
             )
         except APIError as exc:
             err_headers = {
@@ -499,6 +587,7 @@ class NativeGateway:
     async def http(
         self, request, lease, scope, receive, send,
         *, key=None, path=None, file=None, payload=None, local=False, cors_headers=None,
+        prompt_fingerprint=None, auto_free_on_switch=False,
     ):
         cors_headers = cors_headers or {}
         repo = self.studio_app.state.repo
@@ -590,6 +679,11 @@ class NativeGateway:
                 else:
                     context = await asyncio.to_thread(native_model_api.runtime_context, repo, lease, credentials=False)
                     await native_model_api.rpc(client, "POST", base, channel, "/catalog", body=context)
+            if auto_free_on_switch and prompt_fingerprint and request.method == "POST" and normalized_internal == "/prompt":
+                freed = await self._maybe_auto_free_on_workflow_switch(client, base, auth, lease, prompt_fingerprint)
+                if freed:
+                    from . import native_routes
+                    native_routes.invalidate_telemetry_cache(lease.get("owner_id"), lease.get("instance_id"))
             retryable = (not mutating and request.method in {"GET", "HEAD"}
                          and request.headers.get("content-length", "0") == "0"
                          and "transfer-encoding" not in request.headers)
@@ -621,6 +715,11 @@ class NativeGateway:
                     loc = response.headers.get("location", "")
                     if key or "cloudflareaccess.com" in loc.lower():
                         raise APIError("NATIVE_UPSTREAM_UNAVAILABLE", "原生 ComfyUI 返回了意外的重定向", 502)
+                if response.is_success:
+                    if request.method == "POST" and normalized_internal == "/free":
+                        self.reset_workflow_fingerprint(lease.get("id"))
+                    elif request.method == "POST" and normalized_internal == "/prompt" and prompt_fingerprint:
+                        self.record_workflow_fingerprint(lease.get("id"), prompt_fingerprint)
                 if key and response.is_success and (reservation or path.startswith("/history/")):
                     data = await self.read_upstream_json(response)
                     if reservation:

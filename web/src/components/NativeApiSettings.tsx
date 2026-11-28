@@ -38,6 +38,7 @@ type Policy = ModelStorage & {
   weak_workflow_mode: 'trusted' | 'approved';
   weak_workflow: Record<string, unknown> | null;
   allowed_origins: string[];
+  auto_free_on_workflow_switch: boolean;
 };
 
 type ApiKey = {
@@ -372,6 +373,18 @@ export function NativeApiSettings({ accounts }: { accounts: GpuAccount[] }) {
               })}>检查实例连接</button>
             </div>
           </section>
+
+          <h3>显存与缓存管理</h3>
+          <label className="actions">
+            <input
+              type="checkbox"
+              checked={Boolean(policy.auto_free_on_workflow_switch)}
+              onChange={event => changePolicy({ auto_free_on_workflow_switch: event.target.checked })}
+            /> API 切换工作流或模型前自动释放显存与节点缓存
+          </label>
+          <p className="muted small">
+            开启后，当外部 API 提交的新工作流或模型与上次不同且当前队列空闲时，自动向 ComfyUI 发送卸载模型与清理节点缓存指令，降低切换工作流时的爆内存风险；同工作流连续生图不受影响（不删除磁盘/Drive 模型文件）。
+          </p>
 
           <h3>自动启动</h3>
           <label className="field">实例未启动时

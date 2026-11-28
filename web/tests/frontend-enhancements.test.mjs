@@ -223,3 +223,20 @@ test('API key management collapses in weak/open modes, CU UI uses compact popove
   assert.match(gpuCss, /\.dialog:fullscreen,[\s\S]*\.assetInspector:fullscreen[\s\S]*--text: #ffffff/);
   assert.match(gpuCss, /\.dialog:fullscreen \.viewerViewport,[\s\S]*position: absolute;[\s\S]*inset: 0;/);
 });
+
+test('NativeComfyPage includes compact VRAM/RAM monitor and free-memory button; NativeApiSettings includes workflow-switch auto-free toggle', () => {
+  const nativePage = readFileSync(join(webRoot, 'src/pages/NativeComfyPage.tsx'), 'utf8');
+  const telemetryCard = readFileSync(join(webRoot, 'src/components/RuntimeTelemetryCard.tsx'), 'utf8');
+  const nativeApi = readFileSync(join(webRoot, 'src/components/NativeApiSettings.tsx'), 'utf8');
+  const gpuApi = readFileSync(join(webRoot, 'src/lib/gpu-api.ts'), 'utf8');
+
+  assert.match(gpuApi, /freeNativeMemory[\s\S]*\/api\/gpu\/native\/free-memory/);
+  assert.match(nativePage, /getNativeTelemetry/);
+  assert.match(nativePage, /freeNativeMemory/);
+  assert.match(nativePage, /释放显存与节点缓存/);
+  assert.match(nativePage, /显存 VRAM/);
+  assert.match(nativePage, /系统内存 RAM/);
+  assert.doesNotMatch(telemetryCard, /freeNativeMemory/);
+  assert.match(nativeApi, /auto_free_on_workflow_switch/);
+  assert.match(nativeApi, /API 切换工作流或模型前自动释放显存与节点缓存/);
+});

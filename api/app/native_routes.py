@@ -27,6 +27,22 @@ _ORIGINAL_ASYNC_CLIENT = httpx.AsyncClient
 _TELEMETRY_CACHE_TTL = 4.0
 _TELEMETRY_LOCK = threading.Lock()
 _TELEMETRY_CACHE: dict[tuple[str, str], tuple[float, dict[str, Any]]] = {}
+_FREE_MEMORY_SETTLE_DELAYS = (0.35, 0.55)
+_FREE_MEMORY_SIGNIFICANT_DROP_BYTES = 64 * 1024 * 1024
+
+
+def invalidate_telemetry_cache(owner_id: str | None = None, instance_id: str | None = None) -> None:
+    with _TELEMETRY_LOCK:
+        if owner_id is None and instance_id is None:
+            _TELEMETRY_CACHE.clear()
+            return
+        for key in list(_TELEMETRY_CACHE):
+            key_owner, key_inst = key
+            if owner_id is not None and key_owner != owner_id:
+                continue
+            if instance_id is not None and key_inst != str(instance_id):
+                continue
+            _TELEMETRY_CACHE.pop(key, None)
 
 
 @asynccontextmanager
@@ -352,6 +368,91 @@ async def telemetry(request: Request, refresh: bool = False, user=Depends(curren
         },
         request,
     )
+
+
+def _freed_bytes(before: dict[str, Any] | None, after: dict[str, Any] | None, field: str) -> int | None:
+    if not isinstance(before, dict) or not isinstance(after, dict):
+        return None
+    b_val = before.get(field)
+    a_val = after.get(field)
+    if type(b_val) is not int or type(a_val) is not int:
+        return None
+    return max(0, b_val - a_val)
+
+
+@router.post("/free-memory")
+async def free_memory(
+    request: Request,
+    body: dict[str, Any] | None = Body(default=None),
+    user=Depends(current_user),
+):
+    payload = {} if body is None else body
+    if not isinstance(payload, dict) or (set(payload) - {"unload_models", "free_memory"}):
+        raise APIError("NATIVE_INPUT", "清理缓存参数无效", 422)
+    unload_models = payload.get("unload_models", True)
+    free_cache = payload.get("free_memory", True)
+    if type(unload_models) is not bool or type(free_cache) is not bool or (not unload_models and not free_cache):
+        raise APIError("NATIVE_INPUT", "unload_models 和 free_memory 必须为布尔值，且至少开启一项", 422)
+
+    repo = request.app.state.repo
+    owner_id = user["id"]
+    lease = await asyncio.to_thread(native.active_lease, repo, owner_id)
+    if not lease or not lease.get("native_ready"):
+        raise APIError("NATIVE_NOT_READY", "原生 ComfyUI 尚未就绪，无法清理缓存", 409)
+    if native.restart_active(lease):
+        raise APIError("NATIVE_RESTARTING", "原生 ComfyUI 正在重启，请稍后再试", 409)
+
+    url, headers = await asyncio.to_thread(native.backend_for, repo, owner_id)
+    before = await _fetch_native_telemetry(repo, owner_id, lease, force_refresh=True, app=request.app)
+    queue_running = int(before.get("queue_running") or 0) if isinstance(before, dict) else 0
+    deferred_by_queue = queue_running > 0
+
+    try:
+        async with _http_client(request.app, timeout=15) as client:
+            resp = await client.post(
+                url + "/free",
+                headers={**headers, "Origin": url},
+                json={"unload_models": unload_models, "free_memory": free_cache},
+                timeout=15,
+            )
+            if not resp.is_success:
+                raise APIError("NATIVE_UPSTREAM_UNAVAILABLE", f"原生 ComfyUI 返回清理失败（HTTP {resp.status_code}）", 502)
+    except APIError:
+        raise
+    except httpx.HTTPError as exc:
+        raise APIError("NATIVE_UPSTREAM_UNAVAILABLE", "无法向原生 ComfyUI 发送清理指令，请确认实例连接正常", 502) from exc
+
+    get_native_gateway(request.app).reset_workflow_fingerprint(lease.get("id"))
+    invalidate_telemetry_cache(owner_id, lease.get("instance_id"))
+
+    after: dict[str, Any] | None = None
+    if not deferred_by_queue and _FREE_MEMORY_SETTLE_DELAYS:
+        for delay in _FREE_MEMORY_SETTLE_DELAYS:
+            if delay > 0:
+                await asyncio.sleep(delay)
+            after = await _fetch_native_telemetry(repo, owner_id, lease, force_refresh=True, app=request.app)
+            vram_drop = _freed_bytes(before, after, "vram_used_bytes") or 0
+            ram_drop = _freed_bytes(before, after, "ram_used_bytes") or 0
+            if vram_drop >= _FREE_MEMORY_SIGNIFICANT_DROP_BYTES or ram_drop >= _FREE_MEMORY_SIGNIFICANT_DROP_BYTES:
+                break
+    else:
+        after = await _fetch_native_telemetry(repo, owner_id, lease, force_refresh=True, app=request.app)
+
+    response = ok(
+        {
+            "ok": True,
+            "unload_models": unload_models,
+            "free_memory": free_cache,
+            "deferred_by_queue": deferred_by_queue,
+            "before": before,
+            "after": after,
+            "vram_freed_bytes": _freed_bytes(before, after, "vram_used_bytes"),
+            "ram_freed_bytes": _freed_bytes(before, after, "ram_used_bytes"),
+        },
+        request,
+    )
+    response.headers["Cache-Control"] = "no-store"
+    return response
 
 
 def _load_status_snapshot(repo, owner_id: str):
