@@ -12,9 +12,7 @@ from types import SimpleNamespace
 
 import httpx
 import pytest
-from fastapi.testclient import TestClient
-
-from app import creation_api, main as main_module
+from app import creation_api
 from app.db import Store
 from app.gpu import model_dependencies as deps
 from app.gpu import model_sources, native_models, native_runtime
