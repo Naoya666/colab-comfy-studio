@@ -37,6 +37,44 @@ _TELEMETRY_LOCK = threading.Lock()
 _TELEMETRY_CACHE: dict[tuple[str, str], tuple[float, dict[str, Any]]] = {}
 _FREE_MEMORY_SETTLE_DELAYS = (0.35, 0.55)
 _FREE_MEMORY_SIGNIFICANT_DROP_BYTES = 64 * 1024 * 1024
+_PENDING_WORKFLOW_PREP_TTL = 7200.0
+_PENDING_WORKFLOW_PREP_MAX = 256
+_PENDING_WORKFLOW_PREP_LOCK = threading.Lock()
+_PENDING_WORKFLOW_PREPS: dict[tuple[str, str, str], dict[str, Any]] = {}
+
+
+def _register_pending_workflow_prep(
+    owner_id: str,
+    lease_id: str,
+    job_id: str,
+    *,
+    source: str,
+    path: str,
+    drive_account_id: str | None,
+) -> None:
+    if not job_id:
+        return
+    now = time.monotonic()
+    cutoff = now - _PENDING_WORKFLOW_PREP_TTL
+    with _PENDING_WORKFLOW_PREP_LOCK:
+        stale = [k for k, v in _PENDING_WORKFLOW_PREPS.items() if v["created_at"] < cutoff]
+        for k in stale:
+            _PENDING_WORKFLOW_PREPS.pop(k, None)
+        while len(_PENDING_WORKFLOW_PREPS) >= _PENDING_WORKFLOW_PREP_MAX:
+            _PENDING_WORKFLOW_PREPS.pop(next(iter(_PENDING_WORKFLOW_PREPS)), None)
+        _PENDING_WORKFLOW_PREPS[(owner_id, lease_id, job_id)] = {
+            "source": source,
+            "path": path,
+            "drive_account_id": drive_account_id,
+            "created_at": now,
+        }
+
+
+def _pop_pending_workflow_prep(owner_id: str, lease_id: str, job_id: str) -> dict[str, Any] | None:
+    if not job_id:
+        return None
+    with _PENDING_WORKFLOW_PREP_LOCK:
+        return _PENDING_WORKFLOW_PREPS.pop((owner_id, lease_id, job_id), None)
 
 
 def invalidate_telemetry_cache(owner_id: str | None = None, instance_id: str | None = None) -> None:
@@ -830,14 +868,25 @@ async def prepare_models(body: dict, request: Request, user=Depends(current_user
                 drive_account_id = await asyncio.to_thread(
                     native_workflow_prefs.resolve_drive_account_id, repo, user["id"], lease=lease
                 )
-                await asyncio.to_thread(
-                    native_workflow_prefs.record_workflow_prepared,
-                    repo,
-                    user["id"],
-                    workflow_ref["source"],
-                    workflow_ref["path"],
-                    drive_account_id=drive_account_id,
-                )
+                job_id = str(result.get("id") or "").strip() if isinstance(result, dict) else ""
+                if isinstance(result, dict) and result.get("state") == "ready":
+                    await asyncio.to_thread(
+                        native_workflow_prefs.record_workflow_prepared,
+                        repo,
+                        user["id"],
+                        workflow_ref["source"],
+                        workflow_ref["path"],
+                        drive_account_id=drive_account_id,
+                    )
+                elif job_id:
+                    _register_pending_workflow_prep(
+                        user["id"],
+                        str(lease.get("id") or ""),
+                        job_id,
+                        source=workflow_ref["source"],
+                        path=workflow_ref["path"],
+                        drive_account_id=drive_account_id,
+                    )
             except Exception:
                 pass
         return ok(result, request, 202)
@@ -854,6 +903,25 @@ async def model_preparation(ident: str, request: Request, user=Depends(current_u
     async with _http_client(request.app) as client:
         result = await native_model_api.rpc(client, "GET", base, native_model_api.headers(base, auth, lease, repo=repo),
                                             "/prepare/" + ident)
+    if isinstance(result, dict):
+        prep_state = result.get("state")
+        resolved_id = str(result.get("id") or ("" if ident == "latest" else ident)).strip()
+        if resolved_id and prep_state == "ready":
+            pending = _pop_pending_workflow_prep(user["id"], str(lease.get("id") or ""), resolved_id)
+            if pending is not None:
+                try:
+                    await asyncio.to_thread(
+                        native_workflow_prefs.record_workflow_prepared,
+                        repo,
+                        user["id"],
+                        pending["source"],
+                        pending["path"],
+                        drive_account_id=pending["drive_account_id"],
+                    )
+                except Exception:
+                    pass
+        elif resolved_id and prep_state in {"failed", "partial_disk_limit"}:
+            _pop_pending_workflow_prep(user["id"], str(lease.get("id") or ""), resolved_id)
     return ok(result, request)
 
 

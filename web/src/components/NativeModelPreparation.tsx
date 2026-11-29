@@ -144,6 +144,7 @@ export function NativeModelPreparation() {
   const [copiedPath, setCopiedPath] = useState('');
   const initialFetched = useRef(false);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pendingPrepRef = useRef<{ jobId: string; workflowKey: string } | null>(null);
 
   useEffect(() => () => {
     if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
@@ -202,7 +203,20 @@ export function NativeModelPreparation() {
         if (!active) return;
         setResult(status);
         setError('');
-        if (status.state === 'preparing') timer = setTimeout(() => void poll(), 1200);
+        if (status.state === 'preparing') {
+          timer = setTimeout(() => void poll(), 1200);
+        } else if (pendingPrepRef.current && pendingPrepRef.current.jobId === id) {
+          const targetKey = pendingPrepRef.current.workflowKey;
+          pendingPrepRef.current = null;
+          if (status.state === 'ready') {
+            const nowEpoch = Math.round(Date.now() / 1000);
+            setDriveWorkflows(current =>
+              current.map(item =>
+                workflowKey(item) === targetKey ? { ...item, last_prepared_at: nowEpoch } : item,
+              ),
+            );
+          }
+        }
       } catch (cause) {
         if (active) setError(apiMessage(cause));
       }
@@ -308,6 +322,7 @@ export function NativeModelPreparation() {
 
   async function prepare() {
     setSending(true); setError(''); setNotice(''); setId(''); setResult(undefined);
+    pendingPrepRef.current = null;
     try {
       const dependencies = declarations.trim() ? JSON.parse(declarations) : [];
       const body = mode === 'drive'
@@ -315,13 +330,7 @@ export function NativeModelPreparation() {
         : { workflow: JSON.parse(workflow), dependencies };
       const job = await apiFetch<{ id: string }>(PREP_PATH, { method: 'POST', body: JSON.stringify(body) }, 25_000);
       if (mode === 'drive' && selectedRef) {
-        const nowEpoch = Math.round(Date.now() / 1000);
-        const targetKey = workflowKey(selectedRef);
-        setDriveWorkflows(current =>
-          current.map(item =>
-            workflowKey(item) === targetKey ? { ...item, last_prepared_at: nowEpoch } : item,
-          ),
-        );
+        pendingPrepRef.current = { jobId: job.id, workflowKey: workflowKey(selectedRef) };
       }
       setResult({ state: 'preparing', models: [] });
       setId(job.id);

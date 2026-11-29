@@ -158,17 +158,25 @@ def test_http_routes_merge_prefs_and_record_last_prepared_at(tmp_path: Path, mon
 
     monkeypatch.setattr(native_model_api, "headers", lambda *_a, **_kw: {})
 
+    prep_statuses: dict[str, dict] = {}
+    job_seq = {"n": 0}
+
     async def fake_rpc(_client, method, _base, _auth, suffix, **_kw):
-        assert method == "GET" and suffix.startswith("/workflows")
-        return {
-            "workflows": [
-                {"source": "comfy", "path": "Krea2-Turbo.json", "size": 2048, "modified_at": 1795900000.0},
-                {"source": "comfy", "path": "Anima-原始备份.json", "size": 1024, "modified_at": 1795900050.0},
-            ]
-        }
+        assert method == "GET"
+        if suffix.startswith("/workflows"):
+            return {
+                "workflows": [
+                    {"source": "comfy", "path": "Krea2-Turbo.json", "size": 2048, "modified_at": 1795900000.0},
+                    {"source": "comfy", "path": "Anima-原始备份.json", "size": 1024, "modified_at": 1795900050.0},
+                ]
+            }
+        assert suffix.startswith("/prepare/")
+        ident = suffix.removeprefix("/prepare/")
+        return prep_statuses[ident]
 
     async def fake_start(_client, _base, _auth, _repo, _lease, _wf, _deps, **_kw):
-        return {"id": "a" * 32}
+        job_seq["n"] += 1
+        return {"id": f"{job_seq['n']:032x}"}
 
     monkeypatch.setattr(native_model_api, "rpc", fake_rpc)
     monkeypatch.setattr(native_model_api, "start", fake_start)
@@ -207,13 +215,51 @@ def test_http_routes_merge_prefs_and_record_last_prepared_at(tmp_path: Path, mon
         assert by_path["Krea2-Turbo.json"]["last_prepared_at"] is None
         assert by_path["Anima-原始备份.json"]["hidden"] is True
 
-        # POST /model-preparation with workflow_ref records last_prepared_at automatically.
-        prep_resp = client.post(
+        # POST /model-preparation (202) does NOT prematurely record last_prepared_at while preparing or if failed.
+        failed_resp = client.post(
             "/api/gpu/native/model-preparation",
             json={"workflow_ref": {"source": "comfy", "path": "Krea2-Turbo.json"}, "dependencies": []},
             headers=headers,
         )
-        assert prep_resp.status_code == 202
+        assert failed_resp.status_code == 202
+        failed_id = failed_resp.json()["data"]["id"]
+
+        list_pending = client.get("/api/gpu/native/workflows", headers=headers).json()["data"]
+        assert {w["path"]: w for w in list_pending["workflows"]}["Krea2-Turbo.json"]["last_prepared_at"] is None
+
+        prep_statuses[failed_id] = {"id": failed_id, "state": "preparing", "models": []}
+        assert client.get(f"/api/gpu/native/model-preparation/{failed_id}", headers=headers).status_code == 200
+        list_still_pending = client.get("/api/gpu/native/workflows", headers=headers).json()["data"]
+        assert {w["path"]: w for w in list_still_pending["workflows"]}["Krea2-Turbo.json"]["last_prepared_at"] is None
+
+        prep_statuses[failed_id] = {"id": failed_id, "state": "failed", "models": [{"state": "failed"}]}
+        assert client.get(f"/api/gpu/native/model-preparation/{failed_id}", headers=headers).status_code == 200
+        list_after_fail = client.get("/api/gpu/native/workflows", headers=headers).json()["data"]
+        assert {w["path"]: w for w in list_after_fail["workflows"]}["Krea2-Turbo.json"]["last_prepared_at"] is None
+
+        # Disk-limit partial completion also does NOT mark workflow as prepared.
+        disk_resp = client.post(
+            "/api/gpu/native/model-preparation",
+            json={"workflow_ref": {"source": "comfy", "path": "Krea2-Turbo.json"}, "dependencies": []},
+            headers=headers,
+        )
+        assert disk_resp.status_code == 202
+        disk_id = disk_resp.json()["data"]["id"]
+        prep_statuses[disk_id] = {"id": disk_id, "state": "partial_disk_limit", "partial_disk_limit": True, "models": []}
+        assert client.get(f"/api/gpu/native/model-preparation/{disk_id}", headers=headers).status_code == 200
+        list_after_disk = client.get("/api/gpu/native/workflows", headers=headers).json()["data"]
+        assert {w["path"]: w for w in list_after_disk["workflows"]}["Krea2-Turbo.json"]["last_prepared_at"] is None
+
+        # Only when preparation reaches terminal state == "ready" is last_prepared_at recorded.
+        ok_resp = client.post(
+            "/api/gpu/native/model-preparation",
+            json={"workflow_ref": {"source": "comfy", "path": "Krea2-Turbo.json"}, "dependencies": []},
+            headers=headers,
+        )
+        assert ok_resp.status_code == 202
+        ok_id = ok_resp.json()["data"]["id"]
+        prep_statuses[ok_id] = {"id": ok_id, "state": "ready", "models": []}
+        assert client.get(f"/api/gpu/native/model-preparation/{ok_id}", headers=headers).status_code == 200
 
         list_after = client.get("/api/gpu/native/workflows", headers=headers).json()["data"]
         by_path_after = {w["path"]: w for w in list_after["workflows"]}

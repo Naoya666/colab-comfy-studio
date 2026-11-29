@@ -220,14 +220,27 @@ class CloudFlareImgBedClient:
         if not token:
             raise ValueError("请填写 CloudFlare-ImgBed API Token")
         self.api_token = token
+        # Do NOT attach Authorization as a client-level default header; httpx merges
+        # default headers into per-request headers (even when headers={}), which would
+        # leak the management token when downloading files from third-party/CDN origins.
         self._client = httpx.Client(
             timeout=httpx.Timeout(timeout, connect=15.0),
             headers={
-                "Authorization": f"Bearer {self.api_token}",
                 "User-Agent": "Colab-GPU-Studio/1.0",
             },
             follow_redirects=False,
             transport=transport,
+        )
+
+    def _auth_headers(self) -> dict[str, str]:
+        return {"Authorization": f"Bearer {self.api_token}"}
+
+    def _is_same_origin(self, target_url: str) -> bool:
+        parsed = urlsplit(target_url)
+        base_parsed = urlsplit(self.base_url)
+        return (parsed.scheme.lower(), parsed.netloc.lower()) == (
+            base_parsed.scheme.lower(),
+            base_parsed.netloc.lower(),
         )
 
     def __enter__(self) -> CloudFlareImgBedClient:
@@ -257,7 +270,7 @@ class CloudFlareImgBedClient:
         """Verify base URL reachability and API Token validity via /api/manage/list?count=1."""
         url = f"{self.base_url}/api/manage/list"
         try:
-            response = self._client.get(url, params={"count": "1"})
+            response = self._client.get(url, params={"count": "1"}, headers=self._auth_headers())
         except httpx.HTTPError as exc:
             raise ImgBedError(
                 "IMGBED_UNREACHABLE",
@@ -315,6 +328,7 @@ class CloudFlareImgBedClient:
             response = self._client.post(
                 url,
                 params=params,
+                headers=self._auth_headers(),
                 files={"file": (filename or "image.png", content, mime or "application/octet-stream")},
             )
         except httpx.HTTPError as exc:
@@ -360,7 +374,7 @@ class CloudFlareImgBedClient:
         dist = sanitize_folder_path(target_folder, allow_empty=True, field_label="目标目录")
         url = f"{self.base_url}/api/manage/move/{encoded_path}"
         try:
-            response = self._client.get(url, params={"dist": dist})
+            response = self._client.get(url, params={"dist": dist}, headers=self._auth_headers())
         except httpx.HTTPError as exc:
             raise ImgBedError(
                 "IMGBED_UNREACHABLE",
@@ -396,7 +410,7 @@ class CloudFlareImgBedClient:
         encoded_path = encode_remote_id_path(remote_id)
         url = f"{self.base_url}/api/manage/delete/{encoded_path}"
         try:
-            response = self._client.delete(url)
+            response = self._client.delete(url, headers=self._auth_headers())
         except httpx.HTTPError as exc:
             raise ImgBedError(
                 "IMGBED_UNREACHABLE",
@@ -424,7 +438,32 @@ class CloudFlareImgBedClient:
             "remote_id": remote_id,
         }
 
-    def download_file(self, url: str, *, max_bytes: int) -> tuple[bytes, str]:
+    def verify_file_exists(self, url: str, *, allow_auth: bool = True) -> bool:
+        """Probe whether a remote ImgBed image URL is still reachable before offloading local originals."""
+        target = str(url or "").strip()
+        parsed = urlsplit(target)
+        if parsed.scheme.lower() not in {"https", "http"} or not parsed.netloc:
+            return False
+        if parsed.scheme.lower() == "http" and parsed.hostname not in {"127.0.0.1", "localhost", "::1"}:
+            return False
+
+        headers: dict[str, str] = {"Range": "bytes=0-0"}
+        if allow_auth and self._is_same_origin(target):
+            headers.update(self._auth_headers())
+
+        try:
+            with self._client.stream("GET", target, headers=headers, follow_redirects=True) as response:
+                if response.status_code not in {200, 206}:
+                    return False
+                content_type = str(response.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
+                if content_type.startswith("text/") or content_type == "application/json":
+                    return False
+                first_chunk = next((chunk for chunk in response.iter_bytes(chunk_size=64) if chunk), b"")
+                return bool(first_chunk)
+        except httpx.HTTPError:
+            return False
+
+    def download_file(self, url: str, *, max_bytes: int, allow_auth: bool = True) -> tuple[bytes, str]:
         """Download image bytes from a remote ImgBed URL with size & protocol checks."""
         target = str(url or "").strip()
         parsed = urlsplit(target)
@@ -434,12 +473,7 @@ class CloudFlareImgBedClient:
             raise ImgBedError("IMGBED_INVALID_URL", "非本机图床外链必须使用 HTTPS", 422)
 
         # Only send Bearer auth header when downloading from the configured ImgBed origin.
-        base_parsed = urlsplit(self.base_url)
-        same_origin = (parsed.scheme.lower(), parsed.netloc.lower()) == (
-            base_parsed.scheme.lower(),
-            base_parsed.netloc.lower(),
-        )
-        headers = {"Authorization": f"Bearer {self.api_token}"} if same_origin else {}
+        headers = self._auth_headers() if (allow_auth and self._is_same_origin(target)) else None
 
         chunks: list[bytes] = []
         total = 0
@@ -478,3 +512,30 @@ class CloudFlareImgBedClient:
         if not data:
             raise ImgBedError("IMGBED_DOWNLOAD_FAILED", "图床返回空文件内容", 502)
         return data, content_type
+
+
+def verify_public_image_url(url: str, *, timeout: float = 15.0, transport: httpx.BaseTransport | None = None) -> bool:
+    """Verify a public image URL without sending any ImgBed credentials."""
+    target = str(url or "").strip()
+    parsed = urlsplit(target)
+    if parsed.scheme.lower() not in {"https", "http"} or not parsed.netloc:
+        return False
+    if parsed.scheme.lower() == "http" and parsed.hostname not in {"127.0.0.1", "localhost", "::1"}:
+        return False
+    try:
+        with httpx.Client(
+            timeout=httpx.Timeout(timeout, connect=10.0),
+            headers={"User-Agent": "Colab-GPU-Studio/1.0"},
+            follow_redirects=False,
+            transport=transport,
+        ) as client:
+            with client.stream("GET", target, headers={"Range": "bytes=0-0"}, follow_redirects=True) as response:
+                if response.status_code not in {200, 206}:
+                    return False
+                content_type = str(response.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
+                if content_type.startswith("text/") or content_type == "application/json":
+                    return False
+                first_chunk = next((chunk for chunk in response.iter_bytes(chunk_size=64) if chunk), b"")
+                return bool(first_chunk)
+    except httpx.HTTPError:
+        return False

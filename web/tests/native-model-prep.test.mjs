@@ -210,6 +210,9 @@ test('NativeModelPreparation uses custom progress bars, filterable workflow list
   assert.match(wsTsx, /NativeWorkflowManageDialog/);
   assert.match(css, /\.modelList\s*\{[^}]*max-height:\s*\d+px;[^}]*overflow-y:\s*auto;/s);
   assert.match(css, /\.wfList\s*\{[^}]*max-height:\s*\d+px;[^}]*overflow-y:\s*auto;/s);
+  // Only stamp last_prepared_at once polling confirms status.state === 'ready', not on job acceptance.
+  assert.match(tsx, /if\s*\(status\.state\s*===\s*'ready'\)\s*\{[\s\S]*last_prepared_at:/);
+  assert.doesNotMatch(tsx, /async function prepare\(\)[\s\S]*?last_prepared_at:\s*nowEpoch[\s\S]*?async function saveToDrive/);
 });
 
 test('sortDriveWorkflows defaults to favorites first, then last_prepared_at desc, then modified_at desc', () => {

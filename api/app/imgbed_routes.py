@@ -31,10 +31,11 @@ from .integrations.imgbed import (
     normalize_upload_channel,
     sanitize_folder_path,
     sanitize_project_segment,
+    verify_public_image_url,
 )
 from .presenters import public_asset
 from .security import decrypt_secret, encrypt_secret
-from .storage import asset_path, delete_pinned_thumb, restore_asset_image_bytes
+from .storage import asset_mutation_lock, asset_path, delete_pinned_thumb, restore_asset_image_bytes
 
 router = APIRouter(tags=["imgbed"])
 
@@ -95,6 +96,78 @@ def _open_client(st, owner_id: str):
         yield client, row
 
 
+@contextmanager
+def open_optional_client(st, owner_id: str):
+    """Yield ``(client, cfg)`` when ImgBed is configured, or ``None`` otherwise."""
+    row = _load_raw_config(st, owner_id)
+    secret = _extract_secret(row)
+    token = str(secret.get("api_token") or "").strip()
+    base_url = str(row.get("base_url") or "").strip() if row else ""
+    if not row or not base_url or not token:
+        yield None
+        return
+    with _client_factory(base_url, token) as client:
+        yield client, row
+
+
+def _normalize_site_key(raw_url: Any) -> str:
+    text = str(raw_url or "").strip()
+    if not text:
+        return ""
+    try:
+        return normalize_base_url(text).lower()
+    except ValueError:
+        return text.rstrip("/").lower()
+
+
+def _sites_match(asset_base_url: Any, current_base_url: Any) -> bool:
+    asset_key = _normalize_site_key(asset_base_url)
+    if not asset_key:
+        return True
+    current_key = _normalize_site_key(current_base_url)
+    return bool(current_key) and asset_key == current_key
+
+
+def _assert_matching_site(
+    imgbed: dict[str, Any],
+    cfg: dict[str, Any],
+    *,
+    action_label: str,
+    allow_force_unlink_hint: bool = False,
+) -> None:
+    if _sites_match(imgbed.get("base_url"), cfg.get("base_url")):
+        return
+    asset_base = str(imgbed.get("base_url") or "").strip()
+    current_base = str(cfg.get("base_url") or "").strip()
+    hint = "如需仅清理本地关联记录，请勾选「仅解除本地关联（不请求远端）」。" if allow_force_unlink_hint else ""
+    raise APIError(
+        "IMGBED_SITE_MISMATCH",
+        f"该图片上传于图床站点 {asset_base}，与当前配置的图床站点 {current_base} 不一致，已阻止{action_label}以防误操作新站文件。{hint}",
+        409,
+    )
+
+
+def verify_asset_remote_copy(
+    st,
+    owner_id: str,
+    asset: dict[str, Any],
+    *,
+    client_bundle: tuple[CloudFlareImgBedClient, dict[str, Any]] | None = None,
+) -> bool:
+    """Confirm the remote ImgBed copy is still reachable before deleting a local original."""
+    imgbed = asset.get("imgbed")
+    if not isinstance(imgbed, dict):
+        return False
+    url = str(imgbed.get("url") or "").strip()
+    if not url:
+        return False
+    if client_bundle is not None:
+        client, cfg = client_bundle
+        allow_auth = _sites_match(imgbed.get("base_url"), cfg.get("base_url"))
+        return client.verify_file_exists(url, allow_auth=allow_auth)
+    return verify_public_image_url(url)
+
+
 def _raise_imgbed_error(exc: ImgBedError) -> None:
     raise APIError(exc.code, exc.message, exc.status_code) from exc
 
@@ -141,39 +214,43 @@ def _upload_single_asset_sync(
     mode: str,
     sub_folder: str,
 ) -> dict[str, Any]:
-    if asset.get("imgbed"):
-        raise APIError("IMGBED_ALREADY_UPLOADED", "该图片已上传到图床", 409)
-    try:
-        full_folder, root_folder, norm_sub = compose_upload_folder(cfg.get("default_root_folder"), sub_folder)
-    except ValueError as exc:
-        raise APIError("VALIDATION_ERROR", str(exc), 422) from exc
+    with asset_mutation_lock(owner_id, str(asset["id"])):
+        fresh_asset = st.get("assets", asset["id"], owner_id)
+        if fresh_asset is None:
+            raise APIError("NOT_FOUND", "素材不存在", 404)
+        if fresh_asset.get("imgbed"):
+            raise APIError("IMGBED_ALREADY_UPLOADED", "该图片已上传到图床", 409)
+        try:
+            full_folder, root_folder, norm_sub = compose_upload_folder(cfg.get("default_root_folder"), sub_folder)
+        except ValueError as exc:
+            raise APIError("VALIDATION_ERROR", str(exc), 422) from exc
 
-    content, upload_name, mime = _prepare_upload_payload(asset, mode)
-    try:
-        uploaded = client.upload_file(
-            content,
-            upload_name,
-            mime,
-            upload_folder=full_folder,
-            upload_channel=str(cfg.get("upload_channel") or ""),
-            channel_name=str(cfg.get("channel_name") or ""),
-            server_compress=bool(cfg.get("server_compress", False)),
-        )
-    except ImgBedError as exc:
-        _raise_imgbed_error(exc)
+        content, upload_name, mime = _prepare_upload_payload(fresh_asset, mode)
+        try:
+            uploaded = client.upload_file(
+                content,
+                upload_name,
+                mime,
+                upload_folder=full_folder,
+                upload_channel=str(cfg.get("upload_channel") or ""),
+                channel_name=str(cfg.get("channel_name") or ""),
+                server_compress=bool(cfg.get("server_compress", False)),
+            )
+        except ImgBedError as exc:
+            _raise_imgbed_error(exc)
 
-    imgbed_record = {
-        "remote_id": uploaded["remote_id"],
-        "url": uploaded["url"],
-        "url_prefix": uploaded["url_prefix"],
-        "folder": uploaded["folder"] or full_folder,
-        "root_folder": root_folder,
-        "sub_folder": norm_sub,
-        "upload_mode": mode,
-        "uploaded_at": utc_isoformat(utcnow()),
-        "base_url": str(cfg.get("base_url") or ""),
-    }
-    return st.update("assets", asset["id"], {"imgbed": imgbed_record}, owner_id)
+        imgbed_record = {
+            "remote_id": uploaded["remote_id"],
+            "url": uploaded["url"],
+            "url_prefix": uploaded["url_prefix"],
+            "folder": uploaded["folder"] or full_folder,
+            "root_folder": root_folder,
+            "sub_folder": norm_sub,
+            "upload_mode": mode,
+            "uploaded_at": utc_isoformat(utcnow()),
+            "base_url": str(cfg.get("base_url") or ""),
+        }
+        return st.update("assets", fresh_asset["id"], {"imgbed": imgbed_record}, owner_id)
 
 
 # ---------------------------------------------------------------------------
@@ -334,38 +411,46 @@ async def move_asset_in_imgbed(
         raise APIError("IMGBED_NOT_UPLOADED", "该图片尚未上传到图床", 409)
 
     def _run():
-        with _open_client(st, user["id"]) as (client, cfg):
-            locked_root = str(cfg.get("default_root_folder") or "")
-            try:
-                target_folder, root_folder, norm_sub = compose_upload_folder(locked_root, sub_folder)
-            except ValueError as exc:
-                raise APIError("VALIDATION_ERROR", str(exc), 422) from exc
+        with asset_mutation_lock(user["id"], str(asset["id"])):
+            fresh_asset = st.get("assets", asset["id"], user["id"])
+            if fresh_asset is None:
+                raise APIError("NOT_FOUND", "素材不存在", 404)
+            fresh_imgbed = fresh_asset.get("imgbed")
+            if not isinstance(fresh_imgbed, dict) or not fresh_imgbed.get("remote_id"):
+                raise APIError("IMGBED_NOT_UPLOADED", "该图片尚未上传到图床", 409)
+            with _open_client(st, user["id"]) as (client, cfg):
+                _assert_matching_site(fresh_imgbed, cfg, action_label="移动目录")
+                locked_root = str(cfg.get("default_root_folder") or "")
+                try:
+                    target_folder, root_folder, norm_sub = compose_upload_folder(locked_root, sub_folder)
+                except ValueError as exc:
+                    raise APIError("VALIDATION_ERROR", str(exc), 422) from exc
 
-            current_remote_id = str(imgbed["remote_id"]).strip("/")
-            current_folder = current_remote_id.rsplit("/", 1)[0] if "/" in current_remote_id else ""
-            old_url = str(imgbed.get("url") or "")
-            if target_folder == current_folder:
-                return asset, False, old_url, old_url
+                current_remote_id = str(fresh_imgbed["remote_id"]).strip("/")
+                current_folder = current_remote_id.rsplit("/", 1)[0] if "/" in current_remote_id else ""
+                old_url = str(fresh_imgbed.get("url") or "")
+                if target_folder == current_folder:
+                    return fresh_asset, False, old_url, old_url
 
-            try:
-                moved = client.move_file(current_remote_id, target_folder)
-            except ImgBedError as exc:
-                _raise_imgbed_error(exc)
+                try:
+                    moved = client.move_file(current_remote_id, target_folder)
+                except ImgBedError as exc:
+                    _raise_imgbed_error(exc)
 
-            new_remote_id = moved["new_remote_id"]
-            url_prefix = str(imgbed.get("url_prefix") or f"{str(cfg.get('base_url') or '').rstrip('/')}/file")
-            new_url = build_remote_url(url_prefix, new_remote_id)
-            next_imgbed = {
-                **imgbed,
-                "remote_id": new_remote_id,
-                "url": new_url,
-                "url_prefix": url_prefix,
-                "folder": moved["folder"],
-                "root_folder": root_folder,
-                "sub_folder": norm_sub,
-            }
-            updated = st.update("assets", asset["id"], {"imgbed": next_imgbed}, user["id"])
-            return updated, True, old_url, new_url
+                new_remote_id = moved["new_remote_id"]
+                url_prefix = str(fresh_imgbed.get("url_prefix") or f"{str(cfg.get('base_url') or '').rstrip('/')}/file")
+                new_url = build_remote_url(url_prefix, new_remote_id)
+                next_imgbed = {
+                    **fresh_imgbed,
+                    "remote_id": new_remote_id,
+                    "url": new_url,
+                    "url_prefix": url_prefix,
+                    "folder": moved["folder"],
+                    "root_folder": root_folder,
+                    "sub_folder": norm_sub,
+                }
+                updated = st.update("assets", fresh_asset["id"], {"imgbed": next_imgbed}, user["id"])
+                return updated, True, old_url, new_url
 
     updated, did_move, old_url, new_url = await asyncio.to_thread(_run)
     return ok(
@@ -400,16 +485,35 @@ async def delete_asset_from_imgbed(
         )
 
     def _run():
-        existed = True
-        if not force_unlink:
-            with _open_client(st, user["id"]) as (client, _cfg):
-                try:
-                    res = client.delete_file(str(imgbed["remote_id"]))
-                    existed = bool(res.get("existed", True))
-                except ImgBedError as exc:
-                    _raise_imgbed_error(exc)
-        updated = st.update("assets", asset["id"], {"imgbed": None}, user["id"])
-        return updated, existed
+        with asset_mutation_lock(user["id"], str(asset["id"])):
+            fresh_asset = st.get("assets", asset["id"], user["id"])
+            if fresh_asset is None:
+                raise APIError("NOT_FOUND", "素材不存在", 404)
+            fresh_imgbed = fresh_asset.get("imgbed")
+            if not isinstance(fresh_imgbed, dict) or not fresh_imgbed.get("remote_id"):
+                raise APIError("IMGBED_NOT_UPLOADED", "该图片尚未上传到图床", 409)
+            if fresh_asset.get("local_offloaded") is True and not confirm_data_loss:
+                raise APIError(
+                    "IMGBED_DATA_LOSS_CONFIRM_REQUIRED",
+                    "本地原图已清理，从图床删除后原图将永久丢失（仅保留本地缩略图），请确认后重试。",
+                    409,
+                )
+            existed = True
+            if not force_unlink:
+                with _open_client(st, user["id"]) as (client, cfg):
+                    _assert_matching_site(
+                        fresh_imgbed,
+                        cfg,
+                        action_label="远端删除",
+                        allow_force_unlink_hint=True,
+                    )
+                    try:
+                        res = client.delete_file(str(fresh_imgbed["remote_id"]))
+                        existed = bool(res.get("existed", True))
+                    except ImgBedError as exc:
+                        _raise_imgbed_error(exc)
+            updated = st.update("assets", fresh_asset["id"], {"imgbed": None}, user["id"])
+            return updated, existed
 
     updated, existed = await asyncio.to_thread(_run)
     return ok({"asset": public_asset(updated), "deleted": True, "existed": existed}, request)
@@ -432,22 +536,39 @@ async def pull_asset_from_imgbed_to_local(
         return ok({"asset": public_asset(asset), "pulled": False, "already_local": True}, request)
 
     def _run():
-        with _open_client(st, user["id"]) as (client, _cfg):
+        with asset_mutation_lock(user["id"], str(asset["id"])):
+            fresh_asset = st.get("assets", asset["id"], user["id"])
+            if fresh_asset is None:
+                raise APIError("NOT_FOUND", "素材不存在", 404)
+            fresh_imgbed = fresh_asset.get("imgbed")
+            if not isinstance(fresh_imgbed, dict) or not fresh_imgbed.get("url"):
+                raise APIError("IMGBED_NOT_UPLOADED", "该图片没有关联的图床外链，无法拉回本地", 409)
+            fresh_local_path = asset_path(fresh_asset)
+            if fresh_asset.get("local_offloaded") is not True and fresh_local_path.is_file():
+                return fresh_asset, False, 0
+            with _open_client(st, user["id"]) as (client, cfg):
+                allow_auth = _sites_match(fresh_imgbed.get("base_url"), cfg.get("base_url"))
+                try:
+                    content, _ctype = client.download_file(
+                        str(fresh_imgbed["url"]),
+                        max_bytes=settings.max_upload_bytes,
+                        allow_auth=allow_auth,
+                    )
+                except ImgBedError as exc:
+                    _raise_imgbed_error(exc)
             try:
-                content, _ctype = client.download_file(str(imgbed["url"]), max_bytes=settings.max_upload_bytes)
-            except ImgBedError as exc:
-                _raise_imgbed_error(exc)
-        try:
-            restored_fields = restore_asset_image_bytes(asset, content)
-        except ValueError as exc:
-            raise APIError("IMGBED_INVALID_IMAGE", str(exc), 422) from exc
-        except OSError as exc:
-            raise APIError("LOCAL_STORAGE_WRITE_FAILED", f"写入本地文件失败：{exc}", 500) from exc
-        updated = st.update("assets", asset["id"], restored_fields, user["id"])
-        delete_pinned_thumb(asset)
-        return updated, len(content)
+                restored_fields = restore_asset_image_bytes(fresh_asset, content)
+            except ValueError as exc:
+                raise APIError("IMGBED_INVALID_IMAGE", str(exc), 422) from exc
+            except OSError as exc:
+                raise APIError("LOCAL_STORAGE_WRITE_FAILED", f"写入本地文件失败：{exc}", 500) from exc
+            updated = st.update("assets", fresh_asset["id"], restored_fields, user["id"])
+            delete_pinned_thumb(fresh_asset)
+            return updated, True, len(content)
 
-    updated, restored_bytes = await asyncio.to_thread(_run)
+    updated, did_pull, restored_bytes = await asyncio.to_thread(_run)
+    if not did_pull:
+        return ok({"asset": public_asset(updated), "pulled": False, "already_local": True}, request)
     return ok(
         {
             "asset": public_asset(updated),
@@ -647,27 +768,79 @@ async def batch_delete_assets_from_imgbed(
         if to_delete:
             if force_unlink:
                 for a in to_delete:
-                    updated = st.update("assets", a["id"], {"imgbed": None}, user["id"])
-                    updated_assets.append(public_asset(updated))
-                    results.append({
-                        "asset_id": a["id"],
-                        "filename": str(a.get("filename") or a["id"]),
-                        "status": "deleted",
-                        "existed": False,
-                    })
-            else:
-                with _open_client(st, user["id"]) as (client, _cfg):
-                    for a in to_delete:
-                        fname = str(a.get("filename") or a["id"])
-                        try:
-                            res = client.delete_file(str(a["imgbed"]["remote_id"]))
-                            updated = st.update("assets", a["id"], {"imgbed": None}, user["id"])
-                            updated_assets.append(public_asset(updated))
+                    fname = str(a.get("filename") or a["id"])
+                    with asset_mutation_lock(user["id"], str(a["id"])):
+                        fresh = st.get("assets", a["id"], user["id"])
+                        fresh_imgbed = fresh.get("imgbed") if isinstance(fresh, dict) else None
+                        if not isinstance(fresh_imgbed, dict) or not fresh_imgbed.get("remote_id"):
                             results.append({
                                 "asset_id": a["id"],
                                 "filename": fname,
-                                "status": "deleted",
-                                "existed": bool(res.get("existed", True)),
+                                "status": "skipped",
+                                "reason": "未上传图床",
+                            })
+                            continue
+                        if fresh.get("local_offloaded") is True and not confirm_data_loss:
+                            results.append({
+                                "asset_id": a["id"],
+                                "filename": fname,
+                                "status": "failed",
+                                "reason": "本地原图已清理，从图床解除关联后原图将永久丢失，请确认后重试。",
+                            })
+                            continue
+                        updated = st.update("assets", fresh["id"], {"imgbed": None}, user["id"])
+                        updated_assets.append(public_asset(updated))
+                        results.append({
+                            "asset_id": fresh["id"],
+                            "filename": fname,
+                            "status": "deleted",
+                            "existed": False,
+                        })
+            else:
+                with _open_client(st, user["id"]) as (client, cfg):
+                    for a in to_delete:
+                        fname = str(a.get("filename") or a["id"])
+                        try:
+                            with asset_mutation_lock(user["id"], str(a["id"])):
+                                fresh = st.get("assets", a["id"], user["id"])
+                                fresh_imgbed = fresh.get("imgbed") if isinstance(fresh, dict) else None
+                                if not isinstance(fresh_imgbed, dict) or not fresh_imgbed.get("remote_id"):
+                                    results.append({
+                                        "asset_id": a["id"],
+                                        "filename": fname,
+                                        "status": "skipped",
+                                        "reason": "未上传图床",
+                                    })
+                                    continue
+                                if fresh.get("local_offloaded") is True and not confirm_data_loss:
+                                    results.append({
+                                        "asset_id": a["id"],
+                                        "filename": fname,
+                                        "status": "failed",
+                                        "reason": "本地原图已清理，从图床删除后原图将永久丢失，请确认后重试。",
+                                    })
+                                    continue
+                                _assert_matching_site(
+                                    fresh_imgbed,
+                                    cfg,
+                                    action_label="远端删除",
+                                    allow_force_unlink_hint=True,
+                                )
+                                res = client.delete_file(str(fresh_imgbed["remote_id"]))
+                                updated = st.update("assets", fresh["id"], {"imgbed": None}, user["id"])
+                                updated_assets.append(public_asset(updated))
+                                results.append({
+                                    "asset_id": fresh["id"],
+                                    "filename": fname,
+                                    "status": "deleted",
+                                    "existed": bool(res.get("existed", True)),
+                                })
+                        except APIError as exc:
+                            results.append({
+                                "asset_id": a["id"],
+                                "filename": fname,
+                                "status": "failed",
+                                "reason": exc.message,
                             })
                         except ImgBedError as exc:
                             results.append({

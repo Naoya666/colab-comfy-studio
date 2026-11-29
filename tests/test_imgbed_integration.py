@@ -463,3 +463,256 @@ def test_batch_imgbed_upload_and_delete(imgbed_env):
     assert bd["deleted_count"] == 2
     assert bd["skipped_count"] == 1
     assert bd["failed_count"] == 0
+
+
+def test_download_and_verify_do_not_leak_token_cross_origin():
+    seen: list[tuple[str, str | None]] = []
+    png_raw = _make_png_with_workflow_and_color()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append((str(request.url), request.headers.get("authorization")))
+        return httpx.Response(200, content=png_raw, headers={"content-type": "image/png"})
+
+    with CloudFlareImgBedClient(
+        "https://imgbed-admin.example.com",
+        "super-secret-mgmt-token",
+        transport=httpx.MockTransport(handler),
+    ) as client:
+        # Cross-origin download must NOT carry Authorization header.
+        data, _ctype = client.download_file("https://cdn.other-domain.example/file/a.png", max_bytes=10 * 1024 * 1024)
+        assert data == png_raw
+        # Cross-origin verification must NOT carry Authorization header.
+        assert client.verify_file_exists("https://cdn.other-domain.example/file/a.png") is True
+        # Same-origin download carries Authorization only when allow_auth=True.
+        client.download_file("https://imgbed-admin.example.com/file/b.png", max_bytes=10 * 1024 * 1024)
+        client.download_file(
+            "https://imgbed-admin.example.com/file/c.png",
+            max_bytes=10 * 1024 * 1024,
+            allow_auth=False,
+        )
+
+    assert seen == [
+        ("https://cdn.other-domain.example/file/a.png", None),
+        ("https://cdn.other-domain.example/file/a.png", None),
+        ("https://imgbed-admin.example.com/file/b.png", "Bearer super-secret-mgmt-token"),
+        ("https://imgbed-admin.example.com/file/c.png", None),
+    ]
+
+
+def test_switching_imgbed_site_blocks_move_and_delete_on_new_site(imgbed_env, monkeypatch):
+    client, store, _data_dir, headers, _default_fake = imgbed_env
+    site_a = FakeImgBedServer(expected_token="token-site-a", base_url="https://site-a.example.com")
+    site_b = FakeImgBedServer(expected_token="token-site-b", base_url="https://site-b.example.com")
+    servers = {
+        "site-a.example.com": site_a,
+        "site-b.example.com": site_b,
+    }
+
+    def routed_handler(request: httpx.Request) -> httpx.Response:
+        target = servers.get(request.url.host or "")
+        assert target is not None, f"Unexpected host {request.url.host}"
+        return target._handle(request)
+
+    def _factory(base_url: str, api_token: str) -> CloudFlareImgBedClient:
+        return CloudFlareImgBedClient(base_url, api_token, transport=httpx.MockTransport(routed_handler))
+
+    monkeypatch.setattr(imgbed_routes, "_client_factory", _factory)
+
+    # 1. Configure Site A and upload an asset.
+    assert client.put(
+        "/api/settings/imgbed",
+        headers=headers,
+        json={
+            "base_url": "https://site-a.example.com",
+            "api_token": "token-site-a",
+            "default_root_folder": "colab-studio",
+        },
+    ).status_code == 200
+
+    proj = store.create("projects", "owner", {"title": "切换测试"})
+    png_raw = _make_png_with_workflow_and_color()
+    asset = save_asset(store, "owner", proj["id"], png_raw, "hero.png", source_job_id="job-a")
+    r_up = client.post(
+        f"/api/assets/{asset['id']}/imgbed/upload",
+        headers=headers,
+        json={"mode": "original", "sub_folder": "sub"},
+    )
+    assert r_up.status_code == 200, r_up.text
+    remote_id = r_up.json()["data"]["asset"]["imgbed"]["remote_id"]
+    assert remote_id in site_a.files
+
+    # Seed an unrelated file with the exact same remote_id on Site B.
+    site_b.files[remote_id] = (b"unrelated-site-b-file", "image/png")
+
+    # 2. Switch ImgBed config to Site B.
+    assert client.put(
+        "/api/settings/imgbed",
+        headers=headers,
+        json={
+            "base_url": "https://site-b.example.com",
+            "api_token": "token-site-b",
+            "default_root_folder": "colab-studio",
+        },
+    ).status_code == 200
+
+    # Move must be blocked so Site B's file is not touched.
+    r_move = client.post(
+        f"/api/assets/{asset['id']}/imgbed/move",
+        headers=headers,
+        json={"sub_folder": "other"},
+    )
+    assert r_move.status_code == 409
+    assert r_move.json()["error"]["code"] == "IMGBED_SITE_MISMATCH"
+    assert remote_id in site_b.files
+
+    # Single delete must be blocked and leave both Site A and Site B intact.
+    r_del = client.delete(f"/api/assets/{asset['id']}/imgbed", headers=headers)
+    assert r_del.status_code == 409
+    assert r_del.json()["error"]["code"] == "IMGBED_SITE_MISMATCH"
+    assert remote_id in site_b.files
+    assert remote_id in site_a.files
+
+    # Batch delete must also fail the mismatched item without deleting Site B's file.
+    r_bdel = client.post(
+        "/api/assets/batch-imgbed-delete",
+        headers=headers,
+        json={"asset_ids": [asset["id"]], "confirm_data_loss": False},
+    )
+    assert r_bdel.status_code == 200, r_bdel.text
+    bdel = r_bdel.json()["data"]
+    assert bdel["deleted_count"] == 0
+    assert bdel["failed_count"] == 1
+    assert "不一致" in bdel["results"][0]["reason"]
+    assert remote_id in site_b.files
+
+    # Pulling the old Site A image while Site B is configured must NOT leak Site B's token to Site A.
+    store.update("assets", asset["id"], {"local_offloaded": True}, "owner")
+    asset_path(asset).unlink()
+    site_a.requests.clear()
+    r_pull = client.post(f"/api/assets/{asset['id']}/imgbed/pull-local", headers=headers)
+    assert r_pull.status_code == 200, r_pull.text
+    assert len(site_a.requests) == 1
+    assert site_a.requests[0]["auth"] == ""
+
+    # Force unlink cleans up local binding without requesting Site B.
+    site_b.requests.clear()
+    r_unlink = client.delete(f"/api/assets/{asset['id']}/imgbed?force_unlink=true", headers=headers)
+    assert r_unlink.status_code == 200
+    assert r_unlink.json()["data"]["asset"]["imgbed"] is None
+    assert site_b.requests == []
+    assert remote_id in site_b.files
+
+
+def test_local_cleanup_skips_asset_when_remote_copy_missing(imgbed_env):
+    client, store, _data_dir, headers, fake = imgbed_env
+    _configure_imgbed(client, headers, root_folder="colab-studio")
+
+    proj = store.create("projects", "owner", {"title": "远端校验"})
+    png_raw = _make_png_with_workflow_and_color()
+    alive_asset = save_asset(store, "owner", proj["id"], png_raw, "alive.png", source_job_id="j-alive")
+    gone_asset = save_asset(store, "owner", proj["id"], png_raw, "gone.png", source_job_id="j-gone")
+
+    r1 = client.post(f"/api/assets/{alive_asset['id']}/imgbed/upload", headers=headers, json={"mode": "original"})
+    r2 = client.post(f"/api/assets/{gone_asset['id']}/imgbed/upload", headers=headers, json={"mode": "original"})
+    assert r1.status_code == 200 and r2.status_code == 200
+    gone_remote_id = r2.json()["data"]["asset"]["imgbed"]["remote_id"]
+
+    # Simulate external deletion of the remote copy on CloudFlare-ImgBed.
+    fake.files.pop(gone_remote_id)
+
+    r_exec = client.post(
+        "/api/gpu/storage/local/cleanup",
+        headers=headers,
+        json={"action": "uploaded_local_originals", "confirmed": True},
+    )
+    assert r_exec.status_code == 200, r_exec.text
+    data = r_exec.json()["data"]
+    assert data["deleted_count"] == 1
+    assert data["skipped_count"] == 1
+    assert any("远端图床校验未通过" in reason for reason in data["skipped_reasons"])
+
+    # Alive asset was offloaded, whereas vanished asset kept its local original intact.
+    assert not asset_path(alive_asset).exists()
+    assert asset_path(gone_asset).is_file()
+    fresh_gone = store.get("assets", gone_asset["id"], "owner")
+    assert fresh_gone.get("local_offloaded") is not True
+
+
+@pytest.mark.parametrize("first_actor", ["delete", "cleanup"])
+def test_concurrent_imgbed_delete_and_local_cleanup_never_lose_both_copies(imgbed_env, monkeypatch, first_actor):
+    import threading
+
+    from app.local_storage import execute_local_storage_cleanup
+
+    client, store, _data_dir, headers, fake = imgbed_env
+    _configure_imgbed(client, headers, root_folder="colab-studio")
+
+    proj = store.create("projects", "owner", {"title": "并发保护"})
+    png_raw = _make_png_with_workflow_and_color()
+    asset = save_asset(store, "owner", proj["id"], png_raw, "race.png", source_job_id="j-race")
+
+    r_up = client.post(f"/api/assets/{asset['id']}/imgbed/upload", headers=headers, json={"mode": "original"})
+    assert r_up.status_code == 200, r_up.text
+    remote_id = r_up.json()["data"]["asset"]["imgbed"]["remote_id"]
+
+    entered_first = threading.Event()
+    release_first = threading.Event()
+    orig_delete_file = CloudFlareImgBedClient.delete_file
+    orig_verify = CloudFlareImgBedClient.verify_file_exists
+
+    if first_actor == "delete":
+        def slow_delete(self, rid: str):
+            entered_first.set()
+            release_first.wait(timeout=5)
+            return orig_delete_file(self, rid)
+
+        monkeypatch.setattr(CloudFlareImgBedClient, "delete_file", slow_delete)
+    else:
+        def slow_verify(self, url: str, *, allow_auth: bool = True):
+            entered_first.set()
+            release_first.wait(timeout=5)
+            return orig_verify(self, url, allow_auth=allow_auth)
+
+        monkeypatch.setattr(CloudFlareImgBedClient, "verify_file_exists", slow_verify)
+
+    outcomes: dict[str, object] = {}
+
+    def run_delete():
+        outcomes["delete"] = client.delete(f"/api/assets/{asset['id']}/imgbed", headers=headers)
+
+    def run_cleanup():
+        outcomes["cleanup"] = execute_local_storage_cleanup(
+            store,
+            "owner",
+            action="uploaded_local_originals",
+        )
+
+    t_first = threading.Thread(target=run_delete if first_actor == "delete" else run_cleanup)
+    t_second = threading.Thread(target=run_cleanup if first_actor == "delete" else run_delete)
+
+    t_first.start()
+    assert entered_first.wait(timeout=5), "First actor did not enter critical section"
+    t_second.start()
+    time.sleep(0.05)  # Give second actor time to contend on asset_mutation_lock
+    release_first.set()
+    t_first.join(timeout=10)
+    t_second.join(timeout=10)
+
+    del_resp = outcomes["delete"]
+    cleanup_res = outcomes["cleanup"]
+    local_exists = asset_path(asset).is_file()
+    remote_exists = remote_id in fake.files
+
+    # Under no interleaving may both copies be deleted without confirm_data_loss=true.
+    assert local_exists or remote_exists
+    if first_actor == "delete":
+        assert del_resp.status_code == 200
+        assert cleanup_res["deleted_count"] == 0
+        assert local_exists is True
+        assert remote_exists is False
+    else:
+        assert cleanup_res["deleted_count"] == 1
+        assert del_resp.status_code == 409
+        assert del_resp.json()["error"]["code"] == "IMGBED_DATA_LOSS_CONFIRM_REQUIRED"
+        assert local_exists is False
+        assert remote_exists is True

@@ -4,12 +4,15 @@ import hashlib
 import io
 import mimetypes
 import re
+import threading
 import uuid
+from contextlib import contextmanager
 from pathlib import Path
 
 from PIL import Image
 
 from .config import settings
+from .filelocks import file_lock
 
 ALLOWED = {
     "image/png",
@@ -107,6 +110,40 @@ def delete_asset_file(asset):
 
 
 _SAFE_ASSET_TOKEN_RE = re.compile(r"[^A-Za-z0-9_-]+")
+_ASSET_LOCKS_GUARD = threading.Lock()
+_ASSET_LOCKS: dict[tuple[str, str], tuple[threading.Lock, int]] = {}
+
+
+@contextmanager
+def asset_mutation_lock(owner_id: str, asset_id: str):
+    """Serialize mutations to an asset's local file, offload flag, and remote ImgBed binding."""
+    key = (str(owner_id or ""), str(asset_id or ""))
+    with _ASSET_LOCKS_GUARD:
+        entry = _ASSET_LOCKS.get(key)
+        if entry is None:
+            lock = threading.Lock()
+            _ASSET_LOCKS[key] = (lock, 1)
+        else:
+            lock, refcount = entry
+            _ASSET_LOCKS[key] = (lock, refcount + 1)
+    try:
+        with lock:
+            locks_dir = (settings.data_dir / ".locks" / "assets").resolve()
+            locks_dir.mkdir(parents=True, exist_ok=True)
+            digest = hashlib.sha256(f"{key[0]}:{key[1]}".encode("utf-8")).hexdigest()[:40]
+            lock_path = locks_dir / f"{digest}.lock"
+            with lock_path.open("a+") as handle:
+                with file_lock(handle):
+                    yield
+    finally:
+        with _ASSET_LOCKS_GUARD:
+            entry = _ASSET_LOCKS.get(key)
+            if entry is not None:
+                cur_lock, refcount = entry
+                if refcount <= 1:
+                    _ASSET_LOCKS.pop(key, None)
+                else:
+                    _ASSET_LOCKS[key] = (cur_lock, refcount - 1)
 
 
 def pinned_thumb_dir() -> Path:

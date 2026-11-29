@@ -24,6 +24,13 @@ def native_health(monkeypatch):
     def handler(request):
         paths.append(request.url.path)
         if request.url.path == "/queue":
+            q_failure = state.get("queue_failure")
+            if isinstance(q_failure, int):
+                return httpx.Response(q_failure)
+            if q_failure == "malformed":
+                return httpx.Response(200, json={"unexpected": True})
+            if q_failure:
+                raise q_failure("queue offline", request=request)
             return httpx.Response(200, json={"queue_running": [], "queue_pending": []})
         assert request.url.path == "/studio_native/state"
         failure = state.get("failure")
@@ -31,7 +38,8 @@ def native_health(monkeypatch):
             return httpx.Response(failure)
         if failure:
             raise failure("offline", request=request)
-        return httpx.Response(200, json=state)
+        payload = {k: v for k, v in state.items() if k not in {"failure", "queue_failure"}}
+        return httpx.Response(200, json=payload)
 
     client = httpx.Client
     monkeypatch.setenv("GPU_REAL_ENABLED", "1")
@@ -158,3 +166,38 @@ def test_confirmed_plugin_failure_alerts_immediately(native_health, monkeypatch,
     state.update(busy=False, plugins={"manifest": new_manifest, "durable": True})
     assert poll(1_002)["native_plugin_sync_error"] is None
     assert repo.store.get("settings", mirror_key, "owner")["manifest"] == new_manifest
+
+
+@pytest.mark.parametrize("queue_failure", [502, httpx.ReadTimeout, "malformed"])
+def test_queue_failure_alerts_after_ten_continuous_minutes_when_state_is_healthy(native_health, queue_failure, caplog):
+    _, state, alerts, poll = native_health
+    caplog.set_level("INFO", logger="studio.native")
+    state["queue_failure"] = queue_failure
+
+    assert poll(1_000)["native_unknown_since"] == 1_000
+    assert "operation=/queue" in caplog.text
+    poll(1_599)
+    assert alerts == []
+
+    # Recovery clears the unknown timer before the 10-minute alert threshold.
+    state.pop("queue_failure")
+    assert poll(1_600)["native_unknown_since"] is None
+
+    # A sustained 10-minute /queue outage triggers tunnel_unknown even though /studio_native/state is 200.
+    state["queue_failure"] = queue_failure
+    poll(1_601)
+    poll(2_200)
+    assert alerts == []
+    poll(2_201)
+    assert [alert["kind"] for alert in alerts] == ["tunnel_unknown"]
+
+
+def test_state_busy_reason_unknown_also_alerts_after_ten_minutes(native_health):
+    _, state, alerts, poll = native_health
+    state.update(busy=True, busy_reason="unknown")
+
+    assert poll(1_000)["native_unknown_since"] == 1_000
+    poll(1_599)
+    assert alerts == []
+    poll(1_600)
+    assert [alert["kind"] for alert in alerts] == ["tunnel_unknown"]

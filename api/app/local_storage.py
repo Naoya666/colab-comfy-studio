@@ -24,6 +24,7 @@ from .gpu.model_library import ACTIVE as ACTIVE_MODEL_DOWNLOAD_STATES
 from .gpu.model_library import transfer_lock
 from .gpu.repository import Repository
 from .storage import (
+    asset_mutation_lock,
     asset_path,
     create_pinned_thumb_from_path,
     delete_asset_file,
@@ -897,6 +898,8 @@ def execute_local_storage_cleanup(
                 skipped_count += len(nested)
 
     elif action == "uploaded_local_originals":
+        from .imgbed_routes import open_optional_client, verify_asset_remote_copy
+
         targets, protected_skipped = _select_uploaded_local_targets(state, project_id=pid)
         skipped_count += protected_skipped
         if protected_skipped > 0:
@@ -913,41 +916,57 @@ def execute_local_storage_cleanup(
             else {"protected_asset_ids": set()}
         )
         fresh_protected = fresh_protections["protected_asset_ids"]
-        for asset, fp, sz in targets:
-            try:
-                if str(asset["id"]) in fresh_protected:
+        remote_unverified_skipped = 0
+        with open_optional_client(st, owner_id) as client_bundle:
+            for asset, fp, sz in targets:
+                try:
+                    if str(asset["id"]) in fresh_protected:
+                        skipped_count += 1
+                        continue
+                    with asset_mutation_lock(owner_id, str(asset["id"])):
+                        fresh_asset = st.get("assets", asset["id"], owner_id)
+                        if (
+                            fresh_asset is None
+                            or fresh_asset.get("local_offloaded") is True
+                            or not _is_uploaded_imgbed_image(fresh_asset)
+                            or not fp.is_file()
+                        ):
+                            skipped_count += 1
+                            continue
+                        if not verify_asset_remote_copy(
+                            st,
+                            owner_id,
+                            fresh_asset,
+                            client_bundle=client_bundle,
+                        ):
+                            skipped_count += 1
+                            remote_unverified_skipped += 1
+                            continue
+                        # Step 1: persist protected WebP thumbnail BEFORE removing local original.
+                        thumb_fp = create_pinned_thumb_from_path(fresh_asset, fp)
+                        thumb_size, _ = _safe_stat_size(thumb_fp)
+                        # Step 2: mark offloaded in DB before unlinking original.
+                        st.update(
+                            "assets",
+                            asset["id"],
+                            {
+                                "local_offloaded": True,
+                                "local_offloaded_at": utc_isoformat(utcnow()),
+                            },
+                            owner_id,
+                        )
+                        # Step 3: remove local original & duplicate volatile thumb cache.
+                        delete_asset_file(fresh_asset)
+                        _delete_asset_thumbs(fresh_asset)
+                        _prune_empty_dirs(fp.parent, stop_at=owner_assets_root)
+                        deleted_count += 1
+                        freed_bytes += max(0, sz - thumb_size)
+                except (OSError, ValueError, KeyError):
                     skipped_count += 1
-                    continue
-                fresh_asset = st.get("assets", asset["id"], owner_id)
-                if (
-                    fresh_asset is None
-                    or fresh_asset.get("local_offloaded") is True
-                    or not _is_uploaded_imgbed_image(fresh_asset)
-                    or not fp.is_file()
-                ):
-                    skipped_count += 1
-                    continue
-                # Step 1: persist protected WebP thumbnail BEFORE removing local original.
-                thumb_fp = create_pinned_thumb_from_path(fresh_asset, fp)
-                thumb_size, _ = _safe_stat_size(thumb_fp)
-                # Step 2: mark offloaded in DB before unlinking original.
-                st.update(
-                    "assets",
-                    asset["id"],
-                    {
-                        "local_offloaded": True,
-                        "local_offloaded_at": utc_isoformat(utcnow()),
-                    },
-                    owner_id,
-                )
-                # Step 3: remove local original & duplicate volatile thumb cache.
-                delete_asset_file(fresh_asset)
-                _delete_asset_thumbs(fresh_asset)
-                _prune_empty_dirs(fp.parent, stop_at=owner_assets_root)
-                deleted_count += 1
-                freed_bytes += max(0, sz - thumb_size)
-            except (OSError, ValueError, KeyError):
-                skipped_count += 1
+        if remote_unverified_skipped > 0:
+            skipped_reasons.append(
+                f"已跳过 {remote_unverified_skipped} 件远端图床校验未通过或已失效的作品，本地原图已保留。"
+            )
 
     else:  # unfavorited_outputs
         targets, protected_skipped = _select_unfavorited_targets(state, older_than_days=days, project_id=pid)
@@ -971,17 +990,18 @@ def execute_local_storage_cleanup(
                 if str(asset["id"]) in fresh_protected:
                     skipped_count += 1
                     continue
-                fresh_asset = st.get("assets", asset["id"], owner_id)
-                if fresh_asset is None or fresh_asset.get("favorite") is True:
-                    skipped_count += 1
-                    continue
-                delete_asset_file(fresh_asset)
-                _delete_asset_thumbs(fresh_asset)
-                delete_pinned_thumb(fresh_asset)
-                st.delete("assets", asset["id"], owner_id)
-                _prune_empty_dirs(fp.parent, stop_at=owner_assets_root)
-                deleted_count += 1
-                freed_bytes += sz
+                with asset_mutation_lock(owner_id, str(asset["id"])):
+                    fresh_asset = st.get("assets", asset["id"], owner_id)
+                    if fresh_asset is None or fresh_asset.get("favorite") is True:
+                        skipped_count += 1
+                        continue
+                    delete_asset_file(fresh_asset)
+                    _delete_asset_thumbs(fresh_asset)
+                    delete_pinned_thumb(fresh_asset)
+                    st.delete("assets", asset["id"], owner_id)
+                    _prune_empty_dirs(fp.parent, stop_at=owner_assets_root)
+                    deleted_count += 1
+                    freed_bytes += sz
             except (OSError, KeyError):
                 skipped_count += 1
 

@@ -1411,14 +1411,20 @@ def protect_lease(repo, lease, clock=time.time, *, check_remote=True, provider_f
             except (httpx.HTTPError, ValueError, APIError) as exc:
                 state_payload = None
                 _log_native_health_failure(lease, "/studio_native/state", started, exc)
-            tunnel_unknown = state_payload is None
             if state_payload is not None:
                 plugin_status, plugin_error = _plugin_sync_health(repo, lease, shared_client, state_payload)
             # The queue can still show work while the state endpoint is unavailable.
+            queue_started = time.monotonic()
             upstream_status, busy_reason = busy_state_for(
                 repo, lease["owner_id"], client=shared_client,
                 state_payload=state_payload if state_payload is not None else {},
             )
+            if state_payload is not None and upstream_status == "unknown":
+                log.info(
+                    "native_health lease=%s operation=/queue elapsed_s=%.3f reason=%s",
+                    lease["id"], time.monotonic() - queue_started, busy_reason,
+                )
+            tunnel_unknown = state_payload is None or upstream_status == "unknown"
     else:
         if real_enabled:
             plugin_status, plugin_error = _plugin_sync_health(repo, lease)
