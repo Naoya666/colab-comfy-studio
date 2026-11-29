@@ -137,7 +137,7 @@
 .refCheck { position: absolute; top: 4px; right: 4px; display: grid; place-items: center; width: 18px; height: 18px; border-radius: 50%; background: var(--primary); color: var(--on-primary); }
 
 /* ───── 弹层 ───── */
-.dialogBackdrop { position: fixed; inset: 0; z-index: 60; display: flex; align-items: flex-end; justify-content: center; background: var(--overlay); animation: fade 0.15s ease; }
+.dialogBackdrop { position: fixed; inset: 0; z-index: 60; display: flex; align-items: flex-end; justify-content: center; background: var(--overlay); overscroll-behavior: contain; animation: fade 0.15s ease; }
 .dialog {
   width: 100%; max-width: var(--col); max-height: 88dvh; overflow-y: auto; overscroll-behavior: contain; display: grid; grid-template-columns: minmax(0, 1fr); gap: 14px; align-content: start;
   padding: 18px 16px calc(18px + var(--safe-b));
@@ -4051,6 +4051,7 @@
   justify-content: flex-end;
   align-items: flex-end;
   background: var(--overlay);
+  overscroll-behavior: contain;
   animation: fade 0.14s ease;
 }
 .drawer {

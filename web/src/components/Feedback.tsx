@@ -1,4 +1,5 @@
 import { useEffect } from 'react';
+import { createPortal } from 'react-dom';
 import { CheckCircle2, AlertCircle, Info, X } from 'lucide-react';
 import { useBodyScrollLock } from '../lib/modal-scroll-lock';
 import styles from '../gpu.module.css';
@@ -72,7 +73,7 @@ export function ConfirmDialog({
 
   if (!open) return null;
 
-  return (
+  const dialogNode = (
     <div className={styles.dialogBackdrop} role="presentation" onClick={(e) => { e.stopPropagation(); if (!busy) onCancel(); }}>
       <section
         className={styles.dialog}
@@ -99,4 +100,6 @@ export function ConfirmDialog({
       </section>
     </div>
   );
+
+  return typeof document !== 'undefined' ? createPortal(dialogNode, document.body) : dialogNode;
 }

@@ -109,8 +109,13 @@ html, body {
 body {
   overflow-wrap: break-word;
 }
-body[data-modal-open="true"] {
+html[data-modal-open="true"],
+html:has(dialog:modal) {
   overflow: hidden;
+  overscroll-behavior: none;
+}
+html[data-modal-open="true"] {
+  padding-right: var(--modal-scrollbar-compensation, 0px);
 }
 
 button, input, textarea, select { font: inherit; color: inherit; }

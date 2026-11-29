@@ -6,6 +6,7 @@
   place-items: center;
   padding: 16px;
   background: rgb(4 8 16 / 72%);
+  overscroll-behavior: contain;
 }
 
 .dialog {

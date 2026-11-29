@@ -476,6 +476,7 @@
   align-items: flex-end;
   justify-content: center;
   background: var(--overlay);
+  overscroll-behavior: contain;
   animation: fadeBackdrop 0.15s ease;
 }
 

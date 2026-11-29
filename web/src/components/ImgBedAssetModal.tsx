@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   AlertTriangle,
   Cloud,
@@ -199,7 +200,7 @@ export function ImgBedAssetModal({
   const uploadFullPreview = formatImgBedFullPath(rootFolder, subFolder);
   const moveFullPreview = formatImgBedFullPath(rootFolder, moveSubFolder);
 
-  return (
+  const modalNode = (
     <div
       className={styles.dialogBackdrop}
       role="presentation"
@@ -511,4 +512,6 @@ export function ImgBedAssetModal({
       </section>
     </div>
   );
+
+  return typeof document !== 'undefined' ? createPortal(modalNode, document.body) : modalNode;
 }

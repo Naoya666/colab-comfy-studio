@@ -17,19 +17,21 @@ const bundled = await build({
         syncThemeColorMeta,
         initThemeSync,
       } from './src/lib/theme.ts';
+      export { lockModalScroll } from './src/lib/modal-scroll-lock.ts';
     `,
     resolveDir: webRoot,
     sourcefile: 'theme-entry.ts',
     loader: 'ts',
   },
   bundle: true,
+  treeShaking: true,
   format: 'esm',
   write: false,
   platform: 'node',
   logLevel: 'silent',
 });
 
-const { readStoredTheme, applyTheme, syncThemeColorMeta, initThemeSync } = await import(
+const { readStoredTheme, applyTheme, syncThemeColorMeta, initThemeSync, lockModalScroll } = await import(
   'data:text/javascript;base64,' + Buffer.from(bundled.outputFiles[0].text).toString('base64')
 );
 
@@ -92,13 +94,59 @@ test('global styles prevent mobile horizontal overflow, iOS input zoom, sticky c
   assert.match(styles, /html,\s*body\s*\{[\s\S]*overflow-x:\s*clip/);
   assert.doesNotMatch(styles, /body\s*\{[^}]*overflow-wrap:\s*anywhere/);
   assert.match(styles, /body\s*\{[^}]*overflow-wrap:\s*break-word/);
-  assert.match(styles, /body\[data-modal-open="true"\]\s*\{[^}]*overflow:\s*hidden/);
+  assert.doesNotMatch(styles, /body\[data-modal-open="true"\]\s*\{[^}]*overflow:\s*hidden/);
+  assert.match(styles, /html\[data-modal-open="true"\],\s*html:has\(dialog:modal\)\s*\{[^}]*overflow:\s*hidden;[^}]*overscroll-behavior:\s*none/);
+  assert.match(styles, /html\[data-modal-open="true"\]\s*\{[^}]*padding-right:\s*var\(--modal-scrollbar-compensation,\s*0px\)/);
   assert.match(styles, /\.topbar\s*\{[^}]*width:\s*100%/);
   assert.match(styles, /\.mobileSettings\[aria-current="page"\]/);
   assert.match(styles, /details\.foldable\s*\{[^}]*overflow:\s*visible/);
   assert.match(styles, /\.nativeRestartDialog\s*\{[\s\S]*overflow-y:\s*auto[\s\S]*overscroll-behavior:\s*contain/);
   assert.match(styles, /@media\s*\(max-width:\s*799px\)[\s\S]*font-size:\s*16px/);
   assert.match(styles, /\.desktopOnly\s*\{\s*display:\s*none\s*!important;/);
+});
+
+test('lockModalScroll locks documentElement with ref-counted scrollbar compensation and idempotent cleanup', () => {
+  const prevWindow = globalThis.window;
+  const prevDocument = globalThis.document;
+  const props = new Map();
+  let clientWidth = 1265;
+  const root = {
+    dataset: {},
+    get clientWidth() { return clientWidth; },
+    style: {
+      setProperty: (k, v) => { props.set(k, v); },
+      removeProperty: (k) => { props.delete(k); },
+    },
+  };
+  const body = { dataset: {} };
+  globalThis.window = { innerWidth: 1280 };
+  globalThis.document = { documentElement: root, body };
+
+  try {
+    const releaseFirst = lockModalScroll();
+    assert.equal(root.dataset.modalOpen, 'true');
+    assert.equal(body.dataset.modalOpen, undefined);
+    assert.equal(props.get('--modal-scrollbar-compensation'), '15px');
+
+    // Simulate scrollbar disappearing after html becomes overflow: hidden.
+    clientWidth = 1280;
+    const releaseSecond = lockModalScroll();
+    assert.equal(root.dataset.modalOpen, 'true');
+    assert.equal(props.get('--modal-scrollbar-compensation'), '15px');
+
+    // Releasing second modal keeps root locked for the first modal; repeated calls are no-ops.
+    releaseSecond();
+    releaseSecond();
+    assert.equal(root.dataset.modalOpen, 'true');
+    assert.equal(props.get('--modal-scrollbar-compensation'), '15px');
+
+    releaseFirst();
+    assert.equal(root.dataset.modalOpen, undefined);
+    assert.equal(props.has('--modal-scrollbar-compensation'), false);
+  } finally {
+    globalThis.window = prevWindow;
+    globalThis.document = prevDocument;
+  }
 });
 
 test('gpu.module.css fixes mobile stepper clipping, filter chip collapse, lightbox fallback, toast placement, and touch targets', () => {
@@ -175,4 +223,14 @@ test('TSX components implement mobile lightbox fallback, scroll lock, touch dism
 
   const wizard = readSrc('src/components/NativeSetupWizard.tsx');
   assert.match(wizard, /styles\.segmentedStackMobile/);
+
+  const imgbedModal = readSrc('src/components/ImgBedAssetModal.tsx');
+  assert.match(imgbedModal, /createPortal\(/);
+
+  const feedback = readSrc('src/components/Feedback.tsx');
+  assert.match(feedback, /createPortal\(/);
+
+  const gpuCss = readSrc('src/gpu.module.css');
+  assert.match(gpuCss, /\.dialogBackdrop\s*\{[^}]*overscroll-behavior:\s*contain/);
+  assert.match(gpuCss, /\.drawerBackdrop\s*\{[^}]*overscroll-behavior:\s*contain/);
 });
