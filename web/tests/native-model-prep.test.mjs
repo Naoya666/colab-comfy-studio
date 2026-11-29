@@ -20,6 +20,13 @@ const bundled = await build({
         formatMiB,
         formatKiB,
         formatDuration,
+        applyPrefsToWorkflows,
+        sortDriveWorkflows,
+        filterDriveWorkflows,
+        summarizeWorkflowCounts,
+        isBackupOrTestWorkflow,
+        matchCategoryByName,
+        formatRelativePreparedAt,
       } from './src/lib/native-model-prep.ts';
     `,
     resolveDir: webRoot,
@@ -42,6 +49,13 @@ const {
   formatMiB,
   formatKiB,
   formatDuration,
+  applyPrefsToWorkflows,
+  sortDriveWorkflows,
+  filterDriveWorkflows,
+  summarizeWorkflowCounts,
+  isBackupOrTestWorkflow,
+  matchCategoryByName,
+  formatRelativePreparedAt,
 } = await import('data:text/javascript;base64,' + Buffer.from(bundled.outputFiles[0].text).toString('base64'));
 
 test('formatModelCategoryBadge maps ComfyUI directories to short uppercase badges', () => {
@@ -182,13 +196,140 @@ test('formatting helpers render compact sizes and durations', () => {
   assert.equal(formatDuration(75), '1m 15s');
 });
 
-test('NativeModelPreparation uses custom progress bars and internal scrollable list', () => {
+test('NativeModelPreparation uses custom progress bars, filterable workflow list, and manage dialog', () => {
   const tsx = readSrc('src/components/NativeModelPreparation.tsx');
   const css = readSrc('src/components/NativeModelPreparation.module.css');
+  const wsTsx = readSrc('src/components/NativeWorkspaceManager.tsx');
 
   assert.equal(tsx.includes('<progress'), false);
   assert.match(tsx, /role="progressbar"/);
   assert.match(tsx, /formatModelCategoryBadge/);
   assert.match(tsx, /sortPreparedModels/);
+  assert.match(tsx, /NativeWorkflowManageDialog/);
+  assert.match(tsx, /role="listbox"/);
+  assert.match(wsTsx, /NativeWorkflowManageDialog/);
   assert.match(css, /\.modelList\s*\{[^}]*max-height:\s*\d+px;[^}]*overflow-y:\s*auto;/s);
+  assert.match(css, /\.wfList\s*\{[^}]*max-height:\s*\d+px;[^}]*overflow-y:\s*auto;/s);
+});
+
+test('sortDriveWorkflows defaults to favorites first, then last_prepared_at desc, then modified_at desc', () => {
+  const items = [
+    { source: 'comfy', path: 'd-never-newest.json', size: 100, modified_at: 400, favorite: false, last_prepared_at: null },
+    { source: 'comfy', path: 'c-prepped-old.json', size: 100, modified_at: 100, favorite: false, last_prepared_at: 200 },
+    { source: 'comfy', path: 'b-fav-never.json', size: 100, modified_at: 50, favorite: true, last_prepared_at: null },
+    { source: 'comfy', path: 'a-fav-prepped.json', size: 100, modified_at: 10, favorite: true, last_prepared_at: 150 },
+    { source: 'comfy', path: 'e-prepped-new.json', size: 100, modified_at: 20, favorite: false, last_prepared_at: 300 },
+  ];
+
+  assert.deepEqual(
+    sortDriveWorkflows(items, 'recent_prep').map((x) => x.path),
+    [
+      'a-fav-prepped.json',
+      'b-fav-never.json',
+      'e-prepped-new.json',
+      'c-prepped-old.json',
+      'd-never-newest.json',
+    ],
+  );
+  assert.deepEqual(
+    sortDriveWorkflows(items, 'modified').map((x) => x.path),
+    [
+      'd-never-newest.json',
+      'c-prepped-old.json',
+      'b-fav-never.json',
+      'e-prepped-new.json',
+      'a-fav-prepped.json',
+    ],
+  );
+  assert.deepEqual(
+    sortDriveWorkflows(items, 'name').map((x) => x.path),
+    [
+      'a-fav-prepped.json',
+      'b-fav-never.json',
+      'c-prepped-old.json',
+      'd-never-newest.json',
+      'e-prepped-new.json',
+    ],
+  );
+});
+
+test('filterDriveWorkflows and summarizeWorkflowCounts respect hidden, category, favorites, and search', () => {
+  const items = [
+    { source: 'comfy', path: 'Anima-Base.json', size: 100, modified_at: 10, category: 'Anima', favorite: true, hidden: false },
+    { source: 'comfy', path: 'Anima-原始备份.json', size: 100, modified_at: 9, category: 'Anima', favorite: false, hidden: true },
+    { source: 'comfy', path: 'Krea2-Turbo.json', size: 100, modified_at: 8, category: 'Krea2', favorite: false, hidden: false },
+    { source: 'warmup', path: 'misc.json', size: 100, modified_at: 7, category: null, favorite: false, hidden: false },
+  ];
+
+  const counts = summarizeWorkflowCounts(items, ['Anima', 'Krea2']);
+  assert.equal(counts.totalAll, 4);
+  assert.equal(counts.totalVisible, 3);
+  assert.equal(counts.hiddenCount, 1);
+  assert.equal(counts.favoriteCount, 1);
+  assert.equal(counts.uncategorizedCount, 1);
+  assert.equal(counts.byCategory.Anima, 1);
+  assert.equal(counts.byCategory.Krea2, 1);
+
+  assert.deepEqual(
+    filterDriveWorkflows(items, { category: 'Anima', showHidden: false }).map((x) => x.path),
+    ['Anima-Base.json'],
+  );
+  assert.deepEqual(
+    filterDriveWorkflows(items, { category: 'Anima', showHidden: true }).map((x) => x.path),
+    ['Anima-Base.json', 'Anima-原始备份.json'],
+  );
+  assert.deepEqual(
+    filterDriveWorkflows(items, { hiddenOnly: true }).map((x) => x.path),
+    ['Anima-原始备份.json'],
+  );
+  assert.deepEqual(
+    filterDriveWorkflows(items, { category: '__favorites__' }).map((x) => x.path),
+    ['Anima-Base.json'],
+  );
+  assert.deepEqual(
+    filterDriveWorkflows(items, { category: '__uncategorized__' }).map((x) => x.path),
+    ['misc.json'],
+  );
+  assert.deepEqual(
+    filterDriveWorkflows(items, { query: 'krea2' }).map((x) => x.path),
+    ['Krea2-Turbo.json'],
+  );
+});
+
+test('isBackupOrTestWorkflow and matchCategoryByName handle real-world workflow names', () => {
+  assert.equal(isBackupOrTestWorkflow('Anima-Base-手绘草稿2风格-原始备份.json'), true);
+  assert.equal(isBackupOrTestWorkflow('l4-acceptance-20261117.json'), true);
+  assert.equal(isBackupOrTestWorkflow('Krea2-Turbo-电影感厚涂-二阶段高清.json'), false);
+
+  const cats = ['Anima', 'Anima×Illustrious', 'Krea2'];
+  assert.equal(matchCategoryByName('Anima × Illustrious - 日式清新风2.json', cats), 'Anima×Illustrious');
+  assert.equal(matchCategoryByName('Anima-MiaoMiaoHarem 1.2.json', cats), 'Anima');
+  assert.equal(matchCategoryByName('Krea2-RedCraft-极光旧梦.json', cats), 'Krea2');
+  assert.equal(matchCategoryByName('KonyaKarasue-BA-vPred.json', cats), null);
+});
+
+test('applyPrefsToWorkflows and formatRelativePreparedAt behave accurately', () => {
+  const base = [
+    { source: 'comfy', path: 'a.json', size: 10, modified_at: 100 },
+    { source: 'comfy', path: 'b.json', size: 10, modified_at: 90 },
+  ];
+  const merged = applyPrefsToWorkflows(base, {
+    categories: ['Anima'],
+    items: {
+      'comfy:a.json': { category: 'Anima', hidden: true, favorite: true, last_prepared_at: 1700000000 },
+      'comfy:b.json': { category: 'DeletedCat', hidden: false, favorite: false, last_prepared_at: null },
+    },
+  });
+  assert.equal(merged[0].category, 'Anima');
+  assert.equal(merged[0].hidden, true);
+  assert.equal(merged[0].favorite, true);
+  assert.equal(merged[0].last_prepared_at, 1700000000);
+  assert.equal(merged[1].category, null);
+
+  const nowMs = 1_795_934_400_000;
+  assert.equal(formatRelativePreparedAt(null, nowMs), '未预热');
+  assert.equal(formatRelativePreparedAt(nowMs / 1000 - 20, nowMs), '刚刚预热');
+  assert.equal(formatRelativePreparedAt(nowMs / 1000 - 15 * 60, nowMs), '15 分钟前');
+  assert.equal(formatRelativePreparedAt(nowMs / 1000 - 3 * 3600, nowMs), '3 小时前');
+  assert.equal(formatRelativePreparedAt(nowMs / 1000 - 2 * 86400, nowMs), '2 天前');
 });

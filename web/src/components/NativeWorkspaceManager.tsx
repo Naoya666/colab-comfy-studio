@@ -2,6 +2,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Archive,
   ArrowLeft,
+  EyeOff,
+  FolderKanban,
   HardDrive,
   History,
   Loader2,
@@ -9,10 +11,17 @@ import {
   RefreshCw,
   RotateCcw,
   ShieldAlert,
+  Star,
   Trash2,
   Workflow,
 } from 'lucide-react';
 import { apiFetch, apiMessage, cancelRecoveryPlan } from '../lib/gpu-api';
+import {
+  workflowItemKey,
+  type DriveWorkflowItem,
+  type WorkflowPrefsResponse,
+} from '../lib/native-model-prep';
+import { NativeWorkflowManageDialog } from './NativeWorkflowManageDialog';
 import {
   computeNewlyOrphanedPlugins,
   defaultLinkedPluginSelection,
@@ -78,6 +87,8 @@ export function NativeWorkspaceManager({
 
   // Workflows tab state
   const [selectedWfs, setSelectedWfs] = useState<Record<string, boolean>>({});
+  const [wfCategoryFilter, setWfCategoryFilter] = useState<string>('__all__');
+  const [wfManageOpen, setWfManageOpen] = useState(false);
   const [wfModalAction, setWfModalAction] = useState<'archive' | 'trash' | null>(null);
   const [linkedPluginAction, setLinkedPluginAction] = useState<'disable' | 'remove'>('disable');
   const [linkedPluginSelection, setLinkedPluginSelection] = useState<Record<string, boolean>>({});
@@ -122,6 +133,80 @@ export function NativeWorkspaceManager({
   }, [load]);
 
   const writable = Boolean(data?.offline_writable && data?.drive_connected);
+
+  const workflowCategories = useMemo(() => data?.workflow_categories || [], [data?.workflow_categories]);
+
+  useEffect(() => {
+    if (
+      wfCategoryFilter !== '__all__' &&
+      wfCategoryFilter !== '__favorites__' &&
+      wfCategoryFilter !== '__hidden__' &&
+      wfCategoryFilter !== '__uncategorized__' &&
+      !workflowCategories.includes(wfCategoryFilter)
+    ) {
+      setWfCategoryFilter('__all__');
+    }
+  }, [workflowCategories, wfCategoryFilter]);
+
+  const manageableWorkflows = useMemo<DriveWorkflowItem[]>(() => {
+    if (!data) return [];
+    const combined = [...data.workflows.active, ...data.workflows.warmup];
+    return combined
+      .filter((wf): wf is WorkspaceWorkflowItem & { source: 'comfy' | 'warmup' } => wf.source === 'comfy' || wf.source === 'warmup')
+      .map(wf => ({
+        source: wf.source,
+        path: wf.path,
+        size: wf.size_bytes,
+        modified_at: wf.modified_at || 0,
+        category: wf.category ?? null,
+        hidden: Boolean(wf.hidden),
+        favorite: Boolean(wf.favorite),
+        last_prepared_at: wf.last_prepared_at ?? null,
+      }));
+  }, [data]);
+
+  const filteredActiveWorkflows = useMemo(() => {
+    if (!data) return [] as WorkspaceWorkflowItem[];
+    return data.workflows.active.filter(wf => {
+      if (wfCategoryFilter === '__all__') return true;
+      if (wfCategoryFilter === '__favorites__') return Boolean(wf.favorite);
+      if (wfCategoryFilter === '__hidden__') return Boolean(wf.hidden);
+      if (wfCategoryFilter === '__uncategorized__') return !wf.category;
+      return wf.category === wfCategoryFilter;
+    });
+  }, [data, wfCategoryFilter]);
+
+  const handleWorkspaceWorkflowPrefsUpdated = useCallback((prefs: WorkflowPrefsResponse) => {
+    const validCats = new Set(prefs.categories || []);
+    const map = prefs.items || {};
+    setData(cur => {
+      if (!cur) return cur;
+      const patchList = (rows: WorkspaceWorkflowItem[]) =>
+        rows.map(wf => {
+          if (wf.source !== 'comfy' && wf.source !== 'warmup') return wf;
+          const pref = map[workflowItemKey({ source: wf.source, path: wf.path })];
+          if (!pref) {
+            return { ...wf, category: null, hidden: false, favorite: false, last_prepared_at: null };
+          }
+          return {
+            ...wf,
+            category: pref.category && validCats.has(pref.category) ? pref.category : null,
+            hidden: Boolean(pref.hidden),
+            favorite: Boolean(pref.favorite),
+            last_prepared_at: pref.last_prepared_at ?? null,
+          };
+        });
+      return {
+        ...cur,
+        workflow_categories: [...(prefs.categories || [])],
+        workflows: {
+          ...cur.workflows,
+          active: patchList(cur.workflows.active),
+          warmup: patchList(cur.workflows.warmup),
+        },
+      };
+    });
+  }, []);
 
   const selectedActiveWorkflowItems = useMemo(() => {
     if (!data) return [] as WorkspaceWorkflowItem[];
@@ -555,21 +640,38 @@ export function NativeWorkspaceManager({
                     </p>
                   </div>
                   <div className="actions">
-                    {data.workflows.active.length > 0 && (
+                    {manageableWorkflows.length > 0 && (
+                      <button
+                        type="button"
+                        className="button secondary"
+                        disabled={busy}
+                        onClick={() => setWfManageOpen(true)}
+                      >
+                        <FolderKanban size={15} aria-hidden /> 管理分类与预热隐藏
+                      </button>
+                    )}
+                    {filteredActiveWorkflows.length > 0 && (
                       <button
                         type="button"
                         className="button secondary"
                         onClick={() => {
-                          if (selectedActiveWorkflowItems.length === data.workflows.active.length) {
-                            setSelectedWfs({});
+                          const allFilteredSelected = filteredActiveWorkflows.every(w => selectedWfs[`${w.source}:${w.path}`]);
+                          if (allFilteredSelected) {
+                            setSelectedWfs(cur => {
+                              const next = { ...cur };
+                              for (const w of filteredActiveWorkflows) delete next[`${w.source}:${w.path}`];
+                              return next;
+                            });
                           } else {
-                            const all: Record<string, boolean> = {};
-                            for (const w of data.workflows.active) all[`${w.source}:${w.path}`] = true;
-                            setSelectedWfs(all);
+                            setSelectedWfs(cur => {
+                              const next = { ...cur };
+                              for (const w of filteredActiveWorkflows) next[`${w.source}:${w.path}`] = true;
+                              return next;
+                            });
                           }
                         }}
                       >
-                        {selectedActiveWorkflowItems.length === data.workflows.active.length ? '取消全选' : '全选'}
+                        {filteredActiveWorkflows.every(w => selectedWfs[`${w.source}:${w.path}`]) ? '取消全选' : '全选'}
                       </button>
                     )}
                     <button
@@ -591,11 +693,79 @@ export function NativeWorkspaceManager({
                   </div>
                 </div>
 
+                {data.workflows.active.length > 0 &&
+                  (workflowCategories.length > 0 ||
+                    data.workflows.active.some(w => w.favorite || w.hidden)) && (
+                  <div className={styles.chipRow} role="tablist" aria-label="按模型架构筛选工作流" style={{ marginBottom: 10 }}>
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={wfCategoryFilter === '__all__'}
+                      className={styles.chip}
+                      data-active={wfCategoryFilter === '__all__' ? 'true' : undefined}
+                      onClick={() => setWfCategoryFilter('__all__')}
+                    >
+                      全部（{data.workflows.active.length}）
+                    </button>
+                    {data.workflows.active.some(w => w.favorite) && (
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={wfCategoryFilter === '__favorites__'}
+                        className={styles.chip}
+                        data-active={wfCategoryFilter === '__favorites__' ? 'true' : undefined}
+                        onClick={() => setWfCategoryFilter('__favorites__')}
+                      >
+                        ★ 常用（{data.workflows.active.filter(w => w.favorite).length}）
+                      </button>
+                    )}
+                    {workflowCategories.map(cat => (
+                      <button
+                        key={cat}
+                        type="button"
+                        role="tab"
+                        aria-selected={wfCategoryFilter === cat}
+                        className={styles.chip}
+                        data-active={wfCategoryFilter === cat ? 'true' : undefined}
+                        onClick={() => setWfCategoryFilter(cat)}
+                      >
+                        {cat}（{data.workflows.active.filter(w => w.category === cat).length}）
+                      </button>
+                    ))}
+                    {workflowCategories.length > 0 && (
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={wfCategoryFilter === '__uncategorized__'}
+                        className={styles.chip}
+                        data-active={wfCategoryFilter === '__uncategorized__' ? 'true' : undefined}
+                        onClick={() => setWfCategoryFilter('__uncategorized__')}
+                      >
+                        未分类（{data.workflows.active.filter(w => !w.category).length}）
+                      </button>
+                    )}
+                    {data.workflows.active.some(w => w.hidden) && (
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={wfCategoryFilter === '__hidden__'}
+                        className={styles.chip}
+                        data-active={wfCategoryFilter === '__hidden__' ? 'true' : undefined}
+                        onClick={() => setWfCategoryFilter('__hidden__')}
+                      >
+                        预热已隐藏（{data.workflows.active.filter(w => w.hidden).length}）
+                      </button>
+                    )}
+                  </div>
+                )}
+
                 {data.workflows.active.length === 0 ? (
                   <p className="muted">Drive 中暂无原生工作流文件。</p>
+                ) : filteredActiveWorkflows.length === 0 ? (
+                  <p className="muted">当前分类筛选下暂无工作流。</p>
                 ) : (
                   <div className={styles.wsList}>
-                    {data.workflows.active.map(wf => {
+                    {filteredActiveWorkflows.map(wf => {
                       const key = `${wf.source}:${wf.path}`;
                       const checked = Boolean(selectedWfs[key]);
                       return (
@@ -614,6 +784,19 @@ export function NativeWorkspaceManager({
                                 </span>
                               </div>
                               <div className={styles.wsTagList}>
+                                {wf.favorite && (
+                                  <span className={styles.wsBadgeOk}>
+                                    <Star size={11} fill="currentColor" style={{ verticalAlign: '-1px', marginRight: 3 }} aria-hidden />
+                                    常用
+                                  </span>
+                                )}
+                                {wf.category && <span className={styles.wsBadgeOk}>{wf.category}</span>}
+                                {wf.hidden && (
+                                  <span className={styles.wsBadgeMuted}>
+                                    <EyeOff size={11} style={{ verticalAlign: '-1px', marginRight: 3 }} aria-hidden />
+                                    预热已隐藏
+                                  </span>
+                                )}
                                 {wf.plugins.length === 0 ? (
                                   <span className={styles.wsBadgeMuted}>纯内置节点</span>
                                 ) : (
@@ -724,6 +907,19 @@ export function NativeWorkspaceManager({
                             <span className="muted small">{formatWorkspaceBytes(wf.size_bytes)} · {wf.node_count} 节点</span>
                           </div>
                           <div className={styles.wsTagList}>
+                            {wf.favorite && (
+                              <span className={styles.wsBadgeOk}>
+                                <Star size={11} fill="currentColor" style={{ verticalAlign: '-1px', marginRight: 3 }} aria-hidden />
+                                常用
+                              </span>
+                            )}
+                            {wf.category && <span className={styles.wsBadgeOk}>{wf.category}</span>}
+                            {wf.hidden && (
+                              <span className={styles.wsBadgeMuted}>
+                                <EyeOff size={11} style={{ verticalAlign: '-1px', marginRight: 3 }} aria-hidden />
+                                预热已隐藏
+                              </span>
+                            )}
                             {wf.plugins.length === 0
                               ? <span className={styles.wsBadgeMuted}>纯内置节点</span>
                               : wf.plugins.map(pl => <span key={pl} className={styles.wsBadgeOk}>{pl}</span>)}
@@ -1336,6 +1532,15 @@ export function NativeWorkspaceManager({
           </>
         )}
       </dialog>
+
+      <NativeWorkflowManageDialog
+        open={wfManageOpen}
+        workflows={manageableWorkflows}
+        categories={workflowCategories}
+        accountId={data?.drive_account_id}
+        onClose={() => setWfManageOpen(false)}
+        onPrefsUpdated={handleWorkspaceWorkflowPrefsUpdated}
+      />
     </section>
   );
 }

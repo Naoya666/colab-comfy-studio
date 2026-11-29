@@ -1553,7 +1553,7 @@ def get_workspace_overview(
     account_id: str | None = None,
     drive: DriveStorage | None = None,
 ) -> dict[str, Any]:
-    from . import recovery
+    from . import native_workflow_prefs, recovery
 
     keep = max(1, min(int(keep_history), MAX_HISTORY_ENTRIES))
     offline_writable, lock_reason = native.workspace_offline_status(repo, owner_id)
@@ -1572,6 +1572,7 @@ def get_workspace_overview(
             "drive_account_alias": None,
             "cached_at": time.time(),
             "message": "尚未连接 Google Drive 账号，请先在「设置 → Google 账号」完成 Drive 授权。",
+            "workflow_categories": [],
             "plugin_state": {
                 "head_generation": None,
                 "pending_generation": None,
@@ -1596,7 +1597,8 @@ def get_workspace_overview(
             if cached and now - cached[0] < OVERVIEW_CACHE_TTL_SECONDS:
                 if owns_storage:
                     storage.close()
-                return {**cached[1], "offline_writable": offline_writable, "lock_reason": lock_reason, "recovery_plan_id": recovery_plan_id}
+                enriched = native_workflow_prefs.enrich_workspace_overview(cached[1], repo, owner_id)
+                return {**enriched, "offline_writable": offline_writable, "lock_reason": lock_reason, "recovery_plan_id": recovery_plan_id}
 
     try:
         wdrive = _WorkspaceDrive(storage, owner_id)
@@ -1611,7 +1613,8 @@ def get_workspace_overview(
         if drive is None:
             with _OVERVIEW_LOCK:
                 _OVERVIEW_CACHE[cache_key] = (time.time(), payload)
-        return {**payload, "offline_writable": offline_writable, "lock_reason": lock_reason, "recovery_plan_id": recovery_plan_id}
+        enriched = native_workflow_prefs.enrich_workspace_overview(payload, repo, owner_id)
+        return {**enriched, "offline_writable": offline_writable, "lock_reason": lock_reason, "recovery_plan_id": recovery_plan_id}
     except (DriveError, GoogleError) as exc:
         raise APIError("WORKSPACE_DRIVE_ERROR", f"读取 Google Drive 工作区失败：{exc}", 502) from exc
     finally:

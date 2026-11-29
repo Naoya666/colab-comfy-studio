@@ -13,6 +13,10 @@ export type WorkspaceWorkflowItem = {
   unresolved_nodes: WorkspaceUnresolvedNode[];
   parse_error?: string | null;
   readonly?: boolean;
+  category?: string | null;
+  hidden?: boolean;
+  favorite?: boolean;
+  last_prepared_at?: number | null;
 };
 
 export type WorkspacePluginCategory =
@@ -78,6 +82,7 @@ export type WorkspaceOverview = {
   drive_account_alias?: string | null;
   cached_at?: number;
   message?: string;
+  workflow_categories?: string[];
   plugin_state: {
     head_generation?: string | null;
     pending_generation?: string | null;

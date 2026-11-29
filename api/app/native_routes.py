@@ -14,7 +14,15 @@ from fastapi import APIRouter, Body, Depends, Query, Request
 from . import native_api, native_model_api
 from .api_access import build_access_urls, get_or_create_path_code, peek_path_code, reset_path_code
 from .common import APIError, admin, current_user, ok
-from .gpu import allocation_retry, native, native_config, native_restart, native_workspace, recovery
+from .gpu import (
+    allocation_retry,
+    native,
+    native_config,
+    native_restart,
+    native_workflow_prefs,
+    native_workspace,
+    recovery,
+)
 from .gpu.colab import RUNTIME_MISSING, RUNTIME_MISSING_MESSAGE
 from .job_history import job_timing_details
 from .native_proxy import get_native_gateway
@@ -688,7 +696,61 @@ async def list_workflows(request: Request, refresh: bool = False, user=Depends(c
     suffix = "/workflows?refresh=1" if refresh else "/workflows"
     async with _http_client(request.app) as client:
         result = await native_model_api.rpc(client, "GET", base, native_model_api.headers(base, auth, lease, repo=repo), suffix)
-    return ok(result, request)
+    drive_account_id = await asyncio.to_thread(
+        native_workflow_prefs.resolve_drive_account_id, repo, user["id"], lease=lease
+    )
+    prefs = await asyncio.to_thread(native_workflow_prefs.load_prefs, repo, user["id"], drive_account_id)
+    merged = native_workflow_prefs.merge_workflows_with_prefs(result.get("workflows") or [], prefs)
+    response = ok(
+        {
+            **result,
+            "workflows": merged["workflows"],
+            "categories": merged["categories"],
+            "drive_account_id": drive_account_id,
+        },
+        request,
+    )
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+@router.get("/workflow-prefs")
+async def get_workflow_prefs(
+    request: Request,
+    account_id: str | None = Query(default=None),
+    user=Depends(current_user),
+):
+    if account_id is not None and (not account_id.strip() or len(account_id) > 128):
+        raise APIError("WORKFLOW_PREFS_INVALID", "account_id 格式无效", 422)
+    repo = request.app.state.repo
+    drive_account_id = await asyncio.to_thread(
+        native_workflow_prefs.resolve_drive_account_id, repo, user["id"], account_id=account_id
+    )
+    prefs = await asyncio.to_thread(native_workflow_prefs.load_prefs, repo, user["id"], drive_account_id)
+    response = ok(prefs, request)
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+@router.patch("/workflow-prefs")
+async def patch_workflow_prefs(body: dict, request: Request, user=Depends(current_user)):
+    if not isinstance(body, dict):
+        raise APIError("WORKFLOW_PREFS_INVALID", "请求体格式无效", 422)
+    account_id = _optional_account_id(body)
+    repo = request.app.state.repo
+    drive_account_id = await asyncio.to_thread(
+        native_workflow_prefs.resolve_drive_account_id, repo, user["id"], account_id=account_id
+    )
+    updated = await asyncio.to_thread(
+        native_workflow_prefs.update_prefs,
+        repo,
+        user["id"],
+        body,
+        drive_account_id=drive_account_id,
+    )
+    response = ok(updated, request)
+    response.headers["Cache-Control"] = "no-store"
+    return response
 
 
 @router.post("/workflows", status_code=201)
@@ -763,6 +825,21 @@ async def prepare_models(body: dict, request: Request, user=Depends(current_user
                 client, base, native_model_api.headers(base, auth, lease, repo=repo), repo, lease,
                 workflow, body.get("dependencies", []), visual=True, workflow_ref=workflow_ref,
             )
+        if workflow_ref is not None:
+            try:
+                drive_account_id = await asyncio.to_thread(
+                    native_workflow_prefs.resolve_drive_account_id, repo, user["id"], lease=lease
+                )
+                await asyncio.to_thread(
+                    native_workflow_prefs.record_workflow_prepared,
+                    repo,
+                    user["id"],
+                    workflow_ref["source"],
+                    workflow_ref["path"],
+                    drive_account_id=drive_account_id,
+                )
+            except Exception:
+                pass
         return ok(result, request, 202)
     finally:
         await asyncio.to_thread(native.update_write, repo, lease, write_id, finished=True)

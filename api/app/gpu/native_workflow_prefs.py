@@ -1,0 +1,481 @@
+"""VPS-side metadata store for native ComfyUI workflow organization.
+
+Stores per-workflow warmup visibility (hidden), primary architecture category,
+favorite pinning, and last model-preparation timestamp in the VPS SQLite
+settings table, isolated per (owner_id, drive_account_id).
+
+Because this module never mutates Google Drive files, all reads and writes are
+safe both while a native ComfyUI GPU runtime is online and while it is offline.
+"""
+from __future__ import annotations
+
+import logging
+import posixpath
+import re
+import time
+from typing import Any
+
+from app.common import APIError
+
+from . import native
+from .node_persistence import digest
+
+log = logging.getLogger(__name__)
+
+SCHEMA_VERSION = 1
+MAX_CATEGORIES = 64
+MAX_CATEGORY_LEN = 48
+MAX_ITEMS = 2000
+VALID_SOURCES = frozenset({"comfy", "warmup"})
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
+
+
+def prefs_settings_key(owner_id: str, drive_account_id: str | None = None) -> str:
+    """Return VPS settings record ID for native workflow preferences."""
+    account = drive_account_id.strip() if isinstance(drive_account_id, str) and drive_account_id.strip() else None
+    if not account:
+        return "native-workflow-prefs-" + digest(owner_id)[:32]
+    return "native-workflow-prefs-" + digest(f"{owner_id}:{account}")[:32]
+
+
+def resolve_drive_account_id(
+    repo,
+    owner_id: str,
+    *,
+    lease: dict | None = None,
+    account_id: str | None = None,
+) -> str | None:
+    """Resolve the Drive account scope matching native runtime / workspace manager."""
+    if isinstance(account_id, str) and account_id.strip():
+        return account_id.strip()
+    active_lease = lease if lease is not None else native.active_lease(repo, owner_id)
+    if active_lease:
+        resolved = native.resolve_lease_drive_account_id(repo, owner_id, lease=active_lease)
+        if resolved:
+            return resolved
+    try:
+        from . import native_workspace
+
+        preferred = native_workspace._preferred_native_drive_account(repo, owner_id)
+        resolved, _ = native_workspace.resolve_owner_drive_account(
+            repo, owner_id, preferred_account_id=preferred
+        )
+        return resolved
+    except Exception:
+        return None
+
+
+def workflow_key(source: str, path: str) -> str:
+    return f"{source}:{path}"
+
+
+def validate_category_name(raw: Any) -> str:
+    if not isinstance(raw, str):
+        raise APIError("WORKFLOW_PREFS_INVALID", "架构分类名称必须为字符串", 422)
+    cleaned = _CONTROL_CHARS_RE.sub("", raw).strip()
+    if not cleaned:
+        raise APIError("WORKFLOW_PREFS_INVALID", "架构分类名称不能为空", 422)
+    if len(cleaned) > MAX_CATEGORY_LEN:
+        raise APIError("WORKFLOW_PREFS_INVALID", f"架构分类名称不能超过 {MAX_CATEGORY_LEN} 个字符", 422)
+    return cleaned
+
+
+def validate_workflow_ref(source: Any, raw_path: Any) -> tuple[str, str]:
+    if not isinstance(source, str) or source not in VALID_SOURCES:
+        raise APIError("WORKFLOW_PREFS_INVALID", "工作流来源无效，仅支持 comfy 或 warmup", 422)
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        raise APIError("WORKFLOW_PREFS_INVALID", "工作流路径无效", 422)
+    cleaned = raw_path.strip()
+    if cleaned.startswith("/") or "\\" in cleaned or _CONTROL_CHARS_RE.search(cleaned):
+        raise APIError("WORKFLOW_PREFS_INVALID", "工作流路径无效", 422)
+    norm = posixpath.normpath(cleaned)
+    parts = norm.split("/")
+    if (
+        norm in {".", ".."}
+        or norm.startswith("../")
+        or len(norm) > 255
+        or any(not p or p in {".", ".."} or len(p) > 200 for p in parts)
+    ):
+        raise APIError("WORKFLOW_PREFS_INVALID", "工作流路径无效", 422)
+    return source, norm
+
+
+def _empty_item() -> dict[str, Any]:
+    return {
+        "category": None,
+        "hidden": False,
+        "favorite": False,
+        "last_prepared_at": None,
+    }
+
+
+def _is_default_item(item: dict[str, Any]) -> bool:
+    return (
+        item.get("category") is None
+        and not item.get("hidden")
+        and not item.get("favorite")
+        and item.get("last_prepared_at") is None
+    )
+
+
+def _normalize_doc(raw: Any, drive_account_id: str | None) -> dict[str, Any]:
+    doc = raw if isinstance(raw, dict) else {}
+    categories: list[str] = []
+    seen_lower: dict[str, str] = {}
+    for entry in doc.get("categories") or []:
+        if not isinstance(entry, str):
+            continue
+        cleaned = _CONTROL_CHARS_RE.sub("", entry).strip()
+        if not cleaned or len(cleaned) > MAX_CATEGORY_LEN:
+            continue
+        low = cleaned.lower()
+        if low in seen_lower:
+            continue
+        seen_lower[low] = cleaned
+        categories.append(cleaned)
+        if len(categories) >= MAX_CATEGORIES:
+            break
+
+    items: dict[str, dict[str, Any]] = {}
+    raw_items = doc.get("items")
+    if isinstance(raw_items, dict):
+        for key, val in raw_items.items():
+            if not isinstance(key, str) or ":" not in key or not isinstance(val, dict):
+                continue
+            src, path = key.split(":", 1)
+            if src not in VALID_SOURCES or not path:
+                continue
+            cat_raw = val.get("category")
+            cat: str | None = None
+            if isinstance(cat_raw, str) and cat_raw.strip():
+                matched = seen_lower.get(cat_raw.strip().lower())
+                if matched is not None:
+                    cat = matched
+            hidden = bool(val.get("hidden"))
+            favorite = bool(val.get("favorite"))
+            ts_raw = val.get("last_prepared_at")
+            last_prepared_at: float | None = None
+            if isinstance(ts_raw, (int, float)) and not isinstance(ts_raw, bool) and ts_raw > 0:
+                last_prepared_at = round(float(ts_raw), 3)
+            norm_item = {
+                "category": cat,
+                "hidden": hidden,
+                "favorite": favorite,
+                "last_prepared_at": last_prepared_at,
+            }
+            if not _is_default_item(norm_item):
+                items[key] = norm_item
+                if len(items) >= MAX_ITEMS:
+                    break
+
+    return {
+        "schema": SCHEMA_VERSION,
+        "drive_account_id": drive_account_id,
+        "categories": categories,
+        "items": items,
+    }
+
+
+def load_prefs(repo, owner_id: str, drive_account_id: str | None = None) -> dict[str, Any]:
+    key = prefs_settings_key(owner_id, drive_account_id)
+    saved = repo.store.get("settings", key, owner_id)
+    if saved is None and drive_account_id is not None:
+        # Backward fallback only if explicitly migrated or unset; isolated per account otherwise.
+        saved = {}
+    return _normalize_doc(saved, drive_account_id)
+
+
+def _mutate_prefs(
+    repo,
+    owner_id: str,
+    drive_account_id: str | None,
+    mutator,
+    *,
+    timeout: float = 2.0,
+) -> dict[str, Any]:
+    key = prefs_settings_key(owner_id, drive_account_id)
+    deadline = time.monotonic() + max(0.0, float(timeout))
+    while True:
+        with repo.store.dispatch_lock() as acquired:
+            if acquired:
+                existing = repo.store.get("settings", key, owner_id)
+                doc = _normalize_doc(existing, drive_account_id)
+                mutator(doc)
+                normalized = _normalize_doc(doc, drive_account_id)
+                normalized["updated_at"] = round(time.time(), 3)
+                if existing is not None:
+                    repo.store.update("settings", key, normalized, owner_id)
+                else:
+                    repo.store.create("settings", owner_id, normalized, record_id=key)
+                return {
+                    "schema": normalized["schema"],
+                    "drive_account_id": normalized["drive_account_id"],
+                    "categories": normalized["categories"],
+                    "items": normalized["items"],
+                }
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise APIError("SCHEDULER_BUSY", "服务短暂繁忙，无法保存工作流分类设置，请稍后重试", 503, True)
+        time.sleep(min(0.02, remaining))
+
+
+def _find_category(categories: list[str], name: str) -> str | None:
+    low = name.lower()
+    for cat in categories:
+        if cat.lower() == low:
+            return cat
+    return None
+
+
+def update_prefs(
+    repo,
+    owner_id: str,
+    payload: dict[str, Any],
+    *,
+    drive_account_id: str | None = None,
+) -> dict[str, Any]:
+    if not isinstance(payload, dict):
+        raise APIError("WORKFLOW_PREFS_INVALID", "请求体格式无效", 422)
+    allowed = {
+        "account_id",
+        "add_category",
+        "rename_category",
+        "delete_category",
+        "reorder_categories",
+        "items",
+    }
+    unknown = set(payload) - allowed
+    if unknown:
+        raise APIError("WORKFLOW_PREFS_INVALID", "包含不支持的参数字段", 422)
+
+    add_cat = validate_category_name(payload["add_category"]) if "add_category" in payload and payload["add_category"] is not None else None
+
+    rename_pair: tuple[str, str] | None = None
+    if "rename_category" in payload and payload["rename_category"] is not None:
+        rc = payload["rename_category"]
+        if not isinstance(rc, dict) or set(rc) != {"from", "to"}:
+            raise APIError("WORKFLOW_PREFS_INVALID", "rename_category 需包含 from 和 to", 422)
+        rename_pair = (validate_category_name(rc["from"]), validate_category_name(rc["to"]))
+
+    del_cat = validate_category_name(payload["delete_category"]) if "delete_category" in payload and payload["delete_category"] is not None else None
+
+    reorder_list: list[str] | None = None
+    if "reorder_categories" in payload and payload["reorder_categories"] is not None:
+        raw_order = payload["reorder_categories"]
+        if not isinstance(raw_order, list):
+            raise APIError("WORKFLOW_PREFS_INVALID", "reorder_categories 必须为数组", 422)
+        reorder_list = [validate_category_name(x) for x in raw_order]
+
+    parsed_items: list[dict[str, Any]] = []
+    if "items" in payload and payload["items"] is not None:
+        raw_items = payload["items"]
+        if not isinstance(raw_items, list) or len(raw_items) > 500:
+            raise APIError("WORKFLOW_PREFS_INVALID", "items 必须为至多 500 项的数组", 422)
+        for row in raw_items:
+            if not isinstance(row, dict):
+                raise APIError("WORKFLOW_PREFS_INVALID", "items 中的每一项必须为对象", 422)
+            row_unknown = set(row) - {"source", "path", "category", "hidden", "favorite"}
+            if row_unknown:
+                raise APIError("WORKFLOW_PREFS_INVALID", "工作流更新项包含不支持的字段", 422)
+            src, norm_path = validate_workflow_ref(row.get("source"), row.get("path"))
+            entry: dict[str, Any] = {"key": workflow_key(src, norm_path)}
+            if "category" in row:
+                if row["category"] is None or (isinstance(row["category"], str) and not row["category"].strip()):
+                    entry["category"] = None
+                else:
+                    entry["category"] = validate_category_name(row["category"])
+            if "hidden" in row:
+                if type(row["hidden"]) is not bool:
+                    raise APIError("WORKFLOW_PREFS_INVALID", "hidden 必须为布尔值", 422)
+                entry["hidden"] = row["hidden"]
+            if "favorite" in row:
+                if type(row["favorite"]) is not bool:
+                    raise APIError("WORKFLOW_PREFS_INVALID", "favorite 必须为布尔值", 422)
+                entry["favorite"] = row["favorite"]
+            parsed_items.append(entry)
+
+    def _apply(doc: dict[str, Any]) -> None:
+        cats: list[str] = doc["categories"]
+        items: dict[str, dict[str, Any]] = doc["items"]
+
+        if add_cat is not None:
+            if _find_category(cats, add_cat) is None:
+                if len(cats) >= MAX_CATEGORIES:
+                    raise APIError("WORKFLOW_PREFS_LIMIT", f"最多支持 {MAX_CATEGORIES} 个架构分类", 422)
+                cats.append(add_cat)
+
+        if rename_pair is not None:
+            old_name, new_name = rename_pair
+            actual_old = _find_category(cats, old_name)
+            if actual_old is None:
+                raise APIError("WORKFLOW_CATEGORY_NOT_FOUND", f"找不到架构分类：{old_name}", 404)
+            collision = _find_category(cats, new_name)
+            if collision is not None and collision != actual_old:
+                raise APIError("WORKFLOW_CATEGORY_EXISTS", f"架构分类已存在：{collision}", 409)
+            idx = cats.index(actual_old)
+            cats[idx] = new_name
+            for item in items.values():
+                if item.get("category") == actual_old:
+                    item["category"] = new_name
+
+        if del_cat is not None:
+            actual_del = _find_category(cats, del_cat)
+            if actual_del is not None:
+                cats.remove(actual_del)
+                for key in list(items):
+                    if items[key].get("category") == actual_del:
+                        items[key]["category"] = None
+                        if _is_default_item(items[key]):
+                            items.pop(key, None)
+
+        if reorder_list is not None:
+            if len(reorder_list) != len(cats):
+                raise APIError("WORKFLOW_PREFS_INVALID", "reorder_categories 数量与现有分类不一致", 422)
+            resolved_order: list[str] = []
+            seen: set[str] = set()
+            for name in reorder_list:
+                matched = _find_category(cats, name)
+                if matched is None or matched in seen:
+                    raise APIError("WORKFLOW_PREFS_INVALID", "reorder_categories 与现有分类不匹配", 422)
+                seen.add(matched)
+                resolved_order.append(matched)
+            doc["categories"] = resolved_order
+            cats = doc["categories"]
+
+        for update in parsed_items:
+            key = update["key"]
+            cur = dict(items.get(key) or _empty_item())
+            if "category" in update:
+                cat_val = update["category"]
+                if cat_val is None:
+                    cur["category"] = None
+                else:
+                    matched = _find_category(cats, cat_val)
+                    if matched is None:
+                        if len(cats) >= MAX_CATEGORIES:
+                            raise APIError("WORKFLOW_PREFS_LIMIT", f"最多支持 {MAX_CATEGORIES} 个架构分类", 422)
+                        cats.append(cat_val)
+                        matched = cat_val
+                    cur["category"] = matched
+            if "hidden" in update:
+                cur["hidden"] = update["hidden"]
+            if "favorite" in update:
+                cur["favorite"] = update["favorite"]
+
+            if _is_default_item(cur):
+                items.pop(key, None)
+            else:
+                if key not in items and len(items) >= MAX_ITEMS:
+                    raise APIError("WORKFLOW_PREFS_LIMIT", f"工作流配置记录已达上限（{MAX_ITEMS}）", 422)
+                items[key] = cur
+
+    return _mutate_prefs(repo, owner_id, drive_account_id, _apply)
+
+
+def record_workflow_prepared(
+    repo,
+    owner_id: str,
+    source: str,
+    raw_path: str,
+    *,
+    drive_account_id: str | None = None,
+    prepared_at: float | None = None,
+) -> float:
+    src, norm_path = validate_workflow_ref(source, raw_path)
+    key = workflow_key(src, norm_path)
+    ts = round(float(time.time() if prepared_at is None else prepared_at), 3)
+
+    def _apply(doc: dict[str, Any]) -> None:
+        items = doc["items"]
+        cur = dict(items.get(key) or _empty_item())
+        cur["last_prepared_at"] = ts
+        if key not in items and len(items) >= MAX_ITEMS:
+            # Evict the oldest non-customized timestamp-only entry if full.
+            evictable = [
+                (k, v.get("last_prepared_at") or 0.0)
+                for k, v in items.items()
+                if v.get("category") is None and not v.get("hidden") and not v.get("favorite")
+            ]
+            if evictable:
+                evictable.sort(key=lambda pair: pair[1])
+                items.pop(evictable[0][0], None)
+        if key in items or len(items) < MAX_ITEMS:
+            items[key] = cur
+
+    _mutate_prefs(repo, owner_id, drive_account_id, _apply, timeout=1.5)
+    return ts
+
+
+def merge_workflows_with_prefs(
+    workflows: list[dict[str, Any]],
+    prefs: dict[str, Any],
+) -> dict[str, Any]:
+    items_map = prefs.get("items") if isinstance(prefs.get("items"), dict) else {}
+    categories = list(prefs.get("categories") or [])
+    enriched: list[dict[str, Any]] = []
+    for wf in workflows:
+        if not isinstance(wf, dict):
+            continue
+        src = str(wf.get("source") or "")
+        path = str(wf.get("path") or "")
+        pref = items_map.get(workflow_key(src, path)) or {}
+        enriched.append(
+            {
+                **wf,
+                "category": pref.get("category"),
+                "hidden": bool(pref.get("hidden")),
+                "favorite": bool(pref.get("favorite")),
+                "last_prepared_at": pref.get("last_prepared_at"),
+            }
+        )
+    return {
+        "workflows": enriched,
+        "categories": categories,
+    }
+
+
+def enrich_workspace_overview(
+    overview: dict[str, Any],
+    repo,
+    owner_id: str,
+) -> dict[str, Any]:
+    """Attach fresh VPS workflow preferences onto a workspace overview response."""
+    drive_account_id = overview.get("drive_account_id")
+    prefs = load_prefs(repo, owner_id, drive_account_id)
+    items_map = prefs["items"]
+    categories = list(prefs["categories"])
+
+    workflows_section = overview.get("workflows")
+    if not isinstance(workflows_section, dict):
+        return {**overview, "workflow_categories": categories}
+
+    def _enrich_list(rows: Any) -> list[dict[str, Any]]:
+        if not isinstance(rows, list):
+            return []
+        out: list[dict[str, Any]] = []
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            src = str(row.get("source") or "")
+            path = str(row.get("path") or "")
+            pref = items_map.get(workflow_key(src, path)) or {}
+            out.append(
+                {
+                    **row,
+                    "category": pref.get("category"),
+                    "hidden": bool(pref.get("hidden")),
+                    "favorite": bool(pref.get("favorite")),
+                    "last_prepared_at": pref.get("last_prepared_at"),
+                }
+            )
+        return out
+
+    return {
+        **overview,
+        "workflow_categories": categories,
+        "workflows": {
+            **workflows_section,
+            "active": _enrich_list(workflows_section.get("active")),
+            "warmup": _enrich_list(workflows_section.get("warmup")),
+        },
+    }

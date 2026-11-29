@@ -8,29 +8,45 @@ import {
   Cloud,
   Copy,
   Download,
+  Eye,
+  EyeOff,
+  FolderKanban,
   Globe,
   HardDrive,
   History,
   Loader2,
   PackageCheck,
   RefreshCw,
+  Search,
   SlidersHorizontal,
   Square,
+  Star,
+  X,
 } from 'lucide-react';
 import { ApiError, apiFetch, apiMessage } from '../lib/gpu-api';
 import {
+  applyPrefsToWorkflows,
   countExplicitDeclarations,
+  filterDriveWorkflows,
   formatDuration,
   formatKiB,
   formatMiB,
   formatModelCategoryBadge,
+  formatRelativePreparedAt,
+  sortDriveWorkflows,
   sortPreparedModels,
   splitModelName,
   summarizePreparation,
+  summarizeWorkflowCounts,
+  workflowItemKey,
   type DriveWorkflowItem,
   type Preparation,
   type PreparedModel,
+  type WorkflowFilterCategory,
+  type WorkflowPrefsResponse,
+  type WorkflowSortMode,
 } from '../lib/native-model-prep';
+import { NativeWorkflowManageDialog } from './NativeWorkflowManageDialog';
 import { Segmented } from './ui';
 import styles from './NativeModelPreparation.module.css';
 
@@ -40,6 +56,7 @@ type InputMode = 'drive' | 'manual';
 
 const PREP_PATH = '/api/gpu/native/model-preparation';
 const WORKFLOWS_PATH = '/api/gpu/native/workflows';
+const WORKFLOW_PREFS_PATH = '/api/gpu/native/workflow-prefs';
 const SAVED_WORKFLOW_PREF_KEY = 'studio-native-prep-workflow';
 
 const phases: Record<PreparedModel['state'], string> = {
@@ -56,7 +73,7 @@ const sources: Record<NonNullable<PreparedModel['source']>, string> = {
 };
 
 function workflowKey(item: Pick<DriveWorkflowItem, 'source' | 'path'>): string {
-  return `${item.source}:${item.path}`;
+  return workflowItemKey(item);
 }
 
 function parseWorkflowKey(key: string): { source: 'comfy' | 'warmup'; path: string } | null {
@@ -77,11 +94,6 @@ function persistWorkflowKey(key: string) {
     if (key) localStorage.setItem(SAVED_WORKFLOW_PREF_KEY, key);
     else localStorage.removeItem(SAVED_WORKFLOW_PREF_KEY);
   } catch { /* browser storage unavailable */ }
-}
-
-function formatWorkflowOption(item: DriveWorkflowItem): string {
-  const prefix = item.source === 'warmup' ? '[API] ' : '';
-  return `${prefix}${item.path} (${formatKiB(item.size)})`;
 }
 
 function StateIcon({ state }: { state: PreparedModel['state'] }) {
@@ -106,9 +118,17 @@ function SourceIcon({ source }: { source: NonNullable<PreparedModel['source']> }
 export function NativeModelPreparation() {
   const [mode, setMode] = useState<InputMode>('drive');
   const [driveWorkflows, setDriveWorkflows] = useState<DriveWorkflowItem[]>([]);
+  const [categories, setCategories] = useState<string[]>([]);
+  const [driveAccountId, setDriveAccountId] = useState<string | null>(null);
   const [workflowsLoaded, setWorkflowsLoaded] = useState(false);
   const [loadingWorkflows, setLoadingWorkflows] = useState(false);
   const [selectedKey, setSelectedKey] = useState<string>(() => loadSavedWorkflowKey());
+  const [searchQuery, setSearchQuery] = useState('');
+  const [activeCategory, setActiveCategory] = useState<WorkflowFilterCategory>('__all__');
+  const [sortMode, setSortMode] = useState<WorkflowSortMode>('recent_prep');
+  const [showHidden, setShowHidden] = useState(false);
+  const [manageOpen, setManageOpen] = useState(false);
+  const [updatingPrefKey, setUpdatingPrefKey] = useState('');
   const [workflow, setWorkflow] = useState('');
   const [saveName, setSaveName] = useState('');
   const [savingWorkflow, setSavingWorkflow] = useState(false);
@@ -129,6 +149,13 @@ export function NativeModelPreparation() {
     if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
   }, []);
 
+  const pickFallbackKey = useCallback((list: DriveWorkflowItem[], allowHidden: boolean): string => {
+    const visible = allowHidden ? list : list.filter(item => !item.hidden);
+    const pool = visible.length > 0 ? visible : list;
+    const ordered = sortDriveWorkflows(pool, 'recent_prep');
+    return ordered[0] ? workflowKey(ordered[0]) : '';
+  }, []);
+
   const loadWorkflows = useCallback(async (refresh = false, preferredKey?: string) => {
     setLoadingWorkflows(true);
     if (refresh) {
@@ -137,26 +164,33 @@ export function NativeModelPreparation() {
     }
     try {
       const suffix = refresh ? '?refresh=true' : '';
-      const data = await apiFetch<{ workflows: DriveWorkflowItem[] }>(WORKFLOWS_PATH + suffix, undefined, 25_000);
+      const data = await apiFetch<{
+        workflows: DriveWorkflowItem[];
+        categories?: string[];
+        drive_account_id?: string | null;
+      }>(WORKFLOWS_PATH + suffix, undefined, 25_000);
       const list = Array.isArray(data.workflows) ? data.workflows : [];
       setDriveWorkflows(list);
+      setCategories(Array.isArray(data.categories) ? data.categories : []);
+      setDriveAccountId(typeof data.drive_account_id === 'string' ? data.drive_account_id : null);
       setWorkflowsLoaded(true);
       setSelectedKey(current => {
         const target = preferredKey || current || loadSavedWorkflowKey();
-        if (target && list.some(item => workflowKey(item) === target)) {
+        const found = target ? list.find(item => workflowKey(item) === target) : undefined;
+        if (found && (!found.hidden || preferredKey)) {
           persistWorkflowKey(target);
           return target;
         }
-        const first = list[0] ? workflowKey(list[0]) : '';
-        if (first) persistWorkflowKey(first);
-        return first;
+        const fallback = pickFallbackKey(list, false);
+        persistWorkflowKey(fallback);
+        return fallback;
       });
     } catch (cause) {
       setError(apiMessage(cause));
     } finally {
       setLoadingWorkflows(false);
     }
-  }, []);
+  }, [pickFallbackKey]);
 
   useEffect(() => {
     if (!id) return;
@@ -177,6 +211,31 @@ export function NativeModelPreparation() {
     return () => { active = false; clearTimeout(timer); };
   }, [id]);
 
+  useEffect(() => {
+    if (
+      activeCategory !== '__all__' &&
+      activeCategory !== '__favorites__' &&
+      activeCategory !== '__uncategorized__' &&
+      !categories.includes(activeCategory)
+    ) {
+      setActiveCategory('__all__');
+    }
+  }, [categories, activeCategory]);
+
+  const workflowCounts = useMemo(
+    () => summarizeWorkflowCounts(driveWorkflows, categories, { includeHiddenInBuckets: showHidden }),
+    [driveWorkflows, categories, showHidden],
+  );
+
+  const visibleWorkflows = useMemo(() => {
+    const filtered = filterDriveWorkflows(driveWorkflows, {
+      query: searchQuery,
+      category: activeCategory,
+      showHidden,
+    });
+    return sortDriveWorkflows(filtered, sortMode);
+  }, [driveWorkflows, searchQuery, activeCategory, showHidden, sortMode]);
+
   const selectedRef = parseWorkflowKey(selectedKey);
   const selectedItem = driveWorkflows.find(item => workflowKey(item) === selectedKey);
   const canSubmit = mode === 'drive' ? Boolean(selectedRef && selectedItem) : Boolean(workflow.trim());
@@ -187,6 +246,55 @@ export function NativeModelPreparation() {
     () => (result?.models ? sortPreparedModels(result.models) : []),
     [result],
   );
+
+  const handlePrefsUpdated = useCallback((prefs: WorkflowPrefsResponse) => {
+    const nextCategories = Array.isArray(prefs.categories) ? prefs.categories : [];
+    setCategories(nextCategories);
+    setDriveWorkflows(current => {
+      const merged = applyPrefsToWorkflows(current, prefs);
+      setSelectedKey(sel => {
+        const matched = merged.find(item => workflowKey(item) === sel);
+        if (matched && (!matched.hidden || showHidden)) {
+          return sel;
+        }
+        const fallback = pickFallbackKey(merged, showHidden);
+        persistWorkflowKey(fallback);
+        return fallback;
+      });
+      return merged;
+    });
+  }, [pickFallbackKey, showHidden]);
+
+  async function quickPatchWorkflow(
+    item: DriveWorkflowItem,
+    patch: { favorite?: boolean; hidden?: boolean },
+  ) {
+    const key = workflowKey(item);
+    if (updatingPrefKey) return;
+    setUpdatingPrefKey(key);
+    setError('');
+    try {
+      const body: Record<string, unknown> = {
+        items: [{ source: item.source, path: item.path, ...patch }],
+      };
+      if (driveAccountId) body.account_id = driveAccountId;
+      const updated = await apiFetch<WorkflowPrefsResponse>(
+        WORKFLOW_PREFS_PATH,
+        { method: 'PATCH', body: JSON.stringify(body) },
+        15_000,
+      );
+      handlePrefsUpdated(updated);
+      if (patch.hidden === true) {
+        setNotice(`已从预热列表隐藏：${item.path}（可在「管理工作流」或勾选「显示已隐藏」中随时恢复）`);
+      } else if (patch.hidden === false) {
+        setNotice(`已恢复显示：${item.path}`);
+      }
+    } catch (cause) {
+      setError(apiMessage(cause));
+    } finally {
+      setUpdatingPrefKey('');
+    }
+  }
 
   function copyModelPath(fullPath: string) {
     void navigator.clipboard?.writeText(fullPath).then(() => {
@@ -206,6 +314,15 @@ export function NativeModelPreparation() {
         ? { workflow_ref: selectedRef, dependencies }
         : { workflow: JSON.parse(workflow), dependencies };
       const job = await apiFetch<{ id: string }>(PREP_PATH, { method: 'POST', body: JSON.stringify(body) }, 25_000);
+      if (mode === 'drive' && selectedRef) {
+        const nowEpoch = Math.round(Date.now() / 1000);
+        const targetKey = workflowKey(selectedRef);
+        setDriveWorkflows(current =>
+          current.map(item =>
+            workflowKey(item) === targetKey ? { ...item, last_prepared_at: nowEpoch } : item,
+          ),
+        );
+      }
       setResult({ state: 'preparing', models: [] });
       setId(job.id);
     } catch (cause) {
@@ -323,39 +440,258 @@ export function NativeModelPreparation() {
       {mode === 'drive' ? (
         <div className="field">
           <div className="actions nativeApiHeading">
-            <label htmlFor="native-drive-workflow-select">Drive 工作流</label>
-            <button
-              type="button"
-              className="button ghost small"
-              disabled={loadingWorkflows || sending}
-              onClick={() => void loadWorkflows(true)}
-            >
-              <RefreshCw size={14} strokeWidth={1.8} className={loadingWorkflows ? styles.spinIcon : undefined} aria-hidden />
-              {loadingWorkflows ? '刷新中…' : '刷新列表'}
-            </button>
+            <label htmlFor="native-drive-workflow-search">Drive 工作流</label>
+            <div className="actions">
+              {driveWorkflows.length > 0 && (
+                <button
+                  type="button"
+                  className="button ghost small"
+                  disabled={loadingWorkflows || sending}
+                  onClick={() => setManageOpen(true)}
+                >
+                  <FolderKanban size={14} strokeWidth={1.8} aria-hidden />
+                  管理工作流
+                </button>
+              )}
+              <button
+                type="button"
+                className="button ghost small"
+                disabled={loadingWorkflows || sending}
+                onClick={() => void loadWorkflows(true)}
+              >
+                <RefreshCw size={14} strokeWidth={1.8} className={loadingWorkflows ? styles.spinIcon : undefined} aria-hidden />
+                {loadingWorkflows ? '刷新中…' : '刷新列表'}
+              </button>
+            </div>
           </div>
           {driveWorkflows.length > 0 ? (
             <>
-              <select
-                id="native-drive-workflow-select"
-                value={selectedKey}
-                onChange={event => {
-                  const next = event.target.value;
-                  setSelectedKey(next);
-                  setConfirmDelete(false);
-                  persistWorkflowKey(next);
-                }}
-              >
-                {driveWorkflows.map(item => {
-                  const key = workflowKey(item);
-                  return <option key={key} value={key}>{formatWorkflowOption(item)}</option>;
-                })}
-              </select>
+              <div className={styles.wfToolbar}>
+                <div className={styles.wfSearchWrap}>
+                  <Search size={14} className={styles.wfSearchIcon} aria-hidden />
+                  <input
+                    id="native-drive-workflow-search"
+                    type="text"
+                    className={styles.wfSearchInput}
+                    value={searchQuery}
+                    placeholder="搜索工作流名称或架构…"
+                    onChange={event => setSearchQuery(event.target.value)}
+                  />
+                  {searchQuery && (
+                    <button
+                      type="button"
+                      className={styles.wfClearBtn}
+                      aria-label="清空搜索"
+                      onClick={() => setSearchQuery('')}
+                    >
+                      <X size={13} aria-hidden />
+                    </button>
+                  )}
+                </div>
+                <select
+                  className={styles.wfSortSelect}
+                  aria-label="工作流排序方式"
+                  value={sortMode}
+                  onChange={event => setSortMode(event.target.value as WorkflowSortMode)}
+                >
+                  <option value="recent_prep">常用 + 上次预热</option>
+                  <option value="modified">最近修改</option>
+                  <option value="name">名称</option>
+                </select>
+              </div>
+
+              <div className={styles.wfFilterRow}>
+                <div className={styles.wfChipGroup} role="tablist" aria-label="按模型架构筛选工作流">
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={activeCategory === '__all__'}
+                    className={styles.wfChip}
+                    data-active={activeCategory === '__all__' ? 'true' : undefined}
+                    onClick={() => setActiveCategory('__all__')}
+                  >
+                    全部 <span className={styles.wfChipCount}>{showHidden ? workflowCounts.totalAll : workflowCounts.totalVisible}</span>
+                  </button>
+                  {(workflowCounts.favoriteCount > 0 || activeCategory === '__favorites__') && (
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={activeCategory === '__favorites__'}
+                      className={styles.wfChip}
+                      data-active={activeCategory === '__favorites__' ? 'true' : undefined}
+                      onClick={() => setActiveCategory('__favorites__')}
+                    >
+                      ★ 常用 <span className={styles.wfChipCount}>{workflowCounts.favoriteCount}</span>
+                    </button>
+                  )}
+                  {categories.map(cat => (
+                    <button
+                      key={cat}
+                      type="button"
+                      role="tab"
+                      aria-selected={activeCategory === cat}
+                      className={styles.wfChip}
+                      data-active={activeCategory === cat ? 'true' : undefined}
+                      onClick={() => setActiveCategory(cat)}
+                    >
+                      {cat} <span className={styles.wfChipCount}>{workflowCounts.byCategory[cat] || 0}</span>
+                    </button>
+                  ))}
+                  {categories.length > 0 && (workflowCounts.uncategorizedCount > 0 || activeCategory === '__uncategorized__') && (
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={activeCategory === '__uncategorized__'}
+                      className={styles.wfChip}
+                      data-active={activeCategory === '__uncategorized__' ? 'true' : undefined}
+                      onClick={() => setActiveCategory('__uncategorized__')}
+                    >
+                      未分类 <span className={styles.wfChipCount}>{workflowCounts.uncategorizedCount}</span>
+                    </button>
+                  )}
+                </div>
+
+                {workflowCounts.hiddenCount > 0 && (
+                  <label className={styles.wfHiddenToggle}>
+                    <input
+                      type="checkbox"
+                      checked={showHidden}
+                      onChange={event => setShowHidden(event.target.checked)}
+                    />
+                    <span>显示已隐藏 ({workflowCounts.hiddenCount})</span>
+                  </label>
+                )}
+              </div>
+
+              <div className={styles.wfList} role="listbox" aria-label="可预热的 Drive 工作流">
+                {visibleWorkflows.length > 0 ? (
+                  visibleWorkflows.map(item => {
+                    const key = workflowKey(item);
+                    const isSelected = key === selectedKey;
+                    const busyRow = updatingPrefKey === key;
+                    return (
+                      <div
+                        key={key}
+                        role="option"
+                        tabIndex={0}
+                        aria-selected={isSelected}
+                        className={styles.wfRow}
+                        data-selected={isSelected ? 'true' : undefined}
+                        data-hidden={item.hidden ? 'true' : undefined}
+                        onClick={() => {
+                          setSelectedKey(key);
+                          setConfirmDelete(false);
+                          persistWorkflowKey(key);
+                        }}
+                        onKeyDown={event => {
+                          if (event.key === 'Enter' || event.key === ' ') {
+                            event.preventDefault();
+                            setSelectedKey(key);
+                            setConfirmDelete(false);
+                            persistWorkflowKey(key);
+                          }
+                        }}
+                      >
+                        <span className={styles.wfRadio} aria-hidden>
+                          {isSelected && <Check size={10} strokeWidth={3} />}
+                        </span>
+                        <div className={styles.wfRowMain}>
+                          <div className={styles.wfRowTop}>
+                            {item.source === 'warmup' && <span className={styles.wfApiTag}>API</span>}
+                            <span className={styles.wfRowTitle}>{item.path}</span>
+                            {item.category && <span className={styles.wfCatTag}>{item.category}</span>}
+                            {item.hidden && <span className={styles.wfHiddenTag}>已隐藏</span>}
+                          </div>
+                          <div className={styles.wfRowMeta}>
+                            <span>{formatRelativePreparedAt(item.last_prepared_at)}</span>
+                            <span>·</span>
+                            <span>{formatKiB(item.size)}</span>
+                          </div>
+                        </div>
+                        <div className={styles.wfRowActions}>
+                          <button
+                            type="button"
+                            className={styles.wfIconBtn}
+                            data-active={item.favorite ? 'true' : undefined}
+                            disabled={busyRow}
+                            title={item.favorite ? '取消常用' : '标为常用'}
+                            aria-label={item.favorite ? `取消常用 ${item.path}` : `标为常用 ${item.path}`}
+                            onClick={event => {
+                              event.stopPropagation();
+                              void quickPatchWorkflow(item, { favorite: !item.favorite });
+                            }}
+                          >
+                            <Star size={14} fill={item.favorite ? 'currentColor' : 'none'} aria-hidden />
+                          </button>
+                          <button
+                            type="button"
+                            className={styles.wfIconBtn}
+                            data-hidden={item.hidden ? 'true' : undefined}
+                            disabled={busyRow}
+                            title={item.hidden ? '在预热列表中恢复显示' : '在预热列表中隐藏'}
+                            aria-label={item.hidden ? `恢复显示 ${item.path}` : `隐藏 ${item.path}`}
+                            onClick={event => {
+                              event.stopPropagation();
+                              void quickPatchWorkflow(item, { hidden: !item.hidden });
+                            }}
+                          >
+                            {item.hidden ? <EyeOff size={14} aria-hidden /> : <Eye size={14} aria-hidden />}
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })
+                ) : (
+                  <div className={styles.wfEmpty}>
+                    <span>
+                      {workflowCounts.totalVisible === 0 && !showHidden && workflowCounts.hiddenCount > 0
+                        ? `当前全部 ${workflowCounts.hiddenCount} 个工作流均已隐藏。`
+                        : '当前筛选条件下没有匹配的工作流。'}
+                    </span>
+                    <div className="actions">
+                      {(searchQuery || activeCategory !== '__all__') && (
+                        <button
+                          type="button"
+                          className="button ghost small"
+                          onClick={() => {
+                            setSearchQuery('');
+                            setActiveCategory('__all__');
+                          }}
+                        >
+                          重置筛选
+                        </button>
+                      )}
+                      {!showHidden && workflowCounts.hiddenCount > 0 && (
+                        <button
+                          type="button"
+                          className="button ghost small"
+                          onClick={() => setShowHidden(true)}
+                        >
+                          显示已隐藏 ({workflowCounts.hiddenCount})
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {selectedItem && (
+                <div className={styles.wfSelectedSummary}>
+                  <span>
+                    当前选中：
+                    <span className={styles.wfSelectedPath}>
+                      {selectedItem.source === 'warmup' ? '[API] ' : ''}{selectedItem.path}
+                    </span>
+                  </span>
+                  {selectedItem.category && <span className={styles.wfCatTag}>{selectedItem.category}</span>}
+                </div>
+              )}
+
               <div className="actions nativeApiHeading">
                 <span className="muted small">
                   {selectedItem?.source === 'warmup'
                     ? '自定义保存的 API 预热工作流（独立存放，不影响原生 ComfyUI 侧边栏）。'
-                    : '读取原生 ComfyUI 保存在 Drive 的工作流，自动识别所需模型。'}
+                    : '读取原生 ComfyUI 保存在 Drive 的工作流，自动识别所需模型；隐藏仅作用于预热列表。'}
                 </span>
                 {selectedItem?.source === 'warmup' && (
                   confirmDelete ? (
@@ -703,5 +1039,13 @@ export function NativeModelPreparation() {
         </div>
       )}
     </div>
+    <NativeWorkflowManageDialog
+      open={manageOpen}
+      workflows={driveWorkflows}
+      categories={categories}
+      accountId={driveAccountId}
+      onClose={() => setManageOpen(false)}
+      onPrefsUpdated={handlePrefsUpdated}
+    />
   </details>;
 }
