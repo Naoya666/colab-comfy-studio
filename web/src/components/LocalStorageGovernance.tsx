@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
+  Cloud,
   Database,
   Download,
   Eraser,
@@ -43,6 +44,7 @@ const ACTION_TITLES: Record<LocalStorageCleanupAction, string> = {
   temp_and_orphans: '清理临时与孤立残留',
   diagnostics: '清理诊断与任务元数据',
   unfavorited_outputs: '按时间清理未收藏作品',
+  uploaded_local_originals: '清理已上传图床的本地原图（保留缩略图）',
 };
 
 const AGE_OPTIONS = [
@@ -70,6 +72,7 @@ export function LocalStorageGovernance({
 
   const [olderThanDays, setOlderThanDays] = useState<number>(30);
   const [cleanupProjectId, setCleanupProjectId] = useState<string>('');
+  const [uploadedCleanupProjectId, setUploadedCleanupProjectId] = useState<string>('');
   const [previewBusy, setPreviewBusy] = useState<LocalStorageCleanupAction | null>(null);
   const [pendingPreview, setPendingPreview] = useState<LocalStorageCleanupPreview | null>(null);
   const [cleanupBusy, setCleanupBusy] = useState(false);
@@ -124,7 +127,11 @@ export function LocalStorageGovernance({
               older_than_days: olderThanDays,
               project_id: cleanupProjectId || null,
             }
-          : {}),
+          : action === 'uploaded_local_originals'
+            ? {
+                project_id: uploadedCleanupProjectId || null,
+              }
+            : {}),
       });
       if (preview.item_count === 0) {
         const extra = preview.protected_skipped_count > 0
@@ -158,7 +165,11 @@ export function LocalStorageGovernance({
       setNotice(
         `${ACTION_TITLES[result.action]}完成：已清理 ${result.deleted_count} 项，释放 ${formatStorageBytes(result.freed_bytes)}。${skippedHint}`,
       );
-      if (result.action === 'unfavorited_outputs' || result.action === 'diagnostics') {
+      if (
+        result.action === 'unfavorited_outputs'
+        || result.action === 'diagnostics'
+        || result.action === 'uploaded_local_originals'
+      ) {
         onMutated?.();
       }
     } catch (cause) {
@@ -223,6 +234,13 @@ export function LocalStorageGovernance({
         ? projects.find((p) => p.id === pendingPreview.project_id)
         : null;
       lines.unshift(`清理范围：${proj ? `项目「${projectOptionLabel(proj, projects)}」中` : '全部项目中'}${ageText}。`);
+    } else if (pendingPreview.action === 'uploaded_local_originals') {
+      const proj = pendingPreview.project_id
+        ? projects.find((p) => p.id === pendingPreview.project_id)
+        : null;
+      lines.unshift(
+        `清理范围：${proj ? `项目「${projectOptionLabel(proj, projects)}」中` : '全部项目中'}已上传到图床的本地原图（默认含已收藏作品）。`,
+      );
     }
     if (pendingPreview.samples.length > 0) {
       const sampleText = pendingPreview.samples
@@ -427,6 +445,47 @@ export function LocalStorageGovernance({
                       : `清理诊断与元数据${diagCat?.count ? ` (${diagCat.count} 项)` : ''}`}
                   </button>
                 </div>
+
+                <div className={styles.localStorageAgeRow}>
+                  <div className={styles.localStorageAgeControls}>
+                    <span className="small" style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                      <Cloud size={14} aria-hidden />
+                      <strong>清理已上传图床的本地原图</strong>
+                      <span className="muted">
+                        ({overview.uploaded_local_count || 0} 张 · {formatStorageBytes(overview.uploaded_local_bytes || 0)})
+                      </span>
+                    </span>
+                    <label className="small muted" style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                      <Folder size={13} aria-hidden />
+                      <select
+                        aria-label="按项目限定已上传图床本地原图清理范围"
+                        className={styles.miniSelect}
+                        value={uploadedCleanupProjectId}
+                        onChange={(e) => setUploadedCleanupProjectId(e.target.value)}
+                      >
+                        <option value="">全部项目</option>
+                        {projects.map((p) => (
+                          <option key={p.id} value={p.id}>{projectOptionLabel(p, projects)}</option>
+                        ))}
+                      </select>
+                    </label>
+                  </div>
+                  <button
+                    type="button"
+                    className="button secondary small"
+                    disabled={Boolean(previewBusy) || !(overview.uploaded_local_count && overview.uploaded_local_count > 0)}
+                    onClick={() => void openCleanupPreview('uploaded_local_originals')}
+                  >
+                    <Cloud size={13} aria-hidden />
+                    {previewBusy === 'uploaded_local_originals' ? '统计中…' : '预演释放原图'}
+                  </button>
+                </div>
+                <p className="muted small">
+                  仅删除已上传至 CloudFlare-ImgBed 的本地原图文件（默认包含已收藏作品），清理前自动生成受保护的本地 WebP 缩略图；后续可在作品详情随时点击「从图床拉回本地」。
+                  {(overview.offloaded_asset_count || 0) > 0 && (
+                    <> 当前已有 {overview.offloaded_asset_count} 件作品处于仅缩略图状态（受保护缩略图占用 {formatStorageBytes(overview.pinned_thumb_bytes || 0)}）。</>
+                  )}
+                </p>
 
                 <div className={styles.localStorageAgeRow}>
                   <div className={styles.localStorageAgeControls}>

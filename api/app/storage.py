@@ -104,3 +104,92 @@ def read_asset(asset):
 
 def delete_asset_file(asset):
     asset_path(asset).unlink(missing_ok=True)
+
+
+_SAFE_ASSET_TOKEN_RE = re.compile(r"[^A-Za-z0-9_-]+")
+
+
+def pinned_thumb_dir() -> Path:
+    """Durable directory for thumbnails of locally-offloaded assets (protected from thumb_cache cleanup)."""
+    root = (settings.data_dir / "asset-thumbs-pinned").resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    return root
+
+
+def pinned_thumb_path(asset: dict) -> Path:
+    safe_id = _SAFE_ASSET_TOKEN_RE.sub("", str(asset.get("id") or ""))[:64]
+    if not safe_id:
+        raise ValueError("非法素材编号")
+    root = pinned_thumb_dir()
+    target = (root / f"{safe_id}.webp").resolve()
+    if not target.is_relative_to(root):
+        raise ValueError("非法缩略图路径")
+    return target
+
+
+def create_pinned_thumb_from_path(asset: dict, source_path: Path) -> Path:
+    """Generate and atomically persist a WebP thumbnail before removing the local original."""
+    target = pinned_thumb_path(asset)
+    with Image.open(source_path) as image:
+        image.thumbnail((480, 480))
+        buf = io.BytesIO()
+        mode = "RGBA" if image.mode in {"RGBA", "LA"} else "RGB"
+        image.convert(mode).save(buf, "WEBP", quality=82)
+        webp = buf.getvalue()
+    tmp = target.with_name(f"{target.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        tmp.write_bytes(webp)
+        tmp.replace(target)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+    return target
+
+
+def delete_pinned_thumb(asset: dict) -> None:
+    try:
+        target = pinned_thumb_path(asset)
+    except ValueError:
+        return
+    target.unlink(missing_ok=True)
+
+
+def restore_asset_image_bytes(asset: dict, content: bytes) -> dict:
+    """Validate downloaded image bytes and atomically restore them to the asset's local storage_key."""
+    if not content or len(content) > settings.max_upload_bytes:
+        raise ValueError("图片为空或超过本地大小限制")
+    try:
+        with Image.open(io.BytesIO(content)) as im:
+            im.verify()
+        with Image.open(io.BytesIO(content)) as im:
+            width, height = im.size
+            detected_mime = Image.MIME.get(im.format)
+    except Exception as exc:
+        raise ValueError(f"拉回的文件不是有效图片：{exc}") from exc
+    if not detected_mime or detected_mime not in ALLOWED or not detected_mime.startswith("image/"):
+        raise ValueError(f"不支持的图片格式：{detected_mime or 'unknown'}")
+
+    target = asset_path(asset)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    digest = hashlib.sha256(content).hexdigest()
+    tmp = target.with_suffix(target.suffix + f".{uuid.uuid4().hex}.partial")
+    try:
+        tmp.write_bytes(content)
+        with tmp.open("rb") as verify_fh:
+            actual_sha = hashlib.file_digest(verify_fh, "sha256").hexdigest()
+        if actual_sha != digest:
+            raise OSError("拉回图片落盘校验失败")
+        tmp.replace(target)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+    return {
+        "mime": detected_mime,
+        "size": len(content),
+        "sha256": digest,
+        "width": width,
+        "height": height,
+        "local_offloaded": False,
+        "local_offloaded_at": None,
+    }

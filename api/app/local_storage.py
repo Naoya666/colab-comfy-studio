@@ -19,10 +19,17 @@ from .asset_routes import _asset_thumb_dir, _delete_asset_thumbs
 from .batch_zip import STREAM_CHUNK_BYTES, open_zip_spool
 from .common import APIError, own
 from .config import settings
+from .db import utc_isoformat, utcnow
 from .gpu.model_library import ACTIVE as ACTIVE_MODEL_DOWNLOAD_STATES
 from .gpu.model_library import transfer_lock
 from .gpu.repository import Repository
-from .storage import asset_path, delete_asset_file
+from .storage import (
+    asset_path,
+    create_pinned_thumb_from_path,
+    delete_asset_file,
+    delete_pinned_thumb,
+    pinned_thumb_dir,
+)
 
 _TERMINAL_JOB_STATES = frozenset({
     "completed",
@@ -42,6 +49,7 @@ _CLEANUP_ACTIONS = frozenset({
     "temp_and_orphans",
     "diagnostics",
     "unfavorited_outputs",
+    "uploaded_local_originals",
 })
 
 
@@ -60,6 +68,16 @@ def _parse_iso_epoch(value: Any) -> float | None:
         return dt.timestamp()
     except ValueError:
         return None
+
+
+def _is_uploaded_imgbed_image(asset: dict) -> bool:
+    imgbed = asset.get("imgbed")
+    return (
+        isinstance(imgbed, dict)
+        and bool(imgbed.get("remote_id"))
+        and bool(imgbed.get("url"))
+        and str(asset.get("mime") or "").startswith("image/")
+    )
 
 
 def _is_diagnostic_asset(asset: dict) -> bool:
@@ -394,9 +412,11 @@ def _build_local_storage_state(st, owner_id: str, *, now: float | None = None) -
     known_asset_paths: set[Path] = set()
     outputs_favorite: list[tuple[dict, Path, int]] = []
     outputs_unfavorited: list[tuple[dict, Path, int]] = []
+    uploaded_local_originals: list[tuple[dict, Path, int]] = []
     reference_uploads: list[tuple[dict, Path, int]] = []
     diagnostic_assets: list[tuple[dict, Path, int]] = []
     missing_disk_assets = 0
+    offloaded_asset_count = 0
 
     project_buckets: dict[str, dict[str, Any]] = {}
 
@@ -426,7 +446,10 @@ def _build_local_storage_state(st, owner_id: str, *, now: float | None = None) -
             continue
         known_asset_paths.add(fp)
         disk_size, exists = _safe_stat_size(fp)
-        if not exists:
+        is_offloaded = asset.get("local_offloaded") is True
+        if is_offloaded:
+            offloaded_asset_count += 1
+        elif not exists:
             missing_disk_assets += 1
         pid = str(asset.get("project_id") or "")
         if _is_diagnostic_asset(asset):
@@ -443,6 +466,8 @@ def _build_local_storage_state(st, owner_id: str, *, now: float | None = None) -
                 outputs_unfavorited.append((asset, fp, disk_size))
                 bucket["unfavorited_bytes"] += disk_size
                 bucket["unfavorited_count"] += 1
+            if not is_offloaded and exists and _is_uploaded_imgbed_image(asset):
+                uploaded_local_originals.append((asset, fp, disk_size))
         else:
             reference_uploads.append((asset, fp, disk_size))
             bucket = _project_bucket(pid)
@@ -450,8 +475,12 @@ def _build_local_storage_state(st, owner_id: str, *, now: float | None = None) -
             bucket["total_count"] += 1
             bucket["reference_bytes"] += disk_size
             bucket["reference_count"] += 1
+            if not is_offloaded and exists and _is_uploaded_imgbed_image(asset):
+                uploaded_local_originals.append((asset, fp, disk_size))
 
     thumb_files = _scan_thumb_caches(owner_id)
+    pinned_thumb_files = _iter_regular_files(pinned_thumb_dir())
+    pinned_thumb_bytes = sum(sz for _, sz, _ in pinned_thumb_files)
     gpu_result_files, gpu_result_dirs = _scan_gpu_results(owner_id, protections["active_job_ids"])
     temp_orphans = _scan_temp_and_orphans(
         owner_id,
@@ -549,7 +578,11 @@ def _build_local_storage_state(st, owner_id: str, *, now: float | None = None) -
         },
     ]
 
-    studio_total_bytes = sum(cat["bytes"] for cat in categories)
+    uploaded_local_bytes = sum(sz for _, _, sz in uploaded_local_originals)
+    uploaded_local_stripped_count = sum(
+        1 for asset, _, _ in uploaded_local_originals if (asset.get("imgbed") or {}).get("upload_mode") == "stripped"
+    )
+    studio_total_bytes = sum(cat["bytes"] for cat in categories) + pinned_thumb_bytes
     safe_reclaimable_bytes = thumb_bytes + temp_bytes + diag_bytes + db_info["reclaimable_bytes"]
 
     projects_list = sorted(
@@ -564,6 +597,11 @@ def _build_local_storage_state(st, owner_id: str, *, now: float | None = None) -
         "safe_reclaimable_bytes": safe_reclaimable_bytes,
         "unfavorited_bytes": unfav_bytes,
         "unfavorited_count": len(outputs_unfavorited),
+        "uploaded_local_bytes": uploaded_local_bytes,
+        "uploaded_local_count": len(uploaded_local_originals),
+        "uploaded_local_stripped_count": uploaded_local_stripped_count,
+        "offloaded_asset_count": offloaded_asset_count,
+        "pinned_thumb_bytes": pinned_thumb_bytes,
         "protected_asset_count": len(protected_asset_ids),
         "missing_disk_assets": missing_disk_assets,
         "categories": categories,
@@ -573,6 +611,7 @@ def _build_local_storage_state(st, owner_id: str, *, now: float | None = None) -
     return {
         "summary": summary,
         "outputs_unfavorited": outputs_unfavorited,
+        "uploaded_local_originals": uploaded_local_originals,
         "diagnostic_assets": diagnostic_assets,
         "gpu_result_files": gpu_result_files,
         "gpu_result_dirs": gpu_result_dirs,
@@ -630,6 +669,24 @@ def _select_unfavorited_targets(
     return targets, protected_skipped
 
 
+def _select_uploaded_local_targets(
+    state: dict[str, Any],
+    *,
+    project_id: str | None,
+) -> tuple[list[tuple[dict, Path, int]], int]:
+    protected = state["protected_asset_ids"]
+    targets: list[tuple[dict, Path, int]] = []
+    protected_skipped = 0
+    for asset, fp, disk_size in state["uploaded_local_originals"]:
+        if project_id and str(asset.get("project_id") or "") != project_id:
+            continue
+        if str(asset["id"]) in protected:
+            protected_skipped += 1
+            continue
+        targets.append((asset, fp, disk_size))
+    return targets, protected_skipped
+
+
 def preview_local_storage_cleanup(
     st,
     owner_id: str,
@@ -643,6 +700,8 @@ def preview_local_storage_cleanup(
     warnings: list[str] = []
     samples: list[dict[str, Any]] = []
     protected_skipped = 0
+    favorite_count = 0
+    stripped_only_count = 0
 
     if action == "thumb_cache":
         files = state["thumb_files"]
@@ -668,6 +727,33 @@ def preview_local_storage_cleanup(
             samples.append({"name": str(asset.get("filename") or asset["id"]), "bytes": sz, "kind": "diagnostic_asset"})
         for fp, sz, _ in gpu_files[:3]:
             samples.append({"name": f"{fp.parent.name}/{fp.name}", "bytes": sz, "kind": "gpu_result"})
+    elif action == "uploaded_local_originals":
+        targets, protected_skipped = _select_uploaded_local_targets(state, project_id=pid)
+        item_count = len(targets)
+        reclaimable_bytes = sum(sz for _, _, sz in targets)
+        favorite_count = sum(1 for asset, _, _ in targets if asset.get("favorite") is True)
+        stripped_only_count = sum(
+            1 for asset, _, _ in targets if (asset.get("imgbed") or {}).get("upload_mode") == "stripped"
+        )
+        samples = [
+            {
+                "id": asset["id"],
+                "name": str(asset.get("filename") or asset["id"]),
+                "bytes": sz,
+                "kind": "stripped" if (asset.get("imgbed") or {}).get("upload_mode") == "stripped" else "original",
+                "created_at": asset.get("created_at"),
+            }
+            for asset, _, sz in targets[:8]
+        ]
+        if protected_skipped > 0:
+            warnings.append(f"已自动跳过 {protected_skipped} 件正被运行中任务引用的作品。")
+        if favorite_count > 0:
+            warnings.append(f"默认包含 {favorite_count} 件已收藏作品：仅删除本地原图并保留持久化缩略图与图床外链，不会删除作品记录。")
+        if stripped_only_count > 0:
+            warnings.append(
+                f"提示：其中 {stripped_only_count} 件在图床保存的是「去元数据版」，删除本地原图后将无法从图片文件恢复 PNG 内嵌工作流，但作品库中的提示词与生成参数仍会保留。"
+            )
+        warnings.append("清理前会先生成受保护的本地 WebP 缩略图（不会被清空缩略图缓存误删），后续可随时在作品详情点击「从图床拉回本地」。")
     else:  # unfavorited_outputs
         targets, protected_skipped = _select_unfavorited_targets(state, older_than_days=days, project_id=pid)
         item_count = len(targets)
@@ -685,7 +771,7 @@ def preview_local_storage_cleanup(
             warnings.append(f"已自动跳过 {protected_skipped} 件正被运行中任务引用的作品。")
         warnings.append("已收藏作品与上传/导入的参考素材不会被删除；删除后无法恢复。")
 
-    return {
+    result: dict[str, Any] = {
         "action": action,
         "older_than_days": days if action == "unfavorited_outputs" else None,
         "project_id": pid,
@@ -695,6 +781,10 @@ def preview_local_storage_cleanup(
         "samples": samples,
         "warnings": warnings,
     }
+    if action == "uploaded_local_originals":
+        result["favorite_count"] = favorite_count
+        result["stripped_only_count"] = stripped_only_count
+    return result
 
 
 def _prune_empty_dirs(root: Path, *, stop_at: Path) -> None:
@@ -806,6 +896,59 @@ def execute_local_storage_cleanup(
             except OSError:
                 skipped_count += len(nested)
 
+    elif action == "uploaded_local_originals":
+        targets, protected_skipped = _select_uploaded_local_targets(state, project_id=pid)
+        skipped_count += protected_skipped
+        if protected_skipped > 0:
+            skipped_reasons.append(f"已跳过 {protected_skipped} 件正被活跃任务引用的作品。")
+        owner_assets_root = (settings.data_dir / "assets" / owner_id).resolve()
+        fresh_protections = (
+            _collect_active_protections(
+                st,
+                owner_id,
+                {str(a["id"]) for a, _, _ in targets},
+                [a for a, _, _ in targets],
+            )
+            if targets
+            else {"protected_asset_ids": set()}
+        )
+        fresh_protected = fresh_protections["protected_asset_ids"]
+        for asset, fp, sz in targets:
+            try:
+                if str(asset["id"]) in fresh_protected:
+                    skipped_count += 1
+                    continue
+                fresh_asset = st.get("assets", asset["id"], owner_id)
+                if (
+                    fresh_asset is None
+                    or fresh_asset.get("local_offloaded") is True
+                    or not _is_uploaded_imgbed_image(fresh_asset)
+                    or not fp.is_file()
+                ):
+                    skipped_count += 1
+                    continue
+                # Step 1: persist protected WebP thumbnail BEFORE removing local original.
+                thumb_fp = create_pinned_thumb_from_path(fresh_asset, fp)
+                thumb_size, _ = _safe_stat_size(thumb_fp)
+                # Step 2: mark offloaded in DB before unlinking original.
+                st.update(
+                    "assets",
+                    asset["id"],
+                    {
+                        "local_offloaded": True,
+                        "local_offloaded_at": utc_isoformat(utcnow()),
+                    },
+                    owner_id,
+                )
+                # Step 3: remove local original & duplicate volatile thumb cache.
+                delete_asset_file(fresh_asset)
+                _delete_asset_thumbs(fresh_asset)
+                _prune_empty_dirs(fp.parent, stop_at=owner_assets_root)
+                deleted_count += 1
+                freed_bytes += max(0, sz - thumb_size)
+            except (OSError, ValueError, KeyError):
+                skipped_count += 1
+
     else:  # unfavorited_outputs
         targets, protected_skipped = _select_unfavorited_targets(state, older_than_days=days, project_id=pid)
         skipped_count += protected_skipped
@@ -834,6 +977,7 @@ def execute_local_storage_cleanup(
                     continue
                 delete_asset_file(fresh_asset)
                 _delete_asset_thumbs(fresh_asset)
+                delete_pinned_thumb(fresh_asset)
                 st.delete("assets", asset["id"], owner_id)
                 _prune_empty_dirs(fp.parent, stop_at=owner_assets_root)
                 deleted_count += 1

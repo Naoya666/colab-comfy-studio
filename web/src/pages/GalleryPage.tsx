@@ -2,6 +2,7 @@ import { useCallback, useMemo, useState } from 'react';
 import {
   Image as ImageIcon, Film, Search, Star, Check, Eye, RotateCcw, Trash2, Play,
   Layers, CheckSquare, X, FileJson, RefreshCw, Workflow, Folder, FolderInput,
+  Cloud, CloudUpload, CloudOff,
 } from 'lucide-react';
 import { assetUrl, type GalleryAsset, type GpuWorkflow, type Project } from '../lib/gpu-api';
 import {
@@ -16,9 +17,10 @@ import { projectOptionLabel, projectTitleById } from '../lib/project-label';
 import { workflowTitle } from '../lib/workflow-copy';
 import { BatchZipDownloadButton } from '../components/BatchZipDownloadButton';
 import { ConfirmDialog } from '../components/Feedback';
+import { ImgBedBatchModal, type ImgBedBatchAction } from '../components/ImgBedBatchModal';
 import styles from '../gpu.module.css';
 
-type Filter = 'all' | 'image' | 'video' | 'favorite' | 'unfavorited';
+type Filter = 'all' | 'image' | 'video' | 'favorite' | 'unfavorited' | 'imgbed';
 
 function dims(asset: GalleryAsset): string {
   const meta = (asset.metadata || {}) as Record<string, unknown>;
@@ -41,6 +43,8 @@ export function GalleryPanel({
   onBatchDelete,
   onBatchDownload,
   onRequestMove,
+  onAssetsUpdated,
+  onToast,
   onOpen,
   onReuse,
   onGoCreate,
@@ -59,6 +63,8 @@ export function GalleryPanel({
   onBatchDelete: (ids: string[]) => Promise<{ removedIds: string[]; error?: string }>;
   onBatchDownload?: (ids: string[], mode: ImageDownloadMode) => Promise<{ error?: string }>;
   onRequestMove?: (ids: string[], opts?: { currentProjectId?: string; onMoved?: (movedIds: string[]) => void }) => void;
+  onAssetsUpdated?: (updated: GalleryAsset[]) => void;
+  onToast?: (message: string, tone?: 'info' | 'success' | 'error') => void;
   onOpen: (asset: GalleryAsset, ordered?: GalleryAsset[]) => void;
   onReuse?: (asset: GalleryAsset) => void;
   onGoCreate?: () => void;
@@ -78,6 +84,7 @@ export function GalleryPanel({
   const [deletingBatch, setDeletingBatch] = useState(false);
   const [downloadingBatch, setDownloadingBatch] = useState(false);
   const [downloadMode, setDownloadMode] = useState<ImageDownloadMode>(() => loadImageDownloadMode());
+  const [imgbedBatchAction, setImgbedBatchAction] = useState<ImgBedBatchAction | null>(null);
 
   const workflowByKey = useMemo(() => {
     const map = new Map<string, GpuWorkflow>();
@@ -145,6 +152,7 @@ export function GalleryPanel({
       if (filter === 'video' && !isVideo) return false;
       if (filter === 'favorite' && !asset.favorite) return false;
       if (filter === 'unfavorited' && asset.favorite) return false;
+      if (filter === 'imgbed' && !asset.imgbed?.remote_id) return false;
       if (activeWorkflowFilter && asset.workflow_key !== activeWorkflowFilter) return false;
       return matchesGalleryQuery(asset, query, workflowLabel(asset.workflow_key), getProjectTitle(asset.project_id));
     });
@@ -162,6 +170,18 @@ export function GalleryPanel({
   const activeCheckedIds = useMemo(
     () => [...checkedIds].filter((id) => galleryById.has(id)),
     [checkedIds, galleryById],
+  );
+  const checkedAssets = useMemo(
+    () => activeCheckedIds.map((id) => galleryById.get(id)!).filter(Boolean),
+    [activeCheckedIds, galleryById],
+  );
+  const checkedUploadableCount = useMemo(
+    () => checkedAssets.filter((a) => !a.imgbed?.remote_id && a.mime.startsWith('image/') && !a.local_offloaded).length,
+    [checkedAssets],
+  );
+  const checkedUploadedCount = useMemo(
+    () => checkedAssets.filter((a) => Boolean(a.imgbed?.remote_id)).length,
+    [checkedAssets],
   );
   const hasStrippableSelected = useMemo(
     () => activeCheckedIds.some((id) => isStrippableImageMime(galleryById.get(id)?.mime)),
@@ -281,6 +301,20 @@ export function GalleryPanel({
             {isVideo ? <Film size={12} strokeWidth={1.8} aria-hidden /> : <ImageIcon size={12} strokeWidth={1.8} aria-hidden />}
             {isVideo ? '视频' : isJson ? '诊断' : '图片'}
           </span>
+          {(asset.imgbed?.remote_id || asset.local_offloaded) && (
+            <span
+              className={styles.tileCloudBadge}
+              data-offloaded={Boolean(asset.local_offloaded)}
+              title={
+                asset.local_offloaded
+                  ? '已上云，本地原图已清理（仅保留缩略图）'
+                  : `已上传图床：/${asset.imgbed?.folder || ''}`
+              }
+            >
+              <Cloud size={11} strokeWidth={2} aria-hidden />
+              {asset.local_offloaded ? '仅缩略图' : '已上云'}
+            </span>
+          )}
           {(batchMode || inspectedId === undefined) && (
             <button
               type="button"
@@ -456,6 +490,22 @@ export function GalleryPanel({
             )}
             <button
               type="button"
+              className="button secondary small"
+              disabled={!activeCheckedIds.length}
+              onClick={() => setImgbedBatchAction('upload')}
+            >
+              <CloudUpload size={14} aria-hidden />批量上传图床 ({checkedUploadableCount})
+            </button>
+            <button
+              type="button"
+              className="button secondary small"
+              disabled={checkedUploadedCount === 0}
+              onClick={() => setImgbedBatchAction('delete')}
+            >
+              <CloudOff size={14} aria-hidden />批量从图床删除 ({checkedUploadedCount})
+            </button>
+            <button
+              type="button"
               className="button danger small"
               disabled={!activeCheckedIds.length || deletingBatch}
               onClick={() => setConfirmBatchDelete({
@@ -502,6 +552,7 @@ export function GalleryPanel({
           {chip('video', '视频')}
           {chip('favorite', '收藏', <Star size={13} strokeWidth={1.8} aria-hidden />)}
           {chip('unfavorited', '未收藏')}
+          {chip('imgbed', '已上云', <Cloud size={13} strokeWidth={1.8} aria-hidden />)}
         </div>
         <div className={styles.filterRight}>
           {onProjectFilterChange && (projects.length > 0 || extraProjectIds.length > 0) && (
@@ -652,6 +703,16 @@ export function GalleryPanel({
         error={confirmBatchDelete?.error}
         onCancel={() => setConfirmBatchDelete(null)}
         onConfirm={() => void executeBatchDelete()}
+      />
+
+      <ImgBedBatchModal
+        open={Boolean(imgbedBatchAction)}
+        action={imgbedBatchAction || 'upload'}
+        assets={checkedAssets}
+        projects={projects}
+        onClose={() => setImgbedBatchAction(null)}
+        onAssetsUpdated={(updated) => onAssetsUpdated?.(updated)}
+        onToast={(msg, tone) => onToast?.(msg, tone)}
       />
     </div>
   );

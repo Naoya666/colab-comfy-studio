@@ -1,0 +1,514 @@
+import { useEffect, useState } from 'react';
+import {
+  AlertTriangle,
+  Cloud,
+  CloudUpload,
+  Copy,
+  ExternalLink,
+  FolderSync,
+  Link2,
+  Trash2,
+  X,
+} from 'lucide-react';
+import {
+  apiMessage,
+  deleteAssetFromImgBed,
+  getImgBedSettings,
+  moveAssetInImgBed,
+  uploadAssetToImgBed,
+  type GalleryAsset,
+  type ImgBedSettings,
+  type ImgBedUploadMode,
+} from '../lib/gpu-api';
+import { isStrippableImageMime } from '../lib/download-prefs';
+import {
+  deriveSubFolder,
+  formatImgBedFullPath,
+  formatRootPrefix,
+  formatShareLink,
+  sanitizeProjectFolderSegment,
+  type ShareLinkFormat,
+} from '../lib/imgbed';
+import { formatInstanceTime } from '../lib/instance-time';
+import { useBodyScrollLock } from '../lib/modal-scroll-lock';
+import styles from '../gpu.module.css';
+
+export function ImgBedAssetModal({
+  open,
+  asset,
+  projectName,
+  onClose,
+  onAssetUpdated,
+  onToast,
+}: {
+  open: boolean;
+  asset: GalleryAsset;
+  projectName?: string;
+  onClose: () => void;
+  onAssetUpdated: (updated: GalleryAsset) => void;
+  onToast: (message: string, tone?: 'info' | 'success' | 'error') => void;
+}) {
+  useBodyScrollLock(open);
+
+  const [config, setConfig] = useState<ImgBedSettings | null>(null);
+  const [loadingConfig, setLoadingConfig] = useState(false);
+  const [uploadMode, setUploadMode] = useState<ImgBedUploadMode>('original');
+  const [subFolder, setSubFolder] = useState('');
+  const [moveSubFolder, setMoveSubFolder] = useState('');
+
+  const [busy, setBusy] = useState<'upload' | 'move' | 'delete' | null>(null);
+  const [error, setError] = useState('');
+  const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
+  const [confirmDataLoss, setConfirmDataLoss] = useState(false);
+  const [forceUnlink, setForceUnlink] = useState(false);
+
+  const imgbed = asset.imgbed || null;
+  const strippable = isStrippableImageMime(asset.mime);
+  const rootFolder = config?.default_root_folder ?? imgbed?.root_folder ?? 'colab-studio';
+
+  useEffect(() => {
+    if (!open) return;
+    let alive = true;
+    setLoadingConfig(true);
+    setError('');
+    setConfirmDeleteOpen(false);
+    setConfirmDataLoss(false);
+    setForceUnlink(false);
+    setUploadMode('original');
+
+    getImgBedSettings()
+      .then((cfg) => {
+        if (!alive) return;
+        setConfig(cfg);
+        const defaultSub = sanitizeProjectFolderSegment(projectName);
+        setSubFolder(defaultSub);
+        if (asset.imgbed) {
+          setMoveSubFolder(
+            asset.imgbed.sub_folder !== undefined
+              ? asset.imgbed.sub_folder
+              : deriveSubFolder(asset.imgbed.folder, cfg.default_root_folder || ''),
+          );
+        }
+      })
+      .catch((cause) => {
+        if (alive) setError(apiMessage(cause));
+      })
+      .finally(() => {
+        if (alive) setLoadingConfig(false);
+      });
+
+    return () => { alive = false; };
+  }, [open, asset.id, asset.imgbed, projectName]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !busy) {
+        e.stopPropagation();
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [open, busy, onClose]);
+
+  if (!open) return null;
+
+  async function copyShare(format: ShareLinkFormat) {
+    if (!imgbed?.url) return;
+    const text = formatShareLink(imgbed.url, asset.filename || asset.id, format);
+    try {
+      await navigator.clipboard.writeText(text);
+      const label = format === 'markdown' ? 'Markdown 链接' : format === 'html' ? 'HTML 代码' : '图片直链';
+      onToast(`已复制${label}`, 'success');
+    } catch {
+      onToast('无法访问剪贴板，请手动选中复制', 'error');
+    }
+  }
+
+  async function handleUpload() {
+    if (busy) return;
+    setBusy('upload');
+    setError('');
+    try {
+      const res = await uploadAssetToImgBed(asset.id, {
+        mode: uploadMode,
+        sub_folder: subFolder.trim(),
+      });
+      onAssetUpdated(res.asset);
+      setMoveSubFolder(
+        res.asset.imgbed?.sub_folder ?? deriveSubFolder(res.asset.imgbed?.folder, rootFolder),
+      );
+      onToast('已上传到 CloudFlare-ImgBed 图床', 'success');
+    } catch (cause) {
+      setError(apiMessage(cause));
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function handleMove() {
+    if (busy) return;
+    setBusy('move');
+    setError('');
+    try {
+      const res = await moveAssetInImgBed(asset.id, { sub_folder: moveSubFolder.trim() });
+      onAssetUpdated(res.asset);
+      onToast(res.moved ? '图床目录已修改，分享外链已更新' : '目录未变化', res.moved ? 'success' : 'info');
+    } catch (cause) {
+      setError(apiMessage(cause));
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function handleDelete() {
+    if (busy) return;
+    if (asset.local_offloaded && !confirmDataLoss) {
+      setError('请先勾选确认框，知晓本地原图已清理的风险后再删除。');
+      return;
+    }
+    setBusy('delete');
+    setError('');
+    try {
+      const res = await deleteAssetFromImgBed(asset.id, {
+        confirm_data_loss: Boolean(asset.local_offloaded && confirmDataLoss),
+        force_unlink: forceUnlink,
+      });
+      onAssetUpdated(res.asset);
+      setConfirmDeleteOpen(false);
+      setConfirmDataLoss(false);
+      setForceUnlink(false);
+      setSubFolder(sanitizeProjectFolderSegment(projectName));
+      onToast(
+        forceUnlink
+          ? '已解除本地图床关联'
+          : res.existed
+            ? '已从 CloudFlare-ImgBed 图床删除该图片'
+            : '远端文件已不存在，已清理本地图床关联',
+        'success',
+      );
+    } catch (cause) {
+      setError(apiMessage(cause));
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  const rootPrefix = formatRootPrefix(rootFolder);
+  const uploadFullPreview = formatImgBedFullPath(rootFolder, subFolder);
+  const moveFullPreview = formatImgBedFullPath(rootFolder, moveSubFolder);
+
+  return (
+    <div
+      className={styles.dialogBackdrop}
+      role="presentation"
+      onClick={(e) => { e.stopPropagation(); if (!busy) onClose(); }}
+    >
+      <section
+        className={`${styles.dialog} ${styles.imgbedDialog}`}
+        role="dialog"
+        aria-modal="true"
+        aria-label="图床管理"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className={styles.cardHead}>
+          <h2 style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+            <Cloud size={18} strokeWidth={1.7} aria-hidden />
+            图床管理
+          </h2>
+          <button
+            type="button"
+            className={styles.iconGhost}
+            disabled={Boolean(busy)}
+            aria-label="关闭"
+            onClick={onClose}
+          >
+            <X size={18} aria-hidden />
+          </button>
+        </div>
+
+        <p className="muted small" style={{ marginTop: -4 }}>
+          作品：<strong>{asset.filename || asset.id}</strong>
+          {imgbed ? (
+            <span className="pill solid" style={{ marginLeft: 8 }}>已上云</span>
+          ) : (
+            <span className="pill" style={{ marginLeft: 8 }}>未上传</span>
+          )}
+          {asset.local_offloaded && (
+            <span className="pill" style={{ marginLeft: 6 }}>本地原图已清理</span>
+          )}
+        </p>
+
+        {loadingConfig && !config ? (
+          <p className="muted small" role="status">正在读取图床配置…</p>
+        ) : !imgbed ? (
+          /* -------------------- Not uploaded yet -------------------- */
+          <div className={styles.stack}>
+            {!config?.configured ? (
+              <p className="status error" role="alert">
+                尚未配置 CloudFlare-ImgBed 图床，请先前往「设置 → CloudFlare-ImgBed 图床」填写站点地址与 API Token。
+              </p>
+            ) : asset.local_offloaded ? (
+              <p className="status error" role="alert">
+                该图片本地原图已清理且无图床记录，无法上传。
+              </p>
+            ) : (
+              <>
+                <div className={styles.inlinePanel}>
+                  <strong className="small">上传版本</strong>
+                  <div className={styles.imgbedModeChoices}>
+                    <label className={styles.imgbedRadioCard} data-active={uploadMode === 'original'}>
+                      <input
+                        type="radio"
+                        name="imgbed-upload-mode"
+                        value="original"
+                        checked={uploadMode === 'original'}
+                        disabled={Boolean(busy)}
+                        onChange={() => setUploadMode('original')}
+                      />
+                      <span>
+                        <strong>上传原图</strong>
+                        <small className="muted">保留原始文件与 PNG 工作流元数据，适合云端备份</small>
+                      </span>
+                    </label>
+                    <label
+                      className={styles.imgbedRadioCard}
+                      data-active={uploadMode === 'stripped'}
+                      data-disabled={!strippable}
+                    >
+                      <input
+                        type="radio"
+                        name="imgbed-upload-mode"
+                        value="stripped"
+                        checked={uploadMode === 'stripped'}
+                        disabled={Boolean(busy) || !strippable}
+                        onChange={() => setUploadMode('stripped')}
+                      />
+                      <span>
+                        <strong>去除元数据后上传</strong>
+                        <small className="muted">
+                          {strippable
+                            ? '移除 ComfyUI 工作流与 EXIF 元数据，适合社交平台分享'
+                            : `当前格式（${asset.mime}）不支持去除元数据`}
+                        </small>
+                      </span>
+                    </label>
+                  </div>
+                </div>
+
+                <div className={styles.inlinePanel}>
+                  <strong className="small">上传目录</strong>
+                  <div className={styles.imgbedPathGroup}>
+                    <span
+                      className={styles.imgbedRootPrefix}
+                      title="默认根目录仅可在「设置 → CloudFlare-ImgBed 图床」中修改"
+                    >
+                      {rootPrefix}
+                    </span>
+                    <input
+                      type="text"
+                      aria-label="图床上传子目录"
+                      placeholder="留空则直接传到根目录，如：项目名 或 项目名/精选"
+                      value={subFolder}
+                      disabled={Boolean(busy)}
+                      onChange={(e) => setSubFolder(e.target.value)}
+                    />
+                  </div>
+                  <p className="muted small">
+                    最终路径：<code>{uploadFullPreview}</code>（左侧根目录不可编辑，如需更改请前往设置页）
+                  </p>
+                </div>
+
+                {error && <p className="status error" role="alert">{error}</p>}
+
+                <div className="actions">
+                  <button type="button" className="button secondary" disabled={Boolean(busy)} onClick={onClose}>
+                    取消
+                  </button>
+                  <button
+                    type="button"
+                    className="button"
+                    disabled={Boolean(busy)}
+                    onClick={() => void handleUpload()}
+                  >
+                    <CloudUpload size={15} aria-hidden />
+                    {busy === 'upload' ? '上传中…' : '上传到图床'}
+                  </button>
+                </div>
+              </>
+            )}
+          </div>
+        ) : (
+          /* -------------------- Already uploaded -------------------- */
+          <div className={styles.stack}>
+            <div className={styles.inlinePanel}>
+              <div className={styles.storageRowHead}>
+                <strong className="small" style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                  <Link2 size={14} aria-hidden />分享外链
+                </strong>
+                <span className="muted small">
+                  {imgbed.upload_mode === 'stripped' ? '去元数据版' : '原图'}
+                  {imgbed.uploaded_at ? ` · ${formatInstanceTime(imgbed.uploaded_at)}` : ''}
+                </span>
+              </div>
+              <input
+                type="text"
+                readOnly
+                aria-label="图床外链地址"
+                value={imgbed.url}
+                onFocus={(e) => e.currentTarget.select()}
+              />
+              <div className="actions">
+                <button type="button" className="button small" onClick={() => void copyShare('url')}>
+                  <Copy size={13} aria-hidden />复制直链
+                </button>
+                <button type="button" className="button secondary small" onClick={() => void copyShare('markdown')}>
+                  <Copy size={13} aria-hidden />复制 Markdown
+                </button>
+                <button type="button" className="button secondary small" onClick={() => void copyShare('html')}>
+                  <Copy size={13} aria-hidden />复制 HTML
+                </button>
+                <a
+                  className="button secondary small"
+                  href={imgbed.url}
+                  target="_blank"
+                  rel="noreferrer"
+                >
+                  <ExternalLink size={13} aria-hidden />打开原图
+                </a>
+              </div>
+            </div>
+
+            <div className={styles.inlinePanel}>
+              <strong className="small" style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                <FolderSync size={14} aria-hidden />修改图床目录
+              </strong>
+              <p className="muted small">
+                当前目录：<code>{formatImgBedFullPath(imgbed.folder || '', '')}</code>
+              </p>
+              <div className={styles.imgbedPathGroup}>
+                <span
+                  className={styles.imgbedRootPrefix}
+                  title="默认根目录仅可在「设置 → CloudFlare-ImgBed 图床」中修改"
+                >
+                  {rootPrefix}
+                </span>
+                <input
+                  type="text"
+                  aria-label="新的图床子目录"
+                  placeholder="留空则移至根目录"
+                  value={moveSubFolder}
+                  disabled={Boolean(busy) || !config?.configured}
+                  onChange={(e) => setMoveSubFolder(e.target.value)}
+                />
+              </div>
+              <p className="muted small">
+                目标目录：<code>{moveFullPreview}</code> · 注意：修改目录后外链路径会随之变更，旧分享链接将失效。
+              </p>
+              <div className="actions">
+                <button
+                  type="button"
+                  className="button secondary small"
+                  disabled={Boolean(busy) || !config?.configured}
+                  onClick={() => void handleMove()}
+                >
+                  <FolderSync size={13} aria-hidden />
+                  {busy === 'move' ? '移动中…' : '保存新目录'}
+                </button>
+              </div>
+            </div>
+
+            <div className={styles.inlinePanel}>
+              <div className={styles.storageRowHead}>
+                <strong className="small" style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                  <Trash2 size={14} aria-hidden />从图床删除
+                </strong>
+                {!confirmDeleteOpen && (
+                  <button
+                    type="button"
+                    className="button danger small"
+                    disabled={Boolean(busy)}
+                    onClick={() => { setError(''); setConfirmDeleteOpen(true); }}
+                  >
+                    <Trash2 size={13} aria-hidden />从图床删除
+                  </button>
+                )}
+              </div>
+              {!confirmDeleteOpen ? (
+                <p className="muted small">
+                  仅删除 CloudFlare-ImgBed 中的远端文件并清除本作品外链记录，不影响本地作品库文件。
+                </p>
+              ) : (
+                <div className={styles.stack}>
+                  {asset.local_offloaded ? (
+                    <p className="status error" role="alert" style={{ display: 'flex', gap: 8, alignItems: 'flex-start' }}>
+                      <AlertTriangle size={16} style={{ flexShrink: 0, marginTop: 2 }} aria-hidden />
+                      <span>
+                        <strong>高危提醒：</strong>该作品的本地原图已清理。从图床删除后原图将永久丢失（本地仅剩缩略图与生成参数）。如需保留，请先在详情页点击「从图床拉回本地」。
+                      </span>
+                    </p>
+                  ) : (
+                    <p className="muted small">
+                      确认从 CloudFlare-ImgBed 删除该文件吗？旧分享链接会立即失效，本地原图不受影响。
+                    </p>
+                  )}
+
+                  {asset.local_offloaded && (
+                    <label className={styles.checkboxRow}>
+                      <input
+                        type="checkbox"
+                        checked={confirmDataLoss}
+                        disabled={Boolean(busy)}
+                        onChange={(e) => setConfirmDataLoss(e.target.checked)}
+                      />
+                      <span className="small">我已知晓本地原图已清理，确认永久删除图床上的唯一原图</span>
+                    </label>
+                  )}
+
+                  <label className={styles.checkboxRow}>
+                    <input
+                      type="checkbox"
+                      checked={forceUnlink}
+                      disabled={Boolean(busy)}
+                      onChange={(e) => setForceUnlink(e.target.checked)}
+                    />
+                    <span className="small muted">仅解除本地图床关联（不请求远端删除，适用于远端已被手动删除或更换图床实例时）</span>
+                  </label>
+
+                  <div className="actions">
+                    <button
+                      type="button"
+                      className="button secondary small"
+                      disabled={Boolean(busy)}
+                      onClick={() => { setConfirmDeleteOpen(false); setConfirmDataLoss(false); setForceUnlink(false); }}
+                    >
+                      取消
+                    </button>
+                    <button
+                      type="button"
+                      className="button danger small"
+                      disabled={Boolean(busy) || (Boolean(asset.local_offloaded) && !confirmDataLoss) || (!forceUnlink && !config?.configured)}
+                      onClick={() => void handleDelete()}
+                    >
+                      <Trash2 size={13} aria-hidden />
+                      {busy === 'delete' ? '删除中…' : forceUnlink ? '确认解除关联' : '确认从图床删除'}
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {error && <p className="status error" role="alert">{error}</p>}
+
+            <div className="actions">
+              <button type="button" className="button secondary" disabled={Boolean(busy)} onClick={onClose}>
+                关闭
+              </button>
+            </div>
+          </div>
+        )}
+      </section>
+    </div>
+  );
+}

@@ -1478,6 +1478,7 @@ export default function App() {
           ? (asset) => setMoveDialog({ ids: [asset.id], currentProjectId: asset.project_id })
           : undefined}
         onDeleteStudio={gs.setConfirmDeleteViewer}
+        onStudioAssetUpdated={(updated) => gs.patchGalleryAssets([updated])}
         onFavoriteNative={(asset) => void gs.favoriteNative(asset)}
         onImportNativeReference={gs.importNativeRef}
         onImportWorkflowBundle={async (bundle) => { await importWorkflow(bundle); }}
@@ -1788,6 +1789,8 @@ export default function App() {
                   onBatchDelete={gs.batchRemove}
                   onBatchDownload={gs.batchDownloadStudio}
                   onRequestMove={(ids, opts) => setMoveDialog({ ids, currentProjectId: opts?.currentProjectId, onMoved: opts?.onMoved })}
+                  onAssetsUpdated={gs.patchGalleryAssets}
+                  onToast={pushToast}
                   onOpen={(asset, ordered) => {
                     gs.setViewerList(ordered || gs.projectGallery);
                     gs.setViewer(asset);

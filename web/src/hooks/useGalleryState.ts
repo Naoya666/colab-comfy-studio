@@ -425,6 +425,22 @@ export function useGalleryState({
     }
   }
 
+  const patchGalleryAssets = useCallback((updatedList: GalleryAsset[]) => {
+    if (!updatedList.length) return;
+    const map = new Map(updatedList.map((item) => [item.id, item]));
+    setGallery((curr) =>
+      curr.map((item) => {
+        const next = map.get(item.id);
+        return next ? { ...item, ...next } : item;
+      }),
+    );
+    setViewer((curr) => {
+      if (!curr) return curr;
+      const next = map.get(curr.id);
+      return next ? { ...curr, ...next } : curr;
+    });
+  }, []);
+
   return {
     gallerySource,
     setGallerySource,
@@ -437,6 +453,7 @@ export function useGalleryState({
     setGalleryError,
     refreshingGallery,
     refreshGallery,
+    patchGalleryAssets,
     viewer,
     setViewer,
     setViewerList,

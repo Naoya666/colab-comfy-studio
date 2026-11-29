@@ -1,9 +1,9 @@
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  ArrowUpRight, ChevronLeft, ChevronRight, Copy, FileCode2, FolderInput, ImagePlus, Maximize2, Minimize2, RotateCcw, Star, Trash2, ZoomIn, ZoomOut,
+  ArrowUpRight, ChevronLeft, ChevronRight, Cloud, CloudDownload, Copy, Download, FileCode2, FolderInput, ImagePlus, Maximize2, Minimize2, RotateCcw, Star, Trash2, ZoomIn, ZoomOut,
 } from 'lucide-react';
 import {
-  apiMessage, assetUrl, fetchNativeOutputBytes,
+  apiMessage, assetUrl, fetchNativeOutputBytes, pullAssetFromImgBedToLocal,
   type GalleryAsset, type GpuJob, type GpuWorkflow, type NativeOutputAsset,
 } from '../lib/gpu-api';
 import { extractPromptText } from '../lib/create-runtime-prefs';
@@ -12,12 +12,14 @@ import {
   saveImageDownloadMode,
   type ImageDownloadMode,
 } from '../lib/download-prefs';
+import { formatImgBedFullPath } from '../lib/imgbed';
 import { formatInstanceTime } from '../lib/instance-time';
 import { paramRows, promptCompositionRows } from '../lib/job-detail-copy';
 import { useBodyScrollLock } from '../lib/modal-scroll-lock';
 import { bytesLabel } from '../lib/model-library';
 import { extractPng, MAX_IMAGE, type ExtractedWorkflow } from '../lib/png-workflow';
 import { GalleryDownloadButton } from './GalleryDownloadButton';
+import { ImgBedAssetModal } from './ImgBedAssetModal';
 import {
   computeNativeScale,
   IDENTITY_TRANSFORM,
@@ -58,6 +60,7 @@ export function GalleryViewer({
   onUseStudioAsReference,
   onMoveStudio,
   onDeleteStudio,
+  onStudioAssetUpdated,
   onFavoriteNative,
   onImportNativeReference,
   onImportWorkflowBundle,
@@ -83,6 +86,7 @@ export function GalleryViewer({
   onUseStudioAsReference: (asset: GalleryAsset) => void;
   onMoveStudio?: (asset: GalleryAsset) => void;
   onDeleteStudio: (asset: GalleryAsset) => void;
+  onStudioAssetUpdated?: (asset: GalleryAsset) => void;
   onFavoriteNative?: (asset: NativeOutputAsset) => void;
   onImportNativeReference?: (asset: NativeOutputAsset) => Promise<void>;
   onImportWorkflowBundle?: (bundleJson: string) => Promise<void>;
@@ -93,6 +97,8 @@ export function GalleryViewer({
   const [extractError, setExtractError] = useState('');
   const [selectedJson, setSelectedJson] = useState<'workflow' | 'prompt'>('workflow');
   const [importingDraft, setImportingDraft] = useState(false);
+  const [imgbedModalOpen, setImgbedModalOpen] = useState(false);
+  const [pullingLocal, setPullingLocal] = useState(false);
   const [downloadMode, setDownloadMode] = useState<ImageDownloadMode>(() => loadImageDownloadMode());
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [lightbox, setLightbox] = useState(false);
@@ -451,7 +457,35 @@ export function GalleryViewer({
   }
 
   const title = item.asset.filename || item.asset.id;
-  const mediaSrc = item.kind === 'studio' ? assetUrl(item.asset) : item.asset.content_url;
+  const studioOffloaded = item.kind === 'studio' && Boolean(item.asset.local_offloaded);
+  const studioImgBed = item.kind === 'studio' ? (item.asset.imgbed || null) : null;
+  const mediaSrc = item.kind === 'studio'
+    ? (studioOffloaded ? (studioImgBed?.url || assetUrl(item.asset, true)) : assetUrl(item.asset))
+    : item.asset.content_url;
+
+  useEffect(() => {
+    setImgbedModalOpen(false);
+  }, [assetId]);
+
+  async function handlePullFromImgBed() {
+    if (item.kind !== 'studio' || pullingLocal) return;
+    setPullingLocal(true);
+    onError('');
+    try {
+      const res = await pullAssetFromImgBedToLocal(item.asset.id);
+      onStudioAssetUpdated?.(res.asset);
+      onToast(
+        res.already_local ? '本地原图已存在' : '已从图床拉回本地原图',
+        'success',
+      );
+    } catch (cause) {
+      const msg = apiMessage(cause);
+      onError(msg);
+      onToast(`拉回本地失败：${msg}`, 'error');
+    } finally {
+      setPullingLocal(false);
+    }
+  }
 
   const handleDownloadModeChange = useCallback((next: ImageDownloadMode) => {
     setDownloadMode(next);
@@ -604,12 +638,25 @@ export function GalleryViewer({
                   {item.asset.favorite ? '已收藏' : '收藏'}
                 </button>
               ) : null}
-              <GalleryDownloadButton
-                item={item}
-                mode={downloadMode}
-                onModeChange={handleDownloadModeChange}
-                placement="down"
-              />
+              {studioOffloaded ? (
+                studioImgBed?.url ? (
+                  <a
+                    className="button secondary small"
+                    href={studioImgBed.url}
+                    target="_blank"
+                    rel="noreferrer"
+                  >
+                    <Download size={14} strokeWidth={1.6} aria-hidden />打开图床原图
+                  </a>
+                ) : null
+              ) : (
+                <GalleryDownloadButton
+                  item={item}
+                  mode={downloadMode}
+                  onModeChange={handleDownloadModeChange}
+                  placement="down"
+                />
+              )}
             </>
           )}
           <button
@@ -695,6 +742,30 @@ export function GalleryViewer({
         </div>
       </div>
 
+      {!isExpanded && studioOffloaded && (
+        <div className={styles.offloadedBanner} role="status">
+          <div className={styles.offloadedBannerText}>
+            <Cloud size={15} strokeWidth={1.7} aria-hidden />
+            <span className="small">
+              {studioImgBed?.url
+                ? '本地原图已清理（仅保留本地缩略图），当前预览来自 CloudFlare-ImgBed 图床。'
+                : '本地原图已清理，且图床外链已移除，当前仅保留本地缩略图与生成参数。'}
+            </span>
+          </div>
+          {studioImgBed?.url && (
+            <button
+              type="button"
+              className="button small"
+              disabled={pullingLocal}
+              onClick={() => void handlePullFromImgBed()}
+            >
+              <CloudDownload size={14} strokeWidth={1.7} aria-hidden />
+              {pullingLocal ? '拉回中…' : '从图床拉回本地'}
+            </button>
+          )}
+        </div>
+      )}
+
       {!isExpanded && item.kind === 'studio' && hasStudioInfo && (
         <details className="foldable" open={inlineViewer}>
           <summary>作品信息</summary>
@@ -721,6 +792,15 @@ export function GalleryViewer({
               )}
               {studioCreatedAt && (
                 <><dt>生成时间</dt><dd>{formatInstanceTime(studioCreatedAt)}</dd></>
+              )}
+              {studioImgBed && (
+                <>
+                  <dt>图床状态</dt>
+                  <dd>
+                    已上传（{studioImgBed.upload_mode === 'stripped' ? '去元数据版' : '原图'}）
+                    · <code>{formatImgBedFullPath(studioImgBed.folder || '', '')}</code>
+                  </dd>
+                </>
               )}
               {viewerJobId && (
                 <>
@@ -801,8 +881,35 @@ export function GalleryViewer({
               <RotateCcw size={14} strokeWidth={1.6} aria-hidden />用同样参数再来一次
             </button>
             {(mime.startsWith('image/') || mime.startsWith('video/')) && (
-              <button className="button secondary small" type="button" onClick={() => onUseStudioAsReference(item.asset)}>
+              <button
+                className="button secondary small"
+                type="button"
+                disabled={studioOffloaded}
+                title={studioOffloaded ? '本地原图已清理，请先从图床拉回本地后再用作参考图' : undefined}
+                onClick={() => onUseStudioAsReference(item.asset)}
+              >
                 <ImagePlus size={14} strokeWidth={1.6} aria-hidden />用作参考图
+              </button>
+            )}
+            {isImage && (
+              <button
+                className={`button small ${studioImgBed ? '' : 'secondary'}`}
+                type="button"
+                onClick={() => setImgbedModalOpen(true)}
+              >
+                <Cloud size={14} strokeWidth={1.6} aria-hidden />
+                {studioImgBed ? '图床管理（已上云）' : '图床管理'}
+              </button>
+            )}
+            {studioOffloaded && studioImgBed?.url && (
+              <button
+                className="button secondary small"
+                type="button"
+                disabled={pullingLocal}
+                onClick={() => void handlePullFromImgBed()}
+              >
+                <CloudDownload size={14} strokeWidth={1.6} aria-hidden />
+                {pullingLocal ? '拉回中…' : '从图床拉回本地'}
               </button>
             )}
             {onMoveStudio && (
@@ -810,11 +917,24 @@ export function GalleryViewer({
                 <FolderInput size={14} strokeWidth={1.6} aria-hidden />移动到项目
               </button>
             )}
-            <GalleryDownloadButton
-              item={item}
-              mode={downloadMode}
-              onModeChange={handleDownloadModeChange}
-            />
+            {studioOffloaded ? (
+              studioImgBed?.url ? (
+                <a
+                  className="button secondary small"
+                  href={studioImgBed.url}
+                  target="_blank"
+                  rel="noreferrer"
+                >
+                  <Download size={14} strokeWidth={1.6} aria-hidden />打开图床原图
+                </a>
+              ) : null
+            ) : (
+              <GalleryDownloadButton
+                item={item}
+                mode={downloadMode}
+                onModeChange={handleDownloadModeChange}
+              />
+            )}
             <button className="button danger small" type="button" onClick={() => onDeleteStudio(item.asset)}>
               <Trash2 size={14} strokeWidth={1.6} aria-hidden />删除
             </button>
@@ -914,6 +1034,17 @@ export function GalleryViewer({
       )}
 
       {error && <p className="status error" role="alert">{error}</p>}
+
+      {item.kind === 'studio' && isImage && (
+        <ImgBedAssetModal
+          open={imgbedModalOpen}
+          asset={item.asset}
+          projectName={projectName}
+          onClose={() => setImgbedModalOpen(false)}
+          onAssetUpdated={(updated) => onStudioAssetUpdated?.(updated)}
+          onToast={onToast}
+        />
+      )}
     </>
   );
 }

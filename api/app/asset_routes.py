@@ -36,7 +36,7 @@ from .image_metadata import (
     strip_image_metadata,
 )
 from .presenters import public_asset
-from .storage import asset_path, delete_asset_file, save_asset
+from .storage import asset_path, delete_asset_file, delete_pinned_thumb, pinned_thumb_path, save_asset
 
 gallery_router = APIRouter()
 assets_router = APIRouter()
@@ -213,6 +213,7 @@ def reference_assets(
         for a in st.list("assets", user["id"], project_id)
         if not a.get("mock")
         and not (a.get("metadata") or {}).get("mock")
+        and a.get("local_offloaded") is not True
         and str(a.get("mime", "")).startswith(("image/", "video/", "audio/"))
     ]
     return ok(rows, request)
@@ -253,6 +254,12 @@ def _resolve_studio_batch_assets(
     total_bytes = 0
     strippable_count = 0
     for asset in assets:
+        if asset.get("local_offloaded") is True:
+            raise APIError(
+                "ASSET_LOCAL_OFFLOADED",
+                f"作品「{asset.get('filename') or asset['id']}」本地原图已清理，请先在作品详情中从图床拉回本地后再打包下载",
+                409,
+            )
         path = asset_path(asset)
         try:
             file_size = path.stat().st_size
@@ -377,6 +384,12 @@ def download_asset(
     st=Depends(get_store),
 ):
     asset = own(st, "assets", asset_id, user)
+    if asset.get("local_offloaded") is True:
+        raise APIError(
+            "ASSET_LOCAL_OFFLOADED",
+            "本地原图已清理，请在作品详情查看图床外链或先从图床拉回本地",
+            409,
+        )
     is_preview = request.url.path.endswith("/preview")
     headers = {
         "Cache-Control": "private, max-age=86400",
@@ -429,6 +442,22 @@ def thumbnail(asset_id: str, request: Request, user=Depends(current_user), st=De
     asset = own(st, "assets", asset_id, user)
     if not asset["mime"].startswith("image/"):
         raise APIError("THUMBNAIL_UNAVAILABLE", "非图片素材不提供图片缩略图", 404)
+    if asset.get("local_offloaded") is True:
+        try:
+            pinned = pinned_thumb_path(asset)
+        except ValueError as exc:
+            raise APIError("THUMBNAIL_UNAVAILABLE", "缩略图不可用", 404) from exc
+        if pinned.is_file():
+            safe_id = _SAFE_TOKEN_RE.sub("", str(asset.get("id") or ""))[:64] or "asset"
+            pinned_etag = f'W/"asset-pinned-{safe_id}-{pinned.stat().st_size}"'
+            headers = {
+                "Cache-Control": "private, max-age=86400",
+                "ETag": pinned_etag,
+                "Vary": "Cookie, Authorization",
+            }
+            if _etag_matches(request.headers.get("if-none-match"), pinned_etag):
+                return Response(status_code=304, headers=headers)
+            return Response(pinned.read_bytes(), media_type="image/webp", headers=headers)
     cache_path, etag = _asset_thumb_path(asset)
     headers = {
         "Cache-Control": "private, max-age=31536000, immutable",
@@ -439,7 +468,10 @@ def thumbnail(asset_id: str, request: Request, user=Depends(current_user), st=De
         return Response(status_code=304, headers=headers)
     if cache_path.is_file():
         return Response(cache_path.read_bytes(), media_type="image/webp", headers=headers)
-    with Image.open(asset_path(asset)) as image:
+    src_path = asset_path(asset)
+    if not src_path.is_file():
+        raise APIError("THUMBNAIL_UNAVAILABLE", "本地原图与缩略图均不存在", 404)
+    with Image.open(src_path) as image:
         image.thumbnail((480, 480))
         target = io.BytesIO()
         mode = "RGBA" if image.mode in {"RGBA", "LA"} else "RGB"
@@ -513,6 +545,7 @@ def delete_asset(asset_id: str, request: Request, user=Depends(current_user), st
     asset = own(st, "assets", asset_id, user)
     delete_asset_file(asset)
     _delete_asset_thumbs(asset)
+    delete_pinned_thumb(asset)
     st.delete("assets", asset_id, user["id"])
     return ok({"deleted": True}, request)
 
@@ -529,6 +562,7 @@ def batch_delete_assets(body: dict, request: Request, user=Depends(current_user)
     for asset in assets:
         delete_asset_file(asset)
         _delete_asset_thumbs(asset)
+        delete_pinned_thumb(asset)
         st.delete("assets", asset["id"], user["id"])
         deleted_ids.append(asset["id"])
     return ok({"deleted": len(deleted_ids), "ids": deleted_ids}, request)

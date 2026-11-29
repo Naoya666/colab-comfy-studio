@@ -53,6 +53,7 @@ from .gpu.registry import Registry
 from .gpu.repository import Repository
 from .gpu.scheduler import Scheduler
 from .history_routes import router as history_router
+from .imgbed_routes import router as imgbed_router
 from .instance_routes import router as instance_router
 from .job_history import job_timing_details
 from .job_schemas import JobInput, ReusePreviewInput
@@ -1196,6 +1197,7 @@ app.include_router(oauth_config_router)
 app.include_router(model_library_router)
 app.include_router(local_storage_router)
 app.include_router(telegram_router)
+app.include_router(imgbed_router)
 app.include_router(assets_router)
 
 

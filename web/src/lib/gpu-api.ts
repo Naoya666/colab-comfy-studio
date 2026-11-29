@@ -235,6 +235,20 @@ export interface GpuJob {
   [key: string]: unknown;
 }
 export interface GpuEvent { id?: string; state?: string; event_type?: string; message?: string; progress?: number; created_at?: string; payload?: Record<string, unknown>; [key: string]: unknown; }
+export type ImgBedUploadMode = 'original' | 'stripped';
+
+export interface ImgBedAssetInfo {
+  remote_id: string;
+  url: string;
+  url_prefix?: string;
+  folder: string;
+  root_folder?: string;
+  sub_folder?: string;
+  upload_mode: ImgBedUploadMode;
+  uploaded_at?: string | null;
+  base_url?: string;
+}
+
 export interface GalleryAsset {
   id: string;
   project_id: string;
@@ -256,6 +270,9 @@ export interface GalleryAsset {
   gpu_reported?: string;
   created_at?: string;
   mock?: boolean;
+  imgbed?: ImgBedAssetInfo | null;
+  local_offloaded?: boolean;
+  local_offloaded_at?: string | null;
   metadata?: Record<string, unknown>;
   [key: string]: unknown;
 }
@@ -1166,7 +1183,8 @@ export type LocalStorageCleanupAction =
   | 'thumb_cache'
   | 'temp_and_orphans'
   | 'diagnostics'
-  | 'unfavorited_outputs';
+  | 'unfavorited_outputs'
+  | 'uploaded_local_originals';
 
 export interface LocalStorageDiskUsage {
   total_bytes: number;
@@ -1219,6 +1237,11 @@ export interface LocalStorageOverview {
   safe_reclaimable_bytes: number;
   unfavorited_bytes: number;
   unfavorited_count: number;
+  uploaded_local_bytes?: number;
+  uploaded_local_count?: number;
+  uploaded_local_stripped_count?: number;
+  offloaded_asset_count?: number;
+  pinned_thumb_bytes?: number;
   protected_asset_count: number;
   missing_disk_assets: number;
   categories: LocalStorageCategory[];
@@ -1233,6 +1256,8 @@ export interface LocalStorageCleanupPreview {
   item_count: number;
   reclaimable_bytes: number;
   protected_skipped_count: number;
+  favorite_count?: number;
+  stripped_only_count?: number;
   samples: Array<{ id?: string; name: string; bytes: number; kind?: string; created_at?: string | null }>;
   warnings: string[];
 }
@@ -1362,3 +1387,129 @@ export const testTelegramSettings = (body?: {
 
 export const getTelegramDeliveries = (limit = 20) =>
   apiFetch<{ items: TelegramDeliveryItem[] }>(`/api/settings/telegram/deliveries?limit=${limit}`, { cache: 'no-store' });
+
+export interface ImgBedSettings {
+  configured: boolean;
+  base_url: string;
+  api_token_configured: boolean;
+  api_token_hint?: string | null;
+  default_root_folder: string;
+  upload_channel: string;
+  channel_name: string;
+  server_compress: boolean;
+  last_checked?: number | null;
+}
+
+export interface ImgBedSettingsSaveRequest {
+  disconnect?: boolean;
+  base_url?: string;
+  api_token?: string;
+  clear_api_token?: boolean;
+  default_root_folder?: string;
+  upload_channel?: string;
+  channel_name?: string;
+  server_compress?: boolean;
+}
+
+export interface ImgBedTestResult {
+  ok: boolean;
+  base_url: string;
+  sample_file_count?: number;
+  directory_count?: number;
+  checked_at: number;
+}
+
+export interface ImgBedBatchItemResult {
+  asset_id: string;
+  filename: string;
+  status: 'uploaded' | 'deleted' | 'skipped' | 'failed';
+  url?: string | null;
+  folder?: string | null;
+  existed?: boolean;
+  reason?: string | null;
+}
+
+export interface ImgBedBatchUploadResponse {
+  uploaded_count: number;
+  skipped_count: number;
+  failed_count: number;
+  results: ImgBedBatchItemResult[];
+  assets: GalleryAsset[];
+}
+
+export interface ImgBedBatchDeleteResponse {
+  deleted_count: number;
+  skipped_count: number;
+  failed_count: number;
+  results: ImgBedBatchItemResult[];
+  assets: GalleryAsset[];
+}
+
+export const getImgBedSettings = () =>
+  apiFetch<ImgBedSettings>('/api/settings/imgbed', { cache: 'no-store' });
+
+export const saveImgBedSettings = (body: ImgBedSettingsSaveRequest) =>
+  apiFetch<ImgBedSettings>('/api/settings/imgbed', {
+    method: 'PUT',
+    body: JSON.stringify(body),
+  });
+
+export const testImgBedSettings = (body?: { base_url?: string; api_token?: string }) =>
+  apiFetch<ImgBedTestResult>('/api/settings/imgbed/test', post(body || {}), 25000);
+
+export const uploadAssetToImgBed = (
+  assetId: string,
+  body: { mode: ImgBedUploadMode; sub_folder: string },
+) =>
+  apiFetch<{ asset: GalleryAsset }>(
+    `/api/assets/${encodeURIComponent(assetId)}/imgbed/upload`,
+    post(body),
+    90000,
+  );
+
+export const moveAssetInImgBed = (
+  assetId: string,
+  body: { sub_folder: string },
+) =>
+  apiFetch<{ asset: GalleryAsset; moved: boolean; old_url: string; new_url: string }>(
+    `/api/assets/${encodeURIComponent(assetId)}/imgbed/move`,
+    post(body),
+    45000,
+  );
+
+export const deleteAssetFromImgBed = (
+  assetId: string,
+  opts?: { confirm_data_loss?: boolean; force_unlink?: boolean },
+) => {
+  const qs = new URLSearchParams();
+  if (opts?.confirm_data_loss) qs.set('confirm_data_loss', 'true');
+  if (opts?.force_unlink) qs.set('force_unlink', 'true');
+  const suffix = qs.toString() ? `?${qs.toString()}` : '';
+  return apiFetch<{ asset: GalleryAsset; deleted: boolean; existed: boolean }>(
+    `/api/assets/${encodeURIComponent(assetId)}/imgbed${suffix}`,
+    { method: 'DELETE' },
+    45000,
+  );
+};
+
+export const pullAssetFromImgBedToLocal = (assetId: string) =>
+  apiFetch<{ asset: GalleryAsset; pulled: boolean; already_local?: boolean; restored_bytes?: number }>(
+    `/api/assets/${encodeURIComponent(assetId)}/imgbed/pull-local`,
+    post({}),
+    90000,
+  );
+
+export const batchUploadAssetsToImgBed = (body: {
+  asset_ids: string[];
+  mode: ImgBedUploadMode;
+  folder_mode: 'custom' | 'by_project';
+  sub_folder?: string;
+}) =>
+  apiFetch<ImgBedBatchUploadResponse>('/api/assets/batch-imgbed-upload', post(body), 300000);
+
+export const batchDeleteAssetsFromImgBed = (body: {
+  asset_ids: string[];
+  confirm_data_loss?: boolean;
+  force_unlink?: boolean;
+}) =>
+  apiFetch<ImgBedBatchDeleteResponse>('/api/assets/batch-imgbed-delete', post(body), 180000);
