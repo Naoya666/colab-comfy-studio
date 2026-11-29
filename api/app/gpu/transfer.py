@@ -70,6 +70,8 @@ _OLD_NATIVE_LEASE_FIELDS = (
     "native_restart",
     "native_self_heal",
     "native_plugin_sync_error",
+    "native_plugin_unsaved_since",
+    "native_unknown_since",
     "native_last_upstream_busy",
     "native_remote_deleted_verified_at",
     "native_bootstrap_failed",

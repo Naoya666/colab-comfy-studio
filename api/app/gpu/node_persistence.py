@@ -922,6 +922,10 @@ def _restore_git_bundle(node: Path, item: dict) -> None:
         bundle.unlink()
 
 
+class PluginFilesChanged(RuntimeError):
+    """The plugin tree changed during an archive attempt and needs another scan."""
+
+
 class Persistence:
     def __init__(self, root, comfy, user, remote=None, *, venv_dir: Path | None = None):
         self.root, self.comfy, self.user = Path(root), Path(comfy), Path(user)
@@ -937,6 +941,7 @@ class Persistence:
         self.boot_scan_done.set()
         self.manifest = read(self.root / 'plugins-verified.json')
         self.error = None
+        self.backup_failed = False
         self._inv_lock = threading.Lock()
         self._inv_cache: tuple[str, str, float] | None = None
 
@@ -1292,7 +1297,7 @@ class Persistence:
                             checks = [(str(path.relative_to(node)), checksum)
                                       for path, checksum in files(node, archive=target, use_disk_cache=True)]
                             if digest(checks) != p['checksum']:
-                                raise RuntimeError('Plugin files changed during backup; retrying after settling')
+                                raise PluginFilesChanged('Plugin files changed during backup; retrying after settling')
                             if (node / '.git').exists():
                                 # Pack only this commit/tree, never repository history or Git config.
                                 committed = subprocess.check_output(['git', '-C', str(node), 'archive', 'HEAD'])
@@ -1350,7 +1355,7 @@ class Persistence:
                 finally:
                     archive.unlink(missing_ok=True)
             if digest(inventory(self.nodes)) != fingerprint:
-                raise RuntimeError('Plugin files changed during backup; retrying after settling')
+                raise PluginFilesChanged('Plugin files changed during backup; retrying after settling')
             manifest = {'schema': 1, 'plugins': plugins, 'snapshot': snapshot, 'backed_up_at': time.time()}
             manifest['generation'] = digest(plugins)
             self.publish_json(manifest, 'history/' + manifest['generation'] + '.json')
@@ -1389,6 +1394,7 @@ class Persistence:
         return {'manifest': self.manifest, 'pending_generation': (pending or {}).get('generation'),
                 'restart_required': bool(pending and (not self.manifest or pending['generation'] != self.manifest['generation'])),
                 'durable': durable,
+                'backup_failed': self.backup_failed,
                 'telemetry_digest': read(self.root / 'plugins-telemetry-digest.json', {}).get('digest'),
                 'install_notes': read(self.root / 'plugin-install-notes.json', []),
                 'error': error}
@@ -2508,8 +2514,10 @@ def install(server, root, manager_busy):
                 success = await asyncio.to_thread(persistence.tick, await asyncio.to_thread(manager_busy))
                 if success:
                     persistence.error = load_error
+                    persistence.backup_failed = False
             except Exception as exc:
                 persistence.error = str(exc)
+                persistence.backup_failed = not isinstance(exc, PluginFilesChanged)
                 logging.error('Plugin persistence: %s', exc)
             status_payload = await asyncio.to_thread(persistence.status, use_cache=True)
             await asyncio.to_thread(atomic, root / 'plugins-status.json', status_payload)

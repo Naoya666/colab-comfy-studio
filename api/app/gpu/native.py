@@ -28,6 +28,8 @@ from .node_persistence import NATIVE_FLAG_NAMES, env_flag
 log = logging.getLogger("studio.native")
 
 TERMINAL = {"completed", "failed", "cancelled", "rejected"}
+NATIVE_TUNNEL_ALERT_SECONDS = 600
+NATIVE_PLUGIN_UNSAVED_ALERT_SECONDS = 300
 UNAUTHENTICATED_TUNNEL_PROBES = (
     "/system_stats",
     "/v2/manager/queue/status",
@@ -1323,47 +1325,105 @@ def sync_idle_deadline(
     return new_deadline
 
 
+class PluginSyncError(ValueError):
+    """The runtime plugin manifest was invalid or its mirror could not be written."""
+
+
+def _log_native_health_failure(lease, operation, started, exc):
+    status = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else None
+    log.info(
+        "native_health lease=%s operation=%s elapsed_s=%.3f error=%s http_status=%s",
+        lease["id"], operation, time.monotonic() - started, type(exc).__name__, status,
+    )
+
+
+def _plugin_sync_health(repo, lease, client=None, state_payload=None):
+    started = time.monotonic()
+    try:
+        return sync_plugins(repo, lease, client=client, state_payload=state_payload), None
+    except Exception as exc:
+        _log_native_health_failure(lease, "plugin_metadata_sync", started, exc)
+        status = state_payload.get("plugins") if state_payload is not None else None
+        return status, str(exc) if isinstance(exc, PluginSyncError) else None
+
+
+def _update_native_health(repo, lease, now, tunnel_unknown, plugin_status, plugin_error):
+    from app import telegram_notify
+
+    patch = {}
+    unknown_since = lease.get("native_unknown_since")
+    if tunnel_unknown:
+        if not isinstance(unknown_since, (int, float)):
+            unknown_since = now
+            patch["native_unknown_since"] = now
+    elif unknown_since is not None:
+        patch["native_unknown_since"] = None
+
+    status = plugin_status if isinstance(plugin_status, dict) else {}
+    unsaved_since = None
+    if status.get("durable") is False:
+        unsaved_since = lease.get("native_plugin_unsaved_since")
+        if not isinstance(unsaved_since, (int, float)):
+            unsaved_since = now
+            patch["native_plugin_unsaved_since"] = now
+    elif lease.get("native_plugin_unsaved_since") is not None:
+        patch["native_plugin_unsaved_since"] = None
+
+    if status.get("backup_failed") is True:
+        plugin_error = "Colab 报告自定义节点归档失败，请查看插件持久化状态"
+    elif not plugin_error and unsaved_since is not None and now - unsaved_since >= NATIVE_PLUGIN_UNSAVED_ALERT_SECONDS:
+        plugin_error = "Colab 连续至少 5 分钟报告自定义节点改动尚未持久化"
+    if lease.get("native_plugin_sync_error") != plugin_error:
+        patch["native_plugin_sync_error"] = plugin_error
+    if patch:
+        repo.update("leases", lease["id"], patch, lease["owner_id"])
+
+    if tunnel_unknown and now - unknown_since >= NATIVE_TUNNEL_ALERT_SECONDS:
+        mins = int(round((now - unknown_since) / 60))
+        telegram_notify.notify_native_health_alert(
+            repo, lease["owner_id"], lease_id=lease["id"], instance_id=lease.get("instance_id"),
+            kind="tunnel_unknown", detail=f"已连续约 {mins} 分钟无法读取原生 ComfyUI 状态", now=now,
+        )
+    if plugin_error:
+        telegram_notify.notify_native_health_alert(
+            repo, lease["owner_id"], lease_id=lease["id"], instance_id=lease.get("instance_id"),
+            kind="plugin_sync", detail=plugin_error, now=now,
+        )
+
+
 def protect_lease(repo, lease, clock=time.time, *, check_remote=True, provider_factory=None):
     """Fence idle shutdown against new uploads/prompts under the existing dispatch lock."""
     if not lease.get("native_comfy") or lease.get("force_stop"):
         return False
     identity = _lease_identity(lease)
-    # Reuse one HTTP client and a single /studio_native/state fetch across plugin sync and busy probe.
-    plugin_sync_err = None
-    if GpuConfig.from_env().real_enabled and sync_plugins is _default_sync_plugins and busy is _default_busy:
+    # Reuse the same state response for health, plugin mirroring and the busy probe.
+    plugin_status = plugin_error = None
+    real_enabled = GpuConfig.from_env().real_enabled
+    if real_enabled and sync_plugins is _default_sync_plugins and busy is _default_busy:
         state_payload = None
         with httpx.Client(timeout=15) as shared_client:
+            started = time.monotonic()
             try:
-                _, state_payload = sync_plugins(repo, lease, client=shared_client, return_state=True)
-            except Exception as exc:
-                plugin_sync_err = type(exc).__name__
-                repo.update("leases", lease["id"], {"native_plugin_sync_error": plugin_sync_err}, lease["owner_id"])
+                url, headers = backend_for(repo, lease["owner_id"])
+                state_payload = _read_runtime_state(shared_client, url, headers, lease)
+                if not isinstance(state_payload.get("busy"), bool):
+                    raise ValueError("Invalid runtime activity state")
+            except (httpx.HTTPError, ValueError, APIError) as exc:
+                state_payload = None
+                _log_native_health_failure(lease, "/studio_native/state", started, exc)
+            tunnel_unknown = state_payload is None
+            if state_payload is not None:
+                plugin_status, plugin_error = _plugin_sync_health(repo, lease, shared_client, state_payload)
+            # The queue can still show work while the state endpoint is unavailable.
             upstream_status, busy_reason = busy_state_for(
-                repo, lease["owner_id"], client=shared_client, state_payload=state_payload
+                repo, lease["owner_id"], client=shared_client,
+                state_payload=state_payload if state_payload is not None else {},
             )
     else:
-        if GpuConfig.from_env().real_enabled:
-            try:
-                sync_plugins(repo, lease)
-            except Exception as exc:
-                plugin_sync_err = type(exc).__name__
-                repo.update("leases", lease["id"], {"native_plugin_sync_error": plugin_sync_err}, lease["owner_id"])
-                # Busy probe fails closed if persistence has an error or dirty files.
-                # A VPS mirror outage must not replace the last committed manifest.
-                pass
+        if real_enabled:
+            plugin_status, plugin_error = _plugin_sync_health(repo, lease)
         upstream_status, busy_reason = busy_state_for(repo, lease["owner_id"])
-    if plugin_sync_err and lease.get("owner_id"):
-        from app import telegram_notify
-
-        telegram_notify.notify_native_health_alert(
-            repo,
-            lease["owner_id"],
-            lease_id=lease["id"],
-            instance_id=lease.get("instance_id"),
-            kind="plugin_sync",
-            detail=f"自定义节点归档同步失败（{plugin_sync_err}），释放实例前将阻断以防插件改动丢失",
-            now=clock(),
-        )
+        tunnel_unknown = upstream_status == "unknown"
     upstream_busy = upstream_status != "idle"
     # An offline tunnel also reports "unknown" (conservative busy). It cannot veto reconciliation of
     # a VM already confirmed absent by Colab's independent control plane.
@@ -1386,6 +1446,7 @@ def protect_lease(repo, lease, clock=time.time, *, check_remote=True, provider_f
         expired = clock() >= float(lease.get("deadline_epoch") or float("inf"))
         if lease.get("force_stop") or instance.get("force_stop"):
             return False
+        _update_native_health(repo, lease, clock(), tunnel_unknown, plugin_status, plugin_error)
         if lease.get("cu_fuse") == "soft_daily_limit" and not manual:
             retained = upstream_busy or bool(active_writes(lease, clock())) or clock() - float(lease.get("native_http_heartbeat") or 0) < 30
         elif not manual:
@@ -1401,7 +1462,7 @@ def protect_lease(repo, lease, clock=time.time, *, check_remote=True, provider_f
                     and float(lease.get("native_last_busy") or 0) < now_ts
                     and lease.get("native_last_write") is None
                 )
-                patch = {"native_last_upstream_busy": True, "native_unknown_since": None}
+                patch = {"native_last_upstream_busy": True}
                 if not skip_clock_bump:
                     patch["native_last_busy"] = now_ts
                     sync_idle_deadline(repo, lease, instance=instance, lease_patch=patch)
@@ -1410,45 +1471,24 @@ def protect_lease(repo, lease, clock=time.time, *, check_remote=True, provider_f
             elif upstream_status == "unknown":
                 # Unreachable/errored tunnel: retain conservatively without fabricating
                 # busy evidence or extending idle clocks.
-                now_ts = clock()
-                unknown_since = lease.get("native_unknown_since")
-                patch = {}
                 if lease.get("native_last_upstream_busy") is True:
-                    patch["native_last_upstream_busy"] = False
-                if not isinstance(unknown_since, (int, float)):
-                    unknown_since = now_ts
-                    patch["native_unknown_since"] = now_ts
-                if patch:
-                    lease = repo.update("leases", lease["id"], patch, lease["owner_id"])
-                if now_ts - float(unknown_since) >= 600.0 and lease.get("owner_id"):
-                    from app import telegram_notify
-
-                    mins = int(round((now_ts - float(unknown_since)) / 60.0))
-                    telegram_notify.notify_native_health_alert(
-                        repo,
-                        lease["owner_id"],
-                        lease_id=lease["id"],
-                        instance_id=lease.get("instance_id"),
-                        kind="tunnel_unknown",
-                        detail=f"内部 Cloudflare 隧道已连续约 {mins} 分钟无响应",
-                        now=now_ts,
-                    )
+                    lease = repo.update("leases", lease["id"], {"native_last_upstream_busy": False}, lease["owner_id"])
                 retained = True
             elif clock() - float(lease.get("native_http_heartbeat") or 0) < 30:
-                if lease.get("native_last_upstream_busy") is not False or lease.get("native_unknown_since") is not None:
+                if lease.get("native_last_upstream_busy") is not False:
                     lease = repo.update(
                         "leases",
                         lease["id"],
-                        {"native_last_upstream_busy": False, "native_unknown_since": None},
+                        {"native_last_upstream_busy": False},
                         lease["owner_id"],
                     )
                 retained = True
             else:
-                if lease.get("native_last_upstream_busy") is not False or lease.get("native_unknown_since") is not None:
+                if lease.get("native_last_upstream_busy") is not False:
                     lease = repo.update(
                         "leases",
                         lease["id"],
-                        {"native_last_upstream_busy": False, "native_unknown_since": None},
+                        {"native_last_upstream_busy": False},
                         lease["owner_id"],
                     )
                 last = max(float(lease.get("native_last_busy") or 0), float(lease.get("native_last_write") or 0))
@@ -1620,7 +1660,23 @@ def ready_for(repo=None, owner="owner", client=None):
     return ready(client=client, repo=repo, owner=owner)
 
 
-def sync_plugins(repo, lease, client=None, *, return_state=False):
+def _read_runtime_state(client, url, headers, lease):
+    response = client.get(url + "/studio_native/state", headers=headers)
+    response.raise_for_status()
+    state_payload = response.json()
+    if not isinstance(state_payload, dict):
+        raise ValueError("Invalid runtime state payload")
+    expected_lease_id = lease.get("id")
+    if isinstance(expected_lease_id, str) and expected_lease_id and "lease_id" in state_payload:
+        remote_lease_id = state_payload.get("lease_id")
+        if not isinstance(remote_lease_id, str) or remote_lease_id.strip() != expected_lease_id:
+            raise ValueError(
+                f"Runtime state lease_id mismatch: expected {expected_lease_id}, got {remote_lease_id!r}"
+            )
+    return state_payload
+
+
+def sync_plugins(repo, lease, client=None, *, return_state=False, state_payload=None):
     """Pull committed metadata over the existing authenticated tunnel; no GPU token on VPS."""
     url, headers = backend_for(repo, lease["owner_id"])
     owner = lease["owner_id"]
@@ -1638,20 +1694,20 @@ def sync_plugins(repo, lease, client=None, *, return_state=False):
     fetched_telemetry_digest = None
     fetched_inventory = None
     fetched_inventory_digest = None
-    expected_lease_id = lease.get("id")
     with httpx.Client(timeout=15) if client is None else _borrow(client) as c:
-        response = c.get(url + "/studio_native/state", headers=headers)
-        response.raise_for_status()
-        state_payload = response.json()
-        if not isinstance(state_payload, dict):
-            raise ValueError("Invalid runtime state payload")
-        if isinstance(expected_lease_id, str) and expected_lease_id and "lease_id" in state_payload:
-            remote_lease_id = state_payload.get("lease_id")
-            if not isinstance(remote_lease_id, str) or remote_lease_id.strip() != expected_lease_id:
-                raise ValueError(
-                    f"Runtime state lease_id mismatch: expected {expected_lease_id}, got {remote_lease_id!r}"
-                )
+        if state_payload is None:
+            state_payload = _read_runtime_state(c, url, headers, lease)
         status = state_payload.get("plugins") or {}
+        if not isinstance(status, dict):
+            raise ValueError("Invalid runtime plugin status")
+        manifest = status.get("manifest")
+        if manifest is not None and (
+            not isinstance(manifest, dict)
+            or manifest.get("schema") != 1
+            or not isinstance(manifest.get("plugins"), list)
+            or manifest.get("generation") != digest(manifest["plugins"])
+        ):
+            raise PluginSyncError("Colab 返回的自定义节点归档清单未通过校验")
         remote_tel_digest = status.get("telemetry_digest")
         if (
             isinstance(remote_tel_digest, str)
@@ -1687,9 +1743,6 @@ def sync_plugins(repo, lease, client=None, *, return_state=False):
                         fetched_inventory_digest = remote_models_digest
             except Exception:
                 pass
-    manifest = status.get("manifest")
-    if manifest and (manifest.get("schema") != 1 or manifest.get("generation") != digest(manifest.get("plugins"))):
-        raise ValueError("Invalid runtime plugin manifest")
     remote_self_heal = state_payload.get("self_heal") if isinstance(state_payload.get("self_heal"), dict) else None
     identity = _lease_identity(lease)
     # Existing settings table: each update commits the entire manifest in one transaction.
@@ -1736,11 +1789,16 @@ def sync_plugins(repo, lease, client=None, *, return_state=False):
             data["drive_account_id"] = drive_account_id
         if "pending_commit" in saved:
             data["pending_commit"] = saved.get("pending_commit")
-        if saved:
-            if any(saved.get(k) != value for k, value in data.items()):
-                repo.store.update("settings", key, data, owner)
-        else:
-            repo.store.create("settings", owner, data, record_id=key)
+        try:
+            if saved:
+                if any(saved.get(k) != value for k, value in data.items()):
+                    repo.store.update("settings", key, data, owner)
+            else:
+                repo.store.create("settings", owner, data, record_id=key)
+        except Exception as exc:
+            if manifest is None or manifest == saved.get("manifest"):
+                raise
+            raise PluginSyncError("已校验的自定义节点归档清单写入 VPS 失败") from exc
 
         # Persist in-VM self-heal telemetry & audit events (verifying lease identity)
         if remote_self_heal is not None:

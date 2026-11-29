@@ -77,7 +77,7 @@ EVENT_CATALOG: tuple[dict[str, Any], ...] = (
         "priority": "P0",
         "default": True,
         "label": "原生 ComfyUI 插件同步报错 / 隧道长时间失联",
-        "description": "自定义节点持久化同步失败，或隧道持续 10 分钟不可达导致实例保守滞留。",
+        "description": "检测到自定义节点持久化失败、改动持续 5 分钟未保存，或持续 10 分钟无法读取原生会话状态。",
     },
     # P1 — 默认勾选：长耗时运维与实例生命周期
     {
