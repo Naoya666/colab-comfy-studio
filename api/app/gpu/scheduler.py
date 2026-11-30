@@ -546,6 +546,50 @@ class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin):
                 return spec
         raise SpecIneligibleError("请求的 GPU 规格无申请资格或当前不可用；未切换其他 GPU：" + str(requested_key))
 
+    def _record_confirmed_runtime_before_delete(
+        self,
+        job: dict,
+        lease: dict,
+        handle: dict,
+        status: dict | None = None,
+    ) -> dict:
+        """Persist provider evidence and open a CU session once cleanup confirms a remote runtime exists."""
+        owner_id = lease.get("owner_id") or job.get("owner_id")
+        fresh_lease = self._get("leases", lease["id"], owner_id) or lease
+        if fresh_lease.get("provider") != "colab":
+            return fresh_lease
+        if fresh_lease.get("allocation_reconciliation") in ccu.UNALLOCATED_RECONCILIATION_MARKERS:
+            return fresh_lease
+        if isinstance(status, dict) and (
+            status.get("deleted") is True
+            or status.get("allocation_unknown")
+            or status.get("operation_pending")
+        ):
+            return fresh_lease
+        confirmed_handle = dict(fresh_lease.get("handle") or handle)
+        if (isinstance(status, dict) and status.get("ready") is True) or fresh_lease.get("tunnel_endpoint"):
+            confirmed_handle["ready"] = True
+        patch: dict[str, Any] = {"last_seen": self.clock()}
+        if not fresh_lease.get("handle") or confirmed_handle != fresh_lease.get("handle"):
+            patch["handle"] = confirmed_handle
+        if (isinstance(status, dict) and status.get("ready") is True) or fresh_lease.get("tunnel_endpoint"):
+            if fresh_lease.get("allocation_confirmed") is not True:
+                patch["allocation_confirmed"] = True
+            if not fresh_lease.get("operation_done"):
+                patch["operation_done"] = True
+        elif isinstance(status, dict) and status.get("deleted") is False:
+            if not fresh_lease.get("operation_done"):
+                patch["operation_done"] = True
+        updated_lease = self._update("leases", lease["id"], patch, owner_id)
+        real_job = self._get("jobs", updated_lease.get("owner_job_id") or job.get("id"), owner_id) or job
+        ccu.open_instance_session(
+            self.store,
+            real_job,
+            updated_lease,
+            updated_lease.get("create_started") or real_job.get("started_epoch") or self.clock(),
+        )
+        return updated_lease
+
     def _recover_unknown_create(self, job: dict, lease: dict, provider: Any) -> str | bool:
         """Reconcile a create that may have succeeded before its response was lost."""
         handle = self._intent_handle(job, lease)
@@ -566,6 +610,18 @@ class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin):
         if status.get("deleted"):
             self._update("leases", lease["id"], {"last_seen": self.clock()}, job.get("owner_id"))
             return "absent"
+        if (
+            (self._provider_name(job) == "colab" and runtime_status(status) != "present")
+            or status.get("allocation_unknown")
+            or status.get("operation_pending")
+        ):
+            self._update(
+                "leases",
+                lease["id"],
+                {"state": "cleanup_pending", "last_seen": self.clock()},
+                job.get("owner_id"),
+            )
+            return False
         self._update(
             "leases",
             lease["id"],
@@ -574,7 +630,7 @@ class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin):
         )
         recovered_lease = self._get("leases", lease["id"], job["owner_id"])
         if recovered_lease:
-            ccu.open_instance_session(self.store, job, recovered_lease, lease.get("create_started") or self.clock())
+            self._record_confirmed_runtime_before_delete(job, recovered_lease, handle, status)
         try:
             confirmed = bool(provider.delete(handle))
         except Exception as exc:
@@ -918,6 +974,7 @@ class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin):
                 return self._begin_failure(job, diag["error_code"], safe_msg, error_details=diag)
             return job
         now_alloc = self.clock()
+        runtime_ready_now = handle.get("ready") is not False
         lease_ready_patch: dict[str, Any] = {
             "state": "active",
             "handle": handle,
@@ -926,9 +983,9 @@ class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin):
             "last_create_failed_at": None,
             "last_seen": now_alloc,
         }
-        if lease.get("vm_allocated_at") is None:
+        if runtime_ready_now and lease.get("vm_allocated_at") is None:
             lease_ready_patch["vm_allocated_at"] = now_alloc
-        if job.get("instance_id"):
+        if runtime_ready_now and job.get("instance_id"):
             inst_row = self._get("instances", job["instance_id"], job.get("owner_id"))
             if inst_row is not None and inst_row.get("vm_allocated_at") is None:
                 self._update("instances", job["instance_id"], {"vm_allocated_at": now_alloc}, job.get("owner_id"))
@@ -956,7 +1013,8 @@ class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin):
             lease_ready_patch,
             job.get("owner_id"),
         )
-        ccu.open_instance_session(self.store, job, lease, now_alloc)
+        if runtime_ready_now:
+            ccu.open_instance_session(self.store, job, lease, now_alloc)
         return self._set_state(
             job,
             "preparing",
@@ -1038,10 +1096,29 @@ class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin):
         except Exception as exc:
             return self._begin_failure(job, "gpu_runtime_inspect_failed", self._safe_error(exc))
         if status.get("allocation_failed"):
+            if hasattr(self, "store") and lease.get("id"):
+                if status.get("deleted") is True:
+                    self._update(
+                        "leases",
+                        lease["id"],
+                        {"allocation_reconciliation": "explicit_provider_refusal", "last_seen": self.clock()},
+                        job.get("owner_id"),
+                    )
+                elif status.get("deleted") is False and not status.get("operation_pending") and not status.get("allocation_unknown"):
+                    self._record_confirmed_runtime_before_delete(job, lease, self._lease_handle(lease), status)
             return self._allocation_failed(job, ColabAllocationError(
                 status.get("allocation_error_code"), status.get("allocation_failure_reason")))
         if status.get("deleted"):
             return self._begin_failure(job, "gpu_runtime_missing", "GPU runtime disappeared")
+        if (
+            hasattr(self, "store")
+            and lease.get("id")
+            and self._provider_name(job) == "colab"
+            and status.get("deleted") is False
+            and not status.get("operation_pending")
+            and not status.get("allocation_unknown")
+        ):
+            self._record_confirmed_runtime_before_delete(job, lease, self._lease_handle(lease), status)
         if status.get("ready"):
             from .instances import POOL_CREATION, job_pool
 
@@ -2270,6 +2347,8 @@ class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin):
                     status = provider.inspect(handle)
                     observation = runtime_status(status) if lease.get("provider") == "colab" else None
                     confirmed = observation == "missing" if observation else status.get("deleted") is True
+                    if not confirmed and observation == "present":
+                        lease = self._record_confirmed_runtime_before_delete(job, lease, handle, status)
                 if not confirmed and (observation != "unknown" or lease.get("force_stop")):
                     response = provider.delete(handle)
                     # A truthy response is not enough: providers may return an
@@ -2277,6 +2356,10 @@ class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin):
                     confirmed = response is True or (
                         isinstance(response, dict) and response.get("deleted") is True
                     )
+                    if lease.get("provider") == "colab":
+                        post_lease = self._get("leases", lease["id"], job.get("owner_id")) or lease
+                        if post_lease.get("tunnel_endpoint") and not post_lease.get("handle"):
+                            lease = self._record_confirmed_runtime_before_delete(job, post_lease, handle, None)
                 error = None
             except Exception as exc:
                 confirmed, error = False, self._safe_error(exc)

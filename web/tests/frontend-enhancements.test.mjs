@@ -208,6 +208,8 @@ test('API key management collapses in weak/open modes, CU UI uses compact popove
   assert.match(cuDetails, /styles\.cuList/);
   assert.match(cuDetails, /styles\.cuSessionRow/);
   assert.match(cuDetails, /styles\.cuDailyRow/);
+  assert.match(cuDetails, /隐藏已结算的 0 CU 会话/);
+  assert.match(cuDetails, /!hideZeroClosed/);
 
   assert.match(accounts, /deleteGoogleAccount/);
   assert.match(accounts, /driveDependentsOf/);

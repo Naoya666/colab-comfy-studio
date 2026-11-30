@@ -12,7 +12,7 @@ from datetime import date, datetime, timedelta, timezone
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import func, select, text
+from sqlalchemy import func, or_, select, text, update
 
 from app.config import settings
 from app.db import SettingRow
@@ -34,6 +34,113 @@ ACTIVE_LEASE_STATES = frozenset(
     {"creating", "active", "busy", "idle", "cleanup_pending", "quarantined", "releasing"}
 )
 TERMINAL_JOB_STATES = frozenset({"completed", "failed", "cancelled", "expired"})
+UNALLOCATED_RECONCILIATION_MARKERS = frozenset(
+    {"pre_post_unallocated", "explicit_provider_refusal", "exact_nbh_unassigned_and_absent"}
+)
+ARCHIVE_UNALLOCATED_SETTING_KEY = "cu-unallocated-sessions-archived-v1"
+
+
+def lease_has_confirmed_runtime(lease: dict | None) -> bool:
+    """Return True only when the lease carries provider evidence of a real runtime."""
+    if not isinstance(lease, dict):
+        return False
+    handle = lease.get("handle")
+    if not isinstance(handle, dict) or not handle:
+        return False
+    if lease.get("allocation_reconciliation") in UNALLOCATED_RECONCILIATION_MARKERS:
+        return False
+    # CLI tunnel intents only confirm a remote runtime once an endpoint is assigned.
+    if (lease.get("tunnel_nbh") or lease.get("tunnel_assign_params")) and not lease.get("tunnel_endpoint"):
+        return False
+    # v1beta async Operations return ready=False before runtime creation is confirmed.
+    if (
+        handle.get("ready") is False
+        and lease.get("allocation_confirmed") is not True
+        and not lease.get("tunnel_endpoint")
+        and lease.get("operation_done") is not True
+    ):
+        return False
+    return True
+
+
+def _lease_is_archivable_unallocated(lease_data: dict | None, inst_data: dict | None) -> str | None:
+    """Return a discard reason only when positive evidence proves no remote runtime was allocated."""
+    if not isinstance(lease_data, dict):
+        return None
+    if lease_data.get("tunnel_endpoint") or lease_data.get("allocation_confirmed") is True:
+        return None
+    marker = lease_data.get("allocation_reconciliation")
+    if marker in UNALLOCATED_RECONCILIATION_MARKERS:
+        return str(marker)
+    if (
+        lease_data.get("tunnel_nbh")
+        and lease_data.get("operation_done") is True
+        and lease_data.get("vm_allocated_at") is None
+        and (not isinstance(inst_data, dict) or inst_data.get("vm_allocated_at") is None)
+    ):
+        return "tunnel_unallocated_no_endpoint"
+    return None
+
+
+def archive_unallocated_sessions_in_conn(connection, *, now: float | None = None) -> int:
+    """Archive closed zero-CU usage segments that have positive unallocated lease evidence."""
+    seg_t = GpuInstanceUsageSegmentRow.__table__
+    inst_t = GpuInstanceRow.__table__
+    lease_t = GpuLeaseRow.__table__
+    ts = time.time() if now is None else float(now)
+
+    seg_rows = connection.execute(
+        select(seg_t.c.id, seg_t.c.owner_id, seg_t.c.instance_id, seg_t.c.data).where(
+            seg_t.c.state == "closed",
+        )
+    ).all()
+    archived = 0
+    for seg_id, owner_id, instance_id, raw_data in seg_rows:
+        if not owner_id or not instance_id or not isinstance(raw_data, dict):
+            continue
+        if not raw_data.get("session_kind"):
+            continue
+        try:
+            actual_cu = float(raw_data.get("actual_cu") or 0.0)
+        except (TypeError, ValueError):
+            continue
+        if actual_cu > 0.0:
+            continue
+        inst_row = connection.execute(
+            select(inst_t.c.id, inst_t.c.owner_id, inst_t.c.data).where(
+                inst_t.c.id == instance_id,
+                inst_t.c.owner_id == owner_id,
+            )
+        ).first()
+        if inst_row is None or not isinstance(inst_row.data, dict):
+            continue
+        lease_id = inst_row.data.get("lease_id")
+        if not isinstance(lease_id, str) or not lease_id:
+            continue
+        lease_row = connection.execute(
+            select(lease_t.c.id, lease_t.c.owner_id, lease_t.c.instance_id, lease_t.c.data).where(
+                lease_t.c.id == lease_id,
+                lease_t.c.owner_id == owner_id,
+                lease_t.c.instance_id == instance_id,
+            )
+        ).first()
+        if lease_row is None or not isinstance(lease_row.data, dict):
+            continue
+        reason = _lease_is_archivable_unallocated(lease_row.data, inst_row.data)
+        if not reason:
+            continue
+        updated_data = {**raw_data, "discard_reason": reason, "discarded_at": ts}
+        connection.execute(
+            update(seg_t).where(seg_t.c.id == seg_id).values(state="discarded", data=updated_data)
+        )
+        archived += 1
+    return archived
+
+
+def archive_unallocated_sessions(repo, *, now: float | None = None) -> int:
+    """Archive historical phantom unallocated CU sessions inside a transaction."""
+    with repo.store.db_lock(), repo.store.engine.begin() as connection:
+        return archive_unallocated_sessions_in_conn(connection, now=now)
 
 _BALANCE_KEYS = (
     "paidComputeUnitsBalance",
@@ -368,6 +475,28 @@ def _refresh(session, row, now, **patch):
     row.data = data
 
 
+def _should_notify_instance_bill(session, row, data: dict) -> bool:
+    try:
+        actual_cu = float(data.get("actual_cu") or 0.0)
+    except (TypeError, ValueError):
+        actual_cu = 0.0
+    if actual_cu > 0.0:
+        return True
+    jobs = data.get("jobs") or []
+    if any(float(item.get("execution_seconds") or 0.0) > 0.0 for item in jobs if isinstance(item, dict)):
+        return True
+    job_id = data.get("job_id")
+    if isinstance(job_id, str) and job_id:
+        job = session.get(GpuJobRow, job_id)
+        if job is not None and job.owner_id == row.owner_id:
+            jdata = job.data or {}
+            if jdata.get("allocation_confirmed_ready") is not True and jdata.get("execution_started_at") is None:
+                inst = session.get(GpuInstanceRow, row.instance_id) if row.instance_id else None
+                if inst is None or not (inst.data or {}).get("native_ready"):
+                    return False
+    return True
+
+
 def _seal(session, rows, now, *, all_pending=False):
     from app import telegram_notify
 
@@ -376,6 +505,8 @@ def _seal(session, rows, now, *, all_pending=False):
             row.state = "closed"
             _refresh(session, row, now)
             data = row.data or {}
+            if not _should_notify_instance_bill(session, row, data):
+                continue
             snap = setting(session, _snapshot_key(row.owner_id, row.account_id)) if row.owner_id and row.account_id else {}
             remaining_bal = data.get("ccu_after") if data.get("ccu_after") is not None else snap.get("balance")
             telegram_notify.notify_instance_bill_in_tx(
@@ -396,7 +527,12 @@ def _seal(session, rows, now, *, all_pending=False):
 def _open_session(session, instance, job, lease, started_at):
     data = instance.data or {}
     account = instance.account_id
-    if data.get("provider") != "colab" or not account or not lease.get("handle") or lease.get("account_id") != account:
+    if (
+        data.get("provider") != "colab"
+        or not account
+        or not lease_has_confirmed_runtime(lease)
+        or lease.get("account_id") != account
+    ):
         return None
     key = _session_id(instance.owner_id, instance.id)
     row = session.get(GpuInstanceUsageSegmentRow, key)
@@ -427,7 +563,12 @@ def _open_session(session, instance, job, lease, started_at):
 
 def open_instance_session(repo, job, lease, now):
     instance_id = lease.get("instance_id") or job.get("instance_id")
-    if lease.get("provider") != "colab" or not instance_id or not lease.get("account_id") or not lease.get("handle"):
+    if (
+        lease.get("provider") != "colab"
+        or not instance_id
+        or not lease.get("account_id")
+        or not lease_has_confirmed_runtime(lease)
+    ):
         return
     owner, account = lease["owner_id"], lease["account_id"]
     with transaction(repo, owner) as session:
@@ -691,7 +832,12 @@ def sync_sessions(repo, owner, now):
         if rows.get(instance_id) == "open" and (instance.get("runtime_deleted") or lease.get("remote_deleted")):
             close_instance_session(repo, owner, instance_id, instance.get("deletion_confirmed_at") or lease.get("remote_deleted_at") or now,
                                    lease.get("remote_delete_source") or "confirmed_delete")
-        elif instance_id not in rows and instance["state"] != "deleted" and lease.get("state") != "deleted" and lease.get("handle"):
+        elif (
+            instance_id not in rows
+            and instance["state"] != "deleted"
+            and lease.get("state") != "deleted"
+            and lease_has_confirmed_runtime(lease)
+        ):
             job = repo.get("jobs", lease.get("owner_job_id"), owner) or {}
             open_instance_session(repo, job, lease, job.get("started_epoch") or instance.get("allocation_requested_at") or now)
 
@@ -771,7 +917,19 @@ def daily_spend(session, owner, target_date):
     return round(spent, 6)
 
 
-def sessions_page(repo, owner, *, date=None, start_date=None, end_date=None, kind="all", limit=10, offset=0, active=False):
+def sessions_page(
+    repo,
+    owner,
+    *,
+    date=None,
+    start_date=None,
+    end_date=None,
+    kind="all",
+    hide_zero_closed=False,
+    limit=10,
+    offset=0,
+    active=False,
+):
     now = time.time()
     model = GpuInstanceUsageSegmentRow
     kind_col = model.data["session_kind"].as_string()
@@ -788,6 +946,13 @@ def sessions_page(repo, owner, *, date=None, start_date=None, end_date=None, kin
         conditions.append(day_col <= end_date)
     if kind != "all":
         conditions.append(kind_col == kind)
+    if hide_zero_closed and not active:
+        conditions.append(
+            or_(
+                model.state == "reconciling",
+                func.coalesce(model.data["actual_cu"].as_float(), 0.0) > 0.0,
+            )
+        )
     with repo.store.db_lock(), repo.store.Session() as session:
         total, total_actual = session.execute(
             select(func.count(), func.coalesce(func.sum(model.data["actual_cu"].as_float()), 0.0))
@@ -854,7 +1019,11 @@ def _collect_daily_entries(session, rows, owner, *, today=None, start_date=None,
 
     segments = GpuInstanceUsageSegmentRow
     day_col = segments.data["local_date"].as_string()
-    seg_conds = [segments.owner_id == owner, segments.data["session_kind"].as_string().is_not(None)]
+    seg_conds = [
+        segments.owner_id == owner,
+        segments.state.in_(("open", "reconciling", "closed")),
+        segments.data["session_kind"].as_string().is_not(None),
+    ]
     if start_date:
         seg_conds.append(day_col >= start_date)
     if end_date:

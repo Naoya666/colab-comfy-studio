@@ -185,12 +185,37 @@ def ensure_cu_cutover(connection):
     ).on_conflict_do_nothing(index_elements=[table.c.id]))
 
 
+def ensure_unallocated_sessions_archived(connection):
+    """One-time idempotent archival of closed zero-CU sessions with positive unallocated lease evidence."""
+    from .ccu import ARCHIVE_UNALLOCATED_SETTING_KEY, archive_unallocated_sessions_in_conn
+
+    table = db_module.SettingRow.__table__
+    key = ARCHIVE_UNALLOCATED_SETTING_KEY
+    if connection.scalar(select(table.c.id).where(table.c.id == key)) is not None:
+        return 0
+    now = time.time()
+    archived = archive_unallocated_sessions_in_conn(connection, now=now)
+    if connection.dialect.name == "postgresql":
+        from sqlalchemy.dialects.postgresql import insert
+    else:
+        from sqlalchemy.dialects.sqlite import insert
+    connection.execute(insert(table).values(
+        id=key,
+        data={"archived": archived, "at": now},
+        version=0,
+        created_at=utcnow(),
+        updated_at=utcnow(),
+    ).on_conflict_do_nothing(index_elements=[table.c.id]))
+    return archived
+
+
 def _initialize_schema(store: Store) -> None:
     for attempt in range(6):
         try:
             with store.engine.begin() as connection:
                 Base.metadata.create_all(connection, tables=_GPU_TABLES, checkfirst=True)
                 ensure_cu_cutover(connection)
+                ensure_unallocated_sessions_archived(connection)
                 # Older databases need explicit migrations. Inspect this connection
                 # so reflection cannot request a second checkout from the pool.
                 inspector = inspect(connection)

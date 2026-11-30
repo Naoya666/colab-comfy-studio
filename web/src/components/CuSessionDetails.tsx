@@ -356,23 +356,29 @@ function SessionLine({
   );
 }
 
-type CuPageQuery = { kind: CuSessionKind | 'all'; startDate: string; endDate: string; offset: number };
+type CuPageQuery = {
+  kind: CuSessionKind | 'all';
+  startDate: string;
+  endDate: string;
+  hideZeroClosed?: boolean;
+  offset: number;
+};
 
 function useCuPage<T extends { total: number }>(
   load: (query: CuPageQuery & { limit: number }, signal: AbortSignal) => Promise<T>,
-  { kind, startDate, endDate, offset }: CuPageQuery,
+  { kind, startDate, endDate, hideZeroClosed = false, offset }: CuPageQuery,
   enabled: boolean,
   refreshKey: string,
   setOffset: (offset: number) => void,
 ) {
-  const key = `${kind}:${startDate}:${endDate}:${offset}`;
+  const key = `${kind}:${startDate}:${endDate}:${hideZeroClosed ? 1 : 0}:${offset}`;
   const [result, setResult] = useState<{ key: string; page?: T; loading: boolean; error?: string }>();
 
   useEffect(() => {
     if (!enabled) return;
     const controller = new AbortController();
     setResult(previous => ({ key, page: previous?.key === key ? previous.page : undefined, loading: true }));
-    void load({ kind, startDate, endDate, offset, limit: PAGE_SIZE }, controller.signal).then(
+    void load({ kind, startDate, endDate, hideZeroClosed, offset, limit: PAGE_SIZE }, controller.signal).then(
       (page) => {
         if (controller.signal.aborted) return;
         if (offset > 0 && offset >= page.total) {
@@ -388,7 +394,7 @@ function useCuPage<T extends { total: number }>(
       },
     );
     return () => controller.abort();
-  }, [enabled, load, key, kind, startDate, endDate, offset, refreshKey, setOffset]);
+  }, [enabled, load, key, kind, startDate, endDate, hideZeroClosed, offset, refreshKey, setOffset]);
 
   const current = enabled && result?.key === key ? result : undefined;
   return { page: current?.page, loading: enabled && (current?.loading ?? true), error: current?.error };
@@ -410,8 +416,9 @@ export function CuSessionDetails({ usage }: { usage: GpuUsage | null }) {
   // Stable scalar signature: only trigger background refresh when CU/session totals actually change.
   const usageRefreshKey = `${usage?.recent_sessions_count ?? ''}:${usage?.recent_sessions_actual_cu ?? ''}:${usage?.today_actual_cu ?? ''}:${usage?.history_actual_cu ?? ''}:${usage?.daily_history?.length ?? ''}`;
 
-  // Tab 1: sessions filter + pagination state (defaults to trailing 7 days)
+  // Tab 1: sessions filter + pagination state (defaults to trailing 7 days, hiding settled 0 CU rows)
   const [kind, setKind] = useState<CuSessionKind | 'all'>('all');
+  const [hideZeroClosed, setHideZeroClosed] = useState(true);
   const [startDate, setStartDate] = useState(initial7d.start);
   const [endDate, setEndDate] = useState(initial7d.end);
   const [sessionRangeTouched, setSessionRangeTouched] = useState(false);
@@ -427,10 +434,10 @@ export function CuSessionDetails({ usage }: { usage: GpuUsage | null }) {
   }, [sessionRangeTouched, usage?.local_date]);
 
   const sessionRangeInvalid = Boolean(startDate && endDate && startDate > endDate);
-  const useRecent = !startDate && !endDate && kind === 'all' && offset === 0;
-  const sessionModified = kind !== 'all' || startDate !== default7d.start || endDate !== default7d.end;
+  const useRecent = !startDate && !endDate && kind === 'all' && !hideZeroClosed && offset === 0;
+  const sessionModified = kind !== 'all' || !hideZeroClosed || startDate !== default7d.start || endDate !== default7d.end;
   const { page: sessionPage, loading: sessionLoading, error: sessionRequestError } = useCuPage(
-    getCuSessions, { kind, startDate, endDate, offset },
+    getCuSessions, { kind, startDate, endDate, hideZeroClosed, offset },
     tab === 'sessions' && !useRecent && !sessionRangeInvalid, usageRefreshKey, setOffset,
   );
   const sessionError = sessionRangeInvalid ? '起始日期不能晚于终止日期' : sessionRequestError;
@@ -752,12 +759,24 @@ export function CuSessionDetails({ usage }: { usage: GpuUsage | null }) {
                   <option key={value} value={value}>{label}</option>
                 ))}
               </select>
+              <label className={styles.cuFilterToggle} data-active={hideZeroClosed}>
+                <input
+                  type="checkbox"
+                  checked={hideZeroClosed}
+                  onChange={event => {
+                    setHideZeroClosed(event.target.checked);
+                    setOffset(0);
+                  }}
+                />
+                <span>隐藏已结算的 0 CU 会话</span>
+              </label>
               {sessionModified && (
                 <button
                   type="button"
                   className={styles.cuResetBtn}
                   onClick={() => {
                     setKind('all');
+                    setHideZeroClosed(true);
                     setStartDate(default7d.start);
                     setEndDate(default7d.end);
                     setSessionRangeTouched(false);

@@ -138,6 +138,17 @@ class SchedulerWatchdogMixin:
                 return False
             return finish(True)
 
+        def _refresh_claimed_instance_version():
+            if not (claimed and instance_id):
+                return
+            fresh_inst = self._get("instances", instance_id, owner_id)
+            if (
+                fresh_inst is not None
+                and fresh_inst.get("cleanup_claim_token") == token
+                and fresh_inst.get("version") is not None
+            ):
+                job["_cleanup_instance_version"] = fresh_inst["version"]
+
         try:
             provider = self._provider(job)
             if hasattr(provider, "recover_handle"):
@@ -147,6 +158,9 @@ class SchedulerWatchdogMixin:
                 status = provider.inspect(handle)
                 observation = runtime_status(status) if lease.get("provider") == "colab" else None
                 confirmed = observation == "missing" if observation else status.get("deleted") is True
+                if not confirmed and observation == "present":
+                    lease = self._record_confirmed_runtime_before_delete(job, lease, handle, status)
+                    _refresh_claimed_instance_version()
             # Without a durable instance claim nothing fences a new lease on the
             # same instance, so recheck right before the remote delete.
             if not confirmed and not claimed and instance_id and any(
@@ -162,6 +176,11 @@ class SchedulerWatchdogMixin:
                 confirmed = response is True or (
                     isinstance(response, dict) and response.get("deleted") is True
                 )
+                if lease.get("provider") == "colab":
+                    post_lease = self._get("leases", lease["id"], owner_id) or lease
+                    if post_lease.get("tunnel_endpoint") and not post_lease.get("handle"):
+                        lease = self._record_confirmed_runtime_before_delete(job, post_lease, handle, None)
+                        _refresh_claimed_instance_version()
             error = None
         except Exception as exc:
             confirmed, error = False, self._safe_error(exc)

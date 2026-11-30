@@ -469,3 +469,417 @@ def test_real_balance_query_skips_unlinked_and_drive_only_accounts(tmp_path, mon
     assert by_id["unlinked"]["error"] is None
     assert set(summary["ccu"]["snapshots"]) == {"colab-acc"}
     assert summary["ccu"]["total_balance"] == pytest.approx(42.5)
+
+
+def test_unknown_allocation_never_opens_session_or_seals_previous_reconciling(tmp_path, monkeypatch):
+    """Unallocated 503/timeout retry must not open a CU session or prematurely seal the prior session."""
+    import uuid
+
+    from app.gpu.colab import ColabError, GoogleColabProvider, _uuid_to_web_safe_base64
+    from app.gpu.scheduler import Scheduler
+
+    repo = make_repo(tmp_path, "unallocated.db")
+    clock = {"now": 1000.0}
+    repo.create("accounts", OWNER, {"enabled": True, "provider": "colab"}, record_id="acc-1")
+
+    # 1) Previous real GPU session closed and still inside its 120s reconciling window.
+    open_session(repo, "real-prev", "native_comfy", 900.0)
+    sample(repo, 50.0, 900.0, source="alloc_before")
+    sample(repo, 49.0, 990.0)
+    ccu.close_instance_session(repo, OWNER, "real-prev", 990.0, "confirmed_delete")
+    prev_seg = next(r for r in repo.list("instance_usage_segments", OWNER) if r["instance_id"] == "real-prev")
+    assert prev_seg["state"] == "reconciling"
+
+    # 2) Next allocation hits Colab HTTP 503 (remote_state_unknown=True).
+    req_id = "22222222-2222-4222-8222-222222222222"
+    nbh = _uuid_to_web_safe_base64(uuid.UUID(req_id))
+    inst = repo.create(
+        "instances",
+        OWNER,
+        {
+            "provider": "colab",
+            "account_id": "acc-1",
+            "state": "creating",
+            "lease_id": "lease-failed",
+            "native_comfy": True,
+            "runtime_spec_requested": {"variant": "VARIANT_GPU", "accelerator": "A100", "shape": "SHAPE_STANDARD"},
+        },
+        record_id="inst-failed",
+    )
+    job = repo.create(
+        "jobs",
+        OWNER,
+        {
+            "provider": "colab",
+            "account_id": "acc-1",
+            "instance_id": inst["id"],
+            "lease_id": "lease-failed",
+            "state": "allocating",
+            "snapshot": {"native_comfy": True},
+            "requested_spec": {"key": {"variant": "VARIANT_GPU", "accelerator": "A100", "shape": "SHAPE_STANDARD"}},
+        },
+        record_id="job-failed",
+    )
+    lease = repo.create(
+        "leases",
+        OWNER,
+        {
+            "provider": "colab",
+            "account_id": "acc-1",
+            "instance_id": inst["id"],
+            "owner_job_id": job["id"],
+            "request_id": req_id,
+            "runtime_id": "studio-failed-a100",
+            "state": "creating",
+            "create_attempts": 1,
+            "create_started": clock["now"],
+            "last_create_failed_at": clock["now"] + 1.0,
+            "last_create_diagnostics": {"phase": "assign_post", "http_status": 503},
+            "tunnel_nbh": nbh,
+            "tunnel_assign_params": {"nbh": nbh, "variant": "GPU", "accelerator": "A100"},
+            "selected_spec": {"key": {"variant": "VARIANT_GPU", "accelerator": "A100", "shape": "SHAPE_STANDARD"}},
+        },
+        record_id="lease-failed",
+    )
+
+    provider = GoogleColabProvider(repo, OWNER, account_id="acc-1")
+    monkeypatch.setattr(provider, "_is_cli_tunnel", lambda saved=None: True)
+    monkeypatch.setattr(provider, "_tunnel_request", lambda method, path, **kw: {"token": "xsrf", "nbh": nbh})
+    monkeypatch.setattr(provider, "_tunnel_json", lambda value: value)
+    monkeypatch.setattr(provider, "_tunnel_assignments", lambda: [])
+    monkeypatch.setattr("app.gpu.colab.time.time", lambda: clock["now"])
+
+    scheduler = Scheduler(repo, provider_factory=lambda j: provider, clock=lambda: clock["now"])
+    try:
+        clock["now"] = 1002.0
+        recovered = scheduler._recover_unknown_create(job, lease, provider)
+        assert recovered is False
+        lease_after = repo.get("leases", "lease-failed", OWNER)
+        assert lease_after["state"] == "cleanup_pending"
+        assert not lease_after.get("handle")
+
+        # Previous real session is STILL reconciling, and no phantom segment was opened!
+        segs = {r["instance_id"]: r for r in repo.list("instance_usage_segments", OWNER)}
+        assert set(segs) == {"real-prev"}
+        assert segs["real-prev"]["state"] == "reconciling"
+
+        # Delayed balance debit still attributes cleanly to real-prev.
+        sample(repo, 48.7, 1003.0)
+        segs = {r["instance_id"]: r for r in repo.list("instance_usage_segments", OWNER)}
+        assert segs["real-prev"]["actual_cu"] == pytest.approx(1.3)
+
+        # Advance past the 5s 503 grace window: cleanup confirms exact_nbh_unassigned_and_absent.
+        repo.update("jobs", job["id"], {"state": "cleaning_up", "cleanup_final_state": "failed"}, OWNER)
+        clock["now"] = 1010.0
+        scheduler.tick()
+        lease_done = repo.get("leases", "lease-failed", OWNER)
+        assert lease_done["state"] == "deleted"
+        assert lease_done["allocation_reconciliation"] == "exact_nbh_unassigned_and_absent"
+        assert not lease_done.get("handle")
+
+        # Still only the 1 real CU session exists, and daily session count is 1.
+        segs = {r["instance_id"]: r for r in repo.list("instance_usage_segments", OWNER)}
+        assert set(segs) == {"real-prev"}
+        daily = ccu.daily_history_page(repo, OWNER)
+        assert daily["total_sessions"] == 1
+    finally:
+        provider.close()
+
+
+def test_late_discovered_runtime_opens_cu_session_before_delete_and_attributes_spend(tmp_path, monkeypatch):
+    """When cleanup or watchdog discovers a late-created runtime, it must open a CU session before deletion."""
+    import uuid
+
+    from app.gpu.colab import GoogleColabProvider, _uuid_to_web_safe_base64
+    from app.gpu.scheduler import Scheduler
+
+    for mode in ("job_cleanup", "watchdog"):
+        repo = make_repo(tmp_path, f"late-{mode}.db")
+        clock = {"now": 2000.0}
+        repo.create("accounts", OWNER, {"enabled": True, "provider": "colab"}, record_id="acc-1")
+        sample(repo, 30.0, 1995.0, source="alloc_before")
+
+        req_id = "33333333-3333-4333-8333-333333333333"
+        nbh = _uuid_to_web_safe_base64(uuid.UUID(req_id))
+        inst = repo.create(
+            "instances",
+            OWNER,
+            {
+                "provider": "colab",
+                "account_id": "acc-1",
+                "state": "releasing",
+                "lease_id": "lease-late",
+                "native_comfy": True,
+                "runtime_spec_requested": {"variant": "VARIANT_GPU", "accelerator": "L4", "shape": "SHAPE_STANDARD"},
+            },
+            record_id="inst-late",
+        )
+        job = repo.create(
+            "jobs",
+            OWNER,
+            {
+                "provider": "colab",
+                "account_id": "acc-1",
+                "instance_id": inst["id"],
+                "lease_id": "lease-late",
+                "state": "cleaning_up" if mode == "job_cleanup" else "failed",
+                "cleanup_final_state": "failed",
+                "snapshot": {"native_comfy": True},
+                "requested_spec": {"key": {"variant": "VARIANT_GPU", "accelerator": "L4", "shape": "SHAPE_STANDARD"}},
+            },
+            record_id="job-late",
+        )
+        lease = repo.create(
+            "leases",
+            OWNER,
+            {
+                "provider": "colab",
+                "account_id": "acc-1",
+                "instance_id": inst["id"],
+                "owner_job_id": job["id"],
+                "request_id": req_id,
+                "runtime_id": "studio-late-l4",
+                "state": "cleanup_pending",
+                "create_attempts": 1,
+                "create_started": clock["now"],
+                "tunnel_nbh": nbh,
+                "tunnel_assign_params": {"nbh": nbh, "variant": "GPU", "accelerator": "L4"},
+                "selected_spec": {"key": {"variant": "VARIANT_GPU", "accelerator": "L4", "shape": "SHAPE_STANDARD"}},
+            },
+            record_id="lease-late",
+        )
+
+        remote_assignments = [{"endpoint": "gpu-l4-late", "nbh": nbh, "variant": 1, "accelerator": "L4", "machineShape": 0}]
+        session_existed_before_delete = []
+
+        provider = GoogleColabProvider(repo, OWNER, account_id="acc-1")
+        monkeypatch.setattr(provider, "_is_cli_tunnel", lambda saved=None: True)
+        monkeypatch.setattr(
+            provider,
+            "_tunnel_request",
+            lambda method, path, **kw: {"endpoint": "gpu-l4-late"} if path == "/tun/m/assign" else {"token": "xsrf"},
+        )
+        monkeypatch.setattr(provider, "_tunnel_json", lambda value: value)
+        monkeypatch.setattr(provider, "_tunnel_assignments", lambda: list(remote_assignments))
+        monkeypatch.setattr("app.gpu.colab.time.time", lambda: clock["now"])
+
+        def fake_delete(handle):
+            segs_now = [r for r in repo.list("instance_usage_segments", OWNER) if r["instance_id"] == "inst-late"]
+            session_existed_before_delete.append(bool(segs_now and segs_now[0]["state"] == "open"))
+            remote_assignments.clear()
+            return True
+
+        monkeypatch.setattr(provider, "delete", fake_delete)
+
+        scheduler = Scheduler(repo, provider_factory=lambda j: provider, clock=lambda: clock["now"])
+        try:
+            clock["now"] = 2070.0
+            if mode == "job_cleanup":
+                scheduler.tick()
+            else:
+                assert scheduler._cleanup_orphan_lease(lease) is True
+
+            assert session_existed_before_delete == [True]
+            segs = [r for r in repo.list("instance_usage_segments", OWNER) if r["instance_id"] == "inst-late"]
+            assert len(segs) == 1
+            assert segs[0]["state"] == "reconciling"
+            assert segs[0]["session_kind"] == "native_comfy"
+
+            # Delayed debit after remote deletion must be attributed to this late runtime.
+            sample(repo, 29.85, 2090.0)
+            segs = [r for r in repo.list("instance_usage_segments", OWNER) if r["instance_id"] == "inst-late"]
+            assert segs[0]["actual_cu"] == pytest.approx(0.15)
+        finally:
+            provider.close()
+
+
+def test_sessions_hide_zero_closed_filter_and_historical_unallocated_archival(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from app.common import current_user, get_store
+    from app.main import app
+
+    repo = make_repo(tmp_path, "filter-archive.db")
+    repo.create("accounts", OWNER, {"enabled": True, "provider": "colab"}, record_id="acc-1")
+    monkeypatch.setattr(ccu, "sampling_enabled", lambda: False)
+
+    # 1) Billed closed session
+    open_session(repo, "billed-1", "native_comfy", 1000.0)
+    sample(repo, 20.0, 1000.0)
+    sample(repo, 19.5, 1060.0)
+    ccu.close_instance_session(repo, OWNER, "billed-1", 1060.0, "confirmed_delete")
+    ccu.tick_ccu(repo, OWNER, now=1300.0, sampler=lambda *_: {"balance": 19.5})
+
+    # 2) Real confirmed closed 0-CU session (has tunnel_endpoint) -> must NOT be archived, hidden only when hide_zero_closed=true
+    open_session(repo, "real-zero", "single_job", 1400.0)
+    repo.update("leases", "lease-real-zero", {"tunnel_endpoint": "gpu-ep-1", "allocation_confirmed": True}, OWNER)
+    ccu.close_instance_session(repo, OWNER, "real-zero", 1410.0, "confirmed_delete")
+    ccu.tick_ccu(repo, OWNER, now=1600.0, sampler=lambda *_: {"balance": 19.5})
+
+    # 3) Legacy v1beta-like closed 0-CU session (no endpoint, no marker, no tunnel_nbh) -> must NOT be archived
+    open_session(repo, "legacy-v1beta-zero", "single_job", 1700.0)
+    ccu.close_instance_session(repo, OWNER, "legacy-v1beta-zero", 1710.0, "confirmed_delete")
+    ccu.tick_ccu(repo, OWNER, now=1900.0, sampler=lambda *_: {"balance": 19.5})
+
+    # 4) Historical phantom closed 0-CU session with explicit unallocated reconciliation marker -> MUST be archived
+    open_session(repo, "phantom-unalloc", "native_comfy", 2000.0)
+    ccu.close_instance_session(repo, OWNER, "phantom-unalloc", 2036.0, "confirmed_delete")
+    ccu.tick_ccu(repo, OWNER, now=2200.0, sampler=lambda *_: {"balance": 19.5})
+    repo.update(
+        "leases",
+        "lease-phantom-unalloc",
+        {"allocation_reconciliation": "exact_nbh_unassigned_and_absent", "tunnel_nbh": "nbh-1"},
+        OWNER,
+    )
+
+    # 5) Reconciling 0-CU session -> MUST stay visible even with hide_zero_closed=true
+    open_session(repo, "reconciling-zero", "native_comfy", 2300.0)
+    ccu.close_instance_session(repo, OWNER, "reconciling-zero", 2320.0, "confirmed_delete")
+
+    archived = ccu.archive_unallocated_sessions(repo, now=2400.0)
+    assert archived == 1
+
+    segs = {r["instance_id"]: r for r in repo.list("instance_usage_segments", OWNER)}
+    assert segs["phantom-unalloc"]["state"] == "discarded"
+    assert segs["phantom-unalloc"]["discard_reason"] == "exact_nbh_unassigned_and_absent"
+    assert segs["billed-1"]["state"] == "closed"
+    assert segs["real-zero"]["state"] == "closed"
+    assert segs["legacy-v1beta-zero"]["state"] == "closed"
+    assert segs["reconciling-zero"]["state"] == "reconciling"
+
+    # Daily sessions count must exclude the archived/discarded phantom session (4 valid sessions left).
+    daily = ccu.daily_history_page(repo, OWNER)
+    assert daily["total_sessions"] == 4
+
+    app.dependency_overrides[current_user] = lambda: {"id": OWNER, "role": "admin"}
+    app.dependency_overrides[get_store] = lambda: repo.store
+    try:
+        client = TestClient(app)
+        # Default API behavior keeps settled 0-CU real sessions (backward-compatible) while excluding discarded.
+        default_page = client.get("/api/gpu/cu/sessions").json()["data"]
+        assert default_page["total"] == 4
+        assert {row["instance_id"] for row in default_page["sessions"]} == {
+            "billed-1",
+            "real-zero",
+            "legacy-v1beta-zero",
+            "reconciling-zero",
+        }
+
+        # hide_zero_closed=true hides closed 0-CU sessions, keeping billed closed + reconciling sessions.
+        filtered_page = client.get("/api/gpu/cu/sessions", params={"hide_zero_closed": "true"}).json()["data"]
+        assert filtered_page["total"] == 2
+        assert filtered_page["total_actual_cu"] == pytest.approx(0.5)
+        assert {row["instance_id"] for row in filtered_page["sessions"]} == {"billed-1", "reconciling-zero"}
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_seal_skips_telegram_bill_for_never_ready_zero_cu_session(tmp_path):
+    from app import telegram_notify
+
+    repo = make_repo(tmp_path, "tg-zero-bill.db")
+    telegram_notify.save_config(
+        repo.store,
+        OWNER,
+        {
+            "enabled": True,
+            "bot_token": "123456789:ABCDEFGHIJKLMNOPQRSTUVWXYZ12345",
+            "chat_id": "123456",
+            "events": {"instance_expiry_billing": True},
+        },
+    )
+    open_session(repo, "never-ready-zero", "native_comfy", 1000.0)
+    ccu.close_instance_session(repo, OWNER, "never-ready-zero", 1015.0, "confirmed_delete")
+    ccu.tick_ccu(repo, OWNER, now=1300.0, sampler=lambda *_: {"balance": 10.0})
+
+    deliveries = telegram_notify.list_recent_deliveries(repo.store, OWNER, limit=20)
+    assert not [d for d in deliveries if d["event_key"] == "instance_expiry_billing"]
+
+    # A billed session still enqueues the Telegram billing summary upon sealing.
+    open_session(repo, "billed-notify", "native_comfy", 1400.0)
+    sample(repo, 10.0, 1400.0)
+    sample(repo, 9.5, 1460.0)
+    ccu.close_instance_session(repo, OWNER, "billed-notify", 1460.0, "confirmed_delete")
+    ccu.tick_ccu(repo, OWNER, now=1700.0, sampler=lambda *_: {"balance": 9.5})
+    deliveries = telegram_notify.list_recent_deliveries(repo.store, OWNER, limit=20)
+    assert any(d["event_key"] == "instance_expiry_billing" for d in deliveries)
+
+
+def test_v1beta_pending_operation_failed_absent_never_opens_cu_session(tmp_path):
+    from app.gpu.scheduler import Scheduler
+
+    repo = make_repo(tmp_path, "v1beta-pending.db")
+    clock = {"now": 3000.0}
+    repo.create("accounts", OWNER, {"enabled": True, "provider": "colab"}, record_id="acc-1")
+    inst = repo.create(
+        "instances",
+        OWNER,
+        {
+            "provider": "colab",
+            "account_id": "acc-1",
+            "state": "creating",
+            "lease_id": "lease-v1b",
+            "runtime_spec_requested": {"variant": "VARIANT_GPU", "accelerator": "A100", "shape": "SHAPE_STANDARD"},
+        },
+        record_id="inst-v1b",
+    )
+    job = repo.create(
+        "jobs",
+        OWNER,
+        {
+            "provider": "colab",
+            "account_id": "acc-1",
+            "instance_id": inst["id"],
+            "lease_id": "lease-v1b",
+            "state": "preparing",
+            "requested_spec": {"key": {"variant": "VARIANT_GPU", "accelerator": "A100", "shape": "SHAPE_STANDARD"}},
+        },
+        record_id="job-v1b",
+    )
+    lease = repo.create(
+        "leases",
+        OWNER,
+        {
+            "provider": "colab",
+            "account_id": "acc-1",
+            "instance_id": inst["id"],
+            "owner_job_id": job["id"],
+            "request_id": "44444444-4444-4444-8444-444444444444",
+            "runtime_id": "studio-v1b",
+            "state": "active",
+            "operation_name": "operations/op-1",
+            "operation_done": False,
+            "handle": {
+                "runtime_name": "runtimes/studio-v1b",
+                "operation_name": "operations/op-1",
+                "ready": False,
+                "runtime_id": "studio-v1b",
+                "request_id": "44444444-4444-4444-8444-444444444444",
+                "owner_id": OWNER,
+            },
+        },
+        record_id="lease-v1b",
+    )
+    # Pending v1beta Operation must not open a CU session yet.
+    ccu.open_instance_session(repo, job, lease, clock["now"])
+    assert repo.list("instance_usage_segments", OWNER) == []
+
+    class FakeV1BetaProvider:
+        def inspect(self, handle):
+            return {
+                "ready": False,
+                "deleted": True,
+                "allocation_failed": True,
+                "allocation_error_code": 8,
+                "allocation_failure_reason": "NO_RUNTIMES",
+            }
+
+        def delete(self, handle):
+            return True
+
+    scheduler = Scheduler(repo, provider_factory=lambda j: FakeV1BetaProvider(), clock=lambda: clock["now"])
+    scheduler._prepare(job)
+    updated_lease = repo.get("leases", "lease-v1b", OWNER)
+    assert updated_lease["allocation_reconciliation"] == "explicit_provider_refusal"
+    ccu.close_instance_session(repo, OWNER, inst["id"], clock["now"] + 5.0, "confirmed_delete")
+    assert repo.list("instance_usage_segments", OWNER) == []

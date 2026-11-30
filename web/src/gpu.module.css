@@ -1392,6 +1392,40 @@
   font-weight: 500;
   text-overflow: ellipsis;
 }
+.cuFilterToggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 34px;
+  min-height: 34px;
+  padding: 0 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-full);
+  background: var(--card);
+  color: var(--text-2);
+  font-size: 0.8rem;
+  font-weight: 500;
+  cursor: pointer;
+  user-select: none;
+  white-space: nowrap;
+  transition: border-color 0.12s, background 0.12s, color 0.12s;
+}
+.cuFilterToggle:hover {
+  border-color: var(--line-strong);
+  color: var(--text);
+}
+.cuFilterToggle[data-active="true"] {
+  border-color: var(--line-strong);
+  background: var(--card-2);
+  color: var(--text);
+}
+.cuFilterToggle input {
+  width: 14px;
+  height: 14px;
+  margin: 0;
+  accent-color: var(--primary);
+  cursor: pointer;
+}
 .cuResetBtn {
   display: inline-flex;
   align-items: center;

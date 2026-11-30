@@ -569,6 +569,7 @@ export function getCuSessions({
   date,
   startDate,
   endDate,
+  hideZeroClosed,
   limit,
   offset,
 }: {
@@ -576,6 +577,7 @@ export function getCuSessions({
   date?: string;
   startDate?: string;
   endDate?: string;
+  hideZeroClosed?: boolean;
   limit: number;
   offset: number;
 }, signal?: AbortSignal) {
@@ -583,6 +585,7 @@ export function getCuSessions({
   if (date) query.set('date', date);
   if (startDate) query.set('start_date', startDate);
   if (endDate) query.set('end_date', endDate);
+  if (hideZeroClosed) query.set('hide_zero_closed', 'true');
   return apiFetch<CuSessionsPage>(`/api/gpu/cu/sessions?${query}`, { cache: 'no-store', signal });
 }
 export function getCuDaily({
