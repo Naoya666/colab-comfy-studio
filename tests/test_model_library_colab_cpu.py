@@ -14,7 +14,7 @@ from app.config import settings
 from app.db import Store
 from app.gpu import model_transfer_worker as worker_mod
 from app.gpu.accounts import AccountService
-from app.gpu.colab import ColabError
+from app.gpu.colab import ColabError, GoogleColabProvider
 from app.gpu.cu_guard import CuGuardService
 from app.gpu.instances import POOL_CREATION
 from app.gpu.mcp import (
@@ -126,15 +126,27 @@ class _FakeDrive:
 
 
 class _FakeProvider:
-    def __init__(self, *, fail_create: Exception | None = None):
+    def __init__(self, *, fail_create: Exception | None = None, specs: list[dict] | None = None):
         self.created: list[dict] = []
         self.deleted: list[dict] = []
         self.fail_create = fail_create
+        self.specs = (
+            specs
+            if specs is not None
+            else [
+                {"key": dict(PREP_SPEC_KEY), "eligible": True},
+                {"key": {"variant": "VARIANT_GPU", "accelerator": "L4", "shape": "SHAPE_STANDARD"}, "eligible": True},
+            ]
+        )
+
+    def list_specs(self):
+        return list(self.specs)
 
     def create(self, spec, request_id, job_id, runtime_id):
         if self.fail_create:
             raise self.fail_create
-        assert spec == {"key": PREP_SPEC_KEY}
+        assert GoogleColabProvider._spec(spec) == PREP_SPEC_KEY
+        assert spec.get("eligible") is True
         assert runtime_id.startswith("studio-mt-")
         handle = {
             "runtime_name": f"runtimes/{runtime_id}",
@@ -799,3 +811,56 @@ def test_colab_cpu_verify_drive_rejects_mismatched_expected_size(env):
     assert task_row["state"] == "failed"
     assert "大小不匹配" in (task_row.get("error") or "")
     assert len(provider.created) == 0
+
+
+def test_colab_cpu_acquire_passes_real_colab_spec_contract(env):
+    _, repo, owner = env
+    _create_account(repo, owner, "acc-1", "账号1")
+    alias_specs = [
+        {"key": {"variant": "CPU", "accelerator": "NONE", "shape": "STANDARD"}, "eligible": False},
+        {"key": {"variant": "CPU", "accelerator": "NONE", "shape": "STANDARD"}, "eligible": True},
+    ]
+    provider = _FakeProvider(specs=alias_specs)
+
+    inst, lease = _acquire_transfer_instance(
+        repo,
+        owner,
+        {"id": "task-spec-ok"},
+        {"filename": "weights.safetensors"},
+        {"mode": "colab_cpu", "account_id": "acc-1"},
+        provider_factory=lambda _job: provider,
+        clock=lambda: 2000.0,
+        sleep=lambda _s: None,
+    )
+    assert len(provider.created) == 1
+    assert provider.created[0]["spec"]["eligible"] is True
+    assert GoogleColabProvider._spec(provider.created[0]["spec"]) == PREP_SPEC_KEY
+    assert lease["handle"]["owner_id"] == owner
+    assert lease["handle"]["owner_job_id"] == lease["owner_job_id"]
+    assert inst["state"] == "busy"
+
+
+def test_colab_cpu_acquire_fails_cleanly_when_cpu_spec_ineligible(env):
+    _, repo, owner = env
+    _create_account(repo, owner, "acc-1", "账号1")
+    provider = _FakeProvider(
+        specs=[
+            {"key": dict(PREP_SPEC_KEY), "eligible": False},
+            {"key": {"variant": "VARIANT_GPU", "accelerator": "L4", "shape": "SHAPE_STANDARD"}, "eligible": True},
+        ]
+    )
+
+    with pytest.raises(Exception, match="标准 CPU 运行时规格"):
+        _acquire_transfer_instance(
+            repo,
+            owner,
+            {"id": "task-spec-bad"},
+            {"filename": "weights.safetensors"},
+            {"mode": "colab_cpu", "account_id": "acc-1"},
+            provider_factory=lambda _job: provider,
+            clock=lambda: 2000.0,
+            sleep=lambda _s: None,
+        )
+    assert len(provider.created) == 0
+    assert all(i["state"] == "deleted" for i in repo.list("instances", owner))
+    assert all(l["state"] == "deleted" for l in repo.list("leases", owner))

@@ -266,6 +266,24 @@ def stop_transfer_instance(repo, owner: str, *, clock: Callable[[], float] = tim
     return {"stopped": stopped_any is not None, "instance": _public_transfer_instance(repo, owner, stopped_any, None) if stopped_any else None}
 
 
+def _select_cpu_spec(provider) -> dict:
+    """Resolve an eligible standard CPU runtime spec from the provider before create()."""
+    if hasattr(provider, "list_specs"):
+        from .specs import spec_key
+
+        specs = provider.list_specs()
+        for spec in specs or []:
+            if not isinstance(spec, dict) or spec.get("eligible") is not True:
+                continue
+            try:
+                if spec_key(spec) == PREP_SPEC_KEY:
+                    return spec
+            except ValueError:
+                continue
+        raise ModelError("当前 Colab 账号未返回可用的标准 CPU 运行时规格，无法发起云端下载")
+    return {"key": dict(PREP_SPEC_KEY), "eligible": True}
+
+
 def _pseudo_job(owner: str, instance_id: str, account_id: str, owner_job_id: str | None = None) -> dict:
     return {
         "id": owner_job_id or f"model-transfer-{instance_id}",
@@ -527,8 +545,18 @@ def _acquire_transfer_instance(
     create_called = False
     try:
         provider = provider_factory(pjob) if provider_factory else _default_provider_for(repo, pjob)
+        cpu_spec = _select_cpu_spec(provider)
         create_called = True
-        handle = provider.create({"key": dict(PREP_SPEC_KEY)}, request_id, owner_job_id, runtime_id)
+        handle = provider.create(cpu_spec, request_id, owner_job_id, runtime_id)
+        if isinstance(handle, dict):
+            handle = {
+                **handle,
+                "runtime_id": handle.get("runtime_id") or runtime_id,
+                "request_id": handle.get("request_id") or request_id,
+                "job_id": handle.get("job_id") or owner_job_id,
+                "owner_job_id": handle.get("owner_job_id") or owner_job_id,
+                "owner_id": handle.get("owner_id") or owner,
+            }
         if isinstance(handle, dict) and handle.get("ready") is False and hasattr(provider, "inspect"):
             repo.update("leases", lease_id, {"handle": handle, "last_seen": clock()}, owner)
             wait_deadline = clock() + 180.0
