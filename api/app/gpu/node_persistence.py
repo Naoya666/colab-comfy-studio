@@ -329,12 +329,19 @@ def sqlite_snapshot(path, limit):
         yield snapshot
 
 
+def _include_plugin_directory(path: Path) -> bool:
+    # SeedVR2 uses a namespace package under src/models with no __init__.py.
+    if path.name == 'models' and not path.is_symlink():
+        return path.parent.name == 'src' or (path / '__init__.py').is_file()
+    return path.name not in EXCLUDE
+
+
 def files(folder, *, archive=None, snapshot_databases=True, check_secrets=True, use_disk_cache=False):
     """Never follow links or archive credentials, environments, or Git auth config."""
     for base, dirs, names in os.walk(folder, followlinks=False):
-        if any((Path(base) / d).is_symlink() for d in dirs if d not in EXCLUDE):
+        dirs[:] = sorted(d for d in dirs if _include_plugin_directory(Path(base) / d))
+        if any((Path(base) / d).is_symlink() for d in dirs):
             raise RuntimeError(f'Plugin directory symlink is not supported: {base}')
-        dirs[:] = sorted(d for d in dirs if d not in EXCLUDE)
         for name in sorted(names):
             path = Path(base) / name
             if name in EXCLUDE or name.startswith('.env') or name.endswith(('.pem', '.key', '.pyc', '-wal', '-shm', '-journal')):
@@ -481,7 +488,7 @@ def _full_tree_stat_fingerprint(nodes: Path) -> str:
                         entries.append((f'{rel_base}/.git/{git_file}', gst.st_ino, gst.st_size, gst.st_mtime_ns, gst.st_ctime_ns))
                     except OSError:
                         pass
-            dirs[:] = sorted(d for d in dirs if d not in EXCLUDE)
+            dirs[:] = sorted(d for d in dirs if _include_plugin_directory(base_path / d))
         for name in sorted(names):
             if rel_base == '' and (name in {'studio_native_state.py', '__pycache__'} or name.startswith('.')):
                 continue

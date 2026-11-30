@@ -79,6 +79,29 @@ def test_first_install_and_new_vm_restores_without_clone(setup):
     assert sync(second)['manifest']['generation'] == status['manifest']['generation']
 
 
+def test_restore_models_python_package_without_weight_cache(setup):
+    new, _ = setup
+    first = new('first')
+    plugin = add(first, 'seedvr2_videoupscaler')
+    source = plugin / 'src/models/dit_3b'
+    source.mkdir(parents=True)
+    (source / 'dit.py').write_text('MODEL = "dit"\n')
+    weights = plugin / 'models'
+    weights.mkdir()
+    (weights / 'model.safetensors').write_bytes(b'weight cache')
+
+    stamp = p._full_tree_stat_fingerprint(first.nodes)
+    (source / 'dit.py').write_text('MODEL = "seedvr2"\n')
+    assert p._full_tree_stat_fingerprint(first.nodes) != stamp
+    sync(first)
+
+    second = new('second')
+    second.restore()
+    restored = second.nodes / plugin.name
+    assert (restored / 'src/models/dit_3b/dit.py').read_text() == 'MODEL = "seedvr2"\n'
+    assert not (restored / 'models').exists()
+
+
 def test_manager_new_install_survives_death_before_restart_but_is_not_verified(setup):
     new, drive = setup
     first = new('first')
