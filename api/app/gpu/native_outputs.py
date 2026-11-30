@@ -55,6 +55,7 @@ _LIST_LOCK = threading.Lock()
 _LIST_CACHE: dict[tuple[str, str | None], tuple[float, list[dict[str, Any]], str | None]] = {}
 _SCAN_LOCKS_GUARD = threading.Lock()
 _SCAN_LOCKS: dict[tuple[str, str | None], threading.Lock] = {}
+_IMGBED_MAP_LOCK = threading.Lock()
 
 
 def _scan_lock_for(cache_key: tuple[str, str | None]) -> threading.Lock:
@@ -97,6 +98,56 @@ def _save_favorites(store, owner_id: str, fav_ids: set[str]) -> None:
         store.update("settings", key, payload, owner_id)
     else:
         store.create("settings", owner_id, payload, record_id=key)
+
+
+def _imgbed_map_key(owner_id: str) -> str:
+    return "native-output-imgbed:" + hashlib.sha256(owner_id.encode()).hexdigest()[:32]
+
+
+def load_native_output_imgbed_map(store, owner_id: str) -> dict[str, dict[str, Any]]:
+    with _IMGBED_MAP_LOCK:
+        row = store.get("settings", _imgbed_map_key(owner_id), owner_id) or {}
+    raw = row.get("items")
+    if not isinstance(raw, dict):
+        return {}
+    result: dict[str, dict[str, Any]] = {}
+    for fid, rec in raw.items():
+        if isinstance(fid, str) and isinstance(rec, dict) and rec.get("remote_id"):
+            result[fid] = dict(rec)
+    return result
+
+
+def get_native_output_imgbed(store, owner_id: str, file_id: str) -> dict[str, Any] | None:
+    return load_native_output_imgbed_map(store, owner_id).get(file_id)
+
+
+def set_native_output_imgbed(
+    store,
+    owner_id: str,
+    file_id: str,
+    record: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    key = _imgbed_map_key(owner_id)
+    with _IMGBED_MAP_LOCK:
+        existing = store.get("settings", key, owner_id)
+        raw = existing.get("items") if isinstance(existing, dict) else None
+        mapping: dict[str, dict[str, Any]] = {}
+        if isinstance(raw, dict):
+            for fid, rec in raw.items():
+                if isinstance(fid, str) and isinstance(rec, dict) and rec.get("remote_id"):
+                    mapping[fid] = dict(rec)
+        if record is None:
+            if file_id not in mapping:
+                return None
+            mapping.pop(file_id, None)
+        else:
+            mapping[file_id] = dict(record)
+        payload = {"kind": "native_output_imgbed", "items": mapping}
+        if existing:
+            store.update("settings", key, payload, owner_id)
+        else:
+            store.create("settings", owner_id, payload, record_id=key)
+    return dict(record) if record is not None else None
 
 
 def _infer_media_mime(name: str, mime: str) -> str | None:
@@ -395,7 +446,11 @@ def _scan_output_tree(
         return items, output_folder, scanned_at
 
 
-def _public_output_item(item: dict[str, Any], favorites: set[str]) -> dict[str, Any]:
+def _public_output_item(
+    item: dict[str, Any],
+    favorites: set[str],
+    imgbed_map: dict[str, dict[str, Any]] | None = None,
+) -> dict[str, Any]:
     return {
         "id": item["id"],
         "filename": item["filename"],
@@ -409,11 +464,18 @@ def _public_output_item(item: dict[str, Any], favorites: set[str]) -> dict[str, 
         "modified_at": item.get("modified_at"),
         "created_at": item.get("created_at"),
         "favorite": item["id"] in favorites,
+        "imgbed": (imgbed_map or {}).get(item["id"]),
         "thumbnail_url": item["thumbnail_url"],
         "content_url": item["content_url"],
         "account_id": item.get("account_id"),
         "account_alias": item.get("account_alias"),
     }
+
+
+def format_native_output_item(store, owner_id: str, item: dict[str, Any]) -> dict[str, Any]:
+    favorites = _load_favorites(store, owner_id)
+    imgbed_map = load_native_output_imgbed_map(store, owner_id)
+    return _public_output_item(item, favorites, imgbed_map)
 
 
 def _open_drive(repo, owner_id: str, *, drive: DriveStorage | None = None) -> tuple[DriveStorage, str | None, str | None, bool]:
@@ -438,6 +500,7 @@ def list_native_outputs(
     offset: int = 0,
     media_type: str = "all",
     favorite: str = "all",
+    imgbed: str = "all",
     query: str = "",
     subfolder: str = "",
     drive: DriveStorage | None = None,
@@ -464,11 +527,13 @@ def list_native_outputs(
             storage, owner_id, account_id, account_alias, force_refresh=refresh,
         )
         favorites = _load_favorites(repo.store, owner_id)
+        imgbed_map = load_native_output_imgbed_map(repo.store, owner_id)
         subfolders = sorted({row["subfolder"] for row in raw_items if row.get("subfolder")})
         q = query.strip().lower()
         filtered = []
         for row in raw_items:
             is_fav = row["id"] in favorites
+            is_imgbed = row["id"] in imgbed_map
             if media_type == "image" and not row["mime"].startswith("image/"):
                 continue
             if media_type == "video" and not row["mime"].startswith("video/"):
@@ -477,11 +542,15 @@ def list_native_outputs(
                 continue
             if favorite == "unfavorited" and is_fav:
                 continue
+            if imgbed == "only" and not is_imgbed:
+                continue
+            if imgbed == "not_uploaded" and is_imgbed:
+                continue
             if subfolder and row["subfolder"] != subfolder:
                 continue
             if q and q not in f"{row['filename']} {row['subfolder']}".lower():
                 continue
-            filtered.append(_public_output_item(row, favorites))
+            filtered.append(_public_output_item(row, favorites, imgbed_map))
         bounded_limit = max(1, min(int(limit), 200))
         bounded_offset = max(0, int(offset))
         page = filtered[bounded_offset : bounded_offset + bounded_limit]
@@ -575,7 +644,8 @@ def set_native_output_favorite(
         else:
             favs.discard(file_id)
         _save_favorites(repo.store, owner_id, favs)
-        return _public_output_item(item, favs)
+        imgbed_map = load_native_output_imgbed_map(repo.store, owner_id)
+        return _public_output_item(item, favs, imgbed_map)
     finally:
         if owns and storage._owns_client:
             storage.client.close()
@@ -676,6 +746,31 @@ def get_native_output_thumbnail(
             storage.client.close()
 
 
+def download_native_output_item_bytes(
+    item: dict[str, Any],
+    storage: DriveStorage,
+    *,
+    max_bytes: int | None = None,
+    token: str | None = None,
+) -> bytes:
+    limit = max_bytes or settings.max_upload_bytes
+    declared = int(item.get("size") or 0)
+    if declared > limit:
+        raise APIError("PAYLOAD_TOO_LARGE", "原生作品超过大小限制，无法读取", 413)
+    access_token = token or storage.google.access_token("drive")
+    file_id = str(item["id"])
+    url = f"{storage.base_url}/files/{quote(file_id, safe='')}?alt=media"
+    buf = bytearray()
+    with storage.client.stream("GET", url, headers={"Authorization": "Bearer " + access_token}, timeout=60.0) as resp:
+        if resp.status_code < 200 or resp.status_code >= 300:
+            raise APIError("DRIVE_DOWNLOAD_FAILED", f"读取 Drive 原生作品失败（HTTP {resp.status_code}）", 502)
+        for chunk in resp.iter_bytes(65536):
+            buf.extend(chunk)
+            if len(buf) > limit:
+                raise APIError("PAYLOAD_TOO_LARGE", "原生作品超过大小限制，无法读取", 413)
+    return bytes(buf)
+
+
 def download_native_output_bytes(
     repo,
     owner_id: str,
@@ -686,21 +781,7 @@ def download_native_output_bytes(
 ) -> tuple[dict[str, Any], bytes]:
     item, storage, owns = resolve_output_item(repo, owner_id, file_id, drive=drive)
     try:
-        limit = max_bytes or settings.max_upload_bytes
-        declared = int(item.get("size") or 0)
-        if declared > limit:
-            raise APIError("PAYLOAD_TOO_LARGE", "原生作品超过大小限制，无法导入", 413)
-        token = storage.google.access_token("drive")
-        url = f"{storage.base_url}/files/{quote(file_id, safe='')}?alt=media"
-        buf = bytearray()
-        with storage.client.stream("GET", url, headers={"Authorization": "Bearer " + token}, timeout=60.0) as resp:
-            if resp.status_code < 200 or resp.status_code >= 300:
-                raise APIError("DRIVE_DOWNLOAD_FAILED", f"读取 Drive 原生作品失败（HTTP {resp.status_code}）", 502)
-            for chunk in resp.iter_bytes(65536):
-                buf.extend(chunk)
-                if len(buf) > limit:
-                    raise APIError("PAYLOAD_TOO_LARGE", "原生作品超过大小限制，无法导入", 413)
-        return item, bytes(buf)
+        return item, download_native_output_item_bytes(item, storage, max_bytes=max_bytes)
     finally:
         if owns and storage._owns_client:
             storage.client.close()
@@ -784,6 +865,7 @@ def trash_native_output(
         if file_id in favs:
             favs.discard(file_id)
             _save_favorites(repo.store, owner_id, favs)
+        set_native_output_imgbed(repo.store, owner_id, file_id, None)
         _clear_thumbs(owner_id, file_id)
         invalidate_native_outputs_cache(owner_id)
         invalidate_drive_usage_cache(owner_id)

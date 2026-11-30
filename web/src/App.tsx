@@ -1480,6 +1480,7 @@ export default function App() {
         onDeleteStudio={gs.setConfirmDeleteViewer}
         onStudioAssetUpdated={(updated) => gs.patchGalleryAssets([updated])}
         onFavoriteNative={(asset) => void gs.favoriteNative(asset)}
+        onNativeAssetUpdated={(updated) => gs.patchNativeOutputs([updated])}
         onImportNativeReference={gs.importNativeRef}
         onImportWorkflowBundle={async (bundle) => { await importWorkflow(bundle); }}
         onDeleteNative={gs.setConfirmDeleteNative}
@@ -1804,12 +1805,15 @@ export default function App() {
                   inspectedId={desktop ? gs.nativeViewer?.id || '' : undefined}
                   refreshToken={gs.nativeRefreshToken}
                   favoriteOverrides={gs.nativeFavOverrides}
+                  imgbedOverrides={gs.nativeImgBedOverrides}
                   deletedIds={gs.nativeDeletedIds}
                   onOpen={(asset, ordered) => {
                     gs.setNativeViewerList(ordered);
                     gs.setNativeViewer(asset);
                   }}
                   onFavorite={(asset) => void gs.favoriteNative(asset)}
+                  onAssetsUpdated={gs.patchNativeOutputs}
+                  onToast={pushToast}
                   onBatchDelete={gs.batchRemoveNative}
                   onBatchDownload={gs.batchDownloadNative}
                 />
@@ -1822,7 +1826,7 @@ export default function App() {
                       <h2>作品详情</h2>
                       <p className="muted small">
                         {gs.gallerySource === 'native'
-                          ? '选择原生作品查看原图、视频，支持收藏、导入参考素材与提取 PNG 工作流（键盘 ← / → 切换）。'
+                          ? '选择原生作品查看原图、视频，支持收藏、上传图床、导入参考素材与提取 PNG 工作流（键盘 ← / → 切换）。'
                           : '选择作品查看原图、视频和生成参数，支持键盘 ← / → 切换。'}
                       </p>
                     </>

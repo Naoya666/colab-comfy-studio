@@ -19,6 +19,7 @@ import {
   updateAsset,
   type GalleryAsset,
   type GpuJob,
+  type ImgBedAssetInfo,
   type NativeOutputAsset,
   type Project,
 } from '../lib/gpu-api';
@@ -69,6 +70,7 @@ export function useGalleryState({
   const [nativeViewerSelection, setNativeViewer] = useState<NativeOutputAsset | null>(null);
   const [nativeViewerList, setNativeViewerList] = useState<NativeOutputAsset[]>([]);
   const [nativeFavOverrides, setNativeFavOverrides] = useState<Record<string, boolean>>({});
+  const [nativeImgBedOverrides, setNativeImgBedOverrides] = useState<Record<string, ImgBedAssetInfo | null>>({});
   const [nativeDeletedIds, setNativeDeletedIds] = useState<Set<string>>(() => new Set());
   const [nativeRefreshToken, setNativeRefreshToken] = useState(0);
   const [importingNativeRef, setImportingNativeRef] = useState(false);
@@ -88,10 +90,15 @@ export function useGalleryState({
     : null;
   const nativeViewer = useMemo(() => {
     if (!nativeViewerSelection || nativeDeletedIds.has(nativeViewerSelection.id)) return null;
-    return Object.prototype.hasOwnProperty.call(nativeFavOverrides, nativeViewerSelection.id)
-      ? { ...nativeViewerSelection, favorite: nativeFavOverrides[nativeViewerSelection.id] }
-      : nativeViewerSelection;
-  }, [nativeViewerSelection, nativeFavOverrides, nativeDeletedIds]);
+    const hasFav = Object.prototype.hasOwnProperty.call(nativeFavOverrides, nativeViewerSelection.id);
+    const hasImgBed = Object.prototype.hasOwnProperty.call(nativeImgBedOverrides, nativeViewerSelection.id);
+    if (!hasFav && !hasImgBed) return nativeViewerSelection;
+    return {
+      ...nativeViewerSelection,
+      ...(hasFav ? { favorite: nativeFavOverrides[nativeViewerSelection.id] } : {}),
+      ...(hasImgBed ? { imgbed: nativeImgBedOverrides[nativeViewerSelection.id] } : {}),
+    };
+  }, [nativeViewerSelection, nativeFavOverrides, nativeImgBedOverrides, nativeDeletedIds]);
 
   const activeViewerItem: ViewerItem | null = tab === '作品' && gallerySource === 'native'
     ? (nativeViewer ? { kind: 'native', asset: nativeViewer } : null)
@@ -114,8 +121,17 @@ export function useGalleryState({
   const nativeNavList = useMemo(
     () => nativeViewerList
       .filter((a) => !nativeDeletedIds.has(a.id))
-      .map((a) => (Object.prototype.hasOwnProperty.call(nativeFavOverrides, a.id) ? { ...a, favorite: nativeFavOverrides[a.id] } : a)),
-    [nativeViewerList, nativeDeletedIds, nativeFavOverrides],
+      .map((a) => {
+        const hasFav = Object.prototype.hasOwnProperty.call(nativeFavOverrides, a.id);
+        const hasImgBed = Object.prototype.hasOwnProperty.call(nativeImgBedOverrides, a.id);
+        if (!hasFav && !hasImgBed) return a;
+        return {
+          ...a,
+          ...(hasFav ? { favorite: nativeFavOverrides[a.id] } : {}),
+          ...(hasImgBed ? { imgbed: nativeImgBedOverrides[a.id] } : {}),
+        };
+      }),
+    [nativeViewerList, nativeDeletedIds, nativeFavOverrides, nativeImgBedOverrides],
   );
 
   const activeNavCount = activeViewerItem?.kind === 'native' ? nativeNavList.length : studioNavList.length;
@@ -441,6 +457,29 @@ export function useGalleryState({
     });
   }, []);
 
+  const patchNativeOutputs = useCallback((updatedList: NativeOutputAsset[]) => {
+    if (!updatedList.length) return;
+    const map = new Map(updatedList.map((item) => [item.id, item]));
+    setNativeImgBedOverrides((curr) => {
+      const next = { ...curr };
+      for (const item of updatedList) {
+        next[item.id] = item.imgbed ?? null;
+      }
+      return next;
+    });
+    setNativeViewer((curr) => {
+      if (!curr) return curr;
+      const next = map.get(curr.id);
+      return next ? { ...curr, ...next } : curr;
+    });
+    setNativeViewerList((curr) =>
+      curr.map((item) => {
+        const next = map.get(item.id);
+        return next ? { ...item, ...next } : item;
+      }),
+    );
+  }, []);
+
   return {
     gallerySource,
     setGallerySource,
@@ -454,6 +493,7 @@ export function useGalleryState({
     refreshingGallery,
     refreshGallery,
     patchGalleryAssets,
+    patchNativeOutputs,
     viewer,
     setViewer,
     setViewerList,
@@ -461,6 +501,7 @@ export function useGalleryState({
     setNativeViewer,
     setNativeViewerList,
     nativeFavOverrides,
+    nativeImgBedOverrides,
     nativeDeletedIds,
     nativeRefreshToken,
     importingNativeRef,

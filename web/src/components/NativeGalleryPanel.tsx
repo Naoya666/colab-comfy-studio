@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Check, CheckSquare, Film, Folder, Image as ImageIcon, Play, RefreshCw, Search, Star, Trash2, X } from 'lucide-react';
+import { Check, CheckSquare, Cloud, CloudOff, CloudUpload, Film, Folder, Image as ImageIcon, Play, RefreshCw, Search, Star, Trash2, X } from 'lucide-react';
 import {
   apiMessage,
   getNativeOutputs,
+  type ImgBedAssetInfo,
   type NativeOutputAsset,
   type NativeOutputsPage,
 } from '../lib/gpu-api';
@@ -15,11 +16,14 @@ import {
 import { bytesLabel } from '../lib/model-library';
 import { BatchZipDownloadButton } from './BatchZipDownloadButton';
 import { ConfirmDialog } from './Feedback';
+import { ImgBedAssetModal } from './ImgBedAssetModal';
+import { ImgBedBatchModal, type ImgBedBatchAction } from './ImgBedBatchModal';
 import styles from '../gpu.module.css';
 
-type Filter = 'all' | 'image' | 'video' | 'favorite' | 'unfavorited';
+type Filter = 'all' | 'image' | 'video' | 'favorite' | 'unfavorited' | 'imgbed';
 
 const PAGE_SIZE = 48;
+const EMPTY_IMGBED_OVERRIDES: Record<string, ImgBedAssetInfo | null> = {};
 
 function dimsLabel(item: NativeOutputAsset): string {
   if (item.width && item.height) return `${item.width} × ${item.height}`;
@@ -30,18 +34,24 @@ export function NativeGalleryPanel({
   inspectedId,
   refreshToken,
   favoriteOverrides,
+  imgbedOverrides = EMPTY_IMGBED_OVERRIDES,
   deletedIds,
   onOpen,
   onFavorite,
+  onAssetsUpdated,
+  onToast,
   onBatchDelete,
   onBatchDownload,
 }: {
   inspectedId?: string;
   refreshToken?: number;
   favoriteOverrides: Record<string, boolean>;
+  imgbedOverrides?: Record<string, ImgBedAssetInfo | null>;
   deletedIds: Set<string>;
   onOpen: (asset: NativeOutputAsset, ordered: NativeOutputAsset[]) => void;
   onFavorite: (asset: NativeOutputAsset) => void;
+  onAssetsUpdated?: (updated: NativeOutputAsset[]) => void;
+  onToast?: (message: string, tone?: 'info' | 'success' | 'error') => void;
   onBatchDelete?: (ids: string[]) => Promise<{ removedIds: string[]; error?: string }>;
   onBatchDownload?: (ids: string[], mode: ImageDownloadMode) => Promise<{ error?: string }>;
 }) {
@@ -60,6 +70,8 @@ export function NativeGalleryPanel({
   const [deletingBatch, setDeletingBatch] = useState(false);
   const [downloadingBatch, setDownloadingBatch] = useState(false);
   const [downloadMode, setDownloadMode] = useState<ImageDownloadMode>(() => loadImageDownloadMode());
+  const [quickImgBedAssetId, setQuickImgBedAssetId] = useState<string | null>(null);
+  const [imgbedBatchAction, setImgbedBatchAction] = useState<ImgBedBatchAction | null>(null);
   const seqRef = useRef(0);
 
   const load = useCallback(async (opts: { refresh?: boolean; append?: boolean; offset?: number } = {}) => {
@@ -71,12 +83,14 @@ export function NativeGalleryPanel({
     try {
       const mediaType = filter === 'image' ? 'image' : filter === 'video' ? 'video' : 'all';
       const favorite = filter === 'favorite' ? 'only' : filter === 'unfavorited' ? 'unfavorited' : 'all';
+      const imgbed = filter === 'imgbed' ? 'only' : 'all';
       const data = await getNativeOutputs({
         refresh: Boolean(opts.refresh),
         limit: PAGE_SIZE,
         offset: opts.offset ?? 0,
         mediaType,
         favorite,
+        imgbed,
         q: query,
         subfolder,
       });
@@ -100,25 +114,63 @@ export function NativeGalleryPanel({
 
   const visible = useMemo(() => items
     .filter((item) => !deletedIds.has(item.id))
-    .map((item) => (
-      Object.prototype.hasOwnProperty.call(favoriteOverrides, item.id)
-        ? { ...item, favorite: favoriteOverrides[item.id] }
-        : item
-    ))
+    .map((item) => {
+      const hasFav = Object.prototype.hasOwnProperty.call(favoriteOverrides, item.id);
+      const hasImgBed = Object.prototype.hasOwnProperty.call(imgbedOverrides, item.id);
+      if (!hasFav && !hasImgBed) return item;
+      return {
+        ...item,
+        ...(hasFav ? { favorite: favoriteOverrides[item.id] } : {}),
+        ...(hasImgBed ? { imgbed: imgbedOverrides[item.id] } : {}),
+      };
+    })
     .filter((item) => {
       if (filter === 'favorite' && !item.favorite) return false;
       if (filter === 'unfavorited' && item.favorite) return false;
+      if (filter === 'imgbed' && !item.imgbed?.remote_id) return false;
       return true;
-    }), [items, deletedIds, favoriteOverrides, filter]);
+    }), [items, deletedIds, favoriteOverrides, imgbedOverrides, filter]);
 
   const visibleById = useMemo(() => new Map(visible.map((item) => [item.id, item])), [visible]);
   const activeCheckedIds = useMemo(() => {
     return [...checkedIds].filter((id) => visibleById.has(id));
   }, [checkedIds, visibleById]);
+  const checkedAssets = useMemo(
+    () => activeCheckedIds.map((id) => visibleById.get(id)!).filter(Boolean),
+    [activeCheckedIds, visibleById],
+  );
+  const checkedUploadableCount = useMemo(
+    () => checkedAssets.filter((a) => !a.imgbed?.remote_id && a.mime.startsWith('image/')).length,
+    [checkedAssets],
+  );
+  const checkedUploadedCount = useMemo(
+    () => checkedAssets.filter((a) => Boolean(a.imgbed?.remote_id)).length,
+    [checkedAssets],
+  );
   const hasStrippableSelected = useMemo(
     () => activeCheckedIds.some((id) => isStrippableImageMime(visibleById.get(id)?.mime)),
     [activeCheckedIds, visibleById],
   );
+  const quickImgBedAsset = useMemo(() => {
+    if (!quickImgBedAssetId) return null;
+    const fromVisible = visibleById.get(quickImgBedAssetId);
+    if (fromVisible) return fromVisible;
+    const raw = items.find((item) => item.id === quickImgBedAssetId);
+    if (!raw) return null;
+    return Object.prototype.hasOwnProperty.call(imgbedOverrides, raw.id)
+      ? { ...raw, imgbed: imgbedOverrides[raw.id] }
+      : raw;
+  }, [quickImgBedAssetId, visibleById, items, imgbedOverrides]);
+
+  const handleNativeAssetsUpdated = useCallback((updated: NativeOutputAsset[]) => {
+    if (!updated.length) return;
+    const map = new Map(updated.map((item) => [item.id, item]));
+    setItems((curr) => curr.map((item) => {
+      const next = map.get(item.id);
+      return next ? { ...item, ...next } : item;
+    }));
+    onAssetsUpdated?.(updated);
+  }, [onAssetsUpdated]);
 
   function handleDownloadModeChange(next: ImageDownloadMode) {
     setDownloadMode(next);
@@ -215,7 +267,7 @@ export function NativeGalleryPanel({
 
       {page?.connected && (
         <p className="muted small">
-          直读 Google Drive `native-comfy/output/`{page.account_alias ? `（${page.account_alias}）` : ''}，无需开机即可预览、收藏、批量打包下载、导入参考素材或提取 PNG 工作流。
+          直读 Google Drive `native-comfy/output/`{page.account_alias ? `（${page.account_alias}）` : ''}，无需开机即可预览、收藏、上传图床、批量打包下载、导入参考素材或提取 PNG 工作流。
         </p>
       )}
 
@@ -257,6 +309,22 @@ export function NativeGalleryPanel({
                 onDownload={(mode) => void executeBatchDownload(mode)}
               />
             )}
+            <button
+              type="button"
+              className="button secondary small"
+              disabled={!activeCheckedIds.length}
+              onClick={() => setImgbedBatchAction('upload')}
+            >
+              <CloudUpload size={14} aria-hidden />批量上传图床 ({checkedUploadableCount})
+            </button>
+            <button
+              type="button"
+              className="button secondary small"
+              disabled={checkedUploadedCount === 0}
+              onClick={() => setImgbedBatchAction('delete')}
+            >
+              <CloudOff size={14} aria-hidden />批量从图床删除 ({checkedUploadedCount})
+            </button>
             {onBatchDelete && (
               <button
                 type="button"
@@ -309,6 +377,7 @@ export function NativeGalleryPanel({
               {chip('video', '视频')}
               {chip('favorite', '收藏', <Star size={13} strokeWidth={1.8} aria-hidden />)}
               {chip('unfavorited', '未收藏')}
+              {chip('imgbed', '已上云', <Cloud size={13} strokeWidth={1.8} aria-hidden />)}
             </div>
             {Boolean(page?.subfolders?.length) && (
               <div className={styles.filterRight}>
@@ -379,6 +448,15 @@ export function NativeGalleryPanel({
                         {isVideo ? <Film size={12} strokeWidth={1.8} aria-hidden /> : <ImageIcon size={12} strokeWidth={1.8} aria-hidden />}
                         {isVideo ? '视频' : '图片'}
                       </span>
+                      {asset.imgbed?.remote_id && (
+                        <span
+                          className={styles.tileCloudBadge}
+                          title={`已上传图床：/${asset.imgbed.folder || ''}`}
+                        >
+                          <Cloud size={11} strokeWidth={2} aria-hidden />
+                          已上云
+                        </span>
+                      )}
                       {batchMode && (
                         <button
                           type="button"
@@ -403,15 +481,31 @@ export function NativeGalleryPanel({
                         <strong title={asset.path}>{asset.filename}</strong>
                         <small className="muted">{asset.subfolder || 'output/'}</small>
                       </div>
-                      <button
-                        type="button"
-                        className={styles.starBtn}
-                        data-on={Boolean(asset.favorite)}
-                        aria-label={asset.favorite ? '取消收藏' : '收藏'}
-                        onClick={() => onFavorite(asset)}
-                      >
-                        <Star size={17} strokeWidth={1.6} fill={asset.favorite ? 'currentColor' : 'none'} aria-hidden />
-                      </button>
+                      <span className={styles.tileMetaActions}>
+                        {!isVideo && (
+                          <button
+                            type="button"
+                            className={styles.starBtn}
+                            data-on={Boolean(asset.imgbed?.remote_id)}
+                            aria-label={asset.imgbed?.remote_id ? '图床管理（已上云）' : '上传到图床'}
+                            title={asset.imgbed?.remote_id ? '图床管理（已上云）' : '上传到图床'}
+                            onClick={() => setQuickImgBedAssetId(asset.id)}
+                          >
+                            {asset.imgbed?.remote_id
+                              ? <Cloud size={16} strokeWidth={1.8} aria-hidden />
+                              : <CloudUpload size={16} strokeWidth={1.6} aria-hidden />}
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          className={styles.starBtn}
+                          data-on={Boolean(asset.favorite)}
+                          aria-label={asset.favorite ? '取消收藏' : '收藏'}
+                          onClick={() => onFavorite(asset)}
+                        >
+                          <Star size={17} strokeWidth={1.6} fill={asset.favorite ? 'currentColor' : 'none'} aria-hidden />
+                        </button>
+                      </span>
                     </div>
                   </article>
                 );
@@ -448,6 +542,29 @@ export function NativeGalleryPanel({
         onCancel={() => setConfirmBatchDelete(null)}
         onConfirm={() => void executeBatchDelete()}
       />
+
+      {quickImgBedAsset && (
+        <ImgBedAssetModal
+          kind="native"
+          open={Boolean(quickImgBedAsset)}
+          asset={quickImgBedAsset}
+          onClose={() => setQuickImgBedAssetId(null)}
+          onAssetUpdated={(updated) => handleNativeAssetsUpdated([updated])}
+          onToast={(msg, tone) => onToast?.(msg, tone)}
+        />
+      )}
+
+      {imgbedBatchAction && (
+        <ImgBedBatchModal
+          kind="native"
+          open={Boolean(imgbedBatchAction)}
+          action={imgbedBatchAction}
+          assets={checkedAssets}
+          onClose={() => setImgbedBatchAction(null)}
+          onAssetsUpdated={handleNativeAssetsUpdated}
+          onToast={(msg, tone) => onToast?.(msg, tone)}
+        />
+      )}
     </div>
   );
 }

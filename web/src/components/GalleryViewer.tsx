@@ -62,6 +62,7 @@ export function GalleryViewer({
   onDeleteStudio,
   onStudioAssetUpdated,
   onFavoriteNative,
+  onNativeAssetUpdated,
   onImportNativeReference,
   onImportWorkflowBundle,
   onDeleteNative,
@@ -88,6 +89,7 @@ export function GalleryViewer({
   onDeleteStudio: (asset: GalleryAsset) => void;
   onStudioAssetUpdated?: (asset: GalleryAsset) => void;
   onFavoriteNative?: (asset: NativeOutputAsset) => void;
+  onNativeAssetUpdated?: (asset: NativeOutputAsset) => void;
   onImportNativeReference?: (asset: NativeOutputAsset) => Promise<void>;
   onImportWorkflowBundle?: (bundleJson: string) => Promise<void>;
   onDeleteNative?: (asset: NativeOutputAsset) => void;
@@ -459,6 +461,7 @@ export function GalleryViewer({
   const title = item.asset.filename || item.asset.id;
   const studioOffloaded = item.kind === 'studio' && Boolean(item.asset.local_offloaded);
   const studioImgBed = item.kind === 'studio' ? (item.asset.imgbed || null) : null;
+  const nativeImgBed = item.kind === 'native' ? (item.asset.imgbed || null) : null;
   const mediaSrc = item.kind === 'studio'
     ? (studioOffloaded ? (studioImgBed?.url || assetUrl(item.asset, true)) : assetUrl(item.asset))
     : item.asset.content_url;
@@ -865,6 +868,15 @@ export function GalleryViewer({
               <dt>文件大小</dt><dd>{bytesLabel(item.asset.size)}</dd>
               {item.asset.modified_at && <><dt>修改时间</dt><dd>{formatInstanceTime(item.asset.modified_at)}</dd></>}
               {item.asset.account_alias && <><dt>Drive 账号</dt><dd>{item.asset.account_alias}</dd></>}
+              {nativeImgBed && (
+                <>
+                  <dt>图床状态</dt>
+                  <dd>
+                    已上传（{nativeImgBed.upload_mode === 'stripped' ? '去元数据版' : '原图'}）
+                    · <code>{formatImgBedFullPath(nativeImgBed.folder || '', '')}</code>
+                  </dd>
+                </>
+              )}
             </dl>
           </div>
         </details>
@@ -945,6 +957,16 @@ export function GalleryViewer({
               <button className="button secondary small" type="button" onClick={() => onFavoriteNative(item.asset)}>
                 <Star size={14} strokeWidth={1.6} fill={item.asset.favorite ? 'currentColor' : 'none'} aria-hidden />
                 {item.asset.favorite ? '取消收藏' : '收藏'}
+              </button>
+            )}
+            {isImage && (
+              <button
+                className={`button small ${nativeImgBed ? '' : 'secondary'}`}
+                type="button"
+                onClick={() => setImgbedModalOpen(true)}
+              >
+                <Cloud size={14} strokeWidth={1.6} aria-hidden />
+                {nativeImgBed ? '图床管理（已上云）' : '图床管理'}
               </button>
             )}
             {onImportNativeReference && (mime.startsWith('image/') || mime.startsWith('video/')) && (
@@ -1037,11 +1059,23 @@ export function GalleryViewer({
 
       {item.kind === 'studio' && isImage && (
         <ImgBedAssetModal
+          kind="studio"
           open={imgbedModalOpen}
           asset={item.asset}
           projectName={projectName}
           onClose={() => setImgbedModalOpen(false)}
           onAssetUpdated={(updated) => onStudioAssetUpdated?.(updated)}
+          onToast={onToast}
+        />
+      )}
+
+      {item.kind === 'native' && isImage && (
+        <ImgBedAssetModal
+          kind="native"
+          open={imgbedModalOpen}
+          asset={item.asset}
+          onClose={() => setImgbedModalOpen(false)}
+          onAssetUpdated={(updated) => onNativeAssetUpdated?.(updated)}
           onToast={onToast}
         />
       )}

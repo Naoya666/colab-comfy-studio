@@ -11,13 +11,16 @@ import {
 import {
   apiMessage,
   batchDeleteAssetsFromImgBed,
+  batchDeleteNativeOutputsFromImgBed,
   batchUploadAssetsToImgBed,
+  batchUploadNativeOutputsToImgBed,
   getImgBedSettings,
   type GalleryAsset,
   type ImgBedBatchDeleteResponse,
   type ImgBedBatchUploadResponse,
   type ImgBedSettings,
   type ImgBedUploadMode,
+  type NativeOutputAsset,
   type Project,
 } from '../lib/gpu-api';
 import { isStrippableImageMime } from '../lib/download-prefs';
@@ -33,30 +36,41 @@ import styles from '../gpu.module.css';
 
 export type ImgBedBatchAction = 'upload' | 'delete';
 
-export function ImgBedBatchModal({
-  open,
-  action,
-  assets,
-  projects,
-  onClose,
-  onAssetsUpdated,
-  onToast,
-}: {
-  open: boolean;
-  action: ImgBedBatchAction;
-  assets: GalleryAsset[];
-  projects: Project[];
-  onClose: () => void;
-  onAssetsUpdated: (updated: GalleryAsset[]) => void;
-  onToast: (message: string, tone?: 'info' | 'success' | 'error') => void;
-}) {
+const EMPTY_PROJECTS: Project[] = [];
+
+type ImgBedBatchModalProps =
+  | {
+      kind?: 'studio';
+      open: boolean;
+      action: ImgBedBatchAction;
+      assets: GalleryAsset[];
+      projects: Project[];
+      onClose: () => void;
+      onAssetsUpdated: (updated: GalleryAsset[]) => void;
+      onToast: (message: string, tone?: 'info' | 'success' | 'error') => void;
+    }
+  | {
+      kind: 'native';
+      open: boolean;
+      action: ImgBedBatchAction;
+      assets: NativeOutputAsset[];
+      projects?: Project[];
+      onClose: () => void;
+      onAssetsUpdated: (updated: NativeOutputAsset[]) => void;
+      onToast: (message: string, tone?: 'info' | 'success' | 'error') => void;
+    };
+
+export function ImgBedBatchModal(props: ImgBedBatchModalProps) {
+  const { open, action, assets, onClose, onToast } = props;
+  const isNative = props.kind === 'native';
+  const projects = props.projects ?? EMPTY_PROJECTS;
   useBodyScrollLock(open);
 
   const [config, setConfig] = useState<ImgBedSettings | null>(null);
   const [loadingConfig, setLoadingConfig] = useState(false);
 
   const [uploadMode, setUploadMode] = useState<ImgBedUploadMode>('original');
-  const [folderMode, setFolderMode] = useState<'custom' | 'by_project'>('custom');
+  const [folderMode, setFolderMode] = useState<'custom' | 'by_project' | 'by_subfolder'>('custom');
   const [subFolder, setSubFolder] = useState('');
 
   const [confirmDataLoss, setConfirmDataLoss] = useState(false);
@@ -64,27 +78,32 @@ export function ImgBedBatchModal({
 
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
-  const [uploadResult, setUploadResult] = useState<ImgBedBatchUploadResponse | null>(null);
-  const [deleteResult, setDeleteResult] = useState<ImgBedBatchDeleteResponse | null>(null);
+  const [uploadResult, setUploadResult] = useState<ImgBedBatchUploadResponse<GalleryAsset | NativeOutputAsset> | null>(null);
+  const [deleteResult, setDeleteResult] = useState<ImgBedBatchDeleteResponse<GalleryAsset | NativeOutputAsset> | null>(null);
 
   const stats = useMemo(() => {
-    const uploadable: GalleryAsset[] = [];
-    const alreadyUploaded: GalleryAsset[] = [];
-    const nonUploadable: GalleryAsset[] = [];
+    const uploadable: Array<GalleryAsset | NativeOutputAsset> = [];
+    const alreadyUploaded: Array<GalleryAsset | NativeOutputAsset> = [];
+    const nonUploadable: Array<GalleryAsset | NativeOutputAsset> = [];
     const offloadedUploaded: GalleryAsset[] = [];
 
     for (const a of assets) {
+      const offloaded = !isNative && Boolean((a as GalleryAsset).local_offloaded);
       if (a.imgbed?.remote_id) {
         alreadyUploaded.push(a);
-        if (a.local_offloaded) offloadedUploaded.push(a);
-      } else if (!a.mime.startsWith('image/') || a.local_offloaded) {
+        if (offloaded) offloadedUploaded.push(a as GalleryAsset);
+      } else if (!a.mime.startsWith('image/') || offloaded) {
         nonUploadable.push(a);
       } else {
         uploadable.push(a);
       }
     }
-    const projectIds = new Set(uploadable.map((a) => a.project_id).filter(Boolean));
+    const projectIds = isNative
+      ? new Set<string>()
+      : new Set(uploadable.map((a) => (a as GalleryAsset).project_id).filter(Boolean));
     const singleProjectId = projectIds.size === 1 ? [...projectIds][0] : '';
+    const hasDriveSubfolders = isNative
+      && uploadable.some((a) => Boolean((a as NativeOutputAsset).subfolder));
     const hasStrippable = uploadable.some((a) => isStrippableImageMime(a.mime));
     return {
       uploadable,
@@ -93,9 +112,10 @@ export function ImgBedBatchModal({
       offloadedUploaded,
       singleProjectId,
       multiProject: projectIds.size > 1,
+      hasDriveSubfolders,
       hasStrippable,
     };
-  }, [assets]);
+  }, [assets, isNative]);
 
   useEffect(() => {
     if (!open) return;
@@ -108,7 +128,10 @@ export function ImgBedBatchModal({
     setForceUnlink(false);
     setUploadMode('original');
 
-    if (stats.singleProjectId) {
+    if (isNative) {
+      setFolderMode('custom');
+      setSubFolder('native');
+    } else if (stats.singleProjectId) {
       setFolderMode('custom');
       setSubFolder(sanitizeProjectFolderSegment(projectTitleById(stats.singleProjectId, projects)));
     } else if (stats.multiProject) {
@@ -125,7 +148,7 @@ export function ImgBedBatchModal({
       .finally(() => { if (alive) setLoadingConfig(false); });
 
     return () => { alive = false; };
-  }, [open, action, stats.singleProjectId, stats.multiProject, projects]);
+  }, [open, action, isNative, stats.singleProjectId, stats.multiProject, projects]);
 
   useEffect(() => {
     if (!open) return;
@@ -149,18 +172,35 @@ export function ImgBedBatchModal({
     setBusy(true);
     setError('');
     try {
-      const res = await batchUploadAssetsToImgBed({
-        asset_ids: assets.map((a) => a.id),
-        mode: uploadMode,
-        folder_mode: folderMode,
-        sub_folder: folderMode === 'custom' ? subFolder.trim() : undefined,
-      });
-      setUploadResult(res);
-      if (res.assets.length > 0) onAssetsUpdated(res.assets);
-      onToast(
-        `批量上传完成：成功 ${res.uploaded_count}，跳过 ${res.skipped_count}，失败 ${res.failed_count}`,
-        res.failed_count > 0 ? 'info' : 'success',
-      );
+      if (props.kind === 'native') {
+        const nativeFolderMode = folderMode === 'by_subfolder' ? 'by_subfolder' : 'custom';
+        const res = await batchUploadNativeOutputsToImgBed({
+          file_ids: props.assets.map((a) => a.id),
+          mode: uploadMode,
+          folder_mode: nativeFolderMode,
+          sub_folder: nativeFolderMode === 'custom' ? subFolder.trim() : undefined,
+        });
+        setUploadResult(res);
+        if (res.assets.length > 0) props.onAssetsUpdated(res.assets);
+        onToast(
+          `批量上传完成：成功 ${res.uploaded_count}，跳过 ${res.skipped_count}，失败 ${res.failed_count}`,
+          res.failed_count > 0 ? 'info' : 'success',
+        );
+      } else {
+        const studioFolderMode = folderMode === 'by_project' ? 'by_project' : 'custom';
+        const res = await batchUploadAssetsToImgBed({
+          asset_ids: props.assets.map((a) => a.id),
+          mode: uploadMode,
+          folder_mode: studioFolderMode,
+          sub_folder: studioFolderMode === 'custom' ? subFolder.trim() : undefined,
+        });
+        setUploadResult(res);
+        if (res.assets.length > 0) props.onAssetsUpdated(res.assets);
+        onToast(
+          `批量上传完成：成功 ${res.uploaded_count}，跳过 ${res.skipped_count}，失败 ${res.failed_count}`,
+          res.failed_count > 0 ? 'info' : 'success',
+        );
+      }
     } catch (cause) {
       setError(apiMessage(cause));
     } finally {
@@ -177,17 +217,30 @@ export function ImgBedBatchModal({
     setBusy(true);
     setError('');
     try {
-      const res = await batchDeleteAssetsFromImgBed({
-        asset_ids: assets.map((a) => a.id),
-        confirm_data_loss: Boolean(stats.offloadedUploaded.length > 0 && confirmDataLoss),
-        force_unlink: forceUnlink,
-      });
-      setDeleteResult(res);
-      if (res.assets.length > 0) onAssetsUpdated(res.assets);
-      onToast(
-        `批量从图床删除完成：已删除 ${res.deleted_count}，跳过 ${res.skipped_count}，失败 ${res.failed_count}`,
-        res.failed_count > 0 ? 'info' : 'success',
-      );
+      if (props.kind === 'native') {
+        const res = await batchDeleteNativeOutputsFromImgBed({
+          file_ids: props.assets.map((a) => a.id),
+          force_unlink: forceUnlink,
+        });
+        setDeleteResult(res);
+        if (res.assets.length > 0) props.onAssetsUpdated(res.assets);
+        onToast(
+          `批量从图床删除完成：已删除 ${res.deleted_count}，跳过 ${res.skipped_count}，失败 ${res.failed_count}`,
+          res.failed_count > 0 ? 'info' : 'success',
+        );
+      } else {
+        const res = await batchDeleteAssetsFromImgBed({
+          asset_ids: props.assets.map((a) => a.id),
+          confirm_data_loss: Boolean(stats.offloadedUploaded.length > 0 && confirmDataLoss),
+          force_unlink: forceUnlink,
+        });
+        setDeleteResult(res);
+        if (res.assets.length > 0) props.onAssetsUpdated(res.assets);
+        onToast(
+          `批量从图床删除完成：已删除 ${res.deleted_count}，跳过 ${res.skipped_count}，失败 ${res.failed_count}`,
+          res.failed_count > 0 ? 'info' : 'success',
+        );
+      }
     } catch (cause) {
       setError(apiMessage(cause));
     } finally {
@@ -299,12 +352,17 @@ export function ImgBedBatchModal({
                   <span className="pill">已在图床（自动跳过）{stats.alreadyUploaded.length} 张</span>
                 )}
                 {stats.nonUploadable.length > 0 && (
-                  <span className="pill">非图片/已清理原图（跳过）{stats.nonUploadable.length} 件</span>
+                  <span className="pill">
+                    {isNative ? '非图片（跳过）' : '非图片/已清理原图（跳过）'}
+                    {stats.nonUploadable.length} 件
+                  </span>
                 )}
               </div>
 
               {stats.uploadable.length === 0 ? (
-                <p className="muted small">当前选中项中没有可上传的本地图片。</p>
+                <p className="muted small">
+                  {isNative ? '当前选中项中没有可上传的原生图片。' : '当前选中项中没有可上传的本地图片。'}
+                </p>
               ) : (
                 <>
                   <div className={styles.inlinePanel}>
@@ -347,7 +405,7 @@ export function ImgBedBatchModal({
 
                   <div className={styles.inlinePanel}>
                     <strong className="small">上传目录</strong>
-                    {stats.multiProject && (
+                    {!isNative && stats.multiProject && (
                       <div className={styles.imgbedModeChoices} style={{ marginBottom: 8 }}>
                         <label className={styles.imgbedRadioCard} data-active={folderMode === 'by_project'}>
                           <input
@@ -380,6 +438,39 @@ export function ImgBedBatchModal({
                       </div>
                     )}
 
+                    {isNative && stats.hasDriveSubfolders && (
+                      <div className={styles.imgbedModeChoices} style={{ marginBottom: 8 }}>
+                        <label className={styles.imgbedRadioCard} data-active={folderMode === 'custom'}>
+                          <input
+                            type="radio"
+                            name="batch-folder-mode"
+                            value="custom"
+                            checked={folderMode === 'custom'}
+                            disabled={busy}
+                            onChange={() => setFolderMode('custom')}
+                          />
+                          <span>
+                            <strong>统一指定目录</strong>
+                            <small className="muted">默认 <code>{formatImgBedFullPath(rootFolder, 'native')}</code>，可自由修改</small>
+                          </span>
+                        </label>
+                        <label className={styles.imgbedRadioCard} data-active={folderMode === 'by_subfolder'}>
+                          <input
+                            type="radio"
+                            name="batch-folder-mode"
+                            value="by_subfolder"
+                            checked={folderMode === 'by_subfolder'}
+                            disabled={busy}
+                            onChange={() => setFolderMode('by_subfolder')}
+                          />
+                          <span>
+                            <strong>按 Drive 子目录归类</strong>
+                            <small className="muted">路径：<code>{formatImgBedFullPath(rootFolder, 'native/<Drive子目录>')}</code></small>
+                          </span>
+                        </label>
+                      </div>
+                    )}
+
                     {folderMode === 'custom' ? (
                       <>
                         <div className={styles.imgbedPathGroup}>
@@ -392,7 +483,11 @@ export function ImgBedBatchModal({
                           <input
                             type="text"
                             aria-label="批量上传子目录"
-                            placeholder="留空则传到根目录，如：项目名 或 自定义路径"
+                            placeholder={
+                              isNative
+                                ? '留空则传到根目录，默认：native，如 native/精选'
+                                : '留空则传到根目录，如：项目名 或 自定义路径'
+                            }
                             value={subFolder}
                             disabled={busy}
                             onChange={(e) => setSubFolder(e.target.value)}
@@ -402,6 +497,10 @@ export function ImgBedBatchModal({
                           最终目录：<code>{formatImgBedFullPath(rootFolder, subFolder)}</code>（左侧根目录不可编辑）
                         </p>
                       </>
+                    ) : folderMode === 'by_subfolder' ? (
+                      <p className="muted small">
+                        每张图片将自动上传至 <code>{formatImgBedFullPath(rootFolder, 'native/<Drive子目录>')}</code>（无子目录则落入 <code>{formatImgBedFullPath(rootFolder, 'native')}</code>）。
+                      </p>
                     ) : (
                       <p className="muted small">
                         每张图片将自动上传至 <code>{formatImgBedFullPath(rootFolder, '<所属项目名>')}</code>。
@@ -483,7 +582,9 @@ export function ImgBedBatchModal({
                     </p>
                   ) : (
                     <p className="muted small">
-                      仅从 CloudFlare-ImgBed 删除远端图片并清除本地外链记录，不影响本地作品库原图。
+                      {isNative
+                        ? '仅从 CloudFlare-ImgBed 删除远端图片并清除本地外链记录，不影响 Google Drive 中的原图。'
+                        : '仅从 CloudFlare-ImgBed 删除远端图片并清除本地外链记录，不影响本地作品库原图。'}
                     </p>
                   )}
 

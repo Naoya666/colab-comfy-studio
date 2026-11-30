@@ -14,12 +14,16 @@ import {
 import {
   apiMessage,
   deleteAssetFromImgBed,
+  deleteNativeOutputFromImgBed,
   getImgBedSettings,
   moveAssetInImgBed,
+  moveNativeOutputInImgBed,
   uploadAssetToImgBed,
+  uploadNativeOutputToImgBed,
   type GalleryAsset,
   type ImgBedSettings,
   type ImgBedUploadMode,
+  type NativeOutputAsset,
 } from '../lib/gpu-api';
 import { isStrippableImageMime } from '../lib/download-prefs';
 import {
@@ -34,21 +38,30 @@ import { formatInstanceTime } from '../lib/instance-time';
 import { useBodyScrollLock } from '../lib/modal-scroll-lock';
 import styles from '../gpu.module.css';
 
-export function ImgBedAssetModal({
-  open,
-  asset,
-  projectName,
-  onClose,
-  onAssetUpdated,
-  onToast,
-}: {
-  open: boolean;
-  asset: GalleryAsset;
-  projectName?: string;
-  onClose: () => void;
-  onAssetUpdated: (updated: GalleryAsset) => void;
-  onToast: (message: string, tone?: 'info' | 'success' | 'error') => void;
-}) {
+type ImgBedAssetModalProps =
+  | {
+      kind?: 'studio';
+      open: boolean;
+      asset: GalleryAsset;
+      projectName?: string;
+      onClose: () => void;
+      onAssetUpdated: (updated: GalleryAsset) => void;
+      onToast: (message: string, tone?: 'info' | 'success' | 'error') => void;
+    }
+  | {
+      kind: 'native';
+      open: boolean;
+      asset: NativeOutputAsset;
+      projectName?: string;
+      onClose: () => void;
+      onAssetUpdated: (updated: NativeOutputAsset) => void;
+      onToast: (message: string, tone?: 'info' | 'success' | 'error') => void;
+    };
+
+export function ImgBedAssetModal(props: ImgBedAssetModalProps) {
+  const { open, asset, projectName, onClose, onToast } = props;
+  const isNative = props.kind === 'native';
+  const localOffloaded = !isNative && Boolean(props.asset.local_offloaded);
   useBodyScrollLock(open);
 
   const [config, setConfig] = useState<ImgBedSettings | null>(null);
@@ -81,7 +94,7 @@ export function ImgBedAssetModal({
       .then((cfg) => {
         if (!alive) return;
         setConfig(cfg);
-        const defaultSub = sanitizeProjectFolderSegment(projectName);
+        const defaultSub = isNative ? 'native' : sanitizeProjectFolderSegment(projectName);
         setSubFolder(defaultSub);
         if (asset.imgbed) {
           setMoveSubFolder(
@@ -99,7 +112,7 @@ export function ImgBedAssetModal({
       });
 
     return () => { alive = false; };
-  }, [open, asset.id, asset.imgbed, projectName]);
+  }, [open, asset.id, asset.imgbed, isNative, projectName]);
 
   useEffect(() => {
     if (!open) return;
@@ -132,14 +145,25 @@ export function ImgBedAssetModal({
     setBusy('upload');
     setError('');
     try {
-      const res = await uploadAssetToImgBed(asset.id, {
-        mode: uploadMode,
-        sub_folder: subFolder.trim(),
-      });
-      onAssetUpdated(res.asset);
-      setMoveSubFolder(
-        res.asset.imgbed?.sub_folder ?? deriveSubFolder(res.asset.imgbed?.folder, rootFolder),
-      );
+      if (props.kind === 'native') {
+        const res = await uploadNativeOutputToImgBed(props.asset.id, {
+          mode: uploadMode,
+          sub_folder: subFolder.trim(),
+        });
+        props.onAssetUpdated(res.asset);
+        setMoveSubFolder(
+          res.asset.imgbed?.sub_folder ?? deriveSubFolder(res.asset.imgbed?.folder, rootFolder),
+        );
+      } else {
+        const res = await uploadAssetToImgBed(props.asset.id, {
+          mode: uploadMode,
+          sub_folder: subFolder.trim(),
+        });
+        props.onAssetUpdated(res.asset);
+        setMoveSubFolder(
+          res.asset.imgbed?.sub_folder ?? deriveSubFolder(res.asset.imgbed?.folder, rootFolder),
+        );
+      }
       onToast('已上传到 CloudFlare-ImgBed 图床', 'success');
     } catch (cause) {
       setError(apiMessage(cause));
@@ -153,9 +177,15 @@ export function ImgBedAssetModal({
     setBusy('move');
     setError('');
     try {
-      const res = await moveAssetInImgBed(asset.id, { sub_folder: moveSubFolder.trim() });
-      onAssetUpdated(res.asset);
-      onToast(res.moved ? '图床目录已修改，分享外链已更新' : '目录未变化', res.moved ? 'success' : 'info');
+      if (props.kind === 'native') {
+        const res = await moveNativeOutputInImgBed(props.asset.id, { sub_folder: moveSubFolder.trim() });
+        props.onAssetUpdated(res.asset);
+        onToast(res.moved ? '图床目录已修改，分享外链已更新' : '目录未变化', res.moved ? 'success' : 'info');
+      } else {
+        const res = await moveAssetInImgBed(props.asset.id, { sub_folder: moveSubFolder.trim() });
+        props.onAssetUpdated(res.asset);
+        onToast(res.moved ? '图床目录已修改，分享外链已更新' : '目录未变化', res.moved ? 'success' : 'info');
+      }
     } catch (cause) {
       setError(apiMessage(cause));
     } finally {
@@ -165,26 +195,36 @@ export function ImgBedAssetModal({
 
   async function handleDelete() {
     if (busy) return;
-    if (asset.local_offloaded && !confirmDataLoss) {
+    if (localOffloaded && !confirmDataLoss) {
       setError('请先勾选确认框，知晓本地原图已清理的风险后再删除。');
       return;
     }
     setBusy('delete');
     setError('');
     try {
-      const res = await deleteAssetFromImgBed(asset.id, {
-        confirm_data_loss: Boolean(asset.local_offloaded && confirmDataLoss),
-        force_unlink: forceUnlink,
-      });
-      onAssetUpdated(res.asset);
+      let existed = true;
+      if (props.kind === 'native') {
+        const res = await deleteNativeOutputFromImgBed(props.asset.id, {
+          force_unlink: forceUnlink,
+        });
+        existed = res.existed;
+        props.onAssetUpdated(res.asset);
+      } else {
+        const res = await deleteAssetFromImgBed(props.asset.id, {
+          confirm_data_loss: Boolean(localOffloaded && confirmDataLoss),
+          force_unlink: forceUnlink,
+        });
+        existed = res.existed;
+        props.onAssetUpdated(res.asset);
+      }
       setConfirmDeleteOpen(false);
       setConfirmDataLoss(false);
       setForceUnlink(false);
-      setSubFolder(sanitizeProjectFolderSegment(projectName));
+      setSubFolder(isNative ? 'native' : sanitizeProjectFolderSegment(projectName));
       onToast(
         forceUnlink
           ? '已解除本地图床关联'
-          : res.existed
+          : existed
             ? '已从 CloudFlare-ImgBed 图床删除该图片'
             : '远端文件已不存在，已清理本地图床关联',
         'success',
@@ -230,13 +270,13 @@ export function ImgBedAssetModal({
         </div>
 
         <p className="muted small" style={{ marginTop: -4 }}>
-          作品：<strong>{asset.filename || asset.id}</strong>
+          {isNative ? '原生作品：' : '作品：'}<strong>{asset.filename || asset.id}</strong>
           {imgbed ? (
             <span className="pill solid" style={{ marginLeft: 8 }}>已上云</span>
           ) : (
             <span className="pill" style={{ marginLeft: 8 }}>未上传</span>
           )}
-          {asset.local_offloaded && (
+          {localOffloaded && (
             <span className="pill" style={{ marginLeft: 6 }}>本地原图已清理</span>
           )}
         </p>
@@ -250,7 +290,7 @@ export function ImgBedAssetModal({
               <p className="status error" role="alert">
                 尚未配置 CloudFlare-ImgBed 图床，请先前往「设置 → CloudFlare-ImgBed 图床」填写站点地址与 API Token。
               </p>
-            ) : asset.local_offloaded ? (
+            ) : localOffloaded ? (
               <p className="status error" role="alert">
                 该图片本地原图已清理且无图床记录，无法上传。
               </p>
@@ -310,7 +350,11 @@ export function ImgBedAssetModal({
                     <input
                       type="text"
                       aria-label="图床上传子目录"
-                      placeholder="留空则直接传到根目录，如：项目名 或 项目名/精选"
+                      placeholder={
+                        isNative
+                          ? '留空则直接传到根目录，默认：native，如 native/精选'
+                          : '留空则直接传到根目录，如：项目名 或 项目名/精选'
+                      }
                       value={subFolder}
                       disabled={Boolean(busy)}
                       onChange={(e) => setSubFolder(e.target.value)}
@@ -438,11 +482,13 @@ export function ImgBedAssetModal({
               </div>
               {!confirmDeleteOpen ? (
                 <p className="muted small">
-                  仅删除 CloudFlare-ImgBed 中的远端文件并清除本作品外链记录，不影响本地作品库文件。
+                  {isNative
+                    ? '仅删除 CloudFlare-ImgBed 中的远端文件并清除外链记录，不影响 Google Drive 中的原图。'
+                    : '仅删除 CloudFlare-ImgBed 中的远端文件并清除本作品外链记录，不影响本地作品库文件。'}
                 </p>
               ) : (
                 <div className={styles.stack}>
-                  {asset.local_offloaded ? (
+                  {localOffloaded ? (
                     <p className="status error" role="alert" style={{ display: 'flex', gap: 8, alignItems: 'flex-start' }}>
                       <AlertTriangle size={16} style={{ flexShrink: 0, marginTop: 2 }} aria-hidden />
                       <span>
@@ -451,11 +497,13 @@ export function ImgBedAssetModal({
                     </p>
                   ) : (
                     <p className="muted small">
-                      确认从 CloudFlare-ImgBed 删除该文件吗？旧分享链接会立即失效，本地原图不受影响。
+                      {isNative
+                        ? '确认从 CloudFlare-ImgBed 删除该文件吗？旧分享链接会立即失效，Google Drive 中的原图不受影响。'
+                        : '确认从 CloudFlare-ImgBed 删除该文件吗？旧分享链接会立即失效，本地原图不受影响。'}
                     </p>
                   )}
 
-                  {asset.local_offloaded && (
+                  {localOffloaded && (
                     <label className={styles.checkboxRow}>
                       <input
                         type="checkbox"
@@ -489,7 +537,7 @@ export function ImgBedAssetModal({
                     <button
                       type="button"
                       className="button danger small"
-                      disabled={Boolean(busy) || (Boolean(asset.local_offloaded) && !confirmDataLoss) || (!forceUnlink && !config?.configured)}
+                      disabled={Boolean(busy) || (localOffloaded && !confirmDataLoss) || (!forceUnlink && !config?.configured)}
                       onClick={() => void handleDelete()}
                     >
                       <Trash2 size={13} aria-hidden />

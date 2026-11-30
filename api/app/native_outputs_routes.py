@@ -6,13 +6,16 @@ import asyncio
 import hashlib
 import re
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
+from typing import Any
 from urllib.parse import quote
 
 import httpx
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import Response, StreamingResponse
 from starlette.background import BackgroundTask
 
+from . import imgbed_routes
 from .batch_zip import (
     NATIVE_BATCH_ZIP_MAX_BYTES,
     NATIVE_BATCH_ZIP_MAX_ITEMS,
@@ -27,6 +30,7 @@ from .batch_zip import (
 )
 from .common import APIError, current_user, get_store, ok
 from .config import settings
+from .db import utc_isoformat, utcnow
 from .gpu import native_outputs
 from .image_metadata import (
     ImageMetadataStripError,
@@ -35,6 +39,13 @@ from .image_metadata import (
     is_strippable_image_mime,
     strip_image_metadata,
 )
+from .integrations.imgbed import (
+    ImgBedError,
+    build_remote_url,
+    compose_upload_folder,
+    sanitize_project_segment,
+)
+from .storage import asset_mutation_lock
 
 router = APIRouter(prefix="/api/gpu/native/outputs")
 _ORIGINAL_ASYNC_CLIENT = httpx.AsyncClient
@@ -77,6 +88,7 @@ async def list_outputs(
     offset: int = 0,
     media_type: str = "all",
     favorite: str = "all",
+    imgbed: str = "all",
     q: str = "",
     subfolder: str = "",
     user=Depends(current_user),
@@ -85,6 +97,8 @@ async def list_outputs(
         raise APIError("VALIDATION_ERROR", "无效的媒体类型筛选", 422)
     if favorite not in {"all", "only", "unfavorited"}:
         raise APIError("VALIDATION_ERROR", "无效的收藏筛选", 422)
+    if imgbed not in {"all", "only", "not_uploaded"}:
+        raise APIError("VALIDATION_ERROR", "无效的图床筛选", 422)
     result = await asyncio.to_thread(
         native_outputs.list_native_outputs,
         request.app.state.repo,
@@ -94,6 +108,7 @@ async def list_outputs(
         offset=offset,
         media_type=media_type,
         favorite=favorite,
+        imgbed=imgbed,
         query=q,
         subfolder=subfolder,
     )
@@ -282,6 +297,363 @@ async def download_native_batch_zip(
             await client.aclose()
 
     return spooled_file_streaming_response(spool, filename=filename, media_type="application/zip")
+
+
+# ---------------------------------------------------------------------------
+# Native output CloudFlare-ImgBed helpers & routes
+# ---------------------------------------------------------------------------
+
+
+def _sanitize_drive_subfolder_segments(subfolder: str) -> str:
+    parts = [seg for seg in str(subfolder or "").replace("\\", "/").split("/") if seg.strip()]
+    cleaned = [sanitize_project_segment(seg) for seg in parts]
+    return "/".join(seg for seg in cleaned if seg)
+
+
+def _compose_native_by_subfolder(drive_subfolder: str, base_sub_folder: str = "native") -> str:
+    base = str(base_sub_folder or "").strip().strip("/")
+    clean_sub = _sanitize_drive_subfolder_segments(drive_subfolder)
+    if base and clean_sub:
+        return f"{base}/{clean_sub}"
+    return base or clean_sub
+
+
+def _upload_single_native_output_sync(
+    st,
+    owner_id: str,
+    item: dict[str, Any],
+    storage,
+    cfg: dict[str, Any],
+    client,
+    *,
+    mode: str,
+    sub_folder: str,
+    drive_token: str | None = None,
+) -> dict[str, Any]:
+    file_id = str(item["id"])
+    with asset_mutation_lock(owner_id, f"native:{file_id}"):
+        if native_outputs.get_native_output_imgbed(st, owner_id, file_id):
+            raise APIError("IMGBED_ALREADY_UPLOADED", "该图片已上传到图床", 409)
+        mime = str(item.get("mime") or "")
+        if not mime.startswith("image/"):
+            raise APIError("IMGBED_IMAGE_ONLY", "仅支持上传图片作品到图床", 422)
+        try:
+            full_folder, root_folder, norm_sub = compose_upload_folder(cfg.get("default_root_folder"), sub_folder)
+        except ValueError as exc:
+            raise APIError("VALIDATION_ERROR", str(exc), 422) from exc
+
+        if mode == "stripped" and not is_strippable_image_mime(mime):
+            raise APIError(
+                "STRIP_METADATA_UNSUPPORTED",
+                f"当前图片格式（{mime}）不支持去除元数据上传，请改用原图上传",
+                422,
+            )
+
+        raw_bytes = native_outputs.download_native_output_item_bytes(
+            item,
+            storage,
+            max_bytes=settings.max_upload_bytes,
+            token=drive_token,
+        )
+        filename = str(item.get("filename") or f"{file_id}.png")
+        if mode == "stripped":
+            try:
+                content = strip_image_metadata(raw_bytes, mime)
+            except ImageMetadataStripError as exc:
+                raise APIError("IMAGE_METADATA_STRIP_FAILED", f"去除图片元数据失败：{exc}", 422) from exc
+            upload_name = clean_download_filename(filename)
+        else:
+            content = raw_bytes
+            upload_name = filename
+
+        try:
+            uploaded = client.upload_file(
+                content,
+                upload_name,
+                mime,
+                upload_folder=full_folder,
+                upload_channel=str(cfg.get("upload_channel") or ""),
+                channel_name=str(cfg.get("channel_name") or ""),
+                server_compress=bool(cfg.get("server_compress", False)),
+            )
+        except ImgBedError as exc:
+            imgbed_routes._raise_imgbed_error(exc)
+
+        imgbed_record = {
+            "remote_id": uploaded["remote_id"],
+            "url": uploaded["url"],
+            "url_prefix": uploaded["url_prefix"],
+            "folder": uploaded["folder"] or full_folder,
+            "root_folder": root_folder,
+            "sub_folder": norm_sub,
+            "upload_mode": mode,
+            "uploaded_at": utc_isoformat(utcnow()),
+            "base_url": str(cfg.get("base_url") or ""),
+        }
+        native_outputs.set_native_output_imgbed(st, owner_id, file_id, imgbed_record)
+        return native_outputs.format_native_output_item(st, owner_id, item)
+
+
+def _validate_native_batch_imgbed_ids(raw_ids: Any) -> list[str]:
+    max_items = imgbed_routes._MAX_BATCH_IMGBED_ITEMS
+    if (
+        not isinstance(raw_ids, list)
+        or not raw_ids
+        or len(raw_ids) > max_items
+        or any(not isinstance(item, str) or not item.strip() for item in raw_ids)
+    ):
+        raise APIError("VALIDATION_ERROR", f"请提供 1~{max_items} 个原生作品编号", 422)
+    return list(dict.fromkeys(item.strip() for item in raw_ids))
+
+
+@router.post("/batch-imgbed-upload")
+async def batch_upload_native_outputs_to_imgbed(
+    body: dict,
+    request: Request,
+    user=Depends(current_user),
+    st=Depends(get_store),
+):
+    if not isinstance(body, dict):
+        raise APIError("VALIDATION_ERROR", "请求体格式无效", 422)
+    mode = imgbed_routes._validate_upload_mode(body.get("mode", "original"))
+    folder_mode = str(body.get("folder_mode") or "custom").strip().lower()
+    if folder_mode not in {"custom", "by_subfolder"}:
+        raise APIError("VALIDATION_ERROR", "folder_mode 必须为 custom 或 by_subfolder", 422)
+    custom_sub = str(body.get("sub_folder") if body.get("sub_folder") is not None else "native")
+    unique_ids = _validate_native_batch_imgbed_ids(body.get("file_ids"))
+
+    def _run():
+        items, storage, owns = native_outputs.resolve_output_items(request.app.state.repo, user["id"], unique_ids)
+        try:
+            with imgbed_routes._open_client(st, user["id"]) as (client, cfg):
+                root_folder = str(cfg.get("default_root_folder") or "")
+                if folder_mode == "custom":
+                    try:
+                        compose_upload_folder(root_folder, custom_sub)
+                    except ValueError as exc:
+                        raise APIError("VALIDATION_ERROR", str(exc), 422) from exc
+
+                imgbed_map = native_outputs.load_native_output_imgbed_map(st, user["id"])
+                results: list[dict[str, Any] | None] = [None] * len(items)
+                actionable: list[tuple[int, dict[str, Any], str]] = []
+                for idx, item in enumerate(items):
+                    fname = str(item.get("filename") or item["id"])
+                    existing = imgbed_map.get(item["id"])
+                    if existing:
+                        results[idx] = {
+                            "asset_id": item["id"],
+                            "filename": fname,
+                            "status": "skipped",
+                            "reason": "已在图床",
+                            "url": existing.get("url"),
+                            "folder": existing.get("folder"),
+                        }
+                        continue
+                    mime = str(item.get("mime") or "")
+                    if not mime.startswith("image/"):
+                        results[idx] = {
+                            "asset_id": item["id"],
+                            "filename": fname,
+                            "status": "skipped",
+                            "reason": "非图片文件",
+                        }
+                        continue
+                    sub = (
+                        _compose_native_by_subfolder(str(item.get("subfolder") or ""), "native")
+                        if folder_mode == "by_subfolder"
+                        else custom_sub
+                    )
+                    actionable.append((idx, item, sub))
+
+                updated_assets: list[dict[str, Any]] = []
+                drive_token = storage.google.access_token("drive") if actionable else None
+
+                def _do_one(entry: tuple[int, dict[str, Any], str]):
+                    idx, item, sub = entry
+                    fname = str(item.get("filename") or item["id"])
+                    try:
+                        updated = _upload_single_native_output_sync(
+                            st,
+                            user["id"],
+                            item,
+                            storage,
+                            cfg,
+                            client,
+                            mode=mode,
+                            sub_folder=sub,
+                            drive_token=drive_token,
+                        )
+                        ib = updated.get("imgbed") or {}
+                        return idx, {
+                            "asset_id": item["id"],
+                            "filename": fname,
+                            "status": "uploaded",
+                            "url": ib.get("url"),
+                            "folder": ib.get("folder"),
+                        }, updated
+                    except APIError as exc:
+                        return idx, {
+                            "asset_id": item["id"],
+                            "filename": fname,
+                            "status": "failed",
+                            "reason": exc.message,
+                        }, None
+                    except Exception as exc:  # noqa: BLE001
+                        return idx, {
+                            "asset_id": item["id"],
+                            "filename": fname,
+                            "status": "failed",
+                            "reason": str(exc)[:200],
+                        }, None
+
+                if actionable:
+                    workers = min(imgbed_routes._BATCH_MAX_WORKERS, len(actionable))
+                    if workers <= 1:
+                        for entry in actionable:
+                            idx, res, pub = _do_one(entry)
+                            results[idx] = res
+                            if pub is not None:
+                                updated_assets.append(pub)
+                    else:
+                        with ThreadPoolExecutor(max_workers=workers) as pool:
+                            for idx, res, pub in pool.map(_do_one, actionable):
+                                results[idx] = res
+                                if pub is not None:
+                                    updated_assets.append(pub)
+
+                final_results = [r for r in results if r is not None]
+                return {
+                    "uploaded_count": sum(1 for r in final_results if r["status"] == "uploaded"),
+                    "skipped_count": sum(1 for r in final_results if r["status"] == "skipped"),
+                    "failed_count": sum(1 for r in final_results if r["status"] == "failed"),
+                    "results": final_results,
+                    "assets": updated_assets,
+                }
+        finally:
+            if owns and storage._owns_client:
+                storage.client.close()
+
+    payload = await asyncio.to_thread(_run)
+    return ok(payload, request)
+
+
+@router.post("/batch-imgbed-delete")
+async def batch_delete_native_outputs_from_imgbed(
+    body: dict,
+    request: Request,
+    user=Depends(current_user),
+    st=Depends(get_store),
+):
+    if not isinstance(body, dict):
+        raise APIError("VALIDATION_ERROR", "请求体格式无效", 422)
+    force_unlink = body.get("force_unlink") is True
+    unique_ids = _validate_native_batch_imgbed_ids(body.get("file_ids"))
+
+    def _run():
+        items, storage, owns = native_outputs.resolve_output_items(request.app.state.repo, user["id"], unique_ids)
+        try:
+            imgbed_map = native_outputs.load_native_output_imgbed_map(st, user["id"])
+            results: list[dict[str, Any]] = []
+            updated_assets: list[dict[str, Any]] = []
+            to_delete = [item for item in items if item["id"] in imgbed_map]
+            skipped = [item for item in items if item["id"] not in imgbed_map]
+            for item in skipped:
+                results.append({
+                    "asset_id": item["id"],
+                    "filename": str(item.get("filename") or item["id"]),
+                    "status": "skipped",
+                    "reason": "未上传图床",
+                })
+
+            if to_delete:
+                if force_unlink:
+                    for item in to_delete:
+                        fid = str(item["id"])
+                        fname = str(item.get("filename") or fid)
+                        with asset_mutation_lock(user["id"], f"native:{fid}"):
+                            fresh_imgbed = native_outputs.get_native_output_imgbed(st, user["id"], fid)
+                            if not isinstance(fresh_imgbed, dict) or not fresh_imgbed.get("remote_id"):
+                                results.append({
+                                    "asset_id": fid,
+                                    "filename": fname,
+                                    "status": "skipped",
+                                    "reason": "未上传图床",
+                                })
+                                continue
+                            native_outputs.set_native_output_imgbed(st, user["id"], fid, None)
+                            updated_assets.append(native_outputs.format_native_output_item(st, user["id"], item))
+                            results.append({
+                                "asset_id": fid,
+                                "filename": fname,
+                                "status": "deleted",
+                                "existed": False,
+                            })
+                else:
+                    with imgbed_routes._open_client(st, user["id"]) as (client, cfg):
+                        for item in to_delete:
+                            fid = str(item["id"])
+                            fname = str(item.get("filename") or fid)
+                            try:
+                                with asset_mutation_lock(user["id"], f"native:{fid}"):
+                                    fresh_imgbed = native_outputs.get_native_output_imgbed(st, user["id"], fid)
+                                    if not isinstance(fresh_imgbed, dict) or not fresh_imgbed.get("remote_id"):
+                                        results.append({
+                                            "asset_id": fid,
+                                            "filename": fname,
+                                            "status": "skipped",
+                                            "reason": "未上传图床",
+                                        })
+                                        continue
+                                    imgbed_routes._assert_matching_site(
+                                        fresh_imgbed,
+                                        cfg,
+                                        action_label="远端删除",
+                                        allow_force_unlink_hint=True,
+                                    )
+                                    res = client.delete_file(str(fresh_imgbed["remote_id"]))
+                                    native_outputs.set_native_output_imgbed(st, user["id"], fid, None)
+                                    updated_assets.append(native_outputs.format_native_output_item(st, user["id"], item))
+                                    results.append({
+                                        "asset_id": fid,
+                                        "filename": fname,
+                                        "status": "deleted",
+                                        "existed": bool(res.get("existed", True)),
+                                    })
+                            except APIError as exc:
+                                results.append({
+                                    "asset_id": fid,
+                                    "filename": fname,
+                                    "status": "failed",
+                                    "reason": exc.message,
+                                })
+                            except ImgBedError as exc:
+                                results.append({
+                                    "asset_id": fid,
+                                    "filename": fname,
+                                    "status": "failed",
+                                    "reason": exc.message,
+                                })
+                            except Exception as exc:  # noqa: BLE001
+                                results.append({
+                                    "asset_id": fid,
+                                    "filename": fname,
+                                    "status": "failed",
+                                    "reason": str(exc)[:200],
+                                })
+
+            return {
+                "deleted_count": sum(1 for r in results if r["status"] == "deleted"),
+                "skipped_count": sum(1 for r in results if r["status"] == "skipped"),
+                "failed_count": sum(1 for r in results if r["status"] == "failed"),
+                "results": results,
+                "assets": updated_assets,
+            }
+        finally:
+            if owns and storage._owns_client:
+                storage.client.close()
+
+    payload = await asyncio.to_thread(_run)
+    return ok(payload, request)
 
 
 @router.patch("/{file_id}")
@@ -489,6 +861,150 @@ async def output_content(
         headers=resp_headers,
         background=BackgroundTask(close_upstream),
     )
+
+
+@router.post("/{file_id}/imgbed/upload")
+async def upload_native_output_to_imgbed(
+    file_id: str,
+    body: dict,
+    request: Request,
+    user=Depends(current_user),
+    st=Depends(get_store),
+):
+    if not isinstance(body, dict):
+        raise APIError("VALIDATION_ERROR", "请求体格式无效", 422)
+    mode = imgbed_routes._validate_upload_mode(body.get("mode", "original"))
+    sub_folder = str(body.get("sub_folder") if body.get("sub_folder") is not None else "native")
+
+    def _run():
+        item, storage, owns = native_outputs.resolve_output_item(request.app.state.repo, user["id"], file_id)
+        try:
+            with imgbed_routes._open_client(st, user["id"]) as (client, cfg):
+                return _upload_single_native_output_sync(
+                    st,
+                    user["id"],
+                    item,
+                    storage,
+                    cfg,
+                    client,
+                    mode=mode,
+                    sub_folder=sub_folder,
+                )
+        finally:
+            if owns and storage._owns_client:
+                storage.client.close()
+
+    updated = await asyncio.to_thread(_run)
+    return ok({"asset": updated}, request)
+
+
+@router.post("/{file_id}/imgbed/move")
+async def move_native_output_in_imgbed(
+    file_id: str,
+    body: dict,
+    request: Request,
+    user=Depends(current_user),
+    st=Depends(get_store),
+):
+    if not isinstance(body, dict):
+        raise APIError("VALIDATION_ERROR", "请求体格式无效", 422)
+    sub_folder = str(body.get("sub_folder") or "")
+
+    def _run():
+        item, storage, owns = native_outputs.resolve_output_item(request.app.state.repo, user["id"], file_id)
+        try:
+            with asset_mutation_lock(user["id"], f"native:{file_id}"):
+                fresh_imgbed = native_outputs.get_native_output_imgbed(st, user["id"], file_id)
+                if not isinstance(fresh_imgbed, dict) or not fresh_imgbed.get("remote_id"):
+                    raise APIError("IMGBED_NOT_UPLOADED", "该图片尚未上传到图床", 409)
+                with imgbed_routes._open_client(st, user["id"]) as (client, cfg):
+                    imgbed_routes._assert_matching_site(fresh_imgbed, cfg, action_label="移动目录")
+                    locked_root = str(cfg.get("default_root_folder") or "")
+                    try:
+                        target_folder, root_folder, norm_sub = compose_upload_folder(locked_root, sub_folder)
+                    except ValueError as exc:
+                        raise APIError("VALIDATION_ERROR", str(exc), 422) from exc
+
+                    current_remote_id = str(fresh_imgbed["remote_id"]).strip("/")
+                    current_folder = current_remote_id.rsplit("/", 1)[0] if "/" in current_remote_id else ""
+                    old_url = str(fresh_imgbed.get("url") or "")
+                    if target_folder == current_folder:
+                        return native_outputs.format_native_output_item(st, user["id"], item), False, old_url, old_url
+
+                    try:
+                        moved = client.move_file(current_remote_id, target_folder)
+                    except ImgBedError as exc:
+                        imgbed_routes._raise_imgbed_error(exc)
+
+                    new_remote_id = moved["new_remote_id"]
+                    url_prefix = str(
+                        fresh_imgbed.get("url_prefix") or f"{str(cfg.get('base_url') or '').rstrip('/')}/file"
+                    )
+                    new_url = build_remote_url(url_prefix, new_remote_id)
+                    next_imgbed = {
+                        **fresh_imgbed,
+                        "remote_id": new_remote_id,
+                        "url": new_url,
+                        "url_prefix": url_prefix,
+                        "folder": moved["folder"],
+                        "root_folder": root_folder,
+                        "sub_folder": norm_sub,
+                    }
+                    native_outputs.set_native_output_imgbed(st, user["id"], file_id, next_imgbed)
+                    return native_outputs.format_native_output_item(st, user["id"], item), True, old_url, new_url
+        finally:
+            if owns and storage._owns_client:
+                storage.client.close()
+
+    updated, did_move, old_url, new_url = await asyncio.to_thread(_run)
+    return ok(
+        {
+            "asset": updated,
+            "moved": did_move,
+            "old_url": old_url,
+            "new_url": new_url,
+        },
+        request,
+    )
+
+
+@router.delete("/{file_id}/imgbed")
+async def delete_native_output_from_imgbed(
+    file_id: str,
+    request: Request,
+    force_unlink: bool = Query(default=False),
+    user=Depends(current_user),
+    st=Depends(get_store),
+):
+    def _run():
+        item, storage, owns = native_outputs.resolve_output_item(request.app.state.repo, user["id"], file_id)
+        try:
+            with asset_mutation_lock(user["id"], f"native:{file_id}"):
+                fresh_imgbed = native_outputs.get_native_output_imgbed(st, user["id"], file_id)
+                if not isinstance(fresh_imgbed, dict) or not fresh_imgbed.get("remote_id"):
+                    raise APIError("IMGBED_NOT_UPLOADED", "该图片尚未上传到图床", 409)
+                existed = True
+                if not force_unlink:
+                    with imgbed_routes._open_client(st, user["id"]) as (client, cfg):
+                        imgbed_routes._assert_matching_site(
+                            fresh_imgbed,
+                            cfg,
+                            action_label="远端删除",
+                            allow_force_unlink_hint=True,
+                        )
+                        try:
+                            res = client.delete_file(str(fresh_imgbed["remote_id"]))
+                            existed = bool(res.get("existed", True))
+                        except ImgBedError as exc:
+                            imgbed_routes._raise_imgbed_error(exc)
+                native_outputs.set_native_output_imgbed(st, user["id"], file_id, None)
+                return native_outputs.format_native_output_item(st, user["id"], item), existed
+        finally:
+            if owns and storage._owns_client:
+                storage.client.close()
+
+    updated, existed = await asyncio.to_thread(_run)
+    return ok({"asset": updated, "deleted": True, "existed": existed}, request)
 
 
 @router.post("/{file_id}/import-reference", status_code=201)

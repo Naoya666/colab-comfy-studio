@@ -869,6 +869,7 @@ export interface NativeOutputAsset {
   modified_at?: string | null;
   created_at?: string | null;
   favorite: boolean;
+  imgbed?: ImgBedAssetInfo | null;
   thumbnail_url: string;
   content_url: string;
   account_id?: string | null;
@@ -894,6 +895,7 @@ export function getNativeOutputs({
   offset = 0,
   mediaType = 'all',
   favorite = 'all',
+  imgbed = 'all',
   q = '',
   subfolder = '',
 }: {
@@ -902,6 +904,7 @@ export function getNativeOutputs({
   offset?: number;
   mediaType?: 'all' | 'image' | 'video';
   favorite?: 'all' | 'only' | 'unfavorited';
+  imgbed?: 'all' | 'only' | 'not_uploaded';
   q?: string;
   subfolder?: string;
 } = {}, signal?: AbortSignal) {
@@ -911,6 +914,7 @@ export function getNativeOutputs({
     media_type: mediaType,
     favorite,
   });
+  if (imgbed !== 'all') query.set('imgbed', imgbed);
   if (refresh) query.set('refresh', 'true');
   if (q.trim()) query.set('q', q.trim());
   if (subfolder) query.set('subfolder', subfolder);
@@ -1429,20 +1433,20 @@ export interface ImgBedBatchItemResult {
   reason?: string | null;
 }
 
-export interface ImgBedBatchUploadResponse {
+export interface ImgBedBatchUploadResponse<T = GalleryAsset> {
   uploaded_count: number;
   skipped_count: number;
   failed_count: number;
   results: ImgBedBatchItemResult[];
-  assets: GalleryAsset[];
+  assets: T[];
 }
 
-export interface ImgBedBatchDeleteResponse {
+export interface ImgBedBatchDeleteResponse<T = GalleryAsset> {
   deleted_count: number;
   skipped_count: number;
   failed_count: number;
   results: ImgBedBatchItemResult[];
-  assets: GalleryAsset[];
+  assets: T[];
 }
 
 export const getImgBedSettings = () =>
@@ -1513,3 +1517,59 @@ export const batchDeleteAssetsFromImgBed = (body: {
   force_unlink?: boolean;
 }) =>
   apiFetch<ImgBedBatchDeleteResponse>('/api/assets/batch-imgbed-delete', post(body), 180000);
+
+export const uploadNativeOutputToImgBed = (
+  fileId: string,
+  body: { mode: ImgBedUploadMode; sub_folder: string },
+) =>
+  apiFetch<{ asset: NativeOutputAsset }>(
+    `/api/gpu/native/outputs/${encodeURIComponent(fileId)}/imgbed/upload`,
+    post(body),
+    90000,
+  );
+
+export const moveNativeOutputInImgBed = (
+  fileId: string,
+  body: { sub_folder: string },
+) =>
+  apiFetch<{ asset: NativeOutputAsset; moved: boolean; old_url: string; new_url: string }>(
+    `/api/gpu/native/outputs/${encodeURIComponent(fileId)}/imgbed/move`,
+    post(body),
+    45000,
+  );
+
+export const deleteNativeOutputFromImgBed = (
+  fileId: string,
+  opts?: { force_unlink?: boolean },
+) => {
+  const qs = new URLSearchParams();
+  if (opts?.force_unlink) qs.set('force_unlink', 'true');
+  const suffix = qs.toString() ? `?${qs.toString()}` : '';
+  return apiFetch<{ asset: NativeOutputAsset; deleted: boolean; existed: boolean }>(
+    `/api/gpu/native/outputs/${encodeURIComponent(fileId)}/imgbed${suffix}`,
+    { method: 'DELETE' },
+    45000,
+  );
+};
+
+export const batchUploadNativeOutputsToImgBed = (body: {
+  file_ids: string[];
+  mode: ImgBedUploadMode;
+  folder_mode: 'custom' | 'by_subfolder';
+  sub_folder?: string;
+}) =>
+  apiFetch<ImgBedBatchUploadResponse<NativeOutputAsset>>(
+    '/api/gpu/native/outputs/batch-imgbed-upload',
+    post(body),
+    300000,
+  );
+
+export const batchDeleteNativeOutputsFromImgBed = (body: {
+  file_ids: string[];
+  force_unlink?: boolean;
+}) =>
+  apiFetch<ImgBedBatchDeleteResponse<NativeOutputAsset>>(
+    '/api/gpu/native/outputs/batch-imgbed-delete',
+    post(body),
+    180000,
+  );
