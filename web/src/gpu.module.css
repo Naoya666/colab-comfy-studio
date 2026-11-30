@@ -5236,3 +5236,334 @@
   gap: 8px;
   color: var(--text);
 }
+
+/* ───── Structured JSON Prompt Editor & Code Block ───── */
+.jsonEditor {
+  display: grid;
+  gap: 10px;
+}
+.jsonToolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.jsonModeSwitch {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-sm);
+  background: var(--bg);
+}
+.jsonModeBtn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 10px;
+  border: 0;
+  border-radius: calc(var(--r-sm) - 2px);
+  background: transparent;
+  color: var(--text-2);
+  font-size: 0.78rem;
+  font-weight: 500;
+  cursor: pointer;
+}
+.jsonModeBtn[data-active="true"] {
+  background: var(--card);
+  color: var(--text);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+}
+.jsonModeBtn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+.jsonToolActions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.jsonMiniBtn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 8px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-sm);
+  background: var(--bg);
+  color: var(--text-2);
+  font-size: 0.75rem;
+  cursor: pointer;
+}
+.jsonMiniBtn:hover:not(:disabled) {
+  background: var(--card-2);
+  color: var(--text);
+}
+.jsonMiniBtn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+.jsonIconBtn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--text-2);
+  cursor: pointer;
+}
+.jsonIconBtn:hover:not(:disabled) {
+  border-color: var(--line);
+  background: var(--card-2);
+  color: var(--text);
+}
+.jsonIconBtn:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
+}
+.jsonFormBody {
+  display: grid;
+  gap: 8px;
+}
+.jsonGroup {
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  background: var(--bg);
+  overflow: hidden;
+}
+.jsonGroupSummary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  background: var(--card-2);
+  cursor: pointer;
+  user-select: none;
+}
+.jsonGroupTitle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 0.84rem;
+}
+.jsonKeyBadge {
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--card);
+  border: 1px solid var(--line);
+  color: var(--text-2);
+  font-size: 0.72rem;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+.jsonGroupBody {
+  display: grid;
+  gap: 8px;
+  padding: 10px;
+}
+.jsonField {
+  display: grid;
+  gap: 4px;
+}
+.jsonFieldHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.jsonFieldHead label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.8rem;
+  font-weight: 550;
+  color: var(--text-2);
+}
+.jsonTagsWrap {
+  display: grid;
+  gap: 6px;
+}
+.jsonTagList {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.jsonTagChip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-full);
+  background: var(--card);
+  color: var(--text);
+  font-size: 0.78rem;
+}
+.jsonTagRemove {
+  display: inline-flex;
+  align-items: center;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--text-2);
+  cursor: pointer;
+}
+.jsonTagRemove:hover {
+  color: var(--danger);
+}
+.jsonTagInputRow {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.jsonTagInputRow input {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.jsonItemCard {
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  background: var(--card);
+  overflow: hidden;
+}
+.jsonItemCardHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--line);
+  background: var(--card-2);
+}
+.jsonItemCardTitle {
+  font-size: 0.8rem;
+  color: var(--text);
+}
+.jsonItemCardActions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+.jsonItemCardBody {
+  display: grid;
+  gap: 8px;
+  padding: 8px 10px;
+}
+.jsonArrayFooter {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.jsonAddFieldBtn {
+  justify-self: start;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 8px;
+  border: 1px dashed var(--line-strong);
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--text-2);
+  font-size: 0.76rem;
+  cursor: pointer;
+}
+.jsonAddFieldBtn:hover:not(:disabled) {
+  border-color: var(--primary);
+  color: var(--text);
+}
+.jsonAddFieldForm {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  padding: 8px;
+  border: 1px dashed var(--line-strong);
+  border-radius: var(--r-sm);
+  background: var(--card);
+}
+.jsonAddFieldForm input {
+  flex: 1 1 150px;
+  min-width: 120px;
+}
+.jsonSourceWrap {
+  display: grid;
+  gap: 6px;
+}
+.jsonSourceInput {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.8rem;
+  line-height: 1.48;
+  tab-size: 2;
+}
+.jsonStatusRow {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.76rem;
+}
+.jsonValidBadge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--ok, #16a34a);
+}
+.jsonErrorBadge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--danger);
+}
+.jsonFullscreenDialog {
+  width: min(860px, calc(100vw - 24px));
+  max-height: calc(100dvh - 32px);
+}
+.jsonCodeFold {
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  background: var(--bg);
+  overflow: hidden;
+  width: 100%;
+}
+.jsonCodeSummary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 6px 8px;
+  background: var(--card-2);
+  font-size: 0.78rem;
+  cursor: pointer;
+}
+.jsonCodeActions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.jsonCodePre {
+  margin: 0;
+  padding: 8px 10px;
+  max-height: 320px;
+  overflow: auto;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.75rem;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.jsonTriggerTargetRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 4px;
+}

@@ -39,6 +39,7 @@ export interface GpuJobRequestV020 {
       enabled: boolean;
       position: 'prefix' | 'suffix';
       separator: 'comma' | 'space' | 'newline';
+      mode?: 'text' | 'json';
     } | null;
     negative?: {
       param_key: string;
@@ -47,6 +48,7 @@ export interface GpuJobRequestV020 {
       enabled: boolean;
       position: 'prefix' | 'suffix';
       separator: 'comma' | 'space' | 'newline';
+      mode?: 'text' | 'json';
     } | null;
   } | null;
   execution_policy: GpuExecutionPolicyV020;

@@ -11,6 +11,8 @@ import secrets
 from collections.abc import Mapping
 from typing import Any
 
+from .json_prompt import is_json_param, parse_json_prompt, serialize_json_prompt
+
 _DANGEROUS = {
     "python",
     "exec",
@@ -246,6 +248,15 @@ def _compatible(source: str, target: str) -> bool:
 def _check(name: str, spec: Mapping, value: Any) -> Any:
     _finite(value)
     kind = _type(spec.get("type"))
+    if is_json_param(spec):
+        allow_empty = spec.get("required") is False
+        if allow_empty and value in (None, ""):
+            return value
+        try:
+            parse_json_prompt(value, allow_empty=allow_empty)
+        except ValueError as exc:
+            _fail(f"参数 {name} {exc}")
+        return value
     if kind == "string" and not isinstance(value, str):
         _fail(f"参数 {name} 类型错误")
     if kind == "integer" and (isinstance(value, bool) or not isinstance(value, int)):
@@ -344,7 +355,7 @@ def validate_manifest(manifest: dict, api_graph: dict, object_info: dict) -> dic
         "asset": {"IMAGE", "VIDEO", "STRING"},
         "enum": {"STRING", "ENUM", "COMBO"},
         "array": {"LIST", "ARRAY"},
-        "object": {"DICT", "OBJECT", "JSON"},
+        "object": {"DICT", "OBJECT", "JSON", "STRING"},
         "json": {"JSON", "STRING", "DICT", "OBJECT"},
         "any": set(),
     }
@@ -390,6 +401,10 @@ def validate_manifest(manifest: dict, api_graph: dict, object_info: dict) -> dic
                 spec["max"] = object_max
             elif spec["max"] > object_max:
                 _fail(f"参数 {name} 大于节点允许范围")
+        if "json_serialize" in spec and str(spec["json_serialize"]).lower() not in {"compact", "pretty"}:
+            _fail(f"参数 {name} json_serialize 仅支持 compact 或 pretty")
+        if "json_prune_empty" in spec and not isinstance(spec["json_prune_empty"], bool):
+            _fail(f"参数 {name} json_prune_empty 必须是布尔值")
         if "default" in spec:
             _check(name, spec, spec["default"])
         if spec.get("min") is not None and spec.get("max") is not None and spec["min"] > spec["max"]:
@@ -487,6 +502,13 @@ def resolve_parameters(manifest: dict, params: dict, preset: dict | None = None)
             _fail(f"缺少参数: {name}")
         value = resolved[name]
         _check(name, spec, value)
+        if is_json_param(spec):
+            if not (spec.get("required") is False and value in (None, "")):
+                parsed = parse_json_prompt(value, allow_empty=(spec.get("required") is False))
+                if not spec.get("json_keep_object"):
+                    resolved[name] = serialize_json_prompt(parsed, spec)
+                else:
+                    resolved[name] = parsed
         if name.lower() == "seed" and value == -1:
             low = spec.get("min", 0)
             high = spec.get("max")
@@ -537,6 +559,11 @@ def bind_parameters(manifest: dict, api_graph: dict, resolved: dict) -> dict:
             if not isinstance(low, int) or not isinstance(high, int) or high < low:
                 _fail("seed随机范围无效")
             value = secrets.randbelow(high - low + 1) + low
+        if isinstance(graph[key]["inputs"].get(inp), str) and isinstance(value, (dict, list)):
+            value = serialize_json_prompt(value, spec)
+        elif is_json_param(spec) and isinstance(graph[key]["inputs"].get(inp), str) and isinstance(value, str):
+            if not (spec.get("required") is False and value == ""):
+                value = serialize_json_prompt(value, spec)
         graph[key]["inputs"][inp] = copy.deepcopy(value)
     for name, spec in definitions.items():
         if _optional_image(spec) and name not in resolved:

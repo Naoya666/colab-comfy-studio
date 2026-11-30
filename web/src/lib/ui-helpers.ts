@@ -1,4 +1,5 @@
 import type { GpuManifest, GpuParameter } from './gpu-api';
+import { defaultValueFromSchema, isJsonParameter, isStructuredParam, type JsonSchemaNode } from './json-prompt';
 
 export const terminalStates = new Set(['completed', 'succeeded', 'failed', 'failed_final', 'cancelled', 'cancelled_local', 'blocked']);
 
@@ -21,16 +22,25 @@ export function parameterKey(item: GpuParameter, index: number) {
 
 export function defaultParams(manifest: GpuManifest | null) {
   return Object.fromEntries(
-    parameterList(manifest).map((item, index) => [
-      parameterKey(item, index),
-      item.default !== undefined
-        ? item.default
-        : item.type === 'boolean'
-        ? false
-        : item.type === 'integer' || item.type === 'number'
-        ? item.min ?? 0
-        : '',
-    ])
+    parameterList(manifest).map((item, index) => {
+      let value: unknown;
+      if (item.default !== undefined) {
+        value = typeof item.default === 'object' && item.default !== null
+          ? JSON.stringify(item.default, null, 2)
+          : item.default;
+      } else if (isJsonParameter(item) || isStructuredParam(item)) {
+        const schema = item.json_schema as JsonSchemaNode | undefined;
+        const base = schema ? defaultValueFromSchema(schema) : (item.type === 'array' ? [] : {});
+        value = JSON.stringify(base, null, 2);
+      } else if (item.type === 'boolean') {
+        value = false;
+      } else if (item.type === 'integer' || item.type === 'number') {
+        value = item.min ?? 0;
+      } else {
+        value = '';
+      }
+      return [parameterKey(item, index), value];
+    })
   );
 }
 

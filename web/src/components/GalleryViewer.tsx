@@ -19,6 +19,7 @@ import { useBodyScrollLock } from '../lib/modal-scroll-lock';
 import { bytesLabel } from '../lib/model-library';
 import { extractPng, MAX_IMAGE, type ExtractedWorkflow } from '../lib/png-workflow';
 import { GalleryDownloadButton } from './GalleryDownloadButton';
+import { JsonCodeBlock } from './JsonCodeBlock';
 import { ImgBedAssetModal } from './ImgBedAssetModal';
 import {
   computeNativeScale,
@@ -845,10 +846,24 @@ export function GalleryViewer({
               )}
               <dl className={styles.kv}>
                 {promptCompositionRows(matchedViewerJob.prompt_composition).map((row) => (
-                  <Fragment key={row.key}><dt>{row.label}</dt><dd>{row.value}</dd></Fragment>
+                  <Fragment key={row.key}>
+                    <dt>{row.label}</dt>
+                    <dd>
+                      {row.isJson && row.prettyJson
+                        ? <JsonCodeBlock pretty={row.prettyJson} compact={row.compactJson} summary="展开 JSON" onCopied={(msg) => onToast(msg, 'success')} />
+                        : row.value}
+                    </dd>
+                  </Fragment>
                 ))}
                 {paramRows(matchedViewerJob.resolved_params || matchedViewerJob.params || {}).map((row) => (
-                  <Fragment key={row.key}><dt>{row.label}</dt><dd>{row.value}</dd></Fragment>
+                  <Fragment key={row.key}>
+                    <dt>{row.label}</dt>
+                    <dd>
+                      {row.isJson && row.prettyJson
+                        ? <JsonCodeBlock pretty={row.prettyJson} compact={row.compactJson} summary="展开 JSON" onCopied={(msg) => onToast(msg, 'success')} />
+                        : row.value}
+                    </dd>
+                  </Fragment>
                 ))}
               </dl>
             </div>

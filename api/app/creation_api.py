@@ -32,7 +32,15 @@ from .api_access import (
 from .common import APIError, admin, current_user, get_store, ok
 from .config import settings
 from .db import utc_isoformat, utcnow
+from .gpu.fixed_prompts import get_fixed_prompts
 from .gpu.instances import POOL_CREATION, AllocationError, InstanceService, instance_pool_of
+from .gpu.json_prompt import (
+    apply_fixed_prompts_server,
+    is_json_param,
+    parse_json_prompt,
+    prompt_keys_of,
+    serialize_json_prompt,
+)
 from .gpu.manifest import (
     _binding,
     _canonical_parameters,
@@ -100,6 +108,7 @@ class Config(BaseModel):
     workflow_scope: Literal["active", "selected"] = "active"
     workflow_ids: list[str] = Field(default_factory=list)
     allowed_origins: list[str] = Field(default_factory=list)
+    apply_fixed_prompts: bool = False
 
 
 def config(store, owner):
@@ -126,10 +135,23 @@ def eligible(repo, owner):
             and item.get("smoke_test_kind") == "real" and item["model_id"] in models]
 
 
+def _workflow_json_param_keys(workflow: dict) -> list[str]:
+    manifest = workflow.get("manifest")
+    if not isinstance(manifest, dict):
+        return []
+    try:
+        definitions, _ = _canonical_parameters(manifest)
+    except ValueError:
+        return []
+    return [name for name, spec in definitions.items() if is_json_param(spec)]
+
+
 def public_workflow(row):
+    json_keys = _workflow_json_param_keys(row)
     return {
         **{field: row[field] for field in ("id", "workflow_key", "workflow_version", "model_id")},
         "active": bool(row.get("active")),
+        "has_json_prompt": bool(json_keys),
     }
 
 
@@ -291,10 +313,16 @@ def match_version(graph, workflow):
                     value = str(uuid.UUID(value.removeprefix("studio-asset:")))
                 elif kind in {"image", "video", "asset"} and not (_optional_image(spec) and value in (None, "")):
                     return None, f"{where}.inputs.{field}（{name}）需要 Studio 项目素材，酒馆文件名暂无法转译"
-                if not (_optional_image(spec) and value in (None, "")):
+                if is_json_param(spec):
+                    allow_empty = spec.get("required") is False
+                    if not (allow_empty and value in (None, "")):
+                        parsed = parse_json_prompt(value, allow_empty=allow_empty)
+                        value = parsed if spec.get("json_keep_object") else serialize_json_prompt(parsed, spec)
+                elif not (_optional_image(spec) and value in (None, "")):
                     _check(name, spec, value)
             except ValueError as exc:
-                return None, f"{where}.inputs.{field}：{exc}"
+                prefix = "[JSON_INVALID] " if is_json_param(spec) else ""
+                return None, f"{prefix}{where}.inputs.{field}（{name}）：{exc}"
             params[name] = value
     try:
         resolve_parameters(workflow["manifest"], params)
@@ -308,9 +336,18 @@ def check(graph, workflows):
     for row in workflows:
         params, reason = match_version(graph, row)
         if reason:
-            differences.append({"workflow": public_workflow(row), "reason": reason})
+            is_json_err = reason.startswith("[JSON_INVALID] ")
+            clean_reason = reason.removeprefix("[JSON_INVALID] ") if is_json_err else reason
+            diff_entry = {"workflow": public_workflow(row), "reason": clean_reason}
+            if is_json_err:
+                diff_entry["error_code"] = "INVALID_JSON_PROMPT"
+            differences.append(diff_entry)
         else:
-            matches.append({"workflow": public_workflow(row), "params": params})
+            matches.append({
+                "workflow": public_workflow(row),
+                "params": params,
+                "json_params": _workflow_json_param_keys(row),
+            })
     return {"status": "matched" if len(matches) == 1 else "ambiguous" if matches else "unmatched",
             "matches": matches, "differences": differences}
 
@@ -383,9 +420,28 @@ def submit(store, owner, workflow, params, *, key=None, idem=None, graph_hash=No
         else "creation:" + uuid.uuid4().hex
     )
 
-    raw = JobInput(project_id=get_project(store, owner), model_id=workflow["model_id"],
-                   workflow_key=workflow["workflow_key"], workflow_version=workflow["workflow_version"],
-                   params=params, execution_policy=Policy.model_validate(execution_policy(cfg))).model_dump()
+    project_id = get_project(store, owner)
+    effective_params = copy.deepcopy(dict(params))
+    prompt_composition = None
+    if not warmup and cfg.get("apply_fixed_prompts"):
+        try:
+            definitions, _ = _canonical_parameters(workflow["manifest"])
+            fixed = get_fixed_prompts(store, owner, project_id, workflow["id"])
+            effective_params, prompt_composition = apply_fixed_prompts_server(definitions, effective_params, fixed)
+        except ValueError as exc:
+            raise APIError("INVALID_WORKFLOW_PARAMETERS", f"固定提示词合并失败：{exc}", 422) from exc
+
+    job_payload: dict = {
+        "project_id": project_id,
+        "model_id": workflow["model_id"],
+        "workflow_key": workflow["workflow_key"],
+        "workflow_version": workflow["workflow_version"],
+        "params": effective_params,
+        "execution_policy": Policy.model_validate(execution_policy(cfg)),
+    }
+    if prompt_composition is not None:
+        job_payload["prompt_composition"] = prompt_composition
+    raw = JobInput(**job_payload).model_dump()
 
     def _check_boot_spec():
         order_table = gpu_spec_order_settings(store, owner)["ordered_specs"]
@@ -741,7 +797,70 @@ def inspect_workflow(request: Request, user=Depends(current_user), store=Depends
         rows = [row for row in rows if row["id"] in key["workflow_ids"]]
     if not isinstance(body.get("workflow"), dict):
         raise APIError("INVALID_GRAPH", "请提供完整 ComfyUI API JSON")
-    return ok(check(body["workflow"], rows), request)
+    result = check(body["workflow"], rows)
+    cfg = config(store, owner)
+    if cfg.get("apply_fixed_prompts") and result.get("matches"):
+        project_id = get_project(store, owner)
+        rows_by_id = {row["id"]: row for row in rows}
+        for item in result["matches"]:
+            wf_row = rows_by_id.get(item["workflow"]["id"])
+            if not wf_row:
+                continue
+            try:
+                definitions, _ = _canonical_parameters(wf_row["manifest"])
+                fixed = get_fixed_prompts(store, owner, project_id, wf_row["id"])
+                merged_params, prompt_comp = apply_fixed_prompts_server(definitions, item["params"], fixed)
+                if prompt_comp is not None:
+                    item["merged_params"] = merged_params
+                    item["prompt_composition"] = prompt_comp
+            except ValueError as exc:
+                item["fixed_prompt_error"] = str(exc)
+    return ok(result, request)
+
+
+@admin_router.get("/workflows/{workflow_id}/template")
+def workflow_api_template(workflow_id: str, request: Request, user=Depends(current_user), store=Depends(get_store)):
+    admin(user)
+    owner = user["id"]
+    repo = Repository(store)
+    row = next((item for item in eligible(repo, owner) if item["id"] == workflow_id), None)
+    if not row:
+        raise APIError("WORKFLOW_UNPUBLISHED", "请选择仍可执行且通过真实冒烟的发布版本", 404)
+    definitions, _ = _canonical_parameters(row["manifest"])
+    prompt_key, negative_key = prompt_keys_of(definitions)
+    template_graph = copy.deepcopy(row["api_graph"])
+    for key, placeholder in ((prompt_key, "%prompt%"), (negative_key, "%negative_prompt%")):
+        if not key or key not in definitions:
+            continue
+        spec = definitions[key]
+        if "binding" not in spec:
+            continue
+        node, field = _binding(key, spec["binding"])
+        if node in template_graph and isinstance(template_graph[node].get("inputs"), dict):
+            template_graph[node]["inputs"][field] = placeholder
+    json_params = []
+    for name, spec in definitions.items():
+        if not is_json_param(spec):
+            continue
+        default_val = spec.get("default")
+        parsed_example = None
+        if default_val not in (None, ""):
+            try:
+                parsed_example = parse_json_prompt(default_val, allow_empty=True)
+            except ValueError:
+                parsed_example = None
+        json_params.append({
+            "key": name,
+            "label": spec.get("label") or name,
+            "default_example": parsed_example,
+            "json_schema": spec.get("json_schema"),
+            "json_serialize": spec.get("json_serialize", "compact"),
+        })
+    return ok({
+        "workflow": public_workflow(row),
+        "api_template": template_graph,
+        "json_params": json_params,
+    }, request)
 
 
 @admin_router.post("/warmups")
@@ -891,6 +1010,9 @@ def prompt(request: Request, store=Depends(get_store), key=Depends(authorize), b
     except (ValueError, RecursionError) as exc:
         raise APIError("INVALID_GRAPH", "工作流包含无效的 JSON 值") from exc
     if result["status"] != "matched":
+        json_errors = [d for d in result.get("differences", []) if d.get("error_code") == "INVALID_JSON_PROMPT"]
+        if not result["matches"] and json_errors:
+            raise APIError("INVALID_JSON_PROMPT", json_errors[0]["reason"], 422)
         raise APIError("WORKFLOW_MATCH_" + result["status"].upper(),
                        "工作流匹配存在歧义，请检查授权版本范围" if result["matches"]
                        else "工作流与已开放的发布版本不匹配", 422)

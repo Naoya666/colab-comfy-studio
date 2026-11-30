@@ -1,7 +1,33 @@
 import type { GpuJob } from './gpu-api';
 import type { PromptComposition } from './fixed-prompts';
+import { tryParseJsonContainer } from './json-prompt';
 import { friendlyLabel } from './labels';
 import { formatDuration } from './job-history';
+
+export interface DisplayParamRow {
+  key: string;
+  label: string;
+  value: string;
+  isJson?: boolean;
+  prettyJson?: string;
+  compactJson?: string;
+}
+
+function buildDisplayRow(key: string, label: string, rawValue: unknown): DisplayParamRow {
+  const text = typeof rawValue === 'object' && rawValue !== null ? JSON.stringify(rawValue) : String(rawValue);
+  const parsed = tryParseJsonContainer(rawValue);
+  if (parsed) {
+    return {
+      key,
+      label,
+      value: text,
+      isJson: true,
+      prettyJson: JSON.stringify(parsed, null, 2),
+      compactJson: JSON.stringify(parsed),
+    };
+  }
+  return { key, label, value: text };
+}
 
 export function taskStatusNote(job: { state?: string; workflow_smoke?: boolean }): string {
   const done = ['completed', 'succeeded', 'success'].includes(String(job.state || '').toLowerCase());
@@ -15,48 +41,45 @@ export function taskStatusNote(job: { state?: string; workflow_smoke?: boolean }
     : '这是一次生成任务的进度。它不表示工作流是否已经发布。';
 }
 
-export function paramRows(params: Record<string, unknown> | null | undefined): Array<{ key: string; label: string; value: string }> {
+export function paramRows(params: Record<string, unknown> | null | undefined): DisplayParamRow[] {
   if (!params) return [];
   return Object.entries(params).flatMap(([key, value]) => {
     if (value === null || value === undefined || value === '') return [];
-    const text = typeof value === 'object' ? JSON.stringify(value) : String(value);
-    return [{ key, label: friendlyLabel(key, key), value: text }];
+    return [buildDisplayRow(key, friendlyLabel(key, key), value)];
   });
 }
 
 export function promptCompositionRows(
   composition: PromptComposition | null | undefined,
-): Array<{ key: string; label: string; value: string }> {
+): DisplayParamRow[] {
   if (!composition) return [];
-  const rows: Array<{ key: string; label: string; value: string }> = [];
+  const rows: DisplayParamRow[] = [];
   const pos = composition.positive;
   if (pos && pos.enabled && pos.fixed.trim()) {
-    rows.push({
-      key: 'composition_fixed_positive',
-      label: `固定正面提示词（${pos.position === 'suffix' ? '后置' : '前置'}）`,
-      value: pos.fixed.trim(),
-    });
+    const posLabel = pos.mode === 'json'
+      ? '固定正面 JSON 片段（主输入优先追加）'
+      : `固定正面提示词（${pos.position === 'suffix' ? '后置' : '前置'}）`;
+    rows.push(buildDisplayRow('composition_fixed_positive', posLabel, pos.fixed.trim()));
     if (pos.main.trim()) {
-      rows.push({
-        key: 'composition_main_positive',
-        label: '本次正面提示词',
-        value: pos.main.trim(),
-      });
+      rows.push(buildDisplayRow(
+        'composition_main_positive',
+        pos.mode === 'json' ? '本次正面 JSON' : '本次正面提示词',
+        pos.main.trim(),
+      ));
     }
   }
   const neg = composition.negative;
   if (neg && neg.enabled && neg.fixed.trim()) {
-    rows.push({
-      key: 'composition_fixed_negative',
-      label: `固定负面提示词（${neg.position === 'suffix' ? '后置' : '前置'}）`,
-      value: neg.fixed.trim(),
-    });
+    const negLabel = neg.mode === 'json'
+      ? '固定负面 JSON 片段（主输入优先追加）'
+      : `固定负面提示词（${neg.position === 'suffix' ? '后置' : '前置'}）`;
+    rows.push(buildDisplayRow('composition_fixed_negative', negLabel, neg.fixed.trim()));
     if (neg.main.trim()) {
-      rows.push({
-        key: 'composition_main_negative',
-        label: '本次负面提示词',
-        value: neg.main.trim(),
-      });
+      rows.push(buildDisplayRow(
+        'composition_main_negative',
+        neg.mode === 'json' ? '本次负面 JSON' : '本次负面提示词',
+        neg.main.trim(),
+      ));
     }
   }
   return rows;

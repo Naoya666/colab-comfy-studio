@@ -8,8 +8,9 @@ from typing import Any
 
 POSITIONS = frozenset({"prefix", "suffix"})
 SEPARATORS = frozenset({"comma", "space", "newline"})
+MODES = frozenset({"text", "json"})
 MAX_FIXED_PROMPT_LENGTH = 20_000
-_SLOT_KEYS = frozenset({"enabled", "text", "position", "separator"})
+_SLOT_KEYS = frozenset({"enabled", "text", "position", "separator", "mode"})
 _CONFIG_KEYS = frozenset({"positive", "negative"})
 
 
@@ -56,12 +57,26 @@ def normalize_slot(raw: Any, *, field_name: str = "slot") -> dict[str, Any]:
     if not isinstance(separator, str) or separator not in SEPARATORS:
         raise ValueError(f"{field_name}.separator 仅支持 comma、space 或 newline")
 
-    return {
+    result: dict[str, Any] = {
         "enabled": enabled,
         "text": text,
         "position": position,
         "separator": separator,
     }
+    if "mode" in raw and raw["mode"] is not None:
+        mode = raw["mode"]
+        if not isinstance(mode, str) or mode not in MODES:
+            raise ValueError(f"{field_name}.mode 仅支持 text 或 json")
+        if mode == "json" and text.strip():
+            from .json_prompt import parse_json_prompt
+
+            try:
+                parse_json_prompt(text)
+            except ValueError as exc:
+                raise ValueError(f"{field_name}.text {exc}") from exc
+        result["mode"] = mode
+
+    return result
 
 
 def normalize_fixed_prompts(raw: Any) -> dict[str, dict[str, Any]]:

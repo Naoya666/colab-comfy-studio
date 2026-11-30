@@ -1,4 +1,5 @@
 import type { GalleryAsset } from './gpu-api';
+import { extractJsonSummary, tryParseJsonContainer } from './json-prompt';
 
 export function tokenizeGalleryQuery(query: string): string[] {
   const tokens = String(query || '')
@@ -75,6 +76,17 @@ export function galleryPromptPreview(
   }
 
   if (!source) return '';
+  const parsedJson = tryParseJsonContainer(source);
+  if (parsedJson) {
+    const summary = collapseWhitespace(extractJsonSummary(parsedJson));
+    if (summary) {
+      const summaryLower = summary.toLowerCase();
+      const queryMatchesSummary = !tokens.length || tokens.some((t) => summaryLower.includes(t));
+      if (queryMatchesSummary) {
+        source = summary;
+      }
+    }
+  }
   const limit = Math.max(20, maxLen - prefix.length);
   if (source.length <= limit) return `${prefix}${source}`;
 

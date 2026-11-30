@@ -44,12 +44,20 @@ assets_router = APIRouter()
 _SAFE_TOKEN_RE = re.compile(r"[^A-Za-z0-9_-]+")
 _PROMPT_KEY_RE = re.compile(r"prompt|caption", re.IGNORECASE)
 _NEGATIVE_KEY_RE = re.compile(r"(?:^|_)negative(?:_prompt)?$", re.IGNORECASE)
-_MAX_GALLERY_PROMPT_LEN = 2000
-_MAX_GALLERY_MAIN_PROMPT_LEN = 1000
-_MAX_GALLERY_NEGATIVE_LEN = 1000
+_MAX_GALLERY_PROMPT_LEN = 8000
+_MAX_GALLERY_MAIN_PROMPT_LEN = 6000
+_MAX_GALLERY_NEGATIVE_LEN = 2000
 
 
 def _clean_prompt_str(value, max_len: int) -> str:
+    if isinstance(value, (dict, list)):
+        import json as _json
+
+        try:
+            text = _json.dumps(value, ensure_ascii=False, separators=(",", ":")).strip()
+        except (TypeError, ValueError):
+            return ""
+        return text[:max_len] if text else ""
     if not isinstance(value, str):
         return ""
     text = value.strip()
@@ -63,18 +71,21 @@ def _pick_prompt_from_params(params: dict) -> tuple[str, str]:
     negative = ""
     if not isinstance(params, dict):
         return positive, negative
-    if isinstance(params.get("prompt"), str) and params["prompt"].strip():
-        positive = params["prompt"].strip()
-    if isinstance(params.get("negative_prompt"), str) and params["negative_prompt"].strip():
-        negative = params["negative_prompt"].strip()
+    if params.get("prompt") not in (None, ""):
+        positive = _clean_prompt_str(params["prompt"], _MAX_GALLERY_PROMPT_LEN)
+    if params.get("negative_prompt") not in (None, ""):
+        negative = _clean_prompt_str(params["negative_prompt"], _MAX_GALLERY_NEGATIVE_LEN)
     for key, val in params.items():
-        if not isinstance(val, str) or not val.strip():
+        if val in (None, ""):
+            continue
+        cleaned = _clean_prompt_str(val, _MAX_GALLERY_PROMPT_LEN)
+        if not cleaned:
             continue
         k = str(key)
         if not negative and _NEGATIVE_KEY_RE.search(k):
-            negative = val.strip()
+            negative = cleaned[:_MAX_GALLERY_NEGATIVE_LEN]
         elif not positive and _PROMPT_KEY_RE.search(k) and "negative" not in k.lower():
-            positive = val.strip()
+            positive = cleaned
     return positive, negative
 
 

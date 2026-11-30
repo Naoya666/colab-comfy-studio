@@ -1,11 +1,22 @@
+import type { GpuParameter } from './gpu-api';
+import {
+  isJsonParameter,
+  mergeJsonPrompt,
+  parseJsonPrompt,
+  serializeJsonPrompt,
+  type JsonSchemaNode,
+} from './json-prompt';
+
 export type PromptPosition = 'prefix' | 'suffix';
 export type PromptSeparator = 'comma' | 'space' | 'newline';
+export type PromptSlotMode = 'text' | 'json';
 
 export interface FixedPromptSlot {
   enabled: boolean;
   text: string;
   position: PromptPosition;
   separator: PromptSeparator;
+  mode?: PromptSlotMode;
 }
 
 export interface FixedPromptConfig {
@@ -20,6 +31,7 @@ export interface PromptCompositionSlot {
   enabled: boolean;
   position: PromptPosition;
   separator: PromptSeparator;
+  mode?: PromptSlotMode;
 }
 
 export interface PromptComposition {
@@ -57,12 +69,16 @@ export function defaultFixedPromptConfig(): FixedPromptConfig {
 export function normalizeFixedPromptSlot(raw?: Partial<FixedPromptSlot> | null): FixedPromptSlot {
   const base = defaultFixedPromptSlot();
   if (!raw || typeof raw !== 'object') return base;
-  return {
+  const result: FixedPromptSlot = {
     enabled: typeof raw.enabled === 'boolean' ? raw.enabled : base.enabled,
     text: typeof raw.text === 'string' ? raw.text : base.text,
     position: raw.position === 'suffix' ? 'suffix' : 'prefix',
     separator: raw.separator === 'space' || raw.separator === 'newline' ? raw.separator : 'comma',
   };
+  if (raw.mode === 'json' || raw.mode === 'text') {
+    result.mode = raw.mode;
+  }
+  return result;
 }
 
 export function normalizeFixedPromptConfig(raw?: Partial<FixedPromptConfig> | null): FixedPromptConfig {
@@ -119,26 +135,77 @@ export function composePrompt(main: string, slot?: FixedPromptSlot | null): stri
     : joinPromptParts(fixed, main, slot!.separator);
 }
 
+export function composeJsonSlot(
+  main: unknown,
+  slot?: FixedPromptSlot | null,
+  spec?: GpuParameter | null,
+  opts: { pretty?: boolean } = {},
+): { ok: true; text: string } | { ok: false; error: string } {
+  const mainParsed = main === '' || main === null || main === undefined
+    ? { ok: true as const, value: {} }
+    : parseJsonPrompt(main, { allowEmpty: true });
+  if (!mainParsed.ok) return mainParsed;
+  if (!isFixedPromptActive(slot)) {
+    return { ok: true, text: serializeJsonPrompt(mainParsed.value, spec, { pretty: opts.pretty }) };
+  }
+  const fixedParsed = parseJsonPrompt(slot!.text, { allowEmpty: true });
+  if (!fixedParsed.ok) return { ok: false, error: `固定 JSON 片段无效：${fixedParsed.error}` };
+  const merged = mergeJsonPrompt(mainParsed.value, fixedParsed.value, {
+    separator: slot!.separator,
+    schema: (spec?.json_schema as JsonSchemaNode | undefined) || null,
+  });
+  return { ok: true, text: serializeJsonPrompt(merged, spec, { pretty: opts.pretty }) };
+}
+
 export function applyFixedPromptsToParams(
   params: Record<string, unknown>,
   fixedPrompts: FixedPromptConfig,
   promptKey: string | null,
   negativePromptKey: string | null,
+  options: { positiveSpec?: GpuParameter | null; negativeSpec?: GpuParameter | null } = {},
 ): {
   params: Record<string, unknown>;
   promptComposition?: PromptComposition;
 } {
   const nextParams: Record<string, unknown> = { ...params };
+  const positiveSpec = options.positiveSpec || null;
+  const negativeSpec = options.negativeSpec || null;
+  const positiveIsJson = Boolean(promptKey && (isJsonParameter(positiveSpec) || fixedPrompts.positive.mode === 'json'));
+  const negativeIsJson = Boolean(negativePromptKey && (isJsonParameter(negativeSpec) || fixedPrompts.negative.mode === 'json'));
   const positiveActive = Boolean(promptKey && isFixedPromptActive(fixedPrompts.positive));
   const negativeActive = Boolean(negativePromptKey && isFixedPromptActive(fixedPrompts.negative));
 
   if (promptKey && positiveActive) {
-    const main = String(params[promptKey] ?? '');
-    nextParams[promptKey] = composePrompt(main, fixedPrompts.positive);
+    if (positiveIsJson) {
+      const composed = composeJsonSlot(params[promptKey], fixedPrompts.positive, positiveSpec);
+      if (composed.ok) {
+        nextParams[promptKey] = composed.text;
+      } else {
+        throw new Error(composed.error);
+      }
+    } else {
+      const main = String(params[promptKey] ?? '');
+      nextParams[promptKey] = composePrompt(main, fixedPrompts.positive);
+    }
+  } else if (promptKey && positiveIsJson && params[promptKey] !== undefined && params[promptKey] !== '') {
+    const parsed = parseJsonPrompt(params[promptKey], { allowEmpty: positiveSpec?.required === false });
+    if (parsed.ok) {
+      nextParams[promptKey] = serializeJsonPrompt(parsed.value, positiveSpec);
+    }
   }
+
   if (negativePromptKey && negativeActive) {
-    const negMain = String(params[negativePromptKey] ?? '');
-    nextParams[negativePromptKey] = composePrompt(negMain, fixedPrompts.negative);
+    if (negativeIsJson) {
+      const composed = composeJsonSlot(params[negativePromptKey], fixedPrompts.negative, negativeSpec);
+      if (composed.ok) {
+        nextParams[negativePromptKey] = composed.text;
+      } else {
+        throw new Error(composed.error);
+      }
+    } else {
+      const negMain = String(params[negativePromptKey] ?? '');
+      nextParams[negativePromptKey] = composePrompt(negMain, fixedPrompts.negative);
+    }
   }
 
   if (!positiveActive && !negativeActive) {
@@ -147,23 +214,31 @@ export function applyFixedPromptsToParams(
 
   const promptComposition: PromptComposition = {};
   if (promptKey) {
+    const mainStr = typeof params[promptKey] === 'object' && params[promptKey] !== null
+      ? JSON.stringify(params[promptKey])
+      : String(params[promptKey] ?? '');
     promptComposition.positive = {
       param_key: promptKey,
-      main: String(params[promptKey] ?? ''),
+      main: mainStr,
       fixed: fixedPrompts.positive.text,
       enabled: fixedPrompts.positive.enabled,
       position: fixedPrompts.positive.position,
       separator: fixedPrompts.positive.separator,
+      ...(positiveIsJson ? { mode: 'json' as const } : {}),
     };
   }
   if (negativePromptKey) {
+    const negStr = typeof params[negativePromptKey] === 'object' && params[negativePromptKey] !== null
+      ? JSON.stringify(params[negativePromptKey])
+      : String(params[negativePromptKey] ?? '');
     promptComposition.negative = {
       param_key: negativePromptKey,
-      main: String(params[negativePromptKey] ?? ''),
+      main: negStr,
       fixed: fixedPrompts.negative.text,
       enabled: fixedPrompts.negative.enabled,
       position: fixedPrompts.negative.position,
       separator: fixedPrompts.negative.separator,
+      ...(negativeIsJson ? { mode: 'json' as const } : {}),
     };
   }
   return { params: nextParams, promptComposition };
@@ -228,6 +303,7 @@ export function restoreFromHistoricalJob(
         text: slot.fixed,
         position: slot.position,
         separator: slot.separator,
+        ...(slot.mode ? { mode: slot.mode } : {}),
       });
     } else {
       nextFixed.positive = { ...nextFixed.positive, enabled: false };
@@ -242,6 +318,7 @@ export function restoreFromHistoricalJob(
         text: slot.fixed,
         position: slot.position,
         separator: slot.separator,
+        ...(slot.mode ? { mode: slot.mode } : {}),
       });
     } else if (negativePromptKey) {
       nextFixed.negative = { ...nextFixed.negative, enabled: false };
@@ -250,22 +327,32 @@ export function restoreFromHistoricalJob(
   }
 
   let pausedLegacy = false;
-  if (promptKey && isFixedPromptActive(nextFixed.positive) && typeof nextParams[promptKey] === 'string') {
-    const stripped = stripFixedPromptFromFull(nextParams[promptKey] as string, nextFixed.positive);
-    if (stripped.matched) {
-      nextParams[promptKey] = stripped.main;
-    } else {
+  if (promptKey && isFixedPromptActive(nextFixed.positive)) {
+    if (nextFixed.positive.mode === 'json') {
       nextFixed.positive = { ...nextFixed.positive, enabled: false };
       pausedLegacy = true;
+    } else if (typeof nextParams[promptKey] === 'string') {
+      const stripped = stripFixedPromptFromFull(nextParams[promptKey] as string, nextFixed.positive);
+      if (stripped.matched) {
+        nextParams[promptKey] = stripped.main;
+      } else {
+        nextFixed.positive = { ...nextFixed.positive, enabled: false };
+        pausedLegacy = true;
+      }
     }
   }
-  if (negativePromptKey && isFixedPromptActive(nextFixed.negative) && typeof nextParams[negativePromptKey] === 'string') {
-    const stripped = stripFixedPromptFromFull(nextParams[negativePromptKey] as string, nextFixed.negative);
-    if (stripped.matched) {
-      nextParams[negativePromptKey] = stripped.main;
-    } else {
+  if (negativePromptKey && isFixedPromptActive(nextFixed.negative)) {
+    if (nextFixed.negative.mode === 'json') {
       nextFixed.negative = { ...nextFixed.negative, enabled: false };
       pausedLegacy = true;
+    } else if (typeof nextParams[negativePromptKey] === 'string') {
+      const stripped = stripFixedPromptFromFull(nextParams[negativePromptKey] as string, nextFixed.negative);
+      if (stripped.matched) {
+        nextParams[negativePromptKey] = stripped.main;
+      } else {
+        nextFixed.negative = { ...nextFixed.negative, enabled: false };
+        pausedLegacy = true;
+      }
     }
   }
   return { params: nextParams, fixedPrompts: nextFixed, pausedLegacy };
@@ -387,8 +474,12 @@ export function summarizeFixedPrompts(
     return { activeCount: 0, hasAnyText: true, summaryText: '已暂停' };
   }
   const parts: string[] = [];
-  if (posActive) parts.push(`正:${config.positive.position === 'suffix' ? '后置' : '前置'}`);
-  if (negActive) parts.push(`负:${config.negative.position === 'suffix' ? '后置' : '前置'}`);
+  if (posActive) {
+    parts.push(config.positive.mode === 'json' ? '正:JSON合并' : `正:${config.positive.position === 'suffix' ? '后置' : '前置'}`);
+  }
+  if (negActive) {
+    parts.push(config.negative.mode === 'json' ? '负:JSON合并' : `负:${config.negative.position === 'suffix' ? '后置' : '前置'}`);
+  }
   return { activeCount, hasAnyText: true, summaryText: `已启用（${parts.join(' / ')}）` };
 }
 

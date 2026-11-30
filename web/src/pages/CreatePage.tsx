@@ -15,6 +15,7 @@ import {
 } from '../lib/domain-transfer';
 import { GpuParamForm, splitParams } from '../components/GpuParamForm';
 import { FixedPromptPanel } from '../components/FixedPromptPanel';
+import { JsonPromptEditor } from '../components/JsonPromptEditor';
 import { ReferencePicker, supportsReferences } from '../components/ReferencePicker';
 import { RuntimeSelection } from '../components/RuntimeSelection';
 import type { RuntimeSelectionValue } from '../components/RuntimeSelection';
@@ -23,6 +24,8 @@ import type { GpuAccount, GpuInstance } from '../components/AccountDirectory';
 import { Card, InfoTip, Segmented } from '../components/ui';
 import { ConfirmDialog } from '../components/Feedback';
 import type { FixedPromptConfig, TriggerWordChip } from '../lib/fixed-prompts';
+import { isFixedPromptActive } from '../lib/fixed-prompts';
+import { isJsonParameter, parseJsonPrompt, type JsonSchemaNode } from '../lib/json-prompt';
 import { RUNTIME_HELP } from '../lib/labels';
 import { useBodyScrollLock } from '../lib/modal-scroll-lock';
 import { workflowTitle, workflowUsage } from '../lib/workflow-copy';
@@ -197,6 +200,15 @@ export function CreatePanel({
   const keys = useMemo(() => plist.map((p, i) => parameterKey(p, i)), [plist]);
   const promptKey = keys.find((k) => k === 'prompt') || keys.find((k) => /prompt|caption/i.test(k) && !/negative/i.test(k)) || 'prompt';
   const negativePromptKey = keys.find((k) => /(^|_)negative(_prompt)?$/i.test(k)) || '';
+  const promptParam = useMemo(
+    () => plist.find((p, i) => parameterKey(p, i) === promptKey) || null,
+    [plist, promptKey],
+  );
+  const negativePromptParam = useMemo(
+    () => (negativePromptKey ? plist.find((p, i) => parameterKey(p, i) === negativePromptKey) || null : null),
+    [plist, negativePromptKey],
+  );
+  const promptIsJson = isJsonParameter(promptParam);
   const hasSize = keys.includes('width') && keys.includes('height');
   const wParam = plist.find((p, i) => parameterKey(p, i) === 'width');
   const hParam = plist.find((p, i) => parameterKey(p, i) === 'height');
@@ -219,8 +231,33 @@ export function CreatePanel({
     [promptKey, negativePromptKey, hasSize],
   );
   const split = useMemo(() => splitParams(manifest, excluded), [manifest, excluded]);
-  const promptValue = String(params[promptKey] ?? '');
+  const promptValue = typeof params[promptKey] === 'object' && params[promptKey] !== null
+    ? JSON.stringify(params[promptKey], null, 2)
+    : String(params[promptKey] ?? '');
   const negativePromptValue = negativePromptKey ? String(params[negativePromptKey] ?? '') : '';
+
+  const jsonValidationError = useMemo(() => {
+    if (!draftReady) return '';
+    if (promptIsJson) {
+      const hasActiveFixed = isFixedPromptActive(fixedPrompts.positive);
+      const parsed = parseJsonPrompt(promptValue, { allowEmpty: promptParam?.required === false || hasActiveFixed });
+      if (!parsed.ok) return `提示词 JSON 无效：${parsed.error}`;
+      if (hasActiveFixed) {
+        const fixedParsed = parseJsonPrompt(fixedPrompts.positive.text, { allowEmpty: true });
+        if (!fixedParsed.ok) return `固定正面 JSON 片段无效：${fixedParsed.error}`;
+      }
+    }
+    for (let i = 0; i < plist.length; i += 1) {
+      const p = plist[i];
+      const k = parameterKey(p, i);
+      if (k === promptKey || !isJsonParameter(p)) continue;
+      const val = params[k];
+      if (p.required === false && (val === '' || val === null || val === undefined)) continue;
+      const parsed = parseJsonPrompt(val, { allowEmpty: p.required === false });
+      if (!parsed.ok) return `参数「${p.label || k}」JSON 无效：${parsed.error}`;
+    }
+    return '';
+  }, [draftReady, promptIsJson, promptValue, promptParam, fixedPrompts.positive, plist, promptKey, params]);
   const patch = (next: Record<string, unknown>) => setParams((current) => ({ ...current, ...next }));
 
   const hasDeclaredAssets = Boolean(
@@ -290,11 +327,12 @@ export function CreatePanel({
   const specBlocked = runtime === 'colab' && Boolean(specBelowDefaultError);
   const submitBusy = loading === 'submit' || loading === 'preview';
   const submitButton = (
-    <button className={desktop ? 'button' : 'button big'} disabled={!draftReady || submitBusy || !!cuBlocked || specBlocked} type="button" onClick={onSubmit}>
+    <button className={desktop ? 'button' : 'button big'} disabled={!draftReady || submitBusy || !!cuBlocked || specBlocked || Boolean(jsonValidationError)} type="button" onClick={onSubmit}>
       <Sparkles size={18} strokeWidth={1.8} aria-hidden />{loading === 'submit' ? '提交中…' : loading === 'preview' ? '检查复用中…' : '立即生成'}
     </button>
   );
-  const submitError = (specBlocked ? specBelowDefaultError : error) && <p className="status error" role="alert">{specBlocked ? specBelowDefaultError : error}</p>;
+  const effectiveError = specBlocked ? specBelowDefaultError : (jsonValidationError || error);
+  const submitError = effectiveError && <p className="status error" role="alert">{effectiveError}</p>;
 
   return (
     <div className={styles.createForm} onPaste={(e) => void handleFormPaste(e)}>
@@ -458,23 +496,39 @@ export function CreatePanel({
         {/* 3 提示词（含负面提示词与固定提示词） */}
         <Card
           icon={<Pencil size={17} strokeWidth={1.6} aria-hidden />}
-          title="提示词"
+          title={promptIsJson ? '提示词 · 结构化 JSON' : '提示词'}
           aside={desktop ? <span className="muted small">Ctrl+Enter 生成</span> : undefined}
         >
-          <textarea
-            aria-label="提示词"
-            value={promptValue}
-            disabled={!draftReady}
-            placeholder={loading === 'schema' ? '正在加载工作流参数…' : '描述想要的画面：主体、风格、光线、细节……'}
-            rows={3}
-            onChange={(e) => patch({ [promptKey]: e.target.value })}
-            onKeyDown={(e) => {
-              if ((e.ctrlKey || e.metaKey) && e.key === 'Enter' && draftReady && loading !== 'submit') {
-                e.preventDefault();
-                onSubmit();
-              }
-            }}
-          />
+          {promptIsJson ? (
+            <JsonPromptEditor
+              ariaLabel="提示词"
+              value={promptValue}
+              schema={(promptParam?.json_schema as JsonSchemaNode | undefined) || null}
+              defaultExample={promptParam?.default}
+              disabled={!draftReady}
+              allowEmpty={promptParam?.required === false || isFixedPromptActive(fixedPrompts.positive)}
+              placeholder={loading === 'schema' ? '正在加载工作流参数…' : '{"summary": {"caption": "..."}}'}
+              onChange={(next) => patch({ [promptKey]: next })}
+              onSubmitShortcut={() => {
+                if (draftReady && loading !== 'submit' && !jsonValidationError) onSubmit();
+              }}
+            />
+          ) : (
+            <textarea
+              aria-label="提示词"
+              value={promptValue}
+              disabled={!draftReady}
+              placeholder={loading === 'schema' ? '正在加载工作流参数…' : '描述想要的画面：主体、风格、光线、细节……'}
+              rows={3}
+              onChange={(e) => patch({ [promptKey]: e.target.value })}
+              onKeyDown={(e) => {
+                if ((e.ctrlKey || e.metaKey) && e.key === 'Enter' && draftReady && loading !== 'submit') {
+                  e.preventDefault();
+                  onSubmit();
+                }
+              }}
+            />
+          )}
           {negativePromptKey ? (
             <div className="field">
               <label htmlFor={`gpu-${negativePromptKey}`}>负面提示词</label>
@@ -503,9 +557,11 @@ export function CreatePanel({
             mainPrompt={promptValue}
             negativePrompt={negativePromptValue}
             hasNegative={Boolean(negativePromptKey)}
+            positiveSpec={promptParam}
+            negativeSpec={negativePromptParam}
             triggerWords={triggerWords}
             onSubmitShortcut={() => {
-              if (draftReady && loading !== 'submit') onSubmit();
+              if (draftReady && loading !== 'submit' && !jsonValidationError) onSubmit();
             }}
           />
         </Card>

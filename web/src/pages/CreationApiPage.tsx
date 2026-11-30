@@ -4,8 +4,10 @@ import type { GpuAccount } from '../components/AccountDirectory';
 import { RuntimeSelection, type RuntimeLifecycle } from '../components/RuntimeSelection';
 import { WorkflowGpuSelection } from '../components/WorkflowGpuSelection';
 import { ConfirmDialog } from '../components/Feedback';
+import { JsonCodeBlock } from '../components/JsonCodeBlock';
 import { Card } from '../components/ui';
 import { apiFetch, cancelGpuJob, clearCreationWarmups, type AllocationRetryState, type Project } from '../lib/gpu-api';
+import { tryParseJsonContainer } from '../lib/json-prompt';
 import { formatAllocationRetryHeadline } from '../lib/allocation-retry-copy';
 import { projectOptionLabel } from '../lib/project-label';
 import { useSmartPoll } from '../lib/smart-poll';
@@ -47,9 +49,10 @@ type Config = {
   workflow_scope: WorkflowScope;
   workflow_ids: string[];
   allowed_origins: string[];
+  apply_fixed_prompts?: boolean;
 };
 
-type Workflow = { id: string; workflow_key: string; workflow_version: string | number; active?: boolean };
+type Workflow = { id: string; workflow_key: string; workflow_version: string | number; active?: boolean; has_json_prompt?: boolean };
 type Key = { id: string; name: string; workflow_ids: string[]; revoked_at: string | null; token?: string };
 type Warmup = {
   id: string;
@@ -101,8 +104,25 @@ type Status = {
 };
 type Match = {
   status: 'matched' | 'unmatched' | 'ambiguous';
-  matches: { workflow: Workflow; params: Record<string, unknown> }[];
-  differences: { workflow: Workflow; reason: string }[];
+  matches: {
+    workflow: Workflow;
+    params: Record<string, unknown>;
+    json_params?: string[];
+    merged_params?: Record<string, unknown>;
+    fixed_prompt_error?: string;
+  }[];
+  differences: { workflow: Workflow; reason: string; error_code?: string }[];
+};
+type WorkflowTemplateResponse = {
+  workflow: Workflow;
+  api_template: Record<string, unknown>;
+  json_params: Array<{
+    key: string;
+    label: string;
+    default_example?: unknown;
+    json_schema?: Record<string, unknown> | null;
+    json_serialize?: string;
+  }>;
 };
 
 const prefix = '/api/gpu/creation-api';
@@ -539,6 +559,9 @@ export function CreationApiPage({ accounts, projects = [], onProjectsRefresh }: 
         <label><input type="checkbox" checked={draft.auto_start}
           onChange={e => setDraft({ ...draft, auto_start: e.target.checked })} /> 允许 API 按需自动启动</label>
         <p className="muted small">关闭时，API 需要可复用的实例。请先手动启动工作流。</p>
+        <label><input type="checkbox" checked={Boolean(draft.apply_fixed_prompts)}
+          onChange={e => setDraft({ ...draft, apply_fixed_prompts: e.target.checked })} /> 自动合并该工作流的固定提示词 / 固定 JSON 片段</label>
+        <p className="muted small">开启后，经创作 API 提交的任务会自动读取上方目标项目中该工作流的固定提示词（JSON 模式按「主输入优先，追加固定词」深度合并）。</p>
         {dirty && <p className="status" role="status">有未保存的修改。手动启动前请保存，API 当前使用上一次保存的配置。</p>}
         <button type="button" className="button" disabled={busy || !dirty} onClick={() => void run(saveAllConfig)}>
           保存运行配置
@@ -643,15 +666,50 @@ export function CreationApiPage({ accounts, projects = [], onProjectsRefresh }: 
         <button type="button" className="button" disabled={busy || !graphText.trim()} onClick={() => void run(async () => {
           setMatch(await apiFetch<Match>(`${prefix}/check`, write('POST', { workflow: JSON.parse(graphText), key_id: checkTarget || undefined })));
         })}>检查匹配</button>
-        {match && <div role="status">
+        {match && <div role="status" className={styles.stack}>
           <p>{match.status === 'matched' ? '唯一匹配' : match.status === 'ambiguous' ? '匹配到多个版本，请调整开放版本范围' : '没有匹配的版本'}</p>
-          {match.matches.map(({ workflow, params }) => <div key={workflow.id}>
-            <strong>{title(workflow)}</strong>
-            <pre className={styles.diagnostics}>{JSON.stringify(params, null, 2)}</pre>
-            {match.status === 'matched' && <button className="button ghost" disabled={busy || Boolean(dirty)}
-              onClick={() => void run(() => start(workflow.id))}>启动此工作流</button>}
-          </div>)}
-          {match.differences.map(({ workflow, reason }) => <p key={workflow.id}>{title(workflow)} · {reason}</p>)}
+          {match.matches.map(({ workflow, params, json_params, merged_params, fixed_prompt_error }) => {
+            const jsonKeys = new Set(json_params || []);
+            return <div key={workflow.id} className={styles.stack}>
+              <strong>{title(workflow)}{workflow.has_json_prompt ? ' · JSON 输入' : ''}</strong>
+              {jsonKeys.size > 0 ? (
+                <dl className={styles.kv}>
+                  {Object.entries(params).map(([k, v]) => {
+                    const parsed = jsonKeys.has(k) ? tryParseJsonContainer(v) : null;
+                    return <div key={k} style={{ display: 'contents' }}>
+                      <dt>{k}</dt>
+                      <dd>
+                        {parsed
+                          ? <JsonCodeBlock defaultOpen summary="提取的结构化 JSON" pretty={JSON.stringify(parsed, null, 2)} compact={JSON.stringify(parsed)} onCopied={msg => setNotice(msg)} />
+                          : (typeof v === 'object' && v !== null ? JSON.stringify(v) : String(v ?? ''))}
+                      </dd>
+                    </div>;
+                  })}
+                </dl>
+              ) : (
+                <pre className={styles.diagnostics}>{JSON.stringify(params, null, 2)}</pre>
+              )}
+              {merged_params && (
+                <div>
+                  <p className="muted small">已开启固定提示词合并 · 实际下发参数预览：</p>
+                  {Object.entries(merged_params).filter(([k]) => jsonKeys.has(k) || merged_params[k] !== params[k]).map(([k, v]) => {
+                    const parsed = tryParseJsonContainer(v);
+                    return parsed
+                      ? <JsonCodeBlock key={k} defaultOpen summary={`合并后 ${k}（JSON）`} pretty={JSON.stringify(parsed, null, 2)} compact={JSON.stringify(parsed)} onCopied={msg => setNotice(msg)} />
+                      : <p key={k} className="small"><strong>{k}：</strong>{String(v ?? '')}</p>;
+                  })}
+                </div>
+              )}
+              {fixed_prompt_error && <p className="status error" role="alert">固定提示词合并失败：{fixed_prompt_error}</p>}
+              {match.status === 'matched' && <button className="button ghost" disabled={busy || Boolean(dirty)}
+                onClick={() => void run(() => start(workflow.id))}>启动此工作流</button>}
+            </div>;
+          })}
+          {match.differences.map(({ workflow, reason, error_code }) => (
+            <p key={workflow.id} className={error_code === 'INVALID_JSON_PROMPT' ? 'status error' : undefined}>
+              {title(workflow)} · {error_code === 'INVALID_JSON_PROMPT' ? '[422 JSON 校验失败] ' : ''}{reason}
+            </p>
+          ))}
         </div>}
       </Card>
 
@@ -667,11 +725,45 @@ export function CreationApiPage({ accounts, projects = [], onProjectsRefresh }: 
           <label htmlFor="creation-warm-workflow">发布版本</label>
           <select id="creation-warm-workflow" value={workflowId} onChange={e => setWorkflowId(e.target.value)}>
             <option value="">选择版本</option>
-            {status.workflows.map(workflow => <option key={workflow.id} value={workflow.id}>{title(workflow)}</option>)}
+            {status.workflows.map(workflow => (
+              <option key={workflow.id} value={workflow.id}>
+                {title(workflow)}{workflow.has_json_prompt ? '（JSON 输入）' : ''}
+              </option>
+            ))}
           </select>
         </div>
-        <button type="button" className="button" disabled={busy || Boolean(dirty) || !workflowId}
-          onClick={() => void run(() => start(workflowId))}>启动工作流</button>
+        <div className="actions">
+          <button type="button" className="button" disabled={busy || Boolean(dirty) || !workflowId}
+            onClick={() => void run(() => start(workflowId))}>启动工作流</button>
+          <button
+            type="button"
+            className="button secondary small"
+            disabled={busy || !workflowId}
+            onClick={() => void run(async () => {
+              const tpl = await apiFetch<WorkflowTemplateResponse>(`${prefix}/workflows/${encodeURIComponent(workflowId)}/template`);
+              await navigator.clipboard.writeText(JSON.stringify(tpl.api_template, null, 2));
+              setNotice('已复制酒馆 ComfyUI API JSON 模板（已自动替换为 %prompt% 占位符）');
+            })}
+          >
+            复制酒馆 API 模板
+          </button>
+          {status.workflows.find(w => w.id === workflowId)?.has_json_prompt && (
+            <button
+              type="button"
+              className="button secondary small"
+              disabled={busy || !workflowId}
+              onClick={() => void run(async () => {
+                const tpl = await apiFetch<WorkflowTemplateResponse>(`${prefix}/workflows/${encodeURIComponent(workflowId)}/template`);
+                const firstJson = tpl.json_params[0];
+                const sample = firstJson?.default_example ?? firstJson?.json_schema ?? {};
+                await navigator.clipboard.writeText(JSON.stringify(sample, null, 2));
+                setNotice('已复制 LLM 结构化 JSON 示例');
+              })}
+            >
+              复制 LLM JSON 示例
+            </button>
+          )}
+        </div>
         {visibleWarmups.map(job => <div key={job.id} className="status">
           <strong>{title(job)} · {job.ready ? '就绪' : job.state === 'completed' ? '预热完成，当前未报告可用实例'
             : job.state === 'failed' ? '启动失败' : job.state === 'cancelled' ? '已取消'

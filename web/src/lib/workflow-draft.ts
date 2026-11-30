@@ -1,10 +1,12 @@
 import { defaultParams, parameterKey, parameterList } from './ui-helpers';
 import type { GpuManifest, GpuParameter } from './gpu-api';
+import { isJsonParameter, isStructuredParam, parseJsonPrompt, tryParseJsonContainer } from './json-prompt';
 
 export type DraftParams = Record<string, unknown>;
 
 export type CarriedDraft = {
   prompt?: string;
+  isJsonPrompt?: boolean;
   width?: number;
   height?: number;
 };
@@ -23,13 +25,21 @@ export function promptKeyOf(keys: string[]): string | null {
     || null;
 }
 
-export function carriedDraft(params: DraftParams | null | undefined): CarriedDraft {
+export function carriedDraft(params: DraftParams | null | undefined, sourceManifest?: GpuManifest | null): CarriedDraft {
   const source = params || {};
   const promptKey = promptKeyOf(Object.keys(source));
-  const prompt = promptKey && typeof source[promptKey] === 'string' ? source[promptKey].trim() : '';
+  const rawPrompt = promptKey ? source[promptKey] : undefined;
+  const prompt = typeof rawPrompt === 'string'
+    ? rawPrompt.trim()
+    : (rawPrompt && typeof rawPrompt === 'object' ? JSON.stringify(rawPrompt) : '');
+  const sourceSpec = promptKey && sourceManifest ? specOf(sourceManifest).get(promptKey) : null;
+  const isJsonPrompt = Boolean(
+    (sourceSpec && isJsonParameter(sourceSpec))
+    || (prompt && tryParseJsonContainer(prompt) !== null),
+  );
   const width = typeof source.width === 'number' && Number.isFinite(source.width) ? source.width : undefined;
   const height = typeof source.height === 'number' && Number.isFinite(source.height) ? source.height : undefined;
-  return { prompt: prompt || undefined, width, height };
+  return { prompt: prompt || undefined, isJsonPrompt, width, height };
 }
 
 function choicesOf(parameter: GpuParameter): string[] {
@@ -56,6 +66,11 @@ export function coerceDraftValue(parameter: GpuParameter, value: unknown): unkno
   }
   if (kind === 'boolean') return typeof value === 'boolean' ? value : undefined;
   if (kind === 'image' || kind === 'video' || kind === 'file') return typeof value === 'string' && value ? value : undefined;
+  if (isJsonParameter(parameter) || isStructuredParam(parameter)) {
+    if (typeof value === 'string') return value;
+    if (value && typeof value === 'object') return JSON.stringify(value, null, 2);
+    return undefined;
+  }
   const choices = choicesOf(parameter);
   if (choices.length && !choices.includes(String(value))) return undefined;
   if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') return value;
@@ -88,8 +103,15 @@ export function mergeWorkflowDraft(
   const next = { ...defaults };
   const promptKey = promptKeyOf([...specs.keys()]);
   if (promptKey && carried?.prompt) {
-    const coerced = coerceDraftValue(specs.get(promptKey)!, carried.prompt);
-    if (coerced !== undefined) next[promptKey] = coerced;
+    const targetSpec = specs.get(promptKey)!;
+    const targetIsJson = isJsonParameter(targetSpec);
+    const sourceIsJson = Boolean(carried.isJsonPrompt);
+    if (targetIsJson === sourceIsJson) {
+      if (!targetIsJson || parseJsonPrompt(carried.prompt).ok) {
+        const coerced = coerceDraftValue(targetSpec, carried.prompt);
+        if (coerced !== undefined) next[promptKey] = coerced;
+      }
+    }
   }
   if (specs.has('width') && specs.has('height') && carried?.width !== undefined && carried.height !== undefined) {
     const width = coerceDraftValue(specs.get('width')!, carried.width);

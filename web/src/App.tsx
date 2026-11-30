@@ -229,6 +229,8 @@ export default function App() {
   const draftReady = useRef('');
   const paramsRef = useRef(params);
   paramsRef.current = params;
+  const manifestRef = useRef(manifest);
+  manifestRef.current = manifest;
   const workflowIdRef = useRef(workflowId);
   workflowIdRef.current = workflowId;
   const incomingDraft = useRef<Record<string, unknown> | null>(null);
@@ -260,7 +262,9 @@ export default function App() {
       || keys.find((k) => /prompt|caption/i.test(k) && !/negative/i.test(k))
       || null;
     const negativePromptKey = keys.find((k) => /(^|_)negative(_prompt)?$/i.test(k)) || null;
-    return { promptKey, negativePromptKey };
+    const positiveSpec = promptKey ? plist.find((p, i) => parameterKey(p, i) === promptKey) || null : null;
+    const negativeSpec = negativePromptKey ? plist.find((p, i) => parameterKey(p, i) === negativePromptKey) || null : null;
+    return { promptKey, negativePromptKey, positiveSpec, negativeSpec };
   }, []);
 
   const flushFixedPrompts = useCallback(async (
@@ -577,7 +581,9 @@ export default function App() {
     ) {
       void flushFixedPrompts({ projectId: previous.projectId, workflowId: previous.workflowId });
     }
-    const carried = sameProject && previous.workflowId && previous.workflowId !== workflowId ? carriedDraft(paramsRef.current) : null;
+    const carried = sameProject && previous.workflowId && previous.workflowId !== workflowId
+      ? carriedDraft(paramsRef.current, manifestRef.current)
+      : null;
     draftLocation.current = { projectId, workflowId };
     let alive = true;
     const requestWorkflow = workflowId;
@@ -1010,8 +1016,11 @@ export default function App() {
       if (fixedPromptSyncRef.current?.getPending(projectId, workflowId)) {
         void flushFixedPrompts({ projectId, workflowId });
       }
-      const { promptKey, negativePromptKey } = promptKeysOf(manifest);
-      const composed = applyFixedPromptsToParams(params, fixedPromptsRef.current, promptKey, negativePromptKey);
+      const { promptKey, negativePromptKey, positiveSpec, negativeSpec } = promptKeysOf(manifest);
+      const composed = applyFixedPromptsToParams(params, fixedPromptsRef.current, promptKey, negativePromptKey, {
+        positiveSpec,
+        negativeSpec,
+      });
       const validAssetIds = new Set(referenceAssets(availableReferenceImages).map((a) => a.id));
       const body = {
         project_id: projectId,

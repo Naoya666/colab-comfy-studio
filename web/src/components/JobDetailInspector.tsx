@@ -10,6 +10,7 @@ import { gpuLabel } from '../lib/gpu-label';
 import { shown } from '../lib/create-runtime-prefs';
 import { workflowTitle } from '../lib/workflow-copy';
 import { JobHistoryDetails } from './JobHistoryDetails';
+import { JsonCodeBlock } from './JsonCodeBlock';
 import styles from '../gpu.module.css';
 
 export function JobDetailInspector({
@@ -170,10 +171,24 @@ export function JobDetailInspector({
               <div className="foldContent">
                 <dl className={styles.kv}>
                   {promptCompositionRows(inspectedJob.prompt_composition).map((row) => (
-                    <Fragment key={row.key}><dt>{row.label}</dt><dd>{row.value}</dd></Fragment>
+                    <Fragment key={row.key}>
+                      <dt>{row.label}</dt>
+                      <dd>
+                        {row.isJson && row.prettyJson
+                          ? <JsonCodeBlock pretty={row.prettyJson} compact={row.compactJson} summary="展开 JSON" />
+                          : row.value}
+                      </dd>
+                    </Fragment>
                   ))}
                   {paramRows(inspectedJob.resolved_params).map((row) => (
-                    <Fragment key={row.key}><dt>{row.label}</dt><dd>{row.value}</dd></Fragment>
+                    <Fragment key={row.key}>
+                      <dt>{row.label}</dt>
+                      <dd>
+                        {row.isJson && row.prettyJson
+                          ? <JsonCodeBlock pretty={row.prettyJson} compact={row.compactJson} summary="展开 JSON" />
+                          : row.value}
+                      </dd>
+                    </Fragment>
                   ))}
                 </dl>
               </div>

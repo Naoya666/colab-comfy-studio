@@ -143,12 +143,27 @@ class PromptCompositionSlotInput(BaseModel):
     enabled: bool = True
     position: Literal["prefix", "suffix"] = "prefix"
     separator: Literal["comma", "space", "newline"] = "comma"
+    mode: Literal["text", "json"] | None = None
+
+    def model_dump(self, *args, **kwargs):  # noqa: ANN002, ANN003
+        data = super().model_dump(*args, **kwargs)
+        if self.mode is None and "mode" not in self.model_fields_set:
+            data.pop("mode", None)
+        return data
 
 
 class PromptCompositionInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
     positive: PromptCompositionSlotInput | None = None
     negative: PromptCompositionSlotInput | None = None
+
+    def model_dump(self, *args, **kwargs):  # noqa: ANN002, ANN003
+        data = super().model_dump(*args, **kwargs)
+        if self.positive is not None:
+            data["positive"] = self.positive.model_dump(*args, **kwargs)
+        if self.negative is not None:
+            data["negative"] = self.negative.model_dump(*args, **kwargs)
+        return data
 
 
 class JobInput(BaseModel):
@@ -170,6 +185,8 @@ class JobInput(BaseModel):
         data = super().model_dump(*args, **kwargs)
         if self.prompt_composition is None and "prompt_composition" not in self.model_fields_set:
             data.pop("prompt_composition", None)
+        elif self.prompt_composition is not None and "prompt_composition" in data:
+            data["prompt_composition"] = self.prompt_composition.model_dump(*args, **kwargs)
         policy_kwargs = {
             key: value
             for key, value in kwargs.items()

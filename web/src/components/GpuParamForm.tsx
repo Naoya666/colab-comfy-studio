@@ -1,8 +1,10 @@
 import { useMemo, useRef, useState } from 'react';
 import { Dices, Shuffle, Upload, X, Check } from 'lucide-react';
 import { assetUrl, type GalleryAsset, type GpuManifest, type GpuParameter, type Project } from '../lib/gpu-api';
+import { isJsonParameter, isStructuredParam, type JsonSchemaNode } from '../lib/json-prompt';
 import { friendlyHint, friendlyLabel, MODE_HELP, modeHelp } from '../lib/labels';
 import { projectTitleById } from '../lib/project-label';
+import { JsonPromptEditor } from './JsonPromptEditor';
 import { InfoTip } from './ui';
 import styles from '../gpu.module.css';
 
@@ -50,13 +52,19 @@ function optionOf(option: unknown): { value: string; label: string } {
 }
 
 function initialValue(parameter: GpuParameter): unknown {
-  if (parameter.default !== undefined) return parameter.default;
+  if (parameter.default !== undefined) {
+    return typeof parameter.default === 'object' && parameter.default !== null
+      ? JSON.stringify(parameter.default, null, 2)
+      : parameter.default;
+  }
+  if (isJsonParameter(parameter) || isStructuredParam(parameter)) return parameter.type === 'array' ? '[]' : '{}';
   if (parameter.widget === 'checkbox' || parameter.type === 'boolean') return false;
   if (parameter.type === 'integer' || parameter.type === 'number' || parameter.widget === 'number') return parameter.min ?? 0;
   return '';
 }
 
 function widgetOf(parameter: GpuParameter): string {
+  if (isJsonParameter(parameter) || isStructuredParam(parameter)) return 'json';
   const hasOptions = Boolean(parameter.options?.length);
   return (
     parameter.widget ||
@@ -85,6 +93,7 @@ export function splitParams(manifest: GpuManifest | null | undefined, excludeKey
     const widget = widgetOf(param);
     const flaggedAdvanced = Boolean(param.advanced) || param.group === 'advanced';
     if (widget === 'file') assets.push({ param, key });
+    else if (widget === 'json' && !flaggedAdvanced) options.push({ param, key });
     else if (NEGATIVE_PROMPT_KEY.test(key)) options.push({ param, key });
     else if (!flaggedAdvanced && !TECH_KEYS.test(key) && COMMON_KEYS.test(key) && (widget === 'select' || widget === 'number')) options.push({ param, key });
     else advanced.push({ param, key });
@@ -152,7 +161,17 @@ export function GpuParamForm({ manifest, values, assets, currentProjectId, proje
           </span>
         </div>
 
-        {widget === 'textarea' || isNegative ? (
+        {widget === 'json' ? (
+          <JsonPromptEditor
+            id={`gpu-${key}`}
+            ariaLabel={label}
+            value={typeof current === 'string' ? current : JSON.stringify(current ?? {}, null, 2)}
+            schema={(parameter.json_schema as JsonSchemaNode | undefined) || null}
+            defaultExample={parameter.default}
+            allowEmpty={parameter.required === false}
+            onChange={(next) => onChange(key, next)}
+          />
+        ) : widget === 'textarea' || isNegative ? (
           <textarea
             id={`gpu-${key}`}
             value={String(current ?? '')}

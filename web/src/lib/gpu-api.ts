@@ -60,13 +60,34 @@ export type {
 } from './v020-types';
 
 export type Provider = 'mock' | 'colab';
-export type ParamType = 'string' | 'text' | 'integer' | 'number' | 'boolean' | 'image' | 'video' | 'file' | string;
+export type ParamType = 'string' | 'text' | 'integer' | 'number' | 'boolean' | 'image' | 'video' | 'file' | 'json' | 'object' | 'array' | string;
 
 export interface ApiEnvelope<T> { data?: T; error?: { code?: string; message?: string; detail?: unknown } | string | null; request_id?: string; }
 export interface Project { id: string; title: string; is_default?: boolean; system?: boolean; [key: string]: unknown; }
 export interface GpuModel { model_id: string; display_name: string; enabled: boolean; reason?: string; [key: string]: unknown; }
 export interface GpuOption { value: string | number | boolean; label?: string; }
-export interface GpuParameter { id?: string; key?: string; name?: string; label?: string; type: ParamType; widget?: string; options?: Array<GpuOption | string | number | boolean>; default?: unknown; min?: number; max?: number; step?: number; group?: string; advanced?: boolean; required?: boolean; description?: string; [key: string]: unknown; }
+export interface GpuParameter {
+  id?: string;
+  key?: string;
+  name?: string;
+  label?: string;
+  type: ParamType;
+  widget?: string;
+  format?: string;
+  json_schema?: Record<string, unknown>;
+  json_serialize?: 'compact' | 'pretty' | string;
+  json_prune_empty?: boolean;
+  options?: Array<GpuOption | string | number | boolean>;
+  default?: unknown;
+  min?: number;
+  max?: number;
+  step?: number;
+  group?: string;
+  advanced?: boolean;
+  required?: boolean;
+  description?: string;
+  [key: string]: unknown;
+}
 export interface GpuManifest { model_id?: string; title?: string; description?: string; parameters?: GpuParameter[] | Record<string, Omit<GpuParameter, 'id'>>; [key: string]: unknown; }
 export interface WorkflowImportWeightSummary {
   total: number;
