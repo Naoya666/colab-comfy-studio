@@ -81,6 +81,30 @@ def save_storage(body: dict, user=Depends(current_user), st=Depends(get_store)):
         return ok(lib.save_storage(body.get("account_id")))
 
 
+@router.get("/model-library/transfer-settings")
+def transfer_settings(user=Depends(current_user), st=Depends(get_store)):
+    with library(st, user) as lib:
+        return ok(lib.transfer_settings())
+
+
+@router.put("/model-library/transfer-settings")
+def save_transfer_settings(body: dict, user=Depends(current_user), st=Depends(get_store)):
+    with library(st, user) as lib:
+        return ok(lib.save_transfer_settings(body))
+
+
+@router.get("/model-library/transfer-instance")
+def transfer_instance(user=Depends(current_user), st=Depends(get_store)):
+    with library(st, user) as lib:
+        return ok({"instance": lib.transfer_instance()})
+
+
+@router.post("/model-library/transfer-instance/stop")
+def stop_transfer_instance(user=Depends(current_user), st=Depends(get_store)):
+    with library(st, user) as lib:
+        return ok(lib.stop_transfer_instance())
+
+
 @router.get("/model-library/source-settings")
 def source_settings(user=Depends(current_user), st=Depends(get_store)):
     with library(st, user) as lib:

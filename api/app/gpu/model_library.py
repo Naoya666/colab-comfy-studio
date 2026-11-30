@@ -125,6 +125,40 @@ class ModelLibrary:
                    else accounts.resolve_drive_account_id(self.storage_settings().get("account_id")))
         return account or accounts.default_account_id(self.owner)
 
+    def transfer_settings(self):
+        from .model_transfer_colab import normalize_transfer_settings, transfer_settings_id
+
+        ident = transfer_settings_id(self.owner)
+        row = self.repo.get("files", ident, self.owner)
+        return normalize_transfer_settings(row)
+
+    def save_transfer_settings(self, body):
+        from .model_transfer_colab import (
+            normalize_transfer_settings,
+            transfer_settings_id,
+            validate_transfer_settings,
+        )
+
+        validated = validate_transfer_settings(self.repo, self.owner, body)
+        ident = transfer_settings_id(self.owner)
+        old = self.repo.get("files", ident, self.owner)
+        data = {"kind": "model_library_transfer", **validated}
+        if old:
+            saved = self.repo.update("files", ident, data, self.owner)
+        else:
+            saved = self.repo.create("files", self.owner, data, record_id=ident)
+        return normalize_transfer_settings(saved)
+
+    def transfer_instance(self):
+        from .model_transfer_colab import get_active_transfer_instance
+
+        return get_active_transfer_instance(self.repo, self.owner)
+
+    def stop_transfer_instance(self):
+        from .model_transfer_colab import stop_transfer_instance
+
+        return stop_transfer_instance(self.repo, self.owner)
+
     def tokens(self):
         result = {}
         for row in self.repo.list("credentials", self.owner):
@@ -674,9 +708,25 @@ class TransferPaused(Exception):
 
 
 class ModelTransfer:
-    def __init__(self, library, task, *, stopping=lambda: False):
+    def __init__(
+        self,
+        library,
+        task,
+        *,
+        stopping=lambda: False,
+        colab_provider_factory=None,
+        colab_executor_factory=None,
+        clock=time.time,
+        sleep=time.sleep,
+        poll_interval=1.0,
+    ):
         self.lib, self.task = library, task
         self.stopping = stopping
+        self.colab_provider_factory = colab_provider_factory
+        self.colab_executor_factory = colab_executor_factory
+        self.clock = clock
+        self.sleep = sleep
+        self.poll_interval = poll_interval
         self.model = library.get(task["model_id"])
         self.started = time.monotonic()
         self.last_progress = 0.0
@@ -1080,9 +1130,11 @@ class ModelTransfer:
                             self.finish(other["drive_file_id"], expected, other["size"], other.get("drive_md5"), other.get("managed_file", False))
                             return
             verify_existing = self.model.get("source") in {"drive", "upload", "legacy_cache"} or self.task.get("action") == "verify"
+            remote_meta = None
             if (verify_existing and self.model.get("drive_file_id")
                     and not is_controlled_upscale_extension(self.model["filename"])):
                 remote = self.lib.metadata(self.model["drive_file_id"])
+                remote_meta = remote
                 native_hash = remote.get("sha256Checksum")
                 if isinstance(native_hash, str) and SHA.fullmatch(native_hash) and remote.get("md5Checksum"):
                     native_hash = native_hash.lower()
@@ -1101,6 +1153,33 @@ class ModelTransfer:
                     self.model["drive_file_id"] = entry["id"]
                     legacy = True
             imported = legacy or self.model.get("source") in {"drive", "upload", "legacy_cache"} or (self.task.get("action") == "verify" and bool(self.model.get("drive_file_id")))
+            from .model_transfer_colab import resolve_transfer_mode, run_colab_cpu_transfer
+
+            transfer_cfg = self.lib.transfer_settings()
+            known_size = None
+            if transfer_cfg["mode"] == "colab_cpu":
+                if imported:
+                    if remote_meta is None and self.model.get("drive_file_id"):
+                        remote_meta = self.lib.metadata(self.model["drive_file_id"])
+                    if remote_meta is not None:
+                        known_size = int(remote_meta["size"])
+                else:
+                    known_size = self.model.get("expected_size")
+            effective_mode = resolve_transfer_mode(transfer_cfg, known_size)
+            self.task_update(transfer_mode=effective_mode)
+            if effective_mode == "colab_cpu":
+                run_colab_cpu_transfer(
+                    self,
+                    imported=imported,
+                    remote_meta=remote_meta,
+                    transfer_settings=transfer_cfg,
+                    provider_factory=self.colab_provider_factory,
+                    executor_factory=self.colab_executor_factory,
+                    clock=self.clock,
+                    sleep=self.sleep,
+                    poll_interval=self.poll_interval,
+                )
+                return
             if imported:
                 drive_result = self.read_drive(path)
                 if isinstance(drive_result, tuple) and len(drive_result) == 2:

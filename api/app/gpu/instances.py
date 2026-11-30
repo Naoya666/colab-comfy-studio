@@ -261,6 +261,7 @@ class InstanceService:
         "recovery_group_id", "recovery_generation", "parent_instance_id", "replaced_by_instance_id", "recovery_plan_id", "recovery_source",
         "venv_isolated", "vm_allocated_at", "domain_generation", "transfer_state", "transfer_history",
         "native_bootstrap_failed", "native_bootstrap_error", "ephemeral_standby", "quarantine_reason",
+        "model_transfer", "current_model_task_id", "current_model_filename",
     }
 
     def __init__(self, repo, clock=time.time, config=None):

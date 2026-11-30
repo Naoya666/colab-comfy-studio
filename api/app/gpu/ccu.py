@@ -307,6 +307,8 @@ def _kind(instance, job):
     snapshot = job.get("snapshot") or {}
     if instance.get("native_comfy") or snapshot.get("native_comfy"):
         return "native_comfy"
+    if instance.get("model_transfer") or job.get("model_transfer"):
+        return "model_transfer"
     if job.get("prep"):
         return "prep"
     if snapshot.get("system_smoke") or snapshot.get("workflow_smoke") or job.get("workflow_smoke") or job.get("smoke") or job.get("smoke_test_kind") or "smoke" in str(job.get("workflow_key", "")):

@@ -113,6 +113,9 @@ export interface GpuInstance {
   recovery_plan_id?: string | null;
   recovery_source?: string | null;
   venv_isolated?: boolean;
+  model_transfer?: boolean;
+  current_model_task_id?: string | null;
+  current_model_filename?: string | null;
   vm_allocated_at?: number | null;
   domain_generation?: number;
   transfer_state?: {

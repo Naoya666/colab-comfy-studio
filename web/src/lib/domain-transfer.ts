@@ -107,9 +107,10 @@ export function isGpuInstance(instance: Pick<GpuInstance, 'runtime_spec_reported
   return instance.provider === 'mock' || Boolean(instance.gpu_reported);
 }
 
-export function domainBadgeLabel(instance: Pick<GpuInstance, 'instance_pool' | 'runtime_spec_reported' | 'runtime_spec_requested' | 'gpu_reported'>): string {
+export function domainBadgeLabel(instance: Pick<GpuInstance, 'instance_pool' | 'runtime_spec_reported' | 'runtime_spec_requested' | 'gpu_reported' | 'model_transfer'>): string {
   const pool = String(instance.instance_pool || 'creation').toLowerCase();
   if (pool === 'native') return '原生 ComfyUI';
+  if (instance.model_transfer) return '模型库下载 (CPU)';
   if (pool === 'ephemeral') {
     return isCpuInstance(instance) ? '一次性（CPU）' : '冒烟域';
   }

@@ -16,7 +16,7 @@ import { Card, Segmented } from './ui';
 import styles from '../gpu.module.css';
 
 const labels: Record<CuSessionKind, string> = {
-  single_job: '单次任务', smart_reuse: '智能复用', multi_domain: '跨域复用', native_comfy: '原生 ComfyUI', prep: '缓存准备', smoke: '冒烟测试',
+  single_job: '单次任务', smart_reuse: '智能复用', multi_domain: '跨域复用', native_comfy: '原生 ComfyUI', prep: '缓存准备', model_transfer: '模型库下载', smoke: '冒烟测试',
 };
 const PAGE_SIZE = 10;
 

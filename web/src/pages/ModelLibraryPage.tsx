@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
+  Cpu,
   FileSearch,
   HardDrive,
   MoreHorizontal,
@@ -10,6 +11,7 @@ import {
   Search,
   Settings,
   ShieldCheck,
+  Square,
   Trash2,
   X,
 } from 'lucide-react';
@@ -35,6 +37,8 @@ import {
   type LibraryModel,
   type ModelSortMode,
   type ModelTask,
+  type ModelTransferInstance,
+  type ModelTransferSettings,
   type SessionAddedModel,
 } from '../lib/model-library';
 import { useSmartPoll } from '../lib/smart-poll';
@@ -78,6 +82,10 @@ export { ModelLibrarySettingsDialog, ModelSourceSettings, ModelStorageSettings }
 export function ModelLibraryPage({ accounts }: { accounts?: ModelStorageAccountOption[] } = {}) {
   const [catalog, setCatalog] = useState<Catalog | null>(null);
   const [tasks, setTasks] = useState<ModelTask[]>([]);
+  const [transferSettings, setTransferSettings] = useState<ModelTransferSettings | null>(null);
+  const [transferInstance, setTransferInstance] = useState<ModelTransferInstance | null>(null);
+  const [stoppingTransferInst, setStoppingTransferInst] = useState(false);
+  const [nowSec, setNowSec] = useState(() => Math.floor(Date.now() / 1000));
   const [query, setQuery] = useState('');
   const [category, setCategory] = useState('');
   const [architectureFilter, setArchitectureFilter] = useState('');
@@ -123,16 +131,46 @@ export function ModelLibraryPage({ accounts }: { accounts?: ModelStorageAccountO
 
   const refresh = useCallback(async () => {
     try {
-      const [data, jobs] = await Promise.all([libraryApi<Catalog>(), libraryApi<ModelTask[]>('/tasks')]);
+      const [data, jobs, cfg, instResp] = await Promise.all([
+        libraryApi<Catalog>(),
+        libraryApi<ModelTask[]>('/tasks'),
+        libraryApi<ModelTransferSettings>('/transfer-settings').catch(() => null),
+        libraryApi<{ instance: ModelTransferInstance | null }>('/transfer-instance').catch(() => ({ instance: null })),
+      ]);
       setCatalog(data);
       setTasks(jobs);
+      if (cfg) setTransferSettings(cfg);
+      setTransferInstance(instResp?.instance ?? null);
     } catch (e) {
       setError(apiMessage(e));
     }
   }, []);
 
   const hasActiveTasks = tasks.some((t) => ACTIVE_MODEL_STATES.has(t.state));
-  useSmartPoll(refresh, { enabled: true, active: hasActiveTasks, activeMs: 3000, idleMs: 30000 });
+  const hasTransferInstance = Boolean(transferInstance);
+  useSmartPoll(refresh, { enabled: true, active: hasActiveTasks || hasTransferInstance, activeMs: 3000, idleMs: 30000 });
+
+  useEffect(() => {
+    if (!transferInstance || transferInstance.state !== 'retained_idle' || !transferInstance.idle_deadline_at) return;
+    setNowSec(Math.floor(Date.now() / 1000));
+    const id = window.setInterval(() => setNowSec(Math.floor(Date.now() / 1000)), 1000);
+    return () => window.clearInterval(id);
+  }, [transferInstance]);
+
+  async function handleStopTransferInstance() {
+    if (stoppingTransferInst) return;
+    setStoppingTransferInst(true);
+    setError('');
+    try {
+      await libraryApi('/transfer-instance/stop', {});
+      setProgress('已请求立即释放 Colab CPU 下载实例');
+      await refresh();
+    } catch (e) {
+      setError(apiMessage(e));
+    } finally {
+      setStoppingTransferInst(false);
+    }
+  }
 
   // Prune selection and session queue when catalog changes (e.g. models deleted).
   useEffect(() => {
@@ -484,7 +522,7 @@ export function ModelLibraryPage({ accounts }: { accounts?: ModelStorageAccountO
             onClick={() => setSettingsOpen(true)}
           >
             <Settings size={14} strokeWidth={1.8} aria-hidden />
-            存储与下载源设置
+            模型库设置
           </button>
           <button className="button secondary small" type="button" disabled={busy} onClick={() => void runAction(refresh)}>
             刷新
@@ -493,8 +531,52 @@ export function ModelLibraryPage({ accounts }: { accounts?: ModelStorageAccountO
       </div>
 
       <p className="muted small">
-        {catalog?.statistics.count || 0} 个模型 · Drive 已索引 {bytesLabel(catalog?.statistics.bytes)}。下载与校验由独立模型进程执行，无需启动 GPU。
+        {catalog?.statistics.count || 0} 个模型 · Drive 已索引 {bytesLabel(catalog?.statistics.bytes)}。
+        {transferSettings?.mode === 'colab_cpu'
+          ? ` 当前下载方式：Colab CPU 云端下载${transferSettings.small_file_filter_enabled ? `（≤ ${transferSettings.small_file_threshold_mb} MB 走本机）` : ''}。`
+          : ' 下载与校验由独立模型进程执行，无需启动 GPU。'}
       </p>
+
+      {transferInstance && (
+        <div className={styles.modelTransferBanner} role="status" aria-label="Colab CPU 下载实例状态">
+          <div className={styles.modelTransferBannerInfo}>
+            <Cpu size={15} strokeWidth={1.8} aria-hidden />
+            <strong>Colab CPU 云端下载实例</strong>
+            <span className="pill">{transferInstance.account_alias || transferInstance.account_id || '自动账号'}</span>
+            <span className="muted small">
+              {transferInstance.state === 'retained_idle'
+                ? (() => {
+                    const rem = transferInstance.idle_deadline_at
+                      ? Math.max(0, Math.ceil(transferInstance.idle_deadline_at - nowSec))
+                      : 0;
+                    const mins = Math.floor(rem / 60);
+                    const secs = rem % 60;
+                    return rem > 0
+                      ? `空闲待命中（${mins > 0 ? `${mins} 分 ${secs} 秒` : `${secs} 秒`}后自动释放）`
+                      : '空闲窗口已到期，正在自动释放…';
+                  })()
+                : transferInstance.state === 'releasing' || transferInstance.manual_stop_requested
+                  ? '正在释放实例…'
+                  : transferInstance.state === 'allocating' || transferInstance.state === 'requested'
+                    ? '正在拉起 Colab CPU 实例…'
+                    : transferInstance.current_model_filename
+                      ? `处理中：${transferInstance.current_model_filename}`
+                      : '运行中'}
+            </span>
+          </div>
+          {transferInstance.state !== 'releasing' && !transferInstance.manual_stop_requested && (
+            <button
+              type="button"
+              className="button secondary small"
+              disabled={stoppingTransferInst}
+              onClick={() => void handleStopTransferInstance()}
+            >
+              <Square size={12} strokeWidth={2} aria-hidden />
+              {stoppingTransferInst ? '释放中…' : '立即释放'}
+            </button>
+          )}
+        </div>
+      )}
 
       <WorkflowDependencyInspector
         open={inspector.open}
@@ -883,6 +965,7 @@ export function ModelLibraryPage({ accounts }: { accounts?: ModelStorageAccountO
                             <span style={{ width: task.total ? `${Math.min(100, (task.bytes / task.total) * 100)}%` : undefined }} />
                           </div>
                           <small className="muted">
+                            {task.transfer_mode === 'colab_cpu' ? 'Colab CPU · ' : ''}
                             {modelStatus[task.state] || task.state} · {task.bytes ? bytesLabel(task.bytes) : '0 B'} / {bytesLabel(task.total)}
                             {task.speed ? ` · ${(task.speed / 1024 ** 2).toFixed(1)} MB/s` : ''}
                             {task.attempt && task.attempt > 1 ? ` · 第 ${task.attempt} 次尝试` : ''}
@@ -1118,6 +1201,10 @@ export function ModelLibraryPage({ accounts }: { accounts?: ModelStorageAccountO
         open={settingsOpen}
         accounts={accounts}
         onClose={() => setSettingsOpen(false)}
+        onTransferSettingsSaved={(next) => {
+          setTransferSettings(next);
+          void refresh();
+        }}
       />
 
       <ModelDetailDrawer

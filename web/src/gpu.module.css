@@ -4972,9 +4972,36 @@
   align-content: start;
 }
 
-/* 模型库存储与下载源设置弹窗 */
+/* 模型库设置弹窗 */
 .modelSettingsDialog {
   max-width: min(600px, calc(100vw - 32px));
+}
+.modelThresholdRow {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.modelThresholdRow input {
+  width: 120px;
+}
+.modelTransferBanner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 10px 14px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  background: var(--surface);
+}
+.modelTransferBannerInfo {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 0.86rem;
 }
 .modelSettingsSection {
   display: grid;

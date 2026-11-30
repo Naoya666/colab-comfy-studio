@@ -411,6 +411,160 @@ print(_j.dumps({{'execution_id': _e, 'offset': {offset}, 'content': _b.b64encode
 """
 
 
+def build_model_transfer_bootstrap_code(execution_id: str, payload: dict) -> str:
+    """Return fixed trusted bootstrap code for Colab CPU model library transfer tasks."""
+    execution_id = _uuid4(execution_id)
+    if not isinstance(payload, dict):
+        raise MCPError("model transfer payload必须是对象")
+    worker_b64 = base64.b64encode(Path(__file__).with_name("model_transfer_worker.py").read_bytes()).decode("ascii")
+    sources_b64 = base64.b64encode(Path(__file__).with_name("model_sources.py").read_bytes()).decode("ascii")
+    payload_b64 = _b64_json({**payload, "execution_id": execution_id})
+    execution_literal = repr(execution_id)
+    return f"""# Colab GPU Studio fixed trusted model transfer bootstrap; no caller Python is executed.
+import base64 as _base64
+import json as _json
+import os as _os
+from pathlib import Path as _Path
+import subprocess as _subprocess
+import sys as _sys
+
+_execution_id = {execution_literal}
+_root = _Path("/content/ai-studio/model-transfer")
+_dir = _root / _execution_id
+_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+_lock = _dir / ".worker.lock"
+_marker = _dir / "marker.json"
+_status = _dir / "status.json"
+_worker = _dir / "model_transfer_worker.py"
+_sources = _dir / "model_sources.py"
+_payload = _dir / "payload.json"
+_log = _dir / "worker.log"
+_result = {{"execution_id": _execution_id, "directory": str(_dir), "started": False, "existing": False}}
+if _marker.exists() or _status.exists() or _lock.exists():
+    _result["existing"] = True
+else:
+    try:
+        _lock.open("x").close()
+    except FileExistsError:
+        _result["existing"] = True
+    else:
+        _worker.write_bytes(_base64.b64decode({worker_b64!r}))
+        _sources.write_bytes(_base64.b64decode({sources_b64!r}))
+        _payload.touch(mode=0o600)
+        _payload.chmod(0o600)
+        _payload.write_bytes(_base64.b64decode({payload_b64!r}))
+        _marker.write_text(_json.dumps({{"execution_id": _execution_id, "state": "reserved", "kind": "model_transfer"}}, sort_keys=True), encoding="utf-8")
+        _log_handle = _log.open("ab")
+        _proc = _subprocess.Popen(
+            [_sys.executable, str(_worker), str(_payload)],
+            cwd=str(_dir),
+            stdin=_subprocess.DEVNULL,
+            stdout=_log_handle,
+            stderr=_subprocess.STDOUT,
+            shell=False,
+            start_new_session=True,
+        )
+        _log_handle.close()
+        _marker.write_text(_json.dumps({{"execution_id": _execution_id, "state": "launched", "kind": "model_transfer", "pid": _proc.pid}}, sort_keys=True), encoding="utf-8")
+        _result.update({{"started": True, "pid": _proc.pid}})
+print(_json.dumps(_result, separators=(",", ":")))
+"""
+
+
+def build_model_transfer_poll_code(execution_id: str) -> str:
+    """Read-only status probe for a Colab CPU model transfer execution."""
+    execution_id = _uuid4(execution_id)
+    encoded = base64.b64encode(execution_id.encode()).decode("ascii")
+    return f"""# Colab GPU Studio fixed read-only model transfer status probe.
+import base64 as _base64
+import json as _json
+import os as _os
+from pathlib import Path as _Path
+
+_execution_id = _base64.b64decode({encoded!r}).decode("ascii")
+_dir = _Path("/content/ai-studio/model-transfer") / _execution_id
+_status_path = _dir / "status.json"
+_result = {{"execution_id": _execution_id, "state": "running"}}
+if not _status_path.exists():
+    _result["marker"] = (_dir / "marker.json").exists()
+else:
+    _status = _json.loads(_status_path.read_text(encoding="utf-8"))
+    if isinstance(_status, dict):
+        _result.update({{
+            k: _status.get(k)
+            for k in ("state", "phase", "bytes", "total", "speed", "sha256", "md5", "size", "upload_result", "error_message", "updated_at")
+            if k in _status
+        }})
+if _result.get("state") in ("running", "starting", "reserved"):
+    _marker_path = _dir / "marker.json"
+    if _marker_path.is_file():
+        _marker_data = _json.loads(_marker_path.read_text(encoding="utf-8"))
+        _pid = _marker_data.get("pid")
+        if type(_pid) is int and _pid > 0:
+            try:
+                _os.kill(_pid, 0)
+                _proc_stat = _Path("/proc") / str(_pid) / "stat"
+                _dead = _proc_stat.is_file() and _proc_stat.read_text().rsplit(")", 1)[1].split()[0] == "Z"
+            except ProcessLookupError:
+                _dead = True
+            except PermissionError:
+                _dead = False
+            if _dead:
+                _result.update({{"state": "failed", "error_message": "Colab CPU 传输进程意外退出"}})
+print(_json.dumps(_result, separators=(",", ":")))
+"""
+
+
+def build_model_transfer_cancel_code(execution_id: str) -> str:
+    """Signal a Colab CPU model transfer worker to cancel and clean up its temp files."""
+    execution_id = _uuid4(execution_id)
+    encoded = base64.b64encode(execution_id.encode()).decode("ascii")
+    return f"""# Colab GPU Studio fixed model transfer cancel trigger.
+import base64 as _base64
+import json as _json
+import os as _os
+import signal as _signal
+from pathlib import Path as _Path
+
+_execution_id = _base64.b64decode({encoded!r}).decode("ascii")
+_dir = _Path("/content/ai-studio/model-transfer") / _execution_id
+_cancelled = False
+if _dir.is_dir():
+    (_dir / "cancel.flag").write_text("1", encoding="utf-8")
+    _cancelled = True
+    _marker = _dir / "marker.json"
+    if _marker.is_file():
+        try:
+            _pid = _json.loads(_marker.read_text(encoding="utf-8")).get("pid")
+            if type(_pid) is int and _pid > 0:
+                _os.kill(_pid, _signal.SIGTERM)
+        except Exception:
+            pass
+print(_json.dumps({{"execution_id": _execution_id, "cancelled": _cancelled}}, separators=(",", ":")))
+"""
+
+
+def build_model_transfer_cleanup_code(execution_id: str) -> str:
+    """Remove a UUID4-fenced Colab CPU model transfer scratch directory."""
+    execution_id = _uuid4(execution_id)
+    encoded = base64.b64encode(execution_id.encode()).decode("ascii")
+    return f"""# Colab GPU Studio fixed model transfer scratch cleanup.
+import base64 as _base64
+import json as _json
+import shutil as _shutil
+from pathlib import Path as _Path
+
+_execution_id = _base64.b64decode({encoded!r}).decode("ascii")
+_root = _Path("/content/ai-studio/model-transfer").resolve()
+_dir = (_root / _execution_id).resolve()
+_cleaned = False
+if _root in _dir.parents and _dir.exists():
+    _shutil.rmtree(_dir, ignore_errors=True)
+    _cleaned = True
+print(_json.dumps({{"execution_id": _execution_id, "cleaned": _cleaned}}, separators=(",", ":")))
+"""
+
+
 def _walk(value: Any):
     yield value
     if isinstance(value, dict):
@@ -1391,9 +1545,65 @@ print(json.dumps({{"interrupted": interrupted}}))
         timings = result.get("timings") if isinstance(result.get("timings"), dict) else {}
         return {**evidence, "state": "completed", "outputs": outputs, "timings": timings}
 
+    def start_model_transfer(self, handle: dict, job: dict, execution_id: str, payload: dict) -> dict:
+        execution_id = _uuid4(execution_id)
+        if not isinstance(job, dict) or not isinstance(job.get("id"), str):
+            raise MCPError("job无效")
+        session = self._session(handle, job["id"])
+        code = build_model_transfer_bootstrap_code(execution_id, payload)
+        result = self._exec_code_on_handle(handle, session, execution_id, code)
+        return {
+            "execution_id": execution_id,
+            "session": session,
+            "idempotent": bool(isinstance(result, dict) and result.get("existing")),
+            "remote": result if isinstance(result, dict) else {},
+        }
+
+    def poll_model_transfer(self, handle: dict, job: dict, execution_id: str) -> dict:
+        execution_id = _uuid4(execution_id)
+        if not isinstance(job, dict) or not isinstance(job.get("id"), str):
+            raise MCPError("job无效")
+        session = self._session(handle, job["id"])
+        code = build_model_transfer_poll_code(execution_id)
+        result = self._exec_code_on_handle(handle, session, str(uuid.uuid4()), code)
+        if not isinstance(result, dict):
+            raise MCPError("Colab 模型传输状态响应无效")
+        if result.get("execution_id") not in {None, execution_id}:
+            raise MCPError("Colab 模型传输执行标识不匹配")
+        return result
+
+    def cancel_model_transfer(self, handle: dict, job: dict, execution_id: str) -> bool:
+        execution_id = _uuid4(execution_id)
+        if not isinstance(job, dict) or not isinstance(job.get("id"), str):
+            raise MCPError("job无效")
+        session = self._session(handle, job["id"])
+        code = build_model_transfer_cancel_code(execution_id)
+        result = self._exec_code_on_handle(handle, session, str(uuid.uuid4()), code)
+        return bool(isinstance(result, dict) and result.get("cancelled"))
+
+    def cleanup_model_transfer(self, handle: dict, job: dict, execution_id: str) -> bool:
+        execution_id = _uuid4(execution_id)
+        if not isinstance(job, dict) or not isinstance(job.get("id"), str):
+            raise MCPError("job无效")
+        session = self._session(handle, job["id"])
+        code = build_model_transfer_cleanup_code(execution_id)
+        result = self._exec_code_on_handle(handle, session, str(uuid.uuid4()), code)
+        return bool(isinstance(result, dict) and result.get("cleaned"))
+
     def close(self) -> None:
         if self._owns_client:
             self.client.close()
 
 
-__all__ = ["MCP_ENDPOINT", "MCPError", "MCPGPUExecutor", "build_bootstrap_code", "build_poll_code", "build_teardown_code"]
+__all__ = [
+    "MCP_ENDPOINT",
+    "MCPError",
+    "MCPGPUExecutor",
+    "build_bootstrap_code",
+    "build_poll_code",
+    "build_teardown_code",
+    "build_model_transfer_bootstrap_code",
+    "build_model_transfer_poll_code",
+    "build_model_transfer_cancel_code",
+    "build_model_transfer_cleanup_code",
+]

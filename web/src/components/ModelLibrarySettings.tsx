@@ -1,8 +1,8 @@
 import { useEffect, useState } from 'react';
-import { HardDrive, KeyRound, X } from 'lucide-react';
+import { Cpu, HardDrive, KeyRound, X } from 'lucide-react';
 import { apiFetch, apiMessage } from '../lib/gpu-api';
 import { useBodyScrollLock } from '../lib/modal-scroll-lock';
-import { libraryApi } from '../lib/model-library';
+import { libraryApi, type ModelTransferMode, type ModelTransferSettings } from '../lib/model-library';
 import styles from '../gpu.module.css';
 
 export type ModelStorageAccountOption = {
@@ -281,14 +281,234 @@ export function ModelStorageSettings({
   );
 }
 
+const DEFAULT_TRANSFER_SETTINGS: ModelTransferSettings = {
+  mode: 'local',
+  small_file_filter_enabled: false,
+  small_file_threshold_mb: 200,
+  account_id: null,
+};
+
+function ModelTransferSettingsPanel({
+  active,
+  accounts: suppliedAccounts,
+  onSaved,
+}: {
+  active: boolean;
+  accounts?: ModelStorageAccountOption[];
+  onSaved?: (next: ModelTransferSettings) => void;
+}) {
+  const [accounts, setAccounts] = useState<ModelStorageAccountOption[]>(suppliedAccounts || []);
+  const [mode, setMode] = useState<ModelTransferMode>('local');
+  const [smallEnabled, setSmallEnabled] = useState(false);
+  const [thresholdText, setThresholdText] = useState('200');
+  const [accountId, setAccountId] = useState('');
+  const [saved, setSaved] = useState<ModelTransferSettings>(DEFAULT_TRANSFER_SETTINGS);
+  const [loading, setLoading] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [message, setMessage] = useState('');
+  const [error, setError] = useState('');
+
+  useEffect(() => {
+    if (suppliedAccounts) setAccounts(suppliedAccounts);
+  }, [suppliedAccounts]);
+
+  useEffect(() => {
+    if (!active) return;
+    let alive = true;
+    setLoading(true);
+    setError('');
+    setMessage('');
+    const reqs = suppliedAccounts
+      ? Promise.all([Promise.resolve(suppliedAccounts), libraryApi<ModelTransferSettings>('/transfer-settings')])
+      : Promise.all([
+          apiFetch<ModelStorageAccountOption[]>('/api/gpu/accounts'),
+          libraryApi<ModelTransferSettings>('/transfer-settings'),
+        ]);
+    void reqs
+      .then(([a, cfg]) => {
+        if (!alive) return;
+        setAccounts(a);
+        const normalized: ModelTransferSettings = {
+          mode: cfg.mode === 'colab_cpu' ? 'colab_cpu' : 'local',
+          small_file_filter_enabled: Boolean(cfg.small_file_filter_enabled),
+          small_file_threshold_mb: Number.isInteger(cfg.small_file_threshold_mb) && cfg.small_file_threshold_mb >= 1
+            ? cfg.small_file_threshold_mb
+            : 200,
+          account_id: cfg.account_id || null,
+        };
+        setSaved(normalized);
+        setMode(normalized.mode);
+        setSmallEnabled(normalized.small_file_filter_enabled);
+        setThresholdText(String(normalized.small_file_threshold_mb));
+        setAccountId(normalized.account_id || '');
+      })
+      .catch((e) => {
+        if (alive) setError(apiMessage(e));
+      })
+      .finally(() => {
+        if (alive) setLoading(false);
+      });
+    return () => { alive = false; };
+  }, [active, suppliedAccounts]);
+
+  const parsedThreshold = Number.parseInt(thresholdText.trim(), 10);
+  const thresholdValid = Number.isInteger(parsedThreshold) && parsedThreshold >= 1 && parsedThreshold <= 102400;
+  const dirty = (
+    mode !== saved.mode
+    || smallEnabled !== saved.small_file_filter_enabled
+    || (thresholdValid ? parsedThreshold : -1) !== saved.small_file_threshold_mb
+    || (accountId || null) !== saved.account_id
+  );
+
+  async function saveTransfer() {
+    if (busy) return;
+    if (!thresholdValid) {
+      setError('小文件过滤阈值请输入 1 至 102400 之间的整数（MB）');
+      return;
+    }
+    setBusy(true);
+    setError('');
+    setMessage('');
+    try {
+      const next = await libraryApi<ModelTransferSettings>(
+        '/transfer-settings',
+        {
+          mode,
+          small_file_filter_enabled: smallEnabled,
+          small_file_threshold_mb: parsedThreshold,
+          account_id: accountId || null,
+        },
+        'PUT',
+      );
+      setSaved(next);
+      setMode(next.mode);
+      setSmallEnabled(next.small_file_filter_enabled);
+      setThresholdText(String(next.small_file_threshold_mb));
+      setAccountId(next.account_id || '');
+      setMessage('下载方式设置已保存');
+      onSaved?.(next);
+    } catch (e) {
+      setError(apiMessage(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div className={styles.stack} style={{ gap: 10 }}>
+      <label className="field">
+        全局下载与校验方式
+        <select
+          aria-label="全局下载与校验方式"
+          value={mode}
+          disabled={loading || busy}
+          onChange={(e) => {
+            setMode(e.target.value === 'colab_cpu' ? 'colab_cpu' : 'local');
+            setMessage('');
+            setError('');
+          }}
+        >
+          <option value="local">本机下载（默认，不消耗 CU）</option>
+          <option value="colab_cpu">Colab CPU 云端下载（~0.07 CU/h，零服务器流量）</option>
+        </select>
+      </label>
+
+      {mode === 'colab_cpu' ? (
+        <>
+          <p className="muted small">
+            下载与需要读取字节的校验任务将按顺序在 Colab 标准 CPU 实例上执行，直接上传至模型库 Drive，队列清空后保留 2 分钟短空闲窗口自动释放。
+          </p>
+
+          <label className={styles.checkboxRow}>
+            <input
+              type="checkbox"
+              checked={smallEnabled}
+              disabled={loading || busy}
+              onChange={(e) => {
+                setSmallEnabled(e.target.checked);
+                setMessage('');
+                setError('');
+              }}
+            />
+            <span>启用小文件过滤（小于等于阈值时忽略云端设置，直接走本机下载与校验）</span>
+          </label>
+
+          {smallEnabled && (
+            <label className="field">
+              小文件阈值（MB，≤ 此值走本机）
+              <div className={styles.modelThresholdRow}>
+                <input
+                  type="number"
+                  min={1}
+                  max={102400}
+                  step={1}
+                  aria-label="小文件过滤阈值（MB）"
+                  disabled={loading || busy}
+                  value={thresholdText}
+                  onChange={(e) => {
+                    setThresholdText(e.target.value);
+                    setMessage('');
+                    setError('');
+                  }}
+                />
+                <span className="muted small">MB（未知大小时仍走 Colab CPU）</span>
+              </div>
+            </label>
+          )}
+
+          <label className="field">
+            下载专用账号
+            <select
+              aria-label="下载专用账号"
+              value={accountId}
+              disabled={loading || busy}
+              onChange={(e) => {
+                setAccountId(e.target.value);
+                setMessage('');
+                setError('');
+              }}
+            >
+              <option value="">自动选择（优先空闲 Colab 账号）</option>
+              {accounts.map((a) => (
+                <option key={a.account_id || a.id} value={a.account_id || a.id}>
+                  {a.alias || a.account_id || a.id}
+                </option>
+              ))}
+            </select>
+          </label>
+        </>
+      ) : (
+        <p className="muted small">
+          由当前服务器直接下载并上传至 Google Drive，不消耗 Colab CU；如需节省服务器流量和临时磁盘，可切换为 Colab CPU 云端下载。
+        </p>
+      )}
+
+      <div className="actions">
+        <button
+          type="button"
+          className="button secondary small"
+          disabled={loading || busy || !dirty}
+          onClick={() => void saveTransfer()}
+        >
+          {busy ? '保存中…' : '保存下载设置'}
+        </button>
+      </div>
+      {message && <p className="status" role="status">{message}</p>}
+      {error && <p className="status error" role="alert">{error}</p>}
+    </div>
+  );
+}
+
 export function ModelLibrarySettingsDialog({
   open,
   accounts,
   onClose,
+  onTransferSettingsSaved,
 }: {
   open: boolean;
   accounts?: ModelStorageAccountOption[];
   onClose: () => void;
+  onTransferSettingsSaved?: (next: ModelTransferSettings) => void;
 }) {
   useBodyScrollLock(open);
 
@@ -312,15 +532,29 @@ export function ModelLibrarySettingsDialog({
         className={`${styles.dialog} ${styles.modelSettingsDialog}`}
         role="dialog"
         aria-modal="true"
-        aria-label="存储与下载源设置"
+        aria-label="模型库设置"
         onClick={(e) => e.stopPropagation()}
       >
         <div className={styles.cardHead}>
-          <h2>存储与下载源设置</h2>
+          <h2>模型库设置</h2>
           <button type="button" className={styles.iconGhost} aria-label="关闭" onClick={onClose}>
             <X size={18} aria-hidden />
           </button>
         </div>
+
+        <section className={styles.modelSettingsSection} aria-label="模型下载与校验方式">
+          <div className={styles.modelSettingsSectionHead}>
+            <h3>
+              <Cpu size={15} strokeWidth={1.7} aria-hidden />
+              模型下载与校验方式
+            </h3>
+          </div>
+          <ModelTransferSettingsPanel
+            active={open}
+            accounts={accounts}
+            onSaved={onTransferSettingsSaved}
+          />
+        </section>
 
         <section className={styles.modelSettingsSection} aria-label="模型库 Drive 存储账号">
           <div className={styles.modelSettingsSectionHead}>

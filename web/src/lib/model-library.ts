@@ -39,6 +39,30 @@ export interface ModelTask {
   resume_offset?: number;
   resume_phase?: string;
   restart_reason?: string;
+  transfer_mode?: 'local' | 'colab_cpu';
+  transfer_account_id?: string | null;
+  transfer_instance_id?: string | null;
+}
+
+export type ModelTransferMode = 'local' | 'colab_cpu';
+
+export interface ModelTransferSettings {
+  mode: ModelTransferMode;
+  small_file_filter_enabled: boolean;
+  small_file_threshold_mb: number;
+  account_id: string | null;
+}
+
+export interface ModelTransferInstance {
+  instance_id: string;
+  account_id: string | null;
+  account_alias: string;
+  state: string;
+  idle_deadline_at?: number | null;
+  vm_allocated_at?: number | null;
+  current_model_task_id?: string | null;
+  current_model_filename?: string | null;
+  manual_stop_requested?: boolean;
 }
 
 export interface DependencyWeight {

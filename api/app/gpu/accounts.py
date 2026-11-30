@@ -591,6 +591,14 @@ class AccountService:
                         store.update("settings", setting_id, patch, self.owner_id)
                     cleared_defaults.append(label)
 
+            from .model_transfer_colab import transfer_settings_id
+
+            transfer_id = transfer_settings_id(self.owner_id)
+            transfer_row = self.repo.get("files", transfer_id, self.owner_id)
+            if isinstance(transfer_row, dict) and transfer_row.get("account_id") == account_id:
+                self.repo.update("files", transfer_id, {"account_id": None}, self.owner_id)
+                cleared_defaults.append("模型库云端下载专用账号")
+
             # Clear CCU balance snapshot & stale anomalies referencing the deleted account.
             from . import ccu
 

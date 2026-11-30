@@ -300,7 +300,7 @@ export interface CuGuard {
   message: string | null;
   daily_message: string | null;
 }
-export type CuSessionKind = 'single_job' | 'smart_reuse' | 'multi_domain' | 'native_comfy' | 'prep' | 'smoke';
+export type CuSessionKind = 'single_job' | 'smart_reuse' | 'multi_domain' | 'native_comfy' | 'prep' | 'model_transfer' | 'smoke';
 export interface CuSession {
   instance_id: string;
   account_id: string;
