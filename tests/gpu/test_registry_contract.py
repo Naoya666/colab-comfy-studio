@@ -514,3 +514,102 @@ def test_registry_allows_core_string_concatenate_and_tiled_vae_nodes_and_rejects
         )
         with pytest.raises(ValueError, match="allowlist"):
             bad_reg.publish("owner", bad_id, confirmed=True)
+
+
+def test_registry_allows_full_comfyui_core_catalog_while_excluding_glsl_api_and_third_party(tmp_path):
+    from app.gpu.comfy_core_nodes import COMFYUI_CORE_NODE_ALLOWLIST, EXCLUDED_COMFYUI_CORE_NODES
+    from app.gpu.manifest import _DANGEROUS
+    from app.gpu.registry import _PUBLISH_NODE_ALLOWLIST
+
+    assert len(COMFYUI_CORE_NODE_ALLOWLIST) >= 700
+    assert EXCLUDED_COMFYUI_CORE_NODES.isdisjoint(_PUBLISH_NODE_ALLOWLIST)
+    assert "GLSLShader" not in _PUBLISH_NODE_ALLOWLIST
+
+    # None of the allowlisted core nodes may trip the static dangerous-token check.
+    for class_type in _PUBLISH_NODE_ALLOWLIST:
+        compact = class_type.lower().replace("_", "")
+        assert not any(token in compact for token in _DANGEROUS), f"unexpected dangerous token in {class_type}"
+
+    # Spot-check core nodes across nodes.py and comfy_extras (including v0.43.2/v0.44.0/v0.46.0).
+    for expected_core in (
+        "CLIPSetLastLayer",
+        "ConditioningConcat",
+        "LatentComposite",
+        "ImageCrop",
+        "ImageBlend",
+        "MaskToImage",
+        "PreviewImage",
+        "FluxGuidance",
+        "CFGGuider",
+        "ModelSamplingSD3",
+        "EmptySD3LatentImage",
+        "WanImageToVideo",
+        "LTXVConditioning",
+        "CreateHookLora",
+        "MiniMaxH3LatentUpscaleWithModel",
+        "TextGenerateV2",
+        "VAEComputeDtype",
+        "VideoDeflicker",
+    ):
+        assert expected_core in _PUBLISH_NODE_ALLOWLIST
+
+    # Verify publishing a real workflow using newly added core nodes succeeds.
+    graph = {
+        "1": {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": "m.safetensors"}},
+        "2": {"class_type": "CLIPSetLastLayer", "inputs": {"clip": ["1", 1], "stop_at_clip_layer": -2}},
+        "20": {"class_type": "CLIPTextEncode", "inputs": {"text": "demo", "clip": ["2", 0]}},
+        "21": {"class_type": "CLIPTextEncode", "inputs": {"text": "bad", "clip": ["2", 0]}},
+        "22": {"class_type": "ConditioningConcat", "inputs": {"conditioning_to": ["20", 0], "conditioning_from": ["20", 0]}},
+        "30": {"class_type": "EmptySD3LatentImage", "inputs": {"width": 1024, "height": 1024, "batch_size": 1}},
+        "40": {
+            "class_type": "KSampler",
+            "inputs": {
+                "model": ["1", 0], "seed": 1, "steps": 10, "cfg": 5.0,
+                "sampler_name": "euler", "scheduler": "normal",
+                "positive": ["22", 0], "negative": ["21", 0],
+                "latent_image": ["30", 0], "denoise": 1.0,
+            },
+        },
+        "41": {"class_type": "VAEDecode", "inputs": {"samples": ["40", 0], "vae": ["1", 2]}},
+        "42": {"class_type": "ImageCrop", "inputs": {"image": ["41", 0], "width": 512, "height": 512, "x": 0, "y": 0}},
+        "43": {"class_type": "SaveImage", "inputs": {"images": ["42", 0], "filename_prefix": "core-ok"}},
+    }
+    info = {
+        "CheckpointLoaderSimple": {"input": {"required": {"ckpt_name": [["m.safetensors"]]}}, "output": ["MODEL", "CLIP", "VAE"]},
+        "CLIPSetLastLayer": {"input": {"required": {"clip": ["CLIP"], "stop_at_clip_layer": ["INT"]}}, "output": ["CLIP"]},
+        "CLIPTextEncode": {"input": {"required": {"text": ["STRING"], "clip": ["CLIP"]}}, "output": ["CONDITIONING"]},
+        "ConditioningConcat": {"input": {"required": {"conditioning_to": ["CONDITIONING"], "conditioning_from": ["CONDITIONING"]}}, "output": ["CONDITIONING"]},
+        "EmptySD3LatentImage": {"input": {"required": {"width": ["INT"], "height": ["INT"], "batch_size": ["INT"]}}, "output": ["LATENT"]},
+        "KSampler": {
+            "input": {
+                "required": {
+                    "model": ["MODEL"], "seed": ["INT"], "steps": ["INT"], "cfg": ["FLOAT"],
+                    "sampler_name": [["euler"]], "scheduler": [["normal"]],
+                    "positive": ["CONDITIONING"], "negative": ["CONDITIONING"],
+                    "latent_image": ["LATENT"], "denoise": ["FLOAT"],
+                }
+            },
+            "output": ["LATENT"],
+        },
+        "VAEDecode": {"input": {"required": {"samples": ["LATENT"], "vae": ["VAE"]}}, "output": ["IMAGE"]},
+        "ImageCrop": {"input": {"required": {"image": ["IMAGE"], "width": ["INT"], "height": ["INT"], "x": ["INT"], "y": ["INT"]}}, "output": ["IMAGE"]},
+        "SaveImage": {"input": {"required": {"images": ["IMAGE"], "filename_prefix": ["STRING"]}}, "output": ["IMAGE"]},
+    }
+    params = {
+        "prompt": {"type": "string", "binding": {"node": "20", "input": "text"}, "default": "demo"},
+        "seed": {"type": "integer", "binding": {"node": "40", "input": "seed"}, "default": 1, "min": 0, "max": 9999},
+    }
+    registry, wf_id = _publish_fixture_with_graph(tmp_path / "core_ok", graph, info, key="core-ok", parameters=params)
+    assert registry.publish("owner", wf_id, confirmed=True)["state"] == "published"
+
+    # Cloud API nodes, GLSLShader, and third-party custom nodes must still be rejected with clear diagnostics.
+    for disallowed_class in ("GLSLShader", "OpenAIDalle3", "KlingTextToVideoNode", "ImpactWildcardProcessor"):
+        bad_graph = copy.deepcopy(graph)
+        bad_info = copy.deepcopy(info)
+        bad_graph["99"] = {"class_type": disallowed_class, "inputs": {"image": ["42", 0]}}
+        bad_info[disallowed_class] = {"input": {"required": {"image": ["IMAGE"]}}, "output": ["IMAGE"]}
+        bad_reg, bad_id = _publish_fixture_with_graph(
+            tmp_path / disallowed_class, bad_graph, bad_info, key="bad", parameters=params
+        )
+        with pytest.raises(ValueError, match=disallowed_class):
+            bad_reg.publish("owner", bad_id, confirmed=True)

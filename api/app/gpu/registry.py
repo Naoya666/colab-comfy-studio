@@ -8,6 +8,7 @@ import re
 import time
 from pathlib import Path
 
+from .comfy_core_nodes import COMFYUI_CORE_NODE_ALLOWLIST
 from .manifest import digest, validate_manifest
 from .repository import Repository
 
@@ -15,60 +16,17 @@ _TEMPLATE_DIR = Path(__file__).with_name("templates") / "demo-mock"
 _SEMVER = re.compile(r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$")
 # Real publication is intentionally narrower than static validation.  This is
 # a fixed review boundary, not a client-provided allowlist.
-_PUBLISH_NODE_ALLOWLIST = {
-    "MinimaxH3LatentUpscaler3DRefineHandoff",  # pinned + reviewed custom node (runtime_worker.REVIEWED_CUSTOM_NODES)
-    "CheckpointLoaderSimple",
-    "LoraLoader",
-    "DualCLIPLoader",
-    "TripleCLIPLoader",
-    "CLIPVisionLoader",
-    "ControlNetLoader",
-    "UpscaleModelLoader",
-    "ControlNetApply",
-    "ControlNetApplyAdvanced",
-    "CLIPTextEncode",
-    "KSampler",
-    "VAEDecode",
-    "VAEEncode",
-    "SaveImage",
-    "SaveVideo",
-    "EmptyLatentImage",
-    "LoadImage",
-    "ConditioningCombine",
-    "ConditioningAverage",
-    "LatentUpscale",
-    "UpscaleModel",
-    # ComfyUI core nodes used by the reviewed MOSS-Image workflow (checked against v0.43.2 object_info).
-    "UNETLoader",
-    "CLIPLoader",
-    "VAELoader",
-    "ModelSamplingAuraFlow",
-    "EmptyFlux2LatentImage",
-    # Added for the Krea-2 Turbo + MOSS dual-sampling workflow (also core nodes in v0.43.2).
-    "ConditioningZeroOut",
-    "PrimitiveStringMultiline",
-    # Added for the MiniMax H3 image-to-video workflow (core nodes in ComfyUI v0.43.2).
-    "MiniMaxH3ImageToVideo",
-    "LoraLoaderModelOnly",
-    "KSamplerSelect",
-    "BasicScheduler",
-    "RandomNoise",
-    "BasicGuider",
-    "SamplerCustomAdvanced",
-    "VAEDecodeAudio",
-    "CreateVideo",
-    "MiniMaxH3ReferenceToVideo",
-    "MiniMaxH3SigmaShift",
-    "ConditioningKrea2Rebalance",
-    # Added for the Anima Aesthetic two-pass workflow (core nodes in ComfyUI v0.43.2).
-    "KSamplerAdvanced",
-    "ImageUpscaleWithModel",
-    "ImageScaleBy",
-    # Added for dual-model Anima × Illustrious 2x tiled-VAE workflows (core nodes in ComfyUI v0.43.2).
-    "StringConcatenate",
-    "VAEEncodeTiled",
-    "VAEDecodeTiled",
-}
+# Covers all audited ComfyUI built-in core nodes (nodes.py + comfy_extras,
+# excluding GLSLShader and comfy_api_nodes) plus pinned reviewed custom nodes
+# and legacy core aliases.
+_REVIEWED_CUSTOM_NODE_ALLOWLIST = frozenset(
+    {
+        "MinimaxH3LatentUpscaler3DRefineHandoff",  # pinned + reviewed custom node (runtime_worker.REVIEWED_CUSTOM_NODES)
+        "ConditioningKrea2Rebalance",  # pinned + reviewed custom node (runtime_worker.REVIEWED_CUSTOM_NODES)
+        "UpscaleModel",  # legacy alias retained for compatibility
+    }
+)
+_PUBLISH_NODE_ALLOWLIST = COMFYUI_CORE_NODE_ALLOWLIST | _REVIEWED_CUSTOM_NODE_ALLOWLIST
 
 
 class Registry:
@@ -337,8 +295,9 @@ class Registry:
             classes = {
                 node.get("class_type") for node in row.get("api_graph", {}).values() if isinstance(node, dict)
             }
-            if not classes.issubset(_PUBLISH_NODE_ALLOWLIST):
-                raise ValueError("真实workflow包含未通过固定allowlist审查的节点")
+            disallowed = sorted(str(c) for c in classes if c not in _PUBLISH_NODE_ALLOWLIST)
+            if disallowed:
+                raise ValueError(f"真实workflow包含未通过固定allowlist审查的节点: {', '.join(disallowed)}")
         for sibling in self.workflows(owner_id):
             if sibling.get("workflow_key") == row.get("workflow_key") and sibling.get("active"):
                 self.repo.update("workflows", sibling["id"], {"active": False}, owner_id)
