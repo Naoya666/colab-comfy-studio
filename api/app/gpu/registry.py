@@ -64,6 +64,10 @@ _PUBLISH_NODE_ALLOWLIST = {
     "KSamplerAdvanced",
     "ImageUpscaleWithModel",
     "ImageScaleBy",
+    # Added for dual-model Anima × Illustrious 2x tiled-VAE workflows (core nodes in ComfyUI v0.43.2).
+    "StringConcatenate",
+    "VAEEncodeTiled",
+    "VAEDecodeTiled",
 }
 
 

@@ -263,7 +263,7 @@ def test_registry_bootstrap_is_idempotent_under_concurrency(tmp_path):
     assert len([row for row in registry.workflows("owner") if row["workflow_key"] == "demo-mock"]) == 1
 
 
-def _publish_fixture_with_graph(tmp_path, graph, info, key="anima-hires"):
+def _publish_fixture_with_graph(tmp_path, graph, info, key="anima-hires", parameters=None):
     from app import review_routes
 
     repo = Repository(_store(tmp_path))
@@ -283,7 +283,7 @@ def _publish_fixture_with_graph(tmp_path, graph, info, key="anima-hires"):
         "workflow_key": key,
         "model_id": "real",
         "version": "1.0.0",
-        "parameters": {
+        "parameters": parameters or {
             "prompt": {"type": "string", "binding": {"node": "20", "input": "text"}, "default": "demo"},
             "seed": {"type": "integer", "binding": {"node": "40", "input": "noise_seed"}, "default": 1, "min": 0, "max": 9999},
         },
@@ -407,5 +407,110 @@ def test_registry_allows_core_two_pass_upscale_nodes_and_rejects_glsl_and_custom
         bad_graph["99"] = {"class_type": disallowed_class, "inputs": {"image": ["61", 0]}}
         bad_info[disallowed_class] = {"input": {"required": {"image": ["IMAGE"]}}, "output": ["IMAGE"]}
         bad_reg, bad_id = _publish_fixture_with_graph(tmp_path / disallowed_class.replace(" ", "_"), bad_graph, bad_info, key="bad")
+        with pytest.raises(ValueError, match="allowlist"):
+            bad_reg.publish("owner", bad_id, confirmed=True)
+
+
+def test_registry_allows_core_string_concatenate_and_tiled_vae_nodes_and_rejects_third_party(tmp_path):
+    graph = {
+        "1": {"class_type": "PrimitiveStringMultiline", "inputs": {"value": "1girl, sunlit bookstore"}},
+        "2": {"class_type": "UNETLoader", "inputs": {"unet_name": "m.safetensors", "weight_dtype": "default"}},
+        "3": {"class_type": "CLIPLoader", "inputs": {"clip_name": "c.safetensors", "type": "stable_diffusion", "device": "default"}},
+        "4": {"class_type": "VAELoader", "inputs": {"vae_name": "v.safetensors"}},
+        "5": {"class_type": "StringConcatenate", "inputs": {"string_a": "masterpiece", "string_b": ["1", 0], "delimiter": ", "}},
+        "20": {"class_type": "CLIPTextEncode", "inputs": {"text": ["5", 0], "clip": ["3", 0]}},
+        "21": {"class_type": "CLIPTextEncode", "inputs": {"text": "worst quality", "clip": ["3", 0]}},
+        "30": {"class_type": "EmptyLatentImage", "inputs": {"width": 1216, "height": 832, "batch_size": 1}},
+        "40": {
+            "class_type": "KSampler",
+            "inputs": {
+                "model": ["2", 0], "seed": 1, "steps": 12, "cfg": 1.0,
+                "sampler_name": "er_sde", "scheduler": "sgm_uniform",
+                "positive": ["20", 0], "negative": ["21", 0],
+                "latent_image": ["30", 0], "denoise": 1.0,
+            },
+        },
+        "41": {"class_type": "VAEDecode", "inputs": {"samples": ["40", 0], "vae": ["4", 0]}},
+        "50": {"class_type": "UpscaleModelLoader", "inputs": {"model_name": "4x-AnimeSharp.pth"}},
+        "51": {"class_type": "ImageUpscaleWithModel", "inputs": {"upscale_model": ["50", 0], "image": ["41", 0]}},
+        "52": {"class_type": "ImageScaleBy", "inputs": {"image": ["51", 0], "upscale_method": "lanczos", "scale_by": 0.5}},
+        "53": {
+            "class_type": "VAEEncodeTiled",
+            "inputs": {"pixels": ["52", 0], "vae": ["4", 0], "tile_size": 512, "overlap": 64, "temporal_size": 64, "temporal_overlap": 8},
+        },
+        "60": {
+            "class_type": "KSampler",
+            "inputs": {
+                "model": ["2", 0], "seed": 2, "steps": 8, "cfg": 1.0,
+                "sampler_name": "euler_ancestral", "scheduler": "normal",
+                "positive": ["20", 0], "negative": ["21", 0],
+                "latent_image": ["53", 0], "denoise": 0.2,
+            },
+        },
+        "61": {
+            "class_type": "VAEDecodeTiled",
+            "inputs": {"samples": ["60", 0], "vae": ["4", 0], "tile_size": 512, "overlap": 64, "temporal_size": 64, "temporal_overlap": 8},
+        },
+        "62": {"class_type": "SaveImage", "inputs": {"images": ["61", 0], "filename_prefix": "Anima-Illustrious-Fresh1"}},
+    }
+    info = {
+        "PrimitiveStringMultiline": {"input": {"required": {"value": ["STRING"]}}, "output": ["STRING"]},
+        "UNETLoader": {"input": {"required": {"unet_name": [["m.safetensors"]], "weight_dtype": [["default"]]}}, "output": ["MODEL"]},
+        "CLIPLoader": {"input": {"required": {"clip_name": [["c.safetensors"]], "type": [["stable_diffusion"]]}, "optional": {"device": [["default"]]}}, "output": ["CLIP"]},
+        "VAELoader": {"input": {"required": {"vae_name": [["v.safetensors"]]}}, "output": ["VAE"]},
+        "StringConcatenate": {"input": {"required": {"string_a": ["STRING"], "string_b": ["STRING"], "delimiter": ["STRING"]}}, "output": ["STRING"]},
+        "CLIPTextEncode": {"input": {"required": {"text": ["STRING"], "clip": ["CLIP"]}}, "output": ["CONDITIONING"]},
+        "EmptyLatentImage": {"input": {"required": {"width": ["INT"], "height": ["INT"], "batch_size": ["INT"]}}, "output": ["LATENT"]},
+        "KSampler": {
+            "input": {
+                "required": {
+                    "model": ["MODEL"], "seed": ["INT"], "steps": ["INT"], "cfg": ["FLOAT"],
+                    "sampler_name": [["er_sde", "euler_ancestral"]], "scheduler": [["sgm_uniform", "normal"]],
+                    "positive": ["CONDITIONING"], "negative": ["CONDITIONING"],
+                    "latent_image": ["LATENT"], "denoise": ["FLOAT"],
+                }
+            },
+            "output": ["LATENT"],
+        },
+        "VAEDecode": {"input": {"required": {"samples": ["LATENT"], "vae": ["VAE"]}}, "output": ["IMAGE"]},
+        "UpscaleModelLoader": {"input": {"required": {"model_name": [["4x-AnimeSharp.pth"]]}}, "output": ["UPSCALE_MODEL"]},
+        "ImageUpscaleWithModel": {"input": {"required": {"upscale_model": ["UPSCALE_MODEL"], "image": ["IMAGE"]}}, "output": ["IMAGE"]},
+        "ImageScaleBy": {"input": {"required": {"image": ["IMAGE"], "upscale_method": [["lanczos"]], "scale_by": ["FLOAT"]}}, "output": ["IMAGE"]},
+        "VAEEncodeTiled": {
+            "input": {"required": {"pixels": ["IMAGE"], "vae": ["VAE"], "tile_size": ["INT"], "overlap": ["INT"], "temporal_size": ["INT"], "temporal_overlap": ["INT"]}},
+            "output": ["LATENT"],
+        },
+        "VAEDecodeTiled": {
+            "input": {"required": {"samples": ["LATENT"], "vae": ["VAE"], "tile_size": ["INT"], "overlap": ["INT"], "temporal_size": ["INT"], "temporal_overlap": ["INT"]}},
+            "output": ["IMAGE"],
+        },
+        "SaveImage": {"input": {"required": {"images": ["IMAGE"], "filename_prefix": ["STRING"]}}, "output": ["IMAGE"]},
+    }
+    params = {
+        "prompt": {"type": "string", "binding": {"node": "1", "input": "value"}, "default": "1girl, sunlit bookstore"},
+        "seed": {"type": "integer", "binding": {"node": "40", "input": "seed"}, "default": 1, "min": 0, "max": 9999},
+    }
+    registry, wf_id = _publish_fixture_with_graph(
+        tmp_path / "ok",
+        graph,
+        info,
+        key="anima-illustrious-fresh1-hires",
+        parameters=params,
+    )
+    published = registry.publish("owner", wf_id, confirmed=True)
+    assert published["state"] == "published"
+
+    for disallowed_class in ("UltimateSDUpscale", "StringFunction|pysssss", "DetailerForEachPipe"):
+        bad_graph = copy.deepcopy(graph)
+        bad_info = copy.deepcopy(info)
+        bad_graph["99"] = {"class_type": disallowed_class, "inputs": {"image": ["61", 0]}}
+        bad_info[disallowed_class] = {"input": {"required": {"image": ["IMAGE"]}}, "output": ["IMAGE"]}
+        bad_reg, bad_id = _publish_fixture_with_graph(
+            tmp_path / disallowed_class.replace("|", "_"),
+            bad_graph,
+            bad_info,
+            key="bad",
+            parameters=params,
+        )
         with pytest.raises(ValueError, match="allowlist"):
             bad_reg.publish("owner", bad_id, confirmed=True)
