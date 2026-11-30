@@ -68,6 +68,38 @@ assert.match(failedDetail, /32\.9 秒/);
 assert.match(failedDetail, /已确认远端未创建实例，租约已释放/);
 assert.equal((failedDetail.match(/失败诊断/g) || []).length, 1);
 
+const reconciling503Detail = renderDetail({
+  ...base,
+  state: 'cleanup_pending',
+  error_code: 'colab_upstream_unavailable',
+  error_message: 'Colab 服务端暂时不可用（HTTP 503，等待 30.1s）',
+  error_details: {
+    error_code: 'colab_upstream_unavailable',
+    category: 'upstream',
+    phase: 'assign_post',
+    http_status: 503,
+    elapsed_seconds: 30.1,
+    reconciling: true,
+  },
+});
+assert.match(reconciling503Detail, /503 短缓冲约 5 秒/);
+
+const reconcilingTimeoutDetail = renderDetail({
+  ...base,
+  state: 'cleanup_pending',
+  error_code: 'colab_assign_timeout',
+  error_message: '等待 Colab 分配响应超时（60.0s）',
+  error_details: {
+    error_code: 'colab_assign_timeout',
+    category: 'timeout',
+    phase: 'assign_post',
+    timeout_kind: 'read',
+    elapsed_seconds: 60.0,
+    reconciling: true,
+  },
+});
+assert.match(reconcilingTimeoutDetail, /约 60 秒窗口/);
+
 const legacyDetail = renderDetail({
   ...base,
   state: 'failed',

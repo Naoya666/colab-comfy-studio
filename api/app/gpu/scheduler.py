@@ -17,11 +17,11 @@ from app.common import APIError
 from . import ccu
 from .colab import (
     RUNTIME_MISSING,
-    TUNNEL_RECONCILE_WINDOW_SECONDS,
     ColabAllocationError,
     ColabError,
     GoogleColabProvider,
     runtime_status,
+    tunnel_reconcile_ready_at,
 )
 from .compute import (
     ComputeError,
@@ -610,20 +610,8 @@ class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin):
 
     @staticmethod
     def _tunnel_reconcile_ready_at(lease: dict | None) -> float | None:
-        if not isinstance(lease, dict):
-            return None
-        if (
-            lease.get("tunnel_nbh")
-            and not lease.get("tunnel_endpoint")
-            and int(lease.get("create_attempts") or 0) > 0
-            and not lease.get("operation_done")
-            and lease.get("create_started") is not None
-        ):
-            try:
-                return float(lease["create_started"]) + TUNNEL_RECONCILE_WINDOW_SECONDS + 0.5
-            except (TypeError, ValueError):
-                return None
-        return None
+        ready_at = tunnel_reconcile_ready_at(lease, require_nbh=True)
+        return (ready_at + 0.5) if ready_at is not None else None
 
     def _cleanup_retry_next_epoch(self, lease: dict | None, attempts: int) -> tuple[float, bool]:
         now = self.clock()
@@ -831,10 +819,16 @@ class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin):
                 attempt=attempts,
             )
             safe_msg = self._safe_error(exc)
+            now_fail = self.clock()
             self._update(
                 "leases",
                 lease["id"],
-                {"last_create_error": safe_msg, "last_create_diagnostics": diag, "last_seen": self.clock()},
+                {
+                    "last_create_error": safe_msg,
+                    "last_create_diagnostics": diag,
+                    "last_create_failed_at": now_fail,
+                    "last_seen": now_fail,
+                },
                 job.get("owner_id"),
             )
             if not exc.remote_state_unknown:
@@ -892,10 +886,16 @@ class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin):
                 attempt=attempts,
             )
             safe_msg = self._safe_error(exc)
+            now_fail = self.clock()
             self._update(
                 "leases",
                 lease["id"],
-                {"last_create_error": safe_msg, "last_create_diagnostics": diag, "last_seen": self.clock()},
+                {
+                    "last_create_error": safe_msg,
+                    "last_create_diagnostics": diag,
+                    "last_create_failed_at": now_fail,
+                    "last_seen": now_fail,
+                },
                 job.get("owner_id"),
             )
             recovered = self._recover_unknown_create(job, lease, provider)
@@ -923,6 +923,7 @@ class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin):
             "handle": handle,
             "last_create_error": None,
             "last_create_diagnostics": None,
+            "last_create_failed_at": None,
             "last_seen": now_alloc,
         }
         if lease.get("vm_allocated_at") is None:

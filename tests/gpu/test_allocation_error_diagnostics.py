@@ -5,7 +5,11 @@ from __future__ import annotations
 import httpx
 import pytest
 from app.db import Store
-from app.gpu.colab import GoogleColabProvider
+from app.gpu.colab import (
+    TUNNEL_RECONCILE_503_GRACE_SECONDS,
+    TUNNEL_RECONCILE_WINDOW_SECONDS,
+    GoogleColabProvider,
+)
 from app.gpu.compute import GpuConfig
 from app.gpu.google import GoogleOAuthError
 from app.gpu.instances import lease_allocation_unconfirmed
@@ -82,7 +86,7 @@ def _drive_until(scheduler, repo, job_id, stop_states, *, limit=15):
     return repo.get("jobs", job_id, "owner")
 
 
-def test_tunnel_post_503_preserves_60s_reconciliation_root_cause_and_aligned_backoff(monkeypatch):
+def test_tunnel_post_503_uses_short_grace_reconciliation_and_aligned_backoff(monkeypatch):
     calls = []
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -92,6 +96,7 @@ def test_tunnel_post_503_preserves_60s_reconciliation_root_cause_and_aligned_bac
         if request.url.path == "/tun/m/assign" and request.method == "GET":
             return httpx.Response(200, json={"token": "xsrf-503", "nbh": request.url.params["nbh"]})
         if request.url.path == "/tun/m/assign" and request.method == "POST":
+            clock["now"] += 30.0
             return httpx.Response(503, text="upstream busy")
         if request.url.path == "/tun/m/assignments":
             return httpx.Response(200, json={"assignments": []})
@@ -99,7 +104,7 @@ def test_tunnel_post_503_preserves_60s_reconciliation_root_cause_and_aligned_bac
 
     repo, scheduler, clock, job_id, client = _setup_tunnel_env(monkeypatch, handler)
     try:
-        # Advance through validating -> waiting_for_capacity -> allocating (503) -> cleaning_up -> cleanup_pending.
+        # Advance through validating -> waiting_for_capacity -> allocating (30s 503) -> cleaning_up -> cleanup_pending.
         pending = _drive_until(scheduler, repo, job_id, {"cleanup_pending", "failed"})
         assert pending["state"] == "cleanup_pending"
         # First-tick attribution: real HTTP 503 root cause is preserved (never overwritten by gpu_allocation_aborted).
@@ -110,22 +115,23 @@ def test_tunnel_post_503_preserves_60s_reconciliation_root_cause_and_aligned_bac
         assert pending["error_details"]["reconciling"] is True
         assert pending["error_details"]["elapsed_seconds"] is not None
 
-        # Instance must NOT be retained idle; backoff must align directly to create_started + 60.5s.
+        # Instance must NOT be retained idle; 503 backoff aligns to failed_at + 5s grace (+0.5s), not create_started + 60.5s.
         lease = repo.get("leases", pending["lease_id"], "owner")
         inst = repo.get("instances", pending["instance_id"], "owner")
         assert inst["state"] == "releasing"
         assert lease["state"] == "cleanup_pending"
-        expected_ready = float(lease["create_started"]) + 60.5
+        expected_ready = float(lease["last_create_failed_at"]) + TUNNEL_RECONCILE_503_GRACE_SECONDS + 0.5
+        assert abs(expected_ready - (float(lease["create_started"]) + 30.0 + TUNNEL_RECONCILE_503_GRACE_SECONDS + 0.5)) < 0.01
         assert abs(float(lease["cleanup_next_epoch"]) - expected_ready) < 0.01
 
-        # Ticking before the 60s window expires does not spam delete attempts or network calls.
+        # Ticking before the 5s grace expires does not spam delete attempts or network calls.
         calls_before = len(calls)
-        clock["now"] = expected_ready - 5.0
+        clock["now"] = expected_ready - 2.0
         scheduler.tick()
         assert len(calls) == calls_before
         assert repo.get("leases", lease["id"], "owner")["delete_attempts"] == 1
 
-        # Right at the aligned 60s window, reconciliation confirms unassigned and finalizes cleanly.
+        # Right at the aligned 5s grace window, reconciliation confirms unassigned and finalizes cleanly.
         clock["now"] = expected_ready
         done = _drive_until(scheduler, repo, job_id, {"failed"})
         assert done["state"] == "failed"
@@ -134,6 +140,69 @@ def test_tunnel_post_503_preserves_60s_reconciliation_root_cause_and_aligned_bac
         assert done["error_details"]["reconciliation_result"] == "confirmed_unassigned"
         assert repo.get("leases", lease["id"], "owner")["state"] == "deleted"
         assert repo.get("instances", inst["id"], "owner")["state"] == "deleted"
+    finally:
+        client.close()
+
+
+def test_tunnel_post_502_keeps_full_60s_reconciliation_window(monkeypatch):
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append((request.method, request.url.path))
+        if request.url.path == "/tun/m/ccu-info":
+            return httpx.Response(200, json={"eligibleGpus": ["L4"], "currentBalance": 100})
+        if request.url.path == "/tun/m/assign" and request.method == "GET":
+            return httpx.Response(200, json={"token": "xsrf-502", "nbh": request.url.params["nbh"]})
+        if request.url.path == "/tun/m/assign" and request.method == "POST":
+            clock["now"] += 10.0
+            return httpx.Response(502, text="bad gateway")
+        if request.url.path == "/tun/m/assignments":
+            return httpx.Response(200, json={"assignments": []})
+        raise AssertionError(f"unexpected {request.method} {request.url.path}")
+
+    repo, scheduler, clock, job_id, client = _setup_tunnel_env(monkeypatch, handler)
+    try:
+        pending = _drive_until(scheduler, repo, job_id, {"cleanup_pending", "failed"})
+        assert pending["state"] == "cleanup_pending"
+        assert pending["error_details"]["http_status"] == 502
+        lease = repo.get("leases", pending["lease_id"], "owner")
+        expected_ready = float(lease["create_started"]) + TUNNEL_RECONCILE_WINDOW_SECONDS + 0.5
+        assert abs(float(lease["cleanup_next_epoch"]) - expected_ready) < 0.01
+
+        calls_before = len(calls)
+        clock["now"] = float(lease["last_create_failed_at"]) + TUNNEL_RECONCILE_503_GRACE_SECONDS + 5.0
+        scheduler.tick()
+        assert len(calls) == calls_before
+
+        clock["now"] = expected_ready
+        done = _drive_until(scheduler, repo, job_id, {"failed"})
+        assert done["state"] == "failed"
+        assert done["error_details"]["reconciliation_result"] == "confirmed_unassigned"
+    finally:
+        client.close()
+
+
+def test_tunnel_post_503_slow_response_caps_reconcile_at_60s_window(monkeypatch):
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/tun/m/ccu-info":
+            return httpx.Response(200, json={"eligibleGpus": ["L4"], "currentBalance": 100})
+        if request.url.path == "/tun/m/assign" and request.method == "GET":
+            return httpx.Response(200, json={"token": "xsrf-503-slow", "nbh": request.url.params["nbh"]})
+        if request.url.path == "/tun/m/assign" and request.method == "POST":
+            clock["now"] += 58.0
+            return httpx.Response(503, text="upstream busy")
+        if request.url.path == "/tun/m/assignments":
+            return httpx.Response(200, json={"assignments": []})
+        raise AssertionError(f"unexpected {request.method} {request.url.path}")
+
+    repo, scheduler, clock, job_id, client = _setup_tunnel_env(monkeypatch, handler)
+    try:
+        pending = _drive_until(scheduler, repo, job_id, {"cleanup_pending", "failed"})
+        assert pending["state"] == "cleanup_pending"
+        lease = repo.get("leases", pending["lease_id"], "owner")
+        # 58s + 5s = 63s, capped at 60s (+0.5s scheduler alignment).
+        expected_ready = float(lease["create_started"]) + TUNNEL_RECONCILE_WINDOW_SECONDS + 0.5
+        assert abs(float(lease["cleanup_next_epoch"]) - expected_ready) < 0.01
     finally:
         client.close()
 

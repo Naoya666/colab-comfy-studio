@@ -260,7 +260,7 @@ export function AllocationRetrySettings({
             </label>
           </div>
           <p className="muted small">
-            重试间隔从上次发起申请起算，已消耗的请求与 60s 旧租约核验时间会自动抵扣，不重复叠加；遇到明确无卡秒拒时仍会补足冷却以防触发 429。
+            重试间隔从上次发起申请起算，已消耗的请求与旧租约核验时间（HTTP 503 约 5s 短缓冲，超时/断连约 60s）会自动抵扣，不重复叠加；遇到明确无卡秒拒时仍会补足冷却以防触发 429。
           </p>
 
           {canEdit && (

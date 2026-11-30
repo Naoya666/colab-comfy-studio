@@ -24,6 +24,54 @@ KEEPALIVE_INTERVAL_SECONDS = 60.0
 KEEPALIVE_RETRY_SECONDS = 30.0
 KERNEL_EXEC_INTERVAL_SECONDS = 240.0
 TUNNEL_RECONCILE_WINDOW_SECONDS = 60.0
+TUNNEL_RECONCILE_503_GRACE_SECONDS = 5.0
+
+
+def tunnel_reconcile_ready_at(lease: dict | None, *, require_nbh: bool = True) -> float | None:
+    """Return the epoch when an unknown CLI-tunnel assign POST may be reconciled via read-only GETs.
+
+    - For explicit HTTP 503 during ``assign_post``: wait a short 5s grace window after the 503 response
+      (capped at ``create_started + 60s``), then verify via ``nbh`` GET + assignments list.
+    - For all other unknown failures (ReadTimeout, TCP/proxy disconnect, 500/502/504, invalid response):
+      keep the full 60s window from ``create_started`` to guard against late remote provisioning.
+    """
+    if not isinstance(lease, dict):
+        return None
+    if require_nbh and not lease.get("tunnel_nbh"):
+        return None
+    if (
+        lease.get("tunnel_endpoint")
+        or int(lease.get("create_attempts") or 0) <= 0
+        or lease.get("operation_done")
+        or lease.get("create_started") is None
+    ):
+        return None
+    try:
+        create_started = float(lease["create_started"])
+    except (TypeError, ValueError):
+        return None
+    default_ready = create_started + TUNNEL_RECONCILE_WINDOW_SECONDS
+    diag = lease.get("last_create_diagnostics")
+    if (
+        isinstance(diag, dict)
+        and diag.get("phase") == "assign_post"
+        and diag.get("http_status") == 503
+    ):
+        failed_at: float | None = None
+        raw_failed = lease.get("last_create_failed_at")
+        if raw_failed is not None:
+            try:
+                failed_at = float(raw_failed)
+            except (TypeError, ValueError):
+                failed_at = None
+        if failed_at is None and diag.get("elapsed_seconds") is not None:
+            try:
+                failed_at = create_started + max(0.0, float(diag["elapsed_seconds"]))
+            except (TypeError, ValueError):
+                failed_at = None
+        if failed_at is not None:
+            return min(default_ready, max(create_started, failed_at + TUNNEL_RECONCILE_503_GRACE_SECONDS))
+    return default_ready
 
 _SAFE_OUTCOME = re.compile(r"^[A-Z0-9_]{1,64}$")
 _TUNNEL_OUTCOME_NUMERIC = {
@@ -893,6 +941,23 @@ class GoogleColabProvider:
                 "owner_id": self.owner_id,
             }
         except ColabError as exc:
+            if (
+                exc.remote_state_unknown
+                and exc.phase == "assign_post"
+                and exc.http_status == 503
+                and lease.get("id")
+                and self.store is not None
+                and hasattr(self.store, "update")
+            ):
+                self.store.update(
+                    "leases",
+                    lease["id"],
+                    {
+                        "last_create_diagnostics": exc.to_diagnostics(),
+                        "last_create_failed_at": time.time(),
+                    },
+                    self.owner_id,
+                )
             logger.warning(
                 "colab_create_failed job=%s lease=%s phase=%s code=%s category=%s http_status=%s timeout=%s outcome=%s elapsed_s=%s unknown=%s retryable=%s",
                 job_id,
@@ -944,7 +1009,8 @@ class GoogleColabProvider:
         if lease.get("tunnel_endpoint") or lease.get("operation_done") or not lease.get("create_attempts"):
             return lease
         # Do not interpret an empty list while the original POST may still run.
-        if time.time() - float(lease.get("create_started") or time.time()) < TUNNEL_RECONCILE_WINDOW_SECONDS:
+        ready_at = tunnel_reconcile_ready_at(lease, require_nbh=False)
+        if ready_at is None or time.time() < ready_at:
             return lease
         params = lease.get("tunnel_assign_params")
         if not params:

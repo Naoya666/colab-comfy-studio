@@ -11,7 +11,12 @@ from app.compute_routes import router as compute_router
 from app.config import settings
 from app.db import Store
 from app.gpu import allocation_retry, native
-from app.gpu.colab import TUNNEL_RECONCILE_WINDOW_SECONDS, ColabAllocationError, ColabError
+from app.gpu.colab import (
+    TUNNEL_RECONCILE_503_GRACE_SECONDS,
+    TUNNEL_RECONCILE_WINDOW_SECONDS,
+    ColabAllocationError,
+    ColabError,
+)
 from app.gpu.compute import GpuConfig, MockGPUExecutor
 from app.gpu.repository import Repository
 from app.gpu.scheduler import Scheduler
@@ -87,7 +92,14 @@ class ScriptedColabProvider:
                         if lease.get("create_started") is not None:
                             create_started = float(lease["create_started"])
                         self.repo.update("leases", lease["id"], {"tunnel_nbh": f"nbh-{request_id}"}, "owner")
-                self._reconcile_until[runtime_id] = create_started + TUNNEL_RECONCILE_WINDOW_SECONDS + 0.5
+                if getattr(exc, "phase", None) == "assign_post" and getattr(exc, "http_status", None) == 503:
+                    ready = min(
+                        create_started + TUNNEL_RECONCILE_WINDOW_SECONDS,
+                        self.clock() + TUNNEL_RECONCILE_503_GRACE_SECONDS,
+                    )
+                    self._reconcile_until[runtime_id] = ready + 0.5
+                else:
+                    self._reconcile_until[runtime_id] = create_started + TUNNEL_RECONCILE_WINDOW_SECONDS + 0.5
                 if action.get("late_runtime"):
                     self._late_runtime.add(runtime_id)
             raise exc
@@ -566,7 +578,7 @@ def test_account_auth_error_excludes_bad_account_and_continues_on_healthy_accoun
         store.engine.dispose()
 
 
-def test_unknown_503_waits_60s_reconciliation_and_deletes_late_runtime_before_retry(monkeypatch):
+def test_unknown_503_waits_short_grace_reconciliation_and_deletes_late_runtime_before_retry(monkeypatch):
     store, repo = _make_store()
     clock = FakeClock()
     monkeypatch.setattr(allocation_retry.random, "uniform", lambda a, b: 0.0)
@@ -617,16 +629,125 @@ def test_unknown_503_waits_60s_reconciliation_and_deletes_late_runtime_before_re
         # Late runtime from attempt 1 MUST have been deleted (never adopted) before attempt 2 started!
         assert len(deleted) == 1
         assert events == [("acc-a", "L4:SHAPE_STANDARD"), ("acc-a", "T4:SHAPE_STANDARD")]
-        # 60s reconciliation window already exceeds 25s interval -> do NOT stack another 25s on top!
+        # 30s 503 + 5s short grace already exceeds 25s interval -> retries around ~35.5s (not 60s!).
+        elapsed = clock() - t0
+        assert 30.0 + TUNNEL_RECONCILE_503_GRACE_SECONDS <= elapsed < 30.0 + TUNNEL_RECONCILE_503_GRACE_SECONDS + 5.0
+    finally:
+        store.engine.dispose()
+
+
+def test_unknown_read_timeout_still_waits_60s_reconciliation_before_retry(monkeypatch):
+    store, repo = _make_store()
+    clock = FakeClock()
+    monkeypatch.setattr(allocation_retry.random, "uniform", lambda a, b: 0.0)
+    try:
+        _add_account(repo, "acc-a", "主号A")
+        allocation_retry.save_allocation_retry_settings(
+            store,
+            "owner",
+            {"enabled": True, "gpu_pool": [T4_STD], "retry_interval_seconds": 15, "max_retries": 5},
+        )
+        events: list[tuple[str, str]] = []
+        deleted: list[str] = []
+        outcomes = [
+            {
+                "elapsed": 10.0,
+                "error": ColabError(
+                    "assign POST read timeout",
+                    error_code="colab_assign_timeout",
+                    category="timeout",
+                    phase="assign_post",
+                    timeout_kind="read",
+                    remote_state_unknown=True,
+                ),
+                "late_runtime": True,
+            },
+            {"ok": True},
+        ]
+        provider = ScriptedColabProvider(
+            "acc-a",
+            eligible_by_account={"acc-a": [T4_STD, L4_STD]},
+            outcomes=outcomes,
+            events=events,
+            deleted_handles=deleted,
+            clock=clock,
+            repo=repo,
+        )
+        scheduler = Scheduler(
+            repo,
+            provider_factory=lambda job: provider,
+            executor_factory=lambda job: MockGPUExecutor(),
+            config=GpuConfig(enabled=True, real_enabled=True),
+            clock=clock,
+        )
+        job = _make_native_job(repo, spec=L4_STD, account_id="acc-a")
+        t0 = clock()
+        result = _drive_scheduler(scheduler, repo, job["id"], clock, stop_states={"loading", "failed"})
+        assert result["state"] == "loading"
+        assert len(deleted) == 1
+        assert events == [("acc-a", "L4:SHAPE_STANDARD"), ("acc-a", "T4:SHAPE_STANDARD")]
         elapsed = clock() - t0
         assert TUNNEL_RECONCILE_WINDOW_SECONDS <= elapsed < TUNNEL_RECONCILE_WINDOW_SECONDS + 5.0
     finally:
         store.engine.dispose()
 
 
+def test_fast_503_short_grace_still_enforces_minimum_retry_interval(monkeypatch):
+    """A fast 503 (2s + 5s grace = ~7.5s) still respects retry_interval_seconds (e.g. 15s) to avoid 429."""
+    store, repo = _make_store()
+    clock = FakeClock()
+    monkeypatch.setattr(allocation_retry.random, "uniform", lambda a, b: 0.0)
+    try:
+        _add_account(repo, "acc-a", "主号A")
+        allocation_retry.save_allocation_retry_settings(
+            store,
+            "owner",
+            {"enabled": True, "gpu_pool": [T4_STD], "retry_interval_seconds": 15, "max_retries": 5},
+        )
+        events: list[tuple[str, str]] = []
+        outcomes = [
+            {
+                "elapsed": 2.0,
+                "error": ColabError(
+                    "HTTP 503 upstream",
+                    error_code="colab_upstream_unavailable",
+                    category="upstream",
+                    phase="assign_post",
+                    http_status=503,
+                    remote_state_unknown=True,
+                ),
+            },
+            {"ok": True},
+        ]
+        provider = ScriptedColabProvider(
+            "acc-a",
+            eligible_by_account={"acc-a": [T4_STD, L4_STD]},
+            outcomes=outcomes,
+            events=events,
+            deleted_handles=[],
+            clock=clock,
+            repo=repo,
+        )
+        scheduler = Scheduler(
+            repo,
+            provider_factory=lambda job: provider,
+            executor_factory=lambda job: MockGPUExecutor(),
+            config=GpuConfig(enabled=True, real_enabled=True),
+            clock=clock,
+        )
+        job = _make_native_job(repo, spec=L4_STD, account_id="acc-a")
+        t0 = clock()
+        res = _drive_scheduler(scheduler, repo, job["id"], clock, stop_states={"loading", "failed"})
+        assert res["state"] == "loading"
+        elapsed = clock() - t0
+        assert 15.0 <= elapsed < 19.0
+    finally:
+        store.engine.dispose()
+
+
 def test_retry_interval_start_to_start_deduction_across_503_and_fast_denial(monkeypatch):
     """Verify start-to-start interval deduction:
-    1) 503 + 60s reconciliation with interval=90s only waits the remaining ~30s (total ~90s, not 150s).
+    1) 503 (30s) + 5s short grace reconciliation with interval=90s only waits the remaining ~54.5s (total ~90s).
     2) Fast NO_RUNTIMES denial (~2s) with default interval=15s still waits the remaining ~13s (total ~15s) to prevent 429.
     3) Pre-create failure (no lease.create_started) falls back to attempt_started_at for deduction.
     """
@@ -636,7 +757,7 @@ def test_retry_interval_start_to_start_deduction_across_503_and_fast_denial(monk
     try:
         _add_account(repo, "acc-a", "主号A")
 
-        # Case 1: 503 (30s) + 60s reconciliation with interval=90s -> total ~90s (not 60+90=150s)
+        # Case 1: 503 (30s) + 5s short grace reconciliation with interval=90s -> total ~90s
         allocation_retry.save_allocation_retry_settings(
             store,
             "owner",

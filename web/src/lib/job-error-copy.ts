@@ -82,8 +82,12 @@ export function errorTimeoutLabel(timeoutKind: string | null | undefined): strin
 export function errorReconciliationLabel(
   result: string | null | undefined,
   reconciling?: boolean | null,
+  details?: Pick<GpuErrorDetails, 'phase' | 'http_status'> | null,
 ): string {
   if (reconciling === true) {
+    if (details?.phase === 'assign_post' && details?.http_status === 503) {
+      return '等待远端释放确认（503 短缓冲约 5 秒）';
+    }
     return '等待远端释放确认（约 60 秒窗口）';
   }
   const key = String(result || '').trim();
@@ -149,7 +153,7 @@ export function jobErrorRows(job: JobErrorLike | null | undefined): JobErrorRow[
   if (typeof details?.outcome === 'string' && details.outcome.trim()) {
     rows.push({ key: 'outcome', label: '上游拒绝码', value: details.outcome.trim(), mono: true });
   }
-  const reconText = errorReconciliationLabel(details?.reconciliation_result, details?.reconciling);
+  const reconText = errorReconciliationLabel(details?.reconciliation_result, details?.reconciling, details);
   if (reconText) {
     rows.push({ key: 'reconciliation', label: '远端协调', value: reconText });
   }
