@@ -863,4 +863,4 @@ def test_colab_cpu_acquire_fails_cleanly_when_cpu_spec_ineligible(env):
         )
     assert len(provider.created) == 0
     assert all(i["state"] == "deleted" for i in repo.list("instances", owner))
-    assert all(l["state"] == "deleted" for l in repo.list("leases", owner))
+    assert all(lease["state"] == "deleted" for lease in repo.list("leases", owner))

@@ -6,8 +6,6 @@ import copy
 import json
 
 import pytest
-from fastapi.testclient import TestClient
-
 from app.config import settings
 from app.creation_api import check
 from app.db import Store
@@ -22,6 +20,7 @@ from app.gpu.json_prompt import (
 from app.gpu.manifest import bind_parameters, resolve_parameters, validate_manifest
 from app.gpu.repository import Repository
 from app.main import app
+from fastapi.testclient import TestClient
 
 
 def _moss_json_workflow_bundle():

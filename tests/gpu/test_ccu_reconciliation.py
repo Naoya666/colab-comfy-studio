@@ -475,7 +475,7 @@ def test_unknown_allocation_never_opens_session_or_seals_previous_reconciling(tm
     """Unallocated 503/timeout retry must not open a CU session or prematurely seal the prior session."""
     import uuid
 
-    from app.gpu.colab import ColabError, GoogleColabProvider, _uuid_to_web_safe_base64
+    from app.gpu.colab import GoogleColabProvider, _uuid_to_web_safe_base64
     from app.gpu.scheduler import Scheduler
 
     repo = make_repo(tmp_path, "unallocated.db")
@@ -694,10 +694,9 @@ def test_late_discovered_runtime_opens_cu_session_before_delete_and_attributes_s
 
 
 def test_sessions_hide_zero_closed_filter_and_historical_unallocated_archival(tmp_path, monkeypatch):
-    from fastapi.testclient import TestClient
-
     from app.common import current_user, get_store
     from app.main import app
+    from fastapi.testclient import TestClient
 
     repo = make_repo(tmp_path, "filter-archive.db")
     repo.create("accounts", OWNER, {"enabled": True, "provider": "colab"}, record_id="acc-1")

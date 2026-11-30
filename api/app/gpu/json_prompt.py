@@ -140,11 +140,11 @@ def join_prompt_parts(first: str, second: str, separator: str = "comma") -> str:
     if not b:
         return a
     if separator == "newline":
-        return f"{first.rstrip(' \t\r\n')}\n{second.lstrip(' \t\r\n')}"
+        return first.rstrip(" \t\r\n") + "\n" + second.lstrip(" \t\r\n")
     if separator == "space":
         return f"{a} {b}"
     if a.endswith("\n") or b.startswith("\n"):
-        return f"{a.rstrip(' \t')}\n{b.lstrip(' \t')}"
+        return a.rstrip(" \t") + "\n" + b.lstrip(" \t")
     if re.search(r"[,;:]$", a):
         clean_b = re.sub(r"^[,，、;；\s]+", "", b)
         return f"{a} {clean_b}" if clean_b else a
