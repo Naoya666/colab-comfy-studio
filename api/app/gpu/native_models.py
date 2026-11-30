@@ -934,7 +934,7 @@ class LocalModels:
         with self._state_lock:
             self._reserved_bytes.pop(scratch, None)
 
-    def transfer(self, url, target, plan, update, *, drive_token=None):
+    def transfer(self, url, target, plan, update, *, drive_token=None, persist_provenance=False):
         key = hashlib.sha256(str(target).encode()).hexdigest()
         scratch = self.partials / (key + ".partial")
         # Restart only within a transfer unless we can prove the partial's identity.
@@ -1045,7 +1045,7 @@ class LocalModels:
                 with self._state_lock:
                     self.hashes[target] = target_stamp, digest, plan["url"], md5
                 self._save_hash_cache()
-                if plan["url"] and not plan["sha256"]:
+                if plan["url"] and (not plan["sha256"] or persist_provenance):
                     # Only a URL fingerprint is persisted. This lets a ComfyUI process
                     # restart reuse a complete URL-only file on the same instance.
                     provenance = self.partials / (key + ".json")
@@ -1118,49 +1118,54 @@ class LocalModels:
             target_category = split_target[0] if split_target else category_for(target.relative_to(self.model_dir).parts[0])
             if url or drive:
                 filename(target.name, model_type=target_category)
-            if url:
-                if is_controlled_upscale_extension(target.name):
-                    validate_controlled_upscale_source(url, source=plan.get("source_kind"))
-                update(state="downloading", source="external", host=urlsplit(url).hostname)
-                try:
-                    self.transfer(https_url(url), target, plan, update)
-                except DiskSpaceError:
-                    raise
-                except ModelError as exc:
-                    if not plan["sha256"]:
-                        raise
-                    if not drive or drive.get("sha256") != plan["sha256"]:
-                        if not self.config.get("models_folder"):
-                            raise
-                        token = self.drive_token(account)
-                        drive = self.legacy_copy(target, plan, token=token)
-                        if not drive:
-                            raise
-                    update(fallback=str(exc), bytes=0)
-                else:
-                    update(state="ready", integrity="sha256" if plan["sha256"] else "transport")
-                    self._record_model_used(target, plan)
+            # Priority 1: Google Drive (registered drive_file_id or matching legacy Drive copy)
+            try:
+                if not drive and self.config.get("models_folder") and (not url or plan["sha256"]):
+                    token = self.drive_token(account)
+                    drive = self.legacy_copy(target, plan, token=token)
+                if drive:
+                    filename(target.name, model_type=target_category)
+                    file_id = drive["drive_file_id"]
+                    if not isinstance(file_id, str) or not FILE_ID.fullmatch(file_id):
+                        raise ModelError("Drive 文件 ID 无效")
+                    update(state="downloading", source="drive", host=None)
+                    token = token or self.drive_token(drive.get("account") or account)
+                    if not (plan["sha256"] or plan["md5"] or drive.get("sha256") or drive.get("md5")):
+                        meta = self.drive_metadata(file_id, token)
+                        drive = {**drive, **meta}
+                        if plan["size"] and drive["size"] != plan["size"]:
+                            raise ModelError("Drive 文件大小与记录不符，请重新校验模型库")
+                    drive_plan = {
+                        **plan,
+                        "drive": drive,
+                        **{key: plan[key] or drive.get(key) for key in ("sha256", "size", "md5")},
+                    }
+                    self.transfer(
+                        f"https://www.googleapis.com/drive/v3/files/{quote(file_id)}?alt=media",
+                        target,
+                        drive_plan,
+                        update,
+                        drive_token=token,
+                        persist_provenance=bool(plan["url"] and not plan["sha256"]),
+                    )
+                    update(state="ready", integrity="sha256" if drive_plan["sha256"] else "drive_md5")
+                    self._record_model_used(target, drive_plan)
                     return
-            if not drive and self.config.get("models_folder"):
-                token = self.drive_token(account)
-                drive = self.legacy_copy(target, plan, token=token)
-            if not drive:
+            except DiskSpaceError:
+                raise
+            except ModelError as exc:
+                if not url:
+                    raise
+                status.pop("attempt", None)
+                update(fallback=str(exc), bytes=0)
+            # Priority 2: Bound external source URL
+            if not url:
                 raise ModelError("找不到明确来源或 Drive 副本，请在模型库登记准确类别和相对路径")
-            filename(target.name, model_type=target_category)
-            file_id = drive["drive_file_id"]
-            if not isinstance(file_id, str) or not FILE_ID.fullmatch(file_id):
-                raise ModelError("Drive 文件 ID 无效")
-            update(state="downloading", source="drive", host=None)
-            token = token or self.drive_token(drive.get("account", account))
-            if not (plan["sha256"] or plan["md5"] or drive.get("sha256") or drive.get("md5")):
-                meta = self.drive_metadata(file_id, token)
-                drive = {**drive, **meta}
-                if plan["size"] and drive["size"] != plan["size"]:
-                    raise ModelError("Drive 文件大小与记录不符，请重新校验模型库")
-            plan = {**plan, "drive": drive, **{key: plan[key] or drive.get(key) for key in ("sha256", "size", "md5")}}
-            self.transfer(f"https://www.googleapis.com/drive/v3/files/{quote(file_id)}?alt=media",
-                          target, plan, update, drive_token=token)
-            update(state="ready", integrity="sha256" if plan["sha256"] else "drive_md5")
+            if is_controlled_upscale_extension(target.name):
+                validate_controlled_upscale_source(url, source=plan.get("source_kind"))
+            update(state="downloading", source="external", host=urlsplit(url).hostname)
+            self.transfer(https_url(url), target, plan, update)
+            update(state="ready", integrity="sha256" if plan["sha256"] else ("drive_md5" if plan["md5"] else "transport"))
             self._record_model_used(target, plan)
         except DiskSpaceError as exc:
             update(state="failed", error=str(exc), disk_space_limit=True)

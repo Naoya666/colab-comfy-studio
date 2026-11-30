@@ -213,6 +213,7 @@ test('NativeModelPreparation uses custom progress bars, filterable workflow list
   // Only stamp last_prepared_at once polling confirms status.state === 'ready', not on job acceptance.
   assert.match(tsx, /if\s*\(status\.state\s*===\s*'ready'\)\s*\{[\s\S]*last_prepared_at:/);
   assert.doesNotMatch(tsx, /async function prepare\(\)[\s\S]*?last_prepared_at:\s*nowEpoch[\s\S]*?async function saveToDrive/);
+  assert.match(tsx, /Drive 失败，已尝试外部来源/);
 });
 
 test('sortDriveWorkflows defaults to favorites first, then last_prepared_at desc, then modified_at desc', () => {

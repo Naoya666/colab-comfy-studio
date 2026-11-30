@@ -88,39 +88,41 @@ async def test_local_hit_uses_registered_hash_and_skips_both_remotes(local, tmp_
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("external_ok", [True, False])
-async def test_external_priority_and_hash_checked_drive_fallback(local, tmp_path, external_ok):
+@pytest.mark.parametrize("drive_ok", [True, False])
+async def test_drive_priority_and_bound_external_fallback(local, tmp_path, drive_ok):
     calls = []
 
     def handler(req):
         host = req.headers["host"]
         calls.append(host)
-        if host == "huggingface.co":
-            assert req.headers["authorization"] == "Bearer model-token"
-            return media() if external_ok else httpx.Response(403)
         if host == "oauth2.googleapis.com":
             return httpx.Response(200, json={"access_token": "drive-token", "expires_in": 3600})
-        assert host == "www.googleapis.com"
-        assert req.headers["authorization"] == "Bearer drive-token"
-        assert req.url.path.endswith("/known-file-id")
+        if host == "www.googleapis.com":
+            assert req.headers["authorization"] == "Bearer drive-token"
+            assert req.url.path.endswith("/known-file-id")
+            return media() if drive_ok else httpx.Response(403)
+        assert host == "huggingface.co"
+        assert req.headers["authorization"] == "Bearer model-token"
         return media()
 
     model = local(handler, [row()], drive_auth={"drive-account": {}}, tokens={"huggingface": "model-token"})
     result = (await model.submit({"prompt": graph()})[1])[0]
     assert result["state"] == "ready"
-    if external_ok:
-        assert calls == ["huggingface.co"] and result["source"] == "external"
+    if drive_ok:
+        assert calls == ["oauth2.googleapis.com", "www.googleapis.com"]
+        assert result["source"] == "drive" and "fallback" not in result
     else:
-        assert calls[-2:] == ["oauth2.googleapis.com", "www.googleapis.com"]
-        assert result["source"] == "drive" and "403" in result["fallback"]
+        assert calls[0] == "oauth2.googleapis.com" and calls[-1] == "huggingface.co"
+        assert result["source"] == "external" and result["host"] == "huggingface.co"
+        assert "403" in result["fallback"]
     assert "model-token" not in repr(result) and "drive-token" not in repr(result)
     assert (tmp_path / "models/checkpoints" / PATH).read_bytes() == DATA
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("host", ["civitai.com", "civitai.red"])
-@pytest.mark.parametrize("external_ok", [True, False])
-async def test_catalogued_civitai_upscale_uses_external_source_or_drive(local, tmp_path, host, external_ok):
+@pytest.mark.parametrize("drive_ok", [True, False])
+async def test_catalogued_civitai_upscale_uses_drive_first_then_external(local, tmp_path, host, drive_ok):
     name = "example.pth"
     url = f"https://{host}/api/download/models/123"
     buffer = io.BytesIO()
@@ -138,20 +140,118 @@ async def test_catalogued_civitai_upscale_uses_external_source_or_drive(local, t
 
     def handler(req):
         req_host = req.headers["host"]
-        if req_host == host:
-            assert req.headers["authorization"] == "Bearer civ-key"
-            return media(weight) if external_ok else httpx.Response(403)
         if req_host == "oauth2.googleapis.com":
             return httpx.Response(200, json={"access_token": "drive-token", "expires_in": 3600})
-        assert req_host == "www.googleapis.com"
+        if req_host == "www.googleapis.com":
+            return media(weight) if drive_ok else httpx.Response(403)
+        assert req_host == host
+        assert req.headers["authorization"] == "Bearer civ-key"
         return media(weight)
 
     models = local(handler, catalog, drive_auth={"drive-account": {}}, tokens={"civitai": "civ-key"})
     prompt = {"1": {"class_type": "UpscaleModelLoader", "inputs": {"model_name": name}}}
     [result] = await models.submit({"prompt": prompt})[1]
     assert result["state"] == "ready"
-    assert result["source"] == ("external" if external_ok else "drive")
+    assert result["source"] == ("drive" if drive_ok else "external")
     assert (tmp_path / "models/upscale_models" / name).read_bytes() == weight
+
+
+@pytest.mark.asyncio
+async def test_legacy_drive_priority_requires_sha256_when_external_url_present(local, tmp_path):
+    header = b'{"w":{"dtype":"U8","shape":[4],"data_offsets":[0,4]}}'
+    unpinned_data = len(header).to_bytes(8, "little") + header + b"data"
+    calls = []
+
+    def handler(req):
+        host = req.headers["host"]
+        calls.append(host)
+        if host == "oauth2.googleapis.com":
+            return httpx.Response(200, json={"access_token": "drive-token", "expires_in": 3600})
+        if host == "www.googleapis.com":
+            if req.url.path.endswith("/files"):
+                q = req.url.params.get("q", "")
+                if "mimeType =" in q:
+                    name = q.split("name = '", 1)[1].split("'", 1)[0]
+                    return httpx.Response(200, json={"files": [{"id": f"folder-{name}", "mimeType": "application/vnd.google-apps.folder"}]})
+                return httpx.Response(200, json={"files": [{
+                    "id": "legacy-file-id",
+                    "mimeType": "application/octet-stream",
+                    "size": str(len(DATA)),
+                    "sha256Checksum": SHA,
+                }]})
+            assert req.url.path.endswith("/legacy-file-id")
+            return media(DATA)
+        assert host == "huggingface.co"
+        return media(unpinned_data)
+
+    # Pinned (sha256 known) without catalog drive_file_id checks legacy Drive first and skips external URL.
+    pinned_model = local(
+        handler,
+        [row(drive_file_id=None)],
+        drive_account="drive-account",
+        drive_auth={"drive-account": {}},
+        models_folder="root-models-folder",
+    )
+    pinned_res = (await pinned_model.submit({"prompt": graph()})[1])[0]
+    assert pinned_res["state"] == "ready" and pinned_res["source"] == "drive"
+    assert "huggingface.co" not in calls
+
+    # Unpinned URL (no sha256) must NOT silently substitute a filename-matched legacy Drive copy.
+    calls.clear()
+    (tmp_path / "models/checkpoints" / PATH).unlink()
+    unpinned_model = local(
+        handler,
+        [],
+        drive_account="drive-account",
+        drive_auth={"drive-account": {}},
+        models_folder="root-models-folder",
+    )
+    body = {"prompt": graph(), "extra_data": {"extra_pnginfo": {"workflow": {
+        "models": [{"name": PATH, "directory": "checkpoints", "url": EXTERNAL}]
+    }}}}
+    unpinned_res = (await unpinned_model.submit(body)[1])[0]
+    assert unpinned_res["state"] == "ready" and unpinned_res["source"] == "external"
+    assert calls == ["huggingface.co"]
+
+
+@pytest.mark.asyncio
+async def test_drive_download_with_bound_unverified_url_survives_restart(local, tmp_path):
+    def handler(req):
+        if req.headers["host"] == "oauth2.googleapis.com":
+            return httpx.Response(200, json={"access_token": "drive-token", "expires_in": 3600})
+        if req.headers["host"] == "www.googleapis.com":
+            if "alt" not in req.url.params:
+                return httpx.Response(200, json={
+                    "id": "known-file-id",
+                    "size": str(len(DATA)),
+                    "mimeType": "application/octet-stream",
+                    "sha256Checksum": SHA,
+                })
+            return media(DATA)
+        pytest.fail("Drive copy should satisfy download without touching external host")
+
+    catalog = [row(sha256=None, size=None, source={"download_url": EXTERNAL, "status": "unverified"})]
+    first = local(handler, catalog, drive_auth={"drive-account": {}})
+    first_res = (await first.submit({"prompt": graph()})[1])[0]
+    assert first_res["state"] == "ready" and first_res["source"] == "drive" and first_res["integrity"] == "sha256"
+
+    restarted = local(lambda _: pytest.fail("cached local file must be reused after restart"), catalog, drive_auth={"drive-account": {}})
+    second_res = (await restarted.submit({"prompt": graph()})[1])[0]
+    assert second_res["state"] == "ready" and second_res["source"] == "local" and second_res["cache_hit"] is True
+
+
+@pytest.mark.asyncio
+async def test_drive_disk_space_error_does_not_fallback_to_external(local, monkeypatch):
+    def handler(req):
+        if req.headers["host"] == "oauth2.googleapis.com":
+            return httpx.Response(200, json={"access_token": "drive-token", "expires_in": 3600})
+        pytest.fail("disk space check should abort before downloading from Drive or external")
+
+    monkeypatch.setattr(shutil, "disk_usage", lambda _path: SimpleNamespace(free=1))
+    model = local(handler, [row()], drive_auth={"drive-account": {}})
+    result = (await model.submit({"prompt": graph()})[1])[0]
+    assert result["state"] == "failed" and result["disk_space_limit"] is True
+    assert "fallback" not in result
 
 
 @pytest.mark.asyncio

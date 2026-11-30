@@ -1033,7 +1033,13 @@ export function NativeModelPreparation() {
                           <span className={styles.subNote}>下载长度已校验，来源 SHA-256 未提供</span>
                         )}
                         {model.fallback && (
-                          <span className={styles.fallbackNote}>外部来源失败，已尝试 Drive · {model.fallback}</span>
+                          <span className={styles.fallbackNote}>
+                            {model.source === 'external'
+                              ? `Drive 失败，已尝试外部来源 · ${model.fallback}`
+                              : model.source === 'drive'
+                                ? `外部来源失败，已尝试 Drive · ${model.fallback}`
+                                : `已回退下载 · ${model.fallback}`}
+                          </span>
                         )}
                         {model.error && (
                           <p className={styles.errorNote}>{model.error}</p>
