@@ -14,10 +14,12 @@ from app.config import settings
 from app.db import Store
 from app.gpu import model_transfer_worker as worker_mod
 from app.gpu.accounts import AccountService
+from app.gpu.colab import ColabError
 from app.gpu.cu_guard import CuGuardService
 from app.gpu.instances import POOL_CREATION
 from app.gpu.mcp import (
     MCPError,
+    MCPGPUExecutor,
     build_model_transfer_bootstrap_code,
     build_model_transfer_cancel_code,
     build_model_transfer_cleanup_code,
@@ -28,6 +30,8 @@ from app.gpu.model_sources import SourceHTTP
 from app.gpu.model_transfer_colab import (
     DEFAULT_SMALL_FILE_THRESHOLD_MB,
     MODEL_TRANSFER_IDLE_SECONDS_DEFAULT,
+    _acquire_transfer_instance,
+    _pseudo_job,
     get_active_transfer_instance,
     resolve_transfer_mode,
 )
@@ -618,3 +622,180 @@ def test_mcp_model_transfer_code_builders_and_standalone_worker(tmp_path, monkey
     assert not p2.exists()
     st2 = json.loads((stage2_dir / "status.json").read_text(encoding="utf-8"))
     assert st2["state"] == "completed" and st2["upload_result"]["id"] == "drive-up-1"
+
+
+def test_real_mcp_executor_accepts_model_transfer_job_id_and_runs_session(env, monkeypatch):
+    _, repo, owner = env
+    _create_account(repo, owner, "acc-1", "账号1")
+    provider = _FakeProvider()
+    lib = ModelLibrary(repo, owner, drive=_FakeDrive())
+    m = lib.add({
+        "source": "https",
+        "download_url": "https://example.com/real-mcp.safetensors",
+        "filename": "real-mcp.safetensors",
+        "model_type": "checkpoints",
+    })
+    t = lib.enqueue(m["id"])
+
+    inst, lease = _acquire_transfer_instance(
+        repo,
+        owner,
+        t,
+        m,
+        {"mode": "colab_cpu", "account_id": "acc-1"},
+        provider_factory=lambda _job: provider,
+        sleep=lambda _s: None,
+    )
+    pjob = _pseudo_job(owner, inst["id"], str(inst["account_id"]), owner_job_id=lease.get("owner_job_id"))
+    assert ":" not in pjob["id"]
+
+    executor = MCPGPUExecutor(
+        repo,
+        owner,
+        account_id="acc-1",
+    )
+    created_sessions: list[str] = []
+
+    def fake_tool(name: str, arguments: dict):
+        assert name == "create_session"
+        session_name = f"{arguments['parent']}/sessions/{arguments['sessionId']}"
+        created_sessions.append(session_name)
+        return {"name": session_name}
+
+    eid = str(uuid.uuid4())
+    handle = {**lease["handle"], "owner_id": owner}
+
+    def fake_exec(exec_handle: dict, session: str, execution_id: str, code: str):
+        assert exec_handle is handle
+        assert session in created_sessions
+        return {"execution_id": eid, "state": "running", "cancelled": True, "cleaned": True}
+
+    monkeypatch.setattr(executor, "_tool", fake_tool)
+    monkeypatch.setattr(executor, "_exec_code_on_handle", fake_exec)
+
+    started = executor.start_model_transfer(handle, pjob, eid, {"action": "download_and_verify"})
+    assert started["execution_id"] == eid
+    assert started["session"].startswith(handle["runtime_name"] + "/sessions/studio-")
+    polled = executor.poll_model_transfer(handle, pjob, eid)
+    assert polled["state"] == "running"
+    assert executor.cancel_model_transfer(handle, pjob, eid) is True
+    assert executor.cleanup_model_transfer(handle, pjob, eid) is True
+    executor.close()
+
+
+@pytest.mark.parametrize("exc_factory,expect_deleted", [
+    (
+        lambda: ColabError(
+            "POST /tun/m/assign read timeout",
+            phase="assign_post",
+            remote_state_unknown=True,
+        ),
+        False,
+    ),
+    (lambda: RuntimeError("unexpected transport crash after request"), False),
+    (
+        lambda: ColabError(
+            "explicit quota denial",
+            phase="assign_post",
+            remote_state_unknown=False,
+        ),
+        True,
+    ),
+])
+def test_allocation_unknown_state_enters_releasing_for_watchdog_cleanup(env, exc_factory, expect_deleted):
+    _, repo, owner = env
+    _create_account(repo, owner, "acc-1", "账号1")
+    lib = ModelLibrary(repo, owner, drive=_FakeDrive())
+    m = lib.add({
+        "source": "https",
+        "download_url": "https://example.com/timeout.safetensors",
+        "filename": "timeout.safetensors",
+        "model_type": "checkpoints",
+    })
+    t = lib.enqueue(m["id"])
+
+    class _FailingProvider:
+        def __init__(self):
+            self.deleted_handles: list[dict] = []
+
+        def create(self, spec, request_id, job_id, runtime_id):
+            raise exc_factory()
+
+        def inspect(self, handle):
+            return {"ready": True, "runtime_name": handle.get("runtime_name"), "deleted": False}
+
+        def delete(self, handle):
+            self.deleted_handles.append(handle)
+            return {"deleted": True}
+
+    provider = _FailingProvider()
+    with pytest.raises(Exception):
+        _acquire_transfer_instance(
+            repo,
+            owner,
+            t,
+            m,
+            {"mode": "colab_cpu", "account_id": "acc-1"},
+            provider_factory=lambda _job: provider,
+            clock=lambda: 1000.0,
+            sleep=lambda _s: None,
+        )
+
+    instances = repo.list("instances", owner)
+    leases = repo.list("leases", owner)
+    assert len(instances) == 1 and len(leases) == 1
+    if expect_deleted:
+        assert instances[0]["state"] == "deleted"
+        assert leases[0]["state"] == "deleted"
+    else:
+        assert instances[0]["state"] == "releasing"
+        assert leases[0]["state"] != "deleted"
+        assert leases[0]["force_stop"] is True
+
+        scheduler = Scheduler(
+            repo,
+            provider_factory=lambda _job: provider,
+            clock=lambda: 1005.0,
+        )
+        res = scheduler.watchdog()
+        assert res["recovered"] >= 1
+        assert len(provider.deleted_handles) == 1
+        assert repo.get("leases", leases[0]["id"], owner)["state"] == "deleted"
+        assert repo.get("instances", instances[0]["id"], owner)["state"] == "deleted"
+
+
+def test_colab_cpu_verify_drive_rejects_mismatched_expected_size(env):
+    _, repo, owner = env
+    _create_account(repo, owner, "acc-1", "账号1")
+    drive = _FakeDrive()
+    raw = _valid_safetensors(b"S" * 64)
+    # Drive lacks native sha256Checksum so verification must take the Colab CPU verify_drive branch.
+    drive.register_file("drive-size-mismatch", raw, name="mismatch.safetensors", include_sha256=False)
+    provider = _FakeProvider()
+    executor = _FakeExecutor(drive, {})
+    lib = ModelLibrary(repo, owner, drive=drive)
+    lib.save_transfer_settings({"mode": "colab_cpu", "account_id": "acc-1", "small_file_filter_enabled": False})
+
+    m = lib.add({
+        "source": "drive",
+        "drive_file_id": "drive-size-mismatch",
+        "filename": "mismatch.safetensors",
+        "model_type": "checkpoints",
+        "expected_size": len(raw) + 1,
+    })
+    t = lib.enqueue(m["id"], action="verify")
+    ModelTransfer(
+        lib,
+        t,
+        colab_provider_factory=lambda _job: provider,
+        colab_executor_factory=lambda _job: executor,
+        sleep=lambda _s: None,
+        poll_interval=0.0,
+    ).run()
+
+    model_row = lib.get(m["id"])
+    task_row = repo.get("model_downloads", t["id"], owner)
+    assert model_row["state"] == "failed"
+    assert task_row["state"] == "failed"
+    assert "大小不匹配" in (task_row.get("error") or "")
+    assert len(provider.created) == 0

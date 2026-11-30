@@ -523,7 +523,7 @@ export function NativeGalleryPanel({
               className="button secondary block"
               type="button"
               disabled={loadingMore}
-              onClick={() => void load({ append: true, offset: items.length })}
+              onClick={() => void load({ append: true, offset: visible.length })}
             >
               {loadingMore ? '加载中…' : '加载更多原生作品'}
             </button>

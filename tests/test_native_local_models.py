@@ -255,6 +255,51 @@ async def test_drive_disk_space_error_does_not_fallback_to_external(local, monke
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("stage", ["oauth", "metadata", "legacy"])
+async def test_drive_oauth_metadata_and_legacy_network_timeouts_fallback_to_external(local, tmp_path, stage):
+    calls = []
+    header = b'{"w":{"dtype":"U8","shape":[4],"data_offsets":[0,4]}}'
+    unpinned_data = len(header).to_bytes(8, "little") + header + b"data"
+    payload = unpinned_data if stage == "metadata" else DATA
+
+    def handler(req):
+        host = req.headers["host"]
+        calls.append((host, req.url.path))
+        if host == "oauth2.googleapis.com":
+            if stage == "oauth":
+                raise httpx.ConnectTimeout("simulated OAuth timeout", request=req)
+            return httpx.Response(200, json={"access_token": "drive-token", "expires_in": 3600})
+        if host == "www.googleapis.com":
+            if stage == "metadata" and "alt" not in req.url.params:
+                raise httpx.ReadTimeout("simulated Drive metadata timeout", request=req)
+            if stage == "legacy" and req.url.path.endswith("/files"):
+                raise httpx.ConnectTimeout("simulated Drive legacy list timeout", request=req)
+            return media(payload)
+        assert host == "huggingface.co"
+        assert req.headers["authorization"] == "Bearer model-token"
+        return media(payload)
+
+    if stage == "metadata":
+        catalog = [row(sha256=None, size=None, source={"download_url": EXTERNAL, "status": "unverified"})]
+        extra = {}
+    elif stage == "legacy":
+        catalog = [row(drive_file_id=None)]
+        extra = {"drive_account": "drive-account", "models_folder": "root-models-folder"}
+    else:
+        catalog = [row()]
+        extra = {}
+
+    model = local(handler, catalog, drive_auth={"drive-account": {}}, tokens={"huggingface": "model-token"}, **extra)
+    result = (await model.submit({"prompt": graph()})[1])[0]
+    assert result["state"] == "ready"
+    assert result["source"] == "external"
+    assert result["host"] == "huggingface.co"
+    assert result.get("fallback")
+    assert any(host == "huggingface.co" for host, _ in calls)
+    assert (tmp_path / "models/checkpoints" / PATH).read_bytes() == payload
+
+
+@pytest.mark.asyncio
 async def test_missing_ambiguous_and_distinct_subdirectory(local):
     models = local(lambda _: pytest.fail("an ambiguous or missing model triggered a download"), [
         row(), row(sha256="a" * 64, drive_file_id="another-id"),

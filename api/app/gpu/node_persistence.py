@@ -329,6 +329,9 @@ def sqlite_snapshot(path, limit):
         yield snapshot
 
 
+_MODEL_WEIGHT_SUFFIXES = ('.safetensors', '.sft', '.ckpt', '.pt', '.pth', '.bin', '.gguf', '.onnx')
+
+
 def _include_plugin_directory(path: Path) -> bool:
     # SeedVR2 uses a namespace package under src/models with no __init__.py.
     if path.name == 'models' and not path.is_symlink():
@@ -336,15 +339,27 @@ def _include_plugin_directory(path: Path) -> bool:
     return path.name not in EXCLUDE
 
 
+def _is_excluded_model_weight(rel_parts: tuple[str, ...], name: str) -> bool:
+    return 'models' in rel_parts and name.lower().endswith(_MODEL_WEIGHT_SUFFIXES)
+
+
 def files(folder, *, archive=None, snapshot_databases=True, check_secrets=True, use_disk_cache=False):
     """Never follow links or archive credentials, environments, or Git auth config."""
+    folder = Path(folder)
     for base, dirs, names in os.walk(folder, followlinks=False):
-        dirs[:] = sorted(d for d in dirs if _include_plugin_directory(Path(base) / d))
-        if any((Path(base) / d).is_symlink() for d in dirs):
+        base_path = Path(base)
+        rel_parts = base_path.relative_to(folder).parts
+        dirs[:] = sorted(d for d in dirs if _include_plugin_directory(base_path / d))
+        if any((base_path / d).is_symlink() for d in dirs):
             raise RuntimeError(f'Plugin directory symlink is not supported: {base}')
         for name in sorted(names):
-            path = Path(base) / name
-            if name in EXCLUDE or name.startswith('.env') or name.endswith(('.pem', '.key', '.pyc', '-wal', '-shm', '-journal')):
+            path = base_path / name
+            if (
+                name in EXCLUDE
+                or name.startswith('.env')
+                or name.endswith(('.pem', '.key', '.pyc', '-wal', '-shm', '-journal'))
+                or _is_excluded_model_weight(rel_parts, name)
+            ):
                 continue
             if path.is_symlink() or not path.is_file():
                 raise RuntimeError(f'Unsupported plugin file: {path}')
@@ -489,10 +504,17 @@ def _full_tree_stat_fingerprint(nodes: Path) -> str:
                     except OSError:
                         pass
             dirs[:] = sorted(d for d in dirs if _include_plugin_directory(base_path / d))
+        rel_parts = () if base_path == nodes else base_path.relative_to(nodes).parts
+        plugin_rel_parts = rel_parts[2:] if rel_parts and rel_parts[0] in {'.disabled', 'disabled'} else rel_parts[1:]
         for name in sorted(names):
             if rel_base == '' and (name in {'studio_native_state.py', '__pycache__'} or name.startswith('.')):
                 continue
-            if name in EXCLUDE or name.startswith('.env') or name.endswith(('.pem', '.key', '.pyc', '-shm')):
+            if (
+                name in EXCLUDE
+                or name.startswith('.env')
+                or name.endswith(('.pem', '.key', '.pyc', '-shm'))
+                or _is_excluded_model_weight(plugin_rel_parts, name)
+            ):
                 continue
             try:
                 st = (base_path / name).lstat()

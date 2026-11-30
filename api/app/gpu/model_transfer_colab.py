@@ -268,7 +268,7 @@ def stop_transfer_instance(repo, owner: str, *, clock: Callable[[], float] = tim
 
 def _pseudo_job(owner: str, instance_id: str, account_id: str, owner_job_id: str | None = None) -> dict:
     return {
-        "id": owner_job_id or f"model-transfer:{instance_id}",
+        "id": owner_job_id or f"model-transfer-{instance_id}",
         "owner_id": owner,
         "provider": "colab",
         "account_id": account_id,
@@ -475,7 +475,7 @@ def _acquire_transfer_instance(
     lease_id = uuid.uuid4().hex
     request_id = str(uuid.uuid4())
     runtime_id = f"studio-mt-{uuid.uuid4().hex[:24]}"
-    owner_job_id = f"model-transfer:{instance_id}"
+    owner_job_id = f"model-transfer-{instance_id}"
     active_deadline = now + MODEL_TRANSFER_ACTIVE_LEASE_SECONDS
 
     inst = repo.create(
@@ -522,9 +522,12 @@ def _acquire_transfer_instance(
     )
 
     pjob = _pseudo_job(owner, instance_id, account_id, owner_job_id=owner_job_id)
-    provider = provider_factory(pjob) if provider_factory else _default_provider_for(repo, pjob)
+    provider = None
     handle = None
+    create_called = False
     try:
+        provider = provider_factory(pjob) if provider_factory else _default_provider_for(repo, pjob)
+        create_called = True
         handle = provider.create({"key": dict(PREP_SPEC_KEY)}, request_id, owner_job_id, runtime_id)
         if isinstance(handle, dict) and handle.get("ready") is False and hasattr(provider, "inspect"):
             repo.update("leases", lease_id, {"handle": handle, "last_seen": clock()}, owner)
@@ -541,9 +544,21 @@ def _acquire_transfer_instance(
             else:
                 raise ModelError("等待 Colab CPU 运行时就绪超时，请重试")
     except (ColabError, APIError, ModelError, RuntimeError, Exception) as exc:
-        # Clean up unconfirmed placeholder records if no handle was allocated.
+        # Only delete local records directly when we know no remote runtime could exist.
+        # Any uncertain post-request failure must enter releasing so watchdog reconciles it.
         fresh_lease = repo.get("leases", lease_id, owner) or lease
-        if not handle and not fresh_lease.get("handle") and not fresh_lease.get("tunnel_endpoint"):
+        explicit_no_remote = (
+            not create_called
+            or (
+                isinstance(exc, ColabError)
+                and exc.remote_state_unknown is False
+                and not handle
+                and not fresh_lease.get("handle")
+                and not fresh_lease.get("tunnel_endpoint")
+                and not fresh_lease.get("operation_name")
+            )
+        )
+        if explicit_no_remote:
             repo.update("leases", lease_id, {"state": "deleted", "last_seen": clock()}, owner)
             repo.update("instances", instance_id, {"state": "deleted", "runtime_deleted": True, "last_seen_at": clock()}, owner)
         else:
@@ -553,7 +568,7 @@ def _acquire_transfer_instance(
         msg = str(exc) if isinstance(exc, (ModelError, ColabError, APIError)) else f"拉起 Colab CPU 实例失败（{type(exc).__name__}）"
         raise ModelError(msg) from exc
     finally:
-        if hasattr(provider, "close"):
+        if provider is not None and hasattr(provider, "close"):
             try:
                 provider.close()
             except Exception:
@@ -753,6 +768,13 @@ def run_colab_cpu_transfer(
     owner = transfer.lib.owner
     model = transfer.model
     expected = model.get("expected_sha256") or model.get("sha256")
+    expected_size = model.get("expected_size")
+    imported_meta: dict | None = None
+    if imported:
+        imported_meta = remote_meta or transfer.lib.metadata(model["drive_file_id"])
+        imported_size = int(imported_meta["size"])
+        if not imported_size or (expected_size and imported_size != int(expected_size)):
+            raise ModelError("模型 SHA-256 或文件大小不匹配，未提交 ready；请核对来源和预期值")
 
     inst, lease = _acquire_transfer_instance(
         repo,
@@ -776,7 +798,7 @@ def run_colab_cpu_transfer(
     stage1_execution_id: str | None = None
     try:
         if imported:
-            meta = remote_meta or transfer.lib.metadata(model["drive_file_id"])
+            meta = imported_meta or transfer.lib.metadata(model["drive_file_id"])
             size = int(meta["size"])
             token = transfer.lib.drive.google.access_token("drive")
             exec_id = str(uuid.uuid4())
@@ -808,7 +830,12 @@ def run_colab_cpu_transfer(
             sha = str(result.get("sha256") or "").lower()
             md5 = str(result.get("md5") or "").lower()
             reported_size = int(result.get("size") or 0)
-            if not reported_size or reported_size != size or (expected and sha != expected):
+            if (
+                not reported_size
+                or reported_size != size
+                or (expected_size and reported_size != int(expected_size))
+                or (expected and sha != expected)
+            ):
                 raise ModelError("模型 SHA-256 或文件大小不匹配，未提交 ready；请核对来源和预期值")
             if meta.get("md5Checksum") and md5 != meta["md5Checksum"]:
                 raise ModelError("Drive 文件传输校验失败，请重试")

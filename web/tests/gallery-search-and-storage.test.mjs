@@ -97,6 +97,8 @@ test('gallery pages and settings page wire batch ZIP download and local storage 
   assert.match(galleryPage, /galleryPromptPreview/);
   assert.match(galleryPage, /<BatchZipDownloadButton\b/);
   assert.match(nativeGallery, /<BatchZipDownloadButton\b/);
+  assert.match(nativeGallery, /load\(\{\s*append:\s*true,\s*offset:\s*visible\.length\s*\}\)/);
+  assert.doesNotMatch(nativeGallery, /load\(\{\s*append:\s*true,\s*offset:\s*items\.length\s*\}\)/);
   assert.match(batchBtn, /无元数据打包 ZIP/);
   assert.match(batchBtn, /原图打包 ZIP/);
 

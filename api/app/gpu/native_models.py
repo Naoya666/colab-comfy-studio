@@ -682,12 +682,20 @@ class LocalModels:
             current = self.drive_tokens.get(account)
             if current and current[1] > time.monotonic() and current[2] == identity:
                 return current[0]
-        response = self.client.post("https://oauth2.googleapis.com/token", data={
-            "grant_type": "refresh_token", **auth,
-        })
+        try:
+            response = self.client.post("https://oauth2.googleapis.com/token", data={
+                "grant_type": "refresh_token", **auth,
+            })
+        except httpx.HTTPError:
+            raise ModelError("Drive 授权刷新连接失败，请检查网络或重试") from None
         if not response.is_success:
             raise ModelError(f"Drive 授权刷新失败（HTTP {response.status_code}）")
-        data = response.json()
+        try:
+            data = response.json()
+        except ValueError:
+            raise ModelError("Drive 授权响应格式无效") from None
+        if not isinstance(data, dict):
+            raise ModelError("Drive 未返回有效授权")
         token = data.get("access_token")
         if not isinstance(token, str) or not token:
             raise ModelError("Drive 未返回有效授权")
@@ -711,10 +719,19 @@ class LocalModels:
     def drive_metadata(self, file_id, token):
         params = urlencode({"fields": "id,trashed,mimeType,size,sha256Checksum,md5Checksum,appProperties"})
         url = f"https://www.googleapis.com/drive/v3/files/{quote(file_id)}?{params}"
-        response = self.client.get(url, headers={"Authorization": "Bearer " + token})
+        try:
+            response = self.client.get(url, headers={"Authorization": "Bearer " + token})
+        except httpx.HTTPError:
+            raise ModelError("Drive 模型元数据请求连接失败，请检查网络或重试") from None
         if not response.is_success:
             raise ModelError(f"Drive 模型元数据读取失败（HTTP {response.status_code}）")
-        item = self.drive_identity(response.json())
+        try:
+            payload = response.json()
+        except ValueError:
+            raise ModelError("Drive 模型元数据响应格式无效") from None
+        if not isinstance(payload, dict):
+            raise ModelError("Drive 副本缺少完整性校验信息")
+        item = self.drive_identity(payload)
         if not item or item["drive_file_id"] != file_id:
             raise ModelError("Drive 副本缺少完整性校验信息")
         return item
@@ -735,10 +752,18 @@ class LocalModels:
             params = urlencode({"q": query, "pageSize": 100,
                                 "fields": "nextPageToken,files(id,mimeType,size,sha256Checksum,md5Checksum,appProperties)"})
             url = "https://www.googleapis.com/drive/v3/files?" + params
-            response = self.client.get(url, headers={"Authorization": "Bearer " + token})
+            try:
+                response = self.client.get(url, headers={"Authorization": "Bearer " + token})
+            except httpx.HTTPError:
+                raise ModelError("读取 Drive 模型目录连接失败，请检查网络或重试") from None
             if not response.is_success:
                 raise ModelError(f"读取 Drive 模型目录失败（HTTP {response.status_code}）")
-            data = response.json()
+            try:
+                data = response.json()
+            except ValueError:
+                raise ModelError("Drive 模型目录响应格式无效") from None
+            if not isinstance(data, dict):
+                raise ModelError("Drive 模型目录响应格式无效")
             if data.get("nextPageToken"):
                 raise ModelError("Drive 上存在过多同路径条目，请在模型库绑定具体文件")
             return data.get("files", [])

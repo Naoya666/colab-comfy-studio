@@ -102,6 +102,46 @@ def test_restore_models_python_package_without_weight_cache(setup):
     assert not (restored / 'models').exists()
 
 
+def test_models_package_skips_weight_files_without_aborting_backup(setup):
+    new, _ = setup
+    first = new('first')
+    plugin = add(first, 'mixed_models_node')
+
+    src_models = plugin / 'src/models/dit_3b'
+    src_models.mkdir(parents=True)
+    (src_models / 'dit.py').write_text('MODEL = "dit"\n')
+    big_src_weight = src_models / 'huge.safetensors'
+    with big_src_weight.open('wb') as stream:
+        stream.truncate(65 * 1024**2)
+
+    pkg_models = plugin / 'models'
+    pkg_models.mkdir()
+    (pkg_models / '__init__.py').write_text('PKG = True\n')
+    big_pkg_weight = pkg_models / 'cached.safetensors'
+    with big_pkg_weight.open('wb') as stream:
+        stream.truncate(65 * 1024**2)
+
+    scanned = {path.relative_to(plugin).as_posix() for path, _ in p.files(plugin)}
+    assert 'src/models/dit_3b/dit.py' in scanned
+    assert 'models/__init__.py' in scanned
+    assert 'src/models/dit_3b/huge.safetensors' not in scanned
+    assert 'models/cached.safetensors' not in scanned
+
+    stamp_before = p._full_tree_stat_fingerprint(first.nodes)
+    (pkg_models / 'another.onnx').write_bytes(b'onnx-bytes')
+    assert p._full_tree_stat_fingerprint(first.nodes) == stamp_before
+
+    sync(first)
+    second = new('second')
+    second.restore()
+    restored = second.nodes / plugin.name
+    assert (restored / 'src/models/dit_3b/dit.py').read_text() == 'MODEL = "dit"\n'
+    assert (restored / 'models/__init__.py').read_text() == 'PKG = True\n'
+    assert not (restored / 'src/models/dit_3b/huge.safetensors').exists()
+    assert not (restored / 'models/cached.safetensors').exists()
+    assert not (restored / 'models/another.onnx').exists()
+
+
 def test_manager_new_install_survives_death_before_restart_but_is_not_verified(setup):
     new, drive = setup
     first = new('first')
