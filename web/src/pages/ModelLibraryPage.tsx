@@ -62,6 +62,7 @@ const DEFAULT_TYPES: Record<string, string> = {
   embeddings: '',
   ultralytics_bbox: '',
   ultralytics_segm: '',
+  SEEDVR2: '',
 };
 
 const COMPACT_STATUS_LABEL: Record<string, string> = {

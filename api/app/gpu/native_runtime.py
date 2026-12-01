@@ -28,7 +28,7 @@ TUNNEL_METRICS_ADDR = "127.0.0.1:20241"
 CATEGORIES = ("checkpoints", "diffusion_models", "unet", "text_encoders", "clip", "vae", "loras", "controlnet",
               "embeddings", "upscale_models", "clip_vision", "style_models", "vae_approx", "diffusers",
               "gligen", "hypernetworks", "model_patches", "audio_encoders",
-              "ultralytics_bbox", "ultralytics_segm")
+              "ultralytics_bbox", "ultralytics_segm", "SEEDVR2")
 CATEGORY_DIRECTORIES = {
     "ultralytics_bbox": "ultralytics/bbox",
     "ultralytics_segm": "ultralytics/segm",
@@ -176,10 +176,17 @@ def index_status(models, refresh):
             continue
         loader = {"unet": "diffusion_models", "clip": "text_encoders"}.get(category, category)
         if loader not in available:
-            try:
-                available[loader] = set(get_filename_list(loader))
-            except KeyError:
-                available[loader] = set()
+            names = set()
+            for candidate_loader in ((loader, "seedvr2") if loader == "SEEDVR2" else (loader,)):
+                try:
+                    names.update(get_filename_list(candidate_loader))
+                except KeyError:
+                    pass
+            if loader == "SEEDVR2" and not names:
+                idx_dir = ROOT / "drive" / "models" / "native-index" / "SEEDVR2"
+                if idx_dir.is_dir():
+                    names.update(p.name for p in idx_dir.iterdir() if p.is_file())
+            available[loader] = names
         if alias not in available[loader]:
             missing.append(alias)
     return missing
@@ -746,6 +753,7 @@ def model_paths(mount):
         paths[category] = f"models/{rel_dir}\nmodels/native-index/{rel_dir}"
     paths["diffusion_models"] += "\nmodels/unet\nmodels/native-index/unet"
     paths["text_encoders"] += "\nmodels/clip\nmodels/native-index/clip"
+    paths["seedvr2"] = paths["SEEDVR2"]
     return {"studio_drive": paths}
 
 

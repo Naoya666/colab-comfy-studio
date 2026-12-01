@@ -94,6 +94,11 @@ test('formatModelCategoryBadge maps ComfyUI directories to short uppercase badge
     raw: 'upscale_models',
     tone: 'aux',
   });
+  assert.deepEqual(formatModelCategoryBadge('SEEDVR2'), {
+    short: 'SEEDVR2',
+    raw: 'SEEDVR2',
+    tone: 'aux',
+  });
   assert.deepEqual(formatModelCategoryBadge('custom_depth_models'), {
     short: 'CUSTOM_D',
     raw: 'custom_depth_models',

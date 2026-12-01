@@ -108,6 +108,7 @@ const CATEGORY_MAP: Record<string, { short: string; tone: CategoryTone }> = {
   audio_encoders: { short: 'AUDIO', tone: 'aux' },
   sams: { short: 'SAM', tone: 'aux' },
   ultralytics: { short: 'DET', tone: 'aux' },
+  seedvr2: { short: 'SEEDVR2', tone: 'aux' },
   facerestore_models: { short: 'FACE', tone: 'aux' },
   insightface: { short: 'FACE', tone: 'aux' },
 };

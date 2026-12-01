@@ -64,6 +64,7 @@ MD5 = re.compile(r"[0-9a-fA-F]{32}")
 FILE_ID = re.compile(r"[A-Za-z0-9_-]{1,200}")
 RANGE = re.compile(r"bytes (\d+)-(\d+)/(\d+)")
 ALIASES = {"unet": "diffusion_models", "clip": "text_encoders", "t2i_adapter": "controlnet"}
+_SEEDVR2_EXTENSIONS = frozenset({".safetensors", ".gguf"})
 LOG = logging.getLogger("studio-native.models")
 
 
@@ -1650,6 +1651,16 @@ def graph_key(body):
     return hashlib.sha256(json.dumps(body, sort_keys=True, ensure_ascii=True, separators=(",", ":")).encode()).hexdigest()
 
 
+def _folder_paths_key(folder_paths, category):
+    mapped = category_for(category)
+    mapped = getattr(folder_paths, "map_legacy", category_for)(mapped)
+    if mapped in folder_paths.folder_names_and_paths:
+        return mapped
+    if mapped == "SEEDVR2" and "seedvr2" in folder_paths.folder_names_and_paths:
+        return "seedvr2"
+    return mapped
+
+
 def install(server, root, folder_paths, node_types):
     from aiohttp import web
 
@@ -1665,6 +1676,11 @@ def install(server, root, folder_paths, node_types):
             raise ModelError("模型目录配置含软链接")
         if category in folder_paths.folder_names_and_paths:
             folder_paths.add_model_folder_path(category, str(path), is_default=True)
+        elif category == "SEEDVR2":
+            if "seedvr2" in folder_paths.folder_names_and_paths:
+                folder_paths.add_model_folder_path("seedvr2", str(path), is_default=True)
+            else:
+                folder_paths.folder_names_and_paths["SEEDVR2"] = ([str(path)], set(_SEEDVR2_EXTENSIONS))
     completed = {}
 
     def verify_studio_paths(references, *, require_files):
@@ -1687,8 +1703,7 @@ def install(server, root, folder_paths, node_types):
         selected = {}
         dmap = deps.directories()
         for category, name in references:
-            mapped = category_for(category)
-            mapped = getattr(folder_paths, "map_legacy", category_for)(mapped)
+            mapped = _folder_paths_key(folder_paths, category)
             rel_dir = dmap[category] if category in dmap and "/" in dmap[category] else category
             directory = models / rel_dir
             target = directory / name
@@ -1961,8 +1976,12 @@ def install(server, root, folder_paths, node_types):
             return response
         if path.startswith("/models/") and response.content_type == "application/json":
             category = path.removeprefix("/models/")
-            extensions = folder_paths.folder_names_and_paths.get(category_for(category), ([], set()))[1]
-            names = local.names(category, extensions)
+            catalog_category = "SEEDVR2" if category.lower() == "seedvr2" else category
+            fp_key = _folder_paths_key(folder_paths, catalog_category)
+            extensions = folder_paths.folder_names_and_paths.get(fp_key, ([], set()))[1]
+            if catalog_category == "SEEDVR2":
+                extensions = set(extensions) | _SEEDVR2_EXTENSIONS
+            names = local.names(catalog_category, extensions)
             if names:
                 return web.json_response(sorted(set(json.loads(response.body)) | set(names)))
         if (path == "/object_info" or path.startswith("/object_info/")) and response.content_type == "application/json":
@@ -1996,9 +2015,12 @@ def install(server, root, folder_paths, node_types):
                                     gguf = node.endswith("GGUF")
                                     key = category, gguf
                                     if key not in available:
+                                        fp_key = _folder_paths_key(folder_paths, category)
                                         extensions = {".gguf"} if gguf else folder_paths.folder_names_and_paths.get(
-                                            category_for(category), ([], set())
+                                            fp_key, ([], set())
                                         )[1]
+                                        if not gguf and category_for(category) == "SEEDVR2":
+                                            extensions = set(extensions) | _SEEDVR2_EXTENSIONS
                                         available[key] = local.names(category, extensions)
                                 existing = set(options)
                                 options.extend(name for name in available[key] if name not in existing)

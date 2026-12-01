@@ -50,6 +50,8 @@ RULES = {
     "UpscaleModelLoader": {"model_name": "upscale_models"},
     "CR Upscale Image": {"upscale_model": "upscale_models"},
     "UltralyticsDetectorProvider": {"model_name": "ultralytics_bbox"},
+    "SeedVR2LoadDiTModel": {"model": "SEEDVR2"},
+    "SeedVR2LoadVAEModel": {"model": "SEEDVR2"},
 }
 # Only schemas with known stable widget order are decoded without object_info.
 WIDGETS = {
@@ -85,6 +87,8 @@ WIDGETS = {
         "resampling_method", "supersample", "rounding_modulus",
     ],
     "UltralyticsDetectorProvider": ["model_name"],
+    "SeedVR2LoadDiTModel": ["model"],
+    "SeedVR2LoadVAEModel": ["model"],
     "CLIPTextEncode": ["text"],
     "CLIPTextEncodeSDXL": ["width", "height", "crop_w", "crop_h", "target_width", "target_height", "text_g", "text_l"],
 }
@@ -95,7 +99,7 @@ _LORA_TAG_RE = re.compile(r"<lora:([^:<>]+):([^<>]+)>")
 _STEM_WEIGHT_EXTS = (".safetensors", ".ckpt", ".pt", ".pth", ".bin", ".gguf", ".onnx")
 _WEIGHT_FILE_RE = re.compile(r"\.(?:safetensors|gguf|onnx|pt|pth|ckpt|bin)$", re.I)
 _HINT_LOADER_RE = re.compile(
-    r"(?:load|lora|checkpoint|ckpt|unet|diffusion|vae|clip|controlnet|upscale|gguf|model|adapter|pulid|instantid|embedding|facerestore|reactor|animatediff|ultralytics|detector)",
+    r"(?:load|lora|checkpoint|ckpt|unet|diffusion|vae|clip|controlnet|upscale|gguf|model|adapter|pulid|instantid|embedding|facerestore|reactor|animatediff|ultralytics|detector|seedvr2?)",
     re.I,
 )
 _NON_MODEL_NODE_TYPES = {
@@ -174,6 +178,8 @@ def _is_visual_workflow(value):
 def _guess_model_type_from_node(node_type, field="", ref=""):
     haystack = f"{node_type or ''} {field or ''}".lower()
     ref_lower = (ref or "").replace("\\", "/").lower()
+    if "seedvr2" in haystack or "seedvr2" in ref_lower or "seedvr" in haystack:
+        return "SEEDVR2"
     if "ultralytics" in haystack or ref_lower.startswith(("bbox/", "segm/")):
         if "segm" in haystack or ref_lower.startswith("segm/") or "-seg" in ref_lower or "_seg" in ref_lower:
             return "ultralytics_segm"
@@ -443,7 +449,8 @@ def _expand_visual_nodes(
 
 
 DIRECTORIES = {x: x for x in ("checkpoints", "loras", "vae", "diffusion_models", "text_encoders",
-                              "clip_vision", "controlnet", "upscale_models", "embeddings", "latent_upscale_models")}
+                              "clip_vision", "controlnet", "upscale_models", "embeddings",
+                              "latent_upscale_models", "SEEDVR2")}
 DIRECTORIES.update(
     unet="diffusion_models",
     clip="text_encoders",
@@ -515,6 +522,8 @@ def _resolve_hint_category(raw_dir, directory_map, *, node_type="", field="", re
         for cat, rel_dir in directory_map.items():
             if rel_dir == cleaned:
                 return _DIRECTORY_ALIASES.get(cat, cat)
+        if cleaned.lower() == "seedvr2" and "SEEDVR2" in directory_map:
+            return "SEEDVR2"
     return _guess_model_type_from_node(node_type, field, ref)
 
 
@@ -729,6 +738,8 @@ def scan(workflow, *, node_types=None, include_hints=False):
                 hint_dir = directory_map.get(cleaned_dir, cleaned_dir)
                 if hint_dir != expected_dir and not (
                     cleaned_dir == "ultralytics" and dep.get("raw_reference") and hint.get("name") == dep.get("raw_reference")
+                ) and not (
+                    expected_dir == "SEEDVR2" and cleaned_dir.lower() == "seedvr2"
                 ):
                     continue
             candidates.append(hint)

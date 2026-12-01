@@ -361,7 +361,9 @@ export function ModelAddDialog({
                 ? '超分模型（upscale_models）支持 safetensors、gguf、onnx，以及来自 Hugging Face / 受信任 GitHub Release 的受控 .pt/.pth（仅做字节与安全结构校验）。'
                 : type === 'ultralytics_bbox' || type === 'ultralytics_segm'
                   ? 'Ultralytics 模型（ultralytics_bbox / ultralytics_segm）支持经安全校验的 .pt 权重以及 safetensors、gguf、onnx，映射至 models/ultralytics/bbox/ 或 segm/。'
-                  : '默认支持 safetensors、gguf、onnx；若导入超分模型 .pt/.pth 或 Ultralytics .pt，请切换至对应分类。'}
+                  : type === 'SEEDVR2'
+                    ? 'SeedVR2 模型（SEEDVR2）支持 safetensors、gguf 格式的 DiT 与 VAE 权重，映射至 ComfyUI/models/SEEDVR2/。'
+                    : '默认支持 safetensors、gguf、onnx；若导入超分模型 .pt/.pth 或 Ultralytics .pt，请切换至对应分类。'}
             </p>
 
             <details className="foldable">
