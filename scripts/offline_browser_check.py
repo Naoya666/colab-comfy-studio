@@ -7,7 +7,7 @@ from pathlib import Path
 from playwright.sync_api import sync_playwright
 
 BASE = os.environ.get("OFFLINE_BROWSER_BASE", "http://127.0.0.1:18788")
-OUT = Path("docs/offline-evidence")
+OUT = Path(os.environ.get("STUDIO_OFFLINE_EVIDENCE_DIR", "artifacts/offline-evidence"))
 OUT.mkdir(parents=True, exist_ok=True)
 (OUT / "screenshots").mkdir(exist_ok=True)
 report = {"page_errors": [], "external_requests": [], "screens": [], "batch_requests": 0}
@@ -128,12 +128,27 @@ with sync_playwright() as p:
     page.reload()
     page.get_by_role("button", name="打开设置", exact=True).wait_for()
     report["session_survived_reload"] = True
-    # Verify server-side logout clears studio_session cookie so cookie-only reads return 401.
+    # Verify a failed logout (503) keeps the user signed in with a retry alert instead of falsely showing logged out.
     page.get_by_role("button", name="打开设置", exact=True).click()
+    def fail_logout_once(route):
+        route.fulfill(
+            status=503,
+            content_type="application/json",
+            body=json.dumps({"error": {"code": "LOGOUT_UNAVAILABLE", "message": "模拟退出服务暂不可用"}}),
+        )
+    page.route("**/api/auth/logout", fail_logout_once)
+    page.get_by_role("button", name="退出登录").first.click()
+    page.get_by_role("alert").filter(has_text="退出未确认，请重试").first.wait_for()
+    assert page.get_by_role("button", name="进入工作台").count() == 0
+    assert page.get_by_role("button", name="退出登录").first.is_visible()
+    assert context.request.get(BASE + "/api/me").status == 200
+    report["failed_logout_keeps_session_and_prompts_retry"] = True
+    page.unroute("**/api/auth/logout", fail_logout_once)
+    # Verify server-side logout clears studio_session cookie so cookie-only reads return 401.
     with page.expect_response(lambda response: response.request.method == "POST" and response.url.endswith("/api/auth/logout")) as logged_out:
         page.get_by_role("button", name="退出登录").first.click()
     assert logged_out.value.status == 200, logged_out.value.text()
-    page.locator("input[type=password]").wait_for()
+    page.get_by_role("button", name="进入工作台").wait_for()
     me_after_logout = context.request.get(BASE + "/api/me")
     assert me_after_logout.status == 401, me_after_logout.text()
     report["logout_revokes_cookie_reads"] = True

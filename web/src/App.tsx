@@ -1965,10 +1965,17 @@ export default function App() {
             canEditGuard={adminRole}
             desktop={desktop}
             error={error}
-            onLogout={() => {
-              void logoutSession().finally(() => {
+            onLogout={async () => {
+              setError('');
+              try {
+                await logoutSession();
                 setLoggedIn(false);
-              });
+              } catch (err) {
+                const message = err instanceof Error ? err.message : '退出登录未确认，服务端会话可能仍有效，请重试';
+                setError(message);
+                pushToast(message, 'error');
+                throw err;
+              }
             }}
             onBack={() => setTab('创作')}
           />

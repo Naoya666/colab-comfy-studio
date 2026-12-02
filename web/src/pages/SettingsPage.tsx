@@ -40,7 +40,7 @@ export function SettingsPanel({
   canEditGuard: boolean;
   desktop?: boolean;
   error: string;
-  onLogout: () => void;
+  onLogout: () => Promise<void> | void;
   onBack?: () => void;
   accounts?: GpuAccount[];
   accountsLoaded?: boolean;
@@ -52,6 +52,21 @@ export function SettingsPanel({
   const [oauthConfigured, setOauthConfigured] = useState(false);
   const [oauthOpen, setOauthOpen] = useState(false);
   const [orderedSpecs, setOrderedSpecs] = useState<GpuSpecKey[] | undefined>(undefined);
+  const [loggingOut, setLoggingOut] = useState(false);
+  const [logoutError, setLogoutError] = useState('');
+
+  async function handleLogout() {
+    if (loggingOut) return;
+    setLoggingOut(true);
+    setLogoutError('');
+    try {
+      await onLogout();
+    } catch (err) {
+      setLogoutError(err instanceof Error ? err.message : '退出登录未确认，请重试');
+    } finally {
+      setLoggingOut(false);
+    }
+  }
 
   return (
     <div className={`${styles.stack} ${styles.workspaceGrid}`}>
@@ -59,8 +74,8 @@ export function SettingsPanel({
         <div className={`${styles.pageTitle} ${styles.workspaceWide}`}>
           <h2><Settings size={20} strokeWidth={1.6} aria-hidden />设置</h2>
           <div className={styles.titleActions}>
-            <button className="button secondary small" type="button" onClick={onLogout}>
-              <LogOut size={15} strokeWidth={1.6} aria-hidden />退出登录
+            <button className="button secondary small" type="button" disabled={loggingOut} onClick={() => void handleLogout()}>
+              <LogOut size={15} strokeWidth={1.6} aria-hidden />{loggingOut ? '退出中…' : '退出登录'}
             </button>
           </div>
         </div>
@@ -70,6 +85,7 @@ export function SettingsPanel({
           <h2><Settings size={20} strokeWidth={1.6} aria-hidden />设置</h2>
         </div>
       )}
+      {logoutError && <p className={`status error ${styles.workspaceWide}`} role="alert">{logoutError}</p>}
 
       <section className={`${styles.card} ${styles.workspaceWide} ${styles.appearanceBanner}`} aria-label="外观设置">
         <div className={styles.appearanceIntro}>
@@ -131,10 +147,12 @@ export function SettingsPanel({
 
       {!desktop && (
         <div className={styles.workspaceWide}>
-          <button className="button secondary big" type="button" onClick={onLogout}><LogOut size={17} strokeWidth={1.6} aria-hidden />退出登录</button>
+          <button className="button secondary big" type="button" disabled={loggingOut} onClick={() => void handleLogout()}>
+            <LogOut size={17} strokeWidth={1.6} aria-hidden />{loggingOut ? '退出中…' : '退出登录'}
+          </button>
         </div>
       )}
-      {error && <p className={`status error ${styles.workspaceWide}`} role="alert">{error}</p>}
+      {error && error !== logoutError && <p className={`status error ${styles.workspaceWide}`} role="alert">{error}</p>}
     </div>
   );
 }

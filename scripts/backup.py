@@ -18,6 +18,14 @@ def _sqlite_ro_uri(db: Path) -> str:
     return f"file:{quote(db.resolve().as_posix(), safe='/')}?mode=ro"
 
 
+def _sha256_file(path: Path, chunk_size: int = 1024 * 1024) -> str:
+    hasher = hashlib.sha256()
+    with path.open("rb") as fh:
+        while chunk := fh.read(chunk_size):
+            hasher.update(chunk)
+    return hasher.hexdigest()
+
+
 def create_backup(output_dir: Path, *, database_url: str | None = None, data_dir: Path | None = None) -> dict:
     from app.config import settings
 
@@ -66,11 +74,11 @@ def create_backup(output_dir: Path, *, database_url: str | None = None, data_dir
                         if child.is_dir():
                             archive.add(child, arcname=name)
                             included_dirs.append(name)
+            digest = _sha256_file(dest)
         except BaseException:
             dest.unlink(missing_ok=True)
             raise
 
-    digest = hashlib.sha256(dest.read_bytes()).hexdigest()
     return {
         "path": str(dest.resolve()),
         "sha256": digest,

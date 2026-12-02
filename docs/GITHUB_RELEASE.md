@@ -27,7 +27,7 @@
 
 ## 3. 本地检查命令
 
-推送前建议跑一遍测试、依赖审计、离线验收和构建：
+推送前建议跑一遍测试、依赖审计、离线验收和构建（`verify_offline.py` 默认将日志、审计报告与截图写入被 `.gitignore` 忽略的 `artifacts/offline-evidence/`，不会改写纳入 `SOURCE_MANIFEST.sha256` 的历史基线文件）：
 
 ```bash
 uv run pytest -q

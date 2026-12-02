@@ -8,6 +8,8 @@ from urllib.parse import parse_qs, urlparse
 from playwright.sync_api import sync_playwright
 
 BASE=os.environ.get('OFFLINE_BROWSER_BASE','http://127.0.0.1:18789')
+OUT=Path(os.environ.get('STUDIO_OFFLINE_EVIDENCE_DIR','artifacts/offline-evidence'))
+OUT.mkdir(parents=True,exist_ok=True)
 assert BASE.startswith('http://127.0.0.1:'), 'local-only test origin required'
 def _chromium_launch_kwargs(playwright):
     candidates = []
@@ -91,6 +93,6 @@ with sync_playwright() as p:
     overflow=page.evaluate('document.documentElement.scrollWidth>innerWidth')
     assert not overflow and not errors and not external
     report={'synthetic':True,'input_jobs':200,'input_assets':1000,'initial_job_nodes':initial_jobs,'initial_asset_nodes':initial_assets,'load_more_and_search':True,'overflow':overflow,'page_errors':errors,'external_requests':external,'interaction_seconds':round(time.perf_counter()-start,3)}
-    Path('docs/offline-evidence/long-list-browser-report.json').write_text(json.dumps(report,indent=2))
+    (OUT/'long-list-browser-report.json').write_text(json.dumps(report,indent=2))
     print(json.dumps(report))
     browser.close()

@@ -7,7 +7,8 @@ from playwright.sync_api import sync_playwright
 
 BASE=os.environ.get('OFFLINE_BROWSER_BASE','http://127.0.0.1:18793')
 assert BASE.startswith('http://127.0.0.1:')
-OUT=Path('docs/offline-evidence')
+OUT=Path(os.environ.get('STUDIO_OFFLINE_EVIDENCE_DIR','artifacts/offline-evidence'))
+(OUT/'screenshots').mkdir(parents=True,exist_ok=True)
 report={'fixture':True,'physical_android_keyboard':False,'errors':[],'external':[]}
 with sync_playwright() as p:
     browser=p.chromium.launch(executable_path=os.environ.get('OFFLINE_CHROMIUM','/opt/data/.cache/ms-playwright/chromium-1223/chrome-linux64/chrome'),args=['--no-sandbox'])

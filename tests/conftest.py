@@ -51,7 +51,8 @@ def offline_gate(monkeypatch, tmp_path):
 
 
 def pytest_sessionfinish(session, exitstatus):
-    target = Path("docs/offline-evidence/network-audit.json")
+    evidence_dir = Path(os.environ.get("STUDIO_OFFLINE_EVIDENCE_DIR", "artifacts/offline-evidence"))
+    target = evidence_dir / "network-audit.json"
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(json.dumps({**COUNTS, "blocked_attempts": ATTEMPTS,
                                   "test_exit_status": int(exitstatus)}, indent=2))

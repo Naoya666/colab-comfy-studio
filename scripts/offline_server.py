@@ -22,6 +22,10 @@ def main():
     if not 1024 <= args.port <= 65535:
         parser.error("port must be 1024..65535")
     audit_path=os.environ.get('STUDIO_OFFLINE_AUDIT_PATH')
+    evidence_dir=Path(
+        os.environ.get('STUDIO_OFFLINE_EVIDENCE_DIR')
+        or (Path(__file__).resolve().parents[1] / "artifacts/offline-evidence")
+    )
     root = Path(tempfile.mkdtemp(prefix="studio-mock-"))
     for key in list(os.environ):
         if key.startswith(
@@ -38,9 +42,7 @@ def main():
         SESSION_SECRET=secrets.token_urlsafe(48),
         ENVIRONMENT="offline-test",
         SITE_URL=f"http://127.0.0.1:{args.port}",
-        STUDIO_OFFLINE_AUDIT=audit_path or str(
-            Path(__file__).resolve().parents[1] / "docs/offline-evidence/application-network-audit.json"
-        ),
+        STUDIO_OFFLINE_AUDIT=audit_path or str(evidence_dir / "application-network-audit.json"),
     )
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "api"))
     from cryptography.fernet import Fernet

@@ -322,3 +322,61 @@ test('logoutSession posts to /api/auth/logout with credentials and clears local 
   const appSource = readFileSync(join(process.cwd(), 'src/App.tsx'), 'utf8');
   assert.ok(appSource.includes('logoutSession'), 'App.tsx should call logoutSession on logout');
 });
+
+test('logoutSession keeps local session and throws retryable ApiError on HTTP 503', async () => {
+  let removedKey = '';
+  let expiredEvents = 0;
+  globalThis.sessionStorage = {
+    getItem(key) { return key === 'colab-gpu-studio-token' ? 'tok-503' : ''; },
+    setItem() {},
+    removeItem(key) { removedKey = key; },
+  };
+  globalThis.window = {
+    setTimeout,
+    clearTimeout,
+    dispatchEvent(evt) { if (evt?.type === 'gpu-auth-expired') expiredEvents += 1; },
+  };
+  globalThis.fetch = async (url, init) => {
+    requests.push({ url: String(url), init });
+    return new Response(JSON.stringify({ error: { message: '服务暂不可用' } }), {
+      status: 503,
+      headers: { 'content-type': 'application/json' },
+    });
+  };
+
+  await assert.rejects(
+    () => api.logoutSession(),
+    (err) => err?.name === 'ApiError' && err.status === 503 && err.code === 'LOGOUT_FAILED' && err.message.includes('重试'),
+  );
+  assert.equal(removedKey, '');
+  assert.equal(expiredEvents, 0);
+});
+
+test('logoutSession aborts on timeout and preserves session for retry', async () => {
+  let removedKey = '';
+  let expiredEvents = 0;
+  globalThis.sessionStorage = {
+    getItem(key) { return key === 'colab-gpu-studio-token' ? 'tok-timeout' : ''; },
+    setItem() {},
+    removeItem(key) { removedKey = key; },
+  };
+  globalThis.window = {
+    setTimeout,
+    clearTimeout,
+    dispatchEvent(evt) { if (evt?.type === 'gpu-auth-expired') expiredEvents += 1; },
+  };
+  globalThis.fetch = (_url, init) => new Promise((_resolve, reject) => {
+    init.signal.addEventListener('abort', () => {
+      const abortErr = new Error('aborted');
+      abortErr.name = 'AbortError';
+      reject(abortErr);
+    }, { once: true });
+  });
+
+  await assert.rejects(
+    () => api.logoutSession(25),
+    (err) => err?.name === 'ApiError' && err.code === 'LOGOUT_TIMEOUT' && err.message.includes('重试'),
+  );
+  assert.equal(removedKey, '');
+  assert.equal(expiredEvents, 0);
+});

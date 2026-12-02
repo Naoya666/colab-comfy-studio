@@ -1,4 +1,5 @@
 """Reproducible local-only verification. Owns and stops both fresh demo servers."""
+import argparse
 import json
 import os
 import socket
@@ -11,12 +12,25 @@ from pathlib import Path
 import httpx
 
 ROOT=Path(__file__).resolve().parents[1]
-OUT=ROOT/'docs/offline-evidence'
+DEFAULT_OUT=ROOT/'artifacts/offline-evidence'
 
 
-def clean_environment():
+def resolve_output_dir(cli_output_dir=None):
+    raw=cli_output_dir or os.environ.get('STUDIO_OFFLINE_EVIDENCE_DIR')
+    if not raw:
+        return DEFAULT_OUT
+    path=Path(raw)
+    return path if path.is_absolute() else (ROOT/path)
+
+
+def clean_environment(out_dir):
     env={k:v for k,v in os.environ.items() if not k.startswith(('GOOGLE_','GPU_','STUDIO_','DATABASE_','DATA_','ENCRYPTION_','SESSION_','ATELIER_'))}
-    env.update(GPU_REAL_ENABLED='0',GPU_STORAGE='local',ENVIRONMENT='offline-test')
+    env.update(
+        GPU_REAL_ENABLED='0',
+        GPU_STORAGE='local',
+        ENVIRONMENT='offline-test',
+        STUDIO_OFFLINE_EVIDENCE_DIR=str(out_dir),
+    )
     return env
 
 
@@ -35,10 +49,10 @@ def free_port():
         return sock.getsockname()[1]
 
 
-def browser_group(fault,checks,env):
+def browser_group(fault,checks,env,out_dir):
     port=free_port()
     base=f'http://127.0.0.1:{port}'
-    env={**env,'OFFLINE_BROWSER_BASE':base,'STUDIO_OFFLINE_AUDIT_PATH':str(OUT/('fault-network-audit.json' if fault else 'normal-network-audit.json'))}
+    env={**env,'OFFLINE_BROWSER_BASE':base,'STUDIO_OFFLINE_AUDIT_PATH':str(out_dir/('fault-network-audit.json' if fault else 'normal-network-audit.json'))}
     command=[sys.executable,'scripts/offline_server.py','--port',str(port)]
     if fault:
         command.append('--fail-first-start')
@@ -60,7 +74,7 @@ def browser_group(fault,checks,env):
                         raise RuntimeError('demo readiness timed out')
                     time.sleep(0.1)
             for script in checks:
-                run([sys.executable,'scripts/'+script+'.py'],env,OUT/(script+'.log'))
+                run([sys.executable,'scripts/'+script+'.py'],env,out_dir/(script+'.log'))
         finally:
             server.terminate()
             try:
@@ -71,26 +85,30 @@ def browser_group(fault,checks,env):
 
 
 def main():
-    OUT.mkdir(parents=True,exist_ok=True)
-    env=clean_environment()
+    parser=argparse.ArgumentParser(description='Run isolated local offline verification.')
+    parser.add_argument('--output-dir',default=None,help='Directory for logs, audits, reports, and screenshots (default: artifacts/offline-evidence).')
+    args=parser.parse_args()
+    out_dir=resolve_output_dir(args.output_dir)
+    out_dir.mkdir(parents=True,exist_ok=True)
+    env=clean_environment(out_dir)
     # A failed run must never leave an older success marker or audit behind.
     for name in ('verification-run.json','network-audit.json','normal-network-audit.json','fault-network-audit.json'):
-        (OUT/name).unlink(missing_ok=True)
-    run([sys.executable,'-m','ruff','check','api','tests'],env,OUT/'ruff.log')
-    run([sys.executable,'-m','pytest','-q'],env,OUT/'pytest.log')
-    run(['npm','--prefix','web','run','test:contract'],env,OUT/'frontend-contract.log')
-    run(['npm','--prefix','web','run','build'],env,OUT/'frontend-build.log')
-    browser_group(False,['offline_browser_check'],env)
-    browser_group(True,['offline_attempt_browser_check','offline_list_browser_check'],env)
+        (out_dir/name).unlink(missing_ok=True)
+    run([sys.executable,'-m','ruff','check','api','tests'],env,out_dir/'ruff.log')
+    run([sys.executable,'-m','pytest','-q'],env,out_dir/'pytest.log')
+    run(['npm','--prefix','web','run','test:contract'],env,out_dir/'frontend-contract.log')
+    run(['npm','--prefix','web','run','build'],env,out_dir/'frontend-build.log')
+    browser_group(False,['offline_browser_check'],env,out_dir)
+    browser_group(True,['offline_attempt_browser_check','offline_list_browser_check'],env,out_dir)
     audit_files=['network-audit.json','normal-network-audit.json','fault-network-audit.json']
     audits={}
     for name in audit_files:
-        value=json.loads((OUT/name).read_text())
+        value=json.loads((out_dir/name).read_text())
         assert not value.get('blocked_attempts'),value
         assert all(value.get(key,0)==0 for key in ('real_runtime_create_count','real_runtime_delete_count','real_mcp_call_count','real_colab_oauth_call_count')),value
         audits[name]=value
-    (OUT/'verification-run.json').write_text(json.dumps({'passed':True,'fresh_servers':2,'audits':audits},indent=2))
-    print('PASS: fresh-server offline verification; no real API attempts',flush=True)
+    (out_dir/'verification-run.json').write_text(json.dumps({'passed':True,'fresh_servers':2,'audits':audits},indent=2))
+    print(f'PASS: fresh-server offline verification; no real API attempts; output={out_dir}',flush=True)
 
 
 if __name__=='__main__':

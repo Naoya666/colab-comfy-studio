@@ -411,21 +411,41 @@ function sessionToken(): string { try { return sessionStorage.getItem(TOKEN_KEY)
 export function isLoggedIn(): boolean { return Boolean(sessionToken()); }
 export function logout(): void { try { sessionStorage.removeItem(TOKEN_KEY); } catch { /* storage can be unavailable in private mode */ } if (typeof window !== 'undefined') window.dispatchEvent(new Event('gpu-auth-expired')); }
 
-export async function logoutSession(): Promise<void> {
+export async function logoutSession(timeoutMs = 8000): Promise<void> {
+  const headers = new Headers();
+  const token = sessionToken();
+  if (token) headers.set('Authorization', `Bearer ${token}`);
+  const controller = new AbortController();
+  const timeout = window.setTimeout(() => controller.abort(), timeoutMs);
+  let response: Response;
   try {
-    const headers = new Headers();
-    const token = sessionToken();
-    if (token) headers.set('Authorization', `Bearer ${token}`);
-    await fetch(`${API_BASE}/api/auth/logout`, {
+    response = await fetch(`${API_BASE}/api/auth/logout`, {
       method: 'POST',
       headers,
       credentials: 'include',
+      signal: controller.signal,
     });
-  } catch {
-    /* still clear local token even if server is temporarily unreachable */
+  } catch (cause) {
+    if (cause instanceof Error && cause.name === 'AbortError') {
+      throw new ApiError('退出登录超时，服务端登录状态可能仍有效，请重试', 0, 'LOGOUT_TIMEOUT');
+    }
+    throw new ApiError('无法连接服务，服务端登录状态可能仍有效，请重试退出', 0, 'LOGOUT_NETWORK_ERROR');
   } finally {
-    logout();
+    window.clearTimeout(timeout);
   }
+  if (!response.ok) {
+    let message = `退出登录失败（HTTP ${response.status}），服务端登录状态可能仍有效，请重试`;
+    try {
+      const body = await response.json();
+      if (isRecord(body) && isRecord(body.error) && typeof body.error.message === 'string' && body.error.message.trim()) {
+        message = `${body.error.message.trim()}（退出未确认，请重试）`;
+      }
+    } catch {
+      /* ignore non-JSON error body */
+    }
+    throw new ApiError(message, response.status, 'LOGOUT_FAILED');
+  }
+  logout();
 }
 
 /** GPU APIs use {data,error,request_id}; direct responses remain readable during backend rollout. */
