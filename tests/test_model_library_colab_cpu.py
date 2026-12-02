@@ -864,3 +864,121 @@ def test_colab_cpu_acquire_fails_cleanly_when_cpu_spec_ineligible(env):
     assert len(provider.created) == 0
     assert all(i["state"] == "deleted" for i in repo.list("instances", owner))
     assert all(lease["state"] == "deleted" for lease in repo.list("leases", owner))
+
+
+def test_colab_cpu_cu_guard_fail_closed_on_sample_error_for_select_and_reuse(env):
+    _, repo, owner = env
+    _create_account(repo, owner, "acc-low", "低余额账号")
+    CuGuardService(repo).save(owner, {"min_balance_cu": 10.0})
+
+    from app.gpu import ccu
+    from app.gpu.model_sources import ModelError
+    from app.gpu.model_transfer_colab import _select_colab_account
+
+    with ccu.transaction(repo, owner) as session:
+        ccu.setting(
+            session,
+            ccu._snapshot_key(owner, "acc-low"),
+            {"balance": 5.0, "error": "sample_failed", "fetched_at": 1000.0},
+            owner,
+        )
+
+    # New selection (both auto and pinned) must fail closed just like CuGuardService.check().
+    with pytest.raises(ModelError, match="余额底线"):
+        _select_colab_account(repo, owner, None, clock=lambda: 1010.0, require_live_colab_creds=True)
+    with pytest.raises(ModelError, match="余额底线"):
+        _select_colab_account(repo, owner, "acc-low", clock=lambda: 1010.0, require_live_colab_creds=True)
+
+    # Reuse path must also fail closed, retire the idle instance, and refuse allocation.
+    lease = repo.create(
+        "leases",
+        owner,
+        {
+            "state": "idle",
+            "provider": "colab",
+            "account_id": "acc-low",
+            "model_transfer": True,
+            "handle": {"runtime_name": "runtimes/studio-mt-low", "ready": True},
+            "idle_deadline_at": 2000.0,
+            "deadline_epoch": 2000.0,
+        },
+    )
+    inst = repo.create(
+        "instances",
+        owner,
+        {
+            "state": "retained_idle",
+            "provider": "colab",
+            "account_id": "acc-low",
+            "model_transfer": True,
+            "lease_id": lease["id"],
+            "idle_deadline_at": 2000.0,
+            "runtime_deleted": False,
+        },
+    )
+    provider = _FakeProvider()
+    with pytest.raises(ModelError, match="余额底线"):
+        _acquire_transfer_instance(
+            repo,
+            owner,
+            {"id": "task-low"},
+            {"filename": "weights.safetensors"},
+            {"mode": "colab_cpu", "account_id": "acc-low"},
+            provider_factory=lambda _job: provider,
+            clock=lambda: 1010.0,
+            sleep=lambda _s: None,
+        )
+    assert len(provider.created) == 0
+    assert repo.get("instances", inst["id"], owner)["state"] == "releasing"
+    assert repo.get("leases", lease["id"], owner)["force_stop"] is True
+
+
+def test_colab_cpu_reuse_blocked_when_real_colab_disabled(env, monkeypatch):
+    _, repo, owner = env
+    _create_account(repo, owner, "acc-1", "账号1")
+    monkeypatch.setenv("GPU_REAL_ENABLED", "0")
+    monkeypatch.delenv("STUDIO_OFFLINE_TEST", raising=False)
+
+    from app.gpu.model_sources import ModelError
+
+    lease = repo.create(
+        "leases",
+        owner,
+        {
+            "state": "idle",
+            "provider": "colab",
+            "account_id": "acc-1",
+            "model_transfer": True,
+            "handle": {"runtime_name": "runtimes/studio-mt-idle", "ready": True},
+            "idle_deadline_at": 2000.0,
+            "deadline_epoch": 2000.0,
+        },
+    )
+    inst = repo.create(
+        "instances",
+        owner,
+        {
+            "state": "retained_idle",
+            "provider": "colab",
+            "account_id": "acc-1",
+            "model_transfer": True,
+            "lease_id": lease["id"],
+            "idle_deadline_at": 2000.0,
+            "runtime_deleted": False,
+        },
+    )
+
+    with pytest.raises(ModelError, match="未启用真实 Colab"):
+        _acquire_transfer_instance(
+            repo,
+            owner,
+            {"id": "task-disabled"},
+            {"filename": "weights.safetensors"},
+            {"mode": "colab_cpu", "account_id": "acc-1"},
+            provider_factory=None,
+            clock=lambda: 1010.0,
+            sleep=lambda _s: None,
+        )
+    # Existing idle instance must remain untouched (not reclaimed into busy).
+    assert repo.get("instances", inst["id"], owner)["state"] == "retained_idle"
+    assert repo.get("leases", lease["id"], owner)["state"] == "idle"

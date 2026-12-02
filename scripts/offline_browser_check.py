@@ -12,12 +12,26 @@ OUT.mkdir(parents=True, exist_ok=True)
 (OUT / "screenshots").mkdir(exist_ok=True)
 report = {"page_errors": [], "external_requests": [], "screens": [], "batch_requests": 0}
 assert BASE.startswith('http://127.0.0.1:'), 'local-only test origin required'
+def _chromium_launch_kwargs(playwright):
+    candidates = []
+    if os.environ.get("OFFLINE_CHROMIUM"):
+        candidates.append(Path(os.environ["OFFLINE_CHROMIUM"]))
+    default_exec = getattr(playwright.chromium, "executable_path", None)
+    if default_exec:
+        candidates.append(Path(default_exec))
+    for cache_root in (Path.home() / ".cache/ms-playwright", Path("/opt/data/.cache/ms-playwright")):
+        if cache_root.is_dir():
+            candidates.extend(sorted(cache_root.glob("chromium-*/chrome-linux*/chrome"), reverse=True))
+    kwargs = {"headless": True, "args": ["--no-sandbox"]}
+    for candidate in candidates:
+        if candidate.is_file():
+            kwargs["executable_path"] = str(candidate)
+            break
+    return kwargs
+
+
 with sync_playwright() as p:
-    browser = p.chromium.launch(
-        executable_path=os.environ.get("OFFLINE_CHROMIUM", "/opt/data/.cache/ms-playwright/chromium-1223/chrome-linux64/chrome"),
-        headless=True,
-        args=["--no-sandbox"],
-    )
+    browser = p.chromium.launch(**_chromium_launch_kwargs(p))
     context = browser.new_context(viewport={"width": 390, "height": 844}, is_mobile=True)
 
     def intercept(route):
@@ -44,7 +58,10 @@ with sync_playwright() as p:
     if isinstance(existing,dict): existing=existing.get('items',existing.get('jobs',[]))
     baseline_ids={job['id'] for job in existing}
     page.get_by_label("生成数量", exact=True).fill("3")
-    page.get_by_label("任务完成后的策略").select_option("batch")
+    strategy_select = page.get_by_label("任务完成后的策略")
+    if not strategy_select.is_visible():
+        page.get_by_role("button", name="运行设置").click()
+    strategy_select.select_option("batch")
     page.get_by_role("button", name="立即生成").click()
     with page.expect_response(lambda response: response.request.method=='POST' and response.url.endswith('/api/gpu/batches')) as submitted:
         page.get_by_role("dialog", name="确认提交任务").get_by_role("button", name="确认启动").evaluate("button=>{button.click();button.click()}")
@@ -93,6 +110,9 @@ with sync_playwright() as p:
     page.get_by_label('搜索作品',exact=True).fill('no-such-asset-unique-marker')
     assert page.locator('img').count()==0
     page.get_by_label('搜索作品',exact=True).fill('')
+    stack_toggle = page.get_by_role('button', name='批次已堆叠')
+    if stack_toggle.count() > 0 and stack_toggle.first.is_visible():
+        stack_toggle.first.click()
     for image in page.locator('img').all():
         image.scroll_into_view_if_needed()
         image.evaluate("img=>img.loading='eager'")
@@ -108,6 +128,15 @@ with sync_playwright() as p:
     page.reload()
     page.get_by_role("button", name="打开设置", exact=True).wait_for()
     report["session_survived_reload"] = True
+    # Verify server-side logout clears studio_session cookie so cookie-only reads return 401.
+    page.get_by_role("button", name="打开设置", exact=True).click()
+    with page.expect_response(lambda response: response.request.method == "POST" and response.url.endswith("/api/auth/logout")) as logged_out:
+        page.get_by_role("button", name="退出登录").first.click()
+    assert logged_out.value.status == 200, logged_out.value.text()
+    page.locator("input[type=password]").wait_for()
+    me_after_logout = context.request.get(BASE + "/api/me")
+    assert me_after_logout.status == 401, me_after_logout.text()
+    report["logout_revokes_cookie_reads"] = True
     browser.close()
 (OUT / "browser-report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2))
 overflow = [r for r in report["screens"] if r["scroll"] > r["width"]]

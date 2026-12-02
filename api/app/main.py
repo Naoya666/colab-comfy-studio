@@ -382,6 +382,20 @@ def login(body: Login, request: Request):
         secure=settings.site_url.startswith("https://"),
         samesite="lax",
         max_age=43200,
+        path="/",
+    )
+    return response
+
+
+@app.post("/api/auth/logout")
+def logout():
+    response = JSONResponse({"logged_out": True})
+    response.delete_cookie(
+        "studio_session",
+        path="/",
+        httponly=True,
+        secure=settings.site_url.startswith("https://"),
+        samesite="lax",
     )
     return response
 

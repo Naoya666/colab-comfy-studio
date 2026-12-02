@@ -162,7 +162,7 @@ def _select_colab_account(
 
     connected_ids = _colab_connected_account_ids(repo, owner)
     guard = CuGuardService(repo, clock)
-    guard_state = guard.state(owner)
+    guard_state = guard.state(owner, fail_closed_on_sample_error=True)
 
     if requested_account_id:
         target = next((a for a in all_accounts if _account_key(a) == requested_account_id), None)
@@ -298,10 +298,17 @@ def _pseudo_job(owner: str, instance_id: str, account_id: str, owner_job_id: str
     }
 
 
-def _default_provider_for(repo, job: dict):
+def _ensure_real_colab_enabled(*, provider_factory: Callable | None = None) -> None:
+    if provider_factory is not None:
+        return
     config = GpuConfig.from_env()
     if os.getenv("STUDIO_OFFLINE_TEST") == "1" or not config.real_enabled:
         raise ModelError("当前未启用真实 Colab 运行时，无法使用 Colab CPU 云端下载")
+
+
+def _default_provider_for(repo, job: dict):
+    _ensure_real_colab_enabled()
+    config = GpuConfig.from_env()
     return default_provider_factory(job, config, store=repo, owner_id=job["owner_id"])
 
 
@@ -409,11 +416,12 @@ def _acquire_transfer_instance(
     sleep: Callable[[float], None] = time.sleep,
 ) -> tuple[dict, dict]:
     """Reuse an existing healthy model-transfer CPU instance or allocate a fresh one."""
+    _ensure_real_colab_enabled(provider_factory=provider_factory)
     cfg = normalize_transfer_settings(transfer_settings)
     requested_account_id = cfg["account_id"]
     now = clock()
     guard = CuGuardService(repo, clock)
-    guard_state = guard.state(owner)
+    guard_state = guard.state(owner, fail_closed_on_sample_error=True)
 
     # 1) Try reusing a live model-transfer CPU instance.
     for inst, lease in _find_live_transfer_instances(repo, owner):
@@ -475,10 +483,7 @@ def _acquire_transfer_instance(
 
     # 2) Allocate a fresh Colab CPU instance under the standard durable Instance + Lease + CCU lifecycle.
     require_live_creds = provider_factory is None
-    if provider_factory is None:
-        config = GpuConfig.from_env()
-        if os.getenv("STUDIO_OFFLINE_TEST") == "1" or not config.real_enabled:
-            raise ModelError("当前未启用真实 Colab 运行时，无法使用 Colab CPU 云端下载")
+    _ensure_real_colab_enabled(provider_factory=provider_factory)
 
     account = _select_colab_account(
         repo,

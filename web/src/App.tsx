@@ -32,7 +32,7 @@ import {
   getGpuComputeSpecs, getGpuFixedPrompts, getGpuJob, getGpuJobs, getGpuModels, listGpuInstances,
   getGpuPresets, getReferenceAssets, getGpuSettings, getGpuSpecOrder, getGpuUsage, getGpuWorkflowSchema, getGpuWorkflows, getProjects,
   importGpuWorkflow,
-  isLoggedIn, previewGpuJobReuse, publishGpuWorkflow, renameProject, retryGpuJob, retryGpuAttempt, saveGpuFixedPrompts, setDefaultProject, stopGpuCompute,
+  isLoggedIn, logoutSession, previewGpuJobReuse, publishGpuWorkflow, renameProject, retryGpuJob, retryGpuAttempt, saveGpuFixedPrompts, setDefaultProject, stopGpuCompute,
   updateGpuPreset, uploadAsset,
   validateGpuWorkflow, rollbackGpuWorkflow, deactivateGpuWorkflow, saveGpuPreset, ApiError,
   type ComputeSpec, type GalleryAsset, type GpuJob, type GpuPreset,
@@ -1966,8 +1966,9 @@ export default function App() {
             desktop={desktop}
             error={error}
             onLogout={() => {
-              sessionStorage.removeItem('colab-gpu-studio-token');
-              setLoggedIn(false);
+              void logoutSession().finally(() => {
+                setLoggedIn(false);
+              });
             }}
             onBack={() => setTab('创作')}
           />

@@ -84,7 +84,7 @@ docker compose pull
 docker compose up -d --no-build
 ```
 
-- **镜像地址与标签**：默认拉取多架构清单 `ghcr.io/naoya666/colab-comfy-studio:latest`（与 `main` 分支最新通过 CI 的提交保持同步）。如需锁定版本，可在 `.env` 中设置 `STUDIO_IMAGE`（多架构支持 `:main`、`:sha-<7位提交SHA>` 或版本 Tag；单架构可使用 `:sha-<7位提交SHA>-amd64` / `-arm64`），或手动执行 `docker pull ghcr.io/naoya666/colab-comfy-studio:latest`。
+- **镜像地址与标签（生产环境建议锁定版本）**：`docker-compose.example.yml` 未指定 `STUDIO_IMAGE` 时默认拉取 `ghcr.io/naoya666/colab-comfy-studio:latest`，但 `:latest` 会随 `main` 开发分支的 CI 构建自动滚动更新。**正式/生产部署建议在 `.env` 中显式固定 `STUDIO_IMAGE` 到对应发布版本 Tag（例如 `ghcr.io/naoya666/colab-comfy-studio:v<版本号>`）、提交标签（`:sha-<7位提交SHA>`）或不可变镜像摘要（`@sha256:...`）**；单架构镜像也可指定 `:sha-<7位提交SHA>-amd64` / `-arm64`。
 - **GHCR 权限提示**：若拉取时提示 `unauthorized` / `denied`，说明该镜像包在 GitHub Packages 中为私有状态——仓库管理员可在 GitHub `Packages → colab-comfy-studio → Package settings` 将可见性设为 **Public** 以支持免登录拉取，或使用含 `read:packages` 权限的 PAT 登录：`echo <GITHUB_PAT> | docker login ghcr.io -u <GitHub用户名> --password-stdin`。
 
 启动后访问 `http://127.0.0.1:8788`，使用 `.env` 中的 `STUDIO_PASSWORD` 登录：
@@ -203,7 +203,27 @@ uv run python scripts/offline_server.py --port 18788
 
 ### 备份与版本升级
 
-- **数据备份**：SQLite 部署可运行 `PYTHONPATH=api uv run python scripts/backup.py` 生成一致性快照与本地产物归档（脚本不会打包 `.env`，请单独安全保管 `.env` 与 `ENCRYPTION_KEY`）；PostgreSQL 请使用 `pg_dump -Fc`。
+- **数据备份**：
+  - **Docker Compose（默认命名卷 `studio-data:/data`）**：数据库位于容器内 `/data/studio.db`，请在 `api` 容器内执行备份并拷贝归档到宿主机（归档包含一致性 SQLite 快照及 `assets`、`asset-thumbs-pinned`、`gpu`、`gpu-results`、`metadata`，不会打包 `.env`，请单独安全保管 `.env` 与 `ENCRYPTION_KEY`）：
+
+```bash
+mkdir -p backups
+BACKUP_PATH=$(docker compose exec -T api python scripts/backup.py --output /tmp | python3 -c "import json,sys; print(json.load(sys.stdin)['path'])")
+docker compose cp "api:${BACKUP_PATH}" ./backups/
+docker compose exec -T api rm -f "${BACKUP_PATH}"
+```
+
+  - **本机直接运行（非 Docker，使用 `./data/studio.db`）**：运行 `PYTHONPATH=api uv run python scripts/backup.py` 生成归档到 `./backups/`。
+  - **数据恢复（Docker Compose）**：先停止服务，再将备份归档解压覆盖回 `studio-data` 数据卷并重启（恢复前请确认 `.env` 中的 `ENCRYPTION_KEY` 与备份时一致）：
+
+```bash
+docker compose down
+docker compose run --rm --no-deps --entrypoint sh -v "$PWD/backups:/backups:ro" api -c 'rm -rf /data/studio.db /data/studio.db-wal /data/studio.db-shm /data/assets /data/asset-thumbs-pinned /data/gpu /data/gpu-results /data/metadata && tar -xzf /backups/<归档文件名>.tgz -C /data'
+docker compose up -d --no-build
+docker compose exec api alembic upgrade head
+```
+
+  - **PostgreSQL**：请使用 `pg_dump -Fc`。
 - **云端镜像升级（推荐）**：直接拉取最新 GHCR 镜像并重启容器，涉及表结构更新时执行数据库迁移：
 
 ```bash

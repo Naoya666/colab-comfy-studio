@@ -12,6 +12,7 @@ from app.gpu.accounts import AccountService
 from app.gpu.google import GoogleService
 from app.gpu.repository import Repository
 from app.security import decrypt_secret, encrypt_secret
+from cryptography.fernet import Fernet
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from fastapi.testclient import TestClient
@@ -21,7 +22,7 @@ CALLBACK = "http://localhost:8788/api/gpu/auth/google/callback"
 
 
 def client(monkeypatch, tmp_path, user=None):
-    monkeypatch.setattr(settings, "encryption_key", "X" * 43 + "=")
+    monkeypatch.setattr(settings, "encryption_key", Fernet.generate_key().decode())
     monkeypatch.setattr(settings, "site_url", "http://localhost:8788")
     store = Store(f"sqlite:///{tmp_path / 'oauth.sqlite'}")
     app = FastAPI()

@@ -295,3 +295,30 @@ test('batch ZIP download and local storage governance clients match backend cont
   assert.equal(result.request.init.method, 'POST');
   assert.deepEqual(result.body, {});
 });
+
+test('logoutSession posts to /api/auth/logout with credentials and clears local token', async () => {
+  let removedKey = '';
+  let expiredEvents = 0;
+  globalThis.sessionStorage = {
+    getItem(key) { return key === 'colab-gpu-studio-token' ? 'tok-123' : ''; },
+    setItem() {},
+    removeItem(key) { removedKey = key; },
+  };
+  globalThis.window = {
+    setTimeout,
+    clearTimeout,
+    dispatchEvent(evt) { if (evt?.type === 'gpu-auth-expired') expiredEvents += 1; },
+  };
+
+  await api.logoutSession();
+  const request = lastRequest();
+  assert.equal(request.url, '/api/auth/logout');
+  assert.equal(request.init.method, 'POST');
+  assert.equal(request.init.credentials, 'include');
+  assert.equal(header(request, 'Authorization'), 'Bearer tok-123');
+  assert.equal(removedKey, 'colab-gpu-studio-token');
+  assert.equal(expiredEvents, 1);
+
+  const appSource = readFileSync(join(process.cwd(), 'src/App.tsx'), 'utf8');
+  assert.ok(appSource.includes('logoutSession'), 'App.tsx should call logoutSession on logout');
+});

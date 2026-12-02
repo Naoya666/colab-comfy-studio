@@ -5,6 +5,7 @@ from app.gpu.accounts import AccountService
 from app.gpu.google import GoogleService
 from app.gpu.repository import Repository
 from app.security import encrypt_secret
+from cryptography.fernet import Fernet
 
 
 def test_scoped_state_invalidation_preserves_other_pending_authorization(monkeypatch):
@@ -17,7 +18,7 @@ def test_scoped_state_invalidation_preserves_other_pending_authorization(monkeyp
 
 
 def test_explicit_default_app_overrides_old_shared_app(monkeypatch):
-    monkeypatch.setattr(settings, 'encryption_key', 'X'*43+'=')
+    monkeypatch.setattr(settings, 'encryption_key', Fernet.generate_key().decode())
     repo = Repository(Store('sqlite:///:memory:'))
     account = AccountService.default_account_id('owner')
     repo.create('accounts', 'owner', {'legacy_default': True}, record_id=account)
@@ -28,7 +29,7 @@ def test_explicit_default_app_overrides_old_shared_app(monkeypatch):
 
 def test_canonical_default_app_does_not_replace_legacy_shared_fallback(monkeypatch):
     from app.oauth_config_routes import config_id
-    monkeypatch.setattr(settings, 'encryption_key', 'X'*43+'=')
+    monkeypatch.setattr(settings, 'encryption_key', Fernet.generate_key().decode())
     repo = Repository(Store('sqlite:///:memory:'))
     account = AccountService.default_account_id('owner')
     repo.create('accounts', 'owner', {'legacy_default': True}, record_id=account)
@@ -40,7 +41,7 @@ def test_canonical_default_app_does_not_replace_legacy_shared_fallback(monkeypat
 
 def test_unscoped_app_never_borrows_new_default_dedicated_app(monkeypatch):
     from app.oauth_config_routes import config_id
-    monkeypatch.setattr(settings, 'encryption_key', 'X'*43+'=')
+    monkeypatch.setattr(settings, 'encryption_key', Fernet.generate_key().decode())
     repo = Repository(Store('sqlite:///:memory:'))
     aid = AccountService.default_account_id('owner')
     repo.create('accounts', 'owner', {'legacy_default': True}, record_id=aid)
@@ -50,7 +51,7 @@ def test_unscoped_app_never_borrows_new_default_dedicated_app(monkeypatch):
 
 def test_shared_change_invalidates_migrated_default_pending_state(monkeypatch):
     from app.oauth_config_routes import _invalidate_states_direct, config_id
-    monkeypatch.setattr(settings, 'encryption_key', 'X'*43+'=')
+    monkeypatch.setattr(settings, 'encryption_key', Fernet.generate_key().decode())
     repo = Repository(Store('sqlite:///:memory:'))
     aid = AccountService.default_account_id('owner')
     repo.create('accounts', 'owner', {'legacy_default':True}, record_id=aid)

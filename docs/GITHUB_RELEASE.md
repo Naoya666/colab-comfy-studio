@@ -9,24 +9,33 @@
 - `data/` 目录（含 SQLite 数据库和本地素材）
 - Google OAuth 客户端 JSON 文件、令牌或日志
 
-## 2. 版本号同步
+## 2. 版本号与发布前检查
 
-更新版本时，建议同步修改以下文件中的版本号：
-- `api/app/__init__.py`
-- `pyproject.toml`
-- `docker-compose.example.yml`（本地 `docker-compose.yml` 不入库，改它不算版本变更）
-- `web/package.json`
+正式打 Tag 发布新版本前，请同步完成以下检查：
+- 同步更新版本号：
+  - `api/app/__init__.py`
+  - `pyproject.toml`
+  - `web/package.json`（及 `web/package-lock.json`、`uv.lock`）
+- 正式发布分支/Tag 提交中，将 `docker-compose.example.yml`（本地 `docker-compose.yml` 不入库，改它不算版本变更）与文档中的推荐镜像固定到与该候选提交对应的版本 Tag（如 `ghcr.io/naoya666/colab-comfy-studio:v<版本号>`）或不可变镜像摘要，避免正式安装跟随 `:latest` 开发分支滚动。
+- 从最终候选提交重新生成并校验源码清单 `SOURCE_MANIFEST.sha256`：
+  ```bash
+  git ls-files -z | grep -zv '^SOURCE_MANIFEST\.sha256$' | LC_ALL=C sort -z | xargs -0 sha256sum > SOURCE_MANIFEST.sha256
+  sha256sum -c SOURCE_MANIFEST.sha256
+  ```
 
-注意区分 **程序版本号**（如 `0.1.28`）与单个 **工作流模板版本号**（如 H3 ref2v 的 `1.4.0`），避免混淆。
+注意区分 **程序版本号**（如 `0.3.2`）与单个 **工作流模板版本号**（如 H3 ref2v 的 `1.4.0`），避免混淆。
 
 ## 3. 本地检查命令
 
-推送前建议跑一遍测试和构建：
+推送前建议跑一遍测试、依赖审计、离线验收和构建：
 
 ```bash
 uv run pytest -q
 uv run ruff check api tests
 npm --prefix web run test:contract
+(cd web && node --test tests/*.test.mjs)
 npm --prefix web run build
+uv run python scripts/verify_offline.py
+sha256sum -c SOURCE_MANIFEST.sha256
 git diff --check
 ```

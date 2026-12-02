@@ -89,12 +89,21 @@ class CuGuardService:
                 "status": "hard_balance_floor" if hard else "soft_daily_limit" if soft else "ok",
                 "message": hard_message or daily_message, "daily_message": daily_message}
 
-    def state(self, owner):
+    def state(self, owner, *, fail_closed_on_sample_error: bool = False):
         with self.repo.store.db_lock(), self.repo.store.Session() as session:
             if ccu.setting(session, f"cu-guard:{owner}"):
-                return self.state_in(session, owner)
+                return self.state_in(
+                    session,
+                    owner,
+                    fail_closed_on_sample_error=fail_closed_on_sample_error,
+                )
         with ccu.transaction(self.repo, owner) as session:
-            return self.state_in(session, owner, initialize=True)
+            return self.state_in(
+                session,
+                owner,
+                initialize=True,
+                fail_closed_on_sample_error=fail_closed_on_sample_error,
+            )
 
     def save(self, owner, values):
         limits = {}

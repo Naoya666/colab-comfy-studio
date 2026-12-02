@@ -34,7 +34,7 @@ click==8.5.0
     #   uvicorn
 colorama==0.4.6 ; python_full_version >= '3.12' and sys_platform == 'win32'
     # via typer
-cryptography==45.0.7
+cryptography==51.0.0
     # via
     #   colab-gpu-studio
     #   google-auth
@@ -117,7 +117,7 @@ opentelemetry-api==1.45.2
     # via fastapi
 packaging==26.3 ; python_full_version >= '3.12'
     # via google-colab-cli
-pillow==11.3.0
+pillow==13.0.0
     # via colab-gpu-studio
 platformdirs==4.14.8 ; python_full_version >= '3.12'
     # via jupyter-core

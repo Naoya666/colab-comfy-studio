@@ -3,12 +3,32 @@ import os
 import json
 import time
 from pathlib import Path
+from datetime import datetime, timezone
+from urllib.parse import parse_qs, urlparse
 from playwright.sync_api import sync_playwright
 
 BASE=os.environ.get('OFFLINE_BROWSER_BASE','http://127.0.0.1:18789')
 assert BASE.startswith('http://127.0.0.1:'), 'local-only test origin required'
+def _chromium_launch_kwargs(playwright):
+    candidates = []
+    if os.environ.get('OFFLINE_CHROMIUM'):
+        candidates.append(Path(os.environ['OFFLINE_CHROMIUM']))
+    default_exec = getattr(playwright.chromium, 'executable_path', None)
+    if default_exec:
+        candidates.append(Path(default_exec))
+    for cache_root in (Path.home() / '.cache/ms-playwright', Path('/opt/data/.cache/ms-playwright')):
+        if cache_root.is_dir():
+            candidates.extend(sorted(cache_root.glob('chromium-*/chrome-linux*/chrome'), reverse=True))
+    kwargs = {'headless': True, 'args': ['--no-sandbox']}
+    for candidate in candidates:
+        if candidate.is_file():
+            kwargs['executable_path'] = str(candidate)
+            break
+    return kwargs
+
+
 with sync_playwright() as p:
-    browser=p.chromium.launch(executable_path=os.environ.get('OFFLINE_CHROMIUM','/opt/data/.cache/ms-playwright/chromium-1223/chrome-linux64/chrome'),headless=True,args=['--no-sandbox'])
+    browser = p.chromium.launch(**_chromium_launch_kwargs(p))
     context=browser.new_context(viewport={'width':390,'height':844},is_mobile=True)
     page=context.new_page()
     errors=[]
@@ -29,15 +49,26 @@ with sync_playwright() as p:
     page.get_by_role('button',name='进入工作台').click()
     page.get_by_role('button',name='立即生成').wait_for()
     # List fixtures use the requested project identity; no credential extraction.
-    jobs=[{'id':f'fixture-job-{i:04d}','workflow_key':f'MOCK long workflow {i}', 'provider':'mock','state':'completed','attempt_number':1} for i in range(200)]
+    now_iso = datetime.now(timezone.utc).isoformat()
+    jobs=[{'id':f'fixture-job-{i:04d}','workflow_key':f'MOCK long workflow {i}', 'provider':'mock','state':'completed','attempt_number':1,'created_at':now_iso} for i in range(200)]
     png='data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='
-    gallery=[{'id':f'fixture-asset-{i:04d}','filename':f'MOCK-{i:04d}.png','mime':'image/png','thumbnail_url':png,'download_url':png,'mock':True} for i in range(1000)]
+    gallery=[{'id':f'fixture-asset-{i:04d}','filename':f'MOCK-{i:04d}.png','mime':'image/png','thumbnail_url':png,'download_url':png,'mock':True,'created_at':now_iso} for i in range(1000)]
     def fixture_jobs(r):
-        from urllib.parse import parse_qs,urlparse
-        project_id=parse_qs(urlparse(r.request.url).query)['project_id'][0]
+        parsed = urlparse(r.request.url)
+        if parsed.path != '/api/gpu/jobs':
+            r.continue_()
+            return
+        project_ids = parse_qs(parsed.query).get('project_id')
+        project_id = project_ids[0] if project_ids else 'fixture-project'
         r.fulfill(json={'data':[{**job,'project_id':project_id} for job in jobs]})
-    page.route('**/api/gpu/jobs?*',fixture_jobs)
-    page.route('**/api/gpu/gallery?*',lambda r:r.fulfill(json={'data':gallery}))
+    def fixture_gallery(r):
+        parsed = urlparse(r.request.url)
+        if parsed.path != '/api/gpu/gallery':
+            r.continue_()
+            return
+        r.fulfill(json={'data':gallery})
+    page.route('**/api/gpu/jobs*',fixture_jobs)
+    page.route('**/api/gpu/gallery*',fixture_gallery)
     page.reload()
     page.get_by_role('button',name='立即生成').wait_for()
     start=time.perf_counter()

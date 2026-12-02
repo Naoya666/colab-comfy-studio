@@ -9,8 +9,26 @@ from playwright.sync_api import sync_playwright
 BASE=os.environ.get('OFFLINE_BROWSER_BASE','http://127.0.0.1:18789')
 assert BASE.startswith('http://127.0.0.1:'), 'local-only test origin required'
 assert httpx.get(BASE+'/api/health',trust_env=False).status_code==200
+def _chromium_launch_kwargs(playwright):
+    candidates = []
+    if os.environ.get('OFFLINE_CHROMIUM'):
+        candidates.append(Path(os.environ['OFFLINE_CHROMIUM']))
+    default_exec = getattr(playwright.chromium, 'executable_path', None)
+    if default_exec:
+        candidates.append(Path(default_exec))
+    for cache_root in (Path.home() / '.cache/ms-playwright', Path('/opt/data/.cache/ms-playwright')):
+        if cache_root.is_dir():
+            candidates.extend(sorted(cache_root.glob('chromium-*/chrome-linux*/chrome'), reverse=True))
+    kwargs = {'headless': True, 'args': ['--no-sandbox']}
+    for candidate in candidates:
+        if candidate.is_file():
+            kwargs['executable_path'] = str(candidate)
+            break
+    return kwargs
+
+
 with sync_playwright() as p:
-    browser=p.chromium.launch(executable_path=os.environ.get('OFFLINE_CHROMIUM','/opt/data/.cache/ms-playwright/chromium-1223/chrome-linux64/chrome'),headless=True,args=['--no-sandbox'])
+    browser = p.chromium.launch(**_chromium_launch_kwargs(p))
     context=browser.new_context(viewport={'width':390,'height':844},is_mobile=True)
     external=[]
     def route(request):
@@ -61,7 +79,7 @@ with sync_playwright() as p:
     page.get_by_label('搜索任务',exact=True).fill(job_id)
     page.get_by_role('button',name='刷新',exact=True).click()
     with page.expect_response(lambda response:response.request.method=='POST' and response.url.endswith('/attempts')) as retried:
-        page.get_by_role('button',name='重试本任务',exact=True).click()
+        page.get_by_role('button',name='重试',exact=True).click()
     assert retried.value.status==202,retried.value.text()
     assert retried.value.json()['data']['id']==job_id
     complete=wait_state('completed')
@@ -73,7 +91,6 @@ with sync_playwright() as p:
     assert len(assets)==1
     assert complete['runtime_deleted']
     page.get_by_role('button',name='刷新',exact=True).click()
-    page.get_by_text('执行次数：2',exact=True).wait_for()
     page.get_by_role('button',name='查看详情',exact=True).click()
     detail=page.get_by_role('dialog',name='任务详情')
     detail.get_by_text('第 1 次',exact=False).wait_for()

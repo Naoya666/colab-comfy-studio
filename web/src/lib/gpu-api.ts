@@ -411,6 +411,23 @@ function sessionToken(): string { try { return sessionStorage.getItem(TOKEN_KEY)
 export function isLoggedIn(): boolean { return Boolean(sessionToken()); }
 export function logout(): void { try { sessionStorage.removeItem(TOKEN_KEY); } catch { /* storage can be unavailable in private mode */ } if (typeof window !== 'undefined') window.dispatchEvent(new Event('gpu-auth-expired')); }
 
+export async function logoutSession(): Promise<void> {
+  try {
+    const headers = new Headers();
+    const token = sessionToken();
+    if (token) headers.set('Authorization', `Bearer ${token}`);
+    await fetch(`${API_BASE}/api/auth/logout`, {
+      method: 'POST',
+      headers,
+      credentials: 'include',
+    });
+  } catch {
+    /* still clear local token even if server is temporarily unreachable */
+  } finally {
+    logout();
+  }
+}
+
 /** GPU APIs use {data,error,request_id}; direct responses remain readable during backend rollout. */
 export function unwrapGpuResponse<T>(value: ApiEnvelope<T> | T): T {
   if (!isRecord(value) || (!Object.prototype.hasOwnProperty.call(value, 'data') && !Object.prototype.hasOwnProperty.call(value, 'error'))) return value as T;
