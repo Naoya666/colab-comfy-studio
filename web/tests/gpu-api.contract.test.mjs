@@ -309,6 +309,10 @@ test('logoutSession posts to /api/auth/logout with credentials and clears local 
     clearTimeout,
     dispatchEvent(evt) { if (evt?.type === 'gpu-auth-expired') expiredEvents += 1; },
   };
+  globalThis.fetch = async (url, init) => {
+    requests.push({ url: String(url), init });
+    return Response.json({ logged_out: true });
+  };
 
   await api.logoutSession();
   const request = lastRequest();
@@ -379,4 +383,23 @@ test('logoutSession aborts on timeout and preserves session for retry', async ()
   );
   assert.equal(removedKey, '');
   assert.equal(expiredEvents, 0);
+});
+
+test('logoutSession times out while reading a stalled error response', { timeout: 1000 }, async () => {
+  globalThis.sessionStorage.removeItem = () => assert.fail('unconfirmed logout cleared the local session');
+  globalThis.fetch = async (_url, { signal }) => new Response(new ReadableStream({
+    start(controller) {
+      signal.addEventListener('abort', () => controller.error(signal.reason), { once: true });
+    },
+  }), { status: 503 });
+
+  await assert.rejects(() => api.logoutSession(25), { code: 'LOGOUT_TIMEOUT' });
+});
+
+test('logoutSession requires a server confirmation even with HTTP 200', async () => {
+  globalThis.sessionStorage.removeItem = () => assert.fail('unconfirmed logout cleared the local session');
+  for (const response of [new Response('<html>Proxy fallback</html>'), Response.json({ logged_out: false })]) {
+    globalThis.fetch = async () => response;
+    await assert.rejects(() => api.logoutSession(), { code: 'LOGOUT_UNCONFIRMED' });
+  }
 });

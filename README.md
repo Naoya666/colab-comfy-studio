@@ -84,7 +84,7 @@ docker compose pull
 docker compose up -d --no-build
 ```
 
-- **镜像地址与标签**：`docker-compose.example.yml` 未指定 `STUDIO_IMAGE` 时默认拉取发布版本 `ghcr.io/naoya666/colab-comfy-studio:v0.3.2`，避免正式安装跟随 `:latest` 开发分支滚动。如需锁定到具体提交或不可变摘要，可在 `.env` 中显式指定 `STUDIO_IMAGE` 为 `:sha-<7位提交SHA>` 或 `@sha256:...`（单架构镜像可指定 `:sha-<7位提交SHA>-amd64` / `-arm64`；如需跟随 `main` 开发分支可设为 `:latest`）。
+- **镜像地址与标签**：`docker-compose.example.yml` 未指定 `STUDIO_IMAGE` 时默认拉取发布版本 `ghcr.io/naoya666/colab-comfy-studio:v0.3.3`，避免正式安装跟随 `:latest` 开发分支滚动。如需锁定到具体提交或不可变摘要，可在 `.env` 中显式指定 `STUDIO_IMAGE` 为 `:sha-<7位提交SHA>` 或 `@sha256:...`（单架构镜像可指定 `:sha-<7位提交SHA>-amd64` / `-arm64`；如需跟随 `main` 开发分支可设为 `:latest`）。
 - **GHCR 权限提示**：若拉取时提示 `unauthorized` / `denied`，说明该镜像包在 GitHub Packages 中为私有状态——仓库管理员可在 GitHub `Packages → colab-comfy-studio → Package settings` 将可见性设为 **Public** 以支持免登录拉取，或使用含 `read:packages` 权限的 PAT 登录：`echo <GITHUB_PAT> | docker login ghcr.io -u <GitHub用户名> --password-stdin`。
 
 启动后访问 `http://127.0.0.1:8788`，使用 `.env` 中的 `STUDIO_PASSWORD` 登录：
@@ -190,7 +190,7 @@ uv run python scripts/offline_server.py --port 18788
 
 | 变量 | 默认值 | 说明 |
 | --- | --- | --- |
-| `STUDIO_IMAGE` | `ghcr.io/naoya666/colab-comfy-studio:v0.3.2` | Docker Compose 使用的镜像地址与标签，默认固定到 `v0.3.2`，也可按需覆盖为特定提交或摘要 |
+| `STUDIO_IMAGE` | `ghcr.io/naoya666/colab-comfy-studio:v0.3.3` | Docker Compose 使用的镜像地址与标签，默认固定到 `v0.3.3`，也可按需覆盖为特定提交或摘要 |
 | `SITE_URL` | `http://localhost:8788` | 工作台外部访问地址，需与 Google OAuth 回调域一致 |
 | `STUDIO_PASSWORD` | `init_env.py` 自动生成 | Web 工作台登录密码 |
 | `ENCRYPTION_KEY` | `init_env.py` 自动生成 | 数据库敏感凭据（OAuth 令牌、隧道密钥等）加密主密钥 |
@@ -213,18 +213,19 @@ docker compose cp "api:${BACKUP_PATH}" ./backups/
 docker compose exec -T api rm -f "${BACKUP_PATH}"
 ```
 
-  - **本机直接运行（非 Docker，使用 `./data/studio.db`）**：运行 `PYTHONPATH=api uv run python scripts/backup.py` 生成归档到 `./backups/`；恢复时先停止服务，再执行 `PYTHONPATH=api uv run python scripts/restore.py --archive ./backups/<归档文件名>.tgz`。
-  - **数据恢复（Docker Compose）**：先停止服务（恢复前请确认 `.env` 中的 `ENCRYPTION_KEY` 与备份时一致），再通过标准输入把归档流式传入 `restore.py`（宿主机读取 `0600` 备份文件，避免容器内非 root 用户 `UID 10001` 挂载只读目录时出现 `Permission denied`；脚本会先解压到 `/data` 临时目录并校验 SQLite 完整性，通过后再原子替换旧数据，失败时保留原库不删）：
+  - **本机直接运行（非 Docker，使用 `./data/studio.db`）**：运行 `PYTHONPATH=api uv run python scripts/backup.py` 生成归档到 `./backups/`。恢复前先停止服务，再运行 `PYTHONPATH=api uv run python scripts/restore.py --archive ./backups/gpu-studio-YYYYMMDDTHHMMSSZ.tgz`，将文件名替换为实际归档名。
+  - **数据恢复（Docker Compose）**：确认 `.env` 中的 `ENCRYPTION_KEY` 与备份时一致，并将下方 `archive` 设为实际归档路径。宿主机读取归档，通过标准输入传给容器。脚本在切换前校验完整归档与 SQLite。如果切换失败，脚本尝试回滚，回滚未完成时会保留暂存目录并打印路径。此时保持服务停止，先检查暂存目录中的 `previous`。
 
 ```bash
-docker compose down
-docker compose run --rm -T --no-deps api python scripts/restore.py --archive - < ./backups/<归档文件名>.tgz
-docker compose up -d --no-build
+archive=./backups/gpu-studio-YYYYMMDDTHHMMSSZ.tgz
+docker compose down &&
+docker compose run --rm -T --no-deps api python scripts/restore.py --archive - < "$archive" &&
+docker compose up -d --no-build --wait &&
 docker compose exec api alembic upgrade head
 ```
 
   - **PostgreSQL**：请使用 `pg_dump -Fc`。
-- **云端镜像升级（推荐）**：直接拉取最新 GHCR 镜像并重启容器，涉及表结构更新时执行数据库迁移：
+- **云端镜像升级（推荐）**：从 `v0.3.2` 升级时，先在 `.env` 中将 `STUDIO_IMAGE` 设置为 `ghcr.io/naoya666/colab-comfy-studio:v0.3.3`。之前复制的 `docker-compose.yml` 可能仍默认使用旧镜像。然后拉取目标版本并启动服务，涉及表结构更新时执行数据库迁移。
 
 ```bash
 docker compose pull

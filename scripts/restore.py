@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import gzip
 import json
 import os
 import shutil
@@ -10,6 +11,7 @@ import sqlite3
 import sys
 import tarfile
 import tempfile
+import zlib
 from pathlib import Path, PurePosixPath
 from typing import BinaryIO
 from urllib.parse import quote
@@ -23,7 +25,7 @@ def _sqlite_ro_uri(db: Path) -> str:
 
 
 def _validate_member(member: tarfile.TarInfo) -> str:
-    raw = member.name.strip()
+    raw = member.name
     if not raw or raw.startswith("/"):
         raise SystemExit(f"备份归档包含非法路径：{member.name!r}，已中止恢复。")
     posix = PurePosixPath(raw)
@@ -37,18 +39,66 @@ def _validate_member(member: tarfile.TarInfo) -> str:
         raise SystemExit(f"备份归档不允许包含链接条目：{member.name!r}，已中止恢复。")
     if not (member.isfile() or member.isdir()):
         raise SystemExit(f"备份归档包含非法文件类型：{member.name!r}，已中止恢复。")
+    if top == "studio.db" and (len(parts) != 1 or not member.isfile()):
+        raise SystemExit("备份中的 studio.db 必须是顶层文件，已中止恢复。")
+    if top != "studio.db" and len(parts) == 1 and not member.isdir():
+        raise SystemExit(f"备份中的 {top} 必须是目录，已中止恢复。")
     return top
+
+
+def _extract_member(archive: tarfile.TarFile, member: tarfile.TarInfo, directory: Path) -> None:
+    if hasattr(tarfile, "data_filter"):
+        archive.extract(member, path=directory, filter="data")
+        return
+
+    # Some supported Python 3.11 builds have no extraction filters.
+    relative = PurePosixPath(member.name)
+    if os.name == "nt" and any("\\" in part or ":" in part for part in relative.parts):
+        raise tarfile.ReadError(f"无法在 Windows 恢复归档路径：{member.name!r}")
+    target = directory.joinpath(*relative.parts)
+    if not target.resolve().is_relative_to(directory.resolve()):
+        raise tarfile.ReadError(f"归档路径超出暂存目录：{member.name!r}")
+    if member.isdir():
+        target.mkdir(parents=True, exist_ok=True, mode=0o700)
+        return
+
+    target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with archive.extractfile(member) as source:
+        fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "wb") as destination:
+            shutil.copyfileobj(source, destination)
+    os.utime(target, (member.mtime, member.mtime))
+
+
+class _RestoreTarInfo(tarfile.TarInfo):
+    @classmethod
+    def fromtarfile(cls, archive):
+        try:
+            return super().fromtarfile(archive)
+        except tarfile.EOFHeaderError:
+            if archive.fileobj.read(tarfile.BLOCKSIZE) != bytes(tarfile.BLOCKSIZE):
+                raise tarfile.ReadError("tar 结束标记不完整") from None
+            raise
+        except tarfile.HeaderError as exc:
+            raise tarfile.ReadError(f"tar 条目不完整或无效：{exc}") from exc
 
 
 def _extract_stream(stream: BinaryIO, extract_dir: Path) -> None:
     extracted_count = 0
     try:
-        with tarfile.open(fileobj=stream, mode="r|gz") as archive:
+        with (
+            gzip.GzipFile(fileobj=stream, mode="rb") as decompressed,
+            tarfile.open(fileobj=decompressed, mode="r|", tarinfo=_RestoreTarInfo) as archive,
+        ):
             for member in archive:
                 _validate_member(member)
-                archive.extract(member, path=extract_dir, filter="data")
+                _extract_member(archive, member, extract_dir)
                 extracted_count += 1
-    except (tarfile.TarError, EOFError, OSError) as exc:
+            # Read past the tar padding to make gzip verify its checksum and length.
+            while padding := archive.fileobj.read(1024 * 1024):
+                if padding.strip(b"\0"):
+                    raise tarfile.ReadError("tar 结束标记之后包含非填充数据")
+    except (tarfile.TarError, EOFError, OSError, zlib.error) as exc:
         raise SystemExit(f"读取或解压备份归档失败：{exc}，现有数据未做任何修改。") from exc
     if extracted_count == 0:
         raise SystemExit("备份归档为空，已中止恢复；现有数据未做任何修改。")
@@ -74,11 +124,27 @@ def _verify_sqlite_snapshot(db: Path) -> int:
     return table_count
 
 
-def _remove_path(path: Path) -> None:
-    if path.is_dir() and not path.is_symlink():
-        shutil.rmtree(path, ignore_errors=True)
-    else:
-        path.unlink(missing_ok=True)
+def _exists(path: Path) -> bool:
+    return path.exists() or path.is_symlink()
+
+
+def _rollback_moves(
+    previous: list[tuple[Path, Path]], replacements: list[tuple[Path, Path]],
+) -> list[str]:
+    errors = []
+    for staged, target in reversed(replacements):
+        try:
+            if not _exists(staged) and _exists(target):
+                os.replace(target, staged)
+        except OSError as exc:
+            errors.append(f"{target}：{exc}")
+    for target, saved in reversed(previous):
+        try:
+            if _exists(saved):
+                os.replace(saved, target)
+        except OSError as exc:
+            errors.append(f"{target}：{exc}")
+    return errors
 
 
 def restore_backup(
@@ -89,6 +155,7 @@ def restore_backup(
     data_dir: Path | None = None,
 ) -> dict:
     from app.config import settings
+    from app.filelocks import file_lock
 
     db_url = settings.database_url if database_url is None else database_url
     root_dir = settings.data_dir if data_dir is None else Path(data_dir)
@@ -100,12 +167,14 @@ def restore_backup(
     db_path.parent.mkdir(parents=True, exist_ok=True)
 
     stage_dir = Path(tempfile.mkdtemp(prefix=".restore-stage-", dir=root_dir))
+    staging_dirs = [stage_dir]
+    preserve_staging = False
     extract_dir = stage_dir / "extract"
     previous_dir = stage_dir / "previous"
-    extract_dir.mkdir(mode=0o700)
-    previous_dir.mkdir(mode=0o700)
 
     try:
+        extract_dir.mkdir(mode=0o700)
+        previous_dir.mkdir(mode=0o700)
         if stream is not None:
             _extract_stream(stream, extract_dir)
         elif archive is None or str(archive) == "-":
@@ -127,33 +196,47 @@ def restore_backup(
         wal_path = Path(f"{db_path}-wal")
         shm_path = Path(f"{db_path}-shm")
 
-        existing_targets = [db_path, wal_path, shm_path, *(root_dir / name for name in BACKUP_DATA_DIRS)]
-        moved_previous: list[tuple[Path, Path]] = []
-        placed_targets: list[Path] = []
+        db_previous_dir = previous_dir
+        if db_path.parent.resolve() != root_dir.resolve():
+            # Keep database renames on its own filesystem, including custom SQLite locations.
+            db_stage_dir = Path(tempfile.mkdtemp(prefix=".restore-stage-", dir=db_path.parent))
+            staging_dirs.append(db_stage_dir)
+            db_previous_dir = db_stage_dir / "previous"
+            db_previous_dir.mkdir(mode=0o700)
+            shutil.copyfile(staged_db, db_stage_dir / "studio.db")
+            staged_db = db_stage_dir / "studio.db"
+        staged_db.chmod(0o600)
 
-        try:
-            for idx, target in enumerate(existing_targets):
-                if target.exists() or target.is_symlink():
-                    backup_slot = previous_dir / f"{idx:02d}-{target.name}"
-                    shutil.move(str(target), str(backup_slot))
-                    moved_previous.append((target, backup_slot))
+        previous = [
+            (target, db_previous_dir / f"{idx:02d}-{target.name}")
+            for idx, target in enumerate((db_path, wal_path, shm_path))
+        ]
+        previous.extend((root_dir / name, previous_dir / name) for name in BACKUP_DATA_DIRS)
+        replacements = [(staged_db, db_path)]
+        replacements.extend((extract_dir / name, root_dir / name) for name in restored_dirs)
 
-            shutil.move(str(staged_db), str(db_path))
-            placed_targets.append(db_path)
-            for name in restored_dirs:
-                dest_dir = root_dir / name
-                shutil.move(str(extract_dir / name), str(dest_dir))
-                placed_targets.append(dest_dir)
-        except BaseException:
-            for placed in reversed(placed_targets):
-                _remove_path(placed)
-            for original, backup_slot in reversed(moved_previous):
-                if backup_slot.exists() or backup_slot.is_symlink():
-                    shutil.move(str(backup_slot), str(original))
-            raise
+        with (root_dir / ".restore.lock").open("a+b") as lock_handle, file_lock(lock_handle, blocking=False) as locked:
+            if not locked:
+                raise SystemExit("数据目录中已有恢复操作正在切换文件，请稍后重试。")
+            preserve_staging = True
+            try:
+                for target, saved in previous:
+                    if _exists(target):
+                        os.replace(target, saved)
+                for staged, target in replacements:
+                    os.replace(staged, target)
+            except BaseException as exc:
+                errors = _rollback_moves(previous, replacements)
+                if errors:
+                    paths = "、".join(str(path.resolve()) for path in staging_dirs)
+                    raise SystemExit(
+                        f"恢复失败：{exc}。回滚未完成，已保留暂存目录：{paths}。"
+                        f"请保持服务停止并检查 previous 中的原始数据。回滚错误：{'、'.join(errors)}"
+                    ) from exc
+                preserve_staging = False
+                raise
 
-        # Restrict permissions on restored SQLite file to owner read/write.
-        os.chmod(db_path, 0o600)
+            preserve_staging = False
         return {
             "database": str(db_path.resolve()),
             "data_dir": str(root_dir.resolve()),
@@ -161,7 +244,9 @@ def restore_backup(
             "restored_dirs": restored_dirs,
         }
     finally:
-        shutil.rmtree(stage_dir, ignore_errors=True)
+        if not preserve_staging:
+            for path in staging_dirs:
+                shutil.rmtree(path, ignore_errors=True)
 
 
 def main() -> None:

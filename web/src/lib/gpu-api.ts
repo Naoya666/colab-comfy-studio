@@ -417,33 +417,35 @@ export async function logoutSession(timeoutMs = 8000): Promise<void> {
   if (token) headers.set('Authorization', `Bearer ${token}`);
   const controller = new AbortController();
   const timeout = window.setTimeout(() => controller.abort(), timeoutMs);
-  let response: Response;
   try {
-    response = await fetch(`${API_BASE}/api/auth/logout`, {
+    const response = await fetch(`${API_BASE}/api/auth/logout`, {
       method: 'POST',
       headers,
       credentials: 'include',
       signal: controller.signal,
     });
+    const body: unknown = await response.json().catch((cause) => {
+      if (controller.signal.aborted) throw cause;
+      return undefined;
+    });
+    if (!response.ok) {
+      const detail = isRecord(body) && isRecord(body.error) ? body.error.message : undefined;
+      const message = typeof detail === 'string' && detail.trim()
+        ? `${detail.trim()}（退出未确认，请重试）`
+        : `退出登录失败（HTTP ${response.status}），服务端登录状态可能仍有效，请重试`;
+      throw new ApiError(message, response.status, 'LOGOUT_FAILED');
+    }
+    if (response.redirected || !isRecord(body) || body.logged_out !== true) {
+      throw new ApiError('服务端未确认退出登录，请重试', response.status, 'LOGOUT_UNCONFIRMED');
+    }
   } catch (cause) {
-    if (cause instanceof Error && cause.name === 'AbortError') {
+    if (controller.signal.aborted) {
       throw new ApiError('退出登录超时，服务端登录状态可能仍有效，请重试', 0, 'LOGOUT_TIMEOUT');
     }
+    if (cause instanceof ApiError) throw cause;
     throw new ApiError('无法连接服务，服务端登录状态可能仍有效，请重试退出', 0, 'LOGOUT_NETWORK_ERROR');
   } finally {
     window.clearTimeout(timeout);
-  }
-  if (!response.ok) {
-    let message = `退出登录失败（HTTP ${response.status}），服务端登录状态可能仍有效，请重试`;
-    try {
-      const body = await response.json();
-      if (isRecord(body) && isRecord(body.error) && typeof body.error.message === 'string' && body.error.message.trim()) {
-        message = `${body.error.message.trim()}（退出未确认，请重试）`;
-      }
-    } catch {
-      /* ignore non-JSON error body */
-    }
-    throw new ApiError(message, response.status, 'LOGOUT_FAILED');
   }
   logout();
 }

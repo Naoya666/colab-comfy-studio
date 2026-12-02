@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gzip
 import hashlib
 import io
 import sqlite3
@@ -215,10 +216,14 @@ def test_backup_streams_sha256_and_cleans_up_on_hash_failure(monkeypatch, tmp_pa
     assert list(fail_out_dir.glob("*.tgz")) == []
 
 
-def test_restore_verifies_before_replacing_and_supports_stdin_stream(tmp_path):
+@pytest.mark.parametrize("legacy_tar", [False, True])
+def test_restore_verifies_before_replacing_and_supports_stdin_stream(tmp_path, monkeypatch, legacy_tar):
     sys.path.insert(0, str(ROOT / "scripts"))
     import backup as backup_mod
     import restore as restore_mod
+
+    if legacy_tar:
+        monkeypatch.delattr(tarfile, "data_filter", raising=False)
 
     # 1. Create a valid backup archive from source_dir.
     source_dir = tmp_path / "source-data"
@@ -319,6 +324,78 @@ def test_restore_verifies_before_replacing_and_supports_stdin_stream(tmp_path):
     assert list(target_dir.glob(".restore-stage-*")) == []
 
 
+@pytest.fixture
+def restore_fixture(tmp_path):
+    sys.path.insert(0, str(ROOT / "scripts"))
+    import backup as backup_mod
+
+    source, current = tmp_path / "source", tmp_path / "current"
+    for directory, title in ((source, "backup"), (current, "current")):
+        (directory / "assets").mkdir(parents=True)
+        (directory / "assets" / "fixture.txt").write_text(title)
+        with sqlite3.connect(directory / "studio.db") as conn:
+            conn.execute("CREATE TABLE fixture (title TEXT)")
+            conn.execute("INSERT INTO fixture VALUES (?)", (title,))
+    result = backup_mod.create_backup(
+        tmp_path / "backups", database_url=f"sqlite:///{source}/studio.db", data_dir=source,
+    )
+    return Path(result["path"]), current
+
+
+@pytest.mark.parametrize("damage", ["missing_gzip_trailer", "invalid_gzip_checksum", "missing_tar_entries"])
+def test_restore_rejects_incomplete_archive_before_data_switch(restore_fixture, damage):
+    import restore as restore_mod
+
+    archive_path, current = restore_fixture
+    compressed = archive_path.read_bytes()
+    if damage == "missing_gzip_trailer":
+        compressed = compressed[:-8]
+    elif damage == "invalid_gzip_checksum":
+        compressed = compressed[:-8] + bytes([compressed[-8] ^ 1]) + compressed[-7:]
+    else:
+        with tarfile.open(archive_path) as archive:
+            db = archive.getmember("studio.db")
+            db_end = db.offset_data + ((db.size + 511) // 512) * 512
+        compressed = gzip.compress(gzip.decompress(compressed)[:db_end])
+
+    with pytest.raises(SystemExit, match="现有数据未做任何修改"):
+        restore_mod.restore_backup(
+            stream=io.BytesIO(compressed), database_url=f"sqlite:///{current}/studio.db", data_dir=current,
+        )
+    with sqlite3.connect(current / "studio.db") as conn:
+        assert conn.execute("SELECT title FROM fixture").fetchone() == ("current",)
+    assert (current / "assets" / "fixture.txt").read_text() == "current"
+    assert list(current.glob(".restore-stage-*")) == []
+
+
+@pytest.mark.parametrize("rollback_fails", [False, True])
+def test_restore_rolls_back_independent_targets_and_preserves_failed_moves(restore_fixture, monkeypatch, rollback_fails):
+    import restore as restore_mod
+
+    archive_path, current = restore_fixture
+    replace = restore_mod.os.replace
+
+    def fail_asset_move(source, target):
+        if target == current / "assets" and (source.parent.name == "extract" or rollback_fails):
+            raise OSError("fixture asset move failed")
+        replace(source, target)
+
+    monkeypatch.setattr(restore_mod.os, "replace", fail_asset_move)
+    expected_error = SystemExit if rollback_fails else OSError
+    with pytest.raises(expected_error) as exc:
+        restore_mod.restore_backup(archive_path, database_url=f"sqlite:///{current}/studio.db", data_dir=current)
+
+    with sqlite3.connect(current / "studio.db") as conn:
+        assert conn.execute("SELECT title FROM fixture").fetchone() == ("current",)
+    if rollback_fails:
+        stage_dir, = current.glob(".restore-stage-*")
+        assert str(stage_dir) in str(exc.value)
+        assert (stage_dir / "previous" / "assets" / "fixture.txt").read_text() == "current"
+    else:
+        assert (current / "assets" / "fixture.txt").read_text() == "current"
+        assert list(current.glob(".restore-stage-*")) == []
+
+
 def test_offline_verification_output_is_outside_source_manifest():
     sys.path.insert(0, str(ROOT / "scripts"))
     import verify_offline
@@ -330,20 +407,22 @@ def test_offline_verification_output_is_outside_source_manifest():
     assert f"  {rel}/" not in manifest_text
 
 
-def test_release_version_and_compose_image_are_pinned_to_0_3_2():
+def test_release_version_and_compose_image_are_pinned_to_0_3_3():
     import json
     import tomllib
 
     from app import __version__
 
-    assert __version__ == "0.3.2"
+    assert __version__ == "0.3.3"
     pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-    assert pyproject["project"]["version"] == "0.3.2"
+    assert pyproject["project"]["version"] == "0.3.3"
     web_pkg = json.loads((ROOT / "web/package.json").read_text(encoding="utf-8"))
-    assert web_pkg["version"] == "0.3.2"
+    assert web_pkg["version"] == "0.3.3"
     web_lock = json.loads((ROOT / "web/package-lock.json").read_text(encoding="utf-8"))
-    assert web_lock["version"] == "0.3.2"
-    assert web_lock["packages"][""]["version"] == "0.3.2"
+    assert web_lock["version"] == "0.3.3"
+    assert web_lock["packages"][""]["version"] == "0.3.3"
+    uv_lock = tomllib.loads((ROOT / "uv.lock").read_text(encoding="utf-8"))
+    assert next(pkg["version"] for pkg in uv_lock["package"] if pkg["name"] == "colab-gpu-studio") == __version__
     compose_text = (ROOT / "docker-compose.example.yml").read_text(encoding="utf-8")
-    assert "ghcr.io/naoya666/colab-comfy-studio:v0.3.2" in compose_text
+    assert "ghcr.io/naoya666/colab-comfy-studio:v0.3.3" in compose_text
     assert "ghcr.io/naoya666/colab-comfy-studio:latest" not in compose_text
