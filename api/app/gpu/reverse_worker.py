@@ -115,9 +115,16 @@ def _wd14_runtime(runtime):
     if not marker.is_file():
         shutil.rmtree(target, ignore_errors=True)
         _space(runtime, 600 * 1024**2)
-        _run([sys.executable, "-m", "venv", str(target)])
-        _run([str(python), "-m", "pip", "--isolated", "install", "--disable-pip-version-check",
-              "onnxruntime>=1.21,<1.25", "numpy>=1.26,<3", "pillow>=11,<14"])
+        # Colab's system Python can omit ensurepip. Install into an explicitly
+        # targeted venv without inheriting any system packages.
+        _run([sys.executable, "-m", "venv", "--without-pip", str(target)])
+        packages = ["onnxruntime>=1.21,<1.25", "numpy>=1.26,<3", "pillow>=11,<14"]
+        uv = shutil.which("uv")
+        if uv:
+            _run([uv, "pip", "install", "--no-system", "--python", str(python), *packages])
+        else:
+            _run([sys.executable, "-m", "pip", "--isolated", "--python", str(python),
+                  "install", "--disable-pip-version-check", *packages])
         marker.touch()
     return python
 

@@ -468,3 +468,25 @@ def test_worker_failure_finishes_reverse_job_without_interrupting_scheduler(stud
     assert job["reverse_execution_exited"] is True
     assert job["execution_seconds"] >= 0
     assert repo.store.get("reverse_stages", job["reverse_stage_id"], OWNER)["state"] == "deleted"
+
+
+@pytest.mark.parametrize("uv", ["/usr/local/bin/uv", None])
+def test_wd14_venv_does_not_require_ensurepip_or_use_system_packages(tmp_path, monkeypatch, uv):
+    from app.gpu import reverse_worker
+
+    calls = []
+    monkeypatch.setattr(reverse_worker.shutil, "which", lambda name: uv)
+    monkeypatch.setattr(reverse_worker, "_space", lambda *args: None)
+
+    def run(args):
+        calls.append(args)
+        if "venv" in args:
+            Path(args[-1]).mkdir()
+
+    monkeypatch.setattr(reverse_worker, "_run", run)
+    python = reverse_worker._wd14_runtime(tmp_path)
+    assert calls[0][2:5] == ["venv", "--without-pip", str(python.parent.parent)]
+    assert str(python) in calls[1] and "--system" not in calls[1]
+    assert "--system-site-packages" not in calls[0]
+    assert reverse_worker._wd14_runtime(tmp_path) == python
+    assert len(calls) == 2
