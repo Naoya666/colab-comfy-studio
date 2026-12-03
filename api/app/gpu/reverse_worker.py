@@ -18,10 +18,10 @@ from pathlib import Path
 
 if __package__:
     from . import reverse_models as catalog
-    from .runtime_worker import DriveCache, _hash_file, _Stages, _status
+    from .runtime_worker import DriveCache, _hash_file, _Stages, _status, domain_python_env
 else:
     import reverse_models as catalog
-    from runtime_worker import DriveCache, _hash_file, _Stages, _status
+    from runtime_worker import DriveCache, _hash_file, _Stages, _status, domain_python_env
 
 _RESERVE = 3 * 1024**3
 
@@ -120,11 +120,12 @@ def _wd14_runtime(runtime):
         _run([sys.executable, "-m", "venv", "--without-pip", str(target)])
         packages = ["onnxruntime>=1.21,<1.25", "numpy>=1.26,<3", "pillow>=11,<14"]
         uv = shutil.which("uv")
+        env = domain_python_env(target)
         if uv:
-            _run([uv, "pip", "install", "--no-system", "--python", str(python), *packages])
+            _run([uv, "pip", "install", "--no-system", "--python", str(python), *packages], env=env)
         else:
             _run([sys.executable, "-m", "pip", "--isolated", "--python", str(python),
-                  "install", "--disable-pip-version-check", *packages])
+                  "install", "--disable-pip-version-check", *packages], env=env)
         marker.touch()
     return python
 
@@ -353,7 +354,8 @@ def run(payload, root):
             text = _generate_vlm(cli, env, paths, image, payload)
         else:
             tags = json.loads(_run([str(python), __file__, "--tag-image", *map(str, paths),
-                                    json.dumps(payload["wd14_params"])], data=image))
+                                    json.dumps(payload["wd14_params"])], data=image,
+                                   env=domain_python_env(python.parent.parent)))
             text = ", ".join(tag["tag"] for tag in tags)
         inference_seconds = time.monotonic() - started
         if not text:
