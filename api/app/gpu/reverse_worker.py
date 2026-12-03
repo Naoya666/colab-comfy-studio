@@ -120,7 +120,10 @@ def _wd14_runtime(runtime):
         _run([sys.executable, "-m", "venv", "--without-pip", str(target)])
         packages = ["onnxruntime>=1.21,<1.25", "numpy>=1.26,<3", "pillow>=11,<14"]
         uv = shutil.which("uv")
-        env = domain_python_env(target)
+        env = domain_python_env(target, extra={
+            # uv treats a supplied UV_SYSTEM_PYTHON=false as conflicting with --no-system.
+            "UV_SYSTEM_PYTHON": None, "UV_BREAK_SYSTEM_PACKAGES": None, "PIP_BREAK_SYSTEM_PACKAGES": None,
+        })
         if uv:
             _run([uv, "pip", "install", "--no-system", "--python", str(python), *packages], env=env)
         else:

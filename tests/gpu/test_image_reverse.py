@@ -477,6 +477,7 @@ def test_wd14_venv_does_not_require_ensurepip_or_use_system_packages(tmp_path, m
     calls = []
     environments = []
     monkeypatch.setenv("UV_SYSTEM_PYTHON", "true")
+    monkeypatch.setenv("UV_BREAK_SYSTEM_PACKAGES", "true")
     monkeypatch.setattr(reverse_worker.shutil, "which", lambda name: uv)
     monkeypatch.setattr(reverse_worker, "_space", lambda *args: None)
 
@@ -491,7 +492,8 @@ def test_wd14_venv_does_not_require_ensurepip_or_use_system_packages(tmp_path, m
     assert calls[0][2:5] == ["venv", "--without-pip", str(python.parent.parent)]
     assert str(python) in calls[1] and "--system" not in calls[1]
     assert "--system-site-packages" not in calls[0]
-    assert environments[1]["UV_SYSTEM_PYTHON"] == "false"
+    assert "UV_SYSTEM_PYTHON" not in environments[1]
+    assert "UV_BREAK_SYSTEM_PACKAGES" not in environments[1]
     assert environments[1]["VIRTUAL_ENV"] == str(python.parent.parent)
     assert reverse_worker._wd14_runtime(tmp_path) == python
     assert len(calls) == 2
