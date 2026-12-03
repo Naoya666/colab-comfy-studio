@@ -556,3 +556,173 @@ def test_vlm_workflow_json_uses_an_example_value_and_constrains_the_output(tmp_p
         }},
     )
     assert json.loads(result) == {"caption": "mountains"}
+
+
+def test_dual_output_same_vlm_and_dual_model_combos_end_to_end(studio):
+    from app.gpu.reverse_models import combine_prompt_parts
+
+    client, repo, project = studio
+    assert combine_prompt_parts("A sunlit hill", "landscape, hill") == "A sunlit hill, landscape, hill"
+    assert combine_prompt_parts("A sunlit hill,", ", landscape, hill") == "A sunlit hill, landscape, hill"
+    assert combine_prompt_parts("金色山坡，", "landscape, hill") == "金色山坡，landscape, hill"
+
+    # Validation rejections
+    bad_primary = submission(project, stage(client), model_key="wd14-swinv2-v3", tag_model_key="wd14-swinv2-v3",
+                             output_style="danbooru_tags", compute_spec=CPU)
+    assert submit(client, bad_primary).json()["error"]["code"] == "REVERSE_MODEL_INVALID"
+
+    bad_style = submission(project, stage(client), model_key="joycaption-beta-one-q4",
+                           tag_model_key="joycaption-beta-one-q4", output_style="danbooru_tags", compute_spec=T4)
+    assert submit(client, bad_style).json()["error"]["code"] == "REVERSE_STYLE_INVALID"
+
+    bad_cpu = submission(project, stage(client), model_key="joycaption-beta-one-q4",
+                         tag_model_key="wd14-swinv2-v3", output_style="english_detailed", compute_spec=CPU)
+    assert submit(client, bad_cpu).json()["error"]["code"] == "REVERSE_COMPUTE_INELIGIBLE"
+
+    # Scheme B: same VLM twice
+    same_body = submission(project, stage(client), model_key="joycaption-beta-one-q4",
+                           tag_model_key="joycaption-beta-one-q4", output_style="english_detailed",
+                           extra_instruction="focus on lighting", compute_spec=T4)
+    same_resp = submit(client, same_body)
+    assert same_resp.status_code == 202, same_resp.text
+    scheduler = Scheduler(repo)
+    same_job = tick_to(scheduler, repo, same_resp.json()["data"]["id"], "completed", "failed")
+    assert same_job["state"] == "completed", same_job
+    assert same_job["reverse_request"]["tag_model_key"] == "joycaption-beta-one-q4"
+    res = same_job["reverse_result"]
+    assert res["format"] == "dual"
+    assert res["caption_text"].startswith("A sunrise bathes layered mountains")
+    assert res["tags_text"] == "landscape, mountains, sunrise"
+    assert res["prompt_text"] == f"{res['caption_text']}, {res['tags_text']}"
+
+    # Preview cache hit requires BOTH models cached in dual-model mode
+    inst_id = same_job["instance_id"]
+    preview_partial = client.post("/api/gpu/reverse/preview", json={
+        "model_key": "joycaption-beta-one-q4", "tag_model_key": "wd14-swinv2-v3", "compute_spec": T4,
+    }).json()["data"]
+    reusable = [item for item in preview_partial["reusable_instances"] if item["target_instance_id"] == inst_id]
+    assert len(reusable) == 1 and reusable[0]["cached_model_hit"] is False
+
+    # Scheme C1: VLM + WD14 reusing the instance caches both models
+    combo_wd14 = submission(project, stage(client), model_key="joycaption-beta-one-q4",
+                            tag_model_key="wd14-swinv2-v3", output_style="english_concise",
+                            compute_spec=T4, target_mode="reuse_instance", target_instance_id=inst_id)
+    wd14_resp = submit(client, combo_wd14)
+    assert wd14_resp.status_code == 202, wd14_resp.text
+    wd14_job = tick_to(scheduler, repo, wd14_resp.json()["data"]["id"], "completed", "failed")
+    assert wd14_job["state"] == "completed", wd14_job
+    assert wd14_job["reverse_result"]["format"] == "dual"
+    assert wd14_job["reverse_result"]["tag_engine"] == "onnx_wd14"
+    assert set(repo.get("instances", inst_id, OWNER)["cached_reverse_models"]) == {
+        "joycaption-beta-one-q4", "wd14-swinv2-v3",
+    }
+
+    preview_both = client.post("/api/gpu/reverse/preview", json={
+        "model_key": "joycaption-beta-one-q4", "tag_model_key": "wd14-swinv2-v3", "compute_spec": T4,
+    }).json()["data"]
+    reusable_both = [item for item in preview_both["reusable_instances"] if item["target_instance_id"] == inst_id]
+    assert len(reusable_both) == 1 and reusable_both[0]["cached_model_hit"] is True
+
+    # Scheme C2: VLM + another VLM
+    combo_vlm = submission(project, stage(client), model_key="joycaption-beta-one-q4",
+                           tag_model_key="qwen3-vl-8b-instruct-q4", output_style="english_detailed",
+                           compute_spec=T4)
+    vlm_resp = submit(client, combo_vlm)
+    assert vlm_resp.status_code == 202, vlm_resp.text
+    vlm_job = tick_to(scheduler, repo, vlm_resp.json()["data"]["id"], "completed", "failed")
+    assert vlm_job["state"] == "completed", vlm_job
+    assert vlm_job["reverse_result"]["format"] == "dual"
+    assert vlm_job["reverse_result"]["tag_model_key"] == "qwen3-vl-8b-instruct-q4"
+    assert vlm_job["reverse_result"]["tag_engine"] == "llama_cpp_vlm"
+
+
+def test_worker_dual_runs_extra_instruction_only_on_caption_and_supports_vlm_plus_wd14_and_vlm(tmp_path, monkeypatch):
+    from app.gpu import reverse_models, reverse_worker
+
+    monkeypatch.setattr(reverse_worker, "_llama_runtime", lambda runtime: (tmp_path / "llama-mtmd-cli", {}))
+    monkeypatch.setattr(reverse_worker, "_wd14_runtime", lambda runtime: tmp_path / "wd14-python")
+    monkeypatch.setattr(reverse_worker, "_verified", lambda path, item: True)
+    monkeypatch.setattr(reverse_worker, "_free_comfy", lambda borrowed, vlm: None)
+    monkeypatch.setattr(reverse_worker, "_hardware", lambda models, effective: None)
+
+    # 1. Scheme B: same VLM called twice via llama-mtmd-cli; extra_instruction only on caption call
+    calls = []
+
+    def fake_run_same(args, *, data=None, fds=(), env=None):
+        calls.append(args)
+        if len(calls) == 1:
+            return b"A sunlit meadow with wildflowers."
+        return b"meadow, wildflowers, sunlight"
+
+    monkeypatch.setattr(reverse_worker, "_run", fake_run_same)
+    root_same = tmp_path / "exec-same"
+    root_same.mkdir()
+    (root_same / "input.bin").write_bytes(b"img-bytes")
+    reverse_worker.run({
+        "model_key": "joycaption-beta-one-q4", "tag_model_key": "joycaption-beta-one-q4",
+        "output_style": "english_detailed", "extra_instruction": "emphasize warm tone",
+        "effective_spec": T4, "wd14_params": reverse_models.WD14_DEFAULTS,
+    }, root_same)
+    assert len(calls) == 2
+    assert "emphasize warm tone" in calls[0][calls[0].index("-p") + 1]
+    assert "emphasize warm tone" not in calls[1][calls[1].index("-p") + 1]
+    assert reverse_models.PROMPTS["danbooru_tags"] in calls[1][calls[1].index("-p") + 1]
+    status_same = json.loads((root_same / "status.json").read_text())
+    assert status_same["state"] == "completed"
+    assert status_same["reverse_result"]["caption_text"] == "A sunlit meadow with wildflowers."
+    assert status_same["reverse_result"]["tags_text"] == "meadow, wildflowers, sunlight"
+    assert status_same["reverse_result"]["prompt_text"] == "A sunlit meadow with wildflowers., meadow, wildflowers, sunlight"
+
+    # 2. Scheme C1: VLM + WD14
+    calls.clear()
+
+    def fake_run_wd14(args, *, data=None, fds=(), env=None):
+        calls.append((args, data))
+        if "--tag-image" in args:
+            return json.dumps([{"tag": "1girl", "score": 0.95}, {"tag": "sunlight", "score": 0.8}]).encode()
+        return b"A girl standing in soft sunlight."
+
+    monkeypatch.setattr(reverse_worker, "_run", fake_run_wd14)
+    root_wd14 = tmp_path / "exec-wd14"
+    root_wd14.mkdir()
+    (root_wd14 / "input.bin").write_bytes(b"img-bytes")
+    reverse_worker.run({
+        "model_key": "joycaption-beta-one-q4", "tag_model_key": "wd14-swinv2-v3",
+        "output_style": "english_concise", "extra_instruction": "mention camera angle",
+        "effective_spec": T4, "wd14_params": reverse_models.WD14_DEFAULTS,
+    }, root_wd14)
+    assert len(calls) == 2
+    assert "mention camera angle" in calls[0][0][calls[0][0].index("-p") + 1]
+    assert "--tag-image" in calls[1][0] and calls[1][1] == b"img-bytes"
+    status_wd14 = json.loads((root_wd14 / "status.json").read_text())
+    assert status_wd14["state"] == "completed"
+    assert status_wd14["reverse_result"]["tags_text"] == "1girl, sunlight"
+    assert status_wd14["reverse_result"]["tags"] == [{"tag": "1girl", "score": 0.95}, {"tag": "sunlight", "score": 0.8}]
+    assert status_wd14["reverse_result"]["prompt_text"] == "A girl standing in soft sunlight., 1girl, sunlight"
+
+    # 3. Scheme C2: VLM A + VLM B uses distinct model weights and restricts extra_instruction to caption
+    calls.clear()
+
+    def fake_run_two_vlm(args, *, data=None, fds=(), env=None):
+        calls.append(args)
+        if len(calls) == 1:
+            return b"A dramatic coastal cliff."
+        return b"cliff, ocean, dramatic lighting"
+
+    monkeypatch.setattr(reverse_worker, "_run", fake_run_two_vlm)
+    root_two = tmp_path / "exec-two-vlm"
+    root_two.mkdir()
+    (root_two / "input.bin").write_bytes(b"img-bytes")
+    reverse_worker.run({
+        "model_key": "joycaption-beta-one-q4", "tag_model_key": "qwen3-vl-8b-instruct-q4",
+        "output_style": "english_detailed", "extra_instruction": "cinematic framing",
+        "effective_spec": T4, "wd14_params": reverse_models.WD14_DEFAULTS,
+    }, root_two)
+    assert len(calls) == 2
+    assert "joycaption-beta-one-q4" in calls[0][calls[0].index("-m") + 1]
+    assert "qwen3-vl-8b-instruct-q4" in calls[1][calls[1].index("-m") + 1]
+    assert "cinematic framing" in calls[0][calls[0].index("-p") + 1]
+    assert "cinematic framing" not in calls[1][calls[1].index("-p") + 1]
+    status_two = json.loads((root_two / "status.json").read_text())
+    assert status_two["state"] == "completed"
+    assert status_two["reverse_result"]["prompt_text"] == "A dramatic coastal cliff., cliff, ocean, dramatic lighting"

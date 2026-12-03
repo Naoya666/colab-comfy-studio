@@ -3,7 +3,7 @@ import {
   Zap, Search, RefreshCw, Image as ImageIcon, Film, Loader, ChevronRight, ChevronDown,
   Square, RotateCcw, Trash2, Layers, Eraser, Folder, Terminal, ScanText,
 } from 'lucide-react';
-import { REVERSE_STYLE_LABELS, type GpuJob, type GpuWorkflow, type Project } from '../lib/gpu-api';
+import { formatReverseModelLabel, formatReverseStyleLabel, type GpuJob, type GpuWorkflow, type Project } from '../lib/gpu-api';
 import styles from '../gpu.module.css';
 import { formatDateTime, jobSize, progressPercent, readableState, terminalStates } from '../lib/ui-helpers';
 import { jobStageLabel, jobStateLabel } from '../lib/job-stage-rows';
@@ -145,7 +145,7 @@ export function TasksPanel({
     if (filter === 'failed' && !FAILED.includes(s)) return false;
     if (!['all', 'running', 'completed', 'failed'].includes(filter) && job.state !== filter) return false;
     const projName = projectTitleById(job.project_id, projects);
-    return `${job.workflow_key || ''} ${wfName(job.workflow_key)} ${job.id} ${job.batch_id || ''} ${projName} ${job.reverse_request?.model_label || ''} ${job.reverse_result?.prompt_text || ''}`.toLowerCase().includes(query.toLowerCase());
+    return `${job.workflow_key || ''} ${wfName(job.workflow_key)} ${job.id} ${job.batch_id || ''} ${projName} ${job.reverse_request?.model_label || ''} ${job.reverse_request?.tag_model_label || ''} ${job.reverse_result?.prompt_text || ''} ${job.reverse_result?.caption_text || ''} ${job.reverse_result?.tags_text || ''}`.toLowerCase().includes(query.toLowerCase());
   }), [uniqueJobs, filter, jobKind, query, wfName, projects]);
 
   const entries = useMemo<JobDisplayEntry[]>(() => {
@@ -235,7 +235,7 @@ export function TasksPanel({
           <div className={styles.jobInfo}>
             <div className={styles.jobTitleRow}>
               <strong title={job.workflow_key ? `${wfName(job.workflow_key)} (${job.workflow_key})` : job.id}>
-                {reverse ? job.reverse_request?.model_label || '图片反推' : job.workflow_key ? wfName(job.workflow_key) : `任务 ${job.id.slice(0, 8)}`}
+                {reverse ? formatReverseModelLabel(job.reverse_request) : job.workflow_key ? wfName(job.workflow_key) : `任务 ${job.id.slice(0, 8)}`}
               </strong>
               {reverse && <span className="pill">图片反推</span>}
               <span className={`pill ${done ? 'solid' : failed ? 'danger' : ''}`}>{jobStateLabel(job.state)}</span>
@@ -243,7 +243,7 @@ export function TasksPanel({
             <p className="muted small">
               {[
                 showProjectTag ? projectTitleById(job.project_id, projects) : '',
-                reverse && job.reverse_request ? REVERSE_STYLE_LABELS[job.reverse_request.output_style]
+                reverse && job.reverse_request ? formatReverseStyleLabel(job.reverse_request)
                   : isSystemJob(job) ? '系统任务' : video ? '视频' : '图片',
                 reverse && job.reverse_request?.borrowed_native ? '借用原生域' : reverse ? '创作域' : '',
                 size,

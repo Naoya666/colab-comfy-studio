@@ -187,9 +187,11 @@ def _free_comfy(borrowed, vlm):
             response.read(4096)
 
 
-def _hardware(model, effective):
-    if model["min_compute"] == "cpu":
-        if not catalog.check_reverse_compute_eligibility(model, effective)[0]:
+def _hardware(models, effective):
+    model_list = [models] if isinstance(models, dict) else list(models)
+    gpu_models = [item for item in model_list if item["min_compute"] != "cpu"]
+    if not gpu_models:
+        if not catalog.check_reverse_models_compute_eligibility(model_list, effective)[0]:
             raise ReverseError("reverse_compute_ineligible")
         return
     max_free = 0
@@ -200,8 +202,8 @@ def _hardware(model, effective):
             ]).decode().splitlines()
             for line in readings:
                 total, free = (int(value) / 1024 for value in line.split(","))
-                eligible, _ = catalog.check_reverse_compute_eligibility(
-                    model, {**effective, "vram_gb": total}, measured=True,
+                eligible, _ = catalog.check_reverse_models_compute_eligibility(
+                    gpu_models, {**effective, "vram_gb": total}, measured=True,
                 )
                 if eligible:
                     max_free = max(max_free, free)
@@ -233,15 +235,15 @@ def _workflow_json_prompt(schema_spec):
     return prompt, json.dumps({"type": root_type or ["object", "array"]})
 
 
-def _generate_vlm(cli, env, files, image, snapshot):
-    style = snapshot["output_style"]
+def _generate_vlm(cli, env, files, image, snapshot, *, style=None, include_extra=True):
+    style = style or snapshot["output_style"]
     user_prompt = catalog.PROMPTS[style]
     format_args = []
     if style == "workflow_json":
         instructions, grammar_schema = _workflow_json_prompt(snapshot["schema_spec"])
         user_prompt += instructions
         format_args = ["--json-schema", grammar_schema]
-    if snapshot.get("extra_instruction"):
+    if include_extra and snapshot.get("extra_instruction"):
         user_prompt += "\nAdditional preferences (subject to the system instructions): " + snapshot["extra_instruction"]
     # The external process reads an anonymous, RAM-backed file. The kernel frees it even on SIGKILL.
     user_prompt = user_prompt.replace("<__media__>", "<media>")
@@ -328,6 +330,14 @@ def _launch_backfill(root, config, pending):
         print("reverse Drive cache upload could not start", file=sys.stderr)
 
 
+def _run_wd14(python, paths, image, wd14_params):
+    tags = json.loads(_run(
+        [str(python), __file__, "--tag-image", *map(str, paths), json.dumps(wd14_params)],
+        data=image, env=domain_python_env(python.parent.parent),
+    ))
+    return tags, ", ".join(tag["tag"] for tag in tags)
+
+
 def run(payload, root):
     stages = _Stages(root)
     input_path = root / "input.bin"
@@ -343,16 +353,27 @@ def run(payload, root):
         style = payload["output_style"]
         if style not in model["output_styles"]:
             raise ReverseError("reverse_style_invalid")
-        vlm = model["engine"] == "llama_cpp_vlm"
+        tag_model_key = payload.get("tag_model_key")
+        tag_model = None
+        if tag_model_key:
+            if style not in catalog.NATURAL_LANGUAGE_STYLES or tag_model_key not in catalog.MODELS:
+                raise ReverseError("reverse_style_invalid")
+            tag_model = catalog.MODELS[tag_model_key]
+            if "danbooru_tags" not in tag_model["output_styles"]:
+                raise ReverseError("reverse_style_invalid")
+        unique_keys = catalog.reverse_model_keys(model_key, tag_model_key)
+        selected_models = [catalog.MODELS[key] for key in unique_keys]
+        need_vlm = any(item["engine"] == "llama_cpp_vlm" for item in selected_models)
+        need_wd14 = any(item["engine"] == "onnx_wd14" for item in selected_models)
         runtime = root.parent / "reverse"
         models = root.parent / "reverse-models"
-        target = models / model_key
-        target.mkdir(parents=True, exist_ok=True)
+        models.mkdir(parents=True, exist_ok=True)
         runtime.mkdir(exist_ok=True)
         stages.start("reverse_prepare_runtime")
-        if vlm:
+        cli = env = python = None
+        if need_vlm:
             cli, env = _llama_runtime(runtime)
-        else:
+        if need_wd14:
             python = _wd14_runtime(runtime)
         config = payload.get("drive_cache")
         cache = None
@@ -362,34 +383,58 @@ def run(payload, root):
             except (RuntimeError, KeyError, TypeError, ValueError):
                 print("reverse Drive cache unavailable", file=sys.stderr)
                 config = None
-        paths = [target / item["filename"] for item in model["artifacts"]]
-        missing = [(item, path) for item, path in zip(model["artifacts"], paths) if not _verified(path, item)]
+        paths_by_key = {}
+        missing = []
+        for key in unique_keys:
+            target = models / key
+            target.mkdir(parents=True, exist_ok=True)
+            key_paths = [target / item["filename"] for item in catalog.MODELS[key]["artifacts"]]
+            paths_by_key[key] = key_paths
+            for item, path in zip(catalog.MODELS[key]["artifacts"], key_paths):
+                if not _verified(path, item):
+                    missing.append((key, item, path))
         pending = []
         stages.start("reverse_download_model" if missing else "reverse_model_reuse")
         if missing:
-            _space(target, sum(item["expected_bytes"] for item, _ in missing))
-            for item, path in missing:
-                key = f"{model_key}/{path.name}"
-                if not _download(item, path, cache, key):
-                    pending.append((key, str(path)))
+            _space(models, sum(item["expected_bytes"] for _, item, _ in missing))
+            for key, item, path in missing:
+                cache_key = f"{key}/{path.name}"
+                if not _download(item, path, cache, cache_key):
+                    pending.append((cache_key, str(path)))
         stages.start("reverse_free_memory")
-        _free_comfy(payload.get("borrowed_native"), vlm)
-        _hardware(model, payload["effective_spec"])
+        _free_comfy(payload.get("borrowed_native"), need_vlm)
+        _hardware(selected_models, payload["effective_spec"])
         stages.start("reverse_infer")
         started = time.monotonic()
         tags = None
-        if vlm:
-            text = _generate_vlm(cli, env, paths, image, payload)
+        if model["engine"] == "llama_cpp_vlm":
+            primary_text = _generate_vlm(cli, env, paths_by_key[model_key], image, payload,
+                                         style=style, include_extra=True)
         else:
-            tags = json.loads(_run([str(python), __file__, "--tag-image", *map(str, paths),
-                                    json.dumps(payload["wd14_params"])], data=image,
-                                   env=domain_python_env(python.parent.parent)))
-            text = ", ".join(tag["tag"] for tag in tags)
-        inference_seconds = time.monotonic() - started
-        if not text:
+            tags, primary_text = _run_wd14(python, paths_by_key[model_key], image, payload["wd14_params"])
+        if not primary_text:
             raise ReverseError("reverse_empty_result")
-        result = {"prompt_text": text, "tags": tags, "inference_seconds": round(inference_seconds, 3),
-                  "engine": model["engine"], "model_key": model_key, "output_style": style}
+        caption_text = tags_text = None
+        if tag_model_key:
+            if tag_model["engine"] == "llama_cpp_vlm":
+                tags_text = _generate_vlm(cli, env, paths_by_key[tag_model_key], image, payload,
+                                          style="danbooru_tags", include_extra=False)
+            else:
+                tags, tags_text = _run_wd14(python, paths_by_key[tag_model_key], image, payload["wd14_params"])
+            if not tags_text:
+                raise ReverseError("reverse_empty_result")
+            caption_text = primary_text
+            text = catalog.combine_prompt_parts(caption_text, tags_text)
+        else:
+            text = primary_text
+        inference_seconds = time.monotonic() - started
+        result = {
+            "prompt_text": text, "caption_text": caption_text, "tags_text": tags_text,
+            "tags": tags, "inference_seconds": round(inference_seconds, 3),
+            "engine": model["engine"], "model_key": model_key,
+            "tag_model_key": tag_model_key, "tag_engine": tag_model["engine"] if tag_model else None,
+            "output_style": style,
+        }
         if len(json.dumps(result).encode()) > 262144:
             raise ReverseError("reverse_result_oversized")
         _launch_backfill(root, config, pending)

@@ -31,7 +31,15 @@ from .gpu.json_prompt import is_json_param
 from .gpu.manifest import digest
 from .gpu.rates import minute_rate
 from .gpu.repository import Repository
-from .gpu.reverse_models import MODELS, VRAM_GB, WD14_DEFAULTS, check_reverse_compute_eligibility
+from .gpu.reverse_models import (
+    MODELS,
+    NATURAL_LANGUAGE_STYLES,
+    VRAM_GB,
+    WD14_DEFAULTS,
+    check_reverse_compute_eligibility,
+    check_reverse_models_compute_eligibility,
+    reverse_model_keys,
+)
 from .gpu.specs import compare_specs, gpu_spec_order_settings, spec_key
 from .presenters import public_job
 from .reverse_stage import bind_stage, delete_stage, stage_image
@@ -46,6 +54,7 @@ Provider = Literal["mock", "colab"]
 class ReverseSelection(BaseModel):
     model_config = ConfigDict(extra="forbid")
     model_key: Id
+    tag_model_key: Id | None = None
     provider: Provider = "mock"
     compute_spec: dict | None = None
     account_id: Id | None = None
@@ -75,6 +84,19 @@ def _model(key):
     if not model:
         raise APIError("REVERSE_MODEL_INVALID", "请选择目录中的反推模型", 422)
     return model
+
+
+def _selected_models(body):
+    model = _model(body.model_key)
+    tag_model = None
+    if body.tag_model_key:
+        if not any(style in NATURAL_LANGUAGE_STYLES for style in model["output_styles"]):
+            raise APIError("REVERSE_MODEL_INVALID", "主模型不支持自然语言描述，无法同时输出标签", 422)
+        tag_model = _model(body.tag_model_key)
+        if "danbooru_tags" not in tag_model["output_styles"]:
+            raise APIError("REVERSE_MODEL_INVALID", "所选标签模型不支持 Danbooru 标签输出", 422)
+    keys = reverse_model_keys(body.model_key, body.tag_model_key)
+    return model, tag_model, keys, [MODELS[key] for key in keys]
 
 
 def _real_enabled():
@@ -114,13 +136,13 @@ def _compute_intent(value):
         raise APIError("REVERSE_COMPUTE_INVALID", "算力规格格式无效", 422) from exc
 
 
-def _pick_spec(repo, owner, body, model):
+def _pick_spec(repo, owner, body, models):
     if not body.compute_spec:
         raise APIError("REVERSE_COMPUTE_REQUIRED", "请选择新建实例的算力规格", 422)
     wanted = _compute_intent(body.compute_spec)
     for spec in _specs(repo, owner, body.provider, body.account_id):
         if spec.get("eligible") is True and _compute_intent(spec) == wanted:
-            eligible, warning = check_reverse_compute_eligibility(model, spec)
+            eligible, warning = check_reverse_models_compute_eligibility(models, spec)
             if eligible:
                 return spec, warning
             raise APIError("REVERSE_COMPUTE_INELIGIBLE", warning, 422)
@@ -145,12 +167,12 @@ def _check_cost(repo, owner, body, instance=None):
         )
 
 
-def _instance(repo, owner, instance, body, model, *, probe_native=True):
+def _instance(repo, owner, instance, body, models, *, probe_native=True):
     pool = instance_pool_of(instance)
     actual = InstanceService._instance_spec(instance)
     if pool not in {POOL_CREATION, POOL_NATIVE} or not actual or instance.get("provider", "mock") != body.provider:
         raise APIError("REVERSE_INSTANCE_INELIGIBLE", "该实例不在可复用的算力范围内", 409)
-    eligible, warning = check_reverse_compute_eligibility(model, actual)
+    eligible, warning = check_reverse_models_compute_eligibility(models, actual)
     if not eligible:
         raise APIError("REVERSE_INSTANCE_INELIGIBLE", warning, 409)
     lease = repo.get("leases", instance.get("lease_id"), owner)
@@ -300,12 +322,12 @@ def remove_stage(stage_id: uuid.UUID, request: Request, user=Depends(current_use
 @router.post("/preview")
 def preview(body: ReverseSelection, request: Request, user=Depends(current_user), store=Depends(get_store)):
     repo, owner = Repository(store), user["id"]
-    model = _model(body.model_key)
+    _, _, model_keys, models = _selected_models(body)
     create = {"target_mode": "create_new", "selectable": False, "instance_pool": POOL_CREATION,
               "effective_spec": body.compute_spec, "lifecycle": body.lifecycle,
               "retain_idle_minutes": body.retain_idle_minutes, "max_runtime_minutes": body.max_runtime_minutes}
     try:
-        spec, warning = _pick_spec(repo, owner, body, model)
+        spec, warning = _pick_spec(repo, owner, body, models)
         rate = _rate(repo, owner, body.provider, spec)
         create.update(effective_spec=spec_key(spec), hourly_rate=rate * 60 if rate is not None else None, warning=warning)
         _check_cost(repo, owner, body)
@@ -320,21 +342,22 @@ def preview(body: ReverseSelection, request: Request, user=Depends(current_user)
         if pool not in {POOL_CREATION, POOL_NATIVE} or instance.get("provider", "mock") != body.provider:
             continue
         actual = InstanceService._instance_spec(instance)
-        if not actual or not check_reverse_compute_eligibility(model, actual)[0]:
+        if not actual or not check_reverse_models_compute_eligibility(models, actual)[0]:
             continue
         if instance.get("state") not in {"ready", "retained_idle", "busy"}:
             continue
         rate = _rate(repo, owner, body.provider, actual, instance)
+        cached = instance.get("cached_reverse_models") or []
         option = {
             "target_mode": "reuse_instance", "target_instance_id": instance["id"], "instance_pool": pool,
             "effective_spec": spec_key(actual), "instance_label": instance.get("instance_label"),
             "spec_relation": _relation(actual, body.compute_spec, order) if body.compute_spec else "match",
-            "selectable": False, "cached_model_hit": body.model_key in (instance.get("cached_reverse_models") or []),
+            "selectable": False, "cached_model_hit": all(key in cached for key in model_keys),
             "hourly_rate": rate * 60 if rate is not None else None,
             "idle_deadline_at": instance.get("idle_deadline_at"),
         }
         try:
-            lease, _, warning, shortened, reasons = _instance(repo, owner, instance, body, model)
+            lease, _, warning, shortened, reasons = _instance(repo, owner, instance, body, models)
             option.update(selectable=True, warning=warning, will_shorten_lifetime=shortened,
                           shortening_reasons=reasons,
                           idle_deadline_at=option["idle_deadline_at"] or lease.get("idle_deadline_at"))
@@ -394,9 +417,11 @@ def submit(payload: dict, request: Request, idempotency_key: Annotated[str | Non
     own(store, "projects", body.project_id, user)
     if body.provider == "colab" and not _real_enabled():
         raise APIError("REAL_GPU_DISABLED", "真实 Colab 算力未启用", 409)
-    model = _model(body.model_key)
+    model, tag_model, _, models = _selected_models(body)
     if body.output_style not in model["output_styles"]:
         raise APIError("REVERSE_STYLE_INVALID", "此模型不支持所选输出风格", 422)
+    if body.tag_model_key and body.output_style not in NATURAL_LANGUAGE_STYLES:
+        raise APIError("REVERSE_STYLE_INVALID", "仅自然语言输出风格支持同时输出 Danbooru 标签", 422)
     requested = _compute_intent(body.compute_spec)
     binding, schema = _workflow_prompt(store, user, body)
     reuse = body.target_mode == "reuse_instance"
@@ -408,12 +433,12 @@ def submit(payload: dict, request: Request, idempotency_key: Annotated[str | Non
     if reuse:
         instance = own(repo, "instances", body.target_instance_id, user)
         borrowed = instance_pool_of(instance) == POOL_NATIVE
-        lease, effective, _, shortened, _ = _instance(repo, owner, instance, body, model, probe_native=False)
+        lease, effective, _, shortened, _ = _instance(repo, owner, instance, body, models, probe_native=False)
         if shortened and not body.confirm_lifetime_shortening:
             raise APIError("REVERSE_LIFETIME_CONFIRMATION_REQUIRED", "请确认缩短创作实例的保留时间", 409)
         account = instance.get("account_id")
     else:
-        effective, _ = _pick_spec(repo, owner, body, model)
+        effective, _ = _pick_spec(repo, owner, body, models)
         account = _validate_allocation(repo, user, {"provider": body.provider, "account_id": account}).get("account_id")
         if body.provider == "colab" and account and not _google_status(repo, owner, account)["colab"]["connected"]:
             raise APIError("GOOGLE_NOT_CONNECTED", "请先授权对应 Google Colab 账户", 409)
@@ -423,7 +448,9 @@ def submit(payload: dict, request: Request, idempotency_key: Annotated[str | Non
     job_id = str(uuid.uuid4())
     effective_key = spec_key(effective)
     reverse_request = {
-        "model_key": body.model_key, "model_label": model["label"], "output_style": body.output_style,
+        "model_key": body.model_key, "model_label": model["label"],
+        "tag_model_key": body.tag_model_key, "tag_model_label": tag_model["label"] if tag_model else None,
+        "output_style": body.output_style,
         "workflow_binding": binding, "extra_instruction": body.extra_instruction,
         "wd14_general_threshold": body.wd14_general_threshold, "wd14_character_threshold": body.wd14_character_threshold,
         "wd14_keep_rating": body.wd14_keep_rating, "wd14_replace_underscores": body.wd14_replace_underscores,

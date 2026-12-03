@@ -11,7 +11,7 @@ from . import reverse_borrow
 from .colab import RUNTIME_MISSING
 from .json_prompt import parse_json_prompt
 from .mcp import MCPTransient
-from .reverse_models import MODELS
+from .reverse_models import MODELS, combine_prompt_parts
 
 _WORKER_ERRORS = {
     "reverse_artifact_checksum_mismatch": "反推模型或运行时文件的校验未通过",
@@ -41,6 +41,19 @@ def clean_result(job, result):
         raise ValueError("反推模型未返回提示词")
     request = job["reverse_request"]
     style = request["output_style"]
+    tag_model_key = request.get("tag_model_key")
+    caption_text = tags_text = None
+    prompt_text = text.strip()
+    if tag_model_key:
+        raw_caption = result.get("caption_text")
+        raw_tags = result.get("tags_text")
+        if not isinstance(raw_caption, str) or not raw_caption.strip():
+            raise ValueError("反推模型未返回自然语言描述")
+        if not isinstance(raw_tags, str) or not raw_tags.strip():
+            raise ValueError("反推模型未返回 Danbooru 标签")
+        caption_text = raw_caption.strip()
+        tags_text = raw_tags.strip()
+        prompt_text = combine_prompt_parts(caption_text, tags_text)
     parsed = valid = None
     if style == "workflow_json":
         try:
@@ -52,11 +65,16 @@ def clean_result(job, result):
     if not isinstance(seconds, (int, float)) or not math.isfinite(seconds) or seconds < 0:
         seconds = None
     tags = result.get("tags")
+    fmt = "dual" if tag_model_key else "json" if style == "workflow_json" else "tags" if style == "danbooru_tags" else "text"
     return {
-        "prompt_text": text.strip(), "format": "json" if style == "workflow_json" else
-        "tags" if style == "danbooru_tags" else "text", "parsed_json": parsed, "json_valid": valid,
+        "prompt_text": prompt_text, "caption_text": caption_text, "tags_text": tags_text,
+        "format": fmt, "parsed_json": parsed, "json_valid": valid,
         "tags": tags if isinstance(tags, list) else None, "inference_seconds": seconds,
-        "engine": MODELS[request["model_key"]]["engine"], "model_key": request["model_key"], "output_style": style,
+        "engine": MODELS[request["model_key"]]["engine"], "model_key": request["model_key"],
+        "tag_model_key": tag_model_key,
+        "tag_model_label": MODELS[tag_model_key]["label"] if tag_model_key in MODELS else request.get("tag_model_label"),
+        "tag_engine": MODELS[tag_model_key]["engine"] if tag_model_key in MODELS else None,
+        "output_style": style,
     }
 
 

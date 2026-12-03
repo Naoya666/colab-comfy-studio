@@ -6,6 +6,7 @@ import {
   type GalleryAsset, type GpuJob, type Provider, type ReverseBinding, type ReverseCatalog, type ReversePreview,
   type ReverseSelection, type ReverseStage, type ReverseStyle, type ReverseSubmission, type ReverseTarget,
 } from '../lib/gpu-api';
+import { joinPromptParts } from '../lib/fixed-prompts';
 import { parseJsonPrompt } from '../lib/json-prompt';
 import { jobStageLabel, jobStateLabel } from '../lib/job-stage-rows';
 import { useBodyScrollLock } from '../lib/modal-scroll-lock';
@@ -17,6 +18,7 @@ import styles from '../gpu.module.css';
 const FAMILY_NAMES = { wd14: 'WD14 v3', joycaption: 'JoyCaption Beta One', qwen_vl: 'Qwen-VL' };
 const RELATIONS = { match: '同规格', downgrade: '降级复用', upgrade: '高于所选' };
 const STAGES = ['reverse_prepare_runtime', 'reverse_download_model', 'reverse_model_reuse', 'reverse_free_memory', 'reverse_infer'];
+const NATURAL_LANGUAGE_STYLES: ReverseStyle[] = ['english_detailed', 'english_concise', 'chinese_detailed'];
 
 function specName(spec?: ReverseTarget['effective_spec'] | null) {
   if (!spec) return '';
@@ -64,8 +66,11 @@ export function ImageReverseModal({
   const [catalog, setCatalog] = useState<ReverseCatalog | null>(null);
   const [provider, setProvider] = useState<Provider>(realEnabled ? initialProvider : 'mock');
   const [account, setAccount] = useState(initialAccount || '');
+  const [reverseMode, setReverseMode] = useState<'single' | 'dual'>('single');
   const [modelKey, setModel] = useState('wd14-swinv2-v3');
   const [style, setStyle] = useState<ReverseStyle>('danbooru_tags');
+  const [includeTags, setIncludeTags] = useState(false);
+  const [tagModelKey, setTagModelKey] = useState('wd14-swinv2-v3');
   const [specIndex, setSpecIndex] = useState('');
   const [lifecycle, setLifecycle] = useState<ReverseSelection['lifecycle']>('smart');
   const [idle, setIdle] = useState('15');
@@ -80,6 +85,8 @@ export function ImageReverseModal({
   const [shortening, setShortening] = useState(false);
   const [job, setJob] = useState<GpuJob | null>(initialJob || null);
   const [result, setResult] = useState(initialJob?.reverse_result?.prompt_text || '');
+  const [captionResult, setCaptionResult] = useState(initialJob?.reverse_result?.caption_text || '');
+  const [tagsResult, setTagsResult] = useState(initialJob?.reverse_result?.tags_text || '');
   const [freeResult, setFreeResult] = useState(false);
   const [mismatchAccepted, setMismatchAccepted] = useState(false);
   useBodyScrollLock(true);
@@ -119,7 +126,11 @@ export function ImageReverseModal({
         const next = await getGpuJob(jobId!);
         if (!live) return;
         setJob(next);
-        if (next.reverse_result) setResult(next.reverse_result.prompt_text);
+        if (next.reverse_result) {
+          setResult(next.reverse_result.prompt_text);
+          setCaptionResult(next.reverse_result.caption_text || '');
+          setTagsResult(next.reverse_result.tags_text || '');
+        }
         if (terminalStates.has(next.state || '')) return;
       } catch (cause) {
         if (live) setError(apiMessage(cause));
@@ -130,14 +141,35 @@ export function ImageReverseModal({
     return () => { live = false; window.clearTimeout(timer); };
   }, [active, jobId]);
 
-  const model = catalog?.models.find((item) => item.model_key === modelKey);
-  const wd14 = model?.family === 'wd14';
-  const availableStyles = model?.output_styles.filter((item) => item !== 'workflow_json' || (promptIsJson && workflow));
-  const currentStyle = availableStyles?.includes(style) ? style : availableStyles?.[0] || 'danbooru_tags';
-  const specs = catalog?.specs.filter((item) => item.eligible_models.includes(modelKey)) || [];
+  const captionModels = catalog?.models.filter((item) => item.output_styles.some((s) => NATURAL_LANGUAGE_STYLES.includes(s))) || [];
+  const tagModels = catalog?.models.filter((item) => item.output_styles.includes('danbooru_tags')) || [];
+  const effectiveModelKey = reverseMode === 'dual'
+    ? (captionModels.some((item) => item.model_key === modelKey) ? modelKey : captionModels[0]?.model_key || modelKey)
+    : modelKey;
+  const model = catalog?.models.find((item) => item.model_key === effectiveModelKey);
+  const availableStyles = reverseMode === 'dual'
+    ? model?.output_styles.filter((item) => NATURAL_LANGUAGE_STYLES.includes(item))
+    : model?.output_styles.filter((item) => item !== 'workflow_json' || (promptIsJson && workflow));
+  const currentStyle = availableStyles?.includes(style)
+    ? style
+    : availableStyles?.[0] || (reverseMode === 'dual' ? 'english_detailed' : 'danbooru_tags');
+  const canIncludeTags = Boolean(reverseMode === 'single' && model && model.family !== 'wd14' && NATURAL_LANGUAGE_STYLES.includes(currentStyle));
+  const currentTagModelKey = tagModels.some((item) => item.model_key === tagModelKey)
+    ? tagModelKey
+    : tagModels[0]?.model_key || tagModelKey;
+  const effectiveTagModelKey = reverseMode === 'dual'
+    ? (tagModels.length ? currentTagModelKey : null)
+    : (canIncludeTags && includeTags ? effectiveModelKey : null);
+  const tagModel = effectiveTagModelKey ? catalog?.models.find((item) => item.model_key === effectiveTagModelKey) : undefined;
+  const usesWd14 = model?.family === 'wd14' || tagModel?.family === 'wd14';
+  const usesVlm = Boolean(model && model.family !== 'wd14');
+  const requiredModelKeys = effectiveTagModelKey && effectiveTagModelKey !== effectiveModelKey
+    ? [effectiveModelKey, effectiveTagModelKey]
+    : [effectiveModelKey];
+  const specs = catalog?.specs.filter((item) => requiredModelKeys.every((key) => item.eligible_models.includes(key))) || [];
   const chosenSpec = specs.find((item) => JSON.stringify(item.key) === specIndex) || specs[0];
   const selection: ReverseSelection = {
-    provider, model_key: modelKey, compute_spec: chosenSpec?.key || null,
+    provider, model_key: effectiveModelKey, tag_model_key: effectiveTagModelKey, compute_spec: chosenSpec?.key || null,
     account_id: provider === 'colab' && account ? account : null, lifecycle,
     retain_idle_minutes: Number(idle), max_runtime_minutes: Number(limit),
   };
@@ -145,6 +177,11 @@ export function ImageReverseModal({
   const target = targets.find((item) => targetKey(item) === selected);
   const binding = job?.reverse_request?.workflow_binding;
   const isJson = job?.reverse_result?.format === 'json';
+  const isDual = Boolean(!freeResult && job?.reverse_result && (
+    job.reverse_result.format === 'dual'
+    || (job.reverse_result.caption_text != null && job.reverse_result.tags_text != null)
+  ));
+  const combinedResult = joinPromptParts(captionResult, tagsResult, 'comma');
   const mismatch = Boolean(binding && (!workflow || workflow.workflow_id !== binding.workflow_id ||
     String(workflow.workflow_version) !== String(binding.workflow_version)));
   const dimensions = stage
@@ -190,7 +227,7 @@ export function ImageReverseModal({
       setError('空闲保留时间和运行时长应为至少 1 分钟的整数');
       return;
     }
-    if (wd14 && [general, character].some((value) => !value.trim() || !(Number(value) >= 0 && Number(value) <= 1))) {
+    if (usesWd14 && [general, character].some((value) => !value.trim() || !(Number(value) >= 0 && Number(value) <= 1))) {
       setError('阈值必须在 0 到 1 之间');
       return;
     }
@@ -213,7 +250,7 @@ export function ImageReverseModal({
       ...(currentStyle === 'workflow_json' && workflow ? {
         workflow_id: workflow.workflow_id, workflow_version: workflow.workflow_version,
       } : {}),
-      extra_instruction: wd14 ? '' : extra, wd14_general_threshold: Number(general),
+      extra_instruction: usesVlm ? extra : '', wd14_general_threshold: Number(general),
       wd14_character_threshold: Number(character), wd14_keep_rating: rating, wd14_replace_underscores: replaceUnderscores,
     };
     if (!pending.current || JSON.stringify(pending.current.body) !== JSON.stringify(body)) {
@@ -226,6 +263,8 @@ export function ImageReverseModal({
       bound.current = true;
       setJob(next);
       setResult(next.reverse_result?.prompt_text || '');
+      setCaptionResult(next.reverse_result?.caption_text || '');
+      setTagsResult(next.reverse_result?.tags_text || '');
       onJob(next);
     } catch (cause) {
       if (!(cause instanceof ApiError) || cause.status === 0 || cause.status >= 500) {
@@ -248,14 +287,14 @@ export function ImageReverseModal({
     finally { setBusy(''); }
   }
 
-  function fill(mode: ReverseApplyMode) {
-    const message = onApply(result, mode);
+  function fillText(text: string, mode: ReverseApplyMode, successNotice = '已填入主提示词') {
+    const message = onApply(text, mode);
     setError(message || '');
-    if (!message) setNotice('已填入主提示词');
+    if (!message) setNotice(successNotice);
   }
 
-  async function copy() {
-    try { await navigator.clipboard.writeText(result); setNotice('已复制提示词'); }
+  async function copyText(text: string, successNotice = '已复制提示词') {
+    try { await navigator.clipboard.writeText(text); setNotice(successNotice); }
     catch { setError('无法访问剪贴板，请选择并手动复制提示词'); }
   }
 
@@ -330,26 +369,79 @@ export function ImageReverseModal({
             setResult(stage.embedded_prompt.prompt_text || ''); setFreeResult(true); setError('');
           }}>免费直读</button>
         </div>}
-        <div className={styles.reverseGrid}>
-          <label className="field">反推模型
-            <select value={modelKey} disabled={!catalog} onChange={(event) => {
-              setModel(event.target.value); setSpecIndex('');
-            }}>
-              {!catalog && <option value={modelKey}>正在加载模型目录…</option>}
-              {(Object.keys(FAMILY_NAMES) as ReverseCatalog['models'][number]['family'][]).map((family) =>
-                <optgroup key={family} label={FAMILY_NAMES[family]}>
-                  {catalog?.models.filter((item) => item.family === family).map((item) =>
-                    <option key={item.model_key} value={item.model_key}>{item.label}</option>)}
-                </optgroup>)}
-            </select>
-          </label>
-          <label className="field">输出风格
-            <select value={currentStyle} disabled={!model} onChange={(event) => setStyle(event.target.value as ReverseStyle)}>
-              {(availableStyles || []).map((item) => <option key={item} value={item}>{REVERSE_STYLE_LABELS[item]}</option>)}
-            </select>
-          </label>
+        <div className={styles.segmented} role="tablist" aria-label="反推模式">
+          <button type="button" role="tab" aria-selected={reverseMode === 'single'} data-active={reverseMode === 'single'}
+            disabled={!catalog} onClick={() => { setReverseMode('single'); setSpecIndex(''); }}>单模型</button>
+          <button type="button" role="tab" aria-selected={reverseMode === 'dual'} data-active={reverseMode === 'dual'}
+            disabled={!catalog} onClick={() => {
+              setReverseMode('dual');
+              setSpecIndex('');
+              if (captionModels.length && !captionModels.some((item) => item.model_key === modelKey)) {
+                setModel(captionModels[0].model_key);
+              }
+              if (!NATURAL_LANGUAGE_STYLES.includes(style)) setStyle('english_detailed');
+            }}>双模型组合</button>
         </div>
-        {wd14 && <details className="foldable">
+        {reverseMode === 'single' ? <>
+          <div className={styles.reverseGrid}>
+            <label className="field">反推模型
+              <select value={effectiveModelKey} disabled={!catalog} onChange={(event) => {
+                setModel(event.target.value); setSpecIndex('');
+              }}>
+                {!catalog && <option value={modelKey}>正在加载模型目录…</option>}
+                {(Object.keys(FAMILY_NAMES) as ReverseCatalog['models'][number]['family'][]).map((family) =>
+                  <optgroup key={family} label={FAMILY_NAMES[family]}>
+                    {catalog?.models.filter((item) => item.family === family).map((item) =>
+                      <option key={item.model_key} value={item.model_key}>{item.label}</option>)}
+                  </optgroup>)}
+              </select>
+            </label>
+            <label className="field">输出风格
+              <select value={currentStyle} disabled={!model} onChange={(event) => setStyle(event.target.value as ReverseStyle)}>
+                {(availableStyles || []).map((item) => <option key={item} value={item}>{REVERSE_STYLE_LABELS[item]}</option>)}
+              </select>
+            </label>
+          </div>
+          {canIncludeTags && <label className={styles.checkRow}>
+            <input type="checkbox" checked={includeTags} onChange={(event) => setIncludeTags(event.target.checked)} />
+            同时输出 Danbooru 标签（同模型二次推理）
+          </label>}
+        </> : <>
+          <div className={styles.reverseGrid}>
+            <label className="field">自然语言模型
+              <select value={effectiveModelKey} disabled={!catalog} onChange={(event) => {
+                setModel(event.target.value); setSpecIndex('');
+              }}>
+                {!catalog && <option value={effectiveModelKey}>正在加载模型目录…</option>}
+                {(Object.keys(FAMILY_NAMES) as ReverseCatalog['models'][number]['family'][]).map((family) => {
+                  const items = captionModels.filter((item) => item.family === family);
+                  return items.length ? <optgroup key={family} label={FAMILY_NAMES[family]}>
+                    {items.map((item) => <option key={item.model_key} value={item.model_key}>{item.label}</option>)}
+                  </optgroup> : null;
+                })}
+              </select>
+            </label>
+            <label className="field">自然语言风格
+              <select value={currentStyle} disabled={!model} onChange={(event) => setStyle(event.target.value as ReverseStyle)}>
+                {(availableStyles || []).map((item) => <option key={item} value={item}>{REVERSE_STYLE_LABELS[item]}</option>)}
+              </select>
+            </label>
+          </div>
+          <label className="field">标签模型（Danbooru 标签）
+            <select value={currentTagModelKey} disabled={!catalog} onChange={(event) => {
+              setTagModelKey(event.target.value); setSpecIndex('');
+            }}>
+              {!catalog && <option value={tagModelKey}>正在加载模型目录…</option>}
+              {(Object.keys(FAMILY_NAMES) as ReverseCatalog['models'][number]['family'][]).map((family) => {
+                const items = tagModels.filter((item) => item.family === family);
+                return items.length ? <optgroup key={family} label={FAMILY_NAMES[family]}>
+                  {items.map((item) => <option key={item.model_key} value={item.model_key}>{item.label}</option>)}
+                </optgroup> : null;
+              })}
+            </select>
+          </label>
+        </>}
+        {usesWd14 && <details className="foldable">
           <summary>WD14 标签阈值</summary>
           <div className={`foldContent ${styles.reverseGrid}`}>
             <label className="field">通用阈值<input type="number" min="0" max="1" step="0.01" value={general} onChange={(e) => setGeneral(e.target.value)} /></label>
@@ -358,7 +450,7 @@ export function ImageReverseModal({
             <label className={styles.checkRow}><input type="checkbox" checked={replaceUnderscores} onChange={(e) => setReplaceUnderscores(e.target.checked)} />下划线换为空格</label>
           </div>
         </details>}
-        {model && !wd14 && <label className="field">附加指令（选填）
+        {usesVlm && <label className="field">{effectiveTagModelKey ? '附加指令（选填，仅作用于自然语言描述）' : '附加指令（选填）'}
           <textarea maxLength={500} rows={2} value={extra} onChange={(e) => setExtra(e.target.value)} />
         </label>}
         <details className="foldable">
@@ -441,7 +533,40 @@ export function ImageReverseModal({
         {job.error_message && <p role="alert" className="status error">{job.error_message}</p>}
       </>}
 
-      {((job?.reverse_result && !active) || freeResult) && <>
+      {((job?.reverse_result && !active) || freeResult) && (isDual ? <>
+        <section className={styles.reverseResultBlock} aria-label="自然语言反推结果">
+          <label className="field">自然语言<textarea rows={5} value={captionResult} onChange={(e) => setCaptionResult(e.target.value)} /></label>
+          <div className={styles.reverseActions}>
+            <button type="button" className="button secondary small" disabled={!captionResult.trim()}
+              onClick={() => fillText(captionResult, 'replace', '已填入自然语言')}>替换主提示词</button>
+            {!promptIsJson && <button type="button" className="button secondary small" disabled={!captionResult.trim()}
+              onClick={() => fillText(captionResult, 'append', '已追加自然语言')}>追加到末尾</button>}
+            <button type="button" className="button secondary small" disabled={!captionResult.trim()}
+              onClick={() => void copyText(captionResult, '已复制自然语言')}><Clipboard size={15} />复制</button>
+          </div>
+        </section>
+        <section className={styles.reverseResultBlock} aria-label="Danbooru 标签反推结果">
+          <label className="field">Danbooru 标签<textarea rows={4} value={tagsResult} onChange={(e) => setTagsResult(e.target.value)} /></label>
+          <div className={styles.reverseActions}>
+            <button type="button" className="button secondary small" disabled={!tagsResult.trim()}
+              onClick={() => fillText(tagsResult, 'replace', '已填入 Danbooru 标签')}>替换主提示词</button>
+            {!promptIsJson && <button type="button" className="button secondary small" disabled={!tagsResult.trim()}
+              onClick={() => fillText(tagsResult, 'append', '已追加 Danbooru 标签')}>追加到末尾</button>}
+            <button type="button" className="button secondary small" disabled={!tagsResult.trim()}
+              onClick={() => void copyText(tagsResult, '已复制 Danbooru 标签')}><Clipboard size={15} />复制</button>
+          </div>
+        </section>
+        <div className={styles.reverseActions}>
+          <button type="button" className="button" disabled={!combinedResult.trim()}
+            onClick={() => fillText(combinedResult, 'replace', '已合并填入主提示词')}>合并填入</button>
+          {!promptIsJson && <button type="button" className="button secondary" disabled={!combinedResult.trim()}
+            onClick={() => fillText(combinedResult, 'append', '已合并追加到末尾')}>合并追加到末尾</button>}
+          <button type="button" className="button secondary" disabled={!combinedResult.trim()}
+            onClick={() => void copyText(combinedResult, '已复制合并提示词')}><Clipboard size={15} />合并复制</button>
+          {onRatio && dimensions && <button type="button" className="button secondary"
+            onClick={() => { onRatio(dimensions.orig_width, dimensions.orig_height); setNotice('已调整画幅'); }}>按此图比例调整画幅</button>}
+        </div>
+      </> : <>
         {mismatch && <div className={styles.reverseNotice}>
           <strong>当前已切换工作流，JSON 结构可能不匹配</strong>
           <label className={styles.checkRow}><input type="checkbox" checked={mismatchAccepted}
@@ -451,16 +576,16 @@ export function ImageReverseModal({
         <label className="field">反推结果<textarea rows={8} value={result} onChange={(e) => setResult(e.target.value)} /></label>
         <div className={styles.reverseActions}>
           <button type="button" className="button" disabled={!result.trim() || !jsonValid || (mismatch && !mismatchAccepted)}
-            onClick={() => fill('replace')}>替换主提示词</button>
+            onClick={() => fillText(result, 'replace')}>替换主提示词</button>
           {(isJson ? promptIsJson : !promptIsJson) && <button type="button" className="button secondary"
             disabled={!result.trim() || !jsonValid || (mismatch && !mismatchAccepted)}
-            onClick={() => fill(isJson ? 'merge' : 'append')}>{isJson ? '合并到当前 JSON' : '追加到末尾'}</button>}
-          <button type="button" className="button secondary" disabled={!result.trim()} onClick={() => void copy()}><Clipboard size={15} />复制</button>
+            onClick={() => fillText(result, isJson ? 'merge' : 'append')}>{isJson ? '合并到当前 JSON' : '追加到末尾'}</button>}
+          <button type="button" className="button secondary" disabled={!result.trim()} onClick={() => void copyText(result)}><Clipboard size={15} />复制</button>
           {onRatio && dimensions && <button type="button" className="button secondary"
             onClick={() => { onRatio(dimensions.orig_width, dimensions.orig_height); setNotice('已调整画幅'); }}>按此图比例调整画幅</button>}
           {freeResult && <button type="button" className="button secondary" onClick={() => { setFreeResult(false); setNotice(''); }}>返回图片设置</button>}
         </div>
-      </>}
+      </>)}
     </dialog>
   );
 }

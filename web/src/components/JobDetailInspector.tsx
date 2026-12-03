@@ -1,6 +1,6 @@
 import { Fragment, useState } from 'react';
 import { ArrowUpRight, X } from 'lucide-react';
-import { REVERSE_STYLE_LABELS, apiMessage, getReverseNativeSession, type GpuJob, type GpuWorkflow } from '../lib/gpu-api';
+import { apiMessage, formatReverseStyleLabel, getReverseNativeSession, type GpuJob, type GpuWorkflow } from '../lib/gpu-api';
 import { formatInstanceTime } from '../lib/instance-time';
 import { jobDetailTimings, paramRows, promptCompositionRows, stageSecondsTotal, taskStatusNote } from '../lib/job-detail-copy';
 import { jobErrorMessage, jobErrorRows } from '../lib/job-error-copy';
@@ -217,6 +217,16 @@ function ReverseDetails({ job, onApply }: { job: GpuJob; onApply?: (job: GpuJob)
   const source = request.source_summary;
   const sourceLabel = source && { upload: '临时上传', url: 'URL 图片', asset: '作品或参考图' }[source.source_kind];
   const result = job.reverse_result;
+  const isDual = Boolean(result && (result.format === 'dual' || (result.caption_text != null && result.tags_text != null)));
+
+  async function copy(text: string, label = '已复制提示词') {
+    try {
+      await navigator.clipboard.writeText(text);
+      setNotice(label);
+    } catch {
+      setNotice('无法访问剪贴板，请手动复制');
+    }
+  }
 
   async function showSession() {
     setOpenSession(true);
@@ -228,7 +238,10 @@ function ReverseDetails({ job, onApply }: { job: GpuJob; onApply?: (job: GpuJob)
   return <section className={styles.stack} aria-label="图片反推详情">
     <dl className={styles.kv}>
       <dt>图片反推</dt><dd>{request.model_label}</dd>
-      <dt>输出风格</dt><dd>{REVERSE_STYLE_LABELS[request.output_style]}</dd>
+      {request.tag_model_key && <><dt>标签模型</dt><dd>{request.tag_model_key === request.model_key
+        ? `${request.tag_model_label || request.model_label}（同模型二次推理）`
+        : (request.tag_model_label || request.tag_model_key)}</dd></>}
+      <dt>输出风格</dt><dd>{formatReverseStyleLabel(request)}</dd>
       <dt>算力来源</dt><dd>{request.borrowed_native ? '借用原生域' : request.target_mode === 'create_new' ? '新建创作实例' : '复用创作实例'}</dd>
       {request.extra_instruction && <><dt>附加指令</dt><dd>{request.extra_instruction}</dd></>}
       {request.workflow_binding && <><dt>工作流绑定</dt><dd>{request.workflow_binding.workflow_key} · v{request.workflow_binding.workflow_version}</dd></>}
@@ -253,18 +266,30 @@ function ReverseDetails({ job, onApply }: { job: GpuJob; onApply?: (job: GpuJob)
         <dt>会话实扣</dt><dd>{session.actual_cu?.toFixed(4) ?? '待对账'} CU</dd>
       </dl> : <span role="status">{sessionError || '正在读取账单…'}</span>}
     </div>}
-    {result && <>
-      <pre className={styles.reverseResultText}>{result.prompt_text}</pre>
-      {result.json_valid === false && <p className="muted small">JSON 结果需在回填窗口修正。</p>}
+    {result && (isDual ? <>
+      <div className={styles.reverseResultBlock}>
+        <strong className="small">自然语言</strong>
+        <pre className={styles.reverseResultText}>{result.caption_text}</pre>
+      </div>
+      <div className={styles.reverseResultBlock}>
+        <strong className="small">Danbooru 标签</strong>
+        <pre className={styles.reverseResultText}>{result.tags_text}</pre>
+      </div>
       <div className={styles.reverseActions}>
-        <button type="button" className="button secondary small" onClick={() => {
-          void navigator.clipboard.writeText(result.prompt_text).then(
-            () => setNotice('已复制提示词'), () => setNotice('无法访问剪贴板，请手动复制'),
-          );
-        }}>复制提示词</button>
+        <button type="button" className="button secondary small" onClick={() => void copy(result.caption_text || '', '已复制自然语言')}>复制自然语言</button>
+        <button type="button" className="button secondary small" onClick={() => void copy(result.tags_text || '', '已复制 Danbooru 标签')}>复制标签</button>
+        <button type="button" className="button secondary small" onClick={() => void copy(result.prompt_text, '已复制合并提示词')}>复制合并结果</button>
         {onApply && <button type="button" className="button small" onClick={() => onApply(job)}>填入创作页提示词</button>}
       </div>
       {notice && <p role="status" className="small muted">{notice}</p>}
-    </>}
+    </> : <>
+      <pre className={styles.reverseResultText}>{result.prompt_text}</pre>
+      {result.json_valid === false && <p className="muted small">JSON 结果需在回填窗口修正。</p>}
+      <div className={styles.reverseActions}>
+        <button type="button" className="button secondary small" onClick={() => void copy(result.prompt_text)}>复制提示词</button>
+        {onApply && <button type="button" className="button small" onClick={() => onApply(job)}>填入创作页提示词</button>}
+      </div>
+      {notice && <p role="status" className="small muted">{notice}</p>}
+    </>)}
   </section>;
 }

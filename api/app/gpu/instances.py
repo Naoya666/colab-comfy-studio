@@ -620,9 +620,14 @@ class InstanceService:
 
         actual = self._instance_spec(data)
         if job.get("job_kind") == "image_reverse":
-            from .reverse_models import MODELS, check_reverse_compute_eligibility
+            from .reverse_models import (
+                MODELS,
+                check_reverse_models_compute_eligibility,
+                reverse_job_model_keys,
+            )
 
-            if not actual or not check_reverse_compute_eligibility(MODELS[job["model_id"]], actual)[0]:
+            job_models = [MODELS[key] for key in reverse_job_model_keys(job)]
+            if not actual or not check_reverse_models_compute_eligibility(job_models, actual)[0]:
                 return False
             from .specs import spec_key
 

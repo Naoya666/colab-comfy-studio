@@ -298,7 +298,7 @@ def build_reverse_launch_code(execution_id, payload, image_bytes, *, drive_cache
         raise MCPError("反推输入图片无效")
     execution_id = _uuid4(execution_id)
     clean = {key: payload[key] for key in (
-        "model_key", "output_style", "extra_instruction", "schema_spec", "wd14_params",
+        "model_key", "tag_model_key", "output_style", "extra_instruction", "schema_spec", "wd14_params",
         "effective_spec", "borrowed_native",
     ) if key in payload}
     clean.update(mode="image_reverse", input_path=f"/content/ai-studio/{execution_id}/input.bin")

@@ -307,7 +307,11 @@ class MockGPUExecutor:
             result["process_exited"] = True
             if state["failed"]:
                 return {**result, "state": "failed", "error_code": "reverse_mock_failed"}
-            style = job["reverse_request"]["output_style"]
+            from .reverse_models import combine_prompt_parts, reverse_model_keys
+
+            request = job["reverse_request"]
+            style = request["output_style"]
+            tag_model_key = request.get("tag_model_key")
             texts = {
                 "danbooru_tags": "landscape, mountains, sunrise",
                 "english_detailed": "A sunrise bathes layered mountains in warm light, with mist filling the valley.",
@@ -323,11 +327,25 @@ class MockGPUExecutor:
                 except ValueError:
                     example = None
             structured = example if isinstance(example, (dict, list)) else {"prompt": texts["english_detailed"]}
+            if tag_model_key:
+                caption = texts.get(style) or texts["english_detailed"]
+                tags_text = texts["danbooru_tags"]
+                reverse_result = {
+                    "prompt_text": combine_prompt_parts(caption, tags_text),
+                    "caption_text": caption,
+                    "tags_text": tags_text,
+                    "tag_model_key": tag_model_key,
+                    "inference_seconds": 0.2,
+                }
+            else:
+                reverse_result = {
+                    "prompt_text": texts.get(style) or json.dumps(structured, ensure_ascii=False),
+                    "inference_seconds": 0.1,
+                }
             return {
                 **result, "state": "completed", "stage": "reverse_infer",
-                "reverse_result": {"prompt_text": texts.get(style) or json.dumps(structured, ensure_ascii=False),
-                                   "inference_seconds": 0.1},
-                "cached_reverse_models": [job["model_id"]],
+                "reverse_result": reverse_result,
+                "cached_reverse_models": reverse_model_keys(job["model_id"], tag_model_key),
             }
         if state["failed"]:
             from .mock_sessions import MockWorkerSessions

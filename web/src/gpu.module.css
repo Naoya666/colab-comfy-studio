@@ -5598,6 +5598,7 @@
 .reverseTarget input { width: auto; }
 .reverseNotice { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; padding: 10px; border: 1px solid var(--line-strong); border-radius: 10px; }
 .reverseSummary { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; }
+.reverseResultBlock { display: grid; gap: 8px; padding: 10px; border: 1px solid var(--line); border-radius: 10px; }
 .reverseResultText { max-height: 300px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
 @media (max-width: 599px) {
   .reverseDialog {

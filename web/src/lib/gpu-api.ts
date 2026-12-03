@@ -218,6 +218,8 @@ export interface ReverseBinding {
 export interface ReverseRequestInfo {
   model_key: string;
   model_label: string;
+  tag_model_key?: string | null;
+  tag_model_label?: string | null;
   output_style: ReverseStyle;
   workflow_binding?: ReverseBinding | null;
   extra_instruction?: string;
@@ -228,7 +230,11 @@ export interface ReverseRequestInfo {
 }
 export interface ReverseResult {
   prompt_text: string;
-  format: 'text' | 'tags' | 'json';
+  caption_text?: string | null;
+  tags_text?: string | null;
+  tag_model_key?: string | null;
+  tag_model_label?: string | null;
+  format: 'text' | 'tags' | 'json' | 'dual';
   json_valid?: boolean | null;
   parsed_json?: unknown;
   inference_seconds?: number;
@@ -254,6 +260,7 @@ export interface ReverseStage {
 }
 export interface ReverseSelection {
   model_key: string;
+  tag_model_key?: string | null;
   provider: Provider;
   compute_spec: GpuSpecKey | null;
   account_id: string | null;
@@ -297,6 +304,18 @@ export const REVERSE_STYLE_LABELS: Record<ReverseStyle, string> = {
   english_detailed: '详细英文', english_concise: '简洁英文', danbooru_tags: 'Danbooru 标签',
   chinese_detailed: '详细中文', workflow_json: '工作流 JSON',
 };
+export function formatReverseModelLabel(request?: ReverseRequestInfo | null): string {
+  if (!request) return '图片反推';
+  if (request.tag_model_key && request.tag_model_key !== request.model_key && request.tag_model_label) {
+    return `${request.model_label} + ${request.tag_model_label}`;
+  }
+  return request.model_label;
+}
+export function formatReverseStyleLabel(request?: ReverseRequestInfo | null): string {
+  if (!request) return '';
+  const base = REVERSE_STYLE_LABELS[request.output_style] || request.output_style;
+  return request.tag_model_key ? `${base} + Danbooru 标签` : base;
+}
 
 export interface GpuJob {
   id: string;

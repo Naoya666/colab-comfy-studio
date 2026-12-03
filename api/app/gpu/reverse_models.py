@@ -8,6 +8,7 @@ from urllib.parse import quote
 
 VRAM_GB = {"T4": 15, "L4": 22, "A100": 40, "G4": 24, "H100": 80}
 WD14_DEFAULTS = {"general": 0.35, "character": 0.85, "keep_rating": False, "replace_underscores": True}
+NATURAL_LANGUAGE_STYLES = ("english_detailed", "english_concise", "chinese_detailed")
 PROMPTS = {
     "english_detailed": "Describe the image in detailed English for image generation. Cover subject, pose, clothing, composition, light, colors, background and texture.",
     "english_concise": "Write a short English caption in two to four complete sentences. Describe only the essential visible details. End each sentence with a period.",
@@ -110,3 +111,47 @@ def check_reverse_compute_eligibility(model, runtime_spec, *, measured=False):
     if isinstance(vram, (float, int)) and vram >= model["min_vram_gb"] - (0.5 if measured else 0):
         return True, None
     return False, "GPU 显存不足"
+
+
+def reverse_model_keys(model_key, tag_model_key=None):
+    keys = [model_key]
+    if tag_model_key and tag_model_key != model_key:
+        keys.append(tag_model_key)
+    return keys
+
+
+def reverse_job_model_keys(job):
+    request = job.get("reverse_request") or {}
+    return reverse_model_keys(job["model_id"], request.get("tag_model_key"))
+
+
+def check_reverse_models_compute_eligibility(models, runtime_spec, *, measured=False):
+    warning = None
+    for model in models:
+        eligible, message = check_reverse_compute_eligibility(model, runtime_spec, measured=measured)
+        if not eligible:
+            return False, message
+        if message and not warning:
+            warning = message
+    return True, warning
+
+
+def combine_prompt_parts(first, second):
+    a = (first or "").strip()
+    b = (second or "").strip()
+    if not a:
+        return b
+    if not b:
+        return a
+    if a.endswith("\n") or b.startswith("\n"):
+        return a.rstrip(" \t") + "\n" + b.lstrip(" \t")
+    if a[-1] in ",;:":
+        clean_b = b.lstrip(",，、;； \t\r\n")
+        return f"{a} {clean_b}" if clean_b else a
+    if a[-1] in "，、；：":
+        clean_b = b.lstrip(",，、;； \t\r\n")
+        return f"{a}{clean_b}" if clean_b else a
+    if b[0] in ",，、;；":
+        clean_b = b.lstrip(",，、;； \t\r\n")
+        return f"{a}, {clean_b}" if clean_b else a
+    return f"{a}, {b}"
