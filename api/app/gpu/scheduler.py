@@ -537,15 +537,17 @@ class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin, SchedulerRevers
         except Exception as exc:
             raise ComputeError(self._safe_error(exc)) from exc
         requested = job.get("requested_spec") or (job.get("execution_policy") or {}).get("requested_spec")
-        requested_key = requested if isinstance(requested, str) else self._spec_key(requested or {})
         if is_reverse(job):
             from .reverse_models import MODELS, check_reverse_compute_eligibility
+            from .specs import spec_key
 
+            requested_key = spec_key(requested)
             for spec in specs:
-                if spec.get("eligible") is True and self._spec_key(spec) == requested_key:
+                if spec.get("eligible") is True and spec_key(spec) == requested_key:
                     if check_reverse_compute_eligibility(MODELS[job["model_id"]], spec)[0]:
                         return spec
             raise SpecIneligibleError("当前无法分配所选反推算力规格")
+        requested_key = requested if isinstance(requested, str) else self._spec_key(requested or {})
         snapshot = job.get("snapshot") or {}
         smoke = snapshot.get("system_smoke") is True
         prep = snapshot.get("prep") is True
@@ -1156,8 +1158,9 @@ class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin, SchedulerRevers
                 )
                 if is_reverse(job):
                     from .reverse_models import MODELS, check_reverse_compute_eligibility
+                    from .specs import spec_key
 
-                    if (self._spec_key(reported) != self._spec_key(job["requested_spec"]) or
+                    if (spec_key(reported) != spec_key(job["requested_spec"]) or
                             not check_reverse_compute_eligibility(MODELS[job["model_id"]], reported)[0]):
                         return self._begin_failure(job, "gpu_spec_mismatch", "实例实际规格无法执行所选反推任务")
                 elif reused:

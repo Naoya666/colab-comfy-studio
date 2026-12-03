@@ -433,3 +433,26 @@ def test_reverse_checksum_mismatch_discards_partial_without_evicting_models(tmp_
     service_dir.mkdir()
     _evict_unused_weights_if_needed(service_dir, tmp_path, set(), 10**15)
     assert saved.read_bytes() == b"existing"
+
+
+@pytest.mark.parametrize(
+    ("model", "requested", "eligible"),
+    [("wd14-swinv2-v3", CPU, True), ("joycaption-beta-one-q4", T4, True),
+     ("joycaption-beta-one-q4", CPU, False)],
+)
+def test_scheduler_matches_flat_reverse_request_against_colab_catalog(studio, model, requested, eligible):
+    from app.gpu.scheduler import SpecIneligibleError
+
+    _, repo, _ = studio
+
+    class DiscoveredSpecs:
+        def list_specs(self):
+            return [{"eligible": True, "key": spec} for spec in (CPU, T4, A100)]
+
+    job = {"job_kind": "image_reverse", "model_id": model, "requested_spec": requested}
+    scheduler = Scheduler(repo)
+    if eligible:
+        assert scheduler._select_spec(job, DiscoveredSpecs())["key"] == requested
+    else:
+        with pytest.raises(SpecIneligibleError):
+            scheduler._select_spec(job, DiscoveredSpecs())
