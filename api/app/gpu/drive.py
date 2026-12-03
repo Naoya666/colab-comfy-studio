@@ -340,6 +340,13 @@ class DriveStorage:
             "access_token": self.google.access_token("drive"),
         }
 
+    def reverse_cache(self) -> dict:
+        root = self._cached_folder("reverse-root", "ColabGPUStudio", "root")
+        return {
+            "folder_id": self._cached_folder("reverse-models", "_reverse_cache", root),
+            "access_token": self.google.access_token("drive"),
+        }
+
     def lora_folder(self) -> str:
         """``AI-Studio/<owner>/loras/h3``; created on first use."""
         owner_folder = self._owner_folder()

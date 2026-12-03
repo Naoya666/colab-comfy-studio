@@ -5567,3 +5567,46 @@
   flex-wrap: wrap;
   margin-bottom: 4px;
 }
+
+.reverseDialog {
+  display: none;
+  position: fixed;
+  inset: 0;
+  margin: auto;
+  max-width: min(640px, calc(100vw - 28px));
+  max-height: min(90dvh, 960px);
+  border: 1px solid var(--line-strong);
+  border-radius: 20px;
+}
+.reverseDialog[open] { display: grid; }
+.reverseDialog::backdrop { background: var(--overlay); }
+.reverseDialog h2 { display: flex; align-items: center; gap: 8px; }
+.reverseSource { display: flex; gap: 12px; align-items: center; padding: 12px; border: 1px dashed var(--line-strong); border-radius: 12px; }
+.reverseThumbnail { width: 96px; height: 82px; object-fit: contain; border-radius: 9px; }
+.reverseUrl { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; }
+.reverseActions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.reverseGrid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; gap: 10px; }
+.reverseGrid select { min-width: 0; width: 100%; }
+.reverseAssets { display: grid; grid-template-columns: repeat(auto-fill, minmax(128px, 1fr)); gap: 8px; max-height: 250px; overflow: auto; }
+.reverseAssets button { display: grid; gap: 5px; overflow-wrap: anywhere; text-align: left; align-content: start; }
+.reverseAssets img { width: 100%; height: 68px; object-fit: cover; border-radius: 7px; }
+.reverseTargets { display: grid; gap: 8px; }
+.reverseTarget { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 10px; align-items: start; padding: 11px; border: 1px solid var(--line-strong); border-radius: 12px; }
+.reverseTarget > span { display: grid; gap: 4px; }
+.reverseTarget[data-disabled="true"] { opacity: .65; }
+.reverseTarget:has(input:checked) { outline: 2px solid currentColor; outline-offset: -2px; }
+.reverseTarget input { width: auto; }
+.reverseNotice { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; padding: 10px; border: 1px solid var(--line-strong); border-radius: 10px; }
+.reverseSummary { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; }
+.reverseResultText { max-height: 300px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+@media (max-width: 599px) {
+  .reverseDialog {
+    width: 100dvw;
+    height: 100dvh;
+    max-width: none;
+    max-height: none;
+    border-radius: 0;
+    padding-top: calc(12px + env(safe-area-inset-top));
+  }
+  .reverseGrid { grid-template-columns: minmax(0, 1fr); }
+}

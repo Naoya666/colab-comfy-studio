@@ -1,9 +1,9 @@
 import { useCallback, useMemo, useState } from 'react';
 import {
   Zap, Search, RefreshCw, Image as ImageIcon, Film, Loader, ChevronRight, ChevronDown,
-  Square, RotateCcw, Trash2, Layers, Eraser, Folder, Terminal,
+  Square, RotateCcw, Trash2, Layers, Eraser, Folder, Terminal, ScanText,
 } from 'lucide-react';
-import { type GpuJob, type GpuWorkflow, type Project } from '../lib/gpu-api';
+import { REVERSE_STYLE_LABELS, type GpuJob, type GpuWorkflow, type Project } from '../lib/gpu-api';
 import styles from '../gpu.module.css';
 import { formatDateTime, jobSize, progressPercent, readableState, terminalStates } from '../lib/ui-helpers';
 import { jobStageLabel, jobStateLabel } from '../lib/job-stage-rows';
@@ -63,6 +63,7 @@ export function TasksPanel({
   onClearHistory?: (request: JobClearRequest) => Promise<void> | void;
 }) {
   const [filter, setFilter] = useState<Filter>('all');
+  const [jobKind, setJobKind] = useState<'all' | 'creation' | 'reverse'>('all');
   const [query, setQuery] = useState('');
   const [limit, setLimit] = useState(30);
   const [stackBatches, setStackBatches] = useState(true);
@@ -137,13 +138,15 @@ export function TasksPanel({
 
   const filtered = useMemo(() => uniqueJobs.filter((job) => {
     const s = stateOf(job);
+    const reverse = job.job_kind === 'image_reverse';
+    if ((jobKind === 'reverse' && !reverse) || (jobKind === 'creation' && (reverse || isSystemJob(job)))) return false;
     if (filter === 'running' && !isActive(job)) return false;
     if (filter === 'completed' && !DONE.includes(s)) return false;
     if (filter === 'failed' && !FAILED.includes(s)) return false;
     if (!['all', 'running', 'completed', 'failed'].includes(filter) && job.state !== filter) return false;
     const projName = projectTitleById(job.project_id, projects);
-    return `${job.workflow_key || ''} ${wfName(job.workflow_key)} ${job.id} ${job.batch_id || ''} ${projName}`.toLowerCase().includes(query.toLowerCase());
-  }), [uniqueJobs, filter, query, wfName, projects]);
+    return `${job.workflow_key || ''} ${wfName(job.workflow_key)} ${job.id} ${job.batch_id || ''} ${projName} ${job.reverse_request?.model_label || ''} ${job.reverse_result?.prompt_text || ''}`.toLowerCase().includes(query.toLowerCase());
+  }), [uniqueJobs, filter, jobKind, query, wfName, projects]);
 
   const entries = useMemo<JobDisplayEntry[]>(() => {
     if (!stackBatches) {
@@ -200,6 +203,7 @@ export function TasksPanel({
   function renderJobCard(job: GpuJob, index: number, nested = false) {
     const jobKey = String(job.id || job.job_id || `job-${index}`);
     const s = stateOf(job);
+    const reverse = job.job_kind === 'image_reverse';
     const pct = progressPercent(job.progress);
     const done = DONE.includes(s);
     const running = RUNNING.includes(s);
@@ -214,11 +218,11 @@ export function TasksPanel({
     const machineInfo = [
       accountSnapshot ? `账号 ${accountSnapshot}` : '',
       String(job.instance_label || instanceId.slice(0, 8)),
-      gpuLabel(job),
+      job.reverse_request?.effective_spec.variant === 'VARIANT_CPU' ? 'CPU' : gpuLabel(job),
       instanceId ? job.instance_deleted_reason === 'provider_runtime_missing' ? '已回收' : readableState(job.instance_state || '未知')
         : terminalStates.has(s) ? '未分配机器' : '等待分配机器',
     ].filter(Boolean).join(' · ');
-    const liveInstance = canRetainJobInstance(job);
+    const liveInstance = !job.reverse_request?.borrowed_native && canRetainJobInstance(job);
     const retained = liveInstance && Boolean(job.retained_until || job.instance_state === 'retained_idle');
     const isTerminal = terminalStates.has(s);
 
@@ -226,19 +230,22 @@ export function TasksPanel({
       <article className={`${styles.jobCard} ${nested ? styles.nestedJobCard : ''}`} key={jobKey} data-inspected={selectedId === job.id}>
         <div className={styles.jobTop}>
           <div className={styles.jobThumb}>
-            {thumb ? <img src={thumb} alt="" loading="lazy" /> : video ? <Film size={22} strokeWidth={1.4} aria-hidden /> : <ImageIcon size={22} strokeWidth={1.4} aria-hidden />}
+            {reverse ? <ScanText size={22} strokeWidth={1.4} aria-hidden /> : thumb ? <img src={thumb} alt="" loading="lazy" /> : video ? <Film size={22} strokeWidth={1.4} aria-hidden /> : <ImageIcon size={22} strokeWidth={1.4} aria-hidden />}
           </div>
           <div className={styles.jobInfo}>
             <div className={styles.jobTitleRow}>
               <strong title={job.workflow_key ? `${wfName(job.workflow_key)} (${job.workflow_key})` : job.id}>
-                {job.workflow_key ? wfName(job.workflow_key) : `任务 ${job.id.slice(0, 8)}`}
+                {reverse ? job.reverse_request?.model_label || '图片反推' : job.workflow_key ? wfName(job.workflow_key) : `任务 ${job.id.slice(0, 8)}`}
               </strong>
+              {reverse && <span className="pill">图片反推</span>}
               <span className={`pill ${done ? 'solid' : failed ? 'danger' : ''}`}>{jobStateLabel(job.state)}</span>
             </div>
             <p className="muted small">
               {[
                 showProjectTag ? projectTitleById(job.project_id, projects) : '',
-                isSystemJob(job) ? '系统任务' : video ? '视频' : '图片',
+                reverse && job.reverse_request ? REVERSE_STYLE_LABELS[job.reverse_request.output_style]
+                  : isSystemJob(job) ? '系统任务' : video ? '视频' : '图片',
+                reverse && job.reverse_request?.borrowed_native ? '借用原生域' : reverse ? '创作域' : '',
                 size,
                 job.provider === 'mock' ? '模拟' : job.provider === 'colab' ? 'Colab' : '',
               ].filter(Boolean).join(' · ')}
@@ -255,13 +262,14 @@ export function TasksPanel({
               <span>
                 {job.allocation_retry?.active
                   ? formatAllocationRetryHeadline(job.allocation_retry)
-                  : running ? (job.stage ? jobStageLabel(job.stage) : pct !== null ? `生成中 ${pct}%` : '生成中…') : '排队等待中'}
+                  : running ? (job.stage ? jobStageLabel(job.stage) : reverse ? '反推中…' : pct !== null ? `生成中 ${pct}%` : '生成中…') : '排队等待中'}
               </span>
             </div>
             <div className={styles.progress} data-indeterminate={pct === null}><span style={pct !== null ? { width: `${pct}%` } : undefined} /></div>
           </div>
         )}
 
+        {reverse && job.reverse_result && <p className={styles.reverseSummary}>{job.reverse_result.prompt_text}</p>}
         {err && <p className="status error" role="alert">{err}</p>}
 
         <div className={styles.cardActions}>
@@ -274,9 +282,9 @@ export function TasksPanel({
             </button>
           ) : (
             <>
-              <button className="button secondary small" style={{ flex: 1 }} type="button" onClick={() => onRetry(job.id)}>
+              {!reverse && <button className="button secondary small" style={{ flex: 1 }} type="button" onClick={() => onRetry(job.id)}>
                 <RotateCcw size={13} strokeWidth={1.8} aria-hidden />{failed ? '重试' : '再来一次'}
-              </button>
+              </button>}
               {onClearHistory && (
                 <button
                   className={styles.iconGhost}
@@ -481,6 +489,11 @@ export function TasksPanel({
         <input aria-label="搜索任务" placeholder="搜索任务（名称、编号、批次）" value={query} onChange={(e) => { setQuery(e.target.value); setLimit(30); }} />
       </label>
 
+      <div className={styles.chipRow} role="group" aria-label="任务类型">
+        {([['all', '全部'], ['creation', '生成'], ['reverse', '反推']] as const).map(([key, label]) =>
+          <button key={key} type="button" className={styles.chip} data-active={jobKind === key}
+            aria-pressed={jobKind === key} onClick={() => { setJobKind(key); setLimit(30); }}>{label}</button>)}
+      </div>
       <div className={styles.filterBar}>
         <div className={styles.chipRow}>
           {chip('all', `全部 ${uniqueJobs.length}`)}

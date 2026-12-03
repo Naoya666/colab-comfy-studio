@@ -1453,7 +1453,9 @@ def protect_lease(repo, lease, clock=time.time, *, check_remote=True, provider_f
         if lease.get("force_stop") or instance.get("force_stop"):
             return False
         _update_native_health(repo, lease, clock(), tunnel_unknown, plugin_status, plugin_error)
-        if lease.get("cu_fuse") == "soft_daily_limit" and not manual:
+        if lease.get("reverse_borrow_job_id") or instance.get("reverse_borrow_job_id"):
+            retained = True
+        elif lease.get("cu_fuse") == "soft_daily_limit" and not manual:
             retained = upstream_busy or bool(active_writes(lease, clock())) or clock() - float(lease.get("native_http_heartbeat") or 0) < 30
         elif not manual:
             if restart_active(lease) and not expired:
@@ -1534,6 +1536,9 @@ def begin_write(repo, lease, *, allow_stopping=False, timeout=2.0, write_id=None
                 if restart_active(fresh):
                     raise APIError("NATIVE_RESTARTING", "原生 ComfyUI 正在重启，请等当前操作完成后重试", 409)
                 instance = repo.get("instances", fresh.get("instance_id"), fresh["owner_id"]) or {}
+                from .reverse_borrow import guard
+
+                guard(fresh, instance)
                 if (instance.get("native_draining")
                         or instance.get("state") in {"deleted", "releasing", "deleting"}):
                     raise APIError("NATIVE_DRAINING", "实例正在释放，请回到 Studio 重启", 409)

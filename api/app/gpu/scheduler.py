@@ -39,6 +39,7 @@ from .mcp import MCPError
 from .newgpu.executor_plugins import TrustedExecutorAdapter
 from .prep import PREP_SPEC_KEY, cache_key, create_prep_job, prep_idempotency_key, prep_jobs_for
 from .scheduler_instances import SchedulerError, SchedulerInstancesMixin
+from .scheduler_reverse import SchedulerReverseMixin, borrowed_native, is_reverse
 from .scheduler_watchdog import ACTIVE_STATES, TERMINAL_STATES, SchedulerWatchdogMixin
 
 MAX_OUTPUT_BYTES = 100 * 1024 * 1024
@@ -51,6 +52,11 @@ class SpecIneligibleError(ComputeError):
 
 # Stage markers written by runtime_worker.py into status.json while a job is running.
 _STAGE_TEXT = {
+    "reverse_prepare_runtime": "准备反推运行环境",
+    "reverse_download_model": "正在下载和校验反推模型",
+    "reverse_model_reuse": "复用本机反推模型缓存",
+    "reverse_free_memory": "正在释放 ComfyUI 显存和内存",
+    "reverse_infer": "正在执行图片反推",
     "native_environment": "初始化原生 ComfyUI 和节点依赖",
     "native_system": "安装系统依赖与传输组件",
     "native_drive": "挂载 Google Drive 持久化目录",
@@ -89,7 +95,7 @@ _PREP_TEXT = {
 }
 
 
-class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin):
+class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin, SchedulerReverseMixin):
     """Advance one persisted phase per tick; never hold the lock over adapter I/O."""
 
     def __init__(
@@ -225,6 +231,8 @@ class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin):
                 return current
         if job.get("prep"):
             message = _PREP_TEXT.get(message, message.replace("GPU", "CPU"))
+        if state in TERMINAL_STATES:
+            self._reverse_delete_input(job)
         return self.store.transition_job(
             job["id"], job.get("owner_id"), state, message, patch, self.clock(),
             expected_state=job.get("state"), expected_execution_id=job.get("execution_id"),
@@ -245,6 +253,8 @@ class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin):
 
     def _validate(self, job: dict) -> dict:
         if not self.config.enabled:
+            if is_reverse(job):
+                return self._begin_failure(job, "gpu_disabled", "算力调度已关闭")
             return self._set_state(
                 job,
                 "failed",
@@ -265,6 +275,7 @@ class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin):
             if (
                 self._provider_name(job) != "mock"
                 and job.get("requested_spec")
+                and not (is_reverse(job) and job["reverse_request"]["target_mode"] == "reuse_instance")
                 and not job.get("creation_fingerprint")
                 and not (job.get("auto_select_account") is True and not job.get("account_id"))
                 and not retry_enabled
@@ -278,6 +289,8 @@ class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin):
         except APIError as exc:
             return self._begin_failure(job, exc.code, exc.message)
         except Exception as exc:
+            if is_reverse(job):
+                return self._begin_failure(job, "gpu_provider_unavailable", self._safe_error(exc))
             return self._set_state(
                 job,
                 "failed",
@@ -395,6 +408,8 @@ class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin):
     def _lease(self, job: dict) -> dict | None:
         if job.get("lease_id"):
             lease = self._get("leases", job["lease_id"], job.get("owner_id"))
+            if borrowed_native(job):
+                return lease
             return lease if lease and lease.get("owner_job_id") == job["id"] else None
         attempt_id = job.get("attempt_id")
         return next(
@@ -523,6 +538,14 @@ class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin):
             raise ComputeError(self._safe_error(exc)) from exc
         requested = job.get("requested_spec") or (job.get("execution_policy") or {}).get("requested_spec")
         requested_key = requested if isinstance(requested, str) else self._spec_key(requested or {})
+        if is_reverse(job):
+            from .reverse_models import MODELS, check_reverse_compute_eligibility
+
+            for spec in specs:
+                if spec.get("eligible") is True and self._spec_key(spec) == requested_key:
+                    if check_reverse_compute_eligibility(MODELS[job["model_id"]], spec)[0]:
+                        return spec
+            raise SpecIneligibleError("当前无法分配所选反推算力规格")
         snapshot = job.get("snapshot") or {}
         smoke = snapshot.get("system_smoke") is True
         prep = snapshot.get("prep") is True
@@ -758,7 +781,7 @@ class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin):
             if isinstance(provider, DisabledProvider):
                 raise ProviderUnavailable(provider.reason)
             spec = (
-                {"provider": self._provider_name(job)}
+                (job["requested_spec"] if is_reverse(job) else {"provider": "mock"})
                 if self._provider_name(job) == "mock"
                 else self._select_spec(job, provider)
             )
@@ -1082,8 +1105,11 @@ class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin):
         return self._begin_failure(job, code, str(exc))
 
     def _expired(self, job: dict) -> bool:
+        if (is_reverse(job) and job.get("state") in {"queued", "validating", "waiting_for_capacity"}
+                and self.clock() >= float(job.get("reverse_queue_deadline") or float("inf"))):
+            return True
         lease = self._lease(job)
-        deadline = job.get("deadline_epoch") or (lease or {}).get("deadline_epoch")
+        deadline = None if borrowed_native(job) else job.get("deadline_epoch") or (lease or {}).get("deadline_epoch")
         return any(value is not None and self.clock() > float(value)
                    for value in (deadline, job.get("task_deadline_epoch")))
 
@@ -1128,7 +1154,13 @@ class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin):
                     job_pool(job) == POOL_CREATION
                     and job.get("selection_reason") in {"reuse_idle", "requested_instance"}
                 )
-                if reused:
+                if is_reverse(job):
+                    from .reverse_models import MODELS, check_reverse_compute_eligibility
+
+                    if (self._spec_key(reported) != self._spec_key(job["requested_spec"]) or
+                            not check_reverse_compute_eligibility(MODELS[job["model_id"]], reported)[0]):
+                        return self._begin_failure(job, "gpu_spec_mismatch", "实例实际规格无法执行所选反推任务")
+                elif reused:
                     from .specs import check_requirements, gpu_spec_order_settings, is_below_workflow_default
 
                     manifest = (job.get("snapshot") or {}).get("manifest") or {}
@@ -1240,6 +1272,8 @@ class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin):
         return job
 
     def _load(self, job: dict) -> dict:
+        if is_reverse(job):
+            return self._reverse_start(job)
         lease = self._lease(job)
         if not lease:
             return self._begin_failure(job, "gpu_lease_missing", "GPU lease is missing")
@@ -1340,6 +1374,8 @@ class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin):
             storage.close()
 
     def _run(self, job: dict) -> dict:
+        if is_reverse(job):
+            return self._reverse_poll(job, _STAGE_TEXT)
         if float(job.get('poll_retry_at') or 0) > self.clock():
             return job
         lease = self._lease(job)
@@ -2089,10 +2125,25 @@ class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin):
             **kwargs,
         ):
             return "stale"
+        if status == "missing":
+            if is_reverse(job_snapshot):
+                self._reverse_delete_input(job_snapshot)
+            borrowed_job_id = lease.get("reverse_borrow_job_id")
+            if borrowed_job_id:
+                reverse_job = self._get("jobs", borrowed_job_id, owner)
+                if reverse_job:
+                    self._reverse_delete_input(reverse_job)
         return status
 
     def _cleanup(self, job: dict) -> dict:
         lease = self._lease(job)
+        if is_reverse(job):
+            if float(job.get("cleanup_next_epoch") or 0) > self.clock() and borrowed_native(job):
+                return job
+            job, handled = self._reverse_cleanup(job, lease)
+            if handled:
+                return job
+            lease = self._lease(job)
         observation = None
         if lease:
             if not lease.get("force_stop"):
@@ -2141,6 +2192,7 @@ class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin):
         final_state = job.get("cleanup_final_state") or job.get("requested_outcome") or "failed"
         if (
             final_state == "cancelled"
+            and not is_reverse(job)
             and lease
             and lease.get("handle")
             and self._provider_name(job) == "colab"
@@ -2471,6 +2523,10 @@ class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin):
         state = job.get("state")
         if state in TERMINAL_STATES:
             return job
+        if (is_reverse(job) and state in {"queued", "validating", "waiting_for_capacity"}
+                and self.clock() >= float(job.get("reverse_queue_deadline") or float("inf"))):
+            self._reverse_delete_input(job)
+            return self._begin_failure(job, "reverse_stage_queue_timeout", "反推排队超过 24 小时")
         if (
             (job.get("domain_transfer") or (job.get("snapshot") or {}).get("domain_transfer"))
             and state not in {"cleaning_up", "cleanup_pending"}
@@ -2509,6 +2565,14 @@ class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin):
         if state == "waiting_for_capacity":
             if job.get("recovery_hold") is True or float(job.get("retry_not_before_epoch") or 0) > self.clock():
                 return job
+            if borrowed_native(job):
+                lease = self._lease(job) or {}
+                if lease.get("state") == "deleted" or lease.get("reverse_borrow_job_id") != job["id"]:
+                    return self._begin_failure(job, "reverse_lease_missing", "原生借用已经失效")
+                return self._set_state(
+                    job, "loading", "使用已确认的原生实例",
+                    task_deadline_epoch=self.clock() + self._effective_runtime(job) * 60,
+                )
             # CPU cache preparation owns the first wait.  Do not allocate a
             # durable/runtime instance until the prep decision is settled.
             try:

@@ -1,0 +1,112 @@
+"""Pinned image reversal artifacts and the shared compute contract.
+
+This module is also loaded on the isolated Colab VM. Keep it stdlib-only.
+"""
+from __future__ import annotations
+
+from urllib.parse import quote
+
+VRAM_GB = {"T4": 15, "L4": 22, "A100": 40, "G4": 24, "H100": 80}
+WD14_DEFAULTS = {"general": 0.35, "character": 0.85, "keep_rating": False, "replace_underscores": True}
+PROMPTS = {
+    "english_detailed": "Describe the image in detailed English for image generation. Cover subject, pose, clothing, composition, light, colors, background and texture.",
+    "english_concise": "Describe just the essential visible details in two to four English sentences.",
+    "danbooru_tags": "Return only comma-separated English Danbooru tags, most important first.",
+    "chinese_detailed": "用中文详细描述图片中的主体、动作、服饰、构图、光线、色调、背景和质感。",
+    "workflow_json": "Return only valid JSON for the workflow. Use the schema and example below, with values that describe the visible image.",
+}
+
+LLAMA_TAG = "b12760"
+LLAMA_RELEASE = f"https://github.com/ggml-org/llama.cpp/releases/download/{LLAMA_TAG}"
+LLAMA_ARTIFACTS = [
+    ("llama-b12760-bin-ubuntu-cuda-12.8-x64.tar.gz", 220342210,
+     "64edfd61caf1cc093afeb9278362cee2f12e5eeae652155fc9c483b0a234f742"),
+    ("cudart-llama-b12760-bin-ubuntu-cuda-12.8-x64.tar.gz", 594376849,
+     "5eca2d165ed7a0233c7a09085bfd23b21d3cf305c7e80b6bcf0a06e7dab77ca3"),
+]
+
+
+def artifact(repo_id, revision, filename, expected_bytes, sha256):
+    return {
+        "repo_id": repo_id, "revision": revision, "filename": filename,
+        "expected_bytes": expected_bytes, "sha256": sha256,
+        "url": f"https://huggingface.co/{repo_id}/resolve/{revision}/{quote(filename)}",
+    }
+
+
+def wd14(label, repo, revision, size, checksum):
+    return {
+        "label": label, "family": "wd14", "engine": "onnx_wd14", "min_compute": "cpu", "min_vram_gb": 0,
+        "output_styles": ["danbooru_tags"],
+        "artifacts": [
+            artifact(repo, revision, "model.onnx", size, checksum),
+            artifact(repo, revision, "selected_tags.csv", 308468,
+                     "298633d94d0031d2081c0893f29c82eab7f0df00b08483ba8f29d1e979441217"),
+        ],
+    }
+
+
+def vlm(label, family, weights, projector):
+    return {
+        "label": label, "family": family, "engine": "llama_cpp_vlm", "min_compute": "gpu", "min_vram_gb": 15,
+        "output_styles": [style for style in PROMPTS if style != "chinese_detailed" or family == "qwen_vl"],
+        "required_llama_cpp_tag": LLAMA_TAG, "artifacts": [artifact(*weights), artifact(*projector)],
+    }
+
+
+JOY_REPO = "cinnabrad/llama-joycaption-beta-one-hf-llava-mmproj-gguf"
+JOY_REV = "ac4397064c13d6695566ed8e01ffaefe09b0d29e"
+QWEN25_REPO = "mradermacher/Qwen2.5-VL-7B-Captioner-Relaxed-GGUF"
+QWEN25_REV = "194c88358e2e34d3e81da9d1dd4840e3033d1d8f"
+QWEN3_REPO = "Qwen/Qwen3-VL-8B-Instruct-GGUF"
+QWEN3_REV = "f982a07559d4a2f6c8744d840bf6fccab30eea96"
+MODELS = {
+    "wd14-swinv2-v3": wd14(
+        "WD14 SwinV2 v3", "SmilingWolf/wd-swinv2-tagger-v3", "627aef95638667ddcaa3ac8ae625e88ea5b02f51",
+        467460978, "e6774bff34d43bd49f75a47db4ef217dce701c9847b546523eb85ff6dbba1db1",
+    ),
+    "wd14-eva02-large-v3": wd14(
+        "WD14 EVA02-Large v3", "SmilingWolf/wd-eva02-large-tagger-v3", "b25b82a03f7282e41aa2f257a52c7583b710bd1c",
+        1260435999, "9e768793060c7939b277ccb382783e8670e8a042d29d77aa736be0c8cc898bfc",
+    ),
+    "joycaption-beta-one-q4": vlm(
+        "JoyCaption Beta One（Q4_K_M）", "joycaption",
+        (JOY_REPO, JOY_REV, "Llama-Joycaption-Beta-One-Hf-Llava-Q4_K_M.gguf", 4920735936,
+         "e8ae55dd07e61d541ab741d6ed63e7810192cea65d7ef8cda69b2a99fb06dc15"),
+        (JOY_REPO, JOY_REV, "llama-joycaption-beta-one-llava-mmproj-model-f16.gguf", 877771808,
+         "94002cb5c354c7c9e538e64f37d593db9eceeca2e94573bae6cd3b2bd8bb1952"),
+    ),
+    "qwen25-vl-7b-captioner-relaxed-q4": vlm(
+        "Qwen2.5-VL-7B Captioner Relaxed", "qwen_vl",
+        (QWEN25_REPO, QWEN25_REV, "Qwen2.5-VL-7B-Captioner-Relaxed.Q4_K_M.gguf", 4683074368,
+         "3f70009e0e59945c287db685af0cde41682342f767c218c76f04749bb11d8177"),
+        (QWEN25_REPO, QWEN25_REV, "Qwen2.5-VL-7B-Captioner-Relaxed.mmproj-f16.gguf", 1354163360,
+         "af7e4199b5025d5ee1ea7285871fc5cdbed2a6718f2ca796bdd83f7e9ded4007"),
+    ),
+    "qwen3-vl-8b-instruct-q4": vlm(
+        "Qwen3-VL-8B Instruct", "qwen_vl",
+        (QWEN3_REPO, QWEN3_REV, "Qwen3VL-8B-Instruct-Q4_K_M.gguf", 5027784800,
+         "67d1659bfe71b89d50b45a4ad1a9e5b997e5bb16ce5da66a6a6167abd569e9e2"),
+        (QWEN3_REPO, QWEN3_REV, "mmproj-Qwen3VL-8B-Instruct-F16.gguf", 1159029824,
+         "ca524100ebf825c9a870db1c580d03879e0da0ab2541697e2458e64891cf9d38"),
+    ),
+}
+
+
+def check_reverse_compute_eligibility(model, runtime_spec, *, measured=False):
+    """Return (eligible, warning/error). Measured VRAM is expressed in GiB."""
+    spec = runtime_spec.get("key", runtime_spec)
+    variant = str(spec.get("variant") or "").removeprefix("VARIANT_")
+    accelerator = str(spec.get("accelerator") or "").upper()
+    if variant == "CPU" and accelerator in {"", "NONE"} and model["min_compute"] == "cpu":
+        return True, None
+    if variant != "GPU" or accelerator in {"", "NONE"}:
+        return False, "所选模型需要符合显存要求的 GPU"
+    if not model["min_vram_gb"]:
+        return True, None
+    vram = runtime_spec.get("vram_gb", spec.get("vram_gb", VRAM_GB.get(accelerator)))
+    if vram is None and not measured:
+        return True, "显存由远端启动前核验"
+    if isinstance(vram, (float, int)) and vram >= model["min_vram_gb"] - (0.5 if measured else 0):
+        return True, None
+    return False, "GPU 显存不足"

@@ -618,6 +618,18 @@ class InstanceService:
             if data.get("lease_id") is None and provider == "colab":
                 return False
 
+        actual = self._instance_spec(data)
+        if job.get("job_kind") == "image_reverse":
+            from .reverse_models import MODELS, check_reverse_compute_eligibility
+
+            if not actual or not check_reverse_compute_eligibility(MODELS[job["model_id"]], actual)[0]:
+                return False
+            from .specs import spec_key
+
+            return spec_key(actual) == spec_key(self._job_requested_spec(job))
+        if actual and (actual.get("key", actual)).get("variant") in {"CPU", "VARIANT_CPU"}:
+            return False
+
         if (
             data.get("retention_mode") == "batch"
             and job.get("creation_fingerprint")
@@ -629,7 +641,6 @@ class InstanceService:
         snapshot = job.get("snapshot") if isinstance(job.get("snapshot"), Mapping) else {}
         manifest = snapshot.get("manifest") if isinstance(snapshot.get("manifest"), Mapping) else {}
         is_creation_api = bool(snapshot.get("creation_api"))
-        actual = self._instance_spec(data)
         workflow_default = self._job_workflow_default_spec(job)
         requested = self._job_requested_spec(job)
         if target_baseline is ...:
@@ -1772,7 +1783,7 @@ class InstanceService:
                 account = next((a for a in accounts if self._account_id(a) == data.get("account_id")), None)
                 if account is None:
                     raise InstanceConflict("指定实例所属账号当前不可用")
-                if reuse_action == "reuse":
+                if reuse_action == "reuse" and job.get("job_kind") != "image_reverse":
                     if not self._compatible(
                         session,
                         instance,
@@ -1797,6 +1808,15 @@ class InstanceService:
                         allow_busy=False,
                     ):
                         raise InstanceConflict("指定实例不兼容或已被占用")
+                if job.get("job_kind") == "image_reverse":
+                    lease = self._find(session, "leases", data.get("lease_id"), instance.owner_id)
+                    shortened, _ = evaluate_lifetime_shortening(
+                        data, is_busy=False, new_lifecycle=policy["lifecycle"],
+                        new_retain_minutes=policy["retain_idle_minutes"], now=self.clock(),
+                        lease_idle_deadline=self._data(lease).get("idle_deadline_at") if lease else None,
+                    )
+                    if shortened and not policy.get("confirm_lifetime_shortening"):
+                        raise APIError("REVERSE_LIFETIME_CONFIRMATION_REQUIRED", "实例保留时间已变化，请重新确认", 409)
                 blocker = self._earliest_earlier_waiter(
                     session, instance, account, job, order_table=order_table
                 )

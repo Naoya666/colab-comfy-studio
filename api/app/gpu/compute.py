@@ -269,6 +269,20 @@ class MockGPUExecutor:
         self.max_concurrent = max(self.max_concurrent, self._active)
         return {"execution_id": execution_id, "mock": True}
 
+    def start_reverse(self, handle, job, execution_id, image_bytes, drive_cache=None):
+        if not image_bytes:
+            raise ComputeError("mock reverse image is empty")
+        return self.start(handle, job, execution_id)
+
+    def cancel_reverse_execution(self, handle, job, execution_id):
+        from .mock_sessions import MockWorkerSessions
+
+        state = self._executions.get(execution_id)
+        if state is not None and state["owner_id"] == job["owner_id"] and state["runtime"] == handle.get("runtime_name"):
+            MockWorkerSessions.finish(state["runtime"], state["owner_id"], execution_id)
+            self._active = max(0, self._active - 1)
+        return {"execution_id": execution_id, "process_exited": True, "input_cleaned": True}
+
     def poll(self, handle: dict, job: dict) -> dict:
         self.poll_calls += 1
         state = self._executions.get(job.get("execution_id"))
@@ -280,6 +294,41 @@ class MockGPUExecutor:
         MockWorkerSessions.validate_poll(state['runtime'],state['owner_id'],job['execution_id'])
         if self.fail_on_poll:
             state["failed"] = True
+        if job.get("job_kind") == "image_reverse":
+            import json
+
+            execution = job["execution_id"]
+            result = {"execution_id": execution}
+            if state["remaining"] > 0 and not state["failed"]:
+                state["remaining"] -= 1
+                return {**result, "state": "running", "stage": "reverse_infer"}
+            MockWorkerSessions.finish(state["runtime"], state["owner_id"], execution)
+            self._active = max(0, self._active - 1)
+            result["process_exited"] = True
+            if state["failed"]:
+                return {**result, "state": "failed", "error_code": "reverse_mock_failed"}
+            style = job["reverse_request"]["output_style"]
+            texts = {
+                "danbooru_tags": "landscape, mountains, sunrise",
+                "english_detailed": "A sunrise bathes layered mountains in warm light, with mist filling the valley.",
+                "english_concise": "Sunrise over a mountain valley.",
+                "chinese_detailed": "晨光照亮层叠的山峰，薄雾沿山谷铺开。",
+            }
+            example = ((job.get("snapshot") or {}).get("schema_spec") or {}).get("default")
+            if isinstance(example, str):
+                from .json_prompt import parse_json_prompt
+
+                try:
+                    example = parse_json_prompt(example)
+                except ValueError:
+                    example = None
+            structured = example if isinstance(example, (dict, list)) else {"prompt": texts["english_detailed"]}
+            return {
+                **result, "state": "completed", "stage": "reverse_infer",
+                "reverse_result": {"prompt_text": texts.get(style) or json.dumps(structured, ensure_ascii=False),
+                                   "inference_seconds": 0.1},
+                "cached_reverse_models": [job["model_id"]],
+            }
         if state["failed"]:
             from .mock_sessions import MockWorkerSessions
             MockWorkerSessions.finish(state['runtime'],state['owner_id'],job['execution_id'])
@@ -368,13 +417,14 @@ def default_provider_factory(
 
 
 def _is_builtin_mcp_job(job: dict) -> bool:
-    """System CUDA smoke/prep jobs are never routed through trusted plugins."""
+    """Keep system, native and reversal jobs on the built-in execution protocol."""
     record = job if isinstance(job, dict) else {}
     snapshot = record.get("snapshot")
     snapshot = snapshot if isinstance(snapshot, dict) else {}
     manifest = snapshot.get("manifest") if isinstance(snapshot.get("manifest"), dict) else {}
     values = {
         record.get("kind"),
+        record.get("job_kind"),
         record.get("model_id"),
         snapshot.get("kind"),
         snapshot.get("model_id"),
@@ -383,7 +433,7 @@ def _is_builtin_mcp_job(job: dict) -> bool:
     }
     if any(
         isinstance(value, str)
-        and value in {"system", "prep", "system-prep", "cuda-prep", "system-cuda-smoke", "system-cuda-prep"}
+        and value in {"system", "prep", "system-prep", "cuda-prep", "system-cuda-smoke", "system-cuda-prep", "image_reverse"}
         for value in values
     ):
         return True

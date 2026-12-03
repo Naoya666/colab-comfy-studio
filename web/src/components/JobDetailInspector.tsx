@@ -1,6 +1,6 @@
-import { Fragment } from 'react';
+import { Fragment, useState } from 'react';
 import { ArrowUpRight, X } from 'lucide-react';
-import type { GpuJob, GpuWorkflow } from '../lib/gpu-api';
+import { REVERSE_STYLE_LABELS, apiMessage, getReverseNativeSession, type GpuJob, type GpuWorkflow } from '../lib/gpu-api';
 import { formatInstanceTime } from '../lib/instance-time';
 import { jobDetailTimings, paramRows, promptCompositionRows, stageSecondsTotal, taskStatusNote } from '../lib/job-detail-copy';
 import { jobErrorMessage, jobErrorRows } from '../lib/job-error-copy';
@@ -19,6 +19,7 @@ export function JobDetailInspector({
   inspectedJob,
   workflows = [],
   onOpenOutput,
+  onApplyReverse,
   onClose,
 }: {
   detailId: string;
@@ -26,9 +27,10 @@ export function JobDetailInspector({
   inspectedJob: GpuJob | null;
   workflows?: GpuWorkflow[];
   onOpenOutput?: (assetId: string) => void;
+  onApplyReverse?: (job: GpuJob) => void;
   onClose: () => void;
 }) {
-  const wfKey = inspectedJob?.workflow_key || '';
+  const wfKey = inspectedJob?.job_kind === 'image_reverse' ? '' : inspectedJob?.workflow_key || '';
   const wfObj = wfKey
     ? (workflows.find((w) => w.workflow_key === wfKey && w.active) || workflows.find((w) => w.workflow_key === wfKey))
     : undefined;
@@ -63,10 +65,11 @@ export function JobDetailInspector({
             )}
             <dt>状态</dt><dd>{jobStateLabel(inspectedJob.state)}</dd>
             <dt>运行方式</dt>
-            <dd>{inspectedJob.provider === 'mock' ? '离线模拟' : inspectedJob.provider === 'colab' ? 'Colab GPU' : shown(inspectedJob.provider)}</dd>
-            <dt>GPU</dt><dd>{gpuLabel(inspectedJob)}</dd>
+            <dd>{inspectedJob.provider === 'mock' ? '离线模拟' : inspectedJob.provider === 'colab' ? 'Colab' : shown(inspectedJob.provider)}</dd>
+            <dt>算力规格</dt><dd>{inspectedJob.reverse_request?.effective_spec.variant === 'VARIANT_CPU' ? 'CPU' : gpuLabel(inspectedJob)}</dd>
             <dt>创建时间</dt><dd>{formatInstanceTime(inspectedJob.created_at)}</dd>
           </dl>
+          {inspectedJob.reverse_request && <ReverseDetails key={inspectedJob.id} job={inspectedJob} onApply={onApplyReverse} />}
           {inspectedJob.allocation_retry && (
             <details className="foldable" open={Boolean(inspectedJob.allocation_retry.active || ['exhausted', 'aborted'].includes(inspectedJob.allocation_retry.phase || ''))}>
               <summary>
@@ -143,7 +146,7 @@ export function JobDetailInspector({
               ))}
             </div>
           )}
-          <p className="muted small">{taskStatusNote(inspectedJob)}</p>
+          {inspectedJob.job_kind !== 'image_reverse' && <p className="muted small">{taskStatusNote(inspectedJob)}</p>}
           {Array.isArray(inspectedJob.attempts) && (
             <details className="foldable" open>
               <summary>执行记录</summary>
@@ -160,12 +163,12 @@ export function JobDetailInspector({
           {(inspectedJob.timings || inspectedJob.timing_details || inspectedJob.logs || inspectedJob.events) ? (
             <JobHistoryDetails job={inspectedJob} showErrorDetails={false} />
           ) : null}
-          {stageSecondsTotal(jobDetailTimings(inspectedJob)) ? (
+          {inspectedJob.job_kind !== 'image_reverse' && stageSecondsTotal(jobDetailTimings(inspectedJob)) ? (
             <p className="muted small">
               各阶段相加约 {stageSecondsTotal(jobDetailTimings(inspectedJob))}。阶段按秒独立计时，可能重叠，不是工作流发布又额外等了这么久。
             </p>
           ) : null}
-          {inspectedJob.resolved_params ? (
+          {inspectedJob.job_kind !== 'image_reverse' && inspectedJob.resolved_params ? (
             <details className="foldable">
               <summary>本次使用的参数</summary>
               <div className="foldContent">
@@ -202,4 +205,66 @@ export function JobDetailInspector({
       )}
     </>
   );
+}
+
+
+function ReverseDetails({ job, onApply }: { job: GpuJob; onApply?: (job: GpuJob) => void }) {
+  const [notice, setNotice] = useState('');
+  const [openSession, setOpenSession] = useState(false);
+  const [session, setSession] = useState<Awaited<ReturnType<typeof getReverseNativeSession>> | null>(null);
+  const [sessionError, setSessionError] = useState('');
+  const request = job.reverse_request!;
+  const source = request.source_summary;
+  const sourceLabel = source && { upload: '临时上传', url: 'URL 图片', asset: '作品或参考图' }[source.source_kind];
+  const result = job.reverse_result;
+
+  async function showSession() {
+    setOpenSession(true);
+    setSessionError('');
+    try { setSession(await getReverseNativeSession(job.id)); }
+    catch (cause) { setSessionError(apiMessage(cause)); }
+  }
+
+  return <section className={styles.stack} aria-label="图片反推详情">
+    <dl className={styles.kv}>
+      <dt>图片反推</dt><dd>{request.model_label}</dd>
+      <dt>输出风格</dt><dd>{REVERSE_STYLE_LABELS[request.output_style]}</dd>
+      <dt>算力来源</dt><dd>{request.borrowed_native ? '借用原生域' : request.target_mode === 'create_new' ? '新建创作实例' : '复用创作实例'}</dd>
+      {request.extra_instruction && <><dt>附加指令</dt><dd>{request.extra_instruction}</dd></>}
+      {request.workflow_binding && <><dt>工作流绑定</dt><dd>{request.workflow_binding.workflow_key} · v{request.workflow_binding.workflow_version}</dd></>}
+      {source && <><dt>原图来源</dt><dd>{sourceLabel}{source.source_host && ` · ${source.source_host}`} · {source.orig_width} × {source.orig_height}</dd></>}
+      <dt>CU 账单</dt>
+      <dd>{job.cu_accounting_mode === 'native_session_reference'
+        ? `计入原生会话总账（非独立扣费）${job.estimated_reference_cu != null ? ` · 本次区间参考估算约 ${job.estimated_reference_cu.toFixed(4)} CU` : ''}`
+        : job.provider === 'mock' ? '离线模拟 · 0 CU' : job.actual_units != null
+          ? `创作会话分摊 · 实扣 ${job.actual_units.toFixed(4)} CU` : '创作会话分摊 · 待对账'}
+      </dd>
+    </dl>
+    {job.borrowed_native_session_id && job.provider === 'colab' &&
+      <a href={`#native-cu-${job.id}`} className="button secondary small" onClick={(event) => {
+        event.preventDefault(); void showSession();
+      }}>查看原生会话明细</a>}
+    {openSession && <div id={`native-cu-${job.id}`} className={styles.reverseNotice} role="region" aria-label="原生会话明细">
+      {session ? <dl className={styles.kv}>
+        <dt>会话</dt><dd>{session.id}</dd>
+        <dt>规格</dt><dd>{session.gpu_label}</dd>
+        <dt>开始</dt><dd>{new Date(session.started_at * 1000).toLocaleString()}</dd>
+        {session.ended_at && <><dt>结束</dt><dd>{new Date(session.ended_at * 1000).toLocaleString()}</dd></>}
+        <dt>会话实扣</dt><dd>{session.actual_cu?.toFixed(4) ?? '待对账'} CU</dd>
+      </dl> : <span role="status">{sessionError || '正在读取账单…'}</span>}
+    </div>}
+    {result && <>
+      <pre className={styles.reverseResultText}>{result.prompt_text}</pre>
+      {result.json_valid === false && <p className="muted small">JSON 结果需在回填窗口修正。</p>}
+      <div className={styles.reverseActions}>
+        <button type="button" className="button secondary small" onClick={() => {
+          void navigator.clipboard.writeText(result.prompt_text).then(
+            () => setNotice('已复制提示词'), () => setNotice('无法访问剪贴板，请手动复制'),
+          );
+        }}>复制提示词</button>
+        {onApply && <button type="button" className="button small" onClick={() => onApply(job)}>填入创作页提示词</button>}
+      </div>
+      {notice && <p role="status" className="small muted">{notice}</p>}
+    </>}
+  </section>;
 }

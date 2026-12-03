@@ -234,7 +234,7 @@ def is_auto_account_job(job: Mapping[str, Any]) -> bool:
 
 
 def is_retry_eligible_job(job: Mapping[str, Any]) -> bool:
-    if not isinstance(job, Mapping):
+    if not isinstance(job, Mapping) or job.get("job_kind") == "image_reverse":
         return False
     policy = job.get("execution_policy") if isinstance(job.get("execution_policy"), Mapping) else {}
     provider = job.get("provider") or policy.get("provider") or "mock"

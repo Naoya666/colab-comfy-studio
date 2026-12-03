@@ -360,6 +360,8 @@ def _check_base_transferability_in_tx(
         or idata.get("cleanup_claim_token")
     ):
         return False, "INSTANCE_TRANSFER_UNAVAILABLE", "实例正在停止或已释放，不可转移"
+    if idata.get("reverse_borrow_job_id") or ldata.get("reverse_borrow_job_id"):
+        return False, "NATIVE_BORROWED_FOR_REVERSE", "请等待图片反推完成后再转移实例"
     if idata.get("current_job_id") is not None or inst_row.current_job_id is not None:
         return False, "INSTANCE_TRANSFER_BUSY", "请等待当前任务/同步完成"
     if lease_row is None:

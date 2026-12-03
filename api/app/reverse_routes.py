@@ -1,0 +1,496 @@
+"""Authenticated image reversal catalog, staging and explicit admission."""
+from __future__ import annotations
+
+import json
+import os
+import re
+import time
+import uuid
+from typing import Annotated, Literal
+
+from fastapi import APIRouter, Depends, Header, Request
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from starlette.concurrency import run_in_threadpool
+from starlette.datastructures import UploadFile
+from starlette.formparsers import MultiPartException, MultiPartParser
+
+from .admission import _google_status, _validate_allocation, repo_registry
+from .common import APIError, current_user, get_store, ok, own
+from .gpu import ccu, reverse_borrow
+from .gpu.colab import GoogleColabProvider
+from .gpu.compute import GpuConfig
+from .gpu.cu_guard import CuGuardService
+from .gpu.instances import (
+    POOL_CREATION,
+    POOL_NATIVE,
+    InstanceService,
+    evaluate_lifetime_shortening,
+    instance_pool_of,
+)
+from .gpu.json_prompt import is_json_param
+from .gpu.manifest import digest
+from .gpu.rates import minute_rate
+from .gpu.repository import Repository
+from .gpu.reverse_models import MODELS, VRAM_GB, WD14_DEFAULTS, check_reverse_compute_eligibility
+from .gpu.specs import compare_specs, gpu_spec_order_settings, spec_key
+from .presenters import public_job
+from .reverse_stage import bind_stage, delete_stage, stage_image
+from .reverse_url_fetch import MAX_IMAGE_BYTES, fetch_reverse_image, too_large
+from .storage import asset_path
+
+router = APIRouter(prefix="/api/gpu/reverse", tags=["image reversal"])
+Id = Annotated[str, Field(min_length=1, max_length=128)]
+Provider = Literal["mock", "colab"]
+
+
+class ReverseSelection(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    model_key: Id
+    provider: Provider = "mock"
+    compute_spec: dict | None = None
+    account_id: Id | None = None
+    lifecycle: Literal["save", "smart", "retain"] = "smart"
+    retain_idle_minutes: int = Field(default=15, ge=1)
+    max_runtime_minutes: int = Field(default=15, ge=1)
+
+
+class ReverseJob(ReverseSelection):
+    project_id: Id
+    staged_image_id: uuid.UUID
+    target_mode: Literal["create_new", "reuse_instance"]
+    target_instance_id: Id | None = None
+    confirm_lifetime_shortening: bool = False
+    output_style: Id
+    workflow_id: Id | None = None
+    workflow_version: int | str | None = None
+    extra_instruction: str = Field(default="", max_length=500)
+    wd14_general_threshold: float = Field(default=WD14_DEFAULTS["general"], ge=0, le=1)
+    wd14_character_threshold: float = Field(default=WD14_DEFAULTS["character"], ge=0, le=1)
+    wd14_keep_rating: bool = WD14_DEFAULTS["keep_rating"]
+    wd14_replace_underscores: bool = WD14_DEFAULTS["replace_underscores"]
+
+
+def _model(key):
+    model = MODELS.get(key)
+    if not model:
+        raise APIError("REVERSE_MODEL_INVALID", "请选择目录中的反推模型", 422)
+    return model
+
+
+def _real_enabled():
+    return GpuConfig.from_env().real_enabled and os.getenv("STUDIO_OFFLINE_TEST") != "1"
+
+
+def _specs(repo, owner, provider, account):
+    if provider == "mock":
+        return [
+            {"key": {"variant": "VARIANT_GPU" if accelerator != "NONE" else "VARIANT_CPU",
+                     "accelerator": accelerator, "shape": "SHAPE_STANDARD"},
+             "eligible": True, "name": "CPU" if accelerator == "NONE" else accelerator}
+            for accelerator in ("NONE", *VRAM_GB)
+        ]
+    if not _real_enabled():
+        raise APIError("REAL_GPU_DISABLED", "真实 Colab 算力未启用", 409)
+    policy = _validate_allocation(repo, {"id": owner}, {"provider": provider, "account_id": account})
+    try:
+        adapter = GoogleColabProvider(repo, owner, account_id=policy.get("account_id"))
+        try:
+            return adapter.list_specs()
+        finally:
+            adapter.close()
+    except Exception as exc:
+        raise APIError("REVERSE_SPECS_UNAVAILABLE", "无法读取 Colab 可用算力规格，请检查账号授权", 409) from exc
+
+
+def _compute_intent(value):
+    if value is None:
+        return None
+    try:
+        key = spec_key(value)
+        if not re.fullmatch(r"[A-Z0-9_-]{1,40}", key["accelerator"]):
+            raise ValueError("invalid accelerator")
+        return key
+    except (ValueError, TypeError, AttributeError) as exc:
+        raise APIError("REVERSE_COMPUTE_INVALID", "算力规格格式无效", 422) from exc
+
+
+def _pick_spec(repo, owner, body, model):
+    if not body.compute_spec:
+        raise APIError("REVERSE_COMPUTE_REQUIRED", "请选择新建实例的算力规格", 422)
+    wanted = _compute_intent(body.compute_spec)
+    for spec in _specs(repo, owner, body.provider, body.account_id):
+        if spec.get("eligible") is True and _compute_intent(spec) == wanted:
+            eligible, warning = check_reverse_compute_eligibility(model, spec)
+            if eligible:
+                return spec, warning
+            raise APIError("REVERSE_COMPUTE_INELIGIBLE", warning, 422)
+    raise APIError("REVERSE_COMPUTE_UNAVAILABLE", "当前账号无法新建所选算力规格", 409)
+
+
+def _rate(repo, owner, provider, spec, instance=None):
+    if provider == "mock":
+        return 0.0
+    live = None
+    if instance:
+        with repo.store.db_lock(), repo.store.Session() as session:
+            live = ccu.instance_live_rate(session, owner, instance.get("account_id"), instance["id"])
+    return minute_rate(spec, live_rate_hourly=live, fallback_rate=GpuConfig.from_env().unit_rate)
+
+
+def _check_cost(repo, owner, body, instance=None):
+    if body.provider == "colab":
+        CuGuardService(repo).check(
+            owner, body.provider, instance.get("account_id") if instance else body.account_id,
+            instance["id"] if instance else None,
+        )
+
+
+def _instance(repo, owner, instance, body, model, *, probe_native=True):
+    pool = instance_pool_of(instance)
+    actual = InstanceService._instance_spec(instance)
+    if pool not in {POOL_CREATION, POOL_NATIVE} or not actual or instance.get("provider", "mock") != body.provider:
+        raise APIError("REVERSE_INSTANCE_INELIGIBLE", "该实例不在可复用的算力范围内", 409)
+    eligible, warning = check_reverse_compute_eligibility(model, actual)
+    if not eligible:
+        raise APIError("REVERSE_INSTANCE_INELIGIBLE", warning, 409)
+    lease = repo.get("leases", instance.get("lease_id"), owner)
+    if not lease or not lease.get("handle") or lease.get("runtime_deleted") or instance.get("runtime_deleted"):
+        raise APIError("REVERSE_INSTANCE_UNAVAILABLE", "实例租约尚未确认或已经释放", 409)
+    now = time.time()
+    shortened, reasons = False, []
+    if pool == POOL_NATIVE:
+        reverse_borrow.availability(lease, instance, now)
+        if probe_native and reverse_borrow.probe(repo, owner, lease) != "idle":
+            raise APIError("NATIVE_INSTANCE_BUSY", "原生 ComfyUI 队列忙碌或当前无法确认空闲", 409)
+    else:
+        if (instance.get("state") not in {"ready", "retained_idle"} or instance.get("current_job_id")
+                or instance.get("manual_stop_requested") or instance.get("cleanup_claim_token")
+                or lease.get("state") != "idle" or lease.get("current_job_id") or lease.get("cleanup_claim_token")
+                or any(float(value) <= now for value in (
+                    lease.get("idle_deadline_at"), lease.get("deadline_epoch"), instance.get("hard_deadline_at"),
+                ) if value is not None)):
+            raise APIError("REVERSE_INSTANCE_UNAVAILABLE", "创作实例已经占用或过期", 409)
+        shortened, reasons = evaluate_lifetime_shortening(
+            instance, is_busy=False, new_lifecycle=body.lifecycle, new_retain_minutes=body.retain_idle_minutes,
+            now=now, lease_idle_deadline=lease.get("idle_deadline_at"),
+        )
+    _check_cost(repo, owner, body, instance)
+    return lease, actual, warning, shortened, reasons
+
+
+def _relation(actual, selected, order):
+    try:
+        if spec_key(actual) == spec_key(selected):
+            return "match"
+        a = spec_key(actual)["variant"]
+        b = spec_key(selected)["variant"]
+        if a != b:
+            return "upgrade" if a == "VARIANT_GPU" else "downgrade"
+        relation = compare_specs(actual, selected, order)
+        if relation == "unknown":
+            ac = VRAM_GB.get(spec_key(actual)["accelerator"], 0)
+            bc = VRAM_GB.get(spec_key(selected)["accelerator"], 0)
+            return "upgrade" if ac > bc else "downgrade" if ac < bc else "match"
+        return {"higher": "upgrade", "lower": "downgrade"}.get(relation, "match")
+    except (ValueError, TypeError, KeyError):
+        return "match"
+
+
+@router.get("/catalog")
+def catalog(request: Request, provider: Provider = "mock", account_id: Id | None = None,
+            user=Depends(current_user), store=Depends(get_store)):
+    repo = Repository(store)
+    specs, error = [], None
+    try:
+        available = _specs(repo, user["id"], provider, account_id)
+        for spec in available:
+            if spec.get("eligible") is not True:
+                continue
+            eligible = [key for key, model in MODELS.items() if check_reverse_compute_eligibility(model, spec)[0]]
+            if not eligible:
+                continue
+            rate = _rate(repo, user["id"], provider, spec)
+            specs.append({
+                "key": spec_key(spec), "name": spec.get("name"), "hourly_rate": rate * 60 if rate is not None else None,
+                "eligible_models": eligible,
+            })
+        order = {accelerator: index for index, accelerator in enumerate(("NONE", *VRAM_GB))}
+        specs.sort(key=lambda item: (order.get(item["key"]["accelerator"], len(order)),
+                                     item["key"]["shape"] != "SHAPE_STANDARD"))
+    except APIError as exc:
+        error = exc.message
+    models = [{"model_key": key, **{name: model[name] for name in
+               ("label", "family", "engine", "min_compute", "min_vram_gb", "output_styles")}}
+              for key, model in MODELS.items()]
+    return ok({"models": models, "specs": specs, "spec_error": error, "defaults": {
+        "lifecycle": "smart", "retain_idle_minutes": 15, "max_runtime_minutes": 15, "wd14": WD14_DEFAULTS,
+    }}, request)
+
+
+async def _limited_body(request, limit):
+    size = 0
+    async for chunk in request.stream():
+        size += len(chunk)
+        if size > limit:
+            raise too_large()
+        yield chunk
+
+
+def _read_asset(store, user, asset_id):
+    asset = own(store, "assets", asset_id, user)
+    try:
+        with asset_path(asset).open("rb") as stream:
+            data = stream.read(MAX_IMAGE_BYTES + 1)
+    except (OSError, ValueError) as exc:
+        raise APIError("REVERSE_ASSET_UNAVAILABLE", "无法读取所选图片", 404) from exc
+    return data
+
+
+class _ImageMultipart(MultiPartParser):
+    def on_part_data(self, data, start, end):
+        size = getattr(self, "image_size", 0) + end - start
+        if size > MAX_IMAGE_BYTES:
+            raise too_large()
+        self.image_size = size
+        super().on_part_data(data, start, end)
+
+
+@router.post("/stage")
+async def stage(request: Request, user=Depends(current_user), store=Depends(get_store)):
+    content_type = request.headers.get("content-type", "")
+    host = asset_id = None
+    if content_type.startswith("multipart/form-data"):
+        try:
+            form = await _ImageMultipart(
+                request.headers, _limited_body(request, MAX_IMAGE_BYTES + 65536), max_files=1, max_fields=0,
+            ).parse()
+        except MultiPartException as exc:
+            raise APIError("REVERSE_IMAGE_INVALID", "请选择一张图片上传", 400) from exc
+        try:
+            upload = form.get("image")
+            if not isinstance(upload, UploadFile):
+                raise APIError("REVERSE_IMAGE_INVALID", "请选择一张图片上传", 400)
+            data = await upload.read(MAX_IMAGE_BYTES + 1)
+        finally:
+            await form.close()
+        kind = "upload"
+    else:
+        try:
+            payload = json.loads(b"".join([chunk async for chunk in _limited_body(request, 8192)]))
+        except (ValueError, UnicodeError) as exc:
+            raise APIError("REVERSE_IMAGE_INVALID", "图片来源参数无效", 400) from exc
+        kind = payload.get("source_kind") if isinstance(payload, dict) else None
+        if kind == "url" and isinstance(payload.get("url"), str):
+            data, host = await fetch_reverse_image(payload["url"])
+        elif kind == "asset" and isinstance(payload.get("asset_id"), str):
+            asset_id = payload["asset_id"]
+            data = await run_in_threadpool(_read_asset, store, user, asset_id)
+        else:
+            raise APIError("REVERSE_IMAGE_INVALID", "请选择图片地址或已有图片", 400)
+    result = await run_in_threadpool(stage_image, store, user["id"], kind, data, host=host, asset_id=asset_id)
+    return ok(result, request, 201)
+
+
+@router.delete("/stage/{stage_id}")
+def remove_stage(stage_id: uuid.UUID, request: Request, user=Depends(current_user), store=Depends(get_store)):
+    delete_stage(store, user["id"], str(stage_id))
+    return ok({"deleted": True}, request)
+
+
+@router.post("/preview")
+def preview(body: ReverseSelection, request: Request, user=Depends(current_user), store=Depends(get_store)):
+    repo, owner = Repository(store), user["id"]
+    model = _model(body.model_key)
+    create = {"target_mode": "create_new", "selectable": False, "instance_pool": POOL_CREATION,
+              "effective_spec": body.compute_spec, "lifecycle": body.lifecycle,
+              "retain_idle_minutes": body.retain_idle_minutes, "max_runtime_minutes": body.max_runtime_minutes}
+    try:
+        spec, warning = _pick_spec(repo, owner, body, model)
+        rate = _rate(repo, owner, body.provider, spec)
+        create.update(effective_spec=spec_key(spec), hourly_rate=rate * 60 if rate is not None else None, warning=warning)
+        _check_cost(repo, owner, body)
+        create["selectable"] = True
+    except APIError as exc:
+        create.update(reason=exc.message, reason_code=exc.code)
+
+    instances = []
+    order = gpu_spec_order_settings(store, owner)["ordered_specs"]
+    for instance in repo.list("instances", owner):
+        pool = instance_pool_of(instance)
+        if pool not in {POOL_CREATION, POOL_NATIVE} or instance.get("provider", "mock") != body.provider:
+            continue
+        actual = InstanceService._instance_spec(instance)
+        if not actual or not check_reverse_compute_eligibility(model, actual)[0]:
+            continue
+        if instance.get("state") not in {"ready", "retained_idle", "busy"}:
+            continue
+        rate = _rate(repo, owner, body.provider, actual, instance)
+        option = {
+            "target_mode": "reuse_instance", "target_instance_id": instance["id"], "instance_pool": pool,
+            "effective_spec": spec_key(actual), "instance_label": instance.get("instance_label"),
+            "spec_relation": _relation(actual, body.compute_spec, order) if body.compute_spec else "match",
+            "selectable": False, "cached_model_hit": body.model_key in (instance.get("cached_reverse_models") or []),
+            "hourly_rate": rate * 60 if rate is not None else None,
+            "idle_deadline_at": instance.get("idle_deadline_at"),
+        }
+        try:
+            lease, _, warning, shortened, reasons = _instance(repo, owner, instance, body, model)
+            option.update(selectable=True, warning=warning, will_shorten_lifetime=shortened,
+                          shortening_reasons=reasons,
+                          idle_deadline_at=option["idle_deadline_at"] or lease.get("idle_deadline_at"))
+        except APIError as exc:
+            if pool == POOL_CREATION and exc.code == "REVERSE_INSTANCE_UNAVAILABLE":
+                continue
+            option.update(reason=exc.message, reason_code=exc.code)
+        instances.append(option)
+    return ok({"create_new": create, "reusable_instances": instances}, request)
+
+
+def _workflow_prompt(store, user, body):
+    if body.output_style != "workflow_json":
+        return None, None
+    if not body.workflow_id:
+        raise APIError("REVERSE_WORKFLOW_REQUIRED", "结构化反推需要绑定已发布的 JSON 提示词工作流", 422)
+    repo, _ = repo_registry(store, user)
+    workflow = repo.get("workflows", body.workflow_id, user["id"])
+    if (not workflow or workflow.get("state") != "published" or
+            (body.workflow_version is not None and str(body.workflow_version) != str(workflow["workflow_version"]))):
+        raise APIError("REVERSE_WORKFLOW_UNAVAILABLE", "绑定的工作流尚未发布或版本已变化", 409)
+    params = (workflow.get("manifest") or {}).get("parameters") or {}
+    key = "prompt" if "prompt" in params else next(
+        (key for key in params if ("prompt" in key.lower() or "caption" in key.lower()) and "negative" not in key.lower()), None,
+    )
+    param = params.get(key)
+    if not is_json_param(param):
+        raise APIError("REVERSE_WORKFLOW_NOT_JSON", "该工作流主提示词使用文本格式", 422)
+    schema = {key: param[key] for key in ("json_schema", "default") if key in param}
+    if len(json.dumps(schema).encode()) > 32768:
+        raise APIError("REVERSE_SCHEMA_TOO_LARGE", "工作流 JSON 提示词约束过大", 422)
+    return {"workflow_id": workflow["id"], "workflow_key": workflow["workflow_key"],
+            "workflow_version": workflow["workflow_version"]}, schema
+
+
+def _existing(repo, owner, key, raw):
+    job = repo.get_by_idempotency_key("jobs", owner, key)
+    if job and job.get("body_hash") != digest(raw):
+        raise APIError("IDEMPOTENCY_CONFLICT", "相同幂等键不能用于不同参数", 409)
+    return job
+
+
+@router.post("/jobs")
+def submit(payload: dict, request: Request, idempotency_key: Annotated[str | None, Header()] = None,
+           user=Depends(current_user), store=Depends(get_store)):
+    if not idempotency_key or len(idempotency_key) > 200:
+        raise APIError("IDEMPOTENCY_REQUIRED", "必须提供 Idempotency-Key，重试沿用原值", 422)
+    repo, owner = Repository(store), user["id"]
+    raw = {"kind": "image_reverse", "reverse_submission": payload}
+    existing = _existing(repo, owner, idempotency_key, raw)
+    if existing:
+        return ok(public_job(existing), request, 202)
+    try:
+        body = ReverseJob.model_validate(payload)
+    except ValidationError as exc:
+        raise APIError("REVERSE_REQUEST_INVALID", "反推任务参数无效", 422) from exc
+    own(store, "projects", body.project_id, user)
+    if body.provider == "colab" and not _real_enabled():
+        raise APIError("REAL_GPU_DISABLED", "真实 Colab 算力未启用", 409)
+    model = _model(body.model_key)
+    if body.output_style not in model["output_styles"]:
+        raise APIError("REVERSE_STYLE_INVALID", "此模型不支持所选输出风格", 422)
+    requested = _compute_intent(body.compute_spec)
+    binding, schema = _workflow_prompt(store, user, body)
+    reuse = body.target_mode == "reuse_instance"
+    if reuse != bool(body.target_instance_id):
+        raise APIError("REVERSE_TARGET_INVALID", "请明确选择新建实例或指定一台复用实例", 422)
+    instance = lease = None
+    account = body.account_id
+    borrowed = False
+    if reuse:
+        instance = own(repo, "instances", body.target_instance_id, user)
+        borrowed = instance_pool_of(instance) == POOL_NATIVE
+        lease, effective, _, shortened, _ = _instance(repo, owner, instance, body, model, probe_native=False)
+        if shortened and not body.confirm_lifetime_shortening:
+            raise APIError("REVERSE_LIFETIME_CONFIRMATION_REQUIRED", "请确认缩短创作实例的保留时间", 409)
+        account = instance.get("account_id")
+    else:
+        effective, _ = _pick_spec(repo, owner, body, model)
+        account = _validate_allocation(repo, user, {"provider": body.provider, "account_id": account}).get("account_id")
+        if body.provider == "colab" and account and not _google_status(repo, owner, account)["colab"]["connected"]:
+            raise APIError("GOOGLE_NOT_CONNECTED", "请先授权对应 Google Colab 账户", 409)
+        _check_cost(repo, owner, body)
+
+    rate = _rate(repo, owner, body.provider, effective, instance)
+    job_id = str(uuid.uuid4())
+    effective_key = spec_key(effective)
+    reverse_request = {
+        "model_key": body.model_key, "model_label": model["label"], "output_style": body.output_style,
+        "workflow_binding": binding, "extra_instruction": body.extra_instruction,
+        "wd14_general_threshold": body.wd14_general_threshold, "wd14_character_threshold": body.wd14_character_threshold,
+        "wd14_keep_rating": body.wd14_keep_rating, "wd14_replace_underscores": body.wd14_replace_underscores,
+        "target_mode": body.target_mode, "target_instance_id": body.target_instance_id,
+        "requested_spec_intent": requested, "effective_spec": effective_key, "borrowed_native": borrowed,
+    }
+    policy = {
+        "provider": body.provider, "account_id": account, "lifecycle": body.lifecycle,
+        "retain_idle_minutes": body.retain_idle_minutes, "max_runtime_minutes": body.max_runtime_minutes,
+        "reuse_action": "reuse" if reuse else "new", "instance_id": body.target_instance_id,
+        "confirm_lifetime_shortening": body.confirm_lifetime_shortening,
+    }
+    admitted = {
+        "provider": body.provider, "project_id": body.project_id, "job_kind": "image_reverse",
+        "workflow_key": "tool/image-reverse", "workflow_version": "1.0.0", "model_id": body.model_key,
+        "execution_policy": policy, "account_id": account, "max_runtime_minutes": body.max_runtime_minutes,
+        "instance_pool": POOL_NATIVE if borrowed else POOL_CREATION, "requested_spec": effective_key,
+        "reverse_stage_id": str(body.staged_image_id), "reverse_request": reverse_request,
+        "reverse_queue_deadline": time.time() + 86400, "generation_timeouts": not borrowed,
+        "unit_rate": rate, "estimated_units": round(rate * body.max_runtime_minutes, 4) if rate is not None else None,
+        "cu_accounting_mode": "native_session_reference" if borrowed else "session_proportional",
+        "snapshot": {"image_reverse": True, "schema_spec": schema},
+    }
+    if borrowed:
+        admitted.update(instance_id=instance["id"], lease_id=lease["id"],
+                        drive_account_id=lease.get("drive_account_id"),
+                        borrowed_native_session_id=ccu._session_id(owner, instance["id"]))
+    reserved = created = False
+    try:
+        if borrowed:
+            reverse_borrow.reserve(repo, owner, instance["id"], lease["id"], job_id)
+            reserved = True
+            if reverse_borrow.probe(repo, owner, lease) != "idle":
+                raise APIError("NATIVE_INSTANCE_BUSY", "原生 ComfyUI 队列忙碌或当前无法确认空闲", 409)
+
+        def before_insert(session, row):
+            if borrowed:
+                fresh = reverse_borrow._locked(session, reverse_borrow.GpuLeaseRow, owner, lease["id"])
+                if not fresh or reverse_borrow.borrowed(fresh.data) != job_id:
+                    raise APIError("NATIVE_INSTANCE_BUSY", "原生借用已失效，请重新确认", 409)
+            bind_stage(session, row, str(body.staged_image_id))
+
+        job, created = repo.create_job(
+            owner, {"kind": "image_reverse", "project_id": body.project_id}, idempotency_key, admitted=admitted,
+            record_id=job_id, before_insert=before_insert, request_hash=digest(raw),
+        )
+    except APIError:
+        existing = _existing(repo, owner, idempotency_key, raw)
+        if not existing:
+            raise
+        job = existing
+    except ValueError as exc:
+        raise APIError("IDEMPOTENCY_CONFLICT", "相同幂等键不能用于不同参数", 409) from exc
+    finally:
+        if reserved and not created:
+            reverse_borrow.release(repo, owner, instance["id"], lease["id"], job_id)
+    return ok(public_job(job), request, 202)
+
+
+@router.get("/jobs/{job_id}/native-session")
+def native_session(job_id: Id, request: Request, user=Depends(current_user), store=Depends(get_store)):
+    repo = Repository(store)
+    job = own(repo, "jobs", job_id, user)
+    session_id = job.get("borrowed_native_session_id")
+    session = repo.get("instance_usage_segments", session_id, user["id"]) if session_id else None
+    if not session:
+        raise APIError("REVERSE_NATIVE_SESSION_UNAVAILABLE", "原生会话账单尚不可用", 404)
+    return ok({key: session.get(key) for key in (
+        "id", "state", "gpu_label", "started_at", "ended_at", "actual_cu", "estimated_cu",
+    )}, request)

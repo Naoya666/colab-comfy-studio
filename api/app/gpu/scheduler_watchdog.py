@@ -535,6 +535,7 @@ class SchedulerWatchdogMixin:
             if not acquired:
                 return {"acquired": False, "recovered": 0, "reason": "busy"}
             candidates = self._leases_for(active_only=True)
+        self._reverse_watchdog()
         owners = {lease["owner_id"] for lease in candidates if lease.get("provider") == "colab"}
         guard = CuGuardService(self.store, self.clock)
         for owner in owners:
@@ -602,6 +603,12 @@ class SchedulerWatchdogMixin:
             ):
                 continue
             if instance and instance.get("state") == "transferring" and not lease.get("force_stop"):
+                continue
+            if lease.get("reverse_borrow_job_id") and observation != "missing":
+                from .native import keepalive_lease
+
+                if lease.get("provider") == "colab":
+                    keepalive_lease(self.store, lease, clock=self.clock, provider_factory=self.provider_factory)
                 continue
             native_unprotected = False
             if lease.get("native_ready") and not lease.get("force_stop"):

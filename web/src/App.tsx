@@ -174,6 +174,7 @@ export default function App() {
   const [params, setParams] = useState<Record<string, unknown>>({});
   const [referenceImages, setReferenceImages] = useState<GalleryAsset[]>([]);
   const [jobs, setJobs] = useState<GpuJob[]>([]);
+  const [reverseReview, setReverseReview] = useState<GpuJob | null>(null);
   const [selectedAssets, setSelectedAssets] = useState<string[]>([]);
   const initialRuntimePrefs = useMemo(() => loadCreateRuntimePrefs(), []);
   const [runtime, setRuntime] = useState<Provider>(() => initialRuntimePrefs.runtime);
@@ -338,7 +339,7 @@ export default function App() {
     () => jobs.filter((job) => job.project_id === projectId),
     [jobs, projectId],
   );
-  const latestJob = createProjectJobs.find((job) => !job.prep && !isSystemJob(job));
+  const latestJob = createProjectJobs.find((job) => !job.prep && !isSystemJob(job) && job.job_kind !== 'image_reverse');
   const currentSubmission = submission?.projectId === projectId ? submission : null;
   const previewJobs = currentSubmission
     ? createProjectJobs.filter((job) => currentSubmission.ids.includes(job.id))
@@ -1625,6 +1626,12 @@ export default function App() {
                 <CreatePanel
                   desktop={desktop}
                   draftReady={workflowParamsReady}
+                  reverseReview={reverseReview}
+                  onCloseReverseReview={() => setReverseReview(null)}
+                  onReverseJob={(job) => {
+                    setJobs((current) => [job, ...current.filter((item) => item.id !== job.id)]);
+                    void refreshJobs();
+                  }}
                   usage={usage}
                   computeSpec={selectedCompute}
                   specBelowDefaultError={specBelowDefaultError}
@@ -1756,6 +1763,7 @@ export default function App() {
                   inspectedJob={inspectedJob}
                   workflows={workflows}
                   onOpenOutput={openOutputAsset}
+                  onApplyReverse={(job) => { setCreationApiOpen(false); setReverseReview(job); navigate('创作'); }}
                   onClose={() => setDetailId('')}
                 />
               </section>
@@ -2119,6 +2127,7 @@ export default function App() {
                 inspectedJob={inspectedJob}
                 workflows={workflows}
                 onOpenOutput={openOutputAsset}
+                onApplyReverse={(job) => { setCreationApiOpen(false); setReverseReview(job); navigate('创作'); }}
                 onClose={() => setDetailId('')}
               />
             </Suspense>

@@ -209,9 +209,104 @@ export interface AllocationRetryState {
   updated_at?: number | null;
   history?: AllocationRetryHistoryItem[];
 }
+export type ReverseStyle = 'english_detailed' | 'english_concise' | 'danbooru_tags' | 'chinese_detailed' | 'workflow_json';
+export interface ReverseBinding {
+  workflow_id: string;
+  workflow_key?: string;
+  workflow_version: string | number;
+}
+export interface ReverseRequestInfo {
+  model_key: string;
+  model_label: string;
+  output_style: ReverseStyle;
+  workflow_binding?: ReverseBinding | null;
+  extra_instruction?: string;
+  source_summary?: { source_kind: 'upload' | 'url' | 'asset'; source_host?: string; orig_width: number; orig_height: number };
+  target_mode: 'create_new' | 'reuse_instance';
+  effective_spec: GpuSpecKey;
+  borrowed_native: boolean;
+}
+export interface ReverseResult {
+  prompt_text: string;
+  format: 'text' | 'tags' | 'json';
+  json_valid?: boolean | null;
+  parsed_json?: unknown;
+  inference_seconds?: number;
+}
+export interface ReverseModel {
+  model_key: string;
+  label: string;
+  family: 'wd14' | 'joycaption' | 'qwen_vl';
+  output_styles: ReverseStyle[];
+}
+export interface ReverseCatalog {
+  models: ReverseModel[];
+  specs: { key: GpuSpecKey; name?: string; hourly_rate?: number | null; eligible_models: string[] }[];
+  spec_error?: string | null;
+}
+export interface ReverseStage {
+  staged_image_id: string;
+  orig_width: number;
+  orig_height: number;
+  expires_at: number;
+  thumbnail: string;
+  embedded_prompt: { detected: boolean; prompt_text?: string; format?: string };
+}
+export interface ReverseSelection {
+  model_key: string;
+  provider: Provider;
+  compute_spec: GpuSpecKey | null;
+  account_id: string | null;
+  lifecycle: 'save' | 'smart' | 'retain';
+  retain_idle_minutes: number;
+  max_runtime_minutes: number;
+}
+export interface ReverseTarget {
+  target_mode: ReverseRequestInfo['target_mode'];
+  target_instance_id?: string;
+  instance_pool: 'creation' | 'native';
+  instance_label?: string;
+  effective_spec?: GpuSpecKey;
+  hourly_rate?: number | null;
+  idle_deadline_at?: number | null;
+  spec_relation?: 'match' | 'upgrade' | 'downgrade';
+  cached_model_hit?: boolean;
+  selectable: boolean;
+  reason?: string;
+  warning?: string;
+  will_shorten_lifetime?: boolean;
+  shortening_reasons?: string[];
+}
+export interface ReversePreview { create_new: ReverseTarget; reusable_instances: ReverseTarget[]; }
+export interface ReverseSubmission extends ReverseSelection {
+  project_id: string;
+  staged_image_id: string;
+  output_style: ReverseStyle;
+  target_mode: ReverseTarget['target_mode'];
+  target_instance_id: string | null;
+  confirm_lifetime_shortening: boolean;
+  workflow_id?: string;
+  workflow_version?: string | number;
+  extra_instruction: string;
+  wd14_general_threshold: number;
+  wd14_character_threshold: number;
+  wd14_keep_rating: boolean;
+  wd14_replace_underscores: boolean;
+}
+export const REVERSE_STYLE_LABELS: Record<ReverseStyle, string> = {
+  english_detailed: '详细英文', english_concise: '简洁英文', danbooru_tags: 'Danbooru 标签',
+  chinese_detailed: '详细中文', workflow_json: '工作流 JSON',
+};
+
 export interface GpuJob {
   id: string;
   job_id?: string;
+  job_kind?: string;
+  reverse_request?: ReverseRequestInfo;
+  reverse_result?: ReverseResult;
+  cu_accounting_mode?: 'session_proportional' | 'native_session_reference';
+  borrowed_native_session_id?: string;
+  estimated_reference_cu?: number | null;
   batch_id?: string;
   project_id: string;
   model_id?: string;
@@ -401,7 +496,7 @@ export interface ComputeSpec {
 export interface WorkflowBundle { manifest: GpuManifest; api_graph: Record<string, unknown>; object_info: Record<string, unknown>; editable_graph?: Record<string, unknown>; }
 
 const TOKEN_KEY = 'colab-gpu-studio-token';
-const API_BASE = (import.meta.env.VITE_API_BASE_URL as string | undefined) ?? '';
+const API_BASE = (import.meta.env?.VITE_API_BASE_URL as string | undefined) ?? '';
 
 export class ApiError extends Error {
   constructor(message: string, public status = 0, public code = 'API_ERROR', public requestId?: string, public detail?: unknown) { super(message); this.name = 'ApiError'; }
@@ -614,6 +709,26 @@ export const getGpuJobs = (projectId?: string, signal?: AbortSignal) =>
   apiFetch<GpuJob[]>(projectId ? `/api/gpu/jobs?project_id=${encodeURIComponent(projectId)}` : '/api/gpu/jobs', { signal });
 export const getGpuJob = (id: string) => apiFetch<GpuJob>(`/api/gpu/jobs/${encodeURIComponent(id)}`);
 export const cancelGpuJob = (id: string) => apiFetch<GpuJob>(`/api/gpu/jobs/${encodeURIComponent(id)}/cancel`, post({}));
+export const getReverseCatalog = (provider: Provider, accountId: string, signal?: AbortSignal) =>
+  apiFetch<ReverseCatalog>(`/api/gpu/reverse/catalog?${new URLSearchParams({ provider, ...(accountId ? { account_id: accountId } : {}) })}`, { signal }, 45000);
+export const stageReverseImage = (source: File | { source_kind: 'url'; url: string } | { source_kind: 'asset'; asset_id: string }) => {
+  if (source instanceof File) {
+    const form = new FormData();
+    form.append('image', source);
+    return apiFetch<ReverseStage>('/api/gpu/reverse/stage', { method: 'POST', body: form }, 45000);
+  }
+  return apiFetch<ReverseStage>('/api/gpu/reverse/stage', post(source), 45000);
+};
+export const deleteReverseStage = (id: string) =>
+  apiFetch<{ deleted: boolean }>(`/api/gpu/reverse/stage/${encodeURIComponent(id)}`, { method: 'DELETE' });
+export const previewReverseJob = (body: ReverseSelection) =>
+  apiFetch<ReversePreview>('/api/gpu/reverse/preview', post(body), 60000);
+export const createReverseJob = (body: ReverseSubmission, key: string) =>
+  apiFetch<GpuJob>('/api/gpu/reverse/jobs', write('POST', body, key), 60000);
+export const getReverseNativeSession = (jobId: string) =>
+  apiFetch<{ id: string; state: string; gpu_label: string; started_at: number; ended_at?: number;
+    actual_cu?: number | null; estimated_cu?: number | null }>(
+    `/api/gpu/reverse/jobs/${encodeURIComponent(jobId)}/native-session`);
 export const retryGpuJob = (id: string, idempotencyKey: string) => apiFetch<GpuJob>(`/api/gpu/jobs/${encodeURIComponent(id)}/retry`, { method: 'POST', headers: { 'Idempotency-Key': idempotencyKey }, body: JSON.stringify({}) });
 export const clearGpuJobHistory = (body: { project_id?: string; scope?: 'all_terminal' | 'failed_cancelled' | 'mock'; job_ids?: string[]; include_system?: boolean } = {}) =>
   apiFetch<{ cleared: number }>('/api/gpu/jobs/history/clear', post(body));

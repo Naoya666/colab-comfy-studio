@@ -737,9 +737,9 @@ class Repository:
             session.delete(row)
         return True
 
-    def create_job(self, owner_id, body, idempotency_key, *, admitted=None):
+    def create_job(self, owner_id, body, idempotency_key, *, admitted=None, record_id=None, before_insert=None, request_hash=None):
         raw = copy.deepcopy(dict(body))
-        body_hash = digest(raw)
+        body_hash = request_hash or digest(raw)
         for attempt in range(8):
             try:
                 with self.store.db_lock(), self.store.Session.begin() as session:
@@ -777,9 +777,9 @@ class Repository:
                     if admitted is not None:
                         payload.update(copy.deepcopy(admitted))
                     row = GpuJobRow(
-                        id=str(uuid.uuid4()),
+                        id=record_id or str(uuid.uuid4()),
                         owner_id=owner_id,
-                        project_id=raw.get("project_id"),
+                        project_id=payload.get("project_id"),
                         account_id=payload.get("account_id"),
                         instance_id=payload.get("instance_id"),
                         state="queued",
@@ -790,6 +790,8 @@ class Repository:
                         created_at=utcnow(),
                         updated_at=utcnow(),
                     )
+                    if before_insert is not None:
+                        before_insert(session, row)
                     session.add(row)
                     session.flush()
                     return self._row(row), True
@@ -910,7 +912,7 @@ class Repository:
         with self.store.db_lock(), self.store.Session.begin() as session:
             self.store.begin_immediate(session)
             job=session.get(GpuJobRow,job_id)
-            lease=session.get(GpuLeaseRow,lease_id)
+            lease=session.get(GpuLeaseRow,lease_id,with_for_update=True)
             if not job or not lease or job.owner_id!=owner_id or lease.owner_id!=owner_id:
                 return False
             if (lease.state!='idle' or job.state!='waiting_for_capacity' or job.data.get('cancel_requested')
@@ -1129,6 +1131,8 @@ class Repository:
                 if lease is None or lease.state == 'deleted' or lease_instance_id != instance_id:
                     return None
                 lease_data = lease.data or {}
+                if lease_data.get("reverse_borrow_job_id") and not lease_data.get("force_stop"):
+                    return None
                 if lease.state == 'quarantined' and not lease_data.get('force_stop'):
                     return None
                 if lease_data.get('cleanup_claim_token') not in {None, token} and self._claim_is_live(lease_data, now):
@@ -1624,11 +1628,18 @@ class Repository:
                 raise ValueError('job is not ready to start')
             lease_data = lease.data or {}
             lease_owner_job = lease_data.get('owner_job_id')
-            if lease_owner_job is not None and lease_owner_job != job_id:
+            borrowed = (
+                job.data.get("cu_accounting_mode") == "native_session_reference"
+                and lease_data.get("reverse_borrow_job_id") == job_id
+                and lease_data.get("native_ready") is True
+            )
+            if job.data.get("cu_accounting_mode") == "native_session_reference" and not borrowed:
+                raise ValueError("native lease borrow is no longer active")
+            if not borrowed and lease_owner_job is not None and lease_owner_job != job_id:
                 raise ValueError('lease does not belong to job')
             if job.data.get('lease_id') not in {None, lease_id}:
                 raise ValueError('job lease identity mismatch')
-            if lease.state not in {'creating', 'active', 'busy'}:
+            if lease.state not in {'creating', 'active', 'busy'} and not (borrowed and lease.state == 'idle'):
                 raise ValueError('lease is not active')
             job_account = job.data.get('account_id') or job.account_id
             lease_account = lease_data.get('account_id') or lease.account_id
@@ -1656,6 +1667,10 @@ class Repository:
                         raise ValueError('execution association mismatch')
                 return self._row(job)
             execution_id=str(uuid.uuid4())
+            if borrowed:
+                lease.data = {**lease.data, "reverse_borrow_execution_id": execution_id}
+                lease.version += 1
+                lease.updated_at = utcnow()
             attempt=int(job.data.get('attempt_number') or 0)+1
             job.data={**job.data,'execution_id':execution_id,'attempt_number':attempt,'execution_started_at':now}
             job.version+=1

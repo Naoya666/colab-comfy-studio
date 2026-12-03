@@ -438,6 +438,9 @@ def _refresh(session, row, now, **patch):
         GpuJobRow.owner_id == row.owner_id, GpuJobRow.instance_id == row.instance_id,
     ).order_by(GpuJobRow.created_at, GpuJobRow.id).with_for_update()):
         details = job.data or {}
+        if details.get("cu_accounting_mode") == "native_session_reference":
+            jobs.pop(job.id, None)
+            continue
         if details.get("domain_transfer") or (details.get("snapshot") or {}).get("domain_transfer"):
             continue
         start = details.get("execution_started_at")

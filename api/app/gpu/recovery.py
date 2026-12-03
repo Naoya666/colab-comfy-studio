@@ -939,7 +939,7 @@ def on_runtime_reclaimed_in_tx(
 
     # Check if job already has local outputs persisted on VPS or is already finalizing cleanup -> do not re-run GPU (§5.3, §6.2)
     if interrupted_job_row is not None:
-        if _local_outputs_persisted(interrupted_job_data):
+        if interrupted_job_data.get("job_kind") == "image_reverse" or _local_outputs_persisted(interrupted_job_data):
             return None
         if (
             interrupted_job_row.state in {"cleaning_up", "cleanup_pending"}

@@ -152,7 +152,9 @@ def build_bootstrap_code(execution_id: str, payload: dict, worker_source: str | 
         raise MCPError("trusted worker source is unavailable")
     is_native = bool((payload.get("snapshot") or {}).get("native_comfy"))
     lean_bootstrap = env_flag("CREATION_FAST_CONTROL_PLANE", True)
-    extra_modules: dict[str, str] = {}
+    extra_modules: dict[str, str] = {
+        "reverse_vm.py": base64.b64encode(Path(__file__).with_name("reverse_vm.py").read_bytes()).decode("ascii"),
+    }
     if is_native or not lean_bootstrap:
         extra_modules["node_persistence.py"] = base64.b64encode(
             Path(__file__).with_name("node_persistence.py").read_bytes()
@@ -284,8 +286,66 @@ print(_json.dumps(_result, separators=(",", ":")))
 """
 
 
-def build_poll_code(execution_id: str, *, inline_small_artifacts: bool = False) -> str:
-    """Return a read-only status reader with a hard 100MB output bound."""
+def _reverse_vm_code(execution_id, expression):
+    execution_id = _uuid4(execution_id)
+    source = Path(__file__).with_name("reverse_vm.py").read_text(encoding="utf-8")
+    return (source + f"\n_root = Path('/content/ai-studio') / {execution_id!r}\n"
+            + expression + "\nprint(json.dumps(_result, separators=(',', ':')))\n")
+
+
+def build_reverse_launch_code(execution_id, payload, image_bytes, *, drive_cache=None):
+    if not isinstance(image_bytes, bytes) or not 0 < len(image_bytes) <= 20 * 1024 * 1024:
+        raise MCPError("反推输入图片无效")
+    execution_id = _uuid4(execution_id)
+    clean = {key: payload[key] for key in (
+        "model_key", "output_style", "extra_instruction", "schema_spec", "wd14_params",
+        "effective_spec", "borrowed_native",
+    ) if key in payload}
+    clean.update(mode="image_reverse", input_path=f"/content/ai-studio/{execution_id}/input.bin")
+    files = {
+        name: base64.b64encode(Path(__file__).with_name(name).read_bytes()).decode()
+        for name in ("reverse_worker.py", "reverse_models.py", "runtime_worker.py")
+    }
+    return _reverse_vm_code(execution_id, f"""
+import base64
+try:
+    sweep_reverse_inputs(_root.parent)
+    _result = reverse_launch(_root, {{k: base64.b64decode(v) for k, v in {files!r}.items()}},
+        json.loads(base64.b64decode({_b64_json(clean)!r})),
+        base64.b64decode({base64.b64encode(image_bytes).decode()!r}),
+        json.loads(base64.b64decode({_b64_json(drive_cache)!r})))
+except Exception:
+    _result = {{"execution_id": _root.name, "error": "reverse_launch_failed"}}
+""")
+
+
+def build_reverse_cancel_code(execution_id):
+    return _reverse_vm_code(execution_id, "_result = reverse_cancel(_root)")
+
+
+def build_reverse_poll_code(execution_id):
+    return _reverse_vm_code(execution_id, """
+_status = reverse_probe(_root)
+_result = {key: _status[key] for key in (
+    "state", "execution_id", "error_code", "error_message", "stage", "timings",
+    "stage_started", "process_exited", "marker",
+) if key in _status}
+_reverse = _status.get("reverse_result")
+if _reverse is not None:
+    if len(json.dumps(_reverse)) > 262144:
+        _result.update(state="failed", error_code="reverse_result_oversized")
+    elif isinstance(_reverse, dict):
+        _result["reverse_result"] = _reverse
+_cached = _status.get("cached_reverse_models")
+if isinstance(_cached, list):
+    _result["cached_reverse_models"] = [v for v in _cached[:64] if isinstance(v, str) and len(v) <= 128]
+""")
+
+
+def build_poll_code(execution_id: str, *, inline_small_artifacts: bool = False, image_reverse: bool = False) -> str:
+    """Read execution status and enforce result size bounds."""
+    if image_reverse:
+        return build_reverse_poll_code(execution_id)
     execution_id = _uuid4(execution_id)
     encoded = base64.b64encode(execution_id.encode()).decode("ascii")
     inline_max = _INLINE_ARTIFACT_MAX_BYTES if inline_small_artifacts else 0
@@ -1202,6 +1262,30 @@ print(json.dumps({{"interrupted": interrupted}}))
         result = self._exec_code_on_handle(handle, session, str(uuid.uuid4()), code)
         return bool(isinstance(result, dict) and result.get("interrupted"))
 
+    def start_reverse(self, handle, job, execution_id, image_bytes, drive_cache=None):
+        session = self._session(handle, job["id"])
+        request = job["reverse_request"]
+        payload = {
+            **request, "schema_spec": job["snapshot"].get("schema_spec"),
+            "wd14_params": {
+                "general": request["wd14_general_threshold"], "character": request["wd14_character_threshold"],
+                "keep_rating": request["wd14_keep_rating"], "replace_underscores": request["wd14_replace_underscores"],
+            },
+        }
+        code = build_reverse_launch_code(execution_id, payload, image_bytes, drive_cache=drive_cache)
+        result = self._exec_code_on_handle(handle, session, execution_id, code)
+        if (not isinstance(result, dict) or result.get("execution_id") != execution_id
+                or not (result.get("existing") or result.get("started"))):
+            raise MCPError("反推启动状态无效")
+        return result
+
+    def cancel_reverse_execution(self, handle, job, execution_id):
+        session = self._session(handle, job["id"])
+        result = self._exec_code_on_handle(handle, session, str(uuid.uuid4()), build_reverse_cancel_code(execution_id))
+        if not isinstance(result, dict) or result.get("execution_id") != execution_id:
+            raise MCPError("反推取消状态无效")
+        return result
+
     def start(self, handle: dict, job: dict, execution_id: str) -> dict:
         execution_id = _uuid4(execution_id)
         if not isinstance(job, dict) or not isinstance(job.get("id"), str):
@@ -1385,7 +1469,8 @@ print(json.dumps({{"interrupted": interrupted}}))
         execution_id = _uuid4(job.get("execution_id"))
         session = self._session(handle, job["id"])
         probe_id = str(uuid.uuid4())
-        code = build_poll_code(execution_id, inline_small_artifacts=fast_cp)
+        reverse = job.get("job_kind") == "image_reverse"
+        code = build_poll_code(execution_id, inline_small_artifacts=fast_cp, image_reverse=reverse)
         prev_override = getattr(self, "_exec_timeout_override", None)
         self._exec_timeout_override = poll_timeout
         try:
@@ -1397,6 +1482,8 @@ print(json.dumps({{"interrupted": interrupted}}))
             raise MCPError("Colab状态响应无效")
         if result.get("execution_id") not in {None, execution_id}:
             raise MCPError("Colab状态执行标识不匹配")
+        if reverse:
+            return result
         state = result.get("state", "running")
         # The scheduler cleans gpu_diagnostics before saving it.
         evidence = {

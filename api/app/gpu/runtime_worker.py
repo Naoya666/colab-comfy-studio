@@ -2607,7 +2607,17 @@ def _evict_unused_weights_if_needed(
         return []
     lru = _read_model_lru(service_dir)
     candidates: list[tuple[float, int, str, Path]] = []
-    for parent, _dirs, files in os.walk(models):
+    reverse_dirs = {
+        (studio / name).resolve()
+        for studio in (COMFY_SERVICE_ROOT.parent, _default_studio_root(service_dir))
+        for name in ("reverse", "reverse-models")
+    }
+    for parent, dirs, files in os.walk(models):
+        resolved = Path(parent).resolve()
+        if any(resolved == protected or protected in resolved.parents for protected in reverse_dirs):
+            dirs.clear()
+            continue
+        dirs[:] = [name for name in dirs if (Path(parent) / name).resolve() not in reverse_dirs]
         for name in files:
             path = Path(parent) / name
             if path.is_symlink():
@@ -3168,6 +3178,12 @@ def run_job(payload: dict, root: Path, *, artifact_store=None) -> None:
     stages = _Stages(root)
     try:
         _status(root, "running")
+        if __package__:
+            from .reverse_vm import sweep_reverse_inputs
+        else:
+            from reverse_vm import sweep_reverse_inputs
+
+        sweep_reverse_inputs(_default_studio_root(root), require_idle=True)
         snapshot, manifest, graph = _snapshot(payload)
         if snapshot.get("prep") is not True:
             baseline = ensure_vm_baseline(studio_root=_default_studio_root(root))
@@ -3899,6 +3915,14 @@ def run_teardown(payload: dict, root: Path, *, home_dir: Path | None = None, mou
             ):
                 _stop_pid_verified(pid, sid, grace_seconds=10.0)
             steps_log.append("stopped_ephemeral_processes")
+
+        if not clean_native_only:
+            for pid, sid in _scan_matching_pids(
+                lambda _p, cmd, _cwd: "--reverse-cache-upload" in cmd and any(
+                    Path(arg).name == "reverse_worker.py" and Path(arg).is_relative_to(studio_root) for arg in cmd
+                ),
+            ):
+                _stop_pid_verified(pid, sid, grace_seconds=5.0)
 
         # Step 2: Full-tree mount check (REDLINE: NEVER rmtree if ANY mount exists under studio_root!)
         _status(root, "running", stage="teardown_clean_files")

@@ -65,6 +65,8 @@ from .oauth_config_routes import router as oauth_config_router
 from .presenters import public_asset, public_job
 from .project_routes import router as project_router
 from .recovery_routes import router as recovery_router
+from .reverse_routes import router as reverse_router
+from .reverse_stage import sweep_stages
 from .review_routes import router as review_router
 from .security import sign_session
 from .storage_routes import router as local_storage_router
@@ -95,6 +97,7 @@ async def lifespan(app):
         repo=app.state.repo, registry=Registry(app.state.repo), admit_job=admit_workbench
     )
     settings.data_dir.mkdir(parents=True, exist_ok=True)
+    sweep_stages(app.state.store)
     from .port_listeners import PortListenerManager
 
     app.state.port_listeners = PortListenerManager(app)
@@ -1045,6 +1048,8 @@ def cancel_job(job_id: str, request: Request, user=Depends(current_user), st=Dep
 @router.post("/jobs/{job_id}/retry")
 def retry_job(job_id: str, request: Request, user=Depends(current_user), st=Depends(get_store)):
     original = own(Repository(st), "jobs", job_id, user)
+    if original.get("job_kind") == "image_reverse":
+        raise APIError("REVERSE_RESTAGE_REQUIRED", "请在创作页重新选择图片后提交反推", 409)
     if original["state"] not in {"failed", "cancelled", "completed"}:
         raise APIError("JOB_ACTIVE", "原任务尚未结束，不能重复提交")
     key = request.headers.get("Idempotency-Key")
@@ -1062,7 +1067,8 @@ def retry_job(job_id: str, request: Request, user=Depends(current_user), st=Depe
 @router.post('/jobs/{job_id}/attempts')
 def retry_attempt(job_id: str, request: Request, user=Depends(current_user), st=Depends(get_store)):
     repo=Repository(st)
-    own(repo,'jobs',job_id,user)
+    if own(repo, 'jobs', job_id, user).get('job_kind') == 'image_reverse':
+        raise APIError('REVERSE_RESTAGE_REQUIRED', '请在创作页重新选择图片后提交反推', 409)
     try:
         job=repo.retry_attempt(job_id,user['id'],request.headers.get('Idempotency-Key'))
     except ValueError as exc:
@@ -1207,6 +1213,7 @@ app.add_middleware(NativeHostMiddleware, studio_app=app)
 app.include_router(history_router)
 app.include_router(compute_router)
 app.include_router(review_router)
+app.include_router(reverse_router)
 app.include_router(oauth_config_router)
 app.include_router(model_library_router)
 app.include_router(local_storage_router)

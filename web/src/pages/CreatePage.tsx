@@ -1,10 +1,10 @@
 import { useEffect, useMemo, useState, type Dispatch, type ReactNode, type SetStateAction } from 'react';
 import {
   Sparkles, Image as ImageIcon, Film, Layers, Pencil, SlidersHorizontal, Play, Monitor, Cloud,
-  ChevronRight, ChevronDown, Minus, Plus, X, Check, Trash2, Save, ArrowLeftRight,
+  ChevronRight, ChevronDown, Minus, Plus, X, Check, Trash2, Save, ArrowLeftRight, ScanText,
 } from 'lucide-react';
 import type {
-  GalleryAsset, GpuManifest, GpuModel, GpuPreset, GpuSettings, GpuSpecKey, GpuUsage, GpuWorkflow, Project, Provider,
+  GalleryAsset, GpuJob, GpuManifest, GpuModel, GpuPreset, GpuSettings, GpuSpecKey, GpuUsage, GpuWorkflow, Project, Provider,
 } from '../lib/gpu-api';
 import { getGpuWorkflowSchema } from '../lib/gpu-api';
 import {
@@ -16,6 +16,7 @@ import {
 import { GpuParamForm, splitParams } from '../components/GpuParamForm';
 import { FixedPromptPanel } from '../components/FixedPromptPanel';
 import { JsonPromptEditor } from '../components/JsonPromptEditor';
+import { ImageReverseModal, type ReverseApplyMode } from '../components/ImageReverseModal';
 import { ReferencePicker, supportsReferences } from '../components/ReferencePicker';
 import { RuntimeSelection } from '../components/RuntimeSelection';
 import type { RuntimeSelectionValue } from '../components/RuntimeSelection';
@@ -24,8 +25,8 @@ import type { GpuAccount, GpuInstance } from '../components/AccountDirectory';
 import { Card, InfoTip, Segmented } from '../components/ui';
 import { ConfirmDialog } from '../components/Feedback';
 import type { FixedPromptConfig, TriggerWordChip } from '../lib/fixed-prompts';
-import { isFixedPromptActive } from '../lib/fixed-prompts';
-import { isJsonParameter, parseJsonPrompt, type JsonSchemaNode } from '../lib/json-prompt';
+import { isFixedPromptActive, joinPromptParts } from '../lib/fixed-prompts';
+import { isJsonParameter, mergeJsonPrompt, parseJsonPrompt, type JsonSchemaNode } from '../lib/json-prompt';
 import { RUNTIME_HELP } from '../lib/labels';
 import { useBodyScrollLock } from '../lib/modal-scroll-lock';
 import { workflowTitle, workflowUsage } from '../lib/workflow-copy';
@@ -78,8 +79,12 @@ export function CreatePanel({
   runtime, setRuntime, maxRuntime, setMaxRuntime, batchCount, setBatchCount, batchMode,
   runtimeChoice, accounts, instances, onRuntimeChoiceChange, gpuOrder, onFocusTransfer,
   gpuSelection, loading, error, onSubmit, onApplyPreset, onSavePreset, onUpdatePreset, onDeletePreset, children, desktop, draftReady,
+  reverseReview, onCloseReverseReview, onReverseJob,
 }: {
   gpuSelection?: ReactNode;
+  reverseReview?: GpuJob | null;
+  onCloseReverseReview?: () => void;
+  onReverseJob?: (job: GpuJob) => void;
   children?: ReactNode;
   desktop: boolean;
   draftReady: boolean;
@@ -135,6 +140,7 @@ export function CreatePanel({
   onDeletePreset?: (preset: GpuPreset) => void;
 }) {
   const [pickerOpen, setPickerOpen] = useState(false);
+  const [reverseOpen, setReverseOpen] = useState(false);
   const [customSize, setCustomSize] = useState(false);
   const [presetName, setPresetName] = useState('');
   const [includeMainPromptInPreset, setIncludeMainPromptInPreset] = useState(false);
@@ -259,6 +265,36 @@ export function CreatePanel({
     return '';
   }, [draftReady, promptIsJson, promptValue, promptParam, fixedPrompts.positive, plist, promptKey, params]);
   const patch = (next: Record<string, unknown>) => setParams((current) => ({ ...current, ...next }));
+
+  function applyReverse(text: string, mode: ReverseApplyMode) {
+    if (!draftReady || !promptParam) return '请先选择已加载的创作工作流';
+    if (promptIsJson) {
+      const parsed = parseJsonPrompt(text);
+      if (!parsed.ok) return parsed.error;
+      const base = parseJsonPrompt(promptValue, { allowEmpty: true });
+      if (mode === 'merge' && !base.ok) return '请先修正创作页当前的 JSON 提示词';
+      const value = mode === 'merge' && base.ok ? mergeJsonPrompt(base.value, parsed.value, {
+        schema: promptParam.json_schema as JsonSchemaNode | undefined,
+      }) : parsed.value;
+      patch({ [promptKey]: JSON.stringify(value, null, 2) });
+    } else {
+      patch({ [promptKey]: mode === 'append' ? joinPromptParts(promptValue, text, 'comma') : text });
+    }
+  }
+
+  function applyReverseRatio(width: number, height: number) {
+    const score = (candidate: typeof sizes[number]) => Math.abs(Math.log((candidate.w / candidate.h) / (width / height)));
+    const nearest = sizes.reduce((best, candidate) => score(candidate) < score(best) ? candidate : best);
+    const fit = (size: number, spec: typeof wParam) => {
+      const minimum = Number(spec?.min) || 1;
+      const maximum = Number(spec?.max) || 2048;
+      const increment = Number(spec?.step) || 1;
+      return minimum + Math.max(0, Math.min(Math.floor((maximum - minimum) / increment),
+        Math.round((size - minimum) / increment))) * increment;
+    };
+    patch({ width: fit(nearest.w, wParam), height: fit(nearest.h, hParam) });
+  }
+
 
   const hasDeclaredAssets = Boolean(
     (manifest?.assets as { required?: unknown[]; optional?: unknown[] } | undefined)?.required?.length
@@ -497,8 +533,26 @@ export function CreatePanel({
         <Card
           icon={<Pencil size={17} strokeWidth={1.6} aria-hidden />}
           title={promptIsJson ? '提示词 · 结构化 JSON' : '提示词'}
-          aside={desktop ? <span className="muted small">Ctrl+Enter 生成</span> : undefined}
+          aside={<button className="button secondary small" type="button" disabled={!draftReady}
+            onClick={() => setReverseOpen(true)}><ScanText size={15} aria-hidden />图片反推</button>}
         >
+          {(reverseOpen || reverseReview) && <ImageReverseModal
+            projectId={projectId}
+            workflow={activeWorkflow ? { workflow_id: workflowId, workflow_key: activeWorkflow.workflow_key,
+              workflow_version: activeWorkflow.workflow_version } : null}
+            promptIsJson={promptIsJson}
+            realEnabled={Boolean(settings?.real_enabled && settings.offline_mode !== true)}
+            initialProvider={runtime}
+            initialAccount={runtimeChoice.accountId}
+            accounts={accounts}
+            referenceId={selectedAssets[0] || Object.values(params).find((value): value is string =>
+              typeof value === 'string' && gallery.some((asset) => asset.id === value))}
+            initialJob={reverseReview}
+            onJob={(job) => onReverseJob?.(job)}
+            onClose={() => { setReverseOpen(false); onCloseReverseReview?.(); }}
+            onApply={applyReverse}
+            onRatio={hasSize ? applyReverseRatio : undefined}
+          />}
           {promptIsJson ? (
             <JsonPromptEditor
               ariaLabel="提示词"

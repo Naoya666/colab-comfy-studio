@@ -75,6 +75,7 @@ ProviderCredentialRow = _entity("ProviderCredentialRow", "provider_credentials")
 CreationApiKeyRow = _entity("CreationApiKeyRow", "creation_api_keys")
 NativeApiKeyRow = _entity("NativeApiKeyRow", "native_api_keys")
 NativeApiPromptRow = _entity("NativeApiPromptRow", "native_api_prompts")
+ReverseStageRow = _entity("ReverseStageRow", "reverse_stages")
 
 
 class TelegramNotificationRow(CommonMixin, Base):
@@ -95,6 +96,7 @@ MODELS.update(
         "creation_api_keys": CreationApiKeyRow,
         "native_api_keys": NativeApiKeyRow,
         "native_api_prompts": NativeApiPromptRow,
+        "reverse_stages": ReverseStageRow,
         "telegram_notifications": TelegramNotificationRow,
     }
 )

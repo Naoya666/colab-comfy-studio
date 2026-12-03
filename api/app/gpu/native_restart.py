@@ -73,6 +73,9 @@ def _validate(repo, lease, instance_id, operation=None, *, check_jobs=True):
     instance = repo.get("instances", instance_id, owner)
     if not instance or instance.get("lease_id") != lease["id"] or instance.get("state") == "deleted":
         raise APIError("NATIVE_INSTANCE_GONE", "原生 GPU 实例已释放或已切换", 409)
+    from .reverse_borrow import guard
+
+    guard(lease, instance)
     if (instance.get("manual_stop_requested") or lease.get("native_draining") or instance.get("native_draining")
             or time.time() >= float(lease.get("deadline_epoch") or 0)
             or lease.get("state") in {"releasing", "deleting", "cleanup_pending", "quarantined"}
