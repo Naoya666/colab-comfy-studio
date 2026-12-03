@@ -65,6 +65,49 @@ def sync(obj, verified=True):
     return obj.status()
 
 
+def test_layerstyle_dependencies_repair_opencv_before_stamping(setup, monkeypatch):
+    new, _ = setup
+    obj = new('layerstyle')
+    plugin = add(obj, 'comfyui_layerstyle')
+    (plugin / 'requirements.txt').write_text('opencv-contrib-python\n')
+    venv = obj.root / 'venv'
+    (venv / 'bin').mkdir(parents=True)
+    (venv / 'bin' / 'python').touch()
+    monkeypatch.setattr(p, 'protect_environment', lambda root: {})
+    monkeypatch.setattr(p.subprocess, 'run', lambda *a, **kw: SimpleNamespace(returncode=0, stdout='', stderr=''))
+    healthy = False
+    events = []
+    aliases = {('ultralytics', 'opencv-python')}
+
+    def probe(py_bin, env, requirement):
+        assert py_bin == str(venv / 'bin' / 'python')
+        assert requirement == p._LAYERSTYLE_OPENCV
+        events.append('probe')
+        if not healthy:
+            raise RuntimeError('guidedFilter missing')
+        return aliases
+
+    def install(py_bin, env, venv_dir, requirement):
+        nonlocal healthy
+        healthy = True
+        events.append('repair')
+        assert not (obj.root / 'plugin-dependencies.json').exists()
+
+    def pip_check(py_bin, env, venv_dir, *, opencv_aliases):
+        events.append('pip check')
+        assert opencv_aliases == aliases
+        return True, ''
+
+    monkeypatch.setattr(p, '_check_layerstyle_opencv', probe)
+    monkeypatch.setattr(p, '_install_layerstyle_opencv', install)
+    monkeypatch.setattr(p, '_run_pip_check', pip_check)
+    plugins = p.inventory(obj.nodes)
+    key = obj.dependencies(plugins)
+    assert events == ['probe', 'repair', 'probe', 'pip check']
+    assert obj.dependencies(plugins) == key
+    assert events[-1] == 'probe'
+
+
 def test_first_install_and_new_vm_restores_without_clone(setup):
     new, drive = setup
     first = new('first')
@@ -1004,6 +1047,9 @@ def test_pip_check_ignores_unrelated_system_packages_but_fails_closed_for_venv_a
     )
     ok, detail = p._run_pip_check(str(venv / 'bin' / 'python'), {}, venv)
     assert ok is False and 'ultralytics' in detail and 'holidays' not in detail
+    assert p._run_pip_check(
+        str(venv / 'bin' / 'python'), {}, venv, opencv_aliases={('ultralytics', 'opencv-python')},
+    ) == (True, '')
 
     # 3. Conflict on a protected GPU package MUST fail even when installed in system site-packages
     monkeypatch.setattr(

@@ -769,6 +769,87 @@ def _norm_dist_name(name: str) -> str:
     return re.sub(r'[-_.]+', '-', name).lower()
 
 
+_OPENCV_PIP_CONFLICT_RE = re.compile(
+    r'^([\w.-]+) \S+ (?:has requirement|requires) ([\w.-]+)'
+)
+_LAYERSTYLE_OPENCV = 'opencv-contrib-python==4.13.0.92'
+_OPENCV_VARIANTS = frozenset({
+    'opencv-python', 'opencv-python-headless', 'opencv-contrib-python', 'opencv-contrib-python-headless',
+})
+
+
+def _layerstyle_opencv(plugins: list[dict]) -> str | None:
+    if any(p.get('enabled') and _norm_dist_name(p['path']) == 'comfyui-layerstyle' for p in plugins):
+        return _LAYERSTYLE_OPENCV
+    return None
+
+
+# Probe in ComfyUI's interpreter. pip alone cannot check a shared import namespace.
+_LAYERSTYLE_OPENCV_PROBE = '''
+import importlib.metadata as metadata
+import json
+from pathlib import Path
+import sys
+import sysconfig
+
+from pip._vendor.packaging.requirements import InvalidRequirement, Requirement
+from pip._vendor.packaging.utils import canonicalize_name
+
+import cv2
+from cv2.ximgproc import guidedFilter
+
+wheel, version = sys.argv[1].split('==')
+alternatives = set(sys.argv[2:])
+site = Path(sysconfig.get_path('purelib')).resolve()
+dist = metadata.distribution(wheel)
+if (dist.version != version or Path(dist.locate_file('')).resolve() != site
+        or not Path(cv2.__file__).resolve().is_relative_to(site) or not callable(guidedFilter)):
+    raise RuntimeError('guidedFilter is not provided by the pinned OpenCV wheel in the ComfyUI venv')
+if any(canonicalize_name(d.metadata.get('Name') or '') in alternatives
+       for d in metadata.distributions(path=[str(site)])):
+    raise RuntimeError('More than one OpenCV distribution is installed in the ComfyUI venv')
+
+# These wheels expose the same cv2 import. Match the declared version before accepting an alias.
+checked = set()
+compatible = []
+for consumer in metadata.distributions():
+    name = canonicalize_name(consumer.metadata.get('Name') or '')
+    if name in checked:
+        continue
+    checked.add(name)
+    requirements = {}
+    for raw in consumer.requires or ():
+        try:
+            req = Requirement(raw)
+        except InvalidRequirement:
+            continue
+        target = canonicalize_name(req.name)
+        if target in alternatives and (req.marker is None or req.marker.evaluate({'extra': ''})):
+            requirements.setdefault(target, []).append(req)
+    for target, specs in requirements.items():
+        if all(not req.url and req.specifier.contains(version) for req in specs):
+            compatible.append([name, target])
+        elif Path(consumer.locate_file('')).resolve() == site:
+            raise RuntimeError(f'{name} requires an incompatible {target} version')
+print(json.dumps(compatible))
+'''
+
+
+def _check_layerstyle_opencv(py_bin: str, env: dict, requirement: str) -> set[tuple[str, str]]:
+    wheel = requirement.split('==', 1)[0]
+    try:
+        probe = subprocess.run(
+            [py_bin, '-c', _LAYERSTYLE_OPENCV_PROBE, requirement, *sorted(_OPENCV_VARIANTS - {wheel})],
+            env=env, capture_output=True, text=True, timeout=60,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise RuntimeError(f'LayerStyle OpenCV verification could not run: {type(exc).__name__}') from exc
+    if probe.returncode:
+        detail = SECRET.sub(b'[redacted]', probe.stderr.encode()).decode(errors='replace').strip()
+        raise RuntimeError(f'LayerStyle OpenCV verification failed ({requirement}): {detail[-600:]}')
+    return {tuple(pair) for pair in json.loads(probe.stdout)}
+
+
 def _is_protected_dist(name: str) -> bool:
     norm = _norm_dist_name(name)
     return norm in {'torch', 'torchvision', 'torchaudio', 'triton'} or norm.startswith('nvidia-')
@@ -787,7 +868,33 @@ def _venv_dist_names(venv_dir: Path | None) -> set[str]:
     return names
 
 
-def _run_pip_check(py_bin: str, env: dict, venv_dir: Path | None, *, timeout: int | None = None) -> tuple[bool, str]:
+def _install_layerstyle_opencv(py_bin: str, env: dict, venv_dir: Path, requirement: str) -> None:
+    pip = [py_bin, '-m', 'pip', '--disable-pip-version-check']
+    with tempfile.TemporaryDirectory(prefix='studio-opencv-') as directory:
+        _run_opencv_pip([*pip, 'download', '--only-binary=:all:', '--no-deps', '--dest', directory, requirement], env)
+        wheels = list(Path(directory).glob('*.whl'))
+        if len(wheels) != 1:
+            raise RuntimeError('Expected one wheel for the pinned LayerStyle OpenCV package')
+        installed = sorted(_venv_dist_names(venv_dir) & _OPENCV_VARIANTS)
+        if installed:
+            _run_opencv_pip([*pip, 'uninstall', '-y', *installed], env)
+        _run_opencv_pip([*pip, 'install', '--no-index', '--no-deps', str(wheels[0])], env)
+
+
+def _run_opencv_pip(command: list[str], env: dict) -> None:
+    try:
+        result = subprocess.run(command, env=env, capture_output=True, text=True, timeout=180)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise RuntimeError(f'LayerStyle OpenCV {command[4]} could not finish: {type(exc).__name__}') from exc
+    if result.returncode:
+        detail = SECRET.sub(b'[redacted]', result.stderr.encode()).decode(errors='replace').strip()
+        raise RuntimeError(f'LayerStyle OpenCV {command[4]} failed: {detail[-600:]}')
+
+
+def _run_pip_check(
+    py_bin: str, env: dict, venv_dir: Path | None, *,
+    timeout: int | None = None, opencv_aliases: set[tuple[str, str]] | None = None,
+) -> tuple[bool, str]:
     kwargs = {'env': env, 'capture_output': True, 'text': True}
     if timeout is not None:
         kwargs['timeout'] = timeout
@@ -800,8 +907,13 @@ def _run_pip_check(py_bin: str, env: dict, venv_dir: Path | None, *, timeout: in
         return False, raw_output
     fatal: list[str] = []
     ignored_system: list[str] = []
+    accepted_opencv = False
     for line in raw_output.splitlines():
         stripped = line.strip()
+        alias_match = _OPENCV_PIP_CONFLICT_RE.match(stripped) if opencv_aliases else None
+        if alias_match and tuple(map(_norm_dist_name, alias_match.groups())) in opencv_aliases:
+            accepted_opencv = True
+            continue
         if not stripped:
             continue
         match = _PIP_CHECK_CONFLICT_RE.match(stripped)
@@ -815,13 +927,14 @@ def _run_pip_check(py_bin: str, env: dict, venv_dir: Path | None, *, timeout: in
             ignored_system.append(stripped)
     if fatal:
         return False, '\n'.join(fatal)
-    if not ignored_system:
+    if not ignored_system and not accepted_opencv:
         return False, raw_output or 'pip check exited non-zero without diagnostics'
-    print(
-        f'[studio-native] Ignored {len(ignored_system)} unrelated system-site pip check conflict(s): '
-        + '; '.join(ignored_system[:5]),
-        flush=True,
-    )
+    if ignored_system:
+        print(
+            f'[studio-native] Ignored {len(ignored_system)} unrelated system-site pip check conflict(s): '
+            + '; '.join(ignored_system[:5]),
+            flush=True,
+        )
     return True, ''
 
 
@@ -1108,13 +1221,16 @@ class Persistence:
 
     def _dependency_key(self, plugins: list[dict], protected: dict) -> str:
         import platform
-        return digest({
+        spec = {
             'plugins': plugins,
             'python': sys.version,
             'platform': platform.platform(),
             'gpu': protected,
             'comfy': (self.comfy / '.git' / 'HEAD').read_text() if (self.comfy / '.git' / 'HEAD').exists() else '',
-        })
+        }
+        if opencv := _layerstyle_opencv(plugins):
+            spec['layerstyle_opencv'] = opencv
+        return digest(spec)
 
     def _write_install_notes(self, plugins: list[dict]) -> None:
         notes = []
@@ -1151,11 +1267,19 @@ class Persistence:
             return None
         protected = protect_environment(self.root)
         key = self._dependency_key(plugins, protected)
-        if read(self.root / 'plugin-dependencies.json', {}).get('key') == key:
-            return key
         env = self._python_env()
         py_bin = self._python_bin()
         vdir = self._resolved_venv_dir()
+        opencv = _layerstyle_opencv(plugins) if vdir is not None else None
+        if read(self.root / 'plugin-dependencies.json', {}).get('key') == key:
+            if not opencv:
+                return key
+            try:
+                _check_layerstyle_opencv(py_bin, env, opencv)
+            except RuntimeError:
+                pass  # An installer may have overwritten cv2 since the dependency stamp.
+            else:
+                return key
         if env_flag('NATIVE_BATCH_PLUGIN_PIP', True):
             arch_list = _detected_cuda_arch_list()
             if arch_list:
@@ -1249,6 +1373,14 @@ class Persistence:
                 (self.root / 'plugin-dependencies.log').write_text(log)
                 (self.root / 'plugin-dependencies.log').chmod(0o600)
                 raise RuntimeError(error['error'] + ': ' + error['detail'])
+        opencv_aliases = None
+        if opencv:
+            try:
+                opencv_aliases = _check_layerstyle_opencv(py_bin, env, opencv)
+            except RuntimeError:
+                _install_layerstyle_opencv(py_bin, env, vdir, opencv)
+                opencv_aliases = _check_layerstyle_opencv(py_bin, env, opencv)
+            print(f'[studio-native] Verified LayerStyle guidedFilter ({opencv})', flush=True)
         after = protect_environment(self.root)
         if protected != after:
             raise RuntimeError('Plugin installer changed protected PyTorch/CUDA packages; recreate runtime')
@@ -1256,7 +1388,8 @@ class Persistence:
             for entry in vsite.iterdir():
                 if _is_protected_site_top_name(entry.name, vsite):
                     raise RuntimeError(f'Plugin installer overrode protected package in venv: {entry.name}')
-        pip_ok, pip_detail = _run_pip_check(py_bin, env, vdir)
+        pip_check_kwargs = {'opencv_aliases': opencv_aliases} if opencv_aliases else {}
+        pip_ok, pip_detail = _run_pip_check(py_bin, env, vdir, **pip_check_kwargs)
         if not pip_ok:
             error = {'plugins': [p['path'] for p in plugins], 'error': 'Python dependency compatibility check failed',
                      'detail': SECRET.sub(b'[redacted]', pip_detail.encode()).decode(errors='replace')[-3000:]}
@@ -1637,6 +1770,8 @@ def compute_env_cache_key(
         'manager_req_sha': manager_req_sha,
         'plugin_deps_sha': plugin_deps_sha,
     }
+    if opencv := _layerstyle_opencv(plugins):
+        spec['layerstyle_opencv'] = opencv
     spec_sha = digest(spec)
     py_tag = f'py{sys.version_info.major}{sys.version_info.minor}'
     key = f'native-env-v{_ENV_CACHE_SCHEMA}-{commit[:12]}-{py_tag}-img{base_pkg_sha[:12]}-gpu{gpu_tag[:12]}-deps{spec_sha[:16]}'
@@ -1893,7 +2028,11 @@ def try_restore_env_cache(
             vbin = str(resolved_venv / 'bin')
             parts = [p for p in check_env.get('PATH', '').split(os.pathsep) if p and p != vbin]
             check_env['PATH'] = os.pathsep.join([vbin, *parts])
-        pip_ok, pip_detail = _run_pip_check(py_bin, check_env, resolved_venv, timeout=60)
+        pip_check_kwargs = {}
+        if opencv := key_info['spec'].get('layerstyle_opencv'):
+            aliases = _check_layerstyle_opencv(py_bin, check_env, opencv)
+            pip_check_kwargs['opencv_aliases'] = aliases
+        pip_ok, pip_detail = _run_pip_check(py_bin, check_env, resolved_venv, timeout=60, **pip_check_kwargs)
         if not pip_ok:
             raise RuntimeError('env-cache failed pip check: ' + pip_detail[:500])
         print(

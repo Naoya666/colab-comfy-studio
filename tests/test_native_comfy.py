@@ -1608,6 +1608,15 @@ def test_native_env_cache_key_roundtrip_and_corrupt_rollback(monkeypatch, tmp_pa
     k3 = cache_key(comfy, "a" * 40, "gpu_l4_89", nodes, np.inventory(nodes))
     assert k3["key"] != k1["key"]
 
+    (nodes / "comfyui_layerstyle").mkdir()
+    (nodes / "comfyui_layerstyle" / "__init__.py").write_text("NODE_CLASS_MAPPINGS = {}\n")
+    plugins_with_layerstyle = np.inventory(nodes)
+    k3 = cache_key(comfy, "a" * 40, "gpu_l4_89", nodes, plugins_with_layerstyle)
+    assert k3["spec"]["layerstyle_opencv"] == np._LAYERSTYLE_OPENCV
+    with monkeypatch.context() as patch:
+        patch.setattr(np, "_LAYERSTYLE_OPENCV", "opencv-contrib-python==0.0.0")
+        assert cache_key(comfy, "a" * 40, "gpu_l4_89", nodes, plugins_with_layerstyle)["key"] != k3["key"]
+
     # Roundtrip pack -> upload -> restore on clean site-packages, plus rollback on failed pip check
     drive_env = tmp_path / "drive_env"
     drive_env.mkdir()
@@ -1661,7 +1670,14 @@ def test_native_env_cache_key_roundtrip_and_corrupt_rollback(monkeypatch, tmp_pa
 
     monkeypatch.setattr(np, "protect_environment", lambda r: {"torch": "2.8.0"})
     pip_check_rc = [0]
+    opencv_ok = [False]
     orig_run = np.subprocess.run
+
+    def check_opencv(py_bin, env, requirement):
+        assert requirement == np._LAYERSTYLE_OPENCV
+        if not opencv_ok[0]:
+            raise RuntimeError("guidedFilter missing")
+        return {("ultralytics", "opencv-python")}
 
     def fake_run(args, *a, **kw):
         if len(args) >= 3 and args[1:4] == ["-m", "pip", "check"]:
@@ -1669,6 +1685,12 @@ def test_native_env_cache_key_roundtrip_and_corrupt_rollback(monkeypatch, tmp_pa
         return orig_run(args, *a, **kw)
 
     monkeypatch.setattr(np.subprocess, "run", fake_run)
+    monkeypatch.setattr(np, "_check_layerstyle_opencv", check_opencv)
+
+    assert np.try_restore_env_cache(tmp_path / "fresh_root", site_fresh, k3, {"torch": "2.8.0"}, remote) is False
+    assert (site_fresh / "old_pkg" / "__init__.py").is_file()
+    assert not (site_fresh / "sam2").exists()
+    opencv_ok[0] = True
 
     # First simulate pip check failure -> must roll back site_fresh untouched!
     pip_check_rc[0] = 1
