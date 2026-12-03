@@ -5,12 +5,20 @@ const MAX_CHUNKS = 10000;
 export type ExtractedWorkflow = {
   workflow?: Record<string, unknown>;
   prompt?: Record<string, unknown>;
+  parameters?: string;
   metadata?: Array<{keyword:string; text:string}>;
   warnings: string[];
   node_count: number;
   node_types: string[];
   model_files: string[];
+  image_width?: number;
+  image_height?: number;
+  file_size?: number;
 };
+
+export interface ExtractPngOptions {
+  allowParametersOnly?: boolean;
+}
 const object = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
 const utf8 = (v: Uint8Array) => new TextDecoder('utf-8', { fatal: true }).decode(v);
 const ascii = (v: Uint8Array) => Array.from(v, c => String.fromCharCode(c)).join('');
@@ -150,13 +158,14 @@ async function inflate(bytes: Uint8Array, limit: number): Promise<Uint8Array> {
   for (const chunk of chunks) { out.set(chunk, offset); offset += chunk.length; }
   return out;
 }
-export async function extractPng(bytes: Uint8Array): Promise<ExtractedWorkflow> {
+export async function extractPng(bytes: Uint8Array, options?: ExtractPngOptions): Promise<ExtractedWorkflow> {
   if (bytes.length > MAX_IMAGE) throw new Error('图片不能超过 32 MiB');
   if (ascii(bytes.subarray(0, 8)) !== '\x89PNG\r\n\x1a\n') throw new Error('请选择 PNG 原图，不支持此文件格式');
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const texts = new Map<string, string>();
   const metadata: Array<{keyword:string; text:string}> = [];
   let offset = 8, chunks = 0, total = 0, compressed = 0, ended = false, imageData = false;
+  let imageWidth = 0, imageHeight = 0;
   while (offset < bytes.length) {
     if (++chunks > MAX_CHUNKS || offset + 12 > bytes.length) throw new Error('PNG 损坏或数据块过多');
     const length = view.getUint32(offset);
@@ -166,8 +175,12 @@ export async function extractPng(bytes: Uint8Array): Promise<ExtractedWorkflow> 
     if (crc32(bytes.subarray(offset + 4, offset + 8 + length)) !== view.getUint32(offset + 8 + length)) throw new Error('PNG 校验失败，文件可能损坏');
     if (chunks === 1 && (kind !== 'IHDR' || length !== 13)) throw new Error('PNG 缺少有效文件头');
     if (kind === 'IHDR') {
-      if (chunks !== 1 || !view.getUint32(offset + 8) || !view.getUint32(offset + 12)) throw new Error('PNG 文件头无效');
-      if (view.getUint32(offset + 8) * view.getUint32(offset + 12) > 100_000_000) throw new Error('图片像素超过限制');
+      const w = view.getUint32(offset + 8);
+      const h = view.getUint32(offset + 12);
+      if (chunks !== 1 || !w || !h) throw new Error('PNG 文件头无效');
+      if (w * h > 100_000_000) throw new Error('图片像素超过限制');
+      imageWidth = w;
+      imageHeight = h;
     }
     if (kind === 'IDAT') imageData = true;
     if (['tEXt', 'iTXt', 'zTXt'].includes(kind)) {
@@ -208,7 +221,19 @@ export async function extractPng(bytes: Uint8Array): Promise<ExtractedWorkflow> 
     }
   }
   if (!ended) throw new Error('PNG 文件不完整');
-  const result: ExtractedWorkflow = { metadata, warnings: [], node_count: 0, node_types: [], model_files: [] };
+  const result: ExtractedWorkflow = {
+    metadata,
+    warnings: [],
+    node_count: 0,
+    node_types: [],
+    model_files: [],
+    image_width: imageWidth,
+    image_height: imageHeight,
+    file_size: bytes.length,
+  };
+  if (texts.has('parameters')) {
+    result.parameters = texts.get('parameters');
+  }
   for (const key of ['workflow', 'prompt'] as const) {
     if (!texts.has(key)) continue;
     try {
@@ -222,7 +247,16 @@ export async function extractPng(bytes: Uint8Array): Promise<ExtractedWorkflow> 
     } catch (e) { result.warnings.push(`${key} 无效：${e instanceof Error ? e.message : 'JSON 格式错误'}`); }
   }
   if (!result.workflow && !result.prompt) {
-    throw new Error(result.warnings.join('；') || (texts.has('parameters') ? '检测到 A1111 / Forge parameters，不包含完整 ComfyUI 节点工作流' : '没有找到 ComfyUI 元数据。图片可能被社交平台压缩或转码，请选择 PNG 原图'));
+    if (result.warnings.length) {
+      throw new Error(result.warnings.join('；'));
+    }
+    if (texts.has('parameters')) {
+      if (options?.allowParametersOnly) {
+        return result;
+      }
+      throw new Error('检测到 A1111 / Forge parameters，不包含完整 ComfyUI 节点工作流');
+    }
+    throw new Error('没有找到 ComfyUI 元数据。图片可能被社交平台压缩或转码，请选择 PNG 原图');
   }
   if (!result.prompt) result.warnings.push('仅有可视化 workflow，无法可靠自动转换为 API prompt；运行前需要提供 API 格式。');
   const nodes = result.prompt ? Object.values(result.prompt) : result.workflow!.nodes as unknown[];
@@ -230,6 +264,11 @@ export async function extractPng(bytes: Uint8Array): Promise<ExtractedWorkflow> 
   result.node_count = nodes.length;
   result.node_types = [...new Set(nodes.filter(object).map(n => String(n.class_type || n.type)))].sort();
   // Filename discovery is only a hint, never a download source or installation instruction.
+  result.model_files = collectModelFileHints(result.workflow, result.prompt);
+  return result;
+}
+
+function collectModelFileHints(workflow?: Record<string, unknown>, prompt?: Record<string, unknown>): string[] {
   const files = new Set<string>();
   const walk = (value: unknown, depth = 0) => {
     if (depth > 64) throw new Error('元数据嵌套过深');
@@ -240,7 +279,61 @@ export async function extractPng(bytes: Uint8Array): Promise<ExtractedWorkflow> 
     else if (Array.isArray(value)) value.forEach(v => walk(v, depth + 1));
     else if (object(value)) Object.values(value).forEach(v => walk(v, depth + 1));
   };
-  walk(result.workflow); walk(result.prompt);
-  result.model_files = [...files].sort();
-  return result;
+  walk(workflow);
+  walk(prompt);
+  return [...files].sort();
+}
+
+function isVisualWorkflowPayload(value: unknown): boolean {
+  if (!object(value) || !Array.isArray(value.nodes)) return false;
+  if (value.links !== undefined && !Array.isArray(value.links)) return false;
+  return value.nodes.every(
+    (n) => object(n) && (typeof n.id === 'number' || typeof n.id === 'string') && typeof n.type === 'string',
+  );
+}
+
+function isApiPromptPayload(value: unknown): boolean {
+  if (!object(value)) return false;
+  const entries = Object.values(value);
+  if (!entries.length) return false;
+  return entries.every((n) => object(n) && typeof n.class_type === 'string' && object(n.inputs));
+}
+
+/** Normalize a plain ComfyUI visual/API JSON (or { workflow, prompt } wrapper) into ExtractedWorkflow for inspection. */
+export function extractPlainComfyWorkflow(
+  parsed: Record<string, unknown>,
+  options?: { fileSize?: number; warnings?: string[] },
+): ExtractedWorkflow {
+  let workflow: Record<string, unknown> | undefined;
+  let prompt: Record<string, unknown> | undefined;
+
+  if (isVisualWorkflowPayload(parsed)) {
+    workflow = parsed;
+  } else if (isApiPromptPayload(parsed)) {
+    prompt = parsed;
+  } else {
+    if (object(parsed.workflow) && isVisualWorkflowPayload(parsed.workflow)) {
+      workflow = parsed.workflow;
+    }
+    if (object(parsed.prompt) && isApiPromptPayload(parsed.prompt)) {
+      prompt = parsed.prompt;
+    }
+  }
+
+  if (!workflow && !prompt) {
+    throw new Error('不是有效的 ComfyUI 工作流或 API Prompt JSON');
+  }
+
+  const nodes = prompt ? Object.values(prompt) : (workflow!.nodes as unknown[]);
+  if (nodes.length > 10000) throw new Error('节点数量超过 10000 限制');
+
+  return {
+    workflow,
+    prompt,
+    warnings: [...(options?.warnings || [])],
+    node_count: nodes.length,
+    node_types: [...new Set(nodes.filter(object).map((n) => String(n.class_type || n.type)))].sort(),
+    model_files: collectModelFileHints(workflow, prompt),
+    file_size: options?.fileSize,
+  };
 }

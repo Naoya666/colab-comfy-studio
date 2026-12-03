@@ -176,6 +176,12 @@ export interface StoredInspectorState {
   importedMap: Record<string, string>;
 }
 
+export interface PendingWorkflowDependencyInspect {
+  label: string;
+  payload: Record<string, unknown>;
+  extraWarnings?: string[];
+}
+
 const WORKFLOW_INSPECT_SESSION_KEY = 'studio-model-library-workflow-inspect-v1';
 
 const DEFAULT_STORED_INSPECTOR_STATE: StoredInspectorState = {

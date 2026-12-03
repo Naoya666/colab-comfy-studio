@@ -77,6 +77,7 @@ import {
   type Catalog,
   type DependencyRecord,
   type LibraryModel,
+  type PendingWorkflowDependencyInspect,
 } from './lib/model-library';
 import { useDesktopLayout } from './lib/desktop-layout';
 import { useBodyScrollLock } from './lib/modal-scroll-lock';
@@ -114,6 +115,7 @@ export default function App() {
   const [loggedIn, setLoggedIn] = useState(isLoggedIn());
   const [tab, setTab] = useState<MainTab>(initialRoute.tab);
   const [assetsSubTab, setAssetsSubTab] = useState<AssetsSubTab>(initialRoute.assetsSubTab);
+  const [pendingModelInspect, setPendingModelInspect] = useState<PendingWorkflowDependencyInspect | null>(null);
   const [creationApiOpen, setCreationApiOpen] = useState(initialRoute.creationApiOpen);
   const [focusTransferTarget, setFocusTransferTarget] = useState<TransferFocusTarget | null>(null);
   const [adminRole, setAdminRole] = useState(false);
@@ -1493,6 +1495,13 @@ export default function App() {
         onNativeAssetUpdated={(updated) => gs.patchNativeOutputs([updated])}
         onImportNativeReference={gs.importNativeRef}
         onImportWorkflowBundle={async (bundle) => { await importWorkflow(bundle); }}
+        onInspectWorkflowModels={(handoff) => {
+          setPendingModelInspect(handoff);
+          writeStoredWorkflowInspect({ ...readStoredWorkflowInspect(), open: true });
+          gs.closeViewers();
+          setAssetsSubTab('models');
+          setTab('资产');
+        }}
         onDeleteNative={gs.setConfirmDeleteNative}
       />
     </Suspense>
@@ -1898,7 +1907,8 @@ export default function App() {
                   workflows={workflows}
                   onImport={(bundle) => importWorkflow(bundle)}
                   onExport={(wf) => exportWorkflow(wf)}
-                  onOpenModelLibrary={() => {
+                  onOpenModelLibrary={(handoff) => {
+                    if (handoff) setPendingModelInspect(handoff);
                     writeStoredWorkflowInspect({ ...readStoredWorkflowInspect(), open: true });
                     setAssetsSubTab('models');
                   }}
@@ -1943,7 +1953,11 @@ export default function App() {
                 />
               </>
             ) : (
-              <ModelLibraryPage accounts={accountsLoaded ? accounts : undefined} />
+              <ModelLibraryPage
+                accounts={accountsLoaded ? accounts : undefined}
+                pendingInspect={pendingModelInspect}
+                onConsumePendingInspect={() => setPendingModelInspect(null)}
+              />
             )}
           </section>
         )}

@@ -139,7 +139,7 @@ def _inflate_bounded(payload: bytes, limit: int) -> bytes:
         raise ModelError("PNG 压缩元数据损坏，无法解压") from exc
 
 
-def extract_png_workflow(data: bytes) -> dict:
+def extract_png_workflow(data: bytes, *, allow_parameters_only: bool = False) -> dict:
     """Bounded, pure-Python PNG metadata extraction matching web/src/lib/png-workflow.ts."""
     if len(data) > MAX_PNG_BYTES:
         raise ModelError("图片不能超过 32 MiB")
@@ -154,6 +154,8 @@ def extract_png_workflow(data: bytes) -> dict:
     compressed_text = 0
     ended = False
     image_data = False
+    image_width = 0
+    image_height = 0
     data_len = len(data)
 
     while offset < data_len:
@@ -178,6 +180,7 @@ def extract_png_workflow(data: bytes) -> dict:
                 raise ModelError("PNG 文件头无效")
             if width * height > MAX_PNG_PIXELS:
                 raise ModelError("图片像素超过限制")
+            image_width, image_height = width, height
         if kind == "IDAT":
             image_data = True
         if kind in {"tEXt", "iTXt", "zTXt"}:
@@ -242,7 +245,12 @@ def extract_png_workflow(data: bytes) -> dict:
         "node_count": 0,
         "node_types": [],
         "model_files": [],
+        "image_width": image_width,
+        "image_height": image_height,
+        "file_size": data_len,
     }
+    if "parameters" in texts:
+        result["parameters"] = texts["parameters"]
     for key in ("workflow", "prompt"):
         if key not in texts:
             continue
@@ -280,6 +288,8 @@ def extract_png_workflow(data: bytes) -> dict:
         if result["warnings"]:
             raise ModelError("；".join(result["warnings"]))
         if "parameters" in texts:
+            if allow_parameters_only:
+                return result
             raise ModelError("检测到 A1111 / Forge parameters，不包含完整 ComfyUI 节点工作流")
         raise ModelError("没有找到 ComfyUI 元数据。图片可能被社交平台压缩或转码，请提供 PNG 原图链接")
 
@@ -431,7 +441,7 @@ def _download_bounded(http: SourceHTTP, url: str) -> tuple[str, bytes, str, str]
         raise _translate_http_error(exc) from None
 
 
-def fetch_workflow_source(http: SourceHTTP, raw_url: str) -> dict:
+def fetch_workflow_source(http: SourceHTTP, raw_url: str, *, allow_parameters_only: bool = False) -> dict:
     """Fetch and parse a remote HTTPS workflow JSON or PNG file into structured data."""
     primary_url, fallback_url, note = normalize_workflow_url(raw_url)
     try:
@@ -444,7 +454,7 @@ def fetch_workflow_source(http: SourceHTTP, raw_url: str) -> dict:
             raise
 
     if kind == "png":
-        extraction = extract_png_workflow(data)
+        extraction = extract_png_workflow(data, allow_parameters_only=allow_parameters_only)
         return {
             "kind": "png",
             "source_name": source_name,
@@ -464,6 +474,7 @@ def fetch_workflow_source(http: SourceHTTP, raw_url: str) -> dict:
         "kind": "json",
         "source_name": source_name,
         "source_host": source_host,
+        "file_size": len(data),
         **({"note": note} if note else {}),
         **({"warnings": ["JSON 包含非标准数值（NaN/Infinity），已自动转换为 null"]} if had_non_finite else {}),
         "payload": parsed,

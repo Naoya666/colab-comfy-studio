@@ -26,6 +26,7 @@ import {
   type Dependency,
   type LibraryModel,
   type ModelTask,
+  type PendingWorkflowDependencyInspect,
   type ReconciledDependency,
   type ResolvedModelFile,
   type StoredInspectorState,
@@ -428,6 +429,8 @@ export function WorkflowDependencyInspector({
   models,
   tasks,
   availableTypes,
+  pendingInspect,
+  onConsumePendingInspect,
   onStateChange,
   onClose,
   onRefreshLibrary,
@@ -441,6 +444,8 @@ export function WorkflowDependencyInspector({
   models: LibraryModel[];
   tasks: ModelTask[];
   availableTypes: string[];
+  pendingInspect?: PendingWorkflowDependencyInspect | null;
+  onConsumePendingInspect?: () => void;
   onStateChange: (patch: Partial<StoredInspectorState>) => void;
   onClose: () => void;
   onRefreshLibrary: () => Promise<void>;
@@ -452,10 +457,49 @@ export function WorkflowDependencyInspector({
   const [error, setError] = useState('');
   const [filter, setFilter] = useState<InspectFilter>('all');
   const [previewOpen, setPreviewOpen] = useState(false);
+  const onStateChangeRef = useRef(onStateChange);
+  onStateChangeRef.current = onStateChange;
+  const onConsumeRef = useRef(onConsumePendingInspect);
+  onConsumeRef.current = onConsumePendingInspect;
 
   useEffect(() => {
-    if (!result) setShowDropzone(true);
-  }, [result]);
+    if (!result && !busy) setShowDropzone(true);
+  }, [result, busy]);
+
+  useEffect(() => {
+    if (!open || !pendingInspect) return;
+    const handoff = pendingInspect;
+    onConsumeRef.current?.();
+    let cancelled = false;
+    setBusy(true);
+    setError('');
+    setShowDropzone(false);
+    void inspectWorkflowDependencies(handoff.payload)
+      .then((inspected) => {
+        if (cancelled) return;
+        const mergedWarnings = [...(handoff.extraWarnings || []), ...(inspected.warnings || [])];
+        const resolvedLabel = handoff.label || inspected.source_name || inspected.source_host || '远程工作流';
+        onStateChangeRef.current({
+          open: true,
+          fileName: resolvedLabel,
+          result: { ...inspected, warnings: mergedWarnings },
+          importedMap: {},
+        });
+        setShowDropzone(false);
+        setFilter('all');
+      })
+      .catch((cause) => {
+        if (cancelled) return;
+        setError(apiMessage(cause));
+        setShowDropzone(true);
+      })
+      .finally(() => {
+        if (!cancelled) setBusy(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [open, pendingInspect]);
 
   const catalogIndex = useMemo(() => buildCatalogIndex(models, tasks), [models, tasks]);
 
@@ -643,6 +687,14 @@ export function WorkflowDependencyInspector({
           onSubmitUrl={handleUrlSubmit}
           onSubmitPaste={handlePasteSubmit}
         />
+      )}
+
+      {busy && !showDropzone && (
+        <div className={styles.depInfoStrip} role="status">
+          <p className="muted small">
+            <Loader2 size={13} className={styles.spin} aria-hidden /> 正在检测工作流模型依赖并与模型库比对…
+          </p>
+        </div>
       )}
 
       {error && <p role="alert" className="status error">{error}</p>}

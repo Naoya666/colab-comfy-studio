@@ -39,6 +39,7 @@ import {
   type ModelTask,
   type ModelTransferInstance,
   type ModelTransferSettings,
+  type PendingWorkflowDependencyInspect,
   type SessionAddedModel,
 } from '../lib/model-library';
 import { useSmartPoll } from '../lib/smart-poll';
@@ -80,7 +81,15 @@ const COMPACT_STATUS_LABEL: Record<string, string> = {
 
 export { ModelLibrarySettingsDialog, ModelSourceSettings, ModelStorageSettings } from '../components/ModelLibrarySettings';
 
-export function ModelLibraryPage({ accounts }: { accounts?: ModelStorageAccountOption[] } = {}) {
+export function ModelLibraryPage({
+  accounts,
+  pendingInspect,
+  onConsumePendingInspect,
+}: {
+  accounts?: ModelStorageAccountOption[];
+  pendingInspect?: PendingWorkflowDependencyInspect | null;
+  onConsumePendingInspect?: () => void;
+} = {}) {
   const [catalog, setCatalog] = useState<Catalog | null>(null);
   const [tasks, setTasks] = useState<ModelTask[]>([]);
   const [transferSettings, setTransferSettings] = useState<ModelTransferSettings | null>(null);
@@ -580,13 +589,15 @@ export function ModelLibraryPage({ accounts }: { accounts?: ModelStorageAccountO
       )}
 
       <WorkflowDependencyInspector
-        open={inspector.open}
+        open={inspector.open || Boolean(pendingInspect)}
         fileName={inspector.fileName}
         result={inspector.result}
         importedMap={inspector.importedMap}
         models={allItems}
         tasks={tasks}
         availableTypes={availableTypes}
+        pendingInspect={pendingInspect}
+        onConsumePendingInspect={onConsumePendingInspect}
         onStateChange={updateInspector}
         onClose={() => updateInspector({ open: false })}
         onRefreshLibrary={refresh}

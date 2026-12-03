@@ -18,6 +18,8 @@ import { paramRows, promptCompositionRows } from '../lib/job-detail-copy';
 import { useBodyScrollLock } from '../lib/modal-scroll-lock';
 import { bytesLabel } from '../lib/model-library';
 import { extractPng, MAX_IMAGE, type ExtractedWorkflow } from '../lib/png-workflow';
+import type { PendingWorkflowDependencyInspect } from '../lib/model-library';
+import { WorkflowInspectModal } from './WorkflowInspectModal';
 import { GalleryDownloadButton } from './GalleryDownloadButton';
 import { JsonCodeBlock } from './JsonCodeBlock';
 import { ImgBedAssetModal } from './ImgBedAssetModal';
@@ -66,6 +68,7 @@ export function GalleryViewer({
   onNativeAssetUpdated,
   onImportNativeReference,
   onImportWorkflowBundle,
+  onInspectWorkflowModels,
   onDeleteNative,
 }: {
   item: ViewerItem;
@@ -93,12 +96,12 @@ export function GalleryViewer({
   onNativeAssetUpdated?: (asset: NativeOutputAsset) => void;
   onImportNativeReference?: (asset: NativeOutputAsset) => Promise<void>;
   onImportWorkflowBundle?: (bundleJson: string) => Promise<void>;
+  onInspectWorkflowModels?: (handoff: PendingWorkflowDependencyInspect) => void;
   onDeleteNative?: (asset: NativeOutputAsset) => void;
 }) {
   const [extracting, setExtracting] = useState(false);
   const [extracted, setExtracted] = useState<ExtractedWorkflow | null>(null);
   const [extractError, setExtractError] = useState('');
-  const [selectedJson, setSelectedJson] = useState<'workflow' | 'prompt'>('workflow');
   const [importingDraft, setImportingDraft] = useState(false);
   const [imgbedModalOpen, setImgbedModalOpen] = useState(false);
   const [pullingLocal, setPullingLocal] = useState(false);
@@ -528,24 +531,13 @@ export function GalleryViewer({
         throw new Error('图片超过 32 MiB，暂不支持在线解析工作流');
       }
       const bytes = await fetchNativeOutputBytes(item.asset.content_url);
-      const parsed = await extractPng(bytes);
+      const parsed = await extractPng(bytes, { allowParametersOnly: true });
       setExtracted(parsed);
-      setSelectedJson(parsed.workflow ? 'workflow' : 'prompt');
     } catch (cause) {
       setExtractError(apiMessage(cause));
     } finally {
       setExtracting(false);
     }
-  }
-
-  function downloadExtracted(key: 'workflow' | 'prompt') {
-    if (!extracted?.[key]) return;
-    const blobUrl = URL.createObjectURL(new Blob([JSON.stringify(extracted[key], null, 2)], { type: 'application/json' }));
-    const link = document.createElement('a');
-    link.href = blobUrl;
-    link.download = `${title.replace(/\.png$/i, '')}-${key}.json`;
-    link.click();
-    setTimeout(() => URL.revokeObjectURL(blobUrl), 1000);
   }
 
   async function importExtractedDraft() {
@@ -565,6 +557,7 @@ export function GalleryViewer({
         },
       });
       await onImportWorkflowBundle(payload);
+      setExtracted(null);
     } finally {
       setImportingDraft(false);
     }
@@ -1022,53 +1015,22 @@ export function GalleryViewer({
 
       {!isExpanded && extractError && <p className="status error" role="alert">{extractError}</p>}
 
-      {!isExpanded && extracted && (
-        <div className={styles.inlinePanel} aria-label="PNG 工作流提取结果">
-          <div className={styles.cardHead}>
-            <strong>已提取 ComfyUI 工作流</strong>
-            <span className="pill">{extracted.node_count} 节点</span>
-          </div>
-          <p className="muted small">
-            workflow：{extracted.workflow ? '已检测' : '未检测'} · API prompt：{extracted.prompt ? '已检测' : '未检测'}
-          </p>
-          {extracted.model_files.length > 0 && (
-            <p className="small">模型文件线索：{extracted.model_files.join('、')}</p>
-          )}
-          {extracted.warnings.map((w) => <p key={w} className="status">{w}</p>)}
-          <div className="actions">
-            {(['workflow', 'prompt'] as const).filter((k) => extracted[k]).map((k) => (
-              <button key={k} type="button" className="button secondary small" onClick={() => downloadExtracted(k)}>
-                下载 {k}.json
-              </button>
-            ))}
-            <button
-              type="button"
-              className="button secondary small"
-              onClick={async () => {
-                const payload = extracted[selectedJson] ? JSON.stringify(extracted[selectedJson], null, 2) : '';
-                try {
-                  await navigator.clipboard.writeText(payload);
-                  onToast('已复制工作流 JSON', 'success');
-                } catch {
-                  onToast('无法访问剪贴板，请手动下载 JSON', 'error');
-                }
-              }}
-            >
-              <Copy size={13} aria-hidden />复制 JSON
-            </button>
-            {onImportWorkflowBundle && (
-              <button
-                type="button"
-                className="button small"
-                disabled={importingDraft}
-                onClick={() => void importExtractedDraft()}
-              >
-                {importingDraft ? '导入中…' : '导入为待配置草稿'}
-              </button>
-            )}
-          </div>
-        </div>
-      )}
+      <WorkflowInspectModal
+        open={Boolean(extracted)}
+        label={title}
+        extracted={extracted}
+        thumbUrl={isImage ? mediaSrc : undefined}
+        canImportDraft={Boolean(extracted && (extracted.workflow || extracted.prompt) && onImportWorkflowBundle)}
+        draftUnavailableReason={
+          extracted && !extracted.workflow && !extracted.prompt
+            ? '检测到 A1111 / Forge 参数图（不含 ComfyUI 节点图），仅供查看与复制提示词和生成参数。'
+            : undefined
+        }
+        importing={importingDraft}
+        onClose={() => setExtracted(null)}
+        onImportDraft={onImportWorkflowBundle ? () => void importExtractedDraft() : undefined}
+        onInspectModels={onInspectWorkflowModels}
+      />
 
       {error && <p className="status error" role="alert">{error}</p>}
 

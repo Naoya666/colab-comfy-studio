@@ -526,3 +526,54 @@ def test_non_finite_floats_in_png_and_remote_json_are_sanitized_for_json_respons
     inspect_json = r_inspect_json.json()["data"]
     assert any(d["reference"] == "flux_dev_fp8.safetensors" for d in inspect_json["dependencies"])
     assert any("非标准数值" in w for w in inspect_json["warnings"])
+
+
+def test_http_workflows_fetch_url_allow_preview_supports_plain_comfyui_and_a1111_png(http_client, monkeypatch):
+    c, _repo = http_client
+    a1111_text = "1girl, solo\nNegative prompt: blurry\nSteps: 20, Sampler: Euler, CFG scale: 7, Seed: 123, Size: 512x512"
+    a1111_png = _make_png(_png_text("parameters", a1111_text))
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/plain.json":
+            return httpx.Response(200, json=SAMPLE_VISUAL)
+        if request.url.path == "/a1111.png":
+            return httpx.Response(200, content=a1111_png, headers={"content-type": "image/png"})
+        return httpx.Response(404)
+
+    monkeypatch.setattr(
+        "app.gpu.model_library.SourceHTTP",
+        lambda tokens=None: _mock_http(handler, tokens=tokens),
+    )
+
+    # Preview mode returns plain ComfyUI workflow JSON payload cleanly instead of 422
+    r_plain = c.post(
+        "/api/gpu/workflows/fetch-url",
+        json={"url": "https://files.example.com/plain.json", "allow_preview": True},
+    )
+    assert r_plain.status_code == 200, r_plain.text
+    d_plain = r_plain.json()["data"]
+    assert d_plain["kind"] == "plain_comfyui"
+    assert d_plain["payload"] == SAMPLE_VISUAL
+    assert d_plain["file_size"] > 0
+
+    # Preview mode returns A1111 PNG parameters + IHDR dimensions + file_size
+    r_a1111 = c.post(
+        "/api/gpu/workflows/fetch-url",
+        json={"url": "https://files.example.com/a1111.png", "allow_preview": True},
+    )
+    assert r_a1111.status_code == 200, r_a1111.text
+    d_a1111 = r_a1111.json()["data"]
+    assert d_a1111["kind"] == "png"
+    ext = d_a1111["extraction"]
+    assert ext["parameters"] == a1111_text
+    assert ext["image_width"] == 1
+    assert ext["image_height"] == 1
+    assert ext["file_size"] == len(a1111_png)
+
+    # Without allow_preview, A1111 PNG is still conservatively rejected
+    r_a1111_strict = c.post(
+        "/api/gpu/workflows/fetch-url",
+        json={"url": "https://files.example.com/a1111.png"},
+    )
+    assert r_a1111_strict.status_code == 422
+

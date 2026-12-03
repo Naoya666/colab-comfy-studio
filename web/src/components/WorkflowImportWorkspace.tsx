@@ -1,7 +1,14 @@
 import { useEffect, useRef, useState } from 'react';
-import { AlertTriangle, Copy, Download, Globe, Image as ImageIcon, RefreshCw, Upload, X } from 'lucide-react';
+import { AlertTriangle, RefreshCw, Upload, X } from 'lucide-react';
 import { ApiError, apiMessage, fetchWorkflowFromUrl, type WorkflowVersionConflictDetail } from '../lib/gpu-api';
-import { extractPng, MAX_IMAGE, parseWorkflowJson, type ExtractedWorkflow } from '../lib/png-workflow';
+import type { PendingWorkflowDependencyInspect } from '../lib/model-library';
+import {
+  extractPlainComfyWorkflow,
+  extractPng,
+  MAX_IMAGE,
+  parseWorkflowJson,
+  type ExtractedWorkflow,
+} from '../lib/png-workflow';
 import {
   applyBundleIdentityOverride,
   classifyWorkflowJson,
@@ -10,6 +17,7 @@ import {
   parseWorkflowVersionConflict,
   validateWorkflowUrlInput,
 } from '../lib/workflow-import';
+import { WorkflowInspectModal } from './WorkflowInspectModal';
 import { WorkflowSourceDropzone } from './WorkflowSourceDropzone';
 import styles from '../gpu.module.css';
 
@@ -18,13 +26,15 @@ export type WorkflowImportResult =
   | { ok: false; conflict: WorkflowVersionConflictDetail }
   | { ok: false; error?: string };
 
-interface PendingPngPreview {
+interface PendingInspectPreview {
   sourceKind: 'local' | 'remote';
   label: string;
   sourceHost?: string;
   note?: string;
   file?: File;
   result: ExtractedWorkflow;
+  canImportDraft: boolean;
+  draftUnavailableReason?: string;
 }
 
 interface PendingVersionConflict {
@@ -33,6 +43,12 @@ interface PendingVersionConflict {
   workflowKey: string;
   version: string;
 }
+
+const PLAIN_COMFY_PREVIEW_NOTE =
+  '普通 ComfyUI 工作流 JSON 不含 Studio manifest / object_info，无法直接导入为创作模式草稿；可在此预览参数、提示词和节点拓扑图，或点击下方「检测缺失模型」前往模型库补齐模型。';
+
+const A1111_PREVIEW_NOTE =
+  '检测到 A1111 / Forge 参数图（不含 ComfyUI 节点图），仅供查看与复制提示词和生成参数，无法导入为 Studio 工作流草稿。';
 
 export function WorkflowImportWorkspace({
   open,
@@ -43,22 +59,20 @@ export function WorkflowImportWorkspace({
   open: boolean;
   onClose: () => void;
   onImport: (bundle: string) => Promise<boolean | WorkflowImportResult> | void;
-  onOpenModelLibrary?: () => void;
+  onOpenModelLibrary?: (handoff?: PendingWorkflowDependencyInspect) => void;
 }) {
   const revision = useRef(0);
-  const [pending, setPending] = useState<PendingPngPreview | null>(null);
+  const [pending, setPending] = useState<PendingInspectPreview | null>(null);
   const [conflict, setConflict] = useState<PendingVersionConflict | null>(null);
   const [thumbUrl, setThumbUrl] = useState('');
-  const [selected, setSelected] = useState<'workflow' | 'prompt'>('workflow');
   const [busy, setBusy] = useState(false);
   const [importing, setImporting] = useState(false);
   const [error, setError] = useState('');
   const [plainComfyNotice, setPlainComfyNotice] = useState('');
-  const [copyFeedback, setCopyFeedback] = useState('');
 
   useEffect(() => {
     const file = pending?.sourceKind === 'local' ? pending.file : undefined;
-    if (!file) {
+    if (!file || (!file.name.toLowerCase().endsWith('.png') && file.type !== 'image/png')) {
       setThumbUrl('');
       return;
     }
@@ -75,7 +89,6 @@ export function WorkflowImportWorkspace({
     setConflict(null);
     setError('');
     setPlainComfyNotice('');
-    setCopyFeedback('');
   }
 
   async function importBundlePayload(bundle: Record<string, unknown>): Promise<boolean> {
@@ -84,6 +97,7 @@ export function WorkflowImportWorkspace({
     try {
       const outcome = await onImport(JSON.stringify(bundle));
       if (outcome && typeof outcome === 'object' && 'conflict' in outcome && outcome.conflict) {
+        setPending(null);
         setConflict({
           bundle,
           detail: outcome.conflict,
@@ -105,6 +119,7 @@ export function WorkflowImportWorkspace({
     } catch (cause) {
       const parsedConflict = parseWorkflowVersionConflict(cause);
       if (parsedConflict) {
+        setPending(null);
         setConflict({
           bundle,
           detail: parsedConflict,
@@ -137,12 +152,26 @@ export function WorkflowImportWorkspace({
     await importBundlePayload(updated);
   }
 
-  async function handleJsonObject(parsed: unknown): Promise<boolean> {
+  async function handleJsonObject(
+    parsed: unknown,
+    meta: { label: string; fileSize?: number; warnings?: string[] },
+  ): Promise<boolean> {
     const classified = classifyWorkflowJson(parsed);
     if (classified.kind === 'plain_comfyui') {
-      setPlainComfyNotice(classified.message);
+      const extracted = extractPlainComfyWorkflow(parsed as Record<string, unknown>, {
+        fileSize: meta.fileSize,
+        warnings: meta.warnings,
+      });
+      setPending({
+        sourceKind: 'local',
+        label: meta.label,
+        result: extracted,
+        canImportDraft: false,
+        draftUnavailableReason: PLAIN_COMFY_PREVIEW_NOTE,
+      });
+      setPlainComfyNotice('');
       setError('');
-      return false;
+      return true;
     }
     if (classified.kind === 'invalid') {
       setError(classified.message);
@@ -158,27 +187,40 @@ export function WorkflowImportWorkspace({
     const token = ++revision.current;
     setError('');
     setPlainComfyNotice('');
-    setCopyFeedback('');
     setBusy(true);
     try {
       const lower = file.name.toLowerCase();
       if (lower.endsWith('.png') || file.type === 'image/png') {
         if (file.size > MAX_IMAGE) throw new Error('图片不能超过 32 MiB');
-        const data = await extractPng(new Uint8Array(await file.arrayBuffer()));
+        const data = await extractPng(new Uint8Array(await file.arrayBuffer()), { allowParametersOnly: true });
         if (token !== revision.current) return;
-        setPending({ sourceKind: 'local', label: file.name, file, result: data });
-        setSelected(data.workflow ? 'workflow' : 'prompt');
+        const hasComfyGraph = Boolean(data.workflow || data.prompt);
+        setPending({
+          sourceKind: 'local',
+          label: file.name,
+          file,
+          result: data,
+          canImportDraft: hasComfyGraph,
+          draftUnavailableReason: hasComfyGraph ? undefined : A1111_PREVIEW_NOTE,
+        });
         return;
       }
       const text = await file.text();
       let parsed: unknown;
+      let sanitizedNonFinite = false;
       try {
-        parsed = parseWorkflowJson(text).value;
+        const res = parseWorkflowJson(text);
+        parsed = res.value;
+        sanitizedNonFinite = res.sanitizedNonFinite;
       } catch {
         throw new Error('JSON 格式错误，请检查文件内容');
       }
       if (token !== revision.current) return;
-      await handleJsonObject(parsed);
+      await handleJsonObject(parsed, {
+        label: file.name,
+        fileSize: file.size,
+        warnings: sanitizedNonFinite ? ['JSON 包含非标准数值（NaN/Infinity），已自动转换为 null'] : [],
+      });
     } catch (cause) {
       if (token === revision.current) {
         setError(apiMessage(cause));
@@ -191,17 +233,26 @@ export function WorkflowImportWorkspace({
   async function handlePaste(text: string): Promise<boolean> {
     setError('');
     setPlainComfyNotice('');
-    setCopyFeedback('');
     setBusy(true);
     try {
       let parsed: unknown;
+      let sanitizedNonFinite = false;
       try {
-        parsed = parseWorkflowJson(text).value;
+        const res = parseWorkflowJson(text);
+        parsed = res.value;
+        sanitizedNonFinite = res.sanitizedNonFinite;
       } catch {
         setError('JSON 格式错误，请检查粘贴内容');
         return false;
       }
-      return await handleJsonObject(parsed);
+      return await handleJsonObject(parsed, {
+        label: '粘贴的工作流 JSON',
+        fileSize: new TextEncoder().encode(text).length,
+        warnings: sanitizedNonFinite ? ['JSON 包含非标准数值（NaN/Infinity），已自动转换为 null'] : [],
+      });
+    } catch (cause) {
+      setError(apiMessage(cause));
+      return false;
     } finally {
       setBusy(false);
     }
@@ -210,7 +261,6 @@ export function WorkflowImportWorkspace({
   async function handleUrl(rawUrl: string): Promise<boolean> {
     setError('');
     setPlainComfyNotice('');
-    setCopyFeedback('');
     const checked = validateWorkflowUrlInput(rawUrl);
     if (!checked.ok) {
       setError(checked.error);
@@ -219,18 +269,36 @@ export function WorkflowImportWorkspace({
     const token = ++revision.current;
     setBusy(true);
     try {
-      const fetched = await fetchWorkflowFromUrl(checked.url);
+      const fetched = await fetchWorkflowFromUrl(checked.url, { allowPreview: true });
       if (token !== revision.current) return false;
       if (fetched.kind === 'png') {
         const data = fetched.extraction;
+        const hasComfyGraph = Boolean(data.workflow || data.prompt);
         setPending({
           sourceKind: 'remote',
           label: fetched.source_name || fetched.source_host || '远程 PNG 图片',
           sourceHost: fetched.source_host,
           note: fetched.note,
           result: data,
+          canImportDraft: hasComfyGraph,
+          draftUnavailableReason: hasComfyGraph ? undefined : A1111_PREVIEW_NOTE,
         });
-        setSelected(data.workflow ? 'workflow' : 'prompt');
+        return true;
+      }
+      if (fetched.kind === 'plain_comfyui') {
+        const extracted = extractPlainComfyWorkflow(fetched.payload, {
+          fileSize: fetched.file_size,
+          warnings: fetched.warnings,
+        });
+        setPending({
+          sourceKind: 'remote',
+          label: fetched.source_name || fetched.source_host || '远程 ComfyUI 工作流',
+          sourceHost: fetched.source_host,
+          note: fetched.note,
+          result: extracted,
+          canImportDraft: false,
+          draftUnavailableReason: PLAIN_COMFY_PREVIEW_NOTE,
+        });
         return true;
       }
       return await importBundlePayload(fetched.bundle);
@@ -248,23 +316,8 @@ export function WorkflowImportWorkspace({
     }
   }
 
-  const previewJson = pending?.result?.[selected]
-    ? JSON.stringify(pending.result[selected], null, 2)
-    : '';
-
-  function downloadExtracted(key: 'workflow' | 'prompt') {
-    const payload = pending?.result?.[key];
-    if (!payload) return;
-    const blobUrl = URL.createObjectURL(new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' }));
-    const link = document.createElement('a');
-    link.href = blobUrl;
-    link.download = `${key}.json`;
-    link.click();
-    setTimeout(() => URL.revokeObjectURL(blobUrl), 1000);
-  }
-
   async function importPendingPngDraft() {
-    if (!pending || importing) return;
+    if (!pending || !pending.canImportDraft || importing) return;
     const payload = {
       workflow_key: `image-${crypto.randomUUID()}`,
       image_extraction: {
@@ -284,10 +337,10 @@ export function WorkflowImportWorkspace({
         <div className={styles.depWorkspaceTitle}>
           <h3>
             <Upload size={17} strokeWidth={1.7} aria-hidden />
-            导入工作流
+            导入与解析工作流
           </h3>
           <span className="muted small">
-            支持 Studio 完整工作流包 JSON（含 manifest、api_graph、object_info）或含 ComfyUI 元数据的 PNG 原图；导入后为草稿，需校验并发布。
+            支持 Studio 完整工作流包 JSON、普通 ComfyUI 工作流 JSON，以及含 ComfyUI / A1111 元数据的 PNG 原图；解析后以验货台弹窗展示详情。
           </span>
         </div>
         <div className={styles.titleActions}>
@@ -314,19 +367,19 @@ export function WorkflowImportWorkspace({
         </div>
       </div>
 
-      {!pending && !conflict && (
+      {!conflict && (
         <WorkflowSourceDropzone
           title="拖入或选择工作流文件（.json / .png 原图）"
-          description="支持 Studio 工作流包 JSON 及 PNG 原图（本地解包或服务端安全拉取远程链接）；普通 ComfyUI 工作流 JSON 请到「模型库」检测模型依赖。"
+          description="支持 Studio 工作流包 JSON、普通 ComfyUI 工作流 JSON 及 PNG 原图（支持 ComfyUI / A1111 参数预览，本地解包或服务端安全拉取远程链接）。"
           busy={anyBusy}
           busyLabel={importing ? '导入中…' : '解析中…'}
-          urlPlaceholder="https://...（支持 Studio 工作流包 .json 或 PNG 原图直链，自动转换 GitHub / HF / Civitai 常见链接）"
+          urlPlaceholder="https://...（支持 .json 工作流或 PNG 原图直链，自动转换 GitHub / HF / Civitai 常见链接）"
           urlSubmitLabel="解析链接"
           urlBusyLabel="拉取解析中…"
           pasteLabel="粘贴 JSON 文本"
-          pastePlaceholder="在这里粘贴 Studio 工作流包 JSON（含 manifest、api_graph、object_info）"
-          pasteSubmitLabel="导入为草稿"
-          pasteBusyLabel="导入中…"
+          pastePlaceholder="粘贴 Studio 工作流包 JSON 或普通 ComfyUI 工作流 / API Prompt JSON"
+          pasteSubmitLabel="解析 / 导入"
+          pasteBusyLabel="处理中…"
           onSelectFile={handleFile}
           onSubmitUrl={handleUrl}
           onSubmitPaste={handlePaste}
@@ -341,7 +394,7 @@ export function WorkflowImportWorkspace({
               <button
                 type="button"
                 className="button secondary small"
-                onClick={onOpenModelLibrary}
+                onClick={() => onOpenModelLibrary()}
               >
                 前往模型库检测模型
               </button>
@@ -448,135 +501,24 @@ export function WorkflowImportWorkspace({
         </div>
       )}
 
-      {error && <p role="alert" className="status error">{error}</p>}
+      {error && !pending && <p role="alert" className="status error">{error}</p>}
 
-      {pending && (
-        <div className={styles.wfImportPreview}>
-          <div className={styles.depSummaryBar}>
-            <div className={styles.depSummaryMeta}>
-              {pending.sourceKind === 'remote' ? (
-                <Globe size={15} aria-hidden />
-              ) : (
-                <ImageIcon size={15} aria-hidden />
-              )}
-              <strong>{pending.label}</strong>
-              {pending.sourceKind === 'remote' && pending.sourceHost && (
-                <span className={styles.depTag}>来源：{pending.sourceHost}</span>
-              )}
-              <span className={styles.depTag}>
-                workflow：{pending.result.workflow ? '已检测' : '未检测'}
-              </span>
-              <span className={styles.depTag}>
-                API prompt：{pending.result.prompt ? '已检测' : '未检测'}
-              </span>
-              <span className="muted small">{pending.result.node_count} 个节点</span>
-            </div>
-          </div>
-
-          {pending.note && (
-            <div className={styles.depInfoStrip}>
-              <p className="muted small">{pending.note}</p>
-            </div>
-          )}
-
-          {thumbUrl && (
-            <img
-              src={thumbUrl}
-              alt="导入图片缩略图"
-              className={styles.wfImportThumb}
-            />
-          )}
-
-          <p className="small">
-            模型 / LoRA / VAE / ControlNet 文件线索：{pending.result.model_files.join('、') || '未识别'}
-          </p>
-          <p className="small">
-            节点类型（含待审核自定义节点，不能仅凭类型确认来源）：{pending.result.node_types.join('、') || '未识别'}
-          </p>
-
-          {pending.result.warnings.length > 0 && (
-            <div className={styles.depNoticeStrip}>
-              {pending.result.warnings.map((w) => <p key={w} className="muted small">{w}</p>)}
-            </div>
-          )}
-
-          <p className="muted small">
-            草稿仍需补充模型来源与 SHA-256、ComfyUI 版本、节点依赖、object_info、参数映射、GPU 和许可。不会自动安装节点或标记为已验证。
-          </p>
-
-          <div className="actions">
-            {(['workflow', 'prompt'] as const).filter((k) => pending.result[k]).map((k) => (
-              <button
-                type="button"
-                className="button secondary small"
-                key={k}
-                onClick={() => downloadExtracted(k)}
-              >
-                <Download size={13} aria-hidden />
-                下载 {k}.json
-              </button>
-            ))}
-            <button
-              className="button secondary small"
-              type="button"
-              onClick={() => {
-                void navigator.clipboard.writeText(previewJson).then(
-                  () => setCopyFeedback('已复制 JSON'),
-                  () => setError('复制失败，请从 JSON 预览中手动复制'),
-                );
-              }}
-            >
-              <Copy size={13} aria-hidden />
-              {copyFeedback || '复制 JSON'}
-            </button>
-          </div>
-
-          <div className={styles.depSubPanel}>
-            <div className={styles.depSubPanelHead}>
-              <strong>JSON 预览</strong>
-              <select
-                aria-label="JSON 预览格式"
-                className={styles.depCompactSelect}
-                value={selected}
-                onChange={(e) => {
-                  setSelected(e.target.value as 'workflow' | 'prompt');
-                  setCopyFeedback('');
-                }}
-              >
-                {(['workflow', 'prompt'] as const).filter((k) => pending.result[k]).map((k) => (
-                  <option key={k} value={k}>{k}</option>
-                ))}
-              </select>
-            </div>
-            <textarea
-              className={styles.code}
-              aria-label="提取 JSON 预览"
-              readOnly
-              rows={10}
-              value={previewJson}
-            />
-          </div>
-
-          <div className="actions">
-            <button
-              className="button small"
-              type="button"
-              disabled={anyBusy}
-              onClick={() => void importPendingPngDraft()}
-            >
-              {importing ? '导入中…' : '导入为待配置草稿'}
-            </button>
-            <button
-              className="button ghost small"
-              type="button"
-              disabled={anyBusy}
-              onClick={resetPreview}
-            >
-              取消 / 重新选择
-            </button>
-          </div>
-        </div>
-      )}
+      <WorkflowInspectModal
+        open={Boolean(pending)}
+        label={pending?.label || ''}
+        extracted={pending?.result || null}
+        sourceHost={pending?.sourceHost}
+        note={pending?.note}
+        thumbUrl={thumbUrl}
+        canImportDraft={Boolean(pending?.canImportDraft)}
+        draftUnavailableReason={pending?.draftUnavailableReason}
+        importing={importing}
+        error={pending ? error : ''}
+        onClose={resetPreview}
+        onReset={resetPreview}
+        onImportDraft={pending?.canImportDraft ? () => void importPendingPngDraft() : undefined}
+        onInspectModels={onOpenModelLibrary}
+      />
     </section>
   );
 }

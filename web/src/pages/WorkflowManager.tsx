@@ -11,7 +11,7 @@ import type { WorkflowGraphPreviewData } from '../components/WorkflowGraphPrevie
 const WorkflowGraphPreview = lazy(() => import('../components/WorkflowGraphPreview').then((m) => ({ default: m.WorkflowGraphPreview })));
 import { ConfirmDialog } from '../components/Feedback';
 import { readActivationWatch, writeActivationWatch, type ActivationWatch } from '../lib/activation-resume';
-import { shortHash } from '../lib/model-library';
+import { shortHash, type PendingWorkflowDependencyInspect } from '../lib/model-library';
 import { workflowSearchText, workflowTitle, workflowUsage } from '../lib/workflow-copy';
 import styles from '../gpu.module.css';
 import { workflowState } from '../lib/ui-helpers';
@@ -51,7 +51,7 @@ export function WorkflowsPanel({
   onActivated: () => void;
   onOpenJob?: (jobId: string, projectId?: string) => void;
   onUseProject?: (projectId: string) => void;
-  onOpenModelLibrary?: () => void;
+  onOpenModelLibrary?: (handoff?: PendingWorkflowDependencyInspect) => void;
   onFocusTransfer?: (target: TransferFocusTarget) => void;
 }) {
   const [importOpen, setImportOpen] = useState(false);

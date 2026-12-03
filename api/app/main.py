@@ -540,6 +540,7 @@ def cloud_sync_workflow(st, owner, row):
 def fetch_workflow_from_url(body: dict, request: Request, user=Depends(current_user), st=Depends(get_store)):
     admin(user)
     raw_url = body.get("url") if isinstance(body, dict) else None
+    allow_preview = bool(body.get("allow_preview")) if isinstance(body, dict) else False
     from .gpu.model_library import ModelLibrary
     from .gpu.model_sources import ModelError
     from .gpu.workflow_sources import (
@@ -552,7 +553,7 @@ def fetch_workflow_from_url(body: dict, request: Request, user=Depends(current_u
     repo = Repository(st)
     lib = ModelLibrary(repo, user["id"])
     try:
-        fetched = fetch_workflow_source(lib.http, raw_url)
+        fetched = fetch_workflow_source(lib.http, raw_url, allow_parameters_only=allow_preview)
     except ModelError as exc:
         raise APIError("WORKFLOW_URL_ERROR", str(exc), 422) from exc
     finally:
@@ -577,6 +578,16 @@ def fetch_workflow_from_url(body: dict, request: Request, user=Depends(current_u
             "bundle": payload,
         }, request)
     if is_plain_comfyui_workflow(payload):
+        if allow_preview:
+            return ok({
+                "kind": "plain_comfyui",
+                "source_name": fetched["source_name"],
+                "source_host": fetched["source_host"],
+                **({"file_size": fetched["file_size"]} if fetched.get("file_size") is not None else {}),
+                **({"note": fetched["note"]} if fetched.get("note") else {}),
+                **({"warnings": fetched["warnings"]} if fetched.get("warnings") else {}),
+                "payload": payload,
+            }, request)
         raise APIError("UNSUPPORTED_WORKFLOW_FORMAT", PLAIN_COMFYUI_WORKFLOW_ERROR, 422)
     raise APIError("INVALID_WORKFLOW_BUNDLE", "JSON 必须包含 manifest、api_graph、object_info", 422)
 

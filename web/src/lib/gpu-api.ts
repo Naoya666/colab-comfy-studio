@@ -1332,11 +1332,15 @@ export type FetchedWorkflowUrlResult =
       extraction: {
         workflow?: Record<string, unknown>;
         prompt?: Record<string, unknown>;
+        parameters?: string;
         metadata?: Array<{ keyword: string; text: string }>;
         warnings: string[];
         node_count: number;
         node_types: string[];
         model_files: string[];
+        image_width?: number;
+        image_height?: number;
+        file_size?: number;
       };
     }
   | {
@@ -1345,12 +1349,24 @@ export type FetchedWorkflowUrlResult =
       source_host: string;
       note?: string;
       bundle: Record<string, unknown>;
+    }
+  | {
+      kind: 'plain_comfyui';
+      source_name: string;
+      source_host: string;
+      file_size?: number;
+      note?: string;
+      warnings?: string[];
+      payload: Record<string, unknown>;
     };
 
-export const fetchWorkflowFromUrl = (url: string) =>
+export const fetchWorkflowFromUrl = (url: string, options?: { allowPreview?: boolean }) =>
   apiFetch<FetchedWorkflowUrlResult>(
     '/api/gpu/workflows/fetch-url',
-    { method: 'POST', body: JSON.stringify({ url }) },
+    {
+      method: 'POST',
+      body: JSON.stringify(options?.allowPreview ? { url, allow_preview: true } : { url }),
+    },
     45000,
   );
 
