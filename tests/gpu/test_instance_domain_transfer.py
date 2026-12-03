@@ -268,6 +268,7 @@ def _run_transfer_to_completion(
 def test_all_six_transfer_paths_preserve_vm_and_update_clocks(tmp_path, monkeypatch, from_pool, to_pool):
     clock, store, repo, owner, aid, svc, executor, scheduler = _make_env(tmp_path, monkeypatch)
     inst, lease, rt_id = _seed_instance(repo, owner, aid, clock, pool=from_pool)
+    repo.update("instances", inst["id"], {"cached_reverse_models": ["wd14-swinv2-v3"]}, owner)
     orig_vm_alloc = inst["vm_allocated_at"]
 
     started, done_job = _run_transfer_to_completion(
@@ -279,6 +280,7 @@ def test_all_six_transfer_paths_preserve_vm_and_update_clocks(tmp_path, monkeypa
     updated_inst = repo.get("instances", inst["id"], owner)
     updated_lease = repo.get("leases", lease["id"], owner)
     assert updated_inst["instance_pool"] == to_pool
+    assert updated_inst["cached_reverse_models"] == []
     assert updated_inst["lease_id"] == lease["id"]
     assert updated_lease["handle"]["runtime_id"] == rt_id
     assert updated_inst["vm_allocated_at"] == orig_vm_alloc

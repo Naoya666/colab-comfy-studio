@@ -1099,6 +1099,7 @@ def _commit_clean_transfer(
                 domain_generation=domain_gen,
                 transfer_history=history[-20:],
                 creation_runtime=None,
+                cached_reverse_models=[],
                 native_comfy=(to_pool == POOL_NATIVE),
                 native_ready=False,
                 native_draining=False,
