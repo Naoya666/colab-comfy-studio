@@ -497,3 +497,21 @@ def test_wd14_venv_does_not_require_ensurepip_or_use_system_packages(tmp_path, m
     assert environments[1]["VIRTUAL_ENV"] == str(python.parent.parent)
     assert reverse_worker._wd14_runtime(tmp_path) == python
     assert len(calls) == 2
+
+
+def test_vlm_invocation_uses_supported_mtmd_flags_and_anonymous_image(tmp_path, monkeypatch):
+    from app.gpu import reverse_worker
+
+    def run(args, *, fds, env):
+        assert "--simple-io" not in args
+        assert "--image" in args and "--mmproj" in args
+        assert args[args.index("--image") + 1] == f"/proc/self/fd/{fds[0]}"
+        assert os.read(fds[0], 16) == b"transient image"
+        return b"an image prompt"
+
+    monkeypatch.setattr(reverse_worker, "_run", run)
+    result = reverse_worker._generate_vlm(
+        tmp_path / "llama-mtmd-cli", {}, ["model.gguf", "mmproj.gguf"], b"transient image",
+        {"output_style": "english_detailed"},
+    )
+    assert result == "an image prompt"
