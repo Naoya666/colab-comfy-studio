@@ -505,6 +505,7 @@ def test_vlm_invocation_uses_supported_mtmd_flags_and_anonymous_image(tmp_path, 
 
     def run(args, *, fds, env):
         assert "--simple-io" not in args
+        assert args[args.index("--device") + 1] == "CUDA0"
         assert "--image" in args and "--mmproj" in args
         assert args[args.index("--image") + 1] == f"/proc/self/fd/{fds[0]}"
         assert os.read(fds[0], 16) == b"transient image"
@@ -516,6 +517,24 @@ def test_vlm_invocation_uses_supported_mtmd_flags_and_anonymous_image(tmp_path, 
         {"output_style": "english_detailed"},
     )
     assert result == "an image prompt"
+
+
+def test_llama_runtime_preserves_colab_driver_search_path(tmp_path, monkeypatch):
+    from app.gpu import reverse_models, reverse_worker
+
+    target = tmp_path / "llama-cpp" / reverse_models.LLAMA_TAG
+    runtime = target / "release"
+    runtime.mkdir(parents=True)
+    (target / ".ready").touch()
+    (runtime / "libggml-cuda.so").touch()
+    cli = runtime / "llama-mtmd-cli"
+    cli.touch()
+    monkeypatch.setenv("LD_LIBRARY_PATH", "/usr/lib64-nvidia::/usr/local/lib")
+
+    resolved, env = reverse_worker._llama_runtime(tmp_path)
+
+    assert resolved == cli
+    assert env["LD_LIBRARY_PATH"].split(os.pathsep) == [str(runtime), "/usr/lib64-nvidia", "/usr/local/lib"]
 
 
 def test_vlm_workflow_json_uses_an_example_value_and_constrains_the_output(tmp_path, monkeypatch):
