@@ -2321,6 +2321,7 @@ def test_mcp_tunnel_skips_kernel_get_when_known_and_recreates_on_ws_404(monkeypa
 
     ws_urls = []
     ws_fail_old = [False]
+    ws_drop_stdout = [False]
 
     class FakeWS:
         def __init__(self, url):
@@ -2342,6 +2343,8 @@ def test_mcp_tunnel_skips_kernel_get_when_known_and_recreates_on_ws_404(monkeypa
                 json.dumps({"parent_header": {"msg_id": mid}, "header": {"msg_type": "execute_reply"}, "content": {"status": "ok"}}),
                 json.dumps({"parent_header": {"msg_id": mid}, "header": {"msg_type": "status"}, "content": {"execution_state": "idle"}}),
             ]
+            if ws_drop_stdout[0]:
+                self.replies.pop(0)
 
         def recv(self, timeout=None):
             return self.replies.pop(0)
@@ -2375,6 +2378,10 @@ def test_mcp_tunnel_skips_kernel_get_when_known_and_recreates_on_ws_404(monkeypa
         assert lease_copy["kernel_id"] == "k-new"
         assert repo.get("leases", lease["id"], "owner")["kernel_id"] == "k-new"
         assert len(ws_urls) == 2 and "/api/kernels/k-new/" in ws_urls[1]
+
+        ws_drop_stdout[0] = True
+        with pytest.raises(mcp.MCPTransient, match="未收到执行结果"):
+            ex._execute_tunnel_code(lease_copy, "print(3)")
 
 
 def test_clean_headers_strips_sec_fetch_for_upstream_while_preserving_local_checks(proxy, monkeypatch):

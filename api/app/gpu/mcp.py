@@ -290,7 +290,7 @@ def _reverse_vm_code(execution_id, expression):
     execution_id = _uuid4(execution_id)
     source = Path(__file__).with_name("reverse_vm.py").read_text(encoding="utf-8")
     return (source + f"\n_root = Path('/content/ai-studio') / {execution_id!r}\n"
-            + expression + "\nprint(json.dumps(_result, separators=(',', ':')))\n")
+            + expression + "\nprint(json.dumps(_result, separators=(',', ':')), flush=True)\n")
 
 
 def build_reverse_launch_code(execution_id, payload, image_bytes, *, drive_cache=None):
@@ -1062,6 +1062,8 @@ class MCPGPUExecutor:
             )
         if error_info is not None:
             return {"isError": True, "executionError": error_info, "stdout": "".join(stdout_parts)}
+        if not stdout_parts:
+            raise MCPTransient("Colab 隧道未收到执行结果")
         return {"stdout": "".join(stdout_parts)}
 
     def _session(self, handle: dict, job_id: str) -> str:

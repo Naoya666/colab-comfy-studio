@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import io
+import json
 import os
 import time
 import uuid
@@ -515,3 +516,24 @@ def test_vlm_invocation_uses_supported_mtmd_flags_and_anonymous_image(tmp_path, 
         {"output_style": "english_detailed"},
     )
     assert result == "an image prompt"
+
+
+def test_vlm_workflow_json_uses_an_example_value_and_constrains_the_output(tmp_path, monkeypatch):
+    from app.gpu import reverse_worker
+
+    def run(args, **kwargs):
+        assert json.loads(args[args.index("--json-schema") + 1]) == {"type": "object"}
+        prompt = args[args.index("-p") + 1]
+        assert 'Workflow fields: {"type":"object"}' in prompt
+        assert 'Replace the example values: {"caption":"a sample caption"}' in prompt
+        assert '"default"' not in prompt
+        return b'{"caption":"mountains"}'
+
+    monkeypatch.setattr(reverse_worker, "_run", run)
+    result = reverse_worker._generate_vlm(
+        tmp_path / "llama-mtmd-cli", {}, ["model.gguf", "mmproj.gguf"], b"transient image",
+        {"output_style": "workflow_json", "schema_spec": {
+            "json_schema": {"type": "object"}, "default": '{"caption": "a sample caption"}',
+        }},
+    )
+    assert json.loads(result) == {"caption": "mountains"}

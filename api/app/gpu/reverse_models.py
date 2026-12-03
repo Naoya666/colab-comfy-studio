@@ -10,10 +10,10 @@ VRAM_GB = {"T4": 15, "L4": 22, "A100": 40, "G4": 24, "H100": 80}
 WD14_DEFAULTS = {"general": 0.35, "character": 0.85, "keep_rating": False, "replace_underscores": True}
 PROMPTS = {
     "english_detailed": "Describe the image in detailed English for image generation. Cover subject, pose, clothing, composition, light, colors, background and texture.",
-    "english_concise": "Describe just the essential visible details in two to four English sentences.",
+    "english_concise": "Write a short English caption in two to four complete sentences. Describe only the essential visible details. End each sentence with a period.",
     "danbooru_tags": "Return only comma-separated English Danbooru tags, most important first.",
     "chinese_detailed": "用中文详细描述图片中的主体、动作、服饰、构图、光线、色调、背景和质感。",
-    "workflow_json": "Return only valid JSON for the workflow. Use the schema and example below, with values that describe the visible image.",
+    "workflow_json": "Describe the visible image as a JSON value matching the workflow fields below. Return the value itself, without wrapper keys or Markdown. Write image-specific values in every field you use.",
 }
 
 LLAMA_TAG = "b12760"
