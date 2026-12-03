@@ -456,3 +456,15 @@ def test_scheduler_matches_flat_reverse_request_against_colab_catalog(studio, mo
     else:
         with pytest.raises(SpecIneligibleError):
             scheduler._select_spec(job, DiscoveredSpecs())
+
+
+def test_worker_failure_finishes_reverse_job_without_interrupting_scheduler(studio):
+    client, repo, project = studio
+    executor = MockGPUExecutor(fail_on_poll=True)
+    scheduler = Scheduler(repo, executor_factory=lambda job: executor)
+    submitted = submit(client, submission(project, stage(client))).json()["data"]
+    job = tick_to(scheduler, repo, submitted["id"], "failed")
+    assert job["error_code"] == "reverse_mock_failed"
+    assert job["reverse_execution_exited"] is True
+    assert job["execution_seconds"] >= 0
+    assert repo.store.get("reverse_stages", job["reverse_stage_id"], OWNER)["state"] == "deleted"

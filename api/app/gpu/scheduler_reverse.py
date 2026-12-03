@@ -173,8 +173,7 @@ class SchedulerReverseMixin:
         if state == "failed":
             job = self._update("jobs", job["id"], patch, job["owner_id"])
             code = result.get("error_code") or "reverse_worker_failed"
-            return self._begin_failure(job, code, _WORKER_ERRORS.get(code, "图片反推失败"),
-                                       execution_ended_at=now, execution_seconds=seconds)
+            return self._begin_failure(job, code, _WORKER_ERRORS.get(code, "图片反推失败"))
         try:
             clean = clean_result(job, result.get("reverse_result"))
         except (ValueError, TypeError, RecursionError) as exc:
