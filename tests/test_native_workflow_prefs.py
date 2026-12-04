@@ -137,6 +137,7 @@ def test_record_workflow_prepared_preserves_metadata_and_validates_inputs(tmp_pa
 
 def test_http_routes_merge_prefs_and_record_last_prepared_at(tmp_path: Path, monkeypatch):
     repo = _make_repo(tmp_path)
+    monkeypatch.setattr(settings, "studio_password", "test-workflow-prefs-password")
     monkeypatch.setattr(settings, "session_secret", "test-session-secret-0123456789abcdef")
     monkeypatch.setattr(studio_app.state, "store", repo.store, raising=False)
     monkeypatch.setattr(studio_app.state, "repo", repo, raising=False)

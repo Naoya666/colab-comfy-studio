@@ -792,6 +792,7 @@ def test_workspace_http_routes_auth_and_contract(tmp_path: Path, monkeypatch):
     monkeypatch.setattr(studio_app.state, "store", store, raising=False)
     monkeypatch.setattr(studio_app.state, "repo", repo, raising=False)
 
+    monkeypatch.setattr(settings, "studio_password", "test-workspace-password")
     monkeypatch.setattr(settings, "session_secret", "test-session-secret")
     monkeypatch.setattr(settings, "studio_api_token", "test-api-token")
     token = sign_session({"uid": "owner", "role": "admin", "exp": int(time.time()) + 3600})

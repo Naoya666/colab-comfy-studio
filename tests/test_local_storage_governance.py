@@ -360,6 +360,7 @@ def test_local_storage_skips_model_scratch_when_transfer_lock_is_held(file_db_cl
 
 def test_local_storage_memory_sqlite_reports_unsupported_for_vacuum_and_snapshot(tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "data_dir", tmp_path)
+    monkeypatch.setattr(settings, "studio_password", "test-pass")
     monkeypatch.setattr(settings, "session_secret", "test-session-secret-mem")
     mem_store = Store("sqlite:///:memory:")
     app.state.store = mem_store

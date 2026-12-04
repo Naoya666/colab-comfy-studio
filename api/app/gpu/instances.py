@@ -847,7 +847,11 @@ class InstanceService:
                 )
                 accounts = [a for a in accounts if self._account_id(a) in eligible]
             if not requested and accounts:
-                from .account_selection import STRATEGY_MAX_BALANCE, extract_job_strategy, order_accounts_in_tx
+                from .account_selection import (
+                    STRATEGY_MAX_BALANCE,
+                    extract_job_strategy,
+                    order_accounts_in_tx,
+                )
 
                 if extract_job_strategy(job) == STRATEGY_MAX_BALANCE:
                     accounts = order_accounts_in_tx(

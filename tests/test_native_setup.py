@@ -32,6 +32,7 @@ def env_app(tmp_path, monkeypatch):
     repo = Repository(store)
     fernet_key = Fernet.generate_key().decode()
     monkeypatch.setattr(settings, "encryption_key", fernet_key)
+    monkeypatch.setattr(settings, "studio_password", "test-native-setup-password")
     monkeypatch.setattr(settings, "session_secret", "test-native-setup-session-secret")
     monkeypatch.setattr(settings, "studio_api_token", "test-admin-api-token")
     monkeypatch.setattr(settings, "site_url", "https://studio.example.test")

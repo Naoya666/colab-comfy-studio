@@ -159,7 +159,12 @@ def _specs_with_accounts(repo, owner, provider, account, *, project_id=None, acc
                 eligible_accounts.setdefault(sig, [target_account])
         return items, eligible_accounts
     from .admission import _eligible_colab_accounts
-    from .gpu.account_selection import DEFAULT_GPU_STRATEGY, STRATEGY_MAX_BALANCE, normalize_strategy, order_accounts_in_tx
+    from .gpu.account_selection import (
+        DEFAULT_GPU_STRATEGY,
+        STRATEGY_MAX_BALANCE,
+        normalize_strategy,
+        order_accounts_in_tx,
+    )
 
     usable, _ = (
         _eligible_colab_accounts(repo, owner, project_id=project_id)
@@ -175,7 +180,8 @@ def _specs_with_accounts(repo, owner, provider, account, *, project_id=None, acc
     if strategy == STRATEGY_MAX_BALANCE and usable:
         from .gpu.cu_guard import CuGuardService
 
-        aid_of = lambda row: row.get("account_id") or row["id"]
+        def aid_of(row):
+            return row.get("account_id") or row["id"]
         guard = CuGuardService(repo, time.time)
         try:
             guard_eligible = set(guard.filter_accounts(guard.state(owner), [aid_of(r) for r in usable]))

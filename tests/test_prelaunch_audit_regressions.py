@@ -312,6 +312,7 @@ def test_p0_13_p0_14_local_trust_hardening(monkeypatch):
 
 
 def test_p0_15_studio_session_rejects_foreign_purpose_tokens(tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, "studio_password", "regression-test-password")
     monkeypatch.setattr(settings, "session_secret", "regression-test-session-secret-0123456789")
     now = int(time.time())
     native_sess = security.sign_session({"uid": "owner", "purpose": "native-session", "iat": now, "exp": now + 300})

@@ -1003,3 +1003,57 @@ def test_colab_cpu_reuse_blocked_when_real_colab_disabled(env, monkeypatch):
     # Existing idle instance must remain untouched (not reclaimed into busy).
     assert repo.get("instances", inst["id"], owner)["state"] == "retained_idle"
     assert repo.get("leases", lease["id"], owner)["state"] == "idle"
+
+
+def test_colab_cpu_max_balance_retires_lower_balance_idle_and_selects_higher_account(env):
+    _, repo, owner = env
+    _create_account(repo, owner, "acc-low", "低余额账号")
+    _create_account(repo, owner, "acc-high", "高余额账号")
+
+    from app.gpu import ccu
+
+    with ccu.transaction(repo, owner) as session:
+        ccu.setting(session, ccu._snapshot_key(owner, "acc-low"), {"balance": 10.0, "fetched_at": 1000.0}, owner)
+        ccu.setting(session, ccu._snapshot_key(owner, "acc-high"), {"balance": 80.0, "fetched_at": 1000.0}, owner)
+
+    idle_lease = repo.create(
+        "leases",
+        owner,
+        {
+            "state": "idle",
+            "provider": "colab",
+            "account_id": "acc-low",
+            "model_transfer": True,
+            "handle": {"runtime_name": "runtimes/studio-mt-low", "ready": True},
+            "idle_deadline_at": 2000.0,
+            "deadline_epoch": 2000.0,
+        },
+    )
+    idle_inst = repo.create(
+        "instances",
+        owner,
+        {
+            "state": "retained_idle",
+            "provider": "colab",
+            "account_id": "acc-low",
+            "model_transfer": True,
+            "lease_id": idle_lease["id"],
+            "idle_deadline_at": 2000.0,
+            "runtime_deleted": False,
+        },
+    )
+
+    provider = _FakeProvider()
+    new_inst, _new_lease = _acquire_transfer_instance(
+        repo,
+        owner,
+        {"id": "task-max-bal"},
+        {"filename": "weights.safetensors"},
+        {"mode": "colab_cpu", "account_id": None, "account_selection_strategy": "max_balance"},
+        provider_factory=lambda _job: provider,
+        clock=lambda: 1010.0,
+        sleep=lambda _s: None,
+    )
+    assert new_inst["account_id"] == "acc-high"
+    assert repo.get("instances", idle_inst["id"], owner)["state"] == "releasing"
+    assert repo.get("leases", idle_lease["id"], owner)["force_stop"] is True

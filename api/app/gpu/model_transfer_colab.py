@@ -464,6 +464,7 @@ def _acquire_transfer_instance(
     cfg = normalize_transfer_settings(transfer_settings)
     requested_account_id = cfg["account_id"]
     transfer_strategy = cfg["account_selection_strategy"]
+    require_live_creds = provider_factory is None
     max_balance_account_id: str | None = None
     if not requested_account_id and transfer_strategy == "max_balance":
         try:
@@ -474,7 +475,7 @@ def _acquire_transfer_instance(
                     None,
                     account_selection_strategy=transfer_strategy,
                     clock=clock,
-                    require_live_colab_creds=require_live_colab_creds,
+                    require_live_colab_creds=require_live_creds,
                 )
             )
         except ModelError:
@@ -544,7 +545,6 @@ def _acquire_transfer_instance(
         return updated_inst, updated_lease
 
     # 2) Allocate a fresh Colab CPU instance under the standard durable Instance + Lease + CCU lifecycle.
-    require_live_creds = provider_factory is None
     _ensure_real_colab_enabled(provider_factory=provider_factory)
 
     account = _select_colab_account(
