@@ -2770,7 +2770,7 @@ def _restore_weights(
                     try:
                         download_drive_weight()
                     except Exception as exc:
-                        if prep or not ext_url or _is_disk_space_error(exc):
+                        if prep or not ext_url or _is_disk_space_error(exc) or _is_integrity_error(exc):
                             raise
                         record["drive_error"] = _model_download_error(exc)
                         (scratch / "drive").unlink(missing_ok=True)

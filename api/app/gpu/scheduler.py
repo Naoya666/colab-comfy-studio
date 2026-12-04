@@ -792,6 +792,72 @@ class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin, SchedulerRevers
         if lease.get("handle"):
             ccu.open_instance_session(self.store, job, lease, job.get("started_epoch") or lease.get("create_started") or self.clock())
             return self._set_state(job, "preparing", "GPU runtime allocation recovered")
+        if lease.get("create_in_flight") or (
+            lease.get("tunnel_post_sent")
+            and not lease.get("allocation_reconciliation")
+            and not lease.get("prior_create_remote_unknown")
+        ):
+            lease = self._update(
+                "leases",
+                lease["id"],
+                {
+                    "create_in_flight": False,
+                    "prior_create_remote_unknown": True,
+                    "last_seen": self.clock(),
+                },
+                job.get("owner_id"),
+            )
+            recovered = self._recover_unknown_create(job, lease, provider)
+            fresh_lease = self._get("leases", lease["id"], job.get("owner_id")) or lease
+            if recovered == "cleaned":
+                return self._begin_failure(
+                    job,
+                    "gpu_allocation_aborted",
+                    "上次创建请求中断，已确认清理远端运行时，请重试",
+                    error_details={
+                        "error_code": "gpu_allocation_aborted",
+                        "category": "internal",
+                        "phase": "reconcile",
+                        "reconciling": False,
+                        "reconciliation_result": "cleaned",
+                    },
+                )
+            if recovered == "absent":
+                lease = self._update(
+                    "leases",
+                    lease["id"],
+                    {
+                        "prior_create_remote_unknown": False,
+                        "tunnel_post_sent": False,
+                        "last_seen": self.clock(),
+                    },
+                    job.get("owner_id"),
+                )
+            else:
+                from .credential_lifecycle import handle_lease_auth_failure
+
+                if handle_lease_auth_failure(
+                    self.store, fresh_lease, self.clock(), claim_token=job.get("claim_token")
+                ) in {"quarantined", "paused"}:
+                    return self._get("jobs", job["id"], job["owner_id"]) or job
+                if fresh_lease.get("state") == "creating":
+                    self._update(
+                        "leases",
+                        lease["id"],
+                        {"state": "cleanup_pending", "last_seen": self.clock()},
+                        job.get("owner_id"),
+                    )
+                return self._begin_failure(
+                    job,
+                    "gpu_allocation_aborted",
+                    "上次创建请求结果未明，正在核验并安全释放原租约",
+                    error_details={
+                        "error_code": "gpu_allocation_aborted",
+                        "category": "internal",
+                        "phase": "reconcile",
+                        "reconciling": True,
+                    },
+                )
         try:
             if isinstance(provider, DisabledProvider):
                 raise ProviderUnavailable(provider.reason)
@@ -834,12 +900,20 @@ class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin, SchedulerRevers
             self._check_cu(job)
         except APIError as exc:
             return self._begin_failure(job, exc.code, exc.message)
+        prior_unknown_before_call = bool(
+            lease.get("prior_create_remote_unknown")
+            or lease.get("tunnel_post_sent")
+            or lease.get("handle")
+            or lease.get("tunnel_endpoint")
+            or lease.get("operation_name")
+        )
         attempts += 1
         lease = self._update(
             "leases",
             lease["id"],
             {
                 "create_attempts": attempts,
+                "create_in_flight": True,
                 "create_started": self.clock(),
                 "selected_spec": spec,
                 "last_seen": self.clock(),
@@ -862,6 +936,12 @@ class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin, SchedulerRevers
                 "owner_id": job.get("owner_id"),
             }
         except ProviderUnavailable as exc:
+            self._update(
+                "leases",
+                lease["id"],
+                {"create_in_flight": False, "last_seen": self.clock()},
+                job.get("owner_id"),
+            )
             return self._begin_failure(
                 job,
                 "gpu_provider_unavailable",
@@ -886,13 +966,14 @@ class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin, SchedulerRevers
             safe_msg = self._safe_error(exc)
             fresh_lease = self._get("leases", lease["id"], job.get("owner_id")) or lease
             prior_unknown = bool(
-                fresh_lease.get("prior_create_remote_unknown")
-                or fresh_lease.get("tunnel_post_sent")
+                prior_unknown_before_call
+                or fresh_lease.get("prior_create_remote_unknown")
                 or fresh_lease.get("handle")
                 or fresh_lease.get("tunnel_endpoint")
                 or fresh_lease.get("operation_name")
             )
             lease_patch: dict[str, Any] = {
+                "create_in_flight": False,
                 "last_create_error": safe_msg,
                 "last_create_diagnostics": diag,
                 "last_seen": self.clock(),
@@ -903,10 +984,12 @@ class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin, SchedulerRevers
                     operation_done=True,
                     allocation_reconciliation="explicit_provider_refusal",
                 )
-            elif exc.remote_state_unknown is not False:
+            else:
                 lease_patch["prior_create_remote_unknown"] = True
+                if exc.remote_state_unknown is False and prior_unknown:
+                    lease_patch["state"] = "cleanup_pending"
             self._update("leases", lease["id"], lease_patch, job.get("owner_id"))
-            return self._allocation_failed(job, exc)
+            return self._allocation_failed(job, exc, prior_unknown=prior_unknown)
         except ColabError as exc:
             elapsed = exc.elapsed_seconds if exc.elapsed_seconds is not None else round(time.monotonic() - t_create, 1)
             diag = self._error_diagnostics(
@@ -920,13 +1003,14 @@ class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin, SchedulerRevers
             now_fail = self.clock()
             fresh_lease = self._get("leases", lease["id"], job.get("owner_id")) or lease
             prior_unknown = bool(
-                fresh_lease.get("prior_create_remote_unknown")
-                or fresh_lease.get("tunnel_post_sent")
+                prior_unknown_before_call
+                or fresh_lease.get("prior_create_remote_unknown")
                 or fresh_lease.get("handle")
                 or fresh_lease.get("tunnel_endpoint")
                 or fresh_lease.get("operation_name")
             )
             fail_lease_patch: dict[str, Any] = {
+                "create_in_flight": False,
                 "last_create_error": safe_msg,
                 "last_create_diagnostics": diag,
                 "last_create_failed_at": now_fail,
@@ -951,7 +1035,11 @@ class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin, SchedulerRevers
                         None,
                     )
                     return job
-                recon_tag = "pre_post_unallocated" if exc.phase in {"auth", "assign_get"} else "explicit_provider_refusal"
+                recon_tag = (
+                    "pre_post_unallocated"
+                    if (exc.phase in {"auth", "assign_get"} and not fresh_lease.get("tunnel_post_sent"))
+                    else "explicit_provider_refusal"
+                )
                 self._update(
                     "leases",
                     lease["id"],
@@ -1011,6 +1099,7 @@ class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin, SchedulerRevers
                 "leases",
                 lease["id"],
                 {
+                    "create_in_flight": False,
                     "last_create_error": safe_msg,
                     "last_create_diagnostics": diag,
                     "last_create_failed_at": now_fail,
@@ -1043,6 +1132,7 @@ class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin, SchedulerRevers
         lease_ready_patch: dict[str, Any] = {
             "state": "active",
             "handle": handle,
+            "create_in_flight": False,
             "last_create_error": None,
             "last_create_diagnostics": None,
             "last_create_failed_at": None,
@@ -1142,12 +1232,14 @@ class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin, SchedulerRevers
             **extra,
         )
 
-    def _allocation_failed(self, job: dict, exc: ColabAllocationError) -> dict:
+    def _allocation_failed(self, job: dict, exc: ColabAllocationError, *, prior_unknown: bool = False) -> dict:
         code = exc.error_code or ("gpu_capacity_unavailable" if exc.reason == "NO_RUNTIMES" else "gpu_allocation_failed")
         diag = exc.to_diagnostics() if hasattr(exc, "to_diagnostics") else None
         if diag and hasattr(self, "store") and job.get("id"):
-            if exc.remote_state_unknown is False and diag.get("phase") == "assign_post":
+            if exc.remote_state_unknown is False and diag.get("phase") == "assign_post" and not prior_unknown:
                 diag = {**diag, "reconciling": False, "reconciliation_result": "explicit_provider_refusal"}
+            elif prior_unknown:
+                diag = {**diag, "reconciling": True}
             job = self._update("jobs", job["id"], {"error_details": diag}, job.get("owner_id"))
         return self._begin_failure(job, code, str(exc))
 
@@ -2309,9 +2401,24 @@ class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin, SchedulerRevers
             if is_reverse(job_snapshot):
                 from . import allocation_retry
 
+                now_check = self.clock()
                 final_state = job_snapshot.get("cleanup_final_state") or job_snapshot.get("requested_outcome") or "failed"
+                queue_deadline = job_snapshot.get("reverse_queue_deadline")
+                not_expired = queue_deadline is None or float(queue_deadline) > now_check
+                err_code = job_snapshot.get("error_code")
+                err_msg = job_snapshot.get("error_message")
+                err_details = job_snapshot.get("error_details")
+                retryable_err = True
+                if err_code is not None or err_msg is not None or err_details is not None:
+                    err_kind = allocation_retry.classify_allocation_error(err_code, err_msg, err_details)
+                    if err_kind == "global_fatal" or (
+                        err_kind == "account_fatal" and not allocation_retry.is_auto_account_job(job_snapshot)
+                    ):
+                        retryable_err = False
                 keep_for_retry = bool(
                     final_state == "failed"
+                    and not_expired
+                    and retryable_err
                     and not borrowed_native(job_snapshot)
                     and not job_snapshot.get("recovery_plan_id")
                     and allocation_retry.is_retry_eligible_job(job_snapshot)

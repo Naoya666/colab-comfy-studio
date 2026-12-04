@@ -745,10 +745,17 @@ class GoogleColabProvider:
         if shape == "SHAPE_HIGHMEM" and accelerator not in _HIGH_MEM_ONLY_ACCELERATORS:
             params["shape"] = "hm"
 
+        pre_patch: dict[str, object] = {
+            "tunnel_nbh": nbh,
+            "tunnel_assign_params": params,
+            "tunnel_post_sent": False,
+        }
+        if lease.get("tunnel_post_sent") and not lease.get("allocation_reconciliation"):
+            pre_patch["prior_create_remote_unknown"] = True
         self.store.update(
             "leases",
             lease["id"],
-            {"tunnel_nbh": nbh, "tunnel_assign_params": params, "tunnel_post_sent": False},
+            pre_patch,
             self.owner_id,
         )
         assign_timeout = self._create_http_timeout()

@@ -2291,3 +2291,341 @@ def test_reverse_specs_respect_project_scope_and_empty_eligible_intersection_fai
         assert repo.list("leases", "owner") == []
     finally:
         store.engine.dispose()
+
+
+def test_process_exit_after_tunnel_post_reconciles_on_restart_and_never_deletes_on_oauth_revoked(monkeypatch):
+    import httpx
+    from app.gpu.colab import GoogleColabProvider
+    from app.gpu.google import GoogleCredentialRevokedError, GoogleService
+
+    store, repo = _make_store()
+    clock = FakeClock()
+    monkeypatch.setattr("app.gpu.colab.time.time", lambda: clock.now)
+    try:
+        _add_account(repo, "acc-a", "主号A")
+        _add_account(repo, "acc-b", "小号B")
+        allocation_retry.save_allocation_retry_settings(
+            store,
+            "owner",
+            {"enabled": True, "gpu_pool": [L4_STD], "retry_interval_seconds": 10, "max_retries": 5},
+            now=clock.now,
+        )
+        cred_a = repo.create(
+            "credentials",
+            "owner",
+            {
+                "provider": "google",
+                "purpose": "colab",
+                "account_id": "acc-a",
+                "auth_channel": "colab_cli",
+                "client_id": "764086051850-fixture",
+                "encrypted_client_secret": "enc-secret",
+                "encrypted_access_token": "enc-access-a",
+                "encrypted_refresh_token": "enc-refresh-a",
+                "expires_at": clock.now + 3600,
+            },
+        )
+        repo.create(
+            "credentials",
+            "owner",
+            {
+                "provider": "google",
+                "purpose": "colab",
+                "account_id": "acc-b",
+                "auth_channel": "colab_cli",
+                "client_id": "764086051850-fixture",
+                "encrypted_client_secret": "enc-secret",
+                "encrypted_access_token": "enc-access-b",
+                "encrypted_refresh_token": "enc-refresh-b",
+                "expires_at": clock.now + 3600,
+            },
+        )
+
+        job = _make_native_job(repo, spec=L4_STD, account_id=None)
+        post_calls: list[str] = []
+        auth_state = {"revoked": False}
+
+        def fake_access_token(self, purpose="colab", *, refresh_mode=None, failed_token=None):
+            if self.account_id == "acc-a" and auth_state["revoked"]:
+                updated_cred = repo.update(
+                    "credentials",
+                    cred_a["id"],
+                    {
+                        "auth_state": "reauth_required",
+                        "auth_subreason": "token_expired_or_revoked",
+                        "auth_error_code": "invalid_grant",
+                        "auth_error_message": "Google 授权已过期或被撤销",
+                        "connected": False,
+                    },
+                    "owner",
+                )
+                raise GoogleCredentialRevokedError(updated_cred, purpose, self.account_id, http_status=400)
+            return f"tok-{self.account_id}"
+
+        monkeypatch.setattr(GoogleService, "access_token", fake_access_token)
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/tun/m/ccu-info":
+                return httpx.Response(200, json={"eligibleGpus": ["L4"], "currentBalance": 100})
+            if request.url.path == "/tun/m/assign" and request.method == "GET":
+                return httpx.Response(200, json={"token": "xsrf-crash", "nbh": request.url.params["nbh"]})
+            if request.url.path == "/tun/m/assign" and request.method == "POST":
+                post_calls.append(request.url.params["nbh"])
+                # Remote received POST; simulate scheduler process exiting before writeback.
+                raise SystemExit("simulated process exit after POST")
+            raise AssertionError(f"unexpected request {request.method} {request.url.path}")
+
+        client = httpx.Client(transport=httpx.MockTransport(handler))
+        try:
+            def make_provider(j):
+                return GoogleColabProvider(
+                    repo,
+                    "owner",
+                    account_id=j.get("account_id") or "acc-a",
+                    client=client,
+                )
+
+            sched1 = Scheduler(
+                repo,
+                provider_factory=make_provider,
+                executor_factory=lambda j: MockGPUExecutor(),
+                config=GpuConfig(enabled=True, real_enabled=True, create_retries=2),
+                clock=clock,
+            )
+            with pytest.raises(SystemExit):
+                for _ in range(10):
+                    sched1.tick()
+
+            assert len(post_calls) == 1
+            leases_after_crash = [row for row in repo.list("leases", "owner") if row.get("account_id") == "acc-a"]
+            assert len(leases_after_crash) == 1
+            assert leases_after_crash[0].get("create_in_flight") is True
+            assert leases_after_crash[0].get("tunnel_post_sent") is True
+            assert leases_after_crash[0].get("prior_create_remote_unknown") is None
+
+            # Restart scheduler; OAuth on acc-a is now revoked.
+            auth_state["revoked"] = True
+            clock.advance(5)
+            sched2 = Scheduler(
+                repo,
+                provider_factory=make_provider,
+                executor_factory=lambda j: MockGPUExecutor(),
+                config=GpuConfig(enabled=True, real_enabled=True, create_retries=2),
+                clock=clock,
+            )
+            done = _drive_scheduler(sched2, repo, job["id"], clock, stop_states={"running", "failed"})
+            assert done["state"] == "failed"
+            assert done["error_code"] == "colab_auth_revoked"
+            assert len(post_calls) == 1
+            leases_a = [row for row in repo.list("leases", "owner") if row.get("account_id") == "acc-a"]
+            assert len(leases_a) == 1
+            assert leases_a[0]["state"] == "quarantined"
+            assert leases_a[0].get("quarantine_reason") == "credential_revoked"
+            assert leases_a[0].get("prior_create_remote_unknown") is True
+            assert leases_a[0].get("create_in_flight") is False
+            assert leases_a[0].get("allocation_reconciliation") != "pre_post_unallocated"
+            assert not [row for row in repo.list("leases", "owner") if row.get("account_id") == "acc-b"]
+        finally:
+            client.close()
+    finally:
+        store.engine.dispose()
+
+
+def test_process_exit_after_generic_create_keeps_lease_in_cleanup_pending_when_reconcile_fails():
+    from app.gpu.credential_lifecycle import confirmed_unallocated_lease
+
+    store, repo = _make_store()
+    clock = FakeClock()
+    try:
+        _add_account(repo, "acc-a", "主号A")
+        _add_account(repo, "acc-b", "小号B")
+        allocation_retry.save_allocation_retry_settings(
+            store,
+            "owner",
+            {"enabled": True, "gpu_pool": [L4_STD], "retry_interval_seconds": 10, "max_retries": 5},
+            now=clock.now,
+        )
+        job = _make_native_job(repo, spec=L4_STD, account_id=None)
+        create_calls: list[str] = []
+        inspect_calls: list[str] = []
+
+        class CrashThenAuthFailProvider:
+            def __init__(self, aid: str, *, crashed: bool):
+                self.aid = aid
+                self.crashed = crashed
+
+            def list_specs(self):
+                return [{"key": L4_STD, "eligible": True}]
+
+            def create(self, spec, request_id, job_id, runtime_id):
+                create_calls.append(self.aid)
+                if not self.crashed:
+                    raise SystemExit("simulated crash mid-v1beta-create")
+                raise AssertionError("restart must reconcile old create before issuing another create")
+
+            def inspect(self, handle):
+                inspect_calls.append(self.aid)
+                raise ColabError(
+                    "HTTP 401 auth failed",
+                    error_code="colab_auth_failed",
+                    category="auth",
+                    phase="auth",
+                    http_status=401,
+                    remote_state_unknown=False,
+                )
+
+            def delete(self, handle):
+                return False
+
+        sched1 = Scheduler(
+            repo,
+            provider_factory=lambda j: CrashThenAuthFailProvider(j.get("account_id") or "acc-a", crashed=False),
+            executor_factory=lambda j: MockGPUExecutor(),
+            config=GpuConfig(enabled=True, real_enabled=True, create_retries=2),
+            clock=clock,
+        )
+        with pytest.raises(SystemExit):
+            for _ in range(10):
+                sched1.tick()
+        assert create_calls == ["acc-a"]
+
+        # Restart with a fresh scheduler; inspect fails with non-revoked 401.
+        clock.advance(5)
+        sched2 = Scheduler(
+            repo,
+            provider_factory=lambda j: CrashThenAuthFailProvider(j.get("account_id") or "acc-a", crashed=True),
+            executor_factory=lambda j: MockGPUExecutor(),
+            config=GpuConfig(enabled=True, real_enabled=True, create_retries=2),
+            clock=clock,
+        )
+        state = _drive_scheduler(sched2, repo, job["id"], clock, stop_states={"cleanup_pending", "failed", "running"}, max_ticks=6)
+        assert state["state"] == "cleanup_pending"
+        assert create_calls == ["acc-a"]
+        assert len(inspect_calls) >= 1
+        leases_a = [row for row in repo.list("leases", "owner") if row.get("account_id") == "acc-a"]
+        assert len(leases_a) == 1
+        assert leases_a[0]["state"] == "cleanup_pending"
+        assert leases_a[0].get("prior_create_remote_unknown") is True
+        assert confirmed_unallocated_lease(leases_a[0]) is False
+        assert not [row for row in repo.list("leases", "owner") if row.get("account_id") == "acc-b"]
+    finally:
+        store.engine.dispose()
+
+
+def test_reverse_sweep_stages_evicts_fatal_429_and_expired_cleanup_pending_stages(tmp_path, monkeypatch):
+    import io
+    import time
+
+    from app import reverse_stage
+    from PIL import Image
+
+    monkeypatch.setattr(reverse_stage.settings, "data_dir", tmp_path)
+    store, repo = _make_store()
+    clock = FakeClock()
+    try:
+        _add_account(repo, "acc-a", "主号A")
+        allocation_retry.save_allocation_retry_settings(
+            store,
+            "owner",
+            {"enabled": False, "gpu_pool": [L4_STD], "retry_interval_seconds": 10, "max_retries": 5},
+            now=clock.now,
+        )
+
+        def make_rev_job(idem: str, *, auto_select: bool = True):
+            buf = io.BytesIO()
+            Image.new("RGB", (64, 64), (10, 120, 220)).save(buf, format="PNG")
+            staged = reverse_stage.stage_image(store, "owner", "upload", buf.getvalue())
+            stage_id = staged["staged_image_id"]
+            job, _ = repo.create_job(
+                "owner",
+                {"kind": "image_reverse", "project_id": "proj-rev"},
+                idem,
+                admitted={
+                    "provider": "colab",
+                    "project_id": "proj-rev",
+                    "job_kind": "image_reverse",
+                    "workflow_key": "tool/image-reverse",
+                    "workflow_version": "1.0.0",
+                    "model_id": "qwen3-vl-8b-instruct-q4",
+                    "execution_policy": {
+                        "provider": "colab",
+                        "account_id": None if auto_select else "acc-a",
+                        "reuse_action": "new",
+                    },
+                    "account_id": None if auto_select else "acc-a",
+                    "requested_account_id": None if auto_select else "acc-a",
+                    "auto_select_account": auto_select,
+                    "max_runtime_minutes": 15,
+                    "instance_pool": "creation",
+                    "requested_spec": L4_STD,
+                    "initial_requested_spec": L4_STD,
+                    "reverse_stage_id": stage_id,
+                    "reverse_request": {
+                        "model_key": "qwen3-vl-8b-instruct-q4",
+                        "output_style": "english_detailed",
+                        "target_mode": "create_new",
+                        "effective_spec": L4_STD,
+                        "borrowed_native": False,
+                    },
+                    "reverse_queue_deadline": time.time() + 172800,
+                    "generation_timeouts": True,
+                    "snapshot": {"image_reverse": True, "schema_spec": None},
+                },
+                before_insert=lambda session, row: reverse_stage.bind_stage(session, row, stage_id),
+            )
+            return job, stage_id
+
+        # 1) Global-fatal 429 in cleanup_pending must be evicted immediately even before bound_expires_at.
+        job_429, _ = make_rev_job("idem-rev-429-evict")
+        repo.update(
+            "jobs",
+            job_429["id"],
+            {
+                "state": "cleanup_pending",
+                "cleanup_final_state": "failed",
+                "error_code": "colab_rate_limited",
+                "error_details": {"http_status": 429, "error_code": "colab_rate_limited"},
+            },
+            "owner",
+        )
+        reverse_stage.sweep_stages(store, time.time())
+        with pytest.raises(APIError):
+            reverse_stage.read_job_image(store, job_429)
+
+        # 2) Retryable error in cleanup_pending is kept before bound_expires_at, then evicted once expired.
+        job_retryable, stage_retryable = make_rev_job("idem-rev-expire-evict")
+        repo.update(
+            "jobs",
+            job_retryable["id"],
+            {
+                "state": "cleanup_pending",
+                "cleanup_final_state": "failed",
+                "error_code": "colab_assign_timeout",
+            },
+            "owner",
+        )
+        stage_row = store.get("reverse_stages", stage_retryable, "owner")
+        bound_exp = float(stage_row["bound_expires_at"])
+        reverse_stage.sweep_stages(store, bound_exp - 60)
+        assert len(reverse_stage.read_job_image(store, job_retryable)) > 0
+        reverse_stage.sweep_stages(store, bound_exp + 1)
+        with pytest.raises(APIError):
+            reverse_stage.read_job_image(store, job_retryable)
+
+        # 3) Pinned single-account account_fatal in cleanup_pending cannot switch accounts -> evicted.
+        job_pinned, _ = make_rev_job("idem-rev-pinned-fatal", auto_select=False)
+        repo.update(
+            "jobs",
+            job_pinned["id"],
+            {
+                "state": "cleanup_pending",
+                "cleanup_final_state": "failed",
+                "error_code": "colab_quota_exceeded",
+            },
+            "owner",
+        )
+        reverse_stage.sweep_stages(store, time.time())
+        with pytest.raises(APIError):
+            reverse_stage.read_job_image(store, job_pinned)
+    finally:
+        store.engine.dispose()

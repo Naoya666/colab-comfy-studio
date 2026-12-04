@@ -214,17 +214,23 @@ def invalidate_drive_caches(owner):
 
 
 def confirmed_unallocated_lease(data) -> bool:
-    """True when allocation failed strictly before creating any remote runtime."""
+    """True when allocation failed without leaving any remote runtime unconfirmed."""
     if not isinstance(data, dict):
         return False
-    return (
-        data.get("allocation_reconciliation") in {"pre_post_unallocated", "explicit_provider_refusal"}
-        and not data.get("handle")
-        and not data.get("tunnel_endpoint")
-        and not data.get("operation_name")
-        and not data.get("tunnel_post_sent")
-        and not data.get("prior_create_remote_unknown")
-    )
+    recon = data.get("allocation_reconciliation")
+    if recon not in {"pre_post_unallocated", "explicit_provider_refusal"}:
+        return False
+    if (
+        data.get("handle")
+        or data.get("tunnel_endpoint")
+        or data.get("operation_name")
+        or data.get("create_in_flight")
+        or data.get("prior_create_remote_unknown")
+    ):
+        return False
+    if recon == "pre_post_unallocated" and data.get("tunnel_post_sent"):
+        return False
+    return True
 
 
 def handle_lease_auth_failure(repo, lease, now, *, claim_token=None, cleanup=False):

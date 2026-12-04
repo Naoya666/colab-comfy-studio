@@ -506,7 +506,7 @@ def test_runtime_worker_restore_weights_drive_with_external_priority_and_fallbac
     assert "429" in records2[0].get("external_error", "")
     assert cache2.calls == ["drive_meta", "drive_fetch"]
 
-    # Case 3: drive_first fails -> falls back to external
+    # Case 3: drive_first transient failure -> falls back to external
     (comfy / "models" / "checkpoints" / "civitai.safetensors").unlink()
     monkeypatch.setattr(runtime_worker, "_download_external_url", fake_ext_ok)
     cache3 = FakeCache(fail_drive=True)
@@ -517,6 +517,37 @@ def test_runtime_worker_restore_weights_drive_with_external_priority_and_fallbac
     )
     assert records3[0]["source"] == "external"
     assert "drive 429" in records3[0].get("drive_error", "")
+
+    # Case 4: drive_first integrity failure (truncation / checksum mismatch) must NOT fall back to external
+    (comfy / "models" / "checkpoints" / "civitai.safetensors").unlink()
+    ext_calls.clear()
+
+    class CorruptDirectDriveCache(FakeCache):
+        def __init__(self, mode: str):
+            super().__init__()
+            self.mode = mode
+
+        def fetch(self, entry, dest, expected_sha256=None, label=""):
+            self.calls.append("drive_fetch")
+            if self.mode == "truncated":
+                dest.write_bytes(content[:5])
+                return hashlib.sha256(content[:5]).hexdigest(), hashlib.md5(content[:5]).hexdigest()
+            raise runtime_worker._IntegrityError("drive cached file failed size/md5 check")
+
+    for mode in ("truncated", "integrity_error"):
+        cache_corrupt = CorruptDirectDriveCache(mode)
+        with pytest.raises(runtime_worker.WorkerError):
+            runtime_worker._restore_weights(
+                comfy,
+                manifest,
+                60.0,
+                cache_corrupt,
+                prep=False,
+                download_priority=DRIVE_FIRST,
+                external_sources=ext_sources,
+            )
+        assert ext_calls == []
+        assert not (comfy / "models" / "checkpoints" / "civitai.safetensors").exists()
 
 
 def test_runtime_worker_restore_weights_hf_external_first_and_fallback(tmp_path: Path, monkeypatch):
