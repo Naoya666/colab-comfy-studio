@@ -18,8 +18,9 @@ import { FixedPromptPanel } from '../components/FixedPromptPanel';
 import { JsonPromptEditor } from '../components/JsonPromptEditor';
 import { ImageReverseModal, type ReverseApplyMode } from '../components/ImageReverseModal';
 import { ReferencePicker, supportsReferences } from '../components/ReferencePicker';
-import { RuntimeSelection } from '../components/RuntimeSelection';
+import { RuntimeSelection, isAccountSelectable } from '../components/RuntimeSelection';
 import type { RuntimeSelectionValue } from '../components/RuntimeSelection';
+import { accountStrategyLabel } from '../lib/account-selection';
 import { computeLabel } from '../components/WorkflowGpuSelection';
 import type { GpuAccount, GpuInstance } from '../components/AccountDirectory';
 import { Card, InfoTip, Segmented } from '../components/ui';
@@ -302,7 +303,9 @@ export function CreatePanel({
   );
   const showGeneralReferencePicker = Boolean(manifest && supportsReferences(manifest) && (split.assets.length === 0 || hasDeclaredAssets));
 
-  const selectedAccountAlias = accounts.find((a) => a.account_id === runtimeChoice.accountId)?.alias || runtimeChoice.accountId;
+  const selectableAccounts = accounts.filter(isAccountSelectable);
+  const effectiveAccountId = runtimeChoice.accountId || (selectableAccounts.length === 1 ? selectableAccounts[0].account_id : null);
+  const selectedAccountAlias = accounts.find((a) => a.account_id === effectiveAccountId)?.alias || effectiveAccountId;
   const selectedInstanceObj = instances.find((item) => (item.id || item.instance_id) === runtimeChoice.instanceId);
   const effectiveComputeSpec = computeSpec || (manifest?.compute_spec as Record<string, unknown> | undefined);
   const transferableForCreation = useMemo(
@@ -311,7 +314,7 @@ export function CreatePanel({
   );
   const runtimeSummary = [
     runtime === 'mock' ? '离线模拟' : 'Colab GPU',
-    selectedAccountAlias ? `账号 ${selectedAccountAlias}` : '自动账号',
+    selectedAccountAlias ? `账号 ${selectedAccountAlias}` : accountStrategyLabel(runtimeChoice.accountSelectionStrategy),
     ...(runtime === 'colab' ? [computeLabel(effectiveComputeSpec)] : []),
     selectedInstanceObj ? (selectedInstanceObj.instance_label || selectedInstanceObj.label || '指定机器') : '自动分配',
     LIFECYCLE_SHORT[runtimeChoice.lifecycle] + (['smart', 'retain'].includes(runtimeChoice.lifecycle) ? ` ${runtimeChoice.retainIdleMinutes}分` : ''),
@@ -427,7 +430,7 @@ export function CreatePanel({
                   { value: 'colab', label: 'Colab GPU', sub: settings?.real_enabled ? '真实出图' : '未启用', disabled: !settings?.real_enabled, icon: <Cloud size={17} strokeWidth={1.6} aria-hidden /> },
                 ]}
               />
-              <RuntimeSelection value={runtimeChoice} accounts={accounts} instances={instances} provider={runtime}
+              <RuntimeSelection value={runtimeChoice} accounts={accounts} balances={usage?.accounts} instances={instances} provider={runtime}
                 onChange={onRuntimeChoiceChange} />
               {gpuSelection}
               {batchMode === 'retain' && <p className="muted small">保留机器会继续产生 CU；本站只承诺保留到设定截止，Google 仍可能提前回收。</p>}
@@ -544,6 +547,8 @@ export function CreatePanel({
             realEnabled={Boolean(settings?.real_enabled && settings.offline_mode !== true)}
             initialProvider={runtime}
             initialAccount={runtimeChoice.accountId}
+            initialAccountStrategy={runtimeChoice.accountSelectionStrategy}
+            balances={usage?.accounts}
             accounts={accounts}
             referenceId={selectedAssets[0] || Object.values(params).find((value): value is string =>
               typeof value === 'string' && gallery.some((asset) => asset.id === value))}

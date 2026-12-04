@@ -372,6 +372,11 @@ class AccountService:
         alias = self._clean_text(body.get("alias"), 80)
         if not alias:
             raise APIError("VALIDATION_ERROR", "账号别名不能为空", 422)
+        from .account_selection import RESERVED_ACCOUNT_ALIAS_LIST, is_reserved_account_alias
+
+        if is_reserved_account_alias(alias):
+            reserved_text = "、".join(RESERVED_ACCOUNT_ALIAS_LIST)
+            raise APIError("VALIDATION_ERROR", f"账号别名不能使用保留策略名称（{reserved_text}）", 422)
         account_id = str(uuid.uuid4())
         drive_account_id, _ = self._validate_drive_account(body.get("drive_account_id"), self_account_id=account_id)
         data = {
@@ -402,6 +407,11 @@ class AccountService:
             patch["alias"] = self._clean_text(patch["alias"], 80)
             if not patch["alias"]:
                 raise APIError("VALIDATION_ERROR", "账号别名不能为空", 422)
+            from .account_selection import RESERVED_ACCOUNT_ALIAS_LIST, is_reserved_account_alias
+
+            if is_reserved_account_alias(patch["alias"]):
+                reserved_text = "、".join(RESERVED_ACCOUNT_ALIAS_LIST)
+                raise APIError("VALIDATION_ERROR", f"账号别名不能使用保留策略名称（{reserved_text}）", 422)
         if "enabled" in patch and not isinstance(patch["enabled"], bool):
             raise APIError("VALIDATION_ERROR", "enabled必须为布尔值", 422)
         if "allow_allocation" in patch and not isinstance(patch["allow_allocation"], bool):

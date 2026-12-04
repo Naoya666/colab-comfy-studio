@@ -55,6 +55,16 @@ import {
   type NativeRestartInfo,
 } from '../lib/stage-timeline';
 import { cuNumber, terminalStates } from '../lib/ui-helpers';
+import {
+  ACCOUNT_STRATEGY_OPTIONS,
+  DEFAULT_GPU_ACCOUNT_STRATEGY,
+  decodeAccountSelectValue,
+  encodeAccountSelectValue,
+  normalizeAccountStrategy,
+  shouldShowAutoStrategies,
+  type AccountSelectionStrategy,
+} from '../lib/account-selection';
+import { AccountSelectOptions } from '../components/AccountSelectOptions';
 import { useSmartPoll } from '../lib/smart-poll';
 import styles from '../gpu.module.css';
 
@@ -64,6 +74,7 @@ const AUTO_ACCOUNT_PREF = '__auto__';
 type Timeouts = { retain_idle_minutes: number; max_runtime_minutes: number };
 type NativePrefs = {
   account?: string;
+  accountStrategy?: AccountSelectionStrategy;
   spec?: Record<string, unknown> | null;
   storage?: ModelStorage;
   idleMinutes?: string;
@@ -94,6 +105,7 @@ function loadNativePrefs(): NativePrefs {
       : null;
     return {
       account: typeof parsed.account === 'string' ? parsed.account : undefined,
+      accountStrategy: normalizeAccountStrategy(parsed.accountStrategy, DEFAULT_GPU_ACCOUNT_STRATEGY),
       spec,
       storage: isValidStorage(parsed.storage) ? parsed.storage : undefined,
       idleMinutes: isPositiveIntText(parsed.idleMinutes) ? parsed.idleMinutes : undefined,
@@ -310,7 +322,12 @@ export function NativeComfyPage({ usage, accounts, accountsLoaded, instances, de
 }) {
   const initialPrefs = useMemo(() => loadNativePrefs(), []);
   const eligibleAccounts = useMemo(
-    () => accounts.filter(a => a.enabled !== false && a.allow_allocation !== false),
+    () => accounts.filter(a => {
+      if (a.archived || a.enabled === false || a.allow_allocation === false) return false;
+      const colabOk = a.authorization?.colab ? a.authorization.colab.connected === true : true;
+      const driveOk = a.authorization?.drive ? a.authorization.drive.connected === true : true;
+      return colabOk && driveOk;
+    }),
     [accounts],
   );
   const [account, setAccount] = useState(() => {
@@ -318,8 +335,11 @@ export function NativeComfyPage({ usage, accounts, accountsLoaded, instances, de
     if (initialPrefs.account) {
       if (!accountsLoaded || eligibleAccounts.some(a => a.account_id === initialPrefs.account)) return initialPrefs.account;
     }
-    return eligibleAccounts[0]?.account_id || '';
+    return eligibleAccounts.length >= 2 ? '' : (eligibleAccounts[0]?.account_id || '');
   });
+  const [accountStrategy, setAccountStrategy] = useState<AccountSelectionStrategy>(
+    () => normalizeAccountStrategy(initialPrefs.accountStrategy, DEFAULT_GPU_ACCOUNT_STRATEGY),
+  );
   const [spec, setSpec] = useState<Record<string, unknown> | null>(() => initialPrefs.spec ?? null);
   const [status, setStatus] = useState<NativeStatus | null>(null);
   const [error, setError] = useState('');
@@ -343,27 +363,32 @@ export function NativeComfyPage({ usage, accounts, accountsLoaded, instances, de
   const [runtimeMinutes, setRuntimeMinutes] = useState(() => initialPrefs.runtimeMinutes ?? '');
   const [wizardRequest, setWizardRequest] = useState<{ seq: number; step?: 1 | 2 | 3 | 4 | 5 } | null>(null);
   const timeoutsInitialized = useRef(Boolean(initialPrefs.storage && initialPrefs.idleMinutes && initialPrefs.runtimeMinutes));
-  const isAutoAccount = account === '';
+  const showAutoStrategies = shouldShowAutoStrategies(eligibleAccounts.length);
+  const effectiveAccount = account || (!showAutoStrategies && eligibleAccounts.length === 1 ? eligibleAccounts[0].account_id : '');
+  const isAutoAccount = effectiveAccount === '';
   const accountEligible = isAutoAccount
     ? eligibleAccounts.length > 0
-    : eligibleAccounts.some(a => a.account_id === account);
+    : eligibleAccounts.some(a => a.account_id === effectiveAccount);
   const autoAccountMixedDrives = isAutoAccount && countDistinctDriveAccounts(eligibleAccounts) > 1;
 
   useEffect(() => {
-    if (!accountsLoaded || isAutoAccount || accountEligible) return;
-    const fallback = eligibleAccounts[0]?.account_id || '';
-    if (fallback !== account) setAccount(fallback);
-  }, [accountsLoaded, isAutoAccount, accountEligible, eligibleAccounts, account]);
+    if (!accountsLoaded) return;
+    if (account && !eligibleAccounts.some(a => a.account_id === account)) {
+      const fallback = eligibleAccounts.length >= 2 ? '' : (eligibleAccounts[0]?.account_id || '');
+      if (fallback !== account) setAccount(fallback);
+    }
+  }, [accountsLoaded, eligibleAccounts, account]);
 
   useEffect(() => {
     const next: NativePrefs = {};
     next.account = account || AUTO_ACCOUNT_PREF;
+    next.accountStrategy = accountStrategy;
     if (spec) next.spec = spec;
     if (isValidStorage(storage)) next.storage = storage;
     if (isPositiveIntText(idleMinutes)) next.idleMinutes = idleMinutes;
     if (isPositiveIntText(runtimeMinutes)) next.runtimeMinutes = runtimeMinutes;
     saveNativePrefs(next);
-  }, [account, spec, storage, idleMinutes, runtimeMinutes]);
+  }, [account, accountStrategy, spec, storage, idleMinutes, runtimeMinutes]);
   const key = useRef(crypto.randomUUID());
   const opening = useRef(false);
   const restartDialog = useRef<HTMLDialogElement>(null);
@@ -686,7 +711,18 @@ export function NativeComfyPage({ usage, accounts, accountsLoaded, instances, de
     sendingStart.current = true;
     setStarting(true); setError('');
     try {
-      await apiFetch('/api/gpu/native/start', { method: 'POST', headers: { 'Idempotency-Key': key.current }, body: JSON.stringify({ account_id: account || null, spec: { key: spec }, retain_idle_minutes: Number(idleMinutes), max_runtime_minutes: Number(runtimeMinutes), ...storage }) });
+      await apiFetch('/api/gpu/native/start', {
+        method: 'POST',
+        headers: { 'Idempotency-Key': key.current },
+        body: JSON.stringify({
+          account_id: effectiveAccount || null,
+          ...(!effectiveAccount ? { account_selection_strategy: accountStrategy } : {}),
+          spec: { key: spec },
+          retain_idle_minutes: Number(idleMinutes),
+          max_runtime_minutes: Number(runtimeMinutes),
+          ...storage,
+        }),
+      });
       key.current = crypto.randomUUID();
       setPendingStart(true);
       setAutoOpen(!desktop);
@@ -733,7 +769,7 @@ export function NativeComfyPage({ usage, accounts, accountsLoaded, instances, de
           onSaved={refreshStatusNow}
           onOpenSettings={onOpenSettings}
         />
-        <NativeApiSettings accounts={accounts} />
+        <NativeApiSettings accounts={accounts} balances={usage?.accounts} />
       </div>
     </div>
     <p>打开官方节点编辑器。可以直接导入工作流 JSON 或拖入带工作流的原图，使用原生保存、扩展和 Manager。</p>
@@ -1199,16 +1235,35 @@ export function NativeComfyPage({ usage, accounts, accountsLoaded, instances, de
           )}
           {status?.ready && effective?.model_storage_mode === 'local' && <NativeModelPreparation />}
         </> : <>
-          <label className="field">Google 账号<select value={account} onChange={e => { setAccount(e.target.value); key.current = crypto.randomUUID(); }}>
-            <option value="">自动选择账号（多账号轮换）</option>
-            {eligibleAccounts.map(a => <option key={a.account_id} value={a.account_id}>{a.alias || a.account_id}</option>)}
+          <label className="field">Google 账号<select
+            value={effectiveAccount ? effectiveAccount : encodeAccountSelectValue(null, accountStrategy, DEFAULT_GPU_ACCOUNT_STRATEGY)}
+            onChange={e => {
+              const decoded = decodeAccountSelectValue(e.target.value, accountStrategy);
+              setAccount(decoded.accountId || '');
+              if (!decoded.accountId) setAccountStrategy(decoded.strategy);
+              key.current = crypto.randomUUID();
+            }}
+          >
+            <AccountSelectOptions
+              accounts={eligibleAccounts.map(a => ({ ...a, keyId: a.account_id }))}
+              eligibleCount={eligibleAccounts.length}
+              selectedAccountId={effectiveAccount || null}
+              selectedStrategy={accountStrategy}
+              defaultStrategy={DEFAULT_GPU_ACCOUNT_STRATEGY}
+              balances={usage?.accounts}
+            />
           </select></label>
-          {autoAccountMixedDrives && (
-            <p className="status" role="status">
-              提示：当前多个可用账号的 Google Drive 存储盘未统一。轮换到不同账号时将挂载该账号各自的 Drive 工作区；建议在「设置 → Google 账号」将小号存储盘绑定到主号，实现工作流与插件完全互通。
+          {isAutoAccount && showAutoStrategies && (
+            <p className="muted small">
+              {ACCOUNT_STRATEGY_OPTIONS.find(item => item.value === accountStrategy)?.shortHint}
             </p>
           )}
-          <WorkflowGpuSelection manifest={null} accountId={account || null} value={spec} onChange={value => { setSpec(value); key.current = crypto.randomUUID(); }}
+          {autoAccountMixedDrives && (
+            <p className="status" role="status">
+              提示：当前多个可用账号的 Google Drive 存储盘未统一。切换到不同账号时将挂载该账号各自的 Drive 工作区；建议在「设置 → Google 账号」将小号存储盘绑定到主号，实现工作流与插件完全互通。
+            </p>
+          )}
+          <WorkflowGpuSelection manifest={null} accountId={effectiveAccount || null} value={spec} onChange={value => { setSpec(value); key.current = crypto.randomUUID(); }}
             rateHint={rate => <p className="muted small">{rate == null || rate <= 0 ? '估算费率未知' : <>
               {String(spec?.accelerator || 'GPU')} 约 {cuNumber(rate)} CU/小时
               {selectedBalance?.balance != null && !selectedBalance.error && ` · 当前余额约可运行 ${(selectedBalance.balance / rate).toFixed(1)} 小时`}

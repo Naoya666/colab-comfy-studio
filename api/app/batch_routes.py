@@ -54,10 +54,17 @@ def build_batch_router(JobInput, admit_job, public_job):
             if explicit_values and explicit_values != {lifecycle}:
                 raise APIError("POLICY_INVALID", "同一批次的生命周期策略必须一致")
         account_ids = {policy.get("account_id") for policy in normalized}
+        account_strategies = {policy.get("account_selection_strategy") for policy in normalized}
         instance_ids = {policy.get("instance_id") for policy in normalized}
         reuse_actions = {policy.get("reuse_action", "auto") for policy in normalized}
         replace_ids = {policy.get("replace_instance_id") for policy in normalized}
-        if len(account_ids) > 1 or len(instance_ids) > 1 or len(reuse_actions) > 1 or len(replace_ids) > 1:
+        if (
+            len(account_ids) > 1
+            or len(account_strategies) > 1
+            or len(instance_ids) > 1
+            or len(reuse_actions) > 1
+            or len(replace_ids) > 1
+        ):
             raise APIError("POLICY_INVALID", "同一批次必须使用一致的账号、实例与复用策略")
         if lifecycle in {"smart", "retain"}:
             retain_minutes = {policy["retain_idle_minutes"] for policy in normalized}

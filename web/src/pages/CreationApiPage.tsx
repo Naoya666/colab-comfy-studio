@@ -6,7 +6,8 @@ import { WorkflowGpuSelection } from '../components/WorkflowGpuSelection';
 import { ConfirmDialog } from '../components/Feedback';
 import { JsonCodeBlock } from '../components/JsonCodeBlock';
 import { Card } from '../components/ui';
-import { apiFetch, cancelGpuJob, clearCreationWarmups, type AllocationRetryState, type Project } from '../lib/gpu-api';
+import { apiFetch, cancelGpuJob, clearCreationWarmups, type AllocationRetryState, type CuAccount, type Project } from '../lib/gpu-api';
+import { DEFAULT_GPU_ACCOUNT_STRATEGY, type AccountSelectionStrategy } from '../lib/account-selection';
 import { tryParseJsonContainer } from '../lib/json-prompt';
 import { formatAllocationRetryHeadline } from '../lib/allocation-retry-copy';
 import { projectOptionLabel } from '../lib/project-label';
@@ -38,6 +39,7 @@ type ListenerStatus = {
 type Config = {
   auto_start: boolean;
   account_id: string | null;
+  account_selection_strategy?: AccountSelectionStrategy;
   project_id?: string | null;
   gpu: Record<string, unknown>;
   lifecycle: RuntimeLifecycle;
@@ -140,8 +142,9 @@ function parseOriginsInput(text: string): string[] {
   return text.split(/[\n,]+/).map(item => item.trim()).filter(Boolean);
 }
 
-export function CreationApiPage({ accounts, projects = [], onProjectsRefresh }: {
+export function CreationApiPage({ accounts, balances, projects = [], onProjectsRefresh }: {
   accounts: GpuAccount[];
+  balances?: CuAccount[];
   projects?: Project[];
   onProjectsRefresh?: () => void;
 }) {
@@ -542,13 +545,23 @@ export function CreationApiPage({ accounts, projects = [], onProjectsRefresh }: 
             经创作 API 提交的正式出图与下方「启动工作流」预热任务都会归入所选项目；保持默认时自动写入独立的「创作 API」项目。
           </span>
         </div>
-        <RuntimeSelection value={{ accountId: draft.account_id, instanceId: null, lifecycle: draft.lifecycle,
-          retainIdleMinutes: draft.retain_idle_minutes }} accounts={accounts} instances={[]} provider="colab" showInstances={false}
-          onChange={value => setDraft({ ...draft, account_id: value.accountId, lifecycle: value.lifecycle,
-            retain_idle_minutes: value.retainIdleMinutes })} />
+        <RuntimeSelection value={{
+          accountId: draft.account_id,
+          accountSelectionStrategy: draft.account_selection_strategy || DEFAULT_GPU_ACCOUNT_STRATEGY,
+          instanceId: null,
+          lifecycle: draft.lifecycle,
+          retainIdleMinutes: draft.retain_idle_minutes,
+        }} accounts={accounts} balances={balances} instances={[]} provider="colab" showInstances={false}
+          onChange={value => setDraft({
+            ...draft,
+            account_id: value.accountId,
+            account_selection_strategy: value.accountSelectionStrategy || DEFAULT_GPU_ACCOUNT_STRATEGY,
+            lifecycle: value.lifecycle,
+            retain_idle_minutes: value.retainIdleMinutes,
+          })} />
         {draft.account_id && !accounts.some(account => account.account_id === draft.account_id && !account.archived
           && account.enabled !== false && account.authorization?.colab?.connected !== false) &&
-          <p className="status error" role="alert">默认算力账号不可用。请选择健康账号，或<button type="button" className="button secondary" onClick={() => setDraft({ ...draft, account_id: null })}>跟随自动账号池</button></p>}
+          <p className="status error" role="alert">默认算力账号不可用。请选择健康账号，或<button type="button" className="button secondary" onClick={() => setDraft({ ...draft, account_id: null, account_selection_strategy: DEFAULT_GPU_ACCOUNT_STRATEGY })}>跟随自动账号池</button></p>}
         <WorkflowGpuSelection manifest={null} accountId={draft.account_id} value={draft.gpu}
           onChange={gpu => { if (gpu) setDraft({ ...draft, gpu }); }} label="默认 GPU（仅新开机生效）" requireSelection />
         <p className="muted small">

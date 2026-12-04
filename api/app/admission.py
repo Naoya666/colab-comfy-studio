@@ -265,11 +265,21 @@ def admit_job(
                 422,
             )
     policy["resolved_compute_spec"] = requested_spec.get("key") if requested_spec else None
+    from .gpu.account_selection import DEFAULT_GPU_STRATEGY, normalize_strategy
+
+    account_strategy = (
+        normalize_strategy(policy.get("account_selection_strategy"), default=DEFAULT_GPU_STRATEGY)
+        if user_auto_account
+        else None
+    )
+    if account_strategy is not None:
+        policy["account_selection_strategy"] = account_strategy
     compute_fields = {
         "instance_pool": POOL_CREATION,
         "requested_spec": requested_spec,
         "initial_requested_spec": requested_spec,
         "auto_select_account": user_auto_account,
+        **({"account_selection_strategy": account_strategy} if account_strategy is not None else {}),
         "compute_warnings": compute_warnings,
         "workflow_version_id": workflow["id"],
         "generation_timeouts": True,
@@ -537,6 +547,7 @@ def preview_job_reuse(st, user, body: dict) -> dict:
         creation_fingerprint=fingerprint,
         selected_spec=selected_spec,
         account_id=body.get("account_id"),
+        account_selection_strategy=body.get("account_selection_strategy"),
         instance_id=body.get("instance_id"),
         lifecycle=str(body.get("lifecycle") or "save"),
         retain_idle_minutes=int(body.get("retain_idle_minutes") or 15),

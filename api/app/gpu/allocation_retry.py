@@ -486,6 +486,14 @@ def _resolve_candidate_accounts_in_tx(
     """Return (ordered_account_ids, alias_map, global_stop_reason, cu_excluded_reasons)."""
     auto_select = is_auto_account_job(job)
     project_id = job.get("project_id")
+    from .account_selection import (
+        STRATEGY_MAX_BALANCE,
+        extract_job_strategy,
+        order_accounts_in_tx,
+    )
+    from .repository import GpuAllocationCursorRow
+
+    strategy = extract_job_strategy(job)
     acct_rows = session.scalars(select(GpuAccountRow).where(GpuAccountRow.owner_id == owner_id)).all()
     alias_map: dict[str, str] = {}
     by_id: dict[str, GpuAccountRow] = {}
@@ -497,7 +505,32 @@ def _resolve_candidate_accounts_in_tx(
 
     colab_connected = _colab_connected_account_ids_in_tx(session, owner_id)
 
-    if auto_select:
+    if auto_select and strategy == STRATEGY_MAX_BALANCE:
+        locked_max = (
+            job.get("account_id")
+            or job.get("retry_target_account_id")
+            or (preferred_order[0] if preferred_order else None)
+        )
+        if isinstance(locked_max, str) and locked_max:
+            if locked_max in excluded_ids:
+                raw_ids = []
+            else:
+                row = by_id.get(locked_max)
+                if row is not None and _account_row_usable(row, owner_id, project_id) and (
+                    colab_connected is None or locked_max in colab_connected
+                ):
+                    raw_ids = [locked_max]
+                else:
+                    raw_ids = []
+        else:
+            raw_ids = sorted(
+                aid
+                for aid, row in by_id.items()
+                if aid not in excluded_ids
+                and _account_row_usable(row, owner_id, project_id)
+                and (colab_connected is None or aid in colab_connected)
+            )
+    elif auto_select:
         raw_ids = sorted(
             aid
             for aid, row in by_id.items()
@@ -545,14 +578,32 @@ def _resolve_candidate_accounts_in_tx(
             continue
         filtered.append(aid)
 
-    # Preserve stable rotation order starting from preferred_order.
+    if auto_select and filtered:
+        strategy_ordered = order_accounts_in_tx(
+            session,
+            filtered,
+            owner_id,
+            project_id,
+            strategy=strategy,
+            provider="colab",
+            id_of=lambda aid: aid,
+            cursor_model=GpuAllocationCursorRow,
+            advance_cursor=False,
+        )
+    else:
+        strategy_ordered = filtered
+
+    if auto_select and strategy == STRATEGY_MAX_BALANCE:
+        return strategy_ordered[:1], alias_map, None, cu_excluded
+
+    # Preserve stable rotation order starting from preferred_order, followed by strategy order.
     ordered: list[str] = []
     seen: set[str] = set()
     for aid in preferred_order:
-        if aid in filtered and aid not in seen:
+        if aid in strategy_ordered and aid not in seen:
             seen.add(aid)
             ordered.append(aid)
-    for aid in filtered:
+    for aid in strategy_ordered:
         if aid not in seen:
             seen.add(aid)
             ordered.append(aid)
@@ -1045,6 +1096,14 @@ def maybe_defer_allocation_retry(
                     )
             if not is_auto_account_job(jdata):
                 _abort("aborted", f"所选账号不可用或鉴权/配额受限（{err_code or 'account_fatal'}），已停止自动排队抢卡")
+                return None
+            from .account_selection import extract_job_strategy, is_single_account_strategy
+
+            if is_single_account_strategy(extract_job_strategy(jdata)):
+                _abort(
+                    "aborted",
+                    f"余额最多账号不可用或鉴权/配额受限（{err_code or 'account_fatal'}），按「余额最多」策略不切换其他账号，已停止自动排队抢卡",
+                )
                 return None
 
         if err_kind == "spec_ineligible":

@@ -550,9 +550,19 @@ def _validate_admit_request(repo, owner, body, key):
         account = raw_account.strip()
     else:
         raise APIError("NATIVE_INPUT", "请选择有效的账号或使用自动选择账号", 422)
+    from .account_selection import DEFAULT_GPU_STRATEGY, normalize_strategy
+
+    try:
+        account_strategy = (
+            normalize_strategy(body.get("account_selection_strategy"), default=DEFAULT_GPU_STRATEGY)
+            if account is None
+            else None
+        )
+    except ValueError as exc:
+        raise APIError("NATIVE_INPUT", str(exc), 422) from exc
     if not isinstance(body.get("spec"), dict):
         raise APIError("NATIVE_INPUT", "请选择 GPU 规格", 422)
-    return cfg, timeouts, storage, commit, account
+    return cfg, timeouts, storage, commit, account, account_strategy
 
 
 def _admit_locked(
@@ -567,7 +577,7 @@ def _admit_locked(
     _validated=None,
 ):
     """Admit a native ComfyUI start job while caller already holds dispatch_lock (non-reentrant)."""
-    cfg, timeouts, storage, commit, account = _validated or _validate_admit_request(repo, owner, body, key)
+    cfg, timeouts, storage, commit, account, account_strategy = _validated or _validate_admit_request(repo, owner, body, key)
     if hasattr(repo, "get_by_idempotency_key"):
         previous = repo.get_by_idempotency_key("jobs", owner, key)
     else:
@@ -744,13 +754,16 @@ def _admit_locked(
     now_admit = time.time()
     new_hard_deadline = now_admit + timeouts["max_runtime_minutes"] * 60
     policy = {"provider": "colab", "lifecycle": "retain", "account_id": account,
+              **({"account_selection_strategy": account_strategy} if account is None and account_strategy else {}),
               **timeouts, **storage}
     patch = {
         **({"native_api_key_id": api_key_id} if api_key_id else {}),
         "instance_pool": "native",
         "native_request_hash": digest(body), "project_id": project, "provider": "colab",
         "account_id": account, "requested_account_id": account,
-        "auto_select_account": account is None, "requires_drive": bool(credentials),
+        "auto_select_account": account is None,
+        **({"account_selection_strategy": account_strategy} if account is None and account_strategy else {}),
+        "requires_drive": bool(credentials),
         **({"warnings": list(dict.fromkeys(warnings))} if warnings else {}),
         "requested_instance_id": standby_retry_instance["id"] if standby_retry_instance else None,
         "native_standby_retry": bool(standby_retry_instance),

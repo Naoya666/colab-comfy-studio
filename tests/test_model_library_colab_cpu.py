@@ -286,6 +286,7 @@ def test_http_transfer_settings_crud_validation_and_account_delete_cleanup(env):
         "small_file_filter_enabled": False,
         "small_file_threshold_mb": DEFAULT_SMALL_FILE_THRESHOLD_MB,
         "account_id": None,
+        "account_selection_strategy": "idle_first",
     }
 
     # Save valid colab_cpu config
@@ -299,7 +300,27 @@ def test_http_transfer_settings_crud_validation_and_account_delete_cleanup(env):
         "small_file_filter_enabled": True,
         "small_file_threshold_mb": 150,
         "account_id": "acc-1",
+        "account_selection_strategy": "idle_first",
     }
+
+    # Save custom strategy & reject invalid strategy
+    r_strat = client.put(
+        "/api/gpu/model-library/transfer-settings",
+        json={"mode": "colab_cpu", "account_id": None, "account_selection_strategy": "smart"},
+    )
+    assert r_strat.status_code == 200
+    assert r_strat.json()["data"]["account_selection_strategy"] == "smart"
+    assert client.put(
+        "/api/gpu/model-library/transfer-settings",
+        json={"mode": "colab_cpu", "account_selection_strategy": "unknown"},
+    ).status_code == 422
+
+    # Restore pinned account before delete-cleanup assertion below
+    r_pin = client.put(
+        "/api/gpu/model-library/transfer-settings",
+        json={"mode": "colab_cpu", "small_file_filter_enabled": True, "small_file_threshold_mb": 150, "account_id": acc["id"]},
+    )
+    assert r_pin.status_code == 200
 
     # Invalid inputs rejected
     assert client.put("/api/gpu/model-library/transfer-settings", json={"mode": "gpu"}).status_code == 422

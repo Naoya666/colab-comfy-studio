@@ -39,6 +39,7 @@ def policy(store, owner):
     return {
         "auto_start": False,
         "account_id": None,
+        "account_selection_strategy": "smart",
         "gpu": None,
         "auth_mode": "strict",
         "allow_lan": False,
@@ -89,6 +90,15 @@ def validate_policy(repo, owner, body):
         account = account.strip() or None
     elif account is not None:
         raise APIError("NATIVE_API_INPUT", "Google 账号参数无效")
+    from .gpu.account_selection import DEFAULT_GPU_STRATEGY, normalize_strategy
+
+    try:
+        account_strategy = normalize_strategy(
+            merged.get("account_selection_strategy"),
+            default=DEFAULT_GPU_STRATEGY,
+        )
+    except ValueError as exc:
+        raise APIError("NATIVE_API_INPUT", str(exc)) from exc
     if merged["auto_start"]:
         from .admission import _eligible_colab_accounts, _require_colab_account
 
@@ -109,6 +119,7 @@ def validate_policy(repo, owner, body):
     return {
         "auto_start": merged["auto_start"],
         "account_id": account or None,
+        "account_selection_strategy": account_strategy,
         "gpu": gpu or None,
         "auth_mode": merged["auth_mode"],
         "allow_lan": merged["allow_lan"],
@@ -443,7 +454,13 @@ def request_start(repo, owner, key, *, api_key_label=None):
     values = policy(repo.store, owner)
     if not values["auto_start"]:
         return None
-    body = {"account_id": values["account_id"], "spec": {"key": values["gpu"]},
-            "retain_idle_minutes": values["retain_idle_minutes"], "max_runtime_minutes": values["max_runtime_minutes"], **native.model_storage(values)}
+    body = {
+        "account_id": values["account_id"],
+        **({"account_selection_strategy": values.get("account_selection_strategy") or "smart"} if not values.get("account_id") else {}),
+        "spec": {"key": values["gpu"]},
+        "retain_idle_minutes": values["retain_idle_minutes"],
+        "max_runtime_minutes": values["max_runtime_minutes"],
+        **native.model_storage(values),
+    }
     return native.admit(repo, owner, body, f"native-api-start:{uuid.uuid4().hex}",
                         api_key_id=key["id"] if key else (api_key_label or "admin"))

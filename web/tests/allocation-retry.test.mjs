@@ -23,12 +23,14 @@ test('allocation retry copy helper and settings UI wiring', async () => {
   assert.match(retrySettings, /自动抵扣/);
 
   const nativePage = fs.readFileSync(path.join(root, 'src/pages/NativeComfyPage.tsx'), 'utf8');
-  assert.match(nativePage, /自动选择账号（多账号轮换）/);
+  assert.match(nativePage, /AccountSelectOptions/);
+  assert.match(nativePage, /account_selection_strategy/);
   assert.match(nativePage, /停止排队/);
   assert.match(nativePage, /allocation_retry/);
 
   const nativeApi = fs.readFileSync(path.join(root, 'src/components/NativeApiSettings.tsx'), 'utf8');
-  assert.match(nativeApi, /自动选择账号（多账号轮换）/);
+  assert.match(nativeApi, /AccountSelectOptions/);
+  assert.match(nativeApi, /account_selection_strategy/);
 
   const creationApi = fs.readFileSync(path.join(root, 'src/pages/CreationApiPage.tsx'), 'utf8');
   assert.match(creationApi, /allocation_retry/);

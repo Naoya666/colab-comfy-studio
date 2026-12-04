@@ -12,6 +12,7 @@ _NEW_POLICY_FIELDS = {
     "compute_spec",
     "allocation",
     "account_id",
+    "account_selection_strategy",
     "instance_id",
     "lifecycle",
     "retain_idle_minutes",
@@ -42,6 +43,7 @@ class Policy(BaseModel):
 
     allocation: Literal["auto", "existing"] = "auto"
     account_id: str | None = None
+    account_selection_strategy: Literal["smart", "round_robin", "max_balance", "idle_first"] | None = None
     instance_id: str | None = None
     reuse_action: Literal["auto", "reuse", "replace", "new"] = "auto"
     replace_instance_id: str | None = None
@@ -112,6 +114,8 @@ def normalize_policy(policy: Policy | dict) -> dict:
         lifecycle=lifecycle,
         retain_idle_minutes=parsed.retain_idle_minutes,
     )
+    if "account_selection_strategy" in parsed.model_fields_set or parsed.account_selection_strategy is not None:
+        data["account_selection_strategy"] = parsed.account_selection_strategy
     if "reuse_action" in parsed.model_fields_set or parsed.reuse_action != "auto":
         data["reuse_action"] = parsed.reuse_action
     if "replace_instance_id" in parsed.model_fields_set or parsed.replace_instance_id is not None:
@@ -214,6 +218,7 @@ class ReusePreviewInput(BaseModel):
     project_id: str | None = None
     provider: Literal["mock", "colab"] = "colab"
     account_id: str | None = None
+    account_selection_strategy: Literal["smart", "round_robin", "max_balance", "idle_first"] | None = None
     instance_id: str | None = None
     compute_spec: dict | None = None
     lifecycle: Literal["save", "batch", "smart", "retain"] = "save"

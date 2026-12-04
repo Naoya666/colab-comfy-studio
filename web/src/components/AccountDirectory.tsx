@@ -28,6 +28,7 @@ import type {
   GoogleAuthChannel,
 } from '../lib/v020-types';
 import { cuNumber } from '../lib/ui-helpers';
+import { validateAccountAlias } from '../lib/account-selection';
 import { useBodyScrollLock } from '../lib/modal-scroll-lock';
 import { ColabCliAuthDialog } from './ColabCliAuthDialog';
 import styles from './v020.module.css';
@@ -432,6 +433,11 @@ export function AccountDirectory({ accounts: suppliedAccounts, accountsLoaded = 
   }
 
   async function createReplacement() {
+    const aliasErr = validateAccountAlias(newAlias);
+    if (aliasErr) {
+      setLifecycleError(aliasErr);
+      return;
+    }
     const operation = `replacement-create-${newAlias.trim()}`;
     setBusy(operation);
     setLifecycleError('');
@@ -467,6 +473,11 @@ export function AccountDirectory({ accounts: suppliedAccounts, accountsLoaded = 
     event.preventDefault();
     const nextAlias = alias.trim();
     if (!nextAlias || busy) return;
+    const aliasErr = validateAccountAlias(nextAlias);
+    if (aliasErr) {
+      setError(aliasErr);
+      return;
+    }
     const operation = 'account-create';
     setBusy(operation); setError(''); setStatus('正在创建账号目录…');
     try {
@@ -622,7 +633,15 @@ export function AccountDirectory({ accounts: suppliedAccounts, accountsLoaded = 
               <div className={styles.cardTop}>
                 <div className={styles.minWidth}>
                   {editingId === account.account_id ? (
-                    <div className={styles.inlineEdit}><input value={editAlias} onChange={(event) => setEditAlias(event.target.value)} autoFocus aria-label="账号别名" /><button type="button" className={styles.button} disabled={!editAlias.trim() || Boolean(busy)} onClick={() => { void updateAccount(account, { alias: editAlias.trim() }, `account-rename-${account.account_id}`, '账号别名已更新。'); setEditingId(null); }}>保存</button><button type="button" className={styles.buttonSecondary} onClick={() => setEditingId(null)}>取消</button></div>
+                    <div className={styles.inlineEdit}><input value={editAlias} onChange={(event) => setEditAlias(event.target.value)} autoFocus aria-label="账号别名" /><button type="button" className={styles.button} disabled={!editAlias.trim() || Boolean(busy)} onClick={() => {
+                      const aliasErr = validateAccountAlias(editAlias);
+                      if (aliasErr) {
+                        setError(aliasErr);
+                        return;
+                      }
+                      void updateAccount(account, { alias: editAlias.trim() }, `account-rename-${account.account_id}`, '账号别名已更新。');
+                      setEditingId(null);
+                    }}>保存</button><button type="button" className={styles.buttonSecondary} onClick={() => setEditingId(null)}>取消</button></div>
                   ) : <><h3>{account.alias || '未命名账号'}</h3><p className={styles.muted}>{account.email_masked || '身份邮箱已隐藏'} · 最近检查：{checkedAt(account)}</p></>}
                 </div>
                 <span className={`${styles.badge} ${account.status === 'connected' ? styles.good : account.status === 'error' ? styles.bad : ''}`}>{statusLabel(account.status)}</span>

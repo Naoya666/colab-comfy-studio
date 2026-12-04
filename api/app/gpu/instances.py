@@ -441,32 +441,32 @@ class InstanceService:
     def _cursor_id(self, owner_id, project_id):
         return str(uuid.uuid5(uuid.NAMESPACE_URL, f"colab-gpu-allocation-cursor:{owner_id}:{project_id or ''}"))
 
-    def _choose_account(self, session, accounts, owner_id, project_id):
-        from .ccu import _snapshot_key, setting
+    def _choose_account(
+        self,
+        session,
+        accounts,
+        owner_id,
+        project_id,
+        *,
+        strategy: str = "smart",
+        provider: str = "colab",
+    ):
+        from .account_selection import order_accounts_in_tx
 
-        preferred = []
-        for account in accounts:
-            snapshot = setting(session, _snapshot_key(owner_id, self._account_id(account)))
-            if snapshot.get("balance") is not None and not snapshot.get("error"):
-                preferred.append(account)
-        if preferred:
-            accounts = preferred
-        if len(accounts) == 1:
-            return accounts[0]
-        model = self._model("allocation_cursors")
-        cursor_id = self._cursor_id(owner_id, project_id)
-        cursor = session.scalar(select(model).where(model.id == cursor_id))
-        if cursor is None:
-            now = self._utcnow()
-            cursor = model(id=cursor_id, owner_id=owner_id, project_id=project_id, state="active", version=0, data={"next_index": 0}, created_at=now, updated_at=now)
-            session.add(cursor)
-            session.flush()
-        data = self._data(cursor)
-        index = int(data.get("next_index", 0)) % len(accounts)
-        selected = accounts[index]
-        data.update(next_index=(index + 1) % len(accounts), last_account_id=self._account_id(selected))
-        self._set(cursor, data, state="active", session=session)
-        return selected
+        ordered = order_accounts_in_tx(
+            session,
+            accounts,
+            owner_id,
+            project_id,
+            strategy=strategy,
+            provider=provider,
+            id_of=self._account_id,
+            cursor_model=self._model("allocation_cursors"),
+            advance_cursor=True,
+            utcnow_fn=self._utcnow,
+            set_row_fn=self._set,
+        )
+        return ordered[0]
 
     def _filter_eligible_accounts(self, accounts, job):
         raw = job.get("eligible_account_ids")
@@ -481,7 +481,17 @@ class InstanceService:
         return matched
 
     def _select_create_account(
-        self, session, accounts, owner_id, project_id, requested_account, retry_target_account, job=None
+        self,
+        session,
+        accounts,
+        owner_id,
+        project_id,
+        requested_account,
+        retry_target_account,
+        job=None,
+        *,
+        strategy: str = "smart",
+        provider: str = "colab",
     ):
         if requested_account:
             return accounts[0]
@@ -491,7 +501,14 @@ class InstanceService:
                 return matched
         if job is not None:
             accounts = self._filter_eligible_accounts(accounts, job)
-        return self._choose_account(session, accounts, owner_id, project_id)
+        return self._choose_account(
+            session,
+            accounts,
+            owner_id,
+            project_id,
+            strategy=strategy,
+            provider=provider,
+        )
 
     def _instance_pool(self, session, instance) -> str:
         data = self._data(instance)
@@ -940,6 +957,7 @@ class InstanceService:
         creation_fingerprint: str | None,
         selected_spec: Mapping | None,
         account_id: str | None,
+        account_selection_strategy: str | None = None,
         instance_id: str | None,
         lifecycle: str,
         retain_idle_minutes: int,
@@ -1010,6 +1028,23 @@ class InstanceService:
                     accounts = [a for a in accounts if self._account_id(a) in eligible]
                 except APIError:
                     accounts = []
+            if not account_id and accounts:
+                from .account_selection import STRATEGY_MAX_BALANCE, normalize_strategy, order_accounts_in_tx
+
+                try:
+                    preview_strategy = normalize_strategy(account_selection_strategy)
+                except ValueError:
+                    preview_strategy = None
+                if preview_strategy == STRATEGY_MAX_BALANCE:
+                    accounts = order_accounts_in_tx(
+                        session,
+                        accounts,
+                        owner_id,
+                        project_id,
+                        strategy=STRATEGY_MAX_BALANCE,
+                        provider=provider,
+                        id_of=self._account_id,
+                    )
             account_ids = {self._account_id(a) for a in accounts}
             active = self._active_creation_instances_in_tx(session, owner_id, provider, account_ids)
             if instance_id:
@@ -1701,6 +1736,33 @@ class InstanceService:
                             409,
                         )
             account_id = self._account_id(accounts[0]) if requested_account else None
+            from .account_selection import (
+                STRATEGY_MAX_BALANCE,
+                extract_job_strategy,
+                order_accounts_in_tx,
+            )
+
+            account_strategy = extract_job_strategy(job)
+            if not requested_account and account_strategy == STRATEGY_MAX_BALANCE:
+                if retry_target_account:
+                    locked = [a for a in accounts if self._account_id(a) == retry_target_account]
+                    if not locked:
+                        raise APIError(
+                            "ACCOUNT_UNAVAILABLE",
+                            "余额最多账号当前不可用，按「余额最多」策略不切换其他账号",
+                            409,
+                        )
+                    accounts = locked
+                else:
+                    accounts = order_accounts_in_tx(
+                        session,
+                        accounts,
+                        owner_id,
+                        project_id,
+                        strategy=STRATEGY_MAX_BALANCE,
+                        provider=provider,
+                        id_of=self._account_id,
+                    )
 
             # 1) Ephemeral pool (CUDA smoke, workflow smoke, CPU prep):
             #    NEVER implicitly reuse; only explicit requested_instance_id for workflow_smoke may claim an ephemeral standby card.
@@ -1751,9 +1813,16 @@ class InstanceService:
                         session, instance, job, account, key, stable_id, "requested_ephemeral_standby"
                     )
                 account = self._select_create_account(
-                    session, accounts, owner_id, project_id, requested_account, retry_target_account
+                    session,
+                    accounts,
+                    owner_id,
+                    project_id,
+                    requested_account,
+                    retry_target_account,
+                    strategy=account_strategy,
+                    provider=provider,
                 )
-                reason = "requested_account" if requested_account else ("allocation_retry" if retry_target_account else "round_robin")
+                reason = "requested_account" if requested_account else ("allocation_retry" if retry_target_account else account_strategy)
                 return self._create_instance(session, job, account, key, stable_id, reason)
 
             # 2) Native pool: NEVER reuse creation/ephemeral instances, NEVER block others.
@@ -1772,9 +1841,16 @@ class InstanceService:
                         raise InstanceConflict("指定原生实例不兼容或已被占用")
                     return self._claim_existing(session, instance, job, account, key, stable_id, "requested_instance")
                 account = self._select_create_account(
-                    session, accounts, owner_id, project_id, requested_account, retry_target_account
+                    session,
+                    accounts,
+                    owner_id,
+                    project_id,
+                    requested_account,
+                    retry_target_account,
+                    strategy=account_strategy,
+                    provider=provider,
                 )
-                reason = "requested_account" if requested_account else ("allocation_retry" if retry_target_account else "round_robin")
+                reason = "requested_account" if requested_account else ("allocation_retry" if retry_target_account else account_strategy)
                 return self._create_instance(session, job, account, key, stable_id, reason)
 
             # 3) Creation pool (frontend Create + batches + workbench + Creation API)
@@ -1784,7 +1860,14 @@ class InstanceService:
             if reuse_action == "replace" or wait_delete_id:
                 self._validate_new_creation_spec(job, order_table)
                 account = self._select_create_account(
-                    session, accounts, owner_id, project_id, requested_account, retry_target_account
+                    session,
+                    accounts,
+                    owner_id,
+                    project_id,
+                    requested_account,
+                    retry_target_account,
+                    strategy=account_strategy,
+                    provider=provider,
                 )
                 return self._create_instance(
                     session, job, account, key, stable_id, "requested_account" if requested_account else "replace_new"
@@ -1798,19 +1881,26 @@ class InstanceService:
                     reason = "requested_account"
                 elif retry_target_account:
                     account = self._select_create_account(
-                        session, accounts, owner_id, project_id, None, retry_target_account
+                        session,
+                        accounts,
+                        owner_id,
+                        project_id,
+                        None,
+                        retry_target_account,
+                        strategy=account_strategy,
+                        provider=provider,
                     )
                     reason = "allocation_retry"
                 else:
                     candidate_accounts = self._filter_eligible_accounts(accounts, job)
-                    active_accounts = {
-                        self._data(r).get("account_id")
-                        for r in self._rows(session, "instances", owner_id)
-                        if r.state != "deleted" and self._data(r).get("provider") == provider
-                    }
-                    idle_accounts = [a for a in candidate_accounts if self._account_id(a) not in active_accounts]
-                    pool_accounts = idle_accounts or candidate_accounts
-                    account = self._choose_account(session, pool_accounts, owner_id, project_id)
+                    account = self._choose_account(
+                        session,
+                        candidate_accounts,
+                        owner_id,
+                        project_id,
+                        strategy=account_strategy,
+                        provider=provider,
+                    )
                     reason = "requested_new"
                 return self._create_instance(session, job, account, key, stable_id, reason)
 
@@ -1956,9 +2046,16 @@ class InstanceService:
                     raise AllocationError("没有可复用实例，请先在创作 → API 设置启动工作流")
                 self._validate_new_creation_spec(job, order_table)
                 account = self._select_create_account(
-                    session, accounts, owner_id, project_id, requested_account, retry_target_account
+                    session,
+                    accounts,
+                    owner_id,
+                    project_id,
+                    requested_account,
+                    retry_target_account,
+                    strategy=account_strategy,
+                    provider=provider,
                 )
-                reason = "requested_account" if requested_account else ("allocation_retry" if retry_target_account else "round_robin")
+                reason = "requested_account" if requested_account else ("allocation_retry" if retry_target_account else account_strategy)
                 return self._create_instance(session, job, account, key, stable_id, reason)
 
             # Frontend creation (`reuse_action == "auto"`):
@@ -2031,9 +2128,16 @@ class InstanceService:
 
             self._validate_new_creation_spec(job, order_table)
             account = self._select_create_account(
-                session, accounts, owner_id, project_id, requested_account, retry_target_account
+                session,
+                accounts,
+                owner_id,
+                project_id,
+                requested_account,
+                retry_target_account,
+                strategy=account_strategy,
+                provider=provider,
             )
-            reason = "requested_account" if requested_account else ("allocation_retry" if retry_target_account else "round_robin")
+            reason = "requested_account" if requested_account else ("allocation_retry" if retry_target_account else account_strategy)
             return self._create_instance(session, job, account, key, stable_id, reason)
 
     # ---- scheduler lifecycle -------------------------------------------------------

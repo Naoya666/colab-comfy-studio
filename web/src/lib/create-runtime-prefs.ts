@@ -1,4 +1,9 @@
 import type { Provider } from './gpu-api';
+import {
+  DEFAULT_GPU_ACCOUNT_STRATEGY,
+  normalizeAccountStrategy,
+  type AccountSelectionStrategy,
+} from './account-selection';
 import type { GpuInstance } from '../components/AccountDirectory';
 import type { RuntimeChoice } from '../pages/CreatePage';
 
@@ -8,6 +13,7 @@ const CREATE_RUNTIME_PREFS_KEY = 'studio-create-runtime-prefs';
 export type SavedCreateRuntimePrefs = {
   runtime: Provider;
   accountId: string;
+  accountSelectionStrategy: AccountSelectionStrategy;
   lifecycle: RuntimeChoice['lifecycle'];
   retainIdleMinutes: number;
   maxRuntime: number;
@@ -62,6 +68,7 @@ export function loadCreateRuntimePrefs(): SavedCreateRuntimePrefs {
   const fallback: SavedCreateRuntimePrefs = {
     runtime: 'mock',
     accountId: '',
+    accountSelectionStrategy: DEFAULT_GPU_ACCOUNT_STRATEGY,
     lifecycle: 'save',
     retainIdleMinutes: 15,
     maxRuntime: 30,
@@ -73,6 +80,10 @@ export function loadCreateRuntimePrefs(): SavedCreateRuntimePrefs {
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return fallback;
     const runtime: Provider = parsed.runtime === 'colab' ? 'colab' : 'mock';
     const accountId = typeof parsed.accountId === 'string' ? parsed.accountId : '';
+    const accountSelectionStrategy = normalizeAccountStrategy(
+      parsed.accountSelectionStrategy,
+      DEFAULT_GPU_ACCOUNT_STRATEGY,
+    );
     const rawLifecycle = parsed.lifecycle;
     const lifecycle: RuntimeChoice['lifecycle'] = rawLifecycle === 'batch' || rawLifecycle === 'smart' || rawLifecycle === 'save'
       ? rawLifecycle
@@ -81,7 +92,7 @@ export function loadCreateRuntimePrefs(): SavedCreateRuntimePrefs {
       ? parsed.retainIdleMinutes : 15;
     const maxRuntime = typeof parsed.maxRuntime === 'number' && Number.isInteger(parsed.maxRuntime) && parsed.maxRuntime >= 1
       ? parsed.maxRuntime : 30;
-    return { runtime, accountId, lifecycle, retainIdleMinutes, maxRuntime };
+    return { runtime, accountId, accountSelectionStrategy, lifecycle, retainIdleMinutes, maxRuntime };
   } catch {
     return fallback;
   }

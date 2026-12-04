@@ -95,6 +95,7 @@ def public_job(job):
         "instance_pool",
         "creation_runtime",
         "auto_select_account",
+        "account_selection_strategy",
         "retry_not_before_epoch",
     }
     result = {k: v for k, v in job.items() if k in keys}

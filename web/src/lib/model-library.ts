@@ -51,6 +51,7 @@ export interface ModelTransferSettings {
   small_file_filter_enabled: boolean;
   small_file_threshold_mb: number;
   account_id: string | null;
+  account_selection_strategy?: 'smart' | 'round_robin' | 'max_balance' | 'idle_first';
 }
 
 export interface ModelTransferInstance {

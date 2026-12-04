@@ -55,6 +55,8 @@ def transfer_settings_id(owner: str) -> str:
 
 
 def normalize_transfer_settings(raw: dict | None) -> dict:
+    from .account_selection import DEFAULT_TRANSFER_STRATEGY, normalize_strategy
+
     src = raw if isinstance(raw, dict) else {}
     mode = src.get("mode")
     if mode not in {"local", "colab_cpu"}:
@@ -70,15 +72,22 @@ def normalize_transfer_settings(raw: dict | None) -> dict:
         account_id = None
     else:
         account_id = account_id.strip()
+    try:
+        strategy = normalize_strategy(src.get("account_selection_strategy"), default=DEFAULT_TRANSFER_STRATEGY)
+    except ValueError:
+        strategy = DEFAULT_TRANSFER_STRATEGY
     return {
         "mode": mode,
         "small_file_filter_enabled": small_enabled,
         "small_file_threshold_mb": threshold,
         "account_id": account_id,
+        "account_selection_strategy": strategy,
     }
 
 
 def validate_transfer_settings(repo, owner: str, body: dict | None) -> dict:
+    from .account_selection import DEFAULT_TRANSFER_STRATEGY, normalize_strategy
+
     if not isinstance(body, dict):
         raise ModelError("模型下载设置格式无效")
     mode = body.get("mode", "local")
@@ -96,11 +105,16 @@ def validate_transfer_settings(repo, owner: str, body: dict | None) -> dict:
     else:
         if not isinstance(account_id, str) or not repo.get("accounts", account_id, owner):
             raise ModelError("指定的下载专用账号不存在或不属于当前用户")
+    try:
+        strategy = normalize_strategy(body.get("account_selection_strategy"), default=DEFAULT_TRANSFER_STRATEGY)
+    except ValueError as exc:
+        raise ModelError(str(exc)) from exc
     return {
         "mode": mode,
         "small_file_filter_enabled": small_enabled,
         "small_file_threshold_mb": threshold,
         "account_id": account_id,
+        "account_selection_strategy": strategy,
     }
 
 
@@ -145,6 +159,7 @@ def _select_colab_account(
     owner: str,
     requested_account_id: str | None,
     *,
+    account_selection_strategy: str | None = None,
     clock: Callable[[], float] = time.time,
     require_live_colab_creds: bool = True,
 ) -> dict:
@@ -188,15 +203,45 @@ def _select_colab_account(
     if not candidates:
         raise ModelError(guard_state.get("message") or "当前所有可用 Colab 账号均已触发 CU 护栏限制，已阻止拉起实例")
 
-    # Prefer accounts with zero active/retained instances to avoid contending with active GPU runtimes.
-    busy_counts: dict[str, int] = {_account_key(a): 0 for a in candidates}
-    for inst in repo.list("instances", owner):
-        if inst.get("state") in _LIVE_INSTANCE_STATES and not inst.get("runtime_deleted"):
-            aid = str(inst.get("account_id") or "")
-            if aid in busy_counts:
-                busy_counts[aid] += 1
-    candidates.sort(key=lambda a: (busy_counts.get(_account_key(a), 0), str(a.get("created_at") or ""), _account_key(a)))
-    return candidates[0]
+    from .account_selection import (
+        DEFAULT_TRANSFER_STRATEGY,
+        active_instance_counts_from_rows,
+        normalize_strategy,
+        order_accounts_in_tx,
+    )
+    from .repository import GpuAllocationCursorRow
+
+    strategy = normalize_strategy(account_selection_strategy, default=DEFAULT_TRANSFER_STRATEGY)
+    busy_counts = active_instance_counts_from_rows(repo.list("instances", owner), provider=None)
+    store = getattr(repo, "store", None)
+    if store is not None and hasattr(store, "db_lock") and hasattr(store, "Session"):
+        with store.db_lock(), store.Session.begin() as session:
+            if hasattr(store, "begin_immediate"):
+                store.begin_immediate(session)
+            ordered = order_accounts_in_tx(
+                session,
+                candidates,
+                owner,
+                "model-transfer",
+                strategy=strategy,
+                provider=None,
+                id_of=_account_key,
+                cursor_model=GpuAllocationCursorRow,
+                advance_cursor=True,
+                active_counts=busy_counts,
+            )
+            return ordered[0]
+    ordered = order_accounts_in_tx(
+        None,
+        candidates,
+        owner,
+        "model-transfer",
+        strategy=strategy,
+        provider=None,
+        id_of=_account_key,
+        active_counts=busy_counts,
+    )
+    return ordered[0]
 
 
 def _public_transfer_instance(repo, owner: str, instance: dict, lease: dict | None) -> dict:
@@ -488,6 +533,7 @@ def _acquire_transfer_instance(
         repo,
         owner,
         requested_account_id,
+        account_selection_strategy=cfg["account_selection_strategy"],
         clock=clock,
         require_live_colab_creds=require_live_creds,
     )

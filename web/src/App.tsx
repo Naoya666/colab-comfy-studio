@@ -185,6 +185,7 @@ export default function App() {
   const [batchMode, setBatchMode] = useState<'save' | 'smart' | 'batch' | 'retain'>(() => initialRuntimePrefs.lifecycle);
   const [runtimeChoice, setRuntimeChoice] = useState<RuntimeChoice>(() => ({
     accountId: initialRuntimePrefs.accountId,
+    accountSelectionStrategy: initialRuntimePrefs.accountSelectionStrategy,
     instanceId: '',
     lifecycle: initialRuntimePrefs.lifecycle,
     retainIdleMinutes: initialRuntimePrefs.retainIdleMinutes,
@@ -511,12 +512,13 @@ export default function App() {
     saveCreateRuntimePrefs({
       runtime,
       accountId: runtimeChoice.accountId || '',
+      accountSelectionStrategy: runtimeChoice.accountSelectionStrategy || 'smart',
       lifecycle: runtimeChoice.lifecycle,
       retainIdleMinutes: Number.isInteger(runtimeChoice.retainIdleMinutes) && runtimeChoice.retainIdleMinutes >= 1
         ? runtimeChoice.retainIdleMinutes : 15,
       maxRuntime: Number.isInteger(maxRuntime) && maxRuntime >= 1 ? maxRuntime : 30,
     });
-  }, [runtime, runtimeChoice.accountId, runtimeChoice.lifecycle, runtimeChoice.retainIdleMinutes, maxRuntime]);
+  }, [runtime, runtimeChoice.accountId, runtimeChoice.accountSelectionStrategy, runtimeChoice.lifecycle, runtimeChoice.retainIdleMinutes, maxRuntime]);
 
   useEffect(() => {
     if (!settings) return;
@@ -919,7 +921,7 @@ export default function App() {
 
   function submitSignature() {
     return JSON.stringify([
-      workflowId, runtime, batchCount, runtimeChoice.accountId, runtimeChoice.instanceId,
+      workflowId, runtime, batchCount, runtimeChoice.accountId, runtimeChoice.accountSelectionStrategy || 'smart', runtimeChoice.instanceId,
       runtimeChoice.lifecycle, selectedCompute, maxRuntime, runtimeChoice.retainIdleMinutes,
     ]);
   }
@@ -940,6 +942,7 @@ export default function App() {
           project_id: projectId,
           provider: runtime,
           account_id: runtimeChoice.accountId || null,
+          ...(!runtimeChoice.accountId ? { account_selection_strategy: runtimeChoice.accountSelectionStrategy || 'smart' } : {}),
           instance_id: runtimeChoice.instanceId || null,
           compute_spec: selectedCompute,
           lifecycle: runtimeChoice.lifecycle,
@@ -1042,6 +1045,7 @@ export default function App() {
           max_runtime_minutes: maxRuntime,
           allocation,
           account_id: resolvedAccountId,
+          ...(!resolvedAccountId ? { account_selection_strategy: runtimeChoice.accountSelectionStrategy || 'smart' } : {}),
           instance_id: resolvedInstanceId,
           ...(reuseAction !== 'auto' ? { reuse_action: reuseAction } : {}),
           ...(replaceInstanceId ? { replace_instance_id: replaceInstanceId } : {}),
@@ -1633,6 +1637,7 @@ export default function App() {
             {adminRole && creationApiOpen ? (
               <CreationApiPage
                 accounts={accounts}
+                balances={usage?.accounts}
                 projects={projects}
                 onProjectsRefresh={() => void getProjects().then(setProjects).catch(() => {})}
               />

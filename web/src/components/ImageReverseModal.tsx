@@ -51,10 +51,24 @@ function clampThreshold(value: number, floor: number): number {
   return Math.max(floor, Math.min(1, value));
 }
 
+import {
+  ACCOUNT_STRATEGY_OPTIONS,
+  DEFAULT_GPU_ACCOUNT_STRATEGY,
+  accountStrategyLabel,
+  decodeAccountSelectValue,
+  encodeAccountSelectValue,
+  normalizeAccountStrategy,
+  shouldShowAutoStrategies,
+  type AccountSelectionStrategy,
+} from '../lib/account-selection';
+import { AccountSelectOptions } from './AccountSelectOptions';
+import type { CuAccount } from '../lib/gpu-api';
+import { isAccountSelectable } from './RuntimeSelection';
+
 export type ReverseApplyMode = 'replace' | 'append' | 'merge';
 
 export function ImageReverseModal({
-  projectId, workflow, promptIsJson, realEnabled, initialProvider, initialAccount, accounts, referenceId,
+  projectId, workflow, promptIsJson, realEnabled, initialProvider, initialAccount, initialAccountStrategy, accounts, balances, referenceId,
   initialJob, onJob, onClose, onApply, onRatio,
 }: {
   projectId: string;
@@ -63,7 +77,9 @@ export function ImageReverseModal({
   realEnabled: boolean;
   initialProvider: Provider;
   initialAccount?: string | null;
+  initialAccountStrategy?: AccountSelectionStrategy;
   accounts: GpuAccount[];
+  balances?: CuAccount[];
   referenceId?: string;
   initialJob?: GpuJob | null;
   onJob: (job: GpuJob) => void;
@@ -87,6 +103,12 @@ export function ImageReverseModal({
   const [catalog, setCatalog] = useState<ReverseCatalog | null>(null);
   const [provider, setProvider] = useState<Provider>(realEnabled ? initialProvider : 'mock');
   const [account, setAccount] = useState(initialAccount || '');
+  const [accountStrategy, setAccountStrategy] = useState<AccountSelectionStrategy>(
+    () => normalizeAccountStrategy(initialAccountStrategy, DEFAULT_GPU_ACCOUNT_STRATEGY),
+  );
+  const selectableAccounts = accounts.filter(isAccountSelectable);
+  const showAutoStrategies = shouldShowAutoStrategies(selectableAccounts.length);
+  const effectiveAccount = account || (!showAutoStrategies && selectableAccounts.length === 1 ? selectableAccounts[0].account_id : '');
   const [reverseMode, setReverseMode] = useState<'single' | 'dual'>('single');
   const [modelKey, setModel] = useState('wd14-swinv2-v3');
   const [style, setStyle] = useState<ReverseStyle>('danbooru_tags');
@@ -143,7 +165,9 @@ export function ImageReverseModal({
     const element = dialog.current;
     if (!element?.open) element?.showModal();
     const selectedAccountLabel = provider === 'colab'
-    ? (account ? (accounts.find((item) => item.account_id === account)?.alias || '指定账号') : '自动选号')
+    ? (effectiveAccount
+      ? (accounts.find((item) => item.account_id === effectiveAccount)?.alias || '指定账号')
+      : accountStrategyLabel(accountStrategy))
     : '';
   const reverseRetry = job?.allocation_retry ?? null;
   const reverseRetryActive = Boolean(reverseRetry?.active && active);
@@ -167,7 +191,9 @@ export function ImageReverseModal({
       if (!controller.signal.aborted) setError(apiMessage(cause));
     });
     const selectedAccountLabel = provider === 'colab'
-    ? (account ? (accounts.find((item) => item.account_id === account)?.alias || '指定账号') : '自动选号')
+    ? (effectiveAccount
+      ? (accounts.find((item) => item.account_id === effectiveAccount)?.alias || '指定账号')
+      : accountStrategyLabel(accountStrategy))
     : '';
   const reverseRetry = job?.allocation_retry ?? null;
   const reverseRetryActive = Boolean(reverseRetry?.active && active);
@@ -188,7 +214,9 @@ export function ImageReverseModal({
     setClockMs(Date.now());
     const id = window.setInterval(() => setClockMs(Date.now()), 1000);
     const selectedAccountLabel = provider === 'colab'
-    ? (account ? (accounts.find((item) => item.account_id === account)?.alias || '指定账号') : '自动选号')
+    ? (effectiveAccount
+      ? (accounts.find((item) => item.account_id === effectiveAccount)?.alias || '指定账号')
+      : accountStrategyLabel(accountStrategy))
     : '';
   const reverseRetry = job?.allocation_retry ?? null;
   const reverseRetryActive = Boolean(reverseRetry?.active && active);
@@ -272,7 +300,9 @@ export function ImageReverseModal({
     }
     timer = window.setTimeout(poll, 900);
     const selectedAccountLabel = provider === 'colab'
-    ? (account ? (accounts.find((item) => item.account_id === account)?.alias || '指定账号') : '自动选号')
+    ? (effectiveAccount
+      ? (accounts.find((item) => item.account_id === effectiveAccount)?.alias || '指定账号')
+      : accountStrategyLabel(accountStrategy))
     : '';
   const reverseRetry = job?.allocation_retry ?? null;
   const reverseRetryActive = Boolean(reverseRetry?.active && active);
@@ -310,7 +340,9 @@ export function ImageReverseModal({
   const chosenSpec = specs.find((item) => JSON.stringify(item.key) === specIndex) || specs[0];
   const selection: ReverseSelection = {
     provider, model_key: effectiveModelKey, tag_model_key: effectiveTagModelKey, compute_spec: chosenSpec?.key || null,
-    account_id: provider === 'colab' && account ? account : null, lifecycle,
+    account_id: provider === 'colab' && effectiveAccount ? effectiveAccount : null,
+    ...(provider === 'colab' && !effectiveAccount ? { account_selection_strategy: accountStrategy } : {}),
+    lifecycle,
     retain_idle_minutes: Number(idle), max_runtime_minutes: Number(limit),
   };
   const targets = preview ? [preview.create_new, ...preview.reusable_instances] : [];
@@ -613,7 +645,9 @@ export function ImageReverseModal({
       : '暂无计时');
 
   const selectedAccountLabel = provider === 'colab'
-    ? (account ? (accounts.find((item) => item.account_id === account)?.alias || '指定账号') : '自动选号')
+    ? (effectiveAccount
+      ? (accounts.find((item) => item.account_id === effectiveAccount)?.alias || '指定账号')
+      : accountStrategyLabel(accountStrategy))
     : '';
   const reverseRetry = job?.allocation_retry ?? null;
   const reverseRetryActive = Boolean(reverseRetry?.active && active);
@@ -791,10 +825,27 @@ export function ImageReverseModal({
               </select>
             </label>
             {provider === 'colab' && <label className="field">新建实例账号
-              <select value={account} onChange={(e) => { setAccount(e.target.value); setSpecIndex(''); }}>
-                <option value="">自动选择</option>
-                {accounts.map((item) => <option key={item.account_id} value={item.account_id}>{item.alias}</option>)}
+              <select
+                value={effectiveAccount ? effectiveAccount : encodeAccountSelectValue(null, accountStrategy, DEFAULT_GPU_ACCOUNT_STRATEGY)}
+                onChange={(e) => {
+                  const decoded = decodeAccountSelectValue(e.target.value, accountStrategy);
+                  setAccount(decoded.accountId || '');
+                  if (!decoded.accountId) setAccountStrategy(decoded.strategy);
+                  setSpecIndex('');
+                }}
+              >
+                <AccountSelectOptions
+                  accounts={selectableAccounts.map((item) => ({ ...item, keyId: item.account_id }))}
+                  eligibleCount={selectableAccounts.length}
+                  selectedAccountId={effectiveAccount || null}
+                  selectedStrategy={accountStrategy}
+                  defaultStrategy={DEFAULT_GPU_ACCOUNT_STRATEGY}
+                  balances={balances}
+                />
               </select>
+              {!effectiveAccount && showAutoStrategies && (
+                <small className="muted">{ACCOUNT_STRATEGY_OPTIONS.find((item) => item.value === accountStrategy)?.shortHint}</small>
+              )}
             </label>}
             <label className="field">保留模式
               <select value={lifecycle} onChange={(e) => setLifecycle(e.target.value as ReverseSelection['lifecycle'])}>

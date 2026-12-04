@@ -1,6 +1,16 @@
-import type { Provider } from '../lib/gpu-api';
+import type { CuAccount, Provider } from '../lib/gpu-api';
+import {
+  ACCOUNT_STRATEGY_OPTIONS,
+  DEFAULT_GPU_ACCOUNT_STRATEGY,
+  decodeAccountSelectValue,
+  encodeAccountSelectValue,
+  normalizeAccountStrategy,
+  shouldShowAutoStrategies,
+  type AccountSelectionStrategy,
+} from '../lib/account-selection';
 import { instanceIdentity, instanceMachineLabel, instanceReusable, isCreationPoolInstance } from '../lib/instance-submission';
 import type { GpuAccount, GpuInstance } from './AccountDirectory';
+import { AccountSelectOptions } from './AccountSelectOptions';
 import { formatInstanceTime } from '../lib/instance-time';
 import { gpuLabel } from '../lib/gpu-label';
 import styles from './v020.module.css';
@@ -9,6 +19,7 @@ export type RuntimeLifecycle = 'save' | 'batch' | 'smart' | 'retain';
 
 export interface RuntimeSelectionValue {
   accountId: string | null;
+  accountSelectionStrategy?: AccountSelectionStrategy;
   instanceId: string | null;
   lifecycle: RuntimeLifecycle;
   retainIdleMinutes: number;
@@ -17,6 +28,7 @@ export interface RuntimeSelectionValue {
 export interface RuntimeSelectionProps {
   value: RuntimeSelectionValue;
   accounts: GpuAccount[];
+  balances?: CuAccount[];
   instances: GpuInstance[];
   provider: Provider;
   showInstances?: boolean;
@@ -40,7 +52,7 @@ function instanceId(instance: GpuInstance): string {
 
 export function isAccountSelectable(account: GpuAccount): boolean {
   const colabConnected = account.authorization?.colab?.connected === true || account.colab?.status === 'connected' || account.colab_status === 'connected';
-  return account.enabled !== false && account.allow_allocation === true && accountStatus(account) === 'connected' && colabConnected;
+  return !account.archived && account.enabled !== false && account.allow_allocation === true && accountStatus(account) === 'connected' && colabConnected;
 }
 
 function instanceLabel(instance: GpuInstance): string {
@@ -48,24 +60,39 @@ function instanceLabel(instance: GpuInstance): string {
   return `${instance.instance_label || instance.label || instanceId(instance)} · ${gpuLabel(instance)} · ${instance.state || '状态未知'}${cutoff ? ` · 截止 ${formatInstanceTime(cutoff)}` : ''}`;
 }
 
-export function RuntimeSelection({ value, accounts, instances, provider, showInstances = true, onChange }: RuntimeSelectionProps) {
-  const selectedAccount = accounts.find((account) => account.account_id === value.accountId);
+export function RuntimeSelection({ value, accounts, balances, instances, provider, showInstances = true, onChange }: RuntimeSelectionProps) {
+  const selectableAccounts = accounts.filter(isAccountSelectable);
+  const showAutoStrategies = shouldShowAutoStrategies(selectableAccounts.length);
+  const strategy = normalizeAccountStrategy(value.accountSelectionStrategy, DEFAULT_GPU_ACCOUNT_STRATEGY);
+  const effectiveAccountId = value.accountId || (selectableAccounts.length === 1 ? selectableAccounts[0].account_id : null);
+  const selectedAccount = accounts.find((account) => account.account_id === effectiveAccountId);
   const creationPool = instances.filter((instance) => isCreationPoolInstance(instance));
-  const sameAccount = creationPool.filter((instance) => !value.accountId || instance.account_id === value.accountId);
+  const sameAccount = creationPool.filter((instance) => !effectiveAccountId || instance.account_id === effectiveAccountId);
   const reusableInstances = sameAccount.filter((instance) => instanceReusable(instance));
   const staleInstance = value.instanceId ? sameAccount.find((instance) => instanceId(instance) === value.instanceId && !instanceReusable(instance)) : undefined;
   const candidateInstances = staleInstance ? [...reusableInstances, staleInstance] : reusableInstances;
   const selectedInstance = candidateInstances.find((instance) => instanceId(instance) === value.instanceId);
-  const hasAccounts = accounts.some(isAccountSelectable);
+  const hasAccounts = selectableAccounts.length > 0;
   const accountReason = !accounts.length ? '尚未加载账号。' : !hasAccounts ? '没有已连接且允许分配的账号；请先在设置中的账号目录完成授权。' : '';
   const instanceReason = value.instanceId && (!selectedInstance || !instanceReusable(selectedInstance)) ? '所选机器已释放或不能复用。提交前会停下来，不会静默改用其他账号。' : '';
+  const strategyMeta = !effectiveAccountId && showAutoStrategies
+    ? ACCOUNT_STRATEGY_OPTIONS.find((item) => item.value === strategy)
+    : undefined;
+  const selectValue = effectiveAccountId
+    ? effectiveAccountId
+    : encodeAccountSelectValue(null, strategy, DEFAULT_GPU_ACCOUNT_STRATEGY);
 
   function update(patch: Partial<RuntimeSelectionValue>) {
     onChange({ ...value, ...patch });
   }
 
-  function changeAccount(accountId: string) {
-    update({ accountId: accountId || null, instanceId: null });
+  function changeAccount(rawValue: string) {
+    const decoded = decodeAccountSelectValue(rawValue, strategy);
+    update({
+      accountId: decoded.accountId,
+      accountSelectionStrategy: decoded.accountId ? strategy : decoded.strategy,
+      instanceId: null,
+    });
   }
 
   return (
@@ -77,16 +104,28 @@ export function RuntimeSelection({ value, accounts, instances, provider, showIns
         </div>
         <div className={styles.selectionRow}>
           <label htmlFor="runtime-account">账号
-            <select id="runtime-account" value={value.accountId || ''} onChange={(event) => changeAccount(event.target.value)} disabled={!hasAccounts}>
-              <option value="">自动选择（当前 owner 允许的账号）</option>
-              {accounts.map((account) => <option key={account.account_id} value={account.account_id} disabled={!isAccountSelectable(account)}>{account.alias || account.account_id} · {accountStatus(account) === 'connected' ? '可用' : accountStatus(account)}</option>)}
+            <select id="runtime-account" value={selectValue} onChange={(event) => changeAccount(event.target.value)} disabled={!hasAccounts}>
+              <AccountSelectOptions
+                accounts={accounts.filter((a) => !a.archived).map((account) => ({
+                  ...account,
+                  keyId: account.account_id,
+                  disabled: !isAccountSelectable(account),
+                  statusSuffix: isAccountSelectable(account) ? undefined : accountStatus(account),
+                }))}
+                eligibleCount={selectableAccounts.length}
+                selectedAccountId={effectiveAccountId}
+                selectedStrategy={strategy}
+                defaultStrategy={DEFAULT_GPU_ACCOUNT_STRATEGY}
+                balances={balances}
+              />
             </select>
           </label>
+          {strategyMeta && <span className={styles.selectionHint}>{strategyMeta.label}：{strategyMeta.shortHint}</span>}
           {accountReason && <span className={styles.selectionHint}>{accountReason}</span>}
         </div>
         {showInstances && <div className={styles.selectionRow}>
           <label htmlFor="runtime-instance">机器
-            <select id="runtime-instance" value={value.instanceId || ''} onChange={(event) => update({ instanceId: event.target.value || null })} disabled={(!candidateInstances.length && Boolean(value.accountId))}>
+            <select id="runtime-instance" value={value.instanceId || ''} onChange={(event) => update({ instanceId: event.target.value || null })} disabled={(!candidateInstances.length && Boolean(effectiveAccountId))}>
               <option value="">自动分配兼容机器</option>
               {candidateInstances.map((instance) => <option key={instanceId(instance)} value={instanceId(instance)} disabled={!instanceReusable(instance)}>{instanceReusable(instance) ? instanceLabel(instance) : `${instanceMachineLabel(instance)} · 不能复用`}</option>)}
             </select>

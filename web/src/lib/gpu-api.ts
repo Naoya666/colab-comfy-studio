@@ -301,6 +301,7 @@ export interface ReverseSelection {
   provider: Provider;
   compute_spec: GpuSpecKey | null;
   account_id: string | null;
+  account_selection_strategy?: 'smart' | 'round_robin' | 'max_balance' | 'idle_first' | null;
   lifecycle: 'save' | 'smart' | 'retain';
   retain_idle_minutes: number;
   max_runtime_minutes: number;
@@ -1357,6 +1358,7 @@ export interface ReusePreviewRequest {
   project_id?: string | null;
   provider: Provider;
   account_id?: string | null;
+  account_selection_strategy?: 'smart' | 'round_robin' | 'max_balance' | 'idle_first' | null;
   instance_id?: string | null;
   compute_spec?: Record<string, unknown> | null;
   lifecycle: 'save' | 'batch' | 'smart' | 'retain';

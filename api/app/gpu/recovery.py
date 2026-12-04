@@ -594,16 +594,30 @@ def _account_available_in_tx(session, owner_id: str, account_id: str | None) -> 
     return colab_account_eligibility(Repository._row(row), credentials, allow_test_stub=True)[0]
 
 
-def _select_recovery_account(repo, session, owner, account_id, automatic, pool, now):
-    if not automatic or _account_available_in_tx(session, owner, account_id):
+def _select_recovery_account(
+    repo,
+    session,
+    owner,
+    account_id,
+    automatic,
+    pool,
+    now,
+    *,
+    strategy: str = "smart",
+    project_id: str | None = None,
+):
+    from .account_selection import is_single_account_strategy, order_accounts_in_tx
+
+    if not automatic or is_single_account_strategy(strategy) or _account_available_in_tx(session, owner, account_id):
         return None
     from .account_health import account_credential, colab_account_eligibility, is_drive_account_usable
-    from .repository import GpuCredentialRow
+    from .repository import GpuAllocationCursorRow, GpuCredentialRow
 
     rows = {row.id: repo._row(row) for row in session.scalars(select(GpuAccountRow).where(GpuAccountRow.owner_id == owner))}
     credentials = [repo._row(row) for row in session.scalars(select(GpuCredentialRow).where(GpuCredentialRow.owner_id == owner))]
     guard = CuGuardService(repo, lambda: now).state_in(session, owner, fail_closed_on_sample_error=True)
     blocked = {row["account_id"] for row in guard.get("hard_tripped_accounts", [])}
+    eligible_ids: list[str] = []
     for ident, row in sorted(rows.items()):
         if ident in blocked or not colab_account_eligibility(row, credentials)[0]:
             continue
@@ -612,9 +626,25 @@ def _select_recovery_account(repo, session, owner, account_id, automatic, pool, 
             drive = rows.get(drive_id)
             if not drive or not is_drive_account_usable(drive, drive_credential=account_credential(drive, "drive", credentials))[0]:
                 continue
-        return {"account_id": ident, "account_alias_snapshot": row.get("alias"),
-                **({"drive_account_id": drive_id} if pool == POOL_NATIVE else {})}
-    return None
+        eligible_ids.append(ident)
+    if not eligible_ids:
+        return None
+    ordered = order_accounts_in_tx(
+        session,
+        eligible_ids,
+        owner,
+        project_id,
+        strategy=strategy,
+        provider="colab",
+        id_of=lambda aid: aid,
+        cursor_model=GpuAllocationCursorRow,
+        advance_cursor=False,
+    )
+    chosen = ordered[0]
+    row = rows[chosen]
+    drive_id = row.get("drive_account_id") or chosen
+    return {"account_id": chosen, "account_alias_snapshot": row.get("alias"),
+            **({"drive_account_id": drive_id} if pool == POOL_NATIVE else {})}
 
 
 def _workflow_eligible_in_tx(session, owner_id: str, workflow_id: str | None, workflow_key: str | None, workflow_version: Any) -> dict | None:
@@ -974,13 +1004,29 @@ def on_runtime_reclaimed_in_tx(
         ):
             return None
 
+    from .account_selection import extract_job_strategy
     from .allocation_retry import is_auto_account_job
 
     source_job = interrupted_job_row or (session.get(GpuJobRow, snapshot["owner_job_id"]) if snapshot.get("owner_job_id") else None)
     automatic = bool((existing_plan or {}).get("auto_select_account")) if existing_plan else bool(
         source_job and source_job.owner_id == owner_id and is_auto_account_job(source_job.data or {})
     )
-    replacement = _select_recovery_account(repo, session, owner_id, account_id, automatic, pool, checked_at)
+    account_strategy = (
+        (existing_plan or {}).get("account_selection_strategy")
+        if existing_plan and (existing_plan or {}).get("account_selection_strategy")
+        else extract_job_strategy(source_job.data if source_job and source_job.owner_id == owner_id else None)
+    )
+    replacement = _select_recovery_account(
+        repo,
+        session,
+        owner_id,
+        account_id,
+        automatic,
+        pool,
+        checked_at,
+        strategy=account_strategy,
+        project_id=snapshot.get("project_id"),
+    )
     if replacement:
         account_id = replacement["account_id"]
 
@@ -1117,6 +1163,7 @@ def on_runtime_reclaimed_in_tx(
         "account_alias_snapshot": snapshot.get("account_alias_snapshot") or (existing_plan or {}).get("account_alias_snapshot"),
         "drive_account_id": snapshot.get("drive_account_id") or (existing_plan or {}).get("drive_account_id"),
         "auto_select_account": automatic,
+        "account_selection_strategy": account_strategy,
         **(replacement or {}),
         "requested_spec": requested_spec or (existing_plan or {}).get("requested_spec"),
         "retention_mode": effective_retention,
@@ -2513,6 +2560,8 @@ def _advance_scheduled(
                 replacement = _select_recovery_account(
                     repo, session, owner_id, fresh.get("account_id"), fresh.get("auto_select_account"),
                     fresh.get("pool"), now,
+                    strategy=fresh.get("account_selection_strategy") or "smart",
+                    project_id=(fresh.get("creation_snapshot") or {}).get("project_id"),
                 )
                 if replacement:
                     fresh.update(replacement)

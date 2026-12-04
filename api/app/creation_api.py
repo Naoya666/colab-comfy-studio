@@ -97,6 +97,7 @@ class Config(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     auto_start: bool = False
     account_id: str | None = None
+    account_selection_strategy: Literal["smart", "round_robin", "max_balance", "idle_first"] = "smart"
     project_id: str | None = None
     gpu: dict = DEFAULT_GPU
     lifecycle: str = "save"
@@ -120,11 +121,14 @@ def config(store, owner):
 
 
 def execution_policy(cfg):
-    return Policy.model_validate({
+    payload = {
         "provider": "colab", "account_id": cfg["account_id"], "compute_spec": cfg["gpu"],
         "lifecycle": cfg["lifecycle"], "retain_idle_minutes": cfg["retain_idle_minutes"],
         "max_runtime_minutes": cfg["max_runtime_minutes"],
-    }).model_dump()
+    }
+    if not cfg.get("account_id"):
+        payload["account_selection_strategy"] = cfg.get("account_selection_strategy") or "smart"
+    return Policy.model_validate(payload).model_dump()
 
 
 def eligible(repo, owner):
@@ -465,9 +469,15 @@ def submit(store, owner, workflow, params, *, key=None, idem=None, graph_hash=No
             raise APIError("WORKFLOW_UNPUBLISHED", "发布版本已撤销或不可执行", 409)
         if warmup:
             target_acct = job["execution_policy"].get("account_id")
+            target_strategy = job["execution_policy"].get("account_selection_strategy") or "smart"
             for row in rows:
+                row_strategy = (
+                    row.get("account_selection_strategy")
+                    or (row.get("execution_policy") or {}).get("account_selection_strategy")
+                    or "smart"
+                )
                 same_acct = (
-                    (not target_acct and bool(row.get("auto_select_account")))
+                    (not target_acct and bool(row.get("auto_select_account")) and row_strategy == target_strategy)
                     or row.get("requested_account_id") == target_acct
                 )
                 row_initial_spec = row.get("initial_requested_spec") or row.get("requested_spec")

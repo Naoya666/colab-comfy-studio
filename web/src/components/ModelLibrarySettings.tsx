@@ -1,6 +1,16 @@
 import { useEffect, useState } from 'react';
 import { Cpu, HardDrive, KeyRound, X } from 'lucide-react';
 import { apiFetch, apiMessage } from '../lib/gpu-api';
+import {
+  ACCOUNT_STRATEGY_OPTIONS,
+  DEFAULT_TRANSFER_ACCOUNT_STRATEGY,
+  decodeAccountSelectValue,
+  encodeAccountSelectValue,
+  normalizeAccountStrategy,
+  shouldShowAutoStrategies,
+  type AccountSelectionStrategy,
+} from '../lib/account-selection';
+import { AccountSelectOptions } from './AccountSelectOptions';
 import { useBodyScrollLock } from '../lib/modal-scroll-lock';
 import { libraryApi, type ModelTransferMode, type ModelTransferSettings } from '../lib/model-library';
 import styles from '../gpu.module.css';
@@ -11,6 +21,8 @@ export type ModelStorageAccountOption = {
   alias?: string;
   archived?: boolean;
   enabled?: boolean;
+  active_instance_count?: number;
+  active_instances?: number;
   authorization?: { colab?: { connected?: boolean } };
 };
 
@@ -289,6 +301,7 @@ const DEFAULT_TRANSFER_SETTINGS: ModelTransferSettings = {
   small_file_filter_enabled: false,
   small_file_threshold_mb: 200,
   account_id: null,
+  account_selection_strategy: DEFAULT_TRANSFER_ACCOUNT_STRATEGY,
 };
 
 function ModelTransferSettingsPanel({
@@ -305,7 +318,11 @@ function ModelTransferSettingsPanel({
   const [smallEnabled, setSmallEnabled] = useState(false);
   const [thresholdText, setThresholdText] = useState('200');
   const [accountId, setAccountId] = useState('');
+  const [accountStrategy, setAccountStrategy] = useState<AccountSelectionStrategy>(DEFAULT_TRANSFER_ACCOUNT_STRATEGY);
   const accountReady = (account: ModelStorageAccountOption) => !account.archived && account.enabled !== false && account.authorization?.colab?.connected !== false;
+  const readyAccounts = accounts.filter(accountReady);
+  const showAutoStrategies = shouldShowAutoStrategies(readyAccounts.length);
+  const effectiveAccountId = accountId || (!showAutoStrategies && readyAccounts.length === 1 ? (readyAccounts[0].account_id || readyAccounts[0].id || '') : '');
   const invalidTransferBinding = accounts.length > 0 && Boolean(accountId && !accounts.some(account =>
     (account.account_id || account.id) === accountId && accountReady(account)));
   const [saved, setSaved] = useState<ModelTransferSettings>(DEFAULT_TRANSFER_SETTINGS);
@@ -341,12 +358,17 @@ function ModelTransferSettingsPanel({
             ? cfg.small_file_threshold_mb
             : 200,
           account_id: cfg.account_id || null,
+          account_selection_strategy: normalizeAccountStrategy(
+            cfg.account_selection_strategy,
+            DEFAULT_TRANSFER_ACCOUNT_STRATEGY,
+          ),
         };
         setSaved(normalized);
         setMode(normalized.mode);
         setSmallEnabled(normalized.small_file_filter_enabled);
         setThresholdText(String(normalized.small_file_threshold_mb));
         setAccountId(normalized.account_id || '');
+        setAccountStrategy(normalized.account_selection_strategy || DEFAULT_TRANSFER_ACCOUNT_STRATEGY);
       })
       .catch((e) => {
         if (alive) setError(apiMessage(e));
@@ -364,6 +386,7 @@ function ModelTransferSettingsPanel({
     || smallEnabled !== saved.small_file_filter_enabled
     || (thresholdValid ? parsedThreshold : -1) !== saved.small_file_threshold_mb
     || (accountId || null) !== saved.account_id
+    || accountStrategy !== (saved.account_selection_strategy || DEFAULT_TRANSFER_ACCOUNT_STRATEGY)
   );
 
   async function saveTransfer() {
@@ -383,6 +406,7 @@ function ModelTransferSettingsPanel({
           small_file_filter_enabled: smallEnabled,
           small_file_threshold_mb: parsedThreshold,
           account_id: accountId || null,
+          account_selection_strategy: accountStrategy,
         },
         'PUT',
       );
@@ -391,6 +415,7 @@ function ModelTransferSettingsPanel({
       setSmallEnabled(next.small_file_filter_enabled);
       setThresholdText(String(next.small_file_threshold_mb));
       setAccountId(next.account_id || '');
+      setAccountStrategy(normalizeAccountStrategy(next.account_selection_strategy, DEFAULT_TRANSFER_ACCOUNT_STRATEGY));
       setMessage('下载方式设置已保存');
       onSaved?.(next);
     } catch (e) {
@@ -466,24 +491,32 @@ function ModelTransferSettingsPanel({
             下载专用账号
             <select
               aria-label="下载专用账号"
-              value={accountId}
+              value={effectiveAccountId ? effectiveAccountId : encodeAccountSelectValue(null, accountStrategy, DEFAULT_TRANSFER_ACCOUNT_STRATEGY)}
               disabled={loading || busy}
               onChange={(e) => {
-                setAccountId(e.target.value);
+                const decoded = decodeAccountSelectValue(e.target.value, accountStrategy);
+                setAccountId(decoded.accountId || '');
+                if (!decoded.accountId) setAccountStrategy(decoded.strategy);
                 setMessage('');
                 setError('');
               }}
             >
-              <option value="">自动选择（优先空闲 Colab 账号）</option>
-              {invalidTransferBinding && <option value={accountId}>{accounts.find(account => (account.account_id || account.id) === accountId)?.alias || accountId}（不可用）</option>}
-              {accounts.filter(accountReady).map((a) => (
-                <option key={a.account_id || a.id} value={a.account_id || a.id}>
-                  {a.alias || a.account_id || a.id}
-                </option>
-              ))}
+              <AccountSelectOptions
+                accounts={readyAccounts.map((a) => ({ ...a, keyId: a.account_id || a.id || '' }))}
+                eligibleCount={readyAccounts.length}
+                selectedAccountId={effectiveAccountId || null}
+                selectedStrategy={accountStrategy}
+                defaultStrategy={DEFAULT_TRANSFER_ACCOUNT_STRATEGY}
+                invalidAccountLabel={invalidTransferBinding ? `${accounts.find(account => (account.account_id || account.id) === accountId)?.alias || accountId}（不可用）` : null}
+              />
             </select>
           </label>
-          {invalidTransferBinding && <p className="status error" role="alert">下载专用账号不可用。请选择健康账号，或<button type="button" className="button secondary" onClick={() => setAccountId('')}>跟随自动账号池</button></p>}
+          {!effectiveAccountId && showAutoStrategies && (
+            <p className="muted small">
+              {ACCOUNT_STRATEGY_OPTIONS.find((item) => item.value === accountStrategy)?.shortHint}
+            </p>
+          )}
+          {invalidTransferBinding && <p className="status error" role="alert">下载专用账号不可用。请选择健康账号，或<button type="button" className="button secondary" onClick={() => { setAccountId(''); setAccountStrategy(DEFAULT_TRANSFER_ACCOUNT_STRATEGY); }}>跟随自动账号池</button></p>}
         </>
       ) : (
         <p className="muted small">

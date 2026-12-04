@@ -68,6 +68,7 @@ class ReverseSelection(BaseModel):
     provider: Provider = "mock"
     compute_spec: dict | None = None
     account_id: Id | None = None
+    account_selection_strategy: Literal["smart", "round_robin", "max_balance", "idle_first"] | None = None
     lifecycle: Literal["save", "smart", "retain"] = "smart"
     retain_idle_minutes: int = Field(default=15, ge=1)
     max_runtime_minutes: int = Field(default=15, ge=1)
@@ -551,19 +552,29 @@ def submit(payload: dict, request: Request, idempotency_key: Annotated[str | Non
         "target_mode": body.target_mode, "target_instance_id": body.target_instance_id,
         "requested_spec_intent": requested, "effective_spec": effective_key, "borrowed_native": borrowed,
     }
+    from .gpu.account_selection import DEFAULT_GPU_STRATEGY, normalize_strategy
+
+    user_auto_account = not reuse and not bool(body.account_id)
+    account_strategy = (
+        normalize_strategy(body.account_selection_strategy, default=DEFAULT_GPU_STRATEGY)
+        if user_auto_account
+        else None
+    )
     policy = {
-        "provider": body.provider, "account_id": account, "lifecycle": body.lifecycle,
+        "provider": body.provider, "account_id": account,
+        **({"account_selection_strategy": account_strategy} if account_strategy is not None else {}),
+        "lifecycle": body.lifecycle,
         "retain_idle_minutes": body.retain_idle_minutes, "max_runtime_minutes": body.max_runtime_minutes,
         "reuse_action": "reuse" if reuse else "new", "instance_id": body.target_instance_id,
         "confirm_lifetime_shortening": body.confirm_lifetime_shortening,
     }
-    user_auto_account = not reuse and not bool(body.account_id)
     admitted = {
         "provider": body.provider, "project_id": body.project_id, "job_kind": "image_reverse",
         "workflow_key": "tool/image-reverse", "workflow_version": "1.0.0", "model_id": body.model_key,
         "execution_policy": policy, "account_id": account,
         "requested_account_id": None if user_auto_account else account,
         "auto_select_account": user_auto_account,
+        **({"account_selection_strategy": account_strategy} if account_strategy is not None else {}),
         **({"eligible_account_ids": eligible_account_ids} if user_auto_account and eligible_account_ids else {}),
         "max_runtime_minutes": body.max_runtime_minutes,
         "instance_pool": POOL_NATIVE if borrowed else POOL_CREATION, "requested_spec": effective_key,

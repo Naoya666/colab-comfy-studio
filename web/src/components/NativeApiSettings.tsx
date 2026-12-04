@@ -1,7 +1,17 @@
 import { useRef, useState, type FormEvent } from 'react';
-import { apiFetch, apiMessage } from '../lib/gpu-api';
+import { apiFetch, apiMessage, type CuAccount } from '../lib/gpu-api';
 import { countDistinctDriveAccounts } from '../lib/allocation-retry-copy';
+import {
+  ACCOUNT_STRATEGY_OPTIONS,
+  DEFAULT_GPU_ACCOUNT_STRATEGY,
+  decodeAccountSelectValue,
+  encodeAccountSelectValue,
+  normalizeAccountStrategy,
+  shouldShowAutoStrategies,
+  type AccountSelectionStrategy,
+} from '../lib/account-selection';
 import type { GpuAccount } from './AccountDirectory';
+import { AccountSelectOptions } from './AccountSelectOptions';
 import { NativeModelSettings, type ModelStorage } from './NativeModelSettings';
 import { WorkflowGpuSelection } from './WorkflowGpuSelection';
 
@@ -29,6 +39,7 @@ type ListenerStatus = {
 type Policy = ModelStorage & {
   auto_start: boolean;
   account_id: string | null;
+  account_selection_strategy?: AccountSelectionStrategy;
   gpu: Record<string, unknown> | null;
   retain_idle_minutes: number;
   max_runtime_minutes: number;
@@ -67,7 +78,7 @@ function parseOriginsInput(text: string): string[] {
   return text.split(/[\n,]+/).map(item => item.trim()).filter(Boolean);
 }
 
-export function NativeApiSettings({ accounts }: { accounts: GpuAccount[] }) {
+export function NativeApiSettings({ accounts, balances }: { accounts: GpuAccount[]; balances?: CuAccount[] }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const [data, setData] = useState<ApiSettings>();
   const [savedAuthMode, setSavedAuthMode] = useState<AuthMode>('strict');
@@ -203,8 +214,12 @@ export function NativeApiSettings({ accounts }: { accounts: GpuAccount[] }) {
   const activeKeys = (data?.keys || []).filter(key => !key.revoked_at);
   const revokedKeys = (data?.keys || []).filter(key => Boolean(key.revoked_at));
   const accessUnsaved = Boolean(policy && (policy.auth_mode !== savedAuthMode || (policy.listen_port ?? null) !== savedPort));
-  const configuredAccounts = accounts.filter(account => !account.archived && account.enabled !== false
-    && account.allow_allocation !== false && account.authorization?.colab?.connected !== false);
+  const configuredAccounts = accounts.filter(account => {
+    if (account.archived || account.enabled === false || account.allow_allocation === false) return false;
+    if (account.authorization?.colab?.connected === false) return false;
+    if (account.authorization?.drive && account.authorization.drive.connected === false) return false;
+    return true;
+  });
   const invalidAccountBinding = Boolean(policy?.account_id && !configuredAccounts.some(account => account.account_id === policy.account_id));
 
   return <>
@@ -395,23 +410,51 @@ export function NativeApiSettings({ accounts }: { accounts: GpuAccount[] }) {
               <option value="true">收到授权的生成请求时自动启动</option>
             </select>
           </label>
-          {policy.auto_start && <>
-            <label className="field">默认 Google 账号
-              <select value={policy.account_id || ''} onChange={event => changePolicy({ account_id: event.target.value || null })}>
-                <option value="">自动选择账号（多账号轮换）</option>
-                {invalidAccountBinding && <option value={policy.account_id || ''}>{accounts.find(account => account.account_id === policy.account_id)?.alias || policy.account_id}（不可用）</option>}
-                {configuredAccounts.map(account => <option key={account.account_id} value={account.account_id}>{account.alias || account.account_id}</option>)}
-              </select>
-            </label>
-            {invalidAccountBinding && <p className="status error" role="alert">默认算力账号不可用。请选择健康账号，或<button type="button" className="button secondary" onClick={() => changePolicy({ account_id: null })}>跟随自动账号池</button></p>}
-            {!policy.account_id && countDistinctDriveAccounts(configuredAccounts) > 1 && (
-              <p className="status" role="status">
-                提示：自动选择账号会在所有可用账号间轮换；建议在「设置 → Google 账号」将小号存储盘绑定到主号，以确保 API 自动开机挂载一致的工作区与插件。
-              </p>
-            )}
-            <WorkflowGpuSelection manifest={null} accountId={policy.account_id} value={policy.gpu}
-              label="API 默认 GPU" onChange={gpu => changePolicy({ gpu })} />
-          </>}
+          {policy.auto_start && (() => {
+            const strategy = normalizeAccountStrategy(policy.account_selection_strategy, DEFAULT_GPU_ACCOUNT_STRATEGY);
+            const showAuto = shouldShowAutoStrategies(configuredAccounts.length);
+            const effectiveAccountId = policy.account_id || (!showAuto && configuredAccounts.length === 1 ? configuredAccounts[0].account_id : null);
+            const selectVal = effectiveAccountId
+              ? effectiveAccountId
+              : encodeAccountSelectValue(null, strategy, DEFAULT_GPU_ACCOUNT_STRATEGY);
+            return <>
+              <label className="field">默认 Google 账号
+                <select
+                  value={selectVal}
+                  onChange={event => {
+                    const decoded = decodeAccountSelectValue(event.target.value, strategy);
+                    changePolicy({
+                      account_id: decoded.accountId,
+                      account_selection_strategy: decoded.accountId ? strategy : decoded.strategy,
+                    });
+                  }}
+                >
+                  <AccountSelectOptions
+                    accounts={configuredAccounts.map(account => ({ ...account, keyId: account.account_id }))}
+                    eligibleCount={configuredAccounts.length}
+                    selectedAccountId={effectiveAccountId}
+                    selectedStrategy={strategy}
+                    defaultStrategy={DEFAULT_GPU_ACCOUNT_STRATEGY}
+                    balances={balances}
+                    invalidAccountLabel={invalidAccountBinding ? `${accounts.find(account => account.account_id === policy.account_id)?.alias || policy.account_id}（不可用）` : null}
+                  />
+                </select>
+              </label>
+              {!effectiveAccountId && showAuto && (
+                <p className="muted small">
+                  {ACCOUNT_STRATEGY_OPTIONS.find(item => item.value === strategy)?.shortHint}
+                </p>
+              )}
+              {invalidAccountBinding && <p className="status error" role="alert">默认算力账号不可用。请选择健康账号，或<button type="button" className="button secondary" onClick={() => changePolicy({ account_id: null, account_selection_strategy: DEFAULT_GPU_ACCOUNT_STRATEGY })}>跟随自动账号池</button></p>}
+              {!effectiveAccountId && countDistinctDriveAccounts(configuredAccounts) > 1 && (
+                <p className="status" role="status">
+                  提示：自动选择账号会在可用账号间调度；建议在「设置 → Google 账号」将小号存储盘绑定到主号，以确保 API 自动开机挂载一致的工作区与插件。
+                </p>
+              )}
+              <WorkflowGpuSelection manifest={null} accountId={effectiveAccountId} value={policy.gpu}
+                label="API 默认 GPU" onChange={gpu => changePolicy({ gpu })} />
+            </>;
+          })()}
           <NativeModelSettings value={policy} onChange={changePolicy} />
           <label className="field">空闲回收时间（分钟）
             <input type="number" min={1} max={2147483647} required value={policy.retain_idle_minutes || ''}
