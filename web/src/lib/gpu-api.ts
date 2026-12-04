@@ -665,6 +665,89 @@ const write = (method: 'POST' | 'PATCH', body: unknown, idempotencyKey: string):
 });
 export function apiMessage(error: unknown): string { return error instanceof Error ? error.message : '网络连接失败，请稍后重试'; }
 
+export interface AuthConfig {
+  oidc_enabled: boolean;
+  provider_name: string;
+  auto_redirect: boolean;
+  password_enabled: boolean;
+  login_url: string | null;
+}
+
+const DEFAULT_AUTH_CONFIG: AuthConfig = {
+  oidc_enabled: false,
+  provider_name: 'Authentik',
+  auto_redirect: false,
+  password_enabled: true,
+  login_url: null,
+};
+
+export async function getAuthConfig(timeoutMs = 8000): Promise<AuthConfig> {
+  const controller = new AbortController();
+  const timeout = window.setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const response = await fetch(`${API_BASE}/api/auth/config`, {
+      method: 'GET',
+      credentials: 'include',
+      signal: controller.signal,
+    });
+    if (!response.ok) return { ...DEFAULT_AUTH_CONFIG };
+    const body: unknown = await response.json().catch(() => undefined);
+    if (!isRecord(body)) return { ...DEFAULT_AUTH_CONFIG };
+    const oidcEnabled = body.oidc_enabled === true;
+    const providerName = typeof body.provider_name === 'string' && body.provider_name.trim()
+      ? body.provider_name.trim()
+      : 'Authentik';
+    const loginUrl = typeof body.login_url === 'string' && body.login_url.trim()
+      ? body.login_url.trim()
+      : null;
+    return {
+      oidc_enabled: oidcEnabled && Boolean(loginUrl),
+      provider_name: providerName,
+      auto_redirect: oidcEnabled && Boolean(loginUrl) && body.auto_redirect === true,
+      password_enabled: body.password_enabled !== false,
+      login_url: oidcEnabled ? loginUrl : null,
+    };
+  } catch {
+    return { ...DEFAULT_AUTH_CONFIG };
+  } finally {
+    window.clearTimeout(timeout);
+  }
+}
+
+export async function restoreSession(timeoutMs = 8000): Promise<string | null> {
+  const controller = new AbortController();
+  const timeout = window.setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const response = await fetch(`${API_BASE}/api/auth/session`, {
+      method: 'POST',
+      credentials: 'include',
+      signal: controller.signal,
+    });
+    if (!response.ok) return null;
+    const body: unknown = await response.json().catch(() => undefined);
+    if (!isRecord(body) || typeof body.access_token !== 'string' || !body.access_token) {
+      return null;
+    }
+    try {
+      sessionStorage.setItem(TOKEN_KEY, body.access_token);
+    } catch {
+      /* storage can be unavailable in private mode */
+    }
+    return body.access_token;
+  } catch {
+    return null;
+  } finally {
+    window.clearTimeout(timeout);
+  }
+}
+
+export function buildOidcLoginUrl(loginUrl: string, nextPath = '/'): string {
+  const base = `${API_BASE}${loginUrl}`;
+  if (!nextPath || nextPath === '/') return base;
+  const sep = base.includes('?') ? '&' : '?';
+  return `${base}${sep}next=${encodeURIComponent(nextPath)}`;
+}
+
 export async function login(password: string): Promise<string> {
   const result = await apiFetch<{ access_token?: string }>('/api/auth/login', post({ password }));
   if (!result.access_token) throw new ApiError('登录响应没有本站 access_token');

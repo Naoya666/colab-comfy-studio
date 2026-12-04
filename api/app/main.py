@@ -62,13 +62,15 @@ from .native_outputs_routes import router as native_outputs_router
 from .native_proxy import NativeHostMiddleware
 from .native_routes import router as native_router
 from .oauth_config_routes import router as oauth_config_router
+from .oidc import auth_config_payload, is_oidc_configured
+from .oidc import router as oidc_router
 from .presenters import public_asset, public_job
 from .project_routes import router as project_router
 from .recovery_routes import router as recovery_router
 from .reverse_routes import router as reverse_router
 from .reverse_stage import sweep_stages
 from .review_routes import router as review_router
-from .security import sign_session
+from .security import read_session, sign_session
 from .storage_routes import router as local_storage_router
 from .telegram_routes import router as telegram_router
 
@@ -348,8 +350,30 @@ class Login(BaseModel):
     password: str = Field(min_length=1, max_length=1024)
 
 
+@app.get("/api/auth/config")
+def auth_config():
+    return auth_config_payload()
+
+
+@app.post("/api/auth/session")
+def restore_session(request: Request):
+    if request.headers.get("Sec-Fetch-Site", "").strip().lower() == "cross-site":
+        raise APIError("CSRF_ORIGIN", "跨站会话恢复被拒绝", 403)
+    raw = request.cookies.get("studio_session", "")
+    payload = read_session(raw)
+    if not payload or not payload.get("uid"):
+        raise APIError("UNAUTHENTICATED", "当前会话无效或已过期", 401)
+    purpose = payload.get("purpose")
+    if (purpose is not None and purpose != "studio-session") or payload.get("aud") is not None:
+        raise APIError("UNAUTHENTICATED", "该凭证无权访问 Studio 控制面", 401)
+    expires_in = max(1, int(payload["exp"] - time.time()))
+    return JSONResponse({"access_token": raw, "token_type": "bearer", "expires_in": expires_in})
+
+
 @app.post("/api/auth/login")
 def login(body: Login, request: Request):
+    if is_oidc_configured() and settings.oidc_disable_password_login:
+        raise APIError("PASSWORD_LOGIN_DISABLED", "已禁用密码登录，请使用单点登录", 403)
     key = request.client.host if request.client else "unknown"
     now_mono = time.monotonic()
     cutoff = now_mono - 60
@@ -368,23 +392,25 @@ def login(body: Login, request: Request):
         _login_limits[key] = previous
     if not settings.studio_password or not secrets.compare_digest(body.password, settings.studio_password):
         raise APIError("INVALID_CREDENTIALS", "密码不正确或尚未初始化", 401)
+    now = int(time.time())
+    ttl = settings.studio_session_ttl_seconds
     token = sign_session(
         {
             "uid": "owner",
             "role": "admin",
             "purpose": "studio-session",
-            "iat": int(time.time()),
-            "exp": int(time.time()) + 43200,
+            "iat": now,
+            "exp": now + ttl,
         }
     )
-    response = JSONResponse({"access_token": token, "token_type": "bearer", "expires_in": 43200})
+    response = JSONResponse({"access_token": token, "token_type": "bearer", "expires_in": ttl})
     response.set_cookie(
         "studio_session",
         token,
         httponly=True,
         secure=settings.site_url.startswith("https://"),
         samesite="lax",
-        max_age=43200,
+        max_age=ttl,
         path="/",
     )
     return response
@@ -1240,6 +1266,7 @@ def google_disconnect(body: dict, request: Request, user=Depends(current_user), 
 if os.getenv("STUDIO_ATELIER_ENABLED", "0").strip().lower() in {"1", "true"}:
     app.include_router(atelier_router)
 app.include_router(account_router)
+app.include_router(oidc_router)
 app.include_router(instance_router)
 app.include_router(recovery_router)
 app.include_router(native_outputs_router)

@@ -149,6 +149,8 @@ pygments==2.21.0 ; python_full_version >= '3.12'
     # via
     #   google-colab-cli
     #   rich
+pyjwt==2.15.1
+    # via colab-gpu-studio
 python-dateutil==4.0.0 ; python_full_version >= '3.12'
     # via jupyter-client
 python-dotenv==1.2.4

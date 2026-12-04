@@ -23,6 +23,20 @@ class Settings(BaseSettings):
     data_dir: Path = Path("./data")
     site_url: str = "http://localhost:8788"
     studio_password: str = ""
+    studio_session_ttl_seconds: int = Field(default=43200, ge=300, le=2592000)
+    oidc_enabled: bool = False
+    oidc_provider_name: str = "Authentik"
+    oidc_issuer_url: str = ""
+    oidc_client_id: str = ""
+    oidc_client_secret: str = ""
+    oidc_redirect_uri: str = ""
+    oidc_scopes: str = "openid profile email"
+    oidc_auto_redirect: bool = True
+    oidc_disable_password_login: bool = False
+    oidc_allowed_emails: str = ""
+    oidc_allowed_groups: str = ""
+    oidc_allowed_subs: str = ""
+    oidc_allow_any_authenticated: bool = False
     encryption_key: str = ""
     session_secret: str = ""
     environment: str = "development"

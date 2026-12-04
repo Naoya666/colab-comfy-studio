@@ -32,7 +32,7 @@ import {
   getGpuComputeSpecs, getGpuFixedPrompts, getGpuJob, getGpuJobs, getGpuModels, listGpuInstances,
   getGpuPresets, getReferenceAssets, getGpuSettings, getGpuSpecOrder, getGpuUsage, getGpuWorkflowSchema, getGpuWorkflows, getProjects,
   importGpuWorkflow,
-  isLoggedIn, logoutSession, previewGpuJobReuse, publishGpuWorkflow, renameProject, retryGpuJob, retryGpuAttempt, saveGpuFixedPrompts, setDefaultProject, stopGpuCompute,
+  isLoggedIn, logoutSession, previewGpuJobReuse, publishGpuWorkflow, renameProject, restoreSession, retryGpuJob, retryGpuAttempt, saveGpuFixedPrompts, setDefaultProject, stopGpuCompute,
   updateGpuPreset, uploadAsset,
   validateGpuWorkflow, rollbackGpuWorkflow, deactivateGpuWorkflow, saveGpuPreset, ApiError,
   type ComputeSpec, type GalleryAsset, type GpuJob, type GpuPreset,
@@ -56,6 +56,7 @@ import {
 import type { TransferFocusTarget } from './lib/domain-transfer';
 import { isSystemJob, pickInitialProjectId, projectOptionLabel, projectTitleById } from './lib/project-label';
 import { carriedDraft, mergeWorkflowDraft, readWorkflowDraft, writeWorkflowDraft } from './lib/workflow-draft';
+import { OIDC_REDIRECT_AT_KEY, OIDC_RETURN_HASH_KEY } from './lib/oidc-auth';
 import {
   applyFixedPromptsToParams,
   collectActiveLoraTriggerWords,
@@ -113,6 +114,8 @@ export default function App() {
   );
   const lastRouteHash = useRef(formatHashRoute(initialRoute));
   const [loggedIn, setLoggedIn] = useState(isLoggedIn());
+  const [authChecking, setAuthChecking] = useState(() => !isLoggedIn());
+  const [manualLogout, setManualLogout] = useState(false);
   const [tab, setTab] = useState<MainTab>(initialRoute.tab);
   const [assetsSubTab, setAssetsSubTab] = useState<AssetsSubTab>(initialRoute.assetsSubTab);
   const [pendingModelInspect, setPendingModelInspect] = useState<PendingWorkflowDependencyInspect | null>(null);
@@ -441,6 +444,31 @@ export default function App() {
     window.addEventListener('hashchange', onHashChange);
     return () => window.removeEventListener('hashchange', onHashChange);
   }, [gs.closeViewers, gs.setPendingRouteAssetId, gs.setViewerList]);
+
+  useEffect(() => {
+    if (loggedIn || !authChecking) return;
+    let alive = true;
+    restoreSession().then((token) => {
+      if (!alive) return;
+      if (token) {
+        try {
+          const returnHash = sessionStorage.getItem(OIDC_RETURN_HASH_KEY);
+          sessionStorage.removeItem(OIDC_RETURN_HASH_KEY);
+          sessionStorage.removeItem(OIDC_REDIRECT_AT_KEY);
+          if (returnHash && !window.location.hash) {
+            window.location.hash = returnHash;
+          }
+        } catch {
+          /* storage can be unavailable in private mode */
+        }
+        setManualLogout(false);
+        setLoggedIn(true);
+        setLoginRefresh((c) => c + 1);
+      }
+      setAuthChecking(false);
+    });
+    return () => { alive = false; };
+  }, [loggedIn, authChecking]);
 
   useEffect(() => {
     const expire = () => setLoggedIn(false);
@@ -1386,8 +1414,31 @@ export default function App() {
     ),
   ));
 
+  if (authChecking) {
+    return (
+      <main className="login">
+        <section className="loginCard">
+          <div className="brand">
+            <span className="brandMark"><Triangle size={16} strokeWidth={1.6} aria-hidden /></span>
+            <h1>Colab GPU Studio</h1>
+          </div>
+          <p className="muted">正在恢复登录会话…</p>
+        </section>
+      </main>
+    );
+  }
+
   if (!loggedIn) {
-    return <LoginScreen onLoggedIn={() => { setLoggedIn(true); setLoginRefresh((c) => c + 1); }} />;
+    return (
+      <LoginScreen
+        manualLogout={manualLogout}
+        onLoggedIn={() => {
+          setManualLogout(false);
+          setLoggedIn(true);
+          setLoginRefresh((c) => c + 1);
+        }}
+      />
+    );
   }
 
   const inspectedJob = detail?.id === detailId ? detail : null;
@@ -2004,10 +2055,12 @@ export default function App() {
             error={error}
             onLogout={async () => {
               setError('');
+              setManualLogout(true);
               try {
                 await logoutSession();
                 setLoggedIn(false);
               } catch (err) {
+                setManualLogout(false);
                 const message = err instanceof Error ? err.message : '退出登录未确认，服务端会话可能仍有效，请重试';
                 setError(message);
                 pushToast(message, 'error');
