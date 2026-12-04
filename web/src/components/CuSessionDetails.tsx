@@ -580,11 +580,13 @@ export function CuSessionDetails({ usage }: { usage: GpuUsage | null }) {
     if (!history) return null;
     const totalActual = usage?.history_actual_cu ?? history.reduce((acc, day) => acc + day.actual_cu, 0);
     const totalSessions = history.reduce((acc, day) => acc + day.sessions, 0);
+    const totalImages = history.reduce((acc, day) => acc + (day.images || 0), 0);
     return {
       days: history.slice(0, PAGE_SIZE),
       total: history.length,
       total_actual_cu: totalActual,
       total_sessions: totalSessions,
+      total_images: totalImages,
     };
   }, [usage?.daily_history, usage?.history_actual_cu]);
 
@@ -594,6 +596,7 @@ export function CuSessionDetails({ usage }: { usage: GpuUsage | null }) {
   const dailyTotal = useDefaultDaily ? defaultDailySummary?.total : dailyPage?.total;
   const dailyTotalActual = useDefaultDaily ? defaultDailySummary?.total_actual_cu : dailyPage?.total_actual_cu;
   const dailyTotalSessions = useDefaultDaily ? defaultDailySummary?.total_sessions : dailyPage?.total_sessions;
+  const dailyTotalImages = useDefaultDaily ? defaultDailySummary?.total_images : dailyPage?.total_images;
 
   const maxDailyCu = useMemo(() => {
     const source = chartDays.length ? chartDays : (dailyRows || []);
@@ -936,6 +939,10 @@ export function CuSessionDetails({ usage }: { usage: GpuUsage | null }) {
                   <small>开机</small>
                   <strong>{dailyTotalSessions ?? 0} 场</strong>
                 </span>
+                <span className={styles.cuStatPill}>
+                  <small>生图</small>
+                  <strong>{dailyTotalImages ?? 0} 张</strong>
+                </span>
                 {dailyLoading && <span className="muted small">更新中…</span>}
               </div>
             )}
@@ -979,8 +986,13 @@ export function CuSessionDetails({ usage }: { usage: GpuUsage | null }) {
                       <div className={styles.cuDailyBarTrack} aria-hidden>
                         <span className={styles.cuDailyBarFill} style={{ width: `${barPct}%` }} />
                       </div>
-                      <span className={day.sessions > 0 ? styles.cuDailySessions : styles.cuDailySessionsZero}>
-                        {day.sessions} 场
+                      <span className={styles.cuDailyMetaPair}>
+                        <span className={day.sessions > 0 ? styles.cuDailySessions : styles.cuDailySessionsZero}>
+                          {day.sessions} 场
+                        </span>
+                        <span className={(day.images || 0) > 0 ? styles.cuDailyImages : styles.cuDailyImagesZero}>
+                          {day.images || 0} 张
+                        </span>
                       </span>
                     </div>
 

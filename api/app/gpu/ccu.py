@@ -15,7 +15,7 @@ from zoneinfo import ZoneInfo
 from sqlalchemy import func, or_, select, text, update
 
 from app.config import settings
-from app.db import SettingRow
+from app.db import AssetRow, NativeApiPromptRow, SettingRow
 
 from .account_health import COLAB_AUTH_ERRORS, UNHEALTHY, account_credential, credential_state
 from .rates import minute_rate
@@ -1026,12 +1026,103 @@ def sessions(repo, owner, *, date=None, start_date=None, end_date=None, kind="al
     return page["sessions"], page["total"]
 
 
+def _moment_to_local_date(value: Any, tz: ZoneInfo) -> str | None:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return datetime.fromtimestamp(float(value), tz).date().isoformat()
+    if isinstance(value, datetime):
+        dt = value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+        return dt.astimezone(tz).date().isoformat()
+    if isinstance(value, str) and value:
+        try:
+            dt = datetime.fromisoformat(value)
+        except ValueError:
+            return None
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(tz).date().isoformat()
+    return None
+
+
+def _collect_daily_image_counts(session, owner, *, start_date=None, end_date=None) -> dict[str, int]:
+    """Count daily generated images from managed jobs, gallery assets (deduped), and Native API outputs."""
+    tz = ZoneInfo(settings.studio_timezone)
+    counts: dict[str, int] = {}
+    seen_asset_ids: set[str] = set()
+
+    def record(day: str | None, delta: int = 1) -> None:
+        if not day or delta <= 0:
+            return
+        if start_date and day < start_date:
+            return
+        if end_date and day > end_date:
+            return
+        counts[day] = counts.get(day, 0) + delta
+
+    # 1) Completed non-mock GPU jobs (preserves counts even if gallery assets were deleted later).
+    job_rows = session.scalars(
+        select(GpuJobRow).where(GpuJobRow.owner_id == owner, GpuJobRow.state == "completed")
+    )
+    for row in job_rows:
+        data = row.data or {}
+        if data.get("provider") == "mock" or data.get("mock") or data.get("simulated"):
+            continue
+        persisted = data.get("persisted_outputs") or []
+        imgs = [
+            item
+            for item in persisted
+            if isinstance(item, dict) and str(item.get("mime") or "").startswith("image/")
+        ]
+        if not imgs:
+            continue
+        day = (
+            _moment_to_local_date(data.get("finished_epoch"), tz)
+            or _moment_to_local_date(data.get("completed_at"), tz)
+            or _moment_to_local_date(data.get("started_epoch"), tz)
+            or _moment_to_local_date(row.created_at, tz)
+        )
+        added = 0
+        for item in imgs:
+            aid = item.get("id")
+            if isinstance(aid, str) and aid:
+                if aid in seen_asset_ids:
+                    continue
+                seen_asset_ids.add(aid)
+            added += 1
+        record(day, added)
+
+    # 2) Non-mock generated gallery assets (preserves counts even if job history was cleared).
+    for row in session.scalars(select(AssetRow).where(AssetRow.owner_id == owner)):
+        if row.id in seen_asset_ids:
+            continue
+        data = row.data or {}
+        if data.get("mock") or not data.get("source_job_id"):
+            continue
+        if not str(data.get("mime") or "").startswith("image/"):
+            continue
+        seen_asset_ids.add(row.id)
+        day = _moment_to_local_date(data.get("verified_at"), tz) or _moment_to_local_date(row.created_at, tz)
+        record(day, 1)
+
+    # 3) Native ComfyUI API output files (view_id rows have no `prompt_id` key; one row per output file).
+    for row in session.scalars(select(NativeApiPromptRow).where(NativeApiPromptRow.owner_id == owner)):
+        data = row.data or {}
+        if data.get("prompt_id"):
+            continue
+        day = _moment_to_local_date(row.created_at, tz)
+        record(day, 1)
+
+    return counts
+
+
 def _collect_daily_entries(session, rows, owner, *, today=None, start_date=None, end_date=None):
     daily = {}
     by_account = {}
 
+    def bucket_for(day):
+        return daily.setdefault(day, {"date": day, "actual_cu": 0.0, "sessions": 0, "images": 0})
+
     def add(day, account, units):
-        bucket = daily.setdefault(day, {"date": day, "actual_cu": 0.0, "sessions": 0})
+        bucket = bucket_for(day)
         bucket["actual_cu"] += units
         if account:
             totals = by_account.setdefault(account, {"today_actual_cu": 0.0, "history_actual_cu": 0.0})
@@ -1071,7 +1162,7 @@ def _collect_daily_entries(session, rows, owner, *, today=None, start_date=None,
     counts = select(day_col, func.count()).where(*seg_conds).group_by(day_col)
     for day, count in session.execute(counts):
         if day:
-            daily.setdefault(day, {"date": day, "actual_cu": 0.0, "sessions": 0})["sessions"] = int(count or 0)
+            bucket_for(day)["sessions"] = int(count or 0)
 
     legacy_measured = []
     for row in rows:
@@ -1090,9 +1181,14 @@ def _collect_daily_entries(session, rows, owner, *, today=None, start_date=None,
                 continue
             if end_date and day > end_date:
                 continue
-            bucket = daily.setdefault(day, {"date": day, "actual_cu": 0.0, "sessions": 0})
+            bucket = bucket_for(day)
             bucket["legacy_actual_cu"] = round(bucket.get("legacy_actual_cu", 0.0) + row["units_actual"], 6)
             legacy_measured.append(row)
+
+    for day, img_count in _collect_daily_image_counts(
+        session, owner, start_date=start_date, end_date=end_date,
+    ).items():
+        bucket_for(day)["images"] = img_count
 
     entries = [
         {**entry, "actual_cu": round(entry["actual_cu"] + entry.get("legacy_actual_cu", 0), 6)}
@@ -1114,6 +1210,7 @@ def daily_history_page(repo, owner, *, start_date=None, end_date=None, limit=10,
         "total": total,
         "total_actual_cu": round(sum(entry["actual_cu"] for entry in entries), 6),
         "total_sessions": sum(int(entry.get("sessions") or 0) for entry in entries),
+        "total_images": sum(int(entry.get("images") or 0) for entry in entries),
         "limit": limit,
         "offset": offset,
     }

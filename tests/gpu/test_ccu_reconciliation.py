@@ -1082,3 +1082,125 @@ def test_cu_breakdown_account_gpu_and_session_drilldown_filters(tmp_path, monkey
         "/api/gpu/cu/breakdown",
         params={"start_date": "2026-11-12", "end_date": "2026-11-10"},
     ).status_code == 422
+
+
+def test_cu_daily_counts_generated_images_across_jobs_assets_and_native_api(tmp_path, monkeypatch):
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    from app.common import current_user, get_store
+    from app.config import settings
+    from app.db import AssetRow, NativeApiPromptRow
+    from app.gpu.repository import GpuCcuLedgerRow, GpuJobRow
+    from app.main import app
+    from fastapi.testclient import TestClient
+
+    repo = make_repo(tmp_path)
+    monkeypatch.setattr(settings, "studio_timezone", "Asia/Shanghai")
+    tz = ZoneInfo(settings.studio_timezone)
+
+    def dt_at(day_str: str, hour: int) -> datetime:
+        y, m, d = [int(p) for p in day_str.split("-")]
+        return datetime(y, m, d, hour, 0, tzinfo=tz)
+
+    with repo.store.db_lock(), repo.store.Session.begin() as session:
+        # Day 1 (2026-11-15): 1 completed colab job with 2 PNG outputs (asset-1 kept in assets, asset-2 deleted from assets)
+        # + 1 JSON diagnostic report (ignored) + 1 mock image (ignored) + 1 uploaded reference image without source_job_id (ignored)
+        # + 2 native API output files (counted) + 1 native API prompt row with prompt_id (ignored).
+        session.add_all(
+            [
+                GpuCcuLedgerRow(
+                    id="led-img-1",
+                    owner_id=OWNER,
+                    account_id="acc-1",
+                    local_date="2026-11-15",
+                    state="spend",
+                    data={"sampled_at": dt_at("2026-11-15", 10).timestamp(), "delta_spent": 2.0},
+                ),
+                GpuJobRow(
+                    id="job-real",
+                    owner_id=OWNER,
+                    idempotency_key="idem-real",
+                    body_hash="h-real",
+                    state="completed",
+                    created_at=dt_at("2026-11-15", 10),
+                    data={
+                        "provider": "colab",
+                        "finished_epoch": dt_at("2026-11-15", 10).timestamp(),
+                        "persisted_outputs": [
+                            {"id": "asset-1", "mime": "image/png"},
+                            {"id": "asset-2", "mime": "image/png"},
+                            {"id": "diag-1", "mime": "application/json"},
+                        ],
+                    },
+                ),
+                GpuJobRow(
+                    id="job-mock",
+                    owner_id=OWNER,
+                    idempotency_key="idem-mock",
+                    body_hash="h-mock",
+                    state="completed",
+                    created_at=dt_at("2026-11-15", 11),
+                    data={
+                        "provider": "mock",
+                        "finished_epoch": dt_at("2026-11-15", 11).timestamp(),
+                        "persisted_outputs": [{"id": "asset-mock", "mime": "image/png"}],
+                    },
+                ),
+                # asset-1 exists in assets too -> must be deduped against job-real
+                AssetRow(
+                    id="asset-1",
+                    owner_id=OWNER,
+                    created_at=dt_at("2026-11-15", 10),
+                    data={"mime": "image/png", "mock": False, "source_job_id": "job-real"},
+                ),
+                # user-uploaded reference image -> no source_job_id -> must not be counted
+                AssetRow(
+                    id="asset-ref",
+                    owner_id=OWNER,
+                    created_at=dt_at("2026-11-15", 12),
+                    data={"mime": "image/jpeg", "mock": False},
+                ),
+                # Day 2 (2026-11-16): asset whose job was cleared from history -> still counted from assets
+                AssetRow(
+                    id="asset-orphan",
+                    owner_id=OWNER,
+                    created_at=dt_at("2026-11-16", 9),
+                    data={"mime": "image/webp", "mock": False, "source_job_id": "cleared-job"},
+                ),
+                # Native ComfyUI API: 1 prompt submission (ignored) + 2 generated output files (counted)
+                NativeApiPromptRow(
+                    id="napi-prompt-1",
+                    owner_id=OWNER,
+                    created_at=dt_at("2026-11-15", 14),
+                    data={"prompt_id": "p-1", "lease_id": "l-1"},
+                ),
+                NativeApiPromptRow(
+                    id="napi-file-1",
+                    owner_id=OWNER,
+                    created_at=dt_at("2026-11-15", 14),
+                    data={"lease_id": "l-1"},
+                ),
+                NativeApiPromptRow(
+                    id="napi-file-2",
+                    owner_id=OWNER,
+                    created_at=dt_at("2026-11-15", 15),
+                    data={"lease_id": "l-1"},
+                ),
+            ]
+        )
+
+    monkeypatch.setitem(app.dependency_overrides, current_user, lambda: {"id": OWNER})
+    monkeypatch.setitem(app.dependency_overrides, get_store, lambda: repo.store)
+    client = TestClient(app)
+
+    res = client.get(
+        "/api/gpu/cu/daily",
+        params={"start_date": "2026-11-15", "end_date": "2026-11-16"},
+    ).json()["data"]
+    assert res["total_images"] == 5
+    by_date = {row["date"]: row for row in res["days"]}
+    assert by_date["2026-11-15"]["images"] == 4  # asset-1 + asset-2 + napi-file-1 + napi-file-2
+    assert by_date["2026-11-15"]["actual_cu"] == pytest.approx(2.0)
+    assert by_date["2026-11-16"]["images"] == 1  # asset-orphan even with 0 CU
+    assert by_date["2026-11-16"]["actual_cu"] == pytest.approx(0.0)

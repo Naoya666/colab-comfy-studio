@@ -511,6 +511,7 @@ export interface CuDailyEntry {
   actual_cu: number;
   legacy_actual_cu?: number;
   sessions: number;
+  images?: number;
 }
 export interface CuSessionsPage {
   sessions: CuSession[];
@@ -524,6 +525,7 @@ export interface CuDailyPage {
   total: number;
   total_actual_cu: number;
   total_sessions: number;
+  total_images?: number;
   limit: number;
   offset: number;
 }

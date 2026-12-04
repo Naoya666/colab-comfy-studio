@@ -4,6 +4,7 @@ export interface CuChartPoint {
   date: string;
   actual_cu: number;
   sessions: number;
+  images: number;
   hasRecord: boolean;
 }
 
@@ -95,6 +96,7 @@ export function buildDailySeries(
       date,
       actual_cu: hit ? Math.max(0, Number(hit.actual_cu) || 0) : 0,
       sessions: hit ? Math.max(0, Number(hit.sessions) || 0) : 0,
+      images: hit ? Math.max(0, Math.round(Number(hit.images) || 0)) : 0,
       hasRecord: Boolean(hit),
     });
   }
@@ -151,6 +153,35 @@ export function computeYAxisScale(
     ticks.push(Number((step * i).toPrecision(10)));
   }
   return { yMax, ticks, hasLimit, autoLimitVisible, showLimitInPlot };
+}
+
+/**
+ * Compute an integer secondary Y-axis scale that shares the exact grid interval count
+ * of the primary Y-axis so horizontal grid lines align cleanly for dual-axis area charts.
+ */
+export function computeIntYAxisScale(
+  maxCount: number,
+  intervals: number,
+): { yMax: number; ticks: number[] } {
+  const safeIntervals = Math.max(1, Math.round(intervals));
+  const safeMax = Number.isFinite(maxCount) && maxCount > 0 ? maxCount : 0;
+  if (safeMax <= 0) {
+    const ticks: number[] = [];
+    for (let i = 0; i <= safeIntervals; i++) ticks.push(i);
+    return { yMax: safeIntervals, ticks };
+  }
+  const rawStep = Math.max(1, (safeMax * 1.12) / safeIntervals);
+  const exp = Math.floor(Math.log10(rawStep));
+  const base = 10 ** exp;
+  const frac = rawStep / base;
+  const mult = frac <= 1 ? 1 : frac <= 2 ? 2 : frac <= 2.5 ? 2.5 : frac <= 5 ? 5 : 10;
+  const step = Math.max(1, Math.ceil(mult * base));
+  const yMax = step * safeIntervals;
+  const ticks: number[] = [];
+  for (let i = 0; i <= safeIntervals; i++) {
+    ticks.push(step * i);
+  }
+  return { yMax, ticks };
 }
 
 function fmt(n: number): string {

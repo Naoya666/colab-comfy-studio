@@ -1918,11 +1918,33 @@
 }
 .cuDailySessions,
 .cuDailySessionsZero {
-  min-width: 48px;
+  min-width: 44px;
   text-align: right;
   font-size: 0.78rem;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
+}
+.cuDailyMetaPair {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+.cuDailyImages,
+.cuDailyImagesZero {
+  min-width: 44px;
+  text-align: right;
+  font-size: 0.78rem;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.cuDailyImages {
+  color: #7c6ee6;
+  font-weight: 600;
+}
+.cuDailyImagesZero {
+  color: var(--muted);
+  opacity: 0.65;
 }
 .cuDailySessions {
   color: var(--text-2);
@@ -2321,6 +2343,23 @@
 .chartAxisText[data-active="true"] {
   fill: var(--text);
   font-weight: 600;
+}
+.chartAxisTextRight {
+  fill: #7c6ee6;
+  opacity: 0.88;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+.chartAxisUnit {
+  fill: var(--muted);
+  font-size: 10px;
+  font-weight: 500;
+}
+.chartAxisUnitRight {
+  fill: #7c6ee6;
+  opacity: 0.85;
+  font-size: 10px;
+  font-weight: 500;
 }
 .chartAreaPath {
   pointer-events: none;

@@ -14,6 +14,7 @@ const bundled = await build({
         buildDailySeries,
         buildSmoothLinePath,
         buildStackedBandPath,
+        computeIntYAxisScale,
         computeYAxisScale,
         niceMaxValue,
         shiftCalendarDate,
@@ -34,6 +35,7 @@ const {
   buildDailySeries,
   buildSmoothLinePath,
   buildStackedBandPath,
+  computeIntYAxisScale,
   computeYAxisScale,
   niceMaxValue,
   shiftCalendarDate,
@@ -159,6 +161,21 @@ test('CuSessionDetails wires account/GPU breakdown tab, compare/stacked toggle, 
   assert.match(chart, /buildStackedBandPath/);
   assert.match(chart, /对比/);
   assert.match(chart, /堆叠/);
+});
+
+test('computeIntYAxisScale aligns integer secondary ticks with primary grid intervals and CuDailyChart renders images series', () => {
+  const zero = computeIntYAxisScale(0, 4);
+  assert.deepEqual(zero, { yMax: 4, ticks: [0, 1, 2, 3, 4] });
+
+  const medium = computeIntYAxisScale(32, 4);
+  assert.equal(medium.ticks.length, 5);
+  assert.ok(medium.yMax >= 32);
+  assert.deepEqual(medium.ticks, [0, 10, 20, 30, 40]);
+
+  const dailyChart = readFileSync(join(webRoot, 'src/components/CuDailyChart.tsx'), 'utf8');
+  assert.match(dailyChart, /computeIntYAxisScale/);
+  assert.match(dailyChart, /生图张数/);
+  assert.match(dailyChart, /CU\/张/);
 });
 
 test('RuntimeTelemetryCard is wired to ComputePage and excluded from NativeComfyPage', () => {
