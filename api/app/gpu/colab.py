@@ -1001,6 +1001,13 @@ class GoogleColabProvider:
 
     def _reconcile_tunnel_intent(self, lease):
         """Resolve a lost assign response with read-only GETs, never another POST."""
+        if (
+            not lease.get("tunnel_endpoint")
+            and lease.get("tunnel_post_sent")
+            and lease.get("allocation_reconciliation") == "exact_nbh_unassigned_and_absent"
+        ):
+            # Older schedulers could carry the absence proof across a later POST.
+            lease = self._persist_lease_patch(lease, {"operation_done": False, "allocation_reconciliation": None})
         if lease.get("tunnel_endpoint") or lease.get("operation_done") or not lease.get("create_attempts"):
             return lease
         # Do not interpret an empty list while the original POST may still run.
@@ -1035,7 +1042,7 @@ class GoogleColabProvider:
                 "tunnel_endpoint": matched["endpoint"], "tunnel_nbh": params["nbh"], "operation_done": True,
             }, self.owner_id)
         return self.store.update("leases", lease["id"], {
-            "operation_done": True, "tunnel_nbh": params["nbh"],
+            "operation_done": True, "tunnel_nbh": params["nbh"], "tunnel_post_sent": False,
             "allocation_reconciliation": "exact_nbh_unassigned_and_absent",
         }, self.owner_id)
 

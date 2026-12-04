@@ -340,12 +340,8 @@ def read_job_image(store, job):
         raise APIError("REVERSE_STAGE_EXPIRED", "反推图片已失效", 410) from exc
 
 
-def _keep_stage_for_allocation_retry(row, job, now: float) -> bool:
+def _keep_stage_for_allocation_retry(job, now: float) -> bool:
     if job is None or job.state not in {"cleaning_up", "cleanup_pending"}:
-        return False
-    row_data = row.data if isinstance(row.data, dict) else {}
-    bound_expires_at = row_data.get("bound_expires_at")
-    if bound_expires_at is not None and float(bound_expires_at) <= now:
         return False
     data = job.data if isinstance(job.data, dict) else {}
     queue_deadline = data.get("reverse_queue_deadline")
@@ -389,10 +385,14 @@ def sweep_stages(store, now=None):
                 if row.data["expires_at"] <= now:
                     _delete_row(row)
                 continue
+            bound_expires_at = row.data.get("bound_expires_at")
+            if bound_expires_at is not None and float(bound_expires_at) <= now:
+                _delete_row(row)
+                continue
             job = session.get(GpuJobRow, row.data.get("bound_job_id"), with_for_update=True)
             if not job or job.state in _TERMINAL:
                 _delete_row(row)
-            elif job.state in {"cleaning_up", "cleanup_pending"} and not _keep_stage_for_allocation_retry(row, job, now):
+            elif job.state in {"cleaning_up", "cleanup_pending"} and not _keep_stage_for_allocation_retry(job, now):
                 _delete_row(row)
             # Scheduler owns the transition and releases a native fence for timed-out jobs.
     for path in _root().glob("*/*"):

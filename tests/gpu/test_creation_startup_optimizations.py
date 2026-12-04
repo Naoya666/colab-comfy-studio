@@ -225,6 +225,32 @@ def test_drive_cache_multistream_range_single_pass_dual_hash_and_retry(tmp_path,
     assert worker._local_model_hit(dest, len(payload), expected_sha) is True
 
 
+@pytest.mark.parametrize("length_error", ["oversized", "truncated"])
+def test_drive_cache_rejects_invalid_segment_lengths_without_falling_back(tmp_path, monkeypatch, length_error):
+    monkeypatch.setenv("STUDIO_OFFLINE_TEST", "1")
+    monkeypatch.setenv("CREATION_MULTI_STREAM_DRIVE", "1")
+    monkeypatch.setenv("CREATION_DRIVE_STREAMS", "2")
+    payload = b"fixture model bytes"
+    cache = worker.DriveCache("t" * 32, "f" * 32)
+    cache._min_multistream_bytes = 1
+    monkeypatch.setattr(cache, "_retry_sleep", lambda _attempt: None)
+
+    def fake_open(method, url, *, headers=None, timeout=120):
+        assert headers and "Range" in headers, "integrity failures must not retry through single-stream Drive"
+        start, end = map(int, headers["Range"].removeprefix("bytes=").split("-"))
+        segment = payload[start:end + 1]
+        body = segment + b"extra" if length_error == "oversized" else segment[:-1]
+        return _FakeRangeResponse(206, body, {"Content-Range": f"bytes {start}-{end}/{len(payload)}"})
+
+    monkeypatch.setattr(cache, "_open", fake_open)
+    entry = {"id": FILE_ID, "size": str(len(payload)), "md5Checksum": hashlib.md5(payload).hexdigest()}
+    dest = tmp_path / "weight.safetensors"
+    message = "exceeded expected end" if length_error == "oversized" else "segment incomplete"
+    with pytest.raises(worker._IntegrityError, match=message):
+        cache.fetch(entry, dest, expected_sha256=hashlib.sha256(payload).hexdigest())
+    assert not list(tmp_path.iterdir())
+
+
 def test_drive_cache_multistream_falls_back_to_single_on_http_200(tmp_path, monkeypatch):
     monkeypatch.setenv("STUDIO_OFFLINE_TEST", "1")
     monkeypatch.setenv("CREATION_MULTI_STREAM_DRIVE", "1")

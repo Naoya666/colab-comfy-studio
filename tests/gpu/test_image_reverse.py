@@ -100,6 +100,28 @@ def make_idle(repo, project, spec, pool="native", *, queue="idle"):
     return instance, lease
 
 
+@pytest.mark.parametrize("state", ["queued", "validating", "waiting_for_capacity"])
+def test_sweep_removes_expired_bound_inputs_without_a_scheduler(studio, state):
+    client, repo, project = studio
+    stage_id = stage(client)
+    response = submit(client, submission(project, stage_id))
+    assert response.status_code == 202, response.text
+    job_id = response.json()["data"]["id"]
+    repo.update("jobs", job_id, {"state": state}, OWNER)
+    row = repo.store.get("reverse_stages", stage_id, OWNER)
+    path = Path(row["file_path"])
+    staged_thumbnail = path.with_name(f"{stage_id}.thumb.webp")
+
+    sweep_stages(repo.store, row["bound_expires_at"] - 1)
+    assert path.is_file() and staged_thumbnail.is_file()
+
+    sweep_stages(repo.store, row["bound_expires_at"])
+    assert not path.exists()
+    assert not staged_thumbnail.exists()
+    assert repo.store.get("reverse_stages", stage_id, OWNER)["state"] == "deleted"
+    assert repo.get("jobs", job_id, OWNER)["state"] == state
+
+
 def test_cpu_lifecycle_privacy_idempotency_and_explicit_reuse(studio):
     client, repo, project = studio
     catalog = client.get("/api/gpu/reverse/catalog").json()["data"]

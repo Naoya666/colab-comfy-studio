@@ -296,7 +296,10 @@ def handle_lease_auth_failure(repo, lease, now, *, claim_token=None, cleanup=Fal
             "auth_lost_at": now, "current_job_id": None, "native_ready": False, "force_stop": False,
             "cleanup_claim_token": None, "cleanup_claimed_at": None, "runtime_deleted": False,
         }
-        patch_row(row, resource_patch)
+        lease_patch = dict(resource_patch)
+        if data.get("create_in_flight"):
+            lease_patch.update(create_in_flight=False, prior_create_remote_unknown=True)
+        patch_row(row, lease_patch)
         if instance:
             instance.current_job_id = None
             patch_row(instance, resource_patch)

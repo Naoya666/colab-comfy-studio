@@ -628,7 +628,7 @@ class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin, SchedulerRevers
         )
         return updated_lease
 
-    def _recover_unknown_create(self, job: dict, lease: dict, provider: Any) -> str | bool:
+    def _recover_unknown_create(self, job: dict, lease: dict, provider: Any, *, restarting: bool = False) -> str | bool:
         """Reconcile a create that may have succeeded before its response was lost."""
         handle = self._intent_handle(job, lease)
         if handle is None:
@@ -638,39 +638,61 @@ class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin, SchedulerRevers
                 handle = provider.recover_handle(handle)
             status = provider.inspect(handle)
         except Exception as exc:
+            patch = {"last_error": self._safe_error(exc), "last_seen": self.clock()}
+            if not restarting:
+                patch["create_in_flight"] = False
             self._update(
                 "leases",
                 lease["id"],
-                {"last_error": self._safe_error(exc), "last_seen": self.clock()},
+                patch,
                 job.get("owner_id"),
             )
             return False
-        if status.get("deleted"):
-            self._update("leases", lease["id"], {"last_seen": self.clock()}, job.get("owner_id"))
+        observation = runtime_status(status) if self._provider_name(job) == "colab" else None
+        if observation == "missing" or (observation is None and status.get("deleted") is True):
+            self._update(
+                "leases",
+                lease["id"],
+                {
+                    "create_in_flight": False,
+                    "prior_create_remote_unknown": False,
+                    "operation_done": True,
+                    "operation_name": None,
+                    "allocation_confirmed": False,
+                    "tunnel_post_sent": False,
+                    "tunnel_endpoint": None,
+                    "proxy_url": None,
+                    "encrypted_proxy_token": None,
+                    "proxy_token_expires_at": None,
+                    "last_seen": self.clock(),
+                },
+                job.get("owner_id"),
+            )
             return "absent"
         if (
-            (self._provider_name(job) == "colab" and runtime_status(status) != "present")
+            observation == "unknown"
             or status.get("allocation_unknown")
             or status.get("operation_pending")
         ):
             self._update(
                 "leases",
                 lease["id"],
-                {"state": "cleanup_pending", "last_seen": self.clock()},
+                {"state": "cleanup_pending", "create_in_flight": False, "last_seen": self.clock()},
                 job.get("owner_id"),
             )
             return False
         self._update(
             "leases",
             lease["id"],
-            {"handle": handle, "state": "cleanup_pending", "last_seen": self.clock()},
+            {"handle": handle, "state": "cleanup_pending", "create_in_flight": False, "last_seen": self.clock()},
             job.get("owner_id"),
         )
         recovered_lease = self._get("leases", lease["id"], job["owner_id"])
         if recovered_lease:
             self._record_confirmed_runtime_before_delete(job, recovered_lease, handle, status)
         try:
-            confirmed = bool(provider.delete(handle))
+            result = provider.delete(handle)
+            confirmed = result is True or (isinstance(result, dict) and result.get("deleted") is True)
         except Exception as exc:
             confirmed = False
             error = self._safe_error(exc)
@@ -797,17 +819,18 @@ class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin, SchedulerRevers
             and not lease.get("allocation_reconciliation")
             and not lease.get("prior_create_remote_unknown")
         ):
+            # Keep reconciliation durable until absence is verified or cleanup takes ownership.
             lease = self._update(
                 "leases",
                 lease["id"],
                 {
-                    "create_in_flight": False,
+                    "create_in_flight": True,
                     "prior_create_remote_unknown": True,
                     "last_seen": self.clock(),
                 },
                 job.get("owner_id"),
             )
-            recovered = self._recover_unknown_create(job, lease, provider)
+            recovered = self._recover_unknown_create(job, lease, provider, restarting=True)
             fresh_lease = self._get("leases", lease["id"], job.get("owner_id")) or lease
             if recovered == "cleaned":
                 return self._begin_failure(
@@ -823,16 +846,7 @@ class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin, SchedulerRevers
                     },
                 )
             if recovered == "absent":
-                lease = self._update(
-                    "leases",
-                    lease["id"],
-                    {
-                        "prior_create_remote_unknown": False,
-                        "tunnel_post_sent": False,
-                        "last_seen": self.clock(),
-                    },
-                    job.get("owner_id"),
-                )
+                lease = fresh_lease
             else:
                 from .credential_lifecycle import handle_lease_auth_failure
 
@@ -844,7 +858,7 @@ class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin, SchedulerRevers
                     self._update(
                         "leases",
                         lease["id"],
-                        {"state": "cleanup_pending", "last_seen": self.clock()},
+                        {"state": "cleanup_pending", "create_in_flight": False, "last_seen": self.clock()},
                         job.get("owner_id"),
                     )
                 return self._begin_failure(
@@ -908,16 +922,23 @@ class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin, SchedulerRevers
             or lease.get("operation_name")
         )
         attempts += 1
+        attempt_patch = {
+            "create_attempts": attempts,
+            "create_in_flight": True,
+            "create_started": self.clock(),
+            "selected_spec": spec,
+            "last_seen": self.clock(),
+        }
+        if not prior_unknown_before_call:
+            # A completed operation or absence proof only applies to the preceding POST.
+            attempt_patch.update(
+                operation_done=False, allocation_reconciliation=None,
+                last_create_diagnostics=None, last_create_failed_at=None, last_create_error=None,
+            )
         lease = self._update(
             "leases",
             lease["id"],
-            {
-                "create_attempts": attempts,
-                "create_in_flight": True,
-                "create_started": self.clock(),
-                "selected_spec": spec,
-                "last_seen": self.clock(),
-            },
+            attempt_patch,
             job.get("owner_id"),
         )
         t_create = time.monotonic()
@@ -985,9 +1006,7 @@ class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin, SchedulerRevers
                     allocation_reconciliation="explicit_provider_refusal",
                 )
             else:
-                lease_patch["prior_create_remote_unknown"] = True
-                if exc.remote_state_unknown is False and prior_unknown:
-                    lease_patch["state"] = "cleanup_pending"
+                lease_patch.update(state="cleanup_pending", prior_create_remote_unknown=True)
             self._update("leases", lease["id"], lease_patch, job.get("owner_id"))
             return self._allocation_failed(job, exc, prior_unknown=prior_unknown)
         except ColabError as exc:
@@ -1010,7 +1029,7 @@ class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin, SchedulerRevers
                 or fresh_lease.get("operation_name")
             )
             fail_lease_patch: dict[str, Any] = {
-                "create_in_flight": False,
+                "create_in_flight": bool(exc.remote_state_unknown),
                 "last_create_error": safe_msg,
                 "last_create_diagnostics": diag,
                 "last_create_failed_at": now_fail,
@@ -1099,7 +1118,6 @@ class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin, SchedulerRevers
                 "leases",
                 lease["id"],
                 {
-                    "create_in_flight": False,
                     "last_create_error": safe_msg,
                     "last_create_diagnostics": diag,
                     "last_create_failed_at": now_fail,

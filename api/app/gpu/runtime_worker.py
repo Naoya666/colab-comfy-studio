@@ -1961,7 +1961,7 @@ class DriveCache:
                                 if not chunk:
                                     continue
                                 if pos + len(chunk) > end + 1:
-                                    raise WorkerError("drive range segment exceeded expected end")
+                                    raise _IntegrityError("drive range segment exceeded expected end")
                                 written = os.pwrite(fd, chunk, pos)
                                 while written < len(chunk):
                                     written += os.pwrite(fd, chunk[written:], pos + written)
@@ -1990,7 +1990,7 @@ class DriveCache:
                             raise _RangeUnsupported(f"unexpected Content-Range: {cr}")
                         while chunk := response.read(_MULTI_STREAM_STREAM_CHUNK):
                             if pos + len(chunk) > end + 1:
-                                raise WorkerError("drive range segment exceeded expected end")
+                                raise _IntegrityError("drive range segment exceeded expected end")
                             written = os.pwrite(fd, chunk, pos)
                             while written < len(chunk):
                                 written += os.pwrite(fd, chunk[written:], pos + written)
@@ -2000,7 +2000,7 @@ class DriveCache:
                 if pos > end:
                     return
                 if attempt == 3:
-                    raise WorkerError(f"drive range segment incomplete ({pos} <= {end})")
+                    raise _IntegrityError(f"drive range segment incomplete ({pos} <= {end})")
                 self._retry_sleep(attempt)
             except _RangeUnsupported:
                 raise
@@ -2193,7 +2193,7 @@ class DriveCache:
                     entry, destination, expected_sha256=expected_sha256, on_progress=on_progress
                 )
             except WorkerError as exc:
-                if "sha256" in str(exc).lower() or "md5" in str(exc).lower():
+                if _is_integrity_error(exc):
                     raise
                 print(
                     f"[studio-creation] multi-stream drive fetch fallback to single stream ({exc})",

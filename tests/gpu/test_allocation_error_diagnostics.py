@@ -207,7 +207,8 @@ def test_tunnel_post_503_slow_response_caps_reconcile_at_60s_window(monkeypatch)
         client.close()
 
 
-def test_tunnel_post_read_timeout_reconciles_late_runtime_and_records_diagnostics(monkeypatch):
+@pytest.mark.parametrize("legacy_absence_proof", [False, True])
+def test_tunnel_post_read_timeout_reconciles_late_runtime_and_records_diagnostics(monkeypatch, legacy_absence_proof):
     late_assigned = {"active": True}
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -243,12 +244,87 @@ def test_tunnel_post_read_timeout_reconciles_late_runtime_and_records_diagnostic
 
         lease = repo.get("leases", pending["lease_id"], "owner")
         clock["now"] = float(lease["cleanup_next_epoch"])
+        if legacy_absence_proof:
+            repo.update("leases", lease["id"], {
+                "operation_done": True,
+                "allocation_reconciliation": "exact_nbh_unassigned_and_absent",
+            }, "owner")
         done = _drive_until(scheduler, repo, job_id, {"failed"})
         assert done["state"] == "failed"
         assert done["error_code"] == "colab_assign_timeout"
         assert done["error_details"]["reconciling"] is False
         assert done["error_details"]["reconciliation_result"] == "late_runtime_deleted"
         assert late_assigned["active"] is False
+    finally:
+        client.close()
+
+
+@pytest.mark.parametrize("interrupt_inspection", [False, True])
+def test_tunnel_restart_reconciles_each_create_attempt(monkeypatch, interrupt_inspection):
+    posts = []
+    absence_checked = False
+    remote_endpoint = None
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal absence_checked, interrupt_inspection, remote_endpoint
+        method, path = request.method, request.url.path
+        if path == "/tun/m/ccu-info":
+            return httpx.Response(200, json={"eligibleGpus": ["L4"], "currentBalance": 100})
+        if path == "/tun/m/assign" and method == "GET":
+            if len(posts) == 1 and interrupt_inspection:
+                interrupt_inspection = False
+                raise SystemExit("interrupted while checking first assignment")
+            reply = {"nbh": request.url.params["nbh"]}
+            reply.update({"endpoint": remote_endpoint} if remote_endpoint else {"token": "fixture-xsrf"})
+            return httpx.Response(200, json=reply)
+        if path == "/tun/m/assignments":
+            absence_checked = True
+            rows = [{"endpoint": remote_endpoint, "nbh": posts[-1]}] if remote_endpoint else []
+            return httpx.Response(200, json={"assignments": rows})
+        if path == "/tun/m/assign" and method == "POST":
+            posts.append(request.url.params["nbh"])
+            if len(posts) == 1:
+                raise SystemExit("interrupted after first POST")
+            assert absence_checked, "a second POST requires a completed check of the first allocation"
+            lease = repo.list("leases", "owner")[0]
+            assert lease.get("operation_done") is False
+            assert lease.get("allocation_reconciliation") is None
+            remote_endpoint = "gpu-l4-late"
+            raise httpx.ReadTimeout("timed out reading second assignment")
+        if path == "/tun/m/unassign/gpu-l4-late" and method == "GET":
+            return httpx.Response(200, json={"token": "fixture-unassign"})
+        if path == "/tun/m/unassign/gpu-l4-late" and method == "POST":
+            remote_endpoint = None
+            return httpx.Response(200, json={})
+        raise AssertionError(f"unexpected {method} {path}")
+
+    repo, first, clock, job_id, client = _setup_tunnel_env(monkeypatch, handler, create_retries=1)
+
+    def restart():
+        return Scheduler(repo, provider_factory=first.provider_factory, config=first.config, clock=first.clock)
+
+    try:
+        with pytest.raises(SystemExit, match="after first POST"):
+            _drive_until(first, repo, job_id, {"failed"})
+        clock["now"] += TUNNEL_RECONCILE_WINDOW_SECONDS + 1
+        if interrupt_inspection:
+            with pytest.raises(SystemExit, match="while checking first assignment"):
+                _drive_until(restart(), repo, job_id, {"failed"})
+            assert repo.list("leases", "owner")[0]["create_in_flight"] is True
+            assert len(posts) == 1
+        scheduler = restart()
+        pending = _drive_until(scheduler, repo, job_id, {"cleanup_pending", "failed"})
+        assert pending["state"] == "cleanup_pending"
+        assert len(posts) == 2 and posts[0] == posts[1]
+        assert remote_endpoint == "gpu-l4-late"
+
+        lease = repo.get("leases", pending["lease_id"], "owner")
+        clock["now"] = float(lease["cleanup_next_epoch"])
+        done = _drive_until(scheduler, repo, job_id, {"failed"})
+        assert done["state"] == "failed"
+        assert done["error_details"]["reconciliation_result"] == "late_runtime_deleted"
+        assert remote_endpoint is None
+        assert repo.get("leases", lease["id"], "owner")["state"] == "deleted"
     finally:
         client.close()
 
