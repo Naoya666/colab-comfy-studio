@@ -858,18 +858,48 @@ def write_fixed_prompts(
     return ok(saved, request)
 
 
+def _enrich_preset(row: dict, wf_map: dict[str, dict] | None = None) -> dict:
+    item = dict(row)
+    wf = (wf_map or {}).get(str(item.get("workflow_version_id") or ""))
+    if wf:
+        item.setdefault("workflow_key", wf.get("workflow_key"))
+        if item.get("workflow_version") is None and wf.get("workflow_version") is not None:
+            item["workflow_version"] = wf.get("workflow_version")
+    item["starred"] = bool(item.get("starred", False))
+    cover_id = item.get("cover_asset_id")
+    item["cover_asset_id"] = str(cover_id) if cover_id else None
+    return item
+
+
+def _validate_cover_asset_id(st, raw_cover, user) -> str | None:
+    if raw_cover is None or str(raw_cover).strip() == "":
+        return None
+    asset = own(st, "assets", str(raw_cover).strip(), user)
+    mime = str(asset.get("mime") or "").lower()
+    if not mime.startswith("image/"):
+        raise APIError("VALIDATION_ERROR", "预设封面必须是图片作品")
+    return str(asset["id"])
+
+
 @router.get("/presets")
 def presets(
     request: Request,
     workflow_version_id: str | None = None,
+    workflow_key: str | None = None,
     user=Depends(current_user),
     st=Depends(get_store),
 ):
-    rows = Repository(st).list("presets", user["id"])
-    return ok(
-        [r for r in rows if not workflow_version_id or r.get("workflow_version_id") == workflow_version_id],
-        request,
-    )
+    repo = Repository(st)
+    rows = repo.list("presets", user["id"])
+    wf_map = {str(w["id"]): w for w in repo.list("workflows", user["id"])}
+    enriched = [_enrich_preset(r, wf_map) for r in rows]
+    filtered = [
+        r
+        for r in enriched
+        if (not workflow_version_id or r.get("workflow_version_id") == workflow_version_id)
+        and (not workflow_key or r.get("workflow_key") == workflow_key)
+    ]
+    return ok(filtered, request)
 
 
 @router.post("/presets")
@@ -886,15 +916,24 @@ def save_preset(body: dict, request: Request, user=Depends(current_user), st=Dep
         )
     except ValueError as exc:
         raise APIError("VALIDATION_ERROR", str(exc)) from exc
+    cover_asset_id = (
+        _validate_cover_asset_id(st, body.get("cover_asset_id"), user)
+        if "cover_asset_id" in body
+        else None
+    )
     payload = {
         "name": str(body.get("name", "未命名预设"))[:100],
         "workflow_version_id": workflow["id"],
+        "workflow_key": workflow.get("workflow_key"),
+        "workflow_version": workflow.get("workflow_version"),
         "overrides": overrides,
+        "starred": bool(body.get("starred", False)),
+        "cover_asset_id": cover_asset_id,
     }
     if fixed_prompts is not None:
         payload["fixed_prompts"] = fixed_prompts
     row = repo.create("presets", user["id"], payload)
-    return ok(row, request, 201)
+    return ok(_enrich_preset(row, {str(workflow["id"]): workflow}), request, 201)
 
 
 @router.patch("/presets/{preset_id}")
@@ -902,13 +941,28 @@ def update_preset(preset_id: str, body: dict, request: Request, user=Depends(cur
     repo = Repository(st)
     preset = own(repo, "presets", preset_id, user)
     patch: dict = {}
+    target_workflow = None
+    if "workflow_version_id" in body and body.get("workflow_version_id"):
+        target_workflow = own(repo, "workflows", body.get("workflow_version_id"), user)
+        prev_key = preset.get("workflow_key")
+        if not prev_key and preset.get("workflow_version_id"):
+            try:
+                prev_wf = own(repo, "workflows", preset["workflow_version_id"], user)
+                prev_key = prev_wf.get("workflow_key")
+            except APIError:
+                prev_key = None
+        if prev_key and target_workflow.get("workflow_key") != prev_key:
+            raise APIError("VALIDATION_ERROR", "只能将预设迁移到同一工作流族的其他版本")
+        patch["workflow_version_id"] = target_workflow["id"]
+        patch["workflow_key"] = target_workflow.get("workflow_key")
+        patch["workflow_version"] = target_workflow.get("workflow_version")
     if "name" in body:
         name = str(body.get("name") or "").strip()[:100]
         if not name:
             raise APIError("VALIDATION_ERROR", "预设名称不能为空")
         patch["name"] = name
     if "overrides" in body:
-        workflow = own(repo, "workflows", preset.get("workflow_version_id"), user)
+        workflow = target_workflow or own(repo, "workflows", preset.get("workflow_version_id"), user)
         try:
             patch["overrides"] = validate_partial_parameters(workflow["manifest"], body.get("overrides", {}))
         except ValueError as exc:
@@ -921,9 +975,15 @@ def update_preset(preset_id: str, body: dict, request: Request, user=Depends(cur
                 patch["fixed_prompts"] = normalize_fixed_prompts(body["fixed_prompts"])
             except ValueError as exc:
                 raise APIError("VALIDATION_ERROR", str(exc)) from exc
+    if "starred" in body:
+        patch["starred"] = bool(body.get("starred"))
+    if "cover_asset_id" in body:
+        patch["cover_asset_id"] = _validate_cover_asset_id(st, body.get("cover_asset_id"), user)
     if not patch:
         raise APIError("VALIDATION_ERROR", "未提供需要更新的字段")
-    return ok(repo.update("presets", preset_id, patch, user["id"]), request)
+    updated = repo.update("presets", preset_id, patch, user["id"])
+    wf_map = {str(target_workflow["id"]): target_workflow} if target_workflow else None
+    return ok(_enrich_preset(updated, wf_map), request)
 
 
 @router.delete("/presets/{preset_id}")

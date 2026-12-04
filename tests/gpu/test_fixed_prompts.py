@@ -323,3 +323,92 @@ def test_model_library_patch_trigger_words(client):
         json={"trigger_words": "not-a-list"},
     )
     assert bad.status_code == 422
+
+
+
+def test_presets_star_cover_and_family_version_upgrade(client):
+    project = client.post("/api/gpu/projects", json={"title": "PresetCover"}).json()["data"]
+    repo = Repository(app.state.store)
+    wf_v1 = _seed_workflow(repo, wf_id="wf-fam-1", key="anime-family", version=1)
+    wf_v2 = _seed_workflow(repo, wf_id="wf-fam-2", key="anime-family", version=2)
+    wf_other = _seed_workflow(repo, wf_id="wf-other-1", key="video-family", version=1)
+
+    img_asset = app.state.store.create(
+        "assets",
+        "owner",
+        {
+            "project_id": project["id"],
+            "filename": "cover.png",
+            "mime": "image/png",
+            "size": 128,
+            "path": "/tmp/cover.png",
+        },
+    )
+    vid_asset = app.state.store.create(
+        "assets",
+        "owner",
+        {
+            "project_id": project["id"],
+            "filename": "clip.mp4",
+            "mime": "video/mp4",
+            "size": 512,
+            "path": "/tmp/clip.mp4",
+        },
+    )
+
+    # Create preset on v1 with starred & cover_asset_id
+    created_resp = client.post(
+        "/api/gpu/presets",
+        json={
+            "name": "Watercolor",
+            "workflow_version_id": wf_v1["id"],
+            "overrides": {"width": 768},
+            "starred": True,
+            "cover_asset_id": img_asset["id"],
+        },
+    )
+    assert created_resp.status_code == 201
+    created = created_resp.json()["data"]
+    assert created["workflow_key"] == "anime-family"
+    assert created["workflow_version"] == 1
+    assert created["starred"] is True
+    assert created["cover_asset_id"] == img_asset["id"]
+
+    # Filter by workflow_key returns family presets
+    by_key = client.get("/api/gpu/presets", params={"workflow_key": "anime-family"}).json()["data"]
+    assert any(p["id"] == created["id"] for p in by_key)
+    by_other_key = client.get("/api/gpu/presets", params={"workflow_key": "video-family"}).json()["data"]
+    assert all(p["id"] != created["id"] for p in by_other_key)
+
+    # Reject non-image asset as cover
+    bad_cover = client.patch(
+        f"/api/gpu/presets/{created['id']}",
+        json={"cover_asset_id": vid_asset["id"]},
+    )
+    assert bad_cover.status_code == 422
+
+    # Clear cover & unstar
+    cleared = client.patch(
+        f"/api/gpu/presets/{created['id']}",
+        json={"starred": False, "cover_asset_id": None},
+    )
+    assert cleared.status_code == 200
+    assert cleared.json()["data"]["starred"] is False
+    assert cleared.json()["data"]["cover_asset_id"] is None
+
+    # Migrate preset within same workflow_key family (v1 -> v2)
+    migrated = client.patch(
+        f"/api/gpu/presets/{created['id']}",
+        json={"workflow_version_id": wf_v2["id"], "overrides": {"width": 1024}},
+    )
+    assert migrated.status_code == 200
+    assert migrated.json()["data"]["workflow_version_id"] == wf_v2["id"]
+    assert migrated.json()["data"]["workflow_version"] == 2
+    assert migrated.json()["data"]["overrides"] == {"width": 1024}
+
+    # Reject cross-family migration
+    cross_family = client.patch(
+        f"/api/gpu/presets/{created['id']}",
+        json={"workflow_version_id": wf_other["id"]},
+    )
+    assert cross_family.status_code == 422

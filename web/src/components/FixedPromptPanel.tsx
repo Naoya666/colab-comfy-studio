@@ -26,6 +26,7 @@ import {
 } from '../lib/json-prompt';
 import { JsonCodeBlock } from './JsonCodeBlock';
 import { JsonPromptEditor } from './JsonPromptEditor';
+import { TagCapsuleEditor } from './TagCapsuleEditor';
 import styles from '../gpu.module.css';
 
 interface FixedPromptPanelProps {
@@ -40,6 +41,7 @@ interface FixedPromptPanelProps {
   negativeSpec?: GpuParameter | null;
   triggerWords: TriggerWordChip[];
   onSubmitShortcut?: () => void;
+  onToast?: (message: string, tone?: 'info' | 'success' | 'error') => void;
 }
 
 export function FixedPromptPanel({
@@ -54,6 +56,7 @@ export function FixedPromptPanel({
   negativeSpec = null,
   triggerWords,
   onSubmitShortcut,
+  onToast,
 }: FixedPromptPanelProps) {
   const [open, setOpen] = useState(false);
 
@@ -267,15 +270,27 @@ export function FixedPromptPanel({
                 onSubmitShortcut={onSubmitShortcut}
               />
             ) : (
-              <textarea
-                aria-label="正面固定提示词"
-                value={config.positive.text}
-                disabled={disabled}
-                rows={2}
-                placeholder="LoRA 触发词、固定画风或角色外貌（按当前项目 + 工作流自动同步）"
-                onChange={(e) => updateSlot('positive', { text: e.target.value })}
-                onKeyDown={handleKeyDown}
-              />
+              <>
+                <textarea
+                  aria-label="正面固定提示词"
+                  value={config.positive.text}
+                  disabled={disabled}
+                  rows={2}
+                  placeholder="LoRA 触发词、固定画风或角色外貌（按当前项目 + 工作流自动同步）"
+                  onChange={(e) => updateSlot('positive', { text: e.target.value })}
+                  onKeyDown={handleKeyDown}
+                />
+                <TagCapsuleEditor
+                  value={config.positive.text}
+                  onChange={(next) => updateSlot('positive', { text: next })}
+                  disabled={disabled}
+                  storageKey="fixed-positive"
+                  defaultOpen={false}
+                  compact
+                  triggerWords={triggerWords}
+                  onToast={onToast}
+                />
+              </>
             )}
             {triggerWords.length > 0 && (
               <div className={styles.triggerWordSection}>
@@ -382,6 +397,15 @@ export function FixedPromptPanel({
                 placeholder="固定负面提示词，例如：lowres, blurry, bad anatomy..."
                 onChange={(e) => updateSlot('negative', { text: e.target.value })}
                 onKeyDown={handleKeyDown}
+              />
+              <TagCapsuleEditor
+                value={config.negative.text}
+                onChange={(next) => updateSlot('negative', { text: next })}
+                disabled={disabled}
+                storageKey="fixed-negative"
+                defaultOpen={false}
+                compact
+                onToast={onToast}
               />
             </div>
           )}

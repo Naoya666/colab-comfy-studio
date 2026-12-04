@@ -1,6 +1,6 @@
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  ArrowUpRight, ChevronLeft, ChevronRight, Cloud, CloudDownload, Copy, Download, FileCode2, FolderInput, ImagePlus, Maximize2, Minimize2, RotateCcw, Star, Trash2, ZoomIn, ZoomOut,
+  ArrowUpRight, ChevronLeft, ChevronRight, Cloud, CloudDownload, Copy, Download, FileCode2, FolderInput, Image as ImageIcon, ImagePlus, Maximize2, Minimize2, RotateCcw, Star, Trash2, ZoomIn, ZoomOut,
 } from 'lucide-react';
 import {
   apiMessage, assetUrl, fetchNativeOutputBytes, pullAssetFromImgBedToLocal,
@@ -61,6 +61,8 @@ export function GalleryViewer({
   onFavoriteStudio,
   onReuseStudio,
   onUseStudioAsReference,
+  activePresetName,
+  onSetStudioAsPresetCover,
   onMoveStudio,
   onDeleteStudio,
   onStudioAssetUpdated,
@@ -89,6 +91,8 @@ export function GalleryViewer({
   onFavoriteStudio: (asset: GalleryAsset) => void;
   onReuseStudio: (asset: GalleryAsset) => void;
   onUseStudioAsReference: (asset: GalleryAsset) => void;
+  activePresetName?: string;
+  onSetStudioAsPresetCover?: (asset: GalleryAsset) => void;
   onMoveStudio?: (asset: GalleryAsset) => void;
   onDeleteStudio: (asset: GalleryAsset) => void;
   onStudioAssetUpdated?: (asset: GalleryAsset) => void;
@@ -909,6 +913,17 @@ export function GalleryViewer({
                 onClick={() => onUseStudioAsReference(item.asset)}
               >
                 <ImagePlus size={14} strokeWidth={1.6} aria-hidden />用作参考图
+              </button>
+            )}
+            {isImage && onSetStudioAsPresetCover && (
+              <button
+                className="button secondary small"
+                type="button"
+                title={activePresetName ? `设为预设「${activePresetName}」的封面图` : '设为当前预设封面'}
+                onClick={() => onSetStudioAsPresetCover(item.asset)}
+              >
+                <ImageIcon size={14} strokeWidth={1.6} aria-hidden />
+                {activePresetName ? `设为「${activePresetName}」封面` : '设为预设封面'}
               </button>
             )}
             {isImage && (

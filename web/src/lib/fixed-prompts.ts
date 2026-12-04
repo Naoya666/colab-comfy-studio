@@ -6,6 +6,7 @@ import {
   serializeJsonPrompt,
   type JsonSchemaNode,
 } from './json-prompt';
+import { hasMutedTags, stripMutedTags } from './prompt-tags';
 
 export type PromptPosition = 'prefix' | 'suffix';
 export type PromptSeparator = 'comma' | 'space' | 'newline';
@@ -127,12 +128,14 @@ export function joinPromptParts(first: string, second: string, separator: Prompt
 }
 
 export function composePrompt(main: string, slot?: FixedPromptSlot | null): string {
-  if (!isFixedPromptActive(slot)) return main;
-  const fixed = slot!.text.trim();
-  if (!main.trim()) return fixed;
+  const cleanMain = stripMutedTags(main);
+  if (!isFixedPromptActive(slot)) return cleanMain;
+  const fixed = stripMutedTags(slot!.text).trim();
+  if (!fixed) return cleanMain;
+  if (!cleanMain.trim()) return fixed;
   return slot!.position === 'suffix'
-    ? joinPromptParts(main, fixed, slot!.separator)
-    : joinPromptParts(fixed, main, slot!.separator);
+    ? joinPromptParts(cleanMain, fixed, slot!.separator)
+    : joinPromptParts(fixed, cleanMain, slot!.separator);
 }
 
 export function composeJsonSlot(
@@ -192,6 +195,8 @@ export function applyFixedPromptsToParams(
     if (parsed.ok) {
       nextParams[promptKey] = serializeJsonPrompt(parsed.value, positiveSpec);
     }
+  } else if (promptKey && !positiveIsJson && typeof params[promptKey] === 'string' && hasMutedTags(params[promptKey])) {
+    nextParams[promptKey] = stripMutedTags(params[promptKey]);
   }
 
   if (negativePromptKey && negativeActive) {
@@ -206,6 +211,13 @@ export function applyFixedPromptsToParams(
       const negMain = String(params[negativePromptKey] ?? '');
       nextParams[negativePromptKey] = composePrompt(negMain, fixedPrompts.negative);
     }
+  } else if (
+    negativePromptKey
+    && !negativeIsJson
+    && typeof params[negativePromptKey] === 'string'
+    && hasMutedTags(params[negativePromptKey])
+  ) {
+    nextParams[negativePromptKey] = stripMutedTags(params[negativePromptKey]);
   }
 
   if (!positiveActive && !negativeActive) {

@@ -151,8 +151,14 @@ export interface GpuPreset {
   id: string;
   name: string;
   workflow_version_id: string;
+  workflow_key?: string | null;
+  workflow_version?: string | number | null;
   overrides: Record<string, unknown>;
   fixed_prompts?: FixedPromptConfig | null;
+  starred?: boolean;
+  cover_asset_id?: string | null;
+  created_at?: string;
+  updated_at?: string;
   [key: string]: unknown;
 }
 export interface FixedPromptsResponse extends FixedPromptConfig {
@@ -860,10 +866,19 @@ export const saveGpuPreset = (body: {
   workflow_version_id: string;
   overrides: Record<string, unknown>;
   fixed_prompts?: FixedPromptConfig | null;
+  starred?: boolean;
+  cover_asset_id?: string | null;
 }) => apiFetch<GpuPreset>('/api/gpu/presets', post(body));
 export const updateGpuPreset = (
   id: string,
-  body: { name?: string; overrides?: Record<string, unknown>; fixed_prompts?: FixedPromptConfig | null },
+  body: {
+    name?: string;
+    workflow_version_id?: string;
+    overrides?: Record<string, unknown>;
+    fixed_prompts?: FixedPromptConfig | null;
+    starred?: boolean;
+    cover_asset_id?: string | null;
+  },
 ) =>
   apiFetch<GpuPreset>(`/api/gpu/presets/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify(body) });
 export const deleteGpuPreset = (id: string) =>

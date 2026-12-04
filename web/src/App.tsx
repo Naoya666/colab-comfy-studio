@@ -70,6 +70,7 @@ import {
   type FixedPromptSyncer,
   type PromptComposition,
 } from './lib/fixed-prompts';
+import { resolvePresetOverridesForManifest } from './lib/preset-utils';
 import {
   dependencyApi,
   libraryApi,
@@ -165,6 +166,7 @@ export default function App() {
   const [models, setModels] = useState<GpuModel[]>([]);
   const [workflows, setWorkflows] = useState<GpuWorkflow[]>([]);
   const [presets, setPresets] = useState<GpuPreset[]>([]);
+  const [selectedPresetId, setSelectedPresetId] = useState('');
   const [modelId, setModelId] = useState('');
   const [workflowId, setWorkflowId] = useState('');
   const [gpuChoices, setGpuChoices] = useState<Record<string, Record<string, unknown> | null>>(() => {
@@ -1257,6 +1259,11 @@ export default function App() {
     return nextOverrides;
   }
 
+  const activeSelectedPreset = useMemo(
+    () => presets.find((p) => p.id === selectedPresetId) || null,
+    [presets, selectedPresetId],
+  );
+
   async function savePreset(name: string, includeMainPrompt: boolean) {
     if (!workflowId) return;
     await action('preset', async () => {
@@ -1267,6 +1274,7 @@ export default function App() {
         fixed_prompts: normalizeFixedPromptConfig(fixedPromptsRef.current),
       });
       setPresets((curr) => [next, ...curr]);
+      setSelectedPresetId(next.id);
       pushToast(`已保存预设「${next.name}」`, 'success');
     });
   }
@@ -1274,6 +1282,7 @@ export default function App() {
   async function updatePreset(preset: GpuPreset, includeMainPrompt: boolean) {
     await action('preset', async () => {
       const next = await updateGpuPreset(preset.id, {
+        ...(workflowId && preset.workflow_version_id !== workflowId ? { workflow_version_id: workflowId } : {}),
         overrides: buildPresetOverrides(includeMainPrompt),
         fixed_prompts: normalizeFixedPromptConfig(fixedPromptsRef.current),
       });
@@ -1282,24 +1291,63 @@ export default function App() {
     });
   }
 
+  async function toggleStarPreset(preset: GpuPreset, starred: boolean) {
+    await action('preset', async () => {
+      const next = await updateGpuPreset(preset.id, { starred });
+      setPresets((curr) => curr.map((item) => (item.id === next.id ? next : item)));
+      pushToast(starred ? `已收藏置顶「${next.name}」` : `已取消收藏「${next.name}」`, 'success');
+    });
+  }
+
+  async function setPresetCover(preset: GpuPreset, asset: GalleryAsset) {
+    await action('preset', async () => {
+      const next = await updateGpuPreset(preset.id, { cover_asset_id: asset.id });
+      setPresets((curr) => curr.map((item) => (item.id === next.id ? next : item)));
+      pushToast(`已设为预设「${next.name}」的封面图`, 'success');
+    });
+  }
+
+  async function clearPresetCover(preset: GpuPreset) {
+    await action('preset', async () => {
+      const next = await updateGpuPreset(preset.id, { cover_asset_id: null });
+      setPresets((curr) => curr.map((item) => (item.id === next.id ? next : item)));
+      pushToast(`已清除预设「${next.name}」的封面图`, 'info');
+    });
+  }
+
   async function removePreset(preset: GpuPreset) {
     await action('preset', async () => {
       await deleteGpuPreset(preset.id);
       setPresets((curr) => curr.filter((item) => item.id !== preset.id));
+      setSelectedPresetId((curr) => (curr === preset.id ? '' : curr));
       pushToast(`已删除预设「${preset.name}」`, 'success');
     });
   }
 
   function applyPreset(preset: GpuPreset) {
-    if (preset.workflow_version_id !== workflowId) {
-      setError('预设版本不兼容。');
+    const activeWf = workflows.find((w) => w.id === workflowId);
+    const presetWf = workflows.find((w) => w.id === preset.workflow_version_id);
+    const presetKey = preset.workflow_key || presetWf?.workflow_key || null;
+    if (
+      preset.workflow_version_id !== workflowId
+      && (!activeWf || !presetKey || presetKey !== activeWf.workflow_key)
+    ) {
+      setError('预设属于其他工作流，无法直接套用。');
       return;
     }
-    setParams((curr) => ({ ...curr, ...preset.overrides }));
+    const { appliedOverrides, droppedKeys } = resolvePresetOverridesForManifest(preset, manifest);
+    setParams((curr) => ({ ...curr, ...appliedOverrides }));
     if (preset.fixed_prompts) {
       updateFixedPrompts(normalizeFixedPromptConfig(preset.fixed_prompts), { immediate: true });
     }
-    pushToast(`已套用预设「${preset.name}」`, 'info');
+    setSelectedPresetId(preset.id);
+    if (droppedKeys.length > 0) {
+      pushToast(`已套用预设「${preset.name}」（兼容跳过 ${droppedKeys.length} 个旧参数）`, 'info');
+    } else if (preset.workflow_version_id !== workflowId) {
+      pushToast(`已兼容套用同族预设「${preset.name}」`, 'info');
+    } else {
+      pushToast(`已套用预设「${preset.name}」`, 'info');
+    }
   }
 
   async function checkGpu() {
@@ -1571,6 +1619,8 @@ export default function App() {
         onFavoriteStudio={(asset) => void gs.favorite(asset)}
         onReuseStudio={(asset) => void gs.reuseAsset(asset)}
         onUseStudioAsReference={useAssetAsReference}
+        activePresetName={activeSelectedPreset?.name}
+        onSetStudioAsPresetCover={activeSelectedPreset ? (asset) => void setPresetCover(activeSelectedPreset, asset) : undefined}
         onMoveStudio={studioViewerAsset && projects.some((p) => p.id !== studioViewerAsset.project_id)
           ? (asset) => setMoveDialog({ ids: [asset.id], currentProjectId: asset.project_id })
           : undefined}
@@ -1782,10 +1832,15 @@ export default function App() {
                   loading={loading}
                   error={error}
                   onSubmit={requestSubmit}
+                  selectedPresetId={selectedPresetId}
+                  onSelectPresetId={setSelectedPresetId}
                   onApplyPreset={applyPreset}
                   onSavePreset={(name, includeMainPrompt) => void savePreset(name, includeMainPrompt)}
                   onUpdatePreset={(preset, includeMainPrompt) => void updatePreset(preset, includeMainPrompt)}
                   onDeletePreset={(preset) => void removePreset(preset)}
+                  onToggleStarPreset={(preset, starred) => void toggleStarPreset(preset, starred)}
+                  onClearPresetCover={(preset) => void clearPresetCover(preset)}
+                  onToast={pushToast}
                 >
                   {workflowId && (
                     <ModelRunOverrides
@@ -1809,6 +1864,8 @@ export default function App() {
                     onFavorite={(asset) => void gs.favorite(asset)}
                     onDelete={(asset) => void gs.remove(asset)}
                     onUseAsReference={useAssetAsReference}
+                    activePresetName={activeSelectedPreset?.name}
+                    onSetPresetCover={activeSelectedPreset ? (asset) => void setPresetCover(activeSelectedPreset, asset) : undefined}
                   />
                 )}
               </div>

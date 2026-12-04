@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState, type Dispatch, type ReactNode, type SetStateAction } from 'react';
 import {
   Sparkles, Image as ImageIcon, Film, Layers, Pencil, SlidersHorizontal, Play, Monitor, Cloud,
-  ChevronRight, ChevronDown, Minus, Plus, X, Check, Trash2, Save, ArrowLeftRight, ScanText,
+  ChevronRight, ChevronDown, Minus, Plus, X, Check, ArrowLeftRight, ScanText,
 } from 'lucide-react';
 import type {
   GalleryAsset, GpuJob, GpuManifest, GpuModel, GpuPreset, GpuSettings, GpuSpecKey, GpuUsage, GpuWorkflow, Project, Provider,
@@ -16,6 +16,8 @@ import {
 import { GpuParamForm, splitParams } from '../components/GpuParamForm';
 import { FixedPromptPanel } from '../components/FixedPromptPanel';
 import { JsonPromptEditor } from '../components/JsonPromptEditor';
+import { PresetSelectorPanel } from '../components/PresetSelectorPanel';
+import { TagCapsuleEditor } from '../components/TagCapsuleEditor';
 import { ImageReverseModal, type ReverseApplyMode } from '../components/ImageReverseModal';
 import { ReferencePicker, supportsReferences } from '../components/ReferencePicker';
 import { RuntimeSelection, isAccountSelectable } from '../components/RuntimeSelection';
@@ -79,7 +81,10 @@ export function CreatePanel({
   selectedAssets, setSelectedAssets, uploadProgress, onUpload, setModelId, workflowId, setWorkflowId,
   runtime, setRuntime, maxRuntime, setMaxRuntime, batchCount, setBatchCount, batchMode,
   runtimeChoice, accounts, instances, onRuntimeChoiceChange, gpuOrder, onFocusTransfer,
-  gpuSelection, loading, error, onSubmit, onApplyPreset, onSavePreset, onUpdatePreset, onDeletePreset, children, desktop, draftReady,
+  gpuSelection, loading, error, onSubmit,
+  selectedPresetId, onSelectPresetId,
+  onApplyPreset, onSavePreset, onUpdatePreset, onDeletePreset, onToggleStarPreset, onClearPresetCover, onToast,
+  children, desktop, draftReady,
   reverseReview, onCloseReverseReview, onReverseJob,
 }: {
   gpuSelection?: ReactNode;
@@ -135,17 +140,19 @@ export function CreatePanel({
   loading: string;
   error: string;
   onSubmit: () => void;
+  selectedPresetId: string;
+  onSelectPresetId: (id: string) => void;
   onApplyPreset: (preset: GpuPreset) => void;
   onSavePreset: (name: string, includeMainPrompt: boolean) => void;
   onUpdatePreset?: (preset: GpuPreset, includeMainPrompt: boolean) => void;
   onDeletePreset?: (preset: GpuPreset) => void;
+  onToggleStarPreset?: (preset: GpuPreset, starred: boolean) => void;
+  onClearPresetCover?: (preset: GpuPreset) => void;
+  onToast?: (message: string, tone?: 'info' | 'success' | 'error') => void;
 }) {
   const [pickerOpen, setPickerOpen] = useState(false);
   const [reverseOpen, setReverseOpen] = useState(false);
   const [customSize, setCustomSize] = useState(false);
-  const [presetName, setPresetName] = useState('');
-  const [includeMainPromptInPreset, setIncludeMainPromptInPreset] = useState(false);
-  const [selectedPresetId, setSelectedPresetId] = useState('');
   const [deletingPreset, setDeletingPreset] = useState<GpuPreset | null>(null);
   const [runtimeExpanded, setRuntimeExpanded] = useState(false);
 
@@ -179,13 +186,13 @@ export function CreatePanel({
   const category: Category = currentFamily?.category || 'image';
   const modelName = (id?: string) => models.find((m) => m.model_id === id)?.display_name || id || '';
   const pickable = (fam: typeof families[number]) => fam.items.some((i) => i.state === 'published') ? fam.items.filter((i) => i.state === 'published') : fam.items;
-  const workflowPresets = useMemo(() => presets.filter((p) => p.workflow_version_id === workflowId), [presets, workflowId]);
-  const selectedPreset = workflowPresets.find((p) => p.id === selectedPresetId) || null;
 
   function chooseWorkflow(wf: GpuWorkflow) {
     setModelId(wf.model_id);
     setWorkflowId(wf.id);
-    setSelectedPresetId('');
+    if (activeWorkflow && activeWorkflow.workflow_key !== wf.workflow_key) {
+      onSelectPresetId('');
+    }
   }
   function chooseFamily(fam: typeof families[number]) {
     const list = pickable(fam);
@@ -477,59 +484,25 @@ export function CreatePanel({
           ) : <p className="muted small">{workflows.some(wf => wf.state === 'published')
             ? '请切换到一个已发布的工作流。'
             : '还没有可用的工作流，请先到「资产 › 工作流」发布一个。'}</p>}
-          <details className={`foldable ${styles.presetBox}`}>
-            <summary>参数预设{workflowPresets.length ? `（${workflowPresets.length}）` : ''}</summary>
-            <div className="foldContent">
-              <div className="field">
-                <label htmlFor="preset-select">套用已存的参数</label>
-                <div className={styles.inlineForm}>
-                  <select id="preset-select" value={selectedPresetId} disabled={!draftReady} onChange={(e) => {
-                    const id = e.target.value;
-                    setSelectedPresetId(id);
-                    const preset = workflowPresets.find((p) => p.id === id);
-                    if (preset) onApplyPreset(preset);
-                  }}>
-                    <option value="">选择预设…</option>
-                    {workflowPresets.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
-                  </select>
-                  {selectedPreset && onUpdatePreset && (
-                    <button
-                      type="button"
-                      className="button secondary small"
-                      disabled={!draftReady}
-                      title="用当前参数覆盖此预设"
-                      onClick={() => onUpdatePreset(selectedPreset, includeMainPromptInPreset)}
-                    >
-                      <Save size={14} aria-hidden />更新
-                    </button>
-                  )}
-                  {selectedPreset && onDeletePreset && (
-                    <button
-                      type="button"
-                      className="button danger small"
-                      title="删除此预设"
-                      onClick={() => setDeletingPreset(selectedPreset)}
-                    >
-                      <Trash2 size={14} aria-hidden />
-                    </button>
-                  )}
-                </div>
-              </div>
-              <div className={styles.inlineForm}>
-                <input aria-label="新预设名称" placeholder="给当前参数起个名字" value={presetName} onChange={(e) => setPresetName(e.target.value)} />
-                <button className="button secondary" type="button" disabled={!presetName.trim() || !draftReady} onClick={() => { onSavePreset(presetName.trim(), includeMainPromptInPreset); setPresetName(''); }}>另存为</button>
-              </div>
-              <label className={styles.checkRow}>
-                <input
-                  type="checkbox"
-                  checked={includeMainPromptInPreset}
-                  disabled={!draftReady}
-                  onChange={(e) => setIncludeMainPromptInPreset(e.target.checked)}
-                />
-                <span className="small muted">同时保存当前主提示词（默认仅保存固定提示词与尺寸/生成参数）</span>
-              </label>
-            </div>
-          </details>
+          <PresetSelectorPanel
+            presets={presets}
+            activeWorkflow={activeWorkflow}
+            workflows={workflows}
+            manifest={manifest}
+            params={params}
+            fixedPrompts={fixedPrompts}
+            promptKey={promptKey}
+            gallery={gallery}
+            draftReady={draftReady}
+            selectedPresetId={selectedPresetId}
+            onSelectPresetId={onSelectPresetId}
+            onApplyPreset={onApplyPreset}
+            onSavePreset={onSavePreset}
+            onUpdatePreset={onUpdatePreset}
+            onToggleStarPreset={onToggleStarPreset}
+            onClearPresetCover={onClearPresetCover}
+            onRequestDeletePreset={onDeletePreset ? (p) => setDeletingPreset(p) : undefined}
+          />
         </Card>
 
         {/* 3 提示词（含负面提示词与固定提示词） */}
@@ -573,20 +546,31 @@ export function CreatePanel({
               }}
             />
           ) : (
-            <textarea
-              aria-label="提示词"
-              value={promptValue}
-              disabled={!draftReady}
-              placeholder={loading === 'schema' ? '正在加载工作流参数…' : '描述想要的画面：主体、风格、光线、细节……'}
-              rows={3}
-              onChange={(e) => patch({ [promptKey]: e.target.value })}
-              onKeyDown={(e) => {
-                if ((e.ctrlKey || e.metaKey) && e.key === 'Enter' && draftReady && loading !== 'submit') {
-                  e.preventDefault();
-                  onSubmit();
-                }
-              }}
-            />
+            <>
+              <textarea
+                aria-label="提示词"
+                value={promptValue}
+                disabled={!draftReady}
+                placeholder={loading === 'schema' ? '正在加载工作流参数…' : '描述想要的画面：主体、风格、光线、细节……'}
+                rows={3}
+                onChange={(e) => patch({ [promptKey]: e.target.value })}
+                onKeyDown={(e) => {
+                  if ((e.ctrlKey || e.metaKey) && e.key === 'Enter' && draftReady && loading !== 'submit') {
+                    e.preventDefault();
+                    onSubmit();
+                  }
+                }}
+              />
+              <TagCapsuleEditor
+                value={promptValue}
+                onChange={(next) => patch({ [promptKey]: next })}
+                disabled={!draftReady}
+                storageKey="main-positive"
+                defaultOpen
+                triggerWords={triggerWords}
+                onToast={onToast}
+              />
+            </>
           )}
           {negativePromptKey ? (
             <div className="field">
@@ -606,6 +590,15 @@ export function CreatePanel({
                   }
                 }}
               />
+              <TagCapsuleEditor
+                value={negativePromptValue}
+                onChange={(next) => patch({ [negativePromptKey]: next })}
+                disabled={!draftReady}
+                storageKey="main-negative"
+                defaultOpen={false}
+                compact
+                onToast={onToast}
+              />
             </div>
           ) : null}
           <FixedPromptPanel
@@ -619,6 +612,7 @@ export function CreatePanel({
             positiveSpec={promptParam}
             negativeSpec={negativePromptParam}
             triggerWords={triggerWords}
+            onToast={onToast}
             onSubmitShortcut={() => {
               if (draftReady && loading !== 'submit' && !jsonValidationError) onSubmit();
             }}
@@ -821,7 +815,7 @@ export function CreatePanel({
         onConfirm={() => {
           if (deletingPreset && onDeletePreset) {
             onDeletePreset(deletingPreset);
-            if (selectedPresetId === deletingPreset.id) setSelectedPresetId('');
+            if (selectedPresetId === deletingPreset.id) onSelectPresetId('');
           }
           setDeletingPreset(null);
         }}

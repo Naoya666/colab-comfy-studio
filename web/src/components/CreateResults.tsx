@@ -11,7 +11,7 @@ function isMedia(asset: GalleryAsset) {
   return asset.mime.startsWith('image/') || asset.mime.startsWith('video/');
 }
 
-export const CreateResults = memo(function CreateResults({ jobs, count, gallery, error, onOpen, onJobs, onFavorite, onDelete, onUseAsReference }: {
+export const CreateResults = memo(function CreateResults({ jobs, count, gallery, error, onOpen, onJobs, onFavorite, onDelete, onUseAsReference, activePresetName, onSetPresetCover }: {
   jobs: GpuJob[];
   count: number;
   gallery: GalleryAsset[];
@@ -21,6 +21,8 @@ export const CreateResults = memo(function CreateResults({ jobs, count, gallery,
   onFavorite?: (asset: GalleryAsset) => void;
   onDelete?: (asset: GalleryAsset) => void;
   onUseAsReference?: (asset: GalleryAsset) => void;
+  activePresetName?: string;
+  onSetPresetCover?: (asset: GalleryAsset) => void;
 }) {
   const [selectedId, setSelectedId] = useState('');
   const [confirmDelete, setConfirmDelete] = useState<GalleryAsset | null>(null);
@@ -84,6 +86,16 @@ export const CreateResults = memo(function CreateResults({ jobs, count, gallery,
             {onUseAsReference && (
               <button type="button" className="button secondary small" onClick={() => onUseAsReference(preview)}>
                 <ImagePlus size={14} strokeWidth={1.6} aria-hidden />用作参考图
+              </button>
+            )}
+            {onSetPresetCover && preview.mime.startsWith('image/') && (
+              <button
+                type="button"
+                className="button secondary small"
+                title={activePresetName ? `设为预设「${activePresetName}」的封面图` : '设为当前选中预设的封面图'}
+                onClick={() => onSetPresetCover(preview)}
+              >
+                <ImageIcon size={14} strokeWidth={1.6} aria-hidden />设为预设封面
               </button>
             )}
             <a className="button secondary small" href={assetUrl(preview)} download={preview.filename || preview.id} target="_blank" rel="noreferrer">
