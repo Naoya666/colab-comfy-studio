@@ -412,3 +412,86 @@ def test_presets_star_cover_and_family_version_upgrade(client):
         json={"workflow_version_id": wf_other["id"]},
     )
     assert cross_family.status_code == 422
+
+
+def test_preset_validation_enrichment_and_asset_delete_cleanup(client):
+    project = client.post("/api/gpu/projects", json={"title": "PresetHardening"}).json()["data"]
+    repo = Repository(app.state.store)
+    wf_v1 = _seed_workflow(repo, wf_id="wf-h-1", key="h-family", version=1)
+    # Seed a stricter v2 workflow whose manifest rejects width > 512
+    wf_v2_manifest = {
+        **wf_v1["manifest"],
+        "parameters": {
+            k: (v if k != "width" else {**v, "max": 512, "default": 512})
+            for k, v in wf_v1["manifest"]["parameters"].items()
+        },
+    }
+    wf_v2 = repo.create(
+        "workflows",
+        "owner",
+        {
+            **wf_v1,
+            "id": "wf-h-2",
+            "workflow_version": 2,
+            "manifest": wf_v2_manifest,
+        },
+        record_id="wf-h-2",
+    )
+
+    # Reject blank name & non-bool starred on POST
+    assert client.post(
+        "/api/gpu/presets",
+        json={"name": "   ", "workflow_version_id": wf_v1["id"], "overrides": {}},
+    ).status_code == 422
+    assert client.post(
+        "/api/gpu/presets",
+        json={"name": "Valid", "workflow_version_id": wf_v1["id"], "overrides": {}, "starred": "false"},
+    ).status_code == 422
+
+    # Legacy preset with explicit workflow_key=None should still be enriched on non-migration PATCH
+    legacy = repo.create(
+        "presets",
+        "owner",
+        {
+            "name": "Legacy",
+            "workflow_version_id": wf_v1["id"],
+            "workflow_key": None,
+            "workflow_version": None,
+            "overrides": {"width": 768},
+        },
+    )
+    patched = client.patch(f"/api/gpu/presets/{legacy['id']}", json={"starred": True})
+    assert patched.status_code == 200
+    assert patched.json()["data"]["workflow_key"] == "h-family"
+    assert patched.json()["data"]["workflow_version"] == 1
+
+    # Version-only migration validates existing overrides against target manifest (width=768 > max=512 -> 422)
+    bad_mig = client.patch(f"/api/gpu/presets/{legacy['id']}", json={"workflow_version_id": wf_v2["id"]})
+    assert bad_mig.status_code == 422
+
+    # Deleting cover asset clears dangling cover_asset_id on referencing preset
+    from pathlib import Path
+
+    asset_file = Path(settings.data_dir) / "assets" / "owner" / "cover-del.png"
+    asset_file.parent.mkdir(parents=True, exist_ok=True)
+    asset_file.write_bytes(b"png")
+    img_asset = app.state.store.create(
+        "assets",
+        "owner",
+        {
+            "project_id": project["id"],
+            "filename": "cover-del.png",
+            "mime": "image/png",
+            "size": 3,
+            "storage_key": "owner/cover-del.png",
+        },
+    )
+    set_cov = client.patch(f"/api/gpu/presets/{legacy['id']}", json={"cover_asset_id": img_asset["id"]})
+    assert set_cov.status_code == 200
+    assert set_cov.json()["data"]["cover_asset_id"] == img_asset["id"]
+
+    del_resp = client.delete(f"/api/assets/{img_asset['id']}")
+    assert del_resp.status_code == 200
+    refreshed = repo.get("presets", legacy["id"], "owner")
+    assert refreshed["cover_asset_id"] is None
+

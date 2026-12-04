@@ -395,7 +395,7 @@ export function NativeComfyPage({ usage, accounts, accountsLoaded, instances, de
   const sendingRestart = useRef(false);
   const sendingStart = useRef(false);
   const scheduledSession = usage?.active_sessions?.find(session => session.instance_id === status?.instance_id);
-  const selectedBalance = isAutoAccount ? undefined : usage?.accounts?.find(row => row.account_id === account);
+  const selectedBalance = isAutoAccount ? undefined : usage?.accounts?.find(row => row.account_id === effectiveAccount);
   const allEligibleBelowFloor = isAutoAccount && eligibleAccounts.length > 0 && eligibleAccounts.every(
     a => Boolean(usage?.accounts?.find(row => row.account_id === a.account_id)?.below_floor),
   );
@@ -1251,6 +1251,7 @@ export function NativeComfyPage({ usage, accounts, accountsLoaded, instances, de
               selectedStrategy={accountStrategy}
               defaultStrategy={DEFAULT_GPU_ACCOUNT_STRATEGY}
               balances={usage?.accounts}
+              forceShowAutoOption={!effectiveAccount && eligibleAccounts.length === 0}
             />
           </select></label>
           {isAutoAccount && showAutoStrategies && (

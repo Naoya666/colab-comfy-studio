@@ -711,7 +711,7 @@ def restart(body: dict, request: Request, user=Depends(current_user)):
 
 @router.post("/start", status_code=202)
 def start(body: dict, request: Request, user=Depends(current_user)):
-    unknown = set(body) - {"account_id", "spec", "instance_id", "plugin_generation",
+    unknown = set(body) - {"account_id", "account_selection_strategy", "spec", "instance_id", "plugin_generation",
                            "retain_idle_minutes", "max_runtime_minutes", *native.model_storage()}
     if unknown:
         raise APIError("NATIVE_INPUT", "不支持的启动参数", 422)
@@ -927,6 +927,8 @@ async def model_preparation(ident: str, request: Request, user=Depends(current_u
 
 @router.post("/ticket")
 def ticket(request: Request, user=Depends(current_user)):
+    from .studio_sessions import studio_session_ref
+
     url = native_config.public_url(request.app.state.repo, user["id"])
     parsed = urlsplit(url)
     host = (parsed.hostname or "").lower()
@@ -934,9 +936,26 @@ def ticket(request: Request, user=Depends(current_user)):
     if (parsed.scheme != "https" and not is_local_http) or not parsed.netloc or parsed.path or parsed.query or parsed.fragment:
         raise APIError("NATIVE_CONFIG", "NATIVE_COMFY_URL 必须为独立 HTTPS 源地址（或本机 http://*.localhost 地址）", 503)
     now = int(time.time())
-    return ok({"url": url + "/_studio/session",
-               "ticket": sign_session({"uid": user["id"], "aud": url, "purpose": "native-handoff",
-                                       "jti": uuid4().hex, "iat": now, "exp": now + 60})}, request)
+    claims: dict = {
+        "uid": user["id"],
+        "aud": url,
+        "purpose": "native-handoff",
+        "jti": uuid4().hex,
+        "iat": now,
+        "exp": now + 60,
+    }
+    if not user.get("api_client"):
+        authorization = request.headers.get("Authorization", "")
+        raw_session = authorization[7:] if authorization.startswith("Bearer ") else request.cookies.get("studio_session", "")
+        parent = studio_session_ref(getattr(request.app.state, "store", None), raw_session) if raw_session else None
+        if parent:
+            claims["ss_id"] = parent["sid"]
+            claims["ss_auth"] = parent["auth"]
+            claims["ss_jti"] = parent["has_jti"]
+            claims["ss_exp"] = parent["exp"]
+            if parent.get("pw") is not None:
+                claims["ss_pw"] = parent["pw"]
+    return ok({"url": url + "/_studio/session", "ticket": sign_session(claims)}, request)
 
 
 @router.get("/plugins")

@@ -551,6 +551,20 @@ def batch_move_assets(body: dict, request: Request, user=Depends(current_user), 
     return ok({"moved": len(moved_ids), "ids": moved_ids, "target_project_id": target["id"]}, request)
 
 
+def _clear_deleted_preset_covers(st, owner_id: str, deleted_asset_ids: set[str]) -> None:
+    if not deleted_asset_ids:
+        return
+    try:
+        from .gpu.repository import Repository
+
+        repo = Repository(st)
+        for preset in repo.list("presets", owner_id):
+            if preset.get("cover_asset_id") in deleted_asset_ids:
+                repo.update("presets", preset["id"], {"cover_asset_id": None}, owner_id)
+    except Exception:
+        pass
+
+
 @assets_router.delete("/api/assets/{asset_id}")
 def delete_asset(asset_id: str, request: Request, user=Depends(current_user), st=Depends(get_store)):
     asset = own(st, "assets", asset_id, user)
@@ -558,6 +572,7 @@ def delete_asset(asset_id: str, request: Request, user=Depends(current_user), st
     _delete_asset_thumbs(asset)
     delete_pinned_thumb(asset)
     st.delete("assets", asset_id, user["id"])
+    _clear_deleted_preset_covers(st, user["id"], {asset_id})
     return ok({"deleted": True}, request)
 
 
@@ -576,4 +591,5 @@ def batch_delete_assets(body: dict, request: Request, user=Depends(current_user)
         delete_pinned_thumb(asset)
         st.delete("assets", asset["id"], user["id"])
         deleted_ids.append(asset["id"])
+    _clear_deleted_preset_covers(st, user["id"], set(deleted_ids))
     return ok({"deleted": len(deleted_ids), "ids": deleted_ids}, request)

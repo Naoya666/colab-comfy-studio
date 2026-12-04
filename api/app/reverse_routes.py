@@ -114,7 +114,7 @@ def _real_enabled():
     return GpuConfig.from_env().real_enabled and os.getenv("STUDIO_OFFLINE_TEST") != "1"
 
 
-def _specs_with_accounts(repo, owner, provider, account, *, project_id=None):
+def _specs_with_accounts(repo, owner, provider, account, *, project_id=None, account_selection_strategy=None):
     if provider == "mock":
         specs = [
             {"key": {"variant": "VARIANT_GPU" if accelerator != "NONE" else "VARIANT_CPU",
@@ -159,6 +159,7 @@ def _specs_with_accounts(repo, owner, provider, account, *, project_id=None):
                 eligible_accounts.setdefault(sig, [target_account])
         return items, eligible_accounts
     from .admission import _eligible_colab_accounts
+    from .gpu.account_selection import DEFAULT_GPU_STRATEGY, STRATEGY_MAX_BALANCE, normalize_strategy, order_accounts_in_tx
 
     usable, _ = (
         _eligible_colab_accounts(repo, owner, project_id=project_id)
@@ -167,6 +168,44 @@ def _specs_with_accounts(repo, owner, provider, account, *, project_id=None):
     )
     if project_id is not None and not usable:
         return [], {}
+    try:
+        strategy = normalize_strategy(account_selection_strategy, default=DEFAULT_GPU_STRATEGY)
+    except ValueError:
+        strategy = DEFAULT_GPU_STRATEGY
+    if strategy == STRATEGY_MAX_BALANCE and usable:
+        from .gpu.cu_guard import CuGuardService
+
+        aid_of = lambda row: row.get("account_id") or row["id"]
+        guard = CuGuardService(repo, time.time)
+        try:
+            guard_eligible = set(guard.filter_accounts(guard.state(owner), [aid_of(r) for r in usable]))
+            usable = [row for row in usable if aid_of(row) in guard_eligible]
+        except APIError:
+            usable = []
+        if not usable:
+            return [], {}
+        store = getattr(repo, "store", None)
+        if store is not None and hasattr(store, "Session"):
+            with store.Session() as session:
+                usable = order_accounts_in_tx(
+                    session,
+                    usable,
+                    owner,
+                    project_id,
+                    strategy=STRATEGY_MAX_BALANCE,
+                    provider=provider,
+                    id_of=aid_of,
+                )
+        else:
+            usable = order_accounts_in_tx(
+                None,
+                usable,
+                owner,
+                project_id,
+                strategy=STRATEGY_MAX_BALANCE,
+                provider=provider,
+                id_of=aid_of,
+            )
     account_ids = [row.get("account_id") or row["id"] for row in usable] or [None]
     merged: list[dict] = []
     seen: dict[tuple[str, str, str], int] = {}
@@ -204,8 +243,15 @@ def _specs_with_accounts(repo, owner, provider, account, *, project_id=None):
     return merged, eligible_accounts
 
 
-def _specs(repo, owner, provider, account, *, project_id=None):
-    specs, _ = _specs_with_accounts(repo, owner, provider, account, project_id=project_id)
+def _specs(repo, owner, provider, account, *, project_id=None, account_selection_strategy=None):
+    specs, _ = _specs_with_accounts(
+        repo,
+        owner,
+        provider,
+        account,
+        project_id=project_id,
+        account_selection_strategy=account_selection_strategy,
+    )
     return specs
 
 
@@ -226,7 +272,12 @@ def _pick_spec_with_accounts(repo, owner, body, models):
         raise APIError("REVERSE_COMPUTE_REQUIRED", "请选择新建实例的算力规格", 422)
     wanted = _compute_intent(body.compute_spec)
     specs, eligible_accounts = _specs_with_accounts(
-        repo, owner, body.provider, body.account_id, project_id=getattr(body, "project_id", None)
+        repo,
+        owner,
+        body.provider,
+        body.account_id,
+        project_id=getattr(body, "project_id", None),
+        account_selection_strategy=getattr(body, "account_selection_strategy", None),
     )
     for spec in specs:
         if spec.get("eligible") is True and _compute_intent(spec) == wanted:
@@ -314,11 +365,20 @@ def _relation(actual, selected, order):
 
 @router.get("/catalog")
 def catalog(request: Request, provider: Provider = "mock", account_id: Id | None = None,
-            project_id: Id | None = None, user=Depends(current_user), store=Depends(get_store)):
+            project_id: Id | None = None,
+            account_selection_strategy: Literal["smart", "round_robin", "max_balance", "idle_first"] | None = None,
+            user=Depends(current_user), store=Depends(get_store)):
     repo = Repository(store)
     specs, error = [], None
     try:
-        available = _specs(repo, user["id"], provider, account_id, project_id=project_id)
+        available = _specs(
+            repo,
+            user["id"],
+            provider,
+            account_id,
+            project_id=project_id,
+            account_selection_strategy=account_selection_strategy,
+        )
         for spec in available:
             if spec.get("eligible") is not True:
                 continue

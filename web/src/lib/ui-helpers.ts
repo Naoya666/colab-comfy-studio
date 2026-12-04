@@ -97,7 +97,9 @@ export function workflowState(value?: string, active?: boolean) {
 }
 
 export function progressPercent(value?: number) {
-  return typeof value === 'number' ? Math.round(Math.max(0, Math.min(1, value)) * 100) : null;
+  return typeof value === 'number' && Number.isFinite(value)
+    ? Math.round(Math.max(0, Math.min(1, value)) * 100)
+    : null;
 }
 
 export function assetIdsFromParams(params: Record<string, unknown>, validIds: Set<string>) {

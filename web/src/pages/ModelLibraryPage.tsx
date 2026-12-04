@@ -47,6 +47,7 @@ import { ConfirmDialog } from '../components/Feedback';
 import { ModelAddDialog } from '../components/ModelAddDialog';
 import { ModelDetailDrawer } from '../components/ModelDetailDrawer';
 import { ModelLibrarySettingsDialog, type ModelStorageAccountOption } from '../components/ModelLibrarySettings';
+import type { AccountBalanceLike } from '../lib/account-selection';
 import { ModelStorageBreakdown } from '../components/ModelStorageBreakdown';
 import { WorkflowDependencyInspector } from '../components/WorkflowDependencyInspector';
 import styles from '../gpu.module.css';
@@ -83,10 +84,12 @@ export { ModelLibrarySettingsDialog, ModelSourceSettings, ModelStorageSettings }
 
 export function ModelLibraryPage({
   accounts,
+  balances,
   pendingInspect,
   onConsumePendingInspect,
 }: {
   accounts?: ModelStorageAccountOption[];
+  balances?: AccountBalanceLike[];
   pendingInspect?: PendingWorkflowDependencyInspect | null;
   onConsumePendingInspect?: () => void;
 } = {}) {
@@ -1212,6 +1215,7 @@ export function ModelLibraryPage({
       <ModelLibrarySettingsDialog
         open={settingsOpen}
         accounts={accounts}
+        balances={balances}
         onClose={() => setSettingsOpen(false)}
         onTransferSettingsSaved={(next) => {
           setTransferSettings(next);

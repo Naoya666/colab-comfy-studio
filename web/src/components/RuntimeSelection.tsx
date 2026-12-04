@@ -95,6 +95,11 @@ export function RuntimeSelection({ value, accounts, balances, instances, provide
     });
   }
 
+  const visibleAccounts = accounts.filter((a) => !a.archived);
+  const invalidAccountLabel = effectiveAccountId && !visibleAccounts.some((a) => a.account_id === effectiveAccountId)
+    ? `${selectedAccount?.alias || effectiveAccountId}（不可用）`
+    : null;
+
   return (
     <section className={styles.selection} aria-label="运行选择">
       <div className={styles.selectionPanel}>
@@ -106,7 +111,7 @@ export function RuntimeSelection({ value, accounts, balances, instances, provide
           <label htmlFor="runtime-account">账号
             <select id="runtime-account" value={selectValue} onChange={(event) => changeAccount(event.target.value)} disabled={!hasAccounts}>
               <AccountSelectOptions
-                accounts={accounts.filter((a) => !a.archived).map((account) => ({
+                accounts={visibleAccounts.map((account) => ({
                   ...account,
                   keyId: account.account_id,
                   disabled: !isAccountSelectable(account),
@@ -117,6 +122,8 @@ export function RuntimeSelection({ value, accounts, balances, instances, provide
                 selectedStrategy={strategy}
                 defaultStrategy={DEFAULT_GPU_ACCOUNT_STRATEGY}
                 balances={balances}
+                invalidAccountLabel={invalidAccountLabel}
+                forceShowAutoOption={!effectiveAccountId && selectableAccounts.length === 0}
               />
             </select>
           </label>

@@ -891,12 +891,19 @@ export const getGpuJobs = (projectId?: string, signal?: AbortSignal) =>
   apiFetch<GpuJob[]>(projectId ? `/api/gpu/jobs?project_id=${encodeURIComponent(projectId)}` : '/api/gpu/jobs', { signal });
 export const getGpuJob = (id: string) => apiFetch<GpuJob>(`/api/gpu/jobs/${encodeURIComponent(id)}`);
 export const cancelGpuJob = (id: string) => apiFetch<GpuJob>(`/api/gpu/jobs/${encodeURIComponent(id)}/cancel`, post({}));
-export const getReverseCatalog = (provider: Provider, accountId: string, signal?: AbortSignal, projectId?: string) =>
+export const getReverseCatalog = (
+  provider: Provider,
+  accountId: string,
+  signal?: AbortSignal,
+  projectId?: string,
+  accountSelectionStrategy?: string,
+) =>
   apiFetch<ReverseCatalog>(
     `/api/gpu/reverse/catalog?${new URLSearchParams({
       provider,
       ...(accountId ? { account_id: accountId } : {}),
       ...(projectId ? { project_id: projectId } : {}),
+      ...(!accountId && accountSelectionStrategy ? { account_selection_strategy: accountSelectionStrategy } : {}),
     })}`,
     { signal },
     45000,

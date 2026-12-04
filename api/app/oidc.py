@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import math
@@ -27,8 +28,13 @@ router = APIRouter(prefix="/api/auth/oidc", tags=["auth"])
 
 _STATE_PATTERN = re.compile(r"[A-Za-z0-9_-]{43}")
 _OIDC_STATE_TTL_SECONDS = 600
+_MAX_PENDING_OIDC_STATES = 4
+_MAX_NEXT_PATH_LENGTH = 256
 _CACHE_TTL_SECONDS = 3600
 _JWKS_MIN_REFRESH_INTERVAL_SECONDS = 30
+_BACKCHANNEL_RATE_WINDOW_SECONDS = 60.0
+_BACKCHANNEL_RATE_MAX_REQUESTS = 30
+_BACKCHANNEL_RATE_MAX_KEYS = 2048
 _ALLOWED_ID_TOKEN_ALGS = frozenset(
     {"RS256", "RS384", "RS512", "ES256", "ES384", "ES512", "PS256", "PS384", "PS512", "EdDSA"}
 )
@@ -39,6 +45,8 @@ _cache_lock = threading.Lock()
 _discovery_cache: dict[str, tuple[float, dict[str, Any]]] = {}
 _jwks_cache: dict[str, tuple[float, jwt.PyJWKSet]] = {}
 _jwks_last_refresh: dict[str, float] = {}
+_jwks_fetch_locks: dict[tuple[int, str], asyncio.Lock] = {}
+_backchannel_limits: dict[str, list[float]] = {}
 
 
 def clear_oidc_caches() -> None:
@@ -47,6 +55,8 @@ def clear_oidc_caches() -> None:
         _discovery_cache.clear()
         _jwks_cache.clear()
         _jwks_last_refresh.clear()
+        _jwks_fetch_locks.clear()
+        _backchannel_limits.clear()
 
 
 def _parse_csv(raw: str, *, lower: bool = False) -> frozenset[str]:
@@ -160,9 +170,11 @@ def _safe_next_path(value: str | None) -> str:
     if not value:
         return "/"
     trimmed = value.strip()
+    if len(trimmed) > _MAX_NEXT_PATH_LENGTH:
+        return "/"
     if not trimmed.startswith("/") or trimmed.startswith("//") or "\\" in trimmed:
         return "/"
-    if any(ch in trimmed for ch in ("\r", "\n")):
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in trimmed):
         return "/"
     return trimmed
 
@@ -221,6 +233,19 @@ async def _get_discovery(issuer_url: str) -> dict[str, Any]:
     return data
 
 
+def _jwks_lock_for(jwks_uri: str) -> asyncio.Lock:
+    loop_id = id(asyncio.get_running_loop())
+    key = (loop_id, jwks_uri)
+    with _cache_lock:
+        if len(_jwks_fetch_locks) > 128:
+            _jwks_fetch_locks.clear()
+        lock = _jwks_fetch_locks.get(key)
+        if lock is None:
+            lock = asyncio.Lock()
+            _jwks_fetch_locks[key] = lock
+        return lock
+
+
 async def _get_jwks(jwks_uri: str, *, force_refresh: bool = False) -> jwt.PyJWKSet:
     now = time.monotonic()
     with _cache_lock:
@@ -231,30 +256,60 @@ async def _get_jwks(jwks_uri: str, *, force_refresh: bool = False) -> jwt.PyJWKS
         if cached and force_refresh and (now - last_refresh) < _JWKS_MIN_REFRESH_INTERVAL_SECONDS:
             return cached[1]
 
-    try:
-        async with _make_http_client() as client:
-            resp = await client.get(jwks_uri, headers={"Accept": "application/json"})
-    except httpx.HTTPError as exc:
-        raise APIError("OIDC_UNAVAILABLE", "无法从身份提供商获取 JWKS 公钥", 502) from exc
+    async with _jwks_lock_for(jwks_uri):
+        now = time.monotonic()
+        with _cache_lock:
+            cached = _jwks_cache.get(jwks_uri)
+            last_refresh = _jwks_last_refresh.get(jwks_uri, 0.0)
+            if cached and not force_refresh and cached[0] > now:
+                return cached[1]
+            if cached and force_refresh and (now - last_refresh) < _JWKS_MIN_REFRESH_INTERVAL_SECONDS:
+                return cached[1]
 
-    if resp.status_code != 200:
-        raise APIError("OIDC_UNAVAILABLE", f"JWKS 请求失败（HTTP {resp.status_code}）", 502)
-    try:
-        jwks_data = resp.json()
-        jwk_set = jwt.PyJWKSet.from_dict(jwks_data)
-    except Exception as exc:
-        raise APIError("OIDC_INVALID_TOKEN", "无法解析身份提供商 JWKS 公钥", 502) from exc
+        try:
+            async with _make_http_client() as client:
+                resp = await client.get(jwks_uri, headers={"Accept": "application/json"})
+        except httpx.HTTPError as exc:
+            raise APIError("OIDC_UNAVAILABLE", "无法从身份提供商获取 JWKS 公钥", 502) from exc
 
-    with _cache_lock:
-        _jwks_cache[jwks_uri] = (now + _CACHE_TTL_SECONDS, jwk_set)
-        _jwks_last_refresh[jwks_uri] = now
-    return jwk_set
+        if resp.status_code != 200:
+            raise APIError("OIDC_UNAVAILABLE", f"JWKS 请求失败（HTTP {resp.status_code}）", 502)
+        try:
+            jwks_data = resp.json()
+            jwk_set = jwt.PyJWKSet.from_dict(jwks_data)
+        except Exception as exc:
+            raise APIError("OIDC_INVALID_TOKEN", "无法解析身份提供商 JWKS 公钥", 502) from exc
+
+        done = time.monotonic()
+        with _cache_lock:
+            _jwks_cache[jwks_uri] = (done + _CACHE_TTL_SECONDS, jwk_set)
+            _jwks_last_refresh[jwks_uri] = done
+        return jwk_set
+
+
+def _jwk_matches_alg(key: jwt.PyJWK, alg: str) -> bool:
+    raw = getattr(key, "_jwk_data", None)
+    raw_alg = raw.get("alg") if isinstance(raw, dict) else None
+    if raw_alg is not None:
+        return raw_alg == alg
+    kty = raw.get("kty") if isinstance(raw, dict) else None
+    if alg in {"RS256", "RS384", "RS512", "PS256", "PS384", "PS512"}:
+        return kty == "RSA"
+    if alg == "ES256":
+        return kty == "EC" and isinstance(raw, dict) and raw.get("crv") == "P-256"
+    if alg == "ES384":
+        return kty == "EC" and isinstance(raw, dict) and raw.get("crv") == "P-384"
+    if alg == "ES512":
+        return kty == "EC" and isinstance(raw, dict) and raw.get("crv") == "P-521"
+    if alg == "EdDSA":
+        return kty == "OKP"
+    return key.algorithm_name == alg
 
 
 def _select_jwk(jwk_set: jwt.PyJWKSet, kid: str | None, alg: str) -> jwt.PyJWK | None:
     keys = [
         key for key in jwk_set.keys
-        if key.public_key_use in (None, "sig") and key.algorithm_name == alg
+        if key.public_key_use in (None, "sig") and _jwk_matches_alg(key, alg)
         and (kid is None or key.key_id == kid)
     ]
     return keys[0] if len(keys) == 1 else None
@@ -289,7 +344,7 @@ async def _verify_provider_token(
             continue
         try:
             claims = jwt.decode(
-                token, signing_key, algorithms=[alg], audience=client_id, issuer=discovery["issuer"],
+                token, signing_key.key, algorithms=[alg], audience=client_id, issuer=discovery["issuer"],
                 leeway=30, options={"require": required_claims},
             )
         except jwt.InvalidSignatureError:
@@ -406,19 +461,62 @@ def _enrich_claims(claims: dict[str, Any], userinfo: dict[str, Any]) -> dict[str
     return merged
 
 
-def _state_cookie_name(state: str, callback_uri: str) -> str:
+def _state_cookie_name(callback_uri: str) -> str:
     prefix = "__Host-" if urlsplit(callback_uri).scheme == "https" else ""
-    return f"{prefix}studio_oidc_{state}"
+    return f"{prefix}studio_oidc"
 
 
 def _clear_state_cookie(response: RedirectResponse, cookie: str) -> None:
     response.delete_cookie(cookie, path="/", httponly=True, secure=cookie.startswith("__Host-"), samesite="lax")
 
 
-def _error_redirect(code: str, cookie: str | None = None) -> RedirectResponse:
+def _read_pending_states(raw: str, now: int) -> list[dict[str, Any]]:
+    payload = read_session(raw) if raw else None
+    if not payload or payload.get("purpose") != "oidc-states" or not isinstance(payload.get("items"), list):
+        return []
+    valid: list[dict[str, Any]] = []
+    for item in payload["items"]:
+        if (
+            isinstance(item, dict)
+            and isinstance(item.get("state"), str)
+            and isinstance(item.get("nonce"), str)
+            and isinstance(item.get("cv"), str)
+            and isinstance(item.get("exp"), int)
+            and item["exp"] > now
+        ):
+            valid.append(item)
+    return valid[-_MAX_PENDING_OIDC_STATES:]
+
+
+def _write_pending_states(response: RedirectResponse, cookie: str, items: list[dict[str, Any]], now: int) -> None:
+    active = [item for item in items if isinstance(item.get("exp"), int) and item["exp"] > now][-_MAX_PENDING_OIDC_STATES:]
+    if not active:
+        _clear_state_cookie(response, cookie)
+        return
+    max_exp = max(int(item["exp"]) for item in active)
+    token = sign_session({"purpose": "oidc-states", "items": active, "iat": now, "exp": max_exp})
+    response.set_cookie(
+        cookie,
+        token,
+        httponly=True,
+        secure=cookie.startswith("__Host-"),
+        samesite="lax",
+        max_age=max(1, max_exp - now),
+        path="/",
+    )
+
+
+def _error_redirect(
+    code: str,
+    cookie: str | None = None,
+    remaining_states: list[dict[str, Any]] | None = None,
+) -> RedirectResponse:
     response = RedirectResponse(f"/?{urlencode({'oidc_error': code})}", status_code=303)
     if cookie:
-        _clear_state_cookie(response, cookie)
+        if remaining_states:
+            _write_pending_states(response, cookie, remaining_states, int(time.time()))
+        else:
+            _clear_state_cookie(response, cookie)
     return response
 
 
@@ -447,7 +545,7 @@ def _token_endpoint_auth(discovery: dict[str, Any], token_form: dict[str, str]) 
 
 
 @router.get("/login")
-async def oidc_login(next: str = "/", reauthenticate: bool = False):
+async def oidc_login(request: Request, next: str = "/", reauthenticate: bool = False):
     if not is_oidc_configured():
         raise APIError("OIDC_DISABLED", "未启用或未完整配置 OIDC 登录", 404)
     if not has_access_policy():
@@ -468,14 +566,14 @@ async def oidc_login(next: str = "/", reauthenticate: bool = False):
     next_path = _safe_next_path(next)
     now = int(time.time())
 
-    state_token = sign_session(
+    cookie = _state_cookie_name(callback_uri)
+    pending = _read_pending_states(request.cookies.get(cookie, ""), now)
+    pending.append(
         {
-            "purpose": "oidc-state",
             "state": state,
             "nonce": nonce,
             "cv": code_verifier,
             "next": next_path,
-            "iat": now,
             "exp": now + _OIDC_STATE_TTL_SECONDS,
         }
     )
@@ -495,16 +593,7 @@ async def oidc_login(next: str = "/", reauthenticate: bool = False):
     target_url = str(httpx.URL(discovery["authorization_endpoint"]).copy_merge_params(params))
 
     response = RedirectResponse(target_url, status_code=302)
-    cookie = _state_cookie_name(state, callback_uri)
-    response.set_cookie(
-        cookie,
-        state_token,
-        httponly=True,
-        secure=cookie.startswith("__Host-"),
-        samesite="lax",
-        max_age=_OIDC_STATE_TTL_SECONDS,
-        path="/",
-    )
+    _write_pending_states(response, cookie, pending, now)
     return response
 
 
@@ -525,31 +614,26 @@ async def oidc_callback(
         callback_uri = redirect_uri()
     except APIError:
         return _error_redirect("oidc_misconfigured")
-    cookie = _state_cookie_name(state, callback_uri)
-    raw_state_cookie = request.cookies.get(cookie, "")
-    state_payload = read_session(raw_state_cookie)
-    if (
-        not state_payload
-        or state_payload.get("purpose") != "oidc-state"
-        or not isinstance(state_payload.get("state"), str)
-        or not isinstance(state_payload.get("nonce"), str)
-        or not isinstance(state_payload.get("cv"), str)
-        or state_payload["state"] != state
-    ):
+    cookie = _state_cookie_name(callback_uri)
+    now = int(time.time())
+    pending = _read_pending_states(request.cookies.get(cookie, ""), now)
+    state_payload = next((item for item in pending if secrets.compare_digest(item["state"], state)), None)
+    if state_payload is None:
         return _error_redirect("invalid_state")
+    remaining = [item for item in pending if not secrets.compare_digest(item["state"], state)]
     if error:
         safe_code = "access_denied" if error == "access_denied" else "oidc_error"
-        return _error_redirect(safe_code, cookie)
+        return _error_redirect(safe_code, cookie, remaining)
     if not code:
-        return _error_redirect("invalid_state", cookie)
+        return _error_redirect("invalid_state", cookie, remaining)
 
     try:
         issuer_url = _normalized_issuer_url()
         discovery = await _get_discovery(issuer_url)
     except APIError as exc:
-        return _error_redirect("oidc_unavailable" if exc.code == "OIDC_UNAVAILABLE" else "oidc_misconfigured", cookie)
+        return _error_redirect("oidc_unavailable" if exc.code == "OIDC_UNAVAILABLE" else "oidc_misconfigured", cookie, remaining)
     if (iss is not None or discovery.get("authorization_response_iss_parameter_supported") is True) and iss != issuer_url:
-        return _error_redirect("invalid_state", cookie)
+        return _error_redirect("invalid_state", cookie, remaining)
 
     token_form = {
         "grant_type": "authorization_code",
@@ -561,7 +645,7 @@ async def oidc_callback(
     try:
         auth = _token_endpoint_auth(discovery, token_form)
     except APIError:
-        return _error_redirect("oidc_misconfigured", cookie)
+        return _error_redirect("oidc_misconfigured", cookie, remaining)
 
     try:
         async with _make_http_client() as client:
@@ -572,20 +656,20 @@ async def oidc_callback(
                 headers={"Accept": "application/json"},
             )
     except httpx.HTTPError:
-        return _error_redirect("token_exchange_failed", cookie)
+        return _error_redirect("token_exchange_failed", cookie, remaining)
 
     if token_resp.status_code != 200:
-        return _error_redirect("token_exchange_failed", cookie)
+        return _error_redirect("token_exchange_failed", cookie, remaining)
 
     try:
         token_data = token_resp.json()
     except ValueError:
-        return _error_redirect("token_exchange_failed", cookie)
+        return _error_redirect("token_exchange_failed", cookie, remaining)
 
     id_token = token_data.get("id_token") if isinstance(token_data, dict) else None
     access_token = token_data.get("access_token") if isinstance(token_data, dict) else None
     if not isinstance(id_token, str) or not id_token:
-        return _error_redirect("invalid_token", cookie)
+        return _error_redirect("invalid_token", cookie, remaining)
 
     try:
         claims = await _verify_id_token(
@@ -594,7 +678,7 @@ async def oidc_callback(
             expected_nonce=state_payload["nonce"],
         )
     except APIError as exc:
-        return _error_redirect("oidc_unavailable" if exc.code == "OIDC_UNAVAILABLE" else "invalid_token", cookie)
+        return _error_redirect("oidc_unavailable" if exc.code == "OIDC_UNAVAILABLE" else "invalid_token", cookie, remaining)
 
     # Enrich missing email/groups claims from /userinfo when needed for allowlist matching.
     userinfo_endpoint = str(discovery.get("userinfo_endpoint") or "").strip()
@@ -606,12 +690,12 @@ async def oidc_callback(
         try:
             userinfo = await _fetch_userinfo(userinfo_endpoint, access_token, str(claims["sub"]))
         except APIError:
-            return _error_redirect("invalid_token", cookie)
+            return _error_redirect("invalid_token", cookie, remaining)
         claims = _enrich_claims(claims, userinfo)
 
     allowed, deny_reason = is_identity_allowed(claims)
     if not allowed:
-        return _error_redirect(deny_reason, cookie)
+        return _error_redirect(deny_reason, cookie, remaining)
 
     session_token, ttl = await run_in_threadpool(
         issue_studio_session, get_store(request), identity=claims,
@@ -628,14 +712,34 @@ async def oidc_callback(
         max_age=ttl,
         path="/",
     )
-    _clear_state_cookie(response, cookie)
+    _write_pending_states(response, cookie, remaining, int(time.time()))
     return response
+
+
+def _check_backchannel_rate_limit(request: Request) -> None:
+    key = request.client.host if request.client else "unknown"
+    now_mono = time.monotonic()
+    cutoff = now_mono - _BACKCHANNEL_RATE_WINDOW_SECONDS
+    with _cache_lock:
+        if len(_backchannel_limits) >= _BACKCHANNEL_RATE_MAX_KEYS:
+            stale = [k for k, ts_list in _backchannel_limits.items() if not ts_list or ts_list[-1] <= cutoff]
+            for k in stale:
+                _backchannel_limits.pop(k, None)
+            while len(_backchannel_limits) >= _BACKCHANNEL_RATE_MAX_KEYS:
+                _backchannel_limits.pop(next(iter(_backchannel_limits)), None)
+        recent = [t for t in _backchannel_limits.get(key, []) if t > cutoff]
+        if len(recent) >= _BACKCHANNEL_RATE_MAX_REQUESTS:
+            _backchannel_limits[key] = recent
+            raise APIError("RATE_LIMITED", "请求过于频繁，请稍后重试", 429)
+        recent.append(now_mono)
+        _backchannel_limits[key] = recent
 
 
 @router.post("/backchannel-logout")
 async def oidc_backchannel_logout(request: Request, logout_token: str = Form(max_length=16384)) -> Response:
     if not is_oidc_configured():
         raise APIError("OIDC_DISABLED", "未启用或未完整配置 OIDC 登录", 404)
+    _check_backchannel_rate_limit(request)
     try:
         discovery = await _get_discovery(_normalized_issuer_url())
         claims = await _verify_provider_token(

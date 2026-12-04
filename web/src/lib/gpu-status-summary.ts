@@ -16,7 +16,12 @@ const ACTIVE_INSTANCE_STATES = new Set([
   'retained_idle',
   'transferring',
   'releasing',
+  'quarantined',
+  'cleanup_pending',
+  'unknown',
 ]);
+
+const ANOMALY_INSTANCE_STATES = new Set(['quarantined', 'cleanup_pending', 'unknown']);
 
 const ACTIVE_RECOVERY_STATES = new Set([
   'scheduled',
@@ -199,7 +204,7 @@ function formatVmElapsedCompact(vmAllocatedAt: number | null | undefined, nowSec
 function isNativeJob(job: GpuJob): boolean {
   const wf = String(job.workflow_key || '').toLowerCase();
   const pid = String(job.project_id || '').toLowerCase();
-  return wf === 'system/native-comfy' || wf.includes('native') || pid.startsWith('native-comfy-');
+  return wf === 'system/native-comfy' || wf.startsWith('system/native') || pid.startsWith('native-comfy-');
 }
 
 function isSmokeJob(job: GpuJob): boolean {
@@ -666,7 +671,7 @@ function buildRetryTrack(
   }
 
   return {
-    id: `retry:${job.batch_id || job.id}`,
+    id: `retry:${(!isSystemJob(job) && !job.prep && job.batch_id) ? job.batch_id : job.id}`,
     kind: 'pending_job',
     resourceType: 'gpu',
     tone: 'retrying',
@@ -792,8 +797,8 @@ function buildRecoveryPlanTrack(plan: RecoveryPlan, nowSec: number): GpuStatusTr
     secondaryAction: plan.active_job_id
       ? { kind: 'job', jobId: plan.active_job_id, label: '查看任务日志' }
       : (plan.pool === 'native' ? { kind: 'compute', label: '算力中心' } : { kind: 'jobs', label: '查看任务队列' }),
-    needsCountdownTick: plan.state === 'scheduled' && Boolean(plan.next_retry_at),
-    sortDeadline: plan.next_retry_at ?? undefined,
+    needsCountdownTick: (plan.state === 'scheduled' && Boolean(plan.next_retry_at)) || Boolean(plan.orig_idle_deadline_at),
+    sortDeadline: toEpochSeconds(plan.next_retry_at) ?? undefined,
   };
 }
 
@@ -913,6 +918,7 @@ function buildInstanceTrack(
   const idleLong = formatCountdownLong(idleDeadline, nowSec);
   const vmCompact = formatVmElapsedCompact(inst.vm_allocated_at, nowSec);
   const hasIdleDeadline = Boolean(idleDeadline);
+  const hasTimedClock = hasIdleDeadline || Boolean(inst.hard_deadline_at) || Boolean(inst.vm_allocated_at);
   const timingRows = buildInstanceTimingRows(inst, nowSec);
 
   const countdownLabel = idleCompact
@@ -923,6 +929,45 @@ function buildInstanceTrack(
   const countdownTone = idleCompact
     ? deadlineUrgencyTone(idleDeadline, nowSec, state === 'retained_idle')
     : 'muted';
+
+  // 0. Quarantined / cleanup_pending / unknown instances (may still burn CU!)
+  if (ANOMALY_INSTANCE_STATES.has(state)) {
+    const isQuarantined = state === 'quarantined';
+    const isCleanupPending = state === 'cleanup_pending';
+    const resourceType: GpuStatusResourceType = isCpu ? 'cpu' : 'gpu';
+    const displaySpec = isCpu ? 'Colab CPU' : gpuFull;
+    const statusText = isQuarantined ? '隔离待处理' : isCleanupPending ? '清理挂起' : '状态未知';
+    const detailBanner = isQuarantined
+      ? `${displaySpec} 已进入隔离状态，物理运行时可能仍在消耗 Colab CU，请前往算力中心检查并手动释放或重新授权。`
+      : isCleanupPending
+        ? `${displaySpec} 正在等待清理确认，释放完成前仍可能消耗 Colab CU。`
+        : `${displaySpec} 远程状态暂未确认，请前往算力中心核对是否仍在计费。`;
+    return {
+      id: `inst:${id}`,
+      kind: 'instance',
+      resourceType,
+      tone: isQuarantined ? 'danger' : 'warning',
+      pulsing: isCleanupPending,
+      priority: isQuarantined ? 8 : 22,
+      domainLabel: domainBadgeLabel(inst),
+      specShort: isCpu ? 'CPU' : specShort,
+      account,
+      statusText,
+      countdownLabel,
+      countdownTone: isQuarantined ? 'danger' : 'warning',
+      headline: `${displaySpec} · ${statusText}`,
+      detailBanner,
+      progress: { percent: null, indeterminate: isCleanupPending, active: isCleanupPending },
+      rows: [
+        { key: 'env', label: '运行环境', value: account ? `${displaySpec} · ${account}` : displaySpec, tone: isQuarantined ? 'danger' : 'warning' },
+        ...timingRows,
+      ],
+      primaryAction: { kind: 'compute', label: '前往算力中心处理' },
+      secondaryAction: { kind: 'jobs', label: '查看任务队列' },
+      needsCountdownTick: hasTimedClock,
+      sortDeadline: toEpochSeconds(idleDeadline) ?? undefined,
+    };
+  }
 
   // 1. CPU model-transfer instance
   if (isCpu) {
@@ -967,6 +1012,8 @@ function buildInstanceTrack(
     }
     rows.push(...timingRows);
 
+    const retainedPct = isRetained ? retentionProgressPercent(inst, nowSec) : null;
+    const cpuIndeterminate = !isRetained && (isBusy || isReleasing);
     return {
       id: `inst:${id}`,
       kind: 'instance',
@@ -983,8 +1030,8 @@ function buildInstanceTrack(
       headline,
       detailBanner,
       progress: isRetained
-        ? { percent: retentionProgressPercent(inst, nowSec), indeterminate: false, active: true }
-        : { percent: null, indeterminate: isBusy || isReleasing, active: true },
+        ? { percent: retainedPct, indeterminate: false, active: retainedPct !== null }
+        : { percent: null, indeterminate: cpuIndeterminate, active: cpuIndeterminate },
       rows,
       primaryAction: inst.model_transfer
         ? { kind: 'models', label: '查看模型库' }
@@ -992,7 +1039,7 @@ function buildInstanceTrack(
       secondaryAction: inst.model_transfer
         ? { kind: 'compute', label: '算力中心' }
         : undefined,
-      needsCountdownTick: hasIdleDeadline,
+      needsCountdownTick: hasTimedClock,
       sortDeadline: toEpochSeconds(idleDeadline) ?? undefined,
     };
   }
@@ -1186,9 +1233,11 @@ function buildInstanceTrack(
 
   // 5. Native ComfyUI online (ready / busy / retained_idle)
   if (isNative && ['ready', 'busy', 'retained_idle'].includes(state)) {
-    const restoreSummary = restoringPlan?.model_restore
-      ? `后台恢复本地模型 ${restoringPlan.model_restore.completed}/${restoringPlan.model_restore.total}`
+    const mr = restoringPlan?.model_restore;
+    const restoreSummary = mr
+      ? `后台恢复本地模型 ${mr.completed}/${mr.total}`
       : undefined;
+    const restorePct = mr && mr.total > 0 ? Math.min(100, Math.round((mr.completed / mr.total) * 100)) : null;
     const isFailedStandby = Boolean(inst.native_bootstrap_failed && state === 'retained_idle');
     const detailBanner = isFailedStandby
       ? `原生 ComfyUI 启动失败，${gpuFull} 正在干净待命${idleLong ? `（约 ${idleLong} 后释放）` : ''}，可前往原生页重试或转域复用。`
@@ -1201,6 +1250,10 @@ function buildInstanceTrack(
     if (restoreSummary) {
       rows.push({ key: 'model_restore', label: '模型恢复', value: restoreSummary, tone: 'accent' });
     }
+
+    const retPct = retentionProgressPercent(inst, nowSec);
+    const barPercent = restoreSummary ? restorePct : retPct;
+    const barIndeterminate = Boolean(restoreSummary && restorePct === null);
 
     return {
       id: `inst:${id}`,
@@ -1223,54 +1276,65 @@ function buildInstanceTrack(
       detailBanner,
       detailSub: isFailedStandby && inst.native_bootstrap_error ? inst.native_bootstrap_error : undefined,
       progress: {
-        percent: retentionProgressPercent(inst, nowSec),
-        indeterminate: Boolean(restoreSummary),
-        active: true,
+        percent: barPercent,
+        indeterminate: barIndeterminate,
+        active: barPercent !== null || barIndeterminate,
       },
       rows,
       primaryAction: { kind: 'native', label: '打开原生 ComfyUI' },
       secondaryAction: { kind: 'compute', label: '算力中心' },
-      needsCountdownTick: hasIdleDeadline,
+      needsCountdownTick: hasTimedClock,
       sortDeadline: toEpochSeconds(idleDeadline) ?? undefined,
     };
   }
 
   // 6. Retained idle GPU instance
   if (state === 'retained_idle') {
-    const detailBanner = `${gpuFull} 正在热保留待机${idleLong ? `（约 ${idleLong} 后自动释放）` : ''}，期间仍会消耗 Colab CU，可直接复用出图。`;
+    const mr = restoringPlan?.model_restore;
+    const restoreSummary = mr ? `后台恢复本地模型 ${mr.completed}/${mr.total}` : undefined;
+    const restorePct = mr && mr.total > 0 ? Math.min(100, Math.round((mr.completed / mr.total) * 100)) : null;
+    const detailBanner = restoreSummary
+      ? `${gpuFull} 正在自动恢复环境（${restoreSummary}），恢复期间仍消耗 Colab CU。`
+      : `${gpuFull} 正在热保留待机${idleLong ? `（约 ${idleLong} 后自动释放）` : ''}，期间仍会消耗 Colab CU，可直接复用出图。`;
     const runtime = inst.creation_runtime as { workflow_key?: string; workflow_version?: string | number } | null | undefined;
     const rows: GpuStatusRow[] = [
-      { key: 'env', label: '运行环境', value: account ? `${gpuFull} · ${account}` : gpuFull, tone: 'warning' },
+      { key: 'env', label: '运行环境', value: account ? `${gpuFull} · ${account}` : gpuFull, tone: restoreSummary ? 'accent' : 'warning' },
       ...timingRows,
     ];
+    if (restoreSummary) {
+      rows.push({ key: 'model_restore', label: '模型恢复', value: restoreSummary, tone: 'accent' });
+    }
     if (runtime?.workflow_key) {
       const wfText = `${runtime.workflow_key}${runtime.workflow_version != null ? ` v${runtime.workflow_version}` : ''}`;
       rows.push({ key: 'resident_wf', label: '常驻工作流', value: wfText, title: wfText });
     }
+    const retPct = retentionProgressPercent(inst, nowSec);
+    const barPercent = restoreSummary ? restorePct : retPct;
+    const barIndeterminate = Boolean(restoreSummary && restorePct === null);
     return {
       id: `inst:${id}`,
       kind: 'instance',
       resourceType: 'gpu',
-      tone: 'retained',
-      pulsing: false,
-      priority: 60,
+      tone: restoreSummary ? 'retrying' : 'retained',
+      pulsing: Boolean(restoreSummary),
+      priority: restoreSummary ? 35 : 60,
       domainLabel: domainBadgeLabel(inst),
       specShort,
       account,
-      statusText: '保留待机',
+      statusText: restoreSummary ? '恢复模型中' : '保留待机',
       countdownLabel,
       countdownTone: countdownTone === 'danger' ? 'danger' : 'warning',
-      headline: idleLong ? `热保留待机 · 约 ${idleLong} 后释放` : '热保留待机 · 可直接复用',
+      headline: restoreSummary || (idleLong ? `热保留待机 · 约 ${idleLong} 后释放` : '热保留待机 · 可直接复用'),
       detailBanner,
       progress: {
-        percent: retentionProgressPercent(inst, nowSec),
-        indeterminate: false,
-        active: true,
+        percent: barPercent,
+        indeterminate: barIndeterminate,
+        active: barPercent !== null || barIndeterminate,
       },
       rows,
       primaryAction: { kind: 'compute', label: '管理算力与释放' },
       secondaryAction: { kind: 'jobs', label: '查看任务队列' },
-      needsCountdownTick: hasIdleDeadline,
+      needsCountdownTick: hasTimedClock,
       sortDeadline: toEpochSeconds(idleDeadline) ?? undefined,
     };
   }
@@ -1300,20 +1364,34 @@ function buildInstanceTrack(
       ],
       primaryAction: { kind: 'compute', label: '查看算力状态' },
       secondaryAction: { kind: 'jobs', label: '查看任务队列' },
-      needsCountdownTick: hasIdleDeadline,
+      needsCountdownTick: hasTimedClock,
       sortDeadline: toEpochSeconds(idleDeadline) ?? undefined,
     };
   }
 
   // 8. Generic online GPU instance (ready / busy / allocating / requested / preparing)
-  const stateText = readableState(inst.state);
-  const busyLike = ['requested', 'allocating', 'preparing', 'busy'].includes(state);
-  const detailBanner = `${gpuFull} 当前处于【${stateText}】状态，期间会按 Colab 规则计费。`;
+  const mr = restoringPlan?.model_restore;
+  const restoreSummary = mr ? `后台恢复本地模型 ${mr.completed}/${mr.total}` : undefined;
+  const restorePct = mr && mr.total > 0 ? Math.min(100, Math.round((mr.completed / mr.total) * 100)) : null;
+  const stateText = restoreSummary ? '恢复模型中' : readableState(inst.state);
+  const busyLike = Boolean(restoreSummary) || ['requested', 'allocating', 'preparing', 'busy'].includes(state);
+  const detailBanner = restoreSummary
+    ? `${gpuFull} 正在自动恢复环境（${restoreSummary}），期间会按 Colab 规则计费。`
+    : `${gpuFull} 当前处于【${stateText}】状态，期间会按 Colab 规则计费。`;
+  const genericRows: GpuStatusRow[] = [
+    { key: 'env', label: '运行环境', value: account ? `${gpuFull} · ${account}` : gpuFull, tone: 'accent' },
+    ...timingRows,
+  ];
+  if (restoreSummary) {
+    genericRows.push({ key: 'model_restore', label: '模型恢复', value: restoreSummary, tone: 'accent' });
+  }
+  const barPercent = restoreSummary ? restorePct : null;
+  const barIndeterminate = restoreSummary ? restorePct === null : busyLike;
   return {
     id: `inst:${id}`,
     kind: 'instance',
     resourceType: 'gpu',
-    tone: 'live',
+    tone: restoreSummary ? 'retrying' : 'live',
     pulsing: busyLike,
     priority: busyLike ? 35 : 70,
     domainLabel: domainBadgeLabel(inst),
@@ -1322,16 +1400,13 @@ function buildInstanceTrack(
     statusText: stateText,
     countdownLabel,
     countdownTone,
-    headline: `${gpuFull} · ${stateText}`,
+    headline: restoreSummary || `${gpuFull} · ${stateText}`,
     detailBanner,
-    progress: { percent: null, indeterminate: busyLike, active: true },
-    rows: [
-      { key: 'env', label: '运行环境', value: account ? `${gpuFull} · ${account}` : gpuFull, tone: 'accent' },
-      ...timingRows,
-    ],
+    progress: { percent: barPercent, indeterminate: barIndeterminate, active: barPercent !== null || barIndeterminate },
+    rows: genericRows,
     primaryAction: { kind: 'compute', label: '算力中心' },
     secondaryAction: { kind: 'jobs', label: '查看任务队列' },
-    needsCountdownTick: hasIdleDeadline,
+    needsCountdownTick: hasTimedClock,
     sortDeadline: toEpochSeconds(idleDeadline) ?? undefined,
   };
 }
@@ -1354,24 +1429,41 @@ function buildRuntimeTracks(
   const consumedRecoveryIds = new Set<string>();
   const runningStates = new Set(['running', 'uploading', 'loading', 'preparing', 'allocating']);
 
-  // Index active recovery plans that are restoring models on an existing successor instance
+  // Index active recovery plans that are restoring models on a live, non-anomaly successor instance
+  const colabInstancesById = new Map<string, GpuInstance>();
+  for (const inst of colabInstances) {
+    const id = instanceIdOfCard(inst);
+    if (id) colabInstancesById.set(id, inst);
+  }
   const restoringPlanByInstanceId = new Map<string, RecoveryPlan>();
   for (const plan of activeRecoveryPlans) {
-    if (plan.state === 'restoring_env' && plan.successor_instance_id && instancesById.has(plan.successor_instance_id)) {
+    const successor = plan.successor_instance_id ? colabInstancesById.get(plan.successor_instance_id) : undefined;
+    const succState = String(successor?.state || '').toLowerCase();
+    if (
+      plan.state === 'restoring_env'
+      && plan.successor_instance_id
+      && successor
+      && !ANOMALY_INSTANCE_STATES.has(succState)
+      && succState !== 'releasing'
+      && !isModelTransferCpuInstance(successor)
+    ) {
       restoringPlanByInstanceId.set(plan.successor_instance_id, plan);
-      consumedRecoveryIds.add(plan.plan_id);
-      if (plan.active_job_id) consumedJobIds.add(plan.active_job_id);
     }
   }
 
   // 1. Build tracks for every active Colab instance (GPU + CPU equally)
   for (const inst of colabInstances) {
     const instId = instanceIdOfCard(inst);
+    const instState = String(inst.state || '').toLowerCase();
+    const canAcceptUnboundNative = isNativeInstance(inst)
+      && !ANOMALY_INSTANCE_STATES.has(instState)
+      && instState !== 'releasing';
     const matchingJobs = activeJobs.filter((job) => {
+      if (job.provider === 'mock') return false;
       if (consumedJobIds.has(job.id)) return false;
       if (instId && job.instance_id === instId) return true;
       if (inst.current_job_id && job.id === inst.current_job_id) return true;
-      if (isNativeInstance(inst) && isNativeJob(job) && !job.instance_id) return true;
+      if (canAcceptUnboundNative && isNativeJob(job) && !job.instance_id && !job.allocation_retry?.active) return true;
       return false;
     });
     const boundJob = matchingJobs.find((j) => j.allocation_retry?.active)
@@ -1387,7 +1479,18 @@ function buildRuntimeTracks(
       }
     }
 
-    const restoringPlan = instId ? restoringPlanByInstanceId.get(instId) : undefined;
+    // Only consume restoringPlan if this instance branch will actually display it (no boundJob & not transferring)
+    const candidatePlan = instId ? restoringPlanByInstanceId.get(instId) : undefined;
+    const canDisplayRestore = Boolean(
+      candidatePlan
+      && !boundJob
+      && !(instState === 'transferring' || Boolean(inst.transfer_state)),
+    );
+    const restoringPlan = canDisplayRestore ? candidatePlan : undefined;
+    if (restoringPlan) {
+      consumedRecoveryIds.add(restoringPlan.plan_id);
+      if (restoringPlan.active_job_id) consumedJobIds.add(restoringPlan.active_job_id);
+    }
     tracks.push(buildInstanceTrack(inst, boundJob, restoringPlan, sortedJobs, workflows, instancesById, nowSec));
   }
 
@@ -1401,6 +1504,7 @@ function buildRuntimeTracks(
 
   // 3. Build tracks for unbound active jobs (retrying / waiting / queued without an instance yet)
   const remainingJobs = activeJobs.filter((job) => {
+    if (job.provider === 'mock') return false;
     if (consumedJobIds.has(job.id)) return false;
     if (job.batch_id && consumedBatchIds.has(job.batch_id) && !job.allocation_retry?.active) return false;
     return true;
@@ -1427,9 +1531,9 @@ function buildRuntimeTracks(
 
   tracks.sort((a, b) => {
     if (a.priority !== b.priority) return a.priority - b.priority;
-    if (a.sortDeadline != null && b.sortDeadline != null && a.sortDeadline !== b.sortDeadline) {
-      return a.sortDeadline - b.sortDeadline;
-    }
+    const ad = a.sortDeadline ?? Number.POSITIVE_INFINITY;
+    const bd = b.sortDeadline ?? Number.POSITIVE_INFINITY;
+    if (ad !== bd) return ad - bd;
     return a.id.localeCompare(b.id);
   });
 
@@ -1842,33 +1946,75 @@ export function buildGpuStatusSummary(input: GpuStatusInput): GpuStatusSummary {
 
   // 6. Online Colab instance(s) without active studio jobs
   if (colabInstances.length > 0) {
+    const anomalyInst = colabInstances.find((i) => ANOMALY_INSTANCE_STATES.has(String(i.state || '').toLowerCase()));
     const nativeOnline = gpuInstances.find((i) => isNativeInstance(i) && ['ready', 'busy', 'retained_idle'].includes(String(i.state || '').toLowerCase()));
     const retainedGpu = gpuInstances.find((i) => String(i.state || '').toLowerCase() === 'retained_idle');
     const releasingInst = colabInstances.find((i) => String(i.state || '').toLowerCase() === 'releasing');
+
+    if (anomalyInst && tracks[0] && ANOMALY_INSTANCE_STATES.has(String(anomalyInst.state || '').toLowerCase())) {
+      const aState = String(anomalyInst.state || '').toLowerCase();
+      const isQuarantined = aState === 'quarantined';
+      const isCleanupPending = aState === 'cleanup_pending';
+      const isCpu = isModelTransferCpuInstance(anomalyInst);
+      const specLabel = isCpu ? 'CPU' : shortGpuName(instanceGpuFullName(anomalyInst));
+      const basePill = isQuarantined
+        ? `${specLabel} 隔离待处理`
+        : isCleanupPending
+          ? `${specLabel} 清理挂起`
+          : `${specLabel} 状态未知`;
+      const pillLabel = decorateMultiTrackPill(basePill, tracks, gpuInstances.length, cpuInstances.length);
+      const bannerText = tracks[0].detailBanner;
+      return {
+        phase: 'online_idle',
+        tone: isQuarantined ? 'danger' : 'warning',
+        pulsing: isCleanupPending,
+        pillLabel,
+        pillTitle: buildMultiTrackTooltip(tracks, bannerText),
+        mobileBadge: tracks.length > 1 ? String(tracks.length) : undefined,
+        panelTitle: '算力与任务实时状态',
+        bannerText,
+        progress: tracks[0].progress,
+        rows: buildRows(recentCreationBatch, false, latestCreationJob),
+        globalRows,
+        tracks,
+        onlineInstances,
+        primaryAction: { kind: 'compute', label: '前往算力中心处理' },
+        secondaryAction: { kind: 'jobs', label: '查看任务队列' },
+        footerNote,
+        needsCountdownTick: anyTrackNeedsTick,
+      };
+    }
 
     if (nativeOnline) {
       const gpuFull = instanceGpuFullName(nativeOnline);
       const gpuShort = shortGpuName(gpuFull);
       const countdownLong = formatCountdownLong(nativeOnline.idle_deadline_at || nativeOnline.retained_until, nowSec);
+      const isFailedStandby = Boolean(nativeOnline.native_bootstrap_failed && String(nativeOnline.state || '').toLowerCase() === 'retained_idle');
       const pillLabel = gpuInstances.length > 1 && cpuInstances.length === 0
         ? `${gpuInstances.length} 台 GPU 在线`
         : cpuInstances.length > 0
           ? `原生 ${gpuShort} · +${colabInstances.length - 1} ${gpuInstances.length === 1 ? 'CPU' : '在线'}`
-          : `原生在线 · ${gpuShort}`;
-      const bannerText = `原生 ComfyUI（${gpuFull}）运行中，期间持续消耗 Colab CU${countdownLong ? `（空闲到期剩 ${countdownLong}）` : ''}。`;
+          : isFailedStandby
+            ? `原生待命 · ${gpuShort}`
+            : `原生在线 · ${gpuShort}`;
+      const bannerText = isFailedStandby
+        ? `原生 ComfyUI 启动失败，${gpuFull} 正在干净待命${countdownLong ? `（约 ${countdownLong} 后释放）` : ''}，可前往原生页重试或转域复用。`
+        : `原生 ComfyUI（${gpuFull}）运行中，期间持续消耗 Colab CU${countdownLong ? `（空闲到期剩 ${countdownLong}）` : ''}。`;
+      const nativePct = retentionProgressPercent(nativeOnline, nowSec);
       return {
         phase: 'native_online',
-        tone: 'live',
+        tone: isFailedStandby ? 'warning' : 'live',
         pulsing: cpuInstances.some((i) => ['busy', 'allocating', 'requested'].includes(String(i.state || '').toLowerCase())),
         pillLabel,
         pillTitle: buildMultiTrackTooltip(tracks, bannerText),
         mobileBadge: tracks.length > 1 ? String(tracks.length) : undefined,
         panelTitle: '算力与任务实时状态',
         bannerText,
+        bannerSub: isFailedStandby && nativeOnline.native_bootstrap_error ? nativeOnline.native_bootstrap_error : undefined,
         progress: {
-          percent: retentionProgressPercent(nativeOnline, nowSec),
+          percent: nativePct,
           indeterminate: false,
-          active: true,
+          active: nativePct !== null,
         },
         rows: buildRows(recentCreationBatch, false, latestCreationJob),
         globalRows,
@@ -1877,7 +2023,7 @@ export function buildGpuStatusSummary(input: GpuStatusInput): GpuStatusSummary {
         primaryAction: { kind: 'native', label: '打开原生 ComfyUI' },
         secondaryAction: { kind: 'compute', label: '算力中心' },
         footerNote,
-        needsCountdownTick: anyTrackNeedsTick || Boolean(nativeOnline.idle_deadline_at || nativeOnline.retained_until),
+        needsCountdownTick: anyTrackNeedsTick || Boolean(nativeOnline.idle_deadline_at || nativeOnline.retained_until || nativeOnline.hard_deadline_at || nativeOnline.vm_allocated_at),
       };
     }
 
@@ -1886,12 +2032,14 @@ export function buildGpuStatusSummary(input: GpuStatusInput): GpuStatusSummary {
       const gpuShort = shortGpuName(gpuFull);
       const countdownLong = formatCountdownLong(retainedGpu.idle_deadline_at || retainedGpu.retained_until, nowSec);
       const countdownShort = formatCountdownCompact(retainedGpu.idle_deadline_at || retainedGpu.retained_until, nowSec);
+      const allGpusRetained = gpuInstances.every((i) => String(i.state || '').toLowerCase() === 'retained_idle');
       const pillLabel = cpuInstances.length > 0
         ? `${gpuShort} 保留 · +${colabInstances.length - 1} ${gpuInstances.length === 1 ? 'CPU' : '在线'}`
         : gpuInstances.length > 1
-          ? `${gpuInstances.length} 台 GPU 保留中`
+          ? (allGpusRetained ? `${gpuInstances.length} 台 GPU 保留中` : `${gpuInstances.length} 台 GPU 在线`)
           : `${gpuShort} 保留中${countdownShort ? ` · ${countdownShort}` : ''}`;
       const bannerText = `${gpuFull} 正在热保留待机${countdownLong ? `（约 ${countdownLong} 后自动释放）` : ''}，期间仍会消耗 Colab CU，可直接复用出图。`;
+      const retPct = retentionProgressPercent(retainedGpu, nowSec);
       return {
         phase: 'retained',
         tone: 'retained',
@@ -1902,9 +2050,9 @@ export function buildGpuStatusSummary(input: GpuStatusInput): GpuStatusSummary {
         panelTitle: '算力与任务实时状态',
         bannerText,
         progress: {
-          percent: retentionProgressPercent(retainedGpu, nowSec),
+          percent: retPct,
           indeterminate: false,
-          active: true,
+          active: retPct !== null,
         },
         rows: buildRows(recentCreationBatch, false, latestCreationJob),
         globalRows,
@@ -1915,7 +2063,7 @@ export function buildGpuStatusSummary(input: GpuStatusInput): GpuStatusSummary {
           ? { kind: 'jobs', label: '查看任务队列' }
           : { kind: 'gallery', label: '查看作品' },
         footerNote,
-        needsCountdownTick: anyTrackNeedsTick || Boolean(retainedGpu.idle_deadline_at || retainedGpu.retained_until),
+        needsCountdownTick: anyTrackNeedsTick || Boolean(retainedGpu.idle_deadline_at || retainedGpu.retained_until || retainedGpu.hard_deadline_at || retainedGpu.vm_allocated_at),
       };
     }
 
@@ -1927,6 +2075,7 @@ export function buildGpuStatusSummary(input: GpuStatusInput): GpuStatusSummary {
       const state = String(leadCpu.state || '').toLowerCase();
       const isRetained = state === 'retained_idle';
       const isReleasing = state === 'releasing';
+      const isActiveTransfer = ['busy', 'allocating', 'requested', 'preparing'].includes(state);
       const compact = formatCountdownCompact(leadCpu.idle_deadline_at || leadCpu.retained_until, nowSec);
       const pillLabel = cpuInstances.length > 1
         ? `${cpuInstances.length} 台 CPU 在线`
@@ -1934,18 +2083,20 @@ export function buildGpuStatusSummary(input: GpuStatusInput): GpuStatusSummary {
           ? '释放 CPU 中…'
           : isRetained
             ? `CPU 保留中${compact ? ` · ${compact}` : ''}`
-            : 'CPU 下载中';
+            : isActiveTransfer && leadCpu.model_transfer
+              ? 'CPU 下载中'
+              : 'CPU 在线';
       const bannerText = leadTrack?.detailBanner || '模型库 CPU 实例运行中，不占用 GPU 显卡。';
       return {
         phase: isRetained ? 'retained' : 'online_idle',
         tone: isRetained ? 'retained' : 'live',
-        pulsing: !isRetained,
+        pulsing: isActiveTransfer || isReleasing,
         pillLabel,
         pillTitle: buildMultiTrackTooltip(tracks, bannerText),
         mobileBadge: tracks.length > 1 ? String(tracks.length) : undefined,
         panelTitle: '算力与任务实时状态',
         bannerText,
-        progress: leadTrack?.progress || { percent: null, indeterminate: !isRetained, active: true },
+        progress: leadTrack?.progress || { percent: null, indeterminate: isActiveTransfer || isReleasing, active: isActiveTransfer || isReleasing },
         rows: buildRows(
           recentCreationBatch,
           false,

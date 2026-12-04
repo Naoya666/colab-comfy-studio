@@ -83,22 +83,35 @@ export function GpuStatusPopover({
     return summary.tracks[0]?.id ?? null;
   }, [isMultiTrack, expandedTrackId, summary.tracks]);
 
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+  const wasOpenRef = useRef(false);
+
   useEffect(() => {
     if (open) {
       setExpandedTrackId(undefined);
+      setNowSec(Math.floor(Date.now() / 1000));
+    } else if (wasOpenRef.current) {
+      const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
+      if (activeEl && popoverRef.current?.contains(activeEl)) {
+        triggerRef.current?.focus();
+      }
     }
+    wasOpenRef.current = open;
   }, [open]);
 
   useBodyScrollLock(open && !desktop);
 
-  const syncAnchorPosition = useCallback(() => {
+  const syncAnchorPosition = useCallback((event?: Event) => {
+    if (event?.type === 'scroll' && event.target instanceof Node && popoverRef.current?.contains(event.target)) {
+      return;
+    }
     const el = triggerRef.current;
     if (!el || typeof window === 'undefined') return;
     const rect = el.getBoundingClientRect();
-    setAnchorPos({
-      top: Math.round(rect.bottom + 8),
-      right: Math.max(12, Math.round(window.innerWidth - rect.right)),
-    });
+    const top = Math.round(rect.bottom + 8);
+    const right = Math.max(12, Math.round(window.innerWidth - rect.right));
+    setAnchorPos((prev) => (prev.top === top && prev.right === right ? prev : { top, right }));
   }, []);
 
   useLayoutEffect(() => {
@@ -112,16 +125,31 @@ export function GpuStatusPopover({
     };
   }, [open, desktop, syncAnchorPosition, summary.pillLabel]);
 
-  // Tick local countdowns every second while open, or every 15s while closed so retention minutes stay current.
+  // Tick local countdowns/elapsed clocks while visible; pause in background tabs and refresh on visibility restore.
+  const shouldTick = summary.needsCountdownTick || (open && summary.tracks.length > 0);
   useEffect(() => {
-    if (!summary.needsCountdownTick) return;
+    if (typeof document === 'undefined') return;
+    const onVisibility = () => {
+      if (!document.hidden) {
+        setNowSec(Math.floor(Date.now() / 1000));
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    if (!shouldTick) {
+      return () => document.removeEventListener('visibilitychange', onVisibility);
+    }
     setNowSec(Math.floor(Date.now() / 1000));
     const intervalMs = open ? 1000 : 15000;
     const timer = window.setInterval(() => {
-      setNowSec(Math.floor(Date.now() / 1000));
+      if (!document.hidden) {
+        setNowSec(Math.floor(Date.now() / 1000));
+      }
     }, intervalMs);
-    return () => window.clearInterval(timer);
-  }, [open, summary.needsCountdownTick]);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [open, shouldTick]);
 
   // Close desktop popover on outside pointer interaction.
   useEffect(() => {
@@ -131,22 +159,19 @@ export function GpuStatusPopover({
       if (!target) return;
       if (triggerRef.current?.contains(target)) return;
       if (popoverRef.current?.contains(target)) return;
-      onClose();
+      onCloseRef.current();
     }
     document.addEventListener('pointerdown', onPointerDown);
     return () => document.removeEventListener('pointerdown', onPointerDown);
-  }, [open, desktop, onClose]);
+  }, [open, desktop]);
 
   function handleAction(action: GpuStatusActionTarget) {
-    onClose();
+    onCloseRef.current();
     onAction(action);
   }
 
   function toggleTrack(trackId: string) {
-    setExpandedTrackId((curr) => {
-      const resolved = curr === undefined ? (summary.tracks[0]?.id ?? null) : curr;
-      return resolved === trackId ? null : trackId;
-    });
+    setExpandedTrackId(activeExpandedId === trackId ? null : trackId);
   }
 
   const affected = accounts.filter(account => !account.archived).flatMap(account =>
@@ -356,7 +381,7 @@ export function GpuStatusPopover({
         </>
       ) : (
         <>
-          <div className={styles.banner} data-tone={summary.tone} role="status" aria-live="polite">
+          <div className={styles.banner} data-tone={summary.tone}>
             <span className={styles.bannerText}>{summary.bannerText}</span>
             {summary.bannerSub && <span className={styles.bannerSub}>{summary.bannerSub}</span>}
           </div>

@@ -196,3 +196,9 @@ test('getAuthConfig and restoreSession integrate cleanly with sessionStorage', a
   assert.equal(api.buildOidcLoginUrl('/api/auth/oidc/login', '/#jobs'), '/api/auth/oidc/login?next=%2F%23jobs');
   assert.equal(api.buildOidcLoginUrl('/api/auth/oidc/login', '/', true), '/api/auth/oidc/login?reauthenticate=true');
 });
+
+test('LoginScreen latches oidc_error across StrictMode re-runs and clears stale return hash', () => {
+  const loginSrc = readFileSync('src/components/LoginScreen.tsx', 'utf8');
+  assert.match(loginSrc, /initialParamsRef\s*=\s*useRef/);
+  assert.match(loginSrc, /sessionStorage\.removeItem\(OIDC_RETURN_HASH_KEY\)/);
+});

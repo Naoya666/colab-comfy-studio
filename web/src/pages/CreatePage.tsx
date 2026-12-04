@@ -566,6 +566,7 @@ export function CreatePanel({
                 onChange={(next) => patch({ [promptKey]: next })}
                 disabled={!draftReady}
                 storageKey="main-positive"
+                scopeKey={`${projectId}:${workflowId}`}
                 defaultOpen
                 triggerWords={triggerWords}
                 onToast={onToast}
@@ -595,6 +596,7 @@ export function CreatePanel({
                 onChange={(next) => patch({ [negativePromptKey]: next })}
                 disabled={!draftReady}
                 storageKey="main-negative"
+                scopeKey={`${projectId}:${workflowId}`}
                 defaultOpen={false}
                 compact
                 onToast={onToast}
@@ -604,6 +606,7 @@ export function CreatePanel({
           <FixedPromptPanel
             config={fixedPrompts}
             onChange={onFixedPromptsChange}
+            scopeKey={`${projectId}:${workflowId}`}
             disabled={!draftReady}
             syncing={fixedPromptsSyncing}
             mainPrompt={promptValue}

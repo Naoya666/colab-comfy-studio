@@ -10,8 +10,8 @@ export const RATING_ZH_LABELS: Record<string, string> = {
 export function loadDanbooruTagDict(): Promise<Record<string, string>> {
   if (!dictPromise) {
     dictPromise = import('../data/danbooru-tags-zh.json?raw')
-      .then((mod) => JSON.parse(mod.default) as Record<string, string>)
-      .catch(() => ({}));
+      .then((mod) => Object.assign(Object.create(null), JSON.parse(mod.default)) as Record<string, string>)
+      .catch(() => Object.create(null) as Record<string, string>);
   }
   return dictPromise;
 }
@@ -24,6 +24,12 @@ export function normalizeDanbooruKey(tag: string): string {
     .replace(/\s+/g, '_');
 }
 
+function ownString(dict: Record<string, string>, key: string): string | null {
+  if (!key || !Object.prototype.hasOwnProperty.call(dict, key)) return null;
+  const val = dict[key];
+  return typeof val === 'string' && val ? val : null;
+}
+
 export function lookupDanbooruZh(
   dict: Record<string, string> | null | undefined,
   rawTag?: string | null,
@@ -31,16 +37,17 @@ export function lookupDanbooruZh(
 ): string | null {
   if (!dict) return null;
   if (rawTag) {
-    const key = normalizeDanbooruKey(rawTag);
-    if (dict[key]) return dict[key];
+    const found = ownString(dict, normalizeDanbooruKey(rawTag));
+    if (found) return found;
   }
   if (displayTag) {
-    const key = normalizeDanbooruKey(displayTag);
-    if (dict[key]) return dict[key];
+    const found = ownString(dict, normalizeDanbooruKey(displayTag));
+    if (found) return found;
   }
   return null;
 }
 
 export function ratingZhLabel(tag: string): string {
-  return RATING_ZH_LABELS[normalizeDanbooruKey(tag)] || '';
+  const key = normalizeDanbooruKey(tag);
+  return Object.prototype.hasOwnProperty.call(RATING_ZH_LABELS, key) ? RATING_ZH_LABELS[key] : '';
 }

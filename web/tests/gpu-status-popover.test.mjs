@@ -632,3 +632,122 @@ test('single CPU model download instance is labeled as CPU rather than GPU and r
   assert.deepEqual(summary.primaryAction, { kind: 'models', label: '查看模型库' });
   assert.deepEqual(summary.secondaryAction, { kind: 'compute', label: '算力中心' });
 });
+
+test('quarantined and cleanup_pending instances are surfaced as urgent warnings instead of 0-cost idle', () => {
+  const now = 1700000000;
+  const quarantined = buildGpuStatusSummary({
+    settings: { real_enabled: true, offline_mode: false },
+    instances: [
+      {
+        id: 'inst-q1',
+        provider: 'colab',
+        instance_pool: 'creation',
+        state: 'quarantined',
+        gpu_reported: 'NVIDIA A100',
+        account_alias_snapshot: '主号',
+        vm_allocated_at: now - 600,
+        runtime_deleted: false,
+      },
+    ],
+    jobs: [],
+    usage: { ...baseUsage, active_runtimes: 1 },
+    workflows: sampleWorkflows,
+    nowSec: now,
+  });
+
+  assert.equal(quarantined.tracks.length, 1);
+  assert.equal(quarantined.tone, 'danger');
+  assert.match(quarantined.pillLabel, /隔离/);
+  assert.match(quarantined.bannerText, /隔离/);
+  assert.doesNotMatch(quarantined.bannerText, /0 消耗/);
+  assert.equal(quarantined.needsCountdownTick, true);
+});
+
+test('restoring_env on deleted successor does not vanish and native_bootstrap_failed standby surfaces warning', () => {
+  const now = 1700000000;
+  const restoringDeletedSucc = buildGpuStatusSummary({
+    settings: { real_enabled: true, offline_mode: false },
+    instances: [
+      {
+        id: 'inst-deleted-succ',
+        provider: 'colab',
+        instance_pool: 'native',
+        state: 'deleted',
+        runtime_deleted: true,
+      },
+    ],
+    jobs: [],
+    usage: baseUsage,
+    workflows: sampleWorkflows,
+    recoveryPlans: [
+      {
+        plan_id: 'plan-del-1',
+        pool: 'native',
+        state: 'restoring_env',
+        rounds_used: 1,
+        max_rounds: 3,
+        successor_instance_id: 'inst-deleted-succ',
+        model_restore: { completed: 1, total: 4, skipped: 0 },
+      },
+    ],
+    nowSec: now,
+  });
+  assert.equal(restoringDeletedSucc.tracks.length, 1);
+  assert.equal(restoringDeletedSucc.tracks[0].id, 'recovery:plan-del-1');
+
+  const failedStandby = buildGpuStatusSummary({
+    settings: { real_enabled: true, offline_mode: false },
+    instances: [
+      {
+        id: 'inst-native-fail',
+        provider: 'colab',
+        instance_pool: 'native',
+        state: 'retained_idle',
+        native_bootstrap_failed: true,
+        native_bootstrap_error: 'comfy_port_timeout',
+        gpu_reported: 'NVIDIA L4',
+        runtime_deleted: false,
+      },
+    ],
+    jobs: [],
+    usage: baseUsage,
+    workflows: sampleWorkflows,
+    nowSec: now,
+  });
+  assert.equal(failedStandby.tone, 'warning');
+  assert.match(failedStandby.pillLabel, /待命/);
+  assert.equal(failedStandby.bannerSub, 'comfy_port_timeout');
+  assert.equal(failedStandby.progress.active, false);
+});
+
+test('custom workflows containing "native" are not misclassified as Native ComfyUI and mock jobs do not enter Colab tracks', () => {
+  const now = 1700000000;
+  const summary = buildGpuStatusSummary({
+    settings: { real_enabled: true, offline_mode: false },
+    instances: [],
+    jobs: [
+      {
+        id: 'job-custom-native',
+        provider: 'colab',
+        state: 'running',
+        workflow_key: 'flux-native-lora',
+        project_id: 'proj-1',
+        progress: Number.NaN,
+      },
+      {
+        id: 'job-mock-1',
+        provider: 'mock',
+        state: 'running',
+        workflow_key: 'flux-dev',
+        project_id: 'proj-1',
+      },
+    ],
+    usage: baseUsage,
+    workflows: sampleWorkflows,
+    nowSec: now,
+  });
+  assert.equal(summary.tracks.length, 1);
+  assert.equal(summary.tracks[0].id, 'job:job-custom-native');
+  assert.notEqual(summary.tracks[0].primaryAction.kind, 'native');
+  assert.equal(summary.tracks[0].progress.percent, null);
+});

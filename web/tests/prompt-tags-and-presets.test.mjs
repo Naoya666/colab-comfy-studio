@@ -1,16 +1,20 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
+import { join } from 'node:path';
 import { build } from 'esbuild';
 
+const webRoot = fileURLToPath(new URL('..', import.meta.url));
 const bundled = await build({
   stdin: {
     contents: `
       export * from './src/lib/prompt-tags.ts';
       export * from './src/lib/preset-utils.ts';
+      export { lookupDanbooruZh, ratingZhLabel } from './src/lib/danbooru-tag-dict.ts';
       export { applyFixedPromptsToParams, composePrompt, defaultFixedPromptConfig } from './src/lib/fixed-prompts.ts';
     `,
-    resolveDir: fileURLToPath(new URL('..', import.meta.url)),
+    resolveDir: webRoot,
     sourcefile: 'prompt-tags-presets-test-entry.ts',
     loader: 'ts',
   },
@@ -27,12 +31,16 @@ const {
   joinPromptTags,
   parsePromptTag,
   formatPromptTag,
+  isProseLine,
+  isLoraTag,
   stripMutedTags,
   countMutedTags,
   tidyCleanDedupe,
   tidyNormalizeComfyWeights,
   tidyStripStyleBoilerplate,
   tidyExtractArtists,
+  lookupDanbooruZh,
+  ratingZhLabel,
   presetsForWorkflow,
   filterPresetEntries,
   resolvePresetOverridesForManifest,
@@ -227,4 +235,93 @@ test('preset-utils supports workflow family compatibility, starring sort, search
   assert.equal(sim[0].preset.id, 'p-cur');
   assert.ok(sim[0].shared.includes('watercolor'));
   assert.ok(sim[0].shared.includes('soft lighting'));
+});
+
+test('danbooru dict lookup is immune to Object.prototype keys like __proto__ and constructor', () => {
+  const plainDict = JSON.parse('{"1girl":"1女孩"}');
+  assert.equal(lookupDanbooruZh(plainDict, '1girl'), '1女孩');
+  for (const key of ['__proto__', 'constructor', 'toString', 'valueOf', 'hasOwnProperty']) {
+    assert.equal(lookupDanbooruZh(plainDict, key), null, `expected null for ${key}`);
+    assert.equal(ratingZhLabel(key), '', `expected empty string for rating ${key}`);
+  }
+});
+
+test('prompt tokenizer and parser handle emoticons, dynamic prompts, scheduling, nested/spaced weights, inline comments, and BREAK', () => {
+  // Unbalanced emoticons & mid-token :: must not swallow subsequent tags
+  assert.deepEqual(
+    splitPromptTags('1girl, >_<, ;(, v2::style, blue eyes\nmasterpiece').map((t) => t.raw),
+    ['1girl', '>_<', ';(', 'v2::style', 'blue eyes', '\n', 'masterpiece'],
+  );
+
+  // Dynamic Prompts and prompt scheduling are preserved as plain tags
+  assert.equal(parsePromptTag('{cat|dog}').syntax, 'plain');
+  assert.equal(parsePromptTag('{cat|dog}').weight, 1);
+  assert.equal(parsePromptTag('[day:night:0.5]').syntax, 'plain');
+  assert.equal(parsePromptTag('[day:night:0.5]').weight, 1);
+  assert.equal(tidyNormalizeComfyWeights('{cat|dog}, [day:night:0.5]').text, '{cat|dog}, [day:night:0.5]');
+
+  // Nested and spaced ComfyUI weights
+  assert.deepEqual(
+    { content: parsePromptTag('((masterpiece:1.2))').content, weight: parsePromptTag('((masterpiece:1.2))').weight },
+    { content: 'masterpiece', weight: 1.32 },
+  );
+  assert.deepEqual(
+    { content: parsePromptTag('( (foo) )').content, weight: parsePromptTag('( (foo) )').weight },
+    { content: 'foo', weight: 1.21 },
+  );
+  assert.deepEqual(
+    { content: parsePromptTag('(blue eyes: 1.2)').content, weight: parsePromptTag('(blue eyes: 1.2)').weight },
+    { content: 'blue eyes', weight: 1.2 },
+  );
+  assert.equal(isLoraTag('<lora:my_lora:0.8>'), true);
+
+  // Non-greedy /*...*/ preserves unmuted tags between comments & strips inline prose comments
+  assert.equal(stripMutedTags('/*a*/ 1girl /*b*/'), '1girl');
+  assert.equal(
+    stripMutedTags('A serene anime illustration of a girl, /*wearing a hat,*/ standing under cherry blossoms.'),
+    'A serene anime illustration of a girl, standing under cherry blossoms.',
+  );
+
+  // Comma-dense Danbooru tag lists with abbreviations or trailing punctuation are not prose
+  assert.equal(isProseLine('1girl, solo, St. Louis (Azur Lane), masterpiece, best quality, smile'), false);
+  assert.equal(isProseLine('1girl, solo, blue eyes, long hair, school uniform, ...'), false);
+
+  // Multiple BREAK keywords survive dedupe
+  assert.equal(tidyCleanDedupe('1girl, BREAK, solo, BREAK, smile').text, '1girl, BREAK, solo, BREAK, smile');
+});
+
+test('preset helpers support ImgBed-offloaded cover fallback, custom promptKey, and safe UI syncing', () => {
+  const offloaded = {
+    id: 'asset-off',
+    local_offloaded: true,
+    imgbed: { url: 'https://img.example.com/off.png' },
+  };
+  const preset = {
+    id: 'p-custom',
+    name: '自定义键',
+    workflow_version_id: 'wf-1',
+    cover_asset_id: 'asset-off',
+    overrides: { positive_prompt: 'cyberpunk neon city, rain' },
+  };
+  assert.equal(presetCoverUrl(preset, [offloaded], false), 'https://img.example.com/off.png');
+
+  const entries = [{ preset, compatibility: 'exact' }];
+  assert.equal(filterPresetEntries(entries, { query: 'cyberpunk', promptKey: 'positive_prompt' }).length, 1);
+
+  const other = {
+    id: 'p-custom-2',
+    name: '霓虹雨夜',
+    workflow_version_id: 'wf-1',
+    overrides: { positive_prompt: 'cyberpunk neon city, reflection' },
+  };
+  assert.equal(findSimilarPresets(preset, [preset, other], 5, 'positive_prompt').length, 1);
+
+  const presetPanelSrc = readFileSync(join(webRoot, 'src/components/PresetSelectorPanel.tsx'), 'utf8');
+  const tagEditorSrc = readFileSync(join(webRoot, 'src/components/TagCapsuleEditor.tsx'), 'utf8');
+  assert.match(presetPanelSrc, /setIncludeMainPrompt\(/);
+  assert.match(presetPanelSrc, /useBodyScrollLock\(Boolean\(lightboxUrl\)\)/);
+  assert.match(presetPanelSrc, /e\.nativeEvent\.isComposing/);
+  assert.match(tagEditorSrc, /e\.nativeEvent\.isComposing/);
+  assert.match(tagEditorSrc, /if \(nextContent === parsed\.content\) return;/);
+  assert.match(tagEditorSrc, /tabIndex=\{disabled \? undefined : 0\}/);
 });

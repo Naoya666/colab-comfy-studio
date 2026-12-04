@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { Triangle } from 'lucide-react';
 import { apiMessage, buildOidcLoginUrl, getAuthConfig, login, type AuthConfig } from '../lib/gpu-api';
 import {
@@ -24,6 +24,8 @@ function startOidcRedirect(loginUrl: string, recordCooldown: boolean, reauthenti
   try {
     if (window.location.hash) {
       sessionStorage.setItem(OIDC_RETURN_HASH_KEY, window.location.hash);
+    } else {
+      sessionStorage.removeItem(OIDC_RETURN_HASH_KEY);
     }
     if (recordCooldown) {
       sessionStorage.setItem(OIDC_REDIRECT_AT_KEY, String(Date.now()));
@@ -43,10 +45,18 @@ export function LoginScreen({
   onLoggedIn: () => void;
   manualLogout?: boolean;
 }) {
+  const initialParamsRef = useRef<ReturnType<typeof consumeOidcRedirectParams> | null>(null);
+  if (initialParamsRef.current === null) {
+    initialParamsRef.current = consumeOidcRedirectParams(
+      typeof window !== 'undefined' ? window.location.search : '',
+    );
+  }
   const [password, setPassword] = useState('');
   const [error, setError] = useState('');
-  const [oidcError, setOidcError] = useState('');
-  const [forceLocal, setForceLocal] = useState(false);
+  const [oidcError, setOidcError] = useState(() =>
+    initialParamsRef.current?.errorCode ? oidcErrorMessage(initialParamsRef.current.errorCode) : '',
+  );
+  const [forceLocal, setForceLocal] = useState(() => Boolean(initialParamsRef.current?.forceLocal));
   const [busy, setBusy] = useState(false);
   const [configLoading, setConfigLoading] = useState(true);
   const [redirecting, setRedirecting] = useState(false);
@@ -60,12 +70,10 @@ export function LoginScreen({
 
   useEffect(() => {
     let alive = true;
-    const { errorCode, forceLocal: localOnly, cleanedSearch } = consumeOidcRedirectParams(
-      typeof window !== 'undefined' ? window.location.search : '',
-    );
+    const { errorCode, forceLocal: localOnly, cleanedSearch } = initialParamsRef.current!;
     if (errorCode) {
       setOidcError(oidcErrorMessage(errorCode));
-      if (typeof window !== 'undefined' && window.history?.replaceState) {
+      if (typeof window !== 'undefined' && window.history?.replaceState && window.location.search !== cleanedSearch) {
         const nextUrl = `${window.location.pathname}${cleanedSearch}${window.location.hash}`;
         window.history.replaceState(null, '', nextUrl);
       }

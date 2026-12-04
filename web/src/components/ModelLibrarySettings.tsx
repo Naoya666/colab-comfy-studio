@@ -8,6 +8,7 @@ import {
   encodeAccountSelectValue,
   normalizeAccountStrategy,
   shouldShowAutoStrategies,
+  type AccountBalanceLike,
   type AccountSelectionStrategy,
 } from '../lib/account-selection';
 import { AccountSelectOptions } from './AccountSelectOptions';
@@ -21,6 +22,7 @@ export type ModelStorageAccountOption = {
   alias?: string;
   archived?: boolean;
   enabled?: boolean;
+  allow_allocation?: boolean;
   active_instance_count?: number;
   active_instances?: number;
   authorization?: { colab?: { connected?: boolean } };
@@ -307,10 +309,12 @@ const DEFAULT_TRANSFER_SETTINGS: ModelTransferSettings = {
 function ModelTransferSettingsPanel({
   active,
   accounts: suppliedAccounts,
+  balances,
   onSaved,
 }: {
   active: boolean;
   accounts?: ModelStorageAccountOption[];
+  balances?: AccountBalanceLike[];
   onSaved?: (next: ModelTransferSettings) => void;
 }) {
   const [accounts, setAccounts] = useState<ModelStorageAccountOption[]>(suppliedAccounts || []);
@@ -319,7 +323,11 @@ function ModelTransferSettingsPanel({
   const [thresholdText, setThresholdText] = useState('200');
   const [accountId, setAccountId] = useState('');
   const [accountStrategy, setAccountStrategy] = useState<AccountSelectionStrategy>(DEFAULT_TRANSFER_ACCOUNT_STRATEGY);
-  const accountReady = (account: ModelStorageAccountOption) => !account.archived && account.enabled !== false && account.authorization?.colab?.connected !== false;
+  const accountReady = (account: ModelStorageAccountOption) =>
+    !account.archived
+    && account.enabled !== false
+    && account.allow_allocation !== false
+    && account.authorization?.colab?.connected === true;
   const readyAccounts = accounts.filter(accountReady);
   const showAutoStrategies = shouldShowAutoStrategies(readyAccounts.length);
   const effectiveAccountId = accountId || (!showAutoStrategies && readyAccounts.length === 1 ? (readyAccounts[0].account_id || readyAccounts[0].id || '') : '');
@@ -507,7 +515,9 @@ function ModelTransferSettingsPanel({
                 selectedAccountId={effectiveAccountId || null}
                 selectedStrategy={accountStrategy}
                 defaultStrategy={DEFAULT_TRANSFER_ACCOUNT_STRATEGY}
+                balances={balances}
                 invalidAccountLabel={invalidTransferBinding ? `${accounts.find(account => (account.account_id || account.id) === accountId)?.alias || accountId}（不可用）` : null}
+                forceShowAutoOption={!effectiveAccountId && readyAccounts.length === 0}
               />
             </select>
           </label>
@@ -543,11 +553,13 @@ function ModelTransferSettingsPanel({
 export function ModelLibrarySettingsDialog({
   open,
   accounts,
+  balances,
   onClose,
   onTransferSettingsSaved,
 }: {
   open: boolean;
   accounts?: ModelStorageAccountOption[];
+  balances?: AccountBalanceLike[];
   onClose: () => void;
   onTransferSettingsSaved?: (next: ModelTransferSettings) => void;
 }) {
@@ -593,6 +605,7 @@ export function ModelLibrarySettingsDialog({
           <ModelTransferSettingsPanel
             active={open}
             accounts={accounts}
+            balances={balances}
             onSaved={onTransferSettingsSaved}
           />
         </section>

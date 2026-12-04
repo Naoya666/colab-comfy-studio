@@ -19,7 +19,9 @@ import {
 import { loadDanbooruTagDict, lookupDanbooruZh } from '../lib/danbooru-tag-dict';
 import type { TriggerWordChip } from '../lib/fixed-prompts';
 import {
+  collapseBreaks,
   formatPromptTag,
+  isLoraTag,
   joinPromptTags,
   normalizeTagCompareKey,
   parsePromptTag,
@@ -48,6 +50,7 @@ export interface TagCapsuleEditorProps {
   onChange: (next: string) => void;
   disabled?: boolean;
   storageKey?: string;
+  scopeKey?: string;
   defaultOpen?: boolean;
   compact?: boolean;
   triggerWords?: TriggerWordChip[];
@@ -80,6 +83,7 @@ export function TagCapsuleEditor({
   onChange,
   disabled = false,
   storageKey,
+  scopeKey,
   defaultOpen = true,
   compact = false,
   triggerWords = [],
@@ -105,6 +109,27 @@ export function TagCapsuleEditor({
   const floatOpsRef = useRef<HTMLDivElement>(null);
   const hideFloatTimerRef = useRef<number | null>(null);
   const statusTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    setUndoStack([]);
+    setEditingIdx(null);
+    setAdding(false);
+    setFloatPos(null);
+    setTidyOpen(false);
+  }, [scopeKey]);
+
+  useEffect(() => {
+    if (!floatPos) return;
+    const onPointerDown = (e: PointerEvent) => {
+      const target = e.target as Node | null;
+      if (!target) return;
+      if (floatOpsRef.current?.contains(target)) return;
+      if (panelRef.current?.contains(target) && (target as HTMLElement).closest?.('[data-tc-idx]')) return;
+      setFloatPos(null);
+    };
+    document.addEventListener('pointerdown', onPointerDown);
+    return () => document.removeEventListener('pointerdown', onPointerDown);
+  }, [floatPos]);
 
   const tokens = useMemo(() => splitPromptTags(value), [value]);
   const parsedList = useMemo(
@@ -212,7 +237,7 @@ export function TagCapsuleEditor({
   }, [cancelHideFloatOps, disabled, editingIdx, mode]);
 
   const commitTokens = useCallback((nextTokens: PromptToken[]) => {
-    onChange(joinPromptTags(nextTokens));
+    onChange(joinPromptTags(collapseBreaks(nextTokens)));
   }, [onChange]);
 
   const mutateAt = useCallback((idx: number, updater: (tok: PromptToken) => PromptToken | null) => {
@@ -233,6 +258,7 @@ export function TagCapsuleEditor({
     mutateAt(idx, (tok) => {
       if (tok.kind !== 'tag') return tok;
       const p = parsePromptTag(tok.raw);
+      if (isLoraTag(p.content)) return tok;
       let nextW = Math.round((p.weight + delta) * 100) / 100;
       nextW = Math.max(0.1, Math.min(3.0, nextW));
       if (Math.abs(nextW - 1) < 0.005) nextW = 1;
@@ -244,6 +270,7 @@ export function TagCapsuleEditor({
     mutateAt(idx, (tok) => {
       if (tok.kind !== 'tag') return tok;
       const p = parsePromptTag(tok.raw);
+      if (isLoraTag(p.content)) return tok;
       return { ...tok, raw: formatPromptTag({ content: p.content, weight: 1, muted: p.muted }) };
     });
   }, [mutateAt]);
@@ -265,7 +292,7 @@ export function TagCapsuleEditor({
     mutateAt(idx, () => null);
   }, [mutateAt]);
 
-  // 更新浮条里的 muted 状态（若当前悬停项仍在且状态变动）
+  // 更新浮条里的 muted 状态与位置（若当前项仍在且换行/状态变动）
   useEffect(() => {
     if (!floatPos) return;
     const tok = tokens[floatPos.idx];
@@ -274,8 +301,33 @@ export function TagCapsuleEditor({
       setFloatPos(null);
       return;
     }
-    if (floatPos.muted !== parsed.muted) {
-      setFloatPos((curr) => (curr ? { ...curr, muted: parsed.muted } : null));
+    const chipEl = listRef.current?.querySelector<HTMLElement>(`[data-tc-idx="${floatPos.idx}"]`);
+    const panel = panelRef.current;
+    let nextTop = floatPos.top;
+    let nextLeft = floatPos.left;
+    const isProse = tok.kind === 'prose';
+    const allowWeight = !isProse && !isLoraTag(parsed.content);
+    if (chipEl && panel) {
+      const panelRect = panel.getBoundingClientRect();
+      const chipRect = chipEl.getBoundingClientRect();
+      const opsW = allowWeight ? 114 : 62;
+      const opsH = 28;
+      let t = chipRect.top - panelRect.top - opsH - 4;
+      if (t < 4) t = chipRect.bottom - panelRect.top + 4;
+      let l = isProse
+        ? chipRect.right - panelRect.left - opsW - 4
+        : chipRect.left - panelRect.left + (chipRect.width - opsW) / 2;
+      l = Math.max(4, Math.min(Math.max(4, panelRect.width - opsW - 4), l));
+      nextTop = Math.round(t);
+      nextLeft = Math.round(l);
+    }
+    if (
+      floatPos.muted !== parsed.muted
+      || floatPos.allowWeight !== allowWeight
+      || floatPos.top !== nextTop
+      || floatPos.left !== nextLeft
+    ) {
+      setFloatPos((curr) => (curr ? { ...curr, top: nextTop, left: nextLeft, allowWeight, muted: parsed.muted } : null));
     }
   }, [floatPos, parsedList, tokens]);
 
@@ -343,6 +395,7 @@ export function TagCapsuleEditor({
       removeAt(idx);
       return;
     }
+    if (nextContent === parsed.content) return;
     mutateAt(idx, (cur) => ({
       ...cur,
       raw: formatPromptTag({
@@ -366,11 +419,11 @@ export function TagCapsuleEditor({
 
   function lookupZh(content: string): string | null {
     if (!dict || !content) return null;
-    const direct = lookupDanbooruZh(dict, content, content);
+    const direct = lookupDanbooruZh(dict, content);
     if (direct) return direct;
     if (/^artist:\s*/i.test(content)) {
       const bare = content.replace(/^artist:\s*/i, '').trim();
-      return lookupDanbooruZh(dict, bare, bare);
+      return lookupDanbooruZh(dict, bare);
     }
     return null;
   }
@@ -408,6 +461,7 @@ export function TagCapsuleEditor({
     const next = [...tokens];
     const [moved] = next.splice(from, 1);
     const dest = to > from ? to - 1 : to;
+    if (dest === from) return;
     if (dest >= next.length) next.push(moved);
     else next.splice(dest, 0, moved);
     commitTokens(next);
@@ -625,6 +679,7 @@ export function TagCapsuleEditor({
                         onChange={(e) => setEditingDraft(e.target.value)}
                         onBlur={() => finishEdit(true)}
                         onKeyDown={(e) => {
+                          if (e.nativeEvent.isComposing || e.keyCode === 229) return;
                           if (e.key === 'Enter') {
                             e.preventDefault();
                             finishEdit(true);
@@ -649,10 +704,13 @@ export function TagCapsuleEditor({
                   : 'ComfyUI 权重 (tag:1.2) · 双击编辑 · 拖拽排序',
               );
 
+              const allowWeight = !isProse && !isLoraTag(parsed.content);
+
               return (
                 <div
                   key={`${idx}-${tok.raw}`}
                   data-tc-idx={idx}
+                  tabIndex={disabled ? undefined : 0}
                   draggable={!disabled && mode === 'weight'}
                   className={[
                     styles.tcChip,
@@ -666,12 +724,39 @@ export function TagCapsuleEditor({
                     dropBefore ? styles.tcDropBefore : '',
                   ].filter(Boolean).join(' ')}
                   title={tipLines.join('\n')}
-                  onMouseEnter={(e) => showFloatOpsFor(e.currentTarget, idx, !isProse, parsed.muted, isProse)}
+                  onMouseEnter={(e) => showFloatOpsFor(e.currentTarget, idx, allowWeight, parsed.muted, isProse)}
                   onMouseLeave={scheduleHideFloatOps}
-                  onClick={() => {
+                  onFocus={(e) => showFloatOpsFor(e.currentTarget, idx, allowWeight, parsed.muted, isProse)}
+                  onClick={(e) => {
                     if (disabled) return;
                     if (mode === 'mute') toggleMute(idx);
                     else if (mode === 'delete') removeAt(idx);
+                    else if (mode === 'weight') {
+                      if ((e.target as HTMLElement).closest(`.${styles.tcWeight}`)) return;
+                      showFloatOpsFor(e.currentTarget, idx, allowWeight, parsed.muted, isProse);
+                    }
+                  }}
+                  onKeyDown={(e) => {
+                    if (disabled || mode !== 'weight') return;
+                    if (e.key === '+' || e.key === '=') {
+                      if (allowWeight) {
+                        e.preventDefault();
+                        adjustWeight(idx, 0.1);
+                      }
+                    } else if (e.key === '-' || e.key === '_') {
+                      if (allowWeight) {
+                        e.preventDefault();
+                        adjustWeight(idx, -0.1);
+                      }
+                    } else if (e.key === 'Enter') {
+                      e.preventDefault();
+                      startEdit(idx);
+                    } else if (e.key === 'Delete' || e.key === 'Backspace') {
+                      e.preventDefault();
+                      removeAt(idx);
+                    } else if (e.key === 'Escape') {
+                      hideFloatOps();
+                    }
                   }}
                   onDoubleClick={(e) => {
                     if (disabled || mode !== 'weight') return;
@@ -738,6 +823,7 @@ export function TagCapsuleEditor({
                   onChange={(e) => setAddDraft(e.target.value)}
                   onBlur={() => finishAdd(true)}
                   onKeyDown={(e) => {
+                    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
                     if (e.key === 'Enter') {
                       e.preventDefault();
                       finishAdd(true);

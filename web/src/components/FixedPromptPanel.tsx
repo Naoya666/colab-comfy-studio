@@ -32,6 +32,7 @@ import styles from '../gpu.module.css';
 interface FixedPromptPanelProps {
   config: FixedPromptConfig;
   onChange: (next: FixedPromptConfig) => void;
+  scopeKey?: string;
   disabled?: boolean;
   syncing?: boolean;
   mainPrompt: string;
@@ -47,6 +48,7 @@ interface FixedPromptPanelProps {
 export function FixedPromptPanel({
   config,
   onChange,
+  scopeKey,
   disabled = false,
   syncing = false,
   mainPrompt,
@@ -285,6 +287,7 @@ export function FixedPromptPanel({
                   onChange={(next) => updateSlot('positive', { text: next })}
                   disabled={disabled}
                   storageKey="fixed-positive"
+                  scopeKey={scopeKey}
                   defaultOpen={false}
                   compact
                   triggerWords={triggerWords}
@@ -403,6 +406,7 @@ export function FixedPromptPanel({
                 onChange={(next) => updateSlot('negative', { text: next })}
                 disabled={disabled}
                 storageKey="fixed-negative"
+                scopeKey={scopeKey}
                 defaultOpen={false}
                 compact
                 onToast={onToast}

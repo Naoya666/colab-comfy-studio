@@ -6506,6 +6506,12 @@
   display: grid;
   gap: 2px;
 }
+@media (max-width: 640px) {
+  .tcTidyMenu {
+    left: 0;
+    right: auto;
+  }
+}
 .tcTidyItem {
   display: grid;
   gap: 2px;
@@ -6798,6 +6804,9 @@
   font-size: 0.76rem;
   color: var(--muted);
   font-weight: 400;
+}
+.presetSummaryActive {
+  margin-left: auto;
 }
 .presetSummaryActive {
   display: inline-flex;
@@ -7191,6 +7200,12 @@
   gap: 8px;
   font-size: 0.8rem;
 }
+.presetSimilarTop strong {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .presetSimilarScore {
   font-size: 0.72rem;
   padding: 0 6px;
@@ -7215,6 +7230,8 @@
 .presetLightbox {
   width: min(680px, calc(100vw - 32px));
   max-height: calc(100dvh - 48px);
+  margin: auto;
+  margin-bottom: max(16px, env(safe-area-inset-bottom, 0px));
   display: grid;
   gap: 12px;
   padding: 16px;

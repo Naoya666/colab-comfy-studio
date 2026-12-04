@@ -619,7 +619,7 @@ def _select_recovery_account(
     blocked = {row["account_id"] for row in guard.get("hard_tripped_accounts", [])}
     eligible_ids: list[str] = []
     for ident, row in sorted(rows.items()):
-        if ident in blocked or not colab_account_eligibility(row, credentials)[0]:
+        if ident in blocked or not colab_account_eligibility(row, credentials, project_id=project_id)[0]:
             continue
         drive_id = row.get("drive_account_id") or ident
         if pool == POOL_NATIVE:

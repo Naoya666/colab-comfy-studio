@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { ArrowDown, ArrowUp, Cpu, Plus, RefreshCw, RotateCcw, Save, Trash2 } from 'lucide-react';
 import {
   apiMessage, discoverGpuSpecs, getGpuSpecOrder, resetGpuSpecOrder, saveGpuSpecOrder,
@@ -16,14 +16,17 @@ export function GpuOrderSettings({ canEdit, onSaved }: { canEdit: boolean; onSav
   const [status, setStatus] = useState('');
   const [error, setError] = useState('');
 
+  const onSavedRef = useRef(onSaved);
+  onSavedRef.current = onSaved;
+
   const apply = useCallback((next: GpuSpecOrderSettings, notify = false) => {
     setData(next);
     setDraft(next.ordered_specs || []);
     setDiscovered(next.discovered_specs || []);
     if (notify && Array.isArray(next.ordered_specs) && next.ordered_specs.length) {
-      onSaved?.(next.ordered_specs);
+      onSavedRef.current?.(next.ordered_specs);
     }
-  }, [onSaved]);
+  }, []);
 
   const load = useCallback(async () => {
     setError('');

@@ -20,6 +20,7 @@ import {
   presetsForWorkflow,
   summarizePresetBadges,
 } from '../lib/preset-utils';
+import { useBodyScrollLock } from '../lib/modal-scroll-lock';
 import styles from '../gpu.module.css';
 
 export interface PresetSelectorPanelProps {
@@ -81,12 +82,12 @@ export function PresetSelectorPanel({
     [familyEntries],
   );
   const coverCount = useMemo(
-    () => familyEntries.filter((e) => Boolean(e.preset.cover_asset_id)).length,
-    [familyEntries],
+    () => familyEntries.filter((e) => Boolean(e.preset.cover_asset_id) && !brokenCovers.has(e.preset.cover_asset_id!)).length,
+    [familyEntries, brokenCovers],
   );
   const filteredEntries = useMemo(
-    () => filterPresetEntries(familyEntries, { query, onlyStarred }),
-    [familyEntries, query, onlyStarred],
+    () => filterPresetEntries(familyEntries, { query, onlyStarred, promptKey }),
+    [familyEntries, query, onlyStarred, promptKey],
   );
 
   const selectedEntry = useMemo(
@@ -102,12 +103,21 @@ export function PresetSelectorPanel({
 
   const similarMatches = useMemo(() => {
     if (!similarOpen || !selectedPreset) return [];
-    return findSimilarPresets(selectedPreset, familyEntries.map((e) => e.preset), 6);
-  }, [similarOpen, selectedPreset, familyEntries]);
+    return findSimilarPresets(selectedPreset, familyEntries.map((e) => e.preset), 6, promptKey);
+  }, [similarOpen, selectedPreset, familyEntries, promptKey]);
 
   useEffect(() => {
-    if (!selectedPreset) setSimilarOpen(false);
-  }, [selectedPreset]);
+    if (!selectedPreset) {
+      setSimilarOpen(false);
+      setIncludeMainPrompt(false);
+    } else {
+      setIncludeMainPrompt(
+        Boolean(selectedPreset.overrides && Object.prototype.hasOwnProperty.call(selectedPreset.overrides, promptKey)),
+      );
+    }
+  }, [selectedPreset, promptKey]);
+
+  useBodyScrollLock(Boolean(lightboxUrl));
 
   useEffect(() => {
     if (!dropdownOpen) return;
@@ -204,6 +214,7 @@ export function PresetSelectorPanel({
                   disabled={!draftReady}
                   onChange={(e) => setQuery(e.target.value)}
                   onKeyDown={(e) => {
+                    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
                     if (e.key === 'Enter' && filteredEntries.length === 1) {
                       e.preventDefault();
                       choosePreset(filteredEntries[0].preset);
@@ -467,7 +478,15 @@ export function PresetSelectorPanel({
                             }}
                           >
                             {thumb ? (
-                              <img className={styles.presetSimilarThumb} src={thumb} alt="" loading="lazy" />
+                              <img
+                                className={styles.presetSimilarThumb}
+                                src={thumb}
+                                alt=""
+                                loading="lazy"
+                                onError={() => {
+                                  if (m.preset.cover_asset_id) markCoverBroken(m.preset.cover_asset_id);
+                                }}
+                              />
                             ) : (
                               <span className={styles.presetSimilarThumbEmpty}><ImageIcon size={13} aria-hidden /></span>
                             )}
@@ -498,6 +517,7 @@ export function PresetSelectorPanel({
                 disabled={!draftReady}
                 onChange={(e) => setPresetName(e.target.value)}
                 onKeyDown={(e) => {
+                  if (e.nativeEvent.isComposing || e.keyCode === 229) return;
                   if (e.key === 'Enter' && presetName.trim() && draftReady) {
                     e.preventDefault();
                     onSavePreset(presetName.trim(), includeMainPrompt);
@@ -554,7 +574,19 @@ export function PresetSelectorPanel({
                 <X size={18} aria-hidden />
               </button>
             </div>
-            <img className={styles.presetLightboxImg} src={lightboxUrl} alt={selectedPreset?.name || '预设封面'} />
+            <img
+              className={styles.presetLightboxImg}
+              src={lightboxUrl}
+              alt={selectedPreset?.name || '预设封面'}
+              onError={() => {
+                if (selectedCoverThumb && lightboxUrl !== selectedCoverThumb) {
+                  setLightboxUrl(selectedCoverThumb);
+                } else {
+                  if (selectedPreset?.cover_asset_id) markCoverBroken(selectedPreset.cover_asset_id);
+                  setLightboxUrl(null);
+                }
+              }}
+            />
           </div>
         </div>
       )}

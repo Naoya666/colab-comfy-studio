@@ -104,17 +104,19 @@ export function sortPresetEntries(entries: WorkflowPresetEntry[]): WorkflowPrese
 /** 按关键词（名称 / 固定词 / 覆盖主提示词）与收藏状态过滤预设。 */
 export function filterPresetEntries(
   entries: WorkflowPresetEntry[],
-  opts: { query?: string; onlyStarred?: boolean },
+  opts: { query?: string; onlyStarred?: boolean; promptKey?: string },
 ): WorkflowPresetEntry[] {
   const words = normalizeSearch(opts.query || '').trim().split(/\s+/).filter(Boolean);
+  const pKey = opts.promptKey || 'prompt';
   return entries.filter(({ preset }) => {
     if (opts.onlyStarred && !preset.starred) return false;
     if (!words.length) return true;
-    const promptOverride = typeof preset.overrides?.prompt === 'string' ? preset.overrides.prompt : '';
+    const customPromptOverride = typeof preset.overrides?.[pKey] === 'string' ? preset.overrides[pKey] : '';
+    const promptOverride = pKey !== 'prompt' && typeof preset.overrides?.prompt === 'string' ? preset.overrides.prompt : '';
     const negOverride = typeof preset.overrides?.negative_prompt === 'string' ? preset.overrides.negative_prompt : '';
     const posFixed = preset.fixed_prompts?.positive?.text || '';
     const negFixed = preset.fixed_prompts?.negative?.text || '';
-    const haystack = normalizeSearch([preset.name, posFixed, negFixed, promptOverride, negOverride].join(' '));
+    const haystack = normalizeSearch([preset.name, posFixed, negFixed, customPromptOverride, promptOverride, negOverride].join(' '));
     return words.every((w) => haystack.includes(w));
   });
 }
@@ -142,7 +144,7 @@ export function resolvePresetOverridesForManifest(
   return { appliedOverrides, droppedKeys };
 }
 
-/** 返回预设的封面缩略图/原图 URL（跨项目可用）。 */
+/** 返回预设的封面缩略图/原图 URL（跨项目可用，兼容图床卸载素材）。 */
 export function presetCoverUrl(
   preset: GpuPreset | null | undefined,
   gallery: GalleryAsset[] = [],
@@ -151,7 +153,12 @@ export function presetCoverUrl(
   const assetId = preset?.cover_asset_id;
   if (!assetId) return null;
   const found = gallery.find((a) => a.id === assetId);
-  if (found) return assetUrl(found, thumbnail);
+  if (found) {
+    if (!thumbnail && found.local_offloaded) {
+      return found.imgbed?.url || assetUrl(found, true);
+    }
+    return assetUrl(found, thumbnail);
+  }
   return thumbnail
     ? `/api/assets/${encodeURIComponent(assetId)}/thumbnail`
     : `/api/assets/${encodeURIComponent(assetId)}/download`;
@@ -226,10 +233,11 @@ export function isPresetDirty(
   return false;
 }
 
-function extractComparisonTokens(preset: GpuPreset): Set<string> {
+function extractComparisonTokens(preset: GpuPreset, promptKey = 'prompt'): Set<string> {
+  const mainVal = preset.overrides?.[promptKey] ?? preset.overrides?.prompt;
   const parts = [
     preset.fixed_prompts?.positive?.text || '',
-    typeof preset.overrides?.prompt === 'string' ? preset.overrides.prompt : '',
+    typeof mainVal === 'string' ? mainVal : '',
   ].filter(Boolean);
   const set = new Set<string>();
   for (const text of parts) {
@@ -251,14 +259,15 @@ export function findSimilarPresets(
   target: GpuPreset | null,
   pool: GpuPreset[],
   limit = 6,
+  promptKey = 'prompt',
 ): SimilarPresetMatch[] {
   if (!target) return [];
-  const base = extractComparisonTokens(target);
+  const base = extractComparisonTokens(target, promptKey);
   if (!base.size) return [];
   const scored: SimilarPresetMatch[] = [];
   for (const item of pool) {
     if (item.id === target.id) continue;
-    const other = extractComparisonTokens(item);
+    const other = extractComparisonTokens(item, promptKey);
     if (!other.size) continue;
     const shared: string[] = [];
     for (const tok of base) {

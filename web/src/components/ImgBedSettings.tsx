@@ -133,7 +133,7 @@ export function ImgBedSettings({ canEdit }: { canEdit: boolean }) {
       }
     >
       <p className="muted small">
-        适配上游最新版 <strong>MarSeventh/CloudFlare-ImgBed</strong>。用于从作品库手动或批量上传图片做云端留存与分享外链，本地原图仍保留在设备中（可随时在下方「安全空间清理」中释放原图并保留缩略图）。
+        适配上游最新版 <strong>MarSeventh/CloudFlare-ImgBed</strong>。用于从作品库手动或批量上传图片做云端留存与分享外链，本地原图仍保留在设备中（可随时在「存储与维护」中的「安全空间清理」释放原图并保留缩略图）。
       </p>
 
       <div className={styles.stack}>

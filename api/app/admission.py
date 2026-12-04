@@ -214,7 +214,7 @@ def admit_job(
     project = own(st, "projects", body["project_id"], user)
     cfg = GpuConfig.from_env()
     normalized_policy = normalize_policy(body["execution_policy"])
-    user_auto_account = not bool(normalized_policy.get("account_id"))
+    user_auto_account = not bool(normalized_policy.get("account_id")) and not bool(normalized_policy.get("instance_id"))
     policy = _validate_allocation(repo, user, normalized_policy)
     if policy["provider"] not in {"mock", "colab"}:
         raise APIError("PROVIDER_INVALID", "仅允许已配置的 mock 或 colab Provider")

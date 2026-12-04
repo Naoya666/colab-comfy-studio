@@ -828,7 +828,11 @@ class InstanceService:
     def inspect_creation_api_admission(self, job, jobs) -> dict:
         """Classify Creation API pool state: reusable, low-spec conflict, or empty."""
         owner = job["owner_id"]
-        requested = self._requested(job, "account_id") or self._job_policy(job).get("account_id")
+        requested = (
+            None
+            if job.get("auto_select_account") is True
+            else (self._requested(job, "account_id") or self._job_policy(job).get("account_id"))
+        )
         provider = self._provider(job)
         order_table = self._order_table(owner)
         workflow_default = self._job_workflow_default_spec(job)
@@ -842,6 +846,19 @@ class InstanceService:
                     guard.state_in(session, owner), [self._account_id(a) for a in accounts]
                 )
                 accounts = [a for a in accounts if self._account_id(a) in eligible]
+            if not requested and accounts:
+                from .account_selection import STRATEGY_MAX_BALANCE, extract_job_strategy, order_accounts_in_tx
+
+                if extract_job_strategy(job) == STRATEGY_MAX_BALANCE:
+                    accounts = order_accounts_in_tx(
+                        session,
+                        accounts,
+                        owner,
+                        job["project_id"],
+                        strategy=STRATEGY_MAX_BALANCE,
+                        provider=provider,
+                        id_of=self._account_id,
+                    )
             account_ids = {self._account_id(account) for account in accounts}
             active = self._active_creation_instances_in_tx(session, owner, provider, account_ids)
             compatible = [
@@ -1028,7 +1045,7 @@ class InstanceService:
                     accounts = [a for a in accounts if self._account_id(a) in eligible]
                 except APIError:
                     accounts = []
-            if not account_id and accounts:
+            if not account_id and not instance_id and accounts:
                 from .account_selection import STRATEGY_MAX_BALANCE, normalize_strategy, order_accounts_in_tx
 
                 try:
@@ -1743,7 +1760,7 @@ class InstanceService:
             )
 
             account_strategy = extract_job_strategy(job)
-            if not requested_account and account_strategy == STRATEGY_MAX_BALANCE:
+            if not requested_account and not requested_instance and account_strategy == STRATEGY_MAX_BALANCE:
                 if retry_target_account:
                     locked = [a for a in accounts if self._account_id(a) == retry_target_account]
                     if not locked:

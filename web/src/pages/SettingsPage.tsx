@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Bell,
   ChevronLeft,
@@ -133,21 +133,58 @@ export function SettingsPanel({
   const [logoutError, setLogoutError] = useState('');
   const navRef = useRef<HTMLDivElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
+  const prevSectionRef = useRef<SettingsSection>(section);
 
   const activeSection = onSectionChange ? section : localSection;
-
-  const activeAccounts = accounts.filter((item) => !item.archived);
-  const accountAttentionCount = activeAccounts.filter((item) => (
-    item.status === 'error'
-    || item.status === 'needs_reauth'
-    || Boolean(item.authorization?.colab?.auth_subreason)
-    || Boolean(item.authorization?.drive?.auth_subreason)
-  )).length;
+  const [visitedSections, setVisitedSections] = useState<Set<SettingsSection>>(() => new Set([activeSection]));
 
   useEffect(() => {
-    const activeBtn = navRef.current?.querySelector<HTMLButtonElement>(`[data-section="${activeSection}"]`);
-    activeBtn?.scrollIntoView?.({ inline: 'nearest', block: 'nearest' });
+    setVisitedSections((prev) => (prev.has(activeSection) ? prev : new Set(prev).add(activeSection)));
   }, [activeSection]);
+
+  const handleGpuOrderSaved = useCallback((specs: GpuSpecKey[]) => {
+    setOrderedSpecs(specs);
+    onGpuOrderChange?.(specs);
+  }, [onGpuOrderChange]);
+
+  const activeAccounts = accounts.filter((item) => !item.archived);
+  const accountAttentionCount = activeAccounts.filter((item) => {
+    const colabAuth = item.authorization?.colab;
+    const driveAuth = item.authorization?.drive;
+    const colabIssue = Boolean(
+      colabAuth?.auth_subreason
+      || (colabAuth?.auth_state && ['reauth_required', 'client_misconfigured'].includes(colabAuth.auth_state)),
+    );
+    const driveIssue = !driveAuth?.delegated_to && Boolean(
+      driveAuth?.auth_subreason
+      || (driveAuth?.auth_state && ['reauth_required', 'client_misconfigured'].includes(driveAuth.auth_state)),
+    );
+    return item.status === 'error' || item.status === 'needs_reauth' || colabIssue || driveIssue;
+  }).length;
+
+  useEffect(() => {
+    const navEl = navRef.current;
+    const activeBtn = navEl?.querySelector<HTMLButtonElement>(`[data-section="${activeSection}"]`);
+    if (navEl && activeBtn && navEl.scrollWidth > navEl.clientWidth) {
+      const btnLeft = activeBtn.offsetLeft;
+      const btnRight = btnLeft + activeBtn.offsetWidth;
+      if (btnLeft < navEl.scrollLeft) {
+        navEl.scrollTo({ left: Math.max(0, btnLeft - 8), behavior: 'auto' });
+      } else if (btnRight > navEl.scrollLeft + navEl.clientWidth) {
+        navEl.scrollTo({ left: Math.max(0, btnRight - navEl.clientWidth + 8), behavior: 'auto' });
+      }
+    }
+    if (prevSectionRef.current !== activeSection) {
+      prevSectionRef.current = activeSection;
+      if (typeof window !== 'undefined' && contentRef.current) {
+        const top = contentRef.current.getBoundingClientRect().top;
+        const anchorOffset = desktop ? 88 : 116;
+        if (top < anchorOffset) {
+          window.scrollTo({ top: Math.max(0, window.scrollY + top - anchorOffset), behavior: 'auto' });
+        }
+      }
+    }
+  }, [activeSection, desktop]);
 
   function selectSection(next: SettingsSection) {
     if (next === activeSection) return;
@@ -155,13 +192,6 @@ export function SettingsPanel({
       onSectionChange(next);
     } else {
       setLocalSection(next);
-    }
-    if (typeof window !== 'undefined' && contentRef.current) {
-      const top = contentRef.current.getBoundingClientRect().top;
-      const anchorOffset = desktop ? 88 : 116;
-      if (top < anchorOffset) {
-        window.scrollTo({ top: Math.max(0, window.scrollY + top - anchorOffset), behavior: 'auto' });
-      }
     }
   }
 
@@ -251,65 +281,86 @@ export function SettingsPanel({
         </nav>
 
         <div className={`${styles.stack} ${styles.settingsContent}`} ref={contentRef}>
-          {activeSection === 'accounts' && (
-            <Card
-              className={styles.workspaceWide}
-              icon={<Plug size={17} strokeWidth={1.6} aria-hidden />}
-              title="Google 账号"
-              aside={settings?.offline_mode ? <span className="pill">离线模式</span> : oauthConfigured ? <span className="pill solid">应用已配置</span> : undefined}
+          {(visitedSections.has('accounts') || activeSection === 'accounts') && (
+            <div
+              className={styles.stack}
+              hidden={activeSection !== 'accounts'}
+              style={activeSection === 'accounts' ? undefined : { display: 'none' }}
             >
-              <div id="google-account-directory">
-                <AccountDirectory
-                  hideTitle
-                  balances={usage?.accounts}
-                  accounts={accounts}
-                  accountsLoaded={accountsLoaded}
-                  onAccountsChange={onAccountsChange}
-                />
-              </div>
-              {!settings?.offline_mode && (
-                <details id="google-oauth-config" className="foldable" open={oauthOpen} onToggle={(e) => setOauthOpen(e.currentTarget.open)}>
-                  <summary>Google Web OAuth 应用配置（Drive 必填 / Colab 实验性）</summary>
-                  <div className="foldContent">
-                    {oauthOpen && <GoogleOAuthSetup accounts={accountsLoaded ? accounts : undefined} onConfigured={() => setOauthConfigured(true)} />}
-                  </div>
-                </details>
-              )}
-            </Card>
+              <Card
+                className={styles.workspaceWide}
+                icon={<Plug size={17} strokeWidth={1.6} aria-hidden />}
+                title="Google 账号"
+                aside={settings?.offline_mode ? <span className="pill">离线模式</span> : oauthConfigured ? <span className="pill solid">应用已配置</span> : undefined}
+              >
+                <div id="google-account-directory">
+                  <AccountDirectory
+                    hideTitle
+                    balances={usage?.accounts}
+                    accounts={accounts}
+                    accountsLoaded={accountsLoaded}
+                    onAccountsChange={onAccountsChange}
+                  />
+                </div>
+                {!settings?.offline_mode && (
+                  <details id="google-oauth-config" className="foldable" open={oauthOpen} onToggle={(e) => setOauthOpen(e.currentTarget.open)}>
+                    <summary>Google Web OAuth 应用配置（Drive 必填 / Colab 实验性）</summary>
+                    <div className="foldContent">
+                      {oauthOpen && <GoogleOAuthSetup accounts={accountsLoaded ? accounts : undefined} onConfigured={() => setOauthConfigured(true)} />}
+                    </div>
+                  </details>
+                )}
+              </Card>
+            </div>
           )}
 
-          {activeSection === 'compute' && (
-            <>
+          {(visitedSections.has('compute') || activeSection === 'compute') && (
+            <div
+              className={styles.stack}
+              hidden={activeSection !== 'compute'}
+              style={activeSection === 'compute' ? undefined : { display: 'none' }}
+            >
               <ModelDownloadPrioritySettings canEdit={canEditGuard} />
               <GpuOrderSettings
                 canEdit={canEditGuard}
-                onSaved={(specs) => {
-                  setOrderedSpecs(specs);
-                  onGpuOrderChange?.(specs);
-                }}
+                onSaved={handleGpuOrderSaved}
               />
               <AllocationRetrySettings canEdit={canEditGuard} orderedSpecs={orderedSpecs} />
-            </>
+            </div>
           )}
 
-          {activeSection === 'integrations' && (
-            <>
+          {(visitedSections.has('integrations') || activeSection === 'integrations') && (
+            <div
+              className={styles.stack}
+              hidden={activeSection !== 'integrations'}
+              style={activeSection === 'integrations' ? undefined : { display: 'none' }}
+            >
               <TelegramSettings canEdit={canEditGuard} compact={!desktop} />
               <ImgBedSettings canEdit={canEditGuard} />
-            </>
+            </div>
           )}
 
-          {activeSection === 'storage' && (
-            <LocalStorageGovernance
-              canEdit={canEditGuard}
-              projects={projects}
-              compact={!desktop}
-              onMutated={onLocalStorageMutated}
-            />
+          {(visitedSections.has('storage') || activeSection === 'storage') && (
+            <div
+              className={styles.stack}
+              hidden={activeSection !== 'storage'}
+              style={activeSection === 'storage' ? undefined : { display: 'none' }}
+            >
+              <LocalStorageGovernance
+                canEdit={canEditGuard}
+                projects={projects}
+                compact={!desktop}
+                onMutated={onLocalStorageMutated}
+              />
+            </div>
           )}
 
-          {activeSection === 'general' && (
-            <>
+          {(visitedSections.has('general') || activeSection === 'general') && (
+            <div
+              className={styles.stack}
+              hidden={activeSection !== 'general'}
+              style={activeSection === 'general' ? undefined : { display: 'none' }}
+            >
               <section className={`${styles.card} ${styles.appearanceBanner}`} aria-label="外观设置">
                 <div className={styles.appearanceIntro}>
                   <Monitor size={18} strokeWidth={1.6} aria-hidden />
@@ -340,7 +391,7 @@ export function SettingsPanel({
                   </button>
                 </div>
               </Card>
-            </>
+            </div>
           )}
         </div>
       </div>

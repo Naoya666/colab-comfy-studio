@@ -54,7 +54,11 @@ def build_batch_router(JobInput, admit_job, public_job):
             if explicit_values and explicit_values != {lifecycle}:
                 raise APIError("POLICY_INVALID", "同一批次的生命周期策略必须一致")
         account_ids = {policy.get("account_id") for policy in normalized}
-        account_strategies = {policy.get("account_selection_strategy") for policy in normalized}
+        account_strategies = {
+            (policy.get("account_selection_strategy") or "smart")
+            for policy in normalized
+            if not policy.get("account_id")
+        }
         instance_ids = {policy.get("instance_id") for policy in normalized}
         reuse_actions = {policy.get("reuse_action", "auto") for policy in normalized}
         replace_ids = {policy.get("replace_instance_id") for policy in normalized}

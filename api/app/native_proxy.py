@@ -160,13 +160,25 @@ def _is_allowed_handoff_origin(origin: str, site_url: str) -> bool:
     return site_host in _LOOPBACK_STUDIO_HOSTS and origin_host in _LOOPBACK_STUDIO_HOSTS
 
 
-def identity(headers, cookies, *, native_url: str | None = None):
+def identity(headers, cookies, *, native_url: str | None = None, store=None):
     is_bearer, bearer_token = _parse_bearer(headers.get("authorization", ""))
     if is_bearer and bearer_token and settings.studio_api_token and secrets.compare_digest(bearer_token, settings.studio_api_token):
         return "owner"
     resolved_url = (native_url if native_url is not None else settings.native_comfy_url).rstrip("/")
     value = read_session(cookies.get("studio_native", ""))
     if resolved_url and value and value.get("purpose") == "native-session" and value.get("aud") == resolved_url:
+        ss_id = value.get("ss_id")
+        if ss_id and store is not None:
+            from .studio_sessions import is_studio_session_active
+
+            if not is_studio_session_active(
+                store,
+                session_id=str(ss_id),
+                auth=str(value.get("ss_auth") or "password"),
+                has_jti=bool(value.get("ss_jti", True)),
+                pw_digest=value.get("ss_pw"),
+            ):
+                return None
         return value.get("uid")
     return None
 
@@ -362,11 +374,41 @@ class NativeGateway:
                         raise APIError("UNAUTHENTICATED", "登录凭证已被使用，请从 Studio 重新打开", 401)
                     self._used_handoff_jtis[jti] = float(ticket.get("exp") or (now_ts + 60))
                 now = int(now_ts)
-                token = sign_session({"uid": ticket["uid"], "aud": ticket["aud"], "purpose": "native-session",
-                                      "iat": now, "exp": now + 43200})
+                max_age = 43200
+                ss_id = ticket.get("ss_id")
+                if ss_id:
+                    from .studio_sessions import is_studio_session_active
+
+                    parent_ok = await asyncio.to_thread(
+                        is_studio_session_active,
+                        repo.store,
+                        session_id=str(ss_id),
+                        auth=str(ticket.get("ss_auth") or "password"),
+                        has_jti=bool(ticket.get("ss_jti", True)),
+                        pw_digest=ticket.get("ss_pw"),
+                    )
+                    ss_exp = ticket.get("ss_exp")
+                    if not parent_ok or (isinstance(ss_exp, (int, float)) and ss_exp <= now):
+                        raise APIError("UNAUTHENTICATED", "主会话已失效，请重新登录 Studio", 401)
+                    if isinstance(ss_exp, (int, float)):
+                        max_age = min(max_age, max(1, int(ss_exp - now)))
+                session_claims: dict = {
+                    "uid": ticket["uid"],
+                    "aud": ticket["aud"],
+                    "purpose": "native-session",
+                    "iat": now,
+                    "exp": now + max_age,
+                }
+                if ss_id:
+                    session_claims["ss_id"] = str(ss_id)
+                    session_claims["ss_auth"] = str(ticket.get("ss_auth") or "password")
+                    session_claims["ss_jti"] = bool(ticket.get("ss_jti", True))
+                    if ticket.get("ss_pw") is not None:
+                        session_claims["ss_pw"] = ticket["ss_pw"]
+                token = sign_session(session_claims)
                 response = RedirectResponse("/", status_code=303)
                 is_https = native_url.startswith("https://")
-                response.set_cookie("studio_native", token, max_age=43200, secure=is_https, httponly=True, samesite="lax")
+                response.set_cookie("studio_native", token, max_age=max_age, secure=is_https, httponly=True, samesite="lax")
                 response.headers["Cache-Control"] = "no-store"
                 return await response(scope, receive, send)
 
@@ -394,7 +436,11 @@ class NativeGateway:
                 # Fail closed whenever an explicit Authorization header is present and invalid:
                 # never silently downgrade revoked/malformed Bearer keys into weak/local_open access.
                 raise APIError("UNAUTHENTICATED", "无效的 Authorization 凭据", 401)
-            owner = key["owner_id"] if key else identity(headers, request.cookies, native_url=native_url)
+            owner = (
+                key["owner_id"]
+                if key
+                else await asyncio.to_thread(identity, headers, request.cookies, native_url=native_url, store=repo.store)
+            )
             if not owner:
                 owner, weak_policy, cors_headers = await asyncio.to_thread(
                     self._resolve_weak_access, repo, scope, headers, route_token
@@ -819,7 +865,7 @@ class NativeGateway:
         try:
             repo = self.studio_app.state.repo
             native_url = native_config.public_url(repo)
-            owner = identity(ws.headers, ws.cookies, native_url=native_url)
+            owner = await asyncio.to_thread(identity, ws.headers, ws.cookies, native_url=native_url, store=repo.store)
             if owner:
                 check_origin(ws.headers, native_url=native_url)
             else:

@@ -359,3 +359,178 @@ def test_model_transfer_account_selection_supports_all_strategies(env):
         repo, owner, None, account_selection_strategy=STRATEGY_SMART, require_live_colab_creds=False
     )
     assert chosen_smart["account_id"] == "acc-2"
+
+
+def test_native_start_route_accepts_account_selection_strategy(env, monkeypatch):
+    _store, repo, owner = env
+    from app import native_routes
+    from app.common import current_user
+    from app.main import app
+    from fastapi.testclient import TestClient
+
+    captured: dict = {}
+
+    def fake_admit(_repo, _owner, body, idem_key):
+        captured["body"] = dict(body)
+        return {"id": "job-native-strat", "state": "queued", "warnings": []}
+
+    monkeypatch.setattr(native_routes.native, "admit", fake_admit)
+    prev_repo = getattr(app.state, "repo", None)
+    app.state.repo = repo
+    app.dependency_overrides[current_user] = lambda: {"id": owner}
+    try:
+        client = TestClient(app)
+        resp = client.post(
+            "/api/gpu/native/start",
+            json={"account_id": None, "account_selection_strategy": "max_balance", "spec": L4},
+            headers={"Idempotency-Key": "k-native-strat-1"},
+        )
+        assert resp.status_code == 202, resp.text
+        assert captured["body"]["account_selection_strategy"] == "max_balance"
+    finally:
+        app.dependency_overrides.pop(current_user, None)
+        if prev_repo is None:
+            delattr(app.state, "repo")
+        else:
+            app.state.repo = prev_repo
+
+
+def _attach_idle_lease(repo: Repository, owner: str, inst_id: str, aid: str, *, idle_deadline: float = 10_000.0):
+    lease_id = f"lease-{inst_id}"
+    repo.create(
+        "leases",
+        owner,
+        {
+            "instance_id": inst_id,
+            "account_id": aid,
+            "provider": "colab",
+            "state": "idle",
+            "handle": {"endpoint": f"m-{inst_id}"},
+            "idle_deadline_at": idle_deadline,
+            "deadline_epoch": idle_deadline,
+        },
+        record_id=lease_id,
+    )
+    repo.update(
+        "instances",
+        inst_id,
+        {
+            "lease_id": lease_id,
+            "retain_idle_minutes": 60,
+            "idle_deadline_at": idle_deadline,
+            "lifecycle": "retain",
+            "creation_fingerprint": "fp-1",
+        },
+        owner,
+    )
+
+
+def test_inspect_creation_api_admission_respects_max_balance(env):
+    _store, repo, owner = env
+    _add_account(repo, owner, "acc-high", "高余额", balance=200.0)
+    _add_account(repo, owner, "acc-low", "低余额", balance=50.0)
+    _add_active_instance(repo, owner, "acc-low", "inst-low", state="retained_idle")
+    _attach_idle_lease(repo, owner, "inst-low", "acc-low")
+
+    service = InstanceService(repo, clock=lambda: 1000.0)
+    smart_job = {
+        **_job(owner, "j-capi-smart", STRATEGY_SMART),
+        "auto_select_account": True,
+        "requested_account_id": None,
+        "creation_fingerprint": "fp-1",
+    }
+    assert service.inspect_creation_api_admission(smart_job, [])["status"] == "compatible_instance"
+
+    max_job = {
+        **_job(owner, "j-capi-max", STRATEGY_MAX_BALANCE),
+        "auto_select_account": True,
+        "requested_account_id": None,
+        "creation_fingerprint": "fp-1",
+    }
+    # Under max_balance, active instance on acc-low (50 CU) must NOT satisfy admission targeting acc-high (200 CU).
+    res = service.inspect_creation_api_admission(max_job, [])
+    assert res["status"] == "empty"
+
+
+def test_explicit_instance_id_overrides_max_balance_narrowing_in_preview_and_allocate(env):
+    _store, repo, owner = env
+    _add_account(repo, owner, "acc-high", "高余额", balance=200.0)
+    _add_account(repo, owner, "acc-low", "低余额", balance=50.0)
+    _add_active_instance(repo, owner, "acc-low", "inst-low", state="retained_idle")
+    _attach_idle_lease(repo, owner, "inst-low", "acc-low")
+
+    service = InstanceService(repo, clock=lambda: 1000.0)
+    preview = service.preview_creation_reuse(
+        owner,
+        project_id="proj-1",
+        provider="colab",
+        manifest={"requirements": {}},
+        creation_fingerprint="fp-1",
+        selected_spec=L4,
+        account_id=None,
+        account_selection_strategy=STRATEGY_MAX_BALANCE,
+        instance_id="inst-low",
+        lifecycle="save",
+        retain_idle_minutes=0,
+    )
+    assert preview["decision"] == "confirm_shorten"
+    assert preview["force_confirm"] is True
+    assert preview["target_instance"]["instance_id"] == "inst-low"
+    assert preview["shortens_lifetime"] is True
+
+    # Allocation with explicit requested_instance_id must also bypass max_balance account narrowing.
+    job = {
+        **_job(owner, "j-explicit-inst", STRATEGY_MAX_BALANCE),
+        "creation_fingerprint": "fp-1",
+        "requested_instance_id": "inst-low",
+        "execution_policy": {
+            "provider": "colab",
+            "account_id": None,
+            "account_selection_strategy": STRATEGY_MAX_BALANCE,
+            "instance_id": "inst-low",
+            "lifecycle": "smart",
+            "retain_idle_minutes": 15,
+            "max_runtime_minutes": 30,
+            "reuse_action": "auto",
+        },
+    }
+    alloc = service.allocate(job)
+    assert alloc["id"] == "inst-low"
+    assert alloc["account_id"] == "acc-low"
+
+
+def test_recovery_account_selection_enforces_project_scope(env):
+    store, repo, owner = env
+    _add_account(repo, owner, "acc-dead", "失效号", balance=10.0)
+    repo.update("accounts", "acc-dead", {"colab_auth_state": "reauth_required"}, owner)
+    _add_account(repo, owner, "acc-other-proj", "限制号", balance=250.0)
+    repo.update("accounts", "acc-other-proj", {"projects": ["proj-other"]}, owner)
+    _add_account(repo, owner, "acc-allowed", "允许号", balance=80.0)
+    repo.update("accounts", "acc-allowed", {"projects": ["proj-target"]}, owner)
+
+    with store.db_lock(), store.Session() as session:
+        picked = recovery._select_recovery_account(
+            repo,
+            session,
+            owner,
+            "acc-dead",
+            True,
+            POOL_CREATION,
+            500.0,
+            strategy=STRATEGY_SMART,
+            project_id="proj-target",
+        )
+        assert picked is not None
+        assert picked["account_id"] == "acc-allowed"
+
+
+def test_round_robin_includes_healthy_unsampled_account(env):
+    _store, repo, owner = env
+    _add_account(repo, owner, "acc-1", "已采样", balance=120.0)
+    _add_account(repo, owner, "acc-2", "新账号未采样", balance=None)
+
+    service = InstanceService(repo)
+    first = service.allocate(_job(owner, "j-rr-unsampled-1", STRATEGY_ROUND_ROBIN))
+    second = service.allocate(_job(owner, "j-rr-unsampled-2", STRATEGY_ROUND_ROBIN))
+    assert {first["account_id"], second["account_id"]} == {"acc-1", "acc-2"}
+

@@ -212,7 +212,6 @@ def _select_colab_account(
     from .repository import GpuAllocationCursorRow
 
     strategy = normalize_strategy(account_selection_strategy, default=DEFAULT_TRANSFER_STRATEGY)
-    busy_counts = active_instance_counts_from_rows(repo.list("instances", owner), provider=None)
     store = getattr(repo, "store", None)
     if store is not None and hasattr(store, "db_lock") and hasattr(store, "Session"):
         with store.db_lock(), store.Session.begin() as session:
@@ -228,9 +227,10 @@ def _select_colab_account(
                 id_of=_account_key,
                 cursor_model=GpuAllocationCursorRow,
                 advance_cursor=True,
-                active_counts=busy_counts,
+                active_counts=None,
             )
             return ordered[0]
+    busy_counts = active_instance_counts_from_rows(repo.list("instances", owner), provider=None)
     ordered = order_accounts_in_tx(
         None,
         candidates,
@@ -463,6 +463,22 @@ def _acquire_transfer_instance(
     _ensure_real_colab_enabled(provider_factory=provider_factory)
     cfg = normalize_transfer_settings(transfer_settings)
     requested_account_id = cfg["account_id"]
+    transfer_strategy = cfg["account_selection_strategy"]
+    max_balance_account_id: str | None = None
+    if not requested_account_id and transfer_strategy == "max_balance":
+        try:
+            max_balance_account_id = _account_key(
+                _select_colab_account(
+                    repo,
+                    owner,
+                    None,
+                    account_selection_strategy=transfer_strategy,
+                    clock=clock,
+                    require_live_colab_creds=require_live_colab_creds,
+                )
+            )
+        except ModelError:
+            max_balance_account_id = None
     now = clock()
     guard = CuGuardService(repo, clock)
     guard_state = guard.state(owner, fail_closed_on_sample_error=True)
@@ -482,8 +498,10 @@ def _acquire_transfer_instance(
         ):
             continue
         inst_account_id = str(inst.get("account_id") or "")
-        # If user pinned a different dedicated account, retire the old idle instance and open on the new one.
-        if requested_account_id and inst_account_id != requested_account_id:
+        # If user pinned a different dedicated account (or strict max_balance targets another account),
+        # retire the old idle instance and open on the target one.
+        required_account_id = requested_account_id or max_balance_account_id
+        if required_account_id and inst_account_id != required_account_id:
             if inst.get("state") == "retained_idle":
                 _mark_releasing(repo, owner, inst["id"], lease["id"], clock)
             continue

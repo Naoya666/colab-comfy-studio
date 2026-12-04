@@ -70,7 +70,7 @@ import {
   type FixedPromptSyncer,
   type PromptComposition,
 } from './lib/fixed-prompts';
-import { resolvePresetOverridesForManifest } from './lib/preset-utils';
+import { presetsForWorkflow, resolvePresetOverridesForManifest } from './lib/preset-utils';
 import {
   dependencyApi,
   libraryApi,
@@ -105,7 +105,19 @@ const tabIcons: Record<MainTab, typeof Sparkles> = {
 };
 const mobileLabels: Partial<Record<MainTab, string>> = { '原生 ComfyUI': '原生' };
 const terminalStates = new Set(['completed', 'succeeded', 'failed', 'failed_final', 'cancelled', 'cancelled_local', 'blocked']);
-const activeInstanceStates = new Set(['requested', 'allocating', 'preparing', 'ready', 'busy', 'retained_idle', 'transferring', 'releasing']);
+const activeInstanceStates = new Set([
+  'requested',
+  'allocating',
+  'preparing',
+  'ready',
+  'busy',
+  'retained_idle',
+  'transferring',
+  'releasing',
+  'quarantined',
+  'cleanup_pending',
+  'unknown',
+]);
 
 export default function App() {
   const desktop = useDesktopLayout();
@@ -118,6 +130,7 @@ export default function App() {
   const [authChecking, setAuthChecking] = useState(() => !isLoggedIn());
   const [manualLogout, setManualLogout] = useState(hasStudioLogout);
   const [tab, setTab] = useState<MainTab>(initialRoute.tab);
+  const closeGpuStatus = useCallback(() => setShowGpuStatus(false), []);
   const [assetsSubTab, setAssetsSubTab] = useState<AssetsSubTab>(initialRoute.assetsSubTab);
   const [settingsSection, setSettingsSection] = useState<SettingsSection>(initialRoute.settingsSection);
   const [pendingModelInspect, setPendingModelInspect] = useState<PendingWorkflowDependencyInspect | null>(null);
@@ -615,6 +628,7 @@ export default function App() {
       if (projectId && draftReady.current === `${projectId}:${workflowId}`) writeWorkflowDraft(projectId, workflowId, paramsRef.current);
       draftReady.current = '';
       setWorkflowId('');
+      setSelectedPresetId('');
       setManifest(null);
       setParams({});
     }
@@ -805,6 +819,7 @@ export default function App() {
   useEffect(() => {
     if (againJob && (againJob.resolved_params || againJob.params)) {
       const restored = { ...(againJob.resolved_params || againJob.params) };
+      setSelectedPresetId('');
       setModelId(String(againJob.model_id || ''));
       const workflow = workflows.find((item) => item.workflow_key === againJob.workflow_key && String(item.workflow_version) === String(againJob.workflow_version));
       if (workflow) {
@@ -1259,10 +1274,23 @@ export default function App() {
     return nextOverrides;
   }
 
-  const activeSelectedPreset = useMemo(
-    () => presets.find((p) => p.id === selectedPresetId) || null,
-    [presets, selectedPresetId],
+  const activeWorkflowObj = useMemo(
+    () => workflows.find((w) => w.id === workflowId) || null,
+    [workflows, workflowId],
   );
+  const activeSelectedPreset = useMemo(() => {
+    if (!selectedPresetId || !activeWorkflowObj) return null;
+    const allowed = presetsForWorkflow(presets, activeWorkflowObj, workflows);
+    return allowed.find((entry) => entry.preset.id === selectedPresetId)?.preset || null;
+  }, [presets, selectedPresetId, activeWorkflowObj, workflows]);
+
+  useEffect(() => {
+    if (!selectedPresetId || !activeWorkflowObj) return;
+    const allowed = presetsForWorkflow(presets, activeWorkflowObj, workflows);
+    if (!allowed.some((entry) => entry.preset.id === selectedPresetId)) {
+      setSelectedPresetId('');
+    }
+  }, [selectedPresetId, activeWorkflowObj, presets, workflows]);
 
   async function savePreset(name: string, includeMainPrompt: boolean) {
     if (!workflowId) return;
@@ -1339,6 +1367,13 @@ export default function App() {
     setParams((curr) => ({ ...curr, ...appliedOverrides }));
     if (preset.fixed_prompts) {
       updateFixedPrompts(normalizeFixedPromptConfig(preset.fixed_prompts), { immediate: true });
+    } else if (
+      fixedPromptsRef.current.positive.enabled
+      || fixedPromptsRef.current.negative.enabled
+      || fixedPromptsRef.current.positive.text
+      || fixedPromptsRef.current.negative.text
+    ) {
+      updateFixedPrompts(defaultFixedPromptConfig(), { immediate: true });
     }
     setSelectedPresetId(preset.id);
     if (droppedKeys.length > 0) {
@@ -1679,7 +1714,7 @@ export default function App() {
             accounts={accounts}
             onOpenAccounts={() => { setSettingsSection('accounts'); navigate('设置'); }}
             onToggle={toggleGpuStatus}
-            onClose={() => setShowGpuStatus(false)}
+            onClose={closeGpuStatus}
             onAction={handleGpuStatusAction}
           />
           <button
@@ -2101,6 +2136,7 @@ export default function App() {
             ) : (
               <ModelLibraryPage
                 accounts={accountsLoaded ? accounts : undefined}
+                balances={usage?.accounts}
                 pendingInspect={pendingModelInspect}
                 onConsumePendingInspect={() => setPendingModelInspect(null)}
               />

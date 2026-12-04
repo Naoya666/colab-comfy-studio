@@ -274,11 +274,8 @@ def order_accounts_in_tx(
         return [ranked[0]]
 
     if norm == STRATEGY_ROUND_ROBIN:
-        preferred = [item for item in items if bal_map.get(id_of(item)) is not None]
-        rest = [item for item in items if bal_map.get(id_of(item)) is None]
-        primary = preferred if preferred else items
-        rotated = _rotate_by_cursor(
-            primary,
+        return _rotate_by_cursor(
+            items,
             session=session,
             cursor_model=cursor_model,
             owner_id=owner_id,
@@ -288,7 +285,6 @@ def order_accounts_in_tx(
             utcnow_fn=utcnow_fn,
             set_row_fn=set_row_fn,
         )
-        return rotated + (rest if preferred else [])
 
     counts = (
         dict(active_counts)

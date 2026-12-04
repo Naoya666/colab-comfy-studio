@@ -437,6 +437,7 @@ export function NativeApiSettings({ accounts, balances }: { accounts: GpuAccount
                     defaultStrategy={DEFAULT_GPU_ACCOUNT_STRATEGY}
                     balances={balances}
                     invalidAccountLabel={invalidAccountBinding ? `${accounts.find(account => account.account_id === policy.account_id)?.alias || policy.account_id}（不可用）` : null}
+                    forceShowAutoOption={!effectiveAccountId && configuredAccounts.length === 0}
                   />
                 </select>
               </label>

@@ -164,16 +164,7 @@ export function ImageReverseModal({
     alive.current = true;
     const element = dialog.current;
     if (!element?.open) element?.showModal();
-    const selectedAccountLabel = provider === 'colab'
-    ? (effectiveAccount
-      ? (accounts.find((item) => item.account_id === effectiveAccount)?.alias || '指定账号')
-      : accountStrategyLabel(accountStrategy))
-    : '';
-  const reverseRetry = job?.allocation_retry ?? null;
-  const reverseRetryActive = Boolean(reverseRetry?.active && active);
-  const reverseRetryClockSec = Math.floor(clockMs / 1000);
-
-  return () => {
+    return () => {
       alive.current = false;
       element?.close();
       if (stageRef.current && !bound.current) void deleteReverseStage(stageRef.current.staged_image_id).catch(() => {});
@@ -185,22 +176,15 @@ export function ImageReverseModal({
     const controller = new AbortController();
     setCatalog(null);
     setError('');
-    void getReverseCatalog(provider, provider === 'colab' ? account : '', controller.signal, projectId).then((next) => {
+    const catalogAccount = provider === 'colab' ? effectiveAccount : '';
+    const catalogStrategy = provider === 'colab' && !effectiveAccount ? accountStrategy : undefined;
+    void getReverseCatalog(provider, catalogAccount, controller.signal, projectId, catalogStrategy).then((next) => {
       if (!controller.signal.aborted) setCatalog(next);
     }).catch((cause) => {
       if (!controller.signal.aborted) setError(apiMessage(cause));
     });
-    const selectedAccountLabel = provider === 'colab'
-    ? (effectiveAccount
-      ? (accounts.find((item) => item.account_id === effectiveAccount)?.alias || '指定账号')
-      : accountStrategyLabel(accountStrategy))
-    : '';
-  const reverseRetry = job?.allocation_retry ?? null;
-  const reverseRetryActive = Boolean(reverseRetry?.active && active);
-  const reverseRetryClockSec = Math.floor(clockMs / 1000);
-
-  return () => controller.abort();
-  }, [account, initialJob, projectId, provider]);
+    return () => controller.abort();
+  }, [accountStrategy, effectiveAccount, initialJob, projectId, provider]);
 
   useEffect(() => {
     setThumbError(false);
@@ -213,16 +197,7 @@ export function ImageReverseModal({
     if (!active) return;
     setClockMs(Date.now());
     const id = window.setInterval(() => setClockMs(Date.now()), 1000);
-    const selectedAccountLabel = provider === 'colab'
-    ? (effectiveAccount
-      ? (accounts.find((item) => item.account_id === effectiveAccount)?.alias || '指定账号')
-      : accountStrategyLabel(accountStrategy))
-    : '';
-  const reverseRetry = job?.allocation_retry ?? null;
-  const reverseRetryActive = Boolean(reverseRetry?.active && active);
-  const reverseRetryClockSec = Math.floor(clockMs / 1000);
-
-  return () => window.clearInterval(id);
+    return () => window.clearInterval(id);
   }, [active]);
 
   const generalNum = Number(general);
@@ -299,16 +274,7 @@ export function ImageReverseModal({
       if (live) timer = window.setTimeout(poll, 1800);
     }
     timer = window.setTimeout(poll, 900);
-    const selectedAccountLabel = provider === 'colab'
-    ? (effectiveAccount
-      ? (accounts.find((item) => item.account_id === effectiveAccount)?.alias || '指定账号')
-      : accountStrategyLabel(accountStrategy))
-    : '';
-  const reverseRetry = job?.allocation_retry ?? null;
-  const reverseRetryActive = Boolean(reverseRetry?.active && active);
-  const reverseRetryClockSec = Math.floor(clockMs / 1000);
-
-  return () => { live = false; window.clearTimeout(timer); };
+    return () => { live = false; window.clearTimeout(timer); };
   }, [active, jobId]);
 
   const captionModels = catalog?.models.filter((item) => item.output_styles.some((s) => NATURAL_LANGUAGE_STYLES.includes(s))) || [];
@@ -841,6 +807,12 @@ export function ImageReverseModal({
                   selectedStrategy={accountStrategy}
                   defaultStrategy={DEFAULT_GPU_ACCOUNT_STRATEGY}
                   balances={balances}
+                  invalidAccountLabel={
+                    effectiveAccount && !selectableAccounts.some((item) => item.account_id === effectiveAccount)
+                      ? `${accounts.find((item) => item.account_id === effectiveAccount)?.alias || effectiveAccount}（不可用）`
+                      : null
+                  }
+                  forceShowAutoOption={!effectiveAccount && selectableAccounts.length === 0}
                 />
               </select>
               {!effectiveAccount && showAutoStrategies && (

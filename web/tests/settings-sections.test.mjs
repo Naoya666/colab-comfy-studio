@@ -49,3 +49,14 @@ test('TelegramSettings and LocalStorageGovernance collapse long detail blocks wh
   assert.match(storage, /空间分类明细/);
   assert.match(storage, /数据库维护与快照/);
 });
+
+test('SettingsPage preserves visited sections, stabilizes GpuOrderSettings onSaved, and fixes ImgBed copy', () => {
+  const settings = read('src/pages/SettingsPage.tsx');
+  const gpuOrder = read('src/components/GpuOrderSettings.tsx');
+  const imgbed = read('src/components/ImgBedSettings.tsx');
+
+  assert.match(settings, /visitedSections/);
+  assert.match(settings, /handleGpuOrderSaved\s*=\s*useCallback/);
+  assert.match(gpuOrder, /onSavedRef\s*=\s*useRef\(onSaved\)/);
+  assert.doesNotMatch(imgbed, /在下方「安全空间清理」/);
+});

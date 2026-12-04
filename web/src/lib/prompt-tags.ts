@@ -106,27 +106,42 @@ function hasMatchingOuterPair(s: string, open: string, close: string): boolean {
   return depth === 0;
 }
 
-function countOuterWrappers(s: string, open: string, close: string): number {
+function peelOuterWrappers(s: string, open: string, close: string): { count: number; inner: string } {
   let cur = s;
   let count = 0;
   while (hasMatchingOuterPair(cur, open, close)) {
     count += 1;
     cur = cur.slice(1, -1).trim();
   }
-  return count;
+  return { count, inner: cur };
 }
+
+export function isLoraTag(content: string): boolean {
+  return /^<(?:lora|lyco|hypernet):[^>]+>$/i.test(String(content || '').trim());
+}
+
+const SINGLE_MUTED_RE = /^\/\*((?:(?!\*\/)[\s\S])*)\*\/$/;
+const COMFY_WEIGHT_RE = /^\(([\s\S]+?)\s*:\s*(-?\d*\.?\d+)\s*\)$/;
 
 /** 判断一整行是否为自然语言段落，避免被逗号拆成碎块。 */
 export function isProseLine(rawLine: string): boolean {
   let s = String(rawLine || '').trim();
   if (!s) return false;
-  const cm = /^\/\*([\s\S]*)\*\/$/.exec(s);
+  const cm = SINGLE_MUTED_RE.exec(s);
   if (cm) s = cm[1].trim();
   if (!s) return false;
 
   if (/^text\s*:/i.test(s)) return true;
   if (s.includes('::')) return false;
-  if (/^\([\s\S]+:-?\d*\.?\d+\)$/.test(s) && hasMatchingOuterPair(s, '(', ')')) return false;
+  if (COMFY_WEIGHT_RE.test(s) && hasMatchingOuterPair(s, '(', ')')) return false;
+
+  // 高逗号密度的短标签列表（如含缩写 "St. Louis" 或结尾颜文字 "..."）不应被误判为自然语言
+  const commaParts = s.includes(',') ? s.split(',').map((x) => x.trim()).filter(Boolean) : [];
+  if (commaParts.length >= 4) {
+    const avgLen = commaParts.reduce((acc, x) => acc + x.length, 0) / commaParts.length;
+    if (avgLen < 28) return false;
+  }
+
   // 多句英文/中英混合自然语言
   if (s.length >= 45 && /[.!?。！？]\s+[A-Z\u4e00-\u9fff]/.test(s)) return true;
   if (s.length >= 50 && /[.!?。！？]$/.test(s) && (s.includes(' ') || /[\u4e00-\u9fff]/.test(s))) return true;
@@ -135,17 +150,14 @@ export function isProseLine(rawLine: string): boolean {
   // 无逗号的长英文描述
   if (!s.includes(',') && s.length >= 40 && s.split(/\s+/).length >= 6) return true;
   // 含逗号但每个分段平均都很长的散文段
-  if (s.length >= 90) {
-    const parts = s.split(',').map((x) => x.trim()).filter(Boolean);
-    if (parts.length > 0) {
-      const avg = parts.reduce((acc, x) => acc + x.length, 0) / parts.length;
-      if (avg >= 38) return true;
-    }
+  if (s.length >= 90 && commaParts.length > 0) {
+    const avg = commaParts.reduce((acc, x) => acc + x.length, 0) / commaParts.length;
+    if (avg >= 38) return true;
   }
   return false;
 }
 
-function collapseBreaks(tokens: PromptToken[]): PromptToken[] {
+export function collapseBreaks(tokens: PromptToken[]): PromptToken[] {
   const out: PromptToken[] = [];
   let breakRun = 0;
   for (const item of tokens) {
@@ -162,18 +174,55 @@ function collapseBreaks(tokens: PromptToken[]): PromptToken[] {
   return out;
 }
 
+function hasClosingAhead(line: string, start: number, open: string, close: string, forbidComma = false): boolean {
+  let depth = 1;
+  let inComment = false;
+  for (let j = start + 1; j < line.length; j += 1) {
+    const c = line[j];
+    const n = line[j + 1];
+    if (!inComment && c === '\\' && n !== undefined) {
+      j += 1;
+      continue;
+    }
+    if (!inComment && c === '/' && n === '*') {
+      inComment = true;
+      j += 1;
+      continue;
+    }
+    if (inComment) {
+      if (c === '*' && n === '/') {
+        inComment = false;
+        j += 1;
+      }
+      continue;
+    }
+    if (forbidComma && c === ',') return false;
+    if (c === open) depth += 1;
+    else if (c === close) {
+      depth -= 1;
+      if (depth === 0) return true;
+    }
+  }
+  return false;
+}
+
 /** 将提示词文本拆分为 token 列表: tag / break / prose。 */
 export function splitPromptTags(value: string): PromptToken[] {
   const s = String(value ?? '').replace(/\r\n?/g, '\n');
   if (!s.trim()) return [];
   const out: PromptToken[] = [];
   let buf = '';
-  let depth = 0;
+  let parenDepth = 0;
+  let bracketDepth = 0;
+  let braceDepth = 0;
+  let angleDepth = 0;
   let wDepth = 0;
   let inComment = false;
   let inChoice = false;
   const openWeightRe = /^-?\d*\.?\d+::/;
   const lines = s.split('\n');
+
+  const anyDepth = () => parenDepth + bracketDepth + braceDepth + angleDepth;
 
   const flushBuf = () => {
     const t = buf.trim();
@@ -183,14 +232,14 @@ export function splitPromptTags(value: string): PromptToken[] {
 
   for (let li = 0; li < lines.length; li += 1) {
     const line = lines[li];
-    if (li > 0 && depth === 0 && wDepth === 0 && !inComment && !inChoice) {
+    if (li > 0 && anyDepth() === 0 && wDepth === 0 && !inComment && !inChoice) {
       flushBuf();
       out.push({ kind: 'break', raw: BREAK_TOKEN });
     } else if (li > 0) {
       buf += '\n';
     }
 
-    if (depth === 0 && wDepth === 0 && !inComment && !inChoice && isProseLine(line)) {
+    if (anyDepth() === 0 && wDepth === 0 && !inComment && !inChoice && isProseLine(line)) {
       flushBuf();
       const trimmed = line.trim();
       if (trimmed) out.push({ kind: 'prose', raw: trimmed });
@@ -231,10 +280,19 @@ export function splitPromptTags(value: string): PromptToken[] {
         continue;
       }
 
-      if ((ch >= '0' && ch <= '9') || ch === '.' || (ch === '-' && ((next >= '0' && next <= '9') || next === '.'))) {
+      // 仅在 token 起始或分隔符后才识别 NAI 权重前缀（避免 v2::style 误触发），且行内存在闭合 ::
+      const prevChar = i > 0 ? line[i - 1] : '';
+      const atWeightBoundary = i === 0 || /[\s,(\[{:]/.test(prevChar);
+      if (
+        atWeightBoundary
+        && ((ch >= '0' && ch <= '9') || ch === '.' || (ch === '-' && ((next >= '0' && next <= '9') || next === '.')))
+      ) {
         const m = openWeightRe.exec(line.slice(i));
         if (m) {
-          wDepth += 1;
+          const rest = line.slice(i + m[0].length);
+          if (rest.includes('::')) {
+            wDepth += 1;
+          }
           buf += m[0];
           i += m[0].length - 1;
           continue;
@@ -247,10 +305,16 @@ export function splitPromptTags(value: string): PromptToken[] {
         continue;
       }
 
-      if (ch === '(' || ch === '[' || ch === '{' || ch === '<') depth += 1;
-      else if (ch === ')' || ch === ']' || ch === '}' || ch === '>') depth = Math.max(0, depth - 1);
+      if (ch === '(' && hasClosingAhead(line, i, '(', ')')) parenDepth += 1;
+      else if (ch === ')' && parenDepth > 0) parenDepth -= 1;
+      else if (ch === '[' && hasClosingAhead(line, i, '[', ']')) bracketDepth += 1;
+      else if (ch === ']' && bracketDepth > 0) bracketDepth -= 1;
+      else if (ch === '{' && hasClosingAhead(line, i, '{', '}')) braceDepth += 1;
+      else if (ch === '}' && braceDepth > 0) braceDepth -= 1;
+      else if (ch === '<' && hasClosingAhead(line, i, '<', '>', true)) angleDepth += 1;
+      else if (ch === '>' && angleDepth > 0) angleDepth -= 1;
 
-      if (ch === ',' && depth === 0 && wDepth === 0 && !inChoice) {
+      if (ch === ',' && anyDepth() === 0 && wDepth === 0 && !inChoice) {
         flushBuf();
       } else {
         buf += ch;
@@ -283,7 +347,7 @@ export function joinPromptTags(tokens: PromptToken[]): string {
 export function parsePromptTag(raw: string): ParsedPromptTag {
   let s = String(raw || '').trim();
   let muted = false;
-  const cm = /^\/\*([\s\S]*)\*\/$/.exec(s);
+  const cm = SINGLE_MUTED_RE.exec(s);
   if (cm) {
     muted = true;
     s = cm[1].trim();
@@ -294,7 +358,7 @@ export function parsePromptTag(raw: string): ParsedPromptTag {
   let syntax: WeightSyntax = 'plain';
 
   let m: RegExpExecArray | null = null;
-  if (hasMatchingOuterPair(s, '(', ')') && (m = /^\(([\s\S]+):(-?\d*\.?\d+)\)$/.exec(s))) {
+  if (hasMatchingOuterPair(s, '(', ')') && (m = COMFY_WEIGHT_RE.exec(s))) {
     content = m[1].trim();
     weight = parseFloat(m[2]);
     syntax = 'comfy';
@@ -307,21 +371,44 @@ export function parsePromptTag(raw: string): ParsedPromptTag {
     weight = parseFloat(m[1]);
     syntax = 'nai';
   } else if (hasMatchingOuterPair(s, '{', '}')) {
-    const n = countOuterWrappers(s, '{', '}');
-    content = s.slice(n, s.length - n).trim();
-    weight = Number(Math.pow(1.05, n).toFixed(2));
-    syntax = 'brace';
-  } else if (hasMatchingOuterPair(s, '[', ']')) {
-    const n = countOuterWrappers(s, '[', ']');
-    content = s.slice(n, s.length - n).trim();
-    weight = Number(Math.pow(1 / 1.05, n).toFixed(2));
-    syntax = 'bracket';
-  } else if (hasMatchingOuterPair(s, '(', ')')) {
-    const n = countOuterWrappers(s, '(', ')');
-    const inner = s.slice(n, s.length - n).trim();
-    if (inner) {
+    const { count: n, inner } = peelOuterWrappers(s, '{', '}');
+    // 排除 Dynamic Prompts 语法 {cat|dog}
+    if (inner && !inner.includes('|')) {
       content = inner;
-      weight = Number(Math.pow(1.1, n).toFixed(2));
+      weight = Number(Math.pow(1.05, n).toFixed(2));
+      syntax = 'brace';
+    }
+  } else if (hasMatchingOuterPair(s, '[', ']')) {
+    const { count: n, inner } = peelOuterWrappers(s, '[', ']');
+    // 排除调度语法 [day:night:0.5]
+    if (inner && !inner.includes(':')) {
+      content = inner;
+      weight = Number(Math.pow(1 / 1.05, n).toFixed(2));
+      syntax = 'bracket';
+    }
+  } else if (hasMatchingOuterPair(s, '(', ')')) {
+    // 迭代剥离外层圆括号，支持 ((masterpiece:1.2)) 与 ( (foo) )
+    let cur = s;
+    let outerCount = 0;
+    while (hasMatchingOuterPair(cur, '(', ')')) {
+      const comfyMatch = COMFY_WEIGHT_RE.exec(cur);
+      if (comfyMatch) {
+        const innerVal = comfyMatch[1].trim();
+        const baseW = parseFloat(comfyMatch[2]);
+        if (innerVal && Number.isFinite(baseW)) {
+          content = innerVal;
+          weight = Number((baseW * Math.pow(1.1, outerCount)).toFixed(2));
+          syntax = 'comfy';
+          cur = '';
+          break;
+        }
+      }
+      outerCount += 1;
+      cur = cur.slice(1, -1).trim();
+    }
+    if (cur && syntax === 'plain' && outerCount > 0) {
+      content = cur;
+      weight = Number(Math.pow(1.1, outerCount).toFixed(2));
       syntax = 'paren_plain';
     }
   }
@@ -359,12 +446,31 @@ export function countMutedTags(text: string): number {
   return splitPromptTags(text).filter((item) => item.kind !== 'break' && parsePromptTag(item.raw).muted).length;
 }
 
-/** 生成提交专用: 剔除所有原位屏蔽注释标签，未包含注释时原样返回。 */
+/** 生成提交专用: 剔除所有原位屏蔽注释标签（含散文或混合标签内的行内注释），未包含注释时原样返回。 */
 export function stripMutedTags(text: string): string {
   const s = String(text ?? '');
   if (!hasMutedTags(s)) return s;
   const tokens = splitPromptTags(s);
-  const kept = tokens.filter((item) => item.kind === 'break' || !parsePromptTag(item.raw).muted);
+  const kept: PromptToken[] = [];
+  for (const item of tokens) {
+    if (item.kind === 'break') {
+      kept.push(item);
+      continue;
+    }
+    if (parsePromptTag(item.raw).muted) continue;
+    if (hasMutedTags(item.raw)) {
+      const cleaned = item.raw
+        .replace(/\/\*[\s\S]*?\*\//g, ' ')
+        .replace(/\s{2,}/g, ' ')
+        .replace(/\s+,/g, ',')
+        .replace(/,\s*,+/g, ',')
+        .replace(/^,\s*|\s*,$/g, '')
+        .trim();
+      if (cleaned) kept.push({ ...item, raw: cleaned });
+    } else {
+      kept.push(item);
+    }
+  }
   return joinPromptTags(collapseBreaks(kept));
 }
 
@@ -435,6 +541,11 @@ export function tidyCleanDedupe(text: string): TidyResult {
     let cleanRaw = tok.raw.trim();
     if (cleanContent !== p.content) {
       cleanRaw = formatPromptTag({ content: cleanContent, weight: p.weight, muted: p.muted });
+    }
+
+    if (/^BREAK$/.test(cleanContent)) {
+      kept.push({ ...tok, raw: cleanRaw });
+      continue;
     }
 
     const key = normKey(cleanContent);

@@ -239,13 +239,14 @@ def test_oidc_full_rs256_pkce_flow_and_session_recovery(monkeypatch):
         state = auth_qs["state"][0]
         recorded_nonce["value"] = auth_qs["nonce"][0]
 
-        # Verify state cookie is signed & HttpOnly.
-        state_cookie_name = f"__Host-studio_oidc_{state}"
+        # Verify state cookie is signed, HttpOnly, and uses the fixed bounded cookie name.
+        state_cookie_name = "__Host-studio_oidc"
         state_cookie = client.cookies.get(state_cookie_name)
         assert state_cookie
         assert "HttpOnly" in start.headers["set-cookie"] and "Secure" in start.headers["set-cookie"]
-        state_payload = read_session(state_cookie)
-        assert state_payload["purpose"] == "oidc-state"
+        state_envelope = read_session(state_cookie)
+        assert state_envelope["purpose"] == "oidc-states"
+        state_payload = next(item for item in state_envelope["items"] if item["state"] == state)
         expected_challenge = (
             base64.urlsafe_b64encode(hashlib.sha256(state_payload["cv"].encode("ascii")).digest())
             .decode("ascii")
@@ -568,3 +569,134 @@ def test_enrich_email_keeps_verification_bound_to_its_address(monkeypatch):
     assert oidc.is_identity_allowed(oidc._enrich_claims(claims, trusted))[0]
     for profile in ({**trusted, "email": "other@example.com"}, {"email_verified": True}):
         assert not oidc.is_identity_allowed(oidc._enrich_claims(claims, profile))[0]
+
+
+def test_oidc_bounds_state_cookies_and_next_length(monkeypatch):
+    _configure_oidc(monkeypatch, oidc_allowed_subs="owner-sub", oidc_allowed_emails="")
+    key, jwk = _generate_rsa_jwk()
+    _install_mock_idp(monkeypatch, jwks_provider=lambda: [jwk])
+    with TestClient(app, base_url="https://studio.example.com", follow_redirects=False) as client:
+        long_next = "/" + ("a" * 1024)
+        for _ in range(10):
+            res = client.get("/api/auth/oidc/login", params={"next": long_next})
+            assert res.status_code == 302
+        oidc_cookies = [name for name in client.cookies.keys() if "studio_oidc" in name]
+        assert oidc_cookies == ["__Host-studio_oidc"]
+        envelope = read_session(client.cookies.get("__Host-studio_oidc"))
+        assert envelope["purpose"] == "oidc-states"
+        assert len(envelope["items"]) <= 4
+        assert all(item["next"] == "/" for item in envelope["items"])
+
+
+def test_oidc_verifies_rs384_when_jwk_omits_optional_alg(monkeypatch):
+    _configure_oidc(monkeypatch, oidc_allowed_subs="owner-sub", oidc_allowed_emails="")
+    key, jwk = _generate_rsa_jwk()
+    jwk_no_alg = {k: v for k, v in jwk.items() if k != "alg"}
+    recorded_nonce = {}
+
+    def token_handler(_form):
+        now = int(time.time())
+        tok = jwt.encode(
+            {
+                "iss": settings.oidc_issuer_url,
+                "sub": "owner-sub",
+                "aud": settings.oidc_client_id,
+                "iat": now,
+                "exp": now + 300,
+                "nonce": recorded_nonce["value"],
+            },
+            key,
+            algorithm="RS384",
+            headers={"kid": jwk_no_alg["kid"]},
+        )
+        return httpx.Response(200, json={"id_token": tok})
+
+    _install_mock_idp(
+        monkeypatch,
+        jwks_provider=lambda: [jwk_no_alg],
+        token_handler=token_handler,
+        metadata={"id_token_signing_alg_values_supported": ["RS256", "RS384"]},
+    )
+    with TestClient(app, base_url="https://studio.example.com", follow_redirects=False) as client:
+        start = client.get("/api/auth/oidc/login")
+        qs = parse_qs(urlsplit(start.headers["location"]).query)
+        recorded_nonce["value"] = qs["nonce"][0]
+        cb = client.get("/api/auth/oidc/callback", params={"code": "c1", "state": qs["state"][0]})
+        assert cb.status_code == 303
+        assert cb.headers["location"] == "/"
+
+        now = int(time.time())
+        logout_tok = jwt.encode(
+            {
+                "iss": settings.oidc_issuer_url,
+                "sub": "owner-sub",
+                "aud": settings.oidc_client_id,
+                "iat": now,
+                "exp": now + 300,
+                "jti": "logout-rs384-1",
+                "events": {"http://schemas.openid.net/event/backchannel-logout": {}},
+            },
+            key,
+            algorithm="RS384",
+            headers={"kid": jwk_no_alg["kid"]},
+        )
+        bc = client.post("/api/auth/oidc/backchannel-logout", data={"logout_token": logout_tok})
+        assert bc.status_code == 200
+
+
+def test_password_rotation_and_clearing_revoke_existing_password_sessions(monkeypatch):
+    monkeypatch.setattr(settings, "session_secret", "test-session-secret-rotate")
+    monkeypatch.setattr(settings, "oidc_enabled", False)
+    monkeypatch.setattr(settings, "studio_password", "initial-secret-1")
+    with TestClient(app, base_url="https://studio.example.com") as client:
+        res = client.post("/api/auth/login", json={"password": "initial-secret-1"})
+        assert res.status_code == 200
+        tok = res.json()["access_token"]
+        headers = {"Authorization": f"Bearer {tok}"}
+        assert client.get("/api/me", headers=headers).status_code == 200
+
+        # Rotating STUDIO_PASSWORD invalidates existing password session immediately.
+        monkeypatch.setattr(settings, "studio_password", "rotated-secret-2")
+        assert client.get("/api/me", headers=headers).status_code == 401
+
+        # Clearing STUDIO_PASSWORD also invalidates existing password session.
+        monkeypatch.setattr(settings, "studio_password", "")
+        assert client.get("/api/me", headers=headers).status_code == 401
+
+
+def test_native_session_inherits_studio_ttl_and_revocation(monkeypatch):
+    from app.native_proxy import identity as native_identity
+    from app.studio_sessions import issue_studio_session
+
+    _configure_oidc(monkeypatch, oidc_session_max_age_seconds=900)
+    monkeypatch.setattr(settings, "native_comfy_url", "https://native.example.com")
+    key, jwk = _generate_rsa_jwk()
+    _install_mock_idp(monkeypatch, jwks_provider=lambda: [jwk])
+
+    with TestClient(app, base_url="https://studio.example.com", follow_redirects=False) as client:
+        now = int(time.time())
+        session_tok, _ = issue_studio_session(
+            app.state.store,
+            identity={"iss": settings.oidc_issuer_url, "sub": "owner-sub", "sid": "sid-native-1", "iat": now},
+        )
+        ticket_resp = client.post("/api/gpu/native/ticket", headers={"Authorization": f"Bearer {session_tok}"})
+        assert ticket_resp.status_code == 200
+        ticket = ticket_resp.json()["data"]["ticket"]
+
+        # Exchange handoff ticket on Native host -> studio_native cookie must inherit <= 900s expiry and ss_id.
+        exchange = client.post(
+            "https://native.example.com/_studio/session",
+            content=f"ticket={ticket}",
+            headers={"Origin": "https://studio.example.com", "Content-Type": "application/x-www-form-urlencoded"},
+        )
+        assert exchange.status_code == 303
+        native_cookie = exchange.cookies.get("studio_native")
+        assert native_cookie
+        native_payload = read_session(native_cookie)
+        assert native_payload["exp"] - native_payload["iat"] <= 900
+        assert native_identity({}, {"studio_native": native_cookie}, native_url="https://native.example.com", store=app.state.store) == "owner"
+
+        # Revoking parent Studio session immediately invalidates studio_native!
+        client.post("/api/auth/logout", headers={"Authorization": f"Bearer {session_tok}"})
+        assert native_identity({}, {"studio_native": native_cookie}, native_url="https://native.example.com", store=app.state.store) is None
+

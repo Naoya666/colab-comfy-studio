@@ -468,6 +468,7 @@ def submit(store, owner, workflow, params, *, key=None, idem=None, graph_hash=No
         if workflow["id"] not in versions:
             raise APIError("WORKFLOW_UNPUBLISHED", "发布版本已撤销或不可执行", 409)
         if warmup:
+            target_auto = bool(job.get("auto_select_account"))
             target_acct = job["execution_policy"].get("account_id")
             target_strategy = job["execution_policy"].get("account_selection_strategy") or "smart"
             for row in rows:
@@ -476,10 +477,10 @@ def submit(store, owner, workflow, params, *, key=None, idem=None, graph_hash=No
                     or (row.get("execution_policy") or {}).get("account_selection_strategy")
                     or "smart"
                 )
-                same_acct = (
-                    (not target_acct and bool(row.get("auto_select_account")) and row_strategy == target_strategy)
-                    or row.get("requested_account_id") == target_acct
-                )
+                if target_auto:
+                    same_acct = bool(row.get("auto_select_account")) and row_strategy == target_strategy
+                else:
+                    same_acct = (not row.get("auto_select_account")) and row.get("requested_account_id") == target_acct
                 row_initial_spec = row.get("initial_requested_spec") or row.get("requested_spec")
                 if (row.get("warmup") and row.get("creation_fingerprint") == job["creation_fingerprint"]
                         and same_acct
