@@ -511,9 +511,23 @@ def _job_matches_smoke(job: Mapping, workflow_id: str, row: Mapping, model: Mapp
     return legacy == current_identity
 
 
+_ACTIVE_SMOKE_STATES = frozenset({
+    "queued",
+    "validating",
+    "waiting_for_capacity",
+    "allocating",
+    "preparing",
+    "loading",
+    "running",
+    "uploading",
+    "cleaning_up",
+    "cleanup_pending",
+})
+
+
 def _reusable_smoke_job(repo: Repository, owner: str, workflow_id: str, row: Mapping, model: Mapping, signature: str):
     for job in repo.list("jobs", owner):
-        if job.get("state") not in {"queued", "running", "completed"}:
+        if job.get("state") not in (_ACTIVE_SMOKE_STATES | {"completed"}):
             continue
         if job.get("smoke_accepted") is True:
             continue
@@ -856,6 +870,7 @@ def real_smoke(
                     "params": copy.deepcopy(body.get("params", {})),
                     "resolved_seed": params.get("seed"),
                     "requested_spec": chosen_spec,
+                    "initial_requested_spec": chosen_spec,
                     "max_runtime_minutes": runtime,
                     "estimated_units": shown,
                     "unit_rate": rate,
@@ -1335,7 +1350,21 @@ def workflow_activation(
             and row.get("smoke_test_kind") == "real"
             and row.get("smoke_test_passed") is True
         )
-        states = {"completed": 1, "running": 2, "queued": 3, "failed": 4, "cancelled": 5}
+        states = {
+            "completed": 1,
+            "running": 2,
+            "preparing": 2,
+            "loading": 2,
+            "uploading": 2,
+            "queued": 3,
+            "validating": 3,
+            "waiting_for_capacity": 3,
+            "allocating": 3,
+            "cleaning_up": 3,
+            "cleanup_pending": 3,
+            "failed": 4,
+            "cancelled": 5,
+        }
         return 0 if accepted else states.get(job.get("state"), 6)
 
     # Prefer a successful pending artifact over a newer failed retry.  The
@@ -1366,7 +1395,7 @@ def workflow_activation(
             smoke_acceptance_state = "published" if published else "accepted"
         elif smoke_completed:
             smoke_acceptance_state = "pending"
-        elif smoke_state in {"queued", "running"}:
+        elif smoke_state in _ACTIVE_SMOKE_STATES:
             smoke_acceptance_state = "pending"
         else:
             smoke_acceptance_state = "failed"
@@ -1404,7 +1433,7 @@ def workflow_activation(
             "key": "real_smoke",
             "label": "真实 GPU 冒烟" if runtime_cap is None else f"真实 GPU 冒烟（≤{runtime_cap} 分钟）",
             "done": smoke_done or smoke_completed,
-            "running": smoke_state in {"queued", "running"},
+            "running": smoke_state in _ACTIVE_SMOKE_STATES,
             "failed": smoke_state == "failed",
         },
         {"key": "accept_smoke", "label": "验收冒烟结果", "done": smoke_done},
@@ -1414,6 +1443,8 @@ def workflow_activation(
         if not step["done"] and not step.get("running") and not step.get("failed"):
             step["next"] = True
             break
+    from .gpu.allocation_retry import public_allocation_retry
+
     standby_ephemeral_instance, transferable_other_instances = _activation_instance_hints(
         repo, user["id"], row.get("manifest"), now=time.time()
     )
@@ -1446,9 +1477,11 @@ def workflow_activation(
                 "state": smoke_state,
                 "error_code": smoke.get("error_code"),
                 "error_message": smoke.get("error_message"),
+                "cancel_requested": bool(smoke.get("cancel_requested")),
+                "allocation_retry": public_allocation_retry(smoke.get("allocation_retry")),
                 "acceptance_state": smoke_acceptance_state,
                 "max_runtime_minutes": smoke.get("max_runtime_minutes") or runtime_cap,
-                "reusable": bool(smoke_state in {"queued", "running", "completed"} and not smoke_accepted),
+                "reusable": bool((smoke_state in _ACTIVE_SMOKE_STATES or smoke_state == "completed") and not smoke_accepted),
             },
             "required_inputs": activation_inputs(row.get("manifest")),
             "smoke_job_completed": smoke_completed,

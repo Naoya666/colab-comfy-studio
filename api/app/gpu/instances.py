@@ -1734,10 +1734,11 @@ class InstanceService:
                     return self._claim_existing(
                         session, instance, job, account, key, stable_id, "requested_ephemeral_standby"
                     )
-                account = accounts[0] if requested_account else self._choose_account(session, accounts, owner_id, project_id)
-                return self._create_instance(
-                    session, job, account, key, stable_id, "requested_account" if requested_account else "round_robin"
+                account = self._select_create_account(
+                    session, accounts, owner_id, project_id, requested_account, retry_target_account
                 )
+                reason = "requested_account" if requested_account else ("allocation_retry" if retry_target_account else "round_robin")
+                return self._create_instance(session, job, account, key, stable_id, reason)
 
             # 2) Native pool: NEVER reuse creation/ephemeral instances, NEVER block others.
             if pool == POOL_NATIVE:

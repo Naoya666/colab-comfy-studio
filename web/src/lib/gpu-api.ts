@@ -714,7 +714,16 @@ export type WorkflowActivation = {
   workflow: { id: string; workflow_key: string; version: string; state: string; active: boolean };
   model: null | { model_id: string; review_approved: boolean; license_accepted: boolean; enabled: boolean; license?: string; source?: string };
   steps: ActivationStep[];
-  smoke: null | { job_id: string; project_id?: string | null; state: string; error_code?: string; error_message?: string; max_runtime_minutes?: number | null };
+  smoke: null | {
+    job_id: string;
+    project_id?: string | null;
+    state: string;
+    error_code?: string;
+    error_message?: string;
+    cancel_requested?: boolean;
+    allocation_retry?: AllocationRetryState | null;
+    max_runtime_minutes?: number | null;
+  };
   required_inputs?: ActivationInput[];
   smoke_job_completed: boolean;
   smoke_kind?: string;

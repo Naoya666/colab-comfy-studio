@@ -33,4 +33,13 @@ test('allocation retry copy helper and settings UI wiring', async () => {
   const creationApi = fs.readFileSync(path.join(root, 'src/pages/CreationApiPage.tsx'), 'utf8');
   assert.match(creationApi, /allocation_retry/);
   assert.match(creationApi, /停止排队/);
+
+  const reverseModal = fs.readFileSync(path.join(root, 'src/components/ImageReverseModal.tsx'), 'utf8');
+  assert.match(reverseModal, /allocation_retry/);
+  assert.match(reverseModal, /停止排队/);
+
+  const smokeActivation = fs.readFileSync(path.join(root, 'src/components/WorkflowActivation.tsx'), 'utf8');
+  assert.match(smokeActivation, /allocation_retry/);
+  assert.match(smokeActivation, /冒烟不切换显卡池/);
+  assert.match(smokeActivation, /停止排队/);
 });

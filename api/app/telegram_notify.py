@@ -1145,6 +1145,7 @@ def _pool_label(pool: str | None) -> str:
         "native": "原生 ComfyUI",
         "creation": "创作池",
         "ephemeral": "冒烟域",
+        "image_reverse": "图片反推",
     }.get(str(pool or ""), str(pool or "GPU"))
 
 

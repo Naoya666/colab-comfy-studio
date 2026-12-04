@@ -123,14 +123,49 @@ def _specs(repo, owner, provider, account):
     if not _real_enabled():
         raise APIError("REAL_GPU_DISABLED", "真实 Colab 算力未启用", 409)
     policy = _validate_allocation(repo, {"id": owner}, {"provider": provider, "account_id": account})
-    try:
-        adapter = GoogleColabProvider(repo, owner, account_id=policy.get("account_id"))
+    target_account = policy.get("account_id")
+    if target_account is not None:
         try:
-            return adapter.list_specs()
-        finally:
-            adapter.close()
-    except Exception as exc:
-        raise APIError("REVERSE_SPECS_UNAVAILABLE", "无法读取 Colab 可用算力规格，请检查账号授权", 409) from exc
+            adapter = GoogleColabProvider(repo, owner, account_id=target_account)
+            try:
+                return adapter.list_specs()
+            finally:
+                adapter.close()
+        except Exception as exc:
+            raise APIError("REVERSE_SPECS_UNAVAILABLE", "无法读取 Colab 可用算力规格，请检查账号授权", 409) from exc
+    from .admission import _eligible_colab_accounts
+
+    usable, _ = _eligible_colab_accounts(repo, owner)
+    account_ids = [row.get("account_id") or row["id"] for row in usable] or [None]
+    merged: list[dict] = []
+    seen: dict[tuple[str, str, str], int] = {}
+    last_exc: Exception | None = None
+    any_ok = False
+    for aid in account_ids:
+        try:
+            adapter = GoogleColabProvider(repo, owner, account_id=aid)
+            try:
+                items = adapter.list_specs() or []
+            finally:
+                adapter.close()
+            any_ok = True
+            for item in items:
+                try:
+                    k = spec_key(item)
+                    sig = (k["variant"], k["accelerator"], k["shape"])
+                except Exception:
+                    continue
+                if sig not in seen:
+                    seen[sig] = len(merged)
+                    merged.append(item)
+                elif item.get("eligible") is True and merged[seen[sig]].get("eligible") is not True:
+                    merged[seen[sig]] = item
+        except Exception as exc:
+            last_exc = exc
+            continue
+    if not any_ok:
+        raise APIError("REVERSE_SPECS_UNAVAILABLE", "无法读取 Colab 可用算力规格，请检查账号授权", 409) from last_exc
+    return merged
 
 
 def _compute_intent(value):
@@ -472,11 +507,16 @@ def submit(payload: dict, request: Request, idempotency_key: Annotated[str | Non
         "reuse_action": "reuse" if reuse else "new", "instance_id": body.target_instance_id,
         "confirm_lifetime_shortening": body.confirm_lifetime_shortening,
     }
+    user_auto_account = not reuse and not bool(body.account_id)
     admitted = {
         "provider": body.provider, "project_id": body.project_id, "job_kind": "image_reverse",
         "workflow_key": "tool/image-reverse", "workflow_version": "1.0.0", "model_id": body.model_key,
-        "execution_policy": policy, "account_id": account, "max_runtime_minutes": body.max_runtime_minutes,
+        "execution_policy": policy, "account_id": account,
+        "requested_account_id": None if user_auto_account else account,
+        "auto_select_account": user_auto_account,
+        "max_runtime_minutes": body.max_runtime_minutes,
         "instance_pool": POOL_NATIVE if borrowed else POOL_CREATION, "requested_spec": effective_key,
+        "initial_requested_spec": effective_key,
         "reverse_stage_id": str(body.staged_image_id), "reverse_request": reverse_request,
         "reverse_queue_deadline": time.time() + 86400, "generation_timeouts": not borrowed,
         "unit_rate": rate, "estimated_units": round(rate * body.max_runtime_minutes, 4) if rate is not None else None,

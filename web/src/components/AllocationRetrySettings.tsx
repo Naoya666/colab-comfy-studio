@@ -146,7 +146,7 @@ export function AllocationRetrySettings({
       aside={saved ? <span className={`pill ${saved.enabled ? 'solid' : ''}`}>{saved.enabled ? '已启用' : '已关闭'}</span> : undefined}
     >
       <p className="muted small">
-        遇到 Colab 503、分配超时或无可用卡时，自动等待旧租约安全释放后继续排队重试（同时作用于创作模式、原生 ComfyUI 及 API 自动开机）；遇到 429 限流立即停止以保护账号。
+        遇到 Colab 503、分配超时或无可用卡时，自动等待旧租约安全释放后继续排队重试（作用于创作模式、图片反推、真实冒烟、原生 ComfyUI 及 API 自动开机）；遇到 429 限流立即停止以保护账号。
       </p>
       {status && <p className="status" role="status">{status}</p>}
       {error && <p className="status error" role="alert">{error}</p>}
@@ -217,7 +217,7 @@ export function AllocationRetrySettings({
               })}
             </div>
             <p className="muted small">
-              重试时始终优先尝试本次所选 GPU，失败后再按「GPU 规格顺序表」从低到高轮询上方勾选的显卡。创作模式会自动过滤低于工作流默认最低规格的显卡；选择「自动选择账号」时会先轮换多账号、再切换显卡。
+              重试时始终优先尝试本次所选 GPU，失败后再按「GPU 规格顺序表」从低到高轮询上方勾选的显卡。创作模式会自动过滤低于工作流默认最低规格的显卡；图片反推仅支持向上切换高于本次所选的显卡；真实冒烟固定使用原工作流规格、不切换显卡池；选择「自动选择账号」时会先轮换多账号、再切换显卡。
             </p>
           </fieldset>
 

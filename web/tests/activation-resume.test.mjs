@@ -52,8 +52,8 @@ test('step decisions always use the refreshed activation snapshot', () => {
   assert.equal(getActivationStep(next, 'real_smoke')?.done, false);
 });
 
-test('queued and running smoke jobs are resumable and must not create another job', () => {
-  for (const state of ['queued', 'running']) {
+test('queued, retrying, and running smoke jobs are resumable and must not create another job', () => {
+  for (const state of ['queued', 'waiting_for_capacity', 'allocating', 'cleanup_pending', 'running']) {
     const current = snapshot({ smoke: { job_id: `job-${state}`, state } });
     assert.equal(hasExistingSmoke(current), true);
     assert.equal(isSmokePolling(current), true);

@@ -8,6 +8,7 @@ import {
   type ReverseSelection, type ReverseStage, type ReverseStyle, type ReverseSubmission, type ReverseTarget,
 } from '../lib/gpu-api';
 import { cancelGpuJob } from '../lib/gpu-api';
+import { formatAllocationRetryHeadline, formatRetrySpec } from '../lib/allocation-retry-copy';
 import { formatDuration } from '../lib/job-history';
 import { parseJsonPrompt } from '../lib/json-prompt';
 import { jobStageLabel, jobStateLabel } from '../lib/job-stage-rows';
@@ -141,7 +142,14 @@ export function ImageReverseModal({
     alive.current = true;
     const element = dialog.current;
     if (!element?.open) element?.showModal();
-    return () => {
+    const selectedAccountLabel = provider === 'colab'
+    ? (account ? (accounts.find((item) => item.account_id === account)?.alias || '指定账号') : '自动选号')
+    : '';
+  const reverseRetry = job?.allocation_retry ?? null;
+  const reverseRetryActive = Boolean(reverseRetry?.active && active);
+  const reverseRetryClockSec = Math.floor(clockMs / 1000);
+
+  return () => {
       alive.current = false;
       element?.close();
       if (stageRef.current && !bound.current) void deleteReverseStage(stageRef.current.staged_image_id).catch(() => {});
@@ -158,7 +166,14 @@ export function ImageReverseModal({
     }).catch((cause) => {
       if (!controller.signal.aborted) setError(apiMessage(cause));
     });
-    return () => controller.abort();
+    const selectedAccountLabel = provider === 'colab'
+    ? (account ? (accounts.find((item) => item.account_id === account)?.alias || '指定账号') : '自动选号')
+    : '';
+  const reverseRetry = job?.allocation_retry ?? null;
+  const reverseRetryActive = Boolean(reverseRetry?.active && active);
+  const reverseRetryClockSec = Math.floor(clockMs / 1000);
+
+  return () => controller.abort();
   }, [account, initialJob, provider]);
 
   useEffect(() => {
@@ -172,7 +187,14 @@ export function ImageReverseModal({
     if (!active) return;
     setClockMs(Date.now());
     const id = window.setInterval(() => setClockMs(Date.now()), 1000);
-    return () => window.clearInterval(id);
+    const selectedAccountLabel = provider === 'colab'
+    ? (account ? (accounts.find((item) => item.account_id === account)?.alias || '指定账号') : '自动选号')
+    : '';
+  const reverseRetry = job?.allocation_retry ?? null;
+  const reverseRetryActive = Boolean(reverseRetry?.active && active);
+  const reverseRetryClockSec = Math.floor(clockMs / 1000);
+
+  return () => window.clearInterval(id);
   }, [active]);
 
   const generalNum = Number(general);
@@ -249,7 +271,14 @@ export function ImageReverseModal({
       if (live) timer = window.setTimeout(poll, 1800);
     }
     timer = window.setTimeout(poll, 900);
-    return () => { live = false; window.clearTimeout(timer); };
+    const selectedAccountLabel = provider === 'colab'
+    ? (account ? (accounts.find((item) => item.account_id === account)?.alias || '指定账号') : '自动选号')
+    : '';
+  const reverseRetry = job?.allocation_retry ?? null;
+  const reverseRetryActive = Boolean(reverseRetry?.active && active);
+  const reverseRetryClockSec = Math.floor(clockMs / 1000);
+
+  return () => { live = false; window.clearTimeout(timer); };
   }, [active, jobId]);
 
   const captionModels = catalog?.models.filter((item) => item.output_styles.some((s) => NATURAL_LANGUAGE_STYLES.includes(s))) || [];
@@ -583,6 +612,13 @@ export function ImageReverseModal({
       ? `约 ${formatDuration(job.execution_seconds)}`
       : '暂无计时');
 
+  const selectedAccountLabel = provider === 'colab'
+    ? (account ? (accounts.find((item) => item.account_id === account)?.alias || '指定账号') : '自动选号')
+    : '';
+  const reverseRetry = job?.allocation_retry ?? null;
+  const reverseRetryActive = Boolean(reverseRetry?.active && active);
+  const reverseRetryClockSec = Math.floor(clockMs / 1000);
+
   return (
     <dialog
       ref={dialog}
@@ -740,7 +776,7 @@ export function ImageReverseModal({
         </label>}
 
         <details className="foldable">
-          <summary>算力与保留 · {provider === 'mock' ? '离线模拟' : 'Colab'}{chosenSpec ? ` · ${specName(chosenSpec.key)}` : ''} · {idle} 分钟</summary>
+          <summary>算力与保留 · {provider === 'mock' ? '离线模拟' : `Colab · ${selectedAccountLabel}`}{chosenSpec ? ` · ${specName(chosenSpec.key)}` : ''} · {idle} 分钟</summary>
           <div className={`foldContent ${styles.reverseGrid}`}>
             <label className="field">运行方式
               <select value={provider} onChange={(e) => { setProvider(e.target.value as Provider); setSpecIndex(''); }}>
@@ -809,9 +845,37 @@ export function ImageReverseModal({
 
       {job && !hasResult && <>
         <p role="status" className="small">
-          {jobStateLabel(job.state)}
-          {job.stage_detail ? ` · ${job.stage_detail}` : job.stage ? ` · ${jobStageLabel(job.stage)}` : ''}
+          {reverseRetryActive && reverseRetry
+            ? formatAllocationRetryHeadline(reverseRetry, reverseRetryClockSec)
+            : (
+              <>
+                {jobStateLabel(job.state)}
+                {job.stage_detail ? ` · ${job.stage_detail}` : job.stage ? ` · ${jobStageLabel(job.stage)}` : ''}
+              </>
+            )}
         </p>
+        {reverseRetryActive && reverseRetry && (
+          <div className={styles.reverseNotice} role="status" aria-label="反推自动排队抢卡状态">
+            <span>
+              已尝试 {reverseRetry.attempt ?? 1} 次（重试 {reverseRetry.retries_used ?? 0}/{reverseRetry.max_retries ?? 20}）
+              {reverseRetry.candidate_specs && reverseRetry.candidate_specs.length > 0 && (
+                <> · 候选显卡：{reverseRetry.candidate_specs.map((item) => formatRetrySpec(item)).join(' → ')}</>
+              )}
+              {reverseRetry.last_error_message ? ` · 上次：${reverseRetry.last_error_message}` : ''}
+            </span>
+            {reverseRetry.excluded_accounts && Object.keys(reverseRetry.excluded_accounts).length > 0 && (
+              <span className="muted small">
+                已移出异常账号：{Object.values(reverseRetry.excluded_accounts).map((item) => `${item.alias || '账号'}（${item.code || '异常'}）`).join('、')}
+              </span>
+            )}
+          </div>
+        )}
+        {reverseRetry && !reverseRetryActive && ['exhausted', 'aborted'].includes(reverseRetry.phase || '') && (
+          <div className={styles.reverseNotice} role="alert">
+            <strong>{reverseRetry.phase === 'exhausted' ? '自动排队抢卡已达重试上限' : '自动排队抢卡已停止'}</strong>
+            {reverseRetry.stop_reason && <span className="muted small">{reverseRetry.stop_reason}</span>}
+          </div>
+        )}
         <StageTimelineBar
           title="反推进度"
           items={timeline}
@@ -821,7 +885,7 @@ export function ImageReverseModal({
         />
         {active && <div className={styles.reverseActions}>
           <button className="button secondary" type="button" disabled={Boolean(busy) || job.cancel_requested === true} onClick={() => void cancel()}>
-            {job.cancel_requested ? '正在取消…' : '取消反推'}
+            {job.cancel_requested ? '正在取消…' : reverseRetryActive ? '停止排队' : '取消反推'}
           </button>
           <span className="muted small">关闭弹窗后可在任务页查看进度。</span>
         </div>}

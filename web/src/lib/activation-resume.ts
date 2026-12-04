@@ -22,7 +22,19 @@ export type ActivationResumeSnapshot = {
   [key: string]: unknown;
 };
 
-const ACTIVE_SMOKE_STATES = new Set(['pending', 'queued', 'running']);
+const ACTIVE_SMOKE_STATES = new Set([
+  'pending',
+  'queued',
+  'validating',
+  'waiting_for_capacity',
+  'allocating',
+  'preparing',
+  'loading',
+  'running',
+  'uploading',
+  'cleaning_up',
+  'cleanup_pending',
+]);
 const COMPLETED_SMOKE_STATES = new Set(['completed', 'succeeded', 'success']);
 const FAILED_SMOKE_STATES = new Set(['failed', 'cancelled', 'canceled', 'error']);
 

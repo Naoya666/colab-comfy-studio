@@ -989,9 +989,23 @@ def test_excluded_jobs_never_retry_and_native_auto_account_apis(monkeypatch):
             "owner",
             {"enabled": True, "gpu_pool": [T4_STD, L4_STD], "retry_interval_seconds": 30, "max_retries": 5},
         )
-        # 1) Smoke job is excluded from allocation retry
+        # 1) Smoke job IS eligible (fixed spec), whereas CPU prep and smoke standby reuse are excluded
         smoke = _make_creation_job(repo, spec=L4_STD, workflow_default=T4_STD, account_id="acc-a", system_smoke=True)
-        assert allocation_retry.is_retry_eligible_job(smoke) is False
+        assert allocation_retry.is_retry_eligible_job(smoke) is True
+        assert allocation_retry.build_candidate_specs(
+            store, "owner", smoke, allocation_retry.allocation_retry_settings(store, "owner")
+        ) == [L4_STD]
+        smoke_standby = {**smoke, "requested_instance_id": "inst-standby-1"}
+        assert allocation_retry.is_retry_eligible_job(smoke_standby) is False
+        prep_job = {
+            **smoke,
+            "system_smoke": False,
+            "model_id": "prep-model",
+            "workflow_key": "system/prep",
+            "prep": True,
+            "snapshot": {"prep": True},
+        }
+        assert allocation_retry.is_retry_eligible_job(prep_job) is False
 
         # 2) Explicit reuse job is excluded
         reuse_job = _make_creation_job(
@@ -1220,5 +1234,493 @@ def test_excluded_account_never_reused_when_retry_target_disabled(monkeypatch):
         assert done2["state"] == "loading"
         assert done2["account_id"] == remaining_healthy
         assert events == [(first_failed, "L4:SHAPE_STANDARD"), (remaining_healthy, "L4:SHAPE_STANDARD")]
+    finally:
+        store.engine.dispose()
+
+
+def test_smoke_allocation_retry_never_switches_gpu_pool(monkeypatch):
+    store, repo = _make_store()
+    monkeypatch.delenv("STUDIO_OFFLINE_TEST", raising=False)
+    monkeypatch.setenv("GPU_REAL_ENABLED", "1")
+    try:
+        clock = FakeClock(4_000.0)
+        _add_account(repo, "acc-a", "主号A")
+        _add_account(repo, "acc-b", "小号B")
+        allocation_retry.save_allocation_retry_settings(
+            store,
+            "owner",
+            {
+                "enabled": True,
+                "gpu_pool": [T4_STD, L4_STD, A100_STD],
+                "retry_interval_seconds": 15,
+                "max_retries": 3,
+            },
+        )
+
+        # Workflow smoke job targeting L4 on pinned acc-a
+        smoke_job, _ = repo.create_job(
+            "owner",
+            {"project_id": "proj-smoke", "model_id": "model-1", "workflow_key": "wf/smoke", "workflow_version": "1.0.0"},
+            "idem-workflow-smoke-retry",
+        )
+        smoke_job = repo.update(
+            "jobs",
+            smoke_job["id"],
+            {
+                "project_id": "proj-smoke",
+                "provider": "colab",
+                "instance_pool": "ephemeral",
+                "account_id": "acc-a",
+                "requested_account_id": "acc-a",
+                "execution_policy": {"provider": "colab", "account_id": "acc-a", "lifecycle": "save"},
+                "model_id": "model-1",
+                "workflow_key": "wf/smoke",
+                "workflow_version": "1.0.0",
+                "workflow_smoke": True,
+                "system_smoke": False,
+                "requested_spec": {"key": L4_STD},
+                "initial_requested_spec": {"key": L4_STD},
+                "max_runtime_minutes": 10,
+                "snapshot": {
+                    "workflow_smoke": True,
+                    "system_smoke": False,
+                    "manifest": {
+                        "compute_spec": L4_STD,
+                        "compute_requirements": {},
+                        "parameters": {},
+                        "state": "published",
+                        "reviewed": True,
+                    },
+                    "bound_graph": {},
+                    "resolved_params": {},
+                    "api_graph": {},
+                    "dependency_lock": {},
+                },
+            },
+            "owner",
+        )
+        cfg = allocation_retry.allocation_retry_settings(store, "owner")
+        assert allocation_retry.is_retry_eligible_job(smoke_job) is True
+        assert allocation_retry.build_candidate_specs(store, "owner", smoke_job, cfg) == [L4_STD]
+
+        events: list[tuple[str, str]] = []
+        outcomes = [
+            {
+                "error": ColabError(
+                    "HTTP 503 unavailable",
+                    error_code="colab_upstream_unavailable",
+                    category="upstream",
+                    phase="assign_post",
+                    http_status=503,
+                    remote_state_unknown=False,
+                )
+            },
+            {"ok": True},
+        ]
+        providers: dict[str, ScriptedColabProvider] = {}
+
+        def provider_factory(job):
+            aid = job.get("account_id") or "acc-a"
+            if aid not in providers:
+                providers[aid] = ScriptedColabProvider(
+                    aid,
+                    eligible_by_account={"acc-a": [T4_STD, L4_STD, A100_STD], "acc-b": [T4_STD, L4_STD, A100_STD]},
+                    outcomes=outcomes,
+                    events=events,
+                    deleted_handles=[],
+                    clock=clock,
+                )
+            return providers[aid]
+
+        scheduler = Scheduler(
+            repo,
+            provider_factory=provider_factory,
+            executor_factory=lambda job: MockGPUExecutor(),
+            config=GpuConfig(enabled=True, real_enabled=True),
+            clock=clock,
+        )
+        done = _drive_scheduler(scheduler, repo, smoke_job["id"], clock, stop_states={"loading", "failed"})
+        assert done["state"] == "loading"
+        # Must stay strictly on acc-a and L4 without ever switching to T4 or A100 or acc-b
+        assert events == [("acc-a", "L4:SHAPE_STANDARD"), ("acc-a", "L4:SHAPE_STANDARD")]
+        assert done["allocation_retry"]["phase"] == "succeeded"
+        assert done["allocation_retry"]["retries_used"] == 1
+        assert done["allocation_retry"]["candidate_specs"] == [L4_STD]
+    finally:
+        store.engine.dispose()
+
+
+def test_reverse_allocation_retry_upward_pool_rotation_and_staged_image_preserved(tmp_path, monkeypatch):
+    from app import reverse_stage
+
+    store, repo = _make_store()
+    monkeypatch.delenv("STUDIO_OFFLINE_TEST", raising=False)
+    monkeypatch.setenv("GPU_REAL_ENABLED", "1")
+    monkeypatch.setenv("STUDIO_DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(reverse_stage.settings, "data_dir", tmp_path, raising=False)
+    try:
+        clock = FakeClock(5_000.0)
+        _add_account(repo, "acc-a", "主号A")
+        _add_account(repo, "acc-b", "小号B")
+        allocation_retry.save_allocation_retry_settings(
+            store,
+            "owner",
+            {
+                "enabled": True,
+                "gpu_pool": [T4_STD, L4_STD, A100_STD],
+                "retry_interval_seconds": 15,
+                "max_retries": 5,
+            },
+        )
+        cfg = allocation_retry.allocation_retry_settings(store, "owner")
+
+        # 1) Candidate specs for reverse: strictly upward from selected GPU (T4 filtered out when L4 selected)
+        rev_probe = {
+            "provider": "colab",
+            "job_kind": "image_reverse",
+            "model_id": "qwen3-vl-8b-instruct-q4",
+            "instance_pool": "creation",
+            "requested_spec": L4_STD,
+            "initial_requested_spec": L4_STD,
+            "execution_policy": {"provider": "colab", "account_id": None, "reuse_action": "new"},
+            "reverse_request": {
+                "model_key": "qwen3-vl-8b-instruct-q4",
+                "target_mode": "create_new",
+                "borrowed_native": False,
+                "effective_spec": L4_STD,
+            },
+        }
+        assert allocation_retry.is_retry_eligible_job(rev_probe) is True
+        assert allocation_retry.build_candidate_specs(store, "owner", rev_probe, cfg) == [L4_STD, A100_STD]
+
+        # 2) CPU WD14 reverse job is excluded (must NEVER escalate free CPU to paid GPU pool)
+        cpu_spec = {"variant": "VARIANT_CPU", "accelerator": "NONE", "shape": "SHAPE_STANDARD"}
+        rev_cpu = {
+            **rev_probe,
+            "model_id": "wd14-swinv2-v3",
+            "requested_spec": cpu_spec,
+            "initial_requested_spec": cpu_spec,
+            "reverse_request": {**rev_probe["reverse_request"], "model_key": "wd14-swinv2-v3", "effective_spec": cpu_spec},
+        }
+        assert allocation_retry.is_retry_eligible_job(rev_cpu) is False
+
+        # 3) Reverse reuse/borrowed-native jobs are excluded
+        rev_reuse = {
+            **rev_probe,
+            "execution_policy": {"provider": "colab", "account_id": "acc-a", "reuse_action": "reuse", "instance_id": "inst-1"},
+            "reverse_request": {**rev_probe["reverse_request"], "target_mode": "reuse_instance"},
+        }
+        assert allocation_retry.is_retry_eligible_job(rev_reuse) is False
+        rev_borrowed = {
+            **rev_probe,
+            "instance_pool": "native",
+            "reverse_request": {**rev_probe["reverse_request"], "borrowed_native": True},
+        }
+        assert allocation_retry.is_retry_eligible_job(rev_borrowed) is False
+
+        # 4) End-to-end reverse retry: auto-account rotates acc-a -> acc-b on L4, then escalates UP to A100,
+        #    while preserving the staged input image across failed allocation attempts!
+        from PIL import Image
+        import io
+
+        buf = io.BytesIO()
+        Image.new("RGB", (64, 64), (120, 80, 200)).save(buf, format="PNG")
+        staged = reverse_stage.stage_image(store, "owner", "upload", buf.getvalue())
+        stage_id = staged["staged_image_id"]
+
+        rev_job, _ = repo.create_job(
+            "owner",
+            {"kind": "image_reverse", "project_id": "proj-rev"},
+            "idem-rev-retry-e2e",
+            admitted={
+                "provider": "colab",
+                "project_id": "proj-rev",
+                "job_kind": "image_reverse",
+                "workflow_key": "tool/image-reverse",
+                "workflow_version": "1.0.0",
+                "model_id": "qwen3-vl-8b-instruct-q4",
+                "execution_policy": {
+                    "provider": "colab",
+                    "account_id": None,
+                    "lifecycle": "smart",
+                    "retain_idle_minutes": 15,
+                    "max_runtime_minutes": 15,
+                    "reuse_action": "new",
+                    "instance_id": None,
+                },
+                "account_id": None,
+                "requested_account_id": None,
+                "auto_select_account": True,
+                "max_runtime_minutes": 15,
+                "instance_pool": "creation",
+                "requested_spec": L4_STD,
+                "initial_requested_spec": L4_STD,
+                "reverse_stage_id": stage_id,
+                "reverse_request": {
+                    "model_key": "qwen3-vl-8b-instruct-q4",
+                    "output_style": "english_detailed",
+                    "target_mode": "create_new",
+                    "target_instance_id": None,
+                    "requested_spec_intent": L4_STD,
+                    "effective_spec": L4_STD,
+                    "borrowed_native": False,
+                },
+                "reverse_queue_deadline": clock.now + 86400,
+                "generation_timeouts": True,
+                "unit_rate": 0.1,
+                "estimated_units": 1.5,
+                "cu_accounting_mode": "session_proportional",
+                "snapshot": {"image_reverse": True, "schema_spec": None},
+            },
+            before_insert=lambda session, row: reverse_stage.bind_stage(session, row, stage_id),
+        )
+
+        events: list[tuple[str, str]] = []
+        outcomes = [
+            {
+                "error": ColabError(
+                    "HTTP 503 unavailable",
+                    error_code="colab_upstream_unavailable",
+                    category="upstream",
+                    phase="assign_post",
+                    http_status=503,
+                    remote_state_unknown=False,
+                )
+            },
+            {
+                "error": ColabError(
+                    "HTTP 503 unavailable",
+                    error_code="colab_upstream_unavailable",
+                    category="upstream",
+                    phase="assign_post",
+                    http_status=503,
+                    remote_state_unknown=False,
+                )
+            },
+            {"ok": True},
+        ]
+        providers: dict[str, ScriptedColabProvider] = {}
+
+        def provider_factory(job):
+            aid = job.get("account_id") or "acc-a"
+            if aid not in providers:
+                providers[aid] = ScriptedColabProvider(
+                    aid,
+                    eligible_by_account={"acc-a": [T4_STD, L4_STD, A100_STD], "acc-b": [T4_STD, L4_STD, A100_STD]},
+                    outcomes=outcomes,
+                    events=events,
+                    deleted_handles=[],
+                    clock=clock,
+                )
+            return providers[aid]
+
+        scheduler = Scheduler(
+            repo,
+            provider_factory=provider_factory,
+            executor_factory=lambda job: MockGPUExecutor(),
+            config=GpuConfig(enabled=True, real_enabled=True),
+            clock=clock,
+        )
+        done = _drive_scheduler(scheduler, repo, rev_job["id"], clock, stop_states={"running", "failed"})
+        assert done["state"] == "running"
+        assert events == [
+            ("acc-a", "L4:SHAPE_STANDARD"),
+            ("acc-b", "L4:SHAPE_STANDARD"),
+            ("acc-a", "A100:SHAPE_STANDARD"),
+        ]
+        assert done["reverse_request"]["effective_spec"] == A100_STD
+        assert done["allocation_retry"]["phase"] == "succeeded"
+        assert done["allocation_retry"]["retries_used"] == 2
+        # Staged image MUST still exist on disk until terminal completion/failure!
+        assert len(reverse_stage.read_job_image(store, done)) > 0
+
+        # 5) When a reverse retry aborts on 429, staged image IS cleaned up on final failure!
+        staged2 = reverse_stage.stage_image(store, "owner", "upload", buf.getvalue())
+        stage_id2 = staged2["staged_image_id"]
+        rev_job2, _ = repo.create_job(
+            "owner",
+            {"kind": "image_reverse", "project_id": "proj-rev"},
+            "idem-rev-retry-429",
+            admitted={
+                "provider": "colab",
+                "project_id": "proj-rev",
+                "job_kind": "image_reverse",
+                "workflow_key": "tool/image-reverse",
+                "workflow_version": "1.0.0",
+                "model_id": "qwen3-vl-8b-instruct-q4",
+                "execution_policy": {"provider": "colab", "account_id": "acc-a", "reuse_action": "new"},
+                "account_id": "acc-a",
+                "requested_account_id": "acc-a",
+                "auto_select_account": False,
+                "max_runtime_minutes": 15,
+                "instance_pool": "creation",
+                "requested_spec": L4_STD,
+                "initial_requested_spec": L4_STD,
+                "reverse_stage_id": stage_id2,
+                "reverse_request": {
+                    "model_key": "qwen3-vl-8b-instruct-q4",
+                    "output_style": "english_detailed",
+                    "target_mode": "create_new",
+                    "effective_spec": L4_STD,
+                    "borrowed_native": False,
+                },
+                "reverse_queue_deadline": clock.now + 86400,
+                "snapshot": {"image_reverse": True, "schema_spec": None},
+            },
+            before_insert=lambda session, row: reverse_stage.bind_stage(session, row, stage_id2),
+        )
+        events.clear()
+        outcomes[:] = [
+            {
+                "error": ColabError(
+                    "HTTP 429 rate limited",
+                    error_code="colab_rate_limited",
+                    category="rate_limit",
+                    phase="assign_post",
+                    http_status=429,
+                    remote_state_unknown=False,
+                )
+            }
+        ]
+        failed2 = _drive_scheduler(scheduler, repo, rev_job2["id"], clock, stop_states={"failed", "running"})
+        assert failed2["state"] == "failed"
+        assert failed2["allocation_retry"]["phase"] == "aborted"
+        with pytest.raises(APIError):
+            reverse_stage.read_job_image(store, failed2)
+    finally:
+        store.engine.dispose()
+
+
+def test_workflow_activation_exposes_retrying_smoke_and_reverse_specs_multi_account(monkeypatch):
+    from types import SimpleNamespace
+    from app import review_routes, reverse_routes
+    from app.gpu.specs import spec_id
+
+    store, repo = _make_store()
+    monkeypatch.delenv("STUDIO_OFFLINE_TEST", raising=False)
+    monkeypatch.setenv("GPU_REAL_ENABLED", "1")
+    try:
+        _add_account(repo, "acc-a", "主号A")
+        _add_account(repo, "acc-b", "小号B")
+
+        # 1) Multi-account auto-select reverse _specs merges specs from usable accounts instead of legacy slot
+        queried_accounts: list[str | None] = []
+
+        class FakeProvider:
+            def __init__(self, _repo, _owner, *, account_id=None):
+                self.account_id = account_id
+                queried_accounts.append(account_id)
+
+            def list_specs(self):
+                if self.account_id == "acc-a":
+                    return [{"key": T4_STD, "eligible": True, "name": "T4"}]
+                if self.account_id == "acc-b":
+                    return [{"key": L4_STD, "eligible": True, "name": "L4"}]
+                raise RuntimeError("legacy slot has no credential")
+
+            def close(self):
+                pass
+
+        monkeypatch.setattr(reverse_routes, "GoogleColabProvider", FakeProvider)
+        monkeypatch.setattr(
+            "app.admission._eligible_colab_accounts",
+            lambda _repo, _owner, **kwargs: ([{"account_id": "acc-a"}, {"account_id": "acc-b"}], []),
+        )
+        specs = reverse_routes._specs(repo, "owner", "colab", None)
+        assert set(queried_accounts) == {"acc-a", "acc-b"}
+        assert {spec_id(item) for item in specs} == {"T4:SHAPE_STANDARD", "L4:SHAPE_STANDARD"}
+
+        # 2) Workflow activation treats a smoke job in waiting_for_capacity as active/reusable and exposes allocation_retry
+        model = repo.create(
+            "models",
+            "owner",
+            {
+                "model_id": "model-smoke-1",
+                "source": "https://huggingface.co/example/model",
+                "license": "apache-2.0",
+                "review_approved": True,
+                "license_accepted": True,
+                "enabled": True,
+                "revision": "rev-1",
+            },
+        )
+        wf = repo.create(
+            "workflows",
+            "owner",
+            {
+                "model_id": model["model_id"],
+                "workflow_key": "wf/test-smoke",
+                "workflow_version": "1.0.0",
+                "state": "validated",
+                "active": False,
+                "review_approved": True,
+                "sha256": "wf-sha-1",
+                "manifest": {
+                    "compute_spec": L4_STD,
+                    "parameters": {},
+                    "max_runtime_minutes": 10,
+                    "dependencies": {
+                        "comfyui_commit": "a" * 40,
+                        "weight_files": [],
+                    },
+                },
+            },
+        )
+        smoke_job, _ = repo.create_job(
+            "owner",
+            {"project_id": "proj-1", "workflow_key": "wf/test-smoke"},
+            "idem-act-smoke-retry",
+        )
+        sig = review_routes._smoke_compatibility_signature(wf["id"], wf, model["revision"])
+        repo.update(
+            "jobs",
+            smoke_job["id"],
+            {
+                "project_id": "proj-1",
+                "state": "waiting_for_capacity",
+                "target_workflow_id": wf["id"],
+                "target_model_id": model["model_id"],
+                "workflow_key": "wf/test-smoke",
+                "workflow_version": "1.0.0",
+                "workflow_smoke": True,
+                "smoke_compatibility_signature": sig,
+                "max_runtime_minutes": 10,
+                "snapshot": {
+                    "workflow_smoke": True,
+                    "target_workflow_id": wf["id"],
+                    "target_model_id": model["model_id"],
+                    "workflow_sha256": "wf-sha-1",
+                    "model_revision": "rev-1",
+                },
+                "allocation_retry": {
+                    "enabled": True,
+                    "active": True,
+                    "phase": "waiting",
+                    "attempt": 2,
+                    "retries_used": 1,
+                    "max_retries": 20,
+                    "next_retry_at": 9999.0,
+                    "candidate_specs": [L4_STD],
+                    "next_spec": L4_STD,
+                    "next_account_id": "acc-a",
+                    "next_account_alias": "主号A",
+                },
+            },
+            "owner",
+        )
+        req = SimpleNamespace(state=SimpleNamespace(request_id="req-act-1"))
+        res = review_routes.workflow_activation(wf["id"], req, {"id": "owner", "role": "admin"}, store)
+        payload = res.body
+        import json as _json
+
+        body = _json.loads(payload)["data"]
+        smoke_step = next(s for s in body["steps"] if s["key"] == "real_smoke")
+        assert smoke_step["running"] is True
+        assert smoke_step["failed"] is False
+        assert body["smoke"]["state"] == "waiting_for_capacity"
+        assert body["smoke"]["reusable"] is True
+        assert body["smoke"]["acceptance_state"] == "pending"
+        assert body["smoke"]["allocation_retry"]["active"] is True
+        assert body["smoke"]["allocation_retry"]["candidate_specs"] == [L4_STD]
     finally:
         store.engine.dispose()

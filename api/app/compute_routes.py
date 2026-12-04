@@ -239,6 +239,7 @@ def cuda_smoke(body: dict, request: Request, user=Depends(current_user), st=Depe
                     "workflow_version": 1,
                     "snapshot": snapshot,
                     "requested_spec": eligible[0],
+                    "initial_requested_spec": eligible[0],
                     "max_runtime_minutes": raw["max_runtime_minutes"],
                     "estimated_units": raw["max_runtime_minutes"] * rate if rate is not None else None,
                     "unit_rate": rate,

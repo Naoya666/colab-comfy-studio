@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
-  acceptGpuWorkflowSmoke, ApiError, apiMessage, getGpuComputeSpecs, getGoogleAccounts, getReferenceAssets, getWorkflowActivation,
+  acceptGpuWorkflowSmoke, ApiError, apiMessage, cancelGpuJob, getGpuComputeSpecs, getGoogleAccounts, getReferenceAssets, getWorkflowActivation,
   publishGpuWorkflow, realSmokeGpuWorkflow, reviewGpuModel, reviewGpuWorkflow, uploadAsset, validateGpuWorkflow, getGpuJob,
   type ActivationInput, type ComputeSpec, type GalleryAsset, type GpuWorkflow, type WorkflowActivation,
 } from '../lib/gpu-api';
@@ -9,6 +9,7 @@ import {
   isSmokeCompleted, isSmokePolling, missingActivationInputs, shouldAcceptSmoke, shouldCreateSmoke, smokeIdempotencyKey,
   terminalSmokeJobId, type ActivationWatch,
 } from '../lib/activation-resume';
+import { formatAllocationRetryHeadline, formatRetrySpec } from '../lib/allocation-retry-copy';
 import { resolveGpuCheckRequest, selectEligibleColabGpuSpec } from '../lib/colab-check';
 import styles from '../gpu.module.css';
 import { JobHistoryDetails, type JobHistoryDetailRecord } from './JobHistoryDetails';
@@ -25,8 +26,12 @@ function runtimeText(minutes: number | null): string {
 
 function smokeStateText(state: string, minutes: number | null): string {
   const limit = minutes === null ? '' : `，最长 ${Number.isInteger(minutes) ? minutes : minutes.toFixed(1)} 分钟`;
-  if (state === 'queued' || state === 'pending') return `冒烟任务已在队列中${limit}`;
-  if (state === 'running') return `冒烟任务正在运行${limit}`;
+  if (state === 'queued' || state === 'pending' || state === 'validating') return `冒烟任务已在队列中${limit}`;
+  if (state === 'waiting_for_capacity') return `冒烟任务正在排队等待 GPU 算力${limit}`;
+  if (state === 'allocating') return `冒烟任务正在申请 GPU 实例${limit}`;
+  if (state === 'preparing' || state === 'loading') return `冒烟任务正在准备运行环境与模型${limit}`;
+  if (state === 'running' || state === 'uploading') return `冒烟任务正在运行${limit}`;
+  if (state === 'cleaning_up' || state === 'cleanup_pending') return '冒烟任务正在核验并清理旧租约';
   if (state === 'completed' || state === 'succeeded' || state === 'success') return '冒烟任务已完成，可直接验收';
   return `冒烟任务状态：${state}`;
 }
@@ -53,6 +58,8 @@ export function WorkflowActivationPanel({
   const [error, setError] = useState('');
   const [standbyStaleError, setStandbyStaleError] = useState('');
   const [busy, setBusy] = useState(false);
+  const [cancelling, setCancelling] = useState(false);
+  const [retryClockSec, setRetryClockSec] = useState(() => Math.floor(Date.now() / 1000));
   const [consent, setConsent] = useState(false);
   const [retainAfterSmoke, setRetainAfterSmoke] = useState(false);
   const [accountId, setAccountId] = useState('');
@@ -86,13 +93,20 @@ export function WorkflowActivationPanel({
     token: number,
   ): Promise<WorkflowActivation | null> => {
     let snapshot = initial;
-    let announcedState = '';
+    let announcedKey = '';
     const minutes = getSmokeRuntimeMinutes(snapshot);
     while (isCurrent(token)) {
       const state = String(snapshot.smoke?.state || '').toLowerCase();
-      if (state && state !== announcedState) {
-        announcedState = state;
-        say(smokeStateText(state, minutes), token);
+      const retry = snapshot.smoke?.allocation_retry;
+      const announceKey = retry?.active
+        ? `retry:${retry.phase || ''}:${retry.attempt ?? 1}:${retry.retries_used ?? 0}`
+        : `state:${state}`;
+      if (state && announceKey !== announcedKey) {
+        announcedKey = announceKey;
+        const line = retry?.active
+          ? formatAllocationRetryHeadline(retry)
+          : smokeStateText(state, minutes);
+        if (line) say(line, token);
       }
       if (isSmokeCompleted(snapshot) || ['failed', 'cancelled', 'canceled', 'error'].includes(state)) {
         return snapshot;
@@ -316,6 +330,33 @@ export function WorkflowActivationPanel({
   const missing = missingActivationInputs(requiredInputs, inputs);
   const smokeProjectId = data?.smoke?.project_id || '';
   const smokeElsewhere = Boolean(existingSmoke && smokeProjectId && projectId && smokeProjectId !== projectId);
+  const smokeRetry = data?.smoke?.allocation_retry ?? null;
+  const smokePolling = isSmokePolling(data);
+  const smokeRetryActive = Boolean(smokeRetry?.active && smokePolling);
+  const smokeRetryWaiting = Boolean(smokeRetryActive && smokeRetry?.phase === 'waiting' && smokeRetry?.next_retry_at);
+
+  useEffect(() => {
+    if (!smokeRetryWaiting) return;
+    setRetryClockSec(Math.floor(Date.now() / 1000));
+    const timer = window.setInterval(() => setRetryClockSec(Math.floor(Date.now() / 1000)), 1000);
+    return () => window.clearInterval(timer);
+  }, [smokeRetryWaiting]);
+
+  async function handleCancelSmoke() {
+    const jobId = data?.smoke?.job_id;
+    if (!jobId || cancelling) return;
+    setCancelling(true);
+    setError('');
+    try {
+      await cancelGpuJob(jobId);
+      say('已提交停止冒烟请求，正在等待确认…');
+      await refresh(executionRef.current);
+    } catch (err) {
+      setError(apiMessage(err));
+    } finally {
+      setCancelling(false);
+    }
+  }
 
   async function uploadFor(input: ActivationInput, file: File) {
     if (!projectId) {
@@ -442,6 +483,26 @@ export function WorkflowActivationPanel({
           </button>
         </div>
       ) : null}
+      {smokeRetryActive && smokeRetry ? (
+        <div className={styles.notice} role="status" aria-label="冒烟自动排队抢卡状态">
+          <p className="small">
+            <strong>{formatAllocationRetryHeadline(smokeRetry, retryClockSec)}</strong>
+          </p>
+          <p className="muted small">
+            已尝试 {smokeRetry.attempt ?? 1} 次（重试 {smokeRetry.retries_used ?? 0}/{smokeRetry.max_retries ?? 20}）
+            {smokeRetry.current_spec || smokeRetry.next_spec ? ` · 固定规格：${formatRetrySpec(smokeRetry.next_spec || smokeRetry.current_spec)}（冒烟不切换显卡池）` : ''}
+            {smokeRetry.last_error_message ? ` · 上次：${smokeRetry.last_error_message}` : ''}
+          </p>
+        </div>
+      ) : null}
+      {smokeRetry && !smokeRetryActive && ['exhausted', 'aborted'].includes(smokeRetry.phase || '') ? (
+        <div className={styles.notice} role="alert">
+          <p className="small">
+            <strong>{smokeRetry.phase === 'exhausted' ? '自动排队抢卡已达重试上限' : '自动排队抢卡已停止'}</strong>
+          </p>
+          {smokeRetry.stop_reason ? <p className="muted small">{smokeRetry.stop_reason}</p> : null}
+        </div>
+      ) : null}
       {error ? <p className={styles.errorText}>{error}</p> : null}
       {log.length ? (
         <details className="foldable" open>
@@ -466,6 +527,18 @@ export function WorkflowActivationPanel({
       {historyError ? <p role="alert" className={styles.errorText}>{historyError}</p> : null}
       {history ? <section aria-label="持久任务详情"><JobHistoryDetails job={history} /></section> : null}
       <div className="actions">
+        {smokePolling && data?.smoke?.job_id ? (
+          <button
+            className="button secondary"
+            type="button"
+            disabled={cancelling || data.smoke.cancel_requested === true}
+            onClick={() => void handleCancelSmoke()}
+          >
+            {data.smoke.cancel_requested || cancelling
+              ? '正在停止…'
+              : smokeRetryActive ? '停止排队' : '取消冒烟'}
+          </button>
+        ) : null}
         {terminalSmokeJobId(data) ? <button className="button secondary" type="button" disabled={historyBusy} onClick={() => {
           const jobId = terminalSmokeJobId(data);
           if (!jobId) return;

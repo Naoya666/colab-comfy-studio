@@ -332,9 +332,19 @@ class SchedulerReverseMixin:
 
     def _reverse_cleanup(self, job, lease):
         """Return (updated job, handled). Creation jobs keep their normal CU cleanup."""
-        self._reverse_delete_input(job)
         owner = job["owner_id"]
         native = borrowed_native(job)
+        final_state = job.get("cleanup_final_state") or job.get("requested_outcome") or "failed"
+        retry_pending = False
+        if not native and final_state == "failed" and not job.get("recovery_plan_id"):
+            from . import allocation_retry
+
+            retry_pending = bool(
+                allocation_retry.is_retry_eligible_job(job)
+                and allocation_retry.allocation_retry_settings(self.db_store, owner).get("enabled")
+            )
+        if not retry_pending:
+            self._reverse_delete_input(job)
         execution = job.get("execution_id")
         confirmed = not execution or job.get("reverse_execution_exited") is True
         if not confirmed and lease and lease.get("handle") and lease.get("state") != "deleted":
@@ -352,7 +362,7 @@ class SchedulerReverseMixin:
             ), True
         if not native and not confirmed and lease and not gone:
             self._update("leases", lease["id"], {"force_stop": True}, owner)
-        if confirmed and not job.get("reverse_execution_exited"):
+        if confirmed and not retry_pending and not job.get("reverse_execution_exited"):
             ended = self.clock()
             seconds = max(0, ended - float(job.get("execution_started_at") or ended))
             patch = {"reverse_execution_exited": True, "execution_ended_at": ended, "execution_seconds": seconds}

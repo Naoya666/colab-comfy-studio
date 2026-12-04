@@ -1,7 +1,9 @@
 """Auto-queue GPU allocation retry policy, candidate matrix, and atomic retry deferral.
 
-Covers initial allocation failures (before a runtime becomes ready) across both
-Native ComfyUI and Creation pools (including Creation API / Native API auto-start).
+Covers initial allocation failures (before a runtime becomes ready) across
+Native ComfyUI, Creation pools (including Creation API / Native API auto-start),
+Image Reverse (new GPU instances, upward GPU pool switching), and Real Smoke
+(workflow/system smoke, fixed GPU spec without pool switching).
 """
 
 from __future__ import annotations
@@ -26,6 +28,7 @@ from .rates import length_factor, minute_rate, mode_param
 from .repository import GpuAccountRow, GpuCredentialRow, GpuEventRow, GpuExecutionRow, GpuJobRow, GpuLeaseRow
 from .specs import (
     check_requirements,
+    compare_specs,
     gpu_spec_order_settings,
     is_below_workflow_default,
     spec_id,
@@ -64,6 +67,7 @@ GLOBAL_FATAL_CODES = frozenset({
     "gpu_lease_missing",
     "gpu_execution_prepare_failed",
     "creation_lease_unavailable",
+    "reverse_stage_queue_timeout",
 })
 
 CREDENTIAL_FATAL_CODES = frozenset({
@@ -237,8 +241,47 @@ def is_auto_account_job(job: Mapping[str, Any]) -> bool:
     return not bool(requested)
 
 
+def is_reverse_job(job: Mapping[str, Any]) -> bool:
+    return isinstance(job, Mapping) and job.get("job_kind") == "image_reverse"
+
+
+def is_smoke_job(job: Mapping[str, Any]) -> bool:
+    if not isinstance(job, Mapping):
+        return False
+    snapshot = job.get("snapshot") if isinstance(job.get("snapshot"), Mapping) else {}
+    return bool(
+        job.get("workflow_smoke") is True
+        or snapshot.get("workflow_smoke") is True
+        or job.get("system_smoke") is True
+        or snapshot.get("system_smoke") is True
+        or job.get("model_id") == "system-cuda-smoke"
+        or job.get("workflow_key") == "system/cuda-smoke"
+    )
+
+
+def _notification_pool(job: Mapping[str, Any]) -> str:
+    if is_reverse_job(job):
+        return "image_reverse"
+    return job_pool(job)
+
+
+def _is_gpu_requested_spec(job: Mapping[str, Any]) -> bool:
+    policy = job.get("execution_policy") if isinstance(job.get("execution_policy"), Mapping) else {}
+    snapshot = job.get("snapshot") if isinstance(job.get("snapshot"), Mapping) else {}
+    manifest = snapshot.get("manifest") if isinstance(snapshot.get("manifest"), Mapping) else {}
+    raw = (
+        job.get("initial_requested_spec")
+        or job.get("requested_spec")
+        or policy.get("compute_spec")
+        or manifest.get("compute_spec")
+    )
+    if raw is None:
+        return True
+    return _normalize_spec_dict(raw) is not None
+
+
 def is_retry_eligible_job(job: Mapping[str, Any]) -> bool:
-    if not isinstance(job, Mapping) or job.get("job_kind") == "image_reverse":
+    if not isinstance(job, Mapping):
         return False
     policy = job.get("execution_policy") if isinstance(job.get("execution_policy"), Mapping) else {}
     provider = job.get("provider") or policy.get("provider") or "mock"
@@ -251,16 +294,25 @@ def is_retry_eligible_job(job: Mapping[str, Any]) -> bool:
     if job.get("allocation_confirmed_ready") is True:
         return False
     pool = job_pool(job)
-    if pool not in {POOL_NATIVE, POOL_CREATION}:
-        return False
     if pool == POOL_EPHEMERAL:
+        if not is_smoke_job(job):
+            return False
+    elif pool not in {POOL_NATIVE, POOL_CREATION}:
+        return False
+    if is_reverse_job(job):
+        req = job.get("reverse_request") if isinstance(job.get("reverse_request"), Mapping) else {}
+        if req.get("borrowed_native") is True or req.get("target_mode") == "reuse_instance":
+            return False
+        if not _is_gpu_requested_spec(job):
+            return False
+    elif not _is_gpu_requested_spec(job):
         return False
     reuse_action = str(policy.get("reuse_action") or job.get("reuse_action") or "auto")
     if reuse_action == "reuse":
         return False
     if job.get("requested_instance_id") or policy.get("instance_id"):
         return False
-    if job.get("selection_reason") in {"reuse_idle", "requested_instance"}:
+    if job.get("selection_reason") in {"reuse_idle", "requested_instance", "requested_ephemeral_standby"}:
         return False
     return True
 
@@ -313,7 +365,10 @@ def build_candidate_specs(
 ) -> list[dict[str, str]]:
     """Build ordered candidate GPU list: [selected_spec, *(gpu_pool sorted low->high by GPU order table)].
 
-    In creation pool, any pool spec below workflow default or failing compute_requirements is filtered out.
+    - Smoke jobs (workflow_smoke / system_smoke): NEVER switch GPU pool; only retry the selected spec.
+    - Image reverse jobs: upward-only GPU pool switching (strictly higher than selected spec in GPU order table)
+      filtered by reverse model hardware eligibility.
+    - Creation pool: any pool spec below workflow default or failing compute_requirements is filtered out.
     """
     order_table = gpu_spec_order_settings(store, owner_id)["ordered_specs"]
     policy = job.get("execution_policy") if isinstance(job.get("execution_policy"), Mapping) else {}
@@ -327,6 +382,9 @@ def build_candidate_specs(
         or manifest.get("compute_spec")
     )
     initial = _normalize_spec_dict(initial_raw)
+    if is_smoke_job(job):
+        return [initial] if initial else []
+
     initial_sid = spec_id(initial) if initial else None
 
     pool_raw = cfg.get("gpu_pool") or []
@@ -347,9 +405,21 @@ def build_candidate_specs(
     ordered_rest = [entry[2] for entry in rest_entries]
 
     pool = job_pool(job)
+    reverse = is_reverse_job(job)
+    reverse_models: list[dict[str, Any]] = []
+    if reverse:
+        from .reverse_models import MODELS, check_reverse_models_compute_eligibility, reverse_job_model_keys
+
+        reverse_models = [MODELS[k] for k in reverse_job_model_keys(job) if k in MODELS]
+
     candidates: list[dict[str, str]] = [initial] if initial else []
     for candidate in ordered_rest:
-        if pool == POOL_CREATION and manifest:
+        if reverse:
+            if initial is not None and compare_specs(candidate, initial, order_table) != "higher":
+                continue
+            if reverse_models and not check_reverse_models_compute_eligibility(reverse_models, {"key": candidate})[0]:
+                continue
+        elif pool == POOL_CREATION and manifest:
             if is_below_workflow_default(manifest, candidate, order_table):
                 continue
             try:
@@ -436,7 +506,8 @@ def _resolve_candidate_accounts_in_tx(
             and (colab_connected is None or aid in colab_connected)
         )
     else:
-        pinned = job.get("requested_account_id") or job.get("account_id")
+        policy = job.get("execution_policy") if isinstance(job.get("execution_policy"), Mapping) else {}
+        pinned = job.get("requested_account_id") or job.get("account_id") or policy.get("account_id")
         if not isinstance(pinned, str) or not pinned or pinned in excluded_ids:
             raw_ids = []
         else:
@@ -672,7 +743,7 @@ def mark_succeeded(
             job["owner_id"],
             succeeded=True,
             job_id=job["id"],
-            pool=job_pool(job),
+            pool=_notification_pool(job),
             spec=state.get("current_spec") or actual_spec,
             account_label=state.get("current_account_alias") or state.get("current_account_id"),
             retries_used=max(int(state.get("retries_used") or 0), int(state.get("attempt") or 1) - 1),
@@ -749,6 +820,13 @@ def _recalculate_cost_fields(repo, owner_id: str, jdata: Mapping[str, Any], next
     if pool == POOL_NATIVE:
         rate = minute_rate({"key": next_spec}, fallback_rate=cfg.unit_rate)
         return {"unit_rate": rate}
+    if is_reverse_job(jdata) or jdata.get("system_smoke") is True or (
+        isinstance(jdata.get("snapshot"), Mapping) and jdata["snapshot"].get("system_smoke") is True
+    ):
+        rate = minute_rate({"key": next_spec}, fallback_rate=cfg.unit_rate)
+        cap = int(jdata.get("max_runtime_minutes") or cfg.max_runtime_minutes)
+        units = round(rate * cap, 4) if rate is not None else None
+        return {"unit_rate": rate, "estimated_units": units}
     manifest = (jdata.get("snapshot") or {}).get("manifest") if isinstance(jdata.get("snapshot"), Mapping) else {}
     manifest = manifest if isinstance(manifest, Mapping) else {}
     params = (jdata.get("snapshot") or {}).get("resolved_params") or jdata.get("params") or {}
@@ -926,7 +1004,7 @@ def maybe_defer_allocation_retry(
                 owner_id,
                 succeeded=False,
                 job_id=job_row.id,
-                pool=job_pool(jdata),
+                pool=_notification_pool(jdata),
                 retries_used=retries_used,
                 max_retries=max_retries,
                 reason=stop_reason,
@@ -1086,6 +1164,9 @@ def maybe_defer_allocation_retry(
             "gpu_diagnostics",
             "account_id",
             "account_alias_snapshot",
+            "reverse_execution_exited",
+            "execution_ended_at",
+            "execution_seconds",
         ):
             jdata.pop(field, None)
 
@@ -1103,6 +1184,11 @@ def maybe_defer_allocation_retry(
             snapshot["manifest"] = manifest
         else:
             snapshot["runtime_compute_spec"] = copy.deepcopy(next_spec)
+
+        if is_reverse_job(jdata) and isinstance(jdata.get("reverse_request"), Mapping):
+            rev_req = copy.deepcopy(dict(jdata["reverse_request"]))
+            rev_req["effective_spec"] = copy.deepcopy(next_spec)
+            jdata["reverse_request"] = rev_req
 
         cost_patch = _recalculate_cost_fields(repo, owner_id, jdata, next_spec)
         state.update(
@@ -1249,7 +1335,7 @@ def revalidate_before_allocation(
                 owner_id,
                 succeeded=False,
                 job_id=job_row.id,
-                pool=job_pool(jdata),
+                pool=_notification_pool(jdata),
                 retries_used=int(state.get("retries_used") or 0),
                 max_retries=state.get("max_retries"),
                 reason=stop_reason,
@@ -1314,6 +1400,11 @@ def revalidate_before_allocation(
             snapshot["manifest"] = manifest
         else:
             snapshot["runtime_compute_spec"] = copy.deepcopy(next_spec)
+
+        if is_reverse_job(jdata) and isinstance(jdata.get("reverse_request"), Mapping):
+            rev_req = copy.deepcopy(dict(jdata["reverse_request"]))
+            rev_req["effective_spec"] = copy.deepcopy(next_spec)
+            jdata["reverse_request"] = rev_req
 
         cost_patch = _recalculate_cost_fields(repo, owner_id, jdata, next_spec)
         state.update(

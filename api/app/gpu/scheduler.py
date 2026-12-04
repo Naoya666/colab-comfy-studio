@@ -266,10 +266,11 @@ class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin, SchedulerRevers
             runtime = self._effective_runtime(job)
             self._check_cu(job)
             provider = self._provider(job)
-            from .allocation_retry import allocation_retry_settings
+            from .allocation_retry import allocation_retry_settings, is_retry_eligible_job
 
             retry_enabled = bool(
                 job.get("owner_id")
+                and is_retry_eligible_job(job)
                 and allocation_retry_settings(self.db_store, job["owner_id"]).get("enabled")
             )
             if (
@@ -2159,7 +2160,16 @@ class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin, SchedulerRevers
             return "stale"
         if status == "missing":
             if is_reverse(job_snapshot):
-                self._reverse_delete_input(job_snapshot)
+                from . import allocation_retry
+
+                keep_for_retry = bool(
+                    job_snapshot.get("owner_id")
+                    and not job_snapshot.get("recovery_plan_id")
+                    and allocation_retry.is_retry_eligible_job(job_snapshot)
+                    and allocation_retry.allocation_retry_settings(self.db_store, job_snapshot["owner_id"]).get("enabled")
+                )
+                if not keep_for_retry:
+                    self._reverse_delete_input(job_snapshot)
             borrowed_job_id = lease.get("reverse_borrow_job_id")
             if borrowed_job_id:
                 reverse_job = self._get("jobs", borrowed_job_id, owner)
@@ -2191,7 +2201,16 @@ class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin, SchedulerRevers
                 if current.get("state") == "waiting_for_capacity":
                     return current
                 final_state = current.get("cleanup_final_state") or "failed"
-                self._record_usage(current, lease, self.clock())
+                fresh_lease = self._get("leases", lease["id"], job["owner_id"]) or lease
+                self._record_usage(current, fresh_lease, self.clock())
+                if final_state == "failed" and not current.get("recovery_plan_id"):
+                    from . import allocation_retry
+
+                    deferred_alloc = allocation_retry.maybe_defer_allocation_retry(
+                        self.store, current, fresh_lease, self.clock()
+                    )
+                    if deferred_alloc is not None:
+                        return deferred_alloc
                 return self._finish_cleanup(current, final_state, "GPU cleanup completed")
         if not (lease or {}).get("force_stop"):
             job = self._trusted_plugin_cleanup(job, lease)
