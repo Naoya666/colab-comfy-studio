@@ -1,5 +1,19 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Activity, ArrowLeftRight, ArrowUpRight, FolderKanban, Loader2, MemoryStick, RefreshCw, Trash2 } from 'lucide-react';
+import {
+  Activity,
+  ArrowLeftRight,
+  ArrowUpRight,
+  Clock,
+  Cpu,
+  FolderKanban,
+  HardDrive,
+  Loader2,
+  MemoryStick,
+  RefreshCw,
+  Timer,
+  Trash2,
+  Zap,
+} from 'lucide-react';
 import {
   apiFetch,
   apiMessage,
@@ -105,10 +119,26 @@ function formatGiB(bytes?: number | null, digits = 1): string {
   return `${(bytes / 1024 ** 3).toFixed(digits)} GiB`;
 }
 
+const DISK_WARN_BYTES = 20 * 1024 ** 3;
+const DISK_DANGER_BYTES = 5 * 1024 ** 3;
+
 function memoryTone(pct: number): 'normal' | 'warn' | 'danger' {
   if (pct >= 95) return 'danger';
   if (pct >= 85) return 'warn';
   return 'normal';
+}
+
+function diskFreeTone(bytes?: number | null): 'normal' | 'warn' | 'danger' {
+  if (bytes == null || !Number.isFinite(bytes)) return 'normal';
+  if (bytes < DISK_DANGER_BYTES) return 'danger';
+  if (bytes < DISK_WARN_BYTES) return 'warn';
+  return 'normal';
+}
+
+function formatDiskFree(bytes?: number | null): string {
+  if (bytes == null || !Number.isFinite(bytes)) return '读取中…';
+  const gib = bytes / 1024 ** 3;
+  return `剩余 ${gib.toFixed(gib < 10 ? 2 : 1)} GiB`;
 }
 
 type RestartPhase = 'checking' | 'syncing' | 'rebooting' | 'recovering' | 'succeeded' | 'failed';
@@ -467,7 +497,9 @@ export function NativeComfyPage({ usage, accounts, accountsLoaded, instances, de
     && storage.cache_gb <= 2147483647 && Number.isInteger(storage.cache_max_age_minutes)
     && storage.cache_max_age_minutes >= 1 && storage.cache_max_age_minutes <= 153722867;
   const effective = status?.model_storage;
-  const instance = status?.instance_id && instances.find(item => (item.id || item.instance_id) === status.instance_id);
+  const instance = status?.instance_id
+    ? instances.find(item => (item.id || item.instance_id) === status.instance_id)
+    : undefined;
   const restart = status?.restart;
   const restartInProgress = submittingRestart || Boolean(pendingRestart)
     || restart?.phase === 'checking' || restart?.phase === 'syncing'
@@ -572,8 +604,34 @@ export function NativeComfyPage({ usage, accounts, accountsLoaded, instances, de
   const ramPct = telemetry?.ram_total_bytes && telemetry.ram_used_bytes != null
     ? Math.max(0, Math.min(100, (telemetry.ram_used_bytes / telemetry.ram_total_bytes) * 100))
     : null;
+  const diskFreeBytes = telemetry?.disk_free_bytes ?? status?.disk?.disk_free_bytes ?? null;
+  const vfsCacheBytes = telemetry?.vfs_cache_bytes ?? status?.disk?.vfs_cache_bytes ?? null;
+  const diskTone = diskFreeTone(diskFreeBytes);
+  const isDriveMount = effective?.model_storage_mode === 'drive_mount';
+  const vfsLimitBytes = isDriveMount && effective?.cache_gb
+    ? effective.cache_gb * 1024 ** 3
+    : null;
+  const vfsPct = vfsLimitBytes && vfsCacheBytes != null
+    ? Math.max(0, Math.min(100, (vfsCacheBytes / vfsLimitBytes) * 100))
+    : null;
   const queueRunning = telemetry?.queue_running ?? 0;
   const queuePending = telemetry?.queue_pending ?? 0;
+  const hasActiveSession = Boolean(scheduledSession || instance);
+  const showResourceCard = Boolean(status?.ready && !restartInProgress);
+  const sessionStatusLabel = scheduledSession?.draining
+    ? '排空中'
+    : restartInProgress
+      ? '重启中'
+      : status?.ready
+        ? '服务就绪'
+        : startupPending
+          ? '启动中'
+          : jobStateLabel(status?.state || '');
+  const sessionStatusTone: 'normal' | 'live' | 'warn' = scheduledSession?.draining
+    ? 'warn'
+    : status?.ready && !restartInProgress
+      ? 'live'
+      : 'normal';
 
   async function handleCancelRecovery() {
     if (!recoveryPlan?.plan_id || cancellingRecovery) return;
@@ -761,10 +819,107 @@ export function NativeComfyPage({ usage, accounts, accountsLoaded, instances, de
         </button>
       </div>
     )}
-    {scheduledSession && <div className={styles.inlinePanel} role="status">
-      已运行 {scheduledSession.elapsed_minutes.toFixed(1)} 分钟 · 实扣 {cuNumber(scheduledSession.actual_cu)} CU
-      {scheduledSession.draining && <p className={styles.cuWarning}>正在排空会话，队列与 Drive 同步空闲后释放。</p>}
-    </div>}
+    {hasActiveSession && (
+      <div className={styles.nativeOverviewWrap} role="region" aria-label="当前会话概览">
+        <div className={styles.nativeOverviewStrip}>
+          <div className={styles.nativeOverviewCard}>
+            <div className={styles.nativeOverviewHead}>
+              <span className={styles.nativeOverviewLabel}>
+                <Cpu size={13} strokeWidth={1.7} aria-hidden />
+                当前实例
+              </span>
+              <span className={styles.nativeOverviewBadge} data-tone={sessionStatusTone}>
+                <span
+                  className={styles.liveDot}
+                  data-busy={Boolean(telemetry?.busy || startupPending || restartInProgress || scheduledSession?.draining)}
+                  aria-hidden
+                />
+                {sessionStatusLabel}
+              </span>
+            </div>
+            <strong className={styles.nativeOverviewValue}>
+              {instance?.gpu_reported || status?.gpu_reported || scheduledSession?.gpu_label || '型号待确认'}
+            </strong>
+            <span className={styles.nativeOverviewSub}>
+              {effective
+                ? (isDriveMount ? 'Drive 挂载模式' : '本地模型模式')
+                : '与 Studio 共用 GPU'}
+            </span>
+          </div>
+
+          <div className={styles.nativeOverviewCard} data-emphasis="true">
+            <div className={styles.nativeOverviewHead}>
+              <span className={styles.nativeOverviewLabel}>
+                <Clock size={13} strokeWidth={1.7} aria-hidden />
+                已运行时长
+              </span>
+            </div>
+            <strong className={styles.nativeOverviewMetric}>
+              {scheduledSession ? (
+                <>
+                  {scheduledSession.elapsed_minutes.toFixed(1)}
+                  <em> 分钟</em>
+                </>
+              ) : '—'}
+            </strong>
+            <span className={styles.nativeOverviewSub}>
+              {scheduledSession?.started_at
+                ? `开始于 ${formatInstanceTime(scheduledSession.started_at)}`
+                : '会话实时计时'}
+            </span>
+          </div>
+
+          <div className={styles.nativeOverviewCard} data-emphasis="true">
+            <div className={styles.nativeOverviewHead}>
+              <span className={styles.nativeOverviewLabel}>
+                <Zap size={13} strokeWidth={1.7} aria-hidden />
+                实扣 CU
+              </span>
+              {scheduledSession?.state === 'reconciling' && (
+                <span className={styles.nativeOverviewBadge} data-tone="warn">对账中</span>
+              )}
+            </div>
+            <strong className={styles.nativeOverviewMetric}>
+              {scheduledSession ? (
+                <>
+                  {cuNumber(scheduledSession.actual_cu)}
+                  <em> CU</em>
+                </>
+              ) : '—'}
+            </strong>
+            <span className={styles.nativeOverviewSub}>
+              {scheduledSession?.estimated_cu != null
+                ? `估算 ${cuNumber(scheduledSession.estimated_cu)} CU`
+                : '当前会话累计实扣'}
+            </span>
+          </div>
+
+          <div className={styles.nativeOverviewCard}>
+            <div className={styles.nativeOverviewHead}>
+              <span className={styles.nativeOverviewLabel}>
+                <Timer size={13} strokeWidth={1.7} aria-hidden />
+                回收与到期
+              </span>
+            </div>
+            <dl className={styles.nativeOverviewMetaList}>
+              <div>
+                <dt>空闲回收</dt>
+                <dd>{instance?.idle_deadline_at ? formatInstanceTime(instance.idle_deadline_at) : '—'}</dd>
+              </div>
+              <div>
+                <dt>会话到期</dt>
+                <dd>{instance?.hard_deadline_at ? formatInstanceTime(instance.hard_deadline_at) : '—'}</dd>
+              </div>
+            </dl>
+          </div>
+        </div>
+        {scheduledSession?.draining && (
+          <p className={styles.cuWarning} role="status">
+            正在排空会话，队列与 Drive 同步空闲后释放。
+          </p>
+        )}
+      </div>
+    )}
     {allocationRetryActive && allocationRetry && (
       <div className={styles.recoveryBanner} role="status" aria-label="自动排队抢卡状态">
         <div className={styles.recoveryBannerBody}>
@@ -849,27 +1004,22 @@ export function NativeComfyPage({ usage, accounts, accountsLoaded, instances, de
     <div className={styles.nativeColumns}>
       <div className={styles.nativeControls}>
         {desktop && <h2>{status?.ready || restartInProgress ? '当前会话' : '会话配置'}</h2>}
-        {desktop && instance && <dl className={styles.kv}>
-          <dt>GPU</dt><dd>{instance.gpu_reported || '型号待确认'}</dd>
-          {instance.hard_deadline_at && <><dt>会话到期</dt><dd>{formatInstanceTime(instance.hard_deadline_at)}</dd></>}
-          {instance.idle_deadline_at && <><dt>空闲回收</dt><dd>{formatInstanceTime(instance.idle_deadline_at)}</dd></>}
-        </dl>}
-        {effective && <div className="status">
-          <p>{status?.ready ? '当前模型存储' : '本次启动配置'} · {effective.model_storage_mode === 'local' ? '本地模式' : 'Drive 挂载模式'}</p>
-          {effective.model_storage_mode === 'drive_mount' && status?.model_storage_known === false &&
+        {effective && !showResourceCard && <div className="status">
+          <p>{status?.ready ? '当前模型存储' : '本次启动配置'} · {isDriveMount ? 'Drive 挂载模式' : '本地模式'}</p>
+          {isDriveMount && status?.model_storage_known === false &&
             <p>旧会话未记录实际 VFS 参数。重新启动后可查看。</p>}
-          {effective.model_storage_mode === 'drive_mount' && status?.model_storage_known !== false &&
+          {isDriveMount && status?.model_storage_known !== false &&
             <p>VFS 缓存 {effective.cache_gb} GB · 未访问后保留 {effective.cache_max_age_minutes} 分钟
-              {status?.disk?.vfs_cache_bytes !== undefined && ` · 已占用 ${(status.disk.vfs_cache_bytes / 1024 ** 3).toFixed(2)} GiB`}</p>}
-          {status?.disk?.disk_free_bytes !== undefined && <p>本地磁盘剩余 {(status.disk.disk_free_bytes / 1024 ** 3).toFixed(2)} GiB</p>}
+              {vfsCacheBytes !== null && ` · 已占用 ${(vfsCacheBytes / 1024 ** 3).toFixed(2)} GiB`}</p>}
+          {diskFreeBytes !== null && <p>本地磁盘{formatDiskFree(diskFreeBytes)}</p>}
           <p className="muted small">修改模型存储模式和缓存参数需停止当前实例后重新启动。</p>
         </div>}
-        {status?.ready && !restartInProgress && (
-          <div className={styles.nativeMemoryCard} aria-label="显存与系统内存实时占用">
+        {showResourceCard && (
+          <div className={styles.nativeMemoryCard} aria-label="实例资源实时占用">
             <div className={styles.nativeMemoryHead}>
               <span className={styles.nativeMemoryTitle}>
                 <span className={styles.liveDot} data-busy={Boolean(telemetry?.busy)} aria-hidden />
-                显存 / 内存占用
+                实例资源占用
               </span>
               <div className={styles.telemetryMeta}>
                 <span className="pill" data-busy={queueRunning > 0 || queuePending > 0}>
@@ -878,8 +1028,8 @@ export function NativeComfyPage({ usage, accounts, accountsLoaded, instances, de
                 <button
                   type="button"
                   className={styles.iconGhost}
-                  aria-label="刷新显存与内存状态"
-                  title="刷新显存与内存状态"
+                  aria-label="刷新显存、内存与磁盘状态"
+                  title="刷新显存、内存与磁盘状态"
                   disabled={refreshingTelemetry}
                   onClick={() => void refreshMemoryNow()}
                 >
@@ -924,10 +1074,58 @@ export function NativeComfyPage({ usage, accounts, accountsLoaded, instances, de
                   </div>
                 )}
               </div>
+              <div className={styles.nativeMemoryItem} data-tone={diskTone}>
+                <div className={styles.telemetryTileHead}>
+                  <span className={styles.telemetryLabel}>
+                    <HardDrive size={13} strokeWidth={1.7} aria-hidden />
+                    {isDriveMount ? '本地磁盘 / VFS' : '本地磁盘'}
+                  </span>
+                  {diskTone === 'danger' ? (
+                    <span className={styles.telemetryPct} data-tone="danger">空间告急</span>
+                  ) : diskTone === 'warn' ? (
+                    <span className={styles.telemetryPct} data-tone="warn">空间偏低</span>
+                  ) : isDriveMount && vfsPct !== null ? (
+                    <span className={styles.telemetryPct} data-tone={memoryTone(vfsPct)}>VFS {Math.round(vfsPct)}%</span>
+                  ) : null}
+                </div>
+                <strong className={styles.nativeMemoryValue} data-tone={diskTone}>
+                  {formatDiskFree(diskFreeBytes)}
+                </strong>
+                {isDriveMount ? (
+                  <>
+                    {vfsPct !== null && (
+                      <div className={styles.meterTrack} aria-hidden="true">
+                        <span className={styles.meterFill} data-tone={memoryTone(vfsPct)} style={{ width: `${vfsPct}%` }} />
+                      </div>
+                    )}
+                    <span className={styles.nativeMemorySub} data-tone={diskTone !== 'normal' ? diskTone : undefined}>
+                      {status?.model_storage_known === false
+                        ? '旧会话未记录 VFS 参数'
+                        : vfsCacheBytes !== null
+                          ? `VFS 缓存 ${formatGiB(vfsCacheBytes)} / ${effective?.cache_gb} GiB`
+                          : `VFS 上限 ${effective?.cache_gb} GB · 保留 ${effective?.cache_max_age_minutes} 分钟`}
+                    </span>
+                  </>
+                ) : (
+                  <span className={styles.nativeMemorySub} data-tone={diskTone !== 'normal' ? diskTone : undefined}>
+                    {diskTone === 'danger'
+                      ? '低于 5 GiB 保护线，请清理或减少模型'
+                      : diskTone === 'warn'
+                        ? '剩余不足 20 GiB，下载大模型前请留意'
+                        : '本地 SSD 可用空间'}
+                  </span>
+                )}
+              </div>
             </div>
+            {effective && (
+              <p className={styles.nativeResourceFoot}>
+                当前存储：{isDriveMount
+                  ? `Drive 挂载模式${status?.model_storage_known === false ? '（旧会话未记录 VFS 参数）' : `（VFS ${effective.cache_gb} GB · 保留 ${effective.cache_max_age_minutes} 分钟）`}`
+                  : '本地模式'} · 修改存储模式和缓存参数需停止当前实例后重新启动。
+              </p>
+            )}
           </div>
         )}
-        {status?.ready && effective?.model_storage_mode === 'local' && <NativeModelPreparation />}
         {(status?.ready || restartInProgress || (status?.instance_id && restart)) ? <>
           <div className="actions">
             {webUiReady ? (
@@ -954,6 +1152,9 @@ export function NativeComfyPage({ usage, accounts, accountsLoaded, instances, de
               onClick={() => restartDialog.current?.showModal()}>{restartInProgress ? '正在重启…' : '重启原生 ComfyUI'}</button>
           </div>
           {freeNotice && <p className="status" role="status">{freeNotice}</p>}
+          {!webUiReady && (
+            <p className="muted small">当前为「仅 API 模式」（未配置独立原生网页域名），可直接点右上角「API 设置」复制路径短码或独立端口地址供酒馆使用。</p>
+          )}
           {recoveryPlan && recoveryRestoringModels && recoveryPlan.model_restore && (
             <div className={styles.recoveryRestoreBar} role="status" aria-label="后台恢复本地模型进度">
               <div className={styles.recoveryRestoreHead}>
@@ -996,9 +1197,7 @@ export function NativeComfyPage({ usage, accounts, accountsLoaded, instances, de
               </ul>
             </details>
           )}
-          {!webUiReady && (
-            <p className="muted small">当前为「仅 API 模式」（未配置独立原生网页域名），可直接点右上角「API 设置」复制路径短码或独立端口地址供酒馆使用。</p>
-          )}
+          {status?.ready && effective?.model_storage_mode === 'local' && <NativeModelPreparation />}
         </> : <>
           <label className="field">Google 账号<select value={account} onChange={e => { setAccount(e.target.value); key.current = crypto.randomUUID(); }}>
             <option value="">自动选择账号（多账号轮换）</option>

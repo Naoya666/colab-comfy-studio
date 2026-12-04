@@ -242,3 +242,28 @@ test('NativeComfyPage includes compact VRAM/RAM monitor and free-memory button; 
   assert.match(nativeApi, /auto_free_on_workflow_switch/);
   assert.match(nativeApi, /API 切换工作流或模型前自动释放显存与节点缓存/);
 });
+
+test('NativeComfyPage elevates runtime/CU overview strip, merges local disk into resource monitor, and places actions before model preparation', () => {
+  const nativePage = readFileSync(join(webRoot, 'src/pages/NativeComfyPage.tsx'), 'utf8');
+  const gpuCss = readFileSync(join(webRoot, 'src/gpu.module.css'), 'utf8');
+
+  assert.match(nativePage, /aria-label="当前会话概览"/);
+  assert.match(nativePage, /已运行时长/);
+  assert.match(nativePage, /实扣 CU/);
+  assert.match(nativePage, /回收与到期/);
+  assert.match(nativePage, /实例资源占用/);
+  assert.match(nativePage, /本地磁盘/);
+  assert.match(nativePage, /diskFreeTone/);
+  assert.match(nativePage, /空间告急/);
+  assert.match(nativePage, /空间偏低/);
+
+  const enterIdx = nativePage.indexOf('进入原生 ComfyUI');
+  const modelPrepIdx = nativePage.indexOf('<NativeModelPreparation />');
+  assert.ok(enterIdx > 0 && modelPrepIdx > 0 && enterIdx < modelPrepIdx,
+    'Primary native actions should render above NativeModelPreparation');
+
+  assert.match(gpuCss, /\.nativeOverviewStrip\s*\{/);
+  assert.match(gpuCss, /\.nativeMemoryGrid\s*\{[^}]*repeat\(auto-fit,\s*minmax\(150px,\s*1fr\)\)/);
+  assert.match(gpuCss, /\.nativeMemoryItem\[data-tone="warn"\]/);
+  assert.match(gpuCss, /\.nativeMemoryItem\[data-tone="danger"\]/);
+});

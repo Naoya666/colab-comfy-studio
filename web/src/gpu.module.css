@@ -501,10 +501,135 @@
 .desktopTitle { display: none; }
 .nativeWorkspace, .nativeColumns, .nativeControls, .nativeActivity, .nativeFieldPair { display: grid; gap: 12px; min-width: 0; align-content: start; }
 .nativeControls > button { justify-self: start; }
-.nativeMemoryCard {
+.nativeOverviewWrap {
   display: grid;
   gap: 8px;
-  padding: 10px 12px;
+  min-width: 0;
+}
+.nativeOverviewStrip {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
+  min-width: 0;
+}
+@media (min-width: 560px) {
+  .nativeOverviewStrip {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+.nativeOverviewCard {
+  display: grid;
+  gap: 6px;
+  align-content: start;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-lg);
+  background: var(--card);
+  min-width: 0;
+}
+.nativeOverviewHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.nativeOverviewLabel {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 0.76rem;
+  color: var(--muted);
+}
+.nativeOverviewBadge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: var(--r-full);
+  border: 1px solid var(--line);
+  background: var(--bg);
+  font-size: 0.72rem;
+  font-weight: 500;
+  color: var(--text-2);
+  white-space: nowrap;
+}
+.nativeOverviewBadge[data-tone="live"] {
+  color: var(--workspace-accent);
+  border-color: color-mix(in srgb, var(--workspace-accent) 40%, var(--line));
+}
+.nativeOverviewBadge[data-tone="live"] .liveDot {
+  background: var(--workspace-accent);
+}
+.nativeOverviewBadge[data-tone="warn"] {
+  color: var(--warning);
+  border-color: var(--warning-line);
+  background: var(--warning-bg);
+}
+.nativeOverviewBadge[data-tone="warn"] .liveDot {
+  background: var(--warning);
+}
+.nativeOverviewValue {
+  font-size: 1.05rem;
+  font-weight: 650;
+  line-height: 1.25;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+.nativeOverviewMetric {
+  font-size: 1.45rem;
+  font-weight: 700;
+  line-height: 1.15;
+  letter-spacing: -0.02em;
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+.nativeOverviewMetric em {
+  font-style: normal;
+  font-size: 0.8rem;
+  font-weight: 500;
+  color: var(--muted);
+}
+.nativeOverviewSub {
+  font-size: 0.74rem;
+  color: var(--muted);
+  line-height: 1.35;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+.nativeOverviewMetaList {
+  display: grid;
+  gap: 5px;
+  margin: 2px 0 0;
+  min-width: 0;
+}
+.nativeOverviewMetaList > div {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+.nativeOverviewMetaList dt {
+  font-size: 0.76rem;
+  color: var(--muted);
+  white-space: nowrap;
+}
+.nativeOverviewMetaList dd {
+  margin: 0;
+  font-size: 0.8rem;
+  font-weight: 550;
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+  white-space: nowrap;
+}
+.nativeMemoryCard {
+  display: grid;
+  gap: 10px;
+  padding: 12px;
   border: 1px solid var(--line);
   border-radius: var(--r-md);
   background: var(--bg);
@@ -527,19 +652,52 @@
 }
 .nativeMemoryGrid {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
   gap: 10px;
 }
 .nativeMemoryItem {
   display: grid;
-  gap: 4px;
+  gap: 5px;
+  align-content: start;
+  padding: 9px 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  background: var(--card);
   min-width: 0;
 }
+.nativeMemoryItem[data-tone="warn"] {
+  border-color: var(--warning-line);
+  background: var(--warning-bg);
+}
+.nativeMemoryItem[data-tone="danger"] {
+  border-color: var(--danger-line);
+  background: color-mix(in srgb, var(--danger) 8%, var(--card));
+}
 .nativeMemoryValue {
-  font-size: 0.88rem;
-  font-weight: 600;
+  font-size: 0.92rem;
+  font-weight: 650;
+  line-height: 1.25;
   font-variant-numeric: tabular-nums;
   overflow-wrap: anywhere;
+}
+.nativeMemoryValue[data-tone="warn"] { color: var(--warning); }
+.nativeMemoryValue[data-tone="danger"] { color: var(--danger); }
+.nativeMemorySub {
+  font-size: 0.72rem;
+  color: var(--muted);
+  line-height: 1.35;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+.nativeMemorySub[data-tone="warn"] { color: var(--warning); }
+.nativeMemorySub[data-tone="danger"] { color: var(--danger); }
+.nativeResourceFoot {
+  margin: 0;
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+  font-size: 0.74rem;
+  line-height: 1.45;
+  color: var(--muted);
 }
 .activityStatusRow { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
 .activityStatusText { display: inline-flex; align-items: center; gap: 6px; font-weight: 500; }
@@ -849,6 +1007,7 @@
   .galleryGrid { grid-template-columns: repeat(auto-fill, minmax(min(100%, 145px), 1fr)); gap: 12px; }
   .nativeWorkspace { gap: 16px; }
   .nativeWorkspace h1 { font-size: 1.5rem; }
+  .nativeOverviewStrip { grid-template-columns: minmax(0, 1.05fr) minmax(0, 0.9fr) minmax(0, 0.9fr) minmax(0, 1.15fr); gap: 12px; }
   .nativeColumns { grid-template-columns: minmax(0, 1.18fr) minmax(250px, .82fr); align-items: start; gap: 20px; }
   .nativeControls, .nativeActivity { padding: 16px; background: var(--card); border: 1px solid var(--line); border-radius: var(--r-lg); }
   .nativeActivity { position: sticky; top: calc(var(--desktop-header-height) + 24px); }
