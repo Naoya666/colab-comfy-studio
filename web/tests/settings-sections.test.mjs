@@ -1,0 +1,51 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import { join } from 'node:path';
+
+const webRoot = fileURLToPath(new URL('..', import.meta.url));
+const read = (rel) => readFileSync(join(webRoot, rel), 'utf8');
+
+test('SettingsPage organizes settings into categorized lazy-mounted sections with responsive nav', () => {
+  const settings = read('src/pages/SettingsPage.tsx');
+  const app = read('src/App.tsx');
+  const instanceCenter = read('src/components/InstanceCenter.tsx');
+  const gpuCss = read('src/gpu.module.css');
+
+  for (const section of ['accounts', 'compute', 'integrations', 'storage', 'general']) {
+    assert.match(settings, new RegExp(`id:\\s*'${section}'`));
+    assert.match(settings, new RegExp(`activeSection === '${section}'`));
+  }
+
+  assert.match(settings, /aria-label="设置分类"/);
+  assert.match(settings, /styles\.settingsShell/);
+  assert.match(settings, /styles\.settingsNavWrap/);
+  assert.match(settings, /compact=\{!desktop\}/);
+
+  assert.match(app, /section=\{settingsSection\}/);
+  assert.match(app, /onSectionChange=\{setSettingsSection\}/);
+  assert.match(app, /onOpenAccounts=\{\(\) => \{\s*setSettingsSection\('accounts'\);\s*navigate\('设置'\);/);
+  assert.match(app, /onOpenSettings=\{\(\) => \{\s*setSettingsSection\('accounts'\);\s*navigate\('设置'\);/);
+  assert.match(instanceCenter, /href="#\/settings\/accounts"/);
+
+  assert.match(gpuCss, /\.settingsShell\s*\{/);
+  assert.match(gpuCss, /\.settingsNavWrap\s*\{[\s\S]*position:\s*sticky/);
+  assert.match(gpuCss, /\.settingsNav\s*\{[\s\S]*overflow-x:\s*auto/);
+  assert.match(gpuCss, /@media\s*\(min-width:\s*1000px\)[\s\S]*\.settingsShell\s*\{[\s\S]*grid-template-columns:\s*224px minmax\(0, 1fr\)/);
+});
+
+test('TelegramSettings and LocalStorageGovernance collapse long detail blocks when compact on mobile', () => {
+  const telegram = read('src/components/TelegramSettings.tsx');
+  const storage = read('src/components/LocalStorageGovernance.tsx');
+
+  assert.match(telegram, /compact = false/);
+  assert.match(telegram, /useState\(!compact\)/);
+  assert.match(telegram, /通知事件订阅/);
+
+  assert.match(storage, /compact = false/);
+  assert.match(storage, /const \[categoriesOpen, setCategoriesOpen\] = useState\(!compact\)/);
+  assert.match(storage, /const \[dbOpen, setDbOpen\] = useState\(!compact\)/);
+  assert.match(storage, /空间分类明细/);
+  assert.match(storage, /数据库维护与快照/);
+});

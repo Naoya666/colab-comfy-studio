@@ -614,7 +614,7 @@ export function InstanceCenter({
             <strong>账号凭证已失效 · 无法确认远端释放</strong>
             <span>重新授权原账号后会自动重检清理。也可确认放弃并在本地核销。</span>
             <div className={styles.cardActions}>
-              <a className={styles.buttonSecondary} href="#/settings">前往重授权</a>
+              <a className={styles.buttonSecondary} href="#/settings/accounts">前往重授权</a>
               <button type="button" className={styles.buttonDanger} disabled={Boolean(busy)} onClick={() => { setError(''); setAuthLostInstance(instance); }}>确认放弃并本地核销</button>
             </div>
           </div>}

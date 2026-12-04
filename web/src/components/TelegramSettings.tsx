@@ -43,7 +43,7 @@ const DELIVERY_STATE_LABEL: Record<string, string> = {
   skipped: '已跳过',
 };
 
-export function TelegramSettings({ canEdit }: { canEdit: boolean }) {
+export function TelegramSettings({ canEdit, compact = false }: { canEdit: boolean; compact?: boolean }) {
   const [saved, setSaved] = useState<TelegramNotificationSettings | null>(null);
   const [enabled, setEnabled] = useState(false);
   const [botTokenInput, setBotTokenInput] = useState('');
@@ -62,6 +62,7 @@ export function TelegramSettings({ canEdit }: { canEdit: boolean }) {
   const [status, setStatus] = useState('');
   const [error, setError] = useState('');
 
+  const [eventsOpen, setEventsOpen] = useState(!compact);
   const [logsOpen, setLogsOpen] = useState(false);
   const [logsLoading, setLogsLoading] = useState(false);
   const [deliveries, setDeliveries] = useState<TelegramDeliveryItem[]>([]);
@@ -380,7 +381,16 @@ export function TelegramSettings({ canEdit }: { canEdit: boolean }) {
             </div>
           </details>
 
-          {(['P0', 'P1', 'P2'] as TelegramPriority[]).map((priority) => {
+          <details
+            className="foldable"
+            open={eventsOpen}
+            onToggle={(e) => setEventsOpen(e.currentTarget.open)}
+          >
+            <summary>
+              <span>通知事件订阅（已选 {enabledCount}/{totalCount} 项）</span>
+            </summary>
+            <div className="foldContent">
+              {(['P0', 'P1', 'P2'] as TelegramPriority[]).map((priority) => {
             const items = catalogByGroup[priority];
             const meta = GROUP_META[priority];
             const checkedInGroup = items.filter((item) => Boolean(events[item.key])).length;
@@ -507,6 +517,8 @@ export function TelegramSettings({ canEdit }: { canEdit: boolean }) {
               </fieldset>
             );
           })}
+            </div>
+          </details>
 
           {enabled && !canEnableOrTest && (
             <p className={styles.retryInlineNote}>

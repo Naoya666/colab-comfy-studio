@@ -1,9 +1,25 @@
 export type MainTab = '创作' | '任务' | '作品' | '资产' | '原生 ComfyUI' | '算力' | '设置';
 export type AssetsSubTab = 'workflows' | 'models';
+export type SettingsSection = 'accounts' | 'compute' | 'integrations' | 'storage' | 'general';
+
+export const SETTINGS_SECTIONS: readonly SettingsSection[] = [
+  'accounts',
+  'compute',
+  'integrations',
+  'storage',
+  'general',
+] as const;
+
+const SETTINGS_SECTION_SET = new Set<string>(SETTINGS_SECTIONS);
+
+export function isSettingsSection(value: string | null | undefined): value is SettingsSection {
+  return Boolean(value && SETTINGS_SECTION_SET.has(value));
+}
 
 export interface RouteState {
   tab: MainTab;
   assetsSubTab: AssetsSubTab;
+  settingsSection: SettingsSection;
   creationApiOpen: boolean;
   jobId: string;
   assetId: string;
@@ -43,11 +59,18 @@ export function parseHashRoute(hash: string): RouteState {
   if (slug === 'models' || (tab === '资产' && (sub === 'models' || params.get('sub') === 'models'))) {
     assetsSubTab = 'models';
   }
+  let settingsSection: SettingsSection = 'accounts';
+  if (tab === '设置') {
+    const candidate = sub || params.get('section') || '';
+    if (isSettingsSection(candidate)) {
+      settingsSection = candidate;
+    }
+  }
   const creationApiOpen = tab === '创作' && params.get('api') === '1';
   const jobId = tab === '任务' ? params.get('job') || '' : '';
   const assetId = tab === '作品' ? params.get('asset') || '' : '';
 
-  return { tab, assetsSubTab, creationApiOpen, jobId, assetId };
+  return { tab, assetsSubTab, settingsSection, creationApiOpen, jobId, assetId };
 }
 
 export function formatHashRoute(state: RouteState): string {
@@ -56,6 +79,9 @@ export function formatHashRoute(state: RouteState): string {
   let path = slug;
   if (state.tab === '资产' && state.assetsSubTab === 'models') {
     path = 'assets/models';
+  }
+  if (state.tab === '设置' && state.settingsSection && state.settingsSection !== 'accounts') {
+    path = `settings/${state.settingsSection}`;
   }
   if (state.tab === '创作' && state.creationApiOpen) {
     params.set('api', '1');

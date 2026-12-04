@@ -60,10 +60,12 @@ const AGE_OPTIONS = [
 export function LocalStorageGovernance({
   canEdit,
   projects = [],
+  compact = false,
   onMutated,
 }: {
   canEdit: boolean;
   projects?: Project[];
+  compact?: boolean;
   onMutated?: () => void;
 }) {
   const [overview, setOverview] = useState<LocalStorageOverview | null>(null);
@@ -79,6 +81,8 @@ export function LocalStorageGovernance({
   const [cleanupBusy, setCleanupBusy] = useState(false);
   const [cleanupError, setCleanupError] = useState('');
 
+  const [categoriesOpen, setCategoriesOpen] = useState(!compact);
+  const [dbOpen, setDbOpen] = useState(!compact);
   const [confirmVacuum, setConfirmVacuum] = useState(false);
   const [vacuumBusy, setVacuumBusy] = useState(false);
   const [vacuumError, setVacuumError] = useState('');
@@ -336,28 +340,37 @@ export function LocalStorageGovernance({
               </div>
             )}
 
-            <ul className={styles.driveBreakdownList}>
-              {overview.categories.map((cat, idx) => {
-                const pct = overview.studio_total_bytes > 0
-                  ? (cat.bytes / overview.studio_total_bytes) * 100
-                  : 0;
-                return (
-                  <li key={cat.key} className={styles.driveBreakdownRow}>
-                    <div className={styles.driveBreakdownName}>
-                      <i className={styles.legendDot} data-slot={idx % 6} aria-hidden />
-                      <div>
-                        <strong>{cat.label}</strong>
-                        <small className="muted">{cat.description}</small>
-                      </div>
-                    </div>
-                    <div className={styles.driveBreakdownMetric}>
-                      <strong>{formatStorageBytes(cat.bytes)}</strong>
-                      <small className="muted">{cat.count} 项 · {pct.toFixed(1)}%</small>
-                    </div>
-                  </li>
-                );
-              })}
-            </ul>
+            <details
+              className="foldable"
+              open={categoriesOpen}
+              onToggle={(e) => setCategoriesOpen(e.currentTarget.open)}
+            >
+              <summary>空间分类明细（{overview.categories.length} 项）</summary>
+              <div className="foldContent">
+                <ul className={styles.driveBreakdownList}>
+                  {overview.categories.map((cat, idx) => {
+                    const pct = overview.studio_total_bytes > 0
+                      ? (cat.bytes / overview.studio_total_bytes) * 100
+                      : 0;
+                    return (
+                      <li key={cat.key} className={styles.driveBreakdownRow}>
+                        <div className={styles.driveBreakdownName}>
+                          <i className={styles.legendDot} data-slot={idx % 6} aria-hidden />
+                          <div>
+                            <strong>{cat.label}</strong>
+                            <small className="muted">{cat.description}</small>
+                          </div>
+                        </div>
+                        <div className={styles.driveBreakdownMetric}>
+                          <strong>{formatStorageBytes(cat.bytes)}</strong>
+                          <small className="muted">{cat.count} 项 · {pct.toFixed(1)}%</small>
+                        </div>
+                      </li>
+                    );
+                  })}
+                </ul>
+              </div>
+            </details>
           </div>
 
           {/* 3. Per-project disk usage ranking */}
@@ -550,53 +563,64 @@ export function LocalStorageGovernance({
 
           {/* 5. SQLite maintenance & snapshot */}
           {dbInfo && (
-            <div className={styles.inlinePanel}>
-              <div className={styles.storageRowHead}>
-                <strong className="small" style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+            <details
+              className="foldable"
+              open={dbOpen}
+              onToggle={(e) => setDbOpen(e.currentTarget.open)}
+            >
+              <summary>
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
                   <Database size={14} aria-hidden />
-                  数据库维护与快照（{dbInfo.dialect.toUpperCase()}）
-                </strong>
+                  <span>数据库维护与快照（{dbInfo.dialect.toUpperCase()}）</span>
+                  {dbInfo.supported && (
+                    <span className="muted small">
+                      · {formatStorageBytes(dbInfo.total_bytes)}
+                    </span>
+                  )}
+                </span>
+              </summary>
+              <div className="foldContent">
                 {dbInfo.supported && (
-                  <span className="muted small">
+                  <p className="muted small">
                     总计 {formatStorageBytes(dbInfo.total_bytes)}
                     {dbInfo.wal_bytes > 0 ? `（含 WAL ${formatStorageBytes(dbInfo.wal_bytes)}）` : ''}
                     {dbInfo.reclaimable_bytes > 0 ? ` · 可回收约 ${formatStorageBytes(dbInfo.reclaimable_bytes)}` : ''}
-                  </span>
+                  </p>
+                )}
+
+                {!dbInfo.supported ? (
+                  <p className="muted small">{dbInfo.message || '当前数据库不支持在线整理与网页快照下载。'}</p>
+                ) : !canEdit ? (
+                  <p className="muted small">仅管理员可执行 SQLite 空间回收与快照下载。</p>
+                ) : (
+                  <>
+                    <div className={styles.localStorageQuickActions}>
+                      <button
+                        type="button"
+                        className="button secondary small"
+                        disabled={vacuumBusy}
+                        onClick={() => { setVacuumError(''); setConfirmVacuum(true); }}
+                      >
+                        <Database size={13} aria-hidden />
+                        {vacuumBusy ? '回收中…' : '整理并回收空间 (VACUUM)'}
+                      </button>
+                      <button
+                        type="button"
+                        className="button secondary small"
+                        disabled={snapshotBusy}
+                        onClick={() => void handleDownloadSnapshot()}
+                      >
+                        <Download size={13} aria-hidden />
+                        {snapshotBusy ? '生成快照中…' : '下载一致性数据库快照 (.db)'}
+                      </button>
+                    </div>
+                    <p className="muted small">
+                      网页快照使用 SQLite 在线一致性备份并经完整性校验，仅含数据库记录（凭据已加密），不含 `.env`、`ENCRYPTION_KEY` 及本地媒体文件；迁移前请另行妥善备份 `.env`。
+                    </p>
+                  </>
                 )}
               </div>
-
-              {!dbInfo.supported ? (
-                <p className="muted small">{dbInfo.message || '当前数据库不支持在线整理与网页快照下载。'}</p>
-              ) : !canEdit ? (
-                <p className="muted small">仅管理员可执行 SQLite 空间回收与快照下载。</p>
-              ) : (
-                <>
-                  <div className={styles.localStorageQuickActions}>
-                    <button
-                      type="button"
-                      className="button secondary small"
-                      disabled={vacuumBusy}
-                      onClick={() => { setVacuumError(''); setConfirmVacuum(true); }}
-                    >
-                      <Database size={13} aria-hidden />
-                      {vacuumBusy ? '回收中…' : '整理并回收空间 (VACUUM)'}
-                    </button>
-                    <button
-                      type="button"
-                      className="button secondary small"
-                      disabled={snapshotBusy}
-                      onClick={() => void handleDownloadSnapshot()}
-                    >
-                      <Download size={13} aria-hidden />
-                      {snapshotBusy ? '生成快照中…' : '下载一致性数据库快照 (.db)'}
-                    </button>
-                  </div>
-                  <p className="muted small">
-                    网页快照使用 SQLite 在线一致性备份并经完整性校验，仅含数据库记录（凭据已加密），不含 `.env`、`ENCRYPTION_KEY` 及本地媒体文件；迁移前请另行妥善备份 `.env`。
-                  </p>
-                </>
-              )}
-            </div>
+            </details>
           )}
         </>
       ) : null}

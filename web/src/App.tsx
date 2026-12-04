@@ -84,7 +84,7 @@ import { useDesktopLayout } from './lib/desktop-layout';
 import { useBodyScrollLock } from './lib/modal-scroll-lock';
 import { parameterKey, parameterList } from './lib/ui-helpers';
 import { useSmartPoll } from './lib/smart-poll';
-import { formatHashRoute, parseHashRoute, type AssetsSubTab, type MainTab } from './lib/route-state';
+import { formatHashRoute, parseHashRoute, type AssetsSubTab, type MainTab, type SettingsSection } from './lib/route-state';
 import {
   assetIdsFromParams, instanceIdOf, keyId, loadCreateRuntimePrefs, record,
   saveCreateRuntimePrefs, savedProjectId, saveProjectId, uniqueBy,
@@ -118,6 +118,7 @@ export default function App() {
   const [manualLogout, setManualLogout] = useState(hasStudioLogout);
   const [tab, setTab] = useState<MainTab>(initialRoute.tab);
   const [assetsSubTab, setAssetsSubTab] = useState<AssetsSubTab>(initialRoute.assetsSubTab);
+  const [settingsSection, setSettingsSection] = useState<SettingsSection>(initialRoute.settingsSection);
   const [pendingModelInspect, setPendingModelInspect] = useState<PendingWorkflowDependencyInspect | null>(null);
   const [creationApiOpen, setCreationApiOpen] = useState(initialRoute.creationApiOpen);
   const [focusTransferTarget, setFocusTransferTarget] = useState<TransferFocusTarget | null>(null);
@@ -417,6 +418,7 @@ export default function App() {
     const nextHash = formatHashRoute({
       tab,
       assetsSubTab,
+      settingsSection,
       creationApiOpen,
       jobId: tab === '任务' ? detailId : '',
       assetId: gs.routeAssetId,
@@ -426,7 +428,7 @@ export default function App() {
     if (window.location.hash !== nextHash) {
       window.history.pushState(null, '', nextHash);
     }
-  }, [tab, assetsSubTab, creationApiOpen, detailId, gs.routeAssetId]);
+  }, [tab, assetsSubTab, settingsSection, creationApiOpen, detailId, gs.routeAssetId]);
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
@@ -435,6 +437,7 @@ export default function App() {
       lastRouteHash.current = formatHashRoute(parsed);
       setTab(parsed.tab);
       setAssetsSubTab(parsed.assetsSubTab);
+      setSettingsSection(parsed.settingsSection);
       setCreationApiOpen(parsed.creationApiOpen);
       setDetailId(parsed.jobId);
       gs.setPendingRouteAssetId(parsed.assetId);
@@ -1613,7 +1616,7 @@ export default function App() {
             usage={usage}
             workflows={workflows}
             accounts={accounts}
-            onOpenAccounts={() => navigate('设置')}
+            onOpenAccounts={() => { setSettingsSection('accounts'); navigate('设置'); }}
             onToggle={toggleGpuStatus}
             onClose={() => setShowGpuStatus(false)}
             onAction={handleGpuStatusAction}
@@ -2044,7 +2047,7 @@ export default function App() {
             accountsLoaded={accountsLoaded}
             instances={instances}
             desktop={desktop}
-            onOpenSettings={() => navigate('设置')}
+            onOpenSettings={() => { setSettingsSection('accounts'); navigate('设置'); }}
             onFocusTransfer={jumpToTransfer}
           />
         )}
@@ -2054,6 +2057,8 @@ export default function App() {
             accounts={accounts}
             accountsLoaded={accountsLoaded}
             projects={projects}
+            section={settingsSection}
+            onSectionChange={setSettingsSection}
             onLocalStorageMutated={() => {
               void gs.refreshGallery();
               void refreshJobs();

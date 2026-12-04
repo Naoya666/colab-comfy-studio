@@ -103,20 +103,35 @@ test('groupGalleryAssets stacks same-batch assets and prefers favorited cover', 
   assert.equal(stacks[1].items.length, 1);
 });
 
-test('hash route parse and format preserve tab, sub-tab, and selection state', () => {
+test('hash route parse and format preserve tab, sub-tab, settings section, and selection state', () => {
   const routes = [
-    { tab: '创作', assetsSubTab: 'workflows', creationApiOpen: false, jobId: '', assetId: '' },
-    { tab: '创作', assetsSubTab: 'workflows', creationApiOpen: true, jobId: '', assetId: '' },
-    { tab: '任务', assetsSubTab: 'workflows', creationApiOpen: false, jobId: 'job-42', assetId: '' },
-    { tab: '作品', assetsSubTab: 'workflows', creationApiOpen: false, jobId: '', assetId: 'asset-9' },
-    { tab: '资产', assetsSubTab: 'models', creationApiOpen: false, jobId: '', assetId: '' },
-    { tab: '算力', assetsSubTab: 'workflows', creationApiOpen: false, jobId: '', assetId: '' },
-    { tab: '设置', assetsSubTab: 'workflows', creationApiOpen: false, jobId: '', assetId: '' },
+    { tab: '创作', assetsSubTab: 'workflows', settingsSection: 'accounts', creationApiOpen: false, jobId: '', assetId: '' },
+    { tab: '创作', assetsSubTab: 'workflows', settingsSection: 'accounts', creationApiOpen: true, jobId: '', assetId: '' },
+    { tab: '任务', assetsSubTab: 'workflows', settingsSection: 'accounts', creationApiOpen: false, jobId: 'job-42', assetId: '' },
+    { tab: '作品', assetsSubTab: 'workflows', settingsSection: 'accounts', creationApiOpen: false, jobId: '', assetId: 'asset-9' },
+    { tab: '资产', assetsSubTab: 'models', settingsSection: 'accounts', creationApiOpen: false, jobId: '', assetId: '' },
+    { tab: '算力', assetsSubTab: 'workflows', settingsSection: 'accounts', creationApiOpen: false, jobId: '', assetId: '' },
+    { tab: '设置', assetsSubTab: 'workflows', settingsSection: 'accounts', creationApiOpen: false, jobId: '', assetId: '' },
+    { tab: '设置', assetsSubTab: 'workflows', settingsSection: 'compute', creationApiOpen: false, jobId: '', assetId: '' },
+    { tab: '设置', assetsSubTab: 'workflows', settingsSection: 'integrations', creationApiOpen: false, jobId: '', assetId: '' },
+    { tab: '设置', assetsSubTab: 'workflows', settingsSection: 'storage', creationApiOpen: false, jobId: '', assetId: '' },
+    { tab: '设置', assetsSubTab: 'workflows', settingsSection: 'general', creationApiOpen: false, jobId: '', assetId: '' },
   ];
   for (const state of routes) {
     const hash = formatHashRoute(state);
     assert.deepEqual(parseHashRoute(hash), state);
   }
+  assert.equal(parseHashRoute('#/settings/accounts').settingsSection, 'accounts');
+  assert.equal(parseHashRoute('#/settings?section=storage').settingsSection, 'storage');
+  assert.equal(parseHashRoute('#/settings/unknown').settingsSection, 'accounts');
+  assert.equal(
+    formatHashRoute({ tab: '设置', assetsSubTab: 'workflows', settingsSection: 'accounts', creationApiOpen: false, jobId: '', assetId: '' }),
+    '#/settings',
+  );
+  assert.equal(
+    formatHashRoute({ tab: '设置', assetsSubTab: 'workflows', settingsSection: 'integrations', creationApiOpen: false, jobId: '', assetId: '' }),
+    '#/settings/integrations',
+  );
 });
 
 test('project label helpers pick default project and detect system jobs', () => {

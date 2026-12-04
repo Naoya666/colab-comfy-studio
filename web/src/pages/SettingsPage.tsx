@@ -1,7 +1,20 @@
+import { useEffect, useRef, useState } from 'react';
+import {
+  Bell,
+  ChevronLeft,
+  Cpu,
+  HardDrive,
+  LogOut,
+  Monitor,
+  Moon,
+  Plug,
+  Settings,
+  SlidersHorizontal,
+  Sun,
+} from 'lucide-react';
 import { LocalStorageGovernance } from '../components/LocalStorageGovernance';
-import { useState } from 'react';
-import { Settings, ChevronLeft, Monitor, Moon, Sun, Plug, LogOut } from 'lucide-react';
 import type { GpuSettings, GpuSpecKey, GpuUsage, Project } from '../lib/gpu-api';
+import type { SettingsSection } from '../lib/route-state';
 import { GoogleOAuthSetup } from '../components/GoogleOAuthSetup';
 import { AccountDirectory, type GpuAccount } from '../components/AccountDirectory';
 import { GpuOrderSettings } from '../components/GpuOrderSettings';
@@ -12,6 +25,52 @@ import { ImgBedSettings } from '../components/ImgBedSettings';
 import { Card, Segmented } from '../components/ui';
 import { applyTheme, readStoredTheme, type ThemeMode } from '../lib/theme';
 import styles from '../gpu.module.css';
+
+interface SettingsNavItem {
+  id: SettingsSection;
+  label: string;
+  shortLabel: string;
+  description: string;
+  icon: typeof Plug;
+}
+
+const SETTINGS_NAV_ITEMS: readonly SettingsNavItem[] = [
+  {
+    id: 'accounts',
+    label: '账号与授权',
+    shortLabel: '账号',
+    description: 'Google 账号与 OAuth',
+    icon: Plug,
+  },
+  {
+    id: 'compute',
+    label: '算力与调度',
+    shortLabel: '调度',
+    description: '下载源、GPU 顺序与抢卡',
+    icon: Cpu,
+  },
+  {
+    id: 'integrations',
+    label: '通知与图床',
+    shortLabel: '通知图床',
+    description: 'Telegram 推送与 ImgBed',
+    icon: Bell,
+  },
+  {
+    id: 'storage',
+    label: '存储与维护',
+    shortLabel: '存储',
+    description: '本地空间清理与数据库',
+    icon: HardDrive,
+  },
+  {
+    id: 'general',
+    label: '外观与会话',
+    shortLabel: '外观',
+    description: '界面主题与登录会话',
+    icon: SlidersHorizontal,
+  },
+];
 
 export function ThemePicker() {
   const [theme, setTheme] = useState<ThemeMode>(() => readStoredTheme());
@@ -34,7 +93,21 @@ export function ThemePicker() {
 }
 
 export function SettingsPanel({
-  settings, usage, canEditGuard, desktop = false, error, accounts = [], accountsLoaded = false, projects = [], onLocalStorageMutated, onAccountsChange, onGpuOrderChange, onLogout, onBack,
+  settings,
+  usage,
+  canEditGuard,
+  desktop = false,
+  error,
+  accounts = [],
+  accountsLoaded = false,
+  projects = [],
+  section = 'accounts',
+  onSectionChange,
+  onLocalStorageMutated,
+  onAccountsChange,
+  onGpuOrderChange,
+  onLogout,
+  onBack,
 }: {
   settings: GpuSettings | null;
   usage?: GpuUsage | null;
@@ -46,15 +119,51 @@ export function SettingsPanel({
   accounts?: GpuAccount[];
   accountsLoaded?: boolean;
   projects?: Project[];
+  section?: SettingsSection;
+  onSectionChange?: (section: SettingsSection) => void;
   onLocalStorageMutated?: () => void;
   onAccountsChange?: (accounts: GpuAccount[]) => void;
   onGpuOrderChange?: (orderedSpecs: GpuSpecKey[]) => void;
 }) {
+  const [localSection, setLocalSection] = useState<SettingsSection>(section);
   const [oauthConfigured, setOauthConfigured] = useState(false);
   const [oauthOpen, setOauthOpen] = useState(false);
   const [orderedSpecs, setOrderedSpecs] = useState<GpuSpecKey[] | undefined>(undefined);
   const [loggingOut, setLoggingOut] = useState(false);
   const [logoutError, setLogoutError] = useState('');
+  const navRef = useRef<HTMLDivElement>(null);
+  const contentRef = useRef<HTMLDivElement>(null);
+
+  const activeSection = onSectionChange ? section : localSection;
+
+  const activeAccounts = accounts.filter((item) => !item.archived);
+  const accountAttentionCount = activeAccounts.filter((item) => (
+    item.status === 'error'
+    || item.status === 'needs_reauth'
+    || Boolean(item.authorization?.colab?.auth_subreason)
+    || Boolean(item.authorization?.drive?.auth_subreason)
+  )).length;
+
+  useEffect(() => {
+    const activeBtn = navRef.current?.querySelector<HTMLButtonElement>(`[data-section="${activeSection}"]`);
+    activeBtn?.scrollIntoView?.({ inline: 'nearest', block: 'nearest' });
+  }, [activeSection]);
+
+  function selectSection(next: SettingsSection) {
+    if (next === activeSection) return;
+    if (onSectionChange) {
+      onSectionChange(next);
+    } else {
+      setLocalSection(next);
+    }
+    if (typeof window !== 'undefined' && contentRef.current) {
+      const top = contentRef.current.getBoundingClientRect().top;
+      const anchorOffset = desktop ? 88 : 116;
+      if (top < anchorOffset) {
+        window.scrollTo({ top: Math.max(0, window.scrollY + top - anchorOffset), behavior: 'auto' });
+      }
+    }
+  }
 
   async function handleLogout() {
     if (loggingOut) return;
@@ -81,83 +190,160 @@ export function SettingsPanel({
           </div>
         </div>
       ) : (
-        <div className={`${styles.subHead} ${styles.workspaceWide}`}>
+        <div className={`${styles.settingsMobileHead} ${styles.workspaceWide}`}>
           <button type="button" className={styles.backBtn} onClick={onBack}><ChevronLeft size={18} strokeWidth={1.6} aria-hidden />返回</button>
           <h2><Settings size={20} strokeWidth={1.6} aria-hidden />设置</h2>
-        </div>
-      )}
-      {logoutError && <p className={`status error ${styles.workspaceWide}`} role="alert">{logoutError}</p>}
-
-      <section className={`${styles.card} ${styles.workspaceWide} ${styles.appearanceBanner}`} aria-label="外观设置">
-        <div className={styles.appearanceIntro}>
-          <Monitor size={18} strokeWidth={1.6} aria-hidden />
-          <div>
-            <h2>外观</h2>
-            <p className="muted small">选择工作台界面主题色，修改后立即生效。</p>
-          </div>
-        </div>
-        <div className={styles.appearanceControl}>
-          <ThemePicker />
-        </div>
-      </section>
-
-      <div className={styles.workspaceWide}>
-        <ModelDownloadPrioritySettings canEdit={canEditGuard} />
-      </div>
-
-      <div className={styles.workspaceWide}>
-        <GpuOrderSettings
-          canEdit={canEditGuard}
-          onSaved={(specs) => {
-            setOrderedSpecs(specs);
-            onGpuOrderChange?.(specs);
-          }}
-        />
-      </div>
-
-      <div className={styles.workspaceWide}>
-        <AllocationRetrySettings canEdit={canEditGuard} orderedSpecs={orderedSpecs} />
-      </div>
-
-      <div className={styles.workspaceWide}>
-        <TelegramSettings canEdit={canEditGuard} />
-      </div>
-
-      <div className={styles.workspaceWide}>
-        <ImgBedSettings canEdit={canEditGuard} />
-      </div>
-
-      <div className={styles.workspaceWide}>
-        <LocalStorageGovernance
-          canEdit={canEditGuard}
-          projects={projects}
-          onMutated={onLocalStorageMutated}
-        />
-      </div>
-
-      <Card
-        className={styles.workspaceWide}
-        icon={<Plug size={17} strokeWidth={1.6} aria-hidden />}
-        title="Google 账号"
-        aside={settings?.offline_mode ? <span className="pill">离线模式</span> : oauthConfigured ? <span className="pill solid">应用已配置</span> : undefined}
-      >
-        <div id="google-account-directory"><AccountDirectory hideTitle balances={usage?.accounts} accounts={accounts} accountsLoaded={accountsLoaded} onAccountsChange={onAccountsChange} /></div>
-        {!settings?.offline_mode && (
-          <details id="google-oauth-config" className="foldable" open={oauthOpen} onToggle={(e) => setOauthOpen(e.currentTarget.open)}>
-            <summary>Google Web OAuth 应用配置（Drive 必填 / Colab 实验性）</summary>
-            <div className="foldContent">{oauthOpen && <GoogleOAuthSetup accounts={accountsLoaded ? accounts : undefined} onConfigured={() => setOauthConfigured(true)} />}</div>
-          </details>
-        )}
-      </Card>
-
-      {!desktop && (
-        <div className={styles.workspaceWide}>
-          <button className="button secondary big" type="button" disabled={loggingOut} onClick={() => void handleLogout()}>
-            <LogOut size={17} strokeWidth={1.6} aria-hidden />{loggingOut ? '退出中…' : '退出登录'}
+          <button
+            className="button ghost small"
+            type="button"
+            disabled={loggingOut}
+            onClick={() => void handleLogout()}
+            aria-label="退出登录"
+          >
+            <LogOut size={15} strokeWidth={1.6} aria-hidden />
+            <span>{loggingOut ? '退出中…' : '退出'}</span>
           </button>
         </div>
       )}
+      {logoutError && <p className={`status error ${styles.workspaceWide}`} role="alert">{logoutError}</p>}
       {error && error !== logoutError && <p className={`status error ${styles.workspaceWide}`} role="alert">{error}</p>}
+
+      <div className={`${styles.settingsShell} ${styles.workspaceWide}`}>
+        <nav className={styles.settingsNavWrap} aria-label="设置分类">
+          <div className={styles.settingsNav} ref={navRef}>
+            {SETTINGS_NAV_ITEMS.map((item) => {
+              const Icon = item.icon;
+              const isActive = activeSection === item.id;
+              const showAttention = item.id === 'accounts' && accountAttentionCount > 0;
+              const showAccountCount = item.id === 'accounts' && !showAttention && activeAccounts.length > 0;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  className={styles.settingsNavBtn}
+                  data-section={item.id}
+                  aria-current={isActive ? 'page' : undefined}
+                  onClick={() => selectSection(item.id)}
+                >
+                  <Icon size={16} strokeWidth={1.7} className={styles.settingsNavIcon} aria-hidden />
+                  <span className={styles.settingsNavText}>
+                    <span className={styles.settingsNavLabelDesktop}>{item.label}</span>
+                    <span className={styles.settingsNavLabelMobile}>{item.shortLabel}</span>
+                    <small className={styles.settingsNavDesc}>{item.description}</small>
+                  </span>
+                  {showAttention && (
+                    <span
+                      className={`pill danger ${styles.settingsNavBadge}`}
+                      title={`${accountAttentionCount} 个账号需要重新授权或处理`}
+                    >
+                      {accountAttentionCount}
+                    </span>
+                  )}
+                  {showAccountCount && (
+                    <span className={`pill ${styles.settingsNavBadge} ${styles.settingsNavCountBadge}`}>
+                      {activeAccounts.length}
+                    </span>
+                  )}
+                </button>
+              );
+            })}
+          </div>
+        </nav>
+
+        <div className={`${styles.stack} ${styles.settingsContent}`} ref={contentRef}>
+          {activeSection === 'accounts' && (
+            <Card
+              className={styles.workspaceWide}
+              icon={<Plug size={17} strokeWidth={1.6} aria-hidden />}
+              title="Google 账号"
+              aside={settings?.offline_mode ? <span className="pill">离线模式</span> : oauthConfigured ? <span className="pill solid">应用已配置</span> : undefined}
+            >
+              <div id="google-account-directory">
+                <AccountDirectory
+                  hideTitle
+                  balances={usage?.accounts}
+                  accounts={accounts}
+                  accountsLoaded={accountsLoaded}
+                  onAccountsChange={onAccountsChange}
+                />
+              </div>
+              {!settings?.offline_mode && (
+                <details id="google-oauth-config" className="foldable" open={oauthOpen} onToggle={(e) => setOauthOpen(e.currentTarget.open)}>
+                  <summary>Google Web OAuth 应用配置（Drive 必填 / Colab 实验性）</summary>
+                  <div className="foldContent">
+                    {oauthOpen && <GoogleOAuthSetup accounts={accountsLoaded ? accounts : undefined} onConfigured={() => setOauthConfigured(true)} />}
+                  </div>
+                </details>
+              )}
+            </Card>
+          )}
+
+          {activeSection === 'compute' && (
+            <>
+              <ModelDownloadPrioritySettings canEdit={canEditGuard} />
+              <GpuOrderSettings
+                canEdit={canEditGuard}
+                onSaved={(specs) => {
+                  setOrderedSpecs(specs);
+                  onGpuOrderChange?.(specs);
+                }}
+              />
+              <AllocationRetrySettings canEdit={canEditGuard} orderedSpecs={orderedSpecs} />
+            </>
+          )}
+
+          {activeSection === 'integrations' && (
+            <>
+              <TelegramSettings canEdit={canEditGuard} compact={!desktop} />
+              <ImgBedSettings canEdit={canEditGuard} />
+            </>
+          )}
+
+          {activeSection === 'storage' && (
+            <LocalStorageGovernance
+              canEdit={canEditGuard}
+              projects={projects}
+              compact={!desktop}
+              onMutated={onLocalStorageMutated}
+            />
+          )}
+
+          {activeSection === 'general' && (
+            <>
+              <section className={`${styles.card} ${styles.appearanceBanner}`} aria-label="外观设置">
+                <div className={styles.appearanceIntro}>
+                  <Monitor size={18} strokeWidth={1.6} aria-hidden />
+                  <div>
+                    <h2>外观</h2>
+                    <p className="muted small">选择工作台界面主题色，修改后立即生效。</p>
+                  </div>
+                </div>
+                <div className={styles.appearanceControl}>
+                  <ThemePicker />
+                </div>
+              </section>
+
+              <Card
+                icon={<LogOut size={17} strokeWidth={1.6} aria-hidden />}
+                title="登录会话"
+              >
+                <p className="muted small">退出当前设备上的工作台登录态；后台运行中的任务与已保存配置不受影响。</p>
+                <div className="actions">
+                  <button
+                    className={desktop ? 'button secondary small' : 'button secondary big'}
+                    type="button"
+                    disabled={loggingOut}
+                    onClick={() => void handleLogout()}
+                  >
+                    <LogOut size={16} strokeWidth={1.6} aria-hidden />
+                    {loggingOut ? '退出中…' : '退出登录'}
+                  </button>
+                </div>
+              </Card>
+            </>
+          )}
+        </div>
+      </div>
     </div>
   );
 }
