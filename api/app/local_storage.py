@@ -47,6 +47,7 @@ _SCRATCH_GRACE_SECONDS = 60.0
 _MAX_OLDER_THAN_DAYS = 3650
 _CLEANUP_ACTIONS = frozenset({
     "thumb_cache",
+    "reverse_thumbs",
     "temp_and_orphans",
     "diagnostics",
     "unfavorited_outputs",
@@ -274,6 +275,16 @@ def _scan_thumb_caches(owner_id: str) -> list[tuple[Path, int, float]]:
     return files
 
 
+def _scan_reverse_thumbs(owner_id: str) -> list[tuple[Path, int, float]]:
+    owner_hash = hashlib.sha256(owner_id.encode()).hexdigest()
+    reverse_thumb_root = (settings.data_dir.resolve() / "reverse-thumbs" / owner_hash)
+    return [
+        (fp, sz, mtime)
+        for fp, sz, mtime in _iter_regular_files(reverse_thumb_root)
+        if fp.name.endswith(".webp")
+    ]
+
+
 def _scan_gpu_results(owner_id: str, active_job_ids: set[str]) -> tuple[list[tuple[Path, int, float]], list[Path]]:
     root = (settings.data_dir / "gpu-results" / owner_id).resolve()
     if not root.is_dir() or root.is_symlink():
@@ -480,6 +491,7 @@ def _build_local_storage_state(st, owner_id: str, *, now: float | None = None) -
                 uploaded_local_originals.append((asset, fp, disk_size))
 
     thumb_files = _scan_thumb_caches(owner_id)
+    reverse_thumb_files = _scan_reverse_thumbs(owner_id)
     pinned_thumb_files = _iter_regular_files(pinned_thumb_dir())
     pinned_thumb_bytes = sum(sz for _, sz, _ in pinned_thumb_files)
     gpu_result_files, gpu_result_dirs = _scan_gpu_results(owner_id, protections["active_job_ids"])
@@ -517,6 +529,7 @@ def _build_local_storage_state(st, owner_id: str, *, now: float | None = None) -
     diag_bytes = sum(sz for _, _, sz in diagnostic_assets) + sum(sz for _, sz, _ in gpu_result_files)
     diag_count = len(diagnostic_assets) + len(gpu_result_files)
     thumb_bytes = sum(sz for _, sz, _ in thumb_files)
+    reverse_thumb_bytes = sum(sz for _, sz, _ in reverse_thumb_files)
     temp_bytes = temp_orphans["total_bytes"]
     db_bytes = db_info["total_bytes"]
 
@@ -562,6 +575,14 @@ def _build_local_storage_state(st, owner_id: str, *, now: float | None = None) -
             "cleanable": True,
         },
         {
+            "key": "reverse_thumbs",
+            "label": "图片反推历史缩略图",
+            "description": "图片反推历史任务的低清 WebP 缩略图，清理后保留提示词文本",
+            "bytes": reverse_thumb_bytes,
+            "count": len(reverse_thumb_files),
+            "cleanable": True,
+        },
+        {
             "key": "temp_and_orphans",
             "label": "临时与孤立残留",
             "description": "已结束任务的产物中转分块、非活跃模型传输临时目录与孤立磁盘文件",
@@ -584,7 +605,7 @@ def _build_local_storage_state(st, owner_id: str, *, now: float | None = None) -
         1 for asset, _, _ in uploaded_local_originals if (asset.get("imgbed") or {}).get("upload_mode") == "stripped"
     )
     studio_total_bytes = sum(cat["bytes"] for cat in categories) + pinned_thumb_bytes
-    safe_reclaimable_bytes = thumb_bytes + temp_bytes + diag_bytes + db_info["reclaimable_bytes"]
+    safe_reclaimable_bytes = thumb_bytes + reverse_thumb_bytes + temp_bytes + diag_bytes + db_info["reclaimable_bytes"]
 
     projects_list = sorted(
         [b for b in project_buckets.values() if b["total_count"] > 0 or b["total_bytes"] > 0],
@@ -617,6 +638,7 @@ def _build_local_storage_state(st, owner_id: str, *, now: float | None = None) -
         "gpu_result_files": gpu_result_files,
         "gpu_result_dirs": gpu_result_dirs,
         "thumb_files": thumb_files,
+        "reverse_thumb_files": reverse_thumb_files,
         "temp_orphans": temp_orphans,
         "protected_asset_ids": protected_asset_ids,
         "now": current,
@@ -709,6 +731,12 @@ def preview_local_storage_cleanup(
         item_count = len(files)
         reclaimable_bytes = sum(sz for _, sz, _ in files)
         samples = [{"name": fp.name, "bytes": sz} for fp, sz, _ in files[:8]]
+    elif action == "reverse_thumbs":
+        files = state["reverse_thumb_files"]
+        item_count = len(files)
+        reclaimable_bytes = sum(sz for _, sz, _ in files)
+        samples = [{"name": fp.name, "bytes": sz, "kind": "reverse_thumb"} for fp, sz, _ in files[:8]]
+        warnings.append("仅清理反推历史缩略图，保留反推提示词文本与任务记录。")
     elif action == "temp_and_orphans":
         temp = state["temp_orphans"]
         item_count = temp["total_count"]
@@ -824,6 +852,33 @@ def execute_local_storage_cleanup(
                 freed_bytes += sz
             except OSError:
                 skipped_count += 1
+
+    elif action == "reverse_thumbs":
+        repo = Repository(st)
+        failed_count = 0
+        for fp, sz, _ in state["reverse_thumb_files"]:
+            try:
+                fp.unlink(missing_ok=True)
+            except OSError:
+                skipped_count += 1
+                failed_count += 1
+                continue
+            deleted_count += 1
+            freed_bytes += sz
+            job_id = fp.stem
+            try:
+                job = repo.get("jobs", job_id, owner_id)
+                if job and isinstance(job.get("reverse_request"), dict):
+                    req_data = dict(job["reverse_request"])
+                    summary = dict(req_data.get("source_summary") or {})
+                    if summary.get("has_thumbnail"):
+                        summary["has_thumbnail"] = False
+                        req_data["source_summary"] = summary
+                        repo.update("jobs", job_id, {"reverse_request": req_data}, owner_id)
+            except Exception:
+                pass
+        if failed_count > 0:
+            skipped_reasons.append(f"有 {failed_count} 张反推缩略图未能删除，已保留原任务标记待重试。")
 
     elif action == "temp_and_orphans":
         temp = state["temp_orphans"]

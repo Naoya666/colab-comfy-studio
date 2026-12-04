@@ -33,6 +33,8 @@ const HEAT_MAX_SECONDS = 65;
 const NATIVE_FINALIZE_NOISE_SECONDS = 1.5;
 const INTERNAL_FINALIZE_KEYS = new Set(['upload', 'cleanup', 'delete']);
 const RESTART_ORDER = ['restart_checking', 'restart_syncing', 'restart_rebooting', 'restart_recovering'] as const;
+const REVERSE_TERMINAL_STATES = new Set(['completed', 'succeeded', 'failed', 'failed_final', 'cancelled', 'canceled', 'cancelled_local', 'blocked']);
+const REVERSE_QUEUE_STATES = new Set(['queued', 'validating', 'waiting_for_capacity']);
 
 export function stageHeatRatio(seconds: number | null | undefined): number {
   if (seconds == null || !Number.isFinite(seconds) || seconds <= 0) return 0;
@@ -240,12 +242,129 @@ export function buildNativeRestartStages(params: {
   return items;
 }
 
+export function buildReverseJobStages(params: {
+  state?: string | null;
+  stage?: string | null;
+  timings?: Record<string, number> | null;
+  timingDetails?: Record<string, TimingDetail> | null;
+  elapsedDeltaSeconds?: number;
+  fallbackActiveSeconds?: number;
+}): StageTimelineItem[] {
+  const {
+    state,
+    stage,
+    timings,
+    timingDetails,
+    elapsedDeltaSeconds = 0,
+    fallbackActiveSeconds,
+  } = params;
+
+  const raw = new Map<string, { seconds: number | null; status: StageStatus; source?: string }>();
+  for (const [key, seconds] of Object.entries(timings || {})) {
+    if (typeof seconds === 'number' && Number.isFinite(seconds) && seconds >= 0) {
+      raw.set(key, { seconds: roundTenths(seconds), status: 'completed', source: 'worker' });
+    }
+  }
+  for (const [key, detail] of Object.entries(timingDetails || {})) {
+    if (!detail || typeof detail !== 'object') continue;
+    const status: StageStatus = detail.status === 'in_progress' ? 'in_progress' : 'completed';
+    const validSeconds = typeof detail.seconds === 'number' && Number.isFinite(detail.seconds) && detail.seconds >= 0
+      ? detail.seconds
+      : null;
+    if (status !== 'in_progress' && validSeconds === null) continue;
+    raw.set(key, {
+      seconds: liveSeconds(validSeconds, status, elapsedDeltaSeconds, fallbackActiveSeconds),
+      status,
+      source: detail.source,
+    });
+  }
+
+  const normalizedState = String(state || '').toLowerCase();
+  const normalizedStage = String(stage || '').trim();
+  const isTerminal = REVERSE_TERMINAL_STATES.has(normalizedState);
+  const isFailureOrAbort =
+    normalizedState === 'failed'
+    || normalizedState === 'failed_final'
+    || normalizedState === 'cancelled'
+    || normalizedState === 'canceled'
+    || normalizedState === 'cancelled_local'
+    || normalizedState === 'cancelling'
+    || normalizedState === 'cleanup_pending'
+    || normalizedState === 'cleaning_up';
+
+  // Ensure active reverse jobs show their current stage even before the first timing detail arrives.
+  if (!isTerminal) {
+    const activeKey = normalizedStage
+      || (REVERSE_QUEUE_STATES.has(normalizedState)
+        ? 'queue'
+        : normalizedState === 'allocating'
+          ? 'allocate'
+          : normalizedState === 'cleaning_up' || normalizedState === 'cleanup_pending'
+            ? 'cleanup'
+            : '');
+    if (activeKey && !raw.has(activeKey)) {
+      raw.set(activeKey, {
+        seconds: liveSeconds(null, 'in_progress', elapsedDeltaSeconds, fallbackActiveSeconds),
+        status: 'in_progress',
+        source: activeKey.startsWith('reverse_') ? 'worker' : 'events',
+      });
+    }
+  } else if (raw.size === 0 && normalizedStage) {
+    // Legacy terminal job with no persisted stage timings: keep stage with null seconds so UI renders "未记录"/"暂无计时".
+    raw.set(normalizedStage, {
+      seconds: null,
+      status: normalizedState === 'failed' || normalizedState === 'failed_final' ? 'failed' : 'completed',
+    });
+  }
+
+  // Filter <1.5s cleanup/upload noise on normal completed runs, while preserving cleanup on failures/aborts.
+  if (!isFailureOrAbort) {
+    for (const key of INTERNAL_FINALIZE_KEYS) {
+      const entry = raw.get(key);
+      if (entry && entry.status !== 'in_progress' && (entry.seconds === null || entry.seconds < NATIVE_FINALIZE_NOISE_SECONDS)) {
+        raw.delete(key);
+      }
+    }
+  }
+
+  if (normalizedState === 'failed' || normalizedState === 'failed_final') {
+    const orderedForFailure = sortByCanonicalOrder([...raw.keys()]);
+    const nonCleanupOrdered = orderedForFailure.filter((key) => !INTERNAL_FINALIZE_KEYS.has(key));
+    const failedKey = normalizedStage && !INTERNAL_FINALIZE_KEYS.has(normalizedStage)
+      ? normalizedStage
+      : (nonCleanupOrdered[nonCleanupOrdered.length - 1] || orderedForFailure[orderedForFailure.length - 1]);
+    if (failedKey) {
+      const existing = raw.get(failedKey);
+      raw.set(failedKey, {
+        seconds: existing?.seconds ?? null,
+        status: 'failed',
+        source: existing?.source,
+      });
+    }
+  }
+
+  const orderedKeys = sortByCanonicalOrder([...raw.keys()]);
+  return orderedKeys.flatMap((key) => {
+    const entry = raw.get(key);
+    if (!entry) return [];
+    return [{
+      key,
+      label: jobStageLabel(key),
+      seconds: entry.seconds,
+      status: entry.status,
+      source: entry.source,
+    }];
+  });
+}
+
 export function computeTimelineSegments(items: StageTimelineItem[]): {
   segments: StageTimelineSegment[];
   totalSeconds: number;
   hasInProgress: boolean;
+  hasMeasuredDuration: boolean;
 } {
   const hasInProgress = items.some((item) => item.status === 'in_progress');
+  const hasMeasuredDuration = items.some((item) => item.seconds !== null && Number.isFinite(item.seconds));
   const totalSeconds = roundTenths(
     items.reduce((sum, item) => sum + (item.seconds !== null && item.seconds > 0 ? item.seconds : 0), 0),
   );
@@ -263,5 +382,5 @@ export function computeTimelineSegments(items: StageTimelineItem[]): {
       color: stageHeatColor(item.seconds, item.status),
     };
   });
-  return { segments, totalSeconds, hasInProgress };
+  return { segments, totalSeconds, hasInProgress, hasMeasuredDuration };
 }

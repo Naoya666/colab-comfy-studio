@@ -4,48 +4,92 @@ import { formatDuration } from '../lib/job-history';
 import { computeTimelineSegments, type StageTimelineItem } from '../lib/stage-timeline';
 import styles from '../gpu.module.css';
 
+export function formatStageDuration(seg: Pick<StageTimelineItem, 'seconds' | 'status'>): string {
+  if (seg.seconds !== null && Number.isFinite(seg.seconds)) {
+    return formatDuration(seg.seconds);
+  }
+  if (seg.status === 'in_progress') return '进行中';
+  if (seg.status === 'failed') return '失败';
+  return '未记录';
+}
+
 export function StageTimelineBar({
   title,
   items,
   ariaLabel = '阶段耗时统计',
+  fallbackTotalSeconds,
+  activeDetail,
+  activeProgress,
 }: {
   title: string;
   items: StageTimelineItem[];
   ariaLabel?: string;
+  fallbackTotalSeconds?: number | null;
+  activeDetail?: string | null;
+  activeProgress?: number | null;
 }) {
   const [hoveredKey, setHoveredKey] = useState<string | null>(null);
-  const { segments, totalSeconds, hasInProgress } = useMemo(() => computeTimelineSegments(items), [items]);
+  const { segments, totalSeconds, hasInProgress, hasMeasuredDuration } = useMemo(
+    () => computeTimelineSegments(items),
+    [items],
+  );
 
   if (!segments.length) return null;
 
   const activeSegment = hoveredKey ? segments.find((seg) => seg.key === hoveredKey) ?? null : null;
-  const formatShare = (seg: { displaySeconds: number; percent: number }) => {
-    if (totalSeconds <= 0) return '';
+  const formatShare = (seg: { seconds: number | null; displaySeconds: number; percent: number }) => {
+    if (!hasMeasuredDuration || totalSeconds <= 0 || seg.seconds === null) return '';
     const rounded = Math.round(seg.percent);
     if (rounded === 0 && seg.displaySeconds > 0) return '<1%';
     return `${rounded}%`;
   };
+
+  const validFallback = typeof fallbackTotalSeconds === 'number'
+    && Number.isFinite(fallbackTotalSeconds)
+    && fallbackTotalSeconds >= 0
+    ? fallbackTotalSeconds
+    : null;
+
+  let totalPrefix = '';
+  let totalValue = '';
+  if (hasInProgress) {
+    totalPrefix = '已耗时 ';
+    totalValue = hasMeasuredDuration ? formatDuration(totalSeconds) : '统计中';
+  } else if (hasMeasuredDuration) {
+    totalPrefix = '总耗时 ';
+    totalValue = formatDuration(totalSeconds);
+  } else if (validFallback !== null) {
+    totalPrefix = '约 ';
+    totalValue = formatDuration(validFallback);
+  } else {
+    totalPrefix = '';
+    totalValue = '暂无计时';
+  }
+
+  const normalizedProgress = typeof activeProgress === 'number' && Number.isFinite(activeProgress)
+    ? Math.max(0, Math.min(100, activeProgress))
+    : null;
 
   return (
     <div className={styles.stageTimeline} role="group" aria-label={ariaLabel}>
       <div className={styles.stageTimelineHead}>
         <span className={styles.stageTimelineTitle}>{title}</span>
         <span className={styles.stageTimelineTotal}>
-          {hasInProgress ? '已耗时 ' : '总耗时 '}
-          <strong>{formatDuration(totalSeconds)}</strong>
+          {totalPrefix}
+          <strong>{totalValue}</strong>
         </span>
       </div>
 
       <div
         className={styles.stageBarTrack}
         role="img"
-        aria-label={`${title}，共 ${segments.length} 个阶段，${hasInProgress ? '已耗时' : '总耗时'} ${formatDuration(totalSeconds)}`}
+        aria-label={`${title}，共 ${segments.length} 个阶段，${totalPrefix}${totalValue}`}
       >
         {segments.map((seg) => {
           const isHighlighted = hoveredKey === seg.key;
           const isDimmed = hoveredKey !== null && !isHighlighted;
           const shareLabel = formatShare(seg);
-          const durationText = seg.seconds !== null ? formatDuration(seg.seconds) : '进行中';
+          const durationText = formatStageDuration(seg);
           const tooltip = shareLabel ? `${seg.label} · ${durationText}（${shareLabel}）` : `${seg.label} · ${durationText}`;
           return (
             <button
@@ -71,10 +115,26 @@ export function StageTimelineBar({
         })}
       </div>
 
+      {hasInProgress && (activeDetail || normalizedProgress !== null) && (
+        <div className={styles.stageSubProgress}>
+          {activeDetail && (
+            <div className={styles.stageSubProgressText}>
+              <span>{activeDetail}</span>
+              {normalizedProgress !== null && <strong>{normalizedProgress.toFixed(0)}%</strong>}
+            </div>
+          )}
+          {normalizedProgress !== null && (
+            <div className={styles.progress} data-indeterminate="false">
+              <span style={{ width: `${normalizedProgress}%` }} />
+            </div>
+          )}
+        </div>
+      )}
+
       <div className={styles.stageLegendRow}>
         <span className={styles.stageLegendHint}>
           {activeSegment
-            ? `${activeSegment.label} · ${activeSegment.seconds !== null ? formatDuration(activeSegment.seconds) : '进行中'}${formatShare(activeSegment) ? ` (${formatShare(activeSegment)})` : ''}`
+            ? `${activeSegment.label} · ${formatStageDuration(activeSegment)}${formatShare(activeSegment) ? ` (${formatShare(activeSegment)})` : ''}`
             : '颜色越红代表该阶段耗时越久'}
         </span>
         <span className={styles.stageHeatScale} aria-hidden="true">
@@ -88,8 +148,8 @@ export function StageTimelineBar({
         {segments.map((seg) => {
           const isHighlighted = hoveredKey === seg.key;
           const isDimmed = hoveredKey !== null && !isHighlighted;
-          const durationText = seg.seconds !== null ? formatDuration(seg.seconds) : '进行中';
-          const shareText = seg.seconds !== null ? formatShare(seg) : '';
+          const durationText = formatStageDuration(seg);
+          const shareText = formatShare(seg);
           return (
             <li
               key={seg.key}

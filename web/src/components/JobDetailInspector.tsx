@@ -1,6 +1,6 @@
-import { Fragment, useState } from 'react';
-import { ArrowUpRight, X } from 'lucide-react';
-import { apiMessage, formatReverseStyleLabel, getReverseNativeSession, type GpuJob, type GpuWorkflow } from '../lib/gpu-api';
+import { Fragment, useEffect, useState } from 'react';
+import { ArrowUpRight, Maximize2, X } from 'lucide-react';
+import { apiMessage, formatReverseStyleLabel, getReverseNativeSession, reverseJobThumbnailUrl, type GpuJob, type GpuWorkflow } from '../lib/gpu-api';
 import { formatInstanceTime } from '../lib/instance-time';
 import { jobDetailTimings, paramRows, promptCompositionRows, stageSecondsTotal, taskStatusNote } from '../lib/job-detail-copy';
 import { jobErrorMessage, jobErrorRows } from '../lib/job-error-copy';
@@ -11,6 +11,7 @@ import { shown } from '../lib/create-runtime-prefs';
 import { workflowTitle } from '../lib/workflow-copy';
 import { JobHistoryDetails } from './JobHistoryDetails';
 import { JsonCodeBlock } from './JsonCodeBlock';
+import { ReverseTagBreakdown } from './ReverseTagBreakdown';
 import styles from '../gpu.module.css';
 
 export function JobDetailInspector({
@@ -213,11 +214,23 @@ function ReverseDetails({ job, onApply }: { job: GpuJob; onApply?: (job: GpuJob)
   const [openSession, setOpenSession] = useState(false);
   const [session, setSession] = useState<Awaited<ReturnType<typeof getReverseNativeSession>> | null>(null);
   const [sessionError, setSessionError] = useState('');
+  const [thumbError, setThumbError] = useState(false);
+  const [zoomThumb, setZoomThumb] = useState(false);
   const request = job.reverse_request!;
   const source = request.source_summary;
   const sourceLabel = source && { upload: '临时上传', url: 'URL 图片', asset: '作品或参考图' }[source.source_kind];
   const result = job.reverse_result;
   const isDual = Boolean(result && (result.format === 'dual' || (result.caption_text != null && result.tags_text != null)));
+  const hasThumb = Boolean(source?.has_thumbnail && !thumbError);
+  const thumbUrl = hasThumb ? reverseJobThumbnailUrl(job.id) : '';
+  const hasStructuredBreakdown = Boolean(
+    result && ((result.tags && result.tags.length > 0) || (result.ratings && result.ratings.length > 0)),
+  );
+
+  useEffect(() => {
+    setThumbError(false);
+    setZoomThumb(false);
+  }, [job.id, source?.has_thumbnail]);
 
   async function copy(text: string, label = '已复制提示词') {
     try {
@@ -236,6 +249,62 @@ function ReverseDetails({ job, onApply }: { job: GpuJob; onApply?: (job: GpuJob)
   }
 
   return <section className={styles.stack} aria-label="图片反推详情">
+    {hasThumb && (
+      <div className={styles.reverseDetailThumbCard}>
+        <button
+          type="button"
+          className={styles.reverseDetailThumbBtn}
+          aria-label="放大查看反推缩略图"
+          onClick={() => setZoomThumb(true)}
+        >
+          <img
+            className={styles.reverseDetailThumb}
+            src={thumbUrl}
+            alt="反推原图缩略图"
+            loading="lazy"
+            onError={() => setThumbError(true)}
+          />
+          <span className={styles.reverseDetailThumbZoom} aria-hidden="true">
+            <Maximize2 size={12} />
+          </span>
+        </button>
+        <div className={styles.reverseDetailThumbMeta}>
+          <strong className="small">{sourceLabel || '反推图片'}</strong>
+          {source && (
+            <span className="muted small">
+              {source.source_host ? `${source.source_host} · ` : ''}{source.orig_width} × {source.orig_height}
+            </span>
+          )}
+          <span className="muted small">低清缩略图（清理任务记录时同步删除）</span>
+        </div>
+      </div>
+    )}
+    {zoomThumb && hasThumb && (
+      <div
+        className={styles.reverseThumbLightbox}
+        role="dialog"
+        aria-label="放大查看反推缩略图"
+        onClick={() => setZoomThumb(false)}
+      >
+        <button
+          type="button"
+          className={styles.reverseThumbLightboxClose}
+          aria-label="关闭大图预览"
+          onClick={() => setZoomThumb(false)}
+        >
+          <X size={18} />
+        </button>
+        <img
+          src={thumbUrl}
+          alt="反推原图缩略图"
+          onClick={(e) => e.stopPropagation()}
+          onError={() => {
+            setThumbError(true);
+            setZoomThumb(false);
+          }}
+        />
+      </div>
+    )}
     <dl className={styles.kv}>
       <dt>图片反推</dt><dd>{request.model_label}</dd>
       {request.tag_model_key && <><dt>标签模型</dt><dd>{request.tag_model_key === request.model_key
@@ -273,23 +342,39 @@ function ReverseDetails({ job, onApply }: { job: GpuJob; onApply?: (job: GpuJob)
       </div>
       <div className={styles.reverseResultBlock}>
         <strong className="small">Danbooru 标签</strong>
-        <pre className={styles.reverseResultText}>{result.tags_text}</pre>
+        <pre className={styles.reverseResultText}>{result.tags_text || '（当前阈值下无命中标签）'}</pre>
       </div>
       <div className={styles.reverseActions}>
-        <button type="button" className="button secondary small" onClick={() => void copy(result.caption_text || '', '已复制自然语言')}>复制自然语言</button>
-        <button type="button" className="button secondary small" onClick={() => void copy(result.tags_text || '', '已复制 Danbooru 标签')}>复制标签</button>
-        <button type="button" className="button secondary small" onClick={() => void copy(result.prompt_text, '已复制合并提示词')}>复制合并结果</button>
+        <button type="button" className="button secondary small" disabled={!result.caption_text} onClick={() => void copy(result.caption_text || '', '已复制自然语言')}>复制自然语言</button>
+        <button type="button" className="button secondary small" disabled={!result.tags_text} onClick={() => void copy(result.tags_text || '', '已复制 Danbooru 标签')}>复制标签</button>
+        <button type="button" className="button secondary small" disabled={!result.prompt_text} onClick={() => void copy(result.prompt_text, '已复制合并提示词')}>复制合并结果</button>
         {onApply && <button type="button" className="button small" onClick={() => onApply(job)}>填入创作页提示词</button>}
       </div>
       {notice && <p role="status" className="small muted">{notice}</p>}
     </> : <>
-      <pre className={styles.reverseResultText}>{result.prompt_text}</pre>
+      <pre className={styles.reverseResultText}>{result.prompt_text || '（当前阈值下无命中标签，可点击下方按钮打开弹窗零算力调低阈值）'}</pre>
       {result.json_valid === false && <p className="muted small">JSON 结果需在回填窗口修正。</p>}
       <div className={styles.reverseActions}>
-        <button type="button" className="button secondary small" onClick={() => void copy(result.prompt_text)}>复制提示词</button>
+        <button type="button" className="button secondary small" disabled={!result.prompt_text} onClick={() => void copy(result.prompt_text)}>复制提示词</button>
         {onApply && <button type="button" className="button small" onClick={() => onApply(job)}>填入创作页提示词</button>}
       </div>
       {notice && <p role="status" className="small muted">{notice}</p>}
     </>)}
+    {hasStructuredBreakdown && result && (
+      <ReverseTagBreakdown
+        result={result}
+        mode="readonly"
+        showZh
+        filterOptions={{
+          generalThreshold: request.wd14_general_threshold ?? 0.35,
+          characterThreshold: request.wd14_character_threshold ?? 0.85,
+          keepRating: request.wd14_keep_rating ?? false,
+          replaceUnderscores: request.wd14_replace_underscores ?? true,
+          blockedTagsText: '',
+          blacklistEnabled: false,
+          manualOverrides: {},
+        }}
+      />
+    )}
   </section>;
 }

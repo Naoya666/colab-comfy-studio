@@ -330,6 +330,12 @@ _result = {key: _status[key] for key in (
     "state", "execution_id", "error_code", "error_message", "stage", "timings",
     "stage_started", "process_exited", "marker",
 ) if key in _status}
+_prog = _status.get("stage_progress")
+if isinstance(_prog, (int, float)) and not isinstance(_prog, bool) and 0 <= float(_prog) <= 100:
+    _result["stage_progress"] = round(float(_prog), 1)
+_detail = _status.get("stage_detail")
+if isinstance(_detail, str) and _detail.strip():
+    _result["stage_detail"] = _detail.strip()[:200]
 _reverse = _status.get("reverse_result")
 if _reverse is not None:
     if len(json.dumps(_reverse)) > 262144:

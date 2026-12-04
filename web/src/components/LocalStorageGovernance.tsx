@@ -41,6 +41,7 @@ export function formatStorageBytes(value?: number | null): string {
 
 const ACTION_TITLES: Record<LocalStorageCleanupAction, string> = {
   thumb_cache: '清空本地缩略图缓存',
+  reverse_thumbs: '清理图片反推历史缩略图',
   temp_and_orphans: '清理临时与孤立残留',
   diagnostics: '清理诊断与任务元数据',
   unfavorited_outputs: '按时间清理未收藏作品',
@@ -169,6 +170,7 @@ export function LocalStorageGovernance({
         result.action === 'unfavorited_outputs'
         || result.action === 'diagnostics'
         || result.action === 'uploaded_local_originals'
+        || result.action === 'reverse_thumbs'
       ) {
         onMutated?.();
       }
@@ -216,6 +218,7 @@ export function LocalStorageGovernance({
 
   const diskPct = overview?.disk.used_percent ?? 0;
   const thumbCat = categoryMap.get('thumb_cache');
+  const reverseThumbCat = categoryMap.get('reverse_thumbs');
   const tempCat = categoryMap.get('temp_and_orphans');
   const diagCat = categoryMap.get('diagnostics');
   const unfavCat = categoryMap.get('outputs_unfavorited');
@@ -421,6 +424,17 @@ export function LocalStorageGovernance({
                     {previewBusy === 'thumb_cache'
                       ? '统计中…'
                       : `清空缩略图缓存${thumbCat?.bytes ? ` (${formatStorageBytes(thumbCat.bytes)})` : ''}`}
+                  </button>
+                  <button
+                    type="button"
+                    className="button secondary small"
+                    disabled={Boolean(previewBusy) || !reverseThumbCat?.count}
+                    onClick={() => void openCleanupPreview('reverse_thumbs')}
+                  >
+                    <Trash2 size={13} aria-hidden />
+                    {previewBusy === 'reverse_thumbs'
+                      ? '统计中…'
+                      : `清理反推缩略图${reverseThumbCat?.bytes ? ` (${formatStorageBytes(reverseThumbCat.bytes)})` : ''}`}
                   </button>
                   <button
                     type="button"

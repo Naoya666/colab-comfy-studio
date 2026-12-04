@@ -1004,6 +1004,7 @@ def clear_job_history(
     rows = repo.list_by_states("jobs", _TERMINAL_JOB_STATES, user["id"], project_id=project_id)
     now = time.time()
     cleared = 0
+    failed_ids: list[str] = []
     for row in rows:
         state = str(row.get("state") or "").lower()
         if state not in _TERMINAL_JOB_STATES or row.get("history_cleared_at") is not None:
@@ -1021,9 +1022,29 @@ def clear_job_history(
                 continue
             if scope == "mock" and row.get("provider") != "mock":
                 continue
-        repo.update("jobs", row["id"], {"history_cleared_at": now}, user["id"])
+        patch: dict[str, object] = {"history_cleared_at": now}
+        if row.get("job_kind") == "image_reverse":
+            from .reverse_stage import delete_job_thumbnail
+
+            try:
+                delete_job_thumbnail(user["id"], row["id"])
+            except OSError as exc:
+                if target_ids is not None and len(target_ids) == 1:
+                    raise APIError("REVERSE_THUMB_DELETE_FAILED", "删除反推缩略图失败，请稍后重试", 500) from exc
+                failed_ids.append(row["id"])
+                continue
+            if isinstance(row.get("reverse_request"), dict):
+                req_data = dict(row["reverse_request"])
+                if isinstance(req_data.get("source_summary"), dict):
+                    req_data["source_summary"] = {**req_data["source_summary"], "has_thumbnail": False}
+                    patch["reverse_request"] = req_data
+        repo.update("jobs", row["id"], patch, user["id"])
         cleared += 1
-    return ok({"cleared": cleared}, request)
+    result_body: dict[str, object] = {"cleared": cleared}
+    if failed_ids:
+        result_body["failed_ids"] = failed_ids
+        result_body["failed_count"] = len(failed_ids)
+    return ok(result_body, request)
 
 
 @router.get("/jobs/{job_id}")

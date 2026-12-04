@@ -497,3 +497,77 @@ def test_unfavorited_cleanup_protects_uploading_job_outputs_via_source_job_id(fi
     assert c_res.json()["data"]["deleted_count"] == 0
     assert store.get("assets", in_flight_out["id"], "owner") is not None
     assert asset_path(in_flight_out).is_file()
+
+
+def test_local_storage_reverse_thumbs_scan_preview_and_cleanup_keeps_job_prompt(file_db_client):
+    client, store, _data_dir, headers, _user_headers = file_db_client
+    proj = store.create("projects", "owner", {"title": "Reverse Thumb Project"})
+    from app.gpu.repository import Repository
+    from app.reverse_stage import job_thumbnail_path
+
+    repo = Repository(store)
+    job = repo.create(
+        "jobs",
+        "owner",
+        {
+            "state": "completed",
+            "job_kind": "image_reverse",
+            "provider": "mock",
+            "workflow_key": "tool/image-reverse",
+            "reverse_request": {
+                "model_key": "wd14-swinv2-v3",
+                "model_label": "WD14 SwinV2 v3",
+                "output_style": "danbooru_tags",
+                "source_summary": {
+                    "source_kind": "upload",
+                    "orig_width": 640,
+                    "orig_height": 480,
+                    "retained": False,
+                    "has_thumbnail": True,
+                },
+            },
+            "reverse_result": {
+                "prompt_text": "1girl, landscape, sunrise",
+                "format": "tags",
+            },
+        },
+        proj["id"],
+    )
+    thumb_fp = job_thumbnail_path("owner", job["id"])
+    thumb_fp.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+    thumb_fp.write_bytes(b"RIFF" + b"0" * 2048)
+
+    ov = client.get("/api/gpu/storage/local", headers=headers).json()["data"]
+    cats = {c["key"]: c for c in ov["categories"]}
+    assert "reverse_thumbs" in cats
+    assert cats["reverse_thumbs"]["count"] == 1
+    assert cats["reverse_thumbs"]["bytes"] == 2052
+    assert cats["reverse_thumbs"]["cleanable"] is True
+    assert ov["safe_reclaimable_bytes"] >= 2052
+
+    prev = client.post(
+        "/api/gpu/storage/local/cleanup/preview",
+        json={"action": "reverse_thumbs"},
+        headers=headers,
+    ).json()["data"]
+    assert prev["item_count"] == 1
+    assert prev["reclaimable_bytes"] == 2052
+    assert any("保留反推提示词文本" in w for w in prev["warnings"])
+
+    res = client.post(
+        "/api/gpu/storage/local/cleanup",
+        json={"action": "reverse_thumbs", "confirmed": True},
+        headers=headers,
+    ).json()["data"]
+    assert res["deleted_count"] == 1
+    assert res["freed_bytes"] == 2052
+    assert not thumb_fp.exists()
+
+    # Thumbnail endpoint now returns 404 with private, no-store, while job & prompt remain intact.
+    thumb_resp = client.get(f"/api/gpu/reverse/jobs/{job['id']}/thumbnail", headers=headers)
+    assert thumb_resp.status_code == 404
+    assert "no-store" in thumb_resp.headers.get("cache-control", "")
+
+    job_resp = client.get(f"/api/gpu/jobs/{job['id']}", headers=headers).json()["data"]
+    assert job_resp["reverse_result"]["prompt_text"] == "1girl, landscape, sunrise"
+    assert job_resp["reverse_request"]["source_summary"]["has_thumbnail"] is False

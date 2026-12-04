@@ -5578,6 +5578,11 @@
   border: 1px solid var(--line-strong);
   border-radius: 20px;
 }
+.reverseDialogWide {
+  width: min(1040px, 94vw);
+  max-width: min(1040px, 94vw);
+  max-height: 90dvh;
+}
 .reverseDialog[open] { display: grid; }
 .reverseDialog::backdrop { background: var(--overlay); }
 .reverseDialog h2 { display: flex; align-items: center; gap: 8px; }
@@ -5596,12 +5601,440 @@
 .reverseTarget[data-disabled="true"] { opacity: .65; }
 .reverseTarget:has(input:checked) { outline: 2px solid currentColor; outline-offset: -2px; }
 .reverseTarget input { width: auto; }
-.reverseNotice { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; padding: 10px; border: 1px solid var(--line-strong); border-radius: 10px; }
+.reverseNotice { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; padding: 10px; border: 1px solid var(--line-strong); border-radius: 10px; font-size: 0.84rem; }
 .reverseSummary { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; }
 .reverseResultBlock { display: grid; gap: 8px; padding: 10px; border: 1px solid var(--line); border-radius: 10px; }
 .reverseResultText { max-height: 300px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+
+/* StageTimeline sub-progress */
+.stageSubProgress {
+  display: grid;
+  gap: 5px;
+  padding: 6px 8px;
+  border-radius: var(--r-sm);
+  background: var(--card-2);
+  border: 1px solid var(--line);
+}
+.stageSubProgressText {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 0.8rem;
+  color: var(--text-2);
+}
+
+/* ImageSourceDropzone compact staged preview */
+.reverseCompactPreview {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-md);
+  background: var(--bg);
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+.reverseCompactThumb {
+  width: 80px;
+  height: 80px;
+  object-fit: cover;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--line);
+  background: var(--card-2);
+  flex-shrink: 0;
+}
+.reverseCompactInfo {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+  flex: 1;
+}
+.reverseCompactMeta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+}
+.reverseEmbeddedInline {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 5px 8px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--warning-line);
+  background: var(--warning-bg);
+}
+.reverseEmbeddedInline > span {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.reverseCompactActions {
+  flex-shrink: 0;
+}
+
+/* Wide result two-column layout */
+.reverseResultStatusBar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 0.86rem;
+  color: var(--text-2);
+}
+.reverseWideLayout {
+  display: grid;
+  grid-template-columns: 290px minmax(0, 1fr);
+  gap: 16px;
+  align-items: start;
+}
+.reverseWideSidebar {
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+}
+.reverseWideMain {
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+  max-height: calc(90dvh - 165px);
+  overflow-y: auto;
+  padding-right: 2px;
+}
+.reverseWideThumbCard {
+  display: grid;
+  justify-items: center;
+  gap: 6px;
+  padding: 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  background: var(--bg);
+}
+.reverseWideThumb {
+  width: 100%;
+  max-height: 220px;
+  object-fit: contain;
+  border-radius: var(--r-sm);
+  background: var(--card-2);
+}
+.reverseControlSection {
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  padding: 8px 10px;
+  background: var(--bg);
+}
+.reverseSliderField {
+  display: grid;
+  gap: 4px;
+  font-size: 0.84rem;
+}
+.reverseSliderField input[type="range"] {
+  width: 100%;
+  accent-color: var(--primary);
+  cursor: pointer;
+}
+.reverseSliderHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.reverseBlacklistHeader {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.reverseDirtyBanner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 7px 10px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--warning-line);
+  background: var(--warning-bg);
+}
+
+/* WD14 breakdown visualization */
+.reverseBreakdownStack {
+  display: grid;
+  gap: 10px;
+}
+.reverseBreakdownSection {
+  display: grid;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  background: var(--bg);
+}
+.reverseBreakdownHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.reverseTagSearch {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 8px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-full);
+  background: var(--card);
+  color: var(--muted);
+}
+.reverseTagSearch input {
+  border: none;
+  background: transparent;
+  padding: 0;
+  font-size: 0.8rem;
+  min-width: 120px;
+  color: var(--text);
+}
+.reverseTagSearch input:focus {
+  outline: none;
+}
+.reverseRatingList,
+.reverseTagList {
+  display: grid;
+  gap: 5px;
+}
+.reverseRatingRow,
+.reverseTagRow {
+  display: grid;
+  grid-template-columns: minmax(0, 1.5fr) minmax(60px, 1fr) 40px;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 8px;
+  border-radius: var(--r-sm);
+  font-size: 0.82rem;
+  text-align: left;
+  color: var(--text);
+}
+.reverseTagRow {
+  border: 1px solid transparent;
+  background: var(--card);
+  cursor: pointer;
+  transition: border-color 0.12s ease, opacity 0.12s ease, background 0.12s ease;
+}
+.reverseTagRow:hover {
+  border-color: var(--line-strong);
+  background: var(--card-2);
+}
+.reverseTagRowStatic {
+  cursor: default;
+}
+.reverseTagRowStatic:hover {
+  border-color: transparent;
+  background: var(--card);
+}
+.reverseTagRowDimmed {
+  opacity: 0.56;
+}
+.reverseTagMain {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+.reverseTagMain input[type="checkbox"] {
+  width: auto;
+  margin: 0;
+  flex-shrink: 0;
+}
+.reverseTagName {
+  font-weight: 500;
+  overflow-wrap: anywhere;
+}
+.reverseTagZh {
+  color: var(--muted);
+  font-size: 0.78rem;
+  overflow-wrap: anywhere;
+}
+.reverseTagBadge {
+  font-size: 0.72rem;
+  padding: 1px 6px;
+  border-radius: var(--r-full);
+  border: 1px solid var(--line-strong);
+  color: var(--muted);
+}
+.reverseTagBadge[data-blocked="true"] {
+  border-color: var(--danger-line);
+  color: var(--danger);
+}
+.reverseRatingBarTrack,
+.reverseTagBarTrack {
+  position: relative;
+  height: 7px;
+  border-radius: var(--r-full);
+  background: var(--card-3);
+  overflow: hidden;
+}
+.reverseRatingBarFill,
+.reverseTagBarFill {
+  display: block;
+  height: 100%;
+  border-radius: var(--r-full);
+  background: var(--workspace-accent);
+  transition: width 0.15s ease;
+}
+.reverseRatingBarFill[data-tone="danger"] { background: var(--danger); }
+.reverseRatingBarFill[data-tone="warn"] { background: var(--warning); }
+.reverseRatingBarFill[data-tone="accent"] { background: var(--text-2); }
+.reverseRatingBarFill[data-tone="ok"] { background: var(--workspace-accent); }
+.reverseTagBarFill[data-selected="false"] { background: var(--muted); }
+.reverseTagScore {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  font-size: 0.78rem;
+  color: var(--text-2);
+}
+
+/* VLM Danbooru tag chips */
+.reverseTagChips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.reverseTagChip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 8px;
+  border-radius: var(--r-full);
+  border: 1px solid var(--line-strong);
+  background: var(--card-2);
+  color: var(--text);
+  font-size: 0.78rem;
+  cursor: pointer;
+}
+.reverseTagChip:hover {
+  border-color: var(--danger-line);
+  color: var(--danger);
+}
+
+/* JobDetailInspector reverse thumbnail */
+.reverseDetailThumbCard {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  background: var(--bg);
+}
+.reverseDetailThumbBtn {
+  position: relative;
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  background: var(--card-2);
+  overflow: hidden;
+  cursor: zoom-in;
+  flex-shrink: 0;
+}
+.reverseDetailThumb {
+  display: block;
+  width: 84px;
+  height: 84px;
+  object-fit: cover;
+}
+.reverseDetailThumbZoom {
+  position: absolute;
+  right: 4px;
+  bottom: 4px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  border-radius: var(--r-full);
+  background: var(--overlay);
+  color: #fff;
+}
+.reverseDetailThumbMeta {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+}
+.reverseThumbLightbox {
+  position: fixed;
+  inset: 0;
+  z-index: 1200;
+  display: grid;
+  place-items: center;
+  padding: 20px;
+  background: var(--overlay);
+}
+.reverseThumbLightbox img {
+  max-width: min(92vw, 640px);
+  max-height: 84dvh;
+  object-fit: contain;
+  border-radius: var(--r-md);
+  border: 1px solid var(--line-strong);
+  background: var(--card);
+}
+.reverseThumbLightboxClose {
+  position: fixed;
+  top: 16px;
+  right: 16px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 36px;
+  height: 36px;
+  border-radius: var(--r-full);
+  border: 1px solid var(--line-strong);
+  background: var(--card);
+  color: var(--text);
+  cursor: pointer;
+}
+
+@media (max-width: 767px) {
+  .reverseDialogWide {
+    width: min(100vw - 16px, 640px);
+    max-width: min(100vw - 16px, 640px);
+  }
+  .reverseWideLayout {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .reverseWideMain {
+    max-height: none;
+    overflow-y: visible;
+    padding-right: 0;
+  }
+  .reverseWideThumbCard {
+    grid-template-columns: auto minmax(0, 1fr);
+    justify-items: start;
+    align-items: center;
+  }
+  .reverseWideThumb {
+    width: 72px;
+    height: 72px;
+    max-height: 72px;
+    object-fit: cover;
+  }
+  .reverseCompactPreview {
+    flex-wrap: wrap;
+  }
+  .reverseRatingRow,
+  .reverseTagRow {
+    grid-template-columns: minmax(0, 1.3fr) minmax(44px, 0.8fr) 36px;
+  }
+}
+
 @media (max-width: 599px) {
-  .reverseDialog {
+  .reverseDialog,
+  .reverseDialogWide {
     width: 100dvw;
     height: 100dvh;
     max-width: none;

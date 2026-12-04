@@ -39,6 +39,11 @@ _WORKER_KEYS = frozenset({
     "prep_env",
     "prep_weights",
     "prep_cache",
+    "reverse_prepare_runtime",
+    "reverse_download_model",
+    "reverse_model_reuse",
+    "reverse_free_memory",
+    "reverse_infer",
 })
 _ACTIVE_STATES = frozenset({
     "queued", "validating", "waiting_for_capacity", "allocating", "preparing",

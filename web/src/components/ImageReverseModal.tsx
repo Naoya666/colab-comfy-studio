@@ -1,23 +1,38 @@
-import { useEffect, useRef, useState } from 'react';
-import { Clipboard, ImageUp, ScanText, X } from 'lucide-react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { Clipboard, RotateCcw, ScanText, SlidersHorizontal, X } from 'lucide-react';
 import {
-  ApiError, REVERSE_STYLE_LABELS, apiMessage, assetUrl, cancelGpuJob, createReverseJob,
-  deleteReverseStage, getGpuJob, getReferenceAssets, getReverseCatalog, previewReverseJob, stageReverseImage,
+  ApiError, REVERSE_STYLE_LABELS, apiMessage, createReverseJob,
+  deleteReverseStage, formatReverseModelLabel, formatReverseStyleLabel, getGpuJob, getReferenceAssets,
+  getReverseCatalog, previewReverseJob, reverseJobThumbnailUrl, stageReverseImage,
   type GalleryAsset, type GpuJob, type Provider, type ReverseBinding, type ReverseCatalog, type ReversePreview,
   type ReverseSelection, type ReverseStage, type ReverseStyle, type ReverseSubmission, type ReverseTarget,
 } from '../lib/gpu-api';
-import { joinPromptParts } from '../lib/fixed-prompts';
+import { cancelGpuJob } from '../lib/gpu-api';
+import { formatDuration } from '../lib/job-history';
 import { parseJsonPrompt } from '../lib/json-prompt';
 import { jobStageLabel, jobStateLabel } from '../lib/job-stage-rows';
 import { useBodyScrollLock } from '../lib/modal-scroll-lock';
+import {
+  DEFAULT_BLOCKED_TAGS_TEXT,
+  buildCombinedDualPrompt,
+  candidateFloorBounds,
+  countBlacklistMatchesInResult,
+  evaluateReverseTags,
+  readStoredBlockedTags,
+  writeStoredBlockedTags,
+  type ReverseFilterOptions,
+} from '../lib/reverse-tag-filter';
+import { buildReverseJobStages, computeTimelineSegments } from '../lib/stage-timeline';
 import { keyId, terminalStates } from '../lib/ui-helpers';
 import type { GpuAccount } from './AccountDirectory';
+import { ImageSourceDropzone, type ImageSourceMeta } from './ImageSourceDropzone';
+import { JsonCodeBlock } from './JsonCodeBlock';
+import { ReverseTagBreakdown } from './ReverseTagBreakdown';
 import { StageTimelineBar } from './StageTimelineBar';
 import styles from '../gpu.module.css';
 
 const FAMILY_NAMES = { wd14: 'WD14 v3', joycaption: 'JoyCaption Beta One', qwen_vl: 'Qwen-VL' };
 const RELATIONS = { match: '同规格', downgrade: '降级复用', upgrade: '高于所选' };
-const STAGES = ['reverse_prepare_runtime', 'reverse_download_model', 'reverse_model_reuse', 'reverse_free_memory', 'reverse_infer'];
 const NATURAL_LANGUAGE_STYLES: ReverseStyle[] = ['english_detailed', 'english_concise', 'chinese_detailed'];
 
 function specName(spec?: ReverseTarget['effective_spec'] | null) {
@@ -28,6 +43,11 @@ function specName(spec?: ReverseTarget['effective_spec'] | null) {
 
 function targetKey(target: ReverseTarget) {
   return target.target_instance_id || 'new';
+}
+
+function clampThreshold(value: number, floor: number): number {
+  if (!Number.isFinite(value)) return floor;
+  return Math.max(floor, Math.min(1, value));
 }
 
 export type ReverseApplyMode = 'replace' | 'append' | 'merge';
@@ -50,15 +70,15 @@ export function ImageReverseModal({
   onApply: (text: string, mode: ReverseApplyMode) => string | undefined;
   onRatio?: (width: number, height: number) => void;
 }) {
+  const isHistoryReview = Boolean(initialJob);
   const dialog = useRef<HTMLDialogElement>(null);
-  const fileInput = useRef<HTMLInputElement>(null);
   const stageRef = useRef<ReverseStage | null>(null);
   const alive = useRef(false);
   const pending = useRef<{ key: string; body: ReverseSubmission } | null>(null);
   const bound = useRef(false);
+
   const [stage, setStage] = useState<ReverseStage | null>(null);
-  const [url, setUrl] = useState('');
-  const [picking, setPicking] = useState(false);
+  const [sourceMeta, setSourceMeta] = useState<ImageSourceMeta | null>(null);
   const [assets, setAssets] = useState<GalleryAsset[] | null>(null);
   const [busy, setBusy] = useState('');
   const [error, setError] = useState('');
@@ -76,19 +96,45 @@ export function ImageReverseModal({
   const [idle, setIdle] = useState('15');
   const [limit, setLimit] = useState('15');
   const [extra, setExtra] = useState('');
-  const [general, setGeneral] = useState('0.35');
-  const [character, setCharacter] = useState('0.85');
-  const [rating, setRating] = useState(false);
-  const [replaceUnderscores, setReplaceUnderscores] = useState(true);
+
+  // WD14 parameters (shared between submit form and zero-compute post-filter)
+  const [general, setGeneral] = useState(() =>
+    initialJob?.reverse_request?.wd14_general_threshold != null
+      ? String(initialJob.reverse_request.wd14_general_threshold)
+      : '0.35',
+  );
+  const [character, setCharacter] = useState(() =>
+    initialJob?.reverse_request?.wd14_character_threshold != null
+      ? String(initialJob.reverse_request.wd14_character_threshold)
+      : '0.85',
+  );
+  const [rating, setRating] = useState(() =>
+    initialJob?.reverse_request?.wd14_keep_rating ?? false,
+  );
+  const [replaceUnderscores, setReplaceUnderscores] = useState(() =>
+    initialJob?.reverse_request?.wd14_replace_underscores ?? true,
+  );
+  const [showZh, setShowZh] = useState(true);
+  const [blockedTagsText, setBlockedTagsText] = useState<string>(() => readStoredBlockedTags());
+  const [blacklistEnabled, setBlacklistEnabled] = useState(!isHistoryReview);
+  const [filterApplied, setFilterApplied] = useState(false);
+  const [manualOverrides, setManualOverrides] = useState<Record<string, boolean>>({});
+  const [textDirty, setTextDirty] = useState(false);
+  const [thumbError, setThumbError] = useState(false);
+
   const [preview, setPreview] = useState<ReversePreview | null>(null);
   const [selected, setSelected] = useState('');
   const [shortening, setShortening] = useState(false);
   const [job, setJob] = useState<GpuJob | null>(initialJob || null);
+  const [fetchedAtMs, setFetchedAtMs] = useState<number>(() => Date.now());
+  const [clockMs, setClockMs] = useState<number>(() => Date.now());
   const [result, setResult] = useState(initialJob?.reverse_result?.prompt_text || '');
   const [captionResult, setCaptionResult] = useState(initialJob?.reverse_result?.caption_text || '');
   const [tagsResult, setTagsResult] = useState(initialJob?.reverse_result?.tags_text || '');
   const [freeResult, setFreeResult] = useState(false);
   const [mismatchAccepted, setMismatchAccepted] = useState(false);
+  const [controlsOpen] = useState(() => (typeof window === 'undefined' ? true : window.innerWidth >= 768));
+
   useBodyScrollLock(true);
 
   useEffect(() => {
@@ -115,8 +161,72 @@ export function ImageReverseModal({
     return () => controller.abort();
   }, [account, initialJob, provider]);
 
+  useEffect(() => {
+    setThumbError(false);
+  }, [job?.id, stage?.staged_image_id]);
+
   const jobId = job?.id;
   const active = Boolean(jobId && !terminalStates.has(job?.state || ''));
+
+  useEffect(() => {
+    if (!active) return;
+    setClockMs(Date.now());
+    const id = window.setInterval(() => setClockMs(Date.now()), 1000);
+    return () => window.clearInterval(id);
+  }, [active]);
+
+  const generalNum = Number(general);
+  const characterNum = Number(character);
+  const safeGeneral = Number.isFinite(generalNum) ? Math.max(0, Math.min(1, generalNum)) : 0.35;
+  const safeCharacter = Number.isFinite(characterNum) ? Math.max(0, Math.min(1, characterNum)) : 0.85;
+
+  const currentFilterOptions = useMemo<ReverseFilterOptions>(() => ({
+    generalThreshold: safeGeneral,
+    characterThreshold: safeCharacter,
+    keepRating: rating,
+    replaceUnderscores,
+    blockedTagsText,
+    blacklistEnabled,
+    manualOverrides,
+  }), [blockedTagsText, blacklistEnabled, manualOverrides, rating, replaceUnderscores, safeCharacter, safeGeneral]);
+
+  const applyCompletedJobResult = useRef<(next: GpuJob) => void>(() => {});
+  applyCompletedJobResult.current = (next: GpuJob) => {
+    const rev = next.reverse_result;
+    if (!rev) return;
+    setManualOverrides({});
+    setTextDirty(false);
+    const hasStructuredWd14 = Boolean(rev.tags && rev.tags.length > 0);
+    const dual = rev.format === 'dual' || (rev.caption_text != null && rev.tags_text != null);
+    if (hasStructuredWd14 && !rev.candidates_truncated) {
+      const evaluated = evaluateReverseTags(rev.tags, rev.ratings, {
+        generalThreshold: next.reverse_request?.wd14_general_threshold ?? safeGeneral,
+        characterThreshold: next.reverse_request?.wd14_character_threshold ?? safeCharacter,
+        keepRating: next.reverse_request?.wd14_keep_rating ?? rating,
+        replaceUnderscores: next.reverse_request?.wd14_replace_underscores ?? replaceUnderscores,
+        blockedTagsText,
+        blacklistEnabled: true,
+        manualOverrides: {},
+      });
+      setBlacklistEnabled(true);
+      setFilterApplied(true);
+      if (dual) {
+        setCaptionResult(rev.caption_text || '');
+        setTagsResult(evaluated.tagsText);
+        setResult(buildCombinedDualPrompt(rev.caption_text || '', evaluated.tagsText));
+      } else {
+        setResult(evaluated.tagsText);
+        setCaptionResult('');
+        setTagsResult(evaluated.tagsText);
+      }
+      return;
+    }
+    setFilterApplied(false);
+    setResult(rev.prompt_text || '');
+    setCaptionResult(rev.caption_text || '');
+    setTagsResult(rev.tags_text || '');
+  };
+
   useEffect(() => {
     if (!jobId || !active) return;
     let live = true;
@@ -125,11 +235,12 @@ export function ImageReverseModal({
       try {
         const next = await getGpuJob(jobId!);
         if (!live) return;
+        const now = Date.now();
+        setFetchedAtMs(now);
+        setClockMs(now);
         setJob(next);
         if (next.reverse_result) {
-          setResult(next.reverse_result.prompt_text);
-          setCaptionResult(next.reverse_result.caption_text || '');
-          setTagsResult(next.reverse_result.tags_text || '');
+          applyCompletedJobResult.current(next);
         }
         if (terminalStates.has(next.state || '')) return;
       } catch (cause) {
@@ -176,21 +287,159 @@ export function ImageReverseModal({
   const targets = preview ? [preview.create_new, ...preview.reusable_instances] : [];
   const target = targets.find((item) => targetKey(item) === selected);
   const binding = job?.reverse_request?.workflow_binding;
-  const isJson = job?.reverse_result?.format === 'json';
-  const isDual = Boolean(!freeResult && job?.reverse_result && (
-    job.reverse_result.format === 'dual'
-    || (job.reverse_result.caption_text != null && job.reverse_result.tags_text != null)
+  const reverseResult = job?.reverse_result || null;
+  const isJson = !freeResult && reverseResult?.format === 'json';
+  const isDual = Boolean(!freeResult && reverseResult && (
+    reverseResult.format === 'dual'
+    || (reverseResult.caption_text != null && reverseResult.tags_text != null)
   ));
-  const combinedResult = joinPromptParts(captionResult, tagsResult, 'comma');
+  const hasWd14Structured = Boolean(!freeResult && reverseResult && (
+    (reverseResult.tags && reverseResult.tags.length > 0)
+    || (reverseResult.ratings && reverseResult.ratings.length > 0)
+  ));
+  const hasWd14Tags = Boolean(!freeResult && reverseResult?.tags && reverseResult.tags.length > 0);
+  const isVlmTagList = Boolean(!freeResult && reverseResult && reverseResult.format === 'tags' && !hasWd14Tags);
+  const hasResult = Boolean((reverseResult && !active) || freeResult);
+
+  const bounds = useMemo(() => candidateFloorBounds(reverseResult), [reverseResult]);
+  const evaluated = useMemo(
+    () => (hasWd14Structured ? evaluateReverseTags(reverseResult?.tags, reverseResult?.ratings, currentFilterOptions) : null),
+    [currentFilterOptions, hasWd14Structured, reverseResult?.ratings, reverseResult?.tags],
+  );
+  const historyBlacklistDiffCount = useMemo(() => {
+    if (!isHistoryReview || filterApplied || !hasWd14Tags) return 0;
+    return countBlacklistMatchesInResult(reverseResult, safeGeneral, safeCharacter, rating, blockedTagsText);
+  }, [blockedTagsText, filterApplied, hasWd14Tags, isHistoryReview, rating, reverseResult, safeCharacter, safeGeneral]);
+
+  const activeTagsText = isDual ? tagsResult : result;
+  const filterDiffersFromDirtyText = Boolean(
+    textDirty && filterApplied && evaluated && evaluated.tagsText !== activeTagsText,
+  );
+  const combinedResult = buildCombinedDualPrompt(captionResult, tagsResult);
   const mismatch = Boolean(binding && (!workflow || workflow.workflow_id !== binding.workflow_id ||
     String(workflow.workflow_version) !== String(binding.workflow_version)));
   const dimensions = stage
     ? { orig_width: stage.orig_width, orig_height: stage.orig_height }
     : job?.reverse_request?.source_summary;
-  const jsonValid = !isJson || parseJsonPrompt(result).ok;
+  const parsedJsonPreview = useMemo(() => (isJson ? parseJsonPrompt(result) : null), [isJson, result]);
+  const jsonValid = !isJson || Boolean(parsedJsonPreview?.ok);
+  const prettyJson = useMemo(() => {
+    if (!isJson || !parsedJsonPreview?.ok) return '';
+    try {
+      return JSON.stringify(parsedJsonPreview.value, null, 2);
+    } catch {
+      return '';
+    }
+  }, [isJson, parsedJsonPreview]);
 
-  async function stageSource(source: Parameters<typeof stageReverseImage>[0]) {
-    if (busy || job || preview) return;
+  const vlmTagChips = useMemo(() => {
+    if (!isVlmTagList) return [];
+    return result.split(/[,，\n]+/).map((item) => item.trim()).filter(Boolean);
+  }, [isVlmTagList, result]);
+
+  const elapsedDeltaSeconds = active ? Math.max(0, (clockMs - fetchedAtMs) / 1000) : 0;
+  const timeline = useMemo(() => buildReverseJobStages({
+    state: job?.state,
+    stage: job?.stage,
+    timings: (job?.timings || job?.worker_timings || null) as Record<string, number> | null,
+    timingDetails: job?.timing_details || null,
+    elapsedDeltaSeconds,
+  }), [elapsedDeltaSeconds, job?.stage, job?.state, job?.timing_details, job?.timings, job?.worker_timings]);
+  const timelineSummary = useMemo(() => computeTimelineSegments(timeline), [timeline]);
+
+  const thumbSrc = stage?.thumbnail
+    || (!thumbError && job?.id && job.reverse_request?.source_summary?.has_thumbnail
+      ? reverseJobThumbnailUrl(job.id)
+      : '');
+
+  function syncFilteredText(nextOptions: ReverseFilterOptions, applyNow = true) {
+    if (!hasWd14Tags || !reverseResult) return;
+    if (applyNow) setFilterApplied(true);
+    if (textDirty) return;
+    const nextEval = evaluateReverseTags(reverseResult.tags, reverseResult.ratings, nextOptions);
+    if (isDual) {
+      setTagsResult(nextEval.tagsText);
+      setResult(buildCombinedDualPrompt(captionResult, nextEval.tagsText));
+    } else {
+      setResult(nextEval.tagsText);
+      setTagsResult(nextEval.tagsText);
+    }
+  }
+
+  function updateGeneralThreshold(nextVal: string) {
+    setGeneral(nextVal);
+    const parsed = Number(nextVal);
+    if (hasWd14Tags && Number.isFinite(parsed)) {
+      syncFilteredText({ ...currentFilterOptions, generalThreshold: Math.max(0, Math.min(1, parsed)) });
+    }
+  }
+
+  function updateCharacterThreshold(nextVal: string) {
+    setCharacter(nextVal);
+    const parsed = Number(nextVal);
+    if (hasWd14Tags && Number.isFinite(parsed)) {
+      syncFilteredText({ ...currentFilterOptions, characterThreshold: Math.max(0, Math.min(1, parsed)) });
+    }
+  }
+
+  function updateKeepRating(nextVal: boolean) {
+    setRating(nextVal);
+    if (hasWd14Tags) {
+      syncFilteredText({ ...currentFilterOptions, keepRating: nextVal });
+    }
+  }
+
+  function updateReplaceUnderscores(nextVal: boolean) {
+    setReplaceUnderscores(nextVal);
+    if (hasWd14Tags) {
+      syncFilteredText({ ...currentFilterOptions, replaceUnderscores: nextVal });
+    }
+  }
+
+  function updateBlockedTags(nextText: string) {
+    setBlockedTagsText(nextText);
+    writeStoredBlockedTags(nextText);
+    if (hasWd14Tags && (blacklistEnabled || filterApplied)) {
+      const nextEnabled = true;
+      setBlacklistEnabled(nextEnabled);
+      syncFilteredText({ ...currentFilterOptions, blockedTagsText: nextText, blacklistEnabled: nextEnabled });
+    }
+  }
+
+  function resetBlockedTags() {
+    updateBlockedTags(DEFAULT_BLOCKED_TAGS_TEXT);
+    setNotice('已恢复默认过滤词');
+  }
+
+  function toggleBlacklistEnabled(nextEnabled: boolean) {
+    setBlacklistEnabled(nextEnabled);
+    if (hasWd14Tags) {
+      syncFilteredText({ ...currentFilterOptions, blacklistEnabled: nextEnabled });
+    }
+  }
+
+  function toggleTag(tagKey: string, nextSelected: boolean) {
+    const nextOverrides = { ...manualOverrides, [tagKey]: nextSelected };
+    setManualOverrides(nextOverrides);
+    syncFilteredText({ ...currentFilterOptions, manualOverrides: nextOverrides });
+  }
+
+  function applyFilteredToTextarea() {
+    if (!evaluated) return;
+    setTextDirty(false);
+    setFilterApplied(true);
+    if (isDual) {
+      setTagsResult(evaluated.tagsText);
+      setResult(buildCombinedDualPrompt(captionResult, evaluated.tagsText));
+    } else {
+      setResult(evaluated.tagsText);
+      setTagsResult(evaluated.tagsText);
+    }
+    setNotice('已按当前筛选条件更新文本框');
+  }
+
+  async function stageSource(source: Parameters<typeof stageReverseImage>[0], meta?: ImageSourceMeta) {
+    if (busy || job || preview) return false;
     setBusy('stage');
     setError('');
     setNotice('');
@@ -199,25 +448,43 @@ export function ImageReverseModal({
       const next = await stageReverseImage(source);
       if (!alive.current) {
         void deleteReverseStage(next.staged_image_id).catch(() => {});
-        return;
+        return false;
       }
       const previous = stageRef.current;
       stageRef.current = next;
       setStage(next);
-      setPicking(false);
+      if (meta) {
+        setSourceMeta(meta);
+      } else if (source instanceof File) {
+        setSourceMeta({ kind: 'upload', label: source.name ? `本地上传 · ${source.name}` : '本地上传' });
+      } else if (source.source_kind === 'url') {
+        let host = 'URL 导入';
+        try { host = `URL · ${new URL(source.url).host}`; } catch { /* ignore */ }
+        setSourceMeta({ kind: 'url', label: host });
+      } else {
+        setSourceMeta({ kind: 'asset', label: '作品库' });
+      }
       if (previous) void deleteReverseStage(previous.staged_image_id).catch(() => {});
-    } catch (cause) { if (alive.current) setError(apiMessage(cause)); }
-    finally { if (alive.current) setBusy(''); }
+      return true;
+    } catch (cause) {
+      if (alive.current) setError(apiMessage(cause));
+      return false;
+    } finally {
+      if (alive.current) setBusy('');
+    }
   }
 
-  async function chooseAsset() {
-    setPicking(!picking);
-    if (assets || picking) return;
+  async function loadGalleryAssets() {
+    if (assets) return;
     setBusy('assets');
     setError('');
-    try { setAssets((await getReferenceAssets()).filter((item) => item.mime?.startsWith('image/'))); }
-    catch (cause) { setError(apiMessage(cause)); }
-    finally { setBusy(''); }
+    try {
+      setAssets((await getReferenceAssets()).filter((item) => item.mime?.startsWith('image/')));
+    } catch (cause) {
+      setError(apiMessage(cause));
+    } finally {
+      setBusy('');
+    }
   }
 
   async function loadPreview() {
@@ -261,10 +528,17 @@ export function ImageReverseModal({
     try {
       const next = await createReverseJob(pending.current.body, pending.current.key);
       bound.current = true;
+      const now = Date.now();
+      setFetchedAtMs(now);
+      setClockMs(now);
       setJob(next);
-      setResult(next.reverse_result?.prompt_text || '');
-      setCaptionResult(next.reverse_result?.caption_text || '');
-      setTagsResult(next.reverse_result?.tags_text || '');
+      if (next.reverse_result) {
+        applyCompletedJobResult.current(next);
+      } else {
+        setResult('');
+        setCaptionResult('');
+        setTagsResult('');
+      }
       onJob(next);
     } catch (cause) {
       if (!(cause instanceof ApiError) || cause.status === 0 || cause.status >= 500) {
@@ -281,6 +555,9 @@ export function ImageReverseModal({
     setError('');
     try {
       const next = await cancelGpuJob(jobId);
+      const now = Date.now();
+      setFetchedAtMs(now);
+      setClockMs(now);
       setJob(next);
       onJob(next);
     } catch (cause) { setError(apiMessage(cause)); }
@@ -299,21 +576,28 @@ export function ImageReverseModal({
   }
 
   const close = () => { if (busy !== 'submit') onClose(); };
-  const timings = (job?.timings || job?.worker_timings || {}) as Record<string, number>;
-  const timeline = STAGES.filter((key) => key in timings || key === job?.stage).map((key) => ({
-    key, label: jobStageLabel(key), seconds: typeof timings[key] === 'number' ? timings[key] : null,
-    status: key === job?.stage && active ? 'in_progress' as const : job?.state === 'failed' && key === job?.stage
-      ? 'failed' as const : 'completed' as const,
-  }));
+
+  const summaryDurationText = timelineSummary.hasMeasuredDuration
+    ? `总耗时 ${formatDuration(timelineSummary.totalSeconds)}`
+    : (typeof job?.execution_seconds === 'number' && Number.isFinite(job.execution_seconds) && job.execution_seconds >= 0
+      ? `约 ${formatDuration(job.execution_seconds)}`
+      : '暂无计时');
 
   return (
-    <dialog ref={dialog} className={`${styles.dialog} ${styles.reverseDialog}`} aria-labelledby="image-reverse-title"
+    <dialog
+      ref={dialog}
+      className={`${styles.dialog} ${styles.reverseDialog} ${hasResult ? styles.reverseDialogWide : ''}`}
+      aria-labelledby="image-reverse-title"
       onCancel={(event) => { event.preventDefault(); close(); }}
       onClick={(event) => { if (event.target === event.currentTarget) close(); }}
       onPaste={(event) => {
         const file = Array.from(event.clipboardData.files).find((item) => item.type.startsWith('image/'));
-        if (file && !job && !preview) { event.preventDefault(); void stageSource(file); }
-      }}>
+        if (file && !job && !preview) {
+          event.preventDefault();
+          void stageSource(file, { kind: 'upload', label: '剪贴板粘贴' });
+        }
+      }}
+    >
       <div className={styles.cardHead}>
         <h2 id="image-reverse-title"><ScanText size={18} aria-hidden /> 图片反推</h2>
         <button type="button" className={styles.iconGhost} aria-label="关闭图片反推" disabled={busy === 'submit'} onClick={close}><X size={19} /></button>
@@ -322,53 +606,32 @@ export function ImageReverseModal({
       {notice && <p role="status" className="muted small">{notice}</p>}
 
       {!job && !preview && !freeResult && <>
-        <section className={styles.reverseSource} onDragOver={(event) => event.preventDefault()} onDrop={(event) => {
-          event.preventDefault();
-          const file = event.dataTransfer.files[0];
-          if (file) void stageSource(file);
-        }}>
-          <input ref={fileInput} type="file" hidden accept="image/png,image/jpeg,image/webp,image/gif,image/bmp"
-            onChange={(event) => {
-              const file = event.currentTarget.files?.[0];
-              event.currentTarget.value = '';
-              if (file) void stageSource(file);
-            }} />
-          {stage && <img className={styles.reverseThumbnail} src={stage.thumbnail} alt="反推图片预览" />}
-          <div className={styles.stack}>
-            <button type="button" className="button secondary small" disabled={Boolean(busy)}
-              onClick={() => fileInput.current?.click()}><ImageUp size={16} />{stage ? '更换本地图片' : '上传图片'}</button>
-            <span className="muted small">{stage ? `${stage.orig_width} × ${stage.orig_height}` : '可拖拽或粘贴图片 · 最大 20 MiB'}</span>
-          </div>
-        </section>
-        <form className={styles.reverseUrl} onSubmit={(event) => {
-          event.preventDefault();
-          if (url.trim()) void stageSource({ source_kind: 'url', url: url.trim() });
-        }}>
-          <input aria-label="图片 URL" placeholder="https:// 图片地址" value={url} onChange={(event) => setUrl(event.target.value)} />
-          <button type="submit" className="button secondary small" disabled={Boolean(busy) || !url.trim()}>加载 URL</button>
-        </form>
-        <div className={styles.reverseActions}>
-          <button type="button" className="button secondary small" disabled={!referenceId || Boolean(busy)}
-            onClick={() => referenceId && void stageSource({ source_kind: 'asset', asset_id: referenceId })}>使用当前参考图</button>
-          <button type="button" className="button secondary small" disabled={Boolean(busy)}
-            aria-expanded={picking} onClick={() => void chooseAsset()}>从作品库选图</button>
-        </div>
-        {busy === 'stage' && <p role="status" className="muted small">正在加载图片…</p>}
-        {picking && <div className={styles.reverseAssets}>
-          {busy === 'assets' && <p role="status" className="small muted">正在读取作品库…</p>}
-          {assets?.length === 0 && <p className="muted small">作品库暂无图片</p>}
-          {assets?.map((asset) => <button type="button" key={asset.id} disabled={Boolean(busy)} className="button secondary small"
-            onClick={() => void stageSource({ source_kind: 'asset', asset_id: asset.id })}>
-            <img src={assetUrl(asset, true)} alt="" loading="lazy" />{asset.filename || asset.id}
-          </button>)}
-        </div>}
-        <p className="muted small">临时上传和 URL 图片用完即销毁，任务只保留结果和来源摘要。</p>
-        {stage?.embedded_prompt.detected && <div className={styles.reverseNotice}>
-          <strong>检测到 PNG 内嵌提示词</strong>
-          <button type="button" className="button secondary small" onClick={() => {
-            setResult(stage.embedded_prompt.prompt_text || ''); setFreeResult(true); setError('');
-          }}>免费直读</button>
-        </div>}
+        <ImageSourceDropzone
+          stage={stage}
+          sourceMeta={sourceMeta}
+          busy={busy === 'stage'}
+          assetsLoading={busy === 'assets'}
+          assets={assets}
+          referenceId={referenceId}
+          onSelectFile={(file) => {
+            void stageSource(file, { kind: 'upload', label: file.name ? `本地上传 · ${file.name}` : '本地上传' });
+          }}
+          onSubmitUrl={(nextUrl) => stageSource({ source_kind: 'url', url: nextUrl })}
+          onOpenGallery={loadGalleryAssets}
+          onSelectAsset={(assetId, label) => {
+            void stageSource({ source_kind: 'asset', asset_id: assetId }, { kind: 'asset', label: label ? `作品库 · ${label}` : '作品库' });
+          }}
+          onSelectReference={referenceId ? () => {
+            void stageSource({ source_kind: 'asset', asset_id: referenceId }, { kind: 'reference', label: '当前参考图' });
+          } : undefined}
+          onReadEmbedded={() => {
+            if (!stage?.embedded_prompt.detected) return;
+            setResult(stage.embedded_prompt.prompt_text || '');
+            setFreeResult(true);
+            setError('');
+          }}
+        />
+
         <div className={styles.segmented} role="tablist" aria-label="反推模式">
           <button type="button" role="tab" aria-selected={reverseMode === 'single'} data-active={reverseMode === 'single'}
             disabled={!catalog} onClick={() => { setReverseMode('single'); setSpecIndex(''); }}>单模型</button>
@@ -382,6 +645,7 @@ export function ImageReverseModal({
               if (!NATURAL_LANGUAGE_STYLES.includes(style)) setStyle('english_detailed');
             }}>双模型组合</button>
         </div>
+
         {reverseMode === 'single' ? <>
           <div className={styles.reverseGrid}>
             <label className="field">反推模型
@@ -441,18 +705,40 @@ export function ImageReverseModal({
             </select>
           </label>
         </>}
+
         {usesWd14 && <details className="foldable">
-          <summary>WD14 标签阈值</summary>
-          <div className={`foldContent ${styles.reverseGrid}`}>
-            <label className="field">通用阈值<input type="number" min="0" max="1" step="0.01" value={general} onChange={(e) => setGeneral(e.target.value)} /></label>
-            <label className="field">角色阈值<input type="number" min="0" max="1" step="0.01" value={character} onChange={(e) => setCharacter(e.target.value)} /></label>
-            <label className={styles.checkRow}><input type="checkbox" checked={rating} onChange={(e) => setRating(e.target.checked)} />保留评分标签</label>
-            <label className={styles.checkRow}><input type="checkbox" checked={replaceUnderscores} onChange={(e) => setReplaceUnderscores(e.target.checked)} />下划线换为空格</label>
+          <summary>WD14 标签阈值与自动过滤</summary>
+          <div className={`foldContent ${styles.stack}`}>
+            <div className={styles.reverseGrid}>
+              <label className="field">通用阈值<input type="number" min="0" max="1" step="0.01" value={general} onChange={(e) => setGeneral(e.target.value)} /></label>
+              <label className="field">角色阈值<input type="number" min="0" max="1" step="0.01" value={character} onChange={(e) => setCharacter(e.target.value)} /></label>
+              <label className={styles.checkRow}><input type="checkbox" checked={rating} onChange={(e) => setRating(e.target.checked)} />保留评分标签</label>
+              <label className={styles.checkRow}><input type="checkbox" checked={replaceUnderscores} onChange={(e) => setReplaceUnderscores(e.target.checked)} />下划线换为空格</label>
+            </div>
+            <div className={styles.stack}>
+              <div className={styles.reverseBlacklistHeader}>
+                <span className="small">自动过滤标签（结果页可零算力随时开关）</span>
+                <button type="button" className="button ghost small" onClick={resetBlockedTags}>
+                  <RotateCcw size={12} aria-hidden />恢复默认
+                </button>
+              </div>
+              <textarea
+                aria-label="自动过滤标签"
+                rows={2}
+                value={blockedTagsText}
+                onChange={(e) => {
+                  setBlockedTagsText(e.target.value);
+                  writeStoredBlockedTags(e.target.value);
+                }}
+              />
+            </div>
           </div>
         </details>}
+
         {usesVlm && <label className="field">{effectiveTagModelKey ? '附加指令（选填，仅作用于自然语言描述）' : '附加指令（选填）'}
           <textarea maxLength={500} rows={2} value={extra} onChange={(e) => setExtra(e.target.value)} />
         </label>}
+
         <details className="foldable">
           <summary>算力与保留 · {provider === 'mock' ? '离线模拟' : 'Colab'}{chosenSpec ? ` · ${specName(chosenSpec.key)}` : ''} · {idle} 分钟</summary>
           <div className={`foldContent ${styles.reverseGrid}`}>
@@ -521,9 +807,18 @@ export function ImageReverseModal({
         </div>
       </section>}
 
-      {job && <>
-        <p role="status" className="small">{jobStateLabel(job.state)}{job.stage && ` · ${jobStageLabel(job.stage)}`}</p>
-        <StageTimelineBar title="反推进度" items={timeline} />
+      {job && !hasResult && <>
+        <p role="status" className="small">
+          {jobStateLabel(job.state)}
+          {job.stage_detail ? ` · ${job.stage_detail}` : job.stage ? ` · ${jobStageLabel(job.stage)}` : ''}
+        </p>
+        <StageTimelineBar
+          title="反推进度"
+          items={timeline}
+          fallbackTotalSeconds={job.execution_seconds}
+          activeDetail={job.stage_detail}
+          activeProgress={job.stage_progress}
+        />
         {active && <div className={styles.reverseActions}>
           <button className="button secondary" type="button" disabled={Boolean(busy) || job.cancel_requested === true} onClick={() => void cancel()}>
             {job.cancel_requested ? '正在取消…' : '取消反推'}
@@ -533,59 +828,331 @@ export function ImageReverseModal({
         {job.error_message && <p role="alert" className="status error">{job.error_message}</p>}
       </>}
 
-      {((job?.reverse_result && !active) || freeResult) && (isDual ? <>
-        <section className={styles.reverseResultBlock} aria-label="自然语言反推结果">
-          <label className="field">自然语言<textarea rows={5} value={captionResult} onChange={(e) => setCaptionResult(e.target.value)} /></label>
-          <div className={styles.reverseActions}>
-            <button type="button" className="button secondary small" disabled={!captionResult.trim()}
-              onClick={() => fillText(captionResult, 'replace', '已填入自然语言')}>替换主提示词</button>
-            {!promptIsJson && <button type="button" className="button secondary small" disabled={!captionResult.trim()}
-              onClick={() => fillText(captionResult, 'append', '已追加自然语言')}>追加到末尾</button>}
-            <button type="button" className="button secondary small" disabled={!captionResult.trim()}
-              onClick={() => void copyText(captionResult, '已复制自然语言')}><Clipboard size={15} />复制</button>
+      {hasResult && (
+        <div className={styles.stack}>
+          {job && (
+            <>
+              <div className={styles.reverseResultStatusBar} role="status">
+                <span>
+                  {jobStateLabel(job.state)}
+                  {job.reverse_request ? ` · ${formatReverseModelLabel(job.reverse_request)}` : ''}
+                  {` · ${summaryDurationText}`}
+                </span>
+              </div>
+              {timeline.length > 0 && (
+                <details className="foldable">
+                  <summary>阶段耗时明细（{summaryDurationText}）</summary>
+                  <div className="foldContent">
+                    <StageTimelineBar
+                      title="反推进度"
+                      items={timeline}
+                      fallbackTotalSeconds={job.execution_seconds}
+                    />
+                  </div>
+                </details>
+              )}
+              {job.error_message && <p role="alert" className="status error">{job.error_message}</p>}
+            </>
+          )}
+
+          <div className={styles.reverseWideLayout}>
+            <aside className={styles.reverseWideSidebar} aria-label="原图与参数调节">
+              {thumbSrc && (
+                <div className={styles.reverseWideThumbCard}>
+                  <img
+                    className={styles.reverseWideThumb}
+                    src={thumbSrc}
+                    alt="反推原图缩略图"
+                    onError={() => setThumbError(true)}
+                  />
+                  {dimensions && (
+                    <span className="muted small">{dimensions.orig_width} × {dimensions.orig_height}</span>
+                  )}
+                </div>
+              )}
+
+              <dl className={styles.kv}>
+                {freeResult ? (
+                  <>
+                    <dt>来源</dt><dd>PNG 内嵌元数据（0 算力直读）</dd>
+                  </>
+                ) : job?.reverse_request ? (
+                  <>
+                    <dt>模型</dt><dd>{formatReverseModelLabel(job.reverse_request)}</dd>
+                    <dt>风格</dt><dd>{formatReverseStyleLabel(job.reverse_request)}</dd>
+                    {reverseResult?.inference_seconds != null && (
+                      <>
+                        <dt>推理耗时</dt><dd>{formatDuration(reverseResult.inference_seconds)}</dd>
+                      </>
+                    )}
+                  </>
+                ) : null}
+                {dimensions && !thumbSrc && (
+                  <>
+                    <dt>分辨率</dt><dd>{dimensions.orig_width} × {dimensions.orig_height}</dd>
+                  </>
+                )}
+              </dl>
+
+              {hasWd14Tags && (
+                <details className={`foldable ${styles.reverseControlSection}`} open={controlsOpen}>
+                  <summary>
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                      <SlidersHorizontal size={13} aria-hidden />
+                      实时微调（0 算力）
+                    </span>
+                  </summary>
+                  <div className={`foldContent ${styles.stack}`}>
+                    {historyBlacklistDiffCount > 0 && !filterApplied && (
+                      <div className={styles.reverseNotice}>
+                        <span className="small">本地黑名单可过滤此历史结果中的 {historyBlacklistDiffCount} 个标签。</span>
+                        <button
+                          type="button"
+                          className="button secondary small"
+                          onClick={() => {
+                            setBlacklistEnabled(true);
+                            syncFilteredText({ ...currentFilterOptions, blacklistEnabled: true }, true);
+                          }}
+                        >
+                          应用当前过滤规则
+                        </button>
+                      </div>
+                    )}
+
+                    <label className={styles.reverseSliderField}>
+                      <span className={styles.reverseSliderHead}>
+                        <span>通用阈值</span>
+                        <strong>{clampThreshold(safeGeneral, bounds.generalFloor).toFixed(2)}</strong>
+                      </span>
+                      <input
+                        type="range"
+                        aria-label="实时通用阈值"
+                        min={bounds.generalFloor}
+                        max={1}
+                        step={0.01}
+                        value={clampThreshold(safeGeneral, bounds.generalFloor)}
+                        onChange={(e) => updateGeneralThreshold(e.target.value)}
+                      />
+                    </label>
+
+                    <label className={styles.reverseSliderField}>
+                      <span className={styles.reverseSliderHead}>
+                        <span>角色阈值</span>
+                        <strong>{clampThreshold(safeCharacter, bounds.characterFloor).toFixed(2)}</strong>
+                      </span>
+                      <input
+                        type="range"
+                        aria-label="实时角色阈值"
+                        min={bounds.characterFloor}
+                        max={1}
+                        step={0.01}
+                        value={clampThreshold(safeCharacter, bounds.characterFloor)}
+                        onChange={(e) => updateCharacterThreshold(e.target.value)}
+                      />
+                    </label>
+
+                    <label className={styles.checkRow}>
+                      <input
+                        type="checkbox"
+                        checked={rating}
+                        onChange={(e) => updateKeepRating(e.target.checked)}
+                      />
+                      保留评分标签
+                    </label>
+                    <label className={styles.checkRow}>
+                      <input
+                        type="checkbox"
+                        checked={replaceUnderscores}
+                        onChange={(e) => updateReplaceUnderscores(e.target.checked)}
+                      />
+                      下划线换为空格
+                    </label>
+                    <label className={styles.checkRow}>
+                      <input
+                        type="checkbox"
+                        checked={showZh}
+                        onChange={(e) => setShowZh(e.target.checked)}
+                      />
+                      显示中文释义
+                    </label>
+
+                    <div className={styles.stack}>
+                      <div className={styles.reverseBlacklistHeader}>
+                        <span className="small">自动过滤标签</span>
+                        {evaluated && evaluated.autoFilteredCount > 0 && blacklistEnabled && (
+                          <span className="pill">已自动过滤 {evaluated.autoFilteredCount} 个</span>
+                        )}
+                      </div>
+                      <div className={styles.reverseActions}>
+                        <label className={styles.checkRow}>
+                          <input
+                            type="checkbox"
+                            checked={blacklistEnabled}
+                            onChange={(e) => toggleBlacklistEnabled(e.target.checked)}
+                          />
+                          {blacklistEnabled ? '启用过滤' : '已暂停本次过滤'}
+                        </label>
+                        <button type="button" className="button ghost small" onClick={resetBlockedTags}>
+                          <RotateCcw size={12} aria-hidden />恢复默认
+                        </button>
+                      </div>
+                      <textarea
+                        aria-label="结果页自动过滤标签"
+                        rows={3}
+                        value={blockedTagsText}
+                        onChange={(e) => updateBlockedTags(e.target.value)}
+                      />
+                    </div>
+                  </div>
+                </details>
+              )}
+            </aside>
+
+            <div className={styles.reverseWideMain}>
+              {isDual ? (
+                <>
+                  <section className={styles.reverseResultBlock} aria-label="自然语言反推结果">
+                    <label className="field">自然语言
+                      <textarea rows={5} value={captionResult} onChange={(e) => setCaptionResult(e.target.value)} />
+                    </label>
+                    <div className={styles.reverseActions}>
+                      <button type="button" className="button secondary small" disabled={!captionResult.trim()}
+                        onClick={() => fillText(captionResult, 'replace', '已填入自然语言')}>替换主提示词</button>
+                      {!promptIsJson && <button type="button" className="button secondary small" disabled={!captionResult.trim()}
+                        onClick={() => fillText(captionResult, 'append', '已追加自然语言')}>追加到末尾</button>}
+                      <button type="button" className="button secondary small" disabled={!captionResult.trim()}
+                        onClick={() => void copyText(captionResult, '已复制自然语言')}><Clipboard size={15} />复制</button>
+                    </div>
+                  </section>
+
+                  <section className={styles.reverseResultBlock} aria-label="Danbooru 标签反推结果">
+                    {filterDiffersFromDirtyText && (
+                      <div className={styles.reverseDirtyBanner} role="status">
+                        <span className="small">筛选条件已变化，当前保留你的手动修改</span>
+                        <button type="button" className="button secondary small" onClick={applyFilteredToTextarea}>
+                          用新筛选结果更新文本框
+                        </button>
+                      </div>
+                    )}
+                    <label className="field">Danbooru 标签
+                      <textarea
+                        rows={4}
+                        value={tagsResult}
+                        onChange={(e) => {
+                          setTagsResult(e.target.value);
+                          setTextDirty(true);
+                        }}
+                      />
+                    </label>
+                    {!tagsResult.trim() && (
+                      <p className="muted small" role="status">
+                        当前阈值或过滤规则下无匹配标签，请调低阈值或放宽过滤词。
+                      </p>
+                    )}
+                    <div className={styles.reverseActions}>
+                      <button type="button" className="button secondary small" disabled={!tagsResult.trim()}
+                        onClick={() => fillText(tagsResult, 'replace', '已填入 Danbooru 标签')}>替换主提示词</button>
+                      {!promptIsJson && <button type="button" className="button secondary small" disabled={!tagsResult.trim()}
+                        onClick={() => fillText(tagsResult, 'append', '已追加 Danbooru 标签')}>追加到末尾</button>}
+                      <button type="button" className="button secondary small" disabled={!tagsResult.trim()}
+                        onClick={() => void copyText(tagsResult, '已复制 Danbooru 标签')}><Clipboard size={15} />复制</button>
+                    </div>
+                  </section>
+
+                  <div className={styles.reverseActions}>
+                    <button type="button" className="button" disabled={!combinedResult.trim()}
+                      onClick={() => fillText(combinedResult, 'replace', '已合并填入主提示词')}>合并填入</button>
+                    {!promptIsJson && <button type="button" className="button secondary" disabled={!combinedResult.trim()}
+                      onClick={() => fillText(combinedResult, 'append', '已合并追加到末尾')}>合并追加到末尾</button>}
+                    <button type="button" className="button secondary" disabled={!combinedResult.trim()}
+                      onClick={() => void copyText(combinedResult, '已复制合并提示词')}><Clipboard size={15} />合并复制</button>
+                    {onRatio && dimensions && <button type="button" className="button secondary"
+                      onClick={() => { onRatio(dimensions.orig_width, dimensions.orig_height); setNotice('已调整画幅'); }}>按此图比例调整画幅</button>}
+                  </div>
+                </>
+              ) : (
+                <section className={styles.reverseResultBlock} aria-label="反推提示词结果">
+                  {mismatch && <div className={styles.reverseNotice}>
+                    <strong>当前已切换工作流，JSON 结构可能不匹配</strong>
+                    <label className={styles.checkRow}><input type="checkbox" checked={mismatchAccepted}
+                      onChange={(e) => setMismatchAccepted(e.target.checked)} />确认填入当前工作流</label>
+                  </div>}
+                  {!jsonValid && <p role="alert" className="status error">请先修正结果中的 JSON 再回填。</p>}
+                  {filterDiffersFromDirtyText && (
+                    <div className={styles.reverseDirtyBanner} role="status">
+                      <span className="small">筛选条件已变化，当前保留你的手动修改</span>
+                      <button type="button" className="button secondary small" onClick={applyFilteredToTextarea}>
+                        用新筛选结果更新文本框
+                      </button>
+                    </div>
+                  )}
+                  <label className="field">反推结果
+                    <textarea
+                      rows={hasWd14Structured ? 5 : 8}
+                      value={result}
+                      onChange={(e) => {
+                        setResult(e.target.value);
+                        if (hasWd14Tags) setTextDirty(true);
+                      }}
+                    />
+                  </label>
+                  {hasWd14Tags && !result.trim() && (
+                    <p className="muted small" role="status">
+                      当前阈值或过滤规则下无匹配标签，请调低阈值或放宽过滤词。
+                    </p>
+                  )}
+                  {isJson && jsonValid && prettyJson && (
+                    <JsonCodeBlock pretty={prettyJson} compact={result.trim()} summary="展开格式化 JSON 预览" />
+                  )}
+                  {isVlmTagList && vlmTagChips.length > 0 && (
+                    <div className={styles.reverseTagChips} aria-label="点击可快速移除标签">
+                      {vlmTagChips.map((chip, idx) => (
+                        <button
+                          key={`${chip}-${idx}`}
+                          type="button"
+                          className={styles.reverseTagChip}
+                          title="点击移除此标签"
+                          onClick={() => {
+                            const next = vlmTagChips.filter((_, i) => i !== idx).join(', ');
+                            setResult(next);
+                          }}
+                        >
+                          <span>{chip}</span>
+                          <X size={11} aria-hidden />
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                  <div className={styles.reverseActions}>
+                    <button type="button" className="button" disabled={!result.trim() || !jsonValid || (mismatch && !mismatchAccepted)}
+                      onClick={() => fillText(result, 'replace')}>替换主提示词</button>
+                    {(isJson ? promptIsJson : !promptIsJson) && <button type="button" className="button secondary"
+                      disabled={!result.trim() || !jsonValid || (mismatch && !mismatchAccepted)}
+                      onClick={() => fillText(result, isJson ? 'merge' : 'append')}>{isJson ? '合并到当前 JSON' : '追加到末尾'}</button>}
+                    <button type="button" className="button secondary" disabled={!result.trim()} onClick={() => void copyText(result)}><Clipboard size={15} />复制</button>
+                    {onRatio && dimensions && <button type="button" className="button secondary"
+                      onClick={() => { onRatio(dimensions.orig_width, dimensions.orig_height); setNotice('已调整画幅'); }}>按此图比例调整画幅</button>}
+                    {freeResult && <button type="button" className="button secondary" onClick={() => { setFreeResult(false); setNotice(''); }}>返回图片设置</button>}
+                  </div>
+                </section>
+              )}
+
+              {hasWd14Structured && reverseResult && (
+                <ReverseTagBreakdown
+                  result={reverseResult}
+                  mode="interactive"
+                  showZh={showZh}
+                  filterOptions={currentFilterOptions}
+                  characterTags={evaluated?.characterTags}
+                  generalTags={evaluated?.generalTags}
+                  selectedCount={evaluated?.selectedCount}
+                  onToggleTag={toggleTag}
+                />
+              )}
+            </div>
           </div>
-        </section>
-        <section className={styles.reverseResultBlock} aria-label="Danbooru 标签反推结果">
-          <label className="field">Danbooru 标签<textarea rows={4} value={tagsResult} onChange={(e) => setTagsResult(e.target.value)} /></label>
-          <div className={styles.reverseActions}>
-            <button type="button" className="button secondary small" disabled={!tagsResult.trim()}
-              onClick={() => fillText(tagsResult, 'replace', '已填入 Danbooru 标签')}>替换主提示词</button>
-            {!promptIsJson && <button type="button" className="button secondary small" disabled={!tagsResult.trim()}
-              onClick={() => fillText(tagsResult, 'append', '已追加 Danbooru 标签')}>追加到末尾</button>}
-            <button type="button" className="button secondary small" disabled={!tagsResult.trim()}
-              onClick={() => void copyText(tagsResult, '已复制 Danbooru 标签')}><Clipboard size={15} />复制</button>
-          </div>
-        </section>
-        <div className={styles.reverseActions}>
-          <button type="button" className="button" disabled={!combinedResult.trim()}
-            onClick={() => fillText(combinedResult, 'replace', '已合并填入主提示词')}>合并填入</button>
-          {!promptIsJson && <button type="button" className="button secondary" disabled={!combinedResult.trim()}
-            onClick={() => fillText(combinedResult, 'append', '已合并追加到末尾')}>合并追加到末尾</button>}
-          <button type="button" className="button secondary" disabled={!combinedResult.trim()}
-            onClick={() => void copyText(combinedResult, '已复制合并提示词')}><Clipboard size={15} />合并复制</button>
-          {onRatio && dimensions && <button type="button" className="button secondary"
-            onClick={() => { onRatio(dimensions.orig_width, dimensions.orig_height); setNotice('已调整画幅'); }}>按此图比例调整画幅</button>}
         </div>
-      </> : <>
-        {mismatch && <div className={styles.reverseNotice}>
-          <strong>当前已切换工作流，JSON 结构可能不匹配</strong>
-          <label className={styles.checkRow}><input type="checkbox" checked={mismatchAccepted}
-            onChange={(e) => setMismatchAccepted(e.target.checked)} />确认填入当前工作流</label>
-        </div>}
-        {!jsonValid && <p role="alert" className="status error">请先修正结果中的 JSON 再回填。</p>}
-        <label className="field">反推结果<textarea rows={8} value={result} onChange={(e) => setResult(e.target.value)} /></label>
-        <div className={styles.reverseActions}>
-          <button type="button" className="button" disabled={!result.trim() || !jsonValid || (mismatch && !mismatchAccepted)}
-            onClick={() => fillText(result, 'replace')}>替换主提示词</button>
-          {(isJson ? promptIsJson : !promptIsJson) && <button type="button" className="button secondary"
-            disabled={!result.trim() || !jsonValid || (mismatch && !mismatchAccepted)}
-            onClick={() => fillText(result, isJson ? 'merge' : 'append')}>{isJson ? '合并到当前 JSON' : '追加到末尾'}</button>}
-          <button type="button" className="button secondary" disabled={!result.trim()} onClick={() => void copyText(result)}><Clipboard size={15} />复制</button>
-          {onRatio && dimensions && <button type="button" className="button secondary"
-            onClick={() => { onRatio(dimensions.orig_width, dimensions.orig_height); setNotice('已调整画幅'); }}>按此图比例调整画幅</button>}
-          {freeResult && <button type="button" className="button secondary" onClick={() => { setFreeResult(false); setNotice(''); }}>返回图片设置</button>}
-        </div>
-      </>)}
+      )}
     </dialog>
   );
 }

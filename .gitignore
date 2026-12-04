@@ -9,6 +9,8 @@ __pycache__/
 .pytest_cache/
 .ruff_cache/
 data/
+!/web/src/data/
+!/web/src/data/*
 artifacts/
 *.db
 *.pyc

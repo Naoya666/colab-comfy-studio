@@ -3,7 +3,7 @@ import {
   Zap, Search, RefreshCw, Image as ImageIcon, Film, Loader, ChevronRight, ChevronDown,
   Square, RotateCcw, Trash2, Layers, Eraser, Folder, Terminal, ScanText,
 } from 'lucide-react';
-import { formatReverseModelLabel, formatReverseStyleLabel, type GpuJob, type GpuWorkflow, type Project } from '../lib/gpu-api';
+import { formatReverseModelLabel, formatReverseStyleLabel, reverseJobThumbnailUrl, type GpuJob, type GpuWorkflow, type Project } from '../lib/gpu-api';
 import styles from '../gpu.module.css';
 import { formatDateTime, jobSize, progressPercent, readableState, terminalStates } from '../lib/ui-helpers';
 import { jobStageLabel, jobStateLabel } from '../lib/job-stage-rows';
@@ -75,6 +75,7 @@ export function TasksPanel({
   });
   const [cleanupMenuOpen, setCleanupMenuOpen] = useState(false);
   const [pendingClear, setPendingClear] = useState<{ title: string; description: string; request: JobClearRequest } | null>(null);
+  const [failedReverseThumbs, setFailedReverseThumbs] = useState<Set<string>>(() => new Set());
 
   const stateOf = (job: GpuJob) => String(job.state || 'queued').toLowerCase();
   const isActive = (job: GpuJob) => !terminalStates.has(stateOf(job));
@@ -204,13 +205,21 @@ export function TasksPanel({
     const jobKey = String(job.id || job.job_id || `job-${index}`);
     const s = stateOf(job);
     const reverse = job.job_kind === 'image_reverse';
-    const pct = progressPercent(job.progress);
+    const stagePct = typeof job.stage_progress === 'number' && Number.isFinite(job.stage_progress)
+      ? Math.max(0, Math.min(100, Math.round(job.stage_progress)))
+      : null;
+    const pct = reverse && stagePct !== null ? stagePct : progressPercent(job.progress);
     const done = DONE.includes(s);
     const running = RUNNING.includes(s);
     const failed = FAILED.includes(s);
     const waiting = WAITING.includes(s);
     const video = /i2v|video|ref2v|t2v/i.test(job.workflow_key || '');
     const thumb = done && job.output_asset_ids?.[0] && !video ? `/api/assets/${job.output_asset_ids[0]}/thumbnail` : '';
+    const showReverseThumb = Boolean(
+      reverse
+      && job.reverse_request?.source_summary?.has_thumbnail
+      && !failedReverseThumbs.has(job.id),
+    );
     const size = jobSize(job);
     const err = job.error_message || job.error;
     const instanceId = String(job.instance_id || '');
@@ -230,7 +239,25 @@ export function TasksPanel({
       <article className={`${styles.jobCard} ${nested ? styles.nestedJobCard : ''}`} key={jobKey} data-inspected={selectedId === job.id}>
         <div className={styles.jobTop}>
           <div className={styles.jobThumb}>
-            {reverse ? <ScanText size={22} strokeWidth={1.4} aria-hidden /> : thumb ? <img src={thumb} alt="" loading="lazy" /> : video ? <Film size={22} strokeWidth={1.4} aria-hidden /> : <ImageIcon size={22} strokeWidth={1.4} aria-hidden />}
+            {reverse ? (
+              showReverseThumb ? (
+                <img
+                  src={reverseJobThumbnailUrl(job.id)}
+                  alt=""
+                  loading="lazy"
+                  onError={() => {
+                    setFailedReverseThumbs((curr) => {
+                      if (curr.has(job.id)) return curr;
+                      const next = new Set(curr);
+                      next.add(job.id);
+                      return next;
+                    });
+                  }}
+                />
+              ) : (
+                <ScanText size={22} strokeWidth={1.4} aria-hidden />
+              )
+            ) : thumb ? <img src={thumb} alt="" loading="lazy" /> : video ? <Film size={22} strokeWidth={1.4} aria-hidden /> : <ImageIcon size={22} strokeWidth={1.4} aria-hidden />}
           </div>
           <div className={styles.jobInfo}>
             <div className={styles.jobTitleRow}>
@@ -262,7 +289,7 @@ export function TasksPanel({
               <span>
                 {job.allocation_retry?.active
                   ? formatAllocationRetryHeadline(job.allocation_retry)
-                  : running ? (job.stage ? jobStageLabel(job.stage) : reverse ? '反推中…' : pct !== null ? `生成中 ${pct}%` : '生成中…') : '排队等待中'}
+                  : running ? (job.stage_detail || (job.stage ? jobStageLabel(job.stage) : reverse ? '反推中…' : pct !== null ? `生成中 ${pct}%` : '生成中…')) : '排队等待中'}
               </span>
             </div>
             <div className={styles.progress} data-indeterminate={pct === null}><span style={pct !== null ? { width: `${pct}%` } : undefined} /></div>

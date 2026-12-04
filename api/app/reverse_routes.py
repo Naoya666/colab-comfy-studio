@@ -1,14 +1,16 @@
 """Authenticated image reversal catalog, staging and explicit admission."""
 from __future__ import annotations
 
+import contextlib
 import json
+import logging
 import os
 import re
 import time
 import uuid
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, Depends, Header, Request
+from fastapi import APIRouter, Depends, Header, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import UploadFile
@@ -42,7 +44,14 @@ from .gpu.reverse_models import (
 )
 from .gpu.specs import compare_specs, gpu_spec_order_settings, spec_key
 from .presenters import public_job
-from .reverse_stage import bind_stage, delete_stage, stage_image
+from .reverse_stage import (
+    bind_stage,
+    delete_job_thumbnail,
+    delete_stage,
+    persist_job_thumbnail,
+    read_job_thumbnail,
+    stage_image,
+)
 from .reverse_url_fetch import MAX_IMAGE_BYTES, fetch_reverse_image, too_large
 from .storage import asset_path
 
@@ -507,7 +516,43 @@ def submit(payload: dict, request: Request, idempotency_key: Annotated[str | Non
     finally:
         if reserved and not created:
             reverse_borrow.release(repo, owner, instance["id"], lease["id"], job_id)
+    if created:
+        thumb_written = False
+        try:
+            persist_job_thumbnail(owner, job["id"], str(body.staged_image_id))
+            thumb_written = True
+            req_data = dict(job.get("reverse_request") or {})
+            summary = dict(req_data.get("source_summary") or {})
+            summary["has_thumbnail"] = True
+            req_data["source_summary"] = summary
+            job = repo.update("jobs", job["id"], {"reverse_request": req_data}, owner)
+        except Exception as exc:
+            logging.getLogger(__name__).warning(
+                "reverse thumbnail persist failed for job %s (%s)", job["id"], type(exc).__name__,
+            )
+            if thumb_written:
+                with contextlib.suppress(OSError):
+                    delete_job_thumbnail(owner, job["id"])
     return ok(public_job(job), request, 202)
+
+
+_NO_STORE_HEADERS = {
+    "Cache-Control": "private, no-store",
+    "Pragma": "no-cache",
+    "X-Content-Type-Options": "nosniff",
+}
+
+
+@router.get("/jobs/{job_id}/thumbnail")
+def job_thumbnail(job_id: Id, user=Depends(current_user), store=Depends(get_store)):
+    repo = Repository(store)
+    job = own(repo, "jobs", job_id, user)
+    if job.get("job_kind") != "image_reverse" or job.get("history_cleared_at") is not None:
+        return Response(status_code=404, headers=_NO_STORE_HEADERS)
+    content = read_job_thumbnail(user["id"], job["id"])
+    if content is None:
+        return Response(status_code=404, headers=_NO_STORE_HEADERS)
+    return Response(content=content, media_type="image/webp", headers=_NO_STORE_HEADERS)
 
 
 @router.get("/jobs/{job_id}/native-session")

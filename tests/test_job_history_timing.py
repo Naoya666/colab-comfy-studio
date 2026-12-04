@@ -167,3 +167,41 @@ def test_safe_history_value_drops_credentials_inside_nested_metadata():
     assert value == {"metadata": {"safe": "kept"}}
     assert "api-secret" not in repr(value)
     assert "nested-api-secret" not in repr(value)
+
+
+def test_reverse_worker_stages_are_preserved_in_job_timings_and_live_elapsed():
+    running_job = {
+        "state": "running",
+        "stage": "reverse_download_model",
+        "stage_started": 500.0,
+        "worker_timings": {"reverse_prepare_runtime": 1.2},
+    }
+    events = [
+        {"state": "queued", "created_at": 490.0},
+        {"state": "allocating", "created_at": 492.0},
+        {"state": "running", "created_at": 498.0},
+    ]
+    running_details = job_timing_details(running_job, events, now=507.5)
+    assert running_details["queue"]["seconds"] == 2.0
+    assert running_details["allocate"]["seconds"] == 6.0
+    assert running_details["reverse_prepare_runtime"] == {"seconds": 1.2, "source": "worker", "status": "completed"}
+    assert running_details["reverse_download_model"] == {"seconds": 7.5, "source": "worker", "status": "in_progress"}
+
+    done_timings = job_timings(
+        {
+            "state": "completed",
+            "worker_timings": {
+                "reverse_prepare_runtime": 1.2,
+                "reverse_download_model": 8.4,
+                "reverse_model_reuse": 0.1,
+                "reverse_free_memory": 0.4,
+                "reverse_infer": 2.3,
+            },
+        },
+        events,
+    )
+    assert done_timings["reverse_prepare_runtime"] == 1.2
+    assert done_timings["reverse_download_model"] == 8.4
+    assert done_timings["reverse_model_reuse"] == 0.1
+    assert done_timings["reverse_free_memory"] == 0.4
+    assert done_timings["reverse_infer"] == 2.3

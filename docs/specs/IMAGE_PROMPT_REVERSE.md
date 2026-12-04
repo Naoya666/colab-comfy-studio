@@ -32,8 +32,8 @@
 | **原生域借用保护** | 1. 与 `native.begin_write` 共享 `dispatch_lock` 互斥围栏，先确认无在途写入并立围栏阻塞新写，再校验上游 `/queue` 严格 `idle`（否则原子回滚）；<br>2. 不修改实例 `native` 域归属；<br>3. 不修改/不缩短原生域原定保留时长；<br>4. 仅在远端反推进程确认退出后才解除借用占用。 |
 | **算力规格与降级复用展示** | WD14 可选 `CPU + 全部 GPU`；JoyCaption/Qwen-VL 可选 `全部满足 ≥15GB 显存门槛的 GPU`。二次确认弹窗必含「新建所选规格」，并列出所有满足模型最低算力门槛的空闲 `creation`/`native` 实例供用户显式点选（支持降级复用展示，如选 A100 时若 L4/T4 空闲也一并展示）；复用时以目标实例真实规格执行与计费。 |
 | **入口与图片来源** | 创作页「提示词」卡片右上角按钮打开弹窗；支持 **本地上传 / 拖拽 / 剪贴板粘贴 / URL 上传 / 当前参考图或作品库挑图**；PNG 内嵌提示词支持免费直读。 |
-| **图片归属与隐私** | 临时上传及 URL 拉取的图片**用完即丢，绝不进入素材库、绝不长期落盘、绝不写入远端 `payload.json`**；任务详情仅记录反推文本与元数据，**不保存原图**。 |
-| **任务页展示** | 反推任务接入 `jobs` 体系，[JobsPage.tsx](../../web/src/pages/JobsPage.tsx) 顶部新增轻量筛选 **`全部 / 生成 / 反推`**；任务详情可复查与复制反推结果。 |
+| **图片归属与隐私** | 临时上传及 URL 拉取的原始/推理图**用完即物理销毁，绝不进入素材库、绝不写入远端 `payload.json`**；任务创建提交成功后仅在独立私有目录 `reverse-thumbs/<owner_hash>/<job_id>.webp` 留存已去元数据的低清 WebP 缩略图（400px，响应头 `Cache-Control: private, no-store`），删除/清理任务历史或执行存储治理清理时同步物理删除。详见 [IMAGE_REVERSE_UX_ENHANCEMENT.md](IMAGE_REVERSE_UX_ENHANCEMENT.md)。 |
+| **任务页展示** | 反推任务接入 `jobs` 体系，[JobsPage.tsx](../../web/src/pages/JobsPage.tsx) 顶部新增轻量筛选 **`全部 / 生成 / 反推`**；任务卡片与详情展示低清缩略图、实时阶段进度/耗时与 WD14 结构化分级/角色/标签置信度明细，支持宽弹窗零算力二次微调。 |
 
 ---
 
@@ -91,7 +91,8 @@ flowchart TB
 ### 2.2 九条核心不变量
 
 1. **宿主机零推理不变量**：控制台进程不引入 `onnxruntime`、`torch`、`llama-cpp-python` 等重推理依赖，不加载任何模型权重；仅使用现有 `httpx` + `Pillow` 完成受限 URL 拉取与缩放。
-2. **原图全链路零留存不变量**：通过本地上传、剪贴板粘贴、URL 拉取传入的反推图片不生成 `assets` 行、不进入作品库、不提供 HTTP 图片读取接口；控制面临时文件在任务终态、取消或过期时立即物理删除；远端图片**绝不写入 `payload.json`**，仅通过独立 `0600` 文件 `input.bin` 传入且在 worker 读入内存后、启动推理前立即 `unlink`（不依赖 `finally`），并在取消/恢复脚本里兜底清除。
+2. **原图零留存与低清缩略图治理不变量**（经 [IMAGE_REVERSE_UX_ENHANCEMENT.md](IMAGE_REVERSE_UX_ENHANCEMENT.md) 修订）：通过本地上传、剪贴板粘贴、URL 拉取传入的反推原图不生成 `assets` 行、不进入作品库；控制面临时原图与 `.thumb.webp` 在任务终态、取消或过期时立即物理删除；远端图片**绝不写入 `payload.json`**，仅通过独立 `0600` 文件 `input.bin` 传入且在 worker 读入内存后、启动推理前立即 `unlink`（不依赖 `finally`），并在取消/恢复脚本里兜底清除。仅在任务创建事务成功提交（`created == True`）后，控制面在独立私有目录 `data_dir/reverse-thumbs/<owner_hash>/<job_id>.webp` 原子落盘一份已剥离 EXIF/PNG 元数据的 400px 低清 WebP 缩略图，鉴权读取严格校验 owner 与 `Cache-Control: private, no-store`，清理任务历史或本地存储治理清理 `reverse_thumbs` 时按「先删盘、后写库」同步物理删除。
+   - **实时进度与 WD14 结构化输出补充**：`job_history._WORKER_KEYS` 完整纳入 5 个 `reverse_*` 阶段，Worker 通过 `stage_started` / `stage_progress` / `stage_detail` 节流上报下载与双模型子步骤进度；WD14 输出包含 4 项全量 `ratings`、分池保留的 `character`/`general` 候选 `tags` 及实际 `*_candidate_floor` / `candidates_truncated` / `empty_at_threshold` 标记，支持前端零算力二次微调与按需懒加载本地中英词典。
 3. **固定白名单与受控执行不变量**：延续 [runtime_worker.py](../../api/app/gpu/runtime_worker.py) 的安全模型——远端仅接受结构化 `image_reverse` JSON 快照，模型权重、`mmproj` 与 `llama.cpp` 构建产物均锁定精确版本与 SHA-256，禁止前端传入任意下载 URL、模型路径、原始 JSON Schema 或 Shell 命令。
 4. **本地磁盘隔离与“只清内存不清模型”不变量**：反推模型固定存放在 `/content/ai-studio/reverse-models/`，反推运行时存放在 `/content/ai-studio/reverse/`，与 `creation` ComfyUI 目录和 `native` 工作区完全隔离。生图/原生 ComfyUI 的 LRU 驱逐逻辑绝不扫描或删除 `/content/ai-studio/reverse-models/`；反推下载逻辑绝不删除任何 ComfyUI 模型目录。
 5. **全局环境零污染不变量**：反推依赖绝不写入 Colab 系统全局 `site-packages`，不修改 `vm_baseline_digest`；域转移（`domain-transfer`）的彻底拆除脚本同步清理 `/content/ai-studio/reverse/` 与 `/content/ai-studio/reverse-models/`，保持域转移纯净性。

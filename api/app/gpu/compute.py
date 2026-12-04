@@ -296,22 +296,36 @@ class MockGPUExecutor:
             state["failed"] = True
         if job.get("job_kind") == "image_reverse":
             import json
+            import time as _time
 
             execution = job["execution_id"]
             result = {"execution_id": execution}
             if state["remaining"] > 0 and not state["failed"]:
                 state["remaining"] -= 1
-                return {**result, "state": "running", "stage": "reverse_infer"}
+                started_at = state.setdefault("stage_started", _time.time())
+                return {
+                    **result,
+                    "state": "running",
+                    "stage": "reverse_infer",
+                    "stage_started": started_at,
+                    "stage_progress": 50.0,
+                    "stage_detail": "正在执行模拟反推推理…",
+                    "timings": {"reverse_prepare_runtime": 0.1, "reverse_model_reuse": 0.1},
+                }
             MockWorkerSessions.finish(state["runtime"], state["owner_id"], execution)
             self._active = max(0, self._active - 1)
             result["process_exited"] = True
+            mock_timings = {"reverse_prepare_runtime": 0.1, "reverse_model_reuse": 0.1, "reverse_infer": 0.2}
             if state["failed"]:
-                return {**result, "state": "failed", "error_code": "reverse_mock_failed"}
-            from .reverse_models import combine_prompt_parts, reverse_model_keys
+                return {**result, "state": "failed", "error_code": "reverse_mock_failed", "timings": mock_timings}
+            from .reverse_models import MODELS, WD14_CANDIDATE_FLOOR, combine_prompt_parts, reverse_model_keys
 
             request = job["reverse_request"]
             style = request["output_style"]
             tag_model_key = request.get("tag_model_key")
+            model_engine = MODELS.get(job["model_id"], {}).get("engine")
+            tag_engine = MODELS.get(tag_model_key, {}).get("engine") if tag_model_key else None
+            uses_wd14 = model_engine == "onnx_wd14" or tag_engine == "onnx_wd14"
             texts = {
                 "danbooru_tags": "landscape, mountains, sunrise",
                 "english_detailed": "A sunrise bathes layered mountains in warm light, with mist filling the valley.",
@@ -327,6 +341,32 @@ class MockGPUExecutor:
                 except ValueError:
                     example = None
             structured = example if isinstance(example, (dict, list)) else {"prompt": texts["english_detailed"]}
+            wd14_extras = {}
+            if uses_wd14:
+                replace_us = request.get("wd14_replace_underscores", True)
+                fmt_tag = (lambda raw: raw.replace("_", " ")) if replace_us else (lambda raw: raw)
+                wd14_extras = {
+                    "ratings": [
+                        {"raw_tag": "general", "tag": "general", "score": 0.9612},
+                        {"raw_tag": "sensitive", "tag": "sensitive", "score": 0.0321},
+                        {"raw_tag": "questionable", "tag": "questionable", "score": 0.0045},
+                        {"raw_tag": "explicit", "tag": "explicit", "score": 0.0022},
+                    ],
+                    "tags": [
+                        {"raw_tag": "landscape", "tag": fmt_tag("landscape"), "category": "general", "score": 0.9624},
+                        {"raw_tag": "mountains", "tag": fmt_tag("mountains"), "category": "general", "score": 0.9142},
+                        {"raw_tag": "sunrise", "tag": fmt_tag("sunrise"), "category": "general", "score": 0.8735},
+                        {"raw_tag": "seia_(blue_archive)", "tag": fmt_tag("seia_(blue_archive)"), "category": "character", "score": 0.7218},
+                        {"raw_tag": "watermark", "tag": fmt_tag("watermark"), "category": "general", "score": 0.5812},
+                        {"raw_tag": "clouds", "tag": fmt_tag("clouds"), "category": "general", "score": 0.2841},
+                        {"raw_tag": "blue_sky", "tag": fmt_tag("blue_sky"), "category": "general", "score": 0.2195},
+                    ],
+                    "candidate_floor": WD14_CANDIDATE_FLOOR,
+                    "general_candidate_floor": WD14_CANDIDATE_FLOOR,
+                    "character_candidate_floor": WD14_CANDIDATE_FLOOR,
+                    "candidates_truncated": False,
+                    "empty_at_threshold": False,
+                }
             if tag_model_key:
                 caption = texts.get(style) or texts["english_detailed"]
                 tags_text = texts["danbooru_tags"]
@@ -336,14 +376,17 @@ class MockGPUExecutor:
                     "tags_text": tags_text,
                     "tag_model_key": tag_model_key,
                     "inference_seconds": 0.2,
+                    **wd14_extras,
                 }
             else:
                 reverse_result = {
                     "prompt_text": texts.get(style) or json.dumps(structured, ensure_ascii=False),
                     "inference_seconds": 0.1,
+                    **wd14_extras,
                 }
             return {
                 **result, "state": "completed", "stage": "reverse_infer",
+                "timings": mock_timings,
                 "reverse_result": reverse_result,
                 "cached_reverse_models": reverse_model_keys(job["model_id"], tag_model_key),
             }

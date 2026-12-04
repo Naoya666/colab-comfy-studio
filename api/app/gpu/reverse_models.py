@@ -8,6 +8,10 @@ from urllib.parse import quote
 
 VRAM_GB = {"T4": 15, "L4": 22, "A100": 40, "G4": 24, "H100": 80}
 WD14_DEFAULTS = {"general": 0.35, "character": 0.85, "keep_rating": False, "replace_underscores": True}
+WD14_CANDIDATE_FLOOR = 0.15
+WD14_MAX_CHARACTER_CANDIDATES = 50
+WD14_MAX_GENERAL_CANDIDATES = 200
+WD14_MAX_TOTAL_CANDIDATES = 300
 NATURAL_LANGUAGE_STYLES = ("english_detailed", "english_concise", "chinese_detailed")
 PROMPTS = {
     "english_detailed": "Describe the image in detailed English for image generation. Cover subject, pose, clothing, composition, light, colors, background and texture.",

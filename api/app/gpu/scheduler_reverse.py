@@ -11,7 +11,7 @@ from . import reverse_borrow
 from .colab import RUNTIME_MISSING
 from .json_prompt import parse_json_prompt
 from .mcp import MCPTransient
-from .reverse_models import MODELS, combine_prompt_parts
+from .reverse_models import MODELS, WD14_MAX_TOTAL_CANDIDATES, combine_prompt_parts
 
 _WORKER_ERRORS = {
     "reverse_artifact_checksum_mismatch": "反推模型或运行时文件的校验未通过",
@@ -33,49 +33,134 @@ def borrowed_native(job):
     return is_reverse(job) and job.get("cu_accounting_mode") == "native_session_reference"
 
 
+def _clean_score(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    val = float(value)
+    if not math.isfinite(val):
+        return None
+    return round(min(1.0, max(0.0, val)), 5)
+
+
+def _clean_floor(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    val = float(value)
+    if not math.isfinite(val) or not (0.0 <= val <= 1.0):
+        return None
+    return round(val, 5)
+
+
+def _clean_ratings(raw):
+    if not isinstance(raw, list):
+        return None
+    cleaned = []
+    for item in raw[:8]:
+        if not isinstance(item, dict):
+            continue
+        tag = item.get("tag")
+        raw_tag = item.get("raw_tag") if isinstance(item.get("raw_tag"), str) and item.get("raw_tag").strip() else tag
+        score = _clean_score(item.get("score"))
+        if not isinstance(tag, str) or not tag.strip() or len(tag) > 128 or not isinstance(raw_tag, str) or len(raw_tag) > 128 or score is None:
+            continue
+        cleaned.append({"raw_tag": raw_tag.strip(), "tag": tag.strip(), "score": score})
+    return cleaned if cleaned else None
+
+
+def _clean_tags(raw):
+    if not isinstance(raw, list):
+        return None
+    cleaned = []
+    for item in raw[:WD14_MAX_TOTAL_CANDIDATES]:
+        if not isinstance(item, dict):
+            continue
+        tag = item.get("tag")
+        raw_tag = item.get("raw_tag") if isinstance(item.get("raw_tag"), str) and item.get("raw_tag").strip() else tag
+        category = item.get("category")
+        if category not in {"general", "character", "rating"}:
+            category = "general"
+        score = _clean_score(item.get("score"))
+        if not isinstance(tag, str) or not tag.strip() or len(tag) > 128 or not isinstance(raw_tag, str) or len(raw_tag) > 128 or score is None:
+            continue
+        cleaned.append({"raw_tag": raw_tag.strip(), "tag": tag.strip(), "category": category, "score": score})
+    return cleaned
+
+
 def clean_result(job, result):
     if not isinstance(result, dict) or len(json.dumps(result).encode()) > 262144:
         raise ValueError("反推结果超过大小限制或格式无效")
-    text = result.get("prompt_text")
-    if not isinstance(text, str) or not text.strip():
-        raise ValueError("反推模型未返回提示词")
     request = job["reverse_request"]
     style = request["output_style"]
     tag_model_key = request.get("tag_model_key")
+    model_engine = MODELS[request["model_key"]]["engine"]
+    tag_engine = MODELS[tag_model_key]["engine"] if tag_model_key in MODELS else None
+
+    cleaned_ratings = _clean_ratings(result.get("ratings"))
+    cleaned_tags = _clean_tags(result.get("tags"))
+    candidate_floor = _clean_floor(result.get("candidate_floor"))
+    general_candidate_floor = _clean_floor(result.get("general_candidate_floor"))
+    character_candidate_floor = _clean_floor(result.get("character_candidate_floor"))
+    candidates_truncated = bool(result.get("candidates_truncated")) if result.get("candidates_truncated") is not None else False
+    empty_at_threshold = bool(result.get("empty_at_threshold")) if result.get("empty_at_threshold") is not None else False
+
     caption_text = tags_text = None
-    prompt_text = text.strip()
     if tag_model_key:
         raw_caption = result.get("caption_text")
         raw_tags = result.get("tags_text")
         if not isinstance(raw_caption, str) or not raw_caption.strip():
             raise ValueError("反推模型未返回自然语言描述")
-        if not isinstance(raw_tags, str) or not raw_tags.strip():
-            raise ValueError("反推模型未返回 Danbooru 标签")
         caption_text = raw_caption.strip()
-        tags_text = raw_tags.strip()
-        prompt_text = combine_prompt_parts(caption_text, tags_text)
+        if tag_engine == "onnx_wd14":
+            tags_text = raw_tags.strip() if isinstance(raw_tags, str) else ""
+            if not tags_text:
+                empty_at_threshold = True
+            prompt_text = combine_prompt_parts(caption_text, tags_text) if tags_text else caption_text
+        else:
+            if not isinstance(raw_tags, str) or not raw_tags.strip():
+                raise ValueError("反推模型未返回 Danbooru 标签")
+            tags_text = raw_tags.strip()
+            prompt_text = combine_prompt_parts(caption_text, tags_text)
+    else:
+        text = result.get("prompt_text")
+        if not isinstance(text, str):
+            raise ValueError("反推模型未返回提示词")
+        prompt_text = text.strip()
+        if not prompt_text:
+            if not (style == "danbooru_tags" and model_engine == "onnx_wd14" and empty_at_threshold and cleaned_tags):
+                raise ValueError("反推模型未返回提示词")
+        if model_engine == "onnx_wd14":
+            tags_text = prompt_text
     parsed = valid = None
     if style == "workflow_json":
         try:
-            parsed = parse_json_prompt(text)
+            parsed = parse_json_prompt(prompt_text)
             valid = True
         except (ValueError, RecursionError):
             valid = False
     seconds = result.get("inference_seconds")
     if not isinstance(seconds, (int, float)) or not math.isfinite(seconds) or seconds < 0:
         seconds = None
-    tags = result.get("tags")
     fmt = "dual" if tag_model_key else "json" if style == "workflow_json" else "tags" if style == "danbooru_tags" else "text"
-    return {
+    cleaned = {
         "prompt_text": prompt_text, "caption_text": caption_text, "tags_text": tags_text,
         "format": fmt, "parsed_json": parsed, "json_valid": valid,
-        "tags": tags if isinstance(tags, list) else None, "inference_seconds": seconds,
-        "engine": MODELS[request["model_key"]]["engine"], "model_key": request["model_key"],
+        "tags": cleaned_tags, "ratings": cleaned_ratings, "inference_seconds": seconds,
+        "engine": model_engine, "model_key": request["model_key"],
         "tag_model_key": tag_model_key,
         "tag_model_label": MODELS[tag_model_key]["label"] if tag_model_key in MODELS else request.get("tag_model_label"),
-        "tag_engine": MODELS[tag_model_key]["engine"] if tag_model_key in MODELS else None,
+        "tag_engine": tag_engine,
         "output_style": style,
     }
+    if candidate_floor is not None:
+        cleaned["candidate_floor"] = candidate_floor
+    if general_candidate_floor is not None:
+        cleaned["general_candidate_floor"] = general_candidate_floor
+    if character_candidate_floor is not None:
+        cleaned["character_candidate_floor"] = character_candidate_floor
+    if candidates_truncated or model_engine == "onnx_wd14" or tag_engine == "onnx_wd14":
+        cleaned["candidates_truncated"] = candidates_truncated
+        cleaned["empty_at_threshold"] = empty_at_threshold
+    return cleaned
 
 
 class SchedulerReverseMixin:
@@ -151,7 +236,11 @@ class SchedulerReverseMixin:
             self._update("executions", execution_id, {"state": "running"}, job["owner_id"])
         if not borrowed_native(job):
             job = self._mark_instance("job_busy", job)
-        return self._set_state(job, "running", "图片反推已启动", stage="reverse_prepare_runtime")
+        return self._set_state(
+            job, "running", "图片反推已启动",
+            stage="reverse_prepare_runtime", stage_started=self.clock(),
+            stage_progress=None, stage_detail=None,
+        )
 
     def _reverse_poll(self, job, stage_text):
         if float(job.get("poll_retry_at") or 0) > self.clock():
@@ -172,14 +261,50 @@ class SchedulerReverseMixin:
         current = self._get("jobs", job["id"], job["owner_id"]) or job
         if current.get("cancel_requested"):
             return current
-        patch = {"poll_retry_count": 0, "poll_retry_at": 0, "worker_timings": result.get("timings") or {}}
+        now_epoch = self.clock()
+        raw_stage_started = result.get("stage_started")
+        valid_stage_started = (
+            float(raw_stage_started)
+            if isinstance(raw_stage_started, (int, float))
+            and not isinstance(raw_stage_started, bool)
+            and raw_stage_started > 0
+            and abs(now_epoch - float(raw_stage_started)) <= 3600
+            else None
+        )
+        resolved_stage_started = (
+            min(valid_stage_started, now_epoch) if valid_stage_started is not None else now_epoch
+        )
+        raw_progress = result.get("stage_progress")
+        stage_progress = (
+            round(float(raw_progress), 1)
+            if isinstance(raw_progress, (int, float))
+            and not isinstance(raw_progress, bool)
+            and math.isfinite(float(raw_progress))
+            and 0.0 <= float(raw_progress) <= 100.0
+            else None
+        )
+        raw_detail = result.get("stage_detail")
+        stage_detail = raw_detail.strip()[:200] if isinstance(raw_detail, str) and raw_detail.strip() else None
+
+        patch = {"poll_retry_count": 0, "poll_retry_at": 0}
+        timings = result.get("timings")
+        if isinstance(timings, dict) and timings != job.get("worker_timings"):
+            patch["worker_timings"] = timings
+        elif "worker_timings" not in job:
+            patch["worker_timings"] = timings if isinstance(timings, dict) else {}
         stage = result.get("stage")
         if stage in stage_text and stage != job.get("stage"):
-            patch.update(stage=stage, stage_started=self.clock())
+            patch.update(stage=stage, stage_started=resolved_stage_started)
             self._event(job, "running", stage_text[stage])
+        elif stage in stage_text and job.get("stage_started") is None:
+            patch["stage_started"] = resolved_stage_started
         state = result.get("state")
         if state == "running":
+            patch["stage_progress"] = stage_progress
+            patch["stage_detail"] = stage_detail
             return self._update("jobs", job["id"], patch, job["owner_id"])
+        patch["stage_progress"] = None
+        patch["stage_detail"] = None
         if result.get("process_exited") is not True:
             return self._begin_failure(job, "reverse_worker_exit_unconfirmed", "远端反推进程退出尚未确认")
         now = self.clock()

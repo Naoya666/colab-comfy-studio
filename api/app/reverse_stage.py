@@ -158,9 +158,9 @@ def prepare_image(data):
                 flattened.paste(image, mask=image.getchannel("A"))
                 out = io.BytesIO()
                 flattened.save(out, "JPEG", quality=90)
-                flattened.thumbnail((360, 360))
+                flattened.thumbnail((400, 400), Image.Resampling.LANCZOS)
                 thumbnail = io.BytesIO()
-                flattened.save(thumbnail, "JPEG", quality=80)
+                flattened.save(thumbnail, "WEBP", quality=80)
         return out.getvalue(), thumbnail.getvalue(), width, height, _embedded_prompt(metadata)
     except (Image.DecompressionBombError, Image.DecompressionBombWarning) as exc:
         raise APIError("REVERSE_IMAGE_TOO_MANY_PIXELS", "图片超过像素上限", 400) from exc
@@ -178,16 +178,88 @@ def _path(owner, stage_id):
     return _root() / hashlib.sha256(owner.encode()).hexdigest() / f"{uuid.UUID(stage_id)}.jpg"
 
 
+def _thumb_stage_path(owner, stage_id):
+    return _root() / hashlib.sha256(owner.encode()).hexdigest() / f"{uuid.UUID(stage_id)}.thumb.webp"
+
+
+def _thumb_root():
+    return settings.data_dir.resolve() / "reverse-thumbs"
+
+
+def job_thumbnail_path(owner, job_id):
+    root = _thumb_root()
+    target = (root / hashlib.sha256(owner.encode()).hexdigest() / f"{uuid.UUID(job_id)}.webp").resolve()
+    if not target.is_relative_to(root):
+        raise ValueError("invalid reverse thumbnail path")
+    return target
+
+
+def _write_private_atomic(target, data):
+    target.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+    tmp = target.with_name(f"{target.stem}.{uuid.uuid4().hex[:8]}.tmp")
+    try:
+        with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as stream:
+            stream.write(data)
+        os.replace(tmp, target)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def persist_job_thumbnail(owner, job_id, stage_id):
+    stage_thumb = _thumb_stage_path(owner, stage_id)
+    if stage_thumb.is_file() and not stage_thumb.is_symlink():
+        thumb_bytes = stage_thumb.read_bytes()
+    else:
+        raw_jpg = _path(owner, stage_id).read_bytes()
+        with Image.open(io.BytesIO(raw_jpg)) as img:
+            rgb = img.convert("RGB")
+            rgb.thumbnail((400, 400), Image.Resampling.LANCZOS)
+            buf = io.BytesIO()
+            rgb.save(buf, "WEBP", quality=80)
+            thumb_bytes = buf.getvalue()
+    target = job_thumbnail_path(owner, job_id)
+    _write_private_atomic(target, thumb_bytes)
+    return target
+
+
+def delete_job_thumbnail(owner, job_id) -> bool:
+    try:
+        target = job_thumbnail_path(owner, job_id)
+    except ValueError:
+        return False
+    try:
+        target.unlink()
+        return True
+    except FileNotFoundError:
+        return False
+
+
+def read_job_thumbnail(owner, job_id) -> bytes | None:
+    try:
+        target = job_thumbnail_path(owner, job_id)
+    except ValueError:
+        return None
+    try:
+        if target.is_symlink() or not target.is_file():
+            return None
+        return target.read_bytes()
+    except FileNotFoundError:
+        return None
+
+
 def stage_image(store, owner, source_kind, data, *, host=None, asset_id=None):
     image, thumbnail, width, height, embedded = prepare_image(data)
     stage_id = str(uuid.uuid4())
     path = _path(owner, stage_id)
+    thumb_path = _thumb_stage_path(owner, stage_id)
     path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
     now = time.time()
     expires = now + 1800
     try:
         with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as stream:
             stream.write(image)
+        with os.fdopen(os.open(thumb_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as stream:
+            stream.write(thumbnail)
         store.create("reverse_stages", owner, {
             "source_kind": source_kind, "source_host": host, "source_asset_id": asset_id,
             "orig_width": width, "orig_height": height, "file_path": str(path),
@@ -195,11 +267,12 @@ def stage_image(store, owner, source_kind, data, *, host=None, asset_id=None):
         }, record_id=stage_id)
     except BaseException:
         path.unlink(missing_ok=True)
+        thumb_path.unlink(missing_ok=True)
         raise
     return {
         "staged_image_id": stage_id, "orig_width": width, "orig_height": height,
         "expires_at": expires, "embedded_prompt": embedded,
-        "thumbnail": "data:image/jpeg;base64," + base64.b64encode(thumbnail).decode(),
+        "thumbnail": "data:image/webp;base64," + base64.b64encode(thumbnail).decode(),
     }
 
 
@@ -231,7 +304,7 @@ def bind_stage(session, job, stage_id):
     job.data = {**job.data, "reverse_request": {
         **job.data["reverse_request"],
         "source_summary": {key: row.data.get(key) for key in ("source_kind", "source_host", "orig_width", "orig_height")}
-        | {"retained": False},
+        | {"retained": False, "has_thumbnail": False},
     }}
 
 
@@ -248,6 +321,7 @@ def delete_stage(store, owner, stage_id, *, job_id=None):
 
 def _delete_row(row):
     _path(row.owner_id, row.id).unlink(missing_ok=True)
+    _thumb_stage_path(row.owner_id, row.id).unlink(missing_ok=True)
     row.state = "deleted"
     row.data = {**row.data, "state": "deleted", "file_path": None}
 
@@ -283,12 +357,46 @@ def sweep_stages(store, now=None):
             if not job or job.state in _TERMINAL | {"cleaning_up", "cleanup_pending"}:
                 _delete_row(row)
             # Scheduler owns the transition and releases a native fence for timed-out jobs.
-    for path in _root().glob("*/*.jpg"):
+    for path in _root().glob("*/*"):
         try:
-            if path.stat().st_mtime >= now - 1800:
+            if path.is_symlink() or not path.is_file():
+                continue
+            mtime = path.stat().st_mtime
+            name = path.name
+            if name.endswith(".tmp"):
+                if mtime < now - 600:
+                    path.unlink(missing_ok=True)
+                continue
+            if name.endswith(".thumb.webp"):
+                stage_id = name[:-len(".thumb.webp")]
+            elif name.endswith(".jpg"):
+                stage_id = path.stem
+            else:
+                continue
+            if mtime >= now - 1800:
                 continue
             with store.db_lock(), store.Session() as session:
-                if session.get(ReverseStageRow, path.stem) is None:
+                if session.get(ReverseStageRow, stage_id) is None:
                     path.unlink(missing_ok=True)
-        except FileNotFoundError:
+        except (FileNotFoundError, OSError):
+            continue
+    for path in _thumb_root().glob("*/*"):
+        try:
+            if path.is_symlink() or not path.is_file():
+                continue
+            mtime = path.stat().st_mtime
+            name = path.name
+            if name.endswith(".tmp"):
+                if mtime < now - 600:
+                    path.unlink(missing_ok=True)
+                continue
+            if not name.endswith(".webp"):
+                continue
+            if mtime >= now - 600:
+                continue
+            with store.db_lock(), store.Session() as session:
+                job = session.get(GpuJobRow, path.stem)
+                if job is None or (isinstance(job.data, dict) and job.data.get("history_cleared_at") is not None):
+                    path.unlink(missing_ok=True)
+        except (FileNotFoundError, OSError):
             continue

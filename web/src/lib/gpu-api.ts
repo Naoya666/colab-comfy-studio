@@ -215,6 +215,17 @@ export interface ReverseBinding {
   workflow_key?: string;
   workflow_version: string | number;
 }
+export interface ReverseTagItem {
+  raw_tag?: string;
+  tag: string;
+  category?: 'general' | 'character' | 'rating';
+  score: number;
+}
+export interface ReverseRatingItem {
+  raw_tag?: string;
+  tag: string;
+  score: number;
+}
 export interface ReverseRequestInfo {
   model_key: string;
   model_label: string;
@@ -223,7 +234,18 @@ export interface ReverseRequestInfo {
   output_style: ReverseStyle;
   workflow_binding?: ReverseBinding | null;
   extra_instruction?: string;
-  source_summary?: { source_kind: 'upload' | 'url' | 'asset'; source_host?: string; orig_width: number; orig_height: number };
+  wd14_general_threshold?: number;
+  wd14_character_threshold?: number;
+  wd14_keep_rating?: boolean;
+  wd14_replace_underscores?: boolean;
+  source_summary?: {
+    source_kind: 'upload' | 'url' | 'asset';
+    source_host?: string;
+    orig_width: number;
+    orig_height: number;
+    retained?: boolean;
+    has_thumbnail?: boolean;
+  };
   target_mode: 'create_new' | 'reuse_instance';
   effective_spec: GpuSpecKey;
   borrowed_native: boolean;
@@ -234,10 +256,24 @@ export interface ReverseResult {
   tags_text?: string | null;
   tag_model_key?: string | null;
   tag_model_label?: string | null;
+  tag_engine?: string | null;
+  engine?: string;
+  model_key?: string;
+  output_style?: ReverseStyle;
   format: 'text' | 'tags' | 'json' | 'dual';
   json_valid?: boolean | null;
   parsed_json?: unknown;
+  tags?: ReverseTagItem[] | null;
+  ratings?: ReverseRatingItem[] | null;
+  candidate_floor?: number | null;
+  general_candidate_floor?: number | null;
+  character_candidate_floor?: number | null;
+  candidates_truncated?: boolean;
+  empty_at_threshold?: boolean;
   inference_seconds?: number;
+}
+export function reverseJobThumbnailUrl(jobId: string): string {
+  return `/api/gpu/reverse/jobs/${encodeURIComponent(jobId)}/thumbnail`;
 }
 export interface ReverseModel {
   model_key: string;
@@ -363,6 +399,11 @@ export interface GpuJob {
   retained_until?: string | null;
   runtime_deleted?: boolean | null;
   stage?: string | null;
+  stage_progress?: number | null;
+  stage_detail?: string | null;
+  execution_seconds?: number | null;
+  timings?: Record<string, number>;
+  timing_details?: Record<string, { seconds?: number | null; source?: string; status?: string }>;
   system?: boolean;
   created_at?: string;
   updated_at?: string;
@@ -759,7 +800,7 @@ export const getReverseNativeSession = (jobId: string) =>
     `/api/gpu/reverse/jobs/${encodeURIComponent(jobId)}/native-session`);
 export const retryGpuJob = (id: string, idempotencyKey: string) => apiFetch<GpuJob>(`/api/gpu/jobs/${encodeURIComponent(id)}/retry`, { method: 'POST', headers: { 'Idempotency-Key': idempotencyKey }, body: JSON.stringify({}) });
 export const clearGpuJobHistory = (body: { project_id?: string; scope?: 'all_terminal' | 'failed_cancelled' | 'mock'; job_ids?: string[]; include_system?: boolean } = {}) =>
-  apiFetch<{ cleared: number }>('/api/gpu/jobs/history/clear', post(body));
+  apiFetch<{ cleared: number; failed_ids?: string[]; failed_count?: number }>('/api/gpu/jobs/history/clear', post(body));
 export const clearCreationWarmups = () =>
   apiFetch<{ cleared: number }>('/api/gpu/creation-api/warmups/clear', post({}));
 export const getGpuGallery = (projectId?: string, signal?: AbortSignal) =>
@@ -1442,6 +1483,7 @@ export const cancelRecoveryPlan = (planId: string, idempotencyKey?: string) =>
 
 export type LocalStorageCleanupAction =
   | 'thumb_cache'
+  | 'reverse_thumbs'
   | 'temp_and_orphans'
   | 'diagnostics'
   | 'unfavorited_outputs'

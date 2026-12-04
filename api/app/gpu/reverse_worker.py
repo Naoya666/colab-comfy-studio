@@ -30,6 +30,34 @@ class ReverseError(RuntimeError):
     pass
 
 
+class _ReverseStages(_Stages):
+    def start(self, name: str) -> None:
+        self.end()
+        self._name, self._start = name, time.time()
+        _status(
+            self.root, "running", stage=name, timings=self.timings,
+            stage_started=self._start, stage_progress=None, stage_detail=None,
+        )
+
+    def progress(self, *, progress=None, detail=None) -> None:
+        if not self._name:
+            return
+        fields = {"stage": self._name, "timings": self.timings, "stage_started": self._start}
+        if progress is not None:
+            fields["stage_progress"] = round(max(0.0, min(100.0, float(progress))), 1)
+        if detail is not None:
+            fields["stage_detail"] = str(detail)[:200]
+        _status(self.root, "running", **fields)
+
+
+def _format_bytes_pair(received, total):
+    if total >= 1024**3:
+        return f"{received / 1024**3:.2f} / {total / 1024**3:.2f} GB"
+    if total >= 1024**2:
+        return f"{received / 1024**2:.1f} / {total / 1024**2:.1f} MB"
+    return f"{received / 1024:.0f} / {max(1, total) / 1024:.0f} KB"
+
+
 def _digest(path):
     with path.open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
@@ -68,7 +96,7 @@ def _space(root, required):
         raise ReverseError("reverse_disk_insufficient")
 
 
-def _download(item, path, cache=None, cache_key=None):
+def _download(item, path, cache=None, cache_key=None, on_progress=None):
     part = path.with_name(path.name + ".part")
     part.unlink(missing_ok=True)
     hit = False
@@ -78,13 +106,21 @@ def _download(item, path, cache=None, cache_key=None):
             try:
                 entry = cache.lookup(cache_key, item["sha256"], item["expected_bytes"])
                 if entry:
+                    if on_progress:
+                        on_progress(0, item["expected_bytes"], path.name, source="drive")
                     cache.fetch(entry, part, expected_sha256=item["sha256"])
                     hit = True
+                    if on_progress:
+                        on_progress(item["expected_bytes"], item["expected_bytes"], path.name, source="drive")
             except Exception as exc:
                 part.unlink(missing_ok=True)
                 if entry and ("sha256" in str(exc).lower() or "md5" in str(exc).lower()):
                     raise ReverseError("reverse_artifact_checksum_mismatch") from exc
         if not hit:
+            last_report = 0.0
+            if on_progress:
+                on_progress(0, item["expected_bytes"], path.name, source="http")
+                last_report = time.monotonic()
             with urllib.request.urlopen(item["url"], timeout=45) as response, part.open("xb") as out:
                 received = 0
                 while chunk := response.read(1024 * 1024):
@@ -92,6 +128,11 @@ def _download(item, path, cache=None, cache_key=None):
                     if received > item["expected_bytes"]:
                         raise ReverseError("reverse_artifact_checksum_mismatch")
                     out.write(chunk)
+                    if on_progress:
+                        now_mono = time.monotonic()
+                        if now_mono - last_report >= 1.5 or received >= item["expected_bytes"]:
+                            on_progress(received, item["expected_bytes"], path.name, source="http")
+                            last_report = now_mono
         if part.stat().st_size != item["expected_bytes"] or _digest(part) != item["sha256"]:
             raise ReverseError("reverse_artifact_checksum_mismatch")
         part.replace(path)
@@ -263,6 +304,99 @@ def _generate_vlm(cli, env, files, image, snapshot, *, style=None, include_extra
     return output.decode("utf-8", "replace").strip()
 
 
+def _select_wd14_tags(labels, probabilities, params):
+    general_thresh = float(params["general"])
+    char_thresh = float(params["character"])
+    keep_rating = bool(params["keep_rating"])
+    replace_us = bool(params["replace_underscores"])
+    char_collect_floor = min(catalog.WD14_CANDIDATE_FLOOR, char_thresh)
+    gen_collect_floor = min(catalog.WD14_CANDIDATE_FLOOR, general_thresh)
+
+    ratings = []
+    default_matched = []
+    char_matched = []
+    char_extra = []
+    gen_matched = []
+    gen_extra = []
+
+    for label, score in zip(labels, probabilities):
+        category = str(label["category"])
+        name = label["name"]
+        display = name.replace("_", " ") if replace_us else name
+        raw_score = float(score)
+        rounded = round(raw_score, 5)
+        if category == "9":
+            ratings.append({"raw_tag": name, "tag": display, "score": rounded})
+            if keep_rating and raw_score >= general_thresh:
+                default_matched.append((raw_score, display))
+        elif category == "4":
+            entry = {"raw_tag": name, "tag": display, "category": "character", "score": rounded}
+            if raw_score >= char_thresh:
+                default_matched.append((raw_score, display))
+                char_matched.append((raw_score, entry))
+            elif raw_score >= char_collect_floor:
+                char_extra.append((raw_score, entry))
+        elif category == "0":
+            entry = {"raw_tag": name, "tag": display, "category": "general", "score": rounded}
+            if raw_score >= general_thresh:
+                default_matched.append((raw_score, display))
+                gen_matched.append((raw_score, entry))
+            elif raw_score >= gen_collect_floor:
+                gen_extra.append((raw_score, entry))
+
+    ratings.sort(key=lambda item: item["score"], reverse=True)
+    default_matched.sort(key=lambda item: item[0], reverse=True)
+    char_matched = [entry for _, entry in sorted(char_matched, key=lambda item: item[0], reverse=True)]
+    char_extra = [entry for _, entry in sorted(char_extra, key=lambda item: item[0], reverse=True)]
+    gen_matched = [entry for _, entry in sorted(gen_matched, key=lambda item: item[0], reverse=True)]
+    gen_extra = [entry for _, entry in sorted(gen_extra, key=lambda item: item[0], reverse=True)]
+
+    max_total = catalog.WD14_MAX_TOTAL_CANDIDATES
+    max_char = catalog.WD14_MAX_CHARACTER_CANDIDATES
+    max_gen = catalog.WD14_MAX_GENERAL_CANDIDATES
+
+    if len(char_matched) + len(gen_matched) <= max_total:
+        rem_total = max_total - len(char_matched) - len(gen_matched)
+        rem_char = max(0, max_char - len(char_matched))
+        rem_gen = max(0, max_gen - len(gen_matched))
+        kept_char_extra = char_extra[:min(rem_char, rem_total)]
+        rem_total -= len(kept_char_extra)
+        kept_gen_extra = gen_extra[:min(rem_gen, rem_total)]
+        kept_char = char_matched + kept_char_extra
+        kept_gen = gen_matched + kept_gen_extra
+    else:
+        char_reserve = min(len(char_matched), max_char)
+        gen_take = min(len(gen_matched), max_total - char_reserve)
+        char_take = min(len(char_matched), max_total - gen_take)
+        kept_char = char_matched[:char_take]
+        kept_gen = gen_matched[:gen_take]
+
+    char_truncated = len(kept_char) < (len(char_matched) + len(char_extra))
+    gen_truncated = len(kept_gen) < (len(gen_matched) + len(gen_extra))
+    candidates_truncated = char_truncated or gen_truncated
+    character_candidate_floor = (
+        kept_char[-1]["score"] if (char_truncated and kept_char)
+        else (round(char_thresh, 5) if char_truncated else round(char_collect_floor, 5))
+    )
+    general_candidate_floor = (
+        kept_gen[-1]["score"] if (gen_truncated and kept_gen)
+        else (round(general_thresh, 5) if gen_truncated else round(gen_collect_floor, 5))
+    )
+    candidate_floor = round(max(general_candidate_floor, character_candidate_floor), 5)
+    combined_tags = sorted(kept_char + kept_gen, key=lambda item: item["score"], reverse=True)
+    default_text = ", ".join(tag for _, tag in default_matched)
+    return {
+        "tags_text": default_text,
+        "ratings": ratings,
+        "tags": combined_tags,
+        "candidate_floor": candidate_floor,
+        "general_candidate_floor": general_candidate_floor,
+        "character_candidate_floor": character_candidate_floor,
+        "candidates_truncated": candidates_truncated,
+        "empty_at_threshold": len(default_matched) == 0,
+    }
+
+
 def _tag_image(model, csv_path, params):
     # This entry point runs inside the isolated WD14 venv.
     import numpy as np
@@ -284,24 +418,7 @@ def _tag_image(model, csv_path, params):
         labels = list(csv.DictReader(stream))
     if len(probabilities) != len(labels):
         raise ReverseError("reverse_wd14_tag_mismatch")
-    tags = []
-    for label, score in zip(labels, probabilities):
-        category = label["category"]
-        if category == "9":
-            if not params["keep_rating"]:
-                continue
-            threshold = params["general"]
-        elif category == "4":
-            threshold = params["character"]
-        elif category == "0":
-            threshold = params["general"]
-        else:
-            continue
-        if float(score) >= threshold:
-            name = label["name"]
-            tags.append({"tag": name.replace("_", " ") if params["replace_underscores"] else name,
-                         "score": round(float(score), 5)})
-    print(json.dumps(sorted(tags, key=lambda tag: tag["score"], reverse=True)))
+    print(json.dumps(_select_wd14_tags(labels, probabilities, params)))
 
 
 def _backfill(config, pending):
@@ -331,15 +448,27 @@ def _launch_backfill(root, config, pending):
 
 
 def _run_wd14(python, paths, image, wd14_params):
-    tags = json.loads(_run(
+    raw = json.loads(_run(
         [str(python), __file__, "--tag-image", *map(str, paths), json.dumps(wd14_params)],
         data=image, env=domain_python_env(python.parent.parent),
     ))
-    return tags, ", ".join(tag["tag"] for tag in tags)
+    if isinstance(raw, list):
+        tags_text = ", ".join(tag["tag"] for tag in raw)
+        return {
+            "tags": raw,
+            "tags_text": tags_text,
+            "ratings": None,
+            "candidate_floor": None,
+            "general_candidate_floor": None,
+            "character_candidate_floor": None,
+            "candidates_truncated": False,
+            "empty_at_threshold": not bool(tags_text),
+        }
+    return raw
 
 
 def run(payload, root):
-    stages = _Stages(root)
+    stages = _ReverseStages(root)
     input_path = root / "input.bin"
     try:
         try:
@@ -396,50 +525,88 @@ def run(payload, root):
         pending = []
         stages.start("reverse_download_model" if missing else "reverse_model_reuse")
         if missing:
-            _space(models, sum(item["expected_bytes"] for _, item, _ in missing))
+            total_missing_bytes = sum(item["expected_bytes"] for _, item, _ in missing)
+            _space(models, total_missing_bytes)
+            completed_bytes = 0
             for key, item, path in missing:
                 cache_key = f"{key}/{path.name}"
-                if not _download(item, path, cache, cache_key):
+
+                def _report(received, total, filename, *, source="http", _done=completed_bytes):
+                    overall = (
+                        (_done + min(received, total)) / total_missing_bytes * 100.0
+                        if total_missing_bytes > 0 else 100.0
+                    )
+                    if source == "drive":
+                        detail = f"正在从 Drive 缓存拉取模型（{filename}）…"
+                    else:
+                        detail = f"正在下载 {filename}（{_format_bytes_pair(received, total)}）"
+                    stages.progress(progress=overall, detail=detail)
+
+                if not _download(item, path, cache, cache_key, on_progress=_report):
                     pending.append((cache_key, str(path)))
+                completed_bytes += item["expected_bytes"]
         stages.start("reverse_free_memory")
         _free_comfy(payload.get("borrowed_native"), need_vlm)
         _hardware(selected_models, payload["effective_spec"])
         stages.start("reverse_infer")
         started = time.monotonic()
-        tags = None
+        wd14_meta = None
+        if tag_model_key:
+            stages.progress(progress=15.0, detail=f"第 1/2 步：正在生成自然语言描述（{model['label']}）…")
+        else:
+            stages.progress(detail=f"正在使用 {model['label']} 推理…")
         if model["engine"] == "llama_cpp_vlm":
             primary_text = _generate_vlm(cli, env, paths_by_key[model_key], image, payload,
                                          style=style, include_extra=True)
         else:
-            tags, primary_text = _run_wd14(python, paths_by_key[model_key], image, payload["wd14_params"])
+            wd14_meta = _run_wd14(python, paths_by_key[model_key], image, payload["wd14_params"])
+            primary_text = wd14_meta["tags_text"]
         if not primary_text:
-            raise ReverseError("reverse_empty_result")
+            if model["engine"] != "onnx_wd14" or not wd14_meta or not wd14_meta.get("tags"):
+                raise ReverseError("reverse_empty_result")
         caption_text = tags_text = None
         if tag_model_key:
+            stages.progress(progress=65.0, detail=f"第 2/2 步：正在提取 Danbooru 标签（{tag_model['label']}）…")
             if tag_model["engine"] == "llama_cpp_vlm":
                 tags_text = _generate_vlm(cli, env, paths_by_key[tag_model_key], image, payload,
                                           style="danbooru_tags", include_extra=False)
+                if not tags_text:
+                    raise ReverseError("reverse_empty_result")
             else:
-                tags, tags_text = _run_wd14(python, paths_by_key[tag_model_key], image, payload["wd14_params"])
-            if not tags_text:
-                raise ReverseError("reverse_empty_result")
+                wd14_meta = _run_wd14(python, paths_by_key[tag_model_key], image, payload["wd14_params"])
+                tags_text = wd14_meta["tags_text"]
             caption_text = primary_text
-            text = catalog.combine_prompt_parts(caption_text, tags_text)
+            text = catalog.combine_prompt_parts(caption_text, tags_text) if tags_text else caption_text
         else:
             text = primary_text
+            if model["engine"] == "onnx_wd14":
+                tags_text = primary_text
         inference_seconds = time.monotonic() - started
         result = {
             "prompt_text": text, "caption_text": caption_text, "tags_text": tags_text,
-            "tags": tags, "inference_seconds": round(inference_seconds, 3),
+            "tags": wd14_meta["tags"] if wd14_meta else None,
+            "inference_seconds": round(inference_seconds, 3),
             "engine": model["engine"], "model_key": model_key,
             "tag_model_key": tag_model_key, "tag_engine": tag_model["engine"] if tag_model else None,
             "output_style": style,
         }
+        if wd14_meta is not None:
+            if wd14_meta.get("ratings") is not None:
+                result["ratings"] = wd14_meta["ratings"]
+            if wd14_meta.get("candidate_floor") is not None:
+                result["candidate_floor"] = wd14_meta["candidate_floor"]
+            if wd14_meta.get("general_candidate_floor") is not None:
+                result["general_candidate_floor"] = wd14_meta["general_candidate_floor"]
+            if wd14_meta.get("character_candidate_floor") is not None:
+                result["character_candidate_floor"] = wd14_meta["character_candidate_floor"]
+            result["candidates_truncated"] = bool(wd14_meta.get("candidates_truncated"))
+            result["empty_at_threshold"] = bool(wd14_meta.get("empty_at_threshold"))
         if len(json.dumps(result).encode()) > 262144:
             raise ReverseError("reverse_result_oversized")
         _launch_backfill(root, config, pending)
         stages.end()
         _status(root, "completed", stage="reverse_infer", timings=stages.timings, reverse_result=result,
+                stage_progress=None, stage_detail=None,
                 cached_reverse_models=[key for key, item in catalog.MODELS.items()
                                        if all(_receipt(models / key / a["filename"]).is_file()
                                               for a in item["artifacts"])])
@@ -450,7 +617,8 @@ def run(payload, root):
         if isinstance(exc, subprocess.CalledProcessError):
             # Do not put prompts, model output or the image in persistent diagnostics.
             detail = f"subprocess exited with code {exc.returncode}"
-        _status(root, "failed", error_code=code, error_message=detail, timings=stages.timings)
+        _status(root, "failed", error_code=code, error_message=detail, timings=stages.timings,
+                stage_progress=None, stage_detail=None)
 
 
 if __name__ == "__main__":

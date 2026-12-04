@@ -726,3 +726,283 @@ def test_worker_dual_runs_extra_instruction_only_on_caption_and_supports_vlm_plu
     status_two = json.loads((root_two / "status.json").read_text())
     assert status_two["state"] == "completed"
     assert status_two["reverse_result"]["prompt_text"] == "A dramatic coastal cliff., cliff, ocean, dramatic lighting"
+
+
+def test_reverse_timings_stage_started_validation_and_subprogress(studio):
+    client, repo, project = studio
+    staged = stage(client)
+    resp = submit(client, submission(project, staged))
+    assert resp.status_code == 202
+    job_id = resp.json()["data"]["id"]
+
+    clock_val = [10_000.0]
+
+    class ControlledExecutor(MockGPUExecutor):
+        def __init__(self):
+            super().__init__(polls_before_complete=0)
+            self.step = 0
+
+        def poll(self, handle, job):
+            self.step += 1
+            if self.step == 1:
+                # Valid worker stage_started (3s before now)
+                return {
+                    "execution_id": job["execution_id"],
+                    "state": "running",
+                    "stage": "reverse_download_model",
+                    "stage_started": clock_val[0] - 3.0,
+                    "stage_progress": 42.5,
+                    "stage_detail": "正在下载 model.onnx（100.0 / 235.0 MB）",
+                    "timings": {"reverse_prepare_runtime": 1.1},
+                }
+            if self.step == 2:
+                # Invalid stage_started (>1h drift) -> must fall back to clock_val[0]
+                return {
+                    "execution_id": job["execution_id"],
+                    "state": "running",
+                    "stage": "reverse_infer",
+                    "stage_started": clock_val[0] - 9999.0,
+                    "stage_progress": 65.0,
+                    "stage_detail": "正在使用 WD14 推理…",
+                    "timings": {"reverse_prepare_runtime": 1.1, "reverse_download_model": 5.2},
+                }
+            return super().poll(handle, job)
+
+    controlled = ControlledExecutor()
+    scheduler = Scheduler(repo, executor_factory=lambda _job: controlled, clock=lambda: clock_val[0])
+    # Drive to running + first poll
+    for _ in range(15):
+        scheduler.tick()
+        job = repo.get("jobs", job_id, OWNER)
+        if job.get("stage") == "reverse_download_model":
+            break
+    assert job["stage"] == "reverse_download_model"
+    assert job["stage_started"] == pytest.approx(clock_val[0] - 3.0)
+    assert job["stage_progress"] == 42.5
+    assert "正在下载" in job["stage_detail"]
+
+    api_running = client.get(f"/api/gpu/jobs/{job_id}").json()["data"]
+    assert api_running["stage_progress"] == 42.5
+    assert api_running["stage_detail"] == "正在下载 model.onnx（100.0 / 235.0 MB）"
+    assert api_running["timings"]["reverse_prepare_runtime"] == 1.1
+    assert api_running["timing_details"]["reverse_download_model"]["status"] == "in_progress"
+
+    # Advance clock & transition to reverse_infer with drifted stage_started
+    clock_val[0] += 5.0
+    scheduler.tick()
+    job = repo.get("jobs", job_id, OWNER)
+    assert job["stage"] == "reverse_infer"
+    assert job["stage_started"] == pytest.approx(clock_val[0])
+
+    # Finish job
+    clock_val[0] += 2.0
+    done = tick_to(scheduler, repo, job_id, "completed", "failed")
+    assert done["state"] == "completed"
+    assert done.get("stage_progress") is None
+    assert done.get("stage_detail") is None
+    api_done = client.get(f"/api/gpu/jobs/{job_id}").json()["data"]
+    assert api_done["timings"]["reverse_prepare_runtime"] == 0.1
+    assert api_done["timings"]["reverse_model_reuse"] == 0.1
+    assert api_done["timings"]["reverse_infer"] == 0.2
+    assert "queue" in api_done["timing_details"] or "allocate" in api_done["timing_details"]
+
+    # Check build_reverse_poll_code allows stage_progress and stage_detail
+    poll_code = build_reverse_poll_code(str(uuid.uuid4()))
+    assert "stage_progress" in poll_code and "stage_detail" in poll_code
+
+
+def test_wd14_structured_output_split_pool_truncation_and_zero_tag_boundaries():
+    from app.gpu import reverse_models, reverse_worker
+    from app.gpu.scheduler_reverse import clean_result
+
+    # 1. Normal threshold: 4 ratings, split character/general pools, floor = 0.15
+    labels = [
+        {"name": "general", "category": "9"},
+        {"name": "sensitive", "category": "9"},
+        {"name": "questionable", "category": "9"},
+        {"name": "explicit", "category": "9"},
+        {"name": "seia_(blue_archive)", "category": "4"},
+        {"name": "1girl", "category": "0"},
+        {"name": "clouds", "category": "0"},
+        {"name": "very_low", "category": "0"},
+    ]
+    probs = [0.92, 0.05, 0.02, 0.01, 0.91, 0.98, 0.22, 0.04]
+    out = reverse_worker._select_wd14_tags(labels, probs, reverse_models.WD14_DEFAULTS)
+    assert len(out["ratings"]) == 4
+    assert out["ratings"][0]["raw_tag"] == "general"
+    assert out["tags_text"] == "1girl, seia (blue archive)"
+    assert out["candidates_truncated"] is False
+    assert out["empty_at_threshold"] is False
+    assert out["general_candidate_floor"] == 0.15
+    assert out["character_candidate_floor"] == 0.15
+    assert any(t["raw_tag"] == "clouds" and t["category"] == "general" for t in out["tags"])
+    assert not any(t["raw_tag"] == "very_low" for t in out["tags"])
+
+    # 2. Threshold 0 triggering truncation: full default text preserved, character pool reserved >= 50
+    many_labels = [{"name": "general", "category": "9"}]
+    many_probs = [0.9]
+    for i in range(60):
+        many_labels.append({"name": f"char_{i}", "category": "4"})
+        many_probs.append(0.8 - i * 0.005)
+    for i in range(400):
+        many_labels.append({"name": f"gen_{i}", "category": "0"})
+        many_probs.append(0.95 - i * 0.002)
+    trunc = reverse_worker._select_wd14_tags(
+        many_labels,
+        many_probs,
+        {"general": 0.0, "character": 0.0, "keep_rating": False, "replace_underscores": False},
+    )
+    assert trunc["candidates_truncated"] is True
+    assert len(trunc["tags"]) == reverse_models.WD14_MAX_TOTAL_CANDIDATES
+    kept_chars = [t for t in trunc["tags"] if t["category"] == "character"]
+    kept_gens = [t for t in trunc["tags"] if t["category"] == "general"]
+    assert len(kept_chars) == reverse_models.WD14_MAX_CHARACTER_CANDIDATES
+    assert len(kept_gens) == reverse_models.WD14_MAX_TOTAL_CANDIDATES - reverse_models.WD14_MAX_CHARACTER_CANDIDATES
+    assert trunc["character_candidate_floor"] == kept_chars[-1]["score"]
+    assert trunc["general_candidate_floor"] == kept_gens[-1]["score"]
+    # Full untruncated default text has all 460 tags!
+    assert len(trunc["tags_text"].split(", ")) == 460
+
+    # 3. High threshold 0 hits: single WD14 preserves candidates & clean_result accepts it
+    zero_out = reverse_worker._select_wd14_tags(
+        labels, probs, {"general": 0.99, "character": 0.99, "keep_rating": False, "replace_underscores": True},
+    )
+    assert zero_out["tags_text"] == ""
+    assert zero_out["empty_at_threshold"] is True
+    assert len(zero_out["tags"]) > 0
+    cleaned_single = clean_result(
+        {"reverse_request": {"model_key": "wd14-swinv2-v3", "output_style": "danbooru_tags"}},
+        {**zero_out, "prompt_text": "", "inference_seconds": 0.3},
+    )
+    assert cleaned_single["prompt_text"] == ""
+    assert cleaned_single["empty_at_threshold"] is True
+    assert len(cleaned_single["tags"]) == len(zero_out["tags"])
+
+    # 4. Dual VLM + WD14 with 0 WD14 hits preserves natural language caption
+    cleaned_dual = clean_result(
+        {
+            "reverse_request": {
+                "model_key": "joycaption-beta-one-q4",
+                "tag_model_key": "wd14-swinv2-v3",
+                "output_style": "english_detailed",
+            }
+        },
+        {
+            "prompt_text": "A serene twilight lake.",
+            "caption_text": "A serene twilight lake.",
+            "tags_text": "",
+            "tags": zero_out["tags"],
+            "ratings": zero_out["ratings"],
+            "empty_at_threshold": True,
+            "inference_seconds": 1.4,
+        },
+    )
+    assert cleaned_dual["caption_text"] == "A serene twilight lake."
+    assert cleaned_dual["tags_text"] == ""
+    assert cleaned_dual["prompt_text"] == "A serene twilight lake."
+    assert cleaned_dual["empty_at_threshold"] is True
+
+
+def test_reverse_thumbnail_lifecycle_idempotency_history_clear_failure_and_sweep(studio, monkeypatch):
+    from app import reverse_stage
+    from app.reverse_stage import job_thumbnail_path
+
+    client, repo, project = studio
+    staged = stage(client)
+    row = repo.store.get("reverse_stages", staged, OWNER)
+    jpg_path = Path(row["file_path"])
+    stage_thumb = reverse_stage._thumb_stage_path(OWNER, staged)
+    assert jpg_path.is_file() and stage_thumb.is_file()
+
+    # Submit twice with same idempotency key: second hit must not create orphan thumb
+    idem = "thumb-idem-" + str(uuid.uuid4())
+    r1 = submit(client, submission(project, staged), idem)
+    assert r1.status_code == 202
+    job_id = r1.json()["data"]["id"]
+    assert r1.json()["data"]["reverse_request"]["source_summary"]["has_thumbnail"] is True
+
+    r2 = submit(client, submission(project, staged), idem)
+    assert r2.status_code == 202
+    assert r2.json()["data"]["id"] == job_id
+
+    thumb_path = job_thumbnail_path(OWNER, job_id)
+    assert thumb_path.is_file()
+    assert thumb_path.stat().st_mode & 0o777 == 0o600
+
+    # Complete job: staged .jpg & .thumb.webp destroyed, persistent thumb stays readable with private, no-store
+    scheduler = Scheduler(repo)
+    done = tick_to(scheduler, repo, job_id, "completed", "failed")
+    assert done["state"] == "completed"
+    assert not jpg_path.exists()
+    assert not stage_thumb.exists()
+    assert thumb_path.is_file()
+
+    t_resp = client.get(f"/api/gpu/reverse/jobs/{job_id}/thumbnail")
+    assert t_resp.status_code == 200
+    assert t_resp.headers["content-type"] == "image/webp"
+    assert t_resp.headers["cache-control"] == "private, no-store"
+    assert t_resp.headers["pragma"] == "no-cache"
+    assert t_resp.headers["x-content-type-options"] == "nosniff"
+
+    # Another user gets 404
+    app.dependency_overrides[current_user] = lambda: {"id": "other-user", "role": "user"}
+    try:
+        assert client.get(f"/api/gpu/reverse/jobs/{job_id}/thumbnail").status_code == 404
+    finally:
+        app.dependency_overrides[current_user] = lambda: {"id": OWNER, "role": "admin"}
+
+    # Simulate OSError during disk delete on history/clear: must NOT mark history_cleared_at!
+    real_delete = reverse_stage.delete_job_thumbnail
+
+    def fail_delete(owner, jid):
+        raise OSError("simulated read-only disk")
+
+    monkeypatch.setattr(reverse_stage, "delete_job_thumbnail", fail_delete)
+    fail_single = client.post("/api/gpu/jobs/history/clear", json={"job_ids": [job_id]})
+    assert fail_single.status_code == 500
+    assert fail_single.json()["error"]["code"] == "REVERSE_THUMB_DELETE_FAILED"
+    assert repo.get("jobs", job_id, OWNER).get("history_cleared_at") is None
+
+    fail_batch = client.post("/api/gpu/jobs/history/clear", json={"scope": "all_terminal"})
+    assert fail_batch.status_code == 200
+    assert fail_batch.json()["data"]["cleared"] == 0
+    assert fail_batch.json()["data"]["failed_count"] == 1
+    assert job_id in fail_batch.json()["data"]["failed_ids"]
+    assert repo.get("jobs", job_id, OWNER).get("history_cleared_at") is None
+
+    # Restore disk delete -> retry succeeds, file deleted, thumbnail URL returns 404 no-store
+    monkeypatch.setattr(reverse_stage, "delete_job_thumbnail", real_delete)
+    ok_clear = client.post("/api/gpu/jobs/history/clear", json={"job_ids": [job_id]})
+    assert ok_clear.status_code == 200
+    assert ok_clear.json()["data"]["cleared"] == 1
+    assert not thumb_path.exists()
+    assert repo.get("jobs", job_id, OWNER).get("history_cleared_at") is not None
+    assert repo.get("jobs", job_id, OWNER)["reverse_request"]["source_summary"]["has_thumbnail"] is False
+
+    after = client.get(f"/api/gpu/reverse/jobs/{job_id}/thumbnail")
+    assert after.status_code == 404
+    assert after.headers["cache-control"] == "private, no-store"
+
+    # Sweep orphans across both tmp/reverse_stage and reverse-thumbs
+    owner_stage_dir = reverse_stage._root() / "orphan-owner"
+    owner_stage_dir.mkdir(parents=True, exist_ok=True)
+    orphan_stage_files = [
+        owner_stage_dir / f"{uuid.uuid4()}.jpg",
+        owner_stage_dir / f"{uuid.uuid4()}.thumb.webp",
+        owner_stage_dir / "partial.tmp",
+    ]
+    orphan_thumb_dir = reverse_stage._thumb_root() / "orphan-owner"
+    orphan_thumb_dir.mkdir(parents=True, exist_ok=True)
+    orphan_thumb_files = [
+        orphan_thumb_dir / f"{uuid.uuid4()}.webp",
+        orphan_thumb_dir / f"{job_id}.webp",  # belongs to cleared job!
+        orphan_thumb_dir / "temp.tmp",
+    ]
+    old_time = time.time() - 3600
+    for fp in orphan_stage_files + orphan_thumb_files:
+        fp.write_bytes(b"orphan")
+        os.utime(fp, (old_time, old_time))
+
+    sweep_stages(repo.store)
+    for fp in orphan_stage_files + orphan_thumb_files:
+        assert not fp.exists(), f"expected sweep_stages to remove {fp}"

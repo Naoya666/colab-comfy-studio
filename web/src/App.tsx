@@ -1176,7 +1176,7 @@ export default function App() {
 
   async function clearJobs(request: JobClearRequest) {
     await action('clear-jobs', async () => {
-      const { cleared } = await clearGpuJobHistory({
+      const { cleared, failed_count } = await clearGpuJobHistory({
         project_id: jobsProjectFilter || undefined,
         scope: request.scope,
         job_ids: request.jobIds,
@@ -1187,7 +1187,11 @@ export default function App() {
         setDetail(null);
       }
       await refreshJobs();
-      pushToast(cleared ? `已清理 ${cleared} 条任务历史` : '没有可清理的已结束任务', 'success');
+      if (failed_count && failed_count > 0) {
+        pushToast(`已清理 ${cleared} 条任务历史，另有 ${failed_count} 条缩略图删除失败已保留`, 'info');
+      } else {
+        pushToast(cleared ? `已清理 ${cleared} 条任务历史` : '没有可清理的已结束任务', 'success');
+      }
     });
   }
 
@@ -1981,7 +1985,11 @@ export default function App() {
             accounts={accounts}
             accountsLoaded={accountsLoaded}
             projects={projects}
-            onLocalStorageMutated={gs.refreshGallery}
+            onLocalStorageMutated={() => {
+              void gs.refreshGallery();
+              void refreshJobs();
+              if (detailId) setDetailRefresh((value) => value + 1);
+            }}
             onAccountsChange={setAccounts}
             onGpuOrderChange={setGpuOrder}
             settings={settings}

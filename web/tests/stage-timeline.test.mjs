@@ -141,3 +141,125 @@ test('buildNativeRestartStages exposes four restart phases with live elapsed and
     ['restart_checking', 'in_progress', 1.4],
   ]);
 });
+
+test('buildReverseJobStages includes queue/allocate/reverse stages, live ticks, and legacy empty timings', async () => {
+  const { buildReverseJobStages, computeTimelineSegments } = await loadTimelineModule();
+
+  const running = buildReverseJobStages({
+    state: 'running',
+    stage: 'reverse_download_model',
+    timingDetails: {
+      queue: { seconds: 0.4, source: 'events', status: 'completed' },
+      allocate: { seconds: 4.0, source: 'events', status: 'completed' },
+      reverse_prepare_runtime: { seconds: 1.5, source: 'worker', status: 'completed' },
+      reverse_download_model: { seconds: 12.0, source: 'worker', status: 'in_progress' },
+    },
+    elapsedDeltaSeconds: 2.0,
+  });
+  assert.deepEqual(running.map((s) => [s.key, s.status, s.seconds]), [
+    ['queue', 'completed', 0.4],
+    ['allocate', 'completed', 4.0],
+    ['reverse_prepare_runtime', 'completed', 1.5],
+    ['reverse_download_model', 'in_progress', 14.0],
+  ]);
+  const runningSummary = computeTimelineSegments(running);
+  assert.equal(runningSummary.hasInProgress, true);
+  assert.equal(runningSummary.hasMeasuredDuration, true);
+  assert.equal(runningSummary.totalSeconds, 19.9);
+
+  // Completed run drops <1.5s cleanup noise, keeps all reverse stages chronologically
+  const completed = buildReverseJobStages({
+    state: 'completed',
+    stage: 'reverse_infer',
+    timingDetails: {
+      queue: { seconds: 0.2, source: 'events', status: 'completed' },
+      allocate: { seconds: 2.0, source: 'events', status: 'completed' },
+      reverse_prepare_runtime: { seconds: 0.5, source: 'worker', status: 'completed' },
+      reverse_model_reuse: { seconds: 0.1, source: 'worker', status: 'completed' },
+      reverse_free_memory: { seconds: 0.3, source: 'worker', status: 'completed' },
+      reverse_infer: { seconds: 1.8, source: 'worker', status: 'completed' },
+      cleanup: { seconds: 0.4, source: 'events', status: 'completed' },
+    },
+  });
+  assert.deepEqual(completed.map((s) => s.key), [
+    'queue', 'allocate', 'reverse_prepare_runtime', 'reverse_model_reuse', 'reverse_free_memory', 'reverse_infer',
+  ]);
+
+  // Legacy completed reverse job with no persisted seconds
+  const legacy = buildReverseJobStages({
+    state: 'completed',
+    stage: 'reverse_infer',
+    timings: {},
+    timingDetails: {},
+  });
+  assert.deepEqual(legacy.map((s) => [s.key, s.status, s.seconds]), [
+    ['reverse_infer', 'completed', null],
+  ]);
+  const legacySummary = computeTimelineSegments(legacy);
+  assert.equal(legacySummary.hasInProgress, false);
+  assert.equal(legacySummary.hasMeasuredDuration, false);
+  assert.equal(legacySummary.totalSeconds, 0);
+});
+
+test('StageTimelineBar renders consistent duration labels across tooltip/legend/list and handles unmeasured terminal jobs', async () => {
+  const { build } = await import('esbuild');
+  const { createRequire } = await import('node:module');
+  const { outputFiles } = await build({
+    stdin: {
+      contents: `
+        import { createElement } from 'react';
+        import { renderToStaticMarkup } from 'react-dom/server';
+        import { StageTimelineBar, formatStageDuration } from './src/components/StageTimelineBar';
+        module.exports = {
+          formatStageDuration,
+          render(props) { return renderToStaticMarkup(createElement(StageTimelineBar, props)); },
+        };
+      `,
+      resolveDir: process.cwd(),
+      loader: 'tsx',
+    },
+    bundle: true,
+    platform: 'node',
+    format: 'cjs',
+    write: false,
+    outfile: 'timeline-bar-check.cjs',
+    external: ['react', 'react-dom/server'],
+    loader: { '.css': 'empty' },
+  });
+  const mod = { exports: {} };
+  new Function('require', 'module', 'exports', outputFiles[0].text)(createRequire(import.meta.url), mod, mod.exports);
+  const { formatStageDuration, render } = mod.exports;
+
+  assert.equal(formatStageDuration({ seconds: 4.2, status: 'completed' }), '4.2秒');
+  assert.equal(formatStageDuration({ seconds: null, status: 'in_progress' }), '进行中');
+  assert.equal(formatStageDuration({ seconds: null, status: 'failed' }), '失败');
+  assert.equal(formatStageDuration({ seconds: null, status: 'completed' }), '未记录');
+
+  // Legacy terminal job with null seconds -> 暂无计时 + 未记录 (NEVER 0秒 or 进行中 or <1秒)
+  const legacyHtml = render({
+    title: '反推进度',
+    items: [{ key: 'reverse_infer', label: '执行图片反推', seconds: null, status: 'completed' }],
+  });
+  assert.match(legacyHtml, /暂无计时/);
+  assert.match(legacyHtml, /未记录/);
+  assert.doesNotMatch(legacyHtml, /总耗时 0秒|进行中|<1秒/);
+
+  // Legacy terminal job with explicit wall-clock fallback
+  const fallbackHtml = render({
+    title: '反推进度',
+    items: [{ key: 'reverse_infer', label: '执行图片反推', seconds: null, status: 'completed' }],
+    fallbackTotalSeconds: 12.5,
+  });
+  assert.match(fallbackHtml, /约 .*12\.5秒/);
+
+  // Running job with sub-step detail and progress
+  const activeHtml = render({
+    title: '反推进度',
+    items: [{ key: 'reverse_download_model', label: '下载和校验反推模型', seconds: 5.0, status: 'in_progress' }],
+    activeDetail: '正在下载 model.onnx（120.0 / 445.0 MB）',
+    activeProgress: 27,
+  });
+  assert.match(activeHtml, /已耗时/);
+  assert.match(activeHtml, /正在下载 model\.onnx/);
+  assert.match(activeHtml, /27%/);
+});
