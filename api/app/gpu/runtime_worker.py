@@ -33,6 +33,7 @@ import tempfile
 import threading
 import time
 import uuid
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
@@ -1902,7 +1903,16 @@ class DriveCache:
             return entry
         return None
 
-    def _stream_range_segment(self, url: str, fd: int, start: int, end: int, total_size: int) -> None:
+    def _stream_range_segment(
+        self,
+        url: str,
+        fd: int,
+        start: int,
+        end: int,
+        total_size: int,
+        *,
+        on_chunk: Callable[[int], None] | None = None,
+    ) -> None:
         """Stream one large contiguous Range segment directly via os.pwrite, resuming on drop."""
         pos = start
         client = self._get_http_client()
@@ -1948,6 +1958,8 @@ class DriveCache:
                                 while written < len(chunk):
                                     written += os.pwrite(fd, chunk[written:], pos + written)
                                 pos += len(chunk)
+                                if on_chunk is not None:
+                                    on_chunk(len(chunk))
                             break
                 else:
                     with self._open("GET", url, headers={"Range": range_header}, timeout=120) as response:
@@ -1975,6 +1987,8 @@ class DriveCache:
                             while written < len(chunk):
                                 written += os.pwrite(fd, chunk[written:], pos + written)
                             pos += len(chunk)
+                            if on_chunk is not None:
+                                on_chunk(len(chunk))
                 if pos > end:
                     return
                 if attempt == 3:
@@ -2000,7 +2014,13 @@ class DriveCache:
         raise WorkerError("drive range segment failed after retries")
 
     def _fetch_multistream(
-        self, entry: dict, destination: Path, *, expected_sha256: str | None, streams: int
+        self,
+        entry: dict,
+        destination: Path,
+        *,
+        expected_sha256: str | None,
+        streams: int,
+        on_progress: Callable[[int, int], None] | None = None,
     ) -> tuple[str, str]:
         size = int(entry["size"])
         url = f"{DRIVE_API}/files/{quote(entry['id'])}?alt=media"
@@ -2013,6 +2033,17 @@ class DriveCache:
         ]
         temporary = None
         destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        progress_lock = threading.Lock()
+        received = 0
+
+        def _report_chunk(delta: int) -> None:
+            nonlocal received
+            if on_progress is None or delta <= 0:
+                return
+            with progress_lock:
+                received = min(size, received + delta)
+                on_progress(received, size)
+
         try:
             with tempfile.NamedTemporaryFile(dir=destination.parent, suffix=".part", delete=False) as out:
                 temporary = Path(out.name)
@@ -2021,7 +2052,14 @@ class DriveCache:
 
                 def run_seg(bounds: tuple[int, int]) -> None:
                     with _DRIVE_STREAM_SEM:
-                        self._stream_range_segment(url, fd, bounds[0], bounds[1], size)
+                        self._stream_range_segment(
+                            url,
+                            fd,
+                            bounds[0],
+                            bounds[1],
+                            size,
+                            on_chunk=_report_chunk if on_progress is not None else None,
+                        )
 
                 with ThreadPoolExecutor(max_workers=len(segments)) as pool:
                     futures = [pool.submit(run_seg, bounds) for bounds in segments]
@@ -2042,11 +2080,21 @@ class DriveCache:
             if temporary is not None:
                 temporary.unlink(missing_ok=True)
 
-    def _fetch_single(self, entry: dict, destination: Path, *, expected_sha256: str | None) -> tuple[str, str]:
+    def _fetch_single(
+        self,
+        entry: dict,
+        destination: Path,
+        *,
+        expected_sha256: str | None,
+        on_progress: Callable[[int, int], None] | None = None,
+    ) -> tuple[str, str]:
         destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         size = int(entry["size"])
         url = f"{DRIVE_API}/files/{quote(entry['id'])}?alt=media"
+        read_chunk = 2 * 1024 * 1024 if on_progress is not None else 8 * 1024 * 1024
         for attempt in range(3):
+            if attempt > 0 and on_progress is not None:
+                on_progress(0, size)
             sha = hashlib.sha256()
             md5 = hashlib.md5(usedforsecurity=False)
             written = 0
@@ -2055,13 +2103,15 @@ class DriveCache:
                 with tempfile.NamedTemporaryFile(dir=destination.parent, suffix=".part", delete=False) as out:
                     temporary = Path(out.name)
                     with self._open("GET", url, timeout=300) as response:
-                        for block in iter(lambda: response.read(8 * 1024 * 1024), b""):
+                        for block in iter(lambda: response.read(read_chunk), b""):
                             written += len(block)
                             if written > size:
                                 raise WorkerError("drive cached file exceeds expected size")
                             out.write(block)
                             sha.update(block)
                             md5.update(block)
+                            if on_progress is not None:
+                                on_progress(written, size)
                 actual_sha = sha.hexdigest()
                 actual_md5 = md5.hexdigest()
                 if written != size or actual_md5 != entry.get("md5Checksum"):
@@ -2092,6 +2142,7 @@ class DriveCache:
         *,
         expected_sha256: str | None = None,
         label: str | None = None,
+        on_progress: Callable[[int, int], None] | None = None,
     ) -> tuple[str, str]:
         started = time.monotonic()
         size = int(entry["size"])
@@ -2108,11 +2159,19 @@ class DriveCache:
         if use_multi:
             try:
                 hashes = self._fetch_multistream(
-                    entry, destination, expected_sha256=expected_sha256, streams=streams
+                    entry,
+                    destination,
+                    expected_sha256=expected_sha256,
+                    streams=streams,
+                    on_progress=on_progress,
                 )
                 used_streams = streams
             except _RangeUnsupported:
-                hashes = self._fetch_single(entry, destination, expected_sha256=expected_sha256)
+                if on_progress is not None:
+                    on_progress(0, size)
+                hashes = self._fetch_single(
+                    entry, destination, expected_sha256=expected_sha256, on_progress=on_progress
+                )
             except OSError as exc:
                 if exc.errno == errno.ENOSPC:
                     raise
@@ -2120,7 +2179,11 @@ class DriveCache:
                     f"[studio-creation] multi-stream drive fetch fallback to single stream ({type(exc).__name__})",
                     flush=True,
                 )
-                hashes = self._fetch_single(entry, destination, expected_sha256=expected_sha256)
+                if on_progress is not None:
+                    on_progress(0, size)
+                hashes = self._fetch_single(
+                    entry, destination, expected_sha256=expected_sha256, on_progress=on_progress
+                )
             except WorkerError as exc:
                 if "sha256" in str(exc).lower() or "md5" in str(exc).lower():
                     raise
@@ -2128,15 +2191,25 @@ class DriveCache:
                     f"[studio-creation] multi-stream drive fetch fallback to single stream ({exc})",
                     flush=True,
                 )
-                hashes = self._fetch_single(entry, destination, expected_sha256=expected_sha256)
+                if on_progress is not None:
+                    on_progress(0, size)
+                hashes = self._fetch_single(
+                    entry, destination, expected_sha256=expected_sha256, on_progress=on_progress
+                )
             except Exception as exc:  # noqa: BLE001
                 print(
                     f"[studio-creation] multi-stream drive fetch fallback to single stream ({type(exc).__name__})",
                     flush=True,
                 )
-                hashes = self._fetch_single(entry, destination, expected_sha256=expected_sha256)
+                if on_progress is not None:
+                    on_progress(0, size)
+                hashes = self._fetch_single(
+                    entry, destination, expected_sha256=expected_sha256, on_progress=on_progress
+                )
         else:
-            hashes = self._fetch_single(entry, destination, expected_sha256=expected_sha256)
+            hashes = self._fetch_single(
+                entry, destination, expected_sha256=expected_sha256, on_progress=on_progress
+            )
         elapsed = max(0.001, time.monotonic() - started)
         if size >= 1024 * 1024:
             mib = size / (1024**2)

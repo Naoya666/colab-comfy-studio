@@ -641,3 +641,105 @@ def test_default_drive_mode_and_largest_first_weight_scheduling(tmp_path, monkey
         "loras/small.safetensors",
     ]
 
+
+def test_drive_cache_fetch_reports_single_and_multistream_progress(tmp_path, monkeypatch):
+    monkeypatch.setenv("STUDIO_OFFLINE_TEST", "1")
+    monkeypatch.setattr(worker, "COMFY_SERVICE_ROOT", tmp_path / "services")
+
+    payload = b"abcdefgh" * (64 * 1024)  # 512 KiB
+    expected_sha = hashlib.sha256(payload).hexdigest()
+    expected_md5 = hashlib.md5(payload, usedforsecurity=False).hexdigest()
+    entry = {"id": FILE_ID, "size": str(len(payload)), "md5Checksum": expected_md5}
+
+    # 1. Single-stream: incremental chunk progress + retry resets progress to 0
+    monkeypatch.setenv("CREATION_MULTI_STREAM_DRIVE", "0")
+    cache = worker.DriveCache("t" * 32, "f" * 32)
+    monkeypatch.setattr(cache, "_retry_sleep", lambda _attempt: None)
+    attempts = {"count": 0}
+
+    class _ChunkedStream:
+        def __init__(self, data: bytes, *, chunk_cap: int, fail_after: int | None = None):
+            self._data = data
+            self._pos = 0
+            self._chunk_cap = chunk_cap
+            self._fail_after = fail_after
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self, n: int = -1) -> bytes:
+            if self._fail_after is not None and self._pos >= self._fail_after:
+                raise worker.HTTPError("https://drive.test", 503, "Service Unavailable", {}, None)
+            if self._pos >= len(self._data):
+                return b""
+            size = self._chunk_cap if n < 0 else min(n, self._chunk_cap)
+            end = min(len(self._data), self._pos + size)
+            out = self._data[self._pos:end]
+            self._pos = end
+            return out
+
+    def fake_single_open(method, url, *, body=None, headers=None, timeout=120):
+        attempts["count"] += 1
+        if attempts["count"] == 1:
+            return _ChunkedStream(payload, chunk_cap=128 * 1024, fail_after=256 * 1024)
+        return _ChunkedStream(payload, chunk_cap=128 * 1024)
+
+    monkeypatch.setattr(cache, "_open", fake_single_open)
+    single_events: list[tuple[int, int]] = []
+    dest_single = tmp_path / "single.gguf"
+    sha, md5 = cache.fetch(entry, dest_single, expected_sha256=expected_sha, on_progress=lambda r, t: single_events.append((r, t)))
+    assert sha == expected_sha and md5 == expected_md5
+    assert dest_single.read_bytes() == payload
+    assert single_events == [
+        (128 * 1024, len(payload)),
+        (256 * 1024, len(payload)),
+        (0, len(payload)),
+        (128 * 1024, len(payload)),
+        (256 * 1024, len(payload)),
+        (384 * 1024, len(payload)),
+        (len(payload), len(payload)),
+    ]
+
+    # 2. Multi-stream: monotonic byte progress across concurrent segments + mid-segment resume
+    monkeypatch.setenv("CREATION_MULTI_STREAM_DRIVE", "1")
+    monkeypatch.setenv("CREATION_DRIVE_STREAMS", "4")
+    cache_multi = worker.DriveCache("t" * 32, "f" * 32)
+    cache_multi._min_multistream_bytes = 256 * 1024
+    monkeypatch.setattr(cache_multi, "_retry_sleep", lambda _attempt: None)
+    lock = threading.Lock()
+    dropped = {"done": False}
+
+    def fake_multi_open(method, url, *, body=None, headers=None, timeout=120):
+        rng = (headers or {}).get("Range", "")
+        s_str, e_str = rng[6:].split("-", 1)
+        start, end = int(s_str), int(e_str)
+        with lock:
+            if start > 0 and not dropped["done"]:
+                dropped["done"] = True
+                partial = payload[start : start + 32 * 1024]
+
+                class _DropStream(_FakeRangeResponse):
+                    def read(self, n: int = -1) -> bytes:
+                        out = super().read(n)
+                        if not out:
+                            raise ConnectionResetError("drop")
+                        return out
+
+                return _DropStream(206, partial, headers={"Content-Range": f"bytes {start}-{end}/{len(payload)}"})
+        return _FakeRangeResponse(206, payload[start : end + 1], headers={"Content-Range": f"bytes {start}-{end}/{len(payload)}"})
+
+    monkeypatch.setattr(cache_multi, "_open", fake_multi_open)
+    multi_events: list[tuple[int, int]] = []
+    dest_multi = tmp_path / "multi.gguf"
+    sha, md5 = cache_multi.fetch(entry, dest_multi, expected_sha256=expected_sha, on_progress=lambda r, t: multi_events.append((r, t)))
+    assert sha == expected_sha and md5 == expected_md5
+    assert dest_multi.read_bytes() == payload
+    received_seq = [r for r, t in multi_events if t == len(payload)]
+    assert len(received_seq) >= 4
+    assert received_seq == sorted(received_seq)
+    assert received_seq[-1] == len(payload)
+
+

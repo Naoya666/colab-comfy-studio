@@ -1,6 +1,7 @@
 """Image reversal admission, input privacy, execution and native fencing."""
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import os
@@ -1006,3 +1007,143 @@ def test_reverse_thumbnail_lifecycle_idempotency_history_clear_failure_and_sweep
     sweep_stages(repo.store)
     for fp in orphan_stage_files + orphan_thumb_files:
         assert not fp.exists(), f"expected sweep_stages to remove {fp}"
+
+
+def test_reverse_drive_cache_download_reports_incremental_progress_and_skips_second_digest(tmp_path, monkeypatch):
+    from app.gpu import reverse_worker
+
+    payload = b"joycaption-weights-" * 4096
+    sha = hashlib.sha256(payload).hexdigest()
+    md5 = hashlib.md5(payload, usedforsecurity=False).hexdigest()
+    item = {"url": "https://unused.example/model.gguf", "expected_bytes": len(payload), "sha256": sha}
+    dest = tmp_path / "reverse-models" / "joycaption-beta-one-q4" / "model.gguf"
+    dest.parent.mkdir(parents=True)
+
+    # Controlled monotonic clock so we verify 1.5s throttling and immediate completion/reset reporting.
+    clock = iter([10.0, 10.2, 11.6, 12.0, 13.5])
+    monkeypatch.setattr(reverse_worker.time, "monotonic", lambda: next(clock, 20.0))
+    monkeypatch.setattr(reverse_worker, "_digest", lambda _path: pytest.fail("should not re-hash verified Drive hit"))
+
+    class _FakeDriveCache:
+        def lookup(self, key, expected_sha, expected_size):
+            assert key == "joycaption-beta-one-q4/model.gguf"
+            assert expected_sha == sha and expected_size == len(payload)
+            return {"id": "drive-file-1", "size": str(len(payload)), "md5Checksum": md5}
+
+        def fetch(self, entry, destination, *, expected_sha256=None, on_progress=None):
+            assert expected_sha256 == sha
+            assert on_progress is not None
+            quarter = len(payload) // 4
+            on_progress(quarter, len(payload))       # t=10.2 -> throttled (<1.5s)
+            on_progress(quarter * 2, len(payload))   # t=11.6 -> reported (>=1.5s)
+            on_progress(quarter * 3, len(payload))   # t=12.0 -> throttled (<1.5s)
+            destination.write_bytes(payload)
+            on_progress(len(payload), len(payload))  # t=13.5 -> reported (complete)
+            return sha, md5
+
+    events: list[tuple[int, int, str, str]] = []
+    hit = reverse_worker._download(
+        item,
+        dest,
+        cache=_FakeDriveCache(),
+        cache_key="joycaption-beta-one-q4/model.gguf",
+        on_progress=lambda r, t, name, *, source="http": events.append((r, t, name, source)),
+    )
+    assert hit is True
+    assert dest.read_bytes() == payload
+    assert events == [
+        (0, len(payload), "model.gguf", "drive"),
+        (len(payload) // 2, len(payload), "model.gguf", "drive"),
+        (len(payload), len(payload), "model.gguf", "drive"),
+    ]
+
+
+def test_reverse_worker_run_formats_drive_cache_progress_in_status(tmp_path, monkeypatch):
+    from app.gpu import reverse_models, reverse_worker
+
+    model = reverse_models.MODELS["wd14-swinv2-v3"]
+    root = tmp_path / "exec-1"
+    root.mkdir()
+    (root / "input.bin").write_bytes(b"fake-image-bytes")
+
+    # Build tiny deterministic fake artifacts matching the catalog shape
+    fake_artifacts = []
+    payloads = {}
+    for idx, art in enumerate(model["artifacts"]):
+        data = (f"artifact-{idx}-".encode() * 128)
+        sha = hashlib.sha256(data).hexdigest()
+        fake_artifacts.append({
+            **art,
+            "expected_bytes": len(data),
+            "sha256": sha,
+        })
+        payloads[art["filename"]] = (data, sha, hashlib.md5(data, usedforsecurity=False).hexdigest())
+
+    fake_model = {**model, "artifacts": fake_artifacts}
+    monkeypatch.setitem(reverse_models.MODELS, "wd14-swinv2-v3", fake_model)
+    monkeypatch.setattr(reverse_worker, "_wd14_runtime", lambda runtime: tmp_path / "wd14-python")
+    monkeypatch.setattr(reverse_worker, "_free_comfy", lambda borrowed, vlm: None)
+    monkeypatch.setattr(reverse_worker, "_hardware", lambda models, effective: None)
+    monkeypatch.setattr(
+        reverse_worker,
+        "_run_wd14",
+        lambda python, paths, image, params: {"tags_text": "1girl, solo", "tags": [{"tag": "1girl", "score": 0.99}]},
+    )
+    monkeypatch.setattr(reverse_worker, "_launch_backfill", lambda *args: None)
+
+    now = {"t": 0.0}
+    def fake_mono():
+        now["t"] += 2.0
+        return now["t"]
+    monkeypatch.setattr(reverse_worker.time, "monotonic", fake_mono)
+
+    class _FakeDriveCache:
+        def __init__(self, token, folder_id):
+            pass
+
+        def lookup(self, key, expected_sha, expected_size):
+            filename = key.split("/", 1)[1]
+            data, sha, md5 = payloads[filename]
+            return {"id": filename, "size": str(len(data)), "md5Checksum": md5}
+
+        def fetch(self, entry, destination, *, expected_sha256=None, on_progress=None):
+            data, sha, md5 = payloads[entry["id"]]
+            if on_progress:
+                on_progress(len(data) // 2, len(data))
+            destination.write_bytes(data)
+            if on_progress:
+                on_progress(len(data), len(data))
+            return sha, md5
+
+    monkeypatch.setattr(reverse_worker, "DriveCache", _FakeDriveCache)
+
+    recorded_statuses: list[dict] = []
+    orig_status = reverse_worker._status
+
+    def capture_status(status_root, state, **fields):
+        recorded_statuses.append({"state": state, **fields})
+        return orig_status(status_root, state, **fields)
+
+    monkeypatch.setattr(reverse_worker, "_status", capture_status)
+
+    reverse_worker.run(
+        {
+            "model_key": "wd14-swinv2-v3",
+            "output_style": "danbooru_tags",
+            "effective_spec": {"variant": "VARIANT_CPU", "accelerator": "NONE"},
+            "wd14_params": reverse_models.WD14_DEFAULTS,
+            "drive_cache": {"access_token": "tok" * 10, "folder_id": "fld" * 5},
+        },
+        root,
+    )
+
+    drive_updates = [
+        (s.get("stage_progress"), s.get("stage_detail"))
+        for s in recorded_statuses
+        if s.get("stage") == "reverse_download_model" and s.get("stage_detail")
+    ]
+    assert any("正在从 Drive 缓存拉取" in detail and "/" in detail for _, detail in drive_updates)
+    progresses = [p for p, _ in drive_updates if isinstance(p, (int, float))]
+    assert any(0.0 < p < 100.0 for p in progresses)
+    assert progresses[-1] == 100.0
+

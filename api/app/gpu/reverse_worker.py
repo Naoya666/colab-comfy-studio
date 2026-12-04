@@ -100,20 +100,45 @@ def _download(item, path, cache=None, cache_key=None, on_progress=None):
     part = path.with_name(path.name + ".part")
     part.unlink(missing_ok=True)
     hit = False
+    verified_sha = None
     try:
         if cache:
             entry = None
             try:
                 entry = cache.lookup(cache_key, item["sha256"], item["expected_bytes"])
                 if entry:
+                    last_report = 0.0
+                    reported_complete = False
                     if on_progress:
                         on_progress(0, item["expected_bytes"], path.name, source="drive")
-                    cache.fetch(entry, part, expected_sha256=item["sha256"])
+                        last_report = time.monotonic()
+
+                    def _drive_progress(received, total):
+                        nonlocal last_report, reported_complete
+                        if not on_progress:
+                            return
+                        target_total = total or item["expected_bytes"]
+                        clamped = max(0, min(received, target_total))
+                        now_mono = time.monotonic()
+                        if clamped == 0 or now_mono - last_report >= 1.5 or clamped >= target_total:
+                            on_progress(clamped, target_total, path.name, source="drive")
+                            last_report = now_mono
+                            reported_complete = clamped >= target_total
+
+                    fetched = cache.fetch(
+                        entry,
+                        part,
+                        expected_sha256=item["sha256"],
+                        on_progress=_drive_progress if on_progress else None,
+                    )
+                    if isinstance(fetched, tuple) and fetched and isinstance(fetched[0], str):
+                        verified_sha = fetched[0].lower()
                     hit = True
-                    if on_progress:
+                    if on_progress and not reported_complete:
                         on_progress(item["expected_bytes"], item["expected_bytes"], path.name, source="drive")
             except Exception as exc:
                 part.unlink(missing_ok=True)
+                verified_sha = None
                 if entry and ("sha256" in str(exc).lower() or "md5" in str(exc).lower()):
                     raise ReverseError("reverse_artifact_checksum_mismatch") from exc
         if not hit:
@@ -133,7 +158,9 @@ def _download(item, path, cache=None, cache_key=None, on_progress=None):
                         if now_mono - last_report >= 1.5 or received >= item["expected_bytes"]:
                             on_progress(received, item["expected_bytes"], path.name, source="http")
                             last_report = now_mono
-        if part.stat().st_size != item["expected_bytes"] or _digest(part) != item["sha256"]:
+        expected_sha = item["sha256"].lower()
+        actual_sha = verified_sha if hit and verified_sha == expected_sha else _digest(part)
+        if part.stat().st_size != item["expected_bytes"] or actual_sha != expected_sha:
             raise ReverseError("reverse_artifact_checksum_mismatch")
         part.replace(path)
         _receipt(path).write_text(json.dumps(_identity(path, item, item["sha256"])))
@@ -537,7 +564,7 @@ def run(payload, root):
                         if total_missing_bytes > 0 else 100.0
                     )
                     if source == "drive":
-                        detail = f"正在从 Drive 缓存拉取模型（{filename}）…"
+                        detail = f"正在从 Drive 缓存拉取 {filename}（{_format_bytes_pair(received, total)}）"
                     else:
                         detail = f"正在下载 {filename}（{_format_bytes_pair(received, total)}）"
                     stages.progress(progress=overall, detail=detail)
