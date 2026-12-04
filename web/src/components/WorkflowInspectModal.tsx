@@ -16,6 +16,8 @@ import {
   FileText,
   Globe,
   Layers,
+  Maximize2,
+  Minimize2,
   Network,
   Puzzle,
   RefreshCw,
@@ -223,7 +225,8 @@ export function WorkflowInspectModal({
     : '';
   const metaParts = [label, sizeLabel, dimLabel].filter(Boolean);
   const hasComfyGraph = Boolean(extracted.workflow || extracted.prompt);
-  const stem = safeFileStem(label);
+  const hasQuickDownloads = Boolean(extracted.workflow || extracted.prompt);
+  const showHeroCard = Boolean(thumbUrl || hasQuickDownloads);
 
   const modalContent = (
     <>
@@ -237,17 +240,6 @@ export function WorkflowInspectModal({
         >
           <header className={styles.header}>
             <div className={styles.headerMain}>
-              {thumbUrl && (
-                <button
-                  type="button"
-                  className={styles.thumbButton}
-                  title={thumbExpanded ? '收起原图预览' : '展开原图预览'}
-                  aria-label={thumbExpanded ? '收起原图预览' : '展开原图预览'}
-                  onClick={() => setThumbExpanded((v) => !v)}
-                >
-                  <img src={thumbUrl} alt="工作流原图缩略图" />
-                </button>
-              )}
               <h3 className={styles.title}>
                 <Search size={15} strokeWidth={2} aria-hidden />
                 工作流验货台
@@ -257,10 +249,12 @@ export function WorkflowInspectModal({
                   ? `${summary.kindLabel}（${summary.nodeCount} 节点）`
                   : summary.kindLabel}
               </span>
-              <span className={styles.metaPill} title={metaParts.join(' · ')}>
-                {metaParts.join(' · ')}
-              </span>
-              {sourceHost && (
+              {!showHeroCard && (
+                <span className={styles.metaPill} title={metaParts.join(' · ')}>
+                  {metaParts.join(' · ')}
+                </span>
+              )}
+              {!showHeroCard && sourceHost && (
                 <span className={styles.metaPill}>
                   <Globe size={12} aria-hidden />
                   {sourceHost}
@@ -292,9 +286,77 @@ export function WorkflowInspectModal({
           </header>
 
           <div className={styles.body}>
-            {thumbUrl && thumbExpanded && (
-              <div className={styles.expandedThumbWrap}>
-                <img src={thumbUrl} alt="导入图片原图预览" className={styles.expandedThumb} />
+            {showHeroCard && (
+              <div className={styles.heroCard}>
+                <div className={styles.heroTop}>
+                  {thumbUrl && (
+                    <button
+                      type="button"
+                      className={styles.heroThumbButton}
+                      title={thumbExpanded ? '收起大图预览' : '点击放大预览原图'}
+                      aria-label={thumbExpanded ? '收起大图预览' : '点击放大预览原图'}
+                      onClick={() => setThumbExpanded((v) => !v)}
+                    >
+                      <img src={thumbUrl} alt="上传图片预览" className={styles.heroThumbImg} />
+                      <span className={styles.heroThumbHint}>
+                        {thumbExpanded ? <Minimize2 size={11} aria-hidden /> : <Maximize2 size={11} aria-hidden />}
+                        {thumbExpanded ? '收起' : '大图'}
+                      </span>
+                    </button>
+                  )}
+                  <div className={styles.heroInfo}>
+                    <div className={styles.heroName} title={label}>{label || '已解析工作流'}</div>
+                    <div className={styles.heroMetaRow}>
+                      {sizeLabel && <span className={styles.metaPill}>{sizeLabel}</span>}
+                      {dimLabel && <span className={styles.metaPill}>{dimLabel}</span>}
+                      {sourceHost && (
+                        <span className={styles.metaPill}>
+                          <Globe size={12} aria-hidden />
+                          {sourceHost}
+                        </span>
+                      )}
+                    </div>
+                    {(hasQuickDownloads || thumbUrl) && (
+                      <div className={styles.quickActionBar} aria-label="快捷操作">
+                        {extracted.workflow && (
+                          <button
+                            type="button"
+                            className="button secondary small"
+                            onClick={() => downloadJsonFile(extracted.workflow, 'workflow.json')}
+                          >
+                            <Download size={13} aria-hidden />
+                            下载 workflow.json
+                          </button>
+                        )}
+                        {extracted.prompt && (
+                          <button
+                            type="button"
+                            className="button secondary small"
+                            onClick={() => downloadJsonFile(extracted.prompt, 'prompt.json')}
+                          >
+                            <Download size={13} aria-hidden />
+                            下载 prompt.json
+                          </button>
+                        )}
+                        {thumbUrl && (
+                          <button
+                            type="button"
+                            className={styles.miniBtn}
+                            onClick={() => setThumbExpanded((v) => !v)}
+                          >
+                            {thumbExpanded ? <Minimize2 size={12} aria-hidden /> : <Maximize2 size={12} aria-hidden />}
+                            {thumbExpanded ? '收起大图' : '放大原图'}
+                          </button>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                </div>
+                {thumbUrl && thumbExpanded && (
+                  <div className={styles.expandedThumbWrap}>
+                    <img src={thumbUrl} alt="导入图片原图预览" className={styles.expandedThumb} />
+                  </div>
+                )}
               </div>
             )}
 
@@ -470,10 +532,10 @@ export function WorkflowInspectModal({
                     <button
                       type="button"
                       className={styles.miniBtn}
-                      onClick={() => downloadJsonFile(extracted.workflow, `${stem}-workflow.json`)}
+                      onClick={() => downloadJsonFile(extracted.workflow, 'workflow.json')}
                     >
                       <Download size={12} aria-hidden />
-                      单独存 .json
+                      下载 workflow.json
                     </button>
                   </div>
                 </div>
@@ -513,10 +575,10 @@ export function WorkflowInspectModal({
                     <button
                       type="button"
                       className={styles.miniBtn}
-                      onClick={() => downloadJsonFile(extracted.prompt, `${stem}-prompt.json`)}
+                      onClick={() => downloadJsonFile(extracted.prompt, 'prompt.json')}
                     >
                       <Download size={12} aria-hidden />
-                      单独存 .json
+                      下载 prompt.json
                     </button>
                   </div>
                 </div>

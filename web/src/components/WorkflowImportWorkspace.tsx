@@ -32,6 +32,7 @@ interface PendingInspectPreview {
   sourceHost?: string;
   note?: string;
   file?: File;
+  remoteThumbUrl?: string;
   result: ExtractedWorkflow;
   canImportDraft: boolean;
   draftUnavailableReason?: string;
@@ -279,6 +280,7 @@ export function WorkflowImportWorkspace({
           label: fetched.source_name || fetched.source_host || '远程 PNG 图片',
           sourceHost: fetched.source_host,
           note: fetched.note,
+          remoteThumbUrl: fetched.preview_data_url,
           result: data,
           canImportDraft: hasComfyGraph,
           draftUnavailableReason: hasComfyGraph ? undefined : A1111_PREVIEW_NOTE,
@@ -509,7 +511,7 @@ export function WorkflowImportWorkspace({
         extracted={pending?.result || null}
         sourceHost={pending?.sourceHost}
         note={pending?.note}
-        thumbUrl={thumbUrl}
+        thumbUrl={thumbUrl || pending?.remoteThumbUrl || ''}
         canImportDraft={Boolean(pending?.canImportDraft)}
         draftUnavailableReason={pending?.draftUnavailableReason}
         importing={importing}

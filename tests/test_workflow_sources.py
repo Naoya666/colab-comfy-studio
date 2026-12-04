@@ -556,7 +556,7 @@ def test_http_workflows_fetch_url_allow_preview_supports_plain_comfyui_and_a1111
     assert d_plain["payload"] == SAMPLE_VISUAL
     assert d_plain["file_size"] > 0
 
-    # Preview mode returns A1111 PNG parameters + IHDR dimensions + file_size
+    # Preview mode returns A1111 PNG parameters + IHDR dimensions + file_size + thumbnail preview
     r_a1111 = c.post(
         "/api/gpu/workflows/fetch-url",
         json={"url": "https://files.example.com/a1111.png", "allow_preview": True},
@@ -564,6 +564,8 @@ def test_http_workflows_fetch_url_allow_preview_supports_plain_comfyui_and_a1111
     assert r_a1111.status_code == 200, r_a1111.text
     d_a1111 = r_a1111.json()["data"]
     assert d_a1111["kind"] == "png"
+    assert isinstance(d_a1111.get("preview_data_url"), str)
+    assert d_a1111["preview_data_url"].startswith(("data:image/webp;base64,", "data:image/jpeg;base64,"))
     ext = d_a1111["extraction"]
     assert ext["parameters"] == a1111_text
     assert ext["image_width"] == 1
@@ -576,4 +578,32 @@ def test_http_workflows_fetch_url_allow_preview_supports_plain_comfyui_and_a1111
         json={"url": "https://files.example.com/a1111.png"},
     )
     assert r_a1111_strict.status_code == 422
+
+    # Non-preview fetch skips thumbnail generation while preview fetch includes it
+    comfy_png = _make_png(_png_text("workflow", json.dumps(SAMPLE_VISUAL)))
+
+    def comfy_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/comfy.png":
+            return httpx.Response(200, content=comfy_png, headers={"content-type": "image/png"})
+        return httpx.Response(404)
+
+    monkeypatch.setattr(
+        "app.gpu.model_library.SourceHTTP",
+        lambda tokens=None: _mock_http(comfy_handler, tokens=tokens),
+    )
+    r_no_thumb = c.post(
+        "/api/gpu/workflows/fetch-url",
+        json={"url": "https://files.example.com/comfy.png"},
+    )
+    assert r_no_thumb.status_code == 200, r_no_thumb.text
+    assert "preview_data_url" not in r_no_thumb.json()["data"]
+
+    r_with_thumb = c.post(
+        "/api/gpu/workflows/fetch-url",
+        json={"url": "https://files.example.com/comfy.png", "allow_preview": True},
+    )
+    assert r_with_thumb.status_code == 200, r_with_thumb.text
+    assert r_with_thumb.json()["data"]["preview_data_url"].startswith(
+        ("data:image/webp;base64,", "data:image/jpeg;base64,")
+    )
 

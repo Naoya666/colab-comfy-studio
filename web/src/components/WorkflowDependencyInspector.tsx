@@ -461,6 +461,16 @@ export function WorkflowDependencyInspector({
   onStateChangeRef.current = onStateChange;
   const onConsumeRef = useRef(onConsumePendingInspect);
   onConsumeRef.current = onConsumePendingInspect;
+  const mountedRef = useRef(true);
+  const inspectSeqRef = useRef(0);
+  const consumedHandoffRef = useRef<PendingWorkflowDependencyInspect | null>(null);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     if (!result && !busy) setShowDropzone(true);
@@ -468,15 +478,18 @@ export function WorkflowDependencyInspector({
 
   useEffect(() => {
     if (!open || !pendingInspect) return;
+    if (consumedHandoffRef.current === pendingInspect) return;
+    consumedHandoffRef.current = pendingInspect;
     const handoff = pendingInspect;
+    const seq = ++inspectSeqRef.current;
+    onStateChangeRef.current({ open: true });
     onConsumeRef.current?.();
-    let cancelled = false;
     setBusy(true);
     setError('');
     setShowDropzone(false);
     void inspectWorkflowDependencies(handoff.payload)
       .then((inspected) => {
-        if (cancelled) return;
+        if (!mountedRef.current || inspectSeqRef.current !== seq) return;
         const mergedWarnings = [...(handoff.extraWarnings || []), ...(inspected.warnings || [])];
         const resolvedLabel = handoff.label || inspected.source_name || inspected.source_host || '远程工作流';
         onStateChangeRef.current({
@@ -489,16 +502,15 @@ export function WorkflowDependencyInspector({
         setFilter('all');
       })
       .catch((cause) => {
-        if (cancelled) return;
+        if (!mountedRef.current || inspectSeqRef.current !== seq) return;
         setError(apiMessage(cause));
         setShowDropzone(true);
       })
       .finally(() => {
-        if (!cancelled) setBusy(false);
+        if (mountedRef.current && inspectSeqRef.current === seq) {
+          setBusy(false);
+        }
       });
-    return () => {
-      cancelled = true;
-    };
   }, [open, pendingInspect]);
 
   const catalogIndex = useMemo(() => buildCatalogIndex(models, tasks), [models, tasks]);
@@ -544,10 +556,12 @@ export function WorkflowDependencyInspector({
   if (!open) return null;
 
   async function runInspect(payload: Record<string, unknown>, label: string, extraWarnings: string[] = []): Promise<boolean> {
+    const seq = ++inspectSeqRef.current;
     setBusy(true);
     setError('');
     try {
       const inspected = await inspectWorkflowDependencies(payload);
+      if (!mountedRef.current || inspectSeqRef.current !== seq) return false;
       const mergedWarnings = [...extraWarnings, ...(inspected.warnings || [])];
       const resolvedLabel = label || inspected.source_name || inspected.source_host || '远程工作流';
       onStateChange({
@@ -560,10 +574,11 @@ export function WorkflowDependencyInspector({
       setFilter('all');
       return true;
     } catch (cause) {
+      if (!mountedRef.current || inspectSeqRef.current !== seq) return false;
       setError(apiMessage(cause));
       return false;
     } finally {
-      setBusy(false);
+      if (mountedRef.current && inspectSeqRef.current === seq) setBusy(false);
     }
   }
 
@@ -626,6 +641,8 @@ export function WorkflowDependencyInspector({
   }
 
   function clearResult() {
+    inspectSeqRef.current += 1;
+    setBusy(false);
     setError('');
     setShowDropzone(true);
     setFilter('all');

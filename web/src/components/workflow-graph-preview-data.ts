@@ -147,6 +147,18 @@ export function normalisePreviewGraph(graph: unknown, source?: 'ui' | 'api'): Pr
     });
   }
   if (raw.source === 'api' || nodes.some((item) => item.x === 0 && item.y === 0)) autoLayout(nodes, edges);
+  if (nodes.length > 0) {
+    const minX = Math.min(...nodes.map((item) => item.x));
+    const minY = Math.min(...nodes.map((item) => item.y));
+    const shiftX = minX < 40 || minX > 160 ? 40 - minX : 0;
+    const shiftY = minY < 40 || minY > 160 ? 40 - minY : 0;
+    if (shiftX !== 0 || shiftY !== 0) {
+      nodes.forEach((item) => {
+        item.x += shiftX;
+        item.y += shiftY;
+      });
+    }
+  }
   const maxX = Math.max(700, ...nodes.map((item) => item.x + item.width + 80));
   const maxY = Math.max(360, ...nodes.map((item) => item.y + item.height + 80));
   return { nodes, edges, width: maxX, height: maxY, source: source || raw.source };

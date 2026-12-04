@@ -1391,6 +1391,7 @@ export type FetchedWorkflowUrlResult =
       source_name: string;
       source_host: string;
       note?: string;
+      preview_data_url?: string;
       extraction: {
         workflow?: Record<string, unknown>;
         prompt?: Record<string, unknown>;

@@ -553,7 +553,12 @@ def fetch_workflow_from_url(body: dict, request: Request, user=Depends(current_u
     repo = Repository(st)
     lib = ModelLibrary(repo, user["id"])
     try:
-        fetched = fetch_workflow_source(lib.http, raw_url, allow_parameters_only=allow_preview)
+        fetched = fetch_workflow_source(
+            lib.http,
+            raw_url,
+            allow_parameters_only=allow_preview,
+            include_preview_thumbnail=allow_preview,
+        )
     except ModelError as exc:
         raise APIError("WORKFLOW_URL_ERROR", str(exc), 422) from exc
     finally:
@@ -565,6 +570,7 @@ def fetch_workflow_from_url(body: dict, request: Request, user=Depends(current_u
             "source_name": fetched["source_name"],
             "source_host": fetched["source_host"],
             **({"note": fetched["note"]} if fetched.get("note") else {}),
+            **({"preview_data_url": fetched["preview_data_url"]} if fetched.get("preview_data_url") else {}),
             "extraction": fetched["image_extraction"],
         }, request)
 

@@ -1,15 +1,19 @@
 """Bounded, SSRF-hardened fetching and parsing for remote workflow JSON and PNG files.
 
 Streams remote HTTPS payloads into memory with strict size and structure limits,
-never writes fetched images to disk, never decodes image pixels, and never persists
-or logs source URLs (which may contain temporary query signatures).
+never writes fetched images to disk, only generates bounded thumbnails when explicitly
+requested for inspection previews, and never persists or logs source URLs (which may
+contain temporary query signatures).
 """
 from __future__ import annotations
 
+import base64
+import io
 import json
 import math
 import re
 import struct
+import warnings
 import zlib
 from pathlib import PurePosixPath
 from urllib.parse import unquote, urlsplit, urlunsplit
@@ -441,7 +445,56 @@ def _download_bounded(http: SourceHTTP, url: str) -> tuple[str, bytes, str, str]
         raise _translate_http_error(exc) from None
 
 
-def fetch_workflow_source(http: SourceHTTP, raw_url: str, *, allow_parameters_only: bool = False) -> dict:
+def _build_png_preview_data_url(data: bytes, *, max_edge: int = 480) -> str | None:
+    """Create a small WebP/JPEG data URL thumbnail for remote PNG inspection previews.
+
+    Returns None on any decoding failure so metadata extraction is never disrupted.
+    """
+    try:
+        from PIL import Image, ImageOps
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", Image.DecompressionBombWarning)
+            with Image.open(io.BytesIO(data), formats=["PNG"]) as image:
+                width, height = image.size
+                if width <= 0 or height <= 0 or width * height > MAX_PNG_PIXELS:
+                    return None
+                image.load()
+                transposed = ImageOps.exif_transpose(image)
+                transposed.thumbnail((max_edge, max_edge), Image.Resampling.LANCZOS)
+                if transposed.mode in ("RGBA", "LA") or (
+                    transposed.mode == "P" and "transparency" in transposed.info
+                ):
+                    rgba = transposed.convert("RGBA")
+                    canvas = Image.new("RGB", rgba.size, (255, 255, 255))
+                    canvas.paste(rgba, mask=rgba.getchannel("A"))
+                    rgb = canvas
+                else:
+                    rgb = transposed.convert("RGB")
+
+                out = io.BytesIO()
+                try:
+                    rgb.save(out, format="WEBP", quality=82, method=4)
+                    mime = "image/webp"
+                except Exception:
+                    out = io.BytesIO()
+                    rgb.save(out, format="JPEG", quality=82, optimize=True)
+                    mime = "image/jpeg"
+                raw = out.getvalue()
+                if not raw or len(raw) > 256 * 1024:
+                    return None
+                return f"data:{mime};base64,{base64.b64encode(raw).decode('ascii')}"
+    except Exception:
+        return None
+
+
+def fetch_workflow_source(
+    http: SourceHTTP,
+    raw_url: str,
+    *,
+    allow_parameters_only: bool = False,
+    include_preview_thumbnail: bool = False,
+) -> dict:
     """Fetch and parse a remote HTTPS workflow JSON or PNG file into structured data."""
     primary_url, fallback_url, note = normalize_workflow_url(raw_url)
     try:
@@ -455,11 +508,13 @@ def fetch_workflow_source(http: SourceHTTP, raw_url: str, *, allow_parameters_on
 
     if kind == "png":
         extraction = extract_png_workflow(data, allow_parameters_only=allow_parameters_only)
+        preview_data_url = _build_png_preview_data_url(data) if include_preview_thumbnail else None
         return {
             "kind": "png",
             "source_name": source_name,
             "source_host": source_host,
             **({"note": note} if note else {}),
+            **({"preview_data_url": preview_data_url} if preview_data_url else {}),
             "image_extraction": extraction,
         }
 

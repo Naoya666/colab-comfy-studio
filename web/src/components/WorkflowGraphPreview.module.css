@@ -58,12 +58,22 @@
 }
 .tabs button[aria-selected="true"] { border-bottom-color: var(--workspace-accent, #86a9ff); color: var(--text, #eef3fb); font-weight: 600; }
 
+.scrollBody {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  display: flex;
+  flex-direction: column;
+}
+.scrollBody > * { flex-shrink: 0; }
+
 .toolbar { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; padding: 10px 20px; flex: none; }
 .spacer { flex: 1; }
 .canvas {
   display: block;
   width: calc(100% - 40px);
-  height: min(48dvh, 470px);
+  height: min(46dvh, 440px);
   min-height: 260px;
   margin: 0 20px;
   flex: none;
@@ -85,10 +95,10 @@
 .detailGrid {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
+  align-items: start;
   gap: 12px;
-  padding: 14px 20px 20px;
-  overflow: auto;
-  min-height: 0;
+  padding: 16px 20px 20px;
+  overflow: visible;
 }
 .detailGrid > div { min-width: 0; padding: 12px; border: 1px solid var(--line, #283548); border-radius: 10px; background: var(--bg, transparent); }
 .detailGrid h3 { margin: 0 0 8px; font-size: .88rem; }
@@ -97,8 +107,9 @@
 .list dt { color: var(--muted, #9eacc0); font-size: .78rem; }
 .list dd { margin: 0; max-width: 60%; overflow-wrap: anywhere; text-align: right; font-size: .78rem; }
 .modelList { display: grid; gap: 8px; margin: 0; padding: 0; list-style: none; }
-.modelList li { display: grid; gap: 2px; }
-.modelList span { color: var(--muted, #9eacc0); font-size: .76rem; overflow-wrap: anywhere; }
+.modelList li { display: grid; gap: 2px; min-width: 0; }
+.modelList strong { overflow-wrap: anywhere; }
+.modelList span, .modelList small { color: var(--muted, #9eacc0); font-size: .76rem; overflow-wrap: anywhere; }
 .nodeInputs, .json { margin: 0; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font: 12px/1.45 ui-monospace, SFMono-Regular, Consolas, monospace; }
 .nodeInputs { max-height: 170px; color: var(--text-2, #b8c9e6); }
 .json { flex: 1; min-height: 240px; margin: 12px 20px 20px; padding: 14px; border: 1px solid var(--line, #283548); border-radius: 10px; background: var(--bg, transparent); color: var(--text-2, #b8c9e6); }
@@ -115,6 +126,7 @@
   .header { padding: 14px 14px 10px; }
   .headerActions { justify-content: flex-start; }
   .tabs { padding-left: 14px; padding-right: 14px; }
+  .scrollBody { flex: none; overflow: visible; }
   .toolbar { padding-left: 14px; padding-right: 14px; }
   .canvas { width: calc(100% - 28px); height: 38dvh; min-height: 220px; margin: 0 14px; }
   .detailGrid { grid-template-columns: minmax(0, 1fr); padding: 12px 14px 16px; overflow: visible; }
