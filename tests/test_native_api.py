@@ -178,14 +178,26 @@ def test_concurrent_auto_start_joins_pending_manual_start(server, monkeypatch):
     client, repo, lease = server
     repo.update("leases", lease["id"], {"native_ready": False, "state": "deleted"}, "owner")
     original = repo.create_job("owner", {"kind": "native-comfy"}, "manual-start")[0]
-    repo.update("jobs", original["id"], {"snapshot": {"native_comfy": True}}, "owner")
+    repo.create("accounts", "owner", {"account_id": "same", "enabled": True, "allow_allocation": True},
+                record_id="same")
+    repo.create("accounts", "owner", {"account_id": "different", "enabled": True, "allow_allocation": True},
+                record_id="different")
+    repo.update("jobs", original["id"], {
+        "account_id": "same",
+        "requested_account_id": "same",
+        "snapshot": {"native_comfy": True},
+    }, "owner")
     monkeypatch.setattr(native.GpuConfig, "from_env", lambda: type("Config", (), {"real_enabled": True})())
     monkeypatch.setattr(native, "secret_file", lambda name: "configured")
     monkeypatch.setenv("NATIVE_COMFY_COMMIT", "a" * 40)
 
+    with pytest.raises(APIError) as failure:
+        native.admit(repo, "owner", {"account_id": "different", "spec": {}}, "different", api_key_id="api")
+    assert failure.value.code == "NATIVE_ACTIVE"
+
     async def submit_twice():
         return await asyncio.gather(*[
-            asyncio.to_thread(native.admit, repo, "owner", {"account_id": "different", "spec": {}},
+            asyncio.to_thread(native.admit, repo, "owner", {"account_id": "same", "spec": {}},
                               f"auto-{i}", api_key_id="api")
             for i in range(2)
         ], return_exceptions=True)

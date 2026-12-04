@@ -13,8 +13,9 @@ import styles from '../gpu.module.css';
 import { cuNumber, formatDateTime, shown } from '../lib/ui-helpers';
 
 function CcuAccountBalanceList({ usage, error }: { usage: GpuUsage | null; error: string }) {
-  const colabAccounts = (usage?.accounts || []).filter(snapshot => snapshot.colab_connected !== false);
-  const failedCount = colabAccounts.filter(snapshot => Boolean(snapshot.error)).length;
+  const colabAccounts = (usage?.accounts || []).filter(snapshot => snapshot.colab_connected !== false
+    || snapshot.colab_auth_state === 'reauth_required' || snapshot.colab_auth_state === 'client_misconfigured');
+  const failedCount = colabAccounts.filter(snapshot => snapshot.error === 'sample_failed').length;
   const totalPositive = colabAccounts.reduce((acc, row) => acc + (row.balance && row.balance > 0 ? row.balance : 0), 0);
 
   return (
@@ -25,7 +26,7 @@ function CcuAccountBalanceList({ usage, error }: { usage: GpuUsage | null; error
           <div className={styles.cuBalanceHead}>
             <span className={styles.cuBalanceTitle}>Colab 账号余额</span>
             <div className={styles.cuBalanceBadges}>
-              <span className="pill">{colabAccounts.length} 个已授权</span>
+              <span className="pill">{colabAccounts.filter(snapshot => snapshot.colab_connected !== false).length} 个已授权</span>
               {failedCount > 0 && <span className="pill danger">{failedCount} 个查询失败</span>}
             </div>
           </div>
@@ -35,7 +36,9 @@ function CcuAccountBalanceList({ usage, error }: { usage: GpuUsage | null; error
           ) : (
             <div className={styles.cuBalanceList} role="status">
               {colabAccounts.map(snapshot => {
-                const tone = snapshot.error ? 'error' : snapshot.below_floor ? 'warn' : snapshot.balance != null ? 'ok' : 'idle';
+                const authLabel = snapshot.colab_auth_state === 'client_misconfigured' ? 'OAuth 配置异常 · 暂停更新'
+                  : snapshot.colab_auth_state === 'reauth_required' ? '授权已失效 · 暂停更新' : null;
+                const tone = authLabel || snapshot.error ? 'error' : snapshot.below_floor ? 'warn' : snapshot.balance != null ? 'ok' : 'idle';
                 const sharePct = colabAccounts.length > 1 && totalPositive > 0 && snapshot.balance != null && snapshot.balance > 0
                   ? Math.max(4, Math.min(100, (snapshot.balance / totalPositive) * 100))
                   : null;
@@ -46,7 +49,7 @@ function CcuAccountBalanceList({ usage, error }: { usage: GpuUsage | null; error
                         <span className={styles.cuBalanceDot} data-tone={tone} aria-hidden />
                         <strong>{snapshot.alias || snapshot.account_id}</strong>
                         {snapshot.below_floor && <span className="pill danger">触及底线</span>}
-                        {snapshot.error && <span className="pill danger">查询失败</span>}
+                        {(authLabel || snapshot.error) && <span className="pill danger">{authLabel || "最近查询失败"}</span>}
                       </div>
                       <span className={styles.cuBalanceSub}>
                         今日扣费 {cuNumber(snapshot.today_actual_cu)} CU
@@ -161,7 +164,7 @@ export function ComputePage({
             <small className="muted">{limit == null ? '未设置今日总上限' : `今日上限 ${cuNumber(limit)} CU`}</small>
           </div>
           <div className={styles.statBox}><small className="muted">历史累计扣费</small><strong>{cuNumber(usage?.history_actual_cu)}<em> CU</em></strong></div>
-          <div className={styles.statBox}><small className="muted">当前剩余 CU</small><strong>{cuNumber(usage?.ccu?.total_balance)}<em> CU</em></strong>
+          <div className={styles.statBox}><small className="muted">当前剩余 CU</small><strong>{cuNumber(usage?.ccu?.usable_balance ?? usage?.ccu?.total_balance)}<em> CU</em></strong>{usage?.ccu?.stale_balance != null && <small className="muted">失效账号最后余额 {cuNumber(usage.ccu.stale_balance)} CU</small>}
             {usage?.ccu?.sampled_at && <small className="muted">{formatDateTime(usage.ccu.sampled_at * 1000)}</small>}
           </div>
         </div>

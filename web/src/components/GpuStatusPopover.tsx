@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { ChevronDown, Cpu, X } from 'lucide-react';
-import type { GpuInstance } from './AccountDirectory';
+import type { GpuAccount, GpuInstance } from './AccountDirectory';
 import type { GpuJob, GpuSettings, GpuUsage, GpuWorkflow } from '../lib/gpu-api';
 import { buildGpuStatusSummary, type GpuStatusActionTarget } from '../lib/gpu-status-summary';
 import { useBodyScrollLock } from '../lib/modal-scroll-lock';
@@ -15,6 +15,8 @@ export interface GpuStatusPopoverProps {
   jobs: GpuJob[];
   usage: GpuUsage | null;
   workflows: GpuWorkflow[];
+  accounts?: GpuAccount[];
+  onOpenAccounts?: () => void;
   onToggle: () => void;
   onClose: () => void;
   onAction: (action: GpuStatusActionTarget) => void;
@@ -28,6 +30,8 @@ export function GpuStatusPopover({
   jobs,
   usage,
   workflows,
+  accounts = [],
+  onOpenAccounts,
   onToggle,
   onClose,
   onAction,
@@ -95,6 +99,16 @@ export function GpuStatusPopover({
     onAction(action);
   }
 
+  const affected = accounts.filter(account => !account.archived).flatMap(account =>
+    (['colab', 'drive'] as const).flatMap(purpose => {
+      const auth = account.authorization?.[purpose];
+      if (!auth?.auth_state || !['reauth_required', 'client_misconfigured'].includes(auth.auth_state)) return [];
+      if (purpose === 'drive' && account.authorization?.drive?.delegated_to) return [];
+      return [{ label: `${account.alias} · ${purpose === 'colab' ? 'Colab' : 'Drive'}`, key: `${account.account_id}:${purpose}` }];
+    })
+  );
+  const hasAuthAlert = affected.length > 0;
+
   const panelContent = (
     <div className={styles.panelBody}>
       <div className={styles.panelHead}>
@@ -117,6 +131,11 @@ export function GpuStatusPopover({
         </button>
       </div>
 
+      {hasAuthAlert && <div className={styles.banner} data-tone="warning" role="status">
+        <strong>Google 授权需要处理</strong>
+        <ul>{affected.map(item => <li key={item.key}>{item.label}</li>)}</ul>
+        {onOpenAccounts && <button type="button" className="button secondary" onClick={() => { onClose(); onOpenAccounts(); }}>查看账号</button>}
+      </div>}
       <div className={styles.banner} data-tone={summary.tone} role="status" aria-live="polite">
         <span className={styles.bannerText}>{summary.bannerText}</span>
         {summary.bannerSub && <span className={styles.bannerSub}>{summary.bannerSub}</span>}
@@ -205,13 +224,13 @@ export function GpuStatusPopover({
         aria-haspopup="dialog"
         aria-expanded={open}
         aria-controls={open ? 'gpu-status-popover' : undefined}
-        aria-label={`GPU 实时状态：${summary.pillLabel}`}
+        aria-label={`GPU 实时状态：${summary.pillLabel}${hasAuthAlert ? "，Google 授权告警" : ""}`}
         title={summary.pillTitle}
         onClick={onToggle}
       >
         <span
           className={`${styles.dot} ${styles.triggerInlineDot}`}
-          data-tone={summary.tone}
+          data-tone={hasAuthAlert ? "warning" : summary.tone}
           data-pulsing={summary.pulsing || undefined}
           aria-hidden
         />
@@ -220,7 +239,7 @@ export function GpuStatusPopover({
         <ChevronDown size={13} strokeWidth={1.7} className={styles.triggerChevron} aria-hidden />
         <span
           className={`${styles.dot} ${styles.mobileCornerDot}`}
-          data-tone={summary.tone}
+          data-tone={hasAuthAlert ? "warning" : summary.tone}
           data-pulsing={summary.pulsing || undefined}
           aria-hidden
         />

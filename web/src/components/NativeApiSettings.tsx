@@ -203,7 +203,9 @@ export function NativeApiSettings({ accounts }: { accounts: GpuAccount[] }) {
   const activeKeys = (data?.keys || []).filter(key => !key.revoked_at);
   const revokedKeys = (data?.keys || []).filter(key => Boolean(key.revoked_at));
   const accessUnsaved = Boolean(policy && (policy.auth_mode !== savedAuthMode || (policy.listen_port ?? null) !== savedPort));
-  const configuredAccounts = accounts.filter(account => account.enabled !== false && account.allow_allocation !== false);
+  const configuredAccounts = accounts.filter(account => !account.archived && account.enabled !== false
+    && account.allow_allocation !== false && account.authorization?.colab?.connected !== false);
+  const invalidAccountBinding = Boolean(policy?.account_id && !configuredAccounts.some(account => account.account_id === policy.account_id));
 
   return <>
     <button className="button secondary" type="button" disabled={pending} onClick={open}>API 设置</button>
@@ -397,9 +399,11 @@ export function NativeApiSettings({ accounts }: { accounts: GpuAccount[] }) {
             <label className="field">默认 Google 账号
               <select value={policy.account_id || ''} onChange={event => changePolicy({ account_id: event.target.value || null })}>
                 <option value="">自动选择账号（多账号轮换）</option>
+                {invalidAccountBinding && <option value={policy.account_id || ''}>{accounts.find(account => account.account_id === policy.account_id)?.alias || policy.account_id}（不可用）</option>}
                 {configuredAccounts.map(account => <option key={account.account_id} value={account.account_id}>{account.alias || account.account_id}</option>)}
               </select>
             </label>
+            {invalidAccountBinding && <p className="status error" role="alert">默认算力账号不可用。请选择健康账号，或<button type="button" className="button secondary" onClick={() => changePolicy({ account_id: null })}>跟随自动账号池</button></p>}
             {!policy.account_id && countDistinctDriveAccounts(configuredAccounts) > 1 && (
               <p className="status" role="status">
                 提示：自动选择账号会在所有可用账号间轮换；建议在「设置 → Google 账号」将小号存储盘绑定到主号，以确保 API 自动开机挂载一致的工作区与插件。

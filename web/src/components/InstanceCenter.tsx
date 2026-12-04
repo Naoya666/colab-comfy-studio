@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowLeftRight, ChevronDown, RefreshCw, Square, Timer, Trash2, Wrench } from 'lucide-react';
 import {
+  acknowledgeInstanceAuthLost,
   apiMessage,
   cancelRecoveryPlan,
   clearGpuInstanceHistory,
@@ -160,6 +161,7 @@ export function InstanceCenter({
   const [filter, setFilter] = useState<Filter>('all');
   const [expanded, setExpanded] = useState(false);
   const [clearingHistory, setClearingHistory] = useState(false);
+  const [authLostInstance, setAuthLostInstance] = useState<GpuInstance | null>(null);
   const [confirmClearHistory, setConfirmClearHistory] = useState(false);
   const [selectedId, setSelectedId] = useState('');
   const [detail, setDetail] = useState<Detail | null>(null);
@@ -182,13 +184,30 @@ export function InstanceCenter({
   const [transferSubmitting, setTransferSubmitting] = useState(false);
   const [transferError, setTransferError] = useState('');
 
-  useBodyScrollLock(Boolean(confirm || transferModal));
+  useBodyScrollLock(Boolean(confirm || transferModal || authLostInstance));
   const [busy, setBusy] = useState<string | null>(null);
   const [status, setStatus] = useState('');
   const [error, setError] = useState('');
   const [activePlans, setActivePlans] = useState<RecoveryPlan[]>([]);
   const [clockSec, setClockSec] = useState(() => Math.floor(Date.now() / 1000));
   const keyRef = useRef<Record<string, string>>({});
+
+  async function writeOffAuthLost() {
+    if (!authLostInstance) return;
+    const id = instanceId(authLostInstance);
+    setBusy(`writeoff:${id}`);
+    setError('');
+    try {
+      await acknowledgeInstanceAuthLost(id);
+      setAuthLostInstance(null);
+      setStatus('实例已本地核销，远端释放未确认。');
+      await onRefresh?.();
+    } catch (cause) {
+      setError(apiMessage(cause));
+    } finally {
+      setBusy(null);
+    }
+  }
 
   const refreshRecovery = useCallback(async (signal?: AbortSignal) => {
     try {
@@ -532,7 +551,8 @@ export function InstanceCenter({
         const isTransferring = instance.state === 'transferring';
         const isQuarantined = instance.state === 'quarantined';
         const canMutate = !isHistory(instance) && instance.state !== 'releasing';
-        const canStop = canMutate || isQuarantined;
+        const authLost = isQuarantined && instance.quarantine_reason === 'credential_revoked';
+        const canStop = !authLost && (canMutate || isQuarantined);
         const canRetain = canMutate && !isTransferring && instance.instance_pool !== 'ephemeral' && !instance.native_bootstrap_failed;
         const canContinue = canMutate && !isTransferring && isCreationPoolInstance(instance);
         const showTransfer = canShowTransferButton(instance);
@@ -590,7 +610,15 @@ export function InstanceCenter({
             </div>
           )}
 
-          {isQuarantined && (
+          {authLost && <div className={styles.quarantineAlert} role="alert">
+            <strong>账号凭证已失效 · 无法确认远端释放</strong>
+            <span>重新授权原账号后会自动重检清理。也可确认放弃并在本地核销。</span>
+            <div className={styles.cardActions}>
+              <a className={styles.buttonSecondary} href="#/settings">前往重授权</a>
+              <button type="button" className={styles.buttonDanger} disabled={Boolean(busy)} onClick={() => { setError(''); setAuthLostInstance(instance); }}>确认放弃并本地核销</button>
+            </div>
+          </div>}
+          {isQuarantined && !authLost && (
             <div className={styles.quarantineAlert} role="alert" aria-label="数据保护隔离告警">
               <strong>保护性隔离告警：{instance.quarantine_reason === 'aborted_unsynced' ? '检测到原生 ComfyUI 存在未上传的 Drive 缓存' : '域转移状态未确认'}</strong>
               <span>为避免未同步数据丢失，系统已中止清理且未自动销毁此 GPU（仍在产生 CU 计费）。请确认数据安全后，点击下方「停止」按钮手动释放实例。</span>
@@ -761,6 +789,17 @@ export function InstanceCenter({
       </div>
     )}
 
+    {authLostInstance && <div className={styles.sheetBackdrop} role="presentation">
+      <div className={styles.sheet} role="dialog" aria-modal="true" aria-labelledby="auth-lost-writeoff-title">
+        <h3 id="auth-lost-writeoff-title">确认本地核销「{label(authLostInstance)}」？</h3>
+        <p className={styles.muted}>核销后控制面将停止跟踪此远端实例，Colab 实例可能仍在运行并计费。</p>
+        {error && <p className={styles.error} role="alert">{error}</p>}
+        <div className={styles.sheetActions}>
+          <button type="button" className={styles.buttonSecondary} disabled={Boolean(busy)} onClick={() => setAuthLostInstance(null)}>取消</button>
+          <button type="button" className={styles.buttonDanger} disabled={Boolean(busy)} onClick={() => void writeOffAuthLost()}>确认核销</button>
+        </div>
+      </div>
+    </div>}
     {confirm && <div className={styles.sheetBackdrop} role="presentation"><div className={styles.sheet} role="dialog" aria-modal="true" aria-labelledby="instance-confirm-title"><h3 id="instance-confirm-title">{confirm.action === 'stop' ? (confirm.instance.state === 'quarantined' ? '确认强制停止隔离实例？' : '确认停止实例？') : '确认保留实例？'}</h3><p className={styles.muted}>{confirm.action === 'stop' ? (confirm.instance.state === 'transferring' ? '实例正在执行域转移，确认停止将安全中止转移并释放实例。' : confirm.instance.state === 'quarantined' ? '该实例处于数据保护隔离态，请确认已处理未同步缓存；强制停止将直接销毁远端 Colab GPU。' : '服务端会将实例标记为释放中；远端删除完成前不会显示为已删除。') : '实例会保持可续用状态，并按服务端策略在空闲后释放。'}</p>{confirm.action === 'retain' && <label className={styles.field}>空闲保留分钟数<input type="number" min={0} max={30} value={retainMinutes} onChange={(event) => setRetainMinutes(Number(event.target.value) || 0)} /></label>}{error && <p className={styles.error} role="alert">{error}</p>}<div className={styles.sheetActions}><button type="button" className={styles.buttonSecondary} onClick={() => { if (!busy) setConfirm(null); }}>取消</button><button type="button" className={confirm.action === 'stop' ? styles.buttonDanger : styles.button} disabled={Boolean(busy)} onClick={() => void submitAction()}>{busy ? '提交中…' : confirm.action === 'stop' ? '确认停止' : '确认保留'}</button></div></div></div>}
     <ConfirmDialog
       open={confirmClearHistory}

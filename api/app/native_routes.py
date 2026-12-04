@@ -716,7 +716,7 @@ def start(body: dict, request: Request, user=Depends(current_user)):
     if unknown:
         raise APIError("NATIVE_INPUT", "不支持的启动参数", 422)
     job = native.admit(request.app.state.repo, user["id"], body, request.headers.get("Idempotency-Key"))
-    return ok({"job_id": job["id"], "state": job["state"]}, request, 202)
+    return ok({"job_id": job["id"], "state": job["state"], "warnings": job.get("warnings") or []}, request, 202)
 
 
 def _local_lease(request, owner):

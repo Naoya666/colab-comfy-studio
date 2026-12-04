@@ -126,13 +126,11 @@ def _account_key(account: dict) -> str:
 
 
 def _colab_connected_account_ids(repo, owner: str) -> set[str]:
-    connected: set[str] = set()
-    for row in repo.list("credentials", owner):
-        if row.get("purpose") == "colab" and not row.get("revoked") and row.get("encrypted_refresh_token"):
-            aid = row.get("account_id")
-            if aid:
-                connected.add(str(aid))
-    return connected
+    from .account_health import colab_account_eligibility
+
+    credentials = repo.list("credentials", owner)
+    return {_account_key(row) for row in repo.list("accounts", owner)
+            if colab_account_eligibility(row, credentials)[0]}
 
 
 def _filter_cu_eligible(guard: CuGuardService, guard_state: dict, account_ids: list[str]) -> list[str]:
@@ -155,7 +153,8 @@ def _select_colab_account(
         for a in repo.list("accounts", owner)
         if ccu.enabled_account(a)
         and a.get("provider", "colab") in {"colab", "google"}
-        and not a.get("is_mock")
+        and not a.get("is_mock") and not a.get("archived")
+        and a.get("colab_auth_state") not in {"reauth_required", "client_misconfigured"}
     ]
     if not all_accounts:
         raise ModelError("当前没有已启用的 Google 账号，无法拉起 Colab CPU 实例")
@@ -800,6 +799,10 @@ def run_colab_cpu_transfer(
     repo = transfer.lib.repo
     owner = transfer.lib.owner
     model = transfer.model
+    if provider_factory is None:
+        from .account_health import require_drive_account
+
+        require_drive_account(repo, owner, transfer.lib.storage_account(), resolve=False)
     expected = model.get("expected_sha256") or model.get("sha256")
     expected_size = model.get("expected_size")
     imported_meta: dict | None = None

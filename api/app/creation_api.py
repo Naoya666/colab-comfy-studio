@@ -15,7 +15,7 @@ from fastapi import APIRouter, Depends, Request, Response
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from .admission import _account_is_usable, _google_status, admit_job
+from .admission import _google_status, _require_colab_account, admit_job
 from .api_access import (
     DEFAULT_WEAK_KEY_ID,
     build_access_urls,
@@ -688,9 +688,7 @@ async def save_config(body: Config, request: Request, user=Depends(current_user)
         if set(cfg_local["workflow_ids"]) - eligible_ids:
             raise APIError("WORKFLOW_FORBIDDEN", "只能授权仍可执行且通过真实冒烟的发布版本", 409)
         if cfg_local["account_id"]:
-            account = repo.get("accounts", cfg_local["account_id"], owner)
-            if not account or not _account_is_usable(account) or not _google_status(repo, owner, cfg_local["account_id"])["colab"]["connected"]:
-                raise APIError("ACCOUNT_UNAVAILABLE", "请选择已经授权且允许分配的 Colab 账号", 409)
+            _require_colab_account(repo, owner, cfg_local["account_id"], status_checker=_google_status)
         raw_project_id = (cfg_local.get("project_id") or "").strip()
         if not raw_project_id or raw_project_id == default_project_id(owner):
             cfg_local["project_id"] = None

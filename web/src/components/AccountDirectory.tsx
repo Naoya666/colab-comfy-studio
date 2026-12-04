@@ -2,6 +2,14 @@ import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } fro
 import { RefreshCw, Trash2 } from 'lucide-react';
 import {
   apiMessage,
+  archiveGoogleAccount,
+  checkAccountAuth,
+  getAccountBindings,
+  replaceGoogleAccount,
+  unarchiveGoogleAccount,
+  type AccountBinding,
+  type AccountBindings,
+  type CredentialAuthState,
   completeColabCliAuth,
   createGoogleAccount,
   deleteGoogleAccount,
@@ -31,6 +39,11 @@ export interface GpuAccount {
   account_id: string;
   alias: string;
   status: AccountStatus;
+  archived?: boolean;
+  archived_at?: string;
+  replaced_by_account_id?: string | null;
+  colab_auth_state?: CredentialAuthState;
+  drive_auth_state?: CredentialAuthState;
   colab?: { status?: AuthorizationStatus; scopes?: string[]; checked_at?: string; expires_at?: string; auth_channel?: GoogleAuthChannel | null };
   drive?: { status?: AuthorizationStatus; scopes?: string[]; checked_at?: string; expires_at?: string };
   colab_status?: AuthorizationStatus;
@@ -41,6 +54,10 @@ export interface GpuAccount {
   authorization?: {
     colab?: {
       connected?: boolean;
+      auth_state?: CredentialAuthState;
+      auth_subreason?: string | null;
+      delegated_reauth_required?: boolean;
+      auth_error_code?: string | null;
       configured?: boolean;
       expires_at?: string | number | null;
       message?: string;
@@ -49,6 +66,10 @@ export interface GpuAccount {
     };
     drive?: {
       connected?: boolean;
+      auth_state?: CredentialAuthState;
+      auth_subreason?: string | null;
+      delegated_reauth_required?: boolean;
+      auth_error_code?: string | null;
       configured?: boolean;
       expires_at?: string | number | null;
       message?: string;
@@ -168,7 +189,7 @@ export interface GpuInstanceEvent {
 
 export interface AccountDirectoryApi {
   getGpuAccounts: () => Promise<GpuAccount[]>;
-  createGpuAccount: (body: { alias: string }, idempotencyKey: string) => Promise<GpuAccount>;
+  createGpuAccount: (body: { alias: string; enabled?: boolean; allow_allocation?: boolean }, idempotencyKey: string) => Promise<GpuAccount>;
   updateGpuAccount: (accountId: string, patch: Record<string, unknown>, idempotencyKey: string) => Promise<GpuAccount>;
   disconnectGpuAccount: (
     accountId: string,
@@ -244,7 +265,9 @@ const defaultAccountApi: AccountDirectoryApi = {
 
 function authStatus(account: GpuAccount, purpose: 'colab' | 'drive'): AuthorizationStatus {
   const authorization = account.authorization?.[purpose];
-  if (authorization) return authorization.connected ? 'connected' : authorization.message ? 'needs_reauth' : 'not_connected';
+  if (authorization?.auth_state === 'client_misconfigured') return 'client_misconfigured';
+  if (authorization?.auth_state === 'reauth_required' || authorization?.message) return 'needs_reauth';
+  if (authorization) return authorization.connected ? 'connected' : 'not_connected';
   return account[purpose]?.status || account[`${purpose}_status`] || 'not_connected';
 }
 
@@ -259,7 +282,7 @@ function channelLabel(channel: GoogleAuthChannel | null): string | null {
 }
 
 function statusLabel(status: string): string {
-  return ({ connected: '已连接', needs_reauth: '需重新授权', disabled: '已停用', error: '错误', not_connected: '未连接' } as Record<string, string>)[status] || status;
+  return ({ connected: '已连接', needs_reauth: '需重新授权', archived: '已归档', disabled: '已停用', error: '错误', client_misconfigured: 'OAuth 配置异常', not_connected: '未连接' } as Record<string, string>)[status] || status;
 }
 
 function activeCount(account: GpuAccount): number {
@@ -296,7 +319,16 @@ export function AccountDirectory({ accounts: suppliedAccounts, accountsLoaded = 
   const [disconnectRevokeRemote, setDisconnectRevokeRemote] = useState(true);
   const [deleting, setDeleting] = useState<GpuAccount | null>(null);
   const [deleteRevokeRemote, setDeleteRevokeRemote] = useState(true);
-  useBodyScrollLock(Boolean(disconnecting || deleting));
+  const [lifecycle, setLifecycle] = useState<{ account: GpuAccount; action: 'archive' | 'replace' } | null>(null);
+  const [bindings, setBindings] = useState<AccountBindings | null>(null);
+  const [targetId, setTargetId] = useState('');
+  const [newAlias, setNewAlias] = useState('');
+  const [archiveSource, setArchiveSource] = useState(false);
+  const [copySettings, setCopySettings] = useState(true);
+  const [clearBindings, setClearBindings] = useState(false);
+  const [migrateKinds, setMigrateKinds] = useState<AccountBinding['kind'][]>([]);
+  const [lifecycleError, setLifecycleError] = useState('');
+  useBodyScrollLock(Boolean(disconnecting || deleting || lifecycle));
   const [busy, setBusy] = useState<string | null>(null);
   const [status, setStatus] = useState('');
   const [error, setError] = useState('');
@@ -337,6 +369,99 @@ export function AccountDirectory({ accounts: suppliedAccounts, accountsLoaded = 
     return keyRef.current[operation] ||= newIdempotencyKey(operation);
   }
   function finishKey(operation: string) { delete keyRef.current[operation]; }
+
+  async function openLifecycle(account: GpuAccount, action: 'archive' | 'replace') {
+    setLifecycle({ account, action });
+    setBindings(null);
+    setTargetId('');
+    setNewAlias('');
+    setArchiveSource(false);
+    setCopySettings(true);
+    setClearBindings(false);
+    setLifecycleError('');
+    try {
+      const inventory = await getAccountBindings(account.account_id);
+      setBindings(inventory);
+      setMigrateKinds([...new Set(inventory.bindings.filter(item => item.supports_auto_pool).map(item => item.kind))]);
+    } catch (cause) {
+      setLifecycleError(apiMessage(cause));
+    }
+  }
+
+  async function probeAccount(account: GpuAccount, purpose: 'colab' | 'drive') {
+    setBusy(`check-${account.account_id}`);
+    setError('');
+    setStatus('');
+    try {
+      const result = await checkAccountAuth((purpose === 'drive' ? account.authorization?.drive?.delegated_to : undefined) || account.account_id, purpose);
+      setStatus((purpose === 'colab' ? result.colab_ok : result.drive_ok) ? '连接检测通过。' : '连接检测未通过，请查看账号状态。');
+      await refresh();
+    } catch (cause) {
+      setError(apiMessage(cause));
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function submitLifecycle() {
+    if (!lifecycle) return;
+    const { account, action } = lifecycle;
+    setBusy(`${action}-${account.account_id}`);
+    setLifecycleError('');
+    try {
+      if (action === 'archive') {
+        await archiveGoogleAccount(account.account_id, clearBindings);
+      } else {
+        const migrate = [...new Set(migrateKinds)];
+        const copy = Boolean(targetId) && copySettings;
+        const operation = `account-replace-${account.account_id}-${targetId}-${migrate.join(',')}-${archiveSource}-${copy}`;
+        await replaceGoogleAccount(account.account_id, {
+          target_account_id: targetId || null, migrate_kinds: migrate, archive_source: archiveSource,
+          copy_account_settings: { drive_account_id: copy, allow_allocation: copy, projects: copy, workflows: copy },
+        }, keyFor(operation));
+        finishKey(operation);
+      }
+      setLifecycle(null);
+      setStatus(action === 'archive' ? '账号已归档。' : '账号绑定已迁移。');
+      await refresh();
+    } catch (cause) {
+      setLifecycleError(apiMessage(cause));
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function createReplacement() {
+    const operation = `replacement-create-${newAlias.trim()}`;
+    setBusy(operation);
+    setLifecycleError('');
+    try {
+      const account = await accountApi.createGpuAccount({ alias: newAlias.trim(), enabled: true, allow_allocation: true }, keyFor(operation));
+      finishKey(operation);
+      setTargetId(account.account_id);
+      setNewAlias('');
+      await refresh();
+      setCliAuthAccount(account);
+    } catch (cause) {
+      setLifecycleError(apiMessage(cause));
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function unarchive(account: GpuAccount) {
+    setBusy(`unarchive-${account.account_id}`);
+    setError('');
+    try {
+      await unarchiveGoogleAccount(account.account_id);
+      await refresh();
+      setStatus('账号已取消归档。请重新授权并启用。');
+    } catch (cause) {
+      setError(apiMessage(cause));
+    } finally {
+      setBusy(null);
+    }
+  }
 
   async function createAccount(event: FormEvent) {
     event.preventDefault();
@@ -483,7 +608,7 @@ export function AccountDirectory({ accounts: suppliedAccounts, accountsLoaded = 
       {!accounts.length ? (
         <div className={styles.empty}><strong>还没有账号目录</strong><span>先新增别名，再用「Colab CLI 授权（推荐）」连接算力，并为 Drive 账号授权。</span></div>
       ) : <div className={styles.accountGrid}>
-        {accounts.map((account) => {
+        {accounts.filter(account => !account.archived).map((account) => {
           const balance = balances.find(row => row.account_id === account.account_id);
           const active = activeCount(account);
           const colab = authStatus(account, 'colab');
@@ -503,6 +628,32 @@ export function AccountDirectory({ accounts: suppliedAccounts, accountsLoaded = 
                 <span className={`${styles.badge} ${account.status === 'connected' ? styles.good : account.status === 'error' ? styles.bad : ''}`}>{statusLabel(account.status)}</span>
               </div>
               {account.last_error && <p className={styles.warning}>{account.last_error}</p>}
+              {(['colab', 'drive'] as const).map(purpose => {
+                const auth = account.authorization?.[purpose];
+                const reason = auth?.auth_subreason;
+                if (!reason) return null;
+                const revoked = reason === 'token_expired_or_revoked';
+                const configuration = reason === 'oauth_client_misconfigured';
+                return <div key={purpose} className={revoked ? styles.quarantineAlert : styles.standbyAlert} role="alert">
+                  <strong>{purpose === 'colab' ? 'Colab' : 'Google Drive'} · {auth.message}{auth.auth_error_code ? `（${auth.auth_error_code}）` : ''}{purpose === 'colab' ? ' · 已暂停采样与调度' : ''}</strong>
+                  {purpose === 'drive' && auth.delegated_reauth_required && colab === 'connected' &&
+                    <span>共享 Drive 账号需要处理，本账号 Colab 算力可用。</span>}
+                  <div className={styles.cardActions}>
+                    {configuration
+                      ? <a className={styles.buttonSecondary} href="#/settings" onClick={event => {
+                        event.preventDefault();
+                        const details = document.querySelector<HTMLDetailsElement>('#google-oauth-config');
+                        if (details) { details.open = true; details.scrollIntoView({ block: "start" }); }
+                      }}>检查 OAuth 配置</a>
+                      : <button type="button" className={styles.buttonSecondary} disabled={Boolean(busy)} onClick={() => {
+                        if (purpose === 'colab' && (revoked || channel === 'colab_cli')) setCliAuthAccount(account);
+                        else void authorize(account, purpose);
+                      }}>{purpose === 'colab' && revoked ? '重新 CLI 授权 / 导入' : '重新授权'}</button>}
+                    {revoked && <button type="button" className={styles.buttonSecondary} disabled={Boolean(busy)} onClick={() => void openLifecycle(account, 'replace')}>一键换号迁移</button>}
+                    <button type="button" className={styles.buttonSecondary} disabled={Boolean(busy)} onClick={() => void probeAccount(account, purpose)}>检测连接</button>
+                  </div>
+                </div>;
+              })}
               <div className={styles.authGrid}>
                 <div className={styles.authCell}>
                   <div className={styles.authCellHead}>
@@ -599,7 +750,7 @@ export function AccountDirectory({ accounts: suppliedAccounts, accountsLoaded = 
                   </div>
                 ) : (
                   <div className={styles.muted}>
-                    {drive === 'connected'
+                    {balance?.balance_stale ? `最后余额 ${cuNumber(balance.balance)} CU · 已暂停更新` : drive === 'connected'
                       ? '未授权 Colab（仅用于 Google Drive 存储，不参与 CU 余额查询）'
                       : '尚未授权 Colab，不参与算力分配与 CU 余额查询'}
                   </div>
@@ -607,6 +758,9 @@ export function AccountDirectory({ accounts: suppliedAccounts, accountsLoaded = 
               </div>
               <div className={styles.cardActions}>
                 <button type="button" className={styles.buttonSecondary} disabled={Boolean(busy)} onClick={() => { setEditingId(account.account_id); setEditAlias(account.alias || ''); }}>改名</button>
+                <button type="button" className={styles.buttonSecondary} disabled={Boolean(busy)} onClick={() => void openLifecycle(account, 'archive')}>归档账号</button>
+                {(colab === 'connected' || (drive === 'connected' && !delegatedAlias)) &&
+                  <button type="button" className={styles.buttonSecondary} disabled={Boolean(busy)} onClick={() => void probeAccount(account, colab === 'connected' ? 'colab' : 'drive')}>检测连接</button>}
                 {hasOwnAuthorization(account) && (
                   <button type="button" className={styles.buttonSecondary} disabled={Boolean(busy)} onClick={() => openDisconnect(account)}>解除授权</button>
                 )}
@@ -625,6 +779,81 @@ export function AccountDirectory({ accounts: suppliedAccounts, accountsLoaded = 
           );
         })}
       </div>}
+
+      {accounts.some(account => account.archived) && <details className="fold">
+        <summary>已归档账号（{accounts.filter(account => account.archived).length}）</summary>
+        <div className="foldContent">
+          {accounts.filter(account => account.archived).map(account => (
+            <div key={account.account_id} className={styles.cardActions}>
+              <strong>{account.alias}</strong>
+              {account.archived_at && <span className={styles.muted}>{new Date(account.archived_at).toLocaleString()}</span>}
+              <button type="button" className={styles.buttonSecondary} disabled={Boolean(busy)} onClick={() => void unarchive(account)}>取消归档</button>
+            </div>
+          ))}
+        </div>
+      </details>}
+
+      {lifecycle && !cliAuthAccount && (
+        <div className={styles.sheetBackdrop} role="presentation" onClick={() => !busy && setLifecycle(null)}>
+          <section className={styles.sheet} role="dialog" aria-modal="true" aria-labelledby="account-lifecycle-title" onClick={event => event.stopPropagation()}>
+            <h3 id="account-lifecycle-title">{lifecycle.action === 'archive' ? '归档' : '迁移'}「{lifecycle.account.alias}」</h3>
+            {lifecycleError && <p className="status error" role="alert">{lifecycleError}</p>}
+            {!bindings && !lifecycleError && <p role="status">正在读取账号绑定…</p>}
+            {bindings && <>
+              {(bindings.active_instances > 0 || bindings.active_leases > 0) && <p className={styles.warning}>
+                {bindings.active_instances} 台活动实例、{bindings.active_leases} 条活动租约。
+                {bindings.quarantined_auth_lost_instances > 0 ? '请在实例中心重新授权清理或核销后归档。' : '请先确认释放后归档。'}
+              </p>}
+              {bindings.bindings.length === 0 && <p className={styles.muted}>无默认账号绑定。</p>}
+              {bindings.bindings.map(item => <div key={item.record_id}>
+                {lifecycle.action === 'replace' && !item.block_reason && (item.supports_auto_pool || targetId) ? (
+                  <label className={styles.toggleRow}>
+                    <input type="checkbox" checked={migrateKinds.includes(item.kind)} onChange={event =>
+                      setMigrateKinds(values => event.target.checked
+                        ? [...new Set([...values, item.kind])]
+                        : values.filter(value => value !== item.kind))
+                    } />{item.label}
+                  </label>
+                ) : <p className={item.blocking ? styles.warning : styles.muted}>{item.label}{item.block_reason ? ` · ${item.block_reason}` : ''}</p>}
+              </div>)}
+              {lifecycle.action === 'replace' ? <>
+                <label className="field">目标账号
+                  <select value={targetId} onChange={event => {
+                    setTargetId(event.target.value);
+                    if (!event.target.value) setMigrateKinds(values => values.filter(kind => bindings.bindings.some(item => item.kind === kind && item.supports_auto_pool)));
+                  }}>
+                    <option value="">跟随自动账号池</option>
+                    {accounts.filter(account => account.account_id !== lifecycle.account.account_id && !account.archived && account.enabled !== false)
+                      .map(account => <option key={account.account_id} value={account.account_id}
+                        disabled={account.account_id !== targetId && authStatus(account, 'colab') !== 'connected' && (Boolean(account.drive_account_id) || authStatus(account, 'drive') !== 'connected')}>
+                        {account.alias} · {authStatus(account, 'colab') === 'connected' ? 'Colab 已连接' : 'Colab 未就绪'}
+                      </option>)}
+                  </select>
+                </label>
+                <div className={styles.inlineEdit}>
+                  <input aria-label="新账号别名" placeholder="新账号别名" value={newAlias} onChange={event => setNewAlias(event.target.value)} />
+                  <button type="button" className={styles.buttonSecondary} disabled={!newAlias.trim() || Boolean(busy)} onClick={() => void createReplacement()}>新建并授权 / 导入</button>
+                </div>
+                {targetId && <label className={styles.toggleRow}><input type="checkbox" checked={copySettings} onChange={event => setCopySettings(event.target.checked)} />继承共享 Drive、分配开关、项目和工作流</label>}
+                <label className={styles.toggleRow}><input type="checkbox" checked={archiveSource} onChange={event => setArchiveSource(event.target.checked)} />迁移后归档旧账号</label>
+              </> : <>
+                <p className={styles.muted}>归档会清除本地授权，保留任务、实例和用量历史。</p>
+                {bindings.bindings.some(item => item.supports_auto_pool) && <label className={styles.toggleRow}>
+                  <input type="checkbox" checked={clearBindings} onChange={event => setClearBindings(event.target.checked)} />将绑定切回自动账号池
+                </label>}
+              </>}
+            </>}
+            <div className={styles.cardActions}>
+              <button type="button" className={styles.buttonSecondary} disabled={Boolean(busy)} onClick={() => setLifecycle(null)}>取消</button>
+              <button type="button" className={styles.button} disabled={!bindings || Boolean(busy)
+                || ((lifecycle.action === 'archive' || archiveSource) && Boolean(bindings.active_instances || bindings.active_leases
+                  || bindings.bindings.some(item => item.block_reason || (item.kind === 'drive_dependents' && (lifecycle.action === 'archive' || !migrateKinds.includes(item.kind))))))
+                || (lifecycle.action === 'replace' && !migrateKinds.length && !archiveSource)}
+                onClick={() => void submitLifecycle()}>{lifecycle.action === 'archive' ? '确认归档' : '确认迁移'}</button>
+            </div>
+          </section>
+        </div>
+      )}
 
       {cliAuthAccount && (
         <ColabCliAuthDialog

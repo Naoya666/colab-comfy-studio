@@ -39,7 +39,7 @@ from .db import Store
 from .gpu import loras as lora_registry
 from .gpu.compute import GpuConfig, MockColabProvider
 from .gpu.fixed_prompts import get_fixed_prompts, normalize_fixed_prompts, save_fixed_prompts
-from .gpu.google import GoogleError
+from .gpu.google import GoogleAuthStateError, GoogleError
 from .gpu.manifest import (
     bind_parameters,
     digest,
@@ -1231,6 +1231,16 @@ app.include_router(local_storage_router)
 app.include_router(telegram_router)
 app.include_router(imgbed_router)
 app.include_router(assets_router)
+
+
+@app.exception_handler(GoogleAuthStateError)
+async def google_auth_state_error(request, exc):
+    from .gpu.account_health import account_error
+
+    code = "OAUTH_CLIENT_MISCONFIGURED" if exc.auth_state == "client_misconfigured" else (
+        "DRIVE_ACCOUNT_REAUTH_REQUIRED" if exc.purpose == "drive" else "ACCOUNT_COLAB_REAUTH_REQUIRED"
+    )
+    return error_response(request, account_error(code))
 
 
 @app.exception_handler(GoogleError)

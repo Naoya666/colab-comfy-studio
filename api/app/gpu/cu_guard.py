@@ -73,6 +73,8 @@ class CuGuardService:
             for account in session.scalars(select(GpuAccountRow).where(GpuAccountRow.owner_id == owner)):
                 data = account.data or {}
                 key = data.get("account_id") or account.id
+                if data.get("archived") or data.get("colab_auth_state") in ccu.UNHEALTHY:
+                    continue
                 if not ccu.enabled_account(data):
                     is_colab = data.get("provider", "colab") in {"colab", "google"} and not data.get("is_mock")
                     if not (is_colab and key in active_accounts):

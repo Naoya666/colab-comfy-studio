@@ -69,8 +69,15 @@ def resolve_owner_drive_account(repo, owner_id: str, preferred_account_id: str |
         if not resolved:
             continue
         row = by_id.get(resolved)
-        if row and (row.get("authorization") or {}).get("drive", {}).get("connected"):
-            return resolved, row.get("alias") or resolved
+        if row:
+            drive = (row.get("authorization") or {}).get("drive", {})
+            if drive.get("auth_state") in {"reauth_required", "client_misconfigured"}:
+                from .account_health import account_error
+
+                code = "OAUTH_CLIENT_MISCONFIGURED" if drive["auth_state"] == "client_misconfigured" else "DRIVE_ACCOUNT_REAUTH_REQUIRED"
+                raise account_error(code)
+            if drive.get("connected") and not row.get("archived") and row.get("enabled") is not False:
+                return resolved, row.get("alias") or resolved
 
     connected = [
         row for row in account_list

@@ -6,6 +6,7 @@ import uuid
 
 from . import ccu
 from .colab import runtime_status
+from .credential_lifecycle import handle_lease_auth_failure
 from .cu_guard import CuGuardService
 from .scheduler_instances import SchedulerError
 
@@ -32,6 +33,8 @@ class SchedulerWatchdogMixin:
         if lease.get("state") == "deleted":
             return False
         if lease.get("state") == "quarantined" and not lease.get("force_stop"):
+            return False
+        if handle_lease_auth_failure(self.store, lease, self.clock(), cleanup=True):
             return False
         observation = None if lease.get("force_stop") else self._inspect_runtime(lease)
         if observation in {"missing", "stale", "unknown"}:
@@ -183,6 +186,8 @@ class SchedulerWatchdogMixin:
                         _refresh_claimed_instance_version()
             error = None
         except Exception as exc:
+            if handle_lease_auth_failure(self.store, lease, self.clock(), cleanup=True):
+                return False
             confirmed, error = False, self._safe_error(exc)
 
         attempts = int(lease.get("delete_attempts") or 0) + 1

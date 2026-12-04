@@ -680,6 +680,11 @@ class Repository:
             session.flush()
             return self._row(row)
 
+    def commit_credential_refresh_result(self, owner, account_id, purpose, credential, patch, now, *, transient=False):
+        from .credential_lifecycle import commit_refresh
+
+        return commit_refresh(self, owner, account_id, purpose, credential, patch, now, transient=transient)
+
     def update(self, kind, id, patch, owner_id=None):
         model = self._model(kind)
         with self.store.db_lock(), self.store.Session.begin() as session:

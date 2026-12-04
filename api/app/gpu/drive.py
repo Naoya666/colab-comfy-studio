@@ -77,12 +77,24 @@ class DriveStorage:
         self.client = client or httpx.Client(timeout=httpx.Timeout(timeout), follow_redirects=False)
         self._owns_client = client is None
         self.google = google or GoogleService(store, self.owner_id, account_id=self.account_id, client=self.client)
+        self._injected_google = google is not None
         self.base_url = base_url.rstrip("/")
         self.upload_url = upload_url.rstrip("/")
         self.max_retries = max(1, min(int(max_retries), 5))
         self.sleeper = sleeper
         self._owner_folder_id: str | None = None
         self._root_folder_id: str | None = None
+
+    def _access_token(self, *, failed_token=None):
+        if self.account_id and not self._injected_google:
+            account = self.store.get("accounts", self.account_id, self.owner_id)
+            if account and (account.get("archived") or account.get("enabled") is False):
+                from .account_health import account_error
+
+                raise account_error("ACCOUNT_ARCHIVED" if account.get("archived") else "ACCOUNT_DISABLED")
+        if failed_token is not None:
+            return self.google.access_token("drive", refresh_mode="recover_401", failed_token=failed_token)
+        return self.google.access_token("drive")
 
     def _request(
         self,
@@ -99,7 +111,8 @@ class DriveStorage:
         method = method.upper()
         if retryable is None:
             retryable = method in {"GET", "PUT", "HEAD"}
-        token = self.google.access_token("drive")
+        token = self._access_token()
+        recovered = False
         merged = {"Authorization": "Bearer " + token, "Accept": "application/json"}
         if headers:
             merged.update(headers)
@@ -113,6 +126,13 @@ class DriveStorage:
                 response = self.client.request(
                     method, url, params=params, content=content, headers=merged, json=json_body
                 )
+                if response.status_code == 401 and not recovered and isinstance(content, (type(None), bytes, str, bytearray)):
+                    recovered = True
+                    token = self._access_token(failed_token=token)
+                    merged["Authorization"] = "Bearer " + token
+                    response = self.client.request(
+                        method, url, params=params, content=content, headers=merged, json=json_body
+                    )
             except httpx.HTTPError as exc:
                 if not retryable or attempt + 1 >= self.max_retries:
                     raise _DriveTransportError("Drive API网络请求失败") from exc
@@ -337,14 +357,14 @@ class DriveStorage:
         return {
             "folder_id": self._cached_folder("models", "models", owner_folder),
             "runtime_folder_id": self._cached_folder("runtime-cache", "runtime-cache", owner_folder),
-            "access_token": self.google.access_token("drive"),
+            "access_token": self._access_token(),
         }
 
     def reverse_cache(self) -> dict:
         root = self._cached_folder("reverse-root", "ColabGPUStudio", "root")
         return {
             "folder_id": self._cached_folder("reverse-models", "_reverse_cache", root),
-            "access_token": self.google.access_token("drive"),
+            "access_token": self._access_token(),
         }
 
     def lora_folder(self) -> str:
@@ -818,8 +838,9 @@ class DriveStorage:
         return result
 
     def _media_download(self, file_id: str, max_expectedbytes: int) -> tuple[int, str] | None:
-        token = self.google.access_token("drive")
+        token = self._access_token()
         headers = {"Authorization": "Bearer " + token, "Accept": "application/octet-stream"}
+        recovered = False
         for attempt in range(self.max_retries):
             response = None
             try:
@@ -827,6 +848,15 @@ class DriveStorage:
                     "GET", self.base_url + "/files/" + file_id, params={"alt": "media"}, headers=headers
                 )
                 response = self.client.send(request, stream=True)
+                if response.status_code == 401 and not recovered:
+                    response.close()
+                    recovered = True
+                    token = self._access_token(failed_token=token)
+                    headers["Authorization"] = "Bearer " + token
+                    request = self.client.build_request(
+                        "GET", self.base_url + "/files/" + file_id, params={"alt": "media"}, headers=headers
+                    )
+                    response = self.client.send(request, stream=True)
                 if response.status_code in _RETRYABLE_STATUSES and attempt + 1 < self.max_retries:
                     response.close()
                     self.sleeper(min(2**attempt, 4))

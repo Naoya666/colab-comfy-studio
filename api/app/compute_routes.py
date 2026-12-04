@@ -131,6 +131,13 @@ def _require_account(repo, owner_id: str, account_id: str | None, *, require_all
     account = repo.get("accounts", account_id, owner_id)
     if not account:
         raise APIError("ACCOUNT_NOT_FOUND", "指定的Google账号不存在或不属于当前用户", 404)
+    from .gpu.account_health import account_error, colab_account_eligibility
+
+    usable, code = colab_account_eligibility(
+        account, repo.list("credentials", owner_id), require_allow_allocation=require_allocation, allow_test_stub=True,
+    )
+    if not usable and code in {"ACCOUNT_ARCHIVED", "ACCOUNT_COLAB_REAUTH_REQUIRED", "OAUTH_CLIENT_MISCONFIGURED"}:
+        raise account_error(code)
     if account.get("enabled", True) is False or account.get("disabled", False) is True:
         raise APIError("ACCOUNT_DISABLED", "指定的Google账号已停用", 409)
     if require_allocation and account.get("allow_allocation", True) is False:

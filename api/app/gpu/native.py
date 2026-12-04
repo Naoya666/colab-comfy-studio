@@ -580,6 +580,32 @@ def _admit_locked(
         raise APIError("NATIVE_WORKSPACE_LOCKED", "离线工作流或插件管理正在写入 Drive，请数秒后重试启动", 409)
     from .cu_guard import CuGuardService
     CuGuardService(repo).check(owner, "colab", account, body.get("instance_id"))
+    from app.admission import _eligible_colab_accounts, _require_colab_account
+
+    from .account_health import account_error, require_drive_account
+
+    candidates, rejected = _eligible_colab_accounts(repo, owner, allow_test_stub=True)
+    if account is not None:
+        candidates = [_require_colab_account(repo, owner, account, allow_test_stub=True)]
+    if not candidates:
+        code = "ALL_ACCOUNTS_REAUTH_REQUIRED" if any(
+            reason in {"ACCOUNT_COLAB_REAUTH_REQUIRED", "OAUTH_CLIENT_MISCONFIGURED"} for reason in rejected
+        ) else "ACCOUNT_COLAB_NOT_CONNECTED"
+        raise account_error(code)
+    credentials = repo.list("credentials", owner)
+    if credentials or not (os.getenv("PYTEST_CURRENT_TEST") or os.getenv("STUDIO_OFFLINE_TEST") == "1"):
+        storage_ready = []
+        drive_error = None
+        for candidate in candidates:
+            candidate_id = candidate.get("account_id") or candidate["id"]
+            try:
+                require_drive_account(repo, owner, candidate_id)
+                storage_ready.append(candidate_id)
+            except APIError as exc:
+                if drive_error is None or exc.code == "DRIVE_ACCOUNT_REAUTH_REQUIRED":
+                    drive_error = exc
+        if not storage_ready:
+            raise drive_error
     active_jobs = (
         repo.list_by_states("jobs", TERMINAL, owner, exclude=True)
         if hasattr(repo, "list_by_states")
@@ -595,12 +621,18 @@ def _admit_locked(
         if hasattr(repo, "list_by_states")
         else repo.list("instances", owner)
     )
+    from .account_health import auth_lost_quarantine
+
+    warnings = []
     for inst in all_instances:
         if inst.get("state") == "deleted":
             continue
         if inst.get("state") == "transferring" and (inst.get("transfer_state") or {}).get("to_pool") == POOL_NATIVE:
             raise APIError("NATIVE_ACTIVE", "已有 GPU 实例正在转移至原生域，请等待转移完成", 409)
         if inst.get("state") == "quarantined" and instance_pool_of(inst) == POOL_NATIVE:
+            if auth_lost_quarantine(inst) and (account is None or account != inst.get("account_id")):
+                warnings.append("旧账号仍有凭证失效隔离记录待核销")
+                continue
             raise APIError("NATIVE_ACTIVE", "原生域存在保护隔离中的实例，请先在实例中心处理后再启动", 409)
 
     live = active_lease(repo, owner)
@@ -650,6 +682,9 @@ def _admit_locked(
     if running or live:
         source = running or repo.get("jobs", live.get("native_bootstrap_job_id") or live.get("owner_job_id"), owner)
         if api_key_id and source:
+            source_account = source.get("account_id") or source.get("requested_account_id")
+            if account is not None and source_account != account:
+                raise APIError("NATIVE_ACTIVE", "正在启动的原生会话绑定了其他账号，请确认默认算力账号", 409)
             return source
         from .specs import spec_key
         try:
@@ -695,21 +730,6 @@ def _admit_locked(
     inflight_plan = recovery.active_plan(repo, owner, pool="native")
     if inflight_plan and inflight_plan.get("state") in {"dispatching", "cancelling"}:
         raise APIError("NATIVE_ACTIVE", "原生 ComfyUI 自动恢复正在推进或取消中，请稍后重试", 409)
-    from app.compute_routes import _require_account
-    if account is not None:
-        _require_account(repo, owner, account)
-    else:
-        from app.admission import _account_is_usable, _google_status
-
-        all_accounts = repo.list("accounts", owner)
-        usable = [row.get("account_id") or row["id"] for row in all_accounts if _account_is_usable(row)]
-        if not usable:
-            raise APIError("ACCOUNT_UNAVAILABLE", "没有已授权且允许分配的 Google 账号", 409)
-        creds = repo.list("credentials", owner)
-        if any(c.get("purpose") == "colab" for c in creds):
-            connected = [aid for aid in usable if _google_status(repo, owner, aid)["colab"]["connected"]]
-            if not connected:
-                raise APIError("GOOGLE_NOT_CONNECTED", "请先授权至少一个 Google Colab 账号", 409)
     if cancel_recovery_plan:
         with repo.store.db_lock(), repo.store.Session.begin() as session:
             repo.store.begin_immediate(session)
@@ -730,7 +750,8 @@ def _admit_locked(
         "instance_pool": "native",
         "native_request_hash": digest(body), "project_id": project, "provider": "colab",
         "account_id": account, "requested_account_id": account,
-        "auto_select_account": account is None,
+        "auto_select_account": account is None, "requires_drive": bool(credentials),
+        **({"warnings": list(dict.fromkeys(warnings))} if warnings else {}),
         "requested_instance_id": standby_retry_instance["id"] if standby_retry_instance else None,
         "native_standby_retry": bool(standby_retry_instance),
         "requested_spec": body["spec"],

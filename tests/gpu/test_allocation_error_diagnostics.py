@@ -61,7 +61,7 @@ def _setup_tunnel_env(monkeypatch, handler, *, now=1000.0, lifecycle="retain", c
         record_id="job-1",
     )
     client = httpx.Client(transport=httpx.MockTransport(handler))
-    google = type("FakeGoogle", (), {"access_token": lambda self, purpose: "fake-access"})()
+    google = type("FakeGoogle", (), {"access_token": lambda self, purpose, **_kwargs: "fake-access"})()
 
     def make_provider(_job):
         p = GoogleColabProvider(repo, "owner", account_id="acc", client=client, google=google)
@@ -285,7 +285,7 @@ def test_explicit_post_refusal_skips_60s_wait_and_finalizes_immediately(
     try:
         done = _drive_until(scheduler, repo, job_id, {"failed", "cleanup_pending"})
         assert done["state"] == "failed"
-        assert post_calls == 1
+        assert post_calls == (2 if expected_status == 401 else 1)
         assert done["error_code"] == expected_code
         assert done["error_details"]["phase"] == "assign_post"
         assert done["error_details"]["http_status"] == expected_status

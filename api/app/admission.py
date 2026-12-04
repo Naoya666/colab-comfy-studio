@@ -1,5 +1,6 @@
 """Job admission domain service: validate, freeze inputs, estimate and persist."""
 import copy
+import os
 
 from .common import APIError, own
 from .gpu import loras as lora_registry
@@ -60,14 +61,46 @@ def _resource(repo, kind, resource_id, user, code, message):
 
 
 def _account_is_usable(account: dict) -> bool:
-    status = str(account.get("status", account.get("state", "connected"))).lower()
     return (
-        account.get("enabled", True) is not False
-        and account.get("disabled", False) is not True
-        and account.get("allow_allocation", True) is not False
-        and status not in {"disabled", "needs_reauth", "error", "revoked"}
-        and account.get("authorized", account.get("connected", True)) is not False
+        not account.get("archived") and not account.get("disabled")
+        and account.get("enabled") is not False and account.get("allow_allocation") is not False
+        and account.get("provider", "colab") in {"colab", "google"}
+        and not account.get("is_mock")
     )
+
+
+def _colab_eligibility(repo, owner, row, credentials, *, status_checker=None, **kwargs):
+    from .gpu.account_health import colab_account_eligibility
+
+    allowed, code = colab_account_eligibility(row, credentials, **kwargs)
+    if code == "ACCOUNT_COLAB_NOT_CONNECTED" and row.get("colab_auth_state") is None:
+        status = (status_checker or _google_status)(repo, owner, row.get("account_id") or row["id"])["colab"]
+        if status.get("connected"):
+            return colab_account_eligibility({**row, "colab_auth_state": "healthy"}, credentials, **kwargs)
+    return allowed, code
+
+
+def _eligible_colab_accounts(repo, owner, *, allow_test_stub=False):
+    rows = [row for row in repo.list("accounts", owner) if _account_is_usable(row)]
+    credentials = repo.list("credentials", owner)
+    valid, rejected = [], []
+    for row in rows:
+        usable, code = _colab_eligibility(repo, owner, row, credentials, allow_test_stub=allow_test_stub)
+        (valid if usable else rejected).append(row if usable else code)
+    return valid, rejected
+
+
+def _require_colab_account(repo, owner, account, *, require_allocation=True, allow_test_stub=False, status_checker=None):
+    from .gpu.account_health import account_error
+
+    row = _resource(repo, "accounts", account, {"id": owner}, "ACCOUNT_NOT_FOUND", "指定的 Google 账号不存在或不属于当前用户")
+    usable, code = _colab_eligibility(
+        repo, owner, row, repo.list("credentials", owner), require_allow_allocation=require_allocation,
+        allow_test_stub=allow_test_stub, status_checker=status_checker,
+    )
+    if not usable:
+        raise account_error(code)
+    return row
 
 
 def _validate_allocation(repo, user, policy: dict) -> dict:
@@ -77,7 +110,9 @@ def _validate_allocation(repo, user, policy: dict) -> dict:
     if checked.get("account_id"):
         account = _resource(repo, "accounts", checked["account_id"], user,
                             "ACCOUNT_NOT_FOUND", "指定的 Google 账号不存在或不属于当前用户")
-        if not _account_is_usable(account):
+        if checked["provider"] == "colab":
+            _require_colab_account(repo, user["id"], checked["account_id"])
+        elif account.get("archived") or account.get("enabled") is False:
             raise APIError("ACCOUNT_UNAVAILABLE", "指定账号已停用、未授权或不允许自动分配", 409)
 
     if checked.get("instance_id"):
@@ -95,7 +130,9 @@ def _validate_allocation(repo, user, policy: dict) -> dict:
             checked["account_id"] = instance_account
             account = _resource(repo, "accounts", instance_account, user,
                                 "ACCOUNT_NOT_FOUND", "实例所属账号不存在或不属于当前用户")
-            if not _account_is_usable(account):
+            if checked["provider"] == "colab":
+                _require_colab_account(repo, user["id"], instance_account)
+            elif account.get("archived") or account.get("enabled") is False:
                 raise APIError("ACCOUNT_UNAVAILABLE", "实例所属账号已停用或未授权", 409)
         if instance.get("provider") and instance["provider"] != checked["provider"]:
             raise APIError("PROVIDER_INVALID", "指定实例与请求 Provider 不匹配", 422)
@@ -113,18 +150,16 @@ def _validate_allocation(repo, user, policy: dict) -> dict:
         if target.get("provider") and target["provider"] != checked["provider"]:
             raise APIError("PROVIDER_INVALID", "待替换实例与请求 Provider 不匹配", 422)
 
-    # Automatic account selection is only allowed to inspect eligible accounts;
-    # it must never silently fail over from one identity to another.
     if checked["provider"] == "colab" and not checked.get("account_id"):
-        accounts = repo.list("accounts", user["id"])
-        usable = [item.get("account_id") or item["id"] for item in accounts if _account_is_usable(item)]
-        if accounts and not usable:
+        from .gpu.account_health import account_error
+
+        usable, rejected = _eligible_colab_accounts(repo, user["id"])
+        if not usable and any(code in {"ACCOUNT_COLAB_REAUTH_REQUIRED", "OAUTH_CLIENT_MISCONFIGURED"} for code in rejected):
+            raise account_error("ALL_ACCOUNTS_REAUTH_REQUIRED")
+        if not usable and not rejected and repo.list("accounts", user["id"]):
             raise APIError("ACCOUNT_UNAVAILABLE", "没有允许分配且已授权的 Google 账号", 409)
-        # #24: bind the only Colab-connected account before its OAuth status is checked;
-        # with several connected accounts the instance service keeps choosing.
-        connected = [aid for aid in usable if _google_status(repo, user["id"], aid)["colab"]["connected"]]
-        if len(connected) == 1:
-            checked["account_id"] = connected[0]
+        if len(usable) == 1:
+            checked["account_id"] = usable[0].get("account_id") or usable[0]["id"]
     return checked
 
 
@@ -276,9 +311,10 @@ def admit_job(
         if account:
             connected = _google_status(repo, user["id"], account)["colab"]["connected"]
         else:
-            candidates = [row.get("account_id") or row["id"] for row in repo.list("accounts", user["id"])
-                          if _account_is_usable(row) and row.get("provider", "colab") in {"colab", "google"}]
-            connected = any(_google_status(repo, user["id"], key)["colab"]["connected"] for key in candidates or [None])
+            candidates, _ = _eligible_colab_accounts(repo, user["id"])
+            connected = bool(candidates)
+            if not connected and not repo.list("accounts", user["id"]):
+                connected = _google_status(repo, user["id"], None)["colab"]["connected"]
         if not connected:
             raise APIError("GOOGLE_NOT_CONNECTED", "请先授权对应 Google Colab 账户")
     # After the published stamp, so the curated LoRA weight files stay in the manifest the runtime restores.
@@ -325,12 +361,22 @@ def admit_job(
             if len(drive_accounts) > 1:
                 raise ModelError("本次模型来自不同 Drive 账号，请先统一存储账号")
             model_drive_account = next(iter(drive_accounts), None)
+            if policy["provider"] == "colab" and model_drive_account:
+                from .gpu.account_health import require_drive_account
+
+                require_drive_account(repo, user["id"], model_drive_account, resolve=False)
             snapshot = runtime_copy(snapshot, binding["dependencies"], bound_models,
                                     approved=approved_alternates(repo, user["id"], workflow))
     except ModelError as exc:
         raise APIError("MODEL_DEPENDENCIES_NOT_READY", str(exc), 409) from exc
     finally:
         library.close()
+    if policy["provider"] == "colab" and os.getenv("GPU_STORAGE", "local").strip().lower() == "drive" and not model_drive_account:
+        from .gpu.account_health import require_drive_account
+
+        if policy.get("account_id"):
+            require_drive_account(repo, user["id"], policy["account_id"])
+        compute_fields["requires_drive"] = True
     environment = {k: v for k, v in snapshot.items() if k not in {"creation_api", "creation_warmup"}}
     compute_fields["compatibility_signature"] = compatibility_signature(
         policy["provider"], environment, requested_spec, workflow["workflow_key"], workflow["workflow_version"]

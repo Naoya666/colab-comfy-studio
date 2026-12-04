@@ -45,11 +45,13 @@ class AccountService:
             "updated_at",
             "last_error_code",
             "last_checked_at",
+            "archived", "archived_at", "archived_reason", "replaced_by_account_id",
+            "colab_auth_state", "colab_connected", "drive_auth_state", "drive_connected",
         }
     )
     MUTABLE_FIELDS = frozenset({"alias", "enabled", "allow_allocation", "drive_account_id", "projects", "workflows", "budget", "strategy"})
     ACTIVE_INSTANCE_STATES = frozenset(
-        {"requested", "allocating", "ready", "busy", "retained_idle", "releasing", "unknown", "cleanup_pending", "quarantined"}
+        {"requested", "allocating", "ready", "busy", "retained_idle", "releasing", "unknown", "cleanup_pending", "quarantined", "transferring"}
     )
 
     def __init__(self, repo, owner_id: str):
@@ -230,6 +232,7 @@ class AccountService:
 
         google = GoogleService(self.repo, self.owner_id, account_id=account_id)
         authorization = google.status(credentials=credentials)
+        own_drive = authorization["drive"]
         drive_alias = None
         if isinstance(drive_account_id, str) and drive_account_id.strip() and drive_account_id.strip() != account_id:
             target_key = drive_account_id.strip()
@@ -242,6 +245,8 @@ class AccountService:
                     **target_drive,
                     "delegated_to": target_id,
                     "delegated_alias": drive_alias,
+                    "delegated_reauth_required": target_drive.get("auth_state") in {"reauth_required", "client_misconfigured"},
+
                 }
             else:
                 authorization["drive"] = {
@@ -253,7 +258,9 @@ class AccountService:
                 }
         if not enabled:
             return "disabled", authorization, drive_alias
-        if any(value.get("message") for value in authorization.values()):
+        if any(value.get("auth_state") == "client_misconfigured" for value in (authorization["colab"], own_drive)):
+            return "client_misconfigured", authorization, drive_alias
+        if any(value.get("message") for value in (*authorization.values(), own_drive)):
             return "needs_reauth", authorization, drive_alias
         if any(value.get("connected") for value in authorization.values()):
             return "connected", authorization, drive_alias
@@ -265,7 +272,7 @@ class AccountService:
             self._clean_text(item.get("alias"), 80, str(item.get("account_id") or item.get("id"))[:8])
             for item in rows
             if str(item.get("account_id") or item.get("id")) != account_id
-            and item.get("drive_account_id") == account_id
+            and not item.get("archived") and item.get("drive_account_id") == account_id
         ]
 
     def _public(
@@ -291,8 +298,18 @@ class AccountService:
             instances = instances_by_account.get(account_id, [])
         else:
             instances = [item for item in self._rows("instances") if item.get("account_id") == account_id]
+        own_drive = authorization["drive"]
+        if drive_account_id:
+            from .google import GoogleService
+
+            own_drive = GoogleService(self.repo, self.owner_id, account_id=account_id).status(credentials=credentials)["drive"]
         result = {
             "account_id": account_id,
+            "archived": bool(row.get("archived")),
+            "colab_auth_state": authorization["colab"].get("auth_state"),
+            "colab_connected": authorization["colab"].get("connected"),
+            "drive_auth_state": own_drive.get("auth_state"),
+            "drive_connected": own_drive.get("connected"),
             "alias": self._clean_text(row.get("alias"), 80, "未命名账号"),
             "enabled": row.get("enabled", True) is not False,
             "allow_allocation": bool(row.get("allow_allocation", False)),
@@ -303,12 +320,12 @@ class AccountService:
             "workflows": list(row.get("workflows") or []),
             "budget": dict(row.get("budget") or {}) if isinstance(row.get("budget") or {}, dict) else row.get("budget"),
             "strategy": self._clean_text(row.get("strategy"), 32, "manual"),
-            "status": status,
+            "status": "archived" if row.get("archived") else status,
             "authorization": authorization,
             "instance_count": len(instances),
             "active_instance_count": sum(item.get("state") in self.ACTIVE_INSTANCE_STATES for item in instances),
         }
-        for key in ("created_at", "updated_at", "last_error_code", "last_checked_at"):
+        for key in ("created_at", "updated_at", "last_error_code", "last_checked_at", "archived_at", "archived_reason", "replaced_by_account_id"):
             if row.get(key) is not None:
                 result[key] = row[key]
         return {key: value for key, value in result.items() if key in self.PUBLIC_FIELDS}
@@ -372,7 +389,9 @@ class AccountService:
         return self._save_operation(idempotency_key, body, self._public(data), operation="create")
 
     def update(self, account_id: str, body: dict, idempotency_key: str | None = None) -> dict:
-        self.require(account_id)
+        row = self.require(account_id)
+        if row.get("archived"):
+            raise APIError("ACCOUNT_ARCHIVED", "请先取消归档再修改账号", 409)
         existing = self._operation(idempotency_key, {"account_id": account_id, **(body or {})})
         if existing is not None:
             return existing
@@ -426,34 +445,12 @@ class AccountService:
         ]
         if active:
             raise APIError("ACCOUNT_HAS_ACTIVE_RESOURCES", "账号仍有活动资源，停止并确认收尾后再断开", 409)
-        credential_rows = [row for row in self._rows("credentials") if row.get("account_id") == account_id]
-        if os.getenv("STUDIO_OFFLINE_TEST") == "1":
-            for credential in credential_rows:
-                if credential.get("purpose") in {"colab", "drive"}:
-                    self.repo.update(
-                        "credentials",
-                        credential["id"],
-                        {
-                            "revoked": True,
-                            "encrypted_access_token": None,
-                            "encrypted_refresh_token": None,
-                            "disconnect_status": "local_only" if not revoke_remote else "offline_unconfirmed",
-                        },
-                        self.owner_id,
-                    )
-            result = {
-                "account_id": account_id,
-                "disconnected": not revoke_remote,
-                "remote_confirmed": False,
-                "revoke_remote": revoke_remote,
-                "status": "local_only" if not revoke_remote else "remote_unconfirmed",
-            }
-            from .drive_usage import invalidate_drive_usage_cache
-            from .native_outputs import invalidate_native_outputs_cache
+        from .account_lifecycle import protect_library_storage
 
-            invalidate_native_outputs_cache(self.owner_id)
-            invalidate_drive_usage_cache(self.owner_id)
-            return self._save_operation(idempotency_key, op_body, result, operation="disconnect")
+        protect_library_storage(self, account_id)
+        credential_rows = [row for row in self._rows("credentials") if row.get("account_id") == account_id]
+        if os.getenv("STUDIO_OFFLINE_TEST") == "1" and not hasattr(self.repo, "commit_credential_refresh_result"):
+            revoke_remote = False
         from .google import GoogleService
 
         service = GoogleService(self.repo, self.owner_id, account_id=account_id)
@@ -502,6 +499,9 @@ class AccountService:
         ]
         if active:
             raise APIError("ACCOUNT_HAS_ACTIVE_RESOURCES", "账号仍有活动实例或任务，请先停止并确认释放后再删除", 409)
+        from .account_lifecycle import protect_library_storage
+
+        protect_library_storage(self, account_id)
         dependents = self._drive_dependents(account_id)
         if dependents:
             names = "、".join(dependents)

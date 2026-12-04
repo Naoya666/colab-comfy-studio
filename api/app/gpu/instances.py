@@ -262,6 +262,7 @@ class InstanceService:
         "venv_isolated", "vm_allocated_at", "domain_generation", "transfer_state", "transfer_history",
         "native_bootstrap_failed", "native_bootstrap_error", "ephemeral_standby", "quarantine_reason",
         "model_transfer", "current_model_task_id", "current_model_filename",
+        "auth_lost_at", "remote_delete_unconfirmed", "auth_loss_acknowledged_at",
     }
 
     def __init__(self, repo, clock=time.time, config=None):
@@ -376,21 +377,21 @@ class InstanceService:
     def _account_id(self, row):
         return self._value(self._data(row), "account_id", default=row.id)
 
-    def _account_legal(self, row, owner_id, project_id, provider):
+    def _account_legal(self, row, owner_id, project_id, provider, credentials=()):
         if row.owner_id != owner_id:
             return False
         data = self._data(row)
-        status = self._value(data, "auth_status", "status", "connection_status", default="connected")
-        connected = self._value(data, "connected", default=status == "connected")
-        if connected is not True or data.get("enabled", True) is not True or data.get("allow_allocation", True) is not True:
-            return False
         allowed = self._value(data, "allowed_projects", "allowed_project_ids", "project_ids", "projects")
         if allowed and project_id not in set(allowed):
             return False
-        account_provider = data.get("provider")
-        if provider != "mock" and account_provider not in {None, provider, "colab", "google"}:
+        if provider == "mock":
+            return not data.get("archived") and data.get("enabled", True) and data.get("allow_allocation", True)
+        if data.get("provider", "colab") not in {None, provider, "colab", "google"} or data.get("is_mock"):
             return False
-        return True
+        from .account_health import colab_account_eligibility
+
+        account = {**data, "id": getattr(row, "id", None), "owner_id": owner_id}
+        return colab_account_eligibility(account, credentials, project_id=project_id, allow_test_stub=True)[0]
 
     def _make_mock_account(self, session, owner_id):
         model = self._model("accounts")
@@ -416,14 +417,21 @@ class InstanceService:
 
     def _legal_accounts(self, session, owner_id, project_id, provider, requested):
         rows = self._rows(session, "accounts", owner_id)
+        credentials = [self.repo._row(row) for row in self._rows(session, "credentials", owner_id)] if provider == "colab" else ()
         if requested:
             row = next((r for r in rows if self._account_id(r) == requested or r.id == requested), None)
             if row is None:
                 raise AllocationError("指定账号不存在")
-            if not self._account_legal(row, owner_id, project_id, provider):
+            if not self._account_legal(row, owner_id, project_id, provider, credentials):
+                if provider == "colab":
+                    from .account_health import account_error, colab_account_eligibility
+
+                    _, code = colab_account_eligibility(self.repo._row(row), credentials, project_id=project_id, allow_test_stub=True)
+                    if code in {"ACCOUNT_COLAB_REAUTH_REQUIRED", "OAUTH_CLIENT_MISCONFIGURED", "ACCOUNT_ARCHIVED"}:
+                        raise account_error(code)
                 raise AllocationError("指定账号未连接、已禁用或不允许该项目")
             return [row]
-        legal = [r for r in rows if self._account_legal(r, owner_id, project_id, provider)]
+        legal = [r for r in rows if self._account_legal(r, owner_id, project_id, provider, credentials)]
         if not legal and provider == "mock":
             legal = [self._make_mock_account(session, owner_id)]
         if not legal:
@@ -434,6 +442,15 @@ class InstanceService:
         return str(uuid.uuid5(uuid.NAMESPACE_URL, f"colab-gpu-allocation-cursor:{owner_id}:{project_id or ''}"))
 
     def _choose_account(self, session, accounts, owner_id, project_id):
+        from .ccu import _snapshot_key, setting
+
+        preferred = []
+        for account in accounts:
+            snapshot = setting(session, _snapshot_key(owner_id, self._account_id(account)))
+            if snapshot.get("balance") is not None and not snapshot.get("error"):
+                preferred.append(account)
+        if preferred:
+            accounts = preferred
         if len(accounts) == 1:
             return accounts[0]
         model = self._model("allocation_cursors")
@@ -450,20 +467,6 @@ class InstanceService:
         data.update(next_index=(index + 1) % len(accounts), last_account_id=self._account_id(selected))
         self._set(cursor, data, state="active", session=session)
         return selected
-
-    def _filter_colab_connected_accounts(self, session, owner_id, accounts):
-        """When live Colab credentials exist in DB, restrict auto-selection to Colab-connected accounts."""
-        cred_rows = self._rows(session, "credentials", owner_id)
-        colab_creds = [r for r in cred_rows if (self._data(r) or {}).get("purpose") == "colab"]
-        if not colab_creds:
-            return accounts
-        connected_ids = {
-            r.account_id or (self._data(r) or {}).get("account_id")
-            for r in colab_creds
-            if not (self._data(r) or {}).get("revoked") and (self._data(r) or {}).get("encrypted_refresh_token")
-        }
-        filtered = [a for a in accounts if self._account_id(a) in connected_ids]
-        return filtered or accounts
 
     def _select_create_account(self, session, accounts, owner_id, project_id, requested_account, retry_target_account):
         if requested_account:
@@ -1551,7 +1554,10 @@ class InstanceService:
             other_req_acct = self._requested(other_data, "account_id")
             if other_req_acct and other_req_acct != target_account_id:
                 continue
-            if account is not None and not self._account_legal(account, owner_id, other.project_id, provider):
+            if account is not None and not self._account_legal(
+                account, owner_id, other.project_id, provider,
+                [self.repo._row(row) for row in self._rows(session, "credentials", owner_id)] if provider == "colab" else (),
+            ):
                 continue
 
             other_is_creation_api = bool((other_data.get("snapshot") or {}).get("creation_api"))
@@ -1602,6 +1608,25 @@ class InstanceService:
                 return self._dict(existing)
             accounts = self._legal_accounts(session, owner_id, project_id, provider, requested_account)
             retry_target_account = job.get("retry_target_account_id") if not requested_account else None
+            if job.get("requires_drive"):
+                from .account_health import account_credential, account_error, is_drive_account_usable
+
+                credentials = [self.repo._row(row) for row in self._rows(session, "credentials", owner_id)]
+                ready = []
+                reject_code = "DRIVE_ACCOUNT_NOT_CONNECTED"
+                for account in accounts:
+                    drive_id = self._data(account).get("drive_account_id") or account.id
+                    drive = self._find(session, "accounts", drive_id, owner_id)
+                    if drive:
+                        row = self.repo._row(drive)
+                        usable, code = is_drive_account_usable(row, drive_credential=account_credential(row, "drive", credentials))
+                        if usable:
+                            ready.append(account)
+                        else:
+                            reject_code = code
+                if not ready:
+                    raise account_error(reject_code)
+                accounts = ready
             retry_state = job.get("allocation_retry") if isinstance(job.get("allocation_retry"), Mapping) else None
             retry_excluded_raw = retry_state.get("excluded_accounts") if isinstance(retry_state, Mapping) else None
             excluded_account_ids = (
@@ -1618,8 +1643,6 @@ class InstanceService:
                         409,
                     )
             if provider == "colab":
-                if not requested_account:
-                    accounts = self._filter_colab_connected_accounts(session, owner_id, accounts)
                 from .cu_guard import CuGuardService
 
                 guard = CuGuardService(self.repo, self.clock)
@@ -2388,8 +2411,9 @@ class InstanceService:
                     "域转移期间收到手动停止请求，正在安全中止并准备释放实例",
                 )
             elif instance.state == "quarantined":
-                # Explicit confirmed stop on a quarantined instance releases it by setting force_stop.
                 data = self._data(instance)
+                if data.get("quarantine_reason") == "credential_revoked":
+                    raise APIError("INSTANCE_AUTH_LOST", "请重新授权以恢复清理，或确认本地核销", 409)
                 data.update(
                     manual_stop_requested=True,
                     force_stop=True,

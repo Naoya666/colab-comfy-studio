@@ -17,6 +17,7 @@ from sqlalchemy import func, or_, select, text, update
 from app.config import settings
 from app.db import SettingRow
 
+from .account_health import COLAB_AUTH_ERRORS, UNHEALTHY, account_credential, credential_state
 from .rates import minute_rate
 from .repository import (
     GpuAccountRow,
@@ -204,7 +205,7 @@ def sampling_enabled() -> bool:
 
 
 def sample_account_balance(repo, owner_id: str, account_id: str | None, *, timeout: float = 8.0) -> dict | None:
-    """Read one account's live compute-unit balance. Returns None on any failure."""
+    """Read one account’s live balance and classify failed attempts."""
     if not account_id or not owner_id:
         return None
     provider = None
@@ -215,12 +216,20 @@ def sample_account_balance(repo, owner_id: str, account_id: str | None, *, timeo
         payload = provider.subscription()
         sample = normalize_subscription(payload)
         if sample["balance"] is None:
-            return None
-        sample["at"] = time.time()
-        return sample
+            return {"status": "transient_error", "error_code": "missing_balance", "at": time.time()}
+        return {**sample, "status": "ok", "at": time.time()}
     except Exception as exc:  # noqa: BLE001 - sampling is best-effort by contract
-        log.warning("ccu sample failed for account %s: %s", account_id[:8], type(exc).__name__)
-        return None
+        from .google import GoogleAuthStateError
+
+        code = getattr(exc, "error_code", None)
+        category = getattr(exc, "category", None)
+        status = getattr(exc, "http_status", None)
+        log.warning("ccu sample failed for account %s: exc=%s code=%s category=%s http_status=%s",
+                    account_id[:8], type(exc).__name__, code, category, status)
+        auth_state = exc.auth_state if isinstance(exc, GoogleAuthStateError) else COLAB_AUTH_ERRORS.get(code)
+        if auth_state:
+            return {"status": "auth_invalid", "auth_state": auth_state, "error_code": code, "at": time.time()}
+        return {"status": "transient_error", "error_code": code, "at": time.time()}
     finally:
         if provider is not None:
             try:
@@ -292,19 +301,18 @@ def setting(session, key, values=None, owner=None):
 
 def enabled_account(data):
     return (data.get("provider", "colab") in {"colab", "google"} and not data.get("is_mock")
-            and data.get("enabled") is not False and not data.get("disabled"))
+            and data.get("enabled") is not False and not data.get("disabled") and not data.get("archived"))
 
 
 def has_colab_credential(repo, owner, account_id, *, credentials: list[dict] | None = None) -> bool:
     if not account_id or not owner:
         return False
-    try:
-        from .google import GoogleService
-
-        colab = GoogleService(repo, owner, account_id=account_id).status(credentials=credentials).get("colab") or {}
-        return bool(colab.get("connected"))
-    except Exception:  # noqa: BLE001 - best-effort capability check
+    account = repo.get("accounts", account_id, owner)
+    if account and account.get("archived"):
         return False
+    account = account or {"id": account_id, "owner_id": owner}
+    rows = credentials if credentials is not None else repo.list("credentials", owner)
+    return credential_state("colab", account_credential(account, "colab", rows))[0] == "healthy"
 
 
 def accounts(repo, owner):
@@ -369,13 +377,18 @@ def instance_live_rate(session, owner, account, instance_id):
 def snapshots(repo, owner):
     directory = monitored_accounts(repo, owner)
     creds = repo.list("credentials", owner) if directory else []
-    colab_flags = {key: has_colab_credential(repo, owner, key, credentials=creds) for key in directory}
+    for row in repo.list("accounts", owner):
+        if not row.get("archived") and row.get("colab_auth_state") in UNHEALTHY:
+            directory.setdefault(row.get("account_id") or row["id"], row)
     real_mode = sample_account_balance is _DEFAULT_SAMPLE_ACCOUNT_BALANCE
     with repo.store.db_lock(), repo.store.Session() as session:
         result = {}
         for key, row in directory.items():
             saved = setting(session, _snapshot_key(owner, key))
-            colab_connected = colab_flags[key]
+            if row.get("archived"):
+                continue
+            state, reason = credential_state("colab", account_credential(row, "colab", creds))
+            colab_connected = state == "healthy"
             merged = {
                 "alias": row.get("alias"),
                 "balance": None,
@@ -383,10 +396,16 @@ def snapshots(repo, owner):
                 "error": None,
                 **saved,
                 "colab_connected": colab_connected,
+                "colab_auth_state": state,
+                "colab_auth_subreason": reason,
+                "balance_stale": state in UNHEALTHY and saved.get("balance") is not None,
+                "account_enabled": enabled_account(row),
             }
             # Suppress legacy stale sample_failed errors on accounts that never had Colab authorized.
-            if real_mode and not colab_connected and merged.get("sampled_at") is None:
+            if real_mode and state == "not_connected" and merged.get("sampled_at") is None:
                 merged["error"] = None
+            if not real_mode:
+                merged["sample_injected"] = True
             result[key] = merged
         return result
 
@@ -696,11 +715,15 @@ def sample_and_record(repo, owner, account, source, *, sampler=None, now=None):
             sample = (sampler or sample_account_balance)(repo, owner, account) or {}
         except Exception:
             sample = {}
+        if sample.get("status") == "auth_invalid":
+            return None
         moment = now if now is not None else sample.get("at", time.time())
         balance = _number(sample, ("balance",))
         with transaction(repo, owner) as session:
             key = _snapshot_key(owner, account)
             previous = setting(session, key)
+            if previous.get("error") in UNHEALTHY:
+                return None
             if balance is None:
                 failures = int(previous.get("consecutive_failures") or 0) + 1
                 setting(
@@ -816,7 +839,8 @@ def balance_snapshots(repo, owner_id, *, sampler=None, source="manual", now=None
         sample_and_record(repo, owner_id, account, source, sampler=sampler, now=now)
     current = snapshots(repo, owner_id)
     if real_sampler:
-        return {key: value for key, value in current.items() if value.get("colab_connected")}
+        return {key: value for key, value in current.items()
+                if value.get("colab_connected") or value.get("colab_auth_state") in UNHEALTHY}
     return current
 
 
@@ -879,9 +903,15 @@ def tick_ccu(repo, owner_id, *, sampler=None, now=None):
 
 
 def summarize(values):
-    balances = [s["balance"] for s in values.values() if s.get("balance") is not None]
+    usable = [s["balance"] for s in values.values() if s.get("balance") is not None
+              and s.get("account_enabled", True) and (s.get("colab_connected", True) or s.get("sample_injected"))]
+    stale = [s["balance"] for s in values.values() if s.get("balance_stale")]
+    usable_total = round(sum(usable), 6) if usable else None
     return {
-        "accounts": len(values), "total_balance": round(sum(balances), 6) if balances else None,
+        "accounts": len(values),
+        "total_balance": usable_total,
+        "usable_balance": usable_total,
+        "stale_balance": round(sum(stale), 6) if stale else None,
         "assignments": sum(int(s.get("assignments") or 0) for s in values.values()),
         "sampled_at": max((s.get("sampled_at") or 0 for s in values.values()), default=0) or None,
     }
@@ -1105,15 +1135,11 @@ def usage_summary(repo, owner):
     recent_count = recent_page["total"]
     below = {row["account_id"] for row in guard["hard_tripped_accounts"]}
     history = round(sum(entry["actual_cu"] for entry in daily_history), 6)
-    colab_values = {key: value for key, value in values.items() if value.get("colab_connected")}
-    if colab_values:
-        ccu_values = colab_values
-    else:
-        ccu_values = {
-            key: value
-            for key, value in values.items()
-            if value.get("sampled_at") is not None or value.get("balance") is not None
-        }
+    ccu_values = {
+        key: value for key, value in values.items()
+        if value.get("colab_connected") or value.get("colab_auth_state") in UNHEALTHY
+        or value.get("sampled_at") is not None
+    }
     return {
         "timezone": settings.studio_timezone, "local_date": date,
         "today_actual_cu": guard["today_actual_cu"], "history_actual_cu": history,
@@ -1126,6 +1152,8 @@ def usage_summary(repo, owner):
             "rate_hourly": value.get("rate_hourly"), "assignments": value.get("assignments"),
             "sampled_at": value.get("sampled_at"), "error": value.get("error"), "below_floor": key in below,
             "colab_connected": bool(value.get("colab_connected")),
+            "colab_auth_state": value.get("colab_auth_state"), "colab_auth_subreason": value.get("colab_auth_subreason"),
+            "balance_stale": value.get("balance_stale"),
             **{k: round(by_account.get(key, {}).get(k, 0), 6) for k in ("today_actual_cu", "history_actual_cu")},
         } for key, value in values.items()],
         "actual_units": history, "daily_limit": guard["daily_limit_cu"], "ledger": rows,

@@ -52,7 +52,7 @@ def _idempotency(request: Request) -> str:
 def _error_response(request: Request, exc: APIError) -> JSONResponse:
     return JSONResponse(
         envelope(
-            error={"code": exc.code, "message": exc.message, "retryable": exc.retryable},
+            error={"code": exc.code, "message": exc.message, "retryable": exc.retryable, **({"detail": exc.detail} if exc.detail else {})},
             request_id=getattr(getattr(request, "state", None), "request_id", None),
         ),
         status_code=exc.status,
@@ -116,7 +116,7 @@ def start_account_colab_cli_auth(
             raise APIError("VALIDATION_ERROR", "授权参数必须是对象", 422)
         service = _service(request, user)
         account = service.require(account_id)
-        if account.get("enabled", True) is False:
+        if account.get("archived") or (account.get("enabled", True) is False and not account.get("archived_at")):
             raise APIError("ACCOUNT_DISABLED", "该账号已停用，不能发起授权", 409)
         operation_body = {"account_id": account_id, "purpose": "colab", "auth_channel": "colab_cli"}
         previous = service._operation(key, operation_body)
@@ -151,7 +151,7 @@ def complete_account_colab_cli_auth(
             raise APIError("VALIDATION_ERROR", "请粘贴 Google 页面显示的授权码", 422)
         service = _service(request, user)
         account = service.require(account_id)
-        if account.get("enabled", True) is False:
+        if account.get("archived") or (account.get("enabled", True) is False and not account.get("archived_at")):
             raise APIError("ACCOUNT_DISABLED", "该账号已停用，不能完成授权", 409)
         operation_body = {
             "account_id": account_id,
@@ -194,7 +194,7 @@ def import_account_colab_cli_auth(
             raise APIError("VALIDATION_ERROR", "导入参数必须是对象", 422)
         service = _service(request, user)
         account = service.require(account_id)
-        if account.get("enabled", True) is False:
+        if account.get("archived") or (account.get("enabled", True) is False and not account.get("archived_at")):
             raise APIError("ACCOUNT_DISABLED", "该账号已停用，不能导入授权", 409)
         operation_body = {
             "account_id": account_id,
@@ -243,7 +243,7 @@ def start_account_auth(
             raise APIError("GOOGLE_PURPOSE_INVALID", "请求用途与路径不一致", 422)
         service = _service(request, user)
         account = service.require(account_id)
-        if account.get("enabled", True) is False:
+        if account.get("archived") or (account.get("enabled", True) is False and not account.get("archived_at")):
             raise APIError("ACCOUNT_DISABLED", "该账号已停用，不能发起授权", 409)
         operation_body = {"account_id": account_id, "purpose": purpose}
         previous = service._operation(key, operation_body)
@@ -341,3 +341,97 @@ def account_runtimes(account_id: str, request: Request, user=Depends(get_current
 
 
 __all__ = ["router", "get_current_user_for_tests"]
+
+
+
+@router.get("/{account_id}/bindings")
+def account_bindings(account_id: str, request: Request, user=Depends(get_current_user_for_tests)):
+    from .gpu.account_lifecycle import bindings
+
+    return _invoke(request, lambda: ok(bindings(_service(request, user), account_id), request))
+
+
+def _lifecycle(account_id, action, body, request, user):
+    from .gpu.account_lifecycle import change
+
+    def run():
+        key = _idempotency(request) if action == "replace" else request.headers.get("Idempotency-Key")
+        return ok(change(_service(request, user), account_id, action, body or {}, key), request)
+
+    return _invoke(request, run)
+
+
+@router.post("/{account_id}/archive")
+def archive_account(account_id: str, request: Request, body: dict | None = None, user=Depends(get_current_user_for_tests)):
+    return _lifecycle(account_id, "archive", body, request, user)
+
+
+@router.post("/{account_id}/unarchive")
+def unarchive_account(account_id: str, request: Request, body: dict | None = None, user=Depends(get_current_user_for_tests)):
+    return _lifecycle(account_id, "unarchive", body, request, user)
+
+
+@router.post("/{account_id}/replace")
+def replace_account(account_id: str, request: Request, body: dict, user=Depends(get_current_user_for_tests)):
+    return _lifecycle(account_id, "replace", body, request, user)
+
+
+@router.post("/{account_id}/auth/check")
+def check_account_auth(account_id: str, request: Request, body: dict | None = None, user=Depends(get_current_user_for_tests)):
+    import time
+
+    from .gpu import ccu
+    from .gpu.drive import DriveStorage
+
+    def run():
+        service = _service(request, user)
+        account = service.require(account_id)
+        if account.get("archived"):
+            raise APIError("ACCOUNT_ARCHIVED", "请先取消归档再检测授权", 409)
+        purpose = (body or {}).get("purpose", "all")
+        if purpose not in ("all", "colab", "drive"):
+            raise APIError("GOOGLE_PURPOSE_INVALID", "检测用途只能是 all、colab 或 drive", 422)
+        owner = user["id"]
+        google = service_google(request, owner, account_id)
+        setting_key = f"google-auth-check:{owner}:{account_id}"
+        now = time.time()
+        with ccu.transaction(service.repo, owner) as session:
+            previous = ccu.setting(session, setting_key)
+            if now < float(previous.get("next_check_at") or 0):
+                raise APIError("ACCOUNT_AUTH_CHECK_COOLDOWN", "请等待 10 秒后再检测连接", 429, True)
+            ccu.setting(session, setting_key, {"next_check_at": now + 10}, owner)
+        summary = {}
+        for item in ("colab", "drive") if purpose == "all" else (purpose,):
+            if not google._credential(item):
+                summary[item] = {"ok": False, "auth_state": "not_connected"}
+                continue
+            balance = None
+            error_code = None
+            try:
+                google.access_token(item, refresh_mode="manual_probe")
+                if item == "colab":
+                    sample = ccu.sample_and_record(service.repo, owner, account_id, "auth_check",
+                                                   sampler=ccu.sample_account_balance)
+                    balance = sample.get("balance") if sample else None
+                    if not sample:
+                        error_code = "COLAB_PROBE_FAILED"
+                else:
+                    # This endpoint probes the account's own credential even when it delegates Drive.
+                    drive = DriveStorage({"id": "auth-check", "owner_id": owner}, service.repo,
+                                         account_id=account_id, client=google.client, google=google, max_retries=1)
+                    response = drive._request("GET", drive.base_url + "/about", params={"fields": "user"})
+                    drive._ensure_ok(response, "连接检测")
+            except GoogleError as exc:
+                error_code = getattr(exc, "oauth_error", None) or "GOOGLE_PROBE_FAILED"
+            state = google.status()[item]
+            summary[item] = {
+                "ok": state["connected"] and error_code is None,
+                "auth_state": state["auth_state"], "auth_subreason": state["auth_subreason"],
+                "error_code": state["auth_error_code"] or error_code,
+                **({"balance": balance} if item == "colab" else {}),
+            }
+        latest = service._public(service.require(account_id))
+        return ok({"account": latest, "checks": summary, "colab_ok": summary.get("colab", {}).get("ok"),
+                   "drive_ok": summary.get("drive", {}).get("ok"), "balance": summary.get("colab", {}).get("balance")}, request)
+
+    return _invoke(request, run)

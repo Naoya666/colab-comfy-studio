@@ -320,7 +320,14 @@ class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin, SchedulerRevers
         return lease.get("state") in {"creating", "active", "busy", "idle", "cleanup_pending", "quarantined", "releasing", "deleting"}
 
     def _has_capacity_blocker(self, job: dict) -> bool:
-        return any(self._lease_blocks(x) and x.get("owner_job_id") != job["id"] for x in self._leases_for(active_only=True))
+        from .account_health import auth_lost_quarantine
+
+        account = job.get("account_id") or (job.get("execution_policy") or {}).get("account_id")
+        return any(
+            self._lease_blocks(lease) and lease.get("owner_job_id") != job["id"]
+            and not (auth_lost_quarantine(lease) and lease.get("account_id") != account)
+            for lease in self._leases_for(active_only=True)
+        )
 
     def _await_prep(self, job: dict) -> bool:
         """A GPU job waits for its workflow's CPU cache prep; the prep job is created on the first miss.
@@ -1069,6 +1076,11 @@ class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin, SchedulerRevers
         if current and current.get("state") in TERMINAL_STATES | {"cleaning_up", "cleanup_pending"}:
             return current
         lease = self._lease(job)
+        if lease and code == "colab_auth_revoked":
+            from .credential_lifecycle import handle_lease_auth_failure
+
+            if handle_lease_auth_failure(self.store, lease, self.clock(), claim_token=job.get("claim_token")) == "quarantined":
+                return self._get("jobs", job["id"], job["owner_id"]) or job
         # No provider create was attempted, so a lease without a handle cannot
         # refer to an external runtime. Mark it reconciled without an API call.
         if lease and not lease.get("handle") and not int(lease.get("create_attempts") or 0):
@@ -1989,7 +2001,7 @@ class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin, SchedulerRevers
             return
         from app import telegram_notify
 
-        from .allocation_retry import ACCOUNT_FATAL_CODES, ACCOUNT_FATAL_OUTCOMES
+        from .allocation_retry import ACCOUNT_FATAL_CODES, ACCOUNT_FATAL_OUTCOMES, CREDENTIAL_FATAL_CODES
 
         now = self.clock()
         snapshot = job.get("snapshot") if isinstance(job.get("snapshot"), dict) else {}
@@ -2000,7 +2012,7 @@ class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin, SchedulerRevers
             if (
                 err_code in ACCOUNT_FATAL_CODES
                 or (outcome and (outcome in ACCOUNT_FATAL_OUTCOMES or any(k in outcome for k in ("DENYLIST", "BANNED", "RESTRICTED", "QUOTA_EXCEEDED", "TOO_MANY"))))
-            ) and err_code != "CU_BALANCE_FLOOR_REACHED":
+            ) and err_code not in CREDENTIAL_FATAL_CODES | {"CU_BALANCE_FLOOR_REACHED"}:
                 telegram_notify.notify_account_fatal(
                     self.store,
                     owner_id,
@@ -2030,7 +2042,11 @@ class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin, SchedulerRevers
 
     def _inspect_runtime(self, lease: dict, claim_token: str | None = None) -> str | None:
         """Check a bound runtime independently of Comfy, retention and idle deadlines."""
+        from .credential_lifecycle import handle_lease_auth_failure
         from .native import _lease_identity
+
+        if handle_lease_auth_failure(self.store, lease, self.clock(), claim_token=claim_token):
+            return "stale"
 
         if (
             lease.get("provider") != "colab"
@@ -2085,6 +2101,8 @@ class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin, SchedulerRevers
                 if isinstance(provider, GoogleColabProvider):
                     provider.close()
         except Exception:
+            if handle_lease_auth_failure(self.store, lease, self.clock(), claim_token=claim_token):
+                return "stale"
             # Transport, authentication and provider errors carry no deletion evidence.
             status = "unknown"
         if status == "missing":
@@ -2099,6 +2117,7 @@ class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin, SchedulerRevers
             )
             is_l3_candidate = (
                 cfg.enabled
+                and not instance.get("auth_lost_at")
                 and instance.get("state") != "transferring"
                 and not instance.get("native_bootstrap_failed")
                 and (
@@ -2150,6 +2169,10 @@ class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin, SchedulerRevers
 
     def _cleanup(self, job: dict) -> dict:
         lease = self._lease(job)
+        from .credential_lifecycle import handle_lease_auth_failure
+
+        if lease and handle_lease_auth_failure(self.store, lease, self.clock(), claim_token=job.get("claim_token"), cleanup=True):
+            return self._get("jobs", job["id"], job["owner_id"]) or job
         if is_reverse(job):
             if float(job.get("cleanup_next_epoch") or 0) > self.clock() and borrowed_native(job):
                 return job
@@ -2427,6 +2450,8 @@ class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin, SchedulerRevers
                             lease = self._record_confirmed_runtime_before_delete(job, post_lease, handle, None)
                 error = None
             except Exception as exc:
+                if handle_lease_auth_failure(self.store, lease, self.clock(), claim_token=job.get("claim_token"), cleanup=True):
+                    return self._get("jobs", job["id"], job["owner_id"]) or job
                 confirmed, error = False, self._safe_error(exc)
             attempts = int(lease.get("delete_attempts") or 0) + 1
             delete_source = "cleanup_provider_confirmation"
@@ -2536,6 +2561,12 @@ class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin, SchedulerRevers
         state = job.get("state")
         if state in TERMINAL_STATES:
             return job
+        if self._provider_name(job) == "colab" and state in {"preparing", "loading", "running", "uploading"}:
+            from .credential_lifecycle import handle_lease_auth_failure
+
+            lease = self._lease(job)
+            if lease and handle_lease_auth_failure(self.store, lease, self.clock(), claim_token=job.get("claim_token")) == "quarantined":
+                return self._get("jobs", job["id"], job["owner_id"]) or job
         if (is_reverse(job) and state in {"queued", "validating", "waiting_for_capacity"}
                 and self.clock() >= float(job.get("reverse_queue_deadline") or float("inf"))):
             self._reverse_delete_input(job)

@@ -266,6 +266,17 @@ def stop_instance(instance_id: str, body: StopInput, request: Request, user=Depe
     return ok(_public(service, value), request, 202)
 
 
+@router.post("/instances/{instance_id}/acknowledge-auth-lost")
+def acknowledge_auth_lost(instance_id: str, request: Request, user=Depends(current_user)):
+    import time
+
+    from .gpu.credential_lifecycle import acknowledge_auth_lost as acknowledge
+
+    service = _service(request)
+    _instance(service, instance_id, user["id"])
+    return ok(_public(service, acknowledge(service.repo, user["id"], instance_id, time.time())), request)
+
+
 @router.get("/instances/{instance_id}/transfer-preview")
 def transfer_preview(instance_id: str, request: Request, user=Depends(current_user)):
     from .gpu import transfer

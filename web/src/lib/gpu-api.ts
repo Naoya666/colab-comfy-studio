@@ -411,7 +411,12 @@ export interface GalleryAsset {
   metadata?: Record<string, unknown>;
   [key: string]: unknown;
 }
+export type CredentialAuthState = 'healthy' | 'reauth_required' | 'client_misconfigured' | 'not_connected';
+
 export interface CcuSnapshot {
+  colab_auth_state?: CredentialAuthState;
+  colab_auth_subreason?: string | null;
+  balance_stale?: boolean;
   alias?: string | null;
   balance?: number | null;
   rate_hourly?: number | null;
@@ -474,6 +479,8 @@ export interface CuDailyPage {
   offset: number;
 }
 export interface CcuBalance {
+  usable_balance?: number | null;
+  stale_balance?: number | null;
   total_balance: number | null;
   snapshots: Record<string, CcuSnapshot>;
   guard: CuGuard;
@@ -493,6 +500,8 @@ export interface GpuUsage {
   recent_sessions_count?: number;
   recent_sessions_actual_cu?: number;
   ccu?: {
+    usable_balance?: number | null;
+    stale_balance?: number | null;
     total_balance?: number | null;
     sampled_at?: number | null;
     anomalies?: CcuAnomaly[];
@@ -867,6 +876,40 @@ export const importColabCliCredentials = (
     `/api/gpu/accounts/${encodeURIComponent(accountId)}/auth/colab-cli/import`,
     write('POST', body, idempotencyKey),
   );
+export interface AccountBinding {
+  kind: 'creation_api' | 'native_api' | 'model_transfer' | 'drive_dependents' | 'model_library_storage';
+  label: string;
+  record_id: string;
+  purpose: 'colab' | 'drive';
+  supports_auto_pool: boolean;
+  blocking: boolean;
+  block_reason?: string;
+  model_count?: number;
+}
+export interface AccountBindings {
+  bindings: AccountBinding[];
+  active_instances: number;
+  active_leases: number;
+  quarantined_auth_lost_instances: number;
+}
+const accountPath = (id: string) => `/api/gpu/accounts/${encodeURIComponent(id)}`;
+export const getAccountBindings = (id: string) => apiFetch<AccountBindings>(`${accountPath(id)}/bindings`);
+export const checkAccountAuth = (id: string, purpose: 'all' | 'colab' | 'drive' = 'all') =>
+  apiFetch<{ colab_ok?: boolean; drive_ok?: boolean }>(`${accountPath(id)}/auth/check`, post({ purpose }));
+export const archiveGoogleAccount = (id: string, clearBindings: boolean) =>
+  apiFetch<{ archived: boolean }>(`${accountPath(id)}/archive`, post({ clear_bindings: clearBindings }));
+export const unarchiveGoogleAccount = (id: string) =>
+  apiFetch<{ archived: boolean }>(`${accountPath(id)}/unarchive`, post({}));
+export const replaceGoogleAccount = (id: string, body: {
+  target_account_id: string | null;
+  migrate_kinds: AccountBinding['kind'][];
+  copy_account_settings: { drive_account_id: boolean; allow_allocation: boolean; projects: boolean; workflows: boolean };
+  archive_source: boolean;
+}, idempotencyKey: string) =>
+  apiFetch<{ archived: boolean }>(`${accountPath(id)}/replace`, write('POST', body, idempotencyKey));
+export const acknowledgeInstanceAuthLost = (id: string) =>
+  apiFetch<GpuInstance>(`/api/gpu/instances/${encodeURIComponent(id)}/acknowledge-auth-lost`, post({}));
+
 export const getAccountRuntimes = (accountId: string) =>
   apiFetch<AccountRuntime[]>(`/api/gpu/accounts/${encodeURIComponent(accountId)}/runtimes`);
 

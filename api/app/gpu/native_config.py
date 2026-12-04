@@ -506,7 +506,7 @@ def _prerequisites(repo, owner: str) -> dict:
         "real_gpu_enabled": bool(cfg.real_enabled),
         "oauth_configured": oauth_configured,
         "total_accounts": len(accounts),
-        "eligible_accounts": len(eligible),
+        "eligible_accounts": len(colab_ok),
         "colab_connected_accounts": len(colab_ok),
         "ready_accounts": len(ready_accounts),
     }

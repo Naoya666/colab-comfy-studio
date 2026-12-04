@@ -136,9 +136,9 @@ export function SettingsPanel({
         title="Google 账号"
         aside={settings?.offline_mode ? <span className="pill">离线模式</span> : oauthConfigured ? <span className="pill solid">应用已配置</span> : undefined}
       >
-        <AccountDirectory hideTitle balances={usage?.accounts} accounts={accounts} accountsLoaded={accountsLoaded} onAccountsChange={onAccountsChange} />
+        <div id="google-account-directory"><AccountDirectory hideTitle balances={usage?.accounts} accounts={accounts} accountsLoaded={accountsLoaded} onAccountsChange={onAccountsChange} /></div>
         {!settings?.offline_mode && (
-          <details className="foldable" open={oauthOpen} onToggle={(e) => setOauthOpen(e.currentTarget.open)}>
+          <details id="google-oauth-config" className="foldable" open={oauthOpen} onToggle={(e) => setOauthOpen(e.currentTarget.open)}>
             <summary>Google Web OAuth 应用配置（Drive 必填 / Colab 实验性）</summary>
             <div className="foldContent">{oauthOpen && <GoogleOAuthSetup accounts={accountsLoaded ? accounts : undefined} onConfigured={() => setOauthConfigured(true)} />}</div>
           </details>

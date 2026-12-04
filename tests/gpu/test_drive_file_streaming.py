@@ -9,7 +9,7 @@ from app.gpu.repository import Repository
 
 
 class FakeGoogle:
-    def access_token(self, purpose):
+    def access_token(self, purpose, **_kwargs):
         assert purpose == 'drive'
         return 'offline-fake-access'
 
@@ -294,7 +294,7 @@ def test_nonexpiry_failure_does_not_replace_session(tmp_path,status):
     storage._find_existing_file=forbidden
     with pytest.raises(DriveError):
         storage.put_file(key,source,'video/mp4')
-    assert calls==['PUT']
+    assert calls == (['PUT', 'PUT'] if status == 401 else ['PUT'])
     assert repo.get('files',sid,'u')['encrypted_session']==encrypted
 
 

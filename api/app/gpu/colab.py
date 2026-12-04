@@ -14,7 +14,7 @@ import httpx
 
 from app.security import decrypt_secret, encrypt_secret
 
-from .google import GoogleError, GoogleService
+from .google import GoogleAuthStateError, GoogleError, GoogleService, GoogleTransientRefreshError
 
 logger = logging.getLogger(__name__)
 
@@ -424,10 +424,24 @@ class GoogleColabProvider:
         finally:
             self._active_request_meta = prev
 
-    def _access_token(self, phase: str | None) -> str:
+    def _access_token(self, phase: str | None, *, failed_token=None) -> str:
         t0 = time.monotonic()
         try:
-            return self.google.access_token("colab")
+            if failed_token is None:
+                return self.google.access_token("colab")
+            return self.google.access_token("colab", refresh_mode="recover_401", failed_token=failed_token)
+        except GoogleAuthStateError as exc:
+            if exc.auth_state == "client_misconfigured":
+                code = "colab_client_misconfigured"
+            elif exc.auth_subreason == "token_expired_or_revoked":
+                code = "colab_auth_revoked"
+            else:
+                code = "colab_reauth_required"
+            raise ColabError(str(exc), error_code=code, category="auth", phase="auth",
+                             http_status=401, remote_state_unknown=False) from exc
+        except GoogleTransientRefreshError as exc:
+            raise ColabError(str(exc), error_code="colab_network_error", category="network", phase="auth",
+                             http_status=exc.http_status, remote_state_unknown=False, retryable_before_post=True) from exc
         except GoogleError as exc:
             if phase not in {"assign_get", "assign_post", "v1beta_create"}:
                 raise
@@ -453,32 +467,35 @@ class GoogleColabProvider:
                 retryable_before_post=False,
             ) from exc
 
-    def _request(self, method, path, *, params=None, json=None, timeout=None):
+    def _execute_with_auth_retry(self, method, url, channel, **kwargs):
         phase, mutating = getattr(self, "_active_request_meta", (None, False))
         token = self._access_token(phase)
-        kwargs = {
-            "params": params,
-            "json": json,
-            "headers": {"Authorization": "Bearer " + token, "Accept": "application/json"},
-        }
-        if timeout is not None:
-            kwargs["timeout"] = timeout
+        headers = kwargs.pop("headers")
         t0 = time.monotonic()
-        try:
-            response = self.client.request(method, self.base_url + path, **kwargs)
-        except httpx.HTTPError as exc:
-            raise _classify_httpx_error(
-                exc, phase=phase, mutating=mutating, elapsed=time.monotonic() - t0, channel="API "
-            ) from exc
+
+        def send(bearer):
+            try:
+                return self.client.request(method, url, headers={**headers, "Authorization": "Bearer " + bearer}, **kwargs)
+            except httpx.HTTPError as exc:
+                raise _classify_httpx_error(
+                    exc, phase=phase, mutating=mutating, elapsed=time.monotonic() - t0, channel=channel,
+                ) from exc
+
+        response = send(token)
+        if response.status_code == 401:
+            response = send(self._access_token(phase, failed_token=token))
         if response.status_code >= 400 and response.status_code != 404:
             raise _classify_http_status(
-                response.status_code,
-                phase=phase,
-                mutating=mutating,
-                elapsed=time.monotonic() - t0,
-                channel="API ",
+                response.status_code, phase=phase, mutating=mutating,
+                elapsed=time.monotonic() - t0, channel=channel,
             )
         return response
+
+    def _request(self, method, path, *, params=None, json=None, timeout=None):
+        kwargs = {"params": params, "json": json, "headers": {"Accept": "application/json"}}
+        if timeout is not None:
+            kwargs["timeout"] = timeout
+        return self._execute_with_auth_retry(method, self.base_url + path, "API ", **kwargs)
 
     @staticmethod
     def _json(response):
@@ -504,41 +521,12 @@ class GoogleColabProvider:
         return False
 
     def _tunnel_request(self, method: str, path: str, *, params: dict | None = None, headers: dict | None = None, timeout=None):
-        phase, mutating = getattr(self, "_active_request_meta", (None, False))
-        token = self._access_token(phase)
-        req_params = {"authuser": "0"}
-        if params:
-            req_params.update(params)
-        req_headers = {
-            "Authorization": "Bearer " + token,
-            "Accept": "application/json",
-            "X-Colab-Client-Agent": "colab-cli",
-        }
-        if headers:
-            req_headers.update(headers)
-        req_kwargs = {"params": req_params, "headers": req_headers}
+        req_params = {"authuser": "0", **(params or {})}
+        req_headers = {"Accept": "application/json", "X-Colab-Client-Agent": "colab-cli", **(headers or {})}
+        kwargs = {"params": req_params, "headers": req_headers}
         if timeout is not None:
-            req_kwargs["timeout"] = timeout
-        t0 = time.monotonic()
-        try:
-            response = self.client.request(
-                method,
-                _TUNNEL_BASE_URL + path,
-                **req_kwargs,
-            )
-        except httpx.HTTPError as exc:
-            raise _classify_httpx_error(
-                exc, phase=phase, mutating=mutating, elapsed=time.monotonic() - t0, channel="隧道"
-            ) from exc
-        if response.status_code >= 400 and response.status_code != 404:
-            raise _classify_http_status(
-                response.status_code,
-                phase=phase,
-                mutating=mutating,
-                elapsed=time.monotonic() - t0,
-                channel="隧道",
-            )
-        return response
+            kwargs["timeout"] = timeout
+        return self._execute_with_auth_retry(method, _TUNNEL_BASE_URL + path, "隧道", **kwargs)
 
     @staticmethod
     def _tunnel_json(response) -> dict:

@@ -14,7 +14,7 @@ Key invariants:
    is confirmed deleted before scheduling the next retry attempt.
 5. Hard deadline is inherited as an exact absolute timestamp; idle deadline is
    strictly inherited without extension when reclaimed while idle.
-6. Original account_id and GPU spec are strictly preserved (never downgrade,
+6. Explicit account_id and GPU spec are preserved (never downgrade,
    silently upgrade, or switch accounts).
 """
 
@@ -585,10 +585,36 @@ def _account_available_in_tx(session, owner_id: str, account_id: str | None) -> 
     row = next((r for r in rows if r.id == account_id or (r.data or {}).get("account_id") == account_id), None)
     if row is None:
         return False
-    data = row.data or {}
-    status = data.get("auth_status", data.get("status", data.get("connection_status", "connected")))
-    connected = data.get("connected", status == "connected")
-    return connected is True and data.get("enabled", True) is True and data.get("allow_allocation", True) is True
+    from .account_health import colab_account_eligibility
+    from .repository import GpuCredentialRow, Repository
+
+    credentials = [Repository._row(item) for item in session.scalars(
+        select(GpuCredentialRow).where(GpuCredentialRow.owner_id == owner_id)
+    )]
+    return colab_account_eligibility(Repository._row(row), credentials, allow_test_stub=True)[0]
+
+
+def _select_recovery_account(repo, session, owner, account_id, automatic, pool, now):
+    if not automatic or _account_available_in_tx(session, owner, account_id):
+        return None
+    from .account_health import account_credential, colab_account_eligibility, is_drive_account_usable
+    from .repository import GpuCredentialRow
+
+    rows = {row.id: repo._row(row) for row in session.scalars(select(GpuAccountRow).where(GpuAccountRow.owner_id == owner))}
+    credentials = [repo._row(row) for row in session.scalars(select(GpuCredentialRow).where(GpuCredentialRow.owner_id == owner))]
+    guard = CuGuardService(repo, lambda: now).state_in(session, owner, fail_closed_on_sample_error=True)
+    blocked = {row["account_id"] for row in guard.get("hard_tripped_accounts", [])}
+    for ident, row in sorted(rows.items()):
+        if ident in blocked or not colab_account_eligibility(row, credentials)[0]:
+            continue
+        drive_id = row.get("drive_account_id") or ident
+        if pool == POOL_NATIVE:
+            drive = rows.get(drive_id)
+            if not drive or not is_drive_account_usable(drive, drive_credential=account_credential(drive, "drive", credentials))[0]:
+                continue
+        return {"account_id": ident, "account_alias_snapshot": row.get("alias"),
+                **({"drive_account_id": drive_id} if pool == POOL_NATIVE else {})}
+    return None
 
 
 def _workflow_eligible_in_tx(session, owner_id: str, workflow_id: str | None, workflow_key: str | None, workflow_version: Any) -> dict | None:
@@ -948,6 +974,16 @@ def on_runtime_reclaimed_in_tx(
         ):
             return None
 
+    from .allocation_retry import is_auto_account_job
+
+    source_job = interrupted_job_row or (session.get(GpuJobRow, snapshot["owner_job_id"]) if snapshot.get("owner_job_id") else None)
+    automatic = bool((existing_plan or {}).get("auto_select_account")) if existing_plan else bool(
+        source_job and source_job.owner_id == owner_id and is_auto_account_job(source_job.data or {})
+    )
+    replacement = _select_recovery_account(repo, session, owner_id, account_id, automatic, pool, checked_at)
+    if replacement:
+        account_id = replacement["account_id"]
+
     # Check if this instance is even a candidate before persisting anything.
     eligible, code, reason_msg = evaluate_recovery_eligibility_in_tx(
         repo,
@@ -1080,6 +1116,8 @@ def on_runtime_reclaimed_in_tx(
         "account_id": account_id,
         "account_alias_snapshot": snapshot.get("account_alias_snapshot") or (existing_plan or {}).get("account_alias_snapshot"),
         "drive_account_id": snapshot.get("drive_account_id") or (existing_plan or {}).get("drive_account_id"),
+        "auto_select_account": automatic,
+        **(replacement or {}),
         "requested_spec": requested_spec or (existing_plan or {}).get("requested_spec"),
         "retention_mode": effective_retention,
         "retain_idle_minutes": retain_idle_minutes or (existing_plan or {}).get("retain_idle_minutes"),
@@ -2472,6 +2510,13 @@ def _advance_scheduled(
                     save_plan_in_tx(session, owner_id, fresh)
                     return True
 
+                replacement = _select_recovery_account(
+                    repo, session, owner_id, fresh.get("account_id"), fresh.get("auto_select_account"),
+                    fresh.get("pool"), now,
+                )
+                if replacement:
+                    fresh.update(replacement)
+                    save_plan_in_tx(session, owner_id, fresh)
                 eligible, code, msg = evaluate_recovery_eligibility_in_tx(
                     repo,
                     session,
@@ -2541,6 +2586,12 @@ def _advance_scheduled(
                         fresh["updated_at"] = now
                         save_plan_in_tx(session, owner_id, fresh)
                         return True
+                    if fresh.get("auto_select_account"):
+                        account_id = fresh.get("account_id")
+                        jdata.update(account_id=account_id, requested_account_id=account_id,
+                                     account_alias_snapshot=fresh.get("account_alias_snapshot"))
+                        jdata["execution_policy"] = {**(jdata.get("execution_policy") or {}), "account_id": account_id}
+                        job_row.account_id = account_id
                     jdata["recovery_hold"] = False
                     jdata["retry_not_before_epoch"] = 0
                     jdata["recovery_generation"] = int(fresh.get("rounds_used") or 0) + 1

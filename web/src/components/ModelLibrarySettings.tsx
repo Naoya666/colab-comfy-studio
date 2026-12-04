@@ -9,6 +9,9 @@ export type ModelStorageAccountOption = {
   id?: string;
   account_id?: string;
   alias?: string;
+  archived?: boolean;
+  enabled?: boolean;
+  authorization?: { colab?: { connected?: boolean } };
 };
 
 const SOURCE_META = [
@@ -302,6 +305,9 @@ function ModelTransferSettingsPanel({
   const [smallEnabled, setSmallEnabled] = useState(false);
   const [thresholdText, setThresholdText] = useState('200');
   const [accountId, setAccountId] = useState('');
+  const accountReady = (account: ModelStorageAccountOption) => !account.archived && account.enabled !== false && account.authorization?.colab?.connected !== false;
+  const invalidTransferBinding = accounts.length > 0 && Boolean(accountId && !accounts.some(account =>
+    (account.account_id || account.id) === accountId && accountReady(account)));
   const [saved, setSaved] = useState<ModelTransferSettings>(DEFAULT_TRANSFER_SETTINGS);
   const [loading, setLoading] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -469,13 +475,15 @@ function ModelTransferSettingsPanel({
               }}
             >
               <option value="">自动选择（优先空闲 Colab 账号）</option>
-              {accounts.map((a) => (
+              {invalidTransferBinding && <option value={accountId}>{accounts.find(account => (account.account_id || account.id) === accountId)?.alias || accountId}（不可用）</option>}
+              {accounts.filter(accountReady).map((a) => (
                 <option key={a.account_id || a.id} value={a.account_id || a.id}>
                   {a.alias || a.account_id || a.id}
                 </option>
               ))}
             </select>
           </label>
+          {invalidTransferBinding && <p className="status error" role="alert">下载专用账号不可用。请选择健康账号，或<button type="button" className="button secondary" onClick={() => setAccountId('')}>跟随自动账号池</button></p>}
         </>
       ) : (
         <p className="muted small">

@@ -546,6 +546,9 @@ export function CreationApiPage({ accounts, projects = [], onProjectsRefresh }: 
           retainIdleMinutes: draft.retain_idle_minutes }} accounts={accounts} instances={[]} provider="colab" showInstances={false}
           onChange={value => setDraft({ ...draft, account_id: value.accountId, lifecycle: value.lifecycle,
             retain_idle_minutes: value.retainIdleMinutes })} />
+        {draft.account_id && !accounts.some(account => account.account_id === draft.account_id && !account.archived
+          && account.enabled !== false && account.authorization?.colab?.connected !== false) &&
+          <p className="status error" role="alert">默认算力账号不可用。请选择健康账号，或<button type="button" className="button secondary" onClick={() => setDraft({ ...draft, account_id: null })}>跟随自动账号池</button></p>}
         <WorkflowGpuSelection manifest={null} accountId={draft.account_id} value={draft.gpu}
           onChange={gpu => { if (gpu) setDraft({ ...draft, gpu }); }} label="默认 GPU（仅新开机生效）" requireSelection />
         <p className="muted small">

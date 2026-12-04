@@ -149,6 +149,16 @@ EVENT_CATALOG: tuple[dict[str, Any], ...] = (
 EVENT_META: dict[str, dict[str, Any]] = {item["key"]: item for item in EVENT_CATALOG}
 DEFAULT_EVENT_FLAGS: dict[str, bool] = {item["key"]: bool(item["default"]) for item in EVENT_CATALOG}
 
+_EVENT_PREFERENCES = {
+    "account_auth_revoked": ("account_fatal", "P0"),
+    "account_reauth_policy": ("account_fatal", "P1"),
+    "oauth_client_misconfigured": ("account_fatal", "P0"),
+    "instance_auth_lost": ("cleanup_failed", "P0"),
+}
+for _key, (_preference, _priority) in _EVENT_PREFERENCES.items():
+    EVENT_META[_key] = {**EVENT_META[_preference], "key": _key, "priority": _priority}
+
+
 _PRIORITY_BADGE = {
     "P0": "🚨 [紧急]",
     "P1": "🔔 [通知]",
@@ -546,7 +556,8 @@ def enqueue_in_tx(
             cfg = load_config_in_tx(session, owner_id)
             if not cfg["enabled"] or not cfg.get("encrypted_bot_token") or not cfg.get("chat_id"):
                 return None
-            if not cfg["events"].get(event_key, DEFAULT_EVENT_FLAGS.get(event_key, False)):
+            preference = _EVENT_PREFERENCES.get(event_key, (event_key, None))[0]
+            if not cfg["events"].get(preference, DEFAULT_EVENT_FLAGS.get(preference, False)):
                 return None
 
             ts = float(time.time() if now is None else now)

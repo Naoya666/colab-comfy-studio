@@ -1540,6 +1540,8 @@ export default function App() {
             jobs={jobs}
             usage={usage}
             workflows={workflows}
+            accounts={accounts}
+            onOpenAccounts={() => navigate('设置')}
             onToggle={toggleGpuStatus}
             onClose={() => setShowGpuStatus(false)}
             onAction={handleGpuStatusAction}

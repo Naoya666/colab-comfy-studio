@@ -158,7 +158,7 @@ def _make_repo(tmp_path: Path) -> Repository:
     return Repository(store)
 
 
-def _seed_account(repo: Repository, owner: str = "owner-1", account_id: str = ACC1, alias: str = "主号") -> dict:
+def _seed_account(repo: Repository, owner: str = "owner-1", account_id: str = ACC1, alias: str = "主号", *, with_drive: bool = True) -> dict:
     from app.security import encrypt_secret
 
     acc = repo.create(
@@ -189,7 +189,20 @@ def _seed_account(repo: Repository, owner: str = "owner-1", account_id: str = AC
             "scopes": ["https://www.googleapis.com/auth/colaboratory"],
         },
     )
+    if with_drive:
+        _seed_drive(repo, owner, account_id)
     return acc
+
+
+
+def _seed_drive(repo, owner, account_id):
+    from app.security import encrypt_secret
+
+    repo.create("credentials", owner, {
+        "provider": "google", "purpose": "drive", "account_id": account_id,
+        "encrypted_refresh_token": encrypt_secret("fake-drive-refresh-token"),
+        "scope": "https://www.googleapis.com/auth/drive.file",
+    })
 
 
 def _seed_published_workflow(repo: Repository, owner: str = "owner-1", wf_id: str = "wf-1", key: str = "txt2img", version: int = 1) -> dict:
@@ -1284,7 +1297,7 @@ def test_workspace_mutual_exclusion_api_and_manual_start_override(tmp_path, monk
     repo = _make_repo(tmp_path)
     clock = FakeClock()
     _seed_project(repo)
-    _seed_account(repo)
+    _seed_account(repo, with_drive=False)
 
     gid = "rec-nativews01"
     recovery.save_plan(repo, "owner-1", {
@@ -1354,6 +1367,7 @@ def test_workspace_mutual_exclusion_api_and_manual_start_override(tmp_path, monk
         "state": "scheduled", "account_id": ACC1, "requested_spec": SPEC_L4,
         "hard_deadline_at": clock() + 3600, "rounds_used": 0, "max_rounds": 3,
     })
+    _seed_drive(repo, "owner-1", ACC1)
     manual_job = native.admit(repo, "owner-1", {"account_id": ACC1, "spec": {"key": SPEC_L4}}, "manual-idem-1")
     assert manual_job["id"]
     assert recovery.get_plan(repo, "owner-1", gid2)["state"] == "cancelled"

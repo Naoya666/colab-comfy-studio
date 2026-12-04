@@ -66,7 +66,11 @@ GLOBAL_FATAL_CODES = frozenset({
     "creation_lease_unavailable",
 })
 
-ACCOUNT_FATAL_CODES = frozenset({
+CREDENTIAL_FATAL_CODES = frozenset({
+    "colab_auth_revoked", "colab_reauth_required", "colab_client_misconfigured",
+    "ACCOUNT_COLAB_REAUTH_REQUIRED", "ACCOUNT_ARCHIVED", "OAUTH_CLIENT_MISCONFIGURED",
+})
+ACCOUNT_FATAL_CODES = CREDENTIAL_FATAL_CODES | frozenset({
     "colab_auth_failed",
     "colab_quota_exceeded",
     "CU_BALANCE_FLOOR_REACHED",
@@ -360,6 +364,12 @@ def _account_row_usable(row: GpuAccountRow, owner_id: str, project_id: str | Non
     if row.owner_id != owner_id:
         return False
     data = row.data or {}
+    from .account_health import is_colab_account_schedulable
+
+    if data.get("archived"):
+        return False
+    if data.get("colab_auth_state") is not None:
+        return is_colab_account_schedulable(data, project_id=project_id)[0]
     status = data.get("auth_status", data.get("status", data.get("connection_status", "connected")))
     connected = data.get("connected", status == "connected")
     if connected is not True or data.get("enabled", True) is not True or data.get("disabled", False) is True:
@@ -378,19 +388,19 @@ def _account_row_usable(row: GpuAccountRow, owner_id: str, project_id: str | Non
 def _colab_connected_account_ids_in_tx(session, owner_id: str) -> set[str] | None:
     """Return set of account_ids with live Colab credentials, or None if no Colab creds exist in DB (test stub mode)."""
     rows = session.scalars(select(GpuCredentialRow).where(GpuCredentialRow.owner_id == owner_id)).all()
-    colab_rows = [r for r in rows if (r.data or {}).get("purpose") == "colab"]
-    if not colab_rows:
-        return None
-    connected: set[str] = set()
-    for r in colab_rows:
-        data = r.data or {}
-        if data.get("revoked"):
-            continue
-        if data.get("encrypted_refresh_token"):
-            aid = r.account_id or data.get("account_id")
-            if isinstance(aid, str) and aid:
-                connected.add(aid)
-    return connected
+    from .account_health import credential_state
+    from .accounts import AccountService
+
+    if not rows:
+        import os
+
+        if os.getenv("PYTEST_CURRENT_TEST") or os.getenv("STUDIO_OFFLINE_TEST") == "1":
+            return None
+    return {
+        row.account_id or (row.data or {}).get("account_id") or AccountService.default_account_id(owner_id)
+        for row in rows
+        if (row.data or {}).get("purpose") == "colab" and credential_state("colab", row.data)[0] == "healthy"
+    }
 
 
 def _resolve_candidate_accounts_in_tx(
@@ -941,7 +951,7 @@ def maybe_defer_allocation_retry(
                     "code": str(err_code or "account_fatal"),
                     "reason": str(err_msg or "账号异常"),
                 }
-                if err_code != "CU_BALANCE_FLOOR_REACHED":
+                if err_code not in CREDENTIAL_FATAL_CODES | {"CU_BALANCE_FLOOR_REACHED"}:
                     from app import telegram_notify
 
                     telegram_notify.notify_account_fatal(
