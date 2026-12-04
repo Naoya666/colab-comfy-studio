@@ -527,6 +527,32 @@ export interface CuDailyPage {
   limit: number;
   offset: number;
 }
+export type CuBreakdownGroupBy = 'account' | 'gpu';
+export interface CuBreakdownSeries {
+  key: string;
+  label: string;
+  actual_cu: number;
+  sessions: number;
+  duration_minutes: number;
+  share: number;
+  values: number[];
+  drillable: boolean;
+  archived: boolean;
+}
+export interface CuBreakdownResponse {
+  group_by: CuBreakdownGroupBy;
+  granularity: 'hour' | 'day';
+  range_start: string;
+  range_end: string;
+  clipped: boolean;
+  buckets: string[];
+  series: CuBreakdownSeries[];
+  total_actual_cu: number;
+  total_sessions: number;
+  total_duration_minutes: number;
+  ledger_total_cu: number;
+  unattributed_cu: number;
+}
 export interface CcuBalance {
   usable_balance?: number | null;
   stale_balance?: number | null;
@@ -941,6 +967,8 @@ export function getCuSessions({
   date,
   startDate,
   endDate,
+  accountId,
+  gpuLabel,
   hideZeroClosed,
   limit,
   offset,
@@ -949,6 +977,8 @@ export function getCuSessions({
   date?: string;
   startDate?: string;
   endDate?: string;
+  accountId?: string;
+  gpuLabel?: string;
   hideZeroClosed?: boolean;
   limit: number;
   offset: number;
@@ -957,6 +987,8 @@ export function getCuSessions({
   if (date) query.set('date', date);
   if (startDate) query.set('start_date', startDate);
   if (endDate) query.set('end_date', endDate);
+  if (accountId) query.set('account_id', accountId);
+  if (gpuLabel) query.set('gpu_label', gpuLabel);
   if (hideZeroClosed) query.set('hide_zero_closed', 'true');
   return apiFetch<CuSessionsPage>(`/api/gpu/cu/sessions?${query}`, { cache: 'no-store', signal });
 }
@@ -975,6 +1007,20 @@ export function getCuDaily({
   if (startDate) query.set('start_date', startDate);
   if (endDate) query.set('end_date', endDate);
   return apiFetch<CuDailyPage>(`/api/gpu/cu/daily?${query}`, { cache: 'no-store', signal });
+}
+export function getCuBreakdown({
+  groupBy,
+  startDate,
+  endDate,
+}: {
+  groupBy: CuBreakdownGroupBy;
+  startDate?: string;
+  endDate?: string;
+}, signal?: AbortSignal) {
+  const query = new URLSearchParams({ group_by: groupBy });
+  if (startDate) query.set('start_date', startDate);
+  if (endDate) query.set('end_date', endDate);
+  return apiFetch<CuBreakdownResponse>(`/api/gpu/cu/breakdown?${query}`, { cache: 'no-store', signal });
 }
 export const queryCcuBalance = () => apiFetch<CcuBalance>('/api/gpu/compute/cu-balance', { cache: 'no-store' }, 60000);
 export const getGpuSettings = () => apiFetch<GpuSettings>('/api/gpu/settings');

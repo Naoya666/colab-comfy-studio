@@ -958,6 +958,8 @@ def sessions_page(
     start_date=None,
     end_date=None,
     kind="all",
+    account_id=None,
+    gpu_label=None,
     hide_zero_closed=False,
     limit=10,
     offset=0,
@@ -967,6 +969,7 @@ def sessions_page(
     model = GpuInstanceUsageSegmentRow
     kind_col = model.data["session_kind"].as_string()
     day_col = model.data["local_date"].as_string()
+    gpu_col = model.data["gpu_label"].as_string()
     conditions = [
         model.owner_id == owner, kind_col.is_not(None),
         model.state.in_(("open",) if active else ("closed", "reconciling")),
@@ -979,6 +982,10 @@ def sessions_page(
         conditions.append(day_col <= end_date)
     if kind != "all":
         conditions.append(kind_col == kind)
+    if account_id:
+        conditions.append(model.account_id == account_id)
+    if gpu_label:
+        conditions.append(gpu_col == gpu_label)
     if hide_zero_closed and not active:
         conditions.append(
             or_(
@@ -1109,6 +1116,281 @@ def daily_history_page(repo, owner, *, start_date=None, end_date=None, limit=10,
         "total_sessions": sum(int(entry.get("sessions") or 0) for entry in entries),
         "limit": limit,
         "offset": offset,
+    }
+
+
+def _prorate_session_to_hours(
+    target_day: str,
+    started_at: float,
+    ended_at: float,
+    actual_cu: float,
+    tz: ZoneInfo,
+) -> dict[str, float]:
+    """Prorate one session's CU across the 24 hourly buckets of `target_day` by overlap seconds."""
+    if actual_cu <= 0.0:
+        return {}
+    day_obj = date.fromisoformat(target_day)
+    day_start = datetime(day_obj.year, day_obj.month, day_obj.day, tzinfo=tz).timestamp()
+    overlaps: list[tuple[int, float]] = []
+    seg_start = float(started_at)
+    seg_end = max(seg_start, float(ended_at))
+    if seg_end > seg_start:
+        for hour in range(24):
+            h_start = day_start + hour * 3600.0
+            h_end = h_start + 3600.0
+            ov = min(seg_end, h_end) - max(seg_start, h_start)
+            if ov > 0.0:
+                overlaps.append((hour, ov))
+    if not overlaps:
+        dt = datetime.fromtimestamp(seg_start, tz)
+        return {f"{dt.hour:02d}:00": actual_cu}
+    total_ov = sum(ov for _, ov in overlaps)
+    if total_ov <= 0.0:
+        return {f"{overlaps[0][0]:02d}:00": actual_cu}
+    return {f"{hour:02d}:00": actual_cu * (ov / total_ov) for hour, ov in overlaps}
+
+
+def breakdown_summary(
+    repo,
+    owner,
+    *,
+    group_by: str = "account",
+    start_date: str | None = None,
+    end_date: str | None = None,
+    max_days: int = 45,
+    now: float | None = None,
+):
+    """Aggregate CU spend over time by account (ledger-first) or GPU (managed sessions)."""
+    if group_by not in {"account", "gpu"}:
+        group_by = "account"
+    tz = ZoneInfo(settings.studio_timezone)
+    moment = time.time() if now is None else float(now)
+    today = local_date(moment)
+    is_single_day = bool(start_date and end_date and start_date == end_date)
+    granularity = "hour" if is_single_day else "day"
+
+    rows = repo.list("usage", owner)
+    totals: dict[str, dict[str, Any]] = {}
+    bucket_values: dict[str, dict[str, float]] = {}
+    observed_days: set[str] = set()
+    ledger_total_cu = 0.0
+    account_meta: dict[str, dict[str, Any]] = {}
+
+    def ensure_item(key: str) -> dict[str, Any]:
+        return totals.setdefault(key, {"actual_cu": 0.0, "sessions": 0, "duration_minutes": 0.0})
+
+    def add_bucket(key: str, bucket: str, units: float) -> None:
+        if units <= 0.0:
+            return
+        series_map = bucket_values.setdefault(key, {})
+        series_map[bucket] = series_map.get(bucket, 0.0) + units
+
+    with repo.store.db_lock(), repo.store.Session() as session:
+        for acct in session.scalars(select(GpuAccountRow).where(GpuAccountRow.owner_id == owner)):
+            adata = acct.data or {}
+            label = (
+                (adata.get("alias") or "").strip()
+                or (adata.get("email") or "").strip()
+                or acct.id[:8]
+            )
+            archived = bool(adata.get("archived") or adata.get("disabled") or adata.get("enabled") is False)
+            account_meta[acct.id] = {"label": label, "archived": archived}
+
+        cutover = setting(session, "cu-ledger-cutover").get("epoch")
+        ledger = GpuCcuLedgerRow
+        ledger_conds = [ledger.owner_id == owner, ledger.state == "spend"]
+        if start_date:
+            padded_start = _shift_iso_date(start_date, -1) or start_date
+            ledger_conds.append(ledger.local_date >= padded_start)
+        if end_date:
+            padded_end = _shift_iso_date(end_date, 1) or end_date
+            ledger_conds.append(ledger.local_date <= padded_end)
+
+        for row in session.scalars(select(ledger).where(*ledger_conds)):
+            day = _ledger_effective_day(row)
+            if start_date and day < start_date:
+                continue
+            if end_date and day > end_date:
+                continue
+            units = max(0.0, float((row.data or {}).get("delta_spent") or 0.0))
+            if units <= 0.0:
+                continue
+            observed_days.add(day)
+            ledger_total_cu += units
+            if group_by == "account":
+                key = row.account_id or "__unknown__"
+                ensure_item(key)["actual_cu"] += units
+                if granularity == "hour":
+                    sampled = (row.data or {}).get("sampled_at")
+                    if isinstance(sampled, (int, float)) and not isinstance(sampled, bool):
+                        hour_key = f"{datetime.fromtimestamp(float(sampled), tz).hour:02d}:00"
+                    else:
+                        hour_key = "00:00"
+                    add_bucket(key, hour_key, units)
+                else:
+                    add_bucket(key, day, units)
+
+        for row in rows:
+            if row.get("mock") or row.get("simulated") or row.get("provider") == "mock" or row.get("units_actual") is None:
+                continue
+            row_moment = row.get("created_epoch") or row.get("stopped_at")
+            if row_moment is None:
+                parsed_dt = datetime.fromisoformat(row["created_at"])
+                if parsed_dt.tzinfo is None:
+                    parsed_dt = parsed_dt.replace(tzinfo=timezone.utc)
+                row_moment = parsed_dt.timestamp()
+            if cutover is None or row_moment < cutover:
+                day = local_date(row_moment)
+                if start_date and day < start_date:
+                    continue
+                if end_date and day > end_date:
+                    continue
+                units = max(0.0, float(row["units_actual"]))
+                if units <= 0.0:
+                    continue
+                observed_days.add(day)
+                ledger_total_cu += units
+                if group_by == "account":
+                    key = row.get("account_id") or "__legacy__"
+                    ensure_item(key)["actual_cu"] += units
+                    if granularity == "hour":
+                        hour_key = f"{datetime.fromtimestamp(float(row_moment), tz).hour:02d}:00"
+                        add_bucket(key, hour_key, units)
+                    else:
+                        add_bucket(key, day, units)
+
+        segments = GpuInstanceUsageSegmentRow
+        day_col = segments.data["local_date"].as_string()
+        seg_conds = [
+            segments.owner_id == owner,
+            segments.state.in_(("open", "reconciling", "closed")),
+            segments.data["session_kind"].as_string().is_not(None),
+        ]
+        if start_date:
+            seg_conds.append(day_col >= start_date)
+        if end_date:
+            seg_conds.append(day_col <= end_date)
+
+        for seg in session.scalars(select(segments).where(*seg_conds)):
+            data = seg.data or {}
+            seg_day = data.get("local_date")
+            if not seg_day:
+                continue
+            observed_days.add(seg_day)
+            started_at = float(data.get("started_at") or moment)
+            if seg.state == "open":
+                duration_min = max(0.0, moment - started_at) / 60.0
+                ended_at = moment
+            else:
+                duration_min = max(0.0, float(data.get("duration_minutes") or data.get("elapsed_minutes") or 0.0))
+                ended_at = float(data.get("ended_at") or (started_at + duration_min * 60.0))
+            seg_cu = max(0.0, float(data.get("actual_cu") or 0.0))
+
+            if group_by == "account":
+                key = seg.account_id or "__unknown__"
+                item = ensure_item(key)
+                item["sessions"] += 1
+                item["duration_minutes"] += duration_min
+            else:
+                key = str(data.get("gpu_label") or "未知规格")
+                item = ensure_item(key)
+                item["actual_cu"] += seg_cu
+                item["sessions"] += 1
+                item["duration_minutes"] += duration_min
+                if granularity == "hour" and start_date:
+                    for h_bucket, h_cu in _prorate_session_to_hours(start_date, started_at, ended_at, seg_cu, tz).items():
+                        add_bucket(key, h_bucket, h_cu)
+                else:
+                    add_bucket(key, seg_day, seg_cu)
+
+    # Build ordered buckets for the chart axis.
+    if granularity == "hour" and start_date and end_date:
+        range_start = start_date
+        range_end = end_date
+        clipped = False
+        buckets = [f"{h:02d}:00" for h in range(24)]
+    else:
+        sorted_days = sorted(observed_days)
+        range_end = end_date or (
+            max(sorted_days[-1], today) if sorted_days else today
+        )
+        range_start = start_date or (
+            sorted_days[0] if sorted_days else (_shift_iso_date(range_end, -6) or range_end)
+        )
+        if not start_date and not end_date:
+            span_all = (date.fromisoformat(range_end) - date.fromisoformat(range_start)).days + 1
+            if span_all < 7:
+                range_start = _shift_iso_date(range_end, -6) or range_start
+        span_days = (date.fromisoformat(range_end) - date.fromisoformat(range_start)).days + 1
+        if span_days > max_days:
+            chart_start = _shift_iso_date(range_end, -(max_days - 1)) or range_start
+            clipped = True
+        else:
+            chart_start = range_start
+            clipped = False
+        chart_span = (date.fromisoformat(range_end) - date.fromisoformat(chart_start)).days + 1
+        buckets = [
+            _shift_iso_date(chart_start, idx)
+            for idx in range(max(1, chart_span))
+        ]
+        buckets = [b for b in buckets if b]
+
+    def resolve_label(key: str) -> tuple[str, bool, bool]:
+        if group_by == "gpu":
+            return key, True, False
+        if key == "__legacy__":
+            return "迁移前历史", False, False
+        if key == "__unknown__":
+            return "未关联账号", False, False
+        meta = account_meta.get(key)
+        if meta:
+            return meta["label"], True, meta["archived"]
+        return key[:8], True, True
+
+    total_actual_cu = round(sum(item["actual_cu"] for item in totals.values()), 6)
+    total_sessions = sum(int(item["sessions"]) for item in totals.values())
+    total_duration_minutes = round(sum(item["duration_minutes"] for item in totals.values()), 2)
+
+    series = []
+    for key, item in totals.items():
+        if item["actual_cu"] <= 0.0 and item["sessions"] <= 0:
+            continue
+        label, drillable, archived = resolve_label(key)
+        values = [round(bucket_values.get(key, {}).get(b, 0.0), 6) for b in buckets]
+        cu_val = round(item["actual_cu"], 6)
+        series.append({
+            "key": key,
+            "label": label,
+            "actual_cu": cu_val,
+            "sessions": int(item["sessions"]),
+            "duration_minutes": round(item["duration_minutes"], 2),
+            "share": round(cu_val / total_actual_cu, 6) if total_actual_cu > 0 else 0.0,
+            "values": values,
+            "drillable": drillable,
+            "archived": archived,
+        })
+
+    series.sort(key=lambda s: (-s["actual_cu"], -s["sessions"], s["label"]))
+    ledger_total_rounded = round(ledger_total_cu, 6)
+    unattributed_cu = 0.0
+    if group_by == "gpu":
+        diff = round(ledger_total_rounded - total_actual_cu, 6)
+        if diff > 0.01:
+            unattributed_cu = diff
+
+    return {
+        "group_by": group_by,
+        "granularity": granularity,
+        "range_start": range_start,
+        "range_end": range_end,
+        "clipped": clipped,
+        "buckets": buckets,
+        "series": series,
+        "total_actual_cu": total_actual_cu,
+        "total_sessions": total_sessions,
+        "total_duration_minutes": total_duration_minutes,
+        "ledger_total_cu": ledger_total_rounded,
+        "unattributed_cu": unattributed_cu,
     }
 
 

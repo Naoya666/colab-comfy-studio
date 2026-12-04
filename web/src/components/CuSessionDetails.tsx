@@ -1,9 +1,13 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Calendar, ChevronDown, ChevronRight, RotateCcw } from 'lucide-react';
+import { Calendar, ChevronDown, ChevronRight, RotateCcw, X } from 'lucide-react';
 import {
   apiMessage,
+  getCuBreakdown,
   getCuDaily,
   getCuSessions,
+  type CuBreakdownGroupBy,
+  type CuBreakdownResponse,
+  type CuBreakdownSeries,
   type CuDailyEntry,
   type CuDailyPage,
   type CuSession,
@@ -11,6 +15,7 @@ import {
   type GpuUsage,
 } from '../lib/gpu-api';
 import { cuNumber, formatDateTime } from '../lib/ui-helpers';
+import { CuBreakdownChart, getBreakdownSeriesColor } from './CuBreakdownChart';
 import { CuDailyChart } from './CuDailyChart';
 import { Card, Segmented } from './ui';
 import styles from '../gpu.module.css';
@@ -356,29 +361,56 @@ function SessionLine({
   );
 }
 
+function formatDurationSummary(minutes: number): string {
+  if (!Number.isFinite(minutes) || minutes <= 0) return '0 分钟';
+  if (minutes >= 60) return `${(minutes / 60).toFixed(1)} 小时`;
+  return `${minutes.toFixed(1)} 分钟`;
+}
+
+function formatSharePct(share: number): string {
+  const pct = share * 100;
+  if (pct <= 0) return '0%';
+  if (pct < 0.1) return '<0.1%';
+  return pct >= 10 ? `${pct.toFixed(1)}%` : `${pct.toFixed(1)}%`;
+}
+
 type CuPageQuery = {
   kind: CuSessionKind | 'all';
   startDate: string;
   endDate: string;
+  accountId?: string;
+  gpuLabel?: string;
   hideZeroClosed?: boolean;
   offset: number;
 };
 
 function useCuPage<T extends { total: number }>(
   load: (query: CuPageQuery & { limit: number }, signal: AbortSignal) => Promise<T>,
-  { kind, startDate, endDate, hideZeroClosed = false, offset }: CuPageQuery,
+  { kind, startDate, endDate, accountId = '', gpuLabel = '', hideZeroClosed = false, offset }: CuPageQuery,
   enabled: boolean,
   refreshKey: string,
   setOffset: (offset: number) => void,
 ) {
-  const key = `${kind}:${startDate}:${endDate}:${hideZeroClosed ? 1 : 0}:${offset}`;
+  const key = `${kind}:${startDate}:${endDate}:${accountId}:${gpuLabel}:${hideZeroClosed ? 1 : 0}:${offset}`;
   const [result, setResult] = useState<{ key: string; page?: T; loading: boolean; error?: string }>();
 
   useEffect(() => {
     if (!enabled) return;
     const controller = new AbortController();
     setResult(previous => ({ key, page: previous?.key === key ? previous.page : undefined, loading: true }));
-    void load({ kind, startDate, endDate, hideZeroClosed, offset, limit: PAGE_SIZE }, controller.signal).then(
+    void load(
+      {
+        kind,
+        startDate,
+        endDate,
+        accountId: accountId || undefined,
+        gpuLabel: gpuLabel || undefined,
+        hideZeroClosed,
+        offset,
+        limit: PAGE_SIZE,
+      },
+      controller.signal,
+    ).then(
       (page) => {
         if (controller.signal.aborted) return;
         if (offset > 0 && offset >= page.total) {
@@ -394,18 +426,23 @@ function useCuPage<T extends { total: number }>(
       },
     );
     return () => controller.abort();
-  }, [enabled, load, key, kind, startDate, endDate, hideZeroClosed, offset, refreshKey, setOffset]);
+  }, [enabled, load, key, kind, startDate, endDate, accountId, gpuLabel, hideZeroClosed, offset, refreshKey, setOffset]);
 
   const current = enabled && result?.key === key ? result : undefined;
   return { page: current?.page, loading: enabled && (current?.loading ?? true), error: current?.error };
 }
 
 export function CuSessionDetails({ usage }: { usage: GpuUsage | null }) {
-  const [tab, setTab] = useState<'sessions' | 'daily'>('sessions');
+  const [tab, setTab] = useState<'sessions' | 'daily' | 'breakdown'>('sessions');
   const today = usage?.local_date || localTodayFallback();
   const initial7d = useMemo(() => presetDates(localTodayFallback(), '7d'), []);
   const default7d = useMemo(() => presetDates(today, '7d'), [today]);
   const tzNote = usage?.timezone ? `按 ${usage.timezone} 自然日` : '';
+
+  const connectedAccountCount = useMemo(
+    () => (usage?.accounts || []).filter(a => a.colab_connected !== false).length,
+    [usage?.accounts],
+  );
 
   const accountAliasMap = useMemo(() => {
     const colabAccounts = (usage?.accounts || []).filter(a => a.colab_connected !== false);
@@ -418,6 +455,8 @@ export function CuSessionDetails({ usage }: { usage: GpuUsage | null }) {
 
   // Tab 1: sessions filter + pagination state (defaults to trailing 7 days, hiding settled 0 CU rows)
   const [kind, setKind] = useState<CuSessionKind | 'all'>('all');
+  const [accountFilter, setAccountFilter] = useState<{ id: string; label: string } | null>(null);
+  const [gpuFilter, setGpuFilter] = useState<string | null>(null);
   const [hideZeroClosed, setHideZeroClosed] = useState(true);
   const [startDate, setStartDate] = useState(initial7d.start);
   const [endDate, setEndDate] = useState(initial7d.end);
@@ -434,11 +473,22 @@ export function CuSessionDetails({ usage }: { usage: GpuUsage | null }) {
   }, [sessionRangeTouched, usage?.local_date]);
 
   const sessionRangeInvalid = Boolean(startDate && endDate && startDate > endDate);
-  const useRecent = !startDate && !endDate && kind === 'all' && !hideZeroClosed && offset === 0;
-  const sessionModified = kind !== 'all' || !hideZeroClosed || startDate !== default7d.start || endDate !== default7d.end;
+  const useRecent = !startDate && !endDate && kind === 'all' && !accountFilter && !gpuFilter && !hideZeroClosed && offset === 0;
+  const sessionModified = kind !== 'all' || Boolean(accountFilter) || Boolean(gpuFilter) || !hideZeroClosed || startDate !== default7d.start || endDate !== default7d.end;
   const { page: sessionPage, loading: sessionLoading, error: sessionRequestError } = useCuPage(
-    getCuSessions, { kind, startDate, endDate, hideZeroClosed, offset },
-    tab === 'sessions' && !useRecent && !sessionRangeInvalid, usageRefreshKey, setOffset,
+    getCuSessions,
+    {
+      kind,
+      startDate,
+      endDate,
+      accountId: accountFilter?.id,
+      gpuLabel: gpuFilter || undefined,
+      hideZeroClosed,
+      offset,
+    },
+    tab === 'sessions' && !useRecent && !sessionRangeInvalid,
+    usageRefreshKey,
+    setOffset,
   );
   const sessionError = sessionRangeInvalid ? '起始日期不能晚于终止日期' : sessionRequestError;
 
@@ -550,11 +600,110 @@ export function CuSessionDetails({ usage }: { usage: GpuUsage | null }) {
     return source.reduce((peak, entry) => Math.max(peak, entry.actual_cu || 0), 0);
   }, [chartDays, dailyRows]);
 
+  // Tab 3: breakdown by account / GPU (defaults to trailing 7 days)
+  const [groupBy, setGroupBy] = useState<CuBreakdownGroupBy>('account');
+  const [groupByTouched, setGroupByTouched] = useState(false);
+  const [breakdownStartDate, setBreakdownStartDate] = useState(initial7d.start);
+  const [breakdownEndDate, setBreakdownEndDate] = useState(initial7d.end);
+  const [breakdownRangeTouched, setBreakdownRangeTouched] = useState(false);
+
+  // Single-account setups get more value from defaulting to GPU view unless the user chose explicitly.
+  useEffect(() => {
+    if (!groupByTouched && usage?.accounts) {
+      setGroupBy(connectedAccountCount <= 1 ? 'gpu' : 'account');
+    }
+  }, [groupByTouched, usage?.accounts, connectedAccountCount]);
+
+  useEffect(() => {
+    if (!breakdownRangeTouched && usage?.local_date) {
+      const next = presetDates(usage.local_date, '7d');
+      setBreakdownStartDate(next.start);
+      setBreakdownEndDate(next.end);
+    }
+  }, [breakdownRangeTouched, usage?.local_date]);
+
+  const breakdownRangeInvalid = Boolean(breakdownStartDate && breakdownEndDate && breakdownStartDate > breakdownEndDate);
+  const breakdownModified = breakdownStartDate !== default7d.start || breakdownEndDate !== default7d.end;
+  const breakdownQueryKey = `${groupBy}:${breakdownStartDate}:${breakdownEndDate}:${usageRefreshKey}`;
+  const [breakdownState, setBreakdownState] = useState<{
+    key: string;
+    data?: CuBreakdownResponse;
+    loading: boolean;
+    error?: string;
+  }>({ key: '', loading: false });
+
+  useEffect(() => {
+    if (tab !== 'breakdown' || breakdownRangeInvalid) return;
+    const controller = new AbortController();
+    setBreakdownState((prev) => ({
+      key: breakdownQueryKey,
+      data: prev.key === breakdownQueryKey ? prev.data : undefined,
+      loading: true,
+    }));
+    void getCuBreakdown(
+      {
+        groupBy,
+        startDate: breakdownStartDate || undefined,
+        endDate: breakdownEndDate || undefined,
+      },
+      controller.signal,
+    ).then(
+      (data) => {
+        if (!controller.signal.aborted) {
+          setBreakdownState({ key: breakdownQueryKey, data, loading: false });
+        }
+      },
+      (cause) => {
+        if (!controller.signal.aborted) {
+          setBreakdownState((prev) => ({
+            ...prev,
+            loading: false,
+            error: apiMessage(cause),
+          }));
+        }
+      },
+    );
+    return () => controller.abort();
+  }, [tab, breakdownRangeInvalid, breakdownQueryKey, groupBy, breakdownStartDate, breakdownEndDate]);
+
+  const breakdownData = breakdownState.key === breakdownQueryKey ? breakdownState.data : undefined;
+  const breakdownLoading = tab === 'breakdown' && !breakdownRangeInvalid && breakdownState.loading;
+  const breakdownError = breakdownRangeInvalid
+    ? '起始日期不能晚于终止日期'
+    : (breakdownState.key === breakdownQueryKey ? breakdownState.error : undefined);
+
+  const maxBreakdownCu = useMemo(
+    () => (breakdownData?.series || []).reduce((peak, item) => Math.max(peak, item.actual_cu || 0), 0),
+    [breakdownData?.series],
+  );
+
   function drillToDate(selectedDate: string) {
     setStartDate(selectedDate);
     setEndDate(selectedDate);
     setSessionRangeTouched(true);
     setKind('all');
+    setAccountFilter(null);
+    setGpuFilter(null);
+    setOffset(0);
+    setTab('sessions');
+  }
+
+  function drillFromBreakdown(item: CuBreakdownSeries) {
+    if (!item.drillable) return;
+    setStartDate(breakdownStartDate);
+    setEndDate(breakdownEndDate);
+    setSessionRangeTouched(true);
+    setKind('all');
+    if (item.actual_cu <= 0) {
+      setHideZeroClosed(false);
+    }
+    if (groupBy === 'account') {
+      setAccountFilter({ id: item.key, label: item.label });
+      setGpuFilter(null);
+    } else {
+      setGpuFilter(item.key);
+      setAccountFilter(null);
+    }
     setOffset(0);
     setTab('sessions');
   }
@@ -573,10 +722,176 @@ export function CuSessionDetails({ usage }: { usage: GpuUsage | null }) {
         options={[
           { value: 'sessions', label: '运行会话与任务' },
           { value: 'daily', label: '按自然日汇总' },
+          { value: 'breakdown', label: '按账号 / GPU' },
         ]}
       />
 
-      {tab === 'daily' ? (
+      {tab === 'breakdown' ? (
+        <div className={styles.stack}>
+          <div className={styles.cuToolbar}>
+            <div className={styles.cuToolbarFilters}>
+              <CuDateRangePicker
+                today={today}
+                startDate={breakdownStartDate}
+                endDate={breakdownEndDate}
+                onApply={(nextStart, nextEnd) => {
+                  setBreakdownStartDate(nextStart);
+                  setBreakdownEndDate(nextEnd);
+                  setBreakdownRangeTouched(true);
+                }}
+              />
+              <div className={styles.cuDimensionSwitch} role="group" aria-label="统计维度">
+                <button
+                  type="button"
+                  className={styles.cuDimensionBtn}
+                  data-active={groupBy === 'account'}
+                  aria-pressed={groupBy === 'account'}
+                  onClick={() => {
+                    setGroupBy('account');
+                    setGroupByTouched(true);
+                  }}
+                >
+                  按账号
+                </button>
+                <button
+                  type="button"
+                  className={styles.cuDimensionBtn}
+                  data-active={groupBy === 'gpu'}
+                  aria-pressed={groupBy === 'gpu'}
+                  onClick={() => {
+                    setGroupBy('gpu');
+                    setGroupByTouched(true);
+                  }}
+                >
+                  按 GPU
+                </button>
+              </div>
+              {breakdownModified && (
+                <button
+                  type="button"
+                  className={styles.cuResetBtn}
+                  onClick={() => {
+                    setBreakdownStartDate(default7d.start);
+                    setBreakdownEndDate(default7d.end);
+                    setBreakdownRangeTouched(false);
+                  }}
+                >
+                  <RotateCcw size={13} aria-hidden />重置
+                </button>
+              )}
+            </div>
+
+            {!breakdownRangeInvalid && breakdownData && (
+              <div className={styles.cuToolbarStats} aria-label="统计结果">
+                <span className={styles.cuStatPill} data-accent="true">
+                  <small>实扣</small>
+                  <strong>{cuNumber(breakdownData.total_actual_cu)} CU</strong>
+                </span>
+                <span className={styles.cuStatPill}>
+                  <small>{groupBy === 'account' ? '账号' : '规格'}</small>
+                  <strong>{breakdownData.series.length} 个</strong>
+                </span>
+                <span className={styles.cuStatPill}>
+                  <small>开机</small>
+                  <strong>{breakdownData.total_sessions} 场</strong>
+                </span>
+                {breakdownLoading && <span className="muted small">更新中…</span>}
+              </div>
+            )}
+          </div>
+
+          {breakdownError && <p role="alert" className="status error">{breakdownError}</p>}
+
+          {!breakdownRangeInvalid && breakdownData && breakdownData.series.length > 0 && (
+            <CuBreakdownChart
+              groupBy={groupBy}
+              granularity={breakdownData.granularity}
+              buckets={breakdownData.buckets}
+              series={breakdownData.series}
+              rangeStart={breakdownData.range_start}
+              clipped={breakdownData.clipped}
+              loading={breakdownLoading}
+            />
+          )}
+
+          {!breakdownRangeInvalid && breakdownData && groupBy === 'gpu' && breakdownData.unattributed_cu > 0 && (
+            <p className={styles.cuBreakdownNote}>
+              按 GPU 统计受管会话消耗（共 {cuNumber(breakdownData.total_actual_cu)} CU）；另有{' '}
+              <strong>{cuNumber(breakdownData.unattributed_cu)} CU</strong> 账本扣费未归属到受管会话（如非受管运行时或迁移前历史），已在「按账号」与「按自然日汇总」中计入总额。
+            </p>
+          )}
+
+          {!breakdownRangeInvalid && breakdownData && breakdownData.series.length > 0 && (
+            <div className={styles.cuList}>
+              {breakdownData.series.map((item, idx) => {
+                const color = getBreakdownSeriesColor(idx);
+                const barPct = maxBreakdownCu > 0 && item.actual_cu > 0
+                  ? Math.max(3, Math.min(100, (item.actual_cu / maxBreakdownCu) * 100))
+                  : 0;
+                const inner = (
+                  <div className={styles.cuBreakdownRow}>
+                    <div className={styles.cuBreakdownLabelCol}>
+                      <span className={styles.cuBreakdownDot} style={{ background: color }} aria-hidden />
+                      <div className={styles.cuBreakdownNameWrap}>
+                        {groupBy === 'gpu' ? (
+                          <span className={styles.cuGpuBadge}>{item.label}</span>
+                        ) : (
+                          <strong className={styles.cuBreakdownName}>{item.label}</strong>
+                        )}
+                        {item.archived && <span className={styles.cuMetaTag}>已归档</span>}
+                      </div>
+                    </div>
+
+                    <div className={styles.cuBreakdownBarCol}>
+                      <div className={styles.cuDailyBarTrack} aria-hidden>
+                        <span
+                          className={styles.cuBreakdownBarFill}
+                          style={{ width: `${barPct}%`, background: color }}
+                        />
+                      </div>
+                      <span className={item.sessions > 0 ? styles.cuDailySessions : styles.cuDailySessionsZero}>
+                        {item.sessions} 场 · {formatDurationSummary(item.duration_minutes)}
+                      </span>
+                    </div>
+
+                    <div className={styles.cuBreakdownCostCol}>
+                      <strong className={item.actual_cu > 0 ? styles.cuCostValue : styles.cuCostZero}>
+                        {cuNumber(item.actual_cu)}<em> CU</em>
+                      </strong>
+                      <small className="muted">{formatSharePct(item.share)}</small>
+                    </div>
+
+                    <span className={styles.cuDailyArrow} aria-hidden>
+                      {item.drillable && <ChevronRight size={15} strokeWidth={1.7} />}
+                    </span>
+                  </div>
+                );
+
+                return item.drillable ? (
+                  <button
+                    key={item.key}
+                    type="button"
+                    className={`${styles.cuListRow} ${styles.cuListRowButton}`}
+                    title={`查看 ${item.label} 的运行会话`}
+                    onClick={() => drillFromBreakdown(item)}
+                  >
+                    {inner}
+                  </button>
+                ) : (
+                  <div key={item.key} className={styles.cuListRow}>{inner}</div>
+                );
+              })}
+            </div>
+          )}
+
+          {!breakdownRangeInvalid && breakdownData && breakdownData.series.length === 0 && !breakdownLoading && (
+            <p className="muted small">所选时间范围内暂无扣费记录。</p>
+          )}
+          {!breakdownRangeInvalid && !breakdownData && !breakdownError && (
+            <p className="muted small">正在加载维度汇总…</p>
+          )}
+        </div>
+      ) : tab === 'daily' ? (
         <div className={styles.stack}>
           <div className={styles.cuToolbar}>
             <div className={styles.cuToolbarFilters}>
@@ -770,12 +1085,42 @@ export function CuSessionDetails({ usage }: { usage: GpuUsage | null }) {
                 />
                 <span>隐藏已结算的 0 CU 会话</span>
               </label>
+              {accountFilter && (
+                <button
+                  type="button"
+                  className={styles.cuActiveFilterChip}
+                  onClick={() => {
+                    setAccountFilter(null);
+                    setOffset(0);
+                  }}
+                  title="清除账号筛选"
+                >
+                  <span>账号：{accountFilter.label}</span>
+                  <X size={12} aria-hidden />
+                </button>
+              )}
+              {gpuFilter && (
+                <button
+                  type="button"
+                  className={styles.cuActiveFilterChip}
+                  onClick={() => {
+                    setGpuFilter(null);
+                    setOffset(0);
+                  }}
+                  title="清除 GPU 筛选"
+                >
+                  <span>GPU：{gpuFilter}</span>
+                  <X size={12} aria-hidden />
+                </button>
+              )}
               {sessionModified && (
                 <button
                   type="button"
                   className={styles.cuResetBtn}
                   onClick={() => {
                     setKind('all');
+                    setAccountFilter(null);
+                    setGpuFilter(null);
                     setHideZeroClosed(true);
                     setStartDate(default7d.start);
                     setEndDate(default7d.end);

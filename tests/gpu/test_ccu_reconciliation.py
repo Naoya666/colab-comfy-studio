@@ -882,3 +882,203 @@ def test_v1beta_pending_operation_failed_absent_never_opens_cu_session(tmp_path)
     assert updated_lease["allocation_reconciliation"] == "explicit_provider_refusal"
     ccu.close_instance_session(repo, OWNER, inst["id"], clock["now"] + 5.0, "confirmed_delete")
     assert repo.list("instance_usage_segments", OWNER) == []
+
+
+def test_cu_breakdown_account_gpu_and_session_drilldown_filters(tmp_path, monkeypatch):
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    from app.common import current_user, get_store
+    from app.config import settings
+    from app.gpu.repository import GpuCcuLedgerRow, GpuInstanceUsageSegmentRow
+    from app.main import app
+    from fastapi.testclient import TestClient
+
+    repo = make_repo(tmp_path)
+    monkeypatch.setattr(settings, "studio_timezone", "Asia/Shanghai")
+    tz = ZoneInfo(settings.studio_timezone)
+
+    repo.create("accounts", OWNER, {"account_id": "acc-a", "alias": "主号A", "enabled": True}, record_id="acc-a")
+    repo.create(
+        "accounts",
+        OWNER,
+        {"account_id": "acc-b", "alias": "旧号B", "enabled": False, "archived": True},
+        record_id="acc-b",
+    )
+
+    def ts(day_str: str, hour: int, minute: int = 0) -> float:
+        y, m, d = [int(part) for part in day_str.split("-")]
+        return datetime(y, m, d, hour, minute, tzinfo=tz).timestamp()
+
+    with repo.store.db_lock(), repo.store.Session.begin() as session:
+        # Day 1 (2026-11-10): acc-a runs L4 across 10:30-11:30 (60m, 3.0 CU -> 1.5 in 10:00, 1.5 in 11:00)
+        # and acc-b runs T4 at 14:00-14:30 (30m, 1.0 CU). Also 0.5 CU unattributed ledger spend on acc-a at 16:15.
+        session.add_all(
+            [
+                GpuCcuLedgerRow(
+                    id="led-1",
+                    owner_id=OWNER,
+                    account_id="acc-a",
+                    local_date="2026-11-10",
+                    state="spend",
+                    data={"sampled_at": ts("2026-11-10", 10, 45), "delta_spent": 1.5},
+                ),
+                GpuCcuLedgerRow(
+                    id="led-2",
+                    owner_id=OWNER,
+                    account_id="acc-a",
+                    local_date="2026-11-10",
+                    state="spend",
+                    data={"sampled_at": ts("2026-11-10", 11, 20), "delta_spent": 1.5},
+                ),
+                GpuCcuLedgerRow(
+                    id="led-3",
+                    owner_id=OWNER,
+                    account_id="acc-a",
+                    local_date="2026-11-10",
+                    state="spend",
+                    data={"sampled_at": ts("2026-11-10", 16, 15), "delta_spent": 0.5},
+                ),
+                GpuCcuLedgerRow(
+                    id="led-4",
+                    owner_id=OWNER,
+                    account_id="acc-b",
+                    local_date="2026-11-10",
+                    state="spend",
+                    data={"sampled_at": ts("2026-11-10", 14, 25), "delta_spent": 1.0},
+                ),
+                GpuCcuLedgerRow(
+                    id="led-5",
+                    owner_id=OWNER,
+                    account_id="acc-b",
+                    local_date="2026-11-11",
+                    state="spend",
+                    data={"sampled_at": ts("2026-11-11", 9, 10), "delta_spent": 2.0},
+                ),
+                GpuInstanceUsageSegmentRow(
+                    id="seg-l4",
+                    owner_id=OWNER,
+                    instance_id="inst-l4",
+                    account_id="acc-a",
+                    state="closed",
+                    data={
+                        "session_kind": "native_comfy",
+                        "local_date": "2026-11-10",
+                        "started_at": ts("2026-11-10", 10, 30),
+                        "ended_at": ts("2026-11-10", 11, 30),
+                        "duration_minutes": 60.0,
+                        "gpu_label": "L4",
+                        "actual_cu": 3.0,
+                        "unit_rate": 0.05,
+                        "jobs": [],
+                        "idle_cu": 0.0,
+                    },
+                ),
+                GpuInstanceUsageSegmentRow(
+                    id="seg-t4-1",
+                    owner_id=OWNER,
+                    instance_id="inst-t4-1",
+                    account_id="acc-b",
+                    state="closed",
+                    data={
+                        "session_kind": "single_job",
+                        "local_date": "2026-11-10",
+                        "started_at": ts("2026-11-10", 14, 0),
+                        "ended_at": ts("2026-11-10", 14, 30),
+                        "duration_minutes": 30.0,
+                        "gpu_label": "T4",
+                        "actual_cu": 1.0,
+                        "unit_rate": 0.03,
+                        "jobs": [],
+                        "idle_cu": 0.0,
+                    },
+                ),
+                GpuInstanceUsageSegmentRow(
+                    id="seg-t4-2",
+                    owner_id=OWNER,
+                    instance_id="inst-t4-2",
+                    account_id="acc-b",
+                    state="closed",
+                    data={
+                        "session_kind": "smart_reuse",
+                        "local_date": "2026-11-11",
+                        "started_at": ts("2026-11-11", 8, 30),
+                        "ended_at": ts("2026-11-11", 9, 15),
+                        "duration_minutes": 45.0,
+                        "gpu_label": "T4",
+                        "actual_cu": 2.0,
+                        "unit_rate": 0.03,
+                        "jobs": [],
+                        "idle_cu": 0.0,
+                    },
+                ),
+            ]
+        )
+
+    monkeypatch.setitem(app.dependency_overrides, current_user, lambda: {"id": OWNER})
+    monkeypatch.setitem(app.dependency_overrides, get_store, lambda: repo.store)
+    client = TestClient(app)
+
+    # Multi-day by account (ledger-first)
+    acct_multi = client.get(
+        "/api/gpu/cu/breakdown",
+        params={"group_by": "account", "start_date": "2026-11-10", "end_date": "2026-11-11"},
+    ).json()["data"]
+    assert acct_multi["granularity"] == "day"
+    assert acct_multi["buckets"] == ["2026-11-10", "2026-11-11"]
+    assert acct_multi["total_actual_cu"] == pytest.approx(6.5)
+    assert acct_multi["total_sessions"] == 3
+    assert [s["key"] for s in acct_multi["series"]] == ["acc-a", "acc-b"]
+    assert acct_multi["series"][0]["label"] == "主号A"
+    assert acct_multi["series"][0]["values"] == [pytest.approx(3.5), pytest.approx(0.0)]
+    assert acct_multi["series"][1]["label"] == "旧号B"
+    assert acct_multi["series"][1]["archived"] is True
+    assert acct_multi["series"][1]["values"] == [pytest.approx(1.0), pytest.approx(2.0)]
+
+    # Single-day by account -> 24 hourly buckets
+    acct_day = client.get(
+        "/api/gpu/cu/breakdown",
+        params={"group_by": "account", "start_date": "2026-11-10", "end_date": "2026-11-10"},
+    ).json()["data"]
+    assert acct_day["granularity"] == "hour"
+    assert len(acct_day["buckets"]) == 24
+    assert acct_day["buckets"][0] == "00:00" and acct_day["buckets"][23] == "23:00"
+    acc_a_hourly = acct_day["series"][0]["values"]
+    assert acc_a_hourly[10] == pytest.approx(1.5)
+    assert acc_a_hourly[11] == pytest.approx(1.5)
+    assert acc_a_hourly[16] == pytest.approx(0.5)
+
+    # Single-day by GPU -> prorates cross-hour L4 session (10:30-11:30 -> 1.5 / 1.5) and reports unattributed_cu
+    gpu_day = client.get(
+        "/api/gpu/cu/breakdown",
+        params={"group_by": "gpu", "start_date": "2026-11-10", "end_date": "2026-11-10"},
+    ).json()["data"]
+    assert gpu_day["granularity"] == "hour"
+    assert gpu_day["total_actual_cu"] == pytest.approx(4.0)
+    assert gpu_day["ledger_total_cu"] == pytest.approx(4.5)
+    assert gpu_day["unattributed_cu"] == pytest.approx(0.5)
+    assert [s["key"] for s in gpu_day["series"]] == ["L4", "T4"]
+    assert gpu_day["series"][0]["values"][10] == pytest.approx(1.5)
+    assert gpu_day["series"][0]["values"][11] == pytest.approx(1.5)
+    assert gpu_day["series"][1]["values"][14] == pytest.approx(1.0)
+
+    # Drill-down filters on /api/gpu/cu/sessions
+    by_acct = client.get(
+        "/api/gpu/cu/sessions",
+        params={"start_date": "2026-11-10", "end_date": "2026-11-11", "account_id": "acc-b"},
+    ).json()["data"]
+    assert by_acct["total"] == 2
+    assert {s["instance_id"] for s in by_acct["sessions"]} == {"inst-t4-1", "inst-t4-2"}
+
+    by_gpu = client.get(
+        "/api/gpu/cu/sessions",
+        params={"start_date": "2026-11-10", "end_date": "2026-11-11", "gpu_label": "L4"},
+    ).json()["data"]
+    assert by_gpu["total"] == 1
+    assert by_gpu["sessions"][0]["instance_id"] == "inst-l4"
+
+    # Invalid date range returns 422
+    assert client.get(
+        "/api/gpu/cu/breakdown",
+        params={"start_date": "2026-11-12", "end_date": "2026-11-10"},
+    ).status_code == 422

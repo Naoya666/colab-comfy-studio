@@ -13,6 +13,7 @@ const bundled = await build({
       export {
         buildDailySeries,
         buildSmoothLinePath,
+        buildStackedBandPath,
         computeYAxisScale,
         niceMaxValue,
         shiftCalendarDate,
@@ -32,6 +33,7 @@ const bundled = await build({
 const {
   buildDailySeries,
   buildSmoothLinePath,
+  buildStackedBandPath,
   computeYAxisScale,
   niceMaxValue,
   shiftCalendarDate,
@@ -123,6 +125,40 @@ test('buildSmoothLinePath builds monotone cubic SVG curves without undershooting
     assert.ok(cp1y <= baselineY && cp2y <= baselineY, `control point dipped below baseline: ${m[0]}`);
     assert.ok(cp1y >= 30 && cp2y >= 30, `control point overshot peak: ${m[0]}`);
   }
+});
+
+test('buildStackedBandPath closes smoothly between upper and reversed lower boundaries', () => {
+  const baselineY = 180;
+  const bottom = [
+    { x: 40, y: 180 },
+    { x: 140, y: 150 },
+    { x: 240, y: 160 },
+    { x: 340, y: 120 },
+  ];
+  const top = [
+    { x: 40, y: 170 },
+    { x: 140, y: 110 },
+    { x: 240, y: 130 },
+    { x: 340, y: 60 },
+  ];
+  const { linePath, areaPath } = buildStackedBandPath(top, bottom, baselineY);
+  assert.match(linePath, /^M 40 170 C /);
+  assert.match(areaPath, /L 340 120 C .* 40 180 Z$/);
+  const allCubics = [...areaPath.matchAll(/C ([\d.-]+) ([\d.-]+), ([\d.-]+) ([\d.-]+), ([\d.-]+) ([\d.-]+)/g)];
+  assert.equal(allCubics.length, (top.length - 1) * 2);
+});
+
+test('CuSessionDetails wires account/GPU breakdown tab, compare/stacked toggle, and drill-down filters', () => {
+  const details = readFileSync(join(webRoot, 'src/components/CuSessionDetails.tsx'), 'utf8');
+  const chart = readFileSync(join(webRoot, 'src/components/CuBreakdownChart.tsx'), 'utf8');
+  assert.match(details, /value:\s*'breakdown',\s*label:\s*'按账号 \/ GPU'/);
+  assert.match(details, /getCuBreakdown/);
+  assert.match(details, /drillFromBreakdown/);
+  assert.match(details, /accountFilter/);
+  assert.match(details, /gpuFilter/);
+  assert.match(chart, /buildStackedBandPath/);
+  assert.match(chart, /对比/);
+  assert.match(chart, /堆叠/);
 });
 
 test('RuntimeTelemetryCard is wired to ComputePage and excluded from NativeComfyPage', () => {

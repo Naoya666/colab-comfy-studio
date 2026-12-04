@@ -84,6 +84,8 @@ def get_cu_sessions(
         "model_transfer",
         "smoke",
     ] = "all",
+    account_id: str | None = None,
+    gpu_label: str | None = None,
     hide_zero_closed: bool = False,
     limit: int = Query(10, ge=1, le=100),
     offset: int = Query(0, ge=0),
@@ -98,6 +100,8 @@ def get_cu_sessions(
         start_date=start,
         end_date=end,
         kind=kind,
+        account_id=account_id or None,
+        gpu_label=gpu_label or None,
         hide_zero_closed=hide_zero_closed,
         limit=limit,
         offset=offset,
@@ -125,6 +129,26 @@ def get_cu_daily(
         offset=offset,
     )
     return ok(page, request)
+
+
+@router.get("/cu/breakdown")
+def get_cu_breakdown(
+    request: Request,
+    group_by: Literal["account", "gpu"] = "account",
+    start_date: LocalDate | None = None,
+    end_date: LocalDate | None = None,
+    user=Depends(current_user),
+    st=Depends(get_store),
+):
+    start, end = _validate_date_range(start_date, end_date)
+    summary = ccu.breakdown_summary(
+        Repository(st),
+        user["id"],
+        group_by=group_by,
+        start_date=start,
+        end_date=end,
+    )
+    return ok(summary, request)
 
 
 def _require_account(repo, owner_id: str, account_id: str | None, *, require_allocation: bool = True) -> dict | None:

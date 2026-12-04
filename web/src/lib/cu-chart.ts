@@ -157,19 +157,19 @@ function fmt(n: number): string {
   return Number(n.toFixed(2)).toString();
 }
 
-/**
- * Build a taut Fritsch-Carlson monotone cubic spline SVG path + matching closed area path.
- * Strictly monotone between consecutive points: never undershoots below `baselineY` (0 CU)
- * and never overshoots past local peaks.
- */
-export function buildSmoothLinePath(
+interface CubicSegment {
+  p0: ChartCoord;
+  cp1: ChartCoord;
+  cp2: ChartCoord;
+  p1: ChartCoord;
+}
+
+function buildMonotoneCubicSegments(
   coords: ChartCoord[],
   baselineY: number,
-): { linePath: string; areaPath: string } {
+): CubicSegment[] {
   const n = coords.length;
-  if (n < 2) {
-    return { linePath: '', areaPath: '' };
-  }
+  if (n < 2) return [];
 
   const dx: number[] = new Array(n - 1);
   const secant: number[] = new Array(n - 1);
@@ -222,7 +222,7 @@ export function buildSmoothLinePath(
 
   // Mild tautness factor for a crisp, slightly-curved ("微弧") analytical line.
   const TAUT = 0.84;
-  const segments: string[] = [`M ${fmt(coords[0].x)} ${fmt(coords[0].y)}`];
+  const out: CubicSegment[] = [];
   for (let i = 0; i < n - 1; i++) {
     const p0 = coords[i];
     const p1 = coords[i + 1];
@@ -231,19 +231,69 @@ export function buildSmoothLinePath(
     const maxY = Math.min(baselineY, Math.max(p0.y, p1.y));
     const clampY = (val: number) => Math.max(minY, Math.min(maxY, val));
 
-    const cp1x = p0.x + (h / 3) * TAUT;
-    const cp1y = clampY(p0.y + (tangent[i] * h / 3) * TAUT);
-    const cp2x = p1.x - (h / 3) * TAUT;
-    const cp2y = clampY(p1.y - (tangent[i + 1] * h / 3) * TAUT);
-
-    segments.push(
-      `C ${fmt(cp1x)} ${fmt(cp1y)}, ${fmt(cp2x)} ${fmt(cp2y)}, ${fmt(p1.x)} ${fmt(p1.y)}`,
-    );
+    out.push({
+      p0,
+      cp1: { x: p0.x + (h / 3) * TAUT, y: clampY(p0.y + (tangent[i] * h / 3) * TAUT) },
+      cp2: { x: p1.x - (h / 3) * TAUT, y: clampY(p1.y - (tangent[i + 1] * h / 3) * TAUT) },
+      p1,
+    });
   }
+  return out;
+}
 
-  const linePath = segments.join(' ');
+/**
+ * Build a taut Fritsch-Carlson monotone cubic spline SVG path + matching closed area path.
+ * Strictly monotone between consecutive points: never undershoots below `baselineY` (0 CU)
+ * and never overshoots past local peaks.
+ */
+export function buildSmoothLinePath(
+  coords: ChartCoord[],
+  baselineY: number,
+): { linePath: string; areaPath: string } {
+  const n = coords.length;
+  if (n < 2) {
+    return { linePath: '', areaPath: '' };
+  }
+  const segs = buildMonotoneCubicSegments(coords, baselineY);
+  const parts: string[] = [`M ${fmt(coords[0].x)} ${fmt(coords[0].y)}`];
+  for (const s of segs) {
+    parts.push(`C ${fmt(s.cp1.x)} ${fmt(s.cp1.y)}, ${fmt(s.cp2.x)} ${fmt(s.cp2.y)}, ${fmt(s.p1.x)} ${fmt(s.p1.y)}`);
+  }
+  const linePath = parts.join(' ');
   const first = coords[0];
   const last = coords[n - 1];
   const areaPath = `${linePath} L ${fmt(last.x)} ${fmt(baselineY)} L ${fmt(first.x)} ${fmt(baselineY)} Z`;
   return { linePath, areaPath };
+}
+
+/**
+ * Build a smooth stacked band SVG path between `topCoords` (upper boundary) and `bottomCoords` (lower boundary).
+ * Reversing the monotone cubic segments of `bottomCoords` guarantees zero gaps between adjacent stacked layers.
+ */
+export function buildStackedBandPath(
+  topCoords: ChartCoord[],
+  bottomCoords: ChartCoord[],
+  baselineY: number,
+): { linePath: string; areaPath: string } {
+  const n = topCoords.length;
+  if (n < 2 || bottomCoords.length !== n) {
+    return { linePath: '', areaPath: '' };
+  }
+  const topSegs = buildMonotoneCubicSegments(topCoords, baselineY);
+  const botSegs = buildMonotoneCubicSegments(bottomCoords, baselineY);
+
+  const lineParts: string[] = [`M ${fmt(topCoords[0].x)} ${fmt(topCoords[0].y)}`];
+  for (const s of topSegs) {
+    lineParts.push(`C ${fmt(s.cp1.x)} ${fmt(s.cp1.y)}, ${fmt(s.cp2.x)} ${fmt(s.cp2.y)}, ${fmt(s.p1.x)} ${fmt(s.p1.y)}`);
+  }
+  const linePath = lineParts.join(' ');
+
+  const botLast = bottomCoords[n - 1];
+  const areaParts: string[] = [linePath, `L ${fmt(botLast.x)} ${fmt(botLast.y)}`];
+  for (let i = botSegs.length - 1; i >= 0; i--) {
+    const s = botSegs[i];
+    areaParts.push(`C ${fmt(s.cp2.x)} ${fmt(s.cp2.y)}, ${fmt(s.cp1.x)} ${fmt(s.cp1.y)}, ${fmt(s.p0.x)} ${fmt(s.p0.y)}`);
+  }
+  areaParts.push('Z');
+  return { linePath, areaPath: areaParts.join(' ') };
 }
