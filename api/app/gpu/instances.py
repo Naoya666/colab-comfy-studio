@@ -468,13 +468,27 @@ class InstanceService:
         self._set(cursor, data, state="active", session=session)
         return selected
 
-    def _select_create_account(self, session, accounts, owner_id, project_id, requested_account, retry_target_account):
+    def _filter_eligible_accounts(self, accounts, job):
+        raw = job.get("eligible_account_ids")
+        if not isinstance(raw, list) or not raw:
+            return accounts
+        allowed = {str(aid) for aid in raw if isinstance(aid, str) and aid}
+        if not allowed:
+            return accounts
+        matched = [a for a in accounts if self._account_id(a) in allowed]
+        return matched or accounts
+
+    def _select_create_account(
+        self, session, accounts, owner_id, project_id, requested_account, retry_target_account, job=None
+    ):
         if requested_account:
             return accounts[0]
         if retry_target_account:
             matched = next((a for a in accounts if self._account_id(a) == retry_target_account), None)
             if matched is not None:
                 return matched
+        if job is not None:
+            accounts = self._filter_eligible_accounts(accounts, job)
         return self._choose_account(session, accounts, owner_id, project_id)
 
     def _instance_pool(self, session, instance) -> str:
@@ -1786,13 +1800,14 @@ class InstanceService:
                     )
                     reason = "allocation_retry"
                 else:
+                    candidate_accounts = self._filter_eligible_accounts(accounts, job)
                     active_accounts = {
                         self._data(r).get("account_id")
                         for r in self._rows(session, "instances", owner_id)
                         if r.state != "deleted" and self._data(r).get("provider") == provider
                     }
-                    idle_accounts = [a for a in accounts if self._account_id(a) not in active_accounts]
-                    pool_accounts = idle_accounts or accounts
+                    idle_accounts = [a for a in candidate_accounts if self._account_id(a) not in active_accounts]
+                    pool_accounts = idle_accounts or candidate_accounts
                     account = self._choose_account(session, pool_accounts, owner_id, project_id)
                     reason = "requested_new"
                 return self._create_instance(session, job, account, key, stable_id, reason)

@@ -762,3 +762,149 @@ def test_reverse_launch_code_carries_download_priority():
         except Exception:
             continue
     assert any(obj.get("download_priority") == EXTERNAL_FIRST for obj in decoded_jsons)
+
+
+def test_bootstrap_pipes_source_tokens_and_worker_strips_legacy_payload_file(tmp_path: Path, monkeypatch):
+    import base64
+    import re
+
+    eid = "12345678-1234-4123-8123-123456789abc"
+    secret_tokens = {"huggingface": "hf_secret_123", "civitai": "civ_secret_456"}
+    bootstrap_code = mcp.build_bootstrap_code(
+        eid,
+        {
+            "execution_id": eid,
+            "execution_dir": str(tmp_path / eid),
+            "download_priority": EXTERNAL_FIRST,
+            "source_tokens": secret_tokens,
+            "drive_cache": {"folder_id": "fld", "access_token": "drv_tok"},
+        },
+        worker_source="print(1)",
+    )
+    assert "--secrets-stdin" in bootstrap_code
+    assert "_subprocess.PIPE" in bootstrap_code
+    payload_write_match = re.search(r"_payload\.write_bytes\(_base64\.b64decode\('([^']+)'\)\)", bootstrap_code)
+    assert payload_write_match is not None
+    disk_payload = json.loads(base64.b64decode(payload_write_match.group(1)).decode("utf-8"))
+    assert "source_tokens" not in disk_payload
+    assert "drive_cache" not in disk_payload
+    assert disk_payload["download_priority"] == EXTERNAL_FIRST
+
+    stdin_write_match = re.search(r"_proc\.stdin\.write\(_base64\.b64decode\('([^']+)'\)\)", bootstrap_code)
+    assert stdin_write_match is not None
+    piped_secrets = json.loads(base64.b64decode(stdin_write_match.group(1)).decode("utf-8"))
+    assert piped_secrets["source_tokens"] == secret_tokens
+    assert piped_secrets["drive_cache"] == {"folder_id": "fld", "access_token": "drv_tok"}
+
+    # 1) --secrets-stdin delivers source_tokens via stdin without ever writing them to payload.json
+    exec_dir1 = tmp_path / "exec1"
+    exec_dir1.mkdir()
+    payload_file1 = exec_dir1 / "payload.json"
+    payload_file1.write_text(json.dumps({"execution_id": eid, "execution_dir": str(exec_dir1)}), encoding="utf-8")
+    seen1: dict = {}
+
+    def fake_run_job(payload, root, artifact_store=None):
+        seen1.update(payload)
+
+    monkeypatch.setattr(runtime_worker, "run_job", fake_run_job)
+    monkeypatch.setattr(runtime_worker.sys, "stdin", io.StringIO(json.dumps({"source_tokens": secret_tokens})))
+    assert runtime_worker.main(["--secrets-stdin", str(payload_file1)]) == 0
+    assert seen1["source_tokens"] == secret_tokens
+    assert "source_tokens" not in json.loads(payload_file1.read_text(encoding="utf-8"))
+
+    # 2) Legacy payload.json containing source_tokens is scrubbed on disk before/after worker execution
+    exec_dir2 = tmp_path / "exec2"
+    exec_dir2.mkdir()
+    payload_file2 = exec_dir2 / "payload.json"
+    payload_file2.write_text(
+        json.dumps({"execution_id": eid, "execution_dir": str(exec_dir2), "source_tokens": secret_tokens}),
+        encoding="utf-8",
+    )
+    seen2: dict = {}
+    monkeypatch.setattr(runtime_worker, "run_job", lambda payload, root, artifact_store=None: seen2.update(payload))
+    assert runtime_worker.main([str(payload_file2)]) == 0
+    assert seen2["source_tokens"] == secret_tokens
+    remaining = json.loads(payload_file2.read_text(encoding="utf-8"))
+    assert "source_tokens" not in remaining
+    assert "hf_secret_123" not in payload_file2.read_text(encoding="utf-8")
+
+
+def test_runtime_worker_restore_weights_drive_first_falls_back_to_hf_on_fetch_failure(tmp_path: Path, monkeypatch):
+    import sys
+    import types
+
+    comfy = tmp_path / "ComfyUI"
+    comfy.mkdir()
+    content = b"pinned-hf-weight-payload"
+    sha = hashlib.sha256(content).hexdigest()
+    md5 = hashlib.md5(content).hexdigest()
+    manifest = {
+        "weight_files": [
+            {
+                "repo_id": "org/model",
+                "filename": "model.safetensors",
+                "revision": "a" * 40,
+                "sha256": sha,
+                "size": len(content),
+                "target": "checkpoints/model.safetensors",
+            }
+        ]
+    }
+
+    class FailingFetchCache:
+        def __init__(self, exc: Exception):
+            self.exc = exc
+            self.calls: list[str] = []
+
+        def lookup(self, target, expected_sha, expected_size):
+            self.calls.append("lookup")
+            return {"id": "cached-id", "size": len(content), "md5Checksum": md5}
+
+        def fetch(self, entry, dest, expected_sha256=None, label=""):
+            self.calls.append("fetch")
+            dest.write_bytes(b"partial-corrupt")
+            raise self.exc
+
+    seen_tokens: list[str | None] = []
+    fake_hf_mod = types.ModuleType("huggingface_hub")
+
+    def fake_hf_download(repo_id, filename, *, revision, local_dir, token=None):
+        seen_tokens.append(token)
+        out = Path(local_dir) / filename
+        out.write_bytes(content)
+        return str(out)
+
+    fake_hf_mod.hf_hub_download = fake_hf_download
+    monkeypatch.setitem(sys.modules, "huggingface_hub", fake_hf_mod)
+
+    cache_net_err = FailingFetchCache(RuntimeError("drive download timed out"))
+    records = runtime_worker._restore_weights(
+        comfy,
+        manifest,
+        60.0,
+        cache_net_err,
+        prep=False,
+        download_priority=DRIVE_FIRST,
+        source_tokens={"huggingface": "hf_fallback_token"},
+    )
+    assert cache_net_err.calls == ["lookup", "fetch"]
+    assert seen_tokens == ["hf_fallback_token"]
+    assert records[0]["source"] == "huggingface"
+    assert "drive_error" in records[0]
+    assert (comfy / "models" / "checkpoints" / "model.safetensors").read_bytes() == content
+
+    # Disk space errors must NOT trigger fallback to Hugging Face
+    (comfy / "models" / "checkpoints" / "model.safetensors").unlink()
+    seen_tokens.clear()
+    cache_enospc = FailingFetchCache(OSError(28, "No space left on device"))
+    with pytest.raises(runtime_worker.WorkerError):
+        runtime_worker._restore_weights(
+            comfy,
+            manifest,
+            60.0,
+            cache_enospc,
+            prep=False,
+            download_priority=DRIVE_FIRST,
+            source_tokens={"huggingface": "hf_fallback_token"},
+        )
+    assert seen_tokens == []

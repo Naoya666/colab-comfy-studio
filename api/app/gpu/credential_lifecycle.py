@@ -213,6 +213,18 @@ def invalidate_drive_caches(owner):
     invalidate_drive_usage_cache(owner)
 
 
+def confirmed_unallocated_lease(data) -> bool:
+    """True when allocation failed strictly before creating any remote runtime."""
+    if not isinstance(data, dict):
+        return False
+    return (
+        data.get("allocation_reconciliation") in {"pre_post_unallocated", "explicit_provider_refusal"}
+        and not data.get("handle")
+        and not data.get("tunnel_endpoint")
+        and not data.get("operation_name")
+    )
+
+
 def handle_lease_auth_failure(repo, lease, now, *, claim_token=None, cleanup=False):
     """Fence an affected lease against newer credentials and active workers."""
     import os
@@ -246,6 +258,8 @@ def handle_lease_auth_failure(repo, lease, now, *, claim_token=None, cleanup=Fal
         data = row.data or {}
         if row.state == "quarantined":
             return "quarantined" if data.get("quarantine_reason") == "credential_revoked" else None
+        if confirmed_unallocated_lease(data):
+            return None
         if row.state == "creating" and not any(
             data.get(key) for key in ("handle", "create_attempts", "tunnel_endpoint", "operation_name")
         ):

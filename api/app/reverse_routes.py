@@ -112,14 +112,15 @@ def _real_enabled():
     return GpuConfig.from_env().real_enabled and os.getenv("STUDIO_OFFLINE_TEST") != "1"
 
 
-def _specs(repo, owner, provider, account):
+def _specs_with_accounts(repo, owner, provider, account):
     if provider == "mock":
-        return [
+        specs = [
             {"key": {"variant": "VARIANT_GPU" if accelerator != "NONE" else "VARIANT_CPU",
                      "accelerator": accelerator, "shape": "SHAPE_STANDARD"},
              "eligible": True, "name": "CPU" if accelerator == "NONE" else accelerator}
             for accelerator in ("NONE", *VRAM_GB)
         ]
+        return specs, {}
     if not _real_enabled():
         raise APIError("REAL_GPU_DISABLED", "真实 Colab 算力未启用", 409)
     policy = _validate_allocation(repo, {"id": owner}, {"provider": provider, "account_id": account})
@@ -128,17 +129,28 @@ def _specs(repo, owner, provider, account):
         try:
             adapter = GoogleColabProvider(repo, owner, account_id=target_account)
             try:
-                return adapter.list_specs()
+                items = adapter.list_specs()
             finally:
                 adapter.close()
         except Exception as exc:
             raise APIError("REVERSE_SPECS_UNAVAILABLE", "无法读取 Colab 可用算力规格，请检查账号授权", 409) from exc
+        eligible_accounts: dict[tuple[str, str, str], list[str]] = {}
+        for item in items or []:
+            try:
+                k = spec_key(item)
+                sig = (k["variant"], k["accelerator"], k["shape"])
+            except Exception:
+                continue
+            if item.get("eligible") is True and isinstance(target_account, str) and target_account:
+                eligible_accounts.setdefault(sig, [target_account])
+        return items, eligible_accounts
     from .admission import _eligible_colab_accounts
 
     usable, _ = _eligible_colab_accounts(repo, owner)
     account_ids = [row.get("account_id") or row["id"] for row in usable] or [None]
     merged: list[dict] = []
     seen: dict[tuple[str, str, str], int] = {}
+    eligible_accounts: dict[tuple[str, str, str], list[str]] = {}
     last_exc: Exception | None = None
     any_ok = False
     for aid in account_ids:
@@ -155,6 +167,10 @@ def _specs(repo, owner, provider, account):
                     sig = (k["variant"], k["accelerator"], k["shape"])
                 except Exception:
                     continue
+                if item.get("eligible") is True and isinstance(aid, str) and aid:
+                    bucket = eligible_accounts.setdefault(sig, [])
+                    if aid not in bucket:
+                        bucket.append(aid)
                 if sig not in seen:
                     seen[sig] = len(merged)
                     merged.append(item)
@@ -165,7 +181,12 @@ def _specs(repo, owner, provider, account):
             continue
     if not any_ok:
         raise APIError("REVERSE_SPECS_UNAVAILABLE", "无法读取 Colab 可用算力规格，请检查账号授权", 409) from last_exc
-    return merged
+    return merged, eligible_accounts
+
+
+def _specs(repo, owner, provider, account):
+    specs, _ = _specs_with_accounts(repo, owner, provider, account)
+    return specs
 
 
 def _compute_intent(value):
@@ -180,17 +201,24 @@ def _compute_intent(value):
         raise APIError("REVERSE_COMPUTE_INVALID", "算力规格格式无效", 422) from exc
 
 
-def _pick_spec(repo, owner, body, models):
+def _pick_spec_with_accounts(repo, owner, body, models):
     if not body.compute_spec:
         raise APIError("REVERSE_COMPUTE_REQUIRED", "请选择新建实例的算力规格", 422)
     wanted = _compute_intent(body.compute_spec)
-    for spec in _specs(repo, owner, body.provider, body.account_id):
+    specs, eligible_accounts = _specs_with_accounts(repo, owner, body.provider, body.account_id)
+    for spec in specs:
         if spec.get("eligible") is True and _compute_intent(spec) == wanted:
             eligible, warning = check_reverse_models_compute_eligibility(models, spec)
             if eligible:
-                return spec, warning
+                sig = (wanted["variant"], wanted["accelerator"], wanted["shape"])
+                return spec, warning, list(eligible_accounts.get(sig, ()))
             raise APIError("REVERSE_COMPUTE_INELIGIBLE", warning, 422)
     raise APIError("REVERSE_COMPUTE_UNAVAILABLE", "当前账号无法新建所选算力规格", 409)
+
+
+def _pick_spec(repo, owner, body, models):
+    spec, warning, _ = _pick_spec_with_accounts(repo, owner, body, models)
+    return spec, warning
 
 
 def _rate(repo, owner, provider, spec, instance=None):
@@ -474,6 +502,7 @@ def submit(payload: dict, request: Request, idempotency_key: Annotated[str | Non
     instance = lease = None
     account = body.account_id
     borrowed = False
+    eligible_account_ids: list[str] = []
     if reuse:
         instance = own(repo, "instances", body.target_instance_id, user)
         borrowed = instance_pool_of(instance) == POOL_NATIVE
@@ -482,7 +511,7 @@ def submit(payload: dict, request: Request, idempotency_key: Annotated[str | Non
             raise APIError("REVERSE_LIFETIME_CONFIRMATION_REQUIRED", "请确认缩短创作实例的保留时间", 409)
         account = instance.get("account_id")
     else:
-        effective, _ = _pick_spec(repo, owner, body, models)
+        effective, _, eligible_account_ids = _pick_spec_with_accounts(repo, owner, body, models)
         account = _validate_allocation(repo, user, {"provider": body.provider, "account_id": account}).get("account_id")
         if body.provider == "colab" and account and not _google_status(repo, owner, account)["colab"]["connected"]:
             raise APIError("GOOGLE_NOT_CONNECTED", "请先授权对应 Google Colab 账户", 409)
@@ -514,6 +543,7 @@ def submit(payload: dict, request: Request, idempotency_key: Annotated[str | Non
         "execution_policy": policy, "account_id": account,
         "requested_account_id": None if user_auto_account else account,
         "auto_select_account": user_auto_account,
+        **({"eligible_account_ids": eligible_account_ids} if user_auto_account and eligible_account_ids else {}),
         "max_runtime_minutes": body.max_runtime_minutes,
         "instance_pool": POOL_NATIVE if borrowed else POOL_CREATION, "requested_spec": effective_key,
         "initial_requested_spec": effective_key,

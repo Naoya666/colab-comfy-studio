@@ -6,7 +6,7 @@ import uuid
 
 from . import ccu
 from .colab import runtime_status
-from .credential_lifecycle import handle_lease_auth_failure
+from .credential_lifecycle import confirmed_unallocated_lease, handle_lease_auth_failure
 from .cu_guard import CuGuardService
 from .scheduler_instances import SchedulerError
 
@@ -131,9 +131,12 @@ class SchedulerWatchdogMixin:
             }, owner_id)
             return False
 
-        # A creating row without a provider handle is only a durable placeholder;
-        # claim/fence it, release the local reservation, and never call a provider.
-        if lease.get("state") == "creating" and not lease.get("handle") and not int(lease.get("create_attempts") or 0):
+        # A creating row without a provider handle or a lease explicitly confirmed
+        # unallocated before POST is only a local reservation; release without API call.
+        if (
+            confirmed_unallocated_lease(lease)
+            or (lease.get("state") == "creating" and not lease.get("handle") and not int(lease.get("create_attempts") or 0))
+        ):
             try:
                 self._mark_instance_deleted(job)
             except SchedulerError:

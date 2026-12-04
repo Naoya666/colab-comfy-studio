@@ -226,7 +226,9 @@ test('TSX components implement mobile lightbox fallback, scroll lock, touch dism
   assert.match(projectDialogs, /<\/section>\s*<\/div>\s*<ConfirmDialog/);
 
   const createPage = readSrc('src/pages/CreatePage.tsx');
-  assert.match(createPage, /aside=\{desktop \? <span className="muted small">Ctrl\+Enter 生成<\/span> : undefined\}/);
+  assert.doesNotMatch(createPage, /Ctrl\+Enter 生成/);
+  assert.match(createPage, /aside=\{<button[\s\S]*?图片反推<\/button>\}/);
+  assert.match(createPage, /\(e\.ctrlKey \|\| e\.metaKey\)\s*&&\s*e\.key === 'Enter'/);
 
   const wizard = readSrc('src/components/NativeSetupWizard.tsx');
   assert.match(wizard, /styles\.segmentedStackMobile/);

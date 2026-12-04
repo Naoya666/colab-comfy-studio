@@ -2777,9 +2777,16 @@ def _restore_weights(
                                 raise
                             record["cache_error"] = _model_download_error(exc)
                     if entry:
-                        if not prep:
-                            fetch(entry, scratch / "drive")
-                        record.update(source="drive")
+                        try:
+                            if not prep:
+                                fetch(entry, scratch / "drive")
+                            record.update(source="drive")
+                        except Exception as exc:
+                            if _is_disk_space_error(exc):
+                                raise
+                            record["drive_error"] = _model_download_error(exc)
+                            (scratch / "drive").unlink(missing_ok=True)
+                            download_hf()
                     else:
                         download_hf()
         except Exception as exc:
@@ -4387,20 +4394,34 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 _status(root, "failed", cleaned=False, error_code="teardown_bootstrap_failed", error_message=_safe_error(exc))
             return 1
-    if len(argv) != 1:
+    secrets_from_stdin = False
+    if len(argv) == 2 and argv[0] == "--secrets-stdin":
+        secrets_from_stdin = True
+        payload_path = Path(argv[1]).resolve()
+    elif len(argv) == 1:
+        payload_path = Path(argv[0]).resolve()
+    else:
         return 2
-    payload_path = Path(argv[0]).resolve()
     try:
         payload = json.loads(payload_path.read_text(encoding="utf-8"))
         if not isinstance(payload, dict):
             raise WorkerError("payload must be an object")
         root = Path(payload["execution_dir"]).resolve()
         root.mkdir(mode=0o700, parents=True, exist_ok=True)
-        secret_fields = {"drive_cache", "lora_drive_cache", "native_secrets"}
+        secret_fields = {"drive_cache", "lora_drive_cache", "native_secrets", "source_tokens"}
         if secret_fields & payload.keys():  # keep credentials out of files that outlive the worker's read
             payload_path.chmod(0o600)
             _atomic_json(payload_path, {k: v for k, v in payload.items() if k not in secret_fields})
             payload_path.chmod(0o600)
+        if secrets_from_stdin:
+            raw_secrets = sys.stdin.read()
+            if raw_secrets.strip():
+                pipe_secrets = json.loads(raw_secrets)
+                if not isinstance(pipe_secrets, dict):
+                    raise WorkerError("worker secrets payload must be an object")
+                for key in secret_fields:
+                    if key in pipe_secrets:
+                        payload[key] = pipe_secrets[key]
         artifacts = _MCPManifestStore(root) if payload.get('output_transport') == 'mcp-chunks-v1' else None
         run_job(payload, root, artifact_store=artifacts)
         return 0

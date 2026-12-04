@@ -167,8 +167,12 @@ def build_bootstrap_code(execution_id: str, payload: dict, worker_source: str | 
             extra_modules[name] = base64.b64encode(
                 Path(__file__).with_name(name).read_bytes()
             ).decode("ascii")
+    _secret_fields = ("drive_cache", "lora_drive_cache", "native_secrets", "source_tokens")
+    disk_payload = {k: v for k, v in payload.items() if k not in _secret_fields}
+    secrets_payload = {k: payload[k] for k in _secret_fields if k in payload}
     source_b64 = base64.b64encode(worker_source.encode("utf-8")).decode("ascii")
-    payload_b64 = _b64_json(payload)
+    payload_b64 = _b64_json(disk_payload)
+    secrets_b64 = _b64_json(secrets_payload)
     execution_literal = repr(execution_id)
     return f"""# Colab GPU Studio fixed trusted bootstrap; no caller Python is executed.
 import base64 as _base64
@@ -208,11 +212,13 @@ else:
         _payload.write_bytes(_base64.b64decode({payload_b64!r}))
         _marker.write_text(_json.dumps({{"execution_id": _execution_id, "state": "reserved"}}, sort_keys=True), encoding="utf-8")
         _log_handle = _log.open("ab")
-        _proc = _subprocess.Popen([_sys.executable, str(_worker), str(_payload)], cwd=str(_dir),
-                                  stdin=_subprocess.DEVNULL, stdout=_log_handle, stderr=_subprocess.STDOUT,
+        _proc = _subprocess.Popen([_sys.executable, str(_worker), "--secrets-stdin", str(_payload)], cwd=str(_dir),
+                                  stdin=_subprocess.PIPE, stdout=_log_handle, stderr=_subprocess.STDOUT,
                                   shell=False, start_new_session=True)
         _log_handle.close()
         _marker.write_text(_json.dumps({{"execution_id": _execution_id, "state": "launched", "pid": _proc.pid}}, sort_keys=True), encoding="utf-8")
+        with _proc.stdin:
+            _proc.stdin.write(_base64.b64decode({secrets_b64!r}))
         _result.update({{"started": True, "pid": _proc.pid}})
 print(_json.dumps(_result, separators=(",", ":")))
 """

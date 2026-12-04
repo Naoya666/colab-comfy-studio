@@ -19,7 +19,7 @@ from sqlalchemy import select
 
 from .common import APIError
 from .config import settings
-from .db import AssetRow, ReverseStageRow
+from .db import AssetRow, ReverseStageRow, SettingRow
 from .gpu.repository import GpuJobRow
 from .image_metadata import _PNG_KEEP_CHUNKS, _PNG_SIGNATURE
 from .reverse_url_fetch import MAX_IMAGE_BYTES, too_large
@@ -337,6 +337,25 @@ def read_job_image(store, job):
         raise APIError("REVERSE_STAGE_EXPIRED", "反推图片已失效", 410) from exc
 
 
+def _keep_stage_for_allocation_retry(session, job) -> bool:
+    if job is None or job.state not in {"cleaning_up", "cleanup_pending"}:
+        return False
+    data = job.data if isinstance(job.data, dict) else {}
+    final_state = data.get("cleanup_final_state") or data.get("requested_outcome") or "failed"
+    if final_state != "failed" or data.get("recovery_plan_id"):
+        return False
+    if bool((data.get("reverse_request") or {}).get("borrowed_native")):
+        return False
+    from .gpu import allocation_retry
+
+    job_view = {**data, "id": job.id, "owner_id": job.owner_id, "state": job.state}
+    if not allocation_retry.is_retry_eligible_job(job_view):
+        return False
+    setting_row = session.get(SettingRow, allocation_retry._settings_record_id(job.owner_id))
+    saved = setting_row.data if setting_row is not None and isinstance(setting_row.data, dict) else None
+    return bool(saved and saved.get("enabled", False))
+
+
 def sweep_stages(store, now=None):
     now = time.time() if now is None else now
     with store.db_lock(), store.Session() as session:
@@ -354,7 +373,9 @@ def sweep_stages(store, now=None):
                     _delete_row(row)
                 continue
             job = session.get(GpuJobRow, row.data.get("bound_job_id"), with_for_update=True)
-            if not job or job.state in _TERMINAL | {"cleaning_up", "cleanup_pending"}:
+            if not job or job.state in _TERMINAL:
+                _delete_row(row)
+            elif job.state in {"cleaning_up", "cleanup_pending"} and not _keep_stage_for_allocation_retry(session, job):
                 _delete_row(row)
             # Scheduler owns the transition and releases a native fence for timed-out jobs.
     for path in _root().glob("*/*"):
