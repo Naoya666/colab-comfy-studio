@@ -16,7 +16,6 @@ function CcuAccountBalanceList({ usage, error }: { usage: GpuUsage | null; error
   const colabAccounts = (usage?.accounts || []).filter(snapshot => snapshot.colab_connected !== false
     || snapshot.colab_auth_state === 'reauth_required' || snapshot.colab_auth_state === 'client_misconfigured');
   const failedCount = colabAccounts.filter(snapshot => snapshot.error === 'sample_failed').length;
-  const totalPositive = colabAccounts.reduce((acc, row) => acc + (row.balance && row.balance > 0 ? row.balance : 0), 0);
 
   return (
     <div className={styles.cuBalanceBlock}>
@@ -39,9 +38,6 @@ function CcuAccountBalanceList({ usage, error }: { usage: GpuUsage | null; error
                 const authLabel = snapshot.colab_auth_state === 'client_misconfigured' ? 'OAuth 配置异常 · 暂停更新'
                   : snapshot.colab_auth_state === 'reauth_required' ? '授权已失效 · 暂停更新' : null;
                 const tone = authLabel || snapshot.error ? 'error' : snapshot.below_floor ? 'warn' : snapshot.balance != null ? 'ok' : 'idle';
-                const sharePct = colabAccounts.length > 1 && totalPositive > 0 && snapshot.balance != null && snapshot.balance > 0
-                  ? Math.max(4, Math.min(100, (snapshot.balance / totalPositive) * 100))
-                  : null;
                 return (
                   <div key={snapshot.account_id} className={styles.cuBalanceRow}>
                     <div className={styles.cuBalanceIdentity}>
@@ -64,11 +60,6 @@ function CcuAccountBalanceList({ usage, error }: { usage: GpuUsage | null; error
                           <><strong>{cuNumber(snapshot.balance)}</strong><em>CU</em></>
                         )}
                       </div>
-                      {sharePct !== null && (
-                        <div className={styles.cuBalanceShareTrack} aria-hidden>
-                          <span className={styles.cuBalanceShareFill} style={{ width: `${sharePct}%` }} />
-                        </div>
-                      )}
                     </div>
                   </div>
                 );

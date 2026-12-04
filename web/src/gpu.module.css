@@ -1372,19 +1372,6 @@
   font-size: 0.72rem;
   color: var(--muted);
 }
-.cuBalanceShareTrack {
-  width: 72px;
-  height: 4px;
-  border-radius: var(--r-full);
-  background: var(--card-2);
-  overflow: hidden;
-}
-.cuBalanceShareFill {
-  display: block;
-  height: 100%;
-  border-radius: var(--r-full);
-  background: var(--workspace-accent);
-}
 
 /* ───── CU 消耗明细：紧凑筛选工具栏 + 悬浮日期框 + 结构化明细表 ───── */
 .cuToolbar {
