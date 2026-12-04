@@ -18,6 +18,7 @@ from .gpu.specs import spec_key
 
 KEYS = "native_api_keys"
 PROMPTS = "native_api_prompts"
+NATIVE_OUTPUT_IMAGE_EXTS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".gif"})
 KEY_PATTERN = re.compile(r"nca_([0-9a-f]{32})\.[A-Za-z0-9_-]{43}")
 PROMPT_ID = re.compile(r"[a-zA-Z0-9_-]{1,64}")
 CLIENT_ID = re.compile(r"[a-zA-Z0-9_.:-]{1,128}")
@@ -375,6 +376,62 @@ def view_id(key, lease, file):
     return digest({"key": key["id"], "lease": lease["id"], "file": file})
 
 
+def native_output_image_id(owner_id: str, lease_id: str, file) -> str:
+    return digest({"kind": "native_output_image", "owner": owner_id, "lease": lease_id, "file": list(file)})
+
+
+def is_native_output_image(file) -> bool:
+    if not file or len(file) != 3:
+        return False
+    filename, _, kind = file
+    if kind != "output":
+        return False
+    lower = str(filename).lower()
+    return any(lower.endswith(ext) for ext in NATIVE_OUTPUT_IMAGE_EXTS)
+
+
+def extract_view_output_image(query: str) -> tuple[str, str, str] | None:
+    """Best-effort parse of `/view` query parameters for output image stats across all auth modes."""
+    if not query:
+        return None
+    values = dict(parse_qsl(query, keep_blank_values=True))
+    result = _file_tuple(values)
+    if not is_native_output_image(result):
+        return None
+    assert result is not None
+    return (result[0], result[1], result[2])
+
+
+def record_native_output_files(store, owner_id: str, lease: dict | None, files) -> int:
+    """Idempotently record unique output images served/produced by a native ComfyUI lease."""
+    lease_id = (lease or {}).get("id")
+    if not owner_id or not lease_id or not files:
+        return 0
+    images = [f for f in files if is_native_output_image(f)]
+    if not images:
+        return 0
+    recorded = 0
+    with store.admission_lock(timeout=2) as acquired:
+        if not acquired:
+            return 0
+        for file in images:
+            ident = native_output_image_id(owner_id, lease_id, file)
+            if not store.get(PROMPTS, ident, owner_id):
+                store.create(
+                    PROMPTS,
+                    owner_id,
+                    {
+                        "kind": "native_output_image",
+                        "lease_id": lease_id,
+                        "filename": file[0],
+                        "subfolder": file[1],
+                    },
+                    record_id=ident,
+                )
+                recorded += 1
+    return recorded
+
+
 def reserve(store, key, lease, observed=None):
     """Limit submissions across gateway processes and account for an in-flight POST."""
     with store.admission_lock() as acquired:
@@ -444,6 +501,20 @@ def register_outputs(store, key, lease, item):
             ident = view_id(key, lease, file)
             if not store.get(PROMPTS, ident, key["owner_id"]):
                 store.create(PROMPTS, key["owner_id"], {"lease_id": lease["id"]}, project_id=key["id"], record_id=ident)
+            if is_native_output_image(file):
+                img_ident = native_output_image_id(key["owner_id"], lease["id"], file)
+                if not store.get(PROMPTS, img_ident, key["owner_id"]):
+                    store.create(
+                        PROMPTS,
+                        key["owner_id"],
+                        {
+                            "kind": "native_output_image",
+                            "lease_id": lease["id"],
+                            "filename": file[0],
+                            "subfolder": file[1],
+                        },
+                        record_id=img_ident,
+                    )
 
 
 def request_start(repo, owner, key, *, api_key_label=None):

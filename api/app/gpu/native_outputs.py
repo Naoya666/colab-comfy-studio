@@ -9,9 +9,11 @@ import threading
 import time
 import uuid
 from collections import defaultdict, deque
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
+from zoneinfo import ZoneInfo
 
 import httpx
 from PIL import Image
@@ -491,6 +493,83 @@ def _open_drive(repo, owner_id: str, *, drive: DriveStorage | None = None) -> tu
 _DEFAULT_OPEN_DRIVE = _open_drive
 
 
+def drive_daily_images_setting_key(owner_id: str) -> str:
+    return f"native-drive-daily-images:{owner_id}"
+
+
+def _persist_drive_daily_images(
+    store,
+    owner_id: str,
+    items: list[dict[str, Any]],
+    scanned_at: float,
+) -> dict[str, int]:
+    """Persist per-day image counts from Google Drive `native-comfy/output/` into settings."""
+    tz = ZoneInfo(settings.studio_timezone)
+    by_day: dict[str, int] = {}
+    for item in items:
+        if not str(item.get("mime") or "").startswith("image/"):
+            continue
+        raw_ts = item.get("created_at") or item.get("modified_at")
+        if not isinstance(raw_ts, str) or not raw_ts:
+            continue
+        try:
+            dt = datetime.fromisoformat(raw_ts.replace("Z", "+00:00"))
+        except ValueError:
+            continue
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        day = dt.astimezone(tz).date().isoformat()
+        by_day[day] = by_day.get(day, 0) + 1
+
+    key = drive_daily_images_setting_key(owner_id)
+    payload = {
+        "kind": "native_drive_daily_images",
+        "updated_at": float(scanned_at),
+        "total_images": sum(by_day.values()),
+        "by_day": by_day,
+    }
+    try:
+        existing = store.get("settings", key, owner_id)
+        if existing:
+            store.update("settings", key, payload, owner_id)
+        else:
+            store.create("settings", owner_id, payload, record_id=key)
+    except Exception:  # noqa: BLE001 - best-effort analytics cache
+        pass
+    return by_day
+
+
+def sync_native_drive_daily_images(
+    repo,
+    owner_id: str,
+    *,
+    min_interval_seconds: float = 300.0,
+    force: bool = False,
+    drive: DriveStorage | None = None,
+) -> dict[str, int] | None:
+    """Refresh persisted daily Drive image counts when stale (safe no-op if Drive is disconnected)."""
+    if not force:
+        existing = repo.store.get("settings", drive_daily_images_setting_key(owner_id), owner_id) or {}
+        updated_at = existing.get("updated_at")
+        if isinstance(updated_at, (int, float)) and time.time() - float(updated_at) < min_interval_seconds:
+            by_day = existing.get("by_day")
+            return dict(by_day) if isinstance(by_day, dict) else {}
+    try:
+        storage, account_id, account_alias, owns = _open_drive(repo, owner_id, drive=drive)
+    except (APIError, DriveError, GoogleError):
+        return None
+    try:
+        raw_items, _, cached_at = _scan_output_tree(
+            storage, owner_id, account_id, account_alias, force_refresh=force,
+        )
+        return _persist_drive_daily_images(repo.store, owner_id, raw_items, cached_at)
+    except (APIError, DriveError, GoogleError):
+        return None
+    finally:
+        if owns:
+            storage.close()
+
+
 def list_native_outputs(
     repo,
     owner_id: str,
@@ -526,6 +605,7 @@ def list_native_outputs(
         raw_items, _, cached_at = _scan_output_tree(
             storage, owner_id, account_id, account_alias, force_refresh=refresh,
         )
+        _persist_drive_daily_images(repo.store, owner_id, raw_items, cached_at)
         favorites = _load_favorites(repo.store, owner_id)
         imgbed_map = load_native_output_imgbed_map(repo.store, owner_id)
         subfolders = sorted({row["subfolder"] for row in raw_items if row.get("subfolder")})

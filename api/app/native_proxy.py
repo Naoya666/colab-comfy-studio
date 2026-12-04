@@ -763,6 +763,21 @@ class NativeGateway:
                         self.reset_workflow_fingerprint(lease.get("id"))
                     elif request.method == "POST" and normalized_internal == "/prompt" and prompt_fingerprint:
                         self.record_workflow_fingerprint(lease.get("id"), prompt_fingerprint)
+                    elif request.method == "GET" and normalized_internal == "/view":
+                        viewed_file = file if native_api.is_native_output_image(file) else native_api.extract_view_output_image(
+                            scope.get("query_string", b"").decode("ascii", errors="ignore")
+                        )
+                        if viewed_file is not None:
+                            try:
+                                await asyncio.to_thread(
+                                    native_api.record_native_output_files,
+                                    repo.store,
+                                    lease["owner_id"],
+                                    lease,
+                                    [viewed_file],
+                                )
+                            except Exception:  # noqa: BLE001 - never break image streaming on stats failure
+                                pass
                 if key and response.is_success and (reservation or path.startswith("/history/")):
                     data = await self.read_upstream_json(response)
                     if reservation:

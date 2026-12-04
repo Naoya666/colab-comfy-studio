@@ -899,6 +899,13 @@ def tick_ccu(repo, owner_id, *, sampler=None, now=None):
         for row in rows:
             if row.state == "open" and (row.data.get("elapsed_minutes") is None or row.account_id not in values or values[row.account_id].get("error")):
                 _refresh(session, row, moment)
+    if sampling_enabled() and sampler is None:
+        try:
+            from .native_outputs import sync_native_drive_daily_images
+
+            sync_native_drive_daily_images(repo, owner_id, min_interval_seconds=300.0)
+        except Exception:  # noqa: BLE001 - best-effort Drive image stats sync
+            pass
     return {"snapshots": values, "updated_at": moment, "anomalies": anomalies}
 
 
@@ -1044,19 +1051,28 @@ def _moment_to_local_date(value: Any, tz: ZoneInfo) -> str | None:
 
 
 def _collect_daily_image_counts(session, owner, *, start_date=None, end_date=None) -> dict[str, int]:
-    """Count daily generated images from managed jobs, gallery assets (deduped), and Native API outputs."""
+    """Count daily generated images across managed jobs/assets and Native ComfyUI (Drive + gateway), deduped."""
     tz = ZoneInfo(settings.studio_timezone)
-    counts: dict[str, int] = {}
+    managed: dict[str, int] = {}
+    gateway_new: dict[str, int] = {}
+    gateway_legacy: dict[str, int] = {}
+    drive_native: dict[str, int] = {}
     seen_asset_ids: set[str] = set()
 
-    def record(day: str | None, delta: int = 1) -> None:
-        if not day or delta <= 0:
-            return
+    def in_range(day: str | None) -> bool:
+        if not day:
+            return False
         if start_date and day < start_date:
-            return
+            return False
         if end_date and day > end_date:
+            return False
+        return True
+
+    def add_count(target: dict[str, int], day: str | None, delta: int = 1) -> None:
+        if delta <= 0 or not in_range(day):
             return
-        counts[day] = counts.get(day, 0) + delta
+        assert day is not None
+        target[day] = target.get(day, 0) + delta
 
     # 1) Completed non-mock GPU jobs (preserves counts even if gallery assets were deleted later).
     job_rows = session.scalars(
@@ -1088,7 +1104,7 @@ def _collect_daily_image_counts(session, owner, *, start_date=None, end_date=Non
                     continue
                 seen_asset_ids.add(aid)
             added += 1
-        record(day, added)
+        add_count(managed, day, added)
 
     # 2) Non-mock generated gallery assets (preserves counts even if job history was cleared).
     for row in session.scalars(select(AssetRow).where(AssetRow.owner_id == owner)):
@@ -1101,17 +1117,40 @@ def _collect_daily_image_counts(session, owner, *, start_date=None, end_date=Non
             continue
         seen_asset_ids.add(row.id)
         day = _moment_to_local_date(data.get("verified_at"), tz) or _moment_to_local_date(row.created_at, tz)
-        record(day, 1)
+        add_count(managed, day, 1)
 
-    # 3) Native ComfyUI API output files (view_id rows have no `prompt_id` key; one row per output file).
+    # 3) Native ComfyUI gateway records:
+    #    - `kind == "native_output_image"`: all auth modes (url_path, local_open, Bearer key, browser)
+    #    - legacy view_id rows (no `prompt_id` and no `kind`): historical Bearer key outputs
     for row in session.scalars(select(NativeApiPromptRow).where(NativeApiPromptRow.owner_id == owner)):
         data = row.data or {}
         if data.get("prompt_id"):
             continue
         day = _moment_to_local_date(row.created_at, tz)
-        record(day, 1)
+        if data.get("kind") == "native_output_image":
+            add_count(gateway_new, day, 1)
+        else:
+            add_count(gateway_legacy, day, 1)
 
-    return counts
+    # 4) Persisted Google Drive `native-comfy/output/` daily snapshot (covers full Native ComfyUI history).
+    drive_snap = setting(session, f"native-drive-daily-images:{owner}")
+    by_day = drive_snap.get("by_day") if isinstance(drive_snap, dict) else None
+    if isinstance(by_day, dict):
+        for day, raw_count in by_day.items():
+            if not isinstance(day, str) or not in_range(day):
+                continue
+            try:
+                cnt = int(raw_count)
+            except (TypeError, ValueError):
+                continue
+            if cnt > 0:
+                drive_native[day] = cnt
+
+    all_days = set(managed) | set(gateway_new) | set(gateway_legacy) | set(drive_native)
+    return {
+        day: managed.get(day, 0) + max(drive_native.get(day, 0), gateway_new.get(day, 0), gateway_legacy.get(day, 0))
+        for day in all_days
+    }
 
 
 def _collect_daily_entries(session, rows, owner, *, today=None, start_date=None, end_date=None):

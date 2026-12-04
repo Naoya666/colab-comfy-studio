@@ -343,7 +343,9 @@ export function CuDailyChart({
           <span className={styles.chartLegendLabel}>CU 消耗</span>
           <span className={styles.chartLegendVal}>
             {summary.peakCu > 0 && summary.peakPoint
-              ? `峰 ${cuNumber(summary.peakCu)}（${shortDayLabel(summary.peakPoint.date)}）`
+              ? (isNarrow
+                ? `峰 ${cuNumber(summary.peakCu)}`
+                : `峰 ${cuNumber(summary.peakCu)}（${shortDayLabel(summary.peakPoint.date)}）`)
               : `${cuNumber(summary.totalCu)} CU`}
           </span>
         </button>
@@ -362,7 +364,9 @@ export function CuDailyChart({
           <span className={styles.chartLegendLabel}>生图张数</span>
           <span className={styles.chartLegendVal}>
             {summary.peakImages > 0 && summary.peakImagePoint
-              ? `峰 ${summary.peakImages} 张（${shortDayLabel(summary.peakImagePoint.date)}）`
+              ? (isNarrow
+                ? `峰 ${summary.peakImages} 张`
+                : `峰 ${summary.peakImages} 张（${shortDayLabel(summary.peakImagePoint.date)}）`)
               : `${summary.totalImages} 张`}
           </span>
         </button>

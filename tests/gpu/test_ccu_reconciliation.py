@@ -1204,3 +1204,117 @@ def test_cu_daily_counts_generated_images_across_jobs_assets_and_native_api(tmp_
     assert by_date["2026-11-15"]["actual_cu"] == pytest.approx(2.0)
     assert by_date["2026-11-16"]["images"] == 1  # asset-orphan even with 0 CU
     assert by_date["2026-11-16"]["actual_cu"] == pytest.approx(0.0)
+
+
+def test_cu_daily_merges_drive_snapshot_and_url_path_gateway_images_without_double_counting(tmp_path, monkeypatch):
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    from app import native_api
+    from app.common import current_user, get_store
+    from app.config import settings
+    from app.db import NativeApiPromptRow, SettingRow
+    from app.gpu.native_outputs import drive_daily_images_setting_key
+    from app.gpu.repository import GpuJobRow
+    from app.main import app
+    from fastapi.testclient import TestClient
+
+    repo = make_repo(tmp_path)
+    monkeypatch.setattr(settings, "studio_timezone", "Asia/Shanghai")
+    tz = ZoneInfo(settings.studio_timezone)
+
+    # Verify view query parser & idempotent recording for url_path/local_open SillyTavern requests.
+    assert native_api.extract_view_output_image("filename=st_0001.png&subfolder=anima&type=output&rand=0.42") == (
+        "st_0001.png",
+        "anima",
+        "output",
+    )
+    assert native_api.extract_view_output_image("filename=preview.png&subfolder=&type=temp") is None
+    assert native_api.extract_view_output_image("filename=meta.json&subfolder=&type=output") is None
+
+    lease = {"id": "lease-url-path"}
+    assert native_api.record_native_output_files(
+        repo.store, OWNER, lease, [("st_0001.png", "anima", "output"), ("st_0001.png", "anima", "output")]
+    ) == 1
+    assert native_api.record_native_output_files(
+        repo.store, OWNER, lease, [("st_0001.png", "anima", "output")]
+    ) == 0
+
+    def dt_at(day_str: str, hour: int) -> datetime:
+        y, m, d = [int(p) for p in day_str.split("-")]
+        return datetime(y, m, d, hour, 0, tzinfo=tz)
+
+    with repo.store.db_lock(), repo.store.Session.begin() as session:
+        # 2026-11-29: 1 managed job output + Drive snapshot has 82 native images (no gateway rows) -> 83
+        # 2026-11-28: 0 managed + legacy gateway has 2 rows + Drive snapshot has 94 -> max(94, 2) = 94 (no double count!)
+        # 2026-11-30: 0 managed + gateway_new has 5 rows + Drive snapshot has 3 (e.g. 2 deleted in Drive) -> max(3, 5) = 5
+        session.add_all(
+            [
+                GpuJobRow(
+                    id="job-managed-29",
+                    owner_id=OWNER,
+                    idempotency_key="idem-m29",
+                    body_hash="h-m29",
+                    state="completed",
+                    created_at=dt_at("2026-11-29", 10),
+                    data={
+                        "provider": "colab",
+                        "finished_epoch": dt_at("2026-11-29", 10).timestamp(),
+                        "persisted_outputs": [{"id": "asset-m29", "mime": "image/png"}],
+                    },
+                ),
+                NativeApiPromptRow(
+                    id="legacy-28-1",
+                    owner_id=OWNER,
+                    created_at=dt_at("2026-11-28", 12),
+                    data={"lease_id": "l-28"},
+                ),
+                NativeApiPromptRow(
+                    id="legacy-28-2",
+                    owner_id=OWNER,
+                    created_at=dt_at("2026-11-28", 13),
+                    data={"lease_id": "l-28"},
+                ),
+                *[
+                    NativeApiPromptRow(
+                        id=f"new-30-{idx}",
+                        owner_id=OWNER,
+                        created_at=dt_at("2026-11-30", 10 + idx),
+                        data={
+                            "kind": "native_output_image",
+                            "lease_id": "l-30",
+                            "filename": f"img_{idx}.png",
+                            "subfolder": "",
+                        },
+                    )
+                    for idx in range(5)
+                ],
+                SettingRow(
+                    id=drive_daily_images_setting_key(OWNER),
+                    owner_id=OWNER,
+                    data={
+                        "kind": "native_drive_daily_images",
+                        "updated_at": dt_at("2026-11-30", 20).timestamp(),
+                        "by_day": {
+                            "2026-11-28": 94,
+                            "2026-11-29": 82,
+                            "2026-11-30": 3,
+                        },
+                    },
+                ),
+            ]
+        )
+
+    monkeypatch.setitem(app.dependency_overrides, current_user, lambda: {"id": OWNER})
+    monkeypatch.setitem(app.dependency_overrides, get_store, lambda: repo.store)
+    client = TestClient(app)
+
+    res = client.get(
+        "/api/gpu/cu/daily",
+        params={"start_date": "2026-11-28", "end_date": "2026-11-30"},
+    ).json()["data"]
+    by_date = {row["date"]: row for row in res["days"]}
+    assert by_date["2026-11-28"]["images"] == 94
+    assert by_date["2026-11-29"]["images"] == 83
+    assert by_date["2026-11-30"]["images"] == 5
+    assert res["total_images"] == 182
