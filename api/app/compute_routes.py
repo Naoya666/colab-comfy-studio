@@ -1,5 +1,6 @@
 """Colab CU accounting endpoints and a CUDA feasibility job."""
 
+import logging
 import os
 import time
 from datetime import date as LocalDate
@@ -15,6 +16,10 @@ from .gpu.compute import GpuConfig
 from .gpu.cu_guard import CuGuardService
 from .gpu.google import GoogleService
 from .gpu.manifest import digest
+from .gpu.model_download_priority import (
+    model_download_priority_settings,
+    save_model_download_priority_settings,
+)
 from .gpu.rates import minute_rate
 from .gpu.repository import Repository
 from .gpu.specs import (
@@ -272,6 +277,53 @@ def get_gpu_order(request: Request, user=Depends(current_user), st=Depends(get_s
 @router.get("/settings/allocation-retry")
 def get_allocation_retry(request: Request, user=Depends(current_user), st=Depends(get_store)):
     return ok(allocation_retry_settings(st, user["id"]), request)
+
+
+def _sync_live_native_download_priority(store, owner_id: str) -> bool | None:
+    """Best-effort hot-push of the updated download priority to an active local-mode native instance.
+
+    Returns True if synced, False if an active local-mode native instance was unreachable,
+    or None if no ready local-mode native instance is currently running.
+    """
+    from . import native_model_api
+    from .gpu import native
+
+    repo = Repository(store)
+    lease = native.active_lease(repo, owner_id)
+    if not lease or not lease.get("native_ready") or lease.get("native_draining") or native.restart_active(lease):
+        return None
+    storage = native.lease_storage(repo, lease)
+    if storage.get("model_storage_mode") != "local":
+        return None
+    try:
+        base, auth = native.backend_for(repo, owner_id)
+        channel = native_model_api.headers(base, auth, lease, repo=repo)
+        context = native_model_api.runtime_context(repo, lease, credentials=False)
+        native_model_api.rpc_sync("POST", base, channel, "/catalog", body=context, timeout=5)
+        return True
+    except Exception as exc:
+        logging.getLogger(__name__).warning("live native download priority sync skipped (%s)", type(exc).__name__)
+        return False
+
+
+@router.get("/settings/model-download-priority")
+def get_model_download_priority_route(request: Request, user=Depends(current_user), st=Depends(get_store)):
+    return ok(model_download_priority_settings(st, user["id"]), request)
+
+
+@router.put("/settings/model-download-priority")
+def put_model_download_priority_route(body: dict, request: Request, user=Depends(current_user), st=Depends(get_store)):
+    admin(user)
+    if not isinstance(body, dict) or "priority" not in body:
+        raise APIError("MODEL_DOWNLOAD_PRIORITY_INVALID", "请提供有效的 priority 字段", 422)
+    try:
+        saved = save_model_download_priority_settings(st, user["id"], body.get("priority"))
+    except ValueError as exc:
+        raise APIError("MODEL_DOWNLOAD_PRIORITY_INVALID", str(exc), 422) from exc
+    except RuntimeError as exc:
+        raise APIError("SCHEDULER_BUSY", str(exc), 503, True) from exc
+    live_synced = _sync_live_native_download_priority(st, user["id"])
+    return ok({**saved, "live_synced": live_synced}, request)
 
 
 @router.put("/settings/allocation-retry")

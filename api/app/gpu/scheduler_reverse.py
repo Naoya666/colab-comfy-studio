@@ -227,7 +227,11 @@ class SchedulerReverseMixin:
                 current = self._get("jobs", job["id"], job["owner_id"]) or job
                 if current.get("cancel_requested"):
                     return current
-                self._executor(job).start_reverse(self._lease_handle(lease), job, execution_id, image,
+                from .model_download_priority import get_model_download_priority
+
+                download_priority = get_model_download_priority(self.store, job["owner_id"])
+                job_for_start = {**job, "download_priority": download_priority}
+                self._executor(job).start_reverse(self._lease_handle(lease), job_for_start, execution_id, image,
                                                   drive_cache=self._reverse_cache(job))
             except APIError as exc:
                 return self._begin_failure(job, exc.code, exc.message)

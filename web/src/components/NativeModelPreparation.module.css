@@ -46,6 +46,77 @@
   line-height: 1.5;
 }
 
+.priorityBar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 8px 10px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--line);
+  background: var(--bg);
+}
+
+.priorityMeta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.priorityTitle {
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.priorityHint {
+  font-size: 0.72rem;
+  color: var(--muted);
+}
+
+.priorityToggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px;
+  border-radius: var(--r-full);
+  border: 1px solid var(--line-strong);
+  background: var(--surface, var(--bg));
+}
+
+.priorityBtn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 10px;
+  border: 0;
+  border-radius: var(--r-full);
+  background: transparent;
+  color: var(--text-2);
+  font-size: 0.74rem;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+
+.priorityBtn:hover:not(:disabled) {
+  color: var(--text);
+}
+
+.priorityBtn[data-active='true'] {
+  background: color-mix(in srgb, var(--workspace-accent) 16%, var(--bg));
+  color: var(--workspace-accent);
+  font-weight: 600;
+}
+
+.priorityBtn:disabled {
+  opacity: 0.6;
+  cursor: wait;
+}
+
 /* 工作流筛选与选择器 */
 .wfToolbar {
   display: flex;

@@ -65,7 +65,18 @@ FILE_ID = re.compile(r"[A-Za-z0-9_-]{1,200}")
 RANGE = re.compile(r"bytes (\d+)-(\d+)/(\d+)")
 ALIASES = {"unet": "diffusion_models", "clip": "text_encoders", "t2i_adapter": "controlnet"}
 _SEEDVR2_EXTENSIONS = frozenset({".safetensors", ".gguf"})
+DOWNLOAD_PRIORITY_DRIVE_FIRST = "drive_first"
+DOWNLOAD_PRIORITY_EXTERNAL_FIRST = "external_first"
+_VALID_DOWNLOAD_PRIORITIES = frozenset({DOWNLOAD_PRIORITY_DRIVE_FIRST, DOWNLOAD_PRIORITY_EXTERNAL_FIRST})
 LOG = logging.getLogger("studio-native.models")
+
+
+def _normalize_download_priority(value):
+    if isinstance(value, str):
+        cleaned = value.strip().lower()
+        if cleaned in _VALID_DOWNLOAD_PRIORITIES:
+            return cleaned
+    return DOWNLOAD_PRIORITY_DRIVE_FIRST
 
 
 class WorkflowConflictError(ModelError):
@@ -247,6 +258,7 @@ class LocalModels:
         self.catalog = config.get("catalog", [])
         self.tokens = config.get("tokens", {})
         self.drive_auth = config.get("drive_auth", {})
+        self.download_priority = _normalize_download_priority(config.get("download_priority"))
         self.client = http or httpx.Client(timeout=45, trust_env=False, follow_redirects=False)
         self._state_lock = threading.Lock()
         self.drive_tokens = {}
@@ -666,6 +678,16 @@ class LocalModels:
     def signed(self, request):
         return hmac.compare_digest(request.headers.get("X-Studio-Model-Channel", ""), self.config["channel"])
 
+    def get_download_priority(self) -> str:
+        with self._state_lock:
+            return _normalize_download_priority(getattr(self, "download_priority", None))
+
+    def set_download_priority(self, value) -> str:
+        normalized = _normalize_download_priority(value)
+        with self._state_lock:
+            self.download_priority = normalized
+        return normalized
+
     def target(self, category, name, *, directory=None):
         if category not in deps.directories():
             raise ModelError("模型目录未登记，请补充节点映射")
@@ -1058,7 +1080,9 @@ class LocalModels:
             elif not plan["sha256"] and not plan["md5"]:
                 self.check_unpinned_format(scratch, target.suffix.lower(), written)
             if plan["md5"] and md5 != plan["md5"]:
-                raise ModelError("Drive 模型 MD5 不匹配，请检查文件是否已变更")
+                if drive_token:
+                    raise ModelError("Drive 模型 MD5 不匹配，请检查文件是否已变更")
+                raise ModelError("下载文件 MD5 不匹配，请核对版本和来源")
             # Atomic publication with no replacement of imported/loaded weights.
             try:
                 self.publish(scratch, target)
@@ -1138,44 +1162,84 @@ class LocalModels:
                 self._record_model_used(target, plan)
                 return
             url, drive = plan["url"], plan["drive"]
-            token = None
             account = self.config.get("drive_account")
             split_target = _split_model_relpath(target.relative_to(self.model_dir).as_posix())
             target_category = split_target[0] if split_target else category_for(target.relative_to(self.model_dir).parts[0])
             if url or drive:
                 filename(target.name, model_type=target_category)
-            # Priority 1: Google Drive (registered drive_file_id or matching legacy Drive copy)
-            try:
-                if not drive and self.config.get("models_folder") and (not url or plan["sha256"]):
+            priority = self.get_download_priority()
+
+            def _try_drive() -> bool:
+                drive_entry = drive
+                token = None
+                if not drive_entry and self.config.get("models_folder") and (not url or plan["sha256"]):
                     token = self.drive_token(account)
-                    drive = self.legacy_copy(target, plan, token=token)
-                if drive:
-                    filename(target.name, model_type=target_category)
-                    file_id = drive["drive_file_id"]
-                    if not isinstance(file_id, str) or not FILE_ID.fullmatch(file_id):
-                        raise ModelError("Drive 文件 ID 无效")
-                    update(state="downloading", source="drive", host=None)
-                    token = token or self.drive_token(drive.get("account") or account)
-                    if not (plan["sha256"] or plan["md5"] or drive.get("sha256") or drive.get("md5")):
-                        meta = self.drive_metadata(file_id, token)
-                        drive = {**drive, **meta}
-                        if plan["size"] and drive["size"] != plan["size"]:
-                            raise ModelError("Drive 文件大小与记录不符，请重新校验模型库")
-                    drive_plan = {
-                        **plan,
-                        "drive": drive,
-                        **{key: plan[key] or drive.get(key) for key in ("sha256", "size", "md5")},
-                    }
-                    self.transfer(
-                        f"https://www.googleapis.com/drive/v3/files/{quote(file_id)}?alt=media",
-                        target,
-                        drive_plan,
-                        update,
-                        drive_token=token,
-                        persist_provenance=bool(plan["url"] and not plan["sha256"]),
-                    )
-                    update(state="ready", integrity="sha256" if drive_plan["sha256"] else "drive_md5")
-                    self._record_model_used(target, drive_plan)
+                    drive_entry = self.legacy_copy(target, plan, token=token)
+                if not drive_entry:
+                    return False
+                filename(target.name, model_type=target_category)
+                file_id = drive_entry["drive_file_id"]
+                if not isinstance(file_id, str) or not FILE_ID.fullmatch(file_id):
+                    raise ModelError("Drive 文件 ID 无效")
+                update(state="downloading", source="drive", host=None)
+                token = token or self.drive_token(drive_entry.get("account") or account)
+                if not (plan["sha256"] or plan["md5"] or drive_entry.get("sha256") or drive_entry.get("md5")):
+                    meta = self.drive_metadata(file_id, token)
+                    drive_entry = {**drive_entry, **meta}
+                    if plan["size"] and drive_entry["size"] != plan["size"]:
+                        raise ModelError("Drive 文件大小与记录不符，请重新校验模型库")
+                drive_plan = {
+                    **plan,
+                    "drive": drive_entry,
+                    **{key: plan[key] or drive_entry.get(key) for key in ("sha256", "size", "md5")},
+                }
+                self.transfer(
+                    f"https://www.googleapis.com/drive/v3/files/{quote(file_id)}?alt=media",
+                    target,
+                    drive_plan,
+                    update,
+                    drive_token=token,
+                    persist_provenance=bool(plan["url"] and not plan["sha256"]),
+                )
+                update(state="ready", integrity="sha256" if drive_plan["sha256"] else "drive_md5")
+                self._record_model_used(target, drive_plan)
+                return True
+
+            def _try_external() -> bool:
+                if not url:
+                    return False
+                if is_controlled_upscale_extension(target.name):
+                    validate_controlled_upscale_source(url, source=plan.get("source_kind"))
+                update(state="downloading", source="external", host=urlsplit(url).hostname)
+                self.transfer(https_url(url), target, plan, update)
+                update(state="ready", integrity="sha256" if plan["sha256"] else ("drive_md5" if plan["md5"] else "transport"))
+                self._record_model_used(target, plan)
+                return True
+
+            if priority == DOWNLOAD_PRIORITY_EXTERNAL_FIRST:
+                can_try_drive = bool(drive) or bool(self.config.get("models_folder") and (not url or plan["sha256"]))
+                external_error: ModelError | None = None
+                if url:
+                    try:
+                        if _try_external():
+                            return
+                    except DiskSpaceError:
+                        raise
+                    except ModelError as exc:
+                        if not can_try_drive:
+                            raise
+                        external_error = exc
+                        status.pop("attempt", None)
+                        update(fallback=str(exc), bytes=0)
+                if _try_drive():
+                    return
+                if external_error is not None:
+                    raise external_error
+                raise ModelError("找不到明确来源或 Drive 副本，请在模型库登记准确类别和相对路径")
+
+            # Default: Priority 1 Google Drive, Priority 2 Bound external source URL
+            try:
+                if _try_drive():
                     return
             except DiskSpaceError:
                 raise
@@ -1184,15 +1248,9 @@ class LocalModels:
                     raise
                 status.pop("attempt", None)
                 update(fallback=str(exc), bytes=0)
-            # Priority 2: Bound external source URL
-            if not url:
-                raise ModelError("找不到明确来源或 Drive 副本，请在模型库登记准确类别和相对路径")
-            if is_controlled_upscale_extension(target.name):
-                validate_controlled_upscale_source(url, source=plan.get("source_kind"))
-            update(state="downloading", source="external", host=urlsplit(url).hostname)
-            self.transfer(https_url(url), target, plan, update)
-            update(state="ready", integrity="sha256" if plan["sha256"] else ("drive_md5" if plan["md5"] else "transport"))
-            self._record_model_used(target, plan)
+            if _try_external():
+                return
+            raise ModelError("找不到明确来源或 Drive 副本，请在模型库登记准确类别和相对路径")
         except DiskSpaceError as exc:
             update(state="failed", error=str(exc), disk_space_limit=True)
         except ModelError as exc:
@@ -1287,6 +1345,9 @@ class LocalModels:
                     models = studio_worker._restore_weights(
                         self.model_dir.parent, {"weight_files": weights}, timeout, cache, prep=False,
                         preserve_existing=True, use_drive_cache=cache_payload["use_drive_cache"], paths=paths,
+                        download_priority=cache_payload.get("download_priority", self.get_download_priority()),
+                        external_sources=cache_payload.get("weight_external_sources"),
+                        source_tokens=cache_payload.get("source_tokens") or self.tokens,
                     )
                     models.extend(studio_worker._restore_user_loras(
                         self.model_dir.parent, loras, studio_worker._lora_drive_cache(cache_payload),
@@ -1763,18 +1824,24 @@ def install(server, root, folder_paths, node_types):
 
     def sync(body):
         with local._state_lock:
-            local.catalog = body["catalog"]
+            if "catalog" in body:
+                local.catalog = body["catalog"]
             if "tokens" in body:
                 local.tokens = body["tokens"]
             if "drive_auth" in body:
                 local.drive_auth = body["drive_auth"]
+            if "download_priority" in body:
+                local.download_priority = _normalize_download_priority(body["download_priority"])
 
     @server.routes.post("/studio_native/models/catalog")
     async def model_catalog(request):
         if not local.signed(request):
             raise web.HTTPNotFound()
         try:
-            sync(await json_body(request))
+            body = await json_body(request)
+            if "catalog" not in body and "download_priority" not in body:
+                raise KeyError("catalog")
+            sync(body)
         except (ModelError, KeyError, TypeError) as exc:
             return web.json_response(model_problem(str(exc)), status=422)
         return web.json_response({})
@@ -1795,7 +1862,7 @@ def install(server, root, folder_paths, node_types):
             raise web.HTTPNotFound()
         try:
             data = await json_body(request)
-            if "catalog" in data:
+            if any(k in data for k in ("catalog", "tokens", "drive_auth", "download_priority")):
                 sync(data)
             models_list = data.get("models")
             if not isinstance(models_list, list):
@@ -1867,7 +1934,7 @@ def install(server, root, folder_paths, node_types):
             raise web.HTTPNotFound()
         try:
             data = await json_body(request)
-            if "catalog" in data:
+            if any(k in data for k in ("catalog", "tokens", "drive_auth", "download_priority")):
                 sync(data)
             ref = data.get("workflow_ref")
             if ref is not None:
@@ -1903,7 +1970,10 @@ def install(server, root, folder_paths, node_types):
             if any(len(reference) != 2 for reference in references):
                 raise ModelError("创作模型需要明确的类别和文件路径")
             cache_payload = {"drive_cache": data.get("drive_cache"), "lora_drive_cache": data.get("lora_drive_cache"),
-                             "use_drive_cache": data.get("use_drive_cache", True)}
+                             "use_drive_cache": data.get("use_drive_cache", True),
+                             "download_priority": _normalize_download_priority(data.get("download_priority", local.get_download_priority())),
+                             "weight_external_sources": data.get("weight_external_sources"),
+                             "source_tokens": data.get("source_tokens")}
             paths = {}
             ident, _ = local.submit(body, studio=(weights, loras, cache_payload, verify_studio_paths, paths, data["timeout"]))
             await asyncio.sleep(0)

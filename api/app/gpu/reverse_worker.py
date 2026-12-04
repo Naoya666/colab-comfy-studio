@@ -96,72 +96,97 @@ def _space(root, required):
         raise ReverseError("reverse_disk_insufficient")
 
 
-def _download(item, path, cache=None, cache_key=None, on_progress=None):
+def _download(item, path, cache=None, cache_key=None, on_progress=None, download_priority="drive_first"):
     part = path.with_name(path.name + ".part")
     part.unlink(missing_ok=True)
     hit = False
     verified_sha = None
-    try:
-        if cache:
-            entry = None
-            try:
-                entry = cache.lookup(cache_key, item["sha256"], item["expected_bytes"])
-                if entry:
-                    last_report = 0.0
-                    reported_complete = False
-                    if on_progress:
-                        on_progress(0, item["expected_bytes"], path.name, source="drive")
-                        last_report = time.monotonic()
+    priority = "external_first" if download_priority == "external_first" else "drive_first"
+    expected_sha = item["sha256"].lower()
 
-                    def _drive_progress(received, total):
-                        nonlocal last_report, reported_complete
-                        if not on_progress:
-                            return
-                        target_total = total or item["expected_bytes"]
-                        clamped = max(0, min(received, target_total))
-                        now_mono = time.monotonic()
-                        if clamped == 0 or now_mono - last_report >= 1.5 or clamped >= target_total:
-                            on_progress(clamped, target_total, path.name, source="drive")
-                            last_report = now_mono
-                            reported_complete = clamped >= target_total
-
-                    fetched = cache.fetch(
-                        entry,
-                        part,
-                        expected_sha256=item["sha256"],
-                        on_progress=_drive_progress if on_progress else None,
-                    )
-                    if isinstance(fetched, tuple) and fetched and isinstance(fetched[0], str):
-                        verified_sha = fetched[0].lower()
-                    hit = True
-                    if on_progress and not reported_complete:
-                        on_progress(item["expected_bytes"], item["expected_bytes"], path.name, source="drive")
-            except Exception as exc:
-                part.unlink(missing_ok=True)
-                verified_sha = None
-                if entry and ("sha256" in str(exc).lower() or "md5" in str(exc).lower()):
-                    raise ReverseError("reverse_artifact_checksum_mismatch") from exc
-        if not hit:
+    def _try_drive():
+        nonlocal hit, verified_sha
+        if not cache:
+            return False
+        entry = None
+        part.unlink(missing_ok=True)
+        try:
+            entry = cache.lookup(cache_key, item["sha256"], item["expected_bytes"])
+            if not entry:
+                return False
             last_report = 0.0
+            reported_complete = False
             if on_progress:
-                on_progress(0, item["expected_bytes"], path.name, source="http")
+                on_progress(0, item["expected_bytes"], path.name, source="drive")
                 last_report = time.monotonic()
-            with urllib.request.urlopen(item["url"], timeout=45) as response, part.open("xb") as out:
-                received = 0
-                while chunk := response.read(1024 * 1024):
-                    received += len(chunk)
-                    if received > item["expected_bytes"]:
-                        raise ReverseError("reverse_artifact_checksum_mismatch")
-                    out.write(chunk)
-                    if on_progress:
-                        now_mono = time.monotonic()
-                        if now_mono - last_report >= 1.5 or received >= item["expected_bytes"]:
-                            on_progress(received, item["expected_bytes"], path.name, source="http")
-                            last_report = now_mono
-        expected_sha = item["sha256"].lower()
-        actual_sha = verified_sha if hit and verified_sha == expected_sha else _digest(part)
-        if part.stat().st_size != item["expected_bytes"] or actual_sha != expected_sha:
+
+            def _drive_progress(received, total):
+                nonlocal last_report, reported_complete
+                if not on_progress:
+                    return
+                target_total = total or item["expected_bytes"]
+                clamped = max(0, min(received, target_total))
+                now_mono = time.monotonic()
+                if clamped == 0 or now_mono - last_report >= 1.5 or clamped >= target_total:
+                    on_progress(clamped, target_total, path.name, source="drive")
+                    last_report = now_mono
+                    reported_complete = clamped >= target_total
+
+            fetched = cache.fetch(
+                entry,
+                part,
+                expected_sha256=item["sha256"],
+                on_progress=_drive_progress if on_progress else None,
+            )
+            if isinstance(fetched, tuple) and fetched and isinstance(fetched[0], str):
+                verified_sha = fetched[0].lower()
+            actual_sha = verified_sha if verified_sha == expected_sha else _digest(part)
+            if part.stat().st_size != item["expected_bytes"] or actual_sha != expected_sha:
+                raise ReverseError("reverse_artifact_checksum_mismatch")
+            hit = True
+            if on_progress and not reported_complete:
+                on_progress(item["expected_bytes"], item["expected_bytes"], path.name, source="drive")
+            return True
+        except Exception as exc:
+            part.unlink(missing_ok=True)
+            verified_sha = None
+            hit = False
+            if entry and ("sha256" in str(exc).lower() or "md5" in str(exc).lower() or str(exc) == "reverse_artifact_checksum_mismatch"):
+                raise ReverseError("reverse_artifact_checksum_mismatch") from exc
+            return False
+
+    def _try_http():
+        part.unlink(missing_ok=True)
+        last_report = 0.0
+        if on_progress:
+            on_progress(0, item["expected_bytes"], path.name, source="http")
+            last_report = time.monotonic()
+        with urllib.request.urlopen(item["url"], timeout=45) as response, part.open("xb") as out:
+            received = 0
+            while chunk := response.read(1024 * 1024):
+                received += len(chunk)
+                if received > item["expected_bytes"]:
+                    raise ReverseError("reverse_artifact_checksum_mismatch")
+                out.write(chunk)
+                if on_progress:
+                    now_mono = time.monotonic()
+                    if now_mono - last_report >= 1.5 or received >= item["expected_bytes"]:
+                        on_progress(received, item["expected_bytes"], path.name, source="http")
+                        last_report = now_mono
+        if part.stat().st_size != item["expected_bytes"] or _digest(part) != expected_sha:
             raise ReverseError("reverse_artifact_checksum_mismatch")
+
+    try:
+        if priority == "external_first":
+            try:
+                _try_http()
+            except Exception as http_exc:
+                part.unlink(missing_ok=True)
+                if not _try_drive():
+                    raise http_exc
+        else:
+            if not _try_drive():
+                _try_http()
         part.replace(path)
         _receipt(path).write_text(json.dumps(_identity(path, item, item["sha256"])))
         return hit
@@ -453,8 +478,11 @@ def _backfill(config, pending):
     for key, path in pending:
         try:
             file = Path(path)
+            size = file.stat().st_size
             sha, md5 = _hash_file(file)
-            cache.store(key, file, sha, md5, file.stat().st_size)
+            if cache.lookup(key, sha, size):
+                continue
+            cache.store(key, file, sha, md5, size)
         except Exception:
             print("reverse Drive cache upload failed", file=sys.stderr)
 
@@ -549,6 +577,7 @@ def run(payload, root):
             for item, path in zip(catalog.MODELS[key]["artifacts"], key_paths):
                 if not _verified(path, item):
                     missing.append((key, item, path))
+        download_priority = "external_first" if payload.get("download_priority") == "external_first" else "drive_first"
         pending = []
         stages.start("reverse_download_model" if missing else "reverse_model_reuse")
         if missing:
@@ -569,7 +598,9 @@ def run(payload, root):
                         detail = f"正在下载 {filename}（{_format_bytes_pair(received, total)}）"
                     stages.progress(progress=overall, detail=detail)
 
-                if not _download(item, path, cache, cache_key, on_progress=_report):
+                if not _download(
+                    item, path, cache, cache_key, on_progress=_report, download_priority=download_priority,
+                ):
                     pending.append((cache_key, str(path)))
                 completed_bytes += item["expected_bytes"]
         stages.start("reverse_free_memory")

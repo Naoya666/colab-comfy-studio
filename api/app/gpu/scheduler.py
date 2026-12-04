@@ -1320,16 +1320,26 @@ class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin, SchedulerRevers
         if (job.get("snapshot") or {}).get("native_comfy"):
             lease = self._update("leases", lease["id"], {"native_comfy": True}, job["owner_id"])
         try:
+            from .model_download_priority import get_model_download_priority
+
             # The Drive token is attached to an in-memory copy only; it is never persisted.
             cache = self._model_cache(job)
+            download_priority = get_model_download_priority(self.store, job["owner_id"])
             executor_job = {
                 **job,
                 "drive_cache": cache,
                 "use_drive_cache": os.getenv("GPU_MODEL_CACHE", "drive").strip().lower() == "drive",
+                "download_priority": download_priority,
                 "deadline_epoch": job.get("deadline_epoch")
                 if job.get("deadline_epoch") is not None
                 else lease.get("deadline_epoch"),
             }
+            if not (job.get("snapshot") or {}).get("native_comfy"):
+                ext_sources, source_tokens = self._weight_external_context(job)
+                if ext_sources:
+                    executor_job["weight_external_sources"] = ext_sources
+                if source_tokens:
+                    executor_job["source_tokens"] = source_tokens
             if (job.get("snapshot") or {}).get("workflow_smoke") or job.get("workflow_smoke"):
                 expected_baseline = lease.get("vm_baseline_digest")
                 if not expected_baseline and job.get("instance_id"):
@@ -1359,6 +1369,116 @@ class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin, SchedulerRevers
         if signature and lease.get("restored_signature") != signature:
             self._update("leases", lease["id"], {"restored_signature": signature}, job.get("owner_id"))
         return self._update("jobs", job["id"], {"restore_skipped": skipped}, job.get("owner_id"))
+
+    def _weight_external_context(self, job: dict) -> tuple[dict[str, dict[str, str]], dict[str, str]]:
+        """Resolve verified external download URLs & source tokens for reviewed creation weights.
+
+        Attached only to the in-memory executor_job payload so persisted job snapshots,
+        review digests, and Drive cache keys remain untouched.
+        """
+        if self._provider_name(job) != "colab":
+            return {}, {}
+        snapshot = job.get("snapshot") or {}
+        if snapshot.get("prep"):
+            return {}, {}
+        manifest = snapshot.get("manifest") or {}
+        weights = manifest.get("weight_files", manifest.get("weights")) or []
+        if not isinstance(weights, list) or not weights:
+            return {}, {}
+        owner = job.get("owner_id")
+        if not owner:
+            return {}, {}
+        try:
+            from urllib.parse import urlsplit
+
+            from .model_library import ModelLibrary, external_source
+            from .model_sources import CIVITAI_HOSTS, https_url, is_civitai_host
+
+            lib = ModelLibrary(self.store, owner)
+            try:
+                rows = lib.repo.list("model_library", owner)
+                tokens = lib.tokens()
+            finally:
+                lib.close()
+        except Exception:
+            return {}, {}
+
+        by_drive_id: dict[str, dict] = {}
+        by_sha256: dict[str, dict] = {}
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            binding = external_source(row)
+            if not isinstance(binding, dict) or not binding.get("download_url"):
+                continue
+            try:
+                clean_url = https_url(binding["download_url"])
+            except Exception:
+                continue
+            host = (urlsplit(clean_url).hostname or "").lower()
+            kind = binding.get("kind") if isinstance(binding.get("kind"), str) else None
+            if host in CIVITAI_HOSTS and (
+                row.get("source") == "civitai"
+                or ("external_source" in row and is_civitai_host(urlsplit(binding.get("url") or "").hostname))
+            ):
+                kind = "civitai"
+            elif host == "huggingface.co":
+                kind = "huggingface"
+            entry = {
+                "url": clean_url,
+                "kind": kind or "https",
+                "sha256": (row.get("sha256") or row.get("expected_sha256") or "").lower() or None,
+                "verified": binding.get("status") == "verified",
+            }
+            fid = row.get("drive_file_id")
+            if isinstance(fid, str) and fid:
+                prev = by_drive_id.get(fid)
+                if prev is None or (entry["verified"] and not prev["verified"]):
+                    by_drive_id[fid] = entry
+            sha = entry["sha256"]
+            if sha:
+                prev = by_sha256.get(sha)
+                if prev is None or (entry["verified"] and not prev["verified"]):
+                    by_sha256[sha] = entry
+
+        external_sources: dict[str, dict[str, str]] = {}
+        need_hf_token = False
+        need_civitai_token = False
+        for item in weights:
+            if not isinstance(item, dict):
+                continue
+            source = item.get("source", "huggingface")
+            if source == "huggingface":
+                need_hf_token = True
+                continue
+            if source != "drive":
+                continue
+            target = item.get("target")
+            if not isinstance(target, str) or not target:
+                continue
+            weight_sha = (item.get("sha256") or "").lower()
+            matched = None
+            fid = item.get("drive_file_id")
+            if isinstance(fid, str) and fid and fid in by_drive_id:
+                cand = by_drive_id[fid]
+                if not cand["sha256"] or not weight_sha or cand["sha256"] == weight_sha:
+                    matched = cand
+            if matched is None and weight_sha and weight_sha in by_sha256:
+                matched = by_sha256[weight_sha]
+            if matched is not None:
+                external_sources[target] = {"url": matched["url"], "kind": matched["kind"]}
+                host = (urlsplit(matched["url"]).hostname or "").lower()
+                if host == "huggingface.co":
+                    need_hf_token = True
+                elif host in CIVITAI_HOSTS:
+                    need_civitai_token = True
+
+        filtered_tokens: dict[str, str] = {}
+        if need_hf_token and isinstance(tokens.get("huggingface"), str) and tokens["huggingface"]:
+            filtered_tokens["huggingface"] = tokens["huggingface"]
+        if need_civitai_token and isinstance(tokens.get("civitai"), str) and tokens["civitai"]:
+            filtered_tokens["civitai"] = tokens["civitai"]
+        return external_sources, filtered_tokens
 
     def _model_cache(self, job: dict) -> dict | None:
         """Drive cache for reviewed model weights; None means download from Hugging Face."""

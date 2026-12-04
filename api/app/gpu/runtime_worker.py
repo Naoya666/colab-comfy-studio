@@ -12,9 +12,11 @@ import contextlib
 import csv
 import errno
 import hashlib
+import http.client
 import importlib
 import importlib.metadata
 import io
+import ipaddress
 import json
 import math
 import os
@@ -25,6 +27,7 @@ import shutil
 import signal
 import site
 import socket
+import ssl
 import subprocess
 import sys
 import sysconfig
@@ -38,7 +41,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError, URLError
-from urllib.parse import quote, urlencode, urlsplit
+from urllib.parse import quote, urlencode, urljoin, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
 
 MAX_OUTPUT_BYTES = 100 * 1024 * 1024
@@ -2378,10 +2381,208 @@ def _restore_user_loras(comfy: Path, files: list[dict], cache: DriveCache | None
     return records
 
 
+_CIVITAI_HOSTS = frozenset({"civitai.com", "civitai.red"})
+_EXTERNAL_CHUNK = 1024 * 1024
+
+
+def _is_disk_space_error(exc: BaseException) -> bool:
+    cause: BaseException | None = exc
+    while cause is not None:
+        if isinstance(cause, OSError) and cause.errno == errno.ENOSPC:
+            return True
+        if isinstance(cause, WorkerError) and "磁盘空间不足" in str(cause):
+            return True
+        cause = cause.__cause__
+    return False
+
+
+def _public_https_addresses(host: str) -> list[str]:
+    try:
+        addresses = list(dict.fromkeys(x[4][0] for x in socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)))
+    except OSError as exc:
+        raise WorkerError("外链域名解析失败") from exc
+    if not addresses:
+        raise WorkerError("外链域名解析失败")
+    for raw_ip in addresses:
+        addr = ipaddress.ip_address(raw_ip.split("%", 1)[0])
+        if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped:
+            addr = addr.ipv4_mapped
+        if not addr.is_global or addr.is_multicast or addr.is_reserved:
+            raise WorkerError("外链地址指向非公网网络，已拒绝")
+    return addresses
+
+
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    """Connect to a pre-validated public IP while retaining TLS SNI and Host verification."""
+
+    def __init__(self, host: str, address: str, *, timeout: float = 60.0) -> None:
+        super().__init__(host, port=443, timeout=timeout, context=ssl.create_default_context())
+        self._pinned_address = address
+
+    def connect(self) -> None:
+        raw_sock = socket.create_connection((self._pinned_address, 443), self.timeout)
+        try:
+            self.sock = self._context.wrap_socket(raw_sock, server_hostname=self.host)
+        except Exception:
+            raw_sock.close()
+            raise
+
+
+def _validate_external_https_url(url: str) -> tuple[str, str]:
+    if not isinstance(url, str) or not url or len(url) > 4096 or any(ord(c) < 33 for c in url):
+        raise WorkerError("外链地址格式无效")
+    parsed = urlsplit(url)
+    if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password or parsed.port not in {None, 443} or parsed.fragment:
+        raise WorkerError("外链仅支持无内嵌凭据的 HTTPS 链接")
+    path = parsed.path or "/"
+    if parsed.query:
+        path = f"{path}?{parsed.query}"
+    return parsed.hostname.lower(), path
+
+
+def _download_external_url(
+    url: str,
+    dest: Path,
+    *,
+    expected_sha256: str,
+    expected_size: int | None,
+    tokens: dict[str, str] | None = None,
+    timeout: float = 60.0,
+    label: str = "",
+) -> tuple[str, str]:
+    """Stream-download a pinned weight from HTTPS (HF / Civitai / direct) with SSRF & SHA-256 checks."""
+    initial_host, _ = _validate_external_https_url(url)
+    tokens = tokens or {}
+    expected_sha = expected_sha256.lower()
+    if expected_size:
+        _check_model_space(dest.parent, expected_size)
+
+    for attempt in range(3):
+        dest.unlink(missing_ok=True)
+        current_url = url
+        try:
+            response = None
+            conn = None
+            for _hop in range(6):
+                host, path = _validate_external_https_url(current_url)
+                address = _public_https_addresses(host)[0]
+                headers = {
+                    "Host": host,
+                    "Accept-Encoding": "identity",
+                    "Connection": "close",
+                    "User-Agent": "colab-comfy-studio/1.0",
+                }
+                if host == initial_host:
+                    if host == "huggingface.co" and isinstance(tokens.get("huggingface"), str) and tokens["huggingface"]:
+                        headers["Authorization"] = "Bearer " + tokens["huggingface"]
+                    elif host in _CIVITAI_HOSTS and isinstance(tokens.get("civitai"), str) and tokens["civitai"]:
+                        headers["Authorization"] = "Bearer " + tokens["civitai"]
+                conn = _PinnedHTTPSConnection(host, address, timeout=min(max(float(timeout), 15.0), 120.0))
+                try:
+                    conn.request("GET", path, headers=headers)
+                    response = conn.getresponse()
+                except Exception:
+                    conn.close()
+                    raise
+                if response.status in {301, 302, 303, 307, 308}:
+                    location = response.getheader("Location")
+                    response.close()
+                    conn.close()
+                    response = None
+                    conn = None
+                    if not location:
+                        raise WorkerError("外链重定向缺少目标地址")
+                    current_url = urljoin(current_url, location)
+                    continue
+                break
+            else:
+                raise WorkerError("外链重定向次数过多")
+
+            assert response is not None and conn is not None
+            try:
+                status = response.status
+                if status >= 400:
+                    msg = {
+                        401: "外链鉴权失败（HTTP 401）",
+                        403: "外链无权限访问（HTTP 403）",
+                        404: "外链模型不存在或已失效（HTTP 404）",
+                        429: "外链触发限流（HTTP 429）",
+                    }.get(status, f"外链返回错误（HTTP {status}）")
+                    if status in {401, 403, 404}:
+                        raise WorkerError(msg)
+                    raise OSError(msg)
+                if status != 200:
+                    raise OSError(f"外链返回非完整响应（HTTP {status}）")
+                ctype = (response.getheader("Content-Type") or "").split(";")[0].strip().lower()
+                if ctype in {"text/html", "application/json", "text/plain"}:
+                    raise WorkerError("外链未返回模型文件")
+                cenc = (response.getheader("Content-Encoding") or "identity").strip().lower()
+                if cenc != "identity":
+                    raise WorkerError("外链返回了不受支持的压缩传输")
+                raw_len = response.getheader("Content-Length")
+                declared = int(raw_len) if raw_len and raw_len.isdigit() else 0
+                if expected_size and declared and declared != expected_size:
+                    raise WorkerError("外链文件大小与已审核记录不符")
+                limit = expected_size or declared or None
+                if limit:
+                    _check_model_space(dest.parent, limit)
+                sha_hasher = hashlib.sha256()
+                md5_hasher = hashlib.md5(usedforsecurity=False)
+                written = 0
+                next_space_check = 32 * _EXTERNAL_CHUNK
+                with dest.open("wb") as output:
+                    while True:
+                        chunk = response.read(_EXTERNAL_CHUNK)
+                        if not chunk:
+                            break
+                        if limit and written + len(chunk) > limit:
+                            raise WorkerError("外链下载内容超过声明大小")
+                        if written >= next_space_check:
+                            _check_model_space(dest.parent, max(len(chunk), (limit - written) if limit else _EXTERNAL_CHUNK))
+                            next_space_check = written + 32 * _EXTERNAL_CHUNK
+                        output.write(chunk)
+                        sha_hasher.update(chunk)
+                        md5_hasher.update(chunk)
+                        written += len(chunk)
+                    output.flush()
+                    os.fsync(output.fileno())
+            finally:
+                response.close()
+                conn.close()
+
+            if written <= 0 or (expected_size is not None and written != expected_size):
+                raise WorkerError("外链下载文件大小与已审核记录不符")
+            actual_sha = sha_hasher.hexdigest()
+            actual_md5 = md5_hasher.hexdigest()
+            if actual_sha != expected_sha:
+                raise WorkerError("外链下载文件 SHA-256 与已审核记录不符")
+            return actual_sha, actual_md5
+        except WorkerError as exc:
+            dest.unlink(missing_ok=True)
+            if _is_disk_space_error(exc) or any(
+                k in str(exc) for k in ("401", "403", "404", "SHA-256", "大小", "非公网", "未返回模型文件", "HTTPS", "格式无效")
+            ):
+                raise
+            if attempt == 2:
+                raise
+            time.sleep(1 + attempt)
+        except (OSError, http.client.HTTPException, ValueError) as exc:
+            dest.unlink(missing_ok=True)
+            if _is_disk_space_error(exc):
+                raise WorkerError("Colab 本地磁盘空间不足") from exc
+            if attempt == 2:
+                raise WorkerError(f"外链下载失败（{label or 'weight'}）：{_safe_error(exc)[:120]}") from exc
+            time.sleep(1 + attempt)
+    raise WorkerError("外链下载失败")
+
+
 def _restore_weights(
     comfy: Path, manifest: dict, timeout: float, cache: DriveCache | None, prep: bool,
     *, preserve_existing: bool = False, warm_models: Path | None = None, use_drive_cache: bool = True,
     paths: dict[str, Path] | None = None, env_future: Any = None,
+    download_priority: str = "drive_first",
+    external_sources: dict[str, dict[str, Any]] | None = None,
+    source_tokens: dict[str, str] | None = None,
 ) -> list[dict]:
     """Bring every reviewed weight file in, four at a time, on the destination filesystem."""
     checked = _validate_weights(manifest)
@@ -2461,54 +2662,126 @@ def _restore_weights(
                 _publish_model(source, target, preserve_existing=preserve_existing)
                 _record_local_hash(target, sha256=actual_sha, md5=actual_md5)
 
+        priority = "external_first" if download_priority == "external_first" else "drive_first"
+        ext_entry = (external_sources or {}).get(item["target"]) if isinstance(external_sources, dict) else None
+        ext_url = ext_entry.get("url") if isinstance(ext_entry, dict) and isinstance(ext_entry.get("url"), str) else None
+        hf_token = (source_tokens or {}).get("huggingface") if isinstance(source_tokens, dict) else None
+
+        def download_hf() -> None:
+            _check_model_space(scratch, item["size"] or 0)
+            try:
+                from huggingface_hub import hf_hub_download
+            except ImportError:
+                if env_future is not None:
+                    env_future.result()
+                    importlib.invalidate_caches()
+                from huggingface_hub import hf_hub_download
+
+            hf_kwargs: dict[str, Any] = {"revision": item["revision"], "local_dir": str(scratch)}
+            if isinstance(hf_token, str) and hf_token:
+                hf_kwargs["token"] = hf_token
+            source = Path(hf_hub_download(item["repo_id"], item["filename"], **hf_kwargs))
+            if not source.is_file():
+                raise WorkerError("reviewed model download produced no file")
+            sha256, md5 = _hash_file(source)
+            size = source.stat().st_size
+            if not size or sha256 != item["sha256"] or (item["size"] is not None and size != item["size"]):
+                raise WorkerError("downloaded model sha256 or size mismatch")
+            record.update(source="huggingface")
+            if prep and cache is not None:
+                try:
+                    cache.store(item["target"], source, sha256, md5, size)
+                    record["cache_stored"] = True
+                except Exception as exc:  # The prep report records an incomplete cache fill.
+                    record.update(cache_stored=False, cache_error=_model_download_error(exc))
+            elif not prep:
+                _publish_model(source, target, preserve_existing=preserve_existing)
+                _record_local_hash(target, sha256=sha256, md5=md5)
+
+        def download_drive_weight() -> None:
+            entry = drive_entry(item)
+            if not prep:
+                fetch(entry, scratch / "drive")
+            record.update(source="drive")
+            if prep:
+                record["cache_stored"] = True  # The library file is already in Drive.
+
+        def download_external_weight() -> None:
+            assert ext_url is not None
+            ext_path = scratch / "external"
+            actual_sha, actual_md5 = _download_external_url(
+                ext_url,
+                ext_path,
+                expected_sha256=item["sha256"],
+                expected_size=item["size"],
+                tokens=source_tokens,
+                timeout=timeout,
+                label=item["target"],
+            )
+            if not prep:
+                _publish_model(ext_path, target, preserve_existing=preserve_existing)
+                _record_local_hash(target, sha256=actual_sha, md5=actual_md5)
+            record.update(source="external")
+
+        def try_drive_cache() -> bool:
+            if cache is None or not use_drive_cache:
+                return False
+            entry = cache.lookup(item["target"], item["sha256"], item["size"])
+            if not entry:
+                return False
+            if not prep:
+                fetch(entry, scratch / "drive")
+            record.update(source="drive")
+            return True
+
         try:
             if item.get("source") == "drive":
-                entry = drive_entry(item)
-                if not prep:
-                    fetch(entry, scratch / "drive")
-                record.update(source="drive")
-                if prep:
-                    record["cache_stored"] = True  # The library file is already in Drive.
-            else:
-                entry = None
-                if cache is not None and use_drive_cache:
+                if not prep and priority == "external_first" and ext_url:
                     try:
-                        entry = cache.lookup(item["target"], item["sha256"], item["size"])
-                    except Exception as exc:  # Cache lookup is optional for pinned Hugging Face models.
-                        record["cache_error"] = _model_download_error(exc)
-                if entry:
-                    if not prep:
-                        fetch(entry, scratch / "drive")
-                    record.update(source="drive")
+                        download_external_weight()
+                    except Exception as exc:
+                        if _is_disk_space_error(exc):
+                            raise
+                        record["external_error"] = _model_download_error(exc)
+                        (scratch / "external").unlink(missing_ok=True)
+                        download_drive_weight()
                 else:
-                    _check_model_space(scratch, item["size"] or 0)
                     try:
-                        from huggingface_hub import hf_hub_download
-                    except ImportError:
-                        if env_future is not None:
-                            env_future.result()
-                            importlib.invalidate_caches()
-                        from huggingface_hub import hf_hub_download
-
-                    source = Path(hf_hub_download(
-                        item["repo_id"], item["filename"], revision=item["revision"], local_dir=str(scratch)
-                    ))
-                    if not source.is_file():
-                        raise WorkerError("reviewed model download produced no file")
-                    sha256, md5 = _hash_file(source)
-                    size = source.stat().st_size
-                    if not size or sha256 != item["sha256"] or (item["size"] is not None and size != item["size"]):
-                        raise WorkerError("downloaded model sha256 or size mismatch")
-                    record.update(source="huggingface")
-                    if prep and cache is not None:
+                        download_drive_weight()
+                    except Exception as exc:
+                        if prep or not ext_url or _is_disk_space_error(exc):
+                            raise
+                        record["drive_error"] = _model_download_error(exc)
+                        (scratch / "drive").unlink(missing_ok=True)
+                        download_external_weight()
+            else:
+                if not prep and priority == "external_first":
+                    try:
+                        download_hf()
+                    except Exception as exc:
+                        if _is_disk_space_error(exc) or cache is None or not use_drive_cache:
+                            raise
+                        record["external_error"] = _model_download_error(exc)
                         try:
-                            cache.store(item["target"], source, sha256, md5, size)
-                            record["cache_stored"] = True
-                        except Exception as exc:  # The prep report records an incomplete cache fill.
-                            record.update(cache_stored=False, cache_error=_model_download_error(exc))
-                    elif not prep:
-                        _publish_model(source, target, preserve_existing=preserve_existing)
-                        _record_local_hash(target, sha256=sha256, md5=md5)
+                            if not try_drive_cache():
+                                raise exc
+                        except Exception:
+                            raise exc
+                else:
+                    entry = None
+                    if cache is not None and use_drive_cache:
+                        try:
+                            entry = cache.lookup(item["target"], item["sha256"], item["size"])
+                        except Exception as exc:  # Cache lookup is optional for pinned Hugging Face models.
+                            if _is_disk_space_error(exc):
+                                raise
+                            record["cache_error"] = _model_download_error(exc)
+                    if entry:
+                        if not prep:
+                            fetch(entry, scratch / "drive")
+                        record.update(source="drive")
+                    else:
+                        download_hf()
         except Exception as exc:
             raise WorkerError(f"模型 {item['target']} 恢复失败：{_model_download_error(exc)}") from exc
         record["seconds"] = round(time.time() - started, 1)
@@ -2788,6 +3061,9 @@ def _creation_service(service_dir, payload, manifest, commit, nodes, checked, us
     comfy = service_dir / "ComfyUI"
     timeout = min(float(payload.get("download_timeout_seconds", 600)), 600)
     use_drive_cache = payload.get("use_drive_cache", True)
+    download_priority = payload.get("download_priority", "drive_first")
+    external_sources = payload.get("weight_external_sources")
+    source_tokens = payload.get("source_tokens")
     service_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     in_place_reuse = _can_reuse_in_place_env(service_dir, code_fp, commit, nodes)
 
@@ -2817,6 +3093,9 @@ def _creation_service(service_dir, payload, manifest, commit, nodes, checked, us
                     _restore_weights,
                     comfy, manifest, timeout, _drive_cache(payload), False,
                     use_drive_cache=use_drive_cache,
+                    download_priority=download_priority,
+                    external_sources=external_sources,
+                    source_tokens=source_tokens,
                 )
                 loras_future = pool.submit(
                     _restore_user_loras,
@@ -2825,8 +3104,13 @@ def _creation_service(service_dir, payload, manifest, commit, nodes, checked, us
                 weights = weights_future.result()
                 loras_future.result()
         else:
-            weights = _restore_weights(comfy, manifest, timeout, _drive_cache(payload), prep=False,
-                                       use_drive_cache=use_drive_cache)
+            weights = _restore_weights(
+                comfy, manifest, timeout, _drive_cache(payload), prep=False,
+                use_drive_cache=use_drive_cache,
+                download_priority=download_priority,
+                external_sources=external_sources,
+                source_tokens=source_tokens,
+            )
             if user_loras:
                 stages.start("restore_loras")
                 _restore_user_loras(comfy, user_loras, _lora_drive_cache(payload))
@@ -2878,6 +3162,9 @@ def _creation_service(service_dir, payload, manifest, commit, nodes, checked, us
             weights = _restore_weights(
                 comfy, manifest, timeout, _drive_cache(payload), prep=False,
                 warm_models=warm_models, use_drive_cache=use_drive_cache, env_future=env_future,
+                download_priority=download_priority,
+                external_sources=external_sources,
+                source_tokens=source_tokens,
             )
             if loras_future is not None:
                 if not loras_future.done():
@@ -2890,8 +3177,13 @@ def _creation_service(service_dir, payload, manifest, commit, nodes, checked, us
         stages.start("restore_env")
         env = _restore_env(service_dir, commit, timeout, env_cache, build=False, custom_nodes=nodes)
         stages.start("restore_weights")
-        weights = _restore_weights(comfy, manifest, timeout, _drive_cache(payload), prep=False,
-                                   warm_models=warm_models, use_drive_cache=use_drive_cache)
+        weights = _restore_weights(
+            comfy, manifest, timeout, _drive_cache(payload), prep=False,
+            warm_models=warm_models, use_drive_cache=use_drive_cache,
+            download_priority=download_priority,
+            external_sources=external_sources,
+            source_tokens=source_tokens,
+        )
         if user_loras:
             stages.start("restore_loras")
             _restore_user_loras(comfy, user_loras, _lora_drive_cache(payload))
@@ -3028,8 +3320,13 @@ def _run_comfy(root: Path, payload: dict, manifest: dict, graph: dict, stages: _
         if not is_workflow_smoke:
             parked = root.parent / ".warm" / "ComfyUI"
             warm_models = _local_models(parked) if parked.is_dir() else None
-        weights = _restore_weights(comfy, manifest, timeout, _drive_cache(payload), prep=False,
-                                   warm_models=warm_models, use_drive_cache=payload.get("use_drive_cache", True))
+        weights = _restore_weights(
+            comfy, manifest, timeout, _drive_cache(payload), prep=False,
+            warm_models=warm_models, use_drive_cache=payload.get("use_drive_cache", True),
+            download_priority=payload.get("download_priority", "drive_first"),
+            external_sources=payload.get("weight_external_sources"),
+            source_tokens=payload.get("source_tokens"),
+        )
     try:
         if user_loras and not service:
             stages.start("restore_loras")

@@ -299,8 +299,11 @@ def build_reverse_launch_code(execution_id, payload, image_bytes, *, drive_cache
     execution_id = _uuid4(execution_id)
     clean = {key: payload[key] for key in (
         "model_key", "tag_model_key", "output_style", "extra_instruction", "schema_spec", "wd14_params",
-        "effective_spec", "borrowed_native",
+        "effective_spec", "borrowed_native", "download_priority",
     ) if key in payload}
+    if "download_priority" in clean:
+        raw_prio = str(clean["download_priority"] or "").strip().lower()
+        clean["download_priority"] = raw_prio if raw_prio in {"drive_first", "external_first"} else "drive_first"
     clean.update(mode="image_reverse", input_path=f"/content/ai-studio/{execution_id}/input.bin")
     files = {
         name: base64.b64encode(Path(__file__).with_name(name).read_bytes()).decode()
@@ -1140,6 +1143,36 @@ class MCPGPUExecutor:
                 payload["snapshot"] = {**snapshot, "runtime_compute_spec": None}
         if job.get("expected_baseline_digest"):
             payload["expected_baseline_digest"] = job["expected_baseline_digest"]
+        if "download_priority" in job:
+            raw_priority = str(job.get("download_priority") or "").strip().lower()
+            if raw_priority in {"drive_first", "external_first"}:
+                payload["download_priority"] = raw_priority
+        ext_sources = job.get("weight_external_sources")
+        if isinstance(ext_sources, dict) and ext_sources:
+            clean_ext = {}
+            for target, entry in ext_sources.items():
+                if (
+                    isinstance(target, str)
+                    and target
+                    and isinstance(entry, dict)
+                    and isinstance(entry.get("url"), str)
+                    and entry["url"].startswith("https://")
+                ):
+                    clean_ext[target] = {
+                        "url": entry["url"],
+                        **({"kind": str(entry["kind"])} if isinstance(entry.get("kind"), str) and entry["kind"] else {}),
+                    }
+            if clean_ext:
+                payload["weight_external_sources"] = clean_ext
+        source_tokens = job.get("source_tokens")
+        if isinstance(source_tokens, dict) and source_tokens:
+            clean_tokens = {
+                k: v
+                for k, v in source_tokens.items()
+                if k in {"huggingface", "civitai"} and isinstance(v, str) and v
+            }
+            if clean_tokens:
+                payload["source_tokens"] = clean_tokens
         if "lora_drive_cache" in job:
             loras = job["lora_drive_cache"]
             payload["lora_drive_cache"] = (
@@ -1275,6 +1308,7 @@ print(json.dumps({{"interrupted": interrupted}}))
         request = job["reverse_request"]
         payload = {
             **request, "schema_spec": job["snapshot"].get("schema_spec"),
+            "download_priority": job.get("download_priority", "drive_first"),
             "wd14_params": {
                 "general": request["wd14_general_threshold"], "character": request["wd14_character_threshold"],
                 "keep_rating": request["wd14_keep_rating"], "replace_underscores": request["wd14_replace_underscores"],

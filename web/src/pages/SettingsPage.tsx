@@ -5,6 +5,7 @@ import type { GpuSettings, GpuSpecKey, GpuUsage, Project } from '../lib/gpu-api'
 import { GoogleOAuthSetup } from '../components/GoogleOAuthSetup';
 import { AccountDirectory, type GpuAccount } from '../components/AccountDirectory';
 import { GpuOrderSettings } from '../components/GpuOrderSettings';
+import { ModelDownloadPrioritySettings } from '../components/ModelDownloadPrioritySettings';
 import { AllocationRetrySettings } from '../components/AllocationRetrySettings';
 import { TelegramSettings } from '../components/TelegramSettings';
 import { ImgBedSettings } from '../components/ImgBedSettings';
@@ -99,6 +100,10 @@ export function SettingsPanel({
           <ThemePicker />
         </div>
       </section>
+
+      <div className={styles.workspaceWide}>
+        <ModelDownloadPrioritySettings canEdit={canEditGuard} />
+      </div>
 
       <div className={styles.workspaceWide}>
         <GpuOrderSettings

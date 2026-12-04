@@ -1284,6 +1284,31 @@ export const saveAllocationRetrySettings = (body: Omit<AllocationRetrySettings, 
     body: JSON.stringify(body),
   });
 
+export type ModelDownloadPriority = 'drive_first' | 'external_first';
+
+export interface ModelDownloadPrioritySettings {
+  priority: ModelDownloadPriority;
+  default: ModelDownloadPriority;
+  updated_at: string | null;
+  live_synced?: boolean | null;
+}
+
+export const MODEL_DOWNLOAD_PRIORITY_EVENT = 'studio:model-download-priority-changed';
+
+export const getModelDownloadPriority = (signal?: AbortSignal) =>
+  apiFetch<ModelDownloadPrioritySettings>('/api/gpu/settings/model-download-priority', { cache: 'no-store', signal });
+
+export const saveModelDownloadPriority = async (priority: ModelDownloadPriority) => {
+  const saved = await apiFetch<ModelDownloadPrioritySettings>('/api/gpu/settings/model-download-priority', {
+    method: 'PUT',
+    body: JSON.stringify({ priority }),
+  });
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent<ModelDownloadPriority>(MODEL_DOWNLOAD_PRIORITY_EVENT, { detail: saved.priority }));
+  }
+  return saved;
+};
+
 export type ReusePreviewDecision =
   | 'unsupported_spec'
   | 'reuse_direct'

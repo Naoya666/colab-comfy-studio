@@ -1243,6 +1243,7 @@ def run(root, payload, stages):
                                                             "drive_auth": secret["drive_auth"], "tokens": secret.get("source_tokens", {}),
                                                             "drive_account": secret["drive_account"],
                                                             "models_folder": secret["models_folder_id"],
+                                                            "download_priority": secret.get("download_priority", "drive_first"),
                                                             "directories": secret["directories"], "rules": secret["rules"]}))
                 else:
                     local_config.unlink(missing_ok=True)

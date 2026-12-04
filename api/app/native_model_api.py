@@ -9,6 +9,7 @@ from .common import APIError
 from .gpu import native
 from .gpu.accounts import AccountService
 from .gpu.google import GoogleError, GoogleService
+from .gpu.model_download_priority import get_model_download_priority
 from .gpu.model_library import ModelLibrary
 from .security import decrypt_secret
 
@@ -27,8 +28,9 @@ def runtime_context(repo, lease, *, credentials=True):
         mount_account = accounts.resolve_drive_account_id(job.get("drive_account_id") or job.get("account_id")) or default
     allowed = {library_account, mount_account}
     catalog = [row for row in native.local_catalog(repo, owner) if row["account"] in allowed]
+    download_priority = get_model_download_priority(repo, owner)
     if not credentials:
-        return {"catalog": catalog}
+        return {"catalog": catalog, "download_priority": download_priority}
     drive_auth = {}
     for account in allowed:
         with httpx.Client(trust_env=False) as client:
@@ -49,7 +51,12 @@ def runtime_context(repo, lease, *, credentials=True):
                 except (GoogleError, ValueError):
                     pass
                 break
-    return {"catalog": catalog, "tokens": lib.tokens(), "drive_auth": drive_auth}
+    return {
+        "catalog": catalog,
+        "tokens": lib.tokens(),
+        "drive_auth": drive_auth,
+        "download_priority": download_priority,
+    }
 
 
 def headers(base, auth, lease, repo=None):

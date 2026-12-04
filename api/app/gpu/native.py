@@ -859,7 +859,9 @@ def runtime_secrets(repo, job):
                                                     "refresh_token": refresh_token}
             extra = {"model_channel": model_channel(job["lease_id"], tunnel), "drive_account": drive_account,
                      "source_tokens": context["tokens"], "drive_auth": context["drive_auth"],
-                     "catalog": context["catalog"], "directories": model_dependencies.directories(),
+                     "catalog": context["catalog"],
+                     "download_priority": context.get("download_priority", "drive_first"),
+                     "directories": model_dependencies.directories(),
                      "rules": model_dependencies.rules()}
         return {"owner_folder_id": drive._owner_folder_id, "models_folder_id": cache["folder_id"],
                 "lease_id": job.get("lease_id"),

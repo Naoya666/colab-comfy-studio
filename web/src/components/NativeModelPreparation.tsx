@@ -23,7 +23,15 @@ import {
   Star,
   X,
 } from 'lucide-react';
-import { ApiError, apiFetch, apiMessage } from '../lib/gpu-api';
+import {
+  ApiError,
+  apiFetch,
+  apiMessage,
+  getModelDownloadPriority,
+  MODEL_DOWNLOAD_PRIORITY_EVENT,
+  saveModelDownloadPriority,
+  type ModelDownloadPriority,
+} from '../lib/gpu-api';
 import {
   applyPrefsToWorkflows,
   countExplicitDeclarations,
@@ -141,6 +149,8 @@ export function NativeModelPreparation() {
   const [notice, setNotice] = useState('');
   const [error, setError] = useState('');
   const [sending, setSending] = useState(false);
+  const [downloadPriority, setDownloadPriority] = useState<ModelDownloadPriority>('drive_first');
+  const [priorityBusy, setPriorityBusy] = useState(false);
   const [copiedPath, setCopiedPath] = useState('');
   const initialFetched = useRef(false);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -149,6 +159,48 @@ export function NativeModelPreparation() {
   useEffect(() => () => {
     if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
   }, []);
+
+  const loadDownloadPriority = useCallback(async () => {
+    try {
+      const data = await getModelDownloadPriority();
+      setDownloadPriority(data.priority === 'external_first' ? 'external_first' : 'drive_first');
+    } catch {
+      /* keep default priority if read fails */
+    }
+  }, []);
+
+  useEffect(() => {
+    const onChanged = (event: Event) => {
+      const detail = (event as CustomEvent<ModelDownloadPriority>).detail;
+      if (detail === 'drive_first' || detail === 'external_first') {
+        setDownloadPriority(detail);
+      }
+    };
+    window.addEventListener(MODEL_DOWNLOAD_PRIORITY_EVENT, onChanged);
+    return () => window.removeEventListener(MODEL_DOWNLOAD_PRIORITY_EVENT, onChanged);
+  }, []);
+
+  async function switchDownloadPriority(next: ModelDownloadPriority) {
+    if (priorityBusy || next === downloadPriority) return;
+    setPriorityBusy(true);
+    setError('');
+    setNotice('');
+    try {
+      const saved = await saveModelDownloadPriority(next);
+      const resolved = saved.priority === 'external_first' ? 'external_first' : 'drive_first';
+      setDownloadPriority(resolved);
+      const label = resolved === 'external_first' ? '外链优先' : '云盘优先';
+      setNotice(
+        saved.live_synced
+          ? `下载优先级已热切换为「${label}」（对新任务与排队中模型立即生效，不中断正在下载的文件）`
+          : `下载优先级已切换为「${label}」（对新任务立即生效）`,
+      );
+    } catch (cause) {
+      setError(apiMessage(cause));
+    } finally {
+      setPriorityBusy(false);
+    }
+  }
 
   const pickFallbackKey = useCallback((list: DriveWorkflowItem[], allowHidden: boolean): string => {
     const visible = allowHidden ? list : list.filter(item => !item.hidden);
@@ -408,6 +460,7 @@ export function NativeModelPreparation() {
     if ((event.currentTarget as HTMLDetailsElement).open && !initialFetched.current) {
       initialFetched.current = true;
       void loadWorkflows(false);
+      void loadDownloadPriority();
     }
   }}>
     <summary>
@@ -427,6 +480,37 @@ export function NativeModelPreparation() {
     </summary>
     <div className="foldContent">
       <p className={styles.intro}>首次用酒馆等客户端调用前，可以先在这里把模型下载到当前实例。冷下载仍受客户端自身的请求超时限制。</p>
+
+      <div className={styles.priorityBar} role="region" aria-label="模型下载优先级快捷切换">
+        <div className={styles.priorityMeta}>
+          <span className={styles.priorityTitle}>下载优先级</span>
+          <span className={styles.priorityHint}>支持热切换，对新任务与排队中模型生效</span>
+        </div>
+        <div className={styles.priorityToggle} role="group" aria-label="下载优先级">
+          <button
+            type="button"
+            className={styles.priorityBtn}
+            aria-pressed={downloadPriority === 'drive_first'}
+            data-active={downloadPriority === 'drive_first' ? 'true' : undefined}
+            disabled={priorityBusy}
+            onClick={() => void switchDownloadPriority('drive_first')}
+          >
+            <Cloud size={12} strokeWidth={2} aria-hidden />
+            云盘优先
+          </button>
+          <button
+            type="button"
+            className={styles.priorityBtn}
+            aria-pressed={downloadPriority === 'external_first'}
+            data-active={downloadPriority === 'external_first' ? 'true' : undefined}
+            disabled={priorityBusy}
+            onClick={() => void switchDownloadPriority('external_first')}
+          >
+            <Globe size={12} strokeWidth={2} aria-hidden />
+            外链优先
+          </button>
+        </div>
+      </div>
 
       <Segmented<InputMode>
         ariaLabel="工作流来源"
