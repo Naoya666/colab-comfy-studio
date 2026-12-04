@@ -17,6 +17,7 @@
 
 .directory, .center, .workbench, .selection {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 12px;
 }
 
@@ -97,6 +98,7 @@
 
 .stack {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 10px;
   min-width: 0;
 }
@@ -126,6 +128,7 @@
 
 .accountCard, .instanceCard, .detailPanel, .workbenchPanel {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 10px;
 }
 
@@ -143,6 +146,11 @@
 .cardTop {
   align-items: flex-start;
   gap: 10px;
+  min-width: 0;
+}
+
+.cardTop > div {
+  min-width: 0;
 }
 
 .cardTop .muted {
@@ -182,10 +190,12 @@
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 8px;
+  min-width: 0;
 }
 
 .authCell {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   grid-template-rows: auto auto 1fr;
   gap: 8px;
   align-content: start;
@@ -213,12 +223,16 @@
   font-size: 0.88rem;
   font-weight: 600;
   color: var(--v-text);
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .authButtons {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   align-content: start;
   gap: 6px;
+  min-width: 0;
 }
 
 .authCellNote {
@@ -227,6 +241,8 @@
   font-size: 0.74rem;
   line-height: 1.45;
   padding-top: 2px;
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .channelTag {
@@ -274,11 +290,13 @@
 
 .cliStepCard {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 8px;
   padding: 12px;
   border: 1px solid var(--v-border);
   border-radius: var(--r-md, 12px);
   background: var(--v-bg);
+  min-width: 0;
 }
 
 .cliStepHead {
@@ -339,11 +357,13 @@
 
 .cliSuccessBox {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 6px;
   padding: 12px;
   border: 1px solid var(--v-border-strong);
   border-radius: var(--r-md, 12px);
   background: var(--v-bg);
+  min-width: 0;
 }
 
 .cliSuccessTitle {
@@ -355,27 +375,33 @@
 
 .cliDriveGuide {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 8px;
   padding: 12px;
   border: 1px solid var(--warning-line, rgba(255, 210, 125, 0.38));
   border-radius: var(--r-md, 12px);
   background: var(--warning-bg, rgba(255, 210, 125, 0.08));
+  min-width: 0;
 }
 
 .revokeChoice {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 4px;
   padding: 10px 12px;
   border: 1px solid var(--v-border);
   border-radius: var(--r-md, 12px);
   background: var(--v-bg);
+  min-width: 0;
 }
 
 .accountControls {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 8px;
   border-top: 1px solid var(--v-border);
   padding-top: 10px;
+  min-width: 0;
 }
 
 .toggleRow {
@@ -396,13 +422,16 @@
 
 .budgetField {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 6px;
+  min-width: 0;
 }
 
 .createRow {
   align-items: stretch;
   gap: 8px;
   max-width: 520px;
+  min-width: 0;
 }
 
 .createRow input {
@@ -485,6 +514,8 @@
 .authActionSub,
 .authActionDrive {
   width: 100%;
+  min-width: 0;
+  max-width: 100%;
   padding: 0 11px;
   font-size: 0.82rem;
   font-weight: 600;
@@ -566,6 +597,7 @@
   overscroll-behavior: contain;
   margin: 0 auto;
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   align-content: start;
   gap: 12px;
   background: var(--v-panel);
@@ -676,6 +708,7 @@
 .metaCell {
   min-width: 0;
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 2px;
   align-content: start;
 }
@@ -698,11 +731,13 @@
   align-items: center;
   flex-wrap: wrap;
   gap: 8px;
+  min-width: 0;
 }
 
 .cardActions > button {
   flex: 1 1 112px;
   min-width: 96px;
+  max-width: 100%;
 }
 
 .detailPanel {
@@ -724,6 +759,7 @@
   background: var(--v-bg);
   padding: 10px;
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 4px;
   min-width: 0;
 }
@@ -741,19 +777,24 @@
 /* Runtime selection */
 .selectionPanel {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 12px;
+  min-width: 0;
 }
 
 .selectionRow {
   align-items: stretch;
   flex-direction: column;
   gap: 6px;
+  min-width: 0;
 }
 
 .selectionRow > label {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 6px;
   width: 100%;
+  min-width: 0;
   color: var(--v-text-2);
   font-size: 0.82rem;
 }
@@ -817,12 +858,16 @@
 
 .fieldList {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 10px;
+  min-width: 0;
 }
 
 .field {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 6px;
+  min-width: 0;
 }
 
 .field label {
@@ -919,6 +964,10 @@
   .authGrid {
     grid-template-columns: minmax(0, 1fr);
   }
+  .cardTop .muted {
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
 }
 
 @media (min-width: 700px) {
@@ -948,16 +997,20 @@
 
 .recoveryPlanStack {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 10px;
+  min-width: 0;
 }
 
 .recoveryPlanCard {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 8px;
   padding: 12px 14px;
   border: 1px solid var(--warning-line, rgba(255, 210, 125, 0.45));
   border-radius: var(--r-md, 12px);
   background: var(--warning-bg, rgba(255, 210, 125, 0.08));
+  min-width: 0;
 }
 
 .badgeGroup {
@@ -1042,11 +1095,14 @@
 
 .transferTargetList {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 8px;
+  min-width: 0;
 }
 
 .transferTargetOption {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 4px;
   padding: 10px 12px;
   border: 1px solid var(--v-border);
@@ -1054,6 +1110,7 @@
   background: var(--v-bg);
   text-align: left;
   cursor: pointer;
+  min-width: 0;
 }
 
 .transferTargetOption[data-selected='true'] {
@@ -1081,6 +1138,7 @@
 
 .standbyAlert {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 6px;
   padding: 10px 12px;
   border: 1px solid var(--warning-line, rgba(255, 210, 125, 0.45));
@@ -1088,10 +1146,12 @@
   background: var(--warning-bg, rgba(255, 210, 125, 0.1));
   font-size: 0.8rem;
   line-height: 1.45;
+  min-width: 0;
 }
 
 .quarantineAlert {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 6px;
   padding: 10px 12px;
   border: 1px solid var(--v-danger-line);
@@ -1100,6 +1160,7 @@
   color: var(--v-danger);
   font-size: 0.8rem;
   line-height: 1.45;
+  min-width: 0;
 }
 
 .transferFormGrid {

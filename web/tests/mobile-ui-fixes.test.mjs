@@ -102,6 +102,7 @@ test('global styles prevent mobile horizontal overflow, iOS input zoom, sticky c
   assert.match(styles, /details\.foldable\s*\{[^}]*overflow:\s*visible/);
   assert.match(styles, /\.nativeRestartDialog\s*\{[\s\S]*overflow-y:\s*auto[\s\S]*overscroll-behavior:\s*contain/);
   assert.match(styles, /@media\s*\(max-width:\s*799px\)[\s\S]*font-size:\s*16px/);
+  assert.match(styles, /input,\s*select,\s*textarea\s*\{[^}]*min-width:\s*0;[^}]*max-width:\s*100%/);
   assert.match(styles, /\.desktopOnly\s*\{\s*display:\s*none\s*!important;/);
 });
 
@@ -173,6 +174,12 @@ test('WorkflowGraphPreview and v020 stylesheets avoid undefined theme tokens and
   assert.match(graphCss, /var\(--safe-b\b/);
 
   const v020Css = readSrc('src/components/v020.module.css');
+  assert.match(v020Css, /\.directory,\s*\.center,\s*\.workbench,\s*\.selection\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\)/);
+  assert.match(v020Css, /\.accountCard,\s*\.instanceCard,\s*\.detailPanel,\s*\.workbenchPanel\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\)/);
+  assert.match(v020Css, /\.accountControls\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\)/);
+  assert.match(v020Css, /\.budgetField\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\)/);
+  assert.match(v020Css, /\.cardTop\s*\{[^}]*min-width:\s*0/);
+  assert.match(v020Css, /@media\s*\(max-width:\s*560px\)\s*\{[\s\S]*\.cardTop\s+\.muted\s*\{[^}]*white-space:\s*normal/);
   assert.match(v020Css, /\.toolbar\s*\{[^}]*flex-wrap:\s*wrap/);
   assert.match(v020Css, /\.sheet\s*\{[\s\S]*max-height:\s*88dvh[\s\S]*overflow-y:\s*auto/);
   assert.match(v020Css, /\.detailGrid\s*>\s*strong\s*\{[^}]*grid-column:\s*1\s*\/\s*-1/);
