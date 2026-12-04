@@ -39,35 +39,35 @@ const SETTINGS_NAV_ITEMS: readonly SettingsNavItem[] = [
     id: 'accounts',
     label: '账号与授权',
     shortLabel: '账号',
-    description: 'Google 账号与 OAuth',
+    description: '管理 Google 账号授权、余额配额与 OAuth 应用配置。',
     icon: Plug,
   },
   {
     id: 'compute',
     label: '算力与调度',
     shortLabel: '调度',
-    description: '下载源、GPU 顺序与抢卡',
+    description: '配置模型下载源优先级、GPU 分配顺序与自动抢卡策略。',
     icon: Cpu,
   },
   {
     id: 'integrations',
     label: '通知与图床',
     shortLabel: '通知图床',
-    description: 'Telegram 推送与 ImgBed',
+    description: '配置 Telegram 运行推送通知与外部图床托管服务。',
     icon: Bell,
   },
   {
     id: 'storage',
     label: '存储与维护',
     shortLabel: '存储',
-    description: '本地空间清理与数据库',
+    description: '查看本地磁盘占用、执行安全清理与 SQLite 数据库维护。',
     icon: HardDrive,
   },
   {
     id: 'general',
     label: '外观与会话',
     shortLabel: '外观',
-    description: '界面主题与登录会话',
+    description: '自定义工作台界面主题色，并管理当前设备的登录状态。',
     icon: SlidersHorizontal,
   },
 ];
@@ -136,6 +136,7 @@ export function SettingsPanel({
   const prevSectionRef = useRef<SettingsSection>(section);
 
   const activeSection = onSectionChange ? section : localSection;
+  const activeNavItem = SETTINGS_NAV_ITEMS.find((item) => item.id === activeSection) ?? SETTINGS_NAV_ITEMS[0];
   const [visitedSections, setVisitedSections] = useState<Set<SettingsSection>>(() => new Set([activeSection]));
 
   useEffect(() => {
@@ -209,14 +210,12 @@ export function SettingsPanel({
   }
 
   return (
-    <div className={`${styles.stack} ${styles.workspaceGrid}`}>
+    <div className={`${styles.stack} ${styles.workspaceGrid} ${styles.settingsPage}`}>
       {desktop ? (
-        <div className={`${styles.pageTitle} ${styles.workspaceWide}`}>
-          <h2><Settings size={20} strokeWidth={1.6} aria-hidden />设置</h2>
-          <div className={styles.titleActions}>
-            <button className="button secondary small" type="button" disabled={loggingOut} onClick={() => void handleLogout()}>
-              <LogOut size={15} strokeWidth={1.6} aria-hidden />{loggingOut ? '退出中…' : '退出登录'}
-            </button>
+        <div className={`${styles.pageTitle} ${styles.settingsDesktopHead} ${styles.workspaceWide}`}>
+          <div className={styles.settingsPageTitleGroup}>
+            <h2><Settings size={20} strokeWidth={1.6} aria-hidden />设置</h2>
+            <p className="muted small">管理账号授权、算力调度、通知图床与工作台偏好</p>
           </div>
         </div>
       ) : (
@@ -259,7 +258,6 @@ export function SettingsPanel({
                   <span className={styles.settingsNavText}>
                     <span className={styles.settingsNavLabelDesktop}>{item.label}</span>
                     <span className={styles.settingsNavLabelMobile}>{item.shortLabel}</span>
-                    <small className={styles.settingsNavDesc}>{item.description}</small>
                   </span>
                   {showAttention && (
                     <span
@@ -281,6 +279,12 @@ export function SettingsPanel({
         </nav>
 
         <div className={`${styles.stack} ${styles.settingsContent}`} ref={contentRef}>
+          {activeNavItem && (
+            <header className={styles.settingsSectionHead}>
+              <h3>{activeNavItem.label}</h3>
+              <p className="muted small">{activeNavItem.description}</p>
+            </header>
+          )}
           {(visitedSections.has('accounts') || activeSection === 'accounts') && (
             <div
               className={styles.stack}
@@ -361,36 +365,45 @@ export function SettingsPanel({
               hidden={activeSection !== 'general'}
               style={activeSection === 'general' ? undefined : { display: 'none' }}
             >
-              <section className={`${styles.card} ${styles.appearanceBanner}`} aria-label="外观设置">
-                <div className={styles.appearanceIntro}>
-                  <Monitor size={18} strokeWidth={1.6} aria-hidden />
-                  <div>
-                    <h2>外观</h2>
-                    <p className="muted small">选择工作台界面主题色，修改后立即生效。</p>
+              <section className={`${styles.card} ${styles.settingsGroupCard}`} aria-label="外观与会话设置">
+                <div className={`${styles.settingsRow} ${styles.appearanceBanner}`}>
+                  <div className={`${styles.settingsRowInfo} ${styles.appearanceIntro}`}>
+                    <span className={styles.settingsRowIcon} aria-hidden>
+                      <Monitor size={17} strokeWidth={1.6} />
+                    </span>
+                    <div>
+                      <h2>外观</h2>
+                      <p className="muted small">选择工作台界面主题色，修改后立即生效。</p>
+                    </div>
+                  </div>
+                  <div className={styles.appearanceControl}>
+                    <ThemePicker />
                   </div>
                 </div>
-                <div className={styles.appearanceControl}>
-                  <ThemePicker />
+
+                <div className={styles.settingsRow}>
+                  <div className={styles.settingsRowInfo}>
+                    <span className={styles.settingsRowIcon} aria-hidden>
+                      <LogOut size={17} strokeWidth={1.6} />
+                    </span>
+                    <div>
+                      <h2>登录会话</h2>
+                      <p className="muted small">退出当前设备上的工作台登录态；后台运行中的任务与已保存配置不受影响。</p>
+                    </div>
+                  </div>
+                  <div className={styles.settingsRowAction}>
+                    <button
+                      className={desktop ? 'button secondary small' : 'button secondary big'}
+                      type="button"
+                      disabled={loggingOut}
+                      onClick={() => void handleLogout()}
+                    >
+                      <LogOut size={15} strokeWidth={1.6} aria-hidden />
+                      {loggingOut ? '退出中…' : '退出登录'}
+                    </button>
+                  </div>
                 </div>
               </section>
-
-              <Card
-                icon={<LogOut size={17} strokeWidth={1.6} aria-hidden />}
-                title="登录会话"
-              >
-                <p className="muted small">退出当前设备上的工作台登录态；后台运行中的任务与已保存配置不受影响。</p>
-                <div className="actions">
-                  <button
-                    className={desktop ? 'button secondary small' : 'button secondary big'}
-                    type="button"
-                    disabled={loggingOut}
-                    onClick={() => void handleLogout()}
-                  >
-                    <LogOut size={16} strokeWidth={1.6} aria-hidden />
-                    {loggingOut ? '退出中…' : '退出登录'}
-                  </button>
-                </div>
-              </Card>
             </div>
           )}
         </div>

@@ -314,7 +314,10 @@ details.foldable { border: 1px solid var(--line); border-radius: var(--r-md); ba
 details.foldable > summary {
   display: flex; align-items: center; justify-content: space-between; gap: 8px;
   padding: 12px 14px; font-size: 0.88rem; list-style: none; user-select: none;
+  cursor: pointer; border-radius: var(--r-md); transition: background 0.12s;
 }
+details.foldable > summary:hover { background: var(--card-2); }
+details.foldable[open] > summary { border-radius: var(--r-md) var(--r-md) 0 0; }
 details.foldable > summary::-webkit-details-marker { display: none; }
 details.foldable > summary::after {
   content: ""; width: 8px; height: 8px; flex: none; margin-right: 2px;

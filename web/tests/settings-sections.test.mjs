@@ -60,3 +60,25 @@ test('SettingsPage preserves visited sections, stabilizes GpuOrderSettings onSav
   assert.match(gpuOrder, /onSavedRef\s*=\s*useRef\(onSaved\)/);
   assert.doesNotMatch(imgbed, /在下方「安全空间清理」/);
 });
+
+test('SettingsPage uses centered desktop max-width with frameless left nav and AccountDirectory styles archived accounts cleanly', () => {
+  const settings = read('src/pages/SettingsPage.tsx');
+  const gpuCss = read('src/gpu.module.css');
+  const accounts = read('src/components/AccountDirectory.tsx');
+  const v020Css = read('src/components/v020.module.css');
+
+  assert.match(settings, /styles\.settingsPage/);
+  assert.match(settings, /styles\.settingsSectionHead/);
+  assert.match(settings, /styles\.settingsGroupCard/);
+  assert.match(settings, /styles\.settingsRow/);
+  assert.doesNotMatch(settings, /styles\.titleActions[\s\S]*退出登录/);
+
+  assert.match(gpuCss, /@media\s*\(min-width:\s*1000px\)[\s\S]*\.settingsPage\s*\{[\s\S]*max-width:\s*1120px/);
+  assert.match(gpuCss, /@media\s*\(min-width:\s*1000px\)[\s\S]*\.settingsNavWrap\s*\{[\s\S]*border:\s*0[\s\S]*background:\s*transparent/);
+
+  assert.doesNotMatch(accounts, /<details className="fold">/);
+  assert.match(accounts, /<details className=\{`foldable \$\{styles\.archivedFold\}`\}>/);
+  assert.match(accounts, /styles\.archivedRow/);
+  assert.match(accounts, /styles\.archivedRestoreBtn/);
+  assert.match(v020Css, /\.archivedRestoreBtn\s*\{[\s\S]*flex:\s*none/);
+});

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
-import { RefreshCw, Trash2 } from 'lucide-react';
+import { Archive, ArchiveRestore, RefreshCw, Trash2 } from 'lucide-react';
 import {
   apiMessage,
   archiveGoogleAccount,
@@ -27,7 +27,7 @@ import type {
   ColabCliImportRequest,
   GoogleAuthChannel,
 } from '../lib/v020-types';
-import { cuNumber } from '../lib/ui-helpers';
+import { cuNumber, formatDateTime } from '../lib/ui-helpers';
 import { validateAccountAlias } from '../lib/account-selection';
 import { useBodyScrollLock } from '../lib/modal-scroll-lock';
 import { ColabCliAuthDialog } from './ColabCliAuthDialog';
@@ -799,18 +799,46 @@ export function AccountDirectory({ accounts: suppliedAccounts, accountsLoaded = 
         })}
       </div>}
 
-      {accounts.some(account => account.archived) && <details className="fold">
-        <summary>已归档账号（{accounts.filter(account => account.archived).length}）</summary>
-        <div className="foldContent">
-          {accounts.filter(account => account.archived).map(account => (
-            <div key={account.account_id} className={styles.cardActions}>
-              <strong>{account.alias}</strong>
-              {account.archived_at && <span className={styles.muted}>{new Date(account.archived_at).toLocaleString()}</span>}
-              <button type="button" className={styles.buttonSecondary} disabled={Boolean(busy)} onClick={() => void unarchive(account)}>取消归档</button>
-            </div>
-          ))}
-        </div>
-      </details>}
+      {accounts.some(account => account.archived) && (
+        <details className={`foldable ${styles.archivedFold}`}>
+          <summary>
+            <span className={styles.archivedSummaryTitle}>
+              <Archive size={15} strokeWidth={1.7} aria-hidden />
+              <span>已归档账号</span>
+              <span className="pill">{accounts.filter(account => account.archived).length}</span>
+            </span>
+          </summary>
+          <div className={`foldContent ${styles.archivedList}`}>
+            {accounts.filter(account => account.archived).map(account => (
+              <div key={account.account_id} className={styles.archivedRow}>
+                <div className={styles.archivedMeta}>
+                  <div className={styles.archivedHead}>
+                    <strong className={styles.archivedAlias}>{account.alias}</strong>
+                    <span className={styles.archivedTag}>已归档</span>
+                  </div>
+                  {account.archived_at && (
+                    <span
+                      className={styles.archivedTime}
+                      title={new Date(account.archived_at).toLocaleString()}
+                    >
+                      归档于 {formatDateTime(account.archived_at)}
+                    </span>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  className={`${styles.buttonSecondary} ${styles.archivedRestoreBtn}`}
+                  disabled={Boolean(busy)}
+                  onClick={() => void unarchive(account)}
+                >
+                  <ArchiveRestore size={14} strokeWidth={1.7} aria-hidden />
+                  取消归档
+                </button>
+              </div>
+            ))}
+          </div>
+        </details>
+      )}
 
       {lifecycle && !cliAuthAccount && (
         <div className={styles.sheetBackdrop} role="presentation" onClick={() => !busy && setLifecycle(null)}>
