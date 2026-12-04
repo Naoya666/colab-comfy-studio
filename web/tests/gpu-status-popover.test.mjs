@@ -387,8 +387,248 @@ test('GpuStatusPopover component and CSS enforce click-only trigger, portal laye
   assert.match(css, /\.dot\.mobileCornerDot\s*\{\s*display:\s*none;/);
   assert.match(css, /@media\s*\(max-width:\s*519px\)[\s\S]*\.dot\.triggerInlineDot\s*\{\s*display:\s*none;/);
 
-  // App integrates popover, Escape close, and active-job polling.
+  // App integrates popover, Escape close, active-job polling, and recovery status.
   assert.match(app, /<GpuStatusPopover/);
+  assert.match(app, /recoveryPlans=\{recoveryPlans\}/);
+  assert.match(app, /getRecoveryStatus/);
+  assert.match(app, /action\.kind === 'models'/);
   assert.match(app, /else if \(state\.showGpuStatus\) setShowGpuStatus\(false\)/);
   assert.match(app, /hasAnyActiveJob/);
+
+  // Multi-track Scheme B accordion structure in component & CSS.
+  assert.match(component, /styles\.trackList/);
+  assert.match(component, /styles\.trackCard/);
+  assert.match(component, /aria-expanded=\{isExpanded\}/);
+  assert.match(css, /\.trackCard\s*\{/);
+  assert.match(css, /\.specChip\[data-resource="cpu"\]/);
+});
+
+test('multi-track merges native GPU online + CPU model download instance equally and distinguishes CPU', () => {
+  const now = 1700000000;
+  const summary = buildGpuStatusSummary({
+    settings: { real_enabled: true, offline_mode: false },
+    instances: [
+      {
+        id: 'inst-native',
+        provider: 'colab',
+        instance_pool: 'native',
+        state: 'ready',
+        gpu_reported: 'NVIDIA L4',
+        account_alias_snapshot: '主号',
+        idle_deadline_at: String(now + 1080),
+        vm_allocated_at: now - 2520,
+        runtime_deleted: false,
+      },
+      {
+        id: 'inst-cpu-dl',
+        provider: 'colab',
+        instance_pool: 'ephemeral',
+        model_transfer: true,
+        state: 'busy',
+        gpu_reported: 'CPU',
+        account_alias_snapshot: '副号',
+        current_model_filename: 'flux1-dev-fp8.safetensors',
+        vm_allocated_at: now - 180,
+        runtime_deleted: false,
+      },
+    ],
+    jobs: [],
+    usage: { ...baseUsage, active_runtimes: 2 },
+    workflows: sampleWorkflows,
+    nowSec: now,
+  });
+
+  assert.equal(summary.tracks.length, 2);
+  assert.equal(summary.pillLabel, '原生 L4 · +1 CPU');
+  assert.equal(summary.needsCountdownTick, true);
+
+  const cpuTrack = summary.tracks.find((t) => t.resourceType === 'cpu');
+  const nativeTrack = summary.tracks.find((t) => t.resourceType === 'gpu');
+  assert.ok(cpuTrack);
+  assert.ok(nativeTrack);
+
+  assert.equal(cpuTrack.domainLabel, '模型库下载');
+  assert.equal(cpuTrack.specShort, 'CPU');
+  assert.equal(cpuTrack.statusText, '下载中');
+  assert.match(cpuTrack.headline, /flux1-dev-fp8\.safetensors/);
+  assert.deepEqual(cpuTrack.primaryAction, { kind: 'models', label: '查看模型库' });
+
+  assert.equal(nativeTrack.domainLabel, '原生 ComfyUI');
+  assert.equal(nativeTrack.specShort, 'L4');
+  assert.equal(nativeTrack.countdownLabel, '回收 18m');
+  assert.ok(nativeTrack.rows.some((r) => r.key === 'vm_elapsed' && /42 分钟/.test(r.value)));
+  assert.deepEqual(nativeTrack.primaryAction, { kind: 'native', label: '打开原生 ComfyUI' });
+});
+
+test('multi-track surfaces pending workflow smoke retry alongside online native instance', () => {
+  const now = 1700000000;
+  const summary = buildGpuStatusSummary({
+    settings: { real_enabled: true, offline_mode: false },
+    instances: [
+      {
+        id: 'inst-native',
+        provider: 'colab',
+        instance_pool: 'native',
+        state: 'ready',
+        gpu_reported: 'NVIDIA L4',
+        account_alias_snapshot: '主号',
+        idle_deadline_at: String(now + 900),
+        runtime_deleted: false,
+      },
+    ],
+    jobs: [
+      {
+        id: 'job-smoke',
+        project_id: 'p-1',
+        provider: 'colab',
+        instance_pool: 'ephemeral',
+        workflow_smoke: true,
+        workflow_key: 'krea2-moss-dual-t2i',
+        workflow_version: '1.1',
+        state: 'waiting_for_capacity',
+        created_at: '2026-11-26T10:00:05Z',
+        allocation_retry: {
+          enabled: true,
+          active: true,
+          phase: 'waiting',
+          attempt: 5,
+          retries_used: 4,
+          max_retries: 25,
+          interval_seconds: 60,
+          next_retry_at: now + 24,
+          next_spec: { variant: 'VARIANT_GPU', accelerator: 'L4', shape: 'SHAPE_STANDARD' },
+          next_account_alias: '副号',
+          last_error_message: '当前时段无可用 L4',
+        },
+      },
+    ],
+    usage: { ...baseUsage, active_runtimes: 1 },
+    workflows: sampleWorkflows,
+    nowSec: now,
+  });
+
+  assert.equal(summary.tracks.length, 2);
+  assert.equal(summary.pillLabel, '抢 L4 (4/25) · +1');
+  assert.equal(summary.tracks[0].kind, 'pending_job');
+  assert.equal(summary.tracks[0].domainLabel, '工作流冒烟');
+  assert.equal(summary.tracks[0].statusText, '抢卡 4/25');
+  assert.equal(summary.tracks[0].countdownLabel, '重试 24s');
+  assert.match(summary.tracks[0].detailSub || '', /当前时段无可用 L4/);
+  assert.deepEqual(summary.tracks[0].primaryAction, { kind: 'job', jobId: 'job-smoke', label: '查看抢卡日志' });
+
+  assert.equal(summary.tracks[1].kind, 'instance');
+  assert.equal(summary.tracks[1].domainLabel, '原生 ComfyUI');
+  assert.equal(summary.tracks[1].countdownLabel, '回收 15m');
+});
+
+test('auto-recovery plans surface as tracks and deduplicate restoring_env onto successor instance', () => {
+  const now = 1700000000;
+  const scheduled = buildGpuStatusSummary({
+    settings: { real_enabled: true, offline_mode: false },
+    instances: [
+      {
+        id: 'inst-cpu-dl',
+        provider: 'colab',
+        instance_pool: 'ephemeral',
+        model_transfer: true,
+        state: 'busy',
+        gpu_reported: 'CPU',
+        current_model_filename: 'sdxl.safetensors',
+        runtime_deleted: false,
+      },
+    ],
+    jobs: [],
+    usage: baseUsage,
+    workflows: sampleWorkflows,
+    recoveryPlans: [
+      {
+        plan_id: 'plan-1',
+        recovery_group_id: 'rg-1',
+        pool: 'native',
+        state: 'scheduled',
+        account_alias_snapshot: '主号',
+        requested_spec: { variant: 'VARIANT_GPU', accelerator: 'L4', shape: 'SHAPE_STANDARD' },
+        rounds_used: 0,
+        max_rounds: 3,
+        backoff_attempt: 1,
+        next_retry_at: now + 30,
+        last_error_message: '原实例已断连，准备重分配',
+      },
+    ],
+    nowSec: now,
+  });
+
+  assert.equal(scheduled.tracks.length, 2);
+  assert.equal(scheduled.pillLabel, '恢复 L4 (1/3) · +1');
+  assert.equal(scheduled.tracks[0].kind, 'recovery_plan');
+  assert.equal(scheduled.tracks[0].domainLabel, '自动恢复 · 原生 ComfyUI');
+  assert.equal(scheduled.tracks[0].countdownLabel, '重试 30s');
+  assert.equal(scheduled.tracks[1].resourceType, 'cpu');
+
+  // restoring_env with live successor merges into successor track without duplicate card
+  const restoring = buildGpuStatusSummary({
+    settings: { real_enabled: true, offline_mode: false },
+    instances: [
+      {
+        id: 'inst-succ',
+        provider: 'colab',
+        instance_pool: 'native',
+        state: 'ready',
+        gpu_reported: 'NVIDIA L4',
+        account_alias_snapshot: '主号',
+        runtime_deleted: false,
+      },
+    ],
+    jobs: [],
+    usage: baseUsage,
+    workflows: sampleWorkflows,
+    recoveryPlans: [
+      {
+        plan_id: 'plan-2',
+        recovery_group_id: 'rg-2',
+        pool: 'native',
+        state: 'restoring_env',
+        successor_instance_id: 'inst-succ',
+        rounds_used: 1,
+        max_rounds: 3,
+        backoff_attempt: 1,
+        model_restore: { total: 5, completed: 2, failed: 0, skipped: 0 },
+      },
+    ],
+    nowSec: now,
+  });
+
+  assert.equal(restoring.tracks.length, 1);
+  assert.equal(restoring.tracks[0].id, 'inst:inst-succ');
+  assert.match(restoring.tracks[0].headline, /2\/5/);
+});
+
+test('single CPU model download instance is labeled as CPU rather than GPU and routes to models', () => {
+  const now = 1700000000;
+  const summary = buildGpuStatusSummary({
+    settings: { real_enabled: true, offline_mode: false },
+    instances: [
+      {
+        id: 'inst-cpu-only',
+        provider: 'colab',
+        instance_pool: 'ephemeral',
+        model_transfer: true,
+        state: 'busy',
+        gpu_reported: 'CPU',
+        account_alias_snapshot: '主号',
+        current_model_filename: 'wan2.safetensors',
+        runtime_deleted: false,
+      },
+    ],
+    jobs: [],
+    usage: baseUsage,
+    workflows: sampleWorkflows,
+    nowSec: now,
+  });
+
+  assert.equal(summary.tracks.length, 1);
+  assert.equal(summary.pillLabel, 'CPU 下载中');
+  assert.match(summary.bannerText, /wan2\.safetensors/);
+  assert.deepEqual(summary.primaryAction, { kind: 'models', label: '查看模型库' });
+  assert.deepEqual(summary.secondaryAction, { kind: 'compute', label: '算力中心' });
 });

@@ -30,13 +30,13 @@ import {
   createProject, deleteGpuPreset, deleteGpuWorkflow, deleteProject,
   apiFetch, exportGpuWorkflow,
   getGpuComputeSpecs, getGpuFixedPrompts, getGpuJob, getGpuJobs, getGpuModels, listGpuInstances,
-  getGpuPresets, getReferenceAssets, getGpuSettings, getGpuSpecOrder, getGpuUsage, getGpuWorkflowSchema, getGpuWorkflows, getProjects,
+  getGpuPresets, getRecoveryStatus, getReferenceAssets, getGpuSettings, getGpuSpecOrder, getGpuUsage, getGpuWorkflowSchema, getGpuWorkflows, getProjects,
   importGpuWorkflow,
   isLoggedIn, logout, logoutSession, previewGpuJobReuse, publishGpuWorkflow, renameProject, restoreSession, retryGpuJob, retryGpuAttempt, saveGpuFixedPrompts, setDefaultProject, stopGpuCompute,
   updateGpuPreset, uploadAsset,
   validateGpuWorkflow, rollbackGpuWorkflow, deactivateGpuWorkflow, saveGpuPreset, ApiError,
   type ComputeSpec, type GalleryAsset, type GpuJob, type GpuPreset,
-  type GpuManifest, type GpuModel, type GpuSettings, type GpuSpecKey, type GpuUsage, type GpuWorkflow, type Project, type Provider, type ReusePreviewResponse,
+  type GpuManifest, type GpuModel, type GpuSettings, type GpuSpecKey, type GpuUsage, type GpuWorkflow, type Project, type Provider, type RecoveryPlan, type ReusePreviewResponse,
   type WorkflowExportResponse,
 } from './lib/gpu-api';
 import type { WorkflowImportResult } from './components/WorkflowImportWorkspace';
@@ -197,6 +197,7 @@ export default function App() {
   const [accounts, setAccounts] = useState<GpuAccount[]>([]);
   const [accountsLoaded, setAccountsLoaded] = useState(false);
   const [instances, setInstances] = useState<GpuInstance[]>([]);
+  const [recoveryPlans, setRecoveryPlans] = useState<RecoveryPlan[]>([]);
   const [, setResourceError] = useState('');
   const resourceRefresh = useRef<(() => void) | null>(null);
   const submitting = useRef(false);
@@ -370,6 +371,7 @@ export default function App() {
     () => instances.some((i) => !i.runtime_deleted && activeInstanceStates.has(String(i.state || '').toLowerCase())),
     [instances],
   );
+  const hasActiveRecoveryPlans = recoveryPlans.length > 0;
   const availableReferenceImages = useMemo(
     () => uniqueBy([...pinnedReferenceAssets, ...referenceImages], (asset) => asset.id),
     [pinnedReferenceAssets, referenceImages],
@@ -534,9 +536,10 @@ export default function App() {
   const refreshResources = useCallback(async (signal?: AbortSignal) => {
     const seq = ++resourceSequenceRef.current;
     try {
-      const [accountResult, instanceResult] = await Promise.all([
+      const [accountResult, instanceResult, recoveryResult] = await Promise.all([
         apiFetch<unknown>('/api/gpu/accounts', { signal }),
         listGpuInstances({}, signal),
+        getRecoveryStatus(signal).catch(() => null),
       ]);
       if (signal?.aborted || seq < appliedResourceSequenceRef.current) return;
       appliedResourceSequenceRef.current = seq;
@@ -545,6 +548,9 @@ export default function App() {
       setAccounts(uniqueBy(nextAccounts, (account) => account.account_id));
       setAccountsLoaded(true);
       setInstances(uniqueBy(nextInstances, (instance) => instanceIdOf(instance)));
+      if (recoveryResult && Array.isArray(recoveryResult.active_plans)) {
+        setRecoveryPlans(recoveryResult.active_plans);
+      }
       setResourceError('');
     } catch (cause) {
       if (!signal?.aborted && seq === resourceSequenceRef.current) setResourceError(`账号/实例：${apiMessage(cause)}`);
@@ -595,7 +601,7 @@ export default function App() {
 
   useSmartPoll(refreshResources, {
     enabled: loggedIn,
-    active: hasActiveInstances || hasAnyActiveJob || tab === '算力',
+    active: hasActiveInstances || hasAnyActiveJob || hasActiveRecoveryPlans || tab === '算力',
     activeMs: 5000,
     idleMs: 25000,
   });
@@ -1500,6 +1506,10 @@ export default function App() {
     else if (action.kind === 'native') navigate('原生 ComfyUI');
     else if (action.kind === 'jobs') navigate('任务');
     else if (action.kind === 'gallery') navigate('作品');
+    else if (action.kind === 'models') {
+      setAssetsSubTab('models');
+      navigate('资产');
+    }
   }
 
   function jumpToTransfer(target: TransferFocusTarget) {
@@ -1615,6 +1625,7 @@ export default function App() {
             jobs={jobs}
             usage={usage}
             workflows={workflows}
+            recoveryPlans={recoveryPlans}
             accounts={accounts}
             onOpenAccounts={() => { setSettingsSection('accounts'); navigate('设置'); }}
             onToggle={toggleGpuStatus}
