@@ -373,6 +373,7 @@ def test_manual_probe_route_refreshes_unexpired_token_and_clears_auth_failure(re
 
 def test_native_admission_and_instance_allocation_bypass_other_accounts_auth_quarantine(repo):
     from app.gpu import native
+    from app.gpu.account_selection import DEFAULT_GPU_STRATEGY
     from app.gpu.compute import GpuConfig
     from app.gpu.instances import InstanceService
 
@@ -389,7 +390,7 @@ def test_native_admission_and_instance_allocation_bypass_other_accounts_auth_qua
     spec = {"variant": "VARIANT_GPU", "accelerator": "L4", "shape": "SHAPE_STANDARD"}
     body = {"spec": {"key": spec}}
     config = GpuConfig(enabled=True, real_enabled=True, unit_rate=0.1)
-    validated = (config, {"retain_idle_minutes": 20, "max_runtime_minutes": 60}, {}, "a" * 40, None)
+    validated = (config, {"retain_idle_minutes": 20, "max_runtime_minutes": 60}, {}, "a" * 40, None, DEFAULT_GPU_STRATEGY)
     job = native._admit_locked(repo, OWNER, body, "native-backup-idem", _validated=validated)
     assert job["warnings"] and job["auto_select_account"]
     allocated = InstanceService(repo, config=config).allocate(job)

@@ -62,7 +62,7 @@ from .native_outputs_routes import router as native_outputs_router
 from .native_proxy import NativeHostMiddleware
 from .native_routes import router as native_router
 from .oauth_config_routes import router as oauth_config_router
-from .oidc import auth_config_payload, is_oidc_configured
+from .oidc import auth_config_payload
 from .oidc import router as oidc_router
 from .presenters import public_asset, public_job
 from .project_routes import router as project_router
@@ -70,8 +70,13 @@ from .recovery_routes import router as recovery_router
 from .reverse_routes import router as reverse_router
 from .reverse_stage import sweep_stages
 from .review_routes import router as review_router
-from .security import read_session, sign_session
 from .storage_routes import router as local_storage_router
+from .studio_sessions import (
+    issue_studio_session,
+    password_login_blocked,
+    read_studio_session,
+    revoke_studio_session,
+)
 from .telegram_routes import router as telegram_router
 
 
@@ -360,19 +365,16 @@ def restore_session(request: Request):
     if request.headers.get("Sec-Fetch-Site", "").strip().lower() == "cross-site":
         raise APIError("CSRF_ORIGIN", "跨站会话恢复被拒绝", 403)
     raw = request.cookies.get("studio_session", "")
-    payload = read_session(raw)
-    if not payload or not payload.get("uid"):
+    payload = read_studio_session(get_store(request), raw) if raw else None
+    if not payload:
         raise APIError("UNAUTHENTICATED", "当前会话无效或已过期", 401)
-    purpose = payload.get("purpose")
-    if (purpose is not None and purpose != "studio-session") or payload.get("aud") is not None:
-        raise APIError("UNAUTHENTICATED", "该凭证无权访问 Studio 控制面", 401)
     expires_in = max(1, int(payload["exp"] - time.time()))
     return JSONResponse({"access_token": raw, "token_type": "bearer", "expires_in": expires_in})
 
 
 @app.post("/api/auth/login")
 def login(body: Login, request: Request):
-    if is_oidc_configured() and settings.oidc_disable_password_login:
+    if password_login_blocked():
         raise APIError("PASSWORD_LOGIN_DISABLED", "已禁用密码登录，请使用单点登录", 403)
     key = request.client.host if request.client else "unknown"
     now_mono = time.monotonic()
@@ -392,17 +394,7 @@ def login(body: Login, request: Request):
         _login_limits[key] = previous
     if not settings.studio_password or not secrets.compare_digest(body.password, settings.studio_password):
         raise APIError("INVALID_CREDENTIALS", "密码不正确或尚未初始化", 401)
-    now = int(time.time())
-    ttl = settings.studio_session_ttl_seconds
-    token = sign_session(
-        {
-            "uid": "owner",
-            "role": "admin",
-            "purpose": "studio-session",
-            "iat": now,
-            "exp": now + ttl,
-        }
-    )
+    token, ttl = issue_studio_session(get_store(request))
     response = JSONResponse({"access_token": token, "token_type": "bearer", "expires_in": ttl})
     response.set_cookie(
         "studio_session",
@@ -417,7 +409,12 @@ def login(body: Login, request: Request):
 
 
 @app.post("/api/auth/logout")
-def logout():
+def logout(request: Request):
+    cookie = request.cookies.get("studio_session", "")
+    authorization = request.headers.get("Authorization", "")
+    bearer = authorization.removeprefix("Bearer ") if authorization.startswith("Bearer ") else ""
+    for raw in {cookie, bearer} - {""}:
+        revoke_studio_session(get_store(request), raw)
     response = JSONResponse({"logged_out": True})
     response.delete_cookie(
         "studio_session",

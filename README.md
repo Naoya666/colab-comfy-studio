@@ -96,6 +96,12 @@ docker compose up -d --no-build
 > - 将 `--site-url` 改为实际访问的 HTTPS 地址（例如 `https://studio.example.com`），通过 Nginx / Caddy 反向代理转发默认监听的 `127.0.0.1:8788`。
 > - 数据库与本地产物保存在 `studio-data` 数据卷；迁移或升级前请同时备份数据卷与 `.env`（其中的 `ENCRYPTION_KEY` 用于解密已保存的 OAuth 令牌与原生隧道凭据，切勿丢失或提交到 Git）。
 
+**可选的 Authentik 单点登录**。在 Authentik 创建 Confidential OAuth2/OIDC Provider，选用发布到 JWKS 的非对称签名密钥（例如 RS256），将 `${SITE_URL}/api/auth/oidc/callback` 注册为严格匹配的授权回调。将 Discovery 中的 `issuer`（含末尾斜杠）、客户端 ID 和密钥填入 [`.env.example`](.env.example) 对应的 OIDC 设置。生产站点和 IdP 均使用 HTTPS。
+
+- 推荐用专门的管理员组设置 `OIDC_ALLOWED_GROUPS`，并为 Provider 分配 `profile` scope，或用 `OIDC_ALLOWED_SUBS` 绑定固定身份。通过任一白名单的人都会获得 Studio 管理员权限。Authentik 2025.10 起默认邮箱声明未经验证，使用邮箱白名单时需要映射真实的邮箱验证结果。
+- 在 Provider 将退出方式设为 Back-channel，退出地址填 `${SITE_URL}/api/auth/oidc/backchannel-logout`。Studio 退出会立即撤销本站会话。Authentik 禁用账号或结束其会话时，通过后端通知撤销关联的 Studio 会话。单纯变更 IdP 组成员时，可结束该账号的 IdP 会话以立即撤销权限，否则 Studio 会在 `OIDC_SESSION_MAX_AGE_SECONDS` 到期时重新验证，默认 15 分钟。
+- 先保留密码登录并验证 SSO，再按需打开 `OIDC_DISABLE_PASSWORD_LOGIN`。可设置 `OIDC_AUTO_REDIRECT=0` 以显示手动登录入口。
+
 ### 方式二：从源码本地构建 Docker 镜像
 
 适用于需要自行修改代码、定制镜像或在无法访问 GHCR 的环境中构建的场景（完成上述 `.env` 与 `docker-compose.yml` 初始化后执行）：

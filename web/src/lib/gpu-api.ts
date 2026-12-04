@@ -741,11 +741,15 @@ export async function restoreSession(timeoutMs = 8000): Promise<string | null> {
   }
 }
 
-export function buildOidcLoginUrl(loginUrl: string, nextPath = '/'): string {
+export function buildOidcLoginUrl(loginUrl: string, nextPath = '/', reauthenticate = false): string {
   const base = `${API_BASE}${loginUrl}`;
-  if (!nextPath || nextPath === '/') return base;
+  const params = new URLSearchParams();
+  if (nextPath && nextPath !== '/') params.set('next', nextPath);
+  if (reauthenticate) params.set('reauthenticate', 'true');
+  const query = params.toString();
+  if (!query) return base;
   const sep = base.includes('?') ? '&' : '?';
-  return `${base}${sep}next=${encodeURIComponent(nextPath)}`;
+  return `${base}${sep}${query}`;
 }
 
 export async function login(password: string): Promise<string> {

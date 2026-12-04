@@ -29,8 +29,10 @@ class Settings(BaseSettings):
     oidc_issuer_url: str = ""
     oidc_client_id: str = ""
     oidc_client_secret: str = ""
+    oidc_token_endpoint_auth_method: str = ""
     oidc_redirect_uri: str = ""
     oidc_scopes: str = "openid profile email"
+    oidc_session_max_age_seconds: int = Field(default=900, ge=300, le=2592000)
     oidc_auto_redirect: bool = True
     oidc_disable_password_login: bool = False
     oidc_allowed_emails: str = ""

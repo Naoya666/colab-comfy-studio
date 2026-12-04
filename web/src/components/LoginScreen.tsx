@@ -5,6 +5,7 @@ import {
   OIDC_REDIRECT_AT_KEY,
   OIDC_RETURN_HASH_KEY,
   consumeOidcRedirectParams,
+  hasStudioLogout,
   oidcErrorMessage,
   shouldAutoRedirectToOidc,
 } from '../lib/oidc-auth';
@@ -19,7 +20,7 @@ function readLastRedirectAt(): number {
   }
 }
 
-function startOidcRedirect(loginUrl: string, recordCooldown: boolean) {
+function startOidcRedirect(loginUrl: string, recordCooldown: boolean, reauthenticate = false) {
   try {
     if (window.location.hash) {
       sessionStorage.setItem(OIDC_RETURN_HASH_KEY, window.location.hash);
@@ -32,7 +33,7 @@ function startOidcRedirect(loginUrl: string, recordCooldown: boolean) {
   } catch {
     /* storage can be unavailable in private mode */
   }
-  window.location.assign(buildOidcLoginUrl(loginUrl));
+  window.location.assign(buildOidcLoginUrl(loginUrl, '/', reauthenticate));
 }
 
 export function LoginScreen({
@@ -79,7 +80,7 @@ export function LoginScreen({
         config.login_url
         && shouldAutoRedirectToOidc({
           config,
-          manualLogout,
+          manualLogout: manualLogout || hasStudioLogout(),
           errorCode,
           forceLocal: localOnly,
           lastRedirectAt: readLastRedirectAt(),
@@ -115,7 +116,7 @@ export function LoginScreen({
     setRedirecting(true);
     setOidcError('');
     setError('');
-    startOidcRedirect(authConfig.login_url, false);
+    startOidcRedirect(authConfig.login_url, false, manualLogout || hasStudioLogout());
   }
 
   if (configLoading || redirecting) {
@@ -135,6 +136,12 @@ export function LoginScreen({
   }
 
   if (!authConfig.oidc_enabled) {
+    if (!authConfig.password_enabled) {
+      return <main className="login"><section className="loginCard">
+        <h1>Colab GPU Studio</h1>
+        <p className="status error" role="alert">本站暂无可用的登录方式，请联系管理员。</p>
+      </section></main>;
+    }
     return (
       <main className="login">
         <form className="loginCard" onSubmit={submit}>

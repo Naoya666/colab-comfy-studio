@@ -86,6 +86,33 @@ class TelegramNotificationRow(CommonMixin, Base):
     )
 
 
+class StudioSessionRow(Base):
+    __tablename__ = "studio_sessions"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    expires_at: Mapped[int] = mapped_column(index=True)
+    oidc_issuer: Mapped[str | None] = mapped_column(String(512))
+    oidc_subject: Mapped[str | None] = mapped_column(String(255))
+    oidc_provider_session: Mapped[str | None] = mapped_column(String(255))
+    oidc_issued_at: Mapped[int | None]
+    oidc_policy: Mapped[str | None] = mapped_column(String(64))
+
+
+class StudioOidcLogoutRow(Base):
+    __tablename__ = "studio_oidc_logouts"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    issuer: Mapped[str] = mapped_column(String(512))
+    subject: Mapped[str | None] = mapped_column(String(255))
+    provider_session: Mapped[str | None] = mapped_column(String(255))
+    issued_at: Mapped[int]
+    expires_at: Mapped[int] = mapped_column(index=True)
+    __table_args__ = (
+        Index("ix_studio_oidc_logouts_issuer_subject", "issuer", "subject"),
+        Index("ix_studio_oidc_logouts_issuer_session", "issuer", "provider_session"),
+    )
+
+
 MODELS.update(
     {
         "users": UserRow,

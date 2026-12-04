@@ -10,6 +10,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import httpx
 import jwt
+import pytest
 from app import oidc
 from app.config import settings
 from app.db import Store
@@ -40,11 +41,13 @@ def _configure_oidc(monkeypatch, **overrides):
         "studio_password": "local-fallback-password",
         "session_secret": "oidc-test-session-secret-32-bytes-min",
         "studio_session_ttl_seconds": 43200,
+        "oidc_session_max_age_seconds": 900,
         "oidc_enabled": True,
         "oidc_provider_name": "Authentik",
         "oidc_issuer_url": "https://auth.example.com/application/o/colab-studio/",
         "oidc_client_id": "colab-studio-client",
         "oidc_client_secret": "colab-studio-secret",
+        "oidc_token_endpoint_auth_method": "",
         "oidc_redirect_uri": "",
         "oidc_scopes": "openid profile email",
         "oidc_auto_redirect": True,
@@ -68,6 +71,7 @@ def _install_mock_idp(
     jwks_provider=None,
     token_handler=None,
     userinfo_handler=None,
+    metadata=None,
 ):
     base = issuer.rstrip("/")
     discovery = {
@@ -76,8 +80,9 @@ def _install_mock_idp(
         "token_endpoint": f"{base}/token/",
         "jwks_uri": f"{base}/jwks/",
         "userinfo_endpoint": f"{base}/userinfo/",
+        **(metadata or {}),
     }
-    captured = {"token_forms": [], "jwks_fetches": 0, "userinfo_fetches": 0}
+    captured = {"token_forms": [], "token_auth": [], "jwks_fetches": 0, "userinfo_fetches": 0}
 
     def handler(request: httpx.Request) -> httpx.Response:
         url = str(request.url)
@@ -89,6 +94,7 @@ def _install_mock_idp(
         if url == discovery["token_endpoint"]:
             form = {k: v[0] for k, v in parse_qs(request.content.decode("utf-8")).items()}
             captured["token_forms"].append(form)
+            captured["token_auth"].append(request.headers.get("Authorization"))
             return token_handler(form)
         if url == discovery["userinfo_endpoint"]:
             captured["userinfo_fetches"] += 1
@@ -180,6 +186,7 @@ def test_oidc_full_rs256_pkce_flow_and_session_recovery(monkeypatch):
     _configure_oidc(
         monkeypatch,
         studio_session_ttl_seconds=7200,
+        oidc_session_max_age_seconds=1800,
         oidc_allowed_emails="Owner@Example.com",
     )
     priv_key, jwk_dict = _generate_rsa_jwk("rsa-1")
@@ -233,8 +240,10 @@ def test_oidc_full_rs256_pkce_flow_and_session_recovery(monkeypatch):
         recorded_nonce["value"] = auth_qs["nonce"][0]
 
         # Verify state cookie is signed & HttpOnly.
-        state_cookie = client.cookies.get("studio_oidc_state")
+        state_cookie_name = f"__Host-studio_oidc_{state}"
+        state_cookie = client.cookies.get(state_cookie_name)
         assert state_cookie
+        assert "HttpOnly" in start.headers["set-cookie"] and "Secure" in start.headers["set-cookie"]
         state_payload = read_session(state_cookie)
         assert state_payload["purpose"] == "oidc-state"
         expected_challenge = (
@@ -250,13 +259,16 @@ def test_oidc_full_rs256_pkce_flow_and_session_recovery(monkeypatch):
         assert cb.headers["location"] == "/#gallery"
         assert len(captured["token_forms"]) == 1
         assert captured["token_forms"][0]["code"] == "auth-code-123"
-        assert captured["token_forms"][0]["client_secret"] == "colab-studio-secret"
+        assert "client_secret" not in captured["token_forms"][0]
+        assert captured["token_auth"] == [
+            "Basic " + base64.b64encode(b"colab-studio-client:colab-studio-secret").decode(),
+        ]
         assert captured["token_forms"][0]["code_verifier"] == state_payload["cv"]
 
         # State cookie should be cleared; studio_session cookie should be set with configured TTL.
         set_cookies = cb.headers.get_list("set-cookie")
-        assert any("studio_session=" in c and "Max-Age=7200" in c for c in set_cookies)
-        assert any("studio_oidc_state=" in c and "Max-Age=0" in c for c in set_cookies)
+        assert any("studio_session=" in c and "Max-Age=1800" in c for c in set_cookies)
+        assert any(c.startswith(f"{state_cookie_name}=") and "Max-Age=0" in c for c in set_cookies)
 
         # Frontend restores Bearer token from studio_session cookie and can call write APIs.
         restored = client.post("/api/auth/session")
@@ -278,6 +290,7 @@ def test_oidc_full_rs256_pkce_flow_and_session_recovery(monkeypatch):
         assert logout.status_code == 200
         assert logout.json() == {"logged_out": True}
         assert client.post("/api/auth/session").status_code == 401
+        assert client.get("/api/me", headers={"Authorization": f"Bearer {bearer}"}).status_code == 401
 
 
 def test_oidc_es256_and_jwks_rotation_and_userinfo_groups(monkeypatch):
@@ -302,6 +315,7 @@ def test_oidc_es256_and_jwks_rotation_and_userinfo_groups(monkeypatch):
                 "exp": int(time.time()) + 300,
                 "iat": int(time.time()),
                 "nonce": recorded_nonce["value"],
+                "groups": [],
             },
             new_priv,
             algorithm="ES256",
@@ -318,6 +332,7 @@ def test_oidc_es256_and_jwks_rotation_and_userinfo_groups(monkeypatch):
         jwks_provider=lambda: list(current_keys),
         token_handler=token_handler,
         userinfo_handler=userinfo_handler,
+        metadata={"id_token_signing_alg_values_supported": ["ES256"]},
     )
 
     # Pre-warm JWKS cache with old key and backdate last refresh past throttle window.
@@ -405,13 +420,17 @@ def test_oidc_fail_closed_allowlist_and_security_rejections(monkeypatch):
         assert client.post("/api/auth/session").status_code == 401
 
         # Provider error query param maps safely.
-        err_cb = client.get("/api/auth/oidc/callback?error=access_denied")
+        cancel = client.get("/api/auth/oidc/login")
+        cancel_state = parse_qs(urlsplit(cancel.headers["location"]).query)["state"][0]
+        err_cb = client.get("/api/auth/oidc/callback", params={"error": "access_denied", "state": cancel_state})
         assert err_cb.status_code == 303
         assert err_cb.headers["location"] == "/?oidc_error=access_denied"
 
     # 3. Wrong nonce & HS256 algorithm confusion are rejected.
     for case_handler in (
         make_token_handler({"email_verified": True, "nonce": "wrong-nonce"}),
+        make_token_handler({"email_verified": True, "iat": None}),
+        make_token_handler({"email_verified": True, "aud": ["colab-studio-client", "other"], "azp": "colab-studio-client"}),
         make_token_handler({"email_verified": True}, alg="HS256", key="colab-studio-secret-32-bytes-hmac-key", kid=None),
     ):
         _install_mock_idp(monkeypatch, jwks_provider=lambda: [jwk_dict], token_handler=case_handler)
@@ -466,3 +485,86 @@ def test_oidc_disable_password_login_and_allow_any_and_sub_allowlist(monkeypatch
         assert cb.status_code == 303
         assert cb.headers["location"] == "/"
         assert client.post("/api/auth/session").status_code == 200
+
+
+@pytest.mark.parametrize("site_url,issuer,override", [
+    ("http://studio.example.com", "https://auth.example.com", ""),
+    ("https://studio.example.com", "http://auth.example.com", ""),
+    ("https://studio.example.com", "https://auth.example.com", "https://other.example.com/callback"),
+])
+def test_oidc_requires_safe_callback_and_issuer(monkeypatch, site_url, issuer, override):
+    _configure_oidc(monkeypatch, site_url=site_url, oidc_issuer_url=issuer, oidc_redirect_uri=override)
+    monkeypatch.setattr(settings, "environment", "development")
+    with TestClient(app, base_url="https://studio.example.com", follow_redirects=False) as client:
+        start = client.get("/api/auth/oidc/login")
+        assert start.headers["location"] == "/?oidc_error=oidc_misconfigured"
+        assert not start.headers.get_list("set-cookie")
+
+
+def test_oidc_tracks_independent_browser_transactions_and_post_auth(monkeypatch):
+    _configure_oidc(monkeypatch, oidc_allowed_subs="owner-sub", oidc_allowed_emails="")
+    key, jwk = _generate_rsa_jwk()
+    nonces = {}
+
+    def token_handler(form):
+        return httpx.Response(200, json={"id_token": jwt.encode({
+            "iss": settings.oidc_issuer_url, "sub": "owner-sub", "aud": settings.oidc_client_id,
+            "iat": int(time.time()), "exp": int(time.time()) + 300, "nonce": nonces[form["code"]],
+        }, key, algorithm="RS256", headers={"kid": jwk["kid"]})})
+
+    captured = _install_mock_idp(
+        monkeypatch, jwks_provider=lambda: [jwk], token_handler=token_handler,
+        metadata={"token_endpoint_auth_methods_supported": ["client_secret_post"]},
+    )
+    with TestClient(app, base_url="https://studio.example.com", follow_redirects=False) as client:
+        states = []
+        for code in ("first", "second"):
+            start = client.get("/api/auth/oidc/login", params={"reauthenticate": True})
+            params = parse_qs(urlsplit(start.headers["location"]).query)
+            assert params["prompt"] == ["login"]
+            nonces[code] = params["nonce"][0]
+            states.append((code, params["state"][0]))
+
+        for code, state in states:
+            cb = client.get("/api/auth/oidc/callback", params={"code": code, "state": state})
+            assert cb.headers["location"] == "/"
+            assert client.post("/api/auth/session").is_success
+        assert captured["token_auth"] == [None, None]
+        assert all(form["client_secret"] == settings.oidc_client_secret for form in captured["token_forms"])
+
+
+def test_oidc_logout_events_revoke_only_the_target_provider_session(monkeypatch):
+    from app.studio_sessions import issue_studio_session
+
+    _configure_oidc(monkeypatch)
+    key, jwk = _generate_rsa_jwk()
+    _install_mock_idp(monkeypatch, jwks_provider=lambda: [jwk])
+    now = int(time.time())
+    identity = {"iss": settings.oidc_issuer_url, "sub": "owner-sub", "iat": now}
+    target, _ = issue_studio_session(app.state.store, identity={**identity, "sid": "target"})
+    other, _ = issue_studio_session(app.state.store, identity={**identity, "sid": "other"})
+    claims = {
+        "iss": identity["iss"], "sub": identity["sub"], "aud": settings.oidc_client_id,
+        "sid": "target", "iat": now, "jti": "logout-event", "exp": now + 300,
+        "events": {"http://schemas.openid.net/event/backchannel-logout": {}},
+    }
+    logout_token = jwt.encode(claims, key, algorithm="RS256", headers={"kid": jwk["kid"]})
+    with TestClient(app, base_url="https://studio.example.com", follow_redirects=False) as client:
+        target_header = {"Authorization": f"Bearer {target}"}
+        other_header = {"Authorization": f"Bearer {other}"}
+        assert client.get("/api/me", headers=target_header).is_success
+        for _ in range(2):
+            assert client.post("/api/auth/oidc/backchannel-logout", data={"logout_token": logout_token}).is_success
+        assert client.get("/api/me", headers=target_header).status_code == 401
+        assert client.get("/api/me", headers=other_header).is_success
+        monkeypatch.setattr(settings, "oidc_allowed_emails", "updated@example.com")
+        assert client.get("/api/me", headers=other_header).status_code == 401
+
+
+def test_enrich_email_keeps_verification_bound_to_its_address(monkeypatch):
+    _configure_oidc(monkeypatch)
+    claims = {"sub": "owner-sub", "email": "owner@example.com"}
+    trusted = {"sub": "owner-sub", "email": "owner@example.com", "email_verified": True}
+    assert oidc.is_identity_allowed(oidc._enrich_claims(claims, trusted))[0]
+    for profile in ({**trusted, "email": "other@example.com"}, {"email_verified": True}):
+        assert not oidc.is_identity_allowed(oidc._enrich_claims(claims, profile))[0]

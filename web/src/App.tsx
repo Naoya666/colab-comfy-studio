@@ -32,7 +32,7 @@ import {
   getGpuComputeSpecs, getGpuFixedPrompts, getGpuJob, getGpuJobs, getGpuModels, listGpuInstances,
   getGpuPresets, getReferenceAssets, getGpuSettings, getGpuSpecOrder, getGpuUsage, getGpuWorkflowSchema, getGpuWorkflows, getProjects,
   importGpuWorkflow,
-  isLoggedIn, logoutSession, previewGpuJobReuse, publishGpuWorkflow, renameProject, restoreSession, retryGpuJob, retryGpuAttempt, saveGpuFixedPrompts, setDefaultProject, stopGpuCompute,
+  isLoggedIn, logout, logoutSession, previewGpuJobReuse, publishGpuWorkflow, renameProject, restoreSession, retryGpuJob, retryGpuAttempt, saveGpuFixedPrompts, setDefaultProject, stopGpuCompute,
   updateGpuPreset, uploadAsset,
   validateGpuWorkflow, rollbackGpuWorkflow, deactivateGpuWorkflow, saveGpuPreset, ApiError,
   type ComputeSpec, type GalleryAsset, type GpuJob, type GpuPreset,
@@ -56,7 +56,7 @@ import {
 import type { TransferFocusTarget } from './lib/domain-transfer';
 import { isSystemJob, pickInitialProjectId, projectOptionLabel, projectTitleById } from './lib/project-label';
 import { carriedDraft, mergeWorkflowDraft, readWorkflowDraft, writeWorkflowDraft } from './lib/workflow-draft';
-import { OIDC_REDIRECT_AT_KEY, OIDC_RETURN_HASH_KEY } from './lib/oidc-auth';
+import { OIDC_REDIRECT_AT_KEY, OIDC_RETURN_HASH_KEY, STUDIO_LOGOUT_KEY, hasStudioLogout, setStudioLogout } from './lib/oidc-auth';
 import {
   applyFixedPromptsToParams,
   collectActiveLoraTriggerWords,
@@ -115,7 +115,7 @@ export default function App() {
   const lastRouteHash = useRef(formatHashRoute(initialRoute));
   const [loggedIn, setLoggedIn] = useState(isLoggedIn());
   const [authChecking, setAuthChecking] = useState(() => !isLoggedIn());
-  const [manualLogout, setManualLogout] = useState(false);
+  const [manualLogout, setManualLogout] = useState(hasStudioLogout);
   const [tab, setTab] = useState<MainTab>(initialRoute.tab);
   const [assetsSubTab, setAssetsSubTab] = useState<AssetsSubTab>(initialRoute.assetsSubTab);
   const [pendingModelInspect, setPendingModelInspect] = useState<PendingWorkflowDependencyInspect | null>(null);
@@ -451,6 +451,7 @@ export default function App() {
     restoreSession().then((token) => {
       if (!alive) return;
       if (token) {
+        setStudioLogout(false);
         try {
           const returnHash = sessionStorage.getItem(OIDC_RETURN_HASH_KEY);
           sessionStorage.removeItem(OIDC_RETURN_HASH_KEY);
@@ -472,8 +473,19 @@ export default function App() {
 
   useEffect(() => {
     const expire = () => setLoggedIn(false);
+    const syncLogout = (event: StorageEvent) => {
+      if (event.key === STUDIO_LOGOUT_KEY && event.newValue !== null) {
+        setManualLogout(true);
+        setAuthChecking(false);
+        logout();
+      }
+    };
     window.addEventListener('gpu-auth-expired', expire);
-    return () => window.removeEventListener('gpu-auth-expired', expire);
+    window.addEventListener('storage', syncLogout);
+    return () => {
+      window.removeEventListener('gpu-auth-expired', expire);
+      window.removeEventListener('storage', syncLogout);
+    };
   }, []);
 
   useEffect(() => {
@@ -1433,6 +1445,7 @@ export default function App() {
       <LoginScreen
         manualLogout={manualLogout}
         onLoggedIn={() => {
+          setStudioLogout(false);
           setManualLogout(false);
           setLoggedIn(true);
           setLoginRefresh((c) => c + 1);
@@ -2058,6 +2071,7 @@ export default function App() {
               setManualLogout(true);
               try {
                 await logoutSession();
+                setStudioLogout(true);
                 setLoggedIn(false);
               } catch (err) {
                 setManualLogout(false);
