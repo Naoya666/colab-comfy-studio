@@ -11,7 +11,7 @@ import secrets
 import threading
 import time
 import uuid
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, FastAPI, Header, Request
@@ -70,6 +70,7 @@ from .recovery_routes import router as recovery_router
 from .reverse_routes import router as reverse_router
 from .reverse_stage import sweep_stages
 from .review_routes import router as review_router
+from .storage import asset_mutation_lock
 from .storage_routes import router as local_storage_router
 from .studio_sessions import (
     is_https_site,
@@ -859,7 +860,9 @@ def write_fixed_prompts(
     return ok(saved, request)
 
 
-def _enrich_preset(row: dict, wf_map: dict[str, dict] | None = None) -> dict:
+def _enrich_preset(
+    row: dict, wf_map: dict[str, dict] | None = None, *, cover_assets: dict[str, dict] | None = None
+) -> dict:
     item = dict(row)
     wf = (wf_map or {}).get(str(item.get("workflow_version_id") or ""))
     if wf:
@@ -868,19 +871,23 @@ def _enrich_preset(row: dict, wf_map: dict[str, dict] | None = None) -> dict:
         if item.get("workflow_version") is None and wf.get("workflow_version") is not None:
             item["workflow_version"] = wf.get("workflow_version")
     item["starred"] = bool(item.get("starred", False))
-    cover_id = item.get("cover_asset_id")
-    item["cover_asset_id"] = str(cover_id) if cover_id else None
+    cover_id = str(item.get("cover_asset_id") or "")
+    item["cover_asset_id"] = cover_id if cover_id and (cover_assets is None or cover_id in cover_assets) else None
     return item
 
 
-def _validate_cover_asset_id(st, raw_cover, user) -> str | None:
-    if raw_cover is None or str(raw_cover).strip() == "":
-        return None
-    asset = own(st, "assets", str(raw_cover).strip(), user)
-    mime = str(asset.get("mime") or "").lower()
-    if not mime.startswith("image/"):
-        raise APIError("VALIDATION_ERROR", "预设封面必须是图片作品")
-    return str(asset["id"])
+@contextmanager
+def _locked_preset_cover(st, raw_cover, user):
+    cover_id = str(raw_cover).strip() if raw_cover is not None else ""
+    if not cover_id:
+        yield None
+        return
+    with asset_mutation_lock(user["id"], cover_id):
+        asset = own(st, "assets", cover_id, user)
+        mime = str(asset.get("mime") or "").lower()
+        if not mime.startswith("image/"):
+            raise APIError("VALIDATION_ERROR", "预设封面必须是图片作品")
+        yield cover_id
 
 
 @router.get("/presets")
@@ -894,7 +901,8 @@ def presets(
     repo = Repository(st)
     rows = repo.list("presets", user["id"])
     wf_map = {str(w["id"]): w for w in repo.list("workflows", user["id"])}
-    enriched = [_enrich_preset(r, wf_map) for r in rows]
+    cover_assets = st.get_many("assets", [str(r["cover_asset_id"]) for r in rows if r.get("cover_asset_id")], user["id"])
+    enriched = [_enrich_preset(r, wf_map, cover_assets=cover_assets) for r in rows]
     filtered = [
         r
         for r in enriched
@@ -928,11 +936,6 @@ def save_preset(body: dict, request: Request, user=Depends(current_user), st=Dep
         )
     except ValueError as exc:
         raise APIError("VALIDATION_ERROR", str(exc)) from exc
-    cover_asset_id = (
-        _validate_cover_asset_id(st, body.get("cover_asset_id"), user)
-        if "cover_asset_id" in body
-        else None
-    )
     payload = {
         "name": name,
         "workflow_version_id": workflow["id"],
@@ -940,11 +943,11 @@ def save_preset(body: dict, request: Request, user=Depends(current_user), st=Dep
         "workflow_version": workflow.get("workflow_version"),
         "overrides": overrides,
         "starred": raw_starred,
-        "cover_asset_id": cover_asset_id,
     }
     if fixed_prompts is not None:
         payload["fixed_prompts"] = fixed_prompts
-    row = repo.create("presets", user["id"], payload)
+    with _locked_preset_cover(st, body.get("cover_asset_id"), user) as cover_asset_id:
+        row = repo.create("presets", user["id"], {**payload, "cover_asset_id": cover_asset_id})
     return ok(_enrich_preset(row, {str(workflow["id"]): workflow}), request, 201)
 
 
@@ -996,16 +999,18 @@ def update_preset(preset_id: str, body: dict, request: Request, user=Depends(cur
         if not isinstance(body.get("starred"), bool):
             raise APIError("VALIDATION_ERROR", "starred 字段必须为布尔值")
         patch["starred"] = body["starred"]
-    if "cover_asset_id" in body:
-        patch["cover_asset_id"] = _validate_cover_asset_id(st, body.get("cover_asset_id"), user)
-    if not patch:
+    if not patch and "cover_asset_id" not in body:
         raise APIError("VALIDATION_ERROR", "未提供需要更新的字段")
-    updated = repo.update("presets", preset_id, patch, user["id"])
+    with _locked_preset_cover(st, body.get("cover_asset_id"), user) as cover_asset_id:
+        if "cover_asset_id" in body:
+            patch["cover_asset_id"] = cover_asset_id
+        updated = repo.update("presets", preset_id, patch, user["id"])
     resolved_wf = target_workflow
     if resolved_wf is None and updated.get("workflow_version_id"):
         resolved_wf = repo.get("workflows", updated["workflow_version_id"], user["id"])
     wf_map = {str(resolved_wf["id"]): resolved_wf} if resolved_wf else None
-    return ok(_enrich_preset(updated, wf_map), request)
+    cover_assets = st.get_many("assets", [str(updated.get("cover_asset_id") or "")], user["id"])
+    return ok(_enrich_preset(updated, wf_map, cover_assets=cover_assets), request)
 
 
 @router.delete("/presets/{preset_id}")

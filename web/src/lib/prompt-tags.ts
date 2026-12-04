@@ -174,36 +174,60 @@ export function collapseBreaks(tokens: PromptToken[]): PromptToken[] {
   return out;
 }
 
-function hasClosingAhead(line: string, start: number, open: string, close: string, forbidComma = false): boolean {
-  let depth = 1;
+function matchPromptDelimiters(text: string) {
+  const openers = new Map<number, number>();
+  const closers = new Set<number>();
+  const brackets: Record<string, number[]> = { '(': [], '[': [], '{': [], '<': [] };
+  const closingBrackets: Record<string, string> = { ')': '(', ']': '[', '}': '{', '>': '<' };
+  const weights: number[] = [];
+  const weightPrefix = /-?\d*\.?\d+::/y;
   let inComment = false;
-  for (let j = start + 1; j < line.length; j += 1) {
-    const c = line[j];
-    const n = line[j + 1];
-    if (!inComment && c === '\\' && n !== undefined) {
-      j += 1;
-      continue;
-    }
-    if (!inComment && c === '/' && n === '*') {
-      inComment = true;
-      j += 1;
-      continue;
-    }
+
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    const next = text[i + 1];
     if (inComment) {
-      if (c === '*' && n === '/') {
+      if (ch === '*' && next === '/') {
         inComment = false;
-        j += 1;
+        i += 1;
       }
       continue;
     }
-    if (forbidComma && c === ',') return false;
-    if (c === open) depth += 1;
-    else if (c === close) {
-      depth -= 1;
-      if (depth === 0) return true;
+    if (ch === '\\' && next !== undefined && next !== '\n') {
+      i += 1;
+      continue;
     }
+    if (ch === '/' && next === '*') {
+      inComment = true;
+      i += 1;
+      continue;
+    }
+
+    if (i === 0 || /[\s,(\[{:]/.test(text[i - 1])) {
+      weightPrefix.lastIndex = i;
+      if (weightPrefix.test(text)) {
+        weights.push(i);
+        i = weightPrefix.lastIndex - 1;
+        continue;
+      }
+    }
+
+    let opener: number | undefined;
+    if (ch === ':' && next === ':') {
+      opener = weights.pop();
+    } else {
+      // LoRA tags stay on one line. An emoticon can contain an unmatched angle bracket.
+      if (ch === ',' || ch === '\n') brackets['<'].length = 0;
+      if (brackets[ch]) brackets[ch].push(i);
+      if (closingBrackets[ch]) opener = brackets[closingBrackets[ch]].pop();
+    }
+    if (opener !== undefined) {
+      openers.set(opener, i);
+      closers.add(i);
+    }
+    if (ch === ':' && next === ':') i += 1;
   }
-  return false;
+  return { openers, closers };
 }
 
 /** 将提示词文本拆分为 token 列表: tag / break / prose。 */
@@ -212,17 +236,12 @@ export function splitPromptTags(value: string): PromptToken[] {
   if (!s.trim()) return [];
   const out: PromptToken[] = [];
   let buf = '';
-  let parenDepth = 0;
-  let bracketDepth = 0;
-  let braceDepth = 0;
-  let angleDepth = 0;
-  let wDepth = 0;
+  let depth = 0;
   let inComment = false;
   let inChoice = false;
-  const openWeightRe = /^-?\d*\.?\d+::/;
+  const { openers, closers } = matchPromptDelimiters(s);
   const lines = s.split('\n');
-
-  const anyDepth = () => parenDepth + bracketDepth + braceDepth + angleDepth;
+  let offset = 0;
 
   const flushBuf = () => {
     const t = buf.trim();
@@ -232,18 +251,29 @@ export function splitPromptTags(value: string): PromptToken[] {
 
   for (let li = 0; li < lines.length; li += 1) {
     const line = lines[li];
-    if (li > 0 && anyDepth() === 0 && wDepth === 0 && !inComment && !inChoice) {
+    const lineStart = offset;
+    const lineEnd = lineStart + line.length;
+    offset = lineEnd + 1;
+    if (li > 0 && depth === 0 && !inComment && !inChoice) {
       flushBuf();
       out.push({ kind: 'break', raw: BREAK_TOKEN });
     } else if (li > 0) {
       buf += '\n';
     }
 
-    if (anyDepth() === 0 && wDepth === 0 && !inComment && !inChoice && isProseLine(line)) {
-      flushBuf();
-      const trimmed = line.trim();
-      if (trimmed) out.push({ kind: 'prose', raw: trimmed });
-      continue;
+    if (depth === 0 && !inComment && !inChoice && isProseLine(line)) {
+      let hasMultilineGroup = false;
+      for (let index = lineStart; index < lineEnd; index += 1) {
+        if ((openers.get(index) ?? -1) >= lineEnd) {
+          hasMultilineGroup = true;
+          break;
+        }
+      }
+      if (!hasMultilineGroup) {
+        flushBuf();
+        out.push({ kind: 'prose', raw: line.trim() });
+        continue;
+      }
     }
 
     for (let i = 0; i < line.length; i += 1) {
@@ -280,41 +310,11 @@ export function splitPromptTags(value: string): PromptToken[] {
         continue;
       }
 
-      // 仅在 token 起始或分隔符后才识别 NAI 权重前缀（避免 v2::style 误触发），且行内存在闭合 ::
-      const prevChar = i > 0 ? line[i - 1] : '';
-      const atWeightBoundary = i === 0 || /[\s,(\[{:]/.test(prevChar);
-      if (
-        atWeightBoundary
-        && ((ch >= '0' && ch <= '9') || ch === '.' || (ch === '-' && ((next >= '0' && next <= '9') || next === '.')))
-      ) {
-        const m = openWeightRe.exec(line.slice(i));
-        if (m) {
-          const rest = line.slice(i + m[0].length);
-          if (rest.includes('::')) {
-            wDepth += 1;
-          }
-          buf += m[0];
-          i += m[0].length - 1;
-          continue;
-        }
-      }
-      if (wDepth > 0 && ch === ':' && next === ':') {
-        wDepth -= 1;
-        buf += '::';
-        i += 1;
-        continue;
-      }
+      const index = lineStart + i;
+      if (openers.has(index)) depth += 1;
+      if (closers.has(index) && depth > 0) depth -= 1;
 
-      if (ch === '(' && hasClosingAhead(line, i, '(', ')')) parenDepth += 1;
-      else if (ch === ')' && parenDepth > 0) parenDepth -= 1;
-      else if (ch === '[' && hasClosingAhead(line, i, '[', ']')) bracketDepth += 1;
-      else if (ch === ']' && bracketDepth > 0) bracketDepth -= 1;
-      else if (ch === '{' && hasClosingAhead(line, i, '{', '}')) braceDepth += 1;
-      else if (ch === '}' && braceDepth > 0) braceDepth -= 1;
-      else if (ch === '<' && hasClosingAhead(line, i, '<', '>', true)) angleDepth += 1;
-      else if (ch === '>' && angleDepth > 0) angleDepth -= 1;
-
-      if (ch === ',' && anyDepth() === 0 && wDepth === 0 && !inChoice) {
+      if (ch === ',' && depth === 0 && !inChoice) {
         flushBuf();
       } else {
         buf += ch;

@@ -12,10 +12,10 @@ from app import asset_routes, batch_zip, native_outputs_routes
 from app.gpu import native_outputs
 from app.gpu.drive import FOLDER_MIME
 from app.gpu.repository import Repository
-from app.security import sign_session
 from app.storage import save_asset
 
 from tests.gpu.test_routes_draft import gpu_client  # noqa: F811, F401
+from tests.studio_auth import issue_test_studio_session
 from tests.test_frontend_enhancements import _build_mock_drive, studio_client  # noqa: F811, F401
 from tests.test_image_metadata_download import (
     _make_jpeg_with_metadata,
@@ -223,15 +223,7 @@ def test_studio_batch_zip_download_original_clean_and_limits(gpu_client, monkeyp
         assert zf.read("clip.mp4") == mp4_raw
 
     # 3. Cross-user isolation on ticket download
-    other_token = sign_session(
-        {
-            "uid": "other-user",
-            "role": "user",
-            "purpose": "studio-session",
-            "iat": int(time.time()),
-            "exp": int(time.time()) + 3600,
-        }
-    )
+    other_token = issue_test_studio_session(store, "other-user", "user")
     r_other = client.get(
         ticket_clean["download_url"],
         headers={"Authorization": f"Bearer {other_token}"},

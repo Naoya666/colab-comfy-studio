@@ -742,6 +742,25 @@ class Repository:
             session.delete(row)
         return True
 
+    def delete_asset(self, owner_id: str, asset_id: str) -> None:
+        with self.store.db_lock(), self.store.Session.begin() as session:
+            self.store.begin_immediate(session)
+            asset_model = db_module.AssetRow
+            asset = session.scalar(select(asset_model).where(
+                asset_model.id == asset_id, asset_model.owner_id == owner_id,
+            ).with_for_update())
+            if asset is None:
+                raise KeyError(asset_id)
+            presets = session.scalars(select(GpuPresetRow).where(
+                GpuPresetRow.owner_id == owner_id,
+                GpuPresetRow.data["cover_asset_id"].as_string() == asset_id,
+            ).with_for_update())
+            for preset in presets:
+                preset.data = {**preset.data, "cover_asset_id": None}
+                preset.updated_at = utcnow()
+                preset.version += 1
+            session.delete(asset)
+
     def create_job(self, owner_id, body, idempotency_key, *, admitted=None, record_id=None, before_insert=None, request_hash=None):
         raw = copy.deepcopy(dict(body))
         body_hash = request_hash or digest(raw)

@@ -20,8 +20,8 @@ from app.integrations.imgbed import (
     sanitize_project_segment,
 )
 from app.main import app
-from app.security import sign_session
 from app.storage import asset_path, pinned_thumb_path, save_asset
+from app.studio_sessions import issue_studio_session
 from cryptography.fernet import Fernet
 from fastapi.testclient import TestClient
 from PIL import Image
@@ -132,13 +132,7 @@ def imgbed_env(tmp_path, monkeypatch):
 
     monkeypatch.setattr(imgbed_routes, "_client_factory", _factory)
 
-    admin_token = sign_session({
-        "uid": "owner",
-        "role": "admin",
-        "purpose": "studio-session",
-        "iat": int(time.time()),
-        "exp": int(time.time()) + 3600,
-    })
+    admin_token, _ = issue_studio_session(store)
     headers = {"Authorization": f"Bearer {admin_token}"}
     with TestClient(app) as client:
         yield client, store, tmp_path, headers, fake_server

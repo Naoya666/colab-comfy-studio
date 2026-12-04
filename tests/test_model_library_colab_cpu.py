@@ -1057,3 +1057,33 @@ def test_colab_cpu_max_balance_retires_lower_balance_idle_and_selects_higher_acc
     assert new_inst["account_id"] == "acc-high"
     assert repo.get("instances", idle_inst["id"], owner)["state"] == "releasing"
     assert repo.get("leases", idle_lease["id"], owner)["force_stop"] is True
+
+
+@pytest.mark.parametrize("settings_patch", [{"enabled": False}, {"allow_allocation": False}])
+@pytest.mark.parametrize("strategy", ["max_balance", "idle_first"])
+def test_colab_cpu_does_not_reuse_an_ineligible_account(env, strategy, settings_patch):
+    from app.gpu.model_sources import ModelError
+
+    _, repo, owner = env
+    account_id = "acc-disabled"
+    _create_account(repo, owner, account_id, "已停用账号")
+    lease = repo.create("leases", owner, {
+        "state": "idle", "provider": "colab", "account_id": account_id, "model_transfer": True,
+        "handle": {"runtime_name": "runtimes/studio-mt-disabled"}, "idle_deadline_at": 2000.0,
+    })
+    instance = repo.create("instances", owner, {
+        "state": "retained_idle", "provider": "colab", "account_id": account_id, "model_transfer": True,
+        "lease_id": lease["id"], "idle_deadline_at": 2000.0,
+    })
+    repo.update("accounts", account_id, settings_patch, owner)
+    provider = _FakeProvider()
+
+    with pytest.raises(ModelError, match="没有已启用"):
+        _acquire_transfer_instance(
+            repo, owner, {"id": "task-disabled"}, {"filename": "weights.safetensors"},
+            {"mode": "colab_cpu", "account_selection_strategy": strategy},
+            provider_factory=lambda _job: provider, clock=lambda: 1010.0,
+        )
+    assert not provider.created
+    assert repo.get("instances", instance["id"], owner)["state"] == "releasing"
+    assert repo.get("leases", lease["id"], owner)["force_stop"] is True

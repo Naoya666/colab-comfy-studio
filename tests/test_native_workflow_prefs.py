@@ -1,7 +1,6 @@
 """Tests for VPS-side native workflow categories, warmup hiding, favorites, and prep timestamps."""
 from __future__ import annotations
 
-import time
 from pathlib import Path
 
 import pytest
@@ -11,7 +10,7 @@ from app.db import Store
 from app.gpu import native, native_workflow_prefs
 from app.gpu.repository import Repository
 from app.main import app as studio_app
-from app.security import sign_session
+from app.studio_sessions import issue_studio_session
 from starlette.testclient import TestClient
 
 
@@ -20,11 +19,8 @@ def _make_repo(tmp_path: Path) -> Repository:
     return Repository(store)
 
 
-def _auth_headers() -> dict[str, str]:
-    now = int(time.time())
-    token = sign_session(
-        {"uid": "owner", "role": "admin", "email": "owner@example.com", "iat": now, "exp": now + 3600}
-    )
+def _auth_headers(store: Store) -> dict[str, str]:
+    token, _ = issue_studio_session(store)
     return {"Authorization": f"Bearer {token}"}
 
 
@@ -185,7 +181,7 @@ def test_http_routes_merge_prefs_and_record_last_prepared_at(tmp_path: Path, mon
     with TestClient(studio_app, base_url=settings.site_url) as client:
         # Unauthenticated rejected.
         assert client.get("/api/gpu/native/workflow-prefs").status_code == 401
-        headers = _auth_headers()
+        headers = _auth_headers(repo.store)
 
         # Create categories and update items via PATCH /workflow-prefs (works online too).
         patch_resp = client.patch(

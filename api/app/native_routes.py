@@ -948,13 +948,13 @@ def ticket(request: Request, user=Depends(current_user)):
         authorization = request.headers.get("Authorization", "")
         raw_session = authorization[7:] if authorization.startswith("Bearer ") else request.cookies.get("studio_session", "")
         parent = studio_session_ref(getattr(request.app.state, "store", None), raw_session) if raw_session else None
-        if parent:
-            claims["ss_id"] = parent["sid"]
-            claims["ss_auth"] = parent["auth"]
-            claims["ss_jti"] = parent["has_jti"]
-            claims["ss_exp"] = parent["exp"]
-            if parent.get("pw") is not None:
-                claims["ss_pw"] = parent["pw"]
+        if parent is None:
+            raise APIError("UNAUTHENTICATED", "主会话已失效，请重新登录 Studio", 401)
+        claims["ss_id"] = parent["sid"]
+        claims["ss_auth"] = parent["auth"]
+        claims["ss_exp"] = parent["exp"]
+        if parent.get("pw") is not None:
+            claims["ss_pw"] = parent["pw"]
     return ok({"url": url + "/_studio/session", "ticket": sign_session(claims)}, request)
 
 

@@ -29,7 +29,7 @@ router = APIRouter(prefix="/api/auth/oidc", tags=["auth"])
 _STATE_PATTERN = re.compile(r"[A-Za-z0-9_-]{43}")
 _OIDC_STATE_TTL_SECONDS = 600
 _MAX_PENDING_OIDC_STATES = 4
-_MAX_NEXT_PATH_LENGTH = 256
+_MAX_NEXT_PATH_BYTES = 256
 _CACHE_TTL_SECONDS = 3600
 _JWKS_MIN_REFRESH_INTERVAL_SECONDS = 30
 _BACKCHANNEL_RATE_WINDOW_SECONDS = 60.0
@@ -170,7 +170,7 @@ def _safe_next_path(value: str | None) -> str:
     if not value:
         return "/"
     trimmed = value.strip()
-    if len(trimmed) > _MAX_NEXT_PATH_LENGTH:
+    if len(trimmed.encode("utf-8")) > _MAX_NEXT_PATH_BYTES:
         return "/"
     if not trimmed.startswith("/") or trimmed.startswith("//") or "\\" in trimmed:
         return "/"
@@ -461,62 +461,50 @@ def _enrich_claims(claims: dict[str, Any], userinfo: dict[str, Any]) -> dict[str
     return merged
 
 
-def _state_cookie_name(callback_uri: str) -> str:
+def _state_cookie_prefix(callback_uri: str) -> str:
     prefix = "__Host-" if urlsplit(callback_uri).scheme == "https" else ""
-    return f"{prefix}studio_oidc"
+    return f"{prefix}studio_oidc_"
 
 
 def _clear_state_cookie(response: RedirectResponse, cookie: str) -> None:
     response.delete_cookie(cookie, path="/", httponly=True, secure=cookie.startswith("__Host-"), samesite="lax")
 
 
-def _read_pending_states(raw: str, now: int) -> list[dict[str, Any]]:
-    payload = read_session(raw) if raw else None
-    if not payload or payload.get("purpose") != "oidc-states" or not isinstance(payload.get("items"), list):
-        return []
-    valid: list[dict[str, Any]] = []
-    for item in payload["items"]:
-        if (
-            isinstance(item, dict)
-            and isinstance(item.get("state"), str)
-            and isinstance(item.get("nonce"), str)
-            and isinstance(item.get("cv"), str)
-            and isinstance(item.get("exp"), int)
-            and item["exp"] > now
-        ):
-            valid.append(item)
-    return valid[-_MAX_PENDING_OIDC_STATES:]
+def _read_state_cookie(raw: str, state: str) -> dict[str, Any] | None:
+    payload = read_session(raw)
+    if (
+        payload
+        and payload.get("purpose") == "oidc-state"
+        and payload.get("state") == state
+        and isinstance(payload.get("nonce"), str)
+        and isinstance(payload.get("cv"), str)
+    ):
+        return payload
+    return None
 
 
-def _write_pending_states(response: RedirectResponse, cookie: str, items: list[dict[str, Any]], now: int) -> None:
-    active = [item for item in items if isinstance(item.get("exp"), int) and item["exp"] > now][-_MAX_PENDING_OIDC_STATES:]
-    if not active:
+def _prune_state_cookies(request: Request, response: RedirectResponse, prefix: str) -> None:
+    pending: list[tuple[float, str]] = []
+    for cookie, raw in request.cookies.items():
+        if not cookie.startswith(prefix):
+            continue
+        state = cookie[len(prefix):]
+        if not _STATE_PATTERN.fullmatch(state):
+            continue
+        payload = _read_state_cookie(raw, state)
+        if payload is None:
+            _clear_state_cookie(response, cookie)
+        else:
+            pending.append((payload.get("iat", 0), cookie))
+    pending.sort(reverse=True)
+    for _, cookie in pending[_MAX_PENDING_OIDC_STATES - 1:]:
         _clear_state_cookie(response, cookie)
-        return
-    max_exp = max(int(item["exp"]) for item in active)
-    token = sign_session({"purpose": "oidc-states", "items": active, "iat": now, "exp": max_exp})
-    response.set_cookie(
-        cookie,
-        token,
-        httponly=True,
-        secure=cookie.startswith("__Host-"),
-        samesite="lax",
-        max_age=max(1, max_exp - now),
-        path="/",
-    )
 
 
-def _error_redirect(
-    code: str,
-    cookie: str | None = None,
-    remaining_states: list[dict[str, Any]] | None = None,
-) -> RedirectResponse:
+def _error_redirect(code: str, cookie: str | None = None) -> RedirectResponse:
     response = RedirectResponse(f"/?{urlencode({'oidc_error': code})}", status_code=303)
     if cookie:
-        if remaining_states:
-            _write_pending_states(response, cookie, remaining_states, int(time.time()))
-        else:
-            _clear_state_cookie(response, cookie)
+        _clear_state_cookie(response, cookie)
     return response
 
 
@@ -563,20 +551,18 @@ async def oidc_login(request: Request, next: str = "/", reauthenticate: bool = F
     state = secrets.token_urlsafe(32)
     nonce = secrets.token_urlsafe(32)
     code_verifier = secrets.token_urlsafe(48)
-    next_path = _safe_next_path(next)
-    now = int(time.time())
-
-    cookie = _state_cookie_name(callback_uri)
-    pending = _read_pending_states(request.cookies.get(cookie, ""), now)
-    pending.append(
-        {
-            "state": state,
-            "nonce": nonce,
-            "cv": code_verifier,
-            "next": next_path,
-            "exp": now + _OIDC_STATE_TTL_SECONDS,
-        }
-    )
+    now = time.time()
+    prefix = _state_cookie_prefix(callback_uri)
+    cookie = prefix + state
+    state_token = sign_session({
+        "purpose": "oidc-state",
+        "state": state,
+        "nonce": nonce,
+        "cv": code_verifier,
+        "next": _safe_next_path(next),
+        "iat": now,
+        "exp": now + _OIDC_STATE_TTL_SECONDS,
+    })
 
     params = {
         "response_type": "code",
@@ -593,7 +579,16 @@ async def oidc_login(request: Request, next: str = "/", reauthenticate: bool = F
     target_url = str(httpx.URL(discovery["authorization_endpoint"]).copy_merge_params(params))
 
     response = RedirectResponse(target_url, status_code=302)
-    _write_pending_states(response, cookie, pending, now)
+    _prune_state_cookies(request, response, prefix)
+    response.set_cookie(
+        cookie,
+        state_token,
+        httponly=True,
+        secure=cookie.startswith("__Host-"),
+        samesite="lax",
+        max_age=_OIDC_STATE_TTL_SECONDS,
+        path="/",
+    )
     return response
 
 
@@ -614,26 +609,23 @@ async def oidc_callback(
         callback_uri = redirect_uri()
     except APIError:
         return _error_redirect("oidc_misconfigured")
-    cookie = _state_cookie_name(callback_uri)
-    now = int(time.time())
-    pending = _read_pending_states(request.cookies.get(cookie, ""), now)
-    state_payload = next((item for item in pending if secrets.compare_digest(item["state"], state)), None)
+    cookie = _state_cookie_prefix(callback_uri) + state
+    state_payload = _read_state_cookie(request.cookies.get(cookie, ""), state)
     if state_payload is None:
-        return _error_redirect("invalid_state")
-    remaining = [item for item in pending if not secrets.compare_digest(item["state"], state)]
+        return _error_redirect("invalid_state", cookie)
     if error:
         safe_code = "access_denied" if error == "access_denied" else "oidc_error"
-        return _error_redirect(safe_code, cookie, remaining)
+        return _error_redirect(safe_code, cookie)
     if not code:
-        return _error_redirect("invalid_state", cookie, remaining)
+        return _error_redirect("invalid_state", cookie)
 
     try:
         issuer_url = _normalized_issuer_url()
         discovery = await _get_discovery(issuer_url)
     except APIError as exc:
-        return _error_redirect("oidc_unavailable" if exc.code == "OIDC_UNAVAILABLE" else "oidc_misconfigured", cookie, remaining)
+        return _error_redirect("oidc_unavailable" if exc.code == "OIDC_UNAVAILABLE" else "oidc_misconfigured", cookie)
     if (iss is not None or discovery.get("authorization_response_iss_parameter_supported") is True) and iss != issuer_url:
-        return _error_redirect("invalid_state", cookie, remaining)
+        return _error_redirect("invalid_state", cookie)
 
     token_form = {
         "grant_type": "authorization_code",
@@ -645,7 +637,7 @@ async def oidc_callback(
     try:
         auth = _token_endpoint_auth(discovery, token_form)
     except APIError:
-        return _error_redirect("oidc_misconfigured", cookie, remaining)
+        return _error_redirect("oidc_misconfigured", cookie)
 
     try:
         async with _make_http_client() as client:
@@ -656,20 +648,20 @@ async def oidc_callback(
                 headers={"Accept": "application/json"},
             )
     except httpx.HTTPError:
-        return _error_redirect("token_exchange_failed", cookie, remaining)
+        return _error_redirect("token_exchange_failed", cookie)
 
     if token_resp.status_code != 200:
-        return _error_redirect("token_exchange_failed", cookie, remaining)
+        return _error_redirect("token_exchange_failed", cookie)
 
     try:
         token_data = token_resp.json()
     except ValueError:
-        return _error_redirect("token_exchange_failed", cookie, remaining)
+        return _error_redirect("token_exchange_failed", cookie)
 
     id_token = token_data.get("id_token") if isinstance(token_data, dict) else None
     access_token = token_data.get("access_token") if isinstance(token_data, dict) else None
     if not isinstance(id_token, str) or not id_token:
-        return _error_redirect("invalid_token", cookie, remaining)
+        return _error_redirect("invalid_token", cookie)
 
     try:
         claims = await _verify_id_token(
@@ -678,7 +670,7 @@ async def oidc_callback(
             expected_nonce=state_payload["nonce"],
         )
     except APIError as exc:
-        return _error_redirect("oidc_unavailable" if exc.code == "OIDC_UNAVAILABLE" else "invalid_token", cookie, remaining)
+        return _error_redirect("oidc_unavailable" if exc.code == "OIDC_UNAVAILABLE" else "invalid_token", cookie)
 
     # Enrich missing email/groups claims from /userinfo when needed for allowlist matching.
     userinfo_endpoint = str(discovery.get("userinfo_endpoint") or "").strip()
@@ -690,12 +682,12 @@ async def oidc_callback(
         try:
             userinfo = await _fetch_userinfo(userinfo_endpoint, access_token, str(claims["sub"]))
         except APIError:
-            return _error_redirect("invalid_token", cookie, remaining)
+            return _error_redirect("invalid_token", cookie)
         claims = _enrich_claims(claims, userinfo)
 
     allowed, deny_reason = is_identity_allowed(claims)
     if not allowed:
-        return _error_redirect(deny_reason, cookie, remaining)
+        return _error_redirect(deny_reason, cookie)
 
     session_token, ttl = await run_in_threadpool(
         issue_studio_session, get_store(request), identity=claims,
@@ -712,7 +704,7 @@ async def oidc_callback(
         max_age=ttl,
         path="/",
     )
-    _write_pending_states(response, cookie, remaining, int(time.time()))
+    _clear_state_cookie(response, cookie)
     return response
 
 

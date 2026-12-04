@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import io
-import time
 from urllib.parse import unquote
 
 import pytest
@@ -15,7 +14,7 @@ from app.gpu.drive import FOLDER_MIME
 from app.gpu.repository import Repository
 from app.integrations.imgbed import CloudFlareImgBedClient
 from app.main import app
-from app.security import sign_session
+from app.studio_sessions import issue_studio_session
 from cryptography.fernet import Fernet
 from fastapi.testclient import TestClient
 from PIL import Image
@@ -109,13 +108,7 @@ def native_imgbed_env(tmp_path, monkeypatch):
         lambda r, owner, drive=None: (mock_drive, "acc-drive", "主盘", False),
     )
 
-    token = sign_session({
-        "uid": "owner",
-        "role": "admin",
-        "purpose": "studio-session",
-        "iat": int(time.time()),
-        "exp": int(time.time()) + 3600,
-    })
+    token, _ = issue_studio_session(store)
     headers = {"Authorization": f"Bearer {token}"}
     with TestClient(app) as client:
         # Configure ImgBed settings

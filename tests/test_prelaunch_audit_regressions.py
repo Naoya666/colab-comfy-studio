@@ -317,9 +317,10 @@ def test_p0_15_studio_session_rejects_foreign_purpose_tokens(tmp_path, monkeypat
     now = int(time.time())
     native_sess = security.sign_session({"uid": "owner", "purpose": "native-session", "iat": now, "exp": now + 300})
     handoff = security.sign_session({"uid": "owner", "purpose": "native-handoff", "aud": "https://comfy.test", "iat": now, "exp": now + 60})
-    studio_tok = security.sign_session({"uid": "owner", "purpose": "studio-session", "iat": now, "exp": now + 300})
+    from app.studio_sessions import issue_studio_session
 
     store = Store(f"sqlite:///{tmp_path / 'p0_15.db'}")
+    studio_tok, _ = issue_studio_session(store)
     store.create("users", "owner", {"username": "owner", "role": "admin"}, record_id="owner")
 
     def req_base(tok):

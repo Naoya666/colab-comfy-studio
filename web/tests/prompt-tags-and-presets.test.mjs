@@ -290,6 +290,23 @@ test('prompt tokenizer and parser handle emoticons, dynamic prompts, scheduling,
   assert.equal(tidyCleanDedupe('1girl, BREAK, solo, BREAK, smile').text, '1girl, BREAK, solo, BREAK, smile');
 });
 
+test('multiline weight groups survive tokenization, editing, and normalization', () => {
+  const comfy = '(blue eyes,\nsoft lighting:1.4)';
+  const nai = '1.3::gentle smile,\nlong hair::';
+  const tokens = splitPromptTags(`${comfy}, ${nai}, portrait\nnew scene`);
+  assert.deepEqual(tokens.map((t) => t.raw), [comfy, nai, 'portrait', '\n', 'new scene']);
+  assert.equal(parsePromptTag(tokens[0].raw).weight, 1.4);
+  assert.equal(parsePromptTag(tokens[1].raw).weight, 1.3);
+  assert.equal(parsePromptTag(tokens[1].raw).content, 'gentle smile,\nlong hair');
+  assert.equal(joinPromptTags(tokens.filter((t) => t.raw !== 'portrait')), `${comfy}, ${nai}\nnew scene`);
+  assert.equal(tidyNormalizeComfyWeights(nai).text, '(gentle smile,\nlong hair:1.3)');
+  assert.deepEqual(
+    splitPromptTags('1.4::unclosed, portrait\n1.2::cat, dog::, ;(, flower').map((t) => t.raw),
+    ['1.4::unclosed', 'portrait', '\n', '1.2::cat, dog::', ';(', 'flower'],
+  );
+  assert.deepEqual(splitPromptTags('>_<\n>_<').map((t) => t.raw), ['>_<', '\n', '>_<']);
+});
+
 test('preset helpers support ImgBed-offloaded cover fallback, custom promptKey, and safe UI syncing', () => {
   const offloaded = {
     id: 'asset-off',

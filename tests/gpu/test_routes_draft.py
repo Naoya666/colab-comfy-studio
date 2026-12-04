@@ -1,14 +1,14 @@
 """Atelier 新旧任务契约隔离；测试只运行 Mock，不访问收费 GPU。"""
 
 import copy
-import time
 
 import pytest
 from app.config import settings
 from app.db import Store
 from app.main import app
-from app.security import sign_session
 from fastapi.testclient import TestClient
+
+from tests.studio_auth import issue_test_studio_session
 
 
 @pytest.fixture
@@ -26,9 +26,7 @@ def gpu_client(tmp_path, monkeypatch):
 
     monkeypatch.setattr(settings, "encryption_key", Fernet.generate_key().decode())
     with TestClient(app) as c:
-        token = sign_session(
-            {"uid": user["id"], "role": "admin", "iat": int(time.time()), "exp": time.time() + 3600}
-        )
+        token = issue_test_studio_session(st, user["id"], "admin")
         c.headers["Authorization"] = "Bearer " + token
         yield c, st, user, project, {}
 

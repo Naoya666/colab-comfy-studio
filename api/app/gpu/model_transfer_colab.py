@@ -20,6 +20,7 @@ from typing import Callable
 from app.common import APIError
 
 from . import ccu
+from .account_selection import STRATEGY_MAX_BALANCE
 from .colab import ColabError, runtime_status
 from .compute import GpuConfig, default_provider_factory
 from .cu_guard import CuGuardService
@@ -167,8 +168,7 @@ def _select_colab_account(
         a
         for a in repo.list("accounts", owner)
         if ccu.enabled_account(a)
-        and a.get("provider", "colab") in {"colab", "google"}
-        and not a.get("is_mock") and not a.get("archived")
+        and a.get("allow_allocation") is not False
         and a.get("colab_auth_state") not in {"reauth_required", "client_misconfigured"}
     ]
     if not all_accounts:
@@ -465,24 +465,22 @@ def _acquire_transfer_instance(
     requested_account_id = cfg["account_id"]
     transfer_strategy = cfg["account_selection_strategy"]
     require_live_creds = provider_factory is None
-    max_balance_account_id: str | None = None
-    if not requested_account_id and transfer_strategy == "max_balance":
+    account = None
+    selection_error = None
+    if requested_account_id or transfer_strategy == STRATEGY_MAX_BALANCE:
         try:
-            max_balance_account_id = _account_key(
-                _select_colab_account(
-                    repo,
-                    owner,
-                    None,
-                    account_selection_strategy=transfer_strategy,
-                    clock=clock,
-                    require_live_colab_creds=require_live_creds,
-                )
+            account = _select_colab_account(
+                repo,
+                owner,
+                requested_account_id,
+                account_selection_strategy=transfer_strategy,
+                clock=clock,
+                require_live_colab_creds=require_live_creds,
             )
-        except ModelError:
-            max_balance_account_id = None
+        except ModelError as exc:
+            selection_error = exc
+    required_account_id = _account_key(account) if account else requested_account_id
     now = clock()
-    guard = CuGuardService(repo, clock)
-    guard_state = guard.state(owner, fail_closed_on_sample_error=True)
 
     # 1) Try reusing a live model-transfer CPU instance.
     for inst, lease in _find_live_transfer_instances(repo, owner):
@@ -499,20 +497,21 @@ def _acquire_transfer_instance(
         ):
             continue
         inst_account_id = str(inst.get("account_id") or "")
-        # If user pinned a different dedicated account (or strict max_balance targets another account),
-        # retire the old idle instance and open on the target one.
-        required_account_id = requested_account_id or max_balance_account_id
-        if required_account_id and inst_account_id != required_account_id:
+        if selection_error or (required_account_id and inst_account_id != required_account_id):
             if inst.get("state") == "retained_idle":
                 _mark_releasing(repo, owner, inst["id"], lease["id"], clock)
             continue
-        try:
-            reusable_eligible = set(guard.filter_accounts(guard_state, [inst_account_id]))
-        except APIError:
-            reusable_eligible = set()
-        if inst_account_id not in reusable_eligible:
-            _mark_releasing(repo, owner, inst["id"], lease["id"], clock)
-            continue
+        if account is None:
+            try:
+                if not inst_account_id:
+                    raise ModelError("模型传输实例缺少账号")
+                _select_colab_account(
+                    repo, owner, inst_account_id, clock=clock, require_live_colab_creds=require_live_creds,
+                )
+            except ModelError:
+                if inst.get("state") == "retained_idle":
+                    _mark_releasing(repo, owner, inst["id"], lease["id"], clock)
+                continue
         idle_deadline = inst.get("idle_deadline_at") or lease.get("idle_deadline_at")
         if inst.get("state") == "retained_idle" and idle_deadline is not None and now >= float(idle_deadline):
             continue
@@ -545,16 +544,13 @@ def _acquire_transfer_instance(
         return updated_inst, updated_lease
 
     # 2) Allocate a fresh Colab CPU instance under the standard durable Instance + Lease + CCU lifecycle.
-    _ensure_real_colab_enabled(provider_factory=provider_factory)
-
-    account = _select_colab_account(
-        repo,
-        owner,
-        requested_account_id,
-        account_selection_strategy=cfg["account_selection_strategy"],
-        clock=clock,
-        require_live_colab_creds=require_live_creds,
-    )
+    if selection_error is not None:
+        raise selection_error
+    if account is None:
+        account = _select_colab_account(
+            repo, owner, None, account_selection_strategy=transfer_strategy,
+            clock=clock, require_live_colab_creds=require_live_creds,
+        )
     account_id = _account_key(account)
     account_alias = account.get("alias") or account_id
     instance_id = uuid.uuid4().hex

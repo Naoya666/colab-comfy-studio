@@ -15,7 +15,7 @@ from typing import Any
 
 from sqlalchemy import text
 
-from .asset_routes import _asset_thumb_dir, _delete_asset_thumbs
+from .asset_routes import _asset_thumb_dir, _delete_asset, _delete_asset_thumbs
 from .batch_zip import STREAM_CHUNK_BYTES, open_zip_spool
 from .common import APIError, own
 from .config import settings
@@ -28,7 +28,6 @@ from .storage import (
     asset_path,
     create_pinned_thumb_from_path,
     delete_asset_file,
-    delete_pinned_thumb,
     pinned_thumb_dir,
 )
 
@@ -933,11 +932,11 @@ def execute_local_storage_cleanup(
                             skipped_count += cnt
 
     elif action == "diagnostics":
+        repo = Repository(st)
         for asset, _, sz in state["diagnostic_assets"]:
             try:
-                delete_asset_file(asset)
-                _delete_asset_thumbs(asset)
-                st.delete("assets", asset["id"], owner_id)
+                with asset_mutation_lock(owner_id, asset["id"]):
+                    _delete_asset(repo, asset)
                 deleted_count += 1
                 freed_bytes += sz
             except (OSError, KeyError):
@@ -1024,6 +1023,7 @@ def execute_local_storage_cleanup(
             )
 
     else:  # unfavorited_outputs
+        repo = Repository(st)
         targets, protected_skipped = _select_unfavorited_targets(state, older_than_days=days, project_id=pid)
         skipped_count += protected_skipped
         if protected_skipped > 0:
@@ -1050,10 +1050,7 @@ def execute_local_storage_cleanup(
                     if fresh_asset is None or fresh_asset.get("favorite") is True:
                         skipped_count += 1
                         continue
-                    delete_asset_file(fresh_asset)
-                    _delete_asset_thumbs(fresh_asset)
-                    delete_pinned_thumb(fresh_asset)
-                    st.delete("assets", asset["id"], owner_id)
+                    _delete_asset(repo, fresh_asset)
                     _prune_empty_dirs(fp.parent, stop_at=owner_assets_root)
                     deleted_count += 1
                     freed_bytes += sz

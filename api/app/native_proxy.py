@@ -168,14 +168,13 @@ def identity(headers, cookies, *, native_url: str | None = None, store=None):
     value = read_session(cookies.get("studio_native", ""))
     if resolved_url and value and value.get("purpose") == "native-session" and value.get("aud") == resolved_url:
         ss_id = value.get("ss_id")
-        if ss_id and store is not None:
+        if ss_id:
             from .studio_sessions import is_studio_session_active
 
             if not is_studio_session_active(
                 store,
                 session_id=str(ss_id),
                 auth=str(value.get("ss_auth") or "password"),
-                has_jti=bool(value.get("ss_jti", True)),
                 pw_digest=value.get("ss_pw"),
             ):
                 return None
@@ -384,7 +383,6 @@ class NativeGateway:
                         repo.store,
                         session_id=str(ss_id),
                         auth=str(ticket.get("ss_auth") or "password"),
-                        has_jti=bool(ticket.get("ss_jti", True)),
                         pw_digest=ticket.get("ss_pw"),
                     )
                     ss_exp = ticket.get("ss_exp")
@@ -402,7 +400,6 @@ class NativeGateway:
                 if ss_id:
                     session_claims["ss_id"] = str(ss_id)
                     session_claims["ss_auth"] = str(ticket.get("ss_auth") or "password")
-                    session_claims["ss_jti"] = bool(ticket.get("ss_jti", True))
                     if ticket.get("ss_pw") is not None:
                         session_claims["ss_pw"] = ticket["ss_pw"]
                 token = sign_session(session_claims)

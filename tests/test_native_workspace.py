@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import json
 import re
-import time
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
 
@@ -18,7 +17,7 @@ from app.gpu.drive import FOLDER_MIME, DriveStorage
 from app.gpu.google import GoogleService
 from app.gpu.repository import Repository
 from app.main import app as studio_app
-from app.security import sign_session
+from app.studio_sessions import issue_studio_session
 from starlette.testclient import TestClient
 
 
@@ -795,7 +794,7 @@ def test_workspace_http_routes_auth_and_contract(tmp_path: Path, monkeypatch):
     monkeypatch.setattr(settings, "studio_password", "test-workspace-password")
     monkeypatch.setattr(settings, "session_secret", "test-session-secret")
     monkeypatch.setattr(settings, "studio_api_token", "test-api-token")
-    token = sign_session({"uid": "owner", "role": "admin", "exp": int(time.time()) + 3600})
+    token, _ = issue_studio_session(store)
     with TestClient(studio_app, base_url=settings.site_url) as client:
         # Unauthenticated rejected
         assert client.get("/api/gpu/native/workspace/overview").status_code == 401

@@ -458,12 +458,16 @@ def test_preset_validation_enrichment_and_asset_delete_cleanup(client):
             "workflow_key": None,
             "workflow_version": None,
             "overrides": {"width": 768},
+            "cover_asset_id": "already-deleted",
         },
     )
     patched = client.patch(f"/api/gpu/presets/{legacy['id']}", json={"starred": True})
     assert patched.status_code == 200
     assert patched.json()["data"]["workflow_key"] == "h-family"
     assert patched.json()["data"]["workflow_version"] == 1
+    assert patched.json()["data"]["cover_asset_id"] is None
+    listed = client.get("/api/gpu/presets", params={"workflow_key": "h-family"}).json()["data"]
+    assert next(p for p in listed if p["id"] == legacy["id"])["cover_asset_id"] is None
 
     # Version-only migration validates existing overrides against target manifest (width=768 > max=512 -> 422)
     bad_mig = client.patch(f"/api/gpu/presets/{legacy['id']}", json={"workflow_version_id": wf_v2["id"]})

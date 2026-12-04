@@ -44,8 +44,8 @@ def _token_id(raw: str) -> str:
 def _read_cookie_or_bearer(raw: str) -> dict | None:
     payload = read_session(raw)
     if (
-        not payload or not payload.get("uid") or payload.get("aud") is not None
-        or payload.get("purpose") not in (None, "studio-session")
+        not payload or not payload.get("uid") or not payload.get("jti")
+        or payload.get("aud") is not None or payload.get("purpose") != "studio-session"
     ):
         return None
     return payload
@@ -56,7 +56,6 @@ def _check_session_record(
     *,
     session_id: str,
     is_oidc: bool,
-    has_jti: bool,
     pw_digest: str | None = None,
 ) -> bool:
     if store is None:
@@ -67,13 +66,10 @@ def _check_session_record(
     else:
         if password_login_blocked() or not settings.studio_password:
             return False
-        if pw_digest is not None and not secrets.compare_digest(str(pw_digest), _password_digest()):
+        if not isinstance(pw_digest, str) or not secrets.compare_digest(pw_digest, _password_digest()):
             return False
     with store.db_lock(), store.Session() as db:
         row = db.get(StudioSessionRow, session_id)
-        if not has_jti:
-            # Legacy password sessions have no record until explicitly revoked.
-            return (not is_oidc) and (row is None)
         if row is None or row.expires_at <= time.time():
             return False
         if not is_oidc:
@@ -126,13 +122,11 @@ def read_studio_session(store: Store | None, raw: str) -> dict | None:
     if payload is None or store is None:
         return None
     is_oidc = payload.get("auth") == "oidc"
-    pw_digest = payload.get("pw") if (not is_oidc and "pw" in payload) else None
     if not _check_session_record(
         store,
         session_id=_token_id(raw),
         is_oidc=is_oidc,
-        has_jti=bool(payload.get("jti")),
-        pw_digest=pw_digest,
+        pw_digest=payload.get("pw"),
     ):
         return None
     return payload
@@ -146,9 +140,8 @@ def studio_session_ref(store: Store | None, raw: str) -> dict | None:
     return {
         "sid": _token_id(raw),
         "auth": "oidc" if is_oidc else "password",
-        "has_jti": bool(payload.get("jti")),
         "exp": int(payload["exp"]),
-        "pw": payload.get("pw") if (not is_oidc and "pw" in payload) else None,
+        "pw": payload.get("pw"),
     }
 
 
@@ -157,7 +150,6 @@ def is_studio_session_active(
     *,
     session_id: str,
     auth: str = "password",
-    has_jti: bool = True,
     pw_digest: str | None = None,
 ) -> bool:
     if not session_id:
@@ -166,7 +158,6 @@ def is_studio_session_active(
         store,
         session_id=session_id,
         is_oidc=(auth == "oidc"),
-        has_jti=has_jti,
         pw_digest=pw_digest,
     )
 
@@ -175,17 +166,9 @@ def revoke_studio_session(store: Store, raw: str) -> None:
     payload = _read_cookie_or_bearer(raw)
     if payload is None:
         return
-    record_id = _token_id(raw)
-    try:
-        with store.db_lock(), store.Session.begin() as db:
-            store.begin_immediate(db)
-            if payload.get("jti"):
-                db.execute(delete(StudioSessionRow).where(StudioSessionRow.id == record_id))
-            elif payload.get("auth") != "oidc":
-                db.add(StudioSessionRow(id=record_id, expires_at=int(payload["exp"])))
-    except IntegrityError:
-        # Another logout already wrote the revocation for this legacy token.
-        pass
+    with store.db_lock(), store.Session.begin() as db:
+        store.begin_immediate(db)
+        db.execute(delete(StudioSessionRow).where(StudioSessionRow.id == _token_id(raw)))
 
 
 def record_oidc_logout(store: Store, claims: dict) -> None:

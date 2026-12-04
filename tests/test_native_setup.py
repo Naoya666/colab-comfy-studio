@@ -15,9 +15,11 @@ from app.gpu.accounts import AccountService
 from app.gpu.compute import GpuConfig
 from app.gpu.repository import Repository
 from app.main import app
-from app.security import encrypt_secret, sign_session
+from app.security import encrypt_secret
 from cryptography.fernet import Fernet
 from starlette.testclient import TestClient
+
+from tests.studio_auth import issue_test_studio_session
 
 
 def _cf_token(account="1234567890abcdef1234", tunnel="aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", secret="super-secret-value"):
@@ -302,7 +304,7 @@ def test_validation_guards_and_admin_only(env_app):
         assert r3.status_code == 422
 
         # Non-admin session rejected (403)
-        user_cookie = sign_session({"uid": "guest", "role": "user", "exp": 2**31})
+        user_cookie = issue_test_studio_session(fastapi_app.state.store, "guest", "user")
         with TestClient(fastapi_app, cookies={"studio_session": user_cookie}) as guest_client:
             r4 = guest_client.get("/api/gpu/native/setup")
         assert r4.status_code == 403
