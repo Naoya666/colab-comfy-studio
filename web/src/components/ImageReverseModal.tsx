@@ -161,7 +161,7 @@ export function ImageReverseModal({
     const controller = new AbortController();
     setCatalog(null);
     setError('');
-    void getReverseCatalog(provider, provider === 'colab' ? account : '', controller.signal).then((next) => {
+    void getReverseCatalog(provider, provider === 'colab' ? account : '', controller.signal, projectId).then((next) => {
       if (!controller.signal.aborted) setCatalog(next);
     }).catch((cause) => {
       if (!controller.signal.aborted) setError(apiMessage(cause));
@@ -174,7 +174,7 @@ export function ImageReverseModal({
   const reverseRetryClockSec = Math.floor(clockMs / 1000);
 
   return () => controller.abort();
-  }, [account, initialJob, provider]);
+  }, [account, initialJob, projectId, provider]);
 
   useEffect(() => {
     setThumbError(false);
@@ -530,7 +530,7 @@ export function ImageReverseModal({
     setBusy('preview');
     setError('');
     try {
-      setPreview(await previewReverseJob(selection));
+      setPreview(await previewReverseJob({ ...selection, project_id: projectId }));
       setSelected('');
       setShortening(false);
     } catch (cause) { setError(apiMessage(cause)); }

@@ -295,6 +295,7 @@ export interface ReverseStage {
   embedded_prompt: { detected: boolean; prompt_text?: string; format?: string };
 }
 export interface ReverseSelection {
+  project_id?: string;
   model_key: string;
   tag_model_key?: string | null;
   provider: Provider;
@@ -787,8 +788,16 @@ export const getGpuJobs = (projectId?: string, signal?: AbortSignal) =>
   apiFetch<GpuJob[]>(projectId ? `/api/gpu/jobs?project_id=${encodeURIComponent(projectId)}` : '/api/gpu/jobs', { signal });
 export const getGpuJob = (id: string) => apiFetch<GpuJob>(`/api/gpu/jobs/${encodeURIComponent(id)}`);
 export const cancelGpuJob = (id: string) => apiFetch<GpuJob>(`/api/gpu/jobs/${encodeURIComponent(id)}/cancel`, post({}));
-export const getReverseCatalog = (provider: Provider, accountId: string, signal?: AbortSignal) =>
-  apiFetch<ReverseCatalog>(`/api/gpu/reverse/catalog?${new URLSearchParams({ provider, ...(accountId ? { account_id: accountId } : {}) })}`, { signal }, 45000);
+export const getReverseCatalog = (provider: Provider, accountId: string, signal?: AbortSignal, projectId?: string) =>
+  apiFetch<ReverseCatalog>(
+    `/api/gpu/reverse/catalog?${new URLSearchParams({
+      provider,
+      ...(accountId ? { account_id: accountId } : {}),
+      ...(projectId ? { project_id: projectId } : {}),
+    })}`,
+    { signal },
+    45000,
+  );
 export const stageReverseImage = (source: File | { source_kind: 'url'; url: string } | { source_kind: 'asset'; asset_id: string }) => {
   if (source instanceof File) {
     const form = new FormData();

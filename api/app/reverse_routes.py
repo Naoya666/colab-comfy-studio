@@ -62,6 +62,7 @@ Provider = Literal["mock", "colab"]
 
 class ReverseSelection(BaseModel):
     model_config = ConfigDict(extra="forbid")
+    project_id: Id | None = None
     model_key: Id
     tag_model_key: Id | None = None
     provider: Provider = "mock"
@@ -112,7 +113,7 @@ def _real_enabled():
     return GpuConfig.from_env().real_enabled and os.getenv("STUDIO_OFFLINE_TEST") != "1"
 
 
-def _specs_with_accounts(repo, owner, provider, account):
+def _specs_with_accounts(repo, owner, provider, account, *, project_id=None):
     if provider == "mock":
         specs = [
             {"key": {"variant": "VARIANT_GPU" if accelerator != "NONE" else "VARIANT_CPU",
@@ -126,6 +127,18 @@ def _specs_with_accounts(repo, owner, provider, account):
     policy = _validate_allocation(repo, {"id": owner}, {"provider": provider, "account_id": account})
     target_account = policy.get("account_id")
     if target_account is not None:
+        if project_id is not None:
+            from .gpu.account_health import account_error, colab_account_eligibility
+
+            acc_row = repo.get("accounts", target_account, owner)
+            if acc_row is not None:
+                allowed, code = colab_account_eligibility(
+                    acc_row, repo.list("credentials", owner), project_id=project_id, allow_test_stub=True
+                )
+                if not allowed:
+                    if code in {"ACCOUNT_COLAB_REAUTH_REQUIRED", "OAUTH_CLIENT_MISCONFIGURED", "ACCOUNT_ARCHIVED"}:
+                        raise account_error(code)
+                    raise APIError("ACCOUNT_UNAVAILABLE", "指定账号不允许当前项目使用", 409)
         try:
             adapter = GoogleColabProvider(repo, owner, account_id=target_account)
             try:
@@ -146,7 +159,13 @@ def _specs_with_accounts(repo, owner, provider, account):
         return items, eligible_accounts
     from .admission import _eligible_colab_accounts
 
-    usable, _ = _eligible_colab_accounts(repo, owner)
+    usable, _ = (
+        _eligible_colab_accounts(repo, owner, project_id=project_id)
+        if project_id is not None
+        else _eligible_colab_accounts(repo, owner)
+    )
+    if project_id is not None and not usable:
+        return [], {}
     account_ids = [row.get("account_id") or row["id"] for row in usable] or [None]
     merged: list[dict] = []
     seen: dict[tuple[str, str, str], int] = {}
@@ -184,8 +203,8 @@ def _specs_with_accounts(repo, owner, provider, account):
     return merged, eligible_accounts
 
 
-def _specs(repo, owner, provider, account):
-    specs, _ = _specs_with_accounts(repo, owner, provider, account)
+def _specs(repo, owner, provider, account, *, project_id=None):
+    specs, _ = _specs_with_accounts(repo, owner, provider, account, project_id=project_id)
     return specs
 
 
@@ -205,7 +224,9 @@ def _pick_spec_with_accounts(repo, owner, body, models):
     if not body.compute_spec:
         raise APIError("REVERSE_COMPUTE_REQUIRED", "请选择新建实例的算力规格", 422)
     wanted = _compute_intent(body.compute_spec)
-    specs, eligible_accounts = _specs_with_accounts(repo, owner, body.provider, body.account_id)
+    specs, eligible_accounts = _specs_with_accounts(
+        repo, owner, body.provider, body.account_id, project_id=getattr(body, "project_id", None)
+    )
     for spec in specs:
         if spec.get("eligible") is True and _compute_intent(spec) == wanted:
             eligible, warning = check_reverse_models_compute_eligibility(models, spec)
@@ -292,11 +313,11 @@ def _relation(actual, selected, order):
 
 @router.get("/catalog")
 def catalog(request: Request, provider: Provider = "mock", account_id: Id | None = None,
-            user=Depends(current_user), store=Depends(get_store)):
+            project_id: Id | None = None, user=Depends(current_user), store=Depends(get_store)):
     repo = Repository(store)
     specs, error = [], None
     try:
-        available = _specs(repo, user["id"], provider, account_id)
+        available = _specs(repo, user["id"], provider, account_id, project_id=project_id)
         for spec in available:
             if spec.get("eligible") is not True:
                 continue

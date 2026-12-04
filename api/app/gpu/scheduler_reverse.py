@@ -343,10 +343,7 @@ class SchedulerReverseMixin:
         if not native and final_state == "failed" and not job.get("recovery_plan_id"):
             from . import allocation_retry
 
-            retry_pending = bool(
-                allocation_retry.is_retry_eligible_job(job)
-                and allocation_retry.allocation_retry_settings(self.db_store, owner).get("enabled")
-            )
+            retry_pending = bool(allocation_retry.is_retry_eligible_job(job))
         if not retry_pending:
             self._reverse_delete_input(job)
         execution = job.get("execution_id")

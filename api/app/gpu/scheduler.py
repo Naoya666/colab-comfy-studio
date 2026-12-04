@@ -885,22 +885,26 @@ class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin, SchedulerRevers
             )
             safe_msg = self._safe_error(exc)
             fresh_lease = self._get("leases", lease["id"], job.get("owner_id")) or lease
+            prior_unknown = bool(
+                fresh_lease.get("prior_create_remote_unknown")
+                or fresh_lease.get("tunnel_post_sent")
+                or fresh_lease.get("handle")
+                or fresh_lease.get("tunnel_endpoint")
+                or fresh_lease.get("operation_name")
+            )
             lease_patch: dict[str, Any] = {
                 "last_create_error": safe_msg,
                 "last_create_diagnostics": diag,
                 "last_seen": self.clock(),
             }
-            if (
-                exc.remote_state_unknown is False
-                and not fresh_lease.get("handle")
-                and not fresh_lease.get("tunnel_endpoint")
-                and not fresh_lease.get("operation_name")
-            ):
+            if exc.remote_state_unknown is False and not prior_unknown:
                 lease_patch.update(
                     state="cleanup_pending",
                     operation_done=True,
                     allocation_reconciliation="explicit_provider_refusal",
                 )
+            elif exc.remote_state_unknown is not False:
+                lease_patch["prior_create_remote_unknown"] = True
             self._update("leases", lease["id"], lease_patch, job.get("owner_id"))
             return self._allocation_failed(job, exc)
         except ColabError as exc:
@@ -914,18 +918,29 @@ class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin, SchedulerRevers
             )
             safe_msg = self._safe_error(exc)
             now_fail = self.clock()
+            fresh_lease = self._get("leases", lease["id"], job.get("owner_id")) or lease
+            prior_unknown = bool(
+                fresh_lease.get("prior_create_remote_unknown")
+                or fresh_lease.get("tunnel_post_sent")
+                or fresh_lease.get("handle")
+                or fresh_lease.get("tunnel_endpoint")
+                or fresh_lease.get("operation_name")
+            )
+            fail_lease_patch: dict[str, Any] = {
+                "last_create_error": safe_msg,
+                "last_create_diagnostics": diag,
+                "last_create_failed_at": now_fail,
+                "last_seen": now_fail,
+            }
+            if exc.remote_state_unknown or prior_unknown:
+                fail_lease_patch["prior_create_remote_unknown"] = True
             self._update(
                 "leases",
                 lease["id"],
-                {
-                    "last_create_error": safe_msg,
-                    "last_create_diagnostics": diag,
-                    "last_create_failed_at": now_fail,
-                    "last_seen": now_fail,
-                },
+                fail_lease_patch,
                 job.get("owner_id"),
             )
-            if not exc.remote_state_unknown:
+            if not exc.remote_state_unknown and not prior_unknown:
                 # Option A: only retry once for transient network/5xx errors strictly before POST.
                 pre_post_limit = min(self.config.create_retries, 1)
                 if exc.retryable_before_post and attempts <= pre_post_limit:
@@ -950,6 +965,17 @@ class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin, SchedulerRevers
                 )
                 diag["reconciling"] = False
                 diag["reconciliation_result"] = recon_tag
+                return self._begin_failure(job, diag["error_code"], safe_msg, error_details=diag)
+            if not exc.remote_state_unknown and prior_unknown:
+                # A previous attempt left remote state uncertain; never downgrade the lease
+                # to unallocated just because this retry failed before sending a new POST.
+                self._update(
+                    "leases",
+                    lease["id"],
+                    {"state": "cleanup_pending", "last_seen": self.clock()},
+                    job.get("owner_id"),
+                )
+                diag["reconciling"] = True
                 return self._begin_failure(job, diag["error_code"], safe_msg, error_details=diag)
             recovered = self._recover_unknown_create(job, lease, provider)
             fresh_lease = self._get("leases", lease["id"], job.get("owner_id")) or lease
@@ -989,6 +1015,7 @@ class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin, SchedulerRevers
                     "last_create_diagnostics": diag,
                     "last_create_failed_at": now_fail,
                     "last_seen": now_fail,
+                    "prior_create_remote_unknown": True,
                 },
                 job.get("owner_id"),
             )
@@ -2282,11 +2309,12 @@ class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin, SchedulerRevers
             if is_reverse(job_snapshot):
                 from . import allocation_retry
 
+                final_state = job_snapshot.get("cleanup_final_state") or job_snapshot.get("requested_outcome") or "failed"
                 keep_for_retry = bool(
-                    job_snapshot.get("owner_id")
+                    final_state == "failed"
+                    and not borrowed_native(job_snapshot)
                     and not job_snapshot.get("recovery_plan_id")
                     and allocation_retry.is_retry_eligible_job(job_snapshot)
-                    and allocation_retry.allocation_retry_settings(self.db_store, job_snapshot["owner_id"]).get("enabled")
                 )
                 if not keep_for_retry:
                     self._reverse_delete_input(job_snapshot)
@@ -2526,12 +2554,9 @@ class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin, SchedulerRevers
             from .native import protect_lease
             if protect_lease(self.store, lease, self.clock, check_remote=observation is None):
                 return job
-        explicit_no_remote = (
-            lease.get("allocation_reconciliation") in {"pre_post_unallocated", "explicit_provider_refusal"}
-            and not lease.get("handle")
-            and not lease.get("tunnel_endpoint")
-            and not lease.get("operation_name")
-        )
+        from .credential_lifecycle import confirmed_unallocated_lease
+
+        explicit_no_remote = confirmed_unallocated_lease(lease)
         if explicit_no_remote:
             confirmed, error = True, None
             attempts = int(lease.get("delete_attempts") or 0)

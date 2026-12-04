@@ -476,7 +476,9 @@ class InstanceService:
         if not allowed:
             return accounts
         matched = [a for a in accounts if self._account_id(a) in allowed]
-        return matched or accounts
+        if not matched:
+            raise APIError("REVERSE_COMPUTE_UNAVAILABLE", "当前项目没有支持所选算力规格的可用授权账号", 409)
+        return matched
 
     def _select_create_account(
         self, session, accounts, owner_id, project_id, requested_account, retry_target_account, job=None

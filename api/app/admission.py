@@ -80,12 +80,14 @@ def _colab_eligibility(repo, owner, row, credentials, *, status_checker=None, **
     return allowed, code
 
 
-def _eligible_colab_accounts(repo, owner, *, allow_test_stub=False):
+def _eligible_colab_accounts(repo, owner, *, project_id=None, allow_test_stub=False):
     rows = [row for row in repo.list("accounts", owner) if _account_is_usable(row)]
     credentials = repo.list("credentials", owner)
     valid, rejected = [], []
     for row in rows:
-        usable, code = _colab_eligibility(repo, owner, row, credentials, allow_test_stub=allow_test_stub)
+        usable, code = _colab_eligibility(
+            repo, owner, row, credentials, project_id=project_id, allow_test_stub=allow_test_stub
+        )
         (valid if usable else rejected).append(row if usable else code)
     return valid, rejected
 

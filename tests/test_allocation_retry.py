@@ -1786,7 +1786,14 @@ def test_reverse_sweep_stages_preserves_image_during_allocation_retry_cleanup(tm
             before_insert=lambda session, row: reverse_stage.bind_stage(session, row, stage_id),
         )
 
-        # Put job into cleaning_up and cleanup_pending as happens after allocation failure before retry decision
+        # Put job into cleaning_up and cleanup_pending with retry initially disabled:
+        # toggling retry ON during cleanup must still preserve the staged image.
+        allocation_retry.save_allocation_retry_settings(
+            store,
+            "owner",
+            {"enabled": False, "gpu_pool": [L4_STD], "retry_interval_seconds": 10, "max_retries": 5},
+            now=clock.now,
+        )
         repo.update("jobs", rev_job["id"], {"state": "cleaning_up", "cleanup_final_state": "failed"}, "owner")
         reverse_stage.sweep_stages(store, clock.now)
         assert len(reverse_stage.read_job_image(store, rev_job)) > 0
@@ -1794,6 +1801,20 @@ def test_reverse_sweep_stages_preserves_image_during_allocation_retry_cleanup(tm
         repo.update("jobs", rev_job["id"], {"state": "cleanup_pending", "cleanup_final_state": "failed"}, "owner")
         reverse_stage.sweep_stages(store, clock.now)
         assert len(reverse_stage.read_job_image(store, rev_job)) > 0
+
+        # Enabling retry mid-cleanup and deferring back to waiting_for_capacity still finds the staged image
+        allocation_retry.save_allocation_retry_settings(
+            store,
+            "owner",
+            {"enabled": True, "gpu_pool": [L4_STD], "retry_interval_seconds": 10, "max_retries": 5},
+            now=clock.now,
+        )
+        repo.update("jobs", rev_job["id"], {"error_code": "colab_upstream_unavailable"}, "owner")
+        deferred = allocation_retry.maybe_defer_allocation_retry(
+            repo, repo.get("jobs", rev_job["id"], "owner"), None, clock.now
+        )
+        assert deferred is not None and deferred["state"] == "waiting_for_capacity"
+        assert len(reverse_stage.read_job_image(store, deferred)) > 0
 
         # Once job completes or reaches terminal failed, sweep_stages deletes the staged image
         repo.update("jobs", rev_job["id"], {"state": "failed"}, "owner")
@@ -2007,5 +2028,266 @@ def test_reverse_auto_account_selects_account_supporting_requested_gpu_without_r
         assert done["state"] == "running", (done.get("error_code"), done.get("error_message"))
         assert done["account_id"] == "acc-b"
         assert events == [("acc-b", "L4:SHAPE_STANDARD")]
+    finally:
+        store.engine.dispose()
+
+
+def test_prior_unknown_create_followed_by_auth_revoked_quarantines_instead_of_deleting():
+    store, repo = _make_store()
+    clock = FakeClock()
+    try:
+        _add_account(repo, "acc-a", "主号A")
+        _add_account(repo, "acc-b", "小号B")
+        allocation_retry.save_allocation_retry_settings(
+            store,
+            "owner",
+            {"enabled": True, "gpu_pool": [L4_STD], "retry_interval_seconds": 10, "max_retries": 5},
+            now=clock.now,
+        )
+        cred_a = repo.create(
+            "credentials",
+            "owner",
+            {
+                "provider": "google",
+                "purpose": "colab",
+                "account_id": "acc-a",
+                "auth_channel": "colab_cli",
+                "client_id": "764086051850-fixture",
+                "encrypted_client_secret": "enc-secret",
+                "encrypted_access_token": "enc-access-a",
+                "encrypted_refresh_token": "enc-refresh-a",
+                "expires_at": clock.now + 3600,
+            },
+        )
+        repo.create(
+            "credentials",
+            "owner",
+            {
+                "provider": "google",
+                "purpose": "colab",
+                "account_id": "acc-b",
+                "auth_channel": "colab_cli",
+                "client_id": "764086051850-fixture",
+                "encrypted_client_secret": "enc-secret",
+                "encrypted_access_token": "enc-access-b",
+                "encrypted_refresh_token": "enc-refresh-b",
+                "expires_at": clock.now + 3600,
+            },
+        )
+
+        job = _make_native_job(repo, spec=L4_STD, account_id=None)
+        create_calls: list[str] = []
+        acc_a_attempts = {"n": 0}
+
+        class UncertainThenRevokedProvider:
+            def __init__(self, aid: str):
+                self.aid = aid
+
+            def list_specs(self):
+                return [{"key": L4_STD, "eligible": True}]
+
+            def create(self, spec, request_id, job_id, runtime_id):
+                create_calls.append(self.aid)
+                if self.aid == "acc-a":
+                    acc_a_attempts["n"] += 1
+                    if acc_a_attempts["n"] == 1:
+                        # Attempt 1: POST response lost -> remote state is unknown
+                        raise ColabError(
+                            "assign POST timed out",
+                            error_code="colab_assign_timeout",
+                            category="timeout",
+                            phase="assign_post",
+                            remote_state_unknown=True,
+                        )
+                    # Attempt 2: OAuth revoked before sending a second POST
+                    repo.update(
+                        "credentials",
+                        cred_a["id"],
+                        {
+                            "auth_state": "reauth_required",
+                            "auth_subreason": "token_expired_or_revoked",
+                            "connected": False,
+                        },
+                        "owner",
+                    )
+                    raise ColabError(
+                        "Google 授权已过期或被撤销",
+                        error_code="colab_auth_revoked",
+                        category="auth",
+                        phase="auth",
+                        http_status=401,
+                        remote_state_unknown=False,
+                    )
+                return {"runtime_name": f"runtimes/{runtime_id}", "ready": True, "runtime_spec": spec}
+
+            def inspect(self, handle):
+                if self.aid == "acc-a":
+                    raise RuntimeError("transient inspect failure while checking attempt 1")
+                return {"ready": True, "deleted": False, "runtime_spec": {"key": L4_STD}}
+
+            def delete(self, handle):
+                return True
+
+        scheduler = Scheduler(
+            repo,
+            provider_factory=lambda j: UncertainThenRevokedProvider(j.get("account_id") or "acc-a"),
+            executor_factory=lambda j: MockGPUExecutor(),
+            config=GpuConfig(enabled=True, real_enabled=True, create_retries=2),
+            clock=clock,
+        )
+        done = _drive_scheduler(scheduler, repo, job["id"], clock, stop_states={"running", "failed"})
+        assert done["state"] == "failed"
+        assert done["error_code"] == "colab_auth_revoked"
+        assert create_calls == ["acc-a", "acc-a"]
+        leases_a = [row for row in repo.list("leases", "owner") if row.get("account_id") == "acc-a"]
+        assert len(leases_a) == 1
+        assert leases_a[0]["state"] == "quarantined"
+        assert leases_a[0].get("quarantine_reason") == "credential_revoked"
+        assert leases_a[0].get("prior_create_remote_unknown") is True
+        assert leases_a[0].get("allocation_reconciliation") != "pre_post_unallocated"
+        assert not [row for row in repo.list("leases", "owner") if row.get("account_id") == "acc-b"]
+    finally:
+        store.engine.dispose()
+
+
+def test_reverse_specs_respect_project_scope_and_empty_eligible_intersection_fails_closed(tmp_path, monkeypatch):
+    import io
+    from types import SimpleNamespace
+
+    from app import reverse_routes, reverse_stage
+    from app.gpu.specs import spec_id
+    from PIL import Image
+
+    monkeypatch.setattr(reverse_stage.settings, "data_dir", tmp_path)
+    monkeypatch.delenv("STUDIO_OFFLINE_TEST", raising=False)
+    monkeypatch.setenv("GPU_REAL_ENABLED", "1")
+    store, repo = _make_store()
+    clock = FakeClock()
+    try:
+        proj_p1 = store.create("projects", "owner", {"name": "Project P1"})
+        proj_other = store.create("projects", "owner", {"name": "Other Project"})
+        _add_account(repo, "acc-a", "主号A")
+        _add_account(repo, "acc-b", "小号B")
+        # Restrict acc-b so it is NOT allowed on proj_p1
+        repo.update("accounts", "acc-b", {"allowed_project_ids": [proj_other["id"]]}, "owner")
+        for aid in ("acc-a", "acc-b"):
+            repo.create(
+                "credentials",
+                "owner",
+                {
+                    "provider": "google",
+                    "purpose": "colab",
+                    "account_id": aid,
+                    "auth_channel": "colab_cli",
+                    "client_id": "764086051850-fixture",
+                    "encrypted_client_secret": "enc-secret",
+                    "encrypted_access_token": f"enc-access-{aid}",
+                    "encrypted_refresh_token": f"enc-refresh-{aid}",
+                    "expires_at": clock.now + 3600,
+                },
+            )
+
+        class ProjectScopedProvider:
+            def __init__(self, _repo, _owner, *, account_id=None):
+                self.account_id = account_id
+
+            def list_specs(self):
+                if self.account_id == "acc-a":
+                    return [{"key": T4_STD, "eligible": True, "name": "T4"}]
+                if self.account_id == "acc-b":
+                    return [{"key": L4_STD, "eligible": True, "name": "L4"}]
+                return []
+
+            def close(self):
+                pass
+
+        monkeypatch.setattr(reverse_routes, "GoogleColabProvider", ProjectScopedProvider)
+        monkeypatch.setattr(reverse_routes, "_check_cost", lambda *args, **kwargs: None)
+
+        # 1) Specs query scoped to proj_p1 excludes acc-b's L4
+        specs_p1 = reverse_routes._specs(repo, "owner", "colab", None, project_id=proj_p1["id"])
+        assert {spec_id(item) for item in specs_p1} == {"T4:SHAPE_STANDARD"}
+
+        # Submitting L4 on proj_p1 fails immediately at admission with REVERSE_COMPUTE_UNAVAILABLE
+        buf = io.BytesIO()
+        Image.new("RGB", (64, 64), (100, 150, 200)).save(buf, format="PNG")
+        staged = reverse_stage.stage_image(store, "owner", "upload", buf.getvalue())
+        req = SimpleNamespace(state=SimpleNamespace(request_id="req-proj-scope"))
+        with pytest.raises(APIError) as exc_info:
+            reverse_routes.submit(
+                {
+                    "project_id": proj_p1["id"],
+                    "staged_image_id": staged["staged_image_id"],
+                    "model_key": "qwen3-vl-8b-instruct-q4",
+                    "output_style": "english_detailed",
+                    "provider": "colab",
+                    "account_id": None,
+                    "target_mode": "create_new",
+                    "compute_spec": L4_STD,
+                },
+                req,
+                idempotency_key="idem-proj-scope-l4",
+                user={"id": "owner", "role": "admin"},
+                store=store,
+            )
+        assert exc_info.value.code == "REVERSE_COMPUTE_UNAVAILABLE"
+
+        # 2) If a queued job's eligible_account_ids intersection with legal accounts becomes empty,
+        #    allocation fails closed instead of falling back to incompatible acc-a.
+        staged2 = reverse_stage.stage_image(store, "owner", "upload", buf.getvalue())
+        job_empty, _ = repo.create_job(
+            "owner",
+            {"kind": "image_reverse", "project_id": proj_p1["id"]},
+            "idem-empty-eligible-intersection",
+            admitted={
+                "provider": "colab",
+                "project_id": proj_p1["id"],
+                "job_kind": "image_reverse",
+                "workflow_key": "tool/image-reverse",
+                "workflow_version": "1.0.0",
+                "model_id": "qwen3-vl-8b-instruct-q4",
+                "execution_policy": {"provider": "colab", "account_id": None, "reuse_action": "new"},
+                "account_id": None,
+                "requested_account_id": None,
+                "auto_select_account": True,
+                "eligible_account_ids": ["acc-b"],
+                "max_runtime_minutes": 15,
+                "instance_pool": "creation",
+                "requested_spec": L4_STD,
+                "initial_requested_spec": L4_STD,
+                "reverse_stage_id": staged2["staged_image_id"],
+                "reverse_request": {
+                    "model_key": "qwen3-vl-8b-instruct-q4",
+                    "output_style": "english_detailed",
+                    "target_mode": "create_new",
+                    "effective_spec": L4_STD,
+                    "borrowed_native": False,
+                },
+                "reverse_queue_deadline": clock.now + 86400,
+                "generation_timeouts": True,
+                "snapshot": {"image_reverse": True, "schema_spec": None},
+            },
+            before_insert=lambda session, row: reverse_stage.bind_stage(session, row, staged2["staged_image_id"]),
+        )
+        events: list[tuple[str, str]] = []
+        scheduler = Scheduler(
+            repo,
+            provider_factory=lambda j: ScriptedColabProvider(
+                j.get("account_id") or "acc-a",
+                eligible_by_account={"acc-a": [T4_STD], "acc-b": [L4_STD]},
+                outcomes=[{"ok": True}],
+                events=events,
+                deleted_handles=[],
+                clock=clock,
+            ),
+            executor_factory=lambda j: MockGPUExecutor(),
+            config=GpuConfig(enabled=True, real_enabled=True),
+            clock=clock,
+        )
+        done = _drive_scheduler(scheduler, repo, job_empty["id"], clock, stop_states={"running", "failed"})
+        assert done["state"] == "failed"
+        assert done["error_code"] == "REVERSE_COMPUTE_UNAVAILABLE"
+        assert events == []
+        assert repo.list("leases", "owner") == []
     finally:
         store.engine.dispose()

@@ -892,9 +892,28 @@ def test_runtime_worker_restore_weights_drive_first_falls_back_to_hf_on_fetch_fa
     assert records[0]["source"] == "huggingface"
     assert "drive_error" in records[0]
     assert (comfy / "models" / "checkpoints" / "model.safetensors").read_bytes() == content
+    (comfy / "models" / "checkpoints" / "model.safetensors").unlink()
+
+    # Integrity failures (truncation / checksum mismatch) must NOT fall back to Hugging Face
+    seen_tokens.clear()
+    for bad_exc in (
+        runtime_worker._IntegrityError("Drive weight sha256 or size mismatch"),
+        runtime_worker.WorkerError("drive cached file failed size/md5 check"),
+    ):
+        cache_corrupt = FailingFetchCache(bad_exc)
+        with pytest.raises(runtime_worker.WorkerError):
+            runtime_worker._restore_weights(
+                comfy,
+                manifest,
+                60.0,
+                cache_corrupt,
+                prep=False,
+                download_priority=DRIVE_FIRST,
+                source_tokens={"huggingface": "hf_fallback_token"},
+            )
+        assert seen_tokens == []
 
     # Disk space errors must NOT trigger fallback to Hugging Face
-    (comfy / "models" / "checkpoints" / "model.safetensors").unlink()
     seen_tokens.clear()
     cache_enospc = FailingFetchCache(OSError(28, "No space left on device"))
     with pytest.raises(runtime_worker.WorkerError):

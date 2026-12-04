@@ -65,7 +65,13 @@ def is_colab_account_schedulable(
         return False, "ACCOUNT_COLAB_NOT_CONNECTED"
     if require_allow_allocation and account_row.get("allow_allocation", True) is not True:
         return False, "ACCOUNT_ALLOCATION_DISABLED"
-    if project_id and account_row.get("projects") and project_id not in account_row["projects"]:
+    allowed_projects = None
+    for key in ("allowed_projects", "allowed_project_ids", "project_ids", "projects"):
+        value = account_row.get(key)
+        if value:
+            allowed_projects = value
+            break
+    if project_id and allowed_projects and project_id not in set(allowed_projects):
         return False, "ACCOUNT_PROJECT_NOT_ALLOWED"
     return True, None
 

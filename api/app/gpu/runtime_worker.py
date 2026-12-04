@@ -134,6 +134,11 @@ class WorkerError(RuntimeError):
     pass
 
 
+class _IntegrityError(WorkerError):
+    """Checksum, truncation, or size mismatch on a fetched model file."""
+    pass
+
+
 class _StopRedirect(HTTPRedirectHandler):
     def redirect_request(self, *args, **kwargs):
         return None
@@ -2069,12 +2074,12 @@ class DriveCache:
                     for fut in futures:
                         fut.result()
             if temporary.stat().st_size != size:
-                raise WorkerError("drive cached file failed size/md5 check")
+                raise _IntegrityError("drive cached file failed size/md5 check")
             actual_sha, actual_md5 = _hash_file(temporary)
             if actual_md5 != entry.get("md5Checksum"):
-                raise WorkerError("drive cached file failed size/md5 check")
+                raise _IntegrityError("drive cached file failed size/md5 check")
             if expected_sha256 and actual_sha != expected_sha256.lower():
-                raise WorkerError("Drive weight sha256 or size mismatch")
+                raise _IntegrityError("Drive weight sha256 or size mismatch")
             os.replace(temporary, destination)
             temporary = None
             _record_local_hash(destination, sha256=actual_sha, md5=actual_md5)
@@ -2109,7 +2114,7 @@ class DriveCache:
                         for block in iter(lambda: response.read(read_chunk), b""):
                             written += len(block)
                             if written > size:
-                                raise WorkerError("drive cached file exceeds expected size")
+                                raise _IntegrityError("drive cached file exceeds expected size")
                             out.write(block)
                             sha.update(block)
                             md5.update(block)
@@ -2118,9 +2123,9 @@ class DriveCache:
                 actual_sha = sha.hexdigest()
                 actual_md5 = md5.hexdigest()
                 if written != size or actual_md5 != entry.get("md5Checksum"):
-                    raise WorkerError("drive cached file failed size/md5 check")
+                    raise _IntegrityError("drive cached file failed size/md5 check")
                 if expected_sha256 and actual_sha != expected_sha256.lower():
-                    raise WorkerError("Drive weight sha256 or size mismatch")
+                    raise _IntegrityError("Drive weight sha256 or size mismatch")
                 os.replace(temporary, destination)
                 temporary = None
                 _record_local_hash(destination, sha256=actual_sha, md5=actual_md5)
@@ -2396,6 +2401,22 @@ def _is_disk_space_error(exc: BaseException) -> bool:
     return False
 
 
+def _is_integrity_error(exc: BaseException) -> bool:
+    cause: BaseException | None = exc
+    while cause is not None:
+        if isinstance(cause, _IntegrityError):
+            return True
+        if isinstance(cause, WorkerError):
+            msg = str(cause).lower()
+            if any(
+                token in msg
+                for token in ("sha256", "md5", "size mismatch", "exceeds expected size", "checksum")
+            ):
+                return True
+        cause = cause.__cause__
+    return False
+
+
 def _public_https_addresses(host: str) -> list[str]:
     try:
         addresses = list(dict.fromkeys(x[4][0] for x in socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)))
@@ -2651,12 +2672,12 @@ def _restore_weights(
             if isinstance(fetched, tuple) and len(fetched) == 2:
                 actual_sha, actual_md5 = fetched
                 if actual_sha != item["sha256"]:
-                    raise WorkerError("Drive weight sha256 or size mismatch")
+                    raise _IntegrityError("Drive weight sha256 or size mismatch")
                 if item["size"] is not None and source.stat().st_size != item["size"]:
-                    raise WorkerError("Drive weight sha256 or size mismatch")
+                    raise _IntegrityError("Drive weight sha256 or size mismatch")
             else:
                 if not _local_model_hit(source, item["size"], item["sha256"]):
-                    raise WorkerError("Drive weight sha256 or size mismatch")
+                    raise _IntegrityError("Drive weight sha256 or size mismatch")
                 actual_sha, actual_md5 = item["sha256"], None
             if not prep:
                 _publish_model(source, target, preserve_existing=preserve_existing)
@@ -2782,7 +2803,7 @@ def _restore_weights(
                                 fetch(entry, scratch / "drive")
                             record.update(source="drive")
                         except Exception as exc:
-                            if _is_disk_space_error(exc):
+                            if _is_disk_space_error(exc) or _is_integrity_error(exc):
                                 raise
                             record["drive_error"] = _model_download_error(exc)
                             (scratch / "drive").unlink(missing_ok=True)

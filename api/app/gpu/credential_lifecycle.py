@@ -222,6 +222,8 @@ def confirmed_unallocated_lease(data) -> bool:
         and not data.get("handle")
         and not data.get("tunnel_endpoint")
         and not data.get("operation_name")
+        and not data.get("tunnel_post_sent")
+        and not data.get("prior_create_remote_unknown")
     )
 
 
