@@ -1,6 +1,6 @@
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  ArrowUpRight, ChevronLeft, ChevronRight, Cloud, CloudDownload, Copy, Download, FileCode2, FolderInput, Image as ImageIcon, ImagePlus, Maximize2, Minimize2, RotateCcw, Star, Trash2, ZoomIn, ZoomOut,
+  ArrowUpRight, ChevronLeft, ChevronRight, Cloud, CloudDownload, Copy, Download, FileCode2, FolderInput, Image as ImageIcon, Maximize2, Minimize2, RotateCcw, Star, Trash2, ZoomIn, ZoomOut,
 } from 'lucide-react';
 import {
   apiMessage, assetUrl, fetchNativeOutputBytes, pullAssetFromImgBedToLocal,
@@ -12,6 +12,7 @@ import {
   saveImageDownloadMode,
   type ImageDownloadMode,
 } from '../lib/download-prefs';
+import type { ImageActionMode } from '../lib/reference-action-prefs';
 import { formatImgBedFullPath } from '../lib/imgbed';
 import { formatInstanceTime } from '../lib/instance-time';
 import { paramRows, promptCompositionRows } from '../lib/job-detail-copy';
@@ -21,6 +22,8 @@ import { extractPng, MAX_IMAGE, type ExtractedWorkflow } from '../lib/png-workfl
 import type { PendingWorkflowDependencyInspect } from '../lib/model-library';
 import { WorkflowInspectModal } from './WorkflowInspectModal';
 import { GalleryDownloadButton } from './GalleryDownloadButton';
+import { ImageActionSplitButton } from './ImageActionSplitButton';
+import type { ToastItem } from './Feedback';
 import { JsonCodeBlock } from './JsonCodeBlock';
 import { ImgBedAssetModal } from './ImgBedAssetModal';
 import {
@@ -53,6 +56,10 @@ export function GalleryViewer({
   viewerJobError,
   error,
   importingRef,
+  nativeActionBusyMode,
+  imageActionMode = 'reference',
+  onImageActionModeChange,
+  referenceSupported = true,
   onStep,
   onClose,
   onError,
@@ -61,6 +68,7 @@ export function GalleryViewer({
   onFavoriteStudio,
   onReuseStudio,
   onUseStudioAsReference,
+  onUseStudioForReverse,
   activePresetName,
   onSetStudioAsPresetCover,
   onMoveStudio,
@@ -69,6 +77,7 @@ export function GalleryViewer({
   onFavoriteNative,
   onNativeAssetUpdated,
   onImportNativeReference,
+  onReverseNativeOutput,
   onImportWorkflowBundle,
   onInspectWorkflowModels,
   onDeleteNative,
@@ -83,14 +92,19 @@ export function GalleryViewer({
   viewerJobError: string;
   error: string;
   importingRef?: boolean;
+  nativeActionBusyMode?: ImageActionMode | null;
+  imageActionMode?: ImageActionMode;
+  onImageActionModeChange?: (next: ImageActionMode) => void;
+  referenceSupported?: boolean;
   onStep: (delta: number) => void;
   onClose: () => void;
   onError: (msg: string) => void;
-  onToast: (message: string, tone?: 'info' | 'success' | 'error') => void;
+  onToast: (message: string, tone?: ToastItem['tone']) => void;
   onOpenJob?: (jobId: string) => void;
   onFavoriteStudio: (asset: GalleryAsset) => void;
   onReuseStudio: (asset: GalleryAsset) => void;
   onUseStudioAsReference: (asset: GalleryAsset) => void;
+  onUseStudioForReverse?: (asset: GalleryAsset) => void;
   activePresetName?: string;
   onSetStudioAsPresetCover?: (asset: GalleryAsset) => void;
   onMoveStudio?: (asset: GalleryAsset) => void;
@@ -99,6 +113,7 @@ export function GalleryViewer({
   onFavoriteNative?: (asset: NativeOutputAsset) => void;
   onNativeAssetUpdated?: (asset: NativeOutputAsset) => void;
   onImportNativeReference?: (asset: NativeOutputAsset) => Promise<void>;
+  onReverseNativeOutput?: (asset: NativeOutputAsset) => Promise<void>;
   onImportWorkflowBundle?: (bundleJson: string) => Promise<void>;
   onInspectWorkflowModels?: (handoff: PendingWorkflowDependencyInspect) => void;
   onDeleteNative?: (asset: NativeOutputAsset) => void;
@@ -905,15 +920,17 @@ export function GalleryViewer({
               <RotateCcw size={14} strokeWidth={1.6} aria-hidden />用同样参数再来一次
             </button>
             {(mime.startsWith('image/') || mime.startsWith('video/')) && (
-              <button
-                className="button secondary small"
-                type="button"
+              <ImageActionSplitButton
+                itemKey={`studio:${item.asset.id}`}
+                mime={mime}
+                mode={imageActionMode}
+                onModeChange={(next) => onImageActionModeChange?.(next)}
+                onUseReference={() => onUseStudioAsReference(item.asset)}
+                onUseReverse={onUseStudioForReverse ? () => onUseStudioForReverse(item.asset) : undefined}
                 disabled={studioOffloaded}
-                title={studioOffloaded ? '本地原图已清理，请先从图床拉回本地后再用作参考图' : undefined}
-                onClick={() => onUseStudioAsReference(item.asset)}
-              >
-                <ImagePlus size={14} strokeWidth={1.6} aria-hidden />用作参考图
-              </button>
+                disabledTitle="本地原图已清理，请先从图床拉回本地后再用作参考图或反推图"
+                referenceSupported={referenceSupported}
+              />
             )}
             {isImage && onSetStudioAsPresetCover && (
               <button
@@ -992,16 +1009,18 @@ export function GalleryViewer({
                 {nativeImgBed ? '图床管理（已上云）' : '图床管理'}
               </button>
             )}
-            {onImportNativeReference && (mime.startsWith('image/') || mime.startsWith('video/')) && (
-              <button
-                className="button secondary small"
-                type="button"
-                disabled={importingRef}
-                onClick={() => void onImportNativeReference(item.asset)}
-              >
-                <ImagePlus size={14} strokeWidth={1.6} aria-hidden />
-                {importingRef ? '导入中…' : '导入为参考素材'}
-              </button>
+            {(onImportNativeReference || onReverseNativeOutput) && (mime.startsWith('image/') || mime.startsWith('video/')) && (
+              <ImageActionSplitButton
+                itemKey={`native:${item.asset.id}`}
+                mime={mime}
+                mode={imageActionMode}
+                onModeChange={(next) => onImageActionModeChange?.(next)}
+                onUseReference={() => (onImportNativeReference ? onImportNativeReference(item.asset) : undefined)}
+                onUseReverse={onReverseNativeOutput ? () => onReverseNativeOutput(item.asset) : undefined}
+                busy={Boolean(importingRef)}
+                busyMode={nativeActionBusyMode}
+                referenceSupported={referenceSupported}
+              />
             )}
             {mime === 'image/png' && (
               <button

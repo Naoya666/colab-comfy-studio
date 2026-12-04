@@ -18,7 +18,7 @@ import { FixedPromptPanel } from '../components/FixedPromptPanel';
 import { JsonPromptEditor } from '../components/JsonPromptEditor';
 import { PresetSelectorPanel } from '../components/PresetSelectorPanel';
 import { TagCapsuleEditor } from '../components/TagCapsuleEditor';
-import { ImageReverseModal, type ReverseApplyMode } from '../components/ImageReverseModal';
+import { ImageReverseModal, type ReverseApplyMode, type ReverseLaunchSource } from '../components/ImageReverseModal';
 import { ReferencePicker, supportsReferences } from '../components/ReferencePicker';
 import { RuntimeSelection, isAccountSelectable } from '../components/RuntimeSelection';
 import type { RuntimeSelectionValue } from '../components/RuntimeSelection';
@@ -26,7 +26,7 @@ import { accountStrategyLabel } from '../lib/account-selection';
 import { computeLabel } from '../components/WorkflowGpuSelection';
 import type { GpuAccount, GpuInstance } from '../components/AccountDirectory';
 import { Card, InfoTip, Segmented } from '../components/ui';
-import { ConfirmDialog } from '../components/Feedback';
+import { ConfirmDialog, type ToastItem } from '../components/Feedback';
 import type { FixedPromptConfig, TriggerWordChip } from '../lib/fixed-prompts';
 import { isFixedPromptActive, joinPromptParts } from '../lib/fixed-prompts';
 import { isJsonParameter, mergeJsonPrompt, parseJsonPrompt, type JsonSchemaNode } from '../lib/json-prompt';
@@ -85,11 +85,13 @@ export function CreatePanel({
   selectedPresetId, onSelectPresetId,
   onApplyPreset, onSavePreset, onUpdatePreset, onDeletePreset, onToggleStarPreset, onClearPresetCover, onToast,
   children, desktop, draftReady,
-  reverseReview, onCloseReverseReview, onReverseJob,
+  reverseReview, onCloseReverseReview, reverseLaunch, onCloseReverseLaunch, onReverseJob,
 }: {
   gpuSelection?: ReactNode;
   reverseReview?: GpuJob | null;
   onCloseReverseReview?: () => void;
+  reverseLaunch?: ReverseLaunchSource | null;
+  onCloseReverseLaunch?: () => void;
   onReverseJob?: (job: GpuJob) => void;
   children?: ReactNode;
   desktop: boolean;
@@ -148,7 +150,7 @@ export function CreatePanel({
   onDeletePreset?: (preset: GpuPreset) => void;
   onToggleStarPreset?: (preset: GpuPreset, starred: boolean) => void;
   onClearPresetCover?: (preset: GpuPreset) => void;
-  onToast?: (message: string, tone?: 'info' | 'success' | 'error') => void;
+  onToast?: (message: string, tone?: ToastItem['tone']) => void;
 }) {
   const [pickerOpen, setPickerOpen] = useState(false);
   const [reverseOpen, setReverseOpen] = useState(false);
@@ -512,7 +514,7 @@ export function CreatePanel({
           aside={<button className="button secondary small" type="button" disabled={!draftReady}
             onClick={() => setReverseOpen(true)}><ScanText size={15} aria-hidden />图片反推</button>}
         >
-          {(reverseOpen || reverseReview) && <ImageReverseModal
+          {(reverseOpen || reverseReview || reverseLaunch) && <ImageReverseModal
             projectId={projectId}
             workflow={activeWorkflow ? { workflow_id: workflowId, workflow_key: activeWorkflow.workflow_key,
               workflow_version: activeWorkflow.workflow_version } : null}
@@ -526,8 +528,9 @@ export function CreatePanel({
             referenceId={selectedAssets[0] || Object.values(params).find((value): value is string =>
               typeof value === 'string' && gallery.some((asset) => asset.id === value))}
             initialJob={reverseReview}
+            initialSource={reverseLaunch}
             onJob={(job) => onReverseJob?.(job)}
-            onClose={() => { setReverseOpen(false); onCloseReverseReview?.(); }}
+            onClose={() => { setReverseOpen(false); onCloseReverseReview?.(); onCloseReverseLaunch?.(); }}
             onApply={applyReverse}
             onRatio={hasSize ? applyReverseRatio : undefined}
           />}

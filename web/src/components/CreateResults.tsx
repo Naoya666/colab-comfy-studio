@@ -1,17 +1,23 @@
 import { memo, useState } from 'react';
-import { ArrowUpRight, Download, Film, Image as ImageIcon, ImagePlus, Maximize2, Star, Trash2 } from 'lucide-react';
+import { ArrowUpRight, Download, Film, Image as ImageIcon, Maximize2, Star, Trash2 } from 'lucide-react';
 import { assetUrl, type GalleryAsset, type GpuJob } from '../lib/gpu-api';
 import { formatAllocationRetryHeadline } from '../lib/allocation-retry-copy';
 import { jobStageLabel, jobStateLabel } from '../lib/job-stage-rows';
+import type { ImageActionMode } from '../lib/reference-action-prefs';
 import { progressPercent, terminalStates } from '../lib/ui-helpers';
 import { ConfirmDialog } from './Feedback';
+import { ImageActionSplitButton } from './ImageActionSplitButton';
 import styles from '../gpu.module.css';
 
 function isMedia(asset: GalleryAsset) {
   return asset.mime.startsWith('image/') || asset.mime.startsWith('video/');
 }
 
-export const CreateResults = memo(function CreateResults({ jobs, count, gallery, error, onOpen, onJobs, onFavorite, onDelete, onUseAsReference, activePresetName, onSetPresetCover }: {
+export const CreateResults = memo(function CreateResults({
+  jobs, count, gallery, error, onOpen, onJobs, onFavorite, onDelete,
+  onUseAsReference, onUseForReverse, imageActionMode = 'reference', onImageActionModeChange, referenceSupported = true,
+  activePresetName, onSetPresetCover,
+}: {
   jobs: GpuJob[];
   count: number;
   gallery: GalleryAsset[];
@@ -21,6 +27,10 @@ export const CreateResults = memo(function CreateResults({ jobs, count, gallery,
   onFavorite?: (asset: GalleryAsset) => void;
   onDelete?: (asset: GalleryAsset) => void;
   onUseAsReference?: (asset: GalleryAsset) => void;
+  onUseForReverse?: (asset: GalleryAsset) => void;
+  imageActionMode?: ImageActionMode;
+  onImageActionModeChange?: (next: ImageActionMode) => void;
+  referenceSupported?: boolean;
   activePresetName?: string;
   onSetPresetCover?: (asset: GalleryAsset) => void;
 }) {
@@ -83,10 +93,18 @@ export const CreateResults = memo(function CreateResults({ jobs, count, gallery,
                 {preview.favorite ? '已收藏' : '收藏'}
               </button>
             )}
-            {onUseAsReference && (
-              <button type="button" className="button secondary small" onClick={() => onUseAsReference(preview)}>
-                <ImagePlus size={14} strokeWidth={1.6} aria-hidden />用作参考图
-              </button>
+            {(onUseAsReference || onUseForReverse) && (
+              <ImageActionSplitButton
+                itemKey={`result:${preview.id}`}
+                mime={preview.mime}
+                mode={imageActionMode}
+                onModeChange={(next) => onImageActionModeChange?.(next)}
+                onUseReference={() => onUseAsReference?.(preview)}
+                onUseReverse={onUseForReverse ? () => onUseForReverse(preview) : undefined}
+                disabled={preview.local_file_present === false}
+                disabledTitle="本地原图已清理，请先从图床拉回本地后再用作参考图或反推图"
+                referenceSupported={referenceSupported}
+              />
             )}
             {onSetPresetCover && preview.mime.startsWith('image/') && (
               <button

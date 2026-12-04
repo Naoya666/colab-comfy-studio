@@ -44,7 +44,15 @@ import { formatExportSummaryMessage, parseWorkflowVersionConflict } from './lib/
 import type { GpuAccount, GpuInstance } from './components/AccountDirectory';
 import { isAccountSelectable } from './components/RuntimeSelection';
 import type { RuntimeChoice } from './pages/CreatePage';
+import type { ReverseLaunchSource } from './components/ImageReverseModal';
 import { referenceAssets, supportsReferences } from './components/ReferencePicker';
+import {
+  evaluateReferenceWorkflowSupport,
+  isReversibleImageMime,
+  loadImageActionMode,
+  saveImageActionMode,
+  type ImageActionMode,
+} from './lib/reference-action-prefs';
 import { Segmented } from './components/ui';
 import { ConfirmDialog, ToastStack, type ToastItem } from './components/Feedback';
 import { resolveGpuCheckRequest } from './lib/colab-check';
@@ -144,7 +152,7 @@ export default function App() {
     setToasts((curr) => [...curr.slice(-3), { id, tone, message }]);
     window.setTimeout(() => {
       setToasts((curr) => curr.filter((item) => item.id !== id));
-    }, tone === 'error' ? 5500 : 3500);
+    }, tone === 'error' || tone === 'warning' ? 5500 : 3500);
   }, []);
 
   useEffect(() => {
@@ -196,6 +204,8 @@ export default function App() {
   const [referenceImages, setReferenceImages] = useState<GalleryAsset[]>([]);
   const [jobs, setJobs] = useState<GpuJob[]>([]);
   const [reverseReview, setReverseReview] = useState<GpuJob | null>(null);
+  const [reverseLaunch, setReverseLaunch] = useState<ReverseLaunchSource | null>(null);
+  const [imageActionMode, setImageActionMode] = useState<ImageActionMode>(() => loadImageActionMode());
   const [selectedAssets, setSelectedAssets] = useState<string[]>([]);
   const initialRuntimePrefs = useMemo(() => loadCreateRuntimePrefs(), []);
   const [runtime, setRuntime] = useState<Provider>(() => initialRuntimePrefs.runtime);
@@ -392,12 +402,29 @@ export default function App() {
     [pinnedReferenceAssets, referenceImages],
   );
 
-  const bindReferenceAsset = useCallback((asset: GalleryAsset) => {
+  const handleImageActionModeChange = useCallback((next: ImageActionMode) => {
+    setImageActionMode(next);
+    saveImageActionMode(next);
+  }, []);
+
+  const checkReferenceSupport = useCallback(
+    () => evaluateReferenceWorkflowSupport(activeWorkflow, manifest),
+    [activeWorkflow, manifest],
+  );
+  const referenceSupported = checkReferenceSupport().supported;
+
+  const bindReferenceAsset = useCallback((asset: GalleryAsset): boolean => {
+    const support = evaluateReferenceWorkflowSupport(activeWorkflow, manifest);
+    if (!support.supported) {
+      pushToast(support.message, 'warning');
+      return false;
+    }
+    const effectiveManifest = manifest ?? activeWorkflow?.manifest ?? null;
     setPinnedReferenceAssets((curr) => [asset, ...curr.filter((item) => item.id !== asset.id)]);
     setReferenceImages((curr) => [asset, ...curr.filter((item) => item.id !== asset.id)]);
     setSelectedAssets((curr) => [...new Set([...curr, asset.id])]);
-    if (manifest) {
-      const plist = parameterList(manifest);
+    if (effectiveManifest) {
+      const plist = parameterList(effectiveManifest);
       const fileParams = plist
         .map((p, idx) => ({ p, key: parameterKey(p, idx) }))
         .filter(({ p }) => p.widget === 'file' || ['image', 'video', 'file'].includes(String(p.type)));
@@ -409,7 +436,15 @@ export default function App() {
     setTab('创作');
     setCreationApiOpen(false);
     pushToast(`已将「${asset.filename || '作品'}」设为参考素材`, 'success');
-  }, [manifest, pushToast]);
+    return true;
+  }, [activeWorkflow, manifest, pushToast]);
+
+  const openReverseWithFile = useCallback((file: File, label?: string) => {
+    setReverseReview(null);
+    setReverseLaunch({ kind: 'file', file, label, token: keyId() });
+    setTab('创作');
+    setCreationApiOpen(false);
+  }, []);
 
   const gs = useGalleryState({
     projectId,
@@ -422,11 +457,34 @@ export default function App() {
     pushToast,
     onLoadedAgainJob: setAgainJob,
     onUseReference: bindReferenceAsset,
+    onUseReverseFile: openReverseWithFile,
+    checkReferenceWorkflowSupport: checkReferenceSupport,
   });
 
   function useAssetAsReference(asset: GalleryAsset) {
+    if (!bindReferenceAsset(asset)) return;
     gs.closeViewers();
-    bindReferenceAsset(asset);
+  }
+
+  function useAssetForReverse(asset: GalleryAsset) {
+    if (!isReversibleImageMime(asset.mime)) {
+      pushToast('当前作品不是可反推的图片格式', 'warning');
+      return;
+    }
+    if (asset.local_file_present === false) {
+      pushToast('本地原图已清理，请先从图床拉回本地后再用作反推图', 'warning');
+      return;
+    }
+    gs.closeViewers();
+    setReverseReview(null);
+    setReverseLaunch({
+      kind: 'asset',
+      assetId: asset.id,
+      label: asset.filename ? `作品库 · ${asset.filename}` : '作品库',
+      token: keyId(),
+    });
+    setTab('创作');
+    setCreationApiOpen(false);
   }
 
   // Sync route state to URL hash & listen to browser back/forward
@@ -1646,6 +1704,10 @@ export default function App() {
         viewerJobError={gs.viewerJobError}
         error={gs.galleryError}
         importingRef={gs.importingNativeRef}
+        nativeActionBusyMode={gs.nativeImageAction}
+        imageActionMode={imageActionMode}
+        onImageActionModeChange={handleImageActionModeChange}
+        referenceSupported={referenceSupported}
         onStep={gs.stepActiveViewer}
         onClose={gs.closeViewers}
         onError={gs.setGalleryError}
@@ -1654,6 +1716,7 @@ export default function App() {
         onFavoriteStudio={(asset) => void gs.favorite(asset)}
         onReuseStudio={(asset) => void gs.reuseAsset(asset)}
         onUseStudioAsReference={useAssetAsReference}
+        onUseStudioForReverse={useAssetForReverse}
         activePresetName={activeSelectedPreset?.name}
         onSetStudioAsPresetCover={activeSelectedPreset ? (asset) => void setPresetCover(activeSelectedPreset, asset) : undefined}
         onMoveStudio={studioViewerAsset && projects.some((p) => p.id !== studioViewerAsset.project_id)
@@ -1664,6 +1727,7 @@ export default function App() {
         onFavoriteNative={(asset) => void gs.favoriteNative(asset)}
         onNativeAssetUpdated={(updated) => gs.patchNativeOutputs([updated])}
         onImportNativeReference={gs.importNativeRef}
+        onReverseNativeOutput={gs.reverseNativeOutput}
         onImportWorkflowBundle={async (bundle) => { await importWorkflow(bundle); }}
         onInspectWorkflowModels={(handoff) => {
           setPendingModelInspect(handoff);
@@ -1811,6 +1875,8 @@ export default function App() {
                   draftReady={workflowParamsReady}
                   reverseReview={reverseReview}
                   onCloseReverseReview={() => setReverseReview(null)}
+                  reverseLaunch={reverseLaunch}
+                  onCloseReverseLaunch={() => setReverseLaunch(null)}
                   onReverseJob={(job) => {
                     setJobs((current) => [job, ...current.filter((item) => item.id !== job.id)]);
                     void refreshJobs();
@@ -1899,6 +1965,10 @@ export default function App() {
                     onFavorite={(asset) => void gs.favorite(asset)}
                     onDelete={(asset) => void gs.remove(asset)}
                     onUseAsReference={useAssetAsReference}
+                    onUseForReverse={useAssetForReverse}
+                    imageActionMode={imageActionMode}
+                    onImageActionModeChange={handleImageActionModeChange}
+                    referenceSupported={referenceSupported}
                     activePresetName={activeSelectedPreset?.name}
                     onSetPresetCover={activeSelectedPreset ? (asset) => void setPresetCover(activeSelectedPreset, asset) : undefined}
                   />
@@ -1953,7 +2023,7 @@ export default function App() {
                   inspectedJob={inspectedJob}
                   workflows={workflows}
                   onOpenOutput={openOutputAsset}
-                  onApplyReverse={(job) => { setCreationApiOpen(false); setReverseReview(job); navigate('创作'); }}
+                  onApplyReverse={(job) => { setCreationApiOpen(false); setReverseLaunch(null); setReverseReview(job); navigate('创作'); }}
                   onClose={() => setDetailId('')}
                 />
               </section>
@@ -2332,7 +2402,7 @@ export default function App() {
                 inspectedJob={inspectedJob}
                 workflows={workflows}
                 onOpenOutput={openOutputAsset}
-                onApplyReverse={(job) => { setCreationApiOpen(false); setReverseReview(job); navigate('创作'); }}
+                onApplyReverse={(job) => { setCreationApiOpen(false); setReverseLaunch(null); setReverseReview(job); navigate('创作'); }}
                 onClose={() => setDetailId('')}
               />
             </Suspense>

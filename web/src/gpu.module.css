@@ -1065,6 +1065,7 @@
   animation: rise 0.16s ease;
 }
 .toast span { flex: 1; min-width: 0; }
+.toast[data-tone="warning"] { border-color: var(--warning-line); color: var(--warning); }
 .toast[data-tone="error"] { border-color: var(--danger-line); color: var(--danger); }
 
 /* ───── 列表分组 / 堆叠 / 清理栏 ───── */

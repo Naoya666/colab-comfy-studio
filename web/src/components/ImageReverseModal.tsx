@@ -67,9 +67,13 @@ import { isAccountSelectable } from './RuntimeSelection';
 
 export type ReverseApplyMode = 'replace' | 'append' | 'merge';
 
+export type ReverseLaunchSource =
+  | { kind: 'asset'; assetId: string; label?: string; token: string }
+  | { kind: 'file'; file: File; label?: string; token: string };
+
 export function ImageReverseModal({
   projectId, workflow, promptIsJson, realEnabled, initialProvider, initialAccount, initialAccountStrategy, accounts, balances, referenceId,
-  initialJob, onJob, onClose, onApply, onRatio,
+  initialJob, initialSource, onJob, onClose, onApply, onRatio,
 }: {
   projectId: string;
   workflow: ReverseBinding | null;
@@ -82,6 +86,7 @@ export function ImageReverseModal({
   balances?: CuAccount[];
   referenceId?: string;
   initialJob?: GpuJob | null;
+  initialSource?: ReverseLaunchSource | null;
   onJob: (job: GpuJob) => void;
   onClose: () => void;
   onApply: (text: string, mode: ReverseApplyMode) => string | undefined;
@@ -90,6 +95,8 @@ export function ImageReverseModal({
   const isHistoryReview = Boolean(initialJob);
   const dialog = useRef<HTMLDialogElement>(null);
   const stageRef = useRef<ReverseStage | null>(null);
+  const stageSeqRef = useRef(0);
+  const autoStagedTokenRef = useRef('');
   const alive = useRef(false);
   const pending = useRef<{ key: string; body: ReverseSubmission } | null>(null);
   const bound = useRef(false);
@@ -465,15 +472,20 @@ export function ImageReverseModal({
     setNotice('已按当前筛选条件更新文本框');
   }
 
-  async function stageSource(source: Parameters<typeof stageReverseImage>[0], meta?: ImageSourceMeta) {
-    if (busy || job || preview) return false;
+  async function stageSource(
+    source: Parameters<typeof stageReverseImage>[0],
+    meta?: ImageSourceMeta,
+    options?: { force?: boolean },
+  ) {
+    if ((!options?.force && busy) || job || preview) return false;
+    const seq = ++stageSeqRef.current;
     setBusy('stage');
     setError('');
     setNotice('');
     setFreeResult(false);
     try {
       const next = await stageReverseImage(source);
-      if (!alive.current) {
+      if (!alive.current || seq !== stageSeqRef.current) {
         void deleteReverseStage(next.staged_image_id).catch(() => {});
         return false;
       }
@@ -494,12 +506,36 @@ export function ImageReverseModal({
       if (previous) void deleteReverseStage(previous.staged_image_id).catch(() => {});
       return true;
     } catch (cause) {
-      if (alive.current) setError(apiMessage(cause));
+      if (alive.current && seq === stageSeqRef.current) setError(apiMessage(cause));
       return false;
     } finally {
-      if (alive.current) setBusy('');
+      if (alive.current && seq === stageSeqRef.current) setBusy('');
     }
   }
+
+  const stageSourceRef = useRef(stageSource);
+  stageSourceRef.current = stageSource;
+
+  useEffect(() => {
+    if (initialJob || !initialSource) return;
+    if (autoStagedTokenRef.current === initialSource.token) return;
+    let cancelled = false;
+    const source = initialSource;
+    const payload = source.kind === 'asset'
+      ? { source_kind: 'asset' as const, asset_id: source.assetId }
+      : source.file;
+    const meta: ImageSourceMeta = source.kind === 'asset'
+      ? { kind: 'asset', label: source.label || '作品库' }
+      : { kind: 'upload', label: source.label || (source.file.name ? `原生作品 · ${source.file.name}` : '原生作品') };
+    void stageSourceRef.current(payload, meta, { force: true }).then((ok) => {
+      if (!cancelled && ok) {
+        autoStagedTokenRef.current = source.token;
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [initialJob, initialSource]);
 
   async function loadGalleryAssets() {
     if (assets) return;

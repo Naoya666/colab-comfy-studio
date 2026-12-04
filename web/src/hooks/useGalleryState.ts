@@ -12,6 +12,7 @@ import {
   deleteAsset,
   deleteNativeOutput,
   favoriteNativeOutput,
+  fetchNativeOutputBytes,
   getGpuGallery,
   getGpuJob,
   importNativeOutputAsReference,
@@ -24,7 +25,13 @@ import {
   type Project,
 } from '../lib/gpu-api';
 import type { ImageDownloadMode } from '../lib/download-prefs';
+import {
+  isReversibleImageMime,
+  type ImageActionMode,
+  type ReferenceWorkflowSupport,
+} from '../lib/reference-action-prefs';
 import { projectTitleById } from '../lib/project-label';
+import type { ToastItem } from '../components/Feedback';
 import type { ViewerItem } from '../components/GalleryViewer';
 import type { MainTab } from '../lib/route-state';
 
@@ -41,6 +48,8 @@ export function useGalleryState({
   pushToast,
   onLoadedAgainJob,
   onUseReference,
+  onUseReverseFile,
+  checkReferenceWorkflowSupport,
 }: {
   projectId: string;
   projects: Project[];
@@ -49,9 +58,11 @@ export function useGalleryState({
   desktop: boolean;
   galleryOutputs: string;
   initialRouteAssetId: string;
-  pushToast: (message: string, tone?: 'info' | 'success' | 'error') => void;
+  pushToast: (message: string, tone?: ToastItem['tone']) => void;
   onLoadedAgainJob: (job: GpuJob) => void;
   onUseReference: (asset: GalleryAsset) => void;
+  onUseReverseFile?: (file: File, label?: string) => void;
+  checkReferenceWorkflowSupport?: () => ReferenceWorkflowSupport;
 }) {
   const [gallerySource, setGallerySource] = useState<GallerySource>('studio');
   const [galleryProjectFilter, setGalleryProjectFilter] = useState('');
@@ -73,7 +84,8 @@ export function useGalleryState({
   const [nativeImgBedOverrides, setNativeImgBedOverrides] = useState<Record<string, ImgBedAssetInfo | null>>({});
   const [nativeDeletedIds, setNativeDeletedIds] = useState<Set<string>>(() => new Set());
   const [nativeRefreshToken, setNativeRefreshToken] = useState(0);
-  const [importingNativeRef, setImportingNativeRef] = useState(false);
+  const [nativeImageAction, setNativeImageAction] = useState<ImageActionMode | null>(null);
+  const importingNativeRef = nativeImageAction !== null;
   const [confirmDeleteNative, setConfirmDeleteNative] = useState<NativeOutputAsset | null>(null);
 
   const createProjectGallery = useMemo(
@@ -331,11 +343,19 @@ export function useGalleryState({
   }
 
   async function importNativeRef(asset: NativeOutputAsset) {
-    if (!projectId || importingNativeRef) {
-      if (!projectId) pushToast('请先选择一个项目', 'error');
+    if (nativeImageAction) return;
+    if (checkReferenceWorkflowSupport) {
+      const support = checkReferenceWorkflowSupport();
+      if (!support.supported) {
+        pushToast(support.message, 'warning');
+        return;
+      }
+    }
+    if (!projectId) {
+      pushToast('请先选择一个项目', 'error');
       return;
     }
-    setImportingNativeRef(true);
+    setNativeImageAction('reference');
     setGalleryError('');
     try {
       const imported = await importNativeOutputAsReference(asset.id, projectId);
@@ -346,7 +366,34 @@ export function useGalleryState({
       setGalleryError(msg);
       pushToast(msg, 'error');
     } finally {
-      setImportingNativeRef(false);
+      setNativeImageAction(null);
+    }
+  }
+
+  async function reverseNativeOutput(asset: NativeOutputAsset) {
+    if (nativeImageAction) return;
+    if (!isReversibleImageMime(asset.mime)) {
+      pushToast('当前原生作品不是可反推的图片格式', 'warning');
+      return;
+    }
+    if (!onUseReverseFile) return;
+    setNativeImageAction('reverse');
+    setGalleryError('');
+    try {
+      const bytes = await fetchNativeOutputBytes(asset.content_url);
+      const copy = new Uint8Array(bytes.byteLength);
+      copy.set(bytes);
+      const file = new File([copy.buffer], asset.filename || 'native-image.png', {
+        type: asset.mime || 'image/png',
+      });
+      closeViewers();
+      onUseReverseFile(file, asset.filename ? `原生作品 · ${asset.filename}` : '原生作品');
+    } catch (cause) {
+      const msg = `准备反推图片失败：${apiMessage(cause)}`;
+      setGalleryError(msg);
+      pushToast(msg, 'error');
+    } finally {
+      setNativeImageAction(null);
     }
   }
 
@@ -505,6 +552,7 @@ export function useGalleryState({
     nativeDeletedIds,
     nativeRefreshToken,
     importingNativeRef,
+    nativeImageAction,
     activeViewerItem,
     activeNavCount,
     activeNavIndex,
@@ -527,6 +575,7 @@ export function useGalleryState({
     batchDownloadStudio,
     favoriteNative,
     importNativeRef,
+    reverseNativeOutput,
     removeNative,
     batchRemoveNative,
     batchDownloadNative,

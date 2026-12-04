@@ -1,12 +1,12 @@
 import { useEffect } from 'react';
 import { createPortal } from 'react-dom';
-import { CheckCircle2, AlertCircle, Info, X } from 'lucide-react';
+import { CheckCircle2, AlertCircle, AlertTriangle, Info, X } from 'lucide-react';
 import { useBodyScrollLock } from '../lib/modal-scroll-lock';
 import styles from '../gpu.module.css';
 
 export interface ToastItem {
   id: string;
-  tone: 'info' | 'success' | 'error';
+  tone: 'info' | 'success' | 'warning' | 'error';
   message: string;
 }
 
@@ -15,9 +15,15 @@ export function ToastStack({ items, onDismiss }: { items: ToastItem[]; onDismiss
   return (
     <div className={styles.toastStack} role="region" aria-label="操作提示" aria-live="polite">
       {items.map((item) => {
-        const Icon = item.tone === 'success' ? CheckCircle2 : item.tone === 'error' ? AlertCircle : Info;
+        const Icon = item.tone === 'success'
+          ? CheckCircle2
+          : item.tone === 'warning'
+            ? AlertTriangle
+            : item.tone === 'error'
+              ? AlertCircle
+              : Info;
         return (
-          <div key={item.id} className={styles.toast} data-tone={item.tone} role={item.tone === 'error' ? 'alert' : 'status'}>
+          <div key={item.id} className={styles.toast} data-tone={item.tone} role={item.tone === 'error' || item.tone === 'warning' ? 'alert' : 'status'}>
             <Icon size={16} strokeWidth={1.8} aria-hidden />
             <span>{item.message}</span>
             <button type="button" className={styles.iconGhost} aria-label="关闭提示" onClick={() => onDismiss(item.id)}>
