@@ -829,10 +829,10 @@ class Repository:
                 time.sleep(0.02 * (attempt + 1))
         raise RuntimeError("GPU job创建未完成")
 
-    def create_batch(self, owner_id, jobs, idempotency_key, policy, request_body=None):
+    def create_batch(self, owner_id, jobs, idempotency_key, policy, request_body=None, *, before_insert=None):
         for attempt in range(8):
             try:
-                return self._create_batch_once(owner_id,jobs,idempotency_key,policy,request_body)
+                return self._create_batch_once(owner_id, jobs, idempotency_key, policy, request_body, before_insert)
             except IntegrityError:
                 if attempt==7:
                     raise ValueError('batch creation contention; retry')
@@ -882,7 +882,7 @@ class Repository:
                 elapsed_seconds=elapsed,
             )
 
-    def _create_batch_once(self, owner_id, jobs, idempotency_key, policy, request_body=None):
+    def _create_batch_once(self, owner_id, jobs, idempotency_key, policy, request_body=None, before_insert=None):
         if not isinstance(jobs, list) or not 1 <= len(jobs) <= 100:
             raise ValueError("batch requires 1..100 jobs")
         if not isinstance(idempotency_key, str) or not 1 <= len(idempotency_key) <= 200:
@@ -898,6 +898,8 @@ class Repository:
                 if existing.body_hash != body_hash:
                     raise ValueError("batch idempotency conflict")
                 return self._row(existing), False
+            if before_insert is not None:
+                before_insert(session)
             batch_id = str(uuid.uuid4())
             payload = {"policy_snapshot": copy.deepcopy(policy), "total_jobs": len(jobs),
                        "finished_jobs": 0, "mode": policy.get("mode", "save"), "job_ids": [],

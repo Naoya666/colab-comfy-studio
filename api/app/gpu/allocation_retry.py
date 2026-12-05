@@ -885,9 +885,9 @@ def _pick_next_pair(
     return None
 
 
-def _recalculate_cost_fields(repo, owner_id: str, jdata: Mapping[str, Any], next_spec: dict[str, str]) -> dict[str, Any]:
+def _recalculate_cost_fields(repo, session, owner_id: str, jdata: Mapping[str, Any], next_spec: dict[str, str]) -> dict[str, Any]:
     cfg = GpuConfig.from_env()
-    dyn_rates = dynamic_rate_map(repo, owner_id)
+    dyn_rates = dynamic_rate_map(None, owner_id, session=session)
     pool = job_pool(jdata)
     if pool == POOL_NATIVE:
         rate = minute_rate({"key": next_spec}, fallback_rate=cfg.unit_rate, dynamic_rates=dyn_rates)
@@ -915,6 +915,7 @@ def _recalculate_cost_fields(repo, owner_id: str, jdata: Mapping[str, Any], next
         mode=mode,
         fallback_rate=cfg.unit_rate,
         dynamic_rates=dyn_rates,
+        session=session,
     )
     if units is not None and rate is not None:
         units = round(min(units * length_factor(manifest, params), cap * rate), 3)
@@ -1271,7 +1272,7 @@ def maybe_defer_allocation_retry(
             rev_req["effective_spec"] = copy.deepcopy(next_spec)
             jdata["reverse_request"] = rev_req
 
-        cost_patch = _recalculate_cost_fields(repo, owner_id, jdata, next_spec)
+        cost_patch = _recalculate_cost_fields(repo, session, owner_id, jdata, next_spec)
         state.update(
             enabled=True,
             active=True,
@@ -1496,7 +1497,7 @@ def revalidate_before_allocation(
             rev_req["effective_spec"] = copy.deepcopy(next_spec)
             jdata["reverse_request"] = rev_req
 
-        cost_patch = _recalculate_cost_fields(repo, owner_id, jdata, next_spec)
+        cost_patch = _recalculate_cost_fields(repo, session, owner_id, jdata, next_spec)
         state.update(
             account_order=accounts,
             candidate_specs=candidates,

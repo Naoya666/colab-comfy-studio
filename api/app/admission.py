@@ -22,9 +22,8 @@ from .gpu.specs import (
 )
 from .job_schemas import normalize_policy
 from .prompt_library import (
-    commit_wildcard_seq_advances,
+    admit_with_wildcard_sequence,
     expand_wildcards_in_params,
-    load_wildcard_seq_state,
 )
 
 
@@ -191,19 +190,26 @@ def _account_alias_snapshot(repo, owner_id, account_id):
     return account.get("alias") or account.get("label") or None
 
 
-def admit_job(
+def admit_job(st, user, body, key, *, _wildcard_sequence=None, **options):
+    if _wildcard_sequence is not None:
+        return _admit_job(st, user, body, key, _wildcard_sequence, **options)
+    return admit_with_wildcard_sequence(
+        st, user["id"], lambda sequence: _admit_job(st, user, body, key, sequence, **options),
+    )
+
+
+def _admit_job(
     st,
     user,
     body,
     key,
+    sequence,
     *,
     validate_only=False,
     creation=None,
     before_create=None,
     _lock_held: bool = False,
     extra_job_fields: dict | None = None,
-    _seq_state: dict[str, int] | None = None,
-    _seq_advances: dict[str, int] | None = None,
 ):
     repo, registry = repo_registry(st, user)
     if not key or len(key) > 200:
@@ -300,15 +306,12 @@ def admit_job(
     params = resolve_parameters(
         workflow["manifest"], body["params"], preset.get("overrides") if preset else None
     )
-    seq_state = _seq_state if _seq_state is not None else load_wildcard_seq_state(user["id"])
-    seq_advances = _seq_advances if _seq_advances is not None else {}
     params, wildcard_expansions = expand_wildcards_in_params(
         user["id"],
         workflow["manifest"],
         params,
         advance_seq=True,
-        seq_state=seq_state,
-        seq_advances=seq_advances,
+        sequence=sequence,
     )
     bind_params, input_files = resolve_input_images(
         lambda aid: own(st, "assets", aid, user), project["id"], workflow["manifest"], params
@@ -446,6 +449,7 @@ def admit_job(
         if repo.get("workflows", workflow["id"], user["id"]) is None:
             raise APIError("WORKFLOW_UNPUBLISHED", "工作流版本已删除", 409)
         if before_create:
+            sequence.verify()
             reused = before_create(repo, {**compute_fields, "snapshot": snapshot, "execution_policy": policy})
             if reused:
                 return reused
@@ -471,10 +475,11 @@ def admit_job(
         }
         if isinstance(extra_job_fields, dict):
             admitted_payload.update(extra_job_fields)
-        job, created = repo.create_job(user["id"], body, key, admitted=admitted_payload)
+        job, created = repo.create_job(
+            user["id"], body, key, admitted=admitted_payload,
+            before_insert=lambda session, _row: sequence.persist(session),
+        )
         if created:
-            if seq_advances and _seq_advances is None:
-                commit_wildcard_seq_advances(user["id"], seq_advances)
             repo.event(job["id"], user["id"], "queued", "任务已持久化；请求规格：" + str(requested_spec) + "；" + "；".join(compute_warnings))
     if replace_target:
         # Gentle stop runs outside the outer admission_lock because request_gentle_stop takes its own lock.

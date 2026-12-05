@@ -10,16 +10,12 @@ from .gpu.manifest import digest
 from .gpu.repository import Repository
 from .gpu.scheduler import Scheduler
 from .job_schemas import normalize_policy
-from .prompt_library import commit_wildcard_seq_advances, load_wildcard_seq_state
+from .prompt_library import admit_with_wildcard_sequence
 
 
 def build_batch_router(JobInput, admit_job, public_job):
     router=APIRouter()
-    admit_params = inspect.signature(admit_job).parameters
-    supports_deferred_seq = (
-        ("_seq_state" in admit_params and "_seq_advances" in admit_params)
-        or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in admit_params.values())
-    )
+    supports_sequence = "_wildcard_sequence" in inspect.signature(admit_job).parameters
     class BatchInput(BaseModel):
         model_config = ConfigDict(extra="forbid")
         jobs: list[JobInput] = Field(min_length=1, max_length=100)
@@ -104,44 +100,42 @@ def build_batch_router(JobInput, admit_job, public_job):
             raw_job = job.model_dump()
             raw_job["execution_policy"] = effective
             normalized_jobs.append(raw_job)
-        seq_state = load_wildcard_seq_state(user["id"]) if supports_deferred_seq else None
-        seq_advances: dict[str, int] = {}
-        validated = [
-            admit_job(
-                st,
-                user,
-                j,
-                f"validate:{key}:{i}",
-                validate_only=True,
-                **({"_seq_state": seq_state, "_seq_advances": seq_advances} if supports_deferred_seq else {}),
-            )
-            for i, j in enumerate(normalized_jobs)
-        ]
         replace_target = (
             next(iter(replace_ids))
             if next(iter(reuse_actions)) == "replace" and next(iter(replace_ids))
             else None
         )
-        with st.admission_lock() as acquired:
-            if not acquired:
-                raise APIError("SCHEDULER_BUSY", "请沿用幂等键重试", 503, True)
-            from .gpu.native import guard_generation
+        storage_mode = "batch" if lifecycle == "retain" else lifecycle
+        batch_policy = {"mode": storage_mode, "lifecycle": lifecycle}
+        if "idle_seconds" in body.model_fields_set:
+            batch_policy["idle_seconds"] = body.idle_seconds
 
-            for job in validated:
-                if (workflow_id := job.get("workflow_version_id")) and repo.get("workflows", workflow_id, user["id"]) is None:
-                    raise APIError("WORKFLOW_UNPUBLISHED", "工作流版本已删除", 409)
-                guard_generation(repo, user["id"], job["execution_policy"])
-            try:
-                storage_mode = "batch" if lifecycle == "retain" else lifecycle
-                batch_policy = {'mode': storage_mode, 'lifecycle': lifecycle}
-                if "idle_seconds" in body.model_fields_set:
-                    batch_policy["idle_seconds"] = body.idle_seconds
-                batch, created = repo.create_batch(user['id'],validated,key,
-                                                   batch_policy,request_body=raw_request)
-                if created and seq_advances:
-                    commit_wildcard_seq_advances(user["id"], seq_advances)
-            except ValueError as exc:
-                raise APIError("IDEMPOTENCY_CONFLICT", str(exc), 409) from exc
+        def admit_batch(sequence):
+            options = {"_wildcard_sequence": sequence} if supports_sequence else {}
+            validated = [
+                admit_job(st, user, job, f"validate:{key}:{index}", validate_only=True, **options)
+                for index, job in enumerate(normalized_jobs)
+            ]
+            with st.admission_lock() as acquired:
+                if not acquired:
+                    raise APIError("SCHEDULER_BUSY", "请沿用幂等键重试", 503, True)
+                from .gpu.native import guard_generation
+
+                for job in validated:
+                    workflow_id = job.get("workflow_version_id")
+                    if workflow_id and repo.get("workflows", workflow_id, user["id"]) is None:
+                        raise APIError("WORKFLOW_UNPUBLISHED", "工作流版本已删除", 409)
+                    guard_generation(repo, user["id"], job["execution_policy"])
+                try:
+                    batch, _ = repo.create_batch(
+                        user["id"], validated, key, batch_policy, request_body=raw_request,
+                        before_insert=sequence.persist,
+                    )
+                except ValueError as exc:
+                    raise APIError("IDEMPOTENCY_CONFLICT", str(exc), 409) from exc
+            return batch
+
+        batch = admit_with_wildcard_sequence(st, user["id"], admit_batch)
         if replace_target:
             from .gpu.instances import InstanceService
 

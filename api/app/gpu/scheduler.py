@@ -1562,6 +1562,7 @@ class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin, SchedulerRevers
         try:
             from .model_download_priority import get_model_download_priority
             from .output_transport import (
+                E2EE,
                 ensure_execution_e2ee_keypair,
                 get_creation_output_transport,
                 should_encrypt_creation_outputs,
@@ -1579,9 +1580,9 @@ class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin, SchedulerRevers
                 if job.get("deadline_epoch") is not None
                 else lease.get("deadline_epoch"),
             }
-            if self._provider_name(job) == "colab":
+            if self._provider_name(job) == "colab" and should_encrypt_creation_outputs(job, E2EE):
                 transport_mode = get_creation_output_transport(self.store, job["owner_id"])
-                if should_encrypt_creation_outputs(job, transport_mode):
+                if transport_mode == E2EE:
                     executor_job["output_e2ee"] = ensure_execution_e2ee_keypair(
                         self.store, job["owner_id"], execution_id
                     )

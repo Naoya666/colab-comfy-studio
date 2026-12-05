@@ -19,6 +19,7 @@ from .prompt_library import (
     DANBOORU_BASE,
     DANBOORU_UA,
     POSEWEAR_ALLOWED_HOSTS,
+    WildcardSequence,
     add_favorite,
     create_wildcard_type,
     delete_favorite,
@@ -630,6 +631,10 @@ def api_wildcards_get_cover(wtype: str, name: str, user=Depends(current_user)):
 
 
 @router.post("/wildcards/preview")
-def api_wildcards_preview(body: WildcardPreviewBody, request: Request, user=Depends(current_user)):
-    expanded, expansions = expand_wildcards_in_text(user["id"], body.text, advance_seq=False)
+def api_wildcards_preview(
+    body: WildcardPreviewBody, request: Request, user=Depends(current_user), st=Depends(get_store),
+):
+    expanded, expansions = expand_wildcards_in_text(
+        user["id"], body.text, advance_seq=False, sequence=WildcardSequence(st, user["id"]),
+    )
     return ok({"expanded": expanded, "expansions": expansions}, request)

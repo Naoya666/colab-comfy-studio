@@ -90,14 +90,6 @@ def drive_storage_enabled() -> bool:
     return os.getenv("GPU_STORAGE", "local").strip().lower() == "drive"
 
 
-def normalize_mode(value: Any, *, default: str = DEFAULT_MODE) -> str:
-    if isinstance(value, str):
-        cleaned = value.strip().lower()
-        if cleaned in VALID_MODES:
-            return cleaned
-    return default
-
-
 def validate_mode(value: Any) -> str:
     if not isinstance(value, str):
         raise ValueError("传输方式必须为 binary（默认传输）或 e2ee（端到端加密传输）")
@@ -108,22 +100,16 @@ def validate_mode(value: Any) -> str:
 
 
 def _get_row(base, record_id: str, owner_id: str) -> dict | None:
-    if base is None or not hasattr(base, "get"):
-        return None
-    try:
-        try:
-            row = base.get("settings", record_id, owner_id)
-        except TypeError:
-            row = base.get("settings", record_id)
-    except Exception:
-        return None
-    return row if isinstance(row, dict) else None
+    row = base.get("settings", record_id, owner_id)
+    if row is not None and not isinstance(row, dict):
+        raise OutputE2EEError("invalid creation output transport settings record")
+    return row
 
 
 def creation_output_transport_settings(store, owner_id: str) -> dict[str, Any]:
     base = _base_store(store)
     row = _get_row(base, _settings_record_id(owner_id), owner_id)
-    mode = normalize_mode((row or {}).get("mode"))
+    mode = DEFAULT_MODE if row is None else validate_mode(row.get("mode"))
     updated_at = (row or {}).get("updated_at")
     return {
         "mode": mode,
@@ -338,8 +324,8 @@ def execution_expects_e2ee(repo, owner_id: str, execution_id: str, job: dict | N
         return False
     try:
         execution = repo.get("executions", execution_id, owner_id)
-    except Exception:
-        return False
+    except Exception as exc:
+        raise OutputE2EEError("could not determine the execution's output transport mode") from exc
     return isinstance(execution, dict) and execution.get("output_transport_mode") == E2EE
 
 

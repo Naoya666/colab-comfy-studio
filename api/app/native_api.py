@@ -513,8 +513,14 @@ def register_outputs(store, key, lease, item):
         live_key(store, key)
         for file in files:
             ident = view_id(key, lease, file)
-            if not store.get(PROMPTS, ident, key["owner_id"]):
-                store.create(PROMPTS, key["owner_id"], {"lease_id": lease["id"]}, project_id=key["id"], record_id=ident)
+            access = store.get(PROMPTS, ident, key["owner_id"])
+            if access is None:
+                store.create(
+                    PROMPTS, key["owner_id"], {"kind": "native_output_access", "lease_id": lease["id"]},
+                    project_id=key["id"], record_id=ident,
+                )
+            elif access.get("kind") is None:
+                store.update(PROMPTS, ident, {"kind": "native_output_access"}, key["owner_id"])
             if is_native_output_image(file):
                 img_ident = native_output_image_id(key["owner_id"], lease["id"], file)
                 if not store.get(PROMPTS, img_ident, key["owner_id"]):

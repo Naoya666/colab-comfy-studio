@@ -1609,10 +1609,13 @@ print(json.dumps({{"interrupted": interrupted}}))
         store_ref = getattr(self, "store", None)
         owner_id = getattr(self, "owner_id", None) or job.get("owner_id")
         fallback_privkey_raw = job.get("_e2ee_private_key_raw")
-        expects_e2ee = (
-            fallback_privkey_raw is not None
-            or execution_expects_e2ee(store_ref, owner_id, execution_id, job)
-        )
+        try:
+            expects_e2ee = (
+                fallback_privkey_raw is not None
+                or execution_expects_e2ee(store_ref, owner_id, execution_id, job)
+            )
+        except OutputE2EEError as exc:
+            raise MCPTransient(str(exc)) from exc
         if 'artifacts' in result:
             artifacts=result['artifacts']
             if (not isinstance(artifacts,list) or not 1 <= len(artifacts) <= 100

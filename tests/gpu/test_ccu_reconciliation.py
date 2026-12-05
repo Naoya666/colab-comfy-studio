@@ -1403,3 +1403,49 @@ def test_native_daily_images_unions_disjoint_drive_and_gateway_sources(tmp_path,
 
     # 2 Drive-only + 1 shared + 1 Gateway-only = 4 (old max(3, 2) would have returned 3!)
     assert counts["2026-12-01"] == 4
+
+
+def test_native_daily_images_deduplicate_across_date_filters(tmp_path, monkeypatch):
+    from datetime import datetime, timezone
+
+    from app.config import settings
+    from app.db import NativeApiPromptRow
+    from app.gpu.native_outputs import _persist_drive_daily_images
+
+    repo = make_repo(tmp_path)
+    monkeypatch.setattr(settings, "studio_timezone", "UTC")
+    _persist_drive_daily_images(repo.store, OWNER, [
+        {"filename": "shared.png", "subfolder": "run", "mime": "image/png",
+         "created_at": "2026-12-01T23:59:00Z"},
+    ], scanned_at=0)
+    with repo.store.Session.begin() as session:
+        session.add_all([
+            NativeApiPromptRow(
+                id=filename, owner_id=OWNER, created_at=datetime(2026, 12, 2, 0, 1, tzinfo=timezone.utc),
+                data={"kind": "native_output_image", "filename": filename, "subfolder": "run"},
+            )
+            for filename in ("shared.png", "local.png")
+        ])
+    with repo.store.Session() as session:
+        assert ccu._collect_daily_image_counts(session, OWNER) == {"2026-12-01": 1, "2026-12-02": 1}
+        assert ccu._collect_daily_image_counts(session, OWNER, start_date="2026-12-02") == {"2026-12-02": 1}
+
+
+def test_native_output_access_records_do_not_count_videos_or_previews(tmp_path):
+    from app import native_api
+
+    repo = make_repo(tmp_path)
+    lease = {"id": "native-session"}
+    key = repo.store.create(native_api.KEYS, OWNER, {"name": "test"})
+    files = [
+        {"filename": "preview.png", "type": "temp"},
+        {"filename": "clip.mp4", "type": "output"},
+        {"filename": "still.png", "type": "output"},
+    ]
+    # Existing access rows can be reclassified when the corresponding output is observed again.
+    legacy_id = native_api.view_id(key, lease, ["clip.mp4", "", "output"])
+    repo.store.create(native_api.PROMPTS, OWNER, {"lease_id": lease["id"]}, project_id=key["id"], record_id=legacy_id)
+    native_api.register_outputs(repo.store, key, lease, {"outputs": {"1": {"images": files}}})
+    with repo.store.Session() as session:
+        assert sum(ccu._collect_daily_image_counts(session, OWNER).values()) == 1
+    assert repo.store.get(native_api.PROMPTS, legacy_id, OWNER)["kind"] == "native_output_access"

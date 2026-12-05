@@ -23,7 +23,7 @@ from datetime import datetime
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.exc import IntegrityError, OperationalError
 
 from app.config import settings
@@ -480,12 +480,21 @@ def _write_setting_in_session(session, key: str, owner_id: str, value: dict[str,
     session.add(row)
 
 
-def _run_rate_write_tx(base, fn):
+def _lock_rate_settings(session, owner_id: str) -> None:
+    if session.get_bind().dialect.name == "postgresql":
+        session.execute(
+            text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
+            {"key": _dynamic_rate_setting_key(owner_id)},
+        )
+
+
+def _run_rate_write_tx(base, owner_id, fn):
     for attempt in range(5):
         try:
             with base.db_lock(), base.Session.begin() as s:
                 if hasattr(base, "begin_immediate"):
                     base.begin_immediate(s)
+                _lock_rate_settings(s, owner_id)
                 return fn(s)
         except IntegrityError:
             if attempt == 4:
@@ -515,6 +524,7 @@ def refresh_dynamic_rates_in_tx(
     """Recompute and persist the owner's dynamic GPU rate snapshot inside an active transaction."""
     if not owner_id:
         return _compute_dynamic_rates_payload([], now=now)
+    _lock_rate_settings(session, owner_id)
     key = _dynamic_rate_setting_key(owner_id)
     if reset_after_override is not None:
         reset_after = reset_after_override
@@ -569,7 +579,7 @@ def dynamic_rate_map(
         if not force_refresh and _cache_is_fresh(saved, ts):
             return dict(saved.get("specs") or {})
     try:
-        payload = _run_rate_write_tx(base, lambda s: refresh_dynamic_rates_in_tx(s, owner_id, now=ts))
+        payload = _run_rate_write_tx(base, owner_id, lambda s: refresh_dynamic_rates_in_tx(s, owner_id, now=ts))
         return dict(payload.get("specs") or {})
     except Exception:
         with base.db_lock(), base.Session() as s:
@@ -631,6 +641,7 @@ def dynamic_rates_overview(
             try:
                 payload = _run_rate_write_tx(
                     base,
+                    owner_id,
                     lambda s: (
                         saved_in_tx
                         if (
@@ -747,7 +758,7 @@ def reset_dynamic_rates(
                 reset_after["by_spec"][normalized_sid] = ts
             return refresh_dynamic_rates_in_tx(s, owner_id, now=ts, reset_after_override=reset_after)
 
-        _run_rate_write_tx(base, _do_reset)
+        _run_rate_write_tx(base, owner_id, _do_reset)
     return dynamic_rates_overview(repo_or_store, owner_id, now=ts)
 
 
@@ -784,7 +795,7 @@ def recalculate_dynamic_rates(
                         reset_after["by_spec"].pop(normalized_sid, None)
             return refresh_dynamic_rates_in_tx(s, owner_id, now=ts, reset_after_override=reset_after)
 
-        _run_rate_write_tx(base, _do_recalc)
+        _run_rate_write_tx(base, owner_id, _do_recalc)
     return dynamic_rates_overview(repo_or_store, owner_id, now=ts)
 
 
@@ -795,16 +806,23 @@ def mode_param(manifest: dict) -> tuple[str, dict] | None:
 
 
 def expected_minutes(
-    repo, owner: str, workflow_key: str | None, manifest: dict, cap: float, prep: bool = False, mode: str | None = None
+    repo, owner: str, workflow_key: str | None, manifest: dict, cap: float, prep: bool = False, mode: str | None = None,
+    *, session=None,
 ) -> float:
     picked = mode_param(manifest)
     key = picked[0] if picked else None
     # Each run is normalised back to the default size (a 10 s sample must not make 5 s look dear).
-    completed_jobs = (
-        repo.list_by_states("jobs", ("completed",), owner)
-        if hasattr(repo, "list_by_states")
-        else repo.list("jobs", owner)
-    )
+    if session is not None:
+        from .repository import GpuJobRow
+
+        rows = session.scalars(select(GpuJobRow).where(
+            GpuJobRow.owner_id == owner, GpuJobRow.state == "completed",
+        ).order_by(GpuJobRow.created_at.desc()))
+        completed_jobs = [repo._row(row) for row in rows]
+    elif hasattr(repo, "list_by_states"):
+        completed_jobs = repo.list_by_states("jobs", ("completed",), owner)
+    else:
+        completed_jobs = repo.list("jobs", owner)
     runs = [
         float(j["execution_seconds"]) / 60 / (1.0 if prep else length_factor(manifest, (j.get("snapshot") or {}).get("resolved_params") or {}))
         for j in sorted(completed_jobs, key=lambda j: j.get("execution_ended_at") or 0)
@@ -825,6 +843,7 @@ def estimate(
     prep: bool = False, mode: str | None = None, fallback_rate: float | None = None,
     live_rate_hourly: float | None = None,
     dynamic_rates: Mapping[str, Mapping[str, Any]] | None = None,
+    *, session=None,
 ) -> tuple[float | None, float | None]:
     """Returns (estimated CU, CU per minute)."""
     info = resolve_rate_info_for_owner(
@@ -834,11 +853,12 @@ def estimate(
         live_rate_hourly=live_rate_hourly,
         fallback_rate=fallback_rate,
         dynamic_rates=dynamic_rates,
+        session=session,
     )
     rate = info["minute_rate"]
     if rate is None:
         return None, None
-    return round(expected_minutes(repo, owner, workflow_key, manifest, cap, prep, mode) * rate, 3), rate
+    return round(expected_minutes(repo, owner, workflow_key, manifest, cap, prep, mode, session=session) * rate, 3), rate
 
 
 SAMPLING_SHARE = 0.35  # sampling is ~1/3 of a 5 s H3 run; restore/start dominate the rest

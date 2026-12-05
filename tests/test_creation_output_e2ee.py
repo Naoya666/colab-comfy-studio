@@ -133,7 +133,8 @@ def test_should_encrypt_creation_outputs_scope():
 # ---------------------------------------------------------------------------
 
 
-def test_e2ee_inline_creation_flow_end_to_end(tmp_path: Path, monkeypatch, enc_key):
+@pytest.mark.parametrize("settings_available", [True, False])
+def test_e2ee_inline_creation_flow_end_to_end(tmp_path: Path, monkeypatch, enc_key, settings_available):
     """Small PNG is encrypted on Colab, plaintext deleted, wire payload contains no plaintext, VPS decrypts & scrubs key."""
     store = _make_store(tmp_path)
     repo = Repository(store)
@@ -169,7 +170,21 @@ def test_e2ee_inline_creation_flow_end_to_end(tmp_path: Path, monkeypatch, enc_k
             return {"execution_id": execution_id}
 
     scheduler = Scheduler(repo, executor_factory=lambda _: StartRecorder())
+    if not settings_available:
+        read = store.get
+
+        def fail_transport_read(kind, ident, owner=None):
+            if kind == "settings" and ident.startswith("creation-output-transport:"):
+                raise OSError("transport settings unavailable")
+            return read(kind, ident, owner)
+
+        monkeypatch.setattr(store, "get", fail_transport_read)
     started_job = scheduler._load(job)
+    if not settings_available:
+        assert not captured_start
+        assert started_job["state"] == "cleaning_up"
+        assert started_job["error_code"] == "gpu_start_failed"
+        return
     assert started_job["state"] == "running"
     execution_id = started_job["execution_id"]
 

@@ -3,14 +3,19 @@
 from __future__ import annotations
 
 import uuid
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier, Lock
 
+import pytest
 from app.config import settings
 from app.db import Store
 from app.main import app
 from app.prompt_library import (
     POSEWEAR_ALLOWED_HOSTS,
+    WildcardSequence,
     expand_wildcards_in_text,
     resolve_proxy_url,
+    save_wildcard_card,
     validate_proxy_image_url,
     write_cached_image,
 )
@@ -64,6 +69,97 @@ def test_suggest_and_translate_bilingual(tmp_path, monkeypatch):
         tr = r_tr.json()["data"]["translations"]
         assert tr["1girl"]
         assert tr["long hair"]
+    finally:
+        store.engine.dispose()
+
+
+def test_max_length_wildcard_card_round_trips():
+    category = "L" * 80
+    name = "C" * 80
+    card = save_wildcard_card("owner", category, name, "sunrise")
+    variants = f"{card['token']}, <{category}:{name}>"
+    assert expand_wildcards_in_text("owner", variants)[0] == "sunrise, sunrise"
+
+
+def test_single_and_batch_commit_distinct_wildcard_draws(tmp_path, monkeypatch):
+    client, headers, store = _client_and_headers(tmp_path, monkeypatch)
+    try:
+        for name in "ABCDE":
+            save_wildcard_card("owner", "Light", name, name)
+        # Simulate a cursor already advanced by an older deployment.
+        token = "__Light/顺序__"
+        assert expand_wildcards_in_text("owner", token)[0] == "A"
+        project = client.get("/api/gpu/projects", headers=headers).json()["data"][0]
+        workflow = next(w for w in client.get("/api/gpu/workflows", headers=headers).json()["data"]
+                        if "mock" in w["workflow_key"])
+        job = {
+            "project_id": project["id"],
+            "model_id": workflow["model_id"],
+            "workflow_key": workflow["workflow_key"],
+            "workflow_version": workflow["workflow_version"],
+            "params": {"prompt": token},
+            "asset_ids": [],
+            "execution_policy": {"provider": "mock", "max_runtime_minutes": 10},
+        }
+
+        def submit(path, payload, key):
+            return client.post(path, json=payload, headers={**headers, "Idempotency-Key": key})
+
+        def preview():
+            return client.post("/api/prompt-library/wildcards/preview", json={"text": token},
+                               headers=headers).json()["data"]["expanded"]
+
+        batch_path = "/api/gpu/batches"
+        job_path = "/api/gpu/jobs"
+        batch_body = {"jobs": [job, job], "mode": "save"}
+        persist = WildcardSequence.persist
+
+        def fail_insert(sequence, session):
+            persist(sequence, session)
+            session.flush()
+            raise RuntimeError("simulated transaction failure")
+
+        with monkeypatch.context() as failing:
+            failing.setattr(WildcardSequence, "persist", fail_insert)
+            for path, body in ((job_path, job), (batch_path, batch_body)):
+                with pytest.raises(RuntimeError, match="simulated transaction failure"):
+                    submit(path, body, path)
+        assert preview() == "B"
+
+        barrier = Barrier(2, timeout=5)
+        lock = Lock()
+        arrivals = 0
+        pick = WildcardSequence.pick
+
+        def sync_first_two_reads(sequence, *args, **kwargs):
+            nonlocal arrivals
+            fresh = sequence.initial is None
+            result = pick(sequence, *args, **kwargs)
+            if fresh:
+                with lock:
+                    arrivals += 1
+                    synchronize = arrivals <= 2
+                if synchronize:
+                    barrier.wait()
+            return result
+
+        with monkeypatch.context() as concurrent:
+            concurrent.setattr(WildcardSequence, "pick", sync_first_two_reads)
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                single = pool.submit(submit, job_path, job, job_path)
+                batch = pool.submit(submit, batch_path, batch_body, batch_path)
+                single_response, batch_response = single.result(), batch.result()
+
+        assert single_response.status_code == batch_response.status_code == 202
+        single_prompt = single_response.json()["data"]["params"]["prompt"]
+        batch_id = batch_response.json()["data"]["id"]
+        batch_data = client.get(f"{batch_path}/{batch_id}", headers=headers).json()["data"]
+        batch_prompts = [item["params"]["prompt"] for item in batch_data["jobs"]]
+        assert (single_prompt, batch_prompts) in [("B", ["C", "D"]), ("D", ["B", "C"])]
+        assert preview() == "E"
+        assert submit(job_path, job, job_path).json()["data"]["id"] == single_response.json()["data"]["id"]
+        assert submit(batch_path, batch_body, batch_path).json()["data"]["id"] == batch_id
+        assert preview() == "E"
     finally:
         store.engine.dispose()
 

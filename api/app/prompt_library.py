@@ -16,7 +16,9 @@ from typing import Any
 from urllib.parse import quote as url_quote
 from urllib.parse import urlsplit
 
+from .common import APIError
 from .config import settings
+from .db import SettingRow
 
 PROMPT_DATA_DIR = Path(__file__).resolve().parent / "prompt_data"
 DANBOORU_CSV_PATH = PROMPT_DATA_DIR / "danbooru_tags_full_zh.csv"
@@ -92,6 +94,7 @@ _COVER_EXTS = (".png", ".jpg", ".jpeg", ".webp", ".gif")
 _RESERVED_CARD_NAMES = {"随机", "顺序", "random", "seq", "sequential"}
 _RESERVED_ANGLE_PREFIXES = {"lora", "lyco", "hypernet", "embedding", "ti"}
 _NAME_BAD_CHARS = re.compile(r'[/\\:*?"<>|\x00-\x1f]')
+_MAX_WILDCARD_NAME_LENGTH = 80
 
 
 # ---------------------------------------------------------------------------
@@ -527,7 +530,7 @@ def _validate_safe_name(
     forbid_token_delimiters: bool = False,
 ) -> str:
     name = str(value or "").strip()
-    if not name or name in {".", ".."} or _NAME_BAD_CHARS.search(name) or len(name) > 80:
+    if not name or name in {".", ".."} or _NAME_BAD_CHARS.search(name) or len(name) > _MAX_WILDCARD_NAME_LENGTH:
         raise ValueError(f"{label}不合法")
     if forbid_token_delimiters and ("__" in name or name.startswith("_") or name.endswith("_")):
         raise ValueError(f"{label}不能包含 __ 或以下划线开头/结尾")
@@ -854,36 +857,65 @@ def load_wildcard_seq_state(owner_id: str) -> dict[str, int]:
     return state
 
 
-def commit_wildcard_seq_advances(owner_id: str, advances: dict[str, int]) -> None:
-    """Atomically advance sequential wildcard cursors by the given per-category counts."""
-    if not advances:
-        return
-    with _WILDCARD_LOCK:
-        seq_file = _wc_seq_file(owner_id)
-        raw = _read_json(seq_file, {})
-        state = dict(raw) if isinstance(raw, dict) else {}
-        changed = False
-        for cat, delta in advances.items():
-            try:
-                step = int(delta)
-            except (TypeError, ValueError):
-                continue
-            if step <= 0:
-                continue
-            folder = _resolve_category_dir(owner_id, cat)
-            if folder is None:
-                continue
-            names = sorted(p.stem for p in folder.glob("*.txt") if not p.is_symlink())
-            if not names:
-                continue
-            try:
-                cur = int(state.get(cat, 0))
-            except (TypeError, ValueError):
-                cur = 0
-            state[cat] = (cur + step) % len(names)
-            changed = True
-        if changed:
-            _write_json(seq_file, state)
+class WildcardSequenceConflict(Exception):
+    """Another admission committed a draw from the same sequence."""
+
+
+class WildcardSequence:
+    """Render draws optimistically and commit the cursor with the job or batch."""
+
+    def __init__(self, store, owner_id: str):
+        self.store = store
+        self.owner_id = owner_id
+        self.key = "wildcard-sequence:" + hashlib.sha256(owner_id.encode()).hexdigest()[:40]
+        self.initial: dict[str, int] | None = None
+        self.positions: dict[str, int] = {}
+
+    def _positions(self, record) -> dict[str, int]:
+        if record is None:
+            return load_wildcard_seq_state(self.owner_id)
+        return record["positions"]
+
+    def pick(self, category: str, card_count: int, *, advance: bool) -> int:
+        if self.initial is None:
+            self.initial = self._positions(self.store.get("settings", self.key, self.owner_id))
+        current = self.positions.get(category, self.initial.get(category, 0)) % card_count
+        if advance:
+            self.positions[category] = (current + 1) % card_count
+        return current
+
+    def _check(self, record) -> dict[str, int]:
+        assert self.initial is not None
+        current = self._positions(record)
+        for category in self.positions:
+            if current.get(category, 0) != self.initial.get(category, 0):
+                raise WildcardSequenceConflict
+        return current
+
+    def verify(self) -> None:
+        if self.positions:
+            self._check(self.store.get("settings", self.key, self.owner_id))
+
+    def persist(self, session) -> None:
+        if not self.positions:
+            return
+        row = session.get(SettingRow, self.key, with_for_update=True)
+        existing = row.data if row else None
+        current = self._check(existing)
+        data = {"positions": {**current, **self.positions}}
+        if row is None:
+            session.add(SettingRow(id=self.key, owner_id=self.owner_id, data=data))
+        else:
+            row.data = data
+
+
+def admit_with_wildcard_sequence(store, owner_id: str, admit):
+    for _ in range(4):
+        try:
+            return admit(WildcardSequence(store, owner_id))
+        except WildcardSequenceConflict:
+            continue
+    raise APIError("SCHEDULER_BUSY", "顺序卡片正在被其他任务使用，请沿用幂等键重试", 503, True)
 
 
 def _pick_from_category(
@@ -893,8 +925,7 @@ def _pick_from_category(
     rng: random.Random,
     *,
     advance_seq: bool = True,
-    seq_state: dict[str, int] | None = None,
-    seq_advances: dict[str, int] | None = None,
+    sequence: WildcardSequence | None = None,
 ) -> tuple[str | None, str | None]:
     folder = _resolve_category_dir(owner_id, cat)
     if folder is None:
@@ -911,13 +942,8 @@ def _pick_from_category(
         names = sorted(p.stem for p in folder.glob("*.txt") if not p.is_symlink())
         if not names:
             return None, None
-        if seq_state is not None:
-            idx = int(seq_state.get(cat, 0)) % len(names)
-            picked_card = names[idx]
-            if advance_seq:
-                seq_state[cat] = (idx + 1) % len(names)
-                if seq_advances is not None:
-                    seq_advances[cat] = seq_advances.get(cat, 0) + 1
+        if sequence is not None:
+            picked_card = names[sequence.pick(cat, len(names), advance=advance_seq)]
         else:
             with _WILDCARD_LOCK:
                 seq_file = _wc_seq_file(owner_id)
@@ -938,8 +964,11 @@ def _pick_from_category(
     return (rng.choice(lines) if lines else ""), selector
 
 
-_DUNDER_WC_RE = re.compile(r"__(?!_)((?:(?!__)[^\n\r]){1,120}?)(?<!_)__")
-_ANGLE_WC_RE = re.compile(r"<([^<>:\n\r/\\]{1,60}):([^<>\n\r]{1,80})>")
+_MAX_WILDCARD_TOKEN_BODY = 2 * _MAX_WILDCARD_NAME_LENGTH + 1  # category, separator, and card
+_DUNDER_WC_RE = re.compile(rf"__(?!_)((?:(?!__)[^\n\r]){{1,{_MAX_WILDCARD_TOKEN_BODY}}}?)(?<!_)__")
+_ANGLE_WC_RE = re.compile(
+    rf"<([^<>:\n\r/\\]{{1,{_MAX_WILDCARD_NAME_LENGTH}}}):([^<>\n\r]{{1,{_MAX_WILDCARD_NAME_LENGTH}}})>"
+)
 
 
 def expand_wildcards_in_text(
@@ -949,8 +978,7 @@ def expand_wildcards_in_text(
     rng: random.Random | None = None,
     advance_seq: bool = True,
     max_depth: int = 6,
-    seq_state: dict[str, int] | None = None,
-    seq_advances: dict[str, int] | None = None,
+    sequence: WildcardSequence | None = None,
 ) -> tuple[str, list[dict[str, str]]]:
     """Expand dynamic wildcard tokens in a prompt string.
 
@@ -1009,8 +1037,7 @@ def expand_wildcards_in_text(
                 selector,
                 r,
                 advance_seq=advance_seq,
-                seq_state=seq_state,
-                seq_advances=seq_advances,
+                sequence=sequence,
             )
             if val is None:
                 return match.group(0)
@@ -1037,8 +1064,7 @@ def expand_wildcards_in_text(
                 selector,
                 r,
                 advance_seq=advance_seq,
-                seq_state=seq_state,
-                seq_advances=seq_advances,
+                sequence=sequence,
             )
             if val is None:
                 return match.group(0)
@@ -1066,8 +1092,7 @@ def expand_wildcards_in_params(
     params: dict[str, Any],
     *,
     advance_seq: bool = True,
-    seq_state: dict[str, int] | None = None,
-    seq_advances: dict[str, int] | None = None,
+    sequence: WildcardSequence | None = None,
 ) -> tuple[dict[str, Any], dict[str, list[dict[str, str]]]]:
     """Expand wildcards across string/text prompt parameters in resolved job params."""
     if not isinstance(params, dict):
@@ -1103,8 +1128,7 @@ def expand_wildcards_in_params(
             val,
             rng=rng,
             advance_seq=advance_seq,
-            seq_state=seq_state,
-            seq_advances=seq_advances,
+            sequence=sequence,
         )
         if exps:
             next_params[key] = expanded
