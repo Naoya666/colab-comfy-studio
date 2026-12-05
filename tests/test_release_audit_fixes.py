@@ -407,22 +407,22 @@ def test_offline_verification_output_is_outside_source_manifest():
     assert f"  {rel}/" not in manifest_text
 
 
-def test_release_version_and_compose_image_are_pinned_to_0_3_3():
+def test_release_version_and_compose_image_are_pinned_to_0_4_0():
     import json
     import tomllib
 
     from app import __version__
 
-    assert __version__ == "0.3.3"
+    assert __version__ == "0.4.0"
     pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-    assert pyproject["project"]["version"] == "0.3.3"
+    assert pyproject["project"]["version"] == "0.4.0"
     web_pkg = json.loads((ROOT / "web/package.json").read_text(encoding="utf-8"))
-    assert web_pkg["version"] == "0.3.3"
+    assert web_pkg["version"] == "0.4.0"
     web_lock = json.loads((ROOT / "web/package-lock.json").read_text(encoding="utf-8"))
-    assert web_lock["version"] == "0.3.3"
-    assert web_lock["packages"][""]["version"] == "0.3.3"
+    assert web_lock["version"] == "0.4.0"
+    assert web_lock["packages"][""]["version"] == "0.4.0"
     uv_lock = tomllib.loads((ROOT / "uv.lock").read_text(encoding="utf-8"))
     assert next(pkg["version"] for pkg in uv_lock["package"] if pkg["name"] == "colab-gpu-studio") == __version__
     compose_text = (ROOT / "docker-compose.example.yml").read_text(encoding="utf-8")
-    assert "ghcr.io/naoya666/colab-comfy-studio:v0.3.3" in compose_text
+    assert "ghcr.io/naoya666/colab-comfy-studio:v0.4.0" in compose_text
     assert "ghcr.io/naoya666/colab-comfy-studio:latest" not in compose_text

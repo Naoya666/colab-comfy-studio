@@ -19,10 +19,10 @@ Colab GPU Studio 是一个自托管的 ComfyUI 与 Google Colab 算力创作工�
 ### 创作工作台、提示词反推与双源作品库
 
 - **多端响应式、PWA 与分类设置中心**：同时适配桌面宽屏与手机触控操作，支持安装为独立 PWA 应用，提供深色 / 浅色 / 跟随系统三档主题；「设置」页按「账号与授权 / 算力与调度 / 通知与图床 / 存储与维护 / 外观与会话」分类组织，顶栏常驻**多实例实时 GPU 状态浮窗**。
-- **提示词胶囊编辑与预设体系**：内置**双语标签胶囊编辑器**（支持 Danbooru 词典中英对照、权重调节、单标签静音/删除与一键整理）、**按 `(项目, 工作流)` 维度固定提示词**、**LoRA 触发词快捷芯片**，以及带封面预览、收藏与改动检测的**增强预设选择器**；支持跨项目全局视图与作品迁移。
+- **提示词库、胶囊编辑与预设体系**：内置**提示词库、PoseWear 词库、Danbooru 全量中英词典、Wildcards 动态展开与自动补全**、**双语标签胶囊编辑器**（支持权重调节、单标签静音/删除与一键整理）、**按 `(项目, 工作流)` 维度固定提示词**、**LoRA 触发词快捷芯片**，以及带封面预览、收藏与改动检测的**增强预设选择器**；支持跨项目全局视图、作品迁移与可选 **E2EE 创作产物端到端加密传输**。
 - **自部署 Colab 图片提示词反推**：零商业视觉 API、宿主机零模型负担，全部推理运行于 Colab 侧，支持 **WD14 v3**（CPU/GPU 通用）、**JoyCaption Beta One** 与 **Qwen-VL**（`Qwen2.5-VL-7B` / `Qwen3-VL-8B`），提供自然语言 Caption 与 Danbooru 标签**双模式联动反推**、实时阶段耗时与 WD14 置信度零算力二次微调；原图用完即物理销毁，仅留存去元数据的私密低清缩略图。[反推设计](docs/specs/IMAGE_PROMPT_REVERSE.md) · [体验增强](docs/specs/IMAGE_REVERSE_UX_ENHANCEMENT.md)
 - **工作流检查器、导入导出与安全审核**：内置 4 套真实模板草稿（Krea-2 + MOSS 双采文生图、MOSS-Image SFT 文生图、MiniMax H3 首尾帧有声视频、MiniMax H3 多参考图有声视频），放行 ComfyUI 官方核心节点与结构化 JSON 输入；支持本地文件、远程 URL 与 PNG/A1111 元数据导入、**已发布工作流打包导出与版本冲突处理**，以及**工作流检查器弹窗**一键向模型库移交依赖补齐；所有真实模型与工作流均经过「校验 → 审核 → 真实 GPU 冒烟 → 验收 → 发布」向导，防止误烧算力。
-- **双源作品库、CloudFlare-ImgBed 图床与存储治理**：在「作品」页可直接切换管理 Studio 本地作品与 Google Drive 原生 ComfyUI 产出（`native-comfy/output`），支持**提示词检索**、**批量 ZIP 下载**、**去元数据隐私下载**（记忆分体按钮）与全屏缩放/平移浏览；原生集成 **CloudFlare-ImgBed 图床**（支持 R2 / S3 / Telegram / WebDAV / Discord / Hugging Face 等通道），可将本地及原生作品上传托管并安全卸载本地副本，配合**本地存储治理**面板按需释放宿主机磁盘与维护 SQLite。
+- **双源作品库、CloudFlare-ImgBed 图床与存储治理**：在「作品」页可直接切换管理 Studio 本地作品与 Google Drive 原生 ComfyUI 产出（`native-comfy/output`），支持**提示词检索**、**参考图 / 反推快捷分体按钮**、**批量 ZIP 下载**、**去元数据隐私下载**（记忆分体按钮）与全屏缩放/平移浏览；原生集成 **CloudFlare-ImgBed 图床**（支持 R2 / S3 / Telegram / WebDAV / Discord / Hugging Face 等通道），可将本地及原生作品上传托管并安全卸载本地副本，配合**本地存储治理**面板按需释放宿主机磁盘与维护 SQLite。
 
 ### GPU 实例调度、容灾与多账号治理
 
@@ -46,7 +46,7 @@ Colab GPU Studio 是一个自托管的 ComfyUI 与 Google Colab 算力创作工�
 
 ### 权威 CU 账本、实时告警与两道熔断
 
-- **双轴趋势与多维度下钻分析**：按工作台本地时区（默认 `Asia/Shanghai`）以 Google 账号实时余额变动为权威基准，统计今日扣费与历史累计，提供**每日 CU 消耗 + 生图数量双轴平滑面积图**、**按账号 / GPU 维度多序列对比/堆叠拆解与下钻**，支持零 CU 记录筛选及单轮任务与空闲待机精确拆解。
+- **动态 GPU 费率、双轴趋势与多维度下钻分析**：按工作台本地时区（默认 `Asia/Shanghai`）以 Google 账号实时余额变动为权威基准，基于历史结算账单自动计算**动态 GPU 小时费率**并联动各算力选择器，统计今日扣费与历史累计，提供**每日 CU 消耗 + 生图数量双轴平滑面积图**、**按账号 / GPU 维度多序列对比/堆叠拆解与下钻**，支持零 CU 记录筛选及单轮任务与空闲待机精确拆解。
 - **实时遥测与 Telegram Bot 分级推送**：算力页集中展示运行中实例的 GPU / VRAM / 系统内存 / VFS 缓存 / 磁盘余量与多账号余额；内置 **Telegram Bot 推送通知**，按 **P0（高危止损与凭据失效）/ P1（长耗时运维、抢卡、自动恢复、域转移与模型传输）/ P2（任务产出与每日 CU 简报）** 三级控制事件订阅并记录投递历史。
 - **极简两道真熔断**：直接在网页配置并持久化，取代旧版分散的静态预算门禁：
   - **今日总上限（温和熔断）**：当日实扣达到上限后拒绝新任务；正在执行的创作任务改为完成后即释放，原生会话进入排空模式等待队列与同步完成后释放。
@@ -88,7 +88,7 @@ docker compose pull
 docker compose up -d --no-build
 ```
 
-- **镜像地址与标签**：`docker-compose.example.yml` 未指定 `STUDIO_IMAGE` 时默认拉取发布版本 `ghcr.io/naoya666/colab-comfy-studio:v0.3.3`，避免正式安装跟随 `:latest` 开发分支滚动。如需锁定到具体提交或不可变摘要，可在 `.env` 中显式指定 `STUDIO_IMAGE` 为 `:sha-<7位提交SHA>` 或 `@sha256:...`（单架构镜像可指定 `:sha-<7位提交SHA>-amd64` / `-arm64`；如需跟随 `main` 开发分支可设为 `:latest`）。
+- **镜像地址与标签**：`docker-compose.example.yml` 未指定 `STUDIO_IMAGE` 时默认拉取发布版本 `ghcr.io/naoya666/colab-comfy-studio:v0.4.0`，避免正式安装跟随 `:latest` 开发分支滚动。如需锁定到具体提交或不可变摘要，可在 `.env` 中显式指定 `STUDIO_IMAGE` 为 `:sha-<7位提交SHA>` 或 `@sha256:...`（单架构镜像可指定 `:sha-<7位提交SHA>-amd64` / `-arm64`；如需跟随 `main` 开发分支可设为 `:latest`）。
 - **GHCR 权限提示**：若拉取时提示 `unauthorized` / `denied`，说明该镜像包在 GitHub Packages 中为私有状态——仓库管理员可在 GitHub `Packages → colab-comfy-studio → Package settings` 将可见性设为 **Public** 以支持免登录拉取，或使用含 `read:packages` 权限的 PAT 登录：`echo <GITHUB_PAT> | docker login ghcr.io -u <GitHub用户名> --password-stdin`。
 
 启动后访问 `http://127.0.0.1:8788`，使用 `.env` 中的 `STUDIO_PASSWORD` 登录：
@@ -202,7 +202,7 @@ uv run python scripts/offline_server.py --port 18788
 
 | 变量 | 默认值 | 说明 |
 | --- | --- | --- |
-| `STUDIO_IMAGE` | `ghcr.io/naoya666/colab-comfy-studio:v0.3.3` | Docker Compose 使用的镜像地址与标签，默认固定到 `v0.3.3`，也可按需覆盖为特定提交或摘要 |
+| `STUDIO_IMAGE` | `ghcr.io/naoya666/colab-comfy-studio:v0.4.0` | Docker Compose 使用的镜像地址与标签，默认固定到 `v0.4.0`，也可按需覆盖为特定提交或摘要 |
 | `SITE_URL` | `http://localhost:8788` | 工作台外部访问地址，需与 Google OAuth / OIDC 回调域一致 |
 | `STUDIO_PASSWORD` | `init_env.py` 自动生成 | Web 工作台登录密码 |
 | `STUDIO_SESSION_TTL_SECONDS` | `43200` | 浏览器登录会话有效期（秒，范围 `300..2592000`，默认 12 小时） |
@@ -242,7 +242,7 @@ docker compose exec api alembic upgrade head
 ```
 
   - **PostgreSQL**：请使用 `pg_dump -Fc`。
-- **云端镜像升级（推荐）**：从 `v0.3.2` 升级时，先在 `.env` 中将 `STUDIO_IMAGE` 设置为 `ghcr.io/naoya666/colab-comfy-studio:v0.3.3`。之前复制的 `docker-compose.yml` 可能仍默认使用旧镜像。然后拉取目标版本并启动服务，涉及表结构更新时执行数据库迁移。
+- **云端镜像升级（推荐）**：从 `v0.3.3` 或更早版本升级时，先在 `.env` 中将 `STUDIO_IMAGE` 设置为 `ghcr.io/naoya666/colab-comfy-studio:v0.4.0`。之前复制的 `docker-compose.yml` 可能仍默认使用旧镜像。然后拉取目标版本并启动服务，涉及表结构更新时执行数据库迁移。详见 [v0.4.0 更新说明](docs/RELEASE_NOTES_0.4.0.md)。
 
 ```bash
 docker compose pull
@@ -300,7 +300,7 @@ uv run python scripts/verify_offline.py
 | **算力、调度与容灾** | [GPU 实例三域隔离与创作池复用](docs/specs/GPU_INSTANCE_ISOLATION_AND_REUSE.md) · [显式跨域名实例转移](docs/specs/GPU_INSTANCE_DOMAIN_TRANSFER.md) · [主动保活与 L0–L3 自动恢复](docs/specs/GPU_AUTO_RECOVERY.md) · [CU 统计与熔断设计](docs/cu-accounting-and-fuse-redesign.md) · [Colab MCP 运行时协议](docs/RUNTIME_PROTOCOL.md) |
 | **原生 ComfyUI 与模型库** | [原生 ComfyUI 部署与验收](docs/NATIVE_COMFYUI.md) · [离线工作区管理](docs/specs/NATIVE_COMFYUI_WORKSPACE_MANAGER.md) · [自定义节点持久化](docs/CUSTOM_NODES_PERSISTENCE.md) · [统一模型库说明](docs/model-library-phase3.md) · [原生重启与断点续传](docs/specs/NATIVE_COMFYUI_RESTART.md) · [启动优化 V1](docs/specs/NATIVE_COMFYUI_STARTUP_OPTIMIZATION.md) · [启动优化 V2](docs/specs/NATIVE_COMFYUI_STARTUP_OPTIMIZATION_V2.md) |
 | **API 接入** | [Studio API 调用文档](docs/API调用文档.md) · [创作 API 文档](docs/CREATION_API.md) · [Python 调用示例](docs/examples/studio_api_example.py) |
-| **安全与参考** | [安全说明](SECURITY.md) · [演示说明与截图](docs/DEMO.md) · [真实 GPU 验证清单](docs/REAL_GPU_VALIDATION.md) |
+| **安全与参考** | [v0.4.0 更新说明](docs/RELEASE_NOTES_0.4.0.md) · [安全说明](SECURITY.md) · [演示说明与截图](docs/DEMO.md) · [真实 GPU 验证清单](docs/REAL_GPU_VALIDATION.md) |
 
 ---
 
