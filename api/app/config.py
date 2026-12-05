@@ -46,6 +46,17 @@ class Settings(BaseSettings):
     allowed_hosts: list[str] = []
     studio_api_token: str = ""
     creation_comfy_url: str = ""
+    native_comfy_connection_mode: str = ""
+    studio_internal_relay_port: int = Field(default=18789, ge=0, le=65535)
+    studio_internal_relay_url: str = ""
+
+    @field_validator("studio_internal_relay_port")
+    @classmethod
+    def validate_relay_port(cls, port: int) -> int:
+        if 0 < port < 1024:
+            raise ValueError("STUDIO_INTERNAL_RELAY_PORT must be zero or at least 1024")
+        return port
+
     native_comfy_url: str = ""
     native_comfy_backend_url: str = ""
     native_comfy_idle_minutes: int = Field(default=120, ge=1)

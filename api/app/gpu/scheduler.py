@@ -9,6 +9,7 @@ import logging
 import os
 import time
 import uuid
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Any, Callable
 
@@ -459,6 +460,11 @@ class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin, SchedulerRevers
             "create_attempts": 0,
             "deadline_epoch": deadline,
         }
+        if (job.get("snapshot") or {}).get("native_comfy"):
+            from .native_connection import resolve_lease_connection_mode
+
+            payload.update(native_comfy=True, native_connection_mode=resolve_lease_connection_mode(job),
+                           native_bootstrap_job_id=job["id"], domain_generation=0)
         if job.get("generation_timeouts"):
             payload["generation_timeouts"] = True
         for key in ("instance_id", "account_id", "drive_account_id", "attempt_id", "hard_deadline_at"):
@@ -909,7 +915,18 @@ class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin, SchedulerRevers
             code = str((saved_diag or {}).get("error_code") or "gpu_create_failed") if isinstance(saved_diag, dict) else "gpu_create_failed"
             details = {**saved_diag, "reconciling": False} if isinstance(saved_diag, dict) else None
             return self._begin_failure(job, code, saved_err, error_details=details)
-        job = self._sample_allocation_baseline(job, lease)
+        from .native_connection import SSH, resolve_lease_connection_mode
+
+        ssh_version = None
+        if resolve_lease_connection_mode(job) == SSH:
+            from . import native_admission
+
+            try:
+                ssh_version = native_admission.verify_live(self.store, job["owner_id"], job.get("account_id"))
+            except APIError as exc:
+                return self._begin_failure(job, exc.code, exc.message)
+        else:
+            job = self._sample_allocation_baseline(job, lease)
         try:
             self._check_cu(job)
         except APIError as exc:
@@ -935,12 +952,28 @@ class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin, SchedulerRevers
                 operation_done=False, allocation_reconciliation=None,
                 last_create_diagnostics=None, last_create_failed_at=None, last_create_error=None,
             )
-        lease = self._update(
-            "leases",
-            lease["id"],
-            attempt_patch,
-            job.get("owner_id"),
-        )
+        if ssh_version is not None:
+            with self.db_store.dispatch_lock() as acquired:
+                if not acquired:
+                    return job
+                current = self._get("jobs", job["id"], job["owner_id"])
+                live = self._get("leases", lease["id"], job["owner_id"])
+                if (not current or current.get("cancel_requested") or current.get("state") != "allocating"
+                        or current.get("account_id") != job.get("account_id") or resolve_lease_connection_mode(current) != SSH
+                        or not live or resolve_lease_connection_mode(live) != SSH or live.get("state") != "creating" or live.get("force_stop")):
+                    return current or job
+                try:
+                    sample = native_admission.recheck_live(self.store, job["owner_id"], job["account_id"], ssh_version)
+                except APIError as exc:
+                    return self._begin_failure(job, exc.code, exc.message)
+                if job.get("ccu_before") is None and attempts == 1:
+                    job = self._update("jobs", job["id"], {
+                        "ccu_before": sample["balance"], "ccu_before_at": sample["sampled_at"],
+                        "ccu_before_source": "google_balance",
+                    }, job["owner_id"])
+                lease = self._update("leases", lease["id"], attempt_patch, job["owner_id"])
+        else:
+            lease = self._update("leases", lease["id"], attempt_patch, job.get("owner_id"))
         t_create = time.monotonic()
         try:
             handle = provider.create(spec, lease["request_id"], job["id"], lease["runtime_id"])
@@ -1200,6 +1233,70 @@ class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin, SchedulerRevers
             **job_deadline_patch,
         )
 
+    def _record_native_ssh_probe(self, job, lease, result):
+        from .native_connection import NativeProbe, NativeSshSessionRef
+        from .native_ssh import MISMATCH, MISSING, STALE, normalize_host_keys
+
+        keys = result.get("ssh_host_pubkeys")
+        if not keys:
+            return job, lease, MISSING
+        try:
+            keys = normalize_host_keys(keys)
+        except ValueError:
+            return job, lease, MISMATCH
+        ref = NativeSshSessionRef.from_lease(lease)
+        if result.get("execution_id") != job.get("execution_id") or not ref or ref.native_bootstrap_job_id != job["id"]:
+            return job, lease, STALE
+        owner = job["owner_id"]
+        with self.db_store.dispatch_lock() as acquired:
+            if not acquired:
+                return job, lease, NativeProbe("pending")
+            current = self._get("leases", ref.lease_id, owner)
+            fresh_job = self._get("jobs", job["id"], owner)
+            if (not current or NativeSshSessionRef.from_lease(current) != ref or current.get("force_stop")
+                    or not fresh_job or fresh_job.get("state") != "running" or fresh_job.get("cancel_requested")
+                    or fresh_job.get("execution_id") != result.get("execution_id")):
+                return job, lease, STALE
+            pinned = current.get("ssh_host_pubkeys")
+            if pinned and pinned != keys:
+                return job, lease, MISMATCH
+            if not pinned:
+                current = self._update("leases", ref.lease_id, {"ssh_host_pubkeys": keys}, owner)
+            job_patch: dict[str, Any] = {}
+            if fresh_job.get("native_proxy_wait_started") is None:
+                job_patch.update({
+                    "stage": "native_tunnel",
+                    "native_proxy_wait_started": self.clock(),
+                    "worker_timings": result.get("timings") or fresh_job.get("worker_timings"),
+                })
+            if "artifacts" in result and isinstance(result["artifacts"], list) and fresh_job.get("native_completed_artifacts") is None:
+                job_patch["native_completed_artifacts"] = result["artifacts"]
+            elif "outputs" in result and isinstance(result["outputs"], list) and fresh_job.get("native_completed_outputs") is None:
+                cached_outputs = []
+                for output in result["outputs"]:
+                    if not isinstance(output, dict):
+                        continue
+                    item = dict(output)
+                    content = item.get("content")
+                    if isinstance(content, (bytes, bytearray)):
+                        item["content"] = base64.b64encode(bytes(content)).decode("ascii")
+                        item["content_encoding"] = "base64"
+                    cached_outputs.append(item)
+                job_patch["native_completed_outputs"] = cached_outputs
+            if job_patch:
+                fresh_job = self._update("jobs", job["id"], job_patch, owner)
+        return fresh_job, current, None
+
+    def _fail_native_ssh(self, job, lease, code, message, *, last_error=None):
+        from .native import close_ssh_session
+
+        last_error = last_error or job.get("native_ssh_last_error")
+        details = {"last_error_code": last_error} if last_error else None
+        failed = self._begin_failure(job, code, message, error_details=details)
+        if lease:
+            close_ssh_session(lease)
+        return failed
+
     def _begin_failure(
         self,
         job: dict,
@@ -1455,7 +1552,13 @@ class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin, SchedulerRevers
         if self._provider_name(job) == "colab" and job.get("creation_fingerprint") and job.get("instance_id"):
             self._update("instances", job["instance_id"], {"creation_runtime": None}, job["owner_id"])
         if (job.get("snapshot") or {}).get("native_comfy"):
-            lease = self._update("leases", lease["id"], {"native_comfy": True}, job["owner_id"])
+            from .native_connection import resolve_lease_connection_mode
+
+            patch = {"native_comfy": True, "native_connection_mode": resolve_lease_connection_mode(job),
+                     "native_bootstrap_job_id": job["id"], "domain_generation": lease.get("domain_generation") or 0}
+            if lease.get("native_bootstrap_job_id") != job["id"]:
+                patch.update(ssh_host_pubkeys=None, native_ready=False)
+            lease = self._update("leases", lease["id"], patch, job["owner_id"])
         try:
             from .model_download_priority import get_model_download_priority
 
@@ -1665,26 +1768,40 @@ class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin, SchedulerRevers
         if not lease:
             return self._begin_failure(job, "gpu_lease_missing", "GPU lease is missing")
         t_poll0 = time.monotonic()
-        try:
-            executor_job = {
-                **job,
-                "deadline_epoch": job.get("deadline_epoch")
-                if job.get("deadline_epoch") is not None
-                else lease.get("deadline_epoch"),
-            }
-            result = self._executor(job).poll(self._lease_handle(lease), executor_job)
-        except Exception as exc:
-            from .mcp import MCPTransient
+        from .native_connection import SSH, resolve_lease_connection_mode
 
-            if self._provider_name(job) == "colab":
-                from .native import record_runtime_check_hint
+        if (resolve_lease_connection_mode(lease) == SSH and lease.get("ssh_host_pubkeys")
+                and job.get("native_proxy_wait_started") is not None
+                and lease.get("native_bootstrap_job_id") == job["id"]
+                and (job.get("native_completed_artifacts") is not None or job.get("native_completed_outputs") is not None)):
+            # The completed control-plane result was already attested for this bootstrap.
+            result = {"state": "completed", "execution_id": job["execution_id"],
+                      "timings": job.get("worker_timings"), "ssh_host_pubkeys": lease["ssh_host_pubkeys"]}
+            if job.get("native_completed_artifacts") is not None:
+                result["artifacts"] = job["native_completed_artifacts"]
+            if job.get("native_completed_outputs") is not None:
+                result["outputs"] = job["native_completed_outputs"]
+        else:
+            try:
+                executor_job = {
+                    **job,
+                    "deadline_epoch": job.get("deadline_epoch")
+                    if job.get("deadline_epoch") is not None
+                    else lease.get("deadline_epoch"),
+                }
+                result = self._executor(job).poll(self._lease_handle(lease), executor_job)
+            except Exception as exc:
+                from .mcp import MCPTransient
 
-                record_runtime_check_hint(self.store, lease["id"], job["owner_id"], now=self.clock())
-            retries = int(job.get('poll_retry_count') or 0) + 1
-            if isinstance(exc, MCPTransient) and retries <= 5:
-                return self._set_state(job, 'running', 'GPU connection interrupted; retry pending',
-                    poll_retry_count=retries, poll_retry_at=self.clock() + min(2**retries, 30))
-            return self._begin_failure(job, "gpu_poll_failed", self._safe_error(exc))
+                if self._provider_name(job) == "colab":
+                    from .native import record_runtime_check_hint
+
+                    record_runtime_check_hint(self.store, lease["id"], job["owner_id"], now=self.clock())
+                retries = int(job.get('poll_retry_count') or 0) + 1
+                if isinstance(exc, MCPTransient) and retries <= 5:
+                    return self._set_state(job, 'running', 'GPU connection interrupted; retry pending',
+                        poll_retry_count=retries, poll_retry_at=self.clock() + min(2**retries, 30))
+                return self._begin_failure(job, "gpu_poll_failed", self._safe_error(exc))
         poll_s = time.monotonic() - t_poll0
         current = self._get("jobs", job["id"], job["owner_id"])
         if current and current.get("cancel_requested") and current.get("error_code") == "CU_BALANCE_FLOOR_REACHED":
@@ -1759,9 +1876,22 @@ class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin, SchedulerRevers
             if (job.get("snapshot") or {}).get("native_comfy"):
                 from app.config import settings
 
-                from .native import model_storage, ready_for
+                from .native import model_storage, probe_ready
                 t_ready0 = time.monotonic()
-                is_ready = ready_for(self.store, job["owner_id"])
+                if resolve_lease_connection_mode(lease) == SSH:
+                    job, lease, failure = self._record_native_ssh_probe(job, lease, result)
+                    if failure:
+                        if failure.status == "pending":
+                            return job
+                        return self._fail_native_ssh(job, lease, failure.error_code, failure.error_message)
+                readiness = probe_ready(self.store, job["owner_id"], lease)
+                is_ready = readiness.status == "ready"
+                if readiness.status == "terminal_error":
+                    return self._fail_native_ssh(
+                        job, lease, readiness.error_code, readiness.error_message, last_error=readiness.last_error_code,
+                    )
+                if readiness.error_code and not is_ready:
+                    job = self._update("jobs", job["id"], {"native_ssh_last_error": readiness.error_code}, job["owner_id"])
                 ready_s = time.monotonic() - t_ready0
                 if not is_ready:
                     logging.getLogger(__name__).info(
@@ -1826,35 +1956,49 @@ class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin, SchedulerRevers
                     lease_ready_patch["drive_account_id"] = pinned_drive.strip()
                 if inherited_idle is not None:
                     lease_ready_patch["idle_deadline_at"] = inherited_idle
-                lease = self._update("leases", lease["id"], lease_ready_patch, job["owner_id"])
-                inst_ready_patch: dict[str, Any] = {
-                    "native_comfy": True,
-                    "native_ready": True,
-                    "native_bootstrap_failed": False,
-                    "native_bootstrap_error": None,
-                    "hard_deadline_at": deadline,
-                }
-                if inherited_idle is not None:
-                    inst_ready_patch["idle_deadline_at"] = inherited_idle
-                inst_cur = None
-                was_transfer_native = False
-                if job.get("instance_id"):
-                    inst_cur = self._get("instances", job["instance_id"], job["owner_id"])
-                    if inst_cur and isinstance(inst_cur.get("transfer_state"), dict):
-                        if inst_cur["transfer_state"].get("phase") == "native_bootstrapping":
-                            was_transfer_native = True
-                            inst_ready_patch["transfer_state"] = {
-                                **inst_cur["transfer_state"],
-                                "phase": "succeeded",
-                                "completed_at": now_ready,
-                                "error_code": None,
-                                "error_message": None,
-                            }
-                updated_inst = self._update("instances", job["instance_id"], inst_ready_patch, job["owner_id"])
-                job = self._update("jobs", job["id"], {
-                    "deadline_epoch": deadline, "hard_deadline_at": deadline,
-                    "native_proxy_wait_started": None,
-                }, job["owner_id"])
+                with ExitStack() as stack:
+                    if resolve_lease_connection_mode(lease) == SSH:
+                        from .native_connection import NativeSshSessionRef
+                        from .native_ssh import session_snapshot
+
+                        if not stack.enter_context(self.db_store.dispatch_lock()):
+                            return job
+                        if not stack.enter_context(self.db_store.admission_lock(timeout=0.5)):
+                            return job
+                        current, deadline_now = session_snapshot(self.store, NativeSshSessionRef.from_lease(lease))
+                        if not current or (deadline_now is not None and self.clock() >= deadline_now):
+                            return job
+                    lease = self._update("leases", lease["id"], lease_ready_patch, job["owner_id"])
+                    inst_ready_patch: dict[str, Any] = {
+                        "native_comfy": True,
+                        "native_ready": True,
+                        "native_bootstrap_failed": False,
+                        "native_bootstrap_error": None,
+                        "hard_deadline_at": deadline,
+                    }
+                    if inherited_idle is not None:
+                        inst_ready_patch["idle_deadline_at"] = inherited_idle
+                    inst_cur = None
+                    was_transfer_native = False
+                    if job.get("instance_id"):
+                        inst_cur = self._get("instances", job["instance_id"], job["owner_id"])
+                        if inst_cur and isinstance(inst_cur.get("transfer_state"), dict):
+                            if inst_cur["transfer_state"].get("phase") == "native_bootstrapping":
+                                was_transfer_native = True
+                                inst_ready_patch["transfer_state"] = {
+                                    **inst_cur["transfer_state"],
+                                    "phase": "succeeded",
+                                    "completed_at": now_ready,
+                                    "error_code": None,
+                                    "error_message": None,
+                                }
+                    updated_inst = self._update("instances", job["instance_id"], inst_ready_patch, job["owner_id"])
+                    job = self._update("jobs", job["id"], {
+                        "deadline_epoch": deadline, "hard_deadline_at": deadline,
+                        "native_proxy_wait_started": None,
+                        "native_completed_artifacts": None,
+                        "native_completed_outputs": None,
+                    }, job["owner_id"])
                 logging.getLogger(__name__).info(
                     "native_run_ready job=%s poll_s=%.3f ready_s=%.3f mark_ready_s=%.3f worker_completed_age_s=%s",
                     job["id"], poll_s, ready_s, time.monotonic() - t_mark0, worker_age_s,
@@ -2880,6 +3024,14 @@ class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin, SchedulerRevers
                 return self._set_state(job, "cancelled", "GPU job cancelled", requested_outcome="cancelled")
         if job.get("state") == "cleanup_pending":
             return self._cleanup(job)
+        if job.get("state") == "running" and job.get("native_proxy_wait_started") is not None:
+            from .native_connection import SSH, resolve_lease_connection_mode, startup_deadline
+            from .native_ssh import TIMEOUT
+
+            if resolve_lease_connection_mode(job) == SSH:
+                lease = self._lease(job)
+                if lease and self.clock() >= startup_deadline(job, lease):
+                    return self._fail_native_ssh(job, lease, TIMEOUT.error_code, TIMEOUT.error_message)
         if self._expired(job) and job.get("state") not in {
             "queued",
             "validating",
@@ -2888,6 +3040,11 @@ class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin, SchedulerRevers
             "cleanup_pending",
         }:
             if (job.get("snapshot") or {}).get("native_comfy") and job.get("stage") == "native_tunnel":
+                from .native_connection import SSH, resolve_lease_connection_mode
+                from .native_ssh import TIMEOUT
+
+                if resolve_lease_connection_mode(job) == SSH:
+                    return self._fail_native_ssh(job, self._lease(job), TIMEOUT.error_code, TIMEOUT.error_message)
                 return self._begin_failure(job, "native_proxy_unready", "原生代理健康检查超时：请检查 named tunnel、Access Service Auth 策略、service token 以及内部服务路由")
             return self._begin_failure(job, "gpu_timeout", "GPU job exceeded its runtime limit")
         state = job.get("state")
@@ -3179,7 +3336,14 @@ class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin, SchedulerRevers
             and job.get("cleanup_final_state") == "failed"
         ):
             cancel_patch["cleanup_final_state"] = "cancelled"
-        return self._update("jobs", job_id, cancel_patch, owner_id)
+        cancelled = self._update("jobs", job_id, cancel_patch, owner_id)
+        if (cancelled.get("snapshot") or {}).get("native_comfy"):
+            from .native import close_ssh_session
+
+            lease = self._lease(cancelled)
+            if lease and not lease.get("native_ready"):
+                close_ssh_session(lease)
+        return cancelled
 
     def stop(self, owner_id: str) -> dict:
         count = 0

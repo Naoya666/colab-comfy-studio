@@ -273,6 +273,7 @@ def test_native_admission_idempotent_across_restart_and_gpu_switch(proxy, monkey
     repo.create("accounts", "owner", {"account_id": "account", "enabled": True, "allow_allocation": True, "connected": True}, record_id="account")
     monkeypatch.setattr(native.GpuConfig, "from_env", lambda: GpuConfig(real_enabled=True, unit_rate=0.01))
     monkeypatch.setattr(native, "secret_file", lambda name: "test-secret")
+    monkeypatch.setenv("NATIVE_COMFY_CONNECTION_MODE", "cloudflare_tunnel")
     monkeypatch.setenv("NATIVE_COMFY_COMMIT", "a" * 40)
     body = {"account_id": "account", "spec": {"key": {"variant": "VARIANT_GPU", "accelerator": "T4", "shape": "SHAPE_STANDARD"}}, **timeouts}
     job = native.admit(repo, "owner", body, "native-start")

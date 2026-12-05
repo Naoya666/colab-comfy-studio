@@ -145,3 +145,25 @@ export function sourceLabel(source: string | undefined): string {
       return '未配置';
   }
 }
+
+export type NativeConnectionMode = 'native_ssh' | 'cloudflare_tunnel';
+export type NativeAccountEligibility = Record<string, { eligible: boolean; reason_code: string | null }>;
+
+export const nativeConnectionLabel: Record<NativeConnectionMode, string> = {
+  native_ssh: 'Native SSH',
+  cloudflare_tunnel: 'Cloudflare Tunnel',
+};
+
+export function nativeSetupStepIds(mode: NativeConnectionMode) {
+  return mode === 'native_ssh' ? [1, 4, 5] as const : [1, 2, 3, 4, 5] as const;
+}
+
+export function nativeAccountReason(code: string | null | undefined): string {
+  switch (code) {
+    case 'NATIVE_SSH_CLI_REQUIRED': return '需要 Colab CLI 隧道授权';
+    case 'NATIVE_SSH_CU_REQUIRED': return 'CU 余额已用尽，请补充 CU';
+    case 'NATIVE_SSH_CU_UNVERIFIED': return 'CU 余额未确认，请刷新余额';
+    case 'NATIVE_SSH_ACCOUNT_NOT_READY': return 'Colab 或 Drive 尚未就绪';
+    default: return '';
+  }
+}

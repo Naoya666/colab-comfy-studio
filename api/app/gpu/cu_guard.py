@@ -167,7 +167,10 @@ class CuGuardService:
         self.filter_accounts(state, available)
 
     def enforce(self, owner):
-        """Persist stop/drain requests for the normal, confirmation-based cleanup paths."""
+        """Persist stop/drain requests before notifying the SSH owner."""
+        from .native_connection import SSH, NativeSshSessionRef, resolve_lease_connection_mode
+
+        disconnected = []
         with self.repo.store.dispatch_lock() as dispatch, self.repo.store.admission_lock() as acquired:
             if not dispatch or not acquired:
                 return False
@@ -222,11 +225,15 @@ class CuGuardService:
                         or data.get("native_comfy")
                         or (lease and (lease.data or {}).get("native_comfy"))
                     )
+                    lease_data = self.repo._row(lease) if lease and lease.owner_id == owner and lease.state != "deleted" else None
+                    ssh_drain = resolve_lease_connection_mode(lease_data) == SSH
+                    if forced and lease_data and NativeSshSessionRef.from_lease(lease_data) and not lease_data.get("force_stop"):
+                        disconnected.append(lease_data)
                     if data.get("cu_fuse") == level:
                         inst_patch = {}
                         if native and not data.get("native_draining"):
                             inst_patch["native_draining"] = True
-                        if not forced and instance.state == "retained_idle":
+                        if not forced and not ssh_drain and instance.state == "retained_idle":
                             instance.state = "releasing"
                             inst_patch.update(state="releasing", cu_fuse_previous_state="retained_idle")
                         if forced and instance.state not in {"releasing", "cleanup_pending", "quarantined"}:
@@ -270,7 +277,7 @@ class CuGuardService:
                                 job.version += 1
                     if native:
                         patch["native_draining"] = True
-                    if forced or instance.state == "retained_idle":
+                    if forced or (not ssh_drain and instance.state == "retained_idle"):
                         patch["cu_fuse_previous_state"] = data.get("cu_fuse_previous_state", instance.state)
                         if instance.state not in {"cleanup_pending", "quarantined"}:
                             instance.state = "releasing"
@@ -304,6 +311,11 @@ class CuGuardService:
                         dedupe_key=f"cu_fuse_inst:{level}:{instance.id}",
                         now=self.clock(),
                     )
+        if disconnected:
+            from .native import close_ssh_session
+
+            for lease in disconnected:
+                close_ssh_session(lease)
         return True
 
     @staticmethod

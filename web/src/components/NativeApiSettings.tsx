@@ -1,3 +1,4 @@
+import { nativeAccountReason, type NativeAccountEligibility } from '../lib/native-setup';
 import { useRef, useState, type FormEvent } from 'react';
 import { apiFetch, apiMessage, type CuAccount } from '../lib/gpu-api';
 import { countDistinctDriveAccounts } from '../lib/allocation-retry-copy';
@@ -78,7 +79,9 @@ function parseOriginsInput(text: string): string[] {
   return text.split(/[\n,]+/).map(item => item.trim()).filter(Boolean);
 }
 
-export function NativeApiSettings({ accounts, balances }: { accounts: GpuAccount[]; balances?: CuAccount[] }) {
+export function NativeApiSettings({ accounts, balances, sshEligibility }: {
+  accounts: GpuAccount[]; balances?: CuAccount[]; sshEligibility?: NativeAccountEligibility;
+}) {
   const dialog = useRef<HTMLDialogElement>(null);
   const [data, setData] = useState<ApiSettings>();
   const [savedAuthMode, setSavedAuthMode] = useState<AuthMode>('strict');
@@ -215,6 +218,7 @@ export function NativeApiSettings({ accounts, balances }: { accounts: GpuAccount
   const revokedKeys = (data?.keys || []).filter(key => Boolean(key.revoked_at));
   const accessUnsaved = Boolean(policy && (policy.auth_mode !== savedAuthMode || (policy.listen_port ?? null) !== savedPort));
   const configuredAccounts = accounts.filter(account => {
+    if (sshEligibility && !sshEligibility[account.account_id]?.eligible) return false;
     if (account.archived || account.enabled === false || account.allow_allocation === false) return false;
     if (account.authorization?.colab?.connected === false) return false;
     if (account.authorization?.drive && account.authorization.drive.connected === false) return false;
@@ -407,7 +411,7 @@ export function NativeApiSettings({ accounts, balances }: { accounts: GpuAccount
           <label className="field">实例未启动时
             <select value={String(policy.auto_start)} onChange={event => changePolicy({ auto_start: event.target.value === 'true' })}>
               <option value="false">直接报错</option>
-              <option value="true">收到授权的生成请求时自动启动</option>
+              <option value="true" disabled={Boolean(sshEligibility && configuredAccounts.length === 0)}>收到授权的生成请求时自动启动</option>
             </select>
           </label>
           {policy.auto_start && (() => {
@@ -430,13 +434,17 @@ export function NativeApiSettings({ accounts, balances }: { accounts: GpuAccount
                   }}
                 >
                   <AccountSelectOptions
-                    accounts={configuredAccounts.map(account => ({ ...account, keyId: account.account_id }))}
+                    accounts={(sshEligibility ? accounts.filter(account => !account.archived) : configuredAccounts).map(account => ({
+                      ...account, keyId: account.account_id,
+                      disabled: Boolean(sshEligibility && !sshEligibility[account.account_id]?.eligible),
+                      statusSuffix: nativeAccountReason(sshEligibility?.[account.account_id]?.reason_code),
+                    }))}
                     eligibleCount={configuredAccounts.length}
                     selectedAccountId={effectiveAccountId}
                     selectedStrategy={strategy}
                     defaultStrategy={DEFAULT_GPU_ACCOUNT_STRATEGY}
                     balances={balances}
-                    invalidAccountLabel={invalidAccountBinding ? `${accounts.find(account => account.account_id === policy.account_id)?.alias || policy.account_id}（不可用）` : null}
+                    invalidAccountLabel={invalidAccountBinding && !sshEligibility ? `${accounts.find(account => account.account_id === policy.account_id)?.alias || policy.account_id}（不可用）` : null}
                     forceShowAutoOption={!effectiveAccountId && configuredAccounts.length === 0}
                   />
                 </select>
@@ -466,7 +474,7 @@ export function NativeApiSettings({ accounts, balances }: { accounts: GpuAccount
               onChange={event => changePolicy({ max_runtime_minutes: Number(event.target.value) })} />
           </label>
           <p className="muted small">这些设置用于 API 新启动的会话。生成和同步完成后开始计算空闲时间。到期后停止接收新任务。</p>
-          <button className="button" disabled={pending || (policy.auto_start && (!policy.gpu || (!policy.account_id && configuredAccounts.length === 0)))}>保存接入与启动设置</button>
+          <button className="button" disabled={pending || (policy.auto_start && (!policy.gpu || invalidAccountBinding || configuredAccounts.length === 0))}>保存接入与启动设置</button>
         </form>
 
         {isStrictMode ? (

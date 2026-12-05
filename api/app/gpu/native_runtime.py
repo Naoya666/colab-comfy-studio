@@ -482,7 +482,7 @@ def heal_cycle(
     # 1. cloudflared tunnel supervision (L1)
     tunnel_pid = state.get("tunnel_pid")
     tunnel_start_id = state.get("tunnel_start_id")
-    if not proc_alive(tunnel_pid, tunnel_start_id, proc_root=proc_root):
+    if state.get("connection_mode") != "native_ssh" and not proc_alive(tunnel_pid, tunnel_start_id, proc_root=proc_root):
         recent = _prune(status["history"]["tunnel"], now)
         status["history"]["tunnel"] = recent
         if len(recent) < TUNNEL_MAX_RESTARTS and state.get("tunnel_binary"):
@@ -1127,6 +1127,27 @@ def _stop_startup_process(process):
         process.wait(timeout=5)
 
 
+def ssh_host_public_keys(directory=Path("/etc/ssh")):
+    supported = {"ssh-ed25519", "ssh-rsa", "ecdsa-sha2-nistp256", "ecdsa-sha2-nistp384", "ecdsa-sha2-nistp521"}
+    keys = []
+    size = 0
+    for path in sorted(directory.glob("ssh_host_*_key.pub")):
+        try:
+            with path.open("rb") as handle:
+                fields = handle.read(4097).decode("ascii").split()
+        except (OSError, UnicodeError):
+            continue
+        if len(fields) < 2 or fields[0] not in supported:
+            continue
+        key = " ".join(fields[:2])
+        if size + len(key) <= 4096:
+            keys.append(key)
+            size += len(key)
+            if len(keys) == 4:
+                break
+    return keys
+
+
 def run(root, payload, stages):
     import runtime_worker as worker
     try:
@@ -1163,6 +1184,8 @@ def run(root, payload, stages):
             applied_flags[flag_name] = os.environ[flag_name]
 
     secret = payload["native_secrets"]
+    connection_mode = secret.get("connection_mode", "cloudflare_tunnel")
+    use_cloudflare = connection_mode == "cloudflare_tunnel"
     ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
     with worker._file_lock(ROOT / ".bootstrap.lock"):
         mode = secret.get("model_storage_mode", "drive_mount")
@@ -1171,6 +1194,8 @@ def run(root, payload, stages):
         marker = ROOT / "state.json"
         if marker.exists():
             state = json.loads(marker.read_text())
+            if state.get("connection_mode", "cloudflare_tunnel") != connection_mode:
+                raise RuntimeError("Native ComfyUI connection mode differs; stop the old service first")
             if state.get("model_storage_mode", "drive_mount") != mode:
                 raise RuntimeError("Native model storage differs; stop the old instance first")
             if state.get("commit") != commit:
@@ -1191,7 +1216,8 @@ def run(root, payload, stages):
                 if boot_pool is not None:
                     apt_future = boot_pool.submit(_install_system_apt, worker)
                     rclone_future = boot_pool.submit(install_rclone, ROOT, worker)
-                    cloudflared_future = boot_pool.submit(install_cloudflared, ROOT, worker)
+                    if use_cloudflare:
+                        cloudflared_future = boot_pool.submit(install_cloudflared, ROOT, worker)
                     comfy_future = boot_pool.submit(_ensure_comfy_checkout, comfy, commit, worker)
                     index_future = boot_pool.submit(_index_models, secret, worker) if not local else None
                     # rclone + rclone.conf are enough for plugins_restore and env-cache; hide apt-get + FUSE mount
@@ -1211,7 +1237,8 @@ def run(root, payload, stages):
                 else:
                     _install_system_apt(worker)
                     install_rclone(ROOT, worker)
-                    install_cloudflared(ROOT, worker)
+                    if use_cloudflare:
+                        install_cloudflared(ROOT, worker)
                     stages.start("native_drive")
                     if not local:
                         _index_models(secret, worker)
@@ -1371,19 +1398,21 @@ def run(root, payload, stages):
                     if failed:
                         raise RuntimeError("Custom node load failed: " + "; ".join(failed)[-2000:])
                     stages.start("native_tunnel")
-                    if cloudflared_future is not None:
-                        binary = cloudflared_future.result()
-                    else:
-                        binary = shutil.which("cloudflared") or str(ROOT / "cloudflared")
-                    tunnel_file = ROOT / "tunnel.token"
-                    _write_secret(tunnel_file, secret["tunnel_token"])
-                    with (ROOT / "tunnel.log").open("ab") as log:
-                        tunnel = subprocess.Popen(
-                            [binary, "tunnel", "--no-autoupdate", "--protocol", "http2", "--metrics", TUNNEL_METRICS_ADDR, "run", "--token-file", str(tunnel_file)],
-                            stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
-                        )
-                        startup.callback(_stop_startup_process, tunnel)
-                    wait_for_tunnel(tunnel)
+                    tunnel = binary = None
+                    if use_cloudflare:
+                        if cloudflared_future is not None:
+                            binary = cloudflared_future.result()
+                        else:
+                            binary = shutil.which("cloudflared") or str(ROOT / "cloudflared")
+                        tunnel_file = ROOT / "tunnel.token"
+                        _write_secret(tunnel_file, secret["tunnel_token"])
+                        with (ROOT / "tunnel.log").open("ab") as log:
+                            tunnel = subprocess.Popen(
+                                [binary, "tunnel", "--no-autoupdate", "--protocol", "http2", "--metrics", TUNNEL_METRICS_ADDR, "run", "--token-file", str(tunnel_file)],
+                                stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
+                            )
+                            startup.callback(_stop_startup_process, tunnel)
+                        wait_for_tunnel(tunnel)
                     (ROOT / "heartbeat").write_text(str(time.time()))
                     (ROOT / "watchdog.py").write_text(WATCHDOG)
                     with (ROOT / "watchdog.log").open("ab") as log:
@@ -1411,7 +1440,7 @@ def run(root, payload, stages):
                                 }
                         except (OSError, ValueError):
                             pass
-                    tunnel_start_id = worker._process_metadata(tunnel.pid)["start_id"]
+                    tunnel_start_id = worker._process_metadata(tunnel.pid)["start_id"] if tunnel else None
                     comfy_start_id = worker._process_metadata(process.pid)["start_id"]
                     try:
                         watchdog_start_id = worker._process_metadata(watchdog.pid)["start_id"]
@@ -1425,9 +1454,10 @@ def run(root, payload, stages):
                         "comfy_cwd": str(comfy),
                         "venv_dir": str(venv_dir),
                         "venv_isolated": True,
-                        "tunnel_pid": tunnel.pid,
+                        "tunnel_pid": tunnel.pid if tunnel else None,
                         "tunnel_start_id": tunnel_start_id,
                         "tunnel_binary": binary,
+                        "connection_mode": connection_mode,
                         "watchdog_pid": watchdog.pid,
                         "watchdog_start_id": watchdog_start_id,
                         "env_cache_uploader_pid": uploader_pid,
@@ -1446,5 +1476,9 @@ def run(root, payload, stages):
         stages.end()
         report = root / "outputs" / "native-ready.json"
         report.parent.mkdir(exist_ok=True)
-        report.write_text(json.dumps({"native_comfy": True, "commit": commit, "stage_seconds": stages.timings}))
+        evidence = {"native_comfy": True, "commit": commit, "stage_seconds": stages.timings,
+                    "connection_mode": connection_mode}
+        if not use_cloudflare:
+            evidence["ssh_host_pubkeys"] = ssh_host_public_keys()
+        report.write_text(json.dumps(evidence))
         return [{"filename": report.name, "path": str(report.relative_to(root)), "mime": "application/json", "size": report.stat().st_size}]

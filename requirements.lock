@@ -13,6 +13,8 @@ anyio==4.16.0
     #   httpx
     #   starlette
     #   watchfiles
+asyncssh==2.24.2
+    # via colab-gpu-studio
 attrs==26.1.0 ; python_full_version >= '3.12'
     # via
     #   jsonschema
@@ -36,6 +38,7 @@ colorama==0.4.6 ; python_full_version >= '3.12' and sys_platform == 'win32'
     # via typer
 cryptography==51.0.0
     # via
+    #   asyncssh
     #   colab-gpu-studio
     #   google-auth
     #   secretstorage
@@ -208,6 +211,7 @@ typing-extensions==4.16.0
     # via
     #   alembic
     #   anyio
+    #   asyncssh
     #   fastapi
     #   google-colab-cli
     #   jupyter-client

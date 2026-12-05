@@ -30,6 +30,8 @@ from app.config import settings
 from app.db import utc_isoformat, utcnow
 from app.security import decrypt_secret, encrypt_secret
 
+from .native_connection import CLOUDFLARE, MODES, SSH
+
 RECOMMENDED_COMFY_COMMIT = "423cbd20511becb1f16122ab518e92e58bfa03d9"
 SETTING_PREFIX = "native-setup:"
 RECORD_KIND = "native_setup"
@@ -43,11 +45,13 @@ _SAFE_HEADER_RE = re.compile(r"^[\x21-\x7e]{4,512}$")
 _CACHE_TTL_SECONDS = 2.0
 _CACHE_LOCK = threading.Lock()
 _ROW_CACHE: dict[tuple[int, str], tuple[float, dict | None]] = {}
-_RESOLVED_CACHE: dict[tuple[int | None, str, bool], tuple[float, ResolvedNativeConfig]] = {}
+_RESOLVED_CACHE: dict[tuple[int | None, str, bool, str | None], tuple[float, ResolvedNativeConfig]] = {}
 
 
 @dataclass(frozen=True)
 class ResolvedNativeConfig:
+    connection_mode: str
+    connection_mode_source: str
     native_comfy_url: str
     native_comfy_url_source: str
     native_comfy_backend_url: str
@@ -65,6 +69,8 @@ class ResolvedNativeConfig:
 
     @property
     def tunnel_configured(self) -> bool:
+        if self.connection_mode == SSH:
+            return bool(_COMMIT_RE.fullmatch(self.native_comfy_commit))
         return bool(
             self.native_comfy_backend_url
             and self.access_client_id
@@ -79,7 +85,7 @@ class ResolvedNativeConfig:
 
     @property
     def any_configured(self) -> bool:
-        return bool(self.native_comfy_url or self.native_comfy_backend_url)
+        return bool(self.connection_mode == SSH or self.native_comfy_url or self.native_comfy_backend_url)
 
 
 def _unwrap_store(store_or_repo):
@@ -190,10 +196,11 @@ def resolve(
     use_cache: bool = True,
     file_reader: Callable[[str], str] | None = None,
     strict_decrypt: bool = True,
+    connection_mode: str | None = None,
 ) -> ResolvedNativeConfig:
     store = _unwrap_store(store_or_repo)
     can_cache = use_cache and file_reader is None and _cache_allowed()
-    resolved_key = (id(store) if store is not None else None, owner, strict_decrypt)
+    resolved_key = (id(store) if store is not None else None, owner, strict_decrypt, connection_mode)
     now = time.monotonic()
     if can_cache:
         with _CACHE_LOCK:
@@ -206,8 +213,24 @@ def resolve(
     env_url = (settings.native_comfy_url or "").strip().rstrip("/")
     env_backend = (settings.native_comfy_backend_url or "").strip().rstrip("/")
     env_commit = os.getenv("NATIVE_COMFY_COMMIT", "").strip().lower()
-    env_cid, env_csec = _read_env_access(file_reader)
-    env_tunnel = _read_secret_file_optional("NATIVE_COMFY_TUNNEL_TOKEN_FILE", file_reader)
+    db_mode = (row or {}).get("connection_mode")
+    env_mode = os.getenv("NATIVE_COMFY_CONNECTION_MODE", settings.native_comfy_connection_mode).strip()
+    if connection_mode in MODES:
+        mode, mode_source = connection_mode, "requested"
+    elif db_mode in MODES:
+        mode, mode_source = db_mode, "encrypted_database"
+    elif env_mode in MODES:
+        mode, mode_source = env_mode, "environment"
+    elif (not db_mode and (row or {}).get("native_comfy_backend_url")) or env_backend or os.getenv("NATIVE_COMFY_TUNNEL_TOKEN_FILE", "").strip():
+        mode, mode_source = CLOUDFLARE, "inferred_legacy"
+    else:
+        mode, mode_source = SSH, "default"
+    if mode == CLOUDFLARE:
+        env_cid, env_csec = _read_env_access(file_reader)
+        env_tunnel = _read_secret_file_optional("NATIVE_COMFY_TUNNEL_TOKEN_FILE", file_reader)
+    else:
+        env_cid = env_csec = env_tunnel = ""
+
 
     if has_db and "native_comfy_url" in row and isinstance(row.get("native_comfy_url"), str):
         url = row["native_comfy_url"].strip().rstrip("/")
@@ -227,8 +250,8 @@ def resolve(
         commit = row["native_comfy_commit"].strip().lower()
         commit_source = "encrypted_database"
     else:
-        commit = env_commit
-        commit_source = "environment" if commit else "unconfigured"
+        commit = env_commit or (RECOMMENDED_COMFY_COMMIT if mode == SSH else "")
+        commit_source = "environment" if env_commit else ("default" if commit else "unconfigured")
 
     if has_db and isinstance(row.get("access_client_id"), str) and row["access_client_id"].strip():
         cid = row["access_client_id"].strip()
@@ -238,7 +261,7 @@ def resolve(
         cid_source = "environment" if cid else "unconfigured"
 
     db_csec = row.get("encrypted_access_client_secret") if has_db else None
-    if db_csec:
+    if db_csec and mode == CLOUDFLARE:
         try:
             csec = _decrypt_optional(db_csec, "Cloudflare Access Secret")
             csec_source = "encrypted_database" if csec else "unconfigured"
@@ -252,7 +275,7 @@ def resolve(
         csec_source = "environment" if csec else "unconfigured"
 
     db_tunnel = row.get("encrypted_tunnel_token") if has_db else None
-    if db_tunnel:
+    if db_tunnel and mode == CLOUDFLARE:
         try:
             tunnel = _decrypt_optional(db_tunnel, "Cloudflare Tunnel Token")
             tunnel_source = "encrypted_database" if tunnel else "unconfigured"
@@ -266,6 +289,7 @@ def resolve(
         tunnel_source = "environment" if tunnel else "unconfigured"
 
     resolved = ResolvedNativeConfig(
+        connection_mode=mode, connection_mode_source=mode_source,
         native_comfy_url=url,
         native_comfy_url_source=url_source,
         native_comfy_backend_url=backend_url,
@@ -462,13 +486,15 @@ def _has_active_native_session(repo, owner: str) -> bool:
 
     if native.active_lease(repo, owner):
         return True
-    try:
-        jobs = repo.list("jobs", owner)
-    except Exception:
-        return False
-    return any(
-        (job.get("snapshot") or {}).get("native_comfy") and job.get("state") not in native.TERMINAL
-        for job in jobs
+    leases = repo.list("leases", owner)
+    instances = repo.list("instances", owner)
+    jobs = repo.list("jobs", owner)
+    return (
+        any(lease.get("native_comfy") and lease.get("state") not in {"deleted", "quarantined"} for lease in leases)
+        or any(instance.get("state") == "transferring"
+               and (instance.get("transfer_state") or {}).get("to_pool") == "native" for instance in instances)
+        or any((job.get("snapshot") or {}).get("native_comfy") and job.get("state") not in native.TERMINAL
+               for job in jobs)
     )
 
 
@@ -502,7 +528,18 @@ def _prerequisites(repo, owner: str) -> dict:
     ready_accounts = [
         a for a in colab_ok if (a.get("authorization") or {}).get("drive", {}).get("connected")
     ]
+    from . import native_admission, native_ssh
+    ssh_accounts = native_admission.eligibility(repo, owner, ready_accounts) if ready_accounts else {}
+    for account in accounts:
+        ident = account.get("account_id") or account["id"]
+        ssh_accounts.setdefault(ident, {"eligible": False, "reason_code": "NATIVE_SSH_ACCOUNT_NOT_READY"})
     return {
+        "native_ssh_supported": native_ssh.supported(),
+        "cli_tunnel_ready_accounts": sum(item["reason_code"] not in {
+            native_admission.CLI_REQUIRED, "NATIVE_SSH_ACCOUNT_NOT_READY"
+        } for item in ssh_accounts.values()),
+        "native_ssh_eligible_accounts": sum(item["eligible"] for item in ssh_accounts.values()),
+        "native_ssh_account_eligibility": ssh_accounts,
         "real_gpu_enabled": bool(cfg.real_enabled),
         "oauth_configured": oauth_configured,
         "total_accounts": len(accounts),
@@ -514,14 +551,20 @@ def _prerequisites(repo, owner: str) -> dict:
 
 def public_setup(repo, owner: str) -> dict:
     cfg = resolve(repo, owner, use_cache=False, strict_decrypt=False)
+    cf = cfg if cfg.connection_mode == CLOUDFLARE else resolve(
+        repo, owner, use_cache=False, strict_decrypt=False, connection_mode=CLOUDFLARE
+    )
     bind_port_raw = os.getenv("BIND_PORT", "8788").strip()
     bind_port = int(bind_port_raw) if bind_port_raw.isdigit() else 8788
-    tunnel_info = inspect_tunnel_token(cfg.tunnel_token) if cfg.tunnel_token else {
+    tunnel_info = inspect_tunnel_token(cf.tunnel_token) if cf.tunnel_token else {
         "valid_cf_format": False,
         "tunnel_id": None,
         "account_id_masked": None,
     }
     return {
+        "connection_mode": cfg.connection_mode,
+        "connection_configured": cfg.tunnel_configured,
+        "tunnel_configured": cfg.tunnel_configured,
         "configured": cfg.tunnel_configured,
         "web_ui_configured": cfg.web_ui_configured,
         "has_db_override": cfg.has_db_override,
@@ -532,22 +575,23 @@ def public_setup(repo, owner: str) -> dict:
         "active_session_locked": _has_active_native_session(repo, owner),
         "values": {
             "native_comfy_url": cfg.native_comfy_url,
-            "native_comfy_backend_url": cfg.native_comfy_backend_url,
+            "native_comfy_backend_url": cf.native_comfy_backend_url,
             "native_comfy_commit": cfg.native_comfy_commit,
-            "access_client_id": cfg.access_client_id,
+            "access_client_id": cf.access_client_id,
         },
         "secrets": {
-            "access_client_secret_configured": bool(cfg.access_client_secret),
-            "tunnel_token_configured": bool(cfg.tunnel_token),
+            "access_client_secret_configured": bool(cf.access_client_secret),
+            "tunnel_token_configured": bool(cf.tunnel_token),
             "tunnel_info": tunnel_info,
         },
         "sources": {
+            "connection_mode": cfg.connection_mode_source,
             "native_comfy_url": cfg.native_comfy_url_source,
-            "native_comfy_backend_url": cfg.native_comfy_backend_url_source,
+            "native_comfy_backend_url": cf.native_comfy_backend_url_source,
             "native_comfy_commit": cfg.native_comfy_commit_source,
-            "access_client_id": cfg.access_client_id_source,
-            "access_client_secret": cfg.access_client_secret_source,
-            "tunnel_token": cfg.tunnel_token_source,
+            "access_client_id": cf.access_client_id_source,
+            "access_client_secret": cf.access_client_secret_source,
+            "tunnel_token": cf.tunnel_token_source,
         },
         "prerequisites": _prerequisites(repo, owner),
     }
@@ -557,6 +601,7 @@ def save_setup(repo, owner: str, body: dict) -> dict:
     if not isinstance(body, dict):
         raise APIError("NATIVE_SETUP_INPUT", "配置参数必须是对象", 422)
     allowed_fields = {
+        "connection_mode",
         "native_comfy_url",
         "native_comfy_backend_url",
         "native_comfy_commit",
@@ -582,10 +627,12 @@ def save_setup(repo, owner: str, body: dict) -> dict:
             raise APIError("NATIVE_SETUP_INPUT", "原生网页域名必须为字符串", 422)
         native_url = validate_native_comfy_url(raw_url)
 
-        raw_backend = body.get("native_comfy_backend_url", current.native_comfy_backend_url)
-        if not isinstance(raw_backend, str):
-            raise APIError("NATIVE_SETUP_INPUT", "内部隧道域名必须为字符串", 422)
-        backend_url = validate_backend_url(raw_backend, native_url=native_url)
+        cf_fields = {"native_comfy_backend_url", "access_client_id", "access_client_secret", "access_json", "tunnel_token"}
+        mode = body.get("connection_mode", CLOUDFLARE if cf_fields.intersection(body) else current.connection_mode)
+        if mode not in MODES:
+            raise APIError("NATIVE_SETUP_INPUT", "请选择有效的连接方式", 422)
+        if mode != current.connection_mode and _has_active_native_session(repo, owner):
+            raise APIError("NATIVE_SETUP_LOCKED", "请先停止原生 ComfyUI 再切换连接方式", 409)
 
         raw_commit = body.get("native_comfy_commit")
         if raw_commit is None or (isinstance(raw_commit, str) and not raw_commit.strip()):
@@ -597,60 +644,73 @@ def save_setup(repo, owner: str, body: dict) -> dict:
         if not _COMMIT_RE.fullmatch(commit):
             commit = extract_comfy_commit(commit)
 
-        parsed_cid, parsed_csec = _parse_access_input(body)
-        cid = parsed_cid if parsed_cid is not None else current.access_client_id
-        if not cid or not _SAFE_HEADER_RE.fullmatch(cid):
-            raise APIError("NATIVE_SETUP_INPUT", "请填写有效的 Cloudflare Access Client ID", 422)
+        cf_payload = {}
+        if mode == CLOUDFLARE:
+            cf = resolve(repo, owner, use_cache=False, strict_decrypt=False, connection_mode=CLOUDFLARE)
+            raw_backend = body.get("native_comfy_backend_url", cf.native_comfy_backend_url)
+            if not isinstance(raw_backend, str):
+                raise APIError("NATIVE_SETUP_INPUT", "内部隧道域名必须为字符串", 422)
+            backend_url = validate_backend_url(raw_backend, native_url=native_url)
 
-        cid_changed = cid != current.access_client_id
-        if parsed_csec:
-            if not _SAFE_HEADER_RE.fullmatch(parsed_csec):
-                raise APIError("NATIVE_SETUP_INPUT", "Cloudflare Access Client Secret 格式无效", 422)
-            effective_csec = parsed_csec
-            encrypted_csec = encrypt_secret(parsed_csec)
-        else:
-            if cid_changed:
-                raise APIError("NATIVE_SETUP_INPUT", "更换 Client ID 时必须同时提供对应的 Client Secret", 422)
-            if not current.access_client_secret:
-                raise APIError("NATIVE_SETUP_INPUT", "请填写 Cloudflare Access Client Secret", 422)
-            effective_csec = current.access_client_secret
-            encrypted_csec = (existing_row or {}).get("encrypted_access_client_secret")
+            parsed_cid, parsed_csec = _parse_access_input(body)
+            cid = parsed_cid if parsed_cid is not None else cf.access_client_id
+            if not cid or not _SAFE_HEADER_RE.fullmatch(cid):
+                raise APIError("NATIVE_SETUP_INPUT", "请填写有效的 Cloudflare Access Client ID", 422)
 
-        raw_tunnel = body.get("tunnel_token")
-        if raw_tunnel is not None and not isinstance(raw_tunnel, str):
-            raise APIError("NATIVE_SETUP_INPUT", "Tunnel Token 必须为字符串", 422)
-        if isinstance(raw_tunnel, str) and raw_tunnel.strip():
-            extracted_tunnel = extract_tunnel_token(raw_tunnel)
-            effective_tunnel = extracted_tunnel
-            encrypted_tunnel = encrypt_secret(extracted_tunnel)
-        else:
-            if not current.tunnel_token:
-                raise APIError("NATIVE_SETUP_INPUT", "请填写 Cloudflare Tunnel Token", 422)
-            effective_tunnel = current.tunnel_token
-            encrypted_tunnel = (existing_row or {}).get("encrypted_tunnel_token")
+            cid_changed = cid != cf.access_client_id
+            if parsed_csec:
+                if not _SAFE_HEADER_RE.fullmatch(parsed_csec):
+                    raise APIError("NATIVE_SETUP_INPUT", "Cloudflare Access Client Secret 格式无效", 422)
+                effective_csec = parsed_csec
+                encrypted_csec = encrypt_secret(parsed_csec)
+            else:
+                if cid_changed:
+                    raise APIError("NATIVE_SETUP_INPUT", "更换 Client ID 时必须同时提供对应的 Client Secret", 422)
+                if not cf.access_client_secret:
+                    raise APIError("NATIVE_SETUP_INPUT", "请填写 Cloudflare Access Client Secret", 422)
+                effective_csec = cf.access_client_secret
+                encrypted_csec = (existing_row or {}).get("encrypted_access_client_secret")
 
-        connection_changed = (
-            backend_url != current.native_comfy_backend_url
-            or cid != current.access_client_id
-            or effective_csec != current.access_client_secret
-            or effective_tunnel != current.tunnel_token
-        )
-        if connection_changed and _has_active_native_session(repo, owner):
-            raise APIError(
-                "NATIVE_SETUP_LOCKED",
-                "当前有运行中或启动中的原生 ComfyUI 实例，请先停止旧实例后再修改隧道或 Access 凭据",
-                409,
+            raw_tunnel = body.get("tunnel_token")
+            if raw_tunnel is not None and not isinstance(raw_tunnel, str):
+                raise APIError("NATIVE_SETUP_INPUT", "Tunnel Token 必须为字符串", 422)
+            if isinstance(raw_tunnel, str) and raw_tunnel.strip():
+                extracted_tunnel = extract_tunnel_token(raw_tunnel)
+                effective_tunnel = extracted_tunnel
+                encrypted_tunnel = encrypt_secret(extracted_tunnel)
+            else:
+                if not cf.tunnel_token:
+                    raise APIError("NATIVE_SETUP_INPUT", "请填写 Cloudflare Tunnel Token", 422)
+                effective_tunnel = cf.tunnel_token
+                encrypted_tunnel = (existing_row or {}).get("encrypted_tunnel_token")
+
+            connection_changed = (
+                backend_url != cf.native_comfy_backend_url
+                or cid != cf.access_client_id
+                or effective_csec != cf.access_client_secret
+                or effective_tunnel != cf.tunnel_token
             )
+            if connection_changed and _has_active_native_session(repo, owner):
+                raise APIError(
+                    "NATIVE_SETUP_LOCKED",
+                    "当前有运行中或启动中的原生 ComfyUI 实例，请先停止旧实例后再修改隧道或 Access 凭据",
+                    409,
+                )
+
+            cf_payload = {
+                "native_comfy_backend_url": backend_url,
+                "access_client_id": cid,
+                "encrypted_access_client_secret": encrypted_csec,
+                "encrypted_tunnel_token": encrypted_tunnel,
+            }
 
         record_id = SETTING_PREFIX + owner
         payload = {
             "kind": RECORD_KIND,
             "native_comfy_url": native_url,
-            "native_comfy_backend_url": backend_url,
             "native_comfy_commit": commit,
-            "access_client_id": cid,
-            "encrypted_access_client_secret": encrypted_csec,
-            "encrypted_tunnel_token": encrypted_tunnel,
+            "connection_mode": mode,
+            **cf_payload,
             "saved_at": utc_isoformat(utcnow()),
         }
         existing_any = None
@@ -675,12 +735,11 @@ def clear_setup(repo, owner: str) -> dict:
         if existing_row is not None:
             current = resolve(repo, owner, use_cache=False, strict_decrypt=False)
             fallback = resolve(None, owner, use_cache=False, strict_decrypt=False)
-            connection_changed = (
-                current.native_comfy_backend_url != fallback.native_comfy_backend_url
-                or current.access_client_id != fallback.access_client_id
-                or current.access_client_secret != fallback.access_client_secret
-                or current.tunnel_token != fallback.tunnel_token
-            )
+            connection_changed = current.connection_mode != fallback.connection_mode
+            if current.connection_mode == fallback.connection_mode == CLOUDFLARE:
+                connection_changed = any(getattr(current, field) != getattr(fallback, field) for field in (
+                    "native_comfy_backend_url", "access_client_id", "access_client_secret", "tunnel_token",
+                )) or "error" in (current.access_client_secret_source, current.tunnel_token_source)
             if connection_changed and _has_active_native_session(repo, owner):
                 raise APIError(
                     "NATIVE_SETUP_LOCKED",
@@ -713,10 +772,12 @@ def _assert_public_dns(url: str) -> None:
             raise APIError("NATIVE_DIAG_SSRF", f"域名 {host} 解析到了非公网地址，已拒绝探测", 422)
 
 
-def diagnose_setup(repo, owner: str, *, client: httpx.Client | None = None) -> dict:
+def diagnose_setup(repo, owner: str, *, client: httpx.Client | None = None, connection_mode=None, relay_listening=None) -> dict:
     from .native import UNAUTHENTICATED_TUNNEL_PROBES
 
-    cfg = resolve(repo, owner, use_cache=False, strict_decrypt=False)
+    if connection_mode is not None and connection_mode not in MODES:
+        raise APIError("NATIVE_SETUP_INPUT", "请选择有效的连接方式", 422)
+    cfg = resolve(repo, owner, use_cache=False, strict_decrypt=False, connection_mode=connection_mode)
     prereq = _prerequisites(repo, owner)
     checks: list[dict] = []
 
@@ -738,33 +799,58 @@ def diagnose_setup(repo, owner: str, *, client: httpx.Client | None = None) -> d
         })
 
     # 2. Google accounts (Colab + Drive)
-    if prereq["ready_accounts"] > 0:
+    if cfg.connection_mode == SSH:
+        from .native_admission import candidate_error
+        eligible = prereq["native_ssh_eligible_accounts"]
+        reasons = (item["reason_code"] for item in prereq["native_ssh_account_eligibility"].values())
         checks.append({
-            "id": "google_accounts",
-            "label": "Google Colab 与 Drive 账号",
-            "status": "pass",
-            "detail": f"已有 {prereq['ready_accounts']} 个账号同时就绪（启用、允许分配 GPU，且已连接 Colab 与 Drive）",
+            "id": "google_accounts", "label": "Google Colab 与 Drive 账号",
+            "status": "pass" if eligible else "fail",
+            "detail": (f"{eligible} 个账号已确认满足资格，远端 SSH 能力将在首次握手时验证"
+                       if eligible else candidate_error(reasons).message),
+        })
+        from . import native_relay, native_ssh
+
+        reachable = (
+            bool(relay_listening) and native_relay.check_local_relay()
+            if settings.studio_internal_relay_port else (
+                not native_relay.docker_environment() and native_ssh.api_manager is not None
+            )
+        )
+        runtime_ok = prereq["native_ssh_supported"] and bool(settings.encryption_key) and reachable
+        checks.append({
+            "id": "native_ssh_runtime", "label": "Native SSH 传输",
+            "status": "pass" if runtime_ok else "fail",
+            "detail": "SSH 传输与中继配置就绪" if runtime_ok else "请检查 SSH 依赖、ENCRYPTION_KEY 和内部中继监听",
         })
     else:
-        if not prereq["oauth_configured"]:
-            detail = "尚未配置 Google OAuth 应用客户端"
-            hint = "请前往「设置 → Google 账号」导入 Web 应用客户端 JSON，再授权 Colab 与 Drive。"
-        elif prereq["eligible_accounts"] == 0:
-            detail = "没有已启用且允许分配 GPU 的 Google 账号"
-            hint = "请前往「设置 → Google 账号」添加账号，并确保开启「允许分配 GPU」。"
-        elif prereq["colab_connected_accounts"] == 0:
-            detail = "已有可用账号，但尚未完成 Google Colab 授权"
-            hint = "请前往「设置 → Google 账号」点击「连接 Google Colab」。"
+        if prereq["ready_accounts"] > 0:
+            checks.append({
+                "id": "google_accounts",
+                "label": "Google Colab 与 Drive 账号",
+                "status": "pass",
+                "detail": f"已有 {prereq['ready_accounts']} 个账号同时就绪（启用、允许分配 GPU，且已连接 Colab 与 Drive）",
+            })
         else:
-            detail = "已连接 Colab，但尚未连接或绑定 Google Drive"
-            hint = "原生 ComfyUI 依赖 Drive 持久化工作流、插件与缓存；请前往「设置 → Google 账号」连接 Google Drive 或绑定共享 Drive 账号。"
-        checks.append({
-            "id": "google_accounts",
-            "label": "Google Colab 与 Drive 账号",
-            "status": "fail",
-            "detail": detail,
-            "hint": hint,
-        })
+            if not prereq["oauth_configured"]:
+                detail = "尚未配置 Google OAuth 应用客户端"
+                hint = "请前往「设置 → Google 账号」导入 Web 应用客户端 JSON，再授权 Colab 与 Drive。"
+            elif prereq["eligible_accounts"] == 0:
+                detail = "没有已启用且允许分配 GPU 的 Google 账号"
+                hint = "请前往「设置 → Google 账号」添加账号，并确保开启「允许分配 GPU」。"
+            elif prereq["colab_connected_accounts"] == 0:
+                detail = "已有可用账号，但尚未完成 Google Colab 授权"
+                hint = "请前往「设置 → Google 账号」点击「连接 Google Colab」。"
+            else:
+                detail = "已连接 Colab，但尚未连接或绑定 Google Drive"
+                hint = "原生 ComfyUI 依赖 Drive 持久化工作流、插件与缓存；请前往「设置 → Google 账号」连接 Google Drive 或绑定共享 Drive 账号。"
+            checks.append({
+                "id": "google_accounts",
+                "label": "Google Colab 与 Drive 账号",
+                "status": "fail",
+                "detail": detail,
+                "hint": hint,
+            })
 
     # 3. ComfyUI commit
     if cfg.native_comfy_commit and _COMMIT_RE.fullmatch(cfg.native_comfy_commit):
@@ -784,141 +870,142 @@ def diagnose_setup(repo, owner: str, *, client: httpx.Client | None = None) -> d
             "hint": f"建议直接使用内置已验证版本 {RECOMMENDED_COMFY_COMMIT[:12]}。",
         })
 
-    # 4. Tunnel token format
-    if not cfg.tunnel_token:
-        checks.append({
-            "id": "tunnel_token",
-            "label": "Cloudflare Tunnel Token",
-            "status": "fail",
-            "detail": "尚未填写 Cloudflare Named Tunnel Token",
-            "hint": "在 Cloudflare Zero Trust 创建 Named Tunnel 后，复制连接命令中的 Token 粘贴到配置中。",
-        })
-    else:
-        info = inspect_tunnel_token(cfg.tunnel_token)
-        if info["valid_cf_format"]:
+    if cfg.connection_mode == CLOUDFLARE:
+        # 4. Tunnel token format
+        if not cfg.tunnel_token:
             checks.append({
                 "id": "tunnel_token",
                 "label": "Cloudflare Tunnel Token",
-                "status": "pass",
-                "detail": f"格式有效 · Tunnel ID: {info['tunnel_id']}（账号 {info['account_id_masked']}）",
+                "status": "fail",
+                "detail": "尚未填写 Cloudflare Named Tunnel Token",
+                "hint": "在 Cloudflare Zero Trust 创建 Named Tunnel 后，复制连接命令中的 Token 粘贴到配置中。",
             })
         else:
-            checks.append({
-                "id": "tunnel_token",
-                "label": "Cloudflare Tunnel Token",
-                "status": "warn",
-                "detail": "已配置 Token，但未能解析为标准 Cloudflare Named Tunnel Base64 JSON 结构",
-                "hint": "请核对粘贴的是否为完整的 cloudflared tunnel connector token（通常以 eyJ 开头）。",
-            })
-
-    # 5. Cloudflare Access policy + Service Token
-    if not cfg.native_comfy_backend_url or not cfg.access_client_id or not cfg.access_client_secret:
-        missing = []
-        if not cfg.native_comfy_backend_url:
-            missing.append("内部隧道域名")
-        if not cfg.access_client_id:
-            missing.append("Access Client ID")
-        if not cfg.access_client_secret:
-            missing.append("Access Client Secret")
-        checks.append({
-            "id": "backend_access",
-            "label": "Cloudflare Access 防护与凭据",
-            "status": "fail",
-            "detail": f"缺少必填项：{'、'.join(missing)}",
-            "hint": "请先补齐内部隧道域名和 Access Service Token 并保存。",
-        })
-    elif offline.enabled() and client is None:
-        checks.append({
-            "id": "backend_access",
-            "label": "Cloudflare Access 防护与凭据",
-            "status": "skip",
-            "detail": "当前处于离线测试模式，已跳过外部 Cloudflare 网络探测",
-        })
-    else:
-        try:
-            if client is None:
-                _assert_public_dns(cfg.native_comfy_backend_url)
-            headers = {
-                "CF-Access-Client-Id": cfg.access_client_id,
-                "CF-Access-Client-Secret": cfg.access_client_secret,
-                "User-Agent": "colab-gpu-studio-proxy/1.0",
-            }
-            probe_ua = {"User-Agent": "colab-gpu-studio-proxy/1.0"}
-            owns = client is None
-            http = httpx.Client(timeout=8, follow_redirects=False) if owns else client
-            try:
-                with ThreadPoolExecutor(max_workers=6) as pool:
-                    unauth_futures = [
-                        (path, pool.submit(http.get, cfg.native_comfy_backend_url + path, headers=probe_ua))
-                        for path in UNAUTHENTICATED_TUNNEL_PROBES
-                    ]
-                    auth_future = pool.submit(
-                        http.get, cfg.native_comfy_backend_url + "/system_stats", headers=headers
-                    )
-                    leaked = []
-                    for path, fut in unauth_futures:
-                        resp = fut.result()
-                        if resp.status_code not in {401, 403, 302}:
-                            leaked.append(f"{path} (HTTP {resp.status_code})")
-                    auth_resp = auth_future.result()
-            finally:
-                if owns:
-                    http.close()
-
-            if leaked:
+            info = inspect_tunnel_token(cfg.tunnel_token)
+            if info["valid_cf_format"]:
                 checks.append({
-                    "id": "backend_access",
-                    "label": "Cloudflare Access 防护与凭据",
-                    "status": "fail",
-                    "detail": f"检测到未鉴权路径未被 Access 拦截：{', '.join(leaked)}",
-                    "hint": "请确认已为内部隧道域名整个主机配置 Self-hosted Access Application，策略为 Service Auth，且未配置任何 Bypass 规则。",
-                })
-            elif auth_resp.status_code in {401, 403, 302}:
-                checks.append({
-                    "id": "backend_access",
-                    "label": "Cloudflare Access 防护与凭据",
-                    "status": "fail",
-                    "detail": f"Access 拦截已生效，但 Service Token 被拒绝（HTTP {auth_resp.status_code}）",
-                    "hint": "请核对 Client ID / Client Secret 是否粘贴完整，且 Access Application 的 Service Auth 策略已勾选该 Service Token。",
-                })
-            elif auth_resp.status_code == 200:
-                checks.append({
-                    "id": "backend_access",
-                    "label": "Cloudflare Access 防护与凭据",
+                    "id": "tunnel_token",
+                    "label": "Cloudflare Tunnel Token",
                     "status": "pass",
-                    "detail": "5 条未鉴权路径全部被拦截，Service Token 鉴权通过，且当前隧道已在线（HTTP 200）",
-                })
-            elif auth_resp.status_code in {502, 503, 504, 530}:
-                checks.append({
-                    "id": "backend_access",
-                    "label": "Cloudflare Access 防护与凭据",
-                    "status": "pass",
-                    "detail": f"5 条未鉴权路径全部被拦截，Service Token 已成功穿透 Access 到达隧道入口（当前 Colab 未开机返回 HTTP {auth_resp.status_code}，属预期表现）",
+                    "detail": f"格式有效 · Tunnel ID: {info['tunnel_id']}（账号 {info['account_id_masked']}）",
                 })
             else:
                 checks.append({
+                    "id": "tunnel_token",
+                    "label": "Cloudflare Tunnel Token",
+                    "status": "warn",
+                    "detail": "已配置 Token，但未能解析为标准 Cloudflare Named Tunnel Base64 JSON 结构",
+                    "hint": "请核对粘贴的是否为完整的 cloudflared tunnel connector token（通常以 eyJ 开头）。",
+                })
+
+        # 5. Cloudflare Access policy + Service Token
+        if not cfg.native_comfy_backend_url or not cfg.access_client_id or not cfg.access_client_secret:
+            missing = []
+            if not cfg.native_comfy_backend_url:
+                missing.append("内部隧道域名")
+            if not cfg.access_client_id:
+                missing.append("Access Client ID")
+            if not cfg.access_client_secret:
+                missing.append("Access Client Secret")
+            checks.append({
+                "id": "backend_access",
+                "label": "Cloudflare Access 防护与凭据",
+                "status": "fail",
+                "detail": f"缺少必填项：{'、'.join(missing)}",
+                "hint": "请先补齐内部隧道域名和 Access Service Token 并保存。",
+            })
+        elif offline.enabled() and client is None:
+            checks.append({
+                "id": "backend_access",
+                "label": "Cloudflare Access 防护与凭据",
+                "status": "skip",
+                "detail": "当前处于离线测试模式，已跳过外部 Cloudflare 网络探测",
+            })
+        else:
+            try:
+                if client is None:
+                    _assert_public_dns(cfg.native_comfy_backend_url)
+                headers = {
+                    "CF-Access-Client-Id": cfg.access_client_id,
+                    "CF-Access-Client-Secret": cfg.access_client_secret,
+                    "User-Agent": "colab-gpu-studio-proxy/1.0",
+                }
+                probe_ua = {"User-Agent": "colab-gpu-studio-proxy/1.0"}
+                owns = client is None
+                http = httpx.Client(timeout=8, follow_redirects=False) if owns else client
+                try:
+                    with ThreadPoolExecutor(max_workers=6) as pool:
+                        unauth_futures = [
+                            (path, pool.submit(http.get, cfg.native_comfy_backend_url + path, headers=probe_ua))
+                            for path in UNAUTHENTICATED_TUNNEL_PROBES
+                        ]
+                        auth_future = pool.submit(
+                            http.get, cfg.native_comfy_backend_url + "/system_stats", headers=headers
+                        )
+                        leaked = []
+                        for path, fut in unauth_futures:
+                            resp = fut.result()
+                            if resp.status_code not in {401, 403, 302}:
+                                leaked.append(f"{path} (HTTP {resp.status_code})")
+                        auth_resp = auth_future.result()
+                finally:
+                    if owns:
+                        http.close()
+
+                if leaked:
+                    checks.append({
+                        "id": "backend_access",
+                        "label": "Cloudflare Access 防护与凭据",
+                        "status": "fail",
+                        "detail": f"检测到未鉴权路径未被 Access 拦截：{', '.join(leaked)}",
+                        "hint": "请确认已为内部隧道域名整个主机配置 Self-hosted Access Application，策略为 Service Auth，且未配置任何 Bypass 规则。",
+                    })
+                elif auth_resp.status_code in {401, 403, 302}:
+                    checks.append({
+                        "id": "backend_access",
+                        "label": "Cloudflare Access 防护与凭据",
+                        "status": "fail",
+                        "detail": f"Access 拦截已生效，但 Service Token 被拒绝（HTTP {auth_resp.status_code}）",
+                        "hint": "请核对 Client ID / Client Secret 是否粘贴完整，且 Access Application 的 Service Auth 策略已勾选该 Service Token。",
+                    })
+                elif auth_resp.status_code == 200:
+                    checks.append({
+                        "id": "backend_access",
+                        "label": "Cloudflare Access 防护与凭据",
+                        "status": "pass",
+                        "detail": "5 条未鉴权路径全部被拦截，Service Token 鉴权通过，且当前隧道已在线（HTTP 200）",
+                    })
+                elif auth_resp.status_code in {502, 503, 504, 530}:
+                    checks.append({
+                        "id": "backend_access",
+                        "label": "Cloudflare Access 防护与凭据",
+                        "status": "pass",
+                        "detail": f"5 条未鉴权路径全部被拦截，Service Token 已成功穿透 Access 到达隧道入口（当前 Colab 未开机返回 HTTP {auth_resp.status_code}，属预期表现）",
+                    })
+                else:
+                    checks.append({
+                        "id": "backend_access",
+                        "label": "Cloudflare Access 防护与凭据",
+                        "status": "warn",
+                        "detail": f"Access 拦截正常，携带 Service Token 探测返回 HTTP {auth_resp.status_code}",
+                        "hint": "请检查 Cloudflare Tunnel 的 Public Hostname 路由是否指向 http://127.0.0.1:8188。",
+                    })
+            except APIError as exc:
+                checks.append({
                     "id": "backend_access",
                     "label": "Cloudflare Access 防护与凭据",
-                    "status": "warn",
-                    "detail": f"Access 拦截正常，携带 Service Token 探测返回 HTTP {auth_resp.status_code}",
-                    "hint": "请检查 Cloudflare Tunnel 的 Public Hostname 路由是否指向 http://127.0.0.1:8188。",
+                    "status": "fail",
+                    "detail": exc.message,
+                    "hint": "请检查内部隧道域名是否已在 Cloudflare Tunnel 的 Published application routes / Public Hostname 中添加并生效。",
                 })
-        except APIError as exc:
-            checks.append({
-                "id": "backend_access",
-                "label": "Cloudflare Access 防护与凭据",
-                "status": "fail",
-                "detail": exc.message,
-                "hint": "请检查内部隧道域名是否已在 Cloudflare Tunnel 的 Published application routes / Public Hostname 中添加并生效。",
-            })
-        except httpx.HTTPError as exc:
-            checks.append({
-                "id": "backend_access",
-                "label": "Cloudflare Access 防护与凭据",
-                "status": "fail",
-                "detail": f"无法连接内部隧道域名（{type(exc).__name__}）",
-                "hint": "请确认域名 DNS 解析与 Cloudflare 代理已生效，且 VPS 可正常访问 Cloudflare 边缘网络。",
-            })
+            except httpx.HTTPError as exc:
+                checks.append({
+                    "id": "backend_access",
+                    "label": "Cloudflare Access 防护与凭据",
+                    "status": "fail",
+                    "detail": f"无法连接内部隧道域名（{type(exc).__name__}）",
+                    "hint": "请确认域名 DNS 解析与 Cloudflare 代理已生效，且 VPS 可正常访问 Cloudflare 边缘网络。",
+                })
 
     # 6. Public Web UI URL (optional for API-only mode)
     if not cfg.native_comfy_url:

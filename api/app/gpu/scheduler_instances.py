@@ -129,7 +129,24 @@ class SchedulerInstancesMixin:
                 return self._reuse_instance_lease(job, self._service_instance_for_job(job))
             return job
         try:
-            instance = self._instance_call("allocate", self._instance_job(job))
+            from .native_connection import SSH, resolve_lease_connection_mode
+
+            allocation_job = self._instance_job(job)
+            if resolve_lease_connection_mode(job) == SSH:
+                from . import native_admission
+
+                account, version = native_admission.select_verified_account(self.store, job)
+                with self.db_store.dispatch_lock() as acquired:
+                    if not acquired:
+                        return job
+                    current = self._get("jobs", job["id"], job["owner_id"])
+                    if not current or current.get("cancel_requested") or current.get("state") != job.get("state"):
+                        return current or job
+                    native_admission.recheck_live(self.store, job["owner_id"], account, version)
+                    allocation_job = {**allocation_job, "native_ssh_verified_account": account}
+                    instance = self._instance_call("allocate", allocation_job)
+            else:
+                instance = self._instance_call("allocate", allocation_job)
         except CreationInstancePending as exc:
             if getattr(exc, "fifo_blocked", False):
                 self._last_fifo_blocked = True
@@ -192,6 +209,11 @@ class SchedulerInstancesMixin:
                 "job_id": job["id"],
                 "owner_job_id": job["id"],
             }
+        if (job.get("snapshot") or {}).get("native_comfy"):
+            from .native_connection import resolve_lease_connection_mode
+
+            lease_patch.update(native_comfy=True, native_ready=False, native_connection_mode=resolve_lease_connection_mode(job),
+                               native_bootstrap_job_id=job["id"], ssh_host_pubkeys=None)
         self._update("leases", lease_id, lease_patch, job.get("owner_id"))
         job_patch = {"lease_id": lease_id}
         if effective_deadline is not None:

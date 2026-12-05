@@ -23,6 +23,15 @@ from app.security import decrypt_secret
 from . import native_config
 from .compute import GpuConfig
 from .manifest import digest
+from .native_connection import (
+    CLOUDFLARE,
+    SSH,
+    NativeProbe,
+    NativeSshSessionRef,
+    resolve_lease_connection_mode,
+    startup_deadline,
+)
+from .native_relay import InternalRelayAuth, NativeBackendTarget, relay_url
 from .node_persistence import NATIVE_FLAG_NAMES, env_flag
 
 log = logging.getLogger("studio.native")
@@ -84,11 +93,15 @@ def lease_storage(repo, lease):
     return model_storage((job or {}).get("execution_policy"))
 
 
-def model_channel(lease_id, tunnel_token=None, *, repo=None, owner="owner"):
+def model_channel(lease_id, tunnel_token=None, *, repo=None, owner="owner", connection_mode=CLOUDFLARE):
+    if connection_mode == SSH:
+        if not settings.encryption_key:
+            raise APIError("NATIVE_CONFIG", "必须配置 ENCRYPTION_KEY", 503)
+        return hmac.new(settings.encryption_key.encode(), ("native-models-ssh:" + lease_id).encode(), hashlib.sha256).hexdigest()
     token = tunnel_token
     if not token:
         reader = None if secret_file is _default_secret_file else secret_file
-        cfg = native_config.resolve(repo, owner, use_cache=True, file_reader=reader)
+        cfg = native_config.resolve(repo, owner, use_cache=True, file_reader=reader, connection_mode=CLOUDFLARE)
         token = cfg.tunnel_token or secret_file("NATIVE_COMFY_TUNNEL_TOKEN_FILE")
     return hmac.new(token.encode(), ("native-models:" + lease_id).encode(), hashlib.sha256).hexdigest()
 
@@ -96,7 +109,9 @@ def model_channel(lease_id, tunnel_token=None, *, repo=None, owner="owner"):
 _default_model_channel = model_channel
 
 
-def model_channel_for(lease_id, tunnel_token=None, *, repo=None, owner="owner"):
+def model_channel_for(lease_id, tunnel_token=None, *, repo=None, owner="owner", lease=None):
+    if resolve_lease_connection_mode(lease) == SSH:
+        return model_channel(lease_id, connection_mode=SSH)
     if model_channel is not _default_model_channel:
         return model_channel(lease_id) if tunnel_token is None else model_channel(lease_id, tunnel_token)
     return model_channel(lease_id, tunnel_token, repo=repo, owner=owner)
@@ -120,7 +135,7 @@ _default_secret_file = secret_file
 
 def backend(repo=None, owner="owner"):
     reader = None if secret_file is _default_secret_file else secret_file
-    cfg = native_config.resolve(repo, owner, use_cache=True, file_reader=reader)
+    cfg = native_config.resolve(repo, owner, use_cache=True, file_reader=reader, connection_mode=CLOUDFLARE)
     url = cfg.native_comfy_backend_url.rstrip("/")
     p = urlsplit(url)
     if p.scheme != "https" or not p.hostname or p.username or p.password or p.path or p.query or p.fragment:
@@ -147,6 +162,87 @@ def backend_for(repo=None, owner="owner"):
     if backend is not _default_backend:
         return backend()
     return backend(repo, owner)
+
+
+def _direct_target(result, entry, ref):
+    if entry is None:
+        raise APIError(result.error_code or "NATIVE_SSH_PENDING", result.error_message or "原生 SSH 连接正在准备",
+                       409 if result.http_status == 409 else 503, result.status != "terminal_error")
+    return NativeBackendTarget(f"http://127.0.0.1:{entry.local_port}", {}, SSH, ref, entry=entry)
+
+
+async def backend_target_async(repo, owner, lease, app):
+    import asyncio
+
+    if resolve_lease_connection_mode(lease) != SSH:
+        base, headers = await asyncio.to_thread(backend_for, repo, owner)
+        return NativeBackendTarget(base, headers, CLOUDFLARE)
+    ref = NativeSshSessionRef.from_lease(lease)
+    manager = getattr(app.state, "native_ssh_tunnels", None)
+    relay_available = getattr(app.state, "native_ssh_relay_listening", True)
+    if ref is None or manager is None or (settings.studio_internal_relay_port and not relay_available):
+        raise APIError("NATIVE_SSH_UNAVAILABLE", "原生 SSH 需要独占的 API 进程和可用的中继监听", 503)
+    result, entry = await manager.ensure_tunnel(ref)
+    return _direct_target(result, entry, ref)
+
+
+async def backend_async(repo, owner, lease, app):
+    target = await backend_target_async(repo, owner, lease, app)
+    return target.base_url, target.headers
+
+
+def backend_target(repo=None, owner="owner", lease=None):
+    from . import native_ssh
+
+    # Legacy tests and callers can still supply the Cloudflare backend directly.
+    if lease is None and repo is not None and hasattr(repo, "list"):
+        lease = active_lease(repo, owner)
+    if resolve_lease_connection_mode(lease) != SSH:
+        base, headers = backend_for(repo, owner)
+        return NativeBackendTarget(base, headers, CLOUDFLARE)
+    ref = NativeSshSessionRef.from_lease(lease)
+    if ref is None:
+        raise APIError("NATIVE_SSH_UNAVAILABLE", "原生 SSH 会话未就绪", 503)
+    manager = native_ssh.api_manager
+    address = relay_url()
+    if manager is not None and settings.studio_internal_relay_port:
+        address = f"http://127.0.0.1:{settings.studio_internal_relay_port}"
+    if address:
+        return NativeBackendTarget(address + ref.path + "/proxy", {}, SSH, ref, InternalRelayAuth())
+    if manager is not None:
+        return _direct_target(*_query_manager(manager, ref), ref)
+    raise APIError("NATIVE_SSH_RELAY_DISABLED", "worker/watchdog 需要内部 SSH 中继", 503)
+
+
+def _query_manager(manager, ref, timeout=8.0):
+    import asyncio
+
+    future = asyncio.run_coroutine_threadsafe(manager.ensure_tunnel(ref, wait_timeout=min(6, timeout)), manager.loop)
+    try:
+        return future.result(timeout=timeout)
+    except TimeoutError:
+        future.cancel()
+        return NativeProbe("pending"), None
+
+
+def close_ssh_session(lease):
+    ref = NativeSshSessionRef.from_lease(lease)
+    if ref is None:
+        return
+    try:
+        from . import native_ssh
+
+        if native_ssh.api_manager is not None:
+            import asyncio
+
+            manager = native_ssh.api_manager
+            asyncio.run_coroutine_threadsafe(manager.close_lease(ref), manager.loop)
+        elif address := relay_url():
+            with httpx.Client(auth=InternalRelayAuth(), timeout=3, trust_env=False, follow_redirects=False) as client:
+                client.post(address + ref.path + "/close")
+    except (httpx.HTTPError, ValueError, RuntimeError):
+        # The API periodically reconciles entries against committed lease state.
+        pass
 
 
 _INACTIVE_LEASE_STATES = ("deleted", "quarantined", "releasing", "deleting")
@@ -451,8 +547,9 @@ def busy_state(client=None, *, repo=None, owner="owner", state_payload=None, fre
     Returns ``(status, reason)`` where ``status`` is ``"busy"``, ``"idle"``, or ``"unknown"``.
     """
     try:
-        url, headers = backend_for(repo, owner)
-        with httpx.Client(timeout=8) if client is None else _borrow(client) as c:
+        target = backend_target(repo, owner)
+        url, headers = target.base_url, target.headers
+        with target.client(timeout=8) if client is None else _borrow(client) as c:
             q = c.get(url + "/queue", headers=headers)
             q.raise_for_status()
             data = q.json()
@@ -465,6 +562,9 @@ def busy_state(client=None, *, repo=None, owner="owner", state_payload=None, fre
                 state = c.get(url + state_path, headers=headers)
                 state.raise_for_status()
                 state_payload = state.json()
+            if target.session_ref and (not isinstance(state_payload, dict)
+                                       or state_payload.get("lease_id") != target.session_ref.lease_id):
+                return "unknown", "lease_identity"
             if not isinstance(state_payload, dict):
                 return "unknown", "state_malformed"
             if fresh:
@@ -519,7 +619,7 @@ class _borrow:
         pass
 
 
-def _validate_admit_request(repo, owner, body, key):
+def _validate_admit_request(repo, owner, body, key, *, connection_mode=None):
     cfg = GpuConfig.from_env()
     timeouts = {"retain_idle_minutes": settings.native_comfy_idle_minutes,
                 "max_runtime_minutes": settings.native_comfy_max_runtime_minutes}
@@ -529,12 +629,20 @@ def _validate_admit_request(repo, owner, body, key):
             raise APIError("NATIVE_INPUT", f"{field} 必须为正整数（分钟）", 422)
         timeouts[field] = value
     storage = model_storage(body, validate=True)
-    ncfg = native_config.resolve(repo, owner, use_cache=False, file_reader=secret_file)
-    if (not ncfg.native_comfy_url and not ncfg.native_comfy_backend_url) or not cfg.real_enabled:
-        raise APIError("NATIVE_DISABLED", "请先配置原生 ComfyUI 隧道并启用真实 GPU", 503)
-    backend_for(repo, owner)
-    if not ncfg.tunnel_token:
-        secret_file("NATIVE_COMFY_TUNNEL_TOKEN_FILE")
+    ncfg = native_config.resolve(repo, owner, use_cache=False, file_reader=secret_file, connection_mode=connection_mode)
+    if not cfg.real_enabled:
+        raise APIError("NATIVE_DISABLED", "请先启用真实 GPU", 503)
+    if ncfg.connection_mode == CLOUDFLARE:
+        if not ncfg.any_configured:
+            raise APIError("NATIVE_DISABLED", "请先配置原生 ComfyUI 隧道并启用真实 GPU", 503)
+        backend_for(repo, owner)
+        if not ncfg.tunnel_token:
+            secret_file("NATIVE_COMFY_TUNNEL_TOKEN_FILE")
+    else:
+        from .native_ssh import supported
+
+        if not supported() or not settings.encryption_key:
+            raise APIError("NATIVE_CONFIG", "请配置 Native SSH 传输与 ENCRYPTION_KEY", 503)
     commit = ncfg.native_comfy_commit
     if not re.fullmatch(r"[0-9a-f]{40}", commit):
         raise APIError("NATIVE_CONFIG", "NATIVE_COMFY_COMMIT 必须锁定 40 位官方提交", 503)
@@ -562,7 +670,7 @@ def _validate_admit_request(repo, owner, body, key):
         raise APIError("NATIVE_INPUT", str(exc), 422) from exc
     if not isinstance(body.get("spec"), dict):
         raise APIError("NATIVE_INPUT", "请选择 GPU 规格", 422)
-    return cfg, timeouts, storage, commit, account, account_strategy
+    return cfg, timeouts, storage, commit, account, account_strategy, ncfg.connection_mode
 
 
 def _admit_locked(
@@ -574,10 +682,13 @@ def _admit_locked(
     api_key_id=None,
     extra_job_fields: dict | None = None,
     cancel_recovery_plan: bool = False,
-    _validated=None,
+    connection_mode=None,
+    verified_accounts=None,
 ):
     """Admit a native ComfyUI start job while caller already holds dispatch_lock (non-reentrant)."""
-    cfg, timeouts, storage, commit, account, account_strategy = _validated or _validate_admit_request(repo, owner, body, key)
+    cfg, timeouts, storage, commit, account, account_strategy, mode = _validate_admit_request(
+        repo, owner, body, key, connection_mode=connection_mode
+    )
     if hasattr(repo, "get_by_idempotency_key"):
         previous = repo.get_by_idempotency_key("jobs", owner, key)
     else:
@@ -589,7 +700,9 @@ def _admit_locked(
     if active_workspace_write_lock(repo, owner):
         raise APIError("NATIVE_WORKSPACE_LOCKED", "离线工作流或插件管理正在写入 Drive，请数秒后重试启动", 409)
     from .cu_guard import CuGuardService
-    CuGuardService(repo).check(owner, "colab", account, body.get("instance_id"))
+
+    if mode == CLOUDFLARE:
+        CuGuardService(repo).check(owner, "colab", account, body.get("instance_id"))
     from app.admission import _eligible_colab_accounts, _require_colab_account
 
     from .account_health import account_error, require_drive_account
@@ -603,8 +716,8 @@ def _admit_locked(
         ) else "ACCOUNT_COLAB_NOT_CONNECTED"
         raise account_error(code)
     credentials = repo.list("credentials", owner)
+    storage_ready = []
     if credentials or not (os.getenv("PYTEST_CURRENT_TEST") or os.getenv("STUDIO_OFFLINE_TEST") == "1"):
-        storage_ready = []
         drive_error = None
         for candidate in candidates:
             candidate_id = candidate.get("account_id") or candidate["id"]
@@ -736,6 +849,28 @@ def _admit_locked(
     )
     if lingering_lease:
         raise APIError("NATIVE_ACTIVE", "旧原生实例正在释放或核对中，请等待释放完成后再启动", 409)
+    if mode == SSH:
+        from . import native_admission
+
+        if account is not None and verified_accounts is not None:
+            if isinstance(verified_accounts.get(account), APIError):
+                raise verified_accounts[account]
+            if account in verified_accounts:
+                native_admission.recheck_live(repo, owner, account, verified_accounts[account])
+        if account is not None and not native_admission.cli_authorized(repo, owner, account):
+            raise native_admission.error(native_admission.CLI_REQUIRED)
+        if verified_accounts is None or account not in verified_accounts:
+            eligible_accounts = [candidate for candidate in candidates if not credentials
+                                 or (candidate.get("account_id") or candidate["id"]) in storage_ready]
+            eligibility = native_admission.eligibility(repo, owner, eligible_accounts)
+            if account is not None:
+                reason = eligibility.get(account, {}).get("reason_code", native_admission.CU_UNVERIFIED)
+                if reason:
+                    raise native_admission.error(reason)
+            elif not any(item["eligible"] or item["reason_code"] == native_admission.CU_UNVERIFIED
+                         for item in eligibility.values()):
+                raise native_admission.candidate_error(item["reason_code"] for item in eligibility.values())
+        CuGuardService(repo).check(owner, "colab", account, body.get("instance_id"))
     from . import recovery
     inflight_plan = recovery.active_plan(repo, owner, pool="native")
     if inflight_plan and inflight_plan.get("state") in {"dispatching", "cancelling"}:
@@ -753,7 +888,7 @@ def _admit_locked(
     job, _ = repo.create_job(owner, raw, key)
     now_admit = time.time()
     new_hard_deadline = now_admit + timeouts["max_runtime_minutes"] * 60
-    policy = {"provider": "colab", "lifecycle": "retain", "account_id": account,
+    policy = {"provider": "colab", "lifecycle": "retain", "account_id": account, "native_connection_mode": mode,
               **({"account_selection_strategy": account_strategy} if account is None and account_strategy else {}),
               **timeouts, **storage}
     patch = {
@@ -776,7 +911,7 @@ def _admit_locked(
         "deadline_epoch": new_hard_deadline,
         "native_session_deadline_epoch": new_hard_deadline,
         "estimated_units": None,
-        "snapshot": {"native_comfy": True, "native_plugin_generation": body.get("plugin_generation"), "bound_graph": {},
+        "snapshot": {"native_comfy": True, "native_connection_mode": mode, "native_plugin_generation": body.get("plugin_generation"), "bound_graph": {},
                      "manifest": {"reviewed": True, "state": "published", "comfy_commit": commit,
                                   "compute_spec": body["spec"].get("key", body["spec"])}},
     }
@@ -786,20 +921,22 @@ def _admit_locked(
 
 
 def admit(repo, owner, body, key, *, api_key_id=None):
-    validated = _validate_admit_request(repo, owner, body, key)
-    # A durable dispatch lock serializes admission with both API and worker processes.
+    from . import native_admission
+
+    _, _, _, _, account, _, mode = _validate_admit_request(repo, owner, body, key)
+    verified = {}
+    if mode == SSH and account:
+        previous = repo.get_by_idempotency_key("jobs", owner, key) if key else None
+        if not previous:
+            try:
+                verified[account] = native_admission.verify_live(repo, owner, account)
+            except APIError as exc:
+                verified[account] = exc
     with repo.store.dispatch_lock() as acquired:
         if not acquired:
             raise APIError("SCHEDULER_BUSY", "调度正在同步，请使用相同幂等键重试", 503)
-        return _admit_locked(
-            repo,
-            owner,
-            body,
-            key,
-            api_key_id=api_key_id,
-            cancel_recovery_plan=True,
-            _validated=validated,
-        )
+        return _admit_locked(repo, owner, body, key, api_key_id=api_key_id,
+                             cancel_recovery_plan=True, verified_accounts=verified)
 
 
 def runtime_secrets(repo, job):
@@ -818,8 +955,16 @@ def runtime_secrets(repo, job):
         else:
             client_id, client_secret, _ = google._config()
         storage = model_storage(job.get("execution_policy"))
-        ncfg = native_config.resolve(repo, job["owner_id"], use_cache=False, file_reader=secret_file)
-        tunnel = ncfg.tunnel_token or secret_file("NATIVE_COMFY_TUNNEL_TOKEN_FILE")
+        mode = resolve_lease_connection_mode(job)
+        lease = repo.get("leases", job["lease_id"], job["owner_id"]) if repo is not None and job.get("lease_id") else None
+        if (lease is not None and resolve_lease_connection_mode(lease) != mode) or (mode == SSH and (
+            not lease or lease.get("native_bootstrap_job_id") != job["id"]
+        )):
+            raise APIError("NATIVE_SSH_SESSION_CHANGED", "原生启动会话已改变", 409)
+        cf_secrets = {}
+        if mode == CLOUDFLARE:
+            ncfg = native_config.resolve(repo, job["owner_id"], use_cache=False, file_reader=secret_file, connection_mode=mode)
+            cf_secrets["tunnel_token"] = ncfg.tunnel_token or secret_file("NATIVE_COMFY_TUNNEL_TOKEN_FILE")
         local = storage["model_storage_mode"] == "local"
         default = AccountService.default_account_id(job["owner_id"])
         drive_account = drive.account_id or default
@@ -870,7 +1015,7 @@ def runtime_secrets(repo, job):
             context = runtime_context(repo, {"owner_id": job["owner_id"], "native_drive_account_id": drive_account})
             context["drive_auth"][drive_account] = {"client_id": client_id, "client_secret": client_secret,
                                                     "refresh_token": refresh_token}
-            extra = {"model_channel": model_channel(job["lease_id"], tunnel), "drive_account": drive_account,
+            extra = {"model_channel": model_channel_for(job["lease_id"], cf_secrets.get("tunnel_token"), lease=lease), "drive_account": drive_account,
                      "source_tokens": context["tokens"], "drive_auth": context["drive_auth"],
                      "catalog": context["catalog"],
                      "download_priority": context.get("download_priority", "drive_first"),
@@ -881,7 +1026,7 @@ def runtime_secrets(repo, job):
                 "client_id": client_id, "client_secret": client_secret,
                 "refresh_token": refresh_token,
                 "access_token": cache["access_token"],
-                "tunnel_token": tunnel, **storage, **extra, "max_upload_mb": settings.native_comfy_max_upload_mb,
+                "connection_mode": mode, **cf_secrets, **storage, **extra, "max_upload_mb": settings.native_comfy_max_upload_mb,
                 "models": [] if local else ready_models(repo, job["owner_id"], drive.account_id)}
     finally:
         drive.close()
@@ -943,6 +1088,7 @@ def _lease_identity(lease):
     return tuple(lease.get(k) for k in (
         "id", "provider", "owner_id", "owner_job_id", "current_job_id", "instance_id", "account_id",
         "runtime_id", "request_id", "handle", "tunnel_endpoint", "tunnel_nbh",
+        "native_connection_mode", "domain_generation", "native_bootstrap_job_id",
     ))
 
 
@@ -1223,8 +1369,9 @@ def record_runtime_check_hint(repo, lease_id: str, owner_id: str, *, now: float 
 def native_proxy_healthy(repo, owner: str = "owner", client=None) -> bool:
     """Lightweight check whether the native ComfyUI tunnel responds healthy right now."""
     try:
-        url, headers = backend_for(repo, owner)
-        with httpx.Client(timeout=3.0, follow_redirects=False) if client is None else _borrow(client) as c:
+        target = backend_target(repo, owner)
+        url, headers = target.base_url, target.headers
+        with target.client(timeout=3.0) if client is None else _borrow(client) as c:
             resp = c.get(url + "/system_stats", headers=headers)
             return resp.status_code == 200 and isinstance(resp.json().get("system"), dict)
     except Exception:
@@ -1437,10 +1584,16 @@ def protect_lease(repo, lease, clock=time.time, *, check_remote=True, provider_f
     real_enabled = GpuConfig.from_env().real_enabled
     if real_enabled and sync_plugins is _default_sync_plugins and busy is _default_busy:
         state_payload = None
-        with httpx.Client(timeout=15) as shared_client:
+        try:
+            target = backend_target(repo, lease["owner_id"], lease)
+        except APIError:
+            target = None
+        with (target.client(timeout=15) if target else httpx.Client(trust_env=False, timeout=15)) as shared_client:
             started = time.monotonic()
             try:
-                url, headers = backend_for(repo, lease["owner_id"])
+                if target is None:
+                    raise ValueError("No native target")
+                url, headers = target.base_url, target.headers
                 state_payload = _read_runtime_state(shared_client, url, headers, lease)
                 if not isinstance(state_payload.get("busy"), bool):
                     raise ValueError("Invalid runtime activity state")
@@ -1484,7 +1637,11 @@ def protect_lease(repo, lease, clock=time.time, *, check_remote=True, provider_f
             }, lease["owner_id"])
             return False  # Existing scheduler cleanup still confirms deletion.
         instance = repo.get("instances", lease.get("instance_id"), lease["owner_id"]) or {}
-        manual = bool(instance.get("manual_stop_requested"))
+        ssh_cutoff = resolve_lease_connection_mode(lease) == SSH and (
+            lease.get("state") in {"releasing", "deleting", "quarantined"}
+            or instance.get("state") in {"releasing", "deleting", "deleted", "quarantined"}
+        )
+        manual = bool(instance.get("manual_stop_requested")) or ssh_cutoff
         expired = clock() >= float(lease.get("deadline_epoch") or float("inf"))
         if lease.get("force_stop") or instance.get("force_stop"):
             return False
@@ -1637,7 +1794,7 @@ def ready(client=None, *, repo=None, owner="owner"):
     state_reason = None
     try:
         url, headers = backend_for(repo, owner)
-        with httpx.Client(timeout=8, follow_redirects=False) if client is None else _borrow(client) as c:
+        with httpx.Client(timeout=8, trust_env=False, follow_redirects=False) if client is None else _borrow(client) as c:
             def _timed_get(path: str, req_headers: dict | None = None):
                 t0 = time.monotonic()
                 resp = c.get(url + path, headers=req_headers) if req_headers is not None else c.get(url + path)
@@ -1701,7 +1858,69 @@ def ready(client=None, *, repo=None, owner="owner"):
 _default_ready = ready
 
 
-def ready_for(repo=None, owner="owner", client=None):
+def probe_ready(repo=None, owner="owner", lease=None, *, client=None):
+    if resolve_lease_connection_mode(lease) != SSH:
+        passed = ready_for(repo, owner, client)
+        return NativeProbe("ready" if passed else "pending")
+
+    import asyncio
+
+    from . import native_ssh
+
+    if not lease.get("ssh_host_pubkeys"):
+        return native_ssh.MISSING
+    ref = NativeSshSessionRef.from_lease(lease)
+    if not ref:
+        return native_ssh.STALE
+    job = repo.get("jobs", ref.native_bootstrap_job_id, owner)
+    deadline = startup_deadline(job, lease) if not lease.get("native_ready") else time.time() + 25
+    if deadline is None:
+        return NativeProbe("pending")
+    remaining = deadline - time.time()
+    if remaining <= 0:
+        return native_ssh.TIMEOUT
+
+    async def probe():
+        address = relay_url()
+        manager = native_ssh.api_manager
+        if manager is not None and settings.studio_internal_relay_port:
+            address = f"http://127.0.0.1:{settings.studio_internal_relay_port}"
+        auth = InternalRelayAuth() if address else None
+        async with asyncio.timeout(remaining):
+            async with httpx.AsyncClient(auth=auth, trust_env=False, follow_redirects=False) as http:
+                if address:
+                    response = await http.post(address + ref.path + "/ensure", timeout=min(8, remaining))
+                    response.raise_for_status()
+                    result = NativeProbe(**response.json())
+                    base = address + ref.path + "/proxy"
+                elif manager is not None:
+                    result, entry = await asyncio.to_thread(_query_manager, manager, ref, min(8, remaining))
+                    base = f"http://127.0.0.1:{entry.local_port}" if entry else None
+                else:
+                    return NativeProbe("terminal_error", "NATIVE_SSH_RELAY_DISABLED", "worker/watchdog 需要内部 SSH 中继", 503)
+                if result.status != "ready":
+                    return result
+                stats, state = await asyncio.gather(
+                    http.get(base + "/system_stats", timeout=8), http.get(base + "/studio_native/state", timeout=8),
+                )
+                stats.raise_for_status()
+                state.raise_for_status()
+                data = state.json()
+                if not isinstance(data, dict) or data.get("lease_id") != ref.lease_id:
+                    return NativeProbe("terminal_error", "NATIVE_SSH_LEASE_MISMATCH", "ComfyUI 运行时租约校验失败", 503)
+                if not isinstance(data.get("busy"), bool) or not isinstance(stats.json().get("system"), dict):
+                    return native_ssh.TRANSIENT
+                return result
+
+    try:
+        return asyncio.run(probe())
+    except (httpx.HTTPError, TimeoutError, ValueError, AttributeError):
+        return native_ssh.TRANSIENT
+
+
+def ready_for(repo=None, owner="owner", client=None, lease=None):
+    if resolve_lease_connection_mode(lease) == SSH:
+        return probe_ready(repo, owner, lease, client=client).status == "ready"
     if ready is not _default_ready:
         return ready() if client is None else ready(client)
     return ready(client=client, repo=repo, owner=owner)
@@ -1714,7 +1933,9 @@ def _read_runtime_state(client, url, headers, lease):
     if not isinstance(state_payload, dict):
         raise ValueError("Invalid runtime state payload")
     expected_lease_id = lease.get("id")
-    if isinstance(expected_lease_id, str) and expected_lease_id and "lease_id" in state_payload:
+    if isinstance(expected_lease_id, str) and expected_lease_id and (
+        "lease_id" in state_payload or resolve_lease_connection_mode(lease) == SSH
+    ):
         remote_lease_id = state_payload.get("lease_id")
         if not isinstance(remote_lease_id, str) or remote_lease_id.strip() != expected_lease_id:
             raise ValueError(
@@ -1725,7 +1946,8 @@ def _read_runtime_state(client, url, headers, lease):
 
 def sync_plugins(repo, lease, client=None, *, return_state=False, state_payload=None):
     """Pull committed metadata over the existing authenticated tunnel; no GPU token on VPS."""
-    url, headers = backend_for(repo, lease["owner_id"])
+    target = backend_target(repo, lease["owner_id"], lease)
+    url, headers = target.base_url, target.headers
     owner = lease["owner_id"]
     from . import recovery
     from .node_persistence import digest
@@ -1741,7 +1963,7 @@ def sync_plugins(repo, lease, client=None, *, return_state=False, state_payload=
     fetched_telemetry_digest = None
     fetched_inventory = None
     fetched_inventory_digest = None
-    with httpx.Client(timeout=15) if client is None else _borrow(client) as c:
+    with target.client(timeout=15) if client is None else _borrow(client) as c:
         if state_payload is None:
             state_payload = _read_runtime_state(c, url, headers, lease)
         status = state_payload.get("plugins") or {}

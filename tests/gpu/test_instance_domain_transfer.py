@@ -111,6 +111,7 @@ def _make_env(tmp_path, monkeypatch, *, start_time: float | None = None):
     # Seed valid native config & Drive auth so -> native transfers pass preflight cleanly.
     monkeypatch.setenv("GPU_REAL_ENABLED", "1")
     monkeypatch.setenv("GPU_UNIT_RATE", "0.1")
+    monkeypatch.setenv("NATIVE_COMFY_CONNECTION_MODE", "cloudflare_tunnel")
     monkeypatch.setenv("NATIVE_COMFY_COMMIT", "1" * 40)
     monkeypatch.setattr(settings, "native_comfy_url", "https://native.test")
     monkeypatch.setattr(native, "backend_for", lambda *a, **kw: ("https://native.test", {}))

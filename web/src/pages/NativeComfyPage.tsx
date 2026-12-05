@@ -43,6 +43,7 @@ import { NativeModelSettings, type ModelStorage } from '../components/NativeMode
 import { NativeModelPreparation } from '../components/NativeModelPreparation';
 import { NativeApiSettings } from '../components/NativeApiSettings';
 import { NativeSetupWizard } from '../components/NativeSetupWizard';
+import { nativeAccountReason, nativeConnectionLabel, type NativeAccountEligibility, type NativeConnectionMode } from '../lib/native-setup';
 import { NativeWorkspaceManager } from '../components/NativeWorkspaceManager';
 import { StageTimelineBar } from '../components/StageTimelineBar';
 import type { GpuAccount, GpuInstance } from '../components/AccountDirectory';
@@ -158,6 +159,10 @@ type RestartPhase = 'checking' | 'syncing' | 'rebooting' | 'recovering' | 'succe
 type NativeRestart = NativeRestartInfo & { created_at?: number; completed_at?: number };
 type NativeEvent = { state?: string; message?: string; created_at?: string };
 type NativeStatus = {
+  connection_mode?: NativeConnectionMode;
+  active_connection_mode?: NativeConnectionMode | null;
+  native_ssh_account_eligibility?: NativeAccountEligibility | null;
+  error_code?: string;
   configured: boolean;
   tunnel_configured?: boolean;
   web_ui_configured?: boolean;
@@ -364,13 +369,17 @@ export function NativeComfyPage({ usage, accounts, accountsLoaded, instances, de
   const [runtimeMinutes, setRuntimeMinutes] = useState(() => initialPrefs.runtimeMinutes ?? '');
   const [wizardRequest, setWizardRequest] = useState<{ seq: number; step?: 1 | 2 | 3 | 4 | 5 } | null>(null);
   const timeoutsInitialized = useRef(Boolean(initialPrefs.storage && initialPrefs.idleMinutes && initialPrefs.runtimeMinutes));
-  const showAutoStrategies = shouldShowAutoStrategies(eligibleAccounts.length);
-  const effectiveAccount = account || (!showAutoStrategies && eligibleAccounts.length === 1 ? eligibleAccounts[0].account_id : '');
+  const isSsh = status?.connection_mode === 'native_ssh';
+  const sshEligibility = status?.native_ssh_account_eligibility;
+  const selectableAccounts = eligibleAccounts.filter(item => !isSsh || sshEligibility?.[item.account_id]?.eligible);
+  const activeMode = status?.active_connection_mode || status?.connection_mode;
+  const showAutoStrategies = shouldShowAutoStrategies(selectableAccounts.length);
+  const effectiveAccount = account || (!showAutoStrategies && selectableAccounts.length === 1 ? selectableAccounts[0].account_id : '');
   const isAutoAccount = effectiveAccount === '';
   const accountEligible = isAutoAccount
-    ? eligibleAccounts.length > 0
-    : eligibleAccounts.some(a => a.account_id === effectiveAccount);
-  const autoAccountMixedDrives = isAutoAccount && countDistinctDriveAccounts(eligibleAccounts) > 1;
+    ? selectableAccounts.length > 0
+    : selectableAccounts.some(a => a.account_id === effectiveAccount);
+  const autoAccountMixedDrives = isAutoAccount && countDistinctDriveAccounts(selectableAccounts) > 1;
 
   useEffect(() => {
     if (!accountsLoaded) return;
@@ -501,8 +510,9 @@ export function NativeComfyPage({ usage, accounts, accountsLoaded, instances, de
   }, [recoveryInProgress, recoveryPlan?.next_retry_at, allocationRetryWaiting, standbyInstance?.idle_deadline_at]);
 
   const transferableCandidates = useMemo(
-    () => findTransferableInstancesForNative(instances),
-    [instances],
+    () => findTransferableInstancesForNative(instances).filter(item =>
+      !isSsh || Boolean(item.account_id && sshEligibility?.[item.account_id]?.eligible)),
+    [instances, isSsh, sshEligibility],
   );
 
   const nativeTransitioning = Boolean(
@@ -770,19 +780,20 @@ export function NativeComfyPage({ usage, accounts, accountsLoaded, instances, de
           onSaved={refreshStatusNow}
           onOpenSettings={onOpenSettings}
         />
-        <NativeApiSettings accounts={accounts} balances={usage?.accounts} />
+        <NativeApiSettings accounts={accounts} balances={usage?.accounts} sshEligibility={isSsh ? sshEligibility ?? {} : undefined} />
       </div>
     </div>
+    {activeMode && <span className="pill" aria-label="当前连接方式">{nativeConnectionLabel[activeMode]}</span>}
     <p>打开官方节点编辑器。可以直接导入工作流 JSON 或拖入带工作流的原图，使用原生保存、扩展和 Manager。</p>
     {status && (!status.configured || status.tunnel_configured === false) && (
       <div className={styles.wizardBanner} role="region" aria-label="原生 ComfyUI 初始配置引导">
         <div>
-          <strong>首次使用？按向导完成 Cloudflare 隧道与凭据配置</strong>
+          <strong>{isSsh ? "配置 Native SSH 连接" : "配置 Cloudflare Tunnel 连接"}</strong>
           <p className="muted small">
-            无需手动编辑服务器 .env 或设置 ./secrets 文件权限。通过向导填入 Cloudflare Named Tunnel、Access Service Token 与版本即可加密同步至后端并执行免开机预检；仅给酒馆调用 API 时还可省去第二个公网域名。
+            {isSsh ? "检查 Colab CLI 授权、Drive 和 CU 余额，或选择 Cloudflare Tunnel。" : "填写 Named Tunnel 与 Access 凭据并运行预检。"}
           </p>
         </div>
-        <button type="button" className="button" onClick={() => openSetupWizard(1)}>打开配置向导</button>
+        <button type="button" className="button" onClick={() => openSetupWizard(1)}>连接配置</button>
       </div>
     )}
     {transferringIn && (
@@ -1246,13 +1257,17 @@ export function NativeComfyPage({ usage, accounts, accountsLoaded, instances, de
             }}
           >
             <AccountSelectOptions
-              accounts={eligibleAccounts.map(a => ({ ...a, keyId: a.account_id }))}
-              eligibleCount={eligibleAccounts.length}
+              accounts={(isSsh ? accounts.filter(a => !a.archived) : eligibleAccounts).map(a => ({
+                ...a, keyId: a.account_id,
+                disabled: isSsh && !sshEligibility?.[a.account_id]?.eligible,
+                statusSuffix: isSsh ? nativeAccountReason(sshEligibility?.[a.account_id]?.reason_code) : undefined,
+              }))}
+              eligibleCount={selectableAccounts.length}
               selectedAccountId={effectiveAccount || null}
               selectedStrategy={accountStrategy}
               defaultStrategy={DEFAULT_GPU_ACCOUNT_STRATEGY}
               balances={usage?.accounts}
-              forceShowAutoOption={!effectiveAccount && eligibleAccounts.length === 0}
+              forceShowAutoOption={!effectiveAccount && selectableAccounts.length === 0}
             />
           </select></label>
           {isAutoAccount && showAutoStrategies && (
@@ -1289,7 +1304,10 @@ export function NativeComfyPage({ usage, accounts, accountsLoaded, instances, de
           <button className="button" disabled={!!blocked || starting || startupPending || Boolean(transferringIn) || !accountsLoaded || !accountEligible || !spec || !status?.configured || !validTimeouts || !validStorage} onClick={() => void start()}>
             {starting ? '正在提交…' : startupPending ? '正在启动…' : transferringIn ? '正在转入原生域…' : standbyInstance ? '原地重试启动（复用原卡）' : desktop || !webUiReady ? '启动 / 复用 GPU' : '启动 / 复用 GPU 并进入'}
           </button>
-          {status && !status.configured && <p className="status">尚未完成 Cloudflare 隧道与凭据配置，请点击上方「打开配置向导」。</p>}
+          {status && !status.configured && <p className="status">请先完成{activeMode ? nativeConnectionLabel[activeMode] : '原生 ComfyUI'}连接配置。</p>}
+          {isSsh && !accountEligible && <p className="status" role="status">
+            {nativeAccountReason(sshEligibility?.[effectiveAccount]?.reason_code) || '当前没有可用的 Native SSH 账号。请检查 CLI 授权、Drive 和 CU 余额。'}
+          </p>}
         </>}
         <dialog className="nativeRestartDialog" ref={restartDialog} aria-labelledby="native-restart-title" aria-describedby="native-restart-description">
           <h2 id="native-restart-title">重启原生 ComfyUI</h2>

@@ -30,6 +30,7 @@ class ImageStream(httpx.AsyncByteStream):
 
 @pytest.fixture
 def server(monkeypatch):
+    monkeypatch.setenv("NATIVE_COMFY_CONNECTION_MODE", "cloudflare_tunnel")
     monkeypatch.setattr(settings, "studio_api_token", "studio-admin")
     monkeypatch.setattr(settings, "native_comfy_url", "https://comfy.example.test")
     monkeypatch.setattr(settings, "site_url", "https://studio.example.test")
@@ -189,6 +190,7 @@ def test_concurrent_auto_start_joins_pending_manual_start(server, monkeypatch):
     }, "owner")
     monkeypatch.setattr(native.GpuConfig, "from_env", lambda: type("Config", (), {"real_enabled": True})())
     monkeypatch.setattr(native, "secret_file", lambda name: "configured")
+    monkeypatch.setenv("NATIVE_COMFY_CONNECTION_MODE", "cloudflare_tunnel")
     monkeypatch.setenv("NATIVE_COMFY_COMMIT", "a" * 40)
 
     with pytest.raises(APIError) as failure:

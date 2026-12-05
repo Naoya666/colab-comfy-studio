@@ -107,13 +107,22 @@ async def lifespan(app):
     )
     settings.data_dir.mkdir(parents=True, exist_ok=True)
     sweep_stages(app.state.store)
+    from .gpu import native_relay, native_ssh
     from .port_listeners import PortListenerManager
 
     app.state.port_listeners = PortListenerManager(app)
     await app.state.port_listeners.start_from_store(app.state.store)
+    manager = app.state.native_ssh_tunnels = native_ssh.ColabSshTunnelManager(app.state.repo)
+    previous_manager = native_ssh.api_manager
+    native_ssh.api_manager = manager
     try:
-        yield
+        async with native_relay.listen(manager) as listening:
+            app.state.native_ssh_relay_listening = listening
+            yield
     finally:
+        if native_ssh.api_manager is manager:
+            native_ssh.api_manager = previous_manager
+        await manager.shutdown()
         await app.state.port_listeners.shutdown()
         outputs_client = getattr(app.state, "_native_outputs_http_client", None)
         if outputs_client is not None:

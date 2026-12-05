@@ -169,6 +169,7 @@ def test_retained_native_reclaim_reaches_api_and_preserves_success(runtime, monk
         monkeypatch.setattr(settings, "native_comfy_url", "https://comfy.invalid")
         monkeypatch.setenv("GPU_REAL_ENABLED", "1")
         monkeypatch.setenv("GPU_UNIT_RATE", "0.1")
+        monkeypatch.setenv("NATIVE_COMFY_CONNECTION_MODE", "cloudflare_tunnel")
         monkeypatch.setenv("NATIVE_COMFY_COMMIT", "1" * 40)
         monkeypatch.setattr(native, "secret_file", lambda _: "offline-test-only")
         spec = {"variant": "VARIANT_GPU", "accelerator": "L4", "shape": "SHAPE_STANDARD"}

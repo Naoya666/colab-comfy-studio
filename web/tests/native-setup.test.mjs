@@ -60,3 +60,13 @@ test('Nginx and Caddy proxy templates embed domain, bind port, and streaming/WS 
   assert.match(caddy, /reverse_proxy 127\.0\.0\.1:9001/);
   assert.match(caddy, /flush_interval -1/);
 });
+
+test('Native SSH setup uses three steps and describes account eligibility', async () => {
+  const mod = await loadModule();
+  assert.deepEqual(mod.nativeSetupStepIds('native_ssh'), [1, 4, 5]);
+  assert.deepEqual(mod.nativeSetupStepIds('cloudflare_tunnel'), [1, 2, 3, 4, 5]);
+  assert.match(mod.nativeAccountReason('NATIVE_SSH_CLI_REQUIRED'), /CLI/);
+  assert.match(mod.nativeAccountReason('NATIVE_SSH_CU_REQUIRED'), /补充 CU/);
+  assert.match(mod.nativeAccountReason('NATIVE_SSH_CU_UNVERIFIED'), /刷新余额/);
+  assert.equal(mod.nativeAccountReason(null), '');
+});

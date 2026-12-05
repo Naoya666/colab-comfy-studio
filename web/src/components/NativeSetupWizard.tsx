@@ -18,6 +18,10 @@ import {
   extractComfyCommit,
   extractTunnelToken,
   isValidComfyCommit,
+  nativeAccountReason,
+  nativeSetupStepIds,
+  type NativeAccountEligibility,
+  type NativeConnectionMode,
   parseAccessJsonInput,
   previewTunnelToken,
   sourceLabel,
@@ -25,6 +29,8 @@ import {
 import styles from '../gpu.module.css';
 
 export type NativeSetupPayload = {
+  connection_mode: NativeConnectionMode;
+  connection_configured: boolean;
   configured: boolean;
   web_ui_configured: boolean;
   has_db_override: boolean;
@@ -49,6 +55,7 @@ export type NativeSetupPayload = {
     };
   };
   sources: {
+    connection_mode: string;
     native_comfy_url: string;
     native_comfy_backend_url: string;
     native_comfy_commit: string;
@@ -63,6 +70,10 @@ export type NativeSetupPayload = {
     eligible_accounts: number;
     colab_connected_accounts: number;
     ready_accounts: number;
+    native_ssh_supported: boolean;
+    cli_tunnel_ready_accounts: number;
+    native_ssh_eligible_accounts: number;
+    native_ssh_account_eligibility: NativeAccountEligibility;
   };
 };
 
@@ -106,7 +117,12 @@ export function NativeSetupWizard({
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const [step, setStep] = useState<StepId>(1);
+  const [mode, setMode] = useState<NativeConnectionMode>('native_ssh');
+  const isSsh = mode === 'native_ssh';
+  const steps: readonly StepId[] = nativeSetupStepIds(mode);
+  const currentStep = steps.indexOf(step);
   const [data, setData] = useState<NativeSetupPayload | null>(null);
+  const sshEligibleCount = data?.prerequisites.native_ssh_eligible_accounts || 0;
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
   const [diagnosing, setDiagnosing] = useState(false);
@@ -130,6 +146,7 @@ export function NativeSetupWizard({
 
   const hydrate = useCallback((loaded: NativeSetupPayload) => {
     setData(loaded);
+    setMode(loaded.connection_mode || "cloudflare_tunnel");
     setBackendUrl(loaded.values.native_comfy_backend_url || '');
     setTunnelTokenInput('');
     setAccessClientId(loaded.values.access_client_id || '');
@@ -144,12 +161,14 @@ export function NativeSetupWizard({
     setShowCustomCommit(effectiveCommit !== recommended);
   }, []);
 
-  const loadSetup = useCallback(async () => {
+  const loadSetup = useCallback(async (preserveDraft = false, refreshBalance = false) => {
     setLoading(true);
     setError('');
     try {
+      if (refreshBalance) await apiFetch('/api/gpu/compute/cu-balance', {}, 30_000);
       const loaded = await apiFetch<NativeSetupPayload>('/api/gpu/native/setup');
-      hydrate(loaded);
+      if (preserveDraft) setData(loaded);
+      else hydrate(loaded);
     } catch (cause) {
       setError(apiMessage(cause));
     } finally {
@@ -179,7 +198,7 @@ export function NativeSetupWizard({
   const commitValid = isValidComfyCommit(commitInput);
 
   const stepReady: Record<StepId, boolean> = {
-    1: Boolean(data?.prerequisites.real_gpu_enabled && (data?.prerequisites.ready_accounts || 0) > 0),
+    1: Boolean(data?.prerequisites.real_gpu_enabled && (isSsh ? sshEligibleCount > 0 && data?.prerequisites.native_ssh_supported : (data?.prerequisites.ready_accounts || 0) > 0)),
     2: Boolean(backendUrl.trim() && (tunnelTokenInput.trim() || data?.secrets.tunnel_token_configured)),
     3: Boolean(accessClientId.trim() && (accessClientSecretInput.trim() || data?.secrets.access_client_secret_configured)),
     4: Boolean(commitValid && (entryMode === 'api_only' || publicUrl.trim())),
@@ -219,7 +238,7 @@ export function NativeSetupWizard({
     try {
       const result = await apiFetch<DiagnoseResult>('/api/gpu/native/setup/diagnose', {
         method: 'POST',
-        body: '{}',
+        body: JSON.stringify({ connection_mode: mode }),
       }, 30_000);
       setDiag(result);
     } catch (cause) {
@@ -236,14 +255,17 @@ export function NativeSetupWizard({
     try {
       const body: Record<string, string> = {
         native_comfy_url: entryMode === 'api_only' ? '' : publicUrl.trim(),
-        native_comfy_backend_url: backendUrl.trim(),
+        connection_mode: mode,
         native_comfy_commit: normalizedCommit || recommendedCommit,
-        access_client_id: accessClientId.trim(),
+        ...(isSsh ? {} : {
+          native_comfy_backend_url: backendUrl.trim(),
+          access_client_id: accessClientId.trim(),
+        }),
       };
-      if (accessClientSecretInput.trim()) {
+      if (!isSsh && accessClientSecretInput.trim()) {
         body.access_client_secret = accessClientSecretInput.trim();
       }
-      if (tunnelTokenInput.trim()) {
+      if (!isSsh && tunnelTokenInput.trim()) {
         body.tunnel_token = extractTunnelToken(tunnelTokenInput);
       }
       const saved = await apiFetch<NativeSetupPayload>('/api/gpu/native/setup', {
@@ -282,17 +304,13 @@ export function NativeSetupWizard({
   }
 
   const busy = loading || saving || diagnosing;
-  const triggerLabel = configured === false
-    ? '配置向导'
-    : webUiConfigured === false
-      ? '隧道配置 · 仅 API'
-      : '隧道与域名配置';
+  const triggerLabel = configured && webUiConfigured === false ? '连接配置 · 仅 API' : '连接配置';
 
   return <>
     <button
       className={configured === false ? 'button' : 'button secondary'}
       type="button"
-      onClick={() => openWizard(configured === false ? 1 : 5)}
+      onClick={() => openWizard(1)}
     >
       <SlidersHorizontal size={15} strokeWidth={1.8} aria-hidden />
       {triggerLabel}
@@ -306,14 +324,25 @@ export function NativeSetupWizard({
     >
       <div className="actions nativeApiHeading">
         <div>
-          <h2 id="native-setup-title">原生 ComfyUI 配置向导</h2>
-          <p className="muted small">凭据使用服务器 ENCRYPTION_KEY 加密存库，即时同步至 API / Worker / Watchdog，并兼容已有 .env 配置。</p>
+          <h2 id="native-setup-title">原生 ComfyUI 连接配置</h2>
         </div>
         <button className="button ghost" type="button" disabled={busy} onClick={() => dialog.current?.close()}>关闭</button>
       </div>
 
+      <div className={styles.nativeModeCards} role="group" aria-label="连接方式">
+        {(['native_ssh', 'cloudflare_tunnel'] as const).map(value => (
+          <button type="button" key={value} className={styles.nativeModeCard}
+            aria-pressed={mode === value} disabled={busy || Boolean(data?.active_session_locked && mode !== value)}
+            onClick={() => { setMode(value); setStep(1); setDiag(null); setError(''); setNotice(''); }}>
+            <strong>{value === 'native_ssh' ? 'Native SSH' : 'Cloudflare Tunnel'}</strong>
+            <span>{value === 'native_ssh' ? '需 Colab CLI 授权、Google Drive 与正 CU 余额' : '传统模式 · 需 Named Tunnel 与 Access Service Token'}</span>
+          </button>
+        ))}
+      </div>
       <nav className={styles.wizardTabs} aria-label="配置步骤">
-        {STEPS.map((item) => (
+        {steps.map((id, index) => {
+          const item = STEPS[id - 1];
+          return (
           <button
             key={item.id}
             type="button"
@@ -322,15 +351,16 @@ export function NativeSetupWizard({
             data-done={stepReady[item.id]}
             onClick={() => setStep(item.id)}
           >
-            <span>{item.short}</span>
+            <span>{index + 1}. {item.short.slice(3)}</span>
             {stepReady[item.id] && <CheckCircle2 size={13} aria-hidden />}
           </button>
-        ))}
+          );
+        })}
       </nav>
 
       {data?.active_session_locked && (
         <p className={styles.cuWarning} role="status">
-          当前有运行中或启动中的原生实例：修改 Cloudflare 隧道域名、Tunnel Token 或 Access 凭据前需先停止旧实例；补充网页域名或更新下次启动的 ComfyUI 版本可直接保存。
+          请先停止当前原生实例，再切换连接方式或修改 Cloudflare 凭据。
         </p>
       )}
 
@@ -382,6 +412,21 @@ export function NativeSetupWizard({
                   </span>
                 </div>
 
+                {isSsh ? (
+                  <div className={styles.wizardCheckRow}>
+                    <div>
+                      <strong>Native SSH 账号资格</strong>
+                      <p className="muted small">
+                        {data.prerequisites.cli_tunnel_ready_accounts || 0} 个账号已授权 Colab CLI 与 Drive，
+                        {sshEligibleCount} 个已确认正 CU 余额。远端 SSH 能力将在首次启动时验证。
+                      </p>
+                      {[...new Set(Object.values(data.prerequisites.native_ssh_account_eligibility || {})
+                        .filter(item => !item.eligible).map(item => nativeAccountReason(item.reason_code)).filter(Boolean))]
+                        .map(reason => <p key={reason} className="muted small">{reason}</p>)}
+                    </div>
+                    <span className={`pill ${stepReady[1] ? 'solid' : 'danger'}`}>{stepReady[1] ? '就绪' : '未就绪'}</span>
+                  </div>
+                ) : (
                 <div className={styles.wizardCheckRow}>
                   <div>
                     <strong>可用 Google 账号（同时连接 Colab 与 Drive）</strong>
@@ -395,13 +440,14 @@ export function NativeSetupWizard({
                     {data.prerequisites.ready_accounts > 0 ? `${data.prerequisites.ready_accounts} 个就绪` : '未就绪'}
                   </span>
                 </div>
+                )}
               </div>
 
               <div className="actions">
-                <button type="button" className="button secondary small" disabled={busy} onClick={() => void loadSetup()}>
-                  <RefreshCw size={14} aria-hidden />刷新检查状态
+                <button type="button" className="button secondary small" disabled={busy} onClick={() => void loadSetup(true, isSsh)}>
+                  <RefreshCw size={14} aria-hidden />{isSsh ? '刷新 CU 余额' : '刷新检查状态'}
                 </button>
-                {onOpenSettings && (!data.prerequisites.oauth_configured || data.prerequisites.ready_accounts === 0) && (
+                {onOpenSettings && (!data.prerequisites.oauth_configured || (isSsh ? sshEligibleCount === 0 : data.prerequisites.ready_accounts === 0)) && (
                   <button
                     type="button"
                     className="button small"
@@ -417,7 +463,7 @@ export function NativeSetupWizard({
             </section>
           )}
 
-          {step === 2 && (
+          {!isSsh && step === 2 && (
             <section className={styles.stack} aria-label={STEPS[1].title}>
               <h3>第二步：创建 Cloudflare Named Tunnel（内网数据通道）</h3>
               <ol className={styles.oauthSteps}>
@@ -492,7 +538,7 @@ export function NativeSetupWizard({
             </section>
           )}
 
-          {step === 3 && (
+          {!isSsh && step === 3 && (
             <section className={styles.stack} aria-label={STEPS[2].title}>
               <h3>第三步：用 Cloudflare Access Service Auth 锁住内部隧道</h3>
               <ol className={styles.oauthSteps}>
@@ -566,7 +612,7 @@ export function NativeSetupWizard({
 
           {step === 4 && (
             <section className={styles.stack} aria-label={STEPS[3].title}>
-              <h3>第四步：选择访问入口与 ComfyUI 版本</h3>
+              <h3>选择访问入口与 ComfyUI 版本</h3>
 
               <div className={`${styles.segmented} ${styles.segmentedStackMobile}`} role="tablist" aria-label="原生访问模式">
                 <button
@@ -711,16 +757,18 @@ export function NativeSetupWizard({
 
           {step === 5 && (
             <section className={styles.stack} aria-label={STEPS[4].title}>
-              <h3>第五步：保存配置并运行零成本预检</h3>
+              <h3>保存配置并运行免开机预检</h3>
               <p className="muted small">
-                预检不会申请 Colab GPU，也不会消耗任何 CU。它会在开机前提前验证 Cloudflare Access 是否拦截了未授权路径、Service Token 能否穿透 Access，以及公网反代是否把 Host 正确透传到本站。
+                {isSsh ? '预检检查账号资格、SSH 传输和网页入口。' : '预检检查 Cloudflare Access 防护、Service Token 和网页入口。'}
               </p>
 
               <dl className={styles.kv}>
+                {!isSsh && <>
                 <dt>内部隧道域名</dt><dd>{backendUrl.trim() || '未填写'}</dd>
                 <dt>Tunnel Token</dt><dd>{tunnelTokenInput.trim() ? '将更新为新输入的 Token' : data.secrets.tunnel_token_configured ? '保持已配置值' : '未填写'}</dd>
                 <dt>Access Client ID</dt><dd>{accessClientId.trim() || '未填写'}</dd>
                 <dt>Access Secret</dt><dd>{accessClientSecretInput.trim() ? '将更新为新输入的 Secret' : data.secrets.access_client_secret_configured ? '保持已配置值' : '未填写'}</dd>
+                </>}
                 <dt>原生网页域名</dt><dd>{entryMode === 'api_only' ? '留空（仅 API 模式）' : publicUrl.trim() || '未填写'}</dd>
                 <dt>ComfyUI 版本</dt><dd>{normalizedCommit ? normalizedCommit.slice(0, 12) : '未填写'}</dd>
               </dl>
@@ -820,17 +868,17 @@ export function NativeSetupWizard({
               type="button"
               className="button secondary"
               disabled={step === 1 || busy}
-              onClick={() => setStep((s) => Math.max(1, s - 1) as StepId)}
+              onClick={() => setStep(steps[Math.max(0, currentStep - 1)])}
             >
               <ChevronLeft size={15} aria-hidden />上一步
             </button>
-            <span className="muted small">第 {step} / 5 步</span>
+            <span className="muted small">第 {currentStep + 1} / {steps.length} 步</span>
             {step < 5 ? (
               <button
                 type="button"
                 className="button"
                 disabled={busy}
-                onClick={() => setStep((s) => Math.min(5, s + 1) as StepId)}
+                onClick={() => setStep(steps[Math.min(steps.length - 1, currentStep + 1)])}
               >
                 下一步<ChevronRight size={15} aria-hidden />
               </button>

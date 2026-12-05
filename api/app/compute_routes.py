@@ -378,10 +378,12 @@ def _sync_live_native_download_priority(store, owner_id: str) -> bool | None:
     if storage.get("model_storage_mode") != "local":
         return None
     try:
-        base, auth = native.backend_for(repo, owner_id)
+        target = native.backend_target(repo, owner_id, lease)
+        base, auth = target.base_url, target.headers
         channel = native_model_api.headers(base, auth, lease, repo=repo)
         context = native_model_api.runtime_context(repo, lease, credentials=False)
-        native_model_api.rpc_sync("POST", base, channel, "/catalog", body=context, timeout=5)
+        with target.client(timeout=5) as client:
+            native_model_api.rpc_sync("POST", base, channel, "/catalog", body=context, timeout=5, client=client)
         return True
     except Exception as exc:
         logging.getLogger(__name__).warning("live native download priority sync skipped (%s)", type(exc).__name__)

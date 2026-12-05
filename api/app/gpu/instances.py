@@ -1264,6 +1264,9 @@ class InstanceService:
                     native_draining=False,
                     native_bootstrap_failed=False,
                     native_bootstrap_job_id=job["id"],
+                    native_connection_mode=_native.resolve_lease_connection_mode(job),
+                    domain_generation=int(lease_data.get("domain_generation") or data.get("domain_generation") or 0),
+                    ssh_host_pubkeys=None,
                     native_model_storage=_native.model_storage(policy),
                     native_idle_minutes=policy.get("retain_idle_minutes"),
                     generation_timeouts=False,
@@ -1665,7 +1668,8 @@ class InstanceService:
         key, stable_id = self._attempt_key(job)
         policy = self._job_policy(job)
         requested_instance = self._requested(job, "instance_id")
-        requested_account = None if job.get("auto_select_account") is True else self._requested(job, "account_id")
+        requested_account = (job.get("native_ssh_verified_account")
+                             or (None if job.get("auto_select_account") is True else self._requested(job, "account_id")))
         reuse_action = str(policy.get("reuse_action") or job.get("reuse_action") or "auto")
         wait_delete_id = job.get("wait_for_deleted_instance_id")
         if reuse_action == "replace":
@@ -2931,6 +2935,10 @@ class InstanceService:
         self._set(instance, archived_inst_payload, state="deleted", session=session)
 
         # Evaluate and persist L3 recovery plan inside the exact same DB transaction (§5.3(2))
+        if pool == POOL_NATIVE:
+            from .native_connection import resolve_lease_connection_mode
+
+            reclaim_snapshot["native_connection_mode"] = resolve_lease_connection_mode(lease_data_before)
         takeover = recovery.on_runtime_reclaimed_in_tx(
             self.repo,
             session,

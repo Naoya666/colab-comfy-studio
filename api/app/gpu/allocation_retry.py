@@ -491,8 +491,10 @@ def _resolve_candidate_accounts_in_tx(
         extract_job_strategy,
         order_accounts_in_tx,
     )
+    from .native_connection import SSH, resolve_lease_connection_mode
     from .repository import GpuAllocationCursorRow
 
+    native_ssh = resolve_lease_connection_mode(job) == SSH
     strategy = extract_job_strategy(job)
     acct_rows = session.scalars(select(GpuAccountRow).where(GpuAccountRow.owner_id == owner_id)).all()
     alias_map: dict[str, str] = {}
@@ -505,7 +507,7 @@ def _resolve_candidate_accounts_in_tx(
 
     colab_connected = _colab_connected_account_ids_in_tx(session, owner_id)
 
-    if auto_select and strategy == STRATEGY_MAX_BALANCE:
+    if auto_select and strategy == STRATEGY_MAX_BALANCE and not native_ssh:
         locked_max = (
             job.get("account_id")
             or job.get("retry_target_account_id")
@@ -568,7 +570,25 @@ def _resolve_candidate_accounts_in_tx(
     }
     cu_excluded: dict[str, dict[str, str]] = {}
     filtered: list[str] = []
+    if native_ssh:
+        from . import ccu, native_admission
+        from .account_health import account_credential
+        from .colab import is_cli_tunnel_credential
+
+        credentials = [repo._row(row) for row in session.scalars(
+            select(GpuCredentialRow).where(GpuCredentialRow.owner_id == owner_id)
+        )]
+        for aid in raw_ids:
+            if not is_cli_tunnel_credential(account_credential(repo._row(by_id[aid]), "colab", credentials)):
+                reason = native_admission.CLI_REQUIRED
+            else:
+                reason = native_admission.balance_reason(ccu.setting(session, ccu._snapshot_key(owner_id, aid)))
+            if reason in {native_admission.CLI_REQUIRED, native_admission.CU_REQUIRED}:
+                cu_excluded[aid] = {"alias": alias_map.get(aid, aid), "code": reason,
+                                    "reason": native_admission.MESSAGES[reason]}
     for aid in raw_ids:
+        if aid in cu_excluded:
+            continue
         if aid in hard_map:
             cu_excluded[aid] = {
                 "alias": alias_map.get(aid, aid),
@@ -1409,6 +1429,15 @@ def revalidate_before_allocation(
         if global_cu_stop:
             return _abort("CU_DAILY_LIMIT_REACHED", global_cu_stop)
         if not accounts:
+            from .native_connection import SSH, resolve_lease_connection_mode
+
+            if resolve_lease_connection_mode(jdata) == SSH and excluded_accounts:
+                from . import native_admission
+
+                reasons = {item.get("code") for item in excluded_accounts.values()} & native_admission.MESSAGES.keys()
+                if reasons:
+                    rejected = native_admission.candidate_error(reasons)
+                    return _abort(rejected.code, rejected.message)
             return _abort(
                 "ACCOUNT_UNAVAILABLE",
                 "当前所有可用 Google 账号均已受限、禁用或触及余额底线，已停止自动排队抢卡",

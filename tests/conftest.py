@@ -17,6 +17,8 @@ COUNTS = dict(real_runtime_create_count=0, real_runtime_delete_count=0,
 ATTEMPTS = []
 
 
+_SOCKET_CONNECT = socket.socket.connect
+
 def deny(*args, **kwargs):
     request = next((arg for arg in args if isinstance(arg, httpx.Request)), None)
     if request is not None:
@@ -48,6 +50,17 @@ def offline_gate(monkeypatch, tmp_path):
     yield
     assert len(ATTEMPTS) == start, "Real network was attempted (even if caught by application)"
     assert all(count == 0 for count in COUNTS.values())
+
+
+@pytest.fixture
+def allow_ipv4_loopback(monkeypatch, offline_gate):
+    """Allow only explicit IPv4 loopback addresses for real local protocol fixtures."""
+    def connect(sock, address):
+        if sock.family == socket.AF_INET and isinstance(address, tuple) and address[0] == "127.0.0.1":
+            return _SOCKET_CONNECT(sock, address)
+        return deny(sock, address)
+
+    monkeypatch.setattr(socket.socket, "connect", connect)
 
 
 def pytest_sessionfinish(session, exitstatus):

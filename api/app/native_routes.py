@@ -97,7 +97,7 @@ async def _http_client(app, *, timeout: float | None = None):
         yield get_native_gateway(app).http_client()
         return
     kwargs = {"timeout": timeout} if timeout is not None else {}
-    async with httpx.AsyncClient(**kwargs) as client:
+    async with httpx.AsyncClient(trust_env=False, **kwargs) as client:
         yield client
 
 
@@ -201,7 +201,7 @@ async def _fetch_native_telemetry(
                 return cached[1]
 
     try:
-        url, headers = await asyncio.to_thread(native.backend_for, repo, owner_id)
+        url, headers = await native.backend_async(repo, owner_id, lease, app)
     except APIError:
         return None
 
@@ -280,9 +280,13 @@ def clear_setup(request: Request, user=Depends(current_user)):
 
 
 @router.post("/setup/diagnose")
-async def diagnose_setup(request: Request, user=Depends(current_user)):
+async def diagnose_setup(request: Request, body: dict | None = None, user=Depends(current_user)):
     admin(user)
-    result = await asyncio.to_thread(native_config.diagnose_setup, request.app.state.repo, user["id"])
+    result = await asyncio.to_thread(
+        native_config.diagnose_setup, request.app.state.repo, user["id"],
+        connection_mode=(body or {}).get("connection_mode"),
+        relay_listening=getattr(request.app.state, "native_ssh_relay_listening", None),
+    )
     response = ok(result, request)
     response.headers["Cache-Control"] = "no-store"
     return response
@@ -448,7 +452,7 @@ async def free_memory(
     if native.restart_active(lease):
         raise APIError("NATIVE_RESTARTING", "原生 ComfyUI 正在重启，请稍后再试", 409)
 
-    url, headers = await asyncio.to_thread(native.backend_for, repo, owner_id)
+    url, headers = await native.backend_async(repo, owner_id, lease, request.app)
     before = await _fetch_native_telemetry(repo, owner_id, lease, force_refresh=True, app=request.app)
     queue_running = int(before.get("queue_running") or 0) if isinstance(before, dict) else 0
     deferred_by_queue = queue_running > 0
@@ -580,12 +584,7 @@ def _load_status_snapshot(repo, owner_id: str):
         else (native.model_storage(job.get("execution_policy")) if job and job["state"] not in native.TERMINAL else None)
     )
     can_restart_base = bool(lease and standby_instance is None) and native_restart.can_restart(repo, lease)
-    backend_info = None
-    if lease and standby_instance is None and lease.get("native_ready") and not native.restart_active(lease):
-        try:
-            backend_info = native.backend_for(repo, owner_id)
-        except APIError:
-            backend_info = None
+    probe_backend = bool(lease and standby_instance is None and lease.get("native_ready") and not native.restart_active(lease))
     rec_plan = recovery.public_plan(recovery.latest_plan_for_pool(repo, owner_id, "native"))
     return (
         lease,
@@ -596,7 +595,7 @@ def _load_status_snapshot(repo, owner_id: str):
         ncfg,
         model_storage,
         can_restart_base,
-        backend_info,
+        probe_backend,
         rec_plan,
         now,
         transferred_out,
@@ -617,7 +616,7 @@ async def status(request: Request, user=Depends(current_user)):
         ncfg,
         model_storage,
         can_restart_base,
-        backend_info,
+        probe_backend,
         rec_plan,
         now,
         transferred_out,
@@ -628,11 +627,11 @@ async def status(request: Request, user=Depends(current_user)):
                      and instance.get("remote_delete_source") == RUNTIME_MISSING)
     ready = False
     disk = {}
-    if backend_info is not None:
-        url, headers = backend_info
+    if probe_backend:
         try:
+            url, headers = await native.backend_async(repo, user["id"], lease, request.app)
             async with _http_client(request.app, timeout=8) as client:
-                if lease.get("native_model_storage"):
+                if lease.get("native_model_storage") or native.resolve_lease_connection_mode(lease) == native.SSH:
                     stats_res, metrics_res = await asyncio.gather(
                         client.get(url + "/system_stats", headers=headers, timeout=8),
                         client.get(url + "/studio_native/state", headers=headers, timeout=8),
@@ -640,8 +639,12 @@ async def status(request: Request, user=Depends(current_user)):
                     )
                     if not isinstance(stats_res, Exception):
                         ready = stats_res.status_code == 200 and isinstance(stats_res.json().get("system"), dict)
+                    if native.resolve_lease_connection_mode(lease) == native.SSH and (isinstance(metrics_res, Exception) or not metrics_res.is_success):
+                        ready = False
                     if ready and not isinstance(metrics_res, Exception) and metrics_res.is_success:
                         state = metrics_res.json()
+                        if native.resolve_lease_connection_mode(lease) == native.SSH:
+                            ready = state.get("lease_id") == lease["id"]
                         disk = {k: state[k] for k in ("disk_free_bytes", "vfs_cache_bytes") if type(state.get(k)) is int}
                 else:
                     response = await client.get(url + "/system_stats", headers=headers, timeout=8)
@@ -674,8 +677,19 @@ async def status(request: Request, user=Depends(current_user)):
     )
     resolved_state = "stopped" if transferred_out else (job["state"] if job else "stopped")
     resolved_ready = False if (transferred_out or standby_instance is not None) else ready
-    return ok({"configured": bool(ncfg.tunnel_configured or (not ncfg.has_db_override and ncfg.any_configured)),
+    ssh_eligibility = (
+        (await asyncio.to_thread(native_config._prerequisites, repo, user["id"]))["native_ssh_account_eligibility"]
+        if ncfg.connection_mode == native.SSH else None
+    )
+    configured = ncfg.tunnel_configured or (
+        ncfg.connection_mode == native.CLOUDFLARE and not ncfg.has_db_override and ncfg.any_configured
+    )
+    return ok({"configured": configured,
                "tunnel_configured": ncfg.tunnel_configured,
+               "connection_configured": ncfg.tunnel_configured,
+               "connection_mode": ncfg.connection_mode,
+               "native_ssh_account_eligibility": ssh_eligibility,
+               "active_connection_mode": native.resolve_lease_connection_mode(lease) if lease and not transferred_out else None,
                "web_ui_configured": ncfg.web_ui_configured,
                "url": ncfg.native_comfy_url,
                "timeouts": native.timeout_options(), "model_storage_defaults": native.model_storage_defaults(),
@@ -695,6 +709,7 @@ async def status(request: Request, user=Depends(current_user)):
                "standby_instance": standby_instance,
                "transferring_in": transferring_in,
                "reason": RUNTIME_MISSING if reclaimed else None,
+               "error_code": (job or {}).get("error_code"),
                "error": RUNTIME_MISSING_MESSAGE if reclaimed else (job or {}).get("error_message"),
                "events": [{"message": e.get("message"), "state": e.get("state"), "created_at": e.get("created_at")}
                           for e in job_events[:30]]}, request)
@@ -730,7 +745,7 @@ def _local_lease(request, owner):
 @router.get("/workflows")
 async def list_workflows(request: Request, refresh: bool = False, user=Depends(current_user)):
     repo, lease = await asyncio.to_thread(_local_lease, request, user["id"])
-    base, auth = await asyncio.to_thread(native.backend_for, repo, user["id"])
+    base, auth = await native.backend_async(repo, user["id"], lease, request.app)
     suffix = "/workflows?refresh=1" if refresh else "/workflows"
     async with _http_client(request.app) as client:
         result = await native_model_api.rpc(client, "GET", base, native_model_api.headers(base, auth, lease, repo=repo), suffix)
@@ -802,7 +817,7 @@ async def save_workflow(body: dict, request: Request, user=Depends(current_user)
     write_id = uuid4().hex
     await asyncio.to_thread(native.begin_write, repo, lease, write_id=write_id)
     try:
-        base, auth = await asyncio.to_thread(native.backend_for, repo, user["id"])
+        base, auth = await native.backend_async(repo, user["id"], lease, request.app)
         async with _http_client(request.app) as client:
             result = await native_model_api.rpc(
                 client, "POST", base, native_model_api.headers(base, auth, lease, repo=repo), "/workflows",
@@ -821,7 +836,7 @@ async def delete_workflow(source: str, path: str, request: Request, user=Depends
     write_id = uuid4().hex
     await asyncio.to_thread(native.begin_write, repo, lease, write_id=write_id)
     try:
-        base, auth = await asyncio.to_thread(native.backend_for, repo, user["id"])
+        base, auth = await native.backend_async(repo, user["id"], lease, request.app)
         async with _http_client(request.app) as client:
             result = await native_model_api.rpc(
                 client, "POST", base, native_model_api.headers(base, auth, lease, repo=repo), "/workflows/delete",
@@ -857,7 +872,7 @@ async def prepare_models(body: dict, request: Request, user=Depends(current_user
     write_id = uuid4().hex
     await asyncio.to_thread(native.begin_write, repo, lease, write_id=write_id)
     try:
-        base, auth = await asyncio.to_thread(native.backend_for, repo, user["id"])
+        base, auth = await native.backend_async(repo, user["id"], lease, request.app)
         async with _http_client(request.app) as client:
             result = await native_model_api.start(
                 client, base, native_model_api.headers(base, auth, lease, repo=repo), repo, lease,
@@ -899,7 +914,7 @@ async def model_preparation(ident: str, request: Request, user=Depends(current_u
     repo, lease = await asyncio.to_thread(_local_lease, request, user["id"])
     if ident != "latest" and not re.fullmatch(r"[0-9a-f]{32}", ident):
         raise APIError("NATIVE_MODEL_PREPARATION_MISSING", "准备记录不存在", 404)
-    base, auth = await asyncio.to_thread(native.backend_for, repo, user["id"])
+    base, auth = await native.backend_async(repo, user["id"], lease, request.app)
     async with _http_client(request.app) as client:
         result = await native_model_api.rpc(client, "GET", base, native_model_api.headers(base, auth, lease, repo=repo),
                                             "/prepare/" + ident)

@@ -7819,3 +7819,37 @@
     justify-content: flex-start;
   }
 }
+
+.nativeModeCards {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 15rem), 1fr));
+  gap: 0.625rem;
+  margin-block: 0.875rem;
+}
+
+.nativeModeCard {
+  display: grid;
+  gap: 0.25rem;
+  padding: 0.75rem;
+  border: 1px solid var(--line);
+  border-radius: 0.625rem;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: start;
+  cursor: pointer;
+}
+
+.nativeModeCard span {
+  font-size: 0.8125rem;
+}
+
+.nativeModeCard[aria-pressed="true"] {
+  border-color: currentColor;
+  background: color-mix(in srgb, currentColor 6%, transparent);
+}
+
+.nativeModeCard:disabled {
+  cursor: default;
+  opacity: 0.65;
+}

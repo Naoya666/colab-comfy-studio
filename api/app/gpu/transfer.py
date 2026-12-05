@@ -39,6 +39,7 @@ from .instances import (
 )
 from .manifest import digest
 from .mcp import MCPTransient
+from .native_connection import CLOUDFLARE, SSH, resolve_lease_connection_mode
 from .repository import GpuEventRow, GpuInstanceRow, GpuJobRow, GpuLeaseRow
 from .specs import spec_key
 
@@ -57,6 +58,8 @@ _POOL_LABELS = {
 }
 
 _OLD_NATIVE_LEASE_FIELDS = (
+    "native_connection_mode",
+    "ssh_host_pubkeys",
     "native_comfy",
     "native_ready",
     "native_draining",
@@ -235,19 +238,27 @@ def _check_native_config_and_drive(
     owner_id: str,
     account_id: str | None,
     provider: str,
+    *,
+    snapshot_gate=True,
 ) -> tuple[str, str, int] | None:
-    """Validate tunnel config and Drive authorization required for transferring to native."""
+    """Validate the connection and account for transfer to the native domain."""
     if provider == "mock":
         return None
     cfg = GpuConfig.from_env()
     reader = None if native.secret_file is native._default_secret_file else native.secret_file
     ncfg = native_config.resolve(repo, owner_id, use_cache=False, file_reader=reader)
-    if (not ncfg.native_comfy_url and not ncfg.native_comfy_backend_url) or not cfg.real_enabled:
+    if not ncfg.any_configured or not cfg.real_enabled:
         return ("NATIVE_CONFIG", "请先配置原生 ComfyUI 隧道并启用真实 GPU", 503)
     try:
-        native.backend_for(repo, owner_id)
-        if not ncfg.tunnel_token:
-            native.secret_file("NATIVE_COMFY_TUNNEL_TOKEN_FILE")
+        if ncfg.connection_mode == CLOUDFLARE:
+            native.backend_for(repo, owner_id)
+            if not ncfg.tunnel_token:
+                native.secret_file("NATIVE_COMFY_TUNNEL_TOKEN_FILE")
+        else:
+            from . import native_ssh
+
+            if not settings.encryption_key or not native_ssh.supported():
+                raise APIError("NATIVE_CONFIG", "请配置 Native SSH 传输与 ENCRYPTION_KEY", 503)
     except APIError as exc:
         return (exc.code, exc.message, exc.status)
     commit = ncfg.native_comfy_commit
@@ -270,6 +281,16 @@ def _check_native_config_and_drive(
             "无法验证该实例存储账号的 Google Drive 授权状态，请稍后重试",
             409,
         )
+    if snapshot_gate and ncfg.connection_mode == SSH:
+        from . import native_admission
+
+        if not native_admission.cli_authorized(repo, owner_id, account_id):
+            reason = native_admission.CLI_REQUIRED
+        else:
+            reason = native_admission.balance_reason(ccu.snapshots(repo, owner_id).get(account_id))
+        if reason:
+            rejected = native_admission.error(reason)
+            return (rejected.code, rejected.message, rejected.status)
     return None
 
 
@@ -583,11 +604,18 @@ def start_transfer(
     if target_pool == pre_pool:
         raise APIError("INVALID_TRANSFER_TARGET", "目标域不能与实例当前所属域相同", 422)
 
-    # Check native config & Drive authorization outside write locks when target == native.
+    # Sample CU before taking the dispatch and database locks.
+    native_mode, sample_version = CLOUDFLARE, None
     if target_pool == POOL_NATIVE:
-        cfg_err = _check_native_config_and_drive(repo, owner_id, pre_account_id, pre_provider)
+        cfg_err = _check_native_config_and_drive(repo, owner_id, pre_account_id, pre_provider, snapshot_gate=False)
         if cfg_err is not None:
             raise APIError(cfg_err[0], cfg_err[1], cfg_err[2])
+        if pre_provider == "colab":
+            native_mode = native_config.resolve(repo, owner_id, use_cache=False).connection_mode
+            if native_mode == SSH:
+                from . import native_admission
+
+                sample_version = native_admission.verify_live(repo, owner_id, pre_account_id)
 
     # Lock-free live probe when transferring out of a ready native ComfyUI instance (Spec §4.2(1)).
     pre_native_last_write = pre_ldata.get("native_last_write")
@@ -614,6 +642,12 @@ def start_transfer(
     with repo.store.dispatch_lock() as dispatch_ok:
         if not dispatch_ok:
             raise APIError("SCHEDULER_BUSY", "调度正在同步，请稍后使用相同幂等键重试", 503, True)
+        if target_pool == POOL_NATIVE and pre_provider == "colab":
+            current_mode = native_config.resolve(repo, owner_id, use_cache=False).connection_mode
+            if current_mode != native_mode:
+                raise APIError("NATIVE_SETUP_CHANGED", "连接配置已改变，请重新确认转移", 409, True)
+            if current_mode == SSH:
+                native_admission.recheck_live(repo, owner_id, pre_account_id, sample_version)
         with instance_service._admission(), instance_service._tx() as session:
             operation, prior, done = instance_service._operation(
                 session, owner_id, instance_id, "transfer", key, canonical_body
@@ -661,6 +695,8 @@ def start_transfer(
             transfer_deadline = now + hard_timeout
             provider = str(idata.get("provider") or "mock")
             account_id = inst.account_id or idata.get("account_id")
+            if target_pool == POOL_NATIVE and (account_id != pre_account_id or provider != pre_provider):
+                raise APIError("INSTANCE_CONFLICT", "实例账号已改变，请重新确认转移", 409, True)
             baseline_digest = idata.get("vm_baseline_digest") or ldata.get("vm_baseline_digest")
             from_native_failed = bool(idata.get("native_bootstrap_failed"))
 
@@ -719,6 +755,7 @@ def start_transfer(
                 "to_pool": target_pool,
                 "from_native_bootstrap_failed": from_native_failed,
                 "target_options": normalized_options,
+                **({"native_connection_mode": native_mode} if target_pool == POOL_NATIVE else {}),
                 "expected_baseline_digest": baseline_digest,
                 "expected_instance_version": post_instance_version,
                 "instance_id": instance_id,
@@ -793,7 +830,9 @@ def start_transfer(
                 "transfer_id": transfer_id,
             }
             instance_service._finish_operation(operation, result, session)
-            return result
+    if from_pool == POOL_NATIVE and pre_lease_id:
+        native.close_ssh_session({**pre_ldata, "id": pre_lease_id})
+    return result
 
 
 def _quarantine_instance(
@@ -967,11 +1006,12 @@ def _commit_clean_transfer(
 
     # Resolve native config & Drive account outside the write transaction when targeting native.
     native_commit = "0" * 40
+    native_mode = resolve_lease_connection_mode(job)
     drive_account_id = account_id
     if to_pool == POOL_NATIVE:
         if provider == "colab":
             reader = None if native.secret_file is native._default_secret_file else native.secret_file
-            ncfg = native_config.resolve(repo, owner_id, use_cache=False, file_reader=reader)
+            ncfg = native_config.resolve(repo, owner_id, use_cache=False, file_reader=reader, connection_mode=native_mode)
             native_commit = ncfg.native_comfy_commit
         try:
             drive_account_id = AccountService(repo, owner_id).resolve_drive_account_id(account_id) or account_id
@@ -1288,6 +1328,7 @@ def _commit_clean_transfer(
                 "account_id": account_id,
                 "retain_idle_minutes": idle_min,
                 "max_runtime_minutes": max_rt,
+                "native_connection_mode": native_mode,
                 **storage,
             }
             from .rates import dynamic_rate_map, minute_rate
@@ -1333,6 +1374,7 @@ def _commit_clean_transfer(
                 "params": {},
                 "snapshot": {
                     "native_comfy": True,
+                    "native_connection_mode": native_mode,
                     "native_plugin_generation": opts.get("plugin_generation"),
                     "bound_graph": {},
                     "manifest": {
@@ -1400,6 +1442,7 @@ def _commit_clean_transfer(
                     native_ready=False,
                     native_draining=False,
                     native_bootstrap_job_id=boot_job_id,
+                    native_connection_mode=native_mode,
                     native_idle_minutes=idle_min,
                     native_model_storage=storage,
                     drive_account_id=drive_account_id,

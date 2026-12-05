@@ -10,6 +10,7 @@ import http.cookiejar
 import json
 import logging
 import posixpath
+import re
 import secrets
 import time
 import uuid
@@ -287,7 +288,7 @@ class NativeGateway:
     def http_client(self):
         if self._http_client is None:
             self._http_client = httpx.AsyncClient(
-                timeout=httpx.Timeout(None, connect=15), follow_redirects=False,
+                timeout=httpx.Timeout(None, connect=15), follow_redirects=False, trust_env=False,
                 limits=httpx.Limits(max_connections=100, max_keepalive_connections=100),
                 cookies=_NoStoreCookieJar(),
             )
@@ -606,6 +607,11 @@ class NativeGateway:
                 raise APIError("NATIVE_REQUEST_CLOSED", "连接已关闭，工作流未提交", 499)
             current = await asyncio.to_thread(repo.get, "jobs", job["id"], owner) or job
             if current.get("state") in native.TERMINAL - {"completed"}:
+                from .gpu import native_admission
+
+                error_code = current.get("error_code")
+                if error_code in native_admission.MESSAGES:
+                    raise native_admission.error(error_code)
                 raise APIError("NATIVE_START_FAILED", "原生 ComfyUI 启动失败，请在 Studio 查看启动记录", 503)
             lease = await asyncio.to_thread(native.active_lease, repo, owner)
             if lease:
@@ -620,8 +626,8 @@ class NativeGateway:
             await asyncio.sleep(min(remaining, 1))
 
     @staticmethod
-    def target(scope, repo=None, owner="owner"):
-        base, auth = native.backend_for(repo, owner)
+    def target(scope, repo=None, owner="owner", *, backend=None):
+        base, auth = backend if backend is not None else native.backend_for(repo, owner)
         raw_path = scope.get("raw_path")
         raw = raw_path.decode("ascii") if raw_path else quote(scope["path"], safe="/")
         query = scope.get("query_string", b"").decode("ascii")
@@ -634,7 +640,8 @@ class NativeGateway:
     ):
         cors_headers = cors_headers or {}
         repo = self.studio_app.state.repo
-        url, base, auth = self.target(scope, repo=repo, owner=lease["owner_id"])
+        transport = await native.backend_target_async(repo, lease["owner_id"], lease, self.studio_app)
+        url, base, auth = self.target(scope, backend=(transport.base_url, transport.headers))
         if key:
             url = base + quote(path, safe="/")
             if file:
@@ -669,12 +676,19 @@ class NativeGateway:
                     await asyncio.wait_for(stop_heartbeat.wait(), 10)
                 except TimeoutError:
                     await asyncio.to_thread(native.update_write, repo, lease, write_id)
-        if mutating:
-            await asyncio.to_thread(
-                native.begin_write, repo, lease,
-                allow_stopping=normalized_internal in {"/interrupt", "/queue"},
-                write_id=write_id,
-            )
+        if transport.entry:
+            transport.entry.active_streams += 1
+        try:
+            if mutating:
+                await asyncio.to_thread(
+                    native.begin_write, repo, lease,
+                    allow_stopping=normalized_internal in {"/interrupt", "/queue"},
+                    write_id=write_id,
+                )
+        except BaseException:
+            if transport.entry:
+                transport.entry.active_streams -= 1
+            raise
         heartbeat = asyncio.create_task(activity()) if mutating else None
         downstream_started = False
         reservation = None
@@ -824,6 +838,8 @@ class NativeGateway:
                     {"error": "NATIVE_UPSTREAM_UNAVAILABLE"}, status_code=502, headers=cors_headers
                 )(scope, receive, send)
         finally:
+            if transport.entry:
+                transport.entry.active_streams -= 1
             stop_heartbeat.set()
             try:
                 if heartbeat:
@@ -891,19 +907,22 @@ class NativeGateway:
             if not lease or not lease.get("native_ready"):
                 close_code = 1008
                 return await ws.close(code=1008)
-            url, base, auth = self.target(scope, repo=repo, owner=lease["owner_id"])
+            transport = await native.backend_target_async(repo, lease["owner_id"], lease, self.studio_app)
+            url, base, auth = self.target(scope, backend=(transport.base_url, transport.headers))
             headers = clean_headers(httpx.Headers(scope["headers"]), request=True)
             headers = [(k, v) for k, v in headers if k.lower() not in {"origin", "referer"}]
             headers += list(auth.items())
             protocols = scope.get("subprotocols") or None
             async with connect(
-                url.replace("https://", "wss://", 1),
+                re.sub(r"^http", "ws", url, count=1),
                 origin=base,
                 additional_headers=headers,
                 subprotocols=protocols,
                 max_size=32 * 1024 * 1024,
                 compression=None,
                 open_timeout=15,
+                ping_timeout=90 if transport.mode == native.SSH else 20,
+                proxy=None if transport.mode == native.SSH else True,
             ) as upstream:
                 await ws.accept(subprotocol=upstream.subprotocol)
 
@@ -1004,6 +1023,11 @@ class NativeHostMiddleware:
                 if gateway is not None:
                     await gateway.close()
         if scope["type"] in {"http", "websocket"}:
+            path = _normalized_gateway_path(scope)
+            if path == "/_internal/native-ssh" or path.startswith("/_internal/native-ssh/"):
+                if scope["type"] == "websocket":
+                    return await WebSocket(scope, receive, send).close(code=1008)
+                return await Response(status_code=404)(scope, receive, send)
             handled = await dispatch_native_scope(self.studio_app, scope, receive, send, dedicated_port=False)
             if handled:
                 return

@@ -63,7 +63,7 @@ def headers(base, auth, lease, repo=None):
     return {
         **auth,
         "Origin": base,
-        "X-Studio-Model-Channel": native.model_channel_for(lease["id"], repo=repo, owner=lease.get("owner_id", "owner")),
+        "X-Studio-Model-Channel": native.model_channel_for(lease["id"], repo=repo, owner=lease.get("owner_id", "owner"), lease=lease),
     }
 
 
@@ -112,7 +112,7 @@ async def start(client, base, auth, repo, lease, workflow, dependencies, *, visu
 def rpc_sync(method, base, auth, suffix, *, body=None, timeout=20, client=None):
     """Synchronous variant of rpc() for watchdog / background recovery orchestration."""
     owns = client is None
-    c = httpx.Client(timeout=timeout, follow_redirects=False) if owns else client
+    c = httpx.Client(timeout=timeout, trust_env=False, follow_redirects=False) if owns else client
     try:
         request = c.build_request(method, base + PATH + suffix, headers=auth, json=body, timeout=timeout)
         request.headers.pop("Cookie", None)

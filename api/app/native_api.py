@@ -107,6 +107,20 @@ def validate_policy(repo, owner, body):
             _require_colab_account(repo, owner, account, allow_test_stub=True)
         elif not _eligible_colab_accounts(repo, owner, allow_test_stub=True)[0]:
             raise APIError("NATIVE_API_INPUT", "请先授权至少一个 Google Colab 账号后再启用自动启动")
+        account_changed = account != previous.get("account_id")
+        if (not previous["auto_start"] or account_changed) and native.native_config.resolve(repo, owner).connection_mode == native.SSH:
+            from .gpu import native_admission, native_config
+
+            choices = native_config._prerequisites(repo, owner)["native_ssh_account_eligibility"]
+            if account:
+                chosen = choices.get(account, {})
+                if not chosen.get("eligible"):
+                    reason = chosen.get("reason_code") or native_admission.CLI_REQUIRED
+                    if reason not in native_admission.MESSAGES:
+                        raise APIError("NATIVE_API_INPUT", "默认账号的 Colab 或 Drive 尚未就绪", 409)
+                    raise native_admission.error(reason)
+            elif not any(choice["eligible"] for choice in choices.values()):
+                raise native_admission.candidate_error(choice["reason_code"] for choice in choices.values())
         try:
             gpu = spec_key(gpu)
             if gpu["variant"] != "VARIANT_GPU":

@@ -161,6 +161,7 @@ def test_native_admit_never_takes_over_idle_creation_instance(tmp_path, monkeypa
     monkeypatch.setattr(native, "backend_for", lambda *args, **kwargs: ("https://native.invalid", {}))
     monkeypatch.setenv("GPU_REAL_ENABLED", "1")
     monkeypatch.setenv("GPU_UNIT_RATE", "0.1")
+    monkeypatch.setenv("NATIVE_COMFY_CONNECTION_MODE", "cloudflare_tunnel")
     monkeypatch.setenv("NATIVE_COMFY_COMMIT", "1" * 40)
     monkeypatch.setattr(native, "secret_file", lambda _: "token-secret")
 

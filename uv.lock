@@ -55,6 +55,19 @@ wheels = [
 ]
 
 [[package]]
+name = "asyncssh"
+version = "2.24.2"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "cryptography" },
+    { name = "typing-extensions" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/53/e6/34d6b8007ed5a39d234ca39494ef54facaa63ac9f4a613fe2add9e6c83d0/asyncssh-2.24.2.tar.gz", hash = "sha256:d55e313d66717a697d940f55adf5eeef7d740b4b7d177fe004212ee98e337bef", size = 608185, upload-time = "2026-11-27T23:17:52.773Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/1f/1c/473a5767de1dcab80e5fd92e4247efd783b8a87e8e8094175ec97f9b129a/asyncssh-2.24.2-py3-none-any.whl", hash = "sha256:2e580c8a03a39f1d0e02b29b9cfd0a26ef8f0fd1c262dc5305ecd0e9a80d7db8", size = 395915, upload-time = "2026-11-27T23:17:51.295Z" },
+]
+
+[[package]]
 name = "attrs"
 version = "26.1.0"
 source = { registry = "https://pypi.org/simple" }
@@ -332,6 +345,7 @@ version = "0.3.3"
 source = { editable = "." }
 dependencies = [
     { name = "alembic" },
+    { name = "asyncssh" },
     { name = "cryptography" },
     { name = "fastapi" },
     { name = "google-colab-cli", marker = "python_full_version >= '3.12'" },
@@ -358,6 +372,7 @@ test = [
 [package.metadata]
 requires-dist = [
     { name = "alembic", specifier = ">=1.14,<2" },
+    { name = "asyncssh", specifier = ">=2.21,<3" },
     { name = "cryptography", specifier = ">=50,<52" },
     { name = "fastapi", specifier = ">=0.115,<1" },
     { name = "google-colab-cli", marker = "python_full_version >= '3.12'", specifier = ">=0.8.0,<1" },
@@ -374,7 +389,7 @@ requires-dist = [
     { name = "sqlalchemy", specifier = ">=2,<3" },
     { name = "tzdata", specifier = ">=2024.1" },
     { name = "uvicorn", extras = ["standard"], specifier = ">=0.30,<1" },
-    { name = "websockets", specifier = ">=13,<16" },
+    { name = "websockets", specifier = ">=15,<16" },
 ]
 provides-extras = ["test"]
 

@@ -385,6 +385,11 @@ _SHAPES = {"SHAPE_STANDARD", "SHAPE_HIGHMEM"}
 _SHAPE_ALIASES = {"STANDARD": "SHAPE_STANDARD", "HIGHMEM": "SHAPE_HIGHMEM"}
 
 
+def is_cli_tunnel_credential(credential: dict | None) -> bool:
+    client_id = str((credential or {}).get("client_id") or "").strip()
+    return client_id == _CLI_PUBLIC_CLIENT_ID or client_id.startswith("764086051850-")
+
+
 class GoogleColabProvider:
     is_mock = False
 
@@ -514,11 +519,8 @@ class GoogleColabProvider:
             cred = self.google._credential("colab", account_id=self.account_id)
         except Exception:
             cred = None
-        if isinstance(cred, dict):
-            cid = str(cred.get("client_id") or "").strip()
-            if cid == _CLI_PUBLIC_CLIENT_ID or cid.startswith("764086051850-"):
-                return True
-        return False
+        return is_cli_tunnel_credential(cred)
+
 
     def _tunnel_request(self, method: str, path: str, *, params: dict | None = None, headers: dict | None = None, timeout=None):
         req_params = {"authuser": "0", **(params or {})}

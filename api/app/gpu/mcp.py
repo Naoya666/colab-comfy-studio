@@ -383,7 +383,9 @@ if not _status_path.exists():
 else:
     _status = _json.loads(_status_path.read_text(encoding="utf-8"))
     if isinstance(_status, dict):
-        _result.update({{key: _status.get(key) for key in ("state", "error_code", "error_message", "stage", "timings", "stage_started", "updated_at", "gpu_diagnostics", "creation_runtime", "venv_isolated", "vm_baseline_digest", "clean_after_smoke", "cleaned", "teardown_report") if key in _status}})
+        _result.update({{key: _status.get(key) for key in ("state", "error_code", "error_message", "stage", "timings", "stage_started", "updated_at", "gpu_diagnostics", "creation_runtime", "venv_isolated", "vm_baseline_digest", "clean_after_smoke", "cleaned", "teardown_report", "ssh_host_pubkeys") if key in _status}})
+        if "ssh_host_pubkeys" in _status and _status.get("execution_id") != _execution_id:
+            _result["execution_id"] = _status.get("execution_id") or "unverified"
     if _result.get("state") == "completed" and _meta_path.exists():
         _meta = _json.loads(_meta_path.read_text(encoding="utf-8"))
         _artifacts = _meta.get("artifacts") if isinstance(_meta, dict) else None
@@ -1539,7 +1541,7 @@ print(json.dumps({{"interrupted": interrupted}}))
             "gpu_diagnostics": result.get("gpu_diagnostics"),
             "status_updated_at": result.get("updated_at"),
         }
-        for extra_key in ("venv_isolated", "vm_baseline_digest", "clean_after_smoke", "cleaned", "teardown_report"):
+        for extra_key in ("venv_isolated", "vm_baseline_digest", "clean_after_smoke", "cleaned", "teardown_report", "ssh_host_pubkeys"):
             if extra_key in result:
                 evidence[extra_key] = result.get(extra_key)
         if state in {"reserved", "starting", "running", None}:

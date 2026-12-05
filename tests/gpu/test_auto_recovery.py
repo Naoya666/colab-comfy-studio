@@ -407,6 +407,7 @@ def _configure_native_mock(monkeypatch, *, mock_sync: bool = True):
     from app.gpu import native_config
 
     fake_cfg = SimpleNamespace(
+        connection_mode="cloudflare_tunnel",
         native_comfy_url="https://comfy.example.test",
         native_comfy_backend_url="https://internal.example.test",
         access_client_id="cf-id",

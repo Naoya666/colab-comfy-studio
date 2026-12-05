@@ -2,7 +2,7 @@
 
 本功能在独立域名直接代理 Colab 内的官方 ComfyUI。Studio 的 manifest/api_graph/object_info 导入和原图提取保留，原生入口不经过这些转换。没有复制官方前端、重建节点编辑器或改写官方工作流。
 
-当前交付是代码实现及离线验证，尚未在真实 Colab、Drive FUSE、Cloudflare 或 SillyTavern 上完成端到端验收。下面明确区分自动测试和真实验证。
+代码使用 Studio 鉴权，并提供 Native SSH 和 Cloudflare Tunnel 两种传输方式。
 
 ## 源码分析与复用
 
@@ -37,9 +37,20 @@
 
 继续使用原有 api/worker/watchdog/model-worker 服务、同一个数据库与数据卷。升级已有部署时运行 `alembic upgrade head`，新增的表保存专用 API Key 和任务归属。
 
-> **网页配置向导（推荐）**：进入 Studio「原生 ComfyUI」页面点击「配置向导 / 隧道与域名配置」，可按分步指引直接填入 Cloudflare Named Tunnel、Access Service Token、ComfyUI 版本（默认推荐 `423cbd20511becb1f16122ab518e92e58bfa03d9`）与可选独立网页域名，并自动生成 Nginx/Caddy 反代配置与执行免开 GPU 的 6 项预检。凭据使用 `ENCRYPTION_KEY` 加密存库并即时同步至 api/worker/watchdog，**网页加密配置优先，已有 `.env` 与 `./secrets/*` 自动作为兜底兼容**，可随时一键清除网页配置回退环境变量。
+在 Studio「原生 ComfyUI → 连接配置」选择连接方式。全新部署默认使用 **Native SSH**。已有 Cloudflare 后端或 Tunnel Token 配置的部署沿用 **Cloudflare Tunnel**。模式与加密凭据可在网页保存，启动中的任务和租约使用各自固化的连接方式。
 
-以下域名、Access 策略和 tunnel 必须在部署环境配置（或按向导在网页中完成）。
+### Native SSH
+
+1. 启用真实 Colab GPU，授权 Colab CLI 隧道并连接 Google Drive。刷新 CU 余额后，至少需要一个账号确认余额大于 0。Studio 会在实际分配前重新核验。
+2. 选用推荐的 ComfyUI 提交或填写官方提交 SHA。需要官方节点编辑器时，配置独立 HTTPS 域名及 Nginx/Caddy 反代。留空时通过 Studio 的原生 API 入口使用。
+3. 保持一个 API 进程。API 拥有 SSH 连接并校验 Colab VM 主机公钥。Worker 和 watchdog 经内部端口发送带签名的控制请求。Compose 仅发布 `8788`，公网反代也只转发到该端口。
+4. 保存并运行免开机预检。Colab 的 SSH 能力在首次启动时验证。
+
+设置 `STUDIO_INTERNAL_RELAY_PORT=0` 仅适用于单进程调用。分容器运行 worker/watchdog 时需启用中继。自定义容器服务名或网络地址时，使用 `STUDIO_INTERNAL_RELAY_URL` 指定中继源地址。
+
+### Cloudflare Tunnel
+
+选择传统模式后，按以下步骤配置 Named Tunnel 和 Access。
 
 1. 为 VPS 配置 `studio.example.com` 和 `comfy.example.com`，都转发至本项目 API；必须保留原始 Host、编码 URL、查询参数、WebSocket Upgrade，并关闭代理缓冲。示例 [deploy/native-comfy.nginx.conf.example](deploy/native-comfy.nginx.conf.example)。不要把 `/api/*` 单独转到 Studio 路由；整个 Comfy 域名均经过同一网关。当前仅实现独立域名，不提供未经验证的 `/comfy/` 子路径。
 2. 在 Cloudflare 创建 **named tunnel**，另用内部域名，例如 `colab-backend.example.com`，origin 为 Colab 中的 `http://127.0.0.1:8188`。不能将其指向 VPS。此域名配置独立 Access Application，策略使用 **Service Auth**，只允许网关的 service token；不要配置公开 Bypass。启动时网关会验证无 service token 的健康检查不能返回 200。
@@ -48,7 +59,10 @@
 
 | 配置 | 示例/默认值 |
 | --- | --- |
-| `NATIVE_COMFY_URL` | `https://comfy.example.com`，留空禁用；必须为独立 HTTPS 源地址 |
+| `NATIVE_COMFY_CONNECTION_MODE` | `native_ssh` 或 `cloudflare_tunnel`，留空时从存量配置推断 |
+| `STUDIO_INTERNAL_RELAY_PORT` | `18789`，内部监听端口，`0` 禁用 |
+| `STUDIO_INTERNAL_RELAY_URL` | 可选内部中继源地址，例如 `http://api:18789` |
+| `NATIVE_COMFY_URL` | `https://comfy.example.com`，留空仅提供 API；必须为独立 HTTPS 源地址 |
 | `NATIVE_COMFY_BACKEND_URL` | `https://colab-backend.example.com`，不能带路径、凭据或查询参数 |
 | `NATIVE_COMFY_COMMIT` | 官方 ComfyUI 的 40 位提交，且支持 `--enable-manager` 与 `manager_requirements.txt` |
 | `NATIVE_COMFY_ACCESS_FILE` | `/run/studio-secrets/comfy-access.json`，内容 `{"client_id":"…","client_secret":"…"}` |
@@ -62,7 +76,9 @@
 
 原生会话到期后暂停新的提示词与上传，等待既有队列和 Drive 同步完成后释放。触发今日 CU 上限时也会进入排空状态，触及账号余额底线时会直接请求释放并等待 Colab 确认。
 
-Colab 初始化安装 fuse3、固定 rclone v1.70.3（核对 [官方 release SHA256SUMS](https://github.com/rclone/rclone/releases/download/v1.70.3/SHA256SUMS)）和 cloudflared；需 Colab 支持 FUSE、系统包安装以及访问官方依赖源。这部分必须在真实 runtime 验证，不支持时启动任务会明确失败并走已有清理流程。GPU 参数保持自动选择，不使用固定 L4/highvram/tmpfs 优化。
+Colab 初始化安装 fuse3 和固定 rclone v1.70.3。Cloudflare Tunnel 模式额外安装 cloudflared。rclone 下载时核对官方校验和。 [官方 rclone 校验和](https://github.com/rclone/rclone/releases/download/v1.70.3/SHA256SUMS)
+
+需 Colab 支持 FUSE、系统包安装以及访问官方依赖源。这部分必须在真实 runtime 验证，不支持时启动任务会明确失败并走已有清理流程。GPU 参数保持自动选择，不使用固定 L4/highvram/tmpfs 优化。
 
 ### 内置 Manager 启动与验证
 

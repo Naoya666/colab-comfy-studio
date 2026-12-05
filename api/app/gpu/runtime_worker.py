@@ -169,7 +169,7 @@ def _status(root: Path, state: str, **fields: Any) -> None:
         except (OSError, ValueError):
             previous_doc = {}
         if isinstance(previous_doc, dict):
-            for sticky in ("gpu_diagnostics", "venv_isolated", "vm_baseline_digest", "clean_after_smoke"):
+            for sticky in ("gpu_diagnostics", "venv_isolated", "vm_baseline_digest", "clean_after_smoke", "ssh_host_pubkeys", "execution_id"):
                 if sticky not in fields and sticky in previous_doc and previous_doc[sticky] is not None:
                     fields[sticky] = previous_doc[sticky]
     _atomic_json(root / "status.json", {"state": state, "updated_at": time.time(), **fields})
@@ -3597,6 +3597,9 @@ def run_job(payload: dict, root: Path, *, artifact_store=None) -> None:
         if snapshot.get("native_comfy") is True:
             from native_runtime import run as run_native
             outputs = run_native(root, payload, stages)
+            if payload["native_secrets"].get("connection_mode") == "native_ssh":
+                native_report = json.loads((root / "outputs" / "native-ready.json").read_text())
+                _status(root, "running", execution_id=payload["execution_id"], ssh_host_pubkeys=native_report["ssh_host_pubkeys"])
         elif snapshot.get("system_smoke") is True:
             if manifest.get("executor") != "cuda-smoke":
                 raise WorkerError("system smoke requires the cuda-smoke executor manifest")

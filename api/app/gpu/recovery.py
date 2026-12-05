@@ -1079,6 +1079,7 @@ def on_runtime_reclaimed_in_tx(
         prev_ns = (existing_plan or {}).get("native_snapshot")
         recoverable, wild = _read_local_models_snapshot_in_tx(session, owner_id, instance_id, previous_snapshot=prev_ns)
         native_snapshot = {
+            "native_connection_mode": snapshot.get("native_connection_mode") or (prev_ns or {}).get("native_connection_mode"),
             "comfy_commit": snapshot.get("comfy_commit") or (prev_ns or {}).get("comfy_commit"),
             "model_storage": copy.deepcopy(snapshot.get("model_storage") or (prev_ns or {}).get("model_storage") or {}),
             "plugin_generation": snapshot.get("plugin_generation") or (prev_ns or {}).get("plugin_generation"),
@@ -1743,11 +1744,13 @@ def _trigger_native_model_restore(repo, owner_id: str, plan: dict[str, Any], lea
         return None, {"state": "ready", "total": 0, "completed": 0, "failed": 0, "skipped": 0, "partial_disk_limit": False, "updated_at": now}
     if native.restart_active(lease):
         raise APIError("NATIVE_RESTARTING", "原生 ComfyUI 正在重启，等待重启完成后再回拉模型", 409, True)
-    url, auth = native.backend_for(repo, owner_id)
+    target = native.backend_target(repo, owner_id, lease)
+    url, auth = target.base_url, target.headers
     channel_headers = native_model_api.headers(url, auth, lease, repo=repo)
     context = native_model_api.runtime_context(repo, lease)
     payload = {**context, "models": models}
-    res = native_model_api.rpc_sync("POST", url, channel_headers, "/restore", body=payload, timeout=30)
+    with target.client(timeout=30) as client:
+        res = native_model_api.rpc_sync("POST", url, channel_headers, "/restore", body=payload, timeout=30, client=client)
     ident = res.get("id")
     state = {
         "state": "preparing",
@@ -1767,9 +1770,11 @@ def _poll_native_model_restore(repo, owner_id: str, lease: dict[str, Any], resto
     from . import native
 
     try:
-        url, auth = native.backend_for(repo, owner_id)
+        target = native.backend_target(repo, owner_id, lease)
+        url, auth = target.base_url, target.headers
         channel_headers = native_model_api.headers(url, auth, lease, repo=repo)
-        res = native_model_api.rpc_sync("GET", url, channel_headers, "/prepare/" + restore_job_id, timeout=15)
+        with target.client(timeout=15) as client:
+            res = native_model_api.rpc_sync("GET", url, channel_headers, "/prepare/" + restore_job_id, timeout=15, client=client)
     except Exception:
         return None
     models = res.get("models") if isinstance(res.get("models"), list) else []
@@ -1812,7 +1817,7 @@ def _append_history(plan: dict[str, Any], outcome: str, now: float) -> None:
     plan["history"] = history[-20:]
 
 
-def _dispatch_native_locked(repo, owner_id: str, plan: dict[str, Any], now: float) -> dict[str, Any]:
+def _dispatch_native_locked(repo, owner_id: str, plan: dict[str, Any], now: float, verified_accounts=None) -> dict[str, Any]:
     from . import native
 
     ns = plan.get("native_snapshot") or {}
@@ -1850,6 +1855,8 @@ def _dispatch_native_locked(repo, owner_id: str, plan: dict[str, Any], now: floa
         idem_key,
         extra_job_fields=extra,
         cancel_recovery_plan=False,
+        connection_mode=native.resolve_lease_connection_mode(ns),
+        verified_accounts=verified_accounts,
     )
 
 
@@ -2521,6 +2528,17 @@ def _advance_scheduled(
         except Exception:
             return False
 
+    verified_accounts = None
+    ssh_recovery = plan.get("pool") == POOL_NATIVE and native.resolve_lease_connection_mode(plan.get("native_snapshot")) == native.SSH
+    if ssh_recovery:
+        from . import native_admission
+
+        account = plan.get("account_id")
+        try:
+            verified_accounts = {account: native_admission.verify_live(repo, owner_id, account)}
+        except APIError as exc:
+            verified_accounts = {account: exc}
+
     # Due for dispatch: acquire dispatch_lock -> admission_lock in strict non-reentrant order (§5.4)
     with store.dispatch_lock() as d_acquired:
         if not d_acquired:
@@ -2566,6 +2584,9 @@ def _advance_scheduled(
                 if replacement:
                     fresh.update(replacement)
                     save_plan_in_tx(session, owner_id, fresh)
+                if ssh_recovery and fresh.get("account_id") not in verified_accounts:
+                    # The next unlocked pass must sample the newly selected account.
+                    return False
                 eligible, code, msg = evaluate_recovery_eligibility_in_tx(
                     repo,
                     session,
@@ -2659,7 +2680,7 @@ def _advance_scheduled(
             # Admit successor job for native or creation Path A warmup.
             try:
                 if plan_copy["pool"] == POOL_NATIVE:
-                    new_job = _dispatch_native_locked(repo, owner_id, plan_copy, now)
+                    new_job = _dispatch_native_locked(repo, owner_id, plan_copy, now, verified_accounts)
                 else:
                     new_job = _dispatch_creation_warmup_locked(repo, owner_id, plan_copy, now)
             except APIError as exc:

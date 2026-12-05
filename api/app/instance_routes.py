@@ -263,6 +263,12 @@ def stop_instance(instance_id: str, body: StopInput, request: Request, user=Depe
         value = service.stop(user["id"], instance_id, key)
     except (InstanceServiceError, KeyError) as exc:
         raise _domain_error(exc) from exc
+    if row.get("lease_id"):
+        from .gpu.native import close_ssh_session
+
+        lease = service.repo.get("leases", row["lease_id"], user["id"])
+        if lease:
+            close_ssh_session(lease)
     return ok(_public(service, value), request, 202)
 
 

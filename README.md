@@ -34,7 +34,7 @@ Colab GPU Studio 是一个自托管的 ComfyUI 与 Google Colab 算力创作工�
 
 ### 原生 ComfyUI、离线工作区与启动加速
 
-- **透明代理官方编辑器**：通过独立 HTTPS 域名代理 Colab 上的官方 ComfyUI（含内置 `--enable-manager` 与完整 HTTP/WebSocket），由 Studio 鉴权与 Cloudflare Access Service Auth 组成双层安全边界；在「原生 ComfyUI」页提供分步配置向导与免开 GPU 的 6 项预检，凭据经 `ENCRYPTION_KEY` 加密存库并兼容 `.env` 与 `./secrets/*` 回退。
+- **透明代理官方编辑器**：通过独立 HTTPS 域名代理 Colab 上的官方 ComfyUI（含内置 `--enable-manager` 与完整 HTTP/WebSocket），使用 Studio 鉴权，数据通道支持 Native SSH 与 Cloudflare Tunnel。可在「连接配置」切换模式并执行免开机预检。
 - **离线工作区管理（免开 GPU）**：原生实例停止时即可在网页管理 Drive 上的原生工作流（架构分类、收藏、预热隐藏与管理弹窗）、自定义插件（跨工作流依赖图分析、联动清理、离线停用跳过冷启动加载、最近 20 版历史回滚）、启动插件 `import` 耗时遥测与 `env-cache` / 孤立归档空间回收。[离线工作区管理设计](docs/specs/NATIVE_COMFYUI_WORKSPACE_MANAGER.md)
 - **双模型存储、显存治理与实时观测**：默认采用 **本地模式（按需完整下载校验至 Colab 实例本地 SSD + 工作流模型预热）**，也支持切换为 **Drive 挂载模式（rclone VFS 按需缓存）**，支持同实例同步模型库索引并重启 ComfyUI；会话面板实时展示热力阶段时间轴与显存/内存条，提供**手动一键清理显存/缓存**及原生 API 切换工作流时自动释放显存。
 - **节点持久化与冷启动加速**：自定义节点以校验归档持久化至 Google Drive 并在新实例自动恢复依赖；内置并行系统/插件恢复、`uv` 合并与插件依赖快速路径、`.dist-info` 精确增量 `env-cache`、异步启动扫描、IPv4 优先隧道轮询与小产物内联回传等多阶段优化（均配独立环境变量开关）。
@@ -171,7 +171,7 @@ uv run python scripts/offline_server.py --port 18788
 
 ## 原生 ComfyUI 与模型库
 
-- **配置向导与安全架构**：在「原生 ComfyUI」页打开**配置向导**，填入 Cloudflare Named Tunnel Token、Access Service Auth 凭据、锁定 ComfyUI 提交与可选独立 HTTPS 域名，并执行零 GPU 消耗的 6 项预检；也可继续使用 `.env` + `./secrets/*` 只读挂载配置。[部署与验收说明](docs/NATIVE_COMFYUI.md) · [Nginx 反代示例](docs/deploy/native-comfy.nginx.conf.example)
+- **连接配置**：全新部署默认使用 Native SSH，需要 Colab CLI 隧道授权、Google Drive 和确认大于 0 的 CU 余额。已有 Cloudflare 配置的部署沿用原连接方式。填写独立 HTTPS 域名可打开官方节点编辑器，留空时可使用原生 API。 [部署与验收说明](docs/NATIVE_COMFYUI.md) · [Nginx 反代示例](docs/deploy/native-comfy.nginx.conf.example)
 - **会话策略、显存治理与保活**：支持自定义任意正整数分钟的「空闲回收时间」（默认 120 分钟）与「会话上限时间」（默认 720 分钟），看门狗按周期维持 L0 保活与 L1/L2 同机进程自愈（按需可开 L3 跨机自动重建）；面板支持实时显存/内存观测与**手动清理显存/缓存**，原生 API 支持切换工作流自动释放显存。
 - **离线工作区管理**：原生实例未运行时，可在「工作流、插件与构建缓存管理」页面免开 GPU 直接对 Drive 中的工作流进行分类、收藏、归档与联动插件清理，离线停用重型插件或回滚历史快照，并清理异常 `env-cache` 与孤立归档。[离线工作区管理](docs/specs/NATIVE_COMFYUI_WORKSPACE_MANAGER.md)
 - **统一模型库、双路入库与下载优先级**：
@@ -213,6 +213,7 @@ uv run python scripts/offline_server.py --port 18788
 | `STUDIO_TIMEZONE` | `Asia/Shanghai` | 本地自然日切日时区，用于今日 CU 统计与每日熔断重置 |
 | `GPU_ACTIVE_KEEPALIVE` / `GPU_IN_VM_SELF_HEAL` | `1` / `1` | L0 活跃态 TFE 保活与 L1/L2 同机链路/挂载/ComfyUI 进程自愈开关 |
 | `GPU_AUTO_RECOVERY_ENABLED` | `0` | L3 跨机自动重建总开关（默认关闭，设为 `1` 后允许在 Colab 意外回收长驻实例时自动恢复） |
+| `NATIVE_COMFY_CONNECTION_MODE` | 自动推断 | `native_ssh` 或 `cloudflare_tunnel` |
 | `NATIVE_COMFY_URL` / `NATIVE_COMFY_BACKEND_URL` | 空 | 原生 ComfyUI 公网域名与 Cloudflare Tunnel 内部地址（也可直接在网页向导配置） |
 | `NATIVE_COMFY_IDLE_MINUTES` / `NATIVE_COMFY_MAX_RUNTIME_MINUTES` | `120` / `720` | 原生会话默认空闲回收与会话上限时间（正整数分钟） |
 | `NATIVE_*` / `CREATION_*` 优化开关组 | 默认启用 | 原生与创作模式启动加速开关组（如 `NATIVE_ENV_CACHE`、`CREATION_USE_UV`、`CREATION_SKIP_DRIVE_PREP` 等），可逐项置 `0` 回退 |
