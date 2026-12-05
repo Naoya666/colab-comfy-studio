@@ -1,8 +1,10 @@
 # 原生 ComfyUI「连接配置」与 Native SSH 传输层设计方案
 
-> 状态：**已修订（待最终确认后实施，暂未修改业务代码）**  
-> 日期：2026-12-05  
-> 修订说明：根据代码级安全与架构审计意见，补齐了逐请求中继签名、独立内网监听、软排空/强制断流分离与代次防竞态、域转入/清除配置全路径模式固化、账号资格统一与 0 CU 告警口径、单飞共享建连与结构化错误透传、以及基于可信控制面的 SSH 主机密钥绑定（Host Key Pinning）。
+> 状态：**最终设计稿（待实现与验收）**
+>
+> 日期：2026-12-05
+>
+> Native SSH 要求通过 CLI 隧道授权的 Colab 账号，并在准入时确认剩余 CU 大于 0。方案包含独立中继、逐请求认证、会话代次校验、有限的启动重试预算和 SSH 主机公钥绑定。
 
 ---
 
@@ -25,14 +27,14 @@ Google 官方 `google-colab-cli`（本项目 `requirements.lock` 已引入 `0.8.
 | 实验观测项 | 单次 Pro/T4 观测结果 | 工程启示 |
 | --- | --- | --- |
 | T4 分配与内置 `sshd` | 分配耗时 `3.18s`，VM 默认运行 `/usr/sbin/sshd -D -e`，未禁 `AllowTcpForwarding` | VM 侧无需安装 `sshd` 或 `cloudflared` |
-| `/colab/ssh` 握手（双栈 vs IPv4） | 未强制 IPv4 时首次握手 20s 超时；强制 IPv4 后稳定连通（WS `962ms` + SSH `1037ms`） | **必须强制 IPv4**（复用 [mcp.py](../../api/app/gpu/mcp.py#L51-L60) 策略）并设独立超时/重试 |
+| `/colab/ssh` 握手（双栈 vs IPv4） | 未强制 IPv4 时首次握手 20s 超时；强制 IPv4 后稳定连通（WS `962ms` + SSH `1037ms`） | 直连场景复用 [mcp.py](../../api/app/gpu/mcp.py#L51-L60) 的 IPv4 策略，并设独立超时与重试 |
 | 纯 Python 转发（`asyncssh + websockets`） | `127.0.0.1:0 -> 127.0.0.1:8188` 转发模拟 `aiohttp` 服务成功 | Docker 镜像无需 `openssh-client`，零子进程 |
 | HTTP 延迟与并发 | 串行 10 次 `/system_stats` RTT `169.7–374.0ms`（均 `191.3ms`）；20 并发 `20/20` 成功（`355.9ms`） | 单条 SSH 通道可支撑并发前端资源加载 |
 | 上传 / 下载与 WS | 20 MiB 下载 `5.13 MiB/s`、10 MiB 上传 `3.60 MiB/s`、2 MiB 二进制 WS 往返 `1350ms`（均通过 SHA256/逐字节校验） | 可承载出图、上传及 `/ws` 潜空间预览 |
-| 并发 `/colab/ssh` 限制 | 在该 Pro 运行时上第 2 条连接立即返回 `HTTP 429 {"error":"already-active-session"}` | 官方 CLI 说明上限随档位变化（1–5），系统必须按**单运行时单会话**设计 |
+| 并发 `/colab/ssh` 限制 | 在该 Pro 运行时上第 2 条连接立即返回 `HTTP 429 {"error":"already-active-session"}` | CLI 说明上限随档位变化。Studio 对每个运行时持有一条连接 |
 | Token 刷新与重连 | `/tun/m/assignments` 签发新 3600s token；关闭旧连接 `0.3s` 后立即重连成功（全程 `2.07s`） | 支持断连快恢复与空闲窗口平滑切线 |
 
-> **观察边界声明（非全量产品承诺）**：上述结果仅证明单个 Pro/T4 运行时上的基础链路与吞吐可行；尚未验证 **60 分钟 token 到期时正在上传/生成、API 容器重启恢复、首次建连与停止并发、免费/0 CU 账号、v1beta 账号以及旧 CF 会话平滑升级** 等场景，这些均列入 §10 端到端验收硬门槛。
+> 该次 Pro/T4 实验验证了基础传输与吞吐。Token 到期、API 重启、建连与停止并发、同一租约域内复用和旧 CF 会话升级按 §10 验收。0 CU 和 v1beta 账号按准入拒绝场景验收。
 
 ---
 
@@ -47,7 +49,7 @@ flowchart TB
 
     subgraph ApiProc["api 容器 (单进程独占 Native SSH 隧道所有权)"]
         PubPort["8788 (映射到宿主机)<br/>Studio API + NativeGateway"]
-        IntPort["18789 (仅内网监听, 不映射到宿主机)<br/>控制面受限白名单中继 + 逐请求 HMAC"]
+        IntPort["18789 (独立监听，Compose 不发布)<br/>控制面路由白名单 + 逐请求 HMAC"]
         Mgr["ColabSshTunnelManager<br/>单飞共享建连 · 代次 Fencing<br/>Host Key Pinning · 周期对账"]
     end
 
@@ -77,14 +79,14 @@ flowchart TB
 ### 2.2 核心不变量
 
 1. **单 API 进程单会话所有权**：首版明确仅支持**单 `api` worker 进程**（与当前 `uvicorn app.main:app` 单进程及 `PortListenerManager` 一致）。全系统仅由该 `api` 进程的 `ColabSshTunnelManager` 对每个 `lease_id` 持有唯一 `/colab/ssh` 连接；`worker`/`watchdog` 绝不直连 `/colab/ssh`。
-2. **网络层与密码学双重隔离**：内部中继监听在**独立仅内网端口**（默认容器 `0.0.0.0:18789`、本机 `127.0.0.1:18789`，Compose 不映射到宿主机），并强制逐请求 HMAC-SHA256 签名（绑定方法、路径、查询串、请求体哈希、时间戳、随机 `nonce` 防重放）+ 显式控制面路由白名单。
+2. **独立监听与逐请求认证**。中继默认监听容器的 `0.0.0.0:18789` 或本机的 `127.0.0.1:18789`，Compose 不发布该端口。认证和路由白名单按 §5.2 执行。
 3. **软排空与强制断流严格分离**：
    - `native_draining=True`（软排空）**保持 SSH 隧道存活**，仅拒绝新的写入请求，允许既有 ComfyUI 队列、Drive VFS 上传与 `watchdog` 探测平稳完成；
-   - 仅当进入**强制断流态**（域转出 `transferring`、手动强停 `force_stop`、`releasing`/`deleting`/`deleted`/`quarantined`）时，才立即切断 SSH 隧道并标记墓碑代次。
+   - 域转出、强停或租约终止时切断对应的 SSH 会话。会话由持久化的租约 ID、域代次和原生 bootstrap job ID 共同标识。旧会话的关闭通知和墓碑仅作用于该会话。
 4. **全路径模式固化与互斥**：普通启动（`_admit_locked`）、域转入（[transfer.py](../../api/app/gpu/transfer.py)）、自动恢复（[recovery.py](../../api/app/gpu/recovery.py)）以及配置保存/清除（`PUT/DELETE /setup`）全部在 `dispatch_lock` 下复核并固化 `native_connection_mode`。历史缺失该字段的 `job`/`lease` 一律固定视为 `"cloudflare_tunnel"`；域转出至创作域时清理旧模式与旧主机公钥。
 5. **端到端身份绑定（Fail-Closed）**：
    - 校验 `proxy_url` 必须属于受信任 Colab 代理域白名单且走标准 CA 校验的 HTTPS/WSS；
-   - 强制通过可信 Colab 控制面（`status.json -> build_poll_code -> lease["ssh_host_pubkeys"]`）绑定该租约的 `sshd` 主机公钥，`asyncssh` 做精确 `known_hosts` pinning，缺失公钥时 fail-closed，不静默降级 `known_hosts=None`；
+   - 通过 §4.3 的完整控制面状态链路绑定该会话的 `sshd` 主机公钥。SSH 握手必须通过 `known_hosts` 校验。
    - 远端 `/studio_native/state` 必须返回匹配的 `lease_id`；`model_channel` 两端严格按同一个 `lease["native_connection_mode"]` 派生。
 
 ---
@@ -106,7 +108,7 @@ flowchart TB
 | 内部中继监听端口 | — | `STUDIO_INTERNAL_RELAY_PORT` | `1024–65535`（设为 `0` 禁用） | `18789` |
 | 内部中继基址（可选） | — | `STUDIO_INTERNAL_RELAY_URL` | 覆盖自动发现地址（如 `http://api:18789`） | 自动发现（见 §5.3） |
 
-### 3.2 存量部署兼容推断规则（已确认）
+### 3.2 存量部署兼容推断规则
 
 `native_config.resolve()` 解析 `connection_mode` 的严格顺序：
 
@@ -117,11 +119,11 @@ flowchart TB
 
 在 `native_ssh` 模式下，若 `native_comfy_commit` 未显式设置，默认采用内置 `RECOMMENDED_COMFY_COMMIT`（`source = "default"`）。
 
-### 3.3 `save_setup()` 与 `clear_setup()` 锁保护（修复 P1-4）
+### 3.3 `save_setup()` 与 `clear_setup()` 锁保护
 
 - **配置保存（`PUT /api/gpu/native/setup`）**：
   - 在 `dispatch_lock` 下检查：若目标 `connection_mode` 与当前生效 `connection_mode` 不同（或 `cloudflare_tunnel` 下 CF 凭据变更），且存在活跃原生租约、未终态原生启动任务、或正在转入原生域的实例（复用完整活跃检查，而非仅查 `active_lease`），一律拒绝 `409 NATIVE_SETUP_LOCKED`。
-  - 切到 `native_ssh` 保存时，保留库中历史 CF 加密凭据不清空，便于随时切回。
+  - 切到 `native_ssh` 保存时保留历史 CF 加密凭据。Native SSH 就绪和准入校验仅解析本模式所需配置，保存的 CF 凭据解密错误在 CF 配置检查中报告。
 - **配置清除（`DELETE /api/gpu/native/setup`）**：
   - 在 [native_config.py:669](../../api/app/gpu/native_config.py#L669) 的 `clear_setup()` 中，同样对比清除前后生效的 `connection_mode`（`current.connection_mode != fallback.connection_mode`）以及 CF 凭据变化；任一变化且存在活跃原生会话/转入任务时，返回 `409 NATIVE_SETUP_LOCKED`。
 
@@ -135,13 +137,12 @@ flowchart TB
 - [Dockerfile](../../Dockerfile) 不安装 `openssh-client`，不派生外部子进程（保持 `pids_limit: 128` 安全余量）。
 - 导入 `asyncssh` 时局部过滤 `cryptography>=50` 触发的 `DSA is deprecated` 告警。
 
-### 4.2 单飞共享建连与独立超时预算（修复 P1-6）
+### 4.2 单飞共享建连与启动截止时间
 
 ```python
 @dataclass
 class SshTunnelEntry:
-    lease_id: str
-    tunnel_generation: int      # 单调递增代次，用于 fencing
+    session_ref: NativeSshSessionRef  # §4.5 的持久化会话标识
     owner_id: str
     account_id: str
     local_port: int
@@ -155,8 +156,7 @@ class SshTunnelEntry:
 
 @dataclass
 class SshTunnelAttemptState:
-    lease_id: str
-    tunnel_generation: int
+    session_ref: NativeSshSessionRef
     task: asyncio.Task          # 共享单飞后台建连任务，不随单次 HTTP 轮询取消
     status: str                 # "connecting" | "ready" | "retryable_error" | "terminal_error"
     error_code: str | None = None
@@ -165,85 +165,81 @@ class SshTunnelAttemptState:
     updated_at: float = 0.0
 ```
 
-**关键机制**：
-- `ensure_tunnel(repo, lease, *, wait_timeout: float = 6.0)`：
-  - 若已有健康 `SshTunnelEntry` 且代次匹配 → 立即返回 `("ready", f"http://127.0.0.1:{entry.local_port}", None)`；
-  - 若该租约已被标记强制关闭（墓碑/代次过期）→ 立即拒绝，绝不重建；
-  - 否则启动（或复用已存在的）**单飞后台建连任务 `attempt.task`**，当前调用方仅使用 `asyncio.wait_for(asyncio.shield(attempt.task), timeout=wait_timeout)` 等待最多 `wait_timeout` 秒（如 `ready()` 轮询为 6s，避免触发 8s HTTP 客户端超时），**超时返回 `pending` 但绝不取消后台正在进行的握手**！
-- **后台建连任务总预算**：
-  - 单次 WS 握手超时 `10s`，单次 SSH 握手超时 `8s`；
-  - 可重试错误（`502` / 握手超时 / `429` / `401` 刷新 token 后）退避重试最多 2 次（`0.8s → 2.0s`），单轮建连总时限上限 **`25s`**；
-  - 超过 25s 记为 `retryable_error`（下次轮询可触发新一轮尝试）；遇到确定性终态错误记为 `terminal_error` 并直接上报调度层。
+- `ensure_tunnel(repo, session_ref, *, wait_timeout=6.0)` 先校验当前会话及强制断流状态，再返回健康隧道或复用该会话唯一的后台建连任务。调用方用 `asyncio.shield()` 等待最多 6 秒，超时返回 `pending`，共享握手继续执行。
+- 后台单轮上限为 25 秒，覆盖凭据刷新、WS 握手、SSH 握手和退避。单次 WS 上限 10 秒，SSH 上限 8 秒，每轮最多退避重试两次（0.8 秒、2 秒），401 的强制刷新仅重试一次。超出单轮预算返回 `retryable_error`，保留最近一次具体错误码。终态错误立即上报。
+- 首次就绪使用独立的 **60 秒累计预算**。scheduler 在首次探测前将 `native_proxy_wait_started` 持久化，取该时间加 60 秒与既有 job / lease 截止时间中的最早值。进程重启、轮询及新一轮握手沿用同一截止时间。API 针对未就绪会话从 DB 读取同一截止时间，凭据刷新、握手、健康探针及其重试均受剩余预算约束。预算耗尽时取消该启动会话的握手，保留最后一个结构化原因，按 §6.5 清理。
+- 已就绪会话遇到暂时断线，后续访问可在会话仍有效时触发受限重连。返回可重试错误或由浏览器重建 WS，已发出的写请求沿用既有幂等和结果核对机制。终态身份错误关闭对应转发并上报，实例由现有停止、隔离及回收流程处理。
 
-### 4.3 SSH 主机密钥绑定与安全校验（做法 A，修复 P2-2）
+### 4.3 Colab 握手与 SSH 主机密钥绑定
 
 1. **代理目标白名单校验**：
    - 在发起 WS 握手前，校验 `proxy_url` 必须为 `https://`，且主机名匹配受信任 Colab 代理后缀（如 `.prod.r.colab.dev` / `.colab.googleusercontent.com`，支持离线测试注入本地 mock），拒绝任意外部/内网主机（防 SSRF）。
-   - 使用系统默认 CA 严格校验 TLS 证书，禁止跳过证书验证。
+   - 使用系统默认 CA 校验 TLS 证书，拒绝握手重定向。按 [Colab CLI 的握手契约](https://github.com/googlecolab/google-colab-cli/blob/v0.8.0/docs/06_ssh_access.md#behavior) 构造 `/colab/ssh` 请求并发送临时公钥、代理 token 与客户端标识。直连 IPv4 策略复用 [mcp.py](../../api/app/gpu/mcp.py#L51-L60)，本地只转发至 VM 的 `127.0.0.1:8188`。
 2. **可信控制面主机密钥采集与绑定**：
-   - 在 [native_runtime.py](../../api/app/gpu/native_runtime.py) 启动完成写 `status.json`（及 `native-ready.json`）前，从 Colab VM 读取 `/etc/ssh/ssh_host_ed25519_key.pub`（以及回退的 `ecdsa`/`rsa` 公钥，严格只读 `.pub`，校验标准 `<key-type> <base64>` 语法，最多 4 条、总长 ≤ 4 KiB），输出字段 `"ssh_host_pubkeys": [...]`。
-   - [mcp.py:386](../../api/app/gpu/mcp.py#L386)（`build_poll_code`）将 `"ssh_host_pubkeys"` 加入受控状态字段白名单（与现有的 `vm_baseline_digest` 完全一致）。
-   - [scheduler.py:1699](../../api/app/gpu/scheduler.py#L1699) 在调用 `ready_for()` 之前，先将 `result["ssh_host_pubkeys"]` 持久化到 `lease["ssh_host_pubkeys"]`（同租约不可变）。
+   - [native_runtime.py](../../api/app/gpu/native_runtime.py) 在新启动及已启动进程复用路径上，从 VM 读取 `/etc/ssh/ssh_host_*_key.pub`。只接受受支持类型的公开密钥，最多 4 条、总长 ≤ 4 KiB。将 `ssh_host_pubkeys` 交给 [runtime_worker.py](../../api/app/gpu/runtime_worker.py#L3597) 写入最终 `status.json`。`native-ready.json` 可携带同一证据供诊断。
+   - [runtime_worker._status()](../../api/app/gpu/runtime_worker.py#L163) 的状态合并、[build_poll_code()](../../api/app/gpu/mcp.py#L386) 的状态白名单以及 [MCPExecutor.poll()](../../api/app/gpu/mcp.py#L1537) 的 `evidence` 白名单都保留该字段。
+   - [scheduler.py](../../api/app/gpu/scheduler.py#L1694) 校验执行 ID、当前会话标识及公钥格式，使用带会话条件的更新将公钥写入租约，再调用 `probe_ready()`。同一会话的公钥不可变，换代后按新 bootstrap 重新采集。
    - `ColabSshTunnelManager` 建连时构造内存 `known_hosts`：将 `lease["ssh_host_pubkeys"]` 组装为 `colab-runtime <type> <b64>` 交由 `asyncssh.import_known_hosts(...)` 校验。
    - **Fail-Closed 原则**：若 `lease["ssh_host_pubkeys"]` 缺失或校验失败，立即返回终态错误 `NATIVE_SSH_HOSTKEY_MISMATCH` / `NATIVE_SSH_HOSTKEY_MISSING`，**绝不回退到 `known_hosts=None`**。
 3. **凭据与密钥脱敏**：
    - 每次建连在内存生成一次性临时 `ed25519` 客户端密钥对（不落盘）；
    - 任何异常日志、事件记录与 HTTP 错误响应均严格脱敏，绝不输出 `proxy_token`、查询串完整 URL 或私钥材料。
 
-### 4.4 错误分级矩阵（对齐官方 CLI v0.8.0，修复 P1-6）
+### 4.4 错误分级与处理
 
 | 上游状态 / 异常 | 状态分级 | 错误码 | 调度层 / 网关行为 |
 | --- | --- | --- | --- |
 | `HTTP 403` | **`terminal_error`** | `NATIVE_SSH_FORBIDDEN` | 权限被拒（常见于账号档位/策略限制），开机阶段**立即失败并进入释放清理**，提示检查账号额度或切回 Cloudflare Tunnel |
 | `HTTP 404` | **`terminal_error`** | `NATIVE_SSH_UNSUPPORTED` | 当前运行时未开放 `/colab/ssh`，开机阶段**立即失败并进入释放清理**，提示切回 Cloudflare Tunnel |
-| 主机密钥缺失或不匹配 | **`terminal_error`** | `NATIVE_SSH_HOSTKEY_MISMATCH` | 安全校验失败，立即终止并释放清理 |
-| `HTTP 429` | **`retryable_error`** | `NATIVE_SSH_SESSION_LIMIT` | 解析 JSON body 中的 `limit`（官方 CLI 定义随档位 1–5 变化），关闭本地残留句柄退避重试；持续失败提示存在其他活跃 SSH 会话占用 |
+| 主机密钥缺失或不匹配 | **`terminal_error`** | `NATIVE_SSH_HOSTKEY_MISSING` / `NATIVE_SSH_HOSTKEY_MISMATCH` | 安全校验失败，立即终止启动并清理 |
+| `HTTP 429` | **`retryable_error`** | `NATIVE_SSH_SESSION_LIMIT` | 在预算内清理本地残留句柄后退避重试。若响应携带 `limit`，错误提示使用返回值 |
 | `HTTP 401` | **`retryable_error`** | `NATIVE_SSH_AUTH_REFRESH` | 强制 `force_refresh=True` 刷新 `proxy_token` 后重试 1 次 |
 | `HTTP 502` / 握手超时 | **`retryable_error`** | `NATIVE_SSH_TRANSIENT` | 运行时 `sshd` 刚启动或网络抖动，退避重试 |
 
-### 4.5 软排空、强制断流、代次 Fencing 与周期对账（修复 P1-3）
+### 4.5 软排空、强制断流与会话代次
 
 1. **禁止在软排空时断流**：
    - 租约进入 `native_draining=True` 但仍处于 `state in {"active", "idle"}`、未 `force_stop` 且未 `transferring` 时，**允许**继续使用和按需重连 SSH 隧道，确保进行中的 ComfyUI 任务、Drive VFS 写入与 `watchdog` 探测顺利收尾。
-2. **强制断流条件（触发 `close_lease(lease_id)`）**：
+2. **强制断流条件**：
    - 租约状态变为 `releasing` / `deleting` / `deleted` / `quarantined`；
    - 或实例进入域转出 `transferring`（`from_pool == "native"`）；
-   - 或 `lease.get("force_stop") is True` / `instance.get("force_stop") is True`。
-3. **防建连与关闭竞态（Fencing + 发布前二次复核）**：
-   - 管理器为每个 `lease_id` 维护状态与代次：`close_lease(lease_id)` 立即递增代次、将该 `lease_id` 写入内存 `closed_tombstones`（TTL 10 分钟）、取消正在进行的 `attempt.task` 并关闭 `listener + conn + ws`；
-   - 后台建连任务在完成 SSH 握手、**准备将 `SshTunnelEntry` 登记发布前**，在 `lease_lock` 内：
-     1. 校验代次未变且不在 `closed_tombstones`；
-     2. 回查 DB 最新 `lease` 与 `instance` 确认未进入任何强制断流条件；
-     3. 若已进入强制断流态，立即关闭刚建立的 `listener + conn + ws` 并放弃发布。
+   - 或实例已进入 `releasing` / `deleted` / `quarantined`，或租约/实例已有 `force_stop=True`。普通手动停止可能先更新实例状态。
+   - 启动阶段确定失败时，先将该次 bootstrap 标记为进入清理，再关闭其会话。正常软排空期间保留通道供队列和 Drive 同步收尾。
+3. **会话标识与关闭语义**：
+   - `NativeSshSessionRef` 由持久化的 `lease_id`、`domain_generation` 和 `native_bootstrap_job_id` 组成。沿用实例域转移的 `domain_generation`，首次进入且历史无代次时取 0。同域 bootstrap 重试使用新的 job ID。同一租约的域转出再转入及同域重试均得到新会话标识。
+   - 建连与关闭共用每租约的锁。状态变更提交后发送 `close_lease(session_ref)`，它按完整标识取消该次建连、关闭监听器及两端连接，并记录该会话的短时关闭标记。重复和迟到通知幂等。新会话开始握手前等待管理器确认同一运行时的旧连接已关闭。
+   - 在返回现有端口、开始握手、发布新端口前回查 DB，确认会话标识仍匹配且可转发。发布前与关闭操作在同一租约锁内复核。DB 里的会话与状态是最终依据，API 重启或短时关闭标记到期后仍须执行相同校验。
 4. **周期对账补偿**：
-   - `api` 进程内运行轻量对账协程（每 20 秒一次）：扫描内存中所有活跃 `SshTunnelEntry`，对照 DB 最新租约与实例状态；若发现租约已消失、已进入强制断流态或已切换 `owner_job_id`，自动执行 `close_lease()`，彻底兜底“best-effort 关闭通知丢失”的场景。
+   - API 每 20 秒核对所有已发布连接和未完成建连任务。租约消失、会话换代或进入强制断流状态时关闭对应旧会话，补偿关闭通知丢失。关闭通知可用时，直接触发断流。
 5. **3600s Token 刷新策略**：
    - 接近 TTL（如 `now >= token_expires_at - 480`）时，仅在同时确认 `/queue` 空闲、`active_writes` 为空且当前无活跃浏览器上传/生成流时才主动切线刷新 token；若正在执行任务或上传，绝不主动打断，由断流后的被动重连或任务结束后再切线。
 
 ---
 
-## 5. 独立内网中继与逐请求动态签名（修复 P1-1、P1-2）
+## 5. 独立中继与逐请求动态签名
 
 ### 5.1 独立内网监听服务（不共用公网 `8788`）
 
 - 在 [main.py](../../api/app/main.py#L91-L122) `lifespan` 中，随 `api` 启动一个独立的轻量内部 ASGI 服务器（复用现有 `PortListenerManager` 的 `uvicorn.Server` 嵌入式启动模式）：
-  - **Docker 环境**（检测到 `/.dockerenv` 或显式配置）：监听 `0.0.0.0:${STUDIO_INTERNAL_RELAY_PORT:-18789}`；[docker-compose.example.yml](../../docker-compose.example.yml) **不把 `18789` 写入 `ports:`**，公网反代与宿主机网络均无法访问，仅同一 Docker 网络内的 `worker`/`watchdog` 可直连 `http://api:18789`。
+  - **Docker 环境**（检测到 `/.dockerenv` 或显式配置）：监听 `0.0.0.0:${STUDIO_INTERNAL_RELAY_PORT:-18789}`。[Compose 示例](../../docker-compose.example.yml) 只发布 Studio 的 `8788`。默认 Docker bridge 允许宿主机和同一网络内的容器访问中继端口。公网反代的 upstream 只配置 `8788`，部署验收从公网入口确认中继路由不可达。中继对所有来源执行相同的认证。[Docker bridge 网络文档](https://docs.docker.com/engine/network/drivers/bridge/#overview)
   - **本机非 Docker 多进程部署**：强制仅绑定 `127.0.0.1:${STUDIO_INTERNAL_RELAY_PORT:-18789}`。
-  - 若 `STUDIO_INTERNAL_RELAY_PORT=0`（如离线单元测试或单进程模式），不启外部监听。
+  - `STUDIO_INTERNAL_RELAY_PORT=0` 时关闭中继监听和地址公告，仅支持 §6.1 的单进程调用路径。
 
 ### 5.2 收窄路由白名单 + 逐请求防重放 HMAC
 
-内部监听服务**仅暴露以下明确路由**（移除 `ALL /{subpath:path}` 通配）：
+内部路由统一以 `/_internal/native-ssh/{lease_id}/{domain_generation}/{native_bootstrap_job_id}` 为前缀，使 §4.5 的会话标识随路径一起签名。
 
-| 路由 | 允许方法 | 用途 |
+| 路由后缀 | 允许方法 | 用途 |
 | --- | --- | --- |
-| `/_internal/native-ssh/{lease_id}/ensure` | `POST` | 触发或查询单飞建连状态，返回结构化三态 JSON（`ready` / `pending` / `terminal_error` + 错误码） |
-| `/_internal/native-ssh/{lease_id}/close` | `POST` | 强制关闭该租约隧道并写入墓碑 |
-| `/_internal/native-ssh/{lease_id}/proxy/{subpath:path}` | 仅白名单匹配 | 按下表白名单透传控制面 HTTP 请求 |
+| `/ensure` | `POST` | 查询或触发共享建连。返回 `ready`、`pending`、`retryable_error` 或 `terminal_error`，附错误码及可展示的脱敏原因 |
+| `/close` | `POST` | 幂等关闭指定会话，成功或已关闭均返回 204 |
+| `/proxy/{subpath:path}` | 仅白名单匹配 | 转发控制面 HTTP 请求。隧道未就绪时返回结构化 503，调用方按自身截止时间处理 |
 
 **`/proxy/` 控制面路由白名单**：
 - `GET`: `/system_stats`、`/queue`、`/studio_native/state`、`/studio_native/plugin-telemetry`、`/studio_native/models/inventory`、`/studio_native/models/prepare/{id}`、`/object_info`、`/object_info/{node}`、`/models/{category}`、`/manager/queue/status`、`/v2/manager/queue/status`
-- `POST`: `/studio_native/index`、`/studio_native/models/catalog`、`/studio_native/models/prepare`、`/v2/manager/reboot`、`/manager/reboot`、`/free`
+- `POST`: `/studio_native/index`、`/studio_native/models/catalog`、`/studio_native/models/prepare`、`/studio_native/models/restore`、`/v2/manager/reboot`、`/manager/reboot`、`/free`
+
+中继保留对应路由所需的模型通道与重启操作头，并为 VM 请求生成与其目标一致的 `Host` 和 `Origin`。中继认证头、客户端 Cookie 与任意转发头均在转发前移除。
 
 **逐请求动态签名（`httpx.Auth` 实现，彻底解决固定 `headers` 复用冲突）**：
 - 新增 `InternalRelayAuth(httpx.Auth)`，在 `auth_flow(request)` 中对**每一次实际发出的 HTTP 请求**动态计算并注入请求头：
@@ -252,13 +248,14 @@ class SshTunnelAttemptState:
   - `X-Studio-Internal-Auth`: `HMAC-SHA256(key=ENCRYPTION_KEY, msg=f"native-ssh-relay:v1\n{method}\n{path}\n{query}\n{sha256(body)}\n{ts}\n{nonce}")`
 - 服务端校验：
   1. `|now - ts| <= 30s`；
-  2. 内存 LRU/时间窗去重表检查 `(ts, nonce)` 未出现过（防重放，尤其是 `POST /v2/manager/reboot`、`/free`、`/close` 等变更请求）；
-  3. 完整读取请求体计算 `sha256(body)` 并用 `hmac.compare_digest` 核对签名；
-  4. 校验 `lease_id` 合法、未处于强制断流态且 `native_connection_mode == "native_ssh"`。
+  2. 对照签名使用实际发出的原始路径、查询串和请求体字节。按控制面请求体上限读取并计算 `sha256(body)`，用 `hmac.compare_digest` 核对签名。
+  3. 签名通过后原子检查并记录 `(ts, nonce)`，至少保留到 `ts + 30s`。表满时拒绝请求，避免提前驱逐尚在有效窗口的条目。
+  4. `/ensure` 和 `/proxy` 只接受 DB 中当前且可转发的 Native SSH 会话。软排空按 §2.2 放行既有监测和收尾操作。
+  5. `/close` 使用独立状态规则。当前会话仅在 DB 已提交强制断流或启动清理状态后可关闭，仍正常可用则返回 409。已换代或租约已删除时只清理匹配旧标识的本地连接和任务，随后返回 204。
 
 ### 5.3 零 Compose 改动的地址自动发现
 
-- `api` 在内部监听启动成功后，向共享卷 `settings.data_dir / ".internal-relay.json"` 原子写入 `{ "port": 18789, "docker_url": "http://api:18789", "loopback_url": "http://127.0.0.1:18789", "started_at": ... }`；
+- `api` 在内部监听启动成功后，把实际端口、Docker 地址、本机回环地址及启动时间原子写入共享卷 `settings.data_dir / ".internal-relay.json"`。
 - `worker` / `watchdog` 解析顺序：
   1. 显式 `STUDIO_INTERNAL_RELAY_URL`；
   2. `.internal-relay.json` 中记录的地址（Docker 环境优先 `docker_url`，本机优先 `loopback_url`）；
@@ -270,56 +267,58 @@ class SshTunnelAttemptState:
 
 ### 6.1 `api/app/gpu/native.py` 与 `api/app/native_model_api.py`
 
-- **重构后端客户端获取抽象**：
-  - 保留 `backend(repo, owner)` 兼容旧调用与既有单测（针对 `cloudflare_tunnel` 返回 `(url, cf_headers)`）；
-  - 新增统一传输解析 `native_client_config(repo, owner, lease=None) -> NativeBackendTarget(base_url, static_headers, auth, mode, lease_id)`：
-    - `cloudflare_tunnel`：`auth=None`，`static_headers=CF-Access 头`；
-    - `native_ssh`（`api` 进程内异步路径）：由 `await ensure_tunnel(...)` 直接返回 `base_url="http://127.0.0.1:<port>"`、`static_headers={}`、`auth=None`；
-    - `native_ssh`（`worker`/`watchdog` 跨进程同步路径）：返回 `base_url="<relay_url>/_internal/native-ssh/<lease_id>/proxy"`、`static_headers={}`、`auth=InternalRelayAuth(...)`，让 `ready()`、`protect_lease()`、`busy_state()`、`sync_plugins()`、`native_restart.py`、`recovery.py` 自动对每次请求逐条签名。
-- **`model_channel()` / `model_channel_for()` 绑定租约模式（修复 P1-1）**：
+- **按调用方解析传输**：
+  - 保留 `backend(repo, owner)` 的 Cloudflare 兼容接口。共享目标类型 `NativeBackendTarget` 含基址、固定头、`httpx.Auth`、模式和会话标识。
+  - API 异步请求在主事件循环 `await ensure_tunnel(...)`，直接访问回环端口。`/status` 在线程池读取 DB 快照，回到异步 handler 后再解析隧道。遥测、工作流和其他异步控制面请求走同一解析路径。
+  - API 内同步调用（如 `native_restart.submit()` 的预检查）在线程池中走当前进程的回环中继，以 `InternalRelayAuth` 为每次请求签名。API 单进程运行且明确关闭中继时，线程池通过 `asyncio.run_coroutine_threadsafe()` 向 API 主事件循环提交端口查询。线程在等待期间不得持有调度锁，等待超时按 §4.2 处理。多进程部署若缺少中继，预检报告配置失败。
+  - `worker` 和 `watchdog` 通过 §5.2 中继地址的 `/proxy` 路径访问，逐请求传递 `InternalRelayAuth`。调用点包括 `ready()`、`protect_lease()`、`busy_state()`、`sync_plugins()`、重启和恢复。所有内部 HTTP 客户端显式关闭环境代理和重定向。
+- **`model_channel()` / `model_channel_for()` 绑定租约模式**：
   - 统一接受 `lease` 或 `connection_mode`；解析当前租约的 `native_connection_mode`（历史缺字段固定视为 `"cloudflare_tunnel"`）：
     - `"cloudflare_tunnel"`：`HMAC(tunnel_token, "native-models:" + lease_id)`；
     - `"native_ssh"`：`HMAC(ENCRYPTION_KEY, "native-models-ssh:" + lease_id)`；
   - 同步更新 [native_model_api.py:62-67](../../api/app/native_model_api.py#L62-L67)，将 `lease` 的模式透传给 `model_channel_for()`，确保 `api`、`worker`、`recovery` 与 Colab VM 侧完全一致。
-- **结构化就绪探针 `probe_ready(repo, owner, lease=None)`（修复 P1-6）**：
+- **结构化就绪探针 `probe_ready(repo, owner, lease=None)`**：
   - `cloudflare_tunnel`：保持现有 7 路并发探针（5 路无凭据 Access 校验 + `/system_stats` + `/studio_native/state`）；
   - `native_ssh`：
     1. 检查 `lease.get("ssh_host_pubkeys")` 已由控制面回传（缺失时返回 `terminal_error: NATIVE_SSH_HOSTKEY_MISSING`）；
-    2. 调用内部中继 `POST /_internal/native-ssh/{lease_id}/ensure`（6s 短超时）：
-       - 若返回 `terminal_error`（`403`/`404`/主机密钥不匹配）→ 立即向调度器返回 `terminal_error`；
-       - 若返回 `pending` / `retryable_error` → 返回 `pending` 等待下次 tick；
-    3. 建连就绪后通过带 `InternalRelayAuth` 的客户端并发请求 `/system_stats` 与 `/studio_native/state`，并强校验 `state["lease_id"] == lease["id"]`。
+    2. 调用 §5.2 的 `POST /ensure`。服务端最多等待 6 秒，客户端最多等待 8 秒，两者均服从剩余启动预算。原样传回四种结构化状态及错误码。调度器保留最近一次具体可重试错误，并在累计截止前继续探测。
+    3. 建连就绪后，通过带 `InternalRelayAuth` 的客户端在剩余预算内并发请求 `/system_stats` 与 `/studio_native/state`。状态响应须明确返回匹配的 `lease_id`。`protect_lease()` 也执行同样的身份校验，缺失或不匹配按状态未知处理。
   - 保留 `ready_for()` 兼容接口（内部委托 `probe_ready()`），供历史测试兼容；调度器主路径调用 `probe_ready()` 处理终态快速失败。
 
-### 6.2 全入口租约模式固化与清理（修复 P1-4）
+### 6.2 全入口模式固化与启动凭据
 
 | 入口路径 | 涉及文件 | 改造动作 |
 | --- | --- | --- |
-| 普通原生启动 | [native.py](../../api/app/gpu/native.py#L522-L786) (`_validate_admit_request`, `_admit_locked`) | 在 `dispatch_lock` 下解析并固化 `native_connection_mode` 到 `job["execution_policy"]` 与 `job["snapshot"]` |
-| 创作域 → 原生域转入 | [transfer.py](../../api/app/gpu/transfer.py#L233-L273) (`_check_native_config_and_drive`) 与 [L1325-L1395](../../api/app/gpu/transfer.py#L1325-L1395) | 改为按生效 `connection_mode` 分支校验（`native_ssh` 不再要求 CF URL/Token，改为校验账号资格）；在 `dispatch_lock` 事务内把 `native_connection_mode` 固化到 `boot_payload` 与 `lease` |
-| 原生域 → 创作域转出 | [transfer.py](../../api/app/gpu/transfer.py)（原生拆除流程） | 原子置 `native_ready=False` 后立即调用 `close_lease()` 强制断流；转出完成后清理 `lease` 上的 `native_connection_mode` 与 `ssh_host_pubkeys` |
-| 自动恢复（L3 Recovery） | [recovery.py](../../api/app/gpu/recovery.py) | 创建恢复 bootstrap job 时，显式继承原实例或当前生效的 `native_connection_mode` 并固化 |
-| 历史未带字段的旧 job / 旧 lease | 全模块统一 helper `resolve_lease_connection_mode(lease, job)` | 缺字段一律固定返回 `"cloudflare_tunnel"`，不随新默认值漂移 |
+| 普通原生启动及待命重试 | [native.py](../../api/app/gpu/native.py#L522-L786)、[scheduler.py](../../api/app/gpu/scheduler.py) | 在 `dispatch_lock` 下解析并固化模式到 job 的 `execution_policy` 和 `snapshot`。创建或认领租约时写入同一模式、域代次以及本次 `native_bootstrap_job_id`，随后才提交 VM bootstrap |
+| 创作域 → 原生域 | [transfer.py](../../api/app/gpu/transfer.py#L233-L273) | 按目标模式复核账号资格。在域转入事务内将模式和本次会话标识一起固化到 bootstrap job 与租约，随后启动 VM 服务 |
+| 原生域 → 创作域 | [transfer.py](../../api/app/gpu/transfer.py) | 提交转出及 `native_ready=False` 后，关闭转出前的完整会话标识。转出完成后清除租约上的旧模式和主机公钥 |
+| L3 自动恢复 | [recovery.py](../../api/app/gpu/recovery.py) | 在恢复计划快照记录源会话模式。恢复 bootstrap 继承它并执行该模式的准入规则，随后按普通启动写入新租约 |
+| 历史 job / lease | 全模块统一 `resolve_lease_connection_mode()` | 升级前缺少模式字段的记录视为 `cloudflare_tunnel` |
 
-### 6.3 账号资格统一与 0 CU 告警策略（修复 P1-5，已确认）
+[`runtime_secrets()`](../../api/app/gpu/native.py#L805) 在 MCP 执行前从 job 和当前租约获取固化模式，校验二者一致，将模式以 `connection_mode` 写入 `native_secrets`。Native SSH 分支跳过 CF Token 的读取、解密和传送。本地模型模式使用固化模式派生 `model_channel`，VM 只接收派生值。Cloudflare 分支沿用既有凭据组装逻辑。
 
-抽离共享账号资格检查 `check_native_ssh_account_eligibility(repo, owner_id, account_id)`，在 **手选账号、自动选账号（[allocation_retry.py:476](../../api/app/gpu/allocation_retry.py#L476)）、失败重试、域转入（[transfer.py:233](../../api/app/gpu/transfer.py#L233)）** 四处统一调用：
+### 6.3 Native SSH 账号准入
 
-1. **硬资格要求（拦截不兼容凭证）**：
-   - 在 `native_ssh` 模式下，要求候选账号已连接 Google Colab 且为 **CLI 隧道凭证**（`_is_cli_tunnel() == True`）；若为尚未验证 `/colab/ssh` 的 `v1beta` 凭据账号，在自动选择时跳过，手选或域转入时明确报错并提示使用 CLI 授权或切回 `Cloudflare Tunnel`。
-2. **免费 / 0 CU 账号策略（已确认：允许但显著告警）**：
-   - 不硬拦截无正 CU 余额（Free 档）账号，但在以下三处展示明确告警：
-     - 「连接配置 → 前置检查 / 预检结果」：标注当前就绪账号中哪些无正 CU 余额，提示 Google Colab FAQ 对免费运行时限制 SSH 与以 Web UI 为主的使用，可能触发 `403`/`404` 或运行时中止；
-     - 「原生 ComfyUI」启动页：选中或仅剩 0 CU 账号时显示醒目告警条；
-     - 若开机握手实际收到 `403`/`404`，立即走 §4.4 `terminal_error` 快速失败并释放 GPU，避免长时间空转。
+手选启动、API 自动开机、自动选账号、分配重试、域转入和 L3 自动恢复共用账号资格检查。Native SSH 要求 Colab CLI 隧道凭证、既有 Drive 授权，以及**已确认大于 0 的 CU 余额**。v1beta 凭据和 CU 余额小于或等于 0 的账号禁止准入。Cloudflare 模式沿用既有的账号资格与 CU 限额检查。 [Colab 使用限制](https://research.google.com/colaboratory/faq.html#limitations)
+
+| 条件 | 资格结果与服务器错误码 |
+| --- | --- |
+| CLI 隧道凭证、Drive 就绪、成功采样且余额为有限正数 | 可准入。实际 SSH 能力仍由首次握手确认 |
+| v1beta 凭证 | HTTP 409，`NATIVE_SSH_CLI_REQUIRED` |
+| 成功采样且余额 ≤ 0 | HTTP 409，`NATIVE_SSH_CU_REQUIRED` |
+| 余额未采样、过期、采样失败或数据无效 | HTTP 503，`NATIVE_SSH_CU_UNVERIFIED`，提示刷新余额后再试 |
+
+- 预检和前端读取现有 [CU 余额快照](../../api/app/gpu/ccu.py#L377)，无采样错误且采样时间在过去 5 分钟内的记录有效。自动选择先过滤明确不合格的候选，再按现有策略排序。最终选择的账号在新分配请求或域转入提交前，复用 [CU 采样](../../api/app/gpu/ccu.py#L692) 核验一次成功的实时余额。采样在调度/DB 锁外进行，提交前在锁内复核账号、模式和采样版本，任何选中账号变化均重新核验。快照用于预检和候选筛选，实际准入以实时核验为准。
+- 手选或域转入失败返回对应错误。自动选卡和分配重试跳过不合格的候选。全部候选确认无正余额时返回 `NATIVE_SSH_CU_REQUIRED`。存在待确认的候选时返回 `NATIVE_SSH_CU_UNVERIFIED`。各入口在这两类失败上均不发起 GPU 分配或域转入。
+- 余额门禁作用于新准入。运行中的会话继续由既有 CU 熔断和回收机制管理，断线后重连同一会话沿用 §4.2。
 
 ### 6.4 [api/app/gpu/native_runtime.py](../../api/app/gpu/native_runtime.py) 与 [api/app/gpu/mcp.py](../../api/app/gpu/mcp.py)
 
 - `native_runtime.run()`：
   - 读取 `connection_mode = secret.get("connection_mode", "cloudflare_tunnel")`；
   - `native_ssh` 模式下：跳过 `install_cloudflared()`、跳过启动 `cloudflared`、跳过 `wait_for_tunnel()`；`state.json` 记录 `"connection_mode": "native_ssh"`、`"tunnel_binary": None`；`WATCHDOG` 自动跳过 L1 `cloudflared` 守护；
-  - 采集 VM 本地 `/etc/ssh/ssh_host_*_key.pub`（只读 `.pub`、严格格式与长度校验）写入 `status.json` 的 `ssh_host_pubkeys`（及 `native-ready.json`）。
-- `mcp.py`：`build_poll_code()` 白名单新增 `ssh_host_pubkeys`（限制最多 4 条、总长 ≤ 4 KiB）。
+  - 按 §4.3 读取本机 SSH 主机公钥并交给 runtime worker 写入最终状态。
+- `runtime_worker.py`、`build_poll_code()` 与 `MCPExecutor.poll()` 按 §4.3 保留最终状态中的公钥字段。
 
 ### 6.5 [api/app/native_proxy.py](../../api/app/native_proxy.py) 与 [api/app/gpu/scheduler.py](../../api/app/gpu/scheduler.py)
 
@@ -328,9 +327,9 @@ class SshTunnelAttemptState:
   - WebSocket 上游 URL 转换由 `url.replace("https://", "wss://", 1)` 改为 `re.sub(r"^http", "ws", url, count=1)`；
   - 既有鉴权、Origin 校验、弱鉴权短码、Manager 路径封禁等安全边界保持不变。
 - `scheduler.py`：
-  - 在调用 `probe_ready()` 前持久化 `lease["ssh_host_pubkeys"]`；
-  - 若 `probe_ready()` 返回 `terminal_error`（如 `NATIVE_SSH_FORBIDDEN` / `NATIVE_SSH_UNSUPPORTED` / `NATIVE_SSH_HOSTKEY_MISMATCH`），**立即调用 `_begin_failure(...)` 进入清理流程**，不等到整机超时；
-  - [scheduler.py:2891](../../api/app/gpu/scheduler.py#L2891) 的 `native_tunnel` 超时错误文案按 `native_connection_mode` 分支，不再在 `native_ssh` 模式下提示排查 Cloudflare。
+  - 在调用 `probe_ready()` 前持久化公钥和 §4.2 的探测起始时间。
+  - 终态错误立即进入 `_begin_failure(...)`。累计预算耗尽时返回 `NATIVE_SSH_START_TIMEOUT`，附最后一次结构化错误码。两条路径均关闭该次隧道，新分配的 GPU 走现有释放流程。复用实例走既有失败清理，只有拆除校验通过才可保留为待命实例。
+  - [scheduler.py](../../api/app/gpu/scheduler.py#L2890) 按固化模式上报失败。Cloudflare 路径沿用既有超时行为。
 
 ---
 
@@ -343,9 +342,9 @@ class SshTunnelAttemptState:
 - `connection_configured`: `bool`（`configured`、`tunnel_configured` 保持同步别名）
 - `sources.connection_mode`: `"encrypted_database" | "environment" | "inferred_legacy" | "default"`
 - `prerequisites` 新增：
-  - `native_ssh_supported`: `bool`（`asyncssh` 可用且可生成临时 `ed25519` 密钥）
-  - `cli_tunnel_ready_accounts`: `int`（支持 CLI 隧道且 Colab+Drive 就绪的账号数）
-  - `paid_balance_ready_accounts`: `int`（其中已知正 CU 余额账号数，供前端对 0 CU 账号展示显著告警）
+  - `native_ssh_supported` 为本机传输能力布尔值，表示 `asyncssh` 可用且可生成临时 `ed25519` 密钥。
+  - `cli_tunnel_ready_accounts` 为支持 CLI 隧道且 Colab 与 Drive 均就绪的账号数。
+  - `native_ssh_eligible_accounts` 为当前快照确认满足 §6.3 的账号数。`native_ssh_account_eligibility` 按当前用户的账号 ID 返回资格和原因码，供手选列表、自动开机配置和预检显示。后端执行启动时复核资格。
 
 ### 7.2 `PUT /api/gpu/native/setup` & `DELETE /api/gpu/native/setup`
 
@@ -359,8 +358,8 @@ class SshTunnelAttemptState:
 | 检查项 ID | `Native SSH` 模式 | `Cloudflare Tunnel` 模式 |
 | --- | --- | --- |
 | `real_gpu` | 检查 `GPU_REAL_ENABLED=1` | 检查 `GPU_REAL_ENABLED=1` |
-| `google_accounts` | 检查就绪账号；若无 CLI 隧道账号则 `fail`；若仅有 0 CU 余额账号则 `warn`（显著提示 Colab FAQ 限制）；并注明远端 `/colab/ssh` 能力为**待首次开机握手验证** | 检查 Colab + Drive 就绪账号 |
-| `native_ssh_runtime` | 检查 `asyncssh` 可导入且可生成 `ed25519` 密钥，同时检查内部中继监听已就绪 | — |
+| `google_accounts` | 按 §6.3 快照判定。任一账号满足资格则通过，否则返回 `fail` 并显示凭证、余额耗尽或余额未确认的具体原因。远端 `/colab/ssh` 能力待首次握手验证 | 检查 Colab + Drive 就绪账号 |
+| `native_ssh_runtime` | 检查 `asyncssh` 可导入且可生成 `ed25519` 密钥。跨进程部署检查中继监听和可达性，单进程部署检查进程内管理器 | — |
 | `comfy_commit` | 检查 40 位 Commit SHA | 检查 40 位 Commit SHA |
 | `tunnel_token` | — | 检查 Named Tunnel Token 格式 |
 | `cf_access` | — | 并发探测未鉴权拦截 + Service Token 穿透 |
@@ -372,7 +371,7 @@ class SshTunnelAttemptState:
 
 ---
 
-## 8. 前端「连接配置」UI 与交互设计（已确认命名）
+## 8. 前端「连接配置」UI 与交互设计
 
 涉及文件：[NativeSetupWizard.tsx](../../web/src/components/NativeSetupWizard.tsx)、[native-setup.ts](../../web/src/lib/native-setup.ts)、[NativeComfyPage.tsx](../../web/src/pages/NativeComfyPage.tsx)、[gpu.module.css](../../web/src/gpu.module.css)。
 
@@ -380,15 +379,15 @@ class SshTunnelAttemptState:
    - 入口按钮统一更名为：**「连接配置」**（仅 API 模式下可显示 `连接配置 · 仅 API`；未完成 CF 配置时高亮主按钮）。
    - 弹窗主标题更名为：**「原生 ComfyUI 连接配置」**。
    - 弹窗顶部提供模式切换卡：
-     - **`Native SSH`（默认，标签：推荐 · 免配置）**：Colab 官方原生直连，免 Cloudflare、免外币卡、免在 Colab 安装第三方隧道。
+   - **`Native SSH`（默认）**：使用 Colab CLI 隧道，需 CLI 授权和正 CU 余额。
      - **`Cloudflare Tunnel`（标签：传统模式）**：保留给存量部署或需兜底时使用。
 2. **动态步骤流**：
-   - **选 `Native SSH`（3 步）**：`1. 前置检查`（含免费/0 CU 账号显著告警与“远端 SSH 能力在首次开机验证”说明）→ `2. 入口与版本`（复用原网页域名/仅 API 切换、Nginx/Caddy 配置模板、ComfyUI 版本）→ `3. 保存预检`。
+   - **选 `Native SSH`（3 步）**：`1. 前置检查`（显示账号资格和远端 SSH 能力待验证的状态）→ `2. 入口与版本`（复用原网页域名/仅 API 切换、Nginx/Caddy 配置模板、ComfyUI 版本）→ `3. 保存预检`。
    - **选 `Cloudflare Tunnel`（完整保留原 5 步指导配置页）**：`1. 前置检查` → `2. CF 隧道` → `3. CF Access` → `4. 入口与版本` → `5. 保存预检`。
 3. **主页面同步（[NativeComfyPage.tsx](../../web/src/pages/NativeComfyPage.tsx)）**：
    - 移除硬编码的“尚未完成 Cloudflare 隧道与凭据配置”提示，按 `connection_mode` 动态展示；
    - 在就绪状态栏展示当前生效的 `Native SSH` / `Cloudflare Tunnel` 标签；
-   - 在启动表单中，当模式为 `Native SSH` 且所选账号（或全部候选账号）无正 CU 余额时，展示醒目的 Colab FAQ 限制告警条（允许继续启动）。
+   - Native SSH 的手选表单将不合格的账号置为不可选，并显示原因。自动启动和域转入在没有符合条件的账号时禁用对应动作。余额耗尽提示补充 CU，余额无法确认提示刷新。服务端拒绝时展示对应错误码的用户提示。
 
 ---
 
@@ -396,12 +395,12 @@ class SshTunnelAttemptState:
 
 ### 9.1 安全边界清单
 
-- **公网隔离**：内部中继只绑独立内网端口 `18789`，Compose 不映射到宿主机；公网反代仅转发 `8788`。
+- **公网入口**采用 §5.1 的独立监听与反代配置。宿主机和同一 bridge 的所有客户端均须通过中继认证。
 - **请求鉴权与防重放**：每条内部中继请求使用 `ENCRYPTION_KEY` 逐请求动态 HMAC 签名（含 body SHA-256 + 30s 时间窗 + `nonce` 去重），并受控制面方法/路径白名单约束。
 - **远端身份认证**：`proxy_url` 域名白名单 + CA TLS 校验 + 租约级 `ssh_host_pubkeys` 强 pinning（fail-closed）+ `/studio_native/state` `lease_id` 强绑定。
-- **合规客观提示**：`Native SSH` 消除第三方穿透进程特征，但仍受 Google Colab ToS/FAQ 约束（尤其是免费/0 CU 运行时），UI 与文档均如实提示。
+- **账号准入**依据 §6.3 在服务端执行。实际运行仍遵守 [Colab 使用限制](https://research.google.com/colaboratory/faq.html#limitations)。
 
-### 9.2 回退预案（修复 P2-1）
+### 9.2 回退预案
 
 - **运行时切换回退（推荐）**：停止当前原生实例 → 在「连接配置」切换为 `Cloudflare Tunnel` 并保存（原加密 CF 凭据已保留）→ 重新启动即可切回 CF 链路。
 - **版本回滚至旧镜像**：
@@ -418,14 +417,15 @@ class SshTunnelAttemptState:
 1. **配置与兼容测试**：全新环境默认 `native_ssh`；老 DB / `.env` 自动推断 `cloudflare_tunnel`；切换模式保留 CF 凭据；`PUT` 与 `DELETE /setup` 在活跃会话/域转入期间均触发 `409 NATIVE_SETUP_LOCKED`。
 2. **隧道管理器与内部中继测试（新增 `tests/test_native_ssh.py`）**：
    - 本地 `asyncssh.create_server` + 本地 WS-to-TCP 桥接（纯离线）：
-     - Host Key Pinning 正常通过 & 公钥篡改/缺失时 fail-closed 拒绝；
+     - 覆盖 VM 最终 `status.json`、MCP 投影、租约落库及主机密钥校验的完整公钥链路。缺失、篡改、旧执行或旧会话回传均拒绝；
      - `proxy_url` 非白名单域拒绝（防 SSRF）；
      - 单飞共享建连：多并发请求不重复建连，单次轮询短超时不取消后台握手；
-     - `403`/`404` 返回 `terminal_error` 使调度器立即进入清理；`429`/`502`/`401` 按策略退避重试；
-     - 软排空（`native_draining=True`）期间隧道保持可读可探测；强制断流（域转出/强停/`releasing`）立即断流且代次 fencing 拦截迟到握手；周期对账自动清理失联僵尸隧道；
-     - 独立内网中继：逐请求 `InternalRelayAuth` 正常通过；重放同 `nonce`、篡改 path/query/body、过期时间戳、非白名单路径均返回 401/403/404。
-3. **全入口覆盖测试**：普通启动、创作域→原生域转入、原生域→创作域转出清理、L3 自动恢复、`model_channel` 双模式一致、无 `tunnel_token` 时 `native_runtime.py` 跳过 `cloudflared` 且输出 `ssh_host_pubkeys`、账号资格统一过滤（拒绝未验证 `v1beta`，允许并告警 0 CU 账号）。
-4. **前端单测与构建**：`NativeSetupWizard` 双模式步骤流与校验、`npm run build`、`npm run test:contract`、`node --test`。
+     - `403` / `404` 触发终态清理。连续 `429` / `502` 在累计截止时间内结束并保留最后一个错误。worker 重启沿用原截止时间，已就绪实例的暂时断线按重连路径处理；
+     - 软排空期间保留监测通道，强制断流拒绝迟到握手。覆盖丢失或重复的关闭通知、短时间内用同一租约转出再转入、旧关闭通知及旧握手落在新一代会话期间；
+     - 逐请求签名通过。重放、篡改 path/query/body、过期时间戳、非白名单路径均拒绝。认证后的旧会话请求只能清理匹配的旧连接。
+3. **全入口覆盖测试**。验证普通启动 `job → lease → native_secrets` 的模式传递和零 CF 凭据启动，覆盖状态、同步重启、域转移、L3 自动恢复的 `POST /studio_native/models/restore` 与进度轮询，以及两种模式的模型通道。
+4. **准入回归测试**。手选、API 自动开机、自动选择、分配重试、域转入、L3 自动恢复均拒绝 0 CU、负余额、无法确认余额和 v1beta 凭据。余额确认大于 0 后可重新准入。余额从正数降至 0 后，排队中的任务在实际分配前被拒绝。失败场景断言没有 GPU 分配或域转入副作用。覆盖 Cloudflare 既有 CU 检查。
+5. **前端单测与构建**。覆盖双模式步骤、资格禁用、余额状态和错误提示，执行 `npm run build`、`npm run test:contract`、`node --test`。
 
 ### 10.2 真机端到端验收（`bero` + Tesla T4）
 
@@ -437,5 +437,6 @@ class SshTunnelAttemptState:
 | 4 | 60 分钟 Token 到期窗口（含上传/生成中） | 任务进行中不主动打断；空闲或断流后自动刷新 token 重连恢复 |
 | 5 | `api` 容器重启恢复 | 重启 `colab-gpu-studio-api-1` 后不重开 GPU，浏览器刷新与 `watchdog` 探测自动重建 SSH 隧道恢复 |
 | 6 | 首次建连与手动停止并发 | 建连过程中立刻点停止，触发代次 fencing 与清理，无僵尸隧道、Colab `remaining_assignments=0` |
-| 7 | 域转入 / 转出 | 创作域 T4 转入原生域按 `native_ssh` 正常就绪；转出回创作域瞬间断流并清理模式与主机公钥 |
+| 7 | 域转入 / 转出 / 同租约再转入 | 依次验证首次就绪、旧连接关闭、模式及公钥清理、新会话可立即建连和迟到通知不影响新会话 |
 | 8 | 存量 CF 升级与完整回归 | 已有 CF 配置升级后默认保持 `Cloudflare Tunnel` 且全功能无回归；可平滑切到 `Native SSH` 再切回 |
+| 9 | 实际网络拓扑 | worker 和 watchdog 经签名访问中继。Studio 和 ComfyUI 的公网入口均只反代 `8788`，从这两个入口访问中继路由均被拒绝 |
