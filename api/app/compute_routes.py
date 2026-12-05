@@ -20,6 +20,10 @@ from .gpu.model_download_priority import (
     model_download_priority_settings,
     save_model_download_priority_settings,
 )
+from .gpu.output_transport import (
+    creation_output_transport_settings,
+    save_creation_output_transport_settings,
+)
 from .gpu.rates import (
     dynamic_rate_map,
     dynamic_rates_overview,
@@ -408,6 +412,25 @@ def put_model_download_priority_route(body: dict, request: Request, user=Depends
         raise APIError("SCHEDULER_BUSY", str(exc), 503, True) from exc
     live_synced = _sync_live_native_download_priority(st, user["id"])
     return ok({**saved, "live_synced": live_synced}, request)
+
+
+@router.get("/settings/creation-output-transport")
+def get_creation_output_transport_route(request: Request, user=Depends(current_user), st=Depends(get_store)):
+    return ok(creation_output_transport_settings(st, user["id"]), request)
+
+
+@router.put("/settings/creation-output-transport")
+def put_creation_output_transport_route(body: dict, request: Request, user=Depends(current_user), st=Depends(get_store)):
+    admin(user)
+    if not isinstance(body, dict) or "mode" not in body:
+        raise APIError("CREATION_OUTPUT_TRANSPORT_INVALID", "请提供有效的 mode 字段", 422)
+    try:
+        saved = save_creation_output_transport_settings(st, user["id"], body.get("mode"))
+    except ValueError as exc:
+        raise APIError("CREATION_OUTPUT_TRANSPORT_INVALID", str(exc), 422) from exc
+    except RuntimeError as exc:
+        raise APIError("SCHEDULER_BUSY", str(exc), 503, True) from exc
+    return ok(saved, request)
 
 
 @router.put("/settings/allocation-retry")

@@ -3649,9 +3649,102 @@ def run_job(payload: dict, root: Path, *, artifact_store=None) -> None:
 class _MCPManifestStore:
     """Worker-side descriptor writer; media stays on disk for bounded MCP reads."""
     max_size = 2 * 1024**3
+    _e2ee_scheme = "x25519-aes256gcm-v1"
+    _e2ee_info_prefix = "colab-comfy-studio:e2ee:v1"
 
-    def __init__(self, root):
+    def __init__(self, root, e2ee_config=None):
         self.root = root.resolve()
+        self._e2ee = None
+        if e2ee_config is not None:
+            if not isinstance(e2ee_config, dict) or e2ee_config.get("scheme") != self._e2ee_scheme:
+                raise WorkerError("unsupported output_e2ee configuration")
+            raw_pub = e2ee_config.get("recipient_pubkey")
+            if not isinstance(raw_pub, str) or not raw_pub:
+                raise WorkerError("missing output_e2ee recipient_pubkey")
+            try:
+                pub_bytes = base64.b64decode(raw_pub, validate=True)
+            except (ValueError, TypeError) as exc:
+                raise WorkerError("invalid output_e2ee recipient_pubkey") from exc
+            if len(pub_bytes) != 32:
+                raise WorkerError("invalid output_e2ee recipient_pubkey length")
+            chunk_size = e2ee_config.get("chunk_size", 1024 * 1024)
+            if type(chunk_size) is not int or not 1024 <= chunk_size <= 8 * 1024 * 1024:
+                raise WorkerError("invalid output_e2ee chunk_size")
+            self._e2ee = {
+                "scheme": self._e2ee_scheme,
+                "recipient_pub": pub_bytes,
+                "chunk_size": chunk_size,
+            }
+
+    def _encrypt_file(self, owner, execution, source, size):
+        import hashlib
+
+        try:
+            from cryptography.hazmat.primitives import hashes, serialization
+            from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X25519PublicKey
+            from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+            from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+        except ImportError as exc:
+            raise WorkerError("Colab runtime missing cryptography package for E2EE output") from exc
+
+        chunk_size = self._e2ee["chunk_size"]
+        recipient_pub = self._e2ee["recipient_pub"]
+        eph_priv = X25519PrivateKey.generate()
+        eph_pub = eph_priv.public_key().public_bytes(
+            encoding=serialization.Encoding.Raw,
+            format=serialization.PublicFormat.Raw,
+        )
+        shared = eph_priv.exchange(X25519PublicKey.from_public_bytes(recipient_pub))
+        salt = recipient_pub + eph_pub
+        info = f"{self._e2ee_info_prefix}:{owner}:{execution}:{source.name}".encode("utf-8")
+        aes_key = HKDF(algorithm=hashes.SHA256(), length=32, salt=salt, info=info).derive(shared)
+        aead = AESGCM(aes_key)
+        nonce_prefix = os.urandom(8)
+
+        enc_path = source.with_name(source.name + ".enc")
+        enc_tmp = source.with_name(source.name + ".enc.tmp")
+        plain_digest = hashlib.sha256()
+        cipher_digest = hashlib.sha256()
+        plain_read = 0
+        cipher_size = 0
+        chunk_index = 0
+        try:
+            with source.open("rb") as reader, enc_tmp.open("wb") as writer:
+                while chunk := reader.read(chunk_size):
+                    plain_digest.update(chunk)
+                    plain_read += len(chunk)
+                    is_final = 1 if plain_read >= size else 0
+                    nonce = nonce_prefix + chunk_index.to_bytes(4, "big")
+                    aad = f"{execution}:{source.name}:{chunk_index}:{is_final}".encode("utf-8")
+                    ct = aead.encrypt(nonce, chunk, aad)
+                    writer.write(ct)
+                    cipher_digest.update(ct)
+                    cipher_size += len(ct)
+                    chunk_index += 1
+                writer.flush()
+                os.fsync(writer.fileno())
+            if plain_read != size or chunk_index == 0:
+                raise WorkerError("artifact changed size during E2EE encryption")
+            enc_tmp.chmod(0o600)
+            enc_tmp.replace(enc_path)
+        except Exception:
+            with contextlib.suppress(OSError):
+                enc_tmp.unlink(missing_ok=True)
+            raise
+        with contextlib.suppress(OSError):
+            source.unlink()
+        return {
+            "path": str(enc_path.relative_to(self.root)),
+            "sha256": plain_digest.hexdigest(),
+            "e2ee": {
+                "scheme": self._e2ee["scheme"],
+                "ephemeral_pubkey": base64.b64encode(eph_pub).decode("ascii"),
+                "nonce_prefix": base64.b64encode(nonce_prefix).decode("ascii"),
+                "chunk_size": chunk_size,
+                "ciphertext_size": cipher_size,
+                "ciphertext_sha256": cipher_digest.hexdigest(),
+            },
+        }
 
     def publish_file(self, owner, execution, source, mime):
         import hashlib
@@ -3661,6 +3754,16 @@ class _MCPManifestStore:
         size = source.stat().st_size
         if not 0 < size <= self.max_size:
             raise WorkerError('artifact size invalid')
+        if self._e2ee is not None:
+            encrypted = self._encrypt_file(owner, execution, source, size)
+            return {
+                'filename': source.name,
+                'path': encrypted['path'],
+                'mime': mime,
+                'size_bytes': size,
+                'sha256': encrypted['sha256'],
+                'e2ee': encrypted['e2ee'],
+            }
         digest = hashlib.sha256()
         with source.open('rb') as file:
             while chunk := file.read(1024**2):
@@ -4446,7 +4549,11 @@ def main(argv: list[str] | None = None) -> int:
                 for key in secret_fields:
                     if key in pipe_secrets:
                         payload[key] = pipe_secrets[key]
-        artifacts = _MCPManifestStore(root) if payload.get('output_transport') == 'mcp-chunks-v1' else None
+        artifacts = (
+            _MCPManifestStore(root, e2ee_config=payload.get("output_e2ee"))
+            if payload.get('output_transport') == 'mcp-chunks-v1'
+            else None
+        )
         run_job(payload, root, artifact_store=artifacts)
         return 0
     except Exception as exc:  # noqa: BLE001 - CLI boundary is fail-closed

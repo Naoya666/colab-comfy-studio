@@ -1561,6 +1561,11 @@ class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin, SchedulerRevers
             lease = self._update("leases", lease["id"], patch, job["owner_id"])
         try:
             from .model_download_priority import get_model_download_priority
+            from .output_transport import (
+                ensure_execution_e2ee_keypair,
+                get_creation_output_transport,
+                should_encrypt_creation_outputs,
+            )
 
             # The Drive token is attached to an in-memory copy only; it is never persisted.
             cache = self._model_cache(job)
@@ -1574,6 +1579,12 @@ class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin, SchedulerRevers
                 if job.get("deadline_epoch") is not None
                 else lease.get("deadline_epoch"),
             }
+            if self._provider_name(job) == "colab":
+                transport_mode = get_creation_output_transport(self.store, job["owner_id"])
+                if should_encrypt_creation_outputs(job, transport_mode):
+                    executor_job["output_e2ee"] = ensure_execution_e2ee_keypair(
+                        self.store, job["owner_id"], execution_id
+                    )
             if not (job.get("snapshot") or {}).get("native_comfy"):
                 ext_sources, source_tokens = self._weight_external_context(job)
                 if ext_sources:
@@ -2388,6 +2399,10 @@ class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin, SchedulerRevers
         }, job["owner_id"])
 
     def _finish_cleanup(self, job: dict, state: str, message: str, **patch) -> dict:
+        if job.get("execution_id") and job.get("owner_id"):
+            from .output_transport import scrub_execution_e2ee_private_key
+
+            scrub_execution_e2ee_private_key(self.store, job["owner_id"], job["execution_id"])
         if state in {"completed", "cancelled"} and (
             job.get("error_code") in {"gpu_cleanup_pending", "gpu_instance_completion_pending"}
             or (state == "cancelled" and (job.get("allocation_retry") or {}).get("phase") == "cancelled")

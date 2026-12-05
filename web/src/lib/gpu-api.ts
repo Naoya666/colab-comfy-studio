@@ -1560,6 +1560,37 @@ export const saveModelDownloadPriority = async (priority: ModelDownloadPriority)
   return saved;
 };
 
+export type CreationOutputTransportMode = 'binary' | 'e2ee';
+
+export interface CreationOutputTransportSettings {
+  mode: CreationOutputTransportMode;
+  default: CreationOutputTransportMode;
+  e2ee_available: boolean;
+  drive_storage_enabled: boolean;
+  updated_at: string | null;
+}
+
+export const CREATION_OUTPUT_TRANSPORT_EVENT = 'studio:creation-output-transport-changed';
+
+export const getCreationOutputTransport = (signal?: AbortSignal) =>
+  apiFetch<CreationOutputTransportSettings>('/api/gpu/settings/creation-output-transport', {
+    cache: 'no-store',
+    signal,
+  });
+
+export const saveCreationOutputTransport = async (mode: CreationOutputTransportMode) => {
+  const saved = await apiFetch<CreationOutputTransportSettings>('/api/gpu/settings/creation-output-transport', {
+    method: 'PUT',
+    body: JSON.stringify({ mode }),
+  });
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(
+      new CustomEvent<CreationOutputTransportMode>(CREATION_OUTPUT_TRANSPORT_EVENT, { detail: saved.mode }),
+    );
+  }
+  return saved;
+};
+
 export type ReusePreviewDecision =
   | 'unsupported_spec'
   | 'reuse_direct'

@@ -401,7 +401,8 @@ else:
                     if not isinstance(_a, dict) or "storage" in _a:
                         continue
                     _rel = _a.get("path")
-                    _sz = _a.get("size_bytes")
+                    _e2ee = _a.get("e2ee") if isinstance(_a.get("e2ee"), dict) else None
+                    _sz = _e2ee.get("ciphertext_size") if _e2ee is not None else _a.get("size_bytes")
                     if not isinstance(_rel, str) or type(_sz) is not int or not (0 < _sz <= _inline_max):
                         continue
                     if _inline_total + _sz > _inline_total_max:
@@ -1155,6 +1156,13 @@ class MCPGPUExecutor:
             raw_priority = str(job.get("download_priority") or "").strip().lower()
             if raw_priority in {"drive_first", "external_first"}:
                 payload["download_priority"] = raw_priority
+        if job.get("output_e2ee") is not None:
+            from .output_transport import OutputE2EEError, validate_output_e2ee_request
+
+            try:
+                payload["output_e2ee"] = validate_output_e2ee_request(job["output_e2ee"])
+            except OutputE2EEError as exc:
+                raise MCPError(str(exc)) from exc
         ext_sources = job.get("weight_external_sources")
         if isinstance(ext_sources, dict) and ext_sources:
             clean_ext = {}
@@ -1490,7 +1498,10 @@ print(json.dumps({{"interrupted": interrupted}}))
                             raise MCPError("artifact chunk encoding invalid") from exc
                         if not chunk or len(chunk) > chunk_bytes:
                             raise MCPError("artifact chunk size invalid")
-                        offset = objects.append(key, self.owner_id, execution_id, offset, chunk)
+                        try:
+                            offset = objects.append(key, self.owner_id, execution_id, offset, chunk)
+                        except ValueError as exc:
+                            raise MCPError(str(exc)) from exc
                 return offset, reads
             except InvalidStatus as exc:
                 status_code = getattr(getattr(exc, "response", None), "status_code", None)
@@ -1599,59 +1610,169 @@ print(json.dumps({{"interrupted": interrupted}}))
                 from app.config import settings
 
                 from .artifacts import LocalArtifactStore
+                from .output_transport import (
+                    CipherStagingStore,
+                    OutputE2EEError,
+                    decrypt_ciphertext_file_to_artifact_store,
+                    execution_expects_e2ee,
+                    load_execution_e2ee_private_key,
+                    scrub_execution_e2ee_private_key,
+                    validate_artifact_e2ee_meta,
+                )
+
                 objects = self.artifact_store or LocalArtifactStore(settings.data_dir / 'assets' / 'artifacts')
+                store_ref = getattr(self, "store", None)
+                fallback_privkey_raw = job.get("_e2ee_private_key_raw")
+                expects_e2ee = (
+                    fallback_privkey_raw is not None
+                    or execution_expects_e2ee(store_ref, self.owner_id, execution_id, job)
+                )
+                e2ee_keypair: tuple[bytes, bytes] | None = None
+                staging = CipherStagingStore(objects.root) if expects_e2ee else None
                 local = []
                 for index, item in enumerate(artifacts):
+                    has_e2ee = "e2ee" in item
+                    if expects_e2ee and not has_e2ee:
+                        raise MCPError("E2EE artifact metadata missing; plaintext downgrade rejected")
+                    if not expects_e2ee and has_e2ee:
+                        raise MCPError("unexpected E2EE artifact metadata")
                     value = objects.begin(self.owner_id, execution_id, item['filename'], item['mime'],
                         item['size_bytes'], item['sha256'])
                     key = value['artifact_id']
                     offset = objects.offset(key, self.owner_id, execution_id)
-                    inline_b64 = inline_map.get(str(index)) if offset == 0 else None
-                    if isinstance(inline_b64, str) and 0 < item['size_bytes'] <= _INLINE_ARTIFACT_MAX_BYTES:
-                        try:
-                            inline_chunk = base64.b64decode(inline_b64, validate=True)
-                        except (ValueError, TypeError):
-                            inline_chunk = b""
-                        if len(inline_chunk) == item['size_bytes']:
-                            offset = objects.append(key, self.owner_id, execution_id, 0, inline_chunk)
-                            inline_reads += 1
                     tunnel_lease = (
                         self._tunnel_lease(handle)
                         if hasattr(self, "store") and env_flag("CREATION_FAST_CONTROL_PLANE", True)
                         else None
                     )
-                    if offset < item['size_bytes'] and tunnel_lease is not None:
-                        offset, streamed_reads = self._stream_tunnel_artifact_chunks(
-                            tunnel_lease,
-                            execution_id,
-                            index,
-                            item['size_bytes'],
-                            objects,
-                            key,
-                            offset,
-                        )
-                        chunk_reads += streamed_reads
-                    while offset < item['size_bytes']:
-                        chunk_reads += 1
-                        reply = self._exec_code_on_handle(
-                            handle,
-                            session,
-                            str(uuid.uuid4()),
-                            build_chunk_code(execution_id, index, offset),
-                        )
-                        if not isinstance(reply, dict) or reply.get('execution_id') != execution_id or reply.get('offset') != offset:
-                            raise MCPError('artifact chunk identity mismatch')
+                    if expects_e2ee:
+                        assert staging is not None
                         try:
-                            chunk = base64.b64decode(reply['content'], validate=True)
-                        except (KeyError, ValueError, TypeError) as exc:
-                            raise MCPError('artifact chunk encoding invalid') from exc
-                        if not chunk or len(chunk) > 1024**2:
-                            raise MCPError('artifact chunk size invalid')
-                        offset = objects.append(key, self.owner_id, execution_id, offset, chunk)
-                    verified = objects.verify(key, self.owner_id, execution_id)
+                            validated_e2ee = validate_artifact_e2ee_meta(item.get("e2ee"), item["size_bytes"])
+                        except OutputE2EEError as exc:
+                            raise MCPError(str(exc)) from exc
+                        if offset < item['size_bytes']:
+                            cipher_size = validated_e2ee["ciphertext_size"]
+                            cipher_sha = validated_e2ee["ciphertext_sha256"]
+                            try:
+                                cipher_path = staging.begin(key, self.owner_id, execution_id, cipher_size, cipher_sha)
+                                cipher_offset = staging.offset(key, self.owner_id, execution_id)
+                            except OutputE2EEError as exc:
+                                raise MCPError(str(exc)) from exc
+                            inline_b64 = inline_map.get(str(index)) if cipher_offset == 0 else None
+                            if isinstance(inline_b64, str) and 0 < cipher_size <= _INLINE_ARTIFACT_MAX_BYTES:
+                                try:
+                                    inline_chunk = base64.b64decode(inline_b64, validate=True)
+                                except (ValueError, TypeError):
+                                    inline_chunk = b""
+                                if len(inline_chunk) == cipher_size:
+                                    try:
+                                        cipher_offset = staging.append(key, self.owner_id, execution_id, 0, inline_chunk)
+                                    except OutputE2EEError as exc:
+                                        raise MCPError(str(exc)) from exc
+                                    inline_reads += 1
+                            if cipher_offset < cipher_size and tunnel_lease is not None:
+                                cipher_offset, streamed_reads = self._stream_tunnel_artifact_chunks(
+                                    tunnel_lease,
+                                    execution_id,
+                                    index,
+                                    cipher_size,
+                                    staging,
+                                    key,
+                                    cipher_offset,
+                                )
+                                chunk_reads += streamed_reads
+                            while cipher_offset < cipher_size:
+                                chunk_reads += 1
+                                reply = self._exec_code_on_handle(
+                                    handle,
+                                    session,
+                                    str(uuid.uuid4()),
+                                    build_chunk_code(execution_id, index, cipher_offset),
+                                )
+                                if not isinstance(reply, dict) or reply.get('execution_id') != execution_id or reply.get('offset') != cipher_offset:
+                                    raise MCPError('artifact chunk identity mismatch')
+                                try:
+                                    chunk = base64.b64decode(reply['content'], validate=True)
+                                except (KeyError, ValueError, TypeError) as exc:
+                                    raise MCPError('artifact chunk encoding invalid') from exc
+                                if not chunk or len(chunk) > 1024**2:
+                                    raise MCPError('artifact chunk size invalid')
+                                try:
+                                    cipher_offset = staging.append(key, self.owner_id, execution_id, cipher_offset, chunk)
+                                except OutputE2EEError as exc:
+                                    raise MCPError(str(exc)) from exc
+                            try:
+                                if e2ee_keypair is None:
+                                    e2ee_keypair = load_execution_e2ee_private_key(
+                                        store_ref,
+                                        self.owner_id,
+                                        execution_id,
+                                        fallback_privkey_raw=fallback_privkey_raw,
+                                    )
+                                decrypt_ciphertext_file_to_artifact_store(
+                                    cipher_path=cipher_path,
+                                    objects=objects,
+                                    key=key,
+                                    owner_id=self.owner_id,
+                                    execution_id=execution_id,
+                                    filename=item["filename"],
+                                    plain_size=item["size_bytes"],
+                                    e2ee_meta=item["e2ee"],
+                                    recipient_priv_raw=e2ee_keypair[0],
+                                    recipient_pub_raw=e2ee_keypair[1],
+                                )
+                            except OutputE2EEError as exc:
+                                raise MCPError(str(exc)) from exc
+                        verified = objects.verify(key, self.owner_id, execution_id)
+                        staging.cleanup(key)
+                    else:
+                        inline_b64 = inline_map.get(str(index)) if offset == 0 else None
+                        if isinstance(inline_b64, str) and 0 < item['size_bytes'] <= _INLINE_ARTIFACT_MAX_BYTES:
+                            try:
+                                inline_chunk = base64.b64decode(inline_b64, validate=True)
+                            except (ValueError, TypeError):
+                                inline_chunk = b""
+                            if len(inline_chunk) == item['size_bytes']:
+                                offset = objects.append(key, self.owner_id, execution_id, 0, inline_chunk)
+                                inline_reads += 1
+                        if offset < item['size_bytes'] and tunnel_lease is not None:
+                            offset, streamed_reads = self._stream_tunnel_artifact_chunks(
+                                tunnel_lease,
+                                execution_id,
+                                index,
+                                item['size_bytes'],
+                                objects,
+                                key,
+                                offset,
+                            )
+                            chunk_reads += streamed_reads
+                        while offset < item['size_bytes']:
+                            chunk_reads += 1
+                            reply = self._exec_code_on_handle(
+                                handle,
+                                session,
+                                str(uuid.uuid4()),
+                                build_chunk_code(execution_id, index, offset),
+                            )
+                            if not isinstance(reply, dict) or reply.get('execution_id') != execution_id or reply.get('offset') != offset:
+                                raise MCPError('artifact chunk identity mismatch')
+                            try:
+                                chunk = base64.b64decode(reply['content'], validate=True)
+                            except (KeyError, ValueError, TypeError) as exc:
+                                raise MCPError('artifact chunk encoding invalid') from exc
+                            if not chunk or len(chunk) > 1024**2:
+                                raise MCPError('artifact chunk size invalid')
+                            try:
+                                offset = objects.append(key, self.owner_id, execution_id, offset, chunk)
+                            except ValueError as exc:
+                                raise MCPError(str(exc)) from exc
+                        verified = objects.verify(key, self.owner_id, execution_id)
                     if (job.get("snapshot") or {}).get("creation_api"):
                         verified.update(comfy_node=item.get("comfy_node"), comfy_category=item.get("comfy_category"))
                     local.append(verified)
+                if expects_e2ee:
+                    scrub_execution_e2ee_private_key(store_ref, self.owner_id, execution_id)
                 artifacts = local
             log.info(
                 "mcp_poll job=%s state=completed status_poll_s=%.3f artifact_s=%.3f chunks=%d inlined=%d total_s=%.3f",
