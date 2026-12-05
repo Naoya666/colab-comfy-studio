@@ -163,6 +163,39 @@ def public_key(row):
     return {field: row.get(field) for field in ("id", "name", "workflow_ids", "created_at", "revoked_at")}
 
 
+ADMIN_VIRTUAL_KEY_ID = "__admin_token__"
+
+
+def _admin_virtual_key(
+    store,
+    owner: str = "owner",
+    *,
+    workflow_id: str | None = None,
+    key_id: str | None = None,
+) -> dict:
+    rows = eligible(Repository(store), owner)
+    if key_id:
+        key_row = store.get(KEYS, key_id, owner)
+        if not key_row or key_row.get("revoked_at"):
+            raise APIError("NOT_FOUND", "指定的创作 API Key 不存在或已撤销", 404)
+        allowed = set(key_row.get("workflow_ids") or [])
+        wf_ids = [r["id"] for r in rows if r["id"] in allowed]
+    elif workflow_id:
+        wf_ids = [r["id"] for r in rows if r["id"] == workflow_id]
+        if not wf_ids:
+            raise APIError("WORKFLOW_UNPUBLISHED", "指定的工作流未发布或未通过真实冒烟", 404)
+    else:
+        active_ids = [r["id"] for r in rows if r.get("active")]
+        wf_ids = active_ids if active_ids else [r["id"] for r in rows]
+    return {
+        "id": ADMIN_VIRTUAL_KEY_ID,
+        "owner_id": owner,
+        "name": "管理员 Studio API Token",
+        "workflow_ids": wf_ids,
+        "admin_virtual": True,
+    }
+
+
 def _weak_virtual_key(store, owner: str = "owner", cfg: dict | None = None) -> dict:
     cfg = cfg or config(store, owner)
     rows = eligible(Repository(store), owner)
@@ -194,7 +227,17 @@ def authorize(request: Request, store=Depends(get_store)):
     auth_header = request.headers.get("Authorization", "")
     if auth_header:
         scheme, _, token = auth_header.partition(" ")
-        key = require_key(store, token if scheme.lower() == "bearer" else "")
+        raw_token = token.strip() if scheme.lower() == "bearer" else ""
+        if (
+            raw_token
+            and settings.studio_api_token
+            and secrets.compare_digest(raw_token, settings.studio_api_token)
+        ):
+            scoped_wf = (request.headers.get("X-Studio-Workflow-Id") or "").strip() or None
+            scoped_key = (request.headers.get("X-Studio-Creation-Key-Id") or "").strip() or None
+            request.state.cors_headers = cors_headers_for(request.headers.get("origin"), wildcard_fallback=True)
+            return _admin_virtual_key(store, "owner", workflow_id=scoped_wf, key_id=scoped_key)
+        key = require_key(store, raw_token)
         request.state.cors_headers = cors_headers_for(request.headers.get("origin"), wildcard_fallback=True)
         return key
 
@@ -502,7 +545,11 @@ def submit(store, owner, workflow, params, *, key=None, idem=None, graph_hash=No
             if pool_state["status"] not in {"compatible_instance", "inflight_compatible"}:
                 _check_boot_spec()
             return None
-        if is_virtual_key:
+        is_admin_virtual = bool(key and key.get("admin_virtual"))
+        if is_admin_virtual:
+            if workflow["id"] not in key["workflow_ids"]:
+                raise APIError("WORKFLOW_FORBIDDEN", "该工作流版本未在当前授权范围内", 403)
+        elif is_virtual_key:
             fresh_cfg = config(store, owner)
             if fresh_cfg["auth_mode"] not in {"url_path", "local_open"}:
                 raise APIError("UNAUTHENTICATED", "弱鉴权接入已关闭", 401)
@@ -1034,7 +1081,7 @@ def prompt(request: Request, store=Depends(get_store), key=Depends(authorize), b
 def own_job(repo, key, prompt_id):
     job = repo.get("jobs", prompt_id, key["owner_id"])
     if (not job or job.get("creation_key_id") != key["id"]
-            or job.get("creation_workflow_id") not in key["workflow_ids"]):
+            or (not key.get("admin_virtual") and job.get("creation_workflow_id") not in key["workflow_ids"])):
         raise APIError("NOT_FOUND", "任务不存在", 404)
     return job
 

@@ -389,6 +389,189 @@ def revoke_api_key(key_id: str, request: Request, user=Depends(current_user)):
     return ok(native_api.revoke_key(request.app.state.repo.store, user["id"], key_id), request)
 
 
+async def fetch_live_native_object_info(app, repo: Any, owner_id: str, *, required: bool = False) -> dict[str, Any] | None:
+    """Fetch /object_info from the active ready native ComfyUI session if available."""
+    lease = await asyncio.to_thread(native.active_lease, repo, owner_id)
+    if not lease or not lease.get("native_ready") or native.restart_active(lease):
+        if required:
+            raise APIError("NATIVE_NOT_READY", "原生 ComfyUI 尚未就绪，无法自动拉取 /object_info", 409)
+        return None
+    try:
+        url, headers = await native.backend_async(repo, owner_id, lease, app)
+        async with _http_client(app, timeout=30) as client:
+            resp = await client.get(url + "/object_info", headers=headers, timeout=30)
+            if not resp.is_success:
+                if required:
+                    raise APIError("NATIVE_UPSTREAM_UNAVAILABLE", f"原生 ComfyUI /object_info 返回 HTTP {resp.status_code}", 502)
+                return None
+            data = resp.json()
+            if not isinstance(data, dict):
+                if required:
+                    raise APIError("NATIVE_UPSTREAM_UNAVAILABLE", "原生 ComfyUI /object_info 返回格式无效", 502)
+                return None
+            return data
+    except APIError:
+        raise
+    except Exception as exc:
+        if required:
+            raise APIError("NATIVE_UPSTREAM_UNAVAILABLE", f"无法从原生 ComfyUI 拉取 /object_info：{str(exc)[:160]}", 502) from exc
+        return None
+
+
+_PLACEHOLDER_RE = re.compile(r"%[A-Za-z0-9_]+%")
+
+
+def _collect_markers(obj: Any, path: str = "") -> list[dict[str, str]]:
+    found: list[dict[str, str]] = []
+    if isinstance(obj, str):
+        for match in _PLACEHOLDER_RE.finditer(obj):
+            marker = match.group(0)
+            found.append(
+                {
+                    "path": path,
+                    "marker": marker,
+                    "exact": obj == marker,
+                    "known": marker in native_api.TEXT_MARKERS or marker in native_api.NUMBER_MARKERS,
+                }
+            )
+    elif isinstance(obj, dict):
+        for k, v in obj.items():
+            sub = f"{path}.{k}" if path else str(k)
+            found.extend(_collect_markers(v, sub))
+    elif isinstance(obj, list):
+        for idx, item in enumerate(obj):
+            found.extend(_collect_markers(item, f"{path}[{idx}]"))
+    return found
+
+
+def _substitute_sample_markers(graph: dict[str, Any]) -> dict[str, Any]:
+    sample_text = {"%prompt%": "test prompt", "%negative_prompt%": "", "%nl%": "\n"}
+    sample_num = {"%seed%": 42, "%width%": 1024, "%height%": 1024}
+
+    def replace(val: Any) -> Any:
+        if isinstance(val, str):
+            if val in sample_num:
+                return sample_num[val]
+            if val in sample_text:
+                return sample_text[val]
+            out = val
+            for marker, replacement in sample_text.items():
+                out = out.replace(marker, replacement)
+            return out
+        if isinstance(val, dict):
+            return {k: replace(v) for k, v in val.items()}
+        if isinstance(val, list):
+            return [replace(item) for item in val]
+        return val
+
+    return replace(graph)
+
+
+@router.post("/api-check")
+async def check_native_api_workflow(body: dict, request: Request, user=Depends(current_user)):
+    """Validate a SillyTavern / Native Relay ComfyUI API workflow template."""
+    admin(user)
+    if not isinstance(body, dict):
+        raise APIError("NATIVE_API_INPUT", "请求体必须是 JSON 对象")
+    raw_workflow = body.get("workflow")
+    if isinstance(raw_workflow, dict) and isinstance(raw_workflow.get("prompt"), dict):
+        raw_workflow = raw_workflow["prompt"]
+    if not native_api.is_graph(raw_workflow):
+        raise APIError("NATIVE_API_INPUT", "请提供有效的 ComfyUI API 格式工作流 JSON")
+
+    from .gpu.model_library import ModelLibrary
+    from .gpu.workflow_scaffold import build_native_st_template
+
+    generated = None
+    graph = raw_workflow
+    if body.get("generate_template") is True:
+        generated = build_native_st_template(raw_workflow, placeholders=body.get("placeholders"))
+        graph = generated["template"]
+
+    markers = _collect_markers(graph)
+    unknown_markers = sorted({m["marker"] for m in markers if not m["known"]})
+    known_markers = sorted({m["marker"] for m in markers if m["known"]})
+
+    repo = request.app.state.repo
+    store = repo.store
+    owner = user["id"]
+
+    # Check approved-mode compatibility if requested or configured.
+    approved_check: dict[str, Any] = {"checked": False, "matched": None, "target": None, "reason": None}
+    key_id = body.get("key_id")
+    sample_graph = _substitute_sample_markers(graph)
+    if key_id == "__weak__":
+        pol = native_api.policy(store, owner)
+        if pol.get("weak_workflow_mode") == "approved" and pol.get("weak_workflow"):
+            approved_check["checked"] = True
+            approved_check["target"] = "weak_workflow"
+            try:
+                native_api.weak_submission(pol, {"prompt": sample_graph})
+                approved_check["matched"] = True
+            except APIError as exc:
+                approved_check["matched"] = False
+                approved_check["reason"] = exc.message
+    elif isinstance(key_id, str) and key_id.strip():
+        key_row = store.get(native_api.KEYS, key_id.strip(), owner)
+        if not key_row or key_row.get("revoked_at"):
+            raise APIError("NATIVE_API_NOT_FOUND", "有效接入 Key 不存在", 404)
+        approved_check["checked"] = True
+        approved_check["target"] = f"key:{key_row['id']}"
+        try:
+            native_api.submission(key_row, {"prompt": sample_graph})
+            approved_check["matched"] = True
+        except APIError as exc:
+            approved_check["matched"] = False
+            approved_check["reason"] = exc.message
+
+    def _inspect_models():
+        lib = ModelLibrary(repo, owner)
+        try:
+            return lib.inspect_workflow({"prompt": sample_graph})
+        finally:
+            lib.close()
+
+    model_inspection = await asyncio.to_thread(_inspect_models)
+
+    live_nodes: dict[str, Any] = {"checked": False, "missing_classes": [], "ready": False}
+    if body.get("check_live_nodes", True):
+        live_info = await fetch_live_native_object_info(request.app, repo, owner, required=False)
+        if isinstance(live_info, dict):
+            used_classes = sorted({str(node["class_type"]) for node in graph.values()})
+            missing_classes = [cls for cls in used_classes if cls not in live_info]
+            live_nodes = {"checked": True, "ready": True, "missing_classes": missing_classes}
+
+    warnings: list[str] = []
+    if not known_markers:
+        warnings.append("工作流中未检测到任何酒馆占位符（如 %prompt%、%negative_prompt%、%seed%、%width%、%height%）")
+    if unknown_markers:
+        warnings.append(f"检测到原生限定模式未识别的占位符：{', '.join(unknown_markers)}（可信模式透传不受影响）")
+    if live_nodes["checked"] and live_nodes["missing_classes"]:
+        warnings.append(f"当前运行中的原生 ComfyUI 缺少节点：{', '.join(live_nodes['missing_classes'])}")
+    if not model_inspection.get("models_ready"):
+        warnings.append("工作流仍有未在模型库就绪的模型依赖")
+
+    result: dict[str, Any] = {
+        "valid_graph": True,
+        "node_count": len(graph),
+        "markers": markers,
+        "known_markers": known_markers,
+        "unknown_markers": unknown_markers,
+        "approved_check": approved_check,
+        "live_nodes": live_nodes,
+        "model_inspection": model_inspection,
+        "warnings": warnings,
+        "ok": (
+            (not live_nodes["checked"] or not live_nodes["missing_classes"])
+            and (not approved_check["checked"] or approved_check["matched"] is True)
+        ),
+    }
+    if generated is not None:
+        result["template"] = generated["template"]
+        result["template_bindings"] = generated["bindings"]
+    return ok(result, request)
+
+
 @router.get("/telemetry")
 async def telemetry(request: Request, refresh: bool = False, user=Depends(current_user)):
     repo = request.app.state.repo

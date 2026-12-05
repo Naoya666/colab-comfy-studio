@@ -1,0 +1,908 @@
+"""Reusable HTTP client for Colab GPU Studio agent workflows and CLI."""
+
+from __future__ import annotations
+
+import copy
+import json
+import mimetypes
+import time
+import uuid
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+import httpx
+
+
+class StudioClientError(RuntimeError):
+    """Structured error raised when a Studio API request fails."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int | None = None,
+        code: str | None = None,
+        detail: Any = None,
+        retryable: bool = False,
+    ):
+        super().__init__(message)
+        self.message = message
+        self.status_code = status_code
+        self.code = code
+        self.detail = detail
+        self.retryable = retryable
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "error": self.message,
+            "code": self.code,
+            "status_code": self.status_code,
+            "retryable": self.retryable,
+            **({"detail": self.detail} if self.detail is not None else {}),
+        }
+
+
+def substitute_st_placeholders(
+    graph: dict[str, Any],
+    *,
+    prompt: str = "a scenic landscape, detailed lighting",
+    negative: str = "",
+    seed: int = 42,
+    width: int | None = None,
+    height: int | None = None,
+) -> dict[str, Any]:
+    """Replace standard SillyTavern placeholders in a ComfyUI API graph copy."""
+    text_map = {"%prompt%": prompt, "%negative_prompt%": negative, "%nl%": "\n"}
+    num_map: dict[str, int] = {"%seed%": int(seed)}
+    if width is not None:
+        num_map["%width%"] = int(width)
+    if height is not None:
+        num_map["%height%"] = int(height)
+
+    def walk(val: Any) -> Any:
+        if isinstance(val, str):
+            if val in num_map:
+                return num_map[val]
+            if val in text_map:
+                return text_map[val]
+            out = val
+            for marker, replacement in text_map.items():
+                if marker in out:
+                    out = out.replace(marker, replacement)
+            return out
+        if isinstance(val, dict):
+            return {k: walk(v) for k, v in val.items()}
+        if isinstance(val, list):
+            return [walk(item) for item in val]
+        return val
+
+    return walk(copy.deepcopy(graph))
+
+
+def _safe_filename(name: str, fallback: str = "output.bin") -> str:
+    cleaned = Path(name).name.replace("\0", "").strip()
+    return cleaned if cleaned and cleaned not in {".", ".."} else fallback
+
+
+class StudioClient:
+    """Thin synchronous client over Studio REST, Native ComfyUI, and Creation API endpoints."""
+
+    def __init__(
+        self,
+        base_url: str,
+        token: str,
+        *,
+        timeout: float = 60.0,
+        client: httpx.Client | None = None,
+    ):
+        self.base_url = base_url.rstrip("/")
+        self.token = token.strip()
+        self._owns_client = client is None
+        self._client = client or httpx.Client(base_url=self.base_url, timeout=timeout, follow_redirects=True)
+
+    def close(self) -> None:
+        if self._owns_client:
+            self._client.close()
+
+    def __enter__(self) -> StudioClient:
+        return self
+
+    def __exit__(self, *args: Any) -> None:
+        self.close()
+
+    def _headers(self, extra: dict[str, str] | None = None) -> dict[str, str]:
+        headers: dict[str, str] = {}
+        if self.token:
+            headers["Authorization"] = f"Bearer {self.token}"
+        if extra:
+            headers.update(extra)
+        return headers
+
+    def _url(self, path: str) -> str:
+        if path.startswith(("http://", "https://")):
+            return path
+        if not path.startswith("/"):
+            path = "/" + path
+        return path if not self._owns_client else f"{self.base_url}{path}"
+
+    def _raise_for_response(self, resp: httpx.Response) -> None:
+        if resp.is_success:
+            return
+        code = None
+        message = f"HTTP {resp.status_code}"
+        detail = None
+        retryable = resp.status_code in {429, 502, 503, 504}
+        try:
+            payload = resp.json()
+            if isinstance(payload, dict):
+                err = payload.get("error")
+                if isinstance(err, dict):
+                    code = err.get("code") or err.get("type") or payload.get("code")
+                    message = err.get("message") or payload.get("message") or message
+                    detail = err.get("detail")
+                    if "retryable" in err:
+                        retryable = bool(err["retryable"])
+                elif isinstance(payload.get("detail"), str):
+                    message = payload["detail"]
+                elif isinstance(payload.get("message"), str):
+                    message = payload["message"]
+                    code = payload.get("code")
+                if payload.get("node_errors"):
+                    detail = {"node_errors": payload["node_errors"], **({"detail": detail} if detail else {})}
+        except ValueError:
+            text = resp.text.strip()
+            if text:
+                message = f"HTTP {resp.status_code}: {text[:300]}"
+        raise StudioClientError(message, status_code=resp.status_code, code=code, detail=detail, retryable=retryable)
+
+    def request_json(
+        self,
+        method: str,
+        path: str,
+        *,
+        params: dict[str, Any] | None = None,
+        json_body: Any = None,
+        files: Any = None,
+        data: Any = None,
+        headers: dict[str, str] | None = None,
+        unwrap_envelope: bool = True,
+        timeout: float | None = None,
+    ) -> Any:
+        kwargs: dict[str, Any] = {
+            "params": params,
+            "headers": self._headers(headers),
+        }
+        if json_body is not None:
+            kwargs["json"] = json_body
+        if files is not None:
+            kwargs["files"] = files
+        if data is not None:
+            kwargs["data"] = data
+        if timeout is not None:
+            kwargs["timeout"] = timeout
+        resp = self._client.request(method, self._url(path), **kwargs)
+        self._raise_for_response(resp)
+        if not resp.content:
+            return {}
+        payload = resp.json()
+        if unwrap_envelope and isinstance(payload, dict) and "data" in payload and "error" in payload:
+            if payload["error"]:
+                err = payload["error"]
+                raise StudioClientError(
+                    err.get("message") if isinstance(err, dict) else str(err),
+                    status_code=resp.status_code,
+                    code=err.get("code") if isinstance(err, dict) else None,
+                    detail=err.get("detail") if isinstance(err, dict) else None,
+                    retryable=bool(err.get("retryable")) if isinstance(err, dict) else False,
+                )
+            return payload["data"]
+        return payload
+
+    def request_bytes(
+        self,
+        method: str,
+        path: str,
+        *,
+        params: dict[str, Any] | None = None,
+        headers: dict[str, str] | None = None,
+        timeout: float | None = None,
+    ) -> tuple[bytes, str]:
+        kwargs: dict[str, Any] = {"params": params, "headers": self._headers(headers)}
+        if timeout is not None:
+            kwargs["timeout"] = timeout
+        resp = self._client.request(method, self._url(path), **kwargs)
+        self._raise_for_response(resp)
+        return resp.content, resp.headers.get("content-type", "application/octet-stream")
+
+    # ── Core / Status / Projects ─────────────────────────────────────────────
+
+    def health(self) -> dict[str, Any]:
+        return self.request_json("GET", "/api/health", unwrap_envelope=False)
+
+    def me(self) -> dict[str, Any]:
+        return self.request_json("GET", "/api/me", unwrap_envelope=False)
+
+    def settings(self) -> dict[str, Any]:
+        return self.request_json("GET", "/api/gpu/settings")
+
+    def usage(self) -> dict[str, Any]:
+        return self.request_json("GET", "/api/gpu/usage")
+
+    def list_projects(self) -> list[dict[str, Any]]:
+        return self.request_json("GET", "/api/gpu/projects")
+
+    def create_project(self, title: str) -> dict[str, Any]:
+        return self.request_json("POST", "/api/gpu/projects", json_body={"title": title})
+
+    def ensure_project(self, project_id: str | None = None, default_title: str = "Agent Studio") -> str:
+        if project_id:
+            return project_id
+        projects = self.list_projects()
+        active = [p for p in projects if not p.get("archived_at") and not p.get("system")]
+        if active:
+            return active[0]["id"]
+        created = self.create_project(default_title)
+        return created["id"]
+
+    # ── Model Library (M1 & M2) ──────────────────────────────────────────────
+
+    def list_model_library(self, *, model_type: str | None = None, query: str | None = None) -> dict[str, Any]:
+        params = {}
+        if model_type:
+            params["model_type"] = model_type
+        if query:
+            params["q"] = query
+        return self.request_json("GET", "/api/gpu/model-library", params=params or None)
+
+    def inspect_workflow_models(self, payload: dict[str, Any]) -> dict[str, Any]:
+        return self.request_json("POST", "/api/gpu/model-library/inspect-workflow", json_body=payload)
+
+    def search_models(self, query: str) -> dict[str, Any]:
+        return self.request_json("GET", "/api/gpu/model-library/search", params={"q": query})
+
+    def resolve_model_url(self, url: str, *, model_type: str | None = None) -> dict[str, Any]:
+        body: dict[str, Any] = {"url": url}
+        if model_type:
+            body["model_type"] = model_type
+        return self.request_json("POST", "/api/gpu/model-library/resolve", json_body=body)
+
+    def add_library_model(self, payload: dict[str, Any]) -> dict[str, Any]:
+        return self.request_json("POST", "/api/gpu/model-library", json_body=payload)
+
+    def get_library_model(self, model_id: str) -> dict[str, Any]:
+        return self.request_json("GET", f"/api/gpu/model-library/{model_id}")
+
+    def list_model_tasks(self) -> list[dict[str, Any]]:
+        data = self.request_json("GET", "/api/gpu/model-library/tasks")
+        return data if isinstance(data, list) else data.get("items", [])
+
+    def wait_library_model(
+        self,
+        model_id: str,
+        *,
+        timeout: float = 1800.0,
+        poll_interval: float = 3.0,
+        on_progress: Callable[[dict[str, Any]], None] | None = None,
+    ) -> dict[str, Any]:
+        deadline = time.monotonic() + timeout
+        terminal = {"ready", "failed", "cancelled"}
+        while True:
+            model = self.get_library_model(model_id)
+            if on_progress:
+                on_progress(model)
+            if model.get("state") in terminal:
+                return model
+            if time.monotonic() >= deadline:
+                raise StudioClientError(
+                    f"等待模型入库超时（当前状态：{model.get('state')}）",
+                    code="WAIT_TIMEOUT",
+                    detail=model,
+                    retryable=True,
+                )
+            time.sleep(poll_interval)
+
+    # ── Native ComfyUI (M3) ──────────────────────────────────────────────────
+
+    def native_status(self) -> dict[str, Any]:
+        return self.request_json("GET", "/api/gpu/native/status")
+
+    def native_telemetry(self, *, refresh: bool = False) -> dict[str, Any]:
+        return self.request_json("GET", "/api/gpu/native/telemetry", params={"refresh": "true"} if refresh else None)
+
+    def native_start(self, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        return self.request_json("POST", "/api/gpu/native/start", json_body=payload or {})
+
+    def wait_native_ready(
+        self,
+        *,
+        timeout: float = 600.0,
+        poll_interval: float = 3.0,
+        on_progress: Callable[[dict[str, Any]], None] | None = None,
+    ) -> dict[str, Any]:
+        deadline = time.monotonic() + timeout
+        while True:
+            status = self.native_status()
+            if on_progress:
+                on_progress(status)
+            if status.get("ready"):
+                return status
+            job = status.get("job")
+            if isinstance(job, dict) and job.get("state") in {"failed", "cancelled"}:
+                raise StudioClientError(
+                    job.get("error_message") or f"原生 ComfyUI 启动失败：{job.get('state')}",
+                    code=job.get("error_code") or "NATIVE_START_FAILED",
+                    detail=status,
+                )
+            if time.monotonic() >= deadline:
+                raise StudioClientError("等待原生 ComfyUI 就绪超时", code="WAIT_TIMEOUT", detail=status, retryable=True)
+            time.sleep(poll_interval)
+
+    def native_prep_models(self, payload: dict[str, Any]) -> dict[str, Any]:
+        return self.request_json("POST", "/api/gpu/native/model-preparation", json_body=payload)
+
+    def native_prep_status(self, ident: str) -> dict[str, Any]:
+        return self.request_json("GET", f"/api/gpu/native/model-preparation/{ident}")
+
+    def wait_native_prep(
+        self,
+        ident: str,
+        *,
+        timeout: float = 900.0,
+        poll_interval: float = 3.0,
+        on_progress: Callable[[dict[str, Any]], None] | None = None,
+    ) -> dict[str, Any]:
+        deadline = time.monotonic() + timeout
+        terminal = {"ready", "completed", "failed", "cancelled"}
+        while True:
+            status = self.native_prep_status(ident)
+            if on_progress:
+                on_progress(status)
+            if status.get("state") in terminal:
+                return status
+            if time.monotonic() >= deadline:
+                raise StudioClientError("等待原生模型预热超时", code="WAIT_TIMEOUT", detail=status, retryable=True)
+            time.sleep(poll_interval)
+
+    def native_free_memory(self, *, unload_models: bool = True, free_memory: bool = True) -> dict[str, Any]:
+        return self.request_json(
+            "POST",
+            "/api/gpu/native/free-memory",
+            json_body={"unload_models": unload_models, "free_memory": free_memory},
+        )
+
+    def native_restart(self) -> dict[str, Any]:
+        return self.request_json("POST", "/api/gpu/native/restart")
+
+    def native_object_info(self, node: str | None = None) -> dict[str, Any]:
+        path = f"/comfy/native/object_info/{node}" if node else "/comfy/native/object_info"
+        return self.request_json("GET", path, unwrap_envelope=False)
+
+    def native_prompt(self, graph: dict[str, Any], *, client_id: str | None = None) -> dict[str, Any]:
+        body: dict[str, Any] = {"prompt": graph}
+        if client_id:
+            body["client_id"] = client_id
+        return self.request_json("POST", "/comfy/native/prompt", json_body=body, unwrap_envelope=False)
+
+    def native_history(self, prompt_id: str) -> dict[str, Any]:
+        return self.request_json("GET", f"/comfy/native/history/{prompt_id}", unwrap_envelope=False)
+
+    def native_view(self, filename: str, *, subfolder: str = "", file_type: str = "output") -> tuple[bytes, str]:
+        return self.request_bytes(
+            "GET",
+            "/comfy/native/view",
+            params={"filename": filename, "subfolder": subfolder, "type": file_type},
+        )
+
+    def native_run(
+        self,
+        graph: dict[str, Any],
+        *,
+        out_dir: str | Path | None = None,
+        timeout: float = 600.0,
+        poll_interval: float = 2.0,
+        on_progress: Callable[[dict[str, Any]], None] | None = None,
+    ) -> dict[str, Any]:
+        submitted = self.native_prompt(graph)
+        prompt_id = submitted.get("prompt_id")
+        if not prompt_id:
+            raise StudioClientError("原生 ComfyUI 未返回 prompt_id", detail=submitted)
+        deadline = time.monotonic() + timeout
+        entry = None
+        while True:
+            hist = self.native_history(prompt_id)
+            if isinstance(hist, dict) and prompt_id in hist:
+                entry = hist[prompt_id]
+                break
+            if on_progress:
+                on_progress({"prompt_id": prompt_id, "state": "running"})
+            if time.monotonic() >= deadline:
+                raise StudioClientError(
+                    f"等待原生任务 {prompt_id} 完成超时",
+                    code="WAIT_TIMEOUT",
+                    detail={"prompt_id": prompt_id},
+                    retryable=True,
+                )
+            time.sleep(poll_interval)
+
+        status = entry.get("status") if isinstance(entry, dict) else {}
+        status_str = status.get("status_str") if isinstance(status, dict) else None
+        messages = status.get("messages") if isinstance(status, dict) else []
+        errors = [m[1] for m in (messages or []) if isinstance(m, list) and len(m) >= 2 and m[0] == "execution_error"]
+
+        files: list[dict[str, Any]] = []
+        outputs = entry.get("outputs") if isinstance(entry, dict) else {}
+        if isinstance(outputs, dict):
+            for node_id, node_out in outputs.items():
+                if not isinstance(node_out, dict):
+                    continue
+                for category in ("images", "gifs", "videos", "audio"):
+                    for item in node_out.get(category) or []:
+                        if isinstance(item, dict) and item.get("filename"):
+                            files.append(
+                                {
+                                    "node_id": str(node_id),
+                                    "category": category,
+                                    "filename": item["filename"],
+                                    "subfolder": item.get("subfolder", ""),
+                                    "type": item.get("type", "output"),
+                                }
+                            )
+
+        saved_paths: list[str] = []
+        if out_dir and files and status_str != "error":
+            dest_root = Path(out_dir)
+            dest_root.mkdir(parents=True, exist_ok=True)
+            for idx, item in enumerate(files):
+                blob, _ = self.native_view(item["filename"], subfolder=item["subfolder"], file_type=item["type"])
+                fname = _safe_filename(item["filename"], f"native-{idx}.png")
+                target = dest_root / fname
+                if target.exists():
+                    target = dest_root / f"{target.stem}-{idx}{target.suffix}"
+                target.write_bytes(blob)
+                item["local_path"] = str(target.resolve())
+                saved_paths.append(item["local_path"])
+
+        return {
+            "prompt_id": prompt_id,
+            "status": status_str or ("error" if errors else "success"),
+            "errors": errors,
+            "outputs": files,
+            "saved_paths": saved_paths,
+        }
+
+    # ── Native SillyTavern API (M3, High-Frequency) ──────────────────────────
+
+    def native_api_settings(self) -> dict[str, Any]:
+        return self.request_json("GET", "/api/gpu/native/api-settings")
+
+    def native_api_update_settings(self, payload: dict[str, Any]) -> dict[str, Any]:
+        return self.request_json("PUT", "/api/gpu/native/api-settings", json_body=payload)
+
+    def native_api_check(
+        self,
+        workflow: dict[str, Any],
+        *,
+        key_id: str | None = None,
+        check_live_nodes: bool = True,
+        generate_template: bool = False,
+        placeholders: dict[str, bool] | None = None,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {
+            "workflow": workflow,
+            "check_live_nodes": check_live_nodes,
+            "generate_template": generate_template,
+        }
+        if key_id:
+            body["key_id"] = key_id
+        if placeholders is not None:
+            body["placeholders"] = placeholders
+        return self.request_json("POST", "/api/gpu/native/api-check", json_body=body)
+
+    def native_api_test(
+        self,
+        template_graph: dict[str, Any],
+        *,
+        prompt: str = "a quiet studio test scene",
+        negative: str = "",
+        seed: int = 42,
+        width: int | None = 1024,
+        height: int | None = 1024,
+        out_dir: str | Path | None = None,
+        timeout: float = 600.0,
+        poll_interval: float = 2.0,
+    ) -> dict[str, Any]:
+        concrete = substitute_st_placeholders(
+            template_graph, prompt=prompt, negative=negative, seed=seed, width=width, height=height
+        )
+        return self.native_run(concrete, out_dir=out_dir, timeout=timeout, poll_interval=poll_interval)
+
+    # ── Creation Workflows (M4) ──────────────────────────────────────────────
+
+    def list_workflows(self, *, model_id: str | None = None) -> list[dict[str, Any]]:
+        return self.request_json("GET", "/api/gpu/workflows", params={"model_id": model_id} if model_id else None)
+
+    def workflow_schema(self, workflow_id: str) -> dict[str, Any]:
+        return self.request_json("GET", f"/api/gpu/workflows/{workflow_id}/schema")
+
+    def list_registered_models(self) -> list[dict[str, Any]]:
+        return self.request_json("GET", "/api/gpu/models")
+
+    def register_model(self, payload: dict[str, Any]) -> dict[str, Any]:
+        return self.request_json("POST", "/api/gpu/models/register", json_body=payload)
+
+    def scaffold_workflow(self, payload: dict[str, Any]) -> dict[str, Any]:
+        return self.request_json("POST", "/api/gpu/workflows/scaffold", json_body=payload)
+
+    def import_workflow(self, payload: dict[str, Any]) -> dict[str, Any]:
+        return self.request_json("POST", "/api/gpu/workflows/import", json_body=payload)
+
+    def update_workflow_draft(self, workflow_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        return self.request_json("PUT", f"/api/gpu/workflows/{workflow_id}/configuration", json_body=payload)
+
+    def validate_workflow(self, workflow_id: str) -> dict[str, Any]:
+        return self.request_json("POST", f"/api/gpu/workflows/{workflow_id}/validate")
+
+    def upsert_workflow_draft(
+        self,
+        bundle: dict[str, Any],
+        *,
+        workflow_id: str | None = None,
+        auto_validate: bool = True,
+    ) -> dict[str, Any]:
+        target_id = workflow_id
+        manifest = bundle.get("manifest") if isinstance(bundle.get("manifest"), dict) else {}
+        wf_key = bundle.get("workflow_key") or manifest.get("workflow_key")
+        wf_version = manifest.get("version")
+        if not target_id and wf_key and wf_version is not None:
+            for row in self.list_workflows():
+                if (
+                    row.get("workflow_key") == wf_key
+                    and row.get("workflow_version") == wf_version
+                    and row.get("state") in {"draft", "validated"}
+                ):
+                    target_id = row["id"]
+                    break
+        if target_id:
+            payload = {
+                "workflow_key": wf_key,
+                "model_id": bundle.get("model_id") or manifest.get("model_id") or "unconfigured",
+                "manifest": manifest,
+                "api_graph": bundle.get("api_graph"),
+                "object_info": bundle.get("object_info"),
+            }
+            row = self.update_workflow_draft(target_id, payload)
+            action = "updated"
+        else:
+            row = self.import_workflow(bundle)
+            action = "imported"
+
+        validation = None
+        validation_error = None
+        if auto_validate:
+            try:
+                validation = self.validate_workflow(row["id"])
+            except StudioClientError as exc:
+                validation_error = exc.to_dict()
+        return {"action": action, "workflow": row, "validation": validation, "validation_error": validation_error}
+
+    def workflow_dependencies(self, workflow_id: str) -> dict[str, Any]:
+        return self.request_json("GET", f"/api/gpu/workflows/{workflow_id}/model-dependencies")
+
+    def review_model(self, model_row_id: str, *, confirmed: bool = True, license_accepted: bool = True) -> dict[str, Any]:
+        return self.request_json(
+            "POST",
+            f"/api/gpu/models/{model_row_id}/review",
+            json_body={"confirmed": confirmed, "license_accepted": license_accepted},
+        )
+
+    def review_workflow(self, workflow_id: str, *, confirmed: bool = True) -> dict[str, Any]:
+        return self.request_json(
+            "POST",
+            f"/api/gpu/workflows/{workflow_id}/review",
+            json_body={"confirmed": confirmed},
+        )
+
+    def real_smoke(
+        self,
+        workflow_id: str,
+        *,
+        project_id: str,
+        params: dict[str, Any] | None = None,
+        asset_ids: list[str] | None = None,
+        spec: dict[str, Any] | None = None,
+        account_id: str | None = None,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {
+            "confirmed": True,
+            "project_id": project_id,
+            "params": params or {},
+            "asset_ids": asset_ids or [],
+        }
+        if spec:
+            body["spec"] = spec
+        if account_id:
+            body["account_id"] = account_id
+        return self.request_json(
+            "POST",
+            f"/api/gpu/workflows/{workflow_id}/real-smoke",
+            json_body=body,
+            headers={"Idempotency-Key": idempotency_key or f"smoke-{uuid.uuid4()}"},
+        )
+
+    def accept_smoke(self, workflow_id: str, job_id: str, *, confirmed: bool = True) -> dict[str, Any]:
+        return self.request_json(
+            "POST",
+            f"/api/gpu/workflows/{workflow_id}/accept-smoke",
+            json_body={"job_id": job_id, "confirmed": confirmed},
+        )
+
+    def publish_workflow(self, workflow_id: str, *, confirmed: bool = True) -> dict[str, Any]:
+        return self.request_json(
+            "POST",
+            f"/api/gpu/workflows/{workflow_id}/publish",
+            json_body={"confirmed": confirmed},
+        )
+
+    def delete_workflow(self, workflow_id: str) -> dict[str, Any]:
+        return self.request_json("DELETE", f"/api/gpu/workflows/{workflow_id}")
+
+    # ── Creation SillyTavern API (M5) ────────────────────────────────────────
+
+    def creation_api_status(self) -> dict[str, Any]:
+        return self.request_json("GET", "/api/gpu/creation-api")
+
+    def creation_api_template(self, workflow_id: str) -> dict[str, Any]:
+        return self.request_json("GET", f"/api/gpu/creation-api/workflows/{workflow_id}/template")
+
+    def creation_api_check(self, workflow: dict[str, Any], *, key_id: str | None = None) -> dict[str, Any]:
+        body: dict[str, Any] = {"workflow": workflow}
+        if key_id:
+            body["key_id"] = key_id
+        return self.request_json("POST", "/api/gpu/creation-api/check", json_body=body)
+
+    def creation_api_update_key(self, key_id: str, *, name: str, workflow_ids: list[str]) -> dict[str, Any]:
+        return self.request_json(
+            "PUT",
+            f"/api/gpu/creation-api/keys/{key_id}",
+            json_body={"name": name, "workflow_ids": workflow_ids},
+        )
+
+    def creation_api_warmup(self, workflow_id: str) -> dict[str, Any]:
+        return self.request_json("POST", "/api/gpu/creation-api/warmups", json_body={"workflow_id": workflow_id})
+
+    def creation_api_warmup_status(self, job_id: str) -> dict[str, Any]:
+        return self.request_json("GET", f"/api/gpu/creation-api/warmups/{job_id}")
+
+    def creation_api_test(
+        self,
+        template_graph: dict[str, Any],
+        *,
+        prompt: str = "a quiet studio test scene",
+        negative: str = "",
+        seed: int = 42,
+        workflow_id: str | None = None,
+        key_id: str | None = None,
+        out_dir: str | Path | None = None,
+        timeout: float = 600.0,
+        poll_interval: float = 2.0,
+    ) -> dict[str, Any]:
+        concrete = substitute_st_placeholders(
+            template_graph, prompt=prompt, negative=negative, seed=seed, width=None, height=None
+        )
+        headers: dict[str, str] = {"Idempotency-Key": f"creation-test-{uuid.uuid4()}"}
+        if workflow_id:
+            headers["X-Studio-Workflow-Id"] = workflow_id
+        if key_id:
+            headers["X-Studio-Creation-Key-Id"] = key_id
+        submitted = self.request_json(
+            "POST",
+            "/comfy/creation/prompt",
+            json_body={"prompt": concrete},
+            headers=headers,
+            unwrap_envelope=False,
+        )
+        prompt_id = submitted.get("prompt_id")
+        if not prompt_id:
+            raise StudioClientError("创作 API 未返回 prompt_id", detail=submitted)
+
+        deadline = time.monotonic() + timeout
+        entry = None
+        while True:
+            hist = self.request_json("GET", f"/comfy/creation/history/{prompt_id}", unwrap_envelope=False)
+            if isinstance(hist, dict) and prompt_id in hist:
+                entry = hist[prompt_id]
+                break
+            if time.monotonic() >= deadline:
+                raise StudioClientError(
+                    f"等待创作 API 任务 {prompt_id} 完成超时",
+                    code="WAIT_TIMEOUT",
+                    detail={"prompt_id": prompt_id},
+                    retryable=True,
+                )
+            time.sleep(poll_interval)
+
+        status = entry.get("status") if isinstance(entry, dict) else {}
+        status_str = status.get("status_str") if isinstance(status, dict) else "success"
+        files: list[dict[str, Any]] = []
+        outputs = entry.get("outputs") if isinstance(entry, dict) else {}
+        if isinstance(outputs, dict):
+            for node_id, node_out in outputs.items():
+                if not isinstance(node_out, dict):
+                    continue
+                for category, items in node_out.items():
+                    if not isinstance(items, list):
+                        continue
+                    for item in items:
+                        if isinstance(item, dict) and item.get("filename"):
+                            files.append(
+                                {
+                                    "node_id": str(node_id),
+                                    "category": category,
+                                    "filename": item["filename"],
+                                    "subfolder": item.get("subfolder", ""),
+                                    "type": item.get("type", "output"),
+                                }
+                            )
+
+        saved_paths: list[str] = []
+        if out_dir and files and status_str == "success":
+            dest_root = Path(out_dir)
+            dest_root.mkdir(parents=True, exist_ok=True)
+            for idx, item in enumerate(files):
+                blob, _ = self.request_bytes(
+                    "GET",
+                    "/comfy/creation/view",
+                    params={
+                        "filename": item["filename"],
+                        "subfolder": item["subfolder"],
+                        "type": item["type"],
+                    },
+                )
+                fname = _safe_filename(item["filename"], f"creation-{idx}.png")
+                target = dest_root / fname
+                if target.exists():
+                    target = dest_root / f"{target.stem}-{idx}{target.suffix}"
+                target.write_bytes(blob)
+                item["local_path"] = str(target.resolve())
+                saved_paths.append(item["local_path"])
+
+        return {
+            "prompt_id": prompt_id,
+            "status": status_str,
+            "status_detail": status,
+            "outputs": files,
+            "saved_paths": saved_paths,
+        }
+
+    # ── Jobs, Assets & Generation ────────────────────────────────────────────
+
+    def upload_asset(self, project_id: str, file_path: str | Path) -> dict[str, Any]:
+        path = Path(file_path)
+        if not path.is_file():
+            raise StudioClientError(f"本地参考文件不存在：{path}", code="FILE_NOT_FOUND")
+        mime, _ = mimetypes.guess_type(path.name)
+        with path.open("rb") as handle:
+            return self.request_json(
+                "POST",
+                "/api/assets",
+                data={"project_id": project_id},
+                files={"file": (path.name, handle, mime or "application/octet-stream")},
+            )
+
+    def download_asset(self, asset_id: str, dest_path: str | Path) -> str:
+        blob, _ = self.request_bytes("GET", f"/api/assets/{asset_id}/download")
+        target = Path(dest_path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(blob)
+        return str(target.resolve())
+
+    def submit_job(self, payload: dict[str, Any], *, idempotency_key: str | None = None) -> dict[str, Any]:
+        return self.request_json(
+            "POST",
+            "/api/gpu/jobs",
+            json_body=payload,
+            headers={"Idempotency-Key": idempotency_key or str(uuid.uuid4())},
+        )
+
+    def get_job(self, job_id: str) -> dict[str, Any]:
+        return self.request_json("GET", f"/api/gpu/jobs/{job_id}")
+
+    def job_outputs(self, job_id: str) -> list[dict[str, Any]]:
+        return self.request_json("GET", f"/api/gpu/jobs/{job_id}/outputs")
+
+    def cancel_job(self, job_id: str) -> dict[str, Any]:
+        return self.request_json("POST", f"/api/gpu/jobs/{job_id}/cancel")
+
+    def list_leases(self) -> list[dict[str, Any]]:
+        return self.request_json("GET", "/api/gpu/leases")
+
+    def wait_job(
+        self,
+        job_id: str,
+        *,
+        timeout: float = 900.0,
+        poll_interval: float = 3.0,
+        wait_lease_deleted: bool = False,
+        on_progress: Callable[[dict[str, Any]], None] | None = None,
+    ) -> dict[str, Any]:
+        deadline = time.monotonic() + timeout
+        terminal = {"completed", "failed", "cancelled"}
+        job: dict[str, Any]
+        while True:
+            job = self.get_job(job_id)
+            if on_progress:
+                on_progress(job)
+            if job.get("state") in terminal:
+                break
+            if time.monotonic() >= deadline:
+                raise StudioClientError(
+                    f"等待任务 {job_id} 超时（当前状态：{job.get('state')} / {job.get('stage')}）",
+                    code="WAIT_TIMEOUT",
+                    detail=job,
+                    retryable=True,
+                )
+            time.sleep(poll_interval)
+
+        if wait_lease_deleted and job.get("state") == "completed":
+            lease_id = job.get("lease_id")
+            while lease_id:
+                leases = self.list_leases()
+                lease = next((item for item in leases if item.get("id") == lease_id), None)
+                if not lease or lease.get("state") == "deleted" or lease.get("runtime_deleted"):
+                    break
+                if time.monotonic() >= deadline:
+                    raise StudioClientError(
+                        f"任务 {job_id} 已完成，但等待租约 {lease_id} 释放超时",
+                        code="WAIT_LEASE_TIMEOUT",
+                        detail={"job": job, "lease": lease},
+                        retryable=True,
+                    )
+                time.sleep(poll_interval)
+        return job
+
+    def download_job_outputs(self, job_id: str, out_dir: str | Path) -> list[dict[str, Any]]:
+        outputs = self.job_outputs(job_id)
+        dest_root = Path(out_dir)
+        dest_root.mkdir(parents=True, exist_ok=True)
+        saved: list[dict[str, Any]] = []
+        for idx, asset in enumerate(outputs):
+            fname = _safe_filename(asset.get("filename") or f"{asset['id']}.png")
+            target = dest_root / fname
+            if target.exists():
+                target = dest_root / f"{target.stem}-{idx}{target.suffix}"
+            local_path = self.download_asset(asset["id"], target)
+            saved.append({**asset, "local_path": local_path})
+        return saved
+
+    def gallery(self, *, project_id: str | None = None, query: str | None = None) -> list[dict[str, Any]]:
+        params: dict[str, Any] = {}
+        if project_id:
+            params["project_id"] = project_id
+        if query:
+            params["q"] = query
+        return self.request_json("GET", "/api/gpu/gallery", params=params or None)
+
+    # ── Instances ────────────────────────────────────────────────────────────
+
+    def list_instances(self) -> list[dict[str, Any]]:
+        data = self.request_json("GET", "/api/gpu/instances")
+        return data if isinstance(data, list) else data.get("instances", data.get("items", []))
+
+    def stop_instance(self, instance_id: str) -> dict[str, Any]:
+        return self.request_json("POST", f"/api/gpu/instances/{instance_id}/stop")
+
+    def transfer_instance_preview(self, instance_id: str, target_pool: str) -> dict[str, Any]:
+        return self.request_json(
+            "GET",
+            f"/api/gpu/instances/{instance_id}/transfer-preview",
+            params={"target_pool": target_pool},
+        )
+
+    def transfer_instance(self, instance_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        return self.request_json("POST", f"/api/gpu/instances/{instance_id}/transfer", json_body=payload)
+
+
+def load_json_file(path: str | Path) -> Any:
+    return json.loads(Path(path).read_text(encoding="utf-8"))

@@ -191,6 +191,7 @@ uv run python scripts/offline_server.py --port 18788
 | **Studio API** | 上传参考素材、提交单任务/批次、查询进度与 CU 用量、下载产物 | `Authorization: Bearer <STUDIO_API_TOKEN>` | [API 调用文档](docs/API调用文档.md) · [Python 示例](docs/examples/studio_api_example.py) |
 | **创作 API** | 面向已审核发布工作流的 ComfyUI 兼容接口；支持版本授权、预热复用、与网页创作池双向互通、严禁自动多开 | 强 Key / 短码 `<SITE_URL>/comfy/c/<短码>` / 本机免密；支持子路径、独立域名或独立端口 | [创作 API 文档](docs/CREATION_API.md) · [Nginx 中继示例](docs/deploy/sillytavern-creation.nginx.conf.example) |
 | **原生 ComfyUI API** | 直连原生 ComfyUI 推理接口；弱/免鉴权放开 `/prompt`、`/history`、`/view`、`/upload/image`、`/ws` 等完整推理链路并硬性隔离节点管理接口 | 强 Key / 短码 `<SITE_URL>/comfy/n/<短码>` / 本机免密；支持子路径、独立域名或独立端口 | [专用 API 接入](docs/NATIVE_COMFYUI.md#专用-api-接入) · [SillyTavern 配置](docs/NATIVE_COMFYUI.md#sillytavern) · [Nginx 中继示例](docs/deploy/sillytavern-comfy.nginx.conf.example) |
+| **Agent CLI & Skills (`ccs`)** | 面向 T3 Code / Codex CLI / AGY CLI 的无 SSH 接入：模型盘点去重与入库、原生与创作双酒馆 API 制作校验、创作草稿脚手架与日常生图 | `STUDIO_BASE_URL` + `STUDIO_API_TOKEN`（支持本地 `ccs config set`） | [Agent CLI 指南](docs/AGENT_CLI.md) · [工作流上新 Skill](.agents/skills/studio-workflow-onboarding/SKILL.md) · [生图 Skill](.agents/skills/studio-generate/SKILL.md) |
 
 ---
 

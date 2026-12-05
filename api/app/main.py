@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import gzip
 import io
@@ -659,6 +660,65 @@ def export_workflow(workflow_id: str, request: Request, user=Depends(current_use
     return ok(build_workflow_export(repo, user["id"], row), request)
 
 
+@router.post("/workflows/scaffold")
+async def scaffold_workflow(body: dict, request: Request, user=Depends(current_user), st=Depends(get_store)):
+    """Build a creation-mode workflow draft + compliance/model report from a ComfyUI API graph."""
+    admin(user)
+    if not isinstance(body, dict):
+        raise APIError("INVALID_REQUEST", "请求体必须是 JSON 对象", 422)
+    if len(json.dumps(body)) > 5 * 1024 * 1024:
+        raise APIError("WORKFLOW_TOO_LARGE", "工作流 JSON 过大", 413)
+    raw_graph = body.get("api_graph") if body.get("api_graph") is not None else body.get("workflow")
+    if raw_graph is None:
+        raise APIError("INVALID_GRAPH", "请提供 api_graph（ComfyUI API 格式工作流）", 422)
+
+    repo, _ = repo_registry(st, user)
+    object_info = body.get("object_info")
+    object_info_source = "provided"
+    from_native = body.get("from_native") is True
+    if not isinstance(object_info, dict) or not object_info:
+        from .native_routes import fetch_live_native_object_info
+
+        fetched = await fetch_live_native_object_info(request.app, repo, user["id"], required=from_native)
+        if fetched is not None:
+            object_info = fetched
+            object_info_source = "live_native"
+        else:
+            object_info = {}
+            object_info_source = "missing"
+
+    from .gpu.model_library import ModelLibrary
+    from .gpu.workflow_scaffold import build_workflow_scaffold
+
+    def _run_scaffold():
+        lib = ModelLibrary(repo, user["id"])
+        try:
+            library_models = lib.models()
+        finally:
+            lib.close()
+        return build_workflow_scaffold(
+            api_graph=raw_graph,
+            object_info=object_info,
+            library_models=library_models,
+            workflow_key=body.get("workflow_key"),
+            model_id=body.get("model_id"),
+            version=str(body.get("version") or "1.0.0"),
+            title=body.get("title"),
+            description=str(body.get("description") or ""),
+            modality=body.get("modality"),
+            compute_spec=body.get("compute_spec"),
+            comfyui_commit=body.get("comfyui_commit"),
+            max_runtime_minutes=int(body.get("max_runtime_minutes") or 40),
+            object_info_source=object_info_source,
+        )
+
+    try:
+        result = await asyncio.to_thread(_run_scaffold)
+    except ValueError as exc:
+        raise APIError("SCAFFOLD_INVALID", str(exc), 422) from exc
+    return ok(result, request)
+
+
 @router.post("/workflows/import")
 def import_workflow(body: dict, request: Request, user=Depends(current_user), st=Depends(get_store)):
     admin(user)
@@ -751,8 +811,8 @@ def configure_image_draft(workflow_id: str, body: dict, request: Request,
         raise APIError("WORKFLOW_TOO_LARGE", "工作流 JSON 过大", 413)
     repo, _ = repo_registry(st, user)
     row = own(repo, "workflows", workflow_id, user)
-    if row.get("state") != "draft" or not row.get("image_extraction"):
-        raise APIError("WORKFLOW_IMMUTABLE", "只能配置图片导入的未审核草稿", 409)
+    if row.get("state") not in {"draft", "validated"}:
+        raise APIError("WORKFLOW_IMMUTABLE", "只能更新未发布的草稿工作流", 409)
     for name in ("manifest", "api_graph", "object_info"):
         if not isinstance(body.get(name), dict):
             raise ValueError(f"缺少 {name} 对象")
@@ -760,15 +820,30 @@ def configure_image_draft(workflow_id: str, body: dict, request: Request,
         raise ValueError("请提供 model_id（未关联时填写 unconfigured）")
     from .gpu.image_import import missing_configuration
     patch = {name: body[name] for name in ("manifest", "api_graph", "object_info", "model_id")}
-    pending = missing_configuration(patch)
+    if isinstance(body.get("workflow_key"), str) and body["workflow_key"].strip():
+        patch["workflow_key"] = body["workflow_key"].strip()
+    if "version" in patch["manifest"] and patch["manifest"]["version"] is not None:
+        patch["workflow_version"] = patch["manifest"]["version"]
+    pending = missing_configuration(patch) if row.get("image_extraction") else []
     if not pending:
         from .gpu.specs import resolve_compute
         resolve_compute(patch["manifest"], None)
-    patch.update(pending_configuration=pending, review_approved=False, smoke_test_passed=False,
-                 smoke_test_kind=None, sha256=digest({k: patch[k] for k in ("manifest", "api_graph", "object_info")}))
+    patch.update(
+        state="draft",
+        pending_configuration=pending,
+        review_approved=False,
+        smoke_test_passed=False,
+        smoke_test_kind=None,
+        sha256=digest({k: patch[k] for k in ("manifest", "api_graph", "object_info")}),
+    )
     row = repo.update("workflows", workflow_id, patch, user["id"])
     from .gpu.model_library import ModelLibrary
-    ModelLibrary(repo, user["id"]).dependency_record(row["id"], rescan=True)
+    lib = ModelLibrary(repo, user["id"])
+    try:
+        lib.dependency_record(row["id"], rescan=True)
+    finally:
+        lib.close()
+    row = cloud_sync_workflow(st, user["id"], row)
     return ok(row, request)
 
 
