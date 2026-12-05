@@ -6889,7 +6889,7 @@
   cursor: pointer;
   white-space: nowrap;
 }
-.tcModeBtn:hover:not(:disabled) {
+.tcModeBtn:hover:not(:disabled):not([data-active="true"]) {
   color: var(--text);
 }
 .tcModeBtn[data-active="true"] {

@@ -341,4 +341,7 @@ test('preset helpers support ImgBed-offloaded cover fallback, custom promptKey, 
   assert.match(tagEditorSrc, /e\.nativeEvent\.isComposing/);
   assert.match(tagEditorSrc, /if \(nextContent === parsed\.content\) return;/);
   assert.match(tagEditorSrc, /tabIndex=\{disabled \? undefined : 0\}/);
+
+  const gpuCssSrc = readFileSync(join(webRoot, 'src/gpu.module.css'), 'utf8');
+  assert.match(gpuCssSrc, /\.tcModeBtn:hover:not\(:disabled\):not\(\[data-active="true"\]\)/);
 });
