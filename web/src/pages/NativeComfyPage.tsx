@@ -758,33 +758,52 @@ export function NativeComfyPage({ usage, accounts, accountsLoaded, instances, de
     );
   }
   return <section className={styles.nativeWorkspace}>
-    <div className="actions nativeApiHeading">
-      <h1>原生 ComfyUI</h1>
-      <div className="actions">
-        <button
-          type="button"
-          className="button secondary"
-          onClick={() => setWorkspaceOpen(true)}
-          title="免开 GPU 管理原生工作流、自定义节点插件与构建缓存"
-        >
-          <FolderKanban size={15} aria-hidden />
-          工作流与插件管理
-          {status?.has_pending_offline_plugins && (
-            <span className={styles.wsPendingDot} title="已有离线插件变更待下次启动生效" aria-label="有待生效变更" />
+    <div className={styles.nativeHeader}>
+      <div className="actions nativeApiHeading">
+        <div className={styles.nativeTitleGroup}>
+          <h1>原生 ComfyUI</h1>
+          {activeMode && (
+            <button
+              type="button"
+              className={styles.nativeModeBadge}
+              aria-label={`当前连接方式：${nativeConnectionLabel[activeMode]}，点击查看连接配置`}
+              title="点击打开连接配置"
+              onClick={() => openSetupWizard(1)}
+            >
+              <span
+                className={styles.nativeModeDot}
+                data-ready={status?.configured && status?.tunnel_configured !== false ? 'true' : undefined}
+                aria-hidden
+              />
+              {nativeConnectionLabel[activeMode]}
+            </button>
           )}
-        </button>
-        <NativeSetupWizard
-          configured={status?.configured}
-          webUiConfigured={status?.web_ui_configured}
-          openRequest={wizardRequest}
-          onSaved={refreshStatusNow}
-          onOpenSettings={onOpenSettings}
-        />
-        <NativeApiSettings accounts={accounts} balances={usage?.accounts} sshEligibility={isSsh ? sshEligibility ?? {} : undefined} />
+        </div>
+        <div className="actions">
+          <button
+            type="button"
+            className="button secondary"
+            onClick={() => setWorkspaceOpen(true)}
+            title="免开 GPU 管理原生工作流、自定义节点插件与构建缓存"
+          >
+            <FolderKanban size={15} aria-hidden />
+            工作流与插件管理
+            {status?.has_pending_offline_plugins && (
+              <span className={styles.wsPendingDot} title="已有离线插件变更待下次启动生效" aria-label="有待生效变更" />
+            )}
+          </button>
+          <NativeSetupWizard
+            configured={status?.configured}
+            webUiConfigured={status?.web_ui_configured}
+            openRequest={wizardRequest}
+            onSaved={refreshStatusNow}
+            onOpenSettings={onOpenSettings}
+          />
+          <NativeApiSettings accounts={accounts} balances={usage?.accounts} sshEligibility={isSsh ? sshEligibility ?? {} : undefined} />
+        </div>
       </div>
+      <p className={styles.nativeSubtitle}>打开官方节点编辑器。可以直接导入工作流 JSON 或拖入带工作流的原图，使用原生保存、扩展和 Manager。</p>
     </div>
-    {activeMode && <span className="pill" aria-label="当前连接方式">{nativeConnectionLabel[activeMode]}</span>}
-    <p>打开官方节点编辑器。可以直接导入工作流 JSON 或拖入带工作流的原图，使用原生保存、扩展和 Manager。</p>
     {status && (!status.configured || status.tunnel_configured === false) && (
       <div className={styles.wizardBanner} role="region" aria-label="原生 ComfyUI 初始配置引导">
         <div>
@@ -797,7 +816,7 @@ export function NativeComfyPage({ usage, accounts, accountsLoaded, instances, de
       </div>
     )}
     {transferringIn && (
-      <div className={styles.recoveryBanner} role="status" aria-label="域转移进入原生状态">
+      <div className={styles.recoveryBanner} data-tone="accent" role="status" aria-label="域转移进入原生状态">
         <div className={styles.recoveryBannerBody}>
           <div className={styles.recoveryBannerTitle}>
             <Loader2 size={15} className={styles.spin} aria-hidden />
@@ -816,7 +835,7 @@ export function NativeComfyPage({ usage, accounts, accountsLoaded, instances, de
       </div>
     )}
     {standbyInstance && !status?.ready && !transferringIn && (
-      <div className={styles.recoveryBanner} role="alert" aria-label="原生启动失败待命提示">
+      <div className={styles.recoveryBanner} data-tone="warn" role="alert" aria-label="原生启动失败待命提示">
         <div className={styles.recoveryBannerBody}>
           <div className={styles.recoveryBannerTitle}>
             <strong>上次原生 ComfyUI 启动失败，底层 GPU 处于 10 分钟安全待命（剩余约 {Math.floor(standbyRemainingSec / 60)} 分 {standbyRemainingSec % 60} 秒）</strong>
@@ -843,8 +862,10 @@ export function NativeComfyPage({ usage, accounts, accountsLoaded, instances, de
     )}
     {transferredOut && !status?.ready && !standbyInstance && !transferringIn && (
       <div className={styles.recoveryBannerMuted} role="status">
-        <strong>原原生 ComfyUI 实例已转移至{transferredOut.to_pool === 'ephemeral' ? '冒烟域' : '创作池'}</strong>
-        <p className="muted small">当前没有原生会话；如需继续使用原生 ComfyUI，可重新启动或从实例中心将空闲 GPU 转移回来。</p>
+        <div className={styles.recoveryBannerBody}>
+          <strong>原原生 ComfyUI 实例已转移至{transferredOut.to_pool === 'ephemeral' ? '冒烟域' : '创作池'}</strong>
+          <p className="muted small">当前没有原生会话；如需继续使用原生 ComfyUI，可重新启动或从实例中心将空闲 GPU 转移回来。</p>
+        </div>
       </div>
     )}
     {!status?.ready && !startupPending && !restartInProgress && !recoveryInProgress && !recoveryRestoringModels && !allocationRetryActive && !standbyInstance && !transferringIn && transferableCandidates.length > 0 && onFocusTransfer && (
@@ -968,46 +989,8 @@ export function NativeComfyPage({ usage, accounts, accountsLoaded, instances, de
         )}
       </div>
     )}
-    {allocationRetryActive && allocationRetry && (
-      <div className={styles.recoveryBanner} role="status" aria-label="自动排队抢卡状态">
-        <div className={styles.recoveryBannerBody}>
-          <div className={styles.recoveryBannerTitle}>
-            <Loader2 size={15} className={styles.spin} aria-hidden />
-            <strong>{formatAllocationRetryHeadline(allocationRetry, recoveryClockSec)}</strong>
-          </div>
-          <p className="muted small">
-            已尝试 {allocationRetry.attempt ?? 1} 次（重试 {allocationRetry.retries_used ?? 0}/{allocationRetry.max_retries ?? 20}）
-            {allocationRetry.candidate_specs && allocationRetry.candidate_specs.length > 0 && (
-              <> · 候选显卡：{allocationRetry.candidate_specs.map(s => formatRetrySpec(s)).join(' → ')}</>
-            )}
-            {allocationRetry.last_error_message && ` · 上次：${allocationRetry.last_error_message}`}
-          </p>
-          {allocationRetry.excluded_accounts && Object.keys(allocationRetry.excluded_accounts).length > 0 && (
-            <p className="muted small">
-              已移出异常账号：{Object.values(allocationRetry.excluded_accounts).map(a => `${a.alias || '账号'}（${a.code || '异常'}）`).join('、')}
-            </p>
-          )}
-        </div>
-        {status?.job_id && (
-          <button
-            type="button"
-            className="button secondary"
-            disabled={cancellingRetry}
-            onClick={() => void handleCancelRetry()}
-          >
-            {cancellingRetry ? '正在停止…' : '停止排队'}
-          </button>
-        )}
-      </div>
-    )}
-    {allocationRetry && !status?.ready && !allocationRetryActive && !startupPending && ['exhausted', 'aborted'].includes(allocationRetry.phase || '') && (
-      <div className={styles.recoveryBannerMuted} role="status">
-        <strong>{allocationRetry.phase === 'exhausted' ? '自动排队抢卡已达重试上限' : '自动排队抢卡已停止'}</strong>
-        {allocationRetry.stop_reason && <p className="muted small">{allocationRetry.stop_reason}</p>}
-      </div>
-    )}
     {recoveryPlan && recoveryInProgress && (
-      <div className={styles.recoveryBanner} role="status" aria-label="自动恢复状态">
+      <div className={styles.recoveryBanner} data-tone="warn" role="status" aria-label="自动恢复状态">
         <div className={styles.recoveryBannerBody}>
           <div className={styles.recoveryBannerTitle}>
             <Loader2 size={15} className={styles.spin} aria-hidden />
@@ -1039,14 +1022,16 @@ export function NativeComfyPage({ usage, accounts, accountsLoaded, instances, de
     )}
     {recoveryPlan && !status?.ready && !recoveryInProgress && !recoveryRestoringModels && ['aborted_vps_outage', 'aborted_fatal', 'exhausted'].includes(recoveryState) && (
       <div className={styles.recoveryBannerMuted} role="status">
-        <strong>
-          {recoveryState === 'aborted_vps_outage'
-            ? '自动恢复已放弃（VPS 长时间失联保护）'
-            : recoveryState === 'exhausted'
-              ? '自动恢复已停止（达到退避或轮次上限）'
-              : '自动恢复已中止'}
-        </strong>
-        {recoveryPlan.last_error_message && <p className="muted small">{recoveryPlan.last_error_message}</p>}
+        <div className={styles.recoveryBannerBody}>
+          <strong>
+            {recoveryState === 'aborted_vps_outage'
+              ? '自动恢复已放弃（VPS 长时间失联保护）'
+              : recoveryState === 'exhausted'
+                ? '自动恢复已停止（达到退避或轮次上限）'
+                : '自动恢复已中止'}
+          </strong>
+          {recoveryPlan.last_error_message && <p className="muted small">{recoveryPlan.last_error_message}</p>}
+        </div>
       </div>
     )}
     <div className={styles.nativeColumns}>
@@ -1337,6 +1322,92 @@ export function NativeComfyPage({ usage, accounts, accountsLoaded, instances, de
         </div>
         {(error || restartError || status?.error) &&
           <p className="status error" role="alert">{error || restartError || status?.error}</p>}
+        {allocationRetryActive && allocationRetry && (() => {
+          const phase = allocationRetry.phase || '';
+          const retriesUsed = allocationRetry.retries_used ?? 0;
+          const maxRetries = allocationRetry.max_retries ?? 20;
+          const attempt = allocationRetry.attempt ?? 1;
+          const isRetrying = retriesUsed > 0 || phase === 'waiting' || phase === 'reconciling';
+          const countdown = phase === 'waiting' && allocationRetry.next_retry_at
+            ? Math.max(0, Math.ceil(allocationRetry.next_retry_at - recoveryClockSec))
+            : 0;
+          const activeSpec = phase === 'waiting' ? allocationRetry.next_spec : allocationRetry.current_spec;
+          const activeAlias = phase === 'waiting' ? allocationRetry.next_account_alias : allocationRetry.current_account_alias;
+          const targetSpecText = formatRetrySpec(activeSpec);
+          const targetLabel = `${activeAlias ? `${activeAlias} · ` : ''}${targetSpecText}`;
+          const badgeLabel = phase === 'reconciling'
+            ? '核验旧租约'
+            : phase === 'waiting'
+              ? '等待重试'
+              : '自动抢卡';
+          const counterText = phase === 'reconciling'
+            ? `已尝试 ${attempt} 次 · 防双开`
+            : phase === 'waiting'
+              ? `重试 ${retriesUsed}/${maxRetries}${countdown > 0 ? ` · ${countdown}s 后` : ''}`
+              : retriesUsed > 0
+                ? `重试 ${retriesUsed}/${maxRetries}`
+                : `第 ${attempt} 次尝试 · 上限 ${maxRetries} 次`;
+          const primaryText = phase === 'reconciling'
+            ? '等待旧租约安全释放后再继续申请'
+            : phase === 'waiting'
+              ? `${countdown > 0 ? `${countdown} 秒后尝试` : '即将尝试'} ${targetLabel}`
+              : phase === 'allocating'
+                ? `正在申请 ${targetLabel}`
+                : formatAllocationRetryHeadline(allocationRetry, recoveryClockSec);
+          const candidateSpecs = (allocationRetry.candidate_specs || [])
+            .map(s => formatRetrySpec(s))
+            .filter(Boolean);
+          const showCandidates = candidateSpecs.length > 1
+            || (candidateSpecs.length === 1 && candidateSpecs[0] !== targetSpecText);
+          const excludedAccounts = allocationRetry.excluded_accounts
+            ? Object.values(allocationRetry.excluded_accounts)
+            : [];
+          return (
+            <div
+              className={styles.activityRetryCard}
+              data-tone={isRetrying ? 'warn' : 'active'}
+              role="status"
+              aria-label="自动排队抢卡状态"
+            >
+              <div className={styles.activityRetryHead}>
+                <div className={styles.activityRetryMeta}>
+                  <span className={styles.activityRetryBadge} data-tone={isRetrying ? 'warn' : undefined}>
+                    {badgeLabel}
+                  </span>
+                  <span className={styles.activityRetryCounter}>{counterText}</span>
+                </div>
+                {status?.job_id && (
+                  <button
+                    type="button"
+                    className={`button secondary ${styles.activityRetryStopBtn}`}
+                    disabled={cancellingRetry}
+                    onClick={() => void handleCancelRetry()}
+                  >
+                    {cancellingRetry ? '正在停止…' : '停止排队'}
+                  </button>
+                )}
+              </div>
+              <p className={styles.activityRetryTarget}>{primaryText}</p>
+              {showCandidates && (
+                <p className={styles.activityRetryDetail}>候选顺位：{candidateSpecs.join(' → ')}</p>
+              )}
+              {allocationRetry.last_error_message && (
+                <p className={styles.activityRetryDetail}>上次：{allocationRetry.last_error_message}</p>
+              )}
+              {excludedAccounts.length > 0 && (
+                <p className={styles.activityRetryDetail}>
+                  已移出异常账号：{excludedAccounts.map(a => `${a.alias || '账号'}（${a.code || '异常'}）`).join('、')}
+                </p>
+              )}
+            </div>
+          );
+        })()}
+        {allocationRetry && !status?.ready && !allocationRetryActive && !startupPending && ['exhausted', 'aborted'].includes(allocationRetry.phase || '') && (
+          <div className={styles.activityRetryNote} role="status">
+            <strong>{allocationRetry.phase === 'exhausted' ? '自动排队抢卡已达重试上限' : '自动排队抢卡已停止'}</strong>
+            {allocationRetry.stop_reason && <p className="muted small">{allocationRetry.stop_reason}</p>}
+          </div>
+        )}
         <NativeStageTimelines
           status={status}
           restart={restart}
@@ -1371,7 +1442,7 @@ export function NativeComfyPage({ usage, accounts, accountsLoaded, instances, de
             </details>
           );
         })()}
-        {status?.instance_id && <div className="actions">
+        {status?.instance_id && !(allocationRetryActive && status?.job_id) && <div className="actions">
           <button className="button secondary" onClick={() => { setAutoOpen(false); setStopConfirm(true); }}>停止当前原生实例</button>
           {stopConfirm && <>
             <p>确认停止？正在生成或同步的任务完成后才会释放。切换 GPU 前请等待旧实例停止。</p>

@@ -500,6 +500,59 @@
 .createHeader:has(> button) { margin-bottom: 12px; }
 .desktopTitle { display: none; }
 .nativeWorkspace, .nativeColumns, .nativeControls, .nativeActivity, .nativeFieldPair { display: grid; gap: 12px; min-width: 0; align-content: start; }
+.nativeHeader {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+}
+.nativeTitleGroup {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  min-width: 0;
+}
+.nativeModeBadge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 10px;
+  border-radius: var(--r-full);
+  border: 1px solid var(--line);
+  background: var(--card);
+  color: var(--text-2);
+  font-size: 0.74rem;
+  font-weight: 500;
+  line-height: 1.35;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: border-color 0.14s ease, background-color 0.14s ease, color 0.14s ease;
+}
+.nativeModeBadge:hover {
+  border-color: var(--line-strong);
+  background: var(--card-2);
+  color: var(--text);
+}
+.nativeModeBadge:focus-visible {
+  outline: 2px solid var(--line-strong);
+  outline-offset: 2px;
+}
+.nativeModeDot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--muted);
+  flex: none;
+}
+.nativeModeDot[data-ready="true"] {
+  background: var(--workspace-accent);
+}
+.nativeSubtitle {
+  margin: 0;
+  font-size: 0.86rem;
+  line-height: 1.5;
+  color: var(--muted);
+}
 .nativeControls > button { justify-self: start; }
 .nativeOverviewWrap {
   display: grid;
@@ -708,6 +761,107 @@
   border-radius: var(--r-full);
   border: 1px solid var(--line);
   background: var(--bg);
+}
+
+/* 会话活动内嵌自动排队抢卡子卡片 */
+.activityRetryCard {
+  position: relative;
+  display: grid;
+  gap: 6px;
+  padding: 10px 12px 10px 15px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  background: var(--bg);
+  min-width: 0;
+  overflow: hidden;
+}
+.activityRetryCard::before {
+  content: '';
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: 3px;
+  background: var(--workspace-accent);
+}
+.activityRetryCard[data-tone="warn"]::before {
+  background: var(--warning);
+}
+.activityRetryCard[data-tone="warn"] {
+  border-color: color-mix(in srgb, var(--warning-line) 50%, var(--line));
+}
+.activityRetryHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.activityRetryMeta {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+.activityRetryBadge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 1px 8px;
+  border-radius: var(--r-full);
+  border: 1px solid color-mix(in srgb, var(--workspace-accent) 42%, var(--line));
+  background: transparent;
+  color: var(--workspace-accent);
+  font-size: 0.72rem;
+  font-weight: 500;
+  line-height: 1.45;
+  white-space: nowrap;
+}
+.activityRetryBadge[data-tone="warn"] {
+  color: var(--warning);
+  border-color: color-mix(in srgb, var(--warning-line) 75%, var(--line));
+}
+.activityRetryCounter {
+  font-size: 0.76rem;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+.activityRetryHead .activityRetryStopBtn {
+  min-height: 28px;
+  padding: 2px 10px;
+  font-size: 0.76rem;
+  border-radius: var(--r-full);
+}
+.activityRetryTarget {
+  margin: 0;
+  font-size: 0.85rem;
+  font-weight: 550;
+  line-height: 1.4;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+.activityRetryDetail {
+  margin: 0;
+  font-size: 0.76rem;
+  line-height: 1.45;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+.activityRetryNote {
+  display: grid;
+  gap: 4px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  background: var(--bg);
+  min-width: 0;
+}
+.activityRetryNote strong {
+  font-size: 0.84rem;
+  font-weight: 600;
+  color: var(--text);
+}
+.activityRetryNote p {
+  margin: 0;
 }
 
 /* 阶段耗时彩色时间条 */
@@ -1996,15 +2150,24 @@
 
 /* 原生 ComfyUI 配置向导 */
 .wizardBanner {
+  position: relative;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
   flex-wrap: wrap;
-  padding: 12px 14px;
-  border: 1px solid var(--line-strong);
+  padding: 12px 14px 12px 16px;
+  border: 1px solid var(--line);
   border-radius: var(--r-md);
-  background: var(--bg);
+  background: var(--card);
+  overflow: hidden;
+}
+.wizardBanner::before {
+  content: '';
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: 3px;
+  background: var(--line-strong);
 }
 .wizardBanner > div { display: grid; gap: 4px; flex: 1; min-width: 240px; }
 .wizardTabs {
@@ -5225,15 +5388,33 @@
 
 /* GPU Auto-Recovery banners & local model restore bar */
 .recoveryBanner {
+  position: relative;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
   flex-wrap: wrap;
-  padding: 12px 14px;
-  border: 1px solid var(--warning-line, rgba(255, 210, 125, 0.45));
+  padding: 12px 14px 12px 16px;
+  border: 1px solid var(--line);
   border-radius: var(--r-md, 12px);
-  background: var(--warning-bg, rgba(255, 210, 125, 0.08));
+  background: var(--card);
+  overflow: hidden;
+}
+.recoveryBanner::before {
+  content: '';
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: 3px;
+  background: var(--line-strong);
+}
+.recoveryBanner[data-tone="accent"]::before {
+  background: var(--workspace-accent);
+}
+.recoveryBanner[data-tone="warn"]::before {
+  background: var(--warning);
+}
+.recoveryBanner[data-tone="warn"] {
+  border-color: color-mix(in srgb, var(--warning-line) 50%, var(--line));
 }
 .recoveryBannerBody {
   display: grid;
@@ -5241,14 +5422,32 @@
   min-width: 0;
   flex: 1;
 }
+.recoveryBannerBody p {
+  margin: 0;
+}
 .recoveryBannerTitle {
   display: flex;
   align-items: center;
   gap: 8px;
+  font-size: 0.9rem;
+  color: var(--text);
+}
+.recoveryBannerTitle svg {
+  flex: none;
+  color: var(--text-2);
+}
+.recoveryBanner[data-tone="accent"] .recoveryBannerTitle svg {
+  color: var(--workspace-accent);
+}
+.recoveryBanner[data-tone="warn"] .recoveryBannerTitle svg {
+  color: var(--warning);
 }
 .recoveryBannerMuted {
-  display: grid;
-  gap: 4px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
   padding: 10px 14px;
   border: 1px solid var(--line);
   border-radius: var(--r-md, 12px);

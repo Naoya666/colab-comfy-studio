@@ -320,3 +320,22 @@ test('NativeComfyPage elevates runtime/CU overview strip, merges local disk into
   assert.match(gpuCss, /\.nativeMemoryItem\[data-tone="warn"\]/);
   assert.match(gpuCss, /\.nativeMemoryItem\[data-tone="danger"\]/);
 });
+
+test('NativeComfyPage places connection badge beside heading, embeds retry state in activity panel, and unifies neutral banner surfaces', () => {
+  const nativePage = readFileSync(join(webRoot, 'src/pages/NativeComfyPage.tsx'), 'utf8');
+  const gpuCss = readFileSync(join(webRoot, 'src/gpu.module.css'), 'utf8');
+
+  assert.match(nativePage, /className=\{styles\.nativeTitleGroup\}[\s\S]*?<h1>原生 ComfyUI<\/h1>[\s\S]*?className=\{styles\.nativeModeBadge\}/);
+  assert.doesNotMatch(nativePage, /<span className="pill" aria-label="当前连接方式">/);
+
+  const activityIdx = nativePage.indexOf('aria-label="会话活动"');
+  const retryCardIdx = nativePage.indexOf('aria-label="自动排队抢卡状态"');
+  const timelineIdx = nativePage.indexOf('<NativeStageTimelines');
+  assert.ok(activityIdx > 0 && retryCardIdx > activityIdx && timelineIdx > retryCardIdx,
+    'Allocation retry card should render inside 会话活动 above NativeStageTimelines');
+
+  assert.match(gpuCss, /\.recoveryBanner\s*\{[^}]*background:\s*var\(--card\)/);
+  assert.match(gpuCss, /\.recoveryBanner\[data-tone="accent"\]::before/);
+  assert.match(gpuCss, /\.recoveryBanner\[data-tone="warn"\]::before/);
+  assert.match(gpuCss, /\.activityRetryCard\s*\{[^}]*background:\s*var\(--bg\)/);
+});
