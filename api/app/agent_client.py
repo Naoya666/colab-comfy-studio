@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import mimetypes
 import time
@@ -10,6 +11,7 @@ import uuid
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 
@@ -83,6 +85,47 @@ def substitute_st_placeholders(
 def _safe_filename(name: str, fallback: str = "output.bin") -> str:
     cleaned = Path(name).name.replace("\0", "").strip()
     return cleaned if cleaned and cleaned not in {".", ".."} else fallback
+
+
+def normalize_native_workflow_path(name: str, *, ensure_json_ext: bool = True) -> str:
+    """Validate and normalize a relative ComfyUI workflow path (e.g. 'sub/demo.json')."""
+    if not isinstance(name, str):
+        raise StudioClientError("工作流名称必须为字符串", code="CLI_INPUT")
+    cleaned = name.strip().replace("\\", "/").lstrip("/")
+    if ensure_json_ext and cleaned and not cleaned.lower().endswith(".json"):
+        cleaned += ".json"
+    if not cleaned or "\0" in cleaned or len(cleaned) > 255:
+        raise StudioClientError(f"工作流路径无效：{name!r}", code="CLI_INPUT")
+    parts = [p for p in cleaned.split("/") if p != ""]
+    if (
+        not parts
+        or any(p in {".", ".."} or p.startswith(".") or len(p) > 120 for p in parts)
+        or not parts[-1].lower().endswith(".json")
+        or len(parts[-1]) <= 5
+    ):
+        raise StudioClientError(
+            f"工作流路径无效（需为非隐藏 .json 相对路径，且不能含 ..）：{name!r}",
+            code="CLI_INPUT",
+        )
+    return "/".join(parts)
+
+
+def parse_workflow_ref(ref: str) -> dict[str, str]:
+    """Parse '<source>:<path>' (default source='comfy') into {'source', 'path'}."""
+    raw = (ref or "").strip()
+    if not raw:
+        raise StudioClientError("工作流引用不能为空，格式如 comfy:demo.json 或 warmup:demo.json", code="CLI_INPUT")
+    if ":" in raw:
+        source, _, path = raw.partition(":")
+        source = source.strip().lower()
+    else:
+        source, path = "comfy", raw
+    if source not in {"comfy", "warmup"}:
+        raise StudioClientError(
+            f"不支持的工作流来源 {source!r}，仅支持 comfy 或 warmup",
+            code="CLI_INPUT",
+        )
+    return {"source": source, "path": normalize_native_workflow_path(path, ensure_json_ext=True)}
 
 
 class StudioClient:
@@ -205,10 +248,13 @@ class StudioClient:
         path: str,
         *,
         params: dict[str, Any] | None = None,
+        content: bytes | None = None,
         headers: dict[str, str] | None = None,
         timeout: float | None = None,
     ) -> tuple[bytes, str]:
         kwargs: dict[str, Any] = {"params": params, "headers": self._headers(headers)}
+        if content is not None:
+            kwargs["content"] = content
         if timeout is not None:
             kwargs["timeout"] = timeout
         resp = self._client.request(method, self._url(path), **kwargs)
@@ -310,8 +356,18 @@ class StudioClient:
     def native_telemetry(self, *, refresh: bool = False) -> dict[str, Any]:
         return self.request_json("GET", "/api/gpu/native/telemetry", params={"refresh": "true"} if refresh else None)
 
-    def native_start(self, payload: dict[str, Any] | None = None) -> dict[str, Any]:
-        return self.request_json("POST", "/api/gpu/native/start", json_body=payload or {})
+    def native_start(
+        self,
+        payload: dict[str, Any] | None = None,
+        *,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        return self.request_json(
+            "POST",
+            "/api/gpu/native/start",
+            json_body=payload or {},
+            headers={"Idempotency-Key": idempotency_key or f"native-start-{uuid.uuid4()}"},
+        )
 
     def wait_native_ready(
         self,
@@ -327,11 +383,12 @@ class StudioClient:
                 on_progress(status)
             if status.get("ready"):
                 return status
-            job = status.get("job")
-            if isinstance(job, dict) and job.get("state") in {"failed", "cancelled"}:
+            job = status.get("job") if isinstance(status.get("job"), dict) else {}
+            state = status.get("state") or job.get("state")
+            if state in {"failed", "cancelled"}:
                 raise StudioClientError(
-                    job.get("error_message") or f"原生 ComfyUI 启动失败：{job.get('state')}",
-                    code=job.get("error_code") or "NATIVE_START_FAILED",
+                    status.get("error") or job.get("error_message") or f"原生 ComfyUI 启动失败：{state}",
+                    code=status.get("error_code") or job.get("error_code") or "NATIVE_START_FAILED",
                     detail=status,
                 )
             if time.monotonic() >= deadline:
@@ -353,7 +410,7 @@ class StudioClient:
         on_progress: Callable[[dict[str, Any]], None] | None = None,
     ) -> dict[str, Any]:
         deadline = time.monotonic() + timeout
-        terminal = {"ready", "completed", "failed", "cancelled"}
+        terminal = {"ready", "completed", "failed", "cancelled", "partial_disk_limit"}
         while True:
             status = self.native_prep_status(ident)
             if on_progress:
@@ -371,21 +428,274 @@ class StudioClient:
             json_body={"unload_models": unload_models, "free_memory": free_memory},
         )
 
-    def native_restart(self) -> dict[str, Any]:
-        return self.request_json("POST", "/api/gpu/native/restart")
+    def native_restart(
+        self,
+        instance_id: str | None = None,
+        *,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        target_id = instance_id
+        if not target_id:
+            status = self.native_status()
+            target_id = status.get("instance_id")
+        if not target_id:
+            raise StudioClientError("当前没有可重启的原生 ComfyUI 实例（缺少 instance_id）", code="NATIVE_NOT_READY")
+        return self.request_json(
+            "POST",
+            "/api/gpu/native/restart",
+            json_body={"instance_id": str(target_id)},
+            headers={"Idempotency-Key": idempotency_key or f"native-restart-{uuid.uuid4()}"},
+        )
+
+    def native_workflows_list(self, *, refresh: bool = False) -> dict[str, Any]:
+        try:
+            return self.request_json(
+                "GET",
+                "/api/gpu/native/workflows",
+                params={"refresh": "true"} if refresh else None,
+            )
+        except StudioClientError as exc:
+            if exc.code != "NATIVE_NOT_LOCAL":
+                raise
+        # Fallback for drive_mount mode: list via ComfyUI userdata API.
+        try:
+            raw = self.request_json(
+                "GET",
+                "/comfy/native/v2/userdata",
+                params={"path": "workflows"},
+                unwrap_envelope=False,
+            )
+        except StudioClientError as exc:
+            if exc.status_code != 404:
+                raise
+            raw = self.request_json(
+                "GET",
+                "/comfy/native/userdata",
+                params={"dir": "workflows"},
+                unwrap_envelope=False,
+            )
+        items: list[dict[str, Any]] = []
+        if isinstance(raw, list):
+            for entry in raw:
+                if isinstance(entry, str) and entry.lower().endswith(".json"):
+                    items.append({"source": "comfy", "path": entry.removeprefix("workflows/")})
+                elif isinstance(entry, dict):
+                    if entry.get("type") not in {None, "file"}:
+                        continue
+                    rel = str(entry.get("path") or entry.get("name") or "").removeprefix("workflows/")
+                    if rel.lower().endswith(".json"):
+                        items.append(
+                            {
+                                "source": "comfy",
+                                "path": rel,
+                                **({"size": entry["size"]} if entry.get("size") is not None else {}),
+                                **({"modified_at": entry["modified"]} if entry.get("modified") is not None else {}),
+                            }
+                        )
+        return {"workflows": items, "via": "userdata"}
+
+    def native_workflows_pull(self, name: str) -> tuple[bytes, dict[str, Any]]:
+        rel = normalize_native_workflow_path(name, ensure_json_ext=True)
+        encoded = quote(f"workflows/{rel}", safe="")
+        raw, content_type = self.request_bytes("GET", f"/comfy/native/userdata/{encoded}")
+        digest = hashlib.sha256(raw).hexdigest()
+        return raw, {"path": rel, "size": len(raw), "sha256": digest, "content_type": content_type}
+
+    def native_workflows_push(
+        self,
+        name: str,
+        raw_bytes: bytes,
+        *,
+        overwrite: bool = False,
+        refresh: bool = True,
+        via_userdata: bool = False,
+    ) -> dict[str, Any]:
+        rel = normalize_native_workflow_path(name, ensure_json_ext=True)
+        try:
+            parsed = json.loads(raw_bytes.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError) as exc:
+            raise StudioClientError(f"工作流文件不是有效的 UTF-8 JSON：{exc}", code="CLI_INPUT") from exc
+        if not isinstance(parsed, dict):
+            raise StudioClientError("工作流 JSON 顶层必须是对象", code="CLI_INPUT")
+
+        local_sha = hashlib.sha256(raw_bytes).hexdigest()
+        used_via = "control_plane"
+        saved_meta: dict[str, Any] = {}
+        saved_source = "comfy"
+
+        if not via_userdata:
+            try:
+                res = self.request_json(
+                    "POST",
+                    "/api/gpu/native/workflows",
+                    json_body={"name": rel, "workflow": parsed, "overwrite": overwrite},
+                )
+                saved_meta = res.get("workflow") if isinstance(res, dict) and isinstance(res.get("workflow"), dict) else (res if isinstance(res, dict) else {})
+                saved_source = str(saved_meta.get("source") or "comfy")
+                if saved_meta.get("path"):
+                    rel = str(saved_meta["path"])
+            except StudioClientError as exc:
+                if exc.code != "NATIVE_NOT_LOCAL":
+                    raise
+                via_userdata = True
+
+        if via_userdata:
+            used_via = "userdata"
+            saved_source = "comfy"
+            encoded = quote(f"workflows/{rel}", safe="")
+            self.request_bytes(
+                "POST",
+                f"/comfy/native/userdata/{encoded}",
+                params={"overwrite": "true" if overwrite else "false", "full_info": "true"},
+                content=raw_bytes,
+                headers={"Content-Type": "application/json"},
+            )
+            saved_meta = {"source": "comfy", "path": rel, "size": len(raw_bytes)}
+
+        readback: dict[str, Any] | None = None
+        if saved_source == "comfy":
+            rb_bytes, rb_meta = self.native_workflows_pull(rel)
+            try:
+                rb_parsed = json.loads(rb_bytes.decode("utf-8"))
+                json_match = rb_parsed == parsed
+            except (UnicodeDecodeError, ValueError):
+                json_match = False
+            readback = {
+                "size": rb_meta["size"],
+                "sha256": rb_meta["sha256"],
+                "exact_bytes_match": rb_meta["sha256"] == local_sha,
+                "json_equal": json_match,
+            }
+
+        refreshed_count: int | None = None
+        if refresh:
+            try:
+                listed = self.native_workflows_list(refresh=True)
+                refreshed_count = len(listed.get("workflows") or [])
+            except StudioClientError:
+                refreshed_count = None
+
+        return {
+            "source": saved_source,
+            "path": rel,
+            "via": used_via,
+            "local_size": len(raw_bytes),
+            "local_sha256": local_sha,
+            "workflow": saved_meta,
+            "readback": readback,
+            **({"refreshed_workflow_count": refreshed_count} if refreshed_count is not None else {}),
+        }
 
     def native_object_info(self, node: str | None = None) -> dict[str, Any]:
         path = f"/comfy/native/object_info/{node}" if node else "/comfy/native/object_info"
         return self.request_json("GET", path, unwrap_envelope=False)
 
-    def native_prompt(self, graph: dict[str, Any], *, client_id: str | None = None) -> dict[str, Any]:
+    def native_plugins(self, *, include_live: bool = True) -> dict[str, Any]:
+        studio_plugins = self.request_json("GET", "/api/gpu/native/plugins")
+        result: dict[str, Any] = {
+            "studio": studio_plugins,
+            "offline": bool(studio_plugins.get("offline")) if isinstance(studio_plugins, dict) else False,
+        }
+        if not include_live:
+            return result
+        if isinstance(studio_plugins, dict) and studio_plugins.get("offline"):
+            result["live_installed"] = None
+            return result
+        live_data = None
+        live_error = None
+        for ep in ("/comfy/native/v2/customnode/installed", "/comfy/native/customnode/installed"):
+            try:
+                live_data = self.request_json("GET", ep, unwrap_envelope=False)
+                result["live_source"] = ep.removeprefix("/comfy/native")
+                break
+            except StudioClientError as exc:
+                live_error = exc.to_dict()
+                if exc.status_code != 404:
+                    break
+        result["live_installed"] = live_data
+        if live_data is None and live_error is not None:
+            result["live_error"] = live_error
+        return result
+
+    def native_logs(self, *, tail: int = 200, raw: bool = False) -> dict[str, Any]:
+        tail_n = max(1, int(tail))
+        try:
+            payload = self.request_json("GET", "/comfy/native/internal/logs/raw", unwrap_envelope=False)
+            if isinstance(payload, dict) and isinstance(payload.get("entries"), list):
+                entries = payload["entries"]
+                all_lines: list[str] = []
+                for entry in entries:
+                    if isinstance(entry, dict):
+                        ts = str(entry.get("t") or "").strip()
+                        msg = str(entry.get("m") or "")
+                        for part in msg.splitlines() or [""]:
+                            all_lines.append(f"{ts} {part}".rstrip() if ts else part.rstrip())
+                    else:
+                        all_lines.append(str(entry).rstrip())
+                sliced = all_lines[-tail_n:]
+                out: dict[str, Any] = {
+                    "source": "/internal/logs/raw",
+                    "total_lines": len(all_lines),
+                    "returned_lines": len(sliced),
+                    "lines": sliced,
+                }
+                if raw:
+                    out["entries"] = entries[-tail_n:]
+                return out
+        except StudioClientError as exc:
+            if exc.status_code not in {404, 405}:
+                raise
+        blob, _ = self.request_bytes("GET", "/comfy/native/internal/logs")
+        text = blob.decode("utf-8", errors="replace")
+        all_lines = text.splitlines()
+        sliced = all_lines[-tail_n:]
+        return {
+            "source": "/internal/logs",
+            "total_lines": len(all_lines),
+            "returned_lines": len(sliced),
+            "lines": sliced,
+        }
+
+    def native_queue(self) -> dict[str, Any]:
+        return self.request_json("GET", "/comfy/native/queue", unwrap_envelope=False)
+
+    def native_queue_update(self, *, clear: bool = False, delete_ids: list[str] | None = None) -> dict[str, Any]:
+        body: dict[str, Any] = {}
+        if clear:
+            body["clear"] = True
+        if delete_ids:
+            body["delete"] = list(delete_ids)
+        if not body:
+            raise StudioClientError("队列更新需要提供 clear=True 或 delete_ids", code="CLI_INPUT")
+        return self.request_json("POST", "/comfy/native/queue", json_body=body, unwrap_envelope=False)
+
+    def native_interrupt(self, prompt_id: str | None = None) -> dict[str, Any]:
+        body = {"prompt_id": prompt_id} if prompt_id else {}
+        return self.request_json("POST", "/comfy/native/interrupt", json_body=body, unwrap_envelope=False)
+
+    def native_prompt(
+        self,
+        graph: dict[str, Any],
+        *,
+        client_id: str | None = None,
+        timeout: float = 120.0,
+    ) -> dict[str, Any]:
         body: dict[str, Any] = {"prompt": graph}
         if client_id:
             body["client_id"] = client_id
-        return self.request_json("POST", "/comfy/native/prompt", json_body=body, unwrap_envelope=False)
+        return self.request_json(
+            "POST",
+            "/comfy/native/prompt",
+            json_body=body,
+            unwrap_envelope=False,
+            timeout=timeout,
+        )
 
-    def native_history(self, prompt_id: str) -> dict[str, Any]:
-        return self.request_json("GET", f"/comfy/native/history/{prompt_id}", unwrap_envelope=False)
+    def native_history(self, prompt_id: str | None = None, *, max_items: int | None = None) -> dict[str, Any]:
+        if prompt_id:
+            return self.request_json("GET", f"/comfy/native/history/{prompt_id}", unwrap_envelope=False)
+        params = {"max_items": int(max_items)} if max_items is not None else None
+        return self.request_json("GET", "/comfy/native/history", params=params, unwrap_envelope=False)
 
     def native_view(self, filename: str, *, subfolder: str = "", file_type: str = "output") -> tuple[bytes, str]:
         return self.request_bytes(
@@ -394,20 +704,37 @@ class StudioClient:
             params={"filename": filename, "subfolder": subfolder, "type": file_type},
         )
 
-    def native_run(
+    def _inspect_queue_position(self, prompt_id: str) -> dict[str, Any]:
+        try:
+            q = self.native_queue()
+        except StudioClientError:
+            return {"state": "running"}
+        running = q.get("queue_running") if isinstance(q, dict) and isinstance(q.get("queue_running"), list) else []
+        pending = q.get("queue_pending") if isinstance(q, dict) and isinstance(q.get("queue_pending"), list) else []
+        running_ids = [item[1] for item in running if isinstance(item, list) and len(item) >= 2]
+        pending_ids = [item[1] for item in pending if isinstance(item, list) and len(item) >= 2]
+        if prompt_id in running_ids:
+            return {"state": "running", "queue_running": len(running), "queue_pending": len(pending)}
+        if prompt_id in pending_ids:
+            return {
+                "state": "queued",
+                "queue_position": pending_ids.index(prompt_id) + 1,
+                "queue_running": len(running),
+                "queue_pending": len(pending),
+            }
+        return {"state": "waiting", "queue_running": len(running), "queue_pending": len(pending)}
+
+    def native_wait(
         self,
-        graph: dict[str, Any],
+        prompt_id: str,
         *,
         out_dir: str | Path | None = None,
         timeout: float = 600.0,
         poll_interval: float = 2.0,
         on_progress: Callable[[dict[str, Any]], None] | None = None,
     ) -> dict[str, Any]:
-        submitted = self.native_prompt(graph)
-        prompt_id = submitted.get("prompt_id")
-        if not prompt_id:
-            raise StudioClientError("原生 ComfyUI 未返回 prompt_id", detail=submitted)
-        deadline = time.monotonic() + timeout
+        started = time.monotonic()
+        deadline = started + timeout
         entry = None
         while True:
             hist = self.native_history(prompt_id)
@@ -415,7 +742,8 @@ class StudioClient:
                 entry = hist[prompt_id]
                 break
             if on_progress:
-                on_progress({"prompt_id": prompt_id, "state": "running"})
+                q_info = self._inspect_queue_position(prompt_id)
+                on_progress({"prompt_id": prompt_id, "elapsed_s": round(time.monotonic() - started, 1), **q_info})
             if time.monotonic() >= deadline:
                 raise StudioClientError(
                     f"等待原生任务 {prompt_id} 完成超时",
@@ -471,6 +799,27 @@ class StudioClient:
             "saved_paths": saved_paths,
         }
 
+    def native_run(
+        self,
+        graph: dict[str, Any],
+        *,
+        out_dir: str | Path | None = None,
+        timeout: float = 600.0,
+        poll_interval: float = 2.0,
+        on_progress: Callable[[dict[str, Any]], None] | None = None,
+    ) -> dict[str, Any]:
+        submitted = self.native_prompt(graph)
+        prompt_id = submitted.get("prompt_id")
+        if not prompt_id:
+            raise StudioClientError("原生 ComfyUI 未返回 prompt_id", detail=submitted)
+        return self.native_wait(
+            str(prompt_id),
+            out_dir=out_dir,
+            timeout=timeout,
+            poll_interval=poll_interval,
+            on_progress=on_progress,
+        )
+
     # ── Native SillyTavern API (M3, High-Frequency) ──────────────────────────
 
     def native_api_settings(self) -> dict[str, Any]:
@@ -511,11 +860,18 @@ class StudioClient:
         out_dir: str | Path | None = None,
         timeout: float = 600.0,
         poll_interval: float = 2.0,
+        on_progress: Callable[[dict[str, Any]], None] | None = None,
     ) -> dict[str, Any]:
         concrete = substitute_st_placeholders(
             template_graph, prompt=prompt, negative=negative, seed=seed, width=width, height=height
         )
-        return self.native_run(concrete, out_dir=out_dir, timeout=timeout, poll_interval=poll_interval)
+        return self.native_run(
+            concrete,
+            out_dir=out_dir,
+            timeout=timeout,
+            poll_interval=poll_interval,
+            on_progress=on_progress,
+        )
 
     # ── Creation Workflows (M4) ──────────────────────────────────────────────
 

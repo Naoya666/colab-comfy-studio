@@ -65,16 +65,31 @@ Always validate the workflow in Native ComfyUI first before attempting Creation 
    ```bash
    uv run ccs native start --gpu L4 --storage local --wait
    ```
-2. Prepare workflow models onto the native instance's local SSD:
+2. Prepare workflow models onto the native instance's local SSD (accepts local canvas/API JSON or `--ref comfy:<name>.json`):
    ```bash
    uv run ccs native prep <workflow-api.json> --wait
    ```
-3. Run the workflow with a **fixed seed** to produce a visual baseline and save outputs locally:
+3. Run the workflow with a **fixed seed** to produce a visual baseline and save outputs locally (or pass `--prep` to combine prep + run in one command):
    ```bash
    uv run ccs native run <workflow-api.json> --out ./tmp-onboarding/native-baseline
    ```
+   - If a long cold-load times out, resume waiting with the returned `prompt_id` instead of re-submitting:
+     ```bash
+     uv run ccs native wait <prompt_id> --out ./tmp-onboarding/native-baseline
+     ```
    - Inspect the generated image(s) visually (read the local PNG) to confirm no black frames, NaN artifacts, or broken wiring.
-   - If execution fails, inspect `errors` (missing custom nodes, bad model path, OOM) and fix before proceeding.
+   - If execution fails or behaves unexpectedly, inspect queue/plugins/logs without SSH:
+     ```bash
+     uv run ccs native plugins
+     uv run ccs native logs --tail 200
+     uv run ccs native queue
+     ```
+   - To deliver or update a ComfyUI sidebar canvas workflow on Drive and verify its readback SHA-256:
+     ```bash
+     uv run ccs native workflows list --refresh
+     uv run ccs native workflows push <canvas.json> --name <name>.json --overwrite
+     uv run ccs native workflows pull <name>.json -o ./tmp-onboarding/readback.json
+     ```
 4. Generate the **Native Relay SillyTavern API template** (supports `%prompt%`, `%negative_prompt%`, `%seed%`, `%width%`, `%height%`, `%nl%`):
    ```bash
    uv run ccs native-api template <workflow-api.json> -o ./tmp-onboarding/<name>-native-st.json

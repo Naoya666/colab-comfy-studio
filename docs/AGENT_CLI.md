@@ -42,7 +42,8 @@ uv run ccs status
 | 全局预检 | `uv run ccs status` |
 | M1 模型盘点与去重 | `uv run ccs models inspect wf.json`、`models search <词>`、`models resolve <url>` |
 | M2 模型入库 | `uv run ccs models add --url <url> --type loras --wait` |
-| M3 原生跑通 | `uv run ccs native start --gpu L4 --storage local --wait`、`native prep wf.json --wait`、`native run wf.json --out ./out` |
+| M3 原生跑通 | `uv run ccs native start --gpu L4 --storage local --wait`、`native prep wf.json --wait`（或 `--ref comfy:demo.json`）、`native run wf.json --prep --out ./out` |
+| M3 原生工作流与续等/排障 | `native workflows list/pull/push`、`native wait <prompt_id> --out ./out`、`native queue`、`native interrupt`、`native plugins`、`native logs --tail 200` |
 | M3 原生中继酒馆 API | `uv run ccs native-api template wf.json -o st-native.json`、`native-api check st-native.json`、`native-api test st-native.json --out ./out` |
 | M4 创作模式脚手架 | `uv run ccs workflow scaffold wf.json --from-native --key my-wf --model-id my-model -o draft.json` |
 | M4 草稿迭代与发布 | `uv run ccs workflow upsert draft.json`、`workflow review <id>`、`workflow smoke <id> --gpu L4 --wait --out ./smoke`、`workflow publish <id> --smoke-job <job_id>` |

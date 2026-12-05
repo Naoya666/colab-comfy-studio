@@ -57,14 +57,22 @@ Use Native ComfyUI when running a raw ComfyUI API JSON (including arbitrary cust
    ```bash
    uv run ccs native start --gpu L4 --storage local --wait
    ```
-2. Ensure workflow models exist on local SSD:
+2. Ensure workflow models exist on local SSD (accepts local JSON or `--ref comfy:<name>.json`, or pass `--prep` directly to `native run`):
    ```bash
    uv run ccs native prep <workflow.json> --wait
    ```
 3. Run either a concrete ComfyUI API graph or a SillyTavern placeholder template:
    ```bash
-   # Raw ComfyUI API JSON
-   uv run ccs native run <workflow-api.json> --out ./tmp-outputs/native/
+   # Raw ComfyUI API JSON (add --prep to prepare local models first)
+   uv run ccs native run <workflow-api.json> --prep --out ./tmp-outputs/native/
+
+   # Resume waiting if a long cold-load timed out
+   uv run ccs native wait <prompt_id> --out ./tmp-outputs/native/
+
+   # Inspect queue / logs / plugins if troubleshooting
+   uv run ccs native queue
+   uv run ccs native logs --tail 200
+   uv run ccs native plugins
 
    # SillyTavern placeholder JSON (%prompt%, %negative_prompt%, %seed%, %width%, %height%)
    uv run ccs native-api test <st-native.json> \

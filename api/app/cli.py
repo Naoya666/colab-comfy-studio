@@ -12,10 +12,17 @@ import json
 import os
 import re
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
-from .agent_client import StudioClient, StudioClientError, load_json_file, substitute_st_placeholders
+from .agent_client import (
+    StudioClient,
+    StudioClientError,
+    load_json_file,
+    parse_workflow_ref,
+    substitute_st_placeholders,
+)
 
 CONFIG_PATH = Path.home() / ".config" / "colab-comfy-studio" / "cli.json"
 _STEM_CLEAN_RE = re.compile(r"[^a-z0-9]+")
@@ -23,6 +30,121 @@ _STEM_CLEAN_RE = re.compile(r"[^a-z0-9]+")
 
 def _stderr(msg: str) -> None:
     print(msg, file=sys.stderr, flush=True)
+
+
+def _format_bytes(num: Any) -> str:
+    if not isinstance(num, (int, float)) or isinstance(num, bool) or num < 0:
+        return "?"
+    units = ("B", "KB", "MB", "GB", "TB")
+    val = float(num)
+    for unit in units:
+        if val < 1024.0 or unit == units[-1]:
+            return f"{val:.1f} {unit}" if unit != "B" else f"{int(val)} B"
+        val /= 1024.0
+    return f"{val:.1f} TB"
+
+
+class _ThrottledProgress:
+    """Emit stderr progress lines on state changes or after min_interval seconds."""
+
+    def __init__(self, *, min_interval: float = 10.0):
+        self.min_interval = min_interval
+        self._last_sig: Any = None
+        self._last_emit: float = 0.0
+
+    def emit(self, signature: Any, message: str, *, force: bool = False) -> None:
+        now = time.monotonic()
+        if force or signature != self._last_sig or (now - self._last_emit) >= self.min_interval:
+            _stderr(message)
+            self._last_sig = signature
+            self._last_emit = now
+
+
+def _make_native_start_logger() -> Any:
+    printer = _ThrottledProgress(min_interval=10.0)
+
+    def _log(s: dict[str, Any]) -> None:
+        job = s.get("job") if isinstance(s.get("job"), dict) else {}
+        ready = bool(s.get("ready"))
+        state = s.get("state") or job.get("state")
+        stage = s.get("stage") or job.get("stage")
+        gpu = s.get("gpu_reported")
+        sig = (ready, state, stage, gpu)
+        parts = [f"ready={ready}", f"state={state}"]
+        if stage:
+            parts.append(f"stage={stage}")
+        if gpu:
+            parts.append(f"gpu={gpu}")
+        printer.emit(sig, f"[native] {' '.join(parts)}", force=ready or state in {"failed", "cancelled"})
+
+    return _log
+
+
+def _make_native_prep_logger(ident: str) -> Any:
+    printer = _ThrottledProgress(min_interval=10.0)
+    short = str(ident)[:8]
+
+    def _log(s: dict[str, Any]) -> None:
+        state = s.get("state")
+        models = s.get("models") if isinstance(s.get("models"), list) else []
+        total_cnt = len(models)
+        ready_cnt = sum(1 for m in models if isinstance(m, dict) and m.get("state") == "ready")
+        failed_cnt = sum(1 for m in models if isinstance(m, dict) and m.get("state") == "failed")
+        skipped_cnt = sum(1 for m in models if isinstance(m, dict) and m.get("state") == "skipped_disk_limit")
+        active = [m for m in models if isinstance(m, dict) and m.get("state") == "downloading"]
+
+        active_desc: list[str] = []
+        pct_buckets: list[tuple[str, int]] = []
+        for item in active[:3]:
+            fname = Path(str(item.get("name") or "?")).name
+            done_b = item.get("bytes")
+            tot_b = item.get("total")
+            if isinstance(done_b, (int, float)) and isinstance(tot_b, (int, float)) and tot_b > 0:
+                pct = int(min(100, (done_b / tot_b) * 100))
+                pct_buckets.append((fname, pct // 5))
+                active_desc.append(f"{fname} {_format_bytes(done_b)}/{_format_bytes(tot_b)} ({pct}%)")
+            else:
+                pct_buckets.append((fname, -1))
+                active_desc.append(fname)
+        if len(active) > 3:
+            active_desc.append(f"+{len(active) - 3} more")
+
+        summary = [f"state={state}"]
+        if total_cnt:
+            summary.append(f"ready={ready_cnt}/{total_cnt}")
+        if failed_cnt:
+            summary.append(f"failed={failed_cnt}")
+        if skipped_cnt:
+            summary.append(f"disk_skipped={skipped_cnt}")
+        line = f"[native-prep {short}] {' '.join(summary)}"
+        if active_desc:
+            line += " | downloading: " + ", ".join(active_desc)
+        sig = (state, ready_cnt, failed_cnt, skipped_cnt, tuple(pct_buckets))
+        printer.emit(sig, line, force=state in {"ready", "completed", "failed", "cancelled", "partial_disk_limit"})
+
+    return _log
+
+
+def _make_native_run_logger(prefix: str = "native-run") -> Any:
+    printer = _ThrottledProgress(min_interval=10.0)
+
+    def _log(p: dict[str, Any]) -> None:
+        pid = str(p.get("prompt_id") or "")[:8]
+        state = p.get("state") or "running"
+        pos = p.get("queue_position")
+        pending = p.get("queue_pending")
+        elapsed = p.get("elapsed_s")
+        parts = [f"state={state}"]
+        if pos is not None:
+            parts.append(f"pos={pos}")
+        if pending is not None and state == "queued":
+            parts.append(f"pending={pending}")
+        if elapsed is not None:
+            parts.append(f"elapsed={int(elapsed)}s")
+        sig = (state, pos)
+        printer.emit(sig, f"[{prefix} {pid}] {' '.join(parts)}")
+
+    return _log
 
 
 def _emit(data: Any, *, compact: bool = False) -> None:
@@ -233,7 +355,13 @@ def _cmd_status(client: StudioClient, _args: argparse.Namespace) -> Any:
         "storage": settings_data.get("storage"),
         "usage": usage_summary,
         "native": {
-            "active": native_st.get("active"),
+            "active": bool(
+                native_st.get("instance_id")
+                or native_st.get("ready")
+                or native_st.get("state") not in {None, "stopped", "deleted"}
+            ),
+            "state": native_st.get("state"),
+            "stage": native_st.get("stage"),
             "ready": native_st.get("ready"),
             "instance_id": native_st.get("instance_id"),
             "gpu_reported": native_st.get("gpu_reported"),
@@ -337,6 +465,21 @@ def _cmd_models(client: StudioClient, args: argparse.Namespace) -> Any:
     raise StudioClientError("未知的 models 子命令")
 
 
+def _build_native_prep_payload(workflow_path: str | None, ref: str | None) -> dict[str, Any]:
+    if bool(workflow_path) == bool(ref):
+        raise StudioClientError("请提供本地工作流文件路径，或使用 --ref comfy:<name>.json（二选一）", code="CLI_INPUT")
+    if ref:
+        return {"workflow_ref": parse_workflow_ref(ref)}
+    raw = load_json_file(str(workflow_path))
+    if (
+        isinstance(raw, dict)
+        and set(raw).issubset({"workflow", "workflow_ref", "dependencies"})
+        and ("workflow" in raw) != ("workflow_ref" in raw)
+    ):
+        return raw
+    return {"workflow": raw}
+
+
 def _cmd_native(client: StudioClient, args: argparse.Namespace) -> Any:
     sub = args.native_cmd
     if sub == "status":
@@ -346,7 +489,7 @@ def _cmd_native(client: StudioClient, args: argparse.Namespace) -> Any:
     if sub == "start":
         payload: dict[str, Any] = {}
         if args.gpu:
-            payload["compute_spec"] = _gpu_spec(args.gpu)
+            payload["spec"] = _gpu_spec(args.gpu)
         if args.account_id:
             payload["account_id"] = args.account_id
         if args.storage:
@@ -357,23 +500,50 @@ def _cmd_native(client: StudioClient, args: argparse.Namespace) -> Any:
             payload["max_runtime_minutes"] = args.max_minutes
         started = client.native_start(payload)
         if args.wait:
-            def _log(s: dict[str, Any]) -> None:
-                job = s.get("job") or {}
-                _stderr(f"[native] ready={s.get('ready')} stage={job.get('stage') or job.get('state')}")
-            ready = client.wait_native_ready(timeout=args.timeout, on_progress=_log)
+            ready = client.wait_native_ready(timeout=args.timeout, on_progress=_make_native_start_logger())
             return {"started": started, "status": ready}
         return started
     if sub == "prep":
-        raw = load_json_file(args.workflow)
-        payload = raw if isinstance(raw, dict) and ("workflow" in raw or "prompt" in raw) else {"prompt": raw}
+        payload = _build_native_prep_payload(args.workflow, args.ref)
         started = client.native_prep_models(payload)
         ident = started.get("id") or started.get("job_id")
         if args.wait and ident:
-            def _log(s: dict[str, Any]) -> None:
-                _stderr(f"[native-prep {str(ident)[:8]}] state={s.get('state')}")
-            final = client.wait_native_prep(str(ident), timeout=args.timeout, on_progress=_log)
+            final = client.wait_native_prep(
+                str(ident),
+                timeout=args.timeout,
+                on_progress=_make_native_prep_logger(str(ident)),
+            )
             return {"started": started, "final": final}
         return started
+    if sub == "workflows":
+        wf_sub = args.native_workflows_cmd
+        if wf_sub == "list":
+            return client.native_workflows_list(refresh=args.refresh)
+        if wf_sub == "pull":
+            raw_bytes, meta = client.native_workflows_pull(args.name)
+            if args.out:
+                out_path = Path(args.out)
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                out_path.write_bytes(raw_bytes)
+                return {**meta, "saved_to": str(out_path.resolve())}
+            try:
+                content: Any = json.loads(raw_bytes.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError):
+                content = raw_bytes.decode("utf-8", errors="replace")
+            return {**meta, "workflow": content}
+        if wf_sub == "push":
+            src_path = Path(args.file)
+            if not src_path.is_file():
+                raise StudioClientError(f"本地工作流文件不存在：{src_path}", code="FILE_NOT_FOUND")
+            target_name = args.name or src_path.name
+            return client.native_workflows_push(
+                target_name,
+                src_path.read_bytes(),
+                overwrite=args.overwrite,
+                refresh=not args.no_refresh,
+                via_userdata=args.userdata,
+            )
+        raise StudioClientError("未知的 native workflows 子命令")
     if sub == "object-info":
         data = client.native_object_info(node=args.node)
         if args.out:
@@ -382,14 +552,77 @@ def _cmd_native(client: StudioClient, args: argparse.Namespace) -> Any:
             out_path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
             return {"saved_to": str(out_path.resolve()), "node_count": len(data) if isinstance(data, dict) else 0}
         return data
+    if sub == "plugins":
+        return client.native_plugins(include_live=not args.no_live)
+    if sub == "logs":
+        return client.native_logs(tail=args.tail, raw=args.raw)
+    if sub == "queue":
+        if args.clear or args.delete:
+            action = client.native_queue_update(clear=args.clear, delete_ids=args.delete)
+            return {"updated": True, "response": action, "queue": client.native_queue()}
+        q = client.native_queue()
+        running = q.get("queue_running") if isinstance(q, dict) and isinstance(q.get("queue_running"), list) else []
+        pending = q.get("queue_pending") if isinstance(q, dict) and isinstance(q.get("queue_pending"), list) else []
+        return {
+            "running_count": len(running),
+            "pending_count": len(pending),
+            "running_prompt_ids": [item[1] for item in running if isinstance(item, list) and len(item) >= 2],
+            "pending_prompt_ids": [item[1] for item in pending if isinstance(item, list) and len(item) >= 2],
+            "raw": q,
+        }
+    if sub == "interrupt":
+        return client.native_interrupt(prompt_id=args.prompt_id)
+    if sub == "history":
+        return client.native_history(args.prompt_id, max_items=args.max_items)
+    if sub == "wait":
+        return client.native_wait(
+            args.prompt_id,
+            out_dir=args.out,
+            timeout=args.timeout,
+            on_progress=_make_native_run_logger("native-wait"),
+        )
     if sub == "free-memory":
         return client.native_free_memory()
     if sub == "restart":
-        return client.native_restart()
+        return client.native_restart(instance_id=args.instance_id)
     if sub == "run":
         raw = load_json_file(args.workflow)
         graph = raw["prompt"] if isinstance(raw, dict) and isinstance(raw.get("prompt"), dict) else raw
-        return client.native_run(graph, out_dir=args.out, timeout=args.timeout)
+        prep_result: dict[str, Any] | None = None
+        if args.prep:
+            try:
+                started_prep = client.native_prep_models({"workflow": graph})
+                prep_id = started_prep.get("id") or started_prep.get("job_id")
+                if prep_id:
+                    final_prep = client.wait_native_prep(
+                        str(prep_id),
+                        timeout=args.prep_timeout,
+                        on_progress=_make_native_prep_logger(str(prep_id)),
+                    )
+                    prep_result = {"started": started_prep, "final": final_prep}
+                    if final_prep.get("state") not in {"ready", "completed"}:
+                        raise StudioClientError(
+                            final_prep.get("message") or f"原生模型预热未就绪：{final_prep.get('state')}",
+                            code="NATIVE_PREP_FAILED",
+                            detail=final_prep,
+                        )
+                else:
+                    prep_result = {"started": started_prep}
+            except StudioClientError as exc:
+                if exc.code == "NATIVE_NOT_LOCAL":
+                    _stderr("[native-prep] skipped (drive_mount mode)")
+                    prep_result = {"skipped": True, "reason": "drive_mount"}
+                else:
+                    raise
+        run_res = client.native_run(
+            graph,
+            out_dir=args.out,
+            timeout=args.timeout,
+            on_progress=_make_native_run_logger("native-run"),
+        )
+        if prep_result is not None:
+            return {**run_res, "prep": prep_result}
+        return run_res
     raise StudioClientError("未知的 native 子命令")
 
 
@@ -441,6 +674,7 @@ def _cmd_native_api(client: StudioClient, args: argparse.Namespace) -> Any:
             height=args.height,
             out_dir=args.out,
             timeout=args.timeout,
+            on_progress=_make_native_run_logger("native-api-test"),
         )
     raise StudioClientError("未知的 native-api 子命令")
 
@@ -754,16 +988,52 @@ def build_parser() -> argparse.ArgumentParser:
     p_ns.add_argument("--wait", action="store_true")
     p_ns.add_argument("--timeout", type=float, default=600.0)
     p_np = n_sub.add_parser("prep", help="Prepare workflow models onto native local SSD")
-    p_np.add_argument("workflow")
+    p_np.add_argument("workflow", nargs="?", help="Path to local workflow JSON (canvas or API)")
+    p_np.add_argument("--ref", help="Drive workflow reference (e.g. comfy:demo.json or warmup:demo.json)")
     p_np.add_argument("--wait", action="store_true")
     p_np.add_argument("--timeout", type=float, default=900.0)
+
+    p_nw = n_sub.add_parser("workflows", help="List, pull, and push ComfyUI userdata/Drive workflows")
+    nw_sub = p_nw.add_subparsers(dest="native_workflows_cmd", required=True)
+    p_nwl = nw_sub.add_parser("list", help="List saved native ComfyUI workflows")
+    p_nwl.add_argument("--refresh", action="store_true", help="Refresh rclone VFS cache before listing")
+    p_nwpull = nw_sub.add_parser("pull", help="Pull a workflow JSON from ComfyUI userdata/workflows")
+    p_nwpull.add_argument("name", help="Workflow relative path (e.g. demo.json or folder/demo.json)")
+    p_nwpull.add_argument("-o", "--out", help="Write raw workflow bytes to local file")
+    p_nwpush = nw_sub.add_parser("push", help="Push a local workflow JSON to ComfyUI workflows and verify SHA-256")
+    p_nwpush.add_argument("file", help="Path to local workflow JSON file")
+    p_nwpush.add_argument("--name", help="Remote workflow name/path (default: local filename)")
+    p_nwpush.add_argument("--overwrite", action="store_true", help="Overwrite if target workflow already exists")
+    p_nwpush.add_argument("--no-refresh", action="store_true", help="Skip post-push workflow list refresh")
+    p_nwpush.add_argument("--userdata", action="store_true", help="Write directly to /comfy/native/userdata")
+
     p_noi = n_sub.add_parser("object-info", help="Fetch live /object_info from native ComfyUI")
     p_noi.add_argument("--node")
     p_noi.add_argument("-o", "--out")
+    p_npl = n_sub.add_parser("plugins", help="List persisted Studio plugins and live ComfyUI-Manager extensions")
+    p_npl.add_argument("--no-live", action="store_true", help="Skip live /v2/customnode/installed query")
+    p_nlog = n_sub.add_parser("logs", help="Tail recent ComfyUI runtime logs via /internal/logs/raw")
+    p_nlog.add_argument("--tail", type=int, default=200, help="Number of trailing lines to return (default: 200)")
+    p_nlog.add_argument("--raw", action="store_true", help="Include raw structured log entries")
+    p_nq = n_sub.add_parser("queue", help="Inspect, delete items from, or clear the native ComfyUI queue")
+    p_nq.add_argument("--clear", action="store_true", help="Clear pending queue items")
+    p_nq.add_argument("--delete", nargs="+", help="Delete specific prompt IDs from pending queue")
+    p_nint = n_sub.add_parser("interrupt", help="Interrupt the currently executing native ComfyUI prompt")
+    p_nint.add_argument("--prompt-id", help="Optional specific prompt_id to interrupt")
+    p_nhist = n_sub.add_parser("history", help="Inspect native ComfyUI execution history")
+    p_nhist.add_argument("prompt_id", nargs="?", help="Optional specific prompt_id")
+    p_nhist.add_argument("--max-items", type=int, help="Max history items when listing all")
+    p_nwait = n_sub.add_parser("wait", help="Resume waiting on an existing prompt_id and download outputs")
+    p_nwait.add_argument("prompt_id")
+    p_nwait.add_argument("--out")
+    p_nwait.add_argument("--timeout", type=float, default=600.0)
     n_sub.add_parser("free-memory", help="Free VRAM and node cache on native ComfyUI")
-    n_sub.add_parser("restart", help="Restart ComfyUI process on active native instance")
+    p_nres = n_sub.add_parser("restart", help="Restart ComfyUI process on active native instance")
+    p_nres.add_argument("--instance-id", help="Optional instance ID (auto-detected from native status if omitted)")
     p_nr = n_sub.add_parser("run", help="Run an API graph on native ComfyUI and download outputs")
     p_nr.add_argument("workflow")
+    p_nr.add_argument("--prep", action="store_true", help="Prepare models on local SSD before submitting prompt")
+    p_nr.add_argument("--prep-timeout", type=float, default=900.0, help="Timeout for --prep stage (default: 900s)")
     p_nr.add_argument("--out")
     p_nr.add_argument("--timeout", type=float, default=600.0)
 
