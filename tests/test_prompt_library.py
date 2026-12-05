@@ -1,0 +1,254 @@
+"""Tests for prompt dictionary, favorites, PoseWear, Danbooru helpers, Wildcards, and job expansion."""
+
+from __future__ import annotations
+
+import uuid
+
+from app.config import settings
+from app.db import Store
+from app.main import app
+from app.prompt_library import (
+    POSEWEAR_ALLOWED_HOSTS,
+    expand_wildcards_in_text,
+    resolve_proxy_url,
+    validate_proxy_image_url,
+    write_cached_image,
+)
+from fastapi.testclient import TestClient
+
+from tests.studio_auth import issue_test_studio_session
+
+
+def _client_and_headers(tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, "session_secret", "test-prompt-lib-session-secret")
+    monkeypatch.setattr(settings, "studio_password", "test-pass")
+    store = Store(f"sqlite:///{tmp_path / 'prompt_lib.db'}")
+    app.state.store = store
+    token = issue_test_studio_session(store, "owner", "admin")
+    client = TestClient(app)
+    headers = {"Authorization": f"Bearer {token}"}
+    return client, headers, store
+
+
+def test_suggest_and_translate_bilingual(tmp_path, monkeypatch):
+    client, headers, store = _client_and_headers(tmp_path, monkeypatch)
+    try:
+        r = client.post("/api/prompt-library/suggest", json={"keyword": "1gir", "limit": 10}, headers=headers)
+        assert r.status_code == 200
+        items = r.json()["data"]["items"]
+        assert any(it["tag"] == "1girl" for it in items)
+
+        # Chinese query match
+        r_zh = client.post("/api/prompt-library/suggest", json={"keyword": "女仆", "limit": 10}, headers=headers)
+        assert r_zh.status_code == 200
+        assert len(r_zh.json()["data"]["items"]) > 0
+
+        # Artists-only filter (used by Anima @ autocomplete)
+        r_art = client.post(
+            "/api/prompt-library/suggest",
+            json={"keyword": "cilor", "limit": 10, "artists_only": True},
+            headers=headers,
+        )
+        assert r_art.status_code == 200
+        art_items = r_art.json()["data"]["items"]
+        assert len(art_items) > 0
+        assert all(it["category"] == 1 for it in art_items)
+
+        # Batch offline translate
+        r_tr = client.post(
+            "/api/prompt-library/translate",
+            json={"tags": ["1girl", "long hair", "@ciloranko"]},
+            headers=headers,
+        )
+        assert r_tr.status_code == 200
+        tr = r_tr.json()["data"]["translations"]
+        assert tr["1girl"]
+        assert tr["long hair"]
+    finally:
+        store.engine.dispose()
+
+
+def test_favorites_and_meta_crud(tmp_path, monkeypatch):
+    client, headers, store = _client_and_headers(tmp_path, monkeypatch)
+    try:
+        r_add = client.post(
+            "/api/prompt-library/favorites",
+            json={"text": "cinematic rim light", "category": "打光收藏", "zh": "电影轮廓光"},
+            headers=headers,
+        )
+        assert r_add.status_code == 200
+        assert any(it["text"] == "cinematic rim light" for it in r_add.json()["data"]["items"])
+
+        r_meta = client.post(
+            "/api/prompt-library/meta",
+            json={"categories": ["打光收藏", "空分类"]},
+            headers=headers,
+        )
+        assert r_meta.status_code == 200
+        assert "空分类" in r_meta.json()["data"]["categories"]
+
+        r_del_cat = client.post(
+            "/api/prompt-library/favorites/delete-category",
+            json={"category": "打光收藏"},
+            headers=headers,
+        )
+        assert r_del_cat.status_code == 200
+        assert not any(it["category"] == "打光收藏" for it in r_del_cat.json()["data"]["items"])
+        assert "打光收藏" not in r_del_cat.json()["data"]["meta"]["categories"]
+    finally:
+        store.engine.dispose()
+
+
+def test_posewear_meta_list_and_blindbox_draw(tmp_path, monkeypatch):
+    client, headers, store = _client_and_headers(tmp_path, monkeypatch)
+    try:
+        r_meta = client.get("/api/prompt-library/posewear/meta", headers=headers)
+        assert r_meta.status_code == 200
+        catalogs = r_meta.json()["data"]["catalogs"]
+        keys = {c["key"]: c for c in catalogs}
+        assert len(catalogs) == 19
+        assert keys["characters"]["booru_specific"] is True
+        assert keys["danbooru_dict"]["booru_specific"] is True
+        assert keys["poses"]["booru_specific"] is False
+        assert keys["poses"]["total"] >= 200
+
+        r_list = client.get(
+            "/api/prompt-library/posewear/list?catalog=poses&adult=safe&page=1&limit=10",
+            headers=headers,
+        )
+        assert r_list.status_code == 200
+        data = r_list.json()["data"]
+        assert len(data["items"]) > 0
+        assert all(not it["adult"] for it in data["items"])
+        assert data["items"][0]["prompt"]
+
+        r_draw = client.get(
+            "/api/prompt-library/posewear/draw?slots=character,poses,outfit,scenes,lights&char_mode=oc&outfit=costumes",
+            headers=headers,
+        )
+        assert r_draw.status_code == 200
+        slots = r_draw.json()["data"]["slots"]
+        for k in ("character", "poses", "outfit", "scenes", "lights"):
+            assert k in slots
+            assert slots[k]["prompt"]
+    finally:
+        store.engine.dispose()
+
+
+def test_proxy_resolution_and_image_cache_and_ssrf_guard(tmp_path, monkeypatch):
+    monkeypatch.delenv("DANBOORU_PROXY_URL", raising=False)
+    monkeypatch.delenv("POSEWEAR_PROXY_URL", raising=False)
+    monkeypatch.delenv("PROMPT_LIBRARY_PROXY_URL", raising=False)
+    monkeypatch.delenv("HTTPS_PROXY", raising=False)
+    monkeypatch.delenv("HTTP_PROXY", raising=False)
+    assert resolve_proxy_url("danbooru") is None
+
+    monkeypatch.setenv("PROMPT_LIBRARY_PROXY_URL", "http://127.0.0.1:7890")
+    assert resolve_proxy_url("danbooru") == "http://127.0.0.1:7890"
+    assert resolve_proxy_url("posewear") == "http://127.0.0.1:7890"
+
+    monkeypatch.setenv("POSEWEAR_PROXY_URL", "socks5://127.0.0.1:1080")
+    assert resolve_proxy_url("posewear") == "socks5://127.0.0.1:1080"
+    assert resolve_proxy_url("danbooru") == "http://127.0.0.1:7890"
+
+    # SSRF allowlist rejects non-allowlisted hosts
+    try:
+        validate_proxy_image_url("https://example.com/a.png", POSEWEAR_ALLOWED_HOSTS)
+        raise AssertionError("expected ValueError")
+    except ValueError:
+        pass
+
+    # Cached image served offline without touching network
+    client, headers, store = _client_and_headers(tmp_path, monkeypatch)
+    sample_url = "https://pwimg.0vo.pro/p/t/full_single_P001_front.webp"
+    write_cached_image("posewear", sample_url, b"WEBP_FAKE_BYTES", "image/webp")
+    try:
+        r_bad = client.get("/api/prompt-library/posewear/image?url=https://evil.example/x.png", headers=headers)
+        assert r_bad.status_code == 400
+        r_ok = client.get(f"/api/prompt-library/posewear/image?url={sample_url}", headers=headers)
+        assert r_ok.status_code == 200
+        assert r_ok.content == b"WEBP_FAKE_BYTES"
+        assert r_ok.headers["content-type"].startswith("image/webp")
+    finally:
+        store.engine.dispose()
+
+
+def test_wildcards_crud_expansion_and_batch_job_admission(tmp_path, monkeypatch):
+    client, headers, store = _client_and_headers(tmp_path, monkeypatch)
+    try:
+        # 1. Create type & cards
+        assert client.post("/api/prompt-library/wildcards/types", json={"type": "打光"}, headers=headers).status_code == 200
+        assert client.post(
+            "/api/prompt-library/wildcards/cards",
+            json={"type": "打光", "name": "A黄昏", "tags": "golden hour, warm sunlight"},
+            headers=headers,
+        ).status_code == 200
+        assert client.post(
+            "/api/prompt-library/wildcards/cards",
+            json={"type": "打光", "name": "B霓虹", "tags": "neon lights, rainy night"},
+            headers=headers,
+        ).status_code == 200
+
+        # Upload & fetch cover
+        r_cov = client.post(
+            "/api/prompt-library/wildcards/打光/A黄昏/cover",
+            files={"file": ("cover.png", b"\x89PNG\r\n\x1a\nFAKE", "image/png")},
+            headers=headers,
+        )
+        assert r_cov.status_code == 200
+        cover_url = r_cov.json()["data"]["cover_url"]
+        r_get_cov = client.get(cover_url, headers=headers)
+        assert r_get_cov.status_code == 200
+        assert r_get_cov.content.startswith(b"\x89PNG")
+
+        # 2. Preview does not advance sequential state; Lora tags stay untouched
+        r_prev = client.post(
+            "/api/prompt-library/wildcards/preview",
+            json={"text": "<lora:test:0.8>, __打光/顺序__, <打光:A黄昏>"},
+            headers=headers,
+        )
+        assert r_prev.status_code == 200
+        expanded = r_prev.json()["data"]["expanded"]
+        assert "<lora:test:0.8>" in expanded
+        assert "golden hour, warm sunlight" in expanded
+
+        # 3. Direct sequential expansion advances cleanly across calls
+        t1, e1 = expand_wildcards_in_text("owner", "portrait, __打光/顺序__", advance_seq=True)
+        t2, e2 = expand_wildcards_in_text("owner", "portrait, __打光/顺序__", advance_seq=True)
+        assert t1 == "portrait, golden hour, warm sunlight"
+        assert t2 == "portrait, neon lights, rainy night"
+        assert len(e1) == 1 and len(e2) == 1
+
+        # 4. End-to-end batch job admission expands wildcards independently per job
+        projects = client.get("/api/gpu/projects", headers=headers).json()["data"]
+        workflows = client.get("/api/gpu/workflows", headers=headers).json()["data"]
+        mock_wf = next(w for w in workflows if w["model_id"].startswith("mock") or "mock" in w["workflow_key"])
+        project_id = projects[0]["id"]
+
+        job_payload = {
+            "project_id": project_id,
+            "model_id": mock_wf["model_id"],
+            "workflow_key": mock_wf["workflow_key"],
+            "workflow_version": mock_wf["workflow_version"],
+            "params": {"prompt": "1girl, __打光/顺序__"},
+            "asset_ids": [],
+            "execution_policy": {"provider": "mock", "max_runtime_minutes": 10},
+        }
+        r_batch = client.post(
+            "/api/gpu/batches",
+            json={"jobs": [job_payload, job_payload], "mode": "save"},
+            headers={**headers, "Idempotency-Key": f"wc-batch-{uuid.uuid4()}"},
+        )
+        assert r_batch.status_code == 202, r_batch.text
+        batch_id = r_batch.json()["data"]["id"]
+        r_status = client.get(f"/api/gpu/batches/{batch_id}", headers=headers)
+        assert r_status.status_code == 200
+        jobs = r_status.json()["data"]["jobs"]
+        assert len(jobs) == 2
+        prompts = [j["params"]["prompt"] for j in jobs]
+        assert prompts == [
+            "1girl, golden hour, warm sunlight",
+            "1girl, neon lights, rainy night",
+        ]
+    finally:
+        store.engine.dispose()

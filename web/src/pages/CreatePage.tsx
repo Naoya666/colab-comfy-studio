@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState, type Dispatch, type ReactNode, type SetStateAction } from 'react';
 import {
   Sparkles, Image as ImageIcon, Film, Layers, Pencil, SlidersHorizontal, Play, Monitor, Cloud,
-  ChevronRight, ChevronDown, Minus, Plus, X, Check, ArrowLeftRight, ScanText,
+  ChevronRight, ChevronDown, Minus, Plus, X, Check, ArrowLeftRight, ScanText, BookOpen, Puzzle,
 } from 'lucide-react';
 import type {
   GalleryAsset, GpuJob, GpuManifest, GpuModel, GpuPreset, GpuSettings, GpuSpecKey, GpuUsage, GpuWorkflow, Project, Provider,
@@ -18,6 +18,10 @@ import { FixedPromptPanel } from '../components/FixedPromptPanel';
 import { JsonPromptEditor } from '../components/JsonPromptEditor';
 import { PresetSelectorPanel } from '../components/PresetSelectorPanel';
 import { TagCapsuleEditor } from '../components/TagCapsuleEditor';
+import { PromptAutocompleteInput } from '../components/PromptAutocompleteInput';
+import { PromptLibraryModal } from '../components/PromptLibraryModal';
+import { PoseWearModal } from '../components/PoseWearModal';
+import { DanbooruModal } from '../components/DanbooruModal';
 import { ImageReverseModal, type ReverseApplyMode, type ReverseLaunchSource } from '../components/ImageReverseModal';
 import { ReferencePicker, supportsReferences } from '../components/ReferencePicker';
 import { RuntimeSelection, isAccountSelectable } from '../components/RuntimeSelection';
@@ -34,8 +38,10 @@ import { RUNTIME_HELP } from '../lib/labels';
 import { formatRateSourceTag } from '../lib/rate-format';
 import { useBodyScrollLock } from '../lib/modal-scroll-lock';
 import { workflowTitle, workflowUsage } from '../lib/workflow-copy';
+import { appendTagsToPrompt, detectWorkflowDialect, replacePromptWithTags } from '../lib/prompt-dialect';
 import { parameterList, parameterKey, cuNumber, shown } from '../lib/ui-helpers';
 import styles from '../gpu.module.css';
+import promptLibStyles from '../components/PromptLibraryModals.module.css';
 
 type Category = 'image' | 'video';
 export type RuntimeChoice = RuntimeSelectionValue;
@@ -155,6 +161,10 @@ export function CreatePanel({
 }) {
   const [pickerOpen, setPickerOpen] = useState(false);
   const [reverseOpen, setReverseOpen] = useState(false);
+  const [promptModal, setPromptModal] = useState<null | {
+    kind: 'library' | 'posewear' | 'danbooru';
+    target: 'positive' | 'negative';
+  }>(null);
   const [customSize, setCustomSize] = useState(false);
   const [deletingPreset, setDeletingPreset] = useState<GpuPreset | null>(null);
   const [runtimeExpanded, setRuntimeExpanded] = useState(false);
@@ -276,6 +286,42 @@ export function CreatePanel({
     return '';
   }, [draftReady, promptIsJson, promptValue, promptParam, fixedPrompts.positive, plist, promptKey, params]);
   const patch = (next: Record<string, unknown>) => setParams((current) => ({ ...current, ...next }));
+
+  const workflowDialect = useMemo(
+    () => detectWorkflowDialect(
+      activeWorkflow?.workflow_key,
+      activeWorkflow?.model_id,
+      activeWorkflow ? workflowTitle(activeWorkflow) : '',
+    ),
+    [activeWorkflow],
+  );
+
+  function applyPromptLibraryTags(
+    target: 'positive' | 'negative',
+    tags: string[],
+    mode: 'append' | 'replace',
+  ) {
+    const key = target === 'negative' && negativePromptKey ? negativePromptKey : promptKey;
+    const currentText = target === 'negative' && negativePromptKey ? negativePromptValue : promptValue;
+    const nextText = mode === 'replace'
+      ? replacePromptWithTags(tags)
+      : appendTagsToPrompt(currentText, tags);
+    patch({ [key]: nextText });
+  }
+
+  function applyArtistsToFixedPrompt(artists: string[]) {
+    if (!artists.length) return;
+    const cur = fixedPrompts.positive;
+    const nextText = appendTagsToPrompt(cur.text || '', artists);
+    onFixedPromptsChange({
+      ...fixedPrompts,
+      positive: {
+        ...cur,
+        enabled: true,
+        text: nextText,
+      },
+    });
+  }
 
   function applyReverse(text: string, mode: ReverseApplyMode) {
     if (!draftReady || !promptParam) return '请先选择已加载的创作工作流';
@@ -513,9 +559,83 @@ export function CreatePanel({
         <Card
           icon={<Pencil size={17} strokeWidth={1.6} aria-hidden />}
           title={promptIsJson ? '提示词 · 结构化 JSON' : '提示词'}
-          aside={<button className="button secondary small" type="button" disabled={!draftReady}
-            onClick={() => setReverseOpen(true)}><ScanText size={15} aria-hidden />图片反推</button>}
+          aside={(
+            <div className={promptLibStyles.promptToolbar}>
+              {!promptIsJson && (
+                <>
+                  <button
+                    className={promptLibStyles.promptActionBtn}
+                    type="button"
+                    disabled={!draftReady}
+                    onClick={() => setPromptModal({ kind: 'library', target: 'positive' })}
+                  >
+                    <BookOpen size={14} aria-hidden />
+                    词库 / 卡片
+                  </button>
+                  <button
+                    className={promptLibStyles.promptActionBtn}
+                    type="button"
+                    disabled={!draftReady}
+                    onClick={() => setPromptModal({ kind: 'posewear', target: 'positive' })}
+                  >
+                    <Puzzle size={14} aria-hidden />
+                    搭配 / 盲盒
+                  </button>
+                  <button
+                    className={promptLibStyles.promptActionBtn}
+                    type="button"
+                    disabled={!draftReady}
+                    onClick={() => setPromptModal({ kind: 'danbooru', target: 'positive' })}
+                  >
+                    <Sparkles size={14} aria-hidden />
+                    Danbooru
+                  </button>
+                </>
+              )}
+              <button
+                className="button secondary small"
+                type="button"
+                disabled={!draftReady}
+                onClick={() => setReverseOpen(true)}
+              >
+                <ScanText size={15} aria-hidden />
+                图片反推
+              </button>
+            </div>
+          )}
         >
+          {promptModal?.kind === 'library' && (
+            <PromptLibraryModal
+              targetLabel={promptModal.target === 'negative' ? '负面提示词' : '正面提示词'}
+              initialDialect={workflowDialect}
+              gallery={gallery}
+              onAppend={(tags) => applyPromptLibraryTags(promptModal.target, tags, 'append')}
+              onReplace={(tags) => applyPromptLibraryTags(promptModal.target, tags, 'replace')}
+              onClose={() => setPromptModal(null)}
+              onToast={onToast}
+            />
+          )}
+          {promptModal?.kind === 'posewear' && (
+            <PoseWearModal
+              targetLabel={promptModal.target === 'negative' ? '负面提示词' : '正面提示词'}
+              initialDialect={workflowDialect}
+              onAppend={(tags) => applyPromptLibraryTags(promptModal.target, tags, 'append')}
+              onReplace={(tags) => applyPromptLibraryTags(promptModal.target, tags, 'replace')}
+              onClose={() => setPromptModal(null)}
+              onToast={onToast}
+            />
+          )}
+          {promptModal?.kind === 'danbooru' && (
+            <DanbooruModal
+              targetLabel={promptModal.target === 'negative' ? '负面提示词' : '正面提示词'}
+              initialDialect={workflowDialect}
+              onAppend={(tags) => applyPromptLibraryTags(promptModal.target, tags, 'append')}
+              onReplace={(tags) => applyPromptLibraryTags(promptModal.target, tags, 'replace')}
+              onApplyArtistsToFixed={applyArtistsToFixedPrompt}
+              onClose={() => setPromptModal(null)}
+              onToast={onToast}
+            />
+          )}
           {(reverseOpen || reverseReview || reverseLaunch) && <ImageReverseModal
             projectId={projectId}
             workflow={activeWorkflow ? { workflow_id: workflowId, workflow_key: activeWorkflow.workflow_key,
@@ -552,18 +672,16 @@ export function CreatePanel({
             />
           ) : (
             <>
-              <textarea
-                aria-label="提示词"
+              <PromptAutocompleteInput
+                ariaLabel="提示词"
                 value={promptValue}
                 disabled={!draftReady}
-                placeholder={loading === 'schema' ? '正在加载工作流参数…' : '描述想要的画面：主体、风格、光线、细节……'}
+                dialect={workflowDialect}
+                placeholder={loading === 'schema' ? '正在加载工作流参数…' : '描述想要的画面（支持中英补全、@画师、__卡片__ 动态抽卡）……'}
                 rows={3}
-                onChange={(e) => patch({ [promptKey]: e.target.value })}
-                onKeyDown={(e) => {
-                  if ((e.ctrlKey || e.metaKey) && e.key === 'Enter' && draftReady && loading !== 'submit') {
-                    e.preventDefault();
-                    onSubmit();
-                  }
+                onChange={(next) => patch({ [promptKey]: next })}
+                onSubmitShortcut={() => {
+                  if (draftReady && loading !== 'submit') onSubmit();
                 }}
               />
               <TagCapsuleEditor
@@ -580,20 +698,29 @@ export function CreatePanel({
           )}
           {negativePromptKey ? (
             <div className="field">
-              <label htmlFor={`gpu-${negativePromptKey}`}>负面提示词</label>
-              <textarea
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                <label htmlFor={`gpu-${negativePromptKey}`}>负面提示词</label>
+                <button
+                  type="button"
+                  className={promptLibStyles.promptActionBtn}
+                  disabled={!draftReady}
+                  onClick={() => setPromptModal({ kind: 'library', target: 'negative' })}
+                >
+                  <BookOpen size={13} aria-hidden />
+                  负面词库
+                </button>
+              </div>
+              <PromptAutocompleteInput
                 id={`gpu-${negativePromptKey}`}
-                aria-label="负面提示词"
+                ariaLabel="负面提示词"
                 value={negativePromptValue}
                 disabled={!draftReady}
+                dialect={workflowDialect}
                 placeholder="不希望画面中出现的元素（选填），例如：lowres, blurry, extra fingers..."
                 rows={2}
-                onChange={(e) => patch({ [negativePromptKey]: e.target.value })}
-                onKeyDown={(e) => {
-                  if ((e.ctrlKey || e.metaKey) && e.key === 'Enter' && draftReady && loading !== 'submit') {
-                    e.preventDefault();
-                    onSubmit();
-                  }
+                onChange={(next) => patch({ [negativePromptKey]: next })}
+                onSubmitShortcut={() => {
+                  if (draftReady && loading !== 'submit') onSubmit();
                 }}
               />
               <TagCapsuleEditor

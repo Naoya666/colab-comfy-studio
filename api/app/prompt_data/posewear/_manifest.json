@@ -1,0 +1,74 @@
+{
+  "poses": {
+    "file": "poses.json",
+    "count": 288,
+    "adult_count": 190,
+    "source": "/assets/poses.2383bf449f.json"
+  },
+  "depths": {
+    "file": "depths.json",
+    "count": 288,
+    "adult_count": 55,
+    "source": "/assets/depths.3dbb4fd419.json"
+  },
+  "costumes": {
+    "file": "costumes.json",
+    "count": 1407,
+    "adult_count": 339,
+    "source": "/assets/costumes.2cee954fb7.json"
+  },
+  "anime": {
+    "file": "anime.json",
+    "count": 1760,
+    "adult_count": 380,
+    "source": "/assets/anime.2770014860.json"
+  },
+  "portraits": {
+    "file": "portraits.json",
+    "count": 1499,
+    "adult_count": 0,
+    "source": "/assets/portraits.0b8834f90f.json"
+  },
+  "expressions": {
+    "file": "expressions.json",
+    "count": 95,
+    "adult_count": 0,
+    "source": "/assets/expressions.4d8c9281d0.json"
+  },
+  "hair": {
+    "file": "hair.json",
+    "count": 122,
+    "adult_count": 0,
+    "source": "/assets/hair.ed804ff71c.json"
+  },
+  "dynasties": {
+    "file": "dynasties.json",
+    "count": 57,
+    "adult_count": 0,
+    "source": "/assets/dynasties.fa96efe0ca.json"
+  },
+  "scenes": {
+    "file": "scenes.json",
+    "count": 64,
+    "adult_count": 0,
+    "source": "/assets/scenes.4cdb0b2a29.json"
+  },
+  "lights": {
+    "file": "lights.json",
+    "count": 50,
+    "adult_count": 0,
+    "source": "/assets/lights.13b0832a46.json"
+  },
+  "props": {
+    "file": "props.json",
+    "count": 32,
+    "adult_count": 0,
+    "source": "/assets/props.d704387f9f.json"
+  },
+  "furniture": {
+    "file": "furniture.json",
+    "count": 41,
+    "adult_count": 0,
+    "source": "/assets/furniture.b4c3296b80.json"
+  }
+}

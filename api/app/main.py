@@ -66,6 +66,7 @@ from .oidc import auth_config_payload
 from .oidc import router as oidc_router
 from .presenters import public_asset, public_job
 from .project_routes import router as project_router
+from .prompt_library_routes import router as prompt_library_router
 from .recovery_routes import router as recovery_router
 from .reverse_routes import router as reverse_router
 from .reverse_stage import sweep_stages
@@ -1398,6 +1399,7 @@ app.include_router(local_storage_router)
 app.include_router(telegram_router)
 app.include_router(imgbed_router)
 app.include_router(assets_router)
+app.include_router(prompt_library_router)
 
 
 @app.exception_handler(GoogleAuthStateError)

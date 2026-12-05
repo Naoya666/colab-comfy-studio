@@ -21,6 +21,7 @@ from .gpu.specs import (
     spec_key,
 )
 from .job_schemas import normalize_policy
+from .prompt_library import expand_wildcards_in_params
 
 
 def repo_registry(st, user):
@@ -293,6 +294,9 @@ def admit_job(
     params = resolve_parameters(
         workflow["manifest"], body["params"], preset.get("overrides") if preset else None
     )
+    params, wildcard_expansions = expand_wildcards_in_params(
+        user["id"], workflow["manifest"], params, advance_seq=True
+    )
     bind_params, input_files = resolve_input_images(
         lambda aid: own(st, "assets", aid, user), project["id"], workflow["manifest"], params
     )
@@ -309,6 +313,7 @@ def admit_job(
         "workflow_sha256": workflow["sha256"],
         "model_revision": model.get("revision"),
         "dependency_lock": workflow["manifest"].get("dependencies", {}),
+        **({"wildcard_expansions": wildcard_expansions} if wildcard_expansions else {}),
     }
     snapshot["runtime_compute_spec"] = policy["resolved_compute_spec"]
     if creation:

@@ -18,10 +18,12 @@ import {
 } from 'lucide-react';
 import { loadDanbooruTagDict, lookupDanbooruZh } from '../lib/danbooru-tag-dict';
 import type { TriggerWordChip } from '../lib/fixed-prompts';
+import { translatePromptTags } from '../lib/prompt-library-api';
 import {
   collapseBreaks,
   formatPromptTag,
   isLoraTag,
+  isWildcardToken,
   joinPromptTags,
   normalizeTagCompareKey,
   parsePromptTag,
@@ -34,6 +36,9 @@ import {
   type TidyResult,
 } from '../lib/prompt-tags';
 import styles from '../gpu.module.css';
+
+const remoteZhCache = new Map<string, string>();
+const remoteZhRequested = new Set<string>();
 
 type CapsuleMode = 'weight' | 'mute' | 'delete';
 
@@ -92,6 +97,7 @@ export function TagCapsuleEditor({
   const [open, setOpen] = useState<boolean>(() => readOpenPref(storageKey, defaultOpen));
   const [mode, setMode] = useState<CapsuleMode>('weight');
   const [dict, setDict] = useState<Record<string, string> | null>(null);
+  const [remoteZhVersion, setRemoteZhVersion] = useState(0);
   const [tidyOpen, setTidyOpen] = useState(false);
   const [undoStack, setUndoStack] = useState<string[]>([]);
   const [statusNote, setStatusNote] = useState('');
@@ -159,6 +165,42 @@ export function TagCapsuleEditor({
     });
     return () => { alive = false; };
   }, [open, tagCount, dict]);
+
+  useEffect(() => {
+    if (!open || !dict || tagCount === 0) return;
+    const missing: string[] = [];
+    for (let i = 0; i < tokens.length; i += 1) {
+      if (tokens[i].kind !== 'tag') continue;
+      const content = parsedList[i]?.content || '';
+      if (!content || isLoraTag(content) || isWildcardToken(content)) continue;
+      if (/[\u4e00-\u9fff]/.test(content)) continue;
+      if (lookupDanbooruZh(dict, content)) continue;
+      const bare = content.replace(/^(?:artist:|by\s+|@)/i, '').trim();
+      if (bare && lookupDanbooruZh(dict, bare)) continue;
+      const key = normalizeTagCompareKey(content);
+      if (!key || remoteZhRequested.has(key)) continue;
+      remoteZhRequested.add(key);
+      missing.push(content);
+    }
+    if (!missing.length) return;
+    let alive = true;
+    void translatePromptTags(missing)
+      .then((res) => {
+        let updated = false;
+        for (const [k, zh] of Object.entries(res.translations || {})) {
+          const nk = normalizeTagCompareKey(k);
+          if (nk && zh) {
+            remoteZhCache.set(nk, zh);
+            updated = true;
+          }
+        }
+        if (alive && updated) setRemoteZhVersion((v) => v + 1);
+      })
+      .catch(() => {
+        /* fallback silently to bundled dict */
+      });
+    return () => { alive = false; };
+  }, [open, dict, tagCount, tokens, parsedList]);
 
   useEffect(() => {
     if (!tidyOpen) return;
@@ -418,14 +460,20 @@ export function TagCapsuleEditor({
   }
 
   function lookupZh(content: string): string | null {
-    if (!dict || !content) return null;
-    const direct = lookupDanbooruZh(dict, content);
-    if (direct) return direct;
-    if (/^artist:\s*/i.test(content)) {
-      const bare = content.replace(/^artist:\s*/i, '').trim();
-      return lookupDanbooruZh(dict, bare);
+    void remoteZhVersion;
+    if (!content) return null;
+    if (isWildcardToken(content)) return '动态抽卡';
+    if (dict) {
+      const direct = lookupDanbooruZh(dict, content);
+      if (direct) return direct;
+      if (/^(?:artist:|by\s+|@)/i.test(content)) {
+        const bare = content.replace(/^(?:artist:|by\s+|@)/i, '').trim();
+        const found = lookupDanbooruZh(dict, bare);
+        if (found) return found;
+      }
     }
-    return null;
+    const nk = normalizeTagCompareKey(content);
+    return (nk && remoteZhCache.get(nk)) || null;
   }
 
   function handleListDragOver(e: React.DragEvent<HTMLDivElement>) {

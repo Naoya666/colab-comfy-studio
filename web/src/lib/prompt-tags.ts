@@ -120,6 +120,20 @@ export function isLoraTag(content: string): boolean {
   return /^<(?:lora|lyco|hypernet):[^>]+>$/i.test(String(content || '').trim());
 }
 
+export function isArtistToken(content: string): boolean {
+  const c = String(content || '').trim();
+  if (/^(?:artist:|by\s+)/i.test(c)) return true;
+  // Anima artist prefix: @artist_name (avoid matching emails or multi-word sentences)
+  return /^@[^\s@,:;]+$/.test(c);
+}
+
+export function isWildcardToken(content: string): boolean {
+  const c = String(content || '').trim();
+  if (/^__[^_\n\r]+__$/.test(c)) return true;
+  if (/^<[^<>:\n\r/\\]+:[^<>\n\r]+>$/.test(c) && !isLoraTag(c)) return true;
+  return false;
+}
+
 const SINGLE_MUTED_RE = /^\/\*((?:(?!\*\/)[\s\S])*)\*\/$/;
 const COMFY_WEIGHT_RE = /^\(([\s\S]+?)\s*:\s*(-?\d*\.?\d+)\s*\)$/;
 
@@ -414,7 +428,7 @@ export function parsePromptTag(raw: string): ParsedPromptTag {
   }
 
   if (!Number.isFinite(weight)) weight = 1;
-  const isArtist = /^(?:artist:|by\s+)/i.test(content);
+  const isArtist = isArtistToken(content);
   return { content, weight, muted, syntax, isArtist };
 }
 
@@ -474,15 +488,15 @@ export function stripMutedTags(text: string): string {
   return joinPromptTags(collapseBreaks(kept));
 }
 
-/** 判断标签内容是否为画师串（支持多画师权重块如 artist:a, artist:b）。 */
+/** 判断标签内容是否为画师串（支持 @artist、artist:a、by a 及多画师权重块）。 */
 export function isArtistContent(content: string): boolean {
   const c = String(content || '').trim();
   if (!c) return false;
   if (c.includes(',') || c.includes('，')) {
     const parts = c.split(/[,，]/).map((x) => x.trim()).filter(Boolean);
-    return parts.length > 0 && parts.every((x) => /^(?:artist:|by\s+)/i.test(x));
+    return parts.length > 0 && parts.every((x) => isArtistToken(x));
   }
-  return /^(?:artist:|by\s+)/i.test(c);
+  return isArtistToken(c);
 }
 
 /** 判断标签内容是否为常见质量词 / 画师词 / 年代词（剥离画风时移除）。 */
@@ -640,7 +654,7 @@ export function tidyStripStyleBoilerplate(text: string): TidyResult {
   };
 }
 
-/** 4) 仅保留画师标签（artist: / by ...）。 */
+/** 4) 仅保留画师标签（@artist / artist: / by ...）。 */
 export function tidyExtractArtists(text: string): TidyResult {
   const raw = String(text ?? '');
   if (!raw.trim()) return { text: '', changed: false, message: '提示词为空' };
@@ -648,7 +662,7 @@ export function tidyExtractArtists(text: string): TidyResult {
   const tokens = splitPromptTags(raw);
   const artists = tokens.filter((tok) => tok.kind === 'tag' && isArtistContent(parsePromptTag(tok.raw).content));
   if (!artists.length) {
-    return { text: raw, changed: false, message: '未检测到画师标签（artist:xxx 或 by xxx）' };
+    return { text: raw, changed: false, message: '未检测到画师标签（@xxx、artist:xxx 或 by xxx）' };
   }
   const nextText = joinPromptTags(artists);
   return {

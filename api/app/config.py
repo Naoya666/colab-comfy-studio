@@ -74,6 +74,10 @@ class Settings(BaseSettings):
     gpu_auto_recovery_max_vps_outage_minutes: int = Field(default=18, ge=5, le=60)
     gpu_active_keepalive: bool = True
     gpu_in_vm_self_heal: bool = True
+    prompt_library_proxy_url: str = ""
+    danbooru_proxy_url: str = ""
+    posewear_proxy_url: str = ""
+    prompt_image_cache_mb: int = Field(default=256, ge=16, le=4096)
 
 
 if os.getenv("STUDIO_OFFLINE_TEST") == "1":
