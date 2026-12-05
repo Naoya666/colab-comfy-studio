@@ -572,3 +572,45 @@ class CipherStagingStore:
                 path.unlink(missing_ok=True)
             except (OutputE2EEError, OSError):
                 pass
+
+    @_locked_staging
+    def cleanup_execution(self, owner: str, execution: str) -> int:
+        """Remove all staged ciphertext files belonging to ``(owner, execution)``."""
+        if not owner or not execution or not self.root.is_dir():
+            return 0
+        removed = 0
+        for entry in list(self.root.iterdir()):
+            if entry.is_symlink() or not entry.is_file() or not entry.name.endswith(".e2ee.json"):
+                continue
+            key = entry.name[: -len(".e2ee.json")]
+            if not _ID_RE.fullmatch(key):
+                continue
+            try:
+                meta = json.loads(entry.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if not isinstance(meta, dict) or meta.get("owner_id") != owner or meta.get("execution_id") != execution:
+                continue
+            for suffix in (".e2ee.bin", ".e2ee.tmp", ".e2ee.json"):
+                try:
+                    path = self._path(key, suffix)
+                    if path.exists():
+                        path.unlink(missing_ok=True)
+                        removed += 1
+                except (OutputE2EEError, OSError):
+                    pass
+        return removed
+
+
+def cleanup_execution_e2ee_staging(owner_id: str, execution_id: str | None, root: Path | None = None) -> int:
+    """Best-effort cleanup of staged E2EE ciphertext files for a terminated execution."""
+    if not owner_id or not execution_id:
+        return 0
+    staging_root = Path(root) if root is not None else (settings.data_dir / "assets" / "artifacts")
+    if not staging_root.is_dir() or staging_root.is_symlink():
+        return 0
+    try:
+        return CipherStagingStore(staging_root).cleanup_execution(owner_id, execution_id)
+    except Exception:
+        log.debug("best-effort E2EE staging cleanup skipped for execution=%s", execution_id)
+        return 0

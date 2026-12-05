@@ -1596,37 +1596,45 @@ print(json.dumps({{"interrupted": interrupted}}))
             evidence["creation_runtime"] = result.get("creation_runtime")
             if (job.get("snapshot") or {}).get("creation_warmup"):
                 return {**evidence, "state": "completed", "timings": result.get("timings") or {}}
+        from .output_transport import (
+            CipherStagingStore,
+            OutputE2EEError,
+            decrypt_ciphertext_file_to_artifact_store,
+            execution_expects_e2ee,
+            load_execution_e2ee_private_key,
+            scrub_execution_e2ee_private_key,
+            validate_artifact_e2ee_meta,
+        )
+
+        store_ref = getattr(self, "store", None)
+        owner_id = getattr(self, "owner_id", None) or job.get("owner_id")
+        fallback_privkey_raw = job.get("_e2ee_private_key_raw")
+        expects_e2ee = (
+            fallback_privkey_raw is not None
+            or execution_expects_e2ee(store_ref, owner_id, execution_id, job)
+        )
         if 'artifacts' in result:
             artifacts=result['artifacts']
             if (not isinstance(artifacts,list) or not 1 <= len(artifacts) <= 100
                     or result.get('execution_id')!=execution_id
                     or len(json.dumps(artifacts))>1048576):
                 raise MCPError('invalid artifact manifest')
+            if any(not isinstance(item, dict) for item in artifacts):
+                raise MCPError('invalid artifact manifest')
+            if expects_e2ee and any('storage' in item for item in artifacts):
+                raise MCPError('E2EE execution requires encrypted chunked artifacts; plaintext downgrade rejected')
+            if not expects_e2ee and any('e2ee' in item for item in artifacts):
+                raise MCPError('unexpected E2EE artifact metadata')
             t_art0 = time.monotonic()
             chunk_reads = 0
             inline_reads = 0
             inline_map = result.get('inline_artifacts') if isinstance(result.get('inline_artifacts'), dict) else {}
-            if any('storage' not in item for item in artifacts):
+            if expects_e2ee or any('storage' not in item for item in artifacts):
                 from app.config import settings
 
                 from .artifacts import LocalArtifactStore
-                from .output_transport import (
-                    CipherStagingStore,
-                    OutputE2EEError,
-                    decrypt_ciphertext_file_to_artifact_store,
-                    execution_expects_e2ee,
-                    load_execution_e2ee_private_key,
-                    scrub_execution_e2ee_private_key,
-                    validate_artifact_e2ee_meta,
-                )
 
                 objects = self.artifact_store or LocalArtifactStore(settings.data_dir / 'assets' / 'artifacts')
-                store_ref = getattr(self, "store", None)
-                fallback_privkey_raw = job.get("_e2ee_private_key_raw")
-                expects_e2ee = (
-                    fallback_privkey_raw is not None
-                    or execution_expects_e2ee(store_ref, self.owner_id, execution_id, job)
-                )
                 e2ee_keypair: tuple[bytes, bytes] | None = None
                 staging = CipherStagingStore(objects.root) if expects_e2ee else None
                 local = []
@@ -1780,6 +1788,8 @@ print(json.dumps({{"interrupted": interrupted}}))
             )
             return {**evidence, 'state':'completed','artifacts':artifacts,
                     'timings':result.get('timings') or {}}
+        if expects_e2ee:
+            raise MCPError('E2EE execution requires encrypted artifacts; legacy plaintext outputs rejected')
         outputs = []
         total = 0
         for item in result.get("outputs", []):

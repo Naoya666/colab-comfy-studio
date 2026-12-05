@@ -2400,9 +2400,10 @@ class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin, SchedulerRevers
 
     def _finish_cleanup(self, job: dict, state: str, message: str, **patch) -> dict:
         if job.get("execution_id") and job.get("owner_id"):
-            from .output_transport import scrub_execution_e2ee_private_key
+            from .output_transport import cleanup_execution_e2ee_staging, scrub_execution_e2ee_private_key
 
             scrub_execution_e2ee_private_key(self.store, job["owner_id"], job["execution_id"])
+            cleanup_execution_e2ee_staging(job["owner_id"], job["execution_id"])
         if state in {"completed", "cancelled"} and (
             job.get("error_code") in {"gpu_cleanup_pending", "gpu_instance_completion_pending"}
             or (state == "cancelled" and (job.get("allocation_retry") or {}).get("phase") == "cancelled")

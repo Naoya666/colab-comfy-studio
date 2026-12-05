@@ -464,8 +464,35 @@ def test_e2ee_rejects_plaintext_downgrade_and_unexpected_e2ee(tmp_path: Path, en
     with pytest.raises(MCPError, match="unexpected E2EE"):
         ex.poll({}, job_bin)
 
+    # Case C: Execution expects E2EE, remote responds with legacy plaintext `outputs` -> rejected!
+    ex._tool = lambda name, args: {
+        "state": "completed",
+        "execution_id": exec_e2ee,
+        "outputs": [
+            {
+                "filename": "a.png",
+                "mime": "image/png",
+                "content": base64.b64encode(plain).decode("ascii"),
+            }
+        ],
+    }
+    with pytest.raises(MCPError, match="legacy plaintext outputs rejected"):
+        ex.poll({}, job_e2ee)
 
-def test_finish_cleanup_scrubs_e2ee_private_key_on_failure(tmp_path: Path, enc_key):
+    # Case D: Execution expects E2EE, remote responds with pre-staged `storage` artifact -> rejected!
+    ex._tool = lambda name, args: {
+        "state": "completed",
+        "execution_id": exec_e2ee,
+        "artifacts": [{**plain_item, "storage": "drive", "file_id": "fake-id"}],
+    }
+    with pytest.raises(MCPError, match="plaintext downgrade rejected"):
+        ex.poll({}, job_e2ee)
+
+
+def test_finish_cleanup_scrubs_e2ee_private_key_and_staging_on_failure(tmp_path: Path, monkeypatch, enc_key):
+    from app.gpu.output_transport import CipherStagingStore
+
+    monkeypatch.setattr(settings, "data_dir", tmp_path)
     store = _make_store(tmp_path)
     repo = Repository(store)
     execution_id = str(uuid.uuid4())
@@ -474,5 +501,15 @@ def test_finish_cleanup_scrubs_e2ee_private_key_on_failure(tmp_path: Path, enc_k
     ensure_execution_e2ee_keypair(repo, "owner", execution_id)
     assert repo.get("executions", execution_id, "owner")["e2ee_privkey_enc"] is not None
 
+    staging = CipherStagingStore(tmp_path / "assets" / "artifacts")
+    key = "a" * 32
+    cipher_chunk = b"encrypted-bytes-partial"
+    staging.begin(key, "owner", execution_id, len(cipher_chunk) + 16, hashlib.sha256(cipher_chunk).hexdigest())
+    staging.append(key, "owner", execution_id, 0, cipher_chunk)
+    assert (tmp_path / "assets" / "artifacts" / f"{key}.e2ee.bin").is_file()
+    assert (tmp_path / "assets" / "artifacts" / f"{key}.e2ee.json").is_file()
+
     Scheduler(repo)._finish_cleanup(job, "failed", "worker failed")
     assert repo.get("executions", execution_id, "owner")["e2ee_privkey_enc"] is None
+    assert not (tmp_path / "assets" / "artifacts" / f"{key}.e2ee.bin").exists()
+    assert not (tmp_path / "assets" / "artifacts" / f"{key}.e2ee.json").exists()

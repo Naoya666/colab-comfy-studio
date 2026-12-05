@@ -1318,3 +1318,88 @@ def test_cu_daily_merges_drive_snapshot_and_url_path_gateway_images_without_doub
     assert by_date["2026-11-29"]["images"] == 83
     assert by_date["2026-11-30"]["images"] == 5
     assert res["total_images"] == 182
+
+
+def test_native_daily_images_unions_disjoint_drive_and_gateway_sources(tmp_path, monkeypatch):
+    """2 Drive-only images + 1 Gateway-only image on the same day must count as 3, while overlaps dedupe."""
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    from app.config import settings
+    from app.db import NativeApiPromptRow
+    from app.gpu.ccu import _collect_daily_image_counts
+    from app.gpu.native_outputs import _persist_drive_daily_images
+
+    repo = make_repo(tmp_path)
+    monkeypatch.setattr(settings, "studio_timezone", "Asia/Shanghai")
+    tz = ZoneInfo(settings.studio_timezone)
+
+    def dt_at(day_str: str, hour: int) -> datetime:
+        y, m, d = [int(p) for p in day_str.split("-")]
+        return datetime(y, m, d, hour, 0, tzinfo=tz)
+
+    # Persist Drive snapshot with 2 Drive-only images + 1 shared image on 2026-12-01
+    _persist_drive_daily_images(
+        repo.store,
+        OWNER,
+        [
+            {
+                "filename": "drive_only_1.png",
+                "subfolder": "anima",
+                "path": "anima/drive_only_1.png",
+                "mime": "image/png",
+                "created_at": dt_at("2026-12-01", 9).isoformat(),
+            },
+            {
+                "filename": "drive_only_2.png",
+                "subfolder": "",
+                "path": "drive_only_2.png",
+                "mime": "image/png",
+                "created_at": dt_at("2026-12-01", 10).isoformat(),
+            },
+            {
+                "filename": "shared_img.png",
+                "subfolder": "anima",
+                "path": "anima/shared_img.png",
+                "mime": "image/png",
+                "created_at": dt_at("2026-12-01", 11).isoformat(),
+            },
+        ],
+        scanned_at=dt_at("2026-12-01", 12).timestamp(),
+    )
+
+    with repo.store.db_lock(), repo.store.Session.begin() as session:
+        session.add_all(
+            [
+                # Same image seen by gateway -> deduped against Drive
+                NativeApiPromptRow(
+                    id="gw-shared",
+                    owner_id=OWNER,
+                    created_at=dt_at("2026-12-01", 11),
+                    data={
+                        "kind": "native_output_image",
+                        "lease_id": "lease-1",
+                        "filename": "shared_img.png",
+                        "subfolder": "anima",
+                    },
+                ),
+                # Gateway-only image not yet in Drive -> must be counted!
+                NativeApiPromptRow(
+                    id="gw-only",
+                    owner_id=OWNER,
+                    created_at=dt_at("2026-12-01", 13),
+                    data={
+                        "kind": "native_output_image",
+                        "lease_id": "lease-1",
+                        "filename": "gateway_only.png",
+                        "subfolder": "",
+                    },
+                ),
+            ]
+        )
+
+    with repo.store.db_lock(), repo.store.Session() as session:
+        counts = _collect_daily_image_counts(session, OWNER, start_date="2026-12-01", end_date="2026-12-01")
+
+    # 2 Drive-only + 1 shared + 1 Gateway-only = 4 (old max(3, 2) would have returned 3!)
+    assert counts["2026-12-01"] == 4

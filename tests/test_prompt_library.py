@@ -252,3 +252,161 @@ def test_wildcards_crud_expansion_and_batch_job_admission(tmp_path, monkeypatch)
         ]
     finally:
         store.engine.dispose()
+
+
+def test_wildcards_directory_isolation_and_underscore_tokens(tmp_path, monkeypatch):
+    client, headers, store = _client_and_headers(tmp_path, monkeypatch)
+    try:
+        # Prepare another user's wildcard card and an outside .txt file
+        other_card = settings.data_dir / "wildcards" / "other_user" / "Secret" / "leak.txt"
+        other_card.parent.mkdir(parents=True, exist_ok=True)
+        other_card.write_text("OTHER_USER_SECRET", encoding="utf-8")
+
+        outside_txt = tmp_path / "outside_secret.txt"
+        outside_txt.write_text("HOST_SECRET_CONTENT", encoding="utf-8")
+        outside_no_ext = str(outside_txt)[:-4]
+
+        # Create category and card containing single underscores
+        assert client.post(
+            "/api/prompt-library/wildcards/types",
+            json={"type": "warm_light"},
+            headers=headers,
+        ).status_code == 200
+        r_save = client.post(
+            "/api/prompt-library/wildcards/cards",
+            json={"type": "warm_light", "name": "morning_light", "tags": "soft morning sun"},
+            headers=headers,
+        )
+        assert r_save.status_code == 200
+        token = r_save.json()["data"]["card"]["token"]
+        assert token == "__warm_light/morning_light__"
+
+        # Auto-generated underscore token expands cleanly
+        r_ok = client.post(
+            "/api/prompt-library/wildcards/preview",
+            json={"text": f"1girl, {token}, __morning_light__"},
+            headers=headers,
+        )
+        assert r_ok.status_code == 200
+        assert r_ok.json()["data"]["expanded"] == "1girl, soft morning sun, soft morning sun"
+
+        # Delimiter-conflicting names are rejected on save
+        for bad_name in ("bad__name", "_leading", "trailing_"):
+            r_bad = client.post(
+                "/api/prompt-library/wildcards/cards",
+                json={"type": "warm_light", "name": bad_name, "tags": "x"},
+                headers=headers,
+            )
+            assert r_bad.status_code == 400
+
+        # Symlink inside user's category pointing outside must also be ignored
+        owner_cat_dir = settings.data_dir / "wildcards" / "owner" / "warm_light"
+        (owner_cat_dir / "sym_leak.txt").symlink_to(outside_txt)
+
+        # Path traversal, cross-user traversal, absolute paths, and symlink must NOT expand
+        probes = [
+            "__warm_light/../../other_user/Secret/leak__",
+            "<warm_light:../../other_user/Secret/leak>",
+            f"<warm_light:{outside_no_ext}>",
+            f"__warm_light/{outside_no_ext}__",
+            "__warm_light/sym_leak__",
+            "<warm_light:sym_leak>",
+        ]
+        for probe in probes:
+            r_probe = client.post(
+                "/api/prompt-library/wildcards/preview",
+                json={"text": probe},
+                headers=headers,
+            )
+            assert r_probe.status_code == 200
+            expanded = r_probe.json()["data"]["expanded"]
+            assert "OTHER_USER_SECRET" not in expanded
+            assert "HOST_SECRET_CONTENT" not in expanded
+            assert expanded == probe
+    finally:
+        store.engine.dispose()
+
+
+def test_failed_batch_and_admission_do_not_consume_sequential_wildcards(tmp_path, monkeypatch):
+    client, headers, store = _client_and_headers(tmp_path, monkeypatch)
+    try:
+        assert client.post("/api/prompt-library/wildcards/types", json={"type": "顺序灯"}, headers=headers).status_code == 200
+        assert client.post(
+            "/api/prompt-library/wildcards/cards",
+            json={"type": "顺序灯", "name": "A卡", "tags": "card A prompt"},
+            headers=headers,
+        ).status_code == 200
+        assert client.post(
+            "/api/prompt-library/wildcards/cards",
+            json={"type": "顺序灯", "name": "B卡", "tags": "card B prompt"},
+            headers=headers,
+        ).status_code == 200
+
+        projects = client.get("/api/gpu/projects", headers=headers).json()["data"]
+        workflows = client.get("/api/gpu/workflows", headers=headers).json()["data"]
+        mock_wf = next(w for w in workflows if w["model_id"].startswith("mock") or "mock" in w["workflow_key"])
+        project_id = projects[0]["id"]
+
+        good_job = {
+            "project_id": project_id,
+            "model_id": mock_wf["model_id"],
+            "workflow_key": mock_wf["workflow_key"],
+            "workflow_version": mock_wf["workflow_version"],
+            "params": {"prompt": "1girl, __顺序灯/顺序__"},
+            "asset_ids": [],
+            "execution_policy": {"provider": "mock", "max_runtime_minutes": 10},
+        }
+        bad_wf_job = {**good_job, "workflow_key": "nonexistent/workflow"}
+
+        # 1. Batch where item 2 fails with 404 must NOT advance sequential state from A to B
+        r_fail_batch = client.post(
+            "/api/gpu/batches",
+            json={"jobs": [good_job, bad_wf_job], "mode": "save"},
+            headers={**headers, "Idempotency-Key": f"fail-batch-{uuid.uuid4()}"},
+        )
+        assert r_fail_batch.status_code == 404
+
+        # 2. Single job that fails AFTER wildcard expansion (missing asset_id) must NOT advance cursor
+        r_fail_job = client.post(
+            "/api/gpu/jobs",
+            json={**good_job, "asset_ids": ["nonexistent-asset-id"]},
+            headers={**headers, "Idempotency-Key": f"fail-job-{uuid.uuid4()}"},
+        )
+        assert r_fail_job.status_code == 404
+
+        # 3. Preview confirms next card is still A!
+        r_prev = client.post(
+            "/api/prompt-library/wildcards/preview",
+            json={"text": "__顺序灯/顺序__"},
+            headers=headers,
+        )
+        assert r_prev.status_code == 200
+        assert r_prev.json()["data"]["expanded"] == "card A prompt"
+
+        # 4. Successful batch advances cleanly: job 0 -> A, job 1 -> B; idempotent replay keeps cursor at A (wrapped)
+        idem = f"ok-batch-{uuid.uuid4()}"
+        r_ok = client.post(
+            "/api/gpu/batches",
+            json={"jobs": [good_job, good_job], "mode": "save"},
+            headers={**headers, "Idempotency-Key": idem},
+        )
+        assert r_ok.status_code == 202
+        batch_id = r_ok.json()["data"]["id"]
+        jobs = client.get(f"/api/gpu/batches/{batch_id}", headers=headers).json()["data"]["jobs"]
+        assert [j["params"]["prompt"] for j in jobs] == ["1girl, card A prompt", "1girl, card B prompt"]
+
+        # Replay with same idempotency key does not advance cursor again
+        r_replay = client.post(
+            "/api/gpu/batches",
+            json={"jobs": [good_job, good_job], "mode": "save"},
+            headers={**headers, "Idempotency-Key": idem},
+        )
+        assert r_replay.status_code == 202
+        r_next = client.post(
+            "/api/prompt-library/wildcards/preview",
+            json={"text": "__顺序灯/顺序__"},
+            headers=headers,
+        )
+        assert r_next.json()["data"]["expanded"] == "card A prompt"
+    finally:
+        store.engine.dispose()

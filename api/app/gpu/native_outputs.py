@@ -497,15 +497,24 @@ def drive_daily_images_setting_key(owner_id: str) -> str:
     return f"native-drive-daily-images:{owner_id}"
 
 
+def _normalize_native_image_path(subfolder: Any, filename: Any, fallback_path: Any = None) -> str:
+    fname = str(filename or "").strip().replace("\\", "/").lstrip("/")
+    if fname:
+        sub = str(subfolder or "").strip().replace("\\", "/").strip("/")
+        return f"{sub}/{fname}" if sub else fname
+    return str(fallback_path or "").strip().replace("\\", "/").strip("/")
+
+
 def _persist_drive_daily_images(
     store,
     owner_id: str,
     items: list[dict[str, Any]],
     scanned_at: float,
 ) -> dict[str, int]:
-    """Persist per-day image counts from Google Drive `native-comfy/output/` into settings."""
+    """Persist per-day image counts and normalized paths from Google Drive `native-comfy/output/`."""
     tz = ZoneInfo(settings.studio_timezone)
     by_day: dict[str, int] = {}
+    paths_by_day: dict[str, list[str]] = {}
     for item in items:
         if not str(item.get("mime") or "").startswith("image/"):
             continue
@@ -520,6 +529,9 @@ def _persist_drive_daily_images(
             dt = dt.replace(tzinfo=timezone.utc)
         day = dt.astimezone(tz).date().isoformat()
         by_day[day] = by_day.get(day, 0) + 1
+        rel = _normalize_native_image_path(item.get("subfolder"), item.get("filename"), item.get("path"))
+        if rel:
+            paths_by_day.setdefault(day, []).append(rel)
 
     key = drive_daily_images_setting_key(owner_id)
     payload = {
@@ -527,6 +539,7 @@ def _persist_drive_daily_images(
         "updated_at": float(scanned_at),
         "total_images": sum(by_day.values()),
         "by_day": by_day,
+        "paths_by_day": {day: sorted(vals) for day, vals in paths_by_day.items()},
     }
     try:
         existing = store.get("settings", key, owner_id)

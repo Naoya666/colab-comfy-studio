@@ -333,6 +333,7 @@ def _scan_temp_and_orphans(
 
     # 2. Reclaimable artifacts under assets/artifacts (owned by owner_id and not active)
     artifacts_root = (settings.data_dir / "assets" / "artifacts").resolve()
+    seen_artifact_paths: set[Path] = set()
     if artifacts_root.is_dir() and not artifacts_root.is_symlink():
         for entry in artifacts_root.iterdir():
             if entry.is_symlink() or not entry.is_file() or not entry.name.endswith(".json"):
@@ -348,15 +349,45 @@ def _scan_temp_and_orphans(
             exec_id = str(meta.get("execution_id") or "")
             if exec_id and exec_id in active_execution_ids:
                 continue
+            if entry.name.endswith(".e2ee.json"):
+                key = entry.name[: -len(".e2ee.json")]
+                for suffix in (".e2ee.bin", ".e2ee.tmp", ".e2ee.json"):
+                    candidate = artifacts_root / f"{key}{suffix}"
+                    if candidate.is_file() and not candidate.is_symlink():
+                        resolved_cand = candidate.resolve()
+                        if resolved_cand in seen_artifact_paths:
+                            continue
+                        sz, ok_flag = _safe_stat_size(candidate)
+                        if ok_flag:
+                            seen_artifact_paths.add(resolved_cand)
+                            artifact_candidates.append((exec_id, resolved_cand, candidate, sz))
+                continue
             key = entry.stem
+            # Also reclaim any orphaned E2EE staging files paired with this inactive artifact key
+            # (e.g., if .e2ee.json was deleted earlier while .e2ee.bin remained on disk).
+            if not (artifacts_root / f"{key}.e2ee.json").exists():
+                for suffix in (".e2ee.bin", ".e2ee.tmp"):
+                    candidate = artifacts_root / f"{key}{suffix}"
+                    if candidate.is_file() and not candidate.is_symlink():
+                        resolved_cand = candidate.resolve()
+                        if resolved_cand in seen_artifact_paths:
+                            continue
+                        sz, ok_flag = _safe_stat_size(candidate)
+                        if ok_flag:
+                            seen_artifact_paths.add(resolved_cand)
+                            artifact_candidates.append((exec_id, resolved_cand, candidate, sz))
             data_candidate = (artifacts_root / f"{key}.data").resolve()
             if data_candidate in known_asset_paths:
                 continue
             for suffix in (".data", ".tmp", ".json"):
                 candidate = artifacts_root / f"{key}{suffix}"
                 if candidate.is_file() and not candidate.is_symlink():
+                    resolved_cand = candidate.resolve()
+                    if resolved_cand in seen_artifact_paths:
+                        continue
                     sz, ok_flag = _safe_stat_size(candidate)
                     if ok_flag:
+                        seen_artifact_paths.add(resolved_cand)
                         artifact_candidates.append((exec_id, data_candidate, candidate, sz))
 
     # Re-confirm against DB AFTER disk scan so concurrent uploads are never classified as orphans.

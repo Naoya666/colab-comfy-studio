@@ -227,8 +227,10 @@ test('TSX components implement mobile lightbox fallback, scroll lock, touch dism
 
   const createPage = readSrc('src/pages/CreatePage.tsx');
   assert.doesNotMatch(createPage, /Ctrl\+Enter 生成/);
-  assert.match(createPage, /aside=\{<button[\s\S]*?图片反推<\/button>\}/);
-  assert.match(createPage, /\(e\.ctrlKey \|\| e\.metaKey\)\s*&&\s*e\.key === 'Enter'/);
+  assert.match(createPage, /aside=\{\([\s\S]*?promptToolbar[\s\S]*?<button[\s\S]*?图片反推\s*<\/button>/);
+  assert.match(createPage, /onSubmitShortcut=\{/);
+  const promptAutocomplete = readSrc('src/components/PromptAutocompleteInput.tsx');
+  assert.match(promptAutocomplete, /\(e\.ctrlKey \|\| e\.metaKey\)\s*&&\s*e\.key === 'Enter'/);
 
   const wizard = readSrc('src/components/NativeSetupWizard.tsx');
   assert.match(wizard, /styles\.segmentedStackMobile/);

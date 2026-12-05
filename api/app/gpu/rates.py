@@ -24,9 +24,10 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError, OperationalError
 
 from app.config import settings
-from app.db import SettingRow
+from app.db import SettingRow, utcnow
 
 HOURLY = {
     "L4": 1.64,
@@ -431,12 +432,68 @@ def _read_setting_in_session(session, key: str) -> dict[str, Any]:
 
 
 def _write_setting_in_session(session, key: str, owner_id: str, value: dict[str, Any]) -> None:
+    now_dt = utcnow()
     row = session.get(SettingRow, key)
-    if row is None:
-        row = SettingRow(id=key, owner_id=owner_id, data=value)
-        session.add(row)
-    else:
+    if row is not None:
         row.data = value
+        row.updated_at = now_dt
+        return
+    bind = session.get_bind()
+    dialect = getattr(getattr(bind, "dialect", None), "name", "")
+    if dialect == "sqlite":
+        from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+
+        stmt = sqlite_insert(SettingRow).values(
+            id=key,
+            owner_id=owner_id,
+            project_id=None,
+            state=None,
+            version=0,
+            data=value,
+            created_at=now_dt,
+            updated_at=now_dt,
+        ).on_conflict_do_update(
+            index_elements=[SettingRow.id],
+            set_={"data": value, "updated_at": now_dt},
+        )
+        session.execute(stmt)
+        return
+    if dialect == "postgresql":
+        from sqlalchemy.dialects.postgresql import insert as pg_insert
+
+        stmt = pg_insert(SettingRow).values(
+            id=key,
+            owner_id=owner_id,
+            project_id=None,
+            state=None,
+            version=0,
+            data=value,
+            created_at=now_dt,
+            updated_at=now_dt,
+        ).on_conflict_do_update(
+            index_elements=[SettingRow.id],
+            set_={"data": value, "updated_at": now_dt},
+        )
+        session.execute(stmt)
+        return
+    row = SettingRow(id=key, owner_id=owner_id, data=value)
+    session.add(row)
+
+
+def _run_rate_write_tx(base, fn):
+    for attempt in range(5):
+        try:
+            with base.db_lock(), base.Session.begin() as s:
+                if hasattr(base, "begin_immediate"):
+                    base.begin_immediate(s)
+                return fn(s)
+        except IntegrityError:
+            if attempt == 4:
+                raise
+        except OperationalError as exc:
+            if "locked" not in str(exc).lower() or attempt == 4:
+                raise
+        time.sleep(0.02 * (attempt + 1))
 
 
 def _cache_is_fresh(saved: Mapping[str, Any], now: float) -> bool:
@@ -512,9 +569,8 @@ def dynamic_rate_map(
         if not force_refresh and _cache_is_fresh(saved, ts):
             return dict(saved.get("specs") or {})
     try:
-        with base.db_lock(), base.Session.begin() as s:
-            payload = refresh_dynamic_rates_in_tx(s, owner_id, now=ts)
-            return dict(payload.get("specs") or {})
+        payload = _run_rate_write_tx(base, lambda s: refresh_dynamic_rates_in_tx(s, owner_id, now=ts))
+        return dict(payload.get("specs") or {})
     except Exception:
         with base.db_lock(), base.Session() as s:
             payload = get_dynamic_rate_cache_in_session(s, owner_id, now=ts, force_refresh=True)
@@ -558,12 +614,12 @@ def dynamic_rates_overview(
     base = _base_store(repo_or_store)
     account_labels: dict[str, str] = {}
     if base is not None and hasattr(base, "db_lock") and hasattr(base, "Session"):
-        with base.db_lock(), base.Session.begin() as s:
-            saved = _read_setting_in_session(s, _dynamic_rate_setting_key(owner_id))
+        key = _dynamic_rate_setting_key(owner_id)
+        payload: dict[str, Any] | None = None
+        with base.db_lock(), base.Session() as s:
+            saved = _read_setting_in_session(s, key)
             if not force_refresh and _cache_is_fresh(saved, ts):
                 payload = saved
-            else:
-                payload = refresh_dynamic_rates_in_tx(s, owner_id, now=ts)
             for acct in s.scalars(select(GpuAccountRow).where(GpuAccountRow.owner_id == owner_id)):
                 adata = acct.data or {}
                 account_labels[acct.id] = (
@@ -571,6 +627,22 @@ def dynamic_rates_overview(
                     or (adata.get("email") or "").strip()
                     or acct.id[:8]
                 )
+        if payload is None:
+            try:
+                payload = _run_rate_write_tx(
+                    base,
+                    lambda s: (
+                        saved_in_tx
+                        if (
+                            not force_refresh
+                            and _cache_is_fresh(saved_in_tx := _read_setting_in_session(s, key), ts)
+                        )
+                        else refresh_dynamic_rates_in_tx(s, owner_id, now=ts)
+                    ),
+                )
+            except Exception:
+                with base.db_lock(), base.Session() as s:
+                    payload = get_dynamic_rate_cache_in_session(s, owner_id, now=ts, force_refresh=True)
     else:
         payload = _compute_dynamic_rates_payload([], now=ts)
 
@@ -665,14 +737,17 @@ def reset_dynamic_rates(
     base = _base_store(repo_or_store)
     if base is not None and hasattr(base, "db_lock") and hasattr(base, "Session"):
         key = _dynamic_rate_setting_key(owner_id)
-        with base.db_lock(), base.Session.begin() as s:
+
+        def _do_reset(s):
             saved = _read_setting_in_session(s, key)
             reset_after = _normalize_reset_after(saved.get("reset_after"))
             if normalized_sid is None:
                 reset_after = {"__all__": ts, "by_spec": {}}
             else:
                 reset_after["by_spec"][normalized_sid] = ts
-            refresh_dynamic_rates_in_tx(s, owner_id, now=ts, reset_after_override=reset_after)
+            return refresh_dynamic_rates_in_tx(s, owner_id, now=ts, reset_after_override=reset_after)
+
+        _run_rate_write_tx(base, _do_reset)
     return dynamic_rates_overview(repo_or_store, owner_id, now=ts)
 
 
@@ -695,7 +770,8 @@ def recalculate_dynamic_rates(
     base = _base_store(repo_or_store)
     if base is not None and hasattr(base, "db_lock") and hasattr(base, "Session"):
         key = _dynamic_rate_setting_key(owner_id)
-        with base.db_lock(), base.Session.begin() as s:
+
+        def _do_recalc(s):
             saved = _read_setting_in_session(s, key)
             reset_after = _normalize_reset_after(saved.get("reset_after"))
             if clear_reset:
@@ -706,7 +782,9 @@ def recalculate_dynamic_rates(
                         reset_after["by_spec"][normalized_sid] = 0.0
                     else:
                         reset_after["by_spec"].pop(normalized_sid, None)
-            refresh_dynamic_rates_in_tx(s, owner_id, now=ts, reset_after_override=reset_after)
+            return refresh_dynamic_rates_in_tx(s, owner_id, now=ts, reset_after_override=reset_after)
+
+        _run_rate_write_tx(base, _do_recalc)
     return dynamic_rates_overview(repo_or_store, owner_id, now=ts)
 
 

@@ -519,10 +519,18 @@ def _write_json(path: Path, data: Any) -> None:
     tmp.replace(path)
 
 
-def _validate_safe_name(value: str, label: str, *, forbid_reserved: bool = False) -> str:
+def _validate_safe_name(
+    value: str,
+    label: str,
+    *,
+    forbid_reserved: bool = False,
+    forbid_token_delimiters: bool = False,
+) -> str:
     name = str(value or "").strip()
     if not name or name in {".", ".."} or _NAME_BAD_CHARS.search(name) or len(name) > 80:
         raise ValueError(f"{label}不合法")
+    if forbid_token_delimiters and ("__" in name or name.startswith("_") or name.endswith("_")):
+        raise ValueError(f"{label}不能包含 __ 或以下划线开头/结尾")
     if forbid_reserved and name.lower() in _RESERVED_CARD_NAMES:
         raise ValueError(f"{label}不能使用保留字「{name}」")
     return name
@@ -668,8 +676,8 @@ def save_wildcard_types_order(owner_id: str, types: list[str]) -> list[str]:
 
 
 def create_wildcard_type(owner_id: str, wtype: str) -> tuple[bool, list[str]]:
-    name = _validate_safe_name(wtype, "分类名")
-    if name.startswith("_") or name.startswith("."):
+    name = _validate_safe_name(wtype, "分类名", forbid_token_delimiters=True)
+    if name.startswith("."):
         raise ValueError("分类名不能以 _ 或 . 开头")
     with _WILDCARD_LOCK:
         target = _wc_root(owner_id) / name
@@ -733,10 +741,10 @@ def list_wildcard_cards(owner_id: str, wtype: str) -> list[dict[str, Any]]:
 
 
 def save_wildcard_card(owner_id: str, wtype: str, card_name: str, tags: str) -> dict[str, Any]:
-    cat = _validate_safe_name(wtype, "分类名")
-    if cat.startswith("_") or cat.startswith("."):
+    cat = _validate_safe_name(wtype, "分类名", forbid_token_delimiters=True)
+    if cat.startswith("."):
         raise ValueError("分类名不能以 _ 或 . 开头")
-    name = _validate_safe_name(card_name, "卡片名", forbid_reserved=True)
+    name = _validate_safe_name(card_name, "卡片名", forbid_reserved=True, forbid_token_delimiters=True)
     with _WILDCARD_LOCK:
         folder = _wc_root(owner_id) / cat
         folder.mkdir(parents=True, exist_ok=True)
@@ -765,8 +773,8 @@ def delete_wildcard_card(owner_id: str, wtype: str, card_name: str) -> None:
 
 
 def save_wildcard_cover(owner_id: str, wtype: str, card_name: str, content: bytes, ext: str) -> str:
-    cat = _validate_safe_name(wtype, "分类名")
-    name = _validate_safe_name(card_name, "卡片名", forbid_reserved=True)
+    cat = _validate_safe_name(wtype, "分类名", forbid_token_delimiters=True)
+    name = _validate_safe_name(card_name, "卡片名", forbid_reserved=True, forbid_token_delimiters=True)
     clean_ext = ext.lower() if ext.lower() in _COVER_EXTS else ".png"
     with _WILDCARD_LOCK:
         folder = _wc_root(owner_id) / cat
@@ -781,12 +789,101 @@ def save_wildcard_cover(owner_id: str, wtype: str, card_name: str, content: byte
     return f"/api/prompt-library/wildcards/cover/{url_quote(cat, safe='')}/{url_quote(name, safe='')}?v={mtime}"
 
 
+def _resolve_category_dir(owner_id: str, cat: str) -> Path | None:
+    try:
+        clean_cat = _validate_safe_name(cat, "分类名")
+    except ValueError:
+        return None
+    if clean_cat.startswith("_") or clean_cat.startswith("."):
+        return None
+    root = _wc_root(owner_id).resolve()
+    folder = root / clean_cat
+    if folder.is_symlink():
+        return None
+    try:
+        resolved = folder.resolve()
+    except OSError:
+        return None
+    if resolved.parent != root or not resolved.is_dir():
+        return None
+    return resolved
+
+
+def _resolve_card_txt(folder: Path, card_name: str) -> Path | None:
+    try:
+        clean_name = _validate_safe_name(card_name, "卡片名")
+    except ValueError:
+        return None
+    try:
+        base = folder.resolve()
+    except OSError:
+        return None
+    candidate = base / f"{clean_name}.txt"
+    if candidate.is_symlink():
+        return None
+    try:
+        resolved = candidate.resolve()
+    except OSError:
+        return None
+    if resolved.parent != base or not resolved.is_file():
+        return None
+    return resolved
+
+
 def _read_card_lines(folder: Path, card_name: str) -> list[str]:
-    txt = folder / f"{card_name}.txt"
-    if not txt.is_file():
+    txt = _resolve_card_txt(folder, card_name)
+    if txt is None:
         return []
     raw = txt.read_text(encoding="utf-8", errors="ignore")
     return [ln.strip() for ln in raw.splitlines() if ln.strip() and not ln.strip().startswith("#")]
+
+
+def load_wildcard_seq_state(owner_id: str) -> dict[str, int]:
+    """Return a shallow integer copy of the owner's current sequential wildcard cursor map."""
+    with _WILDCARD_LOCK:
+        raw = _read_json(_wc_seq_file(owner_id), {})
+    if not isinstance(raw, dict):
+        return {}
+    state: dict[str, int] = {}
+    for k, v in raw.items():
+        if isinstance(k, str):
+            try:
+                state[k] = int(v)
+            except (TypeError, ValueError):
+                continue
+    return state
+
+
+def commit_wildcard_seq_advances(owner_id: str, advances: dict[str, int]) -> None:
+    """Atomically advance sequential wildcard cursors by the given per-category counts."""
+    if not advances:
+        return
+    with _WILDCARD_LOCK:
+        seq_file = _wc_seq_file(owner_id)
+        raw = _read_json(seq_file, {})
+        state = dict(raw) if isinstance(raw, dict) else {}
+        changed = False
+        for cat, delta in advances.items():
+            try:
+                step = int(delta)
+            except (TypeError, ValueError):
+                continue
+            if step <= 0:
+                continue
+            folder = _resolve_category_dir(owner_id, cat)
+            if folder is None:
+                continue
+            names = sorted(p.stem for p in folder.glob("*.txt") if not p.is_symlink())
+            if not names:
+                continue
+            try:
+                cur = int(state.get(cat, 0))
+            except (TypeError, ValueError):
+                cur = 0
+            state[cat] = (cur + step) % len(names)
+            changed = True
+        if changed:
+            _write_json(seq_file, state)
 
 
 def _pick_from_category(
@@ -796,41 +893,52 @@ def _pick_from_category(
     rng: random.Random,
     *,
     advance_seq: bool = True,
+    seq_state: dict[str, int] | None = None,
+    seq_advances: dict[str, int] | None = None,
 ) -> tuple[str | None, str | None]:
-    folder = _wc_root(owner_id) / cat
-    if not folder.is_dir():
+    folder = _resolve_category_dir(owner_id, cat)
+    if folder is None:
         return None, None
     sel_l = selector.lower()
     if sel_l in {"随机", "random"}:
-        names = sorted(p.stem for p in folder.glob("*.txt"))
+        names = sorted(p.stem for p in folder.glob("*.txt") if not p.is_symlink())
         if not names:
             return None, None
         picked_card = rng.choice(names)
         lines = _read_card_lines(folder, picked_card)
         return (rng.choice(lines) if lines else ""), picked_card
     if sel_l in {"顺序", "seq", "sequential"}:
-        names = sorted(p.stem for p in folder.glob("*.txt"))
+        names = sorted(p.stem for p in folder.glob("*.txt") if not p.is_symlink())
         if not names:
             return None, None
-        with _WILDCARD_LOCK:
-            seq_file = _wc_seq_file(owner_id)
-            state = _read_json(seq_file, {})
-            if not isinstance(state, dict):
-                state = {}
-            idx = int(state.get(cat, 0)) % len(names)
+        if seq_state is not None:
+            idx = int(seq_state.get(cat, 0)) % len(names)
             picked_card = names[idx]
             if advance_seq:
-                state[cat] = (idx + 1) % len(names)
-                _write_json(seq_file, state)
+                seq_state[cat] = (idx + 1) % len(names)
+                if seq_advances is not None:
+                    seq_advances[cat] = seq_advances.get(cat, 0) + 1
+        else:
+            with _WILDCARD_LOCK:
+                seq_file = _wc_seq_file(owner_id)
+                state = _read_json(seq_file, {})
+                if not isinstance(state, dict):
+                    state = {}
+                idx = int(state.get(cat, 0)) % len(names)
+                picked_card = names[idx]
+                if advance_seq:
+                    state[cat] = (idx + 1) % len(names)
+                    _write_json(seq_file, state)
         lines = _read_card_lines(folder, picked_card)
         return (rng.choice(lines) if lines else ""), picked_card
-    lines = _read_card_lines(folder, selector)
-    if not lines and not (folder / f"{selector}.txt").is_file():
+    txt = _resolve_card_txt(folder, selector)
+    if txt is None:
         return None, None
+    lines = _read_card_lines(folder, selector)
     return (rng.choice(lines) if lines else ""), selector
 
 
-_DUNDER_WC_RE = re.compile(r"__([^_\n\r][^_\n\r]{0,120}?)__")
+_DUNDER_WC_RE = re.compile(r"__(?!_)((?:(?!__)[^\n\r]){1,120}?)(?<!_)__")
 _ANGLE_WC_RE = re.compile(r"<([^<>:\n\r/\\]{1,60}):([^<>\n\r]{1,80})>")
 
 
@@ -841,6 +949,8 @@ def expand_wildcards_in_text(
     rng: random.Random | None = None,
     advance_seq: bool = True,
     max_depth: int = 6,
+    seq_state: dict[str, int] | None = None,
+    seq_advances: dict[str, int] | None = None,
 ) -> tuple[str, list[dict[str, str]]]:
     """Expand dynamic wildcard tokens in a prompt string.
 
@@ -887,12 +997,21 @@ def expand_wildcards_in_text(
                     cat, selector = body, "随机"
                 else:
                     for candidate_cat in sorted(available_types):
-                        if (root / candidate_cat / f"{body}.txt").is_file():
+                        cat_dir = _resolve_category_dir(owner_id, candidate_cat)
+                        if cat_dir is not None and _resolve_card_txt(cat_dir, body) is not None:
                             cat, selector = candidate_cat, body
                             break
             if not cat or not selector:
                 return match.group(0)
-            val, picked_card = _pick_from_category(owner_id, cat, selector, r, advance_seq=advance_seq)
+            val, picked_card = _pick_from_category(
+                owner_id,
+                cat,
+                selector,
+                r,
+                advance_seq=advance_seq,
+                seq_state=seq_state,
+                seq_advances=seq_advances,
+            )
             if val is None:
                 return match.group(0)
             changed = True
@@ -912,7 +1031,15 @@ def expand_wildcards_in_text(
                 return match.group(0)
             if cat not in available_types:
                 return match.group(0)
-            val, picked_card = _pick_from_category(owner_id, cat, selector, r, advance_seq=advance_seq)
+            val, picked_card = _pick_from_category(
+                owner_id,
+                cat,
+                selector,
+                r,
+                advance_seq=advance_seq,
+                seq_state=seq_state,
+                seq_advances=seq_advances,
+            )
             if val is None:
                 return match.group(0)
             changed = True
@@ -939,6 +1066,8 @@ def expand_wildcards_in_params(
     params: dict[str, Any],
     *,
     advance_seq: bool = True,
+    seq_state: dict[str, int] | None = None,
+    seq_advances: dict[str, int] | None = None,
 ) -> tuple[dict[str, Any], dict[str, list[dict[str, str]]]]:
     """Expand wildcards across string/text prompt parameters in resolved job params."""
     if not isinstance(params, dict):
@@ -969,7 +1098,14 @@ def expand_wildcards_in_params(
             continue
         if spec.get("format") == "json" or spec.get("widget") == "json":
             continue
-        expanded, exps = expand_wildcards_in_text(owner_id, val, rng=rng, advance_seq=advance_seq)
+        expanded, exps = expand_wildcards_in_text(
+            owner_id,
+            val,
+            rng=rng,
+            advance_seq=advance_seq,
+            seq_state=seq_state,
+            seq_advances=seq_advances,
+        )
         if exps:
             next_params[key] = expanded
             all_expansions[key] = exps

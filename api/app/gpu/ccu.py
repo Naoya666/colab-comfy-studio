@@ -1065,13 +1065,25 @@ def _moment_to_local_date(value: Any, tz: ZoneInfo) -> str | None:
     return None
 
 
+def _normalize_native_image_path(subfolder: Any, filename: Any) -> str:
+    fname = str(filename or "").strip().replace("\\", "/").lstrip("/")
+    if not fname:
+        return ""
+    sub = str(subfolder or "").strip().replace("\\", "/").strip("/")
+    return f"{sub}/{fname}" if sub else fname
+
+
 def _collect_daily_image_counts(session, owner, *, start_date=None, end_date=None) -> dict[str, int]:
     """Count daily generated images across managed jobs/assets and Native ComfyUI (Drive + gateway), deduped."""
+    from collections import Counter
+
     tz = ZoneInfo(settings.studio_timezone)
     managed: dict[str, int] = {}
     gateway_new: dict[str, int] = {}
+    gateway_new_paths: dict[str, list[str]] = {}
     gateway_legacy: dict[str, int] = {}
     drive_native: dict[str, int] = {}
+    drive_paths_by_day: dict[str, list[str]] = {}
     seen_asset_ids: set[str] = set()
 
     def in_range(day: str | None) -> bool:
@@ -1142,8 +1154,13 @@ def _collect_daily_image_counts(session, owner, *, start_date=None, end_date=Non
         if data.get("prompt_id"):
             continue
         day = _moment_to_local_date(row.created_at, tz)
+        if not in_range(day):
+            continue
+        assert day is not None
         if data.get("kind") == "native_output_image":
             add_count(gateway_new, day, 1)
+            rel = _normalize_native_image_path(data.get("subfolder"), data.get("filename"))
+            gateway_new_paths.setdefault(day, []).append(rel)
         else:
             add_count(gateway_legacy, day, 1)
 
@@ -1160,12 +1177,39 @@ def _collect_daily_image_counts(session, owner, *, start_date=None, end_date=Non
                 continue
             if cnt > 0:
                 drive_native[day] = cnt
+    raw_paths_by_day = drive_snap.get("paths_by_day") if isinstance(drive_snap, dict) else None
+    if isinstance(raw_paths_by_day, dict):
+        for day, raw_paths in raw_paths_by_day.items():
+            if not isinstance(day, str) or not in_range(day) or not isinstance(raw_paths, list):
+                continue
+            cleaned = [
+                str(p).strip().replace("\\", "/").strip("/")
+                for p in raw_paths
+                if isinstance(p, str) and str(p).strip()
+            ]
+            if cleaned:
+                drive_paths_by_day[day] = cleaned
 
-    all_days = set(managed) | set(gateway_new) | set(gateway_legacy) | set(drive_native)
-    return {
-        day: managed.get(day, 0) + max(drive_native.get(day, 0), gateway_new.get(day, 0), gateway_legacy.get(day, 0))
-        for day in all_days
-    }
+    all_days = set(managed) | set(gateway_new) | set(gateway_legacy) | set(drive_native) | set(drive_paths_by_day)
+    result: dict[str, int] = {}
+    for day in all_days:
+        drive_count = drive_native.get(day, 0)
+        gw_count = gateway_new.get(day, 0)
+        legacy_count = gateway_legacy.get(day, 0)
+        if day in drive_paths_by_day:
+            remaining_drive = Counter(drive_paths_by_day[day])
+            base_drive = max(drive_count, len(drive_paths_by_day[day]))
+            gw_only = 0
+            for rel in gateway_new_paths.get(day, []):
+                if rel and remaining_drive.get(rel, 0) > 0:
+                    remaining_drive[rel] -= 1
+                else:
+                    gw_only += 1
+            native_count = max(base_drive + gw_only, legacy_count)
+        else:
+            native_count = max(drive_count, gw_count, legacy_count)
+        result[day] = managed.get(day, 0) + native_count
+    return result
 
 
 def _collect_daily_entries(session, rows, owner, *, today=None, start_date=None, end_date=None):

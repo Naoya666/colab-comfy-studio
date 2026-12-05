@@ -339,3 +339,37 @@ def test_dynamic_rates_http_routes_and_compute_specs(tmp_path, monkeypatch):
         monkeypatch.setitem(app.dependency_overrides, current_user, lambda: {"id": owner, "role": "member"})
         assert client.post("/api/gpu/cu/rates/reset", json={}).status_code == 403
         assert client.post("/api/gpu/cu/rates/recalculate", json={}).status_code == 403
+
+
+def test_dynamic_rates_concurrent_first_query_no_integrity_error(tmp_path):
+    """Concurrent first-time queries on a file-backed DB must all succeed without IntegrityError."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    from app.gpu import rates as rates_mod
+
+    store = Store(f"sqlite:///{tmp_path / 'concurrent_rates.sqlite'}")
+    owner = "owner-race"
+    now = 1_800_000_000.0
+    _insert_segment(store, owner, L4_STD, hourly_rate=2.4, duration_minutes=30.0, ended_at=now - 3600)
+
+    # Run concurrent dynamic_rates_overview calls on file-backed SQLite
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        futs = [pool.submit(dynamic_rates_overview, store, owner, now=now) for _ in range(4)]
+        results = [f.result() for f in futs]
+
+    for overview in results:
+        by_id = {item["spec_id"]: item for item in overview["specs"]}
+        assert by_id["L4:SHAPE_STANDARD"]["effective_rate_hourly"] == pytest.approx(2.4)
+        assert by_id["L4:SHAPE_STANDARD"]["rate_source"] == "dynamic"
+
+    # Also test two simultaneous sessions inserting the same cache key via _write_setting_in_session (UPSERT)
+    key = rates_mod._dynamic_rate_setting_key("owner-upsert-race")
+    payload = rates_mod._compute_dynamic_rates_payload([], now=now)
+    with store.Session.begin() as s1, store.Session.begin() as s2:
+        assert rates_mod._read_setting_in_session(s1, key) == {}
+        assert rates_mod._read_setting_in_session(s2, key) == {}
+        rates_mod._write_setting_in_session(s1, key, "owner-upsert-race", payload)
+        s1.commit()
+        # s2 also saw no row earlier; UPSERT handles the already-committed row cleanly
+        rates_mod._write_setting_in_session(s2, key, "owner-upsert-race", payload)
+    store.engine.dispose()

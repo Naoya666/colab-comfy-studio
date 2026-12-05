@@ -553,3 +553,62 @@ def test_local_storage_reverse_thumbs_scan_preview_and_cleanup_keeps_job_prompt(
     job_resp = client.get(f"/api/gpu/jobs/{job['id']}", headers=headers).json()["data"]
     assert job_resp["reverse_result"]["prompt_text"] == "1girl, landscape, sunrise"
     assert job_resp["reverse_request"]["source_summary"]["has_thumbnail"] is False
+
+
+def test_local_storage_reclaims_e2ee_bin_staging_and_protects_active(file_db_client):
+    client, store, data_dir, headers, _user_headers = file_db_client
+    repo = Repository(store)
+    p1 = store.create("projects", "owner", {"title": "E2EE 清理项目"})
+    repo.create(
+        "jobs",
+        "owner",
+        {"project_id": p1["id"], "state": "running", "execution_id": "exec-e2ee-active"},
+        project_id=p1["id"],
+    )
+
+    artifacts_dir = data_dir / "assets" / "artifacts"
+    artifacts_dir.mkdir(parents=True, exist_ok=True)
+
+    # Inactive E2EE staging pair (.e2ee.json + .e2ee.bin + .e2ee.tmp)
+    dead_key = "d" * 32
+    (artifacts_dir / f"{dead_key}.e2ee.json").write_text(
+        json.dumps({"owner_id": "owner", "execution_id": "exec-e2ee-failed"})
+    )
+    (artifacts_dir / f"{dead_key}.e2ee.bin").write_bytes(b"C" * 4096)
+    (artifacts_dir / f"{dead_key}.e2ee.tmp").write_bytes(b"T" * 128)
+
+    # Orphaned .e2ee.bin whose .e2ee.json was already deleted, paired with inactive .json
+    orphan_key = "e" * 32
+    (artifacts_dir / f"{orphan_key}.json").write_text(
+        json.dumps({"owner_id": "owner", "execution_id": "exec-e2ee-old"})
+    )
+    (artifacts_dir / f"{orphan_key}.e2ee.bin").write_bytes(b"O" * 2048)
+
+    # Active E2EE staging pair must stay untouched
+    active_key = "f" * 32
+    (artifacts_dir / f"{active_key}.e2ee.json").write_text(
+        json.dumps({"owner_id": "owner", "execution_id": "exec-e2ee-active"})
+    )
+    (artifacts_dir / f"{active_key}.e2ee.bin").write_bytes(b"A" * 1024)
+
+    prev = client.post(
+        "/api/gpu/storage/local/cleanup/preview",
+        json={"action": "temp_and_orphans"},
+        headers=headers,
+    ).json()["data"]
+    assert prev["item_count"] >= 5
+    assert prev["reclaimable_bytes"] >= 4096 + 128 + 2048
+
+    res = client.post(
+        "/api/gpu/storage/local/cleanup",
+        json={"action": "temp_and_orphans", "confirmed": True},
+        headers=headers,
+    ).json()["data"]
+    assert res["deleted_count"] >= 5
+    assert not (artifacts_dir / f"{dead_key}.e2ee.bin").exists()
+    assert not (artifacts_dir / f"{dead_key}.e2ee.json").exists()
+    assert not (artifacts_dir / f"{dead_key}.e2ee.tmp").exists()
+    assert not (artifacts_dir / f"{orphan_key}.e2ee.bin").exists()
+    assert not (artifacts_dir / f"{orphan_key}.json").exists()
+    assert (artifacts_dir / f"{active_key}.e2ee.bin").exists()
+    assert (artifacts_dir / f"{active_key}.e2ee.json").exists()

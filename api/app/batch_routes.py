@@ -1,4 +1,5 @@
 """Batch and lease HTTP boundary; admission stays injected by application assembly."""
+import inspect
 import os
 
 from fastapi import APIRouter, Depends, Request
@@ -9,10 +10,16 @@ from .gpu.manifest import digest
 from .gpu.repository import Repository
 from .gpu.scheduler import Scheduler
 from .job_schemas import normalize_policy
+from .prompt_library import commit_wildcard_seq_advances, load_wildcard_seq_state
 
 
 def build_batch_router(JobInput, admit_job, public_job):
     router=APIRouter()
+    admit_params = inspect.signature(admit_job).parameters
+    supports_deferred_seq = (
+        ("_seq_state" in admit_params and "_seq_advances" in admit_params)
+        or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in admit_params.values())
+    )
     class BatchInput(BaseModel):
         model_config = ConfigDict(extra="forbid")
         jobs: list[JobInput] = Field(min_length=1, max_length=100)
@@ -97,8 +104,19 @@ def build_batch_router(JobInput, admit_job, public_job):
             raw_job = job.model_dump()
             raw_job["execution_policy"] = effective
             normalized_jobs.append(raw_job)
-        validated = [admit_job(st,user,j,f'validate:{key}:{i}',validate_only=True)
-                     for i,j in enumerate(normalized_jobs)]
+        seq_state = load_wildcard_seq_state(user["id"]) if supports_deferred_seq else None
+        seq_advances: dict[str, int] = {}
+        validated = [
+            admit_job(
+                st,
+                user,
+                j,
+                f"validate:{key}:{i}",
+                validate_only=True,
+                **({"_seq_state": seq_state, "_seq_advances": seq_advances} if supports_deferred_seq else {}),
+            )
+            for i, j in enumerate(normalized_jobs)
+        ]
         replace_target = (
             next(iter(replace_ids))
             if next(iter(reuse_actions)) == "replace" and next(iter(replace_ids))
@@ -118,8 +136,10 @@ def build_batch_router(JobInput, admit_job, public_job):
                 batch_policy = {'mode': storage_mode, 'lifecycle': lifecycle}
                 if "idle_seconds" in body.model_fields_set:
                     batch_policy["idle_seconds"] = body.idle_seconds
-                batch, _ = repo.create_batch(user['id'],validated,key,
-                                             batch_policy,request_body=raw_request)
+                batch, created = repo.create_batch(user['id'],validated,key,
+                                                   batch_policy,request_body=raw_request)
+                if created and seq_advances:
+                    commit_wildcard_seq_advances(user["id"], seq_advances)
             except ValueError as exc:
                 raise APIError("IDEMPOTENCY_CONFLICT", str(exc), 409) from exc
         if replace_target:
