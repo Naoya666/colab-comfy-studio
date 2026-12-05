@@ -196,19 +196,50 @@ def _cmd_status(client: StudioClient, _args: argparse.Namespace) -> Any:
     settings_data = client.settings()
     usage_data = client.usage()
     instances = client.list_instances()
+    active_instances = [
+        {
+            "id": inst.get("id"),
+            "instance_pool": inst.get("instance_pool"),
+            "state": inst.get("state"),
+            "gpu_reported": inst.get("gpu_reported"),
+            "account_alias_snapshot": inst.get("account_alias_snapshot"),
+            "retention_mode": inst.get("retention_mode"),
+            "current_job_id": inst.get("current_job_id"),
+            "idle_deadline_at": inst.get("idle_deadline_at"),
+            "hard_deadline_at": inst.get("hard_deadline_at"),
+        }
+        for inst in instances
+        if isinstance(inst, dict) and not inst.get("runtime_deleted") and inst.get("state") != "deleted"
+    ]
     native_st = client.native_status()
+    usage_summary = {
+        k: usage_data.get(k)
+        for k in (
+            "timezone",
+            "local_date",
+            "today_actual_cu",
+            "history_actual_cu",
+            "daily_cap_cu",
+            "balance_floor_cu",
+            "active_sessions",
+            "fuse",
+            "cu_guard",
+        )
+        if isinstance(usage_data, dict) and k in usage_data
+    }
     return {
         "health": health,
         "real_enabled": settings_data.get("real_enabled"),
         "storage": settings_data.get("storage"),
-        "usage": usage_data,
+        "usage": usage_summary,
         "native": {
             "active": native_st.get("active"),
             "ready": native_st.get("ready"),
             "instance_id": native_st.get("instance_id"),
             "gpu_reported": native_st.get("gpu_reported"),
         },
-        "instances": instances,
+        "active_instances": active_instances,
+        "total_instance_records": len(instances),
     }
 
 
@@ -648,7 +679,10 @@ def _cmd_gen(client: StudioClient, args: argparse.Namespace) -> Any:
 def _cmd_instances(client: StudioClient, args: argparse.Namespace) -> Any:
     sub = args.instances_cmd
     if sub == "list":
-        return {"instances": client.list_instances()}
+        rows = client.list_instances()
+        if not getattr(args, "include_all", False):
+            rows = [r for r in rows if isinstance(r, dict) and not r.get("runtime_deleted") and r.get("state") != "deleted"]
+        return {"instances": rows}
     if sub == "stop":
         return client.stop_instance(args.instance_id)
     if sub == "transfer":
@@ -872,7 +906,8 @@ def build_parser() -> argparse.ArgumentParser:
     # instances
     p_i = sub.add_parser("instances", help="Inspect, stop, or domain-transfer GPU instances")
     i_sub = p_i.add_subparsers(dest="instances_cmd", required=True)
-    i_sub.add_parser("list", help="List GPU instances")
+    p_il = i_sub.add_parser("list", help="List active GPU instances (pass --all for deleted history)")
+    p_il.add_argument("--all", dest="include_all", action="store_true", help="Include deleted historical instances")
     p_is = i_sub.add_parser("stop", help="Stop an instance")
     p_is.add_argument("instance_id")
     p_it = i_sub.add_parser("transfer", help="Domain-transfer an instance between native and creation")
