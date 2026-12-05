@@ -31,7 +31,7 @@ from .gpu.instances import (
 )
 from .gpu.json_prompt import is_json_param
 from .gpu.manifest import digest
-from .gpu.rates import minute_rate
+from .gpu.rates import dynamic_rate_map, resolve_rate_info
 from .gpu.repository import Repository
 from .gpu.reverse_models import (
     MODELS,
@@ -300,14 +300,19 @@ def _pick_spec(repo, owner, body, models):
     return spec, warning
 
 
-def _rate(repo, owner, provider, spec, instance=None):
+def _rate_info(repo, owner, provider, spec, instance=None, *, dynamic_rates=None):
     if provider == "mock":
-        return 0.0
+        return {"minute_rate": 0.0, "hourly_rate": 0.0, "rate_source": None, "sample_count": 0, "stale_window": False, "latest_local_date": None}
     live = None
     if instance:
         with repo.store.db_lock(), repo.store.Session() as session:
             live = ccu.instance_live_rate(session, owner, instance.get("account_id"), instance["id"])
-    return minute_rate(spec, live_rate_hourly=live, fallback_rate=GpuConfig.from_env().unit_rate)
+    dyn = dynamic_rates if dynamic_rates is not None else (dynamic_rate_map(repo, owner) if not live else None)
+    return resolve_rate_info(spec, live_rate_hourly=live, dynamic_rates=dyn, fallback_rate=GpuConfig.from_env().unit_rate)
+
+
+def _rate(repo, owner, provider, spec, instance=None, *, dynamic_rates=None):
+    return _rate_info(repo, owner, provider, spec, instance=instance, dynamic_rates=dynamic_rates)["minute_rate"]
 
 
 def _check_cost(repo, owner, body, instance=None):
@@ -385,15 +390,20 @@ def catalog(request: Request, provider: Provider = "mock", account_id: Id | None
             project_id=project_id,
             account_selection_strategy=account_selection_strategy,
         )
+        dyn_rates = dynamic_rate_map(repo, user["id"]) if provider != "mock" else {}
         for spec in available:
             if spec.get("eligible") is not True:
                 continue
             eligible = [key for key, model in MODELS.items() if check_reverse_compute_eligibility(model, spec)[0]]
             if not eligible:
                 continue
-            rate = _rate(repo, user["id"], provider, spec)
+            info = _rate_info(repo, user["id"], provider, spec, dynamic_rates=dyn_rates)
             specs.append({
-                "key": spec_key(spec), "name": spec.get("name"), "hourly_rate": rate * 60 if rate is not None else None,
+                "key": spec_key(spec), "name": spec.get("name"), "hourly_rate": info["hourly_rate"],
+                "rate_source": info["rate_source"],
+                "rate_sample_count": info["sample_count"],
+                "rate_stale_window": info["stale_window"],
+                "rate_latest_local_date": info["latest_local_date"],
                 "eligible_models": eligible,
             })
         order = {accelerator: index for index, accelerator in enumerate(("NONE", *VRAM_GB))}
@@ -486,10 +496,19 @@ def preview(body: ReverseSelection, request: Request, user=Depends(current_user)
     create = {"target_mode": "create_new", "selectable": False, "instance_pool": POOL_CREATION,
               "effective_spec": body.compute_spec, "lifecycle": body.lifecycle,
               "retain_idle_minutes": body.retain_idle_minutes, "max_runtime_minutes": body.max_runtime_minutes}
+    dyn_rates = dynamic_rate_map(repo, owner) if body.provider != "mock" else {}
     try:
         spec, warning = _pick_spec(repo, owner, body, models)
-        rate = _rate(repo, owner, body.provider, spec)
-        create.update(effective_spec=spec_key(spec), hourly_rate=rate * 60 if rate is not None else None, warning=warning)
+        info = _rate_info(repo, owner, body.provider, spec, dynamic_rates=dyn_rates)
+        create.update(
+            effective_spec=spec_key(spec),
+            hourly_rate=info["hourly_rate"],
+            rate_source=info["rate_source"],
+            rate_sample_count=info["sample_count"],
+            rate_stale_window=info["stale_window"],
+            rate_latest_local_date=info["latest_local_date"],
+            warning=warning,
+        )
         _check_cost(repo, owner, body)
         create["selectable"] = True
     except APIError as exc:
@@ -506,14 +525,18 @@ def preview(body: ReverseSelection, request: Request, user=Depends(current_user)
             continue
         if instance.get("state") not in {"ready", "retained_idle", "busy"}:
             continue
-        rate = _rate(repo, owner, body.provider, actual, instance)
+        info = _rate_info(repo, owner, body.provider, actual, instance, dynamic_rates=dyn_rates)
         cached = instance.get("cached_reverse_models") or []
         option = {
             "target_mode": "reuse_instance", "target_instance_id": instance["id"], "instance_pool": pool,
             "effective_spec": spec_key(actual), "instance_label": instance.get("instance_label"),
             "spec_relation": _relation(actual, body.compute_spec, order) if body.compute_spec else "match",
             "selectable": False, "cached_model_hit": all(key in cached for key in model_keys),
-            "hourly_rate": rate * 60 if rate is not None else None,
+            "hourly_rate": info["hourly_rate"],
+            "rate_source": info["rate_source"],
+            "rate_sample_count": info["sample_count"],
+            "rate_stale_window": info["stale_window"],
+            "rate_latest_local_date": info["latest_local_date"],
             "idle_deadline_at": instance.get("idle_deadline_at"),
         }
         try:

@@ -1290,9 +1290,13 @@ def _commit_clean_transfer(
                 "max_runtime_minutes": max_rt,
                 **storage,
             }
-            from .rates import minute_rate
+            from .rates import dynamic_rate_map, minute_rate
 
-            rate = minute_rate(req_spec, fallback_rate=scheduler.config.unit_rate)
+            rate = minute_rate(
+                req_spec,
+                fallback_rate=scheduler.config.unit_rate,
+                dynamic_rates=dynamic_rate_map(None, owner_id, session=session, now=now),
+            )
             boot_payload = {
                 "transferred_native_bootstrap": True,
                 "transfer_id": transfer_id,

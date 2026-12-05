@@ -10,6 +10,7 @@ import {
 import { cancelGpuJob } from '../lib/gpu-api';
 import { formatAllocationRetryHeadline, formatRetrySpec } from '../lib/allocation-retry-copy';
 import { formatDuration } from '../lib/job-history';
+import { formatRateOptionSuffix } from '../lib/rate-format';
 import { parseJsonPrompt } from '../lib/json-prompt';
 import { jobStageLabel, jobStateLabel } from '../lib/job-stage-rows';
 import { useBodyScrollLock } from '../lib/modal-scroll-lock';
@@ -882,7 +883,7 @@ export function ImageReverseModal({
               <span className="muted small">{[
                 option.instance_pool === 'native' ? '原生域' : '创作域',
                 option.spec_relation && RELATIONS[option.spec_relation], option.cached_model_hit && '模型已缓存',
-                option.hourly_rate != null && `${option.hourly_rate.toFixed(2)} CU/小时`,
+                option.hourly_rate != null && `${option.hourly_rate.toFixed(2)} CU/小时${formatRateOptionSuffix(option) ? `（${formatRateOptionSuffix(option)}）` : ''}`,
                 option.idle_deadline_at && `保留至 ${new Date(option.idle_deadline_at * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`,
                 option.target_mode === 'create_new' && `${lifecycle === 'save' ? '任务后释放' : `空闲保留 ${idle} 分钟`} · 最长运行 ${limit} 分钟`,
               ].filter(Boolean).join(' · ')}</span>

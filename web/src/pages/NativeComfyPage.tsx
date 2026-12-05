@@ -31,6 +31,7 @@ import {
   formatAllocationRetryHeadline,
   formatRetrySpec,
 } from '../lib/allocation-retry-copy';
+import { formatRateSourceTag } from '../lib/rate-format';
 import {
   domainBadgeLabel,
   findTransferableInstancesForNative,
@@ -1265,10 +1266,13 @@ export function NativeComfyPage({ usage, accounts, accountsLoaded, instances, de
             </p>
           )}
           <WorkflowGpuSelection manifest={null} accountId={effectiveAccount || null} value={spec} onChange={value => { setSpec(value); key.current = crypto.randomUUID(); }}
-            rateHint={rate => <p className="muted small">{rate == null || rate <= 0 ? '估算费率未知' : <>
-              {String(spec?.accelerator || 'GPU')} 约 {cuNumber(rate)} CU/小时
-              {selectedBalance?.balance != null && !selectedBalance.error && ` · 当前余额约可运行 ${(selectedBalance.balance / rate).toFixed(1)} 小时`}
-            </>}</p>} />
+            rateHint={(rate, selectedSpec) => {
+              const sourceTag = formatRateSourceTag(selectedSpec);
+              return <p className="muted small">{rate == null || rate <= 0 ? '估算费率未知' : <>
+                {String(spec?.accelerator || 'GPU')} 约 {cuNumber(rate)} CU/小时{sourceTag ? `（${sourceTag}）` : ''}
+                {selectedBalance?.balance != null && !selectedBalance.error && ` · 当前余额约可运行 ${(selectedBalance.balance / rate).toFixed(1)} 小时`}
+              </>}</p>;
+            }} />
           {blocked && <p className="status error" role="alert">{(isAutoAccount ? allEligibleBelowFloor : selectedBalance?.below_floor) ? currentGuard?.message : currentGuard?.daily_message}</p>}
           {storage && <NativeModelSettings value={storage} onChange={value => { setStorage(value); key.current = crypto.randomUUID(); }} />}
           <div className={styles.nativeFieldPair}>

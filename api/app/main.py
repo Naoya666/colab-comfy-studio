@@ -47,8 +47,8 @@ from .gpu.manifest import (
     validate_manifest,
     validate_partial_parameters,
 )
+from .gpu.rates import dynamic_rate_map, mode_param, resolve_rate_info
 from .gpu.rates import estimate as estimate_units
-from .gpu.rates import mode_param
 from .gpu.registry import Registry
 from .gpu.repository import Repository
 from .gpu.scheduler import Scheduler
@@ -512,12 +512,26 @@ def workflow_schema(workflow_id: str, request: Request, compute_spec: str | None
             spec = spec_key(json.loads(compute_spec))
         except ValueError as exc:
             raise APIError("COMPUTE_SPEC_INVALID", "无效的 GPU 规格", 422) from exc
+    dyn_rates = dynamic_rate_map(repo, user["id"])
+    rate_info = resolve_rate_info(spec, dynamic_rates=dyn_rates)
+    rate_meta = {
+        "rate_source": rate_info["rate_source"],
+        "rate_hourly": rate_info["hourly_rate"],
+        "static_reference_rate_hourly": rate_info["static_reference_rate_hourly"],
+        "rate_sample_count": rate_info["sample_count"],
+        "rate_stale_window": rate_info["stale_window"],
+        "rate_latest_local_date": rate_info["latest_local_date"],
+        "rate_window_days": rate_info["window_days"],
+    }
     picked = mode_param(manifest)
     if picked:
-        estimates = {m: estimate_units(repo, user["id"], row["workflow_key"], manifest, spec, cap, mode=m)[0] for m in picked[1]["variants"]}
-        return ok({**manifest, "estimated_units": estimates[picked[1]["default"]], "estimates": estimates}, request)
-    units, _ = estimate_units(repo, user["id"], row["workflow_key"], manifest, spec, cap)
-    return ok({**manifest, "estimated_units": units}, request)
+        estimates = {
+            m: estimate_units(repo, user["id"], row["workflow_key"], manifest, spec, cap, mode=m, dynamic_rates=dyn_rates)[0]
+            for m in picked[1]["variants"]
+        }
+        return ok({**manifest, **rate_meta, "estimated_units": estimates[picked[1]["default"]], "estimates": estimates}, request)
+    units, _ = estimate_units(repo, user["id"], row["workflow_key"], manifest, spec, cap, dynamic_rates=dyn_rates)
+    return ok({**manifest, **rate_meta, "estimated_units": units}, request)
 
 
 
@@ -1285,14 +1299,20 @@ def compute_specs(
     repo = Repository(st)
     _require_account(repo, user["id"], account_id, require_allocation=False)
     from .gpu.colab import GoogleColabProvider
-    from .gpu.rates import minute_rate
     from .gpu.specs import record_discovered_gpu_specs
 
     try:
         specs = GoogleColabProvider(repo, user["id"], account_id=account_id or None).list_specs()
+        dyn_rates = dynamic_rate_map(repo, user["id"])
         for spec in specs:
-            rate = minute_rate(spec)
-            spec["reference_rate_hourly"] = round(rate * 60, 6) if rate is not None else None
+            info = resolve_rate_info(spec, dynamic_rates=dyn_rates)
+            spec["reference_rate_hourly"] = info["hourly_rate"]
+            spec["rate_source"] = info["rate_source"]
+            spec["static_reference_rate_hourly"] = info["static_reference_rate_hourly"]
+            spec["rate_sample_count"] = info["sample_count"]
+            spec["rate_stale_window"] = info["stale_window"]
+            spec["rate_latest_local_date"] = info["latest_local_date"]
+            spec["rate_window_days"] = info["window_days"]
         try:
             record_discovered_gpu_specs(st, user["id"], specs)
         except Exception:

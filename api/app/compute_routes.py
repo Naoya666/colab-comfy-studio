@@ -20,7 +20,13 @@ from .gpu.model_download_priority import (
     model_download_priority_settings,
     save_model_download_priority_settings,
 )
-from .gpu.rates import minute_rate
+from .gpu.rates import (
+    dynamic_rate_map,
+    dynamic_rates_overview,
+    minute_rate,
+    recalculate_dynamic_rates,
+    reset_dynamic_rates,
+)
 from .gpu.repository import Repository
 from .gpu.specs import (
     gpu_spec_order_settings,
@@ -151,6 +157,54 @@ def get_cu_breakdown(
     return ok(summary, request)
 
 
+@router.get("/cu/rates")
+def get_cu_rates(
+    request: Request,
+    refresh: bool = False,
+    user=Depends(current_user),
+    st=Depends(get_store),
+):
+    overview = dynamic_rates_overview(st, user["id"], force_refresh=refresh)
+    return ok(overview, request)
+
+
+@router.post("/cu/rates/reset")
+def post_cu_rates_reset(
+    request: Request,
+    body: dict | None = None,
+    user=Depends(current_user),
+    st=Depends(get_store),
+):
+    admin(user)
+    raw_spec_id = body.get("spec_id") if isinstance(body, dict) else None
+    if raw_spec_id is not None and not isinstance(raw_spec_id, str):
+        raise APIError("INVALID_SPEC_ID", "spec_id 必须为字符串或空", 422)
+    try:
+        overview = reset_dynamic_rates(st, user["id"], spec_id=raw_spec_id)
+    except ValueError as exc:
+        raise APIError("INVALID_SPEC_ID", str(exc), 422) from exc
+    return ok(overview, request)
+
+
+@router.post("/cu/rates/recalculate")
+def post_cu_rates_recalculate(
+    request: Request,
+    body: dict | None = None,
+    user=Depends(current_user),
+    st=Depends(get_store),
+):
+    admin(user)
+    raw_spec_id = body.get("spec_id") if isinstance(body, dict) else None
+    clear_reset = True if not isinstance(body, dict) else bool(body.get("clear_reset", True))
+    if raw_spec_id is not None and not isinstance(raw_spec_id, str):
+        raise APIError("INVALID_SPEC_ID", "spec_id 必须为字符串或空", 422)
+    try:
+        overview = recalculate_dynamic_rates(st, user["id"], spec_id=raw_spec_id, clear_reset=clear_reset)
+    except ValueError as exc:
+        raise APIError("INVALID_SPEC_ID", str(exc), 422) from exc
+    return ok(overview, request)
+
+
 def _require_account(repo, owner_id: str, account_id: str | None, *, require_allocation: bool = True) -> dict | None:
     """Resolve an explicit account without allowing owner or state fallback."""
     if account_id in (None, ""):
@@ -237,7 +291,11 @@ def cuda_smoke(body: dict, request: Request, user=Depends(current_user), st=Depe
             )
         job, created = repo.create_job(user["id"], raw, key)
         if created:
-            rate = minute_rate(eligible[0], fallback_rate=cfg.unit_rate)
+            rate = minute_rate(
+                eligible[0],
+                fallback_rate=cfg.unit_rate,
+                dynamic_rates=dynamic_rate_map(repo, user["id"]),
+            )
             snapshot = {
                 "system_smoke": True,
                 "manifest": {

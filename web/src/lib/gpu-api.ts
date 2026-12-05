@@ -88,7 +88,21 @@ export interface GpuParameter {
   description?: string;
   [key: string]: unknown;
 }
-export interface GpuManifest { model_id?: string; title?: string; description?: string; parameters?: GpuParameter[] | Record<string, Omit<GpuParameter, 'id'>>; [key: string]: unknown; }
+export type RateSource = 'live' | 'dynamic' | 'reference' | 'fallback' | null;
+export interface GpuManifest {
+  model_id?: string;
+  title?: string;
+  description?: string;
+  parameters?: GpuParameter[] | Record<string, Omit<GpuParameter, 'id'>>;
+  rate_source?: RateSource;
+  rate_hourly?: number | null;
+  static_reference_rate_hourly?: number | null;
+  rate_sample_count?: number;
+  rate_stale_window?: boolean;
+  rate_latest_local_date?: string | null;
+  rate_window_days?: number;
+  [key: string]: unknown;
+}
 export interface WorkflowImportWeightSummary {
   total: number;
   huggingface: number;
@@ -319,6 +333,10 @@ export interface ReverseTarget {
   instance_label?: string;
   effective_spec?: GpuSpecKey;
   hourly_rate?: number | null;
+  rate_source?: RateSource;
+  rate_sample_count?: number;
+  rate_stale_window?: boolean;
+  rate_latest_local_date?: string | null;
   idle_deadline_at?: number | null;
   spec_relation?: 'match' | 'upgrade' | 'downgrade';
   cached_model_hit?: boolean;
@@ -596,7 +614,51 @@ export interface ComputeSpec {
   key?: Record<string, unknown> | string;
   reason?: string;
   reference_rate_hourly?: number | null;
+  rate_source?: RateSource;
+  static_reference_rate_hourly?: number | null;
+  rate_sample_count?: number;
+  rate_stale_window?: boolean;
+  rate_latest_local_date?: string | null;
+  rate_window_days?: number;
   [key: string]: unknown;
+}
+export interface DynamicRateSample {
+  instance_id?: string | null;
+  account_id?: string | null;
+  account_alias?: string | null;
+  session_kind?: CuSessionKind | string;
+  local_date?: string | null;
+  started_at?: number | null;
+  ended_at?: number | null;
+  duration_minutes: number;
+  actual_cu: number;
+  rate_hourly: number;
+  in_window: boolean;
+}
+export interface DynamicRateSpecItem {
+  spec_id: string;
+  spec_key: GpuSpecKey;
+  label: string;
+  effective_rate_hourly?: number | null;
+  rate_source?: RateSource;
+  dynamic_rate_hourly?: number | null;
+  static_reference_rate_hourly?: number | null;
+  delta_ratio?: number | null;
+  sample_count: number;
+  window_mode?: 'recent_30d' | 'historical_fallback' | null;
+  stale_window: boolean;
+  latest_ended_at?: number | null;
+  latest_local_date?: string | null;
+  reset_at?: number | null;
+  samples: DynamicRateSample[];
+}
+export interface DynamicRatesOverview {
+  window_days: number;
+  max_samples: number;
+  min_duration_minutes: number;
+  computed_at: number;
+  has_active_reset: boolean;
+  specs: DynamicRateSpecItem[];
 }
 export interface WorkflowBundle { manifest: GpuManifest; api_graph: Record<string, unknown>; object_info: Record<string, unknown>; editable_graph?: Record<string, unknown>; }
 
@@ -1023,6 +1085,19 @@ export function getCuBreakdown({
   if (startDate) query.set('start_date', startDate);
   if (endDate) query.set('end_date', endDate);
   return apiFetch<CuBreakdownResponse>(`/api/gpu/cu/breakdown?${query}`, { cache: 'no-store', signal });
+}
+export function getCuRates(options?: { refresh?: boolean }, signal?: AbortSignal) {
+  const query = options?.refresh ? '?refresh=true' : '';
+  return apiFetch<DynamicRatesOverview>(`/api/gpu/cu/rates${query}`, { cache: 'no-store', signal });
+}
+export function resetCuRates(specId?: string | null) {
+  return apiFetch<DynamicRatesOverview>('/api/gpu/cu/rates/reset', post(specId ? { spec_id: specId } : {}));
+}
+export function recalculateCuRates(specId?: string | null, clearReset = true) {
+  return apiFetch<DynamicRatesOverview>(
+    '/api/gpu/cu/rates/recalculate',
+    post({ ...(specId ? { spec_id: specId } : {}), clear_reset: clearReset }),
+  );
 }
 export const queryCcuBalance = () => apiFetch<CcuBalance>('/api/gpu/compute/cu-balance', { cache: 'no-store' }, 60000);
 export const getGpuSettings = () => apiFetch<GpuSettings>('/api/gpu/settings');

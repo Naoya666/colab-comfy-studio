@@ -744,8 +744,8 @@ def _admit_locked(
         with repo.store.db_lock(), repo.store.Session.begin() as session:
             repo.store.begin_immediate(session)
             recovery.cancel_scheduled_native_plans_in_tx(session, owner, time.time())
-    from .rates import minute_rate
-    rate = minute_rate(body["spec"], fallback_rate=cfg.unit_rate)
+    from .rates import dynamic_rate_map, minute_rate
+    rate = minute_rate(body["spec"], fallback_rate=cfg.unit_rate, dynamic_rates=dynamic_rate_map(repo, owner))
     project = "native-comfy-" + owner
     if not repo.store.get("projects", project, owner):
         repo.store.create("projects", owner, {"title": "原生 ComfyUI", "system": True}, record_id=project)

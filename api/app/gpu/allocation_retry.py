@@ -23,8 +23,8 @@ from app.db import utcnow
 from .compute import GpuConfig
 from .cu_guard import CuGuardService
 from .instances import POOL_CREATION, POOL_EPHEMERAL, POOL_NATIVE, job_pool
+from .rates import dynamic_rate_map, length_factor, minute_rate, mode_param
 from .rates import estimate as estimate_units
-from .rates import length_factor, minute_rate, mode_param
 from .repository import GpuAccountRow, GpuCredentialRow, GpuEventRow, GpuExecutionRow, GpuJobRow, GpuLeaseRow
 from .specs import (
     check_requirements,
@@ -867,14 +867,15 @@ def _pick_next_pair(
 
 def _recalculate_cost_fields(repo, owner_id: str, jdata: Mapping[str, Any], next_spec: dict[str, str]) -> dict[str, Any]:
     cfg = GpuConfig.from_env()
+    dyn_rates = dynamic_rate_map(repo, owner_id)
     pool = job_pool(jdata)
     if pool == POOL_NATIVE:
-        rate = minute_rate({"key": next_spec}, fallback_rate=cfg.unit_rate)
+        rate = minute_rate({"key": next_spec}, fallback_rate=cfg.unit_rate, dynamic_rates=dyn_rates)
         return {"unit_rate": rate}
     if is_reverse_job(jdata) or jdata.get("system_smoke") is True or (
         isinstance(jdata.get("snapshot"), Mapping) and jdata["snapshot"].get("system_smoke") is True
     ):
-        rate = minute_rate({"key": next_spec}, fallback_rate=cfg.unit_rate)
+        rate = minute_rate({"key": next_spec}, fallback_rate=cfg.unit_rate, dynamic_rates=dyn_rates)
         cap = int(jdata.get("max_runtime_minutes") or cfg.max_runtime_minutes)
         units = round(rate * cap, 4) if rate is not None else None
         return {"unit_rate": rate, "estimated_units": units}
@@ -893,6 +894,7 @@ def _recalculate_cost_fields(repo, owner_id: str, jdata: Mapping[str, Any], next
         cap,
         mode=mode,
         fallback_rate=cfg.unit_rate,
+        dynamic_rates=dyn_rates,
     )
     if units is not None and rate is not None:
         units = round(min(units * length_factor(manifest, params), cap * rate), 3)

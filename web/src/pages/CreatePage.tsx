@@ -31,6 +31,7 @@ import type { FixedPromptConfig, TriggerWordChip } from '../lib/fixed-prompts';
 import { isFixedPromptActive, joinPromptParts } from '../lib/fixed-prompts';
 import { isJsonParameter, mergeJsonPrompt, parseJsonPrompt, type JsonSchemaNode } from '../lib/json-prompt';
 import { RUNTIME_HELP } from '../lib/labels';
+import { formatRateSourceTag } from '../lib/rate-format';
 import { useBodyScrollLock } from '../lib/modal-scroll-lock';
 import { workflowTitle, workflowUsage } from '../lib/workflow-copy';
 import { parameterList, parameterKey, cuNumber, shown } from '../lib/ui-helpers';
@@ -364,12 +365,13 @@ export function CreatePanel({
   const mode = variant && params[parameterKey(variant, 0)];
   const estimates = estimateSource?.estimates as Record<string, number | null> | undefined;
   const estimate = typeof mode === 'string' && estimates ? estimates[mode] : estimateSource?.estimated_units;
+  const estimateRateTag = formatRateSourceTag(estimateSource) || '参考';
   const cuHint = runtime === 'colab' && <>
     {cuBlocked && <p className="status error" role="alert">
       {floorBlocked ? guard?.message : guard?.daily_message}。
       <button className={styles.linkButton} type="button" onClick={onEditGuard}>查看 CU 熔断设置</button>
     </p>}
-    <p className="muted small">{estimate == null ? '估算费率未知' : `每个任务约 ${cuNumber(estimate)} CU（参考）`}</p>
+    <p className="muted small">{estimate == null ? '估算费率未知' : `每个任务约 ${cuNumber(estimate)} CU（${estimateRateTag}）`}</p>
   </>;
 
   const specBlocked = runtime === 'colab' && Boolean(specBelowDefaultError);

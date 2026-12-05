@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { Cpu, HardDrive, Info, RefreshCw, Search, Square } from 'lucide-react';
 import { apiMessage, queryCcuBalance, type ComputeSpec, type GpuSettings, type GpuUsage } from '../lib/gpu-api';
+import { CuDynamicRatesCard } from '../components/CuDynamicRatesCard';
 import { CuGuardSettings } from '../components/CuGuardSettings';
 import { CuSessionDetails } from '../components/CuSessionDetails';
 import { ComputeSpecs } from '../components/ComputeSpecs';
@@ -166,6 +167,9 @@ export function ComputePage({
       </Card>
 
       <CuGuardSettings guard={usage?.guard} canEdit={canEditGuard} onSaved={onRefreshUsage} />
+      <div className={styles.workspaceWide}>
+        <CuDynamicRatesCard canEdit={canEditGuard} refreshSignal={usage?.recent_sessions_count ?? usage?.history_actual_cu ?? null} />
+      </div>
       <div className={styles.workspaceWide}><CuSessionDetails usage={usage} /></div>
 
       <div className={styles.workspaceWide}>

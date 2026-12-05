@@ -5,6 +5,7 @@ import {
 } from '../lib/gpu-api';
 import { resolveGpuCheckRequest } from '../lib/colab-check';
 import { DEFAULT_GPU_SPEC_ORDER, isBelowWorkflowDefault } from '../lib/gpu-spec-order';
+import { formatRateOptionSuffix } from '../lib/rate-format';
 import type { GpuAccount } from './AccountDirectory';
 
 export function computeLabel(key: Record<string, unknown> | null | undefined): string {
@@ -21,7 +22,7 @@ export function WorkflowGpuSelection({
   onChange: (key: Record<string, unknown> | null) => void;
   label?: string;
   requireSelection?: boolean;
-  rateHint?: (rate?: number | null) => ReactNode;
+  rateHint?: (rate?: number | null, spec?: ComputeSpec) => ReactNode;
   gpuOrder?: GpuSpecKey[];
 }) {
   const selectId = useId();
@@ -86,9 +87,10 @@ export function WorkflowGpuSelection({
       {specs.map(s => {
         const key = s.key as Record<string, unknown>;
         const belowDefault = Boolean(workflowDefault && isBelowWorkflowDefault(key, workflowDefault, effectiveOrder));
+        const rateSuffix = formatRateOptionSuffix(s);
         return (
           <option key={token(key)} value={token(key)} disabled={belowDefault}>
-            {computeLabel(key)}{s.vram_gb ? ` · ${s.vram_gb} GB 显存` : ''} · {s.reference_rate_hourly != null ? `${s.reference_rate_hourly} CU/h` : '估算费率未知'}{belowDefault ? '（低于工作流默认规格，不支持）' : ''}
+            {computeLabel(key)}{s.vram_gb ? ` · ${s.vram_gb} GB 显存` : ''} · {s.reference_rate_hourly != null ? `${s.reference_rate_hourly} CU/h${rateSuffix ? `（${rateSuffix}）` : ''}` : '估算费率未知'}{belowDefault ? '（低于工作流默认规格，不支持）' : ''}
           </option>
         );
       })}
@@ -99,7 +101,7 @@ export function WorkflowGpuSelection({
         所选 GPU（{computeLabel(value)}）低于工作流默认规格（{computeLabel(workflowDefault)}），不支持降配运行。请改回默认规格或选择更高规格 GPU。
       </p>
     )}
-    {value && rateHint?.(selected?.reference_rate_hourly)}
+    {value && rateHint?.(selected?.reference_rate_hourly, selected)}
     {value && manifest && !selectedTooLow && <p className="status">所选规格可能尚未验证；保留工作流原有精度、模型和生成参数。运行失败也可能消耗 CU。</p>}
     {error && <p className="status error" role="alert">{error}</p>}
     {accountName && <p className="muted small">查询账号：{accountName}。有申请资格不代表当前有空闲 GPU。</p>}

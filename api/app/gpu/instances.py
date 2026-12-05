@@ -1198,12 +1198,13 @@ class InstanceService:
         if self._provider(job) != "colab" or not job.get("creation_fingerprint"):
             return job
         from .ccu import instance_live_rate
-        from .rates import minute_rate
+        from .rates import dynamic_rate_map, minute_rate
 
         data = self._data(instance)
         actual = self._instance_spec(data)
         live_rate = instance_live_rate(session, instance.owner_id, instance.account_id, instance.id)
-        rate = minute_rate(actual, live_rate_hourly=live_rate, fallback_rate=self._cfg("unit_rate"))
+        dyn_rates = dynamic_rate_map(None, instance.owner_id, session=session) if not live_rate else None
+        rate = minute_rate(actual, live_rate_hourly=live_rate, dynamic_rates=dyn_rates, fallback_rate=self._cfg("unit_rate"))
         before = job.get("unit_rate")
         estimate = job.get("estimated_units")
         if rate is not None and before and estimate is not None:

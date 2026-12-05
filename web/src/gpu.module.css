@@ -7678,3 +7678,144 @@
   border-radius: var(--r-sm);
   margin: 0 auto;
 }
+
+/* 动态费率概览卡片 */
+.dynamicRateHeaderActions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.dynamicRateConfirm {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.dynamicRateRowWrap + .dynamicRateRowWrap {
+  border-top: 1px solid var(--line);
+}
+.dynamicRateRow {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  align-items: center;
+  gap: 8px 16px;
+  padding: 12px 14px;
+}
+.dynamicRateIdentity {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+}
+.dynamicRateTitleLine {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.dynamicRateTitleLine strong {
+  font-size: 0.92rem;
+  font-weight: 650;
+  color: var(--text);
+}
+.dynamicRateSub {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 12px;
+  font-size: 0.78rem;
+  color: var(--muted);
+}
+.dynamicRateDelta {
+  font-weight: 600;
+}
+.dynamicRateDelta[data-tone="up"] {
+  color: var(--danger, #e5484d);
+}
+.dynamicRateDelta[data-tone="down"] {
+  color: var(--ok, #30a46c);
+}
+.dynamicRateValue {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 3px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.dynamicRateValue strong {
+  font-size: 1.05rem;
+  font-weight: 700;
+  color: var(--text);
+}
+.dynamicRateValue em {
+  font-style: normal;
+  font-size: 0.76rem;
+  color: var(--muted);
+}
+.dynamicRateActions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px;
+}
+.dynamicRateSamples {
+  padding: 10px 14px 12px;
+  background: var(--card);
+  border-top: 1px dashed var(--line);
+  display: grid;
+  gap: 8px;
+}
+.dynamicRateSamplesHead {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 0.78rem;
+  color: var(--muted);
+}
+.dynamicRateSamplesHead strong {
+  color: var(--text);
+  font-weight: 650;
+}
+.dynamicRateSampleTable {
+  display: grid;
+  gap: 6px;
+}
+.dynamicRateSampleRow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 12px;
+  padding: 6px 10px;
+  border-radius: var(--r-sm);
+  background: var(--bg);
+  border: 1px solid var(--line);
+  font-size: 0.8rem;
+}
+.dynamicRateSampleMeta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+}
+.dynamicRateSampleNums {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  font-variant-numeric: tabular-nums;
+}
+.dynamicRateSampleNums strong {
+  color: var(--text);
+  font-weight: 650;
+}
+@media (max-width: 720px) {
+  .dynamicRateRow {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+  .dynamicRateActions {
+    grid-column: 1 / -1;
+    justify-content: flex-start;
+  }
+}

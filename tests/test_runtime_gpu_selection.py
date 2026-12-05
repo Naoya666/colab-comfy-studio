@@ -173,7 +173,10 @@ def test_cu_estimate_uses_runtime_spec_and_unknown_gpu_can_start_without_rate(mo
     monkeypatch.delenv("GPU_UNIT_RATE", raising=False)
     assert minute_rate(key("unknown-gpu")) is None
     assert minute_rate(key("T4"), live_rate_hourly=6) == 0.1
-    assert minute_rate(key("G4"), fallback_rate=0.2) == 0.2
+    assert minute_rate(key("UNKNOWN_GPU"), fallback_rate=0.2) == 0.2
+    assert minute_rate(key("G4")) == pytest.approx(8.8 / 60)
+    assert minute_rate(key("H100")) == pytest.approx(14.5 / 60)
+    assert minute_rate(key("A100", "SHAPE_HIGHMEM")) == pytest.approx(6.8 / 60)
 
 
 def test_cli_actual_spec_is_never_copied_from_request():

@@ -18,7 +18,7 @@ from app.config import settings
 from app.db import AssetRow, NativeApiPromptRow, SettingRow
 
 from .account_health import COLAB_AUTH_ERRORS, UNHEALTHY, account_credential, credential_state
-from .rates import minute_rate
+from .rates import dynamic_rate_map, minute_rate, refresh_dynamic_rates_in_tx
 from .repository import (
     GpuAccountRow,
     GpuCcuLedgerRow,
@@ -522,10 +522,13 @@ def _should_notify_instance_bill(session, row, data: dict) -> bool:
 def _seal(session, rows, now, *, all_pending=False):
     from app import telegram_notify
 
+    sealed_owners: set[str] = set()
     for row in rows:
         if row.state == "reconciling" and (all_pending or row.data["reconcile_until"] <= now):
             row.state = "closed"
             _refresh(session, row, now)
+            if row.owner_id:
+                sealed_owners.add(row.owner_id)
             data = row.data or {}
             if not _should_notify_instance_bill(session, row, data):
                 continue
@@ -544,6 +547,10 @@ def _seal(session, rows, now, *, all_pending=False):
                 remaining_balance=remaining_bal,
                 now=now,
             )
+    if sealed_owners:
+        session.flush()
+        for sealed_owner in sealed_owners:
+            refresh_dynamic_rates_in_tx(session, sealed_owner, now=now)
 
 
 def _open_session(session, instance, job, lease, started_at):
@@ -565,7 +572,8 @@ def _open_session(session, instance, job, lease, started_at):
         spec = spec_key(raw_spec)
     except ValueError:
         spec = (raw_spec.get("key") or raw_spec) if isinstance(raw_spec, dict) else {}
-    rate = minute_rate(spec)
+    dyn_rates = dynamic_rate_map(None, instance.owner_id, session=session, now=started_at)
+    rate = minute_rate(spec, dynamic_rates=dyn_rates)
     if instance.state != "deleted":
         instance.data = {**data, "unit_rate": rate}
         instance.version += 1
@@ -776,7 +784,8 @@ def sample_and_record(repo, owner, account, source, *, sampler=None, now=None):
                     _refresh(session, row, moment, ccu_after=balance, ccu_after_at=moment)
             sole_live_rate = (snapshot["rate_hourly"] if len(opened) == 1
                               and (snapshot["assignments"] or 0) <= 1 else None)
-            rates = [minute_rate(row.data.get("spec_key"), live_rate_hourly=sole_live_rate)
+            dyn_rates = dynamic_rate_map(None, owner, session=session, now=moment) if candidates else {}
+            rates = [minute_rate(row.data.get("spec_key"), live_rate_hourly=sole_live_rate, dynamic_rates=dyn_rates)
                      if row.state == "open" else row.data.get("unit_rate") for row in candidates]
             weights = [rate or 0 for rate in rates]
             total = sum(weights)
@@ -790,8 +799,14 @@ def sample_and_record(repo, owner, account, source, *, sampler=None, now=None):
                 if row.state == "reconciling":
                     patch.update(ccu_after=balance, ccu_after_at=moment)
                 if part:
-                    patch.update(actual_cu=round(row.data["actual_cu"] + part / 1_000_000, 6),
-                                 attribution="exclusive" if len(candidates) == 1 else "prorated")
+                    was_prorated = bool(row.data.get("had_prorated")) or row.data.get("attribution") == "prorated"
+                    is_prorated = len(candidates) > 1 or was_prorated
+                    patch.update(
+                        actual_cu=round(row.data["actual_cu"] + part / 1_000_000, 6),
+                        attribution="prorated" if is_prorated else "exclusive",
+                    )
+                    if is_prorated:
+                        patch["had_prorated"] = True
                 _refresh(session, row, moment, **patch)
             return snapshot
 
