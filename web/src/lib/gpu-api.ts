@@ -303,7 +303,16 @@ export interface ReverseModel {
 }
 export interface ReverseCatalog {
   models: ReverseModel[];
-  specs: { key: GpuSpecKey; name?: string; hourly_rate?: number | null; eligible_models: string[] }[];
+  specs: {
+    key: GpuSpecKey;
+    name?: string;
+    hourly_rate?: number | null;
+    rate_source?: RateSource;
+    rate_sample_count?: number;
+    rate_stale_window?: boolean;
+    rate_latest_local_date?: string | null;
+    eligible_models: string[];
+  }[];
   spec_error?: string | null;
 }
 export interface ReverseStage {

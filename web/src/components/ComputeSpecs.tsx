@@ -1,5 +1,5 @@
 import type { ComputeSpec } from '../lib/gpu-api';
-import { formatRateOptionSuffix } from '../lib/rate-format';
+import { formatHourlyRateOption } from '../lib/rate-format';
 
 export function ComputeSpecs({ specs }: { specs: ComputeSpec[] }) {
   return <div className="specList">{specs.map((spec, index) => {
@@ -10,9 +10,8 @@ export function ComputeSpecs({ specs }: { specs: ComputeSpec[] }) {
       if (!['VARIANT_GPU', 'GPU'].includes(variant)) return null;
       const accelerator = String(value.accelerator || '未知 GPU');
       const shape = ['SHAPE_HIGHMEM', 'HIGHMEM'].includes(String(value.shape)) ? '高内存' : '标准内存';
-      const suffix = formatRateOptionSuffix(spec);
       const rateText = spec.reference_rate_hourly != null
-        ? ` · ${spec.reference_rate_hourly} CU/h${suffix ? `（${suffix}）` : ''}`
+        ? ` · ${formatHourlyRateOption(spec.reference_rate_hourly, spec)}`
         : '';
       return <span className="pill" key={JSON.stringify(key)}>{accelerator} · {shape}{rateText} · {spec.eligible === true ? '有申请资格' : '未确认申请资格'}</span>;
     }

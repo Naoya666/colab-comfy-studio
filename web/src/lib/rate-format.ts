@@ -47,3 +47,12 @@ export function formatRateDeltaPct(deltaRatio?: number | null): string | null {
   if (pct === 0) return '持平';
   return pct > 0 ? `+${pct}%` : `${pct}%`;
 }
+
+export function formatHourlyRateOption(
+  hourlyRate?: number | null,
+  meta?: RateSourceMeta | null,
+): string {
+  if (hourlyRate == null || !Number.isFinite(hourlyRate)) return '估算费率未知';
+  const suffix = formatRateOptionSuffix(meta);
+  return `${hourlyRate.toFixed(2)} CU/h${suffix ? `（${suffix}）` : ''}`;
+}

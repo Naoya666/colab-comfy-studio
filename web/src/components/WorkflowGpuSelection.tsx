@@ -5,7 +5,7 @@ import {
 } from '../lib/gpu-api';
 import { resolveGpuCheckRequest } from '../lib/colab-check';
 import { DEFAULT_GPU_SPEC_ORDER, isBelowWorkflowDefault } from '../lib/gpu-spec-order';
-import { formatRateOptionSuffix } from '../lib/rate-format';
+import { formatHourlyRateOption } from '../lib/rate-format';
 import type { GpuAccount } from './AccountDirectory';
 
 export function computeLabel(key: Record<string, unknown> | null | undefined): string {
@@ -87,10 +87,9 @@ export function WorkflowGpuSelection({
       {specs.map(s => {
         const key = s.key as Record<string, unknown>;
         const belowDefault = Boolean(workflowDefault && isBelowWorkflowDefault(key, workflowDefault, effectiveOrder));
-        const rateSuffix = formatRateOptionSuffix(s);
         return (
           <option key={token(key)} value={token(key)} disabled={belowDefault}>
-            {computeLabel(key)}{s.vram_gb ? ` · ${s.vram_gb} GB 显存` : ''} · {s.reference_rate_hourly != null ? `${s.reference_rate_hourly} CU/h${rateSuffix ? `（${rateSuffix}）` : ''}` : '估算费率未知'}{belowDefault ? '（低于工作流默认规格，不支持）' : ''}
+            {computeLabel(key)}{s.vram_gb ? ` · ${s.vram_gb} GB 显存` : ''} · {formatHourlyRateOption(s.reference_rate_hourly, s)}{belowDefault ? '（低于工作流默认规格，不支持）' : ''}
           </option>
         );
       })}

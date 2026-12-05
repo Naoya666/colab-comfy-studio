@@ -10,7 +10,7 @@ import {
 import { cancelGpuJob } from '../lib/gpu-api';
 import { formatAllocationRetryHeadline, formatRetrySpec } from '../lib/allocation-retry-copy';
 import { formatDuration } from '../lib/job-history';
-import { formatRateOptionSuffix } from '../lib/rate-format';
+import { formatHourlyRateOption, formatRateOptionSuffix } from '../lib/rate-format';
 import { parseJsonPrompt } from '../lib/json-prompt';
 import { jobStageLabel, jobStateLabel } from '../lib/job-stage-rows';
 import { useBodyScrollLock } from '../lib/modal-scroll-lock';
@@ -813,7 +813,7 @@ export function ImageReverseModal({
         </label>}
 
         <details className="foldable">
-          <summary>算力与保留 · {provider === 'mock' ? '离线模拟' : `Colab · ${selectedAccountLabel}`}{chosenSpec ? ` · ${specName(chosenSpec.key)}` : ''} · {idle} 分钟</summary>
+          <summary>算力与保留 · {provider === 'mock' ? '离线模拟' : `Colab · ${selectedAccountLabel}`}{chosenSpec ? ` · ${specName(chosenSpec.key)}${provider === 'colab' && chosenSpec.hourly_rate != null ? `（${chosenSpec.hourly_rate.toFixed(2)} CU/h）` : ''}` : ''} · {idle} 分钟</summary>
           <div className={`foldContent ${styles.reverseGrid}`}>
             <label className="field">运行方式
               <select value={provider} onChange={(e) => { setProvider(e.target.value as Provider); setSpecIndex(''); }}>
@@ -824,7 +824,11 @@ export function ImageReverseModal({
             <label className="field">新建规格
               <select value={chosenSpec ? JSON.stringify(chosenSpec.key) : ''} onChange={(e) => setSpecIndex(e.target.value)}>
                 {!specs.length && <option value="">暂无可用规格</option>}
-                {specs.map((item) => <option key={JSON.stringify(item.key)} value={JSON.stringify(item.key)}>{specName(item.key)}</option>)}
+                {specs.map((item) => (
+                  <option key={JSON.stringify(item.key)} value={JSON.stringify(item.key)}>
+                    {specName(item.key)}{provider === 'colab' ? ` · ${formatHourlyRateOption(item.hourly_rate, item)}` : ''}
+                  </option>
+                ))}
               </select>
             </label>
             {provider === 'colab' && <label className="field">新建实例账号
