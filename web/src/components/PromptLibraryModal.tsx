@@ -4,6 +4,7 @@ import {
   ArrowUp,
   BookOpen,
   Check,
+  ChevronLeft,
   Dices,
   FolderPlus,
   Image as ImageIcon,
@@ -11,6 +12,7 @@ import {
   Plus,
   RefreshCw,
   Save,
+  SlidersHorizontal,
   Star,
   Trash2,
   Upload,
@@ -118,15 +120,27 @@ export function PromptLibraryModal({
   const [wcSaving, setWcSaving] = useState(false);
   const [wcPreviewResult, setWcPreviewResult] = useState<string>('');
   const [wcShowAssetPicker, setWcShowAssetPicker] = useState(false);
+  const [mobileSettingsOpen, setMobileSettingsOpen] = useState(false);
+  const [wcMobileEditorOpen, setWcMobileEditorOpen] = useState(false);
   const coverFileRef = useRef<HTMLInputElement>(null);
+
+  const isMobileDetail = tab === 'wildcards' && wcMobileEditorOpen;
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
+      if (e.key === 'Escape') {
+        if (mobileSettingsOpen) {
+          setMobileSettingsOpen(false);
+        } else if (isMobileDetail && window.matchMedia('(max-width: 900px)').matches) {
+          setWcMobileEditorOpen(false);
+        } else {
+          onClose();
+        }
+      }
     };
     document.addEventListener('keydown', onKey);
     return () => document.removeEventListener('keydown', onKey);
-  }, [onClose]);
+  }, [mobileSettingsOpen, isMobileDetail, onClose]);
 
   useEffect(() => {
     setShowNonAdapted(dialect === 'anima');
@@ -485,40 +499,83 @@ export function PromptLibraryModal({
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className={styles.modal}>
+      <div className={styles.modal} data-mobile-detail={isMobileDetail}>
         {/* Header */}
         <div className={styles.header}>
-          <div className={styles.headerLeft}>
-            <span className={styles.title}>
-              <BookOpen size={17} aria-hidden />
-              提示词 &amp; Wildcards 卡片库
-            </span>
-            <div className={styles.tabBar} role="tablist">
+          <div className={styles.headerTop}>
+            <div className={styles.headerTitleGroup}>
+              {isMobileDetail && (
+                <button
+                  type="button"
+                  className={styles.mobileBackBtn}
+                  onClick={() => setWcMobileEditorOpen(false)}
+                >
+                  <ChevronLeft size={16} aria-hidden />
+                  返回
+                </button>
+              )}
+              <span className={styles.title}>
+                <BookOpen size={17} aria-hidden />
+                <span className={`${styles.titleText} ${styles.desktopOnly}`}>
+                  提示词 &amp; Wildcards 卡片库
+                </span>
+                <span className={`${styles.titleText} ${styles.mobileOnly}`}>
+                  {isMobileDetail
+                    ? (wcEditOrigName ? `编辑 · ${wcEditOrigName}` : '新建 Wildcard 卡片')
+                    : '提示词 & Wildcards'}
+                </span>
+              </span>
+            </div>
+
+            <div className={styles.mobileHeaderActions}>
               <button
                 type="button"
-                role="tab"
-                aria-selected={tab === 'prompts'}
-                className={styles.tabBtn}
-                data-active={tab === 'prompts'}
-                onClick={() => setTab('prompts')}
+                className={styles.mobileSettingsBtn}
+                data-active={mobileSettingsOpen}
+                aria-label="方言与过滤设置"
+                aria-expanded={mobileSettingsOpen}
+                onClick={() => setMobileSettingsOpen((v) => !v)}
               >
-                <BookOpen size={14} aria-hidden />
-                提示词库
+                <SlidersHorizontal size={13} aria-hidden />
+                <span>{dialect === 'anima' ? 'Booru' : 'MOSS'}</span>
               </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={tab === 'wildcards'}
-                className={styles.tabBtn}
-                data-active={tab === 'wildcards'}
-                onClick={() => setTab('wildcards')}
-              >
-                <Layers size={14} aria-hidden />
-                Wildcards 卡片库
+              <button type="button" className={styles.closeBtn} aria-label="关闭" onClick={onClose}>
+                <X size={16} />
               </button>
             </div>
-            <span className="pill">目标：{targetLabel}</span>
           </div>
+
+          <div className={styles.tabBar} role="tablist">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={tab === 'prompts'}
+              className={styles.tabBtn}
+              data-active={tab === 'prompts'}
+              onClick={() => {
+                setTab('prompts');
+                setWcMobileEditorOpen(false);
+              }}
+            >
+              <BookOpen size={14} aria-hidden />
+              提示词库
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={tab === 'wildcards'}
+              className={styles.tabBtn}
+              data-active={tab === 'wildcards'}
+              onClick={() => {
+                setTab('wildcards');
+                setWcMobileEditorOpen(false);
+              }}
+            >
+              <Layers size={14} aria-hidden />
+              Wildcards 卡片库
+            </button>
+          </div>
+          <span className={`pill ${styles.desktopOnly}`}>目标：{targetLabel}</span>
 
           <div className={styles.headerRight}>
             <div className={styles.dialectGroup} role="group" aria-label="模型方言模式">
@@ -560,6 +617,100 @@ export function PromptLibraryModal({
           </div>
         </div>
 
+        {/* Mobile Settings Popover */}
+        {mobileSettingsOpen && (
+          <div
+            className={styles.mobileSettingsOverlay}
+            onClick={(e) => {
+              if (e.target === e.currentTarget) setMobileSettingsOpen(false);
+            }}
+          >
+            <div className={styles.mobileSettingsSheet}>
+              <div className={styles.mobileSettingsHead}>
+                <span>方言与过滤设置</span>
+                <span className="pill">目标：{targetLabel}</span>
+                <button
+                  type="button"
+                  className={styles.closeBtn}
+                  aria-label="收起设置"
+                  onClick={() => setMobileSettingsOpen(false)}
+                >
+                  <X size={15} />
+                </button>
+              </div>
+
+              <div className={styles.settingsGroup}>
+                <span className={styles.settingsLabel}>模型方言模式</span>
+                <div className={styles.dialectGroup} role="group" aria-label="模型方言模式">
+                  <button
+                    type="button"
+                    className={styles.dialectBtn}
+                    data-active={dialect === 'anima'}
+                    onClick={() => setDialect('anima')}
+                  >
+                    Anima / Booru
+                  </button>
+                  <button
+                    type="button"
+                    className={styles.dialectBtn}
+                    data-active={dialect === 'natural'}
+                    onClick={() => setDialect('natural')}
+                  >
+                    Krea2 / MOSS
+                  </button>
+                </div>
+              </div>
+
+              {tab === 'prompts' && dialect === 'natural' && (
+                <div className={styles.settingsGroup}>
+                  <span className={styles.settingsLabel}>词条显示过滤</span>
+                  <div className={styles.settingsRow}>
+                    <label className={styles.toggleChip} data-active={showNonAdapted}>
+                      <input
+                        type="checkbox"
+                        checked={showNonAdapted}
+                        onChange={(e) => setShowNonAdapted(e.target.checked)}
+                      />
+                      <span>
+                        显示 Booru/画师词
+                        {!showNonAdapted && hiddenByDialectCount > 0 ? ` (+${hiddenByDialectCount})` : ''}
+                      </span>
+                    </label>
+                  </div>
+                </div>
+              )}
+
+              {tab === 'prompts' && dialect === 'anima' && (
+                <div className={styles.settingsGroup}>
+                  <span className={styles.settingsLabel}>Booru 输出格式</span>
+                  <div className={styles.settingsRow}>
+                    <select
+                      className={styles.selectInput}
+                      style={{ flex: 1 }}
+                      aria-label="画师前缀"
+                      value={artistPrefix}
+                      onChange={(e) => setArtistPrefix(e.target.value as ArtistPrefixMode)}
+                    >
+                      <option value="@">画师前缀: @xxx (Anima)</option>
+                      <option value="artist:">画师前缀: artist:xxx</option>
+                      <option value="by ">画师前缀: by xxx</option>
+                      <option value="none">画师无前缀</option>
+                    </select>
+                    <label className={styles.toggleChip} data-active={escapeParens}>
+                      <input
+                        type="checkbox"
+                        checked={escapeParens}
+                        onChange={(e) => setEscapeParens(e.target.checked)}
+                      />
+                      <span>括号转义 \( \)</span>
+                    </label>
+                  </div>
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+
         {tab === 'prompts' ? (
           <>
             <div className={styles.subBar}>
@@ -571,7 +722,7 @@ export function PromptLibraryModal({
                 placeholder="搜索当前分类的中英文提示词…"
               />
               {dialect === 'anima' && (
-                <>
+                <span className={styles.desktopOnly} style={{ display: 'inline-flex', gap: 8, alignItems: 'center' }}>
                   <select
                     className={styles.selectInput}
                     aria-label="画师前缀"
@@ -591,7 +742,7 @@ export function PromptLibraryModal({
                     />
                     <span>括号转义 \( \)</span>
                   </label>
-                </>
+                </span>
               )}
               <button
                 type="button"
@@ -602,12 +753,13 @@ export function PromptLibraryModal({
                 }}
               >
                 <Star size={14} aria-hidden />
-                收藏提示词
+                <span className={styles.desktopOnly}>收藏提示词</span>
+                <span className={styles.mobileOnly}>收藏</span>
               </button>
             </div>
 
             {addingFav && (
-              <div className={styles.subBar}>
+              <div className={styles.subBar} data-wrap-mobile="true">
                 <input
                   type="text"
                   className={styles.searchInput}
@@ -636,6 +788,39 @@ export function PromptLibraryModal({
                   保存
                 </button>
                 <button type="button" className="button secondary small" onClick={() => setAddingFav(false)}>
+                  取消
+                </button>
+              </div>
+            )}
+
+            {newCatOpen && (
+              <div className={styles.subBar}>
+                <input
+                  type="text"
+                  className={styles.searchInput}
+                  placeholder="输入新分类名称…"
+                  value={newCatName}
+                  onChange={(e) => setNewCatName(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') void handleCreatePromptCategory();
+                  }}
+                  autoFocus
+                />
+                <button
+                  type="button"
+                  className="button small"
+                  onClick={() => void handleCreatePromptCategory()}
+                >
+                  确定
+                </button>
+                <button
+                  type="button"
+                  className="button secondary small"
+                  onClick={() => {
+                    setNewCatOpen(false);
+                    setNewCatName('');
+                  }}
+                >
                   取消
                 </button>
               </div>
@@ -677,36 +862,13 @@ export function PromptLibraryModal({
                     </span>
                   </button>
                 ))}
-                {newCatOpen ? (
-                  <div style={{ display: 'flex', gap: 4, marginTop: 6 }}>
-                    <input
-                      type="text"
-                      className={styles.searchInput}
-                      style={{ minWidth: 0, height: 28, fontSize: '0.76rem' }}
-                      placeholder="新分类名"
-                      value={newCatName}
-                      onChange={(e) => setNewCatName(e.target.value)}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter') void handleCreatePromptCategory();
-                      }}
-                    />
-                    <button
-                      type="button"
-                      className="button small"
-                      onClick={() => void handleCreatePromptCategory()}
-                    >
-                      确定
-                    </button>
-                  </div>
-                ) : (
-                  <button
-                    type="button"
-                    className={styles.sideItem}
-                    onClick={() => setNewCatOpen(true)}
-                  >
-                    <span><Plus size={13} style={{ verticalAlign: -2 }} /> 新建分类</span>
-                  </button>
-                )}
+                <button
+                  type="button"
+                  className={styles.sideItem}
+                  onClick={() => setNewCatOpen((v) => !v)}
+                >
+                  <span><Plus size={13} style={{ verticalAlign: -2 }} /> 新建分类</span>
+                </button>
               </aside>
 
               <div className={styles.mainPane}>
@@ -776,9 +938,11 @@ export function PromptLibraryModal({
             </div>
 
             <div className={styles.footer}>
-              <div className={styles.basketChips}>
+              <div className={styles.basketChips} data-empty={selectedTags.length === 0}>
                 {selectedTags.length === 0 ? (
-                  <span className="muted small">点击上方词条多选，然后追加或覆盖填入「{targetLabel}」。</span>
+                  <span className={`muted small ${styles.footerEmptyHint}`}>
+                    点击上方词条多选，然后追加或覆盖填入「{targetLabel}」。
+                  </span>
                 ) : (
                   selectedTags.map((item) => (
                     <span key={item.raw} className={styles.basketItem}>
@@ -823,7 +987,7 @@ export function PromptLibraryModal({
                 </button>
                 <button
                   type="button"
-                  className="button small"
+                  className={`button small ${styles.footerPrimaryBtn}`}
                   disabled={selectedTags.length === 0}
                   onClick={() => {
                     onAppend(formatSelectedForOutput());
@@ -847,7 +1011,7 @@ export function PromptLibraryModal({
                 placeholder="搜索卡片名称或内容…"
               />
               {wcActiveType && (
-                <>
+                <span className={styles.desktopOnly} style={{ display: 'inline-flex', gap: 8, alignItems: 'center' }}>
                   <button
                     type="button"
                     className="button secondary small"
@@ -870,13 +1034,49 @@ export function PromptLibraryModal({
                     <RefreshCw size={14} aria-hidden />
                     插入 __顺序__
                   </button>
-                </>
+                </span>
               )}
-              <button type="button" className="button small" onClick={() => startEditCard()}>
+              <button
+                type="button"
+                className="button small"
+                onClick={() => {
+                  startEditCard();
+                  setWcMobileEditorOpen(true);
+                }}
+              >
                 <Plus size={14} aria-hidden />
                 新建卡片
               </button>
             </div>
+
+            {wcNewTypeOpen && (
+              <div className={styles.subBar}>
+                <input
+                  type="text"
+                  className={styles.searchInput}
+                  placeholder="新卡片分类名（如：服装、画风）"
+                  value={wcNewTypeName}
+                  onChange={(e) => setWcNewTypeName(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') void handleCreateWcType();
+                  }}
+                  autoFocus
+                />
+                <button type="button" className="button small" onClick={() => void handleCreateWcType()}>
+                  新建
+                </button>
+                <button
+                  type="button"
+                  className="button secondary small"
+                  onClick={() => {
+                    setWcNewTypeOpen(false);
+                    setWcNewTypeName('');
+                  }}
+                >
+                  取消
+                </button>
+              </div>
+            )}
 
             <div className={styles.wcBodySplit}>
               {/* Left: Wildcard categories */}
@@ -934,37 +1134,44 @@ export function PromptLibraryModal({
                     </span>
                   </button>
                 ))}
-                {wcNewTypeOpen ? (
-                  <div style={{ display: 'flex', gap: 4, marginTop: 6 }}>
-                    <input
-                      type="text"
-                      className={styles.searchInput}
-                      style={{ minWidth: 0, height: 28, fontSize: '0.76rem' }}
-                      placeholder="如：服装、画风"
-                      value={wcNewTypeName}
-                      onChange={(e) => setWcNewTypeName(e.target.value)}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter') void handleCreateWcType();
-                      }}
-                    />
-                    <button type="button" className="button small" onClick={() => void handleCreateWcType()}>
-                      建
-                    </button>
-                  </div>
-                ) : (
-                  <button
-                    type="button"
-                    className={styles.sideItem}
-                    onClick={() => setWcNewTypeOpen(true)}
-                  >
-                    <span><FolderPlus size={13} style={{ verticalAlign: -2 }} /> 新建分类</span>
-                  </button>
-                )}
+                <button
+                  type="button"
+                  className={styles.sideItem}
+                  onClick={() => setWcNewTypeOpen((v) => !v)}
+                >
+                  <span><FolderPlus size={13} style={{ verticalAlign: -2 }} /> 新建分类</span>
+                </button>
               </aside>
 
               {/* Center: Card grid */}
               <div className={styles.mainPane}>
                 <div className={styles.scrollPane}>
+                  {wcActiveType && (
+                    <div className={`${styles.btnRow} ${styles.mobileOnly}`} style={{ marginBottom: 8 }}>
+                      <button
+                        type="button"
+                        className="button secondary small"
+                        onClick={() => {
+                          onAppend([`__${wcActiveType}/随机__`]);
+                          onToast?.(`已插入动态随机抽卡 __${wcActiveType}/随机__`, 'success');
+                        }}
+                      >
+                        <Dices size={14} aria-hidden />
+                        插入 __随机__
+                      </button>
+                      <button
+                        type="button"
+                        className="button secondary small"
+                        onClick={() => {
+                          onAppend([`__${wcActiveType}/顺序__`]);
+                          onToast?.(`已插入动态顺序轮换 __${wcActiveType}/顺序__`, 'success');
+                        }}
+                      >
+                        <RefreshCw size={14} aria-hidden />
+                        插入 __顺序__
+                      </button>
+                    </div>
+                  )}
                   <div className={styles.infoBanner}>
                     <span>
                       提示词中写入 <code>__分类/卡片__</code>、<code>__分类/随机__</code> 或 <code>__分类/顺序__</code>，后端会在提交给 ComfyUI 前自动展开（批量出图时每张独立抽卡）。多行卡片每次随机抽 1 行。
@@ -973,9 +1180,9 @@ export function PromptLibraryModal({
                   {wcLoading ? (
                     <p className="muted small">加载中…</p>
                   ) : !wcActiveType ? (
-                    <p className="muted small">还没有卡片分类，先点击左侧「新建分类」创建你的第一组 Wildcards。</p>
+                    <p className="muted small">还没有卡片分类，先点击「新建分类」创建你的第一组 Wildcards。</p>
                   ) : filteredWcCards.length === 0 ? (
-                    <p className="muted small">当前分类「{wcActiveType}」下暂无卡片，可在右侧新建并保存。</p>
+                    <p className="muted small">当前分类「{wcActiveType}」下暂无卡片，可点击「新建卡片」创建并保存。</p>
                   ) : (
                     <div className={styles.gridCards}>
                       {filteredWcCards.map((card) => {
@@ -985,7 +1192,10 @@ export function PromptLibraryModal({
                             key={card.token}
                             className={styles.visualCard}
                             data-active={selected || wcEditOrigName === card.name}
-                            onClick={() => startEditCard(card)}
+                            onClick={() => {
+                              startEditCard(card);
+                              setWcMobileEditorOpen(true);
+                            }}
                           >
                             <div className={`${styles.cardMedia} ${styles.cardMediaSquare}`}>
                               {card.has_cover ? (
@@ -1177,10 +1387,12 @@ export function PromptLibraryModal({
               </div>
             </div>
 
-            <div className={styles.footer}>
-              <div className={styles.basketChips}>
+            <div className={styles.footer} data-hide-mobile-detail="true">
+              <div className={styles.basketChips} data-empty={wcSelectedTokens.length === 0}>
                 {wcSelectedTokens.length === 0 ? (
-                  <span className="muted small">勾选卡片后可批量插入动态抽卡标签，或在输入框直接敲 __ 联想插入。</span>
+                  <span className={`muted small ${styles.footerEmptyHint}`}>
+                    勾选卡片后可批量插入动态抽卡标签，或在输入框直接敲 __ 联想插入。
+                  </span>
                 ) : (
                   wcSelectedTokens.map((tok) => (
                     <span key={tok} className={styles.basketItem}>
@@ -1207,7 +1419,7 @@ export function PromptLibraryModal({
                 </button>
                 <button
                   type="button"
-                  className="button small"
+                  className={`button small ${styles.footerPrimaryBtn}`}
                   disabled={wcSelectedTokens.length === 0}
                   onClick={() => {
                     onAppend(wcSelectedTokens);

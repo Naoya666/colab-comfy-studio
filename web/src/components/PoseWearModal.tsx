@@ -1,12 +1,15 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ChevronLeft,
   Copy,
   Dices,
+  LayoutGrid,
   Lock,
   Puzzle,
   RefreshCw,
   Search,
   ShoppingBasket,
+  SlidersHorizontal,
   Unlock,
   X,
   Zap,
@@ -174,16 +177,32 @@ export function PoseWearModal({
   const [slotData, setSlotData] = useState<Record<string, PoseWearItem>>({});
   const [drawLoading, setDrawLoading] = useState<boolean>(false);
 
+  const [mobileSettingsOpen, setMobileSettingsOpen] = useState<boolean>(false);
+  const [mobileCatSheetOpen, setMobileCatSheetOpen] = useState<boolean>(false);
+  const [mobileDetailOpen, setMobileDetailOpen] = useState<boolean>(false);
+  const [mobileBlindboxConfigOpen, setMobileBlindboxConfigOpen] = useState<boolean>(false);
+  const catScrollRef = useRef<HTMLDivElement>(null);
+
+  const isMobileDetail = activeTab === 'browse' && mobileDetailOpen && Boolean(selectedItem);
+  const activeMobileFilterCount = (currentSubCat ? 1 : 0) + (adultMode !== 'all' ? 1 : 0);
+  const enabledSlotCount = useMemo(
+    () => SLOT_DEFS.filter((s) => slotEnabled[s.key]).length,
+    [slotEnabled],
+  );
+
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         if (lightbox) setLightbox(null);
+        else if (mobileCatSheetOpen) setMobileCatSheetOpen(false);
+        else if (mobileSettingsOpen) setMobileSettingsOpen(false);
+        else if (isMobileDetail && window.matchMedia('(max-width: 900px)').matches) setMobileDetailOpen(false);
         else onClose();
       }
     };
     document.addEventListener('keydown', onKey);
     return () => document.removeEventListener('keydown', onKey);
-  }, [lightbox, onClose]);
+  }, [lightbox, mobileCatSheetOpen, mobileSettingsOpen, isMobileDetail, onClose]);
 
   useEffect(() => {
     setShowBooruCatalogs(dialect === 'anima');
@@ -227,6 +246,11 @@ export function PoseWearModal({
       setPage(1);
     }
   }, [visibleCatalogs, currentCatalog]);
+
+  useEffect(() => {
+    const activeEl = catScrollRef.current?.querySelector<HTMLElement>('[data-active="true"]');
+    activeEl?.scrollIntoView({ behavior: 'smooth', inline: 'center', block: 'nearest' });
+  }, [currentCatalog, visibleCatalogs.length]);
 
   const activeCatalogMeta = useMemo(
     () => catalogs.find((c) => c.key === currentCatalog) || null,
@@ -351,39 +375,88 @@ export function PoseWearModal({
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className={styles.modal}>
+      <div className={styles.modal} data-mobile-detail={isMobileDetail}>
         {/* Header */}
         <div className={styles.header}>
-          <div className={styles.headerLeft}>
-            <span className={styles.title}>
-              <Puzzle size={17} aria-hidden />
-              角色·姿势·服装·场景搭配词库
-            </span>
-            <div className={styles.tabBar} role="tablist">
+          <div className={styles.headerTop}>
+            <div className={styles.headerTitleGroup}>
+              {isMobileDetail && (
+                <button
+                  type="button"
+                  className={styles.mobileBackBtn}
+                  onClick={() => setMobileDetailOpen(false)}
+                >
+                  <ChevronLeft size={16} aria-hidden />
+                  返回
+                </button>
+              )}
+              <span className={styles.title}>
+                <Puzzle size={17} aria-hidden />
+                <span className={`${styles.titleText} ${styles.desktopOnly}`}>
+                  角色·姿势·服装·场景搭配词库
+                </span>
+                <span className={`${styles.titleText} ${styles.mobileOnly}`}>
+                  {isMobileDetail ? (selectedItem?.title_zh || '词条详情') : '姿势·服装·场景词库'}
+                </span>
+              </span>
+            </div>
+
+            <div className={styles.mobileHeaderActions}>
               <button
                 type="button"
-                role="tab"
-                aria-selected={activeTab === 'browse'}
-                className={styles.tabBtn}
-                data-active={activeTab === 'browse'}
-                onClick={() => setActiveTab('browse')}
+                className={styles.mobileSettingsBtn}
+                data-active={mobileSettingsOpen}
+                aria-label="方言与筛选设置"
+                aria-expanded={mobileSettingsOpen}
+                onClick={() => {
+                  setMobileCatSheetOpen(false);
+                  setMobileSettingsOpen((v) => !v);
+                }}
               >
-                分类词库挑 ({totalCatalogCount > 1000 ? `${(totalCatalogCount / 10000).toFixed(1)}万+` : totalCatalogCount})
+                <SlidersHorizontal size={13} aria-hidden />
+                <span>{dialect === 'anima' ? 'Booru' : 'MOSS'}</span>
+                {activeTab === 'browse' && activeMobileFilterCount > 0 && (
+                  <span className={styles.filterBadgeDot}>{activeMobileFilterCount}</span>
+                )}
               </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={activeTab === 'draw'}
-                className={styles.tabBtn}
-                data-active={activeTab === 'draw'}
-                onClick={() => setActiveTab('draw')}
-              >
-                <Dices size={14} aria-hidden />
-                盲盒搭套装
+              <button type="button" className={styles.closeBtn} aria-label="关闭" onClick={onClose}>
+                <X size={16} />
               </button>
             </div>
-            <span className="pill">目标：{targetLabel}</span>
           </div>
+
+          <div className={styles.tabBar} role="tablist">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'browse'}
+              className={styles.tabBtn}
+              data-active={activeTab === 'browse'}
+              onClick={() => {
+                setActiveTab('browse');
+                setMobileDetailOpen(false);
+                setMobileCatSheetOpen(false);
+              }}
+            >
+              分类词库挑 ({totalCatalogCount > 1000 ? `${(totalCatalogCount / 10000).toFixed(1)}万+` : totalCatalogCount})
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'draw'}
+              className={styles.tabBtn}
+              data-active={activeTab === 'draw'}
+              onClick={() => {
+                setActiveTab('draw');
+                setMobileDetailOpen(false);
+                setMobileCatSheetOpen(false);
+              }}
+            >
+              <Dices size={14} aria-hidden />
+              盲盒搭套装
+            </button>
+          </div>
+          <span className={`pill ${styles.desktopOnly}`}>目标：{targetLabel}</span>
 
           <div className={styles.headerRight}>
             <div className={styles.dialectGroup} role="group" aria-label="模型方言模式">
@@ -425,26 +498,202 @@ export function PoseWearModal({
           </div>
         </div>
 
+        {/* Mobile Settings & Filter Sheet */}
+        {mobileSettingsOpen && (
+          <div
+            className={styles.mobileSettingsOverlay}
+            onClick={(e) => {
+              if (e.target === e.currentTarget) setMobileSettingsOpen(false);
+            }}
+          >
+            <div className={styles.mobileSettingsSheet}>
+              <div className={styles.mobileSettingsHead}>
+                <span>方言与筛选设置</span>
+                <span className="pill">目标：{targetLabel}</span>
+                <button
+                  type="button"
+                  className={styles.closeBtn}
+                  aria-label="收起设置"
+                  onClick={() => setMobileSettingsOpen(false)}
+                >
+                  <X size={15} />
+                </button>
+              </div>
+
+              <div className={styles.settingsGroup}>
+                <span className={styles.settingsLabel}>模型方言模式</span>
+                <div className={styles.dialectGroup} role="group" aria-label="模型方言模式">
+                  <button
+                    type="button"
+                    className={styles.dialectBtn}
+                    data-active={dialect === 'anima'}
+                    onClick={() => setDialect('anima')}
+                  >
+                    Anima / Booru
+                  </button>
+                  <button
+                    type="button"
+                    className={styles.dialectBtn}
+                    data-active={dialect === 'natural'}
+                    onClick={() => setDialect('natural')}
+                  >
+                    Krea2 / MOSS
+                  </button>
+                </div>
+              </div>
+
+              {activeTab === 'browse' && dialect === 'natural' && (
+                <div className={styles.settingsGroup}>
+                  <span className={styles.settingsLabel}>词库范围</span>
+                  <div className={styles.settingsRow}>
+                    <label className={styles.toggleChip} data-active={showBooruCatalogs}>
+                      <input
+                        type="checkbox"
+                        checked={showBooruCatalogs}
+                        onChange={(e) => setShowBooruCatalogs(e.target.checked)}
+                      />
+                      <span>
+                        显示角色/全量词典
+                        {!showBooruCatalogs && hiddenCatalogCount > 0 ? ` (+${hiddenCatalogCount})` : ''}
+                      </span>
+                    </label>
+                  </div>
+                </div>
+              )}
+
+              {activeTab === 'browse' && (
+                <>
+                  <div className={styles.settingsGroup}>
+                    <span className={styles.settingsLabel}>分级筛选</span>
+                    <div className={styles.dialectGroup} role="group" aria-label="分级筛选">
+                      {([
+                        ['all', '全部'],
+                        ['safe', '全年龄'],
+                        ['adult_only', '仅性感/R18'],
+                      ] as const).map(([val, lbl]) => (
+                        <button
+                          key={val}
+                          type="button"
+                          className={styles.dialectBtn}
+                          data-active={adultMode === val}
+                          onClick={() => {
+                            setAdultMode(val);
+                            setPage(1);
+                          }}
+                        >
+                          {lbl}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  {(activeCatalogMeta?.cats?.length || 0) > 0 && (
+                    <div className={styles.settingsGroup}>
+                      <span className={styles.settingsLabel}>子分类筛选</span>
+                      <select
+                        className={styles.selectInput}
+                        style={{ width: '100%' }}
+                        aria-label="子分类筛选"
+                        value={currentSubCat}
+                        onChange={(e) => {
+                          setCurrentSubCat(e.target.value);
+                          setPage(1);
+                        }}
+                      >
+                        <option value="">全部子分类</option>
+                        {(activeCatalogMeta?.cats || []).map((c) => (
+                          <option key={c} value={c}>{c}</option>
+                        ))}
+                      </select>
+                    </div>
+                  )}
+                </>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* Mobile All-Categories Overlay */}
+        {mobileCatSheetOpen && activeTab === 'browse' && (
+          <div
+            className={styles.mobileSettingsOverlay}
+            onClick={(e) => {
+              if (e.target === e.currentTarget) setMobileCatSheetOpen(false);
+            }}
+          >
+            <div className={styles.mobileSettingsSheet}>
+              <div className={styles.mobileSettingsHead}>
+                <span>选择分类 ({visibleCatalogs.length})</span>
+                <button
+                  type="button"
+                  className={styles.closeBtn}
+                  aria-label="关闭分类列表"
+                  onClick={() => setMobileCatSheetOpen(false)}
+                >
+                  <X size={15} />
+                </button>
+              </div>
+              <div className={styles.catAllGrid}>
+                {visibleCatalogs.map((cat) => (
+                  <button
+                    key={cat.key}
+                    type="button"
+                    className={styles.catAllBtn}
+                    data-active={cat.key === currentCatalog}
+                    data-muted-hint={dialect === 'natural' && cat.booru_specific}
+                    onClick={() => {
+                      setCurrentCatalog(cat.key);
+                      setCurrentSubCat('');
+                      setPage(1);
+                      setMobileDetailOpen(false);
+                      setMobileCatSheetOpen(false);
+                    }}
+                  >
+                    <span className={styles.catAllBtnLabel}>{cat.icon} {cat.label}</span>
+                    <span className={styles.catAllBtnCount}>{cat.total}</span>
+                  </button>
+                ))}
+              </div>
+            </div>
+          </div>
+        )}
+
         {activeTab === 'browse' ? (
           <>
-            {/* Catalog tabs */}
-            <div className={styles.catBar}>
-              {visibleCatalogs.map((cat) => (
-                <button
-                  key={cat.key}
-                  type="button"
-                  className={styles.pill}
-                  data-active={cat.key === currentCatalog}
-                  data-muted-hint={dialect === 'natural' && cat.booru_specific}
-                  onClick={() => {
-                    setCurrentCatalog(cat.key);
-                    setCurrentSubCat('');
-                    setPage(1);
-                  }}
-                >
-                  <span>{cat.icon} {cat.label} ({cat.total})</span>
-                </button>
-              ))}
+            {/* Catalog tabs: desktop wrap, mobile single-row scroll + expand all */}
+            <div className={styles.catBarWrap}>
+              <div className={styles.catBarScroll} ref={catScrollRef}>
+                {visibleCatalogs.map((cat) => (
+                  <button
+                    key={cat.key}
+                    type="button"
+                    className={styles.pill}
+                    data-active={cat.key === currentCatalog}
+                    data-muted-hint={dialect === 'natural' && cat.booru_specific}
+                    onClick={() => {
+                      setCurrentCatalog(cat.key);
+                      setCurrentSubCat('');
+                      setPage(1);
+                      setMobileDetailOpen(false);
+                    }}
+                  >
+                    <span>{cat.icon} {cat.label} ({cat.total})</span>
+                  </button>
+                ))}
+              </div>
+              <button
+                type="button"
+                className={styles.catExpandBtn}
+                aria-label="展开全部分类"
+                aria-expanded={mobileCatSheetOpen}
+                onClick={() => {
+                  setMobileSettingsOpen(false);
+                  setMobileCatSheetOpen((v) => !v);
+                }}
+              >
+                <LayoutGrid size={13} aria-hidden />
+                <span>全部</span>
+              </button>
             </div>
 
             {/* Search & Filters */}
@@ -462,40 +711,42 @@ export function PoseWearModal({
                   }
                 }}
               />
-              <select
-                className={styles.selectInput}
-                aria-label="子分类筛选"
-                value={currentSubCat}
-                onChange={(e) => {
-                  setCurrentSubCat(e.target.value);
-                  setPage(1);
-                }}
-              >
-                <option value="">全部子分类</option>
-                {(activeCatalogMeta?.cats || []).map((c) => (
-                  <option key={c} value={c}>{c}</option>
-                ))}
-              </select>
-              <div className={styles.dialectGroup} role="group" aria-label="分级筛选">
-                {([
-                  ['all', '全部'],
-                  ['safe', '全年龄'],
-                  ['adult_only', '仅性感/R18'],
-                ] as const).map(([val, lbl]) => (
-                  <button
-                    key={val}
-                    type="button"
-                    className={styles.dialectBtn}
-                    data-active={adultMode === val}
-                    onClick={() => {
-                      setAdultMode(val);
-                      setPage(1);
-                    }}
-                  >
-                    {lbl}
-                  </button>
-                ))}
-              </div>
+              <span className={styles.desktopOnly} style={{ display: 'inline-flex', gap: 8, alignItems: 'center' }}>
+                <select
+                  className={styles.selectInput}
+                  aria-label="子分类筛选"
+                  value={currentSubCat}
+                  onChange={(e) => {
+                    setCurrentSubCat(e.target.value);
+                    setPage(1);
+                  }}
+                >
+                  <option value="">全部子分类</option>
+                  {(activeCatalogMeta?.cats || []).map((c) => (
+                    <option key={c} value={c}>{c}</option>
+                  ))}
+                </select>
+                <div className={styles.dialectGroup} role="group" aria-label="分级筛选">
+                  {([
+                    ['all', '全部'],
+                    ['safe', '全年龄'],
+                    ['adult_only', '仅性感/R18'],
+                  ] as const).map(([val, lbl]) => (
+                    <button
+                      key={val}
+                      type="button"
+                      className={styles.dialectBtn}
+                      data-active={adultMode === val}
+                      onClick={() => {
+                        setAdultMode(val);
+                        setPage(1);
+                      }}
+                    >
+                      {lbl}
+                    </button>
+                  ))}
+                </div>
+              </span>
               <button
                 type="button"
                 className="button small"
@@ -508,6 +759,38 @@ export function PoseWearModal({
                 搜索
               </button>
             </div>
+
+            {/* Mobile active filter summary strip */}
+            {activeMobileFilterCount > 0 && (
+              <div className={styles.activeFilterStrip}>
+                {currentSubCat && (
+                  <button
+                    type="button"
+                    className={styles.activeFilterChip}
+                    onClick={() => {
+                      setCurrentSubCat('');
+                      setPage(1);
+                    }}
+                  >
+                    <span>子分类：{currentSubCat}</span>
+                    <X size={11} aria-hidden />
+                  </button>
+                )}
+                {adultMode !== 'all' && (
+                  <button
+                    type="button"
+                    className={styles.activeFilterChip}
+                    onClick={() => {
+                      setAdultMode('all');
+                      setPage(1);
+                    }}
+                  >
+                    <span>{adultMode === 'safe' ? '仅全年龄' : '仅性感/R18'}</span>
+                    <X size={11} aria-hidden />
+                  </button>
+                )}
+              </div>
+            )}
 
             {/* Split Grid + Detail */}
             <div className={styles.bodySplit}>
@@ -527,7 +810,10 @@ export function PoseWearModal({
                           type="button"
                           className={styles.textCard}
                           data-active={selectedItem?.id === it.id}
-                          onClick={() => setSelectedItem(it)}
+                          onClick={() => {
+                            setSelectedItem(it);
+                            setMobileDetailOpen(true);
+                          }}
                         >
                           <strong>{it.title_zh}</strong>
                           <code>{it.prompt}</code>
@@ -543,7 +829,10 @@ export function PoseWearModal({
                           type="button"
                           className={styles.visualCard}
                           data-active={selectedItem?.id === it.id}
-                          onClick={() => setSelectedItem(it)}
+                          onClick={() => {
+                            setSelectedItem(it);
+                            setMobileDetailOpen(true);
+                          }}
                         >
                           <PoseThumb
                             src={it.thumb_url}
@@ -684,95 +973,122 @@ export function PoseWearModal({
         ) : (
           /* Tab 2: Blindbox Draw */
           <div className={styles.mainPane}>
-            <div className={styles.subBar}>
-              <select
-                className={styles.selectInput}
-                aria-label="人物模式"
-                value={charMode}
-                onChange={(e) => setCharMode(e.target.value as 'anime_char' | 'oc')}
-              >
-                <option value="anime_char">热门二游动漫角色</option>
-                <option value="oc">原创人设 (OC)</option>
-              </select>
-              {charMode === 'anime_char' && (
-                <select
-                  className={styles.selectInput}
-                  aria-label="角色作品"
-                  value={charSeries}
-                  onChange={(e) => setCharSeries(e.target.value)}
-                >
-                  {CHAR_SERIES_OPTS.map(([val, lbl]) => (
-                    <option key={val} value={val}>{lbl}</option>
-                  ))}
-                </select>
-              )}
-              <select
-                className={styles.selectInput}
-                aria-label="姿势库"
-                value={poseLib}
-                onChange={(e) => setPoseLib(e.target.value as 'poses' | 'depths')}
-              >
-                <option value="poses">标准姿势 (288)</option>
-                <option value="depths">景深姿势 (288)</option>
-              </select>
-              <select
-                className={styles.selectInput}
-                aria-label="人数"
-                value={peopleMode}
-                onChange={(e) => setPeopleMode(e.target.value as 'solo' | 'couple' | 'all')}
-              >
-                <option value="solo">单人</option>
-                <option value="couple">双人</option>
-                <option value="all">不限人数</option>
-              </select>
-              <select
-                className={styles.selectInput}
-                aria-label="服装池"
-                value={outfitPool}
-                onChange={(e) => setOutfitPool(e.target.value as 'anime' | 'costumes' | 'dynasties')}
-              >
-                <option value="anime">二次元服装</option>
-                <option value="costumes">常规服装</option>
-                <option value="dynasties">古风服饰</option>
-              </select>
-              <select
-                className={styles.selectInput}
-                aria-label="分级"
-                value={drawAdultMode}
-                onChange={(e) => setDrawAdultMode(e.target.value as 'all' | 'safe' | 'adult_only')}
-              >
-                <option value="all">全部分级</option>
-                <option value="safe">仅全年龄</option>
-                <option value="adult_only">仅性感/R18</option>
-              </select>
+            <div className={styles.blindboxMobileBar}>
               <button
                 type="button"
                 className="button small"
+                style={{ flex: 1 }}
                 disabled={drawLoading}
-                onClick={() => void handleDrawAll()}
+                onClick={() => {
+                  setMobileBlindboxConfigOpen(false);
+                  void handleDrawAll();
+                }}
               >
                 <Dices size={14} aria-hidden />
                 {drawLoading ? '抽取中…' : '一键抽一套'}
               </button>
+              <button
+                type="button"
+                className="button secondary small"
+                aria-expanded={mobileBlindboxConfigOpen}
+                onClick={() => setMobileBlindboxConfigOpen((v) => !v)}
+              >
+                <SlidersHorizontal size={13} aria-hidden />
+                抽卡配置 ({enabledSlotCount})
+              </button>
             </div>
 
-            <div className={styles.catBar}>
-              {SLOT_DEFS.map((slot) => (
-                <label
-                  key={slot.key}
-                  className={styles.toggleChip}
-                  data-active={Boolean(slotEnabled[slot.key])}
+            <div className={styles.blindboxConfigDesk} data-open={mobileBlindboxConfigOpen}>
+              <div className={styles.subBar}>
+                <select
+                  className={styles.selectInput}
+                  aria-label="人物模式"
+                  value={charMode}
+                  onChange={(e) => setCharMode(e.target.value as 'anime_char' | 'oc')}
                 >
-                  <input
-                    type="checkbox"
-                    checked={Boolean(slotEnabled[slot.key])}
-                    onChange={(e) =>
-                      setSlotEnabled((prev) => ({ ...prev, [slot.key]: e.target.checked }))
-                    }
-                  />
-                  <span>{slot.label}</span>
-                </label>
-              ))}
+                  <option value="anime_char">热门二游动漫角色</option>
+                  <option value="oc">原创人设 (OC)</option>
+                </select>
+                {charMode === 'anime_char' && (
+                  <select
+                    className={styles.selectInput}
+                    aria-label="角色作品"
+                    value={charSeries}
+                    onChange={(e) => setCharSeries(e.target.value)}
+                  >
+                    {CHAR_SERIES_OPTS.map(([val, lbl]) => (
+                      <option key={val} value={val}>{lbl}</option>
+                    ))}
+                  </select>
+                )}
+                <select
+                  className={styles.selectInput}
+                  aria-label="姿势库"
+                  value={poseLib}
+                  onChange={(e) => setPoseLib(e.target.value as 'poses' | 'depths')}
+                >
+                  <option value="poses">标准姿势 (288)</option>
+                  <option value="depths">景深姿势 (288)</option>
+                </select>
+                <select
+                  className={styles.selectInput}
+                  aria-label="人数"
+                  value={peopleMode}
+                  onChange={(e) => setPeopleMode(e.target.value as 'solo' | 'couple' | 'all')}
+                >
+                  <option value="solo">单人</option>
+                  <option value="couple">双人</option>
+                  <option value="all">不限人数</option>
+                </select>
+                <select
+                  className={styles.selectInput}
+                  aria-label="服装池"
+                  value={outfitPool}
+                  onChange={(e) => setOutfitPool(e.target.value as 'anime' | 'costumes' | 'dynasties')}
+                >
+                  <option value="anime">二次元服装</option>
+                  <option value="costumes">常规服装</option>
+                  <option value="dynasties">古风服饰</option>
+                </select>
+                <select
+                  className={styles.selectInput}
+                  aria-label="分级"
+                  value={drawAdultMode}
+                  onChange={(e) => setDrawAdultMode(e.target.value as 'all' | 'safe' | 'adult_only')}
+                >
+                  <option value="all">全部分级</option>
+                  <option value="safe">仅全年龄</option>
+                  <option value="adult_only">仅性感/R18</option>
+                </select>
+                <button
+                  type="button"
+                  className={`button small ${styles.desktopOnly}`}
+                  disabled={drawLoading}
+                  onClick={() => void handleDrawAll()}
+                >
+                  <Dices size={14} aria-hidden />
+                  {drawLoading ? '抽取中…' : '一键抽一套'}
+                </button>
+              </div>
+
+              <div className={styles.catBar}>
+                {SLOT_DEFS.map((slot) => (
+                  <label
+                    key={slot.key}
+                    className={styles.toggleChip}
+                    data-active={Boolean(slotEnabled[slot.key])}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={Boolean(slotEnabled[slot.key])}
+                      onChange={(e) =>
+                        setSlotEnabled((prev) => ({ ...prev, [slot.key]: e.target.checked }))
+                      }
+                    />
+                    <span>{slot.label}</span>
+                  </label>
+                ))}
+              </div>
             </div>
 
             <div className={styles.scrollPane}>
@@ -870,9 +1186,9 @@ export function PoseWearModal({
 
         {/* Shared Basket Footer */}
         <div className={styles.footer}>
-          <div className={styles.basketChips}>
+          <div className={styles.basketChips} data-empty={basket.length === 0}>
             {basket.length === 0 ? (
-              <span className="muted small">
+              <span className={`muted small ${styles.footerEmptyHint}`}>
                 搭配篮为空：可在上方点「加入搭配篮」自由拼装姿势 + 服装 + 场景，或点「直接追加」立刻插入。
               </span>
             ) : (
@@ -912,7 +1228,7 @@ export function PoseWearModal({
             </button>
             <button
               type="button"
-              className="button small"
+              className={`button small ${styles.footerPrimaryBtn}`}
               disabled={basket.length === 0}
               onClick={() => {
                 onAppend(basket.map((b) => b.prompt));

@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Palette, Search, Sparkles, X } from 'lucide-react';
+import { ChevronLeft, Palette, Search, SlidersHorizontal, Sparkles, X } from 'lucide-react';
 import {
   danbooruAutocomplete,
   danbooruSearch,
@@ -79,17 +79,24 @@ export function DanbooruModal({
   const [selectedPost, setSelectedPost] = useState<DanbooruPost | null>(null);
   const [checkedMap, setCheckedMap] = useState<Record<string, boolean>>({});
   const [lightbox, setLightbox] = useState<{ src: string; title: string } | null>(null);
+  const [mobileSettingsOpen, setMobileSettingsOpen] = useState<boolean>(false);
+  const [mobileDetailOpen, setMobileDetailOpen] = useState<boolean>(false);
+
+  const isMobileDetail = mobileDetailOpen && Boolean(selectedPost);
+  const activeMobileFilterCount = (rating === 'all' ? 1 : 0) + (!filterJunk ? 1 : 0);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         if (lightbox) setLightbox(null);
+        else if (mobileSettingsOpen) setMobileSettingsOpen(false);
+        else if (isMobileDetail && window.matchMedia('(max-width: 900px)').matches) setMobileDetailOpen(false);
         else onClose();
       }
     };
     document.addEventListener('keydown', onKey);
     return () => document.removeEventListener('keydown', onKey);
-  }, [lightbox, onClose]);
+  }, [lightbox, mobileSettingsOpen, isMobileDetail, onClose]);
 
   useEffect(() => {
     setShowBooruGroups(dialect === 'anima');
@@ -112,8 +119,12 @@ export function DanbooruModal({
         setNote(res.note || '');
         if (res.posts?.length) {
           setSelectedPost(res.posts[0]);
+          if (res.posts.length === 1 && (/^https?:\/\//i.test(appliedQuery) || /^\d+$/.test(appliedQuery))) {
+            setMobileDetailOpen(true);
+          }
         } else {
           setSelectedPost(null);
+          setMobileDetailOpen(false);
         }
       })
       .catch((err) => {
@@ -228,16 +239,54 @@ export function DanbooruModal({
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className={styles.modal}>
+      <div className={styles.modal} data-mobile-detail={isMobileDetail}>
         {/* Header */}
         <div className={styles.header}>
-          <div className={styles.headerLeft}>
-            <span className={styles.title}>
-              <Sparkles size={17} aria-hidden />
-              Danbooru 搜图 &amp; 抄作业
-            </span>
-            <span className="pill">目标：{targetLabel}</span>
+          <div className={styles.headerTop}>
+            <div className={styles.headerTitleGroup}>
+              {isMobileDetail && (
+                <button
+                  type="button"
+                  className={styles.mobileBackBtn}
+                  onClick={() => setMobileDetailOpen(false)}
+                >
+                  <ChevronLeft size={16} aria-hidden />
+                  返回
+                </button>
+              )}
+              <span className={styles.title}>
+                <Sparkles size={17} aria-hidden />
+                <span className={`${styles.titleText} ${styles.desktopOnly}`}>
+                  Danbooru 搜图 &amp; 抄作业
+                </span>
+                <span className={`${styles.titleText} ${styles.mobileOnly}`}>
+                  {isMobileDetail ? `Post #${selectedPost?.id}` : 'Danbooru 搜图'}
+                </span>
+              </span>
+            </div>
+
+            <div className={styles.mobileHeaderActions}>
+              <button
+                type="button"
+                className={styles.mobileSettingsBtn}
+                data-active={mobileSettingsOpen}
+                aria-label="方言与筛选设置"
+                aria-expanded={mobileSettingsOpen}
+                onClick={() => setMobileSettingsOpen((v) => !v)}
+              >
+                <SlidersHorizontal size={13} aria-hidden />
+                <span>{dialect === 'anima' ? 'Booru' : 'MOSS'}</span>
+                {activeMobileFilterCount > 0 && (
+                  <span className={styles.filterBadgeDot}>{activeMobileFilterCount}</span>
+                )}
+              </button>
+              <button type="button" className={styles.closeBtn} aria-label="关闭" onClick={onClose}>
+                <X size={16} />
+              </button>
+            </div>
           </div>
+
+          <span className={`pill ${styles.desktopOnly}`}>目标：{targetLabel}</span>
 
           <div className={styles.headerRight}>
             <div className={styles.dialectGroup} role="group" aria-label="模型方言模式">
@@ -278,6 +327,132 @@ export function DanbooruModal({
             </button>
           </div>
         </div>
+
+        {/* Mobile Settings & Filter Sheet */}
+        {mobileSettingsOpen && (
+          <div
+            className={styles.mobileSettingsOverlay}
+            onClick={(e) => {
+              if (e.target === e.currentTarget) setMobileSettingsOpen(false);
+            }}
+          >
+            <div className={styles.mobileSettingsSheet}>
+              <div className={styles.mobileSettingsHead}>
+                <span>方言与筛选设置</span>
+                <span className="pill">目标：{targetLabel}</span>
+                <button
+                  type="button"
+                  className={styles.closeBtn}
+                  aria-label="收起设置"
+                  onClick={() => setMobileSettingsOpen(false)}
+                >
+                  <X size={15} />
+                </button>
+              </div>
+
+              <div className={styles.settingsGroup}>
+                <span className={styles.settingsLabel}>模型方言模式</span>
+                <div className={styles.dialectGroup} role="group" aria-label="模型方言模式">
+                  <button
+                    type="button"
+                    className={styles.dialectBtn}
+                    data-active={dialect === 'anima'}
+                    onClick={() => setDialect('anima')}
+                  >
+                    Anima / Booru
+                  </button>
+                  <button
+                    type="button"
+                    className={styles.dialectBtn}
+                    data-active={dialect === 'natural'}
+                    onClick={() => setDialect('natural')}
+                  >
+                    Krea2 / MOSS
+                  </button>
+                </div>
+              </div>
+
+              <div className={styles.settingsGroup}>
+                <span className={styles.settingsLabel}>搜图分级</span>
+                <div className={styles.dialectGroup} role="group" aria-label="分级">
+                  <button
+                    type="button"
+                    className={styles.dialectBtn}
+                    data-active={rating === 'all'}
+                    onClick={() => {
+                      setRating('all');
+                      setPage(1);
+                    }}
+                  >
+                    全部
+                  </button>
+                  <button
+                    type="button"
+                    className={styles.dialectBtn}
+                    data-active={rating === 'safe'}
+                    onClick={() => {
+                      setRating('safe');
+                      setPage(1);
+                    }}
+                  >
+                    全年龄
+                  </button>
+                </div>
+              </div>
+
+              <div className={styles.settingsGroup}>
+                <span className={styles.settingsLabel}>标签过滤与格式</span>
+                <div className={styles.settingsRow}>
+                  <label className={styles.toggleChip} data-active={filterJunk}>
+                    <input
+                      type="checkbox"
+                      checked={filterJunk}
+                      onChange={(e) => setFilterJunk(e.target.checked)}
+                    />
+                    <span>过滤水印/文字杂项词</span>
+                  </label>
+                  {dialect === 'natural' && (
+                    <label className={styles.toggleChip} data-active={showBooruGroups}>
+                      <input
+                        type="checkbox"
+                        checked={showBooruGroups}
+                        onChange={(e) => setShowBooruGroups(e.target.checked)}
+                      />
+                      <span>
+                        显示画师/角色/作品
+                        {!showBooruGroups && hiddenBooruGroupTagCount > 0 ? ` (+${hiddenBooruGroupTagCount})` : ''}
+                      </span>
+                    </label>
+                  )}
+                  {dialect === 'anima' && (
+                    <>
+                      <select
+                        className={styles.selectInput}
+                        style={{ flex: 1 }}
+                        aria-label="画师前缀"
+                        value={artistPrefix}
+                        onChange={(e) => setArtistPrefix(e.target.value as ArtistPrefixMode)}
+                      >
+                        <option value="@">画师: @xxx (Anima)</option>
+                        <option value="artist:">画师: artist:xxx</option>
+                        <option value="by ">画师: by xxx</option>
+                        <option value="none">画师无前缀</option>
+                      </select>
+                      <label className={styles.toggleChip} data-active={escapeParens}>
+                        <input
+                          type="checkbox"
+                          checked={escapeParens}
+                          onChange={(e) => setEscapeParens(e.target.checked)}
+                        />
+                        <span>括号转义</span>
+                      </label>
+                    </>
+                  )}
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
 
         {/* Search bar */}
         <div className={styles.subBar}>
@@ -330,7 +505,7 @@ export function DanbooruModal({
             )}
           </div>
 
-          <div className={styles.dialectGroup} role="group" aria-label="分级">
+          <div className={`${styles.dialectGroup} ${styles.desktopOnly}`} role="group" aria-label="分级">
             <button
               type="button"
               className={styles.dialectBtn}
@@ -365,7 +540,8 @@ export function DanbooruModal({
             }}
           >
             <Search size={14} aria-hidden />
-            搜索 / 解析
+            <span className={styles.desktopOnly}>搜索 / 解析</span>
+            <span className={styles.mobileOnly}>搜索</span>
           </button>
         </div>
 
@@ -412,7 +588,10 @@ export function DanbooruModal({
                       type="button"
                       className={styles.visualCard}
                       data-active={selectedPost?.id === post.id}
-                      onClick={() => setSelectedPost(post)}
+                      onClick={() => {
+                        setSelectedPost(post);
+                        setMobileDetailOpen(true);
+                      }}
                     >
                       <div className={styles.cardMedia}>
                         <img src={post.thumb_url} alt={`Post #${post.id}`} loading="lazy" />
@@ -497,11 +676,24 @@ export function DanbooruModal({
                       <button type="button" className="button secondary small" onClick={() => applyPreset('none')}>
                         清空
                       </button>
+                      {onApplyArtistsToFixed && artistTagsOutput.length > 0 && (
+                        <button
+                          type="button"
+                          className={`button secondary small ${styles.mobileOnly}`}
+                          onClick={() => {
+                            onApplyArtistsToFixed(artistTagsOutput);
+                            onToast?.(`已将 ${artistTagsOutput.length} 位画师填入固定提示词`, 'success');
+                          }}
+                        >
+                          <Palette size={13} aria-hidden />
+                          画师入固定词 ({artistTagsOutput.length})
+                        </button>
+                      )}
                     </div>
                   </div>
                 </div>
 
-                <div className={styles.btnRow}>
+                <div className={`${styles.btnRow} ${styles.desktopOnly}`}>
                   <label className={styles.toggleChip} data-active={filterJunk}>
                     <input
                       type="checkbox"
@@ -612,15 +804,15 @@ export function DanbooruModal({
         </div>
 
         {/* Footer */}
-        <div className={styles.footer}>
-          <span className="muted small">
+        <div className={styles.footer} data-hide-mobile-list="true">
+          <span className={`muted small ${styles.footerMetaDesktop}`}>
             已选 {selectedTagsOutput.length} 条标签（{dialect === 'anima' ? 'Anima / Booru' : 'Krea2 / MOSS'} 格式）
           </span>
           <div className={styles.btnRow}>
             {onApplyArtistsToFixed && (
               <button
                 type="button"
-                className="button secondary small"
+                className={`button secondary small ${styles.desktopOnly}`}
                 disabled={artistTagsOutput.length === 0}
                 onClick={() => {
                   onApplyArtistsToFixed(artistTagsOutput);
@@ -644,7 +836,7 @@ export function DanbooruModal({
             </button>
             <button
               type="button"
-              className="button small"
+              className={`button small ${styles.footerPrimaryBtn}`}
               disabled={selectedTagsOutput.length === 0}
               onClick={() => {
                 onAppend(selectedTagsOutput);
