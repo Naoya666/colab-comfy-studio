@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import io
 import json
 import threading
+import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 
 import httpx
 import pytest
@@ -18,6 +21,7 @@ from app.gpu.scheduler import Scheduler
 from app.integrations import hf_wd_tagger
 from app.integrations.hf_wd_tagger import (
     DEFAULT_HF_SPACE_URL,
+    HfSpaceCancelled,
     HfSpaceReverseError,
     HfSpaceWdTaggerClient,
     normalize_hf_space_url,
@@ -93,7 +97,7 @@ def build_gradio_transport(
         },
     ]
 
-    def handler(request: httpx.Request) -> httpx.Response:
+    async def handler(request: httpx.Request) -> httpx.Response:
         if recorded_calls is not None:
             recorded_calls.append({
                 "method": request.method,
@@ -119,7 +123,9 @@ def build_gradio_transport(
             return httpx.Response(200, json={"event_id": "evt-123"})
         if request.url.path == f"{prefix}/call/predict/evt-123":
             if delay_event is not None:
-                delay_event.wait(timeout=5.0)
+                deadline = time.monotonic() + 5.0
+                while not delay_event.is_set() and time.monotonic() < deadline:
+                    await asyncio.sleep(0.01)
             body = sse_body if sse_body is not None else (
                 "event: heartbeat\ndata: null\n\n"
                 f"event: complete\ndata: {json.dumps(default_outputs)}\n\n"
@@ -516,11 +522,11 @@ def test_hf_reverse_token_not_leaked_on_target_switch_or_untrusted_host(studio, 
 def test_hf_space_stream_enforces_wall_clock_deadline_under_heartbeats():
     import time
 
-    class HeartbeatStream(httpx.SyncByteStream):
-        def __iter__(self):
+    class HeartbeatStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
             for _ in range(50):
                 yield b"event: heartbeat\ndata: null\n\n"
-                time.sleep(0.03)
+                await asyncio.sleep(0.03)
 
     def handler(request: httpx.Request) -> httpx.Response:
         url = str(request.url)
@@ -728,71 +734,127 @@ def test_hf_space_queue_full_429_is_retryable_with_same_idempotency_key_and_stag
     assert repo.get("jobs", job2_id, OWNER)["state"] == "completed"
 
 
-def test_hf_space_sse_deadline_interrupts_stalled_read_promptly():
-    import time
+def _submit_hf_job(client, project_id, stage, key, **extra):
+    return client.post(
+        "/api/gpu/reverse/jobs",
+        json={
+            "project_id": project_id, "staged_image_id": stage, "model_key": "wd14-swinv2-v3",
+            "provider": "hf_space", "target_mode": "hf_space", "output_style": "danbooru_tags", **extra,
+        },
+        headers={"Idempotency-Key": key},
+    )
 
-    unblock = threading.Event()
-    shutdown_called = threading.Event()
 
-    class FakeSocket:
-        def shutdown(self, how: int) -> None:
-            shutdown_called.set()
-            unblock.set()
+def test_hf_stale_preview_preserves_stage_until_new_target_confirmed(studio, monkeypatch):
+    client, store, repo, project_id = studio
+    calls = []
+    transport = build_gradio_transport(recorded_calls=calls)
+    monkeypatch.setattr(reverse_hf_runner, "_CLIENT_FACTORY", lambda url, _: HfSpaceWdTaggerClient(url, transport=transport))
+    stage = stage_image(client)
+    preview = client.post("/api/gpu/reverse/preview", json={
+        "provider": "hf_space", "model_key": "wd14-swinv2-v3", "project_id": project_id,
+    })
+    preview_url = preview.json()["data"]["create_new"]["space_url"]
+    new_url = "https://other-space.example"
+    hf_wd_tagger.save_config(store, OWNER, {"space_url": new_url})
+    stale = _submit_hf_job(client, project_id, stage, "hf-preview", expected_space_url=preview_url)
+    assert stale.status_code == 409
+    assert stale.json()["error"]["code"] == "HF_SPACE_TARGET_CHANGED"
+    assert not calls and not repo.list("jobs", OWNER)
+    accepted = _submit_hf_job(client, project_id, stage, "hf-preview", expected_space_url=new_url)
+    assert accepted.status_code == 202, accepted.text
+    ident = accepted.json()["data"]["id"]
+    reverse_hf_runner.wait_hf_space_job(ident)
+    assert repo.get("jobs", ident, OWNER)["state"] == "completed"
+    assert any(call["url"] == f"{new_url}/gradio_api/upload" for call in calls)
 
-        def close(self) -> None:
-            unblock.set()
 
-    class FakeNetworkStream:
-        def get_extra_info(self, name: str):
-            return FakeSocket() if name == "socket" else None
+@pytest.mark.parametrize("different_api_process", [False, True])
+def test_cancelling_queued_hf_job_frees_slot_without_waiting_for_worker(studio, monkeypatch, different_api_process):
+    client, store, _, project_id = studio
+    release = threading.Event()
+    transport = build_gradio_transport(delay_event=release)
+    monkeypatch.setattr(reverse_hf_runner, "_CLIENT_FACTORY", lambda url, _: HfSpaceWdTaggerClient(url, transport=transport))
+    monkeypatch.setattr(reverse_hf_runner, "MAX_INFLIGHT_JOBS", 2)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        monkeypatch.setattr(reverse_hf_runner, "_EXECUTOR", executor)
+        try:
+            active = _submit_hf_job(client, project_id, stage_image(client), "hf-active")
+            stage = stage_image(client)
+            queued = _submit_hf_job(client, project_id, stage, "hf-queued")
+            assert active.status_code == queued.status_code == 202
+            ident = queued.json()["data"]["id"]
+            assert not reverse_hf_runner._ACTIVE_FUTURES[ident].running()
+            with monkeypatch.context() as cancel_context:
+                if different_api_process:
+                    cancel_context.setattr(reverse_hf_runner, "cancel_hf_space_job", lambda _: False)
+                cancelled = client.post(f"/api/gpu/jobs/{ident}/cancel")
+            assert cancelled.json()["data"]["state"] == "cancelled"
+            assert reverse_hf_runner.is_hf_space_job_active(ident) == different_api_process
+            assert store.get("reverse_stages", stage, OWNER)["state"] == "deleted"
+            next_job = _submit_hf_job(client, project_id, stage_image(client), "hf-replacement")
+            assert next_job.status_code == 202, next_job.text
+            assert not reverse_hf_runner.is_hf_space_job_active(ident)
+        finally:
+            release.set()
 
-        def close(self) -> None:
-            unblock.set()
 
-    class StallingByteStream(httpx.SyncByteStream):
-        def __iter__(self):
+@pytest.mark.parametrize("blocking_stage", ["probe", "upload", "predict", "headers", "stream"])
+@pytest.mark.parametrize("stop_reason", ["deadline", "cancel"])
+def test_hf_prediction_interrupts_blocking_http_stage(blocking_stage, stop_reason):
+    entered = threading.Event()
+    interrupted = threading.Event()
+    cancel_event = threading.Event()
+
+    async def block():
+        entered.set()
+        try:
+            await asyncio.sleep(5)
+        finally:
+            interrupted.set()
+
+    class StallingByteStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
             yield b"event: heartbeat\ndata: null\n\n"
-            time.sleep(0.05)
-            yield b"event: heartbeat\ndata: null\n\n"
-            # Simulate a stalled socket read after the last heartbeat.
-            unblock.wait(timeout=5.0)
-            if shutdown_called.is_set():
-                raise OSError("socket shutdown by deadline watchdog")
+            await block()
 
-        def close(self) -> None:
-            unblock.set()
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        if request.url.path == "/gradio_api/info":
+    async def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/gradio_api/info":
+            if blocking_stage == "probe":
+                await block()
             return httpx.Response(200, json={"named_endpoints": {"/predict": {}}})
-        if request.url.path == "/gradio_api/upload":
+        if path == "/gradio_api/upload":
+            if blocking_stage == "upload":
+                await block()
             return httpx.Response(200, json=["/tmp/image.jpg"])
-        if request.url.path == "/gradio_api/call/predict":
+        if path == "/gradio_api/call/predict":
+            if blocking_stage == "predict":
+                await block()
             return httpx.Response(200, json={"event_id": "evt-stall"})
-        if request.url.path == "/gradio_api/call/predict/evt-stall":
-            return httpx.Response(
-                200,
-                stream=StallingByteStream(),
-                headers={"content-type": "text/event-stream"},
-                extensions={"network_stream": FakeNetworkStream()},
-            )
+        if path == "/gradio_api/call/predict/evt-stall":
+            if blocking_stage == "headers":
+                await block()
+            return httpx.Response(200, stream=StallingByteStream(), headers={"content-type": "text/event-stream"})
         return httpx.Response(404)
 
-    started = time.monotonic()
-    with HfSpaceWdTaggerClient(
-        "http://127.0.0.1:7860",
-        timeout_seconds=10.0,
-        transport=httpx.MockTransport(handler),
-    ) as hf_client:
-        with pytest.raises(HfSpaceReverseError) as exc_info:
-            hf_client.predict(
-                make_png(),
-                model_repo="SmilingWolf/wd-swinv2-tagger-v3",
-                general_threshold=0.35,
-                character_threshold=0.85,
-                deadline_monotonic=started + 0.25,
+    def run():
+        with HfSpaceWdTaggerClient("http://127.0.0.1:7860", transport=httpx.MockTransport(handler)) as client:
+            client.predict(
+                make_png(), model_repo="SmilingWolf/wd-swinv2-tagger-v3",
+                general_threshold=0.35, character_threshold=0.85, cancel_event=cancel_event,
+                deadline_monotonic=time.monotonic() + 0.25 if stop_reason == "deadline" else None,
             )
-    elapsed = time.monotonic() - started
-    assert exc_info.value.code == "HF_SPACE_TIMEOUT"
-    assert shutdown_called.is_set()
-    assert elapsed < 0.50, f"expected prompt deadline interruption, took {elapsed:.3f}s"
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        result = executor.submit(run)
+        assert entered.wait(timeout=1)
+        if stop_reason == "cancel":
+            cancel_event.set()
+            with pytest.raises(HfSpaceCancelled):
+                result.result(timeout=1)
+        else:
+            with pytest.raises(HfSpaceReverseError) as exc_info:
+                result.result(timeout=1)
+            assert exc_info.value.code == "HF_SPACE_TIMEOUT"
+        assert interrupted.is_set()

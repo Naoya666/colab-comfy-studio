@@ -88,6 +88,7 @@ class ReverseJob(ReverseSelection):
     staged_image_id: uuid.UUID
     target_mode: Literal["create_new", "reuse_instance", "hf_space"]
     target_instance_id: Id | None = None
+    expected_space_url: Annotated[str, Field(min_length=1, max_length=512)] | None = None
     confirm_lifetime_shortening: bool = False
     output_style: Id
     workflow_id: Id | None = None
@@ -645,9 +646,11 @@ def submit(payload: dict, request: Request, idempotency_key: Annotated[str | Non
         if body.target_mode != "hf_space" or body.target_instance_id is not None:
             raise APIError("REVERSE_TARGET_INVALID", "云端免费反推必须使用 hf_space 目标模式", 422)
         effective_url, _, is_custom = hf_wd_tagger.get_runtime_config(store, owner)
+        if body.expected_space_url is not None and body.expected_space_url != effective_url:
+            raise APIError("HF_SPACE_TARGET_CHANGED", "Hugging Face Space 地址已变更，请重新预览并确认上传目标", 409)
         job_id = str(uuid.uuid4())
         try:
-            reserved_cancel = reserve_hf_space_slot(job_id)
+            reserved_cancel = reserve_hf_space_slot(job_id, store=store)
         except HfSpaceQueueFullError as exc:
             raise APIError(exc.code, exc.message, exc.status_code) from exc
         launched = False

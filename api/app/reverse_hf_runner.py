@@ -51,8 +51,20 @@ def is_hf_space_queue_full() -> bool:
         return len(_ACTIVE_CANCELS) >= MAX_INFLIGHT_JOBS
 
 
-def reserve_hf_space_slot(job_id: str) -> threading.Event:
+def reserve_hf_space_slot(job_id: str, *, store: Any) -> threading.Event:
     """Atomically reserve an in-flight execution slot before creating the DB job."""
+    with _LOCK:
+        pending = (
+            [ident for ident, future in _ACTIVE_FUTURES.items() if not future.running()]
+            if len(_ACTIVE_CANCELS) >= MAX_INFLIGHT_JOBS else []
+        )
+    if pending:
+        # A cancellation request may have been handled by a different API process.
+        pending_jobs = Repository(store).list_jobs_by_ids(None, pending)
+        for ident, job in pending_jobs.items():
+            if job.get("cancel_requested") or job.get("state") in {"cancelled", "failed", "completed"}:
+                cancel_hf_space_job(ident)
+
     with _LOCK:
         existing = _ACTIVE_CANCELS.get(job_id)
         if existing is not None:
@@ -77,10 +89,14 @@ _CLIENT_FACTORY: Callable[[str, str | None], HfSpaceWdTaggerClient] | None = Non
 def cancel_hf_space_job(job_id: str) -> bool:
     with _LOCK:
         event = _ACTIVE_CANCELS.get(job_id)
-    if event is not None:
+        if event is None:
+            return False
         event.set()
+        future = _ACTIVE_FUTURES.get(job_id)
+        if future is not None and future.cancel():
+            _ACTIVE_FUTURES.pop(job_id, None)
+            _ACTIVE_CANCELS.pop(job_id, None)
         return True
-    return False
 
 
 def is_hf_space_job_active(job_id: str) -> bool:
@@ -96,6 +112,8 @@ def wait_hf_space_job(job_id: str, timeout: float = 10.0) -> bool:
     try:
         future.result(timeout=timeout)
         return True
+    except TimeoutError:
+        return False
     except Exception:
         return True
 

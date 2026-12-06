@@ -397,6 +397,7 @@ export interface ReverseSubmission extends ReverseSelection {
   output_style: ReverseStyle;
   target_mode: ReverseTarget['target_mode'];
   target_instance_id: string | null;
+  expected_space_url?: string;
   confirm_lifetime_shortening: boolean;
   workflow_id?: string;
   workflow_version?: string | number;

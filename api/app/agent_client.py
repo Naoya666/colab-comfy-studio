@@ -1347,8 +1347,20 @@ class StudioClient:
                             detail={"job": job, "cancel_error": cancel_exc.to_dict()},
                             retryable=True,
                         ) from cancel_exc
+                    if cancelled.get("state") in {"completed", "failed"}:
+                        job = cancelled
+                        break
+                    is_cancelled = cancelled.get("state") == "cancelled"
+                    if not is_cancelled and not cancelled.get("cancel_requested"):
+                        raise StudioClientError(
+                            f"任务 {job_id} 抢卡尝试已达上限（{max_attempts} 次），服务端尚未确认取消请求",
+                            code="MAX_ATTEMPTS_CANCEL_FAILED",
+                            detail=cancelled,
+                            retryable=True,
+                        )
+                    outcome = "已自动取消" if is_cancelled else "已请求取消"
                     raise StudioClientError(
-                        f"任务 {job_id} 抢卡尝试已达上限（{max_attempts} 次），已自动取消",
+                        f"任务 {job_id} 抢卡尝试已达上限（{max_attempts} 次），{outcome}",
                         code="MAX_ATTEMPTS_EXCEEDED",
                         detail=cancelled,
                         retryable=True,

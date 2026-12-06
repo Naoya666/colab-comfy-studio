@@ -27,6 +27,7 @@ from .batch_zip import (
 )
 from .common import APIError, current_user, get_store, ok, own
 from .config import settings
+from .gpu.inputs import active_staged_input_assets
 from .gpu.repository import Repository
 from .image_metadata import (
     ImageMetadataStripError,
@@ -558,7 +559,9 @@ def batch_move_assets(body: dict, request: Request, user=Depends(current_user), 
     return ok({"moved": len(moved_ids), "ids": moved_ids, "target_project_id": target["id"]}, request)
 
 
-def _delete_asset(repo: Repository, asset: dict) -> None:
+def _delete_asset(repo: Repository, asset: dict, *, staged_checked: bool = False) -> None:
+    if not staged_checked and active_staged_input_assets(repo, asset["owner_id"], [asset["id"]]):
+        raise APIError("ASSET_IN_USE", "原图正在被任务使用，请在任务结束后删除", 409)
     delete_asset_file(asset)
     _delete_asset_thumbs(asset)
     delete_pinned_thumb(asset)
@@ -575,6 +578,8 @@ def delete_asset(asset_id: str, request: Request, user=Depends(current_user), st
 
 @assets_router.post("/api/assets/batch-delete")
 def batch_delete_assets(body: dict, request: Request, user=Depends(current_user), st=Depends(get_store)):
+    from contextlib import ExitStack
+
     raw_ids = body.get("asset_ids") if isinstance(body, dict) else None
     if not isinstance(raw_ids, list) or not raw_ids or len(raw_ids) > 200 or any(not isinstance(item, str) for item in raw_ids):
         raise APIError("VALIDATION_ERROR", "请提供 1~200 个待删除的素材编号")
@@ -583,10 +588,14 @@ def batch_delete_assets(body: dict, request: Request, user=Depends(current_user)
     assets = [asset_map[aid] if aid in asset_map else own(st, "assets", aid, user) for aid in unique_ids]
     deleted_ids = []
     repo = Repository(st)
-    for asset in assets:
-        with asset_mutation_lock(user["id"], asset["id"]):
-            if st.get("assets", asset["id"], user["id"]) is None:
-                continue
-            _delete_asset(repo, asset)
-        deleted_ids.append(asset["id"])
+    with ExitStack() as locks:
+        for asset_id in sorted(unique_ids):
+            locks.enter_context(asset_mutation_lock(user["id"], asset_id))
+        if active_staged_input_assets(repo, user["id"], unique_ids):
+            raise APIError("ASSET_IN_USE", "有原图正在被任务使用，请在任务结束后删除", 409)
+        for asset in assets:
+            fresh = st.get("assets", asset["id"], user["id"])
+            if fresh is not None:
+                _delete_asset(repo, fresh, staged_checked=True)
+                deleted_ids.append(asset["id"])
     return ok({"deleted": len(deleted_ids), "ids": deleted_ids}, request)

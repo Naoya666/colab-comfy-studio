@@ -7,13 +7,15 @@ ML dependencies/weights.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import re
-import socket
 import threading
 import time
-from typing import Any, Callable
+from contextlib import suppress
+from functools import partial
+from typing import Any, Awaitable, Callable
 from urllib.parse import urlsplit
 
 import httpx
@@ -341,7 +343,7 @@ class HfSpaceWdTaggerClient:
         *,
         hf_token: str | None = None,
         timeout_seconds: float = 90.0,
-        transport: httpx.BaseTransport | None = None,
+        transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
         normalized = normalize_hf_space_url(space_url) or DEFAULT_HF_SPACE_URL
         self.space_url = normalized
@@ -356,7 +358,8 @@ class HfSpaceWdTaggerClient:
             if origin is not None:
                 self._allowed_auth_origins.add(origin)
         headers: dict[str, str] = {"User-Agent": "ColabGPUStudio/wd-tagger-client"}
-        self._client = httpx.Client(
+        self._runner = asyncio.Runner()
+        self._client = httpx.AsyncClient(
             headers=headers,
             timeout=httpx.Timeout(connect=15.0, read=self.timeout_seconds, write=30.0, pool=15.0),
             follow_redirects=True,
@@ -370,7 +373,11 @@ class HfSpaceWdTaggerClient:
         self.close()
 
     def close(self) -> None:
-        self._client.close()
+        if not self._client.is_closed:
+            try:
+                self._runner.run(self._client.aclose())
+            finally:
+                self._runner.close()
 
     def _err(self, code: str, message: str, status_code: int = 502) -> HfSpaceReverseError:
         return HfSpaceReverseError(code, redact_hf_text(message, token=self.hf_token), status_code)
@@ -402,14 +409,14 @@ class HfSpaceWdTaggerClient:
             pool=min(15.0, remaining),
         )
 
-    def resolve_runtime_url(self, *, deadline_monotonic: float | None = None) -> str:
+    async def _resolve_runtime_url(self, *, deadline_monotonic: float | None = None) -> str:
         slug = self._slug
         if not slug:
             return self.space_url.rstrip("/")
         owner, space = slug
         meta_url = f"https://huggingface.co/api/spaces/{owner}/{space}"
         try:
-            resp = self._client.get(
+            resp = await self._client.get(
                 meta_url,
                 headers=self._auth_headers(meta_url),
                 timeout=self._timeout_for(12.0, deadline_monotonic),
@@ -464,7 +471,7 @@ class HfSpaceWdTaggerClient:
             self._allowed_auth_origins.add(origin)
         return runtime_url
 
-    def _probe_info(
+    async def _probe_info(
         self,
         runtime_url: str,
         *,
@@ -474,7 +481,7 @@ class HfSpaceWdTaggerClient:
         for prefix in ("/gradio_api", ""):
             url = f"{runtime_url}{prefix}/info"
             try:
-                resp = self._client.get(
+                resp = await self._client.get(
                     url,
                     headers=self._auth_headers(url),
                     timeout=self._timeout_for(20.0, deadline_monotonic),
@@ -508,9 +515,12 @@ class HfSpaceWdTaggerClient:
         )
 
     def test_connection(self) -> dict[str, Any]:
-        deadline_monotonic = time.monotonic() + max(5.0, self.timeout_seconds)
-        runtime_url = self.resolve_runtime_url(deadline_monotonic=deadline_monotonic)
-        prefix, info = self._probe_info(runtime_url, deadline_monotonic=deadline_monotonic)
+        deadline = time.monotonic() + max(5.0, self.timeout_seconds)
+        return self._runner.run(self._run_bounded(partial(self._test_connection, deadline), deadline))
+
+    async def _test_connection(self, deadline_monotonic: float) -> dict[str, Any]:
+        runtime_url = await self._resolve_runtime_url(deadline_monotonic=deadline_monotonic)
+        prefix, info = await self._probe_info(runtime_url, deadline_monotonic=deadline_monotonic)
         named = info.get("named_endpoints") if isinstance(info.get("named_endpoints"), dict) else {}
         has_predict = "/predict" in named
         if not has_predict:
@@ -527,7 +537,7 @@ class HfSpaceWdTaggerClient:
             "checked_at": utc_isoformat(utcnow()),
         }
 
-    def _upload_image(
+    async def _upload_image(
         self,
         runtime_url: str,
         api_prefix: str,
@@ -537,7 +547,7 @@ class HfSpaceWdTaggerClient:
     ) -> str:
         url = f"{runtime_url}{api_prefix}/upload"
         try:
-            resp = self._client.post(
+            resp = await self._client.post(
                 url,
                 files={"files": ("image.jpg", image_bytes, "image/jpeg")},
                 headers=self._auth_headers(url),
@@ -565,7 +575,7 @@ class HfSpaceWdTaggerClient:
             raise self._err("HF_SPACE_UPLOAD_FAILED", "Space 未返回有效图片路径", 502)
         return uploaded[0]
 
-    def _call_predict(
+    async def _call_predict(
         self,
         runtime_url: str,
         api_prefix: str,
@@ -588,7 +598,7 @@ class HfSpaceWdTaggerClient:
             ]
         }
         try:
-            resp = self._client.post(
+            resp = await self._client.post(
                 url,
                 json=body,
                 headers=self._auth_headers(url),
@@ -617,15 +627,13 @@ class HfSpaceWdTaggerClient:
             raise self._err("HF_SPACE_PREDICT_FAILED", "Space 未返回推理事件编号", 502)
         return event_id.strip()
 
-    def _stream_result(
+    async def _stream_result(
         self,
         runtime_url: str,
         api_prefix: str,
         event_id: str,
         *,
-        cancel_event: threading.Event | None = None,
         deadline_monotonic: float | None = None,
-        should_cancel: Callable[[], bool] | None = None,
     ) -> list[Any]:
         url = f"{runtime_url}{api_prefix}/call/predict/{event_id}"
         current_event = ""
@@ -669,10 +677,8 @@ class HfSpaceWdTaggerClient:
                 )
             return None
 
-        last_cancel_poll = time.monotonic()
-        abort_reason: list[str | None] = [None]
         try:
-            with self._client.stream(
+            async with self._client.stream(
                 "GET",
                 url,
                 headers=self._auth_headers(url),
@@ -688,138 +694,102 @@ class HfSpaceWdTaggerClient:
                         f"读取 Hugging Face Space 结果失败（HTTP {resp.status_code}）",
                         502,
                     )
-
-                stream_done = threading.Event()
-                watchdog: threading.Thread | None = None
-                if deadline_monotonic is not None or cancel_event is not None or should_cancel is not None:
-                    net_stream = resp.extensions.get("network_stream")
-                    raw_sock = None
-                    if net_stream is not None and hasattr(net_stream, "get_extra_info"):
-                        try:
-                            raw_sock = net_stream.get_extra_info("socket")
-                        except Exception:
-                            raw_sock = None
-
-                    def _interrupt_stream(reason: str) -> None:
-                        abort_reason[0] = reason
-                        if raw_sock is not None:
-                            try:
-                                raw_sock.shutdown(socket.SHUT_RDWR)
-                            except OSError:
-                                pass
-                            try:
-                                raw_sock.close()
-                            except OSError:
-                                pass
-                        elif net_stream is not None:
-                            try:
-                                net_stream.close()
-                            except Exception:
-                                pass
-                        else:
-                            try:
-                                resp.close()
-                            except Exception:
-                                pass
-
-                    def _watch_stream() -> None:
-                        last_poll = time.monotonic()
-                        while not stream_done.is_set():
-                            if cancel_event is not None and cancel_event.is_set():
-                                _interrupt_stream("cancelled")
-                                return
-                            now = time.monotonic()
-                            if deadline_monotonic is not None and now >= deadline_monotonic:
-                                _interrupt_stream("timeout")
-                                return
-                            if should_cancel is not None and now - last_poll >= 1.5:
-                                last_poll = now
-                                try:
-                                    if should_cancel():
-                                        _interrupt_stream("cancelled")
-                                        return
-                                except Exception:
-                                    pass
-                            wait_cap = 0.15 if (cancel_event is not None or should_cancel is not None) else 0.5
-                            if deadline_monotonic is not None:
-                                wait_s = max(0.0, min(wait_cap, deadline_monotonic - now))
-                            else:
-                                wait_s = wait_cap
-                            stream_done.wait(timeout=wait_s)
-
-                    watchdog = threading.Thread(
-                        target=_watch_stream,
-                        name="hf-sse-watchdog",
-                        daemon=True,
-                    )
-                    watchdog.start()
-
-                try:
-                    for line in resp.iter_lines():
-                        if abort_reason[0] == "cancelled" or (cancel_event is not None and cancel_event.is_set()):
-                            raise HfSpaceCancelled()
-                        now_mono = time.monotonic()
-                        if abort_reason[0] == "timeout" or (
-                            deadline_monotonic is not None and now_mono >= deadline_monotonic
-                        ):
-                            raise self._err(
-                                "HF_SPACE_TIMEOUT",
-                                "Hugging Face Space 推理超过总时长限制，请重试或改用 Colab",
-                                504,
-                            )
-                        if should_cancel is not None and now_mono - last_cancel_poll >= 1.5:
-                            last_cancel_poll = now_mono
-                            if should_cancel():
-                                raise HfSpaceCancelled()
-                        if line == "":
-                            result = _flush_event()
-                            if result is not None:
-                                return result
-                            continue
-                        if line.startswith("event:"):
-                            current_event = line[6:].strip()
-                        elif line.startswith("data:"):
-                            data_lines.append(line[5:].lstrip(" "))
-                    # Handle streams that end without a trailing blank line.
-                    result = _flush_event()
-                    if result is not None:
-                        return result
-                finally:
-                    stream_done.set()
-                    if watchdog is not None:
-                        watchdog.join(timeout=0.5)
-        except HfSpaceReverseError:
-            raise
+                async for line in resp.aiter_lines():
+                    if line == "":
+                        result = _flush_event()
+                        if result is not None:
+                            return result
+                    elif line.startswith("event:"):
+                        current_event = line[6:].strip()
+                    elif line.startswith("data:"):
+                        data_lines.append(line[5:].lstrip(" "))
+                result = _flush_event()
+                if result is not None:
+                    return result
         except httpx.TimeoutException as exc:
-            if abort_reason[0] == "cancelled" or (cancel_event is not None and cancel_event.is_set()):
-                raise HfSpaceCancelled() from exc
             raise self._err("HF_SPACE_TIMEOUT", "等待 Hugging Face Space 推理结果超时", 504) from exc
-        except (httpx.HTTPError, OSError) as exc:
-            if abort_reason[0] == "cancelled" or (cancel_event is not None and cancel_event.is_set()):
-                raise HfSpaceCancelled() from exc
-            if abort_reason[0] == "timeout" or (
-                deadline_monotonic is not None and time.monotonic() >= deadline_monotonic
-            ):
-                raise self._err(
-                    "HF_SPACE_TIMEOUT",
-                    "Hugging Face Space 推理超过总时长限制，请重试或改用 Colab",
-                    504,
-                ) from exc
+        except httpx.HTTPError as exc:
             raise self._err("HF_SPACE_PREDICT_FAILED", f"读取 Hugging Face Space 结果失败：{exc}", 502) from exc
-
-        if abort_reason[0] == "cancelled" or (cancel_event is not None and cancel_event.is_set()):
-            raise HfSpaceCancelled()
-        if abort_reason[0] == "timeout" or (
-            deadline_monotonic is not None and time.monotonic() >= deadline_monotonic
-        ):
-            raise self._err(
-                "HF_SPACE_TIMEOUT",
-                "Hugging Face Space 推理超过总时长限制，请重试或改用 Colab",
-                504,
-            )
         raise self._err("HF_SPACE_RESULT_INVALID", "Hugging Face Space 未返回完成事件，请重试", 502)
 
+    async def _run_bounded(
+        self,
+        operation: Callable[[], Awaitable[dict[str, Any]]],
+        deadline_monotonic: float | None,
+        *,
+        cancel_event: threading.Event | None = None,
+        should_cancel: Callable[[], bool] | None = None,
+    ) -> dict[str, Any]:
+        async def wait_for_cancel():
+            next_status_check = time.monotonic()
+            while True:
+                if cancel_event is not None and cancel_event.is_set():
+                    return
+                now = time.monotonic()
+                if should_cancel is not None and now >= next_status_check:
+                    if should_cancel():
+                        return
+                    next_status_check = now + 1.5
+                await asyncio.sleep(0.1)
+
+        try:
+            async with asyncio.timeout(self._remaining_seconds(deadline_monotonic)):
+                if cancel_event is None and should_cancel is None:
+                    return await operation()
+                if cancel_event is not None and cancel_event.is_set():
+                    raise HfSpaceCancelled()
+                prediction = asyncio.create_task(operation())
+                cancellation = asyncio.create_task(wait_for_cancel())
+                try:
+                    done, _ = await asyncio.wait({prediction, cancellation}, return_when=asyncio.FIRST_COMPLETED)
+                    if cancellation in done:
+                        cancellation.result()
+                        raise HfSpaceCancelled()
+                    return prediction.result()
+                finally:
+                    prediction.cancel()
+                    cancellation.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await asyncio.gather(prediction, cancellation, return_exceptions=True)
+        except TimeoutError as exc:
+            raise self._err("HF_SPACE_TIMEOUT", "Hugging Face Space 推理超过总时长限制，请重试或改用 Colab", 504) from exc
+
     def predict(
+        self,
+        image_bytes: bytes,
+        *,
+        model_repo: str,
+        general_threshold: float,
+        character_threshold: float,
+        general_mcut: bool = False,
+        character_mcut: bool = False,
+        keep_rating: bool = False,
+        replace_underscores: bool = True,
+        on_progress: Callable[[float, str], None] | None = None,
+        cancel_event: threading.Event | None = None,
+        deadline_monotonic: float | None = None,
+        should_cancel: Callable[[], bool] | None = None,
+    ) -> dict[str, Any]:
+        operation = partial(
+            self._predict,
+            image_bytes,
+            model_repo=model_repo,
+            general_threshold=general_threshold,
+            character_threshold=character_threshold,
+            general_mcut=general_mcut,
+            character_mcut=character_mcut,
+            keep_rating=keep_rating,
+            replace_underscores=replace_underscores,
+            on_progress=on_progress,
+            cancel_event=cancel_event,
+            deadline_monotonic=deadline_monotonic,
+            should_cancel=should_cancel,
+        )
+        return self._runner.run(self._run_bounded(
+            operation, deadline_monotonic, cancel_event=cancel_event, should_cancel=should_cancel,
+        ))
+
+    async def _predict(
         self,
         image_bytes: bytes,
         *,
@@ -850,13 +820,13 @@ class HfSpaceWdTaggerClient:
 
         _check_cancel()
         _report(10.0, "正在连接 Hugging Face Space…")
-        runtime_url = self.resolve_runtime_url(deadline_monotonic=deadline_monotonic)
+        runtime_url = await self._resolve_runtime_url(deadline_monotonic=deadline_monotonic)
         _check_cancel()
-        api_prefix, _ = self._probe_info(runtime_url, deadline_monotonic=deadline_monotonic)
+        api_prefix, _ = await self._probe_info(runtime_url, deadline_monotonic=deadline_monotonic)
         _check_cancel()
 
         _report(28.0, "正在上传图片至 Hugging Face Space…")
-        uploaded_path = self._upload_image(
+        uploaded_path = await self._upload_image(
             runtime_url, api_prefix, image_bytes, deadline_monotonic=deadline_monotonic
         )
         _check_cancel()
@@ -864,7 +834,7 @@ class HfSpaceWdTaggerClient:
         fetch_gen_floor = min(WD14_CANDIDATE_FLOOR, max(0.0, float(general_threshold)))
         fetch_char_floor = min(WD14_CANDIDATE_FLOOR, max(0.0, float(character_threshold)))
         _report(52.0, "Hugging Face Space 推理中…")
-        event_id = self._call_predict(
+        event_id = await self._call_predict(
             runtime_url,
             api_prefix,
             uploaded_path,
@@ -874,13 +844,11 @@ class HfSpaceWdTaggerClient:
             deadline_monotonic=deadline_monotonic,
         )
         _check_cancel()
-        outputs = self._stream_result(
+        outputs = await self._stream_result(
             runtime_url,
             api_prefix,
             event_id,
-            cancel_event=cancel_event,
             deadline_monotonic=deadline_monotonic,
-            should_cancel=should_cancel,
         )
         _check_cancel()
 
@@ -936,7 +904,7 @@ def test_hf_reverse_settings(
     owner_id: str,
     payload: dict[str, Any] | None = None,
     *,
-    transport: httpx.BaseTransport | None = None,
+    transport: httpx.AsyncBaseTransport | None = None,
 ) -> dict[str, Any]:
     body = payload if isinstance(payload, dict) else {}
     existing = _load_raw_config(st, owner_id)

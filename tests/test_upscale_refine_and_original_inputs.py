@@ -493,7 +493,7 @@ def test_real_smoke_idempotency_includes_preserve_original_images(tmp_path, monk
         assert conflict_false.json()["error"]["code"] == "IDEMPOTENCY_CONFLICT"
 
 
-def test_real_smoke_reuse_with_new_idempotency_key_respects_image_transport_mode(tmp_path, monkeypatch):
+def test_real_smoke_reuse_requires_matching_inputs_and_model_variant(tmp_path, monkeypatch):
     from app import review_routes
     from app.common import current_user
     from app.gpu.accounts import AccountService
@@ -522,10 +522,15 @@ def test_real_smoke_reuse_with_new_idempotency_key_respects_image_transport_mode
     compat_sig = review_routes._smoke_compatibility_signature(
         wf["id"], wf, model.get("revision"), snapshot_parts=snap_parts
     )
+    params = {"image": asset["id"], "upscale_model": "4x-UltraSharp.safetensors", "scale_preset": "2x"}
+    _, original_files = resolve_input_images(
+        lambda ident: store.get("assets", ident, owner), project["id"], wf["manifest"], params,
+        preserve_original=True,
+    )
     # Seed a completed (unaccepted) smoke job that ran with lossless original image transport.
     completed_orig_job, _ = repo.create_job(
         owner,
-        {"workflow_smoke": True, "project_id": project["id"]},
+        {"workflow_smoke": True, "project_id": project["id"], "params": params},
         "orig-smoke-key",
         admitted={
             "state": "completed",
@@ -541,7 +546,7 @@ def test_real_smoke_reuse_with_new_idempotency_key_respects_image_transport_mode
                 "workflow_smoke": True,
                 "smoke_compatibility_signature": compat_sig,
                 "preserve_original_images": True,
-                "input_files": [{"filename": "input_image.png", "original": True, "content_b64": "AAAA"}],
+                "input_files": original_files,
             },
         },
     )
@@ -551,7 +556,7 @@ def test_real_smoke_reuse_with_new_idempotency_key_respects_image_transport_mode
         "confirmed": True,
         "project_id": project["id"],
         "account_id": acc["account_id"],
-        "params": {"image": asset["id"], "upscale_model": "4x-UltraSharp.safetensors", "scale_preset": "2x"},
+        "params": params,
         "asset_ids": [asset["id"]],
         "spec": {"key": spec_key},
     }
@@ -576,7 +581,17 @@ def test_real_smoke_reuse_with_new_idempotency_key_respects_image_transport_mode
         assert reused.json()["data"]["job_id"] == completed_orig_job["id"]
         assert reused.json()["data"]["resumed"] is True
 
-        # 2. New Idempotency-Key with preserve_original_images=False must NOT reuse the original-mode job!
+        other_model = client.post(
+            f"/api/gpu/workflows/{wf['id']}/real-smoke",
+            json={**base_body, "params": {**params, "upscale_model": "4x-AnimeSharp.safetensors"},
+                  "preserve_original_images": True},
+            headers={"Idempotency-Key": "new-key-other-upscaler"},
+        )
+        assert other_model.status_code == 202, other_model.text
+        assert other_model.json()["data"]["resumed"] is False
+        other_job = repo.get("jobs", other_model.json()["data"]["job_id"], owner)
+        assert other_job["snapshot"]["resolved_params"]["upscale_model"] == "4x-AnimeSharp.safetensors"
+
         fresh = client.post(
             f"/api/gpu/workflows/{wf['id']}/real-smoke",
             json={**base_body, "preserve_original_images": False},
@@ -585,3 +600,95 @@ def test_real_smoke_reuse_with_new_idempotency_key_respects_image_transport_mode
         assert fresh.status_code == 202, fresh.text
         assert fresh.json()["data"]["job_id"] != completed_orig_job["id"]
         assert fresh.json()["data"]["resumed"] is False
+
+
+def test_active_staged_input_blocks_asset_deletion_until_job_finishes(monkeypatch):
+    from app.common import current_user
+    from app.gpu.inputs import lock_staged_input_assets
+    from app.gpu.repository import Repository
+    from app.gpu.scheduler import Scheduler
+    from app.main import app
+    from app.storage import asset_path
+    from fastapi.testclient import TestClient
+
+    owner = "staged-input-owner"
+    store = Store("sqlite:///:memory:")
+    repo = Repository(store)
+    asset = save_asset(store, owner, "p", _make_png(640, 640, noisy=True), "source.png")
+    other_asset = save_asset(store, owner, "p", _make_png(64, 64), "unused.png")
+    _, files = resolve_input_images(
+        lambda ident: store.get("assets", ident, owner), "p", {"parameters": {"image": {"type": "image"}}},
+        {"image": asset["id"]}, preserve_original=True,
+    )
+    assert files[0]["transport"] == "staged"
+    snapshot = {"input_files": files}
+    with lock_staged_input_assets(store, owner, [snapshot]):
+        job, _ = repo.create_job(owner, {"project_id": "p"}, "staged-asset", admitted={"snapshot": snapshot})
+
+    monkeypatch.setattr(app.state, "store", store, raising=False)
+    monkeypatch.setitem(app.dependency_overrides, current_user, lambda: {"id": owner, "role": "admin"})
+    with TestClient(app) as client:
+        refused = client.delete(f"/api/assets/{asset['id']}")
+        assert refused.status_code == 409 and refused.json()["error"]["code"] == "ASSET_IN_USE"
+        batch = client.post("/api/assets/batch-delete", json={"asset_ids": [other_asset["id"], asset["id"]]})
+        assert batch.status_code == 409
+        assert asset_path(other_asset).is_file() and asset_path(asset).is_file()
+        repo.update("jobs", job["id"], {"state": "completed"}, owner)
+        assert client.delete(f"/api/assets/{asset['id']}").status_code == 200
+        assert not asset_path(asset).exists()
+    with pytest.raises(APIError) as exc_info:
+        with lock_staged_input_assets(store, owner, [snapshot]):
+            pytest.fail("a deleted staged source must be rejected before admission")
+    assert exc_info.value.code == "IMAGE_INPUT_UNAVAILABLE"
+    legacy, _ = repo.create_job(owner, {"project_id": "p"}, "legacy-staged-asset", admitted={
+        "provider": "colab", "snapshot": snapshot,
+    })
+    invalid = Scheduler(repo)._validate(legacy)
+    assert invalid["state"] == "failed" and invalid["error_code"] == "IMAGE_INPUT_UNAVAILABLE"
+
+
+@pytest.mark.parametrize("stop_reason", ["cancelled", "timeout", "lost_claim"])
+def test_scheduler_stops_upload_and_skips_bootstrap_when_staged_start_is_withdrawn(monkeypatch, stop_reason):
+    from app.gpu.compute import MockColabProvider
+    from app.gpu.repository import Repository
+    from app.gpu.scheduler import Scheduler
+
+    owner = "staged-cancel-owner"
+    store = Store("sqlite:///:memory:")
+    repo = Repository(store)
+    asset = save_asset(store, owner, "p", _make_png(640, 640, noisy=True), "source.png")
+    _, files = resolve_input_images(
+        lambda ident: store.get("assets", ident, owner), "p", {"parameters": {"image": {"type": "image"}}},
+        {"image": asset["id"]}, preserve_original=True,
+    )
+    job, _ = repo.create_job(owner, {"project_id": "p"}, "staged-cancel", admitted={
+        "snapshot": {"manifest": {}, "input_files": files}, "claim_token": "test-claim", "claim_until": 200,
+    })
+    provider = MockColabProvider()
+    handle = provider.create({}, "request", job["id"], "runtime")
+    lease = repo.create("leases", owner, {"owner_job_id": job["id"], "state": "active", "handle": handle})
+    job = repo.update("jobs", job["id"], {"state": "loading", "lease_id": lease["id"]}, owner)
+    executor = mcp.MCPGPUExecutor(store=repo, owner_id=owner)
+    monkeypatch.setattr(executor, "_session", lambda *_: "test-session")
+    scheduler = Scheduler(repo, clock=lambda: 100, provider_factory=lambda _: provider, executor_factory=lambda _: executor)
+    calls = []
+
+    def rpc(_op, args):
+        calls.append(args["arguments"]["code"])
+        if stop_reason == "cancelled":
+            scheduler.cancel(owner, job["id"])
+        elif stop_reason == "timeout":
+            repo.update("jobs", job["id"], {"task_deadline_epoch": 99}, owner)
+        else:
+            repo.update("jobs", job["id"], {"claim_token": "new-claim"}, owner)
+        return {"stdout": '{"ok": true}'}
+
+    monkeypatch.setattr(executor, "_rpc", rpc)
+    result = scheduler._load(job)
+    assert len(calls) == 1 and "fixed trusted input chunk writer" in calls[0]
+    if stop_reason == "cancelled":
+        assert result["requested_outcome"] == "cancelled"
+    elif stop_reason == "timeout":
+        assert result["error_code"] == "gpu_timeout"
+    else:
+        assert result["claim_token"] == "new-claim" and result["state"] == "loading"

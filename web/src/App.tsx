@@ -54,7 +54,6 @@ import {
   type ImageActionMode,
 } from './lib/reference-action-prefs';
 import {
-  defaultPreserveOriginalImages,
   manifestImageParams,
   pickPreferredUpscaleWorkflow,
   workflowTitle,
@@ -220,7 +219,7 @@ export default function App() {
   const [reverseReview, setReverseReview] = useState<GpuJob | null>(null);
   const [reverseLaunch, setReverseLaunch] = useState<ReverseLaunchSource | null>(null);
   const [imageActionMode, setImageActionMode] = useState<ImageActionMode>(() => loadImageActionMode());
-  const [preserveOriginalImages, setPreserveOriginalImages] = useState(false);
+  const [preserveOriginalImages, setPreserveOriginalImages] = useState<boolean>();
   const pendingUpscaleAssetRef = useRef<{ workflowId: string; asset: GalleryAsset } | null>(null);
   const [selectedAssets, setSelectedAssets] = useState<string[]>([]);
   const initialRuntimePrefs = useMemo(() => loadCreateRuntimePrefs(), []);
@@ -814,7 +813,7 @@ export default function App() {
         );
         setManifest(next);
         draftReady.current = `${requestProject}:${requestWorkflow}`;
-        setPreserveOriginalImages(defaultPreserveOriginalImages(next));
+        setPreserveOriginalImages(undefined);
         setParams(mergeWorkflowDraft(next, restored.params, null));
         updateFixedPrompts(restored.fixedPrompts, {
           immediate: true,
@@ -847,7 +846,7 @@ export default function App() {
         }
         setPreserveOriginalImages(true);
       } else {
-        setPreserveOriginalImages(defaultPreserveOriginalImages(next));
+        setPreserveOriginalImages(undefined);
       }
       setParams(nextParams);
       if (syncer && syncer.keyVersion(requestProject, requestWorkflow) === loadVersion) {
@@ -1244,7 +1243,7 @@ export default function App() {
         workflow_key: activeWorkflow.workflow_key,
         workflow_version: activeWorkflow.workflow_version,
         params: composed.params,
-        ...(hasImageInputs ? { preserve_original_images: preserveOriginalImages } : {}),
+        ...(hasImageInputs && preserveOriginalImages !== undefined ? { preserve_original_images: preserveOriginalImages } : {}),
         ...(composed.promptComposition ? { prompt_composition: composed.promptComposition } : {}),
         ...(modelOverrides[workflowId]?.length ? { model_overrides: modelOverrides[workflowId] } : {}),
         asset_ids: supportsReferences(manifest)

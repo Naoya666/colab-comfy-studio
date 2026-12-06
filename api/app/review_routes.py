@@ -22,13 +22,19 @@ from .compute_routes import _require_account
 from .gpu.colab import GoogleColabProvider
 from .gpu.compute import GpuConfig
 from .gpu.google import GoogleService
-from .gpu.inputs import resolve_input_images
+from .gpu.inputs import lock_staged_input_assets, resolve_input_images
 from .gpu.manifest import bind_parameters, digest, resolve_parameters, validate_manifest
+from .gpu.model_dependencies import scan
 from .gpu.prep import create_prep_job, prep_idempotency_key
 from .gpu.rates import estimate as estimate_units
 from .gpu.rates import mode_param
 from .gpu.repository import Repository
-from .gpu.runtime_worker import REVIEWED_CUSTOM_NODES, _reviewed_custom_nodes, _validate_weights
+from .gpu.runtime_worker import (
+    REVIEWED_CUSTOM_NODES,
+    _reviewed_custom_nodes,
+    _select_graph_weights,
+    _validate_weights,
+)
 from .storage import read_asset
 
 router = APIRouter(prefix="/api/gpu")
@@ -525,42 +531,36 @@ _ACTIVE_SMOKE_STATES = frozenset({
 })
 
 
-def _input_transport_profile(input_files) -> tuple[bool, bool] | None:
-    """Summarize (has_original_image, has_staged_image) from a job's input_files list."""
-    if not isinstance(input_files, list):
-        return None
-    if not input_files:
-        return (False, False)
-    has_original = any(isinstance(item, Mapping) and bool(item.get("original")) for item in input_files)
-    has_staged = any(isinstance(item, Mapping) and item.get("transport") == "staged" for item in input_files)
-    return (has_original, has_staged)
+def _smoke_weight_selection(graph: dict, weights: list[dict]) -> tuple[list, list]:
+    targets = sorted(weight["target"] for weight in _select_graph_weights(weights, graph))
+    dependencies = sorted(
+        (dep["node_id"], dep["field"], dep["reference"])
+        for dep in scan({"api_graph": graph})
+        if dep.get("required") and dep.get("status") != "manual_review"
+    )
+    return targets, dependencies
 
 
-def _smoke_transport_matches(
-    job: Mapping,
-    input_files: list[dict] | None,
-    preserve_original: bool | None,
-) -> bool:
-    """Ensure smoke reuse never mixes lossless original and compressed image transport modes."""
-    if input_files is None and preserve_original is None:
-        return True
-    snapshot = _job_snapshot(job)
-    job_preserve = snapshot.get("preserve_original_images")
-    if job_preserve is None and "preserve_original_images" in job:
-        job_preserve = job.get("preserve_original_images")
-    if preserve_original is not None and job_preserve is not None and bool(job_preserve) != bool(preserve_original):
+def _smoke_inputs_match(job: Mapping, row: Mapping, raw: Mapping, snapshot: Mapping) -> bool:
+    request_body = job.get("request_body")
+    previous = request_body if isinstance(request_body, Mapping) else job
+    previous_snapshot = _job_snapshot(job)
+    if (
+        job.get("project_id") != raw["project_id"]
+        or (previous.get("loras") or []) != raw["loras"]
+        or (previous_snapshot.get("input_files") or []) != snapshot["input_files"]
+    ):
         return False
-
-    cur_profile = _input_transport_profile(input_files)
-    job_profile = _input_transport_profile(snapshot.get("input_files"))
-    if cur_profile is not None and job_profile is not None:
-        if cur_profile != job_profile:
+    previous_graph = previous_snapshot.get("bound_graph")
+    if not isinstance(previous_graph, dict):
+        # Older smoke records can reconstruct the selection from the same reviewed artifact.
+        try:
+            params = resolve_parameters(row["manifest"], previous.get("params") or {})
+            previous_graph = bind_parameters(row["manifest"], row["api_graph"], params)
+        except (TypeError, ValueError):
             return False
-    elif preserve_original is not None and job_profile is None and job_preserve is None:
-        # Candidate job has no recorded input transport metadata; do not reuse when caller
-        # explicitly requests a specific original/compressed transport mode.
-        return False
-    return True
+    weights = snapshot["weight_files"]
+    return _smoke_weight_selection(previous_graph, weights) == _smoke_weight_selection(snapshot["bound_graph"], weights)
 
 
 def _reusable_smoke_job(
@@ -571,17 +571,15 @@ def _reusable_smoke_job(
     model: Mapping,
     signature: str,
     *,
-    input_files: list[dict] | None = None,
-    preserve_original: bool | None = None,
+    raw: Mapping,
+    snapshot: Mapping,
 ):
     for job in repo.list("jobs", owner):
         if job.get("state") not in (_ACTIVE_SMOKE_STATES | {"completed"}):
             continue
         if job.get("smoke_accepted") is True:
             continue
-        if not _smoke_transport_matches(job, input_files, preserve_original):
-            continue
-        if _job_matches_smoke(job, workflow_id, row, model, signature):
+        if _job_matches_smoke(job, workflow_id, row, model, signature) and _smoke_inputs_match(job, row, raw, snapshot):
             return job
     return None
 
@@ -781,20 +779,6 @@ def real_smoke(
     preserve_original = body.get("preserve_original_images")
     if preserve_original is not None and not isinstance(preserve_original, bool):
         raise APIError("VALIDATION_ERROR", "preserve_original_images 必须为布尔值")
-    bind_params, input_files = resolve_input_images(
-        lambda aid: own(st, "assets", aid, user),
-        project["id"],
-        row["manifest"],
-        params,
-        preserve_original=preserve_original,
-    )
-    try:
-        bound = bind_parameters(row["manifest"], row["api_graph"], bind_params)
-    except (TypeError, ValueError) as exc:
-        raise APIError("WORKFLOW_INVALID", str(exc)[:300]) from exc
-    for asset_id in asset_ids:
-        own(st, "assets", asset_id, user)
-
     cfg = GpuConfig.from_env()
     runtime = _runtime_cap(row)
     raw = {
@@ -835,6 +819,20 @@ def real_smoke(
             request,
             202,
         )
+
+    bind_params, input_files = resolve_input_images(
+        lambda aid: own(st, "assets", aid, user),
+        project["id"],
+        row["manifest"],
+        params,
+        preserve_original=preserve_original,
+    )
+    try:
+        bound = bind_parameters(row["manifest"], row["api_graph"], bind_params)
+    except (TypeError, ValueError) as exc:
+        raise APIError("WORKFLOW_INVALID", str(exc)[:300]) from exc
+    for asset_id in asset_ids:
+        own(st, "assets", asset_id, user)
 
     if not cfg.real_enabled:
         raise APIError("REAL_GPU_DISABLED", "GPU_REAL_ENABLED尚未启用")
@@ -894,8 +892,8 @@ def real_smoke(
             row,
             model,
             compatibility,
-            input_files=input_files,
-            preserve_original=preserve_original,
+            raw=raw,
+            snapshot=snapshot,
         )
         if reusable:
             return _smoke_response(reusable, request, resumed=True)
@@ -914,12 +912,10 @@ def real_smoke(
         from .gpu.native import guard_generation
 
         guard_generation(repo, user["id"], raw["execution_policy"])
-        job, created = repo.create_job(user["id"], raw, key)
-        if created:
-            job = repo.update(
-                "jobs",
-                job["id"],
-                {
+        with lock_staged_input_assets(st, user["id"], [snapshot]):
+            job, created = repo.create_job(
+                user["id"], raw, key,
+                admitted={
                     "project_id": project["id"],
                     "provider": "colab",
                     "instance_pool": "ephemeral",
@@ -946,8 +942,8 @@ def real_smoke(
                     "system_smoke": False,
                     "smoke_compatibility_signature": compatibility,
                 },
-                user["id"],
             )
+        if created:
             smoke_msg = (
                 f"已进入队列，最长 {runtime} 分钟，完成后保留 GPU 10 分钟"
                 if retain_after_smoke

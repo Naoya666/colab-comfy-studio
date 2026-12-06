@@ -16,6 +16,7 @@ import re
 import socket
 import time
 import uuid
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlencode, urlsplit
@@ -25,6 +26,7 @@ import httpx
 from app.security import decrypt_secret
 
 from .google import GoogleService
+from .inputs import staged_input_files
 from .node_persistence import env_flag
 from .runtime_worker import (
     COMFY_SERVICE_ROOT,
@@ -110,6 +112,10 @@ class MCPError(RuntimeError):
 
 class MCPTransient(MCPError):
     """Colab answered "unavailable"; every call made here is idempotent, so it is retried."""
+
+
+class MCPStartAborted(MCPError):
+    """The scheduler withdrew permission to upload input or start the worker."""
 
 
 _TRANSIENT = re.compile(r"unavailable|\b503\b|deadline|timed? ?out|temporar", re.I)
@@ -867,8 +873,10 @@ class MCPGPUExecutor:
             raise MCPError("MCP工具没有返回可校验的JSON内容")
         return result
 
-    def _tool(self, name: str, arguments: dict) -> Any:
+    def _tool(self, name: str, arguments: dict, *, check_allowed: Callable[[], None] | None = None) -> Any:
         for attempt in range(_NETWORK_ATTEMPTS):
+            if check_allowed is not None:
+                check_allowed()
             try:
                 return self._tool_value(self._rpc("tools/call", {"name": name, "arguments": arguments}))
             except MCPTransient:
@@ -1276,11 +1284,16 @@ class MCPGPUExecutor:
             )
         return payload
 
-    def _exec_code_on_handle(self, handle: dict, session: str, execution_id: str, code: str) -> Any:
+    def _exec_code_on_handle(
+        self, handle: dict, session: str, execution_id: str, code: str, *,
+        check_allowed: Callable[[], None] | None = None,
+    ) -> Any:
         tunnel_lease = self._tunnel_lease(handle)
         if tunnel_lease is not None:
             fast_cp = env_flag("NATIVE_FAST_CONTROL_PLANE", True)
             for attempt in range(_NETWORK_ATTEMPTS):
+                if check_allowed is not None:
+                    check_allowed()
                 try:
                     return self._tool_value(self._execute_tunnel_code(tunnel_lease, code))
                 except MCPTransient as exc:
@@ -1289,7 +1302,8 @@ class MCPGPUExecutor:
                     delay = 0.5 * (attempt + 1) if fast_cp else 2 * (attempt + 1)
                     log.warning("tunnel_exec retry attempt=%d/%d delay_s=%.1f err=%s", attempt + 1, _NETWORK_ATTEMPTS, delay, type(exc).__name__)
                     time.sleep(delay)
-        return self._tool("execute_code", {"session": session, "executionId": execution_id, "code": code})
+        options = {"check_allowed": check_allowed} if check_allowed is not None else {}
+        return self._tool("execute_code", {"session": session, "executionId": execution_id, "code": code}, **options)
 
     def creation_process_health(self, handle: dict, job: dict, runtime: dict) -> bool | None:
         """Read the process identity on an already allocated idle VM."""
@@ -1425,11 +1439,11 @@ print(json.dumps({{"interrupted": interrupted}}))
             raise MCPError("反推取消状态无效")
         return result
 
-    def _stage_input_files(self, handle: dict, session: str, execution_id: str, job: dict) -> None:
-        raw_inputs = (job.get("snapshot") or {}).get("input_files") or []
-        staged_items = [
-            item for item in raw_inputs if isinstance(item, dict) and item.get("transport") == "staged"
-        ]
+    def _stage_input_files(
+        self, handle: dict, session: str, execution_id: str, job: dict, *,
+        check_allowed: Callable[[], None] | None = None,
+    ) -> None:
+        staged_items = list(staged_input_files(job.get("snapshot")))
         if not staged_items:
             return
         if self.store is None:
@@ -1438,6 +1452,7 @@ print(json.dumps({{"interrupted": interrupted}}))
 
         owner_id = job.get("owner_id") or self.owner_id
         base_store = getattr(self.store, "store", self.store)
+        options = {"check_allowed": check_allowed} if check_allowed is not None else {}
         for item in staged_items:
             filename = item.get("filename")
             asset_id = item.get("asset_id")
@@ -1474,19 +1489,24 @@ print(json.dumps({{"interrupted": interrupted}}))
                     chunk_b64,
                     is_final=is_final,
                 )
-                result = self._exec_code_on_handle(handle, session, str(uuid.uuid4()), code)
+                result = self._exec_code_on_handle(handle, session, str(uuid.uuid4()), code, **options)
                 if not isinstance(result, dict) or not result.get("ok"):
                     raise MCPError(f"原图分块上传失败：{filename}")
                 if result.get("already_staged"):
                     break
                 offset = end
 
-    def start(self, handle: dict, job: dict, execution_id: str) -> dict:
+    def start(
+        self, handle: dict, job: dict, execution_id: str, *, check_allowed: Callable[[], None] | None = None,
+    ) -> dict:
         execution_id = _uuid4(execution_id)
         if not isinstance(job, dict) or not isinstance(job.get("id"), str):
             raise MCPError("job无效")
+        if check_allowed is not None:
+            check_allowed()
+        options = {"check_allowed": check_allowed} if check_allowed is not None else {}
         session = self._session(handle, job["id"])
-        self._stage_input_files(handle, session, execution_id, job)
+        self._stage_input_files(handle, session, execution_id, job, **options)
         root = "/content/ai-studio/" + execution_id
         payload = self._payload(job, execution_id, root)
         if (job.get("snapshot") or {}).get("native_comfy"):
@@ -1497,7 +1517,7 @@ print(json.dumps({{"interrupted": interrupted}}))
         else:
             payload["creation_flags"] = creation_optimization_flags()
         code = build_bootstrap_code(execution_id, payload)
-        result = self._exec_code_on_handle(handle, session, execution_id, code)
+        result = self._exec_code_on_handle(handle, session, execution_id, code, **options)
         return {
             "execution_id": execution_id,
             "session": session,

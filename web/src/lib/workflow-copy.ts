@@ -114,9 +114,5 @@ export function manifestImageParams(manifest?: { parameters?: unknown } | null):
 
 export function defaultPreserveOriginalImages(manifest?: { parameters?: unknown } | null): boolean {
   const imageParams = manifestImageParams(manifest);
-  if (!imageParams.length) return false;
-  if (imageParams.some((param) => param.preserve_original === true)) return true;
-  if (imageParams.every((param) => param.preserve_original === false)) return false;
-  // Standard i2i / upscale workflows without an explicit downscale max_edge default to lossless original upload.
-  return imageParams.some((param) => typeof param.max_edge !== 'number');
+  return imageParams.length > 0 && imageParams.every((param) => param.preserve_original === true);
 }

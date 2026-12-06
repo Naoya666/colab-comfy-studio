@@ -658,9 +658,14 @@ export function ImageReverseModal({
 
   async function submit() {
     if (!target?.selectable || !stage || busy || (target.will_shorten_lifetime && !shortening)) return;
+    if (isHfSpace && !target.space_url) {
+      setPreview(null);
+      setError('请重新预览并确认 Hugging Face Space 上传目标');
+      return;
+    }
     const body: ReverseSubmission = {
       ...selection,
-      ...(isHfSpace ? { compute_spec: null, account_id: null } : {}),
+      ...(isHfSpace ? { compute_spec: null, account_id: null, expected_space_url: target.space_url } : {}),
       project_id: projectId, staged_image_id: stage.staged_image_id,
       target_mode: target.target_mode, target_instance_id: target.target_instance_id || null,
       confirm_lifetime_shortening: shortening, output_style: currentStyle,
@@ -695,7 +700,12 @@ export function ImageReverseModal({
       }
       onJob(next);
     } catch (cause) {
-      if (!(cause instanceof ApiError) || cause.status === 0 || cause.status >= 500) {
+      if (cause instanceof ApiError && cause.code === 'HF_SPACE_TARGET_CHANGED') {
+        setPreview(null);
+        setSelected('');
+        pending.current = null;
+        setError(apiMessage(cause));
+      } else if (!(cause instanceof ApiError) || cause.status === 0 || cause.status >= 500) {
         setError('尚未确认提交结果，请使用同一选项再次确认提交。');
       } else {
         setError(apiMessage(cause));

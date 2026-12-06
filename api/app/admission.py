@@ -5,7 +5,7 @@ import os
 from .common import APIError, own
 from .gpu import loras as lora_registry
 from .gpu.compute import GpuConfig
-from .gpu.inputs import resolve_input_images
+from .gpu.inputs import lock_staged_input_assets, resolve_input_images
 from .gpu.instances import POOL_CREATION, InstanceService, instance_pool_of
 from .gpu.manifest import bind_parameters, digest, resolve_parameters, validate_manifest
 from .gpu.rates import estimate as estimate_units
@@ -482,10 +482,11 @@ def _admit_job(
         }
         if isinstance(extra_job_fields, dict):
             admitted_payload.update(extra_job_fields)
-        job, created = repo.create_job(
-            user["id"], body, key, admitted=admitted_payload,
-            before_insert=lambda session, _row: sequence.persist(session),
-        )
+        with lock_staged_input_assets(st, user["id"], [admitted_payload["snapshot"]]):
+            job, created = repo.create_job(
+                user["id"], body, key, admitted=admitted_payload,
+                before_insert=lambda session, _row: sequence.persist(session),
+            )
         if created:
             repo.event(job["id"], user["id"], "queued", "任务已持久化；请求规格：" + str(requested_spec) + "；" + "；".join(compute_warnings))
     if replace_target:

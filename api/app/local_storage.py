@@ -20,6 +20,7 @@ from .batch_zip import STREAM_CHUNK_BYTES, open_zip_spool
 from .common import APIError, own
 from .config import settings
 from .db import utc_isoformat, utcnow
+from .gpu.inputs import active_staged_input_assets
 from .gpu.model_library import ACTIVE as ACTIVE_MODEL_DOWNLOAD_STATES
 from .gpu.model_library import transfer_lock
 from .gpu.repository import Repository
@@ -967,7 +968,10 @@ def execute_local_storage_cleanup(
         for asset, _, sz in state["diagnostic_assets"]:
             try:
                 with asset_mutation_lock(owner_id, asset["id"]):
-                    _delete_asset(repo, asset)
+                    if active_staged_input_assets(repo, owner_id, [asset["id"]]):
+                        skipped_count += 1
+                        continue
+                    _delete_asset(repo, asset, staged_checked=True)
                 deleted_count += 1
                 freed_bytes += sz
             except (OSError, KeyError):
@@ -1002,6 +1006,7 @@ def execute_local_storage_cleanup(
         )
         fresh_protected = fresh_protections["protected_asset_ids"]
         remote_unverified_skipped = 0
+        repo = Repository(st)
         with open_optional_client(st, owner_id) as client_bundle:
             for asset, fp, sz in targets:
                 try:
@@ -1015,6 +1020,7 @@ def execute_local_storage_cleanup(
                             or fresh_asset.get("local_offloaded") is True
                             or not _is_uploaded_imgbed_image(fresh_asset)
                             or not fp.is_file()
+                            or active_staged_input_assets(repo, owner_id, [asset["id"]])
                         ):
                             skipped_count += 1
                             continue
@@ -1078,10 +1084,13 @@ def execute_local_storage_cleanup(
                     continue
                 with asset_mutation_lock(owner_id, str(asset["id"])):
                     fresh_asset = st.get("assets", asset["id"], owner_id)
-                    if fresh_asset is None or fresh_asset.get("favorite") is True:
+                    if (
+                        fresh_asset is None or fresh_asset.get("favorite") is True
+                        or active_staged_input_assets(repo, owner_id, [asset["id"]])
+                    ):
                         skipped_count += 1
                         continue
-                    _delete_asset(repo, fresh_asset)
+                    _delete_asset(repo, fresh_asset, staged_checked=True)
                     _prune_empty_dirs(fp.parent, stop_at=owner_assets_root)
                     deleted_count += 1
                     freed_bytes += sz

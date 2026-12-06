@@ -37,7 +37,7 @@ import { isJsonParameter, mergeJsonPrompt, parseJsonPrompt, type JsonSchemaNode 
 import { RUNTIME_HELP } from '../lib/labels';
 import { formatRateSourceTag } from '../lib/rate-format';
 import { useBodyScrollLock } from '../lib/modal-scroll-lock';
-import { manifestImageParams, workflowTitle, workflowUsage } from '../lib/workflow-copy';
+import { defaultPreserveOriginalImages, manifestImageParams, workflowTitle, workflowUsage } from '../lib/workflow-copy';
 import { appendTagsToPrompt, detectWorkflowDialect, replacePromptWithTags } from '../lib/prompt-dialect';
 import { parameterList, parameterKey, cuNumber, shown } from '../lib/ui-helpers';
 import styles from '../gpu.module.css';
@@ -86,7 +86,7 @@ export function CreatePanel({
   models, workflows, presets, settings, usage, computeSpec, specBelowDefaultError, onEditGuard, manifest, params, setParams,
   fixedPrompts, onFixedPromptsChange, fixedPromptsSyncing = false, triggerWords = [], gallery,
   selectedAssets, setSelectedAssets, uploadProgress, onUpload,
-  preserveOriginalImages = false, onPreserveOriginalImagesChange,
+  preserveOriginalImages, onPreserveOriginalImagesChange,
   setModelId, workflowId, setWorkflowId,
   runtime, setRuntime, maxRuntime, setMaxRuntime, batchCount, setBatchCount, batchMode,
   runtimeChoice, accounts, instances, onRuntimeChoiceChange, gpuOrder, onFocusTransfer,
@@ -362,6 +362,10 @@ export function CreatePanel({
     || (manifest?.assets as { required?: unknown[]; optional?: unknown[] } | undefined)?.optional?.length,
   );
   const showGeneralReferencePicker = Boolean(manifest && supportsReferences(manifest) && (split.assets.length === 0 || hasDeclaredAssets));
+  const imageParams = manifestImageParams(manifest);
+  const preserveAllImages = preserveOriginalImages ?? defaultPreserveOriginalImages(manifest);
+  const mixedImageDefaults = preserveOriginalImages === undefined && !preserveAllImages
+    && imageParams.some((param) => param.preserve_original === true);
 
   const selectableAccounts = accounts.filter(isAccountSelectable);
   const effectiveAccountId = runtimeChoice.accountId || (selectableAccounts.length === 1 ? selectableAccounts[0].account_id : null);
@@ -791,18 +795,19 @@ export function CreatePanel({
             {showGeneralReferencePicker && (
               <ReferencePicker manifest={manifest} assets={gallery} selected={selectedAssets} currentProjectId={projectId} projects={projects} onChange={setSelectedAssets} onUpload={async (file) => { await onUpload(file); }} />
             )}
-            {onPreserveOriginalImagesChange && manifestImageParams(manifest).length > 0 && (
+            {onPreserveOriginalImagesChange && imageParams.length > 0 && (
               <div style={{ marginTop: 10, paddingTop: 10, borderTop: '1px solid var(--border, rgba(148,163,184,0.18))' }}>
                 <label style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer', fontSize: 13 }}>
                   <input
                     type="checkbox"
-                    checked={Boolean(preserveOriginalImages)}
+                    checked={preserveAllImages}
+                    ref={(input) => { if (input) input.indeterminate = mixedImageDefaults; }}
                     onChange={(event) => onPreserveOriginalImagesChange(event.target.checked)}
                   />
                   <span><strong>原图直传（不压缩）</strong></span>
                 </label>
                 <p className="muted small" style={{ margin: '4px 0 0 22px' }}>
-                  {preserveOriginalImages
+                  {mixedImageDefaults ? '按工作流设置分别处理各参考图。启用后，所有参考图都将保留原格式与分辨率。' : preserveAllImages
                     ? '保留原分辨率与原格式（PNG/JPG/WebP，单图最高 20MB），超过 400KB 自动分块上传至 Colab，适合超分、精修与图生图。'
                     : '自动缩图并转为 JPEG（≤400KB）随启动代码下发，适合视频参考图，启动更快。'}
                 </p>

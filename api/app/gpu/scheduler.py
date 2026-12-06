@@ -34,9 +34,10 @@ from .compute import (
 )
 from .cu_guard import CuGuardService
 from .google import GoogleError
+from .inputs import lock_staged_input_assets, staged_input_files
 from .instances import job_fifo_key
 from .manifest import digest
-from .mcp import MCPError
+from .mcp import MCPError, MCPGPUExecutor, MCPStartAborted
 from .newgpu.executor_plugins import TrustedExecutorAdapter
 from .prep import PREP_SPEC_KEY, cache_key, create_prep_job, prep_idempotency_key, prep_jobs_for
 from .scheduler_instances import SchedulerError, SchedulerInstancesMixin
@@ -265,6 +266,9 @@ class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin, SchedulerRevers
             )
         try:
             runtime = self._effective_runtime(job)
+            if self._provider_name(job) == "colab" and any(staged_input_files(job.get("snapshot"))):
+                with lock_staged_input_assets(self.db_store, job["owner_id"], [job["snapshot"]]):
+                    pass
             self._check_cu(job)
             provider = self._provider(job)
             from .allocation_retry import allocation_retry_settings, is_retry_eligible_job
@@ -1549,6 +1553,33 @@ class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin, SchedulerRevers
             # The lease is owned by this job (see _lease), so cleaning it up here is safe.
             return self._begin_failure(job, "gpu_execution_prepare_failed", f"Execution registration refused: {exc}")
         execution_id = job["execution_id"]
+
+        def current_loading_job():
+            current = self._get("jobs", job["id"], job["owner_id"])
+            if current and (
+                current.get("state") == "loading"
+                and current.get("execution_id") == execution_id
+                and current.get("claim_token") == job.get("claim_token")
+            ):
+                return current
+            return None
+
+        def check_staged_start():
+            current = current_loading_job()
+            if not current or current.get("cancel_requested") or self._expired(current):
+                raise MCPStartAborted("原图上传或 GPU 执行启动已停止")
+            now = self.clock()
+            claim_until = float(current.get("claim_until") or 0)
+            if current.get("claim_token") and claim_until - now < self.config.claim_ttl_seconds / 2:
+                with self.db_store.dispatch_lock() as acquired:
+                    if acquired:
+                        fresh = current_loading_job()
+                        if not fresh or fresh.get("cancel_requested") or self._expired(fresh):
+                            raise MCPStartAborted("原图上传或 GPU 执行启动已停止")
+                        self._update("jobs", job["id"], {"claim_until": now + self.config.claim_ttl_seconds}, job["owner_id"])
+                    elif claim_until <= now:
+                        raise MCPStartAborted("原图上传的调度占用已失效")
+
         if self._provider_name(job) == "colab" and job.get("creation_fingerprint") and job.get("instance_id"):
             self._update("instances", job["instance_id"], {"creation_runtime": None}, job["owner_id"])
         if (job.get("snapshot") or {}).get("native_comfy"):
@@ -1559,6 +1590,7 @@ class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin, SchedulerRevers
             if lease.get("native_bootstrap_job_id") != job["id"]:
                 patch.update(ssh_host_pubkeys=None, native_ready=False)
             lease = self._update("leases", lease["id"], patch, job["owner_id"])
+        staging = False
         try:
             from .model_download_priority import get_model_download_priority
             from .output_transport import (
@@ -1601,10 +1633,22 @@ class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin, SchedulerRevers
                     executor_job["expected_baseline_digest"] = expected_baseline
             if self._provider_name(job) == "colab" and (job.get("snapshot") or {}).get("lora_files"):
                 executor_job["lora_drive_cache"] = self._lora_cache(job, cache)
-            result = self._executor(job).start(
-                self._lease_handle(lease), executor_job, execution_id
-            )
+            executor = self._executor(job)
+            staging = isinstance(executor, MCPGPUExecutor) and any(staged_input_files(job.get("snapshot")))
+            if staging:
+                result = executor.start(self._lease_handle(lease), executor_job, execution_id, check_allowed=check_staged_start)
+                check_staged_start()
+            else:
+                result = executor.start(self._lease_handle(lease), executor_job, execution_id)
         except Exception as exc:
+            if staging:
+                current = current_loading_job()
+                if current is None:
+                    return self._get("jobs", job["id"], job["owner_id"]) or job
+                if current.get("cancel_requested") or self._expired(current):
+                    return self._advance(current)
+                if isinstance(exc, MCPStartAborted):
+                    return current
             return self._begin_failure(job, "gpu_start_failed", self._safe_error(exc))
         current = self._get("jobs", job["id"], job["owner_id"])
         if current and current.get("cancel_requested") and current.get("error_code") == "CU_BALANCE_FLOOR_REACHED":

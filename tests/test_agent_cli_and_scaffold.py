@@ -1535,3 +1535,17 @@ def test_wait_job_max_attempts_reports_cancel_failure_instead_of_claiming_cancel
         assert "已自动取消" not in exc_info.value.message
     finally:
         http_client.close()
+
+
+def test_wait_job_returns_completion_that_races_with_max_attempts_cancel(monkeypatch):
+    from app.agent_client import StudioClient
+
+    with StudioClient("http://studio.local", token="tok") as client:
+        monkeypatch.setattr(client, "get_job", lambda job_id: {
+            "id": job_id, "state": "waiting_for_capacity",
+            "allocation_retry": {"active": True, "attempt": 3, "retries_used": 2},
+        })
+        for state in ("completed", "failed"):
+            terminal = {"id": "job-1", "state": state}
+            monkeypatch.setattr(client, "cancel_job", lambda _: terminal)
+            assert client.wait_job("job-1", timeout=1, max_attempts=2) == terminal

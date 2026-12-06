@@ -156,13 +156,15 @@ test('UI components wire split reference/reverse button, warning toast, and dire
   assert.equal(viewerMatches.length, 2, 'GalleryViewer should render ImageActionSplitButton for both studio and native items');
   assert.match(createResults, /<ImageActionSplitButton\b/);
   assert.match(reverseModal, /initialSource\?: ReverseLaunchSource \| null/);
+  assert.match(reverseModal, /expected_space_url: target\.space_url/);
+  assert.match(reverseModal, /cause\.code === 'HF_SPACE_TARGET_CHANGED'/);
   assert.match(feedback, /tone: 'info' \| 'success' \| 'warning' \| 'error'/);
   assert.match(app, /evaluateReferenceWorkflowSupport/);
   assert.match(app, /pushToast\(support\.message, 'warning'\)/);
 
   const createPage = readFileSync(join(webRoot, 'src/pages/CreatePage.tsx'), 'utf8');
   assert.match(createPage, /原图直传（不压缩）/);
-  assert.match(app, /preserve_original_images/);
+  assert.match(app, /hasImageInputs && preserveOriginalImages !== undefined/);
 });
 
 test('upscale quick action mode, workflow picker, and lossless original defaults behave cleanly', () => {
@@ -189,7 +191,11 @@ test('upscale quick action mode, workflow picker, and lossless original defaults
   assert.equal(pickPreferredUpscaleWorkflow([workflows[0], workflows[1]], workflows[0]), null);
 
   assert.equal(defaultPreserveOriginalImages({ parameters: { image: { type: 'image', preserve_original: true } } }), true);
-  assert.equal(defaultPreserveOriginalImages({ parameters: { ref: { type: 'image' } } }), true);
+  assert.equal(defaultPreserveOriginalImages({ parameters: { ref: { type: 'image' } } }), false);
   assert.equal(defaultPreserveOriginalImages({ parameters: { ref_1: { type: 'image', max_edge: 768 } } }), false);
   assert.equal(defaultPreserveOriginalImages({ parameters: { prompt: { type: 'string' } } }), false);
+  const mixed = { parameters: { first: { type: 'image', preserve_original: true }, second: { type: 'image' } } };
+  assert.equal(defaultPreserveOriginalImages(mixed), false);
+  const video = JSON.parse(readFileSync(join(webRoot, '../api/app/gpu/templates/builtin/minimax-h3-i2v-1.1.0.json'), 'utf8'));
+  assert.equal(defaultPreserveOriginalImages(video.manifest), false);
 });

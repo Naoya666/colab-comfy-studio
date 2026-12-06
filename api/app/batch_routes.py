@@ -6,6 +6,7 @@ from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel, ConfigDict, Field
 
 from .common import APIError, current_user, get_store, ok, own
+from .gpu.inputs import lock_staged_input_assets
 from .gpu.manifest import digest
 from .gpu.repository import Repository
 from .gpu.scheduler import Scheduler
@@ -127,10 +128,11 @@ def build_batch_router(JobInput, admit_job, public_job):
                         raise APIError("WORKFLOW_UNPUBLISHED", "工作流版本已删除", 409)
                     guard_generation(repo, user["id"], job["execution_policy"])
                 try:
-                    batch, _ = repo.create_batch(
-                        user["id"], validated, key, batch_policy, request_body=raw_request,
-                        before_insert=sequence.persist,
-                    )
+                    with lock_staged_input_assets(st, user["id"], (job.get("snapshot") for job in validated)):
+                        batch, _ = repo.create_batch(
+                            user["id"], validated, key, batch_policy, request_body=raw_request,
+                            before_insert=sequence.persist,
+                        )
                 except ValueError as exc:
                     raise APIError("IDEMPOTENCY_CONFLICT", str(exc), 409) from exc
             return batch
