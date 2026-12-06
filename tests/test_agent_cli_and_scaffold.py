@@ -1497,3 +1497,41 @@ def test_cli_p0_p1_p2_models_accounts_jobs_redaction_object_info_and_workflow_li
     assert nl_push["readback"]["normalized_bytes_match"] is True
     assert nl_push["readback"]["trailing_newline_only_diff"] is True
     http_client.close()
+
+
+def test_wait_job_max_attempts_reports_cancel_failure_instead_of_claiming_cancelled():
+    import httpx
+    import pytest
+    from app.agent_client import StudioClient, StudioClientError
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/gpu/jobs/job-stuck-1" and request.method == "GET":
+            return httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "id": "job-stuck-1",
+                        "state": "waiting_for_capacity",
+                        "allocation_retry": {"active": True, "attempt": 3, "retries_used": 2},
+                    },
+                    "error": None,
+                },
+            )
+        if request.url.path == "/api/gpu/jobs/job-stuck-1/cancel" and request.method == "POST":
+            return httpx.Response(
+                503,
+                json={"data": None, "error": {"code": "SCHEDULER_BUSY", "message": "调度繁忙，暂时无法取消"}},
+            )
+        return httpx.Response(404)
+
+    http_client = httpx.Client(base_url="http://studio.local", transport=httpx.MockTransport(handler))
+    try:
+        client = StudioClient("http://studio.local", token="tok", client=http_client)
+        with pytest.raises(StudioClientError) as exc_info:
+            client.wait_job("job-stuck-1", timeout=2.0, max_attempts=2, poll_interval=0.01)
+        assert exc_info.value.code == "MAX_ATTEMPTS_CANCEL_FAILED"
+        assert exc_info.value.status_code == 503
+        assert "自动取消失败" in exc_info.value.message
+        assert "已自动取消" not in exc_info.value.message
+    finally:
+        http_client.close()

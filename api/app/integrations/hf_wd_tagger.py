@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import socket
 import threading
 import time
 from typing import Any, Callable
@@ -219,6 +220,20 @@ def get_runtime_config(st, owner_id: str) -> tuple[str, str | None, bool]:
     token = _extract_bound_token(row, effective) or None
     is_custom = bool(custom_url and custom_url.rstrip("/") != DEFAULT_HF_SPACE_URL)
     return effective, token, is_custom
+
+
+def get_token_for_target(st, owner_id: str, target_url: str) -> str | None:
+    """Return the stored HF token only when it is still bound to ``target_url``."""
+    row = _load_raw_config(st, owner_id)
+    if not row:
+        return None
+    configured_url = str(row.get("space_url") or "").strip() or DEFAULT_HF_SPACE_URL
+    try:
+        if _canonical_target(configured_url) != _canonical_target(target_url):
+            return None
+    except ValueError:
+        return None
+    return _extract_bound_token(row, target_url) or None
 
 
 def save_config(st, owner_id: str, payload: dict[str, Any]) -> dict[str, Any]:
@@ -655,6 +670,7 @@ class HfSpaceWdTaggerClient:
             return None
 
         last_cancel_poll = time.monotonic()
+        abort_reason: list[str | None] = [None]
         try:
             with self._client.stream(
                 "GET",
@@ -672,40 +688,135 @@ class HfSpaceWdTaggerClient:
                         f"读取 Hugging Face Space 结果失败（HTTP {resp.status_code}）",
                         502,
                     )
-                for line in resp.iter_lines():
-                    if cancel_event is not None and cancel_event.is_set():
-                        raise HfSpaceCancelled()
-                    now_mono = time.monotonic()
-                    if deadline_monotonic is not None and now_mono >= deadline_monotonic:
-                        raise self._err(
-                            "HF_SPACE_TIMEOUT",
-                            "Hugging Face Space 推理超过总时长限制，请重试或改用 Colab",
-                            504,
-                        )
-                    if should_cancel is not None and now_mono - last_cancel_poll >= 1.5:
-                        last_cancel_poll = now_mono
-                        if should_cancel():
+
+                stream_done = threading.Event()
+                watchdog: threading.Thread | None = None
+                if deadline_monotonic is not None or cancel_event is not None or should_cancel is not None:
+                    net_stream = resp.extensions.get("network_stream")
+                    raw_sock = None
+                    if net_stream is not None and hasattr(net_stream, "get_extra_info"):
+                        try:
+                            raw_sock = net_stream.get_extra_info("socket")
+                        except Exception:
+                            raw_sock = None
+
+                    def _interrupt_stream(reason: str) -> None:
+                        abort_reason[0] = reason
+                        if raw_sock is not None:
+                            try:
+                                raw_sock.shutdown(socket.SHUT_RDWR)
+                            except OSError:
+                                pass
+                            try:
+                                raw_sock.close()
+                            except OSError:
+                                pass
+                        elif net_stream is not None:
+                            try:
+                                net_stream.close()
+                            except Exception:
+                                pass
+                        else:
+                            try:
+                                resp.close()
+                            except Exception:
+                                pass
+
+                    def _watch_stream() -> None:
+                        last_poll = time.monotonic()
+                        while not stream_done.is_set():
+                            if cancel_event is not None and cancel_event.is_set():
+                                _interrupt_stream("cancelled")
+                                return
+                            now = time.monotonic()
+                            if deadline_monotonic is not None and now >= deadline_monotonic:
+                                _interrupt_stream("timeout")
+                                return
+                            if should_cancel is not None and now - last_poll >= 1.5:
+                                last_poll = now
+                                try:
+                                    if should_cancel():
+                                        _interrupt_stream("cancelled")
+                                        return
+                                except Exception:
+                                    pass
+                            wait_cap = 0.15 if (cancel_event is not None or should_cancel is not None) else 0.5
+                            if deadline_monotonic is not None:
+                                wait_s = max(0.0, min(wait_cap, deadline_monotonic - now))
+                            else:
+                                wait_s = wait_cap
+                            stream_done.wait(timeout=wait_s)
+
+                    watchdog = threading.Thread(
+                        target=_watch_stream,
+                        name="hf-sse-watchdog",
+                        daemon=True,
+                    )
+                    watchdog.start()
+
+                try:
+                    for line in resp.iter_lines():
+                        if abort_reason[0] == "cancelled" or (cancel_event is not None and cancel_event.is_set()):
                             raise HfSpaceCancelled()
-                    if line == "":
-                        result = _flush_event()
-                        if result is not None:
-                            return result
-                        continue
-                    if line.startswith("event:"):
-                        current_event = line[6:].strip()
-                    elif line.startswith("data:"):
-                        data_lines.append(line[5:].lstrip(" "))
-                # Handle streams that end without a trailing blank line.
-                result = _flush_event()
-                if result is not None:
-                    return result
+                        now_mono = time.monotonic()
+                        if abort_reason[0] == "timeout" or (
+                            deadline_monotonic is not None and now_mono >= deadline_monotonic
+                        ):
+                            raise self._err(
+                                "HF_SPACE_TIMEOUT",
+                                "Hugging Face Space 推理超过总时长限制，请重试或改用 Colab",
+                                504,
+                            )
+                        if should_cancel is not None and now_mono - last_cancel_poll >= 1.5:
+                            last_cancel_poll = now_mono
+                            if should_cancel():
+                                raise HfSpaceCancelled()
+                        if line == "":
+                            result = _flush_event()
+                            if result is not None:
+                                return result
+                            continue
+                        if line.startswith("event:"):
+                            current_event = line[6:].strip()
+                        elif line.startswith("data:"):
+                            data_lines.append(line[5:].lstrip(" "))
+                    # Handle streams that end without a trailing blank line.
+                    result = _flush_event()
+                    if result is not None:
+                        return result
+                finally:
+                    stream_done.set()
+                    if watchdog is not None:
+                        watchdog.join(timeout=0.5)
         except HfSpaceReverseError:
             raise
         except httpx.TimeoutException as exc:
+            if abort_reason[0] == "cancelled" or (cancel_event is not None and cancel_event.is_set()):
+                raise HfSpaceCancelled() from exc
             raise self._err("HF_SPACE_TIMEOUT", "等待 Hugging Face Space 推理结果超时", 504) from exc
-        except httpx.HTTPError as exc:
+        except (httpx.HTTPError, OSError) as exc:
+            if abort_reason[0] == "cancelled" or (cancel_event is not None and cancel_event.is_set()):
+                raise HfSpaceCancelled() from exc
+            if abort_reason[0] == "timeout" or (
+                deadline_monotonic is not None and time.monotonic() >= deadline_monotonic
+            ):
+                raise self._err(
+                    "HF_SPACE_TIMEOUT",
+                    "Hugging Face Space 推理超过总时长限制，请重试或改用 Colab",
+                    504,
+                ) from exc
             raise self._err("HF_SPACE_PREDICT_FAILED", f"读取 Hugging Face Space 结果失败：{exc}", 502) from exc
 
+        if abort_reason[0] == "cancelled" or (cancel_event is not None and cancel_event.is_set()):
+            raise HfSpaceCancelled()
+        if abort_reason[0] == "timeout" or (
+            deadline_monotonic is not None and time.monotonic() >= deadline_monotonic
+        ):
+            raise self._err(
+                "HF_SPACE_TIMEOUT",
+                "Hugging Face Space 推理超过总时长限制，请重试或改用 Colab",
+                504,
+            )
         raise self._err("HF_SPACE_RESULT_INVALID", "Hugging Face Space 未返回完成事件，请重试", 502)
 
     def predict(

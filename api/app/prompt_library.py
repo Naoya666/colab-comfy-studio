@@ -17,9 +17,12 @@ from typing import Any
 from urllib.parse import quote as url_quote
 from urllib.parse import urlsplit
 
+from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
+
 from .common import APIError
 from .config import settings
-from .db import SettingRow
+from .db import SettingRow, utcnow
 
 PROMPT_DATA_DIR = Path(__file__).resolve().parent / "prompt_data"
 DANBOORU_CSV_PATH = PROMPT_DATA_DIR / "danbooru_tags_full_zh.csv"
@@ -579,6 +582,89 @@ def _save_danbooru_quick_tags(store, owner_id: str, items: list[dict[str, Any]])
     return normalized
 
 
+def _mutate_danbooru_quick_tags(store, owner_id: str, mutator) -> dict[str, Any]:
+    """Run Danbooru quick-tag read-modify-write inside one atomic DB transaction.
+
+    Uses ``BEGIN IMMEDIATE`` on SQLite and ``SELECT ... FOR UPDATE`` (plus
+    ``IntegrityError`` retry on first-row creation) on PostgreSQL so concurrent
+    multi-process workers cannot drop each other's updates.
+    """
+    key = _danbooru_quick_tags_key(owner_id)
+    base_store = getattr(store, "store", store)
+    has_sql_tx = (
+        hasattr(base_store, "Session")
+        and hasattr(base_store, "db_lock")
+        and hasattr(base_store, "begin_immediate")
+        and hasattr(base_store, "engine")
+    )
+    if not has_sql_tx:
+        with _DANBOORU_QUICK_TAGS_LOCK:
+            current = get_danbooru_quick_tags(store, owner_id)["items"]
+            next_items = mutator(current)
+            if next_items is None:
+                if store.get("settings", key, owner_id) is not None:
+                    store.delete("settings", key, owner_id)
+                return {
+                    "items": [dict(x) for x in DEFAULT_DANBOORU_QUICK_TAGS],
+                    "is_custom": False,
+                }
+            saved = _save_danbooru_quick_tags(store, owner_id, next_items)
+            return {"items": saved, "is_custom": True}
+
+    for attempt in range(4):
+        try:
+            with base_store.db_lock():
+                with base_store.Session.begin() as session:
+                    base_store.begin_immediate(session)
+                    stmt = select(SettingRow).where(
+                        SettingRow.id == key,
+                        SettingRow.owner_id == owner_id,
+                    )
+                    if base_store.engine.dialect.name != "sqlite":
+                        stmt = stmt.with_for_update()
+                    row = session.scalar(stmt)
+                    if row is not None and isinstance((row.data or {}).get("items"), list):
+                        current = _normalize_danbooru_quick_tags(row.data.get("items"))
+                    else:
+                        current = [dict(x) for x in DEFAULT_DANBOORU_QUICK_TAGS]
+                    next_items = mutator(current)
+                    if next_items is None:
+                        if row is not None:
+                            session.delete(row)
+                            session.flush()
+                        return {
+                            "items": [dict(x) for x in DEFAULT_DANBOORU_QUICK_TAGS],
+                            "is_custom": False,
+                        }
+                    normalized = _normalize_danbooru_quick_tags(next_items)
+                    payload = {"items": normalized}
+                    if row is not None:
+                        row.data = {**(row.data or {}), **payload}
+                        row.version += 1
+                        row.updated_at = utcnow()
+                    else:
+                        now = utcnow()
+                        session.add(
+                            SettingRow(
+                                id=key,
+                                owner_id=owner_id,
+                                project_id=None,
+                                state=None,
+                                data=payload,
+                                version=0,
+                                created_at=now,
+                                updated_at=now,
+                            )
+                        )
+                    session.flush()
+                    return {"items": normalized, "is_custom": True}
+        except IntegrityError:
+            if attempt == 3:
+                raise
+            continue
+    raise RuntimeError("unreachable")
+
+
 def add_danbooru_quick_tag(store, owner_id: str, label: str, query: str) -> dict[str, Any]:
     clean_query = " ".join(str(query or "").strip().split())
     if not clean_query:
@@ -586,9 +672,9 @@ def add_danbooru_quick_tag(store, owner_id: str, label: str, query: str) -> dict
     if len(clean_query) > 200:
         raise ValueError("快捷标签查询词不能超过 200 个字符")
     clean_label = str(label or "").strip()[:40] or clean_query[:40]
-    with _DANBOORU_QUICK_TAGS_LOCK:
-        current = get_danbooru_quick_tags(store, owner_id)["items"]
-        q_key = clean_query.lower()
+    q_key = clean_query.lower()
+
+    def _apply(current: list[dict[str, Any]]) -> list[dict[str, Any]]:
         updated = False
         next_items: list[dict[str, Any]] = []
         for item in current:
@@ -608,30 +694,24 @@ def add_danbooru_quick_tag(store, owner_id: str, label: str, query: str) -> dict
                     "builtin": False,
                 }
             )
-        saved = _save_danbooru_quick_tags(store, owner_id, next_items)
-        return {"items": saved, "is_custom": True}
+        return next_items
+
+    return _mutate_danbooru_quick_tags(store, owner_id, _apply)
 
 
 def delete_danbooru_quick_tag(store, owner_id: str, tag_id: str) -> dict[str, Any]:
     clean_id = str(tag_id or "").strip()
     if not clean_id or clean_id == DANBOORU_HOT_CHIP["id"]:
         raise ValueError("默认热门标签不可删除")
-    with _DANBOORU_QUICK_TAGS_LOCK:
-        current = get_danbooru_quick_tags(store, owner_id)["items"]
-        next_items = [item for item in current if item.get("id") != clean_id]
-        saved = _save_danbooru_quick_tags(store, owner_id, next_items)
-        return {"items": saved, "is_custom": True}
+    return _mutate_danbooru_quick_tags(
+        store,
+        owner_id,
+        lambda current: [item for item in current if item.get("id") != clean_id],
+    )
 
 
 def reset_danbooru_quick_tags(store, owner_id: str) -> dict[str, Any]:
-    key = _danbooru_quick_tags_key(owner_id)
-    with _DANBOORU_QUICK_TAGS_LOCK:
-        if store.get("settings", key, owner_id) is not None:
-            store.delete("settings", key, owner_id)
-        return {
-            "items": [dict(x) for x in DEFAULT_DANBOORU_QUICK_TAGS],
-            "is_custom": False,
-        }
+    return _mutate_danbooru_quick_tags(store, owner_id, lambda _current: None)
 
 
 # ---------------------------------------------------------------------------

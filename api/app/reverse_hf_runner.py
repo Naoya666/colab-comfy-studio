@@ -12,10 +12,13 @@ from .gpu.repository import Repository
 from .gpu.reverse_models import MODELS
 from .gpu.scheduler_reverse import clean_result
 from .integrations.hf_wd_tagger import (
+    DEFAULT_HF_SPACE_URL,
     HfSpaceCancelled,
     HfSpaceReverseError,
     HfSpaceWdTaggerClient,
     get_runtime_config,
+    get_token_for_target,
+    normalize_hf_space_url,
     redact_hf_text,
 )
 from .reverse_stage import delete_stage, read_job_image
@@ -46,6 +49,26 @@ class HfSpaceQueueFullError(HfSpaceReverseError):
 def is_hf_space_queue_full() -> bool:
     with _LOCK:
         return len(_ACTIVE_CANCELS) >= MAX_INFLIGHT_JOBS
+
+
+def reserve_hf_space_slot(job_id: str) -> threading.Event:
+    """Atomically reserve an in-flight execution slot before creating the DB job."""
+    with _LOCK:
+        existing = _ACTIVE_CANCELS.get(job_id)
+        if existing is not None:
+            return existing
+        if len(_ACTIVE_CANCELS) >= MAX_INFLIGHT_JOBS:
+            raise HfSpaceQueueFullError()
+        cancel_event = threading.Event()
+        _ACTIVE_CANCELS[job_id] = cancel_event
+        return cancel_event
+
+
+def release_hf_space_slot(job_id: str) -> None:
+    """Release an unlaunched slot reservation on pre-launch failure or idempotent reuse."""
+    with _LOCK:
+        if job_id not in _ACTIVE_FUTURES:
+            _ACTIVE_CANCELS.pop(job_id, None)
 
 # Tests may override this factory to inject a mock httpx transport.
 _CLIENT_FACTORY: Callable[[str, str | None], HfSpaceWdTaggerClient] | None = None
@@ -108,7 +131,12 @@ def _execute_hf_space_job(store: Any, owner_id: str, job_id: str, cancel_event: 
         if not model or model.get("family") != "wd14" or not model.get("hf_repo_id"):
             raise HfSpaceReverseError("REVERSE_MODEL_INVALID", "所选模型不支持 Hugging Face Space 云端反推", 422)
 
-        effective_url, hf_token, _ = get_runtime_config(store, owner_id)
+        submitted_url = str(request.get("hf_space_url") or "").strip()
+        if submitted_url:
+            effective_url = normalize_hf_space_url(submitted_url) or DEFAULT_HF_SPACE_URL
+            hf_token = get_token_for_target(store, owner_id, effective_url)
+        else:
+            effective_url, hf_token, _ = get_runtime_config(store, owner_id)
         raw_deadline = job.get("task_deadline_epoch")
         deadline_epoch = float(raw_deadline) if raw_deadline is not None else (started + DEFAULT_TASK_TIMEOUT_SECONDS)
         remaining_seconds = deadline_epoch - time.time()
@@ -256,12 +284,25 @@ def _execute_hf_space_job(store: Any, owner_id: str, job_id: str, cancel_event: 
             _ACTIVE_FUTURES.pop(job_id, None)
 
 
-def launch_hf_space_job(store: Any, owner_id: str, job_id: str) -> Future[None]:
-    cancel_event = threading.Event()
+def launch_hf_space_job(
+    store: Any,
+    owner_id: str,
+    job_id: str,
+    *,
+    cancel_event: threading.Event | None = None,
+) -> Future[None]:
     with _LOCK:
-        if job_id not in _ACTIVE_CANCELS and len(_ACTIVE_CANCELS) >= MAX_INFLIGHT_JOBS:
-            raise HfSpaceQueueFullError()
-        _ACTIVE_CANCELS[job_id] = cancel_event
+        if cancel_event is None:
+            existing = _ACTIVE_CANCELS.get(job_id)
+            if existing is not None:
+                cancel_event = existing
+            else:
+                if len(_ACTIVE_CANCELS) >= MAX_INFLIGHT_JOBS:
+                    raise HfSpaceQueueFullError()
+                cancel_event = threading.Event()
+                _ACTIVE_CANCELS[job_id] = cancel_event
+        else:
+            _ACTIVE_CANCELS.setdefault(job_id, cancel_event)
         try:
             future = _EXECUTOR.submit(_execute_hf_space_job, store, owner_id, job_id, cancel_event)
         except Exception:

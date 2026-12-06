@@ -170,34 +170,37 @@ _part = _root / ({filename!r} + ".partial")
 _expected_size = {total_size!r}
 _expected_sha = {sha_norm!r}
 _offset = {offset!r}
+_already = False
 if _final.is_file() and not _final.is_symlink() and _final.stat().st_size == _expected_size:
     with _final.open("rb") as _fh:
         if _hl.file_digest(_fh, "sha256").hexdigest() == _expected_sha:
-            print(_json.dumps({{"ok": True, "already_staged": True}}))
-            raise SystemExit(0)
-_chunk = _b64.b64decode({chunk_b64!r})
-if _offset == 0:
-    _mode = "wb"
+            _already = True
+if _already:
+    print(_json.dumps({{"ok": True, "already_staged": True}}))
 else:
-    if not _part.is_file() or _part.is_symlink():
-        raise RuntimeError("staged input partial missing")
-    _mode = "r+b"
-with _part.open(_mode) as _fh:
-    _fh.seek(_offset)
-    _fh.write(_chunk)
-_written = _offset + len(_chunk)
-if {bool(is_final)!r}:
-    if _part.stat().st_size != _expected_size:
-        raise RuntimeError("staged input size mismatch")
-    with _part.open("rb") as _fh:
-        _actual_sha = _hl.file_digest(_fh, "sha256").hexdigest()
-    if _actual_sha != _expected_sha:
-        _part.unlink(missing_ok=True)
-        raise RuntimeError("staged input sha256 mismatch")
-    _os.replace(_part, _final)
-    print(_json.dumps({{"ok": True, "done": True, "size": _expected_size}}))
-else:
-    print(_json.dumps({{"ok": True, "written": _written}}))
+    _chunk = _b64.b64decode({chunk_b64!r})
+    if _offset == 0:
+        _mode = "wb"
+    else:
+        if not _part.is_file() or _part.is_symlink():
+            raise RuntimeError("staged input partial missing")
+        _mode = "r+b"
+    with _part.open(_mode) as _fh:
+        _fh.seek(_offset)
+        _fh.write(_chunk)
+    _written = _offset + len(_chunk)
+    if {bool(is_final)!r}:
+        if _part.stat().st_size != _expected_size:
+            raise RuntimeError("staged input size mismatch")
+        with _part.open("rb") as _fh:
+            _actual_sha = _hl.file_digest(_fh, "sha256").hexdigest()
+        if _actual_sha != _expected_sha:
+            _part.unlink(missing_ok=True)
+            raise RuntimeError("staged input sha256 mismatch")
+        _os.replace(_part, _final)
+        print(_json.dumps({{"ok": True, "done": True, "size": _expected_size}}))
+    else:
+        print(_json.dumps({{"ok": True, "written": _written}}))
 """
 
 

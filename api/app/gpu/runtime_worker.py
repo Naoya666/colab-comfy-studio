@@ -1072,21 +1072,25 @@ def _add_weight_ref(target_set: set[str], raw: Any, *, stem_set: set[str] | None
         stem_set.add(_strip_weight_ext(base))
 
 
-def _collect_nested_strings(value: Any, referenced: set[str]) -> None:
+def _collect_nested_strings(value: Any, referenced: set[str], stem_referenced: set[str]) -> None:
     if isinstance(value, str):
         _add_weight_ref(referenced, value)
+        for emb in _EMBEDDING_TAG_PATTERN.findall(value):
+            _add_weight_ref(referenced, emb, stem_set=stem_referenced)
+        for lora_name, _strength in _LORA_TAG_PATTERN.findall(value):
+            _add_weight_ref(referenced, lora_name, stem_set=stem_referenced)
         return
     if _is_graph_link(value):
         return
     if isinstance(value, list):
         for item in value:
-            _collect_nested_strings(item, referenced)
+            _collect_nested_strings(item, referenced, stem_referenced)
         return
     if isinstance(value, dict):
         if value.get("on") is False or value.get("active") is False:
             return
         for item in value.values():
-            _collect_nested_strings(item, referenced)
+            _collect_nested_strings(item, referenced, stem_referenced)
 
 
 def _select_graph_weights(checked: list[dict], graph: Any) -> list[dict]:
@@ -1188,12 +1192,12 @@ def _select_graph_weights(checked: list[dict], graph: Any) -> list[dict]:
                         for emb in _EMBEDDING_TAG_PATTERN.findall(val):
                             _add_weight_ref(referenced, emb, stem_set=stem_referenced)
 
-    # Also recursively collect literal string values from inputs (skipping links & disabled dicts)
-    # so non-(load|lora) custom nodes with nested filename fields are still preserved.
+    # Also recursively collect literal string values (and embedded embedding:/<lora:...> refs)
+    # from all node inputs so wired prompt/text nodes and nested custom fields are preserved.
     for node in graph.values():
         inputs = node["inputs"]
         for value in inputs.values():
-            _collect_nested_strings(value, referenced)
+            _collect_nested_strings(value, referenced, stem_referenced)
 
     if not referenced and not stem_referenced:
         return list(checked)

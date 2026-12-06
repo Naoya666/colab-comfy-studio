@@ -525,11 +525,61 @@ _ACTIVE_SMOKE_STATES = frozenset({
 })
 
 
-def _reusable_smoke_job(repo: Repository, owner: str, workflow_id: str, row: Mapping, model: Mapping, signature: str):
+def _input_transport_profile(input_files) -> tuple[bool, bool] | None:
+    """Summarize (has_original_image, has_staged_image) from a job's input_files list."""
+    if not isinstance(input_files, list):
+        return None
+    if not input_files:
+        return (False, False)
+    has_original = any(isinstance(item, Mapping) and bool(item.get("original")) for item in input_files)
+    has_staged = any(isinstance(item, Mapping) and item.get("transport") == "staged" for item in input_files)
+    return (has_original, has_staged)
+
+
+def _smoke_transport_matches(
+    job: Mapping,
+    input_files: list[dict] | None,
+    preserve_original: bool | None,
+) -> bool:
+    """Ensure smoke reuse never mixes lossless original and compressed image transport modes."""
+    if input_files is None and preserve_original is None:
+        return True
+    snapshot = _job_snapshot(job)
+    job_preserve = snapshot.get("preserve_original_images")
+    if job_preserve is None and "preserve_original_images" in job:
+        job_preserve = job.get("preserve_original_images")
+    if preserve_original is not None and job_preserve is not None and bool(job_preserve) != bool(preserve_original):
+        return False
+
+    cur_profile = _input_transport_profile(input_files)
+    job_profile = _input_transport_profile(snapshot.get("input_files"))
+    if cur_profile is not None and job_profile is not None:
+        if cur_profile != job_profile:
+            return False
+    elif preserve_original is not None and job_profile is None and job_preserve is None:
+        # Candidate job has no recorded input transport metadata; do not reuse when caller
+        # explicitly requests a specific original/compressed transport mode.
+        return False
+    return True
+
+
+def _reusable_smoke_job(
+    repo: Repository,
+    owner: str,
+    workflow_id: str,
+    row: Mapping,
+    model: Mapping,
+    signature: str,
+    *,
+    input_files: list[dict] | None = None,
+    preserve_original: bool | None = None,
+):
     for job in repo.list("jobs", owner):
         if job.get("state") not in (_ACTIVE_SMOKE_STATES | {"completed"}):
             continue
         if job.get("smoke_accepted") is True:
+            continue
+        if not _smoke_transport_matches(job, input_files, preserve_original):
             continue
         if _job_matches_smoke(job, workflow_id, row, model, signature):
             return job
@@ -814,6 +864,7 @@ def real_smoke(
         "system_smoke": False,
         "target_workflow_id": workflow_id,
         "target_model_id": row["model_id"],
+        **({"preserve_original_images": preserve_original} if preserve_original is not None else {}),
     }
     loras = body.get("loras") or []
     if loras:
@@ -836,7 +887,16 @@ def real_smoke(
             model.get("revision"),
             snapshot_parts=snapshot_parts,
         )
-        reusable = _reusable_smoke_job(repo, user["id"], workflow_id, row, model, compatibility)
+        reusable = _reusable_smoke_job(
+            repo,
+            user["id"],
+            workflow_id,
+            row,
+            model,
+            compatibility,
+            input_files=input_files,
+            preserve_original=preserve_original,
+        )
         if reusable:
             return _smoke_response(reusable, request, resumed=True)
         if requested_instance_id:

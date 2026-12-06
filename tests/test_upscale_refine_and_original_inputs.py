@@ -317,9 +317,19 @@ def test_mcp_stage_input_final_chunk_replay_succeeds_after_response_loss(tmp_pat
     )
     assert run_chunk_code(chunk0)["ok"] is True
     assert run_chunk_code(chunk1)["done"] is True
-    # Replaying chunk 1 after .partial was already renamed to final must succeed idempotently.
+    # Replaying chunk 1 after .partial was already renamed to final must succeed idempotently
+    # and must NOT raise SystemExit (which Jupyter kernels report as an execution error).
     replay = run_chunk_code(chunk1)
     assert replay == {"ok": True, "already_staged": True}
+    patched_replay = chunk1.replace('"/content/ai-studio"', repr(str(remote_root)))
+    captured_out = io.StringIO()
+    orig_stdout = sys.stdout
+    try:
+        sys.stdout = captured_out
+        exec(compile(patched_replay, "jupyter-replay-chunk", "exec"), {})
+    finally:
+        sys.stdout = orig_stdout
+    assert json.loads(captured_out.getvalue().strip()) == {"ok": True, "already_staged": True}
     assert (remote_root / execution_id / "staged_inputs" / "input_image.png").read_bytes() == raw
 
 
@@ -377,6 +387,18 @@ def test_select_graph_weights_preserves_nested_loras_embeddings_and_unanalyzable
         "2": {"class_type": "VAELoader", "inputs": {"vae_name": "base.safetensors"}},
     }
     assert runtime_worker._select_graph_weights(checked, linked_slot_graph) == checked
+
+    # Wired prompt node (e.g. PrimitiveStringMultiline -> CLIPTextEncode) must still keep embeddings.
+    wired_embedding_graph = {
+        "1": {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": "base.safetensors"}},
+        "5": {"class_type": "PrimitiveStringMultiline", "inputs": {"value": "masterpiece, embedding:bad_hands"}},
+        "6": {"class_type": "CLIPTextEncode", "inputs": {"text": ["5", 0], "clip": ["1", 1]}},
+    }
+    selected_wired = runtime_worker._select_graph_weights(checked, wired_embedding_graph)
+    assert {w["target"] for w in selected_wired} == {
+        "checkpoints/base.safetensors",
+        "embeddings/bad_hands.pt",
+    }
 
 
 def test_real_smoke_idempotency_includes_preserve_original_images(tmp_path, monkeypatch):
@@ -469,3 +491,97 @@ def test_real_smoke_idempotency_includes_preserve_original_images(tmp_path, monk
         )
         assert conflict_false.status_code == 409, conflict_false.text
         assert conflict_false.json()["error"]["code"] == "IDEMPOTENCY_CONFLICT"
+
+
+def test_real_smoke_reuse_with_new_idempotency_key_respects_image_transport_mode(tmp_path, monkeypatch):
+    from app import review_routes
+    from app.common import current_user
+    from app.gpu.accounts import AccountService
+    from app.gpu.registry import Registry
+    from app.gpu.repository import Repository
+    from app.main import app
+    from fastapi.testclient import TestClient
+
+    monkeypatch.setattr("app.storage.settings.data_dir", tmp_path)
+    store = Store(f"sqlite:///{tmp_path / 'smoke_reuse.sqlite'}")
+    repo = Repository(store)
+    owner = "smoke-reuse-owner"
+    Registry(repo).bootstrap(owner)
+    project = store.create("projects", owner, {"title": "Smoke Reuse Project"})
+    acc = AccountService(repo, owner).create({"alias": "acc", "allow_allocation": True}, "acc-1")
+    asset = save_asset(store, owner, project["id"], _make_png(128, 128), "src.png")
+
+    wf = next(w for w in repo.list("workflows", owner) if w["workflow_key"] == "upscale-fast")
+    model = next(m for m in repo.list("models", owner) if m["model_id"] == wf["model_id"])
+    repo.update("models", model["id"], {"review_approved": True, "license_accepted": True, "enabled": True}, owner)
+    repo.update("workflows", wf["id"], {"state": "validated", "review_approved": True}, owner)
+
+    wf = repo.get("workflows", wf["id"], owner)
+    model = repo.get("models", model["id"], owner)
+    snap_parts = review_routes._reviewed_snapshot(wf)
+    compat_sig = review_routes._smoke_compatibility_signature(
+        wf["id"], wf, model.get("revision"), snapshot_parts=snap_parts
+    )
+    # Seed a completed (unaccepted) smoke job that ran with lossless original image transport.
+    completed_orig_job, _ = repo.create_job(
+        owner,
+        {"workflow_smoke": True, "project_id": project["id"]},
+        "orig-smoke-key",
+        admitted={
+            "state": "completed",
+            "workflow_smoke": True,
+            "target_workflow_id": wf["id"],
+            "target_model_id": wf["model_id"],
+            "model_id": wf["model_id"],
+            "workflow_key": wf["workflow_key"],
+            "workflow_version": wf["workflow_version"],
+            "smoke_compatibility_signature": compat_sig,
+            "snapshot": {
+                **snap_parts,
+                "workflow_smoke": True,
+                "smoke_compatibility_signature": compat_sig,
+                "preserve_original_images": True,
+                "input_files": [{"filename": "input_image.png", "original": True, "content_b64": "AAAA"}],
+            },
+        },
+    )
+
+    spec_key = wf["manifest"]["compute_spec"]
+    base_body = {
+        "confirmed": True,
+        "project_id": project["id"],
+        "account_id": acc["account_id"],
+        "params": {"image": asset["id"], "upscale_model": "4x-UltraSharp.safetensors", "scale_preset": "2x"},
+        "asset_ids": [asset["id"]],
+        "spec": {"key": spec_key},
+    }
+
+    monkeypatch.setattr(app.state, "store", store, raising=False)
+    monkeypatch.setitem(app.dependency_overrides, current_user, lambda: {"id": owner, "role": "admin"})
+    monkeypatch.setenv("GPU_REAL_ENABLED", "1")
+    monkeypatch.setattr(review_routes.GoogleService, "status", lambda self: {"colab": {"connected": True}})
+    monkeypatch.setattr(
+        review_routes.GoogleColabProvider,
+        "list_specs",
+        lambda self: [{"key": spec_key, "eligible": True, "hourly_rate": 1.0}],
+    )
+    with TestClient(app) as client:
+        # 1. New Idempotency-Key with matching preserve_original_images=True resumes the existing smoke job.
+        reused = client.post(
+            f"/api/gpu/workflows/{wf['id']}/real-smoke",
+            json={**base_body, "preserve_original_images": True},
+            headers={"Idempotency-Key": "new-key-same-mode"},
+        )
+        assert reused.status_code == 202, reused.text
+        assert reused.json()["data"]["job_id"] == completed_orig_job["id"]
+        assert reused.json()["data"]["resumed"] is True
+
+        # 2. New Idempotency-Key with preserve_original_images=False must NOT reuse the original-mode job!
+        fresh = client.post(
+            f"/api/gpu/workflows/{wf['id']}/real-smoke",
+            json={**base_body, "preserve_original_images": False},
+            headers={"Idempotency-Key": "new-key-compressed-mode"},
+        )
+        assert fresh.status_code == 202, fresh.text
+        assert fresh.json()["data"]["job_id"] != completed_orig_job["id"]
+        assert fresh.json()["data"]["resumed"] is False

@@ -608,3 +608,191 @@ def test_hf_space_queue_limit_and_scheduler_active_expiry(studio, monkeypatch):
     release_gate.set()
     reverse_hf_runner.wait_hf_space_job(job1_id, timeout=5.0)
     assert repo.get("jobs", job1_id, OWNER)["state"] == "failed"
+
+
+def test_hf_space_queued_job_pins_submitted_space_url_and_bound_token(studio, monkeypatch):
+    client, store, repo, project_id = studio
+
+    # Configure Space A with Token A before submission.
+    put_a = client.put(
+        "/api/settings/reverse-hf-space",
+        json={"space_url": "https://space-a.hf.space", "hf_token": "hf_token_space_a_1234"},
+    )
+    assert put_a.status_code == 200, put_a.text
+
+    # Gate execution so settings change to Space B + Token B while the job is queued/waiting.
+    start_gate = threading.Event()
+    recorded: list[dict] = []
+    base_transport = build_gradio_transport(gradio_v5=True, recorded_calls=recorded)
+
+    def gated_factory(url: str, tok: str | None) -> HfSpaceWdTaggerClient:
+        return HfSpaceWdTaggerClient(url, hf_token=tok, transport=base_transport)
+
+    orig_read = reverse_hf_runner.read_job_image
+
+    def slow_read_job_image(st, job):
+        start_gate.wait(timeout=5.0)
+        return orig_read(st, job)
+
+    monkeypatch.setattr(reverse_hf_runner, "_CLIENT_FACTORY", gated_factory)
+    monkeypatch.setattr(reverse_hf_runner, "read_job_image", slow_read_job_image)
+
+    staged = stage_image(client)
+    sub = client.post(
+        "/api/gpu/reverse/jobs",
+        json={
+            "project_id": project_id,
+            "staged_image_id": staged,
+            "model_key": "wd14-swinv2-v3",
+            "provider": "hf_space",
+            "target_mode": "hf_space",
+            "output_style": "danbooru_tags",
+        },
+        headers={"Idempotency-Key": str(uuid.uuid4())},
+    )
+    assert sub.status_code == 202, sub.text
+    job_id = sub.json()["data"]["id"]
+
+    # Switch settings to Space B with Token B before the worker reads config.
+    put_b = client.put(
+        "/api/settings/reverse-hf-space",
+        json={"space_url": "https://space-b.hf.space", "hf_token": "hf_token_space_b_9999"},
+    )
+    assert put_b.status_code == 200, put_b.text
+
+    start_gate.set()
+    reverse_hf_runner.wait_hf_space_job(job_id, timeout=5.0)
+
+    final = repo.get("jobs", job_id, OWNER)
+    assert final["state"] == "completed"
+    assert final["reverse_request"]["hf_space_url"] == "https://space-a.hf.space"
+    assert recorded
+    assert all(call["url"].startswith("https://space-a.hf.space/") for call in recorded)
+    # Token B must NEVER be sent to Space A.
+    assert all(call["auth"] is None for call in recorded)
+
+
+def test_hf_space_queue_full_429_is_retryable_with_same_idempotency_key_and_stage(studio, monkeypatch):
+    client, store, repo, project_id = studio
+    release_gate = threading.Event()
+    transport = build_gradio_transport(gradio_v5=True, delay_event=release_gate)
+    monkeypatch.setattr(
+        reverse_hf_runner,
+        "_CLIENT_FACTORY",
+        lambda url, tok: HfSpaceWdTaggerClient(url, hf_token=tok, transport=transport),
+    )
+    monkeypatch.setattr(reverse_hf_runner, "MAX_INFLIGHT_JOBS", 1)
+
+    staged1 = stage_image(client)
+    sub1 = client.post(
+        "/api/gpu/reverse/jobs",
+        json={
+            "project_id": project_id,
+            "staged_image_id": staged1,
+            "model_key": "wd14-swinv2-v3",
+            "provider": "hf_space",
+            "target_mode": "hf_space",
+            "output_style": "danbooru_tags",
+        },
+        headers={"Idempotency-Key": str(uuid.uuid4())},
+    )
+    assert sub1.status_code == 202, sub1.text
+    job1_id = sub1.json()["data"]["id"]
+
+    # Second request hits 429 while queue is full.
+    staged2 = stage_image(client)
+    idem2 = str(uuid.uuid4())
+    payload2 = {
+        "project_id": project_id,
+        "staged_image_id": staged2,
+        "model_key": "wd14-swinv2-v3",
+        "provider": "hf_space",
+        "target_mode": "hf_space",
+        "output_style": "danbooru_tags",
+    }
+    sub2_full = client.post("/api/gpu/reverse/jobs", json=payload2, headers={"Idempotency-Key": idem2})
+    assert sub2_full.status_code == 429
+    assert sub2_full.json()["error"]["code"] == "HF_SPACE_QUEUE_FULL"
+    # No failed job was created and the staged image was NOT deleted.
+    assert repo.get_by_idempotency_key("jobs", OWNER, idem2) is None
+    assert store.get("reverse_stages", staged2, OWNER) is not None
+
+    # Release Job 1 so the slot frees up, then retry Job 2 with the exact same Idempotency-Key and stage.
+    release_gate.set()
+    reverse_hf_runner.wait_hf_space_job(job1_id, timeout=5.0)
+
+    sub2_retry = client.post("/api/gpu/reverse/jobs", json=payload2, headers={"Idempotency-Key": idem2})
+    assert sub2_retry.status_code == 202, sub2_retry.text
+    job2_id = sub2_retry.json()["data"]["id"]
+    reverse_hf_runner.wait_hf_space_job(job2_id, timeout=5.0)
+    assert repo.get("jobs", job2_id, OWNER)["state"] == "completed"
+
+
+def test_hf_space_sse_deadline_interrupts_stalled_read_promptly():
+    import time
+
+    unblock = threading.Event()
+    shutdown_called = threading.Event()
+
+    class FakeSocket:
+        def shutdown(self, how: int) -> None:
+            shutdown_called.set()
+            unblock.set()
+
+        def close(self) -> None:
+            unblock.set()
+
+    class FakeNetworkStream:
+        def get_extra_info(self, name: str):
+            return FakeSocket() if name == "socket" else None
+
+        def close(self) -> None:
+            unblock.set()
+
+    class StallingByteStream(httpx.SyncByteStream):
+        def __iter__(self):
+            yield b"event: heartbeat\ndata: null\n\n"
+            time.sleep(0.05)
+            yield b"event: heartbeat\ndata: null\n\n"
+            # Simulate a stalled socket read after the last heartbeat.
+            unblock.wait(timeout=5.0)
+            if shutdown_called.is_set():
+                raise OSError("socket shutdown by deadline watchdog")
+
+        def close(self) -> None:
+            unblock.set()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/gradio_api/info":
+            return httpx.Response(200, json={"named_endpoints": {"/predict": {}}})
+        if request.url.path == "/gradio_api/upload":
+            return httpx.Response(200, json=["/tmp/image.jpg"])
+        if request.url.path == "/gradio_api/call/predict":
+            return httpx.Response(200, json={"event_id": "evt-stall"})
+        if request.url.path == "/gradio_api/call/predict/evt-stall":
+            return httpx.Response(
+                200,
+                stream=StallingByteStream(),
+                headers={"content-type": "text/event-stream"},
+                extensions={"network_stream": FakeNetworkStream()},
+            )
+        return httpx.Response(404)
+
+    started = time.monotonic()
+    with HfSpaceWdTaggerClient(
+        "http://127.0.0.1:7860",
+        timeout_seconds=10.0,
+        transport=httpx.MockTransport(handler),
+    ) as hf_client:
+        with pytest.raises(HfSpaceReverseError) as exc_info:
+            hf_client.predict(
+                make_png(),
+                model_repo="SmilingWolf/wd-swinv2-tagger-v3",
+                general_threshold=0.35,
+                character_threshold=0.85,
+                deadline_monotonic=started + 0.25,
+            )
+    elapsed = time.monotonic() - started
+    assert exc_info.value.code == "HF_SPACE_TIMEOUT"
+    assert shutdown_called.is_set()
+    assert elapsed < 0.50, f"expected prompt deadline interruption, took {elapsed:.3f}s"

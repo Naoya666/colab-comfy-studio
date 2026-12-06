@@ -45,7 +45,12 @@ from .gpu.reverse_models import (
 from .gpu.specs import compare_specs, gpu_spec_order_settings, spec_key
 from .integrations import hf_wd_tagger
 from .presenters import public_job
-from .reverse_hf_runner import HfSpaceQueueFullError, is_hf_space_queue_full, launch_hf_space_job
+from .reverse_hf_runner import (
+    HfSpaceQueueFullError,
+    launch_hf_space_job,
+    release_hf_space_slot,
+    reserve_hf_space_slot,
+)
 from .reverse_stage import (
     bind_stage,
     delete_job_thumbnail,
@@ -639,111 +644,98 @@ def submit(payload: dict, request: Request, idempotency_key: Annotated[str | Non
             raise APIError("REVERSE_HF_SPACE_WD14_ONLY", "Hugging Face Space 云端免费模式仅支持 WD14 单模型打标", 422)
         if body.target_mode != "hf_space" or body.target_instance_id is not None:
             raise APIError("REVERSE_TARGET_INVALID", "云端免费反推必须使用 hf_space 目标模式", 422)
-        if is_hf_space_queue_full():
-            raise APIError("HF_SPACE_QUEUE_FULL", "当前云端反推排队任务过多，请稍后重试或改用 Colab", 429)
         effective_url, _, is_custom = hf_wd_tagger.get_runtime_config(store, owner)
         job_id = str(uuid.uuid4())
-        reverse_request = {
-            "model_key": body.model_key, "model_label": model["label"],
-            "tag_model_key": None, "tag_model_label": None,
-            "output_style": body.output_style,
-            "workflow_binding": None, "extra_instruction": "",
-            "wd14_general_threshold": body.wd14_general_threshold,
-            "wd14_character_threshold": body.wd14_character_threshold,
-            "wd14_general_mcut": body.wd14_general_mcut,
-            "wd14_character_mcut": body.wd14_character_mcut,
-            "wd14_keep_rating": body.wd14_keep_rating,
-            "wd14_replace_underscores": body.wd14_replace_underscores,
-            "target_mode": "hf_space", "target_instance_id": None,
-            "requested_spec_intent": HF_SPACE_SPEC, "effective_spec": HF_SPACE_SPEC,
-            "borrowed_native": False,
-            "hf_space_url": effective_url,
-            "hf_space_custom": is_custom,
-        }
-        admitted = {
-            "provider": "hf_space", "project_id": body.project_id, "job_kind": "image_reverse",
-            "workflow_key": "tool/image-reverse", "workflow_version": "1.0.0", "model_id": body.model_key,
-            "execution_policy": {"provider": "hf_space", "reuse_action": "hf_space"},
-            "account_id": None, "requested_account_id": None, "auto_select_account": False,
-            "max_runtime_minutes": 5,
-            "instance_pool": "hf_space", "requested_spec": HF_SPACE_SPEC,
-            "initial_requested_spec": HF_SPACE_SPEC,
-            "reverse_stage_id": str(body.staged_image_id), "reverse_request": reverse_request,
-            "reverse_queue_deadline": time.time() + 600, "generation_timeouts": False,
-            "unit_rate": 0.0, "estimated_units": 0.0, "actual_units": 0.0,
-            "cu_accounting_mode": "external_free",
-            "snapshot": {"image_reverse": True, "hf_space": True},
-        }
-        created = False
         try:
-            def before_insert_hf(session, row):
-                bind_stage(session, row, str(body.staged_image_id))
+            reserved_cancel = reserve_hf_space_slot(job_id)
+        except HfSpaceQueueFullError as exc:
+            raise APIError(exc.code, exc.message, exc.status_code) from exc
+        launched = False
+        try:
+            reverse_request = {
+                "model_key": body.model_key, "model_label": model["label"],
+                "tag_model_key": None, "tag_model_label": None,
+                "output_style": body.output_style,
+                "workflow_binding": None, "extra_instruction": "",
+                "wd14_general_threshold": body.wd14_general_threshold,
+                "wd14_character_threshold": body.wd14_character_threshold,
+                "wd14_general_mcut": body.wd14_general_mcut,
+                "wd14_character_mcut": body.wd14_character_mcut,
+                "wd14_keep_rating": body.wd14_keep_rating,
+                "wd14_replace_underscores": body.wd14_replace_underscores,
+                "target_mode": "hf_space", "target_instance_id": None,
+                "requested_spec_intent": HF_SPACE_SPEC, "effective_spec": HF_SPACE_SPEC,
+                "borrowed_native": False,
+                "hf_space_url": effective_url,
+                "hf_space_custom": is_custom,
+            }
+            admitted = {
+                "provider": "hf_space", "project_id": body.project_id, "job_kind": "image_reverse",
+                "workflow_key": "tool/image-reverse", "workflow_version": "1.0.0", "model_id": body.model_key,
+                "execution_policy": {"provider": "hf_space", "reuse_action": "hf_space"},
+                "account_id": None, "requested_account_id": None, "auto_select_account": False,
+                "max_runtime_minutes": 5,
+                "instance_pool": "hf_space", "requested_spec": HF_SPACE_SPEC,
+                "initial_requested_spec": HF_SPACE_SPEC,
+                "reverse_stage_id": str(body.staged_image_id), "reverse_request": reverse_request,
+                "reverse_queue_deadline": time.time() + 600, "generation_timeouts": False,
+                "unit_rate": 0.0, "estimated_units": 0.0, "actual_units": 0.0,
+                "cu_accounting_mode": "external_free",
+                "snapshot": {"image_reverse": True, "hf_space": True},
+            }
+            created = False
+            try:
+                def before_insert_hf(session, row):
+                    bind_stage(session, row, str(body.staged_image_id))
 
-            job, created = repo.create_job(
-                owner, {"kind": "image_reverse", "project_id": body.project_id}, idempotency_key, admitted=admitted,
-                record_id=job_id, before_insert=before_insert_hf, request_hash=digest(raw),
-            )
-        except APIError:
-            existing = _existing(repo, owner, idempotency_key, raw)
-            if not existing:
-                raise
-            job = existing
-        except ValueError as exc:
-            raise APIError("IDEMPOTENCY_CONFLICT", "相同幂等键不能用于不同参数", 409) from exc
-        if created:
-            thumb_written = False
-            try:
-                persist_job_thumbnail(owner, job["id"], str(body.staged_image_id))
-                thumb_written = True
-                req_data = dict(job.get("reverse_request") or {})
-                summary = dict(req_data.get("source_summary") or {})
-                summary["has_thumbnail"] = True
-                req_data["source_summary"] = summary
-                job = repo.update("jobs", job["id"], {"reverse_request": req_data}, owner)
-            except Exception as exc:
-                logging.getLogger(__name__).warning(
-                    "reverse thumbnail persist failed for job %s (%s)", job["id"], type(exc).__name__,
+                job, created = repo.create_job(
+                    owner, {"kind": "image_reverse", "project_id": body.project_id}, idempotency_key, admitted=admitted,
+                    record_id=job_id, before_insert=before_insert_hf, request_hash=digest(raw),
                 )
-                if thumb_written:
-                    with contextlib.suppress(OSError):
-                        delete_job_thumbnail(owner, job["id"])
-            now = time.time()
-            job = repo.transition_job(
-                job["id"], owner, "running", "云端图片反推已启动",
-                {
-                    "stage": "reverse_infer",
-                    "stage_started": now,
-                    "execution_started_at": now,
-                    "task_deadline_epoch": now + 300,
-                    "stage_progress": 5.0,
-                    "stage_detail": "正在连接 Hugging Face Space…",
-                },
-                now,
-                expected_state="queued",
-            )
-            try:
-                launch_hf_space_job(store, owner, job["id"])
-            except HfSpaceQueueFullError as exc:
-                repo.transition_job(
-                    job["id"],
-                    owner,
-                    "failed",
-                    "云端图片反推排队已满",
+            except APIError:
+                existing = _existing(repo, owner, idempotency_key, raw)
+                if not existing:
+                    raise
+                job = existing
+            except ValueError as exc:
+                raise APIError("IDEMPOTENCY_CONFLICT", "相同幂等键不能用于不同参数", 409) from exc
+            if created:
+                thumb_written = False
+                try:
+                    persist_job_thumbnail(owner, job["id"], str(body.staged_image_id))
+                    thumb_written = True
+                    req_data = dict(job.get("reverse_request") or {})
+                    summary = dict(req_data.get("source_summary") or {})
+                    summary["has_thumbnail"] = True
+                    req_data["source_summary"] = summary
+                    job = repo.update("jobs", job["id"], {"reverse_request": req_data}, owner)
+                except Exception as exc:
+                    logging.getLogger(__name__).warning(
+                        "reverse thumbnail persist failed for job %s (%s)", job["id"], type(exc).__name__,
+                    )
+                    if thumb_written:
+                        with contextlib.suppress(OSError):
+                            delete_job_thumbnail(owner, job["id"])
+                now = time.time()
+                job = repo.transition_job(
+                    job["id"], owner, "running", "云端图片反推已启动",
                     {
-                        "error_code": exc.code,
-                        "error_message": exc.message,
-                        "stage_progress": None,
-                        "stage_detail": None,
-                        "execution_ended_at": time.time(),
-                        "actual_units": 0.0,
+                        "stage": "reverse_infer",
+                        "stage_started": now,
+                        "execution_started_at": now,
+                        "task_deadline_epoch": now + 300,
+                        "stage_progress": 5.0,
+                        "stage_detail": "正在连接 Hugging Face Space…",
                     },
-                    time.time(),
-                    expected_state="running",
+                    now,
+                    expected_state="queued",
                 )
-                with contextlib.suppress(Exception):
-                    delete_stage(store, owner, str(body.staged_image_id), job_id=job["id"])
-                raise APIError(exc.code, exc.message, exc.status_code) from exc
-        return ok(public_job(job), request, 202)
+                launch_hf_space_job(store, owner, job["id"], cancel_event=reserved_cancel)
+                launched = True
+            return ok(public_job(job), request, 202)
+        finally:
+            if not launched:
+                release_hf_space_slot(job_id)
 
     if body.target_mode == "hf_space":
         raise APIError("REVERSE_TARGET_INVALID", "仅云端免费模式可使用 hf_space 目标", 422)

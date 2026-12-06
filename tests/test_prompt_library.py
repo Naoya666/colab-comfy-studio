@@ -594,3 +594,54 @@ def test_danbooru_quick_tags_db_persistence_and_owner_isolation(tmp_path, monkey
         assert len(reset_data["items"]) == initial_count
     finally:
         store.engine.dispose()
+
+
+def test_danbooru_quick_tags_concurrent_multiprocess_writes_preserve_both_tags(tmp_path):
+    import subprocess
+    import sys
+
+    db_url = f"sqlite:///{tmp_path / 'concurrent_quick_tags.db'}"
+    store = Store(db_url)
+    store.engine.dispose()
+
+    worker_code = (
+        "import sys, time; "
+        "from app.db import Store; "
+        "from app.prompt_library import add_danbooru_quick_tag; "
+        "db_url, owner, label, query, start_at = sys.argv[1:6]; "
+        "store = Store(db_url); "
+        "delay = float(start_at) - time.time(); "
+        "time.sleep(max(0.0, delay)); "
+        "add_danbooru_quick_tag(store, owner, label, query); "
+        "store.engine.dispose()"
+    )
+    import time as _time
+
+    start_at = str(_time.time() + 0.15)
+    p1 = subprocess.Popen(
+        [sys.executable, "-c", worker_code, db_url, "owner-mp", "标签甲", "tag_alpha_1", start_at],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    p2 = subprocess.Popen(
+        [sys.executable, "-c", worker_code, db_url, "owner-mp", "标签乙", "tag_beta_2", start_at],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    out1, err1 = p1.communicate(timeout=20)
+    out2, err2 = p2.communicate(timeout=20)
+    assert p1.returncode == 0, err1 or out1
+    assert p2.returncode == 0, err2 or out2
+
+    verify_store = Store(db_url)
+    try:
+        from app.prompt_library import get_danbooru_quick_tags
+
+        items = get_danbooru_quick_tags(verify_store, "owner-mp")["items"]
+        queries = {item["query"] for item in items}
+        assert "tag_alpha_1" in queries
+        assert "tag_beta_2" in queries
+    finally:
+        verify_store.engine.dispose()

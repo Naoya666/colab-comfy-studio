@@ -1337,11 +1337,16 @@ class StudioClient:
                     bool(retry_info and retry_info.get("active")) and attempt > max_attempts
                 )
                 if exceeded:
-                    cancelled = job
                     try:
                         cancelled = self.cancel_job(job_id)
-                    except StudioClientError:
-                        pass
+                    except StudioClientError as cancel_exc:
+                        raise StudioClientError(
+                            f"任务 {job_id} 抢卡尝试已达上限（{max_attempts} 次），但自动取消失败（{cancel_exc.message}），请手动取消或检查任务状态",
+                            code="MAX_ATTEMPTS_CANCEL_FAILED",
+                            status_code=cancel_exc.status_code,
+                            detail={"job": job, "cancel_error": cancel_exc.to_dict()},
+                            retryable=True,
+                        ) from cancel_exc
                     raise StudioClientError(
                         f"任务 {job_id} 抢卡尝试已达上限（{max_attempts} 次），已自动取消",
                         code="MAX_ATTEMPTS_EXCEEDED",
