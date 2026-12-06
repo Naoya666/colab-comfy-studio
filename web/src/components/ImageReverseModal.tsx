@@ -25,6 +25,7 @@ import {
   type ReverseFilterOptions,
 } from '../lib/reverse-tag-filter';
 import { buildReverseJobStages, computeTimelineSegments } from '../lib/stage-timeline';
+import { HIGH_MEM_ONLY_ACCELERATORS } from '../lib/gpu-spec-order';
 import { keyId, terminalStates } from '../lib/ui-helpers';
 import type { GpuAccount } from './AccountDirectory';
 import { ImageSourceDropzone, type ImageSourceMeta } from './ImageSourceDropzone';
@@ -40,7 +41,9 @@ const NATURAL_LANGUAGE_STYLES: ReverseStyle[] = ['english_detailed', 'english_co
 function specName(spec?: ReverseTarget['effective_spec'] | null) {
   if (!spec) return '';
   if (spec.variant === 'VARIANT_CPU') return 'CPU';
-  return `${spec.accelerator}${spec.shape === 'SHAPE_HIGHMEM' ? ' 高内存' : ''}`;
+  const accel = String(spec.accelerator || '').toUpperCase();
+  const isHighMem = spec.shape === 'SHAPE_HIGHMEM' && !HIGH_MEM_ONLY_ACCELERATORS.has(accel);
+  return `${spec.accelerator}${isHighMem ? ' 高内存' : ''}`;
 }
 
 function targetKey(target: ReverseTarget) {

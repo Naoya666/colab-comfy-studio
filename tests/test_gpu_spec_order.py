@@ -36,12 +36,18 @@ B200_STD = {"variant": "VARIANT_GPU", "accelerator": "B200", "shape": "SHAPE_STA
 
 
 def test_default_gpu_spec_order_and_highmem_normalization():
-    # L4 is high-mem-only in Colab and normalizes to SHAPE_STANDARD
-    assert spec_key(L4_HM) == L4_STD
-    assert spec_id(L4_HM) == "L4:SHAPE_STANDARD"
-    assert compare_specs(L4_HM, L4_STD) == "equal"
+    # L4, G4, H100 are single-shape accelerators in Colab CLI and normalize to SHAPE_STANDARD
+    for hm, std, expected_id in [
+        (L4_HM, L4_STD, "L4:SHAPE_STANDARD"),
+        (G4_HM, G4_STD, "G4:SHAPE_STANDARD"),
+        (H100_HM, H100_STD, "H100:SHAPE_STANDARD"),
+    ]:
+        assert spec_key(hm) == std
+        assert spec_id(hm) == expected_id
+        assert compare_specs(hm, std) == "equal"
 
-    chain = [T4_STD, T4_HM, L4_STD, A100_STD, A100_HM, G4_STD, G4_HM, H100_STD, H100_HM]
+    chain = [T4_STD, T4_HM, L4_STD, A100_STD, A100_HM, G4_STD, H100_STD]
+    assert DEFAULT_GPU_SPEC_ORDER == chain
     for i in range(len(chain)):
         assert compare_specs(chain[i], chain[i]) == "equal"
         for j in range(i + 1, len(chain)):
@@ -58,6 +64,42 @@ def test_default_gpu_spec_order_and_highmem_normalization():
     assert is_below_workflow_default(manifest_l4, T4_HM) is True
     assert is_below_workflow_default(manifest_l4, L4_STD) is False
     assert is_below_workflow_default(manifest_l4, A100_STD) is False
+
+
+def test_legacy_saved_gpu_order_and_retry_pool_normalize_g4_h100_highmem(tmp_path):
+    from app.gpu.allocation_retry import allocation_retry_settings
+
+    store = Store(f"sqlite:///{tmp_path / 'legacy_norm.sqlite'}")
+    owner = "owner-legacy"
+    store.create(
+        "settings",
+        owner,
+        {
+            "ordered_specs": [T4_STD, T4_HM, L4_STD, A100_STD, A100_HM, G4_STD, G4_HM, H100_STD, H100_HM],
+            "discovered_specs": [{"spec": G4_HM, "discovered_at": 100}, {"spec": H100_HM, "discovered_at": 101}],
+            "updated_at": 100,
+        },
+        record_id=f"gpu-spec-order:{owner}",
+    )
+    store.create(
+        "settings",
+        owner,
+        {
+            "enabled": True,
+            "gpu_pool": [G4_HM, A100_STD, A100_HM, G4_STD, H100_HM],
+            "retry_interval_seconds": 15,
+            "max_retries": 20,
+            "updated_at": 100,
+        },
+        record_id=f"allocation-retry:{owner}",
+    )
+
+    loaded_order = gpu_spec_order_settings(store, owner)
+    assert loaded_order["ordered_specs"] == [T4_STD, T4_HM, L4_STD, A100_STD, A100_HM, G4_STD, H100_STD]
+    assert loaded_order["discovered_specs"] == []
+
+    loaded_retry = allocation_retry_settings(store, owner)
+    assert loaded_retry["gpu_pool"] == [G4_STD, A100_STD, A100_HM, H100_STD]
 
 
 def test_gpu_order_routes_edit_reset_and_discover(tmp_path, monkeypatch):

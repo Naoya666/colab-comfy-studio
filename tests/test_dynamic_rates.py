@@ -90,9 +90,10 @@ def test_static_reference_rates_include_g4_h100_and_a100_highmem():
     assert static_reference_hourly(A100_STD) == pytest.approx(5.37)
     assert static_reference_hourly(A100_HM) == pytest.approx(6.8)
     assert static_reference_hourly(G4_STD) == pytest.approx(8.8)
-    assert static_reference_hourly(G4_HM) == pytest.approx(9.5)
+    # G4 and H100 are single-shape in Colab CLI and normalize to SHAPE_STANDARD.
+    assert static_reference_hourly(G4_HM) == pytest.approx(8.8)
     assert static_reference_hourly(H100_STD) == pytest.approx(14.5)
-    assert static_reference_hourly(H100_HM) == pytest.approx(15.5)
+    assert static_reference_hourly(H100_HM) == pytest.approx(14.5)
     assert static_reference_hourly({"variant": "VARIANT_CPU", "accelerator": "NONE"}) == pytest.approx(0.07)
     assert static_reference_hourly({"variant": "VARIANT_GPU", "accelerator": "B200"}) is None
 

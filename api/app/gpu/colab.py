@@ -285,8 +285,27 @@ def _classify_http_status(
             retryable_before_post=False,
         )
     if 400 <= status_code < 500:
+        if phase == "assign_get":
+            target = "分配握手请求"
+        elif phase == "assign_post":
+            target = "算力分配请求"
+        elif phase == "v1beta_create":
+            target = "运行时创建请求"
+        elif channel == "隧道":
+            target = " CLI 控制面请求"
+        else:
+            target = f"{channel}请求"
+        if status_code == 400:
+            reason = (
+                "请求参数或 GPU 规格不被支持"
+                if phase in {"assign_get", "assign_post", "v1beta_create"}
+                else "请求参数无效"
+            )
+            message = f"Colab 拒绝了{target}（HTTP 400，{reason}，耗时 {elapsed:.1f}s）"
+        else:
+            message = f"Colab 拒绝了{target}（HTTP {status_code}，耗时 {elapsed:.1f}s）"
         return ColabError(
-            f"Colab 拒绝了{channel}请求（HTTP {status_code}，耗时 {elapsed:.1f}s）",
+            message,
             error_code="colab_request_rejected",
             category="upstream",
             phase=phase,
@@ -368,7 +387,8 @@ def _classify_tunnel_outcome(payload: dict, *, elapsed: float) -> ColabError | N
 _CLI_PUBLIC_CLIENT_ID = "764086051850-6qr4p6gpi6hn506pt8ejuq83di341hur.apps.googleusercontent.com"
 _TUNNEL_BASE_URL = "https://colab.research.google.com"
 _XSSI_PREFIX = ")]}'\n"
-_HIGH_MEM_ONLY_ACCELERATORS = frozenset({"L4", "V5E1", "V6E1"})
+# Single-shape accelerators in Colab CLI `/tun/m/assign`: passing `shape=hm` causes HTTP 400.
+_HIGH_MEM_ONLY_ACCELERATORS = frozenset({"L4", "G4", "H100", "V5E1", "V6E1"})
 
 
 def _uuid_to_web_safe_base64(uuid_val: uuid.UUID) -> str:
@@ -618,14 +638,17 @@ class GoogleColabProvider:
                     continue
                 variant_num = a.get("variant")
                 variant = "VARIANT_GPU" if variant_num in (1, "GPU", "VARIANT_GPU") else ("VARIANT_TPU" if variant_num in (2, "TPU", "VARIANT_TPU") else "VARIANT_CPU")
+                accelerator = str(a.get("accelerator") or "NONE").upper()
                 shape_num = a.get("machineShape")
                 shape = "SHAPE_HIGHMEM" if shape_num in (1, "HIGH_RAM", "SHAPE_HIGHMEM") else "SHAPE_STANDARD"
+                if accelerator in _HIGH_MEM_ONLY_ACCELERATORS:
+                    shape = "SHAPE_STANDARD"
                 out.append(
                     {
                         "name": f"runtimes/{endpoint}",
                         "runtimeSpec": {
                             "variant": variant,
-                            "accelerator": str(a.get("accelerator") or "NONE"),
+                            "accelerator": accelerator,
                             "shape": shape,
                         },
                         "version": "colab-cli-tunnel",
@@ -838,6 +861,10 @@ class GoogleColabProvider:
                 remote_state_unknown=True,
                 retryable_before_post=False,
             )
+        canonical_key = dict(key)
+        canonical_key["accelerator"] = accelerator
+        if accelerator in _HIGH_MEM_ONLY_ACCELERATORS:
+            canonical_key["shape"] = "SHAPE_STANDARD"
         ttl = int(proxy.get("tokenExpiresInSeconds") or 3600)
         op_name = f"operations/tunnel-{runtime_id}"
         self.store.update(
@@ -847,7 +874,7 @@ class GoogleColabProvider:
                 "operation_name": op_name,
                 "operation_done": True,
                 "last_create_error": None,
-                "requested_spec": key,
+                "requested_spec": canonical_key,
                 "tunnel_endpoint": endpoint,
                 "tunnel_nbh": nbh,
                 "proxy_url": proxy_url.rstrip("/"),
@@ -956,9 +983,11 @@ class GoogleColabProvider:
                     self.owner_id,
                 )
             logger.warning(
-                "colab_create_failed job=%s lease=%s phase=%s code=%s category=%s http_status=%s timeout=%s outcome=%s elapsed_s=%s unknown=%s retryable=%s",
+                "colab_create_failed job=%s lease=%s spec=%s:%s phase=%s code=%s category=%s http_status=%s timeout=%s outcome=%s elapsed_s=%s unknown=%s retryable=%s",
                 job_id,
                 lease.get("id"),
+                str(key.get("accelerator") or "NONE").upper(),
+                key.get("shape"),
                 exc.phase,
                 exc.error_code,
                 exc.category,

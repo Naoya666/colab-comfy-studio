@@ -20,6 +20,7 @@ from sqlalchemy import select
 
 from app.db import utcnow
 
+from .colab import _HIGH_MEM_ONLY_ACCELERATORS
 from .compute import GpuConfig
 from .cu_guard import CuGuardService
 from .instances import POOL_CREATION, POOL_EPHEMERAL, POOL_NATIVE, job_pool
@@ -215,6 +216,8 @@ def format_spec_label(raw: Mapping[str, Any] | None) -> str:
     if not isinstance(inner, Mapping):
         return "GPU"
     acc = str(inner.get("accelerator") or "GPU").upper()
+    if acc in _HIGH_MEM_ONLY_ACCELERATORS:
+        return f"{acc} · 标准配置"
     shape = str(inner.get("shape") or "").upper()
     shape_label = "高系统内存" if "HIGHMEM" in shape else "标准系统内存"
     return f"{acc} · {shape_label}"
@@ -1025,7 +1028,18 @@ def maybe_defer_allocation_retry(
         max_retries = int(cfg["max_retries"])
         interval_seconds = int(cfg["retry_interval_seconds"])
         excluded_accounts: dict[str, dict[str, str]] = copy.deepcopy(state.get("excluded_accounts") or {})
-        ineligible_pairs: set[str] = set(state.get("ineligible_pairs") or [])
+        raw_ineligible = state.get("ineligible_pairs") or []
+        ineligible_pairs: set[str] = set()
+        for pair in raw_ineligible:
+            if not isinstance(pair, str) or "|" not in pair:
+                continue
+            aid_part, _, spec_part = pair.partition("|")
+            accel_part, _, shape_part = spec_part.partition(":")
+            if aid_part and accel_part:
+                norm_key = _normalize_spec_dict(
+                    {"variant": "VARIANT_GPU", "accelerator": accel_part, "shape": shape_part or "SHAPE_STANDARD"}
+                )
+                ineligible_pairs.add(f"{aid_part}|{spec_id(norm_key)}" if norm_key else pair)
         account_order: list[str] = list(state.get("account_order") or [])
         if isinstance(failed_acct, str) and failed_acct and failed_acct not in account_order:
             account_order.append(failed_acct)
@@ -1375,7 +1389,18 @@ def revalidate_before_allocation(
         state = copy.deepcopy(dict(state))
 
         excluded_accounts: dict[str, dict[str, str]] = copy.deepcopy(state.get("excluded_accounts") or {})
-        ineligible_pairs: set[str] = set(state.get("ineligible_pairs") or [])
+        raw_ineligible = state.get("ineligible_pairs") or []
+        ineligible_pairs: set[str] = set()
+        for pair in raw_ineligible:
+            if not isinstance(pair, str) or "|" not in pair:
+                continue
+            aid_part, _, spec_part = pair.partition("|")
+            accel_part, _, shape_part = spec_part.partition(":")
+            if aid_part and accel_part:
+                norm_key = _normalize_spec_dict(
+                    {"variant": "VARIANT_GPU", "accelerator": accel_part, "shape": shape_part or "SHAPE_STANDARD"}
+                )
+                ineligible_pairs.add(f"{aid_part}|{spec_id(norm_key)}" if norm_key else pair)
         account_order: list[str] = list(state.get("account_order") or [])
 
         accounts, alias_map, global_cu_stop, cu_excluded = _resolve_candidate_accounts_in_tx(

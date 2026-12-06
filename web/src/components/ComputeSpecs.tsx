@@ -1,4 +1,5 @@
 import type { ComputeSpec } from '../lib/gpu-api';
+import { HIGH_MEM_ONLY_ACCELERATORS } from '../lib/gpu-spec-order';
 import { formatHourlyRateOption } from '../lib/rate-format';
 
 export function ComputeSpecs({ specs }: { specs: ComputeSpec[] }) {
@@ -9,7 +10,9 @@ export function ComputeSpecs({ specs }: { specs: ComputeSpec[] }) {
       const variant = String(value.variant || '');
       if (!['VARIANT_GPU', 'GPU'].includes(variant)) return null;
       const accelerator = String(value.accelerator || '未知 GPU');
-      const shape = ['SHAPE_HIGHMEM', 'HIGHMEM'].includes(String(value.shape)) ? '高内存' : '标准内存';
+      const shape = HIGH_MEM_ONLY_ACCELERATORS.has(accelerator.toUpperCase())
+        ? '标准配置'
+        : ['SHAPE_HIGHMEM', 'HIGHMEM'].includes(String(value.shape)) ? '高内存' : '标准内存';
       const rateText = spec.reference_rate_hourly != null
         ? ` · ${formatHourlyRateOption(spec.reference_rate_hourly, spec)}`
         : '';

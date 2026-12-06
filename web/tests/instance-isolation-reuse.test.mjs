@@ -46,10 +46,12 @@ test('gpu-spec-order enforces default low-to-high ranking, L4 highmem normalizat
   assert.equal(specOrder.compareGpuSpecs(L4, A100), 'lower');
   assert.equal(specOrder.compareGpuSpecs(A100, A100_HM), 'lower');
   assert.equal(specOrder.compareGpuSpecs(A100_HM, G4), 'lower');
-  assert.equal(specOrder.compareGpuSpecs(G4, G4_HM), 'lower');
+  assert.equal(specOrder.compareGpuSpecs(G4, G4_HM), 'equal');
   assert.equal(specOrder.compareGpuSpecs(G4_HM, H100), 'lower');
-  assert.equal(specOrder.compareGpuSpecs(H100, H100_HM), 'lower');
+  assert.equal(specOrder.compareGpuSpecs(H100, H100_HM), 'equal');
   assert.equal(specOrder.compareGpuSpecs(H100_HM, G4_HM), 'higher');
+  assert.equal(specOrder.formatGpuSpecName(G4_HM), 'G4 · 标准配置');
+  assert.equal(specOrder.formatGpuSpecName(H100_HM), 'H100 · 标准配置');
   assert.equal(specOrder.compareGpuSpecs(A100, L4), 'higher');
   assert.equal(specOrder.compareGpuSpecs(B200, B200), 'equal');
   assert.equal(specOrder.compareGpuSpecs(B200, L4), 'unknown');

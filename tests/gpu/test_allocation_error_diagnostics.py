@@ -560,3 +560,120 @@ def test_presenter_allowlists_error_details_and_unconfirmed_guard_covers_new_cod
         "colab_quota_exceeded",
     ):
         assert lease_allocation_unconfirmed("active", {"state": "active"}, {"error_code": code}) is True
+
+
+def test_tunnel_list_specs_and_assign_omit_shape_hm_for_g4_h100_l4():
+    import uuid as _uuid
+
+    seen_assign_params: list[dict[str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/tun/m/ccu-info":
+            return httpx.Response(200, json={"eligibleGpus": ["H100", "G4", "A100", "L4", "T4"], "currentBalance": 100})
+        if request.url.path == "/tun/m/assignments":
+            return httpx.Response(
+                200,
+                json={
+                    "assignments": [
+                        {"endpoint": "ep-g4", "variant": 1, "accelerator": "G4", "machineShape": 1},
+                        {"endpoint": "ep-h100", "variant": 1, "accelerator": "H100", "machineShape": 1},
+                    ]
+                },
+            )
+        if request.url.path == "/tun/m/assign" and request.method == "GET":
+            seen_assign_params.append(dict(request.url.params))
+            return httpx.Response(200, json={"token": "xsrf-ok", "nbh": request.url.params["nbh"]})
+        if request.url.path == "/tun/m/assign" and request.method == "POST":
+            seen_assign_params.append(dict(request.url.params))
+            return httpx.Response(
+                200,
+                json={
+                    "endpoint": "ep-g4",
+                    "runtimeProxyInfo": {"url": "https://proxy.example", "token": "ptok", "tokenExpiresInSeconds": 3600},
+                },
+            )
+        raise AssertionError(f"unexpected {request.method} {request.url.path}")
+
+    repo = Repository(Store("sqlite://"))
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    google = type("FakeGoogle", (), {"access_token": lambda self, purpose, **_kwargs: "fake-access"})()
+    prov = GoogleColabProvider(repo, "owner", account_id="acc", client=client, google=google)
+    prov._is_cli_tunnel = lambda lease=None: True
+    try:
+        specs = prov.list_specs()
+        gpu_pairs = [(s["key"]["accelerator"], s["key"]["shape"]) for s in specs if s["key"]["variant"] == "VARIANT_GPU"]
+        assert ("G4", "SHAPE_STANDARD") in gpu_pairs
+        assert ("G4", "SHAPE_HIGHMEM") not in gpu_pairs
+        assert ("H100", "SHAPE_STANDARD") in gpu_pairs
+        assert ("H100", "SHAPE_HIGHMEM") not in gpu_pairs
+        assert ("L4", "SHAPE_HIGHMEM") not in gpu_pairs
+        assert ("A100", "SHAPE_HIGHMEM") in gpu_pairs
+        assert ("T4", "SHAPE_HIGHMEM") in gpu_pairs
+
+        runtimes = prov.list_runtimes()
+        assert [r["runtimeSpec"] for r in runtimes] == [
+            {"variant": "VARIANT_GPU", "accelerator": "G4", "shape": "SHAPE_STANDARD"},
+            {"variant": "VARIANT_GPU", "accelerator": "H100", "shape": "SHAPE_STANDARD"},
+        ]
+
+        # Even if a legacy caller passes G4 SHAPE_HIGHMEM, _create_tunnel must not send shape=hm
+        # and must store canonical SHAPE_STANDARD on the lease.
+        req_id = str(_uuid.uuid4())
+        lease = repo.create(
+            "leases",
+            "owner",
+            {
+                "runtime_id": "rt-g4",
+                "request_id": req_id,
+                "owner_job_id": "job-g4",
+                "provider": "colab",
+                "account_id": "acc",
+                "state": "creating",
+            },
+        )
+        prov.create(
+            {"key": {"variant": "VARIANT_GPU", "accelerator": "G4", "shape": "SHAPE_HIGHMEM"}, "eligible": True},
+            req_id,
+            "job-g4",
+            "rt-g4",
+        )
+        assert len(seen_assign_params) == 2
+        assert all("shape" not in p and p["accelerator"] == "G4" for p in seen_assign_params)
+        saved_lease = repo.get("leases", lease["id"], "owner")
+        assert saved_lease["requested_spec"] == {"variant": "VARIANT_GPU", "accelerator": "G4", "shape": "SHAPE_STANDARD"}
+    finally:
+        client.close()
+
+
+@pytest.mark.parametrize(
+    "fail_method,expected_phase,expected_phrase",
+    [
+        ("GET", "assign_get", "Colab 拒绝了分配握手请求（HTTP 400，请求参数或 GPU 规格不被支持"),
+        ("POST", "assign_post", "Colab 拒绝了算力分配请求（HTTP 400，请求参数或 GPU 规格不被支持"),
+    ],
+)
+def test_tunnel_http_400_reports_accurate_phase_and_avoids_ambiguous_tunnel_wording(
+    monkeypatch, fail_method, expected_phase, expected_phrase
+):
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/tun/m/ccu-info":
+            return httpx.Response(200, json={"eligibleGpus": ["L4"], "currentBalance": 100})
+        if request.url.path == "/tun/m/assign" and request.method == "GET":
+            if fail_method == "GET":
+                return httpx.Response(400, text="Bad Request")
+            return httpx.Response(200, json={"token": "xsrf-400", "nbh": request.url.params["nbh"]})
+        if request.url.path == "/tun/m/assign" and request.method == "POST":
+            return httpx.Response(400, text="Bad Request")
+        raise AssertionError(f"unexpected {request.method} {request.url.path}")
+
+    repo, scheduler, _clock, job_id, client = _setup_tunnel_env(monkeypatch, handler)
+    try:
+        done = _drive_until(scheduler, repo, job_id, {"failed", "cleanup_pending"})
+        assert done["state"] == "failed"
+        assert done["error_code"] == "colab_request_rejected"
+        assert done["error_details"]["phase"] == expected_phase
+        assert done["error_details"]["http_status"] == 400
+        assert expected_phrase in done["error_message"]
+        assert "隧道请求" not in done["error_message"]
+    finally:
+        client.close()

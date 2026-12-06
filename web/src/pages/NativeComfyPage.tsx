@@ -32,6 +32,7 @@ import {
   formatRetrySpec,
 } from '../lib/allocation-retry-copy';
 import { formatRateSourceTag } from '../lib/rate-format';
+import { normalizeGpuSpecKey } from '../lib/gpu-spec-order';
 import {
   domainBadgeLabel,
   findTransferableInstancesForNative,
@@ -102,9 +103,11 @@ function loadNativePrefs(): NativePrefs {
     if (!raw) return {};
     const parsed = JSON.parse(raw) as Record<string, unknown>;
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
-    const spec = parsed.spec && typeof parsed.spec === 'object' && !Array.isArray(parsed.spec)
+    const rawSpec = parsed.spec && typeof parsed.spec === 'object' && !Array.isArray(parsed.spec)
       ? parsed.spec as Record<string, unknown>
       : null;
+    const normalizedSpec = rawSpec ? normalizeGpuSpecKey(rawSpec) : null;
+    const spec = normalizedSpec ? ({ ...normalizedSpec } as Record<string, unknown>) : rawSpec;
     return {
       account: typeof parsed.account === 'string' ? parsed.account : undefined,
       accountStrategy: normalizeAccountStrategy(parsed.accountStrategy, DEFAULT_GPU_ACCOUNT_STRATEGY),

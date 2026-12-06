@@ -6,7 +6,7 @@ export interface GpuSpecKey {
 
 export type GpuSpecComparison = 'lower' | 'equal' | 'higher' | 'unknown';
 
-export const HIGH_MEM_ONLY_ACCELERATORS = new Set(['L4', 'V5E1', 'V6E1']);
+export const HIGH_MEM_ONLY_ACCELERATORS = new Set(['L4', 'G4', 'H100', 'V5E1', 'V6E1']);
 
 export const DEFAULT_GPU_SPEC_ORDER: GpuSpecKey[] = [
   { variant: 'VARIANT_GPU', accelerator: 'T4', shape: 'SHAPE_STANDARD' },
@@ -15,14 +15,13 @@ export const DEFAULT_GPU_SPEC_ORDER: GpuSpecKey[] = [
   { variant: 'VARIANT_GPU', accelerator: 'A100', shape: 'SHAPE_STANDARD' },
   { variant: 'VARIANT_GPU', accelerator: 'A100', shape: 'SHAPE_HIGHMEM' },
   { variant: 'VARIANT_GPU', accelerator: 'G4', shape: 'SHAPE_STANDARD' },
-  { variant: 'VARIANT_GPU', accelerator: 'G4', shape: 'SHAPE_HIGHMEM' },
   { variant: 'VARIANT_GPU', accelerator: 'H100', shape: 'SHAPE_STANDARD' },
-  { variant: 'VARIANT_GPU', accelerator: 'H100', shape: 'SHAPE_HIGHMEM' },
 ];
 
-export function normalizeGpuSpecKey(raw: Record<string, unknown> | null | undefined): GpuSpecKey | null {
+export function normalizeGpuSpecKey(raw: Record<string, unknown> | GpuSpecKey | null | undefined): GpuSpecKey | null {
   if (!raw || typeof raw !== 'object') return null;
-  const source = (raw.key && typeof raw.key === 'object' ? raw.key : raw) as Record<string, unknown>;
+  const record = raw as Record<string, unknown>;
+  const source = (record.key && typeof record.key === 'object' ? record.key : record) as Record<string, unknown>;
   const accelerator = String(source.accelerator || '').trim().toUpperCase();
   if (!accelerator) return null;
   const rawVariant = String(source.variant || 'VARIANT_GPU').trim().toUpperCase();

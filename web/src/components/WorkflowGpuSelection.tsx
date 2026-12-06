@@ -4,12 +4,14 @@ import {
   type ComputeSpec, type GpuManifest, type GpuSpecKey,
 } from '../lib/gpu-api';
 import { resolveGpuCheckRequest } from '../lib/colab-check';
-import { DEFAULT_GPU_SPEC_ORDER, isBelowWorkflowDefault } from '../lib/gpu-spec-order';
+import { DEFAULT_GPU_SPEC_ORDER, formatGpuSpecName, isBelowWorkflowDefault, normalizeGpuSpecKey } from '../lib/gpu-spec-order';
 import { formatHourlyRateOption } from '../lib/rate-format';
 import type { GpuAccount } from './AccountDirectory';
 
 export function computeLabel(key: Record<string, unknown> | null | undefined): string {
   if (!key) return '工作流默认规格';
+  const normalized = normalizeGpuSpecKey(key);
+  if (normalized) return formatGpuSpecName(normalized);
   return `${key.accelerator || '默认 GPU'} · ${String(key.shape || '').includes('HIGHMEM') ? '高系统内存' : '标准系统内存'}`;
 }
 
@@ -74,7 +76,11 @@ export function WorkflowGpuSelection({
 
   const effectiveOrder = gpuOrder && gpuOrder.length ? gpuOrder : loadedOrder;
   const workflowDefault = (manifest?.compute_spec as Record<string, unknown> | undefined) || null;
-  const token = (k: Record<string, unknown>) => JSON.stringify([k.accelerator, String(k.shape).replace('SHAPE_', ''), String(k.variant).replace('VARIANT_', '')]);
+  const token = (k: Record<string, unknown>) => {
+    const norm = normalizeGpuSpecKey(k);
+    if (norm) return JSON.stringify([norm.accelerator, norm.shape.replace('SHAPE_', ''), norm.variant.replace('VARIANT_', '')]);
+    return JSON.stringify([k.accelerator, String(k.shape).replace('SHAPE_', ''), String(k.variant).replace('VARIANT_', '')]);
+  };
   const current = value ? token(value) : '';
   const selected = specs.find(s => token(s.key as Record<string, unknown>) === current);
   const selectedTooLow = Boolean(value && workflowDefault && isBelowWorkflowDefault(value, workflowDefault, effectiveOrder));

@@ -8,7 +8,7 @@ import {
   type AllocationRetrySettings as AllocationRetryConfig,
   type GpuSpecKey,
 } from '../lib/gpu-api';
-import { DEFAULT_GPU_SPEC_ORDER, formatGpuSpecName, gpuSpecId } from '../lib/gpu-spec-order';
+import { DEFAULT_GPU_SPEC_ORDER, formatGpuSpecName, gpuSpecId, normalizeGpuSpecKey } from '../lib/gpu-spec-order';
 import { Card } from './ui';
 import styles from '../gpu.module.css';
 
@@ -38,7 +38,7 @@ export function AllocationRetrySettings({
   const apply = useCallback((cfg: AllocationRetryConfig) => {
     setSaved(cfg);
     setEnabled(Boolean(cfg.enabled));
-    setSelectedIds((cfg.gpu_pool || []).map((item) => gpuSpecId(item)).filter((id): id is string => Boolean(id)));
+    setSelectedIds(Array.from(new Set((cfg.gpu_pool || []).map((item) => gpuSpecId(item)).filter((id): id is string => Boolean(id)))));
     setIntervalText(String(cfg.retry_interval_seconds ?? DEFAULT_INTERVAL));
     setMaxRetriesText(String(cfg.max_retries ?? 20));
   }, []);
@@ -71,16 +71,18 @@ export function AllocationRetrySettings({
     const result: GpuSpecKey[] = [];
     const seen = new Set<string>();
     for (const spec of activeOrder) {
-      const id = gpuSpecId(spec);
-      if (!id || seen.has(id)) continue;
+      const norm = normalizeGpuSpecKey(spec);
+      const id = norm ? `${norm.accelerator}:${norm.shape}` : null;
+      if (!norm || !id || seen.has(id)) continue;
       seen.add(id);
-      result.push(spec);
+      result.push(norm);
     }
     for (const spec of saved?.gpu_pool || []) {
-      const id = gpuSpecId(spec);
-      if (!id || seen.has(id)) continue;
+      const norm = normalizeGpuSpecKey(spec);
+      const id = norm ? `${norm.accelerator}:${norm.shape}` : null;
+      if (!norm || !id || seen.has(id)) continue;
       seen.add(id);
-      result.push(spec);
+      result.push(norm);
     }
     return result;
   }, [activeOrder, saved?.gpu_pool]);
@@ -101,7 +103,7 @@ export function AllocationRetrySettings({
 
   const dirty = useMemo(() => {
     if (!saved) return false;
-    const savedIds = (saved.gpu_pool || []).map((item) => gpuSpecId(item)).filter(Boolean);
+    const savedIds = Array.from(new Set((saved.gpu_pool || []).map((item) => gpuSpecId(item)).filter(Boolean)));
     const currentIds = draftPool.map((item) => gpuSpecId(item)).filter(Boolean);
     return (
       enabled !== Boolean(saved.enabled)

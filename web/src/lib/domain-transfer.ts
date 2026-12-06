@@ -1,7 +1,7 @@
 import type { GpuInstance } from '../components/AccountDirectory';
 import type { GpuSpecKey } from './gpu-spec-order';
 
-const HIGH_MEM_ONLY = new Set(['L4', 'V5E1', 'V6E1']);
+const HIGH_MEM_ONLY = new Set(['L4', 'G4', 'H100', 'V5E1', 'V6E1']);
 const FALLBACK_SPEC_ORDER: readonly GpuSpecKey[] = [
   { variant: 'VARIANT_GPU', accelerator: 'T4', shape: 'SHAPE_STANDARD' },
   { variant: 'VARIANT_GPU', accelerator: 'T4', shape: 'SHAPE_HIGHMEM' },
@@ -9,9 +9,7 @@ const FALLBACK_SPEC_ORDER: readonly GpuSpecKey[] = [
   { variant: 'VARIANT_GPU', accelerator: 'A100', shape: 'SHAPE_STANDARD' },
   { variant: 'VARIANT_GPU', accelerator: 'A100', shape: 'SHAPE_HIGHMEM' },
   { variant: 'VARIANT_GPU', accelerator: 'G4', shape: 'SHAPE_STANDARD' },
-  { variant: 'VARIANT_GPU', accelerator: 'G4', shape: 'SHAPE_HIGHMEM' },
   { variant: 'VARIANT_GPU', accelerator: 'H100', shape: 'SHAPE_STANDARD' },
-  { variant: 'VARIANT_GPU', accelerator: 'H100', shape: 'SHAPE_HIGHMEM' },
 ];
 
 function normalizeSpec(raw: Record<string, unknown> | GpuSpecKey | null | undefined): GpuSpecKey | null {

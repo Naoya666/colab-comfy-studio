@@ -880,7 +880,15 @@ def _admit_locked(
             repo.store.begin_immediate(session)
             recovery.cancel_scheduled_native_plans_in_tx(session, owner, time.time())
     from .rates import dynamic_rate_map, minute_rate
-    rate = minute_rate(body["spec"], fallback_rate=cfg.unit_rate, dynamic_rates=dynamic_rate_map(repo, owner))
+    from .specs import spec_key
+    raw_spec = body["spec"]
+    try:
+        canonical_spec_key = spec_key(raw_spec)
+        normalized_spec = {"key": canonical_spec_key}
+    except ValueError:
+        canonical_spec_key = raw_spec.get("key", raw_spec) if isinstance(raw_spec, dict) else raw_spec
+        normalized_spec = raw_spec
+    rate = minute_rate(normalized_spec, fallback_rate=cfg.unit_rate, dynamic_rates=dynamic_rate_map(repo, owner))
     project = "native-comfy-" + owner
     if not repo.store.get("projects", project, owner):
         repo.store.create("projects", owner, {"title": "原生 ComfyUI", "system": True}, record_id=project)
@@ -902,8 +910,8 @@ def _admit_locked(
         **({"warnings": list(dict.fromkeys(warnings))} if warnings else {}),
         "requested_instance_id": standby_retry_instance["id"] if standby_retry_instance else None,
         "native_standby_retry": bool(standby_retry_instance),
-        "requested_spec": body["spec"],
-        "initial_requested_spec": body["spec"],
+        "requested_spec": normalized_spec,
+        "initial_requested_spec": normalized_spec,
         "lifecycle": "retain", "execution_policy": policy,
         "model_id": "native-comfy", "workflow_key": "system/native-comfy", "workflow_version": 1,
         "max_runtime_minutes": timeouts["max_runtime_minutes"], "unit_rate": rate,
@@ -913,7 +921,7 @@ def _admit_locked(
         "estimated_units": None,
         "snapshot": {"native_comfy": True, "native_connection_mode": mode, "native_plugin_generation": body.get("plugin_generation"), "bound_graph": {},
                      "manifest": {"reviewed": True, "state": "published", "comfy_commit": commit,
-                                  "compute_spec": body["spec"].get("key", body["spec"])}},
+                                  "compute_spec": canonical_spec_key}},
     }
     if isinstance(extra_job_fields, dict):
         patch.update(extra_job_fields)
