@@ -649,12 +649,23 @@
   border-radius: var(--r-md, 12px);
   overflow: hidden;
   text-overflow: ellipsis;
+  gap: 4px;
+}
+
+.filterCount {
+  font-size: 0.72rem;
+  opacity: 0.72;
+  font-variant-numeric: tabular-nums;
 }
 
 .filterButton[aria-pressed="true"], .tabButton[aria-selected="true"] {
   background: var(--v-text);
   color: var(--v-bg);
   border-color: var(--v-text);
+}
+
+.filterButton[aria-pressed="true"] .filterCount {
+  opacity: 0.82;
 }
 
 .summaryRow {

@@ -2257,6 +2257,10 @@
   padding-top: 12px;
   border-top: 1px solid var(--line);
 }
+.telemetryPanelStandalone {
+  display: grid;
+  gap: 10px;
+}
 .telemetryBar {
   display: flex;
   align-items: center;
@@ -3394,6 +3398,209 @@
   justify-content: space-between;
   gap: 8px;
   flex-wrap: wrap;
+}
+
+/* ───── 算力页顶部摘要、子 Tab & 操作栏 ───── */
+.computePage {
+  min-width: 0;
+}
+.computeHeader {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 14px;
+  flex-wrap: wrap;
+}
+.computeTitleRow {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+.computeTitleRow h2 {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  font-size: 1.15rem;
+  font-weight: 650;
+}
+.computeQuickActions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.computeKpiStrip {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  min-width: 0;
+}
+.computeKpiCell {
+  display: grid;
+  align-content: start;
+  gap: 4px;
+  min-width: 0;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  background: var(--card);
+}
+.computeKpiCell[data-tone="active"] {
+  border-color: var(--line-strong);
+}
+.computeKpiCell[data-tone="warn"] {
+  border-color: var(--warning-line);
+}
+.computeKpiCell[data-tone="danger"] {
+  border-color: var(--danger-line);
+}
+.computeKpiLabelRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
+}
+.computeKpiLabel {
+  font-size: 0.76rem;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.computeKpiValue {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 3px;
+  font-size: 1.24rem;
+  font-weight: 650;
+  line-height: 1.2;
+  font-variant-numeric: tabular-nums;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.computeKpiValue em {
+  font-style: normal;
+  font-size: 0.76rem;
+  font-weight: 500;
+  color: var(--muted);
+}
+.computeKpiProgressWrap {
+  display: grid;
+  gap: 4px;
+  margin-top: 2px;
+}
+.computeKpiCell small {
+  font-size: 0.72rem;
+  line-height: 1.3;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.computeKpiRefresh {
+  display: inline-grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  margin: -4px -4px -4px 0;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  flex: none;
+}
+.computeKpiRefresh:hover:not(:disabled) {
+  color: var(--text);
+  background: var(--card-2);
+  border-color: var(--line);
+}
+.computeKpiRefresh:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+.computeAlerts {
+  display: grid;
+  gap: 8px;
+}
+.computeAlertRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  flex-wrap: wrap;
+}
+.computeSubBar {
+  width: 100%;
+  max-width: 540px;
+  min-width: 0;
+}
+.computeSubBar .segmented button {
+  min-height: 40px;
+}
+.computeTabLabel {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+.computeTabBadge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--card-2);
+  color: var(--text);
+  font-size: 0.7rem;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.computeSubBar .segmented button[data-active="true"] .computeTabBadge {
+  background: rgba(128, 128, 128, 0.28);
+  color: var(--on-primary);
+}
+.computeTabDot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex: none;
+}
+.computeTabDot[data-tone="warn"] { background: var(--warning); }
+.computeTabDot[data-tone="danger"] { background: var(--danger); }
+
+@media (max-width: 699px) {
+  .computeQuickActions {
+    width: 100%;
+  }
+  .computeQuickActions .button {
+    flex: 1;
+    min-height: 38px;
+  }
+  .computeKpiStrip {
+    gap: 6px;
+  }
+  .computeKpiCell {
+    padding: 10px;
+  }
+  .computeKpiValue {
+    font-size: 1.05rem;
+  }
+  .computeSubBar {
+    max-width: none;
+  }
+  .computeSubBar .segmented button {
+    padding: 6px 4px;
+    gap: 4px;
+    font-size: 0.8rem;
+  }
+  .computeSubBar .segmented button svg {
+    flex: none;
+  }
 }
 
 /* ───── 算力页底部操作栏 & 详情快捷链接 ───── */

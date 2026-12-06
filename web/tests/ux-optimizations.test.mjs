@@ -105,31 +105,48 @@ test('groupGalleryAssets stacks same-batch assets and prefers favorited cover', 
 
 test('hash route parse and format preserve tab, sub-tab, settings section, and selection state', () => {
   const routes = [
-    { tab: '创作', assetsSubTab: 'workflows', settingsSection: 'accounts', creationApiOpen: false, jobId: '', assetId: '' },
-    { tab: '创作', assetsSubTab: 'workflows', settingsSection: 'accounts', creationApiOpen: true, jobId: '', assetId: '' },
-    { tab: '任务', assetsSubTab: 'workflows', settingsSection: 'accounts', creationApiOpen: false, jobId: 'job-42', assetId: '' },
-    { tab: '作品', assetsSubTab: 'workflows', settingsSection: 'accounts', creationApiOpen: false, jobId: '', assetId: 'asset-9' },
-    { tab: '资产', assetsSubTab: 'models', settingsSection: 'accounts', creationApiOpen: false, jobId: '', assetId: '' },
-    { tab: '算力', assetsSubTab: 'workflows', settingsSection: 'accounts', creationApiOpen: false, jobId: '', assetId: '' },
-    { tab: '设置', assetsSubTab: 'workflows', settingsSection: 'accounts', creationApiOpen: false, jobId: '', assetId: '' },
-    { tab: '设置', assetsSubTab: 'workflows', settingsSection: 'compute', creationApiOpen: false, jobId: '', assetId: '' },
-    { tab: '设置', assetsSubTab: 'workflows', settingsSection: 'integrations', creationApiOpen: false, jobId: '', assetId: '' },
-    { tab: '设置', assetsSubTab: 'workflows', settingsSection: 'storage', creationApiOpen: false, jobId: '', assetId: '' },
-    { tab: '设置', assetsSubTab: 'workflows', settingsSection: 'general', creationApiOpen: false, jobId: '', assetId: '' },
+    { tab: '创作', assetsSubTab: 'workflows', computeSubTab: 'instances', settingsSection: 'accounts', creationApiOpen: false, jobId: '', assetId: '' },
+    { tab: '创作', assetsSubTab: 'workflows', computeSubTab: 'instances', settingsSection: 'accounts', creationApiOpen: true, jobId: '', assetId: '' },
+    { tab: '任务', assetsSubTab: 'workflows', computeSubTab: 'instances', settingsSection: 'accounts', creationApiOpen: false, jobId: 'job-42', assetId: '' },
+    { tab: '作品', assetsSubTab: 'workflows', computeSubTab: 'instances', settingsSection: 'accounts', creationApiOpen: false, jobId: '', assetId: 'asset-9' },
+    { tab: '资产', assetsSubTab: 'models', computeSubTab: 'instances', settingsSection: 'accounts', creationApiOpen: false, jobId: '', assetId: '' },
+    { tab: '算力', assetsSubTab: 'workflows', computeSubTab: 'instances', settingsSection: 'accounts', creationApiOpen: false, jobId: '', assetId: '' },
+    { tab: '算力', assetsSubTab: 'workflows', computeSubTab: 'billing', settingsSection: 'accounts', creationApiOpen: false, jobId: '', assetId: '' },
+    { tab: '算力', assetsSubTab: 'workflows', computeSubTab: 'guard', settingsSection: 'accounts', creationApiOpen: false, jobId: '', assetId: '' },
+    { tab: '设置', assetsSubTab: 'workflows', computeSubTab: 'instances', settingsSection: 'accounts', creationApiOpen: false, jobId: '', assetId: '' },
+    { tab: '设置', assetsSubTab: 'workflows', computeSubTab: 'instances', settingsSection: 'compute', creationApiOpen: false, jobId: '', assetId: '' },
+    { tab: '设置', assetsSubTab: 'workflows', computeSubTab: 'instances', settingsSection: 'integrations', creationApiOpen: false, jobId: '', assetId: '' },
+    { tab: '设置', assetsSubTab: 'workflows', computeSubTab: 'instances', settingsSection: 'storage', creationApiOpen: false, jobId: '', assetId: '' },
+    { tab: '设置', assetsSubTab: 'workflows', computeSubTab: 'instances', settingsSection: 'general', creationApiOpen: false, jobId: '', assetId: '' },
   ];
   for (const state of routes) {
     const hash = formatHashRoute(state);
     assert.deepEqual(parseHashRoute(hash), state);
   }
+  assert.equal(parseHashRoute('#/compute/instances').computeSubTab, 'instances');
+  assert.equal(parseHashRoute('#/compute?sub=billing').computeSubTab, 'billing');
+  assert.equal(parseHashRoute('#/compute/unknown').computeSubTab, 'instances');
+  assert.equal(
+    formatHashRoute({ tab: '算力', assetsSubTab: 'workflows', computeSubTab: 'instances', settingsSection: 'accounts', creationApiOpen: false, jobId: '', assetId: '' }),
+    '#/compute',
+  );
+  assert.equal(
+    formatHashRoute({ tab: '算力', assetsSubTab: 'workflows', computeSubTab: 'billing', settingsSection: 'accounts', creationApiOpen: false, jobId: '', assetId: '' }),
+    '#/compute/billing',
+  );
+  assert.equal(
+    formatHashRoute({ tab: '算力', assetsSubTab: 'workflows', computeSubTab: 'guard', settingsSection: 'accounts', creationApiOpen: false, jobId: '', assetId: '' }),
+    '#/compute/guard',
+  );
   assert.equal(parseHashRoute('#/settings/accounts').settingsSection, 'accounts');
   assert.equal(parseHashRoute('#/settings?section=storage').settingsSection, 'storage');
   assert.equal(parseHashRoute('#/settings/unknown').settingsSection, 'accounts');
   assert.equal(
-    formatHashRoute({ tab: '设置', assetsSubTab: 'workflows', settingsSection: 'accounts', creationApiOpen: false, jobId: '', assetId: '' }),
+    formatHashRoute({ tab: '设置', assetsSubTab: 'workflows', computeSubTab: 'instances', settingsSection: 'accounts', creationApiOpen: false, jobId: '', assetId: '' }),
     '#/settings',
   );
   assert.equal(
-    formatHashRoute({ tab: '设置', assetsSubTab: 'workflows', settingsSection: 'integrations', creationApiOpen: false, jobId: '', assetId: '' }),
+    formatHashRoute({ tab: '设置', assetsSubTab: 'workflows', computeSubTab: 'instances', settingsSection: 'integrations', creationApiOpen: false, jobId: '', assetId: '' }),
     '#/settings/integrations',
   );
 });

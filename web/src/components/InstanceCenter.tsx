@@ -44,6 +44,7 @@ type Detail = GpuInstance & {
 
 export interface InstanceCenterProps {
   instances?: GpuInstance[];
+  compactHeader?: boolean;
   onContinue?: (instance: GpuInstance) => void;
   onOpenWorkbench?: (instance: GpuInstance) => void;
   onOpenNative?: () => void;
@@ -151,6 +152,7 @@ const DOMAIN_TONE_CLASS: Record<ReturnType<typeof domainBadgeTone>, string> = {
 
 export function InstanceCenter({
   instances = [],
+  compactHeader = false,
   onContinue,
   onOpenWorkbench,
   onOpenNative,
@@ -380,6 +382,7 @@ export function InstanceCenter({
 
   const activeCount = rows.filter((instance) => isActive(instance) && !isHistory(instance)).length;
   const retainedCount = rows.filter(isRetained).length;
+  const historyCount = rows.filter(isHistory).length;
   const clearableCount = rows.filter((instance) => instance.state === 'deleted').length;
   const pendingCleanupCount = rows.filter((instance) => isHistory(instance) && instance.state !== 'deleted').length;
   const hasClearableHistory = clearableCount > 0;
@@ -477,7 +480,15 @@ export function InstanceCenter({
 
   return <section className={styles.center} aria-label="实例中心">
     <div className={styles.sectionHeader}>
-      <div><p className={styles.eyebrow}>资源管理</p><h2>实例中心</h2><p className={styles.muted}>查看真实实例所属域与状态；支持显式转移域（保留原 GPU 重建洁净环境）。</p></div>
+      <div>
+        {!compactHeader && <p className={styles.eyebrow}>资源管理</p>}
+        <h2>实例中心</h2>
+        <p className={styles.muted}>
+          {compactHeader
+            ? '管理在线与历史实例，支持续租、释放与跨域转移。'
+            : '查看真实实例所属域与状态；支持显式转移域（保留原 GPU 重建洁净环境）。'}
+        </p>
+      </div>
       <button type="button" className={styles.iconButton} aria-label="刷新实例" onClick={() => { onRefresh?.(); void refreshRecovery(); }}><RefreshCw size={18} aria-hidden /></button>
     </div>
     {status && <p className={styles.status} role="status">{status}</p>}
@@ -528,14 +539,25 @@ export function InstanceCenter({
         })}
       </div>
     )}
-    <div className={styles.summaryRow} aria-label="实例统计">
-      <div className={styles.summaryCell}><span className={styles.muted}>全部</span><b>{rows.length}</b></div>
-      <div className={styles.summaryCell}><span className={styles.muted}>活动</span><b>{activeCount}</b></div>
-      <div className={styles.summaryCell}><span className={styles.muted}>保留</span><b>{retainedCount}</b></div>
-    </div>
     <div className={styles.toolbar}>
       <div className={styles.filterGroup} role="group" aria-label="实例筛选">
-        {([['all', '全部'], ['active', '活动'], ['retained', '保留'], ['history', '历史']] as const).map(([value, text]) => <button key={value} type="button" className={styles.filterButton} aria-pressed={filter === value} onClick={() => { setFilter(value); setExpanded(false); }}>{text}</button>)}
+        {([
+          ['all', '全部', rows.length],
+          ['active', '活动', activeCount],
+          ['retained', '保留', retainedCount],
+          ['history', '历史', historyCount],
+        ] as const).map(([value, text, count]) => (
+          <button
+            key={value}
+            type="button"
+            className={styles.filterButton}
+            aria-pressed={filter === value}
+            onClick={() => { setFilter(value); setExpanded(false); }}
+          >
+            <span>{text}</span>
+            <span className={styles.filterCount}>{count}</span>
+          </button>
+        ))}
       </div>
       <button type="button" className={styles.buttonSecondary} disabled={!hasClearableHistory || clearingHistory} onClick={() => setConfirmClearHistory(true)}>
         <Trash2 size={15} aria-hidden />{clearingHistory ? '正在清除…' : clearableCount ? `清除历史 (${clearableCount})` : '清除历史'}

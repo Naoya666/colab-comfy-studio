@@ -83,7 +83,6 @@ export function RuntimeTelemetryCard({
   instances: GpuInstance[];
 }) {
   const realEnabled = Boolean(settings?.real_enabled) && settings?.offline_mode !== true;
-  const activeCount = Number(usage?.active_runtimes ?? 0);
 
   const activeColabInstances = useMemo(
     () => instances.filter((i) => i.provider === 'colab' && !i.runtime_deleted && ACTIVE_STATES.has(String(i.state || '').toLowerCase())),
@@ -153,53 +152,47 @@ export function RuntimeTelemetryCard({
     ? (BUSY_LABELS[telemetry.busy_reason] || telemetry.busy_reason)
     : (telemetry?.busy ? '处理中' : '空闲待命');
 
-  const otherActiveSession = !telemetry
-    ? (usage?.active_sessions?.[0] || null)
-    : null;
+  const isNativeStarting = shouldPollTelemetry && !telemetry && (Boolean(snapshot?.active) || activeNativeInstances.length > 0 || Boolean(activeNativeSession));
+
+  if (!telemetry && !isNativeStarting) {
+    return null;
+  }
 
   return (
     <Card
       className={styles.workspaceWide}
       icon={<Monitor size={17} strokeWidth={1.6} aria-hidden />}
-      title="当前环境"
-      aside={<span className={`pill ${realEnabled ? 'solid' : ''}`}>{realEnabled ? '真实 GPU' : '模拟模式'}</span>}
+      title="原生实时监控"
+      aside={
+        telemetry ? (
+          <div className={styles.telemetryMeta}>
+            {telemetry.sampled_at && (
+              <span className="muted small">更新于 {formatDateTime(telemetry.sampled_at * 1000)}</span>
+            )}
+            <button
+              type="button"
+              className={styles.iconGhost}
+              aria-label="刷新实时监控"
+              title="刷新实时监控"
+              disabled={refreshing}
+              onClick={() => void manualRefresh()}
+            >
+              <RefreshCw size={14} className={refreshing ? styles.spin : undefined} aria-hidden />
+            </button>
+          </div>
+        ) : (
+          <span className="pill">初始化中</span>
+        )
+      }
     >
-      <div className={styles.envBanner}>
-        <div className={styles.envIntro}>
-          <p className="muted small">
-            {realEnabled ? '任务会在 Google Colab 的 GPU 上真实运行。' : '现在是本地模拟，不会连接 Colab，也不会扣 CU。'}
-          </p>
-        </div>
-        <div className={styles.triple}>
-          <div><small className="muted">真实 GPU</small><strong>{realEnabled ? '已启用' : '未启用'}</strong></div>
-          <div><small className="muted">在线机器</small><strong>{activeCount}</strong></div>
-          <div><small className="muted">文件存放</small><strong>{settings?.storage === 'drive' ? 'Google 云盘' : '本站服务器'}</strong></div>
-        </div>
-      </div>
-
       {telemetry ? (
-        <div className={styles.telemetryPanel} aria-label="原生 ComfyUI 实例实时监控">
+        <div className={styles.telemetryPanelStandalone} aria-label="原生 ComfyUI 实例实时监控">
           <div className={styles.telemetryBar}>
             <div className={styles.telemetryIdentity}>
               <span className={styles.liveDot} data-busy={Boolean(telemetry.busy)} aria-hidden />
               <strong>{telemetry.gpu_name || activeNativeSession?.gpu_label || '原生 ComfyUI GPU'}</strong>
               <span className="pill">原生 ComfyUI</span>
               <span className="pill" data-busy={Boolean(telemetry.busy)}>{busyText}</span>
-            </div>
-            <div className={styles.telemetryMeta}>
-              {telemetry.sampled_at && (
-                <span className="muted small">更新于 {formatDateTime(telemetry.sampled_at * 1000)}</span>
-              )}
-              <button
-                type="button"
-                className={styles.iconGhost}
-                aria-label="刷新实时监控"
-                title="刷新实时监控"
-                disabled={refreshing}
-                onClick={() => void manualRefresh()}
-              >
-                <RefreshCw size={14} className={refreshing ? styles.spin : undefined} aria-hidden />
-              </button>
             </div>
           </div>
 
@@ -263,29 +256,13 @@ export function RuntimeTelemetryCard({
             />
           </div>
         </div>
-      ) : shouldPollTelemetry && snapshot?.active ? (
+      ) : (
         <div className={styles.telemetryStandby} role="status">
           <span className={styles.liveDot} data-busy="true" aria-hidden />
           <span>
-            {snapshot.restarting
+            {snapshot?.restarting
               ? '原生 ComfyUI 正在重启，恢复后将自动显示显存、内存与队列监控。'
               : '原生 ComfyUI 实例正在初始化，就绪后自动接入实时显存与队列监控。'}
-          </span>
-        </div>
-      ) : otherActiveSession ? (
-        <div className={styles.telemetryStandby} role="status">
-          <span className={styles.liveDot} data-busy="true" aria-hidden />
-          <span>
-            当前运行 {otherActiveSession.gpu_label}（已运行 {otherActiveSession.elapsed_minutes.toFixed(1)} 分钟）· 实时显存与队列仪表盘在原生 ComfyUI 实例在线时显示。
-          </span>
-        </div>
-      ) : (
-        <div className={styles.telemetryStandby}>
-          <span className={styles.idleDot} aria-hidden />
-          <span className="muted small">
-            {realEnabled
-              ? '当前无运行中的原生 ComfyUI 实例。启动原生实例后，此处将实时展示显存、系统内存、队列与磁盘状态。'
-              : '模拟模式下不采集远端 GPU 遥测。开启真实 GPU 并启动原生 ComfyUI 后可在此查看实时仪表盘。'}
           </span>
         </div>
       )}

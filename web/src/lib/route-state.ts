@@ -1,6 +1,19 @@
 export type MainTab = '创作' | '任务' | '作品' | '资产' | '原生 ComfyUI' | '算力' | '设置';
 export type AssetsSubTab = 'workflows' | 'models';
+export type ComputeSubTab = 'instances' | 'billing' | 'guard';
 export type SettingsSection = 'accounts' | 'compute' | 'integrations' | 'storage' | 'general';
+
+export const COMPUTE_SUB_TABS: readonly ComputeSubTab[] = [
+  'instances',
+  'billing',
+  'guard',
+] as const;
+
+const COMPUTE_SUB_TAB_SET = new Set<string>(COMPUTE_SUB_TABS);
+
+export function isComputeSubTab(value: string | null | undefined): value is ComputeSubTab {
+  return Boolean(value && COMPUTE_SUB_TAB_SET.has(value));
+}
 
 export const SETTINGS_SECTIONS: readonly SettingsSection[] = [
   'accounts',
@@ -19,6 +32,7 @@ export function isSettingsSection(value: string | null | undefined): value is Se
 export interface RouteState {
   tab: MainTab;
   assetsSubTab: AssetsSubTab;
+  computeSubTab: ComputeSubTab;
   settingsSection: SettingsSection;
   creationApiOpen: boolean;
   jobId: string;
@@ -59,6 +73,13 @@ export function parseHashRoute(hash: string): RouteState {
   if (slug === 'models' || (tab === '资产' && (sub === 'models' || params.get('sub') === 'models'))) {
     assetsSubTab = 'models';
   }
+  let computeSubTab: ComputeSubTab = 'instances';
+  if (tab === '算力') {
+    const candidate = sub || params.get('sub') || '';
+    if (isComputeSubTab(candidate)) {
+      computeSubTab = candidate;
+    }
+  }
   let settingsSection: SettingsSection = 'accounts';
   if (tab === '设置') {
     const candidate = sub || params.get('section') || '';
@@ -70,7 +91,7 @@ export function parseHashRoute(hash: string): RouteState {
   const jobId = tab === '任务' ? params.get('job') || '' : '';
   const assetId = tab === '作品' ? params.get('asset') || '' : '';
 
-  return { tab, assetsSubTab, settingsSection, creationApiOpen, jobId, assetId };
+  return { tab, assetsSubTab, computeSubTab, settingsSection, creationApiOpen, jobId, assetId };
 }
 
 export function formatHashRoute(state: RouteState): string {
@@ -79,6 +100,9 @@ export function formatHashRoute(state: RouteState): string {
   let path = slug;
   if (state.tab === '资产' && state.assetsSubTab === 'models') {
     path = 'assets/models';
+  }
+  if (state.tab === '算力' && state.computeSubTab && state.computeSubTab !== 'instances') {
+    path = `compute/${state.computeSubTab}`;
   }
   if (state.tab === '设置' && state.settingsSection && state.settingsSection !== 'accounts') {
     path = `settings/${state.settingsSection}`;

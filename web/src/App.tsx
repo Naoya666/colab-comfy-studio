@@ -93,7 +93,14 @@ import { useDesktopLayout } from './lib/desktop-layout';
 import { useBodyScrollLock } from './lib/modal-scroll-lock';
 import { parameterKey, parameterList } from './lib/ui-helpers';
 import { useSmartPoll } from './lib/smart-poll';
-import { formatHashRoute, parseHashRoute, type AssetsSubTab, type MainTab, type SettingsSection } from './lib/route-state';
+import {
+  formatHashRoute,
+  parseHashRoute,
+  type AssetsSubTab,
+  type ComputeSubTab,
+  type MainTab,
+  type SettingsSection,
+} from './lib/route-state';
 import {
   assetIdsFromParams, instanceIdOf, keyId, loadCreateRuntimePrefs, record,
   saveCreateRuntimePrefs, savedProjectId, saveProjectId, uniqueBy,
@@ -140,6 +147,7 @@ export default function App() {
   const [tab, setTab] = useState<MainTab>(initialRoute.tab);
   const closeGpuStatus = useCallback(() => setShowGpuStatus(false), []);
   const [assetsSubTab, setAssetsSubTab] = useState<AssetsSubTab>(initialRoute.assetsSubTab);
+  const [computeSubTab, setComputeSubTab] = useState<ComputeSubTab>(initialRoute.computeSubTab);
   const [settingsSection, setSettingsSection] = useState<SettingsSection>(initialRoute.settingsSection);
   const [pendingModelInspect, setPendingModelInspect] = useState<PendingWorkflowDependencyInspect | null>(null);
   const [creationApiOpen, setCreationApiOpen] = useState(initialRoute.creationApiOpen);
@@ -493,6 +501,7 @@ export default function App() {
     const nextHash = formatHashRoute({
       tab,
       assetsSubTab,
+      computeSubTab,
       settingsSection,
       creationApiOpen,
       jobId: tab === '任务' ? detailId : '',
@@ -503,7 +512,7 @@ export default function App() {
     if (window.location.hash !== nextHash) {
       window.history.pushState(null, '', nextHash);
     }
-  }, [tab, assetsSubTab, settingsSection, creationApiOpen, detailId, gs.routeAssetId]);
+  }, [tab, assetsSubTab, computeSubTab, settingsSection, creationApiOpen, detailId, gs.routeAssetId]);
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
@@ -512,6 +521,7 @@ export default function App() {
       lastRouteHash.current = formatHashRoute(parsed);
       setTab(parsed.tab);
       setAssetsSubTab(parsed.assetsSubTab);
+      setComputeSubTab(parsed.computeSubTab);
       setSettingsSection(parsed.settingsSection);
       setCreationApiOpen(parsed.creationApiOpen);
       setDetailId(parsed.jobId);
@@ -1490,6 +1500,7 @@ export default function App() {
     if (!id) return;
     changeRuntimeChoice({ accountId: instance.account_id || null, instanceId: id, lifecycle: runtimeChoice.lifecycle, retainIdleMinutes: runtimeChoice.retainIdleMinutes });
     setRuntime(instance.provider === 'mock' ? 'mock' : 'colab');
+    setComputeSubTab('instances');
     setTab('算力');
   }
 
@@ -1643,7 +1654,10 @@ export default function App() {
       openJobFromViewer(action.jobId);
       return;
     }
-    if (action.kind === 'compute') navigate('算力');
+    if (action.kind === 'compute') {
+      setComputeSubTab(action.label === '前往算力检查' ? 'guard' : 'instances');
+      navigate('算力');
+    }
     else if (action.kind === 'native') navigate('原生 ComfyUI');
     else if (action.kind === 'jobs') navigate('任务');
     else if (action.kind === 'gallery') navigate('作品');
@@ -1655,6 +1669,7 @@ export default function App() {
 
   function jumpToTransfer(target: TransferFocusTarget) {
     setFocusTransferTarget(target);
+    setComputeSubTab('instances');
     navigate('算力');
   }
 
@@ -1886,6 +1901,7 @@ export default function App() {
                   specBelowDefaultError={specBelowDefaultError}
                   onEditGuard={() => {
                     navigate('算力');
+                    setComputeSubTab('guard');
                     window.requestAnimationFrame(() => {
                       window.requestAnimationFrame(() => document.getElementById('cu-guard')?.scrollIntoView({ behavior: 'smooth', block: 'center' }));
                     });
@@ -2011,6 +2027,7 @@ export default function App() {
                 if (instance) {
                   const id = instanceIdOf(instance);
                   setRuntimeChoice({ accountId: instance.account_id || null, instanceId: id, lifecycle: runtimeChoice.lifecycle, retainIdleMinutes: runtimeChoice.retainIdleMinutes });
+                  setComputeSubTab('instances');
                   setTab('算力');
                 }
               }}
@@ -2119,6 +2136,8 @@ export default function App() {
             settings={settings}
             usage={usage}
             canEditGuard={adminRole}
+            subTab={computeSubTab}
+            onSubTabChange={setComputeSubTab}
             onRefreshUsage={refreshUsage}
             instances={instances}
             onContinue={continueInstance}
@@ -2129,6 +2148,10 @@ export default function App() {
             onFocusTransferHandled={() => setFocusTransferTarget(null)}
             onStop={() => setConfirm('stop')}
             onCheck={() => void checkGpu()}
+            onClearSpecs={() => {
+              setSpecs([]);
+              setSpecsNote('');
+            }}
             loadingStop={loading === 'stop'}
             loadingCheck={loading === 'check'}
             specs={specs}

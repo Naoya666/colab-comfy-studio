@@ -1,6 +1,18 @@
-import { useState } from 'react';
-import { Cpu, HardDrive, Info, RefreshCw, Search, Square } from 'lucide-react';
+import { useEffect, useMemo, useState } from 'react';
+import {
+  BarChart3,
+  Cpu,
+  HardDrive,
+  Info,
+  RefreshCw,
+  Search,
+  Server,
+  Shield,
+  Square,
+  X,
+} from 'lucide-react';
 import { apiMessage, queryCcuBalance, type ComputeSpec, type GpuSettings, type GpuUsage } from '../lib/gpu-api';
+import type { ComputeSubTab } from '../lib/route-state';
 import { CuDynamicRatesCard } from '../components/CuDynamicRatesCard';
 import { CuGuardSettings } from '../components/CuGuardSettings';
 import { CuSessionDetails } from '../components/CuSessionDetails';
@@ -9,9 +21,20 @@ import { InstanceCenter } from '../components/InstanceCenter';
 import { RuntimeTelemetryCard } from '../components/RuntimeTelemetryCard';
 import type { GpuInstance } from '../components/AccountDirectory';
 import type { TransferFocusTarget } from '../lib/domain-transfer';
-import { Card } from '../components/ui';
+import { Card, Segmented } from '../components/ui';
 import styles from '../gpu.module.css';
 import { cuNumber, formatDateTime, shown } from '../lib/ui-helpers';
+
+const ACTIVE_INSTANCE_STATES = new Set([
+  'requested',
+  'allocating',
+  'preparing',
+  'ready',
+  'busy',
+  'retained_idle',
+  'transferring',
+  'releasing',
+]);
 
 function CcuAccountBalanceList({ usage, error }: { usage: GpuUsage | null; error: string }) {
   const colabAccounts = (usage?.accounts || []).filter(snapshot => snapshot.colab_connected !== false
@@ -46,7 +69,7 @@ function CcuAccountBalanceList({ usage, error }: { usage: GpuUsage | null; error
                         <span className={styles.cuBalanceDot} data-tone={tone} aria-hidden />
                         <strong>{snapshot.alias || snapshot.account_id}</strong>
                         {snapshot.below_floor && <span className="pill danger">触及底线</span>}
-                        {(authLabel || snapshot.error) && <span className="pill danger">{authLabel || "最近查询失败"}</span>}
+                        {(authLabel || snapshot.error) && <span className="pill danger">{authLabel || '最近查询失败'}</span>}
                       </div>
                       <span className={styles.cuBalanceSub}>
                         今日扣费 {cuNumber(snapshot.today_actual_cu)} CU
@@ -74,15 +97,38 @@ function CcuAccountBalanceList({ usage, error }: { usage: GpuUsage | null; error
 }
 
 export function ComputePage({
-  settings, usage, canEditGuard, onRefreshUsage, instances = [], onStop, onCheck, onContinue, onOpenWorkbench, onOpenNative, onRefreshInstances, loadingStop, loadingCheck, specs = [], specsNote = '', error = '', focusTransferTarget = null, onFocusTransferHandled,
+  settings,
+  usage,
+  canEditGuard,
+  subTab = 'instances',
+  onSubTabChange,
+  onRefreshUsage,
+  instances = [],
+  onStop,
+  onCheck,
+  onClearSpecs,
+  onContinue,
+  onOpenWorkbench,
+  onOpenNative,
+  onRefreshInstances,
+  loadingStop,
+  loadingCheck,
+  specs = [],
+  specsNote = '',
+  error = '',
+  focusTransferTarget = null,
+  onFocusTransferHandled,
 }: {
   settings: GpuSettings | null;
   usage: GpuUsage | null;
   canEditGuard: boolean;
+  subTab?: ComputeSubTab;
+  onSubTabChange?: (next: ComputeSubTab) => void;
   onRefreshUsage: () => Promise<void>;
   instances?: GpuInstance[];
   onStop?: () => void;
   onCheck?: () => void;
+  onClearSpecs?: () => void;
   onContinue?: (instance: GpuInstance) => void;
   onOpenWorkbench?: (instance: GpuInstance) => void;
   onOpenNative?: () => void;
@@ -95,15 +141,58 @@ export function ComputePage({
   focusTransferTarget?: TransferFocusTarget | null;
   onFocusTransferHandled?: () => void;
 }) {
+  const [localSubTab, setLocalSubTab] = useState<ComputeSubTab>(subTab);
+  const activeSubTab = onSubTabChange ? subTab : localSubTab;
+  const [visitedTabs, setVisitedTabs] = useState<Set<ComputeSubTab>>(() => new Set([activeSubTab]));
   const [queryingBalance, setQueryingBalance] = useState(false);
   const [balanceError, setBalanceError] = useState('');
+
+  useEffect(() => {
+    setVisitedTabs((prev) => (prev.has(activeSubTab) ? prev : new Set(prev).add(activeSubTab)));
+  }, [activeSubTab]);
+
+  function selectSubTab(next: ComputeSubTab) {
+    if (next === activeSubTab) return;
+    if (onSubTabChange) {
+      onSubTabChange(next);
+    } else {
+      setLocalSubTab(next);
+    }
+  }
+
+  useEffect(() => {
+    if (focusTransferTarget?.instanceId && activeSubTab !== 'instances') {
+      selectSubTab('instances');
+    }
+  }, [focusTransferTarget, activeSubTab]);
+
   const realEnabled = Boolean(settings?.real_enabled) && settings?.offline_mode !== true;
   const actual = usage?.today_actual_cu;
   const limit = usage?.guard?.daily_limit_cu;
   const dailyPct = limit != null && actual != null
     ? (limit === 0 ? '已达上限' : `${Math.round((actual / limit) * 100)}%`)
     : '不限';
+  const dailyRatio = limit != null && actual != null
+    ? (limit === 0 ? 100 : Math.max(0, Math.min(100, (actual / limit) * 100)))
+    : null;
+
+  const activeInstanceCount = useMemo(
+    () => instances.filter((item) => !item.runtime_deleted && ACTIVE_INSTANCE_STATES.has(String(item.state || '').toLowerCase())).length,
+    [instances],
+  );
+  const onlineCount = Math.max(Number(usage?.active_runtimes ?? 0), activeInstanceCount);
+  const usableBalance = usage?.ccu?.usable_balance ?? usage?.ccu?.total_balance;
+
+  const guard = usage?.guard;
+  const hasHardTrip = Boolean(guard?.hard_tripped_accounts && guard.hard_tripped_accounts.length > 0);
+  const hasSoftTrip = Boolean(guard?.soft_tripped);
+  const hasGuardAlert = hasHardTrip || hasSoftTrip;
   const unresolved = (usage?.ccu?.anomalies || []).filter((item) => !item.resolved_at);
+
+  const failedBalanceCount = (usage?.accounts || []).filter(
+    (snapshot) => snapshot.colab_connected !== false && snapshot.error === 'sample_failed',
+  ).length;
+  const hasSpecsOutput = Boolean(specsNote || specs.length > 0);
 
   async function handleQueryBalance() {
     setQueryingBalance(true);
@@ -118,86 +207,306 @@ export function ComputePage({
     }
   }
 
+  function handleCheckGpu() {
+    if (activeSubTab !== 'instances') {
+      selectSubTab('instances');
+    }
+    onCheck?.();
+  }
+
   return (
-    <div className={`${styles.stack} ${styles.workspaceGrid}`}>
-      <div className={`${styles.pageHead} ${styles.workspaceWide}`}>
-        <h2><Cpu size={20} strokeWidth={1.6} aria-hidden />算力</h2>
-        <p className="muted small">任务在后台运行，关闭页面后仍可回来查看进度。</p>
-      </div>
-
-      <RuntimeTelemetryCard settings={settings} usage={usage} instances={instances} />
-
-      <Card
-        icon={<HardDrive size={17} strokeWidth={1.6} aria-hidden />}
-        title="CU 用量"
-        aside={
-          <button
-            type="button"
-            className="button secondary small"
-            disabled={queryingBalance}
-            onClick={() => void handleQueryBalance()}
-          >
-            <RefreshCw size={14} strokeWidth={1.8} className={queryingBalance ? styles.spin : undefined} aria-hidden />
-            {queryingBalance ? '查询中…' : '查询剩余 CU'}
-          </button>
-        }
-      >
-        <div className={styles.grid2}>
-          <div className={styles.statBox}><small className="muted">今日扣费 · {usage?.local_date || '—'}</small>
-            <strong>{cuNumber(actual)}<em> CU</em></strong>
-            {limit != null && actual != null && <>
-              <small>{cuNumber(actual)} / {cuNumber(limit)} CU</small>
-              <progress aria-label="今日 CU 上限使用进度" max={limit || 1} value={limit === 0 ? 1 : Math.min(actual, limit)} />
-            </>}
-          </div>
-          <div className={styles.statBox}>
-            <small className="muted">今日额度使用率</small>
-            <strong>{dailyPct}</strong>
-            <small className="muted">{limit == null ? '未设置今日总上限' : `今日上限 ${cuNumber(limit)} CU`}</small>
-          </div>
-          <div className={styles.statBox}><small className="muted">历史累计扣费</small><strong>{cuNumber(usage?.history_actual_cu)}<em> CU</em></strong></div>
-          <div className={styles.statBox}><small className="muted">当前剩余 CU</small><strong>{cuNumber(usage?.ccu?.usable_balance ?? usage?.ccu?.total_balance)}<em> CU</em></strong>{usage?.ccu?.stale_balance != null && <small className="muted">失效账号最后余额 {cuNumber(usage.ccu.stale_balance)} CU</small>}
-            {usage?.ccu?.sampled_at && <small className="muted">{formatDateTime(usage.ccu.sampled_at * 1000)}</small>}
-          </div>
+    <div className={`${styles.stack} ${styles.computePage}`}>
+      <div className={styles.computeHeader}>
+        <div className={styles.computeTitleRow}>
+          <h2><Cpu size={20} strokeWidth={1.6} aria-hidden />算力</h2>
+          <span className={`pill ${realEnabled ? 'solid' : ''}`}>{realEnabled ? '真实 GPU' : '模拟模式'}</span>
         </div>
-        <CcuAccountBalanceList usage={usage} error={balanceError} />
-        {unresolved.length > 0 && <p className={styles.cuWarning}>
-          检测到空转机器 · {unresolved.map(item => `${item.alias || item.account_id}（${shown(item.assignments)} 台）`).join('、')}
-        </p>}
-      </Card>
-
-      <CuGuardSettings guard={usage?.guard} canEdit={canEditGuard} onSaved={onRefreshUsage} />
-      <div className={styles.workspaceWide}>
-        <CuDynamicRatesCard canEdit={canEditGuard} refreshSignal={usage?.recent_sessions_count ?? usage?.history_actual_cu ?? null} />
+        <div className={styles.computeQuickActions}>
+          <button
+            className="button secondary small"
+            disabled={loadingCheck}
+            type="button"
+            onClick={handleCheckGpu}
+          >
+            <Search size={14} strokeWidth={1.8} aria-hidden />
+            {loadingCheck ? '检查中…' : '检查可用 GPU'}
+          </button>
+          <button
+            className={`button small ${onlineCount > 0 ? 'danger' : 'secondary'}`}
+            disabled={loadingStop}
+            type="button"
+            onClick={onStop}
+          >
+            <Square size={13} strokeWidth={1.8} aria-hidden />
+            {loadingStop ? '停止中…' : '停止全部任务'}
+          </button>
+        </div>
       </div>
-      <div className={styles.workspaceWide}><CuSessionDetails usage={usage} /></div>
 
-      <div className={styles.workspaceWide}>
-        <InstanceCenter
-          instances={instances}
-          onContinue={onContinue}
-          onOpenWorkbench={onOpenWorkbench}
-          onOpenNative={onOpenNative}
-          onRefresh={onRefreshInstances}
-          focusTransferTarget={focusTransferTarget}
-          onFocusTransferHandled={onFocusTransferHandled}
+      <section className={styles.computeKpiStrip} aria-label="算力核心摘要">
+        <div className={styles.computeKpiCell} data-tone={onlineCount > 0 ? 'active' : undefined}>
+          <span className={styles.computeKpiLabel}>在线机器</span>
+          <strong className={styles.computeKpiValue}>
+            {onlineCount}<em>台</em>
+          </strong>
+          <small className="muted">
+            {onlineCount > 0 ? '后台运行中' : '当前空闲'}
+          </small>
+        </div>
+
+        <div className={styles.computeKpiCell} data-tone={hasSoftTrip ? 'warn' : undefined}>
+          <span className={styles.computeKpiLabel}>今日扣费</span>
+          <strong className={styles.computeKpiValue}>
+            {cuNumber(actual)}<em>CU</em>
+          </strong>
+          {dailyRatio != null ? (
+            <div className={styles.computeKpiProgressWrap}>
+              <div className={styles.meterTrack} aria-hidden="true">
+                <span
+                  className={styles.meterFill}
+                  data-tone={hasSoftTrip || dailyRatio >= 95 ? 'danger' : dailyRatio >= 80 ? 'warn' : 'normal'}
+                  style={{ width: `${dailyRatio}%` }}
+                />
+              </div>
+              <small className="muted">上限 {cuNumber(limit)} · {dailyPct}</small>
+            </div>
+          ) : (
+            <small className="muted">未设今日上限</small>
+          )}
+        </div>
+
+        <div className={styles.computeKpiCell} data-tone={hasHardTrip ? 'danger' : undefined}>
+          <div className={styles.computeKpiLabelRow}>
+            <span className={styles.computeKpiLabel}>当前剩余</span>
+            <button
+              type="button"
+              className={styles.computeKpiRefresh}
+              disabled={queryingBalance}
+              aria-label="查询剩余 CU"
+              title="查询剩余 CU"
+              onClick={() => void handleQueryBalance()}
+            >
+              <RefreshCw size={13} strokeWidth={1.8} className={queryingBalance ? styles.spin : undefined} aria-hidden />
+            </button>
+          </div>
+          <strong className={styles.computeKpiValue}>
+            {cuNumber(usableBalance)}<em>CU</em>
+          </strong>
+          <small className="muted">
+            {usage?.ccu?.sampled_at ? formatDateTime(usage.ccu.sampled_at * 1000) : '尚未查询'}
+          </small>
+        </div>
+      </section>
+
+      {(hasHardTrip || hasSoftTrip || unresolved.length > 0 || balanceError || error) && (
+        <div className={styles.computeAlerts}>
+          {hasHardTrip && (
+            <div className={`status error ${styles.computeAlertRow}`} role="alert">
+              <span>强制熔断 · {guard?.message}</span>
+              {activeSubTab !== 'guard' && (
+                <button type="button" className="button ghost small" onClick={() => selectSubTab('guard')}>
+                  查看保护
+                </button>
+              )}
+            </div>
+          )}
+          {hasSoftTrip && (
+            <div className={`${styles.cuWarning} ${styles.computeAlertRow}`} role="status">
+              <span>温和熔断 · {guard?.daily_message}</span>
+              {activeSubTab !== 'guard' && (
+                <button type="button" className="button ghost small" onClick={() => selectSubTab('guard')}>
+                  调整上限
+                </button>
+              )}
+            </div>
+          )}
+          {unresolved.length > 0 && (
+            <p className={styles.cuWarning} role="status">
+              检测到空转机器 · {unresolved.map(item => `${item.alias || item.account_id}（${shown(item.assignments)} 台）`).join('、')}
+            </p>
+          )}
+          {balanceError && <p className="status error" role="alert">{balanceError}</p>}
+          {error && <p className="status error" role="alert">{error}</p>}
+        </div>
+      )}
+
+      <div className={styles.computeSubBar}>
+        <Segmented<ComputeSubTab>
+          ariaLabel="算力分类"
+          value={activeSubTab}
+          onChange={selectSubTab}
+          options={[
+            {
+              value: 'instances',
+              icon: <Server size={15} strokeWidth={1.7} aria-hidden />,
+              label: (
+                <span className={styles.computeTabLabel}>
+                  <span>实例</span>
+                  {activeInstanceCount > 0 && (
+                    <span className={styles.computeTabBadge}>{activeInstanceCount}</span>
+                  )}
+                </span>
+              ),
+            },
+            {
+              value: 'billing',
+              icon: <BarChart3 size={15} strokeWidth={1.7} aria-hidden />,
+              label: (
+                <span className={styles.computeTabLabel}>
+                  <span>用量与账单</span>
+                  {failedBalanceCount > 0 && (
+                    <span className={styles.computeTabDot} data-tone="danger" aria-label="有账号查询失败" />
+                  )}
+                </span>
+              ),
+            },
+            {
+              value: 'guard',
+              icon: <Shield size={15} strokeWidth={1.7} aria-hidden />,
+              label: (
+                <span className={styles.computeTabLabel}>
+                  <span>保护与费率</span>
+                  {hasGuardAlert && (
+                    <span
+                      className={styles.computeTabDot}
+                      data-tone={hasHardTrip ? 'danger' : 'warn'}
+                      aria-label="CU 熔断保护已触发"
+                    />
+                  )}
+                </span>
+              ),
+            },
+          ]}
         />
       </div>
 
-      <div className={`${styles.computeFooter} ${styles.workspaceWide}`}>
-        <div className={styles.note}><Info size={16} strokeWidth={1.6} aria-hidden /><span>{realEnabled ? '每日扣费来自 Google 账户余额流水，按工作台时区切日。' : '模拟模式的数据仅供演示，不代表真实账单。'}</span></div>
-        <div className={styles.computeFooterActions}>
-          <button className="button" disabled={loadingCheck} type="button" onClick={onCheck}>
-            <Search size={16} strokeWidth={1.8} aria-hidden />{loadingCheck ? '检查中…' : '检查可用 GPU'}
-          </button>
-          <button className="button danger" disabled={loadingStop} type="button" onClick={onStop}>
-            <Square size={14} strokeWidth={1.8} aria-hidden />{loadingStop ? '停止中…' : '停止全部任务'}
-          </button>
+      {(visitedTabs.has('instances') || activeSubTab === 'instances') && (
+        <div
+          className={styles.stack}
+          hidden={activeSubTab !== 'instances'}
+          style={activeSubTab === 'instances' ? undefined : { display: 'none' }}
+        >
+          {hasSpecsOutput && (
+            <Card
+              icon={<Search size={16} strokeWidth={1.7} aria-hidden />}
+              title="可用 GPU 检查结果"
+              aside={
+                onClearSpecs && (
+                  <button
+                    type="button"
+                    className={styles.iconGhost}
+                    aria-label="收起检查结果"
+                    title="收起检查结果"
+                    onClick={onClearSpecs}
+                  >
+                    <X size={15} aria-hidden />
+                  </button>
+                )
+              }
+            >
+              <div className={styles.stack}>
+                {specsNote && <p className="muted small" role="status">{specsNote}</p>}
+                {specs.length > 0 && <ComputeSpecs specs={specs} />}
+              </div>
+            </Card>
+          )}
+
+          <RuntimeTelemetryCard settings={settings} usage={usage} instances={instances} />
+
+          <InstanceCenter
+            compactHeader
+            instances={instances}
+            onContinue={onContinue}
+            onOpenWorkbench={onOpenWorkbench}
+            onOpenNative={onOpenNative}
+            onRefresh={onRefreshInstances}
+            focusTransferTarget={focusTransferTarget}
+            onFocusTransferHandled={onFocusTransferHandled}
+          />
         </div>
-      </div>
-      {specsNote && <p className={`muted small ${styles.workspaceWide}`} role="status">{specsNote}</p>}
-      {specs.length > 0 && <div className={styles.workspaceWide}><ComputeSpecs specs={specs} /></div>}
-      {error && <p className={`status error ${styles.workspaceWide}`} role="alert">{error}</p>}
+      )}
+
+      {(visitedTabs.has('billing') || activeSubTab === 'billing') && (
+        <div
+          className={styles.stack}
+          hidden={activeSubTab !== 'billing'}
+          style={activeSubTab === 'billing' ? undefined : { display: 'none' }}
+        >
+          <Card
+            icon={<HardDrive size={17} strokeWidth={1.6} aria-hidden />}
+            title="CU 用量"
+            aside={
+              <button
+                type="button"
+                className="button secondary small"
+                disabled={queryingBalance}
+                onClick={() => void handleQueryBalance()}
+              >
+                <RefreshCw size={14} strokeWidth={1.8} className={queryingBalance ? styles.spin : undefined} aria-hidden />
+                {queryingBalance ? '查询中…' : '查询剩余 CU'}
+              </button>
+            }
+          >
+            <div className={styles.grid2}>
+              <div className={styles.statBox}>
+                <small className="muted">今日扣费 · {usage?.local_date || '—'}</small>
+                <strong>{cuNumber(actual)}<em> CU</em></strong>
+                {limit != null && actual != null && (
+                  <>
+                    <small>{cuNumber(actual)} / {cuNumber(limit)} CU</small>
+                    <progress aria-label="今日 CU 上限使用进度" max={limit || 1} value={limit === 0 ? 1 : Math.min(actual, limit)} />
+                  </>
+                )}
+              </div>
+              <div className={styles.statBox}>
+                <small className="muted">今日额度使用率</small>
+                <strong>{dailyPct}</strong>
+                <small className="muted">{limit == null ? '未设置今日总上限' : `今日上限 ${cuNumber(limit)} CU`}</small>
+              </div>
+              <div className={styles.statBox}>
+                <small className="muted">历史累计扣费</small>
+                <strong>{cuNumber(usage?.history_actual_cu)}<em> CU</em></strong>
+              </div>
+              <div className={styles.statBox}>
+                <small className="muted">当前剩余 CU</small>
+                <strong>{cuNumber(usableBalance)}<em> CU</em></strong>
+                {usage?.ccu?.stale_balance != null && (
+                  <small className="muted">失效账号最后余额 {cuNumber(usage.ccu.stale_balance)} CU</small>
+                )}
+                {usage?.ccu?.sampled_at && (
+                  <small className="muted">{formatDateTime(usage.ccu.sampled_at * 1000)}</small>
+                )}
+              </div>
+            </div>
+            <CcuAccountBalanceList usage={usage} error={balanceError} />
+          </Card>
+
+          <CuSessionDetails usage={usage} />
+        </div>
+      )}
+
+      {(visitedTabs.has('guard') || activeSubTab === 'guard') && (
+        <div
+          className={styles.stack}
+          hidden={activeSubTab !== 'guard'}
+          style={activeSubTab === 'guard' ? undefined : { display: 'none' }}
+        >
+          <CuGuardSettings guard={usage?.guard} canEdit={canEditGuard} onSaved={onRefreshUsage} />
+          <CuDynamicRatesCard
+            canEdit={canEditGuard}
+            refreshSignal={usage?.recent_sessions_count ?? usage?.history_actual_cu ?? null}
+          />
+          <div className={styles.note}>
+            <Info size={16} strokeWidth={1.6} aria-hidden />
+            <span>
+              {realEnabled
+                ? '每日扣费来自 Google 账户余额流水，按工作台时区切日。'
+                : '模拟模式的数据仅供演示，不代表真实账单。'}
+              {' '}当前产物存放：{settings?.storage === 'drive' ? 'Google 云盘' : '本站服务器'}。
+            </span>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
