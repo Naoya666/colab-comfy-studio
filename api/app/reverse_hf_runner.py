@@ -22,10 +22,30 @@ from .reverse_stage import delete_stage, read_job_image
 
 log = logging.getLogger("studio.reverse.hf_space")
 
-_EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix="hf-reverse")
+DEFAULT_TASK_TIMEOUT_SECONDS = 300.0
+MAX_WORKERS = 4
+MAX_INFLIGHT_JOBS = 16
+
+_EXECUTOR = ThreadPoolExecutor(max_workers=MAX_WORKERS, thread_name_prefix="hf-reverse")
 _LOCK = threading.Lock()
 _ACTIVE_CANCELS: dict[str, threading.Event] = {}
 _ACTIVE_FUTURES: dict[str, Future[None]] = {}
+
+
+class HfSpaceQueueFullError(HfSpaceReverseError):
+    """Raised when the bounded HF Space reverse execution queue is full."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            "HF_SPACE_QUEUE_FULL",
+            "当前云端反推排队任务过多，请稍后重试或改用 Colab",
+            429,
+        )
+
+
+def is_hf_space_queue_full() -> bool:
+    with _LOCK:
+        return len(_ACTIVE_CANCELS) >= MAX_INFLIGHT_JOBS
 
 # Tests may override this factory to inject a mock httpx transport.
 _CLIENT_FACTORY: Callable[[str, str | None], HfSpaceWdTaggerClient] | None = None
@@ -89,13 +109,28 @@ def _execute_hf_space_job(store: Any, owner_id: str, job_id: str, cancel_event: 
             raise HfSpaceReverseError("REVERSE_MODEL_INVALID", "所选模型不支持 Hugging Face Space 云端反推", 422)
 
         effective_url, hf_token, _ = get_runtime_config(store, owner_id)
+        raw_deadline = job.get("task_deadline_epoch")
+        deadline_epoch = float(raw_deadline) if raw_deadline is not None else (started + DEFAULT_TASK_TIMEOUT_SECONDS)
+        remaining_seconds = deadline_epoch - time.time()
+        if remaining_seconds <= 0:
+            raise HfSpaceReverseError(
+                "HF_SPACE_TIMEOUT",
+                "云端反推等待执行超过总时长限制，请重试或改用 Colab",
+                504,
+            )
+        deadline_monotonic = time.monotonic() + remaining_seconds
 
-        def on_progress(progress: float, detail: str) -> None:
+        def should_cancel() -> bool:
             if cancel_event.is_set():
-                return
+                return True
             current = repo.get("jobs", job_id, owner_id)
             if not current or current.get("state") != "running" or current.get("cancel_requested"):
                 cancel_event.set()
+                return True
+            return False
+
+        def on_progress(progress: float, detail: str) -> None:
+            if should_cancel():
                 return
             repo.update(
                 "jobs",
@@ -116,6 +151,8 @@ def _execute_hf_space_job(store: Any, owner_id: str, job_id: str, cancel_event: 
                 replace_underscores=bool(request.get("wd14_replace_underscores", True)),
                 on_progress=on_progress,
                 cancel_event=cancel_event,
+                deadline_monotonic=deadline_monotonic,
+                should_cancel=should_cancel,
             )
 
         fresh = repo.get("jobs", job_id, owner_id)
@@ -222,7 +259,13 @@ def _execute_hf_space_job(store: Any, owner_id: str, job_id: str, cancel_event: 
 def launch_hf_space_job(store: Any, owner_id: str, job_id: str) -> Future[None]:
     cancel_event = threading.Event()
     with _LOCK:
+        if job_id not in _ACTIVE_CANCELS and len(_ACTIVE_CANCELS) >= MAX_INFLIGHT_JOBS:
+            raise HfSpaceQueueFullError()
         _ACTIVE_CANCELS[job_id] = cancel_event
-        future = _EXECUTOR.submit(_execute_hf_space_job, store, owner_id, job_id, cancel_event)
+        try:
+            future = _EXECUTOR.submit(_execute_hf_space_job, store, owner_id, job_id, cancel_event)
+        except Exception:
+            _ACTIVE_CANCELS.pop(job_id, None)
+            raise
         _ACTIVE_FUTURES[job_id] = future
     return future

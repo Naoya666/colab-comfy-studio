@@ -282,3 +282,190 @@ def test_job_input_accepts_preserve_original_images_and_omits_when_unset():
 
     with_false = JobInput.model_validate({**base, "preserve_original_images": False}).model_dump()
     assert with_false["preserve_original_images"] is False
+
+
+def test_mcp_stage_input_final_chunk_replay_succeeds_after_response_loss(tmp_path, monkeypatch):
+    monkeypatch.setattr("app.storage.settings.data_dir", tmp_path)
+    store = Store("sqlite:///:memory:")
+    raw = _make_png(640, 640, noisy=True)
+    assert len(raw) > 250_000
+    save_asset(store, "owner", "proj-1", raw, "photo.png")
+    sha = hashlib.sha256(raw).hexdigest()
+
+    execution_id = str(uuid.uuid4())
+    remote_root = tmp_path / "remote-ai-studio"
+    remote_root.mkdir()
+
+    def run_chunk_code(code: str) -> dict:
+        patched = code.replace('"/content/ai-studio"', repr(str(remote_root)))
+        proc = subprocess.run(
+            [sys.executable, "-"],
+            input=patched,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        return json.loads(proc.stdout.strip())
+
+    # Send chunk 0 and final chunk, then replay the exact final chunk (offset > 0) as on lost response.
+    split = len(raw) // 2
+    chunk0 = mcp.build_stage_input_chunk_code(
+        execution_id, "input_image.png", 0, len(raw), sha, base64.b64encode(raw[:split]).decode("ascii"), is_final=False
+    )
+    chunk1 = mcp.build_stage_input_chunk_code(
+        execution_id, "input_image.png", split, len(raw), sha, base64.b64encode(raw[split:]).decode("ascii"), is_final=True
+    )
+    assert run_chunk_code(chunk0)["ok"] is True
+    assert run_chunk_code(chunk1)["done"] is True
+    # Replaying chunk 1 after .partial was already renamed to final must succeed idempotently.
+    replay = run_chunk_code(chunk1)
+    assert replay == {"ok": True, "already_staged": True}
+    assert (remote_root / execution_id / "staged_inputs" / "input_image.png").read_bytes() == raw
+
+
+def test_select_graph_weights_preserves_nested_loras_embeddings_and_unanalyzable_graphs(monkeypatch):
+    checked = [
+        {"target": "checkpoints/base.safetensors", "sha256": "a" * 64},
+        {"target": "loras/style_rgthree.safetensors", "sha256": "b" * 64},
+        {"target": "loras/disabled_rgthree.safetensors", "sha256": "c" * 64},
+        {"target": "loras/detail_mgr.safetensors", "sha256": "d" * 64},
+        {"target": "embeddings/bad_hands.pt", "sha256": "e" * 64},
+        {"target": "upscale_models/unused_upscaler.safetensors", "sha256": "f" * 64},
+    ]
+    graph = {
+        "1": {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": "base.safetensors"}},
+        "2": {
+            "class_type": "Power Lora Loader (rgthree)",
+            "inputs": {
+                "lora_1": {"on": True, "lora": "style_rgthree.safetensors", "strength": 0.8},
+                "lora_2": {"on": False, "lora": "disabled_rgthree.safetensors", "strength": 0.7},
+            },
+        },
+        "3": {
+            "class_type": "Lora Loader (LoraManager)",
+            "inputs": {
+                "loras": {"__value__": [{"name": "detail_mgr", "active": True, "strength": 0.6}]},
+            },
+        },
+        "4": {"class_type": "CLIPTextEncode", "inputs": {"text": "masterpiece, embedding:bad_hands"}},
+    }
+    expected = {
+        "checkpoints/base.safetensors",
+        "loras/style_rgthree.safetensors",
+        "loras/detail_mgr.safetensors",
+        "embeddings/bad_hands.pt",
+    }
+
+    # With model_dependencies available.
+    selected = runtime_worker._select_graph_weights(checked, graph)
+    assert {w["target"] for w in selected} == expected
+
+    # In standalone Colab Creation Mode (without model_dependencies bundled).
+    monkeypatch.setattr(runtime_worker, "_load_model_dependencies_module", lambda: None)
+    selected_standalone = runtime_worker._select_graph_weights(checked, graph)
+    assert {w["target"] for w in selected_standalone} == expected
+
+    # Unknown loader node or dynamically linked model slot must keep all manifest weights.
+    unknown_loader_graph = {
+        "1": {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": "base.safetensors"}},
+        "2": {"class_type": "CustomImplicitModelLoader", "inputs": {"preset": "default"}},
+    }
+    assert runtime_worker._select_graph_weights(checked, unknown_loader_graph) == checked
+
+    linked_slot_graph = {
+        "1": {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": ["9", 0]}},
+        "2": {"class_type": "VAELoader", "inputs": {"vae_name": "base.safetensors"}},
+    }
+    assert runtime_worker._select_graph_weights(checked, linked_slot_graph) == checked
+
+
+def test_real_smoke_idempotency_includes_preserve_original_images(tmp_path, monkeypatch):
+    from app.common import current_user
+    from app.gpu.accounts import AccountService
+    from app.gpu.manifest import digest
+    from app.gpu.registry import Registry
+    from app.gpu.repository import Repository
+    from app.main import app
+    from fastapi.testclient import TestClient
+
+    monkeypatch.setattr("app.storage.settings.data_dir", tmp_path)
+    store = Store(f"sqlite:///{tmp_path / 'smoke_idem.sqlite'}")
+    repo = Repository(store)
+    owner = "smoke-owner"
+    Registry(repo).bootstrap(owner)
+    project = store.create("projects", owner, {"title": "Smoke Project"})
+    acc = AccountService(repo, owner).create({"alias": "acc", "allow_allocation": True}, "acc-1")
+    asset = save_asset(store, owner, project["id"], _make_png(128, 128), "src.png")
+
+    wf = next(w for w in repo.list("workflows", owner) if w["workflow_key"] == "upscale-fast")
+    model = next(m for m in repo.list("models", owner) if m["model_id"] == wf["model_id"])
+    repo.update("models", model["id"], {"review_approved": True, "license_accepted": True, "enabled": True}, owner)
+    repo.update("workflows", wf["id"], {"state": "validated", "review_approved": True}, owner)
+
+    spec_key = wf["manifest"]["compute_spec"]
+    base_body = {
+        "confirmed": True,
+        "project_id": project["id"],
+        "account_id": acc["account_id"],
+        "params": {"image": asset["id"], "upscale_model": "4x-UltraSharp.safetensors", "scale_preset": "2x"},
+        "asset_ids": [asset["id"]],
+        "spec": {"key": spec_key},
+    }
+    idem_key = "smoke-preserve-idem-1"
+    raw_without_preserve = {
+        "project_id": project["id"],
+        "model_id": wf["model_id"],
+        "workflow_key": wf["workflow_key"],
+        "workflow_version": wf["workflow_version"],
+        "params": base_body["params"],
+        "asset_ids": [asset["id"]],
+        "loras": [],
+        "spec": base_body["spec"],
+        "retain_after_smoke": False,
+        "requested_instance_id": None,
+        "execution_policy": {
+            "provider": "colab",
+            "account_id": acc["account_id"],
+            "lifecycle": "save",
+            "shutdown_after_job": True,
+            "retain_idle_minutes": 0,
+            "max_runtime_minutes": int(wf["manifest"].get("max_runtime_minutes", 5)),
+            "idle_grace_minutes": 0,
+        },
+    }
+    existing_job, _ = repo.create_job(
+        owner,
+        {"workflow_smoke": True, "project_id": project["id"]},
+        idem_key,
+        request_hash=digest(raw_without_preserve),
+        admitted={"state": "queued", "estimated_units": 0.1},
+    )
+
+    monkeypatch.setattr(app.state, "store", store, raising=False)
+    monkeypatch.setitem(app.dependency_overrides, current_user, lambda: {"id": owner, "role": "admin"})
+    with TestClient(app) as client:
+        # Same payload (preserve_original_images omitted) returns the existing job idempotently.
+        same = client.post(
+            f"/api/gpu/workflows/{wf['id']}/real-smoke",
+            json=base_body,
+            headers={"Idempotency-Key": idem_key},
+        )
+        assert same.status_code == 202, same.text
+        assert same.json()["data"]["job_id"] == existing_job["id"]
+
+        # Switching preserve_original_images with the same Idempotency-Key must return 409 conflict.
+        conflict_true = client.post(
+            f"/api/gpu/workflows/{wf['id']}/real-smoke",
+            json={**base_body, "preserve_original_images": True},
+            headers={"Idempotency-Key": idem_key},
+        )
+        assert conflict_true.status_code == 409, conflict_true.text
+        assert conflict_true.json()["error"]["code"] == "IDEMPOTENCY_CONFLICT"
+
+        conflict_false = client.post(
+            f"/api/gpu/workflows/{wf['id']}/real-smoke",
+            json={**base_body, "preserve_original_images": False},
+            headers={"Idempotency-Key": idem_key},
+        )
+        assert conflict_false.status_code == 409, conflict_false.text
+        assert conflict_false.json()["error"]["code"] == "IDEMPOTENCY_CONFLICT"

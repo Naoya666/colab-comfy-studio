@@ -3012,10 +3012,11 @@ class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin, SchedulerRevers
         if state in TERMINAL_STATES:
             return job
         if is_reverse(job) and self._provider_name(job) == "hf_space":
-            from ..reverse_hf_runner import cancel_hf_space_job, is_hf_space_job_active
+            from ..reverse_hf_runner import cancel_hf_space_job
 
             if job.get("cancel_requested"):
                 cancel_hf_space_job(job["id"])
+                self._reverse_delete_input(job)
                 return self._set_state(
                     job,
                     "cancelled",
@@ -3024,7 +3025,9 @@ class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin, SchedulerRevers
                     stage_progress=None,
                     stage_detail=None,
                 )
-            if self._expired(job) and not is_hf_space_job_active(job["id"]):
+            if self._expired(job):
+                cancel_hf_space_job(job["id"])
+                self._reverse_delete_input(job)
                 return self._set_state(
                     job,
                     "failed",

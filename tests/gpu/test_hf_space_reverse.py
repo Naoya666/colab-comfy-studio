@@ -448,3 +448,163 @@ def test_hf_space_reverse_job_cancel_in_flight(studio, monkeypatch):
     assert repo.get("jobs", job_id, OWNER)["state"] == "cancelled"
     stage_row = store.get("reverse_stages", staged, OWNER)
     assert stage_row is None or stage_row.get("state") == "deleted"
+
+
+def test_hf_reverse_token_not_leaked_on_target_switch_or_untrusted_host(studio, monkeypatch):
+    client, _store, _repo, _project_id = studio
+
+    # Save a private HF Space and token.
+    put = client.put(
+        "/api/settings/reverse-hf-space",
+        json={"space_url": "MyUser/wd-tagger-private", "hf_token": "hf_secret_private_123456"},
+    )
+    assert put.status_code == 200, put.text
+
+    # Testing a different third-party HTTPS host with blank token must NOT send the saved token.
+    recorded: list[dict] = []
+    transport = build_gradio_transport(
+        gradio_v5=True,
+        runtime_host="https://evil.example.com",
+        recorded_calls=recorded,
+    )
+    orig_test = hf_wd_tagger.test_hf_reverse_settings
+    monkeypatch.setattr(
+        hf_wd_tagger,
+        "test_hf_reverse_settings",
+        lambda st, owner, payload=None: orig_test(st, owner, payload, transport=transport),
+    )
+    tested = client.post(
+        "/api/settings/reverse-hf-space/test",
+        json={"space_url": "https://evil.example.com"},
+    )
+    assert tested.status_code == 200, tested.text
+    assert recorded
+    assert all(call["auth"] is None for call in recorded)
+
+    # Saving a changed space_url without providing a new token or clear_token must be refused.
+    rejected = client.put(
+        "/api/settings/reverse-hf-space",
+        json={"space_url": "https://evil.example.com"},
+    )
+    assert rejected.status_code == 422
+
+    # Saving with clear_token=True succeeds and clears the token.
+    cleared = client.put(
+        "/api/settings/reverse-hf-space",
+        json={"space_url": "https://evil.example.com", "clear_token": True},
+    )
+    assert cleared.status_code == 200
+    assert cleared.json()["data"]["hf_token_configured"] is False
+
+    # Even if HF metadata API returns a non-HF host, the client falls back to *.hf.space and never sends token to it.
+    meta_calls: list[dict] = []
+    hijack_transport = build_gradio_transport(
+        gradio_v5=True,
+        runtime_host="https://evil.example.com",
+        recorded_calls=meta_calls,
+    )
+    with HfSpaceWdTaggerClient(
+        "MyUser/wd-tagger-private",
+        hf_token="hf_secret_private_123456",
+        transport=hijack_transport,
+    ) as hf_client:
+        info = hf_client.test_connection()
+    assert info["runtime_url"] == "https://myuser-wd-tagger-private.hf.space"
+    assert not any("evil.example.com" in c["url"] for c in meta_calls)
+
+
+def test_hf_space_stream_enforces_wall_clock_deadline_under_heartbeats():
+    import time
+
+    class HeartbeatStream(httpx.SyncByteStream):
+        def __iter__(self):
+            for _ in range(50):
+                yield b"event: heartbeat\ndata: null\n\n"
+                time.sleep(0.03)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url.startswith("https://huggingface.co/api/spaces/"):
+            return httpx.Response(200, json={"host": "https://smilingwolf-wd-tagger.hf.space"})
+        if request.url.path == "/gradio_api/info":
+            return httpx.Response(200, json={"named_endpoints": {"/predict": {}}})
+        if request.url.path == "/gradio_api/upload":
+            return httpx.Response(200, json=["/tmp/image.jpg"])
+        if request.url.path == "/gradio_api/call/predict":
+            return httpx.Response(200, json={"event_id": "evt-hb"})
+        if request.url.path == "/gradio_api/call/predict/evt-hb":
+            return httpx.Response(200, stream=HeartbeatStream(), headers={"content-type": "text/event-stream"})
+        return httpx.Response(404)
+
+    with HfSpaceWdTaggerClient(
+        DEFAULT_HF_SPACE_URL,
+        timeout_seconds=30.0,
+        transport=httpx.MockTransport(handler),
+    ) as hf_client:
+        with pytest.raises(HfSpaceReverseError) as exc_info:
+            hf_client.predict(
+                make_png(),
+                model_repo="SmilingWolf/wd-swinv2-tagger-v3",
+                general_threshold=0.35,
+                character_threshold=0.85,
+                deadline_monotonic=time.monotonic() + 0.12,
+            )
+    assert exc_info.value.code == "HF_SPACE_TIMEOUT"
+
+
+def test_hf_space_queue_limit_and_scheduler_active_expiry(studio, monkeypatch):
+    import time
+
+    client, store, repo, project_id = studio
+    release_gate = threading.Event()
+    transport = build_gradio_transport(gradio_v5=True, delay_event=release_gate)
+    monkeypatch.setattr(
+        reverse_hf_runner,
+        "_CLIENT_FACTORY",
+        lambda url, tok: HfSpaceWdTaggerClient(url, hf_token=tok, transport=transport),
+    )
+    monkeypatch.setattr(reverse_hf_runner, "MAX_INFLIGHT_JOBS", 1)
+
+    staged1 = stage_image(client)
+    sub1 = client.post(
+        "/api/gpu/reverse/jobs",
+        json={
+            "project_id": project_id,
+            "staged_image_id": staged1,
+            "model_key": "wd14-swinv2-v3",
+            "provider": "hf_space",
+            "target_mode": "hf_space",
+            "output_style": "danbooru_tags",
+        },
+        headers={"Idempotency-Key": str(uuid.uuid4())},
+    )
+    assert sub1.status_code == 202, sub1.text
+    job1_id = sub1.json()["data"]["id"]
+
+    # Second concurrent job is rejected with 429 HF_SPACE_QUEUE_FULL while queue is full.
+    staged2 = stage_image(client)
+    sub2 = client.post(
+        "/api/gpu/reverse/jobs",
+        json={
+            "project_id": project_id,
+            "staged_image_id": staged2,
+            "model_key": "wd14-swinv2-v3",
+            "provider": "hf_space",
+            "target_mode": "hf_space",
+            "output_style": "danbooru_tags",
+        },
+        headers={"Idempotency-Key": str(uuid.uuid4())},
+    )
+    assert sub2.status_code == 429
+    assert sub2.json()["error"]["code"] == "HF_SPACE_QUEUE_FULL"
+
+    # Once task_deadline_epoch passes, scheduler cancels the active job and marks it failed even in-process.
+    repo.update("jobs", job1_id, {"task_deadline_epoch": time.time() - 5.0}, OWNER)
+    Scheduler(store).tick()
+    expired_job = repo.get("jobs", job1_id, OWNER)
+    assert expired_job["state"] == "failed"
+    assert expired_job["error_code"] == "HF_SPACE_TIMEOUT"
+
+    release_gate.set()
+    reverse_hf_runner.wait_hf_space_job(job1_id, timeout=5.0)
+    assert repo.get("jobs", job1_id, OWNER)["state"] == "failed"

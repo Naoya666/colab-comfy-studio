@@ -988,38 +988,214 @@ def _validate_weights(manifest: dict) -> list[dict]:
     return checked
 
 
+_WEIGHT_SCAN_RULES = {
+    "CheckpointLoaderSimple": ("ckpt_name",),
+    "CheckpointLoader": ("ckpt_name",),
+    "Checkpoint Loader with Name (Image Saver)": ("ckpt_name",),
+    "LoraLoader": ("lora_name",),
+    "LoraLoaderModelOnly": ("lora_name",),
+    "Lora Loader Stack (rgthree)": tuple(f"lora_{i:02d}" for i in range(1, 5)),
+    "CR LoRA Stack": tuple(f"lora_name_{i}" for i in range(1, 4)),
+    "VAELoader": ("vae_name",),
+    "UNETLoader": ("unet_name",),
+    "UNet loader with Name (Image Saver)": ("unet_name",),
+    "DiffusionModelLoader": ("unet_name",),
+    "UnetLoaderGGUF": ("unet_name",),
+    "CLIPLoader": ("clip_name",),
+    "DualCLIPLoader": ("clip_name1", "clip_name2"),
+    "TripleCLIPLoader": ("clip_name1", "clip_name2", "clip_name3"),
+    "QuadrupleCLIPLoader": tuple(f"clip_name{i}" for i in range(1, 5)),
+    "CLIPVisionLoader": ("clip_name",),
+    "ControlNetLoader": ("control_net_name",),
+    "DiffControlNetLoader": ("control_net_name",),
+    "UpscaleModelLoader": ("model_name",),
+    "CR Upscale Image": ("upscale_model",),
+    "UltralyticsDetectorProvider": ("model_name",),
+    "SeedVR2LoadDiTModel": ("model",),
+    "SeedVR2LoadVAEModel": ("model",),
+}
+_POWER_LORA_NODE_TYPES = frozenset({"Power Lora Loader (rgthree)", "Power Lora Loader"})
+_LORA_MANAGER_NODE_TYPES = frozenset({"Lora Loader (LoraManager)", "Lora Stacker (LoraManager)"})
+_NON_MODEL_LOADER_TYPES = frozenset({"LoadImage", "LoadVideo", "LoadAudio", "LoadImageMask", "LoadImageOutput"})
+_IGNORED_WEIGHT_REFS = frozenset({"none", "none.safetensors", "disabled", ""})
+_WEIGHT_STEM_EXTS = (".safetensors", ".ckpt", ".pt", ".pth", ".bin", ".gguf", ".onnx")
+_LORA_TAG_PATTERN = re.compile(r"<lora:([^:<>]+):([^<>]+)>")
+_EMBEDDING_TAG_PATTERN = re.compile(r"\bembedding:([^\s,():]+)")
+_UNKNOWN_LOADER_PATTERN = re.compile(r"(load|lora)", re.I)
+
+
+def _is_graph_link(value: Any) -> bool:
+    return (
+        isinstance(value, list)
+        and len(value) == 2
+        and isinstance(value[0], (str, int))
+        and not isinstance(value[0], bool)
+        and isinstance(value[1], int)
+        and not isinstance(value[1], bool)
+    )
+
+
+def _load_model_dependencies_module() -> Any | None:
+    try:
+        from . import model_dependencies as md
+
+        return md
+    except ImportError:
+        pass
+    try:
+        import model_dependencies as md  # type: ignore[import-not-found]
+
+        return md
+    except ImportError:
+        return None
+
+
+def _strip_weight_ext(name: str) -> str:
+    lower = name.lower()
+    for ext in _WEIGHT_STEM_EXTS:
+        if lower.endswith(ext):
+            return name[: -len(ext)]
+    return name
+
+
+def _add_weight_ref(target_set: set[str], raw: Any, *, stem_set: set[str] | None = None) -> None:
+    if not isinstance(raw, str):
+        return
+    cleaned = raw.replace("\\", "/").strip()
+    if not cleaned or cleaned.lower() in _IGNORED_WEIGHT_REFS:
+        return
+    base = cleaned.rsplit("/", 1)[-1]
+    target_set.add(cleaned)
+    target_set.add(base)
+    if stem_set is not None:
+        stem_set.add(_strip_weight_ext(cleaned))
+        stem_set.add(_strip_weight_ext(base))
+
+
+def _collect_nested_strings(value: Any, referenced: set[str]) -> None:
+    if isinstance(value, str):
+        _add_weight_ref(referenced, value)
+        return
+    if _is_graph_link(value):
+        return
+    if isinstance(value, list):
+        for item in value:
+            _collect_nested_strings(item, referenced)
+        return
+    if isinstance(value, dict):
+        if value.get("on") is False or value.get("active") is False:
+            return
+        for item in value.values():
+            _collect_nested_strings(item, referenced)
+
+
 def _select_graph_weights(checked: list[dict], graph: Any) -> list[dict]:
     """Prune validated manifest weights to those referenced by the bound ComfyUI graph.
 
-    Falls back to the full validated list if the graph is absent or references no
-    weight names explicitly (e.g. implicit/non-string loaders).
+    Reuses ``model_dependencies.scan`` when available and falls back to an
+    equivalent standalone graph analyzer inside Colab. If the graph contains
+    unknown/unanalyzable loader nodes or dynamically linked model slots, keeps
+    the full validated manifest weight list.
     """
     if not checked or not isinstance(graph, dict) or not graph:
         return list(checked)
+
+    md = _load_model_dependencies_module()
+    rules = md.RULES if md is not None and hasattr(md, "RULES") else _WEIGHT_SCAN_RULES
+    power_loaders = getattr(md, "_POWER_LORA_LOADERS", _POWER_LORA_NODE_TYPES) if md is not None else _POWER_LORA_NODE_TYPES
+    manager_loaders = getattr(md, "_LORA_MANAGER_LOADERS", _LORA_MANAGER_NODE_TYPES) if md is not None else _LORA_MANAGER_NODE_TYPES
+    known_loaders = set(rules) | set(power_loaders) | set(manager_loaders)
+
     referenced: set[str] = set()
+    stem_referenced: set[str] = set()
+
     for node in graph.values():
         if not isinstance(node, dict):
-            continue
+            return list(checked)
+        node_type = node.get("class_type")
         inputs = node.get("inputs")
-        if not isinstance(inputs, dict):
-            continue
+        if not isinstance(node_type, str) or not isinstance(inputs, dict):
+            return list(checked)
+        # Unknown loader nodes cannot be pruned safely; keep all manifest weights.
+        if (
+            node_type not in known_loaders
+            and node_type not in _NON_MODEL_LOADER_TYPES
+            and _UNKNOWN_LOADER_PATTERN.search(node_type)
+        ):
+            return list(checked)
+        # Dynamically wired model slots cannot be resolved statically.
+        if node_type in rules:
+            for field in rules[node_type]:
+                if field in inputs and _is_graph_link(inputs[field]):
+                    return list(checked)
+        elif node_type in power_loaders:
+            for field, val in inputs.items():
+                if re.fullmatch(r"lora_\d+", field):
+                    if _is_graph_link(val) or (isinstance(val, dict) and _is_graph_link(val.get("lora"))):
+                        return list(checked)
+                    if isinstance(val, dict):
+                        if val.get("on") is False:
+                            continue
+                        strengths = [
+                            val[k]
+                            for k in ("strength", "strengthTwo")
+                            if isinstance(val.get(k), (int, float))
+                            and not isinstance(val.get(k), bool)
+                            and math.isfinite(val.get(k))
+                        ]
+                        if strengths and all(v == 0 for v in strengths):
+                            continue
+                        _add_weight_ref(referenced, val.get("lora"))
+                    elif val is not None and not isinstance(val, str):
+                        return list(checked)
+        elif node_type in manager_loaders:
+            if _is_graph_link(inputs.get("loras")) or _is_graph_link(inputs.get("text")):
+                return list(checked)
+            raw_loras = inputs.get("loras")
+            lora_entries = raw_loras.get("__value__") if isinstance(raw_loras, dict) else raw_loras
+            if isinstance(lora_entries, list):
+                for entry in lora_entries:
+                    if not isinstance(entry, dict) or entry.get("active", True) is False:
+                        continue
+                    _add_weight_ref(referenced, entry.get("name"), stem_set=stem_referenced)
+            text_val = inputs.get("text")
+            if isinstance(text_val, str):
+                for name, _strength in _LORA_TAG_PATTERN.findall(text_val):
+                    _add_weight_ref(referenced, name, stem_set=stem_referenced)
+
+    if md is not None and hasattr(md, "scan"):
+        scanned = md.scan({"api_graph": graph}, include_hints=False)
+        for dep in scanned:
+            if dep.get("status") == "manual_review":
+                return list(checked)
+            if not dep.get("required", True):
+                continue
+            target_stems = stem_referenced if (dep.get("match_stem") or dep.get("embedding")) else None
+            _add_weight_ref(referenced, dep.get("reference"), stem_set=target_stems)
+            if dep.get("raw_reference"):
+                _add_weight_ref(referenced, dep.get("raw_reference"), stem_set=target_stems)
+    else:
+        for node in graph.values():
+            node_type = node["class_type"]
+            inputs = node["inputs"]
+            if node_type in rules:
+                for field in rules[node_type]:
+                    _add_weight_ref(referenced, inputs.get(field))
+            if node_type in {"CLIPTextEncode", "CLIPTextEncodeSDXL"}:
+                for field in ("text", "text_g", "text_l"):
+                    val = inputs.get(field)
+                    if isinstance(val, str):
+                        for emb in _EMBEDDING_TAG_PATTERN.findall(val):
+                            _add_weight_ref(referenced, emb, stem_set=stem_referenced)
+
+    # Also recursively collect literal string values from inputs (skipping links & disabled dicts)
+    # so non-(load|lora) custom nodes with nested filename fields are still preserved.
+    for node in graph.values():
+        inputs = node["inputs"]
         for value in inputs.values():
-            if isinstance(value, str):
-                cleaned = value.replace("\\", "/").strip()
-                if cleaned:
-                    referenced.add(cleaned)
-                    referenced.add(cleaned.rsplit("/", 1)[-1])
-            elif isinstance(value, list):
-                # Skip [node_id, slot_index] graph links.
-                if len(value) == 2 and isinstance(value[0], (str, int)) and isinstance(value[1], int) and not isinstance(value[1], bool):
-                    continue
-                for item in value:
-                    if isinstance(item, str):
-                        cleaned = item.replace("\\", "/").strip()
-                        if cleaned:
-                            referenced.add(cleaned)
-                            referenced.add(cleaned.rsplit("/", 1)[-1])
-    if not referenced:
+            _collect_nested_strings(value, referenced)
+
+    if not referenced and not stem_referenced:
         return list(checked)
     selected: list[dict] = []
     for item in checked:
@@ -1029,6 +1205,12 @@ def _select_graph_weights(checked: list[dict], graph: Any) -> list[dict]:
         subpath = target.split("/", 1)[1] if "/" in target else target
         basename = target.rsplit("/", 1)[-1]
         if target in referenced or subpath in referenced or basename in referenced:
+            selected.append(item)
+            continue
+        if stem_referenced and (
+            _strip_weight_ext(subpath) in stem_referenced
+            or _strip_weight_ext(basename) in stem_referenced
+        ):
             selected.append(item)
     return selected if selected else list(checked)
 

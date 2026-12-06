@@ -45,7 +45,7 @@ from .gpu.reverse_models import (
 from .gpu.specs import compare_specs, gpu_spec_order_settings, spec_key
 from .integrations import hf_wd_tagger
 from .presenters import public_job
-from .reverse_hf_runner import launch_hf_space_job
+from .reverse_hf_runner import HfSpaceQueueFullError, is_hf_space_queue_full, launch_hf_space_job
 from .reverse_stage import (
     bind_stage,
     delete_job_thumbnail,
@@ -639,6 +639,8 @@ def submit(payload: dict, request: Request, idempotency_key: Annotated[str | Non
             raise APIError("REVERSE_HF_SPACE_WD14_ONLY", "Hugging Face Space 云端免费模式仅支持 WD14 单模型打标", 422)
         if body.target_mode != "hf_space" or body.target_instance_id is not None:
             raise APIError("REVERSE_TARGET_INVALID", "云端免费反推必须使用 hf_space 目标模式", 422)
+        if is_hf_space_queue_full():
+            raise APIError("HF_SPACE_QUEUE_FULL", "当前云端反推排队任务过多，请稍后重试或改用 Colab", 429)
         effective_url, _, is_custom = hf_wd_tagger.get_runtime_config(store, owner)
         job_id = str(uuid.uuid4())
         reverse_request = {
@@ -719,7 +721,28 @@ def submit(payload: dict, request: Request, idempotency_key: Annotated[str | Non
                 now,
                 expected_state="queued",
             )
-            launch_hf_space_job(store, owner, job["id"])
+            try:
+                launch_hf_space_job(store, owner, job["id"])
+            except HfSpaceQueueFullError as exc:
+                repo.transition_job(
+                    job["id"],
+                    owner,
+                    "failed",
+                    "云端图片反推排队已满",
+                    {
+                        "error_code": exc.code,
+                        "error_message": exc.message,
+                        "stage_progress": None,
+                        "stage_detail": None,
+                        "execution_ended_at": time.time(),
+                        "actual_units": 0.0,
+                    },
+                    time.time(),
+                    expected_state="running",
+                )
+                with contextlib.suppress(Exception):
+                    delete_stage(store, owner, str(body.staged_image_id), job_id=job["id"])
+                raise APIError(exc.code, exc.message, exc.status_code) from exc
         return ok(public_job(job), request, 202)
 
     if body.target_mode == "hf_space":

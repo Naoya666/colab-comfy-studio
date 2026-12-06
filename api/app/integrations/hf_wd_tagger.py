@@ -30,6 +30,57 @@ _HF_SPACE_PATH_RE = re.compile(r"^/spaces/([A-Za-z0-9][A-Za-z0-9._-]{0,95})/([A-
 _BEARER_RE = re.compile(r"(Bearer\s+)[A-Za-z0-9._~+/=-]{4,}", re.IGNORECASE)
 _HF_TOKEN_RE = re.compile(r"\bhf_[A-Za-z0-9]{8,}\b")
 _LOCAL_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+_HF_HOSTS = frozenset({"huggingface.co", "www.huggingface.co", "hf.co"})
+
+
+def _is_hf_host(host: str | None) -> bool:
+    normalized = (host or "").strip().lower()
+    return normalized in _HF_HOSTS or normalized.endswith(".hf.space")
+
+
+def _origin_key(url: str) -> tuple[str, str, int] | None:
+    parsed = urlsplit((url or "").strip())
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").lower()
+    if scheme not in {"http", "https"} or not host:
+        return None
+    try:
+        port = parsed.port
+    except ValueError:
+        return None
+    if port is None:
+        port = 443 if scheme == "https" else 80
+    return (scheme, host, port)
+
+
+def _canonical_target(url: str | None) -> str:
+    normalized = normalize_hf_space_url(url) if url else ""
+    effective = normalized or DEFAULT_HF_SPACE_URL
+    parsed = urlsplit(effective)
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").lower()
+    port = parsed.port
+    default_port = 443 if scheme == "https" else 80
+    netloc = host if (port is None or port == default_port) else f"{host}:{port}"
+    if ":" in host and not host.startswith("["):
+        netloc = f"[{host}]" if (port is None or port == default_port) else f"[{host}]:{port}"
+    path = (parsed.path or "").rstrip("/")
+    return f"{scheme}://{netloc}{path}"
+
+
+def _extract_bound_token(row: dict[str, Any] | None, effective_url: str) -> str:
+    secret = _extract_secret(row)
+    token = str(secret.get("hf_token") or "").strip()
+    if not token:
+        return ""
+    stored_target = str(secret.get("token_target") or "").strip()
+    if stored_target:
+        try:
+            if _canonical_target(stored_target) != _canonical_target(effective_url):
+                return ""
+        except ValueError:
+            return ""
+    return token
 
 
 class HfSpaceReverseError(RuntimeError):
@@ -147,10 +198,9 @@ def _extract_secret(row: dict[str, Any] | None) -> dict[str, Any]:
 
 def get_public_config(st, owner_id: str) -> dict[str, Any]:
     row = _load_raw_config(st, owner_id)
-    secret = _extract_secret(row)
-    token = str(secret.get("hf_token") or "").strip()
     custom_url = str(row.get("space_url") or "").strip() if row else ""
     effective = custom_url or DEFAULT_HF_SPACE_URL
+    token = _extract_bound_token(row, effective)
     return {
         "default_space_url": DEFAULT_HF_SPACE_URL,
         "space_url": custom_url,
@@ -164,10 +214,9 @@ def get_public_config(st, owner_id: str) -> dict[str, Any]:
 
 def get_runtime_config(st, owner_id: str) -> tuple[str, str | None, bool]:
     row = _load_raw_config(st, owner_id)
-    secret = _extract_secret(row)
-    token = str(secret.get("hf_token") or "").strip() or None
     custom_url = str(row.get("space_url") or "").strip() if row else ""
     effective = custom_url or DEFAULT_HF_SPACE_URL
+    token = _extract_bound_token(row, effective) or None
     is_custom = bool(custom_url and custom_url.rstrip("/") != DEFAULT_HF_SPACE_URL)
     return effective, token, is_custom
 
@@ -176,8 +225,9 @@ def save_config(st, owner_id: str, payload: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(payload, dict):
         raise ValueError("配置参数格式无效")
     existing = _load_raw_config(st, owner_id)
-    existing_secret = _extract_secret(existing)
-    existing_token = str(existing_secret.get("hf_token") or "").strip()
+    existing_url = str((existing or {}).get("space_url") or "").strip()
+    existing_effective = existing_url or DEFAULT_HF_SPACE_URL
+    existing_token = _extract_bound_token(existing, existing_effective)
 
     if payload.get("reset_defaults"):
         if existing:
@@ -187,9 +237,11 @@ def save_config(st, owner_id: str, payload: dict[str, Any]) -> dict[str, Any]:
     if "space_url" in payload:
         space_url = normalize_hf_space_url(payload.get("space_url"))
     else:
-        space_url = str((existing or {}).get("space_url") or "").strip()
+        space_url = existing_url
     if space_url.rstrip("/") == DEFAULT_HF_SPACE_URL:
         space_url = ""
+    new_effective = space_url or DEFAULT_HF_SPACE_URL
+    target_changed = _canonical_target(new_effective) != _canonical_target(existing_effective)
 
     if payload.get("clear_token"):
         token = ""
@@ -203,8 +255,12 @@ def save_config(st, owner_id: str, payload: dict[str, Any]) -> dict[str, Any]:
                 raise ValueError("HF Token 格式无效")
             token = candidate
         else:
+            if target_changed and existing_token:
+                raise ValueError("变更 Space 地址时不能沿用旧 HF Token，请重新填写 Token 或勾选清除已保存的 Token")
             token = existing_token
     else:
+        if target_changed and existing_token:
+            raise ValueError("变更 Space 地址时不能沿用旧 HF Token，请重新填写 Token 或勾选清除已保存的 Token")
         token = existing_token
 
     if not space_url and not token:
@@ -212,8 +268,12 @@ def save_config(st, owner_id: str, payload: dict[str, Any]) -> dict[str, Any]:
             st.delete("provider_credentials", _config_id(owner_id), owner_id)
         return get_public_config(st, owner_id)
 
-    encrypted = encrypt_secret(json.dumps({"hf_token": token})) if token else None
-    same_target = (existing or {}).get("space_url", "") == space_url and existing_token == token
+    encrypted = (
+        encrypt_secret(json.dumps({"hf_token": token, "token_target": _canonical_target(new_effective)}))
+        if token
+        else None
+    )
+    same_target = not target_changed and existing_token == token
     record = {
         "kind": "hf_reverse_wd14",
         "space_url": space_url,
@@ -272,9 +332,15 @@ class HfSpaceWdTaggerClient:
         self.space_url = normalized
         self.hf_token = (hf_token or "").strip() or None
         self.timeout_seconds = float(timeout_seconds)
+        self._slug = parse_hf_space_slug(self.space_url)
+        self._allowed_auth_origins: set[tuple[str, str, int]] = set()
+        if self._slug is not None:
+            self._allowed_auth_origins.add(("https", "huggingface.co", 443))
+        else:
+            origin = _origin_key(self.space_url)
+            if origin is not None:
+                self._allowed_auth_origins.add(origin)
         headers: dict[str, str] = {"User-Agent": "ColabGPUStudio/wd-tagger-client"}
-        if self.hf_token:
-            headers["Authorization"] = f"Bearer {self.hf_token}"
         self._client = httpx.Client(
             headers=headers,
             timeout=httpx.Timeout(connect=15.0, read=self.timeout_seconds, write=30.0, pool=15.0),
@@ -294,16 +360,59 @@ class HfSpaceWdTaggerClient:
     def _err(self, code: str, message: str, status_code: int = 502) -> HfSpaceReverseError:
         return HfSpaceReverseError(code, redact_hf_text(message, token=self.hf_token), status_code)
 
-    def resolve_runtime_url(self) -> str:
-        slug = parse_hf_space_slug(self.space_url)
+    def _auth_headers(self, url: str) -> dict[str, str]:
+        if not self.hf_token:
+            return {}
+        origin = _origin_key(url)
+        if origin is not None and origin in self._allowed_auth_origins:
+            return {"Authorization": f"Bearer {self.hf_token}"}
+        return {}
+
+    def _remaining_seconds(self, deadline_monotonic: float | None) -> float | None:
+        if deadline_monotonic is None:
+            return None
+        remaining = deadline_monotonic - time.monotonic()
+        if remaining <= 0:
+            raise self._err("HF_SPACE_TIMEOUT", "Hugging Face Space 推理超过总时长限制，请重试或改用 Colab", 504)
+        return remaining
+
+    def _timeout_for(self, read_cap: float, deadline_monotonic: float | None) -> httpx.Timeout:
+        remaining = self._remaining_seconds(deadline_monotonic)
+        if remaining is None:
+            return httpx.Timeout(connect=min(15.0, read_cap), read=read_cap, write=min(30.0, read_cap), pool=min(15.0, read_cap))
+        return httpx.Timeout(
+            connect=min(15.0, remaining),
+            read=min(read_cap, remaining),
+            write=min(30.0, remaining),
+            pool=min(15.0, remaining),
+        )
+
+    def resolve_runtime_url(self, *, deadline_monotonic: float | None = None) -> str:
+        slug = self._slug
         if not slug:
             return self.space_url.rstrip("/")
         owner, space = slug
         meta_url = f"https://huggingface.co/api/spaces/{owner}/{space}"
         try:
-            resp = self._client.get(meta_url, timeout=12.0)
+            resp = self._client.get(
+                meta_url,
+                headers=self._auth_headers(meta_url),
+                timeout=self._timeout_for(12.0, deadline_monotonic),
+            )
+        except httpx.TimeoutException as exc:
+            if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+                raise self._err("HF_SPACE_TIMEOUT", "Hugging Face Space 推理超过总时长限制，请重试或改用 Colab", 504) from exc
+            runtime_url = fallback_hf_runtime_url(owner, space)
+            origin = _origin_key(runtime_url)
+            if origin is not None:
+                self._allowed_auth_origins.add(origin)
+            return runtime_url
         except httpx.HTTPError:
-            return fallback_hf_runtime_url(owner, space)
+            runtime_url = fallback_hf_runtime_url(owner, space)
+            origin = _origin_key(runtime_url)
+            if origin is not None:
+                self._allowed_auth_origins.add(origin)
+            return runtime_url
         if resp.status_code in {401, 403}:
             raise self._err(
                 "HF_SPACE_AUTH_FAILED",
@@ -320,7 +429,13 @@ class HfSpaceWdTaggerClient:
             if isinstance(body, dict):
                 host = body.get("host")
                 if isinstance(host, str) and host.startswith("https://"):
-                    return host.rstrip("/")
+                    parsed_host = urlsplit(host)
+                    if _is_hf_host(parsed_host.hostname):
+                        runtime_url = host.rstrip("/")
+                        origin = _origin_key(runtime_url)
+                        if origin is not None:
+                            self._allowed_auth_origins.add(origin)
+                        return runtime_url
                 runtime = body.get("runtime")
                 if isinstance(runtime, dict) and runtime.get("stage") in {"RUNTIME_ERROR", "BUILD_ERROR"}:
                     raise self._err(
@@ -328,14 +443,27 @@ class HfSpaceWdTaggerClient:
                         f"目标 Hugging Face Space 当前状态异常（{runtime.get('stage')}）",
                         502,
                     )
-        return fallback_hf_runtime_url(owner, space)
+        runtime_url = fallback_hf_runtime_url(owner, space)
+        origin = _origin_key(runtime_url)
+        if origin is not None:
+            self._allowed_auth_origins.add(origin)
+        return runtime_url
 
-    def _probe_info(self, runtime_url: str) -> tuple[str, dict[str, Any]]:
+    def _probe_info(
+        self,
+        runtime_url: str,
+        *,
+        deadline_monotonic: float | None = None,
+    ) -> tuple[str, dict[str, Any]]:
         last_status = 0
         for prefix in ("/gradio_api", ""):
             url = f"{runtime_url}{prefix}/info"
             try:
-                resp = self._client.get(url, timeout=20.0)
+                resp = self._client.get(
+                    url,
+                    headers=self._auth_headers(url),
+                    timeout=self._timeout_for(20.0, deadline_monotonic),
+                )
             except httpx.TimeoutException as exc:
                 raise self._err("HF_SPACE_TIMEOUT", "连接 Hugging Face Space 超时，可能正在冷启动或网络受限", 504) from exc
             except httpx.HTTPError as exc:
@@ -365,8 +493,9 @@ class HfSpaceWdTaggerClient:
         )
 
     def test_connection(self) -> dict[str, Any]:
-        runtime_url = self.resolve_runtime_url()
-        prefix, info = self._probe_info(runtime_url)
+        deadline_monotonic = time.monotonic() + max(5.0, self.timeout_seconds)
+        runtime_url = self.resolve_runtime_url(deadline_monotonic=deadline_monotonic)
+        prefix, info = self._probe_info(runtime_url, deadline_monotonic=deadline_monotonic)
         named = info.get("named_endpoints") if isinstance(info.get("named_endpoints"), dict) else {}
         has_predict = "/predict" in named
         if not has_predict:
@@ -383,13 +512,21 @@ class HfSpaceWdTaggerClient:
             "checked_at": utc_isoformat(utcnow()),
         }
 
-    def _upload_image(self, runtime_url: str, api_prefix: str, image_bytes: bytes) -> str:
+    def _upload_image(
+        self,
+        runtime_url: str,
+        api_prefix: str,
+        image_bytes: bytes,
+        *,
+        deadline_monotonic: float | None = None,
+    ) -> str:
         url = f"{runtime_url}{api_prefix}/upload"
         try:
             resp = self._client.post(
                 url,
                 files={"files": ("image.jpg", image_bytes, "image/jpeg")},
-                timeout=30.0,
+                headers=self._auth_headers(url),
+                timeout=self._timeout_for(30.0, deadline_monotonic),
             )
         except httpx.TimeoutException as exc:
             raise self._err("HF_SPACE_TIMEOUT", "上传图片到 Hugging Face Space 超时", 504) from exc
@@ -421,6 +558,8 @@ class HfSpaceWdTaggerClient:
         model_repo: str,
         fetch_gen_floor: float,
         fetch_char_floor: float,
+        *,
+        deadline_monotonic: float | None = None,
     ) -> str:
         url = f"{runtime_url}{api_prefix}/call/predict"
         body = {
@@ -434,7 +573,12 @@ class HfSpaceWdTaggerClient:
             ]
         }
         try:
-            resp = self._client.post(url, json=body, timeout=30.0)
+            resp = self._client.post(
+                url,
+                json=body,
+                headers=self._auth_headers(url),
+                timeout=self._timeout_for(30.0, deadline_monotonic),
+            )
         except httpx.TimeoutException as exc:
             raise self._err("HF_SPACE_TIMEOUT", "提交 Hugging Face Space 推理请求超时", 504) from exc
         except httpx.HTTPError as exc:
@@ -465,6 +609,8 @@ class HfSpaceWdTaggerClient:
         event_id: str,
         *,
         cancel_event: threading.Event | None = None,
+        deadline_monotonic: float | None = None,
+        should_cancel: Callable[[], bool] | None = None,
     ) -> list[Any]:
         url = f"{runtime_url}{api_prefix}/call/predict/{event_id}"
         current_event = ""
@@ -508,8 +654,14 @@ class HfSpaceWdTaggerClient:
                 )
             return None
 
+        last_cancel_poll = time.monotonic()
         try:
-            with self._client.stream("GET", url, timeout=self.timeout_seconds) as resp:
+            with self._client.stream(
+                "GET",
+                url,
+                headers=self._auth_headers(url),
+                timeout=self._timeout_for(self.timeout_seconds, deadline_monotonic),
+            ) as resp:
                 if resp.status_code in {401, 403}:
                     raise self._err("HF_SPACE_AUTH_FAILED", "Hugging Face Space 鉴权失败", 401)
                 if resp.status_code == 429:
@@ -523,6 +675,17 @@ class HfSpaceWdTaggerClient:
                 for line in resp.iter_lines():
                     if cancel_event is not None and cancel_event.is_set():
                         raise HfSpaceCancelled()
+                    now_mono = time.monotonic()
+                    if deadline_monotonic is not None and now_mono >= deadline_monotonic:
+                        raise self._err(
+                            "HF_SPACE_TIMEOUT",
+                            "Hugging Face Space 推理超过总时长限制，请重试或改用 Colab",
+                            504,
+                        )
+                    if should_cancel is not None and now_mono - last_cancel_poll >= 1.5:
+                        last_cancel_poll = now_mono
+                        if should_cancel():
+                            raise HfSpaceCancelled()
                     if line == "":
                         result = _flush_event()
                         if result is not None:
@@ -558,12 +721,17 @@ class HfSpaceWdTaggerClient:
         replace_underscores: bool = True,
         on_progress: Callable[[float, str], None] | None = None,
         cancel_event: threading.Event | None = None,
+        deadline_monotonic: float | None = None,
+        should_cancel: Callable[[], bool] | None = None,
     ) -> dict[str, Any]:
         started = time.monotonic()
 
         def _check_cancel() -> None:
             if cancel_event is not None and cancel_event.is_set():
                 raise HfSpaceCancelled()
+            if should_cancel is not None and should_cancel():
+                raise HfSpaceCancelled()
+            self._remaining_seconds(deadline_monotonic)
 
         def _report(progress: float, detail: str) -> None:
             if on_progress is not None:
@@ -571,23 +739,38 @@ class HfSpaceWdTaggerClient:
 
         _check_cancel()
         _report(10.0, "正在连接 Hugging Face Space…")
-        runtime_url = self.resolve_runtime_url()
+        runtime_url = self.resolve_runtime_url(deadline_monotonic=deadline_monotonic)
         _check_cancel()
-        api_prefix, _ = self._probe_info(runtime_url)
+        api_prefix, _ = self._probe_info(runtime_url, deadline_monotonic=deadline_monotonic)
         _check_cancel()
 
         _report(28.0, "正在上传图片至 Hugging Face Space…")
-        uploaded_path = self._upload_image(runtime_url, api_prefix, image_bytes)
+        uploaded_path = self._upload_image(
+            runtime_url, api_prefix, image_bytes, deadline_monotonic=deadline_monotonic
+        )
         _check_cancel()
 
         fetch_gen_floor = min(WD14_CANDIDATE_FLOOR, max(0.0, float(general_threshold)))
         fetch_char_floor = min(WD14_CANDIDATE_FLOOR, max(0.0, float(character_threshold)))
         _report(52.0, "Hugging Face Space 推理中…")
         event_id = self._call_predict(
-            runtime_url, api_prefix, uploaded_path, model_repo, fetch_gen_floor, fetch_char_floor
+            runtime_url,
+            api_prefix,
+            uploaded_path,
+            model_repo,
+            fetch_gen_floor,
+            fetch_char_floor,
+            deadline_monotonic=deadline_monotonic,
         )
         _check_cancel()
-        outputs = self._stream_result(runtime_url, api_prefix, event_id, cancel_event=cancel_event)
+        outputs = self._stream_result(
+            runtime_url,
+            api_prefix,
+            event_id,
+            cancel_event=cancel_event,
+            deadline_monotonic=deadline_monotonic,
+            should_cancel=should_cancel,
+        )
         _check_cancel()
 
         if len(outputs) < 4:
@@ -646,15 +829,16 @@ def test_hf_reverse_settings(
 ) -> dict[str, Any]:
     body = payload if isinstance(payload, dict) else {}
     existing = _load_raw_config(st, owner_id)
-    existing_secret = _extract_secret(existing)
-    existing_token = str(existing_secret.get("hf_token") or "").strip()
     existing_url = str((existing or {}).get("space_url") or "").strip()
+    existing_effective = existing_url or DEFAULT_HF_SPACE_URL
+    existing_token = _extract_bound_token(existing, existing_effective)
 
     if "space_url" in body:
         custom_url = normalize_hf_space_url(body.get("space_url"))
     else:
         custom_url = existing_url
     effective_url = custom_url or DEFAULT_HF_SPACE_URL
+    same_target = _canonical_target(effective_url) == _canonical_target(existing_effective)
 
     if body.get("clear_token"):
         token = None
@@ -664,11 +848,11 @@ def test_hf_reverse_settings(
             raise ValueError("HF Token 格式无效")
         token = candidate
     else:
-        token = existing_token or None
+        token = (existing_token or None) if same_target else None
 
     with HfSpaceWdTaggerClient(effective_url, hf_token=token, timeout_seconds=25.0, transport=transport) as client:
         result = client.test_connection()
 
-    if existing and (existing_url or DEFAULT_HF_SPACE_URL) == effective_url and (existing_token or None) == token:
+    if existing and same_target and (existing_token or None) == token:
         st.update("provider_credentials", _config_id(owner_id), {"last_checked": result["checked_at"]}, owner_id)
     return result

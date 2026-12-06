@@ -12,6 +12,8 @@ export interface ReverseFilterOptions {
   characterThreshold: number;
   generalMcut?: boolean;
   characterMcut?: boolean;
+  generalMcutThreshold?: number | null;
+  characterMcutThreshold?: number | null;
   generalFloor?: number;
   characterFloor?: number;
   keepRating: boolean;
@@ -128,18 +130,26 @@ export function evaluateReverseTags(
   let effectiveGeneralThreshold = options.generalThreshold;
   let effectiveCharacterThreshold = options.characterThreshold;
   if (options.generalMcut) {
-    const genScores = (tags || [])
-      .filter((item) => (item.category || 'general') === 'general')
-      .map((item) => item.score);
-    const computed = computeMcutThreshold(genScores, options.generalFloor ?? 0.15, 0);
-    if (computed !== null) effectiveGeneralThreshold = computed;
+    if (typeof options.generalMcutThreshold === 'number' && Number.isFinite(options.generalMcutThreshold)) {
+      effectiveGeneralThreshold = Math.max(0, Math.min(1, options.generalMcutThreshold));
+    } else {
+      const genScores = (tags || [])
+        .filter((item) => (item.category || 'general') === 'general')
+        .map((item) => item.score);
+      const computed = computeMcutThreshold(genScores, options.generalFloor ?? 0.15, 0);
+      if (computed !== null) effectiveGeneralThreshold = computed;
+    }
   }
   if (options.characterMcut) {
-    const charScores = (tags || [])
-      .filter((item) => item.category === 'character')
-      .map((item) => item.score);
-    const computed = computeMcutThreshold(charScores, options.characterFloor ?? 0.15, 0.15);
-    effectiveCharacterThreshold = computed !== null ? computed : Math.max(0.15, options.characterThreshold);
+    if (typeof options.characterMcutThreshold === 'number' && Number.isFinite(options.characterMcutThreshold)) {
+      effectiveCharacterThreshold = Math.max(0, Math.min(1, options.characterMcutThreshold));
+    } else {
+      const charScores = (tags || [])
+        .filter((item) => item.category === 'character')
+        .map((item) => item.score);
+      const computed = computeMcutThreshold(charScores, options.characterFloor ?? 0.15, 0.15);
+      effectiveCharacterThreshold = computed !== null ? computed : Math.max(0.15, options.characterThreshold);
+    }
   }
 
   for (const item of tags || []) {
@@ -271,6 +281,12 @@ export function countBlacklistMatchesInResult(
   const evaluated = evaluateReverseTags(result.tags, result.ratings, {
     generalThreshold,
     characterThreshold,
+    generalMcut: Boolean(result.general_mcut_applied),
+    characterMcut: Boolean(result.character_mcut_applied),
+    generalMcutThreshold: result.general_mcut_applied ? (result.effective_general_threshold ?? null) : null,
+    characterMcutThreshold: result.character_mcut_applied ? (result.effective_character_threshold ?? null) : null,
+    generalFloor: result.general_candidate_floor ?? result.candidate_floor ?? 0.15,
+    characterFloor: result.character_candidate_floor ?? result.candidate_floor ?? 0.15,
     keepRating,
     replaceUnderscores: true,
     blockedTagsText,

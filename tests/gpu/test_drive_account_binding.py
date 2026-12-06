@@ -296,11 +296,15 @@ def test_explicit_account_admission_checks_that_account_and_freezes_drive_accoun
     reg.bootstrap("owner-1")
     st.create("projects", "owner-1", {"title": "P1"}, record_id="p1")
 
-    # Enable a real model and workflow for admission test
+    # Enable a deterministic real text-to-image model and workflow for admission test
     models = repo.list("models", "owner-1")
-    real_model = next(m for m in models if not m.get("is_mock"))
+    real_model = next(m for m in models if m["model_id"] == "moss-image-sft")
     repo.update("models", real_model["id"], {"enabled": True}, "owner-1")
-    workflows = [w for w in repo.list("workflows", "owner-1") if w["model_id"] == real_model["model_id"]]
+    workflows = [
+        w
+        for w in repo.list("workflows", "owner-1")
+        if w["model_id"] == real_model["model_id"] and w["workflow_key"] == "moss-image-sft-t2i"
+    ]
     wf = workflows[0]
     repo.update(
         "workflows",

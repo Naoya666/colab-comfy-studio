@@ -229,6 +229,12 @@ export function ImageReverseModal({
     characterThreshold: safeCharacter,
     generalMcut,
     characterMcut,
+    generalMcutThreshold: job?.reverse_result?.general_mcut_applied
+      ? (job.reverse_result.effective_general_threshold ?? null)
+      : null,
+    characterMcutThreshold: job?.reverse_result?.character_mcut_applied
+      ? (job.reverse_result.effective_character_threshold ?? null)
+      : null,
     generalFloor: job?.reverse_result?.general_candidate_floor ?? job?.reverse_result?.candidate_floor ?? 0.15,
     characterFloor: job?.reverse_result?.character_candidate_floor ?? job?.reverse_result?.candidate_floor ?? 0.15,
     keepRating: rating,
@@ -243,7 +249,11 @@ export function ImageReverseModal({
     generalMcut,
     job?.reverse_result?.candidate_floor,
     job?.reverse_result?.character_candidate_floor,
+    job?.reverse_result?.character_mcut_applied,
+    job?.reverse_result?.effective_character_threshold,
+    job?.reverse_result?.effective_general_threshold,
     job?.reverse_result?.general_candidate_floor,
+    job?.reverse_result?.general_mcut_applied,
     manualOverrides,
     rating,
     replaceUnderscores,
@@ -269,6 +279,8 @@ export function ImageReverseModal({
         characterThreshold: next.reverse_request?.wd14_character_threshold ?? safeCharacter,
         generalMcut: Boolean(nextGenMcut),
         characterMcut: Boolean(nextCharMcut),
+        generalMcutThreshold: rev.general_mcut_applied ? (rev.effective_general_threshold ?? null) : null,
+        characterMcutThreshold: rev.character_mcut_applied ? (rev.effective_character_threshold ?? null) : null,
         generalFloor: rev.general_candidate_floor ?? rev.candidate_floor ?? 0.15,
         characterFloor: rev.character_candidate_floor ?? rev.candidate_floor ?? 0.15,
         keepRating: next.reverse_request?.wd14_keep_rating ?? rating,

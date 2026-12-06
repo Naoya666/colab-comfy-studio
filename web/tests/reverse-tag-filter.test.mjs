@@ -187,3 +187,88 @@ test('computeMcutThreshold and evaluateReverseTags support zero-compute MCut tog
   assert.equal(out.effectiveCharacterThreshold, 0.56);
   assert.equal(out.tagsText, '1girl, solo, seia (blue archive), long hair');
 });
+
+test('evaluateReverseTags preserves backend MCut threshold instead of recomputing on pruned candidates', async () => {
+  const { evaluateReverseTags, countBlacklistMatchesInResult } = await loadModules();
+  // Backend computed MCut on [0.33, 0.18, 0.18, 0.01] -> threshold 0.095, pruned 0.01, floor 0.095.
+  // Recomputing MCut on pruned [0.33, 0.18, 0.18] + floor 0.095 would wrongly jump to 0.255 (1 tag).
+  const prunedTags = [
+    { raw_tag: 't1', tag: 't1', category: 'general', score: 0.33 },
+    { raw_tag: 't2', tag: 't2', category: 'general', score: 0.18 },
+    { raw_tag: 'watermark', tag: 'watermark', category: 'general', score: 0.18 },
+  ];
+
+  const preserved = evaluateReverseTags(prunedTags, [], {
+    generalThreshold: 0.35,
+    characterThreshold: 0.85,
+    generalMcut: true,
+    characterMcut: false,
+    generalMcutThreshold: 0.095,
+    characterMcutThreshold: null,
+    generalFloor: 0.095,
+    characterFloor: 0.15,
+    keepRating: false,
+    replaceUnderscores: true,
+    blockedTagsText: '',
+    blacklistEnabled: false,
+    manualOverrides: {},
+  });
+  assert.equal(preserved.effectiveGeneralThreshold, 0.095);
+  assert.equal(preserved.tagsText, 't1, t2, watermark');
+
+  // With blacklist enabled, backend MCut threshold is still respected while filtering blocked tags.
+  const filtered = evaluateReverseTags(prunedTags, [], {
+    generalThreshold: 0.35,
+    characterThreshold: 0.85,
+    generalMcut: true,
+    characterMcut: false,
+    generalMcutThreshold: 0.095,
+    characterMcutThreshold: null,
+    generalFloor: 0.095,
+    characterFloor: 0.15,
+    keepRating: false,
+    replaceUnderscores: true,
+    blockedTagsText: 'watermark',
+    blacklistEnabled: true,
+    manualOverrides: {},
+  });
+  assert.equal(filtered.effectiveGeneralThreshold, 0.095);
+  assert.equal(filtered.tagsText, 't1, t2');
+  assert.equal(filtered.autoFilteredCount, 1);
+
+  // Turning MCut off uses manual slider threshold.
+  const manual = evaluateReverseTags(prunedTags, [], {
+    generalThreshold: 0.25,
+    characterThreshold: 0.85,
+    generalMcut: false,
+    characterMcut: false,
+    generalMcutThreshold: 0.095,
+    characterMcutThreshold: null,
+    generalFloor: 0.095,
+    characterFloor: 0.15,
+    keepRating: false,
+    replaceUnderscores: true,
+    blockedTagsText: '',
+    blacklistEnabled: false,
+    manualOverrides: {},
+  });
+  assert.equal(manual.effectiveGeneralThreshold, 0.25);
+  assert.equal(manual.tagsText, 't1');
+
+  // History diff count also respects saved backend MCut threshold.
+  const diffCount = countBlacklistMatchesInResult(
+    {
+      format: 'tags',
+      prompt_text: 't1, t2, watermark',
+      tags: prunedTags,
+      general_mcut_applied: true,
+      effective_general_threshold: 0.095,
+      general_candidate_floor: 0.095,
+    },
+    0.35,
+    0.85,
+    false,
+    'watermark',
+  );
+  assert.equal(diffCount, 1);
+});

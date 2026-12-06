@@ -170,7 +170,7 @@ _part = _root / ({filename!r} + ".partial")
 _expected_size = {total_size!r}
 _expected_sha = {sha_norm!r}
 _offset = {offset!r}
-if _offset == 0 and _final.is_file() and not _final.is_symlink() and _final.stat().st_size == _expected_size:
+if _final.is_file() and not _final.is_symlink() and _final.stat().st_size == _expected_size:
     with _final.open("rb") as _fh:
         if _hl.file_digest(_fh, "sha256").hexdigest() == _expected_sha:
             print(_json.dumps({{"ok": True, "already_staged": True}}))

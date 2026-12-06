@@ -758,6 +758,7 @@ def real_smoke(
         "spec": copy.deepcopy(body["spec"]),
         "retain_after_smoke": retain_after_smoke,
         "requested_instance_id": requested_instance_id,
+        **({"preserve_original_images": preserve_original} if preserve_original is not None else {}),
         "execution_policy": {
             "provider": "colab",
             "account_id": account_id,

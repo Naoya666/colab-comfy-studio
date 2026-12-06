@@ -100,6 +100,10 @@ export function HfReverseSettings({ canEdit }: { canEdit: boolean }) {
   }
 
   const hasCustomOrToken = Boolean(saved?.is_custom_space || saved?.hf_token_configured);
+  const targetChanged = Boolean(
+    saved
+    && (spaceUrl.trim() || saved.default_space_url) !== (saved.space_url || saved.default_space_url),
+  );
 
   return (
     <Card
@@ -139,7 +143,11 @@ export function HfReverseSettings({ canEdit }: { canEdit: boolean }) {
             autoComplete="new-password"
             placeholder={
               saved?.hf_token_configured
-                ? `已配置（${saved.hf_token_hint || '****'}），留空保持不变`
+                ? (
+                  targetChanged
+                    ? '已变更 Space 地址：请重新填写目标 Token，或勾选下方清除旧 Token'
+                    : `已配置（${saved.hf_token_hint || '****'}），留空保持不变`
+                )
                 : 'hf_...（访问私有 Space 或缓解限流时选填）'
             }
             value={tokenInput}
