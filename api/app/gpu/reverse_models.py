@@ -7,7 +7,14 @@ from __future__ import annotations
 from urllib.parse import quote
 
 VRAM_GB = {"T4": 15, "L4": 22, "A100": 40, "G4": 24, "H100": 80}
-WD14_DEFAULTS = {"general": 0.35, "character": 0.85, "keep_rating": False, "replace_underscores": True}
+WD14_DEFAULTS = {
+    "general": 0.35,
+    "character": 0.85,
+    "general_mcut": False,
+    "character_mcut": False,
+    "keep_rating": False,
+    "replace_underscores": True,
+}
 WD14_CANDIDATE_FLOOR = 0.15
 WD14_MAX_CHARACTER_CANDIDATES = 50
 WD14_MAX_GENERAL_CANDIDATES = 200
@@ -42,6 +49,7 @@ def artifact(repo_id, revision, filename, expected_bytes, sha256):
 def wd14(label, repo, revision, size, checksum):
     return {
         "label": label, "family": "wd14", "engine": "onnx_wd14", "min_compute": "cpu", "min_vram_gb": 0,
+        "hf_repo_id": repo,
         "output_styles": ["danbooru_tags"],
         "artifacts": [
             artifact(repo, revision, "model.onnx", size, checksum),
@@ -159,3 +167,158 @@ def combine_prompt_parts(first, second):
         clean_b = b.lstrip(",，、;； \t\r\n")
         return f"{a}, {clean_b}" if clean_b else a
     return f"{a}, {b}"
+
+
+def mcut_threshold(scores, *, floor=None, min_threshold=0.0):
+    """Compute Maximum Cut (MCut) adaptive threshold (Largeron et al., 2012).
+
+    ``floor`` may be provided as a tight lower-bound sentinel when ``scores``
+    only contains candidates above a fetch cutoff (e.g. from HF Space).
+    Returns a float clamped to ``[min_threshold, 1.0]``, or ``None`` if no
+    valid scores exist.
+    """
+    valid = sorted(
+        (max(0.0, min(1.0, float(val))) for val in scores if isinstance(val, (int, float)) and not isinstance(val, bool)),
+        reverse=True,
+    )
+    if not valid:
+        return None
+    seq = list(valid)
+    if floor is not None and isinstance(floor, (int, float)) and not isinstance(floor, bool):
+        bound = max(0.0, min(1.0, float(floor)))
+        if seq[-1] > bound:
+            seq.append(bound)
+    if len(seq) < 2:
+        return round(max(float(min_threshold), min(1.0, seq[0])), 5)
+    best_idx = 0
+    best_diff = -1.0
+    for idx in range(len(seq) - 1):
+        diff = seq[idx] - seq[idx + 1]
+        if diff > best_diff:
+            best_diff = diff
+            best_idx = idx
+    thresh = (seq[best_idx] + seq[best_idx + 1]) / 2.0
+    return round(max(float(min_threshold), min(1.0, thresh)), 5)
+
+
+def select_wd14_tags(labels, probabilities, params, *, general_prob_floor=None, character_prob_floor=None):
+    """Select WD14 ratings, character tags, and general tags with optional MCut.
+
+    Shared by the isolated Colab ONNX worker (full probability vector) and the
+    HF Space client (candidate probability vector with tight floor sentinels).
+    """
+    general_thresh = float(params.get("general", WD14_DEFAULTS["general"]))
+    char_thresh = float(params.get("character", WD14_DEFAULTS["character"]))
+    general_mcut = bool(params.get("general_mcut", False))
+    char_mcut = bool(params.get("character_mcut", False))
+    keep_rating = bool(params.get("keep_rating", WD14_DEFAULTS["keep_rating"]))
+    replace_us = bool(params.get("replace_underscores", WD14_DEFAULTS["replace_underscores"]))
+
+    pairs = list(zip(labels, probabilities))
+    if general_mcut:
+        gen_scores = [float(score) for label, score in pairs if str(label["category"]) == "0"]
+        computed_gen = mcut_threshold(gen_scores, floor=general_prob_floor, min_threshold=0.0)
+        if computed_gen is not None:
+            general_thresh = computed_gen
+    if char_mcut:
+        char_scores = [float(score) for label, score in pairs if str(label["category"]) == "4"]
+        computed_char = mcut_threshold(char_scores, floor=character_prob_floor, min_threshold=WD14_CANDIDATE_FLOOR)
+        if computed_char is not None:
+            char_thresh = computed_char
+        else:
+            char_thresh = max(WD14_CANDIDATE_FLOOR, char_thresh)
+
+    char_collect_floor = min(WD14_CANDIDATE_FLOOR, char_thresh)
+    gen_collect_floor = min(WD14_CANDIDATE_FLOOR, general_thresh)
+    if character_prob_floor is not None:
+        char_collect_floor = max(char_collect_floor, float(character_prob_floor))
+    if general_prob_floor is not None:
+        gen_collect_floor = max(gen_collect_floor, float(general_prob_floor))
+
+    ratings = []
+    default_matched = []
+    char_matched = []
+    char_extra = []
+    gen_matched = []
+    gen_extra = []
+
+    for label, score in pairs:
+        category = str(label["category"])
+        name = label["name"]
+        display = name.replace("_", " ") if replace_us else name
+        raw_score = float(score)
+        rounded = round(raw_score, 5)
+        if category == "9":
+            ratings.append({"raw_tag": name, "tag": display, "score": rounded})
+            if keep_rating and raw_score >= general_thresh:
+                default_matched.append((raw_score, display))
+        elif category == "4":
+            entry = {"raw_tag": name, "tag": display, "category": "character", "score": rounded}
+            if raw_score >= char_thresh:
+                default_matched.append((raw_score, display))
+                char_matched.append((raw_score, entry))
+            elif raw_score >= char_collect_floor:
+                char_extra.append((raw_score, entry))
+        elif category == "0":
+            entry = {"raw_tag": name, "tag": display, "category": "general", "score": rounded}
+            if raw_score >= general_thresh:
+                default_matched.append((raw_score, display))
+                gen_matched.append((raw_score, entry))
+            elif raw_score >= gen_collect_floor:
+                gen_extra.append((raw_score, entry))
+
+    ratings.sort(key=lambda item: item["score"], reverse=True)
+    default_matched.sort(key=lambda item: item[0], reverse=True)
+    char_matched = [entry for _, entry in sorted(char_matched, key=lambda item: item[0], reverse=True)]
+    char_extra = [entry for _, entry in sorted(char_extra, key=lambda item: item[0], reverse=True)]
+    gen_matched = [entry for _, entry in sorted(gen_matched, key=lambda item: item[0], reverse=True)]
+    gen_extra = [entry for _, entry in sorted(gen_extra, key=lambda item: item[0], reverse=True)]
+
+    max_total = WD14_MAX_TOTAL_CANDIDATES
+    max_char = WD14_MAX_CHARACTER_CANDIDATES
+    max_gen = WD14_MAX_GENERAL_CANDIDATES
+
+    if len(char_matched) + len(gen_matched) <= max_total:
+        rem_total = max_total - len(char_matched) - len(gen_matched)
+        rem_char = max(0, max_char - len(char_matched))
+        rem_gen = max(0, max_gen - len(gen_matched))
+        kept_char_extra = char_extra[:min(rem_char, rem_total)]
+        rem_total -= len(kept_char_extra)
+        kept_gen_extra = gen_extra[:min(rem_gen, rem_total)]
+        kept_char = char_matched + kept_char_extra
+        kept_gen = gen_matched + kept_gen_extra
+    else:
+        char_reserve = min(len(char_matched), max_char)
+        gen_take = min(len(gen_matched), max_total - char_reserve)
+        char_take = min(len(char_matched), max_total - gen_take)
+        kept_char = char_matched[:char_take]
+        kept_gen = gen_matched[:gen_take]
+
+    char_truncated = len(kept_char) < (len(char_matched) + len(char_extra))
+    gen_truncated = len(kept_gen) < (len(gen_matched) + len(gen_extra))
+    candidates_truncated = char_truncated or gen_truncated
+    character_candidate_floor = (
+        kept_char[-1]["score"] if (char_truncated and kept_char)
+        else (round(char_thresh, 5) if char_truncated else round(char_collect_floor, 5))
+    )
+    general_candidate_floor = (
+        kept_gen[-1]["score"] if (gen_truncated and kept_gen)
+        else (round(general_thresh, 5) if gen_truncated else round(gen_collect_floor, 5))
+    )
+    candidate_floor = round(max(general_candidate_floor, character_candidate_floor), 5)
+    combined_tags = sorted(kept_char + kept_gen, key=lambda item: item["score"], reverse=True)
+    default_text = ", ".join(tag for _, tag in default_matched)
+    return {
+        "tags_text": default_text,
+        "ratings": ratings,
+        "tags": combined_tags,
+        "candidate_floor": candidate_floor,
+        "general_candidate_floor": general_candidate_floor,
+        "character_candidate_floor": character_candidate_floor,
+        "candidates_truncated": candidates_truncated,
+        "empty_at_threshold": len(default_matched) == 0,
+        "effective_general_threshold": round(general_thresh, 5),
+        "effective_character_threshold": round(char_thresh, 5),
+        "general_mcut_applied": general_mcut,
+        "character_mcut_applied": char_mcut,
+    }

@@ -23,6 +23,7 @@ import { CreationOutputTransportSettings } from '../components/CreationOutputTra
 import { AllocationRetrySettings } from '../components/AllocationRetrySettings';
 import { TelegramSettings } from '../components/TelegramSettings';
 import { ImgBedSettings } from '../components/ImgBedSettings';
+import { HfReverseSettings } from '../components/HfReverseSettings';
 import { Card, Segmented } from '../components/ui';
 import { applyTheme, readStoredTheme, type ThemeMode } from '../lib/theme';
 import styles from '../gpu.module.css';
@@ -52,9 +53,9 @@ const SETTINGS_NAV_ITEMS: readonly SettingsNavItem[] = [
   },
   {
     id: 'integrations',
-    label: '通知与图床',
-    shortLabel: '通知图床',
-    description: '配置 Telegram 运行推送通知与外部图床托管服务。',
+    label: '通知与外部服务',
+    shortLabel: '外部服务',
+    description: '配置 Telegram 运行推送通知、外部图床托管与 HF Space 云端反推服务。',
     icon: Bell,
   },
   {
@@ -343,6 +344,7 @@ export function SettingsPanel({
             >
               <TelegramSettings canEdit={canEditGuard} compact={!desktop} />
               <ImgBedSettings canEdit={canEditGuard} />
+              <HfReverseSettings canEdit={canEditGuard} />
             </div>
           )}
 

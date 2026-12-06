@@ -5,7 +5,7 @@ import {
   deleteReverseStage, formatReverseModelLabel, formatReverseStyleLabel, getGpuJob, getReferenceAssets,
   getReverseCatalog, previewReverseJob, reverseJobThumbnailUrl, stageReverseImage,
   type GalleryAsset, type GpuJob, type Provider, type ReverseBinding, type ReverseCatalog, type ReversePreview,
-  type ReverseSelection, type ReverseStage, type ReverseStyle, type ReverseSubmission, type ReverseTarget,
+  type ReverseProvider, type ReverseSelection, type ReverseStage, type ReverseStyle, type ReverseSubmission, type ReverseTarget,
 } from '../lib/gpu-api';
 import { cancelGpuJob } from '../lib/gpu-api';
 import { formatAllocationRetryHeadline, formatRetrySpec } from '../lib/allocation-retry-copy';
@@ -40,6 +40,7 @@ const NATURAL_LANGUAGE_STYLES: ReverseStyle[] = ['english_detailed', 'english_co
 
 function specName(spec?: ReverseTarget['effective_spec'] | null) {
   if (!spec) return '';
+  if (spec.variant === 'VARIANT_CLOUD' || spec.accelerator === 'HF_SPACE') return 'HF Space 云端';
   if (spec.variant === 'VARIANT_CPU') return 'CPU';
   const accel = String(spec.accelerator || '').toUpperCase();
   const isHighMem = spec.shape === 'SHAPE_HIGHMEM' && !HIGH_MEM_ONLY_ACCELERATORS.has(accel);
@@ -47,6 +48,7 @@ function specName(spec?: ReverseTarget['effective_spec'] | null) {
 }
 
 function targetKey(target: ReverseTarget) {
+  if (target.target_mode === 'hf_space') return 'hf_space';
   return target.target_instance_id || 'new';
 }
 
@@ -112,7 +114,7 @@ export function ImageReverseModal({
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [catalog, setCatalog] = useState<ReverseCatalog | null>(null);
-  const [provider, setProvider] = useState<Provider>(realEnabled ? initialProvider : 'mock');
+  const [provider, setProvider] = useState<ReverseProvider>(realEnabled ? initialProvider : 'mock');
   const [account, setAccount] = useState(initialAccount || '');
   const [accountStrategy, setAccountStrategy] = useState<AccountSelectionStrategy>(
     () => normalizeAccountStrategy(initialAccountStrategy, DEFAULT_GPU_ACCOUNT_STRATEGY),
@@ -141,6 +143,12 @@ export function ImageReverseModal({
     initialJob?.reverse_request?.wd14_character_threshold != null
       ? String(initialJob.reverse_request.wd14_character_threshold)
       : '0.85',
+  );
+  const [generalMcut, setGeneralMcut] = useState(() =>
+    initialJob?.reverse_request?.wd14_general_mcut ?? false,
+  );
+  const [characterMcut, setCharacterMcut] = useState(() =>
+    initialJob?.reverse_request?.wd14_character_mcut ?? false,
   );
   const [rating, setRating] = useState(() =>
     initialJob?.reverse_request?.wd14_keep_rating ?? false,
@@ -219,12 +227,29 @@ export function ImageReverseModal({
   const currentFilterOptions = useMemo<ReverseFilterOptions>(() => ({
     generalThreshold: safeGeneral,
     characterThreshold: safeCharacter,
+    generalMcut,
+    characterMcut,
+    generalFloor: job?.reverse_result?.general_candidate_floor ?? job?.reverse_result?.candidate_floor ?? 0.15,
+    characterFloor: job?.reverse_result?.character_candidate_floor ?? job?.reverse_result?.candidate_floor ?? 0.15,
     keepRating: rating,
     replaceUnderscores,
     blockedTagsText,
     blacklistEnabled,
     manualOverrides,
-  }), [blockedTagsText, blacklistEnabled, manualOverrides, rating, replaceUnderscores, safeCharacter, safeGeneral]);
+  }), [
+    blockedTagsText,
+    blacklistEnabled,
+    characterMcut,
+    generalMcut,
+    job?.reverse_result?.candidate_floor,
+    job?.reverse_result?.character_candidate_floor,
+    job?.reverse_result?.general_candidate_floor,
+    manualOverrides,
+    rating,
+    replaceUnderscores,
+    safeCharacter,
+    safeGeneral,
+  ]);
 
   const applyCompletedJobResult = useRef<(next: GpuJob) => void>(() => {});
   applyCompletedJobResult.current = (next: GpuJob) => {
@@ -232,12 +257,20 @@ export function ImageReverseModal({
     if (!rev) return;
     setManualOverrides({});
     setTextDirty(false);
+    const nextGenMcut = next.reverse_request?.wd14_general_mcut ?? generalMcut;
+    const nextCharMcut = next.reverse_request?.wd14_character_mcut ?? characterMcut;
+    setGeneralMcut(Boolean(nextGenMcut));
+    setCharacterMcut(Boolean(nextCharMcut));
     const hasStructuredWd14 = Boolean(rev.tags && rev.tags.length > 0);
     const dual = rev.format === 'dual' || (rev.caption_text != null && rev.tags_text != null);
     if (hasStructuredWd14 && !rev.candidates_truncated) {
       const evaluated = evaluateReverseTags(rev.tags, rev.ratings, {
         generalThreshold: next.reverse_request?.wd14_general_threshold ?? safeGeneral,
         characterThreshold: next.reverse_request?.wd14_character_threshold ?? safeCharacter,
+        generalMcut: Boolean(nextGenMcut),
+        characterMcut: Boolean(nextCharMcut),
+        generalFloor: rev.general_candidate_floor ?? rev.candidate_floor ?? 0.15,
+        characterFloor: rev.character_candidate_floor ?? rev.candidate_floor ?? 0.15,
         keepRating: next.reverse_request?.wd14_keep_rating ?? rating,
         replaceUnderscores: next.reverse_request?.wd14_replace_underscores ?? replaceUnderscores,
         blockedTagsText,
@@ -310,6 +343,15 @@ export function ImageReverseModal({
   const tagModel = effectiveTagModelKey ? catalog?.models.find((item) => item.model_key === effectiveTagModelKey) : undefined;
   const usesWd14 = model?.family === 'wd14' || tagModel?.family === 'wd14';
   const usesVlm = Boolean(model && model.family !== 'wd14');
+  const canUseHfSpace = Boolean(reverseMode === 'single' && model?.family === 'wd14');
+  const isHfSpace = provider === 'hf_space';
+
+  useEffect(() => {
+    if (provider === 'hf_space' && model && !canUseHfSpace) {
+      setProvider(realEnabled ? 'colab' : 'mock');
+      setSpecIndex('');
+    }
+  }, [canUseHfSpace, model, provider, realEnabled]);
   const requiredModelKeys = effectiveTagModelKey && effectiveTagModelKey !== effectiveModelKey
     ? [effectiveModelKey, effectiveTagModelKey]
     : [effectiveModelKey];
@@ -417,6 +459,20 @@ export function ImageReverseModal({
     const parsed = Number(nextVal);
     if (hasWd14Tags && Number.isFinite(parsed)) {
       syncFilteredText({ ...currentFilterOptions, characterThreshold: Math.max(0, Math.min(1, parsed)) });
+    }
+  }
+
+  function updateGeneralMcut(nextVal: boolean) {
+    setGeneralMcut(nextVal);
+    if (hasWd14Tags) {
+      syncFilteredText({ ...currentFilterOptions, generalMcut: nextVal });
+    }
+  }
+
+  function updateCharacterMcut(nextVal: boolean) {
+    setCharacterMcut(nextVal);
+    if (hasWd14Tags) {
+      syncFilteredText({ ...currentFilterOptions, characterMcut: nextVal });
     }
   }
 
@@ -556,20 +612,33 @@ export function ImageReverseModal({
 
   async function loadPreview() {
     if (!stage || busy || !model) return;
-    const validMinutes = (value: number) => Number.isSafeInteger(value) && value >= 1;
-    if (!validMinutes(selection.retain_idle_minutes) || !validMinutes(selection.max_runtime_minutes)) {
-      setError('空闲保留时间和运行时长应为至少 1 分钟的整数');
-      return;
+    if (!isHfSpace) {
+      const validMinutes = (value: number) => Number.isSafeInteger(value) && value >= 1;
+      if (!validMinutes(selection.retain_idle_minutes) || !validMinutes(selection.max_runtime_minutes)) {
+        setError('空闲保留时间和运行时长应为至少 1 分钟的整数');
+        return;
+      }
     }
-    if (usesWd14 && [general, character].some((value) => !value.trim() || !(Number(value) >= 0 && Number(value) <= 1))) {
-      setError('阈值必须在 0 到 1 之间');
-      return;
+    if (usesWd14) {
+      const checkVals = [
+        ...(generalMcut ? [] : [general]),
+        ...(characterMcut ? [] : [character]),
+      ];
+      if (checkVals.some((value) => !value.trim() || !(Number(value) >= 0 && Number(value) <= 1))) {
+        setError('阈值必须在 0 到 1 之间');
+        return;
+      }
     }
     setBusy('preview');
     setError('');
     try {
-      setPreview(await previewReverseJob({ ...selection, project_id: projectId }));
-      setSelected('');
+      const next = await previewReverseJob({
+        ...selection,
+        ...(isHfSpace ? { compute_spec: null, account_id: null } : {}),
+        project_id: projectId,
+      });
+      setPreview(next);
+      setSelected(next.create_new.target_mode === 'hf_space' && next.create_new.selectable ? targetKey(next.create_new) : '');
       setShortening(false);
     } catch (cause) { setError(apiMessage(cause)); }
     finally { setBusy(''); }
@@ -578,14 +647,20 @@ export function ImageReverseModal({
   async function submit() {
     if (!target?.selectable || !stage || busy || (target.will_shorten_lifetime && !shortening)) return;
     const body: ReverseSubmission = {
-      ...selection, project_id: projectId, staged_image_id: stage.staged_image_id,
+      ...selection,
+      ...(isHfSpace ? { compute_spec: null, account_id: null } : {}),
+      project_id: projectId, staged_image_id: stage.staged_image_id,
       target_mode: target.target_mode, target_instance_id: target.target_instance_id || null,
       confirm_lifetime_shortening: shortening, output_style: currentStyle,
       ...(currentStyle === 'workflow_json' && workflow ? {
         workflow_id: workflow.workflow_id, workflow_version: workflow.workflow_version,
       } : {}),
-      extra_instruction: usesVlm ? extra : '', wd14_general_threshold: Number(general),
-      wd14_character_threshold: Number(character), wd14_keep_rating: rating, wd14_replace_underscores: replaceUnderscores,
+      extra_instruction: usesVlm ? extra : '',
+      wd14_general_threshold: safeGeneral,
+      wd14_character_threshold: safeCharacter,
+      wd14_general_mcut: generalMcut,
+      wd14_character_mcut: characterMcut,
+      wd14_keep_rating: rating, wd14_replace_underscores: replaceUnderscores,
     };
     if (!pending.current || JSON.stringify(pending.current.body) !== JSON.stringify(body)) {
       pending.current = { key: keyId(), body };
@@ -783,14 +858,45 @@ export function ImageReverseModal({
         </>}
 
         {usesWd14 && <details className="foldable">
-          <summary>WD14 标签阈值与自动过滤</summary>
+          <summary>WD14 标签阈值与自动过滤{(generalMcut || characterMcut) ? ' · MCut 自适应' : ''}</summary>
           <div className={`foldContent ${styles.stack}`}>
             <div className={styles.reverseGrid}>
-              <label className="field">通用阈值<input type="number" min="0" max="1" step="0.01" value={general} onChange={(e) => setGeneral(e.target.value)} /></label>
-              <label className="field">角色阈值<input type="number" min="0" max="1" step="0.01" value={character} onChange={(e) => setCharacter(e.target.value)} /></label>
+              <label className="field">通用阈值{generalMcut ? '（MCut 自动）' : ''}
+                <input
+                  type="number"
+                  min="0"
+                  max="1"
+                  step="0.01"
+                  value={general}
+                  disabled={generalMcut}
+                  onChange={(e) => setGeneral(e.target.value)}
+                />
+              </label>
+              <label className="field">角色阈值{characterMcut ? '（MCut 自动）' : ''}
+                <input
+                  type="number"
+                  min="0"
+                  max="1"
+                  step="0.01"
+                  value={character}
+                  disabled={characterMcut}
+                  onChange={(e) => setCharacter(e.target.value)}
+                />
+              </label>
+              <label className={styles.checkRow}>
+                <input type="checkbox" checked={generalMcut} onChange={(e) => setGeneralMcut(e.target.checked)} />
+                通用标签 MCut 自适应阈值
+              </label>
+              <label className={styles.checkRow}>
+                <input type="checkbox" checked={characterMcut} onChange={(e) => setCharacterMcut(e.target.checked)} />
+                角色标签 MCut 自适应阈值
+              </label>
               <label className={styles.checkRow}><input type="checkbox" checked={rating} onChange={(e) => setRating(e.target.checked)} />保留评分标签</label>
               <label className={styles.checkRow}><input type="checkbox" checked={replaceUnderscores} onChange={(e) => setReplaceUnderscores(e.target.checked)} />下划线换为空格</label>
             </div>
+            {(generalMcut || characterMcut) && (
+              <p className="muted small">MCut 会按预测概率的最大落差自动计算截断阈值（角色 MCut 保底 0.15），出结果后仍可零算力随时开关或改回手动滑块。</p>
+            )}
             <div className={styles.stack}>
               <div className={styles.reverseBlacklistHeader}>
                 <span className="small">自动过滤标签（结果页可零算力随时开关）</span>
@@ -815,13 +921,58 @@ export function ImageReverseModal({
           <textarea maxLength={500} rows={2} value={extra} onChange={(e) => setExtra(e.target.value)} />
         </label>}
 
+        {canUseHfSpace && (
+          <div className={styles.segmented} role="tablist" aria-label="WD14 执行方式">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={!isHfSpace}
+              data-active={!isHfSpace}
+              onClick={() => {
+                if (isHfSpace) {
+                  setProvider(realEnabled ? 'colab' : 'mock');
+                  setSpecIndex('');
+                }
+              }}
+            >
+              {realEnabled ? '自部署（Colab）' : '离线模拟'}
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={isHfSpace}
+              data-active={isHfSpace}
+              onClick={() => {
+                setProvider('hf_space');
+                setSpecIndex('');
+              }}
+            >
+              云端免费（HF Space · 免开 CPU）
+            </button>
+          </div>
+        )}
+
+        {isHfSpace ? (
+          <div className={styles.reverseNotice}>
+            <span className="small">
+              当前 Space：<code>{catalog?.hf_space?.effective_space_url || 'https://huggingface.co/spaces/SmilingWolf/wd-tagger'}</code>
+              {catalog?.hf_space?.hf_token_configured ? '（已配置 HF Token）' : ''}
+            </span>
+            <span className="muted small">
+              无需启动 Colab 实例（0 CU）。图片将发送至外部 Hugging Face Space 推理，请勿上传私密或敏感图片；可在「设置 → 通知与外部服务」中自定义 Space 地址或 HF Token。
+            </span>
+          </div>
+        ) : (
         <details className="foldable">
-          <summary>算力与保留 · {provider === 'mock' ? '离线模拟' : `Colab · ${selectedAccountLabel}`}{chosenSpec ? ` · ${specName(chosenSpec.key)}${provider === 'colab' && chosenSpec.hourly_rate != null ? `（${chosenSpec.hourly_rate.toFixed(2)} CU/h）` : ''}` : ''} · {idle} 分钟</summary>
+          <summary>
+            算力与保留 · {provider === 'mock' ? '离线模拟' : `Colab · ${selectedAccountLabel}`}{chosenSpec ? ` · ${specName(chosenSpec.key)}${provider === 'colab' && chosenSpec.hourly_rate != null ? `（${chosenSpec.hourly_rate.toFixed(2)} CU/h）` : ''}` : ''} · {idle} 分钟
+          </summary>
           <div className={`foldContent ${styles.reverseGrid}`}>
             <label className="field">运行方式
-              <select value={provider} onChange={(e) => { setProvider(e.target.value as Provider); setSpecIndex(''); }}>
-                <option value="mock">离线模拟</option>
+              <select value={provider} onChange={(e) => { setProvider(e.target.value as ReverseProvider); setSpecIndex(''); }}>
+                {canUseHfSpace && <option value="hf_space">云端免费（HF Space · 免开 CPU）</option>}
                 {realEnabled && <option value="colab">Colab</option>}
+                <option value="mock">离线模拟</option>
               </select>
             </label>
             <label className="field">新建规格
@@ -873,6 +1024,7 @@ export function ImageReverseModal({
           </div>
           <p className="muted small">保留设置只作用于创作域实例。借用原生实例沿用原保留时间。</p>
         </details>
+        )}
         {catalog?.spec_error && <p className="muted small">{catalog.spec_error}</p>}
         <button className="button" type="button" disabled={!stage || !model || Boolean(busy)} onClick={() => void loadPreview()}>
           {busy === 'preview' ? '正在检查可用实例…' : '开始反推'}
@@ -886,8 +1038,17 @@ export function ImageReverseModal({
             <input type="radio" name="reverse-target" checked={selected === targetKey(option)}
               disabled={!option.selectable || Boolean(busy)} onChange={() => { setSelected(targetKey(option)); setShortening(false); }} />
             <span>
-              <strong>{option.target_mode === 'create_new' ? '新建所选规格' : (option.instance_label || '复用实例')} · {specName(option.effective_spec) || '未选规格'}</strong>
-              <span className="muted small">{[
+              <strong>
+                {option.target_mode === 'hf_space'
+                  ? '云端免费（HF Space） · 0 CU 免开机'
+                  : `${option.target_mode === 'create_new' ? '新建所选规格' : (option.instance_label || '复用实例')} · ${specName(option.effective_spec) || '未选规格'}`}
+              </strong>
+              <span className="muted small">{option.target_mode === 'hf_space' ? [
+                option.is_custom_space ? '自定义 Space' : '官方默认 Space',
+                option.space_url,
+                option.hf_token_configured ? '已配置 HF Token' : '',
+                '0.00 CU',
+              ].filter(Boolean).join(' · ') : [
                 option.instance_pool === 'native' ? '原生域' : '创作域',
                 option.spec_relation && RELATIONS[option.spec_relation], option.cached_model_hit && '模型已缓存',
                 option.hourly_rate != null && `${option.hourly_rate.toFixed(2)} CU/小时${formatRateOptionSuffix(option) ? `（${formatRateOptionSuffix(option)}）` : ''}`,
@@ -957,6 +1118,26 @@ export function ImageReverseModal({
           <span className="muted small">关闭弹窗后可在任务页查看进度。</span>
         </div>}
         {job.error_message && <p role="alert" className="status error">{job.error_message}</p>}
+        {!active && job.state === 'failed' && job.provider === 'hf_space' && (
+          <div className={styles.reverseActions}>
+            <button
+              type="button"
+              className="button secondary small"
+              onClick={() => {
+                setJob(null);
+                setPreview(null);
+                setStage(null);
+                stageRef.current = null;
+                bound.current = false;
+                setError('');
+                setProvider(realEnabled ? 'colab' : 'mock');
+                setNotice('已切换为自部署模式，请重新选择图片后提交。');
+              }}
+            >
+              改用 {realEnabled ? 'Colab' : '本地模拟'} 重试
+            </button>
+          </div>
+        )}
       </>}
 
       {hasResult && (
@@ -1011,6 +1192,12 @@ export function ImageReverseModal({
                   <>
                     <dt>模型</dt><dd>{formatReverseModelLabel(job.reverse_request)}</dd>
                     <dt>风格</dt><dd>{formatReverseStyleLabel(job.reverse_request)}</dd>
+                    {(job.provider === 'hf_space' || job.reverse_request.target_mode === 'hf_space') && (
+                      <>
+                        <dt>运行方式</dt>
+                        <dd>HF Space 云端（0 CU{job.reverse_request.hf_space_custom ? ' · 自定义' : ''}）</dd>
+                      </>
+                    )}
                     {reverseResult?.inference_seconds != null && (
                       <>
                         <dt>推理耗时</dt><dd>{formatDuration(reverseResult.inference_seconds)}</dd>
@@ -1052,8 +1239,12 @@ export function ImageReverseModal({
 
                     <label className={styles.reverseSliderField}>
                       <span className={styles.reverseSliderHead}>
-                        <span>通用阈值</span>
-                        <strong>{clampThreshold(safeGeneral, bounds.generalFloor).toFixed(2)}</strong>
+                        <span>通用阈值{generalMcut ? '（MCut）' : ''}</span>
+                        <strong>
+                          {(generalMcut && evaluated
+                            ? evaluated.effectiveGeneralThreshold
+                            : clampThreshold(safeGeneral, bounds.generalFloor)).toFixed(2)}
+                        </strong>
                       </span>
                       <input
                         type="range"
@@ -1061,15 +1252,31 @@ export function ImageReverseModal({
                         min={bounds.generalFloor}
                         max={1}
                         step={0.01}
-                        value={clampThreshold(safeGeneral, bounds.generalFloor)}
+                        disabled={generalMcut}
+                        value={clampThreshold(
+                          generalMcut && evaluated ? evaluated.effectiveGeneralThreshold : safeGeneral,
+                          bounds.generalFloor,
+                        )}
                         onChange={(e) => updateGeneralThreshold(e.target.value)}
                       />
+                    </label>
+                    <label className={styles.checkRow}>
+                      <input
+                        type="checkbox"
+                        checked={generalMcut}
+                        onChange={(e) => updateGeneralMcut(e.target.checked)}
+                      />
+                      通用标签 MCut 自适应
                     </label>
 
                     <label className={styles.reverseSliderField}>
                       <span className={styles.reverseSliderHead}>
-                        <span>角色阈值</span>
-                        <strong>{clampThreshold(safeCharacter, bounds.characterFloor).toFixed(2)}</strong>
+                        <span>角色阈值{characterMcut ? '（MCut）' : ''}</span>
+                        <strong>
+                          {(characterMcut && evaluated
+                            ? evaluated.effectiveCharacterThreshold
+                            : clampThreshold(safeCharacter, bounds.characterFloor)).toFixed(2)}
+                        </strong>
                       </span>
                       <input
                         type="range"
@@ -1077,9 +1284,21 @@ export function ImageReverseModal({
                         min={bounds.characterFloor}
                         max={1}
                         step={0.01}
-                        value={clampThreshold(safeCharacter, bounds.characterFloor)}
+                        disabled={characterMcut}
+                        value={clampThreshold(
+                          characterMcut && evaluated ? evaluated.effectiveCharacterThreshold : safeCharacter,
+                          bounds.characterFloor,
+                        )}
                         onChange={(e) => updateCharacterThreshold(e.target.value)}
                       />
+                    </label>
+                    <label className={styles.checkRow}>
+                      <input
+                        type="checkbox"
+                        checked={characterMcut}
+                        onChange={(e) => updateCharacterMcut(e.target.checked)}
+                      />
+                      角色标签 MCut 自适应
                     </label>
 
                     <label className={styles.checkRow}>

@@ -1327,6 +1327,8 @@ print(json.dumps({{"interrupted": interrupted}}))
             "download_priority": job.get("download_priority", "drive_first"),
             "wd14_params": {
                 "general": request["wd14_general_threshold"], "character": request["wd14_character_threshold"],
+                "general_mcut": bool(request.get("wd14_general_mcut", False)),
+                "character_mcut": bool(request.get("wd14_character_mcut", False)),
                 "keep_rating": request["wd14_keep_rating"], "replace_underscores": request["wd14_replace_underscores"],
             },
         }

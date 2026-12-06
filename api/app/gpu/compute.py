@@ -318,7 +318,7 @@ class MockGPUExecutor:
             mock_timings = {"reverse_prepare_runtime": 0.1, "reverse_model_reuse": 0.1, "reverse_infer": 0.2}
             if state["failed"]:
                 return {**result, "state": "failed", "error_code": "reverse_mock_failed", "timings": mock_timings}
-            from .reverse_models import MODELS, WD14_CANDIDATE_FLOOR, combine_prompt_parts, reverse_model_keys
+            from .reverse_models import MODELS, combine_prompt_parts, reverse_model_keys, select_wd14_tags
 
             request = job["reverse_request"]
             style = request["output_style"]
@@ -343,30 +343,31 @@ class MockGPUExecutor:
             structured = example if isinstance(example, (dict, list)) else {"prompt": texts["english_detailed"]}
             wd14_extras = {}
             if uses_wd14:
-                replace_us = request.get("wd14_replace_underscores", True)
-                fmt_tag = (lambda raw: raw.replace("_", " ")) if replace_us else (lambda raw: raw)
-                wd14_extras = {
-                    "ratings": [
-                        {"raw_tag": "general", "tag": "general", "score": 0.9612},
-                        {"raw_tag": "sensitive", "tag": "sensitive", "score": 0.0321},
-                        {"raw_tag": "questionable", "tag": "questionable", "score": 0.0045},
-                        {"raw_tag": "explicit", "tag": "explicit", "score": 0.0022},
-                    ],
-                    "tags": [
-                        {"raw_tag": "landscape", "tag": fmt_tag("landscape"), "category": "general", "score": 0.9624},
-                        {"raw_tag": "mountains", "tag": fmt_tag("mountains"), "category": "general", "score": 0.9142},
-                        {"raw_tag": "sunrise", "tag": fmt_tag("sunrise"), "category": "general", "score": 0.8735},
-                        {"raw_tag": "seia_(blue_archive)", "tag": fmt_tag("seia_(blue_archive)"), "category": "character", "score": 0.7218},
-                        {"raw_tag": "watermark", "tag": fmt_tag("watermark"), "category": "general", "score": 0.5812},
-                        {"raw_tag": "clouds", "tag": fmt_tag("clouds"), "category": "general", "score": 0.2841},
-                        {"raw_tag": "blue_sky", "tag": fmt_tag("blue_sky"), "category": "general", "score": 0.2195},
-                    ],
-                    "candidate_floor": WD14_CANDIDATE_FLOOR,
-                    "general_candidate_floor": WD14_CANDIDATE_FLOOR,
-                    "character_candidate_floor": WD14_CANDIDATE_FLOOR,
-                    "candidates_truncated": False,
-                    "empty_at_threshold": False,
-                }
+                mock_labels = [
+                    {"name": "general", "category": "9"},
+                    {"name": "sensitive", "category": "9"},
+                    {"name": "questionable", "category": "9"},
+                    {"name": "explicit", "category": "9"},
+                    {"name": "landscape", "category": "0"},
+                    {"name": "mountains", "category": "0"},
+                    {"name": "sunrise", "category": "0"},
+                    {"name": "seia_(blue_archive)", "category": "4"},
+                    {"name": "watermark", "category": "0"},
+                    {"name": "clouds", "category": "0"},
+                    {"name": "blue_sky", "category": "0"},
+                ]
+                mock_probs = [0.9612, 0.0321, 0.0045, 0.0022, 0.9624, 0.9142, 0.8735, 0.7218, 0.5812, 0.2841, 0.2195]
+                wd14_extras = select_wd14_tags(mock_labels, mock_probs, {
+                    "general": request.get("wd14_general_threshold", 0.35),
+                    "character": request.get("wd14_character_threshold", 0.85),
+                    "general_mcut": bool(request.get("wd14_general_mcut", False)),
+                    "character_mcut": bool(request.get("wd14_character_mcut", False)),
+                    "keep_rating": bool(request.get("wd14_keep_rating", False)),
+                    "replace_underscores": bool(request.get("wd14_replace_underscores", True)),
+                })
+                selected_text = wd14_extras.pop("tags_text", "")
+                if request.get("wd14_general_mcut") or request.get("wd14_character_mcut"):
+                    texts["danbooru_tags"] = selected_text
             if tag_model_key:
                 caption = texts.get(style) or texts["english_detailed"]
                 tags_text = texts["danbooru_tags"]

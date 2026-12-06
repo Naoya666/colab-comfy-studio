@@ -1,0 +1,450 @@
+"""Tests for Hugging Face Space WD14 cloud reverse and MCut adaptive thresholding."""
+
+from __future__ import annotations
+
+import io
+import json
+import threading
+import uuid
+
+import httpx
+import pytest
+from app import reverse_hf_runner
+from app.common import current_user
+from app.db import Store
+from app.gpu.repository import Repository
+from app.gpu.reverse_models import mcut_threshold, select_wd14_tags
+from app.gpu.scheduler import Scheduler
+from app.integrations import hf_wd_tagger
+from app.integrations.hf_wd_tagger import (
+    DEFAULT_HF_SPACE_URL,
+    HfSpaceReverseError,
+    HfSpaceWdTaggerClient,
+    normalize_hf_space_url,
+    redact_hf_text,
+)
+from app.main import app
+from fastapi.testclient import TestClient
+from PIL import Image
+
+OWNER = "hf-reverse-owner"
+
+
+def make_png() -> bytes:
+    out = io.BytesIO()
+    Image.new("RGB", (64, 96), "#77aaff").save(out, "PNG")
+    return out.getvalue()
+
+
+@pytest.fixture
+def studio(tmp_path, monkeypatch):
+    store = Store(f"sqlite:///{tmp_path / 'hf_reverse.sqlite'}")
+    repo = Repository(store)
+    project = store.create("projects", OWNER, {"title": "HF Reverse Project"})
+    monkeypatch.setattr(app.state, "store", store, raising=False)
+    monkeypatch.setitem(app.dependency_overrides, current_user, lambda: {"id": OWNER, "role": "admin"})
+    with TestClient(app) as client:
+        yield client, store, repo, project["id"]
+
+
+def stage_image(client: TestClient) -> str:
+    resp = client.post("/api/gpu/reverse/stage", files={"image": ("sample.png", make_png(), "image/png")})
+    assert resp.status_code == 201, resp.text
+    return resp.json()["data"]["staged_image_id"]
+
+
+def build_gradio_transport(
+    *,
+    gradio_v5: bool = True,
+    runtime_host: str = "https://smilingwolf-wd-tagger.hf.space",
+    sse_body: str | None = None,
+    require_token: str | None = None,
+    delay_event: threading.Event | None = None,
+    recorded_calls: list[dict] | None = None,
+) -> httpx.MockTransport:
+    prefix = "/gradio_api" if gradio_v5 else ""
+    default_outputs = [
+        "1girl, solo, long hair",
+        {
+            "label": "general",
+            "confidences": [
+                {"label": "general", "confidence": 0.9612},
+                {"label": "sensitive", "confidence": 0.031},
+                {"label": "questionable", "confidence": 0.005},
+                {"label": "explicit", "confidence": 0.0028},
+            ],
+        },
+        {
+            "label": "seia (blue archive)",
+            "confidences": [
+                {"label": "seia (blue archive)", "confidence": 0.94},
+                {"label": "other char", "confidence": 0.18},
+            ],
+        },
+        {
+            "label": "1girl",
+            "confidences": [
+                {"label": "1girl", "confidence": 0.99},
+                {"label": "solo", "confidence": 0.96},
+                {"label": "long hair", "confidence": 0.91},
+                {"label": "clouds", "confidence": 0.31},
+                {"label": "blue sky", "confidence": 0.22},
+            ],
+        },
+    ]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if recorded_calls is not None:
+            recorded_calls.append({
+                "method": request.method,
+                "url": str(request.url),
+                "auth": request.headers.get("authorization"),
+            })
+        if require_token and request.headers.get("authorization") != f"Bearer {require_token}":
+            return httpx.Response(401, json={"error": "Unauthorized"})
+
+        url = str(request.url)
+        if url.startswith("https://huggingface.co/api/spaces/"):
+            return httpx.Response(200, json={"host": runtime_host, "runtime": {"stage": "RUNNING"}})
+
+        if request.url.path == "/gradio_api/info":
+            if gradio_v5:
+                return httpx.Response(200, json={"named_endpoints": {"/predict": {}}})
+            return httpx.Response(404, json={"detail": "Not Found"})
+        if request.url.path == "/info":
+            return httpx.Response(200, json={"named_endpoints": {"/predict": {}}})
+        if request.url.path == f"{prefix}/upload":
+            return httpx.Response(200, json=["/tmp/gradio/abc/image.jpg"])
+        if request.url.path == f"{prefix}/call/predict":
+            return httpx.Response(200, json={"event_id": "evt-123"})
+        if request.url.path == f"{prefix}/call/predict/evt-123":
+            if delay_event is not None:
+                delay_event.wait(timeout=5.0)
+            body = sse_body if sse_body is not None else (
+                "event: heartbeat\ndata: null\n\n"
+                f"event: complete\ndata: {json.dumps(default_outputs)}\n\n"
+            )
+            return httpx.Response(200, content=body.encode("utf-8"), headers={"content-type": "text/event-stream"})
+        return httpx.Response(404, json={"detail": f"unexpected {request.url.path}"})
+
+    return httpx.MockTransport(handler)
+
+
+def test_normalize_hf_space_url_and_token_redaction():
+    assert normalize_hf_space_url("") == ""
+    assert normalize_hf_space_url(None) == ""
+    assert normalize_hf_space_url("SmilingWolf/wd-tagger") == DEFAULT_HF_SPACE_URL
+    assert normalize_hf_space_url("https://huggingface.co/spaces/MyOrg/my-wd-tagger/") == (
+        "https://huggingface.co/spaces/MyOrg/my-wd-tagger"
+    )
+    assert normalize_hf_space_url("https://myorg-my-wd-tagger.hf.space/") == (
+        "https://myorg-my-wd-tagger.hf.space"
+    )
+    assert normalize_hf_space_url("http://127.0.0.1:7860/") == "http://127.0.0.1:7860"
+
+    for bad in (
+        "http://example.com/space",
+        "https://user:pass@huggingface.co/spaces/a/b",
+        "https://huggingface.co/spaces/a/b?token=1",
+        "https://huggingface.co/models/SmilingWolf/wd-swinv2-tagger-v3",
+        "not a url",
+    ):
+        with pytest.raises(ValueError):
+            normalize_hf_space_url(bad)
+
+    redacted = redact_hf_text("failed with Bearer hf_secretToken123456 and hf_secretToken123456", token="hf_secretToken123456")
+    assert "hf_secretToken123456" not in redacted
+    assert "[REDACTED]" in redacted
+
+
+def test_mcut_threshold_and_select_wd14_tags_exact_and_sentinel():
+    # Clear gap between 0.91 and 0.31 -> midpoint 0.61
+    assert mcut_threshold([0.99, 0.96, 0.91, 0.31, 0.22, 0.05]) == pytest.approx(0.61, abs=1e-4)
+    # Single high character score with tight 0.15 lower-bound sentinel -> (0.94 + 0.15) / 2 = 0.545
+    assert mcut_threshold([0.94], floor=0.15, min_threshold=0.15) == pytest.approx(0.545, abs=1e-4)
+    # Tight floor prevents false drop when scores cluster near 0.15
+    assert mcut_threshold([0.30, 0.25, 0.20, 0.16], floor=0.15, min_threshold=0.0) == pytest.approx(0.275, abs=1e-4)
+    # Character MCut enforces 0.15 minimum floor
+    assert mcut_threshold([0.08, 0.02], min_threshold=0.15) == pytest.approx(0.15, abs=1e-4)
+    assert mcut_threshold([]) is None
+
+    labels = [
+        {"name": "general", "category": "9"},
+        {"name": "seia_(blue_archive)", "category": "4"},
+        {"name": "other_char", "category": "4"},
+        {"name": "1girl", "category": "0"},
+        {"name": "solo", "category": "0"},
+        {"name": "long_hair", "category": "0"},
+        {"name": "clouds", "category": "0"},
+        {"name": "blue_sky", "category": "0"},
+    ]
+    probs = [0.96, 0.94, 0.18, 0.99, 0.96, 0.91, 0.31, 0.22]
+    res = select_wd14_tags(
+        labels,
+        probs,
+        {
+            "general": 0.35,
+            "character": 0.85,
+            "general_mcut": True,
+            "character_mcut": True,
+            "keep_rating": False,
+            "replace_underscores": True,
+        },
+        general_prob_floor=0.15,
+        character_prob_floor=0.15,
+    )
+    assert res["general_mcut_applied"] is True
+    assert res["character_mcut_applied"] is True
+    assert res["effective_general_threshold"] == pytest.approx(0.61, abs=1e-4)
+    assert res["effective_character_threshold"] == pytest.approx(0.56, abs=1e-4)
+    assert res["tags_text"] == "1girl, solo, seia (blue archive), long hair"
+    # Lower candidates remain in tags for zero-compute slider adjustment
+    assert any(item["raw_tag"] == "clouds" for item in res["tags"])
+
+
+def test_hf_client_gradio5_and_gradio4_and_rate_limit():
+    calls_v5: list[dict] = []
+    with HfSpaceWdTaggerClient(
+        DEFAULT_HF_SPACE_URL,
+        hf_token="hf_testtoken987654",
+        transport=build_gradio_transport(gradio_v5=True, require_token="hf_testtoken987654", recorded_calls=calls_v5),
+    ) as client:
+        info = client.test_connection()
+        assert info["api_prefix"] == "/gradio_api"
+        assert info["has_predict"] is True
+        res = client.predict(
+            make_png(),
+            model_repo="SmilingWolf/wd-swinv2-tagger-v3",
+            general_threshold=0.35,
+            character_threshold=0.85,
+            general_mcut=True,
+            character_mcut=False,
+        )
+        assert res["general_mcut_applied"] is True
+        assert res["effective_general_threshold"] == pytest.approx(0.61, abs=1e-4)
+        assert "1girl" in res["tags_text"]
+        assert "clouds" not in res["tags_text"]
+        assert any(t["raw_tag"] == "seia_(blue_archive)" for t in res["tags"])
+    assert any("/gradio_api/call/predict" in c["url"] for c in calls_v5)
+
+    # Gradio 4 fallback
+    calls_v4: list[dict] = []
+    with HfSpaceWdTaggerClient(
+        "https://my-custom-space.hf.space",
+        transport=build_gradio_transport(gradio_v5=False, runtime_host="https://my-custom-space.hf.space", recorded_calls=calls_v4),
+    ) as client:
+        res_v4 = client.predict(
+            make_png(),
+            model_repo="SmilingWolf/wd-eva02-large-tagger-v3",
+            general_threshold=0.35,
+            character_threshold=0.85,
+        )
+        assert "1girl" in res_v4["tags_text"]
+    assert any(c["url"].endswith("/call/predict") and "/gradio_api/" not in c["url"] for c in calls_v4)
+
+    # ZeroGPU quota / rate limit error event
+    err_sse = 'event: error\ndata: {"message": "ZeroGPU quota exceeded for hf_secret99999999"}\n\n'
+    with HfSpaceWdTaggerClient(
+        DEFAULT_HF_SPACE_URL,
+        hf_token="hf_secret99999999",
+        transport=build_gradio_transport(sse_body=err_sse),
+    ) as client:
+        with pytest.raises(HfSpaceReverseError) as exc_info:
+            client.predict(
+                make_png(),
+                model_repo="SmilingWolf/wd-swinv2-tagger-v3",
+                general_threshold=0.35,
+                character_threshold=0.85,
+            )
+        assert exc_info.value.code == "HF_SPACE_RATE_LIMITED"
+        assert "hf_secret99999999" not in exc_info.value.message
+
+
+def test_hf_reverse_settings_routes_crud_and_test(studio, monkeypatch):
+    client, _store, _repo, _project_id = studio
+
+    # Default config works out of the box
+    resp = client.get("/api/settings/reverse-hf-space")
+    assert resp.status_code == 200
+    data = resp.json()["data"]
+    assert data["effective_space_url"] == DEFAULT_HF_SPACE_URL
+    assert data["is_custom_space"] is False
+    assert data["hf_token_configured"] is False
+
+    # Save custom Space + encrypted token
+    put = client.put(
+        "/api/settings/reverse-hf-space",
+        json={"space_url": "MyUser/wd-tagger-mirror", "hf_token": "hf_mysecret1234567890"},
+    )
+    assert put.status_code == 200, put.text
+    saved = put.json()["data"]
+    assert saved["effective_space_url"] == "https://huggingface.co/spaces/MyUser/wd-tagger-mirror"
+    assert saved["is_custom_space"] is True
+    assert saved["hf_token_configured"] is True
+    assert "hf_mysecret1234567890" not in json.dumps(saved)
+    assert saved["hf_token_hint"].startswith("hf_my")
+
+    # Test connection using saved custom Space + token
+    transport = build_gradio_transport(
+        runtime_host="https://myuser-wd-tagger-mirror.hf.space",
+        require_token="hf_mysecret1234567890",
+    )
+    orig_test = hf_wd_tagger.test_hf_reverse_settings
+    monkeypatch.setattr(
+        hf_wd_tagger,
+        "test_hf_reverse_settings",
+        lambda st, owner, payload=None: orig_test(st, owner, payload, transport=transport),
+    )
+    tested = client.post("/api/settings/reverse-hf-space/test", json={})
+    assert tested.status_code == 200, tested.text
+    assert tested.json()["data"]["has_predict"] is True
+    assert tested.json()["data"]["runtime_url"] == "https://myuser-wd-tagger-mirror.hf.space"
+
+    # Clear token only
+    cleared = client.put("/api/settings/reverse-hf-space", json={"clear_token": True})
+    assert cleared.status_code == 200
+    assert cleared.json()["data"]["hf_token_configured"] is False
+    assert cleared.json()["data"]["is_custom_space"] is True
+
+    # Reset back to official defaults
+    reset = client.put("/api/settings/reverse-hf-space", json={"reset_defaults": True})
+    assert reset.status_code == 200
+    assert reset.json()["data"]["effective_space_url"] == DEFAULT_HF_SPACE_URL
+    assert reset.json()["data"]["is_custom_space"] is False
+    assert reset.json()["data"]["hf_token_configured"] is False
+
+
+def test_hf_space_reverse_job_lifecycle_validation_and_scheduler_isolation(studio, monkeypatch):
+    client, store, repo, project_id = studio
+    transport = build_gradio_transport(gradio_v5=True)
+    monkeypatch.setattr(
+        reverse_hf_runner,
+        "_CLIENT_FACTORY",
+        lambda url, tok: HfSpaceWdTaggerClient(url, hf_token=tok, transport=transport),
+    )
+
+    # 1. Catalog includes hf_space config and skips Colab specs when provider=hf_space
+    cat = client.get("/api/gpu/reverse/catalog?provider=hf_space")
+    assert cat.status_code == 200
+    cat_data = cat.json()["data"]
+    assert cat_data["specs"] == []
+    assert cat_data["hf_space"]["effective_space_url"] == DEFAULT_HF_SPACE_URL
+    assert cat_data["defaults"]["wd14"]["general_mcut"] is False
+
+    # 2. Preview for WD14 returns selectable 0-CU hf_space target; VLM is rejected
+    prev_ok = client.post(
+        "/api/gpu/reverse/preview",
+        json={"project_id": project_id, "model_key": "wd14-swinv2-v3", "provider": "hf_space"},
+    )
+    assert prev_ok.status_code == 200
+    assert prev_ok.json()["data"]["create_new"]["target_mode"] == "hf_space"
+    assert prev_ok.json()["data"]["create_new"]["selectable"] is True
+    assert prev_ok.json()["data"]["create_new"]["hourly_rate"] == 0.0
+
+    prev_vlm = client.post(
+        "/api/gpu/reverse/preview",
+        json={"project_id": project_id, "model_key": "joycaption-beta-one-q4", "provider": "hf_space"},
+    )
+    assert prev_vlm.status_code == 200
+    assert prev_vlm.json()["data"]["create_new"]["selectable"] is False
+
+    # 3. Submitting VLM to hf_space fails with 422
+    staged_bad = stage_image(client)
+    bad_resp = client.post(
+        "/api/gpu/reverse/jobs",
+        json={
+            "project_id": project_id,
+            "staged_image_id": staged_bad,
+            "model_key": "joycaption-beta-one-q4",
+            "provider": "hf_space",
+            "target_mode": "hf_space",
+            "output_style": "english_detailed",
+        },
+        headers={"Idempotency-Key": str(uuid.uuid4())},
+    )
+    assert bad_resp.status_code == 422
+    assert bad_resp.json()["error"]["code"] == "REVERSE_HF_SPACE_WD14_ONLY"
+
+    # 4. Submitting WD14 to hf_space runs asynchronously, finishes cleanly, 0 CU, cleans stage, keeps thumb
+    staged = stage_image(client)
+    sub = client.post(
+        "/api/gpu/reverse/jobs",
+        json={
+            "project_id": project_id,
+            "staged_image_id": staged,
+            "model_key": "wd14-eva02-large-v3",
+            "provider": "hf_space",
+            "target_mode": "hf_space",
+            "output_style": "danbooru_tags",
+            "wd14_general_threshold": 0.35,
+            "wd14_character_threshold": 0.85,
+            "wd14_general_mcut": True,
+            "wd14_character_mcut": False,
+        },
+        headers={"Idempotency-Key": str(uuid.uuid4())},
+    )
+    assert sub.status_code == 202, sub.text
+    job_id = sub.json()["data"]["id"]
+    assert reverse_hf_runner.wait_hf_space_job(job_id, timeout=5.0)
+
+    # Scheduler tick must not allocate leases or error on hf_space jobs
+    Scheduler(store).tick()
+    assert repo.list("leases", OWNER) == []
+
+    final = client.get(f"/api/gpu/jobs/{job_id}").json()["data"]
+    assert final["state"] == "completed"
+    assert final["provider"] == "hf_space"
+    assert final["cu_accounting_mode"] == "external_free"
+    assert final["actual_units"] == 0.0
+    assert final["reverse_request"]["wd14_general_mcut"] is True
+    assert final["reverse_result"]["general_mcut_applied"] is True
+    assert final["reverse_result"]["effective_general_threshold"] == pytest.approx(0.61, abs=1e-4)
+    assert "1girl" in final["reverse_result"]["prompt_text"]
+    assert "clouds" not in final["reverse_result"]["prompt_text"]
+    assert final["reverse_request"]["source_summary"]["has_thumbnail"] is True
+
+    # Thumbnail is readable, while original staged file is deleted
+    thumb = client.get(f"/api/gpu/reverse/jobs/{job_id}/thumbnail")
+    assert thumb.status_code == 200
+    stage_row = store.get("reverse_stages", staged, OWNER)
+    assert stage_row is None or stage_row.get("state") == "deleted"
+
+
+def test_hf_space_reverse_job_cancel_in_flight(studio, monkeypatch):
+    client, store, repo, project_id = studio
+    release_gate = threading.Event()
+    transport = build_gradio_transport(gradio_v5=True, delay_event=release_gate)
+    monkeypatch.setattr(
+        reverse_hf_runner,
+        "_CLIENT_FACTORY",
+        lambda url, tok: HfSpaceWdTaggerClient(url, hf_token=tok, transport=transport),
+    )
+
+    staged = stage_image(client)
+    sub = client.post(
+        "/api/gpu/reverse/jobs",
+        json={
+            "project_id": project_id,
+            "staged_image_id": staged,
+            "model_key": "wd14-swinv2-v3",
+            "provider": "hf_space",
+            "target_mode": "hf_space",
+            "output_style": "danbooru_tags",
+        },
+        headers={"Idempotency-Key": str(uuid.uuid4())},
+    )
+    assert sub.status_code == 202
+    job_id = sub.json()["data"]["id"]
+
+    # Scheduler tick while running does not disturb job
+    Scheduler(store).tick()
+    assert repo.get("jobs", job_id, OWNER)["state"] == "running"
+
+    cancel = client.post(f"/api/gpu/jobs/{job_id}/cancel")
+    assert cancel.status_code == 200
+    assert cancel.json()["data"]["state"] == "cancelled"
+    release_gate.set()
+    reverse_hf_runner.wait_hf_space_job(job_id, timeout=5.0)
+    assert repo.get("jobs", job_id, OWNER)["state"] == "cancelled"
+    stage_row = store.get("reverse_stages", staged, OWNER)
+    assert stage_row is None or stage_row.get("state") == "deleted"

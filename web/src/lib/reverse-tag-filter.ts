@@ -10,6 +10,10 @@ export const DEFAULT_BLOCKED_TAGS_TEXT =
 export interface ReverseFilterOptions {
   generalThreshold: number;
   characterThreshold: number;
+  generalMcut?: boolean;
+  characterMcut?: boolean;
+  generalFloor?: number;
+  characterFloor?: number;
   keepRating: boolean;
   replaceUnderscores: boolean;
   blockedTagsText: string;
@@ -33,10 +37,45 @@ export interface ReverseFilterOutput {
   tagsText: string;
   selectedCount: number;
   autoFilteredCount: number;
+  effectiveGeneralThreshold: number;
+  effectiveCharacterThreshold: number;
   evaluatedTags: EvaluatedReverseTag[];
   characterTags: EvaluatedReverseTag[];
   generalTags: EvaluatedReverseTag[];
   ratingTags: EvaluatedReverseTag[];
+}
+
+export function computeMcutThreshold(
+  scores: number[],
+  floor?: number | null,
+  minThreshold = 0,
+): number | null {
+  const valid = scores
+    .filter((value) => typeof value === 'number' && Number.isFinite(value))
+    .map((value) => Math.max(0, Math.min(1, value)))
+    .sort((a, b) => b - a);
+  if (!valid.length) return null;
+  const seq = [...valid];
+  if (typeof floor === 'number' && Number.isFinite(floor)) {
+    const bound = Math.max(0, Math.min(1, floor));
+    if (seq[seq.length - 1] > bound) {
+      seq.push(bound);
+    }
+  }
+  if (seq.length < 2) {
+    return Number(Math.max(minThreshold, Math.min(1, seq[0])).toFixed(5));
+  }
+  let bestIdx = 0;
+  let bestDiff = -1;
+  for (let i = 0; i < seq.length - 1; i += 1) {
+    const diff = seq[i] - seq[i + 1];
+    if (diff > bestDiff) {
+      bestDiff = diff;
+      bestIdx = i;
+    }
+  }
+  const thresh = (seq[bestIdx] + seq[bestIdx + 1]) / 2;
+  return Number(Math.max(minThreshold, Math.min(1, thresh)).toFixed(5));
 }
 
 export function parseBlockedTags(raw: string): Set<string> {
@@ -86,12 +125,29 @@ export function evaluateReverseTags(
   const ratingTags: EvaluatedReverseTag[] = [];
   let autoFilteredCount = 0;
 
+  let effectiveGeneralThreshold = options.generalThreshold;
+  let effectiveCharacterThreshold = options.characterThreshold;
+  if (options.generalMcut) {
+    const genScores = (tags || [])
+      .filter((item) => (item.category || 'general') === 'general')
+      .map((item) => item.score);
+    const computed = computeMcutThreshold(genScores, options.generalFloor ?? 0.15, 0);
+    if (computed !== null) effectiveGeneralThreshold = computed;
+  }
+  if (options.characterMcut) {
+    const charScores = (tags || [])
+      .filter((item) => item.category === 'character')
+      .map((item) => item.score);
+    const computed = computeMcutThreshold(charScores, options.characterFloor ?? 0.15, 0.15);
+    effectiveCharacterThreshold = computed !== null ? computed : Math.max(0.15, options.characterThreshold);
+  }
+
   for (const item of tags || []) {
     const rawTag = item.raw_tag || item.tag;
     const key = normalizeDanbooruKey(rawTag);
     if (!key) continue;
     const category = item.category || 'general';
-    const threshold = category === 'character' ? options.characterThreshold : options.generalThreshold;
+    const threshold = category === 'character' ? effectiveCharacterThreshold : effectiveGeneralThreshold;
     const meetsThreshold = item.score >= threshold;
     const blockedByList = blocked.has(key);
     const manualState = Object.prototype.hasOwnProperty.call(options.manualOverrides, key)
@@ -133,7 +189,7 @@ export function evaluateReverseTags(
     for (const r of ratings) {
       const rawTag = r.raw_tag || r.tag;
       const key = normalizeDanbooruKey(rawTag);
-      const meetsThreshold = r.score >= options.generalThreshold;
+      const meetsThreshold = r.score >= effectiveGeneralThreshold;
       const blockedByList = blocked.has(key);
       const manualState = Object.prototype.hasOwnProperty.call(options.manualOverrides, key)
         ? options.manualOverrides[key]
@@ -170,6 +226,8 @@ export function evaluateReverseTags(
     tagsText,
     selectedCount: selectedEntries.length,
     autoFilteredCount,
+    effectiveGeneralThreshold,
+    effectiveCharacterThreshold,
     evaluatedTags,
     characterTags,
     generalTags,

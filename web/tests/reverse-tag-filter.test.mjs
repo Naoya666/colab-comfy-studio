@@ -10,6 +10,7 @@ async function loadModules() {
         export { normalizeDanbooruKey, ratingZhLabel, lookupDanbooruZh } from './src/lib/danbooru-tag-dict';
         export {
           DEFAULT_BLOCKED_TAGS_TEXT,
+          computeMcutThreshold,
           parseBlockedTags,
           evaluateReverseTags,
           candidateFloorBounds,
@@ -153,4 +154,36 @@ test('candidateFloorBounds, history diff count, and dual prompt merge behave con
 
   assert.equal(buildCombinedDualPrompt('A sunlit forest.', '1girl, sunlight'), 'A sunlit forest., 1girl, sunlight');
   assert.equal(buildCombinedDualPrompt('A sunlit forest.', ''), 'A sunlit forest.');
+});
+
+test('computeMcutThreshold and evaluateReverseTags support zero-compute MCut toggling', async () => {
+  const { computeMcutThreshold, evaluateReverseTags } = await loadModules();
+  assert.equal(computeMcutThreshold([0.99, 0.96, 0.91, 0.31, 0.22], 0.15, 0), 0.61);
+  assert.equal(computeMcutThreshold([0.94], 0.15, 0.15), 0.545);
+  assert.equal(computeMcutThreshold([0.08, 0.02], null, 0.15), 0.15);
+
+  const tags = [
+    { raw_tag: 'seia_(blue_archive)', tag: 'seia (blue archive)', category: 'character', score: 0.94 },
+    { raw_tag: 'other_char', tag: 'other char', category: 'character', score: 0.18 },
+    { raw_tag: '1girl', tag: '1girl', category: 'general', score: 0.99 },
+    { raw_tag: 'solo', tag: 'solo', category: 'general', score: 0.96 },
+    { raw_tag: 'long_hair', tag: 'long hair', category: 'general', score: 0.91 },
+    { raw_tag: 'clouds', tag: 'clouds', category: 'general', score: 0.31 },
+  ];
+  const out = evaluateReverseTags(tags, [], {
+    generalThreshold: 0.2,
+    characterThreshold: 0.85,
+    generalMcut: true,
+    characterMcut: true,
+    generalFloor: 0.15,
+    characterFloor: 0.15,
+    keepRating: false,
+    replaceUnderscores: true,
+    blockedTagsText: '',
+    blacklistEnabled: false,
+    manualOverrides: {},
+  });
+  assert.equal(out.effectiveGeneralThreshold, 0.61);
+  assert.equal(out.effectiveCharacterThreshold, 0.56);
+  assert.equal(out.tagsText, '1girl, solo, seia (blue archive), long hair');
 });

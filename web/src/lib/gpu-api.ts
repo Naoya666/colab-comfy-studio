@@ -246,6 +246,29 @@ export interface ReverseRatingItem {
   tag: string;
   score: number;
 }
+export type ReverseProvider = Provider | 'hf_space';
+export interface HfReverseSettings {
+  default_space_url: string;
+  space_url: string;
+  effective_space_url: string;
+  is_custom_space: boolean;
+  hf_token_configured: boolean;
+  hf_token_hint?: string | null;
+  last_checked?: string | null;
+}
+export interface HfReverseSettingsSaveRequest {
+  space_url?: string;
+  hf_token?: string;
+  clear_token?: boolean;
+  reset_defaults?: boolean;
+}
+export interface HfReverseTestResult {
+  space_url: string;
+  runtime_url: string;
+  api_prefix: string;
+  has_predict: boolean;
+  checked_at: string;
+}
 export interface ReverseRequestInfo {
   model_key: string;
   model_label: string;
@@ -256,6 +279,8 @@ export interface ReverseRequestInfo {
   extra_instruction?: string;
   wd14_general_threshold?: number;
   wd14_character_threshold?: number;
+  wd14_general_mcut?: boolean;
+  wd14_character_mcut?: boolean;
   wd14_keep_rating?: boolean;
   wd14_replace_underscores?: boolean;
   source_summary?: {
@@ -266,9 +291,11 @@ export interface ReverseRequestInfo {
     retained?: boolean;
     has_thumbnail?: boolean;
   };
-  target_mode: 'create_new' | 'reuse_instance';
+  target_mode: 'create_new' | 'reuse_instance' | 'hf_space';
   effective_spec: GpuSpecKey;
   borrowed_native: boolean;
+  hf_space_url?: string | null;
+  hf_space_custom?: boolean;
 }
 export interface ReverseResult {
   prompt_text: string;
@@ -288,6 +315,10 @@ export interface ReverseResult {
   candidate_floor?: number | null;
   general_candidate_floor?: number | null;
   character_candidate_floor?: number | null;
+  effective_general_threshold?: number | null;
+  effective_character_threshold?: number | null;
+  general_mcut_applied?: boolean;
+  character_mcut_applied?: boolean;
   candidates_truncated?: boolean;
   empty_at_threshold?: boolean;
   inference_seconds?: number;
@@ -314,6 +345,7 @@ export interface ReverseCatalog {
     eligible_models: string[];
   }[];
   spec_error?: string | null;
+  hf_space?: HfReverseSettings;
 }
 export interface ReverseStage {
   staged_image_id: string;
@@ -327,7 +359,7 @@ export interface ReverseSelection {
   project_id?: string;
   model_key: string;
   tag_model_key?: string | null;
-  provider: Provider;
+  provider: ReverseProvider;
   compute_spec: GpuSpecKey | null;
   account_id: string | null;
   account_selection_strategy?: 'smart' | 'round_robin' | 'max_balance' | 'idle_first' | null;
@@ -338,7 +370,7 @@ export interface ReverseSelection {
 export interface ReverseTarget {
   target_mode: ReverseRequestInfo['target_mode'];
   target_instance_id?: string;
-  instance_pool: 'creation' | 'native';
+  instance_pool: 'creation' | 'native' | 'hf_space';
   instance_label?: string;
   effective_spec?: GpuSpecKey;
   hourly_rate?: number | null;
@@ -349,6 +381,9 @@ export interface ReverseTarget {
   idle_deadline_at?: number | null;
   spec_relation?: 'match' | 'upgrade' | 'downgrade';
   cached_model_hit?: boolean;
+  space_url?: string;
+  is_custom_space?: boolean;
+  hf_token_configured?: boolean;
   selectable: boolean;
   reason?: string;
   warning?: string;
@@ -368,6 +403,8 @@ export interface ReverseSubmission extends ReverseSelection {
   extra_instruction: string;
   wd14_general_threshold: number;
   wd14_character_threshold: number;
+  wd14_general_mcut?: boolean;
+  wd14_character_mcut?: boolean;
   wd14_keep_rating: boolean;
   wd14_replace_underscores: boolean;
 }
@@ -394,7 +431,7 @@ export interface GpuJob {
   job_kind?: string;
   reverse_request?: ReverseRequestInfo;
   reverse_result?: ReverseResult;
-  cu_accounting_mode?: 'session_proportional' | 'native_session_reference';
+  cu_accounting_mode?: 'session_proportional' | 'native_session_reference' | 'external_free';
   borrowed_native_session_id?: string;
   estimated_reference_cu?: number | null;
   batch_id?: string;
@@ -403,7 +440,7 @@ export interface GpuJob {
   workflow_key?: string;
   workflow_version?: string | number;
   state?: string;
-  provider?: Provider;
+  provider?: ReverseProvider;
   params?: Record<string, unknown>;
   resolved_params?: Record<string, unknown>;
   prompt_composition?: PromptComposition | null;
@@ -991,7 +1028,7 @@ export const getGpuJobs = (projectId?: string, signal?: AbortSignal) =>
 export const getGpuJob = (id: string) => apiFetch<GpuJob>(`/api/gpu/jobs/${encodeURIComponent(id)}`);
 export const cancelGpuJob = (id: string) => apiFetch<GpuJob>(`/api/gpu/jobs/${encodeURIComponent(id)}/cancel`, post({}));
 export const getReverseCatalog = (
-  provider: Provider,
+  provider: ReverseProvider,
   accountId: string,
   signal?: AbortSignal,
   projectId?: string,
@@ -2076,6 +2113,18 @@ export const saveImgBedSettings = (body: ImgBedSettingsSaveRequest) =>
 
 export const testImgBedSettings = (body?: { base_url?: string; api_token?: string }) =>
   apiFetch<ImgBedTestResult>('/api/settings/imgbed/test', post(body || {}), 25000);
+
+export const getHfReverseSettings = () =>
+  apiFetch<HfReverseSettings>('/api/settings/reverse-hf-space', { cache: 'no-store' });
+
+export const saveHfReverseSettings = (body: HfReverseSettingsSaveRequest) =>
+  apiFetch<HfReverseSettings>('/api/settings/reverse-hf-space', {
+    method: 'PUT',
+    body: JSON.stringify(body),
+  });
+
+export const testHfReverseSettings = (body?: { space_url?: string; hf_token?: string; clear_token?: boolean }) =>
+  apiFetch<HfReverseTestResult>('/api/settings/reverse-hf-space/test', post(body || {}), 30000);
 
 export const uploadAssetToImgBed = (
   assetId: string,

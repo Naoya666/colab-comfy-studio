@@ -67,7 +67,12 @@ export function JobDetailInspector({
             <dt>状态</dt><dd>{jobStateLabel(inspectedJob.state)}</dd>
             <dt>运行方式</dt>
             <dd>{inspectedJob.provider === 'mock' ? '离线模拟' : inspectedJob.provider === 'colab' ? 'Colab' : shown(inspectedJob.provider)}</dd>
-            <dt>算力规格</dt><dd>{inspectedJob.reverse_request?.effective_spec.variant === 'VARIANT_CPU' ? 'CPU' : gpuLabel(inspectedJob)}</dd>
+            <dt>算力规格</dt>
+            <dd>
+              {inspectedJob.provider === 'hf_space' || inspectedJob.reverse_request?.target_mode === 'hf_space'
+                ? 'HF Space 云端'
+                : inspectedJob.reverse_request?.effective_spec.variant === 'VARIANT_CPU' ? 'CPU' : gpuLabel(inspectedJob)}
+            </dd>
             <dt>创建时间</dt><dd>{formatInstanceTime(inspectedJob.created_at)}</dd>
           </dl>
           {inspectedJob.reverse_request && <ReverseDetails key={inspectedJob.id} job={inspectedJob} onApply={onApplyReverse} />}
@@ -311,12 +316,34 @@ function ReverseDetails({ job, onApply }: { job: GpuJob; onApply?: (job: GpuJob)
         ? `${request.tag_model_label || request.model_label}（同模型二次推理）`
         : (request.tag_model_label || request.tag_model_key)}</dd></>}
       <dt>输出风格</dt><dd>{formatReverseStyleLabel(request)}</dd>
-      <dt>算力来源</dt><dd>{request.borrowed_native ? '借用原生域' : request.target_mode === 'create_new' ? '新建创作实例' : '复用创作实例'}</dd>
+      <dt>算力来源</dt>
+      <dd>
+        {job.provider === 'hf_space' || request.target_mode === 'hf_space'
+          ? `云端免费（HF Space${request.hf_space_custom ? ' · 自定义' : ' · 官方默认'}）`
+          : request.borrowed_native ? '借用原生域' : request.target_mode === 'create_new' ? '新建创作实例' : '复用创作实例'}
+      </dd>
+      {(request.wd14_general_mcut || request.wd14_character_mcut) && (
+        <>
+          <dt>MCut 自适应</dt>
+          <dd>
+            {[
+              request.wd14_general_mcut
+                ? `通用${result?.effective_general_threshold != null ? `（${result.effective_general_threshold.toFixed(2)}）` : ''}`
+                : '',
+              request.wd14_character_mcut
+                ? `角色${result?.effective_character_threshold != null ? `（${result.effective_character_threshold.toFixed(2)}）` : ''}`
+                : '',
+            ].filter(Boolean).join(' · ')}
+          </dd>
+        </>
+      )}
       {request.extra_instruction && <><dt>附加指令</dt><dd>{request.extra_instruction}</dd></>}
       {request.workflow_binding && <><dt>工作流绑定</dt><dd>{request.workflow_binding.workflow_key} · v{request.workflow_binding.workflow_version}</dd></>}
       {source && <><dt>原图来源</dt><dd>{sourceLabel}{source.source_host && ` · ${source.source_host}`} · {source.orig_width} × {source.orig_height}</dd></>}
       <dt>CU 账单</dt>
-      <dd>{job.cu_accounting_mode === 'native_session_reference'
+      <dd>{job.cu_accounting_mode === 'external_free' || job.provider === 'hf_space'
+        ? '云端免费 · 0 CU（不消耗 Colab 算力）'
+        : job.cu_accounting_mode === 'native_session_reference'
         ? `计入原生会话总账（非独立扣费）${job.estimated_reference_cu != null ? ` · 本次区间参考估算约 ${job.estimated_reference_cu.toFixed(4)} CU` : ''}`
         : job.provider === 'mock' ? '离线模拟 · 0 CU' : job.actual_units != null
           ? `创作会话分摊 · 实扣 ${job.actual_units.toFixed(4)} CU` : '创作会话分摊 · 待对账'}
@@ -368,6 +395,10 @@ function ReverseDetails({ job, onApply }: { job: GpuJob; onApply?: (job: GpuJob)
         filterOptions={{
           generalThreshold: request.wd14_general_threshold ?? 0.35,
           characterThreshold: request.wd14_character_threshold ?? 0.85,
+          generalMcut: Boolean(request.wd14_general_mcut),
+          characterMcut: Boolean(request.wd14_character_mcut),
+          generalFloor: result.general_candidate_floor ?? result.candidate_floor ?? 0.15,
+          characterFloor: result.character_candidate_floor ?? result.candidate_floor ?? 0.15,
           keepRating: request.wd14_keep_rating ?? false,
           replaceUnderscores: request.wd14_replace_underscores ?? true,
           blockedTagsText: '',

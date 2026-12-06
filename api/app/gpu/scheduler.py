@@ -3011,6 +3011,30 @@ class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin, SchedulerRevers
         state = job.get("state")
         if state in TERMINAL_STATES:
             return job
+        if is_reverse(job) and self._provider_name(job) == "hf_space":
+            from ..reverse_hf_runner import cancel_hf_space_job, is_hf_space_job_active
+
+            if job.get("cancel_requested"):
+                cancel_hf_space_job(job["id"])
+                return self._set_state(
+                    job,
+                    "cancelled",
+                    "云端反推已取消",
+                    requested_outcome="cancelled",
+                    stage_progress=None,
+                    stage_detail=None,
+                )
+            if self._expired(job) and not is_hf_space_job_active(job["id"]):
+                return self._set_state(
+                    job,
+                    "failed",
+                    "云端反推超时或中断",
+                    error_code="HF_SPACE_TIMEOUT",
+                    error_message="云端反推超时或服务重启中断，请重试或改用 Colab",
+                    stage_progress=None,
+                    stage_detail=None,
+                )
+            return job
         if self._provider_name(job) == "colab" and state in {"preparing", "loading", "running", "uploading"}:
             from .credential_lifecycle import handle_lease_auth_failure
 
@@ -3329,6 +3353,19 @@ class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin, SchedulerRevers
             from . import allocation_retry
 
             job = allocation_retry.mark_cancelled(self.store, job, now=self.clock())
+        if is_reverse(job) and self._provider_name(job) == "hf_space":
+            from ..reverse_hf_runner import cancel_hf_space_job
+
+            cancel_hf_space_job(job_id)
+            return self._set_state(
+                job,
+                "cancelled",
+                "云端反推已取消",
+                cancel_requested=True,
+                requested_outcome="cancelled",
+                stage_progress=None,
+                stage_detail=None,
+            )
         if (
             job.get("state") == "queued"
             or (

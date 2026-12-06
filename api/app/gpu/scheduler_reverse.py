@@ -100,6 +100,10 @@ def clean_result(job, result):
     candidate_floor = _clean_floor(result.get("candidate_floor"))
     general_candidate_floor = _clean_floor(result.get("general_candidate_floor"))
     character_candidate_floor = _clean_floor(result.get("character_candidate_floor"))
+    effective_general_threshold = _clean_floor(result.get("effective_general_threshold"))
+    effective_character_threshold = _clean_floor(result.get("effective_character_threshold"))
+    general_mcut_applied = bool(result.get("general_mcut_applied")) if result.get("general_mcut_applied") is not None else None
+    character_mcut_applied = bool(result.get("character_mcut_applied")) if result.get("character_mcut_applied") is not None else None
     candidates_truncated = bool(result.get("candidates_truncated")) if result.get("candidates_truncated") is not None else False
     empty_at_threshold = bool(result.get("empty_at_threshold")) if result.get("empty_at_threshold") is not None else False
 
@@ -157,6 +161,14 @@ def clean_result(job, result):
         cleaned["general_candidate_floor"] = general_candidate_floor
     if character_candidate_floor is not None:
         cleaned["character_candidate_floor"] = character_candidate_floor
+    if effective_general_threshold is not None:
+        cleaned["effective_general_threshold"] = effective_general_threshold
+    if effective_character_threshold is not None:
+        cleaned["effective_character_threshold"] = effective_character_threshold
+    if general_mcut_applied is not None:
+        cleaned["general_mcut_applied"] = general_mcut_applied
+    if character_mcut_applied is not None:
+        cleaned["character_mcut_applied"] = character_mcut_applied
     if candidates_truncated or model_engine == "onnx_wd14" or tag_engine == "onnx_wd14":
         cleaned["candidates_truncated"] = candidates_truncated
         cleaned["empty_at_threshold"] = empty_at_threshold

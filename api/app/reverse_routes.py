@@ -10,14 +10,14 @@ import time
 import uuid
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, Depends, Header, Request, Response
+from fastapi import APIRouter, Body, Depends, Header, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import UploadFile
 from starlette.formparsers import MultiPartException, MultiPartParser
 
 from .admission import _google_status, _validate_allocation, repo_registry
-from .common import APIError, current_user, get_store, ok, own
+from .common import APIError, admin, current_user, get_store, ok, own
 from .gpu import ccu, reverse_borrow
 from .gpu.colab import GoogleColabProvider
 from .gpu.compute import GpuConfig
@@ -43,7 +43,9 @@ from .gpu.reverse_models import (
     reverse_model_keys,
 )
 from .gpu.specs import compare_specs, gpu_spec_order_settings, spec_key
+from .integrations import hf_wd_tagger
 from .presenters import public_job
+from .reverse_hf_runner import launch_hf_space_job
 from .reverse_stage import (
     bind_stage,
     delete_job_thumbnail,
@@ -56,8 +58,10 @@ from .reverse_url_fetch import MAX_IMAGE_BYTES, fetch_reverse_image, too_large
 from .storage import asset_path
 
 router = APIRouter(prefix="/api/gpu/reverse", tags=["image reversal"])
+hf_settings_router = APIRouter(prefix="/api/settings/reverse-hf-space", tags=["image reversal"])
 Id = Annotated[str, Field(min_length=1, max_length=128)]
-Provider = Literal["mock", "colab"]
+Provider = Literal["mock", "colab", "hf_space"]
+HF_SPACE_SPEC = {"variant": "VARIANT_CLOUD", "accelerator": "HF_SPACE", "shape": "SHAPE_STANDARD"}
 
 
 class ReverseSelection(BaseModel):
@@ -77,7 +81,7 @@ class ReverseSelection(BaseModel):
 class ReverseJob(ReverseSelection):
     project_id: Id
     staged_image_id: uuid.UUID
-    target_mode: Literal["create_new", "reuse_instance"]
+    target_mode: Literal["create_new", "reuse_instance", "hf_space"]
     target_instance_id: Id | None = None
     confirm_lifetime_shortening: bool = False
     output_style: Id
@@ -86,6 +90,8 @@ class ReverseJob(ReverseSelection):
     extra_instruction: str = Field(default="", max_length=500)
     wd14_general_threshold: float = Field(default=WD14_DEFAULTS["general"], ge=0, le=1)
     wd14_character_threshold: float = Field(default=WD14_DEFAULTS["character"], ge=0, le=1)
+    wd14_general_mcut: bool = WD14_DEFAULTS["general_mcut"]
+    wd14_character_mcut: bool = WD14_DEFAULTS["character_mcut"]
     wd14_keep_rating: bool = WD14_DEFAULTS["keep_rating"]
     wd14_replace_underscores: bool = WD14_DEFAULTS["replace_underscores"]
 
@@ -381,40 +387,42 @@ def catalog(request: Request, provider: Provider = "mock", account_id: Id | None
             user=Depends(current_user), store=Depends(get_store)):
     repo = Repository(store)
     specs, error = [], None
-    try:
-        available = _specs(
-            repo,
-            user["id"],
-            provider,
-            account_id,
-            project_id=project_id,
-            account_selection_strategy=account_selection_strategy,
-        )
-        dyn_rates = dynamic_rate_map(repo, user["id"]) if provider != "mock" else {}
-        for spec in available:
-            if spec.get("eligible") is not True:
-                continue
-            eligible = [key for key, model in MODELS.items() if check_reverse_compute_eligibility(model, spec)[0]]
-            if not eligible:
-                continue
-            info = _rate_info(repo, user["id"], provider, spec, dynamic_rates=dyn_rates)
-            specs.append({
-                "key": spec_key(spec), "name": spec.get("name"), "hourly_rate": info["hourly_rate"],
-                "rate_source": info["rate_source"],
-                "rate_sample_count": info["sample_count"],
-                "rate_stale_window": info["stale_window"],
-                "rate_latest_local_date": info["latest_local_date"],
-                "eligible_models": eligible,
-            })
-        order = {accelerator: index for index, accelerator in enumerate(("NONE", *VRAM_GB))}
-        specs.sort(key=lambda item: (order.get(item["key"]["accelerator"], len(order)),
-                                     item["key"]["shape"] != "SHAPE_STANDARD"))
-    except APIError as exc:
-        error = exc.message
+    if provider != "hf_space":
+        try:
+            available = _specs(
+                repo,
+                user["id"],
+                provider,
+                account_id,
+                project_id=project_id,
+                account_selection_strategy=account_selection_strategy,
+            )
+            dyn_rates = dynamic_rate_map(repo, user["id"]) if provider != "mock" else {}
+            for spec in available:
+                if spec.get("eligible") is not True:
+                    continue
+                eligible = [key for key, model in MODELS.items() if check_reverse_compute_eligibility(model, spec)[0]]
+                if not eligible:
+                    continue
+                info = _rate_info(repo, user["id"], provider, spec, dynamic_rates=dyn_rates)
+                specs.append({
+                    "key": spec_key(spec), "name": spec.get("name"), "hourly_rate": info["hourly_rate"],
+                    "rate_source": info["rate_source"],
+                    "rate_sample_count": info["sample_count"],
+                    "rate_stale_window": info["stale_window"],
+                    "rate_latest_local_date": info["latest_local_date"],
+                    "eligible_models": eligible,
+                })
+            order = {accelerator: index for index, accelerator in enumerate(("NONE", *VRAM_GB))}
+            specs.sort(key=lambda item: (order.get(item["key"]["accelerator"], len(order)),
+                                         item["key"]["shape"] != "SHAPE_STANDARD"))
+        except APIError as exc:
+            error = exc.message
     models = [{"model_key": key, **{name: model[name] for name in
                ("label", "family", "engine", "min_compute", "min_vram_gb", "output_styles")}}
               for key, model in MODELS.items()]
-    return ok({"models": models, "specs": specs, "spec_error": error, "defaults": {
+    hf_space_cfg = hf_wd_tagger.get_public_config(store, user["id"])
+    return ok({"models": models, "specs": specs, "spec_error": error, "hf_space": hf_space_cfg, "defaults": {
         "lifecycle": "smart", "retain_idle_minutes": 15, "max_runtime_minutes": 15, "wd14": WD14_DEFAULTS,
     }}, request)
 
@@ -492,7 +500,28 @@ def remove_stage(stage_id: uuid.UUID, request: Request, user=Depends(current_use
 @router.post("/preview")
 def preview(body: ReverseSelection, request: Request, user=Depends(current_user), store=Depends(get_store)):
     repo, owner = Repository(store), user["id"]
-    _, _, model_keys, models = _selected_models(body)
+    model, tag_model, model_keys, models = _selected_models(body)
+    if body.provider == "hf_space":
+        hf_cfg = hf_wd_tagger.get_public_config(store, owner)
+        supported = model["family"] == "wd14" and tag_model is None
+        cloud_option = {
+            "target_mode": "hf_space",
+            "selectable": supported,
+            "instance_pool": "hf_space",
+            "effective_spec": HF_SPACE_SPEC,
+            "hourly_rate": 0.0,
+            "space_url": hf_cfg["effective_space_url"],
+            "is_custom_space": hf_cfg["is_custom_space"],
+            "hf_token_configured": hf_cfg["hf_token_configured"],
+            "warning": "图片将发送至外部 Hugging Face Space 推理，请勿上传私密或敏感图片",
+        }
+        if not supported:
+            cloud_option.update(
+                reason="Hugging Face Space 云端免费模式仅支持 WD14 单模型打标",
+                reason_code="REVERSE_HF_SPACE_WD14_ONLY",
+            )
+        return ok({"create_new": cloud_option, "reusable_instances": []}, request)
+
     create = {"target_mode": "create_new", "selectable": False, "instance_pool": POOL_CREATION,
               "effective_spec": body.compute_spec, "lifecycle": body.lifecycle,
               "retain_idle_minutes": body.retain_idle_minutes, "max_runtime_minutes": body.max_runtime_minutes}
@@ -605,6 +634,96 @@ def submit(payload: dict, request: Request, idempotency_key: Annotated[str | Non
         raise APIError("REVERSE_STYLE_INVALID", "此模型不支持所选输出风格", 422)
     if body.tag_model_key and body.output_style not in NATURAL_LANGUAGE_STYLES:
         raise APIError("REVERSE_STYLE_INVALID", "仅自然语言输出风格支持同时输出 Danbooru 标签", 422)
+    if body.provider == "hf_space":
+        if model["family"] != "wd14" or tag_model is not None or body.output_style != "danbooru_tags":
+            raise APIError("REVERSE_HF_SPACE_WD14_ONLY", "Hugging Face Space 云端免费模式仅支持 WD14 单模型打标", 422)
+        if body.target_mode != "hf_space" or body.target_instance_id is not None:
+            raise APIError("REVERSE_TARGET_INVALID", "云端免费反推必须使用 hf_space 目标模式", 422)
+        effective_url, _, is_custom = hf_wd_tagger.get_runtime_config(store, owner)
+        job_id = str(uuid.uuid4())
+        reverse_request = {
+            "model_key": body.model_key, "model_label": model["label"],
+            "tag_model_key": None, "tag_model_label": None,
+            "output_style": body.output_style,
+            "workflow_binding": None, "extra_instruction": "",
+            "wd14_general_threshold": body.wd14_general_threshold,
+            "wd14_character_threshold": body.wd14_character_threshold,
+            "wd14_general_mcut": body.wd14_general_mcut,
+            "wd14_character_mcut": body.wd14_character_mcut,
+            "wd14_keep_rating": body.wd14_keep_rating,
+            "wd14_replace_underscores": body.wd14_replace_underscores,
+            "target_mode": "hf_space", "target_instance_id": None,
+            "requested_spec_intent": HF_SPACE_SPEC, "effective_spec": HF_SPACE_SPEC,
+            "borrowed_native": False,
+            "hf_space_url": effective_url,
+            "hf_space_custom": is_custom,
+        }
+        admitted = {
+            "provider": "hf_space", "project_id": body.project_id, "job_kind": "image_reverse",
+            "workflow_key": "tool/image-reverse", "workflow_version": "1.0.0", "model_id": body.model_key,
+            "execution_policy": {"provider": "hf_space", "reuse_action": "hf_space"},
+            "account_id": None, "requested_account_id": None, "auto_select_account": False,
+            "max_runtime_minutes": 5,
+            "instance_pool": "hf_space", "requested_spec": HF_SPACE_SPEC,
+            "initial_requested_spec": HF_SPACE_SPEC,
+            "reverse_stage_id": str(body.staged_image_id), "reverse_request": reverse_request,
+            "reverse_queue_deadline": time.time() + 600, "generation_timeouts": False,
+            "unit_rate": 0.0, "estimated_units": 0.0, "actual_units": 0.0,
+            "cu_accounting_mode": "external_free",
+            "snapshot": {"image_reverse": True, "hf_space": True},
+        }
+        created = False
+        try:
+            def before_insert_hf(session, row):
+                bind_stage(session, row, str(body.staged_image_id))
+
+            job, created = repo.create_job(
+                owner, {"kind": "image_reverse", "project_id": body.project_id}, idempotency_key, admitted=admitted,
+                record_id=job_id, before_insert=before_insert_hf, request_hash=digest(raw),
+            )
+        except APIError:
+            existing = _existing(repo, owner, idempotency_key, raw)
+            if not existing:
+                raise
+            job = existing
+        except ValueError as exc:
+            raise APIError("IDEMPOTENCY_CONFLICT", "相同幂等键不能用于不同参数", 409) from exc
+        if created:
+            thumb_written = False
+            try:
+                persist_job_thumbnail(owner, job["id"], str(body.staged_image_id))
+                thumb_written = True
+                req_data = dict(job.get("reverse_request") or {})
+                summary = dict(req_data.get("source_summary") or {})
+                summary["has_thumbnail"] = True
+                req_data["source_summary"] = summary
+                job = repo.update("jobs", job["id"], {"reverse_request": req_data}, owner)
+            except Exception as exc:
+                logging.getLogger(__name__).warning(
+                    "reverse thumbnail persist failed for job %s (%s)", job["id"], type(exc).__name__,
+                )
+                if thumb_written:
+                    with contextlib.suppress(OSError):
+                        delete_job_thumbnail(owner, job["id"])
+            now = time.time()
+            job = repo.transition_job(
+                job["id"], owner, "running", "云端图片反推已启动",
+                {
+                    "stage": "reverse_infer",
+                    "stage_started": now,
+                    "execution_started_at": now,
+                    "task_deadline_epoch": now + 300,
+                    "stage_progress": 5.0,
+                    "stage_detail": "正在连接 Hugging Face Space…",
+                },
+                now,
+                expected_state="queued",
+            )
+            launch_hf_space_job(store, owner, job["id"])
+        return ok(public_job(job), request, 202)
+
+    if body.target_mode == "hf_space":
+        raise APIError("REVERSE_TARGET_INVALID", "仅云端免费模式可使用 hf_space 目标", 422)
     requested = _compute_intent(body.compute_spec)
     binding, schema = _workflow_prompt(store, user, body)
     reuse = body.target_mode == "reuse_instance"
@@ -637,6 +756,7 @@ def submit(payload: dict, request: Request, idempotency_key: Annotated[str | Non
         "output_style": body.output_style,
         "workflow_binding": binding, "extra_instruction": body.extra_instruction,
         "wd14_general_threshold": body.wd14_general_threshold, "wd14_character_threshold": body.wd14_character_threshold,
+        "wd14_general_mcut": body.wd14_general_mcut, "wd14_character_mcut": body.wd14_character_mcut,
         "wd14_keep_rating": body.wd14_keep_rating, "wd14_replace_underscores": body.wd14_replace_underscores,
         "target_mode": body.target_mode, "target_instance_id": body.target_instance_id,
         "requested_spec_intent": requested, "effective_spec": effective_key, "borrowed_native": borrowed,
@@ -757,3 +877,35 @@ def native_session(job_id: Id, request: Request, user=Depends(current_user), sto
     return ok({key: session.get(key) for key in (
         "id", "state", "gpu_label", "started_at", "ended_at", "actual_cu", "estimated_cu",
     )}, request)
+
+
+@hf_settings_router.get("")
+def get_hf_reverse_settings(request: Request, user=Depends(current_user), store=Depends(get_store)):
+    return ok(hf_wd_tagger.get_public_config(store, user["id"]), request)
+
+
+@hf_settings_router.put("")
+def put_hf_reverse_settings(body: dict, request: Request, user=Depends(current_user), store=Depends(get_store)):
+    admin(user)
+    try:
+        saved = hf_wd_tagger.save_config(store, user["id"], body)
+    except ValueError as exc:
+        raise APIError("INVALID_HF_REVERSE_SETTINGS", str(exc), 422) from exc
+    return ok(saved, request)
+
+
+@hf_settings_router.post("/test")
+def test_hf_reverse_settings(
+    request: Request,
+    body: dict | None = Body(default=None),
+    user=Depends(current_user),
+    store=Depends(get_store),
+):
+    admin(user)
+    try:
+        result = hf_wd_tagger.test_hf_reverse_settings(store, user["id"], body or {})
+    except ValueError as exc:
+        raise APIError("INVALID_HF_REVERSE_SETTINGS", str(exc), 422) from exc
+    except hf_wd_tagger.HfSpaceReverseError as exc:
+        raise APIError(exc.code, exc.message, exc.status_code) from exc
+    return ok(result, request)

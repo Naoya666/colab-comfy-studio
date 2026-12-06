@@ -341,13 +341,16 @@ export function TasksPanel({
     const err = job.error_message || job.error;
     const instanceId = String(job.instance_id || '');
     const accountSnapshot = String(job.account_alias_snapshot || job.account_id || '');
-    const machineInfo = [
-      accountSnapshot ? `账号 ${accountSnapshot}` : '',
-      String(job.instance_label || instanceId.slice(0, 8)),
-      job.reverse_request?.effective_spec.variant === 'VARIANT_CPU' ? 'CPU' : gpuLabel(job),
-      instanceId ? job.instance_deleted_reason === 'provider_runtime_missing' ? '已回收' : readableState(job.instance_state || '未知')
-        : terminalStates.has(s) ? '未分配机器' : '等待分配机器',
-    ].filter(Boolean).join(' · ');
+    const isHfSpace = job.provider === 'hf_space' || job.reverse_request?.target_mode === 'hf_space';
+    const machineInfo = isHfSpace
+      ? `Hugging Face Space 云端 · 0 CU${job.reverse_request?.hf_space_custom ? ' · 自定义 Space' : ''}`
+      : [
+        accountSnapshot ? `账号 ${accountSnapshot}` : '',
+        String(job.instance_label || instanceId.slice(0, 8)),
+        job.reverse_request?.effective_spec.variant === 'VARIANT_CPU' ? 'CPU' : gpuLabel(job),
+        instanceId ? job.instance_deleted_reason === 'provider_runtime_missing' ? '已回收' : readableState(job.instance_state || '未知')
+          : terminalStates.has(s) ? '未分配机器' : '等待分配机器',
+      ].filter(Boolean).join(' · ');
     const liveInstance = !job.reverse_request?.borrowed_native && canRetainJobInstance(job);
     const retained = liveInstance && Boolean(job.retained_until || job.instance_state === 'retained_idle');
     const isTerminal = terminalStates.has(s);
@@ -385,9 +388,9 @@ export function TasksPanel({
                 showProjectTag ? projectTitleById(job.project_id, projects) : '',
                 reverse && job.reverse_request ? formatReverseStyleLabel(job.reverse_request)
                   : systemJob ? '系统任务' : video ? '视频' : '图片',
-                reverse && job.reverse_request?.borrowed_native ? '借用原生域' : reverse ? '创作域' : '',
+                reverse && isHfSpace ? '云端免费' : reverse && job.reverse_request?.borrowed_native ? '借用原生域' : reverse ? '创作域' : '',
                 size,
-                job.provider === 'mock' ? '模拟' : job.provider === 'colab' ? 'Colab' : '',
+                job.provider === 'mock' ? '模拟' : job.provider === 'colab' ? 'Colab' : isHfSpace ? 'HF Space' : '',
               ].filter(Boolean).join(' · ')}
             </p>
             <p className="muted small">创建于 {formatDateTime(job.created_at)}</p>

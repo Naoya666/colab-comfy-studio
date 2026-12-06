@@ -69,6 +69,7 @@ from .presenters import public_asset, public_job
 from .project_routes import router as project_router
 from .prompt_library_routes import router as prompt_library_router
 from .recovery_routes import router as recovery_router
+from .reverse_routes import hf_settings_router as reverse_hf_settings_router
 from .reverse_routes import router as reverse_router
 from .reverse_stage import sweep_stages
 from .review_routes import router as review_router
@@ -1468,6 +1469,7 @@ app.include_router(history_router)
 app.include_router(compute_router)
 app.include_router(review_router)
 app.include_router(reverse_router)
+app.include_router(reverse_hf_settings_router)
 app.include_router(oauth_config_router)
 app.include_router(model_library_router)
 app.include_router(local_storage_router)
