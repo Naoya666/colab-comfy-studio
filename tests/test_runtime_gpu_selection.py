@@ -281,9 +281,13 @@ def test_image_import_http_handlers_preserve_original_and_save_incomplete_config
     assert configured["image_extraction"]["workflow"] == original
     assert configured["pending_configuration"] and not configured["review_approved"]
     repo = Repository(store)
-    repo.update("workflows", row["id"], {"state": "validated"}, "owner")
+    repo.update("workflows", row["id"], {"state": "validated", "review_approved": True}, "owner")
+    reconfigured = json.loads(main.configure_image_draft(row["id"], body, request, user, store).body)["data"]
+    assert reconfigured["state"] == "draft" and not reconfigured["review_approved"]
+
+    repo.update("workflows", row["id"], {"state": "published"}, "owner")
     from app.common import APIError
 
-    with pytest.raises(APIError, match="只能配置"):
+    with pytest.raises(APIError, match="只能更新未发布的草稿工作流"):
         main.configure_image_draft(row["id"], body, request, user, store)
     assert repo.list("jobs") == [] and repo.list("leases") == []
