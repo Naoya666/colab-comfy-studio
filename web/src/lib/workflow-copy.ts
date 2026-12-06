@@ -28,6 +28,18 @@ const FAMILY: Record<string, { title: string; usage: string }> = {
     title: '多参考图生视频',
     usage: '上传参考图锁定人物和画风，生成带声音的短视频。至少需要第一张参考图。',
   },
+  'system/native-comfy': {
+    title: '原生 ComfyUI 会话',
+    usage: '启动或续租原生 ComfyUI 算力实例。',
+  },
+  'system/cuda-smoke': {
+    title: 'GPU 可行性冒烟检查',
+    usage: '验证目标算力环境 CUDA 与容器运行状态。',
+  },
+  'system/domain-transfer': {
+    title: '跨域资产传输',
+    usage: '在算力域与存储之间同步模型或工作区文件。',
+  },
 };
 
 function readable(value: unknown): string {

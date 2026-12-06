@@ -1,10 +1,26 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { ChevronLeft, Palette, Search, SlidersHorizontal, Sparkles, X } from 'lucide-react';
 import {
+  ChevronLeft,
+  LayoutGrid,
+  Palette,
+  Plus,
+  RotateCcw,
+  Search,
+  SlidersHorizontal,
+  Sparkles,
+  Trash2,
+  X,
+} from 'lucide-react';
+import {
+  addDanbooruQuickTag,
   danbooruAutocomplete,
   danbooruSearch,
+  deleteDanbooruQuickTag,
+  fetchDanbooruQuickTags,
+  resetDanbooruQuickTags,
   type DanbooruAutocompleteItem,
   type DanbooruPost,
+  type DanbooruQuickTag,
   type DanbooruTagItem,
 } from '../lib/prompt-library-api';
 import {
@@ -25,14 +41,14 @@ interface DanbooruModalProps {
   onToast?: (message: string, tone?: 'info' | 'success' | 'error') => void;
 }
 
-const QUICK_CHIPS: Array<{ label: string; query: string }> = [
-  { label: '🔥 今日热门', query: '' },
-  { label: '蔚蓝档案', query: 'blue_archive' },
-  { label: '原神', query: 'genshin_impact' },
-  { label: '女仆装', query: 'maid' },
-  { label: '白丝', query: 'white_thighhighs' },
-  { label: '水手服', query: 'serafuku' },
-  { label: '海边蓝天', query: 'beach blue_sky' },
+const DEFAULT_QUICK_CHIPS: DanbooruQuickTag[] = [
+  { id: 'builtin_hot', label: '🔥 今日热门', query: '', builtin: true },
+  { id: 'builtin_ba', label: '蔚蓝档案', query: 'blue_archive', builtin: true },
+  { id: 'builtin_genshin', label: '原神', query: 'genshin_impact', builtin: true },
+  { id: 'builtin_maid', label: '女仆装', query: 'maid', builtin: true },
+  { id: 'builtin_white_thighhighs', label: '白丝', query: 'white_thighhighs', builtin: true },
+  { id: 'builtin_serafuku', label: '水手服', query: 'serafuku', builtin: true },
+  { id: 'builtin_beach', label: '海边蓝天', query: 'beach blue_sky', builtin: true },
 ];
 
 type GroupKey = 'artists' | 'characters' | 'copyrights' | 'general';
@@ -80,23 +96,47 @@ export function DanbooruModal({
   const [checkedMap, setCheckedMap] = useState<Record<string, boolean>>({});
   const [lightbox, setLightbox] = useState<{ src: string; title: string } | null>(null);
   const [mobileSettingsOpen, setMobileSettingsOpen] = useState<boolean>(false);
+  const [mobileCatSheetOpen, setMobileCatSheetOpen] = useState<boolean>(false);
   const [mobileDetailOpen, setMobileDetailOpen] = useState<boolean>(false);
+
+  const [quickChips, setQuickChips] = useState<DanbooruQuickTag[]>(DEFAULT_QUICK_CHIPS);
+  const [isCustomQuickChips, setIsCustomQuickChips] = useState<boolean>(false);
+  const [addingQuickChip, setAddingQuickChip] = useState<boolean>(false);
+  const [quickLabelDraft, setQuickLabelDraft] = useState<string>('');
+  const [quickQueryDraft, setQuickQueryDraft] = useState<string>('');
+  const [savingQuickChip, setSavingQuickChip] = useState<boolean>(false);
 
   const isMobileDetail = mobileDetailOpen && Boolean(selectedPost);
   const activeMobileFilterCount = (rating === 'all' ? 1 : 0) + (!filterJunk ? 1 : 0);
 
   useEffect(() => {
+    let alive = true;
+    void fetchDanbooruQuickTags()
+      .then((res) => {
+        if (!alive) return;
+        if (Array.isArray(res.items) && res.items.length > 0) {
+          setQuickChips(res.items);
+          setIsCustomQuickChips(Boolean(res.is_custom));
+        }
+      })
+      .catch(() => { /* keep defaults */ });
+    return () => { alive = false; };
+  }, []);
+
+  useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         if (lightbox) setLightbox(null);
+        else if (mobileCatSheetOpen) setMobileCatSheetOpen(false);
         else if (mobileSettingsOpen) setMobileSettingsOpen(false);
+        else if (addingQuickChip) setAddingQuickChip(false);
         else if (isMobileDetail && window.matchMedia('(max-width: 900px)').matches) setMobileDetailOpen(false);
         else onClose();
       }
     };
     document.addEventListener('keydown', onKey);
     return () => document.removeEventListener('keydown', onKey);
-  }, [lightbox, mobileSettingsOpen, isMobileDetail, onClose]);
+  }, [lightbox, mobileCatSheetOpen, mobileSettingsOpen, addingQuickChip, isMobileDetail, onClose]);
 
   useEffect(() => {
     setShowBooruGroups(dialect === 'anima');
@@ -150,6 +190,73 @@ export function DanbooruModal({
     for (const t of selectedPost.general) next[`general:${t.raw}`] = !(filterJunk && t.junk);
     setCheckedMap(next);
   }, [selectedPost, dialect, filterJunk]);
+
+  function openAddQuickChipForm() {
+    const seed = (queryDraft.trim() || appliedQuery.trim());
+    setQuickQueryDraft(seed);
+    setQuickLabelDraft('');
+    setAddingQuickChip(true);
+  }
+
+  async function handleAddQuickChip() {
+    const q = quickQueryDraft.trim();
+    if (!q || savingQuickChip) {
+      if (!q) onToast?.('请输入要保存的查询关键词或 tag', 'error');
+      return;
+    }
+    setSavingQuickChip(true);
+    try {
+      const res = await addDanbooruQuickTag(quickLabelDraft.trim(), q);
+      setQuickChips(res.items);
+      setIsCustomQuickChips(Boolean(res.is_custom));
+      setQuickLabelDraft('');
+      setQuickQueryDraft('');
+      setAddingQuickChip(false);
+      onToast?.('已保存到快捷标签（多端同步）', 'success');
+    } catch (err) {
+      onToast?.(err instanceof Error ? err.message : '保存快捷标签失败', 'error');
+    } finally {
+      setSavingQuickChip(false);
+    }
+  }
+
+  async function handleDeleteQuickChip(chip: DanbooruQuickTag) {
+    if (!chip.query || savingQuickChip) return;
+    setSavingQuickChip(true);
+    try {
+      const res = await deleteDanbooruQuickTag(chip.id);
+      setQuickChips(res.items);
+      setIsCustomQuickChips(Boolean(res.is_custom));
+      onToast?.(`已移除快捷标签「${chip.label}」`, 'info');
+    } catch (err) {
+      onToast?.(err instanceof Error ? err.message : '删除快捷标签失败', 'error');
+    } finally {
+      setSavingQuickChip(false);
+    }
+  }
+
+  async function handleResetQuickChips() {
+    if (savingQuickChip) return;
+    setSavingQuickChip(true);
+    try {
+      const res = await resetDanbooruQuickTags();
+      setQuickChips(res.items);
+      setIsCustomQuickChips(Boolean(res.is_custom));
+      onToast?.('已恢复默认快捷标签', 'info');
+    } catch (err) {
+      onToast?.(err instanceof Error ? err.message : '恢复默认失败', 'error');
+    } finally {
+      setSavingQuickChip(false);
+    }
+  }
+
+  function applyQuickChip(chip: DanbooruQuickTag) {
+    setQueryDraft(chip.query);
+    setAppliedQuery(chip.query);
+    setPage(1);
+    setMobileDetailOpen(false);
+    setMobileCatSheetOpen(false);
+  }
 
   function handleQueryInput(val: string) {
     setQueryDraft(val);
@@ -272,7 +379,10 @@ export function DanbooruModal({
                 data-active={mobileSettingsOpen}
                 aria-label="方言与筛选设置"
                 aria-expanded={mobileSettingsOpen}
-                onClick={() => setMobileSettingsOpen((v) => !v)}
+                onClick={() => {
+                  setMobileCatSheetOpen(false);
+                  setMobileSettingsOpen((v) => !v);
+                }}
               >
                 <SlidersHorizontal size={13} aria-hidden />
                 <span>{dialect === 'anima' ? 'Booru' : 'MOSS'}</span>
@@ -454,6 +564,110 @@ export function DanbooruModal({
           </div>
         )}
 
+        {/* Mobile All-Quick-Tags Overlay */}
+        {mobileCatSheetOpen && (
+          <div
+            className={styles.mobileSettingsOverlay}
+            onClick={(e) => {
+              if (e.target === e.currentTarget) setMobileCatSheetOpen(false);
+            }}
+          >
+            <div className={styles.mobileSettingsSheet}>
+              <div className={styles.mobileSettingsHead}>
+                <span>快捷标签 ({quickChips.length})</span>
+                <div className={styles.btnRow}>
+                  {isCustomQuickChips && (
+                    <button
+                      type="button"
+                      className="button secondary small"
+                      disabled={savingQuickChip}
+                      onClick={() => void handleResetQuickChips()}
+                    >
+                      <RotateCcw size={12} aria-hidden />
+                      恢复默认
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className={styles.closeBtn}
+                    aria-label="关闭快捷标签列表"
+                    onClick={() => setMobileCatSheetOpen(false)}
+                  >
+                    <X size={15} />
+                  </button>
+                </div>
+              </div>
+
+              <div className={styles.quickAddSheetBox}>
+                <input
+                  type="text"
+                  className={styles.searchInput}
+                  placeholder="查询词（如 furina 或 芙宁娜）"
+                  value={quickQueryDraft}
+                  onChange={(e) => setQuickQueryDraft(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') void handleAddQuickChip();
+                  }}
+                />
+                <div className={styles.quickAddSheetRow}>
+                  <input
+                    type="text"
+                    className={styles.searchInput}
+                    placeholder="显示名称（留空则用查询词）"
+                    value={quickLabelDraft}
+                    onChange={(e) => setQuickLabelDraft(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') void handleAddQuickChip();
+                    }}
+                  />
+                  <button
+                    type="button"
+                    className="button small"
+                    disabled={savingQuickChip || !quickQueryDraft.trim()}
+                    onClick={() => void handleAddQuickChip()}
+                  >
+                    <Plus size={14} aria-hidden />
+                    添加
+                  </button>
+                </div>
+              </div>
+
+              <div className={styles.catAllGrid}>
+                {quickChips.map((chip) => (
+                  <div
+                    key={chip.id}
+                    className={styles.catAllItem}
+                    data-active={appliedQuery === chip.query}
+                  >
+                    <button
+                      type="button"
+                      className={styles.catAllItemMain}
+                      onClick={() => applyQuickChip(chip)}
+                    >
+                      <span className={styles.catAllBtnLabel}>{chip.label}</span>
+                      {chip.query && chip.query !== chip.label && (
+                        <span className={styles.catAllBtnSub}>{chip.query}</span>
+                      )}
+                    </button>
+                    {chip.query && (
+                      <button
+                        type="button"
+                        className={styles.catAllDeleteBtn}
+                        aria-label={`删除快捷标签 ${chip.label}`}
+                        title="删除快捷标签"
+                        disabled={savingQuickChip}
+                        onClick={() => void handleDeleteQuickChip(chip)}
+                      >
+                        <Trash2 size={12} aria-hidden />
+                      </button>
+                    )}
+                  </div>
+                ))}
+              </div>
+            </div>
+          </div>
+        )}
+
         {/* Search bar */}
         <div className={styles.subBar}>
           <div className={styles.acWrap} style={{ flex: 1 }}>
@@ -546,24 +760,124 @@ export function DanbooruModal({
         </div>
 
         {/* Quick chips */}
-        <div className={styles.catBar}>
-          <span className="muted small">快捷：</span>
-          {QUICK_CHIPS.map((chip) => (
+        <div className={styles.catBarWrap}>
+          <div className={styles.catBarScroll}>
+            <span className="muted small">快捷：</span>
+            {quickChips.map((chip) => (
+              <span
+                key={chip.id}
+                className={styles.quickPillWrap}
+                data-active={appliedQuery === chip.query}
+              >
+                <button
+                  type="button"
+                  className={styles.quickPillMain}
+                  onClick={() => applyQuickChip(chip)}
+                  title={chip.query || '今日热门'}
+                >
+                  {chip.label}
+                </button>
+                {chip.query && (
+                  <button
+                    type="button"
+                    className={`${styles.quickPillDel} ${styles.desktopOnly}`}
+                    aria-label={`删除快捷标签 ${chip.label}`}
+                    title="移除此快捷标签"
+                    disabled={savingQuickChip}
+                    onClick={() => void handleDeleteQuickChip(chip)}
+                  >
+                    <X size={11} aria-hidden />
+                  </button>
+                )}
+              </span>
+            ))}
             <button
-              key={chip.label}
               type="button"
               className={styles.pill}
-              data-active={appliedQuery === chip.query}
+              data-muted-hint="true"
               onClick={() => {
-                setQueryDraft(chip.query);
-                setAppliedQuery(chip.query);
-                setPage(1);
+                if (addingQuickChip) {
+                  setAddingQuickChip(false);
+                } else {
+                  openAddQuickChipForm();
+                }
               }}
+              title="自定义添加快捷标签（多端同步）"
             >
-              {chip.label}
+              <Plus size={12} aria-hidden />
+              <span>添加</span>
             </button>
-          ))}
+            {isCustomQuickChips && (
+              <button
+                type="button"
+                className={`${styles.pill} ${styles.desktopOnly}`}
+                disabled={savingQuickChip}
+                onClick={() => void handleResetQuickChips()}
+                title="恢复默认快捷标签"
+              >
+                <RotateCcw size={11} aria-hidden />
+                <span>恢复默认</span>
+              </button>
+            )}
+          </div>
+          <button
+            type="button"
+            className={styles.catExpandBtn}
+            aria-label="展开全部快捷标签"
+            aria-expanded={mobileCatSheetOpen}
+            onClick={() => {
+              setMobileSettingsOpen(false);
+              const seed = (queryDraft.trim() || appliedQuery.trim());
+              if (!quickQueryDraft && seed) setQuickQueryDraft(seed);
+              setMobileCatSheetOpen((v) => !v);
+            }}
+          >
+            <LayoutGrid size={13} aria-hidden />
+            <span>全部</span>
+          </button>
         </div>
+
+        {addingQuickChip && (
+          <div className={styles.subBar} data-wrap-mobile="true">
+            <input
+              type="text"
+              className={styles.searchInput}
+              placeholder="输入查询词（如 furina_(genshin_impact)、白丝、芙宁娜）"
+              value={quickQueryDraft}
+              onChange={(e) => setQuickQueryDraft(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') void handleAddQuickChip();
+              }}
+              autoFocus
+            />
+            <input
+              type="text"
+              className={styles.searchInput}
+              style={{ maxWidth: 180 }}
+              placeholder="显示名（可选）"
+              value={quickLabelDraft}
+              onChange={(e) => setQuickLabelDraft(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') void handleAddQuickChip();
+              }}
+            />
+            <button
+              type="button"
+              className="button small"
+              disabled={savingQuickChip || !quickQueryDraft.trim()}
+              onClick={() => void handleAddQuickChip()}
+            >
+              保存
+            </button>
+            <button
+              type="button"
+              className="button secondary small"
+              onClick={() => setAddingQuickChip(false)}
+            >
+              取消
+            </button>
+          </div>
+        )}
 
         {/* Main Split */}
         <div className={styles.bodySplit}>

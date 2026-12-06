@@ -20,8 +20,10 @@ from .prompt_library import (
     DANBOORU_UA,
     POSEWEAR_ALLOWED_HOSTS,
     WildcardSequence,
+    add_danbooru_quick_tag,
     add_favorite,
     create_wildcard_type,
+    delete_danbooru_quick_tag,
     delete_favorite,
     delete_favorite_category,
     delete_wildcard_card,
@@ -29,6 +31,7 @@ from .prompt_library import (
     expand_wildcards_in_text,
     find_wildcard_cover,
     format_danbooru_post,
+    get_danbooru_quick_tags,
     get_prompt_meta,
     list_favorites,
     list_wildcard_cards,
@@ -39,6 +42,7 @@ from .prompt_library import (
     posewear_list_payload,
     posewear_meta_payload,
     read_cached_image,
+    reset_danbooru_quick_tags,
     resolve_proxy_url,
     save_prompt_meta,
     save_wildcard_card,
@@ -106,6 +110,11 @@ class WildcardCoverFromAssetBody(BaseModel):
 
 class WildcardPreviewBody(BaseModel):
     text: str = ""
+
+
+class DanbooruQuickTagBody(BaseModel):
+    label: str = ""
+    query: str = ""
 
 
 def _build_http_client(
@@ -299,8 +308,44 @@ async def api_posewear_image_proxy(url: str = "", user=Depends(current_user)):
 
 
 # ---------------------------------------------------------------------------
-# Danbooru Search, Autocomplete & Cached Image Proxy
+# Danbooru Quick Tags, Search, Autocomplete & Cached Image Proxy
 # ---------------------------------------------------------------------------
+
+
+@router.get("/danbooru/quick-tags")
+def api_danbooru_quick_tags_get(request: Request, user=Depends(current_user)):
+    store = get_store(request)
+    return ok(get_danbooru_quick_tags(store, user["id"]), request)
+
+
+@router.post("/danbooru/quick-tags")
+def api_danbooru_quick_tags_add(
+    body: DanbooruQuickTagBody, request: Request, user=Depends(current_user)
+):
+    store = get_store(request)
+    try:
+        data = add_danbooru_quick_tag(store, user["id"], body.label, body.query)
+    except ValueError as exc:
+        raise APIError("INVALID_INPUT", str(exc), 400) from exc
+    return ok(data, request)
+
+
+@router.delete("/danbooru/quick-tags/{tag_id}")
+def api_danbooru_quick_tags_delete(
+    tag_id: str, request: Request, user=Depends(current_user)
+):
+    store = get_store(request)
+    try:
+        data = delete_danbooru_quick_tag(store, user["id"], tag_id)
+    except ValueError as exc:
+        raise APIError("INVALID_INPUT", str(exc), 400) from exc
+    return ok(data, request)
+
+
+@router.post("/danbooru/quick-tags/reset")
+def api_danbooru_quick_tags_reset(request: Request, user=Depends(current_user)):
+    store = get_store(request)
+    return ok(reset_danbooru_quick_tags(store, user["id"]), request)
 
 
 @router.get("/danbooru/autocomplete")

@@ -8052,3 +8052,440 @@
   cursor: default;
   opacity: 0.65;
 }
+
+/* ───── 任务卡片状态徽章 & 系统/占位缩略图 ───── */
+.jobBadges {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+.jobThumbSystem,
+.jobThumbPlaceholder {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: linear-gradient(155deg, var(--card-2), var(--bg));
+  color: var(--text-2);
+  user-select: none;
+}
+
+.jobThumbSystem span:last-child,
+.jobThumbPlaceholder span:last-child {
+  font-size: 0.66rem;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  line-height: 1;
+  opacity: 0.88;
+}
+
+.jobThumbDot {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--muted);
+  opacity: 0.65;
+}
+
+.jobThumbSystem[data-tone="done"] {
+  border-color: color-mix(in srgb, var(--workspace-accent) 42%, var(--line));
+  background: linear-gradient(155deg, color-mix(in srgb, var(--workspace-accent) 18%, var(--card-2)), var(--bg));
+  color: var(--workspace-accent);
+}
+.jobThumbSystem[data-tone="done"] .jobThumbDot {
+  background: var(--workspace-accent);
+  opacity: 1;
+}
+
+.jobThumbSystem[data-tone="active"],
+.jobThumbPlaceholder[data-tone="active"] {
+  border-color: color-mix(in srgb, var(--workspace-accent) 50%, var(--line));
+  background: linear-gradient(155deg, color-mix(in srgb, var(--workspace-accent) 14%, var(--card-2)), var(--bg));
+  color: var(--text);
+}
+.jobThumbSystem[data-tone="active"] .jobThumbDot {
+  background: var(--workspace-accent);
+  opacity: 1;
+}
+
+.jobThumbSystem[data-tone="danger"],
+.jobThumbPlaceholder[data-tone="danger"] {
+  border-color: color-mix(in srgb, var(--danger) 40%, var(--line));
+  background: linear-gradient(155deg, color-mix(in srgb, var(--danger) 12%, var(--card-2)), var(--bg));
+  color: var(--danger);
+}
+.jobThumbSystem[data-tone="danger"] .jobThumbDot {
+  background: var(--danger);
+  opacity: 1;
+}
+
+.jobThumbSystem[data-tone="muted"],
+.jobThumbPlaceholder[data-tone="muted"] {
+  border-color: var(--line);
+  background: linear-gradient(155deg, var(--card-2), var(--card));
+  color: var(--muted);
+}
+
+/* ───── 任务 & 作品页移动端筛选与批量栏优化 ───── */
+.mobileSearchRow {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.mobileSearchRow .searchBox {
+  flex: 1;
+  min-width: 0;
+}
+
+.mobileFilterTrigger,
+.mobileOnlyFilterBlock,
+.mobileActiveFilters,
+.mobileBatchDock {
+  display: none;
+}
+
+.mobileFilterBadge {
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
+  border-radius: var(--r-full);
+  background: var(--workspace-accent);
+  color: #000000;
+  font-size: 0.66rem;
+  font-weight: 700;
+  display: inline-grid;
+  place-items: center;
+  line-height: 1;
+}
+
+.galleryBatchBar {
+  flex-direction: row;
+  align-items: center;
+}
+
+.batchSelectRow {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.batchQuickPicks {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.batchDesktopActions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+@media (max-width: 699px) {
+  .desktopFilterKindRow {
+    display: none;
+  }
+
+  .mobileFilterTrigger {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+    height: 42px;
+    padding: 0 12px;
+    border-radius: var(--r-md);
+    border: 1px solid var(--line);
+    background: var(--card);
+    color: var(--text-2);
+    font-size: 0.82rem;
+    font-weight: 600;
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+
+  .mobileFilterTrigger[data-active="true"] {
+    border-color: var(--primary);
+    background: var(--primary);
+    color: var(--on-primary);
+  }
+
+  .mobileChipScroll {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    overflow-y: hidden;
+    scrollbar-width: none;
+    -webkit-overflow-scrolling: touch;
+    gap: 6px;
+    padding-bottom: 1px;
+  }
+
+  .mobileChipScroll::-webkit-scrollbar,
+  .batchQuickPicks::-webkit-scrollbar,
+  .mobileBatchDock::-webkit-scrollbar,
+  .mobileActiveFilters::-webkit-scrollbar {
+    display: none;
+  }
+
+  .mobileChipScroll .chip {
+    min-height: 32px;
+    padding: 0 11px;
+    font-size: 0.8rem;
+  }
+
+  .mobileCollapsibleFilters {
+    display: none;
+  }
+
+  .mobileCollapsibleFilters[data-open="true"] {
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+    padding: 10px 12px;
+    border: 1px solid var(--line-strong);
+    border-radius: var(--r-md);
+    background: var(--card);
+  }
+
+  .mobileCollapsibleFilters[data-open="true"] .filterSelectWrap {
+    flex: none;
+    width: 100%;
+  }
+
+  .mobileCollapsibleFilters[data-open="true"] .chip {
+    justify-content: center;
+    min-height: 36px;
+  }
+
+  .mobileOnlyFilterBlock {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .mobileFilterLabel {
+    font-size: 0.74rem;
+    font-weight: 600;
+    color: var(--muted);
+  }
+
+  .mobileActiveFilters {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    overflow-x: auto;
+    scrollbar-width: none;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  .activeFilterPill {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 3px 9px;
+    border-radius: var(--r-full);
+    border: 1px solid color-mix(in srgb, var(--workspace-accent) 55%, var(--line));
+    background: color-mix(in srgb, var(--workspace-accent) 14%, var(--card));
+    color: var(--text);
+    font-size: 0.74rem;
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+
+  .activeFilterReset {
+    border: none;
+    background: transparent;
+    color: var(--muted);
+    font-size: 0.74rem;
+    padding: 3px 6px;
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+
+  /* 移动端任务卡更紧凑利落 */
+  .pageTitle h2 {
+    font-size: 1.05rem;
+    gap: 6px;
+  }
+
+  .jobCard {
+    padding: 10px 12px;
+    gap: 8px;
+  }
+
+  .jobTop {
+    gap: 10px;
+  }
+
+  .jobThumb {
+    width: 56px;
+    height: 56px;
+    border-radius: 10px;
+  }
+
+  .jobTitleRow strong {
+    font-size: 0.88rem;
+    line-height: 1.3;
+  }
+
+  .jobCard .cardActions {
+    gap: 6px;
+    flex-wrap: nowrap;
+  }
+
+  .jobCard .cardActions :global(.button.small) {
+    min-height: 34px;
+    padding: 0 10px;
+    font-size: 0.8rem;
+  }
+
+  .jobCard .iconGhost {
+    width: 34px;
+    height: 34px;
+  }
+
+  /* 移动端作品网格 & 批量操作底栏 */
+  .galleryGrid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+  }
+
+  .tileType {
+    top: 6px;
+    left: 6px;
+    padding: 1px 6px;
+    font-size: 0.62rem;
+  }
+
+  .tileCloudBadge {
+    top: 28px;
+    left: 6px;
+    padding: 1px 6px;
+    font-size: 0.6rem;
+  }
+
+  .tileCheck {
+    top: 6px;
+    right: 6px;
+    width: 22px;
+    height: 22px;
+  }
+
+  .tileHud {
+    left: 6px;
+    bottom: 6px;
+    font-size: 0.62rem;
+    padding: 1px 5px;
+  }
+
+  .stackBadge {
+    right: 6px;
+    bottom: 6px;
+    font-size: 0.64rem;
+    padding: 2px 6px;
+  }
+
+  .tileMeta {
+    padding: 6px 4px 6px 8px;
+    gap: 4px;
+  }
+
+  .tileMeta strong {
+    font-size: 0.78rem;
+  }
+
+  .tileMeta small,
+  .tilePrompt {
+    font-size: 0.68rem;
+  }
+
+  .starBtn {
+    width: 32px;
+    height: 32px;
+  }
+
+  .galleryBatchBar {
+    padding: 8px 10px;
+    gap: 6px;
+  }
+
+  .batchSelectRow {
+    width: 100%;
+    flex-wrap: nowrap;
+    justify-content: space-between;
+  }
+
+  .batchSelectRow strong {
+    font-size: 0.84rem;
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+
+  .batchQuickPicks {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    min-width: 0;
+    gap: 4px;
+  }
+
+  .batchQuickPicks :global(.button.small) {
+    min-height: 30px;
+    padding: 0 8px;
+    font-size: 0.74rem;
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+
+  .batchDesktopActions {
+    display: none;
+  }
+
+  .stack[data-batch-mode="true"] {
+    padding-bottom: 84px;
+  }
+
+  .mobileBatchDock {
+    position: fixed;
+    z-index: 36;
+    left: 10px;
+    right: 10px;
+    bottom: calc(var(--nav-h) + var(--safe-b) + 8px);
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    padding: 8px 10px;
+    overflow: visible;
+    border: 1px solid var(--line-strong);
+    border-radius: var(--r-lg);
+    background: var(--card-3);
+    box-shadow: 0 10px 30px rgba(0, 0, 0, 0.48);
+  }
+
+  .mobileBatchDock :global(.button.small) {
+    min-height: 34px;
+    padding: 0 10px;
+    font-size: 0.78rem;
+    white-space: nowrap;
+  }
+}

@@ -2,7 +2,7 @@ import { useCallback, useMemo, useState } from 'react';
 import {
   Image as ImageIcon, Film, Search, Star, Check, Eye, RotateCcw, Trash2, Play,
   Layers, CheckSquare, X, FileJson, RefreshCw, Workflow, Folder, FolderInput,
-  Cloud, CloudUpload, CloudOff,
+  Cloud, CloudUpload, CloudOff, SlidersHorizontal,
 } from 'lucide-react';
 import { assetUrl, type GalleryAsset, type GpuWorkflow, type Project } from '../lib/gpu-api';
 import {
@@ -77,6 +77,7 @@ export function GalleryPanel({
   const [expandedStacks, setExpandedStacks] = useState<Set<string>>(() => new Set());
   const [query, setQuery] = useState('');
   const [limit, setLimit] = useState(24);
+  const [mobileFiltersOpen, setMobileFiltersOpen] = useState(false);
   const [batchMode, setBatchMode] = useState(false);
   const [checkedIds, setCheckedIds] = useState<Set<string>>(() => new Set());
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -165,6 +166,20 @@ export function GalleryPanel({
 
   const stacks = useMemo(() => groupGalleryAssets(filtered), [filtered]);
   const hasMultiStacks = useMemo(() => stacks.some((s) => s.items.length > 1), [stacks]);
+
+  const activeSecondaryFilterCount =
+    (projectFilter ? 1 : 0)
+    + (activeWorkflowFilter ? 1 : 0)
+    + (hasMultiStacks && !stackedView ? 1 : 0)
+    + (showDiagnostics ? 1 : 0);
+
+  function resetSecondaryFilters() {
+    if (projectFilter && onProjectFilterChange) onProjectFilterChange('');
+    if (workflowFilter) setWorkflowFilter('');
+    if (!stackedView) setStackedView(true);
+    if (showDiagnostics) setShowDiagnostics(false);
+    setLimit(24);
+  }
 
   const selected = useMemo(() => (selectedId ? galleryById.get(selectedId) || null : null), [galleryById, selectedId]);
   const activeCheckedIds = useMemo(
@@ -396,7 +411,7 @@ export function GalleryPanel({
   }
 
   return (
-    <div className={styles.stack}>
+    <div className={styles.stack} data-batch-mode={batchMode ? 'true' : undefined}>
       <div className={styles.pageTitle}>
         <h2>
           <ImageIcon size={20} strokeWidth={1.6} aria-hidden />
@@ -429,31 +444,35 @@ export function GalleryPanel({
       {error && <p className="status error" role="alert">{error}</p>}
 
       {batchMode && (
-        <div className={styles.cleanupBar} role="toolbar" aria-label="批量管理作品">
-          <strong>已选 {activeCheckedIds.length} 件</strong>
-          <div className="actions">
-            <button
-              type="button"
-              className="button secondary small"
-              onClick={() => setCheckedIds(new Set(filtered.map((a) => a.id)))}
-            >
-              全选当前 ({filtered.length})
-            </button>
-            <button
-              type="button"
-              className="button secondary small"
-              onClick={() => setCheckedIds(new Set(unfavoritedIds))}
-            >
-              选中未收藏 ({unfavoritedIds.length})
-            </button>
-            <button
-              type="button"
-              className="button ghost small"
-              disabled={!activeCheckedIds.length}
-              onClick={() => setCheckedIds(new Set())}
-            >
-              清空选择
-            </button>
+        <div className={`${styles.cleanupBar} ${styles.galleryBatchBar}`} role="toolbar" aria-label="批量管理作品">
+          <div className={styles.batchSelectRow}>
+            <strong>已选 {activeCheckedIds.length} 件</strong>
+            <div className={styles.batchQuickPicks}>
+              <button
+                type="button"
+                className="button secondary small"
+                onClick={() => setCheckedIds(new Set(filtered.map((a) => a.id)))}
+              >
+                全选当前 ({filtered.length})
+              </button>
+              <button
+                type="button"
+                className="button secondary small"
+                onClick={() => setCheckedIds(new Set(unfavoritedIds))}
+              >
+                未收藏 ({unfavoritedIds.length})
+              </button>
+              <button
+                type="button"
+                className="button ghost small"
+                disabled={!activeCheckedIds.length}
+                onClick={() => setCheckedIds(new Set())}
+              >
+                清空
+              </button>
+            </div>
+          </div>
+          <div className={`actions ${styles.batchDesktopActions}`}>
             {onRequestMove && projects.length > 0 && (
               projects.length > 1 || activeCheckedIds.some((id) => galleryById.get(id)?.project_id !== projects[0]?.id)
             ) && (
@@ -520,25 +539,41 @@ export function GalleryPanel({
         </div>
       )}
 
-      <label className={styles.searchBox}>
-        <Search size={17} strokeWidth={1.6} aria-hidden />
-        <input
-          aria-label="搜索作品"
-          placeholder="搜索提示词、负面词、模型、Seed、工作流、文件名…"
-          value={query}
-          onChange={(e) => { setQuery(e.target.value); setLimit(24); }}
-        />
-        {query && (
-          <button
-            type="button"
-            className={styles.searchClear}
-            aria-label="清空搜索"
-            onClick={() => { setQuery(''); setLimit(24); }}
-          >
-            <X size={14} aria-hidden />
-          </button>
-        )}
-      </label>
+      <div className={styles.mobileSearchRow}>
+        <label className={styles.searchBox}>
+          <Search size={17} strokeWidth={1.6} aria-hidden />
+          <input
+            aria-label="搜索作品"
+            placeholder="搜索提示词、模型、Seed、工作流、文件名…"
+            value={query}
+            onChange={(e) => { setQuery(e.target.value); setLimit(24); }}
+          />
+          {query && (
+            <button
+              type="button"
+              className={styles.searchClear}
+              aria-label="清空搜索"
+              onClick={() => { setQuery(''); setLimit(24); }}
+            >
+              <X size={14} aria-hidden />
+            </button>
+          )}
+        </label>
+        <button
+          type="button"
+          className={styles.mobileFilterTrigger}
+          data-active={mobileFiltersOpen || activeSecondaryFilterCount > 0}
+          aria-expanded={mobileFiltersOpen}
+          aria-label="展开筛选条件"
+          onClick={() => setMobileFiltersOpen((v) => !v)}
+        >
+          <SlidersHorizontal size={15} strokeWidth={1.8} aria-hidden />
+          <span>筛选</span>
+          {activeSecondaryFilterCount > 0 && (
+            <span className={styles.mobileFilterBadge}>{activeSecondaryFilterCount}</span>
+          )}
+        </button>
+      </div>
       {query.trim() && (
         <p className="muted small" role="status">
           关键词「{query.trim()}」匹配 {filtered.length} 件作品（支持空格分隔多关键词同时匹配提示词与参数）
@@ -546,7 +581,7 @@ export function GalleryPanel({
       )}
 
       <div className={styles.filterBar}>
-        <div className={styles.chipRow}>
+        <div className={`${styles.chipRow} ${styles.mobileChipScroll}`}>
           {chip('all', '全部')}
           {chip('image', '图片')}
           {chip('video', '视频')}
@@ -554,7 +589,7 @@ export function GalleryPanel({
           {chip('unfavorited', '未收藏')}
           {chip('imgbed', '已上云', <Cloud size={13} strokeWidth={1.8} aria-hidden />)}
         </div>
-        <div className={styles.filterRight}>
+        <div className={`${styles.filterRight} ${styles.mobileCollapsibleFilters}`} data-open={mobileFiltersOpen}>
           {onProjectFilterChange && (projects.length > 0 || extraProjectIds.length > 0) && (
             <label className={`small muted ${styles.filterSelectWrap}`}>
               <Folder size={13} aria-hidden />
@@ -630,6 +665,38 @@ export function GalleryPanel({
         </div>
       </div>
 
+      {activeSecondaryFilterCount > 0 && !mobileFiltersOpen && (
+        <div className={styles.mobileActiveFilters}>
+          {projectFilter && onProjectFilterChange && (
+            <button type="button" className={styles.activeFilterPill} onClick={() => onProjectFilterChange('')}>
+              <span>项目: {projectTitleById(projectFilter, projects)}</span>
+              <X size={11} aria-hidden />
+            </button>
+          )}
+          {activeWorkflowFilter && (
+            <button type="button" className={styles.activeFilterPill} onClick={() => setWorkflowFilter('')}>
+              <span>工作流: {workflowLabel(activeWorkflowFilter)}</span>
+              <X size={11} aria-hidden />
+            </button>
+          )}
+          {hasMultiStacks && !stackedView && (
+            <button type="button" className={styles.activeFilterPill} onClick={() => setStackedView(true)}>
+              <span>批次已展开</span>
+              <X size={11} aria-hidden />
+            </button>
+          )}
+          {showDiagnostics && (
+            <button type="button" className={styles.activeFilterPill} onClick={() => setShowDiagnostics(false)}>
+              <span>含诊断文件</span>
+              <X size={11} aria-hidden />
+            </button>
+          )}
+          <button type="button" className={styles.activeFilterReset} onClick={resetSecondaryFilters}>
+            重置
+          </button>
+        </div>
+      )}
+
       {filtered.length ? (
         stackedView && hasMultiStacks ? (
           <div className={styles.stack}>
@@ -671,6 +738,74 @@ export function GalleryPanel({
 
       {(stackedView && hasMultiStacks ? stacks.length : filtered.length) > limit && (
         <button className="button secondary block" type="button" onClick={() => setLimit(limit + 24)}>加载更多作品</button>
+      )}
+
+      {batchMode && (
+        <div className={styles.mobileBatchDock} role="toolbar" aria-label="移动端批量操作">
+          {onRequestMove && projects.length > 0 && (
+            projects.length > 1 || activeCheckedIds.some((id) => galleryById.get(id)?.project_id !== projects[0]?.id)
+          ) && (
+            <button
+              type="button"
+              className="button secondary small"
+              disabled={!activeCheckedIds.length}
+              onClick={() => onRequestMove(activeCheckedIds, {
+                currentProjectId: activeCheckedIds.length === 1
+                  ? galleryById.get(activeCheckedIds[0])?.project_id
+                  : undefined,
+                onMoved: (movedIds) => {
+                  const moved = new Set(movedIds);
+                  setCheckedIds((curr) => {
+                    const next = new Set(curr);
+                    moved.forEach((id) => next.delete(id));
+                    return next;
+                  });
+                },
+              })}
+            >
+              <FolderInput size={14} aria-hidden />移动 ({activeCheckedIds.length})
+            </button>
+          )}
+          {onBatchDownload && (
+            <BatchZipDownloadButton
+              count={activeCheckedIds.length}
+              hasStrippable={hasStrippableSelected}
+              busy={downloadingBatch}
+              mode={downloadMode}
+              onModeChange={handleDownloadModeChange}
+              onDownload={(mode) => void executeBatchDownload(mode)}
+            />
+          )}
+          <button
+            type="button"
+            className="button secondary small"
+            disabled={!activeCheckedIds.length}
+            onClick={() => setImgbedBatchAction('upload')}
+          >
+            <CloudUpload size={14} aria-hidden />上云 ({checkedUploadableCount})
+          </button>
+          {checkedUploadedCount > 0 && (
+            <button
+              type="button"
+              className="button secondary small"
+              onClick={() => setImgbedBatchAction('delete')}
+            >
+              <CloudOff size={14} aria-hidden />删云 ({checkedUploadedCount})
+            </button>
+          )}
+          <button
+            type="button"
+            className="button danger small"
+            disabled={!activeCheckedIds.length || deletingBatch}
+            onClick={() => setConfirmBatchDelete({
+              ids: activeCheckedIds,
+              title: `删除选中的 ${activeCheckedIds.length} 件作品？`,
+              description: '文件将从存储中永久移除，删除后无法恢复。',
+            })}
+          >
+            <Trash2 size={14} aria-hidden />删除 ({activeCheckedIds.length})
+          </button>
+        </div>
       )}
 
       {!batchMode && selected && inspectedId === undefined && (

@@ -2,6 +2,7 @@ import { useCallback, useMemo, useState } from 'react';
 import {
   Zap, Search, RefreshCw, Image as ImageIcon, Film, Loader, ChevronRight, ChevronDown,
   Square, RotateCcw, Trash2, Layers, Eraser, Folder, Terminal, ScanText,
+  SlidersHorizontal, X, Workflow, Cpu, ArrowLeftRight,
 } from 'lucide-react';
 import { formatReverseModelLabel, formatReverseStyleLabel, reverseJobThumbnailUrl, type GpuJob, type GpuWorkflow, type Project } from '../lib/gpu-api';
 import styles from '../gpu.module.css';
@@ -74,8 +75,19 @@ export function TasksPanel({
     older: true,
   });
   const [cleanupMenuOpen, setCleanupMenuOpen] = useState(false);
+  const [mobileFiltersOpen, setMobileFiltersOpen] = useState(false);
   const [pendingClear, setPendingClear] = useState<{ title: string; description: string; request: JobClearRequest } | null>(null);
   const [failedReverseThumbs, setFailedReverseThumbs] = useState<Set<string>>(() => new Set());
+  const [failedThumbs, setFailedThumbs] = useState<Set<string>>(() => new Set());
+
+  const markThumbFailed = useCallback((key: string) => {
+    setFailedThumbs((curr) => {
+      if (curr.has(key)) return curr;
+      const next = new Set(curr);
+      next.add(key);
+      return next;
+    });
+  }, []);
 
   const stateOf = (job: GpuJob) => String(job.state || 'queued').toLowerCase();
   const isActive = (job: GpuJob) => !terminalStates.has(stateOf(job));
@@ -175,6 +187,22 @@ export function TasksPanel({
   }, [filtered]);
 
   const singleBucketOnly = activeEntries.length === 0 && buckets.length === 1;
+  const isCustomStateFilter = !['all', 'running', 'completed', 'failed'].includes(filter);
+  const activeSecondaryFilterCount =
+    (jobKind !== 'all' ? 1 : 0)
+    + (projectFilter ? 1 : 0)
+    + (!projectFilter && showSystemJobs ? 1 : 0)
+    + (hasMultiBatches && !stackBatches ? 1 : 0)
+    + (isCustomStateFilter ? 1 : 0);
+
+  function resetSecondaryFilters() {
+    setJobKind('all');
+    if (projectFilter && onProjectFilterChange) onProjectFilterChange('');
+    if (showSystemJobs && onShowSystemJobsChange) onShowSystemJobsChange(false);
+    if (!stackBatches) setStackBatches(true);
+    if (isCustomStateFilter) setFilter('all');
+    setLimit(30);
+  }
 
   function toggleBatch(batchId: string) {
     setExpandedBatches((curr) => {
@@ -201,10 +229,95 @@ export function TasksPanel({
     <button type="button" className={styles.chip} data-active={filter === value} onClick={() => setFilter(value)}>{label}</button>
   );
 
+  function renderJobThumbContent(job: GpuJob, opts: {
+    reverse: boolean;
+    systemJob: boolean;
+    video: boolean;
+    done: boolean;
+    running: boolean;
+    waiting: boolean;
+    failed: boolean;
+    cancelled: boolean;
+    thumb: string;
+    showReverseThumb: boolean;
+  }) {
+    const { reverse, systemJob, video, done, running, waiting, failed, cancelled, thumb, showReverseThumb } = opts;
+    if (reverse) {
+      if (showReverseThumb) {
+        return (
+          <img
+            src={reverseJobThumbnailUrl(job.id)}
+            alt=""
+            loading="lazy"
+            onError={() => {
+              setFailedReverseThumbs((curr) => {
+                if (curr.has(job.id)) return curr;
+                const next = new Set(curr);
+                next.add(job.id);
+                return next;
+              });
+            }}
+          />
+        );
+      }
+      return (
+        <div className={styles.jobThumbPlaceholder} data-tone={running || waiting ? 'active' : failed ? 'danger' : 'muted'}>
+          {running || waiting ? <Loader size={18} strokeWidth={1.7} className={styles.spin} aria-hidden /> : <ScanText size={19} strokeWidth={1.6} aria-hidden />}
+          <span>反推</span>
+        </div>
+      );
+    }
+
+    if (systemJob) {
+      const wf = String(job.workflow_key || '');
+      const isNative = wf === 'system/native-comfy' || wf.startsWith('system/native') || String(job.project_id || '').startsWith('native-comfy-');
+      const isSmoke = wf === 'system/cuda-smoke' || String(job.project_id || '').startsWith('system-smoke-');
+      const isTransfer = wf === 'system/domain-transfer';
+      const tone = running || waiting ? 'active' : done ? 'done' : cancelled ? 'muted' : failed ? 'danger' : 'muted';
+      const Icon = isNative ? Workflow : isSmoke ? Cpu : isTransfer ? ArrowLeftRight : Terminal;
+      const badge = isNative ? '原生' : isSmoke ? '冒烟' : isTransfer ? '传输' : '系统';
+      return (
+        <div className={styles.jobThumbSystem} data-tone={tone}>
+          <span className={styles.jobThumbDot} aria-hidden />
+          {running || waiting ? <Loader size={19} strokeWidth={1.8} className={styles.spin} aria-hidden /> : <Icon size={20} strokeWidth={1.65} aria-hidden />}
+          <span>{badge}</span>
+        </div>
+      );
+    }
+
+    if (thumb) {
+      const thumbAssetId = job.output_asset_ids?.[0] || job.id;
+      return (
+        <img
+          src={thumb}
+          alt=""
+          loading="lazy"
+          onError={() => markThumbFailed(thumbAssetId)}
+        />
+      );
+    }
+
+    const tone = running || waiting ? 'active' : cancelled ? 'muted' : failed ? 'danger' : 'muted';
+    const label = running ? '运行中' : waiting ? '排队' : video ? '视频' : cancelled ? '已取消' : failed ? '失败' : '无预览';
+    return (
+      <div className={styles.jobThumbPlaceholder} data-tone={tone}>
+        {running || waiting ? (
+          <Loader size={18} strokeWidth={1.7} className={styles.spin} aria-hidden />
+        ) : video ? (
+          <Film size={19} strokeWidth={1.6} aria-hidden />
+        ) : (
+          <ImageIcon size={19} strokeWidth={1.6} aria-hidden />
+        )}
+        <span>{label}</span>
+      </div>
+    );
+  }
+
   function renderJobCard(job: GpuJob, index: number, nested = false) {
     const jobKey = String(job.id || job.job_id || `job-${index}`);
     const s = stateOf(job);
     const reverse = job.job_kind === 'image_reverse';
+    const systemJob = isSystemJob(job);
     const stagePct = typeof job.stage_progress === 'number' && Number.isFinite(job.stage_progress)
       ? Math.max(0, Math.min(100, Math.round(job.stage_progress)))
       : null;
@@ -212,9 +325,13 @@ export function TasksPanel({
     const done = DONE.includes(s);
     const running = RUNNING.includes(s);
     const failed = FAILED.includes(s);
+    const cancelled = s === 'cancelled' || s === 'cancelled_local';
     const waiting = WAITING.includes(s);
     const video = /i2v|video|ref2v|t2v/i.test(job.workflow_key || '');
-    const thumb = done && job.output_asset_ids?.[0] && !video ? `/api/assets/${job.output_asset_ids[0]}/thumbnail` : '';
+    const firstAssetId = job.output_asset_ids?.[0];
+    const thumb = !systemJob && done && firstAssetId && !video && !failedThumbs.has(firstAssetId)
+      ? `/api/assets/${firstAssetId}/thumbnail`
+      : '';
     const showReverseThumb = Boolean(
       reverse
       && job.reverse_request?.source_summary?.has_thumbnail
@@ -239,39 +356,35 @@ export function TasksPanel({
       <article className={`${styles.jobCard} ${nested ? styles.nestedJobCard : ''}`} key={jobKey} data-inspected={selectedId === job.id}>
         <div className={styles.jobTop}>
           <div className={styles.jobThumb}>
-            {reverse ? (
-              showReverseThumb ? (
-                <img
-                  src={reverseJobThumbnailUrl(job.id)}
-                  alt=""
-                  loading="lazy"
-                  onError={() => {
-                    setFailedReverseThumbs((curr) => {
-                      if (curr.has(job.id)) return curr;
-                      const next = new Set(curr);
-                      next.add(job.id);
-                      return next;
-                    });
-                  }}
-                />
-              ) : (
-                <ScanText size={22} strokeWidth={1.4} aria-hidden />
-              )
-            ) : thumb ? <img src={thumb} alt="" loading="lazy" /> : video ? <Film size={22} strokeWidth={1.4} aria-hidden /> : <ImageIcon size={22} strokeWidth={1.4} aria-hidden />}
+            {renderJobThumbContent(job, {
+              reverse,
+              systemJob,
+              video,
+              done,
+              running,
+              waiting,
+              failed,
+              cancelled,
+              thumb,
+              showReverseThumb,
+            })}
           </div>
           <div className={styles.jobInfo}>
             <div className={styles.jobTitleRow}>
               <strong title={job.workflow_key ? `${wfName(job.workflow_key)} (${job.workflow_key})` : job.id}>
                 {reverse ? formatReverseModelLabel(job.reverse_request) : job.workflow_key ? wfName(job.workflow_key) : `任务 ${job.id.slice(0, 8)}`}
               </strong>
-              {reverse && <span className="pill">图片反推</span>}
-              <span className={`pill ${done ? 'solid' : failed ? 'danger' : ''}`}>{jobStateLabel(job.state)}</span>
+              <span className={styles.jobBadges}>
+                {reverse && <span className="pill">图片反推</span>}
+                {retained && <span className="pill">已保留</span>}
+                <span className={`pill ${done ? 'solid' : failed ? 'danger' : ''}`}>{jobStateLabel(job.state)}</span>
+              </span>
             </div>
             <p className="muted small">
               {[
                 showProjectTag ? projectTitleById(job.project_id, projects) : '',
                 reverse && job.reverse_request ? formatReverseStyleLabel(job.reverse_request)
-                  : isSystemJob(job) ? '系统任务' : video ? '视频' : '图片',
+                  : systemJob ? '系统任务' : video ? '视频' : '图片',
                 reverse && job.reverse_request?.borrowed_native ? '借用原生域' : reverse ? '创作域' : '',
                 size,
                 job.provider === 'mock' ? '模拟' : job.provider === 'colab' ? 'Colab' : '',
@@ -302,7 +415,6 @@ export function TasksPanel({
         <div className={styles.cardActions}>
           <button className="button small" style={{ flex: 1 }} type="button" aria-pressed={selectedId === job.id} onClick={() => onDetail(job)}>查看详情</button>
           {liveInstance && !retained && onRetain && <button className="button secondary small" type="button" onClick={() => onRetain(job)}>保留这台机器</button>}
-          {retained && <span className="pill">已保留{job.retained_until ? `至 ${formatDateTime(String(job.retained_until))}` : ''}</span>}
           {!isTerminal ? (
             <button className="button secondary small" style={{ flex: 1 }} type="button" onClick={() => onCancel(job.id)}>
               <Square size={13} strokeWidth={1.8} aria-hidden />取消
@@ -336,9 +448,9 @@ export function TasksPanel({
     const total = entry.jobs.length;
     const video = /i2v|video|ref2v|t2v/i.test(entry.workflowKey);
     const thumbs = entry.jobs
-      .filter((j) => DONE.includes(stateOf(j)) && j.output_asset_ids?.[0] && !video)
+      .filter((j) => !isSystemJob(j) && DONE.includes(stateOf(j)) && j.output_asset_ids?.[0] && !video && !failedThumbs.has(j.output_asset_ids[0]))
       .slice(0, 4)
-      .map((j) => `/api/assets/${j.output_asset_ids![0]}/thumbnail`);
+      .map((j) => ({ id: j.output_asset_ids![0], src: `/api/assets/${j.output_asset_ids![0]}/thumbnail` }));
     const summaryParts = [
       entry.activeCount > 0 ? `${entry.activeCount} 进行中` : '',
       entry.doneCount > 0 ? `${entry.doneCount} 完成` : '',
@@ -380,8 +492,8 @@ export function TasksPanel({
 
           {thumbs.length > 0 && !isOpen && (
             <div className={styles.batchThumbs} aria-label="本批次缩略图预览">
-              {thumbs.map((src, idx) => (
-                <img key={idx} src={src} alt="" loading="lazy" />
+              {thumbs.map((t) => (
+                <img key={t.id} src={t.src} alt="" loading="lazy" onError={() => markThumbFailed(t.id)} />
               ))}
               {entry.doneCount > thumbs.length && <span className={styles.batchMore}>+{entry.doneCount - thumbs.length}</span>}
             </div>
@@ -511,24 +623,69 @@ export function TasksPanel({
 
       {error && <p className="status error" role="alert">{error}</p>}
 
-      <label className={styles.searchBox}>
-        <Search size={17} strokeWidth={1.6} aria-hidden />
-        <input aria-label="搜索任务" placeholder="搜索任务（名称、编号、批次）" value={query} onChange={(e) => { setQuery(e.target.value); setLimit(30); }} />
-      </label>
+      <div className={styles.mobileSearchRow}>
+        <label className={styles.searchBox}>
+          <Search size={17} strokeWidth={1.6} aria-hidden />
+          <input aria-label="搜索任务" placeholder="搜索任务（名称、编号、批次）" value={query} onChange={(e) => { setQuery(e.target.value); setLimit(30); }} />
+          {query && (
+            <button
+              type="button"
+              className={styles.searchClear}
+              aria-label="清空搜索"
+              onClick={() => { setQuery(''); setLimit(30); }}
+            >
+              <X size={14} aria-hidden />
+            </button>
+          )}
+        </label>
+        <button
+          type="button"
+          className={styles.mobileFilterTrigger}
+          data-active={mobileFiltersOpen || activeSecondaryFilterCount > 0}
+          aria-expanded={mobileFiltersOpen}
+          aria-label="展开筛选条件"
+          onClick={() => setMobileFiltersOpen((v) => !v)}
+        >
+          <SlidersHorizontal size={15} strokeWidth={1.8} aria-hidden />
+          <span>筛选</span>
+          {activeSecondaryFilterCount > 0 && (
+            <span className={styles.mobileFilterBadge}>{activeSecondaryFilterCount}</span>
+          )}
+        </button>
+      </div>
 
-      <div className={styles.chipRow} role="group" aria-label="任务类型">
+      <div className={`${styles.chipRow} ${styles.desktopFilterKindRow}`} role="group" aria-label="任务类型">
         {([['all', '全部'], ['creation', '生成'], ['reverse', '反推']] as const).map(([key, label]) =>
           <button key={key} type="button" className={styles.chip} data-active={jobKind === key}
             aria-pressed={jobKind === key} onClick={() => { setJobKind(key); setLimit(30); }}>{label}</button>)}
       </div>
+
       <div className={styles.filterBar}>
-        <div className={styles.chipRow}>
+        <div className={`${styles.chipRow} ${styles.mobileChipScroll}`}>
           {chip('all', `全部 ${uniqueJobs.length}`)}
           {chip('running', `进行中 ${counts.running}`)}
           {chip('completed', `已完成 ${counts.completed}`)}
           {counts.failed > 0 && chip('failed', `失败/取消 ${counts.failed}`)}
         </div>
-        <div className={styles.filterRight}>
+        <div className={`${styles.filterRight} ${styles.mobileCollapsibleFilters}`} data-open={mobileFiltersOpen}>
+          <div className={styles.mobileOnlyFilterBlock}>
+            <span className={styles.mobileFilterLabel}>任务类型</span>
+            <div className={styles.chipRow} role="group" aria-label="任务类型">
+              {([['all', '全部'], ['creation', '生成'], ['reverse', '反推']] as const).map(([key, label]) => (
+                <button
+                  key={key}
+                  type="button"
+                  className={styles.chip}
+                  data-active={jobKind === key}
+                  aria-pressed={jobKind === key}
+                  onClick={() => { setJobKind(key); setLimit(30); }}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          </div>
+
           {onProjectFilterChange && projects.length > 0 && (
             <label className={`small muted ${styles.filterSelectWrap}`}>
               <Folder size={13} aria-hidden />
@@ -570,12 +727,50 @@ export function TasksPanel({
               <Layers size={13} strokeWidth={1.7} aria-hidden />{stackBatches ? '批次已堆叠' : '按批次堆叠'}
             </button>
           )}
-          <select aria-label="按状态筛选" className={styles.miniSelect} value={['all', 'running', 'completed', 'failed'].includes(filter) ? '' : filter} onChange={(e) => setFilter(e.target.value || 'all')}>
+          <select aria-label="按状态筛选" className={styles.miniSelect} value={isCustomStateFilter ? filter : ''} onChange={(e) => setFilter(e.target.value || 'all')}>
             <option value="">更多状态</option>
             {[...new Set(uniqueJobs.map((job) => job.state || 'queued'))].map((state) => <option value={state} key={state}>{jobStateLabel(state)}</option>)}
           </select>
         </div>
       </div>
+
+      {activeSecondaryFilterCount > 0 && !mobileFiltersOpen && (
+        <div className={styles.mobileActiveFilters}>
+          {jobKind !== 'all' && (
+            <button type="button" className={styles.activeFilterPill} onClick={() => setJobKind('all')}>
+              <span>类型: {jobKind === 'creation' ? '生成' : '反推'}</span>
+              <X size={11} aria-hidden />
+            </button>
+          )}
+          {projectFilter && onProjectFilterChange && (
+            <button type="button" className={styles.activeFilterPill} onClick={() => onProjectFilterChange('')}>
+              <span>项目: {projectTitleById(projectFilter, projects)}</span>
+              <X size={11} aria-hidden />
+            </button>
+          )}
+          {!projectFilter && showSystemJobs && onShowSystemJobsChange && (
+            <button type="button" className={styles.activeFilterPill} onClick={() => onShowSystemJobsChange(false)}>
+              <span>含系统任务</span>
+              <X size={11} aria-hidden />
+            </button>
+          )}
+          {hasMultiBatches && !stackBatches && (
+            <button type="button" className={styles.activeFilterPill} onClick={() => setStackBatches(true)}>
+              <span>批次已展开</span>
+              <X size={11} aria-hidden />
+            </button>
+          )}
+          {isCustomStateFilter && (
+            <button type="button" className={styles.activeFilterPill} onClick={() => setFilter('all')}>
+              <span>状态: {jobStateLabel(filter)}</span>
+              <X size={11} aria-hidden />
+            </button>
+          )}
+          <button type="button" className={styles.activeFilterReset} onClick={resetSecondaryFilters}>
+            重置
+          </button>
+        </div>
+      )}
 
       {counts.running > 0 && filter !== 'running' && (
         <button type="button" className={styles.banner} onClick={() => setFilter('running')}>

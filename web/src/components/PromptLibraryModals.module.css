@@ -396,6 +396,142 @@
   font-variant-numeric: tabular-nums;
 }
 
+.catAllItem {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--line);
+  background: var(--bg);
+  color: var(--text-2);
+  overflow: hidden;
+}
+
+.catAllItem[data-active="true"] {
+  background: var(--primary);
+  color: var(--on-primary);
+  border-color: var(--primary);
+  font-weight: 600;
+}
+
+.catAllItemMain {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 8px 10px;
+  border: none;
+  background: transparent;
+  color: inherit;
+  font-size: 0.78rem;
+  font-weight: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.catAllBtnSub {
+  font-size: 0.68rem;
+  opacity: 0.68;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 44%;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+.catAllDeleteBtn {
+  display: inline-grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  flex-shrink: 0;
+  border: none;
+  border-left: 1px solid color-mix(in srgb, currentColor 14%, transparent);
+  background: transparent;
+  color: inherit;
+  opacity: 0.68;
+  cursor: pointer;
+}
+
+.catAllDeleteBtn:hover {
+  opacity: 1;
+  background: rgba(128, 128, 128, 0.18);
+}
+
+.quickPillWrap {
+  display: inline-flex;
+  align-items: center;
+  border-radius: var(--r-full);
+  border: 1px solid var(--line);
+  background: var(--bg);
+  color: var(--text-2);
+  overflow: hidden;
+  flex-shrink: 0;
+}
+
+.quickPillWrap:hover {
+  border-color: var(--line-strong);
+  color: var(--text);
+}
+
+.quickPillWrap[data-active="true"] {
+  background: var(--primary);
+  color: var(--on-primary);
+  border-color: var(--primary);
+  font-weight: 600;
+}
+
+.quickPillMain {
+  display: inline-flex;
+  align-items: center;
+  padding: 4px 10px;
+  border: none;
+  background: transparent;
+  color: inherit;
+  font-size: 0.78rem;
+  font-weight: inherit;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.quickPillDel {
+  display: inline-grid;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  margin-right: 3px;
+  margin-left: -4px;
+  border: none;
+  border-radius: var(--r-full);
+  background: transparent;
+  color: inherit;
+  opacity: 0.55;
+  cursor: pointer;
+}
+
+.quickPillDel:hover {
+  opacity: 1;
+  background: rgba(128, 128, 128, 0.22);
+}
+
+.quickAddSheetBox {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.quickAddSheetRow {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.sidebarBarWrap {
+  display: contents;
+}
+
 .activeFilterStrip {
   display: none;
   align-items: center;
@@ -1395,10 +1531,21 @@
     overflow: hidden;
   }
 
-  .sidebar {
+  .sidebarBarWrap {
+    display: flex;
+    align-items: center;
+    gap: 6px;
     flex: 0 0 auto;
-    border-right: none;
+    padding: 6px 10px;
     border-bottom: 1px solid var(--line);
+    background: var(--bg);
+  }
+
+  .sidebar {
+    flex: 1 1 auto;
+    min-width: 0;
+    border-right: none;
+    border-bottom: none;
     flex-direction: row;
     flex-wrap: nowrap;
     align-items: center;
@@ -1406,9 +1553,10 @@
     overflow-y: hidden;
     scrollbar-width: none;
     -webkit-overflow-scrolling: touch;
-    padding: 6px 10px;
+    padding: 0 12px 0 0;
     gap: 6px;
     max-height: none;
+    mask-image: linear-gradient(to right, #000 calc(100% - 14px), transparent);
   }
   .sideItem {
     width: auto;
@@ -1443,6 +1591,7 @@
     display: none;
   }
   .modal[data-mobile-detail="true"] .mainPane,
+  .modal[data-mobile-detail="true"] .sidebarBarWrap,
   .modal[data-mobile-detail="true"] .sidebar,
   .modal[data-mobile-detail="true"] .tabBar,
   .modal[data-mobile-detail="true"] .subBar,

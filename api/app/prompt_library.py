@@ -11,6 +11,7 @@ import re
 import shutil
 import threading
 import time
+import uuid
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote as url_quote
@@ -490,6 +491,147 @@ def format_danbooru_post(post: dict[str, Any]) -> dict[str, Any] | None:
         "copyrights": _split_tags("tag_string_copyright"),
         "general": _split_tags("tag_string_general", check_junk=True),
     }
+
+
+# ---------------------------------------------------------------------------
+# Danbooru Quick Tags (DB-backed per owner for multi-device sync)
+# ---------------------------------------------------------------------------
+
+DANBOORU_HOT_CHIP: dict[str, Any] = {
+    "id": "builtin_hot",
+    "label": "🔥 今日热门",
+    "query": "",
+    "builtin": True,
+}
+
+DEFAULT_DANBOORU_QUICK_TAGS: list[dict[str, Any]] = [
+    DANBOORU_HOT_CHIP,
+    {"id": "builtin_ba", "label": "蔚蓝档案", "query": "blue_archive", "builtin": True},
+    {"id": "builtin_genshin", "label": "原神", "query": "genshin_impact", "builtin": True},
+    {"id": "builtin_maid", "label": "女仆装", "query": "maid", "builtin": True},
+    {"id": "builtin_white_thighhighs", "label": "白丝", "query": "white_thighhighs", "builtin": True},
+    {"id": "builtin_serafuku", "label": "水手服", "query": "serafuku", "builtin": True},
+    {"id": "builtin_beach", "label": "海边蓝天", "query": "beach blue_sky", "builtin": True},
+]
+
+_DANBOORU_QUICK_TAGS_MAX = 60
+_DANBOORU_QUICK_TAGS_LOCK = threading.Lock()
+
+
+def _danbooru_quick_tags_key(owner_id: str) -> str:
+    return "danbooru-quick-tags:" + hashlib.sha256(str(owner_id or "owner").encode("utf-8")).hexdigest()[:40]
+
+
+def _normalize_danbooru_quick_tags(raw_items: Any) -> list[dict[str, Any]]:
+    result: list[dict[str, Any]] = [dict(DANBOORU_HOT_CHIP)]
+    seen_queries: set[str] = {""}
+    seen_ids: set[str] = {DANBOORU_HOT_CHIP["id"]}
+    if not isinstance(raw_items, list):
+        return result
+    for entry in raw_items:
+        if not isinstance(entry, dict):
+            continue
+        clean_query = " ".join(str(entry.get("query") or "").strip().split())[:200]
+        q_key = clean_query.lower()
+        if not clean_query or q_key in seen_queries:
+            continue
+        clean_label = str(entry.get("label") or "").strip()[:40] or clean_query[:40]
+        raw_id = str(entry.get("id") or "").strip()[:48]
+        if not raw_id or raw_id in seen_ids:
+            raw_id = f"custom_{hashlib.sha256(q_key.encode('utf-8')).hexdigest()[:12]}"
+        seen_queries.add(q_key)
+        seen_ids.add(raw_id)
+        result.append(
+            {
+                "id": raw_id,
+                "label": clean_label,
+                "query": clean_query,
+                "builtin": bool(entry.get("builtin", False)),
+            }
+        )
+        if len(result) >= _DANBOORU_QUICK_TAGS_MAX:
+            break
+    return result
+
+
+def get_danbooru_quick_tags(store, owner_id: str) -> dict[str, Any]:
+    key = _danbooru_quick_tags_key(owner_id)
+    row = store.get("settings", key, owner_id)
+    if not row or not isinstance(row.get("items"), list):
+        return {
+            "items": [dict(x) for x in DEFAULT_DANBOORU_QUICK_TAGS],
+            "is_custom": False,
+        }
+    return {
+        "items": _normalize_danbooru_quick_tags(row.get("items")),
+        "is_custom": True,
+    }
+
+
+def _save_danbooru_quick_tags(store, owner_id: str, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    key = _danbooru_quick_tags_key(owner_id)
+    normalized = _normalize_danbooru_quick_tags(items)
+    payload = {"items": normalized}
+    if store.get("settings", key, owner_id) is not None:
+        store.update("settings", key, payload, owner_id)
+    else:
+        store.create("settings", owner_id, payload, record_id=key)
+    return normalized
+
+
+def add_danbooru_quick_tag(store, owner_id: str, label: str, query: str) -> dict[str, Any]:
+    clean_query = " ".join(str(query or "").strip().split())
+    if not clean_query:
+        raise ValueError("快捷标签查询词不能为空")
+    if len(clean_query) > 200:
+        raise ValueError("快捷标签查询词不能超过 200 个字符")
+    clean_label = str(label or "").strip()[:40] or clean_query[:40]
+    with _DANBOORU_QUICK_TAGS_LOCK:
+        current = get_danbooru_quick_tags(store, owner_id)["items"]
+        q_key = clean_query.lower()
+        updated = False
+        next_items: list[dict[str, Any]] = []
+        for item in current:
+            if str(item.get("query") or "").strip().lower() == q_key:
+                next_items.append({**item, "label": clean_label, "query": clean_query})
+                updated = True
+            else:
+                next_items.append(item)
+        if not updated:
+            if len(next_items) >= _DANBOORU_QUICK_TAGS_MAX:
+                raise ValueError(f"最多保存 {_DANBOORU_QUICK_TAGS_MAX} 个快捷标签")
+            next_items.append(
+                {
+                    "id": f"custom_{uuid.uuid4().hex[:12]}",
+                    "label": clean_label,
+                    "query": clean_query,
+                    "builtin": False,
+                }
+            )
+        saved = _save_danbooru_quick_tags(store, owner_id, next_items)
+        return {"items": saved, "is_custom": True}
+
+
+def delete_danbooru_quick_tag(store, owner_id: str, tag_id: str) -> dict[str, Any]:
+    clean_id = str(tag_id or "").strip()
+    if not clean_id or clean_id == DANBOORU_HOT_CHIP["id"]:
+        raise ValueError("默认热门标签不可删除")
+    with _DANBOORU_QUICK_TAGS_LOCK:
+        current = get_danbooru_quick_tags(store, owner_id)["items"]
+        next_items = [item for item in current if item.get("id") != clean_id]
+        saved = _save_danbooru_quick_tags(store, owner_id, next_items)
+        return {"items": saved, "is_custom": True}
+
+
+def reset_danbooru_quick_tags(store, owner_id: str) -> dict[str, Any]:
+    key = _danbooru_quick_tags_key(owner_id)
+    with _DANBOORU_QUICK_TAGS_LOCK:
+        if store.get("settings", key, owner_id) is not None:
+            store.delete("settings", key, owner_id)
+        return {
+            "items": [dict(x) for x in DEFAULT_DANBOORU_QUICK_TAGS],
+            "is_custom": False,
+        }
 
 
 # ---------------------------------------------------------------------------

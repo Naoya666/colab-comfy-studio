@@ -105,6 +105,18 @@ export interface DanbooruAutocompleteItem {
   count: number;
 }
 
+export interface DanbooruQuickTag {
+  id: string;
+  label: string;
+  query: string;
+  builtin?: boolean;
+}
+
+export interface DanbooruQuickTagsResponse {
+  items: DanbooruQuickTag[];
+  is_custom: boolean;
+}
+
 export interface WildcardCard {
   type: string;
   name: string;
@@ -218,6 +230,24 @@ export function drawPoseWearBlindbox(params: {
 export function danbooruAutocomplete(q: string, limit = 10): Promise<{ items: DanbooruAutocompleteItem[] }> {
   const qs = new URLSearchParams({ q, limit: String(limit) });
   return apiFetch(`/api/prompt-library/danbooru/autocomplete?${qs.toString()}`);
+}
+
+export function fetchDanbooruQuickTags(): Promise<DanbooruQuickTagsResponse> {
+  return apiFetch('/api/prompt-library/danbooru/quick-tags');
+}
+
+export function addDanbooruQuickTag(label: string, query: string): Promise<DanbooruQuickTagsResponse> {
+  return apiFetch('/api/prompt-library/danbooru/quick-tags', postJson({ label, query }));
+}
+
+export function deleteDanbooruQuickTag(tagId: string): Promise<DanbooruQuickTagsResponse> {
+  return apiFetch(`/api/prompt-library/danbooru/quick-tags/${encodeURIComponent(tagId)}`, {
+    method: 'DELETE',
+  });
+}
+
+export function resetDanbooruQuickTags(): Promise<DanbooruQuickTagsResponse> {
+  return apiFetch('/api/prompt-library/danbooru/quick-tags/reset', { method: 'POST' });
 }
 
 export function danbooruSearch(params: {

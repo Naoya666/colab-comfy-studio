@@ -506,3 +506,91 @@ def test_failed_batch_and_admission_do_not_consume_sequential_wildcards(tmp_path
         assert r_next.json()["data"]["expanded"] == "card A prompt"
     finally:
         store.engine.dispose()
+
+
+def test_danbooru_quick_tags_db_persistence_and_owner_isolation(tmp_path, monkeypatch):
+    client, headers, store = _client_and_headers(tmp_path, monkeypatch)
+    try:
+        # 1. Defaults when no DB record exists
+        r_init = client.get("/api/prompt-library/danbooru/quick-tags", headers=headers)
+        assert r_init.status_code == 200
+        init_data = r_init.json()["data"]
+        assert init_data["is_custom"] is False
+        assert init_data["items"][0]["id"] == "builtin_hot"
+        assert init_data["items"][0]["query"] == ""
+        initial_count = len(init_data["items"])
+        assert initial_count >= 5
+
+        # 2. Add custom quick tag (with explicit label)
+        r_add = client.post(
+            "/api/prompt-library/danbooru/quick-tags",
+            json={"label": "芙宁娜", "query": "furina_(genshin_impact)"},
+            headers=headers,
+        )
+        assert r_add.status_code == 200
+        add_data = r_add.json()["data"]
+        assert add_data["is_custom"] is True
+        assert len(add_data["items"]) == initial_count + 1
+        furina = next(it for it in add_data["items"] if it["query"] == "furina_(genshin_impact)")
+        assert furina["label"] == "芙宁娜"
+        assert furina["builtin"] is False
+
+        # 3. Updating same query (case-insensitive) updates label without duplicating
+        r_upd = client.post(
+            "/api/prompt-library/danbooru/quick-tags",
+            json={"label": "水神芙宁娜", "query": "FURINA_(GENSHIN_IMPACT)"},
+            headers=headers,
+        )
+        assert r_upd.status_code == 200
+        upd_items = r_upd.json()["data"]["items"]
+        assert len(upd_items) == initial_count + 1
+        assert any(it["label"] == "水神芙宁娜" for it in upd_items)
+
+        # 4. Empty label falls back to query; empty query rejected
+        r_fallback = client.post(
+            "/api/prompt-library/danbooru/quick-tags",
+            json={"label": "", "query": "silver_hair   blue_eyes"},
+            headers=headers,
+        )
+        assert r_fallback.status_code == 200
+        assert any(it["label"] == "silver_hair blue_eyes" and it["query"] == "silver_hair blue_eyes" for it in r_fallback.json()["data"]["items"])
+
+        r_empty = client.post(
+            "/api/prompt-library/danbooru/quick-tags",
+            json={"label": "空", "query": "   "},
+            headers=headers,
+        )
+        assert r_empty.status_code == 400
+
+        # 5. Re-reading from GET returns persisted DB items (multi-device sync)
+        r_sync = client.get("/api/prompt-library/danbooru/quick-tags", headers=headers)
+        assert r_sync.status_code == 200
+        assert r_sync.json()["data"]["is_custom"] is True
+        assert any(it["label"] == "水神芙宁娜" for it in r_sync.json()["data"]["items"])
+
+        # 6. Another owner sees clean defaults (owner isolation)
+        other_token = issue_test_studio_session(store, "other-user", "admin")
+        r_other = client.get(
+            "/api/prompt-library/danbooru/quick-tags",
+            headers={"Authorization": f"Bearer {other_token}"},
+        )
+        assert r_other.status_code == 200
+        assert r_other.json()["data"]["is_custom"] is False
+        assert not any(it["label"] == "水神芙宁娜" for it in r_other.json()["data"]["items"])
+
+        # 7. Deleting builtin_hot is rejected; deleting custom tag works
+        r_del_hot = client.delete("/api/prompt-library/danbooru/quick-tags/builtin_hot", headers=headers)
+        assert r_del_hot.status_code == 400
+
+        r_del = client.delete(f"/api/prompt-library/danbooru/quick-tags/{furina['id']}", headers=headers)
+        assert r_del.status_code == 200
+        assert not any(it["id"] == furina["id"] for it in r_del.json()["data"]["items"])
+
+        # 8. Reset restores defaults
+        r_reset = client.post("/api/prompt-library/danbooru/quick-tags/reset", headers=headers)
+        assert r_reset.status_code == 200
+        reset_data = r_reset.json()["data"]
+        assert reset_data["is_custom"] is False
+        assert len(reset_data["items"]) == initial_count
+    finally:
+        store.engine.dispose()

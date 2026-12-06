@@ -9,6 +9,7 @@ import {
   FolderPlus,
   Image as ImageIcon,
   Layers,
+  LayoutGrid,
   Plus,
   RefreshCw,
   Save,
@@ -121,6 +122,7 @@ export function PromptLibraryModal({
   const [wcPreviewResult, setWcPreviewResult] = useState<string>('');
   const [wcShowAssetPicker, setWcShowAssetPicker] = useState(false);
   const [mobileSettingsOpen, setMobileSettingsOpen] = useState(false);
+  const [mobileCatSheetOpen, setMobileCatSheetOpen] = useState(false);
   const [wcMobileEditorOpen, setWcMobileEditorOpen] = useState(false);
   const coverFileRef = useRef<HTMLInputElement>(null);
 
@@ -129,7 +131,9 @@ export function PromptLibraryModal({
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
-        if (mobileSettingsOpen) {
+        if (mobileCatSheetOpen) {
+          setMobileCatSheetOpen(false);
+        } else if (mobileSettingsOpen) {
           setMobileSettingsOpen(false);
         } else if (isMobileDetail && window.matchMedia('(max-width: 900px)').matches) {
           setWcMobileEditorOpen(false);
@@ -140,7 +144,7 @@ export function PromptLibraryModal({
     };
     document.addEventListener('keydown', onKey);
     return () => document.removeEventListener('keydown', onKey);
-  }, [mobileSettingsOpen, isMobileDetail, onClose]);
+  }, [mobileCatSheetOpen, mobileSettingsOpen, isMobileDetail, onClose]);
 
   useEffect(() => {
     setShowNonAdapted(dialect === 'anima');
@@ -534,7 +538,10 @@ export function PromptLibraryModal({
                 data-active={mobileSettingsOpen}
                 aria-label="方言与过滤设置"
                 aria-expanded={mobileSettingsOpen}
-                onClick={() => setMobileSettingsOpen((v) => !v)}
+                onClick={() => {
+                  setMobileCatSheetOpen(false);
+                  setMobileSettingsOpen((v) => !v);
+                }}
               >
                 <SlidersHorizontal size={13} aria-hidden />
                 <span>{dialect === 'anima' ? 'Booru' : 'MOSS'}</span>
@@ -555,6 +562,7 @@ export function PromptLibraryModal({
               onClick={() => {
                 setTab('prompts');
                 setWcMobileEditorOpen(false);
+                setMobileCatSheetOpen(false);
               }}
             >
               <BookOpen size={14} aria-hidden />
@@ -569,6 +577,7 @@ export function PromptLibraryModal({
               onClick={() => {
                 setTab('wildcards');
                 setWcMobileEditorOpen(false);
+                setMobileCatSheetOpen(false);
               }}
             >
               <Layers size={14} aria-hidden />
@@ -711,6 +720,117 @@ export function PromptLibraryModal({
           </div>
         )}
 
+        {/* Mobile All-Categories Overlay (Prompt Library & Wildcards) */}
+        {mobileCatSheetOpen && (
+          <div
+            className={styles.mobileSettingsOverlay}
+            onClick={(e) => {
+              if (e.target === e.currentTarget) setMobileCatSheetOpen(false);
+            }}
+          >
+            <div className={styles.mobileSettingsSheet}>
+              <div className={styles.mobileSettingsHead}>
+                <span>
+                  {tab === 'prompts'
+                    ? `选择提示词分类 (${allGroups.length})`
+                    : `选择卡片分类 (${wcTypes.length})`}
+                </span>
+                <div className={styles.btnRow}>
+                  <button
+                    type="button"
+                    className="button secondary small"
+                    onClick={() => {
+                      setMobileCatSheetOpen(false);
+                      if (tab === 'prompts') setNewCatOpen(true);
+                      else setWcNewTypeOpen(true);
+                    }}
+                  >
+                    <Plus size={12} aria-hidden />
+                    新建分类
+                  </button>
+                  <button
+                    type="button"
+                    className={styles.closeBtn}
+                    aria-label="关闭分类列表"
+                    onClick={() => setMobileCatSheetOpen(false)}
+                  >
+                    <X size={15} />
+                  </button>
+                </div>
+              </div>
+
+              {tab === 'prompts' ? (
+                <div className={styles.catAllGrid}>
+                  {allGroups.map((g) => (
+                    <div
+                      key={g.name}
+                      className={styles.catAllItem}
+                      data-active={g.name === currentGroup?.name}
+                    >
+                      <button
+                        type="button"
+                        className={styles.catAllItemMain}
+                        onClick={() => {
+                          setActiveCat(g.name);
+                          setMobileCatSheetOpen(false);
+                        }}
+                      >
+                        <span className={styles.catAllBtnLabel}>
+                          {g.isCustom ? `⭐ ${g.name}` : g.name}
+                        </span>
+                        <span className={styles.catAllBtnCount}>{g.tags.length}</span>
+                      </button>
+                      {g.isCustom && (
+                        <button
+                          type="button"
+                          className={styles.catAllDeleteBtn}
+                          aria-label={`删除自定义分类 ${g.name}`}
+                          title="删除自定义分类"
+                          onClick={() => void handleDeleteCustomCategory(g.name)}
+                        >
+                          <Trash2 size={12} aria-hidden />
+                        </button>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              ) : wcTypes.length === 0 ? (
+                <p className="muted small">暂无卡片分类，可点击右上角「新建分类」。</p>
+              ) : (
+                <div className={styles.catAllGrid}>
+                  {wcTypes.map((t) => (
+                    <div
+                      key={t}
+                      className={styles.catAllItem}
+                      data-active={t === wcActiveType}
+                    >
+                      <button
+                        type="button"
+                        className={styles.catAllItemMain}
+                        onClick={() => {
+                          void selectWcType(t);
+                          setMobileCatSheetOpen(false);
+                        }}
+                      >
+                        <span className={styles.catAllBtnLabel}>{t}</span>
+                      </button>
+                      <button
+                        type="button"
+                        className={styles.catAllDeleteBtn}
+                        aria-label={`删除卡片分类 ${t}`}
+                        title="删除分类"
+                        onClick={() => void handleDeleteWcType(t)}
+                      >
+                        <Trash2 size={12} aria-hidden />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+
         {tab === 'prompts' ? (
           <>
             <div className={styles.subBar}>
@@ -827,49 +947,64 @@ export function PromptLibraryModal({
             )}
 
             <div className={styles.bodySidebar}>
-              <aside className={styles.sidebar} aria-label="提示词分类">
-                {allGroups.map((g) => (
-                  <button
-                    key={g.name}
-                    type="button"
-                    className={styles.sideItem}
-                    data-active={g.name === currentGroup?.name}
-                    onClick={() => setActiveCat(g.name)}
-                  >
-                    <span>{g.isCustom ? `⭐ ${g.name}` : g.name}</span>
-                    <span className={styles.sideActions}>
-                      <span className={styles.sideItemCount}>{g.tags.length}</span>
-                      {g.isCustom && (
-                        <span
-                          role="button"
-                          tabIndex={0}
-                          className={styles.miniIconBtn}
-                          title="删除自定义分类"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            void handleDeleteCustomCategory(g.name);
-                          }}
-                          onKeyDown={(e) => {
-                            if (e.key === 'Enter' || e.key === ' ') {
+              <div className={styles.sidebarBarWrap}>
+                <aside className={styles.sidebar} aria-label="提示词分类">
+                  {allGroups.map((g) => (
+                    <button
+                      key={g.name}
+                      type="button"
+                      className={styles.sideItem}
+                      data-active={g.name === currentGroup?.name}
+                      onClick={() => setActiveCat(g.name)}
+                    >
+                      <span>{g.isCustom ? `⭐ ${g.name}` : g.name}</span>
+                      <span className={styles.sideActions}>
+                        <span className={styles.sideItemCount}>{g.tags.length}</span>
+                        {g.isCustom && (
+                          <span
+                            role="button"
+                            tabIndex={0}
+                            className={styles.miniIconBtn}
+                            title="删除自定义分类"
+                            onClick={(e) => {
                               e.stopPropagation();
                               void handleDeleteCustomCategory(g.name);
-                            }
-                          }}
-                        >
-                          <Trash2 size={12} />
-                        </span>
-                      )}
-                    </span>
+                            }}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter' || e.key === ' ') {
+                                e.stopPropagation();
+                                void handleDeleteCustomCategory(g.name);
+                              }
+                            }}
+                          >
+                            <Trash2 size={12} />
+                          </span>
+                        )}
+                      </span>
+                    </button>
+                  ))}
+                  <button
+                    type="button"
+                    className={styles.sideItem}
+                    onClick={() => setNewCatOpen((v) => !v)}
+                  >
+                    <span><Plus size={13} style={{ verticalAlign: -2 }} /> 新建分类</span>
                   </button>
-                ))}
+                </aside>
                 <button
                   type="button"
-                  className={styles.sideItem}
-                  onClick={() => setNewCatOpen((v) => !v)}
+                  className={styles.catExpandBtn}
+                  aria-label="展开全部提示词分类"
+                  aria-expanded={mobileCatSheetOpen}
+                  onClick={() => {
+                    setMobileSettingsOpen(false);
+                    setMobileCatSheetOpen((v) => !v);
+                  }}
                 >
-                  <span><Plus size={13} style={{ verticalAlign: -2 }} /> 新建分类</span>
+                  <LayoutGrid size={13} aria-hidden />
+                  <span>全部</span>
                 </button>
-              </aside>
+              </div>
 
               <div className={styles.mainPane}>
                 <div className={styles.scrollPane}>
@@ -1080,68 +1215,83 @@ export function PromptLibraryModal({
 
             <div className={styles.wcBodySplit}>
               {/* Left: Wildcard categories */}
-              <aside className={styles.sidebar} aria-label="Wildcards 分类">
-                {wcTypes.map((t, idx) => (
+              <div className={styles.sidebarBarWrap}>
+                <aside className={styles.sidebar} aria-label="Wildcards 分类">
+                  {wcTypes.map((t, idx) => (
+                    <button
+                      key={t}
+                      type="button"
+                      className={styles.sideItem}
+                      data-active={t === wcActiveType}
+                      onClick={() => void selectWcType(t)}
+                    >
+                      <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{t}</span>
+                      <span className={styles.sideActions}>
+                        {idx > 0 && (
+                          <span
+                            role="button"
+                            tabIndex={0}
+                            className={styles.miniIconBtn}
+                            title="上移"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void handleMoveWcType(idx, -1);
+                            }}
+                          >
+                            <ArrowUp size={11} />
+                          </span>
+                        )}
+                        {idx < wcTypes.length - 1 && (
+                          <span
+                            role="button"
+                            tabIndex={0}
+                            className={styles.miniIconBtn}
+                            title="下移"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void handleMoveWcType(idx, 1);
+                            }}
+                          >
+                            <ArrowDown size={11} />
+                          </span>
+                        )}
+                        <span
+                          role="button"
+                          tabIndex={0}
+                          className={styles.miniIconBtn}
+                          title="删除分类"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void handleDeleteWcType(t);
+                          }}
+                        >
+                          <Trash2 size={11} />
+                        </span>
+                      </span>
+                    </button>
+                  ))}
                   <button
-                    key={t}
                     type="button"
                     className={styles.sideItem}
-                    data-active={t === wcActiveType}
-                    onClick={() => void selectWcType(t)}
+                    onClick={() => setWcNewTypeOpen((v) => !v)}
                   >
-                    <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{t}</span>
-                    <span className={styles.sideActions}>
-                      {idx > 0 && (
-                        <span
-                          role="button"
-                          tabIndex={0}
-                          className={styles.miniIconBtn}
-                          title="上移"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            void handleMoveWcType(idx, -1);
-                          }}
-                        >
-                          <ArrowUp size={11} />
-                        </span>
-                      )}
-                      {idx < wcTypes.length - 1 && (
-                        <span
-                          role="button"
-                          tabIndex={0}
-                          className={styles.miniIconBtn}
-                          title="下移"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            void handleMoveWcType(idx, 1);
-                          }}
-                        >
-                          <ArrowDown size={11} />
-                        </span>
-                      )}
-                      <span
-                        role="button"
-                        tabIndex={0}
-                        className={styles.miniIconBtn}
-                        title="删除分类"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          void handleDeleteWcType(t);
-                        }}
-                      >
-                        <Trash2 size={11} />
-                      </span>
-                    </span>
+                    <span><FolderPlus size={13} style={{ verticalAlign: -2 }} /> 新建分类</span>
                   </button>
-                ))}
+                </aside>
                 <button
                   type="button"
-                  className={styles.sideItem}
-                  onClick={() => setWcNewTypeOpen((v) => !v)}
+                  className={styles.catExpandBtn}
+                  aria-label="展开全部卡片分类"
+                  aria-expanded={mobileCatSheetOpen}
+                  onClick={() => {
+                    setMobileSettingsOpen(false);
+                    setMobileCatSheetOpen((v) => !v);
+                  }}
                 >
-                  <span><FolderPlus size={13} style={{ verticalAlign: -2 }} /> 新建分类</span>
+                  <LayoutGrid size={13} aria-hidden />
+                  <span>全部</span>
                 </button>
-              </aside>
+              </div>
 
               {/* Center: Card grid */}
               <div className={styles.mainPane}>
