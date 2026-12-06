@@ -17,7 +17,7 @@ export const CreateResults = memo(function CreateResults({
   jobs, count, gallery, error, onOpen, onJobs, onFavorite, onDelete,
   onUseAsReference, onUseForUpscale, onUseForReverse, imageActionMode = 'reference', onImageActionModeChange,
   referenceSupported = true, upscaleAvailable = false,
-  activePresetName, onSetPresetCover,
+  activePresetName, onSetPresetCover, activeWorkflowName, onSetWorkflowCover,
 }: {
   jobs: GpuJob[];
   count: number;
@@ -36,6 +36,8 @@ export const CreateResults = memo(function CreateResults({
   upscaleAvailable?: boolean;
   activePresetName?: string;
   onSetPresetCover?: (asset: GalleryAsset) => void;
+  activeWorkflowName?: string;
+  onSetWorkflowCover?: (asset: GalleryAsset) => void;
 }) {
   const [selectedId, setSelectedId] = useState('');
   const [confirmDelete, setConfirmDelete] = useState<GalleryAsset | null>(null);
@@ -119,6 +121,16 @@ export const CreateResults = memo(function CreateResults({
                 onClick={() => onSetPresetCover(preview)}
               >
                 <ImageIcon size={14} strokeWidth={1.6} aria-hidden />设为预设封面
+              </button>
+            )}
+            {onSetWorkflowCover && preview.mime.startsWith('image/') && (
+              <button
+                type="button"
+                className="button secondary small"
+                title={activeWorkflowName ? `设为工作流「${activeWorkflowName}」的封面图` : '设为该工作流的封面图'}
+                onClick={() => onSetWorkflowCover(preview)}
+              >
+                <ImageIcon size={14} strokeWidth={1.6} aria-hidden />设为工作流封面
               </button>
             )}
             <a className="button secondary small" href={assetUrl(preview)} download={preview.filename || preview.id} target="_blank" rel="noreferrer">

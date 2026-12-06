@@ -12,7 +12,7 @@ import secrets
 import threading
 import time
 import uuid
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import ExitStack, asynccontextmanager, contextmanager
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, FastAPI, Header, Request
@@ -37,6 +37,7 @@ from .config import settings
 from .creation_api import CreationHostMiddleware
 from .creation_api import admin_router as creation_api_router
 from .db import Store
+from .gpu import creation_workflow_prefs
 from .gpu import loras as lora_registry
 from .gpu.compute import GpuConfig, MockColabProvider
 from .gpu.fixed_prompts import get_fixed_prompts, normalize_fixed_prompts, save_fixed_prompts
@@ -507,6 +508,59 @@ def workflows(
 ):
     _, registry = repo_registry(st, user)
     return ok(registry.workflows(user["id"], model_id), request)
+
+
+@router.get("/workflows/prefs")
+def get_creation_workflow_prefs(
+    request: Request,
+    user=Depends(current_user),
+    st=Depends(get_store),
+):
+    repo = Repository(st)
+    prefs = creation_workflow_prefs.load_prefs_enriched(repo, user["id"])
+    response = ok(prefs, request)
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+@router.patch("/workflows/prefs")
+def patch_creation_workflow_prefs(
+    body: dict,
+    request: Request,
+    user=Depends(current_user),
+    st=Depends(get_store),
+):
+    if not isinstance(body, dict):
+        raise APIError("WORKFLOW_PREFS_INVALID", "请求体格式无效", 422)
+    repo = Repository(st)
+    raw_items = body.get("items") if isinstance(body.get("items"), list) else []
+    cover_ids = sorted({
+        item["cover_asset_id"].strip()
+        for item in raw_items
+        if isinstance(item, dict)
+        and isinstance(item.get("cover_asset_id"), str)
+        and item["cover_asset_id"].strip()
+    })
+
+    def _validate_cover(cover_id: str) -> str:
+        asset = own(st, "assets", cover_id, user)
+        mime = str(asset.get("mime") or "").lower()
+        if not mime.startswith("image/"):
+            raise APIError("VALIDATION_ERROR", "工作流封面必须是图片作品")
+        return cover_id
+
+    with ExitStack() as stack:
+        for cid in cover_ids:
+            stack.enter_context(asset_mutation_lock(user["id"], cid))
+        updated = creation_workflow_prefs.update_prefs(
+            repo,
+            user["id"],
+            body,
+            validate_cover_asset=_validate_cover,
+        )
+    response = ok(updated, request)
+    response.headers["Cache-Control"] = "no-store"
+    return response
 
 
 @router.get("/workflows/{workflow_id}/schema")
@@ -1166,7 +1220,9 @@ def create_job(
     user=Depends(current_user),
     st=Depends(get_store),
 ):
-    return ok(public_job(admit_job(st, user, body.model_dump(), idempotency_key)), request, 202)
+    job = admit_job(st, user, body.model_dump(), idempotency_key)
+    creation_workflow_prefs.touch_last_used(Repository(st), user["id"], job.get("workflow_key"))
+    return ok(public_job(job), request, 202)
 
 
 @router.get("/jobs")

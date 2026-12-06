@@ -1,6 +1,18 @@
 import type { GpuSpecKey } from './gpu-spec-order';
 import type { FixedPromptConfig, PromptComposition } from './fixed-prompts';
 import type {
+  CreationWorkflowPrefItem,
+  CreationWorkflowPrefItemPatch,
+  CreationWorkflowPrefs,
+  CreationWorkflowPrefsPatch,
+} from './creation-workflow-prefs';
+export type {
+  CreationWorkflowPrefItem,
+  CreationWorkflowPrefItemPatch,
+  CreationWorkflowPrefs,
+  CreationWorkflowPrefsPatch,
+};
+import type {
   AccountRuntime,
   ColabCliAuthCompleteResponse,
   ColabCliAuthStartResponse,
@@ -908,6 +920,9 @@ export const setDefaultProject = (id: string) => apiFetch<Project>(`/api/gpu/pro
 export const deleteProject = (id: string) => apiFetch<{ deleted: boolean; id: string }>(`/api/gpu/projects/${encodeURIComponent(id)}`, { method: 'DELETE' });
 export const getGpuModels = () => apiFetch<GpuModel[]>('/api/gpu/models');
 export const getGpuWorkflows = (modelId?: string) => apiFetch<GpuWorkflow[]>(`/api/gpu/workflows${modelId ? `?model_id=${encodeURIComponent(modelId)}` : ''}`);
+export const getCreationWorkflowPrefs = () => apiFetch<CreationWorkflowPrefs>('/api/gpu/workflows/prefs');
+export const patchCreationWorkflowPrefs = (patch: CreationWorkflowPrefsPatch) =>
+  apiFetch<CreationWorkflowPrefs>('/api/gpu/workflows/prefs', { method: 'PATCH', body: JSON.stringify(patch) });
 export const getGpuWorkflowSchema = (id: string, spec?: Record<string, unknown>) => {
   const query = spec ? `?compute_spec=${encodeURIComponent(JSON.stringify(spec))}` : '';
   return apiFetch<GpuManifest>(`/api/gpu/workflows/${encodeURIComponent(id)}/schema${query}`);

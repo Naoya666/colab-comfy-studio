@@ -2,22 +2,60 @@ import { ModelDependencies } from '../components/ModelDependencies';
 import { WorkflowImportWorkspace, type WorkflowImportResult } from '../components/WorkflowImportWorkspace';
 import { ImageDraftConfiguration } from '../components/ImageDraftConfiguration';
 import { Fragment, Suspense, lazy, useCallback, useMemo, useState } from 'react';
-import { ChevronDown, Download, Search, Trash2, Upload, X } from 'lucide-react';
-import type { GpuWorkflow, WorkflowExportResponse } from '../lib/gpu-api';
+import {
+  CheckSquare,
+  ChevronDown,
+  Download,
+  Eye,
+  EyeOff,
+  FolderCog,
+  Pencil,
+  Search,
+  Star,
+  Trash2,
+  Upload,
+  X,
+} from 'lucide-react';
+import type {
+  CreationWorkflowPrefs,
+  CreationWorkflowPrefsPatch,
+  GalleryAsset,
+  GpuWorkflow,
+  WorkflowExportResponse,
+} from '../lib/gpu-api';
 import type { TransferFocusTarget } from '../lib/domain-transfer';
 import { Pager } from '../components/ui';
 import { WorkflowActivationPanel } from '../components/WorkflowActivation';
+import { WorkflowFamilyManagerModal } from '../components/WorkflowFamilyManagerModal';
+import { WorkflowMetadataEditor } from '../components/WorkflowMetadataEditor';
 import type { WorkflowGraphPreviewData } from '../components/WorkflowGraphPreview';
 const WorkflowGraphPreview = lazy(() => import('../components/WorkflowGraphPreview').then((m) => ({ default: m.WorkflowGraphPreview })));
 import { ConfirmDialog } from '../components/Feedback';
 import { readActivationWatch, writeActivationWatch, type ActivationWatch } from '../lib/activation-resume';
 import { shortHash, type PendingWorkflowDependencyInspect } from '../lib/model-library';
-import { workflowSearchText, workflowTitle, workflowUsage } from '../lib/workflow-copy';
+import {
+  ALL_FAMILY_FILTER,
+  EMPTY_CREATION_WORKFLOW_PREFS,
+  FAVORITE_FAMILY_FILTER,
+  UNCATEGORIZED_FAMILY,
+  buildWorkflowSearchText,
+  familyBadgeInitial,
+  familyBadgeTone,
+  getPrefItem,
+  resolveWorkflowCover,
+  resolveWorkflowDisplayTitle,
+  resolveWorkflowFamily,
+  resolveWorkflowSummaryLine,
+} from '../lib/creation-workflow-prefs';
+import { workflowTitle } from '../lib/workflow-copy';
 import styles from '../gpu.module.css';
+import orgStyles from '../components/WorkflowOrganizer.module.css';
 import { workflowState } from '../lib/ui-helpers';
 
-const GROUPS_PER_PAGE = 6;
+const GROUPS_PER_PAGE = 30;
 const VERSIONS_SHOWN = 4;
+
+type StatusFilter = 'all' | 'active' | 'draft' | 'inactive' | 'hidden';
 
 const cmp = (a: GpuWorkflow, b: GpuWorkflow) =>
   String(b.workflow_version).localeCompare(String(a.workflow_version), undefined, { numeric: true });
@@ -35,9 +73,13 @@ async function fetchWorkflowGraphPreview(workflow: Pick<GpuWorkflow, 'workflow_k
 }
 
 export function WorkflowsPanel({
-  workflows, projectId = '', projectTitle = '', onImport, onExport, onValidate, onPublish, onRollback, onDeactivate, onDelete, deleting = false, onActivated, onOpenJob, onUseProject, onOpenModelLibrary, onFocusTransfer,
+  workflows, workflowPrefs = EMPTY_CREATION_WORKFLOW_PREFS, gallery = [], onPatchWorkflowPrefs,
+  projectId = '', projectTitle = '', onImport, onExport, onValidate, onPublish, onRollback, onDeactivate, onDelete, deleting = false, onActivated, onOpenJob, onUseProject, onOpenModelLibrary, onFocusTransfer,
 }: {
   workflows: GpuWorkflow[];
+  workflowPrefs?: CreationWorkflowPrefs;
+  gallery?: GalleryAsset[];
+  onPatchWorkflowPrefs?: (patch: CreationWorkflowPrefsPatch, successMsg?: string) => Promise<void>;
   projectId?: string;
   projectTitle?: string;
   onImport: (bundle: string) => Promise<boolean | WorkflowImportResult> | void;
@@ -56,6 +98,8 @@ export function WorkflowsPanel({
 }) {
   const [importOpen, setImportOpen] = useState(false);
   const [query, setQuery] = useState('');
+  const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
+  const [familyFilter, setFamilyFilter] = useState<string>(ALL_FAMILY_FILTER);
   const [page, setPage] = useState(0);
   const [activating, setActivating] = useState<string | null>(null);
   const [exportingId, setExportingId] = useState<string | null>(null);
@@ -65,6 +109,13 @@ export function WorkflowsPanel({
   const [openKeys, setOpenKeys] = useState<Set<string>>(new Set());
   const [showAll, setShowAll] = useState<Set<string>>(new Set());
   const [watch, setWatch] = useState<Record<string, ActivationWatch>>(() => readActivationWatch());
+  const [familyMgrOpen, setFamilyMgrOpen] = useState(false);
+  const [editingWf, setEditingWf] = useState<GpuWorkflow | null>(null);
+  const [batchMode, setBatchMode] = useState(false);
+  const [selectedKeys, setSelectedKeys] = useState<Set<string>>(new Set());
+  const [batchFamily, setBatchFamily] = useState('');
+  const [batchBusy, setBatchBusy] = useState(false);
+  const [brokenCovers, setBrokenCovers] = useState<Set<string>>(() => new Set());
 
   async function handleExport(wf: GpuWorkflow) {
     if (!onExport || exportingId) return;
@@ -100,11 +151,81 @@ export function WorkflowsPanel({
     });
     const list = [...map.values()];
     list.forEach((g) => g.items.sort(cmp));
-    return list.sort((a, b) => a.key.localeCompare(b.key));
-  }, [workflows]);
+    return list.map((g) => {
+      const current = g.items.find((i) => i.active);
+      const sample = current || g.items[0];
+      const pref = getPrefItem(workflowPrefs, g.key);
+      const { family } = resolveWorkflowFamily(sample, workflowPrefs);
+      const title = resolveWorkflowDisplayTitle(sample, workflowPrefs);
+      const summary = resolveWorkflowSummaryLine(sample, workflowPrefs);
+      const hasDraft = g.items.some((i) => i.state !== 'published');
+      const hasPublished = g.items.some((i) => i.state === 'published');
+      return {
+        ...g,
+        current,
+        sample,
+        family,
+        title,
+        summary,
+        favorite: Boolean(pref?.favorite),
+        hidden: Boolean(pref?.hidden),
+        hasDraft,
+        hasPublished,
+        searchText: g.items.map((item) => buildWorkflowSearchText(item, workflowPrefs, family)).join(' '),
+      };
+    }).sort((a, b) => {
+      if (a.favorite !== b.favorite) return a.favorite ? -1 : 1;
+      return a.title.localeCompare(b.title, 'zh-CN');
+    });
+  }, [workflows, workflowPrefs]);
+
+  const statusCounts = useMemo(() => {
+    let active = 0;
+    let draft = 0;
+    let inactive = 0;
+    let hidden = 0;
+    let favorites = 0;
+    const byFamily = new Map<string, number>();
+    let uncategorized = 0;
+    for (const g of groups) {
+      if (g.current) active += 1;
+      if (g.hasDraft) draft += 1;
+      if (!g.current && g.hasPublished) inactive += 1;
+      if (g.hidden) hidden += 1;
+      if (g.favorite) favorites += 1;
+      if (g.family) byFamily.set(g.family, (byFamily.get(g.family) || 0) + 1);
+      else uncategorized += 1;
+    }
+    return { total: groups.length, active, draft, inactive, hidden, favorites, byFamily, uncategorized };
+  }, [groups]);
 
   const q = query.trim().toLowerCase();
-  const visible = groups.filter((g) => !q || g.items.some((item) => workflowSearchText(item).toLowerCase().includes(q)) || `${g.key} ${g.modelId}`.toLowerCase().includes(q));
+  const visible = useMemo(() => {
+    return groups.filter((g) => {
+      if (statusFilter === 'active' && !g.current) return false;
+      if (statusFilter === 'draft' && !g.hasDraft) return false;
+      if (statusFilter === 'inactive' && (g.current || !g.hasPublished)) return false;
+      if (statusFilter === 'hidden' && !g.hidden) return false;
+
+      if (familyFilter === FAVORITE_FAMILY_FILTER && !g.favorite) return false;
+      else if (familyFilter === UNCATEGORIZED_FAMILY && g.family) return false;
+      else if (
+        familyFilter !== ALL_FAMILY_FILTER &&
+        familyFilter !== FAVORITE_FAMILY_FILTER &&
+        familyFilter !== UNCATEGORIZED_FAMILY &&
+        g.family !== familyFilter
+      ) {
+        return false;
+      }
+
+      if (q) {
+        const tokens = q.split(/\s+/).filter(Boolean);
+        if (!tokens.every((tok) => g.searchText.includes(tok))) return false;
+      }
+      return true;
+    });
+  }, [groups, statusFilter, familyFilter, q]);
+
   const pages = Math.max(1, Math.ceil(visible.length / GROUPS_PER_PAGE));
   const safePage = Math.min(page, pages - 1);
   const slice = visible.slice(safePage * GROUPS_PER_PAGE, (safePage + 1) * GROUPS_PER_PAGE);
@@ -115,11 +236,52 @@ export function WorkflowsPanel({
     setter(next);
   };
 
+  async function runBatchPatch(
+    makePatch: (workflowKey: string) => { workflow_key: string; family?: string | null; hidden?: boolean; favorite?: boolean },
+    msg: string,
+  ) {
+    if (!onPatchWorkflowPrefs || !selectedKeys.size || batchBusy) return;
+    setBatchBusy(true);
+    try {
+      await onPatchWorkflowPrefs(
+        { items: [...selectedKeys].map(makePatch) },
+        msg,
+      );
+      setSelectedKeys(new Set());
+    } finally {
+      setBatchBusy(false);
+    }
+  }
+
   return (
     <div className={styles.stack}>
       <div className={styles.pageTitle}>
         <h2>工作流管理</h2>
         <div className={styles.titleActions}>
+          {onPatchWorkflowPrefs && (
+            <>
+              <button
+                className="button secondary small"
+                type="button"
+                onClick={() => setFamilyMgrOpen(true)}
+              >
+                <FolderCog size={14} strokeWidth={1.8} aria-hidden />
+                底模家族
+              </button>
+              <button
+                className={`button ${batchMode ? '' : 'secondary'} small`}
+                type="button"
+                aria-pressed={batchMode}
+                onClick={() => {
+                  setBatchMode((v) => !v);
+                  setSelectedKeys(new Set());
+                }}
+              >
+                <CheckSquare size={14} strokeWidth={1.8} aria-hidden />
+                {batchMode ? '退出批量' : '批量整理'}
+              </button>
+            </>
+          )}
           <button
             className={`button ${importOpen ? '' : 'secondary'} small`}
             type="button"
@@ -133,7 +295,8 @@ export function WorkflowsPanel({
       </div>
 
       <p className="muted small">
-        共 {groups.length} 个工作流、{workflows.length} 个版本。同一个工作流的版本收在一起，点开可查看全部。
+        共 {groups.length} 个工作流、{workflows.length} 个版本
+        {statusCounts.hidden > 0 ? `（${statusCounts.hidden} 个仅 API / 已在创作页隐藏）` : ''}。同一个工作流的版本收在一起，点开可查看全部。
       </p>
 
       <WorkflowImportWorkspace
@@ -176,31 +339,278 @@ export function WorkflowsPanel({
         </div>
       )}
 
-      <label className={styles.searchBox}>
-        <Search size={17} strokeWidth={1.6} aria-hidden />
-        <input aria-label="搜索工作流" placeholder="搜索工作流名称" value={query} onChange={(e) => { setQuery(e.target.value); setPage(0); }} />
-      </label>
+      <div className={orgStyles.managerToolbar}>
+        <label className={styles.searchBox}>
+          <Search size={17} strokeWidth={1.6} aria-hidden />
+          <input
+            aria-label="搜索工作流"
+            placeholder="搜索标题、备注、底模家族或 workflow_key…"
+            value={query}
+            onChange={(e) => { setQuery(e.target.value); setPage(0); }}
+          />
+        </label>
+
+        {/* 状态筛选 */}
+        <div className={orgStyles.familyBar} role="tablist" aria-label="按状态筛选">
+          {([
+            ['all', '全部', statusCounts.total],
+            ['active', '已启用', statusCounts.active],
+            ['draft', '含草稿', statusCounts.draft],
+            ['inactive', '未设为当前', statusCounts.inactive],
+            ['hidden', '已隐藏（仅API）', statusCounts.hidden],
+          ] as Array<[StatusFilter, string, number]>).map(([val, label, count]) => (
+            <button
+              key={val}
+              type="button"
+              role="tab"
+              aria-selected={statusFilter === val}
+              className={orgStyles.familyChip}
+              data-active={statusFilter === val}
+              onClick={() => { setStatusFilter(val); setPage(0); }}
+            >
+              {label}
+              <span className={orgStyles.familyChipCount}>{count}</span>
+            </button>
+          ))}
+        </div>
+
+        {/* 底模家族筛选 */}
+        <div className={orgStyles.familyBar} role="tablist" aria-label="按底模家族筛选">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={familyFilter === ALL_FAMILY_FILTER}
+            className={orgStyles.familyChip}
+            data-active={familyFilter === ALL_FAMILY_FILTER}
+            onClick={() => { setFamilyFilter(ALL_FAMILY_FILTER); setPage(0); }}
+          >
+            全部家族
+            <span className={orgStyles.familyChipCount}>{statusCounts.total}</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={familyFilter === FAVORITE_FAMILY_FILTER}
+            className={orgStyles.familyChip}
+            data-active={familyFilter === FAVORITE_FAMILY_FILTER}
+            onClick={() => { setFamilyFilter(FAVORITE_FAMILY_FILTER); setPage(0); }}
+          >
+            <Star size={12} fill="currentColor" aria-hidden />
+            收藏
+            <span className={orgStyles.familyChipCount}>{statusCounts.favorites}</span>
+          </button>
+          {workflowPrefs.families
+            .filter((fam) => (statusCounts.byFamily.get(fam) || 0) > 0)
+            .map((fam) => (
+              <button
+                key={fam}
+                type="button"
+                role="tab"
+                aria-selected={familyFilter === fam}
+                className={orgStyles.familyChip}
+                data-active={familyFilter === fam}
+                onClick={() => { setFamilyFilter(fam); setPage(0); }}
+              >
+                {fam}
+                <span className={orgStyles.familyChipCount}>{statusCounts.byFamily.get(fam) || 0}</span>
+              </button>
+            ))}
+          {statusCounts.uncategorized > 0 && (
+            <button
+              type="button"
+              role="tab"
+              aria-selected={familyFilter === UNCATEGORIZED_FAMILY}
+              className={orgStyles.familyChip}
+              data-active={familyFilter === UNCATEGORIZED_FAMILY}
+              onClick={() => { setFamilyFilter(UNCATEGORIZED_FAMILY); setPage(0); }}
+            >
+              未分类
+              <span className={orgStyles.familyChipCount}>{statusCounts.uncategorized}</span>
+            </button>
+          )}
+        </div>
+
+        {/* 批量整理栏 */}
+        {batchMode && onPatchWorkflowPrefs && (
+          <div className={orgStyles.batchBar}>
+            <div className={orgStyles.batchActions}>
+              <strong className="small">已选 {selectedKeys.size} / {visible.length}</strong>
+              <button
+                type="button"
+                className="button secondary small"
+                onClick={() => setSelectedKeys(new Set(visible.map((g) => g.key)))}
+              >
+                全选当前筛选
+              </button>
+              {selectedKeys.size > 0 && (
+                <button
+                  type="button"
+                  className="button ghost small"
+                  onClick={() => setSelectedKeys(new Set())}
+                >
+                  清空
+                </button>
+              )}
+            </div>
+            <div className={orgStyles.batchActions}>
+              <select
+                className={orgStyles.sortSelect}
+                aria-label="批量目标底模家族"
+                value={batchFamily}
+                onChange={(e) => setBatchFamily(e.target.value)}
+              >
+                <option value="">选择底模家族…</option>
+                {workflowPrefs.families.map((fam) => (
+                  <option key={fam} value={fam}>{fam}</option>
+                ))}
+                <option value="__clear__">恢复自动识别</option>
+              </select>
+              <button
+                type="button"
+                className="button secondary small"
+                disabled={batchBusy || !selectedKeys.size || !batchFamily}
+                onClick={() =>
+                  void runBatchPatch(
+                    (k) => ({ workflow_key: k, family: batchFamily === '__clear__' ? null : batchFamily }),
+                    batchFamily === '__clear__'
+                      ? `已将 ${selectedKeys.size} 个工作流恢复为自动识别家族`
+                      : `已将 ${selectedKeys.size} 个工作流归类到「${batchFamily}」`,
+                  )
+                }
+              >
+                应用分类
+              </button>
+              <button
+                type="button"
+                className="button secondary small"
+                disabled={batchBusy || !selectedKeys.size}
+                onClick={() =>
+                  void runBatchPatch(
+                    (k) => ({ workflow_key: k, hidden: true }),
+                    `已从创作页隐藏 ${selectedKeys.size} 个工作流（酒馆 API 照常可用）`,
+                  )
+                }
+              >
+                <EyeOff size={13} aria-hidden />
+                批量隐藏
+              </button>
+              <button
+                type="button"
+                className="button secondary small"
+                disabled={batchBusy || !selectedKeys.size}
+                onClick={() =>
+                  void runBatchPatch(
+                    (k) => ({ workflow_key: k, hidden: false }),
+                    `已恢复显示 ${selectedKeys.size} 个工作流`,
+                  )
+                }
+              >
+                <Eye size={13} aria-hidden />
+                批量显示
+              </button>
+            </div>
+          </div>
+        )}
+      </div>
 
       {slice.length ? (
         <div className={styles.list}>
           {slice.map((g) => {
-            const current = g.items.find((i) => i.active);
-            const sample = current || g.items[0];
+            const { current, sample } = g;
             const isOpen = openKeys.has(g.key);
             const all = showAll.has(g.key);
             const shown = all ? g.items : g.items.slice(0, VERSIONS_SHOWN);
             const activeWatch = g.items.map((item) => watch[item.id]).find((item) => item && ['queued', 'running', 'pending'].includes(item.state.toLowerCase()));
+            const cover = resolveWorkflowCover(g.key, workflowPrefs, gallery, true);
+            const hasCoverImg = Boolean(cover.url && cover.assetId && !brokenCovers.has(cover.assetId));
             return (
               <article className={styles.wfGroup} key={g.key} data-open={isOpen}>
-                <button type="button" className={styles.wfGroupHead} aria-expanded={isOpen} onClick={() => toggle(openKeys, setOpenKeys, g.key)}>
-                  <span>
-                    <strong>{workflowTitle(sample)}</strong>
-                    <small className="muted">{workflowUsage(sample)}</small>
-                    <small className="muted">{g.key} · {g.items.length} 个版本</small>
-                  </span>
-                  {current ? <span className="pill solid">当前 v{current.workflow_version}</span> : g.items.some((item) => item.state === 'published') ? <span className="pill">未设为当前</span> : <span className="pill">未启用</span>}
-                  <ChevronDown size={16} strokeWidth={1.6} aria-hidden className={styles.chev} />
-                </button>
+                <div className={orgStyles.wfManagerHeadRow}>
+                  {batchMode && (
+                    <input
+                      type="checkbox"
+                      className={orgStyles.wfManagerCheckbox}
+                      aria-label={`选择 ${g.title}`}
+                      checked={selectedKeys.has(g.key)}
+                      onChange={() => toggle(selectedKeys, setSelectedKeys, g.key)}
+                    />
+                  )}
+                  <button type="button" className={styles.wfGroupHead} aria-expanded={isOpen} onClick={() => toggle(openKeys, setOpenKeys, g.key)}>
+                    <span className={`${orgStyles.coverBox} ${orgStyles.coverBoxSm}`} style={{ flex: 'none' }}>
+                      {hasCoverImg && cover.url ? (
+                        <img
+                          src={cover.url}
+                          alt=""
+                          loading="lazy"
+                          decoding="async"
+                          onError={() => {
+                            if (cover.assetId) setBrokenCovers((prev) => new Set(prev).add(cover.assetId!));
+                          }}
+                        />
+                      ) : (
+                        <span
+                          className={orgStyles.coverFallback}
+                          data-tone={familyBadgeTone(g.family)}
+                        >
+                          {familyBadgeInitial(g.family, g.title)}
+                        </span>
+                      )}
+                    </span>
+                    <span style={{ display: 'grid', flex: 1, minWidth: 0, gap: 2 }}>
+                      <span className={orgStyles.wfTitleRow}>
+                        <strong className={orgStyles.wfTitle}>{g.title}</strong>
+                        {g.family && <span className={orgStyles.miniBadge}>{g.family}</span>}
+                        {g.hidden && <span className={orgStyles.miniBadge} data-tone="hidden">已隐藏</span>}
+                      </span>
+                      {g.summary && <small className={orgStyles.wfSummary}>{g.summary}</small>}
+                      <small className="muted">{g.key} · {g.items.length} 个版本</small>
+                    </span>
+                    {current ? <span className="pill solid">当前 v{current.workflow_version}</span> : g.hasPublished ? <span className="pill">未设为当前</span> : <span className="pill">未启用</span>}
+                    <ChevronDown size={16} strokeWidth={1.6} aria-hidden className={styles.chev} />
+                  </button>
+                  {onPatchWorkflowPrefs && (
+                    <div className={orgStyles.wfManagerQuickBtns}>
+                      <button
+                        type="button"
+                        className={orgStyles.iconBtn}
+                        data-on={g.favorite}
+                        aria-label={g.favorite ? '取消收藏' : '收藏置顶'}
+                        title={g.favorite ? '取消收藏' : '收藏置顶'}
+                        onClick={() =>
+                          void onPatchWorkflowPrefs(
+                            { items: [{ workflow_key: g.key, favorite: !g.favorite }] },
+                            g.favorite ? `已取消收藏「${g.title}」` : `已收藏置顶「${g.title}」`,
+                          )
+                        }
+                      >
+                        <Star size={14} strokeWidth={1.7} fill={g.favorite ? 'currentColor' : 'none'} aria-hidden />
+                      </button>
+                      <button
+                        type="button"
+                        className={orgStyles.iconBtn}
+                        aria-label={g.hidden ? '在创作页恢复显示' : '从创作页隐藏'}
+                        title={g.hidden ? '恢复显示到创作页' : '仅从创作页隐藏（不影响酒馆 API）'}
+                        onClick={() =>
+                          void onPatchWorkflowPrefs(
+                            { items: [{ workflow_key: g.key, hidden: !g.hidden }] },
+                            g.hidden ? `已恢复显示「${g.title}」` : `已从创作页隐藏「${g.title}」（酒馆 API 照常可用）`,
+                          )
+                        }
+                      >
+                        {g.hidden ? <Eye size={14} strokeWidth={1.7} aria-hidden /> : <EyeOff size={14} strokeWidth={1.7} aria-hidden />}
+                      </button>
+                      <button
+                        type="button"
+                        className={orgStyles.iconBtn}
+                        aria-label={`编辑「${g.title}」信息`}
+                        title="编辑标题 / 底模家族 / 封面 / 备注"
+                        onClick={() => setEditingWf(sample)}
+                      >
+                        <Pencil size={13} strokeWidth={1.7} aria-hidden />
+                      </button>
+                    </div>
+                  )}
+                </div>
                 {activeWatch && activating !== activeWatch.workflowId ? (
                   <p className="muted small" style={{ padding: '0 12px 10px' }}>
                     启用冒烟仍在进行（最长 {activeWatch.maxRuntimeMinutes ?? '以服务端为准'} 分钟）。收起后点「查看启用进度」即可继续看，不会重新提交。
@@ -302,6 +712,25 @@ export function WorkflowsPanel({
           setDeletingTarget(null);
         }}
       />
+      {onPatchWorkflowPrefs && (
+        <>
+          <WorkflowMetadataEditor
+            open={Boolean(editingWf)}
+            workflow={editingWf}
+            prefs={workflowPrefs}
+            gallery={gallery}
+            onPatchPrefs={onPatchWorkflowPrefs}
+            onClose={() => setEditingWf(null)}
+          />
+          <WorkflowFamilyManagerModal
+            open={familyMgrOpen}
+            prefs={workflowPrefs}
+            workflows={workflows}
+            onPatchPrefs={onPatchWorkflowPrefs}
+            onClose={() => setFamilyMgrOpen(false)}
+          />
+        </>
+      )}
     </div>
   );
 }

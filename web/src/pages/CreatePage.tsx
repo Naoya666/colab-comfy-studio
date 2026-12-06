@@ -1,9 +1,10 @@
 import { useEffect, useMemo, useState, type Dispatch, type ReactNode, type SetStateAction } from 'react';
 import {
   Sparkles, Image as ImageIcon, Film, Layers, Pencil, SlidersHorizontal, Play, Monitor, Cloud,
-  ChevronRight, ChevronDown, Minus, Plus, X, Check, ArrowLeftRight, ScanText, BookOpen, Puzzle,
+  ChevronRight, ChevronDown, Minus, Plus, Star, ArrowLeftRight, ScanText, BookOpen, Puzzle,
 } from 'lucide-react';
 import type {
+  CreationWorkflowPrefs, CreationWorkflowPrefsPatch,
   GalleryAsset, GpuJob, GpuManifest, GpuModel, GpuPreset, GpuSettings, GpuSpecKey, GpuUsage, GpuWorkflow, Project, Provider,
 } from '../lib/gpu-api';
 import { getGpuWorkflowSchema } from '../lib/gpu-api';
@@ -37,11 +38,24 @@ import { isJsonParameter, mergeJsonPrompt, parseJsonPrompt, type JsonSchemaNode 
 import { RUNTIME_HELP } from '../lib/labels';
 import { formatRateSourceTag } from '../lib/rate-format';
 import { useBodyScrollLock } from '../lib/modal-scroll-lock';
-import { defaultPreserveOriginalImages, manifestImageParams, workflowTitle, workflowUsage } from '../lib/workflow-copy';
+import { defaultPreserveOriginalImages, manifestImageParams, workflowTitle } from '../lib/workflow-copy';
+import {
+  EMPTY_CREATION_WORKFLOW_PREFS,
+  familyBadgeInitial,
+  familyBadgeTone,
+  getPrefItem,
+  resolveWorkflowCover,
+  resolveWorkflowDisplayTitle,
+  resolveWorkflowFamily,
+  resolveWorkflowSummaryLine,
+  sortWorkflowEntries,
+} from '../lib/creation-workflow-prefs';
+import { WorkflowPickerModal } from '../components/WorkflowPickerModal';
 import { appendTagsToPrompt, detectWorkflowDialect, replacePromptWithTags } from '../lib/prompt-dialect';
 import { parameterList, parameterKey, cuNumber, shown } from '../lib/ui-helpers';
 import styles from '../gpu.module.css';
 import promptLibStyles from '../components/PromptLibraryModals.module.css';
+import orgStyles from '../components/WorkflowOrganizer.module.css';
 
 type Category = 'image' | 'video';
 export type RuntimeChoice = RuntimeSelectionValue;
@@ -83,8 +97,8 @@ function buildSizes(defW: number, defH: number, step: number, min: number, max: 
 
 export function CreatePanel({
   projectId, projectTitle, projects = [], referenceScope = 'project', onReferenceScopeChange,
-  models, workflows, presets, settings, usage, computeSpec, specBelowDefaultError, onEditGuard, manifest, params, setParams,
-  fixedPrompts, onFixedPromptsChange, fixedPromptsSyncing = false, triggerWords = [], gallery,
+  models, workflows, workflowPrefs = EMPTY_CREATION_WORKFLOW_PREFS, onPatchWorkflowPrefs, onRefreshWorkflowPrefs, presets, settings, usage, computeSpec, specBelowDefaultError, onEditGuard, manifest, params, setParams,
+  fixedPrompts, onFixedPromptsChange, fixedPromptsSyncing = false, triggerWords = [], gallery, coverGallery,
   selectedAssets, setSelectedAssets, uploadProgress, onUpload,
   preserveOriginalImages, onPreserveOriginalImagesChange,
   setModelId, workflowId, setWorkflowId,
@@ -114,6 +128,9 @@ export function CreatePanel({
   onReferenceScopeChange?: (scope: 'project' | 'all') => void;
   models: GpuModel[];
   workflows: GpuWorkflow[];
+  workflowPrefs?: CreationWorkflowPrefs;
+  onPatchWorkflowPrefs?: (patch: CreationWorkflowPrefsPatch, successMsg?: string) => Promise<void>;
+  onRefreshWorkflowPrefs?: () => void;
   presets: GpuPreset[];
   settings: GpuSettings | null;
   usage: GpuUsage | null;
@@ -128,6 +145,7 @@ export function CreatePanel({
   fixedPromptsSyncing?: boolean;
   triggerWords?: TriggerWordChip[];
   gallery: GalleryAsset[];
+  coverGallery?: GalleryAsset[];
   selectedAssets: string[];
   setSelectedAssets: (value: string[]) => void;
   uploadProgress: Record<string, number>;
@@ -172,8 +190,12 @@ export function CreatePanel({
   const [customSize, setCustomSize] = useState(false);
   const [deletingPreset, setDeletingPreset] = useState<GpuPreset | null>(null);
   const [runtimeExpanded, setRuntimeExpanded] = useState(false);
+  const [brokenCoverIds, setBrokenCoverIds] = useState<Set<string>>(() => new Set());
 
   useBodyScrollLock(pickerOpen);
+  useEffect(() => {
+    if (pickerOpen && onRefreshWorkflowPrefs) onRefreshWorkflowPrefs();
+  }, [pickerOpen, onRefreshWorkflowPrefs]);
 
   const [estimatedSchema, setEstimatedSchema] = useState<GpuManifest | null>(null);
   useEffect(() => {
@@ -210,6 +232,9 @@ export function CreatePanel({
     if (activeWorkflow && activeWorkflow.workflow_key !== wf.workflow_key) {
       onSelectPresetId('');
     }
+    if (onPatchWorkflowPrefs && (!activeWorkflow || activeWorkflow.workflow_key !== wf.workflow_key)) {
+      void onPatchWorkflowPrefs({ items: [{ workflow_key: wf.workflow_key, touch_used: true }] });
+    }
   }
   function chooseFamily(fam: typeof families[number]) {
     const list = pickable(fam);
@@ -218,13 +243,60 @@ export function CreatePanel({
   }
   function switchCategory(next: Category) {
     if (next === category) return;
-    const fam = families.find((f) => f.category === next);
-    if (fam) chooseFamily(fam);
+    const candidates = families.filter((f) => f.category === next);
+    const visible = candidates.filter((f) => !getPrefItem(workflowPrefs, f.key)?.hidden);
+    const pool = visible.length ? visible : candidates;
+    const sorted = sortWorkflowEntries(
+      pool.map((f) => {
+        const sample = pickable(f)[0] || f.items[0];
+        const pref = getPrefItem(workflowPrefs, f.key);
+        return {
+          key: f.key,
+          fam: f,
+          title: resolveWorkflowDisplayTitle(sample, workflowPrefs),
+          favorite: Boolean(pref?.favorite),
+          lastUsedAt: pref?.last_used_at || 0,
+        };
+      }),
+      'smart',
+    );
+    if (sorted[0]) chooseFamily(sorted[0].fam);
   }
 
-  const subtitle = activeWorkflow
-    ? String(activeWorkflow.description || activeWorkflow.manifest?.description || manifest?.description || modelName(activeWorkflow.model_id))
+  const activeWorkflowTitle = activeWorkflow
+    ? resolveWorkflowDisplayTitle(activeWorkflow, workflowPrefs)
     : '';
+  const activeWorkflowFamily = activeWorkflow
+    ? resolveWorkflowFamily(activeWorkflow, workflowPrefs).family
+    : null;
+  const activeWorkflowCover = activeWorkflow
+    ? resolveWorkflowCover(activeWorkflow.workflow_key, workflowPrefs, gallery, true)
+    : { assetId: null, url: null, source: 'none' as const };
+  const subtitle = activeWorkflow
+    ? resolveWorkflowSummaryLine(activeWorkflow, workflowPrefs, modelName(activeWorkflow.model_id))
+    : '';
+
+  const quickSwitchItems = useMemo(() => {
+    const sameCategory = families.filter(
+      (f) => f.category === category && !getPrefItem(workflowPrefs, f.key)?.hidden,
+    );
+    if (sameCategory.length < 2) return [];
+    const candidates = sameCategory
+      .map((fam) => {
+        const sample = pickable(fam)[0] || fam.items[0];
+        const pref = getPrefItem(workflowPrefs, fam.key);
+        return {
+          key: fam.key,
+          fam,
+          title: resolveWorkflowDisplayTitle(sample, workflowPrefs),
+          family: resolveWorkflowFamily(sample, workflowPrefs).family,
+          favorite: Boolean(pref?.favorite),
+          lastUsedAt: pref?.last_used_at || 0,
+        };
+      })
+      .filter((entry) => entry.favorite || entry.lastUsedAt > 0);
+    return sortWorkflowEntries(candidates, 'smart').slice(0, 6);
+  }, [families, category, workflowPrefs]);
 
   /* ───── 提示词、尺寸 ───── */
   const plist = useMemo(() => parameterList(manifest), [manifest]);
@@ -530,18 +602,82 @@ export function CreatePanel({
           />
           {activeWorkflow ? (
             <button type="button" className={styles.wfCard} onClick={() => setPickerOpen(true)} aria-label="切换工作流">
-              <span className={styles.wfThumb}><Layers size={20} strokeWidth={1.4} aria-hidden /></span>
+              <span className={`${orgStyles.coverBox} ${orgStyles.coverBoxLg}`}>
+                {activeWorkflowCover.url && activeWorkflowCover.assetId && !brokenCoverIds.has(activeWorkflowCover.assetId) ? (
+                  <img
+                    src={activeWorkflowCover.url}
+                    alt=""
+                    onError={() => {
+                      if (activeWorkflowCover.assetId) {
+                        setBrokenCoverIds((prev) => new Set(prev).add(activeWorkflowCover.assetId!));
+                      }
+                    }}
+                  />
+                ) : (
+                  <span
+                    className={orgStyles.coverFallback}
+                    data-tone={familyBadgeTone(activeWorkflowFamily)}
+                  >
+                    {familyBadgeInitial(activeWorkflowFamily, activeWorkflowTitle)}
+                  </span>
+                )}
+              </span>
               <span className={styles.wfBody}>
                 <span className={styles.wfName}>
-                  <strong>{workflowTitle(activeWorkflow)}</strong>
+                  <strong>{activeWorkflowTitle}</strong>
+                  {activeWorkflowFamily && <span className={orgStyles.miniBadge}>{activeWorkflowFamily}</span>}
                   <span className="pill">v{activeWorkflow.workflow_version}</span>
                 </span>
-                <small className="muted">{activeWorkflow.workflow_key}{subtitle ? ` · ${subtitle}` : ''}</small>
+                <small className="muted">{subtitle || activeWorkflow.workflow_key}</small>
               </span>
             </button>
           ) : <p className="muted small">{workflows.some(wf => wf.state === 'published')
             ? '请切换到一个已发布的工作流。'
             : '还没有可用的工作流，请先到「资产 › 工作流」发布一个。'}</p>}
+          {quickSwitchItems.length > 0 && (
+            <div className={orgStyles.quickStrip} aria-label="常用工作流快捷切换">
+              {quickSwitchItems.map((entry) => {
+                const active = currentFamily?.key === entry.key;
+                const cover = resolveWorkflowCover(entry.key, workflowPrefs, gallery, true);
+                const hasImg = Boolean(cover.url && cover.assetId && !brokenCoverIds.has(cover.assetId));
+                return (
+                  <button
+                    key={entry.key}
+                    type="button"
+                    className={orgStyles.quickPill}
+                    data-active={active}
+                    title={entry.title}
+                    onClick={() => chooseFamily(entry.fam)}
+                  >
+                    <span className={orgStyles.quickPillThumb}>
+                      {hasImg && cover.url ? (
+                        <img
+                          src={cover.url}
+                          alt=""
+                          loading="lazy"
+                          decoding="async"
+                          onError={() => {
+                            if (cover.assetId) {
+                              setBrokenCoverIds((prev) => new Set(prev).add(cover.assetId!));
+                            }
+                          }}
+                        />
+                      ) : (
+                        <span
+                          className={orgStyles.coverFallback}
+                          data-tone={familyBadgeTone(entry.family)}
+                        >
+                          {familyBadgeInitial(entry.family, entry.title)}
+                        </span>
+                      )}
+                    </span>
+                    {entry.favorite && <Star size={11} fill="#eab308" color="#eab308" aria-hidden style={{ flex: 'none' }} />}
+                    <span className={orgStyles.quickPillText}>{entry.title}</span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
           <PresetSelectorPanel
             presets={presets}
             activeWorkflow={activeWorkflow}
@@ -926,45 +1062,22 @@ export function CreatePanel({
       </div>}
 
       {/* 工作流选择面板 */}
-      {pickerOpen && (
-        <div className={styles.dialogBackdrop} role="presentation" onClick={() => setPickerOpen(false)}>
-          <section className={styles.dialog} role="dialog" aria-modal="true" aria-label="选择工作流" onClick={(e) => e.stopPropagation()}>
-            <div className={styles.cardHead}>
-              <h2>选择工作流</h2>
-              <button className={styles.iconGhost} type="button" aria-label="关闭" onClick={() => setPickerOpen(false)}><X size={18} strokeWidth={1.6} aria-hidden /></button>
-            </div>
-            <p className="muted small">同一个工作流的不同版本收在一起，点版本即可切换。{category === 'image' ? '当前显示图片类。' : '当前显示视频类。'}</p>
-            <div className={styles.pickList}>
-              {families.filter((f) => f.category === category).map((fam) => {
-                const list = pickable(fam);
-                const here = currentFamily?.key === fam.key;
-                return (
-                  <div key={fam.key} className={styles.pickItem} data-on={here}>
-                    <button type="button" className={styles.pickMain} onClick={() => { chooseFamily(fam); setPickerOpen(false); }}>
-                      <span>
-                        <strong>{workflowTitle(list[0] || { workflow_key: fam.key })}</strong>
-                        <small className="muted">{workflowUsage(list[0] || { workflow_key: fam.key }) || modelName(fam.modelId)}</small>
-                        <small className="muted">{fam.key}</small>
-                      </span>
-                      {here && <Check size={18} strokeWidth={1.8} aria-hidden />}
-                    </button>
-                    {list.length > 1 && (
-                      <div className={styles.versionRow} role="group" aria-label={`${fam.key} 的版本`}>
-                        {list.map((wf) => (
-                          <button key={wf.id} type="button" data-active={wf.id === workflowId} onClick={() => { chooseWorkflow(wf); setPickerOpen(false); }}>
-                            v{wf.workflow_version}{wf.active ? ' · 当前' : ''}
-                          </button>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-                );
-              })}
-              {!families.some((f) => f.category === category) && <p className="muted small">这个类型下还没有工作流。</p>}
-            </div>
-          </section>
-        </div>
-      )}
+      <WorkflowPickerModal
+        open={pickerOpen}
+        category={category}
+        families={families}
+        allWorkflows={workflows}
+        currentWorkflowId={workflowId}
+        currentFamilyKey={currentFamily?.key}
+        prefs={workflowPrefs}
+        gallery={coverGallery || gallery}
+        modelName={modelName}
+        pickable={pickable}
+        onChooseFamily={chooseFamily}
+        onChooseWorkflow={chooseWorkflow}
+        onPatchPrefs={onPatchWorkflowPrefs || (async () => {})}
+        onClose={() => setPickerOpen(false)}
+      />
 
       <ConfirmDialog
         open={Boolean(deletingPreset)}

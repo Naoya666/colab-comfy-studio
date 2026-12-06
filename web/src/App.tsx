@@ -30,17 +30,18 @@ import {
   createProject, deleteGpuPreset, deleteGpuWorkflow, deleteProject,
   apiFetch, exportGpuWorkflow,
   getGpuComputeSpecs, getGpuFixedPrompts, getGpuJob, getGpuJobs, getGpuModels, listGpuInstances,
-  getGpuPresets, getRecoveryStatus, getReferenceAssets, getGpuSettings, getGpuSpecOrder, getGpuUsage, getGpuWorkflowSchema, getGpuWorkflows, getProjects,
+  getGpuPresets, getRecoveryStatus, getReferenceAssets, getGpuSettings, getGpuSpecOrder, getGpuUsage, getGpuWorkflowSchema, getGpuWorkflows, getCreationWorkflowPrefs, patchCreationWorkflowPrefs, getProjects,
   importGpuWorkflow,
   isLoggedIn, logout, logoutSession, previewGpuJobReuse, publishGpuWorkflow, renameProject, restoreSession, retryGpuJob, retryGpuAttempt, saveGpuFixedPrompts, setDefaultProject, stopGpuCompute,
   updateGpuPreset, uploadAsset,
   validateGpuWorkflow, rollbackGpuWorkflow, deactivateGpuWorkflow, saveGpuPreset, ApiError,
-  type ComputeSpec, type GalleryAsset, type GpuJob, type GpuPreset,
+  type ComputeSpec, type CreationWorkflowPrefs, type CreationWorkflowPrefsPatch, type GalleryAsset, type GpuJob, type GpuPreset,
   type GpuManifest, type GpuModel, type GpuSettings, type GpuSpecKey, type GpuUsage, type GpuWorkflow, type Project, type Provider, type RecoveryPlan, type ReusePreviewResponse,
   type WorkflowExportResponse,
 } from './lib/gpu-api';
 import type { WorkflowImportResult } from './components/WorkflowImportWorkspace';
 import { formatExportSummaryMessage, parseWorkflowVersionConflict } from './lib/workflow-import';
+import { EMPTY_CREATION_WORKFLOW_PREFS, resolveWorkflowDisplayTitle } from './lib/creation-workflow-prefs';
 import type { GpuAccount, GpuInstance } from './components/AccountDirectory';
 import { isAccountSelectable } from './components/RuntimeSelection';
 import type { RuntimeChoice } from './pages/CreatePage';
@@ -199,6 +200,7 @@ export default function App() {
 
   const [models, setModels] = useState<GpuModel[]>([]);
   const [workflows, setWorkflows] = useState<GpuWorkflow[]>([]);
+  const [workflowPrefs, setWorkflowPrefs] = useState<CreationWorkflowPrefs>(EMPTY_CREATION_WORKFLOW_PREFS);
   const [presets, setPresets] = useState<GpuPreset[]>([]);
   const [selectedPresetId, setSelectedPresetId] = useState('');
   const [modelId, setModelId] = useState('');
@@ -643,9 +645,12 @@ export default function App() {
       getGpuWorkflows(),
       getGpuPresets(),
       getGpuSettings(),
+      getCreationWorkflowPrefs(),
     ]).then((results) => {
       if (!alive) return;
-      const [projR, modR, wfR, preR, setR] = results;
+      const [projR, modR, wfR, preR, setR, wfPrefsR] = results;
+      const loadedPrefs = wfPrefsR.status === 'fulfilled' ? wfPrefsR.value : null;
+      if (loadedPrefs) setWorkflowPrefs(loadedPrefs);
       if (projR.status === 'fulfilled') {
         setProjects(projR.value);
         const list = projR.value;
@@ -660,7 +665,13 @@ export default function App() {
         setWorkflows(list);
         setWorkflowId((curr) => {
           if (curr && list.some((w) => w.id === curr)) return curr;
-          const active = list.find((w) => w.active && w.state === 'published') || list.find((w) => w.state === 'published') || list[0];
+          const isVisible = (w: GpuWorkflow) => !loadedPrefs?.items?.[w.workflow_key]?.hidden;
+          const active =
+            list.find((w) => w.active && w.state === 'published' && isVisible(w))
+            || list.find((w) => w.state === 'published' && isVisible(w))
+            || list.find((w) => w.active && w.state === 'published')
+            || list.find((w) => w.state === 'published')
+            || list[0];
           if (active) {
             setModelId(active.model_id);
             return active.id;
@@ -1487,6 +1498,40 @@ export default function App() {
     });
   }
 
+  const refreshWorkflowPrefs = useCallback(() => {
+    void getCreationWorkflowPrefs().then(setWorkflowPrefs).catch(() => undefined);
+  }, []);
+
+  const patchWorkflowPrefs = useCallback(async (patch: CreationWorkflowPrefsPatch, successMsg?: string) => {
+    try {
+      const updated = await patchCreationWorkflowPrefs(patch);
+      setWorkflowPrefs(updated);
+      if (successMsg) pushToast(successMsg, 'success');
+    } catch (cause) {
+      pushToast(apiMessage(cause), 'error');
+      throw cause;
+    }
+  }, [pushToast]);
+
+  async function setWorkflowCover(workflowKey: string, asset: GalleryAsset) {
+    const wf = workflows.find((item) => item.workflow_key === workflowKey);
+    const label = wf ? resolveWorkflowDisplayTitle(wf, workflowPrefs) : workflowKey;
+    await patchWorkflowPrefs(
+      { items: [{ workflow_key: workflowKey, cover_asset_id: asset.id, cover_disabled: false }] },
+      `已设为工作流「${label}」的封面图`,
+    );
+  }
+
+  const workflowCoverGallery = useMemo(
+    () => uniqueBy([...gs.createProjectGallery, ...gs.allGallery], (asset) => asset.id),
+    [gs.createProjectGallery, gs.allGallery],
+  );
+
+  const activeWorkflowDisplayName = useMemo(
+    () => (activeWorkflowObj ? resolveWorkflowDisplayTitle(activeWorkflowObj, workflowPrefs) : ''),
+    [activeWorkflowObj, workflowPrefs],
+  );
+
   async function removePreset(preset: GpuPreset) {
     await action('preset', async () => {
       await deleteGpuPreset(preset.id);
@@ -1812,6 +1857,7 @@ export default function App() {
         onUseStudioForReverse={useAssetForReverse}
         activePresetName={activeSelectedPreset?.name}
         onSetStudioAsPresetCover={activeSelectedPreset ? (asset) => void setPresetCover(activeSelectedPreset, asset) : undefined}
+        onSetStudioAsWorkflowCover={(asset, wfKey) => void setWorkflowCover(wfKey, asset)}
         onMoveStudio={studioViewerAsset && projects.some((p) => p.id !== studioViewerAsset.project_id)
           ? (asset) => setMoveDialog({ ids: [asset.id], currentProjectId: asset.project_id })
           : undefined}
@@ -1993,6 +2039,9 @@ export default function App() {
                   onReferenceScopeChange={setReferenceScope}
                   models={models}
                   workflows={workflows}
+                  workflowPrefs={workflowPrefs}
+                  onPatchWorkflowPrefs={patchWorkflowPrefs}
+                  onRefreshWorkflowPrefs={refreshWorkflowPrefs}
                   presets={presets}
                   settings={settings}
                   manifest={workflowParamsReady ? manifest : null}
@@ -2003,6 +2052,7 @@ export default function App() {
                   fixedPromptsSyncing={fixedPromptsSyncing}
                   triggerWords={activeLoraTriggerWords}
                   gallery={availableReferenceImages}
+                  coverGallery={workflowCoverGallery}
                   selectedAssets={selectedAssets}
                   setSelectedAssets={setSelectedAssets}
                   uploadProgress={uploadProgress}
@@ -2070,6 +2120,11 @@ export default function App() {
                     upscaleAvailable={upscaleAvailable}
                     activePresetName={activeSelectedPreset?.name}
                     onSetPresetCover={activeSelectedPreset ? (asset) => void setPresetCover(activeSelectedPreset, asset) : undefined}
+                    activeWorkflowName={activeWorkflowDisplayName || undefined}
+                    onSetWorkflowCover={(asset) => {
+                      const targetKey = asset.workflow_key || activeWorkflowObj?.workflow_key;
+                      if (targetKey) void setWorkflowCover(targetKey, asset);
+                    }}
                   />
                 )}
               </div>
@@ -2262,6 +2317,9 @@ export default function App() {
                 {error && <p className="status error" role="alert">{error}</p>}
                 <WorkflowsPanel
                   workflows={workflows}
+                  workflowPrefs={workflowPrefs}
+                  gallery={workflowCoverGallery}
+                  onPatchWorkflowPrefs={patchWorkflowPrefs}
                   onImport={(bundle) => importWorkflow(bundle)}
                   onExport={(wf) => exportWorkflow(wf)}
                   onOpenModelLibrary={(handoff) => {

@@ -73,6 +73,7 @@ export function GalleryViewer({
   onUseStudioForReverse,
   activePresetName,
   onSetStudioAsPresetCover,
+  onSetStudioAsWorkflowCover,
   onMoveStudio,
   onDeleteStudio,
   onStudioAssetUpdated,
@@ -112,6 +113,7 @@ export function GalleryViewer({
   onUseStudioForReverse?: (asset: GalleryAsset) => void;
   activePresetName?: string;
   onSetStudioAsPresetCover?: (asset: GalleryAsset) => void;
+  onSetStudioAsWorkflowCover?: (asset: GalleryAsset, workflowKey: string) => void;
   onMoveStudio?: (asset: GalleryAsset) => void;
   onDeleteStudio: (asset: GalleryAsset) => void;
   onStudioAssetUpdated?: (asset: GalleryAsset) => void;
@@ -949,6 +951,17 @@ export function GalleryViewer({
               >
                 <ImageIcon size={14} strokeWidth={1.6} aria-hidden />
                 {activePresetName ? `设为「${activePresetName}」封面` : '设为预设封面'}
+              </button>
+            )}
+            {isImage && onSetStudioAsWorkflowCover && (item.asset.workflow_key || viewerJob?.workflow_key) && (
+              <button
+                className="button secondary small"
+                type="button"
+                title="设为该工作流的封面图"
+                onClick={() => onSetStudioAsWorkflowCover(item.asset, String(item.asset.workflow_key || viewerJob?.workflow_key || ''))}
+              >
+                <ImageIcon size={14} strokeWidth={1.6} aria-hidden />
+                设为工作流封面
               </button>
             )}
             {isImage && (
