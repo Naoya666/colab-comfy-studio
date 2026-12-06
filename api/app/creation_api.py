@@ -875,7 +875,18 @@ def inspect_workflow(request: Request, user=Depends(current_user), store=Depends
 
 
 @admin_router.get("/workflows/{workflow_id}/template")
-def workflow_api_template(workflow_id: str, request: Request, user=Depends(current_user), store=Depends(get_store)):
+def workflow_api_template(
+    workflow_id: str,
+    request: Request,
+    include_prompt: bool = True,
+    include_negative: bool = True,
+    include_width: bool = True,
+    include_height: bool = True,
+    include_seed: bool = True,
+    prompt_prefix: str = "",
+    user=Depends(current_user),
+    store=Depends(get_store),
+):
     admin(user)
     owner = user["id"]
     repo = Repository(store)
@@ -885,15 +896,66 @@ def workflow_api_template(workflow_id: str, request: Request, user=Depends(curre
     definitions, _ = _canonical_parameters(row["manifest"])
     prompt_key, negative_key = prompt_keys_of(definitions)
     template_graph = copy.deepcopy(row["api_graph"])
-    for key, placeholder in ((prompt_key, "%prompt%"), (negative_key, "%negative_prompt%")):
-        if not key or key not in definitions:
-            continue
-        spec = definitions[key]
+    placeholders: dict[str, dict] = {}
+
+    def _find_int_param(candidates: tuple[str, ...]) -> str | None:
+        for cand in candidates:
+            spec = definitions.get(cand)
+            if isinstance(spec, dict) and "binding" in spec and _type(spec.get("type")) == "integer":
+                return cand
+        lowered = {k.lower(): k for k in definitions}
+        for cand in candidates:
+            actual = lowered.get(cand)
+            if actual:
+                spec = definitions[actual]
+                if isinstance(spec, dict) and "binding" in spec and _type(spec.get("type")) == "integer":
+                    return actual
+        return None
+
+    def _apply_placeholder(param_key: str | None, marker: str, value: str) -> None:
+        if not param_key or param_key not in definitions:
+            return
+        spec = definitions[param_key]
         if "binding" not in spec:
-            continue
-        node, field = _binding(key, spec["binding"])
+            return
+        node, field = _binding(param_key, spec["binding"])
         if node in template_graph and isinstance(template_graph[node].get("inputs"), dict):
-            template_graph[node]["inputs"][field] = placeholder
+            original = template_graph[node]["inputs"].get(field)
+            template_graph[node]["inputs"][field] = value
+            entry: dict = {
+                "parameter": param_key,
+                "node": node,
+                "input": field,
+                "original": original,
+            }
+            if spec.get("min") is not None:
+                entry["min"] = spec["min"]
+            if spec.get("max") is not None:
+                entry["max"] = spec["max"]
+            placeholders[marker] = entry
+
+    prefix_clean = prompt_prefix.strip()
+    if include_prompt and prompt_key:
+        prompt_spec = definitions.get(prompt_key, {})
+        if prefix_clean and not is_json_param(prompt_spec):
+            if "%prompt%" in prefix_clean:
+                prompt_val = prefix_clean
+            elif prefix_clean.endswith("%nl%"):
+                prompt_val = f"{prefix_clean}%prompt%"
+            else:
+                prompt_val = f"{prefix_clean}%nl%%prompt%"
+        else:
+            prompt_val = "%prompt%"
+        _apply_placeholder(prompt_key, "%prompt%", prompt_val)
+    if include_negative and negative_key:
+        _apply_placeholder(negative_key, "%negative_prompt%", "%negative_prompt%")
+    if include_width:
+        _apply_placeholder(_find_int_param(("width",)), "%width%", "%width%")
+    if include_height:
+        _apply_placeholder(_find_int_param(("height",)), "%height%", "%height%")
+    if include_seed:
+        _apply_placeholder(_find_int_param(("seed", "noise_seed")), "%seed%", "%seed%")
+
     json_params = []
     for name, spec in definitions.items():
         if not is_json_param(spec):
@@ -915,6 +977,7 @@ def workflow_api_template(workflow_id: str, request: Request, user=Depends(curre
     return ok({
         "workflow": public_workflow(row),
         "api_template": template_graph,
+        "placeholders": placeholders,
         "json_params": json_params,
     }, request)
 

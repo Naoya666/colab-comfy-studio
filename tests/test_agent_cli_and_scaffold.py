@@ -196,9 +196,9 @@ def test_workflow_scaffold_classifies_nodes_fills_library_weights_and_validates(
 
         # Heuristic parameters extracted and statically valid.
         params = draft["manifest"]["parameters"]
-        assert {"prompt", "negative", "width", "height", "seed", "steps", "cfg"}.issubset(params.keys())
+        assert {"prompt", "negative_prompt", "width", "height", "seed", "steps", "cfg"}.issubset(params.keys())
         assert params["prompt"]["binding"] == {"node": "2", "input": "text"}
-        assert params["negative"]["binding"] == {"node": "3", "input": "text"}
+        assert params["negative_prompt"]["binding"] == {"node": "3", "input": "text"}
         assert report["validation_ok"] is True
         assert report["ready_for_review"] is False  # blocked by unsupported_custom
         assert any("MyFancyCustomScaler" in b for b in report["blockers"])
@@ -953,4 +953,547 @@ def test_cli_native_workflows_queue_wait_plugins_logs_and_run_prep(monkeypatch, 
     assert code == 0
     assert log_fb["source"] == "/internal/logs"
     assert log_fb["lines"] == ["plain2", "plain3"]
+    http_client.close()
+
+
+def test_scaffold_53bit_seed_and_duplicate_physical_model_dedupe(monkeypatch, tmp_path):
+    store, repo, auth = _setup_app(monkeypatch, tmp_path)
+    # Two library entries pointing to the exact same physical Drive file + sha256.
+    m1 = repo.create(
+        "model_library",
+        "owner",
+        {
+            "filename": "my_model_fp8.safetensors",
+            "model_type": "checkpoints",
+            "state": "ready",
+            "sha256": SAMPLE_SHA,
+            "size": 4_000_000_000,
+            "drive_file_id": SAMPLE_DRIVE_ID,
+            "source": "huggingface",
+        },
+    )
+    m2 = repo.create(
+        "model_library",
+        "owner",
+        {
+            "filename": "my_model_fp8.safetensors",
+            "model_type": "checkpoints",
+            "state": "ready",
+            "sha256": SAMPLE_SHA,
+            "size": 4_000_000_000,
+            "drive_file_id": SAMPLE_DRIVE_ID,
+            "source": "https",
+        },
+    )
+    graph, info = _sample_comfy_graph_and_info()
+    # Real ComfyUI KSampler allows 64-bit seeds.
+    info["KSampler"]["input"]["required"]["seed"] = ["INT", {"default": 0, "min": 0, "max": 0xFFFFFFFFFFFFFFFF}]
+
+    with TestClient(app) as client:
+        resp = client.post(
+            "/api/gpu/workflows/scaffold",
+            headers=auth,
+            json={
+                "api_graph": graph,
+                "object_info": info,
+                "workflow_key": "dedupe-53bit",
+                "model_id": "dedupe-model",
+            },
+        )
+        assert resp.status_code == 200, resp.text
+        data = resp.json()["data"]
+        draft, report = data["draft"], data["report"]
+        assert report["missing_models"] == []
+        assert report["ready_for_review"] is True
+        assert len(report["filename_matched_models"]) == 1
+        assert set(report["filename_matched_models"][0]["deduplicated_candidate_ids"]) == {m1["id"], m2["id"]}
+        assert draft["manifest"]["parameters"]["seed"]["max"] == 9007199254740991
+        assert "negative_prompt" in draft["manifest"]["parameters"]
+
+        # Distinct physical files with the same filename must remain ambiguous (missing_models).
+        repo.create(
+            "model_library",
+            "owner",
+            {
+                "filename": "my_model_fp8.safetensors",
+                "model_type": "checkpoints",
+                "state": "ready",
+                "sha256": "b" * 64,
+                "size": 4_100_000_000,
+                "drive_file_id": "2ZyXwVuTsRqPoNmLkJiHgFeDcBa987654",
+                "source": "https",
+            },
+        )
+        resp2 = client.post(
+            "/api/gpu/workflows/scaffold",
+            headers=auth,
+            json={
+                "api_graph": graph,
+                "object_info": info,
+                "workflow_key": "ambiguous-dup",
+                "model_id": "ambiguous-model",
+            },
+        )
+        assert resp2.status_code == 200
+        assert len(resp2.json()["data"]["report"]["missing_models"]) == 1
+
+
+def test_creation_api_export_and_check_all_six_placeholders_with_53bit_seed(monkeypatch, tmp_path, capsys):
+    store, repo, auth = _setup_app(monkeypatch, tmp_path)
+    graph, info = _sample_comfy_graph_and_info()
+    info["KSampler"]["input"]["required"]["seed"] = ["INT", {"default": 0, "min": 0, "max": 0xFFFFFFFFFFFFFFFF}]
+    repo.create(
+        "model_library",
+        "owner",
+        {
+            "filename": "my_model_fp8.safetensors",
+            "model_type": "checkpoints",
+            "state": "ready",
+            "sha256": SAMPLE_SHA,
+            "size": 4_000_000_000,
+            "drive_file_id": SAMPLE_DRIVE_ID,
+            "source": "huggingface",
+        },
+    )
+
+    with TestClient(app) as client:
+        sc = client.post(
+            "/api/gpu/workflows/scaffold",
+            headers=auth,
+            json={"api_graph": graph, "object_info": info, "workflow_key": "st-all6", "model_id": "st-all6-m"},
+        ).json()["data"]
+        draft = sc["draft"]
+        wf_row = client.post("/api/gpu/workflows/import", headers=auth, json=draft).json()["data"]
+        # Mark model & workflow published with real smoke for Creation API eligibility.
+        model_row = next(m for m in repo.list("models", "owner") if m.get("model_id") == "st-all6-m")
+        repo.update("models", model_row["id"], {"enabled": True, "review_approved": True, "license_accepted": True}, "owner")
+        repo.update(
+            "workflows",
+            wf_row["id"],
+            {"state": "published", "active": True, "review_approved": True, "smoke_test_kind": "real"},
+            "owner",
+        )
+
+        studio = StudioClient("http://testserver", "agent-admin-tok", client=client)
+
+        def run_cli(*argv: str):
+            code = cli_main(list(argv), client=studio)
+            out = capsys.readouterr()
+            return code, json.loads(out.out), out.err
+
+        st_file = tmp_path / "st-creation.json"
+        code, exp, _ = run_cli(
+            "creation-api",
+            "export",
+            wf_row["id"],
+            "--prompt-prefix",
+            "masterpiece, trigger_style",
+            "-o",
+            str(st_file),
+        )
+        assert code == 0, exp
+        assert exp["check"]["status"] == "matched", exp
+        exported_tpl = json.loads(st_file.read_text(encoding="utf-8"))
+        assert exported_tpl["2"]["inputs"]["text"] == "masterpiece, trigger_style%nl%%prompt%"
+        assert exported_tpl["3"]["inputs"]["text"] == "%negative_prompt%"
+        assert exported_tpl["4"]["inputs"]["width"] == "%width%"
+        assert exported_tpl["4"]["inputs"]["height"] == "%height%"
+        assert exported_tpl["5"]["inputs"]["seed"] == "%seed%"
+
+        # Default creation-api check auto-substitutes all 6 placeholders including 53-bit seed.
+        code, chk, _ = run_cli("creation-api", "check", str(st_file))
+        assert code == 0, chk
+        assert chk["status"] == "matched"
+        assert chk["substituted"] is True
+        assert chk["sample_values"]["seed"] == 7525368325651798
+        matched_params = chk["matches"][0]["params"]
+        assert matched_params["seed"] == 7525368325651798
+        assert matched_params["width"] == 1024
+        assert matched_params["height"] == 1024
+        assert "masterpiece, trigger_style\n" in matched_params["prompt"]
+
+        # --no-substitute skips placeholder replacement so check reports unmatched.
+        code, chk_raw, _ = run_cli("creation-api", "check", str(st_file), "--no-substitute")
+        assert code == 0, chk_raw
+        assert chk_raw["status"] == "unmatched"
+        assert chk_raw["substituted"] is False
+
+
+def test_cli_p0_p1_p2_models_accounts_jobs_redaction_object_info_and_workflow_list(tmp_path, capsys):
+    import httpx
+
+    state: dict = {
+        "prepare_calls": [],
+        "model_polls": 0,
+        "job_polls": 0,
+        "cancelled_jobs": [],
+        "requests": [],
+        "submitted_job_bodies": [],
+    }
+    png_bytes = b"\x89PNG\r\n\x1a\n" + b"\x00" * 16
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        raw_path = request.url.raw_path.decode("ascii")
+        path = request.url.path
+        state["requests"].append((request.method, raw_path))
+
+        # Model Library: list, resolve, add, prepare, detail, tasks, cancel
+        if path == "/api/gpu/model-library" and request.method == "GET":
+            return httpx.Response(200, json={"data": {"items": [], "query": dict(request.url.params)}, "error": None})
+        if path == "/api/gpu/model-library/resolve" and request.method == "POST":
+            return httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "files": [
+                            {
+                                "filename": "demo.safetensors",
+                                "download_url": "https://hf.co/demo.safetensors",
+                                "source_url": "https://hf.co/demo",
+                                "source": "huggingface",
+                                "model_type": "checkpoints",
+                            }
+                        ]
+                    },
+                    "error": None,
+                },
+            )
+        if path == "/api/gpu/model-library" and request.method == "POST":
+            body = json.loads(request.content)
+            initial_state = "ready" if body.get("filename") == "already_ready.safetensors" else "pending"
+            return httpx.Response(
+                201,
+                json={"data": {"id": "mod-12345678", "state": initial_state, "filename": body["filename"]}, "error": None},
+            )
+        if path == "/api/gpu/model-library/mod-12345678/prepare" and request.method == "POST":
+            state["prepare_calls"].append(json.loads(request.content))
+            return httpx.Response(202, json={"data": {"id": "task-1", "model_id": "mod-12345678", "state": "pending"}, "error": None})
+        if path == "/api/gpu/model-library/mod-12345678" and request.method == "GET":
+            state["model_polls"] += 1
+            st = "downloading" if state["model_polls"] == 1 else "ready"
+            return httpx.Response(200, json={"data": {"id": "mod-12345678", "state": st, "filename": "demo.safetensors"}, "error": None})
+        if path == "/api/gpu/model-library/tasks" and request.method == "GET":
+            return httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {
+                            "id": "task-1",
+                            "model_id": "mod-12345678",
+                            "state": "downloading",
+                            "bytes": 512 * 1024 * 1024,
+                            "total": 1024 * 1024 * 1024,
+                            "speed": 64 * 1024 * 1024,
+                            "attempt": 1,
+                        }
+                    ],
+                    "error": None,
+                },
+            )
+        if path == "/api/gpu/model-library/tasks/task-1/cancel" and request.method == "POST":
+            return httpx.Response(200, json={"data": {"id": "task-1", "state": "cancelled"}, "error": None})
+
+        # Workflows (compact list vs full & dynamic gen run param mapping)
+        if path == "/api/gpu/workflows" and request.method == "GET":
+            return httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {
+                            "id": "wf-1",
+                            "workflow_key": "wf-new",
+                            "workflow_version": "1.0.0",
+                            "model_id": "m1",
+                            "state": "published",
+                            "active": True,
+                            "review_approved": True,
+                            "smoke_test_kind": "real",
+                            "manifest": {
+                                "title": "New WF",
+                                "modality": "image",
+                                "compute_spec": {"variant": "VARIANT_GPU", "accelerator": "L4", "shape": "SHAPE_STANDARD"},
+                                "parameters": {"prompt": {"type": "string"}, "negative_prompt": {"type": "string"}, "seed": {"type": "integer"}},
+                            },
+                            "api_graph": {"1": {"class_type": "KSampler", "inputs": {}}},
+                            "object_info": {"KSampler": {"big": "payload" * 50}},
+                        },
+                        {
+                            "id": "wf-2",
+                            "workflow_key": "wf-legacy",
+                            "workflow_version": "1.0.0",
+                            "model_id": "m2",
+                            "state": "draft",
+                            "active": False,
+                            "manifest": {
+                                "title": "Legacy WF",
+                                "parameters": {"prompt": {"type": "string"}, "negative": {"type": "string"}},
+                            },
+                            "api_graph": {},
+                            "object_info": {},
+                        },
+                    ],
+                    "error": None,
+                },
+            )
+        if path == "/api/gpu/projects" and request.method == "GET":
+            return httpx.Response(200, json={"data": [{"id": "proj-1", "title": "Default"}], "error": None})
+        if path == "/api/gpu/jobs" and request.method == "POST":
+            body = json.loads(request.content)
+            state["submitted_job_bodies"].append(body)
+            return httpx.Response(202, json={"data": {"id": "job-gen-1", "state": "completed"}, "error": None})
+
+        # Accounts
+        if path == "/api/gpu/accounts" and request.method == "GET":
+            return httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {
+                            "account_id": "acc-busy",
+                            "alias": "A100 Account",
+                            "status": "connected",
+                            "enabled": True,
+                            "archived": False,
+                            "allow_allocation": True,
+                            "colab_connected": True,
+                            "drive_connected": True,
+                            "active_instance_count": 1,
+                            "instance_count": 2,
+                            "authorization": {"colab": {"connected": True}},
+                        },
+                        {
+                            "account_id": "acc-idle",
+                            "alias": "Idle Account",
+                            "status": "connected",
+                            "enabled": True,
+                            "archived": False,
+                            "allow_allocation": True,
+                            "colab_connected": True,
+                            "drive_connected": True,
+                            "active_instance_count": 0,
+                            "instance_count": 0,
+                        },
+                        {
+                            "account_id": "acc-arch",
+                            "alias": "Archived",
+                            "status": "archived",
+                            "enabled": False,
+                            "archived": True,
+                            "active_instance_count": 0,
+                        },
+                    ],
+                    "error": None,
+                },
+            )
+
+        # Jobs & Smoke max-attempts
+        if path == "/api/gpu/workflows/wf-1/real-smoke" and request.method == "POST":
+            return httpx.Response(202, json={"data": {"id": "job-smoke-1", "state": "queued"}, "error": None})
+        if path == "/api/gpu/jobs" and request.method == "GET":
+            return httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {"id": "job-smoke-1", "state": "waiting_for_capacity", "stage": "allocating", "workflow_key": "wf-new"},
+                        {"id": "job-done-1", "state": "completed", "stage": "completed", "workflow_key": "wf-new"},
+                    ],
+                    "error": None,
+                },
+            )
+        if path == "/api/gpu/jobs/job-smoke-1" and request.method == "GET":
+            state["job_polls"] += 1
+            retries = 1 if state["job_polls"] == 1 else 2
+            return httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "id": "job-smoke-1",
+                        "state": "waiting_for_capacity",
+                        "stage": "allocating",
+                        "allocation_retry": {
+                            "enabled": True,
+                            "active": True,
+                            "attempt": retries + 1,
+                            "retries_used": retries,
+                            "max_retries": 20,
+                            "last_error_code": "gpu_capacity_unavailable",
+                        },
+                    },
+                    "error": None,
+                },
+            )
+        if path == "/api/gpu/jobs/job-smoke-1/cancel" and request.method == "POST":
+            state["cancelled_jobs"].append("job-smoke-1")
+            return httpx.Response(200, json={"data": {"id": "job-smoke-1", "state": "cancelled"}, "error": None})
+
+        # Secret redaction: creation-api status & native-api settings
+        if path == "/api/gpu/creation-api" and request.method == "GET":
+            return httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "path_code": "SECRET_CREATION_CODE_12345",
+                        "urls": {
+                            "url_path": "https://studio.test/comfy/c/SECRET_CREATION_CODE_12345",
+                            "strict": "https://studio.test/comfy/creation",
+                        },
+                        "keys": [],
+                    },
+                    "error": None,
+                },
+            )
+        if path == "/api/gpu/native/api-settings" and request.method == "GET":
+            return httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "path_code": "SECRET_NATIVE_CODE_98765",
+                        "urls": {"url_path": "https://studio.test/comfy/n/SECRET_NATIVE_CODE_98765"},
+                    },
+                    "error": None,
+                },
+            )
+
+        # Creation API test with width/height
+        if path == "/comfy/creation/prompt" and request.method == "POST":
+            body = json.loads(request.content)
+            assert body["prompt"]["4"]["inputs"]["width"] == 832
+            assert body["prompt"]["4"]["inputs"]["height"] == 1216
+            return httpx.Response(200, json={"prompt_id": "cp-1"})
+        if path == "/comfy/creation/history/cp-1" and request.method == "GET":
+            return httpx.Response(
+                200,
+                json={
+                    "cp-1": {
+                        "status": {"status_str": "success"},
+                        "outputs": {"7": {"images": [{"filename": "c.png", "subfolder": "", "type": "output"}]}},
+                    }
+                },
+            )
+        if path == "/comfy/creation/view" and request.method == "GET":
+            return httpx.Response(200, content=png_bytes, headers={"Content-Type": "image/png"})
+
+        # Native object-info multi-node & URL encoding
+        if raw_path == "/comfy/native/object_info/KSampler" and request.method == "GET":
+            return httpx.Response(200, json={"KSampler": {"input": {"required": {"seed": ["INT"]}}}})
+        if raw_path == "/comfy/native/object_info/Image%20Saver" and request.method == "GET":
+            return httpx.Response(200, json={"Image Saver": {"input": {"required": {"filename": ["STRING"]}}}})
+
+        # Native workflows push trailing newline diff
+        if path == "/api/gpu/native/workflows" and request.method == "POST":
+            return httpx.Response(201, json={"data": {"workflow": {"source": "comfy", "path": "nl.json"}}, "error": None})
+        if raw_path == "/comfy/native/userdata/workflows%2Fnl.json" and request.method == "GET":
+            # Simulate older worker without trailing newline.
+            return httpx.Response(200, content=b'{\n  "nodes": []\n}', headers={"Content-Type": "application/json"})
+
+        return httpx.Response(404, json={"error": f"unhandled {request.method} {raw_path}"})
+
+    transport = httpx.MockTransport(handler)
+    http_client = httpx.Client(base_url="https://studio.test", transport=transport)
+    studio = StudioClient("https://studio.test", "tok", client=http_client)
+    # Speed up polling in unit tests.
+    orig_wait_model = studio.wait_library_model
+    studio.wait_library_model = lambda mid, **kw: orig_wait_model(mid, **{**kw, "poll_interval": 0.0})
+    orig_wait_job = studio.wait_job
+    studio.wait_job = lambda jid, **kw: orig_wait_job(jid, **{**kw, "poll_interval": 0.0})
+
+    def run_cli(*argv: str):
+        code = cli_main(list(argv), client=studio)
+        cap = capsys.readouterr()
+        return code, json.loads(cap.out), cap.err
+
+    # P0: models add auto-calls /prepare and logs real /tasks bytes/total/speed on --wait
+    code, added, err = run_cli("models", "add", "--url", "https://hf.co/demo", "--type", "checkpoints", "--wait")
+    assert code == 0, added
+    assert len(state["prepare_calls"]) == 1
+    assert added["prepare"]["id"] == "task-1"
+    assert added["final"]["state"] == "ready"
+    assert "512.0 MB/1.0 GB (50%) 64.0 MB/s" in err
+
+    # models add --no-prepare skips /prepare
+    code, added_np, _ = run_cli("models", "add", "--url", "https://hf.co/demo", "--type", "checkpoints", "--no-prepare")
+    assert code == 0, added_np
+    assert len(state["prepare_calls"]) == 1
+
+    # models prepare & cancel-task
+    code, prepped, _ = run_cli("models", "prepare", "mod-12345678")
+    assert code == 0 and prepped["prepare"]["id"] == "task-1"
+    assert len(state["prepare_calls"]) == 2
+    code, ctask, _ = run_cli("models", "cancel-task", "task-1")
+    assert code == 0 and ctask["state"] == "cancelled"
+
+    # P1 #5: models list passes --q, --state, --architecture
+    code, mlist, _ = run_cli("models", "list", "--type", "loras", "--q", "qwen", "--state", "ready", "--architecture", "flux")
+    assert code == 0
+    assert mlist["query"] == {"model_type": "loras", "q": "qwen", "state": "ready", "architecture": "flux"}
+
+    # P1 #5: workflow list defaults to compact summary; --full and workflow get return full object_info
+    code, wlist, _ = run_cli("workflow", "list", "--state", "published")
+    assert code == 0 and len(wlist["workflows"]) == 1
+    assert "object_info" not in wlist["workflows"][0]
+    assert "api_graph" not in wlist["workflows"][0]
+    assert wlist["workflows"][0]["parameter_keys"] == ["prompt", "negative_prompt", "seed"]
+    code, wfull, _ = run_cli("workflow", "list", "--full")
+    assert code == 0 and "object_info" in wfull["workflows"][0]
+    code, wget, _ = run_cli("workflow", "get", "wf-new")
+    assert code == 0 and "object_info" in wget
+
+    # P1 #3 bonus: gen run --negative maps dynamically to negative_prompt vs negative
+    code, g1, _ = run_cli("gen", "run", "wf-new", "--prompt", "hi", "--negative", "bad")
+    assert code == 0, g1
+    assert state["submitted_job_bodies"][-1]["params"] == {"prompt": "hi", "negative_prompt": "bad"}
+    code, g2, _ = run_cli("gen", "run", "wf-legacy", "--prompt", "hi", "--negative", "bad")
+    assert code == 0, g2
+    assert state["submitted_job_bodies"][-1]["params"] == {"prompt": "hi", "negative": "bad"}
+
+    # P1 #4: accounts list (--idle-only, archived hidden by default)
+    code, accs, _ = run_cli("accounts", "list")
+    assert code == 0 and [a["account_id"] for a in accs["accounts"]] == ["acc-busy", "acc-idle"]
+    assert "authorization" not in accs["accounts"][0]
+    code, idle_accs, _ = run_cli("accounts", "list", "--idle-only")
+    assert code == 0 and [a["account_id"] for a in idle_accs["accounts"]] == ["acc-idle"]
+    assert idle_accs["accounts"][0]["idle"] is True
+
+    # P1 #4: jobs list --active, jobs cancel, and workflow smoke --max-attempts auto-cancel
+    code, jlist, _ = run_cli("jobs", "list", "--active")
+    assert code == 0 and [j["id"] for j in jlist["jobs"]] == ["job-smoke-1"]
+    code, smk, smk_err = run_cli("workflow", "smoke", "wf-1", "--gpu", "L4", "--wait", "--max-attempts", "2")
+    assert code == 1 and smk["code"] == "MAX_ATTEMPTS_EXCEEDED"
+    assert state["cancelled_jobs"] == ["job-smoke-1"]
+    assert "attempt=2 retries=1 last_err=gpu_capacity_unavailable" in smk_err
+
+    # P1 #5: default secret redaction vs --show-secrets
+    code, cstat, _ = run_cli("creation-api", "status")
+    assert code == 0 and cstat["secrets_redacted"] is True
+    assert "SECRET_CREATION_CODE_12345" not in json.dumps(cstat)
+    code, cstat_raw, _ = run_cli("creation-api", "status", "--show-secrets")
+    assert code == 0 and cstat_raw["path_code"] == "SECRET_CREATION_CODE_12345"
+
+    code, nset, _ = run_cli("native-api", "settings")
+    assert code == 0 and nset["secrets_redacted"] is True
+    assert "SECRET_NATIVE_CODE_98765" not in json.dumps(nset)
+    code, nset_raw, _ = run_cli("native-api", "settings", "--show-secrets")
+    assert code == 0 and nset_raw["path_code"] == "SECRET_NATIVE_CODE_98765"
+
+    # P1 #2: creation-api test passes --width and --height
+    tpl_file = tmp_path / "tpl.json"
+    tpl_file.write_text(json.dumps({"4": {"class_type": "EmptyLatentImage", "inputs": {"width": "%width%", "height": "%height%"}}}), encoding="utf-8")
+    code, ctest, _ = run_cli("creation-api", "test", str(tpl_file), "--width", "832", "--height", "1216", "--out", str(tmp_path / "cout"))
+    assert code == 0, ctest
+    assert ctest["status"] == "success" and len(ctest["saved_paths"]) == 1
+
+    # P2 #6: native object-info multi --node with URL-encoded spaces + --keys-only
+    code, oi, _ = run_cli("native", "object-info", "--node", "KSampler", "--node", "Image Saver")
+    assert code == 0 and set(oi.keys()) == {"KSampler", "Image Saver"}
+    code, oi_keys, _ = run_cli("native", "object-info", "--node", "KSampler", "--node", "Image Saver", "--keys-only")
+    assert code == 0 and oi_keys == {"node_count": 2, "nodes": ["Image Saver", "KSampler"]}
+
+    # P2 #7: native workflows push trailing newline normalization
+    nl_file = tmp_path / "nl.json"
+    nl_file.write_text('{\n  "nodes": []\n}\n', encoding="utf-8")
+    code, nl_push, _ = run_cli("native", "workflows", "push", str(nl_file), "--name", "nl.json", "--overwrite", "--no-refresh")
+    assert code == 0, nl_push
+    assert nl_push["readback"]["json_equal"] is True
+    assert nl_push["readback"]["normalized_bytes_match"] is True
+    assert nl_push["readback"]["trailing_newline_only_diff"] is True
     http_client.close()

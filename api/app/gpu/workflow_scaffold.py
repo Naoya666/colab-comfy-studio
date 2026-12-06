@@ -318,8 +318,10 @@ def infer_parameters(
     for role, nid, cls, field, val in prompt_candidates:
         if role == "positive" and "prompt" not in params:
             add_param("prompt", nid, cls, field, val, kind="string", label="提示词", required=True, advanced=False)
-        elif role == "negative" and "negative" not in params:
-            add_param("negative", nid, cls, field, val, kind="string", label="负面提示词", required=False, advanced=True)
+        elif role == "negative" and "negative_prompt" not in params:
+            add_param(
+                "negative_prompt", nid, cls, field, val, kind="string", label="负面提示词", required=False, advanced=True
+            )
 
     # 2. Reference images (LoadImage)
     ref_idx = 0
@@ -374,7 +376,7 @@ def infer_parameters(
                 add_param(
                     "seed", nid, cls, seed_field, inputs[seed_field],
                     kind="integer", label="随机种子", advanced=True,
-                    default_override=-1, min_override=0, max_override=4294967295,
+                    default_override=-1, min_override=0, max_override=9007199254740991,
                 )
         if "steps" in inputs and isinstance(inputs["steps"], int) and not isinstance(inputs["steps"], bool):
             add_param(
@@ -508,6 +510,7 @@ def _build_weight_entries(
             continue
         model = by_id.get(dep.get("model_id")) if dep.get("model_id") else None
         matched_by_filename = False
+        deduped_candidate_ids: list[str] = []
         if model is None and dep.get("status") == "needs_confirmation":
             ready_cands = [
                 by_id[cid]
@@ -517,6 +520,27 @@ def _build_weight_entries(
             if len(ready_cands) == 1:
                 model = ready_cands[0]
                 matched_by_filename = True
+            elif len(ready_cands) > 1:
+                physical_keys = {
+                    (
+                        str(c.get("drive_file_id") or "").strip(),
+                        str(c.get("sha256") or "").strip().lower(),
+                    )
+                    for c in ready_cands
+                }
+                if len(physical_keys) == 1:
+                    drive_id_val, sha_val = next(iter(physical_keys))
+                    if drive_id_val and sha_val:
+                        ref_norm = str(dep.get("reference") or "").replace("\\", "/")
+                        ready_cands.sort(
+                            key=lambda c: (
+                                0 if (c.get("relative_path") or c.get("filename")) == ref_norm else 1,
+                                str(c.get("id") or ""),
+                            )
+                        )
+                        model = ready_cands[0]
+                        matched_by_filename = True
+                        deduped_candidate_ids = [str(c.get("id")) for c in ready_cands if c.get("id")]
         if (
             model is not None
             and (dep.get("status") == "matched" or matched_by_filename)
@@ -549,6 +573,11 @@ def _build_weight_entries(
                         "model_id": model.get("id"),
                         "filename": model.get("filename"),
                         "target": target,
+                        **(
+                            {"deduplicated_candidate_ids": deduped_candidate_ids}
+                            if deduped_candidate_ids
+                            else {}
+                        ),
                     }
                 )
             if primary_model is None or (

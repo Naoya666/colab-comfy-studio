@@ -11,21 +11,22 @@ Use `uv run ccs ...` over HTTPS to generate images/videos in **Creation Mode** o
 
 ```bash
 uv run ccs status
+uv run ccs accounts list --idle-only
 ```
 
 Check:
 - Current CU usage & fuse guard (`usage`)
-- Whether a **Native ComfyUI** or **Creation pool** instance is already running (`native.ready` / `instances`) — prefer reusing a warm instance over booting a new GPU.
+- Whether a **Native ComfyUI** or **Creation pool** instance is already running (`native.ready` / `instances`) — prefer reusing a warm instance over booting a new GPU, or pick an idle account via `ccs accounts list --idle-only`.
 - Use `--provider mock` whenever doing a zero-cost parameter/schema dry run.
 
 ## 2. Creation Mode Generation
 
-1. Discover published workflows and inspect exact parameter schema:
+1. Discover published workflows (compact summary by default; `--full` for complete graph) and inspect exact parameter schema:
    ```bash
-   uv run ccs workflow list
+   uv run ccs workflow list --state published
    uv run ccs workflow schema <workflow_key_or_id>
    ```
-2. Submit and wait for outputs (local `--ref` files are uploaded automatically and bound to both `asset_ids` and `params.<key>`):
+2. Submit and wait for outputs (local `--ref` files are uploaded automatically and bound to both `asset_ids` and `params.<key>`; `--negative` automatically maps to `negative_prompt` or `negative` based on the workflow schema):
    ```bash
    uv run ccs gen run <workflow_key> \
      --prompt "your prompt here" \
@@ -37,10 +38,12 @@ Check:
      --wait \
      --out ./tmp-outputs/
    ```
-   - Pass `--gpu L4` / `--lifecycle smart` / `--instance-id <id>` when explicitly requested.
-   - If a long cold-start times out waiting, do **not** re-submit `gen run`; resume waiting with:
+   - Pass `--gpu L4` / `--lifecycle smart` / `--account-id <id>` / `--instance-id <id>` / `--max-attempts <N>` when explicitly requested.
+   - If a long cold-start times out waiting, do **not** re-submit `gen run`; resume waiting or inspect/cancel jobs via:
      ```bash
-     uv run ccs gen job <job_id> --wait --out ./tmp-outputs/
+     uv run ccs jobs list --active
+     uv run ccs jobs status <job_id> --wait --out ./tmp-outputs/
+     uv run ccs jobs cancel <job_id>
      ```
 3. Visually inspect the downloaded image(s) from `outputs[].local_path`, then iterate on prompt/parameters if needed.
 4. Search or download past works from the gallery:
@@ -69,10 +72,11 @@ Use Native ComfyUI when running a raw ComfyUI API JSON (including arbitrary cust
    # Resume waiting if a long cold-load timed out
    uv run ccs native wait <prompt_id> --out ./tmp-outputs/native/
 
-   # Inspect queue / logs / plugins if troubleshooting
+   # Inspect queue / logs / plugins / node specs if troubleshooting
    uv run ccs native queue
    uv run ccs native logs --tail 200
    uv run ccs native plugins
+   uv run ccs native object-info --node KSampler --node "Image Saver"
 
    # SillyTavern placeholder JSON (%prompt%, %negative_prompt%, %seed%, %width%, %height%)
    uv run ccs native-api test <st-native.json> \

@@ -13,8 +13,9 @@ Drive the entire workflow onboarding lifecycle over HTTPS using `uv run ccs ...`
    ```bash
    uv run ccs config show
    uv run ccs status
+   uv run ccs accounts list --idle-only
    ```
-2. Check CU budget, running instances, and native ComfyUI readiness from `ccs status` before starting any GPU work.
+2. Check CU budget, running instances, idle accounts, and native ComfyUI readiness from `ccs status` / `ccs accounts list` before starting any GPU work.
 3. Honor the user's requested stopping milestone (**M1–M5**). Do not automatically download large models or allocate a real GPU without confirmation.
 
 ---
@@ -33,6 +34,7 @@ Use this milestone whenever a workflow arrives with model/LoRA filenames that la
    - `missing_with_hint`: Missing, workflow already embeds a source hint.
    - `missing_no_source`: Missing with no embedded URL (common for LoRAs or community checkpoints).
 3. For missing items without a verified link:
+   - Query the library directly when needed via `uv run ccs models list [--type <type>] [--q <keyword>] [--state ready|pending|failed]`.
    - Search via `uv run ccs models search "<query>"` (Hugging Face / Civitai) and/or web search.
    - Verify every candidate link with `uv run ccs models resolve "<url>"` to confirm exact filename, file size, and non-dead download URL.
    - Never fabricate a URL for private/author-trained LoRAs that cannot be found.
@@ -48,10 +50,12 @@ Use this milestone whenever a workflow arrives with model/LoRA filenames that la
 
 After the user confirms which items to ingest/remap:
 
-1. Ingest each confirmed model (uses host `model-worker` or configured Colab CPU transfer — no GPU allocated):
+1. Ingest each confirmed model (`models add` automatically calls `/prepare` to enqueue the download and streams `bytes/total/speed` from `/tasks` when `--wait` is passed; no GPU allocated):
    ```bash
    uv run ccs models add --url "<url>" --type <checkpoints|diffusion_models|loras|vae|text_encoders|...> [--filename "<name>"] --wait
    ```
+   - To retry or resume preparation on an existing model ID: `uv run ccs models prepare <model_id> --wait`
+   - To inspect or cancel active transfer tasks: `uv run ccs models tasks` / `uv run ccs models cancel-task <task_id>`
 2. Record any filename remapping (where the user chose an existing library model or different filename) and update the workflow JSON node inputs accordingly before M3.
 3. If the user only asked for model onboarding, stop here and report the ingested models.
 
@@ -78,11 +82,12 @@ Always validate the workflow in Native ComfyUI first before attempting Creation 
      uv run ccs native wait <prompt_id> --out ./tmp-onboarding/native-baseline
      ```
    - Inspect the generated image(s) visually (read the local PNG) to confirm no black frames, NaN artifacts, or broken wiring.
-   - If execution fails or behaves unexpectedly, inspect queue/plugins/logs without SSH:
+   - If execution fails or behaves unexpectedly, inspect queue/plugins/logs/nodes without SSH:
      ```bash
      uv run ccs native plugins
      uv run ccs native logs --tail 200
      uv run ccs native queue
+     uv run ccs native object-info --node KSampler --node "Image Saver"
      ```
    - To deliver or update a ComfyUI sidebar canvas workflow on Drive and verify its readback SHA-256:
      ```bash
@@ -90,6 +95,7 @@ Always validate the workflow in Native ComfyUI first before attempting Creation 
      uv run ccs native workflows push <canvas.json> --name <name>.json --overwrite
      uv run ccs native workflows pull <name>.json -o ./tmp-onboarding/readback.json
      ```
+   - Note: `ccs native-api settings` redacts `path_code` and tokenized URLs by default; pass `--show-secrets` only when the user explicitly requests the raw URL.
 4. Generate the **Native Relay SillyTavern API template** (supports `%prompt%`, `%negative_prompt%`, `%seed%`, `%width%`, `%height%`, `%nl%`):
    ```bash
    uv run ccs native-api template <workflow-api.json> -o ./tmp-onboarding/<name>-native-st.json
@@ -125,21 +131,23 @@ Run this while the Native ComfyUI instance from M3 is **still running** so `scaf
    - Visually compare `native-baseline` vs `native-rewritten`. Once equivalent, re-run `ccs workflow scaffold ./tmp-onboarding/rewritten-api.json --from-native ...`.
    - **Priority 2 (Degradation options)**: If a custom node cannot be equivalently replaced by core nodes, **STOP and present clear degradation choices** to the user (e.g., drop optional upscale/detailer branch, simplify multi-pass, or keep this workflow Native-Relay-only) before continuing.
 3. Refine `draft.json`:
-   - Verify `manifest.parameters` exposes the exact knobs needed by the Creation UI and SillyTavern (`prompt`, `negative`, `width`, `height`, `steps`, `cfg`, `seed`, `ref_*`, or `json` prompt).
-   - Verify `report.missing_models` is empty and `dependencies.weight_files` contains locked Drive/HF weights.
+   - Verify `manifest.parameters` exposes the exact knobs needed by the Creation UI and SillyTavern (`prompt`, `negative_prompt`, `width`, `height`, `steps`, `cfg`, `seed` with 53-bit `max: 9007199254740991`, `ref_*`, or `json` prompt).
+   - Verify `report.missing_models` is empty and `dependencies.weight_files` contains locked Drive/HF weights (duplicate library records pointing to the same `drive_file_id` + `sha256` are deduplicated automatically).
 4. Upsert & validate (in-place update works on unpublished `draft`/`validated` workflows — no delete-and-reimport needed):
    ```bash
    uv run ccs workflow upsert ./tmp-onboarding/<name>-draft.json
    ```
+   - Use `uv run ccs workflow list [--state published]` for compact workflow summaries (`--full` for full graph/`object_info`, or `ccs workflow get <id>` for one workflow).
    Fix any `validation_error` locally and re-run `upsert` until `validation` succeeds.
 5. Review model + workflow:
    ```bash
    uv run ccs workflow review <workflow_id>
    ```
-6. Confirm GPU spec and CU budget with the user, then run real GPU smoke test (waits for job completion AND lease deletion):
+6. Confirm GPU spec, target account (`ccs accounts list --idle-only`), and CU budget with the user, then run real GPU smoke test (waits for job completion AND lease deletion; use `--max-attempts <N>` to auto-cancel if GPU allocation retries hit a cap):
    ```bash
-   uv run ccs workflow smoke <workflow_id> --gpu L4 --wait --out ./tmp-onboarding/smoke-out
+   uv run ccs workflow smoke <workflow_id> --gpu L4 [--account-id <id>] [--max-attempts 20] --wait --out ./tmp-onboarding/smoke-out
    ```
+   - Manage or cancel in-flight jobs at any time via `uv run ccs jobs list --active`, `uv run ccs jobs status <job_id> --wait`, or `uv run ccs jobs cancel <job_id>`.
    - Visually inspect the downloaded smoke image(s) before accepting!
 7. Accept smoke result and publish:
    ```bash
@@ -150,19 +158,24 @@ Run this while the Native ComfyUI instance from M3 is **still running** so `scaf
 
 ## M5 · Creation Relay SillyTavern API Export, Match Check & Test
 
-1. Export the SillyTavern template from the published workflow and verify unique match:
+1. Export the SillyTavern template from the published workflow (automatically replaces `%prompt%`, `%negative_prompt%`, `"%width%"`, `"%height%"`, `"%seed%"`, and supports `--prompt-prefix "<trigger>"` with `%nl%`) and verify unique match with a 53-bit seed:
    ```bash
-   uv run ccs creation-api export <workflow_id> -o ./tmp-onboarding/<name>-creation-st.json [--key-id <key_id>]
+   uv run ccs creation-api export <workflow_id> -o ./tmp-onboarding/<name>-creation-st.json [--prompt-prefix "<trigger>"] [--key-id <key_id> | --weak]
    ```
    - Verify `check.status == "matched"` with exactly 1 match and expected extracted parameters.
+   - To re-verify any manually edited SillyTavern JSON (auto-substitutes all 6 placeholders including a 53-bit seed by default; pass `--no-substitute` for raw graphs):
+     ```bash
+     uv run ccs creation-api check ./tmp-onboarding/<name>-creation-st.json [--key-id <key_id> | --weak]
+     ```
    - If `ambiguous`, narrow the target key's authorized versions; if `unmatched`, inspect `check.differences`.
+   - Note: `ccs creation-api status` redacts `path_code` and tokenized URLs by default; pass `--show-secrets` only when raw URLs are needed.
 2. Authorize a specific Creation API key if requested:
    ```bash
    uv run ccs creation-api authorize --key-id <key_id> --add <workflow_id>
    ```
 3. Run an end-to-end test through `/comfy/creation` and visually inspect the result:
    ```bash
-   uv run ccs creation-api test ./tmp-onboarding/<name>-creation-st.json --workflow-id <workflow_id> --seed 42 --out ./tmp-onboarding/creation-api-test
+   uv run ccs creation-api test ./tmp-onboarding/<name>-creation-st.json --workflow-id <workflow_id> --seed 42 --width 1024 --height 1024 --out ./tmp-onboarding/creation-api-test
    ```
 
 ## Safety & Cost Rules

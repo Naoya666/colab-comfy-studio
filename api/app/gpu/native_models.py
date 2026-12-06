@@ -1668,7 +1668,7 @@ class LocalModels:
         source = "comfy" if visual is not None and "prompt" not in wrapped else "warmup"
         document = visual if source == "comfy" else workflow
         try:
-            raw = json.dumps(document, ensure_ascii=False, indent=2, allow_nan=False).encode("utf-8")
+            raw = (json.dumps(document, ensure_ascii=False, indent=2, allow_nan=False) + "\n").encode("utf-8")
         except (ValueError, UnicodeError, RecursionError):
             raise ModelError("工作流包含无法保存的 JSON 值") from None
         if len(raw) > MAX_WORKFLOW_FILE_BYTES:

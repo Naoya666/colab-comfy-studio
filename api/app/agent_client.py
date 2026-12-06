@@ -45,6 +45,21 @@ class StudioClientError(RuntimeError):
         }
 
 
+DEFAULT_LARGE_SEED = 7525368325651798
+_ST_PLACEHOLDER_MARKERS = ("%prompt%", "%negative_prompt%", "%nl%", "%seed%", "%width%", "%height%")
+
+
+def has_st_placeholders(obj: Any) -> bool:
+    """Return True if any string inside a ComfyUI API graph contains a SillyTavern placeholder."""
+    if isinstance(obj, str):
+        return any(marker in obj for marker in _ST_PLACEHOLDER_MARKERS)
+    if isinstance(obj, dict):
+        return any(has_st_placeholders(v) for v in obj.values())
+    if isinstance(obj, list):
+        return any(has_st_placeholders(item) for item in obj)
+    return False
+
+
 def substitute_st_placeholders(
     graph: dict[str, Any],
     *,
@@ -72,6 +87,9 @@ def substitute_st_placeholders(
             for marker, replacement in text_map.items():
                 if marker in out:
                     out = out.replace(marker, replacement)
+            for marker, num_val in num_map.items():
+                if marker in out:
+                    out = out.replace(marker, str(num_val))
             return out
         if isinstance(val, dict):
             return {k: walk(v) for k, v in val.items()}
@@ -293,12 +311,23 @@ class StudioClient:
 
     # ── Model Library (M1 & M2) ──────────────────────────────────────────────
 
-    def list_model_library(self, *, model_type: str | None = None, query: str | None = None) -> dict[str, Any]:
+    def list_model_library(
+        self,
+        *,
+        model_type: str | None = None,
+        query: str | None = None,
+        state: str | None = None,
+        architecture: str | None = None,
+    ) -> dict[str, Any]:
         params = {}
         if model_type:
             params["model_type"] = model_type
         if query:
             params["q"] = query
+        if state:
+            params["state"] = state
+        if architecture:
+            params["architecture"] = architecture
         return self.request_json("GET", "/api/gpu/model-library", params=params or None)
 
     def inspect_workflow_models(self, payload: dict[str, Any]) -> dict[str, Any]:
@@ -316,12 +345,35 @@ class StudioClient:
     def add_library_model(self, payload: dict[str, Any]) -> dict[str, Any]:
         return self.request_json("POST", "/api/gpu/model-library", json_body=payload)
 
+    def prepare_library_model(self, model_id: str, *, action: str = "prepare") -> dict[str, Any]:
+        return self.request_json(
+            "POST",
+            f"/api/gpu/model-library/{model_id}/prepare",
+            json_body={"action": action},
+        )
+
+    def cancel_model_task(self, task_id: str) -> dict[str, Any]:
+        return self.request_json("POST", f"/api/gpu/model-library/tasks/{task_id}/cancel")
+
     def get_library_model(self, model_id: str) -> dict[str, Any]:
         return self.request_json("GET", f"/api/gpu/model-library/{model_id}")
 
     def list_model_tasks(self) -> list[dict[str, Any]]:
         data = self.request_json("GET", "/api/gpu/model-library/tasks")
         return data if isinstance(data, list) else data.get("items", [])
+
+    def _find_model_task(self, model_id: str) -> dict[str, Any] | None:
+        try:
+            tasks = self.list_model_tasks()
+        except StudioClientError:
+            return None
+        matching = [t for t in tasks if isinstance(t, dict) and t.get("model_id") == model_id]
+        if not matching:
+            return None
+        active = [t for t in matching if t.get("state") in {"pending", "downloading", "verifying", "uploading"}]
+        pool = active or matching
+        pool.sort(key=lambda t: str(t.get("updated_at") or t.get("created_at") or ""), reverse=True)
+        return pool[0]
 
     def wait_library_model(
         self,
@@ -336,7 +388,8 @@ class StudioClient:
         while True:
             model = self.get_library_model(model_id)
             if on_progress:
-                on_progress(model)
+                task = self._find_model_task(model_id)
+                on_progress({**model, **({"task": task} if task is not None else {})})
             if model.get("state") in terminal:
                 return model
             if time.monotonic() >= deadline:
@@ -560,10 +613,14 @@ class StudioClient:
                 json_match = rb_parsed == parsed
             except (UnicodeDecodeError, ValueError):
                 json_match = False
+            exact_match = rb_meta["sha256"] == local_sha
+            normalized_match = rb_bytes.rstrip(b"\r\n") == raw_bytes.rstrip(b"\r\n")
             readback = {
                 "size": rb_meta["size"],
                 "sha256": rb_meta["sha256"],
-                "exact_bytes_match": rb_meta["sha256"] == local_sha,
+                "exact_bytes_match": exact_match,
+                "normalized_bytes_match": normalized_match,
+                "trailing_newline_only_diff": (not exact_match) and normalized_match,
                 "json_equal": json_match,
             }
 
@@ -586,9 +643,27 @@ class StudioClient:
             **({"refreshed_workflow_count": refreshed_count} if refreshed_count is not None else {}),
         }
 
-    def native_object_info(self, node: str | None = None) -> dict[str, Any]:
-        path = f"/comfy/native/object_info/{node}" if node else "/comfy/native/object_info"
-        return self.request_json("GET", path, unwrap_envelope=False)
+    def native_object_info(
+        self,
+        node: str | None = None,
+        *,
+        nodes: list[str] | None = None,
+    ) -> dict[str, Any]:
+        targets = [n for n in (nodes or []) if isinstance(n, str) and n.strip()]
+        if node and node.strip():
+            targets = [node.strip(), *[n for n in targets if n != node.strip()]]
+        if not targets:
+            return self.request_json("GET", "/comfy/native/object_info", unwrap_envelope=False)
+        if len(targets) == 1:
+            encoded = quote(targets[0], safe="")
+            return self.request_json("GET", f"/comfy/native/object_info/{encoded}", unwrap_envelope=False)
+        merged: dict[str, Any] = {}
+        for cls in targets:
+            encoded = quote(cls, safe="")
+            part = self.request_json("GET", f"/comfy/native/object_info/{encoded}", unwrap_envelope=False)
+            if isinstance(part, dict):
+                merged.update(part)
+        return merged
 
     def native_plugins(self, *, include_live: bool = True) -> dict[str, Any]:
         studio_plugins = self.request_json("GET", "/api/gpu/native/plugins")
@@ -1009,8 +1084,35 @@ class StudioClient:
     def creation_api_status(self) -> dict[str, Any]:
         return self.request_json("GET", "/api/gpu/creation-api")
 
-    def creation_api_template(self, workflow_id: str) -> dict[str, Any]:
-        return self.request_json("GET", f"/api/gpu/creation-api/workflows/{workflow_id}/template")
+    def creation_api_template(
+        self,
+        workflow_id: str,
+        *,
+        include_prompt: bool = True,
+        include_negative: bool = True,
+        include_width: bool = True,
+        include_height: bool = True,
+        include_seed: bool = True,
+        prompt_prefix: str = "",
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {}
+        if not include_prompt:
+            params["include_prompt"] = "false"
+        if not include_negative:
+            params["include_negative"] = "false"
+        if not include_width:
+            params["include_width"] = "false"
+        if not include_height:
+            params["include_height"] = "false"
+        if not include_seed:
+            params["include_seed"] = "false"
+        if prompt_prefix:
+            params["prompt_prefix"] = prompt_prefix
+        return self.request_json(
+            "GET",
+            f"/api/gpu/creation-api/workflows/{workflow_id}/template",
+            params=params or None,
+        )
 
     def creation_api_check(self, workflow: dict[str, Any], *, key_id: str | None = None) -> dict[str, Any]:
         body: dict[str, Any] = {"workflow": workflow}
@@ -1038,14 +1140,17 @@ class StudioClient:
         prompt: str = "a quiet studio test scene",
         negative: str = "",
         seed: int = 42,
+        width: int | None = 1024,
+        height: int | None = 1024,
         workflow_id: str | None = None,
         key_id: str | None = None,
         out_dir: str | Path | None = None,
         timeout: float = 600.0,
         poll_interval: float = 2.0,
+        on_progress: Callable[[dict[str, Any]], None] | None = None,
     ) -> dict[str, Any]:
         concrete = substitute_st_placeholders(
-            template_graph, prompt=prompt, negative=negative, seed=seed, width=None, height=None
+            template_graph, prompt=prompt, negative=negative, seed=seed, width=width, height=height
         )
         headers: dict[str, str] = {"Idempotency-Key": f"creation-test-{uuid.uuid4()}"}
         if workflow_id:
@@ -1063,13 +1168,22 @@ class StudioClient:
         if not prompt_id:
             raise StudioClientError("创作 API 未返回 prompt_id", detail=submitted)
 
-        deadline = time.monotonic() + timeout
+        started = time.monotonic()
+        deadline = started + timeout
         entry = None
         while True:
             hist = self.request_json("GET", f"/comfy/creation/history/{prompt_id}", unwrap_envelope=False)
             if isinstance(hist, dict) and prompt_id in hist:
                 entry = hist[prompt_id]
                 break
+            if on_progress:
+                on_progress(
+                    {
+                        "prompt_id": prompt_id,
+                        "state": "running",
+                        "elapsed_s": round(time.monotonic() - started, 1),
+                    }
+                )
             if time.monotonic() >= deadline:
                 raise StudioClientError(
                     f"等待创作 API 任务 {prompt_id} 完成超时",
@@ -1162,6 +1276,20 @@ class StudioClient:
             headers={"Idempotency-Key": idempotency_key or str(uuid.uuid4())},
         )
 
+    def list_jobs(
+        self,
+        *,
+        project_id: str | None = None,
+        include_cleared: bool = False,
+    ) -> list[dict[str, Any]]:
+        params: dict[str, Any] = {}
+        if project_id:
+            params["project_id"] = project_id
+        if include_cleared:
+            params["include_cleared"] = "true"
+        data = self.request_json("GET", "/api/gpu/jobs", params=params or None)
+        return data if isinstance(data, list) else data.get("items", [])
+
     def get_job(self, job_id: str) -> dict[str, Any]:
         return self.request_json("GET", f"/api/gpu/jobs/{job_id}")
 
@@ -1174,6 +1302,10 @@ class StudioClient:
     def list_leases(self) -> list[dict[str, Any]]:
         return self.request_json("GET", "/api/gpu/leases")
 
+    def list_accounts(self) -> list[dict[str, Any]]:
+        data = self.request_json("GET", "/api/gpu/accounts")
+        return data if isinstance(data, list) else data.get("accounts", data.get("items", []))
+
     def wait_job(
         self,
         job_id: str,
@@ -1181,17 +1313,41 @@ class StudioClient:
         timeout: float = 900.0,
         poll_interval: float = 3.0,
         wait_lease_deleted: bool = False,
+        max_attempts: int | None = None,
         on_progress: Callable[[dict[str, Any]], None] | None = None,
     ) -> dict[str, Any]:
         deadline = time.monotonic() + timeout
         terminal = {"completed", "failed", "cancelled"}
+        pre_running = {"queued", "validating", "waiting_for_capacity", "allocating"}
         job: dict[str, Any]
         while True:
             job = self.get_job(job_id)
             if on_progress:
                 on_progress(job)
-            if job.get("state") in terminal:
+            state = job.get("state")
+            if state in terminal:
                 break
+            if max_attempts is not None and max_attempts > 0 and state in pre_running:
+                retry_info = job.get("allocation_retry") if isinstance(job.get("allocation_retry"), dict) else None
+                retries_used = int(retry_info.get("retries_used") or 0) if retry_info else 0
+                attempt = int(retry_info.get("attempt") or 0) if retry_info else 0
+                if not retry_info and state == "waiting_for_capacity":
+                    retries_used = max(0, int(job.get("attempt_number") or 1) - 1)
+                exceeded = retries_used >= max_attempts or (
+                    bool(retry_info and retry_info.get("active")) and attempt > max_attempts
+                )
+                if exceeded:
+                    cancelled = job
+                    try:
+                        cancelled = self.cancel_job(job_id)
+                    except StudioClientError:
+                        pass
+                    raise StudioClientError(
+                        f"任务 {job_id} 抢卡尝试已达上限（{max_attempts} 次），已自动取消",
+                        code="MAX_ATTEMPTS_EXCEEDED",
+                        detail=cancelled,
+                        retryable=True,
+                    )
             if time.monotonic() >= deadline:
                 raise StudioClientError(
                     f"等待任务 {job_id} 超时（当前状态：{job.get('state')} / {job.get('stage')}）",
