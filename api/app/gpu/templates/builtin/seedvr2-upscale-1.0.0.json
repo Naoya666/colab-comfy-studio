@@ -1,0 +1,997 @@
+{
+  "workflow_key": "seedvr2-upscale",
+  "model_id": "seedvr2",
+  "model": {
+    "model_id": "seedvr2",
+    "display_name": "SeedVR2 单步扩散超分（3B / 7B）",
+    "revision": "a31b4bb015e3c4c5e0f518cfbe071c808e3929ce",
+    "source": "https://huggingface.co/Comfy-Org/SeedVR2",
+    "license": "Apache-2.0",
+    "modality": "image",
+    "resource_profile": {
+      "disk_gb": 10.0,
+      "weights_gb": 8.8,
+      "min_vram_gb": 15,
+      "min_ram_gb": 24
+    },
+    "variants": [
+      "SeedVR2 3B int8_convrot（T4/L4） / 7B int8_convrot & 7B Sharp（L4/A100），ComfyUI v0.46 原生核心节点"
+    ]
+  },
+  "manifest": {
+    "workflow_key": "seedvr2-upscale",
+    "model_id": "seedvr2",
+    "version": "1.0.0",
+    "title": "SeedVR2 扩散超分修复（免提示词）",
+    "description": "基于 ComfyUI v0.46 官方原生 SeedVR2 节点的单步扩散重建，无需提示词即可去模糊、去压缩伪影并高保真重建细节。支持 3B（T4/L4 友好）与 7B / 7B 锐利版（L4/A100 推荐）按需下载切换。",
+    "modality": "image",
+    "executor": "comfyui",
+    "compute_spec": {
+      "variant": "VARIANT_GPU",
+      "accelerator": "L4",
+      "shape": "SHAPE_STANDARD"
+    },
+    "max_runtime_minutes": 40,
+    "parameters": {
+      "image": {
+        "type": "image",
+        "label": "待修复原图",
+        "description": "默认无损原图分块直传（支持 PNG/JPG/WebP，单图最高 20MB）。",
+        "binding": {
+          "node": "1",
+          "input": "image"
+        },
+        "required": true,
+        "preserve_original": true
+      },
+      "model_variant": {
+        "type": "enum",
+        "label": "模型档位",
+        "description": "仅下载当前所选档位权重：3B 约 3.5GB（T4/L4 快），7B 约 8.3GB（L4/A100 细节上限更高）。",
+        "binding": {
+          "node": "5",
+          "input": "unet_name"
+        },
+        "default": "seedvr2_3b_int8_convrot.safetensors",
+        "choices": [
+          "seedvr2_3b_int8_convrot.safetensors",
+          "seedvr2_7b_int8_convrot.safetensors",
+          "seedvr2_7b_sharp_int8_convrot.safetensors"
+        ],
+        "options": [
+          {
+            "value": "seedvr2_3b_int8_convrot.safetensors",
+            "label": "3B 均衡省显存（T4 / L4 推荐）"
+          },
+          {
+            "value": "seedvr2_7b_int8_convrot.safetensors",
+            "label": "7B 高保真（L4 / A100 推荐）"
+          },
+          {
+            "value": "seedvr2_7b_sharp_int8_convrot.safetensors",
+            "label": "7B 锐利细节版（L4 / A100 推荐）"
+          }
+        ]
+      },
+      "scale_preset": {
+        "type": "enum",
+        "label": "放大倍率 / 目标尺寸",
+        "description": "按倍数（1x–4x）或锁定最长边（2K–4K）输出。T4/L4 建议 ≤2560px，A100 可拉至 3072–4096px。",
+        "default": "2x",
+        "options": [
+          {
+            "value": "1x",
+            "label": "1.0x（原尺寸去糊修复）"
+          },
+          {
+            "value": "1.5x",
+            "label": "1.5x 扩散超分"
+          },
+          {
+            "value": "2x",
+            "label": "2.0x 扩散超分（推荐）"
+          },
+          {
+            "value": "3x",
+            "label": "3.0x 扩散超分（建议 L4 / A100）"
+          },
+          {
+            "value": "4x",
+            "label": "4.0x 扩散超分（建议 A100）"
+          },
+          {
+            "value": "max_2048",
+            "label": "输出最长边 2048px（2K）"
+          },
+          {
+            "value": "max_2560",
+            "label": "输出最长边 2560px（2.5K）"
+          },
+          {
+            "value": "max_3072",
+            "label": "输出最长边 3072px（3K，建议 A100）"
+          },
+          {
+            "value": "max_4096",
+            "label": "输出最长边 4096px（4K，建议 A100）"
+          }
+        ],
+        "typical_minutes": {
+          "1x": 2,
+          "1.5x": 2,
+          "2x": 3,
+          "3x": 5,
+          "4x": 7,
+          "max_2048": 3,
+          "max_2560": 4,
+          "max_3072": 5,
+          "max_4096": 7
+        },
+        "variants": {
+          "1x": {
+            "set": {
+              "2": {
+                "scale_by": 1.0
+              },
+              "4": {
+                "resized_images": [
+                  "2",
+                  0
+                ]
+              },
+              "11": {
+                "original_resized_images": [
+                  "2",
+                  0
+                ]
+              }
+            },
+            "drop": [
+              "3"
+            ]
+          },
+          "1.5x": {
+            "set": {
+              "2": {
+                "scale_by": 1.5
+              },
+              "4": {
+                "resized_images": [
+                  "2",
+                  0
+                ]
+              },
+              "11": {
+                "original_resized_images": [
+                  "2",
+                  0
+                ]
+              }
+            },
+            "drop": [
+              "3"
+            ]
+          },
+          "2x": {
+            "set": {
+              "2": {
+                "scale_by": 2.0
+              },
+              "4": {
+                "resized_images": [
+                  "2",
+                  0
+                ]
+              },
+              "11": {
+                "original_resized_images": [
+                  "2",
+                  0
+                ]
+              }
+            },
+            "drop": [
+              "3"
+            ]
+          },
+          "3x": {
+            "set": {
+              "2": {
+                "scale_by": 3.0
+              },
+              "4": {
+                "resized_images": [
+                  "2",
+                  0
+                ]
+              },
+              "11": {
+                "original_resized_images": [
+                  "2",
+                  0
+                ]
+              }
+            },
+            "drop": [
+              "3"
+            ]
+          },
+          "4x": {
+            "set": {
+              "2": {
+                "scale_by": 4.0
+              },
+              "4": {
+                "resized_images": [
+                  "2",
+                  0
+                ]
+              },
+              "11": {
+                "original_resized_images": [
+                  "2",
+                  0
+                ]
+              }
+            },
+            "drop": [
+              "3"
+            ]
+          },
+          "max_2048": {
+            "set": {
+              "3": {
+                "largest_size": 2048
+              },
+              "4": {
+                "resized_images": [
+                  "3",
+                  0
+                ]
+              },
+              "11": {
+                "original_resized_images": [
+                  "3",
+                  0
+                ]
+              }
+            },
+            "drop": [
+              "2"
+            ]
+          },
+          "max_2560": {
+            "set": {
+              "3": {
+                "largest_size": 2560
+              },
+              "4": {
+                "resized_images": [
+                  "3",
+                  0
+                ]
+              },
+              "11": {
+                "original_resized_images": [
+                  "3",
+                  0
+                ]
+              }
+            },
+            "drop": [
+              "2"
+            ]
+          },
+          "max_3072": {
+            "set": {
+              "3": {
+                "largest_size": 3072
+              },
+              "4": {
+                "resized_images": [
+                  "3",
+                  0
+                ]
+              },
+              "11": {
+                "original_resized_images": [
+                  "3",
+                  0
+                ]
+              }
+            },
+            "drop": [
+              "2"
+            ]
+          },
+          "max_4096": {
+            "set": {
+              "3": {
+                "largest_size": 4096
+              },
+              "4": {
+                "resized_images": [
+                  "3",
+                  0
+                ]
+              },
+              "11": {
+                "original_resized_images": [
+                  "3",
+                  0
+                ]
+              }
+            },
+            "drop": [
+              "2"
+            ]
+          }
+        },
+        "choices": [
+          "1x",
+          "1.5x",
+          "2x",
+          "3x",
+          "4x",
+          "max_2048",
+          "max_2560",
+          "max_3072",
+          "max_4096"
+        ]
+      },
+      "color_correction": {
+        "type": "enum",
+        "label": "色彩校正方式",
+        "description": "lab 最忠实还原原图色彩；wavelet 保留更多高频锐度；none 跳过色彩校正。",
+        "binding": {
+          "node": "11",
+          "input": "color_correction_method"
+        },
+        "default": "lab",
+        "choices": [
+          "lab",
+          "wavelet",
+          "adain",
+          "none"
+        ],
+        "options": [
+          {
+            "value": "lab",
+            "label": "LAB 色彩保真（推荐）"
+          },
+          {
+            "value": "wavelet",
+            "label": "小波保细节（Wavelet）"
+          },
+          {
+            "value": "adain",
+            "label": "全局均值对齐（AdaIN）"
+          },
+          {
+            "value": "none",
+            "label": "关闭色彩校正"
+          }
+        ]
+      },
+      "seed": {
+        "type": "integer",
+        "label": "随机种子",
+        "description": "-1 表示每次随机。",
+        "binding": {
+          "node": "9",
+          "input": "seed"
+        },
+        "default": -1,
+        "min": 0,
+        "max": 4294967295,
+        "advanced": true
+      }
+    },
+    "dependencies": {
+      "comfyui_commit": "77a66bf383752e8de414fded865bbe72d27e7e7f",
+      "custom_nodes": [],
+      "weight_files": [
+        {
+          "repo_id": "Comfy-Org/SeedVR2",
+          "filename": "diffusion_models/seedvr2_3b_int8_convrot.safetensors",
+          "revision": "a31b4bb015e3c4c5e0f518cfbe071c808e3929ce",
+          "sha256": "c3dec8bcc5916843a8a858572970597462e1f2dc598d6dfd818f6cd40f53a157",
+          "size": 3458259704,
+          "target": "diffusion_models/seedvr2_3b_int8_convrot.safetensors"
+        },
+        {
+          "repo_id": "Comfy-Org/SeedVR2",
+          "filename": "diffusion_models/seedvr2_7b_int8_convrot.safetensors",
+          "revision": "a31b4bb015e3c4c5e0f518cfbe071c808e3929ce",
+          "sha256": "5aa0d25fc9d35e449b659d0c9a5dcb22e2a4fa04032101b95a39da42b32c1be6",
+          "size": 8334897976,
+          "target": "diffusion_models/seedvr2_7b_int8_convrot.safetensors"
+        },
+        {
+          "repo_id": "Comfy-Org/SeedVR2",
+          "filename": "diffusion_models/seedvr2_7b_sharp_int8_convrot.safetensors",
+          "revision": "a31b4bb015e3c4c5e0f518cfbe071c808e3929ce",
+          "sha256": "db48be2f1cc7e36b01a2aa529810f5d9c6a971edd29be225cf1b0eb18d51c366",
+          "size": 8334897976,
+          "target": "diffusion_models/seedvr2_7b_sharp_int8_convrot.safetensors"
+        },
+        {
+          "repo_id": "Comfy-Org/SeedVR2",
+          "filename": "vae/seedvr2_ema_vae_fp16.safetensors",
+          "revision": "a31b4bb015e3c4c5e0f518cfbe071c808e3929ce",
+          "sha256": "20678548f420d98d26f11442d3528f8b8c94e57ee046ef93dbb7633da8612ca1",
+          "size": 501324814,
+          "target": "vae/seedvr2_ema_vae_fp16.safetensors"
+        }
+      ]
+    },
+    "manifest_version": 1,
+    "node_allowlist": [
+      "ImageScaleBy",
+      "ImageScaleToMaxDimension",
+      "KSampler",
+      "LoadImage",
+      "SaveImage",
+      "SeedVR2Conditioning",
+      "SeedVR2PostProcessing",
+      "SeedVR2Preprocess",
+      "UNETLoader",
+      "VAEDecodeTiled",
+      "VAEEncodeTiled",
+      "VAELoader"
+    ],
+    "comfyui_commit": "77a66bf383752e8de414fded865bbe72d27e7e7f",
+    "comfy_commit": "77a66bf383752e8de414fded865bbe72d27e7e7f",
+    "custom_nodes": [],
+    "weight_files": [
+      {
+        "repo_id": "Comfy-Org/SeedVR2",
+        "filename": "diffusion_models/seedvr2_3b_int8_convrot.safetensors",
+        "revision": "a31b4bb015e3c4c5e0f518cfbe071c808e3929ce",
+        "sha256": "c3dec8bcc5916843a8a858572970597462e1f2dc598d6dfd818f6cd40f53a157",
+        "size": 3458259704,
+        "target": "diffusion_models/seedvr2_3b_int8_convrot.safetensors"
+      },
+      {
+        "repo_id": "Comfy-Org/SeedVR2",
+        "filename": "diffusion_models/seedvr2_7b_int8_convrot.safetensors",
+        "revision": "a31b4bb015e3c4c5e0f518cfbe071c808e3929ce",
+        "sha256": "5aa0d25fc9d35e449b659d0c9a5dcb22e2a4fa04032101b95a39da42b32c1be6",
+        "size": 8334897976,
+        "target": "diffusion_models/seedvr2_7b_int8_convrot.safetensors"
+      },
+      {
+        "repo_id": "Comfy-Org/SeedVR2",
+        "filename": "diffusion_models/seedvr2_7b_sharp_int8_convrot.safetensors",
+        "revision": "a31b4bb015e3c4c5e0f518cfbe071c808e3929ce",
+        "sha256": "db48be2f1cc7e36b01a2aa529810f5d9c6a971edd29be225cf1b0eb18d51c366",
+        "size": 8334897976,
+        "target": "diffusion_models/seedvr2_7b_sharp_int8_convrot.safetensors"
+      },
+      {
+        "repo_id": "Comfy-Org/SeedVR2",
+        "filename": "vae/seedvr2_ema_vae_fp16.safetensors",
+        "revision": "a31b4bb015e3c4c5e0f518cfbe071c808e3929ce",
+        "sha256": "20678548f420d98d26f11442d3528f8b8c94e57ee046ef93dbb7633da8612ca1",
+        "size": 501324814,
+        "target": "vae/seedvr2_ema_vae_fp16.safetensors"
+      }
+    ]
+  },
+  "api_graph": {
+    "1": {
+      "class_type": "LoadImage",
+      "inputs": {
+        "image": "input_image.png"
+      }
+    },
+    "2": {
+      "class_type": "ImageScaleBy",
+      "inputs": {
+        "image": [
+          "1",
+          0
+        ],
+        "upscale_method": "lanczos",
+        "scale_by": 2.0
+      }
+    },
+    "3": {
+      "class_type": "ImageScaleToMaxDimension",
+      "inputs": {
+        "image": [
+          "1",
+          0
+        ],
+        "upscale_method": "lanczos",
+        "largest_size": 2048
+      }
+    },
+    "4": {
+      "class_type": "SeedVR2Preprocess",
+      "inputs": {
+        "resized_images": [
+          "2",
+          0
+        ]
+      }
+    },
+    "5": {
+      "class_type": "UNETLoader",
+      "inputs": {
+        "unet_name": "seedvr2_3b_int8_convrot.safetensors",
+        "weight_dtype": "default"
+      }
+    },
+    "6": {
+      "class_type": "VAELoader",
+      "inputs": {
+        "vae_name": "seedvr2_ema_vae_fp16.safetensors"
+      }
+    },
+    "7": {
+      "class_type": "VAEEncodeTiled",
+      "inputs": {
+        "pixels": [
+          "4",
+          0
+        ],
+        "vae": [
+          "6",
+          0
+        ],
+        "tile_size": 512,
+        "overlap": 128,
+        "temporal_size": 64,
+        "temporal_overlap": 8
+      }
+    },
+    "8": {
+      "class_type": "SeedVR2Conditioning",
+      "inputs": {
+        "model": [
+          "5",
+          0
+        ],
+        "vae_conditioning": [
+          "7",
+          0
+        ]
+      }
+    },
+    "9": {
+      "class_type": "KSampler",
+      "inputs": {
+        "model": [
+          "5",
+          0
+        ],
+        "seed": 42,
+        "steps": 1,
+        "cfg": 1.0,
+        "sampler_name": "euler",
+        "scheduler": "simple",
+        "positive": [
+          "8",
+          0
+        ],
+        "negative": [
+          "8",
+          1
+        ],
+        "latent_image": [
+          "7",
+          0
+        ],
+        "denoise": 1.0
+      }
+    },
+    "10": {
+      "class_type": "VAEDecodeTiled",
+      "inputs": {
+        "samples": [
+          "9",
+          0
+        ],
+        "vae": [
+          "6",
+          0
+        ],
+        "tile_size": 512,
+        "overlap": 128,
+        "temporal_size": 64,
+        "temporal_overlap": 8
+      }
+    },
+    "11": {
+      "class_type": "SeedVR2PostProcessing",
+      "inputs": {
+        "images": [
+          "10",
+          0
+        ],
+        "original_resized_images": [
+          "2",
+          0
+        ],
+        "color_correction_method": "lab"
+      }
+    },
+    "12": {
+      "class_type": "SaveImage",
+      "inputs": {
+        "images": [
+          "11",
+          0
+        ],
+        "filename_prefix": "seedvr2_upscale"
+      }
+    }
+  },
+  "object_info": {
+    "LoadImage": {
+      "input": {
+        "required": {
+          "image": [
+            [
+              "input_image.png"
+            ],
+            {
+              "image_upload": true
+            }
+          ]
+        }
+      },
+      "output": [
+        "IMAGE",
+        "MASK"
+      ]
+    },
+    "ImageScaleBy": {
+      "input": {
+        "required": {
+          "image": [
+            "IMAGE"
+          ],
+          "upscale_method": [
+            [
+              "nearest-exact",
+              "bilinear",
+              "area",
+              "bicubic",
+              "lanczos"
+            ]
+          ],
+          "scale_by": [
+            "FLOAT",
+            {
+              "default": 1.0,
+              "min": 0.01,
+              "max": 8.0,
+              "step": 0.01
+            }
+          ]
+        }
+      },
+      "output": [
+        "IMAGE"
+      ]
+    },
+    "ImageScaleToMaxDimension": {
+      "input": {
+        "required": {
+          "image": [
+            "IMAGE"
+          ],
+          "upscale_method": [
+            [
+              "area",
+              "lanczos",
+              "bilinear",
+              "nearest-exact",
+              "bicubic"
+            ]
+          ],
+          "largest_size": [
+            "INT",
+            {
+              "default": 512,
+              "min": 0,
+              "max": 16384,
+              "step": 1
+            }
+          ]
+        }
+      },
+      "output": [
+        "IMAGE"
+      ]
+    },
+    "SeedVR2Preprocess": {
+      "input": {
+        "required": {
+          "resized_images": [
+            "IMAGE"
+          ]
+        }
+      },
+      "output": [
+        "IMAGE"
+      ]
+    },
+    "UNETLoader": {
+      "input": {
+        "required": {
+          "unet_name": [
+            [
+              "seedvr2_3b_int8_convrot.safetensors",
+              "seedvr2_7b_int8_convrot.safetensors",
+              "seedvr2_7b_sharp_int8_convrot.safetensors"
+            ]
+          ],
+          "weight_dtype": [
+            [
+              "default",
+              "fp8_e4m3fn",
+              "fp8_e4m3fn_fast",
+              "fp8_e5m2"
+            ]
+          ]
+        }
+      },
+      "output": [
+        "MODEL"
+      ]
+    },
+    "VAELoader": {
+      "input": {
+        "required": {
+          "vae_name": [
+            [
+              "seedvr2_ema_vae_fp16.safetensors"
+            ]
+          ]
+        }
+      },
+      "output": [
+        "VAE"
+      ]
+    },
+    "VAEEncodeTiled": {
+      "input": {
+        "required": {
+          "pixels": [
+            "IMAGE"
+          ],
+          "vae": [
+            "VAE"
+          ],
+          "tile_size": [
+            "INT",
+            {
+              "default": 512,
+              "min": 64,
+              "max": 4096,
+              "step": 64
+            }
+          ],
+          "overlap": [
+            "INT",
+            {
+              "default": 64,
+              "min": 0,
+              "max": 4096,
+              "step": 32
+            }
+          ],
+          "temporal_size": [
+            "INT",
+            {
+              "default": 64,
+              "min": 8,
+              "max": 4096,
+              "step": 4
+            }
+          ],
+          "temporal_overlap": [
+            "INT",
+            {
+              "default": 8,
+              "min": 4,
+              "max": 4096,
+              "step": 4
+            }
+          ]
+        }
+      },
+      "output": [
+        "LATENT"
+      ]
+    },
+    "SeedVR2Conditioning": {
+      "input": {
+        "required": {
+          "model": [
+            "MODEL"
+          ],
+          "vae_conditioning": [
+            "LATENT"
+          ]
+        }
+      },
+      "output": [
+        "CONDITIONING",
+        "CONDITIONING"
+      ]
+    },
+    "KSampler": {
+      "input": {
+        "required": {
+          "model": [
+            "MODEL"
+          ],
+          "seed": [
+            "INT",
+            {
+              "default": 0,
+              "min": 0,
+              "max": 18446744073709551615
+            }
+          ],
+          "steps": [
+            "INT",
+            {
+              "default": 20,
+              "min": 1,
+              "max": 10000
+            }
+          ],
+          "cfg": [
+            "FLOAT",
+            {
+              "default": 8.0,
+              "min": 0.0,
+              "max": 100.0,
+              "step": 0.1
+            }
+          ],
+          "sampler_name": [
+            [
+              "euler",
+              "euler_ancestral",
+              "heun",
+              "dpm_2",
+              "dpmpp_2m",
+              "dpmpp_2m_sde",
+              "dpmpp_3m_sde",
+              "res_multistep",
+              "uni_pc"
+            ]
+          ],
+          "scheduler": [
+            [
+              "normal",
+              "karras",
+              "exponential",
+              "sgm_uniform",
+              "simple",
+              "ddim_uniform",
+              "beta"
+            ]
+          ],
+          "positive": [
+            "CONDITIONING"
+          ],
+          "negative": [
+            "CONDITIONING"
+          ],
+          "latent_image": [
+            "LATENT"
+          ],
+          "denoise": [
+            "FLOAT",
+            {
+              "default": 1.0,
+              "min": 0.0,
+              "max": 1.0,
+              "step": 0.01
+            }
+          ]
+        }
+      },
+      "output": [
+        "LATENT"
+      ]
+    },
+    "VAEDecodeTiled": {
+      "input": {
+        "required": {
+          "samples": [
+            "LATENT"
+          ],
+          "vae": [
+            "VAE"
+          ],
+          "tile_size": [
+            "INT",
+            {
+              "default": 512,
+              "min": 64,
+              "max": 4096,
+              "step": 32
+            }
+          ],
+          "overlap": [
+            "INT",
+            {
+              "default": 64,
+              "min": 0,
+              "max": 4096,
+              "step": 32
+            }
+          ],
+          "temporal_size": [
+            "INT",
+            {
+              "default": 64,
+              "min": 8,
+              "max": 4096,
+              "step": 4
+            }
+          ],
+          "temporal_overlap": [
+            "INT",
+            {
+              "default": 8,
+              "min": 4,
+              "max": 4096,
+              "step": 4
+            }
+          ]
+        }
+      },
+      "output": [
+        "IMAGE"
+      ]
+    },
+    "SeedVR2PostProcessing": {
+      "input": {
+        "required": {
+          "images": [
+            "IMAGE"
+          ],
+          "original_resized_images": [
+            "IMAGE"
+          ],
+          "color_correction_method": [
+            [
+              "lab",
+              "wavelet",
+              "adain",
+              "none"
+            ]
+          ]
+        }
+      },
+      "output": [
+        "IMAGE"
+      ]
+    },
+    "SaveImage": {
+      "input": {
+        "required": {
+          "images": [
+            "IMAGE"
+          ],
+          "filename_prefix": [
+            "STRING",
+            {
+              "default": "ComfyUI"
+            }
+          ]
+        }
+      },
+      "output": []
+    }
+  }
+}

@@ -53,6 +53,12 @@ import {
   saveImageActionMode,
   type ImageActionMode,
 } from './lib/reference-action-prefs';
+import {
+  defaultPreserveOriginalImages,
+  manifestImageParams,
+  pickPreferredUpscaleWorkflow,
+  workflowTitle,
+} from './lib/workflow-copy';
 import { Segmented } from './components/ui';
 import { ConfirmDialog, ToastStack, type ToastItem } from './components/Feedback';
 import { resolveGpuCheckRequest } from './lib/colab-check';
@@ -214,6 +220,8 @@ export default function App() {
   const [reverseReview, setReverseReview] = useState<GpuJob | null>(null);
   const [reverseLaunch, setReverseLaunch] = useState<ReverseLaunchSource | null>(null);
   const [imageActionMode, setImageActionMode] = useState<ImageActionMode>(() => loadImageActionMode());
+  const [preserveOriginalImages, setPreserveOriginalImages] = useState(false);
+  const pendingUpscaleAssetRef = useRef<{ workflowId: string; asset: GalleryAsset } | null>(null);
   const [selectedAssets, setSelectedAssets] = useState<string[]>([]);
   const initialRuntimePrefs = useMemo(() => loadCreateRuntimePrefs(), []);
   const [runtime, setRuntime] = useState<Provider>(() => initialRuntimePrefs.runtime);
@@ -420,6 +428,11 @@ export default function App() {
     [activeWorkflow, manifest],
   );
   const referenceSupported = checkReferenceSupport().supported;
+  const preferredUpscaleWorkflow = useMemo(
+    () => pickPreferredUpscaleWorkflow(workflows, activeWorkflow),
+    [workflows, activeWorkflow],
+  );
+  const upscaleAvailable = Boolean(preferredUpscaleWorkflow);
 
   const bindReferenceAsset = useCallback((asset: GalleryAsset): boolean => {
     const support = evaluateReferenceWorkflowSupport(activeWorkflow, manifest);
@@ -447,6 +460,45 @@ export default function App() {
     return true;
   }, [activeWorkflow, manifest, pushToast]);
 
+  const sendAssetToUpscale = useCallback((asset: GalleryAsset): boolean => {
+    if (!isReversibleImageMime(asset.mime)) {
+      pushToast('当前作品不是可超分的图片格式', 'warning');
+      return false;
+    }
+    if (asset.local_file_present === false) {
+      pushToast('本地原图已清理，请先从图床拉回本地后再送去超分/精修', 'warning');
+      return false;
+    }
+    const targetWorkflow = pickPreferredUpscaleWorkflow(workflows, activeWorkflow);
+    if (!targetWorkflow) {
+      pushToast('尚未启用超分/精修工作流，请先在「工作流」页启用内置超分模板。', 'warning');
+      return false;
+    }
+    setPinnedReferenceAssets((curr) => [asset, ...curr.filter((item) => item.id !== asset.id)]);
+    setReferenceImages((curr) => [asset, ...curr.filter((item) => item.id !== asset.id)]);
+    setSelectedAssets((curr) => [...new Set([...curr, asset.id])]);
+    setPreserveOriginalImages(true);
+    const sameWorkflow = targetWorkflow.id === workflowId;
+    const effectiveManifest = sameWorkflow ? (manifest ?? targetWorkflow.manifest ?? null) : null;
+    if (sameWorkflow && workflowParamsReady && effectiveManifest) {
+      const plist = parameterList(effectiveManifest);
+      const imageSlot = plist
+        .map((p, idx) => ({ p, key: parameterKey(p, idx) }))
+        .find(({ p }) => String(p.type) === 'image' || p.widget === 'file');
+      if (imageSlot) {
+        setParams((curr) => ({ ...curr, [imageSlot.key]: asset.id }));
+      }
+    } else {
+      pendingUpscaleAssetRef.current = { workflowId: targetWorkflow.id, asset };
+      if (targetWorkflow.model_id) setModelId(targetWorkflow.model_id);
+      setWorkflowId(targetWorkflow.id);
+    }
+    setTab('创作');
+    setCreationApiOpen(false);
+    pushToast(`已将「${asset.filename || '作品'}」送去「${workflowTitle(targetWorkflow)}」`, 'success');
+    return true;
+  }, [activeWorkflow, manifest, pushToast, workflowId, workflowParamsReady, workflows]);
+
   const openReverseWithFile = useCallback((file: File, label?: string) => {
     setReverseReview(null);
     setReverseLaunch({ kind: 'file', file, label, token: keyId() });
@@ -465,12 +517,19 @@ export default function App() {
     pushToast,
     onLoadedAgainJob: setAgainJob,
     onUseReference: bindReferenceAsset,
+    onUseUpscale: sendAssetToUpscale,
     onUseReverseFile: openReverseWithFile,
     checkReferenceWorkflowSupport: checkReferenceSupport,
+    canUseUpscaleWorkflow: () => upscaleAvailable,
   });
 
   function useAssetAsReference(asset: GalleryAsset) {
     if (!bindReferenceAsset(asset)) return;
+    gs.closeViewers();
+  }
+
+  function useAssetForUpscale(asset: GalleryAsset) {
+    if (!sendAssetToUpscale(asset)) return;
     gs.closeViewers();
   }
 
@@ -755,6 +814,7 @@ export default function App() {
         );
         setManifest(next);
         draftReady.current = `${requestProject}:${requestWorkflow}`;
+        setPreserveOriginalImages(defaultPreserveOriginalImages(next));
         setParams(mergeWorkflowDraft(next, restored.params, null));
         updateFixedPrompts(restored.fixedPrompts, {
           immediate: true,
@@ -774,7 +834,22 @@ export default function App() {
       const saved = forced ?? readWorkflowDraft(requestProject, requestWorkflow);
       setManifest(next);
       draftReady.current = `${requestProject}:${requestWorkflow}`;
-      setParams(mergeWorkflowDraft(next, saved, forced ? null : carried));
+      const pendingUpscale = pendingUpscaleAssetRef.current;
+      let nextParams = mergeWorkflowDraft(next, saved, forced ? null : carried);
+      if (pendingUpscale && pendingUpscale.workflowId === requestWorkflow) {
+        pendingUpscaleAssetRef.current = null;
+        const plist = parameterList(next);
+        const imageSlot = plist
+          .map((p, idx) => ({ p, key: parameterKey(p, idx) }))
+          .find(({ p }) => String(p.type) === 'image' || p.widget === 'file');
+        if (imageSlot) {
+          nextParams = { ...nextParams, [imageSlot.key]: pendingUpscale.asset.id };
+        }
+        setPreserveOriginalImages(true);
+      } else {
+        setPreserveOriginalImages(defaultPreserveOriginalImages(next));
+      }
+      setParams(nextParams);
       if (syncer && syncer.keyVersion(requestProject, requestWorkflow) === loadVersion) {
         const resolved = syncer.resolveLoaded(requestProject, requestWorkflow, remoteFixed);
         setFixedPrompts(resolved.config);
@@ -1162,12 +1237,14 @@ export default function App() {
         negativeSpec,
       });
       const validAssetIds = new Set(referenceAssets(availableReferenceImages).map((a) => a.id));
+      const hasImageInputs = manifestImageParams(manifest).length > 0;
       const body = {
         project_id: projectId,
         model_id: modelId,
         workflow_key: activeWorkflow.workflow_key,
         workflow_version: activeWorkflow.workflow_version,
         params: composed.params,
+        ...(hasImageInputs ? { preserve_original_images: preserveOriginalImages } : {}),
         ...(composed.promptComposition ? { prompt_composition: composed.promptComposition } : {}),
         ...(modelOverrides[workflowId]?.length ? { model_overrides: modelOverrides[workflowId] } : {}),
         asset_ids: supportsReferences(manifest)
@@ -1723,6 +1800,7 @@ export default function App() {
         imageActionMode={imageActionMode}
         onImageActionModeChange={handleImageActionModeChange}
         referenceSupported={referenceSupported}
+        upscaleAvailable={upscaleAvailable}
         onStep={gs.stepActiveViewer}
         onClose={gs.closeViewers}
         onError={gs.setGalleryError}
@@ -1731,6 +1809,7 @@ export default function App() {
         onFavoriteStudio={(asset) => void gs.favorite(asset)}
         onReuseStudio={(asset) => void gs.reuseAsset(asset)}
         onUseStudioAsReference={useAssetAsReference}
+        onUseStudioForUpscale={useAssetForUpscale}
         onUseStudioForReverse={useAssetForReverse}
         activePresetName={activeSelectedPreset?.name}
         onSetStudioAsPresetCover={activeSelectedPreset ? (asset) => void setPresetCover(activeSelectedPreset, asset) : undefined}
@@ -1742,6 +1821,7 @@ export default function App() {
         onFavoriteNative={(asset) => void gs.favoriteNative(asset)}
         onNativeAssetUpdated={(updated) => gs.patchNativeOutputs([updated])}
         onImportNativeReference={gs.importNativeRef}
+        onUpscaleNativeOutput={gs.upscaleNativeOutput}
         onReverseNativeOutput={gs.reverseNativeOutput}
         onImportWorkflowBundle={async (bundle) => { await importWorkflow(bundle); }}
         onInspectWorkflowModels={(handoff) => {
@@ -1928,6 +2008,8 @@ export default function App() {
                   setSelectedAssets={setSelectedAssets}
                   uploadProgress={uploadProgress}
                   onUpload={handleUpload}
+                  preserveOriginalImages={preserveOriginalImages}
+                  onPreserveOriginalImagesChange={setPreserveOriginalImages}
                   modelId={modelId}
                   setModelId={setModelId}
                   workflowId={workflowId}
@@ -1981,10 +2063,12 @@ export default function App() {
                     onFavorite={(asset) => void gs.favorite(asset)}
                     onDelete={(asset) => void gs.remove(asset)}
                     onUseAsReference={useAssetAsReference}
+                    onUseForUpscale={useAssetForUpscale}
                     onUseForReverse={useAssetForReverse}
                     imageActionMode={imageActionMode}
                     onImageActionModeChange={handleImageActionModeChange}
                     referenceSupported={referenceSupported}
+                    upscaleAvailable={upscaleAvailable}
                     activePresetName={activeSelectedPreset?.name}
                     onSetPresetCover={activeSelectedPreset ? (asset) => void setPresetCover(activeSelectedPreset, asset) : undefined}
                   />

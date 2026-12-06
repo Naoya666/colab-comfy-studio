@@ -43,6 +43,9 @@ _SAFE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _NETWORK_ATTEMPTS = 3
 _INLINE_ARTIFACT_MAX_BYTES = 64 * 1024
 _INLINE_ARTIFACT_TOTAL_MAX_BYTES = 256 * 1024
+_INPUT_STAGE_CHUNK_BYTES = 180 * 1024
+_INPUT_NAME = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,79}$")
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _DEFAULT_CHUNK_BYTES = 1024 * 1024
 _TUNNEL_CHUNK_BYTES = 4 * 1024 * 1024
 _MAX_CHUNK_BYTES = 8 * 1024 * 1024
@@ -134,6 +137,68 @@ def _uuid4(value: str) -> str:
 def _b64_json(value: Any) -> str:
     raw = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
     return base64.b64encode(raw).decode("ascii")
+
+
+def build_stage_input_chunk_code(
+    execution_id: str,
+    filename: str,
+    offset: int,
+    total_size: int,
+    expected_sha256: str,
+    chunk_b64: str,
+    *,
+    is_final: bool,
+) -> str:
+    """Return fixed trusted code that writes one chunk of a staged input image on Colab."""
+    execution_id = _uuid4(execution_id)
+    if not isinstance(filename, str) or not _INPUT_NAME.fullmatch(filename):
+        raise MCPError("待上传输入文件名无效")
+    if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
+        raise MCPError("输入分块偏移无效")
+    if isinstance(total_size, bool) or not isinstance(total_size, int) or total_size <= 0:
+        raise MCPError("输入文件大小无效")
+    sha_norm = str(expected_sha256 or "").lower()
+    if not _SHA256_RE.fullmatch(sha_norm):
+        raise MCPError("输入文件校验和无效")
+    return f"""# Colab GPU Studio fixed trusted input chunk writer.
+import base64 as _b64, hashlib as _hl, json as _json, os as _os
+from pathlib import Path as _Path
+_root = _Path("/content/ai-studio") / {execution_id!r} / "staged_inputs"
+_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+_final = _root / {filename!r}
+_part = _root / ({filename!r} + ".partial")
+_expected_size = {total_size!r}
+_expected_sha = {sha_norm!r}
+_offset = {offset!r}
+if _offset == 0 and _final.is_file() and not _final.is_symlink() and _final.stat().st_size == _expected_size:
+    with _final.open("rb") as _fh:
+        if _hl.file_digest(_fh, "sha256").hexdigest() == _expected_sha:
+            print(_json.dumps({{"ok": True, "already_staged": True}}))
+            raise SystemExit(0)
+_chunk = _b64.b64decode({chunk_b64!r})
+if _offset == 0:
+    _mode = "wb"
+else:
+    if not _part.is_file() or _part.is_symlink():
+        raise RuntimeError("staged input partial missing")
+    _mode = "r+b"
+with _part.open(_mode) as _fh:
+    _fh.seek(_offset)
+    _fh.write(_chunk)
+_written = _offset + len(_chunk)
+if {bool(is_final)!r}:
+    if _part.stat().st_size != _expected_size:
+        raise RuntimeError("staged input size mismatch")
+    with _part.open("rb") as _fh:
+        _actual_sha = _hl.file_digest(_fh, "sha256").hexdigest()
+    if _actual_sha != _expected_sha:
+        _part.unlink(missing_ok=True)
+        raise RuntimeError("staged input sha256 mismatch")
+    _os.replace(_part, _final)
+    print(_json.dumps({{"ok": True, "done": True, "size": _expected_size}}))
+else:
+    print(_json.dumps({{"ok": True, "written": _written}}))
+"""
 
 
 def build_bootstrap_code(execution_id: str, payload: dict, worker_source: str | None = None) -> str:
@@ -1115,6 +1180,17 @@ class MCPGPUExecutor:
         snapshot = job.get("snapshot")
         if not isinstance(snapshot, dict):
             raise MCPError("job缺少不可变snapshot")
+        raw_inputs = snapshot.get("input_files")
+        if isinstance(raw_inputs, list) and any(
+            isinstance(item, dict) and item.get("transport") == "staged" for item in raw_inputs
+        ):
+            clean_inputs = [
+                {k: v for k, v in item.items() if k != "asset_id"}
+                if isinstance(item, dict) and item.get("transport") == "staged"
+                else item
+                for item in raw_inputs
+            ]
+            snapshot = {**snapshot, "input_files": clean_inputs}
         # Explicit allow-list prevents credentials or arbitrary caller fields from
         # crossing into the remote runtime.
         payload = {
@@ -1346,11 +1422,68 @@ print(json.dumps({{"interrupted": interrupted}}))
             raise MCPError("反推取消状态无效")
         return result
 
+    def _stage_input_files(self, handle: dict, session: str, execution_id: str, job: dict) -> None:
+        raw_inputs = (job.get("snapshot") or {}).get("input_files") or []
+        staged_items = [
+            item for item in raw_inputs if isinstance(item, dict) and item.get("transport") == "staged"
+        ]
+        if not staged_items:
+            return
+        if self.store is None:
+            raise MCPError("分块上传原图需要本地资产存储句柄")
+        from app.storage import asset_path
+
+        owner_id = job.get("owner_id") or self.owner_id
+        base_store = getattr(self.store, "store", self.store)
+        for item in staged_items:
+            filename = item.get("filename")
+            asset_id = item.get("asset_id")
+            expected_size = item.get("size")
+            expected_sha = str(item.get("sha256") or "").lower()
+            if (
+                not isinstance(filename, str)
+                or not _INPUT_NAME.fullmatch(filename)
+                or not isinstance(asset_id, str)
+                or not asset_id
+                or isinstance(expected_size, bool)
+                or not isinstance(expected_size, int)
+                or expected_size <= 0
+                or not _SHA256_RE.fullmatch(expected_sha)
+            ):
+                raise MCPError("待分块上传的原图元数据无效")
+            asset = base_store.get("assets", asset_id, owner_id)
+            if not isinstance(asset, dict):
+                raise MCPError(f"原图资产不存在或无权访问：{filename}")
+            raw = asset_path(asset).read_bytes()
+            if len(raw) != expected_size or hashlib.sha256(raw).hexdigest() != expected_sha:
+                raise MCPError(f"原图资产内容已变化或校验失败：{filename}")
+            offset = 0
+            while offset < expected_size:
+                end = min(offset + _INPUT_STAGE_CHUNK_BYTES, expected_size)
+                chunk_b64 = base64.b64encode(raw[offset:end]).decode("ascii")
+                is_final = end == expected_size
+                code = build_stage_input_chunk_code(
+                    execution_id,
+                    filename,
+                    offset,
+                    expected_size,
+                    expected_sha,
+                    chunk_b64,
+                    is_final=is_final,
+                )
+                result = self._exec_code_on_handle(handle, session, str(uuid.uuid4()), code)
+                if not isinstance(result, dict) or not result.get("ok"):
+                    raise MCPError(f"原图分块上传失败：{filename}")
+                if result.get("already_staged"):
+                    break
+                offset = end
+
     def start(self, handle: dict, job: dict, execution_id: str) -> dict:
         execution_id = _uuid4(execution_id)
         if not isinstance(job, dict) or not isinstance(job.get("id"), str):
             raise MCPError("job无效")
         session = self._session(handle, job["id"])
+        self._stage_input_files(handle, session, execution_id, job)
         root = "/content/ai-studio/" + execution_id
         payload = self._payload(job, execution_id, root)
         if (job.get("snapshot") or {}).get("native_comfy"):

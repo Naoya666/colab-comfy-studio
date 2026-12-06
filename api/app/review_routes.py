@@ -728,8 +728,15 @@ def real_smoke(
     except (TypeError, ValueError) as exc:
         raise APIError("WORKFLOW_INVALID", str(exc)[:300]) from exc
     project = own(st, "projects", body["project_id"], user)
+    preserve_original = body.get("preserve_original_images")
+    if preserve_original is not None and not isinstance(preserve_original, bool):
+        raise APIError("VALIDATION_ERROR", "preserve_original_images 必须为布尔值")
     bind_params, input_files = resolve_input_images(
-        lambda aid: own(st, "assets", aid, user), project["id"], row["manifest"], params
+        lambda aid: own(st, "assets", aid, user),
+        project["id"],
+        row["manifest"],
+        params,
+        preserve_original=preserve_original,
     )
     try:
         bound = bind_parameters(row["manifest"], row["api_graph"], bind_params)

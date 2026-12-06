@@ -19,6 +19,12 @@ const bundled = await build({
         manifestSupportsReferenceInput,
         evaluateReferenceWorkflowSupport,
       } from './src/lib/reference-action-prefs.ts';
+      export {
+        isUpscaleRefineWorkflow,
+        pickPreferredUpscaleWorkflow,
+        defaultPreserveOriginalImages,
+        workflowTitle,
+      } from './src/lib/workflow-copy.ts';
     `,
     resolveDir: webRoot,
     sourcefile: 'reference-action-prefs-entry.ts',
@@ -39,6 +45,10 @@ const {
   imageActionButtonLabel,
   manifestSupportsReferenceInput,
   evaluateReferenceWorkflowSupport,
+  isUpscaleRefineWorkflow,
+  pickPreferredUpscaleWorkflow,
+  defaultPreserveOriginalImages,
+  workflowTitle,
 } = await import('data:text/javascript;base64,' + Buffer.from(bundled.outputFiles[0].text).toString('base64'));
 
 function createMemoryStorage(initial = {}) {
@@ -137,6 +147,7 @@ test('UI components wire split reference/reverse button, warning toast, and dire
   assert.match(splitButton, /role="menu"/);
   assert.match(splitButton, /role="menuitemradio"/);
   assert.match(splitButton, /用作参考图/);
+  assert.match(splitButton, /送去超分\/精修/);
   assert.match(splitButton, /用作反推图/);
   assert.match(splitButton, /addEventListener\('pointerdown'/);
   assert.match(splitButton, /event\.key === 'Escape'/);
@@ -148,4 +159,37 @@ test('UI components wire split reference/reverse button, warning toast, and dire
   assert.match(feedback, /tone: 'info' \| 'success' \| 'warning' \| 'error'/);
   assert.match(app, /evaluateReferenceWorkflowSupport/);
   assert.match(app, /pushToast\(support\.message, 'warning'\)/);
+
+  const createPage = readFileSync(join(webRoot, 'src/pages/CreatePage.tsx'), 'utf8');
+  assert.match(createPage, /原图直传（不压缩）/);
+  assert.match(app, /preserve_original_images/);
+});
+
+test('upscale quick action mode, workflow picker, and lossless original defaults behave cleanly', () => {
+  const storage = createMemoryStorage();
+  saveImageActionMode('upscale', storage);
+  assert.equal(loadImageActionMode(storage), 'upscale');
+  assert.equal(imageActionButtonLabel('upscale'), '送去超分/精修');
+  assert.equal(imageActionButtonLabel('upscale', { busy: true }), '准备超分…');
+
+  const workflows = [
+    { id: 'wf-t2i', workflow_key: 'moss-image-sft-t2i', state: 'published', active: true },
+    { id: 'wf-upscale-draft', workflow_key: 'upscale-fast', state: 'draft', active: false },
+    { id: 'wf-moss-ref', workflow_key: 'moss-image-refine', state: 'published', active: true },
+    { id: 'wf-seedvr2', workflow_key: 'seedvr2-upscale', state: 'published', active: true },
+  ];
+  assert.equal(isUpscaleRefineWorkflow(workflows[0]), false);
+  assert.equal(isUpscaleRefineWorkflow(workflows[1]), true);
+  assert.equal(workflowTitle({ workflow_key: 'upscale-fast' }), '极速像素超分');
+  assert.equal(workflowTitle({ workflow_key: 'moss-image-refine' }), 'MOSS AI 超分精修');
+  assert.equal(workflowTitle({ workflow_key: 'seedvr2-upscale' }), 'SeedVR2 扩散超分修复');
+
+  assert.equal(pickPreferredUpscaleWorkflow(workflows, workflows[0])?.id, 'wf-moss-ref');
+  assert.equal(pickPreferredUpscaleWorkflow(workflows, workflows[3])?.id, 'wf-seedvr2');
+  assert.equal(pickPreferredUpscaleWorkflow([workflows[0], workflows[1]], workflows[0]), null);
+
+  assert.equal(defaultPreserveOriginalImages({ parameters: { image: { type: 'image', preserve_original: true } } }), true);
+  assert.equal(defaultPreserveOriginalImages({ parameters: { ref: { type: 'image' } } }), true);
+  assert.equal(defaultPreserveOriginalImages({ parameters: { ref_1: { type: 'image', max_edge: 768 } } }), false);
+  assert.equal(defaultPreserveOriginalImages({ parameters: { prompt: { type: 'string' } } }), false);
 });

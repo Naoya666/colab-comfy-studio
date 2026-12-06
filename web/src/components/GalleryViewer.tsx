@@ -60,6 +60,7 @@ export function GalleryViewer({
   imageActionMode = 'reference',
   onImageActionModeChange,
   referenceSupported = true,
+  upscaleAvailable = false,
   onStep,
   onClose,
   onError,
@@ -68,6 +69,7 @@ export function GalleryViewer({
   onFavoriteStudio,
   onReuseStudio,
   onUseStudioAsReference,
+  onUseStudioForUpscale,
   onUseStudioForReverse,
   activePresetName,
   onSetStudioAsPresetCover,
@@ -77,6 +79,7 @@ export function GalleryViewer({
   onFavoriteNative,
   onNativeAssetUpdated,
   onImportNativeReference,
+  onUpscaleNativeOutput,
   onReverseNativeOutput,
   onImportWorkflowBundle,
   onInspectWorkflowModels,
@@ -96,6 +99,7 @@ export function GalleryViewer({
   imageActionMode?: ImageActionMode;
   onImageActionModeChange?: (next: ImageActionMode) => void;
   referenceSupported?: boolean;
+  upscaleAvailable?: boolean;
   onStep: (delta: number) => void;
   onClose: () => void;
   onError: (msg: string) => void;
@@ -104,6 +108,7 @@ export function GalleryViewer({
   onFavoriteStudio: (asset: GalleryAsset) => void;
   onReuseStudio: (asset: GalleryAsset) => void;
   onUseStudioAsReference: (asset: GalleryAsset) => void;
+  onUseStudioForUpscale?: (asset: GalleryAsset) => void;
   onUseStudioForReverse?: (asset: GalleryAsset) => void;
   activePresetName?: string;
   onSetStudioAsPresetCover?: (asset: GalleryAsset) => void;
@@ -113,6 +118,7 @@ export function GalleryViewer({
   onFavoriteNative?: (asset: NativeOutputAsset) => void;
   onNativeAssetUpdated?: (asset: NativeOutputAsset) => void;
   onImportNativeReference?: (asset: NativeOutputAsset) => Promise<void>;
+  onUpscaleNativeOutput?: (asset: NativeOutputAsset) => Promise<void>;
   onReverseNativeOutput?: (asset: NativeOutputAsset) => Promise<void>;
   onImportWorkflowBundle?: (bundleJson: string) => Promise<void>;
   onInspectWorkflowModels?: (handoff: PendingWorkflowDependencyInspect) => void;
@@ -926,10 +932,12 @@ export function GalleryViewer({
                 mode={imageActionMode}
                 onModeChange={(next) => onImageActionModeChange?.(next)}
                 onUseReference={() => onUseStudioAsReference(item.asset)}
+                onUseUpscale={onUseStudioForUpscale ? () => onUseStudioForUpscale(item.asset) : undefined}
                 onUseReverse={onUseStudioForReverse ? () => onUseStudioForReverse(item.asset) : undefined}
                 disabled={studioOffloaded}
                 disabledTitle="本地原图已清理，请先从图床拉回本地后再用作参考图或反推图"
                 referenceSupported={referenceSupported}
+                upscaleAvailable={upscaleAvailable}
               />
             )}
             {isImage && onSetStudioAsPresetCover && (
@@ -1009,17 +1017,19 @@ export function GalleryViewer({
                 {nativeImgBed ? '图床管理（已上云）' : '图床管理'}
               </button>
             )}
-            {(onImportNativeReference || onReverseNativeOutput) && (mime.startsWith('image/') || mime.startsWith('video/')) && (
+            {(onImportNativeReference || onUpscaleNativeOutput || onReverseNativeOutput) && (mime.startsWith('image/') || mime.startsWith('video/')) && (
               <ImageActionSplitButton
                 itemKey={`native:${item.asset.id}`}
                 mime={mime}
                 mode={imageActionMode}
                 onModeChange={(next) => onImageActionModeChange?.(next)}
                 onUseReference={() => (onImportNativeReference ? onImportNativeReference(item.asset) : undefined)}
+                onUseUpscale={onUpscaleNativeOutput ? () => onUpscaleNativeOutput(item.asset) : undefined}
                 onUseReverse={onReverseNativeOutput ? () => onReverseNativeOutput(item.asset) : undefined}
                 busy={Boolean(importingRef)}
                 busyMode={nativeActionBusyMode}
                 referenceSupported={referenceSupported}
+                upscaleAvailable={upscaleAvailable}
               />
             )}
             {mime === 'image/png' && (

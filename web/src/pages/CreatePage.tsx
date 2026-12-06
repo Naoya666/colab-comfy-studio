@@ -37,7 +37,7 @@ import { isJsonParameter, mergeJsonPrompt, parseJsonPrompt, type JsonSchemaNode 
 import { RUNTIME_HELP } from '../lib/labels';
 import { formatRateSourceTag } from '../lib/rate-format';
 import { useBodyScrollLock } from '../lib/modal-scroll-lock';
-import { workflowTitle, workflowUsage } from '../lib/workflow-copy';
+import { manifestImageParams, workflowTitle, workflowUsage } from '../lib/workflow-copy';
 import { appendTagsToPrompt, detectWorkflowDialect, replacePromptWithTags } from '../lib/prompt-dialect';
 import { parameterList, parameterKey, cuNumber, shown } from '../lib/ui-helpers';
 import styles from '../gpu.module.css';
@@ -85,7 +85,9 @@ export function CreatePanel({
   projectId, projectTitle, projects = [], referenceScope = 'project', onReferenceScopeChange,
   models, workflows, presets, settings, usage, computeSpec, specBelowDefaultError, onEditGuard, manifest, params, setParams,
   fixedPrompts, onFixedPromptsChange, fixedPromptsSyncing = false, triggerWords = [], gallery,
-  selectedAssets, setSelectedAssets, uploadProgress, onUpload, setModelId, workflowId, setWorkflowId,
+  selectedAssets, setSelectedAssets, uploadProgress, onUpload,
+  preserveOriginalImages = false, onPreserveOriginalImagesChange,
+  setModelId, workflowId, setWorkflowId,
   runtime, setRuntime, maxRuntime, setMaxRuntime, batchCount, setBatchCount, batchMode,
   runtimeChoice, accounts, instances, onRuntimeChoiceChange, gpuOrder, onFocusTransfer,
   gpuSelection, loading, error, onSubmit,
@@ -130,6 +132,8 @@ export function CreatePanel({
   setSelectedAssets: (value: string[]) => void;
   uploadProgress: Record<string, number>;
   onUpload: (file: File) => Promise<GalleryAsset | void>;
+  preserveOriginalImages?: boolean;
+  onPreserveOriginalImagesChange?: (next: boolean) => void;
   modelId: string;
   setModelId: (value: string) => void;
   workflowId: string;
@@ -786,6 +790,23 @@ export function CreatePanel({
               onChange={(k, v) => patch({ [k]: v })} onUpload={onUpload} excludeKeys={excluded} />
             {showGeneralReferencePicker && (
               <ReferencePicker manifest={manifest} assets={gallery} selected={selectedAssets} currentProjectId={projectId} projects={projects} onChange={setSelectedAssets} onUpload={async (file) => { await onUpload(file); }} />
+            )}
+            {onPreserveOriginalImagesChange && manifestImageParams(manifest).length > 0 && (
+              <div style={{ marginTop: 10, paddingTop: 10, borderTop: '1px solid var(--border, rgba(148,163,184,0.18))' }}>
+                <label style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer', fontSize: 13 }}>
+                  <input
+                    type="checkbox"
+                    checked={Boolean(preserveOriginalImages)}
+                    onChange={(event) => onPreserveOriginalImagesChange(event.target.checked)}
+                  />
+                  <span><strong>原图直传（不压缩）</strong></span>
+                </label>
+                <p className="muted small" style={{ margin: '4px 0 0 22px' }}>
+                  {preserveOriginalImages
+                    ? '保留原分辨率与原格式（PNG/JPG/WebP，单图最高 20MB），超过 400KB 自动分块上传至 Colab，适合超分、精修与图生图。'
+                    : '自动缩图并转为 JPEG（≤400KB）随启动代码下发，适合视频参考图，启动更快。'}
+                </p>
+              </div>
             )}
           </Card>
         )}

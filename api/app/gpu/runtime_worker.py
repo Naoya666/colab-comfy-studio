@@ -988,6 +988,51 @@ def _validate_weights(manifest: dict) -> list[dict]:
     return checked
 
 
+def _select_graph_weights(checked: list[dict], graph: Any) -> list[dict]:
+    """Prune validated manifest weights to those referenced by the bound ComfyUI graph.
+
+    Falls back to the full validated list if the graph is absent or references no
+    weight names explicitly (e.g. implicit/non-string loaders).
+    """
+    if not checked or not isinstance(graph, dict) or not graph:
+        return list(checked)
+    referenced: set[str] = set()
+    for node in graph.values():
+        if not isinstance(node, dict):
+            continue
+        inputs = node.get("inputs")
+        if not isinstance(inputs, dict):
+            continue
+        for value in inputs.values():
+            if isinstance(value, str):
+                cleaned = value.replace("\\", "/").strip()
+                if cleaned:
+                    referenced.add(cleaned)
+                    referenced.add(cleaned.rsplit("/", 1)[-1])
+            elif isinstance(value, list):
+                # Skip [node_id, slot_index] graph links.
+                if len(value) == 2 and isinstance(value[0], (str, int)) and isinstance(value[1], int) and not isinstance(value[1], bool):
+                    continue
+                for item in value:
+                    if isinstance(item, str):
+                        cleaned = item.replace("\\", "/").strip()
+                        if cleaned:
+                            referenced.add(cleaned)
+                            referenced.add(cleaned.rsplit("/", 1)[-1])
+    if not referenced:
+        return list(checked)
+    selected: list[dict] = []
+    for item in checked:
+        target = str(item.get("target") or "").replace("\\", "/").strip()
+        if not target:
+            continue
+        subpath = target.split("/", 1)[1] if "/" in target else target
+        basename = target.rsplit("/", 1)[-1]
+        if target in referenced or subpath in referenced or basename in referenced:
+            selected.append(item)
+    return selected if selected else list(checked)
+
+
 def _sha256(path: Path) -> str:
     with path.open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
@@ -2604,9 +2649,10 @@ def _restore_weights(
     download_priority: str = "drive_first",
     external_sources: dict[str, dict[str, Any]] | None = None,
     source_tokens: dict[str, str] | None = None,
+    checked_override: list[dict] | None = None,
 ) -> list[dict]:
     """Bring every reviewed weight file in, four at a time, on the destination filesystem."""
-    checked = _validate_weights(manifest)
+    checked = list(checked_override) if checked_override is not None else _validate_weights(manifest)
     models = _local_models(comfy)
     destinations = {item["target"]: paths[item["target"]] if paths is not None else models / item["target"]
                     for item in checked}
@@ -2860,7 +2906,7 @@ _INPUT_NAME = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,79}$")
 MAX_INPUT_BYTES = 20 * 1024 * 1024
 
 
-def _write_input_files(comfy: Path, snapshot: dict) -> None:
+def _write_input_files(comfy: Path, snapshot: dict, *, root: Path | None = None) -> None:
     """Reference images the job ships with go into ComfyUI/input, where LoadImage reads them."""
     folder = comfy / "input"
     folder.mkdir(exist_ok=True)
@@ -2868,9 +2914,38 @@ def _write_input_files(comfy: Path, snapshot: dict) -> None:
         name = item.get("filename") if isinstance(item, dict) else None
         if not isinstance(name, str) or not _INPUT_NAME.fullmatch(name):
             raise WorkerError("input file name is not allowed")
+        if item.get("transport") == "staged":
+            if root is None:
+                raise WorkerError("staged input root directory is missing")
+            expected_size = item.get("size")
+            expected_sha = str(item.get("sha256") or "").lower()
+            if (
+                isinstance(expected_size, bool)
+                or not isinstance(expected_size, int)
+                or not 1 <= expected_size <= MAX_INPUT_BYTES
+                or not SHA256.fullmatch(expected_sha)
+            ):
+                raise WorkerError("staged input metadata is invalid")
+            staged_root = (root / "staged_inputs").resolve()
+            staged = (staged_root / name).resolve()
+            if not staged.is_relative_to(staged_root) or not staged.is_file() or staged.is_symlink():
+                raise WorkerError(f"staged input file is missing: {name}")
+            if staged.stat().st_size != expected_size or _sha256(staged) != expected_sha:
+                raise WorkerError(f"staged input file verification failed: {name}")
+            tmp = folder / f".{name}.{uuid.uuid4().hex}.tmp"
+            try:
+                shutil.copy2(staged, tmp)
+                os.replace(tmp, folder / name)
+            finally:
+                tmp.unlink(missing_ok=True)
+            continue
         data = base64.b64decode(item.get("content_b64", ""), validate=True)
         if not data or len(data) > MAX_INPUT_BYTES:
             raise WorkerError("input file is empty or too large")
+        expected_sha = item.get("sha256")
+        if isinstance(expected_sha, str) and expected_sha:
+            if hashlib.sha256(data).hexdigest() != expected_sha.lower():
+                raise WorkerError(f"inline input file verification failed: {name}")
         (folder / name).write_bytes(data)
 
 
@@ -3124,6 +3199,7 @@ def _creation_service(service_dir, payload, manifest, commit, nodes, checked, us
                     download_priority=download_priority,
                     external_sources=external_sources,
                     source_tokens=source_tokens,
+                    checked_override=checked,
                 )
                 loras_future = pool.submit(
                     _restore_user_loras,
@@ -3138,6 +3214,7 @@ def _creation_service(service_dir, payload, manifest, commit, nodes, checked, us
                 download_priority=download_priority,
                 external_sources=external_sources,
                 source_tokens=source_tokens,
+                checked_override=checked,
             )
             if user_loras:
                 stages.start("restore_loras")
@@ -3193,6 +3270,7 @@ def _creation_service(service_dir, payload, manifest, commit, nodes, checked, us
                 download_priority=download_priority,
                 external_sources=external_sources,
                 source_tokens=source_tokens,
+                checked_override=checked,
             )
             if loras_future is not None:
                 if not loras_future.done():
@@ -3211,6 +3289,7 @@ def _creation_service(service_dir, payload, manifest, commit, nodes, checked, us
             download_priority=download_priority,
             external_sources=external_sources,
             source_tokens=source_tokens,
+            checked_override=checked,
         )
         if user_loras:
             stages.start("restore_loras")
@@ -3322,7 +3401,8 @@ def _run_comfy(root: Path, payload: dict, manifest: dict, graph: dict, stages: _
     _check_loras(graph, manifest, user_loras)
     timeout = min(float(payload.get("download_timeout_seconds", 600)), 600)
     nodes = _reviewed_custom_nodes(manifest.get("custom_nodes"))
-    checked = _validate_weights(manifest)
+    all_checked = _validate_weights(manifest)
+    checked = _select_graph_weights(all_checked, graph)
     fingerprint = _warm_fingerprint(commit, nodes, checked)
     runtime_seconds = float(payload.get("max_runtime_minutes", 10)) * 60
     if not payload.get("generation_timeouts"):
@@ -3354,6 +3434,7 @@ def _run_comfy(root: Path, payload: dict, manifest: dict, graph: dict, stages: _
             download_priority=payload.get("download_priority", "drive_first"),
             external_sources=payload.get("weight_external_sources"),
             source_tokens=payload.get("source_tokens"),
+            checked_override=checked,
         )
     try:
         if user_loras and not service:
@@ -3361,7 +3442,7 @@ def _run_comfy(root: Path, payload: dict, manifest: dict, graph: dict, stages: _
             _restore_user_loras(comfy, user_loras, _lora_drive_cache(payload))
         _local_models(comfy)
         _check_local_tree(comfy / "output")  # ComfyUI also registers model folders under its output directory.
-        _write_input_files(comfy, snapshot)
+        _write_input_files(comfy, snapshot, root=root)
         if not service:
             stages.start("comfy_start")
         log_path = root / "comfy.log"

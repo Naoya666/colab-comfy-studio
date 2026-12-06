@@ -35,6 +35,27 @@
       "version": "1.1.1",
       "model_id": "krea2-moss-dual",
       "title": "Krea-2 Turbo + MOSS 电影胶片双采（4 个公开 LoRA）"
+    },
+    {
+      "file": "upscale-fast-1.0.0.json",
+      "workflow_key": "upscale-fast",
+      "version": "1.0.0",
+      "model_id": "upscale-fast",
+      "title": "极速像素超分（写实 / 二次元）"
+    },
+    {
+      "file": "moss-image-refine-1.0.0.json",
+      "workflow_key": "moss-image-refine",
+      "version": "1.0.0",
+      "model_id": "moss-image-refine",
+      "title": "MOSS-Image AI 超分精修"
+    },
+    {
+      "file": "seedvr2-upscale-1.0.0.json",
+      "workflow_key": "seedvr2-upscale",
+      "version": "1.0.0",
+      "model_id": "seedvr2",
+      "title": "SeedVR2 扩散超分修复（免提示词）"
     }
   ]
 }

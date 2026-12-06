@@ -15,7 +15,8 @@ function isMedia(asset: GalleryAsset) {
 
 export const CreateResults = memo(function CreateResults({
   jobs, count, gallery, error, onOpen, onJobs, onFavorite, onDelete,
-  onUseAsReference, onUseForReverse, imageActionMode = 'reference', onImageActionModeChange, referenceSupported = true,
+  onUseAsReference, onUseForUpscale, onUseForReverse, imageActionMode = 'reference', onImageActionModeChange,
+  referenceSupported = true, upscaleAvailable = false,
   activePresetName, onSetPresetCover,
 }: {
   jobs: GpuJob[];
@@ -27,10 +28,12 @@ export const CreateResults = memo(function CreateResults({
   onFavorite?: (asset: GalleryAsset) => void;
   onDelete?: (asset: GalleryAsset) => void;
   onUseAsReference?: (asset: GalleryAsset) => void;
+  onUseForUpscale?: (asset: GalleryAsset) => void;
   onUseForReverse?: (asset: GalleryAsset) => void;
   imageActionMode?: ImageActionMode;
   onImageActionModeChange?: (next: ImageActionMode) => void;
   referenceSupported?: boolean;
+  upscaleAvailable?: boolean;
   activePresetName?: string;
   onSetPresetCover?: (asset: GalleryAsset) => void;
 }) {
@@ -93,17 +96,19 @@ export const CreateResults = memo(function CreateResults({
                 {preview.favorite ? '已收藏' : '收藏'}
               </button>
             )}
-            {(onUseAsReference || onUseForReverse) && (
+            {(onUseAsReference || onUseForUpscale || onUseForReverse) && (
               <ImageActionSplitButton
                 itemKey={`result:${preview.id}`}
                 mime={preview.mime}
                 mode={imageActionMode}
                 onModeChange={(next) => onImageActionModeChange?.(next)}
                 onUseReference={() => onUseAsReference?.(preview)}
+                onUseUpscale={onUseForUpscale ? () => onUseForUpscale(preview) : undefined}
                 onUseReverse={onUseForReverse ? () => onUseForReverse(preview) : undefined}
                 disabled={preview.local_file_present === false}
                 disabledTitle="本地原图已清理，请先从图床拉回本地后再用作参考图或反推图"
                 referenceSupported={referenceSupported}
+                upscaleAvailable={upscaleAvailable}
               />
             )}
             {onSetPresetCover && preview.mime.startsWith('image/') && (

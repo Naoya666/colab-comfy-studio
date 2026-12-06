@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { Check, ChevronDown, ImagePlus, ScanText } from 'lucide-react';
+import { Check, ChevronDown, ImagePlus, ScanText, Sparkles } from 'lucide-react';
 import {
   imageActionButtonLabel,
   isReversibleImageMime,
@@ -7,7 +7,7 @@ import {
 } from '../lib/reference-action-prefs';
 import styles from '../gpu.module.css';
 
-const MENU_ESTIMATED_HEIGHT = 136;
+const MENU_ESTIMATED_HEIGHT = 186;
 const MENU_ESTIMATED_WIDTH = 260;
 
 export function ImageActionSplitButton({
@@ -16,12 +16,14 @@ export function ImageActionSplitButton({
   mode,
   onModeChange,
   onUseReference,
+  onUseUpscale,
   onUseReverse,
   disabled = false,
   disabledTitle,
   busy = false,
   busyMode,
   referenceSupported = true,
+  upscaleAvailable = false,
   placement = 'auto',
 }: {
   itemKey: string;
@@ -29,12 +31,14 @@ export function ImageActionSplitButton({
   mode: ImageActionMode;
   onModeChange: (next: ImageActionMode) => void;
   onUseReference: () => void | Promise<void>;
+  onUseUpscale?: () => void | Promise<void>;
   onUseReverse?: () => void | Promise<void>;
   disabled?: boolean;
   disabledTitle?: string;
   busy?: boolean;
   busyMode?: ImageActionMode | null;
   referenceSupported?: boolean;
+  upscaleAvailable?: boolean;
   placement?: 'down' | 'auto';
 }) {
   const [open, setOpen] = useState(false);
@@ -42,8 +46,16 @@ export function ImageActionSplitButton({
   const [alignRight, setAlignRight] = useState(false);
   const wrapRef = useRef<HTMLDivElement>(null);
 
-  const canReverse = Boolean(onUseReverse) && isReversibleImageMime(mime);
-  const effectiveMode: ImageActionMode = canReverse ? mode : 'reference';
+  const isImage = isReversibleImageMime(mime);
+  const canReverse = Boolean(onUseReverse) && isImage;
+  const canUpscale = Boolean(onUseUpscale) && isImage;
+  const hasMenu = canReverse || canUpscale;
+  const effectiveMode: ImageActionMode =
+    mode === 'reverse' && canReverse
+      ? 'reverse'
+      : mode === 'upscale' && canUpscale
+        ? 'upscale'
+        : 'reference';
   const effectiveDisabled = disabled || busy;
 
   useEffect(() => {
@@ -72,7 +84,7 @@ export function ImageActionSplitButton({
     };
   }, [open]);
 
-  if (!canReverse) {
+  if (!hasMenu) {
     return (
       <button
         type="button"
@@ -115,6 +127,8 @@ export function ImageActionSplitButton({
     setOpen(false);
     if (next === 'reverse' && onUseReverse) {
       void onUseReverse();
+    } else if (next === 'upscale' && onUseUpscale) {
+      void onUseUpscale();
     } else {
       void onUseReference();
     }
@@ -125,9 +139,11 @@ export function ImageActionSplitButton({
     ? disabledTitle
     : effectiveMode === 'reverse'
       ? '直接打开图片反推界面并自动载入此图'
-      : referenceSupported
-        ? '填入当前创作工作流的参考素材槽位'
-        : '当前工作流不支持图片输入，点击查看提示（可点右侧箭头切换为「用作反推图」）';
+      : effectiveMode === 'upscale'
+        ? (upscaleAvailable ? '切换到超分/精修工作流并带入原图' : '尚未启用超分/精修工作流，点击查看提示')
+        : referenceSupported
+          ? '填入当前创作工作流的参考素材槽位'
+          : '当前工作流不支持图片输入，点击查看提示（可点右侧箭头切换为「送去超分/精修」或「用作反推图」）';
 
   return (
     <div ref={wrapRef} className={styles.splitDownload} data-open={open}>
@@ -140,7 +156,9 @@ export function ImageActionSplitButton({
       >
         {labelMode === 'reverse'
           ? <ScanText size={14} strokeWidth={1.6} aria-hidden />
-          : <ImagePlus size={14} strokeWidth={1.6} aria-hidden />}
+          : labelMode === 'upscale'
+            ? <Sparkles size={14} strokeWidth={1.6} aria-hidden />
+            : <ImagePlus size={14} strokeWidth={1.6} aria-hidden />}
         {imageActionButtonLabel(labelMode, { busy })}
       </button>
       <button
@@ -150,7 +168,7 @@ export function ImageActionSplitButton({
         aria-label="选择图片用途"
         aria-haspopup="menu"
         aria-expanded={open}
-        title={disabled ? disabledTitle : '切换为用作参考图或用作反推图（记住本次选择）'}
+        title={disabled ? disabledTitle : '切换图片用途：参考图 / 超分精修 / 反推图（记住本次选择）'}
         onClick={toggleMenu}
       >
         <ChevronDown size={14} strokeWidth={1.8} aria-hidden />
@@ -184,22 +202,46 @@ export function ImageActionSplitButton({
               {effectiveMode === 'reference' && <Check size={14} strokeWidth={2.2} />}
             </span>
           </button>
-          <button
-            type="button"
-            role="menuitemradio"
-            aria-checked={effectiveMode === 'reverse'}
-            className={styles.splitDownloadOption}
-            data-active={effectiveMode === 'reverse'}
-            onClick={() => trigger('reverse', true)}
-          >
-            <span className={styles.splitDownloadOptionBody}>
-              <strong>用作反推图</strong>
-              <small>直接进入图片反推界面并载入此图</small>
-            </span>
-            <span className={styles.splitDownloadCheck} aria-hidden>
-              {effectiveMode === 'reverse' && <Check size={14} strokeWidth={2.2} />}
-            </span>
-          </button>
+          {canUpscale && (
+            <button
+              type="button"
+              role="menuitemradio"
+              aria-checked={effectiveMode === 'upscale'}
+              className={styles.splitDownloadOption}
+              data-active={effectiveMode === 'upscale'}
+              onClick={() => trigger('upscale', true)}
+            >
+              <span className={styles.splitDownloadOptionBody}>
+                <strong>送去超分/精修</strong>
+                <small>
+                  {upscaleAvailable
+                    ? '自动切至超分/精修工作流并无损带入原图'
+                    : '请先在工作流页启用内置超分模板'}
+                </small>
+              </span>
+              <span className={styles.splitDownloadCheck} aria-hidden>
+                {effectiveMode === 'upscale' && <Check size={14} strokeWidth={2.2} />}
+              </span>
+            </button>
+          )}
+          {canReverse && (
+            <button
+              type="button"
+              role="menuitemradio"
+              aria-checked={effectiveMode === 'reverse'}
+              className={styles.splitDownloadOption}
+              data-active={effectiveMode === 'reverse'}
+              onClick={() => trigger('reverse', true)}
+            >
+              <span className={styles.splitDownloadOptionBody}>
+                <strong>用作反推图</strong>
+                <small>直接进入图片反推界面并载入此图</small>
+              </span>
+              <span className={styles.splitDownloadCheck} aria-hidden>
+                {effectiveMode === 'reverse' && <Check size={14} strokeWidth={2.2} />}
+              </span>
+            </button>
+          )}
         </div>
       )}
     </div>

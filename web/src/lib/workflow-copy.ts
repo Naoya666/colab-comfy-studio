@@ -1,11 +1,27 @@
 /** Display names for stable workflow keys. Keys themselves are never renamed. */
 
 type WorkflowLike = {
+  id?: string;
   workflow_key?: string;
+  model_id?: string;
+  state?: string;
+  active?: boolean;
   title?: string;
   description?: string;
-  manifest?: { title?: string; description?: string } | null;
+  manifest?: {
+    title?: string;
+    description?: string;
+    parameters?: unknown;
+  } | null;
 };
+
+export const UPSCALE_WORKFLOW_KEYS = [
+  'upscale-fast',
+  'moss-image-refine',
+  'seedvr2-upscale',
+] as const;
+
+const UPSCALE_KEY_SET = new Set<string>(UPSCALE_WORKFLOW_KEYS);
 
 const FAMILY: Record<string, { title: string; usage: string }> = {
   'demo-mock': {
@@ -28,17 +44,17 @@ const FAMILY: Record<string, { title: string; usage: string }> = {
     title: '多参考图生视频',
     usage: '上传参考图锁定人物和画风，生成带声音的短视频。至少需要第一张参考图。',
   },
-  'system/native-comfy': {
-    title: '原生 ComfyUI 会话',
-    usage: '启动或续租原生 ComfyUI 算力实例。',
+  'upscale-fast': {
+    title: '极速像素超分',
+    usage: '纯超分模型快速放大（含写实与二次元专用模型），100% 忠实原图不改脸，T4 即可稳出 4K。',
   },
-  'system/cuda-smoke': {
-    title: 'GPU 可行性冒烟检查',
-    usage: '验证目标算力环境 CUDA 与容器运行状态。',
+  'moss-image-refine': {
+    title: 'MOSS AI 超分精修',
+    usage: '可选写实/二次元超分前置 + MOSS-Image SFT 分块精修与 LAB 锁色，适合补高频质感与皮肤细节。',
   },
-  'system/domain-transfer': {
-    title: '跨域资产传输',
-    usage: '在算力域与存储之间同步模型或工作区文件。',
+  'seedvr2-upscale': {
+    title: 'SeedVR2 扩散超分修复',
+    usage: '免提示词单步扩散重建，专攻模糊图、压缩伪影与细节修复，支持 3B / 7B 档位按需下载切换。',
   },
 };
 
@@ -58,4 +74,49 @@ export function workflowUsage(workflow: WorkflowLike): string {
 
 export function workflowSearchText(workflow: WorkflowLike & { model_id?: string }): string {
   return [workflowTitle(workflow), workflowUsage(workflow), workflow.workflow_key, workflow.model_id].filter(Boolean).join(' ');
+}
+
+export function isUpscaleRefineWorkflow(workflow?: WorkflowLike | null): boolean {
+  if (!workflow) return false;
+  const key = (workflow.workflow_key || '').trim().toLowerCase();
+  if (UPSCALE_KEY_SET.has(key)) return true;
+  const combined = `${key} ${workflow.manifest?.title || ''} ${workflow.title || ''}`.toLowerCase();
+  return /(upscale|refine|seedvr2|超分|精修)/.test(combined);
+}
+
+export function pickPreferredUpscaleWorkflow<T extends WorkflowLike>(
+  workflows: T[],
+  activeWorkflow?: T | null,
+): T | null {
+  const published = workflows.filter((wf) => wf.state === 'published' && isUpscaleRefineWorkflow(wf));
+  if (!published.length) return null;
+  if (activeWorkflow && published.some((wf) => wf.id && wf.id === activeWorkflow.id)) {
+    return published.find((wf) => wf.id === activeWorkflow.id) || null;
+  }
+  for (const preferredKey of UPSCALE_WORKFLOW_KEYS) {
+    const activeMatch = published.find((wf) => wf.workflow_key === preferredKey && wf.active);
+    if (activeMatch) return activeMatch;
+    const anyMatch = published.find((wf) => wf.workflow_key === preferredKey);
+    if (anyMatch) return anyMatch;
+  }
+  return published.find((wf) => wf.active) || published[0] || null;
+}
+
+export function manifestImageParams(manifest?: { parameters?: unknown } | null): Array<Record<string, unknown>> {
+  if (!manifest || !manifest.parameters) return [];
+  const raw = Array.isArray(manifest.parameters)
+    ? manifest.parameters
+    : Object.values(manifest.parameters as Record<string, unknown>);
+  return raw.filter((item): item is Record<string, unknown> => (
+    Boolean(item) && typeof item === 'object' && String((item as { type?: unknown }).type) === 'image'
+  ));
+}
+
+export function defaultPreserveOriginalImages(manifest?: { parameters?: unknown } | null): boolean {
+  const imageParams = manifestImageParams(manifest);
+  if (!imageParams.length) return false;
+  if (imageParams.some((param) => param.preserve_original === true)) return true;
+  if (imageParams.every((param) => param.preserve_original === false)) return false;
+  // Standard i2i / upscale workflows without an explicit downscale max_edge default to lossless original upload.
+  return imageParams.some((param) => typeof param.max_edge !== 'number');
 }

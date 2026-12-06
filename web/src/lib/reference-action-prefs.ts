@@ -1,7 +1,7 @@
 import type { GpuManifest, GpuWorkflow } from './gpu-api';
 import { workflowTitle } from './workflow-copy';
 
-export type ImageActionMode = 'reference' | 'reverse';
+export type ImageActionMode = 'reference' | 'upscale' | 'reverse';
 
 export const IMAGE_ACTION_MODE_KEY = 'studio-gallery-image-action-mode';
 
@@ -24,7 +24,8 @@ export function loadImageActionMode(storage?: Pick<Storage, 'getItem'> | null): 
       ? (typeof localStorage !== 'undefined' ? localStorage : null)
       : storage;
     const saved = store?.getItem(IMAGE_ACTION_MODE_KEY);
-    return saved === 'reverse' ? 'reverse' : 'reference';
+    if (saved === 'reverse' || saved === 'upscale') return saved;
+    return 'reference';
   } catch {
     return 'reference';
   }
@@ -50,6 +51,9 @@ export function imageActionButtonLabel(
 ): string {
   if (mode === 'reverse') {
     return options?.busy ? '准备反推…' : '用作反推图';
+  }
+  if (mode === 'upscale') {
+    return options?.busy ? '准备超分…' : '送去超分/精修';
   }
   return options?.busy ? '导入中…' : '用作参考图';
 }

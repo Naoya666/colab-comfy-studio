@@ -182,6 +182,7 @@ class JobInput(BaseModel):
     model_overrides: list[ModelOverrideInput] = Field(default_factory=list, max_length=100)
     preset_id: str | None = None
     prompt_composition: PromptCompositionInput | None = None
+    preserve_original_images: bool | None = None
     execution_policy: Policy = Field(default_factory=Policy)
 
     def model_dump(self, *args, **kwargs):  # noqa: ANN002, ANN003
@@ -191,6 +192,8 @@ class JobInput(BaseModel):
             data.pop("prompt_composition", None)
         elif self.prompt_composition is not None and "prompt_composition" in data:
             data["prompt_composition"] = self.prompt_composition.model_dump(*args, **kwargs)
+        if self.preserve_original_images is None and "preserve_original_images" not in self.model_fields_set:
+            data.pop("preserve_original_images", None)
         policy_kwargs = {
             key: value
             for key, value in kwargs.items()

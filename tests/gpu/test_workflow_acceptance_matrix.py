@@ -18,11 +18,13 @@ def test_each_builtin_binds_defaults_and_reference_fields_without_mutating_graph
     manifest = validate_manifest(bundle['manifest'], original, bundle['object_info'])
     supplied = {key: 'offline-reference' for key, spec in manifest['parameters'].items()
                 if spec.get('type') in {'image', 'video', 'asset'} and spec.get('required')}
-    supplied['seed'] = 42
+    if 'seed' in manifest['parameters']:
+        supplied['seed'] = 42
     resolved = resolve_parameters(manifest, supplied)
     bound = bind_parameters(manifest, original, resolved)
     assert bound and original == bundle['api_graph']
-    assert resolved['seed'] == 42
+    if 'seed' in manifest['parameters']:
+        assert resolved['seed'] == 42
     assert set(resolved).issubset(manifest['parameters'])
 
 

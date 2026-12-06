@@ -31,6 +31,7 @@ export interface GpuJobRequestV020 {
   params: Record<string, unknown>;
   asset_ids: string[];
   preset_id?: string;
+  preserve_original_images?: boolean;
   prompt_composition?: {
     positive?: {
       param_key: string;

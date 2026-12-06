@@ -48,8 +48,10 @@ export function useGalleryState({
   pushToast,
   onLoadedAgainJob,
   onUseReference,
+  onUseUpscale,
   onUseReverseFile,
   checkReferenceWorkflowSupport,
+  canUseUpscaleWorkflow,
 }: {
   projectId: string;
   projects: Project[];
@@ -61,8 +63,10 @@ export function useGalleryState({
   pushToast: (message: string, tone?: ToastItem['tone']) => void;
   onLoadedAgainJob: (job: GpuJob) => void;
   onUseReference: (asset: GalleryAsset) => void;
+  onUseUpscale?: (asset: GalleryAsset) => void;
   onUseReverseFile?: (file: File, label?: string) => void;
   checkReferenceWorkflowSupport?: () => ReferenceWorkflowSupport;
+  canUseUpscaleWorkflow?: () => boolean;
 }) {
   const [gallerySource, setGallerySource] = useState<GallerySource>('studio');
   const [galleryProjectFilter, setGalleryProjectFilter] = useState('');
@@ -370,6 +374,36 @@ export function useGalleryState({
     }
   }
 
+  async function upscaleNativeOutput(asset: NativeOutputAsset) {
+    if (nativeImageAction) return;
+    if (!isReversibleImageMime(asset.mime)) {
+      pushToast('当前原生作品不是可超分的图片格式', 'warning');
+      return;
+    }
+    if (canUseUpscaleWorkflow && !canUseUpscaleWorkflow()) {
+      pushToast('尚未启用超分/精修工作流，请先在「工作流」页启用内置超分模板。', 'warning');
+      return;
+    }
+    if (!projectId) {
+      pushToast('请先选择一个项目', 'error');
+      return;
+    }
+    if (!onUseUpscale) return;
+    setNativeImageAction('upscale');
+    setGalleryError('');
+    try {
+      const imported = await importNativeOutputAsReference(asset.id, projectId);
+      closeViewers();
+      onUseUpscale(imported);
+    } catch (cause) {
+      const msg = `导入超分原图失败：${apiMessage(cause)}`;
+      setGalleryError(msg);
+      pushToast(msg, 'error');
+    } finally {
+      setNativeImageAction(null);
+    }
+  }
+
   async function reverseNativeOutput(asset: NativeOutputAsset) {
     if (nativeImageAction) return;
     if (!isReversibleImageMime(asset.mime)) {
@@ -575,6 +609,7 @@ export function useGalleryState({
     batchDownloadStudio,
     favoriteNative,
     importNativeRef,
+    upscaleNativeOutput,
     reverseNativeOutput,
     removeNative,
     batchRemoveNative,

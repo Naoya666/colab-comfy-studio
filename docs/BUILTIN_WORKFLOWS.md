@@ -1,8 +1,8 @@
 # 内置工作流说明
 
-仓库里自带了 4 套已经调好参数和节点连接的真实工作流模板（位于 `api/app/gpu/templates/builtin/`）。你可以直接拿来用，不用自己从零拼 ComfyUI 节点。
+仓库里自带了 8 套已经调好参数和节点连接的真实工作流模板（位于 `api/app/gpu/templates/builtin/`）。你可以直接拿来用，不用自己从零拼 ComfyUI 节点。
 
-## 1. 包含哪 4 套工作流？
+## 1. 包含哪 8 套工作流？
 
 | 模板文件 | 工作流名称 | 版本 | 推荐显卡 | 特点说明 |
 |---|---|---|---|---|
@@ -11,6 +11,9 @@
 | `moss-image-sft-t2i-1.0.0.json` | MOSS 单图 | 1.0.0 | T4 | OpenMOSS SFT (int8) 标准文生图 |
 | `minimax-h3-i2v-1.1.0.json` | MiniMax H3 首尾帧视频 | 1.1.0 | L4 | 上传首帧（可加尾帧）生成带原生声音的短视频，挂了 8 步加速 LoRA |
 | `minimax-h3-ref2v-1.4.0.json` | MiniMax H3 多参考图视频 | 1.4.0 | L4 | 最多垫 6 张参考图锁角色/画风生成有声视频，功能最全（见下） |
+| `upscale-fast-1.0.0.json` | 极速像素超分（写实 / 二次元） | 1.0.0 | T4 | 4 款公开 `.safetensors` 超分模型（`4x-UltraSharp` / `RealESRGAN_x4plus` / `4xNomos8kSC` / 二次元专用 `4x-AnimeSharp`）按需下载，支持 1x–4x 倍率或锁定 2K–6K 最长边，默认无损原图直传 |
+| `moss-image-refine-1.0.0.json` | MOSS-Image AI 超分精修 | 1.0.0 | L4（可升 A100） | 复用内置 MOSS-Image SFT（int8）权重 + 可选写实/二次元前置超分 + 分块 VAE + LAB 锁色，通过总像素（0.5–16 MP）灵活适配 L4/A100 |
+| `seedvr2-upscale-1.0.0.json` | SeedVR2 扩散超分修复（免提示词） | 1.0.0 | L4（3B 可用 T4，7B 推荐 L4/A100） | ComfyUI v0.46 原生核心节点单步扩散修复，支持 `3B` / `7B` / `7B Sharp` 按需下载与 1x–4x / 2K–4K 灵活输出 |
 
 ### Krea2 胶片精修：为什么内置只带 4 个 LoRA
 
