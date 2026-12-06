@@ -5,7 +5,6 @@ import io
 from pathlib import Path
 
 import pytest
-from PIL import Image
 from app.common import APIError
 from app.config import settings
 from app.db import Store
@@ -14,7 +13,9 @@ from app.gpu.repository import Repository
 from app.main import app as studio_app
 from app.storage import save_asset
 from app.studio_sessions import issue_studio_session
+from PIL import Image
 from starlette.testclient import TestClient
+
 
 def _make_png_bytes() -> bytes:
     buf = io.BytesIO()
