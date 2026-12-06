@@ -104,11 +104,33 @@ _HINT_LOADER_RE = re.compile(
 )
 _NON_MODEL_NODE_TYPES = {
     "LoadImage", "LoadVideo", "LoadAudio", "LoadImageMask", "LoadImageOutput",
+    "LoadLatent", "LoadText", "LoadTextFile",
     "SaveImage", "PreviewImage", "SaveAnimatedWEBP", "SaveAnimatedPNG", "SaveVideo",
     "CLIPTextEncode", "CLIPTextEncodeSDXL", "CLIPTextEncodeFlux",
     "PrimitiveNode", "Note", "MarkdownNote", "Reroute",
     "VHS_LoadVideo", "VHS_LoadVideoPath", "VHS_LoadAudio", "VHS_LoadAudioUpload", "VHS_VideoCombine",
+    "LoraTagsToHashMetadata", "TriggerWord Toggle (LoraManager)",
+    "LoraInfo (LoraManager)", "Lora Text (LoraManager)",
 }
+_NON_LOADER_UTILITY_RE = re.compile(r"(?:trigger\s*word|metadata|download|payload|upload|reload)", re.I)
+_CIVITAI_AIR_RE = re.compile(r"urn:air:([a-z0-9._-]+):([a-z0-9._-]+):civitai:(\d+)@(\d+)", re.I)
+_AIR_MODEL_TYPE_MAP = {
+    "checkpoint": "checkpoints",
+    "lora": "loras",
+    "locon": "loras",
+    "lycoris": "loras",
+    "dora": "loras",
+    "vae": "vae",
+    "embedding": "embeddings",
+    "textualinversion": "embeddings",
+    "controlnet": "controlnet",
+    "upscaler": "upscale_models",
+    "unet": "diffusion_models",
+    "diffusion": "diffusion_models",
+    "clip": "text_encoders",
+    "clip_vision": "clip_vision",
+}
+_HEX_HASH_PREFIX_RE = re.compile(r"\b([0-9a-f]{8,64})\b", re.I)
 _IGNORED_REFS = {"none", "none.safetensors", "disabled", ""}
 
 
@@ -709,7 +731,13 @@ def scan(workflow, *, node_types=None, include_hints=False):
                     for name in re.findall(r"\bembedding:([^\s,():]+)", inputs[field]):
                         append(node_id, node_type, field, name, "embeddings", not bypassed, embedding=True)
         # Unknown loaders remain visible without treating arbitrary strings as filenames.
-        if not rule and node_type and re.search(r"(load|lora)", node_type, re.I) and node_type not in {"LoadImage", "LoadVideo"}:
+        if (
+            not rule
+            and node_type
+            and re.search(r"(load|lora)", node_type, re.I)
+            and node_type not in _NON_MODEL_NODE_TYPES
+            and not ("loader" not in node_type.lower() and _NON_LOADER_UTILITY_RE.search(node_type))
+        ):
             append(node_id, node_type, "?", "需补充节点识别规则", "unknown", not bypassed, status="manual_review")
     # ComfyUI publishes top-level model metadata and node templates can provide it per node.
     global_hints = visual.get("models", []) if isinstance(visual, dict) else []
@@ -1012,35 +1040,271 @@ def _normalize_inspect_payload(payload):
     return normalized, fmt, node_count, warnings
 
 
+def _unique_ready_filename_candidate(dep, by_id):
+    """Return a single unambiguous ready model for a filename/stem match, deduplicating physical copies."""
+    if dep.get("status") != "needs_confirmation":
+        return None, False
+    ready_cands = [
+        by_id[cid]
+        for cid in (dep.get("candidates") or ())
+        if cid in by_id and by_id[cid].get("state") == "ready"
+    ]
+    if not ready_cands:
+        return None, False
+    if len(ready_cands) == 1:
+        return ready_cands[0], False
+    physical_keys = {
+        (
+            str(c.get("drive_file_id") or "").strip(),
+            str(c.get("sha256") or "").strip().lower(),
+        )
+        for c in ready_cands
+    }
+    if len(physical_keys) == 1:
+        drive_id_val, sha_val = next(iter(physical_keys))
+        if drive_id_val and sha_val:
+            ref_norm = str(dep.get("reference") or "").replace("\\", "/")
+            ready_cands.sort(
+                key=lambda c: (
+                    0 if (c.get("relative_path") or c.get("filename")) == ref_norm else 1,
+                    str(c.get("id") or ""),
+                )
+            )
+            return ready_cands[0], False
+    return None, True
+
+
+def _extract_civitai_air_hints(normalized):
+    """Conservatively scan workflow node inputs/widgets for embedded Civitai AIR URNs."""
+    graph = normalized.get("api_graph") or (normalized.get("image_extraction") or {}).get("prompt") or {}
+    visual = (normalized.get("image_extraction") or {}).get("workflow") or normalized.get("editable_graph") or {}
+    hints = []
+    seen = set()
+
+    def _add_match(node_id, node_type, m, *, label=None, hash_prefix=None):
+        ecosystem = m.group(1).lower()
+        air_type = m.group(2).lower()
+        model_id = m.group(3)
+        version_id = m.group(4)
+        urn = m.group(0)
+        url = f"https://civitai.com/models/{model_id}?modelVersionId={version_id}"
+        model_type = _AIR_MODEL_TYPE_MAP.get(air_type, "unknown")
+        clean_label = label.strip().strip("\"'` ") if isinstance(label, str) and label.strip() else None
+        key = (node_id, urn.lower(), (clean_label or "").lower())
+        if key in seen or len(hints) >= 128:
+            return
+        seen.add(key)
+        entry = {
+            "urn": urn,
+            "ecosystem": ecosystem,
+            "air_type": air_type,
+            "model_type": model_type,
+            "model_id": int(model_id),
+            "version_id": int(version_id),
+            "url": url,
+            "node_id": str(node_id),
+            "node_type": str(node_type or ""),
+        }
+        if clean_label:
+            entry["label"] = clean_label
+        if hash_prefix:
+            entry["hash_prefix"] = hash_prefix.lower()
+        hints.append(entry)
+
+    def _scan_text(node_id, node_type, text, *, key_label=None):
+        if not isinstance(text, str) or "urn:air:" not in text.lower():
+            return
+        stripped = text.strip()
+        if stripped.startswith(("{", "[")) and len(stripped) <= 200_000:
+            try:
+                parsed = json.loads(stripped)
+            except ValueError:
+                parsed = None
+            if isinstance(parsed, (dict, list)):
+                _walk(node_id, node_type, parsed, depth=1)
+                return
+        for line in text.splitlines():
+            if "urn:air:" not in line.lower():
+                continue
+            for m in _CIVITAI_AIR_RE.finditer(line):
+                before = line[: m.start()].strip()
+                label = key_label
+                hash_prefix = None
+                if before:
+                    # Handle formats like `"name: urn:air:..."`, `"name (hash): urn:air:..."`, `"name, hash, urn:air:..."`
+                    segment = before.rsplit(",", 1)[-1].strip()
+                    if ":" in segment:
+                        cand_label = segment.split(":", 1)[0].strip().strip("\"'")
+                        if cand_label and cand_label.lower() not in {"air", "urn", "civitai", "model", "lora"}:
+                            label = cand_label
+                    elif not label and len(segment) <= 160 and not segment.lower().startswith(("http://", "https://")):
+                        cand_label = segment.rstrip(":=- ").strip("\"'")
+                        if cand_label and cand_label.lower() not in {"air", "urn", "civitai"}:
+                            label = cand_label
+                    hmatch = _HEX_HASH_PREFIX_RE.search(before)
+                    if hmatch:
+                        hash_prefix = hmatch.group(1)
+                _add_match(node_id, node_type, m, label=label, hash_prefix=hash_prefix)
+
+    def _walk(node_id, node_type, value, *, key_label=None, depth=0):
+        if depth > 6 or len(hints) >= 128:
+            return
+        if isinstance(value, str):
+            _scan_text(node_id, node_type, value, key_label=key_label)
+        elif isinstance(value, list):
+            for item in value[:128]:
+                _walk(node_id, node_type, item, key_label=key_label, depth=depth + 1)
+        elif isinstance(value, dict):
+            dict_label = None
+            for lk in ("name", "filename", "lora", "model", "model_name", "ckpt_name"):
+                if isinstance(value.get(lk), str) and value[lk].strip():
+                    dict_label = value[lk].strip()
+                    break
+            dict_hash = None
+            for hk in ("sha256", "hash", "autov2", "auto_v2"):
+                if isinstance(value.get(hk), str) and _HEX_HASH_PREFIX_RE.fullmatch(value[hk].strip()):
+                    dict_hash = value[hk].strip()
+                    break
+            for k, v in list(value.items())[:128]:
+                k_str = str(k)
+                inferred_label = dict_label or (
+                    k_str
+                    if k_str.lower() not in {"air", "urn", "text", "value", "metadata", "extra", "additional_hashes", "hashes"}
+                    else key_label
+                )
+                if isinstance(v, str):
+                    exact_air = _CIVITAI_AIR_RE.fullmatch(v.strip())
+                    if exact_air:
+                        _add_match(node_id, node_type, exact_air, label=inferred_label, hash_prefix=dict_hash)
+                        continue
+                _walk(node_id, node_type, v, key_label=inferred_label, depth=depth + 1)
+
+    if isinstance(graph, dict):
+        for node_id, node in graph.items():
+            if isinstance(node, dict):
+                _walk(str(node_id), node.get("class_type"), node.get("inputs") or {})
+    if isinstance(visual, dict) and isinstance(visual.get("nodes"), list):
+        for node in visual.get("nodes") or ():
+            if isinstance(node, dict) and "id" in node:
+                _walk(str(node["id"]), node.get("type"), node.get("widgets_values"))
+                _walk(str(node["id"]), node.get("type"), node.get("properties"))
+    return hints
+
+
+def _attach_civitai_air_hints(dependencies, air_hints):
+    """Attach unambiguous Civitai AIR URLs as source_hint on dependencies lacking one."""
+    if not air_hints:
+        return
+    single_slot_types = {"checkpoints", "vae", "diffusion_models"}
+    for dep in dependencies:
+        if dep.get("status") == "manual_review" or dep.get("source_hint"):
+            continue
+        ref_name = PurePosixPath(str(dep.get("reference") or "")).name.lower()
+        ref_stem = _strip_weight_ext(ref_name).lower()
+        dep_type = dep.get("model_type")
+
+        # Tier 1: paired label matches dependency filename or stem with compatible model_type.
+        label_matches = []
+        for h in air_hints:
+            if not _type_compatible(dep_type, h["model_type"]) and h["model_type"] != "unknown":
+                continue
+            lbl = (h.get("label") or "").strip().lower()
+            if not lbl:
+                continue
+            lbl_name = PurePosixPath(lbl.replace("\\", "/")).name
+            lbl_stem = _strip_weight_ext(lbl_name).lower()
+            if lbl_name == ref_name or (ref_stem and lbl_stem == ref_stem):
+                label_matches.append(h)
+        urls = {h["url"] for h in label_matches}
+        if len(urls) == 1:
+            chosen = label_matches[0]
+            dep["source_hint"] = chosen["url"]
+            dep["air_urn"] = chosen["urn"]
+            dep["source_hint_via"] = "civitai_air"
+            continue
+
+        # Tier 2: AIR present on the exact same node with matching model_type.
+        same_node = [
+            h for h in air_hints
+            if h["node_id"] == str(dep.get("node_id")) and _type_compatible(dep_type, h["model_type"])
+        ]
+        if len({h["url"] for h in same_node}) == 1:
+            chosen = same_node[0]
+            dep["source_hint"] = chosen["url"]
+            dep["air_urn"] = chosen["urn"]
+            dep["source_hint_via"] = "civitai_air"
+            continue
+
+        # Tier 3: single-slot model type (checkpoint/vae/diffusion_models) with exactly 1 dep and 1 unique AIR URL.
+        if dep_type in single_slot_types:
+            same_type_deps = [
+                d for d in dependencies
+                if d.get("status") != "manual_review" and d.get("required", True) and d.get("model_type") == dep_type
+            ]
+            same_type_hints = [h for h in air_hints if h["model_type"] == dep_type]
+            if len(same_type_deps) == 1 and len({h["url"] for h in same_type_hints}) == 1:
+                chosen = same_type_hints[0]
+                dep["source_hint"] = chosen["url"]
+                dep["air_urn"] = chosen["urn"]
+                dep["source_hint_via"] = "civitai_air"
+
+
 def inspect_workflow(payload, models, *, node_types=None):
     """Stateless dependency inspection for the Model Library without creating any workflow draft."""
     normalized, fmt, node_count, warnings = _normalize_inspect_payload(payload)
     scanned = scan(normalized, node_types=node_types, include_hints=True)
     matched = match(scanned, models)
+    air_hints = _extract_civitai_air_hints(normalized)
+    by_id = {m["id"]: m for m in models if isinstance(m, dict) and m.get("id")}
     for dep in matched:
         dep.setdefault("detected_via", "rule")
         if not dep.get("source_hint"):
             derived = source_url_of(dep)
             if derived:
                 dep["source_hint"] = derived
+        if dep["status"] == "matched":
+            dep["match_kind"] = "identity"
+        elif dep["status"] == "needs_confirmation":
+            unique_ready, is_ambiguous = _unique_ready_filename_candidate(dep, by_id)
+            if unique_ready is not None:
+                dep["match_kind"] = "exact_filename"
+                dep["resolved_candidate"] = {
+                    "id": unique_ready.get("id"),
+                    "filename": unique_ready.get("filename"),
+                    "model_type": unique_ready.get("model_type"),
+                    "size": unique_ready.get("size"),
+                }
+            elif is_ambiguous:
+                dep["match_kind"] = "ambiguous_filename"
+    _attach_civitai_air_hints(matched, air_hints)
     in_progress_states = {"pending", "resolving", "downloading", "verifying", "uploading"}
     ready_count = sum(1 for d in matched if d["status"] == "matched")
+    ready_by_filename_count = sum(
+        1 for d in matched if d["status"] == "needs_confirmation" and d.get("match_kind") == "exact_filename"
+    )
     in_progress_count = sum(1 for d in matched if d["status"] in in_progress_states)
     needs_confirm_count = sum(1 for d in matched if d["status"] == "needs_confirmation")
     unresolved_count = sum(1 for d in matched if d["status"] == "unresolved")
     manual_review_count = sum(1 for d in matched if d["status"] == "manual_review")
     with_source_count = sum(1 for d in matched if bool(d.get("source_hint")))
     optional_count = sum(1 for d in matched if not d.get("required", True) or d.get("disabled"))
-    complete = all(not d.get("required", True) or d.get("disabled") or d["status"] == "matched" for d in matched)
-    return {
-        "format": fmt,
-        "node_count": node_count,
-        "dependencies": matched,
-        "models_ready": complete,
-        "warnings": warnings,
+    complete_strict = all(not d.get("required", True) or d.get("disabled") or d["status"] == "matched" for d in matched)
+    complete_by_filename = all(
+        not d.get("required", True)
+        or d.get("disabled")
+        or d["status"] == "matched"
+        or (d["status"] == "needs_confirmation" and d.get("match_kind") == "exact_filename")
+        for d in matched
+    )
+    result = {
+        "models_ready": complete_by_filename,
+        "models_ready_strict": complete_strict,
+        "models_ready_by_filename": complete_by_filename,
         "summary": {
             "total": len(matched),
             "ready": ready_count,
+            "ready_by_filename": ready_by_filename_count,
+            "ready_effective": ready_count + ready_by_filename_count,
             "in_progress": in_progress_count,
             "needs_confirmation": needs_confirm_count,
             "unresolved": unresolved_count,
@@ -1048,7 +1312,14 @@ def inspect_workflow(payload, models, *, node_types=None):
             "with_source_hint": with_source_count,
             "optional": optional_count,
         },
+        "format": fmt,
+        "node_count": node_count,
+        "warnings": warnings,
+        "dependencies": matched,
     }
+    if air_hints:
+        result["civitai_air_hints"] = air_hints
+    return result
 
 
 def bind(dep, model, *, confirm_unknown=False, strengths=None, disabled=False):

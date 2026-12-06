@@ -24,17 +24,17 @@ Drive the entire workflow onboarding lifecycle over HTTPS using `uv run ccs ...`
 
 Use this milestone whenever a workflow arrives with model/LoRA filenames that lack verified download URLs or may already exist in the Model Library.
 
-1. Run inspection and fuzzy deduplication against the Studio Model Library:
+1. Run inspection and fuzzy deduplication against the Studio Model Library (use `--summary` for compact output; automatically detects embedded Civitai AIR URNs and unique ready filename matches):
    ```bash
-   uv run ccs models inspect <workflow.json-or-url>
+   uv run ccs models inspect <workflow.json-or-url> --summary
    ```
-2. Examine `dedupe_report`:
-   - `ready_exact`: Already in library and ready to reuse.
+2. Examine `summary` / `dedupe_report`:
+   - `ready_exact`: Already in library and ready to reuse (`match_kind`: `identity` or `exact_filename`).
    - `suspected_duplicates`: Missing by exact name, but `near_duplicates` shows likely same-model files already in library (different filename/quantization).
-   - `missing_with_hint`: Missing, workflow already embeds a source hint.
+   - `missing_with_hint`: Missing, workflow already embeds a source hint (including Civitai AIR URNs).
    - `missing_no_source`: Missing with no embedded URL (common for LoRAs or community checkpoints).
 3. For missing items without a verified link:
-   - Query the library directly when needed via `uv run ccs models list [--type <type>] [--q <keyword>] [--state ready|pending|failed]`.
+   - Query the library directly when needed via `uv run ccs models list --summary [--type <type>] [--q <keyword>] [--state ready|pending|failed]`.
    - Search via `uv run ccs models search "<query>"` (Hugging Face / Civitai) and/or web search.
    - Verify every candidate link with `uv run ccs models resolve "<url>"` to confirm exact filename, file size, and non-dead download URL.
    - Never fabricate a URL for private/author-trained LoRAs that cannot be found.
@@ -50,9 +50,14 @@ Use this milestone whenever a workflow arrives with model/LoRA filenames that la
 
 After the user confirms which items to ingest/remap:
 
-1. Ingest each confirmed model (`models add` automatically calls `/prepare` to enqueue the download and streams `bytes/total/speed` from `/tasks` when `--wait` is passed; no GPU allocated):
+1. Ingest confirmed model(s) (`models add` automatically calls `/prepare` to enqueue downloads and streams progress when `--wait` is passed; no GPU allocated):
    ```bash
+   # Single model:
    uv run ccs models add --url "<url>" --type <checkpoints|diffusion_models|loras|vae|text_encoders|...> [--filename "<name>"] --wait
+   # Batch concurrent ingestion (repeatable --url or JSON list of {url, type, filename?, sha256?}):
+   uv run ccs models add --from-json ./tmp-onboarding/models-to-add.json --wait
+   # Or enqueue without --wait, then wait concurrently on all IDs / active models:
+   uv run ccs models wait <id1> <id2>    # or: uv run ccs models wait --all-active
    ```
    - To retry or resume preparation on an existing model ID: `uv run ccs models prepare <model_id> --wait`
    - To inspect or cancel active transfer tasks: `uv run ccs models tasks` / `uv run ccs models cancel-task <task_id>`
@@ -65,7 +70,7 @@ After the user confirms which items to ingest/remap:
 
 Always validate the workflow in Native ComfyUI first before attempting Creation Mode adaptation.
 
-1. Check if Native ComfyUI is already ready (`uv run ccs native status`). If not, confirm GPU spec with the user and start it:
+1. Check if Native ComfyUI is already ready (`uv run ccs native status`; compact by default, pass `--events` or `--full` for history). If not, confirm GPU spec with the user and start it:
    ```bash
    uv run ccs native start --gpu L4 --storage local --wait
    ```
@@ -89,10 +94,10 @@ Always validate the workflow in Native ComfyUI first before attempting Creation 
      uv run ccs native queue
      uv run ccs native object-info --node KSampler --node "Image Saver"
      ```
-   - To deliver or update a ComfyUI sidebar canvas workflow on Drive and verify its readback SHA-256:
+   - To deliver or update a ComfyUI sidebar canvas workflow on Drive and verify readback (`verified: true` / `readback.json_equal: true`; pass `--sync-local` if you also want canonicalized formatting written back to the local file for exact byte SHA-256 parity):
      ```bash
      uv run ccs native workflows list --refresh
-     uv run ccs native workflows push <canvas.json> --name <name>.json --overwrite
+     uv run ccs native workflows push <canvas.json> --name <name>.json --overwrite [--sync-local]
      uv run ccs native workflows pull <name>.json -o ./tmp-onboarding/readback.json
      ```
    - Note: `ccs native-api settings` redacts `path_code` and tokenized URLs by default; pass `--show-secrets` only when the user explicitly requests the raw URL.
@@ -101,14 +106,14 @@ Always validate the workflow in Native ComfyUI first before attempting Creation 
    uv run ccs native-api template <workflow-api.json> -o ./tmp-onboarding/<name>-native-st.json
    ```
    - Review `template_bindings`, `warnings`, `live_nodes`, and `model_inspection`.
-   - If the user uses `approved` mode on a key or weak channel, verify compatibility:
+   - If the user uses `approved` mode on a key or weak channel, verify compatibility (pass `--summary` for compact output):
      ```bash
-     uv run ccs native-api check ./tmp-onboarding/<name>-native-st.json --key-id <key_id>
+     uv run ccs native-api check ./tmp-onboarding/<name>-native-st.json --key-id <key_id> --summary
      # or --weak
      ```
-5. End-to-end test the Native Relay SillyTavern template through `/comfy/native`:
+5. End-to-end test the Native Relay SillyTavern template through `/comfy/native` (output JSON directly includes `elapsed_seconds` and each image's `width`, `height`, `bytes`, `sha256`; pass `--nl "<text>"` for dual-prompt templates using `%nl%` as a second text channel):
    ```bash
-   uv run ccs native-api test ./tmp-onboarding/<name>-native-st.json --seed 42 --out ./tmp-onboarding/native-api-test
+   uv run ccs native-api test ./tmp-onboarding/<name>-native-st.json --seed 42 [--nl "<natural language>"] --out ./tmp-onboarding/native-api-test
    ```
    - Visually confirm the test output. At this point, the Native Relay SillyTavern API workflow is ready to deliver!
 

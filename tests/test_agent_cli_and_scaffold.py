@@ -1549,3 +1549,528 @@ def test_wait_job_returns_completion_that_races_with_max_attempts_cancel(monkeyp
             terminal = {"id": "job-1", "state": state}
             monkeypatch.setattr(client, "cancel_job", lambda _: terminal)
             assert client.wait_job("job-1", timeout=1, max_attempts=2) == terminal
+
+
+def test_model_inspect_exact_filename_ready_non_loader_whitelist_civitai_air_and_native_api_check(
+    monkeypatch, tmp_path
+):
+    from app.gpu import model_dependencies as deps
+
+    store, repo, auth = _setup_app(monkeypatch, tmp_path)
+    ckpt_row = repo.create(
+        "model_library",
+        "owner",
+        {
+            "filename": "my_model_fp8.safetensors",
+            "model_type": "checkpoints",
+            "state": "ready",
+            "sha256": SAMPLE_SHA,
+            "size": 4_000_000_000,
+            "drive_file_id": SAMPLE_DRIVE_ID,
+            "source": "huggingface",
+        },
+    )
+    lora_row = repo.create(
+        "model_library",
+        "owner",
+        {
+            "filename": "style_helper_v1.safetensors",
+            "model_type": "loras",
+            "state": "ready",
+            "sha256": "c" * 64,
+            "size": 150_000_000,
+            "drive_file_id": "1CcCcCcCcCcCcCcCcCcCcCcCcCcCcCcCc",
+            "source": "civitai",
+        },
+    )
+    graph, info = _sample_comfy_graph_and_info()
+    # Add LoraManager loader (stem match), non-loader metadata/trigger helper nodes, and LoadAudio.
+    graph["10"] = {
+        "class_type": "Lora Loader (LoraManager)",
+        "inputs": {"text": "<lora:style_helper_v1:0.8:0.8>"},
+    }
+    graph["11"] = {
+        "class_type": "LoraTagsToHashMetadata",
+        "inputs": {"text": "style_helper_v1: urn:air:sdxl:lora:civitai:12345@67890"},
+    }
+    graph["12"] = {
+        "class_type": "TriggerWord Toggle (LoraManager)",
+        "inputs": {"trigger_words": "masterpiece"},
+    }
+    graph["13"] = {
+        "class_type": "LoadAudio",
+        "inputs": {"audio": "sample.wav"},
+    }
+
+    inspected = deps.inspect_workflow(graph, [ckpt_row, lora_row])
+    assert inspected["models_ready"] is True
+    assert inspected["models_ready_by_filename"] is True
+    assert inspected["models_ready_strict"] is False
+    assert inspected["summary"]["manual_review"] == 0
+    assert inspected["summary"]["ready_by_filename"] == 2
+    assert inspected["summary"]["ready_effective"] == 2
+    assert all(d["status"] == "needs_confirmation" and d["match_kind"] == "exact_filename" for d in inspected["dependencies"])
+    # Check ordering: summary / models_ready appear before dependencies.
+    keys = list(inspected.keys())
+    assert keys.index("models_ready") < keys.index("dependencies")
+    assert keys.index("summary") < keys.index("dependencies")
+    assert inspected["civitai_air_hints"][0]["url"] == "https://civitai.com/models/12345?modelVersionId=67890"
+
+    # Real unknown model loader must still trigger manual_review.
+    graph_with_unknown = {**graph, "14": {"class_type": "CustomMysteryModelLoader", "inputs": {"foo": "bar"}}}
+    inspected_unknown = deps.inspect_workflow(graph_with_unknown, [ckpt_row, lora_row])
+    assert inspected_unknown["summary"]["manual_review"] == 1
+    assert inspected_unknown["models_ready"] is False
+
+    # Missing LoRA with paired Civitai AIR hint in Image Saver / metadata populates source_hint.
+    graph_air = {
+        "1": {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": "missing_ckpt.safetensors"}},
+        "2": {"class_type": "LoraLoader", "inputs": {"lora_name": "missing_lora_v2.safetensors", "strength_model": 0.7, "strength_clip": 0.7}},
+        "64": {
+            "class_type": "Image Saver",
+            "inputs": {
+                "additional_hashes": (
+                    "missing_ckpt.safetensors: urn:air:sdxl:checkpoint:civitai:11111@22222\n"
+                    "missing_lora_v2: urn:air:sdxl:lora:civitai:33333@44444"
+                )
+            },
+        },
+    }
+    inspected_air = deps.inspect_workflow(graph_air, [])
+    by_ref = {d["reference"]: d for d in inspected_air["dependencies"]}
+    assert by_ref["missing_ckpt.safetensors"]["source_hint"] == "https://civitai.com/models/11111?modelVersionId=22222"
+    assert by_ref["missing_ckpt.safetensors"]["source_hint_via"] == "civitai_air"
+    assert by_ref["missing_lora_v2.safetensors"]["source_hint"] == "https://civitai.com/models/33333?modelVersionId=44444"
+    assert inspected_air["summary"]["with_source_hint"] == 2
+
+    # Ambiguous distinct physical copies must remain NOT ready.
+    dup_ckpt = {
+        "id": "dup-ckpt-2",
+        "filename": "my_model_fp8.safetensors",
+        "model_type": "checkpoints",
+        "state": "ready",
+        "sha256": "d" * 64,
+        "size": 4_100_000_000,
+        "drive_file_id": "2DdDdDdDdDdDdDdDdDdDdDdDdDdDdDdDd",
+    }
+    inspected_ambig = deps.inspect_workflow(graph, [ckpt_row, dup_ckpt, lora_row])
+    assert inspected_ambig["models_ready"] is False
+    ckpt_dep = next(d for d in inspected_ambig["dependencies"] if d["reference"] == "my_model_fp8.safetensors")
+    assert ckpt_dep["match_kind"] == "ambiguous_filename"
+
+    # native-api check should NOT emit false model-not-ready warning when all models uniquely match ready records.
+    with TestClient(app) as client:
+        st_graph = copy.deepcopy(graph)
+        st_graph["2"]["inputs"]["text"] = "%prompt%"
+        chk = client.post(
+            "/api/gpu/native/api-check",
+            headers=auth,
+            json={"workflow": st_graph, "check_live_nodes": False},
+        )
+        assert chk.status_code == 200, chk.text
+        data = chk.json()["data"]
+        assert data["models_ready"] is True
+        assert not any("模型库就绪" in w for w in data["warnings"])
+        # Verify GET /api/gpu/model-library puts statistics first.
+        ml_resp = client.get("/api/gpu/model-library", headers=auth)
+        assert ml_resp.status_code == 200
+        assert list(ml_resp.json()["data"].keys())[0] == "statistics"
+
+
+def test_cli_ergonomics_summary_events_nl_output_meta_aliases_sync_local_and_batch_models(tmp_path, capsys):
+    import hashlib
+    import io
+
+    import httpx
+    from PIL import Image
+
+    buf = io.BytesIO()
+    Image.new("RGB", (64, 48), color=(12, 34, 56)).save(buf, format="PNG")
+    real_png = buf.getvalue()
+    real_png_sha = hashlib.sha256(real_png).hexdigest()
+
+    state: dict = {
+        "submitted_native_prompts": [],
+        "submitted_creation_prompts": [],
+        "added_models": [],
+        "prepared_ids": [],
+        "model_polls": {},
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        raw_path = request.url.raw_path.decode("ascii")
+
+        if path == "/api/gpu/native/status" and request.method == "GET":
+            return httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "ready": True,
+                        "state": "running",
+                        "stage": "running",
+                        "instance_id": "inst-1",
+                        "timeouts": {"defaults": {"retain_idle_minutes": 30}},
+                        "model_storage_defaults": {"model_storage_mode": "local"},
+                        "native_ssh_account_eligibility": {"acc-1": {"eligible": True}},
+                        "timing_details": {"boot": {"seconds": 12}},
+                        "events": [
+                            {"message": "newest event", "state": "running", "created_at": "2026-12-06T10:01:00Z"},
+                            {"message": "older event", "state": "allocating", "created_at": "2026-12-06T10:00:00Z"},
+                        ],
+                    },
+                    "error": None,
+                },
+            )
+
+        if path == "/api/gpu/model-library" and request.method == "GET":
+            return httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "items": [
+                            {
+                                "id": "m-ready",
+                                "filename": "m1.safetensors",
+                                "model_type": "checkpoints",
+                                "state": "ready",
+                                "size": 1000,
+                                "architecture": "SDXL",
+                                "source": "huggingface",
+                                "source_identity": {"repo_id": "org/repo"},
+                            },
+                            {
+                                "id": "m-active",
+                                "filename": "m2.safetensors",
+                                "model_type": "loras",
+                                "state": "downloading",
+                                "size": 500,
+                                "architecture": "SDXL",
+                                "source": "civitai",
+                            },
+                        ],
+                        "types": {"checkpoints": "checkpoints"},
+                        "statistics": {"count": 2, "bytes": 1500},
+                    },
+                    "error": None,
+                },
+            )
+
+        if path == "/api/gpu/model-library/inspect-workflow" and request.method == "POST":
+            return httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "models_ready": False,
+                        "models_ready_strict": False,
+                        "models_ready_by_filename": False,
+                        "summary": {"total": 2, "ready": 0, "ready_by_filename": 1, "ready_effective": 1, "unresolved": 1},
+                        "format": "api",
+                        "node_count": 3,
+                        "warnings": [],
+                        "civitai_air_hints": [{"urn": "urn:air:sdxl:lora:civitai:99@100", "url": "https://civitai.com/models/99?modelVersionId=100"}],
+                        "dependencies": [
+                            {
+                                "id": "d1",
+                                "node_id": "1",
+                                "node_type": "CheckpointLoaderSimple",
+                                "field": "ckpt_name",
+                                "reference": "m1.safetensors",
+                                "model_type": "checkpoints",
+                                "required": True,
+                                "status": "needs_confirmation",
+                                "match_kind": "exact_filename",
+                                "candidates": ["m-ready"],
+                            },
+                            {
+                                "id": "d2",
+                                "node_id": "2",
+                                "node_type": "LoraLoader",
+                                "field": "lora_name",
+                                "reference": "missing.safetensors",
+                                "model_type": "loras",
+                                "required": True,
+                                "status": "unresolved",
+                                "source_hint": "https://civitai.com/models/99?modelVersionId=100",
+                                "air_urn": "urn:air:sdxl:lora:civitai:99@100",
+                            },
+                        ],
+                    },
+                    "error": None,
+                },
+            )
+
+        if path == "/api/gpu/native/api-check" and request.method == "POST":
+            return httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "ok": True,
+                        "valid_graph": True,
+                        "node_count": 2,
+                        "warnings": [],
+                        "known_markers": ["%prompt%", "%nl%"],
+                        "unknown_markers": [],
+                        "approved_check": {"checked": False, "matched": None},
+                        "live_nodes": {"checked": False, "missing_classes": [], "ready": False},
+                        "models_ready": True,
+                        "model_summary": {"total": 1, "ready_by_filename": 1, "ready_effective": 1},
+                        "markers": [{"path": "1.inputs.text", "marker": "%prompt%"}],
+                        "model_inspection": {
+                            "models_ready": True,
+                            "models_ready_strict": False,
+                            "summary": {"total": 1, "ready_by_filename": 1, "ready_effective": 1},
+                            "dependencies": [
+                                {
+                                    "node_id": "1",
+                                    "reference": "m1.safetensors",
+                                    "required": True,
+                                    "status": "needs_confirmation",
+                                    "match_kind": "exact_filename",
+                                }
+                            ],
+                        },
+                    },
+                    "error": None,
+                },
+            )
+
+        if path == "/api/gpu/model-library/resolve" and request.method == "POST":
+            url = json.loads(request.content)["url"]
+            fname = url.rsplit("/", 1)[-1]
+            return httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "files": [
+                            {
+                                "filename": fname,
+                                "download_url": url,
+                                "source_url": url,
+                                "source": "huggingface",
+                                "model_type": "loras",
+                            }
+                        ]
+                    },
+                    "error": None,
+                },
+            )
+
+        if path == "/api/gpu/model-library" and request.method == "POST":
+            body = json.loads(request.content)
+            idx = len(state["added_models"]) + 1
+            mid = f"batch-mod-{idx}"
+            state["added_models"].append((mid, body))
+            return httpx.Response(201, json={"data": {"id": mid, "state": "pending", "filename": body["filename"]}, "error": None})
+
+        if path.startswith("/api/gpu/model-library/") and path.endswith("/prepare") and request.method == "POST":
+            mid = path.split("/")[-2]
+            state["prepared_ids"].append(mid)
+            return httpx.Response(202, json={"data": {"id": f"task-{mid}", "model_id": mid, "state": "pending"}, "error": None})
+
+        if path.startswith("/api/gpu/model-library/") and request.method == "GET":
+            mid = path.rsplit("/", 1)[-1]
+            if mid == "tasks":
+                return httpx.Response(200, json={"data": [], "error": None})
+            state["model_polls"][mid] = state["model_polls"].get(mid, 0) + 1
+            st = "downloading" if state["model_polls"][mid] == 1 else "ready"
+            return httpx.Response(200, json={"data": {"id": mid, "state": st, "filename": f"{mid}.safetensors"}, "error": None})
+
+        if path == "/comfy/native/prompt" and request.method == "POST":
+            state["submitted_native_prompts"].append(json.loads(request.content)["prompt"])
+            return httpx.Response(200, json={"prompt_id": "np-nl-1"})
+        if path == "/comfy/native/history/np-nl-1" and request.method == "GET":
+            return httpx.Response(
+                200,
+                json={
+                    "np-nl-1": {
+                        "status": {"status_str": "success", "messages": []},
+                        "outputs": {"7": {"images": [{"filename": "img.png", "subfolder": "", "type": "output"}]}},
+                    }
+                },
+            )
+        if path == "/comfy/native/view" and request.method == "GET":
+            return httpx.Response(200, content=real_png, headers={"Content-Type": "image/png"})
+
+        if path == "/comfy/creation/prompt" and request.method == "POST":
+            state["submitted_creation_prompts"].append(json.loads(request.content)["prompt"])
+            return httpx.Response(200, json={"prompt_id": "cp-nl-1"})
+        if path == "/comfy/creation/history/cp-nl-1" and request.method == "GET":
+            return httpx.Response(
+                200,
+                json={
+                    "cp-nl-1": {
+                        "status": {"status_str": "success"},
+                        "outputs": {"7": {"images": [{"filename": "c.png", "subfolder": "", "type": "output"}]}},
+                    }
+                },
+            )
+        if path == "/comfy/creation/view" and request.method == "GET":
+            return httpx.Response(200, content=real_png, headers={"Content-Type": "image/png"})
+
+        if path == "/api/gpu/native/workflows" and request.method == "GET":
+            return httpx.Response(200, json={"data": {"workflows": []}, "error": None})
+        if path == "/api/gpu/native/workflows" and request.method == "POST":
+            return httpx.Response(201, json={"data": {"workflow": {"source": "comfy", "path": "sync.json"}}, "error": None})
+        if raw_path == "/comfy/native/userdata/workflows%2Fsync.json" and request.method == "GET":
+            return httpx.Response(200, content=b'{\n  "nodes": []\n}\n', headers={"Content-Type": "application/json"})
+
+        if path == "/api/gpu/workflows" and request.method == "GET":
+            return httpx.Response(200, json={"data": [], "error": None})
+        if path == "/api/gpu/accounts" and request.method == "GET":
+            return httpx.Response(200, json={"data": [], "error": None})
+        if path == "/api/gpu/jobs" and request.method == "GET":
+            return httpx.Response(200, json={"data": [], "error": None})
+        if path == "/api/gpu/instances" and request.method == "GET":
+            return httpx.Response(200, json={"data": [], "error": None})
+
+        return httpx.Response(404, json={"error": f"unhandled {request.method} {raw_path}"})
+
+    http_client = httpx.Client(base_url="https://studio.test", transport=httpx.MockTransport(handler))
+    studio = StudioClient("https://studio.test", "tok", client=http_client)
+    orig_wait_models = studio.wait_library_models
+    studio.wait_library_models = lambda ids, **kw: orig_wait_models(ids, **{**kw, "poll_interval": 0.0})
+
+    def run_cli(*argv: str):
+        code = cli_main(list(argv), client=studio)
+        cap = capsys.readouterr()
+        return code, json.loads(cap.out), cap.err
+
+    # 1. native status compact default vs --events vs --full
+    code, ns_default, _ = run_cli("native", "status")
+    assert code == 0
+    assert "events" not in ns_default
+    assert "timeouts" not in ns_default
+    assert ns_default["event_count"] == 2
+    assert ns_default["last_event"]["message"] == "newest event"
+
+    code, ns_events, _ = run_cli("native", "status", "--events")
+    assert code == 0 and len(ns_events["events"]) == 2
+    assert "timeouts" not in ns_events
+
+    code, ns_full, _ = run_cli("native", "status", "--full")
+    assert code == 0 and "timeouts" in ns_full and len(ns_full["events"]) == 2
+
+    # 2. models list summary-first & --summary
+    code, ml_default, _ = run_cli("models", "list")
+    assert code == 0 and list(ml_default.keys())[0] == "statistics"
+
+    code, ml_sum, _ = run_cli("models", "list", "--summary")
+    assert code == 0
+    assert list(ml_sum.keys())[0] == "statistics"
+    assert ml_sum["matched_count"] == 2
+    assert "types" not in ml_sum
+    assert "source_identity" not in ml_sum["items"][0]
+
+    # 3. models inspect --summary & native-api check --summary
+    wf_file = tmp_path / "wf.json"
+    wf_file.write_text(json.dumps({"1": {"class_type": "CLIPTextEncode", "inputs": {"text": "%prompt%"}}}), encoding="utf-8")
+    code, mi_sum, _ = run_cli("models", "inspect", str(wf_file), "--summary")
+    assert code == 0
+    assert "dependencies" not in mi_sum
+    assert list(mi_sum.keys())[0] == "models_ready"
+    assert len(mi_sum["dedupe_report"]["ready_exact"]) == 1
+    assert len(mi_sum["dedupe_report"]["missing_with_hint"]) == 1
+
+    code, nac_sum, _ = run_cli("native-api", "check", str(wf_file), "--summary")
+    assert code == 0
+    assert "markers" not in nac_sum
+    assert nac_sum["models_ready"] is True
+    assert nac_sum["non_ready_dependencies"] == []
+
+    # 4. native-api test & creation-api test with --nl and output metadata (width/height/bytes/sha256/elapsed_seconds)
+    dual_tpl = tmp_path / "dual_st.json"
+    dual_tpl.write_text(
+        json.dumps(
+            {
+                "1": {"class_type": "CLIPTextEncode", "inputs": {"text": "%prompt%"}},
+                "2": {"class_type": "CLIPTextEncode", "inputs": {"text": "%nl%"}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    code, nat_res, _ = run_cli(
+        "native-api", "test", str(dual_tpl),
+        "--prompt", "1girl, solo",
+        "--nl", "A cinematic portrait by the lake.",
+        "--out", str(tmp_path / "nat-out"),
+    )
+    assert code == 0, nat_res
+    assert state["submitted_native_prompts"][-1]["1"]["inputs"]["text"] == "1girl, solo"
+    assert state["submitted_native_prompts"][-1]["2"]["inputs"]["text"] == "A cinematic portrait by the lake."
+    assert isinstance(nat_res["elapsed_seconds"], float)
+    out_meta = nat_res["outputs"][0]
+    assert out_meta["width"] == 64 and out_meta["height"] == 48
+    assert out_meta["bytes"] == len(real_png)
+    assert out_meta["sha256"] == real_png_sha
+
+    # Default (no --nl) preserves "\n" replacement.
+    code, _, _ = run_cli("native-api", "test", str(dual_tpl), "--prompt", "tags")
+    assert code == 0
+    assert state["submitted_native_prompts"][-1]["2"]["inputs"]["text"] == "\n"
+
+    code, cat_res, _ = run_cli(
+        "creation-api", "test", str(dual_tpl),
+        "--prompt", "tags",
+        "--nl", "natural language",
+        "--out", str(tmp_path / "cat-out"),
+    )
+    assert code == 0, cat_res
+    assert state["submitted_creation_prompts"][-1]["2"]["inputs"]["text"] == "natural language"
+    assert cat_res["outputs"][0]["width"] == 64 and cat_res["outputs"][0]["sha256"] == real_png_sha
+    assert isinstance(cat_res["elapsed_seconds"], float)
+
+    # 5. Singular/plural CLI aliases
+    for argv in (
+        ("model", "list", "--summary"),
+        ("workflows", "list"),
+        ("native", "workflow", "list"),
+        ("account", "list"),
+        ("job", "list"),
+        ("instance", "list"),
+    ):
+        code, _, _ = run_cli(*argv)
+        assert code == 0, argv
+
+    # 6. native workflows push verified + --sync-local
+    local_wf = tmp_path / "sync.json"
+    local_wf.write_text('{"nodes":[]}', encoding="utf-8")
+    code, pushed_sync, _ = run_cli(
+        "native", "workflows", "push", str(local_wf), "--name", "sync.json", "--overwrite", "--no-refresh", "--sync-local"
+    )
+    assert code == 0, pushed_sync
+    assert pushed_sync["verified"] is True
+    assert pushed_sync["synced_local"] is True
+    assert pushed_sync["readback"]["exact_bytes_match"] is True
+    assert local_wf.read_bytes() == b'{\n  "nodes": []\n}\n'
+
+    # 7. Batch models add (--from-json + repeatable --url) & models wait (--all-active)
+    batch_file = tmp_path / "batch.json"
+    batch_file.write_text(
+        json.dumps(
+            [
+                {"url": "https://hf.co/a.safetensors", "type": "loras"},
+                {"url": "https://hf.co/b.safetensors", "type": "loras"},
+            ]
+        ),
+        encoding="utf-8",
+    )
+    code, b_res, b_err = run_cli("models", "add", "--from-json", str(batch_file), "--wait")
+    assert code == 0, b_res
+    assert b_res["summary"]["total"] == 2
+    assert b_res["summary"]["submitted"] == 2
+    assert b_res["summary"]["all_ready"] is True
+    assert "[models-wait]" in b_err
+
+    code, r_res, _ = run_cli(
+        "models", "add", "--type", "loras", "--url", "https://hf.co/c.safetensors", "--url", "https://hf.co/d.safetensors"
+    )
+    assert code == 0 and r_res["summary"]["submitted"] == 2
+
+    code, w_res, _ = run_cli("models", "wait", "--all-active")
+    assert code == 0
+    assert w_res["all_ready"] is True
+    assert w_res["summary"]["ready"] == 1
+    assert w_res["models"][0]["id"] == "m-active"
+
+    http_client.close()

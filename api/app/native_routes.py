@@ -552,19 +552,21 @@ async def check_native_api_workflow(body: dict, request: Request, user=Depends(c
         warnings.append("工作流仍有未在模型库就绪的模型依赖")
 
     result: dict[str, Any] = {
-        "valid_graph": True,
-        "node_count": len(graph),
-        "markers": markers,
-        "known_markers": known_markers,
-        "unknown_markers": unknown_markers,
-        "approved_check": approved_check,
-        "live_nodes": live_nodes,
-        "model_inspection": model_inspection,
-        "warnings": warnings,
         "ok": (
             (not live_nodes["checked"] or not live_nodes["missing_classes"])
             and (not approved_check["checked"] or approved_check["matched"] is True)
         ),
+        "valid_graph": True,
+        "node_count": len(graph),
+        "warnings": warnings,
+        "known_markers": known_markers,
+        "unknown_markers": unknown_markers,
+        "approved_check": approved_check,
+        "live_nodes": live_nodes,
+        "models_ready": bool(model_inspection.get("models_ready")),
+        "model_summary": model_inspection.get("summary"),
+        "markers": markers,
+        "model_inspection": model_inspection,
     }
     if generated is not None:
         result["template"] = generated["template"]

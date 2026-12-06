@@ -186,6 +186,45 @@ def _make_model_wait_logger(model_id: str) -> Any:
     return _log
 
 
+def _make_models_batch_wait_logger() -> Any:
+    printer = _ThrottledProgress(min_interval=10.0)
+
+    def _log(progress: dict[str, Any]) -> None:
+        total = int(progress.get("total") or 0)
+        ready = int(progress.get("ready") or 0)
+        failed = int(progress.get("failed") or 0)
+        cancelled = int(progress.get("cancelled") or 0)
+        active = progress.get("active") if isinstance(progress.get("active"), list) else []
+        parts = [f"ready={ready}/{total}"]
+        if failed:
+            parts.append(f"failed={failed}")
+        if cancelled:
+            parts.append(f"cancelled={cancelled}")
+        active_desc: list[str] = []
+        pct_buckets: list[tuple[str, int]] = []
+        for item in active[:3]:
+            fname = Path(str(item.get("filename") or item.get("id") or "?")).name
+            task = item.get("task") if isinstance(item.get("task"), dict) else {}
+            done_b = task.get("bytes")
+            tot_b = task.get("total")
+            if isinstance(done_b, (int, float)) and isinstance(tot_b, (int, float)) and tot_b > 0:
+                pct = int(min(100, (done_b / tot_b) * 100))
+                pct_buckets.append((fname, pct // 5))
+                active_desc.append(f"{fname} {_format_bytes(done_b)}/{_format_bytes(tot_b)} ({pct}%)")
+            else:
+                pct_buckets.append((fname, -1))
+                active_desc.append(f"{fname}({item.get('state')})")
+        if len(active) > 3:
+            active_desc.append(f"+{len(active) - 3} more")
+        line = f"[models-wait] {' '.join(parts)}"
+        if active_desc:
+            line += " | " + ", ".join(active_desc)
+        sig = (ready, failed, cancelled, tuple(pct_buckets))
+        printer.emit(sig, line, force=(ready + failed + cancelled) >= total)
+
+    return _log
+
+
 def _make_job_wait_logger(prefix: str = "job") -> Any:
     printer = _ThrottledProgress(min_interval=10.0)
 
@@ -322,6 +361,112 @@ def _summarize_job_row(row: dict[str, Any]) -> dict[str, Any]:
     if row.get("allocation_retry") is not None:
         summary["allocation_retry"] = row["allocation_retry"]
     return summary
+
+
+_ACTIVE_MODEL_STATES = frozenset({"pending", "resolving", "downloading", "verifying", "uploading"})
+_NATIVE_STATUS_BULKY_KEYS = frozenset(
+    {"events", "timeouts", "model_storage_defaults", "native_ssh_account_eligibility", "timing_details"}
+)
+
+
+def _summarize_native_status(raw: Any, *, include_events: bool = False, full: bool = False) -> Any:
+    if full or not isinstance(raw, dict):
+        return raw
+    events = raw.get("events") if isinstance(raw.get("events"), list) else []
+    out: dict[str, Any] = {}
+    for k, v in raw.items():
+        if k in _NATIVE_STATUS_BULKY_KEYS:
+            continue
+        out[k] = v
+    if include_events:
+        out["events"] = events
+    else:
+        out["event_count"] = len(events)
+        if events:
+            out["last_event"] = events[0]
+    return out
+
+
+def _summarize_model_library_item(row: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "id": row.get("id"),
+        "filename": row.get("filename"),
+        "model_type": row.get("model_type"),
+        "state": row.get("state"),
+        "size": row.get("size"),
+        "architecture": row.get("architecture"),
+        "source": row.get("source"),
+    }
+
+
+def _summarize_inspect_dep(dep: dict[str, Any]) -> dict[str, Any]:
+    keep = (
+        "node_id",
+        "node_type",
+        "field",
+        "model_type",
+        "reference",
+        "required",
+        "status",
+        "match_kind",
+        "source_hint",
+        "source_hint_via",
+        "air_urn",
+        "matched_library_models",
+        "near_duplicates",
+    )
+    return {k: dep[k] for k in keep if k in dep and dep[k] not in (None, [], {})}
+
+
+def _add_single_model_item(
+    client: StudioClient,
+    *,
+    url: str,
+    model_type: str | None,
+    filename: str | None = None,
+    sha256: str | None = None,
+    no_prepare: bool = False,
+) -> dict[str, Any]:
+    resolved = client.resolve_model_url(url, model_type=model_type)
+    files = resolved.get("files") or []
+    chosen = None
+    if filename:
+        chosen = next(
+            (f for f in files if f.get("filename") == filename or Path(str(f.get("filename") or "")).name == filename),
+            None,
+        )
+    if chosen is None and len(files) == 1:
+        chosen = files[0]
+    if chosen is None and files and not filename:
+        return {
+            "requires_selection": True,
+            "message": "该链接包含多个文件，请使用 --filename 指定要入库的文件",
+            "files": files,
+        }
+    payload: dict[str, Any] = {
+        "model_type": model_type or (chosen or {}).get("model_type") or "checkpoints",
+        "download_url": (chosen or {}).get("download_url") or url,
+        "source_url": (chosen or {}).get("source_url") or url,
+        "filename": filename or (chosen or {}).get("filename") or Path(url.split("?")[0]).name,
+    }
+    if chosen:
+        for field in ("source", "source_identity", "expected_sha256", "expected_size", "display_name"):
+            if chosen.get(field) is not None:
+                payload[field] = chosen[field]
+    if sha256:
+        payload["expected_sha256"] = sha256
+    created = client.add_library_model(payload)
+    model_id = created.get("id") or (created.get("model") or {}).get("id")
+    created_state = created.get("state") or (created.get("model") or {}).get("state")
+    prepared = None
+    if model_id and not no_prepare and created_state != "ready":
+        prepared = client.prepare_library_model(str(model_id))
+    return {
+        "created": created,
+        "prepare": prepared,
+        "model_id": str(model_id) if model_id else None,
+        "state": created_state,
+    }
 
 
 def _resolve_workflow_param_names(row: dict[str, Any]) -> tuple[str, str, str]:
@@ -575,12 +720,32 @@ def _cmd_status(client: StudioClient, _args: argparse.Namespace) -> Any:
 def _cmd_models(client: StudioClient, args: argparse.Namespace) -> Any:
     sub = args.models_cmd
     if sub == "list":
-        return client.list_model_library(
+        data = client.list_model_library(
             model_type=args.model_type,
             query=args.query,
             state=args.state,
             architecture=args.architecture,
         )
+        if not isinstance(data, dict):
+            return data
+        items = data.get("items") if isinstance(data.get("items"), list) else []
+        if args.summary:
+            out: dict[str, Any] = {}
+            if "statistics" in data:
+                out["statistics"] = data["statistics"]
+            out["matched_count"] = len(items)
+            out["items"] = [_summarize_model_library_item(m) for m in items if isinstance(m, dict)]
+            for extra_k, extra_v in data.items():
+                if extra_k not in {"statistics", "items", "types"}:
+                    out[extra_k] = extra_v
+            return out
+        ordered: dict[str, Any] = {}
+        if "statistics" in data:
+            ordered["statistics"] = data["statistics"]
+        for k, v in data.items():
+            if k != "statistics":
+                ordered[k] = v
+        return ordered
     if sub == "inspect":
         src = args.source
         if src.startswith(("http://", "https://")):
@@ -609,7 +774,8 @@ def _cmd_models(client: StudioClient, args: argparse.Namespace) -> Any:
                     if cid in by_id and by_id[cid].get("state") == "ready"
                 ]
                 if ready_cands:
-                    exact_ready.append({**dep, "match_kind": "filename", "matched_library_models": ready_cands})
+                    mk = dep.get("match_kind") or ("exact_filename" if len(ready_cands) == 1 else "filename")
+                    exact_ready.append({**dep, "match_kind": mk, "matched_library_models": ready_cands})
                     continue
             near = _find_near_duplicates(dep, lib_items)
             enriched = {**dep, "near_duplicates": near}
@@ -619,15 +785,37 @@ def _cmd_models(client: StudioClient, args: argparse.Namespace) -> Any:
                 missing_with_hint.append(enriched)
             else:
                 missing_no_source.append(enriched)
-        return {
-            **result,
-            "dedupe_report": {
-                "ready_exact": exact_ready,
-                "suspected_duplicates": suspected_duplicates,
-                "missing_with_hint": missing_with_hint,
-                "missing_no_source": missing_no_source,
-            },
+        dedupe_report = {
+            "ready_exact": [_summarize_inspect_dep(d) for d in exact_ready] if args.summary else exact_ready,
+            "suspected_duplicates": (
+                [_summarize_inspect_dep(d) for d in suspected_duplicates] if args.summary else suspected_duplicates
+            ),
+            "missing_with_hint": (
+                [_summarize_inspect_dep(d) for d in missing_with_hint] if args.summary else missing_with_hint
+            ),
+            "missing_no_source": (
+                [_summarize_inspect_dep(d) for d in missing_no_source] if args.summary else missing_no_source
+            ),
         }
+        ordered_inspect: dict[str, Any] = {}
+        for k in (
+            "models_ready",
+            "models_ready_strict",
+            "models_ready_by_filename",
+            "summary",
+            "warnings",
+            "format",
+            "node_count",
+            "civitai_air_hints",
+        ):
+            if k in result:
+                ordered_inspect[k] = result[k]
+        ordered_inspect["dedupe_report"] = dedupe_report
+        if not args.summary:
+            for k, v in result.items():
+                if k not in ordered_inspect:
+                    ordered_inspect[k] = v
+        return ordered_inspect
     if sub == "search":
         return client.search_models(args.query)
     if sub == "resolve":
@@ -644,50 +832,150 @@ def _cmd_models(client: StudioClient, args: argparse.Namespace) -> Any:
             )
             return {"prepare": task, "final": final_model}
         return {"prepare": task}
+    if sub == "wait":
+        target_ids = list(args.model_ids or [])
+        if args.all_active:
+            lib = client.list_model_library()
+            active_ids = [
+                str(item["id"])
+                for item in (lib.get("items") or [])
+                if isinstance(item, dict) and item.get("id") and item.get("state") in _ACTIVE_MODEL_STATES
+            ]
+            target_ids = list(dict.fromkeys([*target_ids, *active_ids]))
+        if not target_ids:
+            if args.all_active:
+                return {
+                    "all_ready": True,
+                    "summary": {"total": 0, "ready": 0, "failed": 0, "cancelled": 0},
+                    "models": [],
+                }
+            raise StudioClientError("请提供至少一个 model_id，或使用 --all-active", code="CLI_INPUT")
+        return client.wait_library_models(
+            target_ids,
+            timeout=args.timeout,
+            on_progress=_make_models_batch_wait_logger(),
+        )
     if sub == "cancel-task":
         return client.cancel_model_task(args.task_id)
     if sub == "add":
-        resolved = client.resolve_model_url(args.url, model_type=args.model_type)
-        files = resolved.get("files") or []
-        chosen = None
-        if args.filename:
-            chosen = next((f for f in files if f.get("filename") == args.filename or Path(str(f.get("filename") or "")).name == args.filename), None)
-        if chosen is None and len(files) == 1:
-            chosen = files[0]
-        if chosen is None and files and not args.filename:
-            return {
-                "requires_selection": True,
-                "message": "该链接包含多个文件，请使用 --filename 指定要入库的文件",
-                "files": files,
-            }
-        payload: dict[str, Any] = {
-            "model_type": args.model_type or (chosen or {}).get("model_type") or "checkpoints",
-            "download_url": (chosen or {}).get("download_url") or args.url,
-            "source_url": (chosen or {}).get("source_url") or args.url,
-            "filename": args.filename or (chosen or {}).get("filename") or Path(args.url.split("?")[0]).name,
-        }
-        if chosen:
-            for field in ("source", "source_identity", "expected_sha256", "expected_size", "display_name"):
-                if chosen.get(field) is not None:
-                    payload[field] = chosen[field]
-        if args.sha256:
-            payload["expected_sha256"] = args.sha256
-        created = client.add_library_model(payload)
-        model_id = created.get("id") or (created.get("model") or {}).get("id")
-        created_state = created.get("state") or (created.get("model") or {}).get("state")
-        prepared = None
-        if model_id and not args.no_prepare and created_state != "ready":
-            prepared = client.prepare_library_model(str(model_id))
-        if args.wait and model_id:
-            final_model = client.wait_library_model(
-                str(model_id),
-                timeout=args.timeout,
-                on_progress=_make_model_wait_logger(str(model_id)),
+        urls = list(args.urls or [])
+        batch_specs: list[dict[str, Any]] = []
+        if args.from_json:
+            raw_batch = load_json_file(args.from_json)
+            if isinstance(raw_batch, dict):
+                raw_batch = raw_batch.get("items") or raw_batch.get("models") or []
+            if not isinstance(raw_batch, list) or not raw_batch:
+                raise StudioClientError("--from-json 文件必须包含非空模型对象数组", code="CLI_INPUT")
+            for idx, entry in enumerate(raw_batch):
+                if not isinstance(entry, dict) or not entry.get("url"):
+                    raise StudioClientError(f"--from-json 第 {idx + 1} 项缺少 url 字段", code="CLI_INPUT")
+                batch_specs.append(
+                    {
+                        "url": str(entry["url"]),
+                        "model_type": entry.get("model_type") or entry.get("type") or args.model_type,
+                        "filename": entry.get("filename"),
+                        "sha256": entry.get("sha256") or entry.get("expected_sha256"),
+                    }
+                )
+        for u in urls:
+            batch_specs.append(
+                {
+                    "url": u,
+                    "model_type": args.model_type,
+                    "filename": args.filename if len(urls) == 1 and not args.from_json else None,
+                    "sha256": args.sha256 if len(urls) == 1 and not args.from_json else None,
+                }
             )
-            return {"created": created, "prepare": prepared, "final": final_model}
-        if prepared is not None:
-            return {"created": created, "prepare": prepared}
-        return created
+        if not batch_specs:
+            raise StudioClientError("请提供 --url（可重复）或 --from-json <file>", code="CLI_INPUT")
+
+        # Preserve exact single-model response contract when adding a single --url without --from-json.
+        if len(batch_specs) == 1 and not args.from_json:
+            spec = batch_specs[0]
+            if not spec["model_type"]:
+                raise StudioClientError("单条入库必须提供 --type", code="CLI_INPUT")
+            outcome = _add_single_model_item(
+                client,
+                url=spec["url"],
+                model_type=spec["model_type"],
+                filename=spec["filename"],
+                sha256=spec["sha256"],
+                no_prepare=args.no_prepare,
+            )
+            if outcome.get("requires_selection"):
+                return outcome
+            created = outcome["created"]
+            prepared = outcome["prepare"]
+            model_id = outcome["model_id"]
+            if args.wait and model_id:
+                final_model = client.wait_library_model(
+                    model_id,
+                    timeout=args.timeout,
+                    on_progress=_make_model_wait_logger(model_id),
+                )
+                return {"created": created, "prepare": prepared, "final": final_model}
+            if prepared is not None:
+                return {"created": created, "prepare": prepared}
+            return created
+
+        # Batch ingestion path: enqueue all items concurrently, then optionally wait on all IDs together.
+        results: list[dict[str, Any]] = []
+        wait_ids: list[str] = []
+        for spec in batch_specs:
+            if not spec.get("model_type"):
+                results.append(
+                    {
+                        "url": spec["url"],
+                        "ok": False,
+                        "error": "缺少 model_type（可在 JSON 条目中指定 type/model_type 或传 --type 作为默认值）",
+                    }
+                )
+                continue
+            try:
+                outcome = _add_single_model_item(
+                    client,
+                    url=spec["url"],
+                    model_type=str(spec["model_type"]),
+                    filename=spec.get("filename"),
+                    sha256=spec.get("sha256"),
+                    no_prepare=args.no_prepare,
+                )
+                if outcome.get("requires_selection"):
+                    results.append({"url": spec["url"], "ok": False, **outcome})
+                else:
+                    mid = outcome.get("model_id")
+                    if mid:
+                        wait_ids.append(mid)
+                    results.append(
+                        {
+                            "url": spec["url"],
+                            "ok": True,
+                            "model_id": mid,
+                            "created": outcome["created"],
+                            **({"prepare": outcome["prepare"]} if outcome.get("prepare") is not None else {}),
+                        }
+                    )
+            except StudioClientError as exc:
+                results.append({"url": spec["url"], "ok": False, **exc.to_dict()})
+
+        wait_result = None
+        if args.wait and wait_ids:
+            wait_result = client.wait_library_models(
+                wait_ids,
+                timeout=args.timeout,
+                on_progress=_make_models_batch_wait_logger(),
+            )
+        ok_count = sum(1 for r in results if r.get("ok"))
+        return {
+            "summary": {
+                "total": len(results),
+                "submitted": ok_count,
+                "failed": len(results) - ok_count,
+                **({"all_ready": wait_result["all_ready"]} if wait_result is not None else {}),
+            },
+            "results": results,
+            **({"wait": wait_result} if wait_result is not None else {}),
+        }
     raise StudioClientError("未知的 models 子命令")
 
 
@@ -709,7 +997,11 @@ def _build_native_prep_payload(workflow_path: str | None, ref: str | None) -> di
 def _cmd_native(client: StudioClient, args: argparse.Namespace) -> Any:
     sub = args.native_cmd
     if sub == "status":
-        return client.native_status()
+        return _summarize_native_status(
+            client.native_status(),
+            include_events=args.events,
+            full=args.full,
+        )
     if sub == "telemetry":
         return client.native_telemetry(refresh=args.refresh)
     if sub == "start":
@@ -741,7 +1033,7 @@ def _cmd_native(client: StudioClient, args: argparse.Namespace) -> Any:
             )
             return {"started": started, "final": final}
         return started
-    if sub == "workflows":
+    if sub in {"workflows", "workflow"}:
         wf_sub = args.native_workflows_cmd
         if wf_sub == "list":
             return client.native_workflows_list(refresh=args.refresh)
@@ -768,6 +1060,7 @@ def _cmd_native(client: StudioClient, args: argparse.Namespace) -> Any:
                 overwrite=args.overwrite,
                 refresh=not args.no_refresh,
                 via_userdata=args.userdata,
+                sync_local=src_path if args.sync_local else None,
             )
         raise StudioClientError("未知的 native workflows 子命令")
     if sub == "object-info":
@@ -885,12 +1178,38 @@ def _cmd_native_api(client: StudioClient, args: argparse.Namespace) -> Any:
         raw = load_json_file(args.workflow)
         graph = raw["prompt"] if isinstance(raw, dict) and isinstance(raw.get("prompt"), dict) else raw
         key_id = "__weak__" if args.weak else args.key_id
-        return client.native_api_check(
+        res = client.native_api_check(
             graph,
             key_id=key_id,
             check_live_nodes=not args.no_live_check,
             generate_template=False,
         )
+        if args.summary and isinstance(res, dict):
+            mi = res.get("model_inspection") if isinstance(res.get("model_inspection"), dict) else {}
+            non_ready = [
+                _summarize_inspect_dep(d)
+                for d in (mi.get("dependencies") or [])
+                if isinstance(d, dict)
+                and d.get("required", True)
+                and not d.get("disabled")
+                and d.get("status") != "matched"
+                and not (d.get("status") == "needs_confirmation" and d.get("match_kind") == "exact_filename")
+            ]
+            return {
+                "ok": res.get("ok"),
+                "valid_graph": res.get("valid_graph"),
+                "node_count": res.get("node_count"),
+                "warnings": res.get("warnings"),
+                "known_markers": res.get("known_markers"),
+                "unknown_markers": res.get("unknown_markers"),
+                "approved_check": res.get("approved_check"),
+                "live_nodes": res.get("live_nodes"),
+                "models_ready": mi.get("models_ready"),
+                "models_ready_strict": mi.get("models_ready_strict"),
+                "model_summary": mi.get("summary"),
+                "non_ready_dependencies": non_ready,
+            }
+        return res
     if sub == "test":
         raw = load_json_file(args.workflow)
         graph = raw["prompt"] if isinstance(raw, dict) and isinstance(raw.get("prompt"), dict) else raw
@@ -898,6 +1217,7 @@ def _cmd_native_api(client: StudioClient, args: argparse.Namespace) -> Any:
             graph,
             prompt=args.prompt,
             negative=args.negative,
+            nl=args.nl,
             seed=args.seed,
             width=args.width,
             height=args.height,
@@ -1070,6 +1390,7 @@ def _cmd_creation_api(client: StudioClient, args: argparse.Namespace) -> Any:
             sample_values = {
                 "prompt": args.prompt,
                 "negative": args.negative,
+                **({"nl": args.nl} if args.nl is not None else {}),
                 "seed": args.seed,
                 "width": args.width,
                 "height": args.height,
@@ -1078,6 +1399,7 @@ def _cmd_creation_api(client: StudioClient, args: argparse.Namespace) -> Any:
                 graph,
                 prompt=args.prompt,
                 negative=args.negative,
+                nl=args.nl,
                 seed=args.seed,
                 width=args.width,
                 height=args.height,
@@ -1124,6 +1446,7 @@ def _cmd_creation_api(client: StudioClient, args: argparse.Namespace) -> Any:
             graph,
             prompt=args.prompt,
             negative=args.negative,
+            nl=args.nl,
             seed=args.seed,
             width=args.width,
             height=args.height,
@@ -1294,23 +1617,26 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("status", help="Preflight summary: health, CU usage, native status, instances")
 
     # models
-    p_m = sub.add_parser("models", help="Model Library inspection, dedupe, search, resolve, and ingestion")
+    p_m = sub.add_parser("models", aliases=["model"], help="Model Library inspection, dedupe, search, resolve, and ingestion")
     m_sub = p_m.add_subparsers(dest="models_cmd", required=True)
     p_ml = m_sub.add_parser("list", help="List models in Studio Model Library")
     p_ml.add_argument("--type", dest="model_type")
     p_ml.add_argument("--q", dest="query")
     p_ml.add_argument("--state", help="Filter by model state (e.g. ready, pending, failed)")
     p_ml.add_argument("--architecture", help="Filter by model architecture")
+    p_ml.add_argument("--summary", action="store_true", help="Return compact summary items with statistics first")
     p_mi = m_sub.add_parser("inspect", help="Inspect workflow JSON/URL models & near-duplicates in library")
     p_mi.add_argument("source", help="Path to workflow JSON or remote URL")
+    p_mi.add_argument("--summary", action="store_true", help="Compact summary + dedupe_report without duplicate raw dependencies")
     p_ms = m_sub.add_parser("search", help="Search Hugging Face / Civitai for candidate models")
     p_ms.add_argument("query")
     p_mr = m_sub.add_parser("resolve", help="Resolve a model URL into downloadable files")
     p_mr.add_argument("url")
     p_mr.add_argument("--type", dest="model_type")
-    p_ma = m_sub.add_parser("add", help="Register, enqueue (/prepare), and optionally wait for a model in Model Library")
-    p_ma.add_argument("--url", required=True)
-    p_ma.add_argument("--type", dest="model_type", required=True)
+    p_ma = m_sub.add_parser("add", help="Register, enqueue (/prepare), and optionally wait for one or more models in Model Library")
+    p_ma.add_argument("--url", dest="urls", action="append", help="Model URL (repeatable for batch ingestion)")
+    p_ma.add_argument("--type", dest="model_type", help="Model type (required for --url; optional default for --from-json)")
+    p_ma.add_argument("--from-json", help="Batch JSON file containing list of {url, type/model_type, filename?, sha256?}")
     p_ma.add_argument("--filename")
     p_ma.add_argument("--sha256")
     p_ma.add_argument("--no-prepare", action="store_true", help="Only create metadata record without calling /prepare")
@@ -1321,6 +1647,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_mprep.add_argument("--action", choices=["prepare", "verify"], default="prepare")
     p_mprep.add_argument("--wait", action="store_true")
     p_mprep.add_argument("--timeout", type=float, default=1800.0)
+    p_mwait = m_sub.add_parser("wait", help="Concurrently wait for one or more library model IDs to finish ingestion")
+    p_mwait.add_argument("model_ids", nargs="*", help="Model library IDs to wait for")
+    p_mwait.add_argument("--all-active", action="store_true", help="Wait for all currently active/in-progress library models")
+    p_mwait.add_argument("--timeout", type=float, default=1800.0)
     m_sub.add_parser("tasks", help="List model download/upload tasks")
     p_mct = m_sub.add_parser("cancel-task", help="Cancel a pending/active model download task")
     p_mct.add_argument("task_id")
@@ -1328,7 +1658,9 @@ def build_parser() -> argparse.ArgumentParser:
     # native
     p_n = sub.add_parser("native", help="Native ComfyUI lifecycle, model prep, and direct execution")
     n_sub = p_n.add_subparsers(dest="native_cmd", required=True)
-    n_sub.add_parser("status", help="Get native ComfyUI session status")
+    p_nst = n_sub.add_parser("status", help="Get native ComfyUI session status (compact by default; pass --events or --full)")
+    p_nst.add_argument("--events", action="store_true", help="Include full recent lifecycle events list")
+    p_nst.add_argument("--full", action="store_true", help="Return full raw status payload including events and static option tables")
     p_nt = n_sub.add_parser("telemetry", help="Get native ComfyUI VRAM/RAM/queue telemetry")
     p_nt.add_argument("--refresh", action="store_true")
     p_ns = n_sub.add_parser("start", help="Start native ComfyUI session")
@@ -1345,7 +1677,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_np.add_argument("--wait", action="store_true")
     p_np.add_argument("--timeout", type=float, default=900.0)
 
-    p_nw = n_sub.add_parser("workflows", help="List, pull, and push ComfyUI userdata/Drive workflows")
+    p_nw = n_sub.add_parser("workflows", aliases=["workflow"], help="List, pull, and push ComfyUI userdata/Drive workflows")
     nw_sub = p_nw.add_subparsers(dest="native_workflows_cmd", required=True)
     p_nwl = nw_sub.add_parser("list", help="List saved native ComfyUI workflows")
     p_nwl.add_argument("--refresh", action="store_true", help="Refresh rclone VFS cache before listing")
@@ -1358,6 +1690,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_nwpush.add_argument("--overwrite", action="store_true", help="Overwrite if target workflow already exists")
     p_nwpush.add_argument("--no-refresh", action="store_true", help="Skip post-push workflow list refresh")
     p_nwpush.add_argument("--userdata", action="store_true", help="Write directly to /comfy/native/userdata")
+    p_nwpush.add_argument("--sync-local", action="store_true", help="Write canonicalized readback bytes back to local file when json_equal")
 
     p_noi = n_sub.add_parser("object-info", help="Fetch live /object_info from native ComfyUI")
     p_noi.add_argument("--node", action="append", help="Filter by node class_type (repeatable)")
@@ -1409,10 +1742,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_nac.add_argument("--key-id")
     p_nac.add_argument("--weak", action="store_true", help="Check against weak_workflow approved template")
     p_nac.add_argument("--no-live-check", action="store_true")
+    p_nac.add_argument("--summary", action="store_true", help="Return compact check summary and only non-ready model dependencies")
     p_natest = na_sub.add_parser("test", help="Substitute placeholders and run end-to-end on /comfy/native")
     p_natest.add_argument("workflow")
     p_natest.add_argument("--prompt", default="a quiet studio test scene")
     p_natest.add_argument("--negative", default="")
+    p_natest.add_argument("--nl", default=None, help="Optional replacement for %%nl%% placeholder (default: newline '\\n'; pass text for dual-prompt workflows)")
     p_natest.add_argument("--seed", type=int, default=42)
     p_natest.add_argument("--width", type=int, default=1024)
     p_natest.add_argument("--height", type=int, default=1024)
@@ -1420,7 +1755,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_natest.add_argument("--timeout", type=float, default=600.0)
 
     # workflow (Creation Mode)
-    p_w = sub.add_parser("workflow", help="Creation-mode workflow scaffold, upsert, review, smoke, and publish")
+    p_w = sub.add_parser("workflow", aliases=["workflows"], help="Creation-mode workflow scaffold, upsert, review, smoke, and publish")
     w_sub = p_w.add_subparsers(dest="workflow_cmd", required=True)
     p_wl = w_sub.add_parser("list", help="List workflows (compact summary by default; pass --full for api_graph/object_info)")
     p_wl.add_argument("--model-id")
@@ -1497,6 +1832,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_cac.add_argument("--no-substitute", action="store_true", help="Disable automatic placeholder substitution")
     p_cac.add_argument("--prompt", default="sample verification prompt")
     p_cac.add_argument("--negative", default="")
+    p_cac.add_argument("--nl", default=None, help="Optional replacement for %%nl%% placeholder (default: newline '\\n')")
     p_cac.add_argument("--seed", type=int, default=DEFAULT_LARGE_SEED)
     p_cac.add_argument("--width", type=int, default=1024)
     p_cac.add_argument("--height", type=int, default=1024)
@@ -1514,6 +1850,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_cat.add_argument("--key-id")
     p_cat.add_argument("--prompt", default="a quiet studio test scene")
     p_cat.add_argument("--negative", default="")
+    p_cat.add_argument("--nl", default=None, help="Optional replacement for %%nl%% placeholder (default: newline '\\n')")
     p_cat.add_argument("--seed", type=int, default=42)
     p_cat.add_argument("--width", type=int, default=1024)
     p_cat.add_argument("--height", type=int, default=1024)
@@ -1521,7 +1858,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_cat.add_argument("--timeout", type=float, default=600.0)
 
     # accounts
-    p_acc = sub.add_parser("accounts", help="Inspect sanitized Google Colab/Drive accounts and active instance counts")
+    p_acc = sub.add_parser("accounts", aliases=["account"], help="Inspect sanitized Google Colab/Drive accounts and active instance counts")
     acc_sub = p_acc.add_subparsers(dest="accounts_cmd", required=True)
     p_accl = acc_sub.add_parser("list", help="List accounts (sanitized summary by default)")
     p_accl.add_argument("--idle-only", action="store_true", help="Only show accounts with 0 active instances")
@@ -1529,7 +1866,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_accl.add_argument("--full", action="store_true", help="Return full public account records")
 
     # jobs
-    p_j = sub.add_parser("jobs", help="List, inspect/wait, or cancel Studio jobs (smoke, warmup, generation)")
+    p_j = sub.add_parser("jobs", aliases=["job"], help="List, inspect/wait, or cancel Studio jobs (smoke, warmup, generation)")
     j_sub = p_j.add_subparsers(dest="jobs_cmd", required=True)
     p_jl = j_sub.add_parser("list", help="List jobs (compact summary by default)")
     p_jl.add_argument("--active", action="store_true", help="Only show active/in-progress jobs")
@@ -1582,7 +1919,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_gd.add_argument("-o", "--out", required=True)
 
     # instances
-    p_i = sub.add_parser("instances", help="Inspect, stop, or domain-transfer GPU instances")
+    p_i = sub.add_parser("instances", aliases=["instance"], help="Inspect, stop, or domain-transfer GPU instances")
     i_sub = p_i.add_subparsers(dest="instances_cmd", required=True)
     p_il = i_sub.add_parser("list", help="List active GPU instances (pass --all for deleted history)")
     p_il.add_argument("--all", dest="include_all", action="store_true", help="Include deleted historical instances")
@@ -1611,14 +1948,19 @@ def main(argv: list[str] | None = None, *, client: StudioClient | None = None) -
             dispatch = {
                 "status": _cmd_status,
                 "models": _cmd_models,
+                "model": _cmd_models,
                 "native": _cmd_native,
                 "native-api": _cmd_native_api,
                 "workflow": _cmd_workflow,
+                "workflows": _cmd_workflow,
                 "creation-api": _cmd_creation_api,
                 "accounts": _cmd_accounts,
+                "account": _cmd_accounts,
                 "jobs": _cmd_jobs,
+                "job": _cmd_jobs,
                 "gen": _cmd_gen,
                 "instances": _cmd_instances,
+                "instance": _cmd_instances,
             }
             result = dispatch[args.command](client, args)
             _emit(result, compact=args.compact)

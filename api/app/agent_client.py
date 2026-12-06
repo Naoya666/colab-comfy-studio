@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import io
 import json
 import mimetypes
 import time
@@ -65,12 +66,17 @@ def substitute_st_placeholders(
     *,
     prompt: str = "a scenic landscape, detailed lighting",
     negative: str = "",
+    nl: str | None = None,
     seed: int = 42,
     width: int | None = None,
     height: int | None = None,
 ) -> dict[str, Any]:
     """Replace standard SillyTavern placeholders in a ComfyUI API graph copy."""
-    text_map = {"%prompt%": prompt, "%negative_prompt%": negative, "%nl%": "\n"}
+    text_map = {
+        "%prompt%": prompt,
+        "%negative_prompt%": negative,
+        "%nl%": "\n" if nl is None else nl,
+    }
     num_map: dict[str, int] = {"%seed%": int(seed)}
     if width is not None:
         num_map["%width%"] = int(width)
@@ -103,6 +109,25 @@ def substitute_st_placeholders(
 def _safe_filename(name: str, fallback: str = "output.bin") -> str:
     cleaned = Path(name).name.replace("\0", "").strip()
     return cleaned if cleaned and cleaned not in {".", ".."} else fallback
+
+
+def _inspect_output_bytes(blob: bytes) -> dict[str, Any]:
+    """Return size, SHA-256, and image dimensions (when blob is a decodable image)."""
+    meta: dict[str, Any] = {
+        "bytes": len(blob),
+        "sha256": hashlib.sha256(blob).hexdigest(),
+    }
+    try:
+        from PIL import Image
+
+        with Image.open(io.BytesIO(blob)) as img:
+            width, height = img.size
+            if isinstance(width, int) and isinstance(height, int) and width > 0 and height > 0:
+                meta["width"] = width
+                meta["height"] = height
+    except Exception:
+        pass
+    return meta
 
 
 def normalize_native_workflow_path(name: str, *, ensure_json_ext: bool = True) -> str:
@@ -401,6 +426,86 @@ class StudioClient:
                 )
             time.sleep(poll_interval)
 
+    def wait_library_models(
+        self,
+        model_ids: list[str],
+        *,
+        timeout: float = 1800.0,
+        poll_interval: float = 3.0,
+        on_progress: Callable[[dict[str, Any]], None] | None = None,
+    ) -> dict[str, Any]:
+        """Concurrently poll multiple model library records until all reach a terminal state."""
+        ordered_ids = list(dict.fromkeys(str(mid).strip() for mid in model_ids if str(mid).strip()))
+        deadline = time.monotonic() + timeout
+        terminal = {"ready", "failed", "cancelled"}
+        latest: dict[str, dict[str, Any]] = {}
+        while True:
+            tasks_by_model: dict[str, dict[str, Any]] = {}
+            if on_progress:
+                try:
+                    tasks = self.list_model_tasks()
+                except StudioClientError:
+                    tasks = []
+                for t in tasks:
+                    if not isinstance(t, dict) or not t.get("model_id"):
+                        continue
+                    mid = str(t["model_id"])
+                    prev = tasks_by_model.get(mid)
+                    is_active = t.get("state") in {"pending", "downloading", "verifying", "uploading"}
+                    prev_active = bool(prev and prev.get("state") in {"pending", "downloading", "verifying", "uploading"})
+                    if prev is None or (is_active and not prev_active) or (
+                        is_active == prev_active
+                        and str(t.get("updated_at") or t.get("created_at") or "")
+                        > str(prev.get("updated_at") or prev.get("created_at") or "")
+                    ):
+                        tasks_by_model[mid] = t
+
+            for mid in ordered_ids:
+                prev_row = latest.get(mid)
+                if prev_row and prev_row.get("state") in terminal:
+                    continue
+                latest[mid] = self.get_library_model(mid)
+
+            models_list = [latest[mid] for mid in ordered_ids if mid in latest]
+            ready_cnt = sum(1 for m in models_list if m.get("state") == "ready")
+            failed_cnt = sum(1 for m in models_list if m.get("state") == "failed")
+            cancelled_cnt = sum(1 for m in models_list if m.get("state") == "cancelled")
+            done_cnt = ready_cnt + failed_cnt + cancelled_cnt
+            active_items = [
+                {**m, **({"task": tasks_by_model[str(m.get("id"))]} if str(m.get("id")) in tasks_by_model else {})}
+                for m in models_list
+                if m.get("state") not in terminal
+            ]
+            if on_progress:
+                on_progress(
+                    {
+                        "total": len(ordered_ids),
+                        "ready": ready_cnt,
+                        "failed": failed_cnt,
+                        "cancelled": cancelled_cnt,
+                        "active": active_items,
+                    }
+                )
+            if done_cnt >= len(ordered_ids):
+                return {
+                    "all_ready": ready_cnt == len(ordered_ids),
+                    "summary": {
+                        "total": len(ordered_ids),
+                        "ready": ready_cnt,
+                        "failed": failed_cnt,
+                        "cancelled": cancelled_cnt,
+                    },
+                    "models": models_list,
+                }
+            if time.monotonic() >= deadline:
+                raise StudioClientError(
+                    f"批量等待模型入库超时（已就绪 {ready_cnt}/{len(ordered_ids)}）",
+                    code="WAIT_TIMEOUT",
+                    detail={"models": models_list},
+                    retryable=True,
+                )
+            time.sleep(poll_interval)
+
     # ── Native ComfyUI (M3) ──────────────────────────────────────────────────
 
     def native_status(self) -> dict[str, Any]:
@@ -562,6 +667,7 @@ class StudioClient:
         overwrite: bool = False,
         refresh: bool = True,
         via_userdata: bool = False,
+        sync_local: str | Path | None = None,
     ) -> dict[str, Any]:
         rel = normalize_native_workflow_path(name, ensure_json_ext=True)
         try:
@@ -606,6 +712,7 @@ class StudioClient:
             saved_meta = {"source": "comfy", "path": rel, "size": len(raw_bytes)}
 
         readback: dict[str, Any] | None = None
+        synced_local = False
         if saved_source == "comfy":
             rb_bytes, rb_meta = self.native_workflows_pull(rel)
             try:
@@ -615,6 +722,14 @@ class StudioClient:
                 json_match = False
             exact_match = rb_meta["sha256"] == local_sha
             normalized_match = rb_bytes.rstrip(b"\r\n") == raw_bytes.rstrip(b"\r\n")
+            if sync_local is not None and json_match and not exact_match:
+                sync_path = Path(sync_local)
+                sync_path.write_bytes(rb_bytes)
+                raw_bytes = rb_bytes
+                local_sha = rb_meta["sha256"]
+                exact_match = True
+                normalized_match = True
+                synced_local = True
             readback = {
                 "size": rb_meta["size"],
                 "sha256": rb_meta["sha256"],
@@ -632,12 +747,15 @@ class StudioClient:
             except StudioClientError:
                 refreshed_count = None
 
+        verified = bool(readback.get("json_equal")) if readback is not None else True
         return {
+            "verified": verified,
             "source": saved_source,
             "path": rel,
             "via": used_via,
             "local_size": len(raw_bytes),
             "local_sha256": local_sha,
+            **({"synced_local": True} if synced_local else {}),
             "workflow": saved_meta,
             "readback": readback,
             **({"refreshed_workflow_count": refreshed_count} if refreshed_count is not None else {}),
@@ -864,11 +982,13 @@ class StudioClient:
                     target = dest_root / f"{target.stem}-{idx}{target.suffix}"
                 target.write_bytes(blob)
                 item["local_path"] = str(target.resolve())
+                item.update(_inspect_output_bytes(blob))
                 saved_paths.append(item["local_path"])
 
         return {
             "prompt_id": prompt_id,
             "status": status_str or ("error" if errors else "success"),
+            "elapsed_seconds": round(time.monotonic() - started, 2),
             "errors": errors,
             "outputs": files,
             "saved_paths": saved_paths,
@@ -929,6 +1049,7 @@ class StudioClient:
         *,
         prompt: str = "a quiet studio test scene",
         negative: str = "",
+        nl: str | None = None,
         seed: int = 42,
         width: int | None = 1024,
         height: int | None = 1024,
@@ -938,7 +1059,7 @@ class StudioClient:
         on_progress: Callable[[dict[str, Any]], None] | None = None,
     ) -> dict[str, Any]:
         concrete = substitute_st_placeholders(
-            template_graph, prompt=prompt, negative=negative, seed=seed, width=width, height=height
+            template_graph, prompt=prompt, negative=negative, nl=nl, seed=seed, width=width, height=height
         )
         return self.native_run(
             concrete,
@@ -1139,6 +1260,7 @@ class StudioClient:
         *,
         prompt: str = "a quiet studio test scene",
         negative: str = "",
+        nl: str | None = None,
         seed: int = 42,
         width: int | None = 1024,
         height: int | None = 1024,
@@ -1150,7 +1272,7 @@ class StudioClient:
         on_progress: Callable[[dict[str, Any]], None] | None = None,
     ) -> dict[str, Any]:
         concrete = substitute_st_placeholders(
-            template_graph, prompt=prompt, negative=negative, seed=seed, width=width, height=height
+            template_graph, prompt=prompt, negative=negative, nl=nl, seed=seed, width=width, height=height
         )
         headers: dict[str, str] = {"Idempotency-Key": f"creation-test-{uuid.uuid4()}"}
         if workflow_id:
@@ -1236,11 +1358,13 @@ class StudioClient:
                     target = dest_root / f"{target.stem}-{idx}{target.suffix}"
                 target.write_bytes(blob)
                 item["local_path"] = str(target.resolve())
+                item.update(_inspect_output_bytes(blob))
                 saved_paths.append(item["local_path"])
 
         return {
             "prompt_id": prompt_id,
             "status": status_str,
+            "elapsed_seconds": round(time.monotonic() - started, 2),
             "status_detail": status,
             "outputs": files,
             "saved_paths": saved_paths,
@@ -1402,7 +1526,8 @@ class StudioClient:
             if target.exists():
                 target = dest_root / f"{target.stem}-{idx}{target.suffix}"
             local_path = self.download_asset(asset["id"], target)
-            saved.append({**asset, "local_path": local_path})
+            meta = _inspect_output_bytes(Path(local_path).read_bytes())
+            saved.append({**asset, "local_path": local_path, **meta})
         return saved
 
     def gallery(self, *, project_id: str | None = None, query: str | None = None) -> list[dict[str, Any]]:
