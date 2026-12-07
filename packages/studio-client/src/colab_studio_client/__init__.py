@@ -5,7 +5,7 @@ from __future__ import annotations
 from .client import StudioClient, StudioClientError
 from .mcp_server import create_mcp_server, run_stdio_server
 
-__version__ = "0.4.2"
+__version__ = "0.4.3"
 __all__ = [
     "StudioClient",
     "StudioClientError",

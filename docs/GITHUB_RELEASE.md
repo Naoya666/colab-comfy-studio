@@ -15,6 +15,7 @@
 - 同步更新版本号：
   - `api/app/__init__.py`
   - `pyproject.toml`
+  - `packages/studio-client/pyproject.toml`（及 `packages/studio-client/src/colab_studio_client/__init__.py`）
   - `web/package.json`（及 `web/package-lock.json`、`uv.lock`）
 - 正式发布分支/Tag 提交中，将 `docker-compose.example.yml`（本地 `docker-compose.yml` 不入库，改它不算版本变更）与文档中的推荐镜像固定到与该候选提交对应的版本 Tag（如 `ghcr.io/naoya666/colab-comfy-studio:v<版本号>`）或不可变镜像摘要，避免正式安装跟随 `:latest` 开发分支滚动。
 - 从最终候选提交重新生成并校验源码清单 `SOURCE_MANIFEST.sha256`：
@@ -23,7 +24,7 @@
   sha256sum -c SOURCE_MANIFEST.sha256
   ```
 
-注意区分 **程序版本号**（如 `0.4.2`）与单个 **工作流模板版本号**（如 H3 ref2v 的 `1.4.0`），避免混淆。
+注意区分 **程序版本号**（如 `0.4.3`）与单个 **工作流模板版本号**（如 H3 ref2v 的 `1.4.0`），避免混淆。
 
 ## 3. 本地检查命令
 

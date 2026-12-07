@@ -407,22 +407,27 @@ def test_offline_verification_output_is_outside_source_manifest():
     assert f"  {rel}/" not in manifest_text
 
 
-def test_release_version_and_compose_image_are_pinned_to_0_4_2():
+def test_release_version_and_compose_image_are_pinned_to_0_4_3():
     import json
     import tomllib
 
     from app import __version__
+    from colab_studio_client import __version__ as client_version
 
-    assert __version__ == "0.4.2"
+    assert __version__ == "0.4.3"
+    assert client_version == "0.4.3"
     pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-    assert pyproject["project"]["version"] == "0.4.2"
+    assert pyproject["project"]["version"] == "0.4.3"
+    client_pyproject = tomllib.loads((ROOT / "packages/studio-client/pyproject.toml").read_text(encoding="utf-8"))
+    assert client_pyproject["project"]["version"] == "0.4.3"
     web_pkg = json.loads((ROOT / "web/package.json").read_text(encoding="utf-8"))
-    assert web_pkg["version"] == "0.4.2"
+    assert web_pkg["version"] == "0.4.3"
     web_lock = json.loads((ROOT / "web/package-lock.json").read_text(encoding="utf-8"))
-    assert web_lock["version"] == "0.4.2"
-    assert web_lock["packages"][""]["version"] == "0.4.2"
+    assert web_lock["version"] == "0.4.3"
+    assert web_lock["packages"][""]["version"] == "0.4.3"
     uv_lock = tomllib.loads((ROOT / "uv.lock").read_text(encoding="utf-8"))
     assert next(pkg["version"] for pkg in uv_lock["package"] if pkg["name"] == "colab-gpu-studio") == __version__
+    assert next(pkg["version"] for pkg in uv_lock["package"] if pkg["name"] == "colab-studio-client") == client_version
     compose_text = (ROOT / "docker-compose.example.yml").read_text(encoding="utf-8")
-    assert "ghcr.io/naoya666/colab-comfy-studio:v0.4.2" in compose_text
+    assert "ghcr.io/naoya666/colab-comfy-studio:v0.4.3" in compose_text
     assert "ghcr.io/naoya666/colab-comfy-studio:latest" not in compose_text
