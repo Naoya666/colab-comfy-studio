@@ -1,12 +1,34 @@
 # Agent MCP 接入指南（`ccs-mcp` / `ccs mcp`）
 
-面向 **Claude Desktop / Cursor / Codex CLI / AGY CLI / T3 Code** 等本地 MCP 客户端的官方 `stdio` MCP Server（`ccs-mcp` / `studio-mcp` / `ccs mcp`），复用 [agent_client.py](../api/app/agent_client.py) 与 [agent_service.py](../api/app/agent_service.py)，通过 HTTPS + `STUDIO_API_TOKEN` 驱动 Colab GPU Studio，无需 SSH 登录宿主机。
+面向 **Claude Desktop / Cursor / Codex CLI / AGY CLI / T3 Code** 等本地 MCP 客户端的官方 `stdio` MCP Server（`ccs-mcp` / `studio-mcp` / `ccs mcp`），已打包为独立轻量纯客户端包 [packages/studio-client](../packages/studio-client/README.md)（`colab-studio-client`，仅依赖 `httpx` / `pillow` / `mcp`），通过 HTTPS + `STUDIO_API_TOKEN` 驱动 Colab GPU Studio，无需 SSH 登录宿主机，也不需要在 Agent 机器上克隆完整仓库。
 
-> 注意：本服务端模块位于 [mcp_server.py](../api/app/mcp_server.py)，与底层调用 Google Colab 官方远端执行环境的客户端适配器 [gpu/mcp.py](../api/app/gpu/mcp.py) 完全独立。
+> 注意：MCP Server 位于 [mcp_server.py](../packages/studio-client/src/colab_studio_client/mcp_server.py)（[api/app/mcp_server.py](../api/app/mcp_server.py) 为兼容透传层），与底层调用 Google Colab 官方远端执行环境的客户端适配器 [gpu/mcp.py](../api/app/gpu/mcp.py) 完全独立。
 
 ---
 
-## 1. 快速配置
+## 1. 安装与快速配置
+
+### 方式 A：在无源码仓库的电脑 / 远程 VPS 上独立安装（推荐）
+
+只需装 `colab-studio-client` 轻量包（不含 FastAPI / SQLAlchemy / 数据库等后端依赖）：
+
+```bash
+# 直接从 Git 仓库子目录安装为全局命令 ccs / ccs-mcp
+uv tool install "git+https://github.com/Naoya666/colab-comfy-studio.git#subdirectory=packages/studio-client"
+
+# 或从构建好的 wheel 离线安装（可通过 uv build --package colab-studio-client 构建）
+uv tool install colab_studio_client-0.4.2-py3-none-any.whl
+```
+
+然后配置远程 Studio 地址与 Token（写入 `~/.config/colab-comfy-studio/cli.json`，权限自动设为 `0600`）：
+
+```bash
+ccs config set \
+  --set-base-url "https://your-studio.example.com" \
+  --set-token "your-studio-api-token"
+```
+
+### 方式 B：在已有源码仓库的本机直接使用
 
 MCP Server 默认读取与 `ccs` CLI 相同的连接配置（优先级：命令行参数 > 环境变量 > `~/.config/colab-comfy-studio/cli.json`）：
 
@@ -40,7 +62,24 @@ uv run ccs config set \
 
 ## 2. 客户端配置示例
 
-### Claude Desktop / Cursor（日常生图默认配置）
+### 无源码 VPS / 全局安装后的配置（`uv tool install`）
+
+适用于 T3 Code（AGY CLI）、独立 `agy`、Claude Desktop、Cursor 等（无需克隆仓库，直接指向 `~/.local/bin/ccs-mcp`）：
+
+```json
+{
+  "mcpServers": {
+    "colab-gpu-studio": {
+      "command": "/home/<user>/.local/bin/ccs-mcp",
+      "args": ["--profile", "admin", "--toolsets", "all"]
+    }
+  }
+}
+```
+
+> **T3 Code + AGY CLI 路径提示**：T3 Code 会为 Antigravity provider 维护独立配置目录 `~/.t3/userdata/providers/antigravity/<hash>/config/mcp_config.json`（终端独立 `agy` 读 `~/.gemini/config/mcp_config.json`）。写入后在 T3 Code 新开一个 Thread 即可自动生效。
+
+### Claude Desktop / Cursor（本机源码目录模式，日常生图默认配置）
 
 ```json
 {

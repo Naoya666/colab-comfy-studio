@@ -2,7 +2,8 @@
 
 面向 **T3 Code / Codex CLI / AGY CLI** 等终端 Coding Agent 的官方轻量 CLI（`ccs` / `studio-cli`）与配套 Skill，全程通过 HTTPS + `STUDIO_API_TOKEN` 驱动，无需 SSH 登录宿主机。
 
-> 如需在 **Claude Desktop / Cursor** 等 MCP 客户端中以标准 MCP 协议（支持多模态看图预览、Toolsets/权限档位、Resources 与 Prompts）接入，请参阅 [Agent MCP 接入指南](./AGENT_MCP.md)（入口：`uv run ccs-mcp` 或 `uv run ccs mcp`）。
+> - **无源码机器独立安装**：CLI 与 MCP Server 已拆分为独立轻量包 [packages/studio-client](../packages/studio-client/README.md)（仅依赖 `httpx` / `pillow` / `mcp`），可在任意远程 VPS 一行安装：`uv tool install "git+https://github.com/Naoya666/colab-comfy-studio.git#subdirectory=packages/studio-client"`。
+> - **MCP 协议接入**：如需在 **T3 Code (AGY) / Claude Desktop / Cursor** 等客户端中以标准 MCP 协议接入，请参阅 [Agent MCP 接入指南](./AGENT_MCP.md)（入口：`ccs-mcp` 或 `ccs mcp`）。
 
 ## 1. 配置连接
 
