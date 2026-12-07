@@ -1308,3 +1308,182 @@ def test_civitai_red_resolution_auth_redirect_file_filter_and_hash_fallback(capl
     validate_controlled_upscale_source("https://civitai.red/api/download/models/3270971", source="civitai")
     with pytest.raises(ModelError):
         validate_controlled_upscale_source("https://evil-civitai.red/api/download/models/3270971", source="civitai")
+
+
+def test_search_civitai_nsfw_creator_filters_and_rich_metadata():
+    seen: list[tuple[str, dict[str, str]]] = []
+
+    def handler(request):
+        host = request.headers["host"]
+        seen.append((host, dict(request.url.params)))
+        if host == "civitai.com":
+            return httpx.Response(
+                200,
+                json={
+                    "items": [
+                        {
+                            "id": 9991,
+                            "name": "Krea2AshimaStyle",
+                            "type": "LORA",
+                            "nsfw": True,
+                            "creator": {"username": "12snow"},
+                            "modelVersions": [
+                                {"baseModel": "Krea 2", "availability": "EarlyAccess", "earlyAccessEndsAt": "2026-12-30T00:00:00Z"},
+                            ],
+                        }
+                    ]
+                },
+            )
+        if host == "huggingface.co":
+            return httpx.Response(
+                200,
+                json=[{"id": "12snow/krea2-ashima", "author": "12snow", "downloads": 420, "likes": 17, "gated": "auto"}],
+            )
+        return httpx.Response(404)
+
+    sources = Sources(source_http(handler))
+
+    # 1. Default search enables nsfw=true and returns enriched metadata.
+    cands, warnings = sources.search_with_warnings("ashima")
+    assert warnings == []
+    assert seen[0] == ("civitai.com", {"limit": "20", "nsfw": "true", "query": "ashima"})
+    assert seen[1] == ("huggingface.co", {"limit": "20", "search": "ashima"})
+    assert cands[0]["creator"] == "12snow"
+    assert cands[0]["nsfw"] is True
+    assert cands[0]["type"] == "LORA"
+    assert cands[0]["base_models"] == ["Krea 2"]
+    assert cands[0]["early_access"] is True
+    assert cands[1]["creator"] == "12snow"
+    assert cands[1]["downloads"] == 420
+    assert cands[1]["gated"] == "auto"
+
+    # 2. Creator-only search without query + source/type/include_nsfw filters.
+    seen.clear()
+    cands_creator, _ = sources.search_with_warnings(
+        "",
+        creator="12snow",
+        include_nsfw=False,
+        source="civitai",
+        model_type="loras",
+        limit=10,
+    )
+    assert len(cands_creator) == 1
+    assert seen == [
+        ("civitai.com", {"limit": "10", "nsfw": "false", "username": "12snow", "types": "LORA"})
+    ]
+
+    with pytest.raises(ModelError, match="至少需提供一个"):
+        sources.search_with_warnings("")
+
+
+def test_civitai_early_access_metadata_and_401_403_diagnostics():
+    version = {
+        "id": 4444,
+        "modelId": 3333,
+        "name": "v3.0",
+        "baseModel": "Krea 2",
+        "availability": "EarlyAccess",
+        "earlyAccessEndsAt": "2026-12-20T00:00:00Z",
+        "earlyAccessConfig": {"downloadPrice": 100, "chargeForDownload": True},
+        "trainedWords": ["verve_style"],
+        "model": {"name": "Anime Verve V3", "type": "LORA", "nsfw": True, "creator": {"username": "verve_author"}},
+        "files": [
+            {
+                "id": 5555,
+                "name": "Anime_Verve_V3_krea2.safetensors",
+                "sizeKB": 102400,
+                "hashes": {"SHA256": HASH},
+                "downloadUrl": "https://civitai.com/api/download/models/4444",
+            }
+        ],
+    }
+
+    def handler(request):
+        host = request.headers["host"]
+        if host == "civitai.com" and request.url.path == "/api/v1/model-versions/4444":
+            return httpx.Response(200, json=version)
+        if host == "civitai.com" and request.url.path == "/api/download/models/4444":
+            return httpx.Response(403, json={"message": "This version is in Early Access and requires 100 Buzz to unlock"})
+        if host == "civitai.com" and request.url.path == "/api/download/models/4445":
+            return httpx.Response(401, json={"error": "Unauthorized: Bearer secret-should-not-leak"})
+        if host == "huggingface.co":
+            return httpx.Response(403, json={"error": "Access to gated model requires accepting agreement"})
+        return httpx.Response(404)
+
+    http = source_http(handler)
+    sources = Sources(http)
+
+    files = sources.resolve({"url": "https://civitai.com/models/3333?modelVersionId=4444"})
+    assert len(files) == 1
+    assert files[0]["early_access"] is True
+    assert files[0]["availability"] == "EarlyAccess"
+    assert files[0]["early_access_config"]["downloadPrice"] == 100
+    assert files[0]["creator"] == "verve_author"
+    assert files[0]["nsfw"] is True
+
+    with pytest.raises(ModelError) as exc_buzz:
+        with http.stream("https://civitai.com/api/download/models/4444"):
+            pass
+    assert "Early Access" in str(exc_buzz.value) and "Buzz" in str(exc_buzz.value) and "403" in str(exc_buzz.value)
+
+    with pytest.raises(ModelError) as exc_401:
+        with http.stream("https://civitai.com/api/download/models/4445"):
+            pass
+    assert "鉴权" in str(exc_401.value) and "401" in str(exc_401.value)
+    assert "secret-should-not-leak" not in str(exc_401.value)
+
+    with pytest.raises(ModelError) as exc_hf:
+        with http.stream("https://huggingface.co/org/gated-model/resolve/main/a.safetensors"):
+            pass
+    assert "Gated" in str(exc_hf.value) and "许可" in str(exc_hf.value) and "403" in str(exc_hf.value)
+
+
+def test_inspect_workflow_summary_separates_ready_by_filename_from_needs_confirmation():
+    from app.gpu import model_dependencies as deps
+
+    ready_a = {
+        "id": "m-exact",
+        "filename": "krea2_exact.safetensors",
+        "relative_path": "krea2_exact.safetensors",
+        "model_type": "checkpoints",
+        "state": "ready",
+        "size": 1024,
+        "sha256": HASH,
+    }
+    dup_1 = {
+        "id": "m-dup-1",
+        "filename": "shared_lora.safetensors",
+        "relative_path": "a/shared_lora.safetensors",
+        "model_type": "loras",
+        "state": "ready",
+        "size": 100,
+    }
+    dup_2 = {
+        "id": "m-dup-2",
+        "filename": "shared_lora.safetensors",
+        "relative_path": "b/shared_lora.safetensors",
+        "model_type": "loras",
+        "state": "ready",
+        "size": 200,
+    }
+
+    exact_graph = {
+        "1": {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": "krea2_exact.safetensors"}},
+    }
+    res_exact = deps.inspect_workflow(exact_graph, [ready_a])
+    assert res_exact["models_ready"] is True
+    assert res_exact["summary"]["ready"] == 0
+    assert res_exact["summary"]["ready_by_filename"] == 1
+    assert res_exact["summary"]["ready_effective"] == 1
+    assert res_exact["summary"]["needs_confirmation"] == 0
+    assert res_exact["summary"]["action_required"] == 0
+
+    mixed_graph = {
+        "1": {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": "krea2_exact.safetensors"}},
+        "2": {"class_type": "LoraLoader", "inputs": {"lora_name": "shared_lora.safetensors", "strength_model": 1.0, "strength_clip": 1.0}},
+    }
+    res_mixed = deps.inspect_workflow(mixed_graph, [ready_a, dup_1, dup_2])
+    assert res_mixed["models_ready"] is False
+    assert res_mixed["summary"]["ready_by_filename"] == 1
+    assert res_mixed["summary"]["needs_confirmation"] == 1
+    assert res_mixed["summary"]["action_required"] == 1

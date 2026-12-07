@@ -19,6 +19,7 @@ import zipfile
 from contextlib import closing, contextmanager
 from contextvars import ContextVar
 from pathlib import Path, PurePosixPath
+from typing import Any
 from urllib.parse import parse_qs, quote, unquote, urlencode, urljoin, urlsplit, urlunsplit
 
 import httpx
@@ -603,11 +604,61 @@ class SourceHTTP:
         raise ModelError("下载来源重定向次数过多")
 
     @staticmethod
+    def _inspect_auth_error(response) -> tuple[str, str]:
+        """Classify a 401/403 response internally without ever echoing raw upstream text."""
+        host = ""
+        req = getattr(response, "request", None)
+        if req is not None:
+            host = str(req.headers.get("host") or getattr(req.url, "host", "") or "").lower()
+        body_text = ""
+        try:
+            raw = bytearray()
+            for chunk in response.iter_bytes(4096):
+                raw.extend(chunk)
+                if len(raw) >= 4096:
+                    break
+            body_text = bytes(raw[:4096]).decode("utf-8", errors="ignore").strip()
+        except Exception:
+            body_text = ""
+        return host, body_text.lower()
+
+    @staticmethod
     def check(response):
         code = response.status_code
         if code >= 400:
-            message = {401: "鉴权失败，请更新下载源凭据", 403: "无权限或许可未接受，请到来源页面授权/接受许可",
-                       404: "模型或版本不存在，或链接已失效", 429: "来源限流，请稍后重试"}.get(code, "来源服务错误，请稍后重试")
+            if code in {401, 403}:
+                host, body_lower = SourceHTTP._inspect_auth_error(response)
+                civitai_host = normalize_civitai_host(host)
+                if code == 401:
+                    if civitai_host:
+                        if any(k in body_lower for k in ("early access", "earlyaccess", "buzz", "purchase", "unlock")):
+                            message = "鉴权失败：Civitai 模型处于 Early Access 或需 Buzz 积分解锁，请登录并解锁后重试"
+                        else:
+                            message = "鉴权失败，请配置或更新 Civitai API Token（部分模型/NSFW 版本需要登录凭据）"
+                    elif host == "huggingface.co":
+                        message = "鉴权失败，请配置或更新 Hugging Face Token（私有或受限仓库需要有效凭据）"
+                    else:
+                        message = "鉴权失败，请更新下载源凭据"
+                else:
+                    if civitai_host:
+                        if any(k in body_lower for k in ("early access", "earlyaccess", "buzz", "purchase", "unlock", "paid")):
+                            message = "无权限（Civitai Early Access / Buzz 积分解锁限制，或许可未接受）：请到 Civitai 页面使用积分/权限解锁后再试"
+                        elif any(k in body_lower for k in ("login", "sign in", "unauthorized", "authentication", "nsfw")):
+                            message = "无权限或许可未接受：Civitai 要求登录/配置有效 API Token，或需开启账号 NSFW 权限"
+                        else:
+                            message = "无权限或许可未接受：请确认 Civitai API Token、到页面接受许可，或检查该版本是否需要 Early Access / Buzz 解锁"
+                    elif host == "huggingface.co":
+                        if any(k in body_lower for k in ("gated", "access", "accept", "agreement", "license")):
+                            message = "无权限或许可未接受：Hugging Face 受限（Gated）仓库需先在页面接受许可协议并配置 HF Token"
+                        else:
+                            message = "无权限或许可未接受，请到 Hugging Face 仓库页面授权/接受许可并确认 Token 权限"
+                    else:
+                        message = "无权限或许可未接受，请到来源页面授权/接受许可"
+                raise ModelError(f"{message}（HTTP {code}）")
+            message = {
+                404: "模型或版本不存在，或链接已失效",
+                429: "来源限流，请稍后重试",
+            }.get(code, "来源服务错误，请稍后重试")
             error = SourceNotFound if code == 404 else ModelError
             raise error(f"{message}（HTTP {code}）")
         if code != 200:
@@ -631,6 +682,14 @@ class SourceHTTP:
 
 CIVITAI_TYPES = {"Checkpoint": "checkpoints", "LORA": "loras", "LoCon": "loras", "VAE": "vae",
                  "TextualInversion": "embeddings", "Controlnet": "controlnet", "Upscaler": "upscale_models"}
+CIVITAI_SEARCH_TYPE_MAP = {
+    "checkpoints": "Checkpoint",
+    "loras": "LORA",
+    "vae": "VAE",
+    "embeddings": "TextualInversion",
+    "controlnet": "Controlnet",
+    "upscale_models": "Upscaler",
+}
 
 
 class Sources:
@@ -647,6 +706,15 @@ class Sources:
             allowed = SAFE_EXTENSIONS | ULTRALYTICS_PT_EXTENSIONS
         else:
             allowed = SAFE_EXTENSIONS
+        availability = version.get("availability")
+        early_access_ends_at = version.get("earlyAccessEndsAt")
+        early_access_config = version.get("earlyAccessConfig")
+        is_early_access = (
+            (isinstance(availability, str) and availability.strip().lower() == "earlyaccess")
+            or bool(early_access_ends_at)
+        )
+        creator_obj = model.get("creator") if isinstance(model.get("creator"), dict) else None
+        creator_name = creator_obj.get("username") if isinstance(creator_obj, dict) else None
         result = []
         for f in version.get("files") or []:
             ext = PurePosixPath(f["name"]).suffix.lower()
@@ -654,16 +722,29 @@ class Sources:
                 continue
             item_type = requested_type if (requested_type in ULTRALYTICS_MODEL_TYPES and ext in ULTRALYTICS_PT_EXTENSIONS) else model_type
             digest = (f.get("hashes") or {}).get("SHA256")
-            result.append({"display_name": model.get("name") or version.get("name"), "filename": f["name"],
-                           "model_type": item_type,
-                           "architecture": version.get("baseModel") or "unknown", "source": "civitai",
-                           "source_url": f"https://{civitai_host}/models/{version.get('modelId')}?modelVersionId={version['id']}",
-                           "download_url": https_url(f["downloadUrl"]),
-                           "expected_sha256": digest.lower() if isinstance(digest, str) and SHA.fullmatch(digest) else None,
-                           "expected_size": None,  # sizeKB is rounded, not an exact byte count
-                           "reported_size": round(float(f.get("sizeKB") or 0) * 1024),
-                           "source_identity": {"model_id": version.get("modelId"), "version_id": version["id"], "file_id": f["id"]},
-                           "version_name": version.get("name"), "trigger_words": version.get("trainedWords") or []})
+            entry = {"display_name": model.get("name") or version.get("name"), "filename": f["name"],
+                     "model_type": item_type,
+                     "architecture": version.get("baseModel") or "unknown", "source": "civitai",
+                     "source_url": f"https://{civitai_host}/models/{version.get('modelId')}?modelVersionId={version['id']}",
+                     "download_url": https_url(f["downloadUrl"]),
+                     "expected_sha256": digest.lower() if isinstance(digest, str) and SHA.fullmatch(digest) else None,
+                     "expected_size": None,  # sizeKB is rounded, not an exact byte count
+                     "reported_size": round(float(f.get("sizeKB") or 0) * 1024),
+                     "source_identity": {"model_id": version.get("modelId"), "version_id": version["id"], "file_id": f["id"]},
+                     "version_name": version.get("name"), "trigger_words": version.get("trainedWords") or []}
+            if isinstance(creator_name, str) and creator_name.strip():
+                entry["creator"] = creator_name.strip()
+            if model.get("nsfw") is True:
+                entry["nsfw"] = True
+            if isinstance(availability, str) and availability.strip() and availability.strip().lower() != "public":
+                entry["availability"] = availability.strip()
+            if is_early_access:
+                entry["early_access"] = True
+                if early_access_ends_at:
+                    entry["early_access_ends_at"] = early_access_ends_at
+                if isinstance(early_access_config, dict) and early_access_config:
+                    entry["early_access_config"] = early_access_config
+            result.append(entry)
         return result
 
     def _hf_resolve_url(self, url: str, *, model_type: str | None = None):
@@ -885,36 +966,144 @@ class Sources:
             raise ModelError("该目录下没有符合当前分类安全策略的受支持模型文件（目录链接需选择具体权重文件）")
         return files
 
-    def search_with_warnings(self, query):
-        if not isinstance(query, str) or not 1 <= len(query) <= 200:
+    def search_with_warnings(
+        self,
+        query: str = "",
+        *,
+        include_nsfw: bool = True,
+        creator: str | None = None,
+        source: str | None = None,
+        model_type: str | None = None,
+        limit: int = 20,
+    ):
+        clean_query = query.strip() if isinstance(query, str) else ""
+        clean_creator = creator.strip() if isinstance(creator, str) and creator.strip() else None
+        if not clean_query and not clean_creator:
+            raise ModelError("搜索名称或作者名至少需提供一个")
+        if clean_query and len(clean_query) > 200:
             raise ModelError("搜索名称需为 1–200 字符")
+        if clean_creator and len(clean_creator) > 100:
+            raise ModelError("作者名长度不能超过 100 字符")
+        norm_source = (source or "all").strip().lower()
+        if norm_source == "hf":
+            norm_source = "huggingface"
+        if norm_source not in {"all", "civitai", "huggingface"}:
+            raise ModelError("source 仅支持 all、civitai 或 huggingface")
+        try:
+            eff_limit = max(1, min(int(limit), 50))
+        except (TypeError, ValueError) as exc:
+            raise ModelError("limit 必须为整数") from exc
+
         candidates = []
         warnings = []
         errors = []
-        try:
-            data = self.http.json("https://civitai.com/api/v1/models?" + urlencode({"query": query, "limit": 20}))
-            candidates.extend(
-                {"name": m["name"], "source": "civitai", "url": f"https://civitai.com/models/{m['id']}"}
-                for m in data.get("items") or []
-                if isinstance(m, dict) and m.get("id") is not None and m.get("name")
-            )
-        except ModelError as exc:
-            errors.append(str(exc))
-            warnings.append(f"Civitai 暂不可用：{exc}")
-        try:
-            hf = self.http.json("https://huggingface.co/api/models?" + urlencode({"search": query, "limit": 20}))
-            candidates.extend(
-                {"name": m["id"], "source": "huggingface", "url": "https://huggingface.co/" + m["id"]}
-                for m in (hf if isinstance(hf, list) else [])
-                if isinstance(m, dict) and m.get("id")
-            )
-        except ModelError as exc:
-            errors.append(str(exc))
-            warnings.append(f"Hugging Face 暂不可用：{exc}")
-        if len(errors) == 2:
+        enabled_sources = 0
+
+        if norm_source in {"all", "civitai"}:
+            enabled_sources += 1
+            try:
+                civitai_params: dict[str, Any] = {
+                    "limit": eff_limit,
+                    "nsfw": "true" if include_nsfw else "false",
+                }
+                if clean_query:
+                    civitai_params["query"] = clean_query
+                if clean_creator:
+                    civitai_params["username"] = clean_creator
+                if model_type:
+                    mapped_type = CIVITAI_SEARCH_TYPE_MAP.get(str(model_type).strip().lower())
+                    if mapped_type:
+                        civitai_params["types"] = mapped_type
+                data = self.http.json("https://civitai.com/api/v1/models?" + urlencode(civitai_params))
+                for m in data.get("items") or []:
+                    if not (isinstance(m, dict) and m.get("id") is not None and m.get("name")):
+                        continue
+                    item: dict[str, Any] = {
+                        "name": m["name"],
+                        "source": "civitai",
+                        "url": f"https://civitai.com/models/{m['id']}",
+                    }
+                    c_creator = (m.get("creator") or {}).get("username") if isinstance(m.get("creator"), dict) else None
+                    if isinstance(c_creator, str) and c_creator.strip():
+                        item["creator"] = c_creator.strip()
+                    if isinstance(m.get("type"), str) and m["type"]:
+                        item["type"] = m["type"]
+                    if isinstance(m.get("nsfw"), bool):
+                        item["nsfw"] = m["nsfw"]
+                    versions = m.get("modelVersions") if isinstance(m.get("modelVersions"), list) else []
+                    base_models = list(
+                        dict.fromkeys(
+                            v.get("baseModel")
+                            for v in versions
+                            if isinstance(v, dict) and isinstance(v.get("baseModel"), str) and v.get("baseModel")
+                        )
+                    )
+                    if base_models:
+                        item["base_models"] = base_models
+                    if any(
+                        isinstance(v, dict)
+                        and (
+                            str(v.get("availability") or "").strip().lower() == "earlyaccess"
+                            or bool(v.get("earlyAccessEndsAt"))
+                        )
+                        for v in versions
+                    ):
+                        item["early_access"] = True
+                    candidates.append(item)
+            except ModelError as exc:
+                errors.append(str(exc))
+                warnings.append(f"Civitai 暂不可用：{exc}")
+
+        if norm_source in {"all", "huggingface"}:
+            enabled_sources += 1
+            try:
+                hf_params: dict[str, Any] = {"limit": eff_limit}
+                if clean_query:
+                    hf_params["search"] = clean_query
+                if clean_creator:
+                    hf_params["author"] = clean_creator
+                hf = self.http.json("https://huggingface.co/api/models?" + urlencode(hf_params))
+                for m in (hf if isinstance(hf, list) else []):
+                    if not (isinstance(m, dict) and m.get("id")):
+                        continue
+                    item = {
+                        "name": m["id"],
+                        "source": "huggingface",
+                        "url": "https://huggingface.co/" + m["id"],
+                    }
+                    if isinstance(m.get("author"), str) and m["author"].strip():
+                        item["creator"] = m["author"].strip()
+                    if isinstance(m.get("downloads"), int):
+                        item["downloads"] = m["downloads"]
+                    if isinstance(m.get("likes"), int):
+                        item["likes"] = m["likes"]
+                    if m.get("gated"):
+                        item["gated"] = m["gated"]
+                    candidates.append(item)
+            except ModelError as exc:
+                errors.append(str(exc))
+                warnings.append(f"Hugging Face 暂不可用：{exc}")
+
+        if enabled_sources and len(errors) == enabled_sources:
             raise ModelError(errors[0])
         return candidates, warnings
 
-    def search(self, query):
-        candidates, _ = self.search_with_warnings(query)
+    def search(
+        self,
+        query: str = "",
+        *,
+        include_nsfw: bool = True,
+        creator: str | None = None,
+        source: str | None = None,
+        model_type: str | None = None,
+        limit: int = 20,
+    ):
+        candidates, _ = self.search_with_warnings(
+            query,
+            include_nsfw=include_nsfw,
+            creator=creator,
+            source=source,
+            model_type=model_type,
+            limit=limit,
+        )
         return candidates

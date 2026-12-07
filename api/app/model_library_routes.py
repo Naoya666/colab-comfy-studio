@@ -67,9 +67,25 @@ def resolve(body: dict, user=Depends(current_user), st=Depends(get_store)):
 
 
 @router.get("/model-library/search")
-def search(q: str, user=Depends(current_user), st=Depends(get_store)):
+def search(
+    q: str = "",
+    include_nsfw: bool = True,
+    creator: str | None = None,
+    source: str | None = None,
+    model_type: str | None = None,
+    limit: int = 20,
+    user=Depends(current_user),
+    st=Depends(get_store),
+):
     with library(st, user) as lib:
-        candidates, warnings = Sources(lib.http).search_with_warnings(q)
+        candidates, warnings = Sources(lib.http).search_with_warnings(
+            q,
+            include_nsfw=include_nsfw,
+            creator=creator,
+            source=source,
+            model_type=model_type,
+            limit=limit,
+        )
         return ok({"candidates": candidates, "warnings": warnings, "requires_confirmation": True})
 
 

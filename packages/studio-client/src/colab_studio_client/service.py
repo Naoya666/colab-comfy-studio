@@ -81,6 +81,100 @@ _LOCAL_LORA_TAG_RE = re.compile(r"<lora:([^:<>]+):([^<>]+)>")
 _LOCAL_SAMPLER_CLASSES = frozenset(
     {"KSampler", "KSamplerAdvanced", "SamplerCustom", "SamplerCustomAdvanced", "KSamplerSelect", "BasicScheduler"}
 )
+_PURE_INT_RE = re.compile(r"^[+-]?\d+$")
+
+
+def coerce_int_seed(value: int | str | None, *, field_name: str = "seed") -> int | None:
+    """Losslessly parse an int or decimal-string seed (prevents JS/JSON float rounding on 53-bit seeds)."""
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise StudioClientError(f"{field_name} 必须为整数或纯数字字符串", code="CLI_INPUT")
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str):
+        cleaned = value.strip()
+        if _PURE_INT_RE.fullmatch(cleaned):
+            return int(cleaned)
+    raise StudioClientError(f"{field_name} 必须为整数或纯数字字符串（收到 {value!r}）", code="CLI_INPUT")
+
+
+def coerce_workflow_params(
+    workflow_row: dict[str, Any] | None,
+    params: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Losslessly convert pure-integer strings inside params for integer/seed workflow parameters."""
+    if not params:
+        return {}
+    manifest = workflow_row.get("manifest") if isinstance(workflow_row, dict) else None
+    param_defs = manifest.get("parameters") if isinstance(manifest, dict) else None
+    int_keys: set[str] = set()
+    if isinstance(param_defs, dict):
+        for name, spec in param_defs.items():
+            if isinstance(spec, dict) and str(spec.get("type") or "").strip().lower() == "integer":
+                int_keys.add(str(name))
+    out: dict[str, Any] = {}
+    for k, v in params.items():
+        key_str = str(k)
+        key_lower = key_str.lower()
+        is_int_target = (
+            key_str in int_keys
+            or key_lower in {"seed", "noise_seed"}
+            or key_lower.endswith("_seed")
+        )
+        if is_int_target and isinstance(v, str):
+            cleaned = v.strip()
+            if _PURE_INT_RE.fullmatch(cleaned):
+                out[k] = int(cleaned)
+                continue
+        out[k] = v
+    return out
+
+
+def build_transfer_payload(
+    target_pool: str,
+    *,
+    confirmed: bool = True,
+    retain_idle_minutes: int | None = None,
+    creation_options: dict[str, Any] | None = None,
+    native_options: dict[str, Any] | None = None,
+    model_storage_mode: str | None = None,
+    cache_gb: int | None = None,
+    cache_max_age_minutes: int | None = None,
+    max_runtime_minutes: int | None = None,
+    plugin_generation: str | None = None,
+    expected_version: int | None = None,
+) -> dict[str, Any]:
+    """Build a normalized payload for POST /api/gpu/instances/{id}/transfer."""
+    payload: dict[str, Any] = {
+        "target_pool": target_pool,
+        "confirmed": confirmed,
+    }
+    if expected_version is not None:
+        payload["expected_version"] = int(expected_version)
+    if target_pool == "creation":
+        opts = dict(creation_options or {})
+        if retain_idle_minutes is not None:
+            opts["retain_idle_minutes"] = int(retain_idle_minutes)
+        if opts:
+            payload["creation_options"] = opts
+    elif target_pool == "native":
+        opts = dict(native_options or {})
+        if retain_idle_minutes is not None:
+            opts["retain_idle_minutes"] = int(retain_idle_minutes)
+        if model_storage_mode is not None:
+            opts["model_storage_mode"] = model_storage_mode
+        if cache_gb is not None:
+            opts["cache_gb"] = int(cache_gb)
+        if cache_max_age_minutes is not None:
+            opts["cache_max_age_minutes"] = int(cache_max_age_minutes)
+        if max_runtime_minutes is not None:
+            opts["max_runtime_minutes"] = int(max_runtime_minutes)
+        if plugin_generation is not None:
+            opts["plugin_generation"] = plugin_generation
+        if opts:
+            payload["native_options"] = opts
+    return payload
 
 
 def read_config(config_path: Path = CONFIG_PATH) -> dict[str, Any]:
@@ -1443,7 +1537,7 @@ def submit_generation_job(
     instance_id: str | None = None,
     prompt: str | None = None,
     negative: str | None = None,
-    seed: int | None = None,
+    seed: int | str | None = None,
     params: dict[str, Any] | None = None,
     refs: dict[str, str] | list[tuple[str, str]] | None = None,
     ref_asset_ids: dict[str, str] | None = None,
@@ -1451,14 +1545,14 @@ def submit_generation_job(
 ) -> dict[str, Any]:
     wf = resolve_workflow_row(client, workflow, version=version)
     resolved_project = client.ensure_project(project_id)
-    merged_params = dict(params or {})
+    merged_params = coerce_workflow_params(wf, params)
     prompt_key, negative_key, seed_key = resolve_workflow_param_names(wf)
     if prompt is not None:
         merged_params[prompt_key] = prompt
     if negative is not None:
         merged_params[negative_key] = negative
     if seed is not None:
-        merged_params[seed_key] = seed
+        merged_params[seed_key] = coerce_int_seed(seed, field_name="seed")
 
     asset_ids: list[str] = []
     ref_pairs = list(refs.items()) if isinstance(refs, dict) else list(refs or [])

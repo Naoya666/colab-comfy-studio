@@ -1431,9 +1431,10 @@ def inspect_workflow(payload, models, *, node_types=None):
         1 for d in matched if d["status"] == "needs_confirmation" and d.get("match_kind") == "exact_filename"
     )
     in_progress_count = sum(1 for d in matched if d["status"] in in_progress_states)
-    needs_confirm_count = sum(1 for d in matched if d["status"] == "needs_confirmation")
+    needs_confirm_count = sum(1 for d in matched if d.get("effective_status") == "needs_confirmation")
     unresolved_count = sum(1 for d in matched if d["status"] == "unresolved")
     manual_review_count = sum(1 for d in matched if d["status"] == "manual_review")
+    action_required_count = needs_confirm_count + unresolved_count + manual_review_count
     with_source_count = sum(1 for d in matched if bool(d.get("source_hint")))
     optional_count = sum(1 for d in matched if not d.get("required", True) or d.get("disabled"))
     complete_strict = all(not d.get("required", True) or d.get("disabled") or d["status"] == "matched" for d in matched)
@@ -1457,6 +1458,7 @@ def inspect_workflow(payload, models, *, node_types=None):
             "needs_confirmation": needs_confirm_count,
             "unresolved": unresolved_count,
             "manual_review": manual_review_count,
+            "action_required": action_required_count,
             "with_source_hint": with_source_count,
             "optional": optional_count,
         },

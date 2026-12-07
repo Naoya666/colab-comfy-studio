@@ -3,6 +3,7 @@
 from colab_studio_client.mcp_server import (  # noqa: F401
     ALL_TOOLSETS,
     DEFAULT_IMAGE_MAX_DIM,
+    DEFAULT_MAX_WAIT_SECONDS,
     DEFAULT_PROFILE,
     DEFAULT_TOOLSETS,
     DEFAULT_WAIT_SECONDS,

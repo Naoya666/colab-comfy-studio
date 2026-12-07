@@ -201,6 +201,27 @@ class StudioClient:
         self._owns_client = client is None
         self._client = client or httpx.Client(base_url=self.base_url, timeout=timeout, follow_redirects=True)
 
+    @classmethod
+    def from_cli_config(
+        cls,
+        *,
+        base_url: str | None = None,
+        token: str | None = None,
+        config_path: str | Path | None = None,
+        timeout: float = 60.0,
+        client: httpx.Client | None = None,
+    ) -> StudioClient:
+        """Create a StudioClient using CLI config (~/.config/colab-comfy-studio/cli.json) and env vars."""
+        from .service import CONFIG_PATH, resolve_connection
+
+        cfg_path = Path(config_path) if config_path is not None else CONFIG_PATH
+        resolved_url, resolved_token = resolve_connection(
+            base_url=base_url,
+            token=token,
+            config_path=cfg_path,
+        )
+        return cls(resolved_url, resolved_token, timeout=timeout, client=client)
+
     def close(self) -> None:
         if self._owns_client:
             self._client.close()
@@ -372,8 +393,29 @@ class StudioClient:
     def inspect_workflow_models(self, payload: dict[str, Any]) -> dict[str, Any]:
         return self.request_json("POST", "/api/gpu/model-library/inspect-workflow", json_body=payload)
 
-    def search_models(self, query: str) -> dict[str, Any]:
-        return self.request_json("GET", "/api/gpu/model-library/search", params={"q": query})
+    def search_models(
+        self,
+        query: str = "",
+        *,
+        include_nsfw: bool = True,
+        creator: str | None = None,
+        source: str | None = None,
+        model_type: str | None = None,
+        limit: int | None = None,
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {
+            "q": query or "",
+            "include_nsfw": "true" if include_nsfw else "false",
+        }
+        if creator:
+            params["creator"] = creator
+        if source:
+            params["source"] = source
+        if model_type:
+            params["model_type"] = model_type
+        if limit is not None:
+            params["limit"] = int(limit)
+        return self.request_json("GET", "/api/gpu/model-library/search", params=params)
 
     def resolve_model_url(self, url: str, *, model_type: str | None = None) -> dict[str, Any]:
         body: dict[str, Any] = {"url": url}
@@ -1176,6 +1218,9 @@ class StudioClient:
         asset_ids: list[str] | None = None,
         spec: dict[str, Any] | None = None,
         account_id: str | None = None,
+        requested_instance_id: str | None = None,
+        retain_after_smoke: bool = False,
+        preserve_original_images: bool | None = None,
         idempotency_key: str | None = None,
     ) -> dict[str, Any]:
         body: dict[str, Any] = {
@@ -1188,6 +1233,12 @@ class StudioClient:
             body["spec"] = spec
         if account_id:
             body["account_id"] = account_id
+        if requested_instance_id and requested_instance_id.strip():
+            body["requested_instance_id"] = requested_instance_id.strip()
+        if retain_after_smoke:
+            body["retain_after_smoke"] = True
+        if preserve_original_images is not None:
+            body["preserve_original_images"] = bool(preserve_original_images)
         return self.request_json(
             "POST",
             f"/api/gpu/workflows/{workflow_id}/real-smoke",
@@ -1568,8 +1619,20 @@ class StudioClient:
         data = self.request_json("GET", "/api/gpu/instances")
         return data if isinstance(data, list) else data.get("instances", data.get("items", []))
 
-    def stop_instance(self, instance_id: str) -> dict[str, Any]:
-        return self.request_json("POST", f"/api/gpu/instances/{instance_id}/stop")
+    def stop_instance(
+        self,
+        instance_id: str,
+        *,
+        confirmed: bool = True,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        resolved_key = (idempotency_key or "").strip() or f"stop-{uuid.uuid4()}"
+        return self.request_json(
+            "POST",
+            f"/api/gpu/instances/{instance_id}/stop",
+            json_body={"confirmed": confirmed},
+            headers={"Idempotency-Key": resolved_key},
+        )
 
     def transfer_instance_preview(self, instance_id: str, target_pool: str | None = None) -> dict[str, Any]:
         params = {"target_pool": target_pool} if target_pool else None

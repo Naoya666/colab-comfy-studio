@@ -569,3 +569,302 @@ async def test_instance_transfer_sends_idempotency_key_and_supports_ephemeral(mo
     )
     assert cli_args.target == "ephemeral"
     assert cli_args.idempotency_key == "cli-key-1"
+
+
+@pytest.mark.asyncio
+async def test_stop_instance_and_transfer_options_wait_and_optional_preview(monkeypatch):
+    from colab_studio_client.cli import build_parser as build_ccs_parser
+    from colab_studio_client.cli import main as ccs_main
+
+    captured: list[tuple[str, str, dict, dict]] = []
+    studio = StudioClient("http://testserver", "mcp-test-tok")
+
+    def _fake_request_json(method, path, *, params=None, json_body=None, headers=None, **kw):
+        captured.append((method, path, dict(json_body or {}), dict(headers or {})))
+        if path.endswith("/stop"):
+            return {"id": "inst-1", "state": "stopping"}
+        if path.endswith("/transfer-preview"):
+            return {"instance_id": "inst-1", "targets": {"creation": {"ok": True}, "ephemeral": {"ok": True}}}
+        if path.endswith("/transfer"):
+            return {"instance_id": "inst-1", "transfer_job_id": "tx-job-1", "state": "transferring"}
+        if path == "/api/gpu/jobs/tx-job-1":
+            return {"id": "tx-job-1", "state": "completed", "job_kind": "instance_transfer"}
+        return {"ok": True}
+
+    monkeypatch.setattr(studio, "request_json", _fake_request_json)
+
+    # 1. stop_instance sends confirmed=True + Idempotency-Key.
+    studio.stop_instance("inst-1", idempotency_key="stop-key-1")
+    assert captured[-1][0] == "POST"
+    assert captured[-1][1] == "/api/gpu/instances/inst-1/stop"
+    assert captured[-1][2] == {"confirmed": True}
+    assert captured[-1][3]["Idempotency-Key"] == "stop-key-1"
+
+    mcp = create_mcp_server(client=studio, profile="admin", toolsets="all")
+
+    # 2. MCP instance_manage(action="stop") works with auto-generated Idempotency-Key.
+    data_stop, _, is_err = _parse_result(
+        await mcp.call_tool("instance_manage", {"instance_id": "inst-1", "action": "stop"})
+    )
+    assert not is_err
+    assert data_stop["state"] == "stopping"
+    assert captured[-1][2] == {"confirmed": True}
+    assert captured[-1][3]["Idempotency-Key"].startswith("stop-")
+
+    # 3. MCP transfer_preview does not require target_pool.
+    data_prev, _, is_err = _parse_result(
+        await mcp.call_tool("instance_manage", {"instance_id": "inst-1", "action": "transfer_preview"})
+    )
+    assert not is_err
+    assert "targets" in data_prev
+
+    # 4. MCP transfer passes creation_options/retain_idle_minutes and waits on transfer_job_id.
+    data_tx, _, is_err = _parse_result(
+        await mcp.call_tool(
+            "instance_manage",
+            {
+                "instance_id": "inst-1",
+                "action": "transfer",
+                "target_pool": "creation",
+                "retain_idle_minutes": 20,
+                "wait": True,
+                "wait_seconds": 30,
+            },
+        )
+    )
+    assert not is_err
+    assert data_tx["transfer"]["transfer_job_id"] == "tx-job-1"
+    assert data_tx["job"]["state"] == "completed"
+    tx_req = next(c for c in captured if c[1].endswith("/transfer"))
+    assert tx_req[2] == {
+        "target_pool": "creation",
+        "confirmed": True,
+        "creation_options": {"retain_idle_minutes": 20},
+    }
+
+    # 5. CLI supports --preview without --target, --target-pool, --retain-idle-minutes, --wait, --wait-seconds.
+    parsed_preview = build_ccs_parser().parse_args(["instances", "transfer", "inst-1", "--preview"])
+    assert parsed_preview.preview is True and parsed_preview.target is None
+    parsed_tx = build_ccs_parser().parse_args(
+        [
+            "instances",
+            "transfer",
+            "inst-1",
+            "--target-pool",
+            "native",
+            "--retain-idle-minutes",
+            "15",
+            "--model-storage-mode",
+            "local",
+            "--cache-gb",
+            "40",
+            "--wait",
+            "--wait-seconds",
+            "60",
+        ]
+    )
+    assert parsed_tx.target == "native"
+    assert parsed_tx.retain_idle_minutes == 15
+    assert parsed_tx.cache_gb == 40
+    assert parsed_tx.wait is True
+    assert parsed_tx.timeout == 60.0
+
+    rc = ccs_main(
+        ["instances", "transfer", "inst-1", "--target-pool", "creation", "--retain-idle-minutes", "12", "--wait"],
+        client=studio,
+    )
+    assert rc == 0
+
+
+@pytest.mark.asyncio
+async def test_workflow_smoke_instance_reuse_retain_53bit_seed_and_wait_cap(monkeypatch):
+    from colab_studio_client.client import StudioClientError
+    from colab_studio_client.mcp_server import DEFAULT_MAX_WAIT_SECONDS, _clamp_wait
+
+    # 1. MCP _clamp_wait enforces safe default upper cap (90s) and honors env override.
+    assert _clamp_wait(180.0) == DEFAULT_MAX_WAIT_SECONDS == 90.0
+    assert _clamp_wait(None) == 45.0
+    monkeypatch.setenv("STUDIO_MCP_MAX_WAIT_SECONDS", "120")
+    assert _clamp_wait(600.0) == 120.0
+    monkeypatch.delenv("STUDIO_MCP_MAX_WAIT_SECONDS", raising=False)
+
+    studio = StudioClient("http://testserver", "mcp-test-tok")
+    smoke_calls: list[dict] = []
+    wait_calls: list[dict] = []
+
+    monkeypatch.setattr(
+        studio,
+        "list_workflows",
+        lambda **kw: [
+            {
+                "id": "wf-1",
+                "workflow_key": "demo_krea2",
+                "workflow_version": "1.0.0",
+                "model_id": "m-1",
+                "state": "draft",
+                "manifest": {
+                    "parameters": {
+                        "prompt": {"type": "string", "default": ""},
+                        "seed": {"type": "integer", "default": 42},
+                        "steps": {"type": "integer", "default": 8},
+                    }
+                },
+            }
+        ],
+    )
+    monkeypatch.setattr(studio, "ensure_project", lambda pid=None: pid or "proj-1")
+
+    def _fake_real_smoke(workflow_id, **kw):
+        smoke_calls.append({"workflow_id": workflow_id, **kw})
+        return {"id": "smoke-job-1", "state": "queued"}
+
+    def _fake_wait_job(job_id, **kw):
+        wait_calls.append({"job_id": job_id, **kw})
+        return {"id": job_id, "state": "completed", "job_kind": "workflow_smoke"}
+
+    monkeypatch.setattr(studio, "real_smoke", _fake_real_smoke)
+    monkeypatch.setattr(studio, "wait_job", _fake_wait_job)
+    monkeypatch.setattr(studio, "job_outputs", lambda jid: [])
+
+    mcp = create_mcp_server(client=studio, profile="admin", toolsets="all")
+
+    # 2. workflow_smoke passes requested_instance_id, retain_after_smoke=True, wait_lease_deleted=False,
+    #    losslessly coerces 53-bit seed string, and clamps wait_seconds to 90s.
+    big_seed = 7525368325651798
+    data, _, is_err = _parse_result(
+        await mcp.call_tool(
+            "workflow_smoke",
+            {
+                "workflow_id": "wf-1",
+                "gpu": "A100",
+                "account_id": "acc-1",
+                "instance_id": "inst-a100-1",
+                "retain_after_smoke": True,
+                "preserve_original_images": True,
+                "params": {"prompt": "test", "seed": str(big_seed), "steps": "12"},
+                "wait": True,
+                "wait_seconds": 300,
+                "return_image": "none",
+            },
+        )
+    )
+    assert not is_err
+    assert smoke_calls[-1]["requested_instance_id"] == "inst-a100-1"
+    assert smoke_calls[-1]["retain_after_smoke"] is True
+    assert smoke_calls[-1]["preserve_original_images"] is True
+    assert smoke_calls[-1]["params"]["seed"] == big_seed
+    assert type(smoke_calls[-1]["params"]["seed"]) is int
+    assert smoke_calls[-1]["params"]["steps"] == 12
+    assert wait_calls[-1]["wait_lease_deleted"] is False
+    assert wait_calls[-1]["timeout"] == 90.0
+
+    # 3. WAIT_LEASE_TIMEOUT unwraps detail["job"] cleanly.
+    def _lease_timeout(job_id, **kw):
+        raise StudioClientError(
+            "lease timeout",
+            code="WAIT_LEASE_TIMEOUT",
+            detail={"job": {"id": job_id, "state": "completed"}, "lease": {"id": "l-1", "state": "active"}},
+        )
+
+    monkeypatch.setattr(studio, "wait_job", _lease_timeout)
+    data_to, _, is_err = _parse_result(
+        await mcp.call_tool(
+            "workflow_smoke",
+            {"workflow_id": "wf-1", "retain_after_smoke": False, "wait": True, "wait_seconds": 180},
+        )
+    )
+    assert not is_err
+    assert data_to["timed_out"] is True
+    assert data_to["effective_wait_seconds"] == 90.0
+    assert data_to["job"]["id"] == "smoke-job-1"
+    assert data_to["job"]["state"] == "completed"
+
+
+@pytest.mark.asyncio
+async def test_from_cli_config_models_search_filters_and_seed_string_in_generate(tmp_path, monkeypatch):
+    cfg = tmp_path / "cli.json"
+    cfg.write_text(json.dumps({"base_url": "https://studio.local/", "token": "cfg-tok-123"}), encoding="utf-8")
+    monkeypatch.delenv("STUDIO_BASE_URL", raising=False)
+    monkeypatch.delenv("STUDIO_API_TOKEN", raising=False)
+
+    cli_client = StudioClient.from_cli_config(config_path=cfg)
+    try:
+        assert cli_client.base_url == "https://studio.local"
+        assert cli_client.token == "cfg-tok-123"
+    finally:
+        cli_client.close()
+
+    # Verify MCP models_search_resolve forwards include_nsfw, creator, source, model_type, limit.
+    studio = StudioClient("http://testserver", "mcp-test-tok")
+    search_calls: list[dict] = []
+    monkeypatch.setattr(
+        studio,
+        "request_json",
+        lambda method, path, *, params=None, json_body=None, **kw: (
+            search_calls.append({"method": method, "path": path, "params": params, "json_body": json_body})
+            or {"candidates": [], "warnings": []}
+        ),
+    )
+
+    mcp = create_mcp_server(client=studio, profile="admin", toolsets="all")
+    _, _, is_err = _parse_result(
+        await mcp.call_tool(
+            "models_search_resolve",
+            {
+                "action": "search",
+                "creator": "12snow",
+                "include_nsfw": True,
+                "source": "civitai",
+                "model_type": "loras",
+                "limit": 15,
+            },
+        )
+    )
+    assert not is_err
+    assert search_calls[-1]["path"] == "/api/gpu/model-library/search"
+    assert search_calls[-1]["params"] == {
+        "q": "",
+        "include_nsfw": "true",
+        "creator": "12snow",
+        "source": "civitai",
+        "model_type": "loras",
+        "limit": 15,
+    }
+
+    # Verify generate_run accepts 53-bit seed as string and submits exact int.
+    submitted_payloads: list[dict] = []
+    monkeypatch.setattr(
+        studio,
+        "list_workflows",
+        lambda **kw: [
+            {
+                "id": "wf-gen",
+                "workflow_key": "gen_demo",
+                "workflow_version": "1.0.0",
+                "model_id": "m-1",
+                "state": "published",
+                "manifest": {"parameters": {"prompt": {"type": "string"}, "seed": {"type": "integer"}}},
+            }
+        ],
+    )
+    monkeypatch.setattr(studio, "ensure_project", lambda pid=None: "proj-1")
+    monkeypatch.setattr(
+        studio,
+        "submit_job",
+        lambda payload, **kw: (submitted_payloads.append(payload) or {"id": "gen-1", "state": "queued"}),
+    )
+
+    _, _, is_err = _parse_result(
+        await mcp.call_tool(
+            "generate_run",
+            {
+                "workflow": "gen_demo",
+                "prompt": "hello",
+                "seed": "7525368325651798",
+                "wait": False,
+            },
+        )
+    )
+    assert not is_err
+    assert submitted_payloads[-1]["params"]["seed"] == 7525368325651798
+    assert type(submitted_payloads[-1]["params"]["seed"]) is int

@@ -40,6 +40,9 @@ from .service import (
     ACTIVE_MODEL_STATES,
     add_single_model_item,
     build_native_prep_payload,
+    build_transfer_payload,
+    coerce_int_seed,
+    coerce_workflow_params,
     export_creation_api_template,
     get_studio_status,
     gpu_spec,
@@ -76,6 +79,7 @@ DEFAULT_PROFILE = "generate"
 DEFAULT_TOOLSETS = ("generate",)
 DEFAULT_IMAGE_MAX_DIM = 1024
 DEFAULT_WAIT_SECONDS = 45.0
+DEFAULT_MAX_WAIT_SECONDS = 90.0
 MAX_INLINE_IMAGES = 4
 
 _RO_LOCAL = ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False)
@@ -142,10 +146,29 @@ def _err(exc: Exception) -> CallToolResult:
     )
 
 
-def _clamp_wait(wait_seconds: float | None, default: float = DEFAULT_WAIT_SECONDS) -> float:
-    if wait_seconds is None:
-        return default
-    return max(1.0, min(float(wait_seconds), 1800.0))
+def _resolve_max_wait_seconds(max_wait_seconds: float | None = None) -> float:
+    raw = max_wait_seconds
+    if raw is None:
+        env_raw = os.getenv("STUDIO_MCP_MAX_WAIT_SECONDS", "").strip()
+        if env_raw:
+            try:
+                raw = float(env_raw)
+            except ValueError:
+                raw = DEFAULT_MAX_WAIT_SECONDS
+        else:
+            raw = DEFAULT_MAX_WAIT_SECONDS
+    return max(5.0, min(float(raw), 600.0))
+
+
+def _clamp_wait(
+    wait_seconds: float | None,
+    default: float = DEFAULT_WAIT_SECONDS,
+    *,
+    max_wait: float | None = None,
+) -> float:
+    ceiling = _resolve_max_wait_seconds(max_wait)
+    val = default if wait_seconds is None else float(wait_seconds)
+    return max(1.0, min(val, ceiling))
 
 
 def _make_progress_callback(ctx: Context | None, label: str) -> Callable[[dict[str, Any]], None] | None:
@@ -281,12 +304,21 @@ def create_mcp_server(
     toolsets: str | Iterable[str] | None = None,
     image_max_dim: int | None = None,
     default_wait_seconds: float = DEFAULT_WAIT_SECONDS,
+    max_wait_seconds: float | None = None,
 ) -> FastMCP:
     """Build and configure the Colab GPU Studio FastMCP server instance."""
     resolved_profile = parse_profile(profile)
     profile_level = PROFILE_LEVELS[resolved_profile]
     active_toolsets = parse_toolsets(toolsets)
     max_dim = int(image_max_dim or os.getenv("STUDIO_MCP_IMAGE_MAX_DIM") or DEFAULT_IMAGE_MAX_DIM)
+    effective_max_wait = _resolve_max_wait_seconds(max_wait_seconds)
+
+    def _wait_budget(wait_seconds: float | None, default: float | None = None) -> float:
+        return _clamp_wait(
+            wait_seconds,
+            default_wait_seconds if default is None else default,
+            max_wait=effective_max_wait,
+        )
 
     def _get_client() -> tuple[StudioClient, bool]:
         if client is not None:
@@ -454,7 +486,7 @@ def create_mcp_server(
             ctx: Context | None = None,
         ) -> CallToolResult:
             try:
-                timeout = _clamp_wait(wait_seconds, default_wait_seconds)
+                timeout = _wait_budget(wait_seconds)
                 on_progress = _make_progress_callback(ctx, f"job:{job_id[:8]}") if wait else None
 
                 def _work(c: StudioClient) -> tuple[dict[str, Any], list[tuple[bytes, str]]]:
@@ -468,9 +500,14 @@ def create_mcp_server(
                                 on_progress=on_progress,
                             )
                         except StudioClientError as exc:
-                            if exc.code == "WAIT_TIMEOUT":
+                            if exc.code in {"WAIT_TIMEOUT", "WAIT_LEASE_TIMEOUT"}:
                                 timed_out = True
-                                job = exc.detail if isinstance(exc.detail, dict) else c.get_job(job_id)
+                                if isinstance(exc.detail, dict) and isinstance(exc.detail.get("job"), dict):
+                                    job = exc.detail["job"]
+                                elif isinstance(exc.detail, dict):
+                                    job = exc.detail
+                                else:
+                                    job = c.get_job(job_id)
                             else:
                                 raise
                     else:
@@ -495,6 +532,7 @@ def create_mcp_server(
                     if timed_out:
                         payload["timed_out"] = True
                         payload["still_running"] = True
+                        payload["effective_wait_seconds"] = timeout
                         payload["resume_hint"] = f"Job is still running; call job_status(job_id={job_id!r}, wait=True) to resume waiting."
                     return payload, images
 
@@ -613,9 +651,10 @@ def create_mcp_server(
             name="generate_run",
             description=(
                 "Submit a Creation Mode image/video generation job. Automatically resolves prompt/negative/seed parameter "
-                "names and uploads local reference images (`refs`). Defaults to short-wait (45s) with inline ImageContent "
-                "preview thumbnails; if still running at timeout, returns timed_out=True + job_id so you can resume with "
-                "job_status without duplicating compute. Use provider='mock' for zero-cost dry runs."
+                "names and uploads local reference images (`refs`). For >15-digit 53-bit seeds, pass `seed` (or seed keys "
+                "in `params`) as a decimal string to prevent host JSON float rounding. Defaults to short-wait (45s, capped "
+                "at 90s) with inline ImageContent preview thumbnails; if still running at timeout, returns timed_out=True "
+                "+ job_id so you can resume with job_status without duplicating compute. Use provider='mock' for zero-cost dry runs."
             ),
             annotations=_MUTATE_CLOUD,
         )
@@ -623,7 +662,7 @@ def create_mcp_server(
             workflow: str,
             prompt: str | None = None,
             negative: str | None = None,
-            seed: int | None = None,
+            seed: int | str | None = None,
             params: dict[str, Any] | None = None,
             refs: dict[str, str] | None = None,
             ref_asset_ids: dict[str, str] | None = None,
@@ -643,7 +682,7 @@ def create_mcp_server(
             ctx: Context | None = None,
         ) -> CallToolResult:
             try:
-                timeout = _clamp_wait(wait_seconds, default_wait_seconds)
+                timeout = _wait_budget(wait_seconds)
 
                 def _work(c: StudioClient) -> tuple[dict[str, Any], list[tuple[bytes, str]]]:
                     job = submit_generation_job(
@@ -684,6 +723,7 @@ def create_mcp_server(
                                     "outputs": [],
                                     "timed_out": True,
                                     "still_running": True,
+                                    "effective_wait_seconds": timeout,
                                     "resume_hint": (
                                         f"Generation is still running; DO NOT re-submit. "
                                         f"Call job_status(job_id={job['id']!r}, wait=True) to resume."
@@ -758,7 +798,7 @@ def create_mcp_server(
             ctx: Context | None = None,
         ) -> CallToolResult:
             try:
-                timeout = _clamp_wait(wait_seconds, default_wait_seconds)
+                timeout = _wait_budget(wait_seconds)
 
                 def _work(c: StudioClient) -> dict[str, Any]:
                     submitted = submit_image_reverse_job(
@@ -816,8 +856,9 @@ def create_mcp_server(
             name="instance_manage",
             description=(
                 "Manage a GPU instance: action='stop' releases the runtime; action='transfer_preview' checks "
-                "domain transfer between native, creation, and ephemeral (smoke) pools; action='transfer' executes "
-                "the domain transfer."
+                "domain transfer across native, creation, and ephemeral (smoke) pools (target_pool optional); "
+                "action='transfer' executes the domain transfer with optional creation_options/native_options/"
+                "retain_idle_minutes and wait=True to poll transfer_job_id until complete."
             ),
             annotations=_DESTRUCTIVE,
         )
@@ -825,21 +866,66 @@ def create_mcp_server(
             instance_id: str,
             action: Literal["stop", "transfer_preview", "transfer"],
             target_pool: Literal["creation", "native", "ephemeral"] | None = None,
+            retain_idle_minutes: int | None = None,
+            creation_options: dict[str, Any] | None = None,
+            native_options: dict[str, Any] | None = None,
+            expected_version: int | None = None,
             idempotency_key: str | None = None,
+            wait: bool = False,
+            wait_seconds: float | None = None,
+            ctx: Context | None = None,
         ) -> CallToolResult:
             try:
+                timeout = _wait_budget(wait_seconds)
+
                 def _work(c: StudioClient) -> dict[str, Any]:
                     if action == "stop":
-                        return c.stop_instance(instance_id)
-                    if not target_pool:
-                        raise StudioClientError("transfer_preview / transfer 需要提供 target_pool", code="CLI_INPUT")
+                        return c.stop_instance(instance_id, idempotency_key=idempotency_key)
                     if action == "transfer_preview":
                         return c.transfer_instance_preview(instance_id, target_pool)
-                    return c.transfer_instance(
+                    if not target_pool:
+                        raise StudioClientError("transfer 需要提供 target_pool", code="CLI_INPUT")
+                    payload = build_transfer_payload(
+                        target_pool,
+                        retain_idle_minutes=retain_idle_minutes,
+                        creation_options=creation_options,
+                        native_options=native_options,
+                        expected_version=expected_version,
+                    )
+                    res = c.transfer_instance(
                         instance_id,
-                        {"target_pool": target_pool, "confirmed": True},
+                        payload,
                         idempotency_key=idempotency_key,
                     )
+                    transfer_job_id = res.get("transfer_job_id") or res.get("job_id") if isinstance(res, dict) else None
+                    if not wait or not transfer_job_id:
+                        return res
+                    on_progress = _make_progress_callback(ctx, f"transfer:{str(transfer_job_id)[:8]}")
+                    try:
+                        final_job = c.wait_job(
+                            str(transfer_job_id),
+                            timeout=timeout,
+                            on_progress=on_progress,
+                        )
+                    except StudioClientError as exc:
+                        if exc.code == "WAIT_TIMEOUT":
+                            latest = exc.detail if isinstance(exc.detail, dict) else {}
+                            return {
+                                "transfer": res,
+                                "job": summarize_job_detail(latest) if latest else {"id": transfer_job_id},
+                                "timed_out": True,
+                                "still_running": True,
+                                "effective_wait_seconds": timeout,
+                                "resume_hint": (
+                                    f"Transfer job is still running; DO NOT re-submit. "
+                                    f"Call job_status(job_id={str(transfer_job_id)!r}, wait=True) to resume."
+                                ),
+                            }
+                        raise
+                    return {
+                        "transfer": res,
+                        "job": summarize_job_detail(final_job),
+                    }
 
                 return _ok(await _run(_work))
             except Exception as exc:
@@ -970,7 +1056,7 @@ def create_mcp_server(
             ctx: Context | None = None,
         ) -> CallToolResult:
             try:
-                timeout = _clamp_wait(wait_seconds, default_wait_seconds)
+                timeout = _wait_budget(wait_seconds)
                 on_progress = _make_progress_callback(ctx, f"native:{prompt_id[:8]}")
 
                 def _work(c: StudioClient) -> tuple[dict[str, Any], list[tuple[bytes, str]]]:
@@ -1024,7 +1110,7 @@ def create_mcp_server(
             ctx: Context | None = None,
         ) -> CallToolResult:
             try:
-                timeout = _clamp_wait(wait_seconds, default_wait_seconds)
+                timeout = _wait_budget(wait_seconds)
                 on_progress = _make_progress_callback(ctx, "native-start") if wait else None
 
                 def _work(c: StudioClient) -> dict[str, Any]:
@@ -1077,7 +1163,7 @@ def create_mcp_server(
             ctx: Context | None = None,
         ) -> CallToolResult:
             try:
-                timeout = _clamp_wait(wait_seconds, default_wait_seconds)
+                timeout = _wait_budget(wait_seconds)
 
                 def _work(c: StudioClient) -> dict[str, Any]:
                     payload = build_native_prep_payload(workflow_path=workflow_path, workflow=workflow, ref=ref)
@@ -1125,7 +1211,7 @@ def create_mcp_server(
             ctx: Context | None = None,
         ) -> CallToolResult:
             try:
-                timeout = _clamp_wait(wait_seconds, default_wait_seconds)
+                timeout = _wait_budget(wait_seconds)
 
                 def _work(c: StudioClient) -> tuple[dict[str, Any], list[tuple[bytes, str]]]:
                     graph = load_workflow_input(workflow_path=workflow_path, workflow=workflow, unwrap_prompt=True)
@@ -1137,7 +1223,7 @@ def create_mcp_server(
                             if prep_id:
                                 final_prep = c.wait_native_prep(
                                     str(prep_id),
-                                    timeout=_clamp_wait(prep_timeout, 300.0),
+                                    timeout=_wait_budget(prep_timeout, default_wait_seconds),
                                     on_progress=_make_progress_callback(ctx, f"native-prep:{str(prep_id)[:8]}"),
                                 )
                                 prep_result = {"started": started_prep, "final": final_prep}
@@ -1357,8 +1443,9 @@ def create_mcp_server(
         @mcp.tool(
             name="models_search_resolve",
             description=(
-                "M1 source discovery: action='search' searches Hugging Face & Civitai by query; "
-                "action='resolve' verifies a model URL into downloadable files, exact filenames, and sizes."
+                "M1 source discovery: action='search' searches Hugging Face & Civitai (with include_nsfw=True by default, "
+                "optional creator/username filter, source filter, and model_type filter); "
+                "action='resolve' verifies a model URL into downloadable files, exact filenames, sizes, and Early Access flags."
             ),
             annotations=_RO_EXTERNAL,
         )
@@ -1367,13 +1454,24 @@ def create_mcp_server(
             query: str | None = None,
             url: str | None = None,
             model_type: str | None = None,
+            include_nsfw: bool = True,
+            creator: str | None = None,
+            source: Literal["all", "civitai", "huggingface"] | None = None,
+            limit: int = 20,
         ) -> CallToolResult:
             try:
                 def _work(c: StudioClient) -> dict[str, Any]:
                     if action == "search":
-                        if not query:
-                            raise StudioClientError("search 操作需要提供 query", code="CLI_INPUT")
-                        return c.search_models(query)
+                        if not (query and query.strip()) and not (creator and creator.strip()):
+                            raise StudioClientError("search 操作需要提供 query 或 creator", code="CLI_INPUT")
+                        return c.search_models(
+                            query or "",
+                            include_nsfw=include_nsfw,
+                            creator=creator,
+                            source=source,
+                            model_type=model_type,
+                            limit=limit,
+                        )
                     if not url:
                         raise StudioClientError("resolve 操作需要提供 url", code="CLI_INPUT")
                     return c.resolve_model_url(url, model_type=model_type)
@@ -1397,7 +1495,7 @@ def create_mcp_server(
             ctx: Context | None = None,
         ) -> CallToolResult:
             try:
-                timeout = _clamp_wait(wait_seconds, default_wait_seconds)
+                timeout = _wait_budget(wait_seconds)
                 on_progress = _make_progress_callback(ctx, "models-wait")
 
                 def _work(c: StudioClient) -> dict[str, Any]:
@@ -1456,11 +1554,15 @@ def create_mcp_server(
             prompt: str = "sample verification prompt",
             negative: str = "",
             nl: str | None = None,
-            seed: int = DEFAULT_LARGE_SEED,
+            seed: int | str = DEFAULT_LARGE_SEED,
             width: int = 1024,
             height: int = 1024,
         ) -> CallToolResult:
             try:
+                resolved_seed = coerce_int_seed(seed, field_name="seed")
+                if resolved_seed is None:
+                    resolved_seed = DEFAULT_LARGE_SEED
+
                 def _work(c: StudioClient) -> dict[str, Any]:
                     if action == "status":
                         if kind == "native":
@@ -1490,7 +1592,7 @@ def create_mcp_server(
                             "prompt": prompt,
                             "negative": negative,
                             **({"nl": nl} if nl is not None else {}),
-                            "seed": seed,
+                            "seed": resolved_seed,
                             "width": width,
                             "height": height,
                         }
@@ -1499,7 +1601,7 @@ def create_mcp_server(
                             prompt=prompt,
                             negative=negative,
                             nl=nl,
-                            seed=seed,
+                            seed=resolved_seed,
                             width=width,
                             height=height,
                         )
@@ -1545,7 +1647,7 @@ def create_mcp_server(
             ctx: Context | None = None,
         ) -> CallToolResult:
             try:
-                timeout = _clamp_wait(wait_seconds, default_wait_seconds)
+                timeout = _wait_budget(wait_seconds)
 
                 def _work(c: StudioClient) -> dict[str, Any]:
                     if action == "cancel_task":
@@ -1784,7 +1886,10 @@ def create_mcp_server(
             name="workflow_smoke",
             description=(
                 "M4 real GPU smoke test for a reviewed workflow draft. Always confirm GPU spec, target account, "
-                "and CU budget with the user first. Returns outputs + inline ImageContent thumbnails for visual review."
+                "and CU budget with the user first. Supports reusing an online ephemeral/standby instance via "
+                "`instance_id`/`requested_instance_id` and keeping it alive via `retain_after_smoke=True`. "
+                "For >15-digit 53-bit seeds in `params`, pass them as decimal strings to avoid float rounding. "
+                "Returns outputs + inline ImageContent thumbnails for visual review."
             ),
             annotations=_MUTATE_CLOUD,
         )
@@ -1795,6 +1900,10 @@ def create_mcp_server(
             project_id: str | None = None,
             params: dict[str, Any] | None = None,
             refs: dict[str, str] | None = None,
+            instance_id: str | None = None,
+            requested_instance_id: str | None = None,
+            retain_after_smoke: bool = False,
+            preserve_original_images: bool | None = None,
             idempotency_key: str | None = None,
             wait: bool = True,
             wait_seconds: float | None = None,
@@ -1804,12 +1913,17 @@ def create_mcp_server(
             ctx: Context | None = None,
         ) -> CallToolResult:
             try:
-                timeout = _clamp_wait(wait_seconds, default_wait_seconds)
+                timeout = _wait_budget(wait_seconds)
+                req_inst = (requested_instance_id or "").strip() or None
+                alias_inst = (instance_id or "").strip() or None
+                if req_inst and alias_inst and req_inst != alias_inst:
+                    raise StudioClientError("instance_id 与 requested_instance_id 不一致", code="CLI_INPUT")
+                target_instance_id = req_inst or alias_inst
 
                 def _work(c: StudioClient) -> tuple[dict[str, Any], list[tuple[bytes, str]]]:
                     wf = resolve_workflow_row(c, workflow_id)
                     resolved_project = c.ensure_project(project_id)
-                    merged_params = dict(params or {})
+                    merged_params = coerce_workflow_params(wf, params)
                     asset_ids: list[str] = []
                     for param_key, file_path in (refs or {}).items():
                         uploaded = c.upload_asset(resolved_project, file_path)
@@ -1824,6 +1938,9 @@ def create_mcp_server(
                         asset_ids=asset_ids,
                         spec=spec,
                         account_id=account_id,
+                        requested_instance_id=target_instance_id,
+                        retain_after_smoke=retain_after_smoke,
+                        preserve_original_images=preserve_original_images,
                         idempotency_key=idempotency_key,
                     )
                     if not wait:
@@ -1833,19 +1950,24 @@ def create_mcp_server(
                         final_job = c.wait_job(
                             job["id"],
                             timeout=timeout,
-                            wait_lease_deleted=True,
+                            wait_lease_deleted=not retain_after_smoke,
                             max_attempts=max_attempts,
                             on_progress=on_progress,
                         )
                     except StudioClientError as exc:
                         if exc.code in {"WAIT_TIMEOUT", "WAIT_LEASE_TIMEOUT"}:
-                            latest = exc.detail if isinstance(exc.detail, dict) else job
+                            latest = (
+                                exc.detail["job"]
+                                if isinstance(exc.detail, dict) and isinstance(exc.detail.get("job"), dict)
+                                else (exc.detail if isinstance(exc.detail, dict) else job)
+                            )
                             return (
                                 {
                                     "job": summarize_job_detail(latest),
                                     "outputs": [],
                                     "timed_out": True,
                                     "still_running": True,
+                                    "effective_wait_seconds": timeout,
                                     "resume_hint": (
                                         f"Smoke job is still running; DO NOT re-submit. "
                                         f"Call job_status(job_id={job['id']!r}, wait=True) to resume."
@@ -1911,7 +2033,7 @@ def create_mcp_server(
             prompt: str = "a quiet studio test scene",
             negative: str = "",
             nl: str | None = None,
-            seed: int = 42,
+            seed: int | str = 42,
             width: int | None = 1024,
             height: int | None = 1024,
             out_path: str | None = None,
@@ -1923,7 +2045,10 @@ def create_mcp_server(
             ctx: Context | None = None,
         ) -> CallToolResult:
             try:
-                timeout = _clamp_wait(wait_seconds, default_wait_seconds)
+                timeout = _wait_budget(wait_seconds)
+                resolved_seed = coerce_int_seed(seed, field_name="seed")
+                if resolved_seed is None:
+                    resolved_seed = 42
 
                 def _work(c: StudioClient) -> tuple[dict[str, Any], list[tuple[bytes, str]]]:
                     if action == "native_template":
@@ -1956,7 +2081,7 @@ def create_mcp_server(
                                 prompt=prompt,
                                 negative=negative,
                                 nl=nl,
-                                seed=seed,
+                                seed=resolved_seed,
                                 width=width,
                                 height=height,
                                 out_dir=out_dir,
@@ -1971,6 +2096,7 @@ def create_mcp_server(
                                         "prompt_id": pid,
                                         "timed_out": True,
                                         "still_running": True,
+                                        "effective_wait_seconds": timeout,
                                         "resume_hint": (
                                             f"Native API test is still running; call native_wait(prompt_id={pid!r}) to resume."
                                         ),
@@ -1990,7 +2116,7 @@ def create_mcp_server(
                     if action == "creation_export":
                         if not workflow_id:
                             raise StudioClientError("creation_export 需要提供 workflow_id（或 workflow_key）", code="CLI_INPUT")
-                        export_seed = DEFAULT_LARGE_SEED if seed == 42 else seed
+                        export_seed = DEFAULT_LARGE_SEED if resolved_seed == 42 else resolved_seed
                         return (
                             export_creation_api_template(
                                 c,
@@ -2053,6 +2179,7 @@ def create_mcp_server(
                                             "job": exc.detail if isinstance(exc.detail, dict) else started,
                                             "timed_out": True,
                                             "still_running": True,
+                                            "effective_wait_seconds": timeout,
                                             "resume_hint": f"Warmup still running; call job_status(job_id={started['id']!r}, wait=True).",
                                         },
                                         [],
@@ -2069,7 +2196,7 @@ def create_mcp_server(
                             prompt=prompt,
                             negative=negative,
                             nl=nl,
-                            seed=seed,
+                            seed=resolved_seed,
                             width=width,
                             height=height,
                             workflow_id=resolved_wf_id,

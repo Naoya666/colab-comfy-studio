@@ -33,6 +33,8 @@ from .service import (
     CONFIG_PATH,
     add_single_model_item,
     build_native_prep_payload,
+    build_transfer_payload,
+    coerce_workflow_params,
     export_creation_api_template,
     get_studio_status,
     gpu_spec,
@@ -469,7 +471,18 @@ def _cmd_models(client: StudioClient, args: argparse.Namespace) -> Any:
             include_optional=args.include_optional,
         )
     if sub == "search":
-        return client.search_models(args.query)
+        q = (getattr(args, "query", None) or "").strip()
+        creator = (getattr(args, "creator", None) or "").strip() or None
+        if not q and not creator:
+            raise StudioClientError("请提供搜索关键词或 --creator", code="CLI_INPUT")
+        return client.search_models(
+            q,
+            include_nsfw=not bool(getattr(args, "no_nsfw", False)),
+            creator=creator,
+            source=getattr(args, "source", None),
+            model_type=getattr(args, "model_type", None),
+            limit=getattr(args, "limit", None),
+        )
     if sub == "resolve":
         return client.resolve_model_url(args.url, model_type=args.model_type)
     if sub == "tasks":
@@ -961,7 +974,7 @@ def _cmd_workflow(client: StudioClient, args: argparse.Namespace) -> Any:
     if sub == "smoke":
         wf = _resolve_workflow_row(client, args.workflow_id)
         project_id = client.ensure_project(args.project_id)
-        params = _parse_kv(args.param)
+        params = coerce_workflow_params(wf, _parse_kv(args.param))
         asset_ids: list[str] = []
         for param_key, file_path in _parse_refs(args.ref):
             uploaded = client.upload_asset(project_id, file_path)
@@ -969,6 +982,7 @@ def _cmd_workflow(client: StudioClient, args: argparse.Namespace) -> Any:
             params[param_key] = aid
             asset_ids.append(aid)
         spec = {"key": _gpu_spec(args.gpu)} if args.gpu else None
+        retain_after_smoke = bool(getattr(args, "retain_after_smoke", False))
         job = client.real_smoke(
             wf["id"],
             project_id=project_id,
@@ -976,6 +990,10 @@ def _cmd_workflow(client: StudioClient, args: argparse.Namespace) -> Any:
             asset_ids=asset_ids,
             spec=spec,
             account_id=args.account_id,
+            requested_instance_id=getattr(args, "requested_instance_id", None),
+            retain_after_smoke=retain_after_smoke,
+            preserve_original_images=getattr(args, "preserve_original_images", None),
+            idempotency_key=getattr(args, "idempotency_key", None),
         )
         if not args.wait:
             return {"job": summarize_job_detail(job, include_events=args.events, full=args.full)}
@@ -983,7 +1001,7 @@ def _cmd_workflow(client: StudioClient, args: argparse.Namespace) -> Any:
             final_job = client.wait_job(
                 job["id"],
                 timeout=args.timeout,
-                wait_lease_deleted=True,
+                wait_lease_deleted=not retain_after_smoke,
                 max_attempts=args.max_attempts,
                 on_progress=_make_job_wait_logger("smoke"),
             )
@@ -1316,15 +1334,52 @@ def _cmd_instances(client: StudioClient, args: argparse.Namespace) -> Any:
             rows = [r for r in rows if isinstance(r, dict) and not r.get("runtime_deleted") and r.get("state") != "deleted"]
         return {"instances": rows}
     if sub == "stop":
-        return client.stop_instance(args.instance_id)
+        return client.stop_instance(
+            args.instance_id,
+            idempotency_key=getattr(args, "idempotency_key", None),
+        )
     if sub == "transfer":
         if args.preview:
             return client.transfer_instance_preview(args.instance_id, args.target)
-        return client.transfer_instance(
+        if not args.target:
+            raise StudioClientError("执行域转移必须提供 --target / --target-pool（creation / native / ephemeral）", code="CLI_INPUT")
+        payload = build_transfer_payload(
+            args.target,
+            retain_idle_minutes=getattr(args, "retain_idle_minutes", None),
+            model_storage_mode=getattr(args, "model_storage_mode", None),
+            cache_gb=getattr(args, "cache_gb", None),
+            cache_max_age_minutes=getattr(args, "cache_max_age_minutes", None),
+            max_runtime_minutes=getattr(args, "max_runtime_minutes", None),
+            plugin_generation=getattr(args, "plugin_generation", None),
+            expected_version=getattr(args, "expected_version", None),
+        )
+        res = client.transfer_instance(
             args.instance_id,
-            {"target_pool": args.target, "confirmed": True},
+            payload,
             idempotency_key=getattr(args, "idempotency_key", None),
         )
+        transfer_job_id = res.get("transfer_job_id") or res.get("job_id") if isinstance(res, dict) else None
+        if not getattr(args, "wait", False) or not transfer_job_id:
+            return res
+        try:
+            final_job = client.wait_job(
+                str(transfer_job_id),
+                timeout=args.timeout,
+                on_progress=_make_job_wait_logger("transfer"),
+            )
+        except StudioClientError as exc:
+            if exc.code == "WAIT_TIMEOUT":
+                return _timeout_result(
+                    exc,
+                    resume_command=f"ccs jobs status {transfer_job_id} --wait",
+                    full=getattr(args, "full", False),
+                )
+            raise
+        out = {
+            "transfer": res,
+            "job": summarize_job_detail(final_job, full=getattr(args, "full", False)),
+        }
+        return _ExitResult(out, exit_code=_job_wait_exit_code(final_job))
     raise StudioClientError("未知的 instances 子命令")
 
 
@@ -1377,8 +1432,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_mi.add_argument("--summary", action="store_true", help="Compact summary mode (default; kept for compatibility)")
     p_mi.add_argument("--full", action="store_true", help="Include raw dependencies array and full uncompacted entries")
     p_mi.add_argument("--include-optional", action="store_true", help="Include disabled / required=false optional LoRA slots in compact output")
-    p_ms = m_sub.add_parser("search", help="Search Hugging Face / Civitai for candidate models")
-    p_ms.add_argument("query")
+    p_ms = m_sub.add_parser("search", help="Search Hugging Face / Civitai for candidate models (NSFW included by default)")
+    p_ms.add_argument("query", nargs="?", default="", help="Search keyword (optional when --creator is provided)")
+    p_ms.add_argument("--creator", help="Filter by Civitai username or Hugging Face author")
+    p_ms.add_argument("--source", choices=["all", "civitai", "huggingface"], default="all", help="Upstream source filter")
+    p_ms.add_argument("--type", dest="model_type", help="Optional model_type filter (e.g. loras, checkpoints)")
+    p_ms.add_argument("--no-nsfw", action="store_true", help="Exclude NSFW Civitai results (included by default)")
+    p_ms.add_argument("--limit", type=int, default=20, help="Max results per source (1-50, default: 20)")
     p_mr = m_sub.add_parser("resolve", help="Resolve a model URL into downloadable files")
     p_mr.add_argument("url")
     p_mr.add_argument("--type", dest="model_type")
@@ -1390,16 +1450,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_ma.add_argument("--sha256")
     p_ma.add_argument("--no-prepare", action="store_true", help="Only create metadata record without calling /prepare")
     p_ma.add_argument("--wait", action="store_true")
-    p_ma.add_argument("--timeout", type=float, default=1800.0)
+    p_ma.add_argument("--timeout", "--wait-seconds", dest="timeout", type=float, default=1800.0)
     p_mprep = m_sub.add_parser("prepare", help="Enqueue or retry /prepare download task for an existing model ID")
     p_mprep.add_argument("model_id")
     p_mprep.add_argument("--action", choices=["prepare", "verify"], default="prepare")
     p_mprep.add_argument("--wait", action="store_true")
-    p_mprep.add_argument("--timeout", type=float, default=1800.0)
+    p_mprep.add_argument("--timeout", "--wait-seconds", dest="timeout", type=float, default=1800.0)
     p_mwait = m_sub.add_parser("wait", help="Concurrently wait for one or more library model IDs to finish ingestion")
     p_mwait.add_argument("model_ids", nargs="*", help="Model library IDs to wait for")
     p_mwait.add_argument("--all-active", action="store_true", help="Wait for all currently active/in-progress library models")
-    p_mwait.add_argument("--timeout", type=float, default=1800.0)
+    p_mwait.add_argument("--timeout", "--wait-seconds", dest="timeout", type=float, default=1800.0)
     m_sub.add_parser("tasks", help="List model download/upload tasks")
     p_mct = m_sub.add_parser("cancel-task", help="Cancel a pending/active model download task")
     p_mct.add_argument("task_id")
@@ -1419,12 +1479,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_ns.add_argument("--idle-minutes", type=int)
     p_ns.add_argument("--max-minutes", type=int)
     p_ns.add_argument("--wait", action="store_true")
-    p_ns.add_argument("--timeout", type=float, default=600.0)
+    p_ns.add_argument("--timeout", "--wait-seconds", dest="timeout", type=float, default=600.0)
     p_np = n_sub.add_parser("prep", help="Prepare workflow models onto native local SSD")
     p_np.add_argument("workflow", nargs="?", help="Path to local workflow JSON (canvas or API)")
     p_np.add_argument("--ref", help="Drive workflow reference (e.g. comfy:demo.json or warmup:demo.json)")
     p_np.add_argument("--wait", action="store_true")
-    p_np.add_argument("--timeout", type=float, default=900.0)
+    p_np.add_argument("--timeout", "--wait-seconds", dest="timeout", type=float, default=900.0)
 
     p_nw = n_sub.add_parser("workflows", aliases=["workflow"], help="List, pull, and push ComfyUI userdata/Drive workflows")
     nw_sub = p_nw.add_subparsers(dest="native_workflows_cmd", required=True)
@@ -1466,7 +1526,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_nwait = n_sub.add_parser("wait", help="Resume waiting on an existing prompt_id and download outputs")
     p_nwait.add_argument("prompt_id")
     p_nwait.add_argument("--out")
-    p_nwait.add_argument("--timeout", type=float, default=600.0)
+    p_nwait.add_argument("--timeout", "--wait-seconds", dest="timeout", type=float, default=600.0)
     n_sub.add_parser("free-memory", help="Free VRAM and node cache on native ComfyUI")
     p_nres = n_sub.add_parser("restart", help="Restart ComfyUI process on active native instance")
     p_nres.add_argument("--instance-id", help="Optional instance ID (auto-detected from native status if omitted)")
@@ -1475,7 +1535,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_nr.add_argument("--prep", action="store_true", help="Prepare models on local SSD before submitting prompt")
     p_nr.add_argument("--prep-timeout", type=float, default=900.0, help="Timeout for --prep stage (default: 900s)")
     p_nr.add_argument("--out")
-    p_nr.add_argument("--timeout", type=float, default=600.0)
+    p_nr.add_argument("--timeout", "--wait-seconds", dest="timeout", type=float, default=600.0)
 
     # native-api (SillyTavern Native Relay)
     p_na = sub.add_parser("native-api", help="SillyTavern Native Relay API template, validation, and testing")
@@ -1508,7 +1568,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_natest.add_argument("--width", type=int, default=1024)
     p_natest.add_argument("--height", type=int, default=1024)
     p_natest.add_argument("--out")
-    p_natest.add_argument("--timeout", type=float, default=600.0)
+    p_natest.add_argument("--timeout", "--wait-seconds", dest="timeout", type=float, default=600.0)
 
     # workflow (Creation Mode)
     p_w = sub.add_parser("workflow", aliases=["workflows"], help="Creation-mode workflow scaffold, upsert, review, smoke, and publish")
@@ -1553,12 +1613,30 @@ def build_parser() -> argparse.ArgumentParser:
     p_wsm.add_argument("--project-id")
     p_wsm.add_argument("--gpu")
     p_wsm.add_argument("--account-id")
+    p_wsm.add_argument(
+        "--instance-id",
+        "--requested-instance-id",
+        dest="requested_instance_id",
+        help="Reuse a specific online ephemeral/standby GPU instance ID",
+    )
+    p_wsm.add_argument(
+        "--retain-after-smoke",
+        action="store_true",
+        help="Keep the GPU instance retained after smoke instead of shutting it down immediately",
+    )
+    p_wsm.add_argument(
+        "--preserve-original-images",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Override lossless original reference image transport for smoke",
+    )
+    p_wsm.add_argument("--idempotency-key", default=None, help="Optional fixed Idempotency-Key for safe smoke retries")
     p_wsm.add_argument("--param", action="append", help="key=value parameter override")
     p_wsm.add_argument("--ref", action="append", help="param_key=./local_image.png")
     p_wsm.add_argument("--wait", action="store_true")
     p_wsm.add_argument("--max-attempts", type=int, help="Auto-cancel smoke job if GPU allocation retries reach N")
     p_wsm.add_argument("--out")
-    p_wsm.add_argument("--timeout", type=float, default=900.0)
+    p_wsm.add_argument("--timeout", "--wait-seconds", dest="timeout", type=float, default=900.0)
     p_wsm.add_argument("--events", action="store_true", help="Include full job events list")
     p_wsm.add_argument("--full", action="store_true", help="Return full raw job payload including events, logs, and timing_details")
     p_wp = w_sub.add_parser("publish", help="Accept smoke (optional) and publish workflow (compact by default)")
@@ -1627,7 +1705,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_caw = ca_sub.add_parser("warmup", help="Warm up a published workflow on creation pool")
     p_caw.add_argument("workflow")
     p_caw.add_argument("--wait", action="store_true")
-    p_caw.add_argument("--timeout", type=float, default=600.0)
+    p_caw.add_argument("--timeout", "--wait-seconds", dest="timeout", type=float, default=600.0)
     p_cat = ca_sub.add_parser("test", help="Run end-to-end test through /comfy/creation")
     p_cat.add_argument("workflow")
     p_cat.add_argument("--workflow-id")
@@ -1639,7 +1717,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_cat.add_argument("--width", type=int, default=1024)
     p_cat.add_argument("--height", type=int, default=1024)
     p_cat.add_argument("--out")
-    p_cat.add_argument("--timeout", type=float, default=600.0)
+    p_cat.add_argument("--timeout", "--wait-seconds", dest="timeout", type=float, default=600.0)
 
     # accounts
     p_acc = sub.add_parser("accounts", aliases=["account"], help="Inspect sanitized Google Colab/Drive accounts and active instance counts")
@@ -1662,7 +1740,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_js.add_argument("--wait", action="store_true")
     p_js.add_argument("--max-attempts", type=int, help="Auto-cancel job if GPU allocation retries reach N")
     p_js.add_argument("--out")
-    p_js.add_argument("--timeout", type=float, default=900.0)
+    p_js.add_argument("--timeout", "--wait-seconds", dest="timeout", type=float, default=900.0)
     p_js.add_argument("--events", action="store_true", help="Include full job events list")
     p_js.add_argument("--full", action="store_true", help="Return full raw job payload including events, logs, and timing_details")
     p_jc = j_sub.add_parser("cancel", help="Cancel a job by ID")
@@ -1688,7 +1766,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_gr.add_argument("--wait", action="store_true")
     p_gr.add_argument("--max-attempts", type=int, help="Auto-cancel job if GPU allocation retries reach N")
     p_gr.add_argument("--out")
-    p_gr.add_argument("--timeout", type=float, default=900.0)
+    p_gr.add_argument("--timeout", "--wait-seconds", dest="timeout", type=float, default=900.0)
     p_gr.add_argument("--events", action="store_true", help="Include full job events list")
     p_gr.add_argument("--full", action="store_true", help="Return full raw job payload")
     p_gj = g_sub.add_parser("job", help="Inspect or wait on an existing job (compact by default)")
@@ -1696,7 +1774,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_gj.add_argument("--wait", action="store_true")
     p_gj.add_argument("--max-attempts", type=int, help="Auto-cancel job if GPU allocation retries reach N")
     p_gj.add_argument("--out")
-    p_gj.add_argument("--timeout", type=float, default=900.0)
+    p_gj.add_argument("--timeout", "--wait-seconds", dest="timeout", type=float, default=900.0)
     p_gj.add_argument("--events", action="store_true", help="Include full job events list")
     p_gj.add_argument("--full", action="store_true", help="Return full raw job payload")
     p_gc = g_sub.add_parser("cancel", help="Cancel a job")
@@ -1732,7 +1810,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_rrun.add_argument("--workflow-id")
     p_rrun.add_argument("--extra-instruction", default="")
     p_rrun.add_argument("--wait", action="store_true")
-    p_rrun.add_argument("--timeout", type=float, default=300.0)
+    p_rrun.add_argument("--timeout", "--wait-seconds", dest="timeout", type=float, default=300.0)
     p_rrun.add_argument("--full", action="store_true", help="Return full raw job payload")
 
     # instances
@@ -1742,11 +1820,30 @@ def build_parser() -> argparse.ArgumentParser:
     p_il.add_argument("--all", dest="include_all", action="store_true", help="Include deleted historical instances")
     p_is = i_sub.add_parser("stop", help="Stop an instance")
     p_is.add_argument("instance_id")
+    p_is.add_argument("--idempotency-key", default=None, help="Optional fixed Idempotency-Key for safe stop retries")
     p_it = i_sub.add_parser("transfer", help="Domain-transfer an instance between native, creation, and ephemeral pools")
     p_it.add_argument("instance_id")
-    p_it.add_argument("--target", choices=["creation", "native", "ephemeral"], required=True)
+    p_it.add_argument(
+        "--target",
+        "--target-pool",
+        dest="target",
+        choices=["creation", "native", "ephemeral"],
+        required=False,
+        default=None,
+        help="Target pool (required unless --preview is set)",
+    )
     p_it.add_argument("--preview", action="store_true")
+    p_it.add_argument("--retain-idle-minutes", type=int, default=None, help="Idle retain minutes for creation or native target pool")
+    p_it.add_argument("--model-storage-mode", choices=["local", "drive_mount"], default=None, help="Native target model storage mode")
+    p_it.add_argument("--cache-gb", type=int, default=None, help="Native local SSD cache size in GB")
+    p_it.add_argument("--cache-max-age-minutes", type=int, default=None, help="Native local SSD cache max age in minutes")
+    p_it.add_argument("--max-runtime-minutes", type=int, default=None, help="Native target max runtime cap in minutes")
+    p_it.add_argument("--plugin-generation", default=None, help="Optional 64-hex native plugin manifest generation")
+    p_it.add_argument("--expected-version", type=int, default=None, help="Optional optimistic lock expected_version")
     p_it.add_argument("--idempotency-key", default=None, help="Optional fixed Idempotency-Key for safe transfer retries")
+    p_it.add_argument("--wait", action="store_true", help="Wait for transfer_job_id to finish")
+    p_it.add_argument("--timeout", "--wait-seconds", dest="timeout", type=float, default=300.0)
+    p_it.add_argument("--full", action="store_true", help="Return full raw transfer job payload when --wait is set")
 
     # mcp (Local stdio MCP server)
     p_mcp = sub.add_parser("mcp", help="Run local stdio MCP server for Claude Desktop / Cursor / Codex / T3 Code")
