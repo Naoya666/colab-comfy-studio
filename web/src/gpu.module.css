@@ -2321,6 +2321,14 @@
   background: var(--bg);
   min-width: 0;
 }
+.telemetryTile[data-tone="warn"] {
+  border-color: var(--warning-line);
+  background: var(--warning-bg);
+}
+.telemetryTile[data-tone="danger"] {
+  border-color: var(--danger-line);
+  background: color-mix(in srgb, var(--danger) 8%, var(--bg));
+}
 .telemetryTileHead {
   display: flex;
   align-items: center;
@@ -2349,6 +2357,16 @@
   font-variant-numeric: tabular-nums;
   overflow-wrap: anywhere;
 }
+.telemetryValue[data-tone="warn"] { color: var(--warning); }
+.telemetryValue[data-tone="danger"] { color: var(--danger); }
+.telemetrySub {
+  font-size: 0.76rem;
+  color: var(--muted);
+  line-height: 1.35;
+  font-variant-numeric: tabular-nums;
+}
+.telemetrySub[data-tone="warn"] { color: var(--warning); }
+.telemetrySub[data-tone="danger"] { color: var(--danger); }
 .meterTrack {
   position: relative;
   height: 4px;

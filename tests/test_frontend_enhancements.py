@@ -106,7 +106,13 @@ def test_native_telemetry_inactive_and_cached(studio_client, monkeypatch):
         if request.url.path == "/studio_native/state":
             return httpx.Response(
                 200,
-                json={"busy": False, "busy_reason": None, "disk_free_bytes": 90 * 1024**3},
+                json={
+                    "busy": False,
+                    "busy_reason": None,
+                    "disk_free_bytes": 90 * 1024**3,
+                    "disk_total_bytes": 236 * 1024**3,
+                    "disk_used_bytes": 146 * 1024**3,
+                },
             )
         return httpx.Response(404)
 
@@ -133,6 +139,9 @@ def test_native_telemetry_inactive_and_cached(studio_client, monkeypatch):
     assert t["busy"] is True
     assert t["busy_reason"] == "queue"
     assert t["disk_free_bytes"] == 90 * 1024**3
+    assert t["disk_total_bytes"] == 236 * 1024**3
+    assert t["disk_used_bytes"] == 146 * 1024**3
+    assert isinstance(t["disk_min_free_gb"], int) and t["disk_min_free_gb"] > 0
     assert t["model_storage_mode"] == "local"
     assert len(calls) == 3
 

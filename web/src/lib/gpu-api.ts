@@ -1416,6 +1416,9 @@ export interface NativeTelemetry {
   busy?: boolean;
   busy_reason?: string | null;
   disk_free_bytes?: number | null;
+  disk_total_bytes?: number | null;
+  disk_used_bytes?: number | null;
+  disk_min_free_gb?: number | null;
   vfs_cache_bytes?: number | null;
   model_storage_mode?: 'local' | 'drive_mount' | string | null;
   cache_gb?: number | null;

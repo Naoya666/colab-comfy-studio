@@ -120,7 +120,15 @@ def probe(check_plugins=True):
         import shutil
 
         root = Path("/content/ai-studio/native")
-        metrics = {"disk_free_bytes": shutil.disk_usage(root).free} if root.is_dir() else {}
+        if root.is_dir():
+            du = shutil.disk_usage(root)
+            metrics = {
+                "disk_free_bytes": du.free,
+                "disk_total_bytes": du.total,
+                "disk_used_bytes": du.used,
+            }
+        else:
+            metrics = {}
         active = root / "models-active.lock"
         if active.is_file():
             with active.open("rb") as lock:

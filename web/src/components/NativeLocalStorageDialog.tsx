@@ -18,6 +18,7 @@ import {
   type NativeLocalStorageOverview,
 } from '../lib/gpu-api';
 import { formatModelCategoryBadge, formatRelativePreparedAt } from '../lib/native-model-prep';
+import { formatBytes } from '../lib/native-resource-metrics';
 import styles from './NativeLocalStorageDialog.module.css';
 
 type ModelTab = 'all' | 'recoverable' | 'wild';
@@ -27,17 +28,6 @@ type DisplayModel = NativeLocalModelItem & {
   key: string;
   wild: boolean;
 };
-
-function formatBytes(bytes: number | null | undefined): string {
-  if (bytes == null || !Number.isFinite(bytes) || bytes < 0) return '—';
-  const gib = 1024 ** 3;
-  const mib = 1024 ** 2;
-  const kib = 1024;
-  if (bytes >= gib) return `${(bytes / gib).toFixed(bytes >= 100 * gib ? 0 : 2)} GiB`;
-  if (bytes >= mib) return `${(bytes / mib).toFixed(bytes >= 100 * mib ? 0 : 1)} MiB`;
-  if (bytes >= kib) return `${(bytes / kib).toFixed(1)} KiB`;
-  return `${Math.round(bytes)} B`;
-}
 
 function modelKey(category: string, name: string): string {
   return `${category}/${name}`;
@@ -250,6 +240,7 @@ export function NativeLocalStorageDialog({
               type="button"
               className={styles.iconBtn}
               title="刷新磁盘占用"
+              aria-label="刷新磁盘占用"
               disabled={loading || cleaning}
               onClick={() => void loadStorage()}
             >
@@ -259,6 +250,7 @@ export function NativeLocalStorageDialog({
               type="button"
               className={styles.iconBtn}
               title="关闭"
+              aria-label="关闭"
               disabled={cleaning}
               onClick={onClose}
             >
@@ -268,12 +260,16 @@ export function NativeLocalStorageDialog({
         </div>
 
         <div className={styles.body}>
-          {error && <p className="error" role="alert">{error}</p>}
-          {notice && <p className="status" role="status">{notice}</p>}
-          {warnings.length > 0 && (
-            <div className={styles.wildConfirmBox} role="status">
-              <AlertTriangle size={16} aria-hidden style={{ flex: 'none', marginTop: 2 }} />
-              <div>{warnings.join('；')}</div>
+          {(error || notice || warnings.length > 0) && (
+            <div className={styles.alerts}>
+              {error && <p className="error" role="alert" style={{ margin: 0 }}>{error}</p>}
+              {notice && <p className="status" role="status" style={{ margin: 0 }}>{notice}</p>}
+              {warnings.length > 0 && (
+                <div className={styles.wildConfirmBox} role="status">
+                  <AlertTriangle size={16} aria-hidden style={{ flex: 'none', marginTop: 2 }} />
+                  <div>{warnings.join('；')}</div>
+                </div>
+              )}
             </div>
           )}
 
@@ -282,306 +278,318 @@ export function NativeLocalStorageDialog({
               <Loader2 size={16} className={styles.spin} aria-hidden /> 正在扫描 Colab 本地磁盘…
             </div>
           ) : overview && disk && summary ? (
-            <>
-              <div className={styles.diskCard}>
-                <div className={styles.diskHead}>
-                  <span className={styles.diskHeadline}>
-                    剩余 {formatBytes(disk.free_bytes)}
-                  </span>
-                  <span className={styles.diskMeta}>
-                    已用 {formatBytes(disk.used_bytes)} / 总计 {formatBytes(disk.total_bytes)}（{usedPct.toFixed(1)}%）
-                  </span>
-                </div>
-                <div className={styles.meterTrack} aria-hidden="true">
-                  <span className={styles.meterFill} data-tone={diskTone} style={{ width: `${usedPct}%` }} />
-                </div>
-                <div className={styles.policyRow}>
-                  <span className={styles.policyBadge}>
-                    <Sparkles size={12} aria-hidden />
-                    {disk.auto_cleanup_enabled
-                      ? `下载前自动 LRU 清理已开启 · 保留水位 ${disk.min_free_gb} GiB`
-                      : '下载前自动 LRU 清理已关闭（仅 5 GiB 硬保护线）'}
-                  </span>
-                  {overview.comfy_queue_busy ? (
-                    <span className={styles.policyBadge} data-tone="warn">
-                      ComfyUI 队列繁忙（运行 {overview.comfy_queue_running} / 排队 {overview.comfy_queue_pending}）
+            <div className={styles.workspace}>
+              <aside className={styles.sidebar} aria-label="磁盘概览与快捷清理">
+                <div className={styles.diskCard}>
+                  <div className={styles.diskHead}>
+                    <span className={styles.diskHeadline}>
+                      已用 {formatBytes(disk.used_bytes)} / {formatBytes(disk.total_bytes)}
                     </span>
-                  ) : (
-                    <span>环境变量：NATIVE_COMFY_LOCAL_AUTO_CLEANUP / NATIVE_COMFY_LOCAL_MIN_FREE_GB</span>
-                  )}
+                    <span className={styles.diskPct} data-tone={diskTone}>
+                      {usedPct.toFixed(1)}%
+                    </span>
+                  </div>
+                  <div className={styles.meterTrack} aria-hidden="true">
+                    <span className={styles.meterFill} data-tone={diskTone} style={{ width: `${usedPct}%` }} />
+                  </div>
+                  <div className={styles.diskMetaRow}>
+                    <span className={styles.diskFreeLabel} data-tone={diskTone}>
+                      剩余可用 {formatBytes(disk.free_bytes)}
+                    </span>
+                  </div>
+                  <div className={styles.policyRow}>
+                    <span
+                      className={styles.policyBadge}
+                      title="由服务端环境变量 NATIVE_COMFY_LOCAL_AUTO_CLEANUP / NATIVE_COMFY_LOCAL_MIN_FREE_GB 控制"
+                    >
+                      <Sparkles size={12} aria-hidden />
+                      {disk.auto_cleanup_enabled
+                        ? `下载前自动 LRU 清理 · 保留 ${disk.min_free_gb} GiB`
+                        : '自动 LRU 清理已关闭（仅 5 GiB 硬保护）'}
+                    </span>
+                    {overview.comfy_queue_busy && (
+                      <span className={styles.policyBadge} data-tone="warn">
+                        队列繁忙（运行 {overview.comfy_queue_running} / 排队 {overview.comfy_queue_pending}）
+                      </span>
+                    )}
+                  </div>
                 </div>
-              </div>
 
-              <div className={styles.quickGrid}>
-                <div className={styles.quickCard}>
-                  <div>
+                <div className={styles.quickStack}>
+                  <div className={styles.quickCard}>
                     <div className={styles.quickCardHead}>
                       <span className={styles.quickTitle}>可恢复本地模型</span>
                       <span className={styles.quickSize}>{formatBytes(summary.recoverable_models_bytes)}</span>
                     </div>
                     <p className={styles.quickDesc}>
-                      共 {summary.recoverable_models_count} 个已登记模型；删除后下次运行会自动从 Drive 或外链回拉。
+                      共 {summary.recoverable_models_count} 个已登记模型；删除后下次运行自动回拉。
                     </p>
-                  </div>
-                  <div className={styles.quickActions}>
-                    <button
-                      type="button"
-                      className="button secondary"
-                      disabled={cleaning || summary.recoverable_models_count === 0}
-                      onClick={() => void runCleanup({
-                        evict_recoverable_lru: { target_free_gb: disk.min_free_gb },
-                        unload_models_after: unloadAfter && canUnload,
-                      }, `按 LRU 释放至 ${disk.min_free_gb} GiB`)}
-                    >
-                      释放至 {disk.min_free_gb} GiB
-                    </button>
-                    <button
-                      type="button"
-                      className="button secondary"
-                      disabled={cleaning || summary.recoverable_models_count === 0}
-                      onClick={() => void runCleanup({
-                        evict_recoverable_lru: { all: true },
-                        unload_models_after: unloadAfter && canUnload,
-                      }, '清空全部可恢复模型')}
-                    >
-                      全部清空
-                    </button>
-                  </div>
-                </div>
-
-                <div className={styles.quickCard}>
-                  <div>
-                    <div className={styles.quickCardHead}>
-                      <span className={styles.quickTitle}>下载残留（.partial）</span>
-                      <span className={styles.quickSize}>{formatBytes(summary.partial_transfers_bytes)}</span>
+                    <div className={styles.quickActions}>
+                      <button
+                        type="button"
+                        className="button secondary small"
+                        disabled={cleaning || summary.recoverable_models_count === 0}
+                        onClick={() => void runCleanup({
+                          evict_recoverable_lru: { target_free_gb: disk.min_free_gb },
+                          unload_models_after: unloadAfter && canUnload,
+                        }, `按 LRU 释放至 ${disk.min_free_gb} GiB`)}
+                      >
+                        释放至 {disk.min_free_gb} GiB
+                      </button>
+                      <button
+                        type="button"
+                        className="button secondary small"
+                        disabled={cleaning || summary.recoverable_models_count === 0}
+                        onClick={() => void runCleanup({
+                          evict_recoverable_lru: { all: true },
+                          unload_models_after: unloadAfter && canUnload,
+                        }, '清空全部可恢复模型')}
+                      >
+                        全部清空
+                      </button>
                     </div>
-                    <p className={styles.quickDesc}>
-                      共 {summary.partial_transfers_count} 个孤立未完成传输文件（自动跳过正在下载中的文件）。
-                    </p>
                   </div>
-                  <div className={styles.quickActions}>
+
+                  <div className={styles.quickCardCompact}>
+                    <div className={styles.quickCompactInfo}>
+                      <div className={styles.quickCardHead}>
+                        <span className={styles.quickTitle}>下载残留（.partial）</span>
+                        <span className={styles.quickSize}>{formatBytes(summary.partial_transfers_bytes)}</span>
+                      </div>
+                      <p className={styles.quickDesc}>
+                        {summary.partial_transfers_count} 个孤立未完成文件（跳过下载中）
+                      </p>
+                    </div>
                     <button
                       type="button"
-                      className="button secondary"
+                      className="button secondary small"
                       disabled={cleaning || summary.partial_transfers_count === 0}
                       onClick={() => void runCleanup({ clean_partials: true }, '清理下载残留')}
                     >
-                      清理残留
+                      清理
                     </button>
                   </div>
-                </div>
 
-                <div className={styles.quickCard}>
-                  <div>
-                    <div className={styles.quickCardHead}>
-                      <span className={styles.quickTitle}>ComfyUI temp/</span>
-                      <span className={styles.quickSize}>{formatBytes(summary.comfy_temp_bytes)}</span>
+                  <div className={styles.quickCardCompact}>
+                    <div className={styles.quickCompactInfo}>
+                      <div className={styles.quickCardHead}>
+                        <span className={styles.quickTitle}>ComfyUI temp/</span>
+                        <span className={styles.quickSize}>{formatBytes(summary.comfy_temp_bytes)}</span>
+                      </div>
+                      <p className={styles.quickDesc}>
+                        {summary.comfy_temp_count} 个预览/中间文件{queueRunning ? '（运行中禁止）' : ''}
+                      </p>
                     </div>
-                    <p className={styles.quickDesc}>
-                      共 {summary.comfy_temp_count} 个预览/中间临时文件{queueRunning ? '（任务运行中禁止清理）' : ''}。
-                    </p>
-                  </div>
-                  <div className={styles.quickActions}>
                     <button
                       type="button"
-                      className="button secondary"
+                      className="button secondary small"
                       disabled={cleaning || summary.comfy_temp_count === 0 || queueRunning || queueUnknown}
                       onClick={() => void runCleanup({ clean_comfy_temp: true }, '清理 ComfyUI 临时文件')}
                     >
-                      清空 temp
+                      清空
                     </button>
                   </div>
-                </div>
 
-                <div className={styles.quickCard}>
-                  <div>
-                    <div className={styles.quickCardHead}>
-                      <span className={styles.quickTitle}>HuggingFace 缓存</span>
-                      <span className={styles.quickSize}>{formatBytes(summary.hf_cache_bytes)}</span>
+                  <div className={styles.quickCardCompact}>
+                    <div className={styles.quickCompactInfo}>
+                      <div className={styles.quickCardHead}>
+                        <span className={styles.quickTitle}>HuggingFace 缓存</span>
+                        <span className={styles.quickSize}>{formatBytes(summary.hf_cache_bytes)}</span>
+                      </div>
+                      <p className={styles.quickDesc}>
+                        {summary.hf_cache_count} 个 hub/xet 文件（保留登录 token）
+                      </p>
                     </div>
-                    <p className={styles.quickDesc}>
-                      共 {summary.hf_cache_count} 个文件（~/.cache/huggingface 下的 hub/xet 等，保留登录 token）。
-                    </p>
-                  </div>
-                  <div className={styles.quickActions}>
                     <button
                       type="button"
-                      className="button secondary"
+                      className="button secondary small"
                       disabled={cleaning || summary.hf_cache_count === 0}
                       onClick={() => void runCleanup({ clean_hf_cache: true }, '清理 HuggingFace 缓存')}
                     >
-                      清理 HF 缓存
+                      清理
                     </button>
                   </div>
                 </div>
-              </div>
 
-              <div className={styles.optionRow}>
-                <label className={styles.checkboxLabel}>
-                  <input
-                    type="checkbox"
-                    checked={unloadAfter && canUnload}
-                    disabled={!canUnload || cleaning}
-                    onChange={(e) => setUnloadAfter(e.target.checked)}
-                  />
-                  <span>
-                    删除模型后自动卸载 ComfyUI 显存驻留模型（避免 Linux mmap 句柄占用导致空间延迟释放）
-                  </span>
-                </label>
-                {!canUnload && (
-                  <span className="muted small">当前有任务运行中，清理时将跳过显存卸载</span>
-                )}
-              </div>
-
-              <div className={styles.toolbar}>
-                <div className={styles.tabs} role="tablist" aria-label="本地模型分类">
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={tab === 'all'}
-                    className={styles.tabBtn}
-                    data-active={tab === 'all'}
-                    onClick={() => setTab('all')}
-                  >
-                    全部（{allModels.length}）
-                  </button>
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={tab === 'recoverable'}
-                    className={styles.tabBtn}
-                    data-active={tab === 'recoverable'}
-                    onClick={() => setTab('recoverable')}
-                  >
-                    可恢复（{summary.recoverable_models_count}）
-                  </button>
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={tab === 'wild'}
-                    className={styles.tabBtn}
-                    data-active={tab === 'wild'}
-                    onClick={() => setTab('wild')}
-                  >
-                    未登记野模型（{summary.wild_models_count}）
-                  </button>
+                <div className={styles.optionRow}>
+                  <label className={styles.checkboxLabel}>
+                    <input
+                      type="checkbox"
+                      checked={unloadAfter && canUnload}
+                      disabled={!canUnload || cleaning}
+                      onChange={(e) => setUnloadAfter(e.target.checked)}
+                    />
+                    <span>
+                      删除模型后自动卸载 ComfyUI 显存驻留模型
+                      <small className={styles.optionHint}>避免 Linux mmap 句柄占用导致空间延迟释放</small>
+                    </span>
+                  </label>
+                  {!canUnload && (
+                    <span className="muted small">当前有任务运行中，清理时将跳过显存卸载</span>
+                  )}
                 </div>
+              </aside>
 
-                <div className={styles.filterGroup}>
-                  <input
-                    type="search"
-                    className={styles.searchInput}
-                    placeholder="按路径或类别筛选…"
-                    value={query}
-                    onChange={(e) => setQuery(e.target.value)}
-                  />
-                  <select
-                    className={styles.sortSelect}
-                    aria-label="排序方式"
-                    value={sortMode}
-                    onChange={(e) => setSortMode(e.target.value as SortMode)}
-                  >
-                    <option value="lru">最久未使用优先</option>
-                    <option value="size_desc">体积从大到小</option>
-                    <option value="name">路径名称</option>
-                  </select>
-                </div>
-              </div>
-
-              <div className={styles.listBox}>
-                <div className={styles.listHead}>
-                  <span>
-                    显示 {filteredModels.length} 项（可恢复 {formatBytes(summary.recoverable_models_bytes)} · 野模型 {formatBytes(summary.wild_models_bytes)}）
-                  </span>
-                  <div className={styles.quickActions}>
+              <section className={styles.mainPane} aria-label="本地模型列表">
+                <div className={styles.toolbar}>
+                  <div className={styles.tabs} role="tablist" aria-label="本地模型分类">
                     <button
                       type="button"
-                      className="button secondary"
-                      disabled={cleaning || selectableRecoverableInView.length === 0}
-                      onClick={selectAllRecoverableInView}
+                      role="tab"
+                      aria-selected={tab === 'all'}
+                      className={styles.tabBtn}
+                      data-active={tab === 'all'}
+                      onClick={() => setTab('all')}
                     >
-                      全选当前可恢复
+                      全部 ({allModels.length})
                     </button>
-                    {selectedModels.length > 0 && (
-                      <button
-                        type="button"
-                        className="button secondary"
-                        disabled={cleaning}
-                        onClick={clearSelection}
-                      >
-                        清空选择
-                      </button>
-                    )}
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={tab === 'recoverable'}
+                      className={styles.tabBtn}
+                      data-active={tab === 'recoverable'}
+                      onClick={() => setTab('recoverable')}
+                    >
+                      可恢复 ({summary.recoverable_models_count})
+                    </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={tab === 'wild'}
+                      className={styles.tabBtn}
+                      data-active={tab === 'wild'}
+                      onClick={() => setTab('wild')}
+                    >
+                      未登记 ({summary.wild_models_count})
+                    </button>
+                  </div>
+
+                  <div className={styles.filterGroup}>
+                    <input
+                      type="search"
+                      className={styles.searchInput}
+                      placeholder="按路径或类别筛选…"
+                      aria-label="按路径或类别筛选本地模型"
+                      value={query}
+                      onChange={(e) => setQuery(e.target.value)}
+                    />
+                    <select
+                      className={styles.sortSelect}
+                      aria-label="排序方式"
+                      value={sortMode}
+                      onChange={(e) => setSortMode(e.target.value as SortMode)}
+                    >
+                      <option value="lru">最久未使用</option>
+                      <option value="size_desc">体积从大到小</option>
+                      <option value="name">路径名称</option>
+                    </select>
                   </div>
                 </div>
 
-                {filteredModels.length === 0 ? (
-                  <div className={styles.emptyState}>当前筛选条件下没有本地模型文件。</div>
-                ) : (
-                  <ul className={styles.modelList}>
-                    {filteredModels.map((item) => {
-                      const catBadge = formatModelCategoryBadge(item.category);
-                      const checked = Boolean(selectedKeys[item.key]);
-                      return (
-                        <li key={item.key} className={styles.modelRow} data-active={item.active}>
-                          <input
-                            type="checkbox"
-                            checked={checked}
-                            disabled={item.active || cleaning}
-                            aria-label={`选择 ${item.key}`}
-                            onChange={() => toggleModel(item)}
-                          />
-                          <div className={styles.modelInfo}>
-                            <div className={styles.modelNameLine}>
-                              <span className={styles.badge}>{catBadge.short}</span>
-                              <span className={styles.modelPath}>{item.name}</span>
-                            </div>
-                            <div className={styles.modelSub}>
-                              {item.wild ? (
-                                <span className={styles.badge} data-tone="warn">
-                                  <ShieldAlert size={11} aria-hidden />
-                                  未登记（不可自动回拉）
-                                </span>
-                              ) : (
-                                <span className={styles.badge} data-tone="ok">
-                                  可恢复{item.drive_backed && item.source_backed
-                                    ? ' · Drive + 外链'
-                                    : item.drive_backed
-                                      ? ' · Drive'
-                                      : ' · 外链'}
-                                </span>
-                              )}
-                              {item.active && (
-                                <span className={styles.badge} data-tone="busy">使用中 / 已保护</span>
-                              )}
-                              <span>
-                                最近使用：{item.last_used_at ? formatRelativePreparedAt(item.last_used_at) : '未知'}
-                              </span>
-                            </div>
-                          </div>
-                          <span className={styles.modelSize}>{formatBytes(item.size)}</span>
-                        </li>
-                      );
-                    })}
-                  </ul>
-                )}
-              </div>
+                <div className={styles.listBox}>
+                  <div className={styles.listHead}>
+                    <span>
+                      显示 {filteredModels.length} 项 · 可恢复 {formatBytes(summary.recoverable_models_bytes)} · 野模型 {formatBytes(summary.wild_models_bytes)}
+                    </span>
+                    <div className={styles.quickActions}>
+                      {tab !== 'wild' && (
+                        <button
+                          type="button"
+                          className="button secondary small"
+                          disabled={cleaning || selectableRecoverableInView.length === 0}
+                          onClick={selectAllRecoverableInView}
+                        >
+                          全选当前可恢复
+                        </button>
+                      )}
+                      {selectedModels.length > 0 && (
+                        <button
+                          type="button"
+                          className="button secondary small"
+                          disabled={cleaning}
+                          onClick={clearSelection}
+                        >
+                          清空选择
+                        </button>
+                      )}
+                    </div>
+                  </div>
 
-              {selectedWildCount > 0 && (
-                <label className={styles.wildConfirmBox}>
-                  <input
-                    type="checkbox"
-                    checked={confirmWild}
-                    disabled={cleaning}
-                    onChange={(e) => setConfirmWild(e.target.checked)}
-                    style={{ marginTop: 2 }}
-                  />
-                  <span>
-                    已勾选 <b>{selectedWildCount}</b> 个未登记在模型库的野模型。我确认这些文件删除后<strong>无法自动从 Drive 或外链恢复</strong>。
-                  </span>
-                </label>
-              )}
-            </>
+                  {filteredModels.length === 0 ? (
+                    <div className={styles.emptyState}>当前筛选条件下没有本地模型文件。</div>
+                  ) : (
+                    <ul className={styles.modelList}>
+                      {filteredModels.map((item) => {
+                        const catBadge = formatModelCategoryBadge(item.category);
+                        const checked = Boolean(selectedKeys[item.key]);
+                        return (
+                          <li key={item.key} className={styles.modelItem}>
+                            <label
+                              className={styles.modelRow}
+                              data-active={item.active}
+                              data-selected={checked}
+                            >
+                              <input
+                                type="checkbox"
+                                checked={checked}
+                                disabled={item.active || cleaning}
+                                aria-label={`选择 ${item.key}`}
+                                onChange={() => toggleModel(item)}
+                              />
+                              <div className={styles.modelInfo}>
+                                <div className={styles.modelNameLine}>
+                                  <span className={styles.badge}>{catBadge.short}</span>
+                                  <span className={styles.modelPath}>{item.name}</span>
+                                </div>
+                                <div className={styles.modelSub}>
+                                  {item.wild ? (
+                                    <span className={styles.badge} data-tone="warn">
+                                      <ShieldAlert size={11} aria-hidden />
+                                      未登记（不可自动回拉）
+                                    </span>
+                                  ) : (
+                                    <span className={styles.badge} data-tone="ok">
+                                      可恢复{item.drive_backed && item.source_backed
+                                        ? ' · Drive + 外链'
+                                        : item.drive_backed
+                                          ? ' · Drive'
+                                          : ' · 外链'}
+                                    </span>
+                                  )}
+                                  {item.active && (
+                                    <span className={styles.badge} data-tone="busy">使用中 / 已保护</span>
+                                  )}
+                                  <span>
+                                    最近使用：{item.last_used_at ? formatRelativePreparedAt(item.last_used_at) : '未知'}
+                                  </span>
+                                </div>
+                              </div>
+                              <span className={styles.modelSize}>{formatBytes(item.size)}</span>
+                            </label>
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  )}
+                </div>
+
+                {selectedWildCount > 0 && (
+                  <label className={styles.wildConfirmBox}>
+                    <input
+                      type="checkbox"
+                      checked={confirmWild}
+                      disabled={cleaning}
+                      onChange={(e) => setConfirmWild(e.target.checked)}
+                      style={{ marginTop: 2 }}
+                    />
+                    <span>
+                      已勾选 <b>{selectedWildCount}</b> 个未登记在模型库的野模型。我确认这些文件删除后<strong>无法自动从 Drive 或外链恢复</strong>。
+                    </span>
+                  </label>
+                )}
+              </section>
+            </div>
           ) : null}
         </div>
 
@@ -589,7 +597,7 @@ export function NativeLocalStorageDialog({
           <span className={styles.footerSummary}>
             {selectedModels.length > 0
               ? `已选 ${selectedModels.length} 个模型，预计释放 ${formatBytes(selectedTotalBytes)}`
-              : '勾选模型后可批量删除，或使用上方快捷清理按钮'}
+              : '勾选右侧模型可批量删除，或使用左侧快捷清理'}
           </span>
           <div className={styles.footerActions}>
             <button

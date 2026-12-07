@@ -339,3 +339,27 @@ test('NativeComfyPage places connection badge beside heading, embeds retry state
   assert.match(gpuCss, /\.recoveryBanner\[data-tone="warn"\]::before/);
   assert.match(gpuCss, /\.activityRetryCard\s*\{[^}]*background:\s*var\(--bg\)/);
 });
+
+test('NativeLocalStorageDialog uses two-column desktop split layout and both resource monitors unify disk used/total meters', () => {
+  const dialogTsx = readFileSync(join(webRoot, 'src/components/NativeLocalStorageDialog.tsx'), 'utf8');
+  const dialogCss = readFileSync(join(webRoot, 'src/components/NativeLocalStorageDialog.module.css'), 'utf8');
+  const nativePage = readFileSync(join(webRoot, 'src/pages/NativeComfyPage.tsx'), 'utf8');
+  const telemetryCard = readFileSync(join(webRoot, 'src/components/RuntimeTelemetryCard.tsx'), 'utf8');
+  const gpuCss = readFileSync(join(webRoot, 'src/gpu.module.css'), 'utf8');
+
+  assert.match(dialogTsx, /className=\{styles\.workspace\}/);
+  assert.match(dialogTsx, /className=\{styles\.sidebar\}/);
+  assert.match(dialogTsx, /className=\{styles\.mainPane\}/);
+  assert.match(dialogCss, /\.workspace\s*\{[^}]*grid-template-columns:\s*332px\s+minmax\(0,\s*1fr\)/);
+  assert.match(dialogCss, /\.searchInput\s*\{[^}]*width:\s*auto/);
+  assert.match(dialogCss, /\.sortSelect\s*\{[^}]*width:\s*auto/);
+  assert.match(dialogCss, /@media\s*\(max-width:\s*919px\)/);
+
+  assert.match(nativePage, /computeDiskMetric/);
+  assert.match(telemetryCard, /computeDiskMetric/);
+  assert.doesNotMatch(nativePage, /vfsPct/);
+  assert.doesNotMatch(telemetryCard, /vfsPct/);
+  assert.doesNotMatch(telemetryCard, /NativeLocalStorageDialog/);
+  assert.match(gpuCss, /\.telemetryTile\[data-tone="warn"\]/);
+  assert.match(gpuCss, /\.telemetryTile\[data-tone="danger"\]/);
+});

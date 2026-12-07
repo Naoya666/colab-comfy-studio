@@ -6,6 +6,13 @@ import {
   type GpuUsage,
   type NativeTelemetryResponse,
 } from '../lib/gpu-api';
+import {
+  computeDiskMetric,
+  formatDiskFreeGiB,
+  formatGiB,
+  ratioTone,
+  type MetricTone,
+} from '../lib/native-resource-metrics';
 import type { GpuInstance } from './AccountDirectory';
 import { useSmartPoll } from '../lib/smart-poll';
 import { formatDateTime } from '../lib/ui-helpers';
@@ -23,42 +30,36 @@ const BUSY_LABELS: Record<string, string> = {
   unknown: '状态探测中',
 };
 
-function gib(bytes?: number | null): string {
-  if (bytes == null || !Number.isFinite(bytes)) return '—';
-  return `${(bytes / 1024 ** 3).toFixed(1)} GiB`;
-}
-
-function ratioTone(pct: number): 'normal' | 'warn' | 'danger' {
-  if (pct >= 95) return 'danger';
-  if (pct >= 85) return 'warn';
-  return 'normal';
-}
-
 function MetricMeter({
   icon,
   label,
   primary,
   percent,
+  badgeText,
   sub,
   tone = 'normal',
+  cardTone,
   indeterminate = false,
 }: {
   icon: React.ReactNode;
   label: string;
   primary: string;
   percent?: number | null;
+  badgeText?: string;
   sub?: string;
-  tone?: 'normal' | 'warn' | 'danger';
+  tone?: MetricTone;
+  cardTone?: MetricTone;
   indeterminate?: boolean;
 }) {
   const clamped = percent != null && Number.isFinite(percent) ? Math.max(0, Math.min(100, percent)) : null;
+  const displayBadge = badgeText ?? (clamped !== null ? `${Math.round(clamped)}%` : null);
   return (
-    <div className={styles.telemetryTile}>
+    <div className={styles.telemetryTile} data-tone={cardTone}>
       <div className={styles.telemetryTileHead}>
         <span className={styles.telemetryLabel}>{icon}{label}</span>
-        {clamped !== null && <span className={styles.telemetryPct} data-tone={tone}>{Math.round(clamped)}%</span>}
+        {displayBadge !== null && <span className={styles.telemetryPct} data-tone={tone}>{displayBadge}</span>}
       </div>
-      <strong className={styles.telemetryValue}>{primary}</strong>
+      <strong className={styles.telemetryValue} data-tone={cardTone}>{primary}</strong>
       {(clamped !== null || indeterminate) && (
         <div className={styles.meterTrack} data-indeterminate={indeterminate || undefined} aria-hidden="true">
           <span
@@ -68,7 +69,7 @@ function MetricMeter({
           />
         </div>
       )}
-      {sub && <small className="muted">{sub}</small>}
+      {sub && <small className={styles.telemetrySub} data-tone={cardTone}>{sub}</small>}
     </div>
   );
 }
@@ -138,12 +139,34 @@ export function RuntimeTelemetryCard({
     ? (telemetry.ram_used_bytes / telemetry.ram_total_bytes) * 100
     : null;
 
-  const vfsLimitBytes = telemetry?.model_storage_mode === 'drive_mount' && telemetry.cache_gb
-    ? telemetry.cache_gb * 1024 ** 3
+  const diskMetric = computeDiskMetric({
+    freeBytes: telemetry?.disk_free_bytes,
+    totalBytes: telemetry?.disk_total_bytes,
+    usedBytes: telemetry?.disk_used_bytes,
+    minFreeGb: telemetry?.disk_min_free_gb,
+  });
+  const isDriveMount = telemetry?.model_storage_mode === 'drive_mount';
+  const diskVfsText = isDriveMount
+    ? (telemetry?.vfs_cache_bytes != null
+      ? `VFS 缓存 ${formatGiB(telemetry.vfs_cache_bytes)} / ${telemetry.cache_gb || 20} GiB`
+      : `VFS 上限 ${telemetry?.cache_gb || 20} GiB`)
     : null;
-  const vfsPct = vfsLimitBytes && telemetry?.vfs_cache_bytes != null
-    ? (telemetry.vfs_cache_bytes / vfsLimitBytes) * 100
-    : null;
+  const diskSubText = (() => {
+    const freeLabel = diskMetric.freeBytes != null ? `剩余 ${formatDiskFreeGiB(diskMetric.freeBytes)}` : null;
+    if (diskMetric.hasCapacity) {
+      if (isDriveMount) {
+        return [freeLabel, diskVfsText].filter(Boolean).join(' · ');
+      }
+      if (diskMetric.tone === 'danger') return `${freeLabel} · 低于 5 GiB 保护线`;
+      if (diskMetric.tone === 'warn') return `${freeLabel} · 低于 ${diskMetric.minFreeGb} GiB 保留水位`;
+      return freeLabel || undefined;
+    }
+    if (isDriveMount) return diskVfsText || undefined;
+    if (diskMetric.tone === 'danger') return '低于 5 GiB 保护线，请及时清理';
+    if (diskMetric.tone === 'warn') return `剩余不足 ${diskMetric.minFreeGb} GiB`;
+    if (telemetry?.model_storage_mode === 'local') return '本地模型模式（按需下载至 SSD）';
+    return undefined;
+  })();
 
   const queueRunning = telemetry?.queue_running ?? 0;
   const queuePending = telemetry?.queue_pending ?? 0;
@@ -202,15 +225,15 @@ export function RuntimeTelemetryCard({
               label="显存 VRAM"
               primary={
                 telemetry.vram_used_bytes != null && telemetry.vram_total_bytes != null
-                  ? `${gib(telemetry.vram_used_bytes)} / ${gib(telemetry.vram_total_bytes)}`
+                  ? `${formatGiB(telemetry.vram_used_bytes)} / ${formatGiB(telemetry.vram_total_bytes)}`
                   : '暂不可读'
               }
               percent={vramPct}
               tone={vramPct != null ? ratioTone(vramPct) : 'normal'}
               sub={
                 telemetry.torch_vram_used_bytes != null
-                  ? `Torch 已分配 ${gib(telemetry.torch_vram_used_bytes)} · 剩余 ${gib(telemetry.vram_free_bytes)}`
-                  : telemetry.vram_free_bytes != null ? `可用 ${gib(telemetry.vram_free_bytes)}` : undefined
+                  ? `Torch 已分配 ${formatGiB(telemetry.torch_vram_used_bytes)} · 剩余 ${formatGiB(telemetry.vram_free_bytes)}`
+                  : telemetry.vram_free_bytes != null ? `剩余 ${formatGiB(telemetry.vram_free_bytes)}` : undefined
               }
             />
 
@@ -219,12 +242,12 @@ export function RuntimeTelemetryCard({
               label="系统内存 RAM"
               primary={
                 telemetry.ram_used_bytes != null && telemetry.ram_total_bytes != null
-                  ? `${gib(telemetry.ram_used_bytes)} / ${gib(telemetry.ram_total_bytes)}`
+                  ? `${formatGiB(telemetry.ram_used_bytes)} / ${formatGiB(telemetry.ram_total_bytes)}`
                   : '暂不可读'
               }
               percent={ramPct}
               tone={ramPct != null ? ratioTone(ramPct) : 'normal'}
-              sub={telemetry.ram_free_bytes != null ? `剩余 ${gib(telemetry.ram_free_bytes)}` : undefined}
+              sub={telemetry.ram_free_bytes != null ? `剩余 ${formatGiB(telemetry.ram_free_bytes)}` : undefined}
             />
 
             <MetricMeter
@@ -242,17 +265,25 @@ export function RuntimeTelemetryCard({
 
             <MetricMeter
               icon={<HardDrive size={14} strokeWidth={1.7} aria-hidden />}
-              label={telemetry.model_storage_mode === 'drive_mount' ? '本地磁盘与 VFS' : '本地磁盘'}
-              primary={telemetry.disk_free_bytes != null ? `剩余 ${gib(telemetry.disk_free_bytes)}` : '暂不可读'}
-              percent={vfsPct}
-              tone={vfsPct != null ? ratioTone(vfsPct) : 'normal'}
-              sub={
-                telemetry.model_storage_mode === 'drive_mount' && telemetry.vfs_cache_bytes != null
-                  ? `VFS 缓存 ${gib(telemetry.vfs_cache_bytes)} / ${telemetry.cache_gb || 20} GiB`
-                  : telemetry.model_storage_mode === 'local'
-                    ? '本地模型模式（按需下载至 SSD）'
+              label="本地磁盘"
+              primary={
+                diskMetric.hasCapacity
+                  ? `${formatGiB(diskMetric.usedBytes)} / ${formatGiB(diskMetric.totalBytes)}`
+                  : diskMetric.freeBytes != null
+                    ? `剩余 ${formatDiskFreeGiB(diskMetric.freeBytes)}`
+                    : '暂不可读'
+              }
+              percent={diskMetric.usedPct}
+              badgeText={
+                diskMetric.tone === 'danger'
+                  ? '空间告急'
+                  : diskMetric.tone === 'warn'
+                    ? '空间偏低'
                     : undefined
               }
+              tone={diskMetric.tone}
+              cardTone={diskMetric.tone !== 'normal' ? diskMetric.tone : undefined}
+              sub={diskSubText}
             />
           </div>
         </div>

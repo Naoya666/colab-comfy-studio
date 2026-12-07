@@ -156,6 +156,10 @@ def _parse_telemetry(
             queue_pending = len(pending)
 
     disk_free = _int_or_none(state_payload.get("disk_free_bytes")) if isinstance(state_payload, dict) else None
+    disk_total = _int_or_none(state_payload.get("disk_total_bytes")) if isinstance(state_payload, dict) else None
+    disk_used = _int_or_none(state_payload.get("disk_used_bytes")) if isinstance(state_payload, dict) else None
+    if disk_used is None and disk_total is not None and disk_free is not None:
+        disk_used = max(0, disk_total - disk_free)
     vfs_cache = _int_or_none(state_payload.get("vfs_cache_bytes")) if isinstance(state_payload, dict) else None
     state_busy = state_payload.get("busy") if isinstance(state_payload, dict) else None
     busy_reason = state_payload.get("busy_reason") if isinstance(state_payload, dict) else None
@@ -182,6 +186,9 @@ def _parse_telemetry(
         "busy": bool(state_busy) if state_busy is not None else bool((queue_running or 0) or (queue_pending or 0)),
         "busy_reason": busy_reason,
         "disk_free_bytes": disk_free,
+        "disk_total_bytes": disk_total,
+        "disk_used_bytes": disk_used,
+        "disk_min_free_gb": int(settings.native_comfy_local_min_free_gb),
         "vfs_cache_bytes": vfs_cache,
         "model_storage_mode": storage_cfg.get("model_storage_mode"),
         "cache_gb": storage_cfg.get("cache_gb"),
@@ -832,7 +839,13 @@ async def status(request: Request, user=Depends(current_user)):
                         state = metrics_res.json()
                         if native.resolve_lease_connection_mode(lease) == native.SSH:
                             ready = state.get("lease_id") == lease["id"]
-                        disk = {k: state[k] for k in ("disk_free_bytes", "vfs_cache_bytes") if type(state.get(k)) is int}
+                        disk = {
+                            k: state[k]
+                            for k in ("disk_free_bytes", "disk_total_bytes", "disk_used_bytes", "vfs_cache_bytes")
+                            if type(state.get(k)) is int
+                        }
+                        if "disk_used_bytes" not in disk and "disk_total_bytes" in disk and "disk_free_bytes" in disk:
+                            disk["disk_used_bytes"] = max(0, disk["disk_total_bytes"] - disk["disk_free_bytes"])
                 else:
                     response = await client.get(url + "/system_stats", headers=headers, timeout=8)
                     ready = response.status_code == 200 and isinstance(response.json().get("system"), dict)

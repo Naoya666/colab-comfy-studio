@@ -43,6 +43,13 @@ import { WorkflowGpuSelection } from '../components/WorkflowGpuSelection';
 import { NativeModelSettings, type ModelStorage } from '../components/NativeModelSettings';
 import { NativeModelPreparation } from '../components/NativeModelPreparation';
 import { NativeLocalStorageDialog } from '../components/NativeLocalStorageDialog';
+import {
+  computeDiskMetric,
+  diskFreeTone,
+  formatDiskFreeGiB,
+  formatGiB,
+  ratioTone,
+} from '../lib/native-resource-metrics';
 import { NativeApiSettings } from '../components/NativeApiSettings';
 import { NativeSetupWizard } from '../components/NativeSetupWizard';
 import { nativeAccountReason, nativeConnectionLabel, type NativeAccountEligibility, type NativeConnectionMode } from '../lib/native-setup';
@@ -133,33 +140,6 @@ function formatEventClock(value?: string): string {
   return date.toLocaleTimeString('zh-CN', { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' });
 }
 
-function formatGiB(bytes?: number | null, digits = 1): string {
-  if (bytes == null || !Number.isFinite(bytes)) return '—';
-  return `${(bytes / 1024 ** 3).toFixed(digits)} GiB`;
-}
-
-const DISK_WARN_BYTES = 20 * 1024 ** 3;
-const DISK_DANGER_BYTES = 5 * 1024 ** 3;
-
-function memoryTone(pct: number): 'normal' | 'warn' | 'danger' {
-  if (pct >= 95) return 'danger';
-  if (pct >= 85) return 'warn';
-  return 'normal';
-}
-
-function diskFreeTone(bytes?: number | null): 'normal' | 'warn' | 'danger' {
-  if (bytes == null || !Number.isFinite(bytes)) return 'normal';
-  if (bytes < DISK_DANGER_BYTES) return 'danger';
-  if (bytes < DISK_WARN_BYTES) return 'warn';
-  return 'normal';
-}
-
-function formatDiskFree(bytes?: number | null): string {
-  if (bytes == null || !Number.isFinite(bytes)) return '读取中…';
-  const gib = bytes / 1024 ** 3;
-  return `剩余 ${gib.toFixed(gib < 10 ? 2 : 1)} GiB`;
-}
-
 type RestartPhase = 'checking' | 'syncing' | 'rebooting' | 'recovering' | 'succeeded' | 'failed';
 type NativeRestart = NativeRestartInfo & { created_at?: number; completed_at?: number };
 type NativeEvent = { state?: string; message?: string; created_at?: string };
@@ -189,7 +169,7 @@ type NativeStatus = {
   model_storage?: ModelStorage;
   model_storage_known?: boolean;
   local_storage_policy?: { auto_cleanup_enabled: boolean; min_free_gb: number };
-  disk?: { disk_free_bytes?: number; vfs_cache_bytes?: number };
+  disk?: { disk_free_bytes?: number; disk_total_bytes?: number; disk_used_bytes?: number; vfs_cache_bytes?: number };
   recovery?: RecoveryPlan | null;
   allocation_retry?: AllocationRetryState | null;
   auto_select_account?: boolean;
@@ -650,15 +630,40 @@ export function NativeComfyPage({ usage, accounts, accountsLoaded, instances, de
     ? Math.max(0, Math.min(100, (telemetry.ram_used_bytes / telemetry.ram_total_bytes) * 100))
     : null;
   const diskFreeBytes = telemetry?.disk_free_bytes ?? status?.disk?.disk_free_bytes ?? null;
+  const diskTotalBytes = telemetry?.disk_total_bytes ?? status?.disk?.disk_total_bytes ?? null;
+  const diskUsedBytes = telemetry?.disk_used_bytes ?? status?.disk?.disk_used_bytes ?? null;
+  const diskMinFreeGb = status?.local_storage_policy?.min_free_gb ?? telemetry?.disk_min_free_gb ?? null;
   const vfsCacheBytes = telemetry?.vfs_cache_bytes ?? status?.disk?.vfs_cache_bytes ?? null;
-  const diskTone = diskFreeTone(diskFreeBytes);
+  const diskMetric = computeDiskMetric({
+    freeBytes: diskFreeBytes,
+    totalBytes: diskTotalBytes,
+    usedBytes: diskUsedBytes,
+    minFreeGb: diskMinFreeGb,
+  });
+  const diskTone = diskFreeTone(diskMetric.freeBytes, diskMetric.minFreeGb);
   const isDriveMount = effective?.model_storage_mode === 'drive_mount';
-  const vfsLimitBytes = isDriveMount && effective?.cache_gb
-    ? effective.cache_gb * 1024 ** 3
+  const diskVfsNote = isDriveMount
+    ? (status?.model_storage_known === false
+      ? '旧会话未记录 VFS 参数'
+      : vfsCacheBytes !== null
+        ? `VFS 缓存 ${formatGiB(vfsCacheBytes)} / ${effective?.cache_gb} GiB`
+        : `VFS 上限 ${effective?.cache_gb} GB · 保留 ${effective?.cache_max_age_minutes} 分钟`)
     : null;
-  const vfsPct = vfsLimitBytes && vfsCacheBytes != null
-    ? Math.max(0, Math.min(100, (vfsCacheBytes / vfsLimitBytes) * 100))
-    : null;
+  const diskSubText = (() => {
+    const freeLabel = diskMetric.freeBytes !== null ? `剩余 ${formatDiskFreeGiB(diskMetric.freeBytes)}` : null;
+    if (diskMetric.hasCapacity) {
+      if (isDriveMount) {
+        return [freeLabel, diskVfsNote].filter(Boolean).join(' · ');
+      }
+      if (diskTone === 'danger') return `${freeLabel} · 低于 5 GiB 保护线`;
+      if (diskTone === 'warn') return `${freeLabel} · 低于 ${diskMetric.minFreeGb} GiB 保留水位`;
+      return freeLabel || '本地 SSD 可用空间';
+    }
+    if (isDriveMount) return diskVfsNote || 'Drive 挂载模式';
+    if (diskTone === 'danger') return '低于 5 GiB 保护线，请清理或减少模型';
+    if (diskTone === 'warn') return `剩余不足 ${diskMetric.minFreeGb} GiB，下载大模型前请留意`;
+    return '本地 SSD 可用空间';
+  })();
   const queueRunning = telemetry?.queue_running ?? 0;
   const queuePending = telemetry?.queue_pending ?? 0;
   const hasActiveSession = Boolean(scheduledSession || instance);
@@ -1053,7 +1058,14 @@ export function NativeComfyPage({ usage, accounts, accountsLoaded, instances, de
           {isDriveMount && status?.model_storage_known !== false &&
             <p>VFS 缓存 {effective.cache_gb} GB · 未访问后保留 {effective.cache_max_age_minutes} 分钟
               {vfsCacheBytes !== null && ` · 已占用 ${(vfsCacheBytes / 1024 ** 3).toFixed(2)} GiB`}</p>}
-          {diskFreeBytes !== null && <p>本地磁盘{formatDiskFree(diskFreeBytes)}</p>}
+          {diskMetric.hasCapacity ? (
+            <p>
+              本地磁盘已用 {formatGiB(diskMetric.usedBytes)} / {formatGiB(diskMetric.totalBytes)}
+              {diskMetric.freeBytes !== null && `（剩余 ${formatDiskFreeGiB(diskMetric.freeBytes)}）`}
+            </p>
+          ) : diskMetric.freeBytes !== null ? (
+            <p>本地磁盘剩余 {formatDiskFreeGiB(diskMetric.freeBytes)}</p>
+          ) : null}
           <p className="muted small">修改模型存储模式和缓存参数需停止当前实例后重新启动。</p>
         </div>}
         {showResourceCard && (
@@ -1084,7 +1096,7 @@ export function NativeComfyPage({ usage, accounts, accountsLoaded, instances, de
                 <div className={styles.telemetryTileHead}>
                   <span className={styles.telemetryLabel}><Activity size={13} strokeWidth={1.7} aria-hidden />显存 VRAM</span>
                   {vramPct !== null && (
-                    <span className={styles.telemetryPct} data-tone={memoryTone(vramPct)}>{Math.round(vramPct)}%</span>
+                    <span className={styles.telemetryPct} data-tone={ratioTone(vramPct)}>{Math.round(vramPct)}%</span>
                   )}
                 </div>
                 <strong className={styles.nativeMemoryValue}>
@@ -1094,15 +1106,18 @@ export function NativeComfyPage({ usage, accounts, accountsLoaded, instances, de
                 </strong>
                 {vramPct !== null && (
                   <div className={styles.meterTrack} aria-hidden="true">
-                    <span className={styles.meterFill} data-tone={memoryTone(vramPct)} style={{ width: `${vramPct}%` }} />
+                    <span className={styles.meterFill} data-tone={ratioTone(vramPct)} style={{ width: `${vramPct}%` }} />
                   </div>
+                )}
+                {telemetry?.vram_free_bytes != null && (
+                  <span className={styles.nativeMemorySub}>剩余 {formatGiB(telemetry.vram_free_bytes)}</span>
                 )}
               </div>
               <div className={styles.nativeMemoryItem}>
                 <div className={styles.telemetryTileHead}>
                   <span className={styles.telemetryLabel}><MemoryStick size={13} strokeWidth={1.7} aria-hidden />系统内存 RAM</span>
                   {ramPct !== null && (
-                    <span className={styles.telemetryPct} data-tone={memoryTone(ramPct)}>{Math.round(ramPct)}%</span>
+                    <span className={styles.telemetryPct} data-tone={ratioTone(ramPct)}>{Math.round(ramPct)}%</span>
                   )}
                 </div>
                 <strong className={styles.nativeMemoryValue}>
@@ -1112,51 +1127,42 @@ export function NativeComfyPage({ usage, accounts, accountsLoaded, instances, de
                 </strong>
                 {ramPct !== null && (
                   <div className={styles.meterTrack} aria-hidden="true">
-                    <span className={styles.meterFill} data-tone={memoryTone(ramPct)} style={{ width: `${ramPct}%` }} />
+                    <span className={styles.meterFill} data-tone={ratioTone(ramPct)} style={{ width: `${ramPct}%` }} />
                   </div>
+                )}
+                {telemetry?.ram_free_bytes != null && (
+                  <span className={styles.nativeMemorySub}>剩余 {formatGiB(telemetry.ram_free_bytes)}</span>
                 )}
               </div>
               <div className={styles.nativeMemoryItem} data-tone={diskTone}>
                 <div className={styles.telemetryTileHead}>
                   <span className={styles.telemetryLabel}>
                     <HardDrive size={13} strokeWidth={1.7} aria-hidden />
-                    {isDriveMount ? '本地磁盘 / VFS' : '本地磁盘'}
+                    本地磁盘
                   </span>
                   {diskTone === 'danger' ? (
                     <span className={styles.telemetryPct} data-tone="danger">空间告急</span>
                   ) : diskTone === 'warn' ? (
                     <span className={styles.telemetryPct} data-tone="warn">空间偏低</span>
-                  ) : isDriveMount && vfsPct !== null ? (
-                    <span className={styles.telemetryPct} data-tone={memoryTone(vfsPct)}>VFS {Math.round(vfsPct)}%</span>
+                  ) : diskMetric.usedPct !== null ? (
+                    <span className={styles.telemetryPct} data-tone="normal">{Math.round(diskMetric.usedPct)}%</span>
                   ) : null}
                 </div>
                 <strong className={styles.nativeMemoryValue} data-tone={diskTone}>
-                  {formatDiskFree(diskFreeBytes)}
+                  {diskMetric.hasCapacity
+                    ? `${formatGiB(diskMetric.usedBytes)} / ${formatGiB(diskMetric.totalBytes)}`
+                    : diskMetric.freeBytes !== null
+                      ? `剩余 ${formatDiskFreeGiB(diskMetric.freeBytes)}`
+                      : '读取中…'}
                 </strong>
-                {isDriveMount ? (
-                  <>
-                    {vfsPct !== null && (
-                      <div className={styles.meterTrack} aria-hidden="true">
-                        <span className={styles.meterFill} data-tone={memoryTone(vfsPct)} style={{ width: `${vfsPct}%` }} />
-                      </div>
-                    )}
-                    <span className={styles.nativeMemorySub} data-tone={diskTone !== 'normal' ? diskTone : undefined}>
-                      {status?.model_storage_known === false
-                        ? '旧会话未记录 VFS 参数'
-                        : vfsCacheBytes !== null
-                          ? `VFS 缓存 ${formatGiB(vfsCacheBytes)} / ${effective?.cache_gb} GiB`
-                          : `VFS 上限 ${effective?.cache_gb} GB · 保留 ${effective?.cache_max_age_minutes} 分钟`}
-                    </span>
-                  </>
-                ) : (
-                  <span className={styles.nativeMemorySub} data-tone={diskTone !== 'normal' ? diskTone : undefined}>
-                    {diskTone === 'danger'
-                      ? '低于 5 GiB 保护线，请清理或减少模型'
-                      : diskTone === 'warn'
-                        ? '剩余不足 20 GiB，下载大模型前请留意'
-                        : '本地 SSD 可用空间'}
-                  </span>
+                {diskMetric.usedPct !== null && (
+                  <div className={styles.meterTrack} aria-hidden="true">
+                    <span className={styles.meterFill} data-tone={diskTone} style={{ width: `${diskMetric.usedPct}%` }} />
+                  </div>
                 )}
+                <span className={styles.nativeMemorySub} data-tone={diskTone !== 'normal' ? diskTone : undefined}>
+                  {diskSubText}
+                </span>
               </div>
             </div>
             {effective && (
