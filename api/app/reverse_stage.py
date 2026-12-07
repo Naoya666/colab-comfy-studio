@@ -308,6 +308,17 @@ def bind_stage(session, job, stage_id):
     }}
 
 
+def unbind_stage(session, owner, stage_id, job_id):
+    """Restore a bound stage back to staged state when job startup fails before execution."""
+    row = _row(session, owner, stage_id)
+    if row is None or row.state != "bound" or row.data.get("bound_job_id") != job_id:
+        return
+    cleaned = {k: v for k, v in row.data.items() if k not in {"bound_job_id", "bound_expires_at"}}
+    cleaned["state"] = "staged"
+    row.state = "staged"
+    row.data = cleaned
+
+
 def delete_stage(store, owner, stage_id, *, job_id=None):
     with store.db_lock(), store.Session.begin() as session:
         store.begin_immediate(session)

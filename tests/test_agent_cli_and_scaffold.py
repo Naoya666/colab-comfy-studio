@@ -2141,6 +2141,67 @@ def test_model_inspect_different_subdirectory_same_filename_not_marked_ready():
     assert res_lora_wrong_dir["dependencies"][0]["match_kind"] == "path_mismatch"
 
 
+def test_model_inspect_hash_or_size_conflict_not_marked_ready():
+    """P2: same-path candidate whose SHA-256 or size conflicts with workflow declaration must NOT be ready."""
+    from app.gpu import model_dependencies as deps
+
+    expected_sha = "1" * 64
+    conflicting_sha = "2" * 64
+    bundle = {
+        "api_graph": {
+            "1": {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": "demo.safetensors"}},
+        },
+        "manifest": {
+            "dependencies": {
+                "weight_files": [
+                    {
+                        "target": "checkpoints/demo.safetensors",
+                        "sha256": expected_sha,
+                        "size": 4096,
+                    }
+                ]
+            }
+        },
+    }
+
+    # Conflicting SHA-256 at the exact same path -> NOT ready (hash_mismatch).
+    conflicting_model = {
+        "id": "m-conflict",
+        "filename": "demo.safetensors",
+        "relative_path": "demo.safetensors",
+        "model_type": "checkpoints",
+        "state": "ready",
+        "sha256": conflicting_sha,
+        "size": 4096,
+        "drive_file_id": SAMPLE_DRIVE_ID,
+    }
+    res_conflict = deps.inspect_workflow(bundle, [conflicting_model])
+    assert res_conflict["models_ready"] is False
+    assert res_conflict["models_ready_by_filename"] is False
+    assert res_conflict["dependencies"][0]["match_kind"] == "hash_mismatch"
+
+    # Candidate missing SHA-256 when workflow requires one -> NOT ready (identity_unverified).
+    unhashed_model = {
+        "id": "m-no-sha",
+        "filename": "demo.safetensors",
+        "relative_path": "demo.safetensors",
+        "model_type": "checkpoints",
+        "state": "ready",
+        "size": 4096,
+        "drive_file_id": SAMPLE_DRIVE_ID,
+    }
+    res_unhashed = deps.inspect_workflow(bundle, [unhashed_model])
+    assert res_unhashed["models_ready"] is False
+    assert res_unhashed["dependencies"][0]["match_kind"] == "identity_unverified"
+
+    # Matching SHA-256 -> matched and ready.
+    matching_model = {**conflicting_model, "id": "m-ok", "sha256": expected_sha}
+    res_ok = deps.inspect_workflow(bundle, [matching_model])
+    assert res_ok["models_ready"] is True
+    assert res_ok["models_ready_strict"] is True
+    assert res_ok["dependencies"][0]["status"] == "matched"
+
+
 def test_cli_batch_models_add_partial_failure_sets_all_ready_false_and_nonzero_exit(capsys):
     """P2-3: partial batch ingestion failure must set all_ready=False and return exit code 1."""
     import httpx

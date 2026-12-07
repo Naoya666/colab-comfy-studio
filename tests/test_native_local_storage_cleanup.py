@@ -799,3 +799,182 @@ def test_cleanup_storage_validates_all_params_before_deleting_any_files(make_loc
         assert p_partial.exists()
         assert p_temp.exists()
         assert p_hf.exists()
+
+
+def test_legacy_unhashed_drive_entry_treated_as_wild_in_overview_and_manual_cleanup(make_local, tmp_path):
+    """P1: legacy Drive record lacking SHA-256/MD5 must be treated as wild in overview and manual delete."""
+    local_unique_data = b"U" * 64
+    catalog = [
+        {
+            "model_type": "checkpoints",
+            "filename": "legacy.safetensors",
+            "relative_path": "legacy.safetensors",
+            "size": len(local_unique_data),
+            "drive_file_id": "drv-legacy-no-hash",
+            "account": "drive-account",
+        }
+    ]
+    model_dir = tmp_path / "models"
+    p_legacy = _seed_model(model_dir, "legacy.safetensors", local_unique_data, mtime=100.0)
+
+    local = make_local(lambda _req: _media(b""), catalog, queue_provider=lambda: ([], []))
+
+    overview = local.storage_overview()
+    assert overview["summary"]["recoverable_models_count"] == 0
+    assert overview["summary"]["wild_models_count"] == 1
+    assert [m["name"] for m in overview["wild_models"]] == ["legacy.safetensors"]
+
+    # Manual delete without allow_wild must reject.
+    with pytest.raises(native_models.ModelError, match="野模型"):
+        local.cleanup_storage({"models": [{"category": "checkpoints", "name": "legacy.safetensors"}]})
+    assert p_legacy.exists()
+
+    # Manual LRU evict all must not delete unverified legacy file.
+    res_lru = local.cleanup_storage({"evict_recoverable_lru": {"all": True}})
+    assert res_lru["deleted_models_count"] == 0
+    assert p_legacy.exists()
+
+    # Explicit allow_wild=True still permits user-confirmed deletion.
+    res_allow = local.cleanup_storage({
+        "models": [{"category": "checkpoints", "name": "legacy.safetensors"}],
+        "allow_wild": True,
+    })
+    assert res_allow["deleted_models_count"] == 1
+    assert not p_legacy.exists()
+
+
+@pytest.mark.asyncio
+async def test_prompt_handoff_protects_until_enqueue_completes_and_queue_errors_block_cleanup(tmp_path, monkeypatch):
+    """P1: /prompt handoff must keep protection until handler finishes, and unknown queue state must block deletion."""
+    import sys
+
+    class FakeNotFound(Exception):
+        pass
+
+    def fake_json_response(payload, status=200):
+        return SimpleNamespace(status=status, content_type="application/json", body=json.dumps(payload).encode())
+
+    monkeypatch.setitem(
+        sys.modules,
+        "aiohttp",
+        SimpleNamespace(web=SimpleNamespace(middleware=lambda fn: fn, json_response=fake_json_response, HTTPNotFound=FakeNotFound)),
+    )
+    monkeypatch.setattr(native_models, "RESERVE", 10)
+
+    models_dir = tmp_path / "models"
+    (models_dir / "checkpoints").mkdir(parents=True)
+    data = b"M" * 48
+    ckpt = models_dir / "checkpoints" / "a.safetensors"
+    ckpt.write_bytes(data)
+
+    (tmp_path / "local-model-config.json").write_text(json.dumps({
+        "channel": "secret-chan",
+        "catalog": [_catalog_row("a.safetensors", data, drive_id="drv-a")],
+        "drive_auth": {},
+        "tokens": {},
+        "local_auto_cleanup": True,
+        "local_min_free_gb": 20,
+    }))
+
+    routes = {}
+
+    class FakeRoutes:
+        def get(self, path):
+            def dec(fn):
+                routes[("GET", path)] = fn
+                return fn
+            return dec
+
+        def post(self, path):
+            def dec(fn):
+                routes[("POST", path)] = fn
+                return fn
+            return dec
+
+    queue_broken = {"broken": False}
+
+    class FakeQueue:
+        def get_current_queue(self):
+            if queue_broken["broken"]:
+                raise RuntimeError("queue endpoint down")
+            return ([], [])
+
+        def set_flag(self, _name, _value):
+            pass
+
+    server = SimpleNamespace(
+        routes=FakeRoutes(),
+        app=SimpleNamespace(middlewares=[]),
+        prompt_queue=FakeQueue(),
+        port=8188,
+    )
+    folder_paths = SimpleNamespace(
+        models_dir=str(models_dir),
+        folder_names_and_paths={"checkpoints": ([str(models_dir / "checkpoints")], {".safetensors"})},
+        filename_list_cache={"checkpoints": ["a.safetensors"]},
+        add_model_folder_path=lambda *a, **k: None,
+        get_output_directory=lambda: str(tmp_path / "output"),
+        get_temp_directory=lambda: str(tmp_path / "temp"),
+    )
+
+    installed = native_models.install(server, tmp_path, folder_paths, node_types=None)
+    middleware = server.app.middlewares[0]
+    prompt_body = {"prompt": _ckpt_graph("a.safetensors")}
+
+    async def prep_json():
+        return {"workflow": prompt_body, "catalog": installed.catalog}
+
+    prep_resp = await routes[("POST", "/studio_native/models/prepare")](
+        SimpleNamespace(headers={"X-Studio-Model-Channel": "secret-chan"}, json=prep_json)
+    )
+    prep_id = json.loads(prep_resp.body)["id"]
+    await installed.jobs[prep_id][0]
+
+    observed_during_enqueue = {}
+
+    async def enqueue_handler(_req):
+        # Simulate concurrent cleanup hitting right before ComfyUI actually enqueues the prompt.
+        res_clean = installed.cleanup_storage({
+            "models": [{"category": "checkpoints", "name": "a.safetensors"}],
+            "evict_recoverable_lru": {"all": True},
+        })
+        observed_during_enqueue["res"] = res_clean
+        observed_during_enqueue["exists_in_handler"] = ckpt.exists()
+        return fake_json_response({"prompt_id": "p-1"}, status=200)
+
+    async def prompt_json():
+        return prompt_body
+
+    prompt_req = SimpleNamespace(
+        method="POST",
+        path="/prompt",
+        headers={
+            "X-Studio-Model-Channel": "secret-chan",
+            "X-Studio-Model-Prepared": prep_id,
+        },
+        json=prompt_json,
+    )
+    resp = await middleware(prompt_req, enqueue_handler)
+    assert resp.status == 200
+    assert observed_during_enqueue["exists_in_handler"] is True
+    assert observed_during_enqueue["res"]["deleted_models_count"] == 0
+    assert len(observed_during_enqueue["res"]["skipped_active"]) == 1
+    assert ckpt.exists()
+    # After handler finishes, handoff entry is cleaned up (no leak).
+    assert prep_id not in installed._handoff_paths
+
+    # When queue query fails (queue_known=False), both auto LRU and manual cleanup must refuse to delete models.
+    queue_broken["broken"] = True
+    monkeypatch.setattr(shutil, "disk_usage", lambda _p: SimpleNamespace(total=200, used=190, free=10))
+    with pytest.raises(native_models.DiskSpaceError):
+        installed.evict_for_space(20, allow_evict=True)
+    assert ckpt.exists()
+
+    res_unknown_q = installed.cleanup_storage({
+        "models": [{"category": "checkpoints", "name": "a.safetensors"}],
+        "evict_recoverable_lru": {"all": True},
+    })
+    assert res_unknown_q["deleted_models_count"] == 0
+    assert len(res_unknown_q["skipped_active"]) == 1
+    assert any("队列状态未知" in w for w in res_unknown_q["warnings"])
+    assert ckpt.exists()

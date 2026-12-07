@@ -48,6 +48,7 @@ import {
   resolveWorkflowDisplayTitle,
   resolveWorkflowFamily,
   resolveWorkflowSummaryLine,
+  selectVisibleCategoryEntry,
   sortWorkflowEntries,
 } from '../lib/creation-workflow-prefs';
 import { WorkflowPickerModal } from '../components/WorkflowPickerModal';
@@ -182,6 +183,7 @@ export function CreatePanel({
   onToast?: (message: string, tone?: ToastItem['tone']) => void;
 }) {
   const [pickerOpen, setPickerOpen] = useState(false);
+  const [pickerCategory, setPickerCategory] = useState<Category | null>(null);
   const [reverseOpen, setReverseOpen] = useState(false);
   const [promptModal, setPromptModal] = useState<null | {
     kind: 'library' | 'posewear' | 'danbooru';
@@ -244,23 +246,22 @@ export function CreatePanel({
   function switchCategory(next: Category) {
     if (next === category) return;
     const candidates = families.filter((f) => f.category === next);
-    const visible = candidates.filter((f) => !getPrefItem(workflowPrefs, f.key)?.hidden);
-    const pool = visible.length ? visible : candidates;
-    const sorted = sortWorkflowEntries(
-      pool.map((f) => {
-        const sample = pickable(f)[0] || f.items[0];
-        const pref = getPrefItem(workflowPrefs, f.key);
-        return {
-          key: f.key,
-          fam: f,
-          title: resolveWorkflowDisplayTitle(sample, workflowPrefs),
-          favorite: Boolean(pref?.favorite),
-          lastUsedAt: pref?.last_used_at || 0,
-        };
-      }),
-      'smart',
-    );
-    if (sorted[0]) chooseFamily(sorted[0].fam);
+    if (!candidates.length) return;
+    const chosen = selectVisibleCategoryEntry(candidates, workflowPrefs, (f) => {
+      const sample = pickable(f)[0] || f.items[0];
+      const pref = getPrefItem(workflowPrefs, f.key);
+      return {
+        title: resolveWorkflowDisplayTitle(sample, workflowPrefs),
+        favorite: Boolean(pref?.favorite),
+        lastUsedAt: pref?.last_used_at || 0,
+      };
+    });
+    if (chosen) {
+      chooseFamily(chosen);
+      return;
+    }
+    setPickerCategory(next);
+    setPickerOpen(true);
   }
 
   const activeWorkflowTitle = activeWorkflow
@@ -589,7 +590,7 @@ export function CreatePanel({
         <Card
           icon={<Layers size={17} strokeWidth={1.6} aria-hidden />}
           title="工作流"
-          aside={<button type="button" className={styles.linkButton} onClick={() => setPickerOpen(true)}>切换<ChevronRight size={15} strokeWidth={1.6} aria-hidden /></button>}
+          aside={<button type="button" className={styles.linkButton} onClick={() => { setPickerCategory(null); setPickerOpen(true); }}>切换<ChevronRight size={15} strokeWidth={1.6} aria-hidden /></button>}
         >
           <Segmented<Category>
             ariaLabel="创作类型"
@@ -601,7 +602,7 @@ export function CreatePanel({
             ]}
           />
           {activeWorkflow ? (
-            <button type="button" className={styles.wfCard} onClick={() => setPickerOpen(true)} aria-label="切换工作流">
+            <button type="button" className={styles.wfCard} onClick={() => { setPickerCategory(null); setPickerOpen(true); }} aria-label="切换工作流">
               <span className={`${orgStyles.coverBox} ${orgStyles.coverBoxLg}`}>
                 {activeWorkflowCover.url && activeWorkflowCover.assetId && !brokenCoverIds.has(activeWorkflowCover.assetId) ? (
                   <img
@@ -1064,7 +1065,7 @@ export function CreatePanel({
       {/* 工作流选择面板 */}
       <WorkflowPickerModal
         open={pickerOpen}
-        category={category}
+        category={pickerCategory ?? category}
         families={families}
         allWorkflows={workflows}
         currentWorkflowId={workflowId}
@@ -1073,10 +1074,10 @@ export function CreatePanel({
         gallery={coverGallery || gallery}
         modelName={modelName}
         pickable={pickable}
-        onChooseFamily={chooseFamily}
-        onChooseWorkflow={chooseWorkflow}
+        onChooseFamily={(fam) => { setPickerCategory(null); chooseFamily(fam); }}
+        onChooseWorkflow={(wf) => { setPickerCategory(null); chooseWorkflow(wf); }}
         onPatchPrefs={onPatchWorkflowPrefs || (async () => {})}
-        onClose={() => setPickerOpen(false)}
+        onClose={() => { setPickerOpen(false); setPickerCategory(null); }}
       />
 
       <ConfirmDialog

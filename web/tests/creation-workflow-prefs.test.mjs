@@ -15,6 +15,7 @@ const bundled = await build({
         resolveWorkflowSummaryLine,
         resolveWorkflowCover,
         buildWorkflowSearchText,
+        selectVisibleCategoryEntry,
         sortWorkflowEntries,
       } from './src/lib/creation-workflow-prefs.ts';
     `,
@@ -37,6 +38,7 @@ const {
   resolveWorkflowSummaryLine,
   resolveWorkflowCover,
   buildWorkflowSearchText,
+  selectVisibleCategoryEntry,
   sortWorkflowEntries,
 } = await import('data:text/javascript;base64,' + Buffer.from(bundled.outputFiles[0].text).toString('base64'));
 
@@ -199,4 +201,62 @@ test('sortWorkflowEntries respects smart, recent, and name ordering', () => {
     sortWorkflowEntries(entries, 'name').map((e) => e.key),
     ['a', 'b', 'c'],
   );
+});
+
+test('selectVisibleCategoryEntry never falls back to hidden workflows when all in category are hidden', () => {
+  const candidates = [
+    { key: 'vid-a', title: 'Video A' },
+    { key: 'vid-b', title: 'Video B' },
+  ];
+  const allHiddenPrefs = {
+    schema: 1,
+    families: [...DEFAULT_CREATION_FAMILIES],
+    items: {
+      'vid-a': {
+        family: '视频',
+        hidden: true,
+        favorite: true,
+        cover_asset_id: null,
+        cover_disabled: false,
+        display_title: null,
+        short_note: null,
+        last_used_at: 900,
+      },
+      'vid-b': {
+        family: '视频',
+        hidden: true,
+        favorite: false,
+        cover_asset_id: null,
+        cover_disabled: false,
+        display_title: null,
+        short_note: null,
+        last_used_at: 100,
+      },
+    },
+    auto_covers: {},
+  };
+
+  assert.equal(
+    selectVisibleCategoryEntry(candidates, allHiddenPrefs, (item) => ({
+      title: item.title,
+      favorite: Boolean(allHiddenPrefs.items[item.key]?.favorite),
+      lastUsedAt: allHiddenPrefs.items[item.key]?.last_used_at || 0,
+    })),
+    null,
+  );
+
+  // When one workflow is visible, pick only from visible workflows even if a hidden one is favorited.
+  const partialHiddenPrefs = {
+    ...allHiddenPrefs,
+    items: {
+      ...allHiddenPrefs.items,
+      'vid-b': { ...allHiddenPrefs.items['vid-b'], hidden: false },
+    },
+  };
+  const chosen = selectVisibleCategoryEntry(candidates, partialHiddenPrefs, (item) => ({
+    title: item.title,
+    favorite: Boolean(partialHiddenPrefs.items[item.key]?.favorite),
+    lastUsedAt: partialHiddenPrefs.items[item.key]?.last_used_at || 0,
+  }));
+  assert.equal(chosen?.key, 'vid-b');
 });

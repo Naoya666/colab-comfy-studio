@@ -642,8 +642,14 @@ class LocalModels:
 
         return False, False, False
 
-    def scan_inventory(self) -> dict:
-        """Scan local SSD models into catalog/source-backed recoverable_models vs wild_models."""
+    def scan_inventory(self, *, require_verified: bool = False) -> dict:
+        """Scan local SSD models into catalog/source-backed recoverable_models vs wild_models.
+
+        When ``require_verified=True``, only files whose bytes match a recorded SHA-256,
+        MD5, or URL provenance are classified as recoverable; legacy Drive entries lacking
+        content hashes are treated as wild so destructive cleanup never deletes an
+        unverified local copy without explicit confirmation.
+        """
         catalog_index: dict[tuple[str, str], list[dict]] = defaultdict(list)
         for row in self.catalog:
             if not isinstance(row, dict):
@@ -721,7 +727,7 @@ class LocalModels:
                             expected_md5=c_md5,
                             expected_url=raw_url,
                             has_drive=bool(c_drive),
-                            allow_unhashed_drive=True,
+                            allow_unhashed_drive=not require_verified,
                         )
                         hash_cache_dirty = hash_cache_dirty or dirty
                         if ok:
@@ -752,7 +758,7 @@ class LocalModels:
                                 expected_md5=u_md5,
                                 expected_url=u_raw_url,
                                 has_drive=bool(u_drive),
-                                allow_unhashed_drive=True,
+                                allow_unhashed_drive=not require_verified,
                             )
                             hash_cache_dirty = hash_cache_dirty or dirty
                             if ok:
@@ -799,15 +805,16 @@ class LocalModels:
         ).encode("utf-8")
         inv_digest = hashlib.sha256(canonical).hexdigest()
         now = round(time.time(), 3)
-        with self._state_lock:
-            latest_usage = dict(self.usage_records)
-        self._write_inventory_doc({
-            "digest": inv_digest,
-            "recoverable_models": recoverable,
-            "wild_models": wild,
-            "usage": latest_usage,
-            "updated_at": now,
-        })
+        if not require_verified:
+            with self._state_lock:
+                latest_usage = dict(self.usage_records)
+            self._write_inventory_doc({
+                "digest": inv_digest,
+                "recoverable_models": recoverable,
+                "wild_models": wild,
+                "usage": latest_usage,
+                "updated_at": now,
+            })
         return {
             "digest": inv_digest,
             "recoverable_models": recoverable,
@@ -1485,7 +1492,7 @@ class LocalModels:
         protected: set[Path],
         evict_all: bool = False,
     ) -> tuple[list[dict], int]:
-        inv = self.scan_inventory()
+        inv = self.scan_inventory(require_verified=True)
         candidates = []
         for item in inv.get("recoverable_models") or []:
             path = self._existing_model_path(item["category"], item["name"])
@@ -1592,29 +1599,31 @@ class LocalModels:
             unloaded = False
             if freed_estimated < deficit and free_after - other_reserved < target_free:
                 active_protected, running_count, _, queue_known = self._active_model_paths(protected)
-                remaining_deficit = max(0, deficit - freed_estimated)
-                evicted, models_freed = self._evict_recoverable_lru_locked(
-                    deficit=remaining_deficit,
-                    target_free=target_free,
-                    other_reserved=other_reserved,
-                    protected=active_protected,
-                )
-                freed_estimated += models_freed
-                free_after = shutil.disk_usage(self.partials).free
-                if (
-                    evicted
-                    and free_after - other_reserved < hard_required
-                    and queue_known
-                    and running_count == 0
-                    and self._unload_fn is not None
-                ):
-                    try:
-                        self._unload_fn()
-                        unloaded = True
-                        time.sleep(0.2)
-                        free_after = shutil.disk_usage(self.partials).free
-                    except Exception:
-                        LOG.warning("Failed to unload ComfyUI models after auto-eviction", exc_info=True)
+                if not queue_known:
+                    LOG.warning("Skipping local auto-eviction because ComfyUI queue state could not be verified")
+                else:
+                    remaining_deficit = max(0, deficit - freed_estimated)
+                    evicted, models_freed = self._evict_recoverable_lru_locked(
+                        deficit=remaining_deficit,
+                        target_free=target_free,
+                        other_reserved=other_reserved,
+                        protected=active_protected,
+                    )
+                    freed_estimated += models_freed
+                    free_after = shutil.disk_usage(self.partials).free
+                    if (
+                        evicted
+                        and free_after - other_reserved < hard_required
+                        and running_count == 0
+                        and self._unload_fn is not None
+                    ):
+                        try:
+                            self._unload_fn()
+                            unloaded = True
+                            time.sleep(0.2)
+                            free_after = shutil.disk_usage(self.partials).free
+                        except Exception:
+                            LOG.warning("Failed to unload ComfyUI models after auto-eviction", exc_info=True)
             if evicted or partials_deleted:
                 LOG.info(
                     "local auto-cleanup evicted=%d partials=%d freed_estimated=%d free_after=%d target_free=%d unloaded=%s",
@@ -1635,7 +1644,7 @@ class LocalModels:
             }
 
     def storage_overview(self) -> dict:
-        inv = self.scan_inventory()
+        inv = self.scan_inventory(require_verified=True)
         active_protected, running_count, pending_count, queue_known = self._active_model_paths()
         du = shutil.disk_usage(self.partials)
         recoverable_rows = []
@@ -1780,7 +1789,7 @@ class LocalModels:
 
             requested: list[tuple[str, str, Path, bool]] = []
             if parsed_models:
-                inv = self.scan_inventory()
+                inv = self.scan_inventory(require_verified=True)
                 wild_set = set(inv.get("wild_models") or [])
                 seen_paths: set[Path] = set()
                 for cat, name in parsed_models:
@@ -1793,14 +1802,22 @@ class LocalModels:
                         raise ModelError(f"模型 {cat}/{name} 未登记在模型库（野模型），删除后无法自动恢复，请勾选确认后重试")
                     requested.append((cat, name, path, is_wild))
 
-            for cat, name, path, is_wild in requested:
-                if path in active_protected:
-                    skipped_active.append({"category": cat, "name": name, "reason": "正在下载或被当前任务占用"})
-                    continue
-                removed = self._delete_model_file(path, category=cat, name=name)
-                if removed > 0:
-                    freed_estimated += removed
-                    deleted_models.append({"category": cat, "name": name, "size": removed, "wild": is_wild})
+            queue_unknown_warned = False
+            if requested:
+                if not queue_known:
+                    warnings.append("ComfyUI 队列状态未知，为避免误删运行或排队中的模型已跳过模型删除")
+                    queue_unknown_warned = True
+                    for cat, name, _, _ in requested:
+                        skipped_active.append({"category": cat, "name": name, "reason": "ComfyUI 队列状态未知，已跳过删除"})
+                else:
+                    for cat, name, path, is_wild in requested:
+                        if path in active_protected:
+                            skipped_active.append({"category": cat, "name": name, "reason": "正在下载或被当前任务占用"})
+                            continue
+                        removed = self._delete_model_file(path, category=cat, name=name)
+                        if removed > 0:
+                            freed_estimated += removed
+                            deleted_models.append({"category": cat, "name": name, "size": removed, "wild": is_wild})
 
             if clean_partials:
                 partials_deleted, p_freed = self._clean_orphan_partials()
@@ -1820,21 +1837,25 @@ class LocalModels:
                     freed_estimated += h_freed
 
             if evict_lru is not None:
-                deficit = None
-                if not evict_all and evict_target_free is not None:
-                    cur_free = int(shutil.disk_usage(self.partials).free)
-                    deficit = max(0, evict_target_free - (cur_free - other_reserved))
-                if evict_all or (deficit is not None and deficit > 0):
-                    evicted_rows, lru_freed = self._evict_recoverable_lru_locked(
-                        deficit=deficit,
-                        target_free=evict_target_free,
-                        other_reserved=other_reserved,
-                        protected=active_protected,
-                        evict_all=evict_all,
-                    )
-                    for row in evicted_rows:
-                        deleted_models.append({**row, "wild": False})
-                    freed_estimated += lru_freed
+                if not queue_known:
+                    if not queue_unknown_warned:
+                        warnings.append("ComfyUI 队列状态未知，为避免误删运行或排队中的模型已跳过模型清理")
+                else:
+                    deficit = None
+                    if not evict_all and evict_target_free is not None:
+                        cur_free = int(shutil.disk_usage(self.partials).free)
+                        deficit = max(0, evict_target_free - (cur_free - other_reserved))
+                    if evict_all or (deficit is not None and deficit > 0):
+                        evicted_rows, lru_freed = self._evict_recoverable_lru_locked(
+                            deficit=deficit,
+                            target_free=evict_target_free,
+                            other_reserved=other_reserved,
+                            protected=active_protected,
+                            evict_all=evict_all,
+                        )
+                        for row in evicted_rows:
+                            deleted_models.append({**row, "wild": False})
+                        freed_estimated += lru_freed
 
             unloaded_models = False
             if unload_after and deleted_models and self._unload_fn is not None:
@@ -3167,39 +3188,56 @@ def install(server, root, folder_paths, node_types):
             if "X-Studio-Model-Channel" in request.headers and not signed:
                 return web.json_response(model_problem("原生会话已切换，请重新准备模型"), status=409)
             ident = request.headers.get("X-Studio-Model-Prepared", "") if signed else ""
-            if ident:
-                key, studio = completed.get(ident, (None, None))
-                if key != graph_key(body) or (local.status(ident) or {}).get("state") != "ready":
-                    return web.json_response(model_problem("模型准备记录已过期或与当前工作流不符，请重新提交"), status=409)
-                # One handoff authorizes one validation of the exact prepared prompt.
-                del completed[ident]
-                with local._state_lock:
-                    local._handoff_paths.pop(ident, None)
-                if studio is not None:
-                    references, paths = studio
-                    try:
-                        resolved = await asyncio.to_thread(verify_studio_paths, references, require_files=True)
-                        if resolved != paths:
-                            raise ModelError("原生 ComfyUI 的模型搜索路径在排队前发生变化")
-                    except (ModelError, studio_worker.WorkerError) as exc:
-                        return web.json_response(model_problem(str(exc)), status=422)
-            else:
-                try:
-                    _, task = local.submit(body, body.get("studio_model_dependencies", []) if signed else [])
-                    rows = await asyncio.shield(task)
-                except ModelError as exc:
-                    return web.json_response(model_problem(str(exc)), status=422)
-                failed = [row for row in rows if row.get("state") != "ready"]
-                if failed:
-                    problem = model_problem("、".join(f"{r['category']}/{r['name']} · {r.get('error') or r.get('state')}" for r in failed)[:3000])
-                    return web.json_response({**problem, "models": rows}, status=422)
-            refresh()
-            await refresh_lora_manager()
-            local.handoffs += 1
+            handoff_key: str | None = None
             try:
-                return await handler(request)
+                if ident:
+                    key, studio = completed.get(ident, (None, None))
+                    if key != graph_key(body) or (local.status(ident) or {}).get("state") != "ready":
+                        return web.json_response(model_problem("模型准备记录已过期或与当前工作流不符，请重新提交"), status=409)
+                    # One handoff authorizes one validation of the exact prepared prompt.
+                    # Keep _handoff_paths[ident] intact until handler(request) finishes enqueueing.
+                    del completed[ident]
+                    handoff_key = ident
+                    if studio is not None:
+                        references, paths = studio
+                        try:
+                            resolved = await asyncio.to_thread(verify_studio_paths, references, require_files=True)
+                            if resolved != paths:
+                                raise ModelError("原生 ComfyUI 的模型搜索路径在排队前发生变化")
+                        except (ModelError, studio_worker.WorkerError) as exc:
+                            return web.json_response(model_problem(str(exc)), status=422)
+                else:
+                    explicit_deps = body.get("studio_model_dependencies", []) if signed else []
+                    handoff_set = set()
+                    try:
+                        for dep in dependencies(body, explicit_deps, visual=False, trusted=False, node_types=node_types):
+                            handoff_set.update(local._resolve_dep_protected_paths(dep))
+                    except Exception:
+                        pass
+                    if handoff_set:
+                        handoff_key = f"prompt-{uuid.uuid4().hex}"
+                        with local._state_lock:
+                            local._handoff_paths[handoff_key] = handoff_set
+                    try:
+                        _, task = local.submit(body, explicit_deps)
+                        rows = await asyncio.shield(task)
+                    except ModelError as exc:
+                        return web.json_response(model_problem(str(exc)), status=422)
+                    failed = [row for row in rows if row.get("state") != "ready"]
+                    if failed:
+                        problem = model_problem("、".join(f"{r['category']}/{r['name']} · {r.get('error') or r.get('state')}" for r in failed)[:3000])
+                        return web.json_response({**problem, "models": rows}, status=422)
+                refresh()
+                await refresh_lora_manager()
+                local.handoffs += 1
+                try:
+                    return await handler(request)
+                finally:
+                    local.handoffs -= 1
             finally:
-                local.handoffs -= 1
+                if handoff_key is not None:
+                    with local._state_lock:
+                        local._handoff_paths.pop(handoff_key, None)
         response = await handler(request)
         if request.method != "GET" or response.status != 200:
             return response

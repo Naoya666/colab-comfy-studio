@@ -367,3 +367,26 @@ export function sortWorkflowEntries<T extends { key: string; title: string; favo
   });
   return copy;
 }
+
+/**
+ * Pick the highest-priority visible (non-hidden) workflow entry in a target category.
+ * Returns null when every workflow in the category is hidden so callers never silently
+ * auto-select a hidden workflow and bypass the "显示已隐藏" toggle.
+ */
+export function selectVisibleCategoryEntry<T extends { key: string }>(
+  candidates: T[],
+  prefs: CreationWorkflowPrefs | null | undefined,
+  toSortable: (item: T) => { title: string; favorite: boolean; lastUsedAt: number },
+): T | null {
+  const visible = candidates.filter((item) => !getPrefItem(prefs, item.key)?.hidden);
+  if (!visible.length) return null;
+  const sorted = sortWorkflowEntries(
+    visible.map((item) => ({
+      key: item.key,
+      item,
+      ...toSortable(item),
+    })),
+    'smart',
+  );
+  return sorted[0]?.item ?? null;
+}

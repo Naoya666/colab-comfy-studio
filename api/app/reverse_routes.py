@@ -12,6 +12,7 @@ from typing import Annotated, Literal
 
 from fastapi import APIRouter, Body, Depends, Header, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from sqlalchemy import select
 from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import UploadFile
 from starlette.formparsers import MultiPartException, MultiPartParser
@@ -32,7 +33,7 @@ from .gpu.instances import (
 from .gpu.json_prompt import is_json_param
 from .gpu.manifest import digest
 from .gpu.rates import dynamic_rate_map, resolve_rate_info
-from .gpu.repository import Repository
+from .gpu.repository import GpuEventRow, GpuJobRow, Repository
 from .gpu.reverse_models import (
     MODELS,
     NATURAL_LANGUAGE_STYLES,
@@ -58,6 +59,7 @@ from .reverse_stage import (
     persist_job_thumbnail,
     read_job_thumbnail,
     stage_image,
+    unbind_stage,
 )
 from .reverse_url_fetch import MAX_IMAGE_BYTES, fetch_reverse_image, too_large
 from .storage import asset_path
@@ -618,6 +620,21 @@ def _existing(repo, owner, key, raw):
     return job
 
 
+def _rollback_unlaunched_hf_job(store, owner: str, job_id: str, stage_id: str) -> None:
+    """Undo job insertion and stage binding if HF Space background launch fails before execution."""
+    with store.db_lock(), store.Session.begin() as session:
+        store.begin_immediate(session)
+        unbind_stage(session, owner, stage_id, job_id)
+        for ev in session.scalars(select(GpuEventRow).where(GpuEventRow.owner_id == owner)):
+            if isinstance(ev.data, dict) and ev.data.get("job_id") == job_id:
+                session.delete(ev)
+        job_row = session.get(GpuJobRow, job_id)
+        if job_row is not None and job_row.owner_id == owner:
+            session.delete(job_row)
+    with contextlib.suppress(OSError):
+        delete_job_thumbnail(owner, job_id)
+
+
 @router.post("/jobs")
 def submit(payload: dict, request: Request, idempotency_key: Annotated[str | None, Header()] = None,
            user=Depends(current_user), store=Depends(get_store)):
@@ -720,21 +737,48 @@ def submit(payload: dict, request: Request, idempotency_key: Annotated[str | Non
                         with contextlib.suppress(OSError):
                             delete_job_thumbnail(owner, job["id"])
                 now = time.time()
-                job = repo.transition_job(
-                    job["id"], owner, "running", "云端图片反推已启动",
-                    {
-                        "stage": "reverse_infer",
-                        "stage_started": now,
-                        "execution_started_at": now,
-                        "task_deadline_epoch": now + 300,
-                        "stage_progress": 5.0,
-                        "stage_detail": "正在连接 Hugging Face Space…",
-                    },
-                    now,
-                    expected_state="queued",
-                )
-                launch_hf_space_job(store, owner, job["id"], cancel_event=reserved_cancel)
-                launched = True
+                try:
+                    job = repo.transition_job(
+                        job["id"], owner, "running", "云端图片反推已启动",
+                        {
+                            "stage": "reverse_infer",
+                            "stage_started": now,
+                            "execution_started_at": now,
+                            "task_deadline_epoch": now + 300,
+                            "stage_progress": 5.0,
+                            "stage_detail": "正在连接 Hugging Face Space…",
+                        },
+                        now,
+                        expected_state="queued",
+                    )
+                    launch_hf_space_job(store, owner, job["id"], cancel_event=reserved_cancel)
+                    launched = True
+                except Exception:
+                    try:
+                        _rollback_unlaunched_hf_job(store, owner, job["id"], str(body.staged_image_id))
+                    except Exception:
+                        logging.getLogger(__name__).exception(
+                            "Failed to rollback unlaunched hf_space job %s; marking failed", job["id"],
+                        )
+                        fail_now = time.time()
+                        for expected in ("running", "queued"):
+                            with contextlib.suppress(Exception):
+                                repo.transition_job(
+                                    job["id"], owner, "failed", "云端图片反推启动失败",
+                                    {
+                                        "error_code": "HF_SPACE_LAUNCH_FAILED",
+                                        "error_message": "云端图片反推启动失败，请重试或改用 Colab",
+                                        "stage_progress": None,
+                                        "stage_detail": None,
+                                        "execution_ended_at": fail_now,
+                                        "actual_units": 0.0,
+                                    },
+                                    fail_now,
+                                    expected_state=expected,
+                                )
+                        with contextlib.suppress(Exception):
+                            delete_stage(store, owner, str(body.staged_image_id), job_id=job["id"])
+                    raise
             return ok(public_job(job), request, 202)
         finally:
             if not launched:

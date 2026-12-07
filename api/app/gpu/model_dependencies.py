@@ -1088,6 +1088,34 @@ def _unique_ready_filename_candidate(dep, by_id):
     path_ready = [c for c in ready_cands if _model_matches_runtime_reference(dep, c)]
     if not path_ready:
         return None, "path_mismatch"
+    exp_sha = str(dep.get("expected_sha256") or "").strip().lower()
+    if exp_sha:
+        sha_ok = [
+            c
+            for c in path_ready
+            if str(c.get("sha256") or c.get("expected_sha256") or "").strip().lower() == exp_sha
+        ]
+        if not sha_ok:
+            has_conflicting_sha = any(
+                str(c.get("sha256") or c.get("expected_sha256") or "").strip() for c in path_ready
+            )
+            return None, "hash_mismatch" if has_conflicting_sha else "identity_unverified"
+        path_ready = sha_ok
+    exp_size = dep.get("expected_size")
+    if isinstance(exp_size, int) and not isinstance(exp_size, bool) and exp_size > 0:
+        size_ok = [
+            c
+            for c in path_ready
+            if not (
+                isinstance(c.get("size"), int)
+                and not isinstance(c.get("size"), bool)
+                and c["size"] > 0
+                and c["size"] != exp_size
+            )
+        ]
+        if not size_ok:
+            return None, "size_mismatch"
+        path_ready = size_ok
     if len(path_ready) == 1:
         return path_ready[0], "exact_filename"
     physical_keys = {

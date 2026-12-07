@@ -858,3 +858,54 @@ def test_hf_prediction_interrupts_blocking_http_stage(blocking_stage, stop_reaso
                 result.result(timeout=1)
             assert exc_info.value.code == "HF_SPACE_TIMEOUT"
         assert interrupted.is_set()
+
+
+def test_hf_space_launch_failure_rolls_back_and_allows_idempotent_retry(studio, monkeypatch):
+    """P2: executor submit failure must rollback unlaunched job & stage so idempotent retry actually starts."""
+    client, store, repo, project_id = studio
+    transport = build_gradio_transport(gradio_v5=True)
+    monkeypatch.setattr(
+        reverse_hf_runner,
+        "_CLIENT_FACTORY",
+        lambda url, tok: HfSpaceWdTaggerClient(url, hf_token=tok, transport=transport),
+    )
+
+    staged = stage_image(client)
+    idem_key = f"hf-retry-{uuid.uuid4()}"
+    payload = {
+        "project_id": project_id,
+        "staged_image_id": staged,
+        "model_key": "wd14-swinv2-v3",
+        "provider": "hf_space",
+        "target_mode": "hf_space",
+        "output_style": "danbooru_tags",
+    }
+
+    orig_submit = reverse_hf_runner._EXECUTOR.submit
+    calls = {"count": 0}
+
+    def flaky_submit(*args, **kwargs):
+        calls["count"] += 1
+        if calls["count"] == 1:
+            raise RuntimeError("simulated executor submit failure")
+        return orig_submit(*args, **kwargs)
+
+    monkeypatch.setattr(reverse_hf_runner._EXECUTOR, "submit", flaky_submit)
+
+    # First attempt fails when submitting to executor -> raises 500, rolls back job & unbinds stage.
+    with pytest.raises(RuntimeError, match="simulated executor submit failure"):
+        client.post("/api/gpu/reverse/jobs", json=payload, headers={"Idempotency-Key": idem_key})
+
+    assert repo.get_by_idempotency_key("jobs", OWNER, idem_key) is None
+    stage_after_fail = store.get("reverse_stages", staged, OWNER)
+    assert stage_after_fail is not None and stage_after_fail["state"] == "staged"
+    assert "bound_job_id" not in stage_after_fail
+
+    # Retry with the exact same Idempotency-Key & staged_image_id -> creates, launches, and completes.
+    retry = client.post("/api/gpu/reverse/jobs", json=payload, headers={"Idempotency-Key": idem_key})
+    assert retry.status_code == 202, retry.text
+    job_id = retry.json()["data"]["id"]
+    assert reverse_hf_runner.wait_hf_space_job(job_id, timeout=5.0)
+    final = repo.get("jobs", job_id, OWNER)
+    assert final["state"] == "completed"
+    assert final["provider"] == "hf_space"
