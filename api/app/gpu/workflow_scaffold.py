@@ -722,6 +722,7 @@ def build_workflow_scaffold(
         **node_report,
         "object_info_source": object_info_source,
         "missing_object_info_classes": missing_info,
+        "compatibility_warnings": inspection.get("compatibility_warnings") or [],
         "model_inspection": inspection,
         "resolved_weight_count": len(weights),
         "filename_matched_models": filename_matched,

@@ -1242,6 +1242,9 @@ def _studio_published_workflows(
                 if matched:
                     plugins_set.add(matched)
         name = row.get("workflow_key") or row.get("name") or row.get("id")
+        from .workflow_lint import extract_workflow_fingerprint
+
+        fingerprint = extract_workflow_fingerprint(graph)
         out.append(
             {
                 "id": str(row.get("id") or name),
@@ -1253,6 +1256,7 @@ def _studio_published_workflows(
                 "plugins": sorted(plugins_set),
                 "plugin_nodes": deps["plugin_nodes"],
                 "unresolved_nodes": deps["unresolved_nodes"],
+                "fingerprint": fingerprint,
                 "readonly": True,
             }
         )
@@ -1293,9 +1297,12 @@ def _scan_drive_workflows(
     wdrive.prime_token()
 
     def _inspect(pair: tuple[str, dict[str, Any]]) -> tuple[str, dict[str, Any]]:
+        from .workflow_lint import extract_workflow_fingerprint
+
         source, meta = pair
         parse_error: str | None = None
         deps = {"node_count": 0, "plugins": [], "plugin_nodes": {}, "unresolved_nodes": []}
+        fingerprint: dict[str, Any] | None = None
         try:
             doc = wdrive.download_json(meta["id"], max_bytes=MAX_WORKFLOW_JSON_BYTES, known_size=meta["size_bytes"])
             deps = extract_workflow_dependencies(
@@ -1304,6 +1311,7 @@ def _scan_drive_workflows(
                 plugin_lookup=plugin_lookup,
                 known_plugins=known_plugins,
             )
+            fingerprint = extract_workflow_fingerprint(doc)
         except APIError as exc:
             parse_error = exc.message
         except (DriveError, GoogleError):
@@ -1322,6 +1330,7 @@ def _scan_drive_workflows(
             "plugins": deps["plugins"],
             "plugin_nodes": deps["plugin_nodes"],
             "unresolved_nodes": deps["unresolved_nodes"],
+            **({"fingerprint": fingerprint} if fingerprint is not None else {}),
             "parse_error": parse_error,
         }
 

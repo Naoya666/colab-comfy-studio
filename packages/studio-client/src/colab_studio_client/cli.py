@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import time
 from pathlib import Path
@@ -38,20 +39,38 @@ from .service import (
     inspect_models_with_dedupe,
     list_accounts_data,
     list_models_data,
+    list_native_workflow_fingerprints,
     list_workflows_data,
     read_config,
     redact_api_access,
     resolve_connection,
     resolve_workflow_row,
     submit_generation_job,
+    submit_image_reverse_job,
+    summarize_creation_api_check,
+    summarize_creation_api_status,
+    summarize_gallery_items,
+    summarize_job_detail,
     summarize_job_row,
     summarize_native_api_check,
+    summarize_native_api_template,
+    summarize_native_history,
+    summarize_native_queue,
     summarize_native_status,
+    summarize_workflow_publish,
+    summarize_workflow_review,
+    summarize_workflow_row,
+    summarize_workflow_upsert,
     write_config,
 )
 
+_QUIET_PROGRESS = False
+_PRE_RUNNING_JOB_STATES = frozenset({"queued", "validating", "waiting_for_capacity", "allocating"})
+
 
 def _stderr(msg: str) -> None:
+    if _QUIET_PROGRESS:
+        return
     print(msg, file=sys.stderr, flush=True)
 
 
@@ -257,14 +276,16 @@ def _make_job_wait_logger(prefix: str = "job") -> Any:
         parts = [f"state={state}"]
         if stage:
             parts.append(f"stage={stage}")
-        if retry_info and (retry_info.get("active") or (retries_used or 0) > 0):
+        in_alloc_phase = state in _PRE_RUNNING_JOB_STATES or not state
+        show_retry = bool(retry_info and in_alloc_phase and (retry_info.get("active") or (retries_used or 0) > 0))
+        if show_retry:
             if attempt is not None:
                 parts.append(f"attempt={attempt}")
             if retries_used is not None:
                 parts.append(f"retries={retries_used}")
             if last_err:
                 parts.append(f"last_err={last_err}")
-        sig = (state, stage, attempt, retries_used, last_err)
+        sig = (state, stage, attempt if show_retry else None, retries_used if show_retry else None, last_err if show_retry else None)
         printer.emit(
             sig,
             f"[{prefix} {jid}] {' '.join(parts)}",
@@ -305,11 +326,51 @@ def _add_single_model_item(
     )
 
 
-def _emit(data: Any, *, compact: bool = False) -> None:
+def _emit(data: Any, *, compact: bool = False, json_out: str | None = None) -> None:
     if compact:
-        print(json.dumps(data, ensure_ascii=False, separators=(",", ":")))
+        rendered = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
     else:
-        print(json.dumps(data, ensure_ascii=False, indent=2))
+        rendered = json.dumps(data, ensure_ascii=False, indent=2)
+    if json_out:
+        dest = Path(json_out)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text(rendered + "\n", encoding="utf-8")
+    print(rendered)
+
+
+def _job_wait_exit_code(job: Any) -> int:
+    if isinstance(job, dict) and str(job.get("state") or "").lower() in {"failed", "cancelled"}:
+        return 1
+    return 0
+
+
+def _timeout_result(
+    exc: StudioClientError,
+    *,
+    resume_command: str,
+    job: dict[str, Any] | None = None,
+    extra: dict[str, Any] | None = None,
+    full: bool = False,
+) -> _ExitResult:
+    payload: dict[str, Any] = {
+        "ok": False,
+        "code": exc.code or "WAIT_TIMEOUT",
+        "error": exc.message,
+        "retryable": True,
+        "timed_out": True,
+        "still_running": True,
+        "resume_command": resume_command,
+    }
+    if job is not None:
+        payload["job"] = summarize_job_detail(job, full=full)
+    elif isinstance(exc.detail, dict):
+        if "id" in exc.detail and "state" in exc.detail:
+            payload["job"] = summarize_job_detail(exc.detail, full=full)
+        else:
+            payload["detail"] = exc.detail
+    if extra:
+        payload.update(extra)
+    return _ExitResult(payload, exit_code=1)
 
 
 def _read_config() -> dict[str, Any]:
@@ -398,10 +459,15 @@ def _cmd_models(client: StudioClient, args: argparse.Namespace) -> Any:
             query=args.query,
             state=args.state,
             architecture=args.architecture,
-            summary=args.summary,
+            summary=not args.full,
         )
     if sub == "inspect":
-        return inspect_models_with_dedupe(client, args.source, summary=args.summary)
+        return inspect_models_with_dedupe(
+            client,
+            args.source,
+            summary=not args.full,
+            include_optional=args.include_optional,
+        )
     if sub == "search":
         return client.search_models(args.query)
     if sub == "resolve":
@@ -611,17 +677,33 @@ def _cmd_native(client: StudioClient, args: argparse.Namespace) -> Any:
         started = client.native_prep_models(payload)
         ident = started.get("id") or started.get("job_id")
         if args.wait and ident:
-            final = client.wait_native_prep(
-                str(ident),
-                timeout=args.timeout,
-                on_progress=_make_native_prep_logger(str(ident)),
-            )
-            return {"started": started, "final": final}
+            try:
+                final = client.wait_native_prep(
+                    str(ident),
+                    timeout=args.timeout,
+                    on_progress=_make_native_prep_logger(str(ident)),
+                )
+            except StudioClientError as exc:
+                if exc.code == "WAIT_TIMEOUT":
+                    return _timeout_result(
+                        exc,
+                        resume_command=f"ccs native status  # prep id={ident}",
+                        extra={"started": started, "prep_id": str(ident)},
+                    )
+                raise
+            exit_code = 1 if str(final.get("state") or "").lower() in {"failed", "cancelled"} else 0
+            return _ExitResult({"started": started, "final": final}, exit_code=exit_code)
         return started
     if sub in {"workflows", "workflow"}:
         wf_sub = args.native_workflows_cmd
         if wf_sub == "list":
             return client.native_workflows_list(refresh=args.refresh)
+        if wf_sub == "fingerprint":
+            return list_native_workflow_fingerprints(
+                client,
+                refresh=args.refresh,
+                compare_path=args.compare,
+            )
         if wf_sub == "pull":
             raw_bytes, meta = client.native_workflows_pull(args.name)
             if args.out:
@@ -666,27 +748,29 @@ def _cmd_native(client: StudioClient, args: argparse.Namespace) -> Any:
         if args.clear or args.delete:
             action = client.native_queue_update(clear=args.clear, delete_ids=args.delete)
             return {"updated": True, "response": action, "queue": client.native_queue()}
-        q = client.native_queue()
-        running = q.get("queue_running") if isinstance(q, dict) and isinstance(q.get("queue_running"), list) else []
-        pending = q.get("queue_pending") if isinstance(q, dict) and isinstance(q.get("queue_pending"), list) else []
-        return {
-            "running_count": len(running),
-            "pending_count": len(pending),
-            "running_prompt_ids": [item[1] for item in running if isinstance(item, list) and len(item) >= 2],
-            "pending_prompt_ids": [item[1] for item in pending if isinstance(item, list) and len(item) >= 2],
-            "raw": q,
-        }
+        return summarize_native_queue(client.native_queue(), full=args.full)
     if sub == "interrupt":
         return client.native_interrupt(prompt_id=args.prompt_id)
     if sub == "history":
-        return client.native_history(args.prompt_id, max_items=args.max_items)
+        effective_max = args.max_items if (args.max_items is not None or args.prompt_id or args.full) else 10
+        return summarize_native_history(client.native_history(args.prompt_id, max_items=effective_max), full=args.full)
     if sub == "wait":
-        return client.native_wait(
-            args.prompt_id,
-            out_dir=args.out,
-            timeout=args.timeout,
-            on_progress=_make_native_run_logger("native-wait"),
-        )
+        try:
+            return client.native_wait(
+                args.prompt_id,
+                out_dir=args.out,
+                timeout=args.timeout,
+                on_progress=_make_native_run_logger("native-wait"),
+            )
+        except StudioClientError as exc:
+            if exc.code == "WAIT_TIMEOUT":
+                out_arg = f" --out {args.out}" if args.out else ""
+                return _timeout_result(
+                    exc,
+                    resume_command=f"ccs native wait {args.prompt_id}{out_arg}",
+                    extra={"prompt_id": args.prompt_id},
+                )
+            raise
     if sub == "free-memory":
         return client.native_free_memory()
     if sub == "restart":
@@ -720,12 +804,24 @@ def _cmd_native(client: StudioClient, args: argparse.Namespace) -> Any:
                     prep_result = {"skipped": True, "reason": "drive_mount"}
                 else:
                     raise
-        run_res = client.native_run(
-            graph,
-            out_dir=args.out,
-            timeout=args.timeout,
-            on_progress=_make_native_run_logger("native-run"),
-        )
+        try:
+            run_res = client.native_run(
+                graph,
+                out_dir=args.out,
+                timeout=args.timeout,
+                on_progress=_make_native_run_logger("native-run"),
+            )
+        except StudioClientError as exc:
+            if exc.code == "WAIT_TIMEOUT":
+                pid = (exc.detail or {}).get("prompt_id") if isinstance(exc.detail, dict) else None
+                out_arg = f" --out {args.out}" if args.out else ""
+                cmd = f"ccs native wait {pid}{out_arg}" if pid else "ccs native queue"
+                return _timeout_result(
+                    exc,
+                    resume_command=cmd,
+                    extra={**({"prompt_id": pid} if pid else {}), **({"prep": prep_result} if prep_result is not None else {})},
+                )
+            raise
         if prep_result is not None:
             return {**run_res, "prep": prep_result}
         return run_res
@@ -753,12 +849,13 @@ def _cmd_native_api(client: StudioClient, args: argparse.Namespace) -> Any:
             generate_template=True,
             placeholders=placeholders,
         )
+        saved_to: str | None = None
         if args.out and isinstance(result.get("template"), dict):
             out_path = Path(args.out)
             out_path.parent.mkdir(parents=True, exist_ok=True)
             out_path.write_text(json.dumps(result["template"], ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-            result = {**result, "saved_to": str(out_path.resolve())}
-        return result
+            saved_to = str(out_path.resolve())
+        return summarize_native_api_template(result, saved_to=saved_to, full=args.full)
     if sub == "check":
         raw = load_json_file(args.workflow)
         graph = raw["prompt"] if isinstance(raw, dict) and isinstance(raw.get("prompt"), dict) else raw
@@ -769,24 +866,32 @@ def _cmd_native_api(client: StudioClient, args: argparse.Namespace) -> Any:
             check_live_nodes=not args.no_live_check,
             generate_template=False,
         )
-        if args.summary and isinstance(res, dict):
+        if not args.full and isinstance(res, dict):
             return summarize_native_api_check(res)
         return res
     if sub == "test":
         raw = load_json_file(args.workflow)
         graph = raw["prompt"] if isinstance(raw, dict) and isinstance(raw.get("prompt"), dict) else raw
-        return client.native_api_test(
-            graph,
-            prompt=args.prompt,
-            negative=args.negative,
-            nl=args.nl,
-            seed=args.seed,
-            width=args.width,
-            height=args.height,
-            out_dir=args.out,
-            timeout=args.timeout,
-            on_progress=_make_native_run_logger("native-api-test"),
-        )
+        try:
+            return client.native_api_test(
+                graph,
+                prompt=args.prompt,
+                negative=args.negative,
+                nl=args.nl,
+                seed=args.seed,
+                width=args.width,
+                height=args.height,
+                out_dir=args.out,
+                timeout=args.timeout,
+                on_progress=_make_native_run_logger("native-api-test"),
+            )
+        except StudioClientError as exc:
+            if exc.code == "WAIT_TIMEOUT":
+                pid = (exc.detail or {}).get("prompt_id") if isinstance(exc.detail, dict) else None
+                out_arg = f" --out {args.out}" if args.out else ""
+                cmd = f"ccs native wait {pid}{out_arg}" if pid else "ccs native queue"
+                return _timeout_result(exc, resume_command=cmd, extra={"prompt_id": pid} if pid else None)
+            raise
     raise StudioClientError("未知的 native-api 子命令")
 
 
@@ -801,7 +906,8 @@ def _cmd_workflow(client: StudioClient, args: argparse.Namespace) -> Any:
             full=args.full,
         )
     if sub == "get":
-        return _resolve_workflow_row(client, args.workflow, version=args.version)
+        row = _resolve_workflow_row(client, args.workflow, version=args.version)
+        return summarize_workflow_row(row) if args.summary else row
     if sub == "schema":
         row = _resolve_workflow_row(client, args.workflow)
         return client.workflow_schema(row["id"])
@@ -831,13 +937,15 @@ def _cmd_workflow(client: StudioClient, args: argparse.Namespace) -> Any:
         return result
     if sub == "upsert":
         bundle = load_json_file(args.draft)
-        return client.upsert_workflow_draft(
+        raw = client.upsert_workflow_draft(
             bundle,
             workflow_id=args.workflow_id,
             auto_validate=not args.no_validate,
         )
+        return summarize_workflow_upsert(raw, full=args.full)
     if sub == "validate":
-        return client.validate_workflow(args.workflow_id)
+        res = client.validate_workflow(args.workflow_id)
+        return res if args.full or not isinstance(res, dict) else summarize_workflow_row(res)
     if sub == "deps":
         return client.workflow_dependencies(args.workflow_id)
     if sub == "review":
@@ -849,7 +957,7 @@ def _cmd_workflow(client: StudioClient, args: argparse.Namespace) -> Any:
             if model_row and not (model_row.get("review_approved") and model_row.get("license_accepted")):
                 model_review = client.review_model(model_row["id"], confirmed=True, license_accepted=True)
         wf_review = client.review_workflow(wf["id"], confirmed=True)
-        return {"model_review": model_review, "workflow_review": wf_review}
+        return summarize_workflow_review(model_review, wf_review, full=args.full)
     if sub == "smoke":
         wf = _resolve_workflow_row(client, args.workflow_id)
         project_id = client.ensure_project(args.project_id)
@@ -870,25 +978,41 @@ def _cmd_workflow(client: StudioClient, args: argparse.Namespace) -> Any:
             account_id=args.account_id,
         )
         if not args.wait:
-            return {"job": job}
-        final_job = client.wait_job(
-            job["id"],
-            timeout=args.timeout,
-            wait_lease_deleted=True,
-            max_attempts=args.max_attempts,
-            on_progress=_make_job_wait_logger("smoke"),
-        )
+            return {"job": summarize_job_detail(job, include_events=args.events, full=args.full)}
+        try:
+            final_job = client.wait_job(
+                job["id"],
+                timeout=args.timeout,
+                wait_lease_deleted=True,
+                max_attempts=args.max_attempts,
+                on_progress=_make_job_wait_logger("smoke"),
+            )
+        except StudioClientError as exc:
+            if exc.code in {"WAIT_TIMEOUT", "WAIT_LEASE_TIMEOUT"}:
+                latest = exc.detail.get("job") if isinstance(exc.detail, dict) and isinstance(exc.detail.get("job"), dict) else (exc.detail if isinstance(exc.detail, dict) else job)
+                out_arg = f" --out {args.out}" if args.out else ""
+                return _timeout_result(
+                    exc,
+                    resume_command=f"ccs jobs status {job['id']} --wait{out_arg}",
+                    job=latest,
+                    full=args.full,
+                )
+            raise
         saved = []
         if args.out and final_job.get("state") == "completed":
             saved = client.download_job_outputs(final_job["id"], args.out)
-        return {"job": final_job, "outputs": saved}
+        payload = {
+            "job": summarize_job_detail(final_job, include_events=args.events, full=args.full),
+            "outputs": saved,
+        }
+        return _ExitResult(payload, exit_code=_job_wait_exit_code(final_job))
     if sub == "publish":
         wf = _resolve_workflow_row(client, args.workflow_id)
         accepted = None
         if args.smoke_job:
             accepted = client.accept_smoke(wf["id"], args.smoke_job, confirmed=True)
         published = client.publish_workflow(wf["id"], confirmed=True)
-        return {"accepted_smoke": accepted, "published": published}
+        return summarize_workflow_publish(accepted, published, full=args.full)
     if sub == "delete":
         return client.delete_workflow(args.workflow_id)
     raise StudioClientError("未知的 workflow 子命令")
@@ -898,7 +1022,7 @@ def _cmd_creation_api(client: StudioClient, args: argparse.Namespace) -> Any:
     sub = args.creation_api_cmd
     if sub == "status":
         data = client.creation_api_status()
-        return data if args.show_secrets else _redact_api_access(data)
+        return summarize_creation_api_status(data, show_secrets=args.show_secrets, full=args.full)
     if sub == "export":
         return export_creation_api_template(
             client,
@@ -907,6 +1031,9 @@ def _cmd_creation_api(client: StudioClient, args: argparse.Namespace) -> Any:
             key_id=args.key_id,
             weak=args.weak,
             prompt_prefix=args.prompt_prefix or "",
+            prompt_nl_position=args.prompt_nl_position,
+            negative_prefix=args.negative_prefix or "",
+            keep_negative_base=args.keep_negative_base,
             include_prompt=not args.no_prompt,
             include_negative=not args.no_negative,
             include_width=not args.no_width,
@@ -915,6 +1042,7 @@ def _cmd_creation_api(client: StudioClient, args: argparse.Namespace) -> Any:
             width=args.width,
             height=args.height,
             seed=args.seed,
+            full=args.full,
         )
     if sub == "check":
         raw = load_json_file(args.workflow)
@@ -943,11 +1071,12 @@ def _cmd_creation_api(client: StudioClient, args: argparse.Namespace) -> Any:
         key_id = "__weak_default__" if args.weak else args.key_id
         res = client.creation_api_check(graph, key_id=key_id)
         if isinstance(res, dict):
-            return {
+            payload = {
                 **res,
                 "substituted": did_sub,
                 **({"sample_values": sample_values} if sample_values is not None else {}),
             }
+            return summarize_creation_api_check(payload, full=args.full)
         return res
     if sub == "authorize":
         status = client.creation_api_status()
@@ -978,20 +1107,30 @@ def _cmd_creation_api(client: StudioClient, args: argparse.Namespace) -> Any:
         raw = load_json_file(args.workflow)
         graph = raw["prompt"] if isinstance(raw, dict) and isinstance(raw.get("prompt"), dict) else raw
         wf_id = _resolve_workflow_row(client, args.workflow_id)["id"] if args.workflow_id else None
-        return client.creation_api_test(
-            graph,
-            prompt=args.prompt,
-            negative=args.negative,
-            nl=args.nl,
-            seed=args.seed,
-            width=args.width,
-            height=args.height,
-            workflow_id=wf_id,
-            key_id=args.key_id,
-            out_dir=args.out,
-            timeout=args.timeout,
-            on_progress=_make_native_run_logger("creation-api-test"),
-        )
+        try:
+            return client.creation_api_test(
+                graph,
+                prompt=args.prompt,
+                negative=args.negative,
+                nl=args.nl,
+                seed=args.seed,
+                width=args.width,
+                height=args.height,
+                workflow_id=wf_id,
+                key_id=args.key_id,
+                out_dir=args.out,
+                timeout=args.timeout,
+                on_progress=_make_native_run_logger("creation-api-test"),
+            )
+        except StudioClientError as exc:
+            if exc.code == "WAIT_TIMEOUT":
+                pid = (exc.detail or {}).get("prompt_id") if isinstance(exc.detail, dict) else None
+                return _timeout_result(
+                    exc,
+                    resume_command="ccs jobs list --active",
+                    extra={"prompt_id": pid} if pid else None,
+                )
+            raise
     raise StudioClientError("未知的 creation-api 子命令")
 
 
@@ -1018,18 +1157,29 @@ def _cmd_jobs(client: StudioClient, args: argparse.Namespace) -> Any:
         return {"jobs": rows}
     if sub == "status":
         if args.wait:
-            job = client.wait_job(
-                args.job_id,
-                timeout=args.timeout,
-                max_attempts=args.max_attempts,
-                on_progress=_make_job_wait_logger("job"),
-            )
+            try:
+                job = client.wait_job(
+                    args.job_id,
+                    timeout=args.timeout,
+                    max_attempts=args.max_attempts,
+                    on_progress=_make_job_wait_logger("job"),
+                )
+            except StudioClientError as exc:
+                if exc.code == "WAIT_TIMEOUT":
+                    out_arg = f" --out {args.out}" if args.out else ""
+                    return _timeout_result(
+                        exc,
+                        resume_command=f"ccs jobs status {args.job_id} --wait{out_arg}",
+                        full=args.full,
+                    )
+                raise
         else:
             job = client.get_job(args.job_id)
         saved = []
         if args.out and job.get("state") == "completed":
             saved = client.download_job_outputs(job["id"], args.out)
-        return {"job": job, "outputs": saved}
+        payload = {"job": summarize_job_detail(job, include_events=args.events, full=args.full), "outputs": saved}
+        return _ExitResult(payload, exit_code=_job_wait_exit_code(job) if args.wait else 0)
     if sub == "cancel":
         return client.cancel_job(args.job_id)
     raise StudioClientError("未知的 jobs 子命令")
@@ -1055,39 +1205,107 @@ def _cmd_gen(client: StudioClient, args: argparse.Namespace) -> Any:
             refs=_parse_refs(args.ref),
         )
         if not args.wait:
-            return {"job": job}
-        final_job = client.wait_job(
-            job["id"],
-            timeout=args.timeout,
-            max_attempts=args.max_attempts,
-            on_progress=_make_job_wait_logger("gen"),
-        )
+            return {"job": summarize_job_detail(job, include_events=args.events, full=args.full)}
+        try:
+            final_job = client.wait_job(
+                job["id"],
+                timeout=args.timeout,
+                max_attempts=args.max_attempts,
+                on_progress=_make_job_wait_logger("gen"),
+            )
+        except StudioClientError as exc:
+            if exc.code == "WAIT_TIMEOUT":
+                out_arg = f" --out {args.out}" if args.out else ""
+                return _timeout_result(
+                    exc,
+                    resume_command=f"ccs gen job {job['id']} --wait{out_arg}",
+                    full=args.full,
+                )
+            raise
         saved = []
         if args.out and final_job.get("state") == "completed":
             saved = client.download_job_outputs(final_job["id"], args.out)
-        return {"job": final_job, "outputs": saved}
+        payload = {"job": summarize_job_detail(final_job, include_events=args.events, full=args.full), "outputs": saved}
+        return _ExitResult(payload, exit_code=_job_wait_exit_code(final_job))
     if sub == "job":
         if args.wait:
-            job = client.wait_job(
-                args.job_id,
-                timeout=args.timeout,
-                max_attempts=args.max_attempts,
-                on_progress=_make_job_wait_logger("job"),
-            )
+            try:
+                job = client.wait_job(
+                    args.job_id,
+                    timeout=args.timeout,
+                    max_attempts=args.max_attempts,
+                    on_progress=_make_job_wait_logger("job"),
+                )
+            except StudioClientError as exc:
+                if exc.code == "WAIT_TIMEOUT":
+                    out_arg = f" --out {args.out}" if args.out else ""
+                    return _timeout_result(
+                        exc,
+                        resume_command=f"ccs gen job {args.job_id} --wait{out_arg}",
+                        full=args.full,
+                    )
+                raise
         else:
             job = client.get_job(args.job_id)
         saved = []
         if args.out and job.get("state") == "completed":
             saved = client.download_job_outputs(job["id"], args.out)
-        return {"job": job, "outputs": saved}
+        payload = {"job": summarize_job_detail(job, include_events=args.events, full=args.full), "outputs": saved}
+        return _ExitResult(payload, exit_code=_job_wait_exit_code(job) if args.wait else 0)
     if sub == "cancel":
         return client.cancel_job(args.job_id)
     if sub == "gallery":
-        return {"items": client.gallery(project_id=args.project_id, query=args.query)}
+        items = client.gallery(project_id=args.project_id, query=args.query)
+        return summarize_gallery_items(items, limit=args.limit, full=args.full)
     if sub == "download":
         path = client.download_asset(args.asset_id, args.out)
         return {"asset_id": args.asset_id, "saved_to": path}
     raise StudioClientError("未知的 gen 子命令")
+
+
+def _cmd_reverse(client: StudioClient, args: argparse.Namespace) -> Any:
+    sub = args.reverse_cmd
+    if sub == "catalog":
+        return client.reverse_catalog(provider=args.provider)
+    if sub == "run":
+        submitted = submit_image_reverse_job(
+            client,
+            file_path=args.file,
+            asset_id=args.asset_id,
+            url=args.url,
+            project_id=args.project_id,
+            model_key=args.model_key,
+            tag_model_key=args.tag_model_key,
+            provider=args.provider,
+            output_style=args.output_style,
+            target_mode=args.target_mode,
+            target_instance_id=args.instance_id,
+            gpu=args.gpu,
+            account_id=args.account_id,
+            lifecycle=args.lifecycle,
+            workflow_id=args.workflow_id,
+            extra_instruction=args.extra_instruction or "",
+        )
+        job = submitted["job"]
+        if not args.wait:
+            return {"staged": submitted["staged"], "job": summarize_job_detail(job, full=args.full)}
+        try:
+            final_job = client.wait_job(
+                job["id"],
+                timeout=args.timeout,
+                on_progress=_make_job_wait_logger("reverse"),
+            )
+        except StudioClientError as exc:
+            if exc.code == "WAIT_TIMEOUT":
+                return _timeout_result(
+                    exc,
+                    resume_command=f"ccs jobs status {job['id']} --wait",
+                    full=args.full,
+                )
+            raise
+        payload = {"staged": submitted["staged"], "job": summarize_job_detail(final_job, full=args.full)}
+        return _ExitResult(payload, exit_code=_job_wait_exit_code(final_job))
+    raise StudioClientError("未知的 reverse 子命令")
 
 
 def _cmd_instances(client: StudioClient, args: argparse.Namespace) -> Any:
@@ -1117,6 +1335,15 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--base-url", help="Studio root URL (or env STUDIO_BASE_URL)")
     parser.add_argument("--token", help="STUDIO_API_TOKEN (or env STUDIO_API_TOKEN)")
     parser.add_argument("--compact", action="store_true", help="Compact single-line JSON output")
+    parser.add_argument(
+        "-q",
+        "--quiet",
+        "--no-progress",
+        dest="quiet",
+        action="store_true",
+        help="Suppress stderr progress lines (or set env CCS_NO_PROGRESS=1)",
+    )
+    parser.add_argument("--json-out", help="Also write pure JSON output to a local file path")
 
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -1134,15 +1361,18 @@ def build_parser() -> argparse.ArgumentParser:
     # models
     p_m = sub.add_parser("models", aliases=["model"], help="Model Library inspection, dedupe, search, resolve, and ingestion")
     m_sub = p_m.add_subparsers(dest="models_cmd", required=True)
-    p_ml = m_sub.add_parser("list", help="List models in Studio Model Library")
+    p_ml = m_sub.add_parser("list", help="List models in Studio Model Library (compact by default; pass --full for raw items)")
     p_ml.add_argument("--type", dest="model_type")
     p_ml.add_argument("--q", dest="query")
     p_ml.add_argument("--state", help="Filter by model state (e.g. ready, pending, failed)")
     p_ml.add_argument("--architecture", help="Filter by model architecture")
-    p_ml.add_argument("--summary", action="store_true", help="Return compact summary items with statistics first")
-    p_mi = m_sub.add_parser("inspect", help="Inspect workflow JSON/URL models & near-duplicates in library")
+    p_ml.add_argument("--summary", action="store_true", help="Compact summary mode (default; kept for compatibility)")
+    p_ml.add_argument("--full", action="store_true", help="Return full model records including source_identity and type catalog")
+    p_mi = m_sub.add_parser("inspect", help="Inspect workflow JSON/URL models & near-duplicates (compact by default; pass --full for raw dependencies)")
     p_mi.add_argument("source", help="Path to workflow JSON or remote URL")
-    p_mi.add_argument("--summary", action="store_true", help="Compact summary + dedupe_report without duplicate raw dependencies")
+    p_mi.add_argument("--summary", action="store_true", help="Compact summary mode (default; kept for compatibility)")
+    p_mi.add_argument("--full", action="store_true", help="Include raw dependencies array and full uncompacted entries")
+    p_mi.add_argument("--include-optional", action="store_true", help="Include disabled / required=false optional LoRA slots in compact output")
     p_ms = m_sub.add_parser("search", help="Search Hugging Face / Civitai for candidate models")
     p_ms.add_argument("query")
     p_mr = m_sub.add_parser("resolve", help="Resolve a model URL into downloadable files")
@@ -1196,6 +1426,9 @@ def build_parser() -> argparse.ArgumentParser:
     nw_sub = p_nw.add_subparsers(dest="native_workflows_cmd", required=True)
     p_nwl = nw_sub.add_parser("list", help="List saved native ComfyUI workflows")
     p_nwl.add_argument("--refresh", action="store_true", help="Refresh rclone VFS cache before listing")
+    p_nwfp = nw_sub.add_parser("fingerprint", help="List or compare lightweight model/LoRA recipe fingerprints across saved workflows")
+    p_nwfp.add_argument("--refresh", action="store_true", help="Refresh workflow cache before listing")
+    p_nwfp.add_argument("--compare", help="Compare a local workflow JSON against saved workflows to detect duplicates/overlaps")
     p_nwpull = nw_sub.add_parser("pull", help="Pull a workflow JSON from ComfyUI userdata/workflows")
     p_nwpull.add_argument("name", help="Workflow relative path (e.g. demo.json or folder/demo.json)")
     p_nwpull.add_argument("-o", "--out", help="Write raw workflow bytes to local file")
@@ -1219,11 +1452,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_nq = n_sub.add_parser("queue", help="Inspect, delete items from, or clear the native ComfyUI queue")
     p_nq.add_argument("--clear", action="store_true", help="Clear pending queue items")
     p_nq.add_argument("--delete", nargs="+", help="Delete specific prompt IDs from pending queue")
+    p_nq.add_argument("--full", action="store_true", help="Include raw ComfyUI queue payload with full prompt graphs")
     p_nint = n_sub.add_parser("interrupt", help="Interrupt the currently executing native ComfyUI prompt")
     p_nint.add_argument("--prompt-id", help="Optional specific prompt_id to interrupt")
-    p_nhist = n_sub.add_parser("history", help="Inspect native ComfyUI execution history")
+    p_nhist = n_sub.add_parser("history", help="Inspect native ComfyUI execution history (compact by default; pass --full for prompt graphs)")
     p_nhist.add_argument("prompt_id", nargs="?", help="Optional specific prompt_id")
-    p_nhist.add_argument("--max-items", type=int, help="Max history items when listing all")
+    p_nhist.add_argument("--max-items", type=int, help="Max history items when listing all (default: 10 in compact mode)")
+    p_nhist.add_argument("--full", action="store_true", help="Include full raw prompt graphs in history entries")
     p_nwait = n_sub.add_parser("wait", help="Resume waiting on an existing prompt_id and download outputs")
     p_nwait.add_argument("prompt_id")
     p_nwait.add_argument("--out")
@@ -1252,12 +1487,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_nat.add_argument("--no-width", action="store_true")
     p_nat.add_argument("--no-height", action="store_true")
     p_nat.add_argument("--no-live-check", action="store_true")
-    p_nac = na_sub.add_parser("check", help="Validate a SillyTavern native template against placeholders & live nodes")
+    p_nat.add_argument("--full", action="store_true", help="Return full raw response including template body even with -o and full model_inspection")
+    p_nac = na_sub.add_parser("check", help="Validate a SillyTavern native template against placeholders & live nodes (compact by default)")
     p_nac.add_argument("workflow")
     p_nac.add_argument("--key-id")
     p_nac.add_argument("--weak", action="store_true", help="Check against weak_workflow approved template")
     p_nac.add_argument("--no-live-check", action="store_true")
-    p_nac.add_argument("--summary", action="store_true", help="Return compact check summary and only non-ready model dependencies")
+    p_nac.add_argument("--summary", action="store_true", help="Compact summary mode (default; kept for compatibility)")
+    p_nac.add_argument("--full", action="store_true", help="Return full raw check payload including markers and all dependencies")
     p_natest = na_sub.add_parser("test", help="Substitute placeholders and run end-to-end on /comfy/native")
     p_natest.add_argument("workflow")
     p_natest.add_argument("--prompt", default="a quiet studio test scene")
@@ -1277,9 +1514,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_wl.add_argument("--state", help="Filter by workflow state (draft, validated, published)")
     p_wl.add_argument("--active-only", action="store_true", help="Only show active published versions")
     p_wl.add_argument("--full", action="store_true", help="Return full rows including api_graph and object_info")
-    p_wg = w_sub.add_parser("get", help="Get full workflow record by ID or workflow_key")
+    p_wg = w_sub.add_parser("get", help="Get full workflow record by ID or workflow_key (pass --summary for compact)")
     p_wg.add_argument("workflow")
     p_wg.add_argument("--version")
+    p_wg.add_argument("--summary", action="store_true", help="Return compact workflow summary instead of full object_info/api_graph")
     p_wsc = w_sub.add_parser("schema", help="Get parameter schema for a workflow")
     p_wsc.add_argument("workflow")
     p_ws = w_sub.add_parser("scaffold", help="Generate creation-mode draft + compliance report from API graph")
@@ -1292,18 +1530,21 @@ def build_parser() -> argparse.ArgumentParser:
     p_ws.add_argument("--title")
     p_ws.add_argument("--gpu", default="L4")
     p_ws.add_argument("-o", "--out", help="Write generated draft JSON to file")
-    p_wu = w_sub.add_parser("upsert", help="Import new draft or update existing unpublished draft + validate")
+    p_wu = w_sub.add_parser("upsert", help="Import new draft or update existing unpublished draft + validate (compact by default)")
     p_wu.add_argument("draft")
     p_wu.add_argument("--workflow-id")
     p_wu.add_argument("--no-validate", action="store_true")
-    p_wv = w_sub.add_parser("validate", help="Validate workflow draft")
+    p_wu.add_argument("--full", action="store_true", help="Return full raw workflow and validation rows including object_info/api_graph")
+    p_wv = w_sub.add_parser("validate", help="Validate workflow draft (compact by default)")
     p_wv.add_argument("workflow_id")
+    p_wv.add_argument("--full", action="store_true", help="Return full validated workflow row including object_info/api_graph")
     p_wd = w_sub.add_parser("deps", help="Inspect workflow model dependencies")
     p_wd.add_argument("workflow_id")
-    p_wr = w_sub.add_parser("review", help="Review model (if needed) and workflow")
+    p_wr = w_sub.add_parser("review", help="Review model (if needed) and workflow (compact by default)")
     p_wr.add_argument("workflow_id")
     p_wr.add_argument("--skip-model", action="store_true")
-    p_wsm = w_sub.add_parser("smoke", help="Run real GPU smoke test and wait for completion + lease release")
+    p_wr.add_argument("--full", action="store_true", help="Return full raw review rows including object_info/api_graph")
+    p_wsm = w_sub.add_parser("smoke", help="Run real GPU smoke test and wait for completion + lease release (compact by default)")
     p_wsm.add_argument("workflow_id")
     p_wsm.add_argument("--project-id")
     p_wsm.add_argument("--gpu")
@@ -1314,23 +1555,45 @@ def build_parser() -> argparse.ArgumentParser:
     p_wsm.add_argument("--max-attempts", type=int, help="Auto-cancel smoke job if GPU allocation retries reach N")
     p_wsm.add_argument("--out")
     p_wsm.add_argument("--timeout", type=float, default=900.0)
-    p_wp = w_sub.add_parser("publish", help="Accept smoke (optional) and publish workflow")
+    p_wsm.add_argument("--events", action="store_true", help="Include full job events list")
+    p_wsm.add_argument("--full", action="store_true", help="Return full raw job payload including events, logs, and timing_details")
+    p_wp = w_sub.add_parser("publish", help="Accept smoke (optional) and publish workflow (compact by default)")
     p_wp.add_argument("workflow_id")
     p_wp.add_argument("--smoke-job")
+    p_wp.add_argument("--full", action="store_true", help="Return full raw workflow rows including object_info/api_graph")
     p_wdel = w_sub.add_parser("delete", help="Delete a workflow draft")
     p_wdel.add_argument("workflow_id")
 
     # creation-api (SillyTavern Creation Relay)
     p_ca = sub.add_parser("creation-api", help="SillyTavern Creation Relay API export, check, authorize, and test")
     ca_sub = p_ca.add_subparsers(dest="creation_api_cmd", required=True)
-    p_cas = ca_sub.add_parser("status", help="Inspect creation API status, keys, and URLs (redacted by default)")
+    p_cas = ca_sub.add_parser("status", help="Inspect creation API status, keys, and URLs (redacted & compact by default)")
     p_cas.add_argument("--show-secrets", action="store_true", help="Show unredacted path_code and tokenized URLs")
+    p_cas.add_argument("--full", action="store_true", help="Include full historical warmups, deleted pool instances, and verbose workflows")
     p_cae = ca_sub.add_parser("export", help="Export SillyTavern template (all 6 placeholders) and verify match")
     p_cae.add_argument("workflow")
     p_cae.add_argument("-o", "--out")
     p_cae.add_argument("--key-id")
     p_cae.add_argument("--weak", action="store_true", help="Check match against default weak channel")
-    p_cae.add_argument("--prompt-prefix", help="Prepend trigger words before %%nl%%%%prompt%%")
+    p_cae.add_argument(
+        "--prompt-prefix",
+        help="Trigger prefix or custom template containing %%prompt%% (e.g. '...@ye_jj, %%prompt%%\\n%%nl%%')",
+    )
+    p_cae.add_argument(
+        "--prompt-nl-position",
+        choices=["before", "after", "none"],
+        default="before",
+        help="Where to place %%nl%% relative to %%prompt%% when --prompt-prefix has no %%prompt%% (default: before)",
+    )
+    p_cae.add_argument(
+        "--negative-prefix",
+        help="Base negative prompt prefix or custom template containing %%negative_prompt%%",
+    )
+    p_cae.add_argument(
+        "--keep-negative-base",
+        action="store_true",
+        help="Preserve the workflow's original negative prompt text before %%negative_prompt%%",
+    )
     p_cae.add_argument("--no-prompt", action="store_true")
     p_cae.add_argument("--no-negative", action="store_true")
     p_cae.add_argument("--no-width", action="store_true")
@@ -1339,6 +1602,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_cae.add_argument("--width", type=int, help="Sample width for built-in verification check")
     p_cae.add_argument("--height", type=int, help="Sample height for built-in verification check")
     p_cae.add_argument("--seed", type=int, default=DEFAULT_LARGE_SEED, help="Sample seed (default: 53-bit SillyTavern seed)")
+    p_cae.add_argument("--full", action="store_true", help="Include unmatched workflow differences[] in built-in check result")
     p_cac = ca_sub.add_parser("check", help="Check SillyTavern JSON matching against published creation workflows")
     p_cac.add_argument("workflow")
     p_cac.add_argument("--key-id")
@@ -1351,6 +1615,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_cac.add_argument("--seed", type=int, default=DEFAULT_LARGE_SEED)
     p_cac.add_argument("--width", type=int, default=1024)
     p_cac.add_argument("--height", type=int, default=1024)
+    p_cac.add_argument("--full", action="store_true", help="Include full differences[] even when status == matched")
     p_caa = ca_sub.add_parser("authorize", help="Add/remove authorized workflow IDs on a creation API key")
     p_caa.add_argument("--key-id", required=True)
     p_caa.add_argument("--add", action="append")
@@ -1388,19 +1653,21 @@ def build_parser() -> argparse.ArgumentParser:
     p_jl.add_argument("--project-id")
     p_jl.add_argument("--include-cleared", action="store_true")
     p_jl.add_argument("--full", action="store_true")
-    p_js = j_sub.add_parser("status", help="Inspect or wait on a job by ID")
+    p_js = j_sub.add_parser("status", help="Inspect or wait on a job by ID (compact by default)")
     p_js.add_argument("job_id")
     p_js.add_argument("--wait", action="store_true")
     p_js.add_argument("--max-attempts", type=int, help="Auto-cancel job if GPU allocation retries reach N")
     p_js.add_argument("--out")
     p_js.add_argument("--timeout", type=float, default=900.0)
+    p_js.add_argument("--events", action="store_true", help="Include full job events list")
+    p_js.add_argument("--full", action="store_true", help="Return full raw job payload including events, logs, and timing_details")
     p_jc = j_sub.add_parser("cancel", help="Cancel a job by ID")
     p_jc.add_argument("job_id")
 
     # gen (Daily generation)
     p_g = sub.add_parser("gen", help="Creation-mode image/video generation and gallery management")
     g_sub = p_g.add_subparsers(dest="gen_cmd", required=True)
-    p_gr = g_sub.add_parser("run", help="Submit a creation-mode generation job")
+    p_gr = g_sub.add_parser("run", help="Submit a creation-mode generation job (compact by default)")
     p_gr.add_argument("workflow", help="workflow_key or workflow ID")
     p_gr.add_argument("--version")
     p_gr.add_argument("--project-id")
@@ -1418,20 +1685,51 @@ def build_parser() -> argparse.ArgumentParser:
     p_gr.add_argument("--max-attempts", type=int, help="Auto-cancel job if GPU allocation retries reach N")
     p_gr.add_argument("--out")
     p_gr.add_argument("--timeout", type=float, default=900.0)
-    p_gj = g_sub.add_parser("job", help="Inspect or wait on an existing job")
+    p_gr.add_argument("--events", action="store_true", help="Include full job events list")
+    p_gr.add_argument("--full", action="store_true", help="Return full raw job payload")
+    p_gj = g_sub.add_parser("job", help="Inspect or wait on an existing job (compact by default)")
     p_gj.add_argument("job_id")
     p_gj.add_argument("--wait", action="store_true")
     p_gj.add_argument("--max-attempts", type=int, help="Auto-cancel job if GPU allocation retries reach N")
     p_gj.add_argument("--out")
     p_gj.add_argument("--timeout", type=float, default=900.0)
+    p_gj.add_argument("--events", action="store_true", help="Include full job events list")
+    p_gj.add_argument("--full", action="store_true", help="Return full raw job payload")
     p_gc = g_sub.add_parser("cancel", help="Cancel a job")
     p_gc.add_argument("job_id")
-    p_gg = g_sub.add_parser("gallery", help="List/search generated gallery works")
+    p_gg = g_sub.add_parser("gallery", help="List/search generated gallery works (compact & limited by default)")
     p_gg.add_argument("--project-id")
     p_gg.add_argument("--q", dest="query")
+    p_gg.add_argument("--limit", type=int, default=20, help="Max items to return (default: 20)")
+    p_gg.add_argument("--full", action="store_true", help="Return full gallery asset records")
     p_gd = g_sub.add_parser("download", help="Download a Studio asset by ID")
     p_gd.add_argument("asset_id")
     p_gd.add_argument("-o", "--out", required=True)
+
+    # reverse (Image Prompt Reverse)
+    p_rev = sub.add_parser("reverse", help="Reverse-engineer prompts/tags from an image (HF Space WD14, Colab VLM, or mock)")
+    rev_sub = p_rev.add_subparsers(dest="reverse_cmd", required=True)
+    p_rcat = rev_sub.add_parser("catalog", help="List available image reverse models")
+    p_rcat.add_argument("--provider", choices=["hf_space", "colab", "mock"], default="hf_space")
+    p_rrun = rev_sub.add_parser("run", help="Run an image prompt reverse job")
+    p_rrun.add_argument("--file", help="Local image file path")
+    p_rrun.add_argument("--asset-id", help="Existing Studio asset ID")
+    p_rrun.add_argument("--url", help="Remote image URL")
+    p_rrun.add_argument("--project-id")
+    p_rrun.add_argument("--provider", choices=["hf_space", "colab", "mock"], default="hf_space")
+    p_rrun.add_argument("--model-key", default="wd14-eva02-large-v3")
+    p_rrun.add_argument("--tag-model-key")
+    p_rrun.add_argument("--output-style", default="danbooru_tags")
+    p_rrun.add_argument("--target-mode", choices=["hf_space", "create_new", "reuse_instance"])
+    p_rrun.add_argument("--instance-id")
+    p_rrun.add_argument("--gpu")
+    p_rrun.add_argument("--account-id")
+    p_rrun.add_argument("--lifecycle", choices=["save", "batch", "smart", "retain"], default="smart")
+    p_rrun.add_argument("--workflow-id")
+    p_rrun.add_argument("--extra-instruction", default="")
+    p_rrun.add_argument("--wait", action="store_true")
+    p_rrun.add_argument("--timeout", type=float, default=300.0)
+    p_rrun.add_argument("--full", action="store_true", help="Return full raw job payload")
 
     # instances
     p_i = sub.add_parser("instances", aliases=["instance"], help="Inspect, stop, or domain-transfer GPU instances")
@@ -1477,11 +1775,17 @@ class _ExitResult:
 
 
 def main(argv: list[str] | None = None, *, client: StudioClient | None = None) -> int:
+    global _QUIET_PROGRESS
     parser = build_parser()
     args = parser.parse_args(argv)
+    prev_quiet = _QUIET_PROGRESS
+    _QUIET_PROGRESS = bool(getattr(args, "quiet", False)) or (
+        os.getenv("CCS_NO_PROGRESS", "").strip().lower() in {"1", "true", "yes"}
+    )
+    json_out = getattr(args, "json_out", None)
     try:
         if args.command == "config":
-            _emit(_cmd_config(args), compact=args.compact)
+            _emit(_cmd_config(args), compact=args.compact, json_out=json_out)
             return 0
         if args.command == "mcp":
             from .mcp_server import run_stdio_server
@@ -1514,6 +1818,7 @@ def main(argv: list[str] | None = None, *, client: StudioClient | None = None) -
                 "jobs": _cmd_jobs,
                 "job": _cmd_jobs,
                 "gen": _cmd_gen,
+                "reverse": _cmd_reverse,
                 "instances": _cmd_instances,
                 "instance": _cmd_instances,
             }
@@ -1522,17 +1827,19 @@ def main(argv: list[str] | None = None, *, client: StudioClient | None = None) -
             if isinstance(result, _ExitResult):
                 exit_code = result.exit_code
                 result = result.payload
-            _emit(result, compact=args.compact)
+            _emit(result, compact=args.compact, json_out=json_out)
             return exit_code
         finally:
             if owns_client and client is not None:
                 client.close()
     except StudioClientError as exc:
-        _emit({"ok": False, **exc.to_dict()}, compact=args.compact)
+        _emit({"ok": False, **exc.to_dict()}, compact=args.compact, json_out=json_out)
         return 1
     except Exception as exc:
-        _emit({"ok": False, "error": str(exc), "code": "CLI_ERROR"}, compact=args.compact)
+        _emit({"ok": False, "error": str(exc), "code": "CLI_ERROR"}, compact=args.compact, json_out=json_out)
         return 1
+    finally:
+        _QUIET_PROGRESS = prev_quiet
 
 
 if __name__ == "__main__":

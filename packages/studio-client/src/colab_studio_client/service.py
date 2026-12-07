@@ -33,6 +33,54 @@ _NEGATIVE_KEY_RE = re.compile(r"neg", re.IGNORECASE)
 _NATIVE_STATUS_BULKY_KEYS = frozenset(
     {"events", "timeouts", "model_storage_defaults", "native_ssh_account_eligibility", "timing_details"}
 )
+_JOB_DETAIL_BULKY_KEYS = frozenset({"events", "logs", "timing_details", "attempts"})
+_LOCAL_MODEL_RULES: dict[str, dict[str, str]] = {
+    "CheckpointLoaderSimple": {"ckpt_name": "checkpoints"},
+    "CheckpointLoader": {"ckpt_name": "checkpoints"},
+    "Checkpoint Loader with Name (Image Saver)": {"ckpt_name": "checkpoints"},
+    "UNETLoader": {"unet_name": "diffusion_models"},
+    "UNet loader with Name (Image Saver)": {"unet_name": "diffusion_models"},
+    "DiffusionModelLoader": {"unet_name": "diffusion_models"},
+    "UnetLoaderGGUF": {"unet_name": "diffusion_models"},
+    "VAELoader": {"vae_name": "vae"},
+    "CLIPLoader": {"clip_name": "text_encoders"},
+    "DualCLIPLoader": {"clip_name1": "text_encoders", "clip_name2": "text_encoders"},
+    "TripleCLIPLoader": {"clip_name1": "text_encoders", "clip_name2": "text_encoders", "clip_name3": "text_encoders"},
+    "QuadrupleCLIPLoader": {f"clip_name{i}": "text_encoders" for i in range(1, 5)},
+    "LoraLoader": {"lora_name": "loras"},
+    "LoraLoaderModelOnly": {"lora_name": "loras"},
+    "Lora Loader Stack (rgthree)": {f"lora_{i:02d}": "loras" for i in range(1, 5)},
+    "CR LoRA Stack": {f"lora_name_{i}": "loras" for i in range(1, 4)},
+}
+_LOCAL_WIDGET_SLOTS: dict[str, list[str]] = {
+    "CheckpointLoaderSimple": ["ckpt_name"],
+    "CheckpointLoader": ["config_name", "ckpt_name"],
+    "Checkpoint Loader with Name (Image Saver)": ["ckpt_name"],
+    "UNETLoader": ["unet_name", "weight_dtype"],
+    "UNet loader with Name (Image Saver)": ["unet_name", "weight_dtype"],
+    "DiffusionModelLoader": ["unet_name", "weight_dtype"],
+    "UnetLoaderGGUF": ["unet_name"],
+    "VAELoader": ["vae_name"],
+    "CLIPLoader": ["clip_name", "type", "device"],
+    "DualCLIPLoader": ["clip_name1", "clip_name2", "type", "device"],
+    "TripleCLIPLoader": ["clip_name1", "clip_name2", "clip_name3"],
+    "QuadrupleCLIPLoader": ["clip_name1", "clip_name2", "clip_name3", "clip_name4"],
+    "LoraLoader": ["lora_name", "strength_model", "strength_clip"],
+    "LoraLoaderModelOnly": ["lora_name", "strength_model"],
+    "Lora Loader Stack (rgthree)": [
+        "lora_01", "strength_01", "lora_02", "strength_02",
+        "lora_03", "strength_03", "lora_04", "strength_04",
+    ],
+    "CR LoRA Stack": [
+        "switch_1", "lora_name_1", "model_weight_1", "clip_weight_1",
+        "switch_2", "lora_name_2", "model_weight_2", "clip_weight_2",
+        "switch_3", "lora_name_3", "model_weight_3", "clip_weight_3",
+    ],
+}
+_LOCAL_LORA_TAG_RE = re.compile(r"<lora:([^:<>]+):([^<>]+)>")
+_LOCAL_SAMPLER_CLASSES = frozenset(
+    {"KSampler", "KSamplerAdvanced", "SamplerCustom", "SamplerCustomAdvanced", "KSamplerSelect", "BasicScheduler"}
+)
 
 
 def read_config(config_path: Path = CONFIG_PATH) -> dict[str, Any]:
@@ -146,9 +194,34 @@ def resolve_workflow_param_names(row: dict[str, Any]) -> tuple[str, str, str]:
     return prompt_key, negative_key, seed_key
 
 
+def _summarize_dependency_scan(scan: Any) -> dict[str, int] | None:
+    if not isinstance(scan, list) or not scan:
+        return None
+    counts = {
+        "total": 0,
+        "matched": 0,
+        "needs_confirmation": 0,
+        "unresolved": 0,
+        "manual_review": 0,
+        "other": 0,
+    }
+    for dep in scan:
+        if not isinstance(dep, dict):
+            continue
+        counts["total"] += 1
+        st = str(dep.get("status") or "")
+        if st in counts:
+            counts[st] += 1
+        else:
+            counts["other"] += 1
+    if counts["other"] == 0:
+        counts.pop("other")
+    return counts
+
+
 def summarize_workflow_row(row: dict[str, Any]) -> dict[str, Any]:
     manifest = row.get("manifest") if isinstance(row.get("manifest"), dict) else {}
-    return {
+    out: dict[str, Any] = {
         "id": row.get("id"),
         "workflow_key": row.get("workflow_key"),
         "workflow_version": row.get("workflow_version"),
@@ -158,11 +231,538 @@ def summarize_workflow_row(row: dict[str, Any]) -> dict[str, Any]:
         "state": row.get("state"),
         "active": bool(row.get("active")),
         "review_approved": bool(row.get("review_approved")),
+        "smoke_test_passed": bool(row.get("smoke_test_passed")),
         "smoke_test_kind": row.get("smoke_test_kind"),
         "compute_spec": manifest.get("compute_spec"),
         "parameter_keys": extract_param_keys(manifest),
         "updated_at": row.get("updated_at"),
     }
+    if row.get("smoke_job_id"):
+        out["smoke_job_id"] = row.get("smoke_job_id")
+    if row.get("sha256"):
+        out["sha256"] = row.get("sha256")
+    dep_summary = _summarize_dependency_scan(row.get("model_dependency_scan"))
+    if dep_summary is not None:
+        out["dependency_summary"] = dep_summary
+    if row.get("model_auto_registered") is not None:
+        out["model_auto_registered"] = bool(row.get("model_auto_registered"))
+    if row.get("import_weight_summary") is not None:
+        out["import_weight_summary"] = row.get("import_weight_summary")
+    return out
+
+
+def summarize_registered_model_row(row: dict[str, Any]) -> dict[str, Any]:
+    keep = (
+        "id",
+        "model_id",
+        "display_name",
+        "enabled",
+        "review_approved",
+        "license_accepted",
+        "license_status",
+        "source_kind",
+        "modality",
+        "updated_at",
+    )
+    return {k: row[k] for k in keep if k in row}
+
+
+def summarize_workflow_upsert(result: dict[str, Any], *, full: bool = False) -> dict[str, Any]:
+    if full or not isinstance(result, dict):
+        return result
+    wf = result.get("workflow")
+    val = result.get("validation")
+    return {
+        "action": result.get("action"),
+        "workflow": summarize_workflow_row(wf) if isinstance(wf, dict) else wf,
+        "validation": summarize_workflow_row(val) if isinstance(val, dict) else val,
+        "validation_error": result.get("validation_error"),
+    }
+
+
+def summarize_workflow_review(
+    model_review: Any,
+    workflow_review: Any,
+    *,
+    full: bool = False,
+) -> dict[str, Any]:
+    if full:
+        return {"model_review": model_review, "workflow_review": workflow_review}
+    return {
+        "model_review": summarize_registered_model_row(model_review) if isinstance(model_review, dict) else model_review,
+        "workflow_review": summarize_workflow_row(workflow_review) if isinstance(workflow_review, dict) else workflow_review,
+    }
+
+
+def summarize_workflow_publish(
+    accepted_smoke: Any,
+    published: Any,
+    *,
+    full: bool = False,
+) -> dict[str, Any]:
+    if full:
+        return {"accepted_smoke": accepted_smoke, "published": published}
+    return {
+        "accepted_smoke": summarize_workflow_row(accepted_smoke) if isinstance(accepted_smoke, dict) else accepted_smoke,
+        "published": summarize_workflow_row(published) if isinstance(published, dict) else published,
+    }
+
+
+def summarize_job_detail(
+    job: Any,
+    *,
+    include_events: bool = False,
+    full: bool = False,
+) -> Any:
+    if full or not isinstance(job, dict):
+        return job
+    events = job.get("events") if isinstance(job.get("events"), list) else []
+    attempts = job.get("attempts") if isinstance(job.get("attempts"), list) else []
+    out: dict[str, Any] = {}
+    for k, v in job.items():
+        if k in _JOB_DETAIL_BULKY_KEYS:
+            continue
+        out[k] = v
+    if include_events:
+        out["events"] = events
+    else:
+        if events:
+            out["event_count"] = len(events)
+            out["last_event"] = events[-1]
+    if attempts:
+        out["attempt_count"] = len(attempts)
+    return out
+
+
+def summarize_creation_api_status(
+    data: Any,
+    *,
+    show_secrets: bool = False,
+    full: bool = False,
+) -> Any:
+    base = data if show_secrets else redact_api_access(data)
+    if full or not isinstance(base, dict):
+        return base
+    out: dict[str, Any] = {}
+    for k in ("url", "path_code", "urls", "secrets_redacted", "listener", "config", "default_project_id", "keys"):
+        if k in base:
+            out[k] = base[k]
+    workflows = base.get("workflows")
+    if isinstance(workflows, list):
+        out["workflow_count"] = len(workflows)
+        out["workflows"] = [
+            {
+                fk: w[fk]
+                for fk in ("id", "workflow_key", "workflow_version", "title", "model_id", "modality")
+                if fk in w
+            }
+            if isinstance(w, dict)
+            else w
+            for w in workflows
+        ]
+    warmups = base.get("warmups")
+    if isinstance(warmups, list):
+        active_warmups = [
+            w
+            for w in warmups
+            if isinstance(w, dict)
+            and (w.get("ready") or str(w.get("state") or "").lower() in ACTIVE_JOB_STATES)
+        ]
+        out["warmup_total_count"] = len(warmups)
+        out["warmups"] = active_warmups
+    pool_instances = base.get("pool_instances")
+    if isinstance(pool_instances, list):
+        active_pool = [
+            inst
+            for inst in pool_instances
+            if isinstance(inst, dict) and not inst.get("runtime_deleted") and inst.get("state") != "deleted"
+        ]
+        out["pool_instance_total_count"] = len(pool_instances)
+        out["pool_instances"] = active_pool
+    return out
+
+
+def summarize_creation_api_check(data: Any, *, full: bool = False) -> Any:
+    if full or not isinstance(data, dict):
+        return data
+    if data.get("status") != "matched":
+        return data
+    diffs = data.get("differences")
+    if not isinstance(diffs, list) or not diffs:
+        return data
+    out = {k: v for k, v in data.items() if k != "differences"}
+    out["differences_collapsed"] = True
+    out["unmatched_workflow_count"] = len(diffs)
+    return out
+
+
+def summarize_native_queue(q: Any, *, full: bool = False) -> dict[str, Any]:
+    running = q.get("queue_running") if isinstance(q, dict) and isinstance(q.get("queue_running"), list) else []
+    pending = q.get("queue_pending") if isinstance(q, dict) and isinstance(q.get("queue_pending"), list) else []
+    out: dict[str, Any] = {
+        "running_count": len(running),
+        "pending_count": len(pending),
+        "running_prompt_ids": [item[1] for item in running if isinstance(item, list) and len(item) >= 2],
+        "pending_prompt_ids": [item[1] for item in pending if isinstance(item, list) and len(item) >= 2],
+    }
+    if full:
+        out["raw"] = q
+    return out
+
+
+def summarize_native_history(hist: Any, *, full: bool = False) -> Any:
+    if full or not isinstance(hist, dict):
+        return hist
+    out: dict[str, Any] = {}
+    for pid, entry in hist.items():
+        if not isinstance(entry, dict):
+            out[pid] = entry
+            continue
+        item: dict[str, Any] = {}
+        if "status" in entry:
+            item["status"] = entry["status"]
+        if "outputs" in entry:
+            item["outputs"] = entry["outputs"]
+        if "meta" in entry:
+            item["meta"] = entry["meta"]
+        out[pid] = item
+    return out
+
+
+def summarize_gallery_items(
+    items: list[dict[str, Any]],
+    *,
+    limit: int | None = 20,
+    full: bool = False,
+) -> dict[str, Any]:
+    total = len(items)
+    sliced = items[:limit] if (limit is not None and limit >= 0) else items
+    if full:
+        return {"total": total, "returned": len(sliced), "items": sliced}
+    compact_keys = (
+        "id",
+        "filename",
+        "mime_type",
+        "size",
+        "width",
+        "height",
+        "workflow_key",
+        "workflow_version",
+        "project_id",
+        "job_id",
+        "created_at",
+    )
+    compact = [
+        {k: row[k] for k in compact_keys if k in row and row[k] is not None}
+        if isinstance(row, dict)
+        else row
+        for row in sliced
+    ]
+    return {"total": total, "returned": len(compact), "items": compact}
+
+
+def extract_workflow_fingerprint_local(doc: Any) -> dict[str, Any]:
+    """Client-side lightweight workflow recipe fingerprint (no backend imports required)."""
+    empty: dict[str, Any] = {
+        "checkpoints": [],
+        "diffusion_models": [],
+        "text_encoders": [],
+        "vae": [],
+        "active_loras": [],
+        "inactive_lora_count": 0,
+        "samplers": [],
+        "digest": "",
+    }
+    if not isinstance(doc, dict) or not doc:
+        return empty
+    checkpoints: set[str] = set()
+    diffusion_models: set[str] = set()
+    text_encoders: set[str] = set()
+    vae: set[str] = set()
+    active_loras: dict[str, dict[str, Any]] = {}
+    inactive_loras = 0
+    samplers: set[str] = set()
+
+    def _record_model(mtype: str, ref: Any, *, active: bool = True, strength_model: Any = None, strength_clip: Any = None) -> None:
+        nonlocal inactive_loras
+        if not isinstance(ref, str):
+            return
+        clean = ref.strip()
+        if not clean or clean.lower() in {"none", "none.safetensors", "disabled"}:
+            return
+        name = Path(clean.replace("\\", "/")).name
+        if mtype == "loras":
+            if not active:
+                inactive_loras += 1
+                return
+            entry: dict[str, Any] = {"name": name}
+            if isinstance(strength_model, (int, float)) and not isinstance(strength_model, bool):
+                entry["strength_model"] = round(float(strength_model), 3)
+            if isinstance(strength_clip, (int, float)) and not isinstance(strength_clip, bool):
+                entry["strength_clip"] = round(float(strength_clip), 3)
+            active_loras.setdefault(name.lower(), entry)
+            return
+        if not active:
+            return
+        if mtype == "checkpoints":
+            checkpoints.add(name)
+        elif mtype == "diffusion_models":
+            diffusion_models.add(name)
+        elif mtype == "text_encoders":
+            text_encoders.add(name)
+        elif mtype == "vae":
+            vae.add(name)
+
+    def _scan_api_graph(graph: dict[str, Any]) -> None:
+        for node in graph.values():
+            if not isinstance(node, dict):
+                continue
+            cls = str(node.get("class_type") or "")
+            inputs = node.get("inputs") if isinstance(node.get("inputs"), dict) else {}
+            if cls in _LOCAL_MODEL_RULES:
+                for field, mtype in _LOCAL_MODEL_RULES[cls].items():
+                    val = inputs.get(field)
+                    if not isinstance(val, str):
+                        continue
+                    active = True
+                    if cls == "CR LoRA Stack" and field.startswith("lora_name_"):
+                        idx = field.rsplit("_", 1)[-1]
+                        active = str(inputs.get(f"switch_{idx}", "On")).lower() != "off"
+                    _record_model(
+                        mtype,
+                        val,
+                        active=active,
+                        strength_model=inputs.get("strength_model"),
+                        strength_clip=inputs.get("strength_clip"),
+                    )
+            elif cls in {"Power Lora Loader (rgthree)", "Power Lora Loader"}:
+                for k, v in inputs.items():
+                    if isinstance(v, dict) and "lora" in v:
+                        on = bool(v.get("on", True))
+                        _record_model(
+                            "loras",
+                            v.get("lora"),
+                            active=on,
+                            strength_model=v.get("strength"),
+                            strength_clip=v.get("strengthTwo"),
+                        )
+            elif cls in {"Lora Loader (LoraManager)", "Lora Stacker (LoraManager)"}:
+                text = inputs.get("text")
+                if isinstance(text, str):
+                    for m in _LOCAL_LORA_TAG_RE.finditer(text):
+                        _record_model("loras", m.group(1), active=True)
+                loras_list = inputs.get("loras")
+                if isinstance(loras_list, dict):
+                    loras_list = loras_list.get("__value__")
+                if isinstance(loras_list, list):
+                    for item in loras_list:
+                        if isinstance(item, dict) and item.get("name"):
+                            _record_model(
+                                "loras",
+                                item.get("name"),
+                                active=bool(item.get("active", True)),
+                                strength_model=item.get("strength"),
+                                strength_clip=item.get("clipStrength"),
+                            )
+            if cls in _LOCAL_SAMPLER_CLASSES:
+                sname = inputs.get("sampler_name")
+                sched = inputs.get("scheduler")
+                if isinstance(sname, str) and sname.strip():
+                    combo = f"{sname.strip()}/{sched.strip()}" if isinstance(sched, str) and sched.strip() else sname.strip()
+                    samplers.add(combo)
+
+    def _scan_visual_nodes(raw_nodes: Any) -> None:
+        if not isinstance(raw_nodes, list):
+            return
+        for node in raw_nodes:
+            if not isinstance(node, dict):
+                continue
+            if node.get("mode") in (2, 4):
+                continue
+            cls = str(node.get("type") or "")
+            wv = node.get("widgets_values")
+            if cls in _LOCAL_WIDGET_SLOTS and isinstance(wv, list):
+                slots = _LOCAL_WIDGET_SLOTS[cls]
+                mapping = {slots[i]: wv[i] for i in range(min(len(slots), len(wv)))}
+                for field, mtype in _LOCAL_MODEL_RULES.get(cls, {}).items():
+                    val = mapping.get(field)
+                    if not isinstance(val, str):
+                        continue
+                    active = True
+                    if cls == "CR LoRA Stack" and field.startswith("lora_name_"):
+                        idx = field.rsplit("_", 1)[-1]
+                        active = str(mapping.get(f"switch_{idx}", "On")).lower() != "off"
+                    _record_model(
+                        mtype,
+                        val,
+                        active=active,
+                        strength_model=mapping.get("strength_model"),
+                        strength_clip=mapping.get("strength_clip"),
+                    )
+            elif cls in {"Power Lora Loader (rgthree)", "Power Lora Loader"} and isinstance(wv, list):
+                for item in wv:
+                    if isinstance(item, dict) and "lora" in item:
+                        _record_model(
+                            "loras",
+                            item.get("lora"),
+                            active=bool(item.get("on", True)),
+                            strength_model=item.get("strength"),
+                            strength_clip=item.get("strengthTwo"),
+                        )
+            elif cls in {"Lora Loader (LoraManager)", "Lora Stacker (LoraManager)"} and isinstance(wv, list):
+                for item in wv:
+                    if isinstance(item, str):
+                        for m in _LOCAL_LORA_TAG_RE.finditer(item):
+                            _record_model("loras", m.group(1), active=True)
+                    elif isinstance(item, list):
+                        for sub in item:
+                            if isinstance(sub, dict) and sub.get("name"):
+                                _record_model(
+                                    "loras",
+                                    sub.get("name"),
+                                    active=bool(sub.get("active", True)),
+                                    strength_model=sub.get("strength"),
+                                    strength_clip=sub.get("clipStrength"),
+                                )
+
+    api_graph = None
+    visual = None
+    if isinstance(doc.get("api_graph"), dict):
+        api_graph = doc["api_graph"]
+    elif isinstance(doc.get("prompt"), dict):
+        api_graph = doc["prompt"]
+    elif isinstance(doc.get("workflow"), dict):
+        visual = doc["workflow"]
+    elif isinstance(doc.get("nodes"), list):
+        visual = doc
+    elif all(isinstance(v, dict) and isinstance(v.get("class_type"), str) for v in doc.values()):
+        api_graph = doc
+
+    if api_graph:
+        _scan_api_graph(api_graph)
+    elif visual:
+        _scan_visual_nodes(visual.get("nodes"))
+        defs = visual.get("definitions")
+        if isinstance(defs, dict) and isinstance(defs.get("subgraphs"), list):
+            for sg in defs["subgraphs"]:
+                if isinstance(sg, dict):
+                    _scan_visual_nodes(sg.get("nodes"))
+
+    sorted_ckpts = sorted(checkpoints, key=str.lower)
+    sorted_unets = sorted(diffusion_models, key=str.lower)
+    sorted_clips = sorted(text_encoders, key=str.lower)
+    sorted_vaes = sorted(vae, key=str.lower)
+    sorted_loras = [active_loras[k] for k in sorted(active_loras.keys())]
+    canonical = {
+        "checkpoints": [x.lower() for x in sorted_ckpts],
+        "diffusion_models": [x.lower() for x in sorted_unets],
+        "text_encoders": [x.lower() for x in sorted_clips],
+        "vae": [x.lower() for x in sorted_vaes],
+        "active_loras": [x["name"].lower() for x in sorted_loras],
+    }
+    has_any = any(canonical.values())
+    digest = (
+        hashlib.sha256(json.dumps(canonical, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()[:16]
+        if has_any
+        else ""
+    )
+    return {
+        "checkpoints": sorted_ckpts,
+        "diffusion_models": sorted_unets,
+        "text_encoders": sorted_clips,
+        "vae": sorted_vaes,
+        "active_loras": sorted_loras,
+        "inactive_lora_count": inactive_loras,
+        "samplers": sorted(samplers),
+        "digest": digest,
+    }
+
+
+def list_native_workflow_fingerprints(
+    client: StudioClient,
+    *,
+    refresh: bool = False,
+    compare_path: str | None = None,
+) -> dict[str, Any]:
+    """List workflow recipe fingerprints (using server cache when available, or concurrent userdata pull)."""
+    listed = client.native_workflows_list(refresh=refresh)
+    raw_items: list[dict[str, Any]] = []
+    if isinstance(listed, dict):
+        if isinstance(listed.get("workflows"), list):
+            raw_items = [w for w in listed["workflows"] if isinstance(w, dict)]
+        else:
+            for bucket in ("active", "studio_db", "warmup", "archived"):
+                rows = listed.get(bucket)
+                if isinstance(rows, list):
+                    raw_items.extend(w for w in rows if isinstance(w, dict))
+
+    entries: list[dict[str, Any]] = []
+    for item in raw_items:
+        fp = item.get("fingerprint") if isinstance(item.get("fingerprint"), dict) else None
+        if fp is None and item.get("source") in {None, "comfy"} and item.get("path"):
+            try:
+                raw_bytes, _ = client.native_workflows_pull(str(item["path"]))
+                parsed = json.loads(raw_bytes.decode("utf-8"))
+                fp = extract_workflow_fingerprint_local(parsed)
+            except Exception:
+                fp = None
+        entries.append(
+            {
+                "source": item.get("source") or "comfy",
+                "path": item.get("path"),
+                "node_count": item.get("node_count"),
+                "fingerprint": fp,
+            }
+        )
+
+    out: dict[str, Any] = {
+        "count": len(entries),
+        "workflows": entries,
+    }
+    if compare_path:
+        target_doc = load_json_file(compare_path)
+        target_fp = extract_workflow_fingerprint_local(target_doc)
+        target_bases = {
+            x.lower()
+            for x in (
+                *target_fp.get("checkpoints", []),
+                *target_fp.get("diffusion_models", []),
+            )
+        }
+        target_loras = {str(item.get("name") or "").lower() for item in target_fp.get("active_loras", [])}
+        exact_matches: list[dict[str, Any]] = []
+        similar_matches: list[dict[str, Any]] = []
+        for entry in entries:
+            fp = entry.get("fingerprint")
+            if not isinstance(fp, dict):
+                continue
+            if target_fp["digest"] and fp.get("digest") == target_fp["digest"]:
+                exact_matches.append({"source": entry["source"], "path": entry["path"], "digest": fp["digest"]})
+                continue
+            cand_bases = {
+                x.lower()
+                for x in (*fp.get("checkpoints", []), *fp.get("diffusion_models", []))
+            }
+            cand_loras = {str(item.get("name") or "").lower() for item in fp.get("active_loras", [])}
+            shared_bases = sorted(target_bases & cand_bases)
+            shared_loras = sorted(target_loras & cand_loras)
+            if shared_bases or shared_loras:
+                similar_matches.append(
+                    {
+                        "source": entry["source"],
+                        "path": entry["path"],
+                        "shared_base_models": shared_bases,
+                        "shared_active_loras": shared_loras,
+                        "digest": fp.get("digest"),
+                    }
+                )
+        out["compare"] = {
+            "target": str(compare_path),
+            "fingerprint": target_fp,
+            "exact_matches": exact_matches,
+            "similar_matches": similar_matches,
+        }
+    return out
 
 
 def summarize_account_row(row: dict[str, Any]) -> dict[str, Any]:
@@ -249,7 +849,9 @@ def summarize_inspect_dep(dep: dict[str, Any]) -> dict[str, Any]:
         "model_type",
         "reference",
         "required",
+        "disabled",
         "status",
+        "effective_status",
         "match_kind",
         "source_hint",
         "source_hint_via",
@@ -566,6 +1168,7 @@ def inspect_models_with_dedupe(
     source: str | dict[str, Any],
     *,
     summary: bool = False,
+    include_optional: bool = False,
 ) -> dict[str, Any]:
     if isinstance(source, dict):
         payload = source
@@ -579,9 +1182,15 @@ def inspect_models_with_dedupe(
     lib_items = lib.get("items") or []
     by_id = {item.get("id"): item for item in lib_items if isinstance(item, dict) and item.get("id")}
     exact_ready, suspected_duplicates, missing_with_hint, missing_no_source = [], [], [], []
+    optional_collapsed = 0
+    collapse_optional = summary and not include_optional
     for dep in result.get("dependencies") or []:
+        is_optional = (dep.get("required") is False) or bool(dep.get("disabled"))
+        if collapse_optional and is_optional:
+            optional_collapsed += 1
+            continue
         if dep.get("status") == "matched":
-            exact_ready.append({**dep, "match_kind": "identity"})
+            exact_ready.append({**dep, "match_kind": "identity", "effective_status": "ready"})
             continue
         if dep.get("status") == "needs_confirmation" and dep.get("candidates"):
             ready_cands = [
@@ -597,7 +1206,14 @@ def inspect_models_with_dedupe(
             ]
             mk = dep.get("match_kind")
             if ready_cands and (mk == "exact_filename" or (mk is None and len(ready_cands) == 1)):
-                exact_ready.append({**dep, "match_kind": mk or "exact_filename", "matched_library_models": ready_cands})
+                exact_ready.append(
+                    {
+                        **dep,
+                        "match_kind": mk or "exact_filename",
+                        "effective_status": "ready_by_filename",
+                        "matched_library_models": ready_cands,
+                    }
+                )
                 continue
             if ready_cands:
                 enriched_cand = {**dep, "matched_library_models": ready_cands}
@@ -615,7 +1231,7 @@ def inspect_models_with_dedupe(
             missing_with_hint.append(enriched)
         else:
             missing_no_source.append(enriched)
-    dedupe_report = {
+    dedupe_report: dict[str, Any] = {
         "ready_exact": [summarize_inspect_dep(d) for d in exact_ready] if summary else exact_ready,
         "suspected_duplicates": (
             [summarize_inspect_dep(d) for d in suspected_duplicates] if summary else suspected_duplicates
@@ -623,6 +1239,8 @@ def inspect_models_with_dedupe(
         "missing_with_hint": [summarize_inspect_dep(d) for d in missing_with_hint] if summary else missing_with_hint,
         "missing_no_source": [summarize_inspect_dep(d) for d in missing_no_source] if summary else missing_no_source,
     }
+    if optional_collapsed:
+        dedupe_report["optional_collapsed_count"] = optional_collapsed
     ordered_inspect: dict[str, Any] = {}
     for k in (
         "models_ready",
@@ -630,6 +1248,7 @@ def inspect_models_with_dedupe(
         "models_ready_by_filename",
         "summary",
         "warnings",
+        "compatibility_warnings",
         "format",
         "node_count",
         "civitai_air_hints",
@@ -706,11 +1325,12 @@ def summarize_native_api_check(res: dict[str, Any]) -> dict[str, Any]:
         and d.get("status") != "matched"
         and not (d.get("status") == "needs_confirmation" and d.get("match_kind") == "exact_filename")
     ]
-    return {
+    out: dict[str, Any] = {
         "ok": res.get("ok"),
         "valid_graph": res.get("valid_graph"),
         "node_count": res.get("node_count"),
         "warnings": res.get("warnings"),
+        "compatibility_warnings": res.get("compatibility_warnings") or mi.get("compatibility_warnings") or [],
         "known_markers": res.get("known_markers"),
         "unknown_markers": res.get("unknown_markers"),
         "approved_check": res.get("approved_check"),
@@ -720,6 +1340,25 @@ def summarize_native_api_check(res: dict[str, Any]) -> dict[str, Any]:
         "model_summary": mi.get("summary"),
         "non_ready_dependencies": non_ready,
     }
+    return out
+
+
+def summarize_native_api_template(
+    res: dict[str, Any],
+    *,
+    saved_to: str | None = None,
+    full: bool = False,
+) -> dict[str, Any]:
+    if full or not isinstance(res, dict):
+        return {**res, **({"saved_to": saved_to} if saved_to else {})}
+    out = summarize_native_api_check(res)
+    if "placeholders" in res:
+        out["placeholders"] = res["placeholders"]
+    if saved_to:
+        out["saved_to"] = saved_to
+    elif "template" in res:
+        out["template"] = res["template"]
+    return out
 
 
 def export_creation_api_template(
@@ -730,6 +1369,9 @@ def export_creation_api_template(
     key_id: str | None = None,
     weak: bool = False,
     prompt_prefix: str = "",
+    prompt_nl_position: str = "before",
+    negative_prefix: str = "",
+    keep_negative_base: bool = False,
     include_prompt: bool = True,
     include_negative: bool = True,
     include_width: bool = True,
@@ -738,6 +1380,7 @@ def export_creation_api_template(
     width: int | None = None,
     height: int | None = None,
     seed: int = DEFAULT_LARGE_SEED,
+    full: bool = False,
 ) -> dict[str, Any]:
     wf = resolve_workflow_row(client, workflow)
     tpl = client.creation_api_template(
@@ -748,6 +1391,9 @@ def export_creation_api_template(
         include_height=include_height,
         include_seed=include_seed,
         prompt_prefix=prompt_prefix,
+        prompt_nl_position=prompt_nl_position,
+        negative_prefix=negative_prefix,
+        keep_negative_base=keep_negative_base,
     )
     api_template = tpl["api_template"]
     placeholders = tpl.get("placeholders") if isinstance(tpl.get("placeholders"), dict) else {}
@@ -770,7 +1416,10 @@ def export_creation_api_template(
         height=sample_h,
     )
     effective_key_id = "__weak_default__" if weak else key_id
-    check_res = client.creation_api_check(sample_graph, key_id=effective_key_id)
+    check_res = summarize_creation_api_check(
+        client.creation_api_check(sample_graph, key_id=effective_key_id),
+        full=full,
+    )
     return {
         "workflow": tpl["workflow"],
         "placeholders": placeholders,

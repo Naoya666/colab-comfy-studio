@@ -46,6 +46,7 @@ from .service import (
     inspect_models_with_dedupe,
     list_accounts_data,
     list_models_data,
+    list_native_workflow_fingerprints,
     list_workflows_data,
     load_workflow_input,
     make_preview_thumbnail,
@@ -54,9 +55,19 @@ from .service import (
     resolve_workflow_row,
     submit_generation_job,
     submit_image_reverse_job,
+    summarize_creation_api_check,
+    summarize_creation_api_status,
+    summarize_job_detail,
     summarize_job_row,
     summarize_native_api_check,
+    summarize_native_api_template,
+    summarize_native_history,
+    summarize_native_queue,
     summarize_native_status,
+    summarize_workflow_publish,
+    summarize_workflow_review,
+    summarize_workflow_row,
+    summarize_workflow_upsert,
 )
 
 PROFILE_LEVELS: dict[str, int] = {"readonly": 0, "generate": 1, "admin": 2}
@@ -475,7 +486,10 @@ def create_mcp_server(
                             return_image=return_image,
                             image_max_dim=max_dim,
                         )
-                    payload: dict[str, Any] = {"job": job, "outputs": outputs}
+                    payload: dict[str, Any] = {
+                        "job": summarize_job_detail(job, include_events=False),
+                        "outputs": outputs,
+                    }
                     if include_events:
                         payload["events"] = c.job_events(job["id"])
                     if timed_out:
@@ -651,7 +665,7 @@ def create_mcp_server(
                         idempotency_key=idempotency_key,
                     )
                     if not wait:
-                        return {"job": job, "outputs": []}, []
+                        return {"job": summarize_job_detail(job), "outputs": []}, []
 
                     on_progress = _make_progress_callback(ctx, f"gen:{str(job['id'])[:8]}")
                     try:
@@ -666,7 +680,7 @@ def create_mcp_server(
                             latest = exc.detail if isinstance(exc.detail, dict) else job
                             return (
                                 {
-                                    "job": latest,
+                                    "job": summarize_job_detail(latest),
                                     "outputs": [],
                                     "timed_out": True,
                                     "still_running": True,
@@ -689,7 +703,7 @@ def create_mcp_server(
                             return_image=return_image,
                             image_max_dim=max_dim,
                         )
-                    return {"job": final_job, "outputs": outputs}, images
+                    return {"job": summarize_job_detail(final_job), "outputs": outputs}, images
 
                 data, imgs = await _run(_work)
                 return _ok(data, imgs)
@@ -873,20 +887,12 @@ def create_mcp_server(
             keys_only: bool = False,
             prompt_id: str | None = None,
             max_items: int | None = None,
+            full: bool = False,
         ) -> CallToolResult:
             try:
                 def _work(c: StudioClient) -> dict[str, Any]:
                     if action == "queue":
-                        q = c.native_queue()
-                        running = q.get("queue_running") if isinstance(q, dict) and isinstance(q.get("queue_running"), list) else []
-                        pending = q.get("queue_pending") if isinstance(q, dict) and isinstance(q.get("queue_pending"), list) else []
-                        return {
-                            "running_count": len(running),
-                            "pending_count": len(pending),
-                            "running_prompt_ids": [i[1] for i in running if isinstance(i, list) and len(i) >= 2],
-                            "pending_prompt_ids": [i[1] for i in pending if isinstance(i, list) and len(i) >= 2],
-                            "raw": q,
-                        }
+                        return summarize_native_queue(c.native_queue(), full=full)
                     if action == "logs":
                         return c.native_logs(tail=tail)
                     if action == "plugins":
@@ -896,7 +902,8 @@ def create_mcp_server(
                         if keys_only and isinstance(data, dict):
                             return {"node_count": len(data), "nodes": sorted(data.keys())}
                         return data if isinstance(data, dict) else {"object_info": data}
-                    return c.native_history(prompt_id, max_items=max_items)
+                    effective_max = max_items if (max_items is not None or prompt_id or full) else 10
+                    return summarize_native_history(c.native_history(prompt_id, max_items=effective_max), full=full)
 
                 return _ok(await _run(_work))
             except Exception as exc:
@@ -904,19 +911,25 @@ def create_mcp_server(
 
         @mcp.tool(
             name="native_workflows_read",
-            description="List saved Native ComfyUI workflows (action='list') or pull one by relative name (action='pull').",
+            description=(
+                "List saved Native ComfyUI workflows (action='list'), pull one by relative name (action='pull'), "
+                "or compute/compare recipe fingerprints (action='fingerprint')."
+            ),
             annotations=_RO_LOCAL,
         )
         async def native_workflows_read(
-            action: Literal["list", "pull"] = "list",
+            action: Literal["list", "pull", "fingerprint"] = "list",
             name: str | None = None,
             refresh: bool = False,
             out_path: str | None = None,
+            compare_path: str | None = None,
         ) -> CallToolResult:
             try:
                 def _work(c: StudioClient) -> dict[str, Any]:
                     if action == "list":
                         return c.native_workflows_list(refresh=refresh)
+                    if action == "fingerprint":
+                        return list_native_workflow_fingerprints(c, refresh=refresh, compare_path=compare_path)
                     if not name:
                         raise StudioClientError("pull 操作需要提供 name（例如 demo.json）", code="CLI_INPUT")
                     raw_bytes, meta = c.native_workflows_pull(name)
@@ -1312,6 +1325,7 @@ def create_mcp_server(
             source: str | None = None,
             workflow: dict[str, Any] | None = None,
             summary: bool = True,
+            include_optional: bool = False,
         ) -> CallToolResult:
             try:
                 target: str | dict[str, Any]
@@ -1321,7 +1335,16 @@ def create_mcp_server(
                     target = source
                 else:
                     raise StudioClientError("请提供 source（文件路径或 URL）或 workflow（JSON 对象）", code="CLI_INPUT")
-                return _ok(await _run(lambda c: inspect_models_with_dedupe(c, target, summary=summary)))
+                return _ok(
+                    await _run(
+                        lambda c: inspect_models_with_dedupe(
+                            c,
+                            target,
+                            summary=summary,
+                            include_optional=include_optional,
+                        )
+                    )
+                )
             except Exception as exc:
                 return _err(exc)
 
@@ -1434,8 +1457,13 @@ def create_mcp_server(
             try:
                 def _work(c: StudioClient) -> dict[str, Any]:
                     if action == "status":
-                        raw = c.native_api_settings() if kind == "native" else c.creation_api_status()
-                        return redact_api_access(raw)
+                        if kind == "native":
+                            return redact_api_access(c.native_api_settings())
+                        return summarize_creation_api_status(
+                            c.creation_api_status(),
+                            show_secrets=False,
+                            full=not summary,
+                        )
                     graph = load_workflow_input(workflow_path=workflow_path, workflow=workflow, unwrap_prompt=True)
                     if kind == "native":
                         eff_key = "__weak__" if weak else key_id
@@ -1472,11 +1500,12 @@ def create_mcp_server(
                     eff_key = "__weak_default__" if weak else key_id
                     res = c.creation_api_check(graph, key_id=eff_key)
                     if isinstance(res, dict):
-                        return {
+                        payload_out = {
                             **res,
                             "substituted": did_sub,
                             **({"sample_values": sample_values} if sample_values is not None else {}),
                         }
+                        return summarize_creation_api_check(payload_out, full=not summary)
                     return {"result": res}
 
                 return _ok(await _run(_work))
@@ -1689,16 +1718,19 @@ def create_mcp_server(
             draft: dict[str, Any] | None = None,
             workflow_id: str | None = None,
             auto_validate: bool = True,
+            full: bool = False,
         ) -> CallToolResult:
             try:
                 def _work(c: StudioClient) -> dict[str, Any]:
                     if action == "upsert":
                         bundle = load_workflow_input(workflow_path=draft_path, workflow=draft, unwrap_prompt=False)
-                        return c.upsert_workflow_draft(bundle, workflow_id=workflow_id, auto_validate=auto_validate)
+                        raw = c.upsert_workflow_draft(bundle, workflow_id=workflow_id, auto_validate=auto_validate)
+                        return summarize_workflow_upsert(raw, full=full)
                     if not workflow_id:
                         raise StudioClientError(f"{action} 操作需要提供 workflow_id", code="CLI_INPUT")
                     if action == "validate":
-                        return c.validate_workflow(workflow_id)
+                        val = c.validate_workflow(workflow_id)
+                        return val if full or not isinstance(val, dict) else summarize_workflow_row(val)
                     if action == "deps":
                         return c.workflow_dependencies(workflow_id)
                     return c.delete_workflow(workflow_id)
@@ -1720,6 +1752,7 @@ def create_mcp_server(
             action: Literal["review", "publish"],
             skip_model: bool = False,
             smoke_job_id: str | None = None,
+            full: bool = False,
         ) -> CallToolResult:
             try:
                 def _work(c: StudioClient) -> dict[str, Any]:
@@ -1732,10 +1765,10 @@ def create_mcp_server(
                             if model_row and not (model_row.get("review_approved") and model_row.get("license_accepted")):
                                 model_review = c.review_model(model_row["id"], confirmed=True, license_accepted=True)
                         wf_review = c.review_workflow(wf["id"], confirmed=True)
-                        return {"model_review": model_review, "workflow_review": wf_review}
+                        return summarize_workflow_review(model_review, wf_review, full=full)
                     accepted = c.accept_smoke(wf["id"], smoke_job_id, confirmed=True) if smoke_job_id else None
                     published = c.publish_workflow(wf["id"], confirmed=True)
-                    return {"accepted_smoke": accepted, "published": published}
+                    return summarize_workflow_publish(accepted, published, full=full)
 
                 return _ok(await _run(_work))
             except Exception as exc:
@@ -1788,7 +1821,7 @@ def create_mcp_server(
                         idempotency_key=idempotency_key,
                     )
                     if not wait:
-                        return {"job": job, "outputs": []}, []
+                        return {"job": summarize_job_detail(job), "outputs": []}, []
                     on_progress = _make_progress_callback(ctx, f"smoke:{str(job['id'])[:8]}")
                     try:
                         final_job = c.wait_job(
@@ -1803,7 +1836,7 @@ def create_mcp_server(
                             latest = exc.detail if isinstance(exc.detail, dict) else job
                             return (
                                 {
-                                    "job": latest,
+                                    "job": summarize_job_detail(latest),
                                     "outputs": [],
                                     "timed_out": True,
                                     "still_running": True,
@@ -1825,7 +1858,7 @@ def create_mcp_server(
                             return_image=return_image,
                             image_max_dim=max_dim,
                         )
-                    return {"job": final_job, "outputs": outputs}, images
+                    return {"job": summarize_job_detail(final_job), "outputs": outputs}, images
 
                 data, imgs = await _run(_work)
                 return _ok(data, imgs)
@@ -1860,6 +1893,9 @@ def create_mcp_server(
             add_workflow_ids: list[str] | None = None,
             remove_workflow_ids: list[str] | None = None,
             prompt_prefix: str = "",
+            prompt_nl_position: Literal["before", "after", "none"] = "before",
+            negative_prefix: str = "",
+            keep_negative_base: bool = False,
             include_prompt: bool = True,
             include_negative: bool = True,
             include_seed: bool = True,
@@ -1877,6 +1913,7 @@ def create_mcp_server(
             wait: bool = True,
             wait_seconds: float | None = None,
             return_image: Literal["thumbnail", "none"] = "thumbnail",
+            full: bool = False,
             ctx: Context | None = None,
         ) -> CallToolResult:
             try:
@@ -1897,12 +1934,13 @@ def create_mcp_server(
                                 "height": include_height,
                             },
                         )
+                        saved_to: str | None = None
                         if out_path and isinstance(res.get("template"), dict):
                             dest = Path(out_path)
                             dest.parent.mkdir(parents=True, exist_ok=True)
                             dest.write_text(json.dumps(res["template"], ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-                            res = {**res, "saved_to": str(dest.resolve())}
-                        return res, []
+                            saved_to = str(dest.resolve())
+                        return summarize_native_api_template(res, saved_to=saved_to, full=full), []
 
                     if action == "native_test":
                         graph = load_workflow_input(workflow_path=workflow_path, workflow=workflow, unwrap_prompt=True)
@@ -1955,6 +1993,9 @@ def create_mcp_server(
                                 key_id=key_id,
                                 weak=weak,
                                 prompt_prefix=prompt_prefix,
+                                prompt_nl_position=prompt_nl_position,
+                                negative_prefix=negative_prefix,
+                                keep_negative_base=keep_negative_base,
                                 include_prompt=include_prompt,
                                 include_negative=include_negative,
                                 include_width=include_width,
@@ -1963,6 +2004,7 @@ def create_mcp_server(
                                 width=width,
                                 height=height,
                                 seed=export_seed,
+                                full=full,
                             ),
                             [],
                         )

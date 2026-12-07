@@ -560,6 +560,7 @@ async def check_native_api_workflow(body: dict, request: Request, user=Depends(c
         "valid_graph": True,
         "node_count": len(graph),
         "warnings": warnings,
+        "compatibility_warnings": model_inspection.get("compatibility_warnings") or [],
         "known_markers": known_markers,
         "unknown_markers": unknown_markers,
         "approved_check": approved_check,

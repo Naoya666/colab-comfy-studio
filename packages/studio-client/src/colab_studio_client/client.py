@@ -1227,6 +1227,9 @@ class StudioClient:
         include_height: bool = True,
         include_seed: bool = True,
         prompt_prefix: str = "",
+        prompt_nl_position: str = "before",
+        negative_prefix: str = "",
+        keep_negative_base: bool = False,
     ) -> dict[str, Any]:
         params: dict[str, Any] = {}
         if not include_prompt:
@@ -1241,6 +1244,12 @@ class StudioClient:
             params["include_seed"] = "false"
         if prompt_prefix:
             params["prompt_prefix"] = prompt_prefix
+        if prompt_nl_position and prompt_nl_position != "before":
+            params["prompt_nl_position"] = prompt_nl_position
+        if negative_prefix:
+            params["negative_prefix"] = negative_prefix
+        if keep_negative_base:
+            params["keep_negative_base"] = "true"
         return self.request_json(
             "GET",
             f"/api/gpu/creation-api/workflows/{workflow_id}/template",

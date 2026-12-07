@@ -884,6 +884,9 @@ def workflow_api_template(
     include_height: bool = True,
     include_seed: bool = True,
     prompt_prefix: str = "",
+    prompt_nl_position: str = "before",
+    negative_prefix: str = "",
+    keep_negative_base: bool = False,
     user=Depends(current_user),
     store=Depends(get_store),
 ):
@@ -934,7 +937,21 @@ def workflow_api_template(
                 entry["max"] = spec["max"]
             placeholders[marker] = entry
 
+    def _read_original_input(param_key: str | None):
+        if not param_key or param_key not in definitions:
+            return None
+        spec = definitions[param_key]
+        if "binding" not in spec:
+            return None
+        node, field = _binding(param_key, spec["binding"])
+        if node in template_graph and isinstance(template_graph[node].get("inputs"), dict):
+            return template_graph[node]["inputs"].get(field)
+        return None
+
     prefix_clean = prompt_prefix.strip()
+    nl_pos = (prompt_nl_position or "before").strip().lower()
+    if nl_pos not in {"before", "after", "none"}:
+        raise APIError("INVALID_TEMPLATE_OPTION", "prompt_nl_position 仅支持 before、after 或 none", 400)
     if include_prompt and prompt_key:
         prompt_spec = definitions.get(prompt_key, {})
         if prefix_clean and not is_json_param(prompt_spec):
@@ -942,13 +959,38 @@ def workflow_api_template(
                 prompt_val = prefix_clean
             elif prefix_clean.endswith("%nl%"):
                 prompt_val = f"{prefix_clean}%prompt%"
+            elif nl_pos == "after":
+                joiner = " " if prefix_clean.endswith((",", "，", ";", ":")) else ", "
+                prompt_val = f"{prefix_clean}{joiner}%prompt%\n%nl%"
+            elif nl_pos == "none":
+                joiner = " " if prefix_clean.endswith((",", "，", ";", ":")) else ", "
+                prompt_val = f"{prefix_clean}{joiner}%prompt%"
             else:
                 prompt_val = f"{prefix_clean}%nl%%prompt%"
+        elif not is_json_param(prompt_spec) and nl_pos == "after":
+            prompt_val = "%prompt%\n%nl%"
         else:
             prompt_val = "%prompt%"
         _apply_placeholder(prompt_key, "%prompt%", prompt_val)
     if include_negative and negative_key:
-        _apply_placeholder(negative_key, "%negative_prompt%", "%negative_prompt%")
+        neg_prefix_clean = negative_prefix.strip()
+        if neg_prefix_clean:
+            if "%negative_prompt%" in neg_prefix_clean:
+                neg_val = neg_prefix_clean
+            else:
+                joiner = " " if neg_prefix_clean.endswith((",", "，", ";", ":")) else ", "
+                neg_val = f"{neg_prefix_clean}{joiner}%negative_prompt%"
+        elif keep_negative_base:
+            orig_neg = _read_original_input(negative_key)
+            orig_clean = orig_neg.strip() if isinstance(orig_neg, str) else ""
+            if orig_clean and "%negative_prompt%" not in orig_clean:
+                joiner = " " if orig_clean.endswith((",", "，", ";", ":")) else ", "
+                neg_val = f"{orig_clean}{joiner}%negative_prompt%"
+            else:
+                neg_val = orig_clean or "%negative_prompt%"
+        else:
+            neg_val = "%negative_prompt%"
+        _apply_placeholder(negative_key, "%negative_prompt%", neg_val)
     if include_width:
         _apply_placeholder(_find_int_param(("width",)), "%width%", "%width%")
     if include_height:

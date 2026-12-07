@@ -824,7 +824,7 @@ def import_workflow(body: dict, request: Request, user=Depends(current_user), st
     from .gpu.model_library import ModelLibrary
     lib = ModelLibrary(repo, user["id"])
     try:
-        lib.dependency_record(row["id"], rescan=True)
+        dep_rec = lib.dependency_record(row["id"], rescan=True)
         # Only exact pinned HF / local Drive weights enter the background queue immediately on import.
         # Civitai / manual portable weights stay visible in Model Dependencies for explicit user preparation.
         has_auto_queue_weight = any(
@@ -836,14 +836,17 @@ def import_workflow(body: dict, request: Request, user=Depends(current_user), st
                     and all(d["weight"].get(k) for k in ("repo_id", "revision", "filename"))
                 )
             )
-            for d in (row.get("model_dependency_scan") or [])
+            for d in (dep_rec.get("dependencies") or row.get("model_dependency_scan") or [])
         )
         if has_auto_queue_weight:
             from .gpu.model_sources import ModelError
             try:
                 lib.prepare_dependencies(row["id"], auto_import=True)
+                dep_rec = lib.dependency_record(row["id"], rescan=False)
             except ModelError as exc:
                 row = repo.update("workflows", row["id"], {"model_preparation_error": str(exc)}, user["id"])
+        if isinstance(dep_rec, dict) and isinstance(dep_rec.get("dependencies"), list):
+            row = repo.update("workflows", row["id"], {"model_dependency_scan": dep_rec["dependencies"]}, user["id"])
     finally:
         lib.close()
     row = cloud_sync_workflow(st, user["id"], row)
@@ -895,7 +898,9 @@ def configure_image_draft(workflow_id: str, body: dict, request: Request,
     from .gpu.model_library import ModelLibrary
     lib = ModelLibrary(repo, user["id"])
     try:
-        lib.dependency_record(row["id"], rescan=True)
+        dep_rec = lib.dependency_record(row["id"], rescan=True)
+        if isinstance(dep_rec, dict) and isinstance(dep_rec.get("dependencies"), list):
+            row = repo.update("workflows", row["id"], {"model_dependency_scan": dep_rec["dependencies"]}, user["id"])
     finally:
         lib.close()
     row = cloud_sync_workflow(st, user["id"], row)

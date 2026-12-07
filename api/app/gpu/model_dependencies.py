@@ -131,6 +131,16 @@ _AIR_MODEL_TYPE_MAP = {
     "clip_vision": "clip_vision",
 }
 _HEX_HASH_PREFIX_RE = re.compile(r"\b([0-9a-f]{8,64})\b", re.I)
+_EXPLICIT_HASH_RE = re.compile(
+    r"(?:sha256|autov2|auto_v2|model\s*hash|hash)\s*[:=]\s*['\"]?([0-9a-f]{8,64})['\"]?\b",
+    re.I,
+)
+_A1111_LORA_HASHES_RE = re.compile(r'Lora\s+hashes\s*:\s*"([^"]+)"', re.I)
+_A1111_MODEL_HASH_RE = re.compile(r"\bModel\s+hash\s*:\s*([0-9a-f]{8,64})\b", re.I)
+_NON_HASH_KV_RE = re.compile(
+    r"\b(?:seed|size|steps|cfg\s*scale|clip\s*skip|denoising\s*strength|version|width|height)\s*:\s*[^,\n]+",
+    re.I,
+)
 _IGNORED_REFS = {"none", "none.safetensors", "disabled", ""}
 
 
@@ -1191,6 +1201,37 @@ def _extract_civitai_air_hints(normalized):
             entry["hash_prefix"] = hash_prefix.lower()
         hints.append(entry)
 
+    def _parse_a1111_hashes(text):
+        lora_map = {}
+        for lm in _A1111_LORA_HASHES_RE.finditer(text):
+            for part in lm.group(1).split(","):
+                if ":" not in part:
+                    continue
+                k, v = part.split(":", 1)
+                h = v.strip().strip("\"'")
+                name = k.strip().strip("\"'")
+                if name and _HEX_HASH_PREFIX_RE.fullmatch(h):
+                    norm = PurePosixPath(name.replace("\\", "/")).name.lower()
+                    lora_map[norm] = h.lower()
+                    stem = _strip_weight_ext(norm).lower()
+                    if stem:
+                        lora_map[stem] = h.lower()
+        model_hash_match = _A1111_MODEL_HASH_RE.search(text)
+        model_hash = model_hash_match.group(1).lower() if model_hash_match else None
+        return lora_map, model_hash
+
+    def _lookup_a1111_hash(label, air_type, lora_map, model_hash):
+        if air_type == "checkpoint" and model_hash:
+            return model_hash
+        if label and lora_map:
+            norm = PurePosixPath(label.replace("\\", "/")).name.lower()
+            if norm in lora_map:
+                return lora_map[norm]
+            stem = _strip_weight_ext(norm).lower()
+            if stem and stem in lora_map:
+                return lora_map[stem]
+        return None
+
     def _scan_text(node_id, node_type, text, *, key_label=None):
         if not isinstance(text, str) or "urn:air:" not in text.lower():
             return
@@ -1203,6 +1244,7 @@ def _extract_civitai_air_hints(normalized):
             if isinstance(parsed, (dict, list)):
                 _walk(node_id, node_type, parsed, depth=1)
                 return
+        lora_hash_map, a1111_model_hash = _parse_a1111_hashes(text)
         for line in text.splitlines():
             if "urn:air:" not in line.lower():
                 continue
@@ -1210,20 +1252,33 @@ def _extract_civitai_air_hints(normalized):
                 before = line[: m.start()].strip()
                 label = key_label
                 hash_prefix = None
+                segment = ""
                 if before:
                     # Handle formats like `"name: urn:air:..."`, `"name (hash): urn:air:..."`, `"name, hash, urn:air:..."`
                     segment = before.rsplit(",", 1)[-1].strip()
                     if ":" in segment:
-                        cand_label = segment.split(":", 1)[0].strip().strip("\"'")
+                        cand_label = segment.rstrip(": ").rsplit(":", 1)[-1].strip().strip("\"'")
                         if cand_label and cand_label.lower() not in {"air", "urn", "civitai", "model", "lora"}:
                             label = cand_label
                     elif not label and len(segment) <= 160 and not segment.lower().startswith(("http://", "https://")):
                         cand_label = segment.rstrip(":=- ").strip("\"'")
                         if cand_label and cand_label.lower() not in {"air", "urn", "civitai"}:
                             label = cand_label
-                    hmatch = _HEX_HASH_PREFIX_RE.search(before)
-                    if hmatch:
-                        hash_prefix = hmatch.group(1)
+                air_type = m.group(2).lower()
+                hash_prefix = _lookup_a1111_hash(label, air_type, lora_hash_map, a1111_model_hash)
+                if not hash_prefix and segment:
+                    cleaned_seg = _NON_HASH_KV_RE.sub("", segment)
+                    explicit = _EXPLICIT_HASH_RE.search(cleaned_seg)
+                    if explicit:
+                        hash_prefix = explicit.group(1)
+                    else:
+                        # Only accept unlabeled inline hex tokens from the immediate segment that look like hex hashes
+                        # (not pure decimal numbers like Seed/width/timestamps).
+                        for hmatch in _HEX_HASH_PREFIX_RE.finditer(cleaned_seg):
+                            tok = hmatch.group(1)
+                            if not tok.isdigit():
+                                hash_prefix = tok
+                                break
                 _add_match(node_id, node_type, m, label=label, hash_prefix=hash_prefix)
 
     def _walk(node_id, node_type, value, *, key_label=None, depth=0):
@@ -1344,10 +1399,12 @@ def inspect_workflow(payload, models, *, node_types=None):
                 dep["source_hint"] = derived
         if dep["status"] == "matched":
             dep["match_kind"] = "identity"
+            dep["effective_status"] = "ready"
         elif dep["status"] == "needs_confirmation":
             unique_ready, match_kind = _unique_ready_filename_candidate(dep, by_id)
             if unique_ready is not None:
                 dep["match_kind"] = match_kind or "exact_filename"
+                dep["effective_status"] = "ready_by_filename"
                 dep["resolved_candidate"] = {
                     "id": unique_ready.get("id"),
                     "filename": unique_ready.get("filename"),
@@ -1357,7 +1414,17 @@ def inspect_workflow(payload, models, *, node_types=None):
                 }
             elif match_kind:
                 dep["match_kind"] = match_kind
+                dep["effective_status"] = "needs_confirmation"
+            else:
+                dep["effective_status"] = "needs_confirmation"
+        else:
+            dep["effective_status"] = dep["status"]
     _attach_civitai_air_hints(matched, air_hints)
+    try:
+        from .workflow_lint import lint_workflow_compatibility
+        compat_warnings = lint_workflow_compatibility(normalized)
+    except Exception:
+        compat_warnings = []
     in_progress_states = {"pending", "resolving", "downloading", "verifying", "uploading"}
     ready_count = sum(1 for d in matched if d["status"] == "matched")
     ready_by_filename_count = sum(
@@ -1396,6 +1463,7 @@ def inspect_workflow(payload, models, *, node_types=None):
         "format": fmt,
         "node_count": node_count,
         "warnings": warnings,
+        "compatibility_warnings": compat_warnings,
         "dependencies": matched,
     }
     if air_hints:
