@@ -1,5 +1,18 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
-import { Archive, ArchiveRestore, RefreshCw, Trash2 } from 'lucide-react';
+import {
+  Activity,
+  Archive,
+  ArchiveRestore,
+  HardDrive,
+  KeyRound,
+  MoreHorizontal,
+  Pencil,
+  RefreshCw,
+  SlidersHorizontal,
+  Trash2,
+  Unlink,
+  X,
+} from 'lucide-react';
 import {
   apiMessage,
   archiveGoogleAccount,
@@ -306,6 +319,21 @@ function checkedAt(account: GpuAccount): string {
   return Number.isNaN(date.getTime()) ? String(value) : date.toLocaleString();
 }
 
+function shortCheckedAt(account: GpuAccount): string {
+  const value = account.last_checked_at || account.colab?.checked_at || account.drive?.checked_at;
+  if (!value) return '尚未检查';
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return String(value);
+  const now = new Date();
+  const hh = String(date.getHours()).padStart(2, '0');
+  const mm = String(date.getMinutes()).padStart(2, '0');
+  const sameDay =
+    date.getFullYear() === now.getFullYear() &&
+    date.getMonth() === now.getMonth() &&
+    date.getDate() === now.getDate();
+  return sameDay ? `${hh}:${mm} 检查` : `${date.getMonth() + 1}/${date.getDate()} ${hh}:${mm} 检查`;
+}
+
 function safeAuthRedirect(value: { authorization_url?: string } | string): string | null {
   const candidate = typeof value === 'string' ? value : value.authorization_url;
   if (!candidate || typeof window === 'undefined') return null;
@@ -324,6 +352,8 @@ export function AccountDirectory({ accounts: suppliedAccounts, accountsLoaded = 
   const [alias, setAlias] = useState('');
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editAlias, setEditAlias] = useState('');
+  const [openMenuId, setOpenMenuId] = useState<string | null>(null);
+  const [configuringAccountId, setConfiguringAccountId] = useState<string | null>(null);
   const [cliAuthAccount, setCliAuthAccount] = useState<GpuAccount | null>(null);
   const [disconnecting, setDisconnecting] = useState<GpuAccount | null>(null);
   const [disconnectRevokeRemote, setDisconnectRevokeRemote] = useState(true);
@@ -338,7 +368,7 @@ export function AccountDirectory({ accounts: suppliedAccounts, accountsLoaded = 
   const [clearBindings, setClearBindings] = useState(false);
   const [migrateKinds, setMigrateKinds] = useState<AccountBinding['kind'][]>([]);
   const [lifecycleError, setLifecycleError] = useState('');
-  useBodyScrollLock(Boolean(disconnecting || deleting || lifecycle));
+  useBodyScrollLock(Boolean(configuringAccountId || disconnecting || deleting || lifecycle));
   const [busy, setBusy] = useState<string | null>(null);
   const [status, setStatus] = useState('');
   const [error, setError] = useState('');
@@ -392,6 +422,43 @@ export function AccountDirectory({ accounts: suppliedAccounts, accountsLoaded = 
     }
     void refresh();
   }, [refresh]);
+
+  useEffect(() => {
+    if (!openMenuId) return;
+    const onPointerDown = (event: PointerEvent) => {
+      const target = event.target as HTMLElement | null;
+      if (target?.closest('[data-account-menu]')) return;
+      setOpenMenuId(null);
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setOpenMenuId(null);
+    };
+    document.addEventListener('pointerdown', onPointerDown);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [openMenuId]);
+
+  useEffect(() => {
+    if (!configuringAccountId) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape' && !busy) setConfiguringAccountId(null);
+    };
+    document.addEventListener('keydown', onKeyDown);
+    return () => document.removeEventListener('keydown', onKeyDown);
+  }, [configuringAccountId, busy]);
+
+  const configuringAccount = useMemo(
+    () => (configuringAccountId ? accounts.find((item) => item.account_id === configuringAccountId) || null : null),
+    [accounts, configuringAccountId],
+  );
+
+  const driveCandidates = useMemo(
+    () => accounts.filter((item) => !item.archived && !item.drive_account_id && authStatus(item, 'drive') === 'connected'),
+    [accounts],
+  );
 
   function keyFor(operation: string): string {
     return keyRef.current[operation] ||= newIdempotencyKey(operation);
@@ -654,26 +721,232 @@ export function AccountDirectory({ accounts: suppliedAccounts, accountsLoaded = 
           const channel = colabChannel(account);
           const channelText = channelLabel(channel);
           const delegatedAlias = account.drive_account_alias || account.authorization?.drive?.delegated_alias;
+          const dependents = driveDependentsOf(account);
+          const isDriveOnly = colab !== 'connected' && drive === 'connected' && !delegatedAlias;
+          const isUnconnected = colab !== 'connected' && drive !== 'connected' && !delegatedAlias;
+          const isDisabled = account.enabled === false;
           const isBusy = busy?.includes(account.account_id) || false;
+          const menuOpen = openMenuId === account.account_id;
+          const canCheck = colab === 'connected' || (drive === 'connected' && !delegatedAlias);
+          const hasOtherDrive = driveCandidates.some((item) => item.account_id !== account.account_id);
+
+          const statusText = isDisabled
+            ? '已停用'
+            : isDriveOnly && account.status === 'connected'
+              ? '仅 Drive'
+              : statusLabel(account.status);
+          const statusTone = isDisabled
+            ? ''
+            : account.status === 'error' || account.status === 'needs_reauth'
+              ? styles.bad
+              : isDriveOnly && account.status === 'connected'
+                ? styles.driveOnly
+                : account.status === 'connected'
+                  ? styles.connectedSoft
+                  : '';
+
+          const allocationPreview = colab === 'connected'
+            ? (() => {
+              const { keys, detected } = buildAccountAllocationOptions(account, orderedGpus);
+              const disallowed = normalizeDisallowedAllocations(account.disallowed_allocations);
+              const disallowedSet = new Set(disallowed);
+              const allowedCount = keys.filter((k) => !disallowedSet.has(k)).length;
+              return { keys, detected, disallowedSet, allowedCount, hasDisallowed: disallowed.length > 0 };
+            })()
+            : null;
+
           return (
-            <article className={styles.accountCard} key={account.account_id}>
+            <article
+              className={`${styles.accountCard} ${menuOpen ? styles.accountCardMenuOpen : ''}`}
+              key={account.account_id}
+            >
               <div className={styles.cardTop}>
                 <div className={styles.minWidth}>
                   {editingId === account.account_id ? (
-                    <div className={styles.inlineEdit}><input value={editAlias} onChange={(event) => setEditAlias(event.target.value)} autoFocus aria-label="账号别名" /><button type="button" className={styles.button} disabled={!editAlias.trim() || Boolean(busy)} onClick={() => {
-                      const aliasErr = validateAccountAlias(editAlias);
-                      if (aliasErr) {
-                        setError(aliasErr);
-                        return;
-                      }
-                      void updateAccount(account, { alias: editAlias.trim() }, `account-rename-${account.account_id}`, '账号别名已更新。');
-                      setEditingId(null);
-                    }}>保存</button><button type="button" className={styles.buttonSecondary} onClick={() => setEditingId(null)}>取消</button></div>
-                  ) : <><h3>{account.alias || '未命名账号'}</h3><p className={styles.muted}>{account.email_masked || '身份邮箱已隐藏'} · 最近检查：{checkedAt(account)}</p></>}
+                    <div className={styles.inlineEdit}>
+                      <input
+                        value={editAlias}
+                        onChange={(event) => setEditAlias(event.target.value)}
+                        autoFocus
+                        aria-label="账号别名"
+                      />
+                      <button
+                        type="button"
+                        className={styles.button}
+                        disabled={!editAlias.trim() || Boolean(busy)}
+                        onClick={() => {
+                          const aliasErr = validateAccountAlias(editAlias);
+                          if (aliasErr) {
+                            setError(aliasErr);
+                            return;
+                          }
+                          void updateAccount(account, { alias: editAlias.trim() }, `account-rename-${account.account_id}`, '账号别名已更新。');
+                          setEditingId(null);
+                        }}
+                      >
+                        保存
+                      </button>
+                      <button type="button" className={styles.buttonSecondary} onClick={() => setEditingId(null)}>取消</button>
+                    </div>
+                  ) : (
+                    <>
+                      <h3>{account.alias || '未命名账号'}</h3>
+                      {colab === 'connected' ? (
+                        <div className={styles.accountMetricLine}>
+                          <strong className={styles.accountBalanceValue}>{cuNumber(balance?.balance)} CU</strong>
+                          <span>今日 {cuNumber(balance?.today_actual_cu)} CU</span>
+                          {balance?.below_floor && <span className={styles.warningInline}>已触及底线</span>}
+                          {balance?.error && <span className={styles.muted}>最近查询失败</span>}
+                          {balance?.balance != null && !balance.below_floor && !balance.error && (
+                            <span className={styles.muted}>底线正常</span>
+                          )}
+                        </div>
+                      ) : isDriveOnly ? (
+                        <p className={styles.accountSubtext}>Google Drive 已连接（模型库、缓存与原生输出盘）</p>
+                      ) : (
+                        <p className={styles.accountSubtext}>
+                          {balance?.balance_stale
+                            ? `最后余额 ${cuNumber(balance.balance)} CU · 已暂停更新`
+                            : '尚未连接 Colab 算力'}
+                        </p>
+                      )}
+                    </>
+                  )}
                 </div>
-                <span className={`${styles.badge} ${account.status === 'connected' ? styles.good : account.status === 'error' ? styles.bad : ''}`}>{statusLabel(account.status)}</span>
+
+                <div className={styles.cardTopRight}>
+                  <span className={`${styles.badge} ${statusTone}`}>
+                    {account.status === 'connected' && !isDisabled && (
+                      <span className={styles.statusDot} aria-hidden />
+                    )}
+                    {statusText}
+                  </span>
+
+                  <div className={styles.accountMenuWrap} data-account-menu>
+                    <button
+                      type="button"
+                      className={styles.menuTrigger}
+                      aria-label={`更多操作：${account.alias || '未命名账号'}`}
+                      aria-haspopup="menu"
+                      aria-expanded={menuOpen}
+                      disabled={Boolean(busy)}
+                      onClick={() => setOpenMenuId((prev) => (prev === account.account_id ? null : account.account_id))}
+                    >
+                      <MoreHorizontal size={16} strokeWidth={1.9} aria-hidden />
+                    </button>
+
+                    {menuOpen && (
+                      <div className={styles.accountMenu} role="menu">
+                        <button
+                          type="button"
+                          role="menuitem"
+                          className={styles.menuItem}
+                          onClick={() => {
+                            setOpenMenuId(null);
+                            setConfiguringAccountId(account.account_id);
+                          }}
+                        >
+                          <SlidersHorizontal size={14} strokeWidth={1.8} aria-hidden />
+                          <span>配置策略与存储</span>
+                        </button>
+                        {canCheck && (
+                          <button
+                            type="button"
+                            role="menuitem"
+                            className={styles.menuItem}
+                            onClick={() => {
+                              setOpenMenuId(null);
+                              void probeAccount(account, colab === 'connected' ? 'colab' : 'drive');
+                            }}
+                          >
+                            <Activity size={14} strokeWidth={1.8} aria-hidden />
+                            <span>检测连接</span>
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          role="menuitem"
+                          className={styles.menuItem}
+                          onClick={() => {
+                            setOpenMenuId(null);
+                            setCliAuthAccount(account);
+                          }}
+                        >
+                          <KeyRound size={14} strokeWidth={1.8} aria-hidden />
+                          <span>{colab === 'connected' && channel === 'colab_cli' ? '重新 CLI 授权' : 'Colab CLI 授权'}</span>
+                        </button>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          className={styles.menuItem}
+                          onClick={() => {
+                            setOpenMenuId(null);
+                            void authorize(account, 'drive');
+                          }}
+                        >
+                          <HardDrive size={14} strokeWidth={1.8} aria-hidden />
+                          <span>{drive === 'connected' && !delegatedAlias ? '重新授权 Drive' : '授权独立 Drive'}</span>
+                        </button>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          className={styles.menuItem}
+                          onClick={() => {
+                            setOpenMenuId(null);
+                            setEditingId(account.account_id);
+                            setEditAlias(account.alias || '');
+                          }}
+                        >
+                          <Pencil size={14} strokeWidth={1.8} aria-hidden />
+                          <span>改名</span>
+                        </button>
+                        <div className={styles.menuDivider} role="separator" />
+                        <button
+                          type="button"
+                          role="menuitem"
+                          className={styles.menuItem}
+                          onClick={() => {
+                            setOpenMenuId(null);
+                            void openLifecycle(account, 'archive');
+                          }}
+                        >
+                          <Archive size={14} strokeWidth={1.8} aria-hidden />
+                          <span>归档账号</span>
+                        </button>
+                        {hasOwnAuthorization(account) && (
+                          <button
+                            type="button"
+                            role="menuitem"
+                            className={styles.menuItem}
+                            onClick={() => {
+                              setOpenMenuId(null);
+                              openDisconnect(account);
+                            }}
+                          >
+                            <Unlink size={14} strokeWidth={1.8} aria-hidden />
+                            <span>解除授权</span>
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          role="menuitem"
+                          className={`${styles.menuItem} ${styles.menuItemDanger}`}
+                          onClick={() => {
+                            setOpenMenuId(null);
+                            openDelete(account);
+                          }}
+                        >
+                          <Trash2 size={14} strokeWidth={1.8} aria-hidden />
+                          <span>删除账号</span>
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                </div>
               </div>
+
               {account.last_error && <p className={styles.warning}>{account.last_error}</p>}
+
               {(['colab', 'drive'] as const).map(purpose => {
                 const auth = account.authorization?.[purpose];
                 const reason = auth?.auth_subreason;
@@ -700,197 +973,124 @@ export function AccountDirectory({ accounts: suppliedAccounts, accountsLoaded = 
                   </div>
                 </div>;
               })}
-              <div className={styles.authGrid}>
-                <div className={styles.authCell}>
-                  <div className={styles.authCellHead}>
-                    <span className={styles.authCellLabel}>Colab 算力</span>
-                    {channelText && <span className={styles.channelTag}>{channelText}</span>}
-                  </div>
-                  <b>{statusLabel(colab)}</b>
-                  <div className={styles.authButtons}>
+
+              {colab === 'connected' && allocationPreview ? (
+                <div className={styles.allocationPreview} aria-label="可分配算力摘要">
+                  <div className={styles.allocationPreviewHead}>
+                    <span className={styles.allocationScopeTitle}>
+                      可分配算力
+                      <span className={styles.allocationScopeMeta}>
+                        {isDisabled
+                          ? '已停用'
+                          : account.allow_allocation !== true
+                            ? '仅手动'
+                            : allocationPreview.hasDisallowed
+                              ? `已允许 ${allocationPreview.allowedCount}/${allocationPreview.keys.length}`
+                              : '全部允许'}
+                      </span>
+                    </span>
                     <button
                       type="button"
-                      className={`${styles.buttonSecondary} ${styles.authActionPrimary}`}
+                      className={styles.cardConfigBtn}
                       disabled={Boolean(busy)}
-                      onClick={() => setCliAuthAccount(account)}
+                      onClick={() => setConfiguringAccountId(account.account_id)}
                     >
-                      <span>{colab === 'connected' && channel === 'colab_cli' ? '重新 CLI 授权' : 'Colab CLI 授权'}</span>
-                      <span className={`${styles.channelTag} ${styles.channelTagRecommended}`}>推荐</span>
-                    </button>
-                    <button
-                      type="button"
-                      className={`${styles.buttonSecondary} ${styles.authActionSub}`}
-                      disabled={Boolean(busy)}
-                      title="使用下方自建 Web OAuth 应用授权 Colab（需 GCP 开通 Colaboratory API，长驻保活与实时速率待更多真机验证）"
-                      onClick={() => void authorize(account, 'colab')}
-                    >
-                      <span>{colab === 'connected' && channel === 'web_oauth' ? '重新 Web OAuth' : 'Web OAuth 授权'}</span>
-                      <span className={`${styles.channelTag} ${styles.channelTagExperimental}`}>实验性</span>
+                      <SlidersHorizontal size={13} strokeWidth={1.8} aria-hidden />
+                      <span>配置</span>
                     </button>
                   </div>
-                </div>
-                <div className={styles.authCell}>
-                  <div className={styles.authCellHead}>
-                    <span className={styles.authCellLabel}>Google Drive</span>
-                    <span className={styles.channelTag}>Web OAuth</span>
-                  </div>
-                  <b>{delegatedAlias ? `复用「${delegatedAlias}」(${statusLabel(drive)})` : statusLabel(drive)}</b>
-                  <div className={styles.authButtons}>
-                    <button
-                      type="button"
-                      className={`${styles.buttonSecondary} ${styles.authActionDrive}`}
-                      disabled={Boolean(busy)}
-                      onClick={() => void authorize(account, 'drive')}
-                    >
-                      {drive === 'connected' && !delegatedAlias ? '重新授权 Drive' : '授权独立 Drive'}
-                    </button>
-                    <p className={styles.authCellNote}>
-                      {delegatedAlias
-                        ? `已复用「${delegatedAlias}」网盘，无需单独授权`
-                        : drive === 'connected'
-                          ? '已作为模型库、缓存与原生输出盘'
-                          : '配置下方 Web OAuth 后授权，或复用已有 Drive'}
-                    </p>
-                  </div>
-                </div>
-              </div>
-              <div className={styles.accountControls}>
-                <div className={styles.togglePair}>
-                  <label className={styles.toggleRow}><input type="checkbox" checked={account.enabled !== false} disabled={Boolean(busy)} onChange={(event) => void updateAccount(account, { enabled: event.target.checked }, `account-enabled-${account.account_id}`, event.target.checked ? '账号已启用。' : '账号已停用，不会分配新任务。')} /><span>允许使用</span></label>
-                  <label className={styles.toggleRow}><input type="checkbox" checked={account.allow_allocation === true} disabled={Boolean(busy) || account.enabled === false} onChange={(event) => void updateAccount(account, { allow_allocation: event.target.checked }, `account-allocation-${account.account_id}`, event.target.checked ? '已允许新任务分配。' : '已禁止新任务分配。')} /><span>允许分配</span></label>
-                </div>
-                {colab === 'connected' && account.enabled !== false && account.allow_allocation === true && (() => {
-                  const { keys, detected } = buildAccountAllocationOptions(account, orderedGpus);
-                  const disallowed = normalizeDisallowedAllocations(account.disallowed_allocations);
-                  const disallowedSet = new Set(disallowed);
-                  const allowedCount = keys.filter((k) => !disallowedSet.has(k)).length;
-                  const hasDisallowed = disallowed.length > 0;
-                  const toggleKey = (keyName: string) => {
-                    const currentlyAllowed = !disallowedSet.has(keyName);
-                    if (currentlyAllowed && allowedCount <= 1) {
-                      setError('至少保留一项可分配算力；如需全部禁止，请关闭「允许分配」。');
-                      return;
-                    }
-                    const nextDisallowed = currentlyAllowed
-                      ? [...disallowed, keyName]
-                      : disallowed.filter((item) => item !== keyName);
-                    void updateAccount(
-                      account,
-                      { disallowed_allocations: nextDisallowed },
-                      `account-alloc-scope-${account.account_id}-${nextDisallowed.join(',') || 'all'}`,
-                      currentlyAllowed ? `已禁止该账号新分配 ${keyName}。` : `已恢复该账号分配 ${keyName}。`,
-                    );
-                  };
-                  return (
-                    <div className={styles.allocationScopeBox} aria-label="可分配算力规格">
-                      <div className={styles.allocationScopeHead}>
-                        <span className={styles.allocationScopeTitle}>
-                          可分配算力
-                          <span className={styles.allocationScopeMeta}>
-                            {hasDisallowed ? `已允许 ${allowedCount}/${keys.length}` : '全部允许'}
-                          </span>
-                        </span>
-                        {hasDisallowed && (
-                          <button
-                            type="button"
-                            className={styles.allocationScopeReset}
-                            disabled={Boolean(busy)}
-                            onClick={() => void updateAccount(
-                              account,
-                              { disallowed_allocations: [] },
-                              `account-alloc-scope-${account.account_id}-all`,
-                              '已恢复该账号分配全部可用算力。',
-                            )}
-                          >
-                            全部允许
-                          </button>
-                        )}
-                      </div>
-                      <div className={styles.allocationPills}>
-                        {keys.map((keyName) => {
-                          const allowed = !disallowedSet.has(keyName);
+
+                  {isDisabled ? (
+                    <p className={styles.allocationPreviewNote}>账号已停用，不会参与任何新任务。</p>
+                  ) : account.allow_allocation !== true ? (
+                    <p className={styles.allocationPreviewNote}>已关闭自动分配，仅支持在任务中手动指定。</p>
+                  ) : (
+                    <>
+                      <div className={styles.gpuTagList}>
+                        {allocationPreview.keys.map((keyName) => {
+                          const allowed = !allocationPreview.disallowedSet.has(keyName);
                           return (
-                            <button
+                            <span
                               key={keyName}
-                              type="button"
-                              aria-pressed={allowed}
-                              disabled={Boolean(busy)}
-                              className={allowed ? styles.allocationPill : `${styles.allocationPill} ${styles.allocationPillOff}`}
-                              title={allowed ? `点击禁止该账号新分配 ${keyName}` : `点击恢复该账号分配 ${keyName}`}
-                              onClick={() => toggleKey(keyName)}
+                              className={allowed ? styles.gpuTag : styles.gpuTagOff}
+                              title={allowed ? `允许自动分配 ${keyName}` : `已禁止自动分配 ${keyName}`}
                             >
-                              {allowed ? '✓' : '×'} {keyName}
-                            </button>
+                              {keyName}
+                            </span>
                           );
                         })}
                       </div>
-                      {!detected && (
-                        <p className={styles.allocationScopeHint}>暂按全局卡型展示，点「检测连接」可同步该账号可用 GPU</p>
+                      {!allocationPreview.detected && (
+                        <p className={styles.allocationScopeHint}>暂按全局卡型展示，可在「··· → 检测连接」中同步可用 GPU</p>
                       )}
-                    </div>
-                  );
-                })()}
-                {accounts.length > 1 && (
-                  <label className={styles.budgetField}>
-                    <span>Drive 存储来源</span>
-                    <select
-                      aria-label="Drive 存储来源"
-                      value={account.drive_account_id || ''}
-                      disabled={Boolean(busy)}
-                      onChange={(event) => {
-                        const target = event.target.value || null;
-                        void updateAccount(
-                          account,
-                          { drive_account_id: target },
-                          `account-drive-source-${account.account_id}`,
-                          target ? '已切换为复用指定账号的 Drive 存储。' : '已切换为使用本账号独立 Drive。',
-                        );
-                      }}
-                    >
-                      <option value="">本账号独立 Drive</option>
-                      {accounts
-                        .filter((item) => item.account_id !== account.account_id && !item.drive_account_id && authStatus(item, 'drive') === 'connected')
-                        .map((item) => (
-                          <option key={item.account_id} value={item.account_id}>
-                            复用：{item.alias || item.account_id.slice(0, 8)}
-                          </option>
-                        ))}
-                    </select>
-                  </label>
-                )}
-                {colab === 'connected' ? (
-                  <div className="small">
-                    余额 {cuNumber(balance?.balance)} CU · 今日扣费 {cuNumber(balance?.today_actual_cu)} CU
-                    {balance?.below_floor && <span className={styles.warningInline}> · 已触及余额底线</span>}
-                    {balance?.error && <span className="muted"> · 最近查询失败</span>}
-                    {balance?.balance != null && !balance.below_floor && !balance.error && <span className="muted"> · 底线正常</span>}
-                  </div>
-                ) : (
-                  <div className={styles.muted}>
-                    {balance?.balance_stale ? `最后余额 ${cuNumber(balance.balance)} CU · 已暂停更新` : drive === 'connected'
-                      ? '未授权 Colab（仅用于 Google Drive 存储，不参与 CU 余额查询）'
-                      : '尚未授权 Colab，不参与算力分配与 CU 余额查询'}
-                  </div>
-                )}
-              </div>
-              <div className={styles.cardActions}>
-                <button type="button" className={styles.buttonSecondary} disabled={Boolean(busy)} onClick={() => { setEditingId(account.account_id); setEditAlias(account.alias || ''); }}>改名</button>
-                <button type="button" className={styles.buttonSecondary} disabled={Boolean(busy)} onClick={() => void openLifecycle(account, 'archive')}>归档账号</button>
-                {(colab === 'connected' || (drive === 'connected' && !delegatedAlias)) &&
-                  <button type="button" className={styles.buttonSecondary} disabled={Boolean(busy)} onClick={() => void probeAccount(account, colab === 'connected' ? 'colab' : 'drive')}>检测连接</button>}
-                {hasOwnAuthorization(account) && (
-                  <button type="button" className={styles.buttonSecondary} disabled={Boolean(busy)} onClick={() => openDisconnect(account)}>解除授权</button>
-                )}
-                <button
-                  type="button"
-                  className={styles.buttonDanger}
-                  disabled={Boolean(busy)}
-                  onClick={() => openDelete(account)}
-                >
-                  <Trash2 size={14} strokeWidth={1.8} aria-hidden />删除账号
-                </button>
-                {active > 0 && <span className={styles.warningInline}>活动资源 {active} 个，停止释放后方可解除或删除</span>}
-                {isBusy && <span className={styles.muted}>处理中…</span>}
+                    </>
+                  )}
+                </div>
+              ) : isUnconnected ? (
+                <div className={styles.setupActions}>
+                  <button
+                    type="button"
+                    className={styles.button}
+                    disabled={Boolean(busy)}
+                    onClick={() => setCliAuthAccount(account)}
+                  >
+                    Colab CLI 授权
+                  </button>
+                  <button
+                    type="button"
+                    className={styles.buttonSecondary}
+                    disabled={Boolean(busy)}
+                    onClick={() => {
+                      if (hasOtherDrive) setConfiguringAccountId(account.account_id);
+                      else void authorize(account, 'drive');
+                    }}
+                  >
+                    {hasOtherDrive ? '配置 Drive' : '授权独立 Drive'}
+                  </button>
+                </div>
+              ) : (
+                <div className={styles.storageSummaryRow}>
+                  <span className={styles.muted}>
+                    {isDriveOnly
+                      ? dependents.length > 0
+                        ? `已被 ${dependents.length} 个账号复用（${dependents.join('、')}）`
+                        : '可供其他算力账号复用此网盘'
+                      : delegatedAlias
+                        ? `已复用「${delegatedAlias}」网盘，未连接 Colab 算力`
+                        : '仅用于存储或待连接算力'}
+                  </span>
+                  <button
+                    type="button"
+                    className={styles.cardConfigBtn}
+                    disabled={Boolean(busy)}
+                    onClick={() => setConfiguringAccountId(account.account_id)}
+                  >
+                    <SlidersHorizontal size={13} strokeWidth={1.8} aria-hidden />
+                    <span>配置</span>
+                  </button>
+                </div>
+              )}
+
+              <div className={styles.cardFooterMeta}>
+                <div className={styles.cardMetaItems}>
+                  {colab === 'connected' && channelText && <span>{channelText}</span>}
+                  {colab === 'connected' && (
+                    <span>
+                      {delegatedAlias
+                        ? `Drive 复用「${delegatedAlias}」`
+                        : drive === 'connected'
+                          ? dependents.length > 0
+                            ? `独立 Drive · 供 ${dependents.length} 个账号复用`
+                            : '独立 Drive'
+                          : '未配置 Drive'}
+                    </span>
+                  )}
+                  {account.email_masked && <span>{account.email_masked}</span>}
+                  {active > 0 && <span className={styles.warningInline}>活动资源 {active}</span>}
+                </div>
+                <span className={styles.cardCheckTime} title={checkedAt(account)}>
+                  {isBusy ? '处理中…' : shortCheckedAt(account)}
+                </span>
               </div>
             </article>
           );
@@ -1000,6 +1200,217 @@ export function AccountDirectory({ accounts: suppliedAccounts, accountsLoaded = 
         </div>
       )}
 
+      {configuringAccount && (() => {
+        const account = configuringAccount;
+        const colab = authStatus(account, 'colab');
+        const drive = authStatus(account, 'drive');
+        const channelText = channelLabel(colabChannel(account));
+        const delegatedAlias = account.drive_account_alias || account.authorization?.drive?.delegated_alias;
+        const balance = balances.find((row) => row.account_id === account.account_id);
+        const { keys, detected } = buildAccountAllocationOptions(account, orderedGpus);
+        const disallowed = normalizeDisallowedAllocations(account.disallowed_allocations);
+        const disallowedSet = new Set(disallowed);
+        const allowedCount = keys.filter((k) => !disallowedSet.has(k)).length;
+        const hasDisallowed = disallowed.length > 0;
+        const isBusy = busy?.includes(account.account_id) || false;
+
+        const toggleKey = (keyName: string) => {
+          const currentlyAllowed = !disallowedSet.has(keyName);
+          if (currentlyAllowed && allowedCount <= 1) {
+            setError('至少保留一项可分配算力；如需全部禁止，请关闭「允许分配」。');
+            return;
+          }
+          const nextDisallowed = currentlyAllowed
+            ? [...disallowed, keyName]
+            : disallowed.filter((item) => item !== keyName);
+          void updateAccount(
+            account,
+            { disallowed_allocations: nextDisallowed },
+            `account-alloc-scope-${account.account_id}-${nextDisallowed.join(',') || 'all'}`,
+            currentlyAllowed ? `已禁止该账号新分配 ${keyName}。` : `已恢复该账号分配 ${keyName}。`,
+          );
+        };
+
+        return (
+          <div className={styles.sheetBackdrop} role="presentation" onClick={() => !busy && setConfiguringAccountId(null)}>
+            <section
+              className={`${styles.sheet} ${styles.configSheet}`}
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="account-config-title"
+              onClick={(event) => event.stopPropagation()}
+            >
+              <div className={styles.configSheetHeader}>
+                <div className={styles.minWidth}>
+                  <h3 id="account-config-title">配置「{account.alias || '未命名账号'}」</h3>
+                  <p className={styles.muted}>
+                    {colab === 'connected'
+                      ? `${channelText || 'Colab'} 已连接 · 余额 ${cuNumber(balance?.balance)} CU`
+                      : drive === 'connected'
+                        ? '仅 Google Drive 已连接'
+                        : '尚未连接算力'}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  className={styles.iconButton}
+                  aria-label="关闭配置弹窗"
+                  disabled={Boolean(busy)}
+                  onClick={() => setConfiguringAccountId(null)}
+                >
+                  <X size={16} aria-hidden />
+                </button>
+              </div>
+
+              {error && <p className={styles.error} role="alert">{error}</p>}
+
+              <div className={styles.configSection}>
+                <span className={styles.configSectionLabel}>使用与分配</span>
+                <div className={styles.togglePair}>
+                  <label className={styles.toggleRow}>
+                    <input
+                      type="checkbox"
+                      checked={account.enabled !== false}
+                      disabled={Boolean(busy)}
+                      onChange={(event) => void updateAccount(
+                        account,
+                        { enabled: event.target.checked },
+                        `account-enabled-${account.account_id}`,
+                        event.target.checked ? '账号已启用。' : '账号已停用，不会分配新任务。',
+                      )}
+                    />
+                    <span>允许使用</span>
+                  </label>
+                  <label className={styles.toggleRow}>
+                    <input
+                      type="checkbox"
+                      checked={account.allow_allocation === true}
+                      disabled={Boolean(busy) || account.enabled === false}
+                      onChange={(event) => void updateAccount(
+                        account,
+                        { allow_allocation: event.target.checked },
+                        `account-allocation-${account.account_id}`,
+                        event.target.checked ? '已允许新任务分配。' : '已禁止新任务分配。',
+                      )}
+                    />
+                    <span>允许分配</span>
+                  </label>
+                </div>
+              </div>
+
+              {colab === 'connected' && account.enabled !== false && account.allow_allocation === true && (
+                <div className={styles.configSection} aria-label="可分配算力规格">
+                  <div className={styles.allocationScopeHead}>
+                    <span className={styles.configSectionLabel}>
+                      可分配算力
+                      <span className={styles.allocationScopeMeta}>
+                        {hasDisallowed ? `已允许 ${allowedCount}/${keys.length}` : '全部允许'}
+                      </span>
+                    </span>
+                    {hasDisallowed && (
+                      <button
+                        type="button"
+                        className={styles.allocationScopeReset}
+                        disabled={Boolean(busy)}
+                        onClick={() => void updateAccount(
+                          account,
+                          { disallowed_allocations: [] },
+                          `account-alloc-scope-${account.account_id}-all`,
+                          '已恢复该账号分配全部可用算力。',
+                        )}
+                      >
+                        全部允许
+                      </button>
+                    )}
+                  </div>
+                  <div className={styles.allocationPills}>
+                    {keys.map((keyName) => {
+                      const allowed = !disallowedSet.has(keyName);
+                      return (
+                        <button
+                          key={keyName}
+                          type="button"
+                          aria-pressed={allowed}
+                          disabled={Boolean(busy)}
+                          className={allowed ? styles.allocationPill : `${styles.allocationPill} ${styles.allocationPillOff}`}
+                          title={allowed ? `点击禁止该账号新分配 ${keyName}` : `点击恢复该账号分配 ${keyName}`}
+                          onClick={() => toggleKey(keyName)}
+                        >
+                          {allowed ? '✓' : '×'} {keyName}
+                        </button>
+                      );
+                    })}
+                  </div>
+                  {!detected && (
+                    <p className={styles.allocationScopeHint}>暂按全局卡型展示，点「检测连接」可同步该账号可用 GPU</p>
+                  )}
+                </div>
+              )}
+
+              <div className={styles.configSection}>
+                <span className={styles.configSectionLabel}>Google Drive 存储来源</span>
+                {accounts.length > 1 && (
+                  <select
+                    aria-label="Drive 存储来源"
+                    value={account.drive_account_id || ''}
+                    disabled={Boolean(busy)}
+                    onChange={(event) => {
+                      const target = event.target.value || null;
+                      void updateAccount(
+                        account,
+                        { drive_account_id: target },
+                        `account-drive-source-${account.account_id}`,
+                        target ? '已切换为复用指定账号的 Drive 存储。' : '已切换为使用本账号独立 Drive。',
+                      );
+                    }}
+                  >
+                    <option value="">本账号独立 Drive</option>
+                    {accounts
+                      .filter((item) => item.account_id !== account.account_id && !item.drive_account_id && authStatus(item, 'drive') === 'connected')
+                      .map((item) => (
+                        <option key={item.account_id} value={item.account_id}>
+                          复用：{item.alias || item.account_id.slice(0, 8)}
+                        </option>
+                      ))}
+                  </select>
+                )}
+                <div className={styles.configDriveStatus}>
+                  <p className={styles.muted}>
+                    {delegatedAlias
+                      ? `已复用「${delegatedAlias}」网盘（${statusLabel(drive)}），无需单独授权。`
+                      : drive === 'connected'
+                        ? '本账号独立 Drive 已连接，作为模型库、缓存与原生输出盘。'
+                        : '当前未连接独立 Drive，可选择复用已有 Drive 账号，或为本账号单独授权。'}
+                  </p>
+                  {!delegatedAlias && (
+                    <button
+                      type="button"
+                      className={styles.buttonSecondary}
+                      disabled={Boolean(busy)}
+                      onClick={() => void authorize(account, 'drive')}
+                    >
+                      {drive === 'connected' ? '重新授权 Drive' : '授权独立 Drive'}
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              <div className={styles.sheetActions}>
+                {isBusy && <span className={styles.muted}>保存中…</span>}
+                <button
+                  type="button"
+                  className={styles.button}
+                  disabled={Boolean(busy)}
+                  onClick={() => setConfiguringAccountId(null)}
+                >
+                  完成
+                </button>
+              </div>
+            </section>
+          </div>
+        );
+      })()}
+
       {cliAuthAccount && (
         <ColabCliAuthDialog
           account={accounts.find((item) => item.account_id === cliAuthAccount.account_id) || cliAuthAccount}
@@ -1022,6 +1433,7 @@ export function AccountDirectory({ accounts: suppliedAccounts, accountsLoaded = 
               '已绑定 Drive 存储来源。',
             );
           }}
+          onWebOAuthFallback={() => void authorize(cliAuthAccount, 'colab')}
           onCompleted={refresh}
           onClose={() => setCliAuthAccount(null)}
         />

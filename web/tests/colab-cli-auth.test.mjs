@@ -7,25 +7,30 @@ import { join } from 'node:path';
 const webRoot = fileURLToPath(new URL('..', import.meta.url));
 const read = (rel) => readFileSync(join(webRoot, rel), 'utf8');
 
-test('AccountDirectory exposes recommended Colab CLI auth alongside experimental Web OAuth and safe local-only unlink defaults', () => {
+test('AccountDirectory uses compact cards with overflow menu, config modal, and safe local-only unlink defaults', () => {
   const accounts = read('src/components/AccountDirectory.tsx');
   assert.match(accounts, /Colab CLI 授权/);
-  assert.match(accounts, /channelTagRecommended[\s\S]*推荐/);
-  assert.match(accounts, /Web OAuth 授权/);
-  assert.match(accounts, /channelTagExperimental[\s\S]*实验性/);
   assert.match(accounts, /ColabCliAuthDialog/);
+  assert.match(accounts, /onWebOAuthFallback=/);
+  assert.doesNotMatch(accounts, /Web OAuth 授权/);
+  assert.match(accounts, /accountMenu/);
+  assert.match(accounts, /配置策略与存储/);
+  assert.match(accounts, /configSheet/);
   assert.match(accounts, /setDisconnectRevokeRemote\(colabChannel\(account\) !== 'colab_cli'\)/);
   assert.match(accounts, /setDeleteRevokeRemote\(colabChannel\(account\) !== 'colab_cli'\)/);
   assert.match(accounts, /同时向 Google 远端吊销令牌/);
 });
 
-test('ColabCliAuthDialog guides copy-paste authorization, JSON import fallback, and Drive binding', () => {
+test('ColabCliAuthDialog guides copy-paste authorization, JSON import fallback, Drive binding, and folded experimental Web OAuth fallback', () => {
   const dialog = read('src/components/ColabCliAuthDialog.tsx');
   assert.match(dialog, /studio-colab-cli-auth:/);
   assert.match(dialog, /复制授权链接/);
   assert.match(dialog, /新窗口打开/);
   assert.match(dialog, /提交授权码并连接/);
   assert.match(dialog, /已有现成 Colab CLI 凭据 JSON 或 Refresh Token？直接导入/);
+  assert.match(dialog, /其他方式：使用自建 Web OAuth 授权 Colab（实验性）/);
+  assert.match(dialog, /Web OAuth 授权/);
+  assert.match(dialog, /channelTagExperimental[\s\S]*实验性/);
   assert.match(dialog, /立即绑定 Drive/);
   assert.match(dialog, /Colab 最小必要权限/);
 });

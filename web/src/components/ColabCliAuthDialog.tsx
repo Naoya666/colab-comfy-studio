@@ -27,6 +27,7 @@ export interface ColabCliAuthDialogProps {
     idempotencyKey: string,
   ) => Promise<ColabCliAuthCompleteResponse>;
   onBindDrive: (accountId: string, driveAccountId: string) => Promise<void>;
+  onWebOAuthFallback?: () => void;
   onCompleted: () => Promise<void> | void;
   onClose: () => void;
 }
@@ -100,6 +101,7 @@ export function ColabCliAuthDialog({
   onComplete,
   onImport,
   onBindDrive,
+  onWebOAuthFallback,
   onCompleted,
   onClose,
 }: ColabCliAuthDialogProps) {
@@ -473,6 +475,31 @@ export function ColabCliAuthDialog({
                 </div>
               </div>
             </details>
+
+            {onWebOAuthFallback && (
+              <details className={styles.cliImportFold}>
+                <summary>其他方式：使用自建 Web OAuth 授权 Colab（实验性）</summary>
+                <div className={styles.stack}>
+                  <p className={styles.muted}>
+                    需先在下方配置自建 GCP Web OAuth 应用并开通 Colaboratory API；常规场景建议优先使用上方的 Colab CLI 授权。
+                  </p>
+                  <div className={styles.cliActionRow}>
+                    <button
+                      type="button"
+                      className={styles.buttonSecondary}
+                      disabled={Boolean(busy)}
+                      onClick={() => {
+                        onClose();
+                        onWebOAuthFallback();
+                      }}
+                    >
+                      <span>Web OAuth 授权</span>
+                      <span className={`${styles.channelTag} ${styles.channelTagExperimental}`}>实验性</span>
+                    </button>
+                  </div>
+                </div>
+              </details>
+            )}
 
             {notice && <p className={styles.status} role="status">{notice}</p>}
             {error && <p className={styles.error} role="alert">{error}</p>}
