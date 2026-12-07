@@ -551,6 +551,18 @@ def _smoke_inputs_match(job: Mapping, row: Mapping, raw: Mapping, snapshot: Mapp
         or (previous_snapshot.get("input_files") or []) != snapshot["input_files"]
     ):
         return False
+    prev_retain = bool(
+        job.get("retain_after_smoke")
+        if "retain_after_smoke" in job
+        else previous.get("retain_after_smoke", False)
+    )
+    prev_req_instance = (
+        job.get("requested_instance_id")
+        if "requested_instance_id" in job
+        else previous.get("requested_instance_id")
+    )
+    if prev_retain != bool(raw.get("retain_after_smoke")) or prev_req_instance != raw.get("requested_instance_id"):
+        return False
     previous_graph = previous_snapshot.get("bound_graph")
     if not isinstance(previous_graph, dict):
         # Older smoke records can reconstruct the selection from the same reviewed artifact.
@@ -895,7 +907,10 @@ def real_smoke(
             raw=raw,
             snapshot=snapshot,
         )
-        if reusable:
+        if reusable and (
+            not requested_instance_id
+            or repo.get("instances", requested_instance_id, user["id"]) is not None
+        ):
             return _smoke_response(reusable, request, resumed=True)
         if requested_instance_id:
             with st.admission_lock(timeout=1.0) as adm_ok:

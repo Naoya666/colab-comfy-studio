@@ -6,9 +6,10 @@ import json
 import logging
 import os
 import re
+import threading
 import time
 import uuid
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Body, Depends, Header, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -620,6 +621,34 @@ def _existing(repo, owner, key, raw):
     return job
 
 
+_IDEMPOTENCY_GUARD_LOCK = threading.Lock()
+_IDEMPOTENCY_LOCKS: dict[tuple[str, str], list[Any]] = {}
+
+
+@contextlib.contextmanager
+def _idempotency_guard(owner: str, key: str):
+    """Serialize concurrent submissions sharing the same (owner, idempotency_key)."""
+    lk_key = (owner, key)
+    with _IDEMPOTENCY_GUARD_LOCK:
+        entry = _IDEMPOTENCY_LOCKS.get(lk_key)
+        if entry is None:
+            entry = [threading.Lock(), 0]
+            _IDEMPOTENCY_LOCKS[lk_key] = entry
+        entry[1] += 1
+        lock = entry[0]
+    lock.acquire()
+    try:
+        yield
+    finally:
+        lock.release()
+        with _IDEMPOTENCY_GUARD_LOCK:
+            cur = _IDEMPOTENCY_LOCKS.get(lk_key)
+            if cur is not None:
+                cur[1] -= 1
+                if cur[1] <= 0:
+                    _IDEMPOTENCY_LOCKS.pop(lk_key, None)
+
+
 def _rollback_unlaunched_hf_job(store, owner: str, job_id: str, stage_id: str) -> None:
     """Undo job insertion and stage binding if HF Space background launch fails before execution."""
     with store.db_lock(), store.Session.begin() as session:
@@ -640,6 +669,11 @@ def submit(payload: dict, request: Request, idempotency_key: Annotated[str | Non
            user=Depends(current_user), store=Depends(get_store)):
     if not idempotency_key or len(idempotency_key) > 200:
         raise APIError("IDEMPOTENCY_REQUIRED", "必须提供 Idempotency-Key，重试沿用原值", 422)
+    with _idempotency_guard(user["id"], idempotency_key):
+        return _submit_locked(payload, request, idempotency_key, user, store)
+
+
+def _submit_locked(payload: dict, request: Request, idempotency_key: str, user: dict, store):
     repo, owner = Repository(store), user["id"]
     raw = {"kind": "image_reverse", "reverse_submission": payload}
     existing = _existing(repo, owner, idempotency_key, raw)

@@ -322,6 +322,7 @@ class LocalModels:
         self._reserved_bytes: dict[Path, int] = {}
         self._protected_batches: dict[int, set[Path]] = {}
         self._handoff_paths: dict[str, set[Path]] = {}
+        self._protection_epoch = 0
         self._job_evictions: dict[int, list[dict]] = {}
         self._queue_provider = queue_provider
         self._unload_fn = unload_fn
@@ -1347,6 +1348,80 @@ class LocalModels:
                 continue
         return deleted, freed
 
+    def _is_memory_protected_locked(self, target: Path, extra_protected: set[Path] | None = None) -> bool:
+        if extra_protected and target in extra_protected:
+            return True
+        if target in self.inflight:
+            return True
+        for batch in self._protected_batches.values():
+            if target in batch:
+                return True
+        for paths in self._handoff_paths.values():
+            if target in paths:
+                return True
+        return False
+
+    def _delete_model_if_unprotected(
+        self,
+        target: Path,
+        *,
+        category: str | None = None,
+        name: str | None = None,
+        extra_protected: set[Path] | None = None,
+    ) -> tuple[int, str | None]:
+        """Re-check live queue & in-memory protection and atomically unlink under _state_lock."""
+        if self.model_dir.is_symlink() or target.is_symlink():
+            raise ModelError("目标模型路径含软链接，拒绝删除")
+        resolved = target.resolve()
+        if resolved != target or not resolved.is_relative_to(self.model_dir):
+            raise ModelError("目标模型路径越界，拒绝删除")
+        rel_key = None
+        if category and name:
+            rel_key = f"{category_for(category)}/{name}"
+        else:
+            try:
+                split = _split_model_relpath(target.relative_to(self.model_dir).as_posix())
+                if split:
+                    rel_key = f"{split[0]}/{split[1]}"
+                    category = split[0]
+            except ValueError:
+                pass
+
+        for _ in range(8):
+            with self._state_lock:
+                epoch_before = self._protection_epoch
+                if self._is_memory_protected_locked(target, extra_protected):
+                    return 0, "active"
+            fresh_protected, _, _, fresh_queue_known = self._active_model_paths(extra_protected)
+            if not fresh_queue_known:
+                return 0, "queue_unknown"
+            if target in fresh_protected:
+                return 0, "active"
+            with self._state_lock:
+                if self._is_memory_protected_locked(target, extra_protected):
+                    return 0, "active"
+                if self._protection_epoch != epoch_before:
+                    continue
+                if not target.is_file():
+                    return 0, None
+                size = target.stat().st_size
+                target.unlink()
+                self.hashes.pop(target, None)
+                if rel_key:
+                    self.usage_records.pop(rel_key, None)
+                if category and category_for(category) == "loras":
+                    self.lora_generation += 1
+            key = hashlib.sha256(str(target).encode()).hexdigest()
+            (self.partials / (key + ".json")).unlink(missing_ok=True)
+            self._save_hash_cache()
+            if self._refresh_fn is not None:
+                try:
+                    self._refresh_fn()
+                except Exception:
+                    pass
+            return size, None
+        return 0, "active"
+
     def _delete_model_file(self, target: Path, *, category: str | None = None, name: str | None = None) -> int:
         if self.model_dir.is_symlink() or target.is_symlink():
             raise ModelError("目标模型路径含软链接，拒绝删除")
@@ -1541,10 +1616,17 @@ class LocalModels:
             if not matched or not strongly_verified:
                 continue
             try:
-                removed_bytes = self._delete_model_file(path, category=item["category"], name=item["name"])
+                removed_bytes, skip_reason = self._delete_model_if_unprotected(
+                    path,
+                    category=item["category"],
+                    name=item["name"],
+                    extra_protected=protected,
+                )
             except (ModelError, OSError):
                 continue
-            if removed_bytes <= 0:
+            if skip_reason == "queue_unknown":
+                break
+            if skip_reason is not None or removed_bytes <= 0:
                 continue
             freed_estimated += removed_bytes
             evicted.append({
@@ -1814,7 +1896,16 @@ class LocalModels:
                         if path in active_protected:
                             skipped_active.append({"category": cat, "name": name, "reason": "正在下载或被当前任务占用"})
                             continue
-                        removed = self._delete_model_file(path, category=cat, name=name)
+                        removed, skip_reason = self._delete_model_if_unprotected(path, category=cat, name=name)
+                        if skip_reason == "queue_unknown":
+                            if not queue_unknown_warned:
+                                warnings.append("ComfyUI 队列状态未知，为避免误删运行或排队中的模型已跳过模型删除")
+                                queue_unknown_warned = True
+                            skipped_active.append({"category": cat, "name": name, "reason": "ComfyUI 队列状态未知，已跳过删除"})
+                            continue
+                        if skip_reason is not None:
+                            skipped_active.append({"category": cat, "name": name, "reason": "正在下载或被当前任务占用"})
+                            continue
                         if removed > 0:
                             freed_estimated += removed
                             deleted_models.append({"category": cat, "name": name, "size": removed, "wild": is_wild})
@@ -1824,7 +1915,8 @@ class LocalModels:
                 freed_estimated += p_freed
 
             if clean_comfy_temp:
-                if running_count > 0 or not queue_known:
+                live_running, _, live_queue_known = self._query_comfy_queue()
+                if len(live_running) > 0 or not live_queue_known:
                     warnings.append("ComfyUI 存在运行中任务（或队列状态未知），已跳过 temp 临时目录清理")
                 else:
                     temp_deleted, t_freed = self._clear_directory_contents(self._temp_dir)
@@ -1837,7 +1929,8 @@ class LocalModels:
                     freed_estimated += h_freed
 
             if evict_lru is not None:
-                if not queue_known:
+                fresh_protected, _, _, live_queue_known = self._active_model_paths()
+                if not live_queue_known:
                     if not queue_unknown_warned:
                         warnings.append("ComfyUI 队列状态未知，为避免误删运行或排队中的模型已跳过模型清理")
                 else:
@@ -1850,7 +1943,7 @@ class LocalModels:
                             deficit=deficit,
                             target_free=evict_target_free,
                             other_reserved=other_reserved,
-                            protected=active_protected,
+                            protected=fresh_protected,
                             evict_all=evict_all,
                         )
                         for row in evicted_rows:
@@ -2296,6 +2389,7 @@ class LocalModels:
             evictions: list[dict] = []
             with self._state_lock:
                 self._protected_batches[batch_key] = batch_targets
+                self._protection_epoch += 1
                 self._job_evictions[batch_key] = evictions
             try:
                 total_missing_bytes = sum(
@@ -2329,8 +2423,15 @@ class LocalModels:
                                     t, p, s, allow_evict=True, protected=batch_targets, evictions_out=evictions
                                 ),
                             )
-                            self.inflight[target] = (identity, task, status)
-                            task.add_done_callback(lambda _, path=target: self.inflight.pop(path, None))
+                            def _clear_inflight(_, path=target):
+                                with self._state_lock:
+                                    self.inflight.pop(path, None)
+                                    self._protection_epoch += 1
+
+                            with self._state_lock:
+                                self.inflight[target] = (identity, task, status)
+                                self._protection_epoch += 1
+                            task.add_done_callback(_clear_inflight)
                             lock_hold.track(task)
                             current = self.inflight[target]
                         else:
@@ -2347,6 +2448,7 @@ class LocalModels:
             finally:
                 with self._state_lock:
                     self._protected_batches.pop(batch_key, None)
+                    self._protection_epoch += 1
 
 
     @staticmethod
@@ -2378,6 +2480,7 @@ class LocalModels:
                     batch_targets = set(paths.values())
                     with self._state_lock:
                         self._protected_batches[batch_key] = batch_targets
+                        self._protection_epoch += 1
                         self._job_evictions[batch_key] = evictions
                     if self.auto_cleanup_enabled:
                         missing_bytes = 0
@@ -2419,6 +2522,7 @@ class LocalModels:
                 finally:
                     with self._state_lock:
                         self._protected_batches.pop(batch_key, None)
+                        self._protection_epoch += 1
                 weight_meta = {item["target"]: item for item in weights if isinstance(item, dict) and item.get("target")}
                 lora_meta = {"loras/" + item["target"]: item for item in loras if isinstance(item, dict) and item.get("target")}
                 ext_sources = cache_payload.get("weight_external_sources") or {}
@@ -2527,8 +2631,15 @@ class LocalModels:
                                 self.executor,
                                 lambda t=target, p=plan, s=status: self.prepare_one(t, p, s, allow_evict=False),
                             )
-                            self.inflight[target] = (identity, task, status)
-                            task.add_done_callback(lambda _, path=target: self.inflight.pop(path, None))
+                            def _clear_inflight(_, path=target):
+                                with self._state_lock:
+                                    self.inflight.pop(path, None)
+                                    self._protection_epoch += 1
+
+                            with self._state_lock:
+                                self.inflight[target] = (identity, task, status)
+                                self._protection_epoch += 1
+                            task.add_done_callback(_clear_inflight)
                             lock_hold.track(task)
                             current = self.inflight[target]
                         else:
@@ -3116,11 +3227,13 @@ def install(server, root, folder_paths, node_types):
                 if handoff_set:
                     with local._state_lock:
                         local._handoff_paths[ident] = handoff_set
+                        local._protection_epoch += 1
             # Bound the handoff map with the same lifetime and count as progress records.
             for old in completed.keys() - local.jobs.keys():
                 del completed[old]
                 with local._state_lock:
                     local._handoff_paths.pop(old, None)
+                    local._protection_epoch += 1
         except WorkflowNotFoundError as exc:
             return web.json_response(model_problem(str(exc), code="NATIVE_WORKFLOW_NOT_FOUND"), status=404)
         except (ModelError, KeyError, TypeError) as exc:
@@ -3154,10 +3267,12 @@ def install(server, root, folder_paths, node_types):
             if handoff_set:
                 with local._state_lock:
                     local._handoff_paths[ident] = handoff_set
+                    local._protection_epoch += 1
             for old in completed.keys() - local.jobs.keys():
                 del completed[old]
                 with local._state_lock:
                     local._handoff_paths.pop(old, None)
+                    local._protection_epoch += 1
         except (ModelError, studio_worker.WorkerError, KeyError, TypeError) as exc:
             return web.json_response(model_problem(str(exc)), status=422)
         return web.json_response({"id": ident}, status=202)
@@ -3218,6 +3333,7 @@ def install(server, root, folder_paths, node_types):
                         handoff_key = f"prompt-{uuid.uuid4().hex}"
                         with local._state_lock:
                             local._handoff_paths[handoff_key] = handoff_set
+                            local._protection_epoch += 1
                     try:
                         _, task = local.submit(body, explicit_deps)
                         rows = await asyncio.shield(task)
@@ -3238,6 +3354,7 @@ def install(server, root, folder_paths, node_types):
                 if handoff_key is not None:
                     with local._state_lock:
                         local._handoff_paths.pop(handoff_key, None)
+                        local._protection_epoch += 1
         response = await handler(request)
         if request.method != "GET" or response.status != 200:
             return response

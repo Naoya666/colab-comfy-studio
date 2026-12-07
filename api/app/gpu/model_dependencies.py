@@ -915,13 +915,28 @@ def scan(workflow, *, node_types=None, include_hints=False):
 
 
 def identity_matches(dep, model):
-    sha = dep.get("expected_sha256")
-    if sha and (model.get("sha256") or model.get("expected_sha256")) == sha.lower():
+    sha = str(dep.get("expected_sha256") or "").strip().lower()
+    model_sha = str(model.get("sha256") or model.get("expected_sha256") or "").strip().lower()
+    if sha and model_sha and model_sha != sha:
+        return False
+    exp_size = dep.get("expected_size")
+    model_size = model.get("size")
+    if (
+        isinstance(exp_size, int)
+        and not isinstance(exp_size, bool)
+        and exp_size > 0
+        and isinstance(model_size, int)
+        and not isinstance(model_size, bool)
+        and model_size > 0
+        and model_size != exp_size
+    ):
+        return False
+    if sha and model_sha == sha:
         return True
     weight = dep.get("weight") or {}
     identity = model.get("source_identity") or {}
     if weight.get("source") == "drive":
-        return weight.get("drive_file_id") == model.get("drive_file_id")
+        return bool(weight.get("drive_file_id")) and weight.get("drive_file_id") == model.get("drive_file_id")
     if weight.get("source") == "civitai" and model.get("source") == "civitai":
         w_ident = weight.get("source_identity") or {}
         if w_ident.get("version_id") is not None and w_ident.get("file_id") is not None:

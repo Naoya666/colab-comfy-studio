@@ -503,3 +503,59 @@ def test_complete_legacy_snapshot_remains_reusable():
         {"model_id": workflow["model_id"], "revision": REVISION},
         current,
     ) is True
+
+
+def test_real_smoke_reuse_respects_retain_after_smoke_and_validates_requested_instance_id(monkeypatch):
+    """P2: changing retain_after_smoke or specifying an explicit requested_instance_id must not blindly resume an unrelated smoke job."""
+    st = Store("sqlite:///:memory:")
+    repo = Repository(st)
+    workflow = setup_workflow(repo)
+    st.create("projects", OWNER["id"], {"title": "p"}, record_id="project-1")
+    repo.create("accounts", OWNER["id"], {"enabled": True, "allow_allocation": True}, record_id="account-1")
+    enable_fake_real_smoke(monkeypatch)
+
+    first = body(
+        review_routes.real_smoke(
+            workflow["id"],
+            smoke_body(workflow["id"], "ignored", "first"),
+            request({"Idempotency-Key": "smoke-base-1"}),
+            OWNER,
+            st,
+        )
+    )
+    assert first["resumed"] is False
+
+    # Specifying a non-existent requested_instance_id + retain_after_smoke=True must NOT resume the first job;
+    # it must fail standby validation with 409 EPHEMERAL_INSTANCE_UNAVAILABLE.
+    with pytest.raises(APIError) as excinfo:
+        review_routes.real_smoke(
+            workflow["id"],
+            {
+                **smoke_body(workflow["id"], "ignored", "second"),
+                "requested_instance_id": "nonexistent-standby-inst",
+                "retain_after_smoke": True,
+            },
+            request({"Idempotency-Key": "smoke-bad-inst-2"}),
+            OWNER,
+            st,
+        )
+    assert excinfo.value.status == 409
+    assert excinfo.value.code == "EPHEMERAL_INSTANCE_UNAVAILABLE"
+
+    # Changing retain_after_smoke=True (without requested_instance_id) must create a new retained job instead of resuming the non-retained one.
+    retained = body(
+        review_routes.real_smoke(
+            workflow["id"],
+            {
+                **smoke_body(workflow["id"], "ignored", "third"),
+                "retain_after_smoke": True,
+            },
+            request({"Idempotency-Key": "smoke-retain-3"}),
+            OWNER,
+            st,
+        )
+    )
+    assert retained["resumed"] is False
+    assert retained["job_id"] != first["job_id"]
+    stored_retained = repo.get("jobs", retained["job_id"], OWNER["id"])
+    assert stored_retained["retain_after_smoke"] is True

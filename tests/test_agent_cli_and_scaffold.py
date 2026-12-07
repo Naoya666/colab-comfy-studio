@@ -2202,6 +2202,172 @@ def test_model_inspect_hash_or_size_conflict_not_marked_ready():
     assert res_ok["dependencies"][0]["status"] == "matched"
 
 
+def test_model_inspect_drive_id_match_cannot_mask_sha256_conflict():
+    """P2: matching drive_file_id must NOT override an explicit SHA-256 conflict."""
+    from app.gpu import model_dependencies as deps
+
+    expected_sha = "1" * 64
+    conflicting_sha = "2" * 64
+    bundle = {
+        "api_graph": {
+            "1": {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": "demo.safetensors"}},
+        },
+        "manifest": {
+            "dependencies": {
+                "weight_files": [
+                    {
+                        "source": "drive",
+                        "drive_file_id": SAMPLE_DRIVE_ID,
+                        "target": "checkpoints/demo.safetensors",
+                        "sha256": expected_sha,
+                        "size": 4096,
+                    }
+                ]
+            }
+        },
+    }
+    conflicting_same_drive = {
+        "id": "m-drive-conflict",
+        "filename": "demo.safetensors",
+        "relative_path": "demo.safetensors",
+        "model_type": "checkpoints",
+        "state": "ready",
+        "sha256": conflicting_sha,
+        "size": 4096,
+        "drive_file_id": SAMPLE_DRIVE_ID,
+    }
+    inspected = deps.inspect_workflow(bundle, [conflicting_same_drive])
+    assert inspected["models_ready"] is False
+    assert inspected["models_ready_strict"] is False
+    assert inspected["dependencies"][0]["status"] == "needs_confirmation"
+    assert inspected["dependencies"][0]["match_kind"] == "hash_mismatch"
+
+
+def test_scaffold_rejects_path_mismatch_weight_instead_of_binding_wrong_subdir(monkeypatch, tmp_path):
+    """P2: scaffold must NOT bind beta/demo.safetensors into alpha/demo.safetensors target."""
+    _store, repo, auth = _setup_app(monkeypatch, tmp_path)
+    repo.create(
+        "model_library",
+        "owner",
+        {
+            "filename": "demo.safetensors",
+            "relative_path": "beta/demo.safetensors",
+            "model_type": "checkpoints",
+            "state": "ready",
+            "sha256": SAMPLE_SHA,
+            "size": 4_000_000_000,
+            "drive_file_id": SAMPLE_DRIVE_ID,
+            "source": "huggingface",
+        },
+    )
+    graph, info = _sample_comfy_graph_and_info()
+    graph["1"]["inputs"]["ckpt_name"] = "alpha/demo.safetensors"
+
+    with TestClient(app) as client:
+        resp = client.post(
+            "/api/gpu/workflows/scaffold",
+            headers=auth,
+            json={
+                "api_graph": graph,
+                "object_info": info,
+                "workflow_key": "subdir-mismatch",
+                "model_id": "subdir-mismatch-m",
+            },
+        )
+        assert resp.status_code == 200, resp.text
+        data = resp.json()["data"]
+        draft, report = data["draft"], data["report"]
+        assert report["ready_for_review"] is False
+        assert draft["manifest"]["dependencies"]["weight_files"] == []
+        assert len(report["missing_models"]) == 1
+        assert report["missing_models"][0]["reference"] == "alpha/demo.safetensors"
+        assert report["missing_models"][0]["match_kind"] == "path_mismatch"
+
+
+def test_cli_triple_same_name_downloads_never_overwrite_previous_files(tmp_path):
+    """P2: downloading three same-named outputs into one directory must produce 3 distinct files."""
+    from pathlib import Path
+
+    import httpx
+
+    blobs = [b"FIRST-PNG", b"SECOND-PNG", b"THIRD-PNG"]
+    call_idx = {"native": 0, "creation": 0, "job": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path.startswith("/comfy/native/history/"):
+            pid = path.rsplit("/", 1)[-1]
+            return httpx.Response(
+                200,
+                json={
+                    pid: {
+                        "status": {"status_str": "success", "messages": []},
+                        "outputs": {"7": {"images": [{"filename": "result.png", "subfolder": "", "type": "output"}]}},
+                    }
+                },
+            )
+        if path == "/comfy/native/view":
+            i = call_idx["native"]
+            call_idx["native"] += 1
+            return httpx.Response(200, content=blobs[i], headers={"Content-Type": "image/png"})
+        if path == "/comfy/creation/prompt":
+            return httpx.Response(200, json={"prompt_id": f"cp-{call_idx['creation']}"})
+        if path.startswith("/comfy/creation/history/"):
+            pid = path.rsplit("/", 1)[-1]
+            return httpx.Response(
+                200,
+                json={
+                    pid: {
+                        "status": {"status_str": "success"},
+                        "outputs": {"7": {"images": [{"filename": "result.png", "subfolder": "", "type": "output"}]}},
+                    }
+                },
+            )
+        if path == "/comfy/creation/view":
+            i = call_idx["creation"]
+            call_idx["creation"] += 1
+            return httpx.Response(200, content=blobs[i], headers={"Content-Type": "image/png"})
+        if path == "/api/gpu/jobs/job-dup/outputs":
+            return httpx.Response(200, json={"data": [{"id": f"ast-{call_idx['job']}", "filename": "result.png"}], "error": None})
+        if path.startswith("/api/assets/") and path.endswith("/download"):
+            i = call_idx["job"]
+            call_idx["job"] += 1
+            return httpx.Response(200, content=blobs[i], headers={"Content-Type": "image/png"})
+        return httpx.Response(404, json={"error": f"unhandled {path}"})
+
+    http_client = httpx.Client(base_url="https://studio.test", transport=httpx.MockTransport(handler))
+    studio = StudioClient("https://studio.test", "tok", client=http_client)
+    try:
+        # 1. Native downloads (3 consecutive calls)
+        nat_dir = tmp_path / "nat"
+        nat_paths = [
+            studio.native_wait(f"np-{i}", out_dir=nat_dir, poll_interval=0.0)["saved_paths"][0]
+            for i in range(3)
+        ]
+        assert len(set(nat_paths)) == 3
+        assert [Path(p).read_bytes() for p in nat_paths] == blobs
+
+        # 2. Creation downloads (3 consecutive calls)
+        cre_dir = tmp_path / "cre"
+        cre_paths = [
+            studio.creation_api_test({"1": {}}, out_dir=cre_dir, poll_interval=0.0)["saved_paths"][0]
+            for _ in range(3)
+        ]
+        assert len(set(cre_paths)) == 3
+        assert [Path(p).read_bytes() for p in cre_paths] == blobs
+
+        # 3. Job output downloads (3 consecutive calls)
+        job_dir = tmp_path / "job"
+        job_paths = [
+            studio.download_job_outputs("job-dup", job_dir)[0]["local_path"]
+            for _ in range(3)
+        ]
+        assert len(set(job_paths)) == 3
+        assert [Path(p).read_bytes() for p in job_paths] == blobs
+    finally:
+        http_client.close()
+
+
 def test_cli_batch_models_add_partial_failure_sets_all_ready_false_and_nonzero_exit(capsys):
     """P2-3: partial batch ingestion failure must set all_ready=False and return exit code 1."""
     import httpx

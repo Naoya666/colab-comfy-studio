@@ -909,3 +909,74 @@ def test_hf_space_launch_failure_rolls_back_and_allows_idempotent_retry(studio, 
     final = repo.get("jobs", job_id, OWNER)
     assert final["state"] == "completed"
     assert final["provider"] == "hf_space"
+
+
+def test_hf_space_concurrent_same_idempotency_key_never_returns_rolled_back_job_id(studio, monkeypatch):
+    """P2: a concurrent retry with the same Idempotency-Key must wait for launch/rollback and never get a deleted job ID."""
+    client, store, repo, project_id = studio
+    transport = build_gradio_transport(gradio_v5=True)
+    monkeypatch.setattr(
+        reverse_hf_runner,
+        "_CLIENT_FACTORY",
+        lambda url, tok: HfSpaceWdTaggerClient(url, hf_token=tok, transport=transport),
+    )
+
+    staged = stage_image(client)
+    idem_key = f"hf-concurrent-{uuid.uuid4()}"
+    payload = {
+        "project_id": project_id,
+        "staged_image_id": staged,
+        "model_key": "wd14-swinv2-v3",
+        "provider": "hf_space",
+        "target_mode": "hf_space",
+        "output_style": "danbooru_tags",
+    }
+
+    first_in_submit = threading.Event()
+    release_first_failure = threading.Event()
+    orig_submit = reverse_hf_runner._EXECUTOR.submit
+    calls = {"count": 0}
+
+    def gated_submit(*args, **kwargs):
+        calls["count"] += 1
+        if calls["count"] == 1:
+            first_in_submit.set()
+            assert release_first_failure.wait(timeout=5)
+            raise RuntimeError("transient executor submit failure")
+        return orig_submit(*args, **kwargs)
+
+    monkeypatch.setattr(reverse_hf_runner._EXECUTOR, "submit", gated_submit)
+
+    results: dict[str, object] = {}
+
+    def req1():
+        try:
+            results["r1"] = client.post("/api/gpu/reverse/jobs", json=payload, headers={"Idempotency-Key": idem_key})
+        except Exception as exc:
+            results["r1_exc"] = exc
+
+    def req2():
+        results["r2"] = client.post("/api/gpu/reverse/jobs", json=payload, headers={"Idempotency-Key": idem_key})
+
+    t1 = threading.Thread(target=req1)
+    t1.start()
+    assert first_in_submit.wait(timeout=5)
+
+    # Start concurrent second request with identical Idempotency-Key while req1 is about to fail & rollback.
+    t2 = threading.Thread(target=req2)
+    t2.start()
+    time.sleep(0.05)
+    assert t2.is_alive(), "concurrent retry returned before first attempt finished launch or rollback"
+
+    release_first_failure.set()
+    t1.join(timeout=5)
+    t2.join(timeout=5)
+
+    assert isinstance(results.get("r1_exc"), RuntimeError)
+    r2 = results["r2"]
+    assert r2.status_code == 202, r2.text
+    job_id = r2.json()["data"]["id"]
+    assert reverse_hf_runner.wait_hf_space_job(job_id, timeout=5.0)
+    final = repo.get("jobs", job_id, OWNER)
+    assert final is not None
+    assert final["state"] == "completed"

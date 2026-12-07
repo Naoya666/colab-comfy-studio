@@ -111,6 +111,20 @@ def _safe_filename(name: str, fallback: str = "output.bin") -> str:
     return cleaned if cleaned and cleaned not in {".", ".."} else fallback
 
 
+def _unique_dest_path(dest_root: Path, filename: str) -> Path:
+    """Return a non-colliding file path under dest_root, incrementing suffix when needed."""
+    base = dest_root / filename
+    if not base.exists():
+        return base
+    stem, suffix = base.stem, base.suffix
+    counter = 1
+    while True:
+        candidate = dest_root / f"{stem}-{counter}{suffix}"
+        if not candidate.exists():
+            return candidate
+        counter += 1
+
+
 def _inspect_output_bytes(blob: bytes) -> dict[str, Any]:
     """Return size, SHA-256, and image dimensions (when blob is a decodable image)."""
     meta: dict[str, Any] = {
@@ -977,9 +991,7 @@ class StudioClient:
             for idx, item in enumerate(files):
                 blob, _ = self.native_view(item["filename"], subfolder=item["subfolder"], file_type=item["type"])
                 fname = _safe_filename(item["filename"], f"native-{idx}.png")
-                target = dest_root / fname
-                if target.exists():
-                    target = dest_root / f"{target.stem}-{idx}{target.suffix}"
+                target = _unique_dest_path(dest_root, fname)
                 target.write_bytes(blob)
                 item["local_path"] = str(target.resolve())
                 item.update(_inspect_output_bytes(blob))
@@ -1353,9 +1365,7 @@ class StudioClient:
                     },
                 )
                 fname = _safe_filename(item["filename"], f"creation-{idx}.png")
-                target = dest_root / fname
-                if target.exists():
-                    target = dest_root / f"{target.stem}-{idx}{target.suffix}"
+                target = _unique_dest_path(dest_root, fname)
                 target.write_bytes(blob)
                 item["local_path"] = str(target.resolve())
                 item.update(_inspect_output_bytes(blob))
@@ -1522,9 +1532,7 @@ class StudioClient:
         saved: list[dict[str, Any]] = []
         for idx, asset in enumerate(outputs):
             fname = _safe_filename(asset.get("filename") or f"{asset['id']}.png")
-            target = dest_root / fname
-            if target.exists():
-                target = dest_root / f"{target.stem}-{idx}{target.suffix}"
+            target = _unique_dest_path(dest_root, fname)
             local_path = self.download_asset(asset["id"], target)
             meta = _inspect_output_bytes(Path(local_path).read_bytes())
             saved.append({**asset, "local_path": local_path, **meta})

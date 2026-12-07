@@ -512,35 +512,19 @@ def _build_weight_entries(
         matched_by_filename = False
         deduped_candidate_ids: list[str] = []
         if model is None and dep.get("status") == "needs_confirmation":
-            ready_cands = [
-                by_id[cid]
-                for cid in (dep.get("candidates") or [])
-                if cid in by_id and by_id[cid].get("state") == "ready"
-            ]
-            if len(ready_cands) == 1:
-                model = ready_cands[0]
+            unique_ready, match_kind = deps._unique_ready_filename_candidate(dep, by_id)
+            if unique_ready is not None and match_kind == "exact_filename":
+                model = unique_ready
                 matched_by_filename = True
-            elif len(ready_cands) > 1:
-                physical_keys = {
-                    (
-                        str(c.get("drive_file_id") or "").strip(),
-                        str(c.get("sha256") or "").strip().lower(),
-                    )
-                    for c in ready_cands
-                }
-                if len(physical_keys) == 1:
-                    drive_id_val, sha_val = next(iter(physical_keys))
-                    if drive_id_val and sha_val:
-                        ref_norm = str(dep.get("reference") or "").replace("\\", "/")
-                        ready_cands.sort(
-                            key=lambda c: (
-                                0 if (c.get("relative_path") or c.get("filename")) == ref_norm else 1,
-                                str(c.get("id") or ""),
-                            )
-                        )
-                        model = ready_cands[0]
-                        matched_by_filename = True
-                        deduped_candidate_ids = [str(c.get("id")) for c in ready_cands if c.get("id")]
+                path_ready = [
+                    by_id[cid]
+                    for cid in (dep.get("candidates") or [])
+                    if cid in by_id
+                    and by_id[cid].get("state") == "ready"
+                    and deps._model_matches_runtime_reference(dep, by_id[cid])
+                ]
+                if len(path_ready) > 1:
+                    deduped_candidate_ids = [str(c.get("id")) for c in path_ready if c.get("id")]
         if (
             model is not None
             and (dep.get("status") == "matched" or matched_by_filename)
@@ -594,6 +578,7 @@ def _build_weight_entries(
                     "model_type": dep.get("model_type"),
                     "reference": dep.get("reference"),
                     "status": dep.get("status"),
+                    **({"match_kind": dep.get("match_kind")} if dep.get("match_kind") else {}),
                     "source_hint": dep.get("source_hint"),
                     "candidates": dep.get("candidates") or [],
                 }

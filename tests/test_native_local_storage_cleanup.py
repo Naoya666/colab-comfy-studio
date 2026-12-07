@@ -978,3 +978,135 @@ async def test_prompt_handoff_protects_until_enqueue_completes_and_queue_errors_
     assert len(res_unknown_q["skipped_active"]) == 1
     assert any("队列状态未知" in w for w in res_unknown_q["warnings"])
     assert ckpt.exists()
+
+
+@pytest.mark.asyncio
+async def test_cleanup_started_before_prompt_enqueue_does_not_delete_newly_enqueued_model(tmp_path, monkeypatch):
+    """P1: cleanup that starts when queue is empty must re-check before unlinking and spare newly enqueued prompts."""
+    import asyncio
+    import sys
+    import threading
+
+    class FakeNotFound(Exception):
+        pass
+
+    def fake_json_response(payload, status=200):
+        return SimpleNamespace(status=status, content_type="application/json", body=json.dumps(payload).encode())
+
+    monkeypatch.setitem(
+        sys.modules,
+        "aiohttp",
+        SimpleNamespace(web=SimpleNamespace(middleware=lambda fn: fn, json_response=fake_json_response, HTTPNotFound=FakeNotFound)),
+    )
+    monkeypatch.setattr(native_models, "RESERVE", 10)
+
+    models_dir = tmp_path / "models"
+    (models_dir / "checkpoints").mkdir(parents=True)
+    data = b"R" * 64
+    ckpt = models_dir / "checkpoints" / "raced.safetensors"
+    ckpt.write_bytes(data)
+
+    (tmp_path / "local-model-config.json").write_text(json.dumps({
+        "channel": "secret-chan",
+        "catalog": [_catalog_row("raced.safetensors", data, drive_id="drv-r")],
+        "drive_auth": {},
+        "tokens": {},
+        "local_auto_cleanup": True,
+        "local_min_free_gb": 20,
+    }))
+
+    routes = {}
+
+    class FakeRoutes:
+        def get(self, path):
+            def dec(fn):
+                routes[("GET", path)] = fn
+                return fn
+            return dec
+
+        def post(self, path):
+            def dec(fn):
+                routes[("POST", path)] = fn
+                return fn
+            return dec
+
+    queue_pending: list = []
+
+    class FakeQueue:
+        def get_current_queue(self):
+            return ([], list(queue_pending))
+
+        def set_flag(self, _name, _value):
+            pass
+
+    server = SimpleNamespace(
+        routes=FakeRoutes(),
+        app=SimpleNamespace(middlewares=[]),
+        prompt_queue=FakeQueue(),
+        port=8188,
+    )
+    folder_paths = SimpleNamespace(
+        models_dir=str(models_dir),
+        folder_names_and_paths={"checkpoints": ([str(models_dir / "checkpoints")], {".safetensors"})},
+        filename_list_cache={"checkpoints": ["raced.safetensors"]},
+        add_model_folder_path=lambda *a, **k: None,
+        get_output_directory=lambda: str(tmp_path / "output"),
+        get_temp_directory=lambda: str(tmp_path / "temp"),
+    )
+
+    installed = native_models.install(server, tmp_path, folder_paths, node_types=None)
+    middleware = server.app.middlewares[0]
+    prompt_body = {"prompt": _ckpt_graph("raced.safetensors")}
+
+    # Pause cleanup right after its initial scan_inventory(), while /prompt runs and enqueues the prompt!
+    scan_entered = threading.Event()
+    allow_delete = threading.Event()
+    orig_scan = installed.scan_inventory
+    paused_once = {"done": False}
+
+    def pausing_scan(*args, **kwargs):
+        res = orig_scan(*args, **kwargs)
+        if kwargs.get("require_verified") and not paused_once["done"]:
+            paused_once["done"] = True
+            scan_entered.set()
+            assert allow_delete.wait(timeout=5), "timed out waiting for /prompt to enqueue"
+        return res
+
+    monkeypatch.setattr(installed, "scan_inventory", pausing_scan)
+
+    cleanup_result: dict = {}
+
+    def run_cleanup():
+        cleanup_result["res"] = installed.cleanup_storage({
+            "models": [{"category": "checkpoints", "name": "raced.safetensors"}],
+            "evict_recoverable_lru": {"all": True},
+        })
+
+    t_clean = threading.Thread(target=run_cleanup)
+    t_clean.start()
+    assert await asyncio.to_thread(scan_entered.wait, 5)
+
+    # While cleanup is mid-flight with a stale empty-queue snapshot, submit /prompt and enqueue into ComfyUI.
+    async def prompt_json():
+        return prompt_body
+
+    async def enqueue_handler(_req):
+        queue_pending.append([1, "prompt-raced", prompt_body["prompt"], {}, ["2"]])
+        return fake_json_response({"prompt_id": "prompt-raced"}, status=200)
+
+    prompt_req = SimpleNamespace(
+        method="POST",
+        path="/prompt",
+        headers={"X-Studio-Model-Channel": "secret-chan"},
+        json=prompt_json,
+    )
+    resp = await middleware(prompt_req, enqueue_handler)
+    assert resp.status == 200
+
+    # Now let cleanup proceed to its deletion phase.
+    allow_delete.set()
+    await asyncio.to_thread(t_clean.join, 5)
+
+    assert ckpt.exists(), "cleanup deleted a model required by a prompt enqueued after cleanup began"
+    assert cleanup_result["res"]["deleted_models_count"] == 0
+    assert len(cleanup_result["res"]["skipped_active"]) == 1
