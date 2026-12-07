@@ -1255,7 +1255,8 @@ def test_native_local_models_inventory_digest_restore_and_5gib_limit(tmp_path, m
     order: list[str] = []
     refreshed = []
 
-    def fake_prepare_one(target, plan, status):
+    def fake_prepare_one(target, plan, status, *, allow_evict=True, **_kwargs):
+        assert allow_evict is False
         order.append(target.name)
         if target.name == "recent.safetensors":
             target.parent.mkdir(parents=True, exist_ok=True)

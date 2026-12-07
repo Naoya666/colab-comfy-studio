@@ -640,3 +640,162 @@ async def test_prepare_studio_records_usage_for_lru(make_local, tmp_path, monkey
     rec = local.usage_records["checkpoints/studio_base.safetensors"]
     assert rec["drive_file_id"] == "drv-studio"
     assert rec["last_used_at"] > 0
+
+
+@pytest.mark.asyncio
+async def test_auto_lru_does_not_evict_same_path_same_size_mismatched_sha256(make_local, tmp_path, monkeypatch):
+    """P1-1: local file with same path & size but different SHA-256 is unique (wild) and must never be evicted."""
+    registered_data = b"A" * 64
+    local_unique_data = b"B" * 64  # exact same size, different SHA-256
+    evictable_data = b"C" * 64
+    dl_data = b"D" * 30
+
+    catalog = [
+        _catalog_row("custom.safetensors", registered_data, drive_id="drv-1"),
+        _catalog_row("evictable.safetensors", evictable_data, drive_id="drv-2"),
+        _catalog_row("incoming.safetensors", dl_data, drive_id=None),
+    ]
+    model_dir = tmp_path / "models"
+    p_unique = _seed_model(model_dir, "custom.safetensors", local_unique_data, mtime=50.0)
+    p_evictable = _seed_model(model_dir, "evictable.safetensors", evictable_data, mtime=200.0)
+
+    def calc_free(_path):
+        used = sum(p.stat().st_size for p in (p_unique, p_evictable) if p.exists())
+        # Initial used=128, base=150 -> free=22; target_free = 50 + 30 = 80 -> deficit=58.
+        return SimpleNamespace(total=300, used=used, free=max(0, 150 - used))
+
+    monkeypatch.setattr(shutil, "disk_usage", calc_free)
+
+    local = make_local(
+        lambda _req: _media(dl_data),
+        catalog,
+        local_auto_cleanup=True,
+        local_min_free_bytes=50,
+    )
+
+    inv = local.scan_inventory()
+    assert inv["wild_models"] == ["checkpoints/custom.safetensors"]
+    assert [m["name"] for m in inv["recoverable_models"]] == ["evictable.safetensors"]
+
+    _, task = local.submit({"prompt": _ckpt_graph("incoming.safetensors")})
+    rows = await task
+    assert rows[0]["state"] == "ready"
+    assert p_unique.exists() and p_unique.read_bytes() == local_unique_data
+    assert not p_evictable.exists()
+
+    # Manual deletion without allow_wild must also reject the mismatched file.
+    with pytest.raises(native_models.ModelError, match="野模型"):
+        local.cleanup_storage({"models": [{"category": "checkpoints", "name": "custom.safetensors"}]})
+    assert p_unique.exists()
+
+
+@pytest.mark.asyncio
+async def test_auto_lru_and_cleanup_protect_queued_stem_matched_lora_in_subdir(make_local, tmp_path, monkeypatch):
+    """P1-2: queued LoraManager extensionless ref 'demo' must protect 'subdir/demo.safetensors'."""
+    lora_data = b"L" * 50
+    idle_data = b"I" * 50
+    dl_data = b"D" * 20
+
+    lora_row = {
+        "model_type": "loras",
+        "filename": "demo.safetensors",
+        "relative_path": "subdir/demo.safetensors",
+        "sha256": hashlib.sha256(lora_data).hexdigest(),
+        "size": len(lora_data),
+        "drive_file_id": "drv-lora",
+        "account": "drive-account",
+    }
+    catalog = [
+        lora_row,
+        _catalog_row("idle.safetensors", idle_data, drive_id=None),
+        _catalog_row("incoming.safetensors", dl_data, drive_id=None),
+    ]
+    model_dir = tmp_path / "models"
+    p_lora = model_dir / "loras" / "subdir" / "demo.safetensors"
+    p_lora.parent.mkdir(parents=True, exist_ok=True)
+    p_lora.write_bytes(lora_data)
+    os.utime(p_lora, (50.0, 50.0))  # oldest on disk
+    p_idle = _seed_model(model_dir, "idle.safetensors", idle_data, mtime=200.0)
+
+    queued_lora_graph = {
+        "1": {
+            "class_type": "Lora Loader (LoraManager)",
+            "inputs": {"text": "<lora:demo:0.8:0.8>"},
+        },
+        "2": {"class_type": "PreviewImage", "inputs": {"images": ["1", 0]}},
+    }
+    pending_entry = [1, "prompt-queued", queued_lora_graph, {}, ["2"]]
+
+    def calc_free(_path):
+        used = sum(p.stat().st_size for p in (p_lora, p_idle) if p.exists())
+        return SimpleNamespace(total=300, used=used, free=max(0, 120 - used))
+
+    monkeypatch.setattr(shutil, "disk_usage", calc_free)
+
+    local = make_local(
+        lambda _req: _media(dl_data),
+        catalog,
+        queue_provider=lambda: ([], [pending_entry]),
+        local_auto_cleanup=True,
+        local_min_free_bytes=40,
+    )
+
+    overview = local.storage_overview()
+    lora_overview = next(r for r in overview["recoverable_models"] if r["name"] == "subdir/demo.safetensors")
+    assert lora_overview["active"] is True
+
+    # Manual cleanup must skip the queued LoRA.
+    res_manual = local.cleanup_storage({"models": [{"category": "loras", "name": "subdir/demo.safetensors"}]})
+    assert len(res_manual["skipped_active"]) == 1
+    assert p_lora.exists()
+
+    # Auto LRU must keep queued subdir LoRA and evict idle checkpoint instead.
+    _, task = local.submit({"prompt": _ckpt_graph("incoming.safetensors")})
+    rows = await task
+    assert rows[0]["state"] == "ready"
+    assert p_lora.exists()
+    assert not p_idle.exists()
+
+
+def test_cleanup_storage_validates_all_params_before_deleting_any_files(make_local, tmp_path):
+    """P2-1: invalid target_free_gb must reject before deleting partials, temp, hf cache, or models."""
+    rec_data = b"r" * 40
+    catalog = [_catalog_row("rec.safetensors", rec_data, drive_id="drv-1")]
+    model_dir = tmp_path / "models"
+    p_rec = _seed_model(model_dir, "rec.safetensors", rec_data, mtime=100.0)
+
+    p_partial = tmp_path / "model-transfers" / "stale.partial"
+    p_partial.parent.mkdir(parents=True, exist_ok=True)
+    p_partial.write_bytes(b"p" * 20)
+
+    temp_dir = tmp_path / "temp"
+    temp_dir.mkdir()
+    p_temp = temp_dir / "preview.png"
+    p_temp.write_bytes(b"t" * 16)
+
+    hf_dir = tmp_path / "hf_cache"
+    p_hf = hf_dir / "hub" / "blob1"
+    p_hf.parent.mkdir(parents=True, exist_ok=True)
+    p_hf.write_bytes(b"h" * 16)
+
+    local = make_local(
+        lambda _req: _media(b""),
+        catalog,
+        queue_provider=lambda: ([], []),
+        temp_dir=temp_dir,
+        hf_cache_dir=hf_dir,
+    )
+
+    for bad_gb in (-1, 0, 1001, True, float("nan"), "not-a-number"):
+        with pytest.raises(native_models.ModelError):
+            local.cleanup_storage({
+                "models": [{"category": "checkpoints", "name": "rec.safetensors"}],
+                "clean_partials": True,
+                "clean_comfy_temp": True,
+                "clean_hf_cache": True,
+                "evict_recoverable_lru": {"target_free_gb": bad_gb},
+            })
+        assert p_rec.exists()
+        assert p_partial.exists()
+        assert p_temp.exists()
+        assert p_hf.exists()

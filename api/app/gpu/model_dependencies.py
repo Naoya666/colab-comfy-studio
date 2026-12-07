@@ -1040,38 +1040,75 @@ def _normalize_inspect_payload(payload):
     return normalized, fmt, node_count, warnings
 
 
+def _model_registered_paths(model):
+    paths = set()
+    rel = str(model.get("relative_path") or model.get("filename") or "").strip().replace("\\", "/").lstrip("/")
+    if rel:
+        paths.add(rel)
+    legacy = model.get("legacy_target")
+    if legacy and not model.get("relative_path"):
+        split = split_target_path(str(legacy))
+        model_type = _DIRECTORY_ALIASES.get(model.get("model_type"), model.get("model_type"))
+        if split and split[0] == model_type and split[1]:
+            paths.add(split[1])
+    if model.get("drive_file_id") and model.get("filename"):
+        paths.add(f"{model['drive_file_id']}-{model['filename']}")
+    return paths
+
+
+def _model_matches_runtime_reference(dep, model):
+    ref = str(dep.get("reference") or "").strip().replace("\\", "/").lstrip("/")
+    if not ref:
+        return False
+    paths = _model_registered_paths(model)
+    if ref in paths:
+        return True
+    if not (dep.get("embedding") or dep.get("match_stem")):
+        return False
+    ref_stem = _strip_weight_ext(ref)
+    if any(_strip_weight_ext(p) == ref_stem for p in paths):
+        return True
+    if dep.get("match_stem") and "/" not in ref_stem:
+        if any(_strip_weight_ext(PurePosixPath(p).name) == ref_stem for p in paths):
+            return True
+    return False
+
+
 def _unique_ready_filename_candidate(dep, by_id):
-    """Return a single unambiguous ready model for a filename/stem match, deduplicating physical copies."""
+    """Return ``(model_or_none, match_kind_or_none)`` for a runtime-compatible filename/stem match."""
     if dep.get("status") != "needs_confirmation":
-        return None, False
+        return None, None
     ready_cands = [
         by_id[cid]
         for cid in (dep.get("candidates") or ())
         if cid in by_id and by_id[cid].get("state") == "ready"
     ]
     if not ready_cands:
-        return None, False
-    if len(ready_cands) == 1:
-        return ready_cands[0], False
+        return None, None
+    path_ready = [c for c in ready_cands if _model_matches_runtime_reference(dep, c)]
+    if not path_ready:
+        return None, "path_mismatch"
+    if len(path_ready) == 1:
+        return path_ready[0], "exact_filename"
     physical_keys = {
         (
             str(c.get("drive_file_id") or "").strip(),
             str(c.get("sha256") or "").strip().lower(),
         )
-        for c in ready_cands
+        for c in path_ready
     }
     if len(physical_keys) == 1:
         drive_id_val, sha_val = next(iter(physical_keys))
         if drive_id_val and sha_val:
             ref_norm = str(dep.get("reference") or "").replace("\\", "/")
-            ready_cands.sort(
+            path_ready.sort(
                 key=lambda c: (
                     0 if (c.get("relative_path") or c.get("filename")) == ref_norm else 1,
                     str(c.get("id") or ""),
                 )
             )
-            return ready_cands[0], False
-    return None, True
+            return path_ready[0], "exact_filename"
+    return None, "ambiguous_filename"
 
 
 def _extract_civitai_air_hints(normalized):
@@ -1265,17 +1302,18 @@ def inspect_workflow(payload, models, *, node_types=None):
         if dep["status"] == "matched":
             dep["match_kind"] = "identity"
         elif dep["status"] == "needs_confirmation":
-            unique_ready, is_ambiguous = _unique_ready_filename_candidate(dep, by_id)
+            unique_ready, match_kind = _unique_ready_filename_candidate(dep, by_id)
             if unique_ready is not None:
-                dep["match_kind"] = "exact_filename"
+                dep["match_kind"] = match_kind or "exact_filename"
                 dep["resolved_candidate"] = {
                     "id": unique_ready.get("id"),
                     "filename": unique_ready.get("filename"),
+                    "relative_path": unique_ready.get("relative_path") or unique_ready.get("filename"),
                     "model_type": unique_ready.get("model_type"),
                     "size": unique_ready.get("size"),
                 }
-            elif is_ambiguous:
-                dep["match_kind"] = "ambiguous_filename"
+            elif match_kind:
+                dep["match_kind"] = match_kind
     _attach_civitai_air_hints(matched, air_hints)
     in_progress_states = {"pending", "resolving", "downloading", "verifying", "uploading"}
     ready_count = sum(1 for d in matched if d["status"] == "matched")

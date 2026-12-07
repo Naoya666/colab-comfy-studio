@@ -178,7 +178,7 @@ def test_native_local_models_external_first_and_lazy_drive(tmp_path: Path, monke
         calls.append("drive_token")
         return "tok"
 
-    def fake_transfer(url, dst, pl, update, *, drive_token=None, persist_provenance=False):
+    def fake_transfer(url, dst, pl, update, *, drive_token=None, persist_provenance=False, **_kwargs):
         calls.append("drive" if drive_token else "external")
         dst.parent.mkdir(parents=True, exist_ok=True)
         dst.write_bytes(raw)
@@ -212,7 +212,7 @@ def test_native_local_models_external_first_falls_back_to_drive(tmp_path: Path, 
 
     monkeypatch.setattr(local, "drive_token", lambda _a: "tok")
 
-    def fake_transfer(url, dst, pl, update, *, drive_token=None, persist_provenance=False):
+    def fake_transfer(url, dst, pl, update, *, drive_token=None, persist_provenance=False, **_kwargs):
         if not drive_token:
             calls.append("external_fail")
             raise ModelError("来源限流，请稍后重试（HTTP 429）")
@@ -246,7 +246,7 @@ def test_native_local_models_disk_space_error_does_not_fallback(tmp_path: Path, 
     calls: list[str] = []
     monkeypatch.setattr(local, "drive_token", lambda _a: calls.append("drive_token") or "tok")
 
-    def fake_transfer(url, dst, pl, update, *, drive_token=None, persist_provenance=False):
+    def fake_transfer(url, dst, pl, update, *, drive_token=None, persist_provenance=False, **_kwargs):
         calls.append("drive" if drive_token else "external")
         raise native_models.DiskSpaceError()
 
@@ -287,7 +287,7 @@ def test_native_local_models_hot_modify_in_flight_keeps_snapshot_pending_uses_ne
     allow_finish_first = threading.Event()
     sources_used: dict[str, str] = {}
 
-    def fake_transfer(url, dst, pl, update, *, drive_token=None, persist_provenance=False):
+    def fake_transfer(url, dst, pl, update, *, drive_token=None, persist_provenance=False, **_kwargs):
         if dst == t1:
             started_first.set()
             allow_finish_first.wait(timeout=5)

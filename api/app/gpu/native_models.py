@@ -8,6 +8,7 @@ import hashlib
 import hmac
 import json
 import logging
+import math
 import os
 import re
 import shutil
@@ -560,9 +561,90 @@ class LocalModels:
         except Exception:
             pass
 
+    def _check_url_provenance(self, fpath: Path, stamp: tuple, expected_url: str | None) -> bool:
+        if not isinstance(expected_url, str) or not expected_url:
+            return False
+        with self._state_lock:
+            known = self.hashes.get(fpath)
+        if known and known[0] == stamp and known[2]:
+            if known[2] == expected_url:
+                return True
+            known_san = self._sanitize_source(known[2])
+            exp_san = self._sanitize_source(expected_url)
+            if known_san and exp_san and known_san.get("download_url") == exp_san.get("download_url"):
+                return True
+        key = hashlib.sha256(str(fpath).encode()).hexdigest()
+        try:
+            record = json.loads((self.partials / (key + ".json")).read_text())
+            if record.get("stamp") == list(stamp) and record.get("digest") == hashlib.sha256(expected_url.encode()).hexdigest():
+                return True
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+        return False
+
+    def _local_matches_record(
+        self,
+        fpath: Path,
+        stamp: tuple,
+        *,
+        expected_size,
+        expected_sha256,
+        expected_md5,
+        expected_url: str | None,
+        has_drive: bool,
+        allow_unhashed_drive: bool,
+    ) -> tuple[bool, bool, bool]:
+        """Verify local file content matches a catalog/usage record.
+
+        Returns ``(matched, strongly_verified, hash_cache_dirty)``.
+        """
+        actual_size = stamp[2]
+        if isinstance(expected_size, int) and not isinstance(expected_size, bool) and expected_size > 0:
+            if actual_size != expected_size:
+                return False, False, False
+
+        exp_sha = expected_sha256.lower() if isinstance(expected_sha256, str) and expected_sha256.strip() else None
+        exp_md5 = expected_md5.lower() if isinstance(expected_md5, str) and expected_md5.strip() else None
+        cache_dirty = False
+
+        if exp_sha or exp_md5:
+            with self._state_lock:
+                known = self.hashes.get(fpath)
+            need_compute = (
+                not known
+                or known[0] != stamp
+                or (exp_sha is not None and not known[1])
+                or (exp_md5 is not None and not known[3])
+            )
+            if need_compute:
+                try:
+                    sha, md5 = self.file_hashes(fpath)
+                    if self.stamp(fpath) != stamp:
+                        return False, False, False
+                except OSError:
+                    return False, False, False
+                prev_url = known[2] if (known and known[0] == stamp) else None
+                known = (stamp, sha, prev_url, md5)
+                with self._state_lock:
+                    self.hashes[fpath] = known
+                cache_dirty = True
+            if exp_sha is not None and (known[1] or "").lower() != exp_sha:
+                return False, False, cache_dirty
+            if exp_md5 is not None and (known[3] or "").lower() != exp_md5:
+                return False, False, cache_dirty
+            return True, True, cache_dirty
+
+        if expected_url and self._check_url_provenance(fpath, stamp, expected_url):
+            return True, True, False
+
+        if has_drive and allow_unhashed_drive:
+            return True, False, False
+
+        return False, False, False
+
     def scan_inventory(self) -> dict:
         """Scan local SSD models into catalog/source-backed recoverable_models vs wild_models."""
-        catalog_index: dict[tuple[str, str], dict] = {}
+        catalog_index: dict[tuple[str, str], list[dict]] = defaultdict(list)
         for row in self.catalog:
             if not isinstance(row, dict):
                 continue
@@ -571,15 +653,16 @@ class LocalModels:
             except (KeyError, ModelError, TypeError):
                 continue
             for p in paths:
-                catalog_index.setdefault((row_cat, p), row)
+                catalog_index[(row_cat, p)].append(row)
             if row.get("drive_file_id") and row.get("filename"):
-                catalog_index.setdefault((row_cat, f"{row['drive_file_id']}-{row['filename']}"), row)
+                catalog_index[(row_cat, f"{row['drive_file_id']}-{row['filename']}")].append(row)
 
         with self._state_lock:
             usage_copy = dict(self.usage_records)
 
         recoverable: list[dict] = []
         wild: list[str] = []
+        hash_cache_dirty = False
         valid_categories = set(deps.directories().keys())
         if self.model_dir.is_dir() and not self.model_dir.is_symlink():
             for dirpath, dirnames, filenames in os.walk(self.model_dir, followlinks=False):
@@ -607,8 +690,9 @@ class LocalModels:
                         continue
                     if stat.st_size <= 0:
                         continue
+                    stamp = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
                     rel_key = f"{category}/{name}"
-                    cat_row = catalog_index.get((category, name))
+                    cat_rows = catalog_index.get((category, name)) or []
                     usage = usage_copy.get(rel_key)
                     drive_file_id = None
                     account = None
@@ -616,25 +700,71 @@ class LocalModels:
                     sha256 = None
                     md5 = None
                     size = stat.st_size
-                    if cat_row is not None:
-                        drive_file_id = cat_row.get("drive_file_id")
-                        account = cat_row.get("account")
+                    matched_record = False
+
+                    for cat_row in cat_rows:
+                        c_drive = cat_row.get("drive_file_id")
+                        c_account = cat_row.get("account")
                         src = cat_row.get("source") if isinstance(cat_row.get("source"), dict) else None
-                        if src:
-                            sanitized_source = self._sanitize_source(src.get("download_url"), src.get("kind"))
-                        sha256 = cat_row.get("sha256") or (usage or {}).get("sha256")
-                        md5 = cat_row.get("md5") or (usage or {}).get("md5")
-                        size = cat_row.get("size") or stat.st_size
-                    if not drive_file_id and not sanitized_source and usage is not None:
-                        drive_file_id = usage.get("drive_file_id")
-                        account = usage.get("account")
+                        raw_url = src.get("download_url") if src else None
+                        c_sanitized = self._sanitize_source(raw_url, src.get("kind")) if src else None
+                        if not c_drive and not c_sanitized:
+                            continue
+                        c_sha = cat_row.get("sha256")
+                        c_md5 = cat_row.get("md5")
+                        c_size = cat_row.get("size")
+                        ok, _, dirty = self._local_matches_record(
+                            fpath,
+                            stamp,
+                            expected_size=c_size,
+                            expected_sha256=c_sha,
+                            expected_md5=c_md5,
+                            expected_url=raw_url,
+                            has_drive=bool(c_drive),
+                            allow_unhashed_drive=True,
+                        )
+                        hash_cache_dirty = hash_cache_dirty or dirty
+                        if ok:
+                            drive_file_id = c_drive
+                            account = c_account
+                            sanitized_source = c_sanitized
+                            sha256 = c_sha
+                            md5 = c_md5
+                            size = c_size or stat.st_size
+                            matched_record = True
+                            break
+
+                    if not matched_record and usage is not None:
+                        u_drive = usage.get("drive_file_id")
+                        u_account = usage.get("account")
                         usrc = usage.get("source") if isinstance(usage.get("source"), dict) else None
-                        if usrc:
-                            sanitized_source = self._sanitize_source(usrc.get("download_url"), usrc.get("kind"))
-                        sha256 = sha256 or usage.get("sha256")
-                        md5 = md5 or usage.get("md5")
-                        size = usage.get("size") or size
-                    if not drive_file_id and not sanitized_source:
+                        u_raw_url = usrc.get("download_url") if usrc else None
+                        u_sanitized = self._sanitize_source(u_raw_url, usrc.get("kind")) if usrc else None
+                        if u_drive or u_sanitized:
+                            u_sha = usage.get("sha256")
+                            u_md5 = usage.get("md5")
+                            u_size = usage.get("size")
+                            ok, _, dirty = self._local_matches_record(
+                                fpath,
+                                stamp,
+                                expected_size=u_size,
+                                expected_sha256=u_sha,
+                                expected_md5=u_md5,
+                                expected_url=u_raw_url,
+                                has_drive=bool(u_drive),
+                                allow_unhashed_drive=True,
+                            )
+                            hash_cache_dirty = hash_cache_dirty or dirty
+                            if ok:
+                                drive_file_id = u_drive
+                                account = u_account
+                                sanitized_source = u_sanitized
+                                sha256 = u_sha
+                                md5 = u_md5
+                                size = u_size or stat.st_size
+                                matched_record = True
+
+                    if not matched_record:
                         wild.append(rel_key)
                         continue
                     last_used = float((usage or {}).get("last_used_at") or round(stat.st_mtime, 3))
@@ -655,6 +785,9 @@ class LocalModels:
                     if sanitized_source:
                         entry["source"] = sanitized_source
                     recoverable.append(entry)
+
+        if hash_cache_dirty:
+            self._save_hash_cache()
 
         recoverable.sort(key=lambda item: (-float(item.get("last_used_at") or 0.0), item["category"], item["name"]))
         wild = sorted(set(wild))
@@ -1069,6 +1202,79 @@ class LocalModels:
                     list(pending) if isinstance(pending, (list, tuple)) else [], True)
         return [], [], False
 
+    def _resolve_dep_protected_paths(self, dep: dict) -> set[Path]:
+        """Resolve all local file paths that a runtime dependency may load (including stem/subdir matches)."""
+        category = category_for(dep["category"])
+        raw_name = dep["name"]
+        protected = set(self._resolve_model_candidates(category, raw_name))
+        stem_match = bool(dep.get("embedding") or dep.get("match_stem"))
+        match_stem_only = bool(dep.get("match_stem"))
+        if not stem_match:
+            return protected
+
+        try:
+            rel_name = relative_path(raw_name)
+        except ModelError:
+            return protected
+        name_stem = deps._strip_weight_ext(rel_name)
+        if not rel_name.lower().endswith(deps._STEM_WEIGHT_EXTS):
+            for suffix in (".safetensors", ".pt", ".bin", ".ckpt"):
+                protected.update(self._resolve_model_candidates(category, rel_name + suffix))
+
+        for row in self.catalog:
+            if not isinstance(row, dict):
+                continue
+            try:
+                row_cat, row_paths = registered_paths(row)
+            except (KeyError, ModelError, TypeError):
+                continue
+            if row_cat != category:
+                continue
+            for p in row_paths:
+                if (
+                    p == rel_name
+                    or deps._strip_weight_ext(p) == name_stem
+                    or (match_stem_only and "/" not in name_stem and deps._strip_weight_ext(Path(p).name) == name_stem)
+                ):
+                    protected.update(self._resolve_model_candidates(category, p))
+
+        dmap = deps.directories()
+        if category in dmap and self.model_dir.is_dir() and not self.model_dir.is_symlink():
+            directories = [dmap[category], *(alias for alias, canonical in ALIASES.items() if canonical == category)]
+            for directory in directories:
+                base_dir = self.model_dir / directory
+                if not base_dir.is_dir() or base_dir.is_symlink():
+                    continue
+                try:
+                    for dirpath, dirnames, filenames in os.walk(base_dir, followlinks=False):
+                        cur = Path(dirpath)
+                        dirnames[:] = [
+                            d for d in dirnames
+                            if not d.startswith(".") and not (cur / d).is_symlink()
+                        ]
+                        for fname in filenames:
+                            if fname.startswith(".") or fname.endswith((".partial", ".tmp")):
+                                continue
+                            fpath = cur / fname
+                            if fpath.is_symlink():
+                                continue
+                            try:
+                                rel_p = fpath.relative_to(base_dir).as_posix()
+                            except ValueError:
+                                continue
+                            if (
+                                rel_p == rel_name
+                                or deps._strip_weight_ext(rel_p) == name_stem
+                                or (match_stem_only and "/" not in name_stem and deps._strip_weight_ext(fname) == name_stem)
+                            ):
+                                try:
+                                    protected.add(self.target(category, rel_p, directory=directory))
+                                except ModelError:
+                                    continue
+                except OSError:
+                    continue
+        return protected
+
     def _active_model_paths(self, extra_protected: set[Path] | None = None) -> tuple[set[Path], int, int, bool]:
         """Return (protected_paths, queue_running_count, queue_pending_count, queue_known)."""
         protected: set[Path] = set(extra_protected or ())
@@ -1089,8 +1295,7 @@ class LocalModels:
                 continue
             try:
                 for dep in dependencies({"prompt": prompt_graph}, [], node_types=self.node_types):
-                    for candidate in self._resolve_model_candidates(dep["category"], dep["name"]):
-                        protected.add(candidate)
+                    protected.update(self._resolve_dep_protected_paths(dep))
             except Exception:
                 continue
         return protected, len(running), len(pending), queue_known
@@ -1308,6 +1513,27 @@ class LocalModels:
                     except OSError:
                         pass
             try:
+                if self.model_dir.is_symlink() or path.is_symlink() or not path.is_file():
+                    continue
+                cur_stamp = self.stamp(path)
+            except OSError:
+                continue
+            src = item.get("source") if isinstance(item.get("source"), dict) else None
+            matched, strongly_verified, dirty = self._local_matches_record(
+                path,
+                cur_stamp,
+                expected_size=item.get("size"),
+                expected_sha256=item.get("sha256"),
+                expected_md5=item.get("md5"),
+                expected_url=src.get("download_url") if src else None,
+                has_drive=bool(item.get("drive_file_id")),
+                allow_unhashed_drive=False,
+            )
+            if dirty:
+                self._save_hash_cache()
+            if not matched or not strongly_verified:
+                continue
+            try:
                 removed_bytes = self._delete_model_file(path, category=item["category"], name=item["name"])
             except (ModelError, OSError):
                 continue
@@ -1513,6 +1739,32 @@ class LocalModels:
         if not any((raw_models, evict_lru, clean_partials, clean_comfy_temp, clean_hf_cache)):
             raise ModelError("请至少选择一项需要清理的内容")
 
+        parsed_models: list[tuple[str, str]] = []
+        if raw_models:
+            for entry in raw_models:
+                if not isinstance(entry, dict) or not entry.get("category") or not entry.get("name"):
+                    raise ModelError("每个待删除模型必须提供 category 与 name")
+                parsed_models.append((category_for(str(entry["category"])), relative_path(str(entry["name"]))))
+
+        evict_all = False
+        evict_target_free: int | None = None
+        if evict_lru is not None:
+            evict_all = evict_lru.get("all") is True
+            if not evict_all:
+                raw_gb = evict_lru.get("target_free_gb")
+                if raw_gb is None:
+                    target_gb = float(self.min_free_gb)
+                else:
+                    if isinstance(raw_gb, bool):
+                        raise ModelError("target_free_gb 必须是数字")
+                    try:
+                        target_gb = float(raw_gb)
+                    except (TypeError, ValueError):
+                        raise ModelError("target_free_gb 必须是数字") from None
+                    if not math.isfinite(target_gb) or target_gb <= 0 or target_gb > 1000:
+                        raise ModelError("target_free_gb 必须在 (0, 1000] 之间")
+                evict_target_free = int(target_gb * 1024**3)
+
         with self._evict_lock:
             disk_free_before = int(shutil.disk_usage(self.partials).free)
             with self._state_lock:
@@ -1526,16 +1778,12 @@ class LocalModels:
             temp_deleted = 0
             hf_deleted = 0
 
-            if raw_models:
+            requested: list[tuple[str, str, Path, bool]] = []
+            if parsed_models:
                 inv = self.scan_inventory()
                 wild_set = set(inv.get("wild_models") or [])
-                requested: list[tuple[str, str, Path, bool]] = []
                 seen_paths: set[Path] = set()
-                for entry in raw_models:
-                    if not isinstance(entry, dict) or not entry.get("category") or not entry.get("name"):
-                        raise ModelError("每个待删除模型必须提供 category 与 name")
-                    cat = category_for(str(entry["category"]))
-                    name = relative_path(str(entry["name"]))
+                for cat, name in parsed_models:
                     path = self._existing_model_path(cat, name)
                     if path is None or path in seen_paths:
                         continue
@@ -1545,14 +1793,14 @@ class LocalModels:
                         raise ModelError(f"模型 {cat}/{name} 未登记在模型库（野模型），删除后无法自动恢复，请勾选确认后重试")
                     requested.append((cat, name, path, is_wild))
 
-                for cat, name, path, is_wild in requested:
-                    if path in active_protected:
-                        skipped_active.append({"category": cat, "name": name, "reason": "正在下载或被当前任务占用"})
-                        continue
-                    removed = self._delete_model_file(path, category=cat, name=name)
-                    if removed > 0:
-                        freed_estimated += removed
-                        deleted_models.append({"category": cat, "name": name, "size": removed, "wild": is_wild})
+            for cat, name, path, is_wild in requested:
+                if path in active_protected:
+                    skipped_active.append({"category": cat, "name": name, "reason": "正在下载或被当前任务占用"})
+                    continue
+                removed = self._delete_model_file(path, category=cat, name=name)
+                if removed > 0:
+                    freed_estimated += removed
+                    deleted_models.append({"category": cat, "name": name, "size": removed, "wild": is_wild})
 
             if clean_partials:
                 partials_deleted, p_freed = self._clean_orphan_partials()
@@ -1572,29 +1820,14 @@ class LocalModels:
                     freed_estimated += h_freed
 
             if evict_lru is not None:
-                evict_all = evict_lru.get("all") is True
-                target_free = None
                 deficit = None
-                if not evict_all:
-                    raw_gb = evict_lru.get("target_free_gb")
-                    if raw_gb is None:
-                        target_gb = float(self.min_free_gb)
-                    else:
-                        if isinstance(raw_gb, bool):
-                            raise ModelError("target_free_gb 必须是数字")
-                        try:
-                            target_gb = float(raw_gb)
-                        except (TypeError, ValueError):
-                            raise ModelError("target_free_gb 必须是数字") from None
-                        if target_gb <= 0 or target_gb > 1000:
-                            raise ModelError("target_free_gb 必须在 (0, 1000] 之间")
-                    target_free = int(target_gb * 1024**3)
+                if not evict_all and evict_target_free is not None:
                     cur_free = int(shutil.disk_usage(self.partials).free)
-                    deficit = max(0, target_free - (cur_free - other_reserved))
+                    deficit = max(0, evict_target_free - (cur_free - other_reserved))
                 if evict_all or (deficit is not None and deficit > 0):
                     evicted_rows, lru_freed = self._evict_recoverable_lru_locked(
                         deficit=deficit,
-                        target_free=target_free,
+                        target_free=evict_target_free,
                         other_reserved=other_reserved,
                         protected=active_protected,
                         evict_all=evict_all,
@@ -2856,7 +3089,7 @@ def install(server, root, folder_paths, node_types):
                 try:
                     for dep in dependencies(body, data.get("dependencies", []), visual=False,
                                             trusted=data.get("reviewed") is True, node_types=node_types):
-                        handoff_set.update(local._resolve_model_candidates(dep["category"], dep["name"]))
+                        handoff_set.update(local._resolve_dep_protected_paths(dep))
                 except Exception:
                     pass
                 if handoff_set:

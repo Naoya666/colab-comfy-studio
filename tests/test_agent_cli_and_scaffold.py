@@ -2074,3 +2074,146 @@ def test_cli_ergonomics_summary_events_nl_output_meta_aliases_sync_local_and_bat
     assert w_res["models"][0]["id"] == "m-active"
 
     http_client.close()
+
+
+def test_model_inspect_different_subdirectory_same_filename_not_marked_ready():
+    """P2-2: alpha/demo.safetensors must NOT be reported ready when library only has beta/demo.safetensors."""
+    from app.gpu import model_dependencies as deps
+
+    models = [
+        {
+            "id": "m-beta-ckpt",
+            "filename": "demo.safetensors",
+            "relative_path": "beta/demo.safetensors",
+            "model_type": "checkpoints",
+            "state": "ready",
+            "sha256": SAMPLE_SHA,
+            "size": 1024,
+            "drive_file_id": SAMPLE_DRIVE_ID,
+        },
+        {
+            "id": "m-sub-lora",
+            "filename": "my_style.safetensors",
+            "relative_path": "beta/my_style.safetensors",
+            "model_type": "loras",
+            "state": "ready",
+            "sha256": "e" * 64,
+            "size": 512,
+            "drive_file_id": "1EeEeEeEeEeEeEeEeEeEeEeEeEeEeEeEe",
+        },
+    ]
+
+    # Different subdirectory for regular checkpoint -> NOT ready (path_mismatch).
+    wf_mismatch = {
+        "1": {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": "alpha/demo.safetensors"}},
+    }
+    res_mismatch = deps.inspect_workflow(wf_mismatch, models)
+    assert res_mismatch["models_ready"] is False
+    assert res_mismatch["models_ready_by_filename"] is False
+    assert res_mismatch["summary"]["ready_by_filename"] == 0
+    dep0 = res_mismatch["dependencies"][0]
+    assert dep0["status"] == "needs_confirmation"
+    assert dep0["candidates"] == ["m-beta-ckpt"]
+    assert dep0["match_kind"] == "path_mismatch"
+
+    # Exact subdirectory match -> ready.
+    wf_match = {
+        "1": {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": "beta/demo.safetensors"}},
+    }
+    res_match = deps.inspect_workflow(wf_match, models)
+    assert res_match["models_ready"] is True
+    assert res_match["dependencies"][0]["match_kind"] == "exact_filename"
+
+    # LoraManager bare stem 'my_style' matches 'beta/my_style.safetensors' (matches runtime plan()),
+    # while explicit subdir 'alpha/my_style' does NOT match 'beta/my_style.safetensors'.
+    wf_lora_bare = {
+        "1": {"class_type": "Lora Loader (LoraManager)", "inputs": {"text": "<lora:my_style:0.8:0.8>"}},
+    }
+    res_lora_bare = deps.inspect_workflow(wf_lora_bare, models)
+    assert res_lora_bare["models_ready"] is True
+    assert res_lora_bare["dependencies"][0]["match_kind"] == "exact_filename"
+
+    wf_lora_wrong_dir = {
+        "1": {"class_type": "Lora Loader (LoraManager)", "inputs": {"text": "<lora:alpha/my_style:0.8:0.8>"}},
+    }
+    res_lora_wrong_dir = deps.inspect_workflow(wf_lora_wrong_dir, models)
+    assert res_lora_wrong_dir["models_ready"] is False
+    assert res_lora_wrong_dir["dependencies"][0]["match_kind"] == "path_mismatch"
+
+
+def test_cli_batch_models_add_partial_failure_sets_all_ready_false_and_nonzero_exit(capsys):
+    """P2-3: partial batch ingestion failure must set all_ready=False and return exit code 1."""
+    import httpx
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/api/gpu/model-library/resolve" and request.method == "POST":
+            url = json.loads(request.content)["url"]
+            if "bad" in url:
+                return httpx.Response(422, json={"data": None, "error": {"code": "RESOLVE_FAILED", "message": "无法解析 URL"}})
+            return httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "files": [
+                            {
+                                "filename": "good.safetensors",
+                                "download_url": url,
+                                "source_url": url,
+                                "source": "huggingface",
+                                "model_type": "loras",
+                            }
+                        ]
+                    },
+                    "error": None,
+                },
+            )
+        if path == "/api/gpu/model-library" and request.method == "POST":
+            return httpx.Response(201, json={"data": {"id": "mod-good", "state": "pending", "filename": "good.safetensors"}, "error": None})
+        if path == "/api/gpu/model-library/mod-good/prepare" and request.method == "POST":
+            return httpx.Response(202, json={"data": {"id": "task-good", "model_id": "mod-good", "state": "pending"}, "error": None})
+        if path == "/api/gpu/model-library/tasks" and request.method == "GET":
+            return httpx.Response(200, json={"data": [], "error": None})
+        if path == "/api/gpu/model-library/mod-good" and request.method == "GET":
+            return httpx.Response(200, json={"data": {"id": "mod-good", "state": "ready", "filename": "good.safetensors"}, "error": None})
+        return httpx.Response(404, json={"error": f"unhandled {request.method} {path}"})
+
+    http_client = httpx.Client(base_url="https://studio.test", transport=httpx.MockTransport(handler))
+    studio = StudioClient("https://studio.test", "tok", client=http_client)
+    orig_wait = studio.wait_library_models
+    studio.wait_library_models = lambda ids, **kw: orig_wait(ids, **{**kw, "poll_interval": 0.0})
+
+    try:
+        # 1 bad + 1 good with --wait -> failed=1, all_ready=False, exit code=1
+        code = cli_main(
+            ["models", "add", "--type", "loras", "--url", "https://hf.co/bad.safetensors", "--url", "https://hf.co/good.safetensors", "--wait"],
+            client=studio,
+        )
+        out = json.loads(capsys.readouterr().out)
+        assert code == 1
+        assert out["summary"]["total"] == 2
+        assert out["summary"]["submitted"] == 1
+        assert out["summary"]["failed"] == 1
+        assert out["summary"]["all_ready"] is False
+
+        # All failed with --wait -> failed=2, all_ready=False, exit code=1
+        code_all_bad = cli_main(
+            ["models", "add", "--type", "loras", "--url", "https://hf.co/bad1.safetensors", "--url", "https://hf.co/bad2.safetensors", "--wait"],
+            client=studio,
+        )
+        out_all_bad = json.loads(capsys.readouterr().out)
+        assert code_all_bad == 1
+        assert out_all_bad["summary"]["failed"] == 2
+        assert out_all_bad["summary"]["all_ready"] is False
+
+        # Partial failure without --wait -> failed=1, exit code=1
+        code_no_wait = cli_main(
+            ["models", "add", "--type", "loras", "--url", "https://hf.co/bad.safetensors", "--url", "https://hf.co/good.safetensors"],
+            client=studio,
+        )
+        out_no_wait = json.loads(capsys.readouterr().out)
+        assert code_no_wait == 1
+        assert out_no_wait["summary"]["failed"] == 1
+        assert "all_ready" not in out_no_wait["summary"]
+    finally:
+        http_client.close()

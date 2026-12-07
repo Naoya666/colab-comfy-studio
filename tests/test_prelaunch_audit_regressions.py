@@ -697,14 +697,14 @@ async def test_audit_fix1_concurrent_prepare_studio_and_prepare_do_not_deadlock(
 
     orig_prepare_one = local.prepare_one
 
-    def traced_prepare_one(target, plan, status):
+    def traced_prepare_one(target, plan, status, **kwargs):
         nonlocal active_sections, max_overlap
         with overlap_lock:
             active_sections += 1
             max_overlap = max(max_overlap, active_sections)
         order_a.append("native_start")
         try:
-            return orig_prepare_one(target, plan, status)
+            return orig_prepare_one(target, plan, status, **kwargs)
         finally:
             order_a.append("native_end")
             with overlap_lock:
@@ -735,11 +735,11 @@ async def test_audit_fix1_concurrent_prepare_studio_and_prepare_do_not_deadlock(
     native_release = threading.Event()
     order_b: list[str] = []
 
-    def blocking_prepare_one(target, plan, status):
+    def blocking_prepare_one(target, plan, status, **kwargs):
         order_b.append("native_start")
         native_entered.set()
         assert native_release.wait(5), "event loop deadlocked waiting for native_release"
-        res = orig_prepare_one(target, plan, status)
+        res = orig_prepare_one(target, plan, status, **kwargs)
         order_b.append("native_end")
         return res
 

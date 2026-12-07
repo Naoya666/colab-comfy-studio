@@ -767,15 +767,24 @@ def _cmd_models(client: StudioClient, args: argparse.Namespace) -> Any:
                     {
                         "id": by_id[cid].get("id"),
                         "filename": by_id[cid].get("filename"),
+                        "relative_path": by_id[cid].get("relative_path") or by_id[cid].get("filename"),
                         "model_type": by_id[cid].get("model_type"),
                         "size": by_id[cid].get("size"),
                     }
                     for cid in dep["candidates"]
                     if cid in by_id and by_id[cid].get("state") == "ready"
                 ]
+                mk = dep.get("match_kind")
+                if ready_cands and (mk == "exact_filename" or (mk is None and len(ready_cands) == 1)):
+                    exact_ready.append({**dep, "match_kind": mk or "exact_filename", "matched_library_models": ready_cands})
+                    continue
                 if ready_cands:
-                    mk = dep.get("match_kind") or ("exact_filename" if len(ready_cands) == 1 else "filename")
-                    exact_ready.append({**dep, "match_kind": mk, "matched_library_models": ready_cands})
+                    enriched_cand = {**dep, "matched_library_models": ready_cands}
+                    suspected_duplicates.append(enriched_cand)
+                    if dep.get("source_hint"):
+                        missing_with_hint.append(enriched_cand)
+                    else:
+                        missing_no_source.append(enriched_cand)
                     continue
             near = _find_near_duplicates(dep, lib_items)
             enriched = {**dep, "near_duplicates": near}
@@ -966,16 +975,26 @@ def _cmd_models(client: StudioClient, args: argparse.Namespace) -> Any:
                 on_progress=_make_models_batch_wait_logger(),
             )
         ok_count = sum(1 for r in results if r.get("ok"))
-        return {
-            "summary": {
-                "total": len(results),
-                "submitted": ok_count,
-                "failed": len(results) - ok_count,
-                **({"all_ready": wait_result["all_ready"]} if wait_result is not None else {}),
-            },
+        failed_count = len(results) - ok_count
+        summary: dict[str, Any] = {
+            "total": len(results),
+            "submitted": ok_count,
+            "failed": failed_count,
+        }
+        if args.wait:
+            summary["all_ready"] = (
+                failed_count == 0
+                and ok_count == len(results)
+                and wait_result is not None
+                and bool(wait_result.get("all_ready"))
+            )
+        payload = {
+            "summary": summary,
             "results": results,
             **({"wait": wait_result} if wait_result is not None else {}),
         }
+        batch_ok = failed_count == 0 and (not args.wait or bool(summary.get("all_ready")))
+        return _ExitResult(payload, exit_code=0 if batch_ok else 1)
     raise StudioClientError("未知的 models 子命令")
 
 
@@ -1933,6 +1952,14 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+class _ExitResult:
+    """Wrapper allowing a CLI handler to emit structured JSON while returning a non-zero exit code."""
+
+    def __init__(self, payload: Any, exit_code: int = 0) -> None:
+        self.payload = payload
+        self.exit_code = exit_code
+
+
 def main(argv: list[str] | None = None, *, client: StudioClient | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -1963,8 +1990,12 @@ def main(argv: list[str] | None = None, *, client: StudioClient | None = None) -
                 "instance": _cmd_instances,
             }
             result = dispatch[args.command](client, args)
+            exit_code = 0
+            if isinstance(result, _ExitResult):
+                exit_code = result.exit_code
+                result = result.payload
             _emit(result, compact=args.compact)
-            return 0
+            return exit_code
         finally:
             if owns_client and client is not None:
                 client.close()
