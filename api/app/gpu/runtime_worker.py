@@ -4079,9 +4079,25 @@ def _proc_pid_alive(pid: int, expected_start_id: str | None = None) -> bool:
     try:
         raw = stat_path.read_text(encoding="utf-8")
         rest = raw.rsplit(")", 1)[1].split()
-        if rest[0] == "Z":
-            return False
         if expected_start_id and rest[19] != str(expected_start_id):
+            return False
+        if rest[0] == "Z":
+            # A multi-threaded process leader can transition to Z while sibling threads in
+            # /proc/<pid>/task/* are still executing do_exit()/exit_files() (e.g. closing
+            # /dev/nvidia* and releasing CUDA VRAM). Keep treating the PID as exiting/alive
+            # until all sibling threads have also finished tearing down.
+            task_dir = _PROC_ROOT / str(pid) / "task"
+            if task_dir.is_dir():
+                for tid_dir in task_dir.iterdir():
+                    if not tid_dir.name.isdigit() or int(tid_dir.name) == pid:
+                        continue
+                    try:
+                        t_raw = (tid_dir / "stat").read_text(encoding="utf-8")
+                        t_state = t_raw.rsplit(")", 1)[1].split()[0]
+                        if t_state not in {"Z", "X"}:
+                            return True
+                    except (OSError, IndexError, ValueError):
+                        continue
             return False
         return True
     except (OSError, IndexError, ValueError):
@@ -4329,6 +4345,10 @@ def _check_port_free(port: int, host: str = "127.0.0.1") -> bool:
         sock.close()
 
 
+_GPU_COMPUTE_DRAIN_TIMEOUT_SECONDS = 15.0
+_GPU_COMPUTE_DRAIN_POLL_INTERVAL_SECONDS = 0.4
+
+
 def _gpu_compute_pids() -> list[int] | None:
     """Return active CUDA compute PIDs from nvidia-smi, or None if nvidia-smi fails."""
     try:
@@ -4345,8 +4365,38 @@ def _gpu_compute_pids() -> list[int] | None:
     for line in res.stdout.splitlines():
         token = line.strip()
         if token.isdigit():
-            pids.append(int(token))
+            val = int(token)
+            if val not in pids:
+                pids.append(val)
     return pids
+
+
+def _wait_gpu_compute_drained(
+    *,
+    timeout: float = _GPU_COMPUTE_DRAIN_TIMEOUT_SECONDS,
+    poll_interval: float | None = None,
+) -> list[int] | None:
+    """Wait up to ``timeout`` seconds for exiting CUDA compute PIDs to clear from nvidia-smi.
+
+    After a large PyTorch/ComfyUI process exits on SIGTERM/SIGKILL (closing port 8188 and
+    entering Z or disappearing from /proc), Linux delayed_fput and the NVIDIA kernel driver
+    can briefly keep reporting the exiting PID while tearing down its CUDA context and VRAM.
+    """
+    budget = max(0.0, float(timeout))
+    interval = (
+        _GPU_COMPUTE_DRAIN_POLL_INTERVAL_SECONDS
+        if poll_interval is None
+        else max(0.01, float(poll_interval))
+    )
+    deadline = time.monotonic() + budget
+    while True:
+        pids = _gpu_compute_pids()
+        if pids is None or not pids:
+            return pids
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return pids
+        time.sleep(min(interval, remaining))
 
 
 def verify_vm_purity(
@@ -4359,6 +4409,7 @@ def verify_vm_purity(
     allow_mock_gpu: bool = False,
     home_dir: Path | None = None,
     mountinfo_path: Path | None = None,
+    gpu_drain_timeout: float = 0.0,
 ) -> dict[str, Any]:
     """Fail-closed purity verification required before switching instance_pool."""
     base_root = Path(studio_root) if studio_root is not None else _default_studio_root()
@@ -4384,7 +4435,15 @@ def verify_vm_purity(
             report["busy_ports"] = busy_ports
             report["errors"].append("ports_in_use:" + ",".join(str(p) for p in busy_ports))
     if check_gpu and not allow_mock_gpu:
-        pids = _gpu_compute_pids()
+        t_gpu0 = time.monotonic()
+        pids = (
+            _wait_gpu_compute_drained(timeout=gpu_drain_timeout)
+            if gpu_drain_timeout > 0
+            else _gpu_compute_pids()
+        )
+        drain_wait_s = round(time.monotonic() - t_gpu0, 2)
+        if gpu_drain_timeout > 0 and drain_wait_s > 0.05:
+            report["gpu_drain_wait_seconds"] = drain_wait_s
         if pids is None:
             report["gpu_compute_ok"] = False
             report["errors"].append("nvidia_smi_compute_probe_failed")
@@ -4738,6 +4797,7 @@ def run_teardown(payload: dict, root: Path, *, home_dir: Path | None = None, mou
             allow_mock_gpu=allow_mock_gpu,
             home_dir=home,
             mountinfo_path=mountinfo_path,
+            gpu_drain_timeout=_GPU_COMPUTE_DRAIN_TIMEOUT_SECONDS,
         )
         if not purity.get("ok"):
             err_code = "mount_still_active" if not purity.get("mounts_ok") else (

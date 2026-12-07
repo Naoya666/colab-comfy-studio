@@ -1320,7 +1320,11 @@ def _cmd_instances(client: StudioClient, args: argparse.Namespace) -> Any:
     if sub == "transfer":
         if args.preview:
             return client.transfer_instance_preview(args.instance_id, args.target)
-        return client.transfer_instance(args.instance_id, {"target_pool": args.target, "confirmed": True})
+        return client.transfer_instance(
+            args.instance_id,
+            {"target_pool": args.target, "confirmed": True},
+            idempotency_key=getattr(args, "idempotency_key", None),
+        )
     raise StudioClientError("未知的 instances 子命令")
 
 
@@ -1738,10 +1742,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_il.add_argument("--all", dest="include_all", action="store_true", help="Include deleted historical instances")
     p_is = i_sub.add_parser("stop", help="Stop an instance")
     p_is.add_argument("instance_id")
-    p_it = i_sub.add_parser("transfer", help="Domain-transfer an instance between native and creation")
+    p_it = i_sub.add_parser("transfer", help="Domain-transfer an instance between native, creation, and ephemeral pools")
     p_it.add_argument("instance_id")
-    p_it.add_argument("--target", choices=["creation", "native"], required=True)
+    p_it.add_argument("--target", choices=["creation", "native", "ephemeral"], required=True)
     p_it.add_argument("--preview", action="store_true")
+    p_it.add_argument("--idempotency-key", default=None, help="Optional fixed Idempotency-Key for safe transfer retries")
 
     # mcp (Local stdio MCP server)
     p_mcp = sub.add_parser("mcp", help="Run local stdio MCP server for Claude Desktop / Cursor / Codex / T3 Code")

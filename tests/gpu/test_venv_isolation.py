@@ -646,3 +646,97 @@ def test_teardown_aborts_unsynced_and_preserves_vfs_cache_when_rclone_exits_duri
     assert res4["state"] == "completed"
     assert res4["cleaned"] is True
     assert not native_dir.exists()
+
+
+def test_proc_pid_alive_waits_for_exiting_sibling_threads(tmp_path: Path, monkeypatch):
+    """Thread-group leader in Z state must still count as alive while sibling threads exit."""
+    fake_proc = tmp_path / "proc"
+    pid_dir = fake_proc / "18538"
+    (pid_dir / "task" / "18538").mkdir(parents=True)
+    (pid_dir / "task" / "18599").mkdir(parents=True)
+    # Linux /proc/<pid>/stat fields after ') ': state(0), ppid(1), ..., starttime(19)
+    def _stat_line(comm: str, state: str, start_id: str) -> str:
+        fields = ["0"] * 22
+        fields[0] = state
+        fields[19] = start_id
+        return f"18538 ({comm}) " + " ".join(fields)
+
+    (pid_dir / "stat").write_text(_stat_line("python", "Z", "327850"), encoding="utf-8")
+    (pid_dir / "task" / "18538" / "stat").write_text(_stat_line("python", "Z", "327850"), encoding="utf-8")
+    (pid_dir / "task" / "18599" / "stat").write_text(_stat_line("cuda-teardown", "D", "327855"), encoding="utf-8")
+    monkeypatch.setattr(runtime_worker, "_PROC_ROOT", fake_proc)
+
+    # Wrong start_id must still fail closed immediately (PID reuse protection).
+    assert runtime_worker._proc_pid_alive(18538, "999999") is False
+    # Matching start_id with an active sibling thread stays alive.
+    assert runtime_worker._proc_pid_alive(18538, "327850") is True
+
+    # Once the sibling thread reaches Z/X, the process is fully exited.
+    (pid_dir / "task" / "18599" / "stat").write_text(_stat_line("cuda-teardown", "Z", "327855"), encoding="utf-8")
+    assert runtime_worker._proc_pid_alive(18538, "327850") is False
+
+
+def test_creation_teardown_drains_transient_gpu_compute_pids(tmp_path: Path, monkeypatch):
+    """Creation->native teardown waits briefly for exiting CUDA PIDs to clear nvidia-smi, but still fails closed."""
+    studio_root = tmp_path / "ai-studio"
+    studio_root.mkdir()
+    global_site = tmp_path / "global_site"
+    global_site.mkdir()
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+
+    monkeypatch.setattr(runtime_worker, "_global_site_dirs", lambda: [global_site])
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+    monkeypatch.setattr(runtime_worker, "_scan_matching_pids", lambda pred: [])
+    monkeypatch.setattr(runtime_worker, "_stop_pid_verified", lambda *a, **kw: True)
+    monkeypatch.setattr(runtime_worker, "_active_mounts_under", lambda *a, **kw: [])
+    monkeypatch.setattr(runtime_worker, "_check_port_free", lambda _p: True)
+    monkeypatch.setattr(
+        runtime_worker,
+        "_probe_gpu",
+        lambda: {"source": "runtime_nvidia_smi", "captured_at": 1.0, "devices": [{"name": "NVIDIA A100-SXM4-40GB", "memory_mib": 40960}]},
+    )
+    monkeypatch.setattr(runtime_worker, "_GPU_COMPUTE_DRAIN_POLL_INTERVAL_SECONDS", 0.01)
+    monkeypatch.setattr(runtime_worker, "_GPU_COMPUTE_DRAIN_TIMEOUT_SECONDS", 0.2)
+    monkeypatch.delenv("STUDIO_OFFLINE_TEST", raising=False)
+    base = runtime_worker.ensure_vm_baseline(studio_root)
+
+    # 1. Transient PID 18538 clears on the 3rd nvidia-smi poll -> teardown succeeds.
+    polls = iter([[18538], [18538], []])
+    monkeypatch.setattr(runtime_worker, "_gpu_compute_pids", lambda: next(polls, []))
+    exec_root1 = studio_root / "teardown-gpu-drain-ok"
+    exec_root1.mkdir()
+    res1 = runtime_worker.run_teardown(
+        {
+            "from_pool": "creation",
+            "to_pool": "native",
+            "expected_baseline_digest": base["digest"],
+            "allow_mock_gpu": False,
+        },
+        exec_root1,
+        home_dir=fake_home,
+    )
+    assert res1["state"] == "completed"
+    assert res1["cleaned"] is True
+    assert res1["teardown_report"]["gpu_compute_ok"] is True
+
+    # 2. Persistent GPU PID past drain timeout -> still fails closed with teardown_purity_failed.
+    monkeypatch.setattr(runtime_worker, "_gpu_compute_pids", lambda: [18538])
+    monkeypatch.setattr(runtime_worker, "_GPU_COMPUTE_DRAIN_TIMEOUT_SECONDS", 0.05)
+    exec_root2 = studio_root / "teardown-gpu-drain-timeout"
+    exec_root2.mkdir()
+    res2 = runtime_worker.run_teardown(
+        {
+            "from_pool": "creation",
+            "to_pool": "native",
+            "expected_baseline_digest": base["digest"],
+            "allow_mock_gpu": False,
+        },
+        exec_root2,
+        home_dir=fake_home,
+    )
+    assert res2["state"] == "failed"
+    assert res2["cleaned"] is False
+    assert res2["error_code"] == "teardown_purity_failed"
+    assert res2["teardown_report"]["gpu_compute_ok"] is False
+    assert res2["teardown_report"]["gpu_compute_pids"] == [18538]

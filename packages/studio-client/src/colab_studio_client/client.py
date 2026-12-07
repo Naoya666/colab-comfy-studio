@@ -1571,15 +1571,35 @@ class StudioClient:
     def stop_instance(self, instance_id: str) -> dict[str, Any]:
         return self.request_json("POST", f"/api/gpu/instances/{instance_id}/stop")
 
-    def transfer_instance_preview(self, instance_id: str, target_pool: str) -> dict[str, Any]:
+    def transfer_instance_preview(self, instance_id: str, target_pool: str | None = None) -> dict[str, Any]:
+        params = {"target_pool": target_pool} if target_pool else None
         return self.request_json(
             "GET",
             f"/api/gpu/instances/{instance_id}/transfer-preview",
-            params={"target_pool": target_pool},
+            params=params,
         )
 
-    def transfer_instance(self, instance_id: str, payload: dict[str, Any]) -> dict[str, Any]:
-        return self.request_json("POST", f"/api/gpu/instances/{instance_id}/transfer", json_body=payload)
+    def transfer_instance(
+        self,
+        instance_id: str,
+        payload: dict[str, Any],
+        *,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        body = dict(payload or {})
+        body_key = body.get("key")
+        if isinstance(body_key, str) and body_key.strip():
+            resolved_key = body_key.strip()
+            if idempotency_key and idempotency_key.strip() != resolved_key:
+                raise StudioClientError("payload.key 与 idempotency_key 不一致", code="CLI_INPUT")
+        else:
+            resolved_key = (idempotency_key or "").strip() or f"transfer-{uuid.uuid4()}"
+        return self.request_json(
+            "POST",
+            f"/api/gpu/instances/{instance_id}/transfer",
+            json_body=body,
+            headers={"Idempotency-Key": resolved_key},
+        )
 
     # ── Image Prompt Reverse ─────────────────────────────────────────────────
 

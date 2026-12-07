@@ -816,14 +816,16 @@ def create_mcp_server(
             name="instance_manage",
             description=(
                 "Manage a GPU instance: action='stop' releases the runtime; action='transfer_preview' checks "
-                "domain transfer between native and creation; action='transfer' executes the domain transfer."
+                "domain transfer between native, creation, and ephemeral (smoke) pools; action='transfer' executes "
+                "the domain transfer."
             ),
             annotations=_DESTRUCTIVE,
         )
         async def instance_manage(
             instance_id: str,
             action: Literal["stop", "transfer_preview", "transfer"],
-            target_pool: Literal["creation", "native"] | None = None,
+            target_pool: Literal["creation", "native", "ephemeral"] | None = None,
+            idempotency_key: str | None = None,
         ) -> CallToolResult:
             try:
                 def _work(c: StudioClient) -> dict[str, Any]:
@@ -833,7 +835,11 @@ def create_mcp_server(
                         raise StudioClientError("transfer_preview / transfer 需要提供 target_pool", code="CLI_INPUT")
                     if action == "transfer_preview":
                         return c.transfer_instance_preview(instance_id, target_pool)
-                    return c.transfer_instance(instance_id, {"target_pool": target_pool, "confirmed": True})
+                    return c.transfer_instance(
+                        instance_id,
+                        {"target_pool": target_pool, "confirmed": True},
+                        idempotency_key=idempotency_key,
+                    )
 
                 return _ok(await _run(_work))
             except Exception as exc:

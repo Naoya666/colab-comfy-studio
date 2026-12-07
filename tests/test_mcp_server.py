@@ -509,3 +509,63 @@ def test_mcp_cli_arg_parser():
     assert args.profile == "admin"
     assert args.toolsets == "all"
     assert args.image_max_dim == 768
+
+
+@pytest.mark.asyncio
+async def test_instance_transfer_sends_idempotency_key_and_supports_ephemeral(monkeypatch):
+    from colab_studio_client.cli import build_parser as build_ccs_parser
+    from colab_studio_client.client import StudioClientError
+
+    captured: list[tuple[str, str, dict, dict]] = []
+
+    studio = StudioClient("http://testserver", "mcp-test-tok")
+
+    def _fake_request_json(method, path, *, params=None, json_body=None, headers=None, **kw):
+        captured.append((method, path, dict(json_body or {}), dict(headers or {})))
+        return {"ok": True, "path": path, "target_pool": (json_body or {}).get("target_pool")}
+
+    monkeypatch.setattr(studio, "request_json", _fake_request_json)
+
+    # 1. StudioClient.transfer_instance auto-generates Idempotency-Key when omitted.
+    studio.transfer_instance("inst-1", {"target_pool": "native", "confirmed": True})
+    assert captured[-1][0] == "POST"
+    assert captured[-1][1] == "/api/gpu/instances/inst-1/transfer"
+    assert captured[-1][3]["Idempotency-Key"].startswith("transfer-")
+
+    # 2. StudioClient.transfer_instance respects payload["key"] and avoids header/body mismatch.
+    studio.transfer_instance("inst-1", {"target_pool": "creation", "confirmed": True, "key": "fixed-key-1"})
+    assert captured[-1][3]["Idempotency-Key"] == "fixed-key-1"
+
+    # 3. Conflicting payload["key"] and idempotency_key raises CLI_INPUT before hitting server.
+    with pytest.raises(StudioClientError) as exc_info:
+        studio.transfer_instance(
+            "inst-1",
+            {"target_pool": "native", "confirmed": True, "key": "key-a"},
+            idempotency_key="key-b",
+        )
+    assert exc_info.value.code == "CLI_INPUT"
+
+    # 4. MCP instance_manage supports ephemeral target_pool and forwards idempotency_key.
+    mcp = create_mcp_server(client=studio, profile="admin", toolsets="all")
+    data, _, is_err = _parse_result(
+        await mcp.call_tool(
+            "instance_manage",
+            {
+                "instance_id": "inst-1",
+                "action": "transfer",
+                "target_pool": "ephemeral",
+                "idempotency_key": "mcp-fixed-key",
+            },
+        )
+    )
+    assert not is_err
+    assert data["target_pool"] == "ephemeral"
+    assert captured[-1][2] == {"target_pool": "ephemeral", "confirmed": True}
+    assert captured[-1][3]["Idempotency-Key"] == "mcp-fixed-key"
+
+    # 5. CLI parser accepts --target ephemeral and --idempotency-key.
+    cli_args = build_ccs_parser().parse_args(
+        ["instances", "transfer", "inst-1", "--target", "ephemeral", "--idempotency-key", "cli-key-1"]
+    )
+    assert cli_args.target == "ephemeral"
+    assert cli_args.idempotency_key == "cli-key-1"
