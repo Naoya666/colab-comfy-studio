@@ -744,15 +744,28 @@ def extract_workflow_fingerprint_local(doc: Any) -> dict[str, Any]:
                     combo = f"{sname.strip()}/{sched.strip()}" if isinstance(sched, str) and sched.strip() else sname.strip()
                     samplers.add(combo)
 
-    def _scan_visual_nodes(raw_nodes: Any) -> None:
+    def _scan_visual_nodes(
+        raw_nodes: Any,
+        subgraphs: dict[str, dict[str, Any]],
+        *,
+        parent_bypassed: bool = False,
+        stack: frozenset[str] = frozenset(),
+    ) -> None:
         if not isinstance(raw_nodes, list):
             return
         for node in raw_nodes:
             if not isinstance(node, dict):
                 continue
-            if node.get("mode") in (2, 4):
-                continue
+            bypassed = parent_bypassed or (node.get("mode") in (2, 4))
             cls = str(node.get("type") or "")
+            if cls and cls in subgraphs and cls not in stack and len(stack) < 8:
+                _scan_visual_nodes(
+                    subgraphs[cls].get("nodes"),
+                    subgraphs,
+                    parent_bypassed=bypassed,
+                    stack=stack | {cls},
+                )
+                continue
             wv = node.get("widgets_values")
             if cls in _LOCAL_WIDGET_SLOTS and isinstance(wv, list):
                 slots = _LOCAL_WIDGET_SLOTS[cls]
@@ -761,10 +774,10 @@ def extract_workflow_fingerprint_local(doc: Any) -> dict[str, Any]:
                     val = mapping.get(field)
                     if not isinstance(val, str):
                         continue
-                    active = True
+                    active = not bypassed
                     if cls == "CR LoRA Stack" and field.startswith("lora_name_"):
                         idx = field.rsplit("_", 1)[-1]
-                        active = str(mapping.get(f"switch_{idx}", "On")).strip().lower() != "off"
+                        active = active and str(mapping.get(f"switch_{idx}", "On")).strip().lower() != "off"
                     raw_strengths, sm, sc = (
                         _lora_strength_spec(cls, field, mapping) if mtype == "loras" else ([], None, None)
                     )
@@ -785,7 +798,7 @@ def extract_workflow_fingerprint_local(doc: Any) -> dict[str, Any]:
                         _record_model(
                             "loras",
                             item.get("lora"),
-                            active=item.get("on") is not False,
+                            active=(not bypassed) and (item.get("on") is not False),
                             strength_model=item.get("strength"),
                             strength_clip=item.get("strengthTwo"),
                             raw_strengths=raw_strengths,
@@ -815,7 +828,7 @@ def extract_workflow_fingerprint_local(doc: Any) -> dict[str, Any]:
                     _record_model(
                         "loras",
                         sub.get("name"),
-                        active=sub.get("active", True) is not False,
+                        active=(not bypassed) and (sub.get("active", True) is not False),
                         strength_model=sub.get("strength"),
                         strength_clip=sub.get("clipStrength"),
                         raw_strengths=raw_strengths,
@@ -839,12 +852,14 @@ def extract_workflow_fingerprint_local(doc: Any) -> dict[str, Any]:
     if api_graph:
         _scan_api_graph(api_graph)
     elif visual:
-        _scan_visual_nodes(visual.get("nodes"))
         defs = visual.get("definitions")
-        if isinstance(defs, dict) and isinstance(defs.get("subgraphs"), list):
-            for sg in defs["subgraphs"]:
-                if isinstance(sg, dict):
-                    _scan_visual_nodes(sg.get("nodes"))
+        raw_subgraphs = (defs.get("subgraphs") or ()) if isinstance(defs, dict) else ()
+        subgraphs = {
+            sg["id"]: sg
+            for sg in raw_subgraphs
+            if isinstance(sg, dict) and isinstance(sg.get("id"), str) and isinstance(sg.get("nodes"), list)
+        }
+        _scan_visual_nodes(visual.get("nodes"), subgraphs)
 
     sorted_ckpts = sorted(checkpoints, key=str.lower)
     sorted_unets = sorted(diffusion_models, key=str.lower)

@@ -729,6 +729,59 @@ def test_fingerprint_parity_zero_strength_loras_and_wrappers():
         assert c_fp["inactive_lora_count"] == s_fp["inactive_lora_count"]
 
 
+def test_fingerprint_parity_subgraphs_unused_and_bypassed():
+    """Client fingerprint must expand only referenced visual subgraphs and inherit bypass mode."""
+    visual_with_subgraphs = {
+        "nodes": [
+            {"id": 1, "type": "CheckpointLoaderSimple", "mode": 0, "widgets_values": ["base_main.safetensors"]},
+            {"id": 2, "type": "sg-bypassed", "mode": 4},
+            {"id": 3, "type": "sg-active", "mode": 0},
+        ],
+        "definitions": {
+            "subgraphs": [
+                {
+                    "id": "sg-unused",
+                    "nodes": [
+                        {"id": 10, "type": "LoraLoader", "mode": 0, "widgets_values": ["unused_sg_lora.safetensors", 1.0, 1.0]},
+                    ],
+                },
+                {
+                    "id": "sg-bypassed",
+                    "nodes": [
+                        {"id": 20, "type": "CheckpointLoaderSimple", "mode": 0, "widgets_values": ["bypassed_ckpt.safetensors"]},
+                        {"id": 21, "type": "LoraLoader", "mode": 0, "widgets_values": ["bypassed_sg_lora.safetensors", 0.8, 0.8]},
+                    ],
+                },
+                {
+                    "id": "sg-active",
+                    "nodes": [
+                        {"id": 30, "type": "LoraLoader", "mode": 0, "widgets_values": ["active_sg_lora.safetensors", 0.7, 0.7]},
+                        {"id": 31, "type": "LoraLoader", "mode": 2, "widgets_values": ["muted_inner_lora.safetensors", 0.9, 0.9]},
+                        {"id": 32, "type": "sg-nested", "mode": 0},
+                    ],
+                },
+                {
+                    "id": "sg-nested",
+                    "nodes": [
+                        {"id": 40, "type": "LoraLoader", "mode": 0, "widgets_values": ["nested_sg_lora.safetensors", 0.5, 0.5]},
+                    ],
+                },
+            ]
+        },
+    }
+
+    s_fp = extract_workflow_fingerprint(visual_with_subgraphs)
+    c_fp = extract_workflow_fingerprint_local(visual_with_subgraphs)
+    assert c_fp == s_fp
+    assert c_fp["checkpoints"] == ["base_main.safetensors"]
+    assert [x["name"] for x in c_fp["active_loras"]] == [
+        "active_sg_lora.safetensors",
+        "nested_sg_lora.safetensors",
+    ]
+    assert c_fp["inactive_lora_count"] == 2
+    assert len(c_fp["digest"]) == 16
+
+
 def test_cli_native_api_template_compact_gallery_and_reverse(monkeypatch, tmp_path, capsys):
     """P0/P1 bonus: native-api template -o omits template body, gen gallery compacts & limits, reverse CLI works."""
     _store, _repo, _auth = _setup_app(monkeypatch, tmp_path)

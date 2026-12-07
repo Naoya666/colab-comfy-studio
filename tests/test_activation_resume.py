@@ -559,3 +559,53 @@ def test_real_smoke_reuse_respects_retain_after_smoke_and_validates_requested_in
     assert retained["job_id"] != first["job_id"]
     stored_retained = repo.get("jobs", retained["job_id"], OWNER["id"])
     assert stored_retained["retain_after_smoke"] is True
+
+
+def test_real_smoke_switching_account_does_not_resume_previous_account_job(monkeypatch):
+    """Switching explicit account_id with a new idempotency key must start a job on the new account."""
+    st = Store("sqlite:///:memory:")
+    repo = Repository(st)
+    workflow = setup_workflow(repo)
+    st.create("projects", OWNER["id"], {"title": "p"}, record_id="project-1")
+    repo.create("accounts", OWNER["id"], {"enabled": True, "allow_allocation": True}, record_id="account-1")
+    repo.create("accounts", OWNER["id"], {"enabled": True, "allow_allocation": True}, record_id="account-2")
+    enable_fake_real_smoke(monkeypatch)
+
+    first = body(
+        review_routes.real_smoke(
+            workflow["id"],
+            {**smoke_body(workflow["id"], "ignored", "a"), "account_id": "account-1"},
+            request({"Idempotency-Key": "smoke-acc-1"}),
+            OWNER,
+            st,
+        )
+    )
+    assert first["resumed"] is False
+
+    second = body(
+        review_routes.real_smoke(
+            workflow["id"],
+            {**smoke_body(workflow["id"], "ignored", "b"), "account_id": "account-2"},
+            request({"Idempotency-Key": "smoke-acc-2"}),
+            OWNER,
+            st,
+        )
+    )
+    assert second["resumed"] is False
+    assert second["job_id"] != first["job_id"]
+    stored_second = repo.get("jobs", second["job_id"], OWNER["id"])
+    assert stored_second["account_id"] == "account-2"
+    assert stored_second["requested_account_id"] == "account-2"
+
+    # Submitting again with account-1 still resumes account-1's compatible job.
+    resumed_first = body(
+        review_routes.real_smoke(
+            workflow["id"],
+            {**smoke_body(workflow["id"], "ignored", "c"), "account_id": "account-1"},
+            request({"Idempotency-Key": "smoke-acc-1-again"}),
+            OWNER,
+            st,
+        )
+    )
+    assert resumed_first["resumed"] is True
+    assert resumed_first["job_id"] == first["job_id"]

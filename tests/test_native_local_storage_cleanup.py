@@ -1110,3 +1110,56 @@ async def test_cleanup_started_before_prompt_enqueue_does_not_delete_newly_enque
     assert ckpt.exists(), "cleanup deleted a model required by a prompt enqueued after cleanup began"
     assert cleanup_result["res"]["deleted_models_count"] == 0
     assert len(cleanup_result["res"]["skipped_active"]) == 1
+
+
+def test_cleanup_storage_requires_allow_wild_for_hidden_and_unverified_files(make_local, tmp_path):
+    """Hidden or otherwise inventory-skipped files must be treated as wild and require allow_wild=True."""
+    model_dir = tmp_path / "models"
+    hidden_file = _seed_model(model_dir, ".hidden_model.safetensors", b"H" * 64, mtime=100.0)
+    local = make_local(lambda _req: _media(b""), [], queue_provider=lambda: ([], []))
+
+    with pytest.raises(native_models.ModelError, match="野模型"):
+        local.cleanup_storage({"models": [{"category": "checkpoints", "name": ".hidden_model.safetensors"}]})
+    assert hidden_file.exists()
+
+    res = local.cleanup_storage({
+        "models": [{"category": "checkpoints", "name": ".hidden_model.safetensors"}],
+        "allow_wild": True,
+    })
+    assert res["deleted_models_count"] == 1
+    assert res["deleted_models"][0]["wild"] is True
+    assert not hidden_file.exists()
+
+
+def test_clean_orphan_partials_rechecks_inflight_and_reserved_before_unlink(make_local, tmp_path, monkeypatch):
+    """_clean_orphan_partials must re-check active inflight/reserved downloads under lock before unlinking."""
+    local = make_local(lambda _req: _media(b""), [], queue_provider=lambda: ([], []))
+    target_resumed = (tmp_path / "models" / "checkpoints" / "resumed.safetensors").resolve()
+    resumed_key = hashlib.sha256(str(target_resumed).encode()).hexdigest() + ".partial"
+    resumed_partial = local.partials / resumed_key
+    resumed_partial.write_bytes(b"R" * 40)
+
+    reserved_partial = local.partials / "reserved_midflight.partial"
+    reserved_partial.write_bytes(b"V" * 32)
+
+    stale_partial = local.partials / "truly_stale.partial"
+    stale_partial.write_bytes(b"S" * 24)
+
+    orig_list = local._list_orphan_partials
+
+    def list_then_register_downloads():
+        items = orig_list()
+        # Simulate resumed download + reservation landing after scan but before unlink.
+        with local._state_lock:
+            local.inflight[target_resumed] = ("id-1", None, {"state": "downloading"})
+            local._reserved_bytes[reserved_partial] = 32
+        return items
+
+    monkeypatch.setattr(local, "_list_orphan_partials", list_then_register_downloads)
+
+    deleted, freed = local._clean_orphan_partials()
+    assert deleted == 1
+    assert freed == 24
+    assert resumed_partial.exists()
+    assert reserved_partial.exists()
+    assert not stale_partial.exists()

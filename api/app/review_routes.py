@@ -563,6 +563,19 @@ def _smoke_inputs_match(job: Mapping, row: Mapping, raw: Mapping, snapshot: Mapp
     )
     if prev_retain != bool(raw.get("retain_after_smoke")) or prev_req_instance != raw.get("requested_instance_id"):
         return False
+    raw_policy = raw.get("execution_policy") if isinstance(raw.get("execution_policy"), Mapping) else {}
+    req_account = raw.get("account_id") or raw_policy.get("account_id")
+    prev_policy = job.get("execution_policy") if isinstance(job.get("execution_policy"), Mapping) else {}
+    prev_req_policy = previous.get("execution_policy") if isinstance(previous.get("execution_policy"), Mapping) else {}
+    prev_account = (
+        job.get("requested_account_id")
+        or job.get("account_id")
+        or prev_policy.get("account_id")
+        or prev_req_policy.get("account_id")
+        or previous.get("account_id")
+    )
+    if req_account and prev_account and prev_account != req_account:
+        return False
     previous_graph = previous_snapshot.get("bound_graph")
     if not isinstance(previous_graph, dict):
         # Older smoke records can reconstruct the selection from the same reviewed artifact.

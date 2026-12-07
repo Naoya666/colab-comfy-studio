@@ -643,7 +643,7 @@ class LocalModels:
 
         return False, False, False
 
-    def scan_inventory(self, *, require_verified: bool = False) -> dict:
+    def scan_inventory(self, *, require_verified: bool = False, include_paths: bool = False) -> dict:
         """Scan local SSD models into catalog/source-backed recoverable_models vs wild_models.
 
         When ``require_verified=True``, only files whose bytes match a recorded SHA-256,
@@ -668,6 +668,7 @@ class LocalModels:
             usage_copy = dict(self.usage_records)
 
         recoverable: list[dict] = []
+        verified_paths: set[Path] = set()
         wild: list[str] = []
         hash_cache_dirty = False
         valid_categories = set(deps.directories().keys())
@@ -792,6 +793,10 @@ class LocalModels:
                     if sanitized_source:
                         entry["source"] = sanitized_source
                     recoverable.append(entry)
+                    try:
+                        verified_paths.add(fpath.resolve())
+                    except OSError:
+                        pass
 
         if hash_cache_dirty:
             self._save_hash_cache()
@@ -816,12 +821,15 @@ class LocalModels:
                 "usage": latest_usage,
                 "updated_at": now,
             })
-        return {
+        result = {
             "digest": inv_digest,
             "recoverable_models": recoverable,
             "wild_models": wild,
             "updated_at": now,
         }
+        if include_paths:
+            result["verified_paths"] = verified_paths
+        return result
 
     def inventory_digest(self) -> str:
         return self.scan_inventory()["digest"]
@@ -1308,12 +1316,15 @@ class LocalModels:
                 continue
         return protected, len(running), len(pending), queue_known
 
+    def _inflight_partial_names_locked(self) -> set[str]:
+        names = {hashlib.sha256(str(path).encode()).hexdigest() + ".partial" for path in self.inflight.keys()}
+        for scratch in self._reserved_bytes.keys():
+            names.add(scratch.name)
+        return names
+
     def _inflight_partial_names(self) -> set[str]:
         with self._state_lock:
-            names = {hashlib.sha256(str(path).encode()).hexdigest() + ".partial" for path in self.inflight.keys()}
-            for scratch in self._reserved_bytes.keys():
-                names.add(scratch.name)
-            return names
+            return self._inflight_partial_names_locked()
 
     def _list_orphan_partials(self) -> list[tuple[Path, int]]:
         active_names = self._inflight_partial_names()
@@ -1337,15 +1348,21 @@ class LocalModels:
     def _clean_orphan_partials(self) -> tuple[int, int]:
         deleted = 0
         freed = 0
-        for path, size in self._list_orphan_partials():
-            try:
-                path.unlink()
-                deleted += 1
-                freed += size
-            except FileNotFoundError:
-                continue
-            except OSError:
-                continue
+        for path, _ in self._list_orphan_partials():
+            with self._state_lock:
+                if path.name in self._inflight_partial_names_locked():
+                    continue
+                try:
+                    if path.is_symlink() or not path.is_file():
+                        continue
+                    cur_size = path.stat().st_size
+                    path.unlink()
+                    deleted += 1
+                    freed += cur_size
+                except FileNotFoundError:
+                    continue
+                except OSError:
+                    continue
         return deleted, freed
 
     def _is_memory_protected_locked(self, target: Path, extra_protected: set[Path] | None = None) -> bool:
@@ -1567,11 +1584,17 @@ class LocalModels:
         protected: set[Path],
         evict_all: bool = False,
     ) -> tuple[list[dict], int]:
-        inv = self.scan_inventory(require_verified=True)
+        inv = self.scan_inventory(require_verified=True, include_paths=True)
+        verified_paths: set[Path] = set(inv.get("verified_paths") or ())
         candidates = []
         for item in inv.get("recoverable_models") or []:
             path = self._existing_model_path(item["category"], item["name"])
             if path is None or path in protected:
+                continue
+            try:
+                if path.resolve() not in verified_paths:
+                    continue
+            except OSError:
                 continue
             candidates.append((item, path))
         candidates.sort(
@@ -1871,15 +1894,19 @@ class LocalModels:
 
             requested: list[tuple[str, str, Path, bool]] = []
             if parsed_models:
-                inv = self.scan_inventory(require_verified=True)
-                wild_set = set(inv.get("wild_models") or [])
+                inv = self.scan_inventory(require_verified=True, include_paths=True)
+                verified_paths: set[Path] = set(inv.get("verified_paths") or ())
                 seen_paths: set[Path] = set()
                 for cat, name in parsed_models:
                     path = self._existing_model_path(cat, name)
                     if path is None or path in seen_paths:
                         continue
                     seen_paths.add(path)
-                    is_wild = f"{cat}/{name}" in wild_set
+                    try:
+                        resolved_path = path.resolve()
+                    except OSError:
+                        resolved_path = None
+                    is_wild = resolved_path is None or resolved_path not in verified_paths
                     if is_wild and not allow_wild:
                         raise ModelError(f"模型 {cat}/{name} 未登记在模型库（野模型），删除后无法自动恢复，请勾选确认后重试")
                     requested.append((cat, name, path, is_wild))
