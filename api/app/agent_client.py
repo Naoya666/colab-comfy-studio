@@ -1395,8 +1395,11 @@ class StudioClient:
                 files={"file": (path.name, handle, mime or "application/octet-stream")},
             )
 
+    def download_asset_bytes(self, asset_id: str) -> tuple[bytes, str]:
+        return self.request_bytes("GET", f"/api/assets/{asset_id}/download")
+
     def download_asset(self, asset_id: str, dest_path: str | Path) -> str:
-        blob, _ = self.request_bytes("GET", f"/api/assets/{asset_id}/download")
+        blob, _ = self.download_asset_bytes(asset_id)
         target = Path(dest_path)
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(blob)
@@ -1426,6 +1429,10 @@ class StudioClient:
 
     def get_job(self, job_id: str) -> dict[str, Any]:
         return self.request_json("GET", f"/api/gpu/jobs/{job_id}")
+
+    def job_events(self, job_id: str) -> list[dict[str, Any]]:
+        data = self.request_json("GET", f"/api/gpu/jobs/{job_id}/events")
+        return data if isinstance(data, list) else data.get("items", [])
 
     def job_outputs(self, job_id: str) -> list[dict[str, Any]]:
         return self.request_json("GET", f"/api/gpu/jobs/{job_id}/outputs")
@@ -1564,6 +1571,65 @@ class StudioClient:
 
     def transfer_instance(self, instance_id: str, payload: dict[str, Any]) -> dict[str, Any]:
         return self.request_json("POST", f"/api/gpu/instances/{instance_id}/transfer", json_body=payload)
+
+    # ── Image Prompt Reverse ─────────────────────────────────────────────────
+
+    def reverse_catalog(
+        self,
+        *,
+        provider: str = "hf_space",
+        account_id: str | None = None,
+        project_id: str | None = None,
+        account_selection_strategy: str | None = None,
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {"provider": provider}
+        if account_id:
+            params["account_id"] = account_id
+        if project_id:
+            params["project_id"] = project_id
+        if account_selection_strategy:
+            params["account_selection_strategy"] = account_selection_strategy
+        return self.request_json("GET", "/api/gpu/reverse/catalog", params=params)
+
+    def reverse_stage_file(self, file_path: str | Path) -> dict[str, Any]:
+        path = Path(file_path)
+        if not path.is_file():
+            raise StudioClientError(f"反推本地图片不存在：{path}", code="FILE_NOT_FOUND")
+        mime, _ = mimetypes.guess_type(path.name)
+        with path.open("rb") as handle:
+            return self.request_json(
+                "POST",
+                "/api/gpu/reverse/stage",
+                files={"image": (path.name, handle, mime or "application/octet-stream")},
+            )
+
+    def reverse_stage_asset(self, asset_id: str) -> dict[str, Any]:
+        return self.request_json(
+            "POST",
+            "/api/gpu/reverse/stage",
+            json_body={"source_kind": "asset", "asset_id": asset_id},
+        )
+
+    def reverse_stage_url(self, url: str) -> dict[str, Any]:
+        return self.request_json(
+            "POST",
+            "/api/gpu/reverse/stage",
+            json_body={"source_kind": "url", "url": url},
+        )
+
+    def reverse_delete_stage(self, stage_id: str) -> dict[str, Any]:
+        return self.request_json("DELETE", f"/api/gpu/reverse/stage/{stage_id}")
+
+    def reverse_preview(self, payload: dict[str, Any]) -> dict[str, Any]:
+        return self.request_json("POST", "/api/gpu/reverse/preview", json_body=payload)
+
+    def reverse_submit(self, payload: dict[str, Any], *, idempotency_key: str | None = None) -> dict[str, Any]:
+        return self.request_json(
+            "POST",
+            "/api/gpu/reverse/jobs",
+            json_body=payload,
+            headers={"Idempotency-Key": idempotency_key or f"reverse-{uuid.uuid4()}"},
+        )
 
 
 def load_json_file(path: str | Path) -> Any:

@@ -9,8 +9,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
-import re
 import sys
 import time
 from pathlib import Path
@@ -22,15 +20,35 @@ from .agent_client import (
     StudioClientError,
     has_st_placeholders,
     load_json_file,
-    parse_workflow_ref,
     substitute_st_placeholders,
 )
-
-CONFIG_PATH = Path.home() / ".config" / "colab-comfy-studio" / "cli.json"
-_STEM_CLEAN_RE = re.compile(r"[^a-z0-9]+")
-_ACTIVE_JOB_STATES = frozenset({"queued", "validating", "waiting_for_capacity", "allocating", "running"})
-_PROMPT_KEY_RE = re.compile(r"(?:^|_)(?:prompt|caption)(?:$|_)", re.IGNORECASE)
-_NEGATIVE_KEY_RE = re.compile(r"neg", re.IGNORECASE)
+from .agent_service import (
+    ACTIVE_JOB_STATES as _ACTIVE_JOB_STATES,
+)
+from .agent_service import (
+    ACTIVE_MODEL_STATES as _ACTIVE_MODEL_STATES,
+)
+from .agent_service import (
+    CONFIG_PATH,
+    add_single_model_item,
+    build_native_prep_payload,
+    export_creation_api_template,
+    get_studio_status,
+    gpu_spec,
+    inspect_models_with_dedupe,
+    list_accounts_data,
+    list_models_data,
+    list_workflows_data,
+    read_config,
+    redact_api_access,
+    resolve_connection,
+    resolve_workflow_row,
+    submit_generation_job,
+    summarize_job_row,
+    summarize_native_api_check,
+    summarize_native_status,
+    write_config,
+)
 
 
 def _stderr(msg: str) -> None:
@@ -257,165 +275,15 @@ def _make_job_wait_logger(prefix: str = "job") -> Any:
 
 
 def _redact_api_access(data: Any) -> Any:
-    """Mask path_code and any URL containing it unless --show-secrets is explicitly passed."""
-    if not isinstance(data, dict):
-        return data
-    raw_code = data.get("path_code")
-    secret = raw_code if isinstance(raw_code, str) and raw_code.strip() else None
-
-    def _scrub(obj: Any) -> Any:
-        if isinstance(obj, str):
-            if secret and secret in obj:
-                return obj.replace(secret, "<redacted>")
-            return obj
-        if isinstance(obj, dict):
-            out = {}
-            for k, v in obj.items():
-                if k == "path_code" and isinstance(v, str) and v:
-                    out[k] = f"{v[:4]}...<redacted>" if len(v) > 8 else "<redacted>"
-                else:
-                    out[k] = _scrub(v)
-            return out
-        if isinstance(obj, list):
-            return [_scrub(item) for item in obj]
-        return obj
-
-    scrubbed = _scrub(data)
-    if secret:
-        scrubbed["secrets_redacted"] = True
-    return scrubbed
-
-
-def _extract_param_keys(manifest: dict[str, Any]) -> list[str]:
-    raw_params = manifest.get("parameters")
-    if isinstance(raw_params, dict):
-        return [str(k) for k in raw_params.keys()]
-    if isinstance(raw_params, list):
-        keys: list[str] = []
-        for item in raw_params:
-            if isinstance(item, dict):
-                name = item.get("name") or item.get("parameter") or item.get("id")
-                if isinstance(name, str) and name:
-                    keys.append(name)
-        return keys
-    return []
-
-
-def _summarize_workflow_row(row: dict[str, Any]) -> dict[str, Any]:
-    manifest = row.get("manifest") if isinstance(row.get("manifest"), dict) else {}
-    return {
-        "id": row.get("id"),
-        "workflow_key": row.get("workflow_key"),
-        "workflow_version": row.get("workflow_version"),
-        "model_id": row.get("model_id"),
-        "title": manifest.get("title") or row.get("title"),
-        "modality": manifest.get("modality") or row.get("modality"),
-        "state": row.get("state"),
-        "active": bool(row.get("active")),
-        "review_approved": bool(row.get("review_approved")),
-        "smoke_test_kind": row.get("smoke_test_kind"),
-        "compute_spec": manifest.get("compute_spec"),
-        "parameter_keys": _extract_param_keys(manifest),
-        "updated_at": row.get("updated_at"),
-    }
-
-
-def _summarize_account_row(row: dict[str, Any]) -> dict[str, Any]:
-    active_cnt = int(row.get("active_instance_count") or 0)
-    return {
-        "account_id": row.get("account_id"),
-        "alias": row.get("alias"),
-        "status": row.get("status"),
-        "enabled": row.get("enabled"),
-        "archived": bool(row.get("archived")),
-        "allow_allocation": bool(row.get("allow_allocation")),
-        "colab_connected": bool(row.get("colab_connected")),
-        "colab_auth_state": row.get("colab_auth_state"),
-        "drive_connected": bool(row.get("drive_connected")),
-        "drive_account_id": row.get("drive_account_id"),
-        "drive_account_alias": row.get("drive_account_alias"),
-        "active_instance_count": active_cnt,
-        "instance_count": int(row.get("instance_count") or 0),
-        "idle": active_cnt == 0,
-    }
+    return redact_api_access(data)
 
 
 def _summarize_job_row(row: dict[str, Any]) -> dict[str, Any]:
-    summary: dict[str, Any] = {
-        "id": row.get("id"),
-        "state": row.get("state"),
-        "stage": row.get("stage"),
-        "workflow_key": row.get("workflow_key"),
-        "workflow_version": row.get("workflow_version"),
-        "model_id": row.get("model_id"),
-        "provider": row.get("provider"),
-        "account_id": row.get("account_id"),
-        "account_alias_snapshot": row.get("account_alias_snapshot"),
-        "instance_id": row.get("instance_id"),
-        "gpu_reported": row.get("gpu_reported"),
-        "error_code": row.get("error_code"),
-        "error_message": row.get("error_message"),
-        "created_at": row.get("created_at"),
-        "completed_at": row.get("completed_at"),
-    }
-    if row.get("allocation_retry") is not None:
-        summary["allocation_retry"] = row["allocation_retry"]
-    return summary
-
-
-_ACTIVE_MODEL_STATES = frozenset({"pending", "resolving", "downloading", "verifying", "uploading"})
-_NATIVE_STATUS_BULKY_KEYS = frozenset(
-    {"events", "timeouts", "model_storage_defaults", "native_ssh_account_eligibility", "timing_details"}
-)
+    return summarize_job_row(row)
 
 
 def _summarize_native_status(raw: Any, *, include_events: bool = False, full: bool = False) -> Any:
-    if full or not isinstance(raw, dict):
-        return raw
-    events = raw.get("events") if isinstance(raw.get("events"), list) else []
-    out: dict[str, Any] = {}
-    for k, v in raw.items():
-        if k in _NATIVE_STATUS_BULKY_KEYS:
-            continue
-        out[k] = v
-    if include_events:
-        out["events"] = events
-    else:
-        out["event_count"] = len(events)
-        if events:
-            out["last_event"] = events[0]
-    return out
-
-
-def _summarize_model_library_item(row: dict[str, Any]) -> dict[str, Any]:
-    return {
-        "id": row.get("id"),
-        "filename": row.get("filename"),
-        "model_type": row.get("model_type"),
-        "state": row.get("state"),
-        "size": row.get("size"),
-        "architecture": row.get("architecture"),
-        "source": row.get("source"),
-    }
-
-
-def _summarize_inspect_dep(dep: dict[str, Any]) -> dict[str, Any]:
-    keep = (
-        "node_id",
-        "node_type",
-        "field",
-        "model_type",
-        "reference",
-        "required",
-        "status",
-        "match_kind",
-        "source_hint",
-        "source_hint_via",
-        "air_urn",
-        "matched_library_models",
-        "near_duplicates",
-    )
-    return {k: dep[k] for k in keep if k in dep and dep[k] not in (None, [], {})}
+    return summarize_native_status(raw, include_events=include_events, full=full)
 
 
 def _add_single_model_item(
@@ -427,70 +295,14 @@ def _add_single_model_item(
     sha256: str | None = None,
     no_prepare: bool = False,
 ) -> dict[str, Any]:
-    resolved = client.resolve_model_url(url, model_type=model_type)
-    files = resolved.get("files") or []
-    chosen = None
-    if filename:
-        chosen = next(
-            (f for f in files if f.get("filename") == filename or Path(str(f.get("filename") or "")).name == filename),
-            None,
-        )
-    if chosen is None and len(files) == 1:
-        chosen = files[0]
-    if chosen is None and files and not filename:
-        return {
-            "requires_selection": True,
-            "message": "该链接包含多个文件，请使用 --filename 指定要入库的文件",
-            "files": files,
-        }
-    payload: dict[str, Any] = {
-        "model_type": model_type or (chosen or {}).get("model_type") or "checkpoints",
-        "download_url": (chosen or {}).get("download_url") or url,
-        "source_url": (chosen or {}).get("source_url") or url,
-        "filename": filename or (chosen or {}).get("filename") or Path(url.split("?")[0]).name,
-    }
-    if chosen:
-        for field in ("source", "source_identity", "expected_sha256", "expected_size", "display_name"):
-            if chosen.get(field) is not None:
-                payload[field] = chosen[field]
-    if sha256:
-        payload["expected_sha256"] = sha256
-    created = client.add_library_model(payload)
-    model_id = created.get("id") or (created.get("model") or {}).get("id")
-    created_state = created.get("state") or (created.get("model") or {}).get("state")
-    prepared = None
-    if model_id and not no_prepare and created_state != "ready":
-        prepared = client.prepare_library_model(str(model_id))
-    return {
-        "created": created,
-        "prepare": prepared,
-        "model_id": str(model_id) if model_id else None,
-        "state": created_state,
-    }
-
-
-def _resolve_workflow_param_names(row: dict[str, Any]) -> tuple[str, str, str]:
-    """Return (prompt_key, negative_key, seed_key) for a workflow row."""
-    manifest = row.get("manifest") if isinstance(row.get("manifest"), dict) else {}
-    keys = _extract_param_keys(manifest)
-    prompt_key = (
-        "prompt"
-        if "prompt" in keys
-        else next((k for k in keys if _PROMPT_KEY_RE.search(k) and "neg" not in k.lower()), "prompt")
+    return add_single_model_item(
+        client,
+        url=url,
+        model_type=model_type,
+        filename=filename,
+        sha256=sha256,
+        no_prepare=no_prepare,
     )
-    if "negative_prompt" in keys:
-        negative_key = "negative_prompt"
-    elif "negative" in keys:
-        negative_key = "negative"
-    else:
-        negative_key = next((k for k in keys if _NEGATIVE_KEY_RE.search(k)), "negative_prompt")
-    if "seed" in keys:
-        seed_key = "seed"
-    elif "noise_seed" in keys:
-        seed_key = "noise_seed"
-    else:
-        seed_key = "seed"
-    return prompt_key, negative_key, seed_key
 
 
 def _emit(data: Any, *, compact: bool = False) -> None:
@@ -501,39 +313,19 @@ def _emit(data: Any, *, compact: bool = False) -> None:
 
 
 def _read_config() -> dict[str, Any]:
-    if not CONFIG_PATH.is_file():
-        return {}
-    try:
-        data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
-    except (OSError, ValueError):
-        return {}
+    return read_config(CONFIG_PATH)
 
 
 def _write_config(data: dict[str, Any]) -> None:
-    CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
-    CONFIG_PATH.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    try:
-        os.chmod(CONFIG_PATH, 0o600)
-    except OSError:
-        pass
+    write_config(data, CONFIG_PATH)
 
 
 def _resolve_connection(args: argparse.Namespace) -> tuple[str, str]:
-    cfg = _read_config()
-    base_url = (
-        getattr(args, "base_url", None)
-        or os.getenv("STUDIO_BASE_URL")
-        or cfg.get("base_url")
-        or "http://127.0.0.1:8788"
+    return resolve_connection(
+        base_url=getattr(args, "base_url", None),
+        token=getattr(args, "token", None),
+        config_path=CONFIG_PATH,
     )
-    token = (
-        getattr(args, "token", None)
-        or os.getenv("STUDIO_API_TOKEN")
-        or cfg.get("token")
-        or ""
-    )
-    return str(base_url).rstrip("/"), str(token).strip()
 
 
 def _parse_kv(items: list[str] | None) -> dict[str, Any]:
@@ -562,77 +354,11 @@ def _parse_refs(items: list[str] | None) -> list[tuple[str, str]]:
 
 
 def _gpu_spec(gpu: str | None) -> dict[str, str] | None:
-    if not gpu:
-        return None
-    norm = gpu.strip().upper()
-    if norm in {"CPU", "NONE"}:
-        return {"variant": "VARIANT_CPU", "accelerator": "NONE", "shape": "SHAPE_STANDARD"}
-    if norm in {"T4_HIGHMEM", "T4-HIGHMEM", "T4 HIGHMEM"}:
-        return {"variant": "VARIANT_GPU", "accelerator": "T4", "shape": "SHAPE_HIGHMEM"}
-    return {"variant": "VARIANT_GPU", "accelerator": norm, "shape": "SHAPE_STANDARD"}
-
-
-def _fuzzy_stem(name: str) -> list[str]:
-    stem = Path(name).stem.lower()
-    tokens = [t for t in _STEM_CLEAN_RE.split(stem) if len(t) >= 2 and t not in {"fp8", "fp16", "bf16", "safetensors", "ckpt", "pt", "gguf", "comfy", "v1", "v2"}]
-    return tokens
-
-
-def _find_near_duplicates(dep: dict[str, Any], library_items: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    ref = str(dep.get("reference") or "")
-    ref_tokens = set(_fuzzy_stem(ref))
-    if not ref_tokens:
-        return []
-    dep_type = dep.get("model_type")
-    matches: list[tuple[float, dict[str, Any]]] = []
-    for item in library_items:
-        if item.get("state") != "ready":
-            continue
-        if dep_type and item.get("model_type") and item.get("model_type") != dep_type:
-            continue
-        cand_tokens = set(_fuzzy_stem(str(item.get("filename") or "")))
-        if not cand_tokens:
-            continue
-        overlap = ref_tokens & cand_tokens
-        if not overlap:
-            continue
-        score = len(overlap) / max(len(ref_tokens), len(cand_tokens))
-        if score >= 0.45 or len(overlap) >= 2:
-            matches.append(
-                (
-                    score,
-                    {
-                        "id": item.get("id"),
-                        "filename": item.get("filename"),
-                        "model_type": item.get("model_type"),
-                        "size": item.get("size"),
-                        "similarity": round(score, 2),
-                    },
-                )
-            )
-    matches.sort(key=lambda pair: pair[0], reverse=True)
-    return [entry for _, entry in matches[:5]]
+    return gpu_spec(gpu)
 
 
 def _resolve_workflow_row(client: StudioClient, ident: str, version: str | None = None) -> dict[str, Any]:
-    rows = client.list_workflows()
-    exact_id = next((r for r in rows if r.get("id") == ident), None)
-    if exact_id:
-        return exact_id
-    by_key = [r for r in rows if r.get("workflow_key") == ident]
-    if version is not None:
-        by_ver = [r for r in by_key if str(r.get("workflow_version")) == str(version)]
-        if by_ver:
-            return by_ver[0]
-    published_active = [r for r in by_key if r.get("state") == "published" and r.get("active")]
-    if published_active:
-        return published_active[0]
-    published = [r for r in by_key if r.get("state") == "published"]
-    if published:
-        return published[0]
-    if by_key:
-        return by_key[0]
-    raise StudioClientError(f"找不到工作流：{ident}", code="WORKFLOW_NOT_FOUND")
+    return resolve_workflow_row(client, ident, version=version)
 
 
 # ── Command Handlers ─────────────────────────────────────────────────────────
@@ -660,171 +386,22 @@ def _cmd_config(args: argparse.Namespace) -> Any:
 
 
 def _cmd_status(client: StudioClient, _args: argparse.Namespace) -> Any:
-    health = client.health()
-    settings_data = client.settings()
-    usage_data = client.usage()
-    instances = client.list_instances()
-    active_instances = [
-        {
-            "id": inst.get("id"),
-            "instance_pool": inst.get("instance_pool"),
-            "state": inst.get("state"),
-            "gpu_reported": inst.get("gpu_reported"),
-            "account_alias_snapshot": inst.get("account_alias_snapshot"),
-            "retention_mode": inst.get("retention_mode"),
-            "current_job_id": inst.get("current_job_id"),
-            "idle_deadline_at": inst.get("idle_deadline_at"),
-            "hard_deadline_at": inst.get("hard_deadline_at"),
-        }
-        for inst in instances
-        if isinstance(inst, dict) and not inst.get("runtime_deleted") and inst.get("state") != "deleted"
-    ]
-    native_st = client.native_status()
-    usage_summary = {
-        k: usage_data.get(k)
-        for k in (
-            "timezone",
-            "local_date",
-            "today_actual_cu",
-            "history_actual_cu",
-            "daily_cap_cu",
-            "balance_floor_cu",
-            "active_sessions",
-            "fuse",
-            "cu_guard",
-        )
-        if isinstance(usage_data, dict) and k in usage_data
-    }
-    return {
-        "health": health,
-        "real_enabled": settings_data.get("real_enabled"),
-        "storage": settings_data.get("storage"),
-        "usage": usage_summary,
-        "native": {
-            "active": bool(
-                native_st.get("instance_id")
-                or native_st.get("ready")
-                or native_st.get("state") not in {None, "stopped", "deleted"}
-            ),
-            "state": native_st.get("state"),
-            "stage": native_st.get("stage"),
-            "ready": native_st.get("ready"),
-            "instance_id": native_st.get("instance_id"),
-            "gpu_reported": native_st.get("gpu_reported"),
-        },
-        "active_instances": active_instances,
-        "total_instance_records": len(instances),
-    }
+    return get_studio_status(client)
 
 
 def _cmd_models(client: StudioClient, args: argparse.Namespace) -> Any:
     sub = args.models_cmd
     if sub == "list":
-        data = client.list_model_library(
+        return list_models_data(
+            client,
             model_type=args.model_type,
             query=args.query,
             state=args.state,
             architecture=args.architecture,
+            summary=args.summary,
         )
-        if not isinstance(data, dict):
-            return data
-        items = data.get("items") if isinstance(data.get("items"), list) else []
-        if args.summary:
-            out: dict[str, Any] = {}
-            if "statistics" in data:
-                out["statistics"] = data["statistics"]
-            out["matched_count"] = len(items)
-            out["items"] = [_summarize_model_library_item(m) for m in items if isinstance(m, dict)]
-            for extra_k, extra_v in data.items():
-                if extra_k not in {"statistics", "items", "types"}:
-                    out[extra_k] = extra_v
-            return out
-        ordered: dict[str, Any] = {}
-        if "statistics" in data:
-            ordered["statistics"] = data["statistics"]
-        for k, v in data.items():
-            if k != "statistics":
-                ordered[k] = v
-        return ordered
     if sub == "inspect":
-        src = args.source
-        if src.startswith(("http://", "https://")):
-            payload = {"url": src}
-        else:
-            raw = load_json_file(src)
-            payload = raw if isinstance(raw, dict) else {"workflow": raw}
-        result = client.inspect_workflow_models(payload)
-        lib = client.list_model_library()
-        lib_items = lib.get("items") or []
-        by_id = {item.get("id"): item for item in lib_items if isinstance(item, dict) and item.get("id")}
-        exact_ready, suspected_duplicates, missing_with_hint, missing_no_source = [], [], [], []
-        for dep in result.get("dependencies") or []:
-            if dep.get("status") == "matched":
-                exact_ready.append({**dep, "match_kind": "identity"})
-                continue
-            if dep.get("status") == "needs_confirmation" and dep.get("candidates"):
-                ready_cands = [
-                    {
-                        "id": by_id[cid].get("id"),
-                        "filename": by_id[cid].get("filename"),
-                        "relative_path": by_id[cid].get("relative_path") or by_id[cid].get("filename"),
-                        "model_type": by_id[cid].get("model_type"),
-                        "size": by_id[cid].get("size"),
-                    }
-                    for cid in dep["candidates"]
-                    if cid in by_id and by_id[cid].get("state") == "ready"
-                ]
-                mk = dep.get("match_kind")
-                if ready_cands and (mk == "exact_filename" or (mk is None and len(ready_cands) == 1)):
-                    exact_ready.append({**dep, "match_kind": mk or "exact_filename", "matched_library_models": ready_cands})
-                    continue
-                if ready_cands:
-                    enriched_cand = {**dep, "matched_library_models": ready_cands}
-                    suspected_duplicates.append(enriched_cand)
-                    if dep.get("source_hint"):
-                        missing_with_hint.append(enriched_cand)
-                    else:
-                        missing_no_source.append(enriched_cand)
-                    continue
-            near = _find_near_duplicates(dep, lib_items)
-            enriched = {**dep, "near_duplicates": near}
-            if near:
-                suspected_duplicates.append(enriched)
-            if dep.get("source_hint"):
-                missing_with_hint.append(enriched)
-            else:
-                missing_no_source.append(enriched)
-        dedupe_report = {
-            "ready_exact": [_summarize_inspect_dep(d) for d in exact_ready] if args.summary else exact_ready,
-            "suspected_duplicates": (
-                [_summarize_inspect_dep(d) for d in suspected_duplicates] if args.summary else suspected_duplicates
-            ),
-            "missing_with_hint": (
-                [_summarize_inspect_dep(d) for d in missing_with_hint] if args.summary else missing_with_hint
-            ),
-            "missing_no_source": (
-                [_summarize_inspect_dep(d) for d in missing_no_source] if args.summary else missing_no_source
-            ),
-        }
-        ordered_inspect: dict[str, Any] = {}
-        for k in (
-            "models_ready",
-            "models_ready_strict",
-            "models_ready_by_filename",
-            "summary",
-            "warnings",
-            "format",
-            "node_count",
-            "civitai_air_hints",
-        ):
-            if k in result:
-                ordered_inspect[k] = result[k]
-        ordered_inspect["dedupe_report"] = dedupe_report
-        if not args.summary:
-            for k, v in result.items():
-                if k not in ordered_inspect:
-                    ordered_inspect[k] = v
-        return ordered_inspect
+        return inspect_models_with_dedupe(client, args.source, summary=args.summary)
     if sub == "search":
         return client.search_models(args.query)
     if sub == "resolve":
@@ -999,18 +576,7 @@ def _cmd_models(client: StudioClient, args: argparse.Namespace) -> Any:
 
 
 def _build_native_prep_payload(workflow_path: str | None, ref: str | None) -> dict[str, Any]:
-    if bool(workflow_path) == bool(ref):
-        raise StudioClientError("请提供本地工作流文件路径，或使用 --ref comfy:<name>.json（二选一）", code="CLI_INPUT")
-    if ref:
-        return {"workflow_ref": parse_workflow_ref(ref)}
-    raw = load_json_file(str(workflow_path))
-    if (
-        isinstance(raw, dict)
-        and set(raw).issubset({"workflow", "workflow_ref", "dependencies"})
-        and ("workflow" in raw) != ("workflow_ref" in raw)
-    ):
-        return raw
-    return {"workflow": raw}
+    return build_native_prep_payload(workflow_path=workflow_path, ref=ref)
 
 
 def _cmd_native(client: StudioClient, args: argparse.Namespace) -> Any:
@@ -1204,30 +770,7 @@ def _cmd_native_api(client: StudioClient, args: argparse.Namespace) -> Any:
             generate_template=False,
         )
         if args.summary and isinstance(res, dict):
-            mi = res.get("model_inspection") if isinstance(res.get("model_inspection"), dict) else {}
-            non_ready = [
-                _summarize_inspect_dep(d)
-                for d in (mi.get("dependencies") or [])
-                if isinstance(d, dict)
-                and d.get("required", True)
-                and not d.get("disabled")
-                and d.get("status") != "matched"
-                and not (d.get("status") == "needs_confirmation" and d.get("match_kind") == "exact_filename")
-            ]
-            return {
-                "ok": res.get("ok"),
-                "valid_graph": res.get("valid_graph"),
-                "node_count": res.get("node_count"),
-                "warnings": res.get("warnings"),
-                "known_markers": res.get("known_markers"),
-                "unknown_markers": res.get("unknown_markers"),
-                "approved_check": res.get("approved_check"),
-                "live_nodes": res.get("live_nodes"),
-                "models_ready": mi.get("models_ready"),
-                "models_ready_strict": mi.get("models_ready_strict"),
-                "model_summary": mi.get("summary"),
-                "non_ready_dependencies": non_ready,
-            }
+            return summarize_native_api_check(res)
         return res
     if sub == "test":
         raw = load_json_file(args.workflow)
@@ -1250,14 +793,13 @@ def _cmd_native_api(client: StudioClient, args: argparse.Namespace) -> Any:
 def _cmd_workflow(client: StudioClient, args: argparse.Namespace) -> Any:
     sub = args.workflow_cmd
     if sub == "list":
-        rows = client.list_workflows(model_id=args.model_id)
-        if args.state:
-            rows = [r for r in rows if isinstance(r, dict) and r.get("state") == args.state]
-        if args.active_only:
-            rows = [r for r in rows if isinstance(r, dict) and r.get("active")]
-        if not args.full:
-            rows = [_summarize_workflow_row(r) for r in rows if isinstance(r, dict)]
-        return {"workflows": rows}
+        return list_workflows_data(
+            client,
+            model_id=args.model_id,
+            state=args.state,
+            active_only=args.active_only,
+            full=args.full,
+        )
     if sub == "get":
         return _resolve_workflow_row(client, args.workflow, version=args.version)
     if sub == "schema":
@@ -1358,47 +900,22 @@ def _cmd_creation_api(client: StudioClient, args: argparse.Namespace) -> Any:
         data = client.creation_api_status()
         return data if args.show_secrets else _redact_api_access(data)
     if sub == "export":
-        wf = _resolve_workflow_row(client, args.workflow)
-        tpl = client.creation_api_template(
-            wf["id"],
+        return export_creation_api_template(
+            client,
+            args.workflow,
+            out_path=args.out,
+            key_id=args.key_id,
+            weak=args.weak,
+            prompt_prefix=args.prompt_prefix or "",
             include_prompt=not args.no_prompt,
             include_negative=not args.no_negative,
             include_width=not args.no_width,
             include_height=not args.no_height,
             include_seed=not args.no_seed,
-            prompt_prefix=args.prompt_prefix or "",
+            width=args.width,
+            height=args.height,
+            seed=args.seed,
         )
-        api_template = tpl["api_template"]
-        placeholders = tpl.get("placeholders") if isinstance(tpl.get("placeholders"), dict) else {}
-        saved_to = None
-        if args.out:
-            out_path = Path(args.out)
-            out_path.parent.mkdir(parents=True, exist_ok=True)
-            out_path.write_text(json.dumps(api_template, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-            saved_to = str(out_path.resolve())
-        orig_w = (placeholders.get("%width%") or {}).get("original")
-        orig_h = (placeholders.get("%height%") or {}).get("original")
-        sample_w = args.width if args.width is not None else (orig_w if isinstance(orig_w, int) and not isinstance(orig_w, bool) else 1024)
-        sample_h = args.height if args.height is not None else (orig_h if isinstance(orig_h, int) and not isinstance(orig_h, bool) else 1024)
-        sample_seed = args.seed
-        sample_graph = substitute_st_placeholders(
-            api_template,
-            prompt="sample verification prompt",
-            negative="",
-            seed=sample_seed,
-            width=sample_w,
-            height=sample_h,
-        )
-        key_id = "__weak_default__" if args.weak else args.key_id
-        check_res = client.creation_api_check(sample_graph, key_id=key_id)
-        return {
-            "workflow": tpl["workflow"],
-            "placeholders": placeholders,
-            "json_params": tpl.get("json_params") or [],
-            "saved_to": saved_to,
-            "api_template": None if saved_to else api_template,
-            "check": check_res,
-        }
     if sub == "check":
         raw = load_json_file(args.workflow)
         graph = raw["prompt"] if isinstance(raw, dict) and isinstance(raw.get("prompt"), dict) else raw
@@ -1481,14 +998,12 @@ def _cmd_creation_api(client: StudioClient, args: argparse.Namespace) -> Any:
 def _cmd_accounts(client: StudioClient, args: argparse.Namespace) -> Any:
     sub = args.accounts_cmd
     if sub == "list":
-        rows = client.list_accounts()
-        if not args.include_archived:
-            rows = [r for r in rows if isinstance(r, dict) and not r.get("archived")]
-        if args.idle_only:
-            rows = [r for r in rows if isinstance(r, dict) and int(r.get("active_instance_count") or 0) == 0]
-        if not args.full:
-            rows = [_summarize_account_row(r) for r in rows if isinstance(r, dict)]
-        return {"accounts": rows}
+        return list_accounts_data(
+            client,
+            idle_only=args.idle_only,
+            include_archived=args.include_archived,
+            full=args.full,
+        )
     raise StudioClientError("未知的 accounts 子命令")
 
 
@@ -1523,41 +1038,22 @@ def _cmd_jobs(client: StudioClient, args: argparse.Namespace) -> Any:
 def _cmd_gen(client: StudioClient, args: argparse.Namespace) -> Any:
     sub = args.gen_cmd
     if sub == "run":
-        wf = _resolve_workflow_row(client, args.workflow, version=args.version)
-        project_id = client.ensure_project(args.project_id)
-        params = _parse_kv(args.param)
-        prompt_key, negative_key, seed_key = _resolve_workflow_param_names(wf)
-        if args.prompt is not None:
-            params[prompt_key] = args.prompt
-        if args.negative is not None:
-            params[negative_key] = args.negative
-        if args.seed is not None:
-            params[seed_key] = args.seed
-        asset_ids: list[str] = []
-        for param_key, file_path in _parse_refs(args.ref):
-            uploaded = client.upload_asset(project_id, file_path)
-            aid = uploaded["id"]
-            params[param_key] = aid
-            asset_ids.append(aid)
-        policy: dict[str, Any] = {"provider": args.provider}
-        if args.gpu:
-            policy["compute_spec"] = _gpu_spec(args.gpu)
-        if args.lifecycle:
-            policy["lifecycle"] = args.lifecycle
-        if args.account_id:
-            policy["account_id"] = args.account_id
-        if args.instance_id:
-            policy["instance_id"] = args.instance_id
-        payload: dict[str, Any] = {
-            "project_id": project_id,
-            "model_id": wf["model_id"],
-            "workflow_key": wf["workflow_key"],
-            "workflow_version": wf["workflow_version"],
-            "params": params,
-            "asset_ids": asset_ids,
-            "execution_policy": policy,
-        }
-        job = client.submit_job(payload)
+        job = submit_generation_job(
+            client,
+            args.workflow,
+            version=args.version,
+            project_id=args.project_id,
+            provider=args.provider,
+            gpu=args.gpu,
+            lifecycle=args.lifecycle,
+            account_id=args.account_id,
+            instance_id=args.instance_id,
+            prompt=args.prompt,
+            negative=args.negative,
+            seed=args.seed,
+            params=_parse_kv(args.param),
+            refs=_parse_refs(args.ref),
+        )
         if not args.wait:
             return {"job": job}
         final_job = client.wait_job(
@@ -1949,6 +1445,26 @@ def build_parser() -> argparse.ArgumentParser:
     p_it.add_argument("--target", choices=["creation", "native"], required=True)
     p_it.add_argument("--preview", action="store_true")
 
+    # mcp (Local stdio MCP server)
+    p_mcp = sub.add_parser("mcp", help="Run local stdio MCP server for Claude Desktop / Cursor / Codex / T3 Code")
+    p_mcp.add_argument(
+        "--profile",
+        choices=["readonly", "generate", "admin"],
+        default=None,
+        help="Permission profile (env STUDIO_MCP_PROFILE, default: generate)",
+    )
+    p_mcp.add_argument(
+        "--toolsets",
+        default=None,
+        help="Comma-separated toolsets: generate,native,onboarding or all (env STUDIO_MCP_TOOLSETS, default: generate)",
+    )
+    p_mcp.add_argument(
+        "--image-max-dim",
+        type=int,
+        default=None,
+        help="Max thumbnail dimension for inline MCP ImageContent (default: 1024)",
+    )
+
     return parser
 
 
@@ -1966,6 +1482,18 @@ def main(argv: list[str] | None = None, *, client: StudioClient | None = None) -
     try:
         if args.command == "config":
             _emit(_cmd_config(args), compact=args.compact)
+            return 0
+        if args.command == "mcp":
+            from .mcp_server import run_stdio_server
+
+            base_url, token = _resolve_connection(args)
+            run_stdio_server(
+                base_url=base_url,
+                token=token,
+                profile=args.profile,
+                toolsets=args.toolsets,
+                image_max_dim=args.image_max_dim,
+            )
             return 0
         owns_client = client is None
         if owns_client:
