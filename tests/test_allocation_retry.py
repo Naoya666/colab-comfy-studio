@@ -2629,3 +2629,366 @@ def test_reverse_sweep_stages_evicts_fatal_429_and_expired_cleanup_pending_stage
             reverse_stage.read_job_image(store, job_pinned)
     finally:
         store.engine.dispose()
+
+
+def _make_native_ssh_job(repo: Repository, *, spec: dict, account_id: str | None, max_runtime_minutes: int = 60):
+    from app.gpu.native_connection import SSH
+
+    job = _make_native_job(repo, spec=spec, account_id=account_id, max_runtime_minutes=max_runtime_minutes)
+    policy = {**(job.get("execution_policy") or {}), "native_connection_mode": SSH}
+    snapshot = {**(job.get("snapshot") or {}), "native_connection_mode": SSH}
+    return repo.update(
+        "jobs",
+        job["id"],
+        {"execution_policy": policy, "snapshot": snapshot},
+        "owner",
+    )
+
+
+def _add_cli_ssh_credentials(repo: Repository, account_id: str, monkeypatch):
+    from app.gpu.colab import _CLI_PUBLIC_CLIENT_ID
+    from app.security import encrypt_secret
+    from cryptography.fernet import Fernet
+
+    if not settings.encryption_key:
+        monkeypatch.setattr(settings, "encryption_key", Fernet.generate_key().decode())
+    for purpose in ("colab", "drive"):
+        repo.create(
+            "credentials",
+            "owner",
+            {
+                "provider": "google",
+                "purpose": purpose,
+                "account_id": account_id,
+                "client_id": _CLI_PUBLIC_CLIENT_ID,
+                "expires_at": 2**31,
+                "encrypted_access_token": encrypt_secret("tok"),
+                "encrypted_refresh_token": encrypt_secret("ref"),
+                "auth_state": "healthy",
+            },
+        )
+
+
+def test_native_ssh_cu_unverified_retries_without_consuming_quota_and_dedups_same_attempt(monkeypatch):
+    """Transient balance query failures in Native SSH back off independently (10s->20s->30s),
+    do not consume max_retries or exclude accounts, reset on recovery, and skip redundant
+    second verify_live inside the same allocation attempt.
+    """
+    import time as _time
+
+    from app.gpu import ccu
+
+    monkeypatch.setattr(allocation_retry.random, "uniform", lambda a, b: 0.0)
+    store, repo = _make_store()
+    clock = FakeClock()
+    try:
+        _add_account(repo, "acc-a", "主号A")
+        _add_cli_ssh_credentials(repo, "acc-a", monkeypatch)
+        allocation_retry.save_allocation_retry_settings(
+            store,
+            "owner",
+            {"enabled": True, "gpu_pool": [L4_STD, A100_STD], "retry_interval_seconds": 10, "max_retries": 2},
+            now=clock.now,
+        )
+        job = _make_native_ssh_job(repo, spec=L4_STD, account_id="acc-a")
+
+        # Scripted balance samples: attempt 1 ok -> 503 create fail; next 3 attempts fail balance query; then ok!
+        sample_script = [120.0, None, None, None, 120.0]
+        sample_calls: list[str] = []
+
+        def fake_sample_and_record(r, owner, account, source, **_kw):
+            sample_calls.append(f"{account}:{source}")
+            val = sample_script.pop(0) if sample_script else 120.0
+            with ccu.transaction(r, owner) as session:
+                key = ccu._snapshot_key(owner, account)
+                if val is None:
+                    prev = ccu.setting(session, key)
+                    ccu.setting(session, key, {**prev, "error": "sample_failed", "attempted_at": _time.time()}, owner)
+                    return None
+                data = {"balance": val, "sampled_at": _time.time(), "error": None}
+                ccu.setting(session, key, data, owner)
+                return data
+
+        monkeypatch.setattr(ccu, "sample_and_record", fake_sample_and_record)
+
+        events: list[tuple[str, str]] = []
+        deleted: list[str] = []
+        outcomes = [
+            {
+                "error": ColabError(
+                    "HTTP 503",
+                    error_code="colab_upstream_unavailable",
+                    category="upstream",
+                    phase="assign_post",
+                    http_status=503,
+                    remote_state_unknown=False,
+                )
+            },
+            {"ok": True},
+        ]
+        providers: dict[str, ScriptedColabProvider] = {}
+
+        def provider_factory(j):
+            aid = j.get("account_id") or "acc-a"
+            if aid not in providers:
+                providers[aid] = ScriptedColabProvider(
+                    aid,
+                    eligible_by_account={"acc-a": [L4_STD, A100_STD]},
+                    outcomes=outcomes,
+                    events=events,
+                    deleted_handles=deleted,
+                    clock=clock,
+                    repo=repo,
+                )
+            return providers[aid]
+
+        sched = Scheduler(
+            repo,
+            provider_factory=provider_factory,
+            executor_factory=lambda j: MockGPUExecutor(),
+            config=GpuConfig(enabled=True, real_enabled=True, create_retries=0),
+            clock=clock,
+        )
+
+        # Drive attempt 1 through 503 failure & cleanup back to waiting_for_capacity (retries_used=1, next=A100_STD).
+        for _ in range(20):
+            sched.tick()
+            cur = repo.get("jobs", job["id"], "owner")
+            ar = cur.get("allocation_retry") or {}
+            if cur["state"] == "waiting_for_capacity" and ar.get("retries_used") == 1:
+                break
+            clock.advance(2)
+        cur = repo.get("jobs", job["id"], "owner")
+        assert cur["state"] == "waiting_for_capacity"
+        assert cur["allocation_retry"]["retries_used"] == 1
+        assert cur["allocation_retry"]["next_spec"] == A100_STD
+        # Attempt 1 verified live balance ONLY ONCE (not twice across waiting_for_capacity + allocating)!
+        assert len([c for c in sample_calls if c.endswith(":native_ssh_admission")]) == 1
+
+        # Trigger 3 consecutive CU_UNVERIFIED failures; verify 10s -> 20s -> 30s backoff and untouched retries_used!
+        observed_delays: list[float] = []
+        for expected_cu_retry, expected_delay in [(1, 10.0), (2, 20.0), (3, 30.0)]:
+            cur = repo.get("jobs", job["id"], "owner")
+            wait_until = float(cur.get("retry_not_before_epoch") or clock.now)
+            if wait_until > clock.now:
+                clock.now = wait_until + 0.1
+            before = clock.now
+            sched.tick()
+            after = repo.get("jobs", job["id"], "owner")
+            assert after["state"] == "waiting_for_capacity"
+            ar = after["allocation_retry"]
+            assert ar["active"] is True
+            assert ar["phase"] == "waiting"
+            assert ar["retries_used"] == 1
+            assert ar["cu_unverified_retries"] == expected_cu_retry
+            assert ar["last_error_code"] == allocation_retry.CU_UNVERIFIED_CODE
+            assert ar["next_spec"] == A100_STD
+            assert ar["excluded_accounts"] == {}
+            observed_delays.append(round(float(ar["next_retry_at"]) - before, 1))
+            assert observed_delays[-1] == expected_delay
+
+        # 4th try recovers balance query and allocates A100_STD successfully with only 1 live sample for this attempt.
+        cur = repo.get("jobs", job["id"], "owner")
+        clock.now = float(cur["retry_not_before_epoch"]) + 0.1
+        admission_before_recovery = len([c for c in sample_calls if c.endswith(":native_ssh_admission")])
+        final = _drive_scheduler(sched, repo, job["id"], clock, stop_states={"running", "completed", "failed"}, max_ticks=30)
+        assert final["state"] in {"running", "completed"}
+        assert final["allocation_retry"]["phase"] == "succeeded"
+        assert final["allocation_retry"]["retries_used"] == 1
+        assert final["allocation_retry"]["cu_unverified_retries"] == 0
+        assert events == [("acc-a", "L4:SHAPE_STANDARD"), ("acc-a", "A100:SHAPE_STANDARD")]
+        assert len([c for c in sample_calls if c.endswith(":native_ssh_admission")]) == admission_before_recovery + 1
+    finally:
+        store.engine.dispose()
+
+
+def test_native_ssh_cu_unverified_aborts_after_consecutive_and_duration_caps(monkeypatch):
+    """Persistent balance query failure must eventually abort cleanly (and update allocation_retry)
+    after hitting either CU_UNVERIFIED_MAX_CONSECUTIVE or CU_UNVERIFIED_MAX_DURATION_SECONDS.
+    """
+    import time as _time
+
+    from app.gpu import ccu
+
+    monkeypatch.setattr(allocation_retry.random, "uniform", lambda a, b: 0.0)
+    monkeypatch.setattr(allocation_retry, "CU_UNVERIFIED_MAX_CONSECUTIVE", 3)
+    store, repo = _make_store()
+    clock = FakeClock()
+    try:
+        _add_account(repo, "acc-a", "主号A")
+        _add_cli_ssh_credentials(repo, "acc-a", monkeypatch)
+        allocation_retry.save_allocation_retry_settings(
+            store,
+            "owner",
+            {"enabled": True, "gpu_pool": [L4_STD], "retry_interval_seconds": 10, "max_retries": 5},
+            now=clock.now,
+        )
+
+        def always_fail_sample(r, owner, account, source, **_kw):
+            with ccu.transaction(r, owner) as session:
+                key = ccu._snapshot_key(owner, account)
+                ccu.setting(session, key, {"error": "sample_failed", "attempted_at": _time.time()}, owner)
+            return None
+
+        monkeypatch.setattr(ccu, "sample_and_record", always_fail_sample)
+
+        # 1) Consecutive cap (3 retries allowed -> 4th failure aborts cleanly).
+        job1 = _make_native_ssh_job(repo, spec=L4_STD, account_id="acc-a")
+        sched = Scheduler(
+            repo,
+            provider_factory=lambda j: ScriptedColabProvider(
+                "acc-a", eligible_by_account={"acc-a": [L4_STD]}, outcomes=[], events=[], deleted_handles=[], clock=clock
+            ),
+            executor_factory=lambda j: MockGPUExecutor(),
+            config=GpuConfig(enabled=True, real_enabled=True, create_retries=0),
+            clock=clock,
+        )
+        # Advance queued -> validating -> waiting_for_capacity
+        for _ in range(2):
+            sched.tick()
+        for expected in (1, 2, 3):
+            cur = repo.get("jobs", job1["id"], "owner")
+            if cur.get("retry_not_before_epoch"):
+                clock.now = float(cur["retry_not_before_epoch"]) + 0.1
+            sched.tick()
+            after = repo.get("jobs", job1["id"], "owner")
+            assert after["state"] == "waiting_for_capacity"
+            assert after["allocation_retry"]["cu_unverified_retries"] == expected
+            assert after["allocation_retry"]["retries_used"] == 0
+
+        # 4th consecutive failure exceeds cap -> clean abort + terminal failed.
+        cur = repo.get("jobs", job1["id"], "owner")
+        clock.now = float(cur["retry_not_before_epoch"]) + 0.1
+        sched.tick()
+        aborted1 = repo.get("jobs", job1["id"], "owner")
+        assert aborted1["state"] == "failed"
+        assert aborted1["error_code"] == allocation_retry.CU_UNVERIFIED_CODE
+        assert aborted1["allocation_retry"]["active"] is False
+        assert aborted1["allocation_retry"]["phase"] == "aborted"
+        assert "上限" in (aborted1["allocation_retry"].get("stop_reason") or "")
+
+        # 2) Duration cap (>= 600s since first failure aborts even if consecutive count < cap).
+        monkeypatch.setattr(allocation_retry, "CU_UNVERIFIED_MAX_CONSECUTIVE", 10)
+        job2 = _make_native_ssh_job(repo, spec=L4_STD, account_id="acc-a")
+        for _ in range(2):
+            sched.tick()
+        sched.tick()  # 1st failure sets cu_unverified_since
+        mid = repo.get("jobs", job2["id"], "owner")
+        assert mid["state"] == "waiting_for_capacity"
+        assert mid["allocation_retry"]["cu_unverified_retries"] == 1
+        clock.advance(allocation_retry.CU_UNVERIFIED_MAX_DURATION_SECONDS + 5.0)
+        sched.tick()
+        aborted2 = repo.get("jobs", job2["id"], "owner")
+        assert aborted2["state"] == "failed"
+        assert aborted2["error_code"] == allocation_retry.CU_UNVERIFIED_CODE
+        assert aborted2["allocation_retry"]["active"] is False
+        assert aborted2["allocation_retry"]["phase"] == "aborted"
+        assert "持续" in (aborted2["allocation_retry"].get("stop_reason") or "")
+    finally:
+        store.engine.dispose()
+
+
+def test_native_ssh_cu_required_aborts_immediately_and_multi_account_unverified_recovers(monkeypatch):
+    """Confirmed 0 CU aborts immediately without retrying, while multi-account pools where all
+    accounts temporarily fail balance sampling wait and recover cleanly without excluding accounts.
+    """
+    import time as _time
+
+    from app.gpu import ccu
+
+    monkeypatch.setattr(allocation_retry.random, "uniform", lambda a, b: 0.0)
+    store, repo = _make_store()
+    clock = FakeClock()
+    try:
+        _add_account(repo, "acc-a", "主号A")
+        _add_account(repo, "acc-b", "备号B")
+        _add_cli_ssh_credentials(repo, "acc-a", monkeypatch)
+        _add_cli_ssh_credentials(repo, "acc-b", monkeypatch)
+        allocation_retry.save_allocation_retry_settings(
+            store,
+            "owner",
+            {"enabled": True, "gpu_pool": [L4_STD], "retry_interval_seconds": 10, "max_retries": 5},
+            now=clock.now,
+        )
+
+        # Part 1: Confirmed 0 CU on pinned account -> immediate abort, zero GPU create calls!
+        create_events: list[tuple[str, str]] = []
+
+        def zero_cu_sample(r, owner, account, source, **_kw):
+            with ccu.transaction(r, owner) as session:
+                data = {"balance": 0.0, "sampled_at": _time.time(), "error": None}
+                ccu.setting(session, ccu._snapshot_key(owner, account), data, owner)
+            return data
+
+        monkeypatch.setattr(ccu, "sample_and_record", zero_cu_sample)
+        job_zero = _make_native_ssh_job(repo, spec=L4_STD, account_id="acc-a")
+        providers: dict[str, ScriptedColabProvider] = {}
+
+        def _provider_factory(j):
+            aid = j.get("account_id") or "acc-a"
+            if aid not in providers:
+                providers[aid] = ScriptedColabProvider(
+                    aid,
+                    eligible_by_account={"acc-a": [L4_STD], "acc-b": [L4_STD]},
+                    outcomes=[{"ok": True}],
+                    events=create_events,
+                    deleted_handles=[],
+                    clock=clock,
+                    repo=repo,
+                )
+            return providers[aid]
+
+        sched = Scheduler(
+            repo,
+            provider_factory=_provider_factory,
+            executor_factory=lambda j: MockGPUExecutor(),
+            config=GpuConfig(enabled=True, real_enabled=True, create_retries=0),
+            clock=clock,
+        )
+        failed_zero = _drive_scheduler(sched, repo, job_zero["id"], clock, stop_states={"failed", "running"}, max_ticks=10)
+        assert failed_zero["state"] == "failed"
+        assert failed_zero["error_code"] == "NATIVE_SSH_CU_REQUIRED"
+        assert failed_zero["allocation_retry"]["active"] is False
+        assert failed_zero["allocation_retry"]["phase"] == "aborted"
+        assert create_events == []
+
+        # Part 2: Multi-account auto-select where BOTH accounts fail balance query on round 1,
+        # then acc-b recovers on round 2 -> succeeds on acc-b with retries_used == 0!
+        with ccu.transaction(repo, "owner") as session:
+            for aid in ("acc-a", "acc-b"):
+                ccu.setting(session, ccu._snapshot_key("owner", aid), {"balance": 50.0, "sampled_at": _time.time(), "error": None}, "owner")
+        round_state = {"calls": 0}
+
+        def multi_flaky_sample(r, owner, account, source, **_kw):
+            round_state["calls"] += 1
+            with ccu.transaction(r, owner) as session:
+                key = ccu._snapshot_key(owner, account)
+                # First 2 calls (acc-a, acc-b in round 1) both fail; round 2 acc-a still fails, acc-b succeeds!
+                if round_state["calls"] <= 2 or account == "acc-a":
+                    ccu.setting(session, key, {"error": "sample_failed", "attempted_at": _time.time()}, owner)
+                    return None
+                data = {"balance": 50.0, "sampled_at": _time.time(), "error": None}
+                ccu.setting(session, key, data, owner)
+                return data
+
+        monkeypatch.setattr(ccu, "sample_and_record", multi_flaky_sample)
+        job_multi = _make_native_ssh_job(repo, spec=L4_STD, account_id=None)
+        for _ in range(2):
+            sched.tick()
+        # Round 1: both accounts fail balance query -> defers cleanly in waiting_for_capacity
+        sched.tick()
+        waiting = repo.get("jobs", job_multi["id"], "owner")
+        assert waiting["state"] == "waiting_for_capacity"
+        assert waiting["allocation_retry"]["cu_unverified_retries"] == 1
+        assert waiting["allocation_retry"]["retries_used"] == 0
+        assert waiting["allocation_retry"]["excluded_accounts"] == {}
+
+        # Round 2: after backoff, acc-a still fails, acc-b recovers and runs!
+        clock.now = float(waiting["retry_not_before_epoch"]) + 0.1
+        done = _drive_scheduler(sched, repo, job_multi["id"], clock, stop_states={"running", "completed", "failed"}, max_ticks=20)
+        assert done["state"] in {"running", "completed"}
+        assert done["account_id"] == "acc-b"
+        assert done["allocation_retry"]["retries_used"] == 0
+        assert done["allocation_retry"]["cu_unverified_retries"] == 0
+    finally:
+        store.engine.dispose()

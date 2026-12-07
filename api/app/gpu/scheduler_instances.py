@@ -128,6 +128,7 @@ class SchedulerInstancesMixin:
             if job.get("selection_reason") in {"reuse_idle", "requested_instance", "requested_ephemeral_standby"} and not self._lease(job):
                 return self._reuse_instance_lease(job, self._service_instance_for_job(job))
             return job
+        ssh_verified: tuple[str, float] | None = None
         try:
             from .native_connection import SSH, resolve_lease_connection_mode
 
@@ -143,6 +144,7 @@ class SchedulerInstancesMixin:
                     if not current or current.get("cancel_requested") or current.get("state") != job.get("state"):
                         return current or job
                     native_admission.recheck_live(self.store, job["owner_id"], account, version)
+                    ssh_verified = (account, float(version))
                     allocation_job = {**allocation_job, "native_ssh_verified_account": account}
                     instance = self._instance_call("allocate", allocation_job)
             else:
@@ -164,7 +166,18 @@ class SchedulerInstancesMixin:
         job = self._get("jobs", job["id"], job.get("owner_id")) or job
         if not job.get("lease_id") and instance.get("lease_id"):
             job = self._reuse_instance_lease(job, instance)
-        return self._merge_instance(job, instance)
+        job = self._merge_instance(job, instance)
+        if ssh_verified is not None and job.get("account_id") == ssh_verified[0]:
+            job = self._update(
+                "jobs",
+                job["id"],
+                {
+                    "native_ssh_verified_account": ssh_verified[0],
+                    "native_ssh_verified_at": ssh_verified[1],
+                },
+                job.get("owner_id"),
+            )
+        return job
 
     def _reuse_instance_lease(self, job: dict, instance: dict | None) -> dict:
         """Retarget a retained lease under the same admission fence as claim/allocate."""

@@ -10,6 +10,8 @@ test('allocation retry copy helper and settings UI wiring', async () => {
   const copySource = fs.readFileSync(path.join(root, 'src/lib/allocation-retry-copy.ts'), 'utf8');
   assert.match(copySource, /export function formatAllocationRetryHeadline/);
   assert.match(copySource, /export function countDistinctDriveAccounts/);
+  assert.match(copySource, /NATIVE_SSH_CU_UNVERIFIED/);
+  assert.match(copySource, /余额核验暂时失败/);
 
   const settingsPage = fs.readFileSync(path.join(root, 'src/pages/SettingsPage.tsx'), 'utf8');
   assert.match(settingsPage, /AllocationRetrySettings/);

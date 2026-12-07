@@ -222,6 +222,8 @@ export interface AllocationRetryState {
   attempt?: number;
   retries_used?: number;
   max_retries?: number;
+  cu_unverified_retries?: number;
+  cu_unverified_max_retries?: number;
   interval_seconds?: number;
   next_retry_at?: number | null;
   candidate_specs?: GpuSpecKey[];

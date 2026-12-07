@@ -1560,3 +1560,84 @@ def test_balance_drop_edge_cases_idle_expiry_outage_and_external_assignment(tmp_
     assert ext_seg["had_external_assignment"] is True
     rates = dynamic_rate_map(repo, OWNER, now=t0 + 2100, force_refresh=True)
     assert "G4:SHAPE_STANDARD" not in rates
+
+
+def test_sample_account_balance_retries_transient_network_errors(tmp_path, monkeypatch):
+    """Transient network/5xx errors in balance sampling retry briefly before failing."""
+    from app.gpu.colab import ColabError, GoogleColabProvider
+
+    repo = make_repo(tmp_path, "sample_retry.db")
+    sleeps: list[float] = []
+    calls = {"count": 0}
+    monkeypatch.setattr(ccu, "_SAMPLE_RETRY_DELAYS", (0.2, 0.4))
+    monkeypatch.setattr(ccu.time, "sleep", lambda s: sleeps.append(float(s)))
+
+    def flaky_subscription(self):
+        calls["count"] += 1
+        if calls["count"] < 3:
+            raise ColabError(
+                "connect timeout",
+                error_code="colab_network_error",
+                category="network",
+                phase="subscription",
+                timeout_kind="connect",
+                elapsed_seconds=8.0,
+            )
+        return {"paidComputeUnitsBalance": 88.5, "consumptionRateHourly": 0.0, "assignmentsCount": 0}
+
+    monkeypatch.setattr(GoogleColabProvider, "subscription", flaky_subscription)
+    result = ccu.sample_account_balance(repo, OWNER, "acc-flaky")
+    assert result is not None
+    assert result["status"] == "ok"
+    assert result["balance"] == pytest.approx(88.5)
+    assert calls["count"] == 3
+    assert sleeps == [0.2, 0.4]
+
+
+def test_sample_account_balance_does_not_retry_auth_or_rate_limit(tmp_path, monkeypatch):
+    """Auth invalidation and HTTP 429 rate limits must fail fast without retrying."""
+    from app.gpu.colab import ColabError, GoogleColabProvider
+
+    repo = make_repo(tmp_path, "sample_no_retry.db")
+    sleeps: list[float] = []
+    monkeypatch.setattr(ccu, "_SAMPLE_RETRY_DELAYS", (0.2, 0.4))
+    monkeypatch.setattr(ccu.time, "sleep", lambda s: sleeps.append(float(s)))
+
+    auth_calls = {"count": 0}
+
+    def auth_revoked_subscription(self):
+        auth_calls["count"] += 1
+        raise ColabError(
+            "revoked",
+            error_code="colab_auth_revoked",
+            category="auth",
+            phase="auth",
+            http_status=401,
+        )
+
+    monkeypatch.setattr(GoogleColabProvider, "subscription", auth_revoked_subscription)
+    auth_res = ccu.sample_account_balance(repo, OWNER, "acc-auth")
+    assert auth_res is not None
+    assert auth_res["status"] == "auth_invalid"
+    assert auth_calls["count"] == 1
+    assert sleeps == []
+
+    rl_calls = {"count": 0}
+
+    def rate_limited_subscription(self):
+        rl_calls["count"] += 1
+        raise ColabError(
+            "rate limited",
+            error_code="colab_rate_limited",
+            category="rate_limit",
+            phase="subscription",
+            http_status=429,
+        )
+
+    monkeypatch.setattr(GoogleColabProvider, "subscription", rate_limited_subscription)
+    rl_res = ccu.sample_account_balance(repo, OWNER, "acc-429")
+    assert rl_res is not None
+    assert rl_res["status"] == "transient_error"
+    assert rl_res["error_code"] == "colab_rate_limited"
+    assert rl_calls["count"] == 1
+    assert sleeps == []

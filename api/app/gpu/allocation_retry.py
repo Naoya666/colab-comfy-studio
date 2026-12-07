@@ -48,6 +48,10 @@ MIN_MAX_RETRIES = 1
 MAX_MAX_RETRIES = 60
 DEFAULT_MAX_RETRIES = 20
 MAX_HISTORY_ENTRIES = 20
+CU_UNVERIFIED_CODE = "NATIVE_SSH_CU_UNVERIFIED"
+CU_UNVERIFIED_MAX_CONSECUTIVE = 10
+CU_UNVERIFIED_MAX_DURATION_SECONDS = 600.0
+CU_UNVERIFIED_BACKOFF_SECONDS = (10.0, 20.0, 30.0)
 
 GLOBAL_FATAL_CODES = frozenset({
     "colab_rate_limited",
@@ -79,6 +83,8 @@ ACCOUNT_FATAL_CODES = CREDENTIAL_FATAL_CODES | frozenset({
     "colab_auth_failed",
     "colab_quota_exceeded",
     "CU_BALANCE_FLOOR_REACHED",
+    "NATIVE_SSH_CU_REQUIRED",
+    "NATIVE_SSH_CLI_REQUIRED",
     "ACCOUNT_UNAVAILABLE",
     "ACCOUNT_NOT_FOUND",
     "ACCOUNT_DISABLED",
@@ -106,6 +112,7 @@ RETRYABLE_ALLOCATION_CODES = frozenset({
     "gpu_provider_unavailable",
     "gpu_runtime_inspect_failed",
     "gpu_runtime_missing",
+    CU_UNVERIFIED_CODE,
 })
 
 
@@ -650,6 +657,8 @@ def public_allocation_retry(raw: Any) -> dict[str, Any] | None:
         "attempt",
         "retries_used",
         "max_retries",
+        "cu_unverified_retries",
+        "cu_unverified_max_retries",
         "interval_seconds",
         "next_retry_at",
         "candidate_specs",
@@ -711,6 +720,9 @@ def sync_attempt_state(
             "attempt": 1,
             "retries_used": 0,
             "max_retries": int(cfg["max_retries"]),
+            "cu_unverified_retries": 0,
+            "cu_unverified_max_retries": CU_UNVERIFIED_MAX_CONSECUTIVE,
+            "cu_unverified_since": None,
             "interval_seconds": int(cfg["retry_interval_seconds"]),
             "attempt_started_at": float(now),
             "next_retry_at": None,
@@ -746,6 +758,9 @@ def sync_attempt_state(
             active=True,
             phase="allocating",
             max_retries=int(cfg["max_retries"]),
+            cu_unverified_retries=0,
+            cu_unverified_max_retries=CU_UNVERIFIED_MAX_CONSECUTIVE,
+            cu_unverified_since=None,
             interval_seconds=int(cfg["retry_interval_seconds"]),
             attempt_started_at=attempt_started_at,
             next_retry_at=None,
@@ -806,6 +821,8 @@ def mark_succeeded(
     state["next_spec"] = None
     state["next_account_id"] = None
     state["next_account_alias"] = None
+    state["cu_unverified_retries"] = 0
+    state["cu_unverified_since"] = None
     if actual_spec:
         norm = _normalize_spec_dict(actual_spec)
         if norm:
@@ -986,6 +1003,9 @@ def maybe_defer_allocation_retry(
     now: float,
     *,
     jitter_fn: Callable[[], float] | None = None,
+    error_code: str | None = None,
+    error_message: str | None = None,
+    error_details: Mapping[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     """After an allocation failure's lease is confirmed deleted, defer the job back to
     ``waiting_for_capacity`` for its next retry attempt, or return ``None`` to finalize failure.
@@ -1017,10 +1037,11 @@ def maybe_defer_allocation_retry(
             if (lrow.data or {}).get("owner_job_id") == job["id"] and lrow.state != "deleted":
                 return None
 
-        err_code = jdata.get("error_code") or job.get("error_code")
-        err_msg = jdata.get("error_message") or job.get("error_message")
-        err_details = jdata.get("error_details") or job.get("error_details")
+        err_code = error_code if error_code is not None else (jdata.get("error_code") or job.get("error_code"))
+        err_msg = error_message if error_message is not None else (jdata.get("error_message") or job.get("error_message"))
+        err_details = error_details if error_details is not None else (jdata.get("error_details") or job.get("error_details"))
         err_kind = classify_allocation_error(err_code, err_msg, err_details)
+        is_cu_unverified = err_code == CU_UNVERIFIED_CODE
 
         existing = jdata.get("allocation_retry") if isinstance(jdata.get("allocation_retry"), Mapping) else {}
         state = copy.deepcopy(dict(existing))
@@ -1032,6 +1053,8 @@ def maybe_defer_allocation_retry(
 
         retries_used = int(state.get("retries_used") or 0)
         attempt = int(state.get("attempt") or 1)
+        cu_unverified_retries = int(state.get("cu_unverified_retries") or 0)
+        cu_unverified_since = state.get("cu_unverified_since")
         max_retries = int(cfg["max_retries"])
         interval_seconds = int(cfg["retry_interval_seconds"])
         excluded_accounts: dict[str, dict[str, str]] = copy.deepcopy(state.get("excluded_accounts") or {})
@@ -1072,6 +1095,9 @@ def maybe_defer_allocation_retry(
                 attempt=attempt,
                 retries_used=retries_used,
                 max_retries=max_retries,
+                cu_unverified_retries=cu_unverified_retries,
+                cu_unverified_max_retries=CU_UNVERIFIED_MAX_CONSECUTIVE,
+                cu_unverified_since=cu_unverified_since,
                 interval_seconds=interval_seconds,
                 next_retry_at=None,
                 candidate_specs=candidates,
@@ -1124,7 +1150,11 @@ def maybe_defer_allocation_retry(
                     "code": str(err_code or "account_fatal"),
                     "reason": str(err_msg or "账号异常"),
                 }
-                if err_code not in CREDENTIAL_FATAL_CODES | {"CU_BALANCE_FLOOR_REACHED"}:
+                if err_code not in CREDENTIAL_FATAL_CODES | {
+                    "CU_BALANCE_FLOOR_REACHED",
+                    "NATIVE_SSH_CU_REQUIRED",
+                    "NATIVE_SSH_CLI_REQUIRED",
+                }:
                     from app import telegram_notify
 
                     telegram_notify.notify_account_fatal(
@@ -1154,7 +1184,26 @@ def maybe_defer_allocation_retry(
             if isinstance(failed_acct, str) and failed_acct and failed_spec_id:
                 ineligible_pairs.add(f"{failed_acct}|{failed_spec_id}")
 
-        if err_kind == "retryable" and retries_used >= max_retries:
+        if is_cu_unverified:
+            elapsed_unverified = (
+                max(0.0, float(now) - float(cu_unverified_since))
+                if isinstance(cu_unverified_since, (int, float))
+                else 0.0
+            )
+            if cu_unverified_retries >= CU_UNVERIFIED_MAX_CONSECUTIVE:
+                _abort(
+                    "aborted",
+                    f"连续无法确认账号 CU 余额已达上限（{cu_unverified_retries}/{CU_UNVERIFIED_MAX_CONSECUTIVE}），已停止自动排队抢卡，请检查网络或刷新余额后重试",
+                )
+                return None
+            if cu_unverified_since is not None and elapsed_unverified >= CU_UNVERIFIED_MAX_DURATION_SECONDS:
+                minutes = max(1, int(round(elapsed_unverified / 60.0)))
+                _abort(
+                    "aborted",
+                    f"连续无法确认账号 CU 余额已持续 {minutes} 分钟，已停止自动排队抢卡，请检查网络或刷新余额后重试",
+                )
+                return None
+        elif err_kind == "retryable" and retries_used >= max_retries:
             _abort("exhausted", f"已达到最大自动重试次数（{max_retries}/{max_retries}），停止排队抢卡")
             return None
 
@@ -1194,33 +1243,69 @@ def maybe_defer_allocation_retry(
                 if not account_allows_allocation_spec(adata, cand_spec):
                     effective_ineligible.add(f"{aid}|{spec_id(cand_spec)}")
 
-        next_pair = _pick_next_pair(
-            accounts,
-            candidates,
-            last_account_id=failed_acct if isinstance(failed_acct, str) else None,
-            last_spec_id=failed_spec_id,
-            ineligible_pairs=effective_ineligible,
-        )
+        if is_cu_unverified:
+            preferred_acct = failed_acct if isinstance(failed_acct, str) and failed_acct in accounts else accounts[0]
+            preferred_spec = (
+                failed_spec
+                if failed_spec is not None and any(spec_id(s) == failed_spec_id for s in candidates)
+                else candidates[0]
+            )
+            preferred_pair_key = f"{preferred_acct}|{spec_id(preferred_spec)}"
+            if preferred_pair_key not in effective_ineligible:
+                next_pair = (preferred_acct, preferred_spec)
+            else:
+                next_pair = _pick_next_pair(
+                    accounts,
+                    candidates,
+                    last_account_id=None,
+                    last_spec_id=failed_spec_id,
+                    ineligible_pairs=effective_ineligible,
+                )
+        else:
+            next_pair = _pick_next_pair(
+                accounts,
+                candidates,
+                last_account_id=failed_acct if isinstance(failed_acct, str) else None,
+                last_spec_id=failed_spec_id,
+                ineligible_pairs=effective_ineligible,
+            )
         if next_pair is None:
             _abort("aborted", "所有候选账号均不支持重试显卡池中的任何规格，已停止自动排队抢卡")
             return None
 
         next_acct, next_spec = next_pair
         next_alias = alias_map.get(next_acct, next_acct)
-        if err_kind == "retryable":
-            retries_used += 1
-        next_attempt = attempt + 1
+        if isinstance(failed_acct, str) and (not failed_alias or failed_alias == failed_acct):
+            failed_alias = alias_map.get(failed_acct, failed_acct)
+            if history:
+                history[-1]["account_alias"] = failed_alias
 
-        if err_kind == "spec_ineligible":
-            delay = 0.0
-        elif err_kind == "account_fatal":
-            delay = 2.0
-        else:
-            attempt_started_at = _resolve_attempt_started_at(session, owner_id, jdata, lease, state)
-            elapsed = max(0.0, float(now) - attempt_started_at) if attempt_started_at is not None else 0.0
-            remaining = max(0.0, float(interval_seconds) - elapsed)
+        if is_cu_unverified:
+            cu_unverified_retries += 1
+            if cu_unverified_since is None:
+                cu_unverified_since = float(now)
+            next_attempt = attempt
+            backoff_idx = min(cu_unverified_retries - 1, len(CU_UNVERIFIED_BACKOFF_SECONDS) - 1)
+            base_delay = CU_UNVERIFIED_BACKOFF_SECONDS[backoff_idx]
             jitter = float(jitter_fn()) if jitter_fn is not None else random.uniform(0.0, JITTER_MAX_SECONDS)
-            delay = remaining + max(0.0, min(JITTER_MAX_SECONDS, jitter))
+            delay = base_delay + max(0.0, min(JITTER_MAX_SECONDS, jitter))
+        else:
+            cu_unverified_retries = 0
+            cu_unverified_since = None
+            if err_kind == "retryable":
+                retries_used += 1
+            next_attempt = attempt + 1
+
+            if err_kind == "spec_ineligible":
+                delay = 0.0
+            elif err_kind == "account_fatal":
+                delay = 2.0
+            else:
+                attempt_started_at = _resolve_attempt_started_at(session, owner_id, jdata, lease, state)
+                elapsed = max(0.0, float(now) - attempt_started_at) if attempt_started_at is not None else 0.0
+                remaining = max(0.0, float(interval_seconds) - elapsed)
+                jitter = float(jitter_fn()) if jitter_fn is not None else random.uniform(0.0, JITTER_MAX_SECONDS)
+                delay = remaining + max(0.0, min(JITTER_MAX_SECONDS, jitter))
         next_retry_at = float(now) + delay
 
         # Close any stale non-terminal execution row.
@@ -1281,6 +1366,8 @@ def maybe_defer_allocation_retry(
             "gpu_diagnostics",
             "account_id",
             "account_alias_snapshot",
+            "native_ssh_verified_account",
+            "native_ssh_verified_at",
             "reverse_execution_exited",
             "execution_ended_at",
             "execution_seconds",
@@ -1315,6 +1402,9 @@ def maybe_defer_allocation_retry(
             attempt=next_attempt,
             retries_used=retries_used,
             max_retries=max_retries,
+            cu_unverified_retries=cu_unverified_retries,
+            cu_unverified_max_retries=CU_UNVERIFIED_MAX_CONSECUTIVE,
+            cu_unverified_since=cu_unverified_since,
             interval_seconds=interval_seconds,
             attempt_started_at=None,
             next_retry_at=next_retry_at,
@@ -1359,7 +1449,13 @@ def maybe_defer_allocation_retry(
         job_row.updated_at = utcnow()
 
         next_spec_label = format_spec_label(next_spec)
-        if err_kind == "spec_ineligible":
+        if is_cu_unverified:
+            timing = "即将重新核验" if delay < 0.5 else f"将在 {max(1, int(round(delay)))} 秒后重新核验"
+            msg = (
+                f"账号 CU 余额查询暂时失败（第 {cu_unverified_retries}/{CU_UNVERIFIED_MAX_CONSECUTIVE} 次等待，"
+                f"不消耗抢卡次数），{timing} {next_alias} 余额并继续抢卡 · {next_spec_label}"
+            )
+        elif err_kind == "spec_ineligible":
             msg = f"账号「{failed_alias}」无 {format_spec_label(failed_spec)} 申请资格，立即切换尝试 {next_alias} · {next_spec_label}"
         elif err_kind == "account_fatal":
             msg = f"账号「{failed_alias}」异常（{err_code}）已移出本次轮换，即将切换至 {next_alias} · {next_spec_label}"

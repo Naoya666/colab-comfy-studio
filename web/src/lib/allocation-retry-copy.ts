@@ -24,6 +24,11 @@ export function formatAllocationRetryHeadline(
     const countdown = retry.next_retry_at ? Math.max(0, Math.ceil(retry.next_retry_at - nowSec)) : 0;
     const targetSpec = formatRetrySpec(retry.next_spec);
     const targetAcct = retry.next_account_alias ? `${retry.next_account_alias} · ` : '';
+    if (retry.last_error_code === 'NATIVE_SSH_CU_UNVERIFIED' && (retry.cu_unverified_retries ?? 0) > 0) {
+      const cuUsed = retry.cu_unverified_retries ?? 0;
+      const cuMax = retry.cu_unverified_max_retries ?? 10;
+      return `余额核验暂时失败（第 ${cuUsed}/${cuMax} 次等待，不消耗抢卡次数）· ${countdown > 0 ? `${countdown} 秒后重新核验` : '即将重新核验'} ${targetAcct}${targetSpec}`;
+    }
     return `自动排队抢卡中（第 ${used}/${max} 次重试）· ${countdown > 0 ? `${countdown} 秒后尝试` : '即将尝试'} ${targetAcct}${targetSpec}`;
   }
   if (phase === 'allocating') {

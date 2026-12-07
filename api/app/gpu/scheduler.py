@@ -925,10 +925,24 @@ class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin, SchedulerRevers
         if resolve_lease_connection_mode(job) == SSH:
             from . import native_admission
 
-            try:
-                ssh_version = native_admission.verify_live(self.store, job["owner_id"], job.get("account_id"))
-            except APIError as exc:
-                return self._begin_failure(job, exc.code, exc.message)
+            verified_acct = job.get("native_ssh_verified_account")
+            verified_at = job.get("native_ssh_verified_at")
+            if (
+                verified_acct
+                and verified_acct == job.get("account_id")
+                and isinstance(verified_at, (int, float))
+                and 0 <= (time.time() - float(verified_at)) <= 30.0
+            ):
+                try:
+                    native_admission.recheck_live(self.store, job["owner_id"], job["account_id"], float(verified_at))
+                    ssh_version = float(verified_at)
+                except APIError:
+                    ssh_version = None
+            if ssh_version is None:
+                try:
+                    ssh_version = native_admission.verify_live(self.store, job["owner_id"], job.get("account_id"))
+                except APIError as exc:
+                    return self._begin_failure(job, exc.code, exc.message)
         else:
             job = self._sample_allocation_baseline(job, lease)
         try:
@@ -1341,6 +1355,28 @@ class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin, SchedulerRevers
                 cleanup_final_state=outcome,
                 **extra,
             )
+        current_job = current or job
+        ar = current_job.get("allocation_retry") if isinstance(current_job.get("allocation_retry"), dict) else None
+        already_aborted = bool(ar and ar.get("phase") in {"aborted", "exhausted", "cancelled"})
+        if (
+            outcome == "failed"
+            and not current_job.get("recovery_plan_id")
+            and current_job.get("state") == "waiting_for_capacity"
+            and not already_aborted
+        ):
+            from . import allocation_retry
+
+            deferred_alloc = allocation_retry.maybe_defer_allocation_retry(
+                self.store,
+                current_job,
+                None,
+                self.clock(),
+                error_code=code,
+                error_message=message,
+                error_details=error_details,
+            )
+            if deferred_alloc is not None:
+                return deferred_alloc
         return self._set_state(
             job,
             outcome,
@@ -2475,7 +2511,11 @@ class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin, SchedulerRevers
             if (
                 err_code in ACCOUNT_FATAL_CODES
                 or (outcome and (outcome in ACCOUNT_FATAL_OUTCOMES or any(k in outcome for k in ("DENYLIST", "BANNED", "RESTRICTED", "QUOTA_EXCEEDED", "TOO_MANY"))))
-            ) and err_code not in CREDENTIAL_FATAL_CODES | {"CU_BALANCE_FLOOR_REACHED"}:
+            ) and err_code not in CREDENTIAL_FATAL_CODES | {
+                "CU_BALANCE_FLOOR_REACHED",
+                "NATIVE_SSH_CU_REQUIRED",
+                "NATIVE_SSH_CLI_REQUIRED",
+            }:
                 telegram_notify.notify_account_fatal(
                     self.store,
                     owner_id,

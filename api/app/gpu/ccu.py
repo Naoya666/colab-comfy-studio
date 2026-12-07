@@ -226,44 +226,91 @@ def sampling_enabled() -> bool:
     return True
 
 
+_SAMPLE_RETRY_DELAYS = (0.5, 1.5)
+
+
+def _is_retryable_sample_error(exc: Exception) -> bool:
+    code = getattr(exc, "error_code", None)
+    category = getattr(exc, "category", None)
+    status = getattr(exc, "http_status", None)
+    if code == "colab_rate_limited" or status == 429:
+        return False
+    if status is not None:
+        return status in {500, 502, 503, 504}
+    if category in {"network", "timeout", "upstream"}:
+        return True
+    return code in {
+        "colab_network_error",
+        "colab_upstream_unavailable",
+        "colab_assign_timeout",
+        "colab_invalid_response",
+    }
+
+
 def sample_account_balance(repo, owner_id: str, account_id: str | None, *, timeout: float = 8.0) -> dict | None:
-    """Read one account’s live balance and classify failed attempts."""
+    """Read one account’s live balance with short transient retries and classify failed attempts."""
     if not account_id or not owner_id:
         return None
-    provider = None
-    try:
-        from .colab import GoogleColabProvider
+    from .colab import GoogleColabProvider
+    from .google import GoogleAuthStateError
 
-        provider = GoogleColabProvider(repo, owner_id, account_id=account_id, timeout=timeout)
-        payload = provider.subscription()
-        sample = normalize_subscription(payload)
-        eligible_gpus = extract_eligible_gpus(payload)
-        if sample["balance"] is None:
-            return {"status": "transient_error", "error_code": "missing_balance", "at": time.time()}
-        return {
-            **sample,
-            **({"eligible_gpus": eligible_gpus} if eligible_gpus is not None else {}),
-            "status": "ok",
-            "at": time.time(),
-        }
-    except Exception as exc:  # noqa: BLE001 - sampling is best-effort by contract
-        from .google import GoogleAuthStateError
-
-        code = getattr(exc, "error_code", None)
-        category = getattr(exc, "category", None)
-        status = getattr(exc, "http_status", None)
-        log.warning("ccu sample failed for account %s: exc=%s code=%s category=%s http_status=%s",
-                    account_id[:8], type(exc).__name__, code, category, status)
-        auth_state = exc.auth_state if isinstance(exc, GoogleAuthStateError) else COLAB_AUTH_ERRORS.get(code)
-        if auth_state:
-            return {"status": "auth_invalid", "auth_state": auth_state, "error_code": code, "at": time.time()}
-        return {"status": "transient_error", "error_code": code, "at": time.time()}
-    finally:
-        if provider is not None:
-            try:
-                provider.close()
-            except Exception:  # noqa: BLE001
-                pass
+    retry_delays = tuple(_SAMPLE_RETRY_DELAYS)
+    total_attempts = 1 + len(retry_delays)
+    last_code = None
+    for attempt in range(total_attempts):
+        provider = None
+        try:
+            provider = GoogleColabProvider(repo, owner_id, account_id=account_id, timeout=timeout)
+            payload = provider.subscription()
+            sample = normalize_subscription(payload)
+            eligible_gpus = extract_eligible_gpus(payload)
+            if sample["balance"] is None:
+                return {"status": "transient_error", "error_code": "missing_balance", "at": time.time()}
+            return {
+                **sample,
+                **({"eligible_gpus": eligible_gpus} if eligible_gpus is not None else {}),
+                "status": "ok",
+                "at": time.time(),
+            }
+        except Exception as exc:  # noqa: BLE001 - sampling is best-effort by contract
+            code = getattr(exc, "error_code", None)
+            category = getattr(exc, "category", None)
+            status = getattr(exc, "http_status", None)
+            timeout_kind = getattr(exc, "timeout_kind", None)
+            phase = getattr(exc, "phase", None)
+            elapsed_s = getattr(exc, "elapsed_seconds", None)
+            cause = type(exc.__cause__).__name__ if exc.__cause__ is not None else None
+            last_code = code
+            log.warning(
+                "ccu sample failed for account %s (attempt %d/%d): exc=%s cause=%s code=%s category=%s http_status=%s timeout_kind=%s phase=%s elapsed_s=%s",
+                account_id[:8],
+                attempt + 1,
+                total_attempts,
+                type(exc).__name__,
+                cause,
+                code,
+                category,
+                status,
+                timeout_kind,
+                phase,
+                round(elapsed_s, 2) if isinstance(elapsed_s, (int, float)) else None,
+            )
+            auth_state = exc.auth_state if isinstance(exc, GoogleAuthStateError) else COLAB_AUTH_ERRORS.get(code)
+            if auth_state:
+                return {"status": "auth_invalid", "auth_state": auth_state, "error_code": code, "at": time.time()}
+            if attempt < len(retry_delays) and _is_retryable_sample_error(exc):
+                delay = float(retry_delays[attempt])
+                if delay > 0:
+                    time.sleep(delay)
+                continue
+            return {"status": "transient_error", "error_code": code, "at": time.time()}
+        finally:
+            if provider is not None:
+                try:
+                    provider.close()
+                except Exception:  # noqa: BLE001
+                    pass
+    return {"status": "transient_error", "error_code": last_code, "at": time.time()}
 
 
 _DEFAULT_SAMPLE_ACCOUNT_BALANCE = sample_account_balance
