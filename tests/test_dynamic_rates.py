@@ -49,6 +49,7 @@ def _insert_segment(
     session_kind: str = "native_comfy",
     local_date: str | None = None,
     actual_cu: float | None = None,
+    extra: dict | None = None,
 ) -> str:
     inst_id = f"inst-{uuid.uuid4().hex[:10]}"
     seg_id = f"seg-{uuid.uuid4().hex[:12]}"
@@ -67,6 +68,7 @@ def _insert_segment(
         "actual_cu": cu,
         "attribution": attribution,
         **({"had_prorated": True} if had_prorated else {}),
+        **(extra or {}),
     }
     with store.db_lock(), store.Session.begin() as session:
         session.add(
@@ -104,9 +106,9 @@ def test_dynamic_rates_median_filtering_window_and_fallback(tmp_path):
     owner = "owner-dyn"
     now = 1_800_000_000.0
 
-    # L4: 7 valid exclusive sessions within 30d; oldest 2 are low (1.6, 1.7), newest 5 are [2.2, 2.6, 3.0, 3.4, 9.0]
-    # Median of newest 5 should be 3.0 (immune to outlier 9.0 and ignoring the older 2 beyond N=5).
-    for days_ago, rate in [(25, 1.6), (20, 1.7), (10, 2.2), (8, 2.6), (5, 3.0), (2, 3.4), (1, 9.0)]:
+    # L4: 7 valid exclusive sessions within 30d; oldest 2 are low (1.6, 1.7), newest 5 clean are [2.2, 2.6, 3.0, 3.4, 4.2]
+    # Plus one isolated 9.0 CU/h spike which must be filtered out BEFORE slicing to N=5 -> newest 5 are [2.2, 2.6, 3.0, 3.4, 4.2], median = 3.0.
+    for days_ago, rate in [(25, 1.6), (20, 1.7), (10, 2.2), (8, 2.6), (5, 3.0), (3, 3.4), (2, 4.2), (1, 9.0)]:
         _insert_segment(store, owner, L4_STD, hourly_rate=rate, duration_minutes=30.0, ended_at=now - days_ago * 86400)
 
     # Dirty L4 sessions that MUST be ignored:
@@ -373,4 +375,86 @@ def test_dynamic_rates_concurrent_first_query_no_integrity_error(tmp_path):
         s1.commit()
         # s2 also saw no row earlier; UPSERT handles the already-committed row cleanly
         rates_mod._write_setting_in_session(s2, key, "owner-upsert-race", payload)
+    store.engine.dispose()
+
+
+def test_dynamic_rates_exclude_anomalies_and_prefer_long_sessions(tmp_path):
+    """Reproduces the 2026-12-03 expiry spike + 7.5m short-session quantization scenario."""
+    store = Store(f"sqlite:///{tmp_path / 'anomaly_rates.sqlite'}")
+    repo = Repository(store)
+    owner = "owner-anomaly"
+    now = 1_800_000_000.0
+
+    # 1. Exact reproduction of the real-world G4/A100 sample set:
+    # - 28.9 min -> 7.09 CU/h
+    # - 728.0 min -> 8.12 CU/h
+    # - 7.5 min -> 6.13 CU/h (short session biased downward by 5-min billing quantization)
+    # - 381.9 min -> 129.05 CU (20.28 CU/h), but estimated_cu=61.04 (unit_rate=9.59/60 -> non-static!)
+    # - 226.8 min -> 36.11 CU (9.55 CU/h)
+    _insert_segment(
+        store, owner, A100_HM, hourly_rate=7.09, duration_minutes=28.9, ended_at=now - 7 * 86400,
+        extra={"unit_rate": 7.1 / 60.0, "estimated_cu": round(28.9 * 7.1 / 60.0, 4)},
+    )
+    _insert_segment(
+        store, owner, A100_HM, hourly_rate=8.12, duration_minutes=728.0, ended_at=now - 6 * 86400,
+        extra={"unit_rate": 8.15 / 60.0, "estimated_cu": round(728.0 * 8.15 / 60.0, 4)},
+    )
+    _insert_segment(
+        store, owner, A100_HM, hourly_rate=6.13, duration_minutes=7.5, ended_at=now - 4 * 86400,
+    )
+    _insert_segment(
+        store, owner, A100_HM, hourly_rate=20.28, duration_minutes=381.9, ended_at=now - 3 * 86400,
+        actual_cu=129.05,
+        extra={"unit_rate": 9.59 / 60.0, "estimated_cu": 61.04},
+    )
+    _insert_segment(
+        store, owner, A100_HM, hourly_rate=9.55, duration_minutes=226.8, ended_at=now - 3600,
+        actual_cu=36.11,
+        extra={"unit_rate": 9.59 / 60.0, "estimated_cu": 36.25, "live_rate_hourly_avg": 9.59, "live_rate_samples": 45},
+    )
+    # Also insert explicitly flagged sessions that MUST be ignored:
+    _insert_segment(
+        store, owner, A100_HM, hourly_rate=18.0, duration_minutes=60.0, ended_at=now - 1800,
+        extra={"has_balance_anomaly": True},
+    )
+    _insert_segment(
+        store, owner, A100_HM, hourly_rate=19.0, duration_minutes=60.0, ended_at=now - 1200,
+        extra={"had_external_assignment": True},
+    )
+    _insert_segment(
+        store, owner, A100_HM, hourly_rate=19.5, duration_minutes=60.0, ended_at=now - 600,
+        extra={"live_rate_hourly_avg": 9.5, "live_rate_samples": 12},
+    )
+
+    rates = dynamic_rate_map(repo, owner, now=now, force_refresh=True)
+    entry = rates["A100:SHAPE_HIGHMEM"]
+    # Only the 3 clean >=15m sessions remain: [9.55, 8.12, 7.09] -> median = 8.12 (both 20.28 and 6.13 excluded!)
+    assert entry["sample_count"] == 3
+    assert entry["short_duration_fallback"] is False
+    sample_rates = [round(s["rate_hourly"], 2) for s in entry["samples"]]
+    assert sample_rates == [9.55, 8.12, 7.09]
+    assert entry["rate_hourly"] == pytest.approx(8.12, abs=0.01)
+
+    # 2. Spec with ONLY short (5..15 min) sessions falls back cleanly instead of returning no dynamic rate.
+    _insert_segment(store, owner, T4_STD, hourly_rate=1.35, duration_minutes=8.0, ended_at=now - 3600)
+    rates = dynamic_rate_map(repo, owner, now=now, force_refresh=True)
+    assert rates["T4:SHAPE_STANDARD"]["sample_count"] == 1
+    assert rates["T4:SHAPE_STANDARD"]["short_duration_fallback"] is True
+    assert rates["T4:SHAPE_STANDARD"]["rate_hourly"] == pytest.approx(1.35)
+
+    # 3. Genuine price regime shift (e.g. 5.0 -> 11.0):
+    # - A single new session corroborated by live_rate_hourly_avg is accepted immediately.
+    # - Two consecutive sessions at the new level are accepted even without live_rate_hourly_avg.
+    for days_ago in (12, 10, 8):
+        _insert_segment(store, owner, G4_STD, hourly_rate=5.0, duration_minutes=30.0, ended_at=now - days_ago * 86400)
+    _insert_segment(store, owner, G4_STD, hourly_rate=11.0, duration_minutes=30.0, ended_at=now - 2 * 86400)
+    _insert_segment(store, owner, G4_STD, hourly_rate=11.2, duration_minutes=30.0, ended_at=now - 1 * 86400)
+    rates = dynamic_rate_map(repo, owner, now=now, force_refresh=True)
+    g4_rates = [s["rate_hourly"] for s in rates["G4:SHAPE_STANDARD"]["samples"]]
+    assert 11.2 in g4_rates and 11.0 in g4_rates
+
+    # 4. Overview reports preferred_min_duration_minutes = 15.0 alongside min_duration_minutes = 5.0.
+    overview = dynamic_rates_overview(store, owner, now=now, force_refresh=True)
+    assert overview["min_duration_minutes"] == 5.0
+    assert overview["preferred_min_duration_minutes"] == 15.0
     store.engine.dispose()

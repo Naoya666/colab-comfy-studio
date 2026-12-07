@@ -48,12 +48,20 @@ HIGHMEM_HOURLY = {
 _HIGH_MEM_ONLY_ACCELERATORS = frozenset({"L4", "G4", "H100", "V5E1", "V6E1"})
 
 DYNAMIC_RATE_SETTING_PREFIX = "dynamic-gpu-rates:"
-DYNAMIC_RATE_CACHE_VERSION = 2
+DYNAMIC_RATE_CACHE_VERSION = 3
 DYNAMIC_RATE_WINDOW_DAYS = 30
 DYNAMIC_RATE_MAX_SAMPLES = 5
 DYNAMIC_RATE_MIN_DURATION_MINUTES = 5.0
+DYNAMIC_RATE_PREFERRED_MIN_DURATION_MINUTES = 15.0
 DYNAMIC_RATE_MIN_HOURLY = 0.01
 DYNAMIC_RATE_MAX_HOURLY = 200.0
+DYNAMIC_RATE_LIVE_RATIO_MIN = 0.5
+DYNAMIC_RATE_LIVE_RATIO_MAX = 1.5
+DYNAMIC_RATE_ESTIMATED_RATIO_MIN = 0.4
+DYNAMIC_RATE_ESTIMATED_RATIO_MAX = 1.8
+DYNAMIC_RATE_OUTLIER_RATIO_MIN = 0.5
+DYNAMIC_RATE_OUTLIER_RATIO_MAX = 1.8
+DYNAMIC_RATE_OUTLIER_POOL_SIZE = 10
 DYNAMIC_RATE_CACHE_TTL_SECONDS = 3600.0
 
 CPU_SPEC_KEY = {"variant": "VARIANT_CPU", "accelerator": "NONE", "shape": "SHAPE_STANDARD"}
@@ -310,6 +318,32 @@ def _epoch_to_local_date(ts: float) -> str:
     return datetime.fromtimestamp(ts, ZoneInfo(settings.studio_timezone)).date().isoformat()
 
 
+def _filter_cross_sample_outliers(pool: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Drop isolated unverified spikes/dips relative to the recent pool median without blocking regime shifts."""
+    ref_pool = pool[:DYNAMIC_RATE_OUTLIER_POOL_SIZE]
+    if len(ref_pool) < 3:
+        return pool
+    pool_median = float(statistics.median([item["rate_hourly_exact"] for item in ref_pool]))
+    if not (math.isfinite(pool_median) and pool_median > 0.0):
+        return pool
+    high_bound = pool_median * DYNAMIC_RATE_OUTLIER_RATIO_MAX
+    low_bound = pool_median * DYNAMIC_RATE_OUTLIER_RATIO_MIN
+    newest_two_high = len(ref_pool) >= 2 and all(item["rate_hourly_exact"] > high_bound for item in ref_pool[:2])
+    newest_two_low = len(ref_pool) >= 2 and all(item["rate_hourly_exact"] < low_bound for item in ref_pool[:2])
+    kept: list[dict[str, Any]] = []
+    for item in pool:
+        if item.get("live_verified"):
+            kept.append(item)
+            continue
+        rate = item["rate_hourly_exact"]
+        if rate > high_bound and not newest_two_high:
+            continue
+        if rate < low_bound and not newest_two_low:
+            continue
+        kept.append(item)
+    return kept or pool
+
+
 def _compute_dynamic_rates_payload(
     segment_rows: list[tuple[str | None, str | None, dict]],
     *,
@@ -325,7 +359,13 @@ def _compute_dynamic_rates_payload(
     for instance_id, account_id, data in segment_rows:
         if not isinstance(data, Mapping) or not data.get("session_kind"):
             continue
-        if data.get("attribution") != "exclusive" or data.get("had_prorated"):
+        if (
+            data.get("attribution") != "exclusive"
+            or data.get("had_prorated")
+            or data.get("has_balance_anomaly")
+            or data.get("had_external_assignment")
+            or data.get("exclude_from_dynamic_rate")
+        ):
             continue
         actual_cu = _valid_positive(data.get("actual_cu"))
         duration_min = _valid_positive(
@@ -352,6 +392,31 @@ def _compute_dynamic_rates_payload(
         if not (math.isfinite(hourly_rate) and DYNAMIC_RATE_MIN_HOURLY <= hourly_rate <= DYNAMIC_RATE_MAX_HOURLY):
             continue
 
+        live_avg = _valid_positive(data.get("live_rate_hourly_avg"))
+        live_verified = False
+        if live_avg is not None:
+            live_ratio = hourly_rate / live_avg
+            if not (DYNAMIC_RATE_LIVE_RATIO_MIN <= live_ratio <= DYNAMIC_RATE_LIVE_RATIO_MAX):
+                continue
+            live_verified = True
+        else:
+            est_cu = _valid_positive(data.get("estimated_cu"))
+            unit_rate = _valid_positive(data.get("unit_rate"))
+            static_ref = static_reference_hourly(canonical)
+            est_hourly = (
+                unit_rate * 60.0
+                if unit_rate is not None
+                else (est_cu / (duration_min / 60.0) if est_cu is not None else None)
+            )
+            is_non_static_estimate = (
+                est_hourly is not None
+                and (static_ref is None or abs(est_hourly - static_ref) > 1e-3)
+            )
+            if est_cu is not None and is_non_static_estimate:
+                est_ratio = actual_cu / est_cu
+                if not (DYNAMIC_RATE_ESTIMATED_RATIO_MIN <= est_ratio <= DYNAMIC_RATE_ESTIMATED_RATIO_MAX):
+                    continue
+
         canonical_keys[sid] = canonical
         local_day = str(data.get("local_date") or _epoch_to_local_date(ended_at))
         grouped.setdefault(sid, []).append(
@@ -367,6 +432,7 @@ def _compute_dynamic_rates_payload(
                 "rate_hourly_exact": hourly_rate,
                 "rate_hourly": round(hourly_rate, 4),
                 "in_window": ended_at >= window_cutoff,
+                "live_verified": live_verified,
             }
         )
 
@@ -375,16 +441,27 @@ def _compute_dynamic_rates_payload(
         items.sort(key=lambda item: (item["ended_at"], item["started_at"] or 0.0, str(item["instance_id"] or "")), reverse=True)
         recent = [item for item in items if item["in_window"]]
         if recent:
-            selected = recent[:DYNAMIC_RATE_MAX_SAMPLES]
+            window_pool = recent
             window_mode = "recent_30d"
             stale_window = False
         else:
-            selected = items[:DYNAMIC_RATE_MAX_SAMPLES]
+            window_pool = items
             window_mode = "historical_fallback"
             stale_window = True
+        long_pool = [
+            item for item in window_pool if item["duration_minutes"] >= DYNAMIC_RATE_PREFERRED_MIN_DURATION_MINUTES
+        ]
+        if long_pool:
+            duration_pool = long_pool
+            short_duration_fallback = False
+        else:
+            duration_pool = window_pool
+            short_duration_fallback = True
+        filtered_pool = _filter_cross_sample_outliers(duration_pool)
+        selected = filtered_pool[:DYNAMIC_RATE_MAX_SAMPLES]
         median_hourly = round(float(statistics.median([item["rate_hourly_exact"] for item in selected])), 4)
         samples_clean = [
-            {k: v for k, v in item.items() if k != "rate_hourly_exact"}
+            {k: v for k, v in item.items() if k not in {"rate_hourly_exact", "live_verified"}}
             for item in selected
         ]
         specs_map[sid] = {
@@ -394,6 +471,7 @@ def _compute_dynamic_rates_payload(
             "sample_count": len(samples_clean),
             "window_mode": window_mode,
             "stale_window": stale_window,
+            "short_duration_fallback": short_duration_fallback,
             "latest_ended_at": selected[0]["ended_at"],
             "latest_local_date": selected[0]["local_date"],
             "samples": samples_clean,
@@ -404,6 +482,7 @@ def _compute_dynamic_rates_payload(
         "window_days": DYNAMIC_RATE_WINDOW_DAYS,
         "max_samples": DYNAMIC_RATE_MAX_SAMPLES,
         "min_duration_minutes": DYNAMIC_RATE_MIN_DURATION_MINUTES,
+        "preferred_min_duration_minutes": DYNAMIC_RATE_PREFERRED_MIN_DURATION_MINUTES,
         "reset_after": normalized_reset,
         "computed_at": ts,
         "specs": specs_map,
@@ -709,6 +788,7 @@ def dynamic_rates_overview(
                 "sample_count": info["sample_count"],
                 "window_mode": info["window_mode"],
                 "stale_window": info["stale_window"],
+                "short_duration_fallback": bool((dyn_entry or {}).get("short_duration_fallback")),
                 "latest_ended_at": info["latest_ended_at"],
                 "latest_local_date": info["latest_local_date"],
                 "reset_at": cutoff if cutoff > 0.0 else None,
@@ -720,6 +800,7 @@ def dynamic_rates_overview(
         "window_days": DYNAMIC_RATE_WINDOW_DAYS,
         "max_samples": DYNAMIC_RATE_MAX_SAMPLES,
         "min_duration_minutes": DYNAMIC_RATE_MIN_DURATION_MINUTES,
+        "preferred_min_duration_minutes": DYNAMIC_RATE_PREFERRED_MIN_DURATION_MINUTES,
         "computed_at": payload.get("computed_at") or ts,
         "has_active_reset": _has_active_reset(reset_after),
         "specs": items,

@@ -40,6 +40,9 @@ UNALLOCATED_RECONCILIATION_MARKERS = frozenset(
     {"pre_post_unallocated", "explicit_provider_refusal", "exact_nbh_unassigned_and_absent"}
 )
 ARCHIVE_UNALLOCATED_SETTING_KEY = "cu-unallocated-sessions-archived-v1"
+BALANCE_DROP_MIN_WINDOW_SECONDS = 900.0
+BALANCE_DROP_RATE_MULTIPLIER = 2.5
+BALANCE_DROP_ABS_BUFFER_CU = 5.0
 
 
 def lease_has_confirmed_runtime(lease: dict | None) -> bool:
@@ -761,33 +764,137 @@ def sample_and_record(repo, owner, account, source, *, sampler=None, now=None):
             _seal(session, rows, moment)
             opened = [row for row in rows if row.state == "open"]
             pending = [row for row in rows if row.state == "reconciling"]
+            candidates = opened or pending
             before = previous.get("balance")
-            delta = round(max(0, before - balance), 6) if before is not None else 0.0
-            event = "baseline" if before is None else "spend" if balance < before else "topup" if balance > before else "snapshot"
+            raw_drop = round(max(0.0, before - balance), 6) if before is not None else 0.0
+            curr_rate_hourly = _number(sample, ("rate_hourly", "rate"))
+            curr_assignments = _number(sample, ("assignments",))
+            prev_rate_hourly = _number(previous, ("rate_hourly", "rate"))
+            prev_changed_at = previous.get("last_balance_changed_at")
+            if prev_changed_at is None:
+                prev_changed_at = previous.get("sampled_at")
+            is_idle = (
+                not opened
+                and not pending
+                and (curr_assignments or 0) <= 0
+                and (curr_rate_hourly or 0.0) <= 0.0
+            )
+            last_balance_changed_at = (
+                moment if (before is None or balance != before or is_idle) else prev_changed_at
+            )
+            sole_live_rate = (
+                curr_rate_hourly
+                if len(opened) == 1 and (curr_assignments or 0) <= 1
+                else None
+            )
+            has_external_assignment = bool(opened) and (curr_assignments or 0) > len(opened)
+            dyn_rates = dynamic_rate_map(None, owner, session=session, now=moment) if candidates else {}
+            rates = [
+                minute_rate(row.data.get("spec_key"), live_rate_hourly=sole_live_rate, dynamic_rates=dyn_rates)
+                if row.state == "open"
+                else row.data.get("unit_rate")
+                for row in candidates
+            ]
+            delta = raw_drop
+            anomalous_drop = 0.0
+            anomaly_detected = False
+            if before is not None and raw_drop > 0.0:
+                dt_raw = max(0.0, float(moment) - float(prev_changed_at)) if prev_changed_at is not None else 0.0
+                dt_bound = max(dt_raw, BALANCE_DROP_MIN_WINDOW_SECONDS)
+                candidate_hourly = sum((r or 0.0) * 60.0 for r in rates)
+                live_hourly_candidates = [
+                    r for r in (prev_rate_hourly, curr_rate_hourly) if r is not None and r > 0.0
+                ]
+                ref_hourly = max([candidate_hourly, *live_hourly_candidates], default=0.0)
+                max_plausible = (
+                    ref_hourly * (dt_bound / 3600.0) * BALANCE_DROP_RATE_MULTIPLIER
+                    + BALANCE_DROP_ABS_BUFFER_CU
+                )
+                if raw_drop > max_plausible:
+                    anomaly_detected = True
+                    # Plan B: backfill expected normal spend for this interval and isolate the anomalous drop.
+                    window_start = float(prev_changed_at) if prev_changed_at is not None else float(moment)
+                    if opened:
+                        backfill_hourly = (
+                            curr_rate_hourly
+                            if curr_rate_hourly is not None and curr_rate_hourly > 0.0
+                            else (
+                                prev_rate_hourly
+                                if prev_rate_hourly is not None and prev_rate_hourly > 0.0
+                                else candidate_hourly
+                            )
+                        )
+                        earliest_open = min(
+                            (float(r.data.get("started_at")) for r in opened if r.data.get("started_at") is not None),
+                            default=window_start,
+                        )
+                        eff_dt = max(0.0, float(moment) - max(window_start, earliest_open))
+                        est_spend = backfill_hourly * (eff_dt / 3600.0) if backfill_hourly > 0.0 and eff_dt > 0.0 else 0.0
+                    elif pending:
+                        est_spend = 0.0
+                        for idx, prow in enumerate(pending):
+                            prate = rates[idx] or 0.0
+                            if prate <= 0.0:
+                                continue
+                            seg_start = float(prow.data.get("started_at") or window_start)
+                            seg_end = float(prow.data.get("ended_at") or moment)
+                            overlap_sec = max(0.0, min(seg_end, float(moment)) - max(seg_start, window_start))
+                            est_spend += prate * (overlap_sec / 60.0)
+                    else:
+                        est_spend = 0.0
+                    delta = round(min(raw_drop, max(0.0, est_spend)), 6)
+                    anomalous_drop = round(max(0.0, raw_drop - delta), 6)
+                    log.warning(
+                        "ccu balance drop anomaly for account %s: raw_drop=%.4f max_plausible=%.4f "
+                        "backfill=%.4f anomalous_drop=%.4f dt=%.1fs",
+                        str(account)[:8],
+                        raw_drop,
+                        max_plausible,
+                        delta,
+                        anomalous_drop,
+                        dt_raw,
+                    )
+            event = (
+                "baseline"
+                if before is None
+                else "adjustment"
+                if anomaly_detected
+                else "spend"
+                if balance < before
+                else "topup"
+                if balance > before
+                else "snapshot"
+            )
             snapshot = {
-                "sampled_at": moment, "balance": balance, "rate_hourly": _number(sample, ("rate_hourly", "rate")),
-                "assignments": _number(sample, ("assignments",)), "error": None, "consecutive_failures": 0,
+                "sampled_at": moment,
+                "last_balance_changed_at": last_balance_changed_at,
+                "balance": balance,
+                "rate_hourly": curr_rate_hourly,
+                "assignments": curr_assignments,
+                "error": None,
+                "consecutive_failures": 0,
                 "active_instance_ids": sorted(row.instance_id for row in opened),
                 "reconciling_instance_ids": sorted(row.instance_id for row in pending),
             }
             last_written = previous.get("last_written")
             changed = any(snapshot[k] != previous.get(k) for k in ("active_instance_ids", "reconciling_instance_ids", "assignments"))
             if event != "snapshot" or changed or last_written is None or moment - last_written >= 600:
+                ledger_data = {**snapshot, "prev_balance": before, "delta_spent": delta, "source": source}
+                if anomaly_detected:
+                    ledger_data.update(
+                        raw_delta=raw_drop,
+                        anomalous_drop=anomalous_drop,
+                        anomaly_reason="balance_drop_exceeds_plausible_spend",
+                    )
                 session.add(GpuCcuLedgerRow(
                     id=uuid.uuid4().hex, owner_id=owner, account_id=account, local_date=local_date(moment), state=event,
-                    data={**snapshot, "prev_balance": before, "delta_spent": delta, "source": source},
+                    data=ledger_data,
                 ))
                 last_written = moment
             setting(session, key, {**snapshot, "last_written": last_written}, owner)
-            candidates = opened or pending
             if opened:
                 for row in pending:
                     _refresh(session, row, moment, ccu_after=balance, ccu_after_at=moment)
-            sole_live_rate = (snapshot["rate_hourly"] if len(opened) == 1
-                              and (snapshot["assignments"] or 0) <= 1 else None)
-            dyn_rates = dynamic_rate_map(None, owner, session=session, now=moment) if candidates else {}
-            rates = [minute_rate(row.data.get("spec_key"), live_rate_hourly=sole_live_rate, dynamic_rates=dyn_rates)
-                     if row.state == "open" else row.data.get("unit_rate") for row in candidates]
             weights = [rate or 0 for rate in rates]
             total = sum(weights)
             remaining = round(delta * 1_000_000)
@@ -796,9 +903,28 @@ def sample_and_record(repo, owner, account, source, *, sampler=None, now=None):
                     delta * 1_000_000 * (weights[index] / total if total else 1 / len(candidates)),
                 ))
                 remaining -= part
-                patch = {"unit_rate": rates[index]}
+                patch: dict[str, Any] = {"unit_rate": rates[index]}
                 if row.state == "reconciling":
                     patch.update(ccu_after=balance, ccu_after_at=moment)
+                if row.state == "open" and sole_live_rate is not None and sole_live_rate > 0.0:
+                    prev_live_samples = int(row.data.get("live_rate_samples") or 0)
+                    prev_live_sum = float(row.data.get("live_rate_hourly_sum") or 0.0)
+                    new_live_samples = prev_live_samples + 1
+                    new_live_sum = round(prev_live_sum + float(sole_live_rate), 6)
+                    patch.update(
+                        live_rate_samples=new_live_samples,
+                        live_rate_hourly_sum=new_live_sum,
+                        live_rate_hourly_avg=round(new_live_sum / new_live_samples, 6),
+                    )
+                if has_external_assignment and row.state == "open":
+                    patch["had_external_assignment"] = True
+                if anomaly_detected:
+                    patch.update(
+                        has_balance_anomaly=True,
+                        anomaly_drop_cu=round(float(row.data.get("anomaly_drop_cu") or 0.0) + anomalous_drop, 6),
+                        anomaly_backfill_cu=round(float(row.data.get("anomaly_backfill_cu") or 0.0) + part / 1_000_000, 6),
+                        anomaly_events=int(row.data.get("anomaly_events") or 0) + 1,
+                    )
                 if part:
                     was_prorated = bool(row.data.get("had_prorated")) or row.data.get("attribution") == "prorated"
                     is_prorated = len(candidates) > 1 or was_prorated
@@ -963,7 +1089,7 @@ def daily_spend(session, owner, target_date):
         select(ledger).where(
             ledger.owner_id == owner,
             ledger.local_date.in_(day_window) if day_window else ledger.local_date == target_date,
-            ledger.state == "spend",
+            ledger.state.in_(("spend", "adjustment")),
         )
     )
     spent = 0.0
@@ -1236,7 +1362,7 @@ def _collect_daily_entries(session, rows, owner, *, today=None, start_date=None,
 
     cutover = setting(session, "cu-ledger-cutover").get("epoch")
     ledger = GpuCcuLedgerRow
-    ledger_conds = [ledger.owner_id == owner, ledger.state == "spend"]
+    ledger_conds = [ledger.owner_id == owner, ledger.state.in_(("spend", "adjustment"))]
     if start_date:
         padded_start = _shift_iso_date(start_date, -1) or start_date
         ledger_conds.append(ledger.local_date >= padded_start)
@@ -1399,7 +1525,7 @@ def breakdown_summary(
 
         cutover = setting(session, "cu-ledger-cutover").get("epoch")
         ledger = GpuCcuLedgerRow
-        ledger_conds = [ledger.owner_id == owner, ledger.state == "spend"]
+        ledger_conds = [ledger.owner_id == owner, ledger.state.in_(("spend", "adjustment"))]
         if start_date:
             padded_start = _shift_iso_date(start_date, -1) or start_date
             ledger_conds.append(ledger.local_date >= padded_start)

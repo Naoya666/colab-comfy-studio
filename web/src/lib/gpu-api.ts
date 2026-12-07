@@ -706,6 +706,7 @@ export interface DynamicRateSpecItem {
   sample_count: number;
   window_mode?: 'recent_30d' | 'historical_fallback' | null;
   stale_window: boolean;
+  short_duration_fallback?: boolean;
   latest_ended_at?: number | null;
   latest_local_date?: string | null;
   reset_at?: number | null;
@@ -715,6 +716,7 @@ export interface DynamicRatesOverview {
   window_days: number;
   max_samples: number;
   min_duration_minutes: number;
+  preferred_min_duration_minutes?: number;
   computed_at: number;
   has_active_reset: boolean;
   specs: DynamicRateSpecItem[];

@@ -1449,3 +1449,114 @@ def test_native_output_access_records_do_not_count_videos_or_previews(tmp_path):
     with repo.store.Session() as session:
         assert sum(ccu._collect_daily_image_counts(session, OWNER).values()) == 1
     assert repo.store.get(native_api.PROMPTS, legacy_id, OWNER)["kind"] == "native_output_access"
+
+
+def test_balance_drop_anomaly_plan_b_backfill_and_daily_guard_protection(tmp_path, monkeypatch):
+    """Sudden CU expiry during a steady 5-min billing cadence is isolated as adjustment with Plan B backfill."""
+    from app.gpu.cu_guard import CuGuardService
+    from app.gpu.rates import dynamic_rate_map
+
+    repo = make_repo(tmp_path)
+    repo.create("accounts", OWNER, {"enabled": True}, record_id="acc-1")
+    t0 = 1_800_000_000.0
+    guard = CuGuardService(repo, lambda: t0 + 700)
+    guard.save(OWNER, {"daily_limit_cu": 20.0, "min_balance_cu": None})
+
+    open_session(repo, "inst-a100", "native_comfy", t0, accelerator="A100")
+
+    # Baseline + 4 flat 60s ticks + normal 5-min stepped drop (~0.80 CU at 9.59 CU/h)
+    sample(repo, 1650.97, t0, rate_hourly=9.59, assignments=1)
+    for step in (60, 120, 180, 240):
+        sample(repo, 1650.97, t0 + step, rate_hourly=9.59, assignments=1)
+    sample(repo, 1650.17, t0 + 300, rate_hourly=9.59, assignments=1)
+
+    # Next 4 flat 60s ticks, then sudden expiry drop: 1650.17 -> 1580.72 (raw_drop = 69.45 CU in 5 min)
+    for step in (360, 420, 480, 540):
+        sample(repo, 1650.17, t0 + step, rate_hourly=9.59, assignments=1)
+    sample(repo, 1580.72, t0 + 600, rate_hourly=9.59, assignments=1)
+
+    # Check ledger recorded normal spend (~0.80) + adjustment (~0.799 backfill, ~68.65 anomalous_drop)
+    ledger_rows = sorted(repo.list("ccu_ledger", OWNER), key=lambda r: r["sampled_at"])
+    states = [r["state"] for r in ledger_rows]
+    assert states == ["baseline", "spend", "adjustment"]
+    adj = ledger_rows[-1]
+    expected_backfill = round(9.59 * (300.0 / 3600.0), 6)
+    assert adj["delta_spent"] == pytest.approx(expected_backfill, abs=1e-4)
+    assert adj["raw_delta"] == pytest.approx(69.45, abs=1e-4)
+    assert adj["anomalous_drop"] == pytest.approx(69.45 - expected_backfill, abs=1e-4)
+
+    # Session actual_cu reflects real spend (~1.60 CU), NOT 70.25 CU, and is flagged as anomaly + tracks live_rate_avg
+    seg = repo.list("instance_usage_segments", OWNER)[0]
+    assert seg["actual_cu"] == pytest.approx(0.80 + expected_backfill, abs=1e-4)
+    assert seg["has_balance_anomaly"] is True
+    assert seg["anomaly_drop_cu"] == pytest.approx(69.45 - expected_backfill, abs=1e-4)
+    assert seg["anomaly_backfill_cu"] == pytest.approx(expected_backfill, abs=1e-4)
+    assert seg["live_rate_samples"] == 11
+    assert seg["live_rate_hourly_avg"] == pytest.approx(9.59, abs=1e-4)
+
+    # Daily CU guard & daily_spend see ~1.60 CU instead of 70.25 CU -> soft daily limit (20 CU) NOT falsely tripped!
+    state = guard.state(OWNER)
+    assert state["today_actual_cu"] == pytest.approx(0.80 + expected_backfill, abs=1e-4)
+    assert state["soft_tripped"] is False
+
+    # Close & seal after >= 20 min -> session must be excluded from dynamic_rate_map because has_balance_anomaly=True
+    ccu.close_instance_session(repo, OWNER, "inst-a100", t0 + 1200, "confirmed_delete")
+    sample(repo, 1580.72, t0 + 1400, rate_hourly=0.0, assignments=0)
+    rates = dynamic_rate_map(repo, OWNER, now=t0 + 1500, force_refresh=True)
+    assert "A100:SHAPE_STANDARD" not in rates
+
+
+def test_balance_drop_edge_cases_idle_expiry_outage_and_external_assignment(tmp_path):
+    """Covers idle expiry, idle-to-active instant expiry, 2h active outage (no false positive), and external runtime."""
+    from app.gpu.rates import dynamic_rate_map
+
+    repo = make_repo(tmp_path)
+    repo.create("accounts", OWNER, {"enabled": True}, record_id="acc-idle")
+    repo.create("accounts", OWNER, {"enabled": True}, record_id="acc-outage")
+    repo.create("accounts", OWNER, {"enabled": True}, record_id="acc-ext")
+    t0 = 1_800_000_000.0
+
+    # 1. Completely idle account suffers 68.65 CU expiry -> adjustment with delta_spent=0.0
+    sample(repo, 500.0, t0, account="acc-idle", rate_hourly=0.0, assignments=0)
+    sample(repo, 431.35, t0 + 300, account="acc-idle", rate_hourly=0.0, assignments=0)
+    idle_rows = sorted(
+        [r for r in repo.list("ccu_ledger", OWNER) if r["account_id"] == "acc-idle"],
+        key=lambda r: r["sampled_at"],
+    )
+    assert idle_rows[-1]["state"] == "adjustment"
+    assert idle_rows[-1]["delta_spent"] == 0.0
+    assert idle_rows[-1]["anomalous_drop"] == pytest.approx(68.65)
+
+    # 2. Account idle for 3 hours, then opens an instance 30s before expiry -> must NOT backfill 3 hours!
+    sample(repo, 431.35, t0 + 10800, account="acc-idle", rate_hourly=0.0, assignments=0)
+    open_session(repo, "inst-fresh", "native_comfy", t0 + 10830, account="acc-idle", accelerator="A100")
+    sample(repo, 381.35, t0 + 10860, account="acc-idle", rate_hourly=9.6, assignments=1)
+    fresh_seg = next(r for r in repo.list("instance_usage_segments", OWNER) if r["instance_id"] == "inst-fresh")
+    assert fresh_seg["has_balance_anomaly"] is True
+    # Only 30s overlap at 9.6 CU/h = 0.08 CU backfilled
+    assert fresh_seg["actual_cu"] == pytest.approx(9.6 * (30.0 / 3600.0), abs=1e-4)
+
+    # 3. Legitimate 2-hour sampling outage while H100 runs (29.0 CU burned at 14.5 CU/h) -> normal spend, NOT anomaly!
+    open_session(repo, "inst-h100", "native_comfy", t0, account="acc-outage", accelerator="H100")
+    sample(repo, 200.0, t0, account="acc-outage", rate_hourly=14.5, assignments=1)
+    sample(repo, 171.0, t0 + 7200, account="acc-outage", rate_hourly=14.5, assignments=1)
+    outage_rows = sorted(
+        [r for r in repo.list("ccu_ledger", OWNER) if r["account_id"] == "acc-outage"],
+        key=lambda r: r["sampled_at"],
+    )
+    assert outage_rows[-1]["state"] == "spend"
+    assert outage_rows[-1]["delta_spent"] == pytest.approx(29.0)
+    h100_seg = next(r for r in repo.list("instance_usage_segments", OWNER) if r["instance_id"] == "inst-h100")
+    assert not h100_seg.get("has_balance_anomaly")
+    assert h100_seg["actual_cu"] == pytest.approx(29.0)
+
+    # 4. Single Studio instance + external Colab runtime (assignments=2) -> flagged had_external_assignment, excluded from dynamic rates
+    open_session(repo, "inst-ext", "native_comfy", t0, account="acc-ext", accelerator="G4")
+    sample(repo, 100.0, t0, account="acc-ext", rate_hourly=17.6, assignments=2)
+    sample(repo, 91.2, t0 + 1800, account="acc-ext", rate_hourly=17.6, assignments=2)
+    ccu.close_instance_session(repo, OWNER, "inst-ext", t0 + 1800, "confirmed_delete")
+    sample(repo, 91.2, t0 + 2000, account="acc-ext", rate_hourly=0.0, assignments=0)
+    ext_seg = next(r for r in repo.list("instance_usage_segments", OWNER) if r["instance_id"] == "inst-ext")
+    assert ext_seg["had_external_assignment"] is True
+    rates = dynamic_rate_map(repo, OWNER, now=t0 + 2100, force_refresh=True)
+    assert "G4:SHAPE_STANDARD" not in rates

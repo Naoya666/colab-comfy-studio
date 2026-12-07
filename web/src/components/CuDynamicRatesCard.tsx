@@ -164,7 +164,7 @@ export function CuDynamicRatesCard({
     >
       <div className={styles.stack}>
         <p className="muted small">
-          基于已结算的独占历史会话（单次 ≥ {data?.min_duration_minutes ?? 5} 分钟）动态计算：优先取近 {data?.window_days ?? 30} 天内最多 {data?.max_samples ?? 5} 次的中位数；
+          基于已结算的独占历史会话（优先单次 ≥ {data?.preferred_min_duration_minutes ?? 15} 分钟，不足时回退 ≥ {data?.min_duration_minutes ?? 5} 分钟，并自动排除余额异常波动会话）动态计算：优先取近 {data?.window_days ?? 30} 天内最多 {data?.max_samples ?? 5} 次的中位数；
           超过 {data?.window_days ?? 30} 天未使用的规格沿用更早历史实测并标注日期；无有效历史时退回参考费率。
         </p>
 
