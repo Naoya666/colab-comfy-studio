@@ -551,7 +551,7 @@ export function CreationApiPage({ accounts, balances, projects = [], onProjectsR
           instanceId: null,
           lifecycle: draft.lifecycle,
           retainIdleMinutes: draft.retain_idle_minutes,
-        }} accounts={accounts} balances={balances} instances={[]} provider="colab" showInstances={false}
+        }} accounts={accounts} balances={balances} instances={[]} provider="colab" targetSpec={draft.gpu} showInstances={false}
           onChange={value => setDraft({
             ...draft,
             account_id: value.accountId,

@@ -280,8 +280,9 @@ def probe_colab_cli_account(request: Request, owner_id: str, account_id: str) ->
                 )
             except Exception:
                 pass
-        gpus = [str(g).strip().upper() for g in (info.get("eligibleGpus") or []) if isinstance(g, str) and g.strip()]
-        if gpus and hasattr(repo, "update"):
+        raw_eligible_gpus = info.get("eligibleGpus")
+        if isinstance(raw_eligible_gpus, list) and hasattr(repo, "update"):
+            gpus = [str(g).strip().upper() for g in raw_eligible_gpus if isinstance(g, str) and g.strip()]
             try:
                 import time
 
@@ -293,6 +294,8 @@ def probe_colab_cli_account(request: Request, owner_id: str, account_id: str) ->
                 )
             except Exception:
                 pass
+        else:
+            gpus = []
         return {
             "balance": normalized.get("balance"),
             "eligible_gpus": list(dict.fromkeys(gpus)),

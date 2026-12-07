@@ -264,6 +264,11 @@ class StudioClient:
                     detail = err.get("detail")
                     if "retryable" in err:
                         retryable = bool(err["retryable"])
+                elif isinstance(err, str) and err.strip():
+                    code = err.strip()
+                    message = payload.get("message") if isinstance(payload.get("message"), str) else err.strip()
+                    if isinstance(payload.get("detail"), (dict, list, str)):
+                        detail = payload["detail"]
                 elif isinstance(payload.get("detail"), str):
                     message = payload["detail"]
                 elif isinstance(payload.get("message"), str):
@@ -302,7 +307,14 @@ class StudioClient:
             kwargs["data"] = data
         if timeout is not None:
             kwargs["timeout"] = timeout
-        resp = self._client.request(method, self._url(path), **kwargs)
+        try:
+            resp = self._client.request(method, self._url(path), **kwargs)
+        except httpx.HTTPError as exc:
+            raise StudioClientError(
+                f"网络请求失败（{type(exc).__name__}）：{exc}",
+                code="HTTP_TRANSPORT_ERROR",
+                retryable=True,
+            ) from exc
         self._raise_for_response(resp)
         if not resp.content:
             return {}
@@ -335,7 +347,14 @@ class StudioClient:
             kwargs["content"] = content
         if timeout is not None:
             kwargs["timeout"] = timeout
-        resp = self._client.request(method, self._url(path), **kwargs)
+        try:
+            resp = self._client.request(method, self._url(path), **kwargs)
+        except httpx.HTTPError as exc:
+            raise StudioClientError(
+                f"网络请求失败（{type(exc).__name__}）：{exc}",
+                code="HTTP_TRANSPORT_ERROR",
+                retryable=True,
+            ) from exc
         self._raise_for_response(resp)
         return resp.content, resp.headers.get("content-type", "application/octet-stream")
 
@@ -1157,14 +1176,15 @@ class StudioClient:
         auto_validate: bool = True,
     ) -> dict[str, Any]:
         target_id = workflow_id
-        manifest = bundle.get("manifest") if isinstance(bundle.get("manifest"), dict) else {}
-        wf_key = bundle.get("workflow_key") or manifest.get("workflow_key")
+        inner = bundle["workflow"] if isinstance(bundle.get("workflow"), dict) else bundle
+        manifest = inner.get("manifest") if isinstance(inner.get("manifest"), dict) else {}
+        wf_key = inner.get("workflow_key") or manifest.get("workflow_key")
         wf_version = manifest.get("version")
         if not target_id and wf_key and wf_version is not None:
             for row in self.list_workflows():
                 if (
                     row.get("workflow_key") == wf_key
-                    and row.get("workflow_version") == wf_version
+                    and str(row.get("workflow_version")) == str(wf_version)
                     and row.get("state") in {"draft", "validated"}
                 ):
                     target_id = row["id"]
@@ -1172,10 +1192,10 @@ class StudioClient:
         if target_id:
             payload = {
                 "workflow_key": wf_key,
-                "model_id": bundle.get("model_id") or manifest.get("model_id") or "unconfigured",
+                "model_id": inner.get("model_id") or manifest.get("model_id") or "unconfigured",
                 "manifest": manifest,
-                "api_graph": bundle.get("api_graph"),
-                "object_info": bundle.get("object_info"),
+                "api_graph": inner.get("api_graph"),
+                "object_info": inner.get("object_info"),
             }
             row = self.update_workflow_draft(target_id, payload)
             action = "updated"
@@ -1577,19 +1597,53 @@ class StudioClient:
 
         if wait_lease_deleted and job.get("state") == "completed":
             lease_id = job.get("lease_id")
-            while lease_id:
-                leases = self.list_leases()
-                lease = next((item for item in leases if item.get("id") == lease_id), None)
-                if not lease or lease.get("state") == "deleted" or lease.get("runtime_deleted"):
-                    break
-                if time.monotonic() >= deadline:
-                    raise StudioClientError(
-                        f"任务 {job_id} 已完成，但等待租约 {lease_id} 释放超时",
-                        code="WAIT_LEASE_TIMEOUT",
-                        detail={"job": job, "lease": lease},
-                        retryable=True,
+            if lease_id:
+                while True:
+                    leases = self.list_leases()
+                    lease = next((item for item in leases if item.get("id") == lease_id), None)
+                    if not lease or lease.get("state") == "deleted" or lease.get("runtime_deleted"):
+                        break
+                    if time.monotonic() >= deadline:
+                        raise StudioClientError(
+                            f"任务 {job_id} 已完成，但等待租约 {lease_id} 释放超时",
+                            code="WAIT_LEASE_TIMEOUT",
+                            detail={"job": job, "lease": lease},
+                            retryable=True,
+                        )
+                    time.sleep(poll_interval)
+            elif job.get("runtime_deleted") is False and (
+                job.get("instance_id") or job.get("instance_pool") == "ephemeral"
+            ):
+                while True:
+                    refreshed = self.get_job(job_id)
+                    if isinstance(refreshed, dict):
+                        job = refreshed
+                    if job.get("runtime_deleted") is True or str(job.get("instance_state") or "").lower() in {
+                        "deleted",
+                        "released",
+                    }:
+                        break
+                    leases = self.list_leases()
+                    matched_lease = next(
+                        (
+                            item
+                            for item in leases
+                            if isinstance(item, dict)
+                            and item.get("current_job_id") == job_id
+                            and str(item.get("state") or "").lower() != "deleted"
+                        ),
+                        None,
                     )
-                time.sleep(poll_interval)
+                    if matched_lease is None and job.get("runtime_deleted") is not False:
+                        break
+                    if time.monotonic() >= deadline:
+                        raise StudioClientError(
+                            f"任务 {job_id} 已完成，但等待 GPU 租约释放超时",
+                            code="WAIT_LEASE_TIMEOUT",
+                            detail={"job": job, "lease": matched_lease},
+                            retryable=True,
+                        )
+                    time.sleep(poll_interval)
         return job
 
     def download_job_outputs(self, job_id: str, out_dir: str | Path) -> list[dict[str, Any]]:

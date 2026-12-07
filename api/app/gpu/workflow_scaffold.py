@@ -516,17 +516,16 @@ def _build_weight_entries(
             if unique_ready is not None and match_kind == "exact_filename":
                 model = unique_ready
                 matched_by_filename = True
-                path_ready = [
-                    by_id[cid]
-                    for cid in (dep.get("candidates") or [])
-                    if cid in by_id
-                    and by_id[cid].get("state") == "ready"
-                    and deps._model_matches_runtime_reference(dep, by_id[cid])
-                ]
+                path_ready, _ = deps._filter_ready_filename_candidates(dep, by_id)
                 if len(path_ready) > 1:
                     deduped_candidate_ids = [str(c.get("id")) for c in path_ready if c.get("id")]
+        dir_map = deps.directories()
+        effective_model_type = dep.get("model_type") if dep.get("model_type") in dir_map else (
+            model.get("model_type") if isinstance(model, dict) and model.get("model_type") in dir_map else None
+        )
         if (
             model is not None
+            and effective_model_type is not None
             and (dep.get("status") == "matched" or matched_by_filename)
             and model.get("state") == "ready"
             and isinstance(model.get("drive_file_id"), str)

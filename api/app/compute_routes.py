@@ -251,15 +251,6 @@ def cuda_smoke(body: dict, request: Request, user=Depends(current_user), st=Depe
         raise APIError("IDEMPOTENCY_REQUIRED", "必须提供固定幂等键，重试沿用原值")
     repo = Repository(st)
     smoke_account = _require_account(repo, user["id"], account_id)
-    if body.get("spec") and smoke_account:
-        from .gpu.account_health import account_allows_allocation_spec, account_error
-
-        if not account_allows_allocation_spec(smoke_account, body.get("spec")):
-            raise account_error(
-                "ACCOUNT_SPEC_ALLOCATION_DISABLED",
-                account_alias=smoke_account.get("alias"),
-                spec=body.get("spec"),
-            )
     previous = next((j for j in repo.list("jobs", user["id"]) if j.get("idempotency_key") == key), None)
     raw = {
         "kind": "system-cuda-smoke",
@@ -276,6 +267,15 @@ def cuda_smoke(body: dict, request: Request, user=Depends(current_user), st=Depe
         if previous.get("body_hash") != digest(raw):
             raise APIError("IDEMPOTENCY_CONFLICT", "幂等键已用于其他参数", 409)
         return ok({"id": previous["id"], "job_id": previous["id"], "state": previous["state"]}, request, 202)
+    if body.get("spec") and smoke_account:
+        from .gpu.account_health import account_allows_allocation_spec, account_error
+
+        if not account_allows_allocation_spec(smoke_account, body.get("spec")):
+            raise account_error(
+                "ACCOUNT_SPEC_ALLOCATION_DISABLED",
+                account_alias=smoke_account.get("alias"),
+                spec=body.get("spec"),
+            )
     CuGuardService(repo).check(user["id"], "colab", account_id)
     google = GoogleService(repo, user["id"], account_id=account_id)
     if not google.status()["colab"]["connected"]:

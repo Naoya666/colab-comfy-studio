@@ -120,7 +120,16 @@ def select_verified_account(repo, job):
     job_spec = job.get("requested_spec")
     if pinned:
         return pinned, verify_live(repo, owner, pinned)
-    rows, _ = _eligible_colab_accounts(repo, owner, project_id=project, requested_spec=job_spec)
+    rows, rejected = _eligible_colab_accounts(repo, owner, project_id=project, requested_spec=job_spec)
+    if not rows and rejected and all(code == "ACCOUNT_SPEC_ALLOCATION_DISABLED" for code in rejected):
+        from .account_health import normalize_allocation_key
+
+        spec_label = normalize_allocation_key(job_spec) or "所选算力"
+        raise APIError(
+            "ACCOUNT_SPEC_ALLOCATION_DISABLED",
+            f"当前没有允许分配 {spec_label} 的可用 Google 账号，请在账号设置中开启",
+            409,
+        )
     results = eligibility(repo, owner, rows)
     retry = job.get("allocation_retry") or {}
     excluded = retry.get("excluded_accounts") or {}
@@ -137,6 +146,7 @@ def select_verified_account(repo, job):
         raise APIError("CU_DAILY_LIMIT_REACHED", guard["daily_message"], 409)
     floor_excluded = {row["account_id"] for row in guard["hard_tripped_accounts"]}
     reasons = []
+    drive_errors: list[APIError] = []
     positive, unknown = [], []
     for account, result in results.items():
         if (account in excluded or (allowed_specs and account not in allowed_specs)
@@ -144,7 +154,8 @@ def select_verified_account(repo, job):
             continue
         try:
             require_drive_account(repo, owner, account)
-        except APIError:
+        except APIError as exc:
+            drive_errors.append(exc)
             continue
         reason = result["reason_code"]
         if account in floor_excluded:
@@ -176,4 +187,7 @@ def select_verified_account(repo, job):
             return account, verify_live(repo, owner, account)
         except APIError as exc:
             reasons.append(exc.code)
+    if not reasons and drive_errors:
+        reauth_err = next((exc for exc in drive_errors if exc.code == "DRIVE_ACCOUNT_REAUTH_REQUIRED"), None)
+        raise reauth_err or drive_errors[0]
     raise candidate_error(reasons or [CU_UNVERIFIED])

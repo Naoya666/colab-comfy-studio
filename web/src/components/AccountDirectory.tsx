@@ -983,7 +983,7 @@ export function AccountDirectory({ accounts: suppliedAccounts, accountsLoaded = 
                         {isDisabled
                           ? '已停用'
                           : account.allow_allocation !== true
-                            ? '仅手动'
+                            ? '已关闭分配'
                             : allocationPreview.hasDisallowed
                               ? `已允许 ${allocationPreview.allowedCount}/${allocationPreview.keys.length}`
                               : '全部允许'}
@@ -1003,7 +1003,7 @@ export function AccountDirectory({ accounts: suppliedAccounts, accountsLoaded = 
                   {isDisabled ? (
                     <p className={styles.allocationPreviewNote}>账号已停用，不会参与任何新任务。</p>
                   ) : account.allow_allocation !== true ? (
-                    <p className={styles.allocationPreviewNote}>已关闭自动分配，仅支持在任务中手动指定。</p>
+                    <p className={styles.allocationPreviewNote}>已关闭算力分配，不会参与任何新任务（自动与手动均不可选）。</p>
                   ) : (
                     <>
                       <div className={styles.gpuTagList}>
@@ -1349,7 +1349,7 @@ export function AccountDirectory({ accounts: suppliedAccounts, accountsLoaded = 
 
               <div className={styles.configSection}>
                 <span className={styles.configSectionLabel}>Google Drive 存储来源</span>
-                {accounts.length > 1 && (
+                {(accounts.filter((item) => !item.archived).length > 1 || Boolean(account.drive_account_id)) && (
                   <select
                     aria-label="Drive 存储来源"
                     value={account.drive_account_id || ''}
@@ -1366,12 +1366,20 @@ export function AccountDirectory({ accounts: suppliedAccounts, accountsLoaded = 
                   >
                     <option value="">本账号独立 Drive</option>
                     {accounts
-                      .filter((item) => item.account_id !== account.account_id && !item.drive_account_id && authStatus(item, 'drive') === 'connected')
-                      .map((item) => (
-                        <option key={item.account_id} value={item.account_id}>
-                          复用：{item.alias || item.account_id.slice(0, 8)}
-                        </option>
-                      ))}
+                      .filter((item) => {
+                        if (item.account_id === account.account_id) return false;
+                        if (account.drive_account_id && item.account_id === account.drive_account_id) return true;
+                        return !item.archived && !item.drive_account_id && authStatus(item, 'drive') === 'connected';
+                      })
+                      .map((item) => {
+                        const itemDriveStatus = authStatus(item, 'drive');
+                        const disconnectedNote = itemDriveStatus !== 'connected' ? `（${statusLabel(itemDriveStatus)}）` : '';
+                        return (
+                          <option key={item.account_id} value={item.account_id}>
+                            复用：{item.alias || item.account_id.slice(0, 8)}{disconnectedNote}
+                          </option>
+                        );
+                      })}
                   </select>
                 )}
                 <div className={styles.configDriveStatus}>
@@ -1416,6 +1424,7 @@ export function AccountDirectory({ accounts: suppliedAccounts, accountsLoaded = 
           account={accounts.find((item) => item.account_id === cliAuthAccount.account_id) || cliAuthAccount}
           driveCandidates={accounts.filter(
             (item) =>
+              !item.archived &&
               item.account_id !== cliAuthAccount.account_id &&
               !item.drive_account_id &&
               authStatus(item, 'drive') === 'connected',

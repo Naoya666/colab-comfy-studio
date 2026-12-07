@@ -187,7 +187,11 @@ def _delete_asset_thumbs(asset: dict) -> None:
 
 @gallery_router.get("/gallery")
 def gallery(
-    request: Request, project_id: str | None = None, user=Depends(current_user), st=Depends(get_store)
+    request: Request,
+    project_id: str | None = None,
+    q: str | None = None,
+    user=Depends(current_user),
+    st=Depends(get_store),
 ):
     if project_id:
         own(st, "projects", project_id, user)
@@ -199,6 +203,7 @@ def gallery(
     ]
     # Load only jobs actually referenced by gallery assets instead of scanning all historical jobs.
     job_map = Repository(st).list_jobs_by_ids(user["id"], [jid for _, jid in sourced]) if sourced else {}
+    needle = q.strip().lower() if isinstance(q, str) and q.strip() else None
     result = []
     for a, source_job_id in sourced:
         item = public_asset(a)
@@ -217,6 +222,31 @@ def gallery(
             for field_key, field_val in _extract_job_search_fields(job).items():
                 if item.get(field_key) is None:
                     item[field_key] = field_val
+        if needle:
+            haystack_parts: list[str] = []
+            for key in (
+                "id",
+                "filename",
+                "source_job_id",
+                "workflow_key",
+                "workflow_version",
+                "gpu_reported",
+                "prompt",
+                "negative_prompt",
+                "positive_prompt",
+                "notes",
+                "search_text",
+            ):
+                val = item.get(key)
+                if isinstance(val, str) and val:
+                    haystack_parts.append(val)
+                elif isinstance(val, (int, float)):
+                    haystack_parts.append(str(val))
+            tags = item.get("tags")
+            if isinstance(tags, list):
+                haystack_parts.extend(str(t) for t in tags if t)
+            if needle not in " ".join(haystack_parts).lower():
+                continue
         result.append(item)
     return ok(result, request)
 

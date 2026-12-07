@@ -112,7 +112,8 @@ _NON_MODEL_NODE_TYPES = {
     "LoraTagsToHashMetadata", "TriggerWord Toggle (LoraManager)",
     "LoraInfo (LoraManager)", "Lora Text (LoraManager)",
 }
-_NON_LOADER_UTILITY_RE = re.compile(r"(?:trigger\s*word|metadata|download|payload|upload|reload)", re.I)
+_NON_LOADER_UTILITY_RE = re.compile(r"(?:trigger\s*word|metadata)", re.I)
+_NON_LOADER_LOAD_SUBSTR_RE = re.compile(r"(?:download|payload|upload|reload)", re.I)
 _CIVITAI_AIR_RE = re.compile(r"urn:air:([a-z0-9._-]+):([a-z0-9._-]+):civitai:(\d+)@(\d+)", re.I)
 _AIR_MODEL_TYPE_MAP = {
     "checkpoint": "checkpoints",
@@ -741,10 +742,11 @@ def scan(workflow, *, node_types=None, include_hints=False):
                     for name in re.findall(r"\bembedding:([^\s,():]+)", inputs[field]):
                         append(node_id, node_type, field, name, "embeddings", not bypassed, embedding=True)
         # Unknown loaders remain visible without treating arbitrary strings as filenames.
+        stripped_node_type = _NON_LOADER_LOAD_SUBSTR_RE.sub("", node_type) if node_type else ""
         if (
             not rule
             and node_type
-            and re.search(r"(load|lora)", node_type, re.I)
+            and re.search(r"(load|lora)", stripped_node_type, re.I)
             and node_type not in _NON_MODEL_NODE_TYPES
             and not ("loader" not in node_type.lower() and _NON_LOADER_UTILITY_RE.search(node_type))
         ):
@@ -1099,20 +1101,69 @@ def _model_matches_runtime_reference(dep, model):
     return False
 
 
-def _unique_ready_filename_candidate(dep, by_id):
-    """Return ``(model_or_none, match_kind_or_none)`` for a runtime-compatible filename/stem match."""
+def _weight_source_identity_conflicts(dep, model):
+    """Return True when dep['weight'] declares an explicit source identity that conflicts with model."""
+    weight = dep.get("weight")
+    if not isinstance(weight, dict) or not weight:
+        return False
+    m_ident = model.get("source_identity") if isinstance(model.get("source_identity"), dict) else {}
+    w_source = str(weight.get("source") or "").strip().lower()
+    m_source = str(model.get("source") or "").strip().lower()
+
+    w_drive = str(weight.get("drive_file_id") or "").strip()
+    if w_drive:
+        m_drive = str(model.get("drive_file_id") or "").strip()
+        if m_drive != w_drive:
+            return True
+
+    w_ident = weight.get("source_identity") if isinstance(weight.get("source_identity"), dict) else {}
+    if w_source == "civitai" or any(w_ident.get(k) is not None for k in ("version_id", "file_id")):
+        w_ver = w_ident.get("version_id") if w_ident.get("version_id") is not None else weight.get("version_id")
+        w_file = w_ident.get("file_id") if w_ident.get("file_id") is not None else weight.get("file_id")
+        if w_ver is not None or w_file is not None:
+            if m_source and m_source != "civitai":
+                return True
+            if w_ver is not None and m_ident.get("version_id") is not None and str(m_ident["version_id"]) != str(w_ver):
+                return True
+            if w_file is not None and m_ident.get("file_id") is not None and str(m_ident["file_id"]) != str(w_file):
+                return True
+            if m_source == "civitai" and (
+                (w_ver is not None and m_ident.get("version_id") is None)
+                or (w_file is not None and m_ident.get("file_id") is None)
+            ):
+                return True
+
+    if w_source == "huggingface" or weight.get("repo_id") or w_ident.get("repo_id"):
+        w_repo = w_ident.get("repo_id") or weight.get("repo_id")
+        w_rev = w_ident.get("revision") or weight.get("revision")
+        w_fname = w_ident.get("filename") or weight.get("filename")
+        if w_repo or w_rev or w_fname:
+            if m_source and m_source != "huggingface":
+                return True
+            if w_repo and m_ident.get("repo_id") and str(m_ident["repo_id"]) != str(w_repo):
+                return True
+            if w_rev and m_ident.get("revision") and str(m_ident["revision"]) != str(w_rev):
+                return True
+            if w_fname and m_ident.get("filename") and str(m_ident["filename"]) != str(w_fname):
+                return True
+
+    return False
+
+
+def _filter_ready_filename_candidates(dep, by_id):
+    """Return ``(filtered_candidates, failure_reason_or_none)`` for filename/stem matching."""
     if dep.get("status") != "needs_confirmation":
-        return None, None
+        return [], None
     ready_cands = [
         by_id[cid]
         for cid in (dep.get("candidates") or ())
         if cid in by_id and by_id[cid].get("state") == "ready"
     ]
     if not ready_cands:
-        return None, None
+        return [], None
     path_ready = [c for c in ready_cands if _model_matches_runtime_reference(dep, c)]
     if not path_ready:
-        return None, "path_mismatch"
+        return [], "path_mismatch"
     exp_sha = str(dep.get("expected_sha256") or "").strip().lower()
     if exp_sha:
         sha_ok = [
@@ -1124,7 +1175,7 @@ def _unique_ready_filename_candidate(dep, by_id):
             has_conflicting_sha = any(
                 str(c.get("sha256") or c.get("expected_sha256") or "").strip() for c in path_ready
             )
-            return None, "hash_mismatch" if has_conflicting_sha else "identity_unverified"
+            return [], "hash_mismatch" if has_conflicting_sha else "identity_unverified"
         path_ready = sha_ok
     exp_size = dep.get("expected_size")
     if isinstance(exp_size, int) and not isinstance(exp_size, bool) and exp_size > 0:
@@ -1139,8 +1190,19 @@ def _unique_ready_filename_candidate(dep, by_id):
             )
         ]
         if not size_ok:
-            return None, "size_mismatch"
+            return [], "size_mismatch"
         path_ready = size_ok
+    source_ok = [c for c in path_ready if not _weight_source_identity_conflicts(dep, c)]
+    if not source_ok:
+        return [], "source_identity_mismatch"
+    return source_ok, None
+
+
+def _unique_ready_filename_candidate(dep, by_id):
+    """Return ``(model_or_none, match_kind_or_none)`` for a runtime-compatible filename/stem match."""
+    path_ready, failure = _filter_ready_filename_candidates(dep, by_id)
+    if not path_ready:
+        return None, failure
     if len(path_ready) == 1:
         return path_ready[0], "exact_filename"
     physical_keys = {
@@ -1255,13 +1317,24 @@ def _extract_civitai_air_hints(normalized):
                 segment = ""
                 if before:
                     # Handle formats like `"name: urn:air:..."`, `"name (hash): urn:air:..."`, `"name, hash, urn:air:..."`
-                    segment = before.rsplit(",", 1)[-1].strip()
+                    trimmed_before = before.rstrip(", ")
+                    comma_parts = [p.strip() for p in trimmed_before.split(",") if p.strip()]
+                    segment = comma_parts[-1] if comma_parts else ""
+                    if (
+                        len(comma_parts) >= 2
+                        and _HEX_HASH_PREFIX_RE.fullmatch(segment)
+                        and not segment.isdigit()
+                    ):
+                        hash_prefix = segment
+                        segment = comma_parts[-2]
                     if ":" in segment:
                         cand_label = segment.rstrip(": ").rsplit(":", 1)[-1].strip().strip("\"'")
+                        cand_label = re.sub(r"\s*\([0-9a-fA-F]{8,64}\)\s*$", "", cand_label).strip()
                         if cand_label and cand_label.lower() not in {"air", "urn", "civitai", "model", "lora"}:
                             label = cand_label
                     elif not label and len(segment) <= 160 and not segment.lower().startswith(("http://", "https://")):
                         cand_label = segment.rstrip(":=- ").strip("\"'")
+                        cand_label = re.sub(r"\s*\([0-9a-fA-F]{8,64}\)\s*$", "", cand_label).strip()
                         if cand_label and cand_label.lower() not in {"air", "urn", "civitai"}:
                             label = cand_label
                 air_type = m.group(2).lower()
@@ -1304,7 +1377,12 @@ def _extract_civitai_air_hints(normalized):
                 k_str = str(k)
                 inferred_label = dict_label or (
                     k_str
-                    if k_str.lower() not in {"air", "urn", "text", "value", "metadata", "extra", "additional_hashes", "hashes"}
+                    if k_str.lower()
+                    not in {
+                        "air", "urn", "text", "value", "metadata", "extra",
+                        "additional_hashes", "hashes", "string", "note", "prompt",
+                        "positive", "negative",
+                    }
                     else key_label
                 )
                 if isinstance(v, str):
@@ -1331,10 +1409,21 @@ def _attach_civitai_air_hints(dependencies, air_hints):
     if not air_hints:
         return
     single_slot_types = {"checkpoints", "vae", "diffusion_models"}
+
+    def _hint_label_conflicts(hint, ref_name, ref_stem):
+        lbl = (hint.get("label") or "").strip().lower()
+        if not lbl:
+            return False
+        lbl_name = PurePosixPath(lbl.replace("\\", "/")).name
+        lbl_stem = _strip_weight_ext(lbl_name).lower()
+        if lbl_name == ref_name or (ref_stem and lbl_stem == ref_stem):
+            return False
+        return True
+
     for dep in dependencies:
         if dep.get("status") == "manual_review" or dep.get("source_hint"):
             continue
-        ref_name = PurePosixPath(str(dep.get("reference") or "")).name.lower()
+        ref_name = PurePosixPath(str(dep.get("reference") or "").replace("\\", "/")).name.lower()
         ref_stem = _strip_weight_ext(ref_name).lower()
         dep_type = dep.get("model_type")
 
@@ -1358,25 +1447,39 @@ def _attach_civitai_air_hints(dependencies, air_hints):
             dep["source_hint_via"] = "civitai_air"
             continue
 
-        # Tier 2: AIR present on the exact same node with matching model_type.
-        same_node = [
-            h for h in air_hints
-            if h["node_id"] == str(dep.get("node_id")) and _type_compatible(dep_type, h["model_type"])
+        # Tier 2: AIR present on the exact same node with matching model_type, only when the node has
+        # a single dependency of that compatible type and the AIR label does not contradict this dependency.
+        same_node_deps = [
+            d for d in dependencies
+            if d.get("status") != "manual_review"
+            and str(d.get("node_id")) == str(dep.get("node_id"))
+            and _type_compatible(d.get("model_type"), dep_type)
         ]
-        if len({h["url"] for h in same_node}) == 1:
-            chosen = same_node[0]
-            dep["source_hint"] = chosen["url"]
-            dep["air_urn"] = chosen["urn"]
-            dep["source_hint_via"] = "civitai_air"
-            continue
+        if len(same_node_deps) == 1:
+            same_node = [
+                h for h in air_hints
+                if h["node_id"] == str(dep.get("node_id"))
+                and _type_compatible(dep_type, h["model_type"])
+                and not _hint_label_conflicts(h, ref_name, ref_stem)
+            ]
+            if len({h["url"] for h in same_node}) == 1:
+                chosen = same_node[0]
+                dep["source_hint"] = chosen["url"]
+                dep["air_urn"] = chosen["urn"]
+                dep["source_hint_via"] = "civitai_air"
+                continue
 
-        # Tier 3: single-slot model type (checkpoint/vae/diffusion_models) with exactly 1 dep and 1 unique AIR URL.
-        if dep_type in single_slot_types:
+        # Tier 3: single-slot model type (checkpoint/vae/diffusion_models) with exactly 1 active dep
+        # (and current dep itself is required) and 1 unique non-conflicting AIR URL.
+        if dep_type in single_slot_types and dep.get("required", True):
             same_type_deps = [
                 d for d in dependencies
                 if d.get("status") != "manual_review" and d.get("required", True) and d.get("model_type") == dep_type
             ]
-            same_type_hints = [h for h in air_hints if h["model_type"] == dep_type]
+            same_type_hints = [
+                h for h in air_hints
+                if h["model_type"] == dep_type and not _hint_label_conflicts(h, ref_name, ref_stem)
+            ]
             if len(same_type_deps) == 1 and len({h["url"] for h in same_type_hints}) == 1:
                 chosen = same_type_hints[0]
                 dep["source_hint"] = chosen["url"]
@@ -1510,7 +1613,11 @@ def target_for(dep, model=None):
     reference = relative_path(dep["reference"])
     if (dep.get("embedding") or dep.get("match_stem")) and not reference.lower().endswith(_STEM_WEIGHT_EXTS) and model:
         reference += PurePosixPath(model["filename"]).suffix
-    return f"{directories()[dep['model_type']]}/{reference}"
+    dmap = directories()
+    mtype = dep.get("model_type")
+    if mtype not in dmap and isinstance(model, dict) and model.get("model_type") in dmap:
+        mtype = model["model_type"]
+    return f"{dmap[mtype]}/{reference}"
 
 
 def runtime_copy(snapshot, dependencies, models, approved=None):

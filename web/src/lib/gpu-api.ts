@@ -2288,6 +2288,7 @@ export interface NativeLocalStorageSummary {
 export interface NativeLocalModelItem {
   category: string;
   name: string;
+  rel_path?: string;
   size: number;
   last_used_at?: number | null;
   active: boolean;
@@ -2307,7 +2308,7 @@ export interface NativeLocalStorageOverview {
 }
 
 export interface NativeLocalStorageCleanupRequest {
-  models?: Array<{ category: string; name: string }>;
+  models?: Array<{ category: string; name: string; rel_path?: string; wild?: boolean }>;
   allow_wild?: boolean;
   evict_recoverable_lru?: { target_free_gb?: number; all?: boolean };
   clean_partials?: boolean;

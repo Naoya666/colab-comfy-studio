@@ -345,7 +345,9 @@ def classify_allocation_error(
 
     if code == "colab_rate_limited" or http_status == 429:
         return "global_fatal"
-    if code == "gpu_spec_ineligible" or (code == "gpu_spec_invalid" and category == "spec_ineligible"):
+    if code in {"gpu_spec_ineligible", "ACCOUNT_SPEC_ALLOCATION_DISABLED"} or (
+        code == "gpu_spec_invalid" and category == "spec_ineligible"
+    ):
         return "spec_ineligible"
     if code in GLOBAL_FATAL_CODES:
         return "global_fatal"
@@ -583,20 +585,34 @@ def _resolve_candidate_accounts_in_tx(
     filtered: list[str] = []
     if native_ssh:
         from . import ccu, native_admission
-        from .account_health import account_credential
+        from .account_health import account_credential, is_drive_account_usable
         from .colab import is_cli_tunnel_credential
 
         credentials = [repo._row(row) for row in session.scalars(
             select(GpuCredentialRow).where(GpuCredentialRow.owner_id == owner_id)
         )]
         for aid in raw_ids:
-            if not is_cli_tunnel_credential(account_credential(repo._row(by_id[aid]), "colab", credentials)):
+            acct_row_dict = repo._row(by_id[aid])
+            if not is_cli_tunnel_credential(account_credential(acct_row_dict, "colab", credentials)):
                 reason = native_admission.CLI_REQUIRED
             else:
                 reason = native_admission.balance_reason(ccu.setting(session, ccu._snapshot_key(owner_id, aid)))
             if reason in {native_admission.CLI_REQUIRED, native_admission.CU_REQUIRED}:
                 cu_excluded[aid] = {"alias": alias_map.get(aid, aid), "code": reason,
                                     "reason": native_admission.MESSAGES[reason]}
+                continue
+            if credentials:
+                drive_aid = acct_row_dict.get("drive_account_id") or aid
+                drive_row_obj = by_id.get(drive_aid)
+                drive_row = repo._row(drive_row_obj) if drive_row_obj is not None else {"id": drive_aid, "owner_id": owner_id}
+                drive_cred = account_credential(drive_row, "drive", credentials)
+                drive_ok, drive_code = is_drive_account_usable(drive_row, drive_credential=drive_cred)
+                if not drive_ok:
+                    cu_excluded[aid] = {
+                        "alias": alias_map.get(aid, aid),
+                        "code": drive_code or "DRIVE_ACCOUNT_NOT_CONNECTED",
+                        "reason": "账号未连接有效的 Google Drive 授权",
+                    }
     for aid in raw_ids:
         if aid in cu_excluded:
             continue
@@ -1519,6 +1535,7 @@ def revalidate_before_allocation(
                 )
                 ineligible_pairs.add(f"{aid_part}|{spec_id(norm_key)}" if norm_key else pair)
         account_order: list[str] = list(state.get("account_order") or [])
+        candidates = build_candidate_specs(store, owner_id, jdata, cfg) or list(state.get("candidate_specs") or [])
 
         accounts, alias_map, global_cu_stop, cu_excluded = _resolve_candidate_accounts_in_tx(
             repo,
@@ -1528,6 +1545,7 @@ def revalidate_before_allocation(
             now=now,
             excluded_ids=set(excluded_accounts.keys()),
             preferred_order=account_order,
+            candidate_specs=candidates or None,
         )
         if cu_excluded:
             excluded_accounts.update(cu_excluded)
@@ -1586,6 +1604,19 @@ def revalidate_before_allocation(
                 "当前所有可用 Google 账号均已受限、禁用或触及余额底线，已停止自动排队抢卡",
             )
 
+        from .account_health import account_allows_allocation_spec
+
+        acct_rows_by_id = {
+            str((r.data or {}).get("account_id") or r.id): (r.data or {})
+            for r in session.scalars(select(GpuAccountRow).where(GpuAccountRow.owner_id == owner_id)).all()
+        }
+        effective_ineligible = set(ineligible_pairs)
+        for aid in accounts:
+            adata = acct_rows_by_id.get(aid) or {}
+            for cand_spec in candidates:
+                if not account_allows_allocation_spec(adata, cand_spec):
+                    effective_ineligible.add(f"{aid}|{spec_id(cand_spec)}")
+
         planned_acct = jdata.get("retry_target_account_id") or jdata.get("requested_account_id")
         planned_spec = _normalize_spec_dict(jdata.get("requested_spec"))
         planned_sid = spec_id(planned_spec) if planned_spec else None
@@ -1593,7 +1624,11 @@ def revalidate_before_allocation(
         planned_valid = (
             isinstance(planned_acct, str)
             and planned_acct in accounts
-            and (planned_sid is None or f"{planned_acct}|{planned_sid}" not in ineligible_pairs)
+            and (
+                planned_spec is None
+                or account_allows_allocation_spec(acct_rows_by_id.get(planned_acct) or {}, planned_spec)
+            )
+            and (planned_sid is None or f"{planned_acct}|{planned_sid}" not in effective_ineligible)
         )
         if planned_valid:
             if cu_excluded:
@@ -1606,7 +1641,6 @@ def revalidate_before_allocation(
                 job_row.updated_at = utcnow()
             return repo._row(job_row), None, None
 
-        candidates = build_candidate_specs(store, owner_id, jdata, cfg) or list(state.get("candidate_specs") or [])
         if not candidates:
             return _abort("gpu_spec_ineligible", "没有符合要求的候选 GPU 规格，已停止自动排队抢卡")
 
@@ -1615,7 +1649,7 @@ def revalidate_before_allocation(
             candidates,
             last_account_id=None,
             last_spec_id=planned_sid,
-            ineligible_pairs=ineligible_pairs,
+            ineligible_pairs=effective_ineligible,
         )
         if next_pair is None:
             return _abort(

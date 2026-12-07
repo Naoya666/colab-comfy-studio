@@ -29,8 +29,8 @@ type DisplayModel = NativeLocalModelItem & {
   wild: boolean;
 };
 
-function modelKey(category: string, name: string): string {
-  return `${category}/${name}`;
+function modelKey(category: string, name: string, relPath?: string): string {
+  return relPath || `${category}/${name}`;
 }
 
 export function NativeLocalStorageDialog({
@@ -43,6 +43,8 @@ export function NativeLocalStorageDialog({
   onCleaned?: () => void;
 }) {
   const dialogRef = useRef<HTMLDialogElement>(null);
+  const loadAbortRef = useRef<AbortController | null>(null);
+  const requestSeqRef = useRef(0);
   const [overview, setOverview] = useState<NativeLocalStorageOverview | null>(null);
   const [loading, setLoading] = useState(false);
   const [cleaning, setCleaning] = useState(false);
@@ -57,17 +59,28 @@ export function NativeLocalStorageDialog({
   const [unloadAfter, setUnloadAfter] = useState(true);
 
   const loadStorage = useCallback(async () => {
+    loadAbortRef.current?.abort();
+    const controller = new AbortController();
+    loadAbortRef.current = controller;
+    const seq = ++requestSeqRef.current;
     setLoading(true);
     setError('');
     try {
-      const data = await getNativeLocalStorage();
+      const data = await getNativeLocalStorage(controller.signal);
+      if (controller.signal.aborted || seq !== requestSeqRef.current) return;
       setOverview(data);
       setSelectedKeys({});
       setConfirmWild(false);
     } catch (cause) {
+      if (controller.signal.aborted || seq !== requestSeqRef.current) return;
       setError(apiMessage(cause));
     } finally {
-      setLoading(false);
+      if (loadAbortRef.current === controller) {
+        loadAbortRef.current = null;
+      }
+      if (seq === requestSeqRef.current) {
+        setLoading(false);
+      }
     }
   }, []);
 
@@ -76,26 +89,39 @@ export function NativeLocalStorageDialog({
     if (!el) return;
     if (open) {
       if (!el.open) el.showModal();
+      setOverview(null);
+      setSelectedKeys({});
       setNotice('');
       setWarnings([]);
       setError('');
       setConfirmWild(false);
       void loadStorage();
-    } else if (el.open) {
-      el.close();
+    } else {
+      loadAbortRef.current?.abort();
+      loadAbortRef.current = null;
+      requestSeqRef.current += 1;
+      setLoading(false);
+      setOverview(null);
+      setSelectedKeys({});
+      setConfirmWild(false);
+      if (el.open) el.close();
     }
+    return () => {
+      loadAbortRef.current?.abort();
+      loadAbortRef.current = null;
+    };
   }, [open, loadStorage]);
 
   const allModels = useMemo<DisplayModel[]>(() => {
     if (!overview) return [];
     const rec = (overview.recoverable_models || []).map((item) => ({
       ...item,
-      key: modelKey(item.category, item.name),
+      key: modelKey(item.category, item.name, item.rel_path),
       wild: false,
     }));
     const wild = (overview.wild_models || []).map((item) => ({
       ...item,
-      key: modelKey(item.category, item.name),
+      key: modelKey(item.category, item.name, item.rel_path),
       wild: true,
     }));
     return [...rec, ...wild];
@@ -139,12 +165,17 @@ export function NativeLocalStorageDialog({
   );
 
   async function runCleanup(payload: NativeLocalStorageCleanupRequest, actionLabel: string) {
+    loadAbortRef.current?.abort();
+    loadAbortRef.current = null;
+    const seq = ++requestSeqRef.current;
+    setLoading(false);
     setCleaning(true);
     setError('');
     setNotice('');
     setWarnings([]);
     try {
       const res = await cleanupNativeLocalStorage(payload);
+      if (seq !== requestSeqRef.current) return;
       setOverview(res.storage);
       setSelectedKeys({});
       setConfirmWild(false);
@@ -168,14 +199,20 @@ export function NativeLocalStorageDialog({
       }
       onCleaned?.();
     } catch (cause) {
+      if (seq !== requestSeqRef.current) return;
       setError(apiMessage(cause));
     } finally {
-      setCleaning(false);
+      if (seq === requestSeqRef.current) {
+        setCleaning(false);
+      }
     }
   }
 
   function toggleModel(item: DisplayModel) {
-    if (item.active) return;
+    if (item.active || loading || cleaning) return;
+    if (item.wild) {
+      setConfirmWild(false);
+    }
     setSelectedKeys((prev) => {
       const next = { ...prev };
       if (next[item.key]) delete next[item.key];
@@ -210,6 +247,7 @@ export function NativeLocalStorageDialog({
   const queueRunning = (overview?.comfy_queue_running ?? 0) > 0;
   const queueUnknown = overview?.comfy_queue_known === false;
   const canUnload = !queueRunning && !queueUnknown;
+  const busy = loading || cleaning;
 
   return (
     <dialog
@@ -328,7 +366,7 @@ export function NativeLocalStorageDialog({
                       <button
                         type="button"
                         className="button secondary small"
-                        disabled={cleaning || summary.recoverable_models_count === 0}
+                        disabled={busy || summary.recoverable_models_count === 0}
                         onClick={() => void runCleanup({
                           evict_recoverable_lru: { target_free_gb: disk.min_free_gb },
                           unload_models_after: unloadAfter && canUnload,
@@ -339,7 +377,7 @@ export function NativeLocalStorageDialog({
                       <button
                         type="button"
                         className="button secondary small"
-                        disabled={cleaning || summary.recoverable_models_count === 0}
+                        disabled={busy || summary.recoverable_models_count === 0}
                         onClick={() => void runCleanup({
                           evict_recoverable_lru: { all: true },
                           unload_models_after: unloadAfter && canUnload,
@@ -363,7 +401,7 @@ export function NativeLocalStorageDialog({
                     <button
                       type="button"
                       className="button secondary small"
-                      disabled={cleaning || summary.partial_transfers_count === 0}
+                      disabled={busy || summary.partial_transfers_count === 0}
                       onClick={() => void runCleanup({ clean_partials: true }, '清理下载残留')}
                     >
                       清理
@@ -377,13 +415,13 @@ export function NativeLocalStorageDialog({
                         <span className={styles.quickSize}>{formatBytes(summary.comfy_temp_bytes)}</span>
                       </div>
                       <p className={styles.quickDesc}>
-                        {summary.comfy_temp_count} 个预览/中间文件{queueRunning ? '（运行中禁止）' : ''}
+                        {summary.comfy_temp_count} 个预览/中间文件{queueRunning ? '（运行中禁止）' : queueUnknown ? '（队列状态未知，暂不可清理）' : ''}
                       </p>
                     </div>
                     <button
                       type="button"
                       className="button secondary small"
-                      disabled={cleaning || summary.comfy_temp_count === 0 || queueRunning || queueUnknown}
+                      disabled={busy || summary.comfy_temp_count === 0 || queueRunning || queueUnknown}
                       onClick={() => void runCleanup({ clean_comfy_temp: true }, '清理 ComfyUI 临时文件')}
                     >
                       清空
@@ -403,7 +441,7 @@ export function NativeLocalStorageDialog({
                     <button
                       type="button"
                       className="button secondary small"
-                      disabled={cleaning || summary.hf_cache_count === 0}
+                      disabled={busy || summary.hf_cache_count === 0}
                       onClick={() => void runCleanup({ clean_hf_cache: true }, '清理 HuggingFace 缓存')}
                     >
                       清理
@@ -416,7 +454,7 @@ export function NativeLocalStorageDialog({
                     <input
                       type="checkbox"
                       checked={unloadAfter && canUnload}
-                      disabled={!canUnload || cleaning}
+                      disabled={!canUnload || busy}
                       onChange={(e) => setUnloadAfter(e.target.checked)}
                     />
                     <span>
@@ -425,7 +463,9 @@ export function NativeLocalStorageDialog({
                     </span>
                   </label>
                   {!canUnload && (
-                    <span className="muted small">当前有任务运行中，清理时将跳过显存卸载</span>
+                    <span className="muted small">
+                      {queueUnknown ? '当前队列状态未知，清理时将跳过显存卸载' : '当前有任务运行中，清理时将跳过显存卸载'}
+                    </span>
                   )}
                 </div>
               </aside>
@@ -497,7 +537,7 @@ export function NativeLocalStorageDialog({
                         <button
                           type="button"
                           className="button secondary small"
-                          disabled={cleaning || selectableRecoverableInView.length === 0}
+                          disabled={busy || selectableRecoverableInView.length === 0}
                           onClick={selectAllRecoverableInView}
                         >
                           全选当前可恢复
@@ -507,7 +547,7 @@ export function NativeLocalStorageDialog({
                         <button
                           type="button"
                           className="button secondary small"
-                          disabled={cleaning}
+                          disabled={busy}
                           onClick={clearSelection}
                         >
                           清空选择
@@ -533,7 +573,7 @@ export function NativeLocalStorageDialog({
                               <input
                                 type="checkbox"
                                 checked={checked}
-                                disabled={item.active || cleaning}
+                                disabled={item.active || busy}
                                 aria-label={`选择 ${item.key}`}
                                 onChange={() => toggleModel(item)}
                               />
@@ -579,7 +619,7 @@ export function NativeLocalStorageDialog({
                     <input
                       type="checkbox"
                       checked={confirmWild}
-                      disabled={cleaning}
+                      disabled={busy}
                       onChange={(e) => setConfirmWild(e.target.checked)}
                       style={{ marginTop: 2 }}
                     />
@@ -612,12 +652,17 @@ export function NativeLocalStorageDialog({
               type="button"
               className="button"
               disabled={
-                cleaning ||
+                busy ||
                 selectedModels.length === 0 ||
                 (selectedWildCount > 0 && !confirmWild)
               }
               onClick={() => void runCleanup({
-                models: selectedModels.map((item) => ({ category: item.category, name: item.name })),
+                models: selectedModels.map((item) => ({
+                  category: item.category,
+                  name: item.name,
+                  ...(item.rel_path ? { rel_path: item.rel_path } : {}),
+                  wild: item.wild,
+                })),
                 allow_wild: selectedWildCount > 0 ? confirmWild : false,
                 unload_models_after: unloadAfter && canUnload,
               }, '删除所选本地模型')}

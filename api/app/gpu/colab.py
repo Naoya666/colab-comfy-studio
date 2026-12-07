@@ -530,7 +530,7 @@ class GoogleColabProvider:
                 raise ValueError()
             return payload
         except ValueError as exc:
-            raise ColabError("Colab API 返回无效 JSON") from exc
+            raise ColabError("Colab API 返回无效 JSON", error_code="colab_invalid_response", category="upstream") from exc
 
     def _is_cli_tunnel(self, lease: dict | None = None) -> bool:
         if isinstance(lease, dict) and lease.get("tunnel_endpoint"):
@@ -563,7 +563,7 @@ class GoogleColabProvider:
                 raise ValueError()
             return payload
         except ValueError as exc:
-            raise ColabError("Colab 隧道返回无效 JSON") from exc
+            raise ColabError("Colab 隧道返回无效 JSON", error_code="colab_invalid_response", category="upstream") from exc
 
     def _tunnel_assignments(self) -> list[dict]:
         response = self._tunnel_request("GET", "/tun/m/assignments")

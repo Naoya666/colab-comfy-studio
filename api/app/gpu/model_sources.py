@@ -99,6 +99,28 @@ SAFE_ULTRALYTICS_EXACT_MODULES = frozenset({
     "models.yolo",
     "models.common",
 })
+
+
+def _is_early_access_active(availability, early_access_ends_at) -> bool:
+    avail = availability.strip().lower() if isinstance(availability, str) else ""
+    if avail == "earlyaccess":
+        return True
+    if avail == "public":
+        return False
+    if isinstance(early_access_ends_at, str) and early_access_ends_at.strip():
+        from datetime import datetime, timezone
+
+        raw = early_access_ends_at.strip()
+        if raw.endswith("Z"):
+            raw = raw[:-1] + "+00:00"
+        try:
+            ends_dt = datetime.fromisoformat(raw)
+            if ends_dt.tzinfo is None:
+                ends_dt = ends_dt.replace(tzinfo=timezone.utc)
+            return ends_dt > datetime.now(timezone.utc)
+        except ValueError:
+            return False
+    return False
 _SAFE_ATTR_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*$")
 DISALLOWED_PICKLE_OPCODES = frozenset({"INST", "OBJ", "EXT1", "EXT2", "EXT4", "PERSID"})
 HF_REPO_TYPE_ALIASES = {
@@ -709,10 +731,7 @@ class Sources:
         availability = version.get("availability")
         early_access_ends_at = version.get("earlyAccessEndsAt")
         early_access_config = version.get("earlyAccessConfig")
-        is_early_access = (
-            (isinstance(availability, str) and availability.strip().lower() == "earlyaccess")
-            or bool(early_access_ends_at)
-        )
+        is_early_access = _is_early_access_active(availability, early_access_ends_at)
         creator_obj = model.get("creator") if isinstance(model.get("creator"), dict) else None
         creator_name = creator_obj.get("username") if isinstance(creator_obj, dict) else None
         result = []
@@ -1024,7 +1043,8 @@ class Sources:
                 if mapped_civitai_type:
                     civitai_params["types"] = mapped_civitai_type
                 data = self.http.json("https://civitai.com/api/v1/models?" + urlencode(civitai_params))
-                for m in data.get("items") or []:
+                items = data.get("items") if isinstance(data, dict) else None
+                for m in items or []:
                     if not (isinstance(m, dict) and m.get("id") is not None and m.get("name")):
                         continue
                     item: dict[str, Any] = {
@@ -1051,10 +1071,7 @@ class Sources:
                         item["base_models"] = base_models
                     if any(
                         isinstance(v, dict)
-                        and (
-                            str(v.get("availability") or "").strip().lower() == "earlyaccess"
-                            or bool(v.get("earlyAccessEndsAt"))
-                        )
+                        and _is_early_access_active(v.get("availability"), v.get("earlyAccessEndsAt"))
                         for v in versions
                     ):
                         item["early_access"] = True

@@ -1217,13 +1217,15 @@ def create_mcp_server(
                     graph = load_workflow_input(workflow_path=workflow_path, workflow=workflow, unwrap_prompt=True)
                     prep_result: dict[str, Any] | None = None
                     if prep:
+                        prep_budget = _wait_budget(prep_timeout, default_wait_seconds)
+                        prep_id: Any = None
                         try:
                             started_prep = c.native_prep_models({"workflow": graph})
                             prep_id = started_prep.get("id") or started_prep.get("job_id")
                             if prep_id:
                                 final_prep = c.wait_native_prep(
                                     str(prep_id),
-                                    timeout=_wait_budget(prep_timeout, default_wait_seconds),
+                                    timeout=prep_budget,
                                     on_progress=_make_progress_callback(ctx, f"native-prep:{str(prep_id)[:8]}"),
                                 )
                                 prep_result = {"started": started_prep, "final": final_prep}
@@ -1238,6 +1240,21 @@ def create_mcp_server(
                         except StudioClientError as exc:
                             if exc.code == "NATIVE_NOT_LOCAL":
                                 prep_result = {"skipped": True, "reason": "drive_mount"}
+                            elif exc.code == "WAIT_TIMEOUT":
+                                return (
+                                    {
+                                        "prep_id": str(prep_id) if prep_id else None,
+                                        "stage": "prep",
+                                        "timed_out": True,
+                                        "still_running": True,
+                                        "effective_wait_seconds": prep_budget,
+                                        "resume_hint": (
+                                            "Model preparation is still running; check native_status() or call "
+                                            "native_prep(wait=True) and re-run native_run once models are ready."
+                                        ),
+                                    },
+                                    [],
+                                )
                             else:
                                 raise
 
@@ -2033,9 +2050,9 @@ def create_mcp_server(
             prompt: str = "a quiet studio test scene",
             negative: str = "",
             nl: str | None = None,
-            seed: int | str = 42,
-            width: int | None = 1024,
-            height: int | None = 1024,
+            seed: int | str | None = None,
+            width: int | None = None,
+            height: int | None = None,
             out_path: str | None = None,
             out_dir: str | None = None,
             wait: bool = True,
@@ -2047,8 +2064,6 @@ def create_mcp_server(
             try:
                 timeout = _wait_budget(wait_seconds)
                 resolved_seed = coerce_int_seed(seed, field_name="seed")
-                if resolved_seed is None:
-                    resolved_seed = 42
 
                 def _work(c: StudioClient) -> tuple[dict[str, Any], list[tuple[bytes, str]]]:
                     if action == "native_template":
@@ -2081,9 +2096,9 @@ def create_mcp_server(
                                 prompt=prompt,
                                 negative=negative,
                                 nl=nl,
-                                seed=resolved_seed,
-                                width=width,
-                                height=height,
+                                seed=resolved_seed if resolved_seed is not None else 42,
+                                width=width if width is not None else 1024,
+                                height=height if height is not None else 1024,
                                 out_dir=out_dir,
                                 timeout=timeout,
                                 on_progress=_make_progress_callback(ctx, "native-api-test"),
@@ -2116,7 +2131,7 @@ def create_mcp_server(
                     if action == "creation_export":
                         if not workflow_id:
                             raise StudioClientError("creation_export 需要提供 workflow_id（或 workflow_key）", code="CLI_INPUT")
-                        export_seed = DEFAULT_LARGE_SEED if resolved_seed == 42 else resolved_seed
+                        export_seed = resolved_seed if resolved_seed is not None else DEFAULT_LARGE_SEED
                         return (
                             export_creation_api_template(
                                 c,

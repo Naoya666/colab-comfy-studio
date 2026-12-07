@@ -920,10 +920,18 @@ def real_smoke(
             raw=raw,
             snapshot=snapshot,
         )
-        if reusable and (
-            not requested_instance_id
-            or repo.get("instances", requested_instance_id, user["id"]) is not None
-        ):
+        requested_inst_alive = False
+        if requested_instance_id:
+            req_inst = repo.get("instances", requested_instance_id, user["id"])
+            if req_inst is not None:
+                req_state = str(req_inst.get("state") or "").lower()
+                requested_inst_alive = (
+                    not req_inst.get("runtime_deleted")
+                    and not req_inst.get("manual_stop_requested")
+                    and not req_inst.get("force_stop")
+                    and req_state not in {"deleted", "released", "releasing", "unknown", "quarantined", "cleanup_pending"}
+                )
+        if reusable and (not requested_instance_id or requested_inst_alive):
             return _smoke_response(reusable, request, resumed=True)
         if requested_instance_id:
             with st.admission_lock(timeout=1.0) as adm_ok:

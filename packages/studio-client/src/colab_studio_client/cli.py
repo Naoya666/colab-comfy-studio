@@ -495,7 +495,8 @@ def _cmd_models(client: StudioClient, args: argparse.Namespace) -> Any:
                 timeout=args.timeout,
                 on_progress=_make_model_wait_logger(args.model_id),
             )
-            return {"prepare": task, "final": final_model}
+            failed = isinstance(final_model, dict) and str(final_model.get("state") or "").lower() in {"failed", "cancelled"}
+            return _ExitResult({"prepare": task, "final": final_model}, exit_code=1 if failed else 0)
         return {"prepare": task}
     if sub == "wait":
         target_ids = list(args.model_ids or [])
@@ -515,11 +516,13 @@ def _cmd_models(client: StudioClient, args: argparse.Namespace) -> Any:
                     "models": [],
                 }
             raise StudioClientError("请提供至少一个 model_id，或使用 --all-active", code="CLI_INPUT")
-        return client.wait_library_models(
+        wait_res = client.wait_library_models(
             target_ids,
             timeout=args.timeout,
             on_progress=_make_models_batch_wait_logger(),
         )
+        ok_all = bool(wait_res.get("all_ready")) if isinstance(wait_res, dict) else True
+        return _ExitResult(wait_res, exit_code=0 if ok_all else 1)
     if sub == "cancel-task":
         return client.cancel_model_task(args.task_id)
     if sub == "add":
@@ -578,7 +581,8 @@ def _cmd_models(client: StudioClient, args: argparse.Namespace) -> Any:
                     timeout=args.timeout,
                     on_progress=_make_model_wait_logger(model_id),
                 )
-                return {"created": created, "prepare": prepared, "final": final_model}
+                failed = isinstance(final_model, dict) and str(final_model.get("state") or "").lower() in {"failed", "cancelled"}
+                return _ExitResult({"created": created, "prepare": prepared, "final": final_model}, exit_code=1 if failed else 0)
             if prepared is not None:
                 return {"created": created, "prepare": prepared}
             return created
@@ -769,12 +773,14 @@ def _cmd_native(client: StudioClient, args: argparse.Namespace) -> Any:
         return summarize_native_history(client.native_history(args.prompt_id, max_items=effective_max), full=args.full)
     if sub == "wait":
         try:
-            return client.native_wait(
+            wait_res = client.native_wait(
                 args.prompt_id,
                 out_dir=args.out,
                 timeout=args.timeout,
                 on_progress=_make_native_run_logger("native-wait"),
             )
+            failed = isinstance(wait_res, dict) and str(wait_res.get("status") or "").lower() in {"error", "failed"}
+            return _ExitResult(wait_res, exit_code=1 if failed else 0)
         except StudioClientError as exc:
             if exc.code == "WAIT_TIMEOUT":
                 out_arg = f" --out {args.out}" if args.out else ""
@@ -835,9 +841,9 @@ def _cmd_native(client: StudioClient, args: argparse.Namespace) -> Any:
                     extra={**({"prompt_id": pid} if pid else {}), **({"prep": prep_result} if prep_result is not None else {})},
                 )
             raise
-        if prep_result is not None:
-            return {**run_res, "prep": prep_result}
-        return run_res
+        payload = {**run_res, "prep": prep_result} if prep_result is not None else run_res
+        failed = isinstance(run_res, dict) and str(run_res.get("status") or "").lower() in {"error", "failed"}
+        return _ExitResult(payload, exit_code=1 if failed else 0)
     raise StudioClientError("未知的 native 子命令")
 
 
@@ -886,7 +892,7 @@ def _cmd_native_api(client: StudioClient, args: argparse.Namespace) -> Any:
         raw = load_json_file(args.workflow)
         graph = raw["prompt"] if isinstance(raw, dict) and isinstance(raw.get("prompt"), dict) else raw
         try:
-            return client.native_api_test(
+            test_res = client.native_api_test(
                 graph,
                 prompt=args.prompt,
                 negative=args.negative,
@@ -898,6 +904,8 @@ def _cmd_native_api(client: StudioClient, args: argparse.Namespace) -> Any:
                 timeout=args.timeout,
                 on_progress=_make_native_run_logger("native-api-test"),
             )
+            failed = isinstance(test_res, dict) and str(test_res.get("status") or "").lower() in {"error", "failed"}
+            return _ExitResult(test_res, exit_code=1 if failed else 0)
         except StudioClientError as exc:
             if exc.code == "WAIT_TIMEOUT":
                 pid = (exc.detail or {}).get("prompt_id") if isinstance(exc.detail, dict) else None
@@ -1126,7 +1134,7 @@ def _cmd_creation_api(client: StudioClient, args: argparse.Namespace) -> Any:
         graph = raw["prompt"] if isinstance(raw, dict) and isinstance(raw.get("prompt"), dict) else raw
         wf_id = _resolve_workflow_row(client, args.workflow_id)["id"] if args.workflow_id else None
         try:
-            return client.creation_api_test(
+            test_res = client.creation_api_test(
                 graph,
                 prompt=args.prompt,
                 negative=args.negative,
@@ -1140,6 +1148,8 @@ def _cmd_creation_api(client: StudioClient, args: argparse.Namespace) -> Any:
                 timeout=args.timeout,
                 on_progress=_make_native_run_logger("creation-api-test"),
             )
+            failed = isinstance(test_res, dict) and str(test_res.get("status") or "").lower() in {"error", "failed"}
+            return _ExitResult(test_res, exit_code=1 if failed else 0)
         except StudioClientError as exc:
             if exc.code == "WAIT_TIMEOUT":
                 pid = (exc.detail or {}).get("prompt_id") if isinstance(exc.detail, dict) else None
@@ -1810,7 +1820,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_rrun.add_argument("--instance-id")
     p_rrun.add_argument("--gpu")
     p_rrun.add_argument("--account-id")
-    p_rrun.add_argument("--lifecycle", choices=["save", "batch", "smart", "retain"], default="smart")
+    p_rrun.add_argument("--lifecycle", choices=["save", "smart", "retain"], default="smart")
     p_rrun.add_argument("--workflow-id")
     p_rrun.add_argument("--extra-instruction", default="")
     p_rrun.add_argument("--wait", action="store_true")

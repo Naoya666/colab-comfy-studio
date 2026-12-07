@@ -716,9 +716,10 @@ def _admit_locked(
         ) else "ACCOUNT_COLAB_NOT_CONNECTED"
         raise account_error(code)
     credentials = repo.list("credentials", owner)
+    storage_checked = bool(credentials or not (os.getenv("PYTEST_CURRENT_TEST") or os.getenv("STUDIO_OFFLINE_TEST") == "1"))
     storage_ready = []
-    if credentials or not (os.getenv("PYTEST_CURRENT_TEST") or os.getenv("STUDIO_OFFLINE_TEST") == "1"):
-        drive_error = None
+    drive_error = None
+    if storage_checked:
         for candidate in candidates:
             candidate_id = candidate.get("account_id") or candidate["id"]
             try:
@@ -869,7 +870,17 @@ def _admit_locked(
                     f"当前没有允许分配 {spec_label} 的可用 Google 账号，请在账号设置中开启",
                     409,
                 )
-            candidates = spec_candidates
+            if storage_checked:
+                spec_storage_candidates = [
+                    c for c in spec_candidates if (c.get("account_id") or c["id"]) in storage_ready
+                ]
+                if not spec_storage_candidates:
+                    if drive_error is not None:
+                        raise drive_error
+                    raise account_error("DRIVE_ACCOUNT_NOT_CONNECTED")
+                candidates = spec_storage_candidates
+            else:
+                candidates = spec_candidates
     if mode == SSH:
         from . import native_admission
 

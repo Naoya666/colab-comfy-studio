@@ -1888,6 +1888,15 @@ class InstanceService:
                 if retry_target_account:
                     locked = [a for a in create_accounts if self._account_id(a) == retry_target_account]
                     if not locked:
+                        healthy_target = next((a for a in accounts if self._account_id(a) == retry_target_account), None)
+                        if healthy_target is not None:
+                            from .account_health import account_error
+
+                            raise account_error(
+                                "ACCOUNT_SPEC_ALLOCATION_DISABLED",
+                                account_alias=healthy_target.get("alias"),
+                                spec=self._job_requested_spec(job),
+                            )
                         raise APIError(
                             "ACCOUNT_UNAVAILABLE",
                             "余额最多账号当前不可用，按「余额最多」策略不切换其他账号",

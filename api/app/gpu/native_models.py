@@ -322,7 +322,10 @@ class LocalModels:
         self._reserved_bytes: dict[Path, int] = {}
         self._protected_batches: dict[int, set[Path]] = {}
         self._handoff_paths: dict[str, set[Path]] = {}
+        self._handoff_ready_at: dict[str, float] = {}
+        self._prompt_protected_paths: dict[str, set[Path]] = {}
         self._protection_epoch = 0
+        self._handoff_ready_ttl = 300.0
         self._job_evictions: dict[int, list[dict]] = {}
         self._queue_provider = queue_provider
         self._unload_fn = unload_fn
@@ -668,8 +671,10 @@ class LocalModels:
             usage_copy = dict(self.usage_records)
 
         recoverable: list[dict] = []
+        recoverable_entries: list[tuple[dict, Path, str]] = []
         verified_paths: set[Path] = set()
         wild: list[str] = []
+        wild_entries: list[tuple[str, str, Path, str]] = []
         hash_cache_dirty = False
         valid_categories = set(deps.directories().keys())
         if self.model_dir.is_dir() and not self.model_dir.is_symlink():
@@ -774,6 +779,7 @@ class LocalModels:
 
                     if not matched_record:
                         wild.append(rel_key)
+                        wild_entries.append((category, name, fpath, rel_posix))
                         continue
                     last_used = float((usage or {}).get("last_used_at") or round(stat.st_mtime, 3))
                     entry = {
@@ -793,6 +799,7 @@ class LocalModels:
                     if sanitized_source:
                         entry["source"] = sanitized_source
                     recoverable.append(entry)
+                    recoverable_entries.append((entry, fpath, rel_posix))
                     try:
                         verified_paths.add(fpath.resolve())
                     except OSError:
@@ -829,6 +836,8 @@ class LocalModels:
         }
         if include_paths:
             result["verified_paths"] = verified_paths
+            result["recoverable_entries"] = recoverable_entries
+            result["wild_entries"] = wild_entries
         return result
 
     def inventory_digest(self) -> str:
@@ -1291,17 +1300,67 @@ class LocalModels:
                     continue
         return protected
 
+    @staticmethod
+    def _queue_entry_prompt_id(entry) -> str | None:
+        if isinstance(entry, (list, tuple)) and len(entry) >= 2 and isinstance(entry[1], str) and entry[1]:
+            return entry[1]
+        if isinstance(entry, dict) and isinstance(entry.get("prompt_id"), str) and entry["prompt_id"]:
+            return entry["prompt_id"]
+        return None
+
+    def _prune_stale_handoffs_locked(self) -> None:
+        if not self._handoff_paths:
+            return
+        now = time.monotonic()
+        stale: list[str] = []
+        for hid in list(self._handoff_paths.keys()):
+            if hid.startswith("prompt-"):
+                continue
+            job_entry = self.jobs.get(hid)
+            if not job_entry:
+                # Manually seeded handoffs without a tracked job only expire if a ready timestamp elapsed.
+                ready_at = self._handoff_ready_at.get(hid)
+                if ready_at is not None and now - ready_at > self._handoff_ready_ttl:
+                    stale.append(hid)
+                continue
+            task, _ = job_entry
+            if not task.done():
+                continue
+            is_ready = False
+            try:
+                if not task.cancelled() and task.exception() is None:
+                    rows = task.result()
+                    is_ready = isinstance(rows, list) and all(
+                        isinstance(row, dict) and row.get("state") == "ready" for row in rows
+                    )
+            except Exception:
+                is_ready = False
+            if not is_ready:
+                stale.append(hid)
+                continue
+            ready_at = self._handoff_ready_at.setdefault(hid, now)
+            if now - ready_at > self._handoff_ready_ttl:
+                stale.append(hid)
+        for hid in stale:
+            self._handoff_paths.pop(hid, None)
+            self._handoff_ready_at.pop(hid, None)
+
     def _active_model_paths(self, extra_protected: set[Path] | None = None) -> tuple[set[Path], int, int, bool]:
         """Return (protected_paths, queue_running_count, queue_pending_count, queue_known)."""
         protected: set[Path] = set(extra_protected or ())
         with self._state_lock:
+            self._prune_stale_handoffs_locked()
             for batch in self._protected_batches.values():
                 protected.update(batch)
             protected.update(self.inflight.keys())
             for paths in self._handoff_paths.values():
                 protected.update(paths)
         running, pending, queue_known = self._query_comfy_queue()
+        active_prompt_ids: set[str] = set()
         for entry in (*running, *pending):
+            pid = self._queue_entry_prompt_id(entry)
+            if pid:
+                active_prompt_ids.add(pid)
             prompt_graph = None
             if isinstance(entry, (list, tuple)) and len(entry) >= 3 and isinstance(entry[2], dict):
                 prompt_graph = entry[2]
@@ -1314,6 +1373,18 @@ class LocalModels:
                     protected.update(self._resolve_dep_protected_paths(dep))
             except Exception:
                 continue
+        with self._state_lock:
+            if queue_known:
+                for pid in list(self._prompt_protected_paths.keys()):
+                    if pid not in active_prompt_ids:
+                        self._prompt_protected_paths.pop(pid, None)
+                for pid in active_prompt_ids:
+                    paths = self._prompt_protected_paths.get(pid)
+                    if paths:
+                        protected.update(paths)
+            else:
+                for paths in self._prompt_protected_paths.values():
+                    protected.update(paths)
         return protected, len(running), len(pending), queue_known
 
     def _inflight_partial_names_locked(self) -> set[str]:
@@ -1366,6 +1437,7 @@ class LocalModels:
         return deleted, freed
 
     def _is_memory_protected_locked(self, target: Path, extra_protected: set[Path] | None = None) -> bool:
+        self._prune_stale_handoffs_locked()
         if extra_protected and target in extra_protected:
             return True
         if target in self.inflight:
@@ -1554,9 +1626,12 @@ class LocalModels:
                     continue
                 for fname in filenames:
                     fpath = cur / fname
-                    if fpath.is_symlink():
-                        continue
                     try:
+                        if fpath.is_symlink():
+                            # Unlink the symlink entry itself without touching its target.
+                            fpath.unlink()
+                            deleted_files += 1
+                            continue
                         size = fpath.stat().st_size
                         fpath.unlink()
                         deleted_files += 1
@@ -1587,16 +1662,28 @@ class LocalModels:
         inv = self.scan_inventory(require_verified=True, include_paths=True)
         verified_paths: set[Path] = set(inv.get("verified_paths") or ())
         candidates = []
-        for item in inv.get("recoverable_models") or []:
-            path = self._existing_model_path(item["category"], item["name"])
-            if path is None or path in protected:
-                continue
-            try:
-                if path.resolve() not in verified_paths:
+        raw_entries = inv.get("recoverable_entries")
+        if raw_entries is not None:
+            for item, path, _ in raw_entries:
+                if path is None or path in protected:
                     continue
-            except OSError:
-                continue
-            candidates.append((item, path))
+                try:
+                    if path.resolve() not in verified_paths:
+                        continue
+                except OSError:
+                    continue
+                candidates.append((item, path))
+        else:
+            for item in inv.get("recoverable_models") or []:
+                path = self._existing_model_path(item["category"], item["name"])
+                if path is None or path in protected:
+                    continue
+                try:
+                    if path.resolve() not in verified_paths:
+                        continue
+                except OSError:
+                    continue
+                candidates.append((item, path))
         candidates.sort(
             key=lambda pair: (
                 float(pair[0].get("last_used_at") or 0.0),
@@ -1719,16 +1806,17 @@ class LocalModels:
                     if (
                         evicted
                         and free_after - other_reserved < hard_required
-                        and running_count == 0
                         and self._unload_fn is not None
                     ):
-                        try:
-                            self._unload_fn()
-                            unloaded = True
-                            time.sleep(0.2)
-                            free_after = shutil.disk_usage(self.partials).free
-                        except Exception:
-                            LOG.warning("Failed to unload ComfyUI models after auto-eviction", exc_info=True)
+                        live_running, _, live_queue_known = self._query_comfy_queue()
+                        if len(live_running) == 0 and live_queue_known:
+                            try:
+                                self._unload_fn()
+                                unloaded = True
+                                time.sleep(0.2)
+                                free_after = shutil.disk_usage(self.partials).free
+                            except Exception:
+                                LOG.warning("Failed to unload ComfyUI models after auto-eviction", exc_info=True)
             if evicted or partials_deleted:
                 LOG.info(
                     "local auto-cleanup evicted=%d partials=%d freed_estimated=%d free_after=%d target_free=%d unloaded=%s",
@@ -1749,52 +1837,81 @@ class LocalModels:
             }
 
     def storage_overview(self) -> dict:
-        inv = self.scan_inventory(require_verified=True)
+        inv = self.scan_inventory(require_verified=True, include_paths=True)
         active_protected, running_count, pending_count, queue_known = self._active_model_paths()
         du = shutil.disk_usage(self.partials)
         recoverable_rows = []
         recoverable_bytes = 0
-        for item in inv.get("recoverable_models") or []:
-            path = self._existing_model_path(item["category"], item["name"])
+        rec_entries = inv.get("recoverable_entries")
+        if rec_entries is not None:
+            rec_iter = rec_entries
+        else:
+            rec_iter = [
+                (item, self._existing_model_path(item["category"], item["name"]), None)
+                for item in (inv.get("recoverable_models") or [])
+            ]
+        for item, path, rel_posix in rec_iter:
             if path is None:
                 continue
             try:
                 size = path.stat().st_size
             except OSError:
                 continue
+            if rel_posix is None:
+                try:
+                    rel_posix = path.relative_to(self.model_dir).as_posix()
+                except ValueError:
+                    rel_posix = f"{item['category']}/{item['name']}"
             recoverable_bytes += size
             recoverable_rows.append({
                 "category": item["category"],
                 "name": item["name"],
+                "rel_path": rel_posix,
                 "size": size,
                 "last_used_at": item.get("last_used_at"),
                 "active": path in active_protected,
                 "drive_backed": bool(item.get("drive_file_id")),
                 "source_backed": bool(item.get("source")),
             })
+        recoverable_rows.sort(
+            key=lambda row: (-float(row.get("last_used_at") or 0.0), row["category"], row["name"], row.get("rel_path") or "")
+        )
 
         wild_rows = []
         wild_bytes = 0
-        for rel_key in inv.get("wild_models") or []:
-            split = _split_model_relpath(rel_key)
-            if not split:
-                continue
-            cat, name = split
-            path = self._existing_model_path(cat, name)
+        w_entries = inv.get("wild_entries")
+        if w_entries is not None:
+            wild_iter = w_entries
+        else:
+            wild_iter = []
+            for rel_key in inv.get("wild_models") or []:
+                split = _split_model_relpath(rel_key)
+                if not split:
+                    continue
+                cat, name = split
+                wild_iter.append((cat, name, self._existing_model_path(cat, name), None))
+        for cat, name, path, rel_posix in wild_iter:
             if path is None:
                 continue
             try:
                 st = path.stat()
             except OSError:
                 continue
+            if rel_posix is None:
+                try:
+                    rel_posix = path.relative_to(self.model_dir).as_posix()
+                except ValueError:
+                    rel_posix = f"{cat}/{name}"
             wild_bytes += st.st_size
             wild_rows.append({
                 "category": cat,
                 "name": name,
+                "rel_path": rel_posix,
                 "size": st.st_size,
                 "last_used_at": round(st.st_mtime, 3),
                 "active": path in active_protected,
             })
+        wild_rows.sort(key=lambda row: (row["category"], row["name"], row.get("rel_path") or ""))
 
         partials = self._list_orphan_partials()
         partials_bytes = sum(size for _, size in partials)
@@ -1850,15 +1967,18 @@ class LocalModels:
         evict_lru = payload.get("evict_recoverable_lru")
         if evict_lru is not None and not isinstance(evict_lru, dict):
             raise ModelError("evict_recoverable_lru 必须是 JSON 对象")
-        if not any((raw_models, evict_lru, clean_partials, clean_comfy_temp, clean_hf_cache)):
+        if not any((raw_models, evict_lru is not None, clean_partials, clean_comfy_temp, clean_hf_cache)):
             raise ModelError("请至少选择一项需要清理的内容")
 
-        parsed_models: list[tuple[str, str]] = []
+        parsed_models: list[tuple[str, str, str | None, bool | None]] = []
         if raw_models:
             for entry in raw_models:
                 if not isinstance(entry, dict) or not entry.get("category") or not entry.get("name"):
                     raise ModelError("每个待删除模型必须提供 category 与 name")
-                parsed_models.append((category_for(str(entry["category"])), relative_path(str(entry["name"]))))
+                rel_opt = entry.get("rel_path")
+                parsed_rel = relative_path(str(rel_opt)) if isinstance(rel_opt, str) and rel_opt.strip() else None
+                wild_hint = entry.get("wild") if isinstance(entry.get("wild"), bool) else None
+                parsed_models.append((category_for(str(entry["category"])), relative_path(str(entry["name"])), parsed_rel, wild_hint))
 
         evict_all = False
         evict_target_free: int | None = None
@@ -1897,8 +2017,37 @@ class LocalModels:
                 inv = self.scan_inventory(require_verified=True, include_paths=True)
                 verified_paths: set[Path] = set(inv.get("verified_paths") or ())
                 seen_paths: set[Path] = set()
-                for cat, name in parsed_models:
-                    path = self._existing_model_path(cat, name)
+                for cat, name, parsed_rel, wild_hint in parsed_models:
+                    candidates = self._resolve_model_candidates(cat, name)
+                    existing_candidates: list[Path] = []
+                    for cand in candidates:
+                        try:
+                            if cand.is_file() and not cand.is_symlink():
+                                existing_candidates.append(cand)
+                        except OSError:
+                            continue
+                    path: Path | None = None
+                    if parsed_rel is not None:
+                        for cand in existing_candidates:
+                            try:
+                                if cand.relative_to(self.model_dir).as_posix() == parsed_rel:
+                                    path = cand
+                                    break
+                            except ValueError:
+                                continue
+                    elif existing_candidates:
+                        def _is_verified(p: Path) -> bool:
+                            try:
+                                return p.resolve() in verified_paths
+                            except OSError:
+                                return False
+
+                        if not allow_wild or wild_hint is False:
+                            path = next((p for p in existing_candidates if _is_verified(p)), existing_candidates[0])
+                        elif wild_hint is True:
+                            path = next((p for p in existing_candidates if not _is_verified(p)), existing_candidates[0])
+                        else:
+                            path = existing_candidates[0]
                     if path is None or path in seen_paths:
                         continue
                     seen_paths.add(path)
@@ -1923,7 +2072,10 @@ class LocalModels:
                         if path in active_protected:
                             skipped_active.append({"category": cat, "name": name, "reason": "正在下载或被当前任务占用"})
                             continue
-                        removed, skip_reason = self._delete_model_if_unprotected(path, category=cat, name=name)
+                        try:
+                            removed, skip_reason = self._delete_model_if_unprotected(path, category=cat, name=name)
+                        except OSError:
+                            continue
                         if skip_reason == "queue_unknown":
                             if not queue_unknown_warned:
                                 warnings.append("ComfyUI 队列状态未知，为避免误删运行或排队中的模型已跳过模型删除")
@@ -1979,8 +2131,9 @@ class LocalModels:
 
             unloaded_models = False
             if unload_after and deleted_models and self._unload_fn is not None:
-                if running_count > 0 or not queue_known:
-                    warnings.append("ComfyUI 存在运行中任务，已跳过显存卸载；若空间未立即释放请待任务结束后点击「释放显存与节点缓存」")
+                live_running, _, live_queue_known = self._query_comfy_queue()
+                if len(live_running) > 0 or not live_queue_known:
+                    warnings.append("ComfyUI 存在运行中任务（或队列状态未知），已跳过显存卸载；若空间未立即释放请待任务结束后点击「释放显存与节点缓存」")
                 else:
                     try:
                         self._unload_fn()
@@ -2562,13 +2715,14 @@ class LocalModels:
                     if target_path is not None and target_path.is_file():
                         meta = weight_meta.get(record["target"]) or lora_meta.get(record["target"]) or {}
                         ext_entry = ext_sources.get(record["target"]) if isinstance(ext_sources, dict) else None
+                        drive_fid = meta.get("drive_file_id") or meta.get("id")
                         plan_meta = {
                             "url": (ext_entry.get("download_url") if isinstance(ext_entry, dict) else None) or meta.get("url"),
                             "source_kind": ext_entry.get("kind") if isinstance(ext_entry, dict) else None,
                             "sha256": meta.get("sha256") or record.get("sha256"),
-                            "md5": meta.get("md5"),
+                            "md5": meta.get("md5") or meta.get("md5Checksum"),
                             "size": meta.get("size"),
-                            "drive": {"drive_file_id": meta.get("drive_file_id"), "account": meta.get("drive_account_id")} if meta.get("drive_file_id") else None,
+                            "drive": {"drive_file_id": drive_fid, "account": meta.get("drive_account_id")} if drive_fid else None,
                         }
                         self._record_model_used(target_path, plan_meta)
                     LOG.info("Studio model preparation %s", json.dumps(status, ensure_ascii=False))
@@ -3239,8 +3393,8 @@ def install(server, root, folder_paths, node_types):
                 body = await asyncio.to_thread(local.read_workflow, ref.get("source"), ref.get("path"))
             else:
                 body = data["workflow"]
-            ident, _ = local.submit(body, data.get("dependencies", []), visual=data.get("visual") is True,
-                                    trusted=data.get("reviewed") is True)
+            ident, prep_task = local.submit(body, data.get("dependencies", []), visual=data.get("visual") is True,
+                                            trusted=data.get("reviewed") is True)
             await asyncio.sleep(0)  # Acquire the download fence before acknowledging the gateway.
             if not data.get("visual"):
                 completed[ident] = (graph_key(body), None)
@@ -3255,11 +3409,30 @@ def install(server, root, folder_paths, node_types):
                     with local._state_lock:
                         local._handoff_paths[ident] = handoff_set
                         local._protection_epoch += 1
+
+                    def _on_prepare_done(done_task, _ident=ident):
+                        try:
+                            st_info = local.status(_ident)
+                        except Exception:
+                            st_info = None
+                        if done_task.cancelled() or (st_info or {}).get("state") != "ready":
+                            completed.pop(_ident, None)
+                            with local._state_lock:
+                                local._handoff_paths.pop(_ident, None)
+                                local._handoff_ready_at.pop(_ident, None)
+                                local._protection_epoch += 1
+                        else:
+                            with local._state_lock:
+                                if _ident in local._handoff_paths:
+                                    local._handoff_ready_at[_ident] = time.monotonic()
+
+                    prep_task.add_done_callback(_on_prepare_done)
             # Bound the handoff map with the same lifetime and count as progress records.
             for old in completed.keys() - local.jobs.keys():
                 del completed[old]
                 with local._state_lock:
                     local._handoff_paths.pop(old, None)
+                    local._handoff_ready_at.pop(old, None)
                     local._protection_epoch += 1
         except WorkflowNotFoundError as exc:
             return web.json_response(model_problem(str(exc), code="NATIVE_WORKFLOW_NOT_FOUND"), status=404)
@@ -3285,7 +3458,7 @@ def install(server, root, folder_paths, node_types):
                              "weight_external_sources": data.get("weight_external_sources"),
                              "source_tokens": data.get("source_tokens")}
             paths = {}
-            ident, _ = local.submit(body, studio=(weights, loras, cache_payload, verify_studio_paths, paths, data["timeout"]))
+            ident, studio_task = local.submit(body, studio=(weights, loras, cache_payload, verify_studio_paths, paths, data["timeout"]))
             await asyncio.sleep(0)
             completed[ident] = (graph_key(body), (references, paths))
             handoff_set = set()
@@ -3295,10 +3468,29 @@ def install(server, root, folder_paths, node_types):
                 with local._state_lock:
                     local._handoff_paths[ident] = handoff_set
                     local._protection_epoch += 1
+
+                def _on_studio_prepare_done(done_task, _ident=ident):
+                    try:
+                        st_info = local.status(_ident)
+                    except Exception:
+                        st_info = None
+                    if done_task.cancelled() or (st_info or {}).get("state") != "ready":
+                        completed.pop(_ident, None)
+                        with local._state_lock:
+                            local._handoff_paths.pop(_ident, None)
+                            local._handoff_ready_at.pop(_ident, None)
+                            local._protection_epoch += 1
+                    else:
+                        with local._state_lock:
+                            if _ident in local._handoff_paths:
+                                local._handoff_ready_at[_ident] = time.monotonic()
+
+                studio_task.add_done_callback(_on_studio_prepare_done)
             for old in completed.keys() - local.jobs.keys():
                 del completed[old]
                 with local._state_lock:
                     local._handoff_paths.pop(old, None)
+                    local._handoff_ready_at.pop(old, None)
                     local._protection_epoch += 1
         except (ModelError, studio_worker.WorkerError, KeyError, TypeError) as exc:
             return web.json_response(model_problem(str(exc)), status=422)
@@ -3331,15 +3523,23 @@ def install(server, root, folder_paths, node_types):
                 return web.json_response(model_problem("原生会话已切换，请重新准备模型"), status=409)
             ident = request.headers.get("X-Studio-Model-Prepared", "") if signed else ""
             handoff_key: str | None = None
+            active_handoff_paths: set[Path] = set()
             try:
                 if ident:
                     key, studio = completed.get(ident, (None, None))
                     if key != graph_key(body) or (local.status(ident) or {}).get("state") != "ready":
+                        completed.pop(ident, None)
+                        with local._state_lock:
+                            local._handoff_paths.pop(ident, None)
+                            local._handoff_ready_at.pop(ident, None)
+                            local._protection_epoch += 1
                         return web.json_response(model_problem("模型准备记录已过期或与当前工作流不符，请重新提交"), status=409)
                     # One handoff authorizes one validation of the exact prepared prompt.
                     # Keep _handoff_paths[ident] intact until handler(request) finishes enqueueing.
                     del completed[ident]
                     handoff_key = ident
+                    with local._state_lock:
+                        active_handoff_paths = set(local._handoff_paths.get(ident) or ())
                     if studio is not None:
                         references, paths = studio
                         try:
@@ -3358,6 +3558,7 @@ def install(server, root, folder_paths, node_types):
                         pass
                     if handoff_set:
                         handoff_key = f"prompt-{uuid.uuid4().hex}"
+                        active_handoff_paths = set(handoff_set)
                         with local._state_lock:
                             local._handoff_paths[handoff_key] = handoff_set
                             local._protection_epoch += 1
@@ -3374,13 +3575,32 @@ def install(server, root, folder_paths, node_types):
                 await refresh_lora_manager()
                 local.handoffs += 1
                 try:
-                    return await handler(request)
+                    response = await handler(request)
                 finally:
                     local.handoffs -= 1
+                if getattr(response, "status", 500) < 400 and active_handoff_paths:
+                    prompt_id = None
+                    try:
+                        raw_body = getattr(response, "body", None)
+                        if isinstance(raw_body, (bytes, bytearray)):
+                            parsed_resp = json.loads(raw_body.decode("utf-8"))
+                        else:
+                            raw_text = getattr(response, "text", None)
+                            parsed_resp = json.loads(raw_text) if isinstance(raw_text, str) else None
+                        if isinstance(parsed_resp, dict) and isinstance(parsed_resp.get("prompt_id"), str):
+                            prompt_id = parsed_resp["prompt_id"].strip() or None
+                    except Exception:
+                        prompt_id = None
+                    if prompt_id:
+                        with local._state_lock:
+                            local._prompt_protected_paths[prompt_id] = set(active_handoff_paths)
+                            local._protection_epoch += 1
+                return response
             finally:
                 if handoff_key is not None:
                     with local._state_lock:
                         local._handoff_paths.pop(handoff_key, None)
+                        local._handoff_ready_at.pop(handoff_key, None)
                         local._protection_epoch += 1
         response = await handler(request)
         if request.method != "GET" or response.status != 200:

@@ -126,22 +126,33 @@ def _has_reusable_creation_instance(
     account_id: str | None,
     target_spec: dict | None,
     order_table: list[dict] | None,
+    *,
+    allow_busy: bool = False,
+    allowed_account_ids: set[str] | None = None,
 ) -> bool:
     """Return True if an active creation-pool instance can be reused instead of allocating a new VM."""
     from .gpu.specs import compare_specs
 
+    idle_states = {"ready", "retained_idle"}
     non_reusable = {"released", "deleted", "releasing", "unknown", "cleanup_pending", "quarantined", "transferring"}
     for inst in repo.list("instances", owner_id):
         if instance_pool_of(inst) != POOL_CREATION:
             continue
         state = str(inst.get("state") or "").lower()
-        if state in non_reusable:
-            continue
+        if allow_busy:
+            if state in non_reusable:
+                continue
+        else:
+            if state not in idle_states or inst.get("current_job_id") is not None:
+                continue
         if inst.get("manual_stop_requested") or inst.get("force_stop") or inst.get("runtime_deleted") or inst.get("cleanup_claim_token"):
             continue
         if inst.get("provider", provider) != provider:
             continue
-        if account_id and inst.get("account_id") != account_id:
+        inst_account_id = inst.get("account_id")
+        if account_id and inst_account_id != account_id:
+            continue
+        if allowed_account_ids is not None and inst_account_id not in allowed_account_ids:
             continue
         if target_spec is None:
             return True
@@ -339,13 +350,20 @@ def _admit_job(
             else resolved_spec
         )
         can_reuse_existing = policy.get("reuse_action") not in {"new", "replace"}
+        allow_busy_reuse = bool(creation) or policy.get("reuse_action") == "reuse"
         if not user_auto_account and policy.get("account_id"):
             acct_row = repo.get("accounts", policy["account_id"], user["id"])
             if acct_row and resolved_spec and not account_allows_allocation_spec(acct_row, resolved_spec):
                 if not (
                     can_reuse_existing
                     and _has_reusable_creation_instance(
-                        repo, user["id"], "colab", policy["account_id"], reuse_baseline, order_table
+                        repo,
+                        user["id"],
+                        "colab",
+                        policy["account_id"],
+                        reuse_baseline,
+                        order_table,
+                        allow_busy=allow_busy_reuse,
                     )
                 ):
                     raise account_error(
@@ -354,14 +372,22 @@ def _admit_job(
                         spec=resolved_spec,
                     )
         else:
-            usable, _ = _eligible_colab_accounts(repo, user["id"])
+            usable, _ = _eligible_colab_accounts(repo, user["id"], project_id=project["id"])
             if usable and resolved_spec:
                 spec_usable = [row for row in usable if account_allows_allocation_spec(row, resolved_spec)]
                 if not spec_usable:
+                    usable_ids = {str(row.get("account_id") or row["id"]) for row in usable}
                     if not (
                         can_reuse_existing
                         and _has_reusable_creation_instance(
-                            repo, user["id"], "colab", None, reuse_baseline, order_table
+                            repo,
+                            user["id"],
+                            "colab",
+                            None,
+                            reuse_baseline,
+                            order_table,
+                            allow_busy=allow_busy_reuse,
+                            allowed_account_ids=usable_ids,
                         )
                     ):
                         spec_label = normalize_allocation_key(resolved_spec) or "所选算力"

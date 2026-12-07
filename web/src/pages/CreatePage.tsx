@@ -25,8 +25,9 @@ import { PoseWearModal } from '../components/PoseWearModal';
 import { DanbooruModal } from '../components/DanbooruModal';
 import { ImageReverseModal, type ReverseApplyMode, type ReverseLaunchSource } from '../components/ImageReverseModal';
 import { ReferencePicker, supportsReferences } from '../components/ReferencePicker';
-import { RuntimeSelection, isAccountSelectable } from '../components/RuntimeSelection';
+import { RuntimeSelection, hasReusableCreationInstanceForSpec, isAccountSelectable } from '../components/RuntimeSelection';
 import type { RuntimeSelectionValue } from '../components/RuntimeSelection';
+import { accountAllowsAllocationSpec, normalizeAllocationKey } from '../lib/account-allocations';
 import { accountStrategyLabel } from '../lib/account-selection';
 import { computeLabel } from '../components/WorkflowGpuSelection';
 import type { GpuAccount, GpuInstance } from '../components/AccountDirectory';
@@ -440,11 +441,25 @@ export function CreatePanel({
   const mixedImageDefaults = preserveOriginalImages === undefined && !preserveAllImages
     && imageParams.some((param) => param.preserve_original === true);
 
-  const selectableAccounts = accounts.filter(isAccountSelectable);
-  const effectiveAccountId = runtimeChoice.accountId || (selectableAccounts.length === 1 ? selectableAccounts[0].account_id : null);
-  const selectedAccountAlias = accounts.find((a) => a.account_id === effectiveAccountId)?.alias || effectiveAccountId;
-  const selectedInstanceObj = instances.find((item) => (item.id || item.instance_id) === runtimeChoice.instanceId);
   const effectiveComputeSpec = computeSpec || (manifest?.compute_spec as Record<string, unknown> | undefined);
+  const targetSpecKey = runtime === 'colab' ? normalizeAllocationKey(effectiveComputeSpec) : null;
+  const selectableAccounts = accounts.filter(isAccountSelectable);
+  const specUsableAccounts = selectableAccounts.filter(
+    (account) => !targetSpecKey || accountAllowsAllocationSpec(account, targetSpecKey) || hasReusableCreationInstanceForSpec(instances, account.account_id, effectiveComputeSpec, gpuOrder),
+  );
+  const effectiveAccountId = runtimeChoice.accountId || (specUsableAccounts.length === 1 ? specUsableAccounts[0].account_id : null);
+  const selectedAccount = accounts.find((a) => a.account_id === effectiveAccountId);
+  const selectedAccountAlias = selectedAccount?.alias || effectiveAccountId;
+  const selectedInstanceObj = instances.find((item) => (item.id || item.instance_id) === runtimeChoice.instanceId);
+  const accountSpecBlockedReason = runtime === 'colab' && !runtimeChoice.instanceId && targetSpecKey
+    ? (runtimeChoice.accountId
+        ? (selectedAccount && isAccountSelectable(selectedAccount) && !specUsableAccounts.some((a) => a.account_id === selectedAccount.account_id)
+            ? `账号「${selectedAccount.alias || selectedAccount.account_id}」不允许分配 ${targetSpecKey}，且无兼容空闲机器可复用；请切换账号或在账号目录中开启。`
+            : '')
+        : (selectableAccounts.length > 0 && specUsableAccounts.length === 0
+            ? `当前没有允许分配 ${targetSpecKey} 的可用 Google 账号，请在设置中的账号目录开启。`
+            : ''))
+    : '';
   const transferableForCreation = useMemo(
     () => (runtime === 'colab' ? findTransferableInstancesForCreation(instances, effectiveComputeSpec, gpuOrder) : []),
     [runtime, instances, effectiveComputeSpec, gpuOrder],
@@ -482,9 +497,11 @@ export function CreatePanel({
 
   const guard = usage?.guard;
   const blockedAccounts = guard?.hard_tripped_accounts || [];
-  const candidateAccounts = accounts.filter(account => account.enabled !== false && account.allow_allocation !== false);
-  const floorBlocked = runtimeChoice.accountId
-    ? blockedAccounts.some(account => account.account_id === runtimeChoice.accountId)
+  const candidateAccounts = specUsableAccounts.length > 0
+    ? specUsableAccounts
+    : accounts.filter(account => account.enabled !== false && account.allow_allocation !== false && (!targetSpecKey || accountAllowsAllocationSpec(account, targetSpecKey)));
+  const floorBlocked = effectiveAccountId
+    ? blockedAccounts.some(account => account.account_id === effectiveAccountId)
     : candidateAccounts.length > 0 && candidateAccounts.every(account => blockedAccounts.some(blocked => blocked.account_id === account.account_id));
   const cuBlocked = runtime === 'colab' && (guard?.soft_tripped || floorBlocked);
   const estimateSource = computeSpec ? estimatedSchema : manifest;
@@ -501,14 +518,14 @@ export function CreatePanel({
     <p className="muted small">{estimate == null ? '估算费率未知' : `每个任务约 ${cuNumber(estimate)} CU（${estimateRateTag}）`}</p>
   </>;
 
-  const specBlocked = runtime === 'colab' && Boolean(specBelowDefaultError);
+  const specBlocked = runtime === 'colab' && (Boolean(specBelowDefaultError) || Boolean(accountSpecBlockedReason));
   const submitBusy = loading === 'submit' || loading === 'preview';
   const submitButton = (
     <button className={desktop ? 'button' : 'button big'} disabled={!draftReady || submitBusy || !!cuBlocked || specBlocked || Boolean(jsonValidationError)} type="button" onClick={onSubmit}>
       <Sparkles size={18} strokeWidth={1.8} aria-hidden />{loading === 'submit' ? '提交中…' : loading === 'preview' ? '检查复用中…' : '立即生成'}
     </button>
   );
-  const effectiveError = specBlocked ? specBelowDefaultError : (jsonValidationError || error);
+  const effectiveError = specBelowDefaultError || accountSpecBlockedReason || jsonValidationError || error;
   const submitError = effectiveError && <p className="status error" role="alert">{effectiveError}</p>;
 
   return (
@@ -569,7 +586,7 @@ export function CreatePanel({
                 ]}
               />
               <RuntimeSelection value={runtimeChoice} accounts={accounts} balances={usage?.accounts} instances={instances} provider={runtime}
-                targetSpec={effectiveComputeSpec} onChange={onRuntimeChoiceChange} />
+                targetSpec={effectiveComputeSpec} gpuOrder={gpuOrder} onChange={onRuntimeChoiceChange} />
               {gpuSelection}
               {batchMode === 'retain' && <p className="muted small">保留机器会继续产生 CU；本站只承诺保留到设定截止，Google 仍可能提前回收。</p>}
               {runtime === 'colab' && (

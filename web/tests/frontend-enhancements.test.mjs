@@ -363,3 +363,36 @@ test('NativeLocalStorageDialog uses two-column desktop split layout and both res
   assert.match(gpuCss, /\.telemetryTile\[data-tone="warn"\]/);
   assert.match(gpuCss, /\.telemetryTile\[data-tone="danger"\]/);
 });
+
+test('pre-release audit UI guards: storage dialog race/confirmWild, RuntimeSelection spec reuse, NativeComfyPage & AccountDirectory', () => {
+  const dialogTsx = readFileSync(join(webRoot, 'src/components/NativeLocalStorageDialog.tsx'), 'utf8');
+  const runtimeSel = readFileSync(join(webRoot, 'src/components/RuntimeSelection.tsx'), 'utf8');
+  const createPage = readFileSync(join(webRoot, 'src/pages/CreatePage.tsx'), 'utf8');
+  const creationApiPage = readFileSync(join(webRoot, 'src/pages/CreationApiPage.tsx'), 'utf8');
+  const nativePage = readFileSync(join(webRoot, 'src/pages/NativeComfyPage.tsx'), 'utf8');
+  const acctDir = readFileSync(join(webRoot, 'src/components/AccountDirectory.tsx'), 'utf8');
+
+  // NativeLocalStorageDialog: AbortController + request sequence + busy gating + confirmWild reset + rel_path.
+  assert.match(dialogTsx, /loadAbortRef/);
+  assert.match(dialogTsx, /requestSeqRef/);
+  assert.match(dialogTsx, /const busy = loading \|\| cleaning/);
+  assert.match(dialogTsx, /if \(item\.wild\)\s*\{\s*setConfirmWild\(false\)/);
+  assert.match(dialogTsx, /rel_path/);
+
+  // RuntimeSelection + CreatePage + CreationApiPage: spec-compatible reuse & pinned account warning.
+  assert.match(runtimeSel, /hasReusableCreationInstanceForSpec/);
+  assert.match(runtimeSel, /pinnedSpecDisabledReason/);
+  assert.match(createPage, /accountSpecBlockedReason/);
+  assert.match(createPage, /gpuOrder=\{gpuOrder\}/);
+  assert.match(creationApiPage, /targetSpec=\{draft\.gpu\}/);
+
+  // NativeComfyPage: localStorageOpen reset, standbyAccountId exemption, CU unverified wait banner, spec error copy.
+  assert.match(nativePage, /setLocalStorageOpen\(false\)/);
+  assert.match(nativePage, /standbyAccountId/);
+  assert.match(nativePage, /isCuUnverifiedWait/);
+  assert.match(nativePage, /nativeSpecBlockedReason/);
+
+  // AccountDirectory: keeps currently bound disconnected Drive option to allow unbinding + filters archived.
+  assert.match(acctDir, /account\.drive_account_id && item\.account_id === account\.drive_account_id/);
+  assert.doesNotMatch(acctDir, /仅支持在任务中手动指定/);
+});

@@ -752,7 +752,7 @@ def close_instance_session(repo, owner, instance_id, ended_at, reason, *, sessio
 @contextmanager
 def _sample_lock(repo, owner, account, source):
     identity = f"studio-ccu:{owner}:{account}"
-    deadline = time.monotonic() + (0 if source == "tick" else 10)
+    deadline = time.monotonic() + (0 if source == "tick" else 28)
     while True:
         with repo.store.upload_lock(identity) as acquired:
             if acquired:
@@ -871,6 +871,22 @@ def sample_and_record(repo, owner, account, source, *, sampler=None, now=None):
             anomaly_detected = False
             if before is not None and raw_drop > 0.0:
                 dt_raw = max(0.0, float(moment) - float(prev_changed_at)) if prev_changed_at is not None else 0.0
+                prev_was_idle = (prev_rate_hourly or 0.0) <= 0.0 and (_number(previous, ("assignments",)) or 0) <= 0
+                if prev_was_idle and prev_changed_at is not None:
+                    if opened:
+                        earliest_open_bound = min(
+                            (float(r.data.get("started_at")) for r in opened if r.data.get("started_at") is not None),
+                            default=None,
+                        )
+                        if earliest_open_bound is not None:
+                            dt_raw = max(0.0, float(moment) - max(float(prev_changed_at), earliest_open_bound))
+                    elif pending:
+                        earliest_pending_bound = min(
+                            (float(r.data.get("started_at")) for r in pending if r.data.get("started_at") is not None),
+                            default=None,
+                        )
+                        if earliest_pending_bound is not None:
+                            dt_raw = max(0.0, float(moment) - max(float(prev_changed_at), earliest_pending_bound))
                 dt_bound = max(dt_raw, BALANCE_DROP_MIN_WINDOW_SECONDS)
                 candidate_hourly = sum((r or 0.0) * 60.0 for r in rates)
                 live_hourly_candidates = [

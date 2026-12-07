@@ -1162,6 +1162,7 @@ async def cleanup_local_storage(body: dict, request: Request, user=Depends(curre
                 body=body,
                 timeout=60,
             )
+        invalidate_telemetry_cache(user["id"], lease.get("instance_id"))
         response = ok(result, request)
         response.headers["Cache-Control"] = "no-store"
         return response

@@ -537,6 +537,7 @@ def summarize_gallery_items(
     compact_keys = (
         "id",
         "filename",
+        "mime",
         "mime_type",
         "size",
         "width",
@@ -544,6 +545,7 @@ def summarize_gallery_items(
         "workflow_key",
         "workflow_version",
         "project_id",
+        "source_job_id",
         "job_id",
         "created_at",
     )
@@ -1229,12 +1231,21 @@ def resolve_workflow_row(client: StudioClient, ident: str, version: str | None =
     rows = client.list_workflows()
     exact_id = next((r for r in rows if r.get("id") == ident), None)
     if exact_id:
+        if version is not None and str(exact_id.get("workflow_version")) != str(version):
+            raise StudioClientError(
+                f"找不到工作流 {ident} 的指定版本：{version}",
+                code="WORKFLOW_NOT_FOUND",
+            )
         return exact_id
     by_key = [r for r in rows if r.get("workflow_key") == ident]
     if version is not None:
         by_ver = [r for r in by_key if str(r.get("workflow_version")) == str(version)]
         if by_ver:
             return by_ver[0]
+        raise StudioClientError(
+            f"找不到工作流 {ident} 的指定版本：{version}",
+            code="WORKFLOW_NOT_FOUND",
+        )
     published_active = [r for r in by_key if r.get("state") == "published" and r.get("active")]
     if published_active:
         return published_active[0]
@@ -1267,21 +1278,44 @@ def get_studio_status(client: StudioClient) -> dict[str, Any]:
         if isinstance(inst, dict) and not inst.get("runtime_deleted") and inst.get("state") != "deleted"
     ]
     native_st = client.native_status()
-    usage_summary = {
+    usage_summary: dict[str, Any] = {
         k: usage_data.get(k)
         for k in (
             "timezone",
             "local_date",
             "today_actual_cu",
             "history_actual_cu",
+            "daily_limit",
+            "active_runtimes",
+            "active_sessions",
+            "guard",
             "daily_cap_cu",
             "balance_floor_cu",
-            "active_sessions",
             "fuse",
             "cu_guard",
         )
         if isinstance(usage_data, dict) and k in usage_data
     }
+    if isinstance(usage_data, dict):
+        guard_obj = usage_data.get("guard")
+        if isinstance(guard_obj, dict):
+            usage_summary.setdefault("daily_cap_cu", guard_obj.get("daily_limit_cu"))
+            usage_summary.setdefault("balance_floor_cu", guard_obj.get("min_balance_cu"))
+        if isinstance(usage_data.get("accounts"), list):
+            usage_summary["accounts"] = [
+                {
+                    k: row.get(k)
+                    for k in ("account_id", "alias", "balance", "below_floor", "colab_connected", "colab_auth_state", "balance_stale", "error")
+                    if k in row
+                }
+                for row in usage_data["accounts"]
+                if isinstance(row, dict)
+            ]
+        ccu_obj = usage_data.get("ccu")
+        if isinstance(ccu_obj, dict):
+            usage_summary["ccu"] = {
+                k: v for k, v in ccu_obj.items() if k != "snapshots"
+            }
     return {
         "health": health,
         "real_enabled": settings_data.get("real_enabled"),
@@ -1493,6 +1527,16 @@ def add_single_model_item(
             (f for f in files if f.get("filename") == filename or Path(str(f.get("filename") or "")).name == filename),
             None,
         )
+        if chosen is None and files:
+            available = [str(f.get("filename") or "") for f in files if f.get("filename")]
+            preview = "、".join(available[:10])
+            if len(available) > 10:
+                preview += f" 等共 {len(available)} 个文件"
+            raise StudioClientError(
+                f"链接解析结果中未找到指定文件「{filename}」" + (f"（可选：{preview}）" if preview else ""),
+                code="CLI_INPUT",
+                detail={"filename": filename, "available_files": available},
+            )
     if chosen is None and len(files) == 1:
         chosen = files[0]
     if chosen is None and files and not filename:
@@ -1565,6 +1609,8 @@ def summarize_native_api_template(
     if full or not isinstance(res, dict):
         return {**res, **({"saved_to": saved_to} if saved_to else {})}
     out = summarize_native_api_check(res)
+    if "template_bindings" in res:
+        out["template_bindings"] = res["template_bindings"]
     if "placeholders" in res:
         out["placeholders"] = res["placeholders"]
     if saved_to:

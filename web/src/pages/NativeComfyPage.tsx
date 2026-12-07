@@ -358,8 +358,11 @@ export function NativeComfyPage({ usage, accounts, accountsLoaded, instances, de
   const timeoutsInitialized = useRef(Boolean(initialPrefs.storage && initialPrefs.idleMinutes && initialPrefs.runtimeMinutes));
   const isSsh = status?.connection_mode === 'native_ssh';
   const sshEligibility = status?.native_ssh_account_eligibility;
+  const standbyAccountId = status?.standby_instance?.account_id || null;
+  const accountAllowsNativeSpec = (item: GpuAccount) =>
+    (standbyAccountId != null && item.account_id === standbyAccountId) || accountAllowsAllocationSpec(item, spec);
   const selectableAccounts = eligibleAccounts.filter(
-    item => (!isSsh || sshEligibility?.[item.account_id]?.eligible) && accountAllowsAllocationSpec(item, spec),
+    item => (!isSsh || sshEligibility?.[item.account_id]?.eligible) && accountAllowsNativeSpec(item),
   );
   const activeMode = status?.active_connection_mode || status?.connection_mode;
   const showAutoStrategies = shouldShowAutoStrategies(selectableAccounts.length);
@@ -369,6 +372,21 @@ export function NativeComfyPage({ usage, accounts, accountsLoaded, instances, de
     ? selectableAccounts.length > 0
     : selectableAccounts.some(a => a.account_id === effectiveAccount);
   const autoAccountMixedDrives = isAutoAccount && countDistinctDriveAccounts(selectableAccounts) > 1;
+  const nativeSpecBlockedReason = (() => {
+    if (accountEligible) return '';
+    if (!isAutoAccount) {
+      const targetAcct = eligibleAccounts.find(a => a.account_id === effectiveAccount);
+      if (targetAcct && (!isSsh || sshEligibility?.[targetAcct.account_id]?.eligible) && !accountAllowsNativeSpec(targetAcct)) {
+        return accountAllocationDisabledReason(targetAcct, spec) || '当前账号不允许分配所选 GPU 规格，请切换账号或在账号目录中开启。';
+      }
+      return '';
+    }
+    const baseCandidates = eligibleAccounts.filter(item => !isSsh || sshEligibility?.[item.account_id]?.eligible);
+    if (baseCandidates.length > 0 && baseCandidates.every(item => !accountAllowsNativeSpec(item))) {
+      return `当前没有允许分配 ${String(spec?.accelerator || '所选 GPU')} 的可用账号，请在账号目录中开启。`;
+    }
+    return '';
+  })();
 
   useEffect(() => {
     if (!accountsLoaded) return;
@@ -395,7 +413,7 @@ export function NativeComfyPage({ usage, accounts, accountsLoaded, instances, de
   const sendingStart = useRef(false);
   const scheduledSession = usage?.active_sessions?.find(session => session.instance_id === status?.instance_id);
   const selectedBalance = isAutoAccount ? undefined : usage?.accounts?.find(row => row.account_id === effectiveAccount);
-  const allEligibleBelowFloor = isAutoAccount && eligibleAccounts.length > 0 && eligibleAccounts.every(
+  const allEligibleBelowFloor = isAutoAccount && selectableAccounts.length > 0 && selectableAccounts.every(
     a => Boolean(usage?.accounts?.find(row => row.account_id === a.account_id)?.below_floor),
   );
   const currentGuard = usage?.guard;
@@ -486,6 +504,12 @@ export function NativeComfyPage({ usage, accounts, accountsLoaded, instances, de
       setSpec(standbyInstance.spec);
     }
   }, [standbyInstance, eligibleAccounts]);
+
+  useEffect(() => {
+    if (!status?.ready || status?.model_storage?.model_storage_mode === 'drive_mount') {
+      setLocalStorageOpen(false);
+    }
+  }, [status?.ready, status?.instance_id, status?.model_storage?.model_storage_mode]);
 
   const standbyRemainingSec = standbyInstance?.idle_deadline_at != null
     ? Math.max(0, Math.ceil(standbyInstance.idle_deadline_at - recoveryClockSec))
@@ -1283,7 +1307,7 @@ export function NativeComfyPage({ usage, accounts, accountsLoaded, instances, de
             <AccountSelectOptions
               accounts={(isSsh ? accounts.filter(a => !a.archived) : eligibleAccounts).map(a => {
                 const sshDisabled = isSsh && !sshEligibility?.[a.account_id]?.eligible;
-                const specReason = accountAllocationDisabledReason(a, spec);
+                const specReason = accountAllowsNativeSpec(a) ? undefined : accountAllocationDisabledReason(a, spec);
                 return {
                   ...a,
                   keyId: a.account_id,
@@ -1336,8 +1360,8 @@ export function NativeComfyPage({ usage, accounts, accountsLoaded, instances, de
             {starting ? '正在提交…' : startupPending ? '正在启动…' : transferringIn ? '正在转入原生域…' : standbyInstance ? '原地重试启动（复用原卡）' : desktop || !webUiReady ? '启动 / 复用 GPU' : '启动 / 复用 GPU 并进入'}
           </button>
           {status && !status.configured && <p className="status">请先完成{activeMode ? nativeConnectionLabel[activeMode] : '原生 ComfyUI'}连接配置。</p>}
-          {isSsh && !accountEligible && <p className="status" role="status">
-            {nativeAccountReason(sshEligibility?.[effectiveAccount]?.reason_code) || '当前没有可用的 Native SSH 账号。请检查 CLI 授权、Drive 和 CU 余额。'}
+          {!accountEligible && (nativeSpecBlockedReason || isSsh) && <p className="status" role="status">
+            {nativeSpecBlockedReason || nativeAccountReason(sshEligibility?.[effectiveAccount]?.reason_code) || '当前没有可用的 Native SSH 账号。请检查 CLI 授权、Drive 和 CU 余额。'}
           </p>}
         </>}
         <dialog className="nativeRestartDialog" ref={restartDialog} aria-labelledby="native-restart-title" aria-describedby="native-restart-description">
@@ -1381,25 +1405,34 @@ export function NativeComfyPage({ usage, accounts, accountsLoaded, instances, de
           const activeAlias = phase === 'waiting' ? allocationRetry.next_account_alias : allocationRetry.current_account_alias;
           const targetSpecText = formatRetrySpec(activeSpec);
           const targetLabel = `${activeAlias ? `${activeAlias} · ` : ''}${targetSpecText}`;
+          const isCuUnverifiedWait = phase === 'waiting'
+            && allocationRetry.last_error_code === 'NATIVE_SSH_CU_UNVERIFIED'
+            && (allocationRetry.cu_unverified_retries ?? 0) > 0;
           const badgeLabel = phase === 'reconciling'
             ? '核验旧租约'
-            : phase === 'waiting'
-              ? '等待重试'
-              : '自动抢卡';
+            : isCuUnverifiedWait
+              ? '余额核验等待'
+              : phase === 'waiting'
+                ? '等待重试'
+                : '自动抢卡';
           const counterText = phase === 'reconciling'
             ? `已尝试 ${attempt} 次 · 防双开`
-            : phase === 'waiting'
-              ? `重试 ${retriesUsed}/${maxRetries}${countdown > 0 ? ` · ${countdown}s 后` : ''}`
-              : retriesUsed > 0
-                ? `重试 ${retriesUsed}/${maxRetries}`
-                : `第 ${attempt} 次尝试 · 上限 ${maxRetries} 次`;
+            : isCuUnverifiedWait
+              ? `核验 ${allocationRetry.cu_unverified_retries}/${allocationRetry.cu_unverified_max_retries ?? 10}${countdown > 0 ? ` · ${countdown}s 后` : ''}`
+              : phase === 'waiting'
+                ? `重试 ${retriesUsed}/${maxRetries}${countdown > 0 ? ` · ${countdown}s 后` : ''}`
+                : retriesUsed > 0
+                  ? `重试 ${retriesUsed}/${maxRetries}`
+                  : `第 ${attempt} 次尝试 · 上限 ${maxRetries} 次`;
           const primaryText = phase === 'reconciling'
             ? '等待旧租约安全释放后再继续申请'
-            : phase === 'waiting'
-              ? `${countdown > 0 ? `${countdown} 秒后尝试` : '即将尝试'} ${targetLabel}`
-              : phase === 'allocating'
-                ? `正在申请 ${targetLabel}`
-                : formatAllocationRetryHeadline(allocationRetry, recoveryClockSec);
+            : isCuUnverifiedWait
+              ? formatAllocationRetryHeadline(allocationRetry, recoveryClockSec)
+              : phase === 'waiting'
+                ? `${countdown > 0 ? `${countdown} 秒后尝试` : '即将尝试'} ${targetLabel}`
+                : phase === 'allocating'
+                  ? `正在申请 ${targetLabel}`
+                  : formatAllocationRetryHeadline(allocationRetry, recoveryClockSec);
           const candidateSpecs = (allocationRetry.candidate_specs || [])
             .map(s => formatRetrySpec(s))
             .filter(Boolean);

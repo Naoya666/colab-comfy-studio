@@ -106,7 +106,7 @@ def _iter_workflow_nodes(doc: Any) -> list[dict[str, Any]]:
     if not isinstance(doc, Mapping):
         return []
     nodes: list[dict[str, Any]] = []
-    seen_ids: set[tuple[str, str]] = set()
+    seen_index: dict[tuple[str, str], int] = {}
 
     def _add(node_id: Any, class_type: Any, *, inputs: Any = None, properties: Any = None, mode: Any = None) -> None:
         if not isinstance(class_type, str) or not class_type.strip():
@@ -114,9 +114,16 @@ def _iter_workflow_nodes(doc: Any) -> list[dict[str, Any]]:
         nid = str(node_id)
         cls = class_type.strip()
         key = (nid, cls)
-        if key in seen_ids:
+        if key in seen_index:
+            existing = nodes[seen_index[key]]
+            if isinstance(properties, Mapping) and properties and not existing.get("properties"):
+                existing["properties"] = properties
+            if isinstance(inputs, Mapping) and inputs and not existing.get("inputs"):
+                existing["inputs"] = inputs
+            if mode in (2, 4):
+                existing["disabled"] = True
             return
-        seen_ids.add(key)
+        seen_index[key] = len(nodes)
         nodes.append(
             {
                 "node_id": nid,
@@ -138,9 +145,12 @@ def _iter_workflow_nodes(doc: Any) -> list[dict[str, Any]]:
         if not isinstance(visual, Mapping):
             return
         raw_nodes = visual.get("nodes")
+        active_node_types: set[str] = set()
         if isinstance(raw_nodes, list):
             for node in raw_nodes:
                 if isinstance(node, Mapping) and "id" in node and isinstance(node.get("type"), str):
+                    if node.get("mode") not in (2, 4):
+                        active_node_types.add(node["type"])
                     _add(
                         node["id"],
                         node["type"],
@@ -149,17 +159,32 @@ def _iter_workflow_nodes(doc: Any) -> list[dict[str, Any]]:
                     )
         defs = visual.get("definitions")
         if isinstance(defs, Mapping) and isinstance(defs.get("subgraphs"), list):
+            sg_by_id: dict[str, Mapping[str, Any]] = {}
             for sg in defs["subgraphs"]:
-                if isinstance(sg, Mapping) and isinstance(sg.get("nodes"), list):
-                    sg_prefix = str(sg.get("id") or "sg")[:8]
-                    for node in sg["nodes"]:
-                        if isinstance(node, Mapping) and "id" in node and isinstance(node.get("type"), str):
-                            _add(
-                                f"{sg_prefix}:{node['id']}",
-                                node["type"],
-                                properties=node.get("properties"),
-                                mode=node.get("mode"),
-                            )
+                if isinstance(sg, Mapping) and isinstance(sg.get("id"), str):
+                    sg_by_id[sg["id"]] = sg
+            # Traverse only subgraphs reachable from active outer nodes.
+            visited_sgs: set[str] = set()
+            queue = [sg_id for sg_id in active_node_types if sg_id in sg_by_id]
+            while queue:
+                sg_id = queue.pop(0)
+                if sg_id in visited_sgs:
+                    continue
+                visited_sgs.add(sg_id)
+                sg = sg_by_id[sg_id]
+                if not isinstance(sg.get("nodes"), list):
+                    continue
+                sg_prefix = str(sg.get("id") or "sg")[:8]
+                for node in sg["nodes"]:
+                    if isinstance(node, Mapping) and "id" in node and isinstance(node.get("type"), str):
+                        if node.get("mode") not in (2, 4) and node["type"] in sg_by_id:
+                            queue.append(node["type"])
+                        _add(
+                            f"{sg_prefix}:{node['id']}",
+                            node["type"],
+                            properties=node.get("properties"),
+                            mode=node.get("mode"),
+                        )
 
     if any(k in doc for k in ("api_graph", "editable_graph", "image_extraction")):
         extraction = doc.get("image_extraction") if isinstance(doc.get("image_extraction"), Mapping) else {}
@@ -270,6 +295,24 @@ def extract_workflow_fingerprint(doc: Any) -> dict[str, Any]:
                 sc = strengths.get("strength_clip")
                 if sc is None:
                     sc = strengths.get("clip")
+                if sm is None or sc is None:
+                    for sk, sv in strengths.items():
+                        if not isinstance(sv, (int, float)) or isinstance(sv, bool):
+                            continue
+                        sk_l = str(sk).lower()
+                        if sc is None and (
+                            sk_l.endswith(".strengthtwo")
+                            or sk_l.endswith(".clipstrength")
+                            or sk_l.startswith("clip_weight_")
+                            or "clip" in sk_l
+                        ):
+                            sc = sv
+                        elif sm is None and (
+                            sk_l.endswith(".strength")
+                            or sk_l.startswith("strength_")
+                            or sk_l.startswith("model_weight_")
+                        ):
+                            sm = sv
                 if isinstance(sm, (int, float)) and not isinstance(sm, bool):
                     entry["strength_model"] = round(float(sm), 3)
                 if isinstance(sc, (int, float)) and not isinstance(sc, bool):
