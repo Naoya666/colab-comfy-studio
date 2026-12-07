@@ -218,6 +218,59 @@ def test_auto_selection_and_max_balance_respect_disallowed_allocations(env):
     assert inst_max_l4["account_id"] == "acc-pro"
 
 
+def test_max_balance_reuses_idle_instance_when_new_allocation_disabled(env):
+    _store, repo, owner = env
+    # acc-pro has highest balance, disallows NEW A100 allocations, and already holds an idle A100.
+    _add_account(repo, owner, "acc-pro", "Pro号", balance=500.0, disallowed_allocations=["A100"])
+    _add_account(repo, owner, "acc-ultra", "Ultra号", balance=200.0, disallowed_allocations=[])
+    _add_idle_instance(repo, owner, "acc-pro", "inst-pro-a100", A100)
+
+    svc = InstanceService(repo, clock=lambda: 200.0)
+
+    # Preview under max_balance must see and offer acc-pro's reusable A100 instead of create_new on acc-ultra.
+    preview = svc.preview_creation_reuse(
+        owner,
+        project_id="proj-1",
+        provider="colab",
+        manifest={"compute_spec": A100},
+        creation_fingerprint=None,
+        selected_spec=A100,
+        account_id=None,
+        account_selection_strategy=STRATEGY_MAX_BALANCE,
+        instance_id=None,
+        lifecycle="smart",
+        retain_idle_minutes=15,
+    )
+    assert preview["decision"] != "create_new"
+    assert preview["target_instance"] is not None
+    assert preview["target_instance"]["instance_id"] == "inst-pro-a100"
+    assert preview["target_instance"]["account_id"] == "acc-pro"
+
+    # Creation API admission check must also recognize acc-pro's compatible A100.
+    capi_job = {
+        **_job(owner, "j-capi-check", A100, strategy=STRATEGY_MAX_BALANCE, reuse_action="auto"),
+        "creation_fingerprint": "fp-a100",
+    }
+    admission = svc.inspect_creation_api_admission(capi_job, [])
+    assert admission["status"] == "compatible_instance"
+
+    # Auto reuse under max_balance MUST claim acc-pro's idle A100 instead of creating a new GPU on acc-ultra.
+    reused = svc.allocate(_job(owner, "j-max-reuse-auto", A100, strategy=STRATEGY_MAX_BALANCE, reuse_action="auto"))
+    assert reused["id"] == "inst-pro-a100"
+    assert reused["account_id"] == "acc-pro"
+    assert reused["selection_reason"] == "reuse_idle"
+
+    # Once acc-pro's A100 is busy (not reusable for frontend auto), if acc-ultra has an idle A100,
+    # max_balance falls back to acc-ultra and reuses it rather than spawning a second GPU.
+    _add_idle_instance(repo, owner, "acc-ultra", "inst-ultra-a100", A100)
+    reused_fallback = svc.allocate(
+        _job(owner, "j-max-fallback-reuse", A100, strategy=STRATEGY_MAX_BALANCE, reuse_action="auto")
+    )
+    assert reused_fallback["id"] == "inst-ultra-a100"
+    assert reused_fallback["account_id"] == "acc-ultra"
+    assert reused_fallback["selection_reason"] == "reuse_idle"
+
+
 def test_manual_account_pinning_blocks_disallowed_spec_but_allows_warm_reuse(env):
     _store, repo, owner = env
     _add_account(repo, owner, "acc-pro", "十五", balance=180.0, disallowed_allocations=["A100"])

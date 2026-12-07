@@ -15,7 +15,7 @@ import time
 import uuid
 from contextlib import contextmanager
 from datetime import datetime, timezone
-from typing import Mapping
+from typing import Any, Mapping
 
 from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
@@ -513,6 +513,43 @@ class InstanceService:
             409,
         )
 
+    def _lock_max_balance_account_in_tx(
+        self,
+        session,
+        accounts,
+        create_accounts,
+        owner_id: str,
+        *,
+        reusable_account_ids: set[str] | None = None,
+    ) -> list[Any]:
+        """Select the single highest-balance account under STRATEGY_MAX_BALANCE.
+
+        Keeps single-account semantics while still allowing a higher-balance account
+        with new-allocation disabled for the requested spec to reuse its own already-running
+        compatible instance instead of spawning a new GPU on a lower-balance account.
+        """
+        if not accounts:
+            return []
+        from .account_selection import account_balances_in_tx
+
+        items = sorted(list(accounts), key=self._account_id)
+        bal_map = account_balances_in_tx(session, owner_id, [self._account_id(a) for a in items])
+        ranked = sorted(
+            items,
+            key=lambda item: (
+                0 if bal_map.get(self._account_id(item)) is not None else 1,
+                -(bal_map[self._account_id(item)] if bal_map.get(self._account_id(item)) is not None else 0.0),
+                self._account_id(item),
+            ),
+        )
+        create_ids = {self._account_id(a) for a in (create_accounts or ())}
+        reuse_ids = reusable_account_ids or set()
+        for acct in ranked:
+            aid = self._account_id(acct)
+            if aid in reuse_ids or aid in create_ids:
+                return [acct]
+        return [ranked[0]]
+
     def _select_create_account(
         self,
         session,
@@ -890,21 +927,32 @@ class InstanceService:
                 from .account_selection import (
                     STRATEGY_MAX_BALANCE,
                     extract_job_strategy,
-                    order_accounts_in_tx,
                 )
 
                 if extract_job_strategy(job) == STRATEGY_MAX_BALANCE:
                     spec_accounts = self._filter_accounts_for_create_spec(
                         accounts, job, provider, raise_on_empty=False
                     )
-                    accounts = order_accounts_in_tx(
+                    all_account_ids = {self._account_id(account) for account in accounts}
+                    reusable_ids = {
+                        str(self._data(inst).get("account_id"))
+                        for inst in self._active_creation_instances_in_tx(session, owner, provider, all_account_ids)
+                        if self._compatible(
+                            session,
+                            inst,
+                            job,
+                            self._data(inst).get("account_id"),
+                            order_table=order_table,
+                            target_baseline=workflow_default,
+                            allow_busy=True,
+                        )
+                    }
+                    accounts = self._lock_max_balance_account_in_tx(
                         session,
-                        spec_accounts or accounts,
+                        accounts,
+                        spec_accounts,
                         owner,
-                        job["project_id"],
-                        strategy=STRATEGY_MAX_BALANCE,
-                        provider=provider,
-                        id_of=self._account_id,
+                        reusable_account_ids=reusable_ids,
                     )
             account_ids = {self._account_id(account) for account in accounts}
             active = self._active_creation_instances_in_tx(session, owner, provider, account_ids)
@@ -1093,7 +1141,7 @@ class InstanceService:
                 except APIError:
                     accounts = []
             if not account_id and not instance_id and accounts:
-                from .account_selection import STRATEGY_MAX_BALANCE, normalize_strategy, order_accounts_in_tx
+                from .account_selection import STRATEGY_MAX_BALANCE, normalize_strategy
 
                 try:
                     preview_strategy = normalize_strategy(account_selection_strategy)
@@ -1105,17 +1153,27 @@ class InstanceService:
                     if provider == "colab" and preview_spec:
                         from .account_health import account_allows_allocation_spec
 
-                        filtered_preview = [a for a in accounts if account_allows_allocation_spec(self._data(a), preview_spec)]
-                        if filtered_preview:
-                            spec_accounts = filtered_preview
-                    accounts = order_accounts_in_tx(
+                        spec_accounts = [a for a in accounts if account_allows_allocation_spec(self._data(a), preview_spec)]
+                    all_account_ids = {self._account_id(a) for a in accounts}
+                    reusable_ids = {
+                        str(self._data(inst).get("account_id"))
+                        for inst in self._active_creation_instances_in_tx(session, owner_id, provider, all_account_ids)
+                        if self._compatible(
+                            session,
+                            inst,
+                            probe_job,
+                            self._data(inst).get("account_id"),
+                            order_table=order_table,
+                            target_baseline=norm_selected,
+                            allow_busy=True,
+                        )
+                    }
+                    accounts = self._lock_max_balance_account_in_tx(
                         session,
+                        accounts,
                         spec_accounts,
                         owner_id,
-                        project_id,
-                        strategy=STRATEGY_MAX_BALANCE,
-                        provider=provider,
-                        id_of=self._account_id,
+                        reusable_account_ids=reusable_ids,
                     )
             account_ids = {self._account_id(a) for a in accounts}
             active = self._active_creation_instances_in_tx(session, owner_id, provider, account_ids)
@@ -1816,7 +1874,6 @@ class InstanceService:
             from .account_selection import (
                 STRATEGY_MAX_BALANCE,
                 extract_job_strategy,
-                order_accounts_in_tx,
             )
 
             account_strategy = extract_job_strategy(job)
@@ -1839,19 +1896,57 @@ class InstanceService:
                     accounts = locked
                     create_accounts = locked
                 else:
-                    pool_for_max = create_accounts or accounts
-                    locked = order_accounts_in_tx(
+                    reusable_ids: set[str] | None = None
+                    if pool == POOL_CREATION and reuse_action not in {"replace", "new"} and not wait_delete_id:
+                        order_table_pre = self._order_table(owner_id)
+                        all_account_ids = {self._account_id(a) for a in accounts}
+                        wf_default_pre = self._job_workflow_default_spec(job)
+                        req_spec_pre = self._job_requested_spec(job)
+                        if is_creation_api:
+                            reusable_ids = {
+                                str(self._data(inst).get("account_id"))
+                                for inst in self._active_creation_instances_in_tx(
+                                    session, owner_id, provider, all_account_ids
+                                )
+                                if inst.id != stable_id
+                                and self._compatible(
+                                    session,
+                                    inst,
+                                    job,
+                                    self._data(inst).get("account_id"),
+                                    order_table=order_table_pre,
+                                    target_baseline=wf_default_pre,
+                                    allow_busy=True,
+                                )
+                            }
+                        else:
+                            target_baseline_pre = req_spec_pre or wf_default_pre
+                            reusable_ids = {
+                                str(self._data(inst).get("account_id"))
+                                for inst in self._rows(session, "instances", owner_id)
+                                if inst.id != stable_id
+                                and inst.state in self._IDLE_STATES
+                                and self._data(inst).get("account_id") in all_account_ids
+                                and self._compatible(
+                                    session,
+                                    inst,
+                                    job,
+                                    self._data(inst).get("account_id"),
+                                    order_table=order_table_pre,
+                                    target_baseline=target_baseline_pre,
+                                    allow_busy=False,
+                                )
+                            }
+                    locked = self._lock_max_balance_account_in_tx(
                         session,
-                        pool_for_max,
+                        accounts,
+                        create_accounts,
                         owner_id,
-                        project_id,
-                        strategy=STRATEGY_MAX_BALANCE,
-                        provider=provider,
-                        id_of=self._account_id,
+                        reusable_account_ids=reusable_ids,
                     )
                     accounts = locked
-                    if create_accounts:
-                        create_accounts = locked
+                    locked_ids = {self._account_id(a) for a in locked}
+                    create_accounts = [a for a in create_accounts if self._account_id(a) in locked_ids]
 
             # 1) Ephemeral pool (CUDA smoke, workflow smoke, CPU prep):
             #    NEVER implicitly reuse; only explicit requested_instance_id for workflow_smoke may claim an ephemeral standby card.

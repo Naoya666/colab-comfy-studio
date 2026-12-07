@@ -989,6 +989,17 @@ class Sources:
             norm_source = "huggingface"
         if norm_source not in {"all", "civitai", "huggingface"}:
             raise ModelError("source 仅支持 all、civitai 或 huggingface")
+        clean_type = model_type.strip().lower() if isinstance(model_type, str) and model_type.strip() else None
+        mapped_civitai_type: str | None = None
+        if clean_type is not None:
+            mapped_civitai_type = CIVITAI_SEARCH_TYPE_MAP.get(clean_type)
+            if not mapped_civitai_type:
+                supported = "、".join(sorted(CIVITAI_SEARCH_TYPE_MAP))
+                raise ModelError(f"不支持的 model_type 类型筛选「{clean_type}」，仅支持：{supported}")
+            if norm_source == "huggingface":
+                raise ModelError(
+                    f"Hugging Face 搜索不支持按 model_type（{clean_type}）筛选，请去掉 model_type 或改用 source=civitai"
+                )
         try:
             eff_limit = max(1, min(int(limit), 50))
         except (TypeError, ValueError) as exc:
@@ -1010,10 +1021,8 @@ class Sources:
                     civitai_params["query"] = clean_query
                 if clean_creator:
                     civitai_params["username"] = clean_creator
-                if model_type:
-                    mapped_type = CIVITAI_SEARCH_TYPE_MAP.get(str(model_type).strip().lower())
-                    if mapped_type:
-                        civitai_params["types"] = mapped_type
+                if mapped_civitai_type:
+                    civitai_params["types"] = mapped_civitai_type
                 data = self.http.json("https://civitai.com/api/v1/models?" + urlencode(civitai_params))
                 for m in data.get("items") or []:
                     if not (isinstance(m, dict) and m.get("id") is not None and m.get("name")):
@@ -1055,34 +1064,39 @@ class Sources:
                 warnings.append(f"Civitai 暂不可用：{exc}")
 
         if norm_source in {"all", "huggingface"}:
-            enabled_sources += 1
-            try:
-                hf_params: dict[str, Any] = {"limit": eff_limit}
-                if clean_query:
-                    hf_params["search"] = clean_query
-                if clean_creator:
-                    hf_params["author"] = clean_creator
-                hf = self.http.json("https://huggingface.co/api/models?" + urlencode(hf_params))
-                for m in (hf if isinstance(hf, list) else []):
-                    if not (isinstance(m, dict) and m.get("id")):
-                        continue
-                    item = {
-                        "name": m["id"],
-                        "source": "huggingface",
-                        "url": "https://huggingface.co/" + m["id"],
-                    }
-                    if isinstance(m.get("author"), str) and m["author"].strip():
-                        item["creator"] = m["author"].strip()
-                    if isinstance(m.get("downloads"), int):
-                        item["downloads"] = m["downloads"]
-                    if isinstance(m.get("likes"), int):
-                        item["likes"] = m["likes"]
-                    if m.get("gated"):
-                        item["gated"] = m["gated"]
-                    candidates.append(item)
-            except ModelError as exc:
-                errors.append(str(exc))
-                warnings.append(f"Hugging Face 暂不可用：{exc}")
+            if clean_type is not None:
+                warnings.append(
+                    f"Hugging Face 不支持按 model_type（{clean_type}）筛选，已跳过 Hugging Face 仅搜索 Civitai"
+                )
+            else:
+                enabled_sources += 1
+                try:
+                    hf_params: dict[str, Any] = {"limit": eff_limit}
+                    if clean_query:
+                        hf_params["search"] = clean_query
+                    if clean_creator:
+                        hf_params["author"] = clean_creator
+                    hf = self.http.json("https://huggingface.co/api/models?" + urlencode(hf_params))
+                    for m in (hf if isinstance(hf, list) else []):
+                        if not (isinstance(m, dict) and m.get("id")):
+                            continue
+                        item = {
+                            "name": m["id"],
+                            "source": "huggingface",
+                            "url": "https://huggingface.co/" + m["id"],
+                        }
+                        if isinstance(m.get("author"), str) and m["author"].strip():
+                            item["creator"] = m["author"].strip()
+                        if isinstance(m.get("downloads"), int):
+                            item["downloads"] = m["downloads"]
+                        if isinstance(m.get("likes"), int):
+                            item["likes"] = m["likes"]
+                        if m.get("gated"):
+                            item["gated"] = m["gated"]
+                        candidates.append(item)
+                except ModelError as exc:
+                    errors.append(str(exc))
+                    warnings.append(f"Hugging Face 暂不可用：{exc}")
 
         if enabled_sources and len(errors) == enabled_sources:
             raise ModelError(errors[0])

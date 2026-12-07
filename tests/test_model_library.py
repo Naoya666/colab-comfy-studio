@@ -1372,6 +1372,22 @@ def test_search_civitai_nsfw_creator_filters_and_rich_metadata():
         ("civitai.com", {"limit": "10", "nsfw": "false", "username": "12snow", "types": "LORA"})
     ]
 
+    # 3. Source="all" with model_type filters Civitai only and warns that Hugging Face was skipped.
+    seen.clear()
+    cands_all_typed, warnings_all_typed = sources.search_with_warnings("ashima", source="all", model_type="loras")
+    assert len(cands_all_typed) == 1
+    assert cands_all_typed[0]["source"] == "civitai"
+    assert seen == [("civitai.com", {"limit": "20", "nsfw": "true", "query": "ashima", "types": "LORA"})]
+    assert len(warnings_all_typed) == 1 and "Hugging Face" in warnings_all_typed[0]
+
+    # 4. Explicit Hugging Face + model_type or unknown model_type fails fast without sending unfiltered requests.
+    seen.clear()
+    with pytest.raises(ModelError, match="Hugging Face.*model_type"):
+        sources.search_with_warnings("ashima", source="huggingface", model_type="loras")
+    with pytest.raises(ModelError, match="不支持的 model_type"):
+        sources.search_with_warnings("ashima", source="civitai", model_type="unknown_type")
+    assert seen == []
+
     with pytest.raises(ModelError, match="至少需提供一个"):
         sources.search_with_warnings("")
 

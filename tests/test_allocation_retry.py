@@ -2992,3 +2992,125 @@ def test_native_ssh_cu_required_aborts_immediately_and_multi_account_unverified_
         assert done["allocation_retry"]["cu_unverified_retries"] == 0
     finally:
         store.engine.dispose()
+
+
+def test_native_ssh_cu_unverified_in_allocating_stage_hits_cap_without_resetting(monkeypatch):
+    """When waiting_for_capacity passes SSH CU verification but pre-create verification inside
+    _allocation() repeatedly fails with NATIVE_SSH_CU_UNVERIFIED, sync_attempt_state() must NOT
+    reset cu_unverified_retries or cu_unverified_since back to 0/None, so consecutive and
+    duration caps still stop the retry loop.
+    """
+    import time as _time
+
+    from app.gpu import ccu, native_admission
+
+    monkeypatch.setattr(allocation_retry.random, "uniform", lambda a, b: 0.0)
+    monkeypatch.setattr(allocation_retry, "CU_UNVERIFIED_MAX_CONSECUTIVE", 3)
+    store, repo = _make_store()
+    clock = FakeClock()
+    try:
+        _add_account(repo, "acc-a", "主号A")
+        _add_cli_ssh_credentials(repo, "acc-a", monkeypatch)
+        allocation_retry.save_allocation_retry_settings(
+            store,
+            "owner",
+            {"enabled": True, "gpu_pool": [L4_STD], "retry_interval_seconds": 10, "max_retries": 5},
+            now=clock.now,
+        )
+
+        # Seed a valid balance so waiting_for_capacity passes, then force pre-create recheck & verify_live to fail.
+        def good_sample(r, owner, account, source, **_kw):
+            with ccu.transaction(r, owner) as session:
+                data = {"balance": 50.0, "sampled_at": _time.time(), "error": None}
+                ccu.setting(session, ccu._snapshot_key(owner, account), data, owner)
+            return data
+
+        monkeypatch.setattr(ccu, "sample_and_record", good_sample)
+
+        orig_recheck = native_admission.recheck_live
+        orig_verify = native_admission.verify_live
+        phase_state = {"in_allocating": False}
+
+        def flaky_recheck(r, owner, account, sample_version):
+            if phase_state["in_allocating"]:
+                raise native_admission.error(native_admission.CU_UNVERIFIED)
+            return orig_recheck(r, owner, account, sample_version)
+
+        def flaky_verify(r, owner, account):
+            if phase_state["in_allocating"]:
+                raise native_admission.error(native_admission.CU_UNVERIFIED)
+            return orig_verify(r, owner, account)
+
+        monkeypatch.setattr(native_admission, "recheck_live", flaky_recheck)
+        monkeypatch.setattr(native_admission, "verify_live", flaky_verify)
+
+        create_events: list[tuple[str, str]] = []
+        provider = ScriptedColabProvider(
+            "acc-a",
+            eligible_by_account={"acc-a": [L4_STD]},
+            outcomes=[{"ok": True}],
+            events=create_events,
+            deleted_handles=[],
+            clock=clock,
+            repo=repo,
+        )
+        sched = Scheduler(
+            repo,
+            provider_factory=lambda j: provider,
+            executor_factory=lambda j: MockGPUExecutor(),
+            config=GpuConfig(enabled=True, real_enabled=True, create_retries=0),
+            clock=clock,
+        )
+
+        job = _make_native_ssh_job(repo, spec=L4_STD, account_id="acc-a")
+        # queued -> validating -> waiting_for_capacity
+        for _ in range(2):
+            sched.tick()
+
+        observed_delays: list[float] = []
+        for expected_retry, expected_delay in ((1, 10.0), (2, 20.0), (3, 30.0)):
+            cur = repo.get("jobs", job["id"], "owner")
+            if cur.get("retry_not_before_epoch"):
+                clock.now = float(cur["retry_not_before_epoch"]) + 0.1
+            # Pass waiting_for_capacity -> allocating
+            phase_state["in_allocating"] = False
+            sched.tick()
+            alloc_job = repo.get("jobs", job["id"], "owner")
+            assert alloc_job["state"] == "allocating"
+
+            # Fail pre-create verification inside _allocation() -> cleanup -> defer back to waiting_for_capacity
+            phase_state["in_allocating"] = True
+            before_fail = clock.now
+            for _ in range(6):
+                sched.tick()
+                cur = repo.get("jobs", job["id"], "owner")
+                if cur["state"] == "waiting_for_capacity":
+                    break
+            assert cur["state"] == "waiting_for_capacity"
+            ar = cur["allocation_retry"]
+            assert ar["cu_unverified_retries"] == expected_retry
+            assert ar["retries_used"] == 0
+            assert ar["cu_unverified_since"] is not None
+            observed_delays.append(round(float(ar["next_retry_at"]) - before_fail, 1))
+            assert observed_delays[-1] == expected_delay
+
+        # 4th failure in allocating stage must hit cap (3/3) and abort cleanly!
+        cur = repo.get("jobs", job["id"], "owner")
+        clock.now = float(cur["retry_not_before_epoch"]) + 0.1
+        phase_state["in_allocating"] = False
+        sched.tick()
+        assert repo.get("jobs", job["id"], "owner")["state"] == "allocating"
+        phase_state["in_allocating"] = True
+        for _ in range(6):
+            sched.tick()
+            cur = repo.get("jobs", job["id"], "owner")
+            if cur["state"] == "failed":
+                break
+        assert cur["state"] == "failed"
+        assert cur["error_code"] == allocation_retry.CU_UNVERIFIED_CODE
+        assert cur["allocation_retry"]["active"] is False
+        assert cur["allocation_retry"]["phase"] == "aborted"
+        assert "上限" in (cur["allocation_retry"].get("stop_reason") or "")
+        assert create_events == []
+    finally:
+        store.engine.dispose()

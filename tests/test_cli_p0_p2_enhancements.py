@@ -651,6 +651,84 @@ def test_compatibility_lint_and_workflow_fingerprints_cli_and_mcp(monkeypatch, t
         http_client.close()
 
 
+def test_fingerprint_parity_zero_strength_loras_and_wrappers():
+    """Client and server workflow fingerprints must agree on zero-strength LoRAs and wrapper formats."""
+    graph_with_zero_loras = {
+        "1": {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": "base_sdxl.safetensors"}},
+        "2": {
+            "class_type": "LoraLoader",
+            "inputs": {"lora_name": "disabled_zero.safetensors", "strength_model": 0, "strength_clip": 0.0},
+        },
+        "3": {
+            "class_type": "LoraLoader",
+            "inputs": {"lora_name": "active_one.safetensors", "strength_model": 0.8, "strength_clip": 0.0},
+        },
+        "4": {
+            "class_type": "Power Lora Loader (rgthree)",
+            "inputs": {
+                "lora_1": {"on": True, "lora": "power_zero.safetensors", "strength": 0, "strengthTwo": 0},
+                "lora_2": {"on": True, "lora": "power_on.safetensors", "strength": 0.6},
+            },
+        },
+        "5": {
+            "class_type": "CR LoRA Stack",
+            "inputs": {
+                "switch_1": "On",
+                "lora_name_1": "cr_zero.safetensors",
+                "model_weight_1": 0,
+                "clip_weight_1": 0,
+                "switch_2": "On",
+                "lora_name_2": "cr_active.safetensors",
+                "model_weight_2": 0.5,
+                "clip_weight_2": 0.5,
+            },
+        },
+        "6": {
+            "class_type": "Lora Loader (LoraManager)",
+            "inputs": {
+                "text": "<lora:ignored_when_structured:1.0>",
+                "loras": [
+                    {"name": "lm_zero.safetensors", "active": True, "strength": 0, "clipStrength": 0},
+                    {"name": "lm_active.safetensors", "active": True, "strength": 0.7, "clipStrength": 0.7},
+                ],
+            },
+        },
+    }
+
+    fp_server = extract_workflow_fingerprint(graph_with_zero_loras)
+    fp_client = extract_workflow_fingerprint_local(graph_with_zero_loras)
+    assert fp_client["digest"] == fp_server["digest"] and len(fp_client["digest"]) == 16
+    assert [x["name"] for x in fp_client["active_loras"]] == [x["name"] for x in fp_server["active_loras"]]
+    assert [x["name"] for x in fp_client["active_loras"]] == [
+        "active_one.safetensors",
+        "cr_active.safetensors",
+        "lm_active.safetensors",
+        "power_on.safetensors",
+    ]
+    assert fp_client["inactive_lora_count"] == fp_server["inactive_lora_count"] == 4
+
+    # Wrapper formats: image_extraction (prompt / workflow) and editable_graph
+    visual_graph = {
+        "nodes": [
+            {"id": 1, "type": "CheckpointLoaderSimple", "mode": 0, "widgets_values": ["base_sdxl.safetensors"]},
+            {"id": 2, "type": "LoraLoader", "mode": 0, "widgets_values": ["zero_visual.safetensors", 0, 0]},
+            {"id": 3, "type": "LoraLoader", "mode": 0, "widgets_values": ["real_visual.safetensors", 0.75, 0.5]},
+        ]
+    }
+    for wrapped in (
+        {"image_extraction": {"prompt": graph_with_zero_loras}},
+        {"image_extraction": {"workflow": visual_graph}},
+        {"editable_graph": visual_graph},
+    ):
+        s_fp = extract_workflow_fingerprint(wrapped)
+        c_fp = extract_workflow_fingerprint_local(wrapped)
+        assert c_fp["digest"] != ""
+        assert c_fp["digest"] == s_fp["digest"]
+        assert c_fp["checkpoints"] == s_fp["checkpoints"]
+        assert [x["name"] for x in c_fp["active_loras"]] == [x["name"] for x in s_fp["active_loras"]]
+        assert c_fp["inactive_lora_count"] == s_fp["inactive_lora_count"]
+
+
 def test_cli_native_api_template_compact_gallery_and_reverse(monkeypatch, tmp_path, capsys):
     """P0/P1 bonus: native-api template -o omits template body, gen gallery compacts & limits, reverse CLI works."""
     _store, _repo, _auth = _setup_app(monkeypatch, tmp_path)

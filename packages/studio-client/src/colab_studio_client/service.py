@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import math
 import os
 import re
 from pathlib import Path
@@ -577,7 +578,65 @@ def extract_workflow_fingerprint_local(doc: Any) -> dict[str, Any]:
     inactive_loras = 0
     samplers: set[str] = set()
 
-    def _record_model(mtype: str, ref: Any, *, active: bool = True, strength_model: Any = None, strength_clip: Any = None) -> None:
+    def _is_finite_number(value: Any) -> bool:
+        return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+    def _is_visual_graph(obj: Any) -> bool:
+        return isinstance(obj, dict) and isinstance(obj.get("nodes"), list)
+
+    def _is_api_graph(obj: Any) -> bool:
+        return (
+            isinstance(obj, dict)
+            and bool(obj)
+            and all(isinstance(v, dict) and isinstance(v.get("class_type"), str) for v in obj.values())
+        )
+
+    def _parse_lora_tags(text: str) -> list[dict[str, Any]]:
+        parsed: list[dict[str, Any]] = []
+        for match in _LOCAL_LORA_TAG_RE.finditer(text):
+            name = match.group(1).strip()
+            if not name:
+                continue
+            parts = [p.strip() for p in match.group(2).split(":")]
+            entry: dict[str, Any] = {"name": name, "active": True}
+            try:
+                if parts and parts[0]:
+                    entry["strength"] = float(parts[0])
+                if len(parts) > 1 and parts[1]:
+                    entry["clipStrength"] = float(parts[1])
+            except ValueError:
+                pass
+            parsed.append(entry)
+        return parsed
+
+    def _lora_strength_spec(cls: str, field: str, source: dict[str, Any]) -> tuple[list[Any], Any, Any]:
+        if cls == "Lora Loader Stack (rgthree)" and field.startswith("lora_"):
+            slot = field.split("_", 1)[1]
+            keys: tuple[str, ...] = (f"strength_{slot}",)
+            sm = source.get(f"strength_{slot}")
+            sc = None
+        elif cls == "CR LoRA Stack" and field.startswith("lora_name_"):
+            slot = field.rsplit("_", 1)[-1]
+            keys = (f"model_weight_{slot}", f"clip_weight_{slot}")
+            sm = source.get(f"model_weight_{slot}")
+            sc = source.get(f"clip_weight_{slot}")
+        else:
+            keys = ("strength_model", "strength_clip")
+            sm = source.get("strength_model")
+            sc = source.get("strength_clip")
+        raw_strengths = [source[k] for k in keys if k in source]
+        return raw_strengths, sm, sc
+
+    def _record_model(
+        mtype: str,
+        ref: Any,
+        *,
+        active: bool = True,
+        strength_model: Any = None,
+        strength_clip: Any = None,
+        raw_strengths: list[Any] | None = None,
+        require_nonzero_strength: bool = False,
+    ) -> None:
         nonlocal inactive_loras
         if not isinstance(ref, str):
             return
@@ -586,13 +645,20 @@ def extract_workflow_fingerprint_local(doc: Any) -> dict[str, Any]:
             return
         name = Path(clean.replace("\\", "/")).name
         if mtype == "loras":
+            if active:
+                if require_nonzero_strength:
+                    numeric = [v for v in (raw_strengths or []) if _is_finite_number(v)]
+                    if not any(v != 0 for v in numeric):
+                        active = False
+                elif raw_strengths and all(_is_finite_number(v) and v == 0 for v in raw_strengths):
+                    active = False
             if not active:
                 inactive_loras += 1
                 return
             entry: dict[str, Any] = {"name": name}
-            if isinstance(strength_model, (int, float)) and not isinstance(strength_model, bool):
+            if _is_finite_number(strength_model):
                 entry["strength_model"] = round(float(strength_model), 3)
-            if isinstance(strength_clip, (int, float)) and not isinstance(strength_clip, bool):
+            if _is_finite_number(strength_clip):
                 entry["strength_clip"] = round(float(strength_clip), 3)
             active_loras.setdefault(name.lower(), entry)
             return
@@ -621,43 +687,56 @@ def extract_workflow_fingerprint_local(doc: Any) -> dict[str, Any]:
                     active = True
                     if cls == "CR LoRA Stack" and field.startswith("lora_name_"):
                         idx = field.rsplit("_", 1)[-1]
-                        active = str(inputs.get(f"switch_{idx}", "On")).lower() != "off"
+                        active = str(inputs.get(f"switch_{idx}", "On")).strip().lower() != "off"
+                    raw_strengths, sm, sc = (
+                        _lora_strength_spec(cls, field, inputs) if mtype == "loras" else ([], None, None)
+                    )
                     _record_model(
                         mtype,
                         val,
                         active=active,
-                        strength_model=inputs.get("strength_model"),
-                        strength_clip=inputs.get("strength_clip"),
+                        strength_model=sm,
+                        strength_clip=sc,
+                        raw_strengths=raw_strengths,
                     )
             elif cls in {"Power Lora Loader (rgthree)", "Power Lora Loader"}:
                 for k, v in inputs.items():
-                    if isinstance(v, dict) and "lora" in v:
-                        on = bool(v.get("on", True))
+                    if re.fullmatch(r"lora_\d+", str(k)) and isinstance(v, dict) and "lora" in v:
+                        on = v.get("on") is not False
+                        raw_strengths = [v[sk] for sk in ("strength", "strengthTwo") if _is_finite_number(v.get(sk))]
                         _record_model(
                             "loras",
                             v.get("lora"),
                             active=on,
                             strength_model=v.get("strength"),
                             strength_clip=v.get("strengthTwo"),
+                            raw_strengths=raw_strengths,
+                            require_nonzero_strength=True,
                         )
             elif cls in {"Lora Loader (LoraManager)", "Lora Stacker (LoraManager)"}:
-                text = inputs.get("text")
-                if isinstance(text, str):
-                    for m in _LOCAL_LORA_TAG_RE.finditer(text):
-                        _record_model("loras", m.group(1), active=True)
                 loras_list = inputs.get("loras")
                 if isinstance(loras_list, dict):
                     loras_list = loras_list.get("__value__")
-                if isinstance(loras_list, list):
-                    for item in loras_list:
-                        if isinstance(item, dict) and item.get("name"):
-                            _record_model(
-                                "loras",
-                                item.get("name"),
-                                active=bool(item.get("active", True)),
-                                strength_model=item.get("strength"),
-                                strength_clip=item.get("clipStrength"),
-                            )
+                structured = [
+                    item for item in (loras_list if isinstance(loras_list, list) else [])
+                    if isinstance(item, dict) and isinstance(item.get("name"), str)
+                ]
+                if not structured:
+                    text = inputs.get("text")
+                    if isinstance(text, str) and "<lora:" in text:
+                        structured = _parse_lora_tags(text)
+                for item in structured:
+                    raw_strengths = [
+                        item[sk] for sk in ("strength", "clipStrength") if _is_finite_number(item.get(sk))
+                    ]
+                    _record_model(
+                        "loras",
+                        item.get("name"),
+                        active=item.get("active", True) is not False,
+                        strength_model=item.get("strength"),
+                        strength_clip=item.get("clipStrength"),
+                        raw_strengths=raw_strengths,
+                    )
             if cls in _LOCAL_SAMPLER_CLASSES:
                 sname = inputs.get("sampler_name")
                 sched = inputs.get("scheduler")
@@ -685,51 +764,76 @@ def extract_workflow_fingerprint_local(doc: Any) -> dict[str, Any]:
                     active = True
                     if cls == "CR LoRA Stack" and field.startswith("lora_name_"):
                         idx = field.rsplit("_", 1)[-1]
-                        active = str(mapping.get(f"switch_{idx}", "On")).lower() != "off"
+                        active = str(mapping.get(f"switch_{idx}", "On")).strip().lower() != "off"
+                    raw_strengths, sm, sc = (
+                        _lora_strength_spec(cls, field, mapping) if mtype == "loras" else ([], None, None)
+                    )
                     _record_model(
                         mtype,
                         val,
                         active=active,
-                        strength_model=mapping.get("strength_model"),
-                        strength_clip=mapping.get("strength_clip"),
+                        strength_model=sm,
+                        strength_clip=sc,
+                        raw_strengths=raw_strengths,
                     )
             elif cls in {"Power Lora Loader (rgthree)", "Power Lora Loader"} and isinstance(wv, list):
                 for item in wv:
                     if isinstance(item, dict) and "lora" in item:
+                        raw_strengths = [
+                            item[sk] for sk in ("strength", "strengthTwo") if _is_finite_number(item.get(sk))
+                        ]
                         _record_model(
                             "loras",
                             item.get("lora"),
-                            active=bool(item.get("on", True)),
+                            active=item.get("on") is not False,
                             strength_model=item.get("strength"),
                             strength_clip=item.get("strengthTwo"),
+                            raw_strengths=raw_strengths,
+                            require_nonzero_strength=True,
                         )
             elif cls in {"Lora Loader (LoraManager)", "Lora Stacker (LoraManager)"} and isinstance(wv, list):
+                structured: list[dict[str, Any]] = []
+                text_items: list[str] = []
                 for item in wv:
-                    if isinstance(item, str):
-                        for m in _LOCAL_LORA_TAG_RE.finditer(item):
-                            _record_model("loras", m.group(1), active=True)
-                    elif isinstance(item, list):
+                    if isinstance(item, list):
                         for sub in item:
-                            if isinstance(sub, dict) and sub.get("name"):
-                                _record_model(
-                                    "loras",
-                                    sub.get("name"),
-                                    active=bool(sub.get("active", True)),
-                                    strength_model=sub.get("strength"),
-                                    strength_clip=sub.get("clipStrength"),
-                                )
+                            if isinstance(sub, dict) and isinstance(sub.get("name"), str):
+                                structured.append(sub)
+                    elif isinstance(item, dict) and isinstance(item.get("__value__"), list):
+                        for sub in item["__value__"]:
+                            if isinstance(sub, dict) and isinstance(sub.get("name"), str):
+                                structured.append(sub)
+                    elif isinstance(item, str) and "<lora:" in item:
+                        text_items.append(item)
+                if not structured:
+                    for text in text_items:
+                        structured.extend(_parse_lora_tags(text))
+                for sub in structured:
+                    raw_strengths = [
+                        sub[sk] for sk in ("strength", "clipStrength") if _is_finite_number(sub.get(sk))
+                    ]
+                    _record_model(
+                        "loras",
+                        sub.get("name"),
+                        active=sub.get("active", True) is not False,
+                        strength_model=sub.get("strength"),
+                        strength_clip=sub.get("clipStrength"),
+                        raw_strengths=raw_strengths,
+                    )
 
     api_graph = None
     visual = None
-    if isinstance(doc.get("api_graph"), dict):
-        api_graph = doc["api_graph"]
-    elif isinstance(doc.get("prompt"), dict):
-        api_graph = doc["prompt"]
-    elif isinstance(doc.get("workflow"), dict):
-        visual = doc["workflow"]
-    elif isinstance(doc.get("nodes"), list):
-        visual = doc
-    elif all(isinstance(v, dict) and isinstance(v.get("class_type"), str) for v in doc.values()):
+    extraction = doc.get("image_extraction") if isinstance(doc.get("image_extraction"), dict) else {}
+    for cand in (doc.get("api_graph"), extraction.get("prompt"), doc.get("prompt")):
+        if _is_api_graph(cand):
+            api_graph = cand
+            break
+    if api_graph is None:
+        for cand in (extraction.get("workflow"), doc.get("editable_graph"), doc.get("workflow"), doc):
+            if _is_visual_graph(cand):
+                visual = cand
+                break
+    if api_graph is None and visual is None and _is_api_graph(doc):
         api_graph = doc
 
     if api_graph:

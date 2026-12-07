@@ -1436,7 +1436,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_ms.add_argument("query", nargs="?", default="", help="Search keyword (optional when --creator is provided)")
     p_ms.add_argument("--creator", help="Filter by Civitai username or Hugging Face author")
     p_ms.add_argument("--source", choices=["all", "civitai", "huggingface"], default="all", help="Upstream source filter")
-    p_ms.add_argument("--type", dest="model_type", help="Optional model_type filter (e.g. loras, checkpoints)")
+    p_ms.add_argument(
+        "--type",
+        dest="model_type",
+        help="Optional Civitai model_type filter (checkpoints, controlnet, embeddings, loras, upscale_models, vae)",
+    )
     p_ms.add_argument("--no-nsfw", action="store_true", help="Exclude NSFW Civitai results (included by default)")
     p_ms.add_argument("--limit", type=int, default=20, help="Max results per source (1-50, default: 20)")
     p_mr = m_sub.add_parser("resolve", help="Resolve a model URL into downloadable files")

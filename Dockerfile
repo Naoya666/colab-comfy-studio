@@ -12,6 +12,8 @@ COPY requirements.lock ./
 COPY LICENSE ./LICENSE
 COPY docs/licenses/ ./licenses/
 RUN pip install --no-cache-dir -r requirements.lock
+COPY packages/studio-client/ ./packages/studio-client/
+RUN pip install --no-cache-dir --no-deps ./packages/studio-client
 COPY api/ ./api/
 COPY scripts/ ./scripts/
 COPY migrations/ ./migrations/
