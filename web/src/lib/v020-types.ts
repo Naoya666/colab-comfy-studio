@@ -118,6 +118,10 @@ export interface GoogleAccount {
   last_checked_at?: string | null;
   last_error_code?: string | null;
   can_allocate?: boolean;
+  allow_allocation?: boolean;
+  disallowed_allocations?: string[];
+  eligible_gpus?: string[];
+  eligible_gpus_checked_at?: number | null;
   /** Compatibility for older account presenters that used id. */
   id?: string;
 }
@@ -125,6 +129,8 @@ export interface GoogleAccount {
 export interface GoogleAccountCreateRequest {
   alias: string;
   enabled?: boolean;
+  allow_allocation?: boolean;
+  disallowed_allocations?: string[];
   drive_account_id?: string | null;
   allowed_project_ids?: string[];
   scheduling_policy?: string;
@@ -134,6 +140,8 @@ export interface GoogleAccountCreateRequest {
 export interface GoogleAccountUpdateRequest {
   alias?: string;
   enabled?: boolean;
+  allow_allocation?: boolean;
+  disallowed_allocations?: string[];
   drive_account_id?: string | null;
   allowed_project_ids?: string[];
   scheduling_policy?: string;

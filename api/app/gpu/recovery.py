@@ -578,7 +578,7 @@ def _emit_event_in_tx(
     )
 
 
-def _account_available_in_tx(session, owner_id: str, account_id: str | None) -> bool:
+def _account_available_in_tx(session, owner_id: str, account_id: str | None, *, requested_spec: Any = None) -> bool:
     if not account_id:
         return False
     rows = session.scalars(select(GpuAccountRow).where(GpuAccountRow.owner_id == owner_id)).all()
@@ -591,7 +591,9 @@ def _account_available_in_tx(session, owner_id: str, account_id: str | None) -> 
     credentials = [Repository._row(item) for item in session.scalars(
         select(GpuCredentialRow).where(GpuCredentialRow.owner_id == owner_id)
     )]
-    return colab_account_eligibility(Repository._row(row), credentials, allow_test_stub=True)[0]
+    return colab_account_eligibility(
+        Repository._row(row), credentials, allow_test_stub=True, requested_spec=requested_spec,
+    )[0]
 
 
 def _select_recovery_account(
@@ -605,10 +607,13 @@ def _select_recovery_account(
     *,
     strategy: str = "smart",
     project_id: str | None = None,
+    requested_spec: Any = None,
 ):
     from .account_selection import is_single_account_strategy, order_accounts_in_tx
 
-    if not automatic or is_single_account_strategy(strategy) or _account_available_in_tx(session, owner, account_id):
+    if not automatic or is_single_account_strategy(strategy) or _account_available_in_tx(
+        session, owner, account_id, requested_spec=requested_spec
+    ):
         return None
     from .account_health import account_credential, colab_account_eligibility, is_drive_account_usable
     from .repository import GpuAllocationCursorRow, GpuCredentialRow
@@ -619,7 +624,9 @@ def _select_recovery_account(
     blocked = {row["account_id"] for row in guard.get("hard_tripped_accounts", [])}
     eligible_ids: list[str] = []
     for ident, row in sorted(rows.items()):
-        if ident in blocked or not colab_account_eligibility(row, credentials, project_id=project_id)[0]:
+        if ident in blocked or not colab_account_eligibility(
+            row, credentials, project_id=project_id, requested_spec=requested_spec
+        )[0]:
             continue
         drive_id = row.get("drive_account_id") or ident
         if pool == POOL_NATIVE:
@@ -713,6 +720,7 @@ def evaluate_recovery_eligibility_in_tx(
     process_started_at: float | None = None,
     check_vps_outage: bool = False,
     vps_outage_now: float | None = None,
+    requested_spec: Any = None,
     check_concurrency: bool = True,
     active_job_id: str | None = None,
     active_lease_id: str | None = None,
@@ -771,8 +779,8 @@ def evaluate_recovery_eligibility_in_tx(
         return False, "aborted_fatal", guard_state.get("message") or "原账号已触及余额底线硬熔断，停止自动恢复"
 
     # 7. Original account availability
-    if not _account_available_in_tx(session, owner_id, account_id):
-        return False, "aborted_fatal", "原 Google 账号不可用、已停用或未开启自动分配，已终止自动恢复"
+    if not _account_available_in_tx(session, owner_id, account_id, requested_spec=requested_spec):
+        return False, "aborted_fatal", "原 Google 账号不可用、已停用、未开启自动分配或未允许分配目标规格，已终止自动恢复"
 
     # 8. Round quota
     if int(rounds_used) >= cfg.max_rounds:
@@ -1026,6 +1034,7 @@ def on_runtime_reclaimed_in_tx(
         checked_at,
         strategy=account_strategy,
         project_id=snapshot.get("project_id"),
+        requested_spec=requested_spec,
     )
     if replacement:
         account_id = replacement["account_id"]
@@ -1054,6 +1063,7 @@ def on_runtime_reclaimed_in_tx(
         process_started_at=process_started_at,
         check_vps_outage=True,
         vps_outage_now=checked_at,
+        requested_spec=requested_spec,
         check_concurrency=True,
         ignore_job_id=candidate_job_id if pool == POOL_CREATION and was_busy else snapshot.get("owner_job_id"),
         ignore_instance_id=instance_id,
@@ -2580,6 +2590,7 @@ def _advance_scheduled(
                     fresh.get("pool"), now,
                     strategy=fresh.get("account_selection_strategy") or "smart",
                     project_id=(fresh.get("creation_snapshot") or {}).get("project_id"),
+                    requested_spec=fresh.get("requested_spec"),
                 )
                 if replacement:
                     fresh.update(replacement)
@@ -2604,6 +2615,7 @@ def _advance_scheduled(
                     process_started_at=process_started_at,
                     check_vps_outage=fresh.get("reclaimed_at") is not None,
                     vps_outage_now=fresh.get("reclaimed_at"),
+                    requested_spec=fresh.get("requested_spec"),
                     check_concurrency=True,
                     active_job_id=fresh.get("active_job_id"),
                     active_lease_id=fresh.get("active_lease_id"),

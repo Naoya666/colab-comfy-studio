@@ -8,6 +8,11 @@ import {
   shouldShowAutoStrategies,
   type AccountSelectionStrategy,
 } from '../lib/account-selection';
+import {
+  accountAllocationDisabledReason,
+  accountAllowsAllocationSpec,
+  normalizeAllocationKey,
+} from '../lib/account-allocations';
 import { instanceIdentity, instanceMachineLabel, instanceReusable, isCreationPoolInstance } from '../lib/instance-submission';
 import type { GpuAccount, GpuInstance } from './AccountDirectory';
 import { AccountSelectOptions } from './AccountSelectOptions';
@@ -31,6 +36,7 @@ export interface RuntimeSelectionProps {
   balances?: CuAccount[];
   instances: GpuInstance[];
   provider: Provider;
+  targetSpec?: Record<string, unknown> | string | null;
   showInstances?: boolean;
   onChange: (value: RuntimeSelectionValue) => void;
 }
@@ -60,20 +66,35 @@ function instanceLabel(instance: GpuInstance): string {
   return `${instance.instance_label || instance.label || instanceId(instance)} · ${gpuLabel(instance)} · ${instance.state || '状态未知'}${cutoff ? ` · 截止 ${formatInstanceTime(cutoff)}` : ''}`;
 }
 
-export function RuntimeSelection({ value, accounts, balances, instances, provider, showInstances = true, onChange }: RuntimeSelectionProps) {
-  const selectableAccounts = accounts.filter(isAccountSelectable);
+export function RuntimeSelection({ value, accounts, balances, instances, provider, targetSpec, showInstances = true, onChange }: RuntimeSelectionProps) {
+  const creationPool = instances.filter((instance) => isCreationPoolInstance(instance));
+  const targetSpecKey = provider === 'colab' ? normalizeAllocationKey(targetSpec) : null;
+  const hasReusableForAccount = (accountId: string) =>
+    creationPool.some((inst) => inst.account_id === accountId && instanceReusable(inst));
+  const isAccountUsableForSpec = (account: GpuAccount) => {
+    if (!isAccountSelectable(account)) return false;
+    if (!targetSpecKey) return true;
+    return accountAllowsAllocationSpec(account, targetSpecKey) || hasReusableForAccount(account.account_id);
+  };
+  const baseSelectableAccounts = accounts.filter(isAccountSelectable);
+  const selectableAccounts = accounts.filter(isAccountUsableForSpec);
   const showAutoStrategies = shouldShowAutoStrategies(selectableAccounts.length);
   const strategy = normalizeAccountStrategy(value.accountSelectionStrategy, DEFAULT_GPU_ACCOUNT_STRATEGY);
   const effectiveAccountId = value.accountId || (selectableAccounts.length === 1 ? selectableAccounts[0].account_id : null);
   const selectedAccount = accounts.find((account) => account.account_id === effectiveAccountId);
-  const creationPool = instances.filter((instance) => isCreationPoolInstance(instance));
   const sameAccount = creationPool.filter((instance) => !effectiveAccountId || instance.account_id === effectiveAccountId);
   const reusableInstances = sameAccount.filter((instance) => instanceReusable(instance));
   const staleInstance = value.instanceId ? sameAccount.find((instance) => instanceId(instance) === value.instanceId && !instanceReusable(instance)) : undefined;
   const candidateInstances = staleInstance ? [...reusableInstances, staleInstance] : reusableInstances;
   const selectedInstance = candidateInstances.find((instance) => instanceId(instance) === value.instanceId);
   const hasAccounts = selectableAccounts.length > 0;
-  const accountReason = !accounts.length ? '尚未加载账号。' : !hasAccounts ? '没有已连接且允许分配的账号；请先在设置中的账号目录完成授权。' : '';
+  const accountReason = !accounts.length
+    ? '尚未加载账号。'
+    : !hasAccounts
+      ? (baseSelectableAccounts.length > 0 && targetSpecKey
+          ? `没有允许分配 ${targetSpecKey} 的可用账号；请前往设置中的账号目录开启。`
+          : '没有已连接且允许分配的账号；请先在设置中的账号目录完成授权。')
+      : '';
   const instanceReason = value.instanceId && (!selectedInstance || !instanceReusable(selectedInstance)) ? '所选机器已释放或不能复用。提交前会停下来，不会静默改用其他账号。' : '';
   const strategyMeta = !effectiveAccountId && showAutoStrategies
     ? ACCOUNT_STRATEGY_OPTIONS.find((item) => item.value === strategy)
@@ -111,12 +132,21 @@ export function RuntimeSelection({ value, accounts, balances, instances, provide
           <label htmlFor="runtime-account">账号
             <select id="runtime-account" value={selectValue} onChange={(event) => changeAccount(event.target.value)} disabled={!hasAccounts}>
               <AccountSelectOptions
-                accounts={visibleAccounts.map((account) => ({
-                  ...account,
-                  keyId: account.account_id,
-                  disabled: !isAccountSelectable(account),
-                  statusSuffix: isAccountSelectable(account) ? undefined : accountStatus(account),
-                }))}
+                accounts={visibleAccounts.map((account) => {
+                  const baseOk = isAccountSelectable(account);
+                  const specReason = baseOk && targetSpecKey ? accountAllocationDisabledReason(account, targetSpecKey) : undefined;
+                  const reusableOnly = Boolean(specReason && hasReusableForAccount(account.account_id));
+                  return {
+                    ...account,
+                    keyId: account.account_id,
+                    disabled: !baseOk || (Boolean(specReason) && !reusableOnly),
+                    statusSuffix: !baseOk
+                      ? accountStatus(account)
+                      : reusableOnly
+                        ? `${specReason}，仅可复用已有机器`
+                        : specReason,
+                  };
+                })}
                 eligibleCount={selectableAccounts.length}
                 selectedAccountId={effectiveAccountId}
                 selectedStrategy={strategy}

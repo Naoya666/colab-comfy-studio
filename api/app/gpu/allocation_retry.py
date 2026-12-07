@@ -485,6 +485,7 @@ def _resolve_candidate_accounts_in_tx(
     now: float,
     excluded_ids: set[str],
     preferred_order: Sequence[str] = (),
+    candidate_specs: Sequence[Mapping[str, Any]] = (),
 ) -> tuple[list[str], dict[str, str], str | None, dict[str, dict[str, str]]]:
     """Return (ordered_account_ids, alias_map, global_stop_reason, cu_excluded_reasons)."""
     auto_select = is_auto_account_job(job)
@@ -599,6 +600,12 @@ def _resolve_candidate_accounts_in_tx(
                 "reason": hard_map[aid],
             }
             continue
+        if candidate_specs:
+            from .account_health import account_allows_allocation_spec
+
+            row_data = by_id[aid].data or {}
+            if not any(account_allows_allocation_spec(row_data, spec) for spec in candidate_specs):
+                continue
         filtered.append(aid)
 
     if auto_select and filtered:
@@ -1163,6 +1170,7 @@ def maybe_defer_allocation_retry(
             now=now,
             excluded_ids=set(excluded_accounts.keys()),
             preferred_order=account_order,
+            candidate_specs=candidates,
         )
         if cu_excluded:
             excluded_accounts.update(cu_excluded)
@@ -1170,15 +1178,28 @@ def maybe_defer_allocation_retry(
             _abort("aborted", global_cu_stop)
             return None
         if not accounts:
-            _abort("aborted", "当前所有可用 Google 账号均已受限或触及余额底线，已停止自动排队抢卡")
+            _abort("aborted", "当前所有可用 Google 账号均已受限、触及余额底线或未允许分配候选显卡，已停止自动排队抢卡")
             return None
+
+        from .account_health import account_allows_allocation_spec
+
+        effective_ineligible = set(ineligible_pairs)
+        acct_rows_by_id = {
+            str((r.data or {}).get("account_id") or r.id): (r.data or {})
+            for r in session.scalars(select(GpuAccountRow).where(GpuAccountRow.owner_id == owner_id)).all()
+        }
+        for aid in accounts:
+            adata = acct_rows_by_id.get(aid) or {}
+            for cand_spec in candidates:
+                if not account_allows_allocation_spec(adata, cand_spec):
+                    effective_ineligible.add(f"{aid}|{spec_id(cand_spec)}")
 
         next_pair = _pick_next_pair(
             accounts,
             candidates,
             last_account_id=failed_acct if isinstance(failed_acct, str) else None,
             last_spec_id=failed_spec_id,
-            ineligible_pairs=ineligible_pairs,
+            ineligible_pairs=effective_ineligible,
         )
         if next_pair is None:
             _abort("aborted", "所有候选账号均不支持重试显卡池中的任何规格，已停止自动排队抢卡")

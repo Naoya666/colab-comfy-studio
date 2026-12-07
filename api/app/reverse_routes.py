@@ -163,6 +163,10 @@ def _specs_with_accounts(repo, owner, provider, account, *, project_id=None, acc
                 adapter.close()
         except Exception as exc:
             raise APIError("REVERSE_SPECS_UNAVAILABLE", "无法读取 Colab 可用算力规格，请检查账号授权", 409) from exc
+        from .gpu.account_health import account_allows_allocation_spec
+
+        acct_row = repo.get("accounts", target_account, owner) if isinstance(target_account, str) and target_account else None
+        filtered_items: list[dict] = []
         eligible_accounts: dict[tuple[str, str, str], list[str]] = {}
         for item in items or []:
             try:
@@ -170,9 +174,12 @@ def _specs_with_accounts(repo, owner, provider, account, *, project_id=None, acc
                 sig = (k["variant"], k["accelerator"], k["shape"])
             except Exception:
                 continue
+            if acct_row and not account_allows_allocation_spec(acct_row, k):
+                continue
+            filtered_items.append(item)
             if item.get("eligible") is True and isinstance(target_account, str) and target_account:
                 eligible_accounts.setdefault(sig, [target_account])
-        return items, eligible_accounts
+        return filtered_items, eligible_accounts
     from .admission import _eligible_colab_accounts
     from .gpu.account_selection import (
         DEFAULT_GPU_STRATEGY,
@@ -227,6 +234,9 @@ def _specs_with_accounts(repo, owner, provider, account, *, project_id=None, acc
                 provider=provider,
                 id_of=aid_of,
             )
+    from .gpu.account_health import account_allows_allocation_spec
+
+    accounts_by_id = {str(row.get("account_id") or row["id"]): row for row in usable}
     account_ids = [row.get("account_id") or row["id"] for row in usable] or [None]
     merged: list[dict] = []
     seen: dict[tuple[str, str, str], int] = {}
@@ -235,6 +245,7 @@ def _specs_with_accounts(repo, owner, provider, account, *, project_id=None, acc
     any_ok = False
     for aid in account_ids:
         try:
+            acct_row = accounts_by_id.get(aid) if isinstance(aid, str) else None
             adapter = GoogleColabProvider(repo, owner, account_id=aid)
             try:
                 items = adapter.list_specs() or []
@@ -246,6 +257,8 @@ def _specs_with_accounts(repo, owner, provider, account, *, project_id=None, acc
                     k = spec_key(item)
                     sig = (k["variant"], k["accelerator"], k["shape"])
                 except Exception:
+                    continue
+                if acct_row and not account_allows_allocation_spec(acct_row, k):
                     continue
                 if item.get("eligible") is True and isinstance(aid, str) and aid:
                     bucket = eligible_accounts.setdefault(sig, [])

@@ -174,6 +174,8 @@ def summarize_account_row(row: dict[str, Any]) -> dict[str, Any]:
         "enabled": row.get("enabled"),
         "archived": bool(row.get("archived")),
         "allow_allocation": bool(row.get("allow_allocation")),
+        "disallowed_allocations": list(row.get("disallowed_allocations") or []),
+        "eligible_gpus": list(row.get("eligible_gpus") or []),
         "colab_connected": bool(row.get("colab_connected")),
         "colab_auth_state": row.get("colab_auth_state"),
         "drive_connected": bool(row.get("drive_connected")),

@@ -480,6 +480,39 @@ class InstanceService:
             raise APIError("REVERSE_COMPUTE_UNAVAILABLE", "当前项目没有支持所选算力规格的可用授权账号", 409)
         return matched
 
+    def _filter_accounts_for_create_spec(
+        self,
+        accounts,
+        job,
+        provider: str,
+        *,
+        requested_account=None,
+        raise_on_empty: bool = True,
+    ):
+        if provider != "colab" or job is None:
+            return accounts
+        target_spec = self._job_requested_spec(job) or self._job_workflow_default_spec(job)
+        if not target_spec:
+            return accounts
+        from .account_health import (
+            account_allows_allocation_spec,
+            account_error,
+            normalize_allocation_key,
+        )
+
+        matched = [a for a in accounts if account_allows_allocation_spec(self._data(a), target_spec)]
+        if matched or not raise_on_empty:
+            return matched
+        if requested_account and accounts:
+            alias = self._data(accounts[0]).get("alias")
+            raise account_error("ACCOUNT_SPEC_ALLOCATION_DISABLED", account_alias=alias, spec=target_spec)
+        spec_label = normalize_allocation_key(target_spec) or "所选算力"
+        raise APIError(
+            "ACCOUNT_SPEC_ALLOCATION_DISABLED",
+            f"当前没有允许分配 {spec_label} 的可用 Google 账号，请在账号设置中开启",
+            409,
+        )
+
     def _select_create_account(
         self,
         session,
@@ -493,6 +526,13 @@ class InstanceService:
         strategy: str = "smart",
         provider: str = "colab",
     ):
+        accounts = self._filter_accounts_for_create_spec(
+            accounts,
+            job,
+            provider,
+            requested_account=requested_account,
+            raise_on_empty=True,
+        )
         if requested_account:
             return accounts[0]
         if retry_target_account:
@@ -854,9 +894,12 @@ class InstanceService:
                 )
 
                 if extract_job_strategy(job) == STRATEGY_MAX_BALANCE:
+                    spec_accounts = self._filter_accounts_for_create_spec(
+                        accounts, job, provider, raise_on_empty=False
+                    )
                     accounts = order_accounts_in_tx(
                         session,
-                        accounts,
+                        spec_accounts or accounts,
                         owner,
                         job["project_id"],
                         strategy=STRATEGY_MAX_BALANCE,
@@ -1057,9 +1100,17 @@ class InstanceService:
                 except ValueError:
                     preview_strategy = None
                 if preview_strategy == STRATEGY_MAX_BALANCE:
+                    preview_spec = selected_spec or (manifest.get("compute_spec") if isinstance(manifest, Mapping) else None)
+                    spec_accounts = accounts
+                    if provider == "colab" and preview_spec:
+                        from .account_health import account_allows_allocation_spec
+
+                        filtered_preview = [a for a in accounts if account_allows_allocation_spec(self._data(a), preview_spec)]
+                        if filtered_preview:
+                            spec_accounts = filtered_preview
                     accounts = order_accounts_in_tx(
                         session,
-                        accounts,
+                        spec_accounts,
                         owner_id,
                         project_id,
                         strategy=STRATEGY_MAX_BALANCE,
@@ -1769,9 +1820,16 @@ class InstanceService:
             )
 
             account_strategy = extract_job_strategy(job)
+            create_accounts = self._filter_accounts_for_create_spec(
+                accounts,
+                job,
+                provider,
+                requested_account=requested_account,
+                raise_on_empty=False,
+            )
             if not requested_account and not requested_instance and account_strategy == STRATEGY_MAX_BALANCE:
                 if retry_target_account:
-                    locked = [a for a in accounts if self._account_id(a) == retry_target_account]
+                    locked = [a for a in create_accounts if self._account_id(a) == retry_target_account]
                     if not locked:
                         raise APIError(
                             "ACCOUNT_UNAVAILABLE",
@@ -1779,16 +1837,21 @@ class InstanceService:
                             409,
                         )
                     accounts = locked
+                    create_accounts = locked
                 else:
-                    accounts = order_accounts_in_tx(
+                    pool_for_max = create_accounts or accounts
+                    locked = order_accounts_in_tx(
                         session,
-                        accounts,
+                        pool_for_max,
                         owner_id,
                         project_id,
                         strategy=STRATEGY_MAX_BALANCE,
                         provider=provider,
                         id_of=self._account_id,
                     )
+                    accounts = locked
+                    if create_accounts:
+                        create_accounts = locked
 
             # 1) Ephemeral pool (CUDA smoke, workflow smoke, CPU prep):
             #    NEVER implicitly reuse; only explicit requested_instance_id for workflow_smoke may claim an ephemeral standby card.
@@ -1840,11 +1903,12 @@ class InstanceService:
                     )
                 account = self._select_create_account(
                     session,
-                    accounts,
+                    create_accounts or accounts,
                     owner_id,
                     project_id,
                     requested_account,
                     retry_target_account,
+                    job=job,
                     strategy=account_strategy,
                     provider=provider,
                 )
@@ -1868,11 +1932,12 @@ class InstanceService:
                     return self._claim_existing(session, instance, job, account, key, stable_id, "requested_instance")
                 account = self._select_create_account(
                     session,
-                    accounts,
+                    create_accounts or accounts,
                     owner_id,
                     project_id,
                     requested_account,
                     retry_target_account,
+                    job=job,
                     strategy=account_strategy,
                     provider=provider,
                 )
@@ -1887,11 +1952,12 @@ class InstanceService:
                 self._validate_new_creation_spec(job, order_table)
                 account = self._select_create_account(
                     session,
-                    accounts,
+                    create_accounts or accounts,
                     owner_id,
                     project_id,
                     requested_account,
                     retry_target_account,
+                    job=job,
                     strategy=account_strategy,
                     provider=provider,
                 )
@@ -1902,32 +1968,18 @@ class InstanceService:
             # 3b) Explicit new instance (multi-GPU concurrency allowed on frontend)
             if reuse_action == "new":
                 self._validate_new_creation_spec(job, order_table)
-                if requested_account:
-                    account = accounts[0]
-                    reason = "requested_account"
-                elif retry_target_account:
-                    account = self._select_create_account(
-                        session,
-                        accounts,
-                        owner_id,
-                        project_id,
-                        None,
-                        retry_target_account,
-                        strategy=account_strategy,
-                        provider=provider,
-                    )
-                    reason = "allocation_retry"
-                else:
-                    candidate_accounts = self._filter_eligible_accounts(accounts, job)
-                    account = self._choose_account(
-                        session,
-                        candidate_accounts,
-                        owner_id,
-                        project_id,
-                        strategy=account_strategy,
-                        provider=provider,
-                    )
-                    reason = "requested_new"
+                account = self._select_create_account(
+                    session,
+                    create_accounts or accounts,
+                    owner_id,
+                    project_id,
+                    requested_account,
+                    retry_target_account,
+                    job=job,
+                    strategy=account_strategy,
+                    provider=provider,
+                )
+                reason = "requested_account" if requested_account else ("allocation_retry" if retry_target_account else "requested_new")
                 return self._create_instance(session, job, account, key, stable_id, reason)
 
             # 3c) Explicit requested instance (`reuse` or legacy `allocation=existing`)
@@ -2073,11 +2125,12 @@ class InstanceService:
                 self._validate_new_creation_spec(job, order_table)
                 account = self._select_create_account(
                     session,
-                    accounts,
+                    create_accounts or accounts,
                     owner_id,
                     project_id,
                     requested_account,
                     retry_target_account,
+                    job=job,
                     strategy=account_strategy,
                     provider=provider,
                 )
@@ -2155,11 +2208,12 @@ class InstanceService:
             self._validate_new_creation_spec(job, order_table)
             account = self._select_create_account(
                 session,
-                accounts,
+                create_accounts or accounts,
                 owner_id,
                 project_id,
                 requested_account,
                 retry_target_account,
+                job=job,
                 strategy=account_strategy,
                 provider=provider,
             )

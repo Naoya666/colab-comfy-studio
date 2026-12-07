@@ -12,6 +12,7 @@ import {
   type AccountSelectionStrategy,
 } from '../lib/account-selection';
 import { AccountSelectOptions } from './AccountSelectOptions';
+import { accountAllowsAllocationSpec } from '../lib/account-allocations';
 import { useBodyScrollLock } from '../lib/modal-scroll-lock';
 import { libraryApi, type ModelTransferMode, type ModelTransferSettings } from '../lib/model-library';
 import styles from '../gpu.module.css';
@@ -23,6 +24,7 @@ export type ModelStorageAccountOption = {
   archived?: boolean;
   enabled?: boolean;
   allow_allocation?: boolean;
+  disallowed_allocations?: string[];
   active_instance_count?: number;
   active_instances?: number;
   authorization?: { colab?: { connected?: boolean } };
@@ -327,6 +329,7 @@ function ModelTransferSettingsPanel({
     !account.archived
     && account.enabled !== false
     && account.allow_allocation !== false
+    && accountAllowsAllocationSpec(account, 'CPU')
     && account.authorization?.colab?.connected === true;
   const readyAccounts = accounts.filter(accountReady);
   const showAutoStrategies = shouldShowAutoStrategies(readyAccounts.length);

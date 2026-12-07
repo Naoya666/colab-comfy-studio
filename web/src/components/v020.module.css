@@ -118,6 +118,108 @@
   gap: 4px 18px;
 }
 
+.allocationScopeBox {
+  display: grid;
+  gap: 6px;
+  padding: 8px 10px;
+  border: 1px solid var(--v-border);
+  border-radius: var(--r-sm, 8px);
+  background: var(--v-surface, var(--v-bg));
+}
+
+.allocationScopeHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 0.78rem;
+  color: var(--v-text-2);
+}
+
+.allocationScopeTitle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 500;
+}
+
+.allocationScopeMeta {
+  font-size: 0.72rem;
+  color: var(--v-text-3, var(--v-text-2));
+  font-weight: 400;
+}
+
+.allocationScopeReset {
+  border: 0;
+  background: transparent;
+  padding: 0;
+  font-size: 0.74rem;
+  color: var(--v-text-2);
+  text-decoration: underline;
+  cursor: pointer;
+}
+
+.allocationScopeReset:hover:not(:disabled) {
+  color: var(--v-text);
+}
+
+.allocationScopeReset:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.allocationPills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.allocationPill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 9px;
+  border-radius: var(--r-full, 999px);
+  border: 1px solid var(--v-text);
+  background: var(--v-text);
+  color: var(--v-bg);
+  font-size: 0.75rem;
+  line-height: 1.35;
+  font-weight: 500;
+  cursor: pointer;
+  transition: opacity 0.12s ease, background-color 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+}
+
+.allocationPill:hover:not(:disabled) {
+  opacity: 0.88;
+}
+
+.allocationPillOff {
+  border: 1px dashed var(--v-border-strong);
+  background: transparent;
+  color: var(--v-text-2);
+  font-weight: 400;
+  text-decoration: line-through;
+  opacity: 0.75;
+}
+
+.allocationPillOff:hover:not(:disabled) {
+  opacity: 1;
+  border-color: var(--v-text-2);
+  color: var(--v-text);
+}
+
+.allocationPill:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.allocationScopeHint {
+  margin: 0;
+  font-size: 0.72rem;
+  color: var(--v-text-3, var(--v-text-2));
+}
+
 .accountCard, .instanceCard, .detailPanel, .workbenchPanel, .empty {
   border: 1px solid var(--v-border);
   border-radius: var(--r-md, 12px);

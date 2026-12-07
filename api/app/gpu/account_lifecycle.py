@@ -240,6 +240,8 @@ def _replace_in_tx(session, repo, owner, source, target, inventory, records, acc
         source_data = source.data or {}
         patch = {name: source_data[name] for name in ("allow_allocation", "projects", "workflows")
                  if copy.get(name) and name in source_data}
+        if copy.get("allow_allocation") and "disallowed_allocations" in source_data:
+            patch["disallowed_allocations"] = list(source_data.get("disallowed_allocations") or [])
         shared = source_data.get("drive_account_id")
         if copy.get("drive_account_id") and shared and shared != target and not data.get("drive_account_id") and not own_drive:
             shared_row = repo._row(accounts.get(shared))

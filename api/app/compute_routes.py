@@ -250,7 +250,16 @@ def cuda_smoke(body: dict, request: Request, user=Depends(current_user), st=Depe
     if not key or len(key) > 200:
         raise APIError("IDEMPOTENCY_REQUIRED", "必须提供固定幂等键，重试沿用原值")
     repo = Repository(st)
-    _require_account(repo, user["id"], account_id)
+    smoke_account = _require_account(repo, user["id"], account_id)
+    if body.get("spec") and smoke_account:
+        from .gpu.account_health import account_allows_allocation_spec, account_error
+
+        if not account_allows_allocation_spec(smoke_account, body.get("spec")):
+            raise account_error(
+                "ACCOUNT_SPEC_ALLOCATION_DISABLED",
+                account_alias=smoke_account.get("alias"),
+                spec=body.get("spec"),
+            )
     previous = next((j for j in repo.list("jobs", user["id"]) if j.get("idempotency_key") == key), None)
     raw = {
         "kind": "system-cuda-smoke",
@@ -282,6 +291,17 @@ def cuda_smoke(body: dict, request: Request, user=Depends(current_user), st=Depe
         eligible = [s for s in eligible if s.get("key") == requested.get("key", requested)]
     if not eligible:
         raise APIError("GPU_UNAVAILABLE", "当前账号没有符合请求的可用 GPU 规格")
+    if smoke_account:
+        from .gpu.account_health import account_allows_allocation_spec, account_error
+
+        allowed_eligible = [s for s in eligible if account_allows_allocation_spec(smoke_account, s)]
+        if not allowed_eligible:
+            raise account_error(
+                "ACCOUNT_SPEC_ALLOCATION_DISABLED",
+                account_alias=smoke_account.get("alias"),
+                spec=requested or eligible[0],
+            )
+        eligible = allowed_eligible
     project_id = "system-smoke-" + user["id"][:40]
     with st.dispatch_lock() as acquired:
         if not acquired:

@@ -849,6 +849,27 @@ def _admit_locked(
     )
     if lingering_lease:
         raise APIError("NATIVE_ACTIVE", "旧原生实例正在释放或核对中，请等待释放完成后再启动", 409)
+    if standby_retry_instance is None:
+        from .account_health import account_allows_allocation_spec, normalize_allocation_key
+
+        if account is not None:
+            acct_row = candidates[0] if candidates else repo.get("accounts", account, owner)
+            if acct_row and not account_allows_allocation_spec(acct_row, body["spec"]):
+                raise account_error(
+                    "ACCOUNT_SPEC_ALLOCATION_DISABLED",
+                    account_alias=acct_row.get("alias"),
+                    spec=body["spec"],
+                )
+        else:
+            spec_candidates = [c for c in candidates if account_allows_allocation_spec(c, body["spec"])]
+            if not spec_candidates:
+                spec_label = normalize_allocation_key(body["spec"]) or "所选算力"
+                raise APIError(
+                    "ACCOUNT_SPEC_ALLOCATION_DISABLED",
+                    f"当前没有允许分配 {spec_label} 的可用 Google 账号，请在账号设置中开启",
+                    409,
+                )
+            candidates = spec_candidates
     if mode == SSH:
         from . import native_admission
 

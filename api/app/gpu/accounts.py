@@ -30,6 +30,9 @@ class AccountService:
             "alias",
             "enabled",
             "allow_allocation",
+            "disallowed_allocations",
+            "eligible_gpus",
+            "eligible_gpus_checked_at",
             "drive_account_id",
             "drive_account_alias",
             "drive_dependents",
@@ -49,7 +52,9 @@ class AccountService:
             "colab_auth_state", "colab_connected", "drive_auth_state", "drive_connected",
         }
     )
-    MUTABLE_FIELDS = frozenset({"alias", "enabled", "allow_allocation", "drive_account_id", "projects", "workflows", "budget", "strategy"})
+    MUTABLE_FIELDS = frozenset(
+        {"alias", "enabled", "allow_allocation", "disallowed_allocations", "drive_account_id", "projects", "workflows", "budget", "strategy"}
+    )
     ACTIVE_INSTANCE_STATES = frozenset(
         {"requested", "allocating", "ready", "busy", "retained_idle", "releasing", "unknown", "cleanup_pending", "quarantined", "transferring"}
     )
@@ -303,6 +308,13 @@ class AccountService:
             from .google import GoogleService
 
             own_drive = GoogleService(self.repo, self.owner_id, account_id=account_id).status(credentials=credentials)["drive"]
+        from .account_health import normalize_disallowed_allocations
+
+        eligible_gpus = [
+            str(g).strip().upper()
+            for g in (row.get("eligible_gpus") or [])
+            if isinstance(g, str) and g.strip()
+        ]
         result = {
             "account_id": account_id,
             "archived": bool(row.get("archived")),
@@ -313,6 +325,8 @@ class AccountService:
             "alias": self._clean_text(row.get("alias"), 80, "未命名账号"),
             "enabled": row.get("enabled", True) is not False,
             "allow_allocation": bool(row.get("allow_allocation", False)),
+            "disallowed_allocations": normalize_disallowed_allocations(row.get("disallowed_allocations")),
+            "eligible_gpus": eligible_gpus,
             "drive_account_id": drive_account_id,
             "drive_account_alias": drive_alias,
             "drive_dependents": self._drive_dependents(account_id, all_accounts=all_accounts),
@@ -325,7 +339,7 @@ class AccountService:
             "instance_count": len(instances),
             "active_instance_count": sum(item.get("state") in self.ACTIVE_INSTANCE_STATES for item in instances),
         }
-        for key in ("created_at", "updated_at", "last_error_code", "last_checked_at", "archived_at", "archived_reason", "replaced_by_account_id"):
+        for key in ("created_at", "updated_at", "last_error_code", "last_checked_at", "archived_at", "archived_reason", "replaced_by_account_id", "eligible_gpus_checked_at"):
             if row.get(key) is not None:
                 result[key] = row[key]
         return {key: value for key, value in result.items() if key in self.PUBLIC_FIELDS}
@@ -379,11 +393,15 @@ class AccountService:
             raise APIError("VALIDATION_ERROR", f"账号别名不能使用保留策略名称（{reserved_text}）", 422)
         account_id = str(uuid.uuid4())
         drive_account_id, _ = self._validate_drive_account(body.get("drive_account_id"), self_account_id=account_id)
+        from .account_health import normalize_disallowed_allocations
+
+        disallowed = normalize_disallowed_allocations(body.get("disallowed_allocations"), strict=True) if "disallowed_allocations" in body else []
         data = {
             "account_id": account_id,
             "alias": alias,
             "enabled": body.get("enabled", True) is not False,
             "allow_allocation": bool(body.get("allow_allocation", False)),
+            "disallowed_allocations": disallowed,
             "drive_account_id": drive_account_id,
             "projects": [self._clean_text(item, 128) for item in body.get("projects", [])] if isinstance(body.get("projects", []), list) else [],
             "workflows": [self._clean_text(item, 128) for item in body.get("workflows", [])] if isinstance(body.get("workflows", []), list) else [],
@@ -416,6 +434,10 @@ class AccountService:
             raise APIError("VALIDATION_ERROR", "enabled必须为布尔值", 422)
         if "allow_allocation" in patch and not isinstance(patch["allow_allocation"], bool):
             raise APIError("VALIDATION_ERROR", "allow_allocation必须为布尔值", 422)
+        if "disallowed_allocations" in patch:
+            from .account_health import normalize_disallowed_allocations
+
+            patch["disallowed_allocations"] = normalize_disallowed_allocations(patch["disallowed_allocations"], strict=True)
         if "projects" in patch and not isinstance(patch["projects"], list):
             raise APIError("VALIDATION_ERROR", "projects必须为数组", 422)
         if "workflows" in patch and not isinstance(patch["workflows"], list):

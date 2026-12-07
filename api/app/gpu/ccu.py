@@ -185,6 +185,24 @@ def _number(payload: Any, keys: tuple[str, ...], depth: int = 0) -> float | None
     return None
 
 
+def extract_eligible_gpus(payload: Any) -> list[str] | None:
+    """Extract normalized uppercase eligible GPU names when present on a subscription payload."""
+    if not isinstance(payload, dict):
+        return None
+    raw_gpus = payload.get("eligibleGpus")
+    if raw_gpus is None:
+        raw_gpus = payload.get("eligible_gpus")
+    if not isinstance(raw_gpus, list):
+        return None
+    result: list[str] = []
+    for item in raw_gpus:
+        if isinstance(item, str) and item.strip():
+            code = item.strip().upper()
+            if code not in result:
+                result.append(code)
+    return result
+
+
 def normalize_subscription(payload: Any) -> dict[str, Any]:
     """Normalize tunnel and REST subscription payloads to one shape."""
     balance = _number(payload, _BALANCE_KEYS)
@@ -219,9 +237,15 @@ def sample_account_balance(repo, owner_id: str, account_id: str | None, *, timeo
         provider = GoogleColabProvider(repo, owner_id, account_id=account_id, timeout=timeout)
         payload = provider.subscription()
         sample = normalize_subscription(payload)
+        eligible_gpus = extract_eligible_gpus(payload)
         if sample["balance"] is None:
             return {"status": "transient_error", "error_code": "missing_balance", "at": time.time()}
-        return {**sample, "status": "ok", "at": time.time()}
+        return {
+            **sample,
+            **({"eligible_gpus": eligible_gpus} if eligible_gpus is not None else {}),
+            "status": "ok",
+            "at": time.time(),
+        }
     except Exception as exc:  # noqa: BLE001 - sampling is best-effort by contract
         from .google import GoogleAuthStateError
 
@@ -865,6 +889,17 @@ def sample_and_record(repo, owner, account, source, *, sampler=None, now=None):
                 if balance > before
                 else "snapshot"
             )
+            sampled_gpus = sample.get("eligible_gpus")
+            if isinstance(sampled_gpus, list):
+                normalized_gpus: list[str] | None = []
+                for item in sampled_gpus:
+                    if isinstance(item, str) and item.strip():
+                        code = item.strip().upper()
+                        if code not in normalized_gpus:
+                            normalized_gpus.append(code)
+            else:
+                prev_gpus = previous.get("eligible_gpus")
+                normalized_gpus = list(prev_gpus) if isinstance(prev_gpus, list) else None
             snapshot = {
                 "sampled_at": moment,
                 "last_balance_changed_at": last_balance_changed_at,
@@ -875,7 +910,23 @@ def sample_and_record(repo, owner, account, source, *, sampler=None, now=None):
                 "consecutive_failures": 0,
                 "active_instance_ids": sorted(row.instance_id for row in opened),
                 "reconciling_instance_ids": sorted(row.instance_id for row in pending),
+                **({"eligible_gpus": normalized_gpus} if normalized_gpus is not None else {}),
             }
+            if isinstance(sampled_gpus, list) and normalized_gpus is not None:
+                acct_row = session.get(GpuAccountRow, account)
+                if acct_row is not None and acct_row.owner_id == owner:
+                    acct_data = dict(acct_row.data or {})
+                    if (
+                        acct_data.get("eligible_gpus") != normalized_gpus
+                        or acct_data.get("eligible_gpus_checked_at") is None
+                    ):
+                        from app.db import utcnow
+
+                        acct_data["eligible_gpus"] = normalized_gpus
+                        acct_data["eligible_gpus_checked_at"] = moment
+                        acct_row.data = acct_data
+                        acct_row.version = (acct_row.version or 0) + 1
+                        acct_row.updated_at = utcnow()
             last_written = previous.get("last_written")
             changed = any(snapshot[k] != previous.get(k) for k in ("active_instance_ids", "reconciling_instance_ids", "assignments"))
             if event != "snapshot" or changed or last_written is None or moment - last_written >= 600:

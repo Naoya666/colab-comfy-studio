@@ -15,6 +15,7 @@ import {
   deleteGoogleAccount,
   disconnectGoogleAccount,
   getGoogleAccounts,
+  getGpuSpecOrder,
   importColabCliCredentials,
   startColabCliAuth,
   startGoogleAccountAuth,
@@ -29,6 +30,11 @@ import type {
 } from '../lib/v020-types';
 import { cuNumber, formatDateTime } from '../lib/ui-helpers';
 import { validateAccountAlias } from '../lib/account-selection';
+import {
+  DEFAULT_ALLOCATION_GPUS,
+  buildAccountAllocationOptions,
+  normalizeDisallowedAllocations,
+} from '../lib/account-allocations';
 import { useBodyScrollLock } from '../lib/modal-scroll-lock';
 import { ColabCliAuthDialog } from './ColabCliAuthDialog';
 import styles from './v020.module.css';
@@ -80,6 +86,9 @@ export interface GpuAccount {
     };
   };
   allow_allocation?: boolean;
+  disallowed_allocations?: string[];
+  eligible_gpus?: string[];
+  eligible_gpus_checked_at?: number | null;
   enabled?: boolean;
   budget?: number | Record<string, unknown> | null;
   budget_limit?: number | null;
@@ -333,8 +342,26 @@ export function AccountDirectory({ accounts: suppliedAccounts, accountsLoaded = 
   const [busy, setBusy] = useState<string | null>(null);
   const [status, setStatus] = useState('');
   const [error, setError] = useState('');
+  const [orderedGpus, setOrderedGpus] = useState<string[]>([...DEFAULT_ALLOCATION_GPUS]);
   const keyRef = useRef<Record<string, string>>({});
   const loadRef = useRef(false);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    void getGpuSpecOrder(controller.signal)
+      .then((order) => {
+        const names: string[] = [];
+        for (const item of order?.ordered_specs || []) {
+          const acc = typeof item?.accelerator === 'string' ? item.accelerator.trim().toUpperCase() : '';
+          if (acc && acc !== 'NONE' && !names.includes(acc)) names.push(acc);
+        }
+        if (names.length > 0) setOrderedGpus(names);
+      })
+      .catch(() => {
+        // Fallback to DEFAULT_ALLOCATION_GPUS when settings endpoint is unavailable.
+      });
+    return () => controller.abort();
+  }, []);
 
   const replaceAccounts = useCallback((next: GpuAccount[]) => {
     setAccounts(next);
@@ -732,6 +759,77 @@ export function AccountDirectory({ accounts: suppliedAccounts, accountsLoaded = 
                   <label className={styles.toggleRow}><input type="checkbox" checked={account.enabled !== false} disabled={Boolean(busy)} onChange={(event) => void updateAccount(account, { enabled: event.target.checked }, `account-enabled-${account.account_id}`, event.target.checked ? '账号已启用。' : '账号已停用，不会分配新任务。')} /><span>允许使用</span></label>
                   <label className={styles.toggleRow}><input type="checkbox" checked={account.allow_allocation === true} disabled={Boolean(busy) || account.enabled === false} onChange={(event) => void updateAccount(account, { allow_allocation: event.target.checked }, `account-allocation-${account.account_id}`, event.target.checked ? '已允许新任务分配。' : '已禁止新任务分配。')} /><span>允许分配</span></label>
                 </div>
+                {colab === 'connected' && account.enabled !== false && account.allow_allocation === true && (() => {
+                  const { keys, detected } = buildAccountAllocationOptions(account, orderedGpus);
+                  const disallowed = normalizeDisallowedAllocations(account.disallowed_allocations);
+                  const disallowedSet = new Set(disallowed);
+                  const allowedCount = keys.filter((k) => !disallowedSet.has(k)).length;
+                  const hasDisallowed = disallowed.length > 0;
+                  const toggleKey = (keyName: string) => {
+                    const currentlyAllowed = !disallowedSet.has(keyName);
+                    if (currentlyAllowed && allowedCount <= 1) {
+                      setError('至少保留一项可分配算力；如需全部禁止，请关闭「允许分配」。');
+                      return;
+                    }
+                    const nextDisallowed = currentlyAllowed
+                      ? [...disallowed, keyName]
+                      : disallowed.filter((item) => item !== keyName);
+                    void updateAccount(
+                      account,
+                      { disallowed_allocations: nextDisallowed },
+                      `account-alloc-scope-${account.account_id}-${nextDisallowed.join(',') || 'all'}`,
+                      currentlyAllowed ? `已禁止该账号新分配 ${keyName}。` : `已恢复该账号分配 ${keyName}。`,
+                    );
+                  };
+                  return (
+                    <div className={styles.allocationScopeBox} aria-label="可分配算力规格">
+                      <div className={styles.allocationScopeHead}>
+                        <span className={styles.allocationScopeTitle}>
+                          可分配算力
+                          <span className={styles.allocationScopeMeta}>
+                            {hasDisallowed ? `已允许 ${allowedCount}/${keys.length}` : '全部允许'}
+                          </span>
+                        </span>
+                        {hasDisallowed && (
+                          <button
+                            type="button"
+                            className={styles.allocationScopeReset}
+                            disabled={Boolean(busy)}
+                            onClick={() => void updateAccount(
+                              account,
+                              { disallowed_allocations: [] },
+                              `account-alloc-scope-${account.account_id}-all`,
+                              '已恢复该账号分配全部可用算力。',
+                            )}
+                          >
+                            全部允许
+                          </button>
+                        )}
+                      </div>
+                      <div className={styles.allocationPills}>
+                        {keys.map((keyName) => {
+                          const allowed = !disallowedSet.has(keyName);
+                          return (
+                            <button
+                              key={keyName}
+                              type="button"
+                              aria-pressed={allowed}
+                              disabled={Boolean(busy)}
+                              className={allowed ? styles.allocationPill : `${styles.allocationPill} ${styles.allocationPillOff}`}
+                              title={allowed ? `点击禁止该账号新分配 ${keyName}` : `点击恢复该账号分配 ${keyName}`}
+                              onClick={() => toggleKey(keyName)}
+                            >
+                              {allowed ? '✓' : '×'} {keyName}
+                            </button>
+                          );
+                        })}
+                      </div>
+                      {!detected && (
+                        <p className={styles.allocationScopeHint}>暂按全局卡型展示，点「检测连接」可同步该账号可用 GPU</p>
+                      )}
+                    </div>
+                  );
+                })()}
                 {accounts.length > 1 && (
                   <label className={styles.budgetField}>
                     <span>Drive 存储来源</span>

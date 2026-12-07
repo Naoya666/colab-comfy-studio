@@ -1,9 +1,78 @@
 """Purpose-specific credential state and account eligibility."""
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
+from typing import Any
 
 from app.common import APIError
+
+_ALLOCATION_KEY_RE = re.compile(r"^[A-Z0-9][A-Z0-9_-]{0,31}$")
+
+
+def normalize_allocation_key(value: Any) -> str | None:
+    """Normalize a compute spec dict or resource name to an allocation key ('CPU', 'T4', 'A100', ...)."""
+    if value is None:
+        return None
+    if isinstance(value, str):
+        cleaned = value.strip().upper()
+        if not cleaned:
+            return None
+        if ":" in cleaned:
+            cleaned = cleaned.split(":", 1)[0].strip()
+        if cleaned in {"NONE", "CPU", "VARIANT_CPU"}:
+            return "CPU"
+        if cleaned.startswith("VARIANT_"):
+            cleaned = cleaned[len("VARIANT_"):]
+        return cleaned if _ALLOCATION_KEY_RE.match(cleaned) else None
+    if isinstance(value, Mapping):
+        inner = value.get("key") if isinstance(value.get("key"), Mapping) else value
+        variant = str(inner.get("variant") or "").strip().upper()
+        accel = str(inner.get("accelerator") or inner.get("gpu") or "").strip().upper()
+        if variant in {"CPU", "VARIANT_CPU"} or (not variant and accel in {"", "NONE", "CPU"}):
+            if variant in {"CPU", "VARIANT_CPU"} or accel in {"NONE", "CPU"}:
+                return "CPU"
+        if accel and accel not in {"NONE"}:
+            return normalize_allocation_key(accel)
+        if variant in {"CPU", "VARIANT_CPU"}:
+            return "CPU"
+        return None
+    return None
+
+
+def normalize_disallowed_allocations(value: Any, *, strict: bool = False) -> list[str]:
+    """Normalize an account's disallowed_allocations list to unique uppercase keys."""
+    if value is None:
+        return []
+    if not isinstance(value, (list, tuple, set)):
+        if strict:
+            raise APIError("VALIDATION_ERROR", "disallowed_allocations必须为字符串数组", 422)
+        return []
+    result: list[str] = []
+    seen: set[str] = set()
+    for item in value:
+        if not isinstance(item, str):
+            if strict:
+                raise APIError("VALIDATION_ERROR", "disallowed_allocations元素必须为字符串", 422)
+            continue
+        key = normalize_allocation_key(item)
+        if not key:
+            if strict:
+                raise APIError("VALIDATION_ERROR", f"不支持的算力分配标识：{item}", 422)
+            continue
+        if key not in seen:
+            seen.add(key)
+            result.append(key)
+    return result
+
+
+def account_allows_allocation_spec(account_row: Mapping, spec: Any) -> bool:
+    """Return True unless the account explicitly disallows allocating this resource type/accelerator."""
+    key = normalize_allocation_key(spec)
+    if not key:
+        return True
+    disallowed = normalize_disallowed_allocations(account_row.get("disallowed_allocations"))
+    return key not in disallowed
 
 SCOPES = {
     "colab": "https://www.googleapis.com/auth/colaboratory",
@@ -49,6 +118,7 @@ def account_credential(account, purpose, credentials):
 
 def is_colab_account_schedulable(
     account_row: Mapping, *, require_allow_allocation=True, colab_credential=None, project_id=None,
+    requested_spec=None,
 ):
     if account_row.get("archived"):
         return False, "ACCOUNT_ARCHIVED"
@@ -65,6 +135,8 @@ def is_colab_account_schedulable(
         return False, "ACCOUNT_COLAB_NOT_CONNECTED"
     if require_allow_allocation and account_row.get("allow_allocation", True) is not True:
         return False, "ACCOUNT_ALLOCATION_DISABLED"
+    if require_allow_allocation and requested_spec is not None and not account_allows_allocation_spec(account_row, requested_spec):
+        return False, "ACCOUNT_SPEC_ALLOCATION_DISABLED"
     allowed_projects = None
     for key in ("allowed_projects", "allowed_project_ids", "project_ids", "projects"):
         value = account_row.get(key)
@@ -92,7 +164,12 @@ def is_drive_account_usable(storage_account_row: Mapping, *, drive_credential=No
     }.get(state, "DRIVE_ACCOUNT_NOT_CONNECTED")
 
 
-def account_error(code):
+def account_error(code, *, account_alias: str | None = None, spec: Any = None):
+    if code == "ACCOUNT_SPEC_ALLOCATION_DISABLED":
+        spec_label = normalize_allocation_key(spec) or "所选算力"
+        if account_alias:
+            return APIError(code, f"账号「{account_alias}」未允许分配 {spec_label}，请在账号设置中开启", 409)
+        return APIError(code, f"指定账号未允许分配 {spec_label}，请在账号设置中开启", 409)
     messages = {
         "ACCOUNT_ARCHIVED": "账号已归档，请切换账号",
         "ACCOUNT_COLAB_REAUTH_REQUIRED": "Colab 授权已失效，请重新授权或在账号目录换号",
@@ -113,7 +190,7 @@ def auth_lost_quarantine(row):
 
 
 def colab_account_eligibility(account, credentials, *, project_id=None, require_allow_allocation=True,
-                              allow_test_stub=False):
+                              allow_test_stub=False, requested_spec=None):
     credential = account_credential(account, "colab", credentials)
     if allow_test_stub and credential is None and not credentials and account.get("colab_auth_state") is None:
         import os
@@ -125,6 +202,7 @@ def colab_account_eligibility(account, credentials, *, project_id=None, require_
     return is_colab_account_schedulable(
         account, colab_credential=credential, project_id=project_id,
         require_allow_allocation=require_allow_allocation,
+        requested_spec=requested_spec,
     )
 
 

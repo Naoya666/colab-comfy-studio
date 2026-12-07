@@ -84,29 +84,76 @@ def _colab_eligibility(repo, owner, row, credentials, *, status_checker=None, **
     return allowed, code
 
 
-def _eligible_colab_accounts(repo, owner, *, project_id=None, allow_test_stub=False):
+def _eligible_colab_accounts(repo, owner, *, project_id=None, allow_test_stub=False, requested_spec=None):
     rows = [row for row in repo.list("accounts", owner) if _account_is_usable(row)]
     credentials = repo.list("credentials", owner)
     valid, rejected = [], []
     for row in rows:
         usable, code = _colab_eligibility(
-            repo, owner, row, credentials, project_id=project_id, allow_test_stub=allow_test_stub
+            repo, owner, row, credentials, project_id=project_id, allow_test_stub=allow_test_stub,
+            requested_spec=requested_spec,
         )
         (valid if usable else rejected).append(row if usable else code)
     return valid, rejected
 
 
-def _require_colab_account(repo, owner, account, *, require_allocation=True, allow_test_stub=False, status_checker=None):
+def _require_colab_account(
+    repo,
+    owner,
+    account,
+    *,
+    require_allocation=True,
+    allow_test_stub=False,
+    status_checker=None,
+    requested_spec=None,
+):
     from .gpu.account_health import account_error
 
     row = _resource(repo, "accounts", account, {"id": owner}, "ACCOUNT_NOT_FOUND", "指定的 Google 账号不存在或不属于当前用户")
     usable, code = _colab_eligibility(
         repo, owner, row, repo.list("credentials", owner), require_allow_allocation=require_allocation,
-        allow_test_stub=allow_test_stub, status_checker=status_checker,
+        allow_test_stub=allow_test_stub, status_checker=status_checker, requested_spec=requested_spec,
     )
     if not usable:
-        raise account_error(code)
+        raise account_error(code, account_alias=row.get("alias"), spec=requested_spec)
     return row
+
+
+def _has_reusable_creation_instance(
+    repo,
+    owner_id: str,
+    provider: str,
+    account_id: str | None,
+    target_spec: dict | None,
+    order_table: list[dict] | None,
+) -> bool:
+    """Return True if an active creation-pool instance can be reused instead of allocating a new VM."""
+    from .gpu.specs import compare_specs
+
+    non_reusable = {"released", "deleted", "releasing", "unknown", "cleanup_pending", "quarantined", "transferring"}
+    for inst in repo.list("instances", owner_id):
+        if instance_pool_of(inst) != POOL_CREATION:
+            continue
+        state = str(inst.get("state") or "").lower()
+        if state in non_reusable:
+            continue
+        if inst.get("manual_stop_requested") or inst.get("force_stop") or inst.get("runtime_deleted") or inst.get("cleanup_claim_token"):
+            continue
+        if inst.get("provider", provider) != provider:
+            continue
+        if account_id and inst.get("account_id") != account_id:
+            continue
+        if target_spec is None:
+            return True
+        actual = inst.get("runtime_spec_reported") or inst.get("runtime_spec_requested")
+        if not isinstance(actual, dict):
+            continue
+        try:
+            if compare_specs(dict(actual), dict(target_spec), order_table) in {"equal", "higher"}:
+                return True
+        except ValueError:
+            continue
+    return False
 
 
 def _validate_allocation(repo, user, policy: dict) -> dict:
@@ -278,6 +325,51 @@ def _admit_job(
                 422,
             )
     policy["resolved_compute_spec"] = requested_spec.get("key") if requested_spec else None
+    if policy["provider"] == "colab" and not policy.get("instance_id"):
+        from .gpu.account_health import (
+            account_allows_allocation_spec,
+            account_error,
+            normalize_allocation_key,
+        )
+
+        resolved_spec = policy.get("resolved_compute_spec")
+        reuse_baseline = (
+            workflow["manifest"].get("compute_spec")
+            if creation and isinstance(workflow["manifest"].get("compute_spec"), dict)
+            else resolved_spec
+        )
+        can_reuse_existing = policy.get("reuse_action") not in {"new", "replace"}
+        if not user_auto_account and policy.get("account_id"):
+            acct_row = repo.get("accounts", policy["account_id"], user["id"])
+            if acct_row and resolved_spec and not account_allows_allocation_spec(acct_row, resolved_spec):
+                if not (
+                    can_reuse_existing
+                    and _has_reusable_creation_instance(
+                        repo, user["id"], "colab", policy["account_id"], reuse_baseline, order_table
+                    )
+                ):
+                    raise account_error(
+                        "ACCOUNT_SPEC_ALLOCATION_DISABLED",
+                        account_alias=acct_row.get("alias"),
+                        spec=resolved_spec,
+                    )
+        else:
+            usable, _ = _eligible_colab_accounts(repo, user["id"])
+            if usable and resolved_spec:
+                spec_usable = [row for row in usable if account_allows_allocation_spec(row, resolved_spec)]
+                if not spec_usable:
+                    if not (
+                        can_reuse_existing
+                        and _has_reusable_creation_instance(
+                            repo, user["id"], "colab", None, reuse_baseline, order_table
+                        )
+                    ):
+                        spec_label = normalize_allocation_key(resolved_spec) or "所选算力"
+                        raise APIError(
+                            "ACCOUNT_SPEC_ALLOCATION_DISABLED",
+                            f"当前没有允许分配 {spec_label} 的可用 Google 账号，请在账号设置中开启",
+                            409,
+                        )
     from .gpu.account_selection import DEFAULT_GPU_STRATEGY, normalize_strategy
 
     account_strategy = (

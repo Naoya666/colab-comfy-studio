@@ -117,9 +117,10 @@ def select_verified_account(repo, job):
     owner = job["owner_id"]
     project = job.get("project_id")
     pinned = job.get("requested_account_id")
+    job_spec = job.get("requested_spec")
     if pinned:
         return pinned, verify_live(repo, owner, pinned)
-    rows, _ = _eligible_colab_accounts(repo, owner, project_id=project)
+    rows, _ = _eligible_colab_accounts(repo, owner, project_id=project, requested_spec=job_spec)
     results = eligibility(repo, owner, rows)
     retry = job.get("allocation_retry") or {}
     excluded = retry.get("excluded_accounts") or {}

@@ -178,10 +178,15 @@ def _select_colab_account(
     guard = CuGuardService(repo, clock)
     guard_state = guard.state(owner, fail_closed_on_sample_error=True)
 
+    from .account_health import account_allows_allocation_spec
+
     if requested_account_id:
         target = next((a for a in all_accounts if _account_key(a) == requested_account_id), None)
         if target is None:
             raise ModelError("指定的下载专用账号不可用或已停用，请在模型库设置中检查")
+        if not account_allows_allocation_spec(target, "CPU"):
+            alias = target.get("alias") or requested_account_id
+            raise ModelError(f"指定的下载专用账号「{alias}」未允许分配 CPU，请在账号设置中开启")
         if require_live_colab_creds and connected_ids and requested_account_id not in connected_ids:
             raise ModelError("指定的下载专用账号尚未完成 Colab 授权，请先在设置页授权 Colab")
         if require_live_colab_creds and not connected_ids:
@@ -196,6 +201,10 @@ def _select_colab_account(
         raise ModelError("没有已完成 Colab 授权的可用账号，请先在设置页授权 Colab")
     if not candidates:
         candidates = all_accounts
+
+    candidates = [a for a in candidates if account_allows_allocation_spec(a, "CPU")]
+    if not candidates:
+        raise ModelError("当前没有允许分配 CPU 的可用 Google 账号，无法拉起 Colab CPU 实例")
 
     keys = [_account_key(a) for a in candidates]
     eligible = set(_filter_cu_eligible(guard, guard_state, keys))

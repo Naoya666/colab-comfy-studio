@@ -69,6 +69,7 @@ import {
   type AccountSelectionStrategy,
 } from '../lib/account-selection';
 import { AccountSelectOptions } from '../components/AccountSelectOptions';
+import { accountAllocationDisabledReason, accountAllowsAllocationSpec } from '../lib/account-allocations';
 import { useSmartPoll } from '../lib/smart-poll';
 import styles from '../gpu.module.css';
 
@@ -377,7 +378,9 @@ export function NativeComfyPage({ usage, accounts, accountsLoaded, instances, de
   const timeoutsInitialized = useRef(Boolean(initialPrefs.storage && initialPrefs.idleMinutes && initialPrefs.runtimeMinutes));
   const isSsh = status?.connection_mode === 'native_ssh';
   const sshEligibility = status?.native_ssh_account_eligibility;
-  const selectableAccounts = eligibleAccounts.filter(item => !isSsh || sshEligibility?.[item.account_id]?.eligible);
+  const selectableAccounts = eligibleAccounts.filter(
+    item => (!isSsh || sshEligibility?.[item.account_id]?.eligible) && accountAllowsAllocationSpec(item, spec),
+  );
   const activeMode = status?.active_connection_mode || status?.connection_mode;
   const showAutoStrategies = shouldShowAutoStrategies(selectableAccounts.length);
   const effectiveAccount = account || (!showAutoStrategies && selectableAccounts.length === 1 ? selectableAccounts[0].account_id : '');
@@ -1272,11 +1275,18 @@ export function NativeComfyPage({ usage, accounts, accountsLoaded, instances, de
             }}
           >
             <AccountSelectOptions
-              accounts={(isSsh ? accounts.filter(a => !a.archived) : eligibleAccounts).map(a => ({
-                ...a, keyId: a.account_id,
-                disabled: isSsh && !sshEligibility?.[a.account_id]?.eligible,
-                statusSuffix: isSsh ? nativeAccountReason(sshEligibility?.[a.account_id]?.reason_code) : undefined,
-              }))}
+              accounts={(isSsh ? accounts.filter(a => !a.archived) : eligibleAccounts).map(a => {
+                const sshDisabled = isSsh && !sshEligibility?.[a.account_id]?.eligible;
+                const specReason = accountAllocationDisabledReason(a, spec);
+                return {
+                  ...a,
+                  keyId: a.account_id,
+                  disabled: sshDisabled || Boolean(specReason),
+                  statusSuffix: sshDisabled
+                    ? nativeAccountReason(sshEligibility?.[a.account_id]?.reason_code)
+                    : specReason,
+                };
+              })}
               eligibleCount={selectableAccounts.length}
               selectedAccountId={effectiveAccount || null}
               selectedStrategy={accountStrategy}

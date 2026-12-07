@@ -569,7 +569,7 @@ export function CreatePanel({
                 ]}
               />
               <RuntimeSelection value={runtimeChoice} accounts={accounts} balances={usage?.accounts} instances={instances} provider={runtime}
-                onChange={onRuntimeChoiceChange} />
+                targetSpec={effectiveComputeSpec} onChange={onRuntimeChoiceChange} />
               {gpuSelection}
               {batchMode === 'retain' && <p className="muted small">保留机器会继续产生 CU；本站只承诺保留到设定截止，Google 仍可能提前回收。</p>}
               {runtime === 'colab' && (
