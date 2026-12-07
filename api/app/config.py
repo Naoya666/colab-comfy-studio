@@ -63,6 +63,8 @@ class Settings(BaseSettings):
     native_comfy_max_runtime_minutes: int = Field(default=720, ge=1)
     native_comfy_cache_max_age_minutes: int = Field(default=60, ge=1, le=153722867)
     native_comfy_cache_gb: int = Field(default=20, ge=1, le=2**31 - 1)
+    native_comfy_local_auto_cleanup: bool = True
+    native_comfy_local_min_free_gb: int = Field(default=20, ge=5, le=500)
     native_comfy_max_upload_mb: int = Field(default=2048, ge=1)
     gpu_auto_recovery_enabled: bool = False
     gpu_auto_recovery_max_rounds: int = Field(default=3, ge=1, le=10)

@@ -14,6 +14,7 @@ from fastapi import APIRouter, Body, Depends, Query, Request
 from . import native_api, native_model_api
 from .api_access import build_access_urls, get_or_create_path_code, peek_path_code, reset_path_code
 from .common import APIError, admin, current_user, ok
+from .config import settings
 from .gpu import (
     allocation_retry,
     native,
@@ -880,6 +881,10 @@ async def status(request: Request, user=Depends(current_user)):
                "timeouts": native.timeout_options(), "model_storage_defaults": native.model_storage_defaults(),
                "model_storage_known": not lease or bool(lease.get("native_model_storage")),
                "model_storage": model_storage, "disk": disk,
+               "local_storage_policy": {
+                   "auto_cleanup_enabled": bool(settings.native_comfy_local_auto_cleanup),
+                   "min_free_gb": int(settings.native_comfy_local_min_free_gb),
+               },
                "ready": resolved_ready, "instance_id": lease.get("instance_id") if lease else None,
                "job_id": job["id"] if job else None, "state": resolved_state,
                "stage": (job or {}).get("stage"), "gpu_reported": gpu_reported,
@@ -1090,6 +1095,62 @@ async def prepare_models(body: dict, request: Request, user=Depends(current_user
             except Exception:
                 pass
         return ok(result, request, 202)
+    finally:
+        await asyncio.to_thread(native.update_write, repo, lease, write_id, finished=True)
+
+
+@router.get("/storage")
+async def local_storage_overview(request: Request, user=Depends(current_user)):
+    repo, lease = await asyncio.to_thread(_local_lease, request, user["id"])
+    base, auth = await native.backend_async(repo, user["id"], lease, request.app)
+    async with _http_client(request.app) as client:
+        result = await native_model_api.rpc(
+            client,
+            "GET",
+            base,
+            native_model_api.headers(base, auth, lease, repo=repo),
+            "/storage",
+            timeout=30,
+        )
+    response = ok(result, request)
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+@router.post("/storage/cleanup")
+async def cleanup_local_storage(body: dict, request: Request, user=Depends(current_user)):
+    if not isinstance(body, dict):
+        raise APIError("NATIVE_STORAGE_INPUT", "请求体必须是有效的 JSON 对象", 422)
+    allowed = {
+        "models",
+        "allow_wild",
+        "evict_recoverable_lru",
+        "clean_partials",
+        "clean_comfy_temp",
+        "clean_hf_cache",
+        "unload_models_after",
+    }
+    unknown = set(body) - allowed
+    if unknown:
+        raise APIError("NATIVE_STORAGE_INPUT", "包含不支持的清理参数", 422)
+    repo, lease = await asyncio.to_thread(_local_lease, request, user["id"])
+    write_id = uuid4().hex
+    await asyncio.to_thread(native.begin_write, repo, lease, write_id=write_id)
+    try:
+        base, auth = await native.backend_async(repo, user["id"], lease, request.app)
+        async with _http_client(request.app) as client:
+            result = await native_model_api.rpc(
+                client,
+                "POST",
+                base,
+                native_model_api.headers(base, auth, lease, repo=repo),
+                "/cleanup",
+                body=body,
+                timeout=60,
+            )
+        response = ok(result, request)
+        response.headers["Cache-Control"] = "no-store"
+        return response
     finally:
         await asyncio.to_thread(native.update_write, repo, lease, write_id, finished=True)
 

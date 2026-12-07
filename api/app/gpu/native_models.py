@@ -53,7 +53,12 @@ except ImportError:  # The bootstrap ships standalone modules to Colab.
     )
 
 RESERVE = 5 * 1024**3
+DEFAULT_LOCAL_AUTO_CLEANUP = True
+DEFAULT_LOCAL_MIN_FREE_GB = 20
+MIN_LOCAL_FREE_GB = 5
+MAX_LOCAL_FREE_GB = 500
 CHUNK = 1024**2
+_HF_SAFE_CACHE_SUBDIRS = ("hub", "xet", "assets", "diffusers", "transformers")
 MAX_WORKFLOW_FILE_BYTES = 16 * 1024**2
 MAX_WORKFLOW_LIST_ITEMS = 500
 WORKFLOW_SOURCES = {
@@ -77,6 +82,28 @@ def _normalize_download_priority(value):
         if cleaned in _VALID_DOWNLOAD_PRIORITIES:
             return cleaned
     return DOWNLOAD_PRIORITY_DRIVE_FIRST
+
+
+def _parse_bool(value, default: bool) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        lowered = value.strip().lower()
+        if lowered in {"1", "true", "yes", "on"}:
+            return True
+        if lowered in {"0", "false", "no", "off"}:
+            return False
+    return default
+
+
+def _parse_min_free_gb(value, default: int = DEFAULT_LOCAL_MIN_FREE_GB) -> int:
+    if isinstance(value, bool):
+        return default
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return default
+    return max(MIN_LOCAL_FREE_GB, min(MAX_LOCAL_FREE_GB, parsed))
 
 
 class WorkflowConflictError(ModelError):
@@ -251,7 +278,19 @@ class DiskSpaceError(ModelError):
 
 
 class LocalModels:
-    def __init__(self, root, model_dir, config, *, http=None, node_types=None):
+    def __init__(
+        self,
+        root,
+        model_dir,
+        config,
+        *,
+        http=None,
+        node_types=None,
+        queue_provider=None,
+        unload_fn=None,
+        temp_dir=None,
+        hf_cache_dir=None,
+    ):
         self.root, self.model_dir = root, model_dir
         self.config = config
         self.node_types = node_types
@@ -259,8 +298,16 @@ class LocalModels:
         self.tokens = config.get("tokens", {})
         self.drive_auth = config.get("drive_auth", {})
         self.download_priority = _normalize_download_priority(config.get("download_priority"))
+        self.auto_cleanup_enabled = _parse_bool(config.get("local_auto_cleanup"), DEFAULT_LOCAL_AUTO_CLEANUP)
+        self.min_free_gb = _parse_min_free_gb(config.get("local_min_free_gb"), DEFAULT_LOCAL_MIN_FREE_GB)
+        raw_min_free_bytes = config.get("local_min_free_bytes")
+        if isinstance(raw_min_free_bytes, int) and not isinstance(raw_min_free_bytes, bool) and raw_min_free_bytes >= 0:
+            self.min_free_bytes = raw_min_free_bytes
+        else:
+            self.min_free_bytes = self.min_free_gb * 1024**3
         self.client = http or httpx.Client(timeout=45, trust_env=False, follow_redirects=False)
         self._state_lock = threading.Lock()
+        self._evict_lock = threading.Lock()
         self.drive_tokens = {}
         self.partials = root / "model-transfers"
         self.partials.mkdir(mode=0o700, exist_ok=True)
@@ -272,6 +319,14 @@ class LocalModels:
         self.current_rows = {}
         self.inflight = {}
         self._reserved_bytes: dict[Path, int] = {}
+        self._protected_batches: dict[int, set[Path]] = {}
+        self._handoff_paths: dict[str, set[Path]] = {}
+        self._job_evictions: dict[int, list[dict]] = {}
+        self._queue_provider = queue_provider
+        self._unload_fn = unload_fn
+        self._temp_dir = Path(temp_dir) if temp_dir is not None else (self.model_dir.parent / "temp")
+        self._hf_cache_dir = Path(hf_cache_dir) if hf_cache_dir is not None else None
+        self._refresh_fn = None
         self._rw_loop = None
         self._rw_state = None
         self.handoffs = 0
@@ -967,22 +1022,681 @@ class LocalModels:
                 md5.update(block)
         return sha.hexdigest(), md5.hexdigest()
 
-    def ensure_space(self, needed, *, scratch: Path | None = None):
+    def _resolve_model_candidates(self, category: str, name: str) -> list[Path]:
+        """Return candidate paths (canonical + legacy alias directories) for a category/name."""
+        cat = category_for(category)
+        dmap = deps.directories()
+        if cat not in dmap:
+            return []
+        directories = [dmap[cat], *(alias for alias, canonical in ALIASES.items() if canonical == cat)]
+        out: list[Path] = []
+        seen: set[Path] = set()
+        for directory in directories:
+            try:
+                candidate = self.target(cat, name, directory=directory)
+            except ModelError:
+                continue
+            if candidate not in seen:
+                seen.add(candidate)
+                out.append(candidate)
+        return out
+
+    def _existing_model_path(self, category: str, name: str) -> Path | None:
+        for candidate in self._resolve_model_candidates(category, name):
+            try:
+                if candidate.is_file() and not candidate.is_symlink():
+                    return candidate
+            except OSError:
+                continue
+        return None
+
+    def _query_comfy_queue(self) -> tuple[list, list, bool]:
+        """Return (queue_running, queue_pending, known)."""
+        if self._queue_provider is None:
+            return [], [], True
+        try:
+            raw = self._queue_provider()
+        except Exception:
+            return [], [], False
+        if isinstance(raw, tuple) and len(raw) == 2:
+            running, pending = raw
+            return (list(running) if isinstance(running, (list, tuple)) else [],
+                    list(pending) if isinstance(pending, (list, tuple)) else [], True)
+        if isinstance(raw, dict):
+            running = raw.get("queue_running")
+            pending = raw.get("queue_pending")
+            return (list(running) if isinstance(running, (list, tuple)) else [],
+                    list(pending) if isinstance(pending, (list, tuple)) else [], True)
+        return [], [], False
+
+    def _active_model_paths(self, extra_protected: set[Path] | None = None) -> tuple[set[Path], int, int, bool]:
+        """Return (protected_paths, queue_running_count, queue_pending_count, queue_known)."""
+        protected: set[Path] = set(extra_protected or ())
+        with self._state_lock:
+            for batch in self._protected_batches.values():
+                protected.update(batch)
+            protected.update(self.inflight.keys())
+            for paths in self._handoff_paths.values():
+                protected.update(paths)
+        running, pending, queue_known = self._query_comfy_queue()
+        for entry in (*running, *pending):
+            prompt_graph = None
+            if isinstance(entry, (list, tuple)) and len(entry) >= 3 and isinstance(entry[2], dict):
+                prompt_graph = entry[2]
+            elif isinstance(entry, dict) and isinstance(entry.get("prompt"), dict):
+                prompt_graph = entry["prompt"]
+            if not prompt_graph:
+                continue
+            try:
+                for dep in dependencies({"prompt": prompt_graph}, [], node_types=self.node_types):
+                    for candidate in self._resolve_model_candidates(dep["category"], dep["name"]):
+                        protected.add(candidate)
+            except Exception:
+                continue
+        return protected, len(running), len(pending), queue_known
+
+    def _inflight_partial_names(self) -> set[str]:
+        with self._state_lock:
+            names = {hashlib.sha256(str(path).encode()).hexdigest() + ".partial" for path in self.inflight.keys()}
+            for scratch in self._reserved_bytes.keys():
+                names.add(scratch.name)
+            return names
+
+    def _list_orphan_partials(self) -> list[tuple[Path, int]]:
+        active_names = self._inflight_partial_names()
+        items: list[tuple[Path, int]] = []
+        if not self.partials.is_dir() or self.partials.is_symlink():
+            return items
+        try:
+            for entry in sorted(self.partials.iterdir(), key=lambda p: p.name):
+                if not entry.name.endswith(".partial") or entry.name in active_names or entry.is_symlink():
+                    continue
+                try:
+                    stat = entry.stat()
+                    if entry.is_file():
+                        items.append((entry, stat.st_size))
+                except OSError:
+                    continue
+        except OSError:
+            pass
+        return items
+
+    def _clean_orphan_partials(self) -> tuple[int, int]:
+        deleted = 0
+        freed = 0
+        for path, size in self._list_orphan_partials():
+            try:
+                path.unlink()
+                deleted += 1
+                freed += size
+            except FileNotFoundError:
+                continue
+            except OSError:
+                continue
+        return deleted, freed
+
+    def _delete_model_file(self, target: Path, *, category: str | None = None, name: str | None = None) -> int:
+        if self.model_dir.is_symlink() or target.is_symlink():
+            raise ModelError("目标模型路径含软链接，拒绝删除")
+        resolved = target.resolve()
+        if resolved != target or not resolved.is_relative_to(self.model_dir):
+            raise ModelError("目标模型路径越界，拒绝删除")
+        if not target.is_file():
+            return 0
+        size = target.stat().st_size
+        rel_key = None
+        if category and name:
+            rel_key = f"{category_for(category)}/{name}"
+        else:
+            try:
+                split = _split_model_relpath(target.relative_to(self.model_dir).as_posix())
+                if split:
+                    rel_key = f"{split[0]}/{split[1]}"
+                    category = split[0]
+            except ValueError:
+                pass
+        target.unlink()
+        key = hashlib.sha256(str(target).encode()).hexdigest()
+        (self.partials / (key + ".json")).unlink(missing_ok=True)
+        with self._state_lock:
+            self.hashes.pop(target, None)
+            if rel_key:
+                self.usage_records.pop(rel_key, None)
+            if category and category_for(category) == "loras":
+                self.lora_generation += 1
+        self._save_hash_cache()
+        if self._refresh_fn is not None:
+            try:
+                self._refresh_fn()
+            except Exception:
+                pass
+        return size
+
+    def _resolve_hf_cache_root(self) -> Path | None:
+        if self._hf_cache_dir is not None:
+            return self._hf_cache_dir
+        hf_home = (os.environ.get("HF_HOME") or "").strip()
+        if hf_home:
+            return Path(hf_home)
+        hub_cache = (os.environ.get("HUGGINGFACE_HUB_CACHE") or "").strip()
+        if hub_cache:
+            p = Path(hub_cache)
+            return p.parent if p.name == "hub" else p
+        try:
+            return Path.home() / ".cache" / "huggingface"
+        except RuntimeError:
+            return None
+
+    def _hf_safe_cache_dirs(self) -> list[Path]:
+        root = self._resolve_hf_cache_root()
+        if root is None or not root.is_dir() or root.is_symlink():
+            return []
+        try:
+            resolved_root = root.resolve()
+        except OSError:
+            return []
+        dirs: list[Path] = []
+        for sub in _HF_SAFE_CACHE_SUBDIRS:
+            candidate = root / sub
+            try:
+                if candidate.is_dir() and not candidate.is_symlink() and candidate.resolve().is_relative_to(resolved_root):
+                    dirs.append(candidate)
+            except OSError:
+                continue
+        return dirs
+
+    @staticmethod
+    def _dir_stats(directory: Path) -> tuple[int, int]:
+        if not directory.is_dir() or directory.is_symlink():
+            return 0, 0
+        total_bytes = 0
+        file_count = 0
+        try:
+            for dirpath, dirnames, filenames in os.walk(directory, followlinks=False):
+                cur = Path(dirpath)
+                dirnames[:] = [d for d in dirnames if not (cur / d).is_symlink()]
+                for fname in filenames:
+                    fpath = cur / fname
+                    if fpath.is_symlink():
+                        continue
+                    try:
+                        st = fpath.stat()
+                        total_bytes += st.st_size
+                        file_count += 1
+                    except OSError:
+                        continue
+        except OSError:
+            pass
+        return total_bytes, file_count
+
+    @staticmethod
+    def _clear_directory_contents(directory: Path) -> tuple[int, int]:
+        """Remove regular files and subdirectories inside directory while keeping directory itself."""
+        if not directory.is_dir() or directory.is_symlink():
+            return 0, 0
+        try:
+            resolved_root = directory.resolve()
+        except OSError:
+            return 0, 0
+        deleted_files = 0
+        freed_bytes = 0
+        try:
+            for dirpath, dirnames, filenames in os.walk(directory, topdown=False, followlinks=False):
+                cur = Path(dirpath)
+                try:
+                    if cur.is_symlink() or not cur.resolve().is_relative_to(resolved_root):
+                        continue
+                except OSError:
+                    continue
+                for fname in filenames:
+                    fpath = cur / fname
+                    if fpath.is_symlink():
+                        continue
+                    try:
+                        size = fpath.stat().st_size
+                        fpath.unlink()
+                        deleted_files += 1
+                        freed_bytes += size
+                    except OSError:
+                        continue
+                for dname in dirnames:
+                    dpath = cur / dname
+                    if dpath.is_symlink():
+                        continue
+                    try:
+                        dpath.rmdir()
+                    except OSError:
+                        continue
+        except OSError:
+            pass
+        return deleted_files, freed_bytes
+
+    def _evict_recoverable_lru_locked(
+        self,
+        *,
+        deficit: int | None,
+        target_free: int | None,
+        other_reserved: int,
+        protected: set[Path],
+        evict_all: bool = False,
+    ) -> tuple[list[dict], int]:
+        inv = self.scan_inventory()
+        candidates = []
+        for item in inv.get("recoverable_models") or []:
+            path = self._existing_model_path(item["category"], item["name"])
+            if path is None or path in protected:
+                continue
+            candidates.append((item, path))
+        candidates.sort(
+            key=lambda pair: (
+                float(pair[0].get("last_used_at") or 0.0),
+                -int(pair[0].get("size") or 0),
+                pair[0]["category"],
+                pair[0]["name"],
+            )
+        )
+        evicted: list[dict] = []
+        freed_estimated = 0
+        for item, path in candidates:
+            if not evict_all:
+                if deficit is not None and freed_estimated >= deficit:
+                    break
+                if target_free is not None:
+                    try:
+                        if shutil.disk_usage(self.partials).free - other_reserved >= target_free:
+                            break
+                    except OSError:
+                        pass
+            try:
+                removed_bytes = self._delete_model_file(path, category=item["category"], name=item["name"])
+            except (ModelError, OSError):
+                continue
+            if removed_bytes <= 0:
+                continue
+            freed_estimated += removed_bytes
+            evicted.append({
+                "category": item["category"],
+                "name": item["name"],
+                "size": removed_bytes,
+                "last_used_at": item.get("last_used_at"),
+            })
+        if evicted:
+            try:
+                self.scan_inventory()
+            except Exception:
+                pass
+        return evicted, freed_estimated
+
+    def evict_for_space(
+        self,
+        needed: int,
+        *,
+        protected: set[Path] | None = None,
+        scratch: Path | None = None,
+        allow_evict: bool = True,
+    ) -> dict:
+        needed = max(0, int(needed))
+        hard_required = RESERVE + needed
+        target_free = max(RESERVE, self.min_free_bytes) + needed
+        with self._state_lock:
+            other_reserved = sum(
+                amount for path, amount in self._reserved_bytes.items() if path != scratch
+            )
+        free = shutil.disk_usage(self.partials).free
+        if not allow_evict or not self.auto_cleanup_enabled:
+            if free - other_reserved < hard_required:
+                raise DiskSpaceError()
+            return {"evicted": [], "freed_bytes": 0, "partials_deleted": 0, "unloaded_models": False}
+        if free - other_reserved >= target_free:
+            return {"evicted": [], "freed_bytes": 0, "partials_deleted": 0, "unloaded_models": False}
+
+        with self._evict_lock:
+            with self._state_lock:
+                other_reserved = sum(
+                    amount for path, amount in self._reserved_bytes.items() if path != scratch
+                )
+            free = shutil.disk_usage(self.partials).free
+            if free - other_reserved >= target_free:
+                return {"evicted": [], "freed_bytes": 0, "partials_deleted": 0, "unloaded_models": False}
+            deficit = target_free - (free - other_reserved)
+            partials_deleted, partials_freed = self._clean_orphan_partials()
+            freed_estimated = partials_freed
+            free_after = shutil.disk_usage(self.partials).free
+            evicted: list[dict] = []
+            unloaded = False
+            if freed_estimated < deficit and free_after - other_reserved < target_free:
+                active_protected, running_count, _, queue_known = self._active_model_paths(protected)
+                remaining_deficit = max(0, deficit - freed_estimated)
+                evicted, models_freed = self._evict_recoverable_lru_locked(
+                    deficit=remaining_deficit,
+                    target_free=target_free,
+                    other_reserved=other_reserved,
+                    protected=active_protected,
+                )
+                freed_estimated += models_freed
+                free_after = shutil.disk_usage(self.partials).free
+                if (
+                    evicted
+                    and free_after - other_reserved < hard_required
+                    and queue_known
+                    and running_count == 0
+                    and self._unload_fn is not None
+                ):
+                    try:
+                        self._unload_fn()
+                        unloaded = True
+                        time.sleep(0.2)
+                        free_after = shutil.disk_usage(self.partials).free
+                    except Exception:
+                        LOG.warning("Failed to unload ComfyUI models after auto-eviction", exc_info=True)
+            if evicted or partials_deleted:
+                LOG.info(
+                    "local auto-cleanup evicted=%d partials=%d freed_estimated=%d free_after=%d target_free=%d unloaded=%s",
+                    len(evicted),
+                    partials_deleted,
+                    freed_estimated,
+                    free_after,
+                    target_free,
+                    unloaded,
+                )
+            if free_after - other_reserved < hard_required:
+                raise DiskSpaceError()
+            return {
+                "evicted": evicted,
+                "freed_bytes": freed_estimated,
+                "partials_deleted": partials_deleted,
+                "unloaded_models": unloaded,
+            }
+
+    def storage_overview(self) -> dict:
+        inv = self.scan_inventory()
+        active_protected, running_count, pending_count, queue_known = self._active_model_paths()
+        du = shutil.disk_usage(self.partials)
+        recoverable_rows = []
+        recoverable_bytes = 0
+        for item in inv.get("recoverable_models") or []:
+            path = self._existing_model_path(item["category"], item["name"])
+            if path is None:
+                continue
+            try:
+                size = path.stat().st_size
+            except OSError:
+                continue
+            recoverable_bytes += size
+            recoverable_rows.append({
+                "category": item["category"],
+                "name": item["name"],
+                "size": size,
+                "last_used_at": item.get("last_used_at"),
+                "active": path in active_protected,
+                "drive_backed": bool(item.get("drive_file_id")),
+                "source_backed": bool(item.get("source")),
+            })
+
+        wild_rows = []
+        wild_bytes = 0
+        for rel_key in inv.get("wild_models") or []:
+            split = _split_model_relpath(rel_key)
+            if not split:
+                continue
+            cat, name = split
+            path = self._existing_model_path(cat, name)
+            if path is None:
+                continue
+            try:
+                st = path.stat()
+            except OSError:
+                continue
+            wild_bytes += st.st_size
+            wild_rows.append({
+                "category": cat,
+                "name": name,
+                "size": st.st_size,
+                "last_used_at": round(st.st_mtime, 3),
+                "active": path in active_protected,
+            })
+
+        partials = self._list_orphan_partials()
+        partials_bytes = sum(size for _, size in partials)
+        temp_bytes, temp_count = self._dir_stats(self._temp_dir)
+        hf_bytes = 0
+        hf_count = 0
+        for hf_dir in self._hf_safe_cache_dirs():
+            b, c = self._dir_stats(hf_dir)
+            hf_bytes += b
+            hf_count += c
+
+        return {
+            "disk": {
+                "total_bytes": int(du.total),
+                "used_bytes": int(du.used),
+                "free_bytes": int(du.free),
+                "reserve_bytes": RESERVE,
+                "auto_cleanup_enabled": self.auto_cleanup_enabled,
+                "min_free_gb": self.min_free_gb,
+                "min_free_bytes": self.min_free_bytes,
+            },
+            "summary": {
+                "recoverable_models_bytes": recoverable_bytes,
+                "recoverable_models_count": len(recoverable_rows),
+                "wild_models_bytes": wild_bytes,
+                "wild_models_count": len(wild_rows),
+                "partial_transfers_bytes": partials_bytes,
+                "partial_transfers_count": len(partials),
+                "comfy_temp_bytes": temp_bytes,
+                "comfy_temp_count": temp_count,
+                "hf_cache_bytes": hf_bytes,
+                "hf_cache_count": hf_count,
+            },
+            "recoverable_models": recoverable_rows,
+            "wild_models": wild_rows,
+            "comfy_queue_busy": running_count > 0 or pending_count > 0,
+            "comfy_queue_running": running_count,
+            "comfy_queue_pending": pending_count,
+            "comfy_queue_known": queue_known,
+        }
+
+    def cleanup_storage(self, payload: dict) -> dict:
+        if not isinstance(payload, dict):
+            raise ModelError("清理请求必须是有效的 JSON 对象")
+        raw_models = payload.get("models")
+        if raw_models is not None and (not isinstance(raw_models, list) or len(raw_models) > 256):
+            raise ModelError("models 必须是至多 256 项的数组")
+        allow_wild = payload.get("allow_wild") is True
+        clean_partials = payload.get("clean_partials") is True
+        clean_comfy_temp = payload.get("clean_comfy_temp") is True
+        clean_hf_cache = payload.get("clean_hf_cache") is True
+        unload_after = payload.get("unload_models_after") is True
+        evict_lru = payload.get("evict_recoverable_lru")
+        if evict_lru is not None and not isinstance(evict_lru, dict):
+            raise ModelError("evict_recoverable_lru 必须是 JSON 对象")
+        if not any((raw_models, evict_lru, clean_partials, clean_comfy_temp, clean_hf_cache)):
+            raise ModelError("请至少选择一项需要清理的内容")
+
+        with self._evict_lock:
+            disk_free_before = int(shutil.disk_usage(self.partials).free)
+            with self._state_lock:
+                other_reserved = sum(self._reserved_bytes.values())
+            active_protected, running_count, _, queue_known = self._active_model_paths()
+            deleted_models: list[dict] = []
+            skipped_active: list[dict] = []
+            warnings: list[str] = []
+            freed_estimated = 0
+            partials_deleted = 0
+            temp_deleted = 0
+            hf_deleted = 0
+
+            if raw_models:
+                inv = self.scan_inventory()
+                wild_set = set(inv.get("wild_models") or [])
+                requested: list[tuple[str, str, Path, bool]] = []
+                seen_paths: set[Path] = set()
+                for entry in raw_models:
+                    if not isinstance(entry, dict) or not entry.get("category") or not entry.get("name"):
+                        raise ModelError("每个待删除模型必须提供 category 与 name")
+                    cat = category_for(str(entry["category"]))
+                    name = relative_path(str(entry["name"]))
+                    path = self._existing_model_path(cat, name)
+                    if path is None or path in seen_paths:
+                        continue
+                    seen_paths.add(path)
+                    is_wild = f"{cat}/{name}" in wild_set
+                    if is_wild and not allow_wild:
+                        raise ModelError(f"模型 {cat}/{name} 未登记在模型库（野模型），删除后无法自动恢复，请勾选确认后重试")
+                    requested.append((cat, name, path, is_wild))
+
+                for cat, name, path, is_wild in requested:
+                    if path in active_protected:
+                        skipped_active.append({"category": cat, "name": name, "reason": "正在下载或被当前任务占用"})
+                        continue
+                    removed = self._delete_model_file(path, category=cat, name=name)
+                    if removed > 0:
+                        freed_estimated += removed
+                        deleted_models.append({"category": cat, "name": name, "size": removed, "wild": is_wild})
+
+            if clean_partials:
+                partials_deleted, p_freed = self._clean_orphan_partials()
+                freed_estimated += p_freed
+
+            if clean_comfy_temp:
+                if running_count > 0 or not queue_known:
+                    warnings.append("ComfyUI 存在运行中任务（或队列状态未知），已跳过 temp 临时目录清理")
+                else:
+                    temp_deleted, t_freed = self._clear_directory_contents(self._temp_dir)
+                    freed_estimated += t_freed
+
+            if clean_hf_cache:
+                for hf_dir in self._hf_safe_cache_dirs():
+                    cnt, h_freed = self._clear_directory_contents(hf_dir)
+                    hf_deleted += cnt
+                    freed_estimated += h_freed
+
+            if evict_lru is not None:
+                evict_all = evict_lru.get("all") is True
+                target_free = None
+                deficit = None
+                if not evict_all:
+                    raw_gb = evict_lru.get("target_free_gb")
+                    if raw_gb is None:
+                        target_gb = float(self.min_free_gb)
+                    else:
+                        if isinstance(raw_gb, bool):
+                            raise ModelError("target_free_gb 必须是数字")
+                        try:
+                            target_gb = float(raw_gb)
+                        except (TypeError, ValueError):
+                            raise ModelError("target_free_gb 必须是数字") from None
+                        if target_gb <= 0 or target_gb > 1000:
+                            raise ModelError("target_free_gb 必须在 (0, 1000] 之间")
+                    target_free = int(target_gb * 1024**3)
+                    cur_free = int(shutil.disk_usage(self.partials).free)
+                    deficit = max(0, target_free - (cur_free - other_reserved))
+                if evict_all or (deficit is not None and deficit > 0):
+                    evicted_rows, lru_freed = self._evict_recoverable_lru_locked(
+                        deficit=deficit,
+                        target_free=target_free,
+                        other_reserved=other_reserved,
+                        protected=active_protected,
+                        evict_all=evict_all,
+                    )
+                    for row in evicted_rows:
+                        deleted_models.append({**row, "wild": False})
+                    freed_estimated += lru_freed
+
+            unloaded_models = False
+            if unload_after and deleted_models and self._unload_fn is not None:
+                if running_count > 0 or not queue_known:
+                    warnings.append("ComfyUI 存在运行中任务，已跳过显存卸载；若空间未立即释放请待任务结束后点击「释放显存与节点缓存」")
+                else:
+                    try:
+                        self._unload_fn()
+                        unloaded_models = True
+                        time.sleep(0.2)
+                    except Exception:
+                        warnings.append("释放 ComfyUI 显存缓存失败，若空间未立即回收请手动释放显存缓存")
+
+            if deleted_models:
+                try:
+                    self.scan_inventory()
+                except Exception:
+                    pass
+
+            disk_free_after = int(shutil.disk_usage(self.partials).free)
+            overview = self.storage_overview()
+            return {
+                "deleted_models": deleted_models,
+                "deleted_models_count": len(deleted_models),
+                "partials_deleted": partials_deleted,
+                "temp_files_deleted": temp_deleted,
+                "hf_cache_files_deleted": hf_deleted,
+                "freed_bytes_estimated": freed_estimated,
+                "disk_free_before": disk_free_before,
+                "disk_free_after": disk_free_after,
+                "skipped_active": skipped_active,
+                "unloaded_models": unloaded_models,
+                "warnings": warnings,
+                "storage": overview,
+            }
+
+    def ensure_space(
+        self,
+        needed,
+        *,
+        scratch: Path | None = None,
+        allow_evict: bool = True,
+        protected: set[Path] | None = None,
+        evictions_out: list[dict] | None = None,
+    ):
+        needed = max(0, int(needed))
+        hard_required = RESERVE + needed
+        soft_required = max(RESERVE, self.min_free_bytes) + needed if (allow_evict and self.auto_cleanup_enabled) else hard_required
         with self._state_lock:
             other_reserved = sum(
                 amount for path, amount in self._reserved_bytes.items() if path != scratch
             )
             free = shutil.disk_usage(self.partials).free
-            if free - other_reserved < RESERVE + needed:
+            if free - other_reserved >= soft_required:
+                if scratch is not None:
+                    self._reserved_bytes[scratch] = needed
+                return
+            if not allow_evict or not self.auto_cleanup_enabled:
+                raise DiskSpaceError()
+
+        evict_result = self.evict_for_space(
+            needed,
+            protected=protected,
+            scratch=scratch,
+            allow_evict=True,
+        )
+        if evictions_out is not None and evict_result["evicted"]:
+            evictions_out.extend(evict_result["evicted"])
+        with self._state_lock:
+            other_reserved = sum(
+                amount for path, amount in self._reserved_bytes.items() if path != scratch
+            )
+            free = shutil.disk_usage(self.partials).free
+            if free - other_reserved < hard_required:
                 raise DiskSpaceError()
             if scratch is not None:
-                self._reserved_bytes[scratch] = max(0, int(needed))
+                self._reserved_bytes[scratch] = needed
 
     def _release_reserved(self, scratch: Path) -> None:
         with self._state_lock:
             self._reserved_bytes.pop(scratch, None)
 
-    def transfer(self, url, target, plan, update, *, drive_token=None, persist_provenance=False):
+    def transfer(
+        self,
+        url,
+        target,
+        plan,
+        update,
+        *,
+        drive_token=None,
+        persist_provenance=False,
+        allow_evict=True,
+        protected: set[Path] | None = None,
+        evictions_out: list[dict] | None = None,
+    ):
         key = hashlib.sha256(str(target).encode()).hexdigest()
         scratch = self.partials / (key + ".partial")
         # Restart only within a transfer unless we can prove the partial's identity.
@@ -995,7 +1709,13 @@ class LocalModels:
         md5_hasher = hashlib.md5(usedforsecurity=False)
         hasher_aligned = True
         try:
-            self.ensure_space(total or CHUNK, scratch=scratch)
+            self.ensure_space(
+                total or CHUNK,
+                scratch=scratch,
+                allow_evict=allow_evict,
+                protected=protected,
+                evictions_out=evictions_out,
+            )
             deadline = time.monotonic() + 3600
             for attempt in range(3):
                 offset = written if etag else 0
@@ -1037,7 +1757,13 @@ class LocalModels:
                         resource = current_resource
                         if offset == 0:
                             scratch.unlink(missing_ok=True)
-                        self.ensure_space(total - offset, scratch=scratch)
+                        self.ensure_space(
+                            total - offset,
+                            scratch=scratch,
+                            allow_evict=allow_evict,
+                            protected=protected,
+                            evictions_out=evictions_out,
+                        )
                         next_space_check = written + 32 * CHUNK
                         with scratch.open("ab" if offset else "wb") as output:
                             for chunk in response.iter_raw(CHUNK):
@@ -1046,7 +1772,13 @@ class LocalModels:
                                 if written + len(chunk) > total:
                                     raise ModelError("下载内容超过声明的文件大小")
                                 if written >= next_space_check:
-                                    self.ensure_space(max(len(chunk), total - written), scratch=scratch)
+                                    self.ensure_space(
+                                        max(len(chunk), total - written),
+                                        scratch=scratch,
+                                        allow_evict=allow_evict,
+                                        protected=protected,
+                                        evictions_out=evictions_out,
+                                    )
                                     next_space_check = written + 32 * CHUNK
                                 output.write(chunk)
                                 if hasher_aligned:
@@ -1153,7 +1885,7 @@ class LocalModels:
                     pass
         raise ModelError("无法校验来源文件格式；请检查下载地址或提供经验证的 SHA-256")
 
-    def prepare_one(self, target, plan, status):
+    def prepare_one(self, target, plan, status, *, allow_evict=True, protected=None, evictions_out=None):
         started = time.monotonic()
         update = status.update
         try:
@@ -1200,6 +1932,9 @@ class LocalModels:
                     update,
                     drive_token=token,
                     persist_provenance=bool(plan["url"] and not plan["sha256"]),
+                    allow_evict=allow_evict,
+                    protected=protected,
+                    evictions_out=evictions_out,
                 )
                 update(state="ready", integrity="sha256" if drive_plan["sha256"] else "drive_md5")
                 self._record_model_used(target, drive_plan)
@@ -1211,7 +1946,15 @@ class LocalModels:
                 if is_controlled_upscale_extension(target.name):
                     validate_controlled_upscale_source(url, source=plan.get("source_kind"))
                 update(state="downloading", source="external", host=urlsplit(url).hostname)
-                self.transfer(https_url(url), target, plan, update)
+                self.transfer(
+                    https_url(url),
+                    target,
+                    plan,
+                    update,
+                    allow_evict=allow_evict,
+                    protected=protected,
+                    evictions_out=evictions_out,
+                )
                 update(state="ready", integrity="sha256" if plan["sha256"] else ("drive_md5" if plan["md5"] else "transport"))
                 self._record_model_used(target, plan)
                 return True
@@ -1293,28 +2036,63 @@ class LocalModels:
                     status.update(state="failed", error=str(exc))
             # Start largest model weights first so multi-GB downloads overlap with smaller CLIP/VAE weights.
             planned.sort(key=lambda item: -(int(item[2].get("size") or 0)))
-            for status, target, plan, identity in planned:
-                try:
-                    current = self.inflight.get(target)
-                    if current and current[0] != identity:
-                        raise ModelError("该路径正在准备另一版本，请等候并核对模型身份")
-                    if not current:
-                        task = asyncio.get_running_loop().run_in_executor(self.executor, self.prepare_one, target, plan, status)
-                        self.inflight[target] = (identity, task, status)
-                        task.add_done_callback(lambda _, path=target: self.inflight.pop(path, None))
-                        lock_hold.track(task)
-                        current = self.inflight[target]
-                    else:
-                        lock_hold.track(current[1])
-                    tasks.append((current[1], status, current[2]))
-                except ModelError as exc:
-                    status.update(state="failed", error=str(exc))
-            self.current_rows[asyncio.current_task()] = rows, tasks
+            batch_targets = {target for _, target, _, _ in planned}
+            current_task = asyncio.current_task()
+            batch_key = id(current_task)
+            evictions: list[dict] = []
+            with self._state_lock:
+                self._protected_batches[batch_key] = batch_targets
+                self._job_evictions[batch_key] = evictions
             try:
-                await asyncio.gather(*(asyncio.shield(task) for task, _, _ in tasks))
-                return self.progress(rows, tasks)
+                total_missing_bytes = sum(
+                    int(plan.get("size") or 0)
+                    for _, target, plan, _ in planned
+                    if not target.exists() and target not in self.inflight
+                )
+                if total_missing_bytes > 0 and self.auto_cleanup_enabled:
+                    try:
+                        pre = await asyncio.to_thread(
+                            self.evict_for_space,
+                            total_missing_bytes,
+                            protected=batch_targets,
+                            allow_evict=True,
+                        )
+                        if pre["evicted"]:
+                            evictions.extend(pre["evicted"])
+                    except DiskSpaceError:
+                        # Let individual prepare_one calls report DiskSpaceError cleanly per-row
+                        # (smaller models may still fit or fail uniformly with disk_space_limit=True).
+                        pass
+                for status, target, plan, identity in planned:
+                    try:
+                        current = self.inflight.get(target)
+                        if current and current[0] != identity:
+                            raise ModelError("该路径正在准备另一版本，请等候并核对模型身份")
+                        if not current:
+                            task = asyncio.get_running_loop().run_in_executor(
+                                self.executor,
+                                lambda t=target, p=plan, s=status: self.prepare_one(
+                                    t, p, s, allow_evict=True, protected=batch_targets, evictions_out=evictions
+                                ),
+                            )
+                            self.inflight[target] = (identity, task, status)
+                            task.add_done_callback(lambda _, path=target: self.inflight.pop(path, None))
+                            lock_hold.track(task)
+                            current = self.inflight[target]
+                        else:
+                            lock_hold.track(current[1])
+                        tasks.append((current[1], status, current[2]))
+                    except ModelError as exc:
+                        status.update(state="failed", error=str(exc))
+                self.current_rows[current_task] = rows, tasks
+                try:
+                    await asyncio.gather(*(asyncio.shield(task) for task, _, _ in tasks))
+                    return self.progress(rows, tasks)
+                finally:
+                    self.current_rows.pop(current_task, None)
             finally:
-                self.current_rows.pop(asyncio.current_task(), None)
+                with self._state_lock:
+                    self._protected_batches.pop(batch_key, None)
 
 
     @staticmethod
@@ -1336,11 +2114,38 @@ class LocalModels:
                 category, name = ref if len(ref) == 2 else (target.partition("/")[0], target.partition("/")[2])
                 rows[(category, name)] = {"category": category, "name": name, "state": "preparing"}
             task = asyncio.current_task()
+            batch_key = id(task)
+            evictions: list[dict] = []
             self.current_rows[task] = rows, []
 
             def restore():
                 try:
                     paths.update(verify_paths(rows, require_files=False))
+                    batch_targets = set(paths.values())
+                    with self._state_lock:
+                        self._protected_batches[batch_key] = batch_targets
+                        self._job_evictions[batch_key] = evictions
+                    if self.auto_cleanup_enabled:
+                        missing_bytes = 0
+                        for item in weights:
+                            target_path = paths.get(item["target"])
+                            if target_path is None or not target_path.is_file():
+                                missing_bytes += int(item.get("size") or 0)
+                        for item in loras:
+                            target_path = paths.get("loras/" + item["target"])
+                            if target_path is None or not target_path.is_file():
+                                missing_bytes += int(item.get("size") or 0)
+                        if missing_bytes > 0:
+                            try:
+                                pre = self.evict_for_space(
+                                    missing_bytes,
+                                    protected=batch_targets,
+                                    allow_evict=True,
+                                )
+                                if pre["evicted"]:
+                                    evictions.extend(pre["evicted"])
+                            except DiskSpaceError as exc:
+                                raise ModelError(str(exc)) from exc
                     cache = studio_worker._drive_cache(cache_payload)
                     models = studio_worker._restore_weights(
                         self.model_dir.parent, {"weight_files": weights}, timeout, cache, prep=False,
@@ -1357,11 +2162,30 @@ class LocalModels:
                         raise ModelError("原生 ComfyUI 的模型搜索路径在准备期间发生变化")
                 except studio_worker.WorkerError as exc:
                     raise ModelError(str(exc)) from exc
+                finally:
+                    with self._state_lock:
+                        self._protected_batches.pop(batch_key, None)
+                weight_meta = {item["target"]: item for item in weights if isinstance(item, dict) and item.get("target")}
+                lora_meta = {"loras/" + item["target"]: item for item in loras if isinstance(item, dict) and item.get("target")}
+                ext_sources = cache_payload.get("weight_external_sources") or {}
                 for record in models:
                     ref = _studio_reference(record["target"])
                     category, name = ref if len(ref) == 2 else (record["target"].partition("/")[0], record["target"].partition("/")[2])
                     status = {**record, "category": category, "name": name, "state": "ready"}
                     rows[(category, name)] = status
+                    target_path = paths.get(record["target"])
+                    if target_path is not None and target_path.is_file():
+                        meta = weight_meta.get(record["target"]) or lora_meta.get(record["target"]) or {}
+                        ext_entry = ext_sources.get(record["target"]) if isinstance(ext_sources, dict) else None
+                        plan_meta = {
+                            "url": (ext_entry.get("download_url") if isinstance(ext_entry, dict) else None) or meta.get("url"),
+                            "source_kind": ext_entry.get("kind") if isinstance(ext_entry, dict) else None,
+                            "sha256": meta.get("sha256") or record.get("sha256"),
+                            "md5": meta.get("md5"),
+                            "size": meta.get("size"),
+                            "drive": {"drive_file_id": meta.get("drive_file_id"), "account": meta.get("drive_account_id")} if meta.get("drive_file_id") else None,
+                        }
+                        self._record_model_used(target_path, plan_meta)
                     LOG.info("Studio model preparation %s", json.dumps(status, ensure_ascii=False))
                 return list(rows.values())
 
@@ -1446,7 +2270,8 @@ class LocalModels:
                             raise ModelError("该路径正在准备另一版本，请等候并核对模型身份")
                         if not current:
                             task = asyncio.get_running_loop().run_in_executor(
-                                self.executor, self.prepare_one, target, plan, status
+                                self.executor,
+                                lambda t=target, p=plan, s=status: self.prepare_one(t, p, s, allow_evict=False),
                             )
                             self.inflight[target] = (identity, task, status)
                             task.add_done_callback(lambda _, path=target: self.inflight.pop(path, None))
@@ -1474,6 +2299,13 @@ class LocalModels:
             finally:
                 self.current_rows.pop(asyncio.current_task(), None)
 
+    def _prune_job_evictions(self):
+        active_task_ids = {id(task) for task, _ in self.jobs.values()}
+        with self._state_lock:
+            for stale in list(self._job_evictions.keys()):
+                if stale not in active_task_ids:
+                    self._job_evictions.pop(stale, None)
+
     def submit_restore(self, models_list, *, refresh_fn=None):
         expiry = time.monotonic() - 3600
         self.jobs = {k: v for k, v in self.jobs.items() if not v[0].done() or v[1] > expiry}
@@ -1481,6 +2313,7 @@ class LocalModels:
             oldest = next((key for key, (task, _) in self.jobs.items() if task.done()), None)
             if oldest:
                 del self.jobs[oldest]
+        self._prune_job_evictions()
         if sum(not task.done() for task, _ in self.jobs.values()) >= 16:
             raise ModelError("模型准备请求过多，请等待当前下载完成")
         ident = uuid.uuid4().hex
@@ -1496,6 +2329,7 @@ class LocalModels:
             oldest = next((key for key, (task, _) in self.jobs.items() if task.done()), None)
             if oldest:
                 del self.jobs[oldest]
+        self._prune_job_evictions()
         if sum(not task.done() for task, _ in self.jobs.values()) >= 16:
             raise ModelError("模型准备请求过多，请等待当前下载完成")
         ident = uuid.uuid4().hex
@@ -1512,6 +2346,8 @@ class LocalModels:
         if not existing:
             return None
         task, _ = existing
+        with self._state_lock:
+            evicted = list(self._job_evictions.get(id(task)) or ())
         if task.done():
             try:
                 models = task.result()
@@ -1525,12 +2361,21 @@ class LocalModels:
                     state = "failed"
                 else:
                     state = "ready"
-                return {"state": state, "partial_disk_limit": partial_disk, "models": models}
+                payload = {"state": state, "partial_disk_limit": partial_disk, "models": models}
+                if evicted:
+                    payload["evicted"] = evicted
+                return payload
             except ModelError as exc:
-                return {"state": "failed", "partial_disk_limit": False, "message": str(exc), "models": []}
+                payload = {"state": "failed", "partial_disk_limit": False, "message": str(exc), "models": []}
+                if evicted:
+                    payload["evicted"] = evicted
+                return payload
         models = self.progress(*self.current_rows.get(task, ({}, [])))
         partial_disk = any(m.get("state") == "skipped_disk_limit" or m.get("disk_space_limit") for m in models)
-        return {"state": "preparing", "partial_disk_limit": partial_disk, "models": models}
+        payload = {"state": "preparing", "partial_disk_limit": partial_disk, "models": models}
+        if evicted:
+            payload["evicted"] = evicted
+        return payload
 
     def names(self, category, extensions=None):
         names = set()
@@ -1729,7 +2574,41 @@ def install(server, root, folder_paths, node_types):
     for setting, key in (("MODEL_LIBRARY_DIRECTORIES", "directories"), ("MODEL_DEPENDENCY_RULES", "rules")):
         if key in config:
             os.environ[setting] = json.dumps(config[key])
-    local = LocalModels(root, Path(folder_paths.models_dir), config, node_types=node_types)
+
+    def _server_queue_provider():
+        pq = getattr(server, "prompt_queue", None)
+        if pq is not None and callable(getattr(pq, "get_current_queue", None)):
+            return pq.get_current_queue()
+        return ([], [])
+
+    def _server_unload_models():
+        pq = getattr(server, "prompt_queue", None)
+        if pq is not None and callable(getattr(pq, "set_flag", None)):
+            pq.set_flag("unload_models", True)
+            return
+        from urllib.request import Request, urlopen
+
+        port = getattr(server, "port", None) or 8188
+        req = Request(
+            f"http://127.0.0.1:{port}/free",
+            data=json.dumps({"unload_models": True, "free_memory": False}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urlopen(req, timeout=8) as resp:
+            resp.read()
+
+    temp_getter = getattr(folder_paths, "get_temp_directory", None)
+    temp_dir = Path(temp_getter()) if callable(temp_getter) else (Path(folder_paths.models_dir).parent / "temp")
+    local = LocalModels(
+        root,
+        Path(folder_paths.models_dir),
+        config,
+        node_types=node_types,
+        queue_provider=_server_queue_provider,
+        unload_fn=_server_unload_models,
+        temp_dir=temp_dir,
+    )
     for category, directory in deps.directories().items():
         category = category_for(category)
         path = local.model_dir / directory
@@ -1791,6 +2670,8 @@ def install(server, root, folder_paths, node_types):
         helper = getattr(folder_paths, "cache_helper", None)
         if helper:
             helper.clear()
+
+    local._refresh_fn = refresh
 
     async def refresh_lora_manager():
         nonlocal synced_lora_generation
@@ -1855,6 +2736,29 @@ def install(server, root, folder_paths, node_types):
         except ModelError as exc:
             return web.json_response(model_problem(str(exc)), status=422)
         return web.json_response(inv)
+
+    @server.routes.get("/studio_native/models/storage")
+    async def model_storage(request):
+        if not local.signed(request):
+            raise web.HTTPNotFound()
+        try:
+            overview = await asyncio.to_thread(local.storage_overview)
+        except ModelError as exc:
+            return web.json_response(model_problem(str(exc)), status=422)
+        return web.json_response(overview)
+
+    @server.routes.post("/studio_native/models/cleanup")
+    async def model_cleanup(request):
+        if not local.signed(request):
+            raise web.HTTPNotFound()
+        try:
+            data = await json_body(request)
+            result = await asyncio.to_thread(local.cleanup_storage, data)
+            refresh()
+            await refresh_lora_manager()
+        except ModelError as exc:
+            return web.json_response(model_problem(str(exc)), status=422)
+        return web.json_response(result)
 
     @server.routes.post("/studio_native/models/restore")
     async def start_restore(request):
@@ -1948,9 +2852,21 @@ def install(server, root, folder_paths, node_types):
             await asyncio.sleep(0)  # Acquire the download fence before acknowledging the gateway.
             if not data.get("visual"):
                 completed[ident] = (graph_key(body), None)
+                handoff_set = set()
+                try:
+                    for dep in dependencies(body, data.get("dependencies", []), visual=False,
+                                            trusted=data.get("reviewed") is True, node_types=node_types):
+                        handoff_set.update(local._resolve_model_candidates(dep["category"], dep["name"]))
+                except Exception:
+                    pass
+                if handoff_set:
+                    with local._state_lock:
+                        local._handoff_paths[ident] = handoff_set
             # Bound the handoff map with the same lifetime and count as progress records.
             for old in completed.keys() - local.jobs.keys():
                 del completed[old]
+                with local._state_lock:
+                    local._handoff_paths.pop(old, None)
         except WorkflowNotFoundError as exc:
             return web.json_response(model_problem(str(exc), code="NATIVE_WORKFLOW_NOT_FOUND"), status=404)
         except (ModelError, KeyError, TypeError) as exc:
@@ -1978,8 +2894,16 @@ def install(server, root, folder_paths, node_types):
             ident, _ = local.submit(body, studio=(weights, loras, cache_payload, verify_studio_paths, paths, data["timeout"]))
             await asyncio.sleep(0)
             completed[ident] = (graph_key(body), (references, paths))
+            handoff_set = set()
+            for cat, name in references:
+                handoff_set.update(local._resolve_model_candidates(cat, name))
+            if handoff_set:
+                with local._state_lock:
+                    local._handoff_paths[ident] = handoff_set
             for old in completed.keys() - local.jobs.keys():
                 del completed[old]
+                with local._state_lock:
+                    local._handoff_paths.pop(old, None)
         except (ModelError, studio_worker.WorkerError, KeyError, TypeError) as exc:
             return web.json_response(model_problem(str(exc)), status=422)
         return web.json_response({"id": ident}, status=202)
@@ -2016,6 +2940,8 @@ def install(server, root, folder_paths, node_types):
                     return web.json_response(model_problem("模型准备记录已过期或与当前工作流不符，请重新提交"), status=409)
                 # One handoff authorizes one validation of the exact prepared prompt.
                 del completed[ident]
+                with local._state_lock:
+                    local._handoff_paths.pop(ident, None)
                 if studio is not None:
                     references, paths = studio
                     try:

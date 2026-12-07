@@ -1271,6 +1271,8 @@ def run(root, payload, stages):
                                                             "drive_account": secret["drive_account"],
                                                             "models_folder": secret["models_folder_id"],
                                                             "download_priority": secret.get("download_priority", "drive_first"),
+                                                            "local_auto_cleanup": bool(secret.get("local_auto_cleanup", True)),
+                                                            "local_min_free_gb": int(secret.get("local_min_free_gb", 20)),
                                                             "directories": secret["directories"], "rules": secret["rules"]}))
                 else:
                     local_config.unlink(missing_ok=True)

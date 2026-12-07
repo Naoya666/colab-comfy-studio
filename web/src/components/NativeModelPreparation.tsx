@@ -1023,6 +1023,15 @@ export function NativeModelPreparation() {
             )}
           </div>
 
+          {result.evicted && result.evicted.length > 0 && (() => {
+            const totalEvictedBytes = result.evicted.reduce((acc, item) => acc + (item.size || 0), 0);
+            return (
+              <p className="status" role="status">
+                下载前已自动清理 {result.evicted.length} 个最久未用本地模型（释放 {formatMiB(totalEvictedBytes)}），保障磁盘保留水位。
+              </p>
+            );
+          })()}
+
           {orderedModels.length > 0 && (
             <div className={styles.modelList} role="list" aria-label="模型准备清单">
               {orderedModels.map(model => {

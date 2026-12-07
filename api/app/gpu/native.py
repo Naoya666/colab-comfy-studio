@@ -1027,6 +1027,8 @@ def runtime_secrets(repo, job):
                      "source_tokens": context["tokens"], "drive_auth": context["drive_auth"],
                      "catalog": context["catalog"],
                      "download_priority": context.get("download_priority", "drive_first"),
+                     "local_auto_cleanup": bool(settings.native_comfy_local_auto_cleanup),
+                     "local_min_free_gb": int(settings.native_comfy_local_min_free_gb),
                      "directories": model_dependencies.directories(),
                      "rules": model_dependencies.rules()}
         return {"owner_folder_id": drive._owner_folder_id, "models_folder_id": cache["folder_id"],

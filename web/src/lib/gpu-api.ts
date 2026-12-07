@@ -2254,3 +2254,86 @@ export const batchDeleteNativeOutputsFromImgBed = (body: {
     post(body),
     180000,
   );
+
+export interface NativeLocalStorageDisk {
+  total_bytes: number;
+  used_bytes: number;
+  free_bytes: number;
+  reserve_bytes: number;
+  auto_cleanup_enabled: boolean;
+  min_free_gb: number;
+  min_free_bytes: number;
+}
+
+export interface NativeLocalStorageSummary {
+  recoverable_models_bytes: number;
+  recoverable_models_count: number;
+  wild_models_bytes: number;
+  wild_models_count: number;
+  partial_transfers_bytes: number;
+  partial_transfers_count: number;
+  comfy_temp_bytes: number;
+  comfy_temp_count: number;
+  hf_cache_bytes: number;
+  hf_cache_count: number;
+}
+
+export interface NativeLocalModelItem {
+  category: string;
+  name: string;
+  size: number;
+  last_used_at?: number | null;
+  active: boolean;
+  drive_backed?: boolean;
+  source_backed?: boolean;
+}
+
+export interface NativeLocalStorageOverview {
+  disk: NativeLocalStorageDisk;
+  summary: NativeLocalStorageSummary;
+  recoverable_models: NativeLocalModelItem[];
+  wild_models: NativeLocalModelItem[];
+  comfy_queue_busy: boolean;
+  comfy_queue_running: number;
+  comfy_queue_pending: number;
+  comfy_queue_known: boolean;
+}
+
+export interface NativeLocalStorageCleanupRequest {
+  models?: Array<{ category: string; name: string }>;
+  allow_wild?: boolean;
+  evict_recoverable_lru?: { target_free_gb?: number; all?: boolean };
+  clean_partials?: boolean;
+  clean_comfy_temp?: boolean;
+  clean_hf_cache?: boolean;
+  unload_models_after?: boolean;
+}
+
+export interface NativeLocalStorageCleanupResponse {
+  deleted_models: Array<{ category: string; name: string; size: number; wild?: boolean }>;
+  deleted_models_count: number;
+  partials_deleted: number;
+  temp_files_deleted: number;
+  hf_cache_files_deleted: number;
+  freed_bytes_estimated: number;
+  disk_free_before: number;
+  disk_free_after: number;
+  skipped_active: Array<{ category: string; name: string; reason: string }>;
+  unloaded_models: boolean;
+  warnings: string[];
+  storage: NativeLocalStorageOverview;
+}
+
+export const getNativeLocalStorage = (signal?: AbortSignal) =>
+  apiFetch<NativeLocalStorageOverview>(
+    '/api/gpu/native/storage',
+    { cache: 'no-store', signal },
+    35000,
+  );
+
+export const cleanupNativeLocalStorage = (body: NativeLocalStorageCleanupRequest) =>
+  apiFetch<NativeLocalStorageCleanupResponse>(
+    '/api/gpu/native/storage/cleanup',
+    post(body),
+    65000,
+  );

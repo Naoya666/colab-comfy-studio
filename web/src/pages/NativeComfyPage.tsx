@@ -42,6 +42,7 @@ import {
 import { WorkflowGpuSelection } from '../components/WorkflowGpuSelection';
 import { NativeModelSettings, type ModelStorage } from '../components/NativeModelSettings';
 import { NativeModelPreparation } from '../components/NativeModelPreparation';
+import { NativeLocalStorageDialog } from '../components/NativeLocalStorageDialog';
 import { NativeApiSettings } from '../components/NativeApiSettings';
 import { NativeSetupWizard } from '../components/NativeSetupWizard';
 import { nativeAccountReason, nativeConnectionLabel, type NativeAccountEligibility, type NativeConnectionMode } from '../lib/native-setup';
@@ -186,6 +187,7 @@ type NativeStatus = {
   model_storage_defaults: ModelStorage;
   model_storage?: ModelStorage;
   model_storage_known?: boolean;
+  local_storage_policy?: { auto_cleanup_enabled: boolean; min_free_gb: number };
   disk?: { disk_free_bytes?: number; vfs_cache_bytes?: number };
   recovery?: RecoveryPlan | null;
   allocation_retry?: AllocationRetryState | null;
@@ -362,6 +364,7 @@ export function NativeComfyPage({ usage, accounts, accountsLoaded, instances, de
   const [refreshingTelemetry, setRefreshingTelemetry] = useState(false);
   const [freeingMemory, setFreeingMemory] = useState(false);
   const [freeNotice, setFreeNotice] = useState('');
+  const [localStorageOpen, setLocalStorageOpen] = useState(false);
   const [cancellingRecovery, setCancellingRecovery] = useState(false);
   const [cancellingRetry, setCancellingRetry] = useState(false);
   const [recoveryClockSec, setRecoveryClockSec] = useState(() => Math.floor(Date.now() / 1000));
@@ -1157,7 +1160,11 @@ export function NativeComfyPage({ usage, accounts, accountsLoaded, instances, de
               <p className={styles.nativeResourceFoot}>
                 当前存储：{isDriveMount
                   ? `Drive 挂载模式${status?.model_storage_known === false ? '（旧会话未记录 VFS 参数）' : `（VFS ${effective.cache_gb} GB · 保留 ${effective.cache_max_age_minutes} 分钟）`}`
-                  : '本地模式'} · 修改存储模式和缓存参数需停止当前实例后重新启动。
+                  : `本地模式${status?.local_storage_policy
+                    ? (status.local_storage_policy.auto_cleanup_enabled
+                      ? `（下载前自动 LRU 清理 · 保留 ${status.local_storage_policy.min_free_gb} GiB）`
+                      : '（自动清理已关闭）')
+                    : ''}`} · 修改存储模式和缓存参数需停止当前实例后重新启动。
               </p>
             )}
           </div>
@@ -1184,6 +1191,18 @@ export function NativeComfyPage({ usage, accounts, accountsLoaded, instances, de
               {freeingMemory ? <Loader2 size={15} className={styles.spin} aria-hidden /> : <Trash2 size={15} aria-hidden />}
               {freeingMemory ? '正在释放缓存…' : '释放显存与节点缓存'}
             </button>
+            {!isDriveMount && (
+              <button
+                type="button"
+                className="button secondary"
+                disabled={!status?.ready || restartInProgress}
+                title="查看并手动清理 Colab 本地 SSD 上的模型缓存、下载残留、ComfyUI temp 与 HuggingFace 缓存"
+                onClick={() => setLocalStorageOpen(true)}
+              >
+                <HardDrive size={15} aria-hidden />
+                管理本地磁盘
+              </button>
+            )}
             <button className="button secondary" disabled={!status?.can_restart || restartInProgress}
               onClick={() => restartDialog.current?.showModal()}>{restartInProgress ? '正在重启…' : '重启原生 ComfyUI'}</button>
           </div>
@@ -1234,6 +1253,14 @@ export function NativeComfyPage({ usage, accounts, accountsLoaded, instances, de
             </details>
           )}
           {status?.ready && effective?.model_storage_mode === 'local' && <NativeModelPreparation />}
+          <NativeLocalStorageDialog
+            open={localStorageOpen && Boolean(status?.ready && !isDriveMount)}
+            onClose={() => setLocalStorageOpen(false)}
+            onCleaned={() => {
+              void pollMemory(undefined, true);
+              refreshStatusNow();
+            }}
+          />
         </> : <>
           <label className="field">Google 账号<select
             value={effectiveAccount ? effectiveAccount : encodeAccountSelectValue(null, accountStrategy, DEFAULT_GPU_ACCOUNT_STRATEGY)}

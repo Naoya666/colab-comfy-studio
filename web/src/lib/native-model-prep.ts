@@ -51,10 +51,18 @@ export type WorkflowCountSummary = {
   byCategory: Record<string, number>;
 };
 
+export type EvictedLocalModel = {
+  category: string;
+  name: string;
+  size: number;
+  last_used_at?: number | null;
+};
+
 export type Preparation = {
   state: 'preparing' | 'ready' | 'failed';
   models: PreparedModel[];
   message?: string;
+  evicted?: EvictedLocalModel[];
 };
 
 export type CategoryTone = 'core' | 'lora' | 'aux';
