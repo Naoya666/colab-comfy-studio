@@ -2473,6 +2473,9 @@ class InstanceService:
                 retain = (not hard_terminate) and (mode in {"retain", "smart"} or reuse_batch)
 
             prior_idle_deadline = data.get("idle_deadline_at")
+            busy_renewed_this_job = (
+                data.pop("busy_renewal_job_id", None) == job.get("id") and job.get("id") is not None
+            )
             data.update(current_job_id=None, last_seen_at=self.clock(), retention_mode=mode, instance_pool=pool)
             if not (pool == POOL_NATIVE or data.get("native_comfy")):
                 data.update(idle_deadline_at=None, retention_reserved=0.0)
@@ -2529,7 +2532,8 @@ class InstanceService:
                 else:
                     deadline = min(now + minutes * 60, float(hard)) if hard is not None else now + minutes * 60
                     if (
-                        pool != POOL_EPHEMERAL
+                        busy_renewed_this_job
+                        and pool != POOL_EPHEMERAL
                         and not reuse_batch
                         and not is_transferred_native_fail
                         and isinstance(prior_idle_deadline, (int, float))
@@ -2753,6 +2757,8 @@ class InstanceService:
                     data["retain_idle_minutes"] = minutes
                 data["idle_deadline_at"] = deadline
                 data["retention_mode"] = mode
+                if instance.state == "busy" and data.get("current_job_id"):
+                    data["busy_renewal_job_id"] = data.get("current_job_id")
                 if hard_extended:
                     data["hard_deadline_at"] = hard
                 state = (
