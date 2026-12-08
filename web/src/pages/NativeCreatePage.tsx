@@ -195,6 +195,7 @@ export interface NativeCreatePageProps {
   onOpenWorkflows: () => void;
   onOpenNativeGallery: () => void;
   onOpenSettings?: () => void;
+  onRefreshUsage?: () => void | Promise<unknown>;
   onToast: (message: string, tone?: ToastItem['tone']) => void;
 }
 
@@ -218,6 +219,7 @@ export function NativeCreatePage({
   onOpenWorkflows,
   onOpenNativeGallery,
   onOpenSettings,
+  onRefreshUsage,
   onToast,
 }: NativeCreatePageProps) {
   const initialCachedOverview = useMemo(() => peekCachedWorkspaceOverview(), []);
@@ -987,6 +989,7 @@ export function NativeCreatePage({
         setLastUsedSeed(res.items[0].used_seed);
       }
       setRuns((prev) => [...createdRuns, ...prev].slice(0, 40));
+      if (onRefreshUsage) void Promise.resolve(onRefreshUsage()).catch(() => {});
       onToast(
         res.items.length > 1
           ? `已提交 ${res.items.length} 张出图任务至原生 ComfyUI`
@@ -1013,6 +1016,7 @@ export function NativeCreatePage({
     fixedPrompts,
     batchCount,
     randomizeSeed,
+    onRefreshUsage,
     onToast,
   ]);
 

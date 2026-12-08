@@ -890,6 +890,7 @@ export default function App() {
               onOpenWorkflows={() => { setAssetsSubTab('workflows'); navigate('资产'); }}
               onOpenNativeGallery={() => navigate('作品')}
               onOpenSettings={() => { setSettingsSection('integrations'); navigate('设置'); }}
+              onRefreshUsage={refreshUsage}
               onToast={pushToast}
             />
           )}

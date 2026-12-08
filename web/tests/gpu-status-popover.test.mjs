@@ -13,6 +13,7 @@ const bundled = await build({
     contents: `
       export {
         buildGpuStatusSummary,
+        formatRecentNativeWorkflowRow,
         shortGpuName,
         formatCountdownLong,
         formatCountdownCompact,
@@ -31,6 +32,7 @@ const bundled = await build({
 
 const {
   buildGpuStatusSummary,
+  formatRecentNativeWorkflowRow,
   shortGpuName,
   formatCountdownLong,
   formatCountdownCompact,
@@ -107,7 +109,7 @@ test('idle state reports zero CU burn and recent batch summary', () => {
   assert.match(summary.bannerText, /0 消耗/);
   assert.equal(summary.rows.find((r) => r.key === 'gpu')?.value, '已释放（0 消耗）');
   assert.equal(summary.rows.find((r) => r.key === 'batch')?.value, '已完成 2/2');
-  assert.match(summary.rows.find((r) => r.key === 'workflow')?.value || '', /Krea-2 二次元厚涂 5-LoRA/);
+  assert.equal(summary.rows.find((r) => r.key === 'workflow'), undefined);
   assert.equal(summary.rows.find((r) => r.key === 'cu')?.value, '1.25 CU · 余 48.50 CU');
   assert.deepEqual(summary.primaryAction, { kind: 'gallery', label: '查看最近作品' });
   assert.deepEqual(summary.secondaryAction, { kind: 'compute', label: '算力中心' });
@@ -750,4 +752,105 @@ test('custom workflows containing "native" are not misclassified as Native Comfy
   assert.equal(summary.tracks[0].id, 'job:job-custom-native');
   assert.notEqual(summary.tracks[0].primaryAction.kind, 'native');
   assert.equal(summary.tracks[0].progress.percent, null);
+});
+
+test('recent workflow row reflects Native ComfyUI / Quick-Create / Relay runs instead of legacy creation jobs', () => {
+  const now = 1796751630;
+
+  // 1. Quick-Create workflow takes precedence over stale legacy creation jobs
+  const createSummary = buildGpuStatusSummary({
+    settings: { real_enabled: true, offline_mode: false },
+    instances: [],
+    jobs: [
+      {
+        id: 'legacy-1',
+        project_id: 'p-1',
+        workflow_key: 'anima-turbo-v12-aniframe-real-t2i',
+        workflow_version: '1.0.0',
+        state: 'completed',
+        created_at: '2026-12-08T10:00:00Z',
+      },
+    ],
+    usage: {
+      ...baseUsage,
+      recent_native_workflow: {
+        workflow_key: 'comfy:portrait/anima_turbo.json',
+        workflow_title: 'Anima 写实人像',
+        origin: 'create',
+        recorded_at: now - 60,
+      },
+    },
+    workflows: [],
+    nowSec: now,
+  });
+  const createWfRow = createSummary.rows.find((r) => r.key === 'workflow');
+  assert.equal(createWfRow?.label, '最近工作流');
+  assert.equal(createWfRow?.value, 'Anima 写实人像 · 快捷创作');
+
+  // 2. Relay workflow (named and unnamed) formats with Relay origin and key details in title
+  const relayNamed = formatRecentNativeWorkflowRow({
+    workflow_key: 'warmup:tavern_v2.api.json',
+    workflow_title: null,
+    origin: 'external',
+    api_key_name: 'SillyTavern',
+    recorded_at: now - 30,
+  });
+  assert.equal(relayNamed?.value, 'tavern_v2 · Relay');
+  assert.match(relayNamed?.title || '', /Relay \(SillyTavern\)/);
+
+  const relayUnnamed = formatRecentNativeWorkflowRow({
+    workflow_key: null,
+    workflow_title: null,
+    origin: 'external',
+    api_key_name: 'SillyTavern',
+    recorded_at: now - 30,
+  });
+  assert.equal(relayUnnamed?.value, 'SillyTavern · Relay');
+
+  // 3. Unsaved Native ComfyUI canvas run formats clearly
+  const canvasUnnamed = formatRecentNativeWorkflowRow({
+    workflow_key: null,
+    workflow_title: null,
+    origin: 'canvas',
+    recorded_at: now - 10,
+  });
+  assert.equal(canvasUnnamed?.value, '未命名工作流 · 原生画布');
+
+  // 4. Online Native ComfyUI instance in multi-track mode also includes recent native workflow row
+  const multiSummary = buildGpuStatusSummary({
+    settings: { real_enabled: true, offline_mode: false },
+    instances: [
+      {
+        id: 'inst-native',
+        provider: 'colab',
+        state: 'ready',
+        instance_pool: 'native',
+        native_comfy: true,
+        gpu_reported: 'NVIDIA A100-SXM4-40GB',
+        idle_deadline_at: now + 900,
+      },
+      {
+        id: 'inst-cpu',
+        provider: 'colab',
+        state: 'busy',
+        model_transfer: true,
+        runtime_spec_requested: { variant: 'VARIANT_DEFAULT', accelerator: 'NONE', shape: 'SHAPE_STANDARD' },
+        current_model_filename: 'flux.safetensors',
+      },
+    ],
+    jobs: [],
+    usage: {
+      ...baseUsage,
+      recent_native_workflow: {
+        workflow_key: 'comfy:canvas_demo.json',
+        workflow_title: '画布精修',
+        origin: 'canvas',
+        recorded_at: now - 15,
+      },
+    },
+    workflows: [],
+    nowSec: now,
+  });
+  const nativeTrack = multiSummary.tracks.find((t) => t.id === 'inst:inst-native');
+  assert.equal(nativeTrack?.rows.find((r) => r.key === 'workflow')?.value, '画布精修 · 原生画布');
 });

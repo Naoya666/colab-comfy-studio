@@ -917,3 +917,78 @@ def test_historical_range_backfill_endpoint_and_auto_cover(env, monkeypatch):
     assert data2["scanned"] == 0
     assert data2["skipped_already_scanned"] == 4
     assert data2["covers_assigned"] == 0
+
+
+def test_recent_native_workflow_tracks_create_canvas_relay_and_ignores_png_backfill(env):
+    _, repo, _ = env
+    from app.gpu import ccu
+
+    # 1. Empty state returns None
+    assert native_output_attribution.get_recent_native_workflow(repo, "owner") is None
+    assert ccu.usage_summary(repo, "owner")["recent_native_workflow"] is None
+
+    # 2. Historical PNG backfill in by_file_id alone MUST NOT show as a recent live run
+    native_output_attribution.backfill_attribution_from_png_chunks(
+        repo,
+        "owner",
+        "fid-old-scan",
+        {"studio_meta": json.dumps({"workflow_key": "comfy:legacy_scan.json", "workflow_title": "旧扫描图", "origin": "create"})},
+        drive_account_id="acc-1",
+    )
+    assert native_output_attribution.get_recent_native_workflow(repo, "owner") is None
+
+    # 3. Quick-Create submission is picked up and reflects renamed display_name from prefs
+    native_workflow_prefs.update_prefs(
+        repo,
+        "owner",
+        {"items": [{"source": "comfy", "path": "anima.json", "display_name": "Anima 写实精修"}]},
+        drive_account_id="acc-1",
+    )
+    native_output_attribution.record_prompt_attribution(
+        repo.store,
+        "owner",
+        "pid-create-1",
+        workflow_key="comfy:anima.json",
+        workflow_title="anima",
+        origin="create",
+    )
+    recent_create = ccu.usage_summary(repo, "owner")["recent_native_workflow"]
+    assert recent_create is not None
+    assert recent_create["workflow_key"] == "comfy:anima.json"
+    assert recent_create["workflow_title"] == "Anima 写实精修"
+    assert recent_create["origin"] == "create"
+    assert isinstance(recent_create["recorded_at"], float)
+
+    # 4. Newer Native ComfyUI canvas run (even unsaved/unmatched) supersedes Quick-Create
+    time.sleep(0.01)
+    native_output_attribution.record_prompt_attribution(
+        repo.store,
+        "owner",
+        "pid-canvas-1",
+        workflow_key=None,
+        workflow_title=None,
+        origin="canvas",
+    )
+    recent_canvas = native_output_attribution.get_recent_native_workflow(repo, "owner")
+    assert recent_canvas is not None
+    assert recent_canvas["origin"] == "canvas"
+    assert recent_canvas["workflow_key"] is None
+    assert recent_canvas["workflow_title"] is None
+
+    # 5. Newer Relay / external API run supersedes canvas and preserves api_key_name
+    time.sleep(0.01)
+    native_output_attribution.record_prompt_attribution(
+        repo.store,
+        "owner",
+        "pid-relay-1",
+        workflow_key="warmup:st_portrait.json",
+        workflow_title="酒馆人像",
+        origin="external",
+        api_key_name="SillyTavern",
+    )
+    recent_relay = ccu.usage_summary(repo, "owner")["recent_native_workflow"]
+    assert recent_relay is not None
+    assert recent_relay["origin"] == "external"
+    assert recent_relay["workflow_key"] == "warmup:st_portrait.json"
+    assert recent_relay["workflow_title"] == "酒馆人像"
+    assert recent_relay["api_key_name"] == "SillyTavern"

@@ -306,6 +306,90 @@ def load_attribution_map(store, owner_id: str) -> dict[str, dict[str, Any]]:
     return dict(doc["by_file_id"])
 
 
+def get_recent_native_workflow(
+    repo,
+    owner_id: str,
+    *,
+    drive_account_id: str | None = None,
+) -> dict[str, Any] | None:
+    """Return the most recently used Native ComfyUI / Quick-Create / Relay workflow.
+
+    Reads live submission history (`pending_prompts`) first, falling back to live-recorded
+    `by_relpath` attributions (never historical `png_scanned` backfill entries whose
+    `recorded_at` reflects scan time rather than execution time).
+    """
+    if not owner_id:
+        return None
+    try:
+        with _LOCK:
+            prompts = _load_pending_doc(repo.store, owner_id)
+            candidates: list[dict[str, Any]] = [
+                rec for rec in prompts.values() if isinstance(rec, dict)
+            ]
+            if not candidates:
+                doc = _load_attr_doc(repo.store, owner_id)
+                candidates = [
+                    rec for rec in (doc.get("by_relpath") or {}).values() if isinstance(rec, dict)
+                ]
+    except Exception:
+        log.debug("Failed reading recent native workflow for owner=%s", owner_id, exc_info=True)
+        return None
+
+    best: dict[str, Any] | None = None
+    best_ts = -1.0
+    for rec in candidates:
+        wkey = _clean_workflow_key(rec.get("workflow_key"))
+        wtitle = _clean_text(rec.get("workflow_title"), 120)
+        raw_origin = str(rec.get("origin") or "").strip().lower()
+        api_key = _clean_text(rec.get("api_key_name"), 80)
+        if not wkey and not wtitle and raw_origin not in VALID_ORIGINS and not api_key:
+            continue
+        try:
+            ts = float(rec.get("recorded_at") or 0.0)
+        except (TypeError, ValueError):
+            ts = 0.0
+        if best is None or ts >= best_ts:
+            best = rec
+            best_ts = ts
+
+    if best is None:
+        return None
+
+    wkey = _clean_workflow_key(best.get("workflow_key"))
+    wtitle = _clean_text(best.get("workflow_title"), 120)
+    origin = _clean_origin(best.get("origin"), "canvas")
+    api_key_name = _clean_text(best.get("api_key_name"), 80)
+    recorded_at = round(best_ts, 3) if best_ts > 0 else None
+
+    if wkey and ":" in wkey:
+        try:
+            from . import native_workflow_prefs
+
+            resolved_acc = drive_account_id
+            if not resolved_acc:
+                resolved_acc = native_workflow_prefs.resolve_drive_account_id(repo, owner_id)
+            prefs = native_workflow_prefs.load_prefs(repo, owner_id, resolved_acc)
+            pref = (prefs.get("items") or {}).get(wkey) or {}
+            dn = pref.get("display_name")
+            if isinstance(dn, str) and dn.strip():
+                wtitle = dn.strip()[:120]
+            elif not wtitle:
+                _, wpath = wkey.split(":", 1)
+                wtitle = native_workflow_prefs.default_workflow_title(wpath)[:120]
+        except Exception:
+            if not wtitle:
+                _, wpath = wkey.split(":", 1)
+                wtitle = wpath.rsplit("/", 1)[-1]
+
+    return {
+        "workflow_key": wkey,
+        "workflow_title": wtitle,
+        "origin": origin,
+        "api_key_name": api_key_name,
+        "recorded_at": recorded_at,
+    }
+
+
 def needs_png_backfill(store, owner_id: str, file_id: str) -> bool:
     """Fast O(1) check whether a PNG output still needs metadata attribution backfill."""
     if not file_id:

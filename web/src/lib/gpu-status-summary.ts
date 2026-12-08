@@ -1,7 +1,7 @@
 import type { GpuInstance } from '../components/AccountDirectory';
 import { formatAllocationRetryHeadline, formatRetrySpec } from './allocation-retry-copy';
 import { domainBadgeLabel, formatVmElapsed, instanceIdOfCard, isCpuInstance } from './instance-display';
-import type { GpuJob, GpuSettings, GpuUsage, GpuWorkflow, RecoveryPlan } from './gpu-api';
+import type { GpuJob, GpuSettings, GpuUsage, GpuWorkflow, RecentNativeWorkflow, RecoveryPlan } from './gpu-api';
 import { jobStageLabel, jobStateLabel } from './job-stage-rows';
 import { isSystemJob } from './project-label';
 import { cuNumber, formatDateTime, progressPercent, readableState, terminalStates } from './ui-helpers';
@@ -275,6 +275,56 @@ function resolveWorkflowLabel(job: GpuJob | undefined, workflows: GpuWorkflow[])
   return job.workflow_version != null && !title.includes(`v${job.workflow_version}`)
     ? `${title} v${job.workflow_version}`
     : title;
+}
+
+function workflowKeyDisplayName(key?: string | null): string {
+  const raw = String(key || '').trim();
+  if (!raw) return '';
+  const withoutPrefix = raw.replace(/^(?:comfy|warmup):/, '');
+  const base = withoutPrefix.split('/').pop() || withoutPrefix;
+  return base.replace(/\.api\.json$/i, '').replace(/\.json$/i, '').trim() || base;
+}
+
+export function formatRecentNativeWorkflowRow(recent?: RecentNativeWorkflow | null): GpuStatusRow | null {
+  if (!recent) return null;
+  const origin = String(recent.origin || '').trim().toLowerCase();
+  const title = String(recent.workflow_title || '').trim() || workflowKeyDisplayName(recent.workflow_key);
+  const apiKeyName = String(recent.api_key_name || '').trim();
+  const originLabel = origin === 'create'
+    ? '快捷创作'
+    : origin === 'external'
+      ? 'Relay'
+      : origin === 'canvas'
+        ? '原生画布'
+        : '';
+
+  let value = '';
+  if (title) {
+    value = originLabel ? `${title} · ${originLabel}` : title;
+  } else if (origin === 'external') {
+    value = apiKeyName ? `${apiKeyName} · Relay` : '外部工作流 · Relay';
+  } else if (origin === 'canvas') {
+    value = '未命名工作流 · 原生画布';
+  } else if (origin === 'create') {
+    value = '快捷创作';
+  } else {
+    return null;
+  }
+
+  const recordedSec = toEpochSeconds(recent.recorded_at);
+  const timeText = recordedSec != null ? formatDateTime(recordedSec * 1000) : '';
+  const titleParts = [
+    title || (origin === 'external' ? (apiKeyName || '外部工作流') : '未命名工作流'),
+    origin === 'external' && apiKeyName && title ? `Relay (${apiKeyName})` : originLabel,
+    timeText && timeText !== '未知时间' ? timeText : '',
+  ].filter(Boolean);
+
+  return {
+    key: 'workflow',
+    label: '最近工作流',
+    value,
+    title: titleParts.join(' · ') || value,
+  };
 }
 
 function jobDomainLabel(job: GpuJob): string {
@@ -904,6 +954,7 @@ function buildInstanceTrack(
   workflows: GpuWorkflow[],
   instancesById: Map<string, GpuInstance>,
   nowSec: number,
+  recentNativeWorkflowRow: GpuStatusRow | null,
 ): GpuStatusTrack {
   const id = instanceIdOfCard(inst) || `${inst.gpu_reported || 'gpu'}-${inst.instance_pool || 'pool'}`;
   const state = String(inst.state || '').toLowerCase();
@@ -1247,6 +1298,9 @@ function buildInstanceTrack(
       { key: 'env', label: '运行环境', value: account ? `${gpuFull} · ${account}` : gpuFull, tone: isFailedStandby ? 'warning' : 'accent' },
       ...timingRows,
     ];
+    if (recentNativeWorkflowRow) {
+      rows.push(recentNativeWorkflowRow);
+    }
     if (restoreSummary) {
       rows.push({ key: 'model_restore', label: '模型恢复', value: restoreSummary, tone: 'accent' });
     }
@@ -1420,6 +1474,7 @@ function buildRuntimeTracks(
   instancesById: Map<string, GpuInstance>,
   nowSec: number,
   offline: boolean,
+  recentNativeWorkflowRow: GpuStatusRow | null,
 ): GpuStatusTrack[] {
   if (offline) return [];
 
@@ -1491,7 +1546,7 @@ function buildRuntimeTracks(
       consumedRecoveryIds.add(restoringPlan.plan_id);
       if (restoringPlan.active_job_id) consumedJobIds.add(restoringPlan.active_job_id);
     }
-    tracks.push(buildInstanceTrack(inst, boundJob, restoringPlan, sortedJobs, workflows, instancesById, nowSec));
+    tracks.push(buildInstanceTrack(inst, boundJob, restoringPlan, sortedJobs, workflows, instancesById, nowSec, recentNativeWorkflowRow));
   }
 
   // 2. Build tracks for active auto-recovery plans that don't have a live successor yet
@@ -1597,6 +1652,8 @@ export function buildGpuStatusSummary(input: GpuStatusInput): GpuStatusSummary {
   const latestCreationJob = sortedJobs.find((job) => !isSystemJob(job) && !job.prep);
   const recentCreationBatch = latestCreationJob ? buildBatchSnapshot(latestCreationJob, sortedJobs) : null;
 
+  const recentNativeWorkflowRow = formatRecentNativeWorkflowRow(usage?.recent_native_workflow);
+
   const tracks = buildRuntimeTracks(
     colabInstances,
     activeJobs,
@@ -1606,6 +1663,7 @@ export function buildGpuStatusSummary(input: GpuStatusInput): GpuStatusSummary {
     instancesById,
     nowSec,
     offline,
+    recentNativeWorkflowRow,
   );
   const anyTrackNeedsTick = tracks.some((t) => t.needsCountdownTick);
 
@@ -1616,21 +1674,25 @@ export function buildGpuStatusSummary(input: GpuStatusInput): GpuStatusSummary {
   const buildRows = (
     batchSnapshot: BatchSnapshot | null,
     batchActive: boolean,
-    workflowJob: GpuJob | undefined,
+    activeWorkflowJob: GpuJob | undefined,
     extraRow?: GpuStatusRow | null,
   ): GpuStatusRow[] => {
     const list: GpuStatusRow[] = [gpuRow];
     if (extraRow) list.push(extraRow);
     const batchRow = formatRecentBatchRow(batchSnapshot, batchActive);
     if (batchRow) list.push(batchRow);
-    const wfName = resolveWorkflowLabel(workflowJob, workflows);
-    if (wfName) {
-      list.push({
-        key: 'workflow',
-        label: batchActive ? '当前工作流' : '最近工作流',
-        value: wfName,
-        title: wfName,
-      });
+    if (activeWorkflowJob) {
+      const wfName = resolveWorkflowLabel(activeWorkflowJob, workflows);
+      if (wfName) {
+        list.push({
+          key: 'workflow',
+          label: '当前工作流',
+          value: wfName,
+          title: wfName,
+        });
+      }
+    } else if (recentNativeWorkflowRow) {
+      list.push(recentNativeWorkflowRow);
     }
     if (cuRow) list.push(cuRow);
     return list;
@@ -1665,7 +1727,7 @@ export function buildGpuStatusSummary(input: GpuStatusInput): GpuStatusSummary {
 
     const activeBatch = !isNative ? buildBatchSnapshot(retryingAny, sortedJobs) : recentCreationBatch;
     const rows = isNative
-      ? buildRows(recentCreationBatch, false, latestCreationJob, {
+      ? buildRows(recentCreationBatch, false, undefined, {
           key: 'target',
           label: '目标环境',
           value: '原生 ComfyUI',
@@ -1825,7 +1887,7 @@ export function buildGpuStatusSummary(input: GpuStatusInput): GpuStatusSummary {
       panelTitle: '算力与任务实时状态',
       bannerText,
       progress: { percent: null, indeterminate: true, active: true },
-      rows: buildRows(recentCreationBatch, false, latestCreationJob),
+      rows: buildRows(recentCreationBatch, false, undefined),
       globalRows,
       tracks,
       onlineInstances,
@@ -1872,7 +1934,7 @@ export function buildGpuStatusSummary(input: GpuStatusInput): GpuStatusSummary {
         indeterminate: pct == null || pct <= 0,
         active: true,
       },
-      rows: buildRows(recentCreationBatch, false, latestCreationJob, {
+      rows: buildRows(recentCreationBatch, false, undefined, {
         key: 'native_stage',
         label: '原生状态',
         value: stageText,
@@ -1933,7 +1995,7 @@ export function buildGpuStatusSummary(input: GpuStatusInput): GpuStatusSummary {
       panelTitle: '算力与任务实时状态',
       bannerText: '当前处于离线演示模式，所有任务在本地模拟运行，不消耗 Colab CU。',
       progress: { percent: null, indeterminate: false, active: false },
-      rows: buildRows(recentCreationBatch, false, latestCreationJob),
+      rows: buildRows(recentCreationBatch, false, undefined),
       globalRows: [],
       tracks: [],
       onlineInstances: [],
@@ -1974,7 +2036,7 @@ export function buildGpuStatusSummary(input: GpuStatusInput): GpuStatusSummary {
         panelTitle: '算力与任务实时状态',
         bannerText,
         progress: tracks[0].progress,
-        rows: buildRows(recentCreationBatch, false, latestCreationJob),
+        rows: buildRows(recentCreationBatch, false, undefined),
         globalRows,
         tracks,
         onlineInstances,
@@ -2016,7 +2078,7 @@ export function buildGpuStatusSummary(input: GpuStatusInput): GpuStatusSummary {
           indeterminate: false,
           active: nativePct !== null,
         },
-        rows: buildRows(recentCreationBatch, false, latestCreationJob),
+        rows: buildRows(recentCreationBatch, false, undefined),
         globalRows,
         tracks,
         onlineInstances,
@@ -2054,7 +2116,7 @@ export function buildGpuStatusSummary(input: GpuStatusInput): GpuStatusSummary {
           indeterminate: false,
           active: retPct !== null,
         },
-        rows: buildRows(recentCreationBatch, false, latestCreationJob),
+        rows: buildRows(recentCreationBatch, false, undefined),
         globalRows,
         tracks,
         onlineInstances,
@@ -2100,7 +2162,7 @@ export function buildGpuStatusSummary(input: GpuStatusInput): GpuStatusSummary {
         rows: buildRows(
           recentCreationBatch,
           false,
-          latestCreationJob,
+          undefined,
           leadCpu.current_model_filename
             ? { key: 'model_file', label: '当前文件', value: leadCpu.current_model_filename, title: leadCpu.current_model_filename }
             : null,
@@ -2132,7 +2194,7 @@ export function buildGpuStatusSummary(input: GpuStatusInput): GpuStatusSummary {
         panelTitle: '算力与任务实时状态',
         bannerText,
         progress: { percent: null, indeterminate: true, active: true },
-        rows: buildRows(recentCreationBatch, false, latestCreationJob),
+        rows: buildRows(recentCreationBatch, false, undefined),
         globalRows,
         tracks,
         onlineInstances,
@@ -2167,7 +2229,7 @@ export function buildGpuStatusSummary(input: GpuStatusInput): GpuStatusSummary {
         indeterminate: ['requested', 'allocating', 'preparing', 'busy'].includes(String(firstInst.state || '').toLowerCase()),
         active: true,
       },
-      rows: buildRows(recentCreationBatch, false, latestCreationJob),
+      rows: buildRows(recentCreationBatch, false, undefined),
       globalRows,
       tracks,
       onlineInstances,
@@ -2193,7 +2255,7 @@ export function buildGpuStatusSummary(input: GpuStatusInput): GpuStatusSummary {
       panelTitle: '算力与任务实时状态',
       bannerText,
       progress: { percent: 100, indeterminate: false, active: true },
-      rows: buildRows(recentCreationBatch, false, latestCreationJob),
+      rows: buildRows(recentCreationBatch, false, undefined),
       globalRows,
       tracks: [],
       onlineInstances: [],
@@ -2215,7 +2277,7 @@ export function buildGpuStatusSummary(input: GpuStatusInput): GpuStatusSummary {
     panelTitle: '算力与任务实时状态',
     bannerText: '当前无在线 Colab GPU 实例，所有算力已释放（0 消耗）。',
     progress: { percent: null, indeterminate: false, active: false },
-    rows: buildRows(recentCreationBatch, false, latestCreationJob),
+    rows: buildRows(recentCreationBatch, false, undefined),
     globalRows,
     tracks: [],
     onlineInstances: [],

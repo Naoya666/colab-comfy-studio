@@ -674,12 +674,20 @@ export interface CcuBalance {
   guard: CuGuard;
 }
 export interface CcuAnomaly { account_id: string; alias?: string | null; assignments?: number | null; first_seen?: number | null; last_seen?: number | null; resolved_at?: number | null; }
+export interface RecentNativeWorkflow {
+  workflow_key?: string | null;
+  workflow_title?: string | null;
+  origin?: 'create' | 'canvas' | 'external' | string | null;
+  api_key_name?: string | null;
+  recorded_at?: number | null;
+}
 export interface GpuUsage {
   local_date?: string;
   timezone?: string;
   today_actual_cu?: number;
   history_actual_cu?: number;
   active_runtimes?: number;
+  recent_native_workflow?: RecentNativeWorkflow | null;
   guard?: CuGuard;
   accounts?: CuAccount[];
   daily_history?: CuDailyEntry[];

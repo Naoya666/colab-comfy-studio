@@ -1940,12 +1940,20 @@ def usage_summary(repo, owner):
         if value.get("colab_connected") or value.get("colab_auth_state") in UNHEALTHY
         or value.get("sampled_at") is not None
     }
+    recent_native_workflow = None
+    try:
+        from . import native_output_attribution
+
+        recent_native_workflow = native_output_attribution.get_recent_native_workflow(repo, owner)
+    except Exception:
+        recent_native_workflow = None
     return {
         "timezone": settings.studio_timezone, "local_date": date,
         "today_actual_cu": guard["today_actual_cu"], "history_actual_cu": history,
         "daily_history": daily_history,
         "active_sessions": active, "recent_sessions": recent, "recent_sessions_count": recent_count,
         "recent_sessions_actual_cu": recent_page["total_actual_cu"], "active_runtimes": active_count,
+        "recent_native_workflow": recent_native_workflow,
         "guard": guard,
         "accounts": [{
             "account_id": key, "alias": value.get("alias"), "balance": value.get("balance"),

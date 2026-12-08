@@ -705,6 +705,22 @@ class NativeGateway:
                     if origin == "canvas":
                         matched_canvas_path = hit.get("canvas_path")
 
+        if matched_key is None:
+            try:
+                from .gpu.workflow_lint import extract_workflow_fingerprint
+
+                recipe = extract_workflow_fingerprint(graph)
+                rd = recipe.get("digest") if isinstance(recipe, dict) else None
+                if isinstance(rd, str) and rd:
+                    hit = (lookup.get("by_recipe_digest") or {}).get(rd)
+                    if isinstance(hit, dict) and hit.get("workflow_key"):
+                        matched_key = hit["workflow_key"]
+                        matched_title = hit.get("workflow_title")
+                        if origin == "canvas":
+                            matched_canvas_path = hit.get("canvas_path")
+            except Exception:
+                pass
+
         if origin == "canvas" and matched_canvas_path:
             # Capture the latest canvas run's compiled API graph WITHOUT overwriting user's bound API
             native_workflow_prefs.save_captured_canvas_api(
