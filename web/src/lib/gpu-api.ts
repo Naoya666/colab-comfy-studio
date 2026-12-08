@@ -1656,6 +1656,37 @@ export function getNativeOutputs({
   return apiFetch<NativeOutputsPage>(`/api/gpu/native/outputs?${query}`, { cache: 'no-store', signal }, 30000);
 }
 
+export interface NativeOutputBackfillResult {
+  total_outputs: number;
+  png_candidates: number;
+  scanned: number;
+  skipped_already_scanned: number;
+  matched: number;
+  unmatched: number;
+  errors: number;
+  covers_assigned: number;
+  assigned_workflows: Array<{
+    workflow_key: string;
+    workflow_title: string;
+    file_id: string;
+  }>;
+  remaining_without_cover: number;
+  has_more: boolean;
+  account_id?: string | null;
+  account_alias?: string | null;
+}
+
+export const backfillNativeOutputAttributions = (body: {
+  max_scan?: number;
+  force_rescan?: boolean;
+  only_missing_covers?: boolean;
+  refresh?: boolean;
+} = {}) =>
+  apiFetch<NativeOutputBackfillResult>('/api/gpu/native/outputs/backfill-attribution', {
+    method: 'POST',
+    body: JSON.stringify(body),
+  }, 120000);
+
 export const favoriteNativeOutput = (fileId: string, favorite: boolean) =>
   apiFetch<NativeOutputAsset>(`/api/gpu/native/outputs/${encodeURIComponent(fileId)}`, {
     method: 'PATCH',

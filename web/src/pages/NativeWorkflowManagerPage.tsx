@@ -27,7 +27,7 @@ import {
   Wifi,
   X,
 } from 'lucide-react';
-import { apiMessage } from '../lib/gpu-api';
+import { apiMessage, backfillNativeOutputAttributions } from '../lib/gpu-api';
 import {
   formatRelativePreparedAt,
   type WorkflowFilterCategory,
@@ -128,6 +128,7 @@ export function NativeWorkflowManagerPage({
   const [inspectingId, setInspectingId] = useState('');
   const [exportingId, setExportingId] = useState('');
   const [exportingTavernId, setExportingTavernId] = useState('');
+  const [backfillingCovers, setBackfillingCovers] = useState(false);
 
   const loadOverview = useCallback(async (forceRefresh = false, silentFollowUp = false) => {
     if (swrTimerRef.current != null) {
@@ -424,6 +425,32 @@ export function NativeWorkflowManagerPage({
 
   const offlineWritable = Boolean(overview?.offline_writable);
   const driveConnected = Boolean(overview?.drive_connected);
+
+  async function handleBackfillCovers() {
+    if (backfillingCovers || !driveConnected) return;
+    setBackfillingCovers(true);
+    try {
+      const res = await backfillNativeOutputAttributions({ max_scan: 300 });
+      await loadOverview(true);
+      const parts: string[] = [];
+      if (res.scanned > 0) parts.push(`扫描 ${res.scanned} 张历史作品`);
+      if (res.matched > 0) parts.push(`匹配 ${res.matched} 张`);
+      if (res.covers_assigned > 0) parts.push(`自动补全 ${res.covers_assigned} 个工作流封面`);
+      if (!parts.length) {
+        parts.push(
+          res.skipped_already_scanned > 0
+            ? `已扫描完所有 ${res.skipped_already_scanned} 张历史 PNG，暂无新的可补全封面`
+            : '未发现可匹配的历史 PNG 作品',
+        );
+      }
+      if (res.has_more) parts.push('仍有剩余历史作品，可再次点击继续扫描');
+      onToast(parts.join('，'), res.covers_assigned > 0 || res.matched > 0 ? 'success' : 'info');
+    } catch (cause) {
+      onToast(apiMessage(cause), 'error');
+    } finally {
+      setBackfillingCovers(false);
+    }
+  }
 
   function renderWorkflowCard(wf: WorkspaceWorkflowItem) {
     const title = nativeWorkflowTitle(wf);
@@ -783,6 +810,20 @@ export function NativeWorkflowManagerPage({
             >
               <RefreshCw size={14} className={refreshing || bgSyncing ? styles.spin : undefined} aria-hidden />
               {refreshing ? '刷新中…' : bgSyncing ? '同步中…' : '刷新'}
+            </button>
+            <button
+              type="button"
+              className="button secondary small"
+              disabled={backfillingCovers || !driveConnected}
+              title="扫描 Drive 历史 PNG 作品元数据，自动归属来源工作流并为无封面的工作流补全封面"
+              onClick={() => void handleBackfillCovers()}
+            >
+              {backfillingCovers ? (
+                <Loader2 size={14} className={styles.spin} aria-hidden />
+              ) : (
+                <Sparkles size={14} aria-hidden />
+              )}
+              {backfillingCovers ? '扫描中…' : '补全封面'}
             </button>
             <button
               type="button"

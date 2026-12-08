@@ -20,7 +20,11 @@ import struct
 import threading
 import time
 import zlib
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any
+from urllib.parse import quote
+
+import httpx
 
 log = logging.getLogger(__name__)
 
@@ -30,13 +34,30 @@ PENDING_KIND = "native_output_pending_prompts"
 
 VALID_ORIGINS = frozenset({"create", "canvas", "external"})
 AUTO_COVER_ORIGINS = frozenset({"create", "canvas"})
+ATTRIBUTION_TEXT_KEYS = frozenset({"studio_meta", "workflow", "prompt"})
 
 MAX_FILE_ATTRIBUTIONS = 5000
 MAX_RELPATH_ATTRIBUTIONS = 2000
 MAX_PENDING_PROMPTS = 400
+_MAX_TEXT_CHUNK_BYTES = 4 * 1024 * 1024
+_MAX_TOTAL_TEXT_BYTES = 8 * 1024 * 1024
+_RANGE_HEAD_BYTES = 256 * 1024
+_RANGE_EXPAND_MAX_BYTES = 2 * 1024 * 1024
+_RANGE_TAIL_BYTES = 256 * 1024
 _PNG_SIG = b"\x89PNG\r\n\x1a\n"
 
 _LOCK = threading.Lock()
+_BACKFILL_LOCKS_GUARD = threading.Lock()
+_BACKFILL_LOCKS: dict[str, threading.Lock] = {}
+
+
+def _backfill_lock_for(owner_id: str) -> threading.Lock:
+    with _BACKFILL_LOCKS_GUARD:
+        lock = _BACKFILL_LOCKS.get(owner_id)
+        if lock is None:
+            lock = threading.Lock()
+            _BACKFILL_LOCKS[owner_id] = lock
+        return lock
 
 
 def _attr_key(owner_id: str) -> str:
@@ -285,6 +306,21 @@ def load_attribution_map(store, owner_id: str) -> dict[str, dict[str, Any]]:
     return dict(doc["by_file_id"])
 
 
+def needs_png_backfill(store, owner_id: str, file_id: str) -> bool:
+    """Fast O(1) check whether a PNG output still needs metadata attribution backfill."""
+    if not file_id:
+        return False
+    try:
+        with _LOCK:
+            doc = _load_attr_doc(store, owner_id)
+        existing = doc["by_file_id"].get(file_id)
+        if isinstance(existing, dict) and (existing.get("workflow_key") or existing.get("png_scanned")):
+            return False
+        return True
+    except Exception:
+        return False
+
+
 def delete_file_attributions(store, owner_id: str, file_ids: list[str]) -> None:
     if not file_ids:
         return
@@ -411,65 +447,263 @@ def bind_and_resolve_attributions(
 # ──────────────────── PNG Chunk Metadata Extraction & Lazy Backfill ────────────────────
 
 
+def _decode_png_text_chunk(ctype: bytes, data: bytes) -> tuple[str, str] | None:
+    try:
+        if ctype == b"tEXt":
+            sep = data.find(b"\x00")
+            if sep > 0:
+                k = data[:sep].decode("latin-1", errors="ignore")
+                v = data[sep + 1 :].decode("utf-8", errors="replace")
+                return k, v
+        elif ctype == b"zTXt":
+            sep = data.find(b"\x00")
+            if sep > 0 and sep + 2 <= len(data) and data[sep + 1] == 0:
+                k = data[:sep].decode("latin-1", errors="ignore")
+                v = zlib.decompress(data[sep + 2 :]).decode("utf-8", errors="replace")
+                return k, v
+        elif ctype == b"iTXt":
+            sep = data.find(b"\x00")
+            if sep > 0 and sep + 3 <= len(data):
+                k = data[:sep].decode("latin-1", errors="ignore")
+                comp_flag = data[sep + 1]
+                comp_method = data[sep + 2]
+                rest = data[sep + 3 :]
+                # language_tag \0 translated_keyword \0 text
+                s1 = rest.find(b"\x00")
+                if s1 >= 0:
+                    s2 = rest.find(b"\x00", s1 + 1)
+                    if s2 >= 0:
+                        text_bytes = rest[s2 + 1 :]
+                        if comp_flag == 1 and comp_method == 0:
+                            text_bytes = zlib.decompress(text_bytes)
+                        return k, text_bytes.decode("utf-8", errors="replace")
+    except Exception:
+        return None
+    return None
+
+
+class StreamingPngTextSniffer:
+    """Zero-IDAT-buffering incremental PNG tEXt/zTXt/iTXt parser for streamed downloads & Range probes."""
+
+    def __init__(self) -> None:
+        self.chunks: dict[str, str] = {}
+        self.saw_signature: bool = False
+        self.saw_idat: bool = False
+        self.done: bool = False
+        self.invalid: bool = False
+        self.bytes_fed: int = 0
+        self.pending_text_end: int | None = None
+        self._state: str = "sig"
+        self._buf = bytearray()
+        self._capture_type: bytes = b""
+        self._capture_buf = bytearray()
+        self._remaining: int = 0
+        self._captured_total: int = 0
+
+    @property
+    def has_attribution_chunks(self) -> bool:
+        return any(k in self.chunks for k in ATTRIBUTION_TEXT_KEYS)
+
+    @property
+    def in_text_chunk(self) -> bool:
+        return self._state == "capture"
+
+    def feed(self, data: bytes | bytearray | memoryview) -> None:
+        if self.done or not data:
+            return
+        mv = memoryview(data)
+        pos = 0
+        n = len(mv)
+        while pos < n and not self.done:
+            if self._state == "sig":
+                need = 8 - len(self._buf)
+                take = min(need, n - pos)
+                self._buf.extend(mv[pos : pos + take])
+                pos += take
+                self.bytes_fed += take
+                if len(self._buf) < 8:
+                    return
+                if bytes(self._buf) != _PNG_SIG:
+                    self.invalid = True
+                    self.done = True
+                    return
+                self.saw_signature = True
+                self._buf.clear()
+                self._state = "header"
+            elif self._state == "header":
+                need = 8 - len(self._buf)
+                take = min(need, n - pos)
+                self._buf.extend(mv[pos : pos + take])
+                pos += take
+                self.bytes_fed += take
+                if len(self._buf) < 8:
+                    return
+                length = struct.unpack(">I", self._buf[:4])[0]
+                ctype = bytes(self._buf[4:8])
+                self._buf.clear()
+                if ctype == b"IEND":
+                    self.done = True
+                    return
+                if ctype == b"IDAT":
+                    self.saw_idat = True
+                if (
+                    ctype in (b"tEXt", b"zTXt", b"iTXt")
+                    and length <= _MAX_TEXT_CHUNK_BYTES
+                    and self._captured_total + length <= _MAX_TOTAL_TEXT_BYTES
+                ):
+                    self._state = "capture"
+                    self._capture_type = ctype
+                    self._capture_buf = bytearray()
+                    self._remaining = length
+                    self.pending_text_end = self.bytes_fed + length + 4
+                    if length == 0:
+                        self._state = "skip"
+                        self._remaining = 4
+                        self.pending_text_end = None
+                else:
+                    self._state = "skip"
+                    self._remaining = length + 4
+            elif self._state == "capture":
+                take = min(self._remaining, n - pos)
+                self._capture_buf.extend(mv[pos : pos + take])
+                pos += take
+                self.bytes_fed += take
+                self._remaining -= take
+                self._captured_total += take
+                if self._remaining == 0:
+                    decoded = _decode_png_text_chunk(self._capture_type, bytes(self._capture_buf))
+                    if decoded is not None:
+                        self.chunks[decoded[0]] = decoded[1]
+                    self._capture_buf = bytearray()
+                    self._capture_type = b""
+                    self.pending_text_end = None
+                    self._state = "skip"
+                    self._remaining = 4
+            elif self._state == "skip":
+                take = min(self._remaining, n - pos)
+                pos += take
+                self.bytes_fed += take
+                self._remaining -= take
+                if self._remaining == 0:
+                    self._state = "header"
+
+
 def extract_png_text_chunks(raw_bytes: bytes) -> dict[str, str]:
     """Read PNG tEXt / zTXt / iTXt metadata chunks without full image decoding."""
     if not raw_bytes or len(raw_bytes) < 24 or not raw_bytes.startswith(_PNG_SIG):
         return {}
+    sniffer = StreamingPngTextSniffer()
+    sniffer.feed(raw_bytes)
+    return sniffer.chunks
+
+
+def extract_trailing_png_text_chunks(tail_bytes: bytes) -> dict[str, str]:
+    """Scan a PNG file tail slice for post-IDAT tEXt/zTXt/iTXt chunks verified by CRC32."""
+    if not tail_bytes or len(tail_bytes) < 16:
+        return {}
     chunks: dict[str, str] = {}
-    pos = 8
-    total = len(raw_bytes)
-    while pos + 12 <= total:
-        length = struct.unpack(">I", raw_bytes[pos : pos + 4])[0]
-        ctype = raw_bytes[pos + 4 : pos + 8]
-        data_start = pos + 8
-        data_end = data_start + length
-        if data_end + 4 > total:
-            break
-        if ctype == b"IEND":
-            break
-        if ctype in (b"tEXt", b"zTXt", b"iTXt") and length <= 4 * 1024 * 1024:
-            data = raw_bytes[data_start:data_end]
-            try:
-                if ctype == b"tEXt":
-                    sep = data.find(b"\x00")
-                    if sep > 0:
-                        k = data[:sep].decode("latin-1", errors="ignore")
-                        v = data[sep + 1 :].decode("utf-8", errors="replace")
-                        chunks[k] = v
-                elif ctype == b"zTXt":
-                    sep = data.find(b"\x00")
-                    if sep > 0 and sep + 2 <= len(data) and data[sep + 1] == 0:
-                        k = data[:sep].decode("latin-1", errors="ignore")
-                        v = zlib.decompress(data[sep + 2 :]).decode("utf-8", errors="replace")
-                        chunks[k] = v
-                elif ctype == b"iTXt":
-                    sep = data.find(b"\x00")
-                    if sep > 0 and sep + 3 <= len(data):
-                        k = data[:sep].decode("latin-1", errors="ignore")
-                        comp_flag = data[sep + 1]
-                        comp_method = data[sep + 2]
-                        rest = data[sep + 3 :]
-                        # language_tag \0 translated_keyword \0 text
-                        s1 = rest.find(b"\x00")
-                        if s1 >= 0:
-                            s2 = rest.find(b"\x00", s1 + 1)
-                            if s2 >= 0:
-                                text_bytes = rest[s2 + 1 :]
-                                if comp_flag == 1 and comp_method == 0:
-                                    text_bytes = zlib.decompress(text_bytes)
-                                chunks[k] = text_bytes.decode("utf-8", errors="replace")
-            except Exception:
-                pass
-        pos = data_end + 4
+    total = len(tail_bytes)
+    for ctype in (b"tEXt", b"zTXt", b"iTXt"):
+        start = 4
+        while start < total - 8:
+            idx = tail_bytes.find(ctype, start)
+            if idx < 4:
+                break
+            length = struct.unpack(">I", tail_bytes[idx - 4 : idx])[0]
+            data_start = idx + 4
+            data_end = data_start + length
+            if length <= _MAX_TEXT_CHUNK_BYTES and data_end + 4 <= total:
+                expected_crc = struct.unpack(">I", tail_bytes[data_end : data_end + 4])[0]
+                actual_crc = zlib.crc32(tail_bytes[idx:data_end]) & 0xFFFFFFFF
+                if actual_crc == expected_crc:
+                    decoded = _decode_png_text_chunk(ctype, tail_bytes[data_start:data_end])
+                    if decoded is not None:
+                        chunks[decoded[0]] = decoded[1]
+                    start = data_end + 4
+                    continue
+            start = idx + 4
     return chunks
 
 
-def match_attribution_from_png_bytes(
-    raw_bytes: bytes,
+def fetch_png_metadata_chunks_via_range(
+    storage,
+    file_id: str,
+    *,
+    file_size: int = 0,
+    token: str | None = None,
+) -> dict[str, str]:
+    """Read ComfyUI/Studio PNG metadata chunks from Google Drive via minimal HTTP Range requests.
+
+    Typical ComfyUI PNGs place tEXt/iTXt chunks right after IHDR (before IDAT), so a single
+    256 KB Range request extracts all workflow/prompt metadata without downloading multi-MB pixels.
+    """
+    access_token = token or storage.google.access_token("drive")
+    url = f"{storage.base_url}/files/{quote(file_id, safe='')}?alt=media"
+    base_headers = {"Authorization": "Bearer " + access_token, "Accept-Encoding": "identity"}
+
+    head_end = _RANGE_HEAD_BYTES - 1
+    if file_size > 0 and file_size <= _RANGE_HEAD_BYTES:
+        head_end = file_size - 1
+
+    resp = storage.client.get(
+        url,
+        headers={**base_headers, "Range": f"bytes=0-{head_end}"},
+        timeout=20.0,
+    )
+    if resp.status_code not in (200, 206):
+        raise RuntimeError(f"Drive range read failed (HTTP {resp.status_code})")
+
+    raw_head = resp.content
+    if not raw_head:
+        return {}
+    sniffer = StreamingPngTextSniffer()
+    sniffer.feed(raw_head)
+    if sniffer.invalid:
+        return {}
+    if sniffer.has_attribution_chunks or sniffer.done or resp.status_code == 200:
+        return sniffer.chunks
+
+    # If a large workflow tEXt/iTXt chunk started in the first 256 KB and was truncated, expand once.
+    if sniffer.in_text_chunk and sniffer.pending_text_end is not None:
+        target_end = min(sniffer.pending_text_end + 4096, _RANGE_EXPAND_MAX_BYTES)
+        if file_size > 0:
+            target_end = min(target_end, file_size)
+        if target_end > len(raw_head):
+            resp2 = storage.client.get(
+                url,
+                headers={**base_headers, "Range": f"bytes={len(raw_head)}-{target_end - 1}"},
+                timeout=25.0,
+            )
+            if resp2.status_code == 206 and resp2.content:
+                sniffer.feed(resp2.content)
+            elif resp2.status_code == 200 and resp2.content:
+                return extract_png_text_chunks(resp2.content)
+        if sniffer.has_attribution_chunks or sniffer.done:
+            return sniffer.chunks
+
+    # Fallback: some custom save nodes write tEXt/iTXt chunks after IDAT (near EOF).
+    if sniffer.saw_idat and not sniffer.has_attribution_chunks and file_size > _RANGE_HEAD_BYTES:
+        tail_start = max(_RANGE_HEAD_BYTES, file_size - _RANGE_TAIL_BYTES)
+        resp_tail = storage.client.get(
+            url,
+            headers={**base_headers, "Range": f"bytes={tail_start}-{file_size - 1}"},
+            timeout=20.0,
+        )
+        if resp_tail.status_code == 206 and resp_tail.content:
+            trailing = extract_trailing_png_text_chunks(resp_tail.content)
+            if trailing:
+                sniffer.chunks.update(trailing)
+        elif resp_tail.status_code == 200 and resp_tail.content:
+            return extract_png_text_chunks(resp_tail.content)
+
+    return sniffer.chunks
+
+
+def match_attribution_from_png_chunks(
+    chunks: dict[str, str],
     lookup_index: dict[str, Any],
 ) -> dict[str, Any] | None:
-    """Infer source workflow attribution from a PNG file's ComfyUI / Studio metadata chunks."""
-    chunks = extract_png_text_chunks(raw_bytes)
+    """Infer source workflow attribution from already-extracted PNG text chunks."""
     if not chunks:
         return None
 
@@ -561,17 +795,27 @@ def match_attribution_from_png_bytes(
     return None
 
 
-def backfill_attribution_from_png_bytes(
+def match_attribution_from_png_bytes(
+    raw_bytes: bytes,
+    lookup_index: dict[str, Any],
+) -> dict[str, Any] | None:
+    """Infer source workflow attribution from a PNG file's ComfyUI / Studio metadata chunks."""
+    chunks = extract_png_text_chunks(raw_bytes)
+    return match_attribution_from_png_chunks(chunks, lookup_index)
+
+
+def backfill_attribution_from_png_chunks(
     repo,
     owner_id: str,
     file_id: str,
-    raw_bytes: bytes,
+    chunks: dict[str, str],
     *,
     mime: str = "image/png",
     drive_account_id: str | None = None,
+    lookup: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
-    """Lazily inspect PNG metadata on first read/thumbnail generation and persist matched attribution."""
-    if not file_id or not raw_bytes or not raw_bytes.startswith(_PNG_SIG):
+    """Persist attribution inferred from already-extracted PNG metadata chunks and auto-assign cover."""
+    if not file_id:
         return None
     with _LOCK:
         doc = _load_attr_doc(repo.store, owner_id)
@@ -581,8 +825,8 @@ def backfill_attribution_from_png_bytes(
 
     from . import native_workflow_prefs
 
-    lookup = native_workflow_prefs.build_workflow_lookup_index(repo, owner_id, drive_account_id)
-    matched = match_attribution_from_png_bytes(raw_bytes, lookup)
+    resolved_lookup = lookup or native_workflow_prefs.build_workflow_lookup_index(repo, owner_id, drive_account_id)
+    matched = match_attribution_from_png_chunks(chunks, resolved_lookup)
     now = round(time.time(), 3)
     record: dict[str, Any]
     if matched:
@@ -620,6 +864,267 @@ def backfill_attribution_from_png_bytes(
             file_id=file_id,
             mime=mime,
             attr=record,
-            drive_account_id=lookup.get("drive_account_id") or drive_account_id,
+            drive_account_id=resolved_lookup.get("drive_account_id") or drive_account_id,
         )
     return record
+
+
+def backfill_attribution_from_png_bytes(
+    repo,
+    owner_id: str,
+    file_id: str,
+    raw_bytes: bytes,
+    *,
+    mime: str = "image/png",
+    drive_account_id: str | None = None,
+) -> dict[str, Any] | None:
+    """Lazily inspect PNG metadata on first read/thumbnail generation and persist matched attribution."""
+    if not file_id or not raw_bytes or not raw_bytes.startswith(_PNG_SIG):
+        return None
+    if not needs_png_backfill(repo.store, owner_id, file_id):
+        with _LOCK:
+            return _load_attr_doc(repo.store, owner_id)["by_file_id"].get(file_id)
+    chunks = extract_png_text_chunks(raw_bytes)
+    return backfill_attribution_from_png_chunks(
+        repo,
+        owner_id,
+        file_id,
+        chunks,
+        mime=mime,
+        drive_account_id=drive_account_id,
+    )
+
+
+def backfill_attributions_batch(
+    repo,
+    owner_id: str,
+    items: list[dict[str, Any]],
+    storage,
+    *,
+    max_scan: int = 300,
+    force_rescan: bool = False,
+    only_missing_covers: bool = False,
+    drive_account_id: str | None = None,
+    max_workers: int = 6,
+) -> dict[str, Any]:
+    """Scan historical Drive PNG outputs via HTTP Range requests to backfill attributions & empty workflow covers.
+
+    `items` must be ordered newest-first so auto-assigned covers always pick each workflow's latest output.
+    """
+    from . import native_workflow_prefs
+
+    bounded_max = max(1, min(int(max_scan), 1000))
+    workers = max(1, min(int(max_workers), 8))
+
+    with _backfill_lock_for(owner_id):
+        lookup = native_workflow_prefs.build_workflow_lookup_index(repo, owner_id, drive_account_id)
+        resolved_acc = lookup.get("drive_account_id") or drive_account_id
+        missing_covers = native_workflow_prefs.list_active_workflows_without_cover(repo, owner_id, resolved_acc)
+
+        with _LOCK:
+            doc = _load_attr_doc(repo.store, owner_id)
+            existing_by_fid = dict(doc["by_file_id"])
+
+        png_items = [it for it in items if str(it.get("mime") or "").lower() == "image/png" and it.get("id")]
+
+        # First pass: let any ALREADY-attributed newest outputs fill missing workflow covers (zero network).
+        assigned_workflows: list[dict[str, str]] = []
+        covered_now: set[str] = set()
+        for it in png_items:
+            fid = str(it["id"])
+            rec = existing_by_fid.get(fid)
+            if not isinstance(rec, dict):
+                continue
+            wkey = _clean_workflow_key(rec.get("workflow_key"))
+            if not wkey or wkey in covered_now:
+                continue
+            if _maybe_auto_assign_cover(
+                repo, owner_id, file_id=fid, mime="image/png", attr=rec, drive_account_id=resolved_acc
+            ):
+                covered_now.add(wkey)
+                missing_covers.discard(wkey)
+                assigned_workflows.append({
+                    "workflow_key": wkey,
+                    "workflow_title": str(
+                        rec.get("workflow_title")
+                        or (lookup.get("titles_by_key") or {}).get(wkey)
+                        or wkey.split(":", 1)[-1]
+                    ),
+                    "file_id": fid,
+                })
+
+        to_scan: list[dict[str, Any]] = []
+        skipped_already_scanned = 0
+        for it in png_items:
+            fid = str(it["id"])
+            rec = existing_by_fid.get(fid)
+            already = isinstance(rec, dict) and (bool(rec.get("workflow_key")) or bool(rec.get("png_scanned")))
+            if already and not force_rescan:
+                skipped_already_scanned += 1
+                continue
+            to_scan.append(it)
+
+        if only_missing_covers and not missing_covers:
+            return {
+                "total_outputs": len(items),
+                "png_candidates": len(png_items),
+                "scanned": 0,
+                "skipped_already_scanned": skipped_already_scanned,
+                "matched": 0,
+                "unmatched": 0,
+                "errors": 0,
+                "covers_assigned": len(assigned_workflows),
+                "assigned_workflows": assigned_workflows,
+                "remaining_without_cover": 0,
+                "has_more": False,
+            }
+
+        batch_items = to_scan[:bounded_max]
+        has_more = len(to_scan) > len(batch_items)
+        if not batch_items:
+            return {
+                "total_outputs": len(items),
+                "png_candidates": len(png_items),
+                "scanned": 0,
+                "skipped_already_scanned": skipped_already_scanned,
+                "matched": 0,
+                "unmatched": 0,
+                "errors": 0,
+                "covers_assigned": len(assigned_workflows),
+                "assigned_workflows": assigned_workflows,
+                "remaining_without_cover": len(missing_covers),
+                "has_more": False,
+            }
+
+        token = storage.google.access_token("drive")
+        base_url = storage.base_url
+
+        def _probe_one(it: dict[str, Any]) -> tuple[str, dict[str, str] | None, str | None]:
+            fid = str(it["id"])
+            fsize = int(it.get("size") or 0)
+            try:
+                chunks = fetch_png_metadata_chunks_via_range(
+                    storage, fid, file_size=fsize, token=token,
+                )
+                return fid, chunks, None
+            except Exception as exc:  # noqa: BLE001
+                return fid, None, str(exc)[:160]
+
+        probe_results: dict[str, tuple[dict[str, str] | None, str | None]] = {}
+        # Use a dedicated pooled client when running concurrent workers against real HTTP,
+        # while honoring custom/fake storage.client objects in tests.
+        use_shared_storage_client = not isinstance(storage.client, httpx.Client)
+        if use_shared_storage_client or workers == 1:
+            for it in batch_items:
+                fid, chunks, err = _probe_one(it)
+                probe_results[fid] = (chunks, err)
+        else:
+            class _WorkerStorageProxy:
+                def __init__(self, client: httpx.Client) -> None:
+                    self.client = client
+                    self.base_url = base_url
+                    self.google = storage.google
+
+            with httpx.Client(
+                timeout=httpx.Timeout(connect=15.0, read=25.0, write=15.0, pool=15.0),
+                limits=httpx.Limits(max_connections=workers + 4, max_keepalive_connections=workers + 2),
+            ) as pool_client:
+                proxy_storage = _WorkerStorageProxy(pool_client)
+
+                def _probe_pooled(it: dict[str, Any]) -> tuple[str, dict[str, str] | None, str | None]:
+                    fid = str(it["id"])
+                    fsize = int(it.get("size") or 0)
+                    try:
+                        chunks = fetch_png_metadata_chunks_via_range(
+                            proxy_storage, fid, file_size=fsize, token=token,
+                        )
+                        return fid, chunks, None
+                    except Exception as exc:  # noqa: BLE001
+                        return fid, None, str(exc)[:160]
+
+                with ThreadPoolExecutor(max_workers=workers) as executor:
+                    futures = [executor.submit(_probe_pooled, it) for it in batch_items]
+                    for fut in as_completed(futures):
+                        fid, chunks, err = fut.result()
+                        probe_results[fid] = (chunks, err)
+
+        now = round(time.time(), 3)
+        scanned = 0
+        matched_count = 0
+        unmatched_count = 0
+        error_count = 0
+        new_records: dict[str, dict[str, Any]] = {}
+        ordered_matched: list[tuple[str, dict[str, Any]]] = []
+
+        # Process in original newest-first order so newest output wins cover assignment!
+        for it in batch_items:
+            fid = str(it["id"])
+            chunks, err = probe_results.get(fid, (None, "missing"))
+            if err is not None or chunks is None:
+                error_count += 1
+                continue
+            scanned += 1
+            matched = match_attribution_from_png_chunks(chunks, lookup)
+            if matched:
+                rec = {
+                    **matched,
+                    "recorded_at": now,
+                    "png_scanned": True,
+                }
+                matched_count += 1
+                ordered_matched.append((fid, rec))
+            else:
+                rec = {
+                    "workflow_key": None,
+                    "workflow_title": None,
+                    "origin": None,
+                    "api_key_name": None,
+                    "recorded_at": now,
+                    "png_scanned": True,
+                }
+                unmatched_count += 1
+            new_records[fid] = rec
+
+        if new_records:
+            with _LOCK:
+                doc = _load_attr_doc(repo.store, owner_id)
+                by_fid = doc["by_file_id"]
+                for fid, rec in new_records.items():
+                    cur = by_fid.get(fid)
+                    if not force_rescan and isinstance(cur, dict) and cur.get("workflow_key"):
+                        continue
+                    by_fid[fid] = rec
+                _save_attr_doc(repo.store, owner_id, doc)
+
+        for fid, rec in ordered_matched:
+            wkey = _clean_workflow_key(rec.get("workflow_key"))
+            if not wkey or wkey in covered_now:
+                continue
+            if _maybe_auto_assign_cover(
+                repo, owner_id, file_id=fid, mime="image/png", attr=rec, drive_account_id=resolved_acc
+            ):
+                covered_now.add(wkey)
+                missing_covers.discard(wkey)
+                assigned_workflows.append({
+                    "workflow_key": wkey,
+                    "workflow_title": str(
+                        rec.get("workflow_title")
+                        or (lookup.get("titles_by_key") or {}).get(wkey)
+                        or wkey.split(":", 1)[-1]
+                    ),
+                    "file_id": fid,
+                })
+
+        return {
+            "total_outputs": len(items),
+            "png_candidates": len(png_items),
+            "scanned": scanned,
+            "skipped_already_scanned": skipped_already_scanned,
+            "matched": matched_count,
+            "unmatched": unmatched_count,
+            "errors": error_count,
+            "covers_assigned": len(assigned_workflows),
+            "assigned_workflows": assigned_workflows,
+            "remaining_without_cover": len(missing_covers),
+            "has_more": has_more,
+        }

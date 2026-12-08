@@ -142,6 +142,35 @@ def _validate_native_batch_items(items: list[dict], *, strip_metadata: bool) -> 
     return total_bytes, strippable_count
 
 
+@router.post("/backfill-attribution")
+async def backfill_output_attributions(
+    request: Request,
+    body: dict | None = None,
+    user=Depends(current_user),
+):
+    payload = body if isinstance(body, dict) else {}
+    raw_max = payload.get("max_scan", 300)
+    try:
+        max_scan = int(raw_max)
+    except (TypeError, ValueError) as exc:
+        raise APIError("VALIDATION_ERROR", "max_scan 必须为整数", 422) from exc
+    if max_scan < 1 or max_scan > 1000:
+        raise APIError("VALIDATION_ERROR", "max_scan 必须在 1~1000 之间", 422)
+    force_rescan = bool(payload.get("force_rescan", False))
+    only_missing_covers = bool(payload.get("only_missing_covers", False))
+    refresh = bool(payload.get("refresh", False))
+    result = await asyncio.to_thread(
+        native_outputs.backfill_native_output_attributions,
+        request.app.state.repo,
+        user["id"],
+        max_scan=max_scan,
+        force_rescan=force_rescan,
+        only_missing_covers=only_missing_covers,
+        refresh=refresh,
+    )
+    return ok(result, request)
+
+
 @router.post("/batch-download")
 async def create_native_batch_download_ticket(
     body: dict,
@@ -790,6 +819,22 @@ async def output_content(
             if owns_client:
                 await client.aclose()
 
+        if str(item.get("mime") or "") == "image/png":
+            try:
+                from .gpu import native_output_attribution
+
+                await asyncio.to_thread(
+                    native_output_attribution.backfill_attribution_from_png_bytes,
+                    repo,
+                    user["id"],
+                    file_id,
+                    bytes(buf),
+                    mime="image/png",
+                    drive_account_id=item.get("account_id"),
+                )
+            except Exception:
+                pass
+
         try:
             cleaned = await asyncio.to_thread(strip_image_metadata, bytes(buf), item["mime"])
         except ImageMetadataStripError as exc:
@@ -840,22 +885,55 @@ async def output_content(
         if val:
             resp_headers[key.title()] = val
 
+    sniffer = None
+    if upstream.status_code == 200 and str(item.get("mime") or "") == "image/png":
+        try:
+            from .gpu import native_output_attribution
+
+            if await asyncio.to_thread(native_output_attribution.needs_png_backfill, repo.store, user["id"], file_id):
+                sniffer = native_output_attribution.StreamingPngTextSniffer()
+        except Exception:
+            sniffer = None
+
     closed = False
+    backfill_ran = False
 
     async def close_upstream():
-        nonlocal closed
-        if closed:
-            return
-        closed = True
-        try:
-            await upstream.aclose()
-        finally:
-            if owns_client:
-                await client.aclose()
+        nonlocal closed, backfill_ran
+        if not closed:
+            closed = True
+            try:
+                await upstream.aclose()
+            finally:
+                if owns_client:
+                    await client.aclose()
+        if (
+            not backfill_ran
+            and sniffer is not None
+            and sniffer.saw_signature
+            and (sniffer.has_attribution_chunks or sniffer.done)
+        ):
+            backfill_ran = True
+            try:
+                from .gpu import native_output_attribution
+
+                await asyncio.to_thread(
+                    native_output_attribution.backfill_attribution_from_png_chunks,
+                    repo,
+                    user["id"],
+                    file_id,
+                    dict(sniffer.chunks),
+                    mime="image/png",
+                    drive_account_id=item.get("account_id"),
+                )
+            except Exception:
+                pass
 
     async def body_stream():
         try:
             async for chunk in upstream.aiter_bytes(65536):
+                if sniffer is not None and not sniffer.done:
+                    sniffer.feed(chunk)
                 yield chunk
         finally:
             await close_upstream()

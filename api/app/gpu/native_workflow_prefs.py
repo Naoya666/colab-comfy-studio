@@ -1664,9 +1664,9 @@ def build_workflow_lookup_index(
     ws_workflows = ws_overview.get("workflows") if isinstance(ws_overview.get("workflows"), dict) else {}
 
     titles_by_key: dict[str, str] = {}
-    by_canvas_uuid: dict[str, dict[str, Any]] = {}
+    uuid_candidates: dict[str, list[tuple[int, dict[str, Any]]]] = {}
     by_api_fingerprint: dict[str, dict[str, Any]] = {}
-    recipe_candidates: dict[str, list[dict[str, Any]]] = {}
+    recipe_candidates: dict[str, list[tuple[int, dict[str, Any]]]] = {}
 
     def _title_for(src: str, path: str) -> str:
         k = workflow_key(src, path)
@@ -1675,6 +1675,26 @@ def build_workflow_lookup_index(
         title = dn.strip() if isinstance(dn, str) and dn.strip() else default_workflow_title(path)
         titles_by_key[k] = title
         return title
+
+    def _priority_tier(bucket_name: str, wkey: str) -> int:
+        is_hidden = bool((items_map.get(wkey) or {}).get("hidden"))
+        if bucket_name == "active":
+            return 1 if is_hidden else 0
+        if bucket_name == "warmup":
+            return 1 if is_hidden else 0
+        return 2  # archived
+
+    def _select_unique_best(
+        candidates: list[tuple[int, dict[str, Any]]],
+    ) -> dict[str, Any] | None:
+        if not candidates:
+            return None
+        best_tier = min(tier for tier, _ in candidates)
+        best = [entry for tier, entry in candidates if tier == best_tier]
+        unique_keys = {e["workflow_key"] for e in best if isinstance(e.get("workflow_key"), str)}
+        if len(unique_keys) == 1:
+            return best[0]
+        return None
 
     # Reverse map: bound warmup path -> owning canvas workflow info
     bound_to_canvas_info: dict[str, dict[str, Any]] = {}
@@ -1699,14 +1719,15 @@ def build_workflow_lookup_index(
             cpath = str(row["path"])
             wkey = workflow_key("comfy", cpath)
             title = _title_for("comfy", cpath)
+            tier = _priority_tier(bucket_name, wkey)
             entry = {"workflow_key": wkey, "workflow_title": title, "canvas_path": cpath}
             wf_uuid = row.get("workflow_uuid")
             if isinstance(wf_uuid, str) and wf_uuid.strip():
-                by_canvas_uuid[wf_uuid.strip().lower()] = entry
+                uuid_candidates.setdefault(wf_uuid.strip().lower(), []).append((tier, entry))
             fp = row.get("fingerprint") if isinstance(row.get("fingerprint"), dict) else None
             rd = fp.get("digest") if fp else None
             if isinstance(rd, str) and rd:
-                recipe_candidates.setdefault(rd, []).append(entry)
+                recipe_candidates.setdefault(rd, []).append((tier, entry))
 
     # Index warmup files from workspace cache AND local API cache
     for row in ws_workflows.get("warmup") or []:
@@ -1726,7 +1747,8 @@ def build_workflow_lookup_index(
         fp = row.get("fingerprint") if isinstance(row.get("fingerprint"), dict) else None
         rd = fp.get("digest") if fp else None
         if isinstance(rd, str) and rd and not owner_info:
-            recipe_candidates.setdefault(rd, []).append(info)
+            tier = _priority_tier("warmup", info["workflow_key"])
+            recipe_candidates.setdefault(rd, []).append((tier, info))
 
     for wpath, cached_doc in api_cache.items():
         if not isinstance(cached_doc, dict):
@@ -1742,11 +1764,17 @@ def build_workflow_lookup_index(
             title = _title_for("warmup", wpath)
             by_api_fingerprint[api_fp] = {"workflow_key": wkey, "workflow_title": title}
 
-    by_recipe_digest = {
-        rd: entries[0]
-        for rd, entries in recipe_candidates.items()
-        if len({e["workflow_key"] for e in entries}) == 1
-    }
+    by_canvas_uuid: dict[str, dict[str, Any]] = {}
+    for uid, cands in uuid_candidates.items():
+        picked = _select_unique_best(cands)
+        if picked is not None:
+            by_canvas_uuid[uid] = picked
+
+    by_recipe_digest: dict[str, dict[str, Any]] = {}
+    for rd, cands in recipe_candidates.items():
+        picked = _select_unique_best(cands)
+        if picked is not None:
+            by_recipe_digest[rd] = picked
 
     return {
         "drive_account_id": resolved_acc,
@@ -1755,4 +1783,47 @@ def build_workflow_lookup_index(
         "by_recipe_digest": by_recipe_digest,
         "titles_by_key": titles_by_key,
     }
+
+
+def list_active_workflows_without_cover(
+    repo,
+    owner_id: str,
+    drive_account_id: str | None = None,
+) -> set[str]:
+    """Return workflow_keys for visible active workflows (and unbound warmups) that currently have no cover."""
+    from . import native_workspace
+
+    resolved_acc = _resolve_read_only_drive_account_id(repo, owner_id, drive_account_id)
+    prefs = load_prefs(repo, owner_id, resolved_acc)
+    items_map = prefs["items"]
+    ws_cache = native_workspace._load_persisted_workspace_cache(repo, owner_id, resolved_acc) or {}
+    ws_overview = ws_cache.get("overview_snapshot") if isinstance(ws_cache.get("overview_snapshot"), dict) else {}
+    ws_workflows = ws_overview.get("workflows") if isinstance(ws_overview.get("workflows"), dict) else {}
+
+    bound_warmups = {
+        str(pref.get("bound_api_path"))
+        for k, pref in items_map.items()
+        if k.startswith("comfy:") and pref.get("bound_api_path")
+    }
+    missing: set[str] = set()
+    for row in ws_workflows.get("active") or []:
+        if not isinstance(row, dict) or not row.get("path"):
+            continue
+        wkey = workflow_key("comfy", str(row["path"]))
+        pref = items_map.get(wkey) or {}
+        if pref.get("hidden") or pref.get("cover_asset_id"):
+            continue
+        missing.add(wkey)
+    for row in ws_workflows.get("warmup") or []:
+        if not isinstance(row, dict) or not row.get("path"):
+            continue
+        wpath = str(row["path"])
+        if wpath in bound_warmups:
+            continue
+        wkey = workflow_key("warmup", wpath)
+        pref = items_map.get(wkey) or {}
+        if pref.get("hidden") or pref.get("cover_asset_id"):
+            continue
+        missing.add(wkey)
+    return missing
 

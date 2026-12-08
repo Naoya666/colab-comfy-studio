@@ -630,3 +630,290 @@ def test_proxy_captures_canvas_api_without_overwriting_and_attributes_external_t
     cached_after = native_workflow_prefs.get_cached_api_doc(repo, "owner", "portrait.json", drive_account_id="acc-1")
     assert cached_after["api_graph"]["1"]["inputs"]["ckpt_name"] == "v2_model.safetensors"
     assert native_workflow_prefs.get_captured_canvas_api(repo, "owner", "portrait.json", drive_account_id="acc-1") is None
+
+
+def test_lookup_index_prefers_visible_active_over_hidden_and_archived(env):
+    _, repo, _ = env
+
+    # Hide backup workflow in prefs
+    native_workflow_prefs.update_prefs(
+        repo,
+        "owner",
+        {
+            "account_id": "acc-1",
+            "items": [
+                {"source": "comfy", "path": "main-backup.json", "hidden": True},
+                {"source": "comfy", "path": "main.json", "display_name": "主工作流"},
+            ],
+        },
+        drive_account_id="acc-1",
+    )
+
+    # Persist workspace cache where:
+    # 1) main.json (visible) and main-backup.json (hidden) share BOTH UUID and recipe digest
+    # 2) twin-a.json and twin-b.json (both visible) share the same UUID but have DIFFERENT recipe digests
+    native_workspace._save_persisted_workspace_cache(
+        repo,
+        "owner",
+        "acc-1",
+        keep_history=20,
+        overview_payload={
+            "workflows": {
+                "active": [
+                    {
+                        "path": "main.json",
+                        "workflow_uuid": "aaaa-1111",
+                        "fingerprint": {"digest": "rd-shared-with-backup"},
+                    },
+                    {
+                        "path": "main-backup.json",
+                        "workflow_uuid": "aaaa-1111",
+                        "fingerprint": {"digest": "rd-shared-with-backup"},
+                    },
+                    {
+                        "path": "twin-a.json",
+                        "workflow_uuid": "bbbb-2222",
+                        "fingerprint": {"digest": "rd-twin-a"},
+                    },
+                    {
+                        "path": "twin-b.json",
+                        "workflow_uuid": "bbbb-2222",
+                        "fingerprint": {"digest": "rd-twin-b"},
+                    },
+                ],
+                "archived": [
+                    {
+                        "path": "main-archived.json",
+                        "workflow_uuid": "aaaa-1111",
+                        "fingerprint": {"digest": "rd-shared-with-backup"},
+                    }
+                ],
+                "warmup": [],
+            }
+        },
+        workflow_files={},
+    )
+
+    lookup = native_workflow_prefs.build_workflow_lookup_index(repo, "owner", "acc-1")
+    # Visible active wins over hidden backup & archived copy for BOTH UUID and recipe digest
+    assert lookup["by_canvas_uuid"]["aaaa-1111"]["workflow_key"] == "comfy:main.json"
+    assert lookup["by_recipe_digest"]["rd-shared-with-backup"]["workflow_key"] == "comfy:main.json"
+    # Ambiguous same-tier UUID between twin-a and twin-b is excluded from by_canvas_uuid,
+    # allowing unique recipe digests to disambiguate them accurately.
+    assert "bbbb-2222" not in lookup["by_canvas_uuid"]
+    assert lookup["by_recipe_digest"]["rd-twin-a"]["workflow_key"] == "comfy:twin-a.json"
+    assert lookup["by_recipe_digest"]["rd-twin-b"]["workflow_key"] == "comfy:twin-b.json"
+
+
+def _make_png_with_pre_idat_text(text_chunks: dict[str, str]) -> bytes:
+    """Create a valid PNG with tEXt chunks right after IHDR (before IDAT), matching ComfyUI/Pillow."""
+    buf = io.BytesIO()
+    Image.new("RGB", (8, 8), color=(90, 140, 210)).save(buf, format="PNG")
+    raw = buf.getvalue()
+    # IHDR is always bytes 8..33 (8 sig + 4 len + 4 type + 13 data + 4 crc = 33)
+    extra = bytearray()
+    for key, val in text_chunks.items():
+        data = key.encode("latin-1") + b"\x00" + val.encode("utf-8")
+        crc = zlib.crc32(b"tEXt" + data) & 0xFFFFFFFF
+        extra.extend(struct.pack(">I", len(data)) + b"tEXt" + data + struct.pack(">I", crc))
+    return raw[:33] + bytes(extra) + raw[33:]
+
+
+def test_streaming_png_sniffer_and_content_route_backfill(env, monkeypatch):
+    from app import native_outputs_routes
+
+    client, repo, _ = env
+    native_workspace._save_persisted_workspace_cache(
+        repo,
+        "owner",
+        "acc-1",
+        keep_history=20,
+        overview_payload={
+            "workflows": {
+                "active": [
+                    {"path": "stream_wf.json", "workflow_uuid": CANVAS_UUID},
+                    {"path": "strip_wf.json", "workflow_uuid": "99999999-8888-7777-6666-555555555555"},
+                ],
+                "archived": [],
+                "warmup": [],
+            }
+        },
+        workflow_files={},
+    )
+
+    png_stream = _make_png_with_pre_idat_text({"workflow": json.dumps(SAMPLE_CANVAS)})
+    png_strip = _make_png_with_text(
+        {"workflow": json.dumps({**SAMPLE_CANVAS, "id": "99999999-8888-7777-6666-555555555555"})}
+    )
+
+    # 1. Verify StreamingPngTextSniffer handles tiny incremental chunks for both pre- and post-IDAT
+    for sample in (png_stream, png_strip):
+        sniffer = native_output_attribution.StreamingPngTextSniffer()
+        for i in range(0, len(sample), 13):
+            sniffer.feed(sample[i : i + 13])
+        assert sniffer.saw_signature is True
+        assert sniffer.done is True
+        assert sniffer.has_attribution_chunks is True
+        assert "workflow" in sniffer.chunks
+
+    # 2. Verify GET /content triggers streaming backfill AND strip_metadata=true triggers backfill
+    fake_files = {
+        "fid-stream-1": ({"id": "fid-stream-1", "filename": "s1.png", "mime": "image/png", "size": len(png_stream), "revision": "r1", "account_id": "acc-1"}, png_stream),
+        "fid-strip-1": ({"id": "fid-strip-1", "filename": "s2.png", "mime": "image/png", "size": len(png_strip), "revision": "r2", "account_id": "acc-1"}, png_strip),
+    }
+
+    class _FakeGoogle:
+        def access_token(self, scope: str) -> str:
+            return "fake-token"
+
+    class _FakeStorage:
+        base_url = "https://drive.example.test/v3"
+        google = _FakeGoogle()
+        _owns_client = False
+
+    monkeypatch.setattr(
+        native_outputs,
+        "resolve_output_item",
+        lambda repo_arg, owner_id, fid, drive=None: (fake_files[fid][0], _FakeStorage(), False),
+    )
+
+    async def fake_drive_handler(req: httpx.Request) -> httpx.Response:
+        for fid, (_, content) in fake_files.items():
+            if f"/files/{fid}" in str(req.url):
+                return httpx.Response(200, content=content, headers={"content-type": "image/png"})
+        return httpx.Response(404)
+
+    orig_async_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        native_outputs_routes.httpx,
+        "AsyncClient",
+        lambda **kw: orig_async_client(transport=httpx.MockTransport(fake_drive_handler), **kw),
+    )
+
+    r1 = client.get("/api/gpu/native/outputs/fid-stream-1/content", headers=ADMIN)
+    assert r1.status_code == 200
+    assert r1.content == png_stream
+
+    r2 = client.get("/api/gpu/native/outputs/fid-strip-1/content?strip_metadata=true", headers=ADMIN)
+    assert r2.status_code == 200
+    assert "workflow" not in native_output_attribution.extract_png_text_chunks(r2.content)
+
+    attr_map = native_output_attribution.load_attribution_map(repo.store, "owner")
+    assert attr_map["fid-stream-1"]["workflow_key"] == "comfy:stream_wf.json"
+    assert attr_map["fid-stream-1"]["origin"] == "canvas"
+    assert attr_map["fid-strip-1"]["workflow_key"] == "comfy:strip_wf.json"
+
+    prefs = native_workflow_prefs.load_prefs(repo, "owner", "acc-1")["items"]
+    assert prefs["comfy:stream_wf.json"]["cover_asset_id"] == "native:fid-stream-1"
+    assert prefs["comfy:strip_wf.json"]["cover_asset_id"] == "native:fid-strip-1"
+
+
+def test_historical_range_backfill_endpoint_and_auto_cover(env, monkeypatch):
+    client, repo, _ = env
+    native_workspace._save_persisted_workspace_cache(
+        repo,
+        "owner",
+        "acc-1",
+        keep_history=20,
+        overview_payload={
+            "workflows": {
+                "active": [
+                    {"path": "wf_alpha.json", "workflow_uuid": "11110000-0000-0000-0000-000000000001"},
+                    {"path": "wf_beta.json", "workflow_uuid": "22220000-0000-0000-0000-000000000002"},
+                ],
+                "archived": [],
+                "warmup": [],
+            }
+        },
+        workflow_files={},
+    )
+
+    png_alpha_new = _make_png_with_pre_idat_text(
+        {"workflow": json.dumps({**SAMPLE_CANVAS, "id": "11110000-0000-0000-0000-000000000001"})}
+    )
+    png_alpha_old = _make_png_with_pre_idat_text(
+        {"workflow": json.dumps({**SAMPLE_CANVAS, "id": "11110000-0000-0000-0000-000000000001"})}
+    )
+    # External output for wf_beta should be attributed as external and NEVER auto-cover wf_beta!
+    png_beta_ext = _make_png_with_pre_idat_text(
+        {"studio_meta": json.dumps({"workflow_key": "comfy:wf_beta.json", "origin": "external", "api_key_name": "ST"})}
+    )
+    # Post-IDAT trailing chunk test (larger than 256 KB so tail fallback is exercised)
+    buf = io.BytesIO()
+    Image.new("RGB", (600, 600), color=(30, 80, 130)).save(buf, format="PNG")
+    # Pad an opaque ancillary chunk before IEND so total > 262144 bytes and tEXt sits at the tail
+    pad_data = b"X" * (270 * 1024)
+    pad_chunk = struct.pack(">I", len(pad_data)) + b"fAkE" + pad_data + struct.pack(">I", zlib.crc32(b"fAkE" + pad_data) & 0xFFFFFFFF)
+    tail_text_data = b"workflow\x00" + json.dumps({**SAMPLE_CANVAS, "id": "22220000-0000-0000-0000-000000000002"}).encode("utf-8")
+    tail_text_chunk = struct.pack(">I", len(tail_text_data)) + b"tEXt" + tail_text_data + struct.pack(">I", zlib.crc32(b"tEXt" + tail_text_data) & 0xFFFFFFFF)
+    raw_base = buf.getvalue()
+    png_beta_tail = raw_base[:-12] + pad_chunk + tail_text_chunk + raw_base[-12:]
+    assert len(png_beta_tail) > 262144
+
+    blobs = {
+        "fid-a-new": png_alpha_new,
+        "fid-a-old": png_alpha_old,
+        "fid-b-ext": png_beta_ext,
+        "fid-b-tail": png_beta_tail,
+    }
+    raw_items = [
+        {"id": "fid-a-new", "filename": "a_new.png", "subfolder": "", "mime": "image/png", "size": len(png_alpha_new)},
+        {"id": "fid-a-old", "filename": "a_old.png", "subfolder": "", "mime": "image/png", "size": len(png_alpha_old)},
+        {"id": "fid-b-ext", "filename": "b_ext.png", "subfolder": "", "mime": "image/png", "size": len(png_beta_ext)},
+        {"id": "fid-b-tail", "filename": "b_tail.png", "subfolder": "", "mime": "image/png", "size": len(png_beta_tail)},
+        {"id": "fid-vid", "filename": "clip.mp4", "subfolder": "", "mime": "video/mp4", "size": 1000},
+    ]
+
+    class _FakeRangeClient:
+        def get(self, url: str, headers: dict | None = None, timeout: float = 15.0):
+            hdrs = headers or {}
+            rng = hdrs.get("Range", "")
+            for fid, data in blobs.items():
+                if f"/files/{fid}" in url:
+                    if rng.startswith("bytes="):
+                        start_s, end_s = rng[len("bytes=") :].split("-", 1)
+                        start = int(start_s)
+                        end = min(int(end_s), len(data) - 1)
+                        return httpx.Response(206, content=data[start : end + 1])
+                    return httpx.Response(200, content=data)
+            return httpx.Response(404)
+
+        def close(self):
+            pass
+
+    class _FakeGoogle:
+        def access_token(self, scope: str) -> str:
+            return "tok"
+
+    class _FakeStorage:
+        base_url = "https://drive.example.test/v3"
+        client = _FakeRangeClient()
+        google = _FakeGoogle()
+        _owns_client = False
+
+    monkeypatch.setattr(native_outputs, "_open_drive", lambda repo_arg, owner_id, drive=None: (_FakeStorage(), "acc-1", "alias", False))
+    monkeypatch.setattr(native_outputs, "_scan_output_tree", lambda storage, owner_id, acc_id, acc_alias, force_refresh=False: (raw_items, "out-folder", time.time()))
+
+    resp = client.post("/api/gpu/native/outputs/backfill-attribution", headers=ADMIN, json={"max_scan": 100})
+    assert resp.status_code == 200
+    data = resp.json()["data"]
+    assert data["scanned"] == 4
+    assert data["matched"] == 4
+    assert data["errors"] == 0
+    assert data["covers_assigned"] == 2
+    assert data["remaining_without_cover"] == 0
+    assert data["has_more"] is False
+
+    prefs = native_workflow_prefs.load_prefs(repo, "owner", "acc-1")["items"]
+    # Newest alpha image won the cover (not fid-a-old)
+    assert prefs["comfy:wf_alpha.json"]["cover_asset_id"] == "native:fid-a-new"
+    # Beta canvas tail image won the cover (not fid-b-ext external image!)
+    assert prefs["comfy:wf_beta.json"]["cover_asset_id"] == "native:fid-b-tail"
+
+    # Second run skips already-scanned PNGs cleanly
+    resp2 = client.post("/api/gpu/native/outputs/backfill-attribution", headers=ADMIN, json={"max_scan": 100})
+    assert resp2.status_code == 200
+    data2 = resp2.json()["data"]
+    assert data2["scanned"] == 0
+    assert data2["skipped_already_scanned"] == 4
+    assert data2["covers_assigned"] == 0

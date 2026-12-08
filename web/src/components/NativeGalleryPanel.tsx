@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Check, CheckSquare, Cloud, CloudOff, CloudUpload, Film, Folder, Globe, Image as ImageIcon, Play, RefreshCw, Search, Star, Trash2, Workflow, X } from 'lucide-react';
+import { Check, CheckSquare, Cloud, CloudOff, CloudUpload, Film, Folder, Globe, Image as ImageIcon, Loader2, Play, RefreshCw, Search, Sparkles, Star, Trash2, Workflow, X } from 'lucide-react';
 import {
   apiMessage,
+  backfillNativeOutputAttributions,
   getNativeOutputs,
   type ImgBedAssetInfo,
   type NativeOutputAsset,
@@ -91,6 +92,7 @@ export function NativeGalleryPanel({
   const [downloadMode, setDownloadMode] = useState<ImageDownloadMode>(() => loadImageDownloadMode());
   const [quickImgBedAssetId, setQuickImgBedAssetId] = useState<string | null>(null);
   const [imgbedBatchAction, setImgbedBatchAction] = useState<ImgBedBatchAction | null>(null);
+  const [backfillingAttribution, setBackfillingAttribution] = useState(false);
   const seqRef = useRef(0);
 
   const load = useCallback(async (opts: { refresh?: boolean; append?: boolean; offset?: number } = {}) => {
@@ -250,6 +252,32 @@ export function NativeGalleryPanel({
     }
   }
 
+  async function handleBackfillAttribution() {
+    if (backfillingAttribution || !page?.connected) return;
+    setBackfillingAttribution(true);
+    try {
+      const res = await backfillNativeOutputAttributions({ max_scan: 300 });
+      await load({ refresh: false, offset: 0 });
+      const parts: string[] = [];
+      if (res.scanned > 0) parts.push(`扫描 ${res.scanned} 张历史 PNG`);
+      if (res.matched > 0) parts.push(`归属 ${res.matched} 张`);
+      if (res.covers_assigned > 0) parts.push(`自动补全 ${res.covers_assigned} 个工作流封面`);
+      if (!parts.length) {
+        parts.push(
+          res.skipped_already_scanned > 0
+            ? `已全部扫描完成（共 ${res.skipped_already_scanned} 张历史 PNG）`
+            : '暂无新的可扫描历史 PNG 作品',
+        );
+      }
+      if (res.has_more) parts.push('仍有剩余历史作品，可再次点击继续扫描');
+      onToast?.(parts.join('，'), res.matched > 0 || res.covers_assigned > 0 ? 'success' : 'info');
+    } catch (cause) {
+      onToast?.(apiMessage(cause), 'error');
+    } finally {
+      setBackfillingAttribution(false);
+    }
+  }
+
   const chip = (value: Filter, label: string, icon?: React.ReactNode) => (
     <button type="button" className={styles.chip} data-active={filter === value} onClick={() => setFilter(value)}>
       {icon}{label}
@@ -274,6 +302,22 @@ export function NativeGalleryPanel({
             <RefreshCw size={14} className={loading ? styles.spin : undefined} aria-hidden />
             {loading ? '读取中…' : '刷新 Drive'}
           </button>
+          {page?.connected && (
+            <button
+              type="button"
+              className="button secondary small"
+              disabled={backfillingAttribution || loading}
+              title="按分片扫描历史 PNG 的 ComfyUI 元数据，补全作品来源工作流与工作流封面"
+              onClick={() => void handleBackfillAttribution()}
+            >
+              {backfillingAttribution ? (
+                <Loader2 size={14} className={styles.spin} aria-hidden />
+              ) : (
+                <Sparkles size={14} aria-hidden />
+              )}
+              {backfillingAttribution ? '扫描中…' : '同步来源'}
+            </button>
+          )}
           {(onBatchDelete || onBatchDownload) && visible.length > 0 && (
             <button
               type="button"

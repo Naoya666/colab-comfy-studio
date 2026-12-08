@@ -1081,3 +1081,39 @@ def trash_native_output(
     finally:
         if owns and storage._owns_client:
             storage.client.close()
+
+
+def backfill_native_output_attributions(
+    repo,
+    owner_id: str,
+    *,
+    max_scan: int = 300,
+    force_rescan: bool = False,
+    only_missing_covers: bool = False,
+    refresh: bool = False,
+    drive: DriveStorage | None = None,
+) -> dict[str, Any]:
+    """Scan historical Drive PNG outputs via HTTP Range reads to backfill workflow attributions & empty covers."""
+    from . import native_output_attribution
+
+    storage, account_id, account_alias, owns = _open_drive(repo, owner_id, drive=drive)
+    try:
+        raw_items, _, _ = _scan_output_tree(
+            storage, owner_id, account_id, account_alias, force_refresh=refresh,
+        )
+        result = native_output_attribution.backfill_attributions_batch(
+            repo,
+            owner_id,
+            raw_items,
+            storage,
+            max_scan=max_scan,
+            force_rescan=force_rescan,
+            only_missing_covers=only_missing_covers,
+            drive_account_id=account_id,
+        )
+        result["account_id"] = account_id
+        result["account_alias"] = account_alias
+        return result
+    finally:
+        if owns and storage._owns_client:
+            storage.client.close()
