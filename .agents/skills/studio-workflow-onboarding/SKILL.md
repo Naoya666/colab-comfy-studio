@@ -61,6 +61,11 @@ After the user confirms which items to ingest/remap:
    ```
    - To retry or resume preparation on an existing model ID: `uv run ccs models prepare <model_id> --wait`
    - To inspect or cancel active transfer tasks: `uv run ccs models tasks` / `uv run ccs models cancel-task <task_id>`
+   - To preview or safely merge duplicate Model Library index records sharing the same physical Drive file + SHA-256 (never deletes Drive files):
+     ```bash
+     uv run ccs models dedupe           # dry-run preview
+     uv run ccs models dedupe --apply   # merge metadata, rebind references, remove redundant index rows
+     ```
 2. Record any filename remapping (where the user chose an existing library model or different filename) and update the workflow JSON node inputs accordingly before M3.
 3. If the user only asked for model onboarding, stop here and report the ingested models.
 
@@ -94,6 +99,14 @@ Always validate the workflow in Native ComfyUI first before attempting Creation 
      uv run ccs native queue
      uv run ccs native object-info --node KSampler --node "Image Saver"
      ```
+   - To check for duplicate/overlapping recipes across **both** Native ComfyUI and published Creation Mode workflows in one command:
+     ```bash
+     uv run ccs native workflows fingerprint --compare <workflow.json>
+     ```
+   - To convert a pure-core API graph into a clean, grouped Native LiteGraph canvas JSON (with semantic stage groups and Note info card) before pushing:
+     ```bash
+     uv run ccs native api-to-canvas <workflow-api.json> --from-native --title "<title>" -o ./tmp-onboarding/<name>-canvas.json
+     ```
    - To deliver or update a ComfyUI sidebar canvas workflow on Drive and verify readback (`verified: true` / `readback.json_equal: true`; pass `--sync-local` if you also want canonicalized formatting written back to the local file for exact byte SHA-256 parity):
      ```bash
      uv run ccs native workflows list --refresh
@@ -123,9 +136,9 @@ Always validate the workflow in Native ComfyUI first before attempting Creation 
 
 Run this while the Native ComfyUI instance from M3 is **still running** so `scaffold` pulls exact live `/object_info` and node rewrites can be A/B tested immediately with zero extra cold start.
 
-1. Generate the Creation Mode draft + compliance report:
+1. Generate the Creation Mode draft + compliance report (automatically strips HF subpath & weight suffix from `model.display_name`, fills a clean default `manifest.description`, and picks adaptive `steps`/`cfg` ranges; pass `--model-display-name` / `--description` to override explicitly):
    ```bash
-   uv run ccs workflow scaffold <workflow-api.json> --from-native --key <workflow_key> --model-id <model_id> --version 1.0.0 --gpu L4 -o ./tmp-onboarding/<name>-draft.json
+   uv run ccs workflow scaffold <workflow-api.json> --from-native --key <workflow_key> --model-id <model_id> [--model-display-name "<name>"] [--description "<desc>"] --version 1.0.0 --gpu L4 -o ./tmp-onboarding/<name>-draft.json
    ```
 2. Handle `report.dangerous_nodes` and `report.unsupported_custom_nodes`:
    - **Priority 1 (Equivalent core-node rewrite)**: Replace non-allowlisted custom nodes with official ComfyUI core nodes (e.g., `CLIPTextEncode`, `EmptyLatentImage`/`EmptySD3LatentImage`, `LoraLoader`, `KSampler`, `SaveImage`).

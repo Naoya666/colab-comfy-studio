@@ -679,11 +679,18 @@ async def test_stop_instance_and_transfer_options_wait_and_optional_preview(monk
 @pytest.mark.asyncio
 async def test_workflow_smoke_instance_reuse_retain_53bit_seed_and_wait_cap(monkeypatch):
     from colab_studio_client.client import StudioClientError
-    from colab_studio_client.mcp_server import DEFAULT_MAX_WAIT_SECONDS, _clamp_wait
+    from colab_studio_client.mcp_server import (
+        DEFAULT_LONG_WAIT_SECONDS,
+        DEFAULT_MAX_WAIT_SECONDS,
+        DEFAULT_WAIT_SECONDS,
+        _clamp_wait,
+    )
 
-    # 1. MCP _clamp_wait enforces safe default upper cap (90s) and honors env override.
-    assert _clamp_wait(180.0) == DEFAULT_MAX_WAIT_SECONDS == 90.0
-    assert _clamp_wait(None) == 45.0
+    # 1. MCP _clamp_wait enforces safe default upper cap (300s) and honors env override.
+    assert DEFAULT_WAIT_SECONDS == 90.0
+    assert DEFAULT_LONG_WAIT_SECONDS == 180.0
+    assert _clamp_wait(450.0) == DEFAULT_MAX_WAIT_SECONDS == 300.0
+    assert _clamp_wait(None) == DEFAULT_WAIT_SECONDS == 90.0
     monkeypatch.setenv("STUDIO_MCP_MAX_WAIT_SECONDS", "120")
     assert _clamp_wait(600.0) == 120.0
     monkeypatch.delenv("STUDIO_MCP_MAX_WAIT_SECONDS", raising=False)
@@ -729,7 +736,7 @@ async def test_workflow_smoke_instance_reuse_retain_53bit_seed_and_wait_cap(monk
     mcp = create_mcp_server(client=studio, profile="admin", toolsets="all")
 
     # 2. workflow_smoke passes requested_instance_id, retain_after_smoke=True, wait_lease_deleted=False,
-    #    losslessly coerces 53-bit seed string, and clamps wait_seconds to 90s.
+    #    losslessly coerces 53-bit seed string, and clamps wait_seconds to 300s.
     big_seed = 7525368325651798
     data, _, is_err = _parse_result(
         await mcp.call_tool(
@@ -743,7 +750,7 @@ async def test_workflow_smoke_instance_reuse_retain_53bit_seed_and_wait_cap(monk
                 "preserve_original_images": True,
                 "params": {"prompt": "test", "seed": str(big_seed), "steps": "12"},
                 "wait": True,
-                "wait_seconds": 300,
+                "wait_seconds": 600,
                 "return_image": "none",
             },
         )
@@ -756,9 +763,9 @@ async def test_workflow_smoke_instance_reuse_retain_53bit_seed_and_wait_cap(monk
     assert type(smoke_calls[-1]["params"]["seed"]) is int
     assert smoke_calls[-1]["params"]["steps"] == 12
     assert wait_calls[-1]["wait_lease_deleted"] is False
-    assert wait_calls[-1]["timeout"] == 90.0
+    assert wait_calls[-1]["timeout"] == 300.0
 
-    # 3. WAIT_LEASE_TIMEOUT unwraps detail["job"] cleanly.
+    # 3. WAIT_LEASE_TIMEOUT unwraps detail["job"] cleanly and defaults long-running smoke wait to 180s.
     def _lease_timeout(job_id, **kw):
         raise StudioClientError(
             "lease timeout",
@@ -770,12 +777,12 @@ async def test_workflow_smoke_instance_reuse_retain_53bit_seed_and_wait_cap(monk
     data_to, _, is_err = _parse_result(
         await mcp.call_tool(
             "workflow_smoke",
-            {"workflow_id": "wf-1", "retain_after_smoke": False, "wait": True, "wait_seconds": 180},
+            {"workflow_id": "wf-1", "retain_after_smoke": False, "wait": True},
         )
     )
     assert not is_err
     assert data_to["timed_out"] is True
-    assert data_to["effective_wait_seconds"] == 90.0
+    assert data_to["effective_wait_seconds"] == 180.0
     assert data_to["job"]["id"] == "smoke-job-1"
     assert data_to["job"]["state"] == "completed"
 

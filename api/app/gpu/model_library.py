@@ -600,6 +600,151 @@ class ModelLibrary:
             self.dependency_record(ref["workflow_id"])
         return {"removed": ident, "references": len(refs)}
 
+    def deduplicate_physical_records(self, *, dry_run: bool = True) -> dict:
+        """Detect and optionally merge ready library index rows that point to the exact same physical file.
+
+        Only merges rows sharing identical (drive_account_id, model_type, relative_path, drive_file_id, sha256)
+        with no active transfer tasks. Never deletes or trashes the shared Drive file.
+        """
+        from .accounts import AccountService
+
+        def _execute() -> dict:
+            models = self.models()
+            ref_counts = self.reference_counts()
+            active_model_ids = {
+                t.get("model_id")
+                for t in self.repo.list("model_downloads", self.owner)
+                if t.get("state") in ACTIVE and t.get("model_id")
+            }
+            default_acct = AccountService.default_account_id(self.owner)
+            buckets: dict[tuple[str, str, str, str, str], list[dict]] = {}
+            for m in models:
+                if m.get("state") != "ready":
+                    continue
+                did = str(m.get("drive_file_id") or "").strip()
+                sha = str(m.get("sha256") or "").strip().lower()
+                if not did or not SHA.fullmatch(sha):
+                    continue
+                acct = str(m.get("drive_account_id") or default_acct or "")
+                mtype = str(m.get("model_type") or "")
+                rel = str(m.get("relative_path") or m.get("filename") or "").strip().replace("\\", "/").lstrip("/")
+                if not mtype or not rel:
+                    continue
+                buckets.setdefault((acct, mtype, rel, did, sha), []).append(m)
+
+            def _keeper_rank(row: dict) -> tuple:
+                return (
+                    0 if row.get("managed_file") else 1,
+                    -int(ref_counts.get(row["id"], 0)),
+                    0 if row.get("source_verification") == "verified" else 1,
+                    0 if row.get("source_identity") else 1,
+                    0 if (row.get("source_url") or row.get("download_url")) else 1,
+                    str(row.get("created_at") or ""),
+                    str(row.get("id") or ""),
+                )
+
+            groups: list[dict] = []
+            skipped_active = 0
+            dup_to_keeper: dict[str, str] = {}
+            removed_ids: list[str] = []
+
+            for (acct, mtype, rel, did, sha), members in sorted(buckets.items()):
+                if len(members) <= 1:
+                    continue
+                if any(m["id"] in active_model_ids for m in members):
+                    skipped_active += 1
+                    continue
+                ordered = sorted(members, key=_keeper_rank)
+                keeper = ordered[0]
+                dups = ordered[1:]
+                dup_ids = [d["id"] for d in dups]
+                for did_dup in dup_ids:
+                    dup_to_keeper[did_dup] = keeper["id"]
+
+                if not dry_run:
+                    patch: dict = {}
+                    merged_tags = list(dict.fromkeys([*(keeper.get("tags") or []), *(t for d in dups for t in (d.get("tags") or []))]))
+                    if merged_tags != list(keeper.get("tags") or []):
+                        patch["tags"] = merged_tags[:100]
+                    merged_triggers = list(
+                        dict.fromkeys([*(keeper.get("trigger_words") or []), *(t for d in dups for t in (d.get("trigger_words") or []))])
+                    )
+                    if merged_triggers != list(keeper.get("trigger_words") or []):
+                        patch["trigger_words"] = merged_triggers[:100]
+                    if (keeper.get("architecture") in {None, "", "unknown"}):
+                        alt_arch = next((d.get("architecture") for d in dups if d.get("architecture") not in {None, "", "unknown"}), None)
+                        if alt_arch:
+                            patch["architecture"] = alt_arch
+                    for field in ("source_identity", "source_url", "original_source_url", "download_url", "external_source"):
+                        if not keeper.get(field):
+                            alt_val = next((d.get(field) for d in dups if d.get(field)), None)
+                            if alt_val:
+                                patch[field] = copy.deepcopy(alt_val)
+                    if patch:
+                        self.update(keeper["id"], **patch)
+                    for dup_id in dup_ids:
+                        self.repo.store.delete("gpu_model_library", dup_id, self.owner)
+                        removed_ids.append(dup_id)
+
+                groups.append(
+                    {
+                        "model_type": mtype,
+                        "relative_path": rel,
+                        "filename": keeper.get("filename"),
+                        "drive_file_id": did,
+                        "sha256": sha,
+                        "keeper_id": keeper["id"],
+                        "duplicate_ids": dup_ids,
+                        "redundant_count": len(dup_ids),
+                    }
+                )
+
+            rebound_deps = 0
+            rebound_models = 0
+            if not dry_run and dup_to_keeper:
+                for dep_rec in self.repo.list("model_dependencies", self.owner):
+                    changed = False
+                    new_deps = copy.deepcopy(dep_rec.get("dependencies") or [])
+                    for dep in new_deps:
+                        if isinstance(dep, dict) and dep.get("model_id") in dup_to_keeper:
+                            dep["model_id"] = dup_to_keeper[dep["model_id"]]
+                            changed = True
+                        if isinstance(dep, dict) and isinstance(dep.get("candidates"), list):
+                            new_cands = list(dict.fromkeys(dup_to_keeper.get(c, c) for c in dep["candidates"]))
+                            if new_cands != dep["candidates"]:
+                                dep["candidates"] = new_cands
+                                changed = True
+                    if changed:
+                        self.repo.update("model_dependencies", dep_rec["id"], {"dependencies": new_deps}, self.owner)
+                        rebound_deps += 1
+                for reg_model in self.repo.list("models", self.owner):
+                    if reg_model.get("library_model_id") in dup_to_keeper:
+                        self.repo.update(
+                            "models",
+                            reg_model["id"],
+                            {"library_model_id": dup_to_keeper[reg_model["library_model_id"]]},
+                            self.owner,
+                        )
+                        rebound_models += 1
+
+            return {
+                "dry_run": bool(dry_run),
+                "duplicate_group_count": len(groups),
+                "total_redundant_records": sum(g["redundant_count"] for g in groups),
+                "skipped_active_groups": skipped_active,
+                "removed_record_ids": removed_ids,
+                "rebound_dependency_records": rebound_deps,
+                "rebound_registered_models": rebound_models,
+                "groups": groups,
+            }
+
+        if dry_run:
+            return _execute()
+        with self.repo.store.admission_lock() as acquired:
+            if not acquired:
+                raise ModelError("模型库正在执行其他变更操作，请稍后重试")
+            return _execute()
+
     def adopt_cache(self, workflow_id):
         """Index reviewed target/hash entries from the existing Drive cache, without copying bytes."""
         from .runtime_worker import DriveCache

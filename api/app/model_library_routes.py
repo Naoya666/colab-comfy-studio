@@ -188,6 +188,18 @@ def inspect_workflow(body: dict, user=Depends(current_user), st=Depends(get_stor
         return ok(lib.inspect_workflow(body))
 
 
+@router.post("/model-library/deduplicate")
+def deduplicate_models(body: dict | None = None, user=Depends(current_user), st=Depends(get_store)):
+    admin(user)
+    if body is not None and not isinstance(body, dict):
+        raise APIError("MODEL_LIBRARY_ERROR", "请求体必须是 JSON 对象", 422)
+    raw_dry = (body or {}).get("dry_run", True)
+    if not isinstance(raw_dry, bool):
+        raise APIError("MODEL_LIBRARY_ERROR", "dry_run 必须为布尔值", 422)
+    with library(st, user) as lib:
+        return ok(lib.deduplicate_physical_records(dry_run=raw_dry))
+
+
 @router.get("/model-library/drive-usage")
 def drive_usage(refresh: bool = False, user=Depends(current_user), st=Depends(get_store)):
     from .gpu.drive_usage import collect_drive_usage

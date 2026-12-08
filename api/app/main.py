@@ -780,6 +780,7 @@ async def scaffold_workflow(body: dict, request: Request, user=Depends(current_u
             library_models=library_models,
             workflow_key=_opt_str("workflow_key"),
             model_id=_opt_str("model_id"),
+            model_display_name=_opt_str("model_display_name"),
             version=str(body.get("version") or "1.0.0"),
             title=_opt_str("title"),
             description=str(body.get("description") or ""),

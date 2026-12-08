@@ -1623,6 +1623,7 @@ def inspect_workflow(payload, models, *, node_types=None):
         "summary": {
             "total": len(matched),
             "ready": ready_count,
+            "ready_by_identity": ready_count,
             "ready_by_filename": ready_by_filename_count,
             "ready_effective": ready_count + ready_by_filename_count,
             "in_progress": in_progress_count,

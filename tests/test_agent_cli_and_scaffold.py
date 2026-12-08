@@ -1427,12 +1427,15 @@ def test_cli_p0_p1_p2_models_accounts_jobs_redaction_object_info_and_workflow_li
     assert code == 0
     assert mlist["query"] == {"model_type": "loras", "q": "qwen", "state": "ready", "architecture": "flux"}
 
-    # P1 #5: workflow list defaults to compact summary; --full and workflow get return full object_info
+    # P1 #5: workflow list defaults to ultra-slim summary; --full and workflow get return full/parameter_keys
     code, wlist, _ = run_cli("workflow", "list", "--state", "published")
     assert code == 0 and len(wlist["workflows"]) == 1
     assert "object_info" not in wlist["workflows"][0]
     assert "api_graph" not in wlist["workflows"][0]
-    assert wlist["workflows"][0]["parameter_keys"] == ["prompt", "negative_prompt", "seed"]
+    assert "parameter_keys" not in wlist["workflows"][0]
+    assert wlist["workflows"][0]["accelerator"] == "L4"
+    code, wget_sum, _ = run_cli("workflow", "get", "wf-new", "--summary")
+    assert code == 0 and wget_sum["parameter_keys"] == ["prompt", "negative_prompt", "seed"]
     code, wfull, _ = run_cli("workflow", "list", "--full")
     assert code == 0 and "object_info" in wfull["workflows"][0]
     code, wget, _ = run_cli("workflow", "get", "wf-new")

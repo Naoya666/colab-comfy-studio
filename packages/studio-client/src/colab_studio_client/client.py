@@ -412,6 +412,9 @@ class StudioClient:
     def inspect_workflow_models(self, payload: dict[str, Any]) -> dict[str, Any]:
         return self.request_json("POST", "/api/gpu/model-library/inspect-workflow", json_body=payload)
 
+    def deduplicate_model_library(self, *, dry_run: bool = True) -> dict[str, Any]:
+        return self.request_json("POST", "/api/gpu/model-library/deduplicate", json_body={"dry_run": bool(dry_run)})
+
     def search_models(
         self,
         query: str = "",

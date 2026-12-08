@@ -35,10 +35,17 @@ from .client import (
     load_json_file,
     substitute_st_placeholders,
 )
+from .payload_guard import (
+    DEFAULT_MAX_RESPONSE_BYTES,
+    dumps_compact,
+    enforce_response_budget,
+    resolve_max_response_bytes,
+)
 from .service import (
     ACTIVE_JOB_STATES,
     ACTIVE_MODEL_STATES,
     add_single_model_item,
+    api_graph_to_canvas,
     build_native_prep_payload,
     build_transfer_payload,
     coerce_int_seed,
@@ -81,8 +88,9 @@ ALL_TOOLSETS: tuple[str, ...] = ("generate", "native", "onboarding")
 DEFAULT_PROFILE = "generate"
 DEFAULT_TOOLSETS = ("generate",)
 DEFAULT_IMAGE_MAX_DIM = 1024
-DEFAULT_WAIT_SECONDS = 45.0
-DEFAULT_MAX_WAIT_SECONDS = 90.0
+DEFAULT_WAIT_SECONDS = 90.0
+DEFAULT_LONG_WAIT_SECONDS = 180.0
+DEFAULT_MAX_WAIT_SECONDS = 300.0
 MAX_INLINE_IMAGES = 4
 
 _RO_LOCAL = ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False)
@@ -122,9 +130,28 @@ def parse_toolsets(raw: str | Iterable[str] | None) -> frozenset[str]:
     return frozenset(out)
 
 
-def _ok(data: dict[str, Any], images: list[tuple[bytes, str]] | None = None) -> CallToolResult:
+def _pretty_json_enabled() -> bool:
+    return os.getenv("STUDIO_MCP_PRETTY_JSON", "").strip().lower() in {"1", "true", "yes"}
+
+
+def _ok(
+    data: dict[str, Any],
+    images: list[tuple[bytes, str]] | None = None,
+    *,
+    tool_name: str = "tool",
+    max_response_bytes: int | None = None,
+    spill_dir: Path | None = None,
+) -> CallToolResult:
+    pretty = _pretty_json_enabled()
+    guarded = enforce_response_budget(
+        data,
+        max_bytes=max_response_bytes,
+        tool_name=tool_name,
+        pretty=pretty,
+        spill_dir=spill_dir,
+    )
     content: list[TextContent | ImageContent] = [
-        TextContent(type="text", text=json.dumps(data, ensure_ascii=False, indent=2))
+        TextContent(type="text", text=dumps_compact(guarded, pretty=pretty))
     ]
     for img_bytes, mime in images or []:
         content.append(
@@ -134,7 +161,7 @@ def _ok(data: dict[str, Any], images: list[tuple[bytes, str]] | None = None) -> 
                 mimeType=mime,
             )
         )
-    return CallToolResult(content=content, structuredContent=data, isError=False)
+    return CallToolResult(content=content, structuredContent=guarded, isError=False)
 
 
 def _err(exc: Exception) -> CallToolResult:
@@ -142,9 +169,11 @@ def _err(exc: Exception) -> CallToolResult:
         payload: dict[str, Any] = {"ok": False, **exc.to_dict()}
     else:
         payload = {"ok": False, "error": str(exc), "code": "MCP_TOOL_ERROR"}
+    pretty = _pretty_json_enabled()
+    guarded = enforce_response_budget(payload, tool_name="error", pretty=pretty)
     return CallToolResult(
-        content=[TextContent(type="text", text=json.dumps(payload, ensure_ascii=False, indent=2))],
-        structuredContent=payload,
+        content=[TextContent(type="text", text=dumps_compact(guarded, pretty=pretty))],
+        structuredContent=guarded,
         isError=True,
     )
 
@@ -182,21 +211,29 @@ def _make_progress_callback(ctx: Context | None, label: str) -> Callable[[dict[s
 
     def _cb(info: dict[str, Any]) -> None:
         now = time.monotonic()
+        retry_obj = info.get("allocation_retry") if isinstance(info.get("allocation_retry"), dict) else None
         sig = (
             info.get("state"),
             info.get("stage"),
             info.get("ready"),
+            info.get("total"),
             info.get("queue_position"),
-            (info.get("allocation_retry") or {}).get("attempt")
-            if isinstance(info.get("allocation_retry"), dict)
-            else None,
+            retry_obj.get("attempt") if retry_obj else None,
         )
         if sig == state["last_sig"] and (now - state["last_ts"]) < 5.0:
             return
         state["last_sig"] = sig
         state["last_ts"] = now
         state["step"] += 1
-        summary_parts = [f"{k}={info[k]}" for k in ("state", "stage", "ready", "gpu_reported", "queue_position") if info.get(k) is not None]
+        summary_parts = [
+            f"{k}={info[k]}"
+            for k in ("state", "stage", "ready", "total", "gpu_reported", "queue_position")
+            if info.get(k) is not None
+        ]
+        if retry_obj and retry_obj.get("attempt") is not None:
+            summary_parts.append(f"attempt={retry_obj['attempt']}")
+            if retry_obj.get("last_error_code"):
+                summary_parts.append(f"last_err={retry_obj['last_error_code']}")
         msg = f"[{label}] " + (" ".join(summary_parts) if summary_parts else "polling")
 
         async def _notify() -> None:
@@ -306,8 +343,10 @@ def create_mcp_server(
     profile: str | None = None,
     toolsets: str | Iterable[str] | None = None,
     image_max_dim: int | None = None,
-    default_wait_seconds: float = DEFAULT_WAIT_SECONDS,
+    default_wait_seconds: float | None = None,
     max_wait_seconds: float | None = None,
+    max_response_bytes: int | None = None,
+    spill_dir: Path | None = None,
 ) -> FastMCP:
     """Build and configure the Colab GPU Studio FastMCP server instance."""
     resolved_profile = parse_profile(profile)
@@ -315,11 +354,37 @@ def create_mcp_server(
     active_toolsets = parse_toolsets(toolsets)
     max_dim = int(image_max_dim or os.getenv("STUDIO_MCP_IMAGE_MAX_DIM") or DEFAULT_IMAGE_MAX_DIM)
     effective_max_wait = _resolve_max_wait_seconds(max_wait_seconds)
+    effective_max_response_bytes = resolve_max_response_bytes(max_response_bytes)
 
-    def _wait_budget(wait_seconds: float | None, default: float | None = None) -> float:
+    def _reply(
+        data: dict[str, Any],
+        images: list[tuple[bytes, str]] | None = None,
+        *,
+        tool_name: str = "tool",
+    ) -> CallToolResult:
+        return _ok(
+            data,
+            images,
+            tool_name=tool_name,
+            max_response_bytes=effective_max_response_bytes,
+            spill_dir=spill_dir,
+        )
+
+    def _wait_budget(
+        wait_seconds: float | None,
+        default: float | None = None,
+        *,
+        long_running: bool = False,
+    ) -> float:
+        if default is not None:
+            fallback = default
+        elif default_wait_seconds is not None:
+            fallback = float(default_wait_seconds)
+        else:
+            fallback = DEFAULT_LONG_WAIT_SECONDS if long_running else DEFAULT_WAIT_SECONDS
         return _clamp_wait(
             wait_seconds,
-            default_wait_seconds if default is None else default,
+            fallback,
             max_wait=effective_max_wait,
         )
 
@@ -369,7 +434,7 @@ def create_mcp_server(
         )
         async def studio_status() -> CallToolResult:
             try:
-                return _ok(await _run(get_studio_status))
+                return _reply(await _run(get_studio_status), tool_name="studio_status")
             except Exception as exc:
                 return _err(exc)
 
@@ -389,15 +454,16 @@ def create_mcp_server(
                         c, idle_only=idle_only, include_archived=include_archived, full=full
                     )
                 )
-                return _ok(data)
+                return _reply(data, tool_name="studio_accounts_list")
             except Exception as exc:
                 return _err(exc)
 
         @mcp.tool(
             name="workflow_list",
             description=(
-                "List Creation Mode workflows (compact summary by default). Filter by state='published', "
-                "model_id, or active_only=True."
+                "List Creation Mode workflows (ultra-slim paginated summary with base model/LoRA summary by default). "
+                "Filter by state='published', model_id, active_only=True, or query (matches key/title/model/LoRA); "
+                "paginate with limit (default 20) & offset."
             ),
             annotations=_RO_LOCAL,
         )
@@ -405,15 +471,29 @@ def create_mcp_server(
             model_id: str | None = None,
             state: str | None = None,
             active_only: bool = False,
+            query: str | None = None,
+            limit: int = 20,
+            offset: int = 0,
+            include_models: bool = True,
             full: bool = False,
         ) -> CallToolResult:
             try:
+                capped_limit = max(1, min(int(limit), 100))
+                safe_offset = max(0, int(offset))
                 data = await _run(
                     lambda c: list_workflows_data(
-                        c, model_id=model_id, state=state, active_only=active_only, full=full
+                        c,
+                        model_id=model_id,
+                        state=state,
+                        active_only=active_only,
+                        query=query,
+                        limit=capped_limit,
+                        offset=safe_offset,
+                        include_models=include_models,
+                        full=full,
                     )
                 )
-                return _ok(data)
+                return _reply(data, tool_name="workflow_list")
             except Exception as exc:
                 return _err(exc)
 
@@ -438,35 +518,51 @@ def create_mcp_server(
                         return {"workflow": row, "schema": schema}
                     return {"workflow_id": row["id"], "workflow_key": row.get("workflow_key"), "schema": schema}
 
-                return _ok(await _run(_work))
+                return _reply(await _run(_work), tool_name="workflow_schema")
             except Exception as exc:
                 return _err(exc)
 
         @mcp.tool(
             name="job_list",
-            description="List Studio jobs (generation, smoke, warmup, image reverse). Compact summary by default.",
+            description="List Studio jobs (generation, smoke, warmup, image reverse). Compact paginated summary by default.",
             annotations=_RO_LOCAL,
         )
         async def job_list(
             active_only: bool = False,
             project_id: str | None = None,
             include_cleared: bool = False,
+            limit: int = 20,
+            offset: int = 0,
             full: bool = False,
         ) -> CallToolResult:
             try:
+                capped_limit = max(1, min(int(limit), 100))
+                safe_offset = max(0, int(offset))
+
                 def _work(c: StudioClient) -> dict[str, Any]:
-                    rows = c.list_jobs(project_id=project_id, include_cleared=include_cleared)
+                    rows = [r for r in c.list_jobs(project_id=project_id, include_cleared=include_cleared) if isinstance(r, dict)]
                     if active_only:
                         rows = [
                             r
                             for r in rows
-                            if isinstance(r, dict) and str(r.get("state") or "").lower() in ACTIVE_JOB_STATES
+                            if str(r.get("state") or "").lower() in ACTIVE_JOB_STATES
                         ]
+                    total = len(rows)
+                    sliced = rows[safe_offset : safe_offset + capped_limit]
+                    has_more = (safe_offset + len(sliced)) < total
                     if not full:
-                        rows = [summarize_job_row(r) for r in rows if isinstance(r, dict)]
-                    return {"jobs": rows}
+                        sliced = [summarize_job_row(r) for r in sliced]
+                    return {
+                        "total": total,
+                        "returned": len(sliced),
+                        "offset": safe_offset,
+                        "limit": capped_limit,
+                        "has_more": has_more,
+                        **({"next_offset": safe_offset + len(sliced)} if has_more else {}),
+                        "jobs": sliced,
+                    }
 
-                return _ok(await _run(_work))
+                return _reply(await _run(_work), tool_name="job_list")
             except Exception as exc:
                 return _err(exc)
 
@@ -474,7 +570,8 @@ def create_mcp_server(
             name="job_status",
             description=(
                 "Inspect or resume waiting on an existing Studio job (generation, smoke, warmup, or image reverse). "
-                "When completed, returns outputs and optional inline ImageContent preview thumbnails."
+                "Defaults to compact job detail (summarized allocation_retry/resolved_params/gpu_diagnostics; pass full=True for raw) "
+                "and a 180s wait window (capped at 300s). When completed, returns outputs and optional inline ImageContent preview thumbnails."
             ),
             annotations=_RO_LOCAL,
         )
@@ -486,10 +583,11 @@ def create_mcp_server(
             include_events: bool = False,
             out_dir: str | None = None,
             return_image: Literal["thumbnail", "none"] = "thumbnail",
+            full: bool = False,
             ctx: Context | None = None,
         ) -> CallToolResult:
             try:
-                timeout = _wait_budget(wait_seconds)
+                timeout = _wait_budget(wait_seconds, long_running=True)
                 on_progress = _make_progress_callback(ctx, f"job:{job_id[:8]}") if wait else None
 
                 def _work(c: StudioClient) -> tuple[dict[str, Any], list[tuple[bytes, str]]]:
@@ -526,24 +624,23 @@ def create_mcp_server(
                             return_image=return_image,
                             image_max_dim=max_dim,
                         )
-                    payload: dict[str, Any] = {
-                        "job": summarize_job_detail(job, include_events=False),
-                        "outputs": outputs,
-                    }
-                    if include_events:
-                        payload["events"] = c.job_events(job["id"])
+                    payload: dict[str, Any] = {}
                     if timed_out:
+                        ma_part = f", max_attempts={max_attempts}" if max_attempts is not None else ""
                         payload["timed_out"] = True
                         payload["still_running"] = True
                         payload["effective_wait_seconds"] = timeout
-                        ma_part = f", max_attempts={max_attempts}" if max_attempts is not None else ""
                         payload["resume_hint"] = (
                             f"Job is still running; call job_status(job_id={job_id!r}, wait=True{ma_part}) to resume waiting."
                         )
+                    payload["outputs"] = outputs
+                    payload["job"] = summarize_job_detail(job, include_events=False, full=full)
+                    if include_events:
+                        payload["events"] = c.job_events(job["id"])
                     return payload, images
 
                 data, imgs = await _run(_work)
-                return _ok(data, imgs)
+                return _reply(data, imgs, tool_name="job_status")
             except Exception as exc:
                 return _err(exc)
 
@@ -556,14 +653,29 @@ def create_mcp_server(
             query: str | None = None,
             project_id: str | None = None,
             limit: int = 20,
+            offset: int = 0,
         ) -> CallToolResult:
             try:
+                capped_limit = max(1, min(int(limit), 100))
+                safe_offset = max(0, int(offset))
+
                 def _work(c: StudioClient) -> dict[str, Any]:
                     items = c.gallery(project_id=project_id, query=query)
-                    capped = items[: max(1, min(int(limit), 100))] if isinstance(items, list) else []
-                    return {"total": len(items) if isinstance(items, list) else 0, "items": capped}
+                    all_items = items if isinstance(items, list) else []
+                    total = len(all_items)
+                    sliced = all_items[safe_offset : safe_offset + capped_limit]
+                    has_more = (safe_offset + len(sliced)) < total
+                    return {
+                        "total": total,
+                        "returned": len(sliced),
+                        "offset": safe_offset,
+                        "limit": capped_limit,
+                        "has_more": has_more,
+                        **({"next_offset": safe_offset + len(sliced)} if has_more else {}),
+                        "items": sliced,
+                    }
 
-                return _ok(await _run(_work))
+                return _reply(await _run(_work), tool_name="gallery_search")
             except Exception as exc:
                 return _err(exc)
 
@@ -605,7 +717,7 @@ def create_mcp_server(
                     return info, images
 
                 data, imgs = await _run(_work)
-                return _ok(data, imgs)
+                return _reply(data, imgs, tool_name="asset_get")
             except Exception as exc:
                 return _err(exc)
 
@@ -626,28 +738,46 @@ def create_mcp_server(
                 data = await _run(
                     lambda c: c.reverse_catalog(provider=provider, account_id=account_id, project_id=project_id)
                 )
-                return _ok(data)
+                return _reply(data, tool_name="image_reverse_catalog")
             except Exception as exc:
                 return _err(exc)
 
         @mcp.tool(
             name="instance_list",
-            description="List active GPU instances across creation and native pools (set include_all=True for deleted history).",
+            description="List active GPU instances across creation and native pools (set include_all=True for deleted history; paginated).",
             annotations=_RO_LOCAL,
         )
-        async def instance_list(include_all: bool = False) -> CallToolResult:
+        async def instance_list(
+            include_all: bool = False,
+            limit: int = 20,
+            offset: int = 0,
+        ) -> CallToolResult:
             try:
+                capped_limit = max(1, min(int(limit), 100))
+                safe_offset = max(0, int(offset))
+
                 def _work(c: StudioClient) -> dict[str, Any]:
-                    rows = c.list_instances()
+                    rows = [r for r in c.list_instances() if isinstance(r, dict)]
                     if not include_all:
                         rows = [
                             r
                             for r in rows
-                            if isinstance(r, dict) and not r.get("runtime_deleted") and r.get("state") != "deleted"
+                            if not r.get("runtime_deleted") and r.get("state") != "deleted"
                         ]
-                    return {"instances": rows}
+                    total = len(rows)
+                    sliced = rows[safe_offset : safe_offset + capped_limit]
+                    has_more = (safe_offset + len(sliced)) < total
+                    return {
+                        "total": total,
+                        "returned": len(sliced),
+                        "offset": safe_offset,
+                        "limit": capped_limit,
+                        "has_more": has_more,
+                        **({"next_offset": safe_offset + len(sliced)} if has_more else {}),
+                        "instances": sliced,
+                    }
 
-                return _ok(await _run(_work))
+                return _reply(await _run(_work), tool_name="instance_list")
             except Exception as exc:
                 return _err(exc)
 
@@ -658,8 +788,8 @@ def create_mcp_server(
             description=(
                 "Submit a Creation Mode image/video generation job. Automatically resolves prompt/negative/seed parameter "
                 "names and uploads local reference images (`refs`). For >15-digit 53-bit seeds, pass `seed` (or seed keys "
-                "in `params`) as a decimal string to prevent host JSON float rounding. Defaults to short-wait (45s, capped "
-                "at 90s) with inline ImageContent preview thumbnails; if still running at timeout, returns timed_out=True "
+                "in `params`) as a decimal string to prevent host JSON float rounding. Defaults to 90s wait (capped "
+                "at 300s) with inline ImageContent preview thumbnails; if still running at timeout, returns timed_out=True "
                 "+ job_id so you can resume with job_status without duplicating compute. Use provider='mock' for zero-cost dry runs."
             ),
             annotations=_MUTATE_CLOUD,
@@ -685,6 +815,7 @@ def create_mcp_server(
             max_attempts: int | None = None,
             out_dir: str | None = None,
             return_image: Literal["thumbnail", "none"] = "thumbnail",
+            full: bool = False,
             ctx: Context | None = None,
         ) -> CallToolResult:
             try:
@@ -711,7 +842,7 @@ def create_mcp_server(
                         idempotency_key=idempotency_key,
                     )
                     if not wait:
-                        return {"job": summarize_job_detail(job), "outputs": []}, []
+                        return {"outputs": [], "job": summarize_job_detail(job, full=full)}, []
 
                     on_progress = _make_progress_callback(ctx, f"gen:{str(job['id'])[:8]}")
                     try:
@@ -727,8 +858,6 @@ def create_mcp_server(
                             ma_part = f", max_attempts={max_attempts}" if max_attempts is not None else ""
                             return (
                                 {
-                                    "job": summarize_job_detail(latest),
-                                    "outputs": [],
                                     "timed_out": True,
                                     "still_running": True,
                                     "effective_wait_seconds": timeout,
@@ -736,6 +865,8 @@ def create_mcp_server(
                                         f"Generation is still running; DO NOT re-submit. "
                                         f"Call job_status(job_id={job['id']!r}, wait=True{ma_part}) to resume."
                                     ),
+                                    "outputs": [],
+                                    "job": summarize_job_detail(latest, full=full),
                                 },
                                 [],
                             )
@@ -751,10 +882,10 @@ def create_mcp_server(
                             return_image=return_image,
                             image_max_dim=max_dim,
                         )
-                    return {"job": summarize_job_detail(final_job), "outputs": outputs}, images
+                    return {"outputs": outputs, "job": summarize_job_detail(final_job, full=full)}, images
 
                 data, imgs = await _run(_work)
-                return _ok(data, imgs)
+                return _reply(data, imgs, tool_name="generate_run")
             except Exception as exc:
                 return _err(exc)
 
@@ -765,7 +896,7 @@ def create_mcp_server(
         )
         async def job_cancel(job_id: str) -> CallToolResult:
             try:
-                return _ok(await _run(lambda c: c.cancel_job(job_id)))
+                return _reply(await _run(lambda c: c.cancel_job(job_id)), tool_name="job_cancel")
             except Exception as exc:
                 return _err(exc)
 
@@ -839,22 +970,23 @@ def create_mcp_server(
                     on_progress = _make_progress_callback(ctx, f"reverse:{str(job['id'])[:8]}")
                     try:
                         final_job = c.wait_job(job["id"], timeout=timeout, on_progress=on_progress)
-                        return {"staged": submitted["staged"], "job": final_job}
+                        return {"staged": submitted["staged"], "job": summarize_job_detail(final_job)}
                     except StudioClientError as exc:
                         if exc.code == "WAIT_TIMEOUT":
                             latest = exc.detail if isinstance(exc.detail, dict) else job
                             return {
-                                "staged": submitted["staged"],
-                                "job": latest,
                                 "timed_out": True,
                                 "still_running": True,
+                                "effective_wait_seconds": timeout,
                                 "resume_hint": (
                                     f"Reverse job is still running; call job_status(job_id={job['id']!r}, wait=True)."
                                 ),
+                                "staged": submitted["staged"],
+                                "job": summarize_job_detail(latest),
                             }
                         raise
 
-                return _ok(await _run(_work))
+                return _reply(await _run(_work), tool_name="image_reverse_run")
             except Exception as exc:
                 return _err(exc)
 
@@ -919,8 +1051,6 @@ def create_mcp_server(
                         if exc.code == "WAIT_TIMEOUT":
                             latest = exc.detail if isinstance(exc.detail, dict) else {}
                             return {
-                                "transfer": res,
-                                "job": summarize_job_detail(latest) if latest else {"id": transfer_job_id},
                                 "timed_out": True,
                                 "still_running": True,
                                 "effective_wait_seconds": timeout,
@@ -928,6 +1058,8 @@ def create_mcp_server(
                                     f"Transfer job is still running; DO NOT re-submit. "
                                     f"Call job_status(job_id={str(transfer_job_id)!r}, wait=True) to resume."
                                 ),
+                                "transfer": res,
+                                "job": summarize_job_detail(latest) if latest else {"id": transfer_job_id},
                             }
                         raise
                     return {
@@ -935,7 +1067,7 @@ def create_mcp_server(
                         "job": summarize_job_detail(final_job),
                     }
 
-                return _ok(await _run(_work))
+                return _reply(await _run(_work), tool_name="instance_manage")
             except Exception as exc:
                 return _err(exc)
 
@@ -966,7 +1098,7 @@ def create_mcp_server(
                         return {"status": st, "telemetry": c.native_telemetry(refresh=refresh_telemetry)}
                     return st if isinstance(st, dict) else {"status": st}
 
-                return _ok(await _run(_work))
+                return _reply(await _run(_work), tool_name="native_status")
             except Exception as exc:
                 return _err(exc)
 
@@ -1005,15 +1137,16 @@ def create_mcp_server(
                     effective_max = max_items if (max_items is not None or prompt_id or full) else 10
                     return summarize_native_history(c.native_history(prompt_id, max_items=effective_max), full=full)
 
-                return _ok(await _run(_work))
+                return _reply(await _run(_work), tool_name="native_diagnose")
             except Exception as exc:
                 return _err(exc)
 
         @mcp.tool(
             name="native_workflows_read",
             description=(
-                "List saved Native ComfyUI workflows (action='list'), pull one by relative name (action='pull'), "
-                "or compute/compare recipe fingerprints (action='fingerprint')."
+                "List saved Native ComfyUI workflows (action='list', supports query/limit/offset pagination), "
+                "pull one by relative name (action='pull'), or compute/compare recipe fingerprints across BOTH "
+                "Native ComfyUI and Creation Mode workflows (action='fingerprint', include_creation=True by default)."
             ),
             annotations=_RO_LOCAL,
         )
@@ -1023,17 +1156,70 @@ def create_mcp_server(
             refresh: bool = False,
             out_path: str | None = None,
             compare_path: str | None = None,
+            compare_workflow: dict[str, Any] | None = None,
+            include_creation: bool = True,
+            creation_state: str | None = "published",
+            query: str | None = None,
+            limit: int = 30,
+            offset: int = 0,
             full: bool = False,
         ) -> CallToolResult:
             try:
+                capped_limit = max(1, min(int(limit), 200))
+                safe_offset = max(0, int(offset))
+
                 def _work(c: StudioClient) -> dict[str, Any]:
                     if action == "list":
-                        return c.native_workflows_list(refresh=refresh)
+                        raw = c.native_workflows_list(refresh=refresh)
+                        if not isinstance(raw, dict):
+                            return {"workflows": raw}
+                        if isinstance(raw.get("workflows"), list):
+                            wf_rows = [w for w in raw["workflows"] if isinstance(w, dict)]
+                            q = (query or "").strip().lower()
+                            if q:
+                                wf_rows = [
+                                    w
+                                    for w in wf_rows
+                                    if q in str(w.get("path") or w.get("name") or "").lower()
+                                    or q in str(w.get("display_name") or "").lower()
+                                ]
+                            total = len(wf_rows)
+                            sliced = wf_rows[safe_offset : safe_offset + capped_limit]
+                            has_more = (safe_offset + len(sliced)) < total
+                            if not full:
+                                sliced = [
+                                    {
+                                        k: w[k]
+                                        for k in ("source", "path", "name", "display_name", "category", "node_count", "size", "updated_at")
+                                        if k in w and w[k] is not None
+                                    }
+                                    for w in sliced
+                                ]
+                            out_list: dict[str, Any] = {
+                                "total": total,
+                                "returned": len(sliced),
+                                "offset": safe_offset,
+                                "limit": capped_limit,
+                                "has_more": has_more,
+                                **({"next_offset": safe_offset + len(sliced)} if has_more else {}),
+                                "workflows": sliced,
+                            }
+                            for extra_k in ("categories", "drive_account_id"):
+                                if extra_k in raw:
+                                    out_list[extra_k] = raw[extra_k]
+                            return out_list
+                        return raw
                     if action == "fingerprint":
                         return list_native_workflow_fingerprints(
                             c,
                             refresh=refresh,
                             compare_path=compare_path,
+                            compare_workflow=compare_workflow,
+                            include_creation=include_creation,
+                            creation_state=creation_state,
+                            query=query,
+                            limit=capped_limit,
+                            offset=safe_offset,
                             full=full,
                         )
                     if not name:
@@ -1050,7 +1236,67 @@ def create_mcp_server(
                         parsed = raw_bytes.decode("utf-8", errors="replace")
                     return {**meta, "workflow": parsed}
 
-                return _ok(await _run(_work))
+                return _reply(await _run(_work), tool_name="native_workflows_read")
+            except Exception as exc:
+                return _err(exc)
+
+        @mcp.tool(
+            name="native_api_to_canvas",
+            description=(
+                "Convert a ComfyUI API prompt JSON into a clean, grouped Native ComfyUI LiteGraph canvas JSON "
+                "with semantic stage groups and an optional Note info card. Works offline for official core nodes, "
+                "or pass from_native=True / object_info_path for exact live node schemas. Pass out_path to save directly."
+            ),
+            annotations=_RO_LOCAL,
+        )
+        async def native_api_to_canvas(
+            workflow_path: str | None = None,
+            workflow: dict[str, Any] | None = None,
+            from_native: bool = False,
+            object_info_path: str | None = None,
+            object_info: dict[str, Any] | None = None,
+            title: str | None = None,
+            note_text: str | None = None,
+            include_note: bool = True,
+            include_groups: bool = True,
+            seed_control: Literal["fixed", "randomize", "increment", "decrement"] = "fixed",
+            out_path: str | None = None,
+        ) -> CallToolResult:
+            try:
+                def _work(c: StudioClient) -> dict[str, Any]:
+                    graph = load_workflow_input(workflow_path=workflow_path, workflow=workflow, unwrap_prompt=True)
+                    resolved_info: dict[str, Any] | None = None
+                    if object_info is not None:
+                        resolved_info = object_info
+                    elif object_info_path:
+                        loaded = load_json_file(object_info_path)
+                        resolved_info = loaded if isinstance(loaded, dict) else None
+                    elif from_native:
+                        used_classes = sorted(
+                            {str(n.get("class_type")) for n in graph.values() if isinstance(n, dict) and n.get("class_type")}
+                        )
+                        fetched = c.native_object_info(nodes=used_classes or None)
+                        resolved_info = fetched if isinstance(fetched, dict) else None
+                    converted = api_graph_to_canvas(
+                        graph,
+                        object_info=resolved_info,
+                        title=title,
+                        note_text=note_text,
+                        include_note=include_note,
+                        include_groups=include_groups,
+                        seed_control=seed_control,
+                    )
+                    if out_path:
+                        dest = Path(out_path)
+                        dest.parent.mkdir(parents=True, exist_ok=True)
+                        dest.write_text(
+                            json.dumps(converted["canvas"], ensure_ascii=False, indent=2) + "\n",
+                            encoding="utf-8",
+                        )
+                        return {"saved_to": str(dest.resolve()), "summary": converted["summary"]}
+                    return converted
+
+                return _reply(await _run(_work), tool_name="native_api_to_canvas")
             except Exception as exc:
                 return _err(exc)
 
@@ -1080,9 +1326,10 @@ def create_mcp_server(
                         if exc.code == "WAIT_TIMEOUT":
                             return (
                                 {
-                                    "prompt_id": prompt_id,
                                     "timed_out": True,
                                     "still_running": True,
+                                    "effective_wait_seconds": timeout,
+                                    "prompt_id": prompt_id,
                                     "resume_hint": f"Prompt still running; call native_wait(prompt_id={prompt_id!r}) to resume.",
                                 },
                                 [],
@@ -1098,7 +1345,7 @@ def create_mcp_server(
                     return res, images
 
                 data, imgs = await _run(_work)
-                return _ok(data, imgs)
+                return _reply(data, imgs, tool_name="native_wait")
             except Exception as exc:
                 return _err(exc)
 
@@ -1108,7 +1355,7 @@ def create_mcp_server(
             name="native_start",
             description=(
                 "Start a Native ComfyUI Colab GPU session. Confirm GPU spec and CU budget with user first. "
-                "Defaults to short-wait; returns timed_out=True + status when still booting."
+                "Defaults to 180s wait (capped at 300s); returns timed_out=True + status when still booting."
             ),
             annotations=_MUTATE_CLOUD,
         )
@@ -1125,7 +1372,7 @@ def create_mcp_server(
             ctx: Context | None = None,
         ) -> CallToolResult:
             try:
-                timeout = _wait_budget(wait_seconds)
+                timeout = _wait_budget(wait_seconds, long_running=True)
                 on_progress = _make_progress_callback(ctx, "native-start") if wait else None
 
                 def _work(c: StudioClient) -> dict[str, Any]:
@@ -1151,15 +1398,16 @@ def create_mcp_server(
                     except StudioClientError as exc:
                         if exc.code == "WAIT_TIMEOUT":
                             return {
-                                "started": started,
-                                "status": summarize_native_status(exc.detail),
                                 "timed_out": True,
                                 "still_running": True,
+                                "effective_wait_seconds": timeout,
                                 "resume_hint": "Native ComfyUI is still booting; poll with native_status() instead of calling native_start again.",
+                                "started": started,
+                                "status": summarize_native_status(exc.detail),
                             }
                         raise
 
-                return _ok(await _run(_work))
+                return _reply(await _run(_work), tool_name="native_start")
             except Exception as exc:
                 return _err(exc)
 
@@ -1168,7 +1416,7 @@ def create_mcp_server(
             description=(
                 "Prepare workflow models onto the Native ComfyUI local SSD, or resume waiting on an existing prep_id. "
                 "Pass prep_id to inspect/resume, or pass exactly one of: workflow_path (local JSON), "
-                "workflow (inline JSON dict), or ref (e.g. 'comfy:demo.json')."
+                "workflow (inline JSON dict), or ref (e.g. 'comfy:demo.json'). Defaults to 180s wait (capped at 300s)."
             ),
             annotations=_MUTATE_CLOUD,
         )
@@ -1182,7 +1430,7 @@ def create_mcp_server(
             ctx: Context | None = None,
         ) -> CallToolResult:
             try:
-                timeout = _wait_budget(wait_seconds)
+                timeout = _wait_budget(wait_seconds, long_running=True)
 
                 def _work(c: StudioClient) -> dict[str, Any]:
                     clean_prep_id = (prep_id or "").strip() or None
@@ -1201,15 +1449,15 @@ def create_mcp_server(
                         except StudioClientError as exc:
                             if exc.code == "WAIT_TIMEOUT":
                                 return {
-                                    "prep_id": clean_prep_id,
-                                    "latest": exc.detail,
                                     "timed_out": True,
                                     "still_running": True,
                                     "effective_wait_seconds": timeout,
+                                    "prep_id": clean_prep_id,
                                     "resume_hint": (
                                         f"Model preparation is still running on native SSD; "
                                         f"call native_prep(prep_id={clean_prep_id!r}, wait=True) to resume."
                                     ),
+                                    "latest": exc.detail,
                                 }
                             raise
                     payload = build_native_prep_payload(workflow_path=workflow_path, workflow=workflow, ref=ref)
@@ -1224,20 +1472,20 @@ def create_mcp_server(
                     except StudioClientError as exc:
                         if exc.code == "WAIT_TIMEOUT":
                             return {
-                                "started": started,
-                                "prep_id": str(ident),
-                                "latest": exc.detail,
                                 "timed_out": True,
                                 "still_running": True,
                                 "effective_wait_seconds": timeout,
+                                "prep_id": str(ident),
                                 "resume_hint": (
                                     f"Model preparation is still running on native SSD; "
                                     f"call native_prep(prep_id={str(ident)!r}, wait=True) to resume."
                                 ),
+                                "started": started,
+                                "latest": exc.detail,
                             }
                         raise
 
-                return _ok(await _run(_work))
+                return _reply(await _run(_work), tool_name="native_prep")
             except Exception as exc:
                 return _err(exc)
 
@@ -1267,7 +1515,7 @@ def create_mcp_server(
                     graph = load_workflow_input(workflow_path=workflow_path, workflow=workflow, unwrap_prompt=True)
                     prep_result: dict[str, Any] | None = None
                     if prep:
-                        prep_budget = _wait_budget(prep_timeout, default_wait_seconds)
+                        prep_budget = _wait_budget(prep_timeout, long_running=True)
                         prep_id: Any = None
                         try:
                             started_prep = c.native_prep_models({"workflow": graph})
@@ -1303,11 +1551,11 @@ def create_mcp_server(
                                 )
                                 return (
                                     {
-                                        "prep_id": pid_str,
-                                        "stage": "prep",
                                         "timed_out": True,
                                         "still_running": True,
                                         "effective_wait_seconds": prep_budget,
+                                        "prep_id": pid_str,
+                                        "stage": "prep",
                                         "resume_hint": hint,
                                     },
                                     [],
@@ -1333,9 +1581,10 @@ def create_mcp_server(
                         if exc.code == "WAIT_TIMEOUT":
                             return (
                                 {
-                                    "prompt_id": str(prompt_id),
                                     "timed_out": True,
                                     "still_running": True,
+                                    "effective_wait_seconds": timeout,
+                                    "prompt_id": str(prompt_id),
                                     "resume_hint": (
                                         f"Native prompt is still running; DO NOT re-submit. "
                                         f"Call native_wait(prompt_id={str(prompt_id)!r}) to resume."
@@ -1357,7 +1606,7 @@ def create_mcp_server(
                     return run_res, images
 
                 data, imgs = await _run(_work)
-                return _ok(data, imgs)
+                return _reply(data, imgs, tool_name="native_run")
             except Exception as exc:
                 return _err(exc)
 
@@ -1405,7 +1654,7 @@ def create_mcp_server(
                         sync_local=sync_path,
                     )
 
-                return _ok(await _run(_work))
+                return _reply(await _run(_work), tool_name="native_workflow_push")
             except Exception as exc:
                 return _err(exc)
 
@@ -1437,7 +1686,7 @@ def create_mcp_server(
                         return {"updated": True, "response": resp, "queue": c.native_queue()}
                     return c.native_restart(instance_id=instance_id)
 
-                return _ok(await _run(_work))
+                return _reply(await _run(_work), tool_name="native_control")
             except Exception as exc:
                 return _err(exc)
 
@@ -1450,8 +1699,8 @@ def create_mcp_server(
         @mcp.tool(
             name="models_list",
             description=(
-                "List models in Studio Model Library (compact summary by default; supports batch exact/basename "
-                "lookup via filenames=[...] or lightweight filenames_only=True) and optionally active transfer tasks."
+                "List models in Studio Model Library (compact paginated summary by default; supports batch exact/basename "
+                "lookup via filenames=[...], lightweight filenames_only=True, and limit/offset pagination) and optionally active transfer tasks."
             ),
             annotations=_RO_LOCAL,
         )
@@ -1462,10 +1711,19 @@ def create_mcp_server(
             architecture: str | None = None,
             filenames: list[str] | None = None,
             filenames_only: bool = False,
+            limit: int = 30,
+            offset: int = 0,
             summary: bool = True,
             include_tasks: bool = False,
         ) -> CallToolResult:
             try:
+                eff_limit = max(1, min(int(limit), 200))
+                if filenames:
+                    eff_limit = max(eff_limit, len(filenames))
+                elif filenames_only and limit == 30:
+                    eff_limit = 100
+                safe_offset = max(0, int(offset))
+
                 def _work(c: StudioClient) -> dict[str, Any]:
                     data = list_models_data(
                         c,
@@ -1475,6 +1733,8 @@ def create_mcp_server(
                         architecture=architecture,
                         filenames=filenames,
                         filenames_only=filenames_only,
+                        limit=eff_limit,
+                        offset=safe_offset,
                         summary=summary,
                     )
                     out = data if isinstance(data, dict) else {"items": data}
@@ -1482,7 +1742,7 @@ def create_mcp_server(
                         out = {**out, "tasks": c.list_model_tasks()}
                     return out
 
-                return _ok(await _run(_work))
+                return _reply(await _run(_work), tool_name="models_list")
             except Exception as exc:
                 return _err(exc)
 
@@ -1508,7 +1768,7 @@ def create_mcp_server(
                     target = source
                 else:
                     raise StudioClientError("请提供 source（文件路径或 URL）或 workflow（JSON 对象）", code="CLI_INPUT")
-                return _ok(
+                return _reply(
                     await _run(
                         lambda c: inspect_models_with_dedupe(
                             c,
@@ -1516,7 +1776,8 @@ def create_mcp_server(
                             summary=summary,
                             include_optional=include_optional,
                         )
-                    )
+                    ),
+                    tool_name="models_inspect",
                 )
             except Exception as exc:
                 return _err(exc)
@@ -1590,7 +1851,7 @@ def create_mcp_server(
                         raise StudioClientError("resolve 操作需要提供 url", code="CLI_INPUT")
                     return c.resolve_model_url(url, model_type=model_type)
 
-                return _ok(await _run(_work))
+                return _reply(await _run(_work), tool_name="models_search_resolve")
             except Exception as exc:
                 return _err(exc)
 
@@ -1598,7 +1859,7 @@ def create_mcp_server(
             name="models_wait",
             description=(
                 "Concurrently wait for one or more library model IDs (or all_active=True) to finish ingestion. "
-                "Returns timed_out=True with current status if still downloading after wait_seconds."
+                "Defaults to 180s wait (capped at 300s). Returns timed_out=True with current status if still downloading."
             ),
             annotations=_RO_LOCAL,
         )
@@ -1610,7 +1871,7 @@ def create_mcp_server(
             ctx: Context | None = None,
         ) -> CallToolResult:
             try:
-                timeout = _wait_budget(wait_seconds)
+                timeout = _wait_budget(wait_seconds, long_running=True)
                 on_progress = _make_progress_callback(ctx, "models-wait")
 
                 def _work(c: StudioClient) -> dict[str, Any]:
@@ -1640,13 +1901,14 @@ def create_mcp_server(
                             return {
                                 "timed_out": True,
                                 "still_running": True,
+                                "effective_wait_seconds": timeout,
                                 "model_ids": targets,
-                                "latest": latest,
                                 "resume_hint": f"Models are still ingesting; call models_wait(model_ids={targets!r}) to resume.",
+                                "latest": latest,
                             }
                         raise
 
-                return _ok(await _run(_work))
+                return _reply(await _run(_work), tool_name="models_wait")
             except Exception as exc:
                 return _err(exc)
 
@@ -1733,7 +1995,7 @@ def create_mcp_server(
                         return summarize_creation_api_check(payload_out, full=not summary)
                     return {"result": res}
 
-                return _ok(await _run(_work))
+                return _reply(await _run(_work), tool_name="relay_api_check")
             except Exception as exc:
                 return _err(exc)
 
@@ -1742,14 +2004,16 @@ def create_mcp_server(
         @mcp.tool(
             name="models_ingest",
             description=(
-                "M2 zero-GPU model ingestion: action='add' registers & enqueues one or more models into Model Library "
-                "(pass url+model_type or items=[{url, model_type, filename?, sha256?}]); action='prepare' retries an "
-                "existing model_id; action='cancel_task' cancels a transfer task_id. Always confirm with user after M1 first."
+                "M2 zero-GPU model ingestion & maintenance: action='add' registers & enqueues one or more models into "
+                "Model Library (pass url+model_type or items=[{url, model_type, filename?, sha256?}]); action='prepare' "
+                "retries an existing model_id; action='cancel_task' cancels a transfer task_id; action='deduplicate' "
+                "detects (dry_run=True) or safely merges (dry_run=False) duplicate library rows pointing to the same "
+                "physical Drive file + SHA-256 without touching Drive. Wait defaults to 180s (capped at 300s)."
             ),
             annotations=_MUTATE_CLOUD,
         )
         async def models_ingest(
-            action: Literal["add", "prepare", "cancel_task"] = "add",
+            action: Literal["add", "prepare", "cancel_task", "deduplicate"] = "add",
             url: str | None = None,
             model_type: str | None = None,
             filename: str | None = None,
@@ -1758,6 +2022,7 @@ def create_mcp_server(
             model_id: str | None = None,
             prepare_action: Literal["prepare", "verify"] = "prepare",
             task_id: str | None = None,
+            dry_run: bool = True,
             no_prepare: bool = False,
             wait: bool = False,
             wait_seconds: float | None = None,
@@ -1765,9 +2030,11 @@ def create_mcp_server(
             ctx: Context | None = None,
         ) -> CallToolResult:
             try:
-                timeout = _wait_budget(wait_seconds)
+                timeout = _wait_budget(wait_seconds, long_running=True)
 
                 def _work(c: StudioClient) -> dict[str, Any]:
+                    if action == "deduplicate":
+                        return c.deduplicate_model_library(dry_run=dry_run)
                     if action == "cancel_task":
                         if not task_id:
                             raise StudioClientError("cancel_task 需要提供 task_id", code="CLI_INPUT")
@@ -1788,12 +2055,13 @@ def create_mcp_server(
                         except StudioClientError as exc:
                             if exc.code == "WAIT_TIMEOUT":
                                 return {
-                                    "prepare": prep,
-                                    "model_id": model_id,
-                                    "latest": exc.detail,
                                     "timed_out": True,
                                     "still_running": True,
+                                    "effective_wait_seconds": timeout,
+                                    "model_id": model_id,
                                     "resume_hint": f"Call models_wait(model_ids=[{model_id!r}]) to resume.",
+                                    "prepare": prep,
+                                    "latest": exc.detail,
                                 }
                             raise
 
@@ -1865,15 +2133,19 @@ def create_mcp_server(
                             out["wait"] = summarize_models_wait_output(waited, full=full)
                         except StudioClientError as exc:
                             if exc.code == "WAIT_TIMEOUT":
-                                out["timed_out"] = True
-                                out["still_running"] = True
-                                out["latest"] = summarize_models_wait_output(exc.detail, full=full)
-                                out["resume_hint"] = f"Call models_wait(model_ids={wait_ids!r}) to resume."
+                                out = {
+                                    "timed_out": True,
+                                    "still_running": True,
+                                    "effective_wait_seconds": timeout,
+                                    "resume_hint": f"Call models_wait(model_ids={wait_ids!r}) to resume.",
+                                    **out,
+                                    "latest": summarize_models_wait_output(exc.detail, full=full),
+                                }
                             else:
                                 raise
                     return out
 
-                return _ok(await _run(_work))
+                return _reply(await _run(_work), tool_name="models_ingest")
             except Exception as exc:
                 return _err(exc)
 
@@ -1881,8 +2153,10 @@ def create_mcp_server(
             name="workflow_scaffold",
             description=(
                 "M4 scaffold: generate a Creation Mode workflow draft + node/model compliance report from a "
-                "ComfyUI API graph (local workflow_path or inline workflow dict). Use from_native=True while "
-                "Native ComfyUI is warm to auto-fetch exact live /object_info."
+                "ComfyUI API graph (local workflow_path or inline workflow dict). Automatically normalizes "
+                "HF subpath display names, fills a clean default description, and sets adaptive steps/cfg bounds; "
+                "optionally pass model_display_name / description / modality explicitly. Use from_native=True "
+                "while Native ComfyUI is warm to auto-fetch exact live /object_info."
             ),
             annotations=_MUTATE_SAFE,
         )
@@ -1894,8 +2168,11 @@ def create_mcp_server(
             object_info: dict[str, Any] | None = None,
             workflow_key: str | None = None,
             model_id: str | None = None,
+            model_display_name: str | None = None,
             version: str = "1.0.0",
             title: str | None = None,
+            description: str | None = None,
+            modality: Literal["image", "video"] | None = None,
             gpu: str = "L4",
             param_preset: Literal["standard", "full"] = "standard",
             out_path: str | None = None,
@@ -1918,8 +2195,14 @@ def create_mcp_server(
                         payload["workflow_key"] = workflow_key
                     if model_id:
                         payload["model_id"] = model_id
+                    if model_display_name:
+                        payload["model_display_name"] = model_display_name
                     if title:
                         payload["title"] = title
+                    if description:
+                        payload["description"] = description
+                    if modality:
+                        payload["modality"] = modality
                     if gpu:
                         payload["compute_spec"] = gpu_spec(gpu)
                     result = c.scaffold_workflow(payload)
@@ -1933,7 +2216,7 @@ def create_mcp_server(
                         return {**result, "report": compact_report}
                     return result
 
-                return _ok(await _run(_work))
+                return _reply(await _run(_work), tool_name="workflow_scaffold")
             except Exception as exc:
                 return _err(exc)
 
@@ -1968,7 +2251,7 @@ def create_mcp_server(
                         return c.workflow_dependencies(workflow_id)
                     return c.delete_workflow(workflow_id)
 
-                return _ok(await _run(_work))
+                return _reply(await _run(_work), tool_name="workflow_draft_manage")
             except Exception as exc:
                 return _err(exc)
 
@@ -2003,7 +2286,7 @@ def create_mcp_server(
                     published = c.publish_workflow(wf["id"], confirmed=True)
                     return summarize_workflow_publish(accepted, published, full=full)
 
-                return _ok(await _run(_work))
+                return _reply(await _run(_work), tool_name="workflow_review_publish")
             except Exception as exc:
                 return _err(exc)
 
@@ -2014,6 +2297,7 @@ def create_mcp_server(
                 "and CU budget with the user first. Supports reusing an online ephemeral/standby instance via "
                 "`instance_id`/`requested_instance_id` and keeping it alive via `retain_after_smoke=True`. "
                 "For >15-digit 53-bit seeds in `params`, pass them as decimal strings to avoid float rounding. "
+                "Defaults to 180s wait (capped at 300s) and compact job detail (pass full=True for raw). "
                 "Returns outputs + inline ImageContent thumbnails for visual review."
             ),
             annotations=_MUTATE_CLOUD,
@@ -2035,10 +2319,11 @@ def create_mcp_server(
             max_attempts: int | None = None,
             out_dir: str | None = None,
             return_image: Literal["thumbnail", "none"] = "thumbnail",
+            full: bool = False,
             ctx: Context | None = None,
         ) -> CallToolResult:
             try:
-                timeout = _wait_budget(wait_seconds)
+                timeout = _wait_budget(wait_seconds, long_running=True)
                 req_inst = (requested_instance_id or "").strip() or None
                 alias_inst = (instance_id or "").strip() or None
                 if req_inst and alias_inst and req_inst != alias_inst:
@@ -2070,7 +2355,7 @@ def create_mcp_server(
                         idempotency_key=idempotency_key,
                     )
                     if not wait:
-                        return {"job": summarize_job_detail(job), "outputs": []}, []
+                        return {"outputs": [], "job": summarize_job_detail(job, full=full)}, []
                     on_progress = _make_progress_callback(ctx, f"smoke:{str(job['id'])[:8]}")
                     try:
                         final_job = c.wait_job(
@@ -2090,8 +2375,6 @@ def create_mcp_server(
                             ma_part = f", max_attempts={max_attempts}" if max_attempts is not None else ""
                             return (
                                 {
-                                    "job": summarize_job_detail(latest),
-                                    "outputs": [],
                                     "timed_out": True,
                                     "still_running": True,
                                     "effective_wait_seconds": timeout,
@@ -2099,6 +2382,8 @@ def create_mcp_server(
                                         f"Smoke job is still running; DO NOT re-submit. "
                                         f"Call job_status(job_id={job['id']!r}, wait=True{ma_part}) to resume."
                                     ),
+                                    "outputs": [],
+                                    "job": summarize_job_detail(latest, full=full),
                                 },
                                 [],
                             )
@@ -2113,10 +2398,10 @@ def create_mcp_server(
                             return_image=return_image,
                             image_max_dim=max_dim,
                         )
-                    return {"job": summarize_job_detail(final_job), "outputs": outputs}, images
+                    return {"outputs": outputs, "job": summarize_job_detail(final_job, full=full)}, images
 
                 data, imgs = await _run(_work)
-                return _ok(data, imgs)
+                return _reply(data, imgs, tool_name="workflow_smoke")
             except Exception as exc:
                 return _err(exc)
 
@@ -2172,7 +2457,8 @@ def create_mcp_server(
             ctx: Context | None = None,
         ) -> CallToolResult:
             try:
-                timeout = _wait_budget(wait_seconds)
+                is_long = action in {"creation_warmup", "creation_test"}
+                timeout = _wait_budget(wait_seconds, long_running=is_long)
                 resolved_seed = coerce_int_seed(seed, field_name="seed")
 
                 def _work(c: StudioClient) -> tuple[dict[str, Any], list[tuple[bytes, str]]]:
@@ -2218,10 +2504,10 @@ def create_mcp_server(
                                 pid = (exc.detail or {}).get("prompt_id") if isinstance(exc.detail, dict) else None
                                 return (
                                     {
-                                        "prompt_id": pid,
                                         "timed_out": True,
                                         "still_running": True,
                                         "effective_wait_seconds": timeout,
+                                        "prompt_id": pid,
                                         "resume_hint": (
                                             f"Native API test is still running; call native_wait(prompt_id={pid!r}) to resume."
                                         ),
@@ -2299,13 +2585,14 @@ def create_mcp_server(
                                 return c.creation_api_warmup_status(started["id"]), []
                             except StudioClientError as exc:
                                 if exc.code == "WAIT_TIMEOUT":
+                                    latest = exc.detail if isinstance(exc.detail, dict) else started
                                     return (
                                         {
-                                            "job": exc.detail if isinstance(exc.detail, dict) else started,
                                             "timed_out": True,
                                             "still_running": True,
                                             "effective_wait_seconds": timeout,
                                             "resume_hint": f"Warmup still running; call job_status(job_id={started['id']!r}, wait=True).",
+                                            "job": summarize_job_detail(latest, full=full),
                                         },
                                         [],
                                     )
@@ -2343,11 +2630,11 @@ def create_mcp_server(
                             )
                             return (
                                 {
-                                    "prompt_id": pid,
-                                    "job_id": pid,
                                     "timed_out": True,
                                     "still_running": True,
                                     "effective_wait_seconds": timeout,
+                                    "prompt_id": pid,
+                                    "job_id": pid,
                                     "resume_hint": hint,
                                 },
                                 [],
@@ -2363,13 +2650,28 @@ def create_mcp_server(
                     return res, imgs
 
                 data, imgs = await _run(_work)
-                return _ok(data, imgs)
+                return _reply(data, imgs, tool_name="relay_api_manage")
             except Exception as exc:
                 return _err(exc)
 
     # ══════════════════════════════════════════════════════════════════════════
     # MCP RESOURCES (Read-only context URIs)
     # ══════════════════════════════════════════════════════════════════════════
+
+    def _resource_json(data: Any, *, name: str) -> str:
+        pretty = _pretty_json_enabled()
+        guarded = (
+            enforce_response_budget(
+                data,
+                max_bytes=effective_max_response_bytes,
+                tool_name=f"resource_{name}",
+                pretty=pretty,
+                spill_dir=spill_dir,
+            )
+            if isinstance(data, dict)
+            else data
+        )
+        return dumps_compact(guarded, pretty=pretty)
 
     @mcp.resource(
         "studio://status",
@@ -2378,17 +2680,17 @@ def create_mcp_server(
         mime_type="application/json",
     )
     async def resource_status() -> str:
-        return json.dumps(await _run(get_studio_status), ensure_ascii=False, indent=2)
+        return _resource_json(await _run(get_studio_status), name="status")
 
     @mcp.resource(
         "studio://workflows",
         name="Published Workflows",
-        description="Compact summary of published Creation Mode workflows and their parameter keys.",
+        description="Ultra-slim summary of published Creation Mode workflows and their base models / LoRAs.",
         mime_type="application/json",
     )
     async def resource_workflows() -> str:
-        data = await _run(lambda c: list_workflows_data(c, state="published"))
-        return json.dumps(data, ensure_ascii=False, indent=2)
+        data = await _run(lambda c: list_workflows_data(c, state="published", limit=30))
+        return _resource_json(data, name="workflows")
 
     @mcp.resource(
         "studio://workflows/{workflow_key}/schema",
@@ -2401,17 +2703,17 @@ def create_mcp_server(
             row = resolve_workflow_row(c, workflow_key)
             return c.workflow_schema(row["id"])
 
-        return json.dumps(await _run(_work), ensure_ascii=False, indent=2)
+        return _resource_json(await _run(_work), name="workflow_schema")
 
     @mcp.resource(
         "studio://models",
         name="Model Library Summary",
-        description="Compact summary and statistics of Studio Model Library.",
+        description="Compact paginated summary and statistics of Studio Model Library.",
         mime_type="application/json",
     )
     async def resource_models() -> str:
-        data = await _run(lambda c: list_models_data(c, summary=True))
-        return json.dumps(data, ensure_ascii=False, indent=2)
+        data = await _run(lambda c: list_models_data(c, summary=True, limit=30))
+        return _resource_json(data, name="models")
 
     @mcp.resource(
         "studio://accounts",
@@ -2421,7 +2723,7 @@ def create_mcp_server(
     )
     async def resource_accounts() -> str:
         data = await _run(lambda c: list_accounts_data(c))
-        return json.dumps(data, ensure_ascii=False, indent=2)
+        return _resource_json(data, name="accounts")
 
     @mcp.resource(
         "studio://instances",
@@ -2438,7 +2740,7 @@ def create_mcp_server(
             ]
             return {"instances": rows}
 
-        return json.dumps(await _run(_work), ensure_ascii=False, indent=2)
+        return _resource_json(await _run(_work), name="instances")
 
     @mcp.resource(
         "studio://reverse/catalog",
@@ -2448,7 +2750,7 @@ def create_mcp_server(
     )
     async def resource_reverse_catalog() -> str:
         data = await _run(lambda c: c.reverse_catalog(provider="hf_space"))
-        return json.dumps(data, ensure_ascii=False, indent=2)
+        return _resource_json(data, name="reverse_catalog")
 
     # ══════════════════════════════════════════════════════════════════════════
     # MCP PROMPTS (Distilled SOPs from studio-generate & studio-workflow-onboarding)
@@ -2563,6 +2865,8 @@ def run_stdio_server(
     profile: str | None = None,
     toolsets: str | Iterable[str] | None = None,
     image_max_dim: int | None = None,
+    max_wait_seconds: float | None = None,
+    max_response_bytes: int | None = None,
 ) -> None:
     server = create_mcp_server(
         base_url=base_url,
@@ -2570,6 +2874,8 @@ def run_stdio_server(
         profile=profile,
         toolsets=toolsets,
         image_max_dim=image_max_dim,
+        max_wait_seconds=max_wait_seconds,
+        max_response_bytes=max_response_bytes,
     )
     server.run(transport="stdio")
 
@@ -2598,6 +2904,21 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help=f"Max thumbnail dimension for inline MCP ImageContent (default: {DEFAULT_IMAGE_MAX_DIM})",
     )
+    parser.add_argument(
+        "--max-wait-seconds",
+        type=float,
+        default=None,
+        help=f"Upper cap for per-call wait_seconds (default: {int(DEFAULT_MAX_WAIT_SECONDS)}s; env STUDIO_MCP_MAX_WAIT_SECONDS)",
+    )
+    parser.add_argument(
+        "--max-response-bytes",
+        type=int,
+        default=None,
+        help=(
+            f"Hard UTF-8 byte budget per tool response before safe structured trimming + local spill file "
+            f"(default: {DEFAULT_MAX_RESPONSE_BYTES}; 0 disables; env STUDIO_MCP_MAX_RESPONSE_BYTES)"
+        ),
+    )
     return parser
 
 
@@ -2609,6 +2930,8 @@ def main(argv: list[str] | None = None) -> int:
         profile=args.profile,
         toolsets=args.toolsets,
         image_max_dim=args.image_max_dim,
+        max_wait_seconds=args.max_wait_seconds,
+        max_response_bytes=args.max_response_bytes,
     )
     return 0
 

@@ -32,6 +32,7 @@ from .service import (
 from .service import (
     CONFIG_PATH,
     add_single_model_item,
+    api_graph_to_canvas,
     build_native_prep_payload,
     build_transfer_payload,
     coerce_workflow_params,
@@ -466,8 +467,12 @@ def _cmd_models(client: StudioClient, args: argparse.Namespace) -> Any:
             architecture=args.architecture,
             filenames=getattr(args, "filenames", None),
             filenames_only=bool(getattr(args, "filenames_only", False)),
+            limit=getattr(args, "limit", None),
+            offset=int(getattr(args, "offset", 0) or 0),
             summary=not args.full,
         )
+    if sub == "dedupe":
+        return client.deduplicate_model_library(dry_run=not bool(getattr(args, "apply", False)))
     if sub == "inspect":
         return inspect_models_with_dedupe(
             client,
@@ -767,6 +772,11 @@ def _cmd_native(client: StudioClient, args: argparse.Namespace) -> Any:
                 client,
                 refresh=args.refresh,
                 compare_path=args.compare,
+                include_creation=not bool(getattr(args, "no_creation", False)),
+                creation_state=getattr(args, "creation_state", "published"),
+                query=getattr(args, "query", None),
+                limit=getattr(args, "limit", None),
+                offset=int(getattr(args, "offset", 0) or 0),
                 full=bool(getattr(args, "full", False)),
             )
         if wf_sub == "pull":
@@ -795,6 +805,34 @@ def _cmd_native(client: StudioClient, args: argparse.Namespace) -> Any:
                 sync_local=src_path if args.sync_local else None,
             )
         raise StudioClientError("未知的 native workflows 子命令")
+    if sub == "api-to-canvas":
+        raw = load_json_file(args.api_graph)
+        graph = raw["prompt"] if isinstance(raw, dict) and isinstance(raw.get("prompt"), dict) else raw
+        resolved_info: dict[str, Any] | None = None
+        if args.object_info:
+            loaded = load_json_file(args.object_info)
+            resolved_info = loaded if isinstance(loaded, dict) else None
+        elif args.from_native:
+            used_classes = sorted(
+                {str(n.get("class_type")) for n in (graph.values() if isinstance(graph, dict) else ()) if isinstance(n, dict) and n.get("class_type")}
+            )
+            fetched = client.native_object_info(nodes=used_classes or None)
+            resolved_info = fetched if isinstance(fetched, dict) else None
+        converted = api_graph_to_canvas(
+            graph,
+            object_info=resolved_info,
+            title=args.title,
+            note_text=args.note,
+            include_note=not args.no_note,
+            include_groups=not args.no_groups,
+            seed_control=args.seed_control,
+        )
+        if args.out:
+            dest = Path(args.out)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_text(json.dumps(converted["canvas"], ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            return {"saved_to": str(dest.resolve()), "summary": converted["summary"]}
+        return converted
     if sub == "object-info":
         data = client.native_object_info(nodes=args.node)
         if args.keys_only and isinstance(data, dict):
@@ -981,6 +1019,10 @@ def _cmd_workflow(client: StudioClient, args: argparse.Namespace) -> Any:
             model_id=args.model_id,
             state=args.state,
             active_only=args.active_only,
+            query=getattr(args, "query", None),
+            limit=getattr(args, "limit", None),
+            offset=int(getattr(args, "offset", 0) or 0),
+            include_models=not bool(getattr(args, "no_models", False)),
             full=args.full,
         )
     if sub == "get":
@@ -1003,8 +1045,14 @@ def _cmd_workflow(client: StudioClient, args: argparse.Namespace) -> Any:
             payload["workflow_key"] = args.key
         if args.model_id:
             payload["model_id"] = args.model_id
+        if getattr(args, "model_display_name", None):
+            payload["model_display_name"] = args.model_display_name
         if args.title:
             payload["title"] = args.title
+        if getattr(args, "description", None):
+            payload["description"] = args.description
+        if getattr(args, "modality", None):
+            payload["modality"] = args.modality
         if args.gpu:
             payload["compute_spec"] = _gpu_spec(args.gpu)
         result = client.scaffold_workflow(payload)
@@ -1241,12 +1289,29 @@ def _cmd_accounts(client: StudioClient, args: argparse.Namespace) -> Any:
 def _cmd_jobs(client: StudioClient, args: argparse.Namespace) -> Any:
     sub = args.jobs_cmd
     if sub == "list":
-        rows = client.list_jobs(project_id=args.project_id, include_cleared=args.include_cleared)
+        rows = [r for r in client.list_jobs(project_id=args.project_id, include_cleared=args.include_cleared) if isinstance(r, dict)]
         if args.active:
-            rows = [r for r in rows if isinstance(r, dict) and str(r.get("state") or "").lower() in _ACTIVE_JOB_STATES]
+            rows = [r for r in rows if str(r.get("state") or "").lower() in _ACTIVE_JOB_STATES]
+        total = len(rows)
+        start = max(0, int(getattr(args, "offset", 0) or 0))
+        lim = getattr(args, "limit", None)
+        if lim is not None and lim > 0:
+            sliced = rows[start : start + int(lim)]
+            has_more = (start + len(sliced)) < total
+        else:
+            sliced = rows[start:]
+            has_more = False
         if not args.full:
-            rows = [_summarize_job_row(r) for r in rows if isinstance(r, dict)]
-        return {"jobs": rows}
+            sliced = [_summarize_job_row(r) for r in sliced]
+        return {
+            "total": total,
+            "returned": len(sliced),
+            "offset": start,
+            **({"limit": int(lim)} if lim is not None and lim > 0 else {}),
+            "has_more": has_more,
+            **({"next_offset": start + len(sliced)} if has_more else {}),
+            "jobs": sliced,
+        }
     if sub == "status":
         if args.wait:
             try:
@@ -1505,8 +1570,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_ml.add_argument("--architecture", help="Filter by model architecture")
     p_ml.add_argument("--filename", dest="filenames", action="append", help="Exact/basename filename filter (repeatable)")
     p_ml.add_argument("--filenames-only", action="store_true", help="Return only matching filenames list")
+    p_ml.add_argument("--limit", type=int, default=None, help="Page size limit")
+    p_ml.add_argument("--offset", type=int, default=0, help="Pagination offset (default: 0)")
     p_ml.add_argument("--summary", action="store_true", help="Compact summary mode (default; kept for compatibility)")
     p_ml.add_argument("--full", action="store_true", help="Return full model records including source_identity and type catalog")
+    p_mded = m_sub.add_parser("dedupe", help="Preview (default) or safely merge duplicate Model Library index records sharing the same physical Drive file + SHA-256")
+    p_mded.add_argument("--apply", action="store_true", help="Actually merge duplicate DB records and rebind references (never deletes Drive files)")
     p_mi = m_sub.add_parser("inspect", help="Inspect workflow JSON/URL models & near-duplicates (compact by default; pass --full for raw dependencies)")
     p_mi.add_argument("source", help="Path to workflow JSON or remote URL")
     p_mi.add_argument("--summary", action="store_true", help="Compact summary mode (default; kept for compatibility)")
@@ -1590,9 +1659,14 @@ def build_parser() -> argparse.ArgumentParser:
     nw_sub = p_nw.add_subparsers(dest="native_workflows_cmd", required=True)
     p_nwl = nw_sub.add_parser("list", help="List saved native ComfyUI workflows")
     p_nwl.add_argument("--refresh", action="store_true", help="Refresh rclone VFS cache before listing")
-    p_nwfp = nw_sub.add_parser("fingerprint", help="List or compare lightweight model/LoRA recipe fingerprints across saved workflows")
+    p_nwfp = nw_sub.add_parser("fingerprint", help="List or cross-pool compare lightweight model/LoRA recipe fingerprints across Native & Creation workflows")
     p_nwfp.add_argument("--refresh", action="store_true", help="Refresh workflow cache before listing")
-    p_nwfp.add_argument("--compare", help="Compare a local workflow JSON against saved workflows to detect duplicates/overlaps")
+    p_nwfp.add_argument("--compare", help="Compare a local workflow JSON against saved Native + Creation workflows to detect duplicates/overlaps")
+    p_nwfp.add_argument("--no-creation", action="store_true", help="Exclude Creation Mode workflows from cross-pool fingerprint comparison")
+    p_nwfp.add_argument("--creation-state", default="published", help="Creation Mode state filter for cross-pool compare (default: published; use 'all' for all states)")
+    p_nwfp.add_argument("--q", dest="query", help="Filter listed workflow fingerprints by path/model/LoRA substring")
+    p_nwfp.add_argument("--limit", type=int, default=None, help="Page size limit when listing fingerprints")
+    p_nwfp.add_argument("--offset", type=int, default=0, help="Pagination offset (default: 0)")
     p_nwfp.add_argument("--full", action="store_true", help="Include full saved workflows list even when --compare is set")
     p_nwpull = nw_sub.add_parser("pull", help="Pull a workflow JSON from ComfyUI userdata/workflows")
     p_nwpull.add_argument("name", help="Workflow relative path (e.g. demo.json or folder/demo.json)")
@@ -1604,6 +1678,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_nwpush.add_argument("--no-refresh", action="store_true", help="Skip post-push workflow list refresh")
     p_nwpush.add_argument("--userdata", action="store_true", help="Write directly to /comfy/native/userdata")
     p_nwpush.add_argument("--sync-local", action="store_true", help="Write canonicalized readback bytes back to local file when json_equal")
+
+    p_natc = n_sub.add_parser("api-to-canvas", help="Convert a ComfyUI API prompt JSON into a grouped Native LiteGraph canvas JSON")
+    p_natc.add_argument("api_graph", help="Path to local ComfyUI API prompt JSON")
+    p_natc.add_argument("-o", "--out", help="Write generated LiteGraph canvas JSON to file")
+    p_natc.add_argument("--from-native", action="store_true", help="Fetch live /object_info from active Native ComfyUI for exact node schemas")
+    p_natc.add_argument("--object-info", help="Local object_info JSON file")
+    p_natc.add_argument("--title", help="Optional canvas/Note card title")
+    p_natc.add_argument("--note", help="Custom Note card text (auto-generated summary if omitted)")
+    p_natc.add_argument("--no-note", action="store_true", help="Omit the Note info card")
+    p_natc.add_argument("--no-groups", action="store_true", help="Omit semantic stage groups")
+    p_natc.add_argument("--seed-control", choices=["fixed", "randomize", "increment", "decrement"], default="fixed")
 
     p_noi = n_sub.add_parser("object-info", help="Fetch live /object_info from native ComfyUI")
     p_noi.add_argument("--node", action="append", help="Filter by node class_type (repeatable)")
@@ -1674,10 +1759,14 @@ def build_parser() -> argparse.ArgumentParser:
     # workflow (Creation Mode)
     p_w = sub.add_parser("workflow", aliases=["workflows"], help="Creation-mode workflow scaffold, upsert, review, smoke, and publish")
     w_sub = p_w.add_subparsers(dest="workflow_cmd", required=True)
-    p_wl = w_sub.add_parser("list", help="List workflows (compact summary by default; pass --full for api_graph/object_info)")
+    p_wl = w_sub.add_parser("list", help="List workflows (ultra-slim summary with models_summary by default; pass --full for api_graph/object_info)")
     p_wl.add_argument("--model-id")
     p_wl.add_argument("--state", help="Filter by workflow state (draft, validated, published)")
     p_wl.add_argument("--active-only", action="store_true", help="Only show active published versions")
+    p_wl.add_argument("--q", dest="query", help="Filter by key, title, model_id, base model, or LoRA substring")
+    p_wl.add_argument("--limit", type=int, default=None, help="Page size limit")
+    p_wl.add_argument("--offset", type=int, default=0, help="Pagination offset (default: 0)")
+    p_wl.add_argument("--no-models", action="store_true", help="Omit lightweight models_summary from compact rows")
     p_wl.add_argument("--full", action="store_true", help="Return full rows including api_graph and object_info")
     p_wg = w_sub.add_parser("get", help="Get full workflow record by ID or workflow_key (pass --summary for compact)")
     p_wg.add_argument("workflow")
@@ -1691,8 +1780,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_ws.add_argument("--object-info", help="Local object_info JSON file")
     p_ws.add_argument("--key", help="workflow_key override")
     p_ws.add_argument("--model-id", help="model_id override")
+    p_ws.add_argument("--model-display-name", help="Human-friendly display name for draft.model.display_name")
     p_ws.add_argument("--version", default="1.0.0")
     p_ws.add_argument("--title")
+    p_ws.add_argument("--description", help="Workflow description for manifest.description")
+    p_ws.add_argument("--modality", choices=["image", "video"], help="Override inferred modality")
     p_ws.add_argument("--gpu", default="L4")
     p_ws.add_argument("--param-preset", choices=["standard", "full"], default="standard", help="Parameter exposure preset (default: standard)")
     p_ws.add_argument("-o", "--out", help="Write generated draft JSON to file")
@@ -1837,6 +1929,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_jl.add_argument("--active", action="store_true", help="Only show active/in-progress jobs")
     p_jl.add_argument("--project-id")
     p_jl.add_argument("--include-cleared", action="store_true")
+    p_jl.add_argument("--limit", type=int, default=None, help="Page size limit")
+    p_jl.add_argument("--offset", type=int, default=0, help="Pagination offset (default: 0)")
     p_jl.add_argument("--full", action="store_true")
     p_js = j_sub.add_parser("status", help="Inspect or wait on a job by ID (compact by default)")
     p_js.add_argument("job_id")
@@ -1967,6 +2061,18 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Max thumbnail dimension for inline MCP ImageContent (default: 1024)",
     )
+    p_mcp.add_argument(
+        "--max-wait-seconds",
+        type=float,
+        default=None,
+        help="Upper cap for per-call wait_seconds (default: 300s; env STUDIO_MCP_MAX_WAIT_SECONDS)",
+    )
+    p_mcp.add_argument(
+        "--max-response-bytes",
+        type=int,
+        default=None,
+        help="Hard UTF-8 byte budget per MCP tool response before safe trim + local spill file (default: 12000; 0 disables)",
+    )
 
     return parser
 
@@ -2002,6 +2108,8 @@ def main(argv: list[str] | None = None, *, client: StudioClient | None = None) -
                 profile=args.profile,
                 toolsets=args.toolsets,
                 image_max_dim=args.image_max_dim,
+                max_wait_seconds=args.max_wait_seconds,
+                max_response_bytes=args.max_response_bytes,
             )
             return 0
         owns_client = client is None

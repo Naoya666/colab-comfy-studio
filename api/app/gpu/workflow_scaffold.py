@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import re
 from collections.abc import Mapping
+from pathlib import PurePosixPath
 from typing import Any
 
 from . import model_dependencies as deps
@@ -59,6 +60,44 @@ _PROMPT_NODE_HINTS = (
 _SAMPLER_NODE_HINTS = ("ksampler", "samplercustom", "randomnoise", "basicscheduler", "modelsampling")
 _LATENT_NODE_HINTS = ("emptylatent", "emptysd3latent", "emptyflux", "emptyhunyuan", "emptyimage")
 _VIDEO_NODE_HINTS = ("savevideo", "vhs_videocombine", "createvideo", "videolinear")
+
+
+_WEIGHT_EXTS = (".safetensors", ".ckpt", ".gguf", ".pt", ".pth", ".bin", ".onnx")
+
+
+def _friendly_model_display_name(raw_name: str | None, fallback: str) -> str:
+    """Turn HF repo subpaths or filenames into clean human-friendly display names."""
+    if not isinstance(raw_name, str) or not raw_name.strip():
+        return fallback
+    cleaned = raw_name.strip()
+    low = cleaned.lower()
+    looks_like_path = ("\\" in cleaned) or ("/" in cleaned and " / " not in cleaned)
+    has_weight_ext = low.endswith(_WEIGHT_EXTS)
+    if looks_like_path or has_weight_ext:
+        cleaned = PurePosixPath(cleaned.replace("\\", "/")).name
+    low = cleaned.lower()
+    for ext in _WEIGHT_EXTS:
+        if low.endswith(ext):
+            cleaned = cleaned[: -len(ext)]
+            break
+    cleaned = cleaned.strip()
+    return cleaned or fallback
+
+
+def _default_manifest_description(
+    graph: Mapping[str, Mapping[str, Any]],
+    *,
+    modality: str,
+    model_display_name: str,
+    title: str,
+) -> str:
+    has_load_image = any(str(n.get("class_type") or "") == "LoadImage" for n in graph.values())
+    if modality == "video":
+        task = "图生视频" if has_load_image else "文生视频"
+    else:
+        task = "图生图" if has_load_image else "文生图"
+    anchor = (model_display_name or title).strip()
+    return f"基于 {anchor} 的{task}工作流" if anchor else f"{task}工作流"
 
 
 def _slugify(value: str, fallback: str) -> str:
@@ -403,16 +442,30 @@ def infer_parameters(
                     advanced=True, default_override=-1, min_override=0, max_override=9007199254740991,
                 )
         if "steps" in inputs and isinstance(inputs["steps"], int) and not isinstance(inputs["steps"], bool):
+            steps_val = inputs["steps"]
+            if steps_val <= 12:
+                steps_max = 30
+            elif steps_val <= 50:
+                steps_max = 60
+            else:
+                steps_max = max(100, steps_val)
             add_param(
-                "steps", nid, cls, "steps", inputs["steps"],
+                "steps", nid, cls, "steps", steps_val,
                 kind="integer", label="步数", description="采样迭代步数",
-                advanced=True, min_override=1, max_override=100,
+                advanced=True, min_override=1, max_override=steps_max,
             )
         if "cfg" in inputs and isinstance(inputs["cfg"], (int, float)) and not isinstance(inputs["cfg"], bool):
+            cfg_val = float(inputs["cfg"])
+            if cfg_val <= 2.5:
+                cfg_max = 10.0
+            elif cfg_val <= 10.0:
+                cfg_max = 15.0
+            else:
+                cfg_max = max(20.0, round(cfg_val + 5.0, 1))
             add_param(
-                "cfg", nid, cls, "cfg", float(inputs["cfg"]),
+                "cfg", nid, cls, "cfg", cfg_val,
                 kind="number", label="CFG 引导强度", description="提示词引导强度（CFG）",
-                advanced=True, min_override=0.0, max_override=20.0, step_override=0.1,
+                advanced=True, min_override=0.0, max_override=cfg_max, step_override=0.1,
             )
         if "denoise" in inputs and isinstance(inputs["denoise"], (int, float)) and not isinstance(inputs["denoise"], bool):
             denoise_val = float(inputs["denoise"])
@@ -640,15 +693,25 @@ def _build_model_draft(
     modality: str,
     primary_model: dict[str, Any] | None,
     weights: list[dict[str, Any]],
+    *,
+    model_display_name: str | None = None,
 ) -> dict[str, Any]:
     total_bytes = sum(int(w.get("size") or 0) for w in weights)
     weights_gb = round(max(1.0, total_bytes / (1024**3)), 1) if total_bytes > 0 else 8.0
     disk_gb = round(weights_gb * 1.25 + 2.0, 1)
     min_vram_gb = 16 if weights_gb <= 12 else 24
 
+    if isinstance(model_display_name, str) and model_display_name.strip():
+        resolved_display_name = model_display_name.strip()
+    elif primary_model:
+        raw_disp = primary_model.get("display_name") or primary_model.get("filename")
+        resolved_display_name = _friendly_model_display_name(raw_disp, model_id)
+    else:
+        resolved_display_name = model_id
+
     draft: dict[str, Any] = {
         "model_id": model_id,
-        "display_name": (primary_model.get("display_name") or primary_model.get("filename")) if primary_model else model_id,
+        "display_name": resolved_display_name,
         "license": "other",
         "modality": modality,
         "resource_profile": {
@@ -680,6 +743,7 @@ def build_workflow_scaffold(
     library_models: list[dict[str, Any]],
     workflow_key: str | None = None,
     model_id: str | None = None,
+    model_display_name: str | None = None,
     version: str = "1.0.0",
     title: str | None = None,
     description: str = "",
@@ -713,6 +777,24 @@ def build_workflow_scaffold(
     resolved_commit = (comfyui_commit or RECOMMENDED_COMFY_COMMIT).strip().lower()
     resolved_compute = copy.deepcopy(compute_spec) if isinstance(compute_spec, dict) else copy.deepcopy(_DEFAULT_COMPUTE_SPEC)
 
+    model_draft = _build_model_draft(
+        resolved_model_id,
+        inferred_modality,
+        primary_model,
+        weights,
+        model_display_name=model_display_name,
+    )
+    resolved_description = (
+        description.strip()
+        if isinstance(description, str) and description.strip()
+        else _default_manifest_description(
+            graph,
+            modality=inferred_modality,
+            model_display_name=str(model_draft.get("display_name") or resolved_model_id),
+            title=resolved_title,
+        )
+    )
+
     resolved_preset = (param_preset or "standard").strip().lower()
     parameters = infer_parameters(graph, trimmed_info, param_preset=resolved_preset)
     manifest: dict[str, Any] = {
@@ -720,7 +802,7 @@ def build_workflow_scaffold(
         "model_id": resolved_model_id,
         "version": version,
         "title": resolved_title,
-        "description": description,
+        "description": resolved_description,
         "modality": inferred_modality,
         "executor": "comfyui",
         "compute_spec": resolved_compute,
@@ -760,7 +842,6 @@ def build_workflow_scaffold(
     if not validation_ok and validation_error and not missing_info:
         blockers.append(f"manifest 静态校验未通过：{validation_error}")
 
-    model_draft = _build_model_draft(resolved_model_id, inferred_modality, primary_model, weights)
     draft = {
         "workflow_key": resolved_key,
         "model_id": resolved_model_id,
