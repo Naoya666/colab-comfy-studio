@@ -172,7 +172,7 @@ export function useGalleryState({
   }, [pendingRouteAssetId, gallery, projectGallery, galleryProjectFilter]);
 
   const lastLoadedKey = useRef<string | null>(null);
-  const needsGallery = tab === '作品' || tab === '提示词' || tab === '资产' || Boolean(pendingRouteAssetId);
+  const needsGallery = tab === '作品' || tab === '创作' || tab === '资产' || Boolean(pendingRouteAssetId);
 
   useEffect(() => {
     if (!loggedIn) {

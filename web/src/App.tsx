@@ -53,11 +53,11 @@ import {
 } from './lib/create-runtime-prefs';
 import styles from './gpu.module.css';
 
+const NativeCreatePage = lazy(() => import('./pages/NativeCreatePage').then((m) => ({ default: m.NativeCreatePage })));
 const NativeComfyPage = lazy(() => import('./pages/NativeComfyPage').then((m) => ({ default: m.NativeComfyPage })));
 const NativeWorkflowManagerPage = lazy(() => import('./pages/NativeWorkflowManagerPage').then((m) => ({ default: m.NativeWorkflowManagerPage })));
 const ModelLibraryPage = lazy(() => import('./pages/ModelLibraryPage').then((m) => ({ default: m.ModelLibraryPage })));
 const SetNativeWorkflowCoverModal = lazy(() => import('./components/NativeWorkflowModals').then((m) => ({ default: m.SetNativeWorkflowCoverModal })));
-const PromptToolsPage = lazy(() => import('./pages/PromptToolsPage').then((m) => ({ default: m.PromptToolsPage })));
 const SettingsPanel = lazy(() => import('./pages/SettingsPage').then((m) => ({ default: m.SettingsPanel })));
 const GalleryPanel = lazy(() => import('./pages/GalleryPage').then((m) => ({ default: m.GalleryPanel })));
 const TasksPanel = lazy(() => import('./pages/JobsPage').then((m) => ({ default: m.TasksPanel })));
@@ -66,13 +66,13 @@ const JobDetailInspector = lazy(() => import('./components/JobDetailInspector').
 const GalleryViewer = lazy(() => import('./components/GalleryViewer').then((m) => ({ default: m.GalleryViewer })));
 const NativeGalleryPanel = lazy(() => import('./components/NativeGalleryPanel').then((m) => ({ default: m.NativeGalleryPanel })));
 
-const mobileTabs: MainTab[] = ['原生 ComfyUI', '资产', '作品', '提示词', '任务', '算力'];
-const desktopTabs: MainTab[] = ['原生 ComfyUI', '资产', '作品', '提示词', '任务', '算力', '设置'];
+const mobileTabs: MainTab[] = ['创作', '原生 ComfyUI', '资产', '作品', '任务', '算力'];
+const desktopTabs: MainTab[] = ['创作', '原生 ComfyUI', '资产', '作品', '任务', '算力', '设置'];
 const tabIcons: Record<MainTab, typeof Sparkles> = {
+  创作: Sparkles,
   '原生 ComfyUI': Workflow,
   资产: Layers,
   作品: ImageIcon,
-  提示词: Sparkles,
   任务: Zap,
   算力: Cpu,
   设置: SettingsIcon,
@@ -108,6 +108,7 @@ export default function App() {
   const [settingsSection, setSettingsSection] = useState<SettingsSection>(initialRoute.settingsSection);
   const [pendingModelInspect, setPendingModelInspect] = useState<PendingWorkflowDependencyInspect | null>(null);
   const [pendingNativeImport, setPendingNativeImport] = useState<PendingNativeWorkflowImport | null>(null);
+  const [initialCreateWorkflow, setInitialCreateWorkflow] = useState<{ source: 'comfy' | 'warmup'; path: string } | null>(null);
   const [coverPickerAsset, setCoverPickerAsset] = useState<GalleryAsset | null>(null);
   const [coverPickerWorkflows, setCoverPickerWorkflows] = useState<WorkspaceWorkflowItem[]>([]);
   const [adminRole, setAdminRole] = useState(false);
@@ -185,7 +186,7 @@ export default function App() {
   const activeProject = projects.find((p) => p.id === projectId);
   const realEnabled = Boolean(settings?.real_enabled) && settings?.offline_mode !== true;
   const activeProvider: Provider = realEnabled ? 'colab' : 'mock';
-  const galleryOutputs = tab === '作品' || tab === '提示词'
+  const galleryOutputs = tab === '作品' || tab === '创作'
     ? jobs.flatMap((job) => job.output_asset_ids || []).join(',')
     : '';
   const detailRevision = jobs.find((job) => job.id === detailId)?.updated_at;
@@ -216,7 +217,7 @@ export default function App() {
   const openReverseWithFile = useCallback((file: File, label?: string) => {
     setReverseReview(null);
     setReverseLaunch({ kind: 'file', file, label, token: keyId() });
-    setTab('提示词');
+    setTab('创作');
   }, []);
 
   const gs = useGalleryState({
@@ -248,7 +249,7 @@ export default function App() {
       label: asset.filename ? `作品库 · ${asset.filename}` : '作品库',
       token: keyId(),
     });
-    setTab('提示词');
+    setTab('创作');
   }
 
   function sendAssetToLlmAssistant(asset: GalleryAsset) {
@@ -262,7 +263,7 @@ export default function App() {
     }
     gs.closeViewers();
     setLlmLaunchAsset(asset);
-    setTab('提示词');
+    setTab('创作');
   }
 
   // Sync route state to URL hash & listen to browser back/forward
@@ -939,6 +940,35 @@ export default function App() {
 
       <main className={styles.page}>
         <Suspense fallback={<p className="muted small" role="status">正在加载页面…</p>}>
+          {tab === '创作' && (
+            <NativeCreatePage
+              projectId={projectId || null}
+              realEnabled={realEnabled}
+              provider={activeProvider}
+              accounts={accounts}
+              balances={usage?.accounts}
+              instances={instances}
+              gallery={gs.allGallery}
+              initialWorkflow={initialCreateWorkflow}
+              onConsumeInitialWorkflow={() => setInitialCreateWorkflow(null)}
+              reverseLaunch={reverseLaunch}
+              onConsumeReverseLaunch={() => setReverseLaunch(null)}
+              reverseReview={reverseReview}
+              onConsumeReverseReview={() => setReverseReview(null)}
+              llmLaunchAsset={llmLaunchAsset}
+              onConsumeLlmLaunchAsset={() => setLlmLaunchAsset(null)}
+              onJob={(job) => {
+                setJobs((current) => [job, ...current.filter((item) => item.id !== job.id)]);
+                void refreshJobs();
+              }}
+              onOpenNative={() => navigate('原生 ComfyUI')}
+              onOpenWorkflows={() => { setAssetsSubTab('workflows'); navigate('资产'); }}
+              onOpenNativeGallery={() => { gs.setGallerySource('native'); navigate('作品'); }}
+              onOpenSettings={() => { setSettingsSection('integrations'); navigate('设置'); }}
+              onToast={pushToast}
+            />
+          )}
+
           {tab === '原生 ComfyUI' && (
             <NativeComfyPage
               usage={usage}
@@ -978,6 +1008,10 @@ export default function App() {
                     setAssetsSubTab('models');
                   }}
                   onOpenNative={() => navigate('原生 ComfyUI')}
+                  onOpenInCreate={(ref) => {
+                    setInitialCreateWorkflow(ref);
+                    navigate('创作');
+                  }}
                   onToast={pushToast}
                 />
               ) : (
@@ -1034,7 +1068,7 @@ export default function App() {
                       gs.setViewer(asset);
                       gs.setPendingRouteAssetId('');
                     }}
-                    onGoCreate={() => navigate('原生 ComfyUI')}
+                    onGoCreate={() => navigate('创作')}
                   />
                 ) : (
                   <NativeGalleryPanel
@@ -1073,29 +1107,6 @@ export default function App() {
             </div>
           )}
 
-          {tab === '提示词' && (
-            <PromptToolsPage
-              projectId={projectId || null}
-              realEnabled={realEnabled}
-              provider={activeProvider}
-              accounts={accounts}
-              balances={usage?.accounts}
-              gallery={gs.allGallery}
-              reverseLaunch={reverseLaunch}
-              onConsumeReverseLaunch={() => setReverseLaunch(null)}
-              reverseReview={reverseReview}
-              onConsumeReverseReview={() => setReverseReview(null)}
-              llmLaunchAsset={llmLaunchAsset}
-              onConsumeLlmLaunchAsset={() => setLlmLaunchAsset(null)}
-              onJob={(job) => {
-                setJobs((current) => [job, ...current.filter((item) => item.id !== job.id)]);
-                void refreshJobs();
-              }}
-              onOpenSettings={() => { setSettingsSection('integrations'); navigate('设置'); }}
-              onToast={pushToast}
-            />
-          )}
-
           {tab === '任务' && (
             <div className={styles.detailWorkspace}>
               <TasksPanel
@@ -1132,7 +1143,7 @@ export default function App() {
                     inspectedJob={inspectedJob}
                     workflows={[]}
                     onOpenOutput={openOutputAsset}
-                    onApplyReverse={(job) => { setReverseLaunch(null); setReverseReview(job); navigate('提示词'); }}
+                    onApplyReverse={(job) => { setReverseLaunch(null); setReverseReview(job); navigate('创作'); }}
                     onClose={() => setDetailId('')}
                   />
                 </section>
@@ -1199,7 +1210,7 @@ export default function App() {
                   throw err;
                 }
               }}
-              onBack={() => setTab('原生 ComfyUI')}
+              onBack={() => setTab('创作')}
             />
           )}
         </Suspense>
@@ -1260,7 +1271,7 @@ export default function App() {
                 inspectedJob={inspectedJob}
                 workflows={[]}
                 onOpenOutput={openOutputAsset}
-                onApplyReverse={(job) => { setReverseLaunch(null); setReverseReview(job); navigate('提示词'); }}
+                onApplyReverse={(job) => { setReverseLaunch(null); setReverseReview(job); navigate('创作'); }}
                 onClose={() => setDetailId('')}
               />
             </Suspense>

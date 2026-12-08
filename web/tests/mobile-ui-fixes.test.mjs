@@ -229,12 +229,12 @@ test('TSX components implement mobile lightbox fallback, scroll lock, touch dism
   assert.match(projectDialogs, /useBodyScrollLock\(open\)/);
   assert.match(projectDialogs, /<\/section>\s*<\/div>\s*<ConfirmDialog/);
 
-  const promptTools = readSrc('src/pages/PromptToolsPage.tsx');
-  assert.match(promptTools, /<ImageReverseModal/);
-  assert.match(promptTools, /<LlmPromptAssistantDrawer/);
-  assert.match(promptTools, /<PromptLibraryModal/);
-  assert.match(promptTools, /<DanbooruModal/);
-  assert.match(promptTools, /<PoseWearModal/);
+  const createPage = readSrc('src/pages/NativeCreatePage.tsx');
+  assert.match(createPage, /<ImageReverseModal/);
+  assert.match(createPage, /<LlmPromptAssistantDrawer/);
+  assert.match(createPage, /<PromptLibraryModal/);
+  assert.match(createPage, /<DanbooruModal/);
+  assert.match(createPage, /<PoseWearModal/);
 
   const promptAutocomplete = readSrc('src/components/PromptAutocompleteInput.tsx');
   assert.match(promptAutocomplete, /\(e\.ctrlKey \|\| e\.metaKey\)\s*&&\s*e\.key === 'Enter'/);

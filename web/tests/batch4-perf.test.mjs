@@ -107,9 +107,10 @@ test('App code-splits non-initial routes, NativeComfyPage isolates timer, and CS
   const css = readFileSync(join(webRoot, 'src/gpu.module.css'), 'utf8');
   const vite = readFileSync(join(webRoot, 'vite.config.ts'), 'utf8');
 
+  assert.match(app, /lazy\(\(\) => import\('\.\/pages\/NativeCreatePage'\)/);
   assert.match(app, /lazy\(\(\) => import\('\.\/pages\/ModelLibraryPage'\)/);
   assert.match(app, /lazy\(\(\) => import\('\.\/pages\/NativeComfyPage'\)/);
-  assert.match(app, /lazy\(\(\) => import\('\.\/pages\/PromptToolsPage'\)/);
+  assert.match(app, /lazy\(\(\) => import\('\.\/pages\/NativeWorkflowManagerPage'\)/);
   assert.match(app, /lazy\(\(\) => import\('\.\/components\/GalleryViewer'\)/);
   assert.match(nativePage, /const NativeStageTimelines = memo\(/);
   assert.match(css, /\.tile\s*\{[^}]*content-visibility:\s*auto/);

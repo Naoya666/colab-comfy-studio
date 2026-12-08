@@ -67,6 +67,12 @@ export type NativeWorkflowPrefItemPatch = {
   description?: string | null;
   cover_asset_id?: string | null;
   llm_prompt_notes?: string | null;
+  form_fields?: Array<{
+    node_id: string;
+    input_name: string;
+    label?: string;
+    kind?: string;
+  }>;
 };
 
 export type NativeWorkflowPrefsPatchRequest = {

@@ -133,6 +133,59 @@ def _clean_cover_asset_id(raw: Any) -> str | None:
     return cleaned
 
 
+def _clean_form_fields(raw: Any) -> list[dict[str, Any]]:
+    if raw is None:
+        return []
+    if not isinstance(raw, list) or len(raw) > 32:
+        raise APIError("WORKFLOW_PREFS_INVALID", "form_fields 必须为至多 32 项的数组", 422)
+    cleaned: list[dict[str, Any]] = []
+    seen: set[tuple[str, str]] = set()
+    for entry in raw:
+        if not isinstance(entry, dict):
+            raise APIError("WORKFLOW_PREFS_INVALID", "form_fields 中的每一项必须为对象", 422)
+        node_id = _CONTROL_CHARS_RE.sub("", str(entry.get("node_id") or "")).strip()[:64]
+        input_name = _CONTROL_CHARS_RE.sub("", str(entry.get("input_name") or "")).strip()[:120]
+        if not node_id or not input_name:
+            raise APIError("WORKFLOW_PREFS_INVALID", "form_fields 需要有效的 node_id 和 input_name", 422)
+        pair = (node_id, input_name)
+        if pair in seen:
+            continue
+        seen.add(pair)
+        label_raw = entry.get("label")
+        label = _CONTROL_CHARS_RE.sub("", label_raw).strip()[:80] if isinstance(label_raw, str) else ""
+        kind_raw = entry.get("kind")
+        kind = str(kind_raw).strip() if isinstance(kind_raw, str) and kind_raw.strip() in {"text", "textarea", "int", "float", "bool", "seed", "select", "image"} else ""
+        item: dict[str, Any] = {"node_id": node_id, "input_name": input_name}
+        if label:
+            item["label"] = label
+        if kind:
+            item["kind"] = kind
+        cleaned.append(item)
+    return cleaned
+
+
+def _normalize_form_fields_lenient(raw: Any) -> list[dict[str, Any]]:
+    if not isinstance(raw, list):
+        return []
+    out: list[dict[str, Any]] = []
+    seen: set[tuple[str, str]] = set()
+    for entry in raw[:32]:
+        if not isinstance(entry, dict):
+            continue
+        node_id = _CONTROL_CHARS_RE.sub("", str(entry.get("node_id") or "")).strip()[:64]
+        input_name = _CONTROL_CHARS_RE.sub("", str(entry.get("input_name") or "")).strip()[:120]
+        if not node_id or not input_name or (node_id, input_name) in seen:
+            continue
+        seen.add((node_id, input_name))
+        item: dict[str, Any] = {"node_id": node_id, "input_name": input_name}
+        if isinstance(entry.get("label"), str) and entry["label"].strip():
+            item["label"] = _CONTROL_CHARS_RE.sub("", entry["label"]).strip()[:80]
+        if isinstance(entry.get("kind"), str) and entry["kind"].strip() in {"text", "textarea", "int", "float", "bool", "seed", "select", "image"}:
+            item["kind"] = entry["kind"].strip()
+        out.append(item)
+    return out
+
+
 def _empty_item() -> dict[str, Any]:
     return {
         "category": None,
@@ -143,6 +196,7 @@ def _empty_item() -> dict[str, Any]:
         "description": None,
         "cover_asset_id": None,
         "llm_prompt_notes": None,
+        "form_fields": [],
     }
 
 
@@ -156,6 +210,7 @@ def _is_default_item(item: dict[str, Any]) -> bool:
         and item.get("description") is None
         and item.get("cover_asset_id") is None
         and item.get("llm_prompt_notes") is None
+        and not item.get("form_fields")
     )
 
 
@@ -215,6 +270,7 @@ def _normalize_doc(raw: Any, drive_account_id: str | None) -> dict[str, Any]:
             if isinstance(val.get("llm_prompt_notes"), str):
                 notes = _MULTILINE_CONTROL_RE.sub("", val["llm_prompt_notes"]).strip()[:MAX_LLM_NOTES_LEN]
                 llm_prompt_notes = notes or None
+            form_fields = _normalize_form_fields_lenient(val.get("form_fields"))
             norm_item = {
                 "category": cat,
                 "hidden": hidden,
@@ -224,6 +280,7 @@ def _normalize_doc(raw: Any, drive_account_id: str | None) -> dict[str, Any]:
                 "description": description,
                 "cover_asset_id": cover_asset_id,
                 "llm_prompt_notes": llm_prompt_notes,
+                "form_fields": form_fields,
             }
             if not _is_default_item(norm_item):
                 items[key] = norm_item
@@ -346,6 +403,7 @@ def update_prefs(
                 "description",
                 "cover_asset_id",
                 "llm_prompt_notes",
+                "form_fields",
             }
             if row_unknown:
                 raise APIError("WORKFLOW_PREFS_INVALID", "工作流更新项包含不支持的字段", 422)
@@ -378,6 +436,8 @@ def update_prefs(
                 entry["llm_prompt_notes"] = _clean_optional_text(
                     row["llm_prompt_notes"], field="llm_prompt_notes", max_len=MAX_LLM_NOTES_LEN, multiline=True
                 )
+            if "form_fields" in row:
+                entry["form_fields"] = _clean_form_fields(row["form_fields"])
             parsed_items.append(entry)
 
     def _apply(doc: dict[str, Any]) -> None:
@@ -447,7 +507,7 @@ def update_prefs(
                 cur["hidden"] = update["hidden"]
             if "favorite" in update:
                 cur["favorite"] = update["favorite"]
-            for meta_field in ("display_name", "description", "cover_asset_id", "llm_prompt_notes"):
+            for meta_field in ("display_name", "description", "cover_asset_id", "llm_prompt_notes", "form_fields"):
                 if meta_field in update:
                     cur[meta_field] = update[meta_field]
 
@@ -549,6 +609,7 @@ def _apply_pref_fields(row: dict[str, Any], pref: dict[str, Any]) -> dict[str, A
         "description": pref.get("description"),
         "cover_asset_id": pref.get("cover_asset_id"),
         "llm_prompt_notes": pref.get("llm_prompt_notes"),
+        "form_fields": list(pref.get("form_fields") or []),
     }
 
 

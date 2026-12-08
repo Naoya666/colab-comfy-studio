@@ -21,14 +21,14 @@ test('LlmApiSettings is wired into SettingsPage integrations section with separa
   assert.match(llmSettings, /1344px/);
 });
 
-test('PromptToolsPage and GalleryViewer integrate LLM assistant cleanly', () => {
-  const promptTools = read('src/pages/PromptToolsPage.tsx');
+test('NativeCreatePage and GalleryViewer integrate LLM assistant cleanly', () => {
+  const createPage = read('src/pages/NativeCreatePage.tsx');
   const viewer = read('src/components/GalleryViewer.tsx');
   const drawer = read('src/components/LlmPromptAssistantDrawer.tsx');
   const presetEditor = read('src/components/LlmPresetEditorModal.tsx');
 
-  assert.match(promptTools, /LLM 提示词助手/);
-  assert.match(promptTools, /<LlmPromptAssistantDrawer/);
+  assert.match(createPage, /AI 提示词助手/);
+  assert.match(createPage, /<LlmPromptAssistantDrawer/);
   assert.match(viewer, /发给提示词助手/);
 
   // Drawer target confirmation, follow-up drafts, and SSE replay

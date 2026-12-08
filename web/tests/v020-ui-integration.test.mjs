@@ -14,13 +14,13 @@ test('App polls account/instance resources and avoids legacy shutdown flags', ()
   assert.doesNotMatch(source, /idle_grace_minutes/);
 });
 
-test('Native-first navigation exposes NativeComfyPage, NativeWorkflowManagerPage, ModelLibraryPage, and PromptToolsPage', () => {
+test('Classic 7-tab navigation exposes NativeCreatePage, NativeComfyPage, NativeWorkflowManagerPage, and ModelLibraryPage', () => {
   const source = read('App.tsx');
-  assert.match(source, /'原生 ComfyUI',\s*'资产',\s*'作品',\s*'提示词',\s*'任务',\s*'算力',\s*'设置'/);
+  assert.match(source, /'创作',\s*'原生 ComfyUI',\s*'资产',\s*'作品',\s*'任务',\s*'算力',\s*'设置'/);
+  assert.match(source, /<NativeCreatePage\b/);
   assert.match(source, /<NativeComfyPage\b/);
   assert.match(source, /<NativeWorkflowManagerPage\b/);
   assert.match(source, /<ModelLibraryPage\b/);
-  assert.match(source, /<PromptToolsPage\b/);
 });
 
 test('settings uses account directory and compute uses instance center', () => {

@@ -1,0 +1,394 @@
+import { useMemo, useState } from 'react';
+import {
+  Check,
+  Loader2,
+  Search,
+  SlidersHorizontal,
+  Star,
+  Workflow,
+  X,
+} from 'lucide-react';
+import { apiMessage, assetUrl, type GalleryAsset } from '../lib/gpu-api';
+import { useBodyScrollLock } from '../lib/modal-scroll-lock';
+import type { WorkspaceWorkflowItem } from '../lib/native-workspace';
+import {
+  nativeCoverInitial,
+  nativeCoverTone,
+  nativeWorkflowPrefSource,
+  nativeWorkflowTitle,
+  patchNativeWorkflowPrefs,
+} from '../lib/native-workflows-api';
+import type {
+  NativeAvailableInput,
+  NativeCustomFormFieldSpec,
+} from '../lib/native-create-api';
+import orgStyles from './WorkflowOrganizer.module.css';
+import styles from '../gpu.module.css';
+
+/* ────────────────────── 1. Workflow Picker Modal for Quick Create ────────────────────── */
+
+export function NativeCreateWorkflowPickerModal({
+  workflows,
+  categories,
+  gallery,
+  selectedKey,
+  onSelect,
+  onClose,
+}: {
+  workflows: WorkspaceWorkflowItem[];
+  categories: string[];
+  gallery: GalleryAsset[];
+  selectedKey: string;
+  onSelect: (wf: WorkspaceWorkflowItem) => void;
+  onClose: () => void;
+}) {
+  useBodyScrollLock(true);
+
+  const [query, setQuery] = useState('');
+  const [catFilter, setCatFilter] = useState<string>('__all__');
+  const [sourceFilter, setSourceFilter] = useState<'all' | 'warmup' | 'comfy'>('all');
+
+  const galleryById = useMemo(() => new Map(gallery.map((g) => [g.id, g])), [gallery]);
+
+  const visibleWorkflows = useMemo(
+    () => workflows.filter((w) => !w.hidden && (w.source === 'warmup' || w.source === 'comfy')),
+    [workflows],
+  );
+
+  const filtered = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    return visibleWorkflows
+      .filter((wf) => {
+        if (sourceFilter !== 'all' && wf.source !== sourceFilter) return false;
+        if (catFilter === '__favorites__' && !wf.favorite) return false;
+        if (catFilter === '__uncategorized__' && wf.category) return false;
+        if (catFilter !== '__all__' && catFilter !== '__favorites__' && catFilter !== '__uncategorized__' && wf.category !== catFilter) {
+          return false;
+        }
+        if (q) {
+          const hay = `${nativeWorkflowTitle(wf)} ${wf.path} ${wf.category || ''} ${wf.description || ''}`.toLowerCase();
+          if (!hay.includes(q)) return false;
+        }
+        return true;
+      })
+      .sort((a, b) => {
+        // Prioritize warmup (API-format) first, then favorites, then recent prep
+        const srcDiff = (a.source === 'warmup' ? 0 : 1) - (b.source === 'warmup' ? 0 : 1);
+        if (srcDiff !== 0) return srcDiff;
+        const favDiff = (b.favorite ? 1 : 0) - (a.favorite ? 1 : 0);
+        if (favDiff !== 0) return favDiff;
+        return (b.last_prepared_at || 0) - (a.last_prepared_at || 0) || nativeWorkflowTitle(a).localeCompare(nativeWorkflowTitle(b));
+      });
+  }, [visibleWorkflows, sourceFilter, catFilter, query]);
+
+  const warmupCount = visibleWorkflows.filter((w) => w.source === 'warmup').length;
+  const comfyCount = visibleWorkflows.filter((w) => w.source === 'comfy').length;
+
+  return (
+    <div className={styles.dialogBackdrop} role="presentation" onClick={onClose}>
+      <section
+        className={orgStyles.pickerDialog}
+        role="dialog"
+        aria-modal="true"
+        aria-label="选择原生工作流"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className={orgStyles.pickerHead}>
+          <div className={orgStyles.pickerHeadTitle}>
+            <Workflow size={17} aria-hidden />
+            <h2>选择原生工作流</h2>
+            <span className="muted small">推荐优先选择「预热 API」目录中的可执行 API 工作流</span>
+          </div>
+          <button type="button" className="iconButton" aria-label="关闭" onClick={onClose}>
+            <X size={16} aria-hidden />
+          </button>
+        </div>
+
+        <div className={orgStyles.toolbar}>
+          <div className={orgStyles.searchWrap}>
+            <Search size={15} className={orgStyles.searchIcon} aria-hidden />
+            <input
+              type="text"
+              className={orgStyles.searchInput}
+              placeholder="搜索工作流名称、路径或分类…"
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+            />
+            {query && (
+              <button type="button" className={orgStyles.searchClear} aria-label="清空" onClick={() => setQuery('')}>
+                <X size={13} aria-hidden />
+              </button>
+            )}
+          </div>
+
+          <div className={orgStyles.viewToggle} role="group" aria-label="目录筛选">
+            <button type="button" data-active={sourceFilter === 'all'} onClick={() => setSourceFilter('all')}>
+              全部 ({visibleWorkflows.length})
+            </button>
+            <button type="button" data-active={sourceFilter === 'warmup'} onClick={() => setSourceFilter('warmup')}>
+              预热 API ({warmupCount})
+            </button>
+            <button type="button" data-active={sourceFilter === 'comfy'} onClick={() => setSourceFilter('comfy')}>
+              画布目录 ({comfyCount})
+            </button>
+          </div>
+        </div>
+
+        <div className={orgStyles.familyBar}>
+          <button type="button" className={orgStyles.familyChip} data-active={catFilter === '__all__'} onClick={() => setCatFilter('__all__')}>
+            全部
+          </button>
+          <button type="button" className={orgStyles.familyChip} data-active={catFilter === '__favorites__'} onClick={() => setCatFilter('__favorites__')}>
+            <Star size={12} aria-hidden />收藏
+          </button>
+          {categories.map((cat) => (
+            <button key={cat} type="button" className={orgStyles.familyChip} data-active={catFilter === cat} onClick={() => setCatFilter(cat)}>
+              {cat}
+            </button>
+          ))}
+        </div>
+
+        <div className={orgStyles.pickerBody}>
+          {filtered.length === 0 ? (
+            <p className="muted small" style={{ textAlign: 'center', padding: '24px 0' }}>
+              没有找到匹配的工作流。你可以前往「资产 → 工作流」导入 ComfyUI API 格式工作流（`.json` 或出图 `.png`）。
+            </p>
+          ) : (
+            <div className={orgStyles.cardGrid}>
+              {filtered.map((wf) => {
+                const key = `${wf.source}:${wf.path}`;
+                const title = nativeWorkflowTitle(wf);
+                const cover = wf.cover_asset_id ? galleryById.get(wf.cover_asset_id) : undefined;
+                const active = key === selectedKey;
+                return (
+                  <button
+                    key={key}
+                    type="button"
+                    className={orgStyles.wfTile}
+                    data-on={active}
+                    style={{ textAlign: 'left', cursor: 'pointer' }}
+                    onClick={() => onSelect(wf)}
+                  >
+                    <div className={orgStyles.wfTileRow} style={{ alignItems: 'center' }}>
+                      <div className={orgStyles.coverBox}>
+                        {cover ? (
+                          <img src={assetUrl(cover, true)} alt="" loading="lazy" />
+                        ) : (
+                          <div className={orgStyles.coverFallback} data-tone={nativeCoverTone(wf.category, wf.path)}>
+                            {nativeCoverInitial(title, wf.category)}
+                          </div>
+                        )}
+                      </div>
+                      <div className={orgStyles.wfInfo}>
+                        <div className={orgStyles.wfTitleRow}>
+                          <span className={orgStyles.wfTitle}>{title}</span>
+                          {wf.favorite && <Star size={12} fill="#eab308" color="#eab308" aria-hidden />}
+                        </div>
+                        {wf.description && <span className={orgStyles.wfSummary}>{wf.description}</span>}
+                        <span className={orgStyles.wfKeyLine}>{wf.path}</span>
+                        <div className={orgStyles.wfMetaLine}>
+                          <span className={orgStyles.miniBadge} data-tone={wf.source === 'warmup' ? 'active' : undefined}>
+                            {wf.source === 'warmup' ? '预热 API' : '画布目录'}
+                          </span>
+                          {wf.category && <span className={orgStyles.miniBadge}>{wf.category}</span>}
+                          <span className={orgStyles.miniBadge}>{wf.node_count} 节点</span>
+                        </div>
+                      </div>
+                      {active && <Check size={16} aria-hidden />}
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      </section>
+    </div>
+  );
+}
+
+/* ────────────────────── 2. Custom Pinned Form Fields Modal ────────────────────── */
+
+export function NativeCreateFieldCustomizerModal({
+  source,
+  path,
+  availableInputs,
+  customFields,
+  onClose,
+  onSaved,
+}: {
+  source: 'comfy' | 'warmup';
+  path: string;
+  availableInputs: NativeAvailableInput[];
+  customFields: NativeCustomFormFieldSpec[];
+  onClose: () => void;
+  onSaved: () => void;
+}) {
+  useBodyScrollLock(true);
+
+  const [query, setQuery] = useState('');
+  const [selected, setSelected] = useState<Map<string, NativeCustomFormFieldSpec>>(() => {
+    const map = new Map<string, NativeCustomFormFieldSpec>();
+    for (const f of customFields) {
+      map.set(`${f.node_id}:${f.input_name}`, { ...f });
+    }
+    return map;
+  });
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState('');
+
+  const filtered = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    return availableInputs.filter((inp) => {
+      if (!q) return true;
+      return `${inp.node_title} ${inp.class_type} ${inp.input_name} ${inp.node_id}`.toLowerCase().includes(q);
+    });
+  }, [availableInputs, query]);
+
+  function toggleInput(inp: NativeAvailableInput) {
+    const key = `${inp.node_id}:${inp.input_name}`;
+    setSelected((prev) => {
+      const next = new Map(prev);
+      if (next.has(key)) {
+        next.delete(key);
+      } else if (next.size < 32) {
+        next.set(key, {
+          node_id: inp.node_id,
+          input_name: inp.input_name,
+          label: `${inp.node_title} · ${inp.input_name}`,
+          kind: inp.kind,
+        });
+      }
+      return next;
+    });
+  }
+
+  function updateLabel(key: string, label: string) {
+    setSelected((prev) => {
+      const curr = prev.get(key);
+      if (!curr) return prev;
+      const next = new Map(prev);
+      next.set(key, { ...curr, label });
+      return next;
+    });
+  }
+
+  async function handleSave() {
+    if (saving) return;
+    setSaving(true);
+    setError('');
+    try {
+      await patchNativeWorkflowPrefs({
+        items: [
+          {
+            source: nativeWorkflowPrefSource(source),
+            path,
+            form_fields: [...selected.values()],
+          },
+        ],
+      });
+      onSaved();
+    } catch (cause) {
+      setError(apiMessage(cause));
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <div className={styles.dialogBackdrop} role="presentation" onClick={onClose}>
+      <section
+        className={orgStyles.pickerDialog}
+        style={{ maxWidth: 660 }}
+        role="dialog"
+        aria-modal="true"
+        aria-label="自定义暴露表单字段"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className={orgStyles.pickerHead}>
+          <div className={orgStyles.pickerHeadTitle}>
+            <SlidersHorizontal size={16} aria-hidden />
+            <h2>自定义表单字段</h2>
+            <span className="muted small">已固定 {selected.size} / 32 个额外节点参数</span>
+          </div>
+          <button type="button" className="iconButton" aria-label="关闭" onClick={onClose}>
+            <X size={16} aria-hidden />
+          </button>
+        </div>
+
+        <p className="muted small" style={{ margin: 0 }}>
+          核心字段（提示词、分辨率、步数、CFG、Seed、参考图、LoRA 权重）已自动提取；你可以在下方额外勾选任意节点参数显示到快捷表单中。
+        </p>
+
+        <div className={orgStyles.searchWrap} style={{ flex: 'none' }}>
+          <Search size={14} className={orgStyles.searchIcon} aria-hidden />
+          <input
+            type="text"
+            className={orgStyles.searchInput}
+            placeholder="按节点名、节点类型或字段名筛选…"
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+          />
+          {query && (
+            <button type="button" className={orgStyles.searchClear} aria-label="清空" onClick={() => setQuery('')}>
+              <X size={13} aria-hidden />
+            </button>
+          )}
+        </div>
+
+        <div className={orgStyles.pickerBody}>
+          <div className={orgStyles.listStack}>
+            {filtered.map((inp) => {
+              const key = `${inp.node_id}:${inp.input_name}`;
+              const spec = selected.get(key);
+              const isChecked = Boolean(spec);
+              const autoExposed = inp.already_exposed && !isChecked;
+              return (
+                <div key={key} className={orgStyles.familyRow} style={{ flexDirection: 'column', alignItems: 'stretch', gap: 6 }}>
+                  <label style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: autoExposed ? 'default' : 'pointer' }}>
+                    <input
+                      type="checkbox"
+                      checked={isChecked || autoExposed}
+                      disabled={autoExposed}
+                      onChange={() => toggleInput(inp)}
+                    />
+                    <span style={{ flex: 1, minWidth: 0, fontSize: '0.84rem' }}>
+                      <strong>#{inp.node_id} {inp.node_title}</strong> · <code>{inp.input_name}</code>
+                    </span>
+                    {autoExposed ? (
+                      <span className={orgStyles.miniBadge}>已自动提取</span>
+                    ) : (
+                      <span className={orgStyles.miniBadge}>{inp.kind}</span>
+                    )}
+                    <span className="muted small" style={{ maxWidth: 140, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                      默认：{String(inp.default)}
+                    </span>
+                  </label>
+                  {isChecked && spec && (
+                    <input
+                      type="text"
+                      maxLength={80}
+                      placeholder="自定义表单显示名称"
+                      value={spec.label || ''}
+                      onChange={(e) => updateLabel(key, e.target.value)}
+                      style={{ fontSize: '0.8rem', minHeight: 30 }}
+                    />
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        </div>
+
+        {error && <p className="status error" role="alert">{error}</p>}
+
+        <div className="actions" style={{ justifyContent: 'flex-end', flexShrink: 0 }}>
+          <button type="button" className="button secondary" disabled={saving} onClick={onClose}>取消</button>
+          <button type="button" className="button" disabled={saving} onClick={() => void handleSave()}>
+            {saving ? <><Loader2 size={14} className={styles.spin} aria-hidden />保存中…</> : '保存表单配置'}
+          </button>
+        </div>
+      </section>
+    </div>
+  );
+}

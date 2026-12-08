@@ -83,6 +83,7 @@ export function NativeWorkflowManagerPage({
   onConsumePendingImport,
   onInspectWorkflowModels,
   onOpenNative,
+  onOpenInCreate,
   onToast,
 }: {
   gallery: GalleryAsset[];
@@ -92,6 +93,7 @@ export function NativeWorkflowManagerPage({
   onConsumePendingImport?: () => void;
   onInspectWorkflowModels: (handoff: PendingWorkflowDependencyInspect) => void;
   onOpenNative: () => void;
+  onOpenInCreate?: (ref: { source: 'comfy' | 'warmup'; path: string }) => void;
   onToast: (message: string, tone?: ToastItem['tone']) => void;
 }) {
   const [overview, setOverview] = useState<WorkspaceOverview | null>(null);
@@ -514,9 +516,18 @@ export function NativeWorkflowManagerPage({
             )}
 
             <div className="actions" style={{ gap: 6, flexWrap: 'wrap', paddingTop: 2 }}>
+              {onOpenInCreate && (wf.source === 'warmup' || wf.source === 'comfy') && (
+                <button
+                  type="button"
+                  className="button small"
+                  onClick={() => onOpenInCreate({ source: wf.source as 'comfy' | 'warmup', path: wf.path })}
+                >
+                  <Sparkles size={13} aria-hidden />在创作页打开
+                </button>
+              )}
               <button
                 type="button"
-                className="button small"
+                className={onOpenInCreate && (wf.source === 'warmup' || wf.source === 'comfy') ? 'button secondary small' : 'button small'}
                 onClick={() => setPreviewTarget(wf)}
               >
                 <Network size={13} aria-hidden />查看节点图

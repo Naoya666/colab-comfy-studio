@@ -10,7 +10,7 @@ from urllib.parse import urlsplit
 from uuid import uuid4
 
 import httpx
-from fastapi import APIRouter, Body, Depends, Query, Request
+from fastapi import APIRouter, Body, Depends, Query, Request, Response
 
 from . import native_api, native_model_api
 from .api_access import build_access_urls, get_or_create_path_code, peek_path_code, reset_path_code
@@ -20,6 +20,7 @@ from .gpu import (
     allocation_retry,
     native,
     native_config,
+    native_form,
     native_restart,
     native_workflow_prefs,
     native_workspace,
@@ -1751,3 +1752,530 @@ async def import_native_workflow(body: dict, request: Request, user=Depends(curr
             result["prefs"] = prefs
 
     return ok(result, request, 201)
+
+
+# ──────────────────── Phase 2: Native Quick-Create Form API ────────────────────
+
+_SAFE_COMFY_NAME_RE = re.compile(r"^[^/\\\x00-\x1f]{1,200}$")
+_SAFE_COMFY_SUBFOLDER_RE = re.compile(r"^[A-Za-z0-9._/\- ]{0,200}$")
+_MAX_CREATE_UPLOAD_BYTES = 32 * 1024 * 1024
+_VIDEO_EXTS = frozenset({".mp4", ".webm", ".mov", ".mkv"})
+_AUDIO_EXTS = frozenset({".wav", ".mp3", ".flac", ".ogg"})
+
+
+async def _load_workflow_doc_for_create(
+    request: Request,
+    repo,
+    owner_id: str,
+    *,
+    source: str,
+    path: str,
+    account_id: str | None = None,
+) -> tuple[dict[str, Any], str, str | None]:
+    """Load workflow JSON (preferring live ComfyUI for `comfy` when ready) -> (workflow, source_origin, drive_account_id)."""
+    from urllib.parse import quote as url_quote
+
+    relpath = native_workspace._validate_workflow_relpath(path)
+    if source == "comfy" and account_id is None:
+        lease = await asyncio.to_thread(native.active_lease, repo, owner_id)
+        if (
+            lease
+            and lease.get("native_ready")
+            and not lease.get("native_draining")
+            and not native.restart_active(lease)
+        ):
+            try:
+                base, auth = await native.backend_async(repo, owner_id, lease, request.app)
+                encoded = url_quote(f"workflows/{relpath}", safe="")
+                async with _http_client(request.app) as client:
+                    resp = await client.get(f"{base.rstrip('/')}/api/userdata/{encoded}", headers=auth, timeout=15.0)
+                if resp.status_code == 200:
+                    parsed = resp.json()
+                    if isinstance(parsed, dict):
+                        drive_account_id = await asyncio.to_thread(
+                            native_workflow_prefs.resolve_drive_account_id, repo, owner_id, lease=lease
+                        )
+                        return parsed, "live_comfy", drive_account_id
+            except Exception:
+                pass
+
+    data = await asyncio.to_thread(
+        native_workspace.read_workflow_content,
+        repo,
+        owner_id,
+        source=source,
+        path=relpath,
+        account_id=account_id,
+    )
+    return data["workflow"], str(data.get("source_origin") or "drive"), data.get("drive_account_id")
+
+
+def _require_ready_native_lease(repo, owner_id: str) -> dict[str, Any]:
+    lease = native.active_lease(repo, owner_id)
+    if not lease:
+        raise APIError(
+            "NATIVE_NOT_RUNNING",
+            "原生 ComfyUI 尚未启动，请先启动原生 ComfyUI 实例后再生成",
+            409,
+            True,
+        )
+    if not lease.get("native_ready") or lease.get("native_draining") or native.restart_active(lease):
+        raise APIError(
+            "NATIVE_INSTANCE_TRANSITIONING",
+            "原生 ComfyUI 正在启动、重启或停止中，请等待就绪后再提交生成",
+            409,
+            True,
+        )
+    return lease
+
+
+@router.get("/create/schema")
+async def get_native_create_schema(
+    request: Request,
+    path: str = Query(...),
+    source: str = Query(default="warmup"),
+    account_id: str | None = Query(default=None),
+    user=Depends(current_user),
+):
+    from .gpu.model_dependencies import _is_api_prompt_graph, _is_visual_workflow
+
+    if source not in {"comfy", "warmup"}:
+        raise APIError("WORKSPACE_INVALID_SOURCE", "快捷创作仅支持 comfy 或 warmup 目录中的工作流", 422)
+    if account_id is not None and (not account_id.strip() or len(account_id) > 128):
+        raise APIError("WORKSPACE_INVALID_INPUT", "account_id 格式无效", 422)
+
+    repo = request.app.state.repo
+    relpath = native_workspace._validate_workflow_relpath(path)
+    wf, source_origin, drive_account_id = await _load_workflow_doc_for_create(
+        request, repo, user["id"], source=source, path=relpath, account_id=account_id
+    )
+
+    prefs = await asyncio.to_thread(native_workflow_prefs.load_prefs, repo, user["id"], drive_account_id)
+    pref_key = native_workflow_prefs.workflow_key(source, relpath)
+    pref_item = prefs["items"].get(pref_key) or {}
+    custom_fields = list(pref_item.get("form_fields") or [])
+
+    api_graph: dict[str, Any] | None = None
+    if _is_api_prompt_graph(wf) and not _is_visual_workflow(wf):
+        api_graph = wf
+    elif isinstance(wf.get("prompt"), dict) and _is_api_prompt_graph(wf["prompt"]):
+        api_graph = wf["prompt"]
+
+    if api_graph is None:
+        node_count = len(wf.get("nodes")) if isinstance(wf.get("nodes"), list) else 0
+        return ok(
+            {
+                "runnable": False,
+                "format": "ui",
+                "source": source,
+                "path": relpath,
+                "source_origin": source_origin,
+                "node_count": node_count,
+                "reason": "该工作流目前只有可视化画布（UI JSON），缺少 API Prompt 执行结构。请在原生 ComfyUI 画布中开启 Dev Mode →「Save (API Format)」并导入至预热目录（warmup），或直接从出图 PNG 导入 API 工作流。",
+                "fields": [],
+                "available_inputs": [],
+                "custom_fields": custom_fields,
+                "display_name": pref_item.get("display_name"),
+                "description": pref_item.get("description"),
+                "category": pref_item.get("category"),
+                "cover_asset_id": pref_item.get("cover_asset_id"),
+                "llm_prompt_notes": pref_item.get("llm_prompt_notes"),
+            },
+            request,
+        )
+
+    # Best-effort live object_info lookup so sampler/scheduler dropdowns get exact options
+    object_info: dict[str, Any] | None = None
+    lease = await asyncio.to_thread(native.active_lease, repo, user["id"])
+    if lease and lease.get("native_ready") and not lease.get("native_draining") and not native.restart_active(lease):
+        try:
+            base, auth = await native.backend_async(repo, user["id"], lease, request.app)
+            async with _http_client(request.app) as client:
+                info_resp = await client.get(f"{base.rstrip('/')}/object_info", headers=auth, timeout=6.0)
+            if info_resp.status_code == 200 and isinstance(info_resp.json(), dict):
+                object_info = info_resp.json()
+        except Exception:
+            object_info = None
+
+    extracted = native_form.inspect_api_graph_form(
+        api_graph,
+        custom_fields=custom_fields,
+        object_info=object_info,
+    )
+    return ok(
+        {
+            "runnable": True,
+            "format": "api",
+            "source": source,
+            "path": relpath,
+            "source_origin": source_origin,
+            "node_count": extracted["node_count"],
+            "fields": extracted["fields"],
+            "available_inputs": extracted["available_inputs"],
+            "custom_fields": custom_fields,
+            "display_name": pref_item.get("display_name"),
+            "description": pref_item.get("description"),
+            "category": pref_item.get("category"),
+            "cover_asset_id": pref_item.get("cover_asset_id"),
+            "llm_prompt_notes": pref_item.get("llm_prompt_notes"),
+        },
+        request,
+    )
+
+
+@router.post("/create/upload-image")
+async def upload_native_create_image(request: Request, user=Depends(current_user)):
+    """Upload a reference image (multipart file or Studio asset ID) to live Native ComfyUI /upload/image."""
+    from .common import own
+    from .storage import read_asset
+
+    repo = request.app.state.repo
+    lease = await asyncio.to_thread(_require_ready_native_lease, repo, user["id"])
+    content_type = (request.headers.get("content-type") or "").lower()
+
+    filename = "reference.png"
+    mime = "image/png"
+    raw_bytes: bytes
+
+    if content_type.startswith("application/json"):
+        body = await request.json()
+        if not isinstance(body, dict) or not isinstance(body.get("studio_asset_id"), str) or not body["studio_asset_id"].strip():
+            raise APIError("VALIDATION_ERROR", "请提供有效的 studio_asset_id", 422)
+        asset = await asyncio.to_thread(own, repo.store, "assets", body["studio_asset_id"].strip(), user)
+        if asset.get("local_offloaded") is True:
+            raise APIError("ASSET_LOCAL_OFFLOADED", "该作品本地原图已清理，请先从图床拉回本地后再作为参考图", 409)
+        raw_bytes = await asyncio.to_thread(read_asset, asset)
+        filename = str(asset.get("filename") or "reference.png")
+        mime = str(asset.get("mime") or "image/png")
+    else:
+        form = await request.form()
+        upload = form.get("file")
+        if upload is None or not hasattr(upload, "read"):
+            raise APIError("VALIDATION_ERROR", "请上传有效的参考图片文件", 422)
+        raw_bytes = await upload.read()
+        filename = str(getattr(upload, "filename", None) or "reference.png")
+        mime = str(getattr(upload, "content_type", None) or "image/png")
+
+    if not raw_bytes:
+        raise APIError("VALIDATION_ERROR", "上传的参考图为空", 422)
+    if len(raw_bytes) > _MAX_CREATE_UPLOAD_BYTES:
+        raise APIError("PAYLOAD_TOO_LARGE", "参考图片不能超过 32 MiB", 413)
+    if not mime.startswith("image/"):
+        raise APIError("VALIDATION_ERROR", "参考图仅支持图片格式（PNG / JPG / WebP）", 422)
+
+    safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", filename.split("/")[-1].split("\\")[-1])[:120] or "reference.png"
+
+    write_id = uuid4().hex
+    await asyncio.to_thread(native.begin_write, repo, lease, write_id=write_id)
+    try:
+        base, auth = await native.backend_async(repo, user["id"], lease, request.app)
+        async with _http_client(request.app) as client:
+            resp = await client.post(
+                f"{base.rstrip('/')}/upload/image",
+                headers=auth,
+                data={"type": "input", "overwrite": "true"},
+                files={"image": (safe_name, raw_bytes, mime)},
+                timeout=30.0,
+            )
+        if resp.status_code >= 400:
+            raise APIError("NATIVE_UPLOAD_FAILED", f"上传参考图至原生 ComfyUI 失败（HTTP {resp.status_code}）", 502)
+        payload = resp.json()
+        return ok(
+            {
+                "name": str(payload.get("name") or safe_name),
+                "subfolder": str(payload.get("subfolder") or ""),
+                "type": str(payload.get("type") or "input"),
+            },
+            request,
+        )
+    finally:
+        await asyncio.to_thread(native.update_write, repo, lease, write_id, finished=True)
+
+
+@router.post("/create/submit", status_code=201)
+async def submit_native_create(body: dict, request: Request, user=Depends(current_user)):
+    """Patch an API-format Native workflow with form values and submit 1..4 prompts to live ComfyUI."""
+    from .gpu.model_dependencies import _is_api_prompt_graph, _is_visual_workflow
+
+    if not isinstance(body, dict):
+        raise APIError("VALIDATION_ERROR", "请求体格式无效", 422)
+    source = str(body.get("source") or "warmup").strip()
+    if source not in {"comfy", "warmup"}:
+        raise APIError("WORKSPACE_INVALID_SOURCE", "仅支持 comfy 或 warmup 目录中的工作流", 422)
+    relpath = _normalize_native_workflow_path(body.get("path"))
+    values = body.get("values") if isinstance(body.get("values"), dict) else {}
+    randomize_seed = _require_bool(body, "randomize_seed", False)
+    account_id = _optional_account_id(body)
+    try:
+        batch_count = int(body.get("batch_count", 1))
+    except (TypeError, ValueError) as exc:
+        raise APIError("VALIDATION_ERROR", "batch_count 必须为 1~4 的整数", 422) from exc
+    if batch_count < 1 or batch_count > 4:
+        raise APIError("VALIDATION_ERROR", "单次批量生成张数限制为 1~4 张", 422)
+
+    repo = request.app.state.repo
+    lease = await asyncio.to_thread(_require_ready_native_lease, repo, user["id"])
+    wf, _origin, drive_account_id = await _load_workflow_doc_for_create(
+        request, repo, user["id"], source=source, path=relpath, account_id=account_id
+    )
+
+    api_graph: dict[str, Any] | None = None
+    if _is_api_prompt_graph(wf) and not _is_visual_workflow(wf):
+        api_graph = wf
+    elif isinstance(wf.get("prompt"), dict) and _is_api_prompt_graph(wf["prompt"]):
+        api_graph = wf["prompt"]
+    if api_graph is None:
+        raise APIError("WORKFLOW_NOT_API_FORMAT", "该工作流不是可执行 API 格式，无法直接通过表单提交", 422)
+
+    prefs = await asyncio.to_thread(native_workflow_prefs.load_prefs, repo, user["id"], drive_account_id)
+    pref_key = native_workflow_prefs.workflow_key(source, relpath)
+    custom_fields = list((prefs["items"].get(pref_key) or {}).get("form_fields") or [])
+    extracted = native_form.inspect_api_graph_form(api_graph, custom_fields=custom_fields)
+    fields = extracted["fields"]
+
+    client_id = f"studio-create-{uuid4().hex[:12]}"
+    submitted: list[dict[str, Any]] = []
+
+    write_id = uuid4().hex
+    await asyncio.to_thread(native.begin_write, repo, lease, write_id=write_id)
+    try:
+        base, auth = await native.backend_async(repo, user["id"], lease, request.app)
+        async with _http_client(request.app) as client:
+            for idx in range(batch_count):
+                force_random = randomize_seed or idx > 0
+                patched_graph, resolved_vals, used_seed = native_form.apply_form_values(
+                    api_graph, fields, values, randomize_seed=force_random
+                )
+                resp = await client.post(
+                    f"{base.rstrip('/')}/prompt",
+                    headers={**auth, "Content-Type": "application/json"},
+                    json={"prompt": patched_graph, "client_id": client_id},
+                    timeout=30.0,
+                )
+                if resp.status_code >= 400:
+                    detail_msg = f"提交原生 ComfyUI 失败（HTTP {resp.status_code}）"
+                    try:
+                        err_body = resp.json()
+                        if isinstance(err_body, dict):
+                            err_obj = err_body.get("error")
+                            if isinstance(err_obj, dict) and err_obj.get("message"):
+                                detail_msg = f"ComfyUI 拒绝执行：{err_obj['message']}"
+                            node_errs = err_body.get("node_errors")
+                            if isinstance(node_errs, dict) and node_errs:
+                                first_nid, first_info = next(iter(node_errs.items()))
+                                detail_msg += f"（节点 #{first_nid}：{first_info.get('class_type', '')} 参数校验失败）"
+                    except Exception:
+                        pass
+                    raise APIError("NATIVE_PROMPT_REJECTED", detail_msg, 422 if resp.status_code == 400 else 502)
+                res_json = resp.json()
+                prompt_id = str(res_json.get("prompt_id") or "")
+                if not prompt_id:
+                    raise APIError("NATIVE_PROMPT_FAILED", "原生 ComfyUI 未返回有效的 prompt_id", 502)
+                submitted.append({
+                    "prompt_id": prompt_id,
+                    "number": res_json.get("number"),
+                    "used_seed": used_seed,
+                    "resolved_values": resolved_vals,
+                })
+    finally:
+        await asyncio.to_thread(native.update_write, repo, lease, write_id, finished=True)
+
+    return ok(
+        {
+            "client_id": client_id,
+            "source": source,
+            "path": relpath,
+            "items": submitted,
+        },
+        request,
+        201,
+    )
+
+
+def _media_kind_for_filename(filename: str) -> str:
+    low = filename.lower()
+    for ext in _VIDEO_EXTS:
+        if low.endswith(ext):
+            return "video"
+    for ext in _AUDIO_EXTS:
+        if low.endswith(ext):
+            return "audio"
+    return "image"
+
+
+@router.get("/create/status")
+async def get_native_create_status(
+    request: Request,
+    prompt_ids: str = Query(default=""),
+    user=Depends(current_user),
+):
+    """Poll live queue & history status for submitted Native Quick-Create prompt_ids."""
+    from urllib.parse import urlencode
+
+    raw_ids = [p.strip() for p in prompt_ids.split(",") if p.strip()]
+    ids = [p for p in raw_ids if native_api.PROMPT_ID.fullmatch(p)][:20]
+    if not ids:
+        return ok({"online": True, "items": {}}, request)
+
+    repo = request.app.state.repo
+    lease = await asyncio.to_thread(native.active_lease, repo, user["id"])
+    if not lease or not lease.get("native_ready") or lease.get("native_draining") or native.restart_active(lease):
+        return ok(
+            {
+                "online": False,
+                "items": {pid: {"state": "offline", "queue_position": None, "error": None, "outputs": []} for pid in ids},
+            },
+            request,
+        )
+
+    base, auth = await native.backend_async(repo, user["id"], lease, request.app)
+    running_ids: set[str] = set()
+    pending_pos: dict[str, int] = {}
+
+    async with _http_client(request.app) as client:
+        try:
+            q_resp = await client.get(f"{base.rstrip('/')}/queue", headers=auth, timeout=10.0)
+            if q_resp.status_code == 200:
+                q_data = q_resp.json()
+                for entry in q_data.get("queue_running") or []:
+                    if isinstance(entry, list) and len(entry) >= 2:
+                        running_ids.add(str(entry[1]))
+                for idx, entry in enumerate(q_data.get("queue_pending") or [], 1):
+                    if isinstance(entry, list) and len(entry) >= 2:
+                        pending_pos[str(entry[1])] = idx
+        except Exception:
+            pass
+
+        items_out: dict[str, Any] = {}
+        for pid in ids:
+            if pid in running_ids:
+                items_out[pid] = {"state": "running", "queue_position": 0, "error": None, "outputs": []}
+                continue
+            if pid in pending_pos:
+                items_out[pid] = {"state": "queued", "queue_position": pending_pos[pid], "error": None, "outputs": []}
+                continue
+
+            try:
+                h_resp = await client.get(f"{base.rstrip('/')}/history/{pid}", headers=auth, timeout=10.0)
+            except Exception:
+                items_out[pid] = {"state": "unknown", "queue_position": None, "error": None, "outputs": []}
+                continue
+            if h_resp.status_code != 200:
+                items_out[pid] = {"state": "unknown", "queue_position": None, "error": None, "outputs": []}
+                continue
+
+            hist_doc = h_resp.json()
+            rec = hist_doc.get(pid) if isinstance(hist_doc, dict) else None
+            if not isinstance(rec, dict):
+                items_out[pid] = {"state": "queued", "queue_position": None, "error": None, "outputs": []}
+                continue
+
+            status_obj = rec.get("status") if isinstance(rec.get("status"), dict) else {}
+            status_str = str(status_obj.get("status_str") or "")
+            completed_flag = bool(status_obj.get("completed"))
+
+            error_msg: str | None = None
+            if status_str == "error":
+                for msg in status_obj.get("messages") or []:
+                    if isinstance(msg, list) and len(msg) >= 2 and msg[0] == "execution_error" and isinstance(msg[1], dict):
+                        em = msg[1].get("exception_message") or msg[1].get("exception_type")
+                        nt = msg[1].get("node_type") or ""
+                        error_msg = f"{nt}: {em}".strip(": ") if em else "节点执行失败"
+                        break
+                if not error_msg:
+                    error_msg = "原生 ComfyUI 执行失败"
+
+            outputs: list[dict[str, Any]] = []
+            raw_outputs = rec.get("outputs") if isinstance(rec.get("outputs"), dict) else {}
+            for node_id, node_out in raw_outputs.items():
+                if not isinstance(node_out, dict):
+                    continue
+                for media_bucket in ("images", "gifs", "videos", "audio"):
+                    entries = node_out.get(media_bucket)
+                    if not isinstance(entries, list):
+                        continue
+                    for entry in entries:
+                        if not isinstance(entry, dict):
+                            continue
+                        fname = str(entry.get("filename") or "").strip()
+                        if not fname or not _SAFE_COMFY_NAME_RE.fullmatch(fname):
+                            continue
+                        subf = str(entry.get("subfolder") or "").strip()
+                        ftype = str(entry.get("type") or "output").strip()
+                        if ftype not in {"output", "temp", "input"}:
+                            continue
+                        qs = urlencode({"filename": fname, "subfolder": subf, "type": ftype})
+                        outputs.append({
+                            "node_id": str(node_id),
+                            "filename": fname,
+                            "subfolder": subf,
+                            "type": ftype,
+                            "media_kind": _media_kind_for_filename(fname),
+                            "view_url": f"/api/gpu/native/create/view?{qs}",
+                        })
+
+            state = "failed" if status_str == "error" else ("completed" if (completed_flag or outputs) else "running")
+            items_out[pid] = {
+                "state": state,
+                "queue_position": None,
+                "error": error_msg,
+                "outputs": outputs,
+            }
+
+    return ok({"online": True, "items": items_out}, request)
+
+
+@router.get("/create/view")
+async def view_native_create_output(
+    request: Request,
+    filename: str = Query(...),
+    subfolder: str = Query(default=""),
+    type: str = Query(default="output"),
+    download: bool = Query(default=False),
+    user=Depends(current_user),
+):
+    """Proxy an output image/video from live Native ComfyUI /view without duplicating to VPS disk."""
+    from urllib.parse import quote as url_quote
+
+    if not _SAFE_COMFY_NAME_RE.fullmatch(filename) or filename in {".", ".."}:
+        raise APIError("VALIDATION_ERROR", "文件名格式无效", 422)
+    if not _SAFE_COMFY_SUBFOLDER_RE.fullmatch(subfolder) or ".." in subfolder.split("/"):
+        raise APIError("VALIDATION_ERROR", "子目录格式无效", 422)
+    if type not in {"output", "temp", "input"}:
+        raise APIError("VALIDATION_ERROR", "输出类型无效", 422)
+
+    repo = request.app.state.repo
+    lease = await asyncio.to_thread(_require_ready_native_lease, repo, user["id"])
+    base, auth = await native.backend_async(repo, user["id"], lease, request.app)
+
+    async with _http_client(request.app) as client:
+        resp = await client.get(
+            f"{base.rstrip('/')}/view",
+            params={"filename": filename, "subfolder": subfolder, "type": type},
+            headers=auth,
+            timeout=30.0,
+        )
+    if resp.status_code == 404:
+        raise APIError("NOT_FOUND", "输出文件在当前 ComfyUI 实例中不存在（如已关机请在「作品 → 原生作品」中查看）", 404)
+    if resp.status_code >= 400:
+        raise APIError("NATIVE_VIEW_FAILED", f"读取原生输出失败（HTTP {resp.status_code}）", 502)
+
+    media_type = resp.headers.get("content-type", "application/octet-stream")
+    headers = {"Cache-Control": "private, max-age=3600"}
+    if download:
+        headers["Content-Disposition"] = f"attachment; filename*=UTF-8''{url_quote(filename)}"
+    return Response(content=resp.content, media_type=media_type, headers=headers)
+
+
+@router.post("/create/interrupt")
+async def interrupt_native_create(request: Request, user=Depends(current_user)):
+    """Interrupt the currently executing prompt on live Native ComfyUI."""
+    repo = request.app.state.repo
+    lease = await asyncio.to_thread(_require_ready_native_lease, repo, user["id"])
+    base, auth = await native.backend_async(repo, user["id"], lease, request.app)
+    async with _http_client(request.app) as client:
+        resp = await client.post(f"{base.rstrip('/')}/interrupt", headers=auth, timeout=15.0)
+    if resp.status_code >= 400:
+        raise APIError("NATIVE_INTERRUPT_FAILED", f"中断请求失败（HTTP {resp.status_code}）", 502)
+    return ok({"interrupted": True}, request)
+

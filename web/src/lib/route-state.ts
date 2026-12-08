@@ -1,4 +1,4 @@
-export type MainTab = '原生 ComfyUI' | '资产' | '作品' | '提示词' | '任务' | '算力' | '设置';
+export type MainTab = '创作' | '原生 ComfyUI' | '资产' | '作品' | '任务' | '算力' | '设置';
 export type AssetsSubTab = 'workflows' | 'models';
 export type ComputeSubTab = 'instances' | 'billing' | 'guard';
 export type SettingsSection = 'accounts' | 'compute' | 'integrations' | 'storage' | 'general';
@@ -50,14 +50,14 @@ export interface RouteState {
 }
 
 const SLUG_TO_TAB: Record<string, MainTab> = {
+  create: '创作',
+  prompts: '创作',
+  reverse: '创作',
   native: '原生 ComfyUI',
   assets: '资产',
   workflows: '资产',
   models: '资产',
   gallery: '作品',
-  prompts: '提示词',
-  reverse: '提示词',
-  create: '提示词',
   tasks: '任务',
   jobs: '任务',
   compute: '算力',
@@ -65,10 +65,10 @@ const SLUG_TO_TAB: Record<string, MainTab> = {
 };
 
 const TAB_TO_SLUG: Record<MainTab, string> = {
+  创作: 'create',
   '原生 ComfyUI': 'native',
   资产: 'assets',
   作品: 'gallery',
-  提示词: 'prompts',
   任务: 'tasks',
   算力: 'compute',
   设置: 'settings',
@@ -80,7 +80,7 @@ export function parseHashRoute(hash: string): RouteState {
   const [slug = '', sub = ''] = rawPath.split('/').filter(Boolean);
   const params = new URLSearchParams(rawQuery);
 
-  const tab: MainTab = SLUG_TO_TAB[slug] || '原生 ComfyUI';
+  const tab: MainTab = SLUG_TO_TAB[slug] || '创作';
   let assetsSubTab: AssetsSubTab = 'workflows';
   if (tab === '资产') {
     if (slug === 'models') {
@@ -115,7 +115,7 @@ export function parseHashRoute(hash: string): RouteState {
 }
 
 export function formatHashRoute(state: RouteState): string {
-  const slug = TAB_TO_SLUG[state.tab] || 'native';
+  const slug = TAB_TO_SLUG[state.tab] || 'create';
   const params = new URLSearchParams();
   let path = slug;
   if (state.tab === '资产') {
