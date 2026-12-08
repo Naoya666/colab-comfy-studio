@@ -1485,11 +1485,17 @@ def effective_idle_deadline(
         for v in (lease.get("native_last_busy"), lease.get("native_last_write"))
         if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v))
     ]
-    if not activity_candidates:
+    base_candidates: list[float] = []
+    if activity_candidates:
+        last = max(activity_candidates)
+        idle_minutes = _native_idle_minutes(lease, repo=repo, instance=instance)
+        base_candidates.append(last + idle_minutes * 60.0)
+    extended_until = lease.get("native_idle_extended_until")
+    if isinstance(extended_until, (int, float)) and not isinstance(extended_until, bool) and math.isfinite(float(extended_until)):
+        base_candidates.append(float(extended_until))
+    if not base_candidates:
         return None
-    last = max(activity_candidates)
-    idle_minutes = _native_idle_minutes(lease, repo=repo, instance=instance)
-    deadline = last + idle_minutes * 60.0
+    deadline = max(base_candidates)
     hard_candidates = [
         float(v)
         for v in (
@@ -1740,13 +1746,18 @@ def protect_lease(repo, lease, clock=time.time, *, check_remote=True, provider_f
                         lease["owner_id"],
                     )
                 last = max(float(lease.get("native_last_busy") or 0), float(lease.get("native_last_write") or 0))
-                idle_minutes = lease.get("native_idle_minutes")
-                if idle_minutes is None:
-                    job = repo.get("jobs", lease.get("owner_job_id"), lease["owner_id"]) if lease.get("owner_job_id") else None
-                    idle_minutes = ((job or {}).get("execution_policy") or {}).get("retain_idle_minutes", settings.native_comfy_idle_minutes)
+                idle_minutes = _native_idle_minutes(lease, repo=repo, instance=instance)
+                idle_deadline = last + idle_minutes * 60.0
+                extended_until = lease.get("native_idle_extended_until")
+                if (
+                    isinstance(extended_until, (int, float))
+                    and not isinstance(extended_until, bool)
+                    and math.isfinite(float(extended_until))
+                ):
+                    idle_deadline = max(idle_deadline, float(extended_until))
                 deadline = lease.get("deadline_epoch")
                 expired = deadline is not None and clock() >= float(deadline)
-                if not expired and clock() - last < idle_minutes * 60:
+                if not expired and clock() < idle_deadline:
                     retained = True
         if not retained:
             repo.update("leases", lease["id"], {"native_draining": True}, lease["owner_id"])

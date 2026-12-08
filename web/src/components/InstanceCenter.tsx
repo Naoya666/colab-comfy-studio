@@ -17,6 +17,13 @@ import {
 import type { GpuInstance } from './AccountDirectory';
 import { InstanceWorkbench } from './InstanceWorkbench';
 import { formatInstanceTime as formatTime } from '../lib/instance-time';
+import {
+  computeRenewalPreview,
+  DEFAULT_RENEWAL_MINUTES,
+  formatRemainingDuration,
+  MAX_RENEWAL_MINUTES,
+  RENEWAL_PRESETS,
+} from '../lib/instance-renewal';
 import { gpuLabel } from '../lib/gpu-label';
 import { isCreationPoolInstance } from '../lib/instance-submission';
 import {
@@ -163,7 +170,8 @@ export function InstanceCenter({
   const [workbench, setWorkbench] = useState<GpuInstance | null>(null);
   const currentWorkbench = workbench ? instances.find((item) => instanceId(item) === instanceId(workbench)) || workbench : null;
   const [confirm, setConfirm] = useState<{ action: Action; instance: GpuInstance } | null>(null);
-  const [retainMinutes, setRetainMinutes] = useState(15);
+  const [retainMinutes, setRetainMinutes] = useState(DEFAULT_RENEWAL_MINUTES);
+  const [extendHardDeadline, setExtendHardDeadline] = useState(false);
 
   // Domain transfer modal state
   const [transferModal, setTransferModal] = useState<{ instance: GpuInstance; preferredTarget?: TransferPool } | null>(null);
@@ -234,9 +242,10 @@ export function InstanceCenter({
   }, [instances]);
 
   const needsLiveClock = useMemo(
-    () => activePlans.some((plan) => Boolean(plan.next_retry_at))
+    () => confirm?.action === 'retain'
+      || activePlans.some((plan) => Boolean(plan.next_retry_at))
       || rows.some((row) => isActive(row) && (Boolean(row.vm_allocated_at) || Boolean(row.native_bootstrap_failed))),
-    [activePlans, rows],
+    [confirm?.action, activePlans, rows],
   );
 
   useEffect(() => {
@@ -398,12 +407,22 @@ export function InstanceCenter({
     }
   }
 
-  function keyFor(action: Action, id: string) {
-    const operation = `${action}:${id}`;
+  function openRenewalModal(instance: GpuInstance) {
+    setError('');
+    setRetainMinutes(DEFAULT_RENEWAL_MINUTES);
+    setExtendHardDeadline(false);
+    setConfirm({ action: 'retain', instance });
+  }
+
+  function keyFor(action: Action, id: string, suffix = '') {
+    const operation = suffix ? `${action}:${id}:${suffix}` : `${action}:${id}`;
     return keyRef.current[operation] ||= newIdempotencyKey(`instance-${action}`);
   }
 
-  function clearKey(action: Action, id: string) { delete keyRef.current[`${action}:${id}`]; }
+  function clearKey(action: Action, id: string, suffix = '') {
+    const operation = suffix ? `${action}:${id}:${suffix}` : `${action}:${id}`;
+    delete keyRef.current[operation];
+  }
 
   function updateAfterWrite(_result: GpuInstance, message: string) {
     setStatus(message);
@@ -411,22 +430,55 @@ export function InstanceCenter({
     onRefresh?.();
   }
 
+  const confirmInstance = useMemo(() => {
+    if (!confirm) return null;
+    const id = instanceId(confirm.instance);
+    return rows.find((item) => instanceId(item) === id) || confirm.instance;
+  }, [confirm, rows]);
+
+  const renewalPreview = useMemo(() => {
+    if (confirm?.action !== 'retain' || !confirmInstance) return null;
+    return computeRenewalPreview({
+      idleDeadline: confirmInstance.retained_until || confirmInstance.idle_deadline_at,
+      hardDeadline: confirmInstance.hard_deadline_at,
+      nowSec: clockSec,
+      addMinutes: retainMinutes,
+      extendHardDeadline,
+    });
+  }, [confirm?.action, confirmInstance, clockSec, retainMinutes, extendHardDeadline]);
+
   async function submitAction() {
-    if (!confirm || busy) return;
-    const { action, instance } = confirm;
+    if (!confirm || !confirmInstance || busy) return;
+    const { action } = confirm;
+    const instance = confirmInstance;
     const id = instanceId(instance);
     if (!id) return;
     setBusy(`${action}:${id}`); setError(''); setStatus('正在等待服务端确认…');
     try {
       if (action === 'retain') {
+        const minutes = Math.floor(retainMinutes);
+        if (!Number.isFinite(minutes) || minutes < 1 || minutes > MAX_RENEWAL_MINUTES) {
+          setError(`请输入 1 ~ ${MAX_RENEWAL_MINUTES} 之间的续期分钟数。`);
+          setBusy(null);
+          return;
+        }
+        const shouldExtendHard = Boolean(renewalPreview?.exceedsHardDeadline && extendHardDeadline);
         const version = typeof instance.version === 'number' && Number.isFinite(instance.version) ? instance.version : 0;
+        const keySuffix = `${minutes}:${shouldExtendHard ? 1 : 0}`;
         const result = await setInstanceRetention(id, {
           retention_mode: 'retain',
-          idle_minutes: Math.max(0, Math.min(1440, retainMinutes)),
+          idle_minutes: minutes,
+          extend_mode: 'extend',
+          extend_hard_deadline: shouldExtendHard,
           expected_version: version,
-        }, keyFor(action, id)) as unknown as GpuInstance;
-        clearKey(action, id);
-        updateAfterWrite(result, '实例已确认进入保留策略。');
+        }, keyFor(action, id, keySuffix)) as unknown as GpuInstance;
+        clearKey(action, id, keySuffix);
+        updateAfterWrite(
+          result,
+          shouldExtendHard
+            ? `已确认续期 ${minutes} 分钟，并同步顺延会话上限。`
+            : `已确认续期 ${minutes} 分钟。`,
+        );
       } else {
         const result = await stopInstance(id, keyFor(action, id)) as unknown as GpuInstance;
         clearKey(action, id);
@@ -452,7 +504,7 @@ export function InstanceCenter({
         onContinue={onContinue}
         onOpenNative={onOpenNative}
         onTransfer={(inst) => void openTransferModal(inst)}
-        onRetain={(inst) => { setError(''); setConfirm({ action: 'retain', instance: inst }); }}
+        onRetain={(inst) => openRenewalModal(inst)}
         onStop={(inst) => { setError(''); setConfirm({ action: 'stop', instance: inst }); }}
         onRefresh={() => { onRefresh?.(); void refreshRecovery(); }}
       />
@@ -630,7 +682,7 @@ export function InstanceCenter({
             <div className={styles.metaCell}><span>物理卡已运行</span><b>{formatVmElapsed(instance.vm_allocated_at, clockSec)}</b></div>
             <div className={styles.metaCell}><span>实例 ID</span><b title={id}>{shortId(id)}</b></div>
             <div className={styles.metaCell}><span>当前任务</span><b title={instance.current_job_id || ''}>{instance.current_job_id ? shortId(instance.current_job_id) : '空闲'}</b></div>
-            <div className={styles.metaCell}><span>保留截止</span><b>{formatTime(instance.retained_until || instance.idle_deadline_at)}</b></div>
+            <div className={styles.metaCell}><span>空闲回收</span><b>{formatTime(instance.retained_until || instance.idle_deadline_at)}</b></div>
             {runtime && (runtime.workflow_key || runtime.process) && (
               <div className={styles.metaCell}><span>常驻工作流</span><b>{runtime.workflow_key ? `${runtime.workflow_key}${runtime.workflow_version != null ? ` v${runtime.workflow_version}` : ''}` : `进程 ${runtime.process}`}</b></div>
             )}
@@ -654,7 +706,7 @@ export function InstanceCenter({
                 <ArrowLeftRight size={15} aria-hidden />转移域
               </button>
             )}
-            {canMutate && <button type="button" className={styles.buttonSecondary} disabled={!canRetain || busy === `retain:${id}`} title={isTransferring ? '域转移期间不可修改保留策略' : undefined} onClick={() => setConfirm({ action: 'retain', instance })}><Timer size={15} aria-hidden />保留</button>}
+            {canMutate && <button type="button" className={styles.buttonSecondary} disabled={!canRetain || busy === `retain:${id}`} title={isTransferring ? '域转移期间不可续期' : '延长空闲回收时间'} onClick={() => openRenewalModal(instance)}><Timer size={15} aria-hidden />续期</button>}
             {canStop && <button type="button" className={styles.buttonDanger} disabled={busy === `stop:${id}`} title={isTransferring ? '将安全中止转移并释放实例' : undefined} onClick={() => setConfirm({ action: 'stop', instance })}><Square size={14} aria-hidden />{isQuarantined ? '强制停止' : '停止'}</button>}
           </div>
         </article>;
@@ -794,7 +846,121 @@ export function InstanceCenter({
         </div>
       </div>
     </div>}
-    {confirm && <div className={styles.sheetBackdrop} role="presentation"><div className={styles.sheet} role="dialog" aria-modal="true" aria-labelledby="instance-confirm-title"><h3 id="instance-confirm-title">{confirm.action === 'stop' ? (confirm.instance.state === 'quarantined' ? '确认强制停止隔离实例？' : '确认停止实例？') : '确认保留实例？'}</h3><p className={styles.muted}>{confirm.action === 'stop' ? (confirm.instance.state === 'transferring' ? '实例正在执行域转移，确认停止将安全中止转移并释放实例。' : confirm.instance.state === 'quarantined' ? '该实例处于数据保护隔离态，请确认已处理未同步缓存；强制停止将直接销毁远端 Colab GPU。' : '服务端会将实例标记为释放中；远端删除完成前不会显示为已删除。') : '实例会保持可续用状态，并按服务端策略在空闲后释放。'}</p>{confirm.action === 'retain' && <label className={styles.field}>空闲保留分钟数<input type="number" min={0} max={30} value={retainMinutes} onChange={(event) => setRetainMinutes(Number(event.target.value) || 0)} /></label>}{error && <p className={styles.error} role="alert">{error}</p>}<div className={styles.sheetActions}><button type="button" className={styles.buttonSecondary} onClick={() => { if (!busy) setConfirm(null); }}>取消</button><button type="button" className={confirm.action === 'stop' ? styles.buttonDanger : styles.button} disabled={Boolean(busy)} onClick={() => void submitAction()}>{busy ? '提交中…' : confirm.action === 'stop' ? '确认停止' : '确认保留'}</button></div></div></div>}
+    {confirm && confirmInstance && <div className={styles.sheetBackdrop} role="presentation" onClick={() => { if (!busy) setConfirm(null); }}>
+      <div className={styles.sheet} role="dialog" aria-modal="true" aria-labelledby="instance-confirm-title" onClick={(event) => event.stopPropagation()}>
+        <h3 id="instance-confirm-title">
+          {confirm.action === 'stop'
+            ? (confirmInstance.state === 'quarantined' ? '确认强制停止隔离实例？' : '确认停止实例？')
+            : `续期实例 · ${label(confirmInstance)}`}
+        </h3>
+        {confirm.action === 'stop' ? (
+          <p className={styles.muted}>
+            {confirmInstance.state === 'transferring'
+              ? '实例正在执行域转移，确认停止将安全中止转移并释放实例。'
+              : confirmInstance.state === 'quarantined'
+                ? '该实例处于数据保护隔离态，请确认已处理未同步缓存；强制停止将直接销毁远端 Colab GPU。'
+                : '服务端会将实例标记为释放中；远端删除完成前不会显示为已删除。'}
+          </p>
+        ) : (
+          <>
+            <p className={styles.muted}>
+              {domainBadgeLabel(confirmInstance)} · {gpuLabel(confirmInstance)}
+              {confirmInstance.vm_allocated_at ? ` · 物理卡已运行 ${formatVmElapsed(confirmInstance.vm_allocated_at, clockSec)}` : ''}
+            </p>
+            {renewalPreview && (
+              <div className={styles.renewalSummaryGrid}>
+                <div className={styles.renewalSummaryCell}>
+                  <span>当前空闲回收</span>
+                  <b>{formatTime(renewalPreview.currentIdleEpoch)}</b>
+                  <small>{formatRemainingDuration(renewalPreview.currentIdleEpoch, clockSec)}</small>
+                </div>
+                {renewalPreview.currentHardEpoch != null ? (
+                  <div className={styles.renewalSummaryCell}>
+                    <span>会话硬上限</span>
+                    <b>{formatTime(renewalPreview.currentHardEpoch)}</b>
+                    <small>{formatRemainingDuration(renewalPreview.currentHardEpoch, clockSec)}</small>
+                  </div>
+                ) : (
+                  <div className={styles.renewalSummaryCell}>
+                    <span>会话硬上限</span>
+                    <b>无固定上限</b>
+                    <small>单次任务超时独立计算</small>
+                  </div>
+                )}
+              </div>
+            )}
+            <div className={styles.renewalPresetRow} role="group" aria-label="快捷续期时长">
+              {RENEWAL_PRESETS.map((preset) => (
+                <button
+                  key={preset.minutes}
+                  type="button"
+                  className={styles.renewalPresetBtn}
+                  data-selected={retainMinutes === preset.minutes ? 'true' : 'false'}
+                  onClick={() => { setRetainMinutes(preset.minutes); setError(''); }}
+                >
+                  {preset.label}
+                </button>
+              ))}
+            </div>
+            <label className={styles.field}>
+              <span>自定义续期时长（分钟，在当前空闲回收时间基础上延长）</span>
+              <input
+                type="number"
+                min={1}
+                max={MAX_RENEWAL_MINUTES}
+                step={1}
+                value={retainMinutes}
+                onChange={(event) => { setRetainMinutes(Number(event.target.value) || 0); setError(''); }}
+              />
+            </label>
+            {renewalPreview?.exceedsHardDeadline && (
+              <div className={styles.renewalHardBox} role="status">
+                <span>
+                  {renewalPreview.hasNoEffect && !extendHardDeadline
+                    ? `当前已触及会话硬上限（${formatTime(renewalPreview.currentHardEpoch)}），勾选下方选项顺延上限后方可继续续期。`
+                    : `本次续期目标（${formatTime(renewalPreview.rawTargetEpoch)}）将超过当前会话硬上限（${formatTime(renewalPreview.currentHardEpoch)}）。如不顺延，系统仍会在硬上限时间自动回收。`}
+                </span>
+                <label className={styles.renewalCheckbox}>
+                  <input
+                    type="checkbox"
+                    checked={extendHardDeadline}
+                    onChange={(event) => { setExtendHardDeadline(event.target.checked); setError(''); }}
+                  />
+                  <span>同时顺延会话硬上限至 {formatTime(renewalPreview.rawTargetEpoch)}</span>
+                </label>
+              </div>
+            )}
+            {renewalPreview?.valid && (
+              <div className={styles.renewalPreviewBox} role="status">
+                <strong>续期后预计回收：{formatTime(renewalPreview.effectiveIdleEpoch)}</strong>
+                <span className={styles.muted}>
+                  {renewalPreview.hardExtendedByMinutes > 0
+                    ? `会话硬上限将同步顺延约 ${renewalPreview.hardExtendedByMinutes} 分钟至 ${formatTime(renewalPreview.effectiveHardEpoch)}。`
+                    : renewalPreview.willClampToHard
+                      ? `受限于当前会话硬上限，实际仅可延长至 ${formatTime(renewalPreview.effectiveIdleEpoch)}。`
+                      : '续期不重置 Colab 上游物理运行时总时长，且仍受账号 CU 预算保护约束。'}
+                </span>
+              </div>
+            )}
+          </>
+        )}
+        {error && <p className={styles.error} role="alert">{error}</p>}
+        <div className={styles.sheetActions}>
+          <button type="button" className={styles.buttonSecondary} onClick={() => { if (!busy) setConfirm(null); }}>取消</button>
+          <button
+            type="button"
+            className={confirm.action === 'stop' ? styles.buttonDanger : styles.button}
+            disabled={
+              Boolean(busy)
+              || (confirm.action === 'retain' && (!renewalPreview?.valid || renewalPreview.hasNoEffect))
+            }
+            onClick={() => void submitAction()}
+          >
+            {busy ? '提交中…' : confirm.action === 'stop' ? '确认停止' : '确认续期'}
+          </button>
+        </div>
+      </div>
+    </div>}
     <ConfirmDialog
       open={confirmClearHistory}
       title="清除已释放实例历史？"

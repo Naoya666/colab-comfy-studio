@@ -799,7 +799,7 @@ export function InstanceWorkbench({
         {canRetain && onRetain && (
           <button type="button" className={styles.buttonSecondary} disabled={Boolean(busyAction)} onClick={() => onRetain(liveInstance)}>
             <Timer size={14} aria-hidden />
-            <span>延长保留</span>
+            <span>续期</span>
           </button>
         )}
         {canStop && onStop && (
@@ -985,7 +985,7 @@ export function InstanceWorkbench({
                 <small>创建于 {formatTime(liveInstance.created_at)}</small>
               </div>
               <div className={styles.kpiCard}>
-                <span>{active ? '空闲 / 保留截止' : '任务汇总'}</span>
+                <span>{active ? '空闲回收截止' : '任务汇总'}</span>
                 <strong>
                   {active
                     ? formatCountdown(liveInstance.retained_until || liveInstance.idle_deadline_at, clockSec)

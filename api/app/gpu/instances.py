@@ -2602,9 +2602,22 @@ class InstanceService:
         data.update(result=copy.deepcopy(result), state="completed")
         self._set(row, data, state="completed", session=session)
 
-    def retention(self, owner, id, mode, idle_minutes, key, expected_version=None):
+    def retention(
+        self,
+        owner,
+        id,
+        mode,
+        idle_minutes,
+        key,
+        expected_version=None,
+        *,
+        extend_mode="reset",
+        extend_hard_deadline=False,
+    ):
         if mode not in {"save", "smart", "retain"}:
             raise AllocationError("invalid retention mode")
+        if extend_mode not in {"reset", "extend"}:
+            raise AllocationError("invalid extend_mode")
         if not isinstance(key, str) or not key:
             raise AllocationError("idempotency key is required")
         try:
@@ -2613,7 +2626,16 @@ class InstanceService:
             raise AllocationError("idle_minutes is invalid") from exc
         if not math.isfinite(minutes) or minutes < 0:
             raise AllocationError("idle_minutes is invalid")
+        if extend_mode == "extend" and mode in {"retain", "smart"} and minutes <= 0:
+            raise AllocationError("续期时长必须大于 0 分钟")
+        if minutes > 1440:
+            raise AllocationError("单次续期时长不能超过 1440 分钟（24 小时）")
+        extend_hard = bool(extend_hard_deadline)
         body = {"mode": mode, "idle_minutes": minutes, "expected_version": expected_version}
+        if extend_mode != "reset":
+            body["extend_mode"] = extend_mode
+        if extend_hard:
+            body["extend_hard_deadline"] = True
         with self._admission(), self._tx() as session:
             operation, prior, done = self._operation(session, owner, id, "retention", key, body)
             if done:
@@ -2635,26 +2657,145 @@ class InstanceService:
                 raise InstanceConflict("原生启动失败待命实例仅保留 10 分钟，请前往原生页重试或转移至其他域")
             lease = self._find(session, "leases", data["lease_id"], owner) if data.get("lease_id") else None
             lease_data = self._data(lease) if lease is not None else {}
-            if not lease_data.get("generation_timeouts") and minutes > float(self._cfg("max_idle_minutes", 30)):
+            is_native = pool == POOL_NATIVE or bool(data.get("native_comfy"))
+            if mode in {"retain", "smart"} and (
+                data.get("manual_stop_requested")
+                or data.get("native_draining")
+                or lease_data.get("native_draining")
+            ):
+                raise InstanceConflict("实例正在释放，暂不可续期")
+            if not lease_data.get("generation_timeouts") and not is_native and minutes > float(self._cfg("max_idle_minutes", 30)):
                 raise AllocationError("idle retention exceeds configured limit")
-            hard = data.get("hard_deadline_at")
+
+            def _valid_epoch(val) -> float | None:
+                if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val)) and float(val) > 0:
+                    return float(val)
+                return None
+
+            hard_sources = [data.get("hard_deadline_at")]
+            if is_native:
+                hard_sources.extend([lease_data.get("hard_deadline_at"), lease_data.get("deadline_epoch")])
+            hard_candidates = [v for v in (_valid_epoch(raw) for raw in hard_sources) if v is not None]
+            hard = min(hard_candidates) if hard_candidates else None
+            hard_extended = False
+            event_msg = "retention updated"
+
             if mode in {"retain", "smart"}:
                 if data.get("provider") == "colab":
                     from .cu_guard import CuGuardService
                     guard = CuGuardService(self.repo, self.clock)
                     guard.filter_accounts(guard.state_in(session, owner), [data.get("account_id")])
-                data["retain_idle_minutes"] = minutes
-                deadline = self.clock() + minutes * 60
-                data["idle_deadline_at"] = min(deadline, float(hard)) if hard is not None else deadline
+                now = float(self.clock())
+                current_idle: float | None = None
+                if extend_mode == "extend":
+                    if is_native and lease is not None:
+                        from . import native
+                        lease_for_calc = {**lease_data, "state": lease.state, "owner_id": lease.owner_id}
+                        if lease_for_calc.get("native_idle_minutes") is None and data.get("retain_idle_minutes") is None:
+                            for job_field in ("native_bootstrap_job_id", "owner_job_id"):
+                                jid = lease_for_calc.get(job_field)
+                                if not jid:
+                                    continue
+                                jrow = self._find(session, "jobs", jid, owner)
+                                if jrow is None:
+                                    continue
+                                policy_idle = ((jrow.data or {}).get("execution_policy") or {}).get("retain_idle_minutes")
+                                if policy_idle is not None:
+                                    lease_for_calc["native_idle_minutes"] = policy_idle
+                                    break
+                        current_idle = native.effective_idle_deadline(lease_for_calc, instance=data)
+                    if current_idle is None:
+                        idle_candidates = [
+                            v for v in (
+                                _valid_epoch(data.get("idle_deadline_at")),
+                                _valid_epoch(lease_data.get("idle_deadline_at")),
+                            )
+                            if v is not None
+                        ]
+                        current_idle = min(idle_candidates) if idle_candidates else None
+                    base = max(now, current_idle) if current_idle is not None else now
+                    raw_deadline = base + minutes * 60.0
+                else:
+                    raw_deadline = now + minutes * 60.0
+
+                if hard is not None:
+                    if extend_hard and raw_deadline > hard:
+                        hard = raw_deadline
+                        hard_extended = True
+                        deadline = raw_deadline
+                    else:
+                        deadline = min(raw_deadline, hard)
+                else:
+                    deadline = raw_deadline
+
+                if extend_mode == "reset":
+                    data["retain_idle_minutes"] = minutes
+                elif not data.get("retain_idle_minutes"):
+                    data["retain_idle_minutes"] = minutes
+                data["idle_deadline_at"] = deadline
                 data["retention_mode"] = mode
+                if hard_extended:
+                    data["hard_deadline_at"] = hard
                 state = "busy" if instance.state == "busy" else "retained_idle"
-                if not data.get("native_comfy") and not data.get("current_job_id") and lease is not None and lease.state == "idle":
-                    if lease_data.get("instance_id") != id or lease_data.get("current_job_id"):
+
+                if is_native and lease is not None and lease.state not in {"deleted", "releasing", "deleting"}:
+                    if lease_data.get("instance_id") not in (None, id):
                         raise InstanceConflict("GPU 租约已发生变更")
-                    lease_data["idle_deadline_at"] = data["idle_deadline_at"]
-                    if lease_data.get("generation_timeouts") and hard is None:
-                        lease_data["deadline_epoch"] = data["idle_deadline_at"]
+                    lease_data["idle_deadline_at"] = deadline
+                    lease_data["native_idle_extended_until"] = deadline
+                    if extend_mode == "reset":
+                        lease_data["native_idle_minutes"] = minutes
+                    if hard_extended:
+                        lease_data["hard_deadline_at"] = hard
+                        lease_data["deadline_epoch"] = max(float(lease_data.get("deadline_epoch") or 0), hard)
                     self._set(lease, lease_data, session=session)
+                elif not is_native and lease is not None:
+                    if not data.get("current_job_id") and lease.state == "idle":
+                        if lease_data.get("instance_id") != id or lease_data.get("current_job_id"):
+                            raise InstanceConflict("GPU 租约已发生变更")
+                        lease_data["idle_deadline_at"] = deadline
+                        if lease_data.get("generation_timeouts") and hard is None:
+                            lease_data["deadline_epoch"] = deadline
+                        if hard_extended:
+                            lease_data["hard_deadline_at"] = hard
+                            lease_data["deadline_epoch"] = max(float(lease_data.get("deadline_epoch") or 0), hard)
+                        self._set(lease, lease_data, session=session)
+                    elif hard_extended and lease.state not in {"deleted", "releasing", "deleting"}:
+                        lease_data["hard_deadline_at"] = hard
+                        lease_data["deadline_epoch"] = max(float(lease_data.get("deadline_epoch") or 0), hard)
+                        self._set(lease, lease_data, session=session)
+
+                if hard_extended:
+                    linked_job_ids = {
+                        jid
+                        for jid in (
+                            lease_data.get("native_bootstrap_job_id"),
+                            lease_data.get("owner_job_id"),
+                            data.get("current_job_id"),
+                        )
+                        if isinstance(jid, str) and jid
+                    }
+                    for jid in linked_job_ids:
+                        jrow = self._find(session, "jobs", jid, owner)
+                        if jrow is None:
+                            continue
+                        jdata = self._data(jrow)
+                        changed = False
+                        for field in ("hard_deadline_at", "deadline_epoch", "native_session_deadline_epoch"):
+                            prev = _valid_epoch(jdata.get(field))
+                            if prev is not None and hard > prev:
+                                jdata[field] = hard
+                                changed = True
+                        if changed:
+                            self._set(jrow, jdata, session=session)
+
+                if extend_mode == "extend":
+                    mins_label = int(minutes) if float(minutes).is_integer() else round(minutes, 1)
+                    event_msg = (
+                        f"已续期 {mins_label} 分钟（并顺延会话上限）"
+                        if hard_extended
+                        else f"已续期 {mins_label} 分钟"
+                    )
             else:
                 data.update(retention_mode="save", idle_deadline_at=None, retention_reserved=0.0)
                 if pool == POOL_NATIVE and data.get("current_job_id") is None:
@@ -2666,7 +2807,7 @@ class InstanceService:
             self._set(instance, data, state=state, session=session)
             result = self.public(self._dict(instance))
             self._finish_operation(operation, result, session)
-            self._emit(session, owner, instance.project_id, id, data.get("current_job_id"), state, "retention updated")
+            self._emit(session, owner, instance.project_id, id, data.get("current_job_id"), state, event_msg)
             return result
 
     def stop(self, owner, id, key):
@@ -2984,6 +3125,13 @@ class InstanceService:
                     if isinstance(v, (int, float)) and not isinstance(v, bool)
                 ]
                 orig_idle_deadline_at = min(idle_candidates) if idle_candidates else None
+            ext_idle = lease_data_before.get("native_idle_extended_until")
+            if isinstance(ext_idle, (int, float)) and not isinstance(ext_idle, bool) and math.isfinite(float(ext_idle)):
+                orig_idle_deadline_at = (
+                    max(orig_idle_deadline_at, float(ext_idle))
+                    if orig_idle_deadline_at is not None
+                    else float(ext_idle)
+                )
         else:
             was_busy = bool(inst_data_before.get("current_job_id")) or instance.state in {"allocating", "ready", "busy"}
             retain_idle_minutes = (

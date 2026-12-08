@@ -284,6 +284,8 @@ export interface InstanceRetentionRequest {
   retention_mode: RetentionMode;
   idle_minutes: number;
   expected_version: number;
+  extend_mode?: 'reset' | 'extend';
+  extend_hard_deadline?: boolean;
 }
 
 export interface GpuInstanceFilters {

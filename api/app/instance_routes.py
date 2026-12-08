@@ -24,6 +24,8 @@ class RetentionInput(BaseModel):
     mode: Literal["save", "smart", "retain"] | None = None
     retention_mode: Literal["save", "smart", "retain"] | None = None
     idle_minutes: int = Field(default=0, ge=0)
+    extend_mode: Literal["reset", "extend"] = "reset"
+    extend_hard_deadline: bool = False
     key: str | None = Field(default=None, min_length=1, max_length=200)
     expected_version: int | None = Field(default=None, ge=0)
 
@@ -409,8 +411,13 @@ def retention(instance_id: str, body: RetentionInput, request: Request, user=Dep
         raise APIError("IDEMPOTENCY_REQUIRED", "保留策略更新必须提供固定幂等键")
 
     try:
+        kwargs: dict[str, Any] = {"expected_version": body.expected_version}
+        if body.extend_mode != "reset":
+            kwargs["extend_mode"] = body.extend_mode
+        if body.extend_hard_deadline:
+            kwargs["extend_hard_deadline"] = True
         value = service.retention(
-            user["id"], instance_id, mode, body.idle_minutes, key, expected_version=body.expected_version
+            user["id"], instance_id, mode, body.idle_minutes, key, **kwargs
         )
     except (InstanceServiceError, KeyError) as exc:
         raise _domain_error(exc) from exc
