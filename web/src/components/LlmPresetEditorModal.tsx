@@ -3,10 +3,13 @@ import { createPortal } from 'react-dom';
 import {
   ArrowDown,
   ArrowUp,
+  ChevronDown,
   Copy,
   Download,
   Eye,
   Lock,
+  Maximize2,
+  Minimize2,
   Plus,
   Save,
   Trash2,
@@ -128,6 +131,10 @@ export interface LlmPresetEditorModalProps {
   onClose: () => void;
 }
 
+function isMobileScreen(): boolean {
+  return typeof window !== 'undefined' && window.matchMedia('(max-width: 760px)').matches;
+}
+
 export function LlmPresetEditorModal({
   open,
   presets,
@@ -141,12 +148,17 @@ export function LlmPresetEditorModal({
   const [selectedId, setSelectedId] = useState<string>('');
   const [draft, setDraft] = useState<LlmPreset | null>(null);
   const [activeBlockIdx, setActiveBlockIdx] = useState<number>(0);
+  const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
+  const [focusedBlockIdx, setFocusedBlockIdx] = useState<number | null>(null);
+  const [basicInfoOpen, setBasicInfoOpen] = useState<boolean>(() => !isMobileScreen());
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [dryRunBusy, setDryRunBusy] = useState(false);
   const [dryRunResult, setDryRunResult] = useState<LlmDryRunResult | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const focusTextareaRef = useRef<HTMLTextAreaElement>(null);
+  const dryRunCardRef = useRef<HTMLDivElement>(null);
   const wasOpenRef = useRef(false);
 
   useBodyScrollLock(open);
@@ -154,11 +166,20 @@ export function LlmPresetEditorModal({
   useEffect(() => {
     if (!open) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !busy) onClose();
+      if (e.key !== 'Escape') return;
+      if (focusedBlockIdx !== null) {
+        setFocusedBlockIdx(null);
+        return;
+      }
+      if (mobileSidebarOpen) {
+        setMobileSidebarOpen(false);
+        return;
+      }
+      if (!busy) onClose();
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [open, busy, onClose]);
+  }, [open, busy, focusedBlockIdx, mobileSidebarOpen, onClose]);
 
   useEffect(() => {
     if (!open) {
@@ -180,10 +201,23 @@ export function LlmPresetEditorModal({
       setDraft(makeNewDraft(defaultScope));
     }
     setActiveBlockIdx(0);
+    setMobileSidebarOpen(false);
+    setFocusedBlockIdx(null);
+    setBasicInfoOpen(!isMobileScreen());
     setError('');
     setNotice('');
     setDryRunResult(null);
   }, [open, initialPresetId, presets, defaultScope]);
+
+  useEffect(() => {
+    if (focusedBlockIdx === null) return;
+    const el = focusTextareaRef.current;
+    if (el) {
+      el.focus();
+      const len = el.value.length;
+      el.setSelectionRange(len, len);
+    }
+  }, [focusedBlockIdx]);
 
   if (!open) return null;
 
@@ -191,11 +225,25 @@ export function LlmPresetEditorModal({
   const reversePresets = presets.filter((p) => p.scope === 'reverse');
   const isReadonly = Boolean(draft?.readonly);
   const macros = draft?.scope === 'reverse' ? REVERSE_MACROS : CREATION_MACROS;
+  const safeActiveIdx = draft ? Math.min(activeBlockIdx, Math.max(0, draft.messages.length - 1)) : 0;
+  const activeBlock = draft?.messages[safeActiveIdx] ?? null;
+  const focusedBlock =
+    focusedBlockIdx !== null && draft && focusedBlockIdx >= 0 && focusedBlockIdx < draft.messages.length
+      ? draft.messages[focusedBlockIdx]
+      : null;
+  const selectedProviderLabel = (() => {
+    if (!draft?.provider_id) return '默认渠道';
+    const matched = providers.find((p) => p.id === draft.provider_id);
+    if (!matched) return '已失效渠道';
+    return matched.state === 'enabled' ? matched.name : `${matched.name}（停用）`;
+  })();
 
   function selectPreset(p: LlmPreset, opts?: { keepNotice?: boolean }) {
     setSelectedId(p.id);
     setDraft(structuredClone(p));
     setActiveBlockIdx(0);
+    setFocusedBlockIdx(null);
+    setMobileSidebarOpen(false);
     setError('');
     if (!opts?.keepNotice) setNotice('');
     setDryRunResult(null);
@@ -220,6 +268,8 @@ export function LlmPresetEditorModal({
     setSelectedId('');
     setDraft(makeNewDraft(defaultScope));
     setActiveBlockIdx(0);
+    setFocusedBlockIdx(null);
+    setMobileSidebarOpen(false);
     setError('');
     if (!opts?.keepNotice) setNotice('');
     setDryRunResult(null);
@@ -239,15 +289,18 @@ export function LlmPresetEditorModal({
   }
 
   function moveBlock(idx: number, dir: -1 | 1) {
+    const target = idx + dir;
+    if (!draft || target < 0 || target >= draft.messages.length) return;
     setDraft((prev) => {
       if (!prev) return prev;
-      const target = idx + dir;
       if (target < 0 || target >= prev.messages.length) return prev;
       const next = [...prev.messages];
       const [item] = next.splice(idx, 1);
       next.splice(target, 0, item);
       return { ...prev, messages: next };
     });
+    if (activeBlockIdx === idx) setActiveBlockIdx(target);
+    else if (activeBlockIdx === target) setActiveBlockIdx(idx);
   }
 
   function addBlock(role: LlmMessageRole) {
@@ -266,17 +319,40 @@ export function LlmPresetEditorModal({
   }
 
   function removeBlock(idx: number) {
+    if (!draft || draft.messages.length <= 1) return;
     setDraft((prev) => {
       if (!prev || prev.messages.length <= 1) return prev;
       return { ...prev, messages: prev.messages.filter((_, i) => i !== idx) };
     });
+    setActiveBlockIdx((cur) => {
+      if (cur > idx) return cur - 1;
+      return Math.min(cur, draft.messages.length - 2);
+    });
+    setFocusedBlockIdx((cur) => {
+      if (cur === null) return null;
+      if (cur === idx) return null;
+      return cur > idx ? cur - 1 : cur;
+    });
   }
 
-  function insertMacro(macro: string) {
+  function insertMacro(macro: string, targetIdx?: number) {
     if (!draft || isReadonly) return;
-    const idx = Math.min(activeBlockIdx, draft.messages.length - 1);
+    const idx = Math.min(targetIdx ?? activeBlockIdx, draft.messages.length - 1);
     const cur = draft.messages[idx];
     if (!cur) return;
+    if (focusedBlockIdx === idx && focusTextareaRef.current) {
+      const el = focusTextareaRef.current;
+      const start = el.selectionStart ?? cur.content.length;
+      const end = el.selectionEnd ?? cur.content.length;
+      const nextContent = `${cur.content.slice(0, start)}${macro}${cur.content.slice(end)}`;
+      updateBlock(idx, { content: nextContent });
+      const nextPos = start + macro.length;
+      requestAnimationFrame(() => {
+        el.focus();
+        el.setSelectionRange(nextPos, nextPos);
+      });
+      return;
+    }
     updateBlock(idx, { content: cur.content ? `${cur.content}\n${macro}` : macro });
   }
 
@@ -353,6 +429,9 @@ export function LlmPresetEditorModal({
         user_input: contextSnapshot?.user_input || '（示例用户输入：黄昏海边独行的红围巾旅人）',
       });
       setDryRunResult(res);
+      requestAnimationFrame(() => {
+        dryRunCardRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      });
     } catch (cause) {
       setError(apiMessage(cause));
     } finally {
@@ -372,8 +451,10 @@ export function LlmPresetEditorModal({
       a.click();
       URL.revokeObjectURL(url);
       setNotice(`已导出 ${bundle.presets.length} 套预设 JSON（不含任何 API 密钥）。`);
+      setMobileSidebarOpen(false);
     } catch (cause) {
       setError(apiMessage(cause));
+      setMobileSidebarOpen(false);
     }
   }
 
@@ -387,9 +468,11 @@ export function LlmPresetEditorModal({
       const res = await importLlmPresets(parsed);
       await onPresetsChanged(res.imported[0]?.id);
       if (res.imported[0]) selectPreset(res.imported[0], { keepNotice: true });
+      else setMobileSidebarOpen(false);
       setNotice(`成功导入 ${res.count} 套预设。`);
     } catch (cause) {
       setError(cause instanceof SyntaxError ? '导入文件不是合法 JSON' : apiMessage(cause));
+      setMobileSidebarOpen(false);
     }
   }
 
@@ -410,31 +493,56 @@ export function LlmPresetEditorModal({
         aria-label="提示词预设编排器"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className={llmStyles.drawerHeader}>
+        <div className={llmStyles.editorHeader}>
           <div className={llmStyles.drawerHeaderTitle}>
             <h2>提示词预设编排器（酒馆式消息块）</h2>
             <span className="pill">内置只读 + 自定义</span>
           </div>
-          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
-            <button type="button" className="button secondary small" onClick={() => handleNewPreset()}>
-              <Plus size={14} aria-hidden />新建
-            </button>
-            <button type="button" className="button secondary small" onClick={() => fileInputRef.current?.click()}>
-              <Upload size={14} aria-hidden />导入 JSON
-            </button>
-            <input
-              ref={fileInputRef}
-              type="file"
-              accept="application/json,.json"
-              hidden
-              onChange={(e) => {
-                void handleImportFile(e.target.files?.[0] || null);
-                e.currentTarget.value = '';
-              }}
-            />
-            <button type="button" className="button secondary small" onClick={() => void handleExport()}>
-              <Download size={14} aria-hidden />导出 JSON
-            </button>
+
+          <button
+            type="button"
+            className={llmStyles.mobilePresetTrigger}
+            aria-label="切换预设或导入导出"
+            aria-expanded={mobileSidebarOpen}
+            onClick={() => setMobileSidebarOpen(true)}
+          >
+            <span className={llmStyles.mobilePresetTriggerText}>
+              <span className={llmStyles.mobilePresetTriggerName}>
+                {isReadonly && <Lock size={12} aria-hidden />}
+                <span className={llmStyles.mobilePresetTriggerNameText}>{draft?.name || '提示词预设编排器'}</span>
+              </span>
+              <span className={llmStyles.mobilePresetTriggerMeta}>
+                {isReadonly ? '内置只读' : draft?.id ? '自定义预设' : '新建草稿'} · {draft?.messages.length ?? 0} 块 · 切换预设（{presets.length}）
+              </span>
+            </span>
+            <span className={llmStyles.mobilePresetTriggerChevron} aria-hidden>
+              <ChevronDown size={16} />
+            </span>
+          </button>
+
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept="application/json,.json"
+            hidden
+            onChange={(e) => {
+              void handleImportFile(e.target.files?.[0] || null);
+              e.currentTarget.value = '';
+            }}
+          />
+
+          <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexShrink: 0 }}>
+            <div className={llmStyles.editorHeaderDesktopActions}>
+              <button type="button" className="button secondary small" onClick={() => handleNewPreset()}>
+                <Plus size={14} aria-hidden />新建
+              </button>
+              <button type="button" className="button secondary small" onClick={() => fileInputRef.current?.click()}>
+                <Upload size={14} aria-hidden />导入 JSON
+              </button>
+              <button type="button" className="button secondary small" onClick={() => void handleExport()}>
+                <Download size={14} aria-hidden />导出 JSON
+              </button>
+            </div>
             <button type="button" className={styles.iconGhost} aria-label="关闭" onClick={onClose}>
               <X size={18} aria-hidden />
             </button>
@@ -442,51 +550,106 @@ export function LlmPresetEditorModal({
         </div>
 
         <div className={llmStyles.editorSplit}>
-          {/* 左侧预设分组列表 */}
-          <aside className={llmStyles.editorSidebar}>
-            <div className="muted small" style={{ fontWeight: 600 }}>创作提示词助手（{creationPresets.length}）</div>
-            {creationPresets.map((p) => (
-              <button
-                key={p.id}
-                type="button"
-                className={llmStyles.presetListBtn}
-                data-active={selectedId === p.id}
-                onClick={() => selectPreset(p)}
-              >
-                <span style={{ fontSize: 13, fontWeight: 500, display: 'flex', alignItems: 'center', gap: 4 }}>
-                  {p.readonly && <Lock size={11} aria-hidden />}
-                  {p.name}
-                </span>
-                <span className="muted" style={{ fontSize: 11 }}>{p.output_mode} · {p.messages.length} 块</span>
-              </button>
-            ))}
+          {/* 左侧预设分组列表（移动端为全屏切换抽屉） */}
+          <aside className={llmStyles.editorSidebar} data-mobile-open={mobileSidebarOpen}>
+            <div className={llmStyles.mobileSidebarHead}>
+              <div className={llmStyles.mobileSidebarTopRow}>
+                <h3>提示词预设编排器（{presets.length}）</h3>
+                <button
+                  type="button"
+                  className={styles.iconGhost}
+                  aria-label="返回编辑"
+                  onClick={() => setMobileSidebarOpen(false)}
+                >
+                  <X size={18} aria-hidden />
+                </button>
+              </div>
+              <div className={llmStyles.mobileSidebarActions}>
+                <button type="button" className="button secondary small" onClick={() => handleNewPreset()}>
+                  <Plus size={14} aria-hidden />新建
+                </button>
+                <button type="button" className="button secondary small" onClick={() => fileInputRef.current?.click()}>
+                  <Upload size={14} aria-hidden />导入 JSON
+                </button>
+                <button type="button" className="button secondary small" onClick={() => void handleExport()}>
+                  <Download size={14} aria-hidden />导出 JSON
+                </button>
+              </div>
+            </div>
 
-            <div className="muted small" style={{ fontWeight: 600, marginTop: 8 }}>视觉图片反推（{reversePresets.length}）</div>
-            {reversePresets.map((p) => (
-              <button
-                key={p.id}
-                type="button"
-                className={llmStyles.presetListBtn}
-                data-active={selectedId === p.id}
-                onClick={() => selectPreset(p)}
-              >
-                <span style={{ fontSize: 13, fontWeight: 500, display: 'flex', alignItems: 'center', gap: 4 }}>
-                  {p.readonly && <Lock size={11} aria-hidden />}
-                  {p.name}
-                </span>
-                <span className="muted" style={{ fontSize: 11 }}>{p.messages.length} 块</span>
-              </button>
-            ))}
+            <div className={llmStyles.editorSidebarList}>
+              <div className="muted small" style={{ fontWeight: 600 }}>创作提示词助手（{creationPresets.length}）</div>
+              {creationPresets.map((p) => (
+                <button
+                  key={p.id}
+                  type="button"
+                  className={llmStyles.presetListBtn}
+                  data-active={selectedId === p.id}
+                  onClick={() => selectPreset(p)}
+                >
+                  <span style={{ fontSize: 13, fontWeight: 500, display: 'flex', alignItems: 'center', gap: 4 }}>
+                    {p.readonly && <Lock size={11} aria-hidden />}
+                    {p.name}
+                  </span>
+                  <span className="muted" style={{ fontSize: 11 }}>{p.output_mode} · {p.messages.length} 块</span>
+                </button>
+              ))}
+
+              <div className="muted small" style={{ fontWeight: 600, marginTop: 8 }}>视觉图片反推（{reversePresets.length}）</div>
+              {reversePresets.map((p) => (
+                <button
+                  key={p.id}
+                  type="button"
+                  className={llmStyles.presetListBtn}
+                  data-active={selectedId === p.id}
+                  onClick={() => selectPreset(p)}
+                >
+                  <span style={{ fontSize: 13, fontWeight: 500, display: 'flex', alignItems: 'center', gap: 4 }}>
+                    {p.readonly && <Lock size={11} aria-hidden />}
+                    {p.name}
+                  </span>
+                  <span className="muted" style={{ fontSize: 11 }}>{p.messages.length} 块</span>
+                </button>
+              ))}
+            </div>
           </aside>
 
           {/* 右侧编辑器 */}
           <div className={llmStyles.editorMain}>
-            {error && <p className="status error" role="alert">{error}</p>}
-            {notice && <p className="status ok" role="status">{notice}</p>}
+            {(error || notice) && (
+              <div className={llmStyles.editorStatusStack}>
+                {error && (
+                  <div className={`status error ${llmStyles.editorStatusItem}`} role="alert">
+                    <span>{error}</span>
+                    <button
+                      type="button"
+                      className={`button ghost small ${llmStyles.blockIconBtn}`}
+                      aria-label="关闭错误提示"
+                      onClick={() => setError('')}
+                    >
+                      <X size={13} aria-hidden />
+                    </button>
+                  </div>
+                )}
+                {notice && (
+                  <div className={`status ok ${llmStyles.editorStatusItem}`} role="status">
+                    <span>{notice}</span>
+                    <button
+                      type="button"
+                      className={`button ghost small ${llmStyles.blockIconBtn}`}
+                      aria-label="关闭提示"
+                      onClick={() => setNotice('')}
+                    >
+                      <X size={13} aria-hidden />
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
 
             {draft && (
               <>
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                <div className={llmStyles.editorMainTopBar}>
                   <div className={llmStyles.targetBadges}>
                     {isReadonly ? (
                       <span className="pill"><Lock size={12} aria-hidden />内置只读模板</span>
@@ -518,76 +681,87 @@ export function LlmPresetEditorModal({
                   </div>
                 </div>
 
-                {/* 基础信息 */}
-                <div className={llmStyles.settingsGrid2}>
-                  <label className="field">
-                    预设名称
-                    <input
-                      value={draft.name}
-                      disabled={isReadonly}
-                      maxLength={80}
-                      onChange={(e) => setDraft((d) => (d ? { ...d, name: e.target.value } : d))}
-                    />
-                  </label>
+                {/* 基础信息（桌面默认展开，移动端默认折叠以直达消息块） */}
+                <details
+                  className="foldable"
+                  open={basicInfoOpen}
+                  onToggle={(e) => setBasicInfoOpen(e.currentTarget.open)}
+                >
+                  <summary className="small">
+                    基础配置（{draft.scope === 'reverse' ? '图片反推' : '创作助手'} · {draft.output_mode} · {selectedProviderLabel}）
+                  </summary>
+                  <div className="foldContent" style={{ display: 'grid', gap: 10 }}>
+                    <div className={llmStyles.settingsGrid2}>
+                      <label className="field">
+                        预设名称
+                        <input
+                          value={draft.name}
+                          disabled={isReadonly}
+                          maxLength={80}
+                          onChange={(e) => setDraft((d) => (d ? { ...d, name: e.target.value } : d))}
+                        />
+                      </label>
 
-                  <label className="field">
-                    适用场景
-                    <select
-                      value={draft.scope}
-                      disabled={isReadonly || Boolean(draft.id)}
-                      onChange={(e) => setDraft((d) => (d ? { ...d, scope: e.target.value as LlmPresetScope } : d))}
-                    >
-                      <option value="creation">创作提示词助手</option>
-                      <option value="reverse">视觉图片反推</option>
-                    </select>
-                  </label>
+                      <label className="field">
+                        适用场景
+                        <select
+                          value={draft.scope}
+                          disabled={isReadonly || Boolean(draft.id)}
+                          onChange={(e) => setDraft((d) => (d ? { ...d, scope: e.target.value as LlmPresetScope } : d))}
+                        >
+                          <option value="creation">创作提示词助手</option>
+                          <option value="reverse">视觉图片反推</option>
+                        </select>
+                      </label>
 
-                  <label className="field">
-                    输出解析模式
-                    <select
-                      value={draft.output_mode}
-                      disabled={isReadonly}
-                      onChange={(e) => setDraft((d) => (d ? { ...d, output_mode: e.target.value as LlmOutputMode } : d))}
-                    >
-                      <option value="auto">auto（随工作流有效槽位自动适配）</option>
-                      <option value="single">single（仅正向）</option>
-                      <option value="dual">dual（正向 + 负向双字段）</option>
-                      <option value="workflow_json">workflow_json（结构化 JSON）</option>
-                    </select>
-                  </label>
+                      <label className="field">
+                        输出解析模式
+                        <select
+                          value={draft.output_mode}
+                          disabled={isReadonly}
+                          onChange={(e) => setDraft((d) => (d ? { ...d, output_mode: e.target.value as LlmOutputMode } : d))}
+                        >
+                          <option value="auto">auto（随工作流有效槽位自动适配）</option>
+                          <option value="single">single（仅正向）</option>
+                          <option value="dual">dual（正向 + 负向双字段）</option>
+                          <option value="workflow_json">workflow_json（结构化 JSON）</option>
+                        </select>
+                      </label>
 
-                  <label className="field">
-                    可选绑定渠道（留空跟随默认）
-                    <select
-                      value={draft.provider_id || ''}
-                      disabled={isReadonly}
-                      onChange={(e) => setDraft((d) => (d ? { ...d, provider_id: e.target.value || null } : d))}
-                    >
-                      <option value="">跟随系统默认渠道</option>
-                      {draft.provider_id && !providers.some((p) => p.state === 'enabled' && p.id === draft.provider_id) && (
-                        <option value={draft.provider_id}>
-                          {(() => {
-                            const matched = providers.find((p) => p.id === draft.provider_id);
-                            return matched ? `${matched.name}（已停用）` : `已失效渠道 (${draft.provider_id})`;
-                          })()}
-                        </option>
-                      )}
-                      {providers.filter((p) => p.state === 'enabled').map((p) => (
-                        <option key={p.id} value={p.id}>{p.name} ({p.model})</option>
-                      ))}
-                    </select>
-                  </label>
-                </div>
+                      <label className="field">
+                        可选绑定渠道（留空跟随默认）
+                        <select
+                          value={draft.provider_id || ''}
+                          disabled={isReadonly}
+                          onChange={(e) => setDraft((d) => (d ? { ...d, provider_id: e.target.value || null } : d))}
+                        >
+                          <option value="">跟随系统默认渠道</option>
+                          {draft.provider_id && !providers.some((p) => p.state === 'enabled' && p.id === draft.provider_id) && (
+                            <option value={draft.provider_id}>
+                              {(() => {
+                                const matched = providers.find((p) => p.id === draft.provider_id);
+                                return matched ? `${matched.name}（已停用）` : `已失效渠道 (${draft.provider_id})`;
+                              })()}
+                            </option>
+                          )}
+                          {providers.filter((p) => p.state === 'enabled').map((p) => (
+                            <option key={p.id} value={p.id}>{p.name} ({p.model})</option>
+                          ))}
+                        </select>
+                      </label>
+                    </div>
 
-                <label className="field">
-                  简介说明
-                  <input
-                    value={draft.description}
-                    disabled={isReadonly}
-                    maxLength={300}
-                    onChange={(e) => setDraft((d) => (d ? { ...d, description: e.target.value } : d))}
-                  />
-                </label>
+                    <label className="field">
+                      简介说明
+                      <input
+                        value={draft.description}
+                        disabled={isReadonly}
+                        maxLength={300}
+                        onChange={(e) => setDraft((d) => (d ? { ...d, description: e.target.value } : d))}
+                      />
+                    </label>
+                  </div>
+                </details>
 
                 {/* 采样参数 */}
                 <details className="foldable">
@@ -646,7 +820,9 @@ export function LlmPresetEditorModal({
                 {/* 宏芯片快捷插入 */}
                 {!isReadonly && (
                   <div style={{ display: 'grid', gap: 4 }}>
-                    <span className="muted small">点击宏芯片插入到当前选中的消息块（单遍非递归替换，空宏所在标签行自动折叠）：</span>
+                    <span className="muted small">
+                      点击宏芯片插入到「{activeBlock?.name || `第 ${safeActiveIdx + 1} 块`}」（单遍非递归替换，空宏行自动折叠）：
+                    </span>
                     <div className={llmStyles.macroChipRow}>
                       {macros.map((m) => (
                         <button key={m} type="button" className={llmStyles.macroChip} onClick={() => insertMacro(m)}>
@@ -674,37 +850,44 @@ export function LlmPresetEditorModal({
                     <div
                       key={blk.id || idx}
                       className={llmStyles.blockCard}
+                      data-active={!isReadonly && safeActiveIdx === idx}
                       data-disabled={!blk.enabled}
                       onClick={() => setActiveBlockIdx(idx)}
                     >
-                      <div className={llmStyles.toolbarRow} style={{ justifyContent: 'space-between' }}>
-                        <div className={llmStyles.toolbarRow}>
+                      <div className={llmStyles.blockHead}>
+                        <div className={llmStyles.blockHeadLead}>
                           <input
                             type="checkbox"
                             checked={blk.enabled}
                             disabled={isReadonly}
                             title="启用/关闭此块"
+                            aria-label={`启用消息块 ${blk.name || idx + 1}`}
                             onChange={(e) => updateBlock(idx, { enabled: e.target.checked })}
                           />
                           <select
+                            className={llmStyles.blockRoleSelect}
                             value={blk.role}
                             disabled={isReadonly}
-                            style={{ width: 112, flex: 'none' }}
+                            aria-label="消息角色"
                             onChange={(e) => updateBlock(idx, { role: e.target.value as LlmMessageRole })}
                           >
                             <option value="system">system</option>
                             <option value="user">user</option>
                             <option value="assistant">assistant</option>
                           </select>
+                        </div>
+
+                        <div className={llmStyles.blockHeadName}>
                           <input
+                            className={llmStyles.blockNameInput}
                             value={blk.name}
                             disabled={isReadonly}
                             placeholder="块名称"
-                            style={{ flex: '1 1 130px', minWidth: 0, width: 'auto' }}
+                            aria-label="消息块名称"
                             onChange={(e) => updateBlock(idx, { name: e.target.value })}
                           />
                           {blk.role === 'user' && (
-                            <label style={{ display: 'flex', alignItems: 'center', gap: 4, fontSize: 12 }}>
+                            <label className={llmStyles.blockAttachLabel}>
                               <input
                                 type="checkbox"
                                 checked={blk.attach_images}
@@ -715,24 +898,67 @@ export function LlmPresetEditorModal({
                             </label>
                           )}
                         </div>
-                        {!isReadonly && (
-                          <div style={{ display: 'flex', gap: 4 }}>
-                            <button type="button" className="button ghost small" disabled={idx === 0} onClick={() => moveBlock(idx, -1)}>
-                              <ArrowUp size={13} aria-hidden />
-                            </button>
-                            <button type="button" className="button ghost small" disabled={idx === draft.messages.length - 1} onClick={() => moveBlock(idx, 1)}>
-                              <ArrowDown size={13} aria-hidden />
-                            </button>
-                            <button type="button" className="button ghost small" disabled={draft.messages.length <= 1} onClick={() => removeBlock(idx)}>
-                              <Trash2 size={13} aria-hidden />
-                            </button>
-                          </div>
-                        )}
+
+                        <div className={llmStyles.blockHeadActions}>
+                          <button
+                            type="button"
+                            className={`button ghost small ${llmStyles.blockIconBtn}`}
+                            title={isReadonly ? '全屏查看' : '全屏编辑'}
+                            aria-label={isReadonly ? '全屏查看此消息块' : '全屏编辑此消息块'}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setActiveBlockIdx(idx);
+                              setFocusedBlockIdx(idx);
+                            }}
+                          >
+                            <Maximize2 size={13} aria-hidden />
+                          </button>
+                          {!isReadonly && (
+                            <>
+                              <button
+                                type="button"
+                                className={`button ghost small ${llmStyles.blockIconBtn}`}
+                                disabled={idx === 0}
+                                aria-label="上移消息块"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  moveBlock(idx, -1);
+                                }}
+                              >
+                                <ArrowUp size={13} aria-hidden />
+                              </button>
+                              <button
+                                type="button"
+                                className={`button ghost small ${llmStyles.blockIconBtn}`}
+                                disabled={idx === draft.messages.length - 1}
+                                aria-label="下移消息块"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  moveBlock(idx, 1);
+                                }}
+                              >
+                                <ArrowDown size={13} aria-hidden />
+                              </button>
+                              <button
+                                type="button"
+                                className={`button ghost small ${llmStyles.blockIconBtn}`}
+                                disabled={draft.messages.length <= 1}
+                                aria-label="删除消息块"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  removeBlock(idx);
+                                }}
+                              >
+                                <Trash2 size={13} aria-hidden />
+                              </button>
+                            </>
+                          )}
+                        </div>
                       </div>
                       <textarea
                         rows={4}
                         className={llmStyles.resultTextarea}
-                        style={{ minHeight: 80 }}
+                        style={{ minHeight: 88 }}
                         value={blk.content}
                         disabled={isReadonly}
                         onFocus={() => setActiveBlockIdx(idx)}
@@ -808,7 +1034,7 @@ export function LlmPresetEditorModal({
 
                 {/* Dry-Run 预览结果 */}
                 {dryRunResult && (
-                  <div className={llmStyles.resultCard}>
+                  <div ref={dryRunCardRef} className={llmStyles.resultCard}>
                     <div className={llmStyles.toolbarRow} style={{ justifyContent: 'space-between' }}>
                       <strong className="small">Dry-Run 渲染预览（模式：{dryRunResult.resolved_output_mode} · 方言：{dryRunResult.dialect}）</strong>
                       <button type="button" className="button ghost small" onClick={() => setDryRunResult(null)}>收起</button>
@@ -832,6 +1058,100 @@ export function LlmPresetEditorModal({
             )}
           </div>
         </div>
+
+        {/* 移动端吸底操作栏 */}
+        {draft && (
+          <div className={llmStyles.editorFooter}>
+            <button type="button" className="button secondary small" disabled={dryRunBusy} onClick={() => void handleDryRun()}>
+              <Eye size={14} aria-hidden />
+              {dryRunBusy ? '预览中…' : '预览'}
+            </button>
+            {isReadonly ? (
+              <button type="button" className={`button small ${llmStyles.editorFooterPrimary}`} onClick={handleDuplicateAsCustom}>
+                <Copy size={14} aria-hidden />复制为自定义魔改
+              </button>
+            ) : (
+              <>
+                {draft.id && (
+                  <button
+                    type="button"
+                    className={`button ghost small ${llmStyles.blockIconBtn}`}
+                    disabled={busy}
+                    aria-label="删除预设"
+                    title="删除预设"
+                    onClick={() => void handleDelete()}
+                  >
+                    <Trash2 size={15} aria-hidden />
+                  </button>
+                )}
+                <button type="button" className={`button small ${llmStyles.editorFooterPrimary}`} disabled={busy} onClick={() => void handleSave()}>
+                  <Save size={14} aria-hidden />{busy ? '保存中…' : '保存预设'}
+                </button>
+              </>
+            )}
+          </div>
+        )}
+
+        {/* 单消息块全屏专注编辑/查看层 */}
+        {focusedBlock && focusedBlockIdx !== null && (
+          <div className={llmStyles.blockFocusOverlay} role="region" aria-label="全屏编辑消息块">
+            <div className={llmStyles.blockFocusHeader}>
+              <span className="pill" style={{ flexShrink: 0 }}>{focusedBlock.role}</span>
+              {isReadonly ? (
+                <span className={llmStyles.blockFocusTitleText}>{focusedBlock.name || `消息块 #${focusedBlockIdx + 1}`}</span>
+              ) : (
+                <input
+                  className={llmStyles.blockFocusTitleInput}
+                  value={focusedBlock.name}
+                  placeholder="块名称"
+                  aria-label="消息块名称"
+                  onChange={(e) => updateBlock(focusedBlockIdx, { name: e.target.value })}
+                />
+              )}
+              <button
+                type="button"
+                className="button secondary small"
+                style={{ flexShrink: 0 }}
+                onClick={() => setFocusedBlockIdx(null)}
+              >
+                <Minimize2 size={14} aria-hidden />完成
+              </button>
+            </div>
+
+            {!isReadonly && (
+              <div className={llmStyles.blockFocusMacros}>
+                <div className={llmStyles.blockFocusMacroScroll}>
+                  {macros.map((m) => (
+                    <button
+                      key={m}
+                      type="button"
+                      className={llmStyles.macroChip}
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={() => insertMacro(m, focusedBlockIdx)}
+                    >
+                      {m}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            <div className={llmStyles.blockFocusBody}>
+              <textarea
+                ref={focusTextareaRef}
+                className={llmStyles.blockFocusTextarea}
+                value={focusedBlock.content}
+                disabled={isReadonly}
+                placeholder="输入提示词内容，可点击上方宏芯片插入占位符…"
+                onChange={(e) => updateBlock(focusedBlockIdx, { content: e.target.value })}
+              />
+              <div className={llmStyles.blockFocusMeta}>
+                <span>{focusedBlock.content.length} 字符</span>
+                <span>{isReadonly ? '只读模板（返回后可复制魔改）' : '实时同步草稿，返回后点保存落库'}</span>
+              </div>
+            </div>
+          </div>
+        )}
       </section>
     </div>
   );

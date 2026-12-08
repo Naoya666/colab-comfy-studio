@@ -257,6 +257,7 @@
 /* Preset Editor Modal */
 
 .editorModal {
+  position: relative;
   width: min(1040px, 96vw);
   height: min(88dvh, 840px);
   background: var(--bg);
@@ -269,6 +270,70 @@
   box-shadow: 0 20px 60px rgba(0, 0, 0, 0.35);
 }
 
+.editorHeader {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 10px;
+  padding: calc(12px + var(--safe-t)) 16px 12px;
+  border-bottom: 1px solid var(--line);
+  background: var(--bg);
+  flex-shrink: 0;
+}
+
+.editorHeaderDesktopActions {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+  align-items: center;
+}
+
+.mobilePresetTrigger {
+  display: none;
+}
+
+.mobilePresetTriggerText {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.mobilePresetTriggerName {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text);
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+.mobilePresetTriggerNameText {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mobilePresetTriggerMeta {
+  font-size: 11px;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mobilePresetTriggerChevron {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  font-size: 11.5px;
+  color: var(--text-2);
+  flex-shrink: 0;
+}
+
 .editorSplit {
   flex: 1;
   min-height: 0;
@@ -279,9 +344,21 @@
 .editorSidebar {
   border-right: 1px solid var(--line);
   background: var(--card);
-  padding: 12px;
   min-width: 0;
   min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.mobileSidebarHead {
+  display: none;
+}
+
+.editorSidebarList {
+  flex: 1;
+  min-height: 0;
+  padding: 12px;
   overflow-y: auto;
   overscroll-behavior: contain;
   display: flex;
@@ -298,6 +375,41 @@
   display: flex;
   flex-direction: column;
   gap: 12px;
+}
+
+.editorMainTopBar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.editorStatusStack {
+  position: sticky;
+  top: 0;
+  z-index: 5;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.editorStatusItem {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  background: var(--bg);
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.08);
+}
+
+.editorFooter {
+  display: none;
+}
+
+.editorFooterPrimary {
+  flex: 1;
+  justify-content: center;
 }
 
 .presetListBtn {
@@ -332,10 +444,77 @@
   display: flex;
   flex-direction: column;
   gap: 8px;
+  transition: border-color 0.15s ease;
+}
+
+.blockCard[data-active='true'] {
+  border-color: color-mix(in srgb, var(--workspace-accent) 55%, var(--line));
 }
 
 .blockCard[data-disabled='true'] {
   opacity: 0.6;
+}
+
+.blockHead {
+  display: grid;
+  grid-template-columns: auto minmax(160px, 1fr) auto;
+  grid-template-areas: 'lead name actions';
+  align-items: center;
+  gap: 8px;
+}
+
+.blockHeadLead {
+  grid-area: lead;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.blockHeadName {
+  grid-area: name;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.blockHeadActions {
+  grid-area: actions;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.blockRoleSelect {
+  width: 108px;
+  flex: none;
+}
+
+.blockNameInput {
+  flex: 1 1 110px;
+  min-width: 0;
+  width: 100%;
+}
+
+.blockAttachLabel {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.blockIconBtn {
+  width: 30px;
+  height: 30px;
+  min-height: 30px;
+  padding: 0;
+  display: inline-grid;
+  place-items: center;
+  flex-shrink: 0;
 }
 
 .macroChipRow {
@@ -357,6 +536,98 @@
 
 .macroChip:hover {
   border-color: var(--text);
+}
+
+/* Single-block fullscreen focus editor */
+
+.blockFocusOverlay {
+  position: absolute;
+  inset: 0;
+  z-index: 30;
+  background: var(--bg);
+  color: var(--text);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.blockFocusHeader {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: calc(10px + var(--safe-t)) 12px 10px;
+  border-bottom: 1px solid var(--line);
+  background: var(--bg);
+  flex-shrink: 0;
+}
+
+.blockFocusTitleInput {
+  flex: 1 1 120px;
+  min-width: 0;
+  width: 100%;
+}
+
+.blockFocusTitleText {
+  flex: 1;
+  min-width: 0;
+  font-size: 14px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.blockFocusMacros {
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--line);
+  background: var(--card);
+  flex-shrink: 0;
+}
+
+.blockFocusMacroScroll {
+  display: flex;
+  flex-wrap: nowrap;
+  gap: 6px;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+  padding-bottom: 2px;
+  scrollbar-width: thin;
+}
+
+.blockFocusMacroScroll .macroChip {
+  flex: 0 0 auto;
+  white-space: nowrap;
+  padding: 4px 9px;
+  font-size: 11.5px;
+}
+
+.blockFocusBody {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px calc(12px + var(--safe-b));
+}
+
+.blockFocusTextarea {
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+  resize: none;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 13.5px;
+  line-height: 1.55;
+}
+
+.blockFocusMeta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11.5px;
+  color: var(--muted);
+  flex-shrink: 0;
 }
 
 /* Provider Settings Cards */
@@ -440,12 +711,118 @@
     border: none;
     border-radius: 0;
   }
+  .editorHeader {
+    flex-wrap: nowrap;
+    gap: 8px;
+    padding: calc(8px + var(--safe-t)) 10px 8px;
+  }
+  .editorHeader .drawerHeaderTitle,
+  .editorHeaderDesktopActions {
+    display: none;
+  }
+  .mobilePresetTrigger {
+    display: flex;
+    flex: 1;
+    min-width: 0;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 6px 10px;
+    border-radius: 10px;
+    border: 1px solid var(--line);
+    background: var(--card);
+    color: var(--text);
+    text-align: left;
+  }
+  .mobilePresetTrigger:active {
+    background: var(--card-2);
+  }
   .editorSplit {
-    grid-template-columns: 1fr;
-    grid-template-rows: minmax(140px, 28dvh) minmax(0, 1fr);
+    display: flex;
+    flex-direction: column;
   }
   .editorSidebar {
+    display: none;
+    position: absolute;
+    inset: 0;
+    z-index: 20;
     border-right: none;
+    background: var(--bg);
+  }
+  .editorSidebar[data-mobile-open='true'] {
+    display: flex;
+  }
+  .mobileSidebarHead {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: calc(10px + var(--safe-t)) 12px 10px;
     border-bottom: 1px solid var(--line);
+    background: var(--bg);
+    flex-shrink: 0;
+  }
+  .mobileSidebarTopRow {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .mobileSidebarTopRow h3 {
+    margin: 0;
+    font-size: 15px;
+    font-weight: 600;
+  }
+  .mobileSidebarActions {
+    display: flex;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+  .editorSidebarList {
+    padding: 10px 12px calc(16px + var(--safe-b));
+  }
+  .editorMain {
+    flex: 1;
+    padding: 10px 12px 16px;
+    gap: 10px;
+  }
+  .editorMainTopBar {
+    display: none;
+  }
+  .editorFooter {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 8px 12px calc(8px + var(--safe-b));
+    border-top: 1px solid var(--line);
+    background: var(--bg);
+    flex-shrink: 0;
+  }
+  .blockHead {
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-areas:
+      'lead actions'
+      'name name';
+    gap: 6px 8px;
+  }
+  .blockRoleSelect {
+    width: auto;
+    min-width: 96px;
+    max-width: 120px;
+  }
+  .macroChipRow {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    padding-bottom: 4px;
+    scrollbar-width: thin;
+  }
+  .macroChipRow .macroChip {
+    flex: 0 0 auto;
+    white-space: nowrap;
+    padding: 4px 9px;
+    font-size: 11.5px;
+  }
+  .blockFocusTextarea {
+    font-size: 14px;
   }
 }
