@@ -466,10 +466,7 @@
 
 /* 工作流版本分组 */
 .wfGroup { border: 1px solid var(--line); border-radius: var(--r-md); background: var(--card); overflow: hidden; }
-.wfGroupHead { display: flex; align-items: center; gap: 10px; width: 100%; padding: 12px; border: 0; background: transparent; text-align: left; }
-.wfGroupHead > span:first-child { display: grid; flex: 1; min-width: 0; line-height: 1.35; }
-.wfGroupHead strong { font-size: 0.9rem; font-weight: 600; overflow-wrap: anywhere; }
-.wfGroupHead small { font-size: 0.72rem; }
+.wfGroupHead { display: flex; align-items: center; gap: 10px; flex: 1 1 auto; min-width: 0; padding: 2px; border: 0; background: transparent; color: inherit; text-align: left; cursor: pointer; }
 .versionList { display: grid; grid-template-columns: minmax(0, 1fr); border-top: 1px solid var(--line); }
 .versionItem { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; padding: 10px 12px; min-width: 0; }
 .versionDetail { display: block; border-top: 1px solid var(--line); }

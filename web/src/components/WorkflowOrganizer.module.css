@@ -447,9 +447,26 @@
   white-space: nowrap;
 }
 
+.miniBadge[data-tone="active"] {
+  border-color: var(--primary);
+  background: var(--primary);
+  color: var(--on-primary);
+  font-weight: 550;
+}
+
 .miniBadge[data-tone="hidden"] {
   border-style: dashed;
   color: var(--muted);
+}
+
+.wfKeyLine {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.68rem;
+  line-height: 1.35;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .wfTileActions {
@@ -691,22 +708,38 @@
 
 .wfManagerHeadRow {
   display: flex;
-  align-items: center;
-  gap: 8px;
-  padding-left: 10px;
+  align-items: stretch;
+  gap: 6px;
+  padding: 10px 6px 10px 10px;
+  min-width: 0;
 }
 
 .wfManagerCheckbox {
   width: 16px;
   height: 16px;
   flex: 0 0 auto;
+  align-self: center;
   cursor: pointer;
 }
 
 .wfManagerQuickBtns {
   display: flex;
+  flex-direction: column;
   align-items: center;
+  justify-content: center;
   gap: 2px;
-  padding-right: 6px;
   flex: 0 0 auto;
+}
+
+@media (min-width: 680px) {
+  .wfManagerHeadRow {
+    align-items: center;
+    gap: 10px;
+    padding: 10px 10px 10px 12px;
+  }
+
+  .wfManagerQuickBtns {
+    flex-direction: row;
+    gap: 4px;
+  }
 }

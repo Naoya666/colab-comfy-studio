@@ -244,4 +244,23 @@ test('TSX components implement mobile lightbox fallback, scroll lock, touch dism
   const gpuCss = readSrc('src/gpu.module.css');
   assert.match(gpuCss, /\.dialogBackdrop\s*\{[^}]*overscroll-behavior:\s*contain/);
   assert.match(gpuCss, /\.drawerBackdrop\s*\{[^}]*overscroll-behavior:\s*contain/);
+  assert.match(gpuCss, /\.wfGroupHead\s*\{[^}]*flex:\s*1 1 auto;[^}]*min-width:\s*0/);
+  assert.doesNotMatch(gpuCss, /\.wfGroupHead\s*\{[^}]*width:\s*100%/);
+  assert.doesNotMatch(gpuCss, /\.wfGroupHead\s*>\s*span:first-child/);
+
+  const orgCss = readSrc('src/components/WorkflowOrganizer.module.css');
+  assert.match(orgCss, /\.wfManagerHeadRow\s*\{[^}]*min-width:\s*0/);
+  assert.match(orgCss, /\.wfManagerQuickBtns\s*\{[^}]*flex-direction:\s*column/);
+  assert.match(orgCss, /\.miniBadge\[data-tone="active"\]/);
+  assert.match(orgCss, /\.wfKeyLine\s*\{[^}]*text-overflow:\s*ellipsis/);
+
+  const wfManager = readSrc('src/pages/WorkflowManager.tsx');
+  assert.match(wfManager, /className=\{orgStyles\.wfInfo\}/);
+  assert.match(wfManager, /className=\{orgStyles\.wfMetaLine\}/);
+  assert.match(wfManager, /className=\{orgStyles\.wfKeyLine\}/);
+
+  const runtimeSel = readSrc('src/components/RuntimeSelection.tsx');
+  assert.match(runtimeSel, /const showInstanceRow = showInstances && \(candidateInstances\.length > 0 \|\| Boolean\(instanceReason\)\);/);
+  assert.match(runtimeSel, /\{showInstanceRow \? '选择账号与机器' : '选择账号与策略'\}/);
+  assert.match(runtimeSel, /\{showInstanceRow && <div className=\{styles\.selectionRow\}>/);
 });

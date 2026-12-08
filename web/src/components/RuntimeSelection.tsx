@@ -144,6 +144,7 @@ export function RuntimeSelection({ value, accounts, balances, instances, provide
           : '没有已连接且允许分配的账号；请先在设置中的账号目录完成授权。')
       : pinnedSpecDisabledReason;
   const instanceReason = value.instanceId && (!selectedInstance || !instanceReusable(selectedInstance)) ? '所选机器已释放或不能复用。提交前会停下来，不会静默改用其他账号。' : '';
+  const showInstanceRow = showInstances && (candidateInstances.length > 0 || Boolean(instanceReason));
   const strategyMeta = !effectiveAccountId && showAutoStrategies
     ? ACCOUNT_STRATEGY_OPTIONS.find((item) => item.value === strategy)
     : undefined;
@@ -174,7 +175,7 @@ export function RuntimeSelection({ value, accounts, balances, instances, provide
       <div className={styles.selectionPanel}>
         <div>
           <p className={styles.eyebrow}>运行设置</p>
-          <h3>{showInstances ? "选择账号与机器" : "选择账号与策略"}</h3>
+          <h3>{showInstanceRow ? '选择账号与机器' : '选择账号与策略'}</h3>
         </div>
         <div className={styles.selectionRow}>
           <label htmlFor="runtime-account">账号
@@ -208,9 +209,9 @@ export function RuntimeSelection({ value, accounts, balances, instances, provide
           {strategyMeta && <span className={styles.selectionHint}>{strategyMeta.label}：{strategyMeta.shortHint}</span>}
           {accountReason && <span className={styles.selectionHint}>{accountReason}</span>}
         </div>
-        {showInstances && <div className={styles.selectionRow}>
+        {showInstanceRow && <div className={styles.selectionRow}>
           <label htmlFor="runtime-instance">机器
-            <select id="runtime-instance" value={value.instanceId || ''} onChange={(event) => update({ instanceId: event.target.value || null })} disabled={(!candidateInstances.length && Boolean(effectiveAccountId))}>
+            <select id="runtime-instance" value={value.instanceId || ''} onChange={(event) => update({ instanceId: event.target.value || null })}>
               <option value="">自动分配兼容机器</option>
               {candidateInstances.map((instance) => <option key={instanceId(instance)} value={instanceId(instance)} disabled={!instanceReusable(instance)}>{instanceReusable(instance) ? instanceLabel(instance) : `${instanceMachineLabel(instance)} · 不能复用`}</option>)}
             </select>

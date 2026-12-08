@@ -536,7 +536,7 @@ export function WorkflowsPanel({
                     />
                   )}
                   <button type="button" className={styles.wfGroupHead} aria-expanded={isOpen} onClick={() => toggle(openKeys, setOpenKeys, g.key)}>
-                    <span className={`${orgStyles.coverBox} ${orgStyles.coverBoxSm}`} style={{ flex: 'none' }}>
+                    <span className={orgStyles.coverBox}>
                       {hasCoverImg && cover.url ? (
                         <img
                           src={cover.url}
@@ -556,60 +556,80 @@ export function WorkflowsPanel({
                         </span>
                       )}
                     </span>
-                    <span style={{ display: 'grid', flex: 1, minWidth: 0, gap: 2 }}>
+                    <span className={orgStyles.wfInfo}>
                       <span className={orgStyles.wfTitleRow}>
                         <strong className={orgStyles.wfTitle}>{g.title}</strong>
+                      </span>
+                      {g.summary && <span className={orgStyles.wfSummary}>{g.summary}</span>}
+                      <span className={orgStyles.wfMetaLine}>
+                        {current ? (
+                          <span className={orgStyles.miniBadge} data-tone="active">当前 v{current.workflow_version}</span>
+                        ) : g.hasPublished ? (
+                          <span className={orgStyles.miniBadge}>未设为当前</span>
+                        ) : (
+                          <span className={orgStyles.miniBadge}>未启用</span>
+                        )}
                         {g.family && <span className={orgStyles.miniBadge}>{g.family}</span>}
+                        <span className={orgStyles.miniBadge}>{g.items.length} 个版本</span>
                         {g.hidden && <span className={orgStyles.miniBadge} data-tone="hidden">已隐藏</span>}
                       </span>
-                      {g.summary && <small className={orgStyles.wfSummary}>{g.summary}</small>}
-                      <small className="muted">{g.key} · {g.items.length} 个版本</small>
+                      <span className={orgStyles.wfKeyLine}>{g.key}</span>
                     </span>
-                    {current ? <span className="pill solid">当前 v{current.workflow_version}</span> : g.hasPublished ? <span className="pill">未设为当前</span> : <span className="pill">未启用</span>}
-                    <ChevronDown size={16} strokeWidth={1.6} aria-hidden className={styles.chev} />
                   </button>
-                  {onPatchWorkflowPrefs && (
-                    <div className={orgStyles.wfManagerQuickBtns}>
-                      <button
-                        type="button"
-                        className={orgStyles.iconBtn}
-                        data-on={g.favorite}
-                        aria-label={g.favorite ? '取消收藏' : '收藏置顶'}
-                        title={g.favorite ? '取消收藏' : '收藏置顶'}
-                        onClick={() =>
-                          void onPatchWorkflowPrefs(
-                            { items: [{ workflow_key: g.key, favorite: !g.favorite }] },
-                            g.favorite ? `已取消收藏「${g.title}」` : `已收藏置顶「${g.title}」`,
-                          )
-                        }
-                      >
-                        <Star size={14} strokeWidth={1.7} fill={g.favorite ? 'currentColor' : 'none'} aria-hidden />
-                      </button>
-                      <button
-                        type="button"
-                        className={orgStyles.iconBtn}
-                        aria-label={g.hidden ? '在创作页恢复显示' : '从创作页隐藏'}
-                        title={g.hidden ? '恢复显示到创作页' : '仅从创作页隐藏（不影响酒馆 API）'}
-                        onClick={() =>
-                          void onPatchWorkflowPrefs(
-                            { items: [{ workflow_key: g.key, hidden: !g.hidden }] },
-                            g.hidden ? `已恢复显示「${g.title}」` : `已从创作页隐藏「${g.title}」（酒馆 API 照常可用）`,
-                          )
-                        }
-                      >
-                        {g.hidden ? <Eye size={14} strokeWidth={1.7} aria-hidden /> : <EyeOff size={14} strokeWidth={1.7} aria-hidden />}
-                      </button>
-                      <button
-                        type="button"
-                        className={orgStyles.iconBtn}
-                        aria-label={`编辑「${g.title}」信息`}
-                        title="编辑标题 / 底模家族 / 封面 / 备注"
-                        onClick={() => setEditingWf(sample)}
-                      >
-                        <Pencil size={13} strokeWidth={1.7} aria-hidden />
-                      </button>
-                    </div>
-                  )}
+                  <div className={orgStyles.wfManagerQuickBtns}>
+                    {onPatchWorkflowPrefs && (
+                      <>
+                        <button
+                          type="button"
+                          className={orgStyles.iconBtn}
+                          data-on={g.favorite}
+                          aria-label={g.favorite ? '取消收藏' : '收藏置顶'}
+                          title={g.favorite ? '取消收藏' : '收藏置顶'}
+                          onClick={() =>
+                            void onPatchWorkflowPrefs(
+                              { items: [{ workflow_key: g.key, favorite: !g.favorite }] },
+                              g.favorite ? `已取消收藏「${g.title}」` : `已收藏置顶「${g.title}」`,
+                            )
+                          }
+                        >
+                          <Star size={14} strokeWidth={1.7} fill={g.favorite ? 'currentColor' : 'none'} aria-hidden />
+                        </button>
+                        <button
+                          type="button"
+                          className={orgStyles.iconBtn}
+                          aria-label={g.hidden ? '在创作页恢复显示' : '从创作页隐藏'}
+                          title={g.hidden ? '恢复显示到创作页' : '仅从创作页隐藏（不影响酒馆 API）'}
+                          onClick={() =>
+                            void onPatchWorkflowPrefs(
+                              { items: [{ workflow_key: g.key, hidden: !g.hidden }] },
+                              g.hidden ? `已恢复显示「${g.title}」` : `已从创作页隐藏「${g.title}」（酒馆 API 照常可用）`,
+                            )
+                          }
+                        >
+                          {g.hidden ? <Eye size={14} strokeWidth={1.7} aria-hidden /> : <EyeOff size={14} strokeWidth={1.7} aria-hidden />}
+                        </button>
+                        <button
+                          type="button"
+                          className={orgStyles.iconBtn}
+                          aria-label={`编辑「${g.title}」信息`}
+                          title="编辑标题 / 底模家族 / 封面 / 备注"
+                          onClick={() => setEditingWf(sample)}
+                        >
+                          <Pencil size={13} strokeWidth={1.7} aria-hidden />
+                        </button>
+                      </>
+                    )}
+                    <button
+                      type="button"
+                      className={orgStyles.iconBtn}
+                      aria-expanded={isOpen}
+                      aria-label={isOpen ? `收起「${g.title}」版本列表` : `展开「${g.title}」版本列表`}
+                      title={isOpen ? '收起版本列表' : '展开版本列表'}
+                      onClick={() => toggle(openKeys, setOpenKeys, g.key)}
+                    >
+                      <ChevronDown size={15} strokeWidth={1.7} aria-hidden className={styles.chev} />
+                    </button>
+                  </div>
                 </div>
                 {activeWatch && activating !== activeWatch.workflowId ? (
                   <p className="muted small" style={{ padding: '0 12px 10px' }}>
