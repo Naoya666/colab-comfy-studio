@@ -531,6 +531,7 @@ class NativeGateway:
                 local = storage["model_storage_mode"] == "local"
             auto_free_enabled = False
             prompt_fingerprint = None
+            prompt_attribution = None
             is_api_prompt = bool(key or weak_policy is not None or is_admin_token)
             if submit:
                 if weak_policy is not None:
@@ -538,18 +539,35 @@ class NativeGateway:
                 else:
                     pol = await asyncio.to_thread(native_api.policy, repo.store, owner)
                     auto_free_enabled = bool(pol.get("auto_free_on_workflow_switch"))
-            if (local or auto_free_enabled) and submit and payload is None:
+            if submit and payload is None:
                 payload, _ = await self.read_prompt(request, limit=16 * 1024**2)
-            if submit and auto_free_enabled and payload is not None:
+            if submit and payload is not None:
+                is_external_client = bool(key or weak_policy is not None)
+                api_key_label = (key.get("name") if isinstance(key, dict) else None) or ("外部 API" if weak_policy is not None else None)
+                lease_drive_account = lease.get("native_drive_account_id") or lease.get("drive_account_id")
                 try:
-                    prompt_fingerprint = native_api.workflow_switch_fingerprint(json.loads(payload))
-                except (ValueError, TypeError):
-                    prompt_fingerprint = None
+                    prompt_attribution = await asyncio.to_thread(
+                        self._inspect_prompt_attribution,
+                        repo,
+                        owner,
+                        payload,
+                        is_external=is_external_client,
+                        api_key_name=api_key_label,
+                        drive_account_id=lease_drive_account,
+                    )
+                except Exception:
+                    prompt_attribution = None
+                if auto_free_enabled:
+                    try:
+                        prompt_fingerprint = native_api.workflow_switch_fingerprint(json.loads(payload))
+                    except (ValueError, TypeError):
+                        prompt_fingerprint = None
             return await self.http(
                 request, lease, scope, receive, send,
                 key=key, path=path, file=file, payload=payload, local=local, cors_headers=cors_headers,
                 prompt_fingerprint=prompt_fingerprint,
                 auto_free_on_switch=bool(auto_free_enabled and is_api_prompt),
+                prompt_attribution=prompt_attribution,
             )
         except APIError as exc:
             err_headers = {
@@ -633,10 +651,77 @@ class NativeGateway:
         query = scope.get("query_string", b"").decode("ascii")
         return base + raw + ("?" + query if query else ""), base, auth
 
+    @staticmethod
+    def _inspect_prompt_attribution(
+        repo,
+        owner: str,
+        payload_bytes: bytes,
+        *,
+        is_external: bool,
+        api_key_name: str | None = None,
+        drive_account_id: str | None = None,
+    ) -> dict | None:
+        """Read-only inspection of incoming /prompt for workflow attribution and canvas API capture.
+
+        Never mutates the proxied payload bytes, preserving exact upstream client contracts.
+        """
+        from .gpu import native_workflow_prefs
+
+        body = json.loads(payload_bytes)
+        if not isinstance(body, dict):
+            return None
+        graph = body.get("prompt")
+        if not native_api.is_graph(graph):
+            return None
+
+        extra_data = body.get("extra_data") if isinstance(body.get("extra_data"), dict) else {}
+        extra_pnginfo = extra_data.get("extra_pnginfo") if isinstance(extra_data.get("extra_pnginfo"), dict) else {}
+        if not is_external and isinstance(extra_pnginfo.get("studio_meta"), dict):
+            return dict(extra_pnginfo["studio_meta"])
+
+        lookup = native_workflow_prefs.build_workflow_lookup_index(repo, owner, drive_account_id=drive_account_id)
+        resolved_drive_acc = lookup.get("drive_account_id")
+        origin = "external" if is_external else "canvas"
+        matched_key: str | None = None
+        matched_title: str | None = None
+        matched_canvas_path: str | None = None
+
+        if origin == "canvas":
+            wf_chunk = extra_pnginfo.get("workflow")
+            if isinstance(wf_chunk, dict) and isinstance(wf_chunk.get("id"), str) and wf_chunk["id"].strip():
+                hit = (lookup.get("by_canvas_uuid") or {}).get(wf_chunk["id"].strip().lower())
+                if isinstance(hit, dict) and hit.get("workflow_key"):
+                    matched_key = hit["workflow_key"]
+                    matched_title = hit.get("workflow_title")
+                    matched_canvas_path = hit.get("canvas_path")
+
+        if matched_key is None:
+            fp = native_api.workflow_switch_fingerprint(graph)
+            if fp:
+                hit = (lookup.get("by_api_fingerprint") or {}).get(fp)
+                if isinstance(hit, dict) and hit.get("workflow_key"):
+                    matched_key = hit["workflow_key"]
+                    matched_title = hit.get("workflow_title")
+                    if origin == "canvas":
+                        matched_canvas_path = hit.get("canvas_path")
+
+        if origin == "canvas" and matched_canvas_path:
+            # Capture the latest canvas run's compiled API graph WITHOUT overwriting user's bound API
+            native_workflow_prefs.save_captured_canvas_api(
+                repo, owner, matched_canvas_path, graph, drive_account_id=resolved_drive_acc
+            )
+
+        return {
+            "workflow_key": matched_key,
+            "workflow_title": matched_title,
+            "origin": origin,
+            **({"api_key_name": api_key_name} if api_key_name else {}),
+        }
+
     async def http(
         self, request, lease, scope, receive, send,
         *, key=None, path=None, file=None, payload=None, local=False, cors_headers=None,
-        prompt_fingerprint=None, auto_free_on_switch=False,
+        prompt_fingerprint=None, auto_free_on_switch=False, prompt_attribution=None,
     ):
         cors_headers = cors_headers or {}
         repo = self.studio_app.state.repo
@@ -801,14 +886,96 @@ class NativeGateway:
                         prompt_submitted = True
                         await asyncio.to_thread(native_api.finish_submission, repo.store, key, lease, reservation, prompt_id)
                         reservation = None
+                        if isinstance(prompt_attribution, dict):
+                            try:
+                                from .gpu import native_output_attribution
+
+                                await asyncio.to_thread(
+                                    native_output_attribution.record_prompt_attribution,
+                                    repo.store,
+                                    lease["owner_id"],
+                                    prompt_id,
+                                    workflow_key=prompt_attribution.get("workflow_key"),
+                                    workflow_title=prompt_attribution.get("workflow_title"),
+                                    origin=str(prompt_attribution.get("origin") or "external"),
+                                    api_key_name=prompt_attribution.get("api_key_name"),
+                                )
+                            except Exception:
+                                pass
                     else:
                         prompt_id = path.rsplit("/", 1)[1]
                         item = data.get(prompt_id)
                         await asyncio.to_thread(native_api.register_outputs, repo.store, key, lease, item)
+                        try:
+                            from .gpu import native_output_attribution
+
+                            pairs = native_output_attribution.extract_history_output_pairs(item)
+                            if pairs:
+                                await asyncio.to_thread(
+                                    native_output_attribution.record_prompt_outputs,
+                                    repo.store,
+                                    lease["owner_id"],
+                                    prompt_id,
+                                    pairs,
+                                )
+                        except Exception:
+                            pass
                         data = {prompt_id: item} if item is not None else {}
                     return await JSONResponse(
                         data, status_code=response.status_code, headers={"Cache-Control": "no-store", **cors_headers}
                     )(scope, receive, send)
+                if not key and response.is_success:
+                    is_prompt_post = request.method == "POST" and normalized_internal == "/prompt" and isinstance(prompt_attribution, dict)
+                    is_single_history_get = (
+                        request.method == "GET"
+                        and normalized_internal.startswith("/history/")
+                        and len(normalized_internal.split("/")) == 3
+                    )
+                    if is_prompt_post or is_single_history_get:
+                        raw_body = await response.aread()
+                        try:
+                            data = json.loads(raw_body)
+                            if isinstance(data, dict):
+                                from .gpu import native_output_attribution
+
+                                if is_prompt_post:
+                                    pid = data.get("prompt_id")
+                                    if isinstance(pid, str) and native_api.PROMPT_ID.fullmatch(pid):
+                                        await asyncio.to_thread(
+                                            native_output_attribution.record_prompt_attribution,
+                                            repo.store,
+                                            lease["owner_id"],
+                                            pid,
+                                            workflow_key=prompt_attribution.get("workflow_key"),
+                                            workflow_title=prompt_attribution.get("workflow_title"),
+                                            origin=str(prompt_attribution.get("origin") or "canvas"),
+                                            api_key_name=prompt_attribution.get("api_key_name"),
+                                        )
+                                else:
+                                    pid = normalized_internal.rsplit("/", 1)[1]
+                                    pairs = native_output_attribution.extract_history_output_pairs(data.get(pid))
+                                    if pairs:
+                                        await asyncio.to_thread(
+                                            native_output_attribution.record_prompt_outputs,
+                                            repo.store,
+                                            lease["owner_id"],
+                                            pid,
+                                            pairs,
+                                        )
+                        except Exception:
+                            pass
+                        passthrough_headers = {
+                            "Cache-Control": "no-store",
+                            "X-Content-Type-Options": "nosniff",
+                            **cors_headers,
+                        }
+                        ctype = response.headers.get("content-type") or "application/json"
+                        return await Response(
+                            content=raw_body,
+                            status_code=response.status_code,
+                            media_type=ctype,
+                            headers=passthrough_headers,
+                        )(scope, receive, send)
                 response_headers = clean_headers(response.headers)
                 public_origin = (native_config.public_url(repo, lease["owner_id"]) or settings.site_url).rstrip("/")
                 base_host = urlsplit(base).netloc

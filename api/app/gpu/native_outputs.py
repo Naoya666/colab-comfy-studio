@@ -452,7 +452,9 @@ def _public_output_item(
     item: dict[str, Any],
     favorites: set[str],
     imgbed_map: dict[str, dict[str, Any]] | None = None,
+    attribution_map: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
+    attr = (attribution_map or {}).get(item["id"]) or {}
     return {
         "id": item["id"],
         "filename": item["filename"],
@@ -467,6 +469,10 @@ def _public_output_item(
         "created_at": item.get("created_at"),
         "favorite": item["id"] in favorites,
         "imgbed": (imgbed_map or {}).get(item["id"]),
+        "workflow_key": attr.get("workflow_key") or None,
+        "workflow_title": attr.get("workflow_title") or None,
+        "origin": attr.get("origin") or None,
+        "api_key_name": attr.get("api_key_name") or None,
         "thumbnail_url": item["thumbnail_url"],
         "content_url": item["content_url"],
         "account_id": item.get("account_id"),
@@ -475,9 +481,12 @@ def _public_output_item(
 
 
 def format_native_output_item(store, owner_id: str, item: dict[str, Any]) -> dict[str, Any]:
+    from . import native_output_attribution
+
     favorites = _load_favorites(store, owner_id)
     imgbed_map = load_native_output_imgbed_map(store, owner_id)
-    return _public_output_item(item, favorites, imgbed_map)
+    attr_map = native_output_attribution.load_attribution_map(store, owner_id)
+    return _public_output_item(item, favorites, imgbed_map, attr_map)
 
 
 def _open_drive(repo, owner_id: str, *, drive: DriveStorage | None = None) -> tuple[DriveStorage, str | None, str | None, bool]:
@@ -595,8 +604,12 @@ def list_native_outputs(
     imgbed: str = "all",
     query: str = "",
     subfolder: str = "",
+    workflow_key: str = "",
+    origin: str = "all",
     drive: DriveStorage | None = None,
 ) -> dict[str, Any]:
+    from . import native_output_attribution
+
     try:
         storage, account_id, account_alias, owns = _open_drive(repo, owner_id, drive=drive)
     except APIError as exc:
@@ -609,6 +622,8 @@ def list_native_outputs(
                 "total": 0,
                 "total_all": 0,
                 "subfolders": [],
+                "workflow_counts": [],
+                "origin_counts": {"create": 0, "canvas": 0, "external": 0, "unknown": 0},
                 "has_more": False,
                 "cached_at": time.time(),
                 "message": exc.message,
@@ -621,12 +636,59 @@ def list_native_outputs(
         _persist_drive_daily_images(repo.store, owner_id, raw_items, cached_at)
         favorites = _load_favorites(repo.store, owner_id)
         imgbed_map = load_native_output_imgbed_map(repo.store, owner_id)
+        attr_map = native_output_attribution.bind_and_resolve_attributions(
+            repo, owner_id, raw_items, drive_account_id=account_id,
+        )
         subfolders = sorted({row["subfolder"] for row in raw_items if row.get("subfolder")})
+
+        # Compute summary counts across all outputs for filter dropdowns
+        wf_counter: dict[str, dict[str, Any]] = {}
+        unassigned_wf_count = 0
+        origin_counts = {"create": 0, "canvas": 0, "external": 0, "unknown": 0}
+        for row in raw_items:
+            attr = attr_map.get(row["id"]) or {}
+            wkey = attr.get("workflow_key")
+            if isinstance(wkey, str) and wkey:
+                entry = wf_counter.get(wkey)
+                if entry is None:
+                    wf_counter[wkey] = {
+                        "workflow_key": wkey,
+                        "workflow_title": attr.get("workflow_title") or wkey.split(":", 1)[-1],
+                        "count": 1,
+                    }
+                else:
+                    entry["count"] += 1
+            else:
+                unassigned_wf_count += 1
+            orig = attr.get("origin")
+            if orig in ("create", "canvas", "external"):
+                origin_counts[orig] += 1
+            else:
+                origin_counts["unknown"] += 1
+
+        workflow_counts = sorted(
+            wf_counter.values(),
+            key=lambda e: (-int(e["count"]), str(e["workflow_title"]).lower()),
+        )
+        if unassigned_wf_count > 0:
+            workflow_counts.append({
+                "workflow_key": "__unassigned__",
+                "workflow_title": "未归属工作流",
+                "count": unassigned_wf_count,
+            })
+
         q = query.strip().lower()
+        wf_filter = workflow_key.strip()
+        origin_filter = origin.strip().lower() or "all"
         filtered = []
         for row in raw_items:
             is_fav = row["id"] in favorites
             is_imgbed = row["id"] in imgbed_map
+            attr = attr_map.get(row["id"]) or {}
+            row_wf_key = attr.get("workflow_key") or ""
+            row_wf_title = attr.get("workflow_title") or ""
+            row_origin = attr.get("origin") or ""
+            row_api_key = attr.get("api_key_name") or ""
             if media_type == "image" and not row["mime"].startswith("image/"):
                 continue
             if media_type == "video" and not row["mime"].startswith("video/"):
@@ -641,9 +703,20 @@ def list_native_outputs(
                 continue
             if subfolder and row["subfolder"] != subfolder:
                 continue
-            if q and q not in f"{row['filename']} {row['subfolder']}".lower():
+            if wf_filter == "__unassigned__":
+                if row_wf_key:
+                    continue
+            elif wf_filter and row_wf_key != wf_filter:
                 continue
-            filtered.append(_public_output_item(row, favorites, imgbed_map))
+            if origin_filter == "hide_external":
+                if row_origin == "external":
+                    continue
+            elif origin_filter in ("create", "canvas", "external"):
+                if row_origin != origin_filter:
+                    continue
+            if q and q not in f"{row['filename']} {row['subfolder']} {row_wf_title} {row_wf_key} {row_api_key}".lower():
+                continue
+            filtered.append(_public_output_item(row, favorites, imgbed_map, attr_map))
         bounded_limit = max(1, min(int(limit), 200))
         bounded_offset = max(0, int(offset))
         page = filtered[bounded_offset : bounded_offset + bounded_limit]
@@ -655,6 +728,8 @@ def list_native_outputs(
             "total": len(filtered),
             "total_all": len(raw_items),
             "subfolders": subfolders,
+            "workflow_counts": workflow_counts,
+            "origin_counts": origin_counts,
             "has_more": bounded_offset + len(page) < len(filtered),
             "cached_at": cached_at,
         }
@@ -667,6 +742,8 @@ def list_native_outputs(
             "total": 0,
             "total_all": 0,
             "subfolders": [],
+            "workflow_counts": [],
+            "origin_counts": {"create": 0, "canvas": 0, "external": 0, "unknown": 0},
             "has_more": False,
             "cached_at": time.time(),
             "message": str(exc)[:200],
@@ -738,7 +815,10 @@ def set_native_output_favorite(
             favs.discard(file_id)
         _save_favorites(repo.store, owner_id, favs)
         imgbed_map = load_native_output_imgbed_map(repo.store, owner_id)
-        return _public_output_item(item, favs, imgbed_map)
+        from . import native_output_attribution
+
+        attr_map = native_output_attribution.load_attribution_map(repo.store, owner_id)
+        return _public_output_item(item, favs, imgbed_map, attr_map)
     finally:
         if owns and storage._owns_client:
             storage.client.close()
@@ -818,6 +898,20 @@ def get_native_output_thumbnail(
                 )
                 if resp.status_code == 200 and resp.content and len(resp.content) <= MAX_THUMB_SOURCE_BYTES:
                     raw_thumb = resp.content
+                    if item["mime"] == "image/png":
+                        try:
+                            from . import native_output_attribution
+
+                            native_output_attribution.backfill_attribution_from_png_bytes(
+                                repo,
+                                owner_id,
+                                file_id,
+                                raw_thumb,
+                                mime=item["mime"],
+                                drive_account_id=item.get("account_id"),
+                            )
+                        except Exception:
+                            pass
 
         if raw_thumb is None:
             raise APIError("THUMBNAIL_UNAVAILABLE", "暂时无法生成该原生作品的缩略图", 404)
@@ -874,7 +968,22 @@ def download_native_output_bytes(
 ) -> tuple[dict[str, Any], bytes]:
     item, storage, owns = resolve_output_item(repo, owner_id, file_id, drive=drive)
     try:
-        return item, download_native_output_item_bytes(item, storage, max_bytes=max_bytes)
+        raw = download_native_output_item_bytes(item, storage, max_bytes=max_bytes)
+        if str(item.get("mime") or "") == "image/png":
+            try:
+                from . import native_output_attribution
+
+                native_output_attribution.backfill_attribution_from_png_bytes(
+                    repo,
+                    owner_id,
+                    file_id,
+                    raw,
+                    mime="image/png",
+                    drive_account_id=item.get("account_id"),
+                )
+            except Exception:
+                pass
+        return item, raw
     finally:
         if owns and storage._owns_client:
             storage.client.close()
@@ -959,6 +1068,12 @@ def trash_native_output(
             favs.discard(file_id)
             _save_favorites(repo.store, owner_id, favs)
         set_native_output_imgbed(repo.store, owner_id, file_id, None)
+        try:
+            from . import native_output_attribution
+
+            native_output_attribution.delete_file_attributions(repo.store, owner_id, [file_id])
+        except Exception:
+            pass
         _clear_thumbs(owner_id, file_id)
         invalidate_native_outputs_cache(owner_id)
         invalidate_drive_usage_cache(owner_id)

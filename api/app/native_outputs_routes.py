@@ -91,6 +91,8 @@ async def list_outputs(
     imgbed: str = "all",
     q: str = "",
     subfolder: str = "",
+    workflow_key: str = "",
+    origin: str = "all",
     user=Depends(current_user),
 ):
     if media_type not in {"all", "image", "video"}:
@@ -99,6 +101,8 @@ async def list_outputs(
         raise APIError("VALIDATION_ERROR", "无效的收藏筛选", 422)
     if imgbed not in {"all", "only", "not_uploaded"}:
         raise APIError("VALIDATION_ERROR", "无效的图床筛选", 422)
+    if origin not in {"all", "create", "canvas", "external", "hide_external"}:
+        raise APIError("VALIDATION_ERROR", "无效的来源筛选", 422)
     result = await asyncio.to_thread(
         native_outputs.list_native_outputs,
         request.app.state.repo,
@@ -111,6 +115,8 @@ async def list_outputs(
         imgbed=imgbed,
         query=q,
         subfolder=subfolder,
+        workflow_key=workflow_key,
+        origin=origin,
     )
     return ok(result, request)
 
@@ -1041,7 +1047,7 @@ async def delete_output(
     from .gpu import native_workflow_prefs
 
     await asyncio.to_thread(
-        native_workflow_prefs.clear_cover_asset_references,
+        native_workflow_prefs.clear_cover_asset,
         request.app.state.repo,
         user["id"],
         f"native:{file_id}",

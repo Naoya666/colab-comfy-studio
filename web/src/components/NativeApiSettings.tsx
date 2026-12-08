@@ -1,6 +1,12 @@
 import { nativeAccountReason, type NativeAccountEligibility } from '../lib/native-setup';
 import { useRef, useState, type FormEvent } from 'react';
 import { apiFetch, apiMessage, type CuAccount } from '../lib/gpu-api';
+import {
+  exportNativeWorkflowTavern,
+  getNativeWorkspaceOverview,
+  nativeWorkflowTitle,
+} from '../lib/native-workflows-api';
+import type { WorkspaceWorkflowItem } from '../lib/native-workspace';
 import { countDistinctDriveAccounts } from '../lib/allocation-retry-copy';
 import {
   ACCOUNT_STRATEGY_OPTIONS,
@@ -101,6 +107,8 @@ export function NativeApiSettings({ accounts, balances, sshEligibility }: {
   const [confirmResetCode, setConfirmResetCode] = useState(false);
   const [showRevokedKeys, setShowRevokedKeys] = useState(false);
   const [showAllStarts, setShowAllStarts] = useState(false);
+  const [runnableWorkflows, setRunnableWorkflows] = useState<WorkspaceWorkflowItem[]>([]);
+  const [fillingTemplate, setFillingTemplate] = useState(false);
 
   async function action(run: () => Promise<void>) {
     setPending(true);
@@ -127,6 +135,38 @@ export function NativeApiSettings({ accounts, balances, sshEligibility }: {
     setConfirmResetCode(false);
     dialog.current?.showModal();
     void action(async () => applySettings(await apiFetch<ApiSettings>(base + '/api-settings')));
+    void getNativeWorkspaceOverview(false)
+      .then((ov) => {
+        const list = [
+          ...(ov.workflows?.active || []).filter((w) => w.bound_api_exists || w.api_runnable),
+          ...(ov.workflows?.warmup || []).filter((w) => !w.bound_to_canvas_path),
+        ];
+        setRunnableWorkflows(list);
+      })
+      .catch(() => setRunnableWorkflows([]));
+  }
+
+  async function fillTemplateFromLibrary(value: string, targetField: 'weak' | 'key') {
+    if (!value) return;
+    const sep = value.indexOf(':');
+    if (sep <= 0) return;
+    const src = value.slice(0, sep);
+    const path = value.slice(sep + 1);
+    if ((src !== 'comfy' && src !== 'warmup') || !path) return;
+    setFillingTemplate(true);
+    setError('');
+    try {
+      const res = await exportNativeWorkflowTavern(src, path, true);
+      const formatted = JSON.stringify(res.template, null, 2);
+      if (targetField === 'weak') setWeakTemplateText(formatted);
+      else setWorkflow(formatted);
+      const replacedDesc = res.replaced.length ? `（已自动替换：${res.replaced.join('、')}）` : '';
+      setMessage(`已从工作流库填入「${res.workflow_title}」酒馆模板${replacedDesc}`);
+    } catch (cause) {
+      setError(apiMessage(cause));
+    } finally {
+      setFillingTemplate(false);
+    }
   }
 
   function changePolicy(patch: Partial<Policy>) {
@@ -299,6 +339,25 @@ export function NativeApiSettings({ accounts, balances, sshEligibility }: {
               </label>
               {policy.weak_workflow_mode === 'approved' && (
                 <label className="field">弱鉴权批准的工作流模板（API JSON）
+                  {runnableWorkflows.length > 0 && (
+                    <select
+                      aria-label="从工作流库填入酒馆模板"
+                      defaultValue=""
+                      disabled={fillingTemplate}
+                      onChange={(event) => {
+                        const v = event.target.value;
+                        event.target.value = '';
+                        void fillTemplateFromLibrary(v, 'weak');
+                      }}
+                    >
+                      <option value="">{fillingTemplate ? '正在生成模板…' : '从工作流库自动填入酒馆模板…'}</option>
+                      {runnableWorkflows.map((wf) => (
+                        <option key={`${wf.source}:${wf.path}`} value={`${wf.source}:${wf.path}`}>
+                          {nativeWorkflowTitle(wf)}（{wf.source === 'warmup' ? '纯 API' : '已绑定 API'}）
+                        </option>
+                      ))}
+                    </select>
+                  )}
                   <textarea
                     required
                     value={weakTemplateText}
@@ -489,6 +548,25 @@ export function NativeApiSettings({ accounts, balances, sshEligibility }: {
                 </select>
               </label>
               {mode === 'approved' && <label className="field">已批准的工作流模板
+                {runnableWorkflows.length > 0 && (
+                  <select
+                    aria-label="从工作流库填入已批准模板"
+                    defaultValue=""
+                    disabled={fillingTemplate}
+                    onChange={(event) => {
+                      const v = event.target.value;
+                      event.target.value = '';
+                      void fillTemplateFromLibrary(v, 'key');
+                    }}
+                  >
+                    <option value="">{fillingTemplate ? '正在生成模板…' : '从工作流库自动填入酒馆模板…'}</option>
+                    {runnableWorkflows.map((wf) => (
+                      <option key={`${wf.source}:${wf.path}`} value={`${wf.source}:${wf.path}`}>
+                        {nativeWorkflowTitle(wf)}（{wf.source === 'warmup' ? '纯 API' : '已绑定 API'}）
+                      </option>
+                    ))}
+                  </select>
+                )}
                 <textarea required value={workflow} onChange={event => setWorkflow(event.target.value)} spellCheck={false} />
                 <span className="muted small">使用 API 格式 JSON。仅在批准修改的输入位置放完整占位符，例如 %prompt%、%negative_prompt%、%nl%、%seed%、%width% 或 %height%。</span>
               </label>}

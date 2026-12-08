@@ -763,3 +763,77 @@ def apply_form_values(
             resolved[key] = sval
 
     return patched, resolved, used_seed
+
+
+def _apply_fixed_slot_around_marker(marker: str, slot: Any) -> str:
+    if not isinstance(slot, Mapping) or not slot.get("enabled"):
+        return marker
+    sep_map = {"comma": ", ", "newline": "\n", "space": " "}
+    sep = sep_map.get(str(slot.get("separator") or "comma"), ", ")
+    prefix = str(slot.get("prefix") or "").strip()
+    suffix = str(slot.get("suffix") or "").strip()
+    legacy_text = str(slot.get("text") or "").strip()
+    if not prefix and not suffix and legacy_text:
+        if str(slot.get("position") or "prefix") == "suffix":
+            suffix = legacy_text
+        else:
+            prefix = legacy_text
+    parts = [p for p in (prefix, marker, suffix) if p]
+    return sep.join(parts) if parts else marker
+
+
+def build_tavern_template(
+    graph: Mapping[str, Any],
+    *,
+    custom_fields: list[dict[str, Any]] | None = None,
+    fixed_prompts: Mapping[str, Any] | None = None,
+    include_fixed_prompts: bool = True,
+) -> dict[str, Any]:
+    """Convert an executable ComfyUI API graph into a SillyTavern placeholder template JSON.
+
+    Replaces auto-detected positive/negative prompts, width, height, and seed inputs with
+    SillyTavern standard markers (`%prompt%`, `%negative_prompt%`, `%width%`, `%height%`, `%seed%`).
+    """
+    extracted = inspect_api_graph_form(graph, custom_fields=custom_fields)
+    fields = extracted["fields"]
+    patched = copy.deepcopy(dict(graph))
+
+    marker_by_key = {
+        "positive_prompt": "%prompt%",
+        "negative_prompt": "%negative_prompt%",
+        "width": "%width%",
+        "height": "%height%",
+        "seed": "%seed%",
+    }
+    replaced: list[str] = []
+    replaced_keys: set[str] = set()
+
+    for field in fields:
+        key = str(field.get("key") or "")
+        marker = marker_by_key.get(key)
+        if not marker or key in replaced_keys:
+            continue
+        nid = str(field["node_id"])
+        iname = str(field["input_name"])
+        if nid not in patched or not isinstance(patched[nid], Mapping):
+            continue
+        inputs = patched[nid].get("inputs")
+        if not isinstance(inputs, dict) or iname not in inputs or _connected(inputs[iname]):
+            continue
+
+        if key == "positive_prompt" and include_fixed_prompts and isinstance(fixed_prompts, Mapping):
+            inputs[iname] = _apply_fixed_slot_around_marker(marker, fixed_prompts.get("positive"))
+        elif key == "negative_prompt" and include_fixed_prompts and isinstance(fixed_prompts, Mapping):
+            inputs[iname] = _apply_fixed_slot_around_marker(marker, fixed_prompts.get("negative"))
+        else:
+            inputs[iname] = marker
+
+        replaced_keys.add(key)
+        replaced.append(marker)
+
+    missing = [m for k, m in marker_by_key.items() if k not in replaced_keys]
+    return {
+        "template": patched,
+        "replaced": replaced,
+        "missing": missing,
+    }

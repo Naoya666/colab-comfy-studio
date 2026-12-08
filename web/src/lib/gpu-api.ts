@@ -1570,6 +1570,15 @@ export const freeNativeMemory = (options?: { unload_models?: boolean; free_memor
     }),
   }, 30_000);
 
+export type NativeOutputOrigin = 'create' | 'canvas' | 'external';
+export type NativeOutputOriginFilter = 'all' | 'create' | 'canvas' | 'external' | 'hide_external';
+
+export interface NativeOutputWorkflowCount {
+  workflow_key: string;
+  workflow_title: string;
+  count: number;
+}
+
 export interface NativeOutputAsset {
   id: string;
   filename: string;
@@ -1584,6 +1593,10 @@ export interface NativeOutputAsset {
   created_at?: string | null;
   favorite: boolean;
   imgbed?: ImgBedAssetInfo | null;
+  workflow_key?: string | null;
+  workflow_title?: string | null;
+  origin?: NativeOutputOrigin | null;
+  api_key_name?: string | null;
   thumbnail_url: string;
   content_url: string;
   account_id?: string | null;
@@ -1598,6 +1611,8 @@ export interface NativeOutputsPage {
   total: number;
   total_all: number;
   subfolders: string[];
+  workflow_counts?: NativeOutputWorkflowCount[];
+  origin_counts?: { create: number; canvas: number; external: number; unknown: number };
   has_more: boolean;
   cached_at?: number;
   message?: string;
@@ -1612,6 +1627,8 @@ export function getNativeOutputs({
   imgbed = 'all',
   q = '',
   subfolder = '',
+  workflowKey = '',
+  origin = 'all',
 }: {
   refresh?: boolean;
   limit?: number;
@@ -1621,6 +1638,8 @@ export function getNativeOutputs({
   imgbed?: 'all' | 'only' | 'not_uploaded';
   q?: string;
   subfolder?: string;
+  workflowKey?: string;
+  origin?: NativeOutputOriginFilter;
 } = {}, signal?: AbortSignal) {
   const query = new URLSearchParams({
     limit: String(limit),
@@ -1632,6 +1651,8 @@ export function getNativeOutputs({
   if (refresh) query.set('refresh', 'true');
   if (q.trim()) query.set('q', q.trim());
   if (subfolder) query.set('subfolder', subfolder);
+  if (workflowKey) query.set('workflow_key', workflowKey);
+  if (origin !== 'all') query.set('origin', origin);
   return apiFetch<NativeOutputsPage>(`/api/gpu/native/outputs?${query}`, { cache: 'no-store', signal }, 30000);
 }
 

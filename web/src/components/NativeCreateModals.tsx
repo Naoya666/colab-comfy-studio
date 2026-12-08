@@ -45,11 +45,14 @@ export function NativeCreateWorkflowPickerModal({
 
   const [query, setQuery] = useState('');
   const [catFilter, setCatFilter] = useState<string>('__all__');
-  const [sourceFilter, setSourceFilter] = useState<'all' | 'warmup' | 'comfy'>('all');
+  const [modeFilter, setModeFilter] = useState<'all' | 'runnable' | 'canvas_only'>('all');
   const [brokenCovers, setBrokenCovers] = useState<Set<string>>(() => new Set());
 
+  const isRunnableWf = (wf: WorkspaceWorkflowItem) =>
+    wf.source === 'warmup' || Boolean(wf.bound_api_exists) || Boolean(wf.api_runnable);
+
   const visibleWorkflows = useMemo(
-    () => workflows.filter((w) => !w.hidden && (w.source === 'warmup' || w.source === 'comfy')),
+    () => workflows.filter((w) => !w.hidden && (w.source === 'warmup' || w.source === 'comfy') && !(w.source === 'warmup' && w.bound_to_canvas_path)),
     [workflows],
   );
 
@@ -57,7 +60,8 @@ export function NativeCreateWorkflowPickerModal({
     const q = query.trim().toLowerCase();
     return visibleWorkflows
       .filter((wf) => {
-        if (sourceFilter !== 'all' && wf.source !== sourceFilter) return false;
+        if (modeFilter === 'runnable' && !isRunnableWf(wf)) return false;
+        if (modeFilter === 'canvas_only' && isRunnableWf(wf)) return false;
         if (catFilter === '__favorites__' && !wf.favorite) return false;
         if (catFilter === '__uncategorized__' && wf.category) return false;
         if (catFilter !== '__all__' && catFilter !== '__favorites__' && catFilter !== '__uncategorized__' && wf.category !== catFilter) {
@@ -70,17 +74,17 @@ export function NativeCreateWorkflowPickerModal({
         return true;
       })
       .sort((a, b) => {
-        // Prioritize warmup (API-format) first, then favorites, then recent prep
-        const srcDiff = (a.source === 'warmup' ? 0 : 1) - (b.source === 'warmup' ? 0 : 1);
-        if (srcDiff !== 0) return srcDiff;
+        // Prioritize runnable (bound canvas or pure API) first, then favorites, then recent prep
+        const runDiff = (isRunnableWf(a) ? 0 : 1) - (isRunnableWf(b) ? 0 : 1);
+        if (runDiff !== 0) return runDiff;
         const favDiff = (b.favorite ? 1 : 0) - (a.favorite ? 1 : 0);
         if (favDiff !== 0) return favDiff;
         return (b.last_prepared_at || 0) - (a.last_prepared_at || 0) || nativeWorkflowTitle(a).localeCompare(nativeWorkflowTitle(b));
       });
-  }, [visibleWorkflows, sourceFilter, catFilter, query]);
+  }, [visibleWorkflows, modeFilter, catFilter, query]);
 
-  const warmupCount = visibleWorkflows.filter((w) => w.source === 'warmup').length;
-  const comfyCount = visibleWorkflows.filter((w) => w.source === 'comfy').length;
+  const runnableCount = visibleWorkflows.filter(isRunnableWf).length;
+  const canvasOnlyCount = visibleWorkflows.length - runnableCount;
 
   return (
     <div className={styles.dialogBackdrop} role="presentation" onClick={onClose}>
@@ -95,7 +99,7 @@ export function NativeCreateWorkflowPickerModal({
           <div className={orgStyles.pickerHeadTitle}>
             <Workflow size={17} aria-hidden />
             <h2>选择原生工作流</h2>
-            <span className="muted small">推荐优先选择「预热 API」目录中的可执行 API 工作流</span>
+            <span className="muted small">已绑定 API 的画布与纯 API 工作流均可直接在此创作</span>
           </div>
           <button type="button" className="iconButton" aria-label="关闭" onClick={onClose}>
             <X size={16} aria-hidden />
@@ -119,16 +123,18 @@ export function NativeCreateWorkflowPickerModal({
             )}
           </div>
 
-          <div className={orgStyles.viewToggle} role="group" aria-label="目录筛选">
-            <button type="button" data-active={sourceFilter === 'all'} onClick={() => setSourceFilter('all')}>
+          <div className={orgStyles.viewToggle} role="group" aria-label="形态筛选">
+            <button type="button" data-active={modeFilter === 'all'} onClick={() => setModeFilter('all')}>
               全部 ({visibleWorkflows.length})
             </button>
-            <button type="button" data-active={sourceFilter === 'warmup'} onClick={() => setSourceFilter('warmup')}>
-              预热 API ({warmupCount})
+            <button type="button" data-active={modeFilter === 'runnable'} onClick={() => setModeFilter('runnable')}>
+              可创作 ({runnableCount})
             </button>
-            <button type="button" data-active={sourceFilter === 'comfy'} onClick={() => setSourceFilter('comfy')}>
-              画布目录 ({comfyCount})
-            </button>
+            {canvasOnlyCount > 0 && (
+              <button type="button" data-active={modeFilter === 'canvas_only'} onClick={() => setModeFilter('canvas_only')}>
+                仅画布 ({canvasOnlyCount})
+              </button>
+            )}
           </div>
         </div>
 
@@ -196,8 +202,8 @@ export function NativeCreateWorkflowPickerModal({
                         {wf.description && <span className={orgStyles.wfSummary}>{wf.description}</span>}
                         <span className={orgStyles.wfKeyLine}>{wf.path}</span>
                         <div className={orgStyles.wfMetaLine}>
-                          <span className={orgStyles.miniBadge} data-tone={wf.source === 'warmup' ? 'active' : undefined}>
-                            {wf.source === 'warmup' ? '预热 API' : '画布目录'}
+                          <span className={orgStyles.miniBadge} data-tone={isRunnableWf(wf) ? 'active' : undefined}>
+                            {wf.source === 'warmup' ? '纯 API' : wf.bound_api_exists ? 'API 已就绪' : '仅画布'}
                           </span>
                           {wf.category && <span className={orgStyles.miniBadge}>{wf.category}</span>}
                           <span className={orgStyles.miniBadge}>{wf.node_count} 节点</span>

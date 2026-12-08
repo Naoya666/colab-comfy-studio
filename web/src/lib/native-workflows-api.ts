@@ -40,6 +40,8 @@ export type NativeWorkflowImportMetadata = {
 export type NativeWorkflowImportRequest = {
   path: string;
   workflow: Record<string, unknown>;
+  api_workflow?: Record<string, unknown> | null;
+  bind_api?: boolean;
   target?: NativeWorkflowImportTarget;
   overwrite?: boolean;
   convert_api_to_canvas?: boolean;
@@ -50,11 +52,44 @@ export type NativeWorkflowImportResponse = {
   mode: 'online' | 'offline';
   source: NativeWorkflowImportTarget;
   path: string;
+  bound_api_path?: string | null;
   converted_to_canvas?: boolean;
   size_bytes?: number;
   drive_account_id?: string | null;
   file_id?: string;
   prefs?: WorkflowPrefsResponse;
+};
+
+export type BindNativeWorkflowApiRequest = {
+  canvas_path: string;
+  api_workflow?: Record<string, unknown>;
+  api_path?: string;
+  warmup_path?: string;
+  use_captured?: boolean;
+};
+
+export type BindNativeWorkflowApiResponse = {
+  canvas_path: string;
+  bound_api_path: string;
+  mode: 'online' | 'offline' | 'existing';
+  bound_api_updated_at?: number | null;
+};
+
+export type UnbindNativeWorkflowApiResponse = {
+  canvas_path: string;
+  unbound: boolean;
+  previous_api_path?: string | null;
+  deleted_warmup_file?: boolean;
+};
+
+export type ExportTavernTemplateResponse = {
+  workflow_key: string;
+  workflow_title: string;
+  filename: string;
+  template: Record<string, unknown>;
+  replaced: string[];
+  missing: string[];
+  drive_account_id?: string | null;
 };
 
 export type NativeWorkflowPrefItemPatch = {
@@ -212,6 +247,43 @@ export async function importNativeWorkflow(payload: NativeWorkflowImportRequest)
   });
   _memoryOverview = null;
   return res;
+}
+
+export async function bindNativeWorkflowApi(payload: BindNativeWorkflowApiRequest): Promise<BindNativeWorkflowApiResponse> {
+  const res = await apiFetch<BindNativeWorkflowApiResponse>('/api/gpu/native/workflows/bind-api', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+  _memoryOverview = null;
+  return res;
+}
+
+export async function unbindNativeWorkflowApi(
+  canvasPath: string,
+  deleteWarmupFile = false,
+): Promise<UnbindNativeWorkflowApiResponse> {
+  const qs = new URLSearchParams({
+    canvas_path: canvasPath,
+    ...(deleteWarmupFile ? { delete_warmup_file: 'true' } : {}),
+  }).toString();
+  const res = await apiFetch<UnbindNativeWorkflowApiResponse>(`/api/gpu/native/workflows/bind-api?${qs}`, {
+    method: 'DELETE',
+  });
+  _memoryOverview = null;
+  return res;
+}
+
+export async function exportNativeWorkflowTavern(
+  source: 'comfy' | 'warmup',
+  path: string,
+  includeFixedPrompts = true,
+): Promise<ExportTavernTemplateResponse> {
+  const qs = new URLSearchParams({
+    source,
+    path,
+    include_fixed_prompts: includeFixedPrompts ? 'true' : 'false',
+  }).toString();
+  return apiFetch<ExportTavernTemplateResponse>(`/api/gpu/native/workflows/export-tavern?${qs}`);
 }
 
 export async function runNativeWorkspaceWorkflowAction(

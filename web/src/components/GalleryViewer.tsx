@@ -77,6 +77,8 @@ export function GalleryViewer({
   onSetStudioAsPresetCover,
   onSetStudioAsWorkflowCover,
   onPickNativeWorkflowCover,
+  onQuickSetNativeWorkflowCover,
+  onFilterNativeByWorkflow,
   onMoveStudio,
   onDeleteStudio,
   onStudioAssetUpdated,
@@ -120,6 +122,8 @@ export function GalleryViewer({
   onSetStudioAsPresetCover?: (asset: GalleryAsset) => void;
   onSetStudioAsWorkflowCover?: (asset: GalleryAsset, workflowKey: string) => void;
   onPickNativeWorkflowCover?: (asset: NativeOutputAsset) => void;
+  onQuickSetNativeWorkflowCover?: (asset: NativeOutputAsset, workflowKey: string, workflowTitle?: string | null) => void;
+  onFilterNativeByWorkflow?: (workflowKey: string) => void;
   onMoveStudio?: (asset: GalleryAsset) => void;
   onDeleteStudio?: (asset: GalleryAsset) => void;
   onStudioAssetUpdated?: (asset: GalleryAsset) => void;
@@ -925,6 +929,38 @@ export function GalleryViewer({
           <summary>原生作品信息（Drive）</summary>
           <div className="foldContent">
             <dl className={styles.kv}>
+              {item.asset.workflow_key && (
+                <>
+                  <dt>来源工作流</dt>
+                  <dd title={item.asset.workflow_key}>
+                    {onFilterNativeByWorkflow ? (
+                      <button
+                        type="button"
+                        className={styles.inlineLinkBtn}
+                        onClick={() => onFilterNativeByWorkflow(item.asset.workflow_key!)}
+                      >
+                        {item.asset.workflow_title || item.asset.workflow_key}
+                      </button>
+                    ) : (
+                      item.asset.workflow_title || item.asset.workflow_key
+                    )}
+                  </dd>
+                </>
+              )}
+              {item.asset.origin && (
+                <>
+                  <dt>生成渠道</dt>
+                  <dd>
+                    {item.asset.origin === 'create'
+                      ? 'Studio 创作页'
+                      : item.asset.origin === 'canvas'
+                        ? '原生 ComfyUI 画布'
+                        : item.asset.api_key_name
+                          ? `外部 API（${item.asset.api_key_name}）`
+                          : '外部 API（酒馆）'}
+                  </dd>
+                </>
+              )}
               <dt>来源目录</dt><dd>{item.asset.subfolder ? `output/${item.asset.subfolder}` : 'output/'}</dd>
               {item.asset.width && item.asset.height && <><dt>分辨率</dt><dd>{item.asset.width} × {item.asset.height}</dd></>}
               <dt>文件大小</dt><dd>{bytesLabel(item.asset.size)}</dd>
@@ -1115,6 +1151,17 @@ export function GalleryViewer({
                 </button>
               )
             )}
+            {isImage && item.asset.workflow_key && onQuickSetNativeWorkflowCover && (
+              <button
+                className="button small"
+                type="button"
+                title={`将此图一键设为来源工作流「${item.asset.workflow_title || item.asset.workflow_key}」的封面`}
+                onClick={() => onQuickSetNativeWorkflowCover(item.asset, item.asset.workflow_key!, item.asset.workflow_title)}
+              >
+                <ImageIcon size={14} strokeWidth={1.6} aria-hidden />
+                设为「{item.asset.workflow_title || '来源工作流'}」封面
+              </button>
+            )}
             {isImage && onPickNativeWorkflowCover && (
               <button
                 className="button secondary small"
@@ -1123,7 +1170,7 @@ export function GalleryViewer({
                 onClick={() => onPickNativeWorkflowCover(item.asset)}
               >
                 <ImageIcon size={14} strokeWidth={1.6} aria-hidden />
-                设为工作流封面
+                {item.asset.workflow_key && onQuickSetNativeWorkflowCover ? '设为其他工作流封面' : '设为工作流封面'}
               </button>
             )}
             {mime === 'image/png' && (

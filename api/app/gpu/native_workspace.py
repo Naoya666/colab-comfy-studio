@@ -1371,6 +1371,7 @@ def _scan_drive_workflows(
     strict_drive_errors: bool = False,
     cached_files: dict[str, dict[str, Any]] | None = None,
     out_cache_files: dict[str, dict[str, Any]] | None = None,
+    out_warmup_docs: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, list[dict[str, Any]]]:
     if not native_comfy_fid:
         return {"active": [], "archived": [], "warmup": []}
@@ -1410,6 +1411,8 @@ def _scan_drive_workflows(
             and cached.get("plugin_signature") == plugin_sig
         ):
             fp = cached.get("fingerprint")
+            wf_uuid = cached.get("workflow_uuid")
+            api_fp = cached.get("api_fingerprint")
             item = {
                 "id": fid,
                 "source": source,
@@ -1421,6 +1424,8 @@ def _scan_drive_workflows(
                 "plugin_nodes": dict(cached.get("plugin_nodes") or {}),
                 "unresolved_nodes": list(cached.get("unresolved_nodes") or []),
                 **({"fingerprint": fp} if isinstance(fp, dict) else {}),
+                **({"workflow_uuid": wf_uuid} if isinstance(wf_uuid, str) and wf_uuid else {}),
+                **({"api_fingerprint": api_fp} if isinstance(api_fp, str) and api_fp else {}),
                 "parse_error": None,
             }
             cached_results.append((source, item))
@@ -1429,13 +1434,18 @@ def _scan_drive_workflows(
         else:
             miss_tasks.append((source, meta))
 
-    def _inspect(pair: tuple[str, dict[str, Any]]) -> tuple[str, dict[str, Any], dict[str, Any] | None]:
+    def _inspect(pair: tuple[str, dict[str, Any]]) -> tuple[str, dict[str, Any], dict[str, Any] | None, dict[str, Any] | None]:
+        from app import native_api
+        from .model_dependencies import _is_api_prompt_graph, _is_visual_workflow
         from .workflow_lint import extract_workflow_fingerprint
 
         source, meta = pair
         parse_error: str | None = None
         deps = {"node_count": 0, "plugins": [], "plugin_nodes": {}, "unresolved_nodes": []}
         fingerprint: dict[str, Any] | None = None
+        workflow_uuid: str | None = None
+        api_fingerprint: str | None = None
+        warmup_api_doc: dict[str, Any] | None = None
         try:
             doc = wdrive.download_json(meta["id"], max_bytes=MAX_WORKFLOW_JSON_BYTES, known_size=meta["size_bytes"])
             deps = extract_workflow_dependencies(
@@ -1445,6 +1455,19 @@ def _scan_drive_workflows(
                 known_plugins=known_plugins,
             )
             fingerprint = extract_workflow_fingerprint(doc)
+            if isinstance(doc, dict):
+                raw_id = doc.get("id")
+                if isinstance(raw_id, str) and 4 <= len(raw_id.strip()) <= 128:
+                    workflow_uuid = raw_id.strip()
+                api_candidate: dict[str, Any] | None = None
+                if _is_api_prompt_graph(doc) and not _is_visual_workflow(doc):
+                    api_candidate = doc
+                elif isinstance(doc.get("prompt"), dict) and _is_api_prompt_graph(doc["prompt"]):
+                    api_candidate = doc["prompt"]
+                if api_candidate is not None:
+                    api_fingerprint = native_api.workflow_switch_fingerprint(api_candidate)
+                    if source == "warmup":
+                        warmup_api_doc = api_candidate
         except APIError as exc:
             parse_error = exc.message
         except (DriveError, GoogleError):
@@ -1464,6 +1487,8 @@ def _scan_drive_workflows(
             "plugin_nodes": deps["plugin_nodes"],
             "unresolved_nodes": deps["unresolved_nodes"],
             **({"fingerprint": fingerprint} if fingerprint is not None else {}),
+            **({"workflow_uuid": workflow_uuid} if workflow_uuid else {}),
+            **({"api_fingerprint": api_fingerprint} if api_fingerprint else {}),
             "parse_error": parse_error,
         }
         cache_entry = (
@@ -1476,12 +1501,14 @@ def _scan_drive_workflows(
                 "plugin_nodes": deps["plugin_nodes"],
                 "unresolved_nodes": deps["unresolved_nodes"],
                 **({"fingerprint": fingerprint} if fingerprint is not None else {}),
+                **({"workflow_uuid": workflow_uuid} if workflow_uuid else {}),
+                **({"api_fingerprint": api_fingerprint} if api_fingerprint else {}),
                 "parse_error": None,
             }
             if parse_error is None and meta.get("modified_at") is not None
             else None
         )
-        return source, item, cache_entry
+        return source, item, cache_entry, warmup_api_doc
 
     buckets: dict[str, list[dict[str, Any]]] = {"active": [], "archived": [], "warmup": []}
     for source, item in cached_results:
@@ -1495,13 +1522,20 @@ def _scan_drive_workflows(
     if miss_tasks:
         wdrive.prime_token()
         with ThreadPoolExecutor(max_workers=6) as pool:
-            for source, item, cache_entry in pool.map(_inspect, miss_tasks):
+            for source, item, cache_entry, warmup_api_doc in pool.map(_inspect, miss_tasks):
                 if source == "comfy":
                     buckets["active"].append(item)
                 elif source == "archived":
                     buckets["archived"].append(item)
                 else:
                     buckets["warmup"].append(item)
+                    if warmup_api_doc is not None and out_warmup_docs is not None:
+                        out_warmup_docs[str(item["path"])] = {
+                            "file_id": item["id"],
+                            "modified_at": item.get("modified_at"),
+                            "size_bytes": item.get("size_bytes"),
+                            "api_graph": warmup_api_doc,
+                        }
                 if (
                     cache_entry is not None
                     and out_cache_files is not None
@@ -1570,6 +1604,7 @@ def _build_overview_payload(
     known_plugins = set(all_plugin_paths)
     plugin_lookup = _build_plugin_lookup(all_plugin_paths)
 
+    fresh_warmup_docs: dict[str, dict[str, Any]] = {}
     wf_buckets = _scan_drive_workflows(
         wdrive,
         children_map,
@@ -1580,7 +1615,25 @@ def _build_overview_payload(
         strict_drive_errors=strict_drive_errors,
         cached_files=cached_workflow_files,
         out_cache_files=out_workflow_files,
+        out_warmup_docs=fresh_warmup_docs,
     )
+    if fresh_warmup_docs:
+        try:
+            from . import native_workflow_prefs
+
+            for wpath, meta_doc in fresh_warmup_docs.items():
+                native_workflow_prefs.upsert_cached_api_doc(
+                    repo,
+                    owner_id,
+                    wpath,
+                    meta_doc["api_graph"],
+                    file_id=meta_doc.get("file_id"),
+                    modified_at=meta_doc.get("modified_at"),
+                    size_bytes=meta_doc.get("size_bytes"),
+                    drive_account_id=account_id,
+                )
+        except Exception:
+            log.debug("Failed persisting scanned warmup API docs", exc_info=True)
     studio_wfs = _studio_published_workflows(
         repo,
         owner_id,
@@ -2732,6 +2785,21 @@ def apply_workflow_action(
                 invalidate_workspace_cache(owner_id, repo=repo)
                 invalidate_drive_usage_cache(owner_id)
 
+            if action == "trash":
+                try:
+                    from . import native_workflow_prefs
+
+                    for entry in processed:
+                        if entry.get("source") == "warmup" and entry.get("path"):
+                            native_workflow_prefs.remove_cached_api_doc(
+                                repo, owner_id, str(entry["path"]), drive_account_id=resolved_account_id
+                            )
+                            native_workflow_prefs.clear_bindings_for_api_path(
+                                repo, owner_id, str(entry["path"]), drive_account_id=resolved_account_id
+                            )
+                except Exception:
+                    log.debug("Failed cleaning warmup API cache/bindings after trash", exc_info=True)
+
             return {
                 "action": action,
                 "processed": processed,
@@ -3127,6 +3195,29 @@ def import_workflow_offline(
             if existing and not overwrite:
                 raise APIError("WORKFLOW_CONFLICT", f"工作流「{relpath}」已存在，如需覆盖请勾选覆盖选项", 409)
             file_id = wdrive.write_json_inplace(parent_fid, parts[-1], workflow)
+            if target == "warmup":
+                try:
+                    from . import native_workflow_prefs
+                    from .model_dependencies import _is_api_prompt_graph, _is_visual_workflow
+
+                    api_candidate = (
+                        workflow
+                        if _is_api_prompt_graph(workflow) and not _is_visual_workflow(workflow)
+                        else (workflow.get("prompt") if isinstance(workflow.get("prompt"), dict) and _is_api_prompt_graph(workflow["prompt"]) else None)
+                    )
+                    if api_candidate is not None:
+                        native_workflow_prefs.upsert_cached_api_doc(
+                            repo,
+                            owner_id,
+                            relpath,
+                            api_candidate,
+                            file_id=file_id,
+                            modified_at=time.time(),
+                            size_bytes=encoded_size,
+                            drive_account_id=resolved_account_id,
+                        )
+                except Exception:
+                    log.debug("Failed persisting imported warmup API doc to local cache", exc_info=True)
             invalidate_workspace_cache(owner_id, repo=repo)
             invalidate_drive_usage_cache(owner_id)
             return {

@@ -70,6 +70,9 @@ export type NativeCreateSchemaResponse = {
   path: string;
   source_origin: string;
   node_count: number;
+  bound_api_path?: string | null;
+  bound_api_stale?: boolean;
+  canvas_captured_api_available?: boolean;
   reason?: string;
   paired_api_workflow?: { source: 'warmup' | 'comfy'; path: string } | null;
   fields: NativeFormField[];

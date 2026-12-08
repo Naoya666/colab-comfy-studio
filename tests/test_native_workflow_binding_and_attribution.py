@@ -1,0 +1,632 @@
+"""Tests for unified canvas↔API workflow binding, local persisted API cache,
+SillyTavern template export, 3-layer output attribution, auto-cover, and gallery filtering.
+"""
+from __future__ import annotations
+
+import io
+import json
+import struct
+import time
+import zlib
+
+import httpx
+import pytest
+from app import native_api, native_proxy
+from app.common import APIError
+from app.config import settings
+from app.db import Store
+from app.gpu import (
+    native,
+    native_output_attribution,
+    native_outputs,
+    native_workflow_prefs,
+    native_workspace,
+)
+from app.gpu.repository import Repository
+from app.native_outputs_routes import router as outputs_router
+from app.native_proxy import NativeHostMiddleware
+from app.native_routes import router as native_router
+from fastapi import FastAPI
+from fastapi.responses import JSONResponse
+from PIL import Image
+from starlette.testclient import TestClient
+
+ADMIN = {"Authorization": "Bearer studio-admin"}
+
+CANVAS_UUID = "11111111-2222-3333-4444-555555555555"
+
+SAMPLE_CANVAS = {
+    "id": CANVAS_UUID,
+    "last_node_id": 6,
+    "last_link_id": 4,
+    "nodes": [
+        {"id": 1, "type": "CheckpointLoaderSimple", "widgets_values": ["model.safetensors"]},
+        {"id": 2, "type": "CLIPTextEncode", "title": "Positive Prompt", "widgets_values": ["a cat"]},
+        {"id": 3, "type": "CLIPTextEncode", "title": "Negative Prompt", "widgets_values": ["blurry"]},
+        {"id": 4, "type": "EmptyLatentImage", "widgets_values": [832, 1216, 1]},
+        {"id": 5, "type": "KSampler", "widgets_values": [42, "fixed", 20, 7.0, "euler", "normal", 1.0]},
+        {"id": 6, "type": "SaveImage", "widgets_values": ["ComfyUI"]},
+    ],
+    "links": [],
+}
+
+SAMPLE_API = {
+    "1": {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": "model.safetensors"}},
+    "2": {
+        "class_type": "CLIPTextEncode",
+        "_meta": {"title": "Positive Prompt"},
+        "inputs": {"text": "a cat", "clip": ["1", 1]},
+    },
+    "3": {
+        "class_type": "CLIPTextEncode",
+        "_meta": {"title": "Negative Prompt"},
+        "inputs": {"text": "blurry", "clip": ["1", 1]},
+    },
+    "4": {"class_type": "EmptyLatentImage", "inputs": {"width": 832, "height": 1216, "batch_size": 1}},
+    "5": {
+        "class_type": "KSampler",
+        "inputs": {
+            "model": ["1", 0],
+            "positive": ["2", 0],
+            "negative": ["3", 0],
+            "latent_image": ["4", 0],
+            "seed": 42,
+            "steps": 20,
+            "cfg": 7.0,
+            "sampler_name": "euler",
+            "scheduler": "normal",
+            "denoise": 1.0,
+        },
+    },
+    "6": {"class_type": "SaveImage", "inputs": {"images": ["5", 0], "filename_prefix": "ComfyUI"}},
+}
+
+PURE_API_ONLY = {
+    "1": {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": "standalone.safetensors"}},
+    "2": {"class_type": "CLIPTextEncode", "inputs": {"text": "standalone prompt", "clip": ["1", 1]}},
+}
+
+
+def _make_png_with_text(text_chunks: dict[str, str]) -> bytes:
+    """Create a valid 4x4 PNG containing specified tEXt chunks."""
+    buf = io.BytesIO()
+    Image.new("RGB", (4, 4), color=(120, 180, 220)).save(buf, format="PNG")
+    raw = buf.getvalue()
+    # Insert tEXt chunks right before IEND (last 12 bytes)
+    extra = bytearray()
+    for key, val in text_chunks.items():
+        data = key.encode("latin-1") + b"\x00" + val.encode("utf-8")
+        crc = zlib.crc32(b"tEXt" + data) & 0xFFFFFFFF
+        extra.extend(struct.pack(">I", len(data)) + b"tEXt" + data + struct.pack(">I", crc))
+    return raw[:-12] + bytes(extra) + raw[-12:]
+
+
+@pytest.fixture
+def env(monkeypatch):
+    monkeypatch.setenv("NATIVE_COMFY_CONNECTION_MODE", "cloudflare_tunnel")
+    monkeypatch.setattr(settings, "studio_api_token", "studio-admin")
+    monkeypatch.setattr(settings, "native_comfy_url", "https://comfy.example.test")
+    monkeypatch.setattr(settings, "site_url", "https://studio.example.test")
+    monkeypatch.setattr(native, "backend", lambda: ("https://internal.example.test", {}))
+
+    app = FastAPI()
+    app.include_router(native_router)
+    app.include_router(outputs_router)
+    app.add_middleware(NativeHostMiddleware, studio_app=app)
+    store = Store("sqlite:///:memory:")
+    repo = Repository(store)
+    app.state.repo = repo
+
+    @app.exception_handler(APIError)
+    async def api_error(request, exc):
+        return JSONResponse({"error": exc.code, "message": exc.message}, status_code=exc.status)
+
+    # In-memory fake offline Drive store for workflows
+    drive_files: dict[tuple[str, str], dict] = {}
+
+    def fake_import_offline(repo_arg, owner_id, *, path, workflow, target="comfy", overwrite=False, account_id=None, drive=None):
+        norm = native_workspace._validate_workflow_relpath(path)
+        key = (target, norm)
+        if key in drive_files and not overwrite:
+            raise APIError("WORKFLOW_CONFLICT", "exists", 409)
+        drive_files[key] = workflow
+        fid = f"fid-{target}-{norm}"
+        if target == "warmup":
+            native_workflow_prefs.upsert_cached_api_doc(
+                repo_arg, owner_id, norm, workflow, file_id=fid, modified_at=time.time(), drive_account_id="acc-1"
+            )
+        return {
+            "mode": "offline",
+            "source": target,
+            "path": norm,
+            "file_id": fid,
+            "size_bytes": len(json.dumps(workflow)),
+            "drive_account_id": "acc-1",
+        }
+
+    def fake_read_content(repo_arg, owner_id, *, source, path, account_id=None, drive=None):
+        norm = native_workspace._validate_workflow_relpath(path)
+        doc = drive_files.get((source, norm))
+        if doc is None:
+            raise APIError("WORKSPACE_NOT_FOUND", "not found", 404)
+        return {
+            "source": source,
+            "path": norm,
+            "file_id": f"fid-{source}-{norm}",
+            "source_origin": "drive",
+            "workflow": doc,
+            "drive_account_id": "acc-1",
+        }
+
+    monkeypatch.setattr(native_workspace, "import_workflow_offline", fake_import_offline)
+    monkeypatch.setattr(native_workspace, "read_workflow_content", fake_read_content)
+    monkeypatch.setattr(native_workflow_prefs, "resolve_drive_account_id", lambda *a, **kw: "acc-1")
+
+    try:
+        with TestClient(app, base_url=settings.site_url) as client:
+            yield client, repo, drive_files
+    finally:
+        store.engine.dispose()
+
+
+def test_dual_import_bind_cache_drift_and_tavern_export(env):
+    client, repo, drive_files = env
+
+    # 1. Dual import: canvas + companion API graph in one call (like importing a ComfyUI PNG)
+    resp = client.post(
+        "/api/gpu/native/workflows/import",
+        headers=ADMIN,
+        json={
+            "path": "portrait.json",
+            "workflow": SAMPLE_CANVAS,
+            "api_workflow": SAMPLE_API,
+            "bind_api": True,
+            "target": "comfy",
+            "metadata": {"display_name": "人像画布", "category": "Anima"},
+        },
+    )
+    assert resp.status_code == 201
+    data = resp.json()["data"]
+    assert data["bound_api_path"] == "portrait.json"
+    assert ("comfy", "portrait.json") in drive_files
+    assert ("warmup", "portrait.json") in drive_files
+
+    # Verify local SQLite API cache was populated immediately
+    cached = native_workflow_prefs.get_cached_api_doc(repo, "owner", "portrait.json", drive_account_id="acc-1")
+    assert cached is not None
+    assert cached["node_count"] == 6
+    assert cached["api_fingerprint"] == native_api.workflow_switch_fingerprint(SAMPLE_API)
+
+    # 2. Enrich overview: bound warmup is folded onto canvas, standalone pure-API stays independent
+    raw_overview = {
+        "drive_account_id": "acc-1",
+        "workflows": {
+            "active": [
+                {
+                    "id": "fid-comfy-portrait.json",
+                    "source": "comfy",
+                    "path": "portrait.json",
+                    "modified_at": time.time() - 5,
+                    "node_count": 6,
+                    "plugins": [],
+                    "plugin_nodes": {},
+                    "unresolved_nodes": [],
+                    "workflow_uuid": CANVAS_UUID,
+                }
+            ],
+            "archived": [],
+            "warmup": [
+                {
+                    "id": "fid-warmup-portrait.json",
+                    "source": "warmup",
+                    "path": "portrait.json",
+                    "modified_at": time.time(),
+                    "node_count": 6,
+                    "plugins": [],
+                    "plugin_nodes": {},
+                    "unresolved_nodes": [],
+                },
+                {
+                    "id": "fid-warmup-pure.json",
+                    "source": "warmup",
+                    "path": "pure.json",
+                    "modified_at": time.time(),
+                    "node_count": 2,
+                    "plugins": [],
+                    "plugin_nodes": {},
+                    "unresolved_nodes": [],
+                },
+            ],
+        },
+    }
+    enriched = native_workflow_prefs.enrich_workspace_overview(raw_overview, repo, "owner")
+    canvas_item = enriched["workflows"]["active"][0]
+    assert canvas_item["bound_api_path"] == "portrait.json"
+    assert canvas_item["bound_api_exists"] is True
+    assert canvas_item["bound_api_stale"] is False
+    assert canvas_item["api_runnable"] is True
+
+    warmups = {w["path"]: w for w in enriched["workflows"]["warmup"]}
+    assert warmups["portrait.json"]["bound_to_canvas_path"] == "portrait.json"
+    assert warmups["pure.json"]["bound_to_canvas_path"] is None
+
+    # 3. Drift detection: canvas modified later than bind time -> bound_api_stale=True
+    raw_overview["workflows"]["active"][0]["modified_at"] = time.time() + 120
+    drifted = native_workflow_prefs.enrich_workspace_overview(raw_overview, repo, "owner")
+    assert drifted["workflows"]["active"][0]["bound_api_stale"] is True
+
+    # 4. Quick-Create /create/schema reads bound API from local SQLite cache directly (even if Drive file absent!)
+    drive_files.pop(("warmup", "portrait.json"))
+    schema_resp = client.get("/api/gpu/native/create/schema?source=comfy&path=portrait.json", headers=ADMIN)
+    assert schema_resp.status_code == 200
+    schema = schema_resp.json()["data"]
+    assert schema["runnable"] is True
+    assert schema["source_origin"] == "local_cache"
+    assert schema["bound_api_path"] == "portrait.json"
+    assert schema["display_name"] == "人像画布"
+
+    # 5. Save fixed prompts on canvas workflow & export SillyTavern template
+    fp_resp = client.put(
+        "/api/gpu/native/create/fixed-prompts",
+        headers=ADMIN,
+        json={
+            "source": "comfy",
+            "path": "portrait.json",
+            "fixed_prompts": {
+                "positive": {"enabled": True, "prefix": "masterpiece", "suffix": "best quality", "separator": "comma"},
+                "negative": {"enabled": False, "text": ""},
+            },
+        },
+    )
+    assert fp_resp.status_code == 200
+
+    tavern_resp = client.get("/api/gpu/native/workflows/export-tavern?source=comfy&path=portrait.json", headers=ADMIN)
+    assert tavern_resp.status_code == 200
+    tavern = tavern_resp.json()["data"]
+    assert tavern["filename"] == "portrait.tavern.json"
+    assert set(tavern["replaced"]) == {"%prompt%", "%negative_prompt%", "%width%", "%height%", "%seed%"}
+    tmpl = tavern["template"]
+    assert tmpl["2"]["inputs"]["text"] == "masterpiece, %prompt%, best quality"
+    assert tmpl["3"]["inputs"]["text"] == "%negative_prompt%"
+    assert tmpl["4"]["inputs"]["width"] == "%width%"
+    assert tmpl["4"]["inputs"]["height"] == "%height%"
+    assert tmpl["5"]["inputs"]["seed"] == "%seed%"
+
+    # Rendered SillyTavern template produces the EXACT same workflow_switch_fingerprint!
+    rendered = json.loads(json.dumps(tmpl))
+    rendered["2"]["inputs"]["text"] = "masterpiece, silver hair girl, best quality"
+    rendered["3"]["inputs"]["text"] = "lowres"
+    rendered["4"]["inputs"]["width"] = 1024
+    rendered["4"]["inputs"]["height"] = 1024
+    rendered["5"]["inputs"]["seed"] = 999999
+    assert native_api.workflow_switch_fingerprint(rendered) == native_api.workflow_switch_fingerprint(SAMPLE_API)
+
+    # 6. Unbind API clears binding cleanly
+    unbind_resp = client.delete("/api/gpu/native/workflows/bind-api?canvas_path=portrait.json", headers=ADMIN)
+    assert unbind_resp.status_code == 200
+    assert unbind_resp.json()["data"]["unbound"] is True
+    prefs_after = native_workflow_prefs.load_prefs(repo, "owner", "acc-1")
+    assert prefs_after["items"]["comfy:portrait.json"]["bound_api_path"] is None
+
+
+def test_attribution_auto_cover_external_tavern_and_gallery_filters(env, monkeypatch):
+    client, repo, _ = env
+
+    # Seed persisted workspace cache + binding + local API cache
+    native_workspace._save_persisted_workspace_cache(
+        repo,
+        "owner",
+        "acc-1",
+        keep_history=5,
+        overview_payload={
+            "drive_account_id": "acc-1",
+            "workflows": {
+                "active": [
+                    {
+                        "id": "fid-comfy-portrait.json",
+                        "source": "comfy",
+                        "path": "portrait.json",
+                        "modified_at": 1000.0,
+                        "node_count": 6,
+                        "workflow_uuid": CANVAS_UUID,
+                    }
+                ],
+                "archived": [],
+                "warmup": [],
+            },
+        },
+        workflow_files={},
+    )
+    native_workflow_prefs.update_prefs(
+        repo,
+        "owner",
+        {"items": [{"source": "comfy", "path": "portrait.json", "display_name": "人像主画布"}]},
+        drive_account_id="acc-1",
+    )
+    native_workflow_prefs.upsert_cached_api_doc(repo, "owner", "portrait.json", SAMPLE_API, drive_account_id="acc-1")
+    native_workflow_prefs.set_workflow_api_binding(
+        repo, "owner", "portrait.json", api_path="portrait.json", canvas_mtime=1000.0, drive_account_id="acc-1"
+    )
+
+    # 1. External (SillyTavern) prompt matches bound canvas workflow via fingerprint,
+    #    records origin="external", and MUST NOT auto-assign workflow cover!
+    native_output_attribution.record_prompt_attribution(
+        repo.store,
+        "owner",
+        "pid-ext-1",
+        workflow_key="comfy:portrait.json",
+        workflow_title="人像主画布",
+        origin="external",
+        api_key_name="SillyTavern",
+    )
+    native_output_attribution.record_prompt_outputs(repo.store, "owner", "pid-ext-1", [("", "tavern_001.png")])
+
+    items_step1 = [
+        {
+            "id": "file-ext-1",
+            "filename": "tavern_001.png",
+            "subfolder": "",
+            "path": "tavern_001.png",
+            "mime": "image/png",
+            "size": 1024,
+            "thumbnail_url": "/t1",
+            "content_url": "/c1",
+        }
+    ]
+    resolved1 = native_output_attribution.bind_and_resolve_attributions(
+        repo, "owner", items_step1, drive_account_id="acc-1"
+    )
+    assert resolved1["file-ext-1"]["workflow_key"] == "comfy:portrait.json"
+    assert resolved1["file-ext-1"]["origin"] == "external"
+    # External/SillyTavern output MUST NOT auto-assign cover!
+    prefs1 = native_workflow_prefs.load_prefs(repo, "owner", "acc-1")
+    assert prefs1["items"]["comfy:portrait.json"]["cover_asset_id"] is None
+
+    # 2. Studio Quick-Create output appears -> auto-assigns cover because workflow has no cover yet!
+    native_output_attribution.record_prompt_attribution(
+        repo.store,
+        "owner",
+        "pid-create-1",
+        workflow_key="comfy:portrait.json",
+        workflow_title="人像主画布",
+        origin="create",
+    )
+    native_output_attribution.record_prompt_outputs(repo.store, "owner", "pid-create-1", [("sub", "create_001.png")])
+    items_step2 = [
+        *items_step1,
+        {
+            "id": "file-create-1",
+            "filename": "create_001.png",
+            "subfolder": "sub",
+            "path": "sub/create_001.png",
+            "mime": "image/png",
+            "size": 2048,
+            "thumbnail_url": "/t2",
+            "content_url": "/c2",
+        },
+    ]
+    native_output_attribution.bind_and_resolve_attributions(repo, "owner", items_step2, drive_account_id="acc-1")
+    prefs2 = native_workflow_prefs.load_prefs(repo, "owner", "acc-1")
+    assert prefs2["items"]["comfy:portrait.json"]["cover_asset_id"] == "native:file-create-1"
+
+    # 3. Second create output appears -> MUST NOT overwrite existing cover!
+    native_output_attribution.record_relpath_attribution(
+        repo.store,
+        "owner",
+        "create_002.png",
+        workflow_key="comfy:portrait.json",
+        workflow_title="人像主画布",
+        origin="create",
+    )
+    items_step3 = [
+        {
+            "id": "file-create-2",
+            "filename": "create_002.png",
+            "subfolder": "",
+            "path": "create_002.png",
+            "mime": "image/png",
+            "size": 2048,
+            "thumbnail_url": "/t3",
+            "content_url": "/c3",
+        },
+        *items_step2,
+    ]
+    native_output_attribution.bind_and_resolve_attributions(repo, "owner", items_step3, drive_account_id="acc-1")
+    prefs3 = native_workflow_prefs.load_prefs(repo, "owner", "acc-1")
+    assert prefs3["items"]["comfy:portrait.json"]["cover_asset_id"] == "native:file-create-1"
+
+    # 4. PNG lazy backfill recovers attribution from embedded ComfyUI workflow UUID
+    png_bytes = _make_png_with_text({"workflow": json.dumps(SAMPLE_CANVAS)})
+    backfilled = native_output_attribution.backfill_attribution_from_png_bytes(
+        repo, "owner", "file-old-png", png_bytes, drive_account_id="acc-1"
+    )
+    assert backfilled is not None
+    assert backfilled["workflow_key"] == "comfy:portrait.json"
+    assert backfilled["origin"] == "canvas"
+
+    # 5. Gallery API filtering by workflow_key and origin (including hide_external)
+    all_fake_items = [
+        *items_step3,
+        {
+            "id": "file-old-png",
+            "filename": "old.png",
+            "subfolder": "",
+            "path": "old.png",
+            "mime": "image/png",
+            "size": 1000,
+            "thumbnail_url": "/t4",
+            "content_url": "/c4",
+        },
+        {
+            "id": "file-unassigned",
+            "filename": "misc.png",
+            "subfolder": "",
+            "path": "misc.png",
+            "mime": "image/png",
+            "size": 1000,
+            "thumbnail_url": "/t5",
+            "content_url": "/c5",
+        },
+    ]
+
+    class _DummyStorage:
+        _owns_client = False
+
+    monkeypatch.setattr(native_outputs, "_open_drive", lambda *a, **kw: (_DummyStorage(), "acc-1", "drive", False))
+    monkeypatch.setattr(native_outputs, "_scan_output_tree", lambda *a, **kw: (all_fake_items, "out-fid", time.time()))
+
+    r_all = client.get("/api/gpu/native/outputs", headers=ADMIN).json()["data"]
+    assert r_all["total"] == 5
+    assert r_all["origin_counts"] == {"create": 2, "canvas": 1, "external": 1, "unknown": 1}
+    assert any(w["workflow_key"] == "comfy:portrait.json" and w["count"] == 4 for w in r_all["workflow_counts"])
+    assert any(w["workflow_key"] == "__unassigned__" and w["count"] == 1 for w in r_all["workflow_counts"])
+
+    r_hide_ext = client.get("/api/gpu/native/outputs?origin=hide_external", headers=ADMIN).json()["data"]
+    assert r_hide_ext["total"] == 4
+    assert all(item["origin"] != "external" for item in r_hide_ext["items"])
+
+    r_only_ext = client.get("/api/gpu/native/outputs?origin=external", headers=ADMIN).json()["data"]
+    assert [item["id"] for item in r_only_ext["items"]] == ["file-ext-1"]
+
+    r_unassigned = client.get("/api/gpu/native/outputs?workflow_key=__unassigned__", headers=ADMIN).json()["data"]
+    assert [item["id"] for item in r_unassigned["items"]] == ["file-unassigned"]
+
+
+def test_proxy_captures_canvas_api_without_overwriting_and_attributes_external_tavern(env, monkeypatch):
+    from app.security import sign_session
+
+    client, repo, _ = env
+    lease = repo.create(
+        "leases",
+        "owner",
+        {
+            "state": "idle",
+            "native_ready": True,
+            "native_comfy": True,
+            "instance_id": "inst-1",
+            "native_drive_account_id": "acc-1",
+        },
+    )
+    native_workspace._save_persisted_workspace_cache(
+        repo,
+        "owner",
+        "acc-1",
+        keep_history=5,
+        overview_payload={
+            "drive_account_id": "acc-1",
+            "workflows": {
+                "active": [
+                    {
+                        "id": "fid-comfy-portrait.json",
+                        "source": "comfy",
+                        "path": "portrait.json",
+                        "modified_at": 1000.0,
+                        "node_count": 6,
+                        "workflow_uuid": CANVAS_UUID,
+                    }
+                ],
+                "archived": [],
+                "warmup": [],
+            },
+        },
+        workflow_files={},
+    )
+    native_workflow_prefs.upsert_cached_api_doc(repo, "owner", "portrait.json", SAMPLE_API, drive_account_id="acc-1")
+    native_workflow_prefs.set_workflow_api_binding(
+        repo, "owner", "portrait.json", api_path="portrait.json", canvas_mtime=1000.0, drive_account_id="acc-1"
+    )
+
+    # Create a trusted external API key simulating SillyTavern
+    k_resp = client.post(
+        "/api/gpu/native/api-keys",
+        headers=ADMIN,
+        json={"name": "SillyTavern", "mode": "trusted", "auto_start": False},
+    )
+    assert k_resp.status_code == 201
+    tavern_auth = {"Authorization": f"Bearer {k_resp.json()['data']['token']}"}
+
+    async def upstream(req):
+        if req.url.path in ("/prompt", "/api/prompt"):
+            body = json.loads(await req.aread())
+            pid = "pid-canvas-run" if "extra_data" in body else "pid-tavern-run"
+            return httpx.Response(200, json={"prompt_id": pid})
+        if req.url.path == "/history/pid-tavern-run":
+            return httpx.Response(
+                200,
+                json={"pid-tavern-run": {"outputs": {"6": {"images": [{"filename": "st_01.png", "subfolder": "", "type": "output"}]}}}},
+            )
+        if req.url.path == "/history/pid-canvas-run":
+            return httpx.Response(
+                200,
+                json={"pid-canvas-run": {"outputs": {"6": {"images": [{"filename": "cv_01.png", "subfolder": "", "type": "output"}]}}}},
+            )
+        return httpx.Response(200, json={})
+
+    orig_client = httpx.AsyncClient
+    monkeypatch.setattr(native_proxy.httpx, "AsyncClient", lambda **kw: orig_client(transport=httpx.MockTransport(upstream), **kw))
+
+    # 1. SillyTavern submits rendered prompt -> matched via fingerprint to comfy:portrait.json, origin="external"
+    tavern_rendered = json.loads(json.dumps(SAMPLE_API))
+    tavern_rendered["2"]["inputs"]["text"] = "different tavern prompt"
+    tavern_rendered["5"]["inputs"]["seed"] = 777777
+    p1 = client.post(f"{settings.native_comfy_url}/prompt", headers=tavern_auth, json={"prompt": tavern_rendered})
+    assert p1.status_code == 200
+    assert p1.json()["prompt_id"] == "pid-tavern-run"
+    h1 = client.get(f"{settings.native_comfy_url}/history/pid-tavern-run", headers=tavern_auth)
+    assert h1.status_code == 200
+
+    # 2. Browser user runs updated canvas in Native ComfyUI -> captured API saved WITHOUT overwriting bound API!
+    monkeypatch.setattr(settings, "session_secret", "test-secret-key")
+    client.cookies.set(
+        "studio_native",
+        sign_session({"uid": "owner", "aud": settings.native_comfy_url, "purpose": "native-session", "exp": 2**31}),
+        domain="comfy.example.test",
+    )
+    updated_canvas_api = json.loads(json.dumps(SAMPLE_API))
+    updated_canvas_api["1"]["inputs"]["ckpt_name"] = "v2_model.safetensors"
+    p2 = client.post(
+        f"{settings.native_comfy_url}/api/prompt",
+        headers={"Origin": settings.native_comfy_url},
+        json={"prompt": updated_canvas_api, "extra_data": {"extra_pnginfo": {"workflow": SAMPLE_CANVAS}}},
+    )
+    assert p2.status_code == 200
+    assert p2.json()["prompt_id"] == "pid-canvas-run"
+    h2 = client.get(f"{settings.native_comfy_url}/history/pid-canvas-run", headers={"Origin": settings.native_comfy_url})
+    assert h2.status_code == 200
+
+    # Verify bound API was NOT silently overwritten, while captured API IS available
+    cached_bound = native_workflow_prefs.get_cached_api_doc(repo, "owner", "portrait.json", drive_account_id="acc-1")
+    assert cached_bound["api_graph"]["1"]["inputs"]["ckpt_name"] == "model.safetensors"
+    captured = native_workflow_prefs.get_captured_canvas_api(repo, "owner", "portrait.json", drive_account_id="acc-1")
+    assert captured is not None
+    assert captured["api_graph"]["1"]["inputs"]["ckpt_name"] == "v2_model.safetensors"
+
+    # Verify both outputs were recorded with accurate origins & workflow keys!
+    resolved = native_output_attribution.bind_and_resolve_attributions(
+        repo,
+        "owner",
+        [
+            {"id": "f-st", "filename": "st_01.png", "subfolder": "", "mime": "image/png"},
+            {"id": "f-cv", "filename": "cv_01.png", "subfolder": "", "mime": "image/png"},
+        ],
+        drive_account_id="acc-1",
+    )
+    assert resolved["f-st"]["workflow_key"] == "comfy:portrait.json"
+    assert resolved["f-st"]["origin"] == "external"
+    assert resolved["f-st"]["api_key_name"] == "SillyTavern"
+    assert resolved["f-cv"]["workflow_key"] == "comfy:portrait.json"
+    assert resolved["f-cv"]["origin"] == "canvas"
+    # Canvas run auto-covered empty cover, external did not
+    assert native_workflow_prefs.load_prefs(repo, "owner", "acc-1")["items"]["comfy:portrait.json"]["cover_asset_id"] == "native:f-cv"
+
+    # 3. Promote captured API explicitly via bind-api use_captured=True (offline after stopping lease)
+    repo.update("leases", lease["id"], {"state": "deleted", "native_ready": False}, "owner")
+    promo = client.post(
+        "/api/gpu/native/workflows/bind-api",
+        headers=ADMIN,
+        json={"canvas_path": "portrait.json", "use_captured": True},
+    )
+    assert promo.status_code == 200
+    cached_after = native_workflow_prefs.get_cached_api_doc(repo, "owner", "portrait.json", drive_account_id="acc-1")
+    assert cached_after["api_graph"]["1"]["inputs"]["ckpt_name"] == "v2_model.safetensors"
+    assert native_workflow_prefs.get_captured_canvas_api(repo, "owner", "portrait.json", drive_account_id="acc-1") is None

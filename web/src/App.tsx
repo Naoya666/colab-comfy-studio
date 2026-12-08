@@ -34,6 +34,8 @@ import {
 import {
   clearCachedWorkspaceOverview,
   getNativeWorkspaceOverview,
+  nativeCoverAssetId,
+  patchNativeWorkflowPrefs,
   type PendingNativeWorkflowImport,
 } from './lib/native-workflows-api';
 import type { WorkspaceWorkflowItem } from './lib/native-workspace';
@@ -110,6 +112,7 @@ export default function App() {
   const [initialCreateWorkflow, setInitialCreateWorkflow] = useState<{ source: 'comfy' | 'warmup'; path: string } | null>(null);
   const [coverPickerAsset, setCoverPickerAsset] = useState<NativeOutputAsset | null>(null);
   const [coverPickerWorkflows, setCoverPickerWorkflows] = useState<WorkspaceWorkflowItem[]>([]);
+  const [nativeGalleryWorkflowFilter, setNativeGalleryWorkflowFilter] = useState('');
   const [adminRole, setAdminRole] = useState(false);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
 
@@ -716,12 +719,33 @@ export default function App() {
         onError={gs.setGalleryError}
         onToast={pushToast}
         onOpenJob={openJobFromViewer}
+        onQuickSetNativeWorkflowCover={async (asset, workflowKey, workflowTitle) => {
+          const sep = workflowKey.indexOf(':');
+          if (sep <= 0) return;
+          const src = workflowKey.slice(0, sep);
+          const path = workflowKey.slice(sep + 1);
+          if ((src !== 'comfy' && src !== 'warmup') || !path) return;
+          try {
+            await patchNativeWorkflowPrefs({
+              items: [{ source: src, path, cover_asset_id: nativeCoverAssetId(asset.id) }],
+            });
+            clearCachedWorkspaceOverview();
+            pushToast(`已将此图设为「${workflowTitle || path}」的封面`, 'success');
+          } catch (cause) {
+            pushToast(`设置封面失败：${apiMessage(cause)}`, 'error');
+          }
+        }}
+        onFilterNativeByWorkflow={(workflowKey) => {
+          setNativeGalleryWorkflowFilter(workflowKey);
+          setTab('作品');
+          if (!desktop) gs.closeViewers();
+        }}
         onPickNativeWorkflowCover={async (asset) => {
           try {
             const overview = await getNativeWorkspaceOverview(false);
             const list = [
               ...(overview.workflows?.active || []),
-              ...(overview.workflows?.warmup || []),
+              ...(overview.workflows?.warmup || []).filter((w) => !w.bound_to_canvas_path),
               ...(overview.workflows?.archived || []),
             ];
             if (!list.length) {
@@ -930,6 +954,8 @@ export default function App() {
               <NativeGalleryPanel
                 inspectedId={desktop ? gs.nativeViewer?.id || '' : undefined}
                 refreshToken={gs.nativeRefreshToken}
+                workflowFilter={nativeGalleryWorkflowFilter}
+                onWorkflowFilterChange={setNativeGalleryWorkflowFilter}
                 favoriteOverrides={gs.nativeFavOverrides}
                 imgbedOverrides={gs.nativeImgBedOverrides}
                 deletedIds={gs.nativeDeletedIds}

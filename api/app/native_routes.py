@@ -21,6 +21,7 @@ from .gpu import (
     native,
     native_config,
     native_form,
+    native_output_attribution,
     native_restart,
     native_workflow_prefs,
     native_workspace,
@@ -1598,17 +1599,110 @@ async def fetch_native_workflow_url(body: dict, request: Request, user=Depends(c
     )
 
 
+async def _write_warmup_api_doc(
+    request: Request,
+    repo,
+    owner_id: str,
+    *,
+    api_path: str,
+    api_graph: dict[str, Any],
+    overwrite: bool = True,
+    account_id: str | None = None,
+) -> dict[str, Any]:
+    """Persist an API workflow JSON to Drive (`warmup/`) online or offline, AND immediately cache locally in SQLite."""
+    relpath = _normalize_native_workflow_path(api_path)
+    lease = await asyncio.to_thread(native.active_lease, repo, owner_id)
+    if lease:
+        if not lease.get("native_ready") or lease.get("native_draining") or native.restart_active(lease):
+            raise APIError(
+                "NATIVE_INSTANCE_TRANSITIONING",
+                "原生 ComfyUI 正在启动、重启或停止中，请等待就绪后再写入 API 工作流",
+                409,
+                True,
+            )
+        write_id = uuid4().hex
+        await asyncio.to_thread(native.begin_write, repo, lease, write_id=write_id)
+        try:
+            base, auth = await native.backend_async(repo, owner_id, lease, request.app)
+            async with _http_client(request.app) as client:
+                await native_model_api.rpc(
+                    client,
+                    "POST",
+                    base,
+                    native_model_api.headers(base, auth, lease, repo=repo),
+                    "/workflows",
+                    body={"name": relpath, "workflow": api_graph, "overwrite": overwrite},
+                )
+            await asyncio.to_thread(native_workspace.invalidate_workspace_cache, owner_id, repo=repo)
+            drive_account_id = await asyncio.to_thread(
+                native_workflow_prefs.resolve_drive_account_id, repo, owner_id, lease=lease
+            )
+            await asyncio.to_thread(
+                native_workflow_prefs.upsert_cached_api_doc,
+                repo,
+                owner_id,
+                relpath,
+                api_graph,
+                modified_at=time.time(),
+                drive_account_id=drive_account_id,
+            )
+            return {"mode": "online", "path": relpath, "drive_account_id": drive_account_id}
+        finally:
+            await asyncio.to_thread(native.update_write, repo, lease, write_id, finished=True)
+
+    result = await asyncio.to_thread(
+        native_workspace.import_workflow_offline,
+        repo,
+        owner_id,
+        path=relpath,
+        workflow=api_graph,
+        target="warmup",
+        overwrite=overwrite,
+        account_id=account_id,
+    )
+    return {
+        "mode": "offline",
+        "path": relpath,
+        "file_id": result.get("file_id"),
+        "drive_account_id": result.get("drive_account_id"),
+    }
+
+
+def _extract_pure_api_graph(raw: Any) -> dict[str, Any] | None:
+    from .gpu.model_dependencies import _is_api_prompt_graph, _is_visual_workflow
+
+    if not isinstance(raw, dict) or not raw:
+        return None
+    if _is_api_prompt_graph(raw) and not _is_visual_workflow(raw):
+        return raw
+    if isinstance(raw.get("prompt"), dict) and _is_api_prompt_graph(raw["prompt"]):
+        return raw["prompt"]
+    return None
+
+
 @router.post("/workflows/import", status_code=201)
 async def import_native_workflow(body: dict, request: Request, user=Depends(current_user)):
     """Import a ComfyUI workflow JSON (online via live ComfyUI or offline directly into Google Drive)."""
     from urllib.parse import quote as url_quote
 
     from .gpu.model_dependencies import _is_api_prompt_graph, _is_visual_workflow
+    from .gpu.workflow_lint import extract_workflow_fingerprint
 
     admin(user)
     if not isinstance(body, dict):
         raise APIError("WORKFLOW_IMPORT_INVALID", "请求体格式无效", 422)
-    allowed = {"path", "name", "workflow", "overwrite", "target", "account_id", "metadata", "convert_api_to_canvas"}
+    allowed = {
+        "path",
+        "name",
+        "workflow",
+        "api_workflow",
+        "bind_api",
+        "overwrite",
+        "target",
+        "account_id",
+        "metadata",
+        "convert_api_to_canvas",
+    }
     unknown = set(body) - allowed
     if unknown:
         raise APIError("WORKFLOW_IMPORT_INVALID", "包含不支持的参数字段", 422)
@@ -1621,8 +1715,16 @@ async def import_native_workflow(body: dict, request: Request, user=Depends(curr
     if not (_is_visual_workflow(wf) or _is_api_prompt_graph(wf)):
         raise APIError("WORKFLOW_INVALID_JSON", "不是有效的 ComfyUI 画布工作流或 API Prompt 图", 422)
 
+    raw_api_wf = body.get("api_workflow")
+    parsed_api_wf: dict[str, Any] | None = None
+    if raw_api_wf is not None:
+        parsed_api_wf = _extract_pure_api_graph(raw_api_wf)
+        if parsed_api_wf is None:
+            raise APIError("WORKFLOW_INVALID_JSON", "api_workflow 不是有效的 ComfyUI API Prompt 图", 422)
+
     overwrite = _require_bool(body, "overwrite", False)
     convert_api = _require_bool(body, "convert_api_to_canvas", True)
+    bind_api = _require_bool(body, "bind_api", parsed_api_wf is not None)
     target = str(body.get("target") or "comfy").strip()
     if target not in {"comfy", "warmup"}:
         raise APIError("WORKFLOW_IMPORT_INVALID", "target 仅支持 comfy 或 warmup", 422)
@@ -1635,7 +1737,11 @@ async def import_native_workflow(body: dict, request: Request, user=Depends(curr
     lease = await asyncio.to_thread(native.active_lease, repo, user["id"])
     converted_to_canvas = False
     is_api_only = _is_api_prompt_graph(wf) and not _is_visual_workflow(wf)
+    # If converting a pure API graph to canvas and bind_api is enabled, keep original API graph as binding!
+    if target == "comfy" and is_api_only and convert_api and parsed_api_wf is None and bind_api:
+        parsed_api_wf = wf
 
+    saved_canvas_doc: dict[str, Any] = wf
     if lease:
         if not lease.get("native_ready") or lease.get("native_draining") or native.restart_active(lease):
             raise APIError(
@@ -1666,6 +1772,7 @@ async def import_native_workflow(body: dict, request: Request, user=Depends(curr
                         converted_to_canvas = True
                 except Exception:
                     wf_to_save = wf
+            saved_canvas_doc = wf_to_save
 
             if target == "warmup":
                 async with _http_client(request.app) as client:
@@ -1697,6 +1804,18 @@ async def import_native_workflow(body: dict, request: Request, user=Depends(curr
             drive_account_id = await asyncio.to_thread(
                 native_workflow_prefs.resolve_drive_account_id, repo, user["id"], lease=lease
             )
+            if target == "warmup":
+                api_candidate = _extract_pure_api_graph(wf_to_save)
+                if api_candidate is not None:
+                    await asyncio.to_thread(
+                        native_workflow_prefs.upsert_cached_api_doc,
+                        repo,
+                        user["id"],
+                        relpath,
+                        api_candidate,
+                        modified_at=time.time(),
+                        drive_account_id=drive_account_id,
+                    )
             result: dict[str, Any] = {
                 "mode": "online",
                 "source": target,
@@ -1720,6 +1839,7 @@ async def import_native_workflow(body: dict, request: Request, user=Depends(curr
                     converted_to_canvas = True
             except Exception:
                 wf_to_save = wf
+        saved_canvas_doc = wf_to_save
 
         result = await asyncio.to_thread(
             native_workspace.import_workflow_offline,
@@ -1733,6 +1853,31 @@ async def import_native_workflow(body: dict, request: Request, user=Depends(curr
         )
         result["converted_to_canvas"] = converted_to_canvas
         drive_account_id = result.get("drive_account_id")
+
+    # Optional dual-import: also save & bind companion API graph into Drive warmup/ + local cache
+    if target == "comfy" and bind_api and parsed_api_wf is not None:
+        bound_res = await _write_warmup_api_doc(
+            request,
+            repo,
+            user["id"],
+            api_path=relpath,
+            api_graph=parsed_api_wf,
+            overwrite=True,
+            account_id=account_id,
+        )
+        canvas_fp = extract_workflow_fingerprint(saved_canvas_doc)
+        canvas_digest = canvas_fp.get("digest") if isinstance(canvas_fp, dict) else None
+        await asyncio.to_thread(
+            native_workflow_prefs.set_workflow_api_binding,
+            repo,
+            user["id"],
+            relpath,
+            api_path=bound_res["path"],
+            canvas_mtime=time.time(),
+            canvas_digest=canvas_digest,
+            drive_account_id=drive_account_id or bound_res.get("drive_account_id"),
+        )
+        result["bound_api_path"] = bound_res["path"]
 
     if metadata:
         meta_item: dict[str, Any] = {"source": target, "path": relpath}
@@ -1754,6 +1899,254 @@ async def import_native_workflow(body: dict, request: Request, user=Depends(curr
             result["prefs"] = prefs
 
     return ok(result, request, 201)
+
+
+@router.post("/workflows/bind-api")
+async def bind_native_workflow_api(body: dict, request: Request, user=Depends(current_user)):
+    """Bind or update an executable API workflow for a canvas workflow (Drive backup + local SQLite cache)."""
+    admin(user)
+    if not isinstance(body, dict):
+        raise APIError("VALIDATION_ERROR", "请求体格式无效", 422)
+    allowed = {"canvas_path", "api_workflow", "api_path", "warmup_path", "use_captured", "account_id"}
+    if set(body) - allowed:
+        raise APIError("VALIDATION_ERROR", "包含不支持的参数字段", 422)
+
+    canvas_path = _normalize_native_workflow_path(body.get("canvas_path"))
+    account_id = _optional_account_id(body)
+    use_captured = _require_bool(body, "use_captured", False)
+    warmup_path_raw = body.get("warmup_path")
+    api_path_raw = body.get("api_path")
+    raw_api_workflow = body.get("api_workflow")
+
+    repo = request.app.state.repo
+    drive_account_id = await asyncio.to_thread(
+        native_workflow_prefs.resolve_drive_account_id, repo, user["id"], account_id=account_id
+    )
+
+    # Snapshot current canvas mtime & fingerprint from workspace cache (best-effort, zero Drive round-trip)
+    canvas_mtime: float | None = None
+    canvas_digest: str | None = None
+    try:
+        ws_cache = await asyncio.to_thread(
+            native_workspace._load_persisted_workspace_cache, repo, user["id"], drive_account_id
+        )
+        snap = (ws_cache or {}).get("overview_snapshot") or {}
+        for row in [*(snap.get("workflows", {}).get("active") or []), *(snap.get("workflows", {}).get("archived") or [])]:
+            if isinstance(row, dict) and row.get("path") == canvas_path:
+                canvas_mtime = row.get("modified_at")
+                fp = row.get("fingerprint") if isinstance(row.get("fingerprint"), dict) else None
+                canvas_digest = fp.get("digest") if fp else None
+                break
+    except Exception:
+        pass
+
+    bound_api_path: str
+    write_mode = "existing"
+
+    if use_captured:
+        captured = await asyncio.to_thread(
+            native_workflow_prefs.get_captured_canvas_api,
+            repo,
+            user["id"],
+            canvas_path,
+            drive_account_id=drive_account_id,
+        )
+        if not captured or not isinstance(captured.get("api_graph"), dict):
+            raise APIError("CAPTURED_API_NOT_FOUND", "暂无该画布最近一次运行的 API 记录，请先在原生 ComfyUI 中运行一次该画布", 404)
+        target_api_path = _normalize_native_workflow_path(api_path_raw) if api_path_raw else canvas_path
+        res = await _write_warmup_api_doc(
+            request,
+            repo,
+            user["id"],
+            api_path=target_api_path,
+            api_graph=captured["api_graph"],
+            overwrite=True,
+            account_id=account_id,
+        )
+        bound_api_path = res["path"]
+        write_mode = res["mode"]
+        drive_account_id = drive_account_id or res.get("drive_account_id")
+        await asyncio.to_thread(
+            native_workflow_prefs.clear_captured_canvas_api,
+            repo,
+            user["id"],
+            canvas_path,
+            drive_account_id=drive_account_id,
+        )
+    elif isinstance(warmup_path_raw, str) and warmup_path_raw.strip():
+        bound_api_path = _normalize_native_workflow_path(warmup_path_raw)
+        # Ensure local API cache has this warmup doc (best-effort)
+        cached = await asyncio.to_thread(
+            native_workflow_prefs.get_cached_api_doc,
+            repo,
+            user["id"],
+            bound_api_path,
+            drive_account_id=drive_account_id,
+        )
+        if cached is None:
+            try:
+                loaded = await asyncio.to_thread(
+                    native_workspace.read_workflow_content,
+                    repo,
+                    user["id"],
+                    source="warmup",
+                    path=bound_api_path,
+                    account_id=account_id,
+                )
+                api_doc = _extract_pure_api_graph(loaded.get("workflow"))
+                if api_doc is not None:
+                    await asyncio.to_thread(
+                        native_workflow_prefs.upsert_cached_api_doc,
+                        repo,
+                        user["id"],
+                        bound_api_path,
+                        api_doc,
+                        file_id=loaded.get("file_id"),
+                        drive_account_id=drive_account_id or loaded.get("drive_account_id"),
+                    )
+            except APIError:
+                raise
+            except Exception:
+                pass
+    else:
+        api_graph = _extract_pure_api_graph(raw_api_workflow)
+        if api_graph is None:
+            raise APIError("WORKFLOW_INVALID_JSON", "请提供有效的 ComfyUI API Prompt 格式工作流 JSON", 422)
+        target_api_path = _normalize_native_workflow_path(api_path_raw) if api_path_raw else canvas_path
+        res = await _write_warmup_api_doc(
+            request,
+            repo,
+            user["id"],
+            api_path=target_api_path,
+            api_graph=api_graph,
+            overwrite=True,
+            account_id=account_id,
+        )
+        bound_api_path = res["path"]
+        write_mode = res["mode"]
+        drive_account_id = drive_account_id or res.get("drive_account_id")
+
+    pref = await asyncio.to_thread(
+        native_workflow_prefs.set_workflow_api_binding,
+        repo,
+        user["id"],
+        canvas_path,
+        api_path=bound_api_path,
+        canvas_mtime=canvas_mtime or time.time(),
+        canvas_digest=canvas_digest,
+        drive_account_id=drive_account_id,
+    )
+    return ok(
+        {
+            "canvas_path": canvas_path,
+            "bound_api_path": bound_api_path,
+            "mode": write_mode,
+            "bound_api_updated_at": pref.get("bound_api_updated_at"),
+        },
+        request,
+    )
+
+
+@router.delete("/workflows/bind-api")
+async def unbind_native_workflow_api(
+    request: Request,
+    canvas_path: str = Query(...),
+    delete_warmup_file: bool = Query(default=False),
+    account_id: str | None = Query(default=None),
+    user=Depends(current_user),
+):
+    """Unbind the API workflow from a canvas workflow (optionally trashing the Drive warmup file when offline)."""
+    admin(user)
+    norm_canvas = _normalize_native_workflow_path(canvas_path)
+    repo = request.app.state.repo
+    drive_account_id = await asyncio.to_thread(
+        native_workflow_prefs.resolve_drive_account_id, repo, user["id"], account_id=account_id
+    )
+    prefs = await asyncio.to_thread(native_workflow_prefs.load_prefs, repo, user["id"], drive_account_id)
+    prev_api_path = (prefs["items"].get(native_workflow_prefs.workflow_key("comfy", norm_canvas)) or {}).get("bound_api_path")
+
+    removed = await asyncio.to_thread(
+        native_workflow_prefs.clear_workflow_api_binding,
+        repo,
+        user["id"],
+        norm_canvas,
+        drive_account_id=drive_account_id,
+    )
+    deleted_file = False
+    if delete_warmup_file and prev_api_path:
+        try:
+            await asyncio.to_thread(
+                native_workspace.run_workflow_action,
+                repo,
+                user["id"],
+                action="trash",
+                items=[{"source": "warmup", "path": prev_api_path}],
+                account_id=account_id,
+            )
+            deleted_file = True
+        except APIError:
+            deleted_file = False
+    return ok(
+        {
+            "canvas_path": norm_canvas,
+            "unbound": removed,
+            "previous_api_path": prev_api_path,
+            "deleted_warmup_file": deleted_file,
+        },
+        request,
+    )
+
+
+@router.get("/workflows/export-tavern")
+async def export_native_workflow_tavern(
+    request: Request,
+    path: str = Query(...),
+    source: str = Query(default="comfy"),
+    include_fixed_prompts: bool = Query(default=True),
+    account_id: str | None = Query(default=None),
+    user=Depends(current_user),
+):
+    """Export a workflow's executable API graph as a SillyTavern placeholder template JSON."""
+    if source not in {"comfy", "warmup"}:
+        raise APIError("WORKSPACE_INVALID_SOURCE", "仅支持 comfy 或 warmup 目录中的工作流", 422)
+    repo = request.app.state.repo
+    relpath = native_workspace._validate_workflow_relpath(path)
+    api_graph, _origin, drive_account_id, pref_item, _bound_path = await _load_executable_api_for_workflow(
+        request, repo, user["id"], source=source, path=relpath, account_id=account_id
+    )
+    if api_graph is None:
+        raise APIError(
+            "WORKFLOW_NOT_API_FORMAT",
+            "该画布工作流尚未绑定可执行 API 工作流，请先绑定 API 工作流后再导出酒馆模板",
+            422,
+        )
+    custom_fields = list(pref_item.get("form_fields") or [])
+    fixed_prompts = pref_item.get("fixed_prompts")
+    built = native_form.build_tavern_template(
+        api_graph,
+        custom_fields=custom_fields,
+        fixed_prompts=fixed_prompts,
+        include_fixed_prompts=include_fixed_prompts,
+    )
+    pref_key = native_workflow_prefs.workflow_key(source, relpath)
+    title = (
+        str(pref_item.get("display_name")).strip()
+        if isinstance(pref_item.get("display_name"), str) and pref_item["display_name"].strip()
+        else native_workflow_prefs.default_workflow_title(relpath)
+    )
+    stem = native_workflow_prefs.default_workflow_title(relpath)
+    return ok(
+        {
+            "workflow_key": pref_key,
+            "workflow_title": title,
+            "filename": f"{stem}.tavern.json",
+            "template": built["template"],
+            "replaced": built["replaced"],
+            "missing": built["missing"],
+            "drive_account_id": drive_account_id,
+        },
+        request,
+    )
 
 
 # ──────────────────── Phase 2: Native Quick-Create Form API ────────────────────
@@ -1831,6 +2224,75 @@ def _require_ready_native_lease(repo, owner_id: str) -> dict[str, Any]:
     return lease
 
 
+async def _load_executable_api_for_workflow(
+    request: Request,
+    repo,
+    owner_id: str,
+    *,
+    source: str,
+    path: str,
+    account_id: str | None = None,
+) -> tuple[dict[str, Any] | None, str, str | None, dict[str, Any], str | None]:
+    """Resolve an executable API graph for `comfy` (via bound_api_path) or `warmup`.
+
+    Uses VPS persisted SQLite API cache first for zero-Drive-latency reads, falling back to Drive/live ComfyUI
+    and populating the cache on miss.
+    Returns: (api_graph_or_None, source_origin, drive_account_id, pref_item, bound_api_path)
+    """
+    relpath = native_workspace._validate_workflow_relpath(path)
+    drive_account_id = await asyncio.to_thread(
+        native_workflow_prefs.resolve_drive_account_id, repo, owner_id, account_id=account_id
+    )
+    prefs = await asyncio.to_thread(native_workflow_prefs.load_prefs, repo, owner_id, drive_account_id)
+    pref_key = native_workflow_prefs.workflow_key(source, relpath)
+    pref_item = dict(prefs["items"].get(pref_key) or {})
+
+    # Determine which warmup API path to read (either direct warmup or bound_api_path of canvas workflow)
+    target_api_path: str | None = relpath if source == "warmup" else pref_item.get("bound_api_path")
+    bound_api_path: str | None = pref_item.get("bound_api_path") if source == "comfy" else None
+
+    if target_api_path:
+        cached = await asyncio.to_thread(
+            native_workflow_prefs.get_cached_api_doc,
+            repo,
+            owner_id,
+            target_api_path,
+            drive_account_id=drive_account_id,
+        )
+        if cached and isinstance(cached.get("api_graph"), dict):
+            return cached["api_graph"], "local_cache", drive_account_id, pref_item, bound_api_path
+
+        try:
+            wf, origin, resolved_acc = await _load_workflow_doc_for_create(
+                request, repo, owner_id, source="warmup", path=target_api_path, account_id=account_id
+            )
+            drive_account_id = resolved_acc or drive_account_id
+            api_graph = _extract_pure_api_graph(wf)
+            if api_graph is not None:
+                await asyncio.to_thread(
+                    native_workflow_prefs.upsert_cached_api_doc,
+                    repo,
+                    owner_id,
+                    target_api_path,
+                    api_graph,
+                    modified_at=time.time(),
+                    drive_account_id=drive_account_id,
+                )
+                return api_graph, origin, drive_account_id, pref_item, bound_api_path
+        except APIError:
+            if source == "warmup":
+                raise
+            # Bound warmup file missing on Drive — fall through to inspect canvas doc itself
+
+    # Fallback: read the workflow file directly (for unbound canvas workflows that may contain embedded prompt)
+    wf, origin, resolved_acc = await _load_workflow_doc_for_create(
+        request, repo, owner_id, source=source, path=relpath, account_id=account_id
+    )
+    drive_account_id = resolved_acc or drive_account_id
+    api_graph = _extract_pure_api_graph(wf)
+    return api_graph, origin, drive_account_id, pref_item, bound_api_path
+
+
 @router.get("/create/schema")
 async def get_native_create_schema(
     request: Request,
@@ -1839,8 +2301,6 @@ async def get_native_create_schema(
     account_id: str | None = Query(default=None),
     user=Depends(current_user),
 ):
-    from .gpu.model_dependencies import _is_api_prompt_graph, _is_visual_workflow
-
     if source not in {"comfy", "warmup"}:
         raise APIError("WORKSPACE_INVALID_SOURCE", "快捷创作仅支持 comfy 或 warmup 目录中的工作流", 422)
     if account_id is not None and (not account_id.strip() or len(account_id) > 128):
@@ -1848,25 +2308,51 @@ async def get_native_create_schema(
 
     repo = request.app.state.repo
     relpath = native_workspace._validate_workflow_relpath(path)
-    wf, source_origin, drive_account_id = await _load_workflow_doc_for_create(
+    api_graph, source_origin, drive_account_id, pref_item, bound_api_path = await _load_executable_api_for_workflow(
         request, repo, user["id"], source=source, path=relpath, account_id=account_id
     )
-
-    prefs = await asyncio.to_thread(native_workflow_prefs.load_prefs, repo, user["id"], drive_account_id)
-    pref_key = native_workflow_prefs.workflow_key(source, relpath)
-    pref_item = prefs["items"].get(pref_key) or {}
     custom_fields = list(pref_item.get("form_fields") or [])
     fixed_prompts = pref_item.get("fixed_prompts")
     presets = list(pref_item.get("presets") or [])
 
-    api_graph: dict[str, Any] | None = None
-    if _is_api_prompt_graph(wf) and not _is_visual_workflow(wf):
-        api_graph = wf
-    elif isinstance(wf.get("prompt"), dict) and _is_api_prompt_graph(wf["prompt"]):
-        api_graph = wf["prompt"]
+    bound_api_stale = False
+    canvas_captured_api_available = False
+    if source == "comfy":
+        try:
+            ws_cache = await asyncio.to_thread(
+                native_workspace._load_persisted_workspace_cache, repo, user["id"], drive_account_id
+            )
+            snap = (ws_cache or {}).get("overview_snapshot") or {}
+            for row in snap.get("workflows", {}).get("active") or []:
+                if isinstance(row, dict) and row.get("path") == relpath:
+                    cmtime = row.get("modified_at")
+                    bmtime = pref_item.get("bound_api_canvas_mtime")
+                    if isinstance(cmtime, (int, float)) and isinstance(bmtime, (int, float)) and float(cmtime) > float(bmtime) + 1.0:
+                        bound_api_stale = True
+                    fp = row.get("fingerprint") if isinstance(row.get("fingerprint"), dict) else None
+                    if fp and fp.get("digest") and pref_item.get("bound_api_canvas_digest") and fp["digest"] != pref_item["bound_api_canvas_digest"]:
+                        bound_api_stale = True
+                    break
+            cap = await asyncio.to_thread(
+                native_workflow_prefs.get_captured_canvas_api, repo, user["id"], relpath, drive_account_id=drive_account_id
+            )
+            if isinstance(cap, dict) and isinstance(cap.get("api_graph"), dict):
+                bind_ts = pref_item.get("bound_api_updated_at") or 0.0
+                if not bound_api_path or float(cap.get("captured_at") or 0.0) > float(bind_ts) + 0.5:
+                    canvas_captured_api_available = True
+        except Exception:
+            pass
 
     if api_graph is None:
-        node_count = len(wf.get("nodes")) if isinstance(wf.get("nodes"), list) else 0
+        node_count = 0
+        try:
+            wf_doc, _, _ = await _load_workflow_doc_for_create(
+                request, repo, user["id"], source=source, path=relpath, account_id=account_id
+            )
+            if isinstance(wf_doc.get("nodes"), list):
+                node_count = len(wf_doc["nodes"])
+        except Exception:
+            pass
         paired_api_workflow: dict[str, str] | None = None
         if source == "comfy":
             try:
@@ -1891,7 +2377,10 @@ async def get_native_create_schema(
                 "path": relpath,
                 "source_origin": source_origin,
                 "node_count": node_count,
-                "reason": "该工作流目前只有可视化画布（UI JSON），缺少 API Prompt 执行结构。请在原生 ComfyUI 画布中开启 Dev Mode →「Save (API Format)」并导入至预热目录（warmup），或直接从出图 PNG 导入 API 工作流。",
+                "bound_api_path": bound_api_path,
+                "bound_api_stale": False,
+                "canvas_captured_api_available": canvas_captured_api_available,
+                "reason": "该画布工作流尚未绑定可执行 API 工作流。你可以点击「绑定 API」上传 Save (API Format) JSON、拖入出图 PNG，或在原生 ComfyUI 画布中运行一次后一键同步。",
                 "paired_api_workflow": paired_api_workflow,
                 "fields": [],
                 "available_inputs": [],
@@ -1955,6 +2444,9 @@ async def get_native_create_schema(
             "source": source,
             "path": relpath,
             "source_origin": source_origin,
+            "bound_api_path": bound_api_path,
+            "bound_api_stale": bound_api_stale,
+            "canvas_captured_api_available": canvas_captured_api_available,
             "node_count": extracted["node_count"],
             "fields": extracted["fields"],
             "available_inputs": extracted["available_inputs"],
@@ -2043,9 +2535,7 @@ async def upload_native_create_image(request: Request, user=Depends(current_user
 
 @router.post("/create/submit", status_code=201)
 async def submit_native_create(body: dict, request: Request, user=Depends(current_user)):
-    """Patch an API-format Native workflow with form values and submit 1..4 prompts to live ComfyUI."""
-    from .gpu.model_dependencies import _is_api_prompt_graph, _is_visual_workflow
-
+    """Patch an API-format Native workflow (or canvas workflow's bound API) and submit 1..20 prompts to live ComfyUI."""
     if not isinstance(body, dict):
         raise APIError("VALIDATION_ERROR", "请求体格式无效", 422)
     source = str(body.get("source") or "warmup").strip()
@@ -2064,25 +2554,28 @@ async def submit_native_create(body: dict, request: Request, user=Depends(curren
 
     repo = request.app.state.repo
     lease = await asyncio.to_thread(_require_ready_native_lease, repo, user["id"])
-    wf, _origin, drive_account_id = await _load_workflow_doc_for_create(
+    api_graph, _origin, _drive_account_id, pref_item, _bound_path = await _load_executable_api_for_workflow(
         request, repo, user["id"], source=source, path=relpath, account_id=account_id
     )
-
-    api_graph: dict[str, Any] | None = None
-    if _is_api_prompt_graph(wf) and not _is_visual_workflow(wf):
-        api_graph = wf
-    elif isinstance(wf.get("prompt"), dict) and _is_api_prompt_graph(wf["prompt"]):
-        api_graph = wf["prompt"]
     if api_graph is None:
-        raise APIError("WORKFLOW_NOT_API_FORMAT", "该工作流不是可执行 API 格式，无法直接通过表单提交", 422)
+        raise APIError("WORKFLOW_NOT_API_FORMAT", "该工作流尚未绑定可执行 API 格式，无法直接通过表单提交", 422)
 
-    prefs = await asyncio.to_thread(native_workflow_prefs.load_prefs, repo, user["id"], drive_account_id)
     pref_key = native_workflow_prefs.workflow_key(source, relpath)
-    custom_fields = list((prefs["items"].get(pref_key) or {}).get("form_fields") or [])
+    wf_title = (
+        str(pref_item.get("display_name")).strip()
+        if isinstance(pref_item.get("display_name"), str) and pref_item["display_name"].strip()
+        else native_workflow_prefs.default_workflow_title(relpath)
+    )
+    custom_fields = list(pref_item.get("form_fields") or [])
     extracted = native_form.inspect_api_graph_form(api_graph, custom_fields=custom_fields)
     fields = extracted["fields"]
 
     client_id = f"studio-create-{uuid4().hex[:12]}"
+    studio_meta = {
+        "workflow_key": pref_key,
+        "workflow_title": wf_title,
+        "origin": "create",
+    }
     submitted: list[dict[str, Any]] = []
 
     write_id = uuid4().hex
@@ -2098,7 +2591,11 @@ async def submit_native_create(body: dict, request: Request, user=Depends(curren
                 resp = await client.post(
                     f"{base.rstrip('/')}/prompt",
                     headers={**auth, "Content-Type": "application/json"},
-                    json={"prompt": patched_graph, "client_id": client_id},
+                    json={
+                        "prompt": patched_graph,
+                        "client_id": client_id,
+                        "extra_data": {"extra_pnginfo": {"studio_meta": studio_meta}},
+                    },
                     timeout=30.0,
                 )
                 if resp.status_code >= 400:
@@ -2120,6 +2617,15 @@ async def submit_native_create(body: dict, request: Request, user=Depends(curren
                 prompt_id = str(res_json.get("prompt_id") or "")
                 if not prompt_id:
                     raise APIError("NATIVE_PROMPT_FAILED", "原生 ComfyUI 未返回有效的 prompt_id", 502)
+                await asyncio.to_thread(
+                    native_output_attribution.record_prompt_attribution,
+                    repo.store,
+                    user["id"],
+                    prompt_id,
+                    workflow_key=pref_key,
+                    workflow_title=wf_title,
+                    origin="create",
+                )
                 submitted.append({
                     "prompt_id": prompt_id,
                     "number": res_json.get("number"),
@@ -2264,6 +2770,20 @@ async def get_native_create_status(
                         })
 
             state = "failed" if status_str == "error" else ("completed" if (completed_flag or outputs) else "running")
+            if outputs:
+                output_pairs = [
+                    (str(o.get("subfolder") or ""), str(o.get("filename") or ""))
+                    for o in outputs
+                    if o.get("type") == "output" and o.get("filename")
+                ]
+                if output_pairs:
+                    await asyncio.to_thread(
+                        native_output_attribution.record_prompt_outputs,
+                        repo.store,
+                        user["id"],
+                        pid,
+                        output_pairs,
+                    )
             items_out[pid] = {
                 "state": state,
                 "queue_position": None,

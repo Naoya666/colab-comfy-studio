@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Check, CheckSquare, Cloud, CloudOff, CloudUpload, Film, Folder, Image as ImageIcon, Play, RefreshCw, Search, Star, Trash2, X } from 'lucide-react';
+import { Check, CheckSquare, Cloud, CloudOff, CloudUpload, Film, Folder, Globe, Image as ImageIcon, Play, RefreshCw, Search, Star, Trash2, Workflow, X } from 'lucide-react';
 import {
   apiMessage,
   getNativeOutputs,
   type ImgBedAssetInfo,
   type NativeOutputAsset,
+  type NativeOutputOriginFilter,
   type NativeOutputsPage,
 } from '../lib/gpu-api';
 import {
@@ -30,9 +31,18 @@ function dimsLabel(item: NativeOutputAsset): string {
   return item.size ? bytesLabel(item.size) : '';
 }
 
+function originBadgeLabel(origin?: NativeOutputAsset['origin'], apiKeyName?: string | null): string {
+  if (origin === 'create') return '创作页';
+  if (origin === 'canvas') return '画布';
+  if (origin === 'external') return apiKeyName ? `外部 API · ${apiKeyName}` : '外部 API（酒馆）';
+  return '';
+}
+
 export function NativeGalleryPanel({
   inspectedId,
   refreshToken,
+  workflowFilter: controlledWorkflowFilter,
+  onWorkflowFilterChange,
   favoriteOverrides,
   imgbedOverrides = EMPTY_IMGBED_OVERRIDES,
   deletedIds,
@@ -45,6 +55,8 @@ export function NativeGalleryPanel({
 }: {
   inspectedId?: string;
   refreshToken?: number;
+  workflowFilter?: string;
+  onWorkflowFilterChange?: (next: string) => void;
   favoriteOverrides: Record<string, boolean>;
   imgbedOverrides?: Record<string, ImgBedAssetInfo | null>;
   deletedIds: Set<string>;
@@ -58,6 +70,13 @@ export function NativeGalleryPanel({
   const [filter, setFilter] = useState<Filter>('all');
   const [query, setQuery] = useState('');
   const [subfolder, setSubfolder] = useState('');
+  const [localWorkflowFilter, setLocalWorkflowFilter] = useState('');
+  const workflowFilter = controlledWorkflowFilter !== undefined ? controlledWorkflowFilter : localWorkflowFilter;
+  const setWorkflowFilter = (next: string) => {
+    if (onWorkflowFilterChange) onWorkflowFilterChange(next);
+    else setLocalWorkflowFilter(next);
+  };
+  const [originFilter, setOriginFilter] = useState<NativeOutputOriginFilter>('all');
   const [page, setPage] = useState<NativeOutputsPage | null>(null);
   const [items, setItems] = useState<NativeOutputAsset[]>([]);
   const [loading, setLoading] = useState(false);
@@ -93,6 +112,8 @@ export function NativeGalleryPanel({
         imgbed,
         q: query,
         subfolder,
+        workflowKey: workflowFilter,
+        origin: originFilter,
       });
       if (seq !== seqRef.current) return;
       setPage(data);
@@ -105,7 +126,7 @@ export function NativeGalleryPanel({
         setLoadingMore(false);
       }
     }
-  }, [filter, query, subfolder]);
+  }, [filter, query, subfolder, workflowFilter, originFilter]);
 
   useEffect(() => {
     const timer = window.setTimeout(() => void load({ offset: 0 }), query ? 220 : 0);
@@ -354,7 +375,7 @@ export function NativeGalleryPanel({
             <Search size={17} strokeWidth={1.6} aria-hidden />
             <input
               aria-label="搜索原生作品"
-              placeholder="搜索原生作品（文件名、子目录）"
+              placeholder="搜索原生作品（文件名、子目录、来源工作流）"
               value={query}
               onChange={(e) => setQuery(e.target.value)}
             />
@@ -379,9 +400,59 @@ export function NativeGalleryPanel({
               {chip('unfavorited', '未收藏')}
               {chip('imgbed', '已上云', <Cloud size={13} strokeWidth={1.8} aria-hidden />)}
             </div>
-            {Boolean(page?.subfolders?.length) && (
-              <div className={styles.filterRight}>
-                <label className="small muted" style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+            <div className={styles.filterRight} style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
+              {Boolean(page?.workflow_counts?.length || workflowFilter) && (
+                <label className="small muted" style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                  <Workflow size={13} aria-hidden />
+                  <select
+                    aria-label="按来源工作流筛选"
+                    className={styles.miniSelect}
+                    value={workflowFilter}
+                    onChange={(e) => setWorkflowFilter(e.target.value)}
+                  >
+                    <option value="">全部工作流</option>
+                    {(page?.workflow_counts || []).map((wf) => (
+                      <option key={wf.workflow_key} value={wf.workflow_key}>
+                        {wf.workflow_title} ({wf.count})
+                      </option>
+                    ))}
+                    {workflowFilter && !(page?.workflow_counts || []).some((w) => w.workflow_key === workflowFilter) && (
+                      <option value={workflowFilter}>{workflowFilter}</option>
+                    )}
+                  </select>
+                </label>
+              )}
+
+              <label className="small muted" style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                <Globe size={13} aria-hidden />
+                <select
+                  aria-label="按生成来源筛选"
+                  className={styles.miniSelect}
+                  value={originFilter}
+                  onChange={(e) => setOriginFilter(e.target.value as NativeOutputOriginFilter)}
+                >
+                  <option value="all">全部来源</option>
+                  <option value="hide_external">
+                    隐藏外部 API（酒馆）
+                    {page?.origin_counts?.external ? ` · -${page.origin_counts.external}` : ''}
+                  </option>
+                  <option value="external">
+                    仅外部 API（酒馆）
+                    {page?.origin_counts?.external ? ` (${page.origin_counts.external})` : ''}
+                  </option>
+                  <option value="create">
+                    仅 Studio 创作页
+                    {page?.origin_counts?.create ? ` (${page.origin_counts.create})` : ''}
+                  </option>
+                  <option value="canvas">
+                    仅原生画布
+                    {page?.origin_counts?.canvas ? ` (${page.origin_counts.canvas})` : ''}
+                  </option>
+                </select>
+              </label>
+
+              {Boolean(page?.subfolders?.length) && (
+                <label className="small muted" style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
                   <Folder size={13} aria-hidden />
                   <select
                     aria-label="按子目录筛选"
@@ -395,8 +466,8 @@ export function NativeGalleryPanel({
                     ))}
                   </select>
                 </label>
-              </div>
-            )}
+              )}
+            </div>
           </div>
 
           {loading && !visible.length ? (
@@ -479,7 +550,13 @@ export function NativeGalleryPanel({
                     <div className={styles.tileMeta}>
                       <div>
                         <strong title={asset.path}>{asset.filename}</strong>
-                        <small className="muted">{asset.subfolder || 'output/'}</small>
+                        <small className="muted" title={asset.workflow_key || asset.path}>
+                          {[
+                            asset.workflow_title || null,
+                            originBadgeLabel(asset.origin, asset.api_key_name) || null,
+                            (!asset.workflow_title && !asset.origin) ? (asset.subfolder || 'output/') : null,
+                          ].filter(Boolean).join(' · ')}
+                        </small>
                       </div>
                       <span className={styles.tileMetaActions}>
                         {!isVideo && (

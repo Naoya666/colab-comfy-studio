@@ -80,6 +80,7 @@ import { mergeJsonPrompt, parseJsonPrompt } from '../lib/json-prompt';
 import { extractClipboardFiles, isCoveredByOtherModal } from '../lib/clipboard-paste';
 import type { WorkspaceOverview, WorkspaceWorkflowItem } from '../lib/native-workspace';
 import {
+  bindNativeWorkflowApi,
   getNativeWorkspaceOverview,
   nativeCoverInitial,
   nativeCoverTone,
@@ -366,32 +367,34 @@ export function NativeCreatePage({
 
   const allSelectableWorkflows = useMemo<WorkspaceWorkflowItem[]>(() => {
     if (!overview?.workflows) return [];
-    return [
-      ...(overview.workflows.warmup || []),
-      ...(overview.workflows.active || []),
-    ].filter((w) => !w.hidden);
+    const active = overview.workflows.active || [];
+    const standaloneWarmups = (overview.workflows.warmup || []).filter((w) => !w.bound_to_canvas_path);
+    return [...active, ...standaloneWarmups].filter((w) => !w.hidden);
   }, [overview]);
 
-  // Quick-switch strip: prioritize favorites + warmup API workflows
+  const isWfRunnable = (w: WorkspaceWorkflowItem) =>
+    w.source === 'warmup' || Boolean(w.bound_api_exists) || Boolean(w.api_runnable);
+
+  // Quick-switch strip: prioritize favorites + runnable workflows (bound canvas or pure API)
   const quickSwitchWorkflows = useMemo<WorkspaceWorkflowItem[]>(() => {
     return [...allSelectableWorkflows]
       .sort((a, b) => {
         const favDiff = (b.favorite ? 1 : 0) - (a.favorite ? 1 : 0);
         if (favDiff !== 0) return favDiff;
-        const srcDiff = (a.source === 'warmup' ? 0 : 1) - (b.source === 'warmup' ? 0 : 1);
-        if (srcDiff !== 0) return srcDiff;
+        const runDiff = (isWfRunnable(a) ? 0 : 1) - (isWfRunnable(b) ? 0 : 1);
+        if (runDiff !== 0) return runDiff;
         return (b.last_prepared_at || 0) - (a.last_prepared_at || 0)
           || nativeWorkflowTitle(a).localeCompare(nativeWorkflowTitle(b));
       })
       .slice(0, 8);
   }, [allSelectableWorkflows]);
 
-  // Auto-pick first warmup workflow if nothing selected yet
+  // Auto-pick first runnable workflow if nothing selected yet
   useEffect(() => {
     if (selectedRef || !allSelectableWorkflows.length) return;
-    const firstFavWarmup = allSelectableWorkflows.find((w) => w.source === 'warmup' && w.favorite);
-    const firstWarmup = allSelectableWorkflows.find((w) => w.source === 'warmup');
-    const chosen = firstFavWarmup || firstWarmup || allSelectableWorkflows[0];
+    const firstFavRunnable = allSelectableWorkflows.find((w) => isWfRunnable(w) && w.favorite);
+    const firstRunnable = allSelectableWorkflows.find((w) => isWfRunnable(w));
+    const chosen = firstFavRunnable || firstRunnable || allSelectableWorkflows[0];
     if (chosen && (chosen.source === 'warmup' || chosen.source === 'comfy')) {
       setSelectedRef({ source: chosen.source, path: chosen.path });
     }
@@ -1265,7 +1268,7 @@ export function NativeCreatePage({
                       type="button"
                       className={orgStyles.quickPill}
                       data-active={active}
-                      title={`${title}（${wf.source === 'warmup' ? '预热 API' : '画布目录'}）`}
+                      title={`${title}（${wf.source === 'warmup' ? '纯 API' : wf.bound_api_exists ? 'API 已就绪' : '仅画布'}）`}
                       onClick={() => {
                         if (wf.source === 'warmup' || wf.source === 'comfy') {
                           setSelectedRef({ source: wf.source, path: wf.path });
@@ -1302,30 +1305,91 @@ export function NativeCreatePage({
               </div>
             )}
 
+            {schema && schema.runnable && selectedRef?.source === 'comfy' && (schema.bound_api_stale || schema.canvas_captured_api_available) && (
+              <div className="status" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+                <span className="small">
+                  {schema.canvas_captured_api_available
+                    ? '检测到你在原生 ComfyUI 画布运行了新版工作流，可一键同步为最新绑定 API。'
+                    : '该画布工作流近期有修改，绑定的 API 可能不是最新版本。'}
+                </span>
+                <div className="actions" style={{ gap: 6 }}>
+                  {schema.canvas_captured_api_available && (
+                    <button
+                      type="button"
+                      className="button small"
+                      onClick={() => {
+                        void bindNativeWorkflowApi({ canvas_path: selectedRef.path, use_captured: true })
+                          .then(() => {
+                            onToast('已同步画布最新运行的 API 工作流', 'success');
+                            void loadOverview(true);
+                            void fetchSchema(selectedRef);
+                          })
+                          .catch((cause) => onToast(apiMessage(cause), 'error'));
+                      }}
+                    >
+                      <RefreshCw size={13} aria-hidden />一键同步新 API
+                    </button>
+                  )}
+                  <button type="button" className="button secondary small" onClick={onOpenWorkflows}>
+                    管理绑定
+                  </button>
+                </div>
+              </div>
+            )}
+
             {schema && !schema.runnable && (
               <div className="status" style={{ display: 'grid', gap: 8 }}>
                 <span className="small">{schema.reason}</span>
                 <div className="actions" style={{ gap: 6, flexWrap: 'wrap' }}>
-                  {schema.paired_api_workflow && (
+                  {selectedRef?.source === 'comfy' && schema.canvas_captured_api_available && (
                     <button
                       type="button"
                       className="button small"
-                      onClick={() => setSelectedRef(schema.paired_api_workflow!)}
+                      onClick={() => {
+                        void bindNativeWorkflowApi({ canvas_path: selectedRef.path, use_captured: true })
+                          .then(() => {
+                            onToast('已将画布最近运行捕获的 API 绑定到此工作流', 'success');
+                            void loadOverview(true);
+                            void fetchSchema(selectedRef);
+                          })
+                          .catch((cause) => onToast(apiMessage(cause), 'error'));
+                      }}
                     >
                       <Sparkles size={13} aria-hidden />
-                      一键切换到对应 API 版本
+                      一键同步画布捕获的 API
+                    </button>
+                  )}
+                  {selectedRef?.source === 'comfy' && schema.paired_api_workflow && (
+                    <button
+                      type="button"
+                      className="button small"
+                      onClick={() => {
+                        void bindNativeWorkflowApi({
+                          canvas_path: selectedRef.path,
+                          warmup_path: schema.paired_api_workflow!.path,
+                        })
+                          .then(() => {
+                            onToast(`已将同名 API「${schema.paired_api_workflow!.path}」绑定到此画布`, 'success');
+                            void loadOverview(true);
+                            void fetchSchema(selectedRef);
+                          })
+                          .catch((cause) => onToast(apiMessage(cause), 'error'));
+                      }}
+                    >
+                      <Sparkles size={13} aria-hidden />
+                      一键绑定同名 API 并创作
                     </button>
                   )}
                   <button
                     type="button"
-                    className={`button small ${schema.paired_api_workflow ? 'secondary' : ''}`}
+                    className={`button small ${schema.paired_api_workflow || schema.canvas_captured_api_available ? 'secondary' : ''}`}
                     onClick={onOpenNative}
                   >
                     <ExternalLink size={13} aria-hidden />
-                    打开画布导出 API
+                    打开画布运行/导出
                   </button>
                   <button type="button" className="button secondary small" onClick={onOpenWorkflows}>
-                    前往「资产 → 工作流」导入 API JSON / PNG
+                    前往「资产 → 工作流」绑定 API
                   </button>
                 </div>
               </div>

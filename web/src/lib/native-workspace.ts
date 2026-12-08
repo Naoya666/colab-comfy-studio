@@ -21,6 +21,17 @@ export type WorkspaceWorkflowItem = {
   description?: string | null;
   cover_asset_id?: string | null;
   llm_prompt_notes?: string | null;
+  bound_api_path?: string | null;
+  bound_api_exists?: boolean;
+  bound_api_stale?: boolean;
+  bound_api_node_count?: number | null;
+  bound_api_updated_at?: number | null;
+  bound_api_fingerprint?: string | null;
+  bound_to_canvas_path?: string | null;
+  api_runnable?: boolean;
+  api_fingerprint?: string | null;
+  canvas_captured_api_available?: boolean;
+  canvas_captured_api_at?: number | null;
 };
 
 export type WorkspacePluginCategory =
