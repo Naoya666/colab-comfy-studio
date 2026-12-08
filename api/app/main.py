@@ -59,6 +59,9 @@ from .imgbed_routes import router as imgbed_router
 from .instance_routes import router as instance_router
 from .job_history import job_timing_details
 from .job_schemas import JobInput, ReusePreviewInput
+from .llm_routes import llm_router
+from .llm_routes import settings_router as llm_settings_router
+from .llm_runner import reconcile_llm_on_startup
 from .model_library_routes import router as model_library_router
 from .native_outputs_routes import router as native_outputs_router
 from .native_proxy import NativeHostMiddleware
@@ -111,6 +114,7 @@ async def lifespan(app):
     )
     settings.data_dir.mkdir(parents=True, exist_ok=True)
     sweep_stages(app.state.store)
+    reconcile_llm_on_startup(app.state.store)
     from .gpu import native_relay, native_ssh
     from .port_listeners import PortListenerManager
 
@@ -1538,6 +1542,8 @@ app.include_router(telegram_router)
 app.include_router(imgbed_router)
 app.include_router(assets_router)
 app.include_router(prompt_library_router)
+app.include_router(llm_settings_router)
+app.include_router(llm_router)
 
 
 @app.exception_handler(GoogleAuthStateError)

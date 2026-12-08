@@ -1,6 +1,6 @@
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  ArrowUpRight, ChevronLeft, ChevronRight, Cloud, CloudDownload, Copy, Download, FileCode2, FolderInput, Image as ImageIcon, Maximize2, Minimize2, RotateCcw, Star, Trash2, ZoomIn, ZoomOut,
+  ArrowUpRight, ChevronLeft, ChevronRight, Cloud, CloudDownload, Copy, Download, FileCode2, FolderInput, Image as ImageIcon, Maximize2, Minimize2, RotateCcw, Sparkles, Star, Trash2, ZoomIn, ZoomOut,
 } from 'lucide-react';
 import {
   apiMessage, assetUrl, fetchNativeOutputBytes, pullAssetFromImgBedToLocal,
@@ -71,6 +71,7 @@ export function GalleryViewer({
   onUseStudioAsReference,
   onUseStudioForUpscale,
   onUseStudioForReverse,
+  onSendStudioToLlmAssistant,
   activePresetName,
   onSetStudioAsPresetCover,
   onSetStudioAsWorkflowCover,
@@ -111,6 +112,7 @@ export function GalleryViewer({
   onUseStudioAsReference: (asset: GalleryAsset) => void;
   onUseStudioForUpscale?: (asset: GalleryAsset) => void;
   onUseStudioForReverse?: (asset: GalleryAsset) => void;
+  onSendStudioToLlmAssistant?: (asset: GalleryAsset) => void;
   activePresetName?: string;
   onSetStudioAsPresetCover?: (asset: GalleryAsset) => void;
   onSetStudioAsWorkflowCover?: (asset: GalleryAsset, workflowKey: string) => void;
@@ -962,6 +964,18 @@ export function GalleryViewer({
               >
                 <ImageIcon size={14} strokeWidth={1.6} aria-hidden />
                 设为工作流封面
+              </button>
+            )}
+            {isImage && onSendStudioToLlmAssistant && (
+              <button
+                className="button secondary small"
+                type="button"
+                disabled={studioOffloaded}
+                title={studioOffloaded ? '本地原图已清理，请先从图床拉回本地' : '附带此图打开 AI 提示词助手'}
+                onClick={() => onSendStudioToLlmAssistant(item.asset)}
+              >
+                <Sparkles size={14} strokeWidth={1.6} aria-hidden />
+                发给提示词助手
               </button>
             )}
             {isImage && (

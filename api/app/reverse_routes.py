@@ -45,13 +45,21 @@ from .gpu.reverse_models import (
     reverse_model_keys,
 )
 from .gpu.specs import compare_specs, gpu_spec_order_settings, spec_key
-from .integrations import hf_wd_tagger
+from .integrations import hf_wd_tagger, openai_compat
+from .llm_image_prep import REVERSE_MAX_EDGE
+from .llm_presets import get_preset
 from .presenters import public_job
 from .reverse_hf_runner import (
     HfSpaceQueueFullError,
     launch_hf_space_job,
     release_hf_space_slot,
     reserve_hf_space_slot,
+)
+from .reverse_llm_runner import (
+    LlmReverseQueueFullError,
+    launch_llm_reverse_job,
+    release_llm_reverse_slot,
+    reserve_llm_reverse_slot,
 )
 from .reverse_stage import (
     bind_stage,
@@ -68,8 +76,9 @@ from .storage import asset_path
 router = APIRouter(prefix="/api/gpu/reverse", tags=["image reversal"])
 hf_settings_router = APIRouter(prefix="/api/settings/reverse-hf-space", tags=["image reversal"])
 Id = Annotated[str, Field(min_length=1, max_length=128)]
-Provider = Literal["mock", "colab", "hf_space"]
+Provider = Literal["mock", "colab", "hf_space", "llm_api"]
 HF_SPACE_SPEC = {"variant": "VARIANT_CLOUD", "accelerator": "HF_SPACE", "shape": "SHAPE_STANDARD"}
+LLM_API_SPEC = {"variant": "VARIANT_CLOUD", "accelerator": "LLM_API", "shape": "SHAPE_STANDARD"}
 
 
 class ReverseSelection(BaseModel):
@@ -84,12 +93,17 @@ class ReverseSelection(BaseModel):
     lifecycle: Literal["save", "smart", "retain"] = "smart"
     retain_idle_minutes: int = Field(default=15, ge=1)
     max_runtime_minutes: int = Field(default=15, ge=1)
+    llm_provider_id: Id | None = None
+    llm_preset_id: Id | None = None
+    expected_provider_version: int | None = None
+    expected_target: Annotated[str, Field(min_length=1, max_length=512)] | None = None
+    expected_model: Annotated[str, Field(min_length=1, max_length=160)] | None = None
 
 
 class ReverseJob(ReverseSelection):
     project_id: Id
     staged_image_id: uuid.UUID
-    target_mode: Literal["create_new", "reuse_instance", "hf_space"]
+    target_mode: Literal["create_new", "reuse_instance", "hf_space", "llm_api"]
     target_instance_id: Id | None = None
     expected_space_url: Annotated[str, Field(min_length=1, max_length=512)] | None = None
     confirm_lifetime_shortening: bool = False
@@ -409,7 +423,7 @@ def catalog(request: Request, provider: Provider = "mock", account_id: Id | None
             user=Depends(current_user), store=Depends(get_store)):
     repo = Repository(store)
     specs, error = [], None
-    if provider != "hf_space":
+    if provider not in {"hf_space", "llm_api"}:
         try:
             available = _specs(
                 repo,
@@ -444,9 +458,20 @@ def catalog(request: Request, provider: Provider = "mock", account_id: Id | None
                ("label", "family", "engine", "min_compute", "min_vram_gb", "output_styles")}}
               for key, model in MODELS.items()]
     hf_space_cfg = hf_wd_tagger.get_public_config(store, user["id"])
-    return ok({"models": models, "specs": specs, "spec_error": error, "hf_space": hf_space_cfg, "defaults": {
-        "lifecycle": "smart", "retain_idle_minutes": 15, "max_runtime_minutes": 15, "wd14": WD14_DEFAULTS,
-    }}, request)
+    llm_vision_providers = openai_compat.list_enabled_vision_providers(store, user["id"])
+    llm_defaults = openai_compat.get_llm_defaults(store, user["id"])
+    return ok({
+        "models": models,
+        "specs": specs,
+        "spec_error": error,
+        "hf_space": hf_space_cfg,
+        "llm_vision_providers": llm_vision_providers,
+        "llm_defaults": llm_defaults,
+        "llm_reverse_max_edge": REVERSE_MAX_EDGE,
+        "defaults": {
+            "lifecycle": "smart", "retain_idle_minutes": 15, "max_runtime_minutes": 15, "wd14": WD14_DEFAULTS,
+        },
+    }, request)
 
 
 async def _limited_body(request, limit):
@@ -543,6 +568,40 @@ def preview(body: ReverseSelection, request: Request, user=Depends(current_user)
                 reason_code="REVERSE_HF_SPACE_WD14_ONLY",
             )
         return ok({"create_new": cloud_option, "reusable_instances": []}, request)
+
+    if body.provider == "llm_api":
+        llm_defaults = openai_compat.get_llm_defaults(store, owner)
+        target_pid = body.llm_provider_id or llm_defaults.get("default_vision_provider_id")
+        prov = store.get("llm_providers", target_pid, owner) if target_pid else None
+        supported_model = body.model_key == "llm-api-vision" and tag_model is None
+        prov_ok = bool(prov and prov.get("state") == "enabled" and prov.get("supports_vision") and str(prov.get("model") or "").strip())
+        edge_cfg = int(llm_defaults.get("image_max_edge") if llm_defaults.get("image_max_edge") is not None else 1536)
+        effective_edge = REVERSE_MAX_EDGE if edge_cfg == 0 else min(edge_cfg, REVERSE_MAX_EDGE)
+        llm_option: dict[str, Any] = {
+            "target_mode": "llm_api",
+            "selectable": bool(supported_model and prov_ok),
+            "instance_pool": "llm_api",
+            "effective_spec": LLM_API_SPEC,
+            "hourly_rate": 0.0,
+            "llm_provider_id": prov["id"] if prov_ok else None,
+            "llm_provider_version": int(prov.get("version") or 0) if prov_ok else None,
+            "llm_provider_name": str(prov.get("name") or "") if prov_ok else None,
+            "llm_canonical_target": str(prov.get("canonical_target") or "") if prov_ok else None,
+            "llm_model": str(prov.get("model") or "") if prov_ok else None,
+            "effective_max_edge": effective_edge,
+            "warning": f"图片将发送至所选外部 LLM 视觉 API 推理（反推输入最高 {REVERSE_MAX_EDGE}px，免 GPU / 零 CU）",
+        }
+        if not supported_model:
+            llm_option.update(
+                reason="LLM 视觉 API 反推仅支持虚拟模型 llm-api-vision（不支持双模型拼接）",
+                reason_code="REVERSE_LLM_MODEL_ONLY",
+            )
+        elif not prov_ok:
+            llm_option.update(
+                reason="尚未配置或启用支持视觉能力的 LLM 渠道，请先前往设置 → 通知与外部服务添加视觉渠道",
+                reason_code="LLM_VISION_PROVIDER_REQUIRED",
+            )
+        return ok({"create_new": llm_option, "reusable_instances": []}, request)
 
     create = {"target_mode": "create_new", "selectable": False, "instance_pool": POOL_CREATION,
               "effective_spec": body.compute_spec, "lifecycle": body.lifecycle,
@@ -831,8 +890,185 @@ def _submit_locked(payload: dict, request: Request, idempotency_key: str, user: 
             if not launched:
                 release_hf_space_slot(job_id)
 
-    if body.target_mode == "hf_space":
-        raise APIError("REVERSE_TARGET_INVALID", "仅云端免费模式可使用 hf_space 目标", 422)
+    if body.provider == "llm_api":
+        if body.model_key != "llm-api-vision" or tag_model is not None:
+            raise APIError("REVERSE_LLM_MODEL_ONLY", "LLM 视觉 API 反推仅支持模型 llm-api-vision 且不支持附加标签模型", 422)
+        if body.target_mode != "llm_api" or body.target_instance_id is not None:
+            raise APIError("REVERSE_TARGET_INVALID", "LLM 视觉 API 反推必须使用 llm_api 目标模式", 422)
+
+        binding, schema = _workflow_prompt(store, user, body)
+        llm_defaults = openai_compat.get_llm_defaults(store, owner)
+        provider_id = body.llm_provider_id or llm_defaults.get("default_vision_provider_id")
+        if not provider_id:
+            raise APIError("LLM_VISION_PROVIDER_REQUIRED", "请选择或配置默认支持视觉能力的 LLM 渠道", 422)
+        prov = store.get("llm_providers", provider_id, owner)
+        if not prov or prov.get("state") != "enabled" or not prov.get("supports_vision"):
+            raise APIError("LLM_VISION_PROVIDER_UNAVAILABLE", "所选视觉渠道不存在、已停用或未启用视觉能力", 409)
+        llm_model = str(prov.get("model") or "").strip()
+        if not llm_model:
+            raise APIError("LLM_MODEL_REQUIRED", "所选视觉渠道未配置模型名称", 422)
+
+        if body.expected_provider_version is not None and int(body.expected_provider_version) != int(prov.get("version") or 0):
+            raise APIError("LLM_PROVIDER_CHANGED", "视觉渠道配置版本已变更，请刷新确认后重新提交", 409)
+        if body.expected_target is not None and body.expected_target != str(prov.get("canonical_target") or ""):
+            raise APIError("LLM_PROVIDER_CHANGED", "视觉渠道目标地址已变更，请刷新确认后重新提交", 409)
+        if body.expected_model is not None and body.expected_model != llm_model:
+            raise APIError("LLM_PROVIDER_CHANGED", "视觉渠道模型已变更，请刷新确认后重新提交", 409)
+
+        preset_id = body.llm_preset_id or llm_defaults.get("default_reverse_preset_id") or "builtin:reverse_default"
+        preset = get_preset(store, owner, preset_id)
+        if preset.get("scope") != "reverse":
+            raise APIError("LLM_PRESET_SCOPE_INVALID", "所选预设不属于视觉反推作用域", 422)
+
+        job_id = str(uuid.uuid4())
+        try:
+            reserved_cancel = reserve_llm_reverse_slot(job_id, store=store)
+        except LlmReverseQueueFullError as exc:
+            raise APIError(exc.code, exc.message, exc.status_code) from exc
+
+        launched = False
+        try:
+            reverse_request = {
+                "model_key": body.model_key,
+                "model_label": model["label"],
+                "tag_model_key": None,
+                "tag_model_label": None,
+                "output_style": body.output_style,
+                "workflow_binding": binding,
+                "extra_instruction": body.extra_instruction,
+                "target_mode": "llm_api",
+                "target_instance_id": None,
+                "requested_spec_intent": LLM_API_SPEC,
+                "effective_spec": LLM_API_SPEC,
+                "borrowed_native": False,
+                "llm_provider_id": prov["id"],
+                "llm_provider_version": int(prov.get("version") or 0),
+                "llm_provider_name": str(prov.get("name") or ""),
+                "llm_canonical_target": str(prov.get("canonical_target") or ""),
+                "llm_model": llm_model,
+                "llm_preset_id": preset["id"],
+                "llm_preset_name": str(preset.get("name") or ""),
+            }
+            admitted = {
+                "provider": "llm_api",
+                "project_id": body.project_id,
+                "job_kind": "image_reverse",
+                "workflow_key": "tool/image-reverse",
+                "workflow_version": "1.0.0",
+                "model_id": body.model_key,
+                "execution_policy": {"provider": "llm_api", "reuse_action": "llm_api"},
+                "account_id": None,
+                "requested_account_id": None,
+                "auto_select_account": False,
+                "max_runtime_minutes": 5,
+                "instance_pool": "llm_api",
+                "requested_spec": LLM_API_SPEC,
+                "initial_requested_spec": LLM_API_SPEC,
+                "reverse_stage_id": str(body.staged_image_id),
+                "reverse_request": reverse_request,
+                "reverse_queue_deadline": time.time() + 600,
+                "generation_timeouts": False,
+                "unit_rate": 0.0,
+                "estimated_units": 0.0,
+                "actual_units": 0.0,
+                "cu_accounting_mode": "external_free",
+                "snapshot": {"image_reverse": True, "llm_api": True, "schema_spec": schema},
+            }
+            created = False
+            try:
+                def before_insert_llm(session, row):
+                    bind_stage(session, row, str(body.staged_image_id))
+
+                job, created = repo.create_job(
+                    owner,
+                    {"kind": "image_reverse", "project_id": body.project_id},
+                    idempotency_key,
+                    admitted=admitted,
+                    record_id=job_id,
+                    before_insert=before_insert_llm,
+                    request_hash=digest(raw),
+                )
+            except APIError:
+                existing = _existing(repo, owner, idempotency_key, raw)
+                if not existing:
+                    raise
+                job = existing
+            except ValueError as exc:
+                raise APIError("IDEMPOTENCY_CONFLICT", "相同幂等键不能用于不同参数", 409) from exc
+
+            if created:
+                thumb_written = False
+                try:
+                    persist_job_thumbnail(owner, job["id"], str(body.staged_image_id))
+                    thumb_written = True
+                    req_data = dict(job.get("reverse_request") or {})
+                    summary = dict(req_data.get("source_summary") or {})
+                    summary["has_thumbnail"] = True
+                    req_data["source_summary"] = summary
+                    job = repo.update("jobs", job["id"], {"reverse_request": req_data}, owner)
+                except Exception as exc:
+                    logging.getLogger(__name__).warning(
+                        "reverse thumbnail persist failed for llm_api job %s (%s)", job["id"], type(exc).__name__,
+                    )
+                    if thumb_written:
+                        with contextlib.suppress(OSError):
+                            delete_job_thumbnail(owner, job["id"])
+                now = time.time()
+                try:
+                    job = repo.transition_job(
+                        job["id"],
+                        owner,
+                        "running",
+                        "LLM 视觉反推已启动",
+                        {
+                            "stage": "reverse_infer",
+                            "stage_started": now,
+                            "execution_started_at": now,
+                            "task_deadline_epoch": now + 300,
+                            "stage_progress": 5.0,
+                            "stage_detail": f"正在连接 {prov.get('name') or llm_model}…",
+                        },
+                        now,
+                        expected_state="queued",
+                    )
+                    launch_llm_reverse_job(store, owner, job["id"], cancel_event=reserved_cancel)
+                    launched = True
+                except Exception:
+                    try:
+                        _rollback_unlaunched_hf_job(store, owner, job["id"], str(body.staged_image_id))
+                    except Exception:
+                        logging.getLogger(__name__).exception(
+                            "Failed to rollback unlaunched llm_api job %s; marking failed", job["id"],
+                        )
+                        fail_now = time.time()
+                        for expected in ("running", "queued"):
+                            with contextlib.suppress(Exception):
+                                repo.transition_job(
+                                    job["id"],
+                                    owner,
+                                    "failed",
+                                    "LLM 视觉反推启动失败",
+                                    {
+                                        "error_code": "LLM_REVERSE_LAUNCH_FAILED",
+                                        "error_message": "LLM 视觉反推启动失败，请重试",
+                                        "stage_progress": None,
+                                        "stage_detail": None,
+                                        "execution_ended_at": fail_now,
+                                        "actual_units": 0.0,
+                                    },
+                                    fail_now,
+                                    expected_state=expected,
+                                )
+                        with contextlib.suppress(Exception):
+                            delete_stage(store, owner, str(body.staged_image_id), job_id=job["id"])
+                    raise
+            return ok(public_job(job), request, 202)
+        finally:
+            if not launched:
+                release_llm_reverse_slot(job_id)
+
+    if body.target_mode in {"hf_space", "llm_api"}:
+        raise APIError("REVERSE_TARGET_INVALID", f"当前 provider 不支持 {body.target_mode} 目标模式", 422)
     requested = _compute_intent(body.compute_spec)
     binding, schema = _workflow_prompt(store, user, body)
     reuse = body.target_mode == "reuse_instance"

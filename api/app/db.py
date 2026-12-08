@@ -76,6 +76,26 @@ CreationApiKeyRow = _entity("CreationApiKeyRow", "creation_api_keys")
 NativeApiKeyRow = _entity("NativeApiKeyRow", "native_api_keys")
 NativeApiPromptRow = _entity("NativeApiPromptRow", "native_api_prompts")
 ReverseStageRow = _entity("ReverseStageRow", "reverse_stages")
+LlmProviderRow = _entity("LlmProviderRow", "llm_providers")
+LlmPresetRow = _entity("LlmPresetRow", "llm_presets")
+LlmStageRow = _entity("LlmStageRow", "llm_stages")
+
+
+class LlmGenerationRow(CommonMixin, Base):
+    __tablename__ = "llm_generations"
+    idempotency_key: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    __table_args__ = (
+        Index("ix_llm_generations_owner_created", "owner_id", "created_at"),
+        Index("ix_llm_generations_owner_project_created", "owner_id", "project_id", "created_at"),
+        Index(
+            "uq_llm_generations_owner_idempotency",
+            "owner_id",
+            "idempotency_key",
+            unique=True,
+            sqlite_where=text("idempotency_key IS NOT NULL"),
+            postgresql_where=text("idempotency_key IS NOT NULL"),
+        ),
+    )
 
 
 class TelegramNotificationRow(CommonMixin, Base):
@@ -125,6 +145,10 @@ MODELS.update(
         "native_api_prompts": NativeApiPromptRow,
         "reverse_stages": ReverseStageRow,
         "telegram_notifications": TelegramNotificationRow,
+        "llm_providers": LlmProviderRow,
+        "llm_presets": LlmPresetRow,
+        "llm_generations": LlmGenerationRow,
+        "llm_stages": LlmStageRow,
     }
 )
 

@@ -42,6 +42,8 @@ export function formatStorageBytes(value?: number | null): string {
 const ACTION_TITLES: Record<LocalStorageCleanupAction, string> = {
   thumb_cache: '清空本地缩略图缓存',
   reverse_thumbs: '清理图片反推历史缩略图',
+  llm_thumbs: '清理提示词助手附图缩略图',
+  llm_history: '清理提示词助手历史记录',
   temp_and_orphans: '清理临时与孤立残留',
   diagnostics: '清理诊断与任务元数据',
   unfavorited_outputs: '按时间清理未收藏作品',
@@ -223,6 +225,7 @@ export function LocalStorageGovernance({
   const diskPct = overview?.disk.used_percent ?? 0;
   const thumbCat = categoryMap.get('thumb_cache');
   const reverseThumbCat = categoryMap.get('reverse_thumbs');
+  const llmThumbCat = categoryMap.get('llm_thumbs');
   const tempCat = categoryMap.get('temp_and_orphans');
   const diagCat = categoryMap.get('diagnostics');
   const unfavCat = categoryMap.get('outputs_unfavorited');
@@ -448,6 +451,28 @@ export function LocalStorageGovernance({
                     {previewBusy === 'reverse_thumbs'
                       ? '统计中…'
                       : `清理反推缩略图${reverseThumbCat?.bytes ? ` (${formatStorageBytes(reverseThumbCat.bytes)})` : ''}`}
+                  </button>
+                  <button
+                    type="button"
+                    className="button secondary small"
+                    disabled={Boolean(previewBusy) || !llmThumbCat?.count}
+                    onClick={() => void openCleanupPreview('llm_thumbs')}
+                  >
+                    <Trash2 size={13} aria-hidden />
+                    {previewBusy === 'llm_thumbs'
+                      ? '统计中…'
+                      : `清理助手缩略图${llmThumbCat?.bytes ? ` (${formatStorageBytes(llmThumbCat.bytes)})` : ''}`}
+                  </button>
+                  <button
+                    type="button"
+                    className="button secondary small"
+                    disabled={Boolean(previewBusy) || !(overview.llm_generations_count && overview.llm_generations_count > 0)}
+                    onClick={() => void openCleanupPreview('llm_history')}
+                  >
+                    <Trash2 size={13} aria-hidden />
+                    {previewBusy === 'llm_history'
+                      ? '统计中…'
+                      : `清理提示词历史${overview.llm_generations_count ? ` (${overview.llm_generations_count} 条)` : ''}`}
                   </button>
                   <button
                     type="button"

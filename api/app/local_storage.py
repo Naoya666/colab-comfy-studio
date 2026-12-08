@@ -48,6 +48,8 @@ _MAX_OLDER_THAN_DAYS = 3650
 _CLEANUP_ACTIONS = frozenset({
     "thumb_cache",
     "reverse_thumbs",
+    "llm_thumbs",
+    "llm_history",
     "temp_and_orphans",
     "diagnostics",
     "unfavorited_outputs",
@@ -285,6 +287,55 @@ def _scan_reverse_thumbs(owner_id: str) -> list[tuple[Path, int, float]]:
     ]
 
 
+def _scan_llm_thumbs(owner_id: str) -> list[tuple[Path, int, float]]:
+    owner_hash = hashlib.sha256(owner_id.encode()).hexdigest()
+    llm_thumb_root = settings.data_dir.resolve() / "llm-thumbs" / owner_hash
+    return [
+        (fp, sz, mtime)
+        for fp, sz, mtime in _iter_regular_files(llm_thumb_root)
+        if fp.name.endswith(".webp")
+    ]
+
+
+def _scan_llm_stage_files(st, owner_id: str, now: float) -> list[tuple[Path, int]]:
+    owner_hash = hashlib.sha256(owner_id.encode()).hexdigest()
+    stage_root = settings.data_dir.resolve() / "llm-stage" / owner_hash
+    if not stage_root.is_dir() or stage_root.is_symlink():
+        return []
+    active_stage_ids: set[str] = set()
+    if st is not None:
+        try:
+            for row in st.list("llm_stages", owner_id):
+                state = str(row.get("state") or "")
+                if state == "bound":
+                    exp = row.get("bound_expires_at")
+                    if exp is None or float(exp) > now:
+                        active_stage_ids.add(str(row["id"]))
+                elif state == "staged":
+                    exp = row.get("expires_at")
+                    if exp is None or float(exp) > now:
+                        active_stage_ids.add(str(row["id"]))
+        except Exception:
+            pass
+    reclaimable: list[tuple[Path, int]] = []
+    for fp, sz, mtime in _iter_regular_files(stage_root):
+        name = fp.name
+        if name.endswith(".tmp"):
+            if (now - mtime) >= _PARTIAL_GRACE_SECONDS:
+                reclaimable.append((fp, sz))
+            continue
+        if name.endswith(".thumb.webp"):
+            sid = name[: -len(".thumb.webp")]
+        elif name.endswith(".bin"):
+            sid = fp.stem
+        else:
+            reclaimable.append((fp, sz))
+            continue
+        if sid not in active_stage_ids:
+            reclaimable.append((fp, sz))
+    return reclaimable
+
+
 def _scan_gpu_results(owner_id: str, active_job_ids: set[str]) -> tuple[list[tuple[Path, int, float]], list[Path]]:
     root = (settings.data_dir / "gpu-results" / owner_id).resolve()
     if not root.is_dir() or root.is_symlink():
@@ -427,17 +478,21 @@ def _scan_temp_and_orphans(
             dir_bytes = sum(sz for _, sz, _ in nested)
             scratch_dirs.append((entry, dir_bytes, max(1, len(nested))))
 
+    llm_stage_files = _scan_llm_stage_files(st, owner_id, now)
+
     total_bytes = (
         sum(sz for _, sz in orphan_files)
         + sum(sz for _, sz in artifact_files)
         + sum(sz for _, sz, _ in scratch_dirs)
+        + sum(sz for _, sz in llm_stage_files)
     )
-    total_count = len(orphan_files) + len(artifact_files) + sum(cnt for _, _, cnt in scratch_dirs)
+    total_count = len(orphan_files) + len(artifact_files) + sum(cnt for _, _, cnt in scratch_dirs) + len(llm_stage_files)
     return {
         "orphan_files": orphan_files,
         "artifact_files": artifact_files,
         "artifact_meta": artifact_meta,
         "scratch_dirs": scratch_dirs,
+        "llm_stage_files": llm_stage_files,
         "total_bytes": total_bytes,
         "total_count": total_count,
     }
@@ -523,6 +578,9 @@ def _build_local_storage_state(st, owner_id: str, *, now: float | None = None) -
 
     thumb_files = _scan_thumb_caches(owner_id)
     reverse_thumb_files = _scan_reverse_thumbs(owner_id)
+    llm_thumb_files = _scan_llm_thumbs(owner_id)
+    llm_generations_all = st.list("llm_generations", owner_id)
+    llm_generations_terminal = [g for g in llm_generations_all if g.get("state") != "running"]
     pinned_thumb_files = _iter_regular_files(pinned_thumb_dir())
     pinned_thumb_bytes = sum(sz for _, sz, _ in pinned_thumb_files)
     gpu_result_files, gpu_result_dirs = _scan_gpu_results(owner_id, protections["active_job_ids"])
@@ -561,6 +619,7 @@ def _build_local_storage_state(st, owner_id: str, *, now: float | None = None) -
     diag_count = len(diagnostic_assets) + len(gpu_result_files)
     thumb_bytes = sum(sz for _, sz, _ in thumb_files)
     reverse_thumb_bytes = sum(sz for _, sz, _ in reverse_thumb_files)
+    llm_thumb_bytes = sum(sz for _, sz, _ in llm_thumb_files)
     temp_bytes = temp_orphans["total_bytes"]
     db_bytes = db_info["total_bytes"]
 
@@ -614,9 +673,17 @@ def _build_local_storage_state(st, owner_id: str, *, now: float | None = None) -
             "cleanable": True,
         },
         {
+            "key": "llm_thumbs",
+            "label": "提示词助手附图缩略图",
+            "description": "提示词助手历史记录的 400px 去 EXIF 私有缩略图，清理后保留提示词文本",
+            "bytes": llm_thumb_bytes,
+            "count": len(llm_thumb_files),
+            "cleanable": True,
+        },
+        {
             "key": "temp_and_orphans",
             "label": "临时与孤立残留",
-            "description": "已结束任务的产物中转分块、非活跃模型传输临时目录与孤立磁盘文件",
+            "description": "已结束任务的产物中转分块、过期 LLM 临时附图、非活跃模型传输临时目录与孤立磁盘文件",
             "bytes": temp_bytes,
             "count": temp_orphans["total_count"],
             "cleanable": True,
@@ -636,7 +703,7 @@ def _build_local_storage_state(st, owner_id: str, *, now: float | None = None) -
         1 for asset, _, _ in uploaded_local_originals if (asset.get("imgbed") or {}).get("upload_mode") == "stripped"
     )
     studio_total_bytes = sum(cat["bytes"] for cat in categories) + pinned_thumb_bytes
-    safe_reclaimable_bytes = thumb_bytes + reverse_thumb_bytes + temp_bytes + diag_bytes + db_info["reclaimable_bytes"]
+    safe_reclaimable_bytes = thumb_bytes + reverse_thumb_bytes + llm_thumb_bytes + temp_bytes + diag_bytes + db_info["reclaimable_bytes"]
 
     projects_list = sorted(
         [b for b in project_buckets.values() if b["total_count"] > 0 or b["total_bytes"] > 0],
@@ -660,6 +727,7 @@ def _build_local_storage_state(st, owner_id: str, *, now: float | None = None) -
         "categories": categories,
         "projects": projects_list,
         "database": db_info,
+        "llm_generations_count": len(llm_generations_terminal),
     }
     return {
         "summary": summary,
@@ -670,6 +738,8 @@ def _build_local_storage_state(st, owner_id: str, *, now: float | None = None) -
         "gpu_result_dirs": gpu_result_dirs,
         "thumb_files": thumb_files,
         "reverse_thumb_files": reverse_thumb_files,
+        "llm_thumb_files": llm_thumb_files,
+        "llm_generations_terminal": llm_generations_terminal,
         "temp_orphans": temp_orphans,
         "protected_asset_ids": protected_asset_ids,
         "now": current,
@@ -768,6 +838,27 @@ def preview_local_storage_cleanup(
         reclaimable_bytes = sum(sz for _, sz, _ in files)
         samples = [{"name": fp.name, "bytes": sz, "kind": "reverse_thumb"} for fp, sz, _ in files[:8]]
         warnings.append("仅清理反推历史缩略图，保留反推提示词文本与任务记录。")
+    elif action == "llm_thumbs":
+        files = state["llm_thumb_files"]
+        item_count = len(files)
+        reclaimable_bytes = sum(sz for _, sz, _ in files)
+        samples = [{"name": fp.name, "bytes": sz, "kind": "llm_thumb"} for fp, sz, _ in files[:8]]
+        warnings.append("仅清理提示词助手附图历史缩略图，保留生成文本与历史记录。")
+    elif action == "llm_history":
+        gens = state["llm_generations_terminal"]
+        if pid:
+            gens = [g for g in gens if str(g.get("project_id") or "") == pid]
+        item_count = len(gens)
+        thumb_map_bytes = sum(
+            sz for fp, sz, _ in state["llm_thumb_files"]
+            if not pid or any(fp.name.startswith(f"{g['id']}_") for g in gens)
+        )
+        reclaimable_bytes = thumb_map_bytes
+        samples = [
+            {"id": g["id"], "name": str(g.get("user_input") or g.get("preset_name") or g["id"])[:60], "bytes": 0, "kind": "llm_generation"}
+            for g in gens[:8]
+        ]
+        warnings.append("将删除已结束的提示词助手历史记录并级联清理其附图缩略图（运行中的任务会被自动跳过）。")
     elif action == "temp_and_orphans":
         temp = state["temp_orphans"]
         item_count = temp["total_count"]
@@ -776,6 +867,8 @@ def preview_local_storage_cleanup(
             samples.append({"name": fp.name, "bytes": sz, "kind": "orphan"})
         for fp, sz in temp["artifact_files"][:2]:
             samples.append({"name": fp.name, "bytes": sz, "kind": "artifact"})
+        for fp, sz in temp.get("llm_stage_files", [])[:2]:
+            samples.append({"name": fp.name, "bytes": sz, "kind": "llm_stage"})
         for dp, sz, _ in temp["scratch_dirs"][:2]:
             samples.append({"name": dp.name, "bytes": sz, "kind": "scratch"})
     elif action == "diagnostics":
@@ -911,9 +1004,47 @@ def execute_local_storage_cleanup(
         if failed_count > 0:
             skipped_reasons.append(f"有 {failed_count} 张反推缩略图未能删除，已保留原任务标记待重试。")
 
+    elif action == "llm_thumbs":
+        for fp, sz, _ in state["llm_thumb_files"]:
+            try:
+                fp.unlink(missing_ok=True)
+                deleted_count += 1
+                freed_bytes += sz
+            except OSError:
+                skipped_count += 1
+
+    elif action == "llm_history":
+        from .llm_image_prep import delete_generation_thumbs
+
+        gens = state["llm_generations_terminal"]
+        if pid:
+            gens = [g for g in gens if str(g.get("project_id") or "") == pid]
+        thumb_sizes = {fp.name: sz for fp, sz, _ in state["llm_thumb_files"]}
+        for g in gens:
+            try:
+                fresh = st.get("llm_generations", g["id"], owner_id)
+                if not fresh or fresh.get("state") == "running":
+                    skipped_count += 1
+                    continue
+                st.delete("llm_generations", g["id"], owner_id)
+                deleted_count += 1
+                for fname, fsz in thumb_sizes.items():
+                    if fname.startswith(f"{g['id']}_"):
+                        freed_bytes += fsz
+                delete_generation_thumbs(owner_id, g["id"])
+            except (OSError, KeyError):
+                skipped_count += 1
+
     elif action == "temp_and_orphans":
         temp = state["temp_orphans"]
         owner_assets_root = (settings.data_dir / "assets" / owner_id).resolve()
+        for fp, sz in temp.get("llm_stage_files", []):
+            try:
+                fp.unlink(missing_ok=True)
+                deleted_count += 1
+                freed_bytes += sz
+            except OSError:
+                skipped_count += 1
         fresh_known_paths = (
             _load_known_asset_paths(st, owner_id)
             if (temp["orphan_files"] or temp["artifact_files"])

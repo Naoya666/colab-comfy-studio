@@ -24,6 +24,7 @@ MAX_FAMILY_LEN = 48
 MAX_WORKFLOW_KEY_LEN = 160
 MAX_TITLE_LEN = 120
 MAX_NOTE_LEN = 240
+MAX_LLM_PROMPT_NOTES_LEN = 2000
 MAX_ITEMS = 2000
 DEFAULT_FAMILIES: tuple[str, ...] = (
     "Krea2",
@@ -36,6 +37,7 @@ DEFAULT_FAMILIES: tuple[str, ...] = (
     "视频",
 )
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
+_MULTILINE_CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 
 
 def prefs_settings_key(owner_id: str) -> str:
@@ -65,12 +67,13 @@ def validate_workflow_key(raw: Any) -> str:
     return cleaned
 
 
-def _validate_optional_text(raw: Any, *, max_len: int, label: str) -> str | None:
+def _validate_optional_text(raw: Any, *, max_len: int, label: str, multiline: bool = False) -> str | None:
     if raw is None:
         return None
     if not isinstance(raw, str):
         raise APIError("WORKFLOW_PREFS_INVALID", f"{label}必须为字符串", 422)
-    cleaned = _CONTROL_CHARS_RE.sub(" ", raw).strip()
+    pattern = _MULTILINE_CONTROL_CHARS_RE if multiline else _CONTROL_CHARS_RE
+    cleaned = pattern.sub("" if multiline else " ", raw).strip()
     if not cleaned:
         return None
     if len(cleaned) > max_len:
@@ -87,6 +90,7 @@ def _empty_item() -> dict[str, Any]:
         "cover_disabled": False,
         "display_title": None,
         "short_note": None,
+        "llm_prompt_notes": None,
         "last_used_at": None,
     }
 
@@ -100,6 +104,7 @@ def _is_default_item(item: dict[str, Any]) -> bool:
         and not item.get("cover_disabled")
         and item.get("display_title") is None
         and item.get("short_note") is None
+        and item.get("llm_prompt_notes") is None
         and item.get("last_used_at") is None
     )
 
@@ -165,6 +170,13 @@ def _normalize_doc(raw: Any) -> dict[str, Any]:
                 else None
             )
 
+            llm_notes_raw = val.get("llm_prompt_notes")
+            llm_prompt_notes = (
+                _MULTILINE_CONTROL_CHARS_RE.sub("", llm_notes_raw).strip()[:MAX_LLM_PROMPT_NOTES_LEN] or None
+                if isinstance(llm_notes_raw, str)
+                else None
+            )
+
             ts_raw = val.get("last_used_at")
             last_used_at: float | None = None
             if isinstance(ts_raw, (int, float)) and not isinstance(ts_raw, bool) and ts_raw > 0:
@@ -178,6 +190,7 @@ def _normalize_doc(raw: Any) -> dict[str, Any]:
                 "cover_disabled": cover_disabled,
                 "display_title": display_title,
                 "short_note": short_note,
+                "llm_prompt_notes": llm_prompt_notes,
                 "last_used_at": last_used_at,
             }
             if not _is_default_item(norm_item):
@@ -386,6 +399,7 @@ def update_prefs(
             "cover_disabled",
             "display_title",
             "short_note",
+            "llm_prompt_notes",
             "touch_used",
         }
         for row in raw_items:
@@ -431,6 +445,13 @@ def update_prefs(
             if "short_note" in row:
                 entry["short_note"] = _validate_optional_text(
                     row["short_note"], max_len=MAX_NOTE_LEN, label="简短备注"
+                )
+            if "llm_prompt_notes" in row:
+                entry["llm_prompt_notes"] = _validate_optional_text(
+                    row["llm_prompt_notes"],
+                    max_len=MAX_LLM_PROMPT_NOTES_LEN,
+                    label="LLM 提示词备注",
+                    multiline=True,
                 )
             if "touch_used" in row:
                 if type(row["touch_used"]) is not bool:
@@ -511,6 +532,8 @@ def update_prefs(
                 current["display_title"] = entry["display_title"]
             if "short_note" in entry:
                 current["short_note"] = entry["short_note"]
+            if "llm_prompt_notes" in entry:
+                current["llm_prompt_notes"] = entry["llm_prompt_notes"]
             if "last_used_at" in entry:
                 current["last_used_at"] = entry["last_used_at"]
 

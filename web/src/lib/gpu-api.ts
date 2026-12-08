@@ -260,7 +260,7 @@ export interface ReverseRatingItem {
   tag: string;
   score: number;
 }
-export type ReverseProvider = Provider | 'hf_space';
+export type ReverseProvider = Provider | 'hf_space' | 'llm_api';
 export interface HfReverseSettings {
   default_space_url: string;
   space_url: string;
@@ -305,11 +305,18 @@ export interface ReverseRequestInfo {
     retained?: boolean;
     has_thumbnail?: boolean;
   };
-  target_mode: 'create_new' | 'reuse_instance' | 'hf_space';
+  target_mode: 'create_new' | 'reuse_instance' | 'hf_space' | 'llm_api';
   effective_spec: GpuSpecKey;
   borrowed_native: boolean;
   hf_space_url?: string | null;
   hf_space_custom?: boolean;
+  llm_provider_id?: string | null;
+  llm_provider_version?: number | null;
+  llm_provider_name?: string | null;
+  llm_canonical_target?: string | null;
+  llm_model?: string | null;
+  llm_preset_id?: string | null;
+  llm_preset_name?: string | null;
 }
 export interface ReverseResult {
   prompt_text: string;
@@ -336,6 +343,13 @@ export interface ReverseResult {
   candidates_truncated?: boolean;
   empty_at_threshold?: boolean;
   inference_seconds?: number;
+  thinking?: string | null;
+  usage?: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number } | null;
+  llm_provider_name?: string | null;
+  llm_model?: string | null;
+  llm_preset_id?: string | null;
+  llm_preset_name?: string | null;
+  truncated?: boolean;
 }
 export function reverseJobThumbnailUrl(jobId: string): string {
   return `/api/gpu/reverse/jobs/${encodeURIComponent(jobId)}/thumbnail`;
@@ -343,7 +357,10 @@ export function reverseJobThumbnailUrl(jobId: string): string {
 export interface ReverseModel {
   model_key: string;
   label: string;
-  family: 'wd14' | 'joycaption' | 'qwen_vl';
+  family: 'wd14' | 'joycaption' | 'qwen_vl' | 'llm_api';
+  engine?: string;
+  min_compute?: string;
+  min_vram_gb?: number;
   output_styles: ReverseStyle[];
 }
 export interface ReverseCatalog {
@@ -360,6 +377,21 @@ export interface ReverseCatalog {
   }[];
   spec_error?: string | null;
   hf_space?: HfReverseSettings;
+  llm_vision_providers?: {
+    id: string;
+    name: string;
+    version: number;
+    canonical_target: string;
+    model: string;
+    supports_vision: boolean;
+    state: string;
+  }[];
+  llm_defaults?: {
+    default_vision_provider_id?: string | null;
+    default_reverse_preset_id?: string | null;
+    image_max_edge?: number;
+  };
+  llm_reverse_max_edge?: number;
 }
 export interface ReverseStage {
   staged_image_id: string;
@@ -380,11 +412,16 @@ export interface ReverseSelection {
   lifecycle: 'save' | 'smart' | 'retain';
   retain_idle_minutes: number;
   max_runtime_minutes: number;
+  llm_provider_id?: string | null;
+  llm_preset_id?: string | null;
+  expected_provider_version?: number | null;
+  expected_target?: string | null;
+  expected_model?: string | null;
 }
 export interface ReverseTarget {
   target_mode: ReverseRequestInfo['target_mode'];
   target_instance_id?: string;
-  instance_pool: 'creation' | 'native' | 'hf_space';
+  instance_pool: 'creation' | 'native' | 'hf_space' | 'llm_api';
   instance_label?: string;
   effective_spec?: GpuSpecKey;
   hourly_rate?: number | null;
@@ -398,6 +435,12 @@ export interface ReverseTarget {
   space_url?: string;
   is_custom_space?: boolean;
   hf_token_configured?: boolean;
+  llm_provider_id?: string | null;
+  llm_provider_version?: number | null;
+  llm_provider_name?: string | null;
+  llm_canonical_target?: string | null;
+  llm_model?: string | null;
+  effective_max_edge?: number;
   selectable: boolean;
   reason?: string;
   warning?: string;
@@ -1861,6 +1904,8 @@ export const cancelRecoveryPlan = (planId: string, idempotencyKey?: string) =>
 export type LocalStorageCleanupAction =
   | 'thumb_cache'
   | 'reverse_thumbs'
+  | 'llm_thumbs'
+  | 'llm_history'
   | 'temp_and_orphans'
   | 'diagnostics'
   | 'unfavorited_outputs'
@@ -1927,6 +1972,7 @@ export interface LocalStorageOverview {
   categories: LocalStorageCategory[];
   projects: LocalStorageProjectUsage[];
   database: LocalStorageDatabaseInfo;
+  llm_generations_count?: number;
 }
 
 export interface LocalStorageCleanupPreview {

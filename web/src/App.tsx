@@ -220,6 +220,7 @@ export default function App() {
   const [jobs, setJobs] = useState<GpuJob[]>([]);
   const [reverseReview, setReverseReview] = useState<GpuJob | null>(null);
   const [reverseLaunch, setReverseLaunch] = useState<ReverseLaunchSource | null>(null);
+  const [llmLaunchAsset, setLlmLaunchAsset] = useState<GalleryAsset | null>(null);
   const [imageActionMode, setImageActionMode] = useState<ImageActionMode>(() => loadImageActionMode());
   const [preserveOriginalImages, setPreserveOriginalImages] = useState<boolean>();
   const pendingUpscaleAssetRef = useRef<{ workflowId: string; asset: GalleryAsset } | null>(null);
@@ -551,6 +552,21 @@ export default function App() {
       label: asset.filename ? `作品库 · ${asset.filename}` : '作品库',
       token: keyId(),
     });
+    setTab('创作');
+    setCreationApiOpen(false);
+  }
+
+  function sendAssetToLlmAssistant(asset: GalleryAsset) {
+    if (!asset.mime.startsWith('image/')) {
+      pushToast('提示词助手当前仅支持附带图片文件', 'warning');
+      return;
+    }
+    if (asset.local_file_present === false) {
+      pushToast('本地原图已清理，请先从图床拉回本地', 'warning');
+      return;
+    }
+    gs.closeViewers();
+    setLlmLaunchAsset(asset);
     setTab('创作');
     setCreationApiOpen(false);
   }
@@ -1855,6 +1871,7 @@ export default function App() {
         onUseStudioAsReference={useAssetAsReference}
         onUseStudioForUpscale={useAssetForUpscale}
         onUseStudioForReverse={useAssetForReverse}
+        onSendStudioToLlmAssistant={sendAssetToLlmAssistant}
         activePresetName={activeSelectedPreset?.name}
         onSetStudioAsPresetCover={activeSelectedPreset ? (asset) => void setPresetCover(activeSelectedPreset, asset) : undefined}
         onSetStudioAsWorkflowCover={(asset, wfKey) => void setWorkflowCover(wfKey, asset)}
@@ -2017,6 +2034,9 @@ export default function App() {
                   onCloseReverseReview={() => setReverseReview(null)}
                   reverseLaunch={reverseLaunch}
                   onCloseReverseLaunch={() => setReverseLaunch(null)}
+                  llmLaunchAsset={llmLaunchAsset}
+                  onClearLlmLaunchAsset={() => setLlmLaunchAsset(null)}
+                  onOpenLlmSettings={() => { setSettingsSection('integrations'); navigate('设置'); }}
                   onReverseJob={(job) => {
                     setJobs((current) => [job, ...current.filter((item) => item.id !== job.id)]);
                     void refreshJobs();
@@ -2114,6 +2134,7 @@ export default function App() {
                     onUseAsReference={useAssetAsReference}
                     onUseForUpscale={useAssetForUpscale}
                     onUseForReverse={useAssetForReverse}
+                    onSendToLlmAssistant={sendAssetToLlmAssistant}
                     imageActionMode={imageActionMode}
                     onImageActionModeChange={handleImageActionModeChange}
                     referenceSupported={referenceSupported}

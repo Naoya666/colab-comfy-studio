@@ -38,6 +38,7 @@ export function WorkflowMetadataEditor({
 
   const [displayTitle, setDisplayTitle] = useState('');
   const [shortNote, setShortNote] = useState('');
+  const [llmPromptNotes, setLlmPromptNotes] = useState('');
   const [familyValue, setFamilyValue] = useState('');
   const [favorite, setFavorite] = useState(false);
   const [hidden, setHidden] = useState(false);
@@ -50,6 +51,7 @@ export function WorkflowMetadataEditor({
     const current = getPrefItem(prefs, workflow.workflow_key);
     setDisplayTitle(current?.display_title || '');
     setShortNote(current?.short_note || '');
+    setLlmPromptNotes(current?.llm_prompt_notes || '');
     setFamilyValue(current?.family || '');
     setFavorite(Boolean(current?.favorite));
     setHidden(Boolean(current?.hidden));
@@ -93,6 +95,7 @@ export function WorkflowMetadataEditor({
               workflow_key: workflow.workflow_key,
               display_title: displayTitle.trim() || null,
               short_note: shortNote.trim() || null,
+              llm_prompt_notes: llmPromptNotes.trim() || null,
               family: familyValue || null,
               favorite,
               hidden,
@@ -174,6 +177,19 @@ export function WorkflowMetadataEditor({
               placeholder="例如：日系柔和光影插画 · 适合角色半身立绘"
               onChange={(e) => setShortNote(e.target.value)}
             />
+          </div>
+
+          <div className="field">
+            <label htmlFor="wf-meta-llm-notes">LLM 提示词备注（可选，自动注入 AI 助手上下文）</label>
+            <textarea
+              id="wf-meta-llm-notes"
+              rows={3}
+              value={llmPromptNotes}
+              maxLength={2000}
+              placeholder="例如：本工作流默认开启某画风 LoRA，提示词尽量避免写 XXX，多描述光影与材质…"
+              onChange={(e) => setLlmPromptNotes(e.target.value)}
+            />
+            <span className={styles.hint}>最多 2000 字符，会自动注入 {'{{workflow_context}}'} 与 {'{{workflow_notes}}'}。</span>
           </div>
 
           <div className="field">

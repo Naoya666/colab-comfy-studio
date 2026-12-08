@@ -125,7 +125,8 @@ def test_sweep_removes_expired_bound_inputs_without_a_scheduler(studio, state):
 def test_cpu_lifecycle_privacy_idempotency_and_explicit_reuse(studio):
     client, repo, project = studio
     catalog = client.get("/api/gpu/reverse/catalog").json()["data"]
-    assert len(catalog["models"]) == 5
+    assert len(catalog["models"]) == 6
+    assert any(m["model_key"] == "llm-api-vision" for m in catalog["models"])
     assert len(catalog["specs"][0]["eligible_models"]) == 2
     staged = stage(client)
     row = repo.store.get("reverse_stages", staged, OWNER)

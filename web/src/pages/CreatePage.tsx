@@ -24,6 +24,8 @@ import { PromptLibraryModal } from '../components/PromptLibraryModal';
 import { PoseWearModal } from '../components/PoseWearModal';
 import { DanbooruModal } from '../components/DanbooruModal';
 import { ImageReverseModal, type ReverseApplyMode, type ReverseLaunchSource } from '../components/ImageReverseModal';
+import { LlmPromptAssistantDrawer, type LlmBackfillPayload } from '../components/LlmPromptAssistantDrawer';
+import { addPromptFavorite } from '../lib/prompt-library-api';
 import { ReferencePicker, supportsReferences } from '../components/ReferencePicker';
 import { RuntimeSelection, hasReusableCreationInstanceForSpec, isAccountSelectable } from '../components/RuntimeSelection';
 import type { RuntimeSelectionValue } from '../components/RuntimeSelection';
@@ -111,6 +113,7 @@ export function CreatePanel({
   onApplyPreset, onSavePreset, onUpdatePreset, onDeletePreset, onToggleStarPreset, onClearPresetCover, onToast,
   children, desktop, draftReady,
   reverseReview, onCloseReverseReview, reverseLaunch, onCloseReverseLaunch, onReverseJob,
+  llmLaunchAsset, onClearLlmLaunchAsset, onOpenLlmSettings,
 }: {
   gpuSelection?: ReactNode;
   reverseReview?: GpuJob | null;
@@ -118,6 +121,9 @@ export function CreatePanel({
   reverseLaunch?: ReverseLaunchSource | null;
   onCloseReverseLaunch?: () => void;
   onReverseJob?: (job: GpuJob) => void;
+  llmLaunchAsset?: GalleryAsset | null;
+  onClearLlmLaunchAsset?: () => void;
+  onOpenLlmSettings?: () => void;
   children?: ReactNode;
   desktop: boolean;
   draftReady: boolean;
@@ -186,6 +192,13 @@ export function CreatePanel({
   const [pickerOpen, setPickerOpen] = useState(false);
   const [pickerCategory, setPickerCategory] = useState<Category | null>(null);
   const [reverseOpen, setReverseOpen] = useState(false);
+  const [llmDrawerOpen, setLlmDrawerOpen] = useState(false);
+
+  useEffect(() => {
+    if (llmLaunchAsset) {
+      setLlmDrawerOpen(true);
+    }
+  }, [llmLaunchAsset]);
   const [promptModal, setPromptModal] = useState<null | {
     kind: 'library' | 'posewear' | 'danbooru';
     target: 'positive' | 'negative';
@@ -415,6 +428,63 @@ export function CreatePanel({
     } else {
       patch({ [promptKey]: mode === 'append' ? joinPromptParts(promptValue, text, 'comma') : text });
     }
+  }
+
+  function applyLlmBackfill(payload: LlmBackfillPayload) {
+    if (!draftReady || !promptParam) {
+      onToast?.('请先选择已加载的创作工作流', 'error');
+      return;
+    }
+    if (promptIsJson && payload.jsonText != null) {
+      const parsed = parseJsonPrompt(payload.jsonText);
+      if (!parsed.ok) {
+        onToast?.(parsed.error, 'error');
+        return;
+      }
+      const schemaObj = promptParam.json_schema as JsonSchemaNode | undefined;
+      const allowedProps = schemaObj && typeof schemaObj === 'object'
+        ? (schemaObj.properties || schemaObj.fields)
+        : undefined;
+      let incoming = parsed.value;
+      if (payload.mode === 'merge_json' && allowedProps && incoming && typeof incoming === 'object' && !Array.isArray(incoming)) {
+        const filtered: Record<string, unknown> = {};
+        for (const [k, v] of Object.entries(incoming as Record<string, unknown>)) {
+          if (k in allowedProps) filtered[k] = v;
+        }
+        incoming = filtered;
+      }
+      const base = parseJsonPrompt(promptValue, { allowEmpty: true });
+      const value = payload.mode === 'merge_json' && base.ok
+        ? mergeJsonPrompt(base.value, incoming, { schema: schemaObj })
+        : incoming;
+      patch({ [promptKey]: JSON.stringify(value, null, 2) });
+      onToast?.('已回填结构化 JSON 提示词', 'success');
+      return;
+    }
+    const updates: Record<string, unknown> = {};
+    if (payload.applyPositive && payload.positive != null) {
+      updates[promptKey] = payload.mode === 'append'
+        ? joinPromptParts(promptValue, payload.positive, 'comma')
+        : payload.positive;
+    }
+    if (payload.applyNegative && negativePromptKey && payload.negative != null) {
+      const curNeg = String(params[negativePromptKey] ?? '');
+      updates[negativePromptKey] = payload.mode === 'append'
+        ? joinPromptParts(curNeg, payload.negative, 'comma')
+        : payload.negative;
+    }
+    if (Object.keys(updates).length) {
+      patch(updates);
+      onToast?.('已回填提示词到创作表单', 'success');
+    }
+  }
+
+  function saveLlmToPromptLibrary(positive: string) {
+    const clean = positive.trim();
+    if (!clean) return;
+    void addPromptFavorite(clean, 'AI 助手')
+      .then(() => onToast?.('已存入提示词库（AI 助手分类）', 'success'))
+      .catch((cause) => onToast?.(cause instanceof Error ? cause.message : '存入提示词库失败', 'error'));
   }
 
   function applyReverseRatio(width: number, height: number) {
@@ -758,6 +828,15 @@ export function CreatePanel({
                 className="button secondary small"
                 type="button"
                 disabled={!draftReady}
+                onClick={() => setLlmDrawerOpen(true)}
+              >
+                <Sparkles size={15} aria-hidden />
+                AI 助手
+              </button>
+              <button
+                className="button secondary small"
+                type="button"
+                disabled={!draftReady}
                 onClick={() => setReverseOpen(true)}
               >
                 <ScanText size={15} aria-hidden />
@@ -818,6 +897,35 @@ export function CreatePanel({
             onApply={applyReverse}
             onRatio={hasSize ? applyReverseRatio : undefined}
           />}
+          {llmDrawerOpen && (
+            <LlmPromptAssistantDrawer
+              open={llmDrawerOpen}
+              projectId={projectId || null}
+              workflow={activeWorkflow || null}
+              paramsSnapshot={params}
+              currentPrompt={promptValue}
+              currentNegativePrompt={negativePromptKey ? String(params[negativePromptKey] ?? '') : ''}
+              isJsonWorkflow={promptIsJson}
+              jsonSchemaKeys={
+                promptParam?.json_schema && typeof promptParam.json_schema === 'object'
+                  ? Object.keys(((promptParam.json_schema as JsonSchemaNode).properties || (promptParam.json_schema as JsonSchemaNode).fields || {}))
+                  : undefined
+              }
+              gallery={gallery}
+              initialAsset={llmLaunchAsset}
+              onClearInitialAsset={onClearLlmLaunchAsset}
+              onBackfill={applyLlmBackfill}
+              onSaveToPromptLibrary={(pos) => saveLlmToPromptLibrary(pos)}
+              onOpenSettings={() => {
+                setLlmDrawerOpen(false);
+                onOpenLlmSettings?.();
+              }}
+              onClose={() => {
+                setLlmDrawerOpen(false);
+                onClearLlmLaunchAsset?.();
+              }}
+            />
+          )}
           {promptIsJson ? (
             <JsonPromptEditor
               ariaLabel="提示词"

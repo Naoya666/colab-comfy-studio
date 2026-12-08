@@ -134,6 +134,11 @@ def clean_result(job, result):
                 raise ValueError("反推模型未返回提示词")
         if model_engine == "onnx_wd14":
             tags_text = prompt_text
+        elif model_engine == "openai_compat_vlm":
+            if style in {"english_detailed", "english_concise", "chinese_detailed"}:
+                caption_text = prompt_text
+            elif style == "danbooru_tags":
+                tags_text = prompt_text
     parsed = valid = None
     if style == "workflow_json":
         try:
@@ -172,6 +177,17 @@ def clean_result(job, result):
     if candidates_truncated or model_engine == "onnx_wd14" or tag_engine == "onnx_wd14":
         cleaned["candidates_truncated"] = candidates_truncated
         cleaned["empty_at_threshold"] = empty_at_threshold
+    if model_engine == "openai_compat_vlm":
+        if isinstance(result.get("thinking"), str) and result["thinking"].strip():
+            cleaned["thinking"] = result["thinking"].strip()
+        if isinstance(result.get("usage"), dict):
+            cleaned["usage"] = result["usage"]
+        for extra_key in ("llm_provider_name", "llm_model", "llm_preset_id", "llm_preset_name"):
+            val = result.get(extra_key)
+            if isinstance(val, str) and val.strip():
+                cleaned[extra_key] = val.strip()
+        if result.get("truncated") is not None:
+            cleaned["truncated"] = bool(result.get("truncated"))
     return cleaned
 
 

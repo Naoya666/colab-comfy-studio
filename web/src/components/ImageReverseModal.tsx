@@ -11,6 +11,7 @@ import { cancelGpuJob } from '../lib/gpu-api';
 import { formatAllocationRetryHeadline, formatRetrySpec } from '../lib/allocation-retry-copy';
 import { formatDuration } from '../lib/job-history';
 import { formatHourlyRateOption, formatRateOptionSuffix } from '../lib/rate-format';
+import { listLlmPresets, type LlmPreset } from '../lib/llm-api';
 import { parseJsonPrompt } from '../lib/json-prompt';
 import { jobStageLabel, jobStateLabel } from '../lib/job-stage-rows';
 import { useBodyScrollLock } from '../lib/modal-scroll-lock';
@@ -34,12 +35,18 @@ import { ReverseTagBreakdown } from './ReverseTagBreakdown';
 import { StageTimelineBar } from './StageTimelineBar';
 import styles from '../gpu.module.css';
 
-const FAMILY_NAMES = { wd14: 'WD14 v3', joycaption: 'JoyCaption Beta One', qwen_vl: 'Qwen-VL' };
+const FAMILY_NAMES = {
+  wd14: 'WD14 v3',
+  joycaption: 'JoyCaption Beta One',
+  qwen_vl: 'Qwen-VL',
+  llm_api: 'LLM 视觉 API（免 GPU）',
+};
 const RELATIONS = { match: '同规格', downgrade: '降级复用', upgrade: '高于所选' };
 const NATURAL_LANGUAGE_STYLES: ReverseStyle[] = ['english_detailed', 'english_concise', 'chinese_detailed'];
 
 function specName(spec?: ReverseTarget['effective_spec'] | null) {
   if (!spec) return '';
+  if (spec.accelerator === 'LLM_API') return 'LLM 视觉 API';
   if (spec.variant === 'VARIANT_CLOUD' || spec.accelerator === 'HF_SPACE') return 'HF Space 云端';
   if (spec.variant === 'VARIANT_CPU') return 'CPU';
   const accel = String(spec.accelerator || '').toUpperCase();
@@ -49,6 +56,7 @@ function specName(spec?: ReverseTarget['effective_spec'] | null) {
 
 function targetKey(target: ReverseTarget) {
   if (target.target_mode === 'hf_space') return 'hf_space';
+  if (target.target_mode === 'llm_api') return 'llm_api';
   return target.target_instance_id || 'new';
 }
 
@@ -132,6 +140,9 @@ export function ImageReverseModal({
   const [idle, setIdle] = useState('15');
   const [limit, setLimit] = useState('15');
   const [extra, setExtra] = useState('');
+  const [llmProviderId, setLlmProviderId] = useState('');
+  const [llmPresetId, setLlmPresetId] = useState('builtin:reverse_default');
+  const [llmReversePresets, setLlmReversePresets] = useState<LlmPreset[]>([]);
 
   // WD14 parameters (shared between submit form and zero-compute post-filter)
   const [general, setGeneral] = useState(() =>
@@ -198,12 +209,36 @@ export function ImageReverseModal({
     const catalogAccount = provider === 'colab' ? effectiveAccount : '';
     const catalogStrategy = provider === 'colab' && !effectiveAccount ? accountStrategy : undefined;
     void getReverseCatalog(provider, catalogAccount, controller.signal, projectId, catalogStrategy).then((next) => {
-      if (!controller.signal.aborted) setCatalog(next);
+      if (!controller.signal.aborted) {
+        setCatalog(next);
+        if (next.llm_vision_providers?.length) {
+          setLlmProviderId((cur) => {
+            if (cur && next.llm_vision_providers?.some((p) => p.id === cur)) return cur;
+            const defId = next.llm_defaults?.default_vision_provider_id;
+            if (defId && next.llm_vision_providers?.some((p) => p.id === defId)) return defId;
+            return next.llm_vision_providers?.[0]?.id || '';
+          });
+        }
+        if (next.llm_defaults?.default_reverse_preset_id) {
+          setLlmPresetId((cur) => cur || next.llm_defaults?.default_reverse_preset_id || 'builtin:reverse_default');
+        }
+      }
     }).catch((cause) => {
       if (!controller.signal.aborted) setError(apiMessage(cause));
     });
     return () => controller.abort();
   }, [accountStrategy, effectiveAccount, initialJob, projectId, provider]);
+
+  useEffect(() => {
+    if (initialJob) return;
+    const controller = new AbortController();
+    void listLlmPresets('reverse', controller.signal)
+      .then((list) => {
+        if (!controller.signal.aborted) setLlmReversePresets(list);
+      })
+      .catch(() => { /* optional */ });
+    return () => controller.abort();
+  }, [initialJob]);
 
   useEffect(() => {
     setThumbError(false);
@@ -333,30 +368,38 @@ export function ImageReverseModal({
     return () => { live = false; window.clearTimeout(timer); };
   }, [active, jobId]);
 
-  const captionModels = catalog?.models.filter((item) => item.output_styles.some((s) => NATURAL_LANGUAGE_STYLES.includes(s))) || [];
-  const tagModels = catalog?.models.filter((item) => item.output_styles.includes('danbooru_tags')) || [];
-  const effectiveModelKey = reverseMode === 'dual'
-    ? (captionModels.some((item) => item.model_key === modelKey) ? modelKey : captionModels[0]?.model_key || modelKey)
-    : modelKey;
+  const isLlmApi = provider === 'llm_api';
+  const localCatalogModels = catalog?.models.filter((item) => item.family !== 'llm_api') || [];
+  const captionModels = localCatalogModels.filter((item) => item.output_styles.some((s) => NATURAL_LANGUAGE_STYLES.includes(s)));
+  const tagModels = localCatalogModels.filter((item) => item.output_styles.includes('danbooru_tags'));
+  const effectiveModelKey = isLlmApi
+    ? 'llm-api-vision'
+    : reverseMode === 'dual'
+      ? (captionModels.some((item) => item.model_key === modelKey) ? modelKey : captionModels[0]?.model_key || modelKey)
+      : (modelKey === 'llm-api-vision' ? (localCatalogModels[0]?.model_key || 'wd14-swinv2-v3') : modelKey);
   const model = catalog?.models.find((item) => item.model_key === effectiveModelKey);
-  const availableStyles = reverseMode === 'dual'
+  const availableStyles = reverseMode === 'dual' && !isLlmApi
     ? model?.output_styles.filter((item) => NATURAL_LANGUAGE_STYLES.includes(item))
     : model?.output_styles.filter((item) => item !== 'workflow_json' || (promptIsJson && workflow));
   const currentStyle = availableStyles?.includes(style)
     ? style
-    : availableStyles?.[0] || (reverseMode === 'dual' ? 'english_detailed' : 'danbooru_tags');
-  const canIncludeTags = Boolean(reverseMode === 'single' && model && model.family !== 'wd14' && NATURAL_LANGUAGE_STYLES.includes(currentStyle));
+    : availableStyles?.[0] || (isLlmApi || reverseMode === 'dual' ? 'english_detailed' : 'danbooru_tags');
+  const canIncludeTags = Boolean(!isLlmApi && reverseMode === 'single' && model && model.family !== 'wd14' && NATURAL_LANGUAGE_STYLES.includes(currentStyle));
   const currentTagModelKey = tagModels.some((item) => item.model_key === tagModelKey)
     ? tagModelKey
     : tagModels[0]?.model_key || tagModelKey;
-  const effectiveTagModelKey = reverseMode === 'dual'
-    ? (tagModels.length ? currentTagModelKey : null)
-    : (canIncludeTags && includeTags ? effectiveModelKey : null);
+  const effectiveTagModelKey = isLlmApi
+    ? null
+    : reverseMode === 'dual'
+      ? (tagModels.length ? currentTagModelKey : null)
+      : (canIncludeTags && includeTags ? effectiveModelKey : null);
   const tagModel = effectiveTagModelKey ? catalog?.models.find((item) => item.model_key === effectiveTagModelKey) : undefined;
-  const usesWd14 = model?.family === 'wd14' || tagModel?.family === 'wd14';
-  const usesVlm = Boolean(model && model.family !== 'wd14');
-  const canUseHfSpace = Boolean(reverseMode === 'single' && model?.family === 'wd14');
+  const usesWd14 = !isLlmApi && (model?.family === 'wd14' || tagModel?.family === 'wd14');
+  const usesVlm = Boolean(isLlmApi || (model && model.family !== 'wd14'));
+  const canUseHfSpace = Boolean(!isLlmApi && reverseMode === 'single' && model?.family === 'wd14');
   const isHfSpace = provider === 'hf_space';
+  const llmVisionProviders = catalog?.llm_vision_providers || [];
+  const selectedLlmProvider = llmVisionProviders.find((p) => p.id === llmProviderId) || llmVisionProviders[0] || null;
 
   useEffect(() => {
     if (provider === 'hf_space' && model && !canUseHfSpace) {
@@ -656,6 +699,58 @@ export function ImageReverseModal({
     finally { setBusy(''); }
   }
 
+  async function submitLlmApiDirectly() {
+    if (!stage || busy) return;
+    if (!selectedLlmProvider) {
+      setError('尚未配置支持视觉能力的 LLM 渠道，请前往「设置 → 通知与外部服务」添加视觉渠道。');
+      return;
+    }
+    setBusy('submit');
+    setError('');
+    const body: ReverseSubmission = {
+      provider: 'llm_api',
+      model_key: 'llm-api-vision',
+      tag_model_key: null,
+      compute_spec: null,
+      account_id: null,
+      lifecycle: 'smart',
+      retain_idle_minutes: 15,
+      max_runtime_minutes: 5,
+      llm_provider_id: selectedLlmProvider.id,
+      llm_preset_id: llmPresetId || 'builtin:reverse_default',
+      expected_provider_version: selectedLlmProvider.version,
+      expected_target: selectedLlmProvider.canonical_target,
+      expected_model: selectedLlmProvider.model,
+      project_id: projectId,
+      staged_image_id: stage.staged_image_id,
+      target_mode: 'llm_api',
+      target_instance_id: null,
+      confirm_lifetime_shortening: false,
+      output_style: currentStyle,
+      ...(currentStyle === 'workflow_json' && workflow ? {
+        workflow_id: workflow.workflow_id, workflow_version: workflow.workflow_version,
+      } : {}),
+      extra_instruction: extra,
+      wd14_general_threshold: safeGeneral,
+      wd14_character_threshold: safeCharacter,
+      wd14_general_mcut: generalMcut,
+      wd14_character_mcut: characterMcut,
+      wd14_keep_rating: rating,
+      wd14_replace_underscores: replaceUnderscores,
+    };
+    const key = keyId();
+    try {
+      const created = await createReverseJob(body, key);
+      bound.current = true;
+      setJob(created);
+      onJob(created);
+    } catch (cause) {
+      setError(apiMessage(cause));
+    } finally {
+      setBusy('');
+    }
+  }
+
   async function submit() {
     if (!target?.selectable || !stage || busy || (target.will_shorten_lifetime && !shortening)) return;
     if (isHfSpace && !target.space_url) {
@@ -805,6 +900,98 @@ export function ImageReverseModal({
           }}
         />
 
+        {/* 计算来源选择：自部署 / HF Space vs LLM 视觉 API（免 GPU） */}
+        <div className={styles.segmented} role="tablist" aria-label="反推计算来源">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={!isLlmApi}
+            data-active={!isLlmApi}
+            onClick={() => {
+              if (isLlmApi) {
+                setProvider(realEnabled ? 'colab' : 'mock');
+                setModel('wd14-swinv2-v3');
+                setSpecIndex('');
+              }
+            }}
+          >
+            Colab / HF Space 反推
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={isLlmApi}
+            data-active={isLlmApi}
+            onClick={() => {
+              setProvider('llm_api');
+              setReverseMode('single');
+              setModel('llm-api-vision');
+              setStyle('english_detailed');
+              setSpecIndex('');
+            }}
+          >
+            LLM 视觉 API（免 GPU）
+          </button>
+        </div>
+
+        {isLlmApi ? (
+          <div className={styles.stack}>
+            <div className={styles.reverseGrid}>
+              <label className="field">视觉 LLM 渠道
+                <select
+                  value={selectedLlmProvider?.id || ''}
+                  disabled={!llmVisionProviders.length}
+                  onChange={(e) => setLlmProviderId(e.target.value)}
+                >
+                  {!llmVisionProviders.length && <option value="">尚未配置支持视觉的 LLM 渠道</option>}
+                  {llmVisionProviders.map((p) => (
+                    <option key={p.id} value={p.id}>{p.name} · {p.model}</option>
+                  ))}
+                </select>
+              </label>
+              <label className="field">输出风格
+                <select value={currentStyle} onChange={(e) => setStyle(e.target.value as ReverseStyle)}>
+                  {(availableStyles || ['english_detailed', 'english_concise', 'chinese_detailed', 'danbooru_tags']).map((item) => (
+                    <option key={item} value={item}>{REVERSE_STYLE_LABELS[item]}</option>
+                  ))}
+                </select>
+              </label>
+            </div>
+            <label className="field">反推预设
+              <select value={llmPresetId} onChange={(e) => setLlmPresetId(e.target.value)}>
+                {llmReversePresets.length === 0 ? (
+                  <option value="builtin:reverse_default">默认 · 通用视觉反推</option>
+                ) : (
+                  llmReversePresets.map((p) => (
+                    <option key={p.id} value={p.id}>{p.readonly ? '★ ' : ''}{p.name}</option>
+                  ))
+                )}
+              </select>
+            </label>
+            <label className="field">附加指令（选填）
+              <textarea maxLength={500} rows={2} value={extra} placeholder="例如：重点描述人物服装纹理与光影氛围…" onChange={(e) => setExtra(e.target.value)} />
+            </label>
+            <div className={styles.reverseNotice}>
+              <span className="small">
+                {selectedLlmProvider
+                  ? <>发送目标：<strong>{selectedLlmProvider.name}</strong> · <code>{selectedLlmProvider.model}</code>（0 CU · 免开机）</>
+                  : '尚未配置可用视觉渠道，请前往「设置 → 通知与外部服务」添加并启用视觉能力。'}
+              </span>
+              <span className="muted small">
+                反推输入最高 {catalog?.llm_reverse_max_edge ?? 1344}px（配置长边超过 1344px 时自动按 1344px 执行），原图用完即物理销毁。
+              </span>
+            </div>
+            <button
+              className="button"
+              type="button"
+              disabled={!stage || !selectedLlmProvider || Boolean(busy)}
+              onClick={() => void submitLlmApiDirectly()}
+            >
+              {busy === 'submit' ? '正在提交视觉反推…' : '开始 LLM 视觉反推（免 GPU）'}
+            </button>
+          </div>
+        ) : (
+        <>
         <div className={styles.segmented} role="tablist" aria-label="反推模式">
           <button type="button" role="tab" aria-selected={reverseMode === 'single'} data-active={reverseMode === 'single'}
             disabled={!catalog} onClick={() => { setReverseMode('single'); setSpecIndex(''); }}>单模型</button>
@@ -826,9 +1013,9 @@ export function ImageReverseModal({
                 setModel(event.target.value); setSpecIndex('');
               }}>
                 {!catalog && <option value={modelKey}>正在加载模型目录…</option>}
-                {(Object.keys(FAMILY_NAMES) as ReverseCatalog['models'][number]['family'][]).map((family) =>
+                {(Object.keys(FAMILY_NAMES) as ReverseCatalog['models'][number]['family'][]).filter((f) => f !== 'llm_api').map((family) =>
                   <optgroup key={family} label={FAMILY_NAMES[family]}>
-                    {catalog?.models.filter((item) => item.family === family).map((item) =>
+                    {localCatalogModels.filter((item) => item.family === family).map((item) =>
                       <option key={item.model_key} value={item.model_key}>{item.label}</option>)}
                   </optgroup>)}
               </select>
@@ -1051,6 +1238,8 @@ export function ImageReverseModal({
         <button className="button" type="button" disabled={!stage || !model || Boolean(busy)} onClick={() => void loadPreview()}>
           {busy === 'preview' ? '正在检查可用实例…' : '开始反推'}
         </button>
+        </>
+        )}
       </>}
 
       {preview && !job && <section className={styles.stack} aria-label="确认反推算力">
@@ -1220,6 +1409,31 @@ export function ImageReverseModal({
                         <dd>HF Space 云端（0 CU{job.reverse_request.hf_space_custom ? ' · 自定义' : ''}）</dd>
                       </>
                     )}
+                    {(job.provider === 'llm_api' || job.reverse_request.target_mode === 'llm_api') && (
+                      <>
+                        <dt>运行方式</dt>
+                        <dd>
+                          LLM 视觉 API（0 CU）
+                          {reverseResult?.llm_provider_name || job.reverse_request.llm_provider_name
+                            ? ` · ${reverseResult?.llm_provider_name || job.reverse_request.llm_provider_name}`
+                            : ''}
+                          {reverseResult?.llm_model || job.reverse_request.llm_model
+                            ? ` (${reverseResult?.llm_model || job.reverse_request.llm_model})`
+                            : ''}
+                        </dd>
+                        {reverseResult?.usage?.total_tokens != null && (
+                          <>
+                            <dt>Token 用量</dt>
+                            <dd>
+                              {reverseResult.usage.total_tokens}
+                              {reverseResult.usage.prompt_tokens != null
+                                ? `（输入 ${reverseResult.usage.prompt_tokens} / 输出 ${reverseResult.usage.completion_tokens ?? 0}）`
+                                : ''}
+                            </dd>
+                          </>
+                        )}
+                      </>
+                    )}
                     {reverseResult?.inference_seconds != null && (
                       <>
                         <dt>推理耗时</dt><dd>{formatDuration(reverseResult.inference_seconds)}</dd>
@@ -1233,6 +1447,17 @@ export function ImageReverseModal({
                   </>
                 )}
               </dl>
+
+              {reverseResult?.thinking && (
+                <details className="foldable">
+                  <summary>思考过程（{reverseResult.thinking.length} 字）</summary>
+                  <div className="foldContent">
+                    <pre style={{ margin: 0, whiteSpace: 'pre-wrap', wordBreak: 'break-word', fontSize: 12, maxHeight: 220, overflowY: 'auto' }}>
+                      {reverseResult.thinking}
+                    </pre>
+                  </div>
+                </details>
+              )}
 
               {hasWd14Tags && (
                 <details className={`foldable ${styles.reverseControlSection}`} open={controlsOpen}>

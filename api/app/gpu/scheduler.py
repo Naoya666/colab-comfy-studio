@@ -3122,6 +3122,33 @@ class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin, SchedulerRevers
                     stage_detail=None,
                 )
             return job
+        if is_reverse(job) and self._provider_name(job) == "llm_api":
+            from ..reverse_llm_runner import cancel_llm_reverse_job
+
+            if job.get("cancel_requested"):
+                cancel_llm_reverse_job(job["id"])
+                self._reverse_delete_input(job)
+                return self._set_state(
+                    job,
+                    "cancelled",
+                    "LLM 视觉反推已取消",
+                    requested_outcome="cancelled",
+                    stage_progress=None,
+                    stage_detail=None,
+                )
+            if self._expired(job):
+                cancel_llm_reverse_job(job["id"])
+                self._reverse_delete_input(job)
+                return self._set_state(
+                    job,
+                    "failed",
+                    "LLM 视觉反推超时",
+                    error_code="LLM_API_TIMEOUT",
+                    error_message="LLM 视觉反推超时，请重试",
+                    stage_progress=None,
+                    stage_detail=None,
+                )
+            return job
         if self._provider_name(job) == "colab" and state in {"preparing", "loading", "running", "uploading"}:
             from .credential_lifecycle import handle_lease_auth_failure
 
@@ -3448,6 +3475,20 @@ class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin, SchedulerRevers
                 job,
                 "cancelled",
                 "云端反推已取消",
+                cancel_requested=True,
+                requested_outcome="cancelled",
+                stage_progress=None,
+                stage_detail=None,
+            )
+        if is_reverse(job) and self._provider_name(job) == "llm_api":
+            from ..reverse_llm_runner import cancel_llm_reverse_job
+
+            cancel_llm_reverse_job(job_id)
+            self._reverse_delete_input(job)
+            return self._set_state(
+                job,
+                "cancelled",
+                "LLM 视觉反推已取消",
                 cancel_requested=True,
                 requested_outcome="cancelled",
                 stage_progress=None,

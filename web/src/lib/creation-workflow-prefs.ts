@@ -10,6 +10,7 @@ export interface CreationWorkflowPrefItem {
   cover_disabled: boolean;
   display_title: string | null;
   short_note: string | null;
+  llm_prompt_notes?: string | null;
   last_used_at: number | null;
 }
 
@@ -29,6 +30,7 @@ export interface CreationWorkflowPrefItemPatch {
   cover_disabled?: boolean;
   display_title?: string | null;
   short_note?: string | null;
+  llm_prompt_notes?: string | null;
   touch_used?: boolean;
 }
 

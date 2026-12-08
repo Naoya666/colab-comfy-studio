@@ -103,11 +103,22 @@ MODELS = {
         (QWEN3_REPO, QWEN3_REV, "mmproj-Qwen3VL-8B-Instruct-F16.gguf", 1159029824,
          "ca524100ebf825c9a870db1c580d03879e0da0ab2541697e2458e64891cf9d38"),
     ),
+    "llm-api-vision": {
+        "label": "LLM 视觉 API（免 GPU）",
+        "family": "llm_api",
+        "engine": "openai_compat_vlm",
+        "min_compute": "cloud",
+        "min_vram_gb": 0,
+        "output_styles": list(PROMPTS.keys()),
+        "artifacts": [],
+    },
 }
 
 
 def check_reverse_compute_eligibility(model, runtime_spec, *, measured=False):
     """Return (eligible, warning/error). Measured VRAM is expressed in GiB."""
+    if model.get("min_compute") == "cloud":
+        return False, "云端 LLM 视觉 API 无需 GPU 实例"
     spec = runtime_spec.get("key", runtime_spec)
     variant = str(spec.get("variant") or "").removeprefix("VARIANT_")
     accelerator = str(spec.get("accelerator") or "").upper()

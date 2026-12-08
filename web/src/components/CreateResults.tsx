@@ -1,5 +1,5 @@
 import { memo, useState } from 'react';
-import { ArrowUpRight, Download, Film, Image as ImageIcon, Maximize2, Star, Trash2 } from 'lucide-react';
+import { ArrowUpRight, Download, Film, Image as ImageIcon, Maximize2, Sparkles, Star, Trash2 } from 'lucide-react';
 import { assetUrl, type GalleryAsset, type GpuJob } from '../lib/gpu-api';
 import { formatAllocationRetryHeadline } from '../lib/allocation-retry-copy';
 import { jobStageLabel, jobStateLabel } from '../lib/job-stage-rows';
@@ -15,7 +15,7 @@ function isMedia(asset: GalleryAsset) {
 
 export const CreateResults = memo(function CreateResults({
   jobs, count, gallery, error, onOpen, onJobs, onFavorite, onDelete,
-  onUseAsReference, onUseForUpscale, onUseForReverse, imageActionMode = 'reference', onImageActionModeChange,
+  onUseAsReference, onUseForUpscale, onUseForReverse, onSendToLlmAssistant, imageActionMode = 'reference', onImageActionModeChange,
   referenceSupported = true, upscaleAvailable = false,
   activePresetName, onSetPresetCover, activeWorkflowName, onSetWorkflowCover,
 }: {
@@ -30,6 +30,7 @@ export const CreateResults = memo(function CreateResults({
   onUseAsReference?: (asset: GalleryAsset) => void;
   onUseForUpscale?: (asset: GalleryAsset) => void;
   onUseForReverse?: (asset: GalleryAsset) => void;
+  onSendToLlmAssistant?: (asset: GalleryAsset) => void;
   imageActionMode?: ImageActionMode;
   onImageActionModeChange?: (next: ImageActionMode) => void;
   referenceSupported?: boolean;
@@ -112,6 +113,18 @@ export const CreateResults = memo(function CreateResults({
                 referenceSupported={referenceSupported}
                 upscaleAvailable={upscaleAvailable}
               />
+            )}
+            {onSendToLlmAssistant && preview.mime.startsWith('image/') && (
+              <button
+                type="button"
+                className="button secondary small"
+                disabled={preview.local_file_present === false}
+                title={preview.local_file_present === false ? '本地原图已清理，请先从图床拉回本地' : '附带此图打开 AI 提示词助手（不修改工作流参考槽）'}
+                onClick={() => onSendToLlmAssistant(preview)}
+              >
+                <Sparkles size={14} strokeWidth={1.6} aria-hidden />
+                发给提示词助手
+              </button>
             )}
             {onSetPresetCover && preview.mime.startsWith('image/') && (
               <button
