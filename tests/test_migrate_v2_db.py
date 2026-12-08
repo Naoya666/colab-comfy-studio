@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
 import subprocess
@@ -17,10 +18,30 @@ def _seed_v1_database(db_path: Path) -> None:
     """Create a realistic v1 studio.db containing retained + retired tables and rows."""
     store = Store(f"sqlite:///{db_path}")
     repo = Repository(store)
+    fixed_prompt_sha = hashlib.sha256(b"fixed-prompts:owner:proj-1:wf-1").hexdigest()
+    unrelated_sha = hashlib.sha256(b"native-other:owner:item-1").hexdigest()
     store.create("projects", "owner", {"id": "proj-1", "title": "My Native Project"}, record_id="proj-1")
     store.create("settings", "owner", {"id": "creation-workflow-prefs:owner", "items": {}}, record_id="creation-workflow-prefs:owner")
+    store.create("settings", "owner", {"items": {"wf-1": {"family": "Flux"}}}, record_id="creation-workflow-prefs-0123456789abcdef0123456789abcdef")
+    store.create("settings", "owner", {"account_id": "acc-1", "path_code": "secret"}, record_id="creation-api:owner")
+    store.create("settings", "owner", {"mode": "e2ee"}, record_id="creation-output-transport:owner")
     store.create("settings", "owner", {"id": "fixed-prompts:proj-1:wf-1", "positive": {"text": "old"}}, record_id="fixed-prompts:proj-1:wf-1")
+    store.create(
+        "settings",
+        "owner",
+        {
+            "kind": "fixed_prompts",
+            "project_id": "proj-1",
+            "workflow_id": "wf-1",
+            "positive": {"enabled": True, "text": "masterpiece", "position": "prefix", "separator": "comma"},
+            "negative": {"enabled": True, "text": "", "position": "prefix", "separator": "comma"},
+        },
+        record_id=fixed_prompt_sha,
+    )
     store.create("settings", "owner", {"id": "telegram_notify", "enabled": True, "chat_id": "12345"}, record_id="telegram_notify")
+    store.create("settings", "owner", {"account_id": "acc-1", "path_code": "native-ok"}, record_id="native-api:owner")
+    store.create("settings", "owner", {"items": {"comfy:a.json": {"category": "Flux"}}}, record_id="native-workflow-prefs-0123456789abcdef0123456789abcdef")
+    store.create("settings", "owner", {"kind": "custom_retained", "value": 1}, record_id=unrelated_sha)
     store.create(
         "gpu_instances",
         "owner",
@@ -142,8 +163,8 @@ def test_migrate_v2_dry_run_does_not_modify_source(tmp_path: Path):
         "gpu_batches",
         "gpu_presets",
     }
-    assert report["retired_settings_dropped"] == 2
-    assert report["tables_migrated"]["settings"] >= 1
+    assert report["retired_settings_dropped"] == 6
+    assert report["tables_migrated"]["settings"] >= 4
     assert report["tables_migrated"]["projects"] == 1
 
     # Confirm source database is completely untouched
@@ -178,10 +199,19 @@ def test_migrate_v2_target_cleans_and_boots_cleanly(tmp_path: Path):
 
         proj_ids = [r[0] for r in conn.execute("SELECT id FROM projects")]
         assert proj_ids == ["proj-1"]
+        fixed_prompt_sha = hashlib.sha256(b"fixed-prompts:owner:proj-1:wf-1").hexdigest()
+        unrelated_sha = hashlib.sha256(b"native-other:owner:item-1").hexdigest()
         setting_ids = {r[0] for r in conn.execute("SELECT id FROM settings")}
         assert "telegram_notify" in setting_ids
+        assert "native-api:owner" in setting_ids
+        assert "native-workflow-prefs-0123456789abcdef0123456789abcdef" in setting_ids
+        assert unrelated_sha in setting_ids
         assert "creation-workflow-prefs:owner" not in setting_ids
+        assert "creation-workflow-prefs-0123456789abcdef0123456789abcdef" not in setting_ids
+        assert "creation-api:owner" not in setting_ids
+        assert "creation-output-transport:owner" not in setting_ids
         assert "fixed-prompts:proj-1:wf-1" not in setting_ids
+        assert fixed_prompt_sha not in setting_ids
 
         cpu_inst = json.loads(conn.execute("SELECT data FROM gpu_instances WHERE id='inst-cpu-1'").fetchone()[0])
         assert cpu_inst["instance_pool"] == "cpu_transfer"

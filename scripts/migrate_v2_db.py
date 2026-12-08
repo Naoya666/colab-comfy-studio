@@ -44,6 +44,8 @@ RETIRED_TABLES = (
 
 RETIRED_SETTING_PREFIXES = (
     "creation-workflow-prefs:",
+    "creation-workflow-prefs-",
+    "creation-api:",
     "creation-api-config:",
     "creation_api_config:",
     "creation-output-transport:",
@@ -55,6 +57,10 @@ RETIRED_SETTING_PREFIXES = (
 RETIRED_SETTING_IDS = frozenset({
     "creation_api_config",
     "creation_output_transport",
+})
+
+RETIRED_SETTING_KINDS = frozenset({
+    "fixed_prompts",
 })
 
 TARGET_ALEMBIC_REVISION = "0013_remove_creation_mode"
@@ -110,10 +116,29 @@ def _normalize_pool_in_payload(table: str, payload: dict[str, Any]) -> tuple[dic
     return out, changed
 
 
-def _is_retired_setting(setting_id: str) -> bool:
+def _parse_json_object(raw_data: Any) -> dict[str, Any] | None:
+    if isinstance(raw_data, dict):
+        return raw_data
+    if isinstance(raw_data, (str, bytes, bytearray)):
+        try:
+            parsed = json.loads(raw_data)
+        except Exception:
+            return None
+        return parsed if isinstance(parsed, dict) else None
+    return None
+
+
+def _is_retired_setting(setting_id: str, raw_data: Any = None) -> bool:
     if setting_id in RETIRED_SETTING_IDS:
         return True
-    return any(setting_id.startswith(prefix) for prefix in RETIRED_SETTING_PREFIXES)
+    if any(setting_id.startswith(prefix) for prefix in RETIRED_SETTING_PREFIXES):
+        return True
+    parsed = _parse_json_object(raw_data)
+    if parsed is not None:
+        kind = parsed.get("kind")
+        if isinstance(kind, str) and kind in RETIRED_SETTING_KINDS:
+            return True
+    return False
 
 
 def _table_exists(conn: sqlite3.Connection, table: str) -> bool:
@@ -167,8 +192,11 @@ def migrate_database(
 
         retired_settings_count = 0
         if "settings" in src_tables:
-            for row in src_conn.execute("SELECT id FROM settings"):
-                if _is_retired_setting(str(row["id"])):
+            settings_cols = _table_columns(src_conn, "settings")
+            has_data = "data" in settings_cols
+            query = "SELECT id, data FROM settings" if has_data else "SELECT id FROM settings"
+            for row in src_conn.execute(query):
+                if _is_retired_setting(str(row["id"]), row["data"] if has_data else None):
                     retired_settings_count += 1
 
         report: dict[str, Any] = {
@@ -243,7 +271,9 @@ def migrate_database(
                     batch: list[tuple[Any, ...]] = []
                     for row in src_conn.execute(f'SELECT {cols_sql} FROM "{table}"'):
                         values = {c: row[c] for c in shared_cols}
-                        if table == "settings" and _is_retired_setting(str(values.get("id") or "")):
+                        if table == "settings" and _is_retired_setting(
+                            str(values.get("id") or ""), values.get("data")
+                        ):
                             continue
                         if table in _POOL_TABLES and "data" in values and values["data"] is not None:
                             raw_data = values["data"]
