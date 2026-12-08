@@ -1,6 +1,13 @@
 import { useEffect, useRef, useState } from 'react';
 import { AlertTriangle, RefreshCw, Upload, X } from 'lucide-react';
 import { ApiError, apiMessage, fetchWorkflowFromUrl, type WorkflowVersionConflictDetail } from '../lib/gpu-api';
+import {
+  formatClipboardWorkflowImageError,
+  isGenericClipboardFilename,
+  isImageFile,
+  isPngFile,
+  type FileDropSource,
+} from '../lib/clipboard-paste';
 import type { PendingWorkflowDependencyInspect } from '../lib/model-library';
 import {
   extractPlainComfyWorkflow,
@@ -73,7 +80,7 @@ export function WorkflowImportWorkspace({
 
   useEffect(() => {
     const file = pending?.sourceKind === 'local' ? pending.file : undefined;
-    if (!file || (!file.name.toLowerCase().endsWith('.png') && file.type !== 'image/png')) {
+    if (!file || (!isPngFile(file) && !pending?.result.image_width)) {
       setThumbUrl('');
       return;
     }
@@ -184,21 +191,24 @@ export function WorkflowImportWorkspace({
     return importBundlePayload(classified.bundle);
   }
 
-  async function handleFile(file: File) {
+  async function handleFile(file: File, meta?: { source?: FileDropSource }) {
     const token = ++revision.current;
     setError('');
     setPlainComfyNotice('');
     setBusy(true);
     try {
-      const lower = file.name.toLowerCase();
-      if (lower.endsWith('.png') || file.type === 'image/png') {
+      if (isPngFile(file) || isImageFile(file)) {
         if (file.size > MAX_IMAGE) throw new Error('图片不能超过 32 MiB');
         const data = await extractPng(new Uint8Array(await file.arrayBuffer()), { allowParametersOnly: true });
         if (token !== revision.current) return;
         const hasComfyGraph = Boolean(data.workflow || data.prompt);
+        const label =
+          meta?.source === 'paste' && isGenericClipboardFilename(file.name)
+            ? '剪贴板 PNG 图片'
+            : (file.name || 'PNG 图片');
         setPending({
           sourceKind: 'local',
-          label: file.name,
+          label,
           file,
           result: data,
           canImportDraft: hasComfyGraph,
@@ -217,14 +227,19 @@ export function WorkflowImportWorkspace({
         throw new Error('JSON 格式错误，请检查文件内容');
       }
       if (token !== revision.current) return;
+      const jsonLabel =
+        meta?.source === 'paste' && isGenericClipboardFilename(file.name)
+          ? '剪贴板工作流 JSON'
+          : (file.name || '工作流 JSON');
       await handleJsonObject(parsed, {
-        label: file.name,
+        label: jsonLabel,
         fileSize: file.size,
         warnings: sanitizedNonFinite ? ['JSON 包含非标准数值（NaN/Infinity），已自动转换为 null'] : [],
       });
     } catch (cause) {
       if (token === revision.current) {
-        setError(apiMessage(cause));
+        const clipboardError = formatClipboardWorkflowImageError(cause, meta?.source);
+        setError(clipboardError || apiMessage(cause));
       }
     } finally {
       if (token === revision.current) setBusy(false);
@@ -371,7 +386,7 @@ export function WorkflowImportWorkspace({
 
       {!conflict && (
         <WorkflowSourceDropzone
-          title="拖入或选择工作流文件（.json / .png 原图）"
+          title="拖入、粘贴或选择工作流文件（.json / .png 原图）"
           description="支持 Studio 工作流包 JSON、普通 ComfyUI 工作流 JSON 及 PNG 原图（支持 ComfyUI / A1111 参数预览，本地解包或服务端安全拉取远程链接）。"
           busy={anyBusy}
           busyLabel={importing ? '导入中…' : '解析中…'}
@@ -382,6 +397,7 @@ export function WorkflowImportWorkspace({
           pastePlaceholder="粘贴 Studio 工作流包 JSON 或普通 ComfyUI 工作流 / API Prompt JSON"
           pasteSubmitLabel="解析 / 导入"
           pasteBusyLabel="处理中…"
+          pasteEnabled={!pending}
           onSelectFile={handleFile}
           onSubmitUrl={handleUrl}
           onSubmitPaste={handlePaste}

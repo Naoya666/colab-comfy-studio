@@ -1,5 +1,11 @@
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { FolderOpen, Image as ImageIcon, ImageUp, Link2, Loader2, RefreshCw, Sparkles } from 'lucide-react';
+import {
+  isCoveredByOtherModal,
+  isEditableTarget,
+  resolveImageClipboardPaste,
+  type FileDropSource,
+} from '../lib/clipboard-paste';
 import { assetUrl, type GalleryAsset, type ReverseStage } from '../lib/gpu-api';
 import styles from '../gpu.module.css';
 
@@ -18,7 +24,8 @@ export interface ImageSourceDropzoneProps {
   assetsLoading?: boolean;
   assets: GalleryAsset[] | null;
   referenceId?: string;
-  onSelectFile: (file: File) => void | Promise<void>;
+  pasteEnabled?: boolean;
+  onSelectFile: (file: File, meta?: { source?: FileDropSource }) => void | Promise<void>;
   onSubmitUrl: (url: string) => boolean | void | Promise<boolean | void>;
   onOpenGallery: () => void | Promise<void>;
   onSelectAsset: (assetId: string, label?: string) => void | Promise<void>;
@@ -34,6 +41,7 @@ export function ImageSourceDropzone({
   assetsLoading = false,
   assets,
   referenceId,
+  pasteEnabled = true,
   onSelectFile,
   onSubmitUrl,
   onOpenGallery,
@@ -41,6 +49,7 @@ export function ImageSourceDropzone({
   onSelectReference,
   onReadEmbedded,
 }: ImageSourceDropzoneProps) {
+  const containerRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [dragActive, setDragActive] = useState(false);
   const [mode, setMode] = useState<SecondaryMode>('none');
@@ -49,22 +58,64 @@ export function ImageSourceDropzone({
 
   const showDropzone = !stage || replacing;
 
-  async function handleFile(file: File) {
-    await onSelectFile(file);
+  async function handleFile(file: File, source: FileDropSource = 'picker') {
+    await onSelectFile(file, { source });
     setReplacing(false);
     setMode('none');
   }
 
-  async function handleUrlSubmit(event: React.FormEvent) {
-    event.preventDefault();
-    if (busy || !urlText.trim()) return;
-    const ok = await onSubmitUrl(urlText.trim());
+  async function handleUrlValue(rawUrl: string) {
+    const trimmed = rawUrl.trim();
+    if (busy || !trimmed) return;
+    const ok = await onSubmitUrl(trimmed);
     if (ok !== false) {
       setUrlText('');
       setMode('none');
       setReplacing(false);
     }
   }
+
+  async function handleUrlSubmit(event: React.FormEvent) {
+    event.preventDefault();
+    await handleUrlValue(urlText);
+  }
+
+  const handlersRef = useRef({ busy, handleFile, handleUrlValue });
+  handlersRef.current = { busy, handleFile, handleUrlValue };
+
+  useEffect(() => {
+    if (!pasteEnabled) return;
+    const handleWindowPaste = (event: ClipboardEvent) => {
+      const current = handlersRef.current;
+      if (current.busy) return;
+      if (isCoveredByOtherModal(containerRef.current)) return;
+
+      const target = event.target || (typeof document !== 'undefined' ? document.activeElement : null);
+      const host = containerRef.current?.closest('dialog[open], [aria-modal="true"]') || containerRef.current;
+      const insideHost = Boolean(
+        host
+        && typeof Node !== 'undefined'
+        && target instanceof Node
+        && host.contains(target),
+      );
+      const action = resolveImageClipboardPaste(event.clipboardData, {
+        targetIsEditable: isEditableTarget(target),
+        allowFileWhenEditable: insideHost,
+      });
+      if (action.kind === 'ignore') return;
+
+      event.preventDefault();
+      event.stopPropagation();
+      if (action.kind === 'image') {
+        void current.handleFile(action.file, 'paste');
+      } else if (action.kind === 'url') {
+        void current.handleUrlValue(action.url);
+      }
+    };
+
+    window.addEventListener('paste', handleWindowPaste, true);
+    return () => window.removeEventListener('paste', handleWindowPaste, true);
+  }, [pasteEnabled]);
 
   async function toggleGallery() {
     if (mode === 'gallery') {
@@ -76,7 +127,7 @@ export function ImageSourceDropzone({
   }
 
   return (
-    <div className={styles.stack}>
+    <div ref={containerRef} className={styles.stack}>
       <input
         ref={fileInputRef}
         type="file"
@@ -85,7 +136,7 @@ export function ImageSourceDropzone({
         onChange={(event) => {
           const file = event.currentTarget.files?.[0];
           event.currentTarget.value = '';
-          if (file) void handleFile(file);
+          if (file) void handleFile(file, 'picker');
         }}
       />
 
@@ -110,7 +161,7 @@ export function ImageSourceDropzone({
             event.preventDefault();
             setDragActive(false);
             const file = event.dataTransfer.files?.[0];
-            if (file) void handleFile(file);
+            if (file) void handleFile(file, 'drop');
           }}
         >
           <img className={styles.reverseCompactThumb} src={stage.thumbnail} alt="反推图片预览" />
@@ -172,12 +223,12 @@ export function ImageSourceDropzone({
               event.preventDefault();
               setDragActive(false);
               const file = event.dataTransfer.files?.[0];
-              if (file) void handleFile(file);
+              if (file) void handleFile(file, 'drop');
             }}
           >
             <ImageUp size={20} strokeWidth={1.6} aria-hidden />
             <strong>拖入、粘贴或选择需要反推的图片</strong>
-            <span className="muted small">支持 PNG / JPG / WebP / GIF / BMP · 最大 20 MiB</span>
+            <span className="muted small">支持 PNG / JPG / WebP / GIF / BMP · 最大 20 MiB · 支持 Ctrl+V / ⌘V 直接粘贴</span>
             <div className="actions">
               <button
                 type="button"

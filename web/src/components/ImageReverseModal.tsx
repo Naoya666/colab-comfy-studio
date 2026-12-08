@@ -30,6 +30,7 @@ import { HIGH_MEM_ONLY_ACCELERATORS } from '../lib/gpu-spec-order';
 import { keyId, terminalStates } from '../lib/ui-helpers';
 import type { GpuAccount } from './AccountDirectory';
 import { ImageSourceDropzone, type ImageSourceMeta } from './ImageSourceDropzone';
+import { isGenericClipboardFilename } from '../lib/clipboard-paste';
 import { JsonCodeBlock } from './JsonCodeBlock';
 import { ReverseTagBreakdown } from './ReverseTagBreakdown';
 import { StageTimelineBar } from './StageTimelineBar';
@@ -858,13 +859,6 @@ export function ImageReverseModal({
       aria-labelledby="image-reverse-title"
       onCancel={(event) => { event.preventDefault(); close(); }}
       onClick={(event) => { if (event.target === event.currentTarget) close(); }}
-      onPaste={(event) => {
-        const file = Array.from(event.clipboardData.files).find((item) => item.type.startsWith('image/'));
-        if (file && !job && !preview) {
-          event.preventDefault();
-          void stageSource(file, { kind: 'upload', label: '剪贴板粘贴' });
-        }
-      }}
     >
       <div className={styles.cardHead}>
         <h2 id="image-reverse-title"><ScanText size={18} aria-hidden /> 图片反推</h2>
@@ -881,8 +875,12 @@ export function ImageReverseModal({
           assetsLoading={busy === 'assets'}
           assets={assets}
           referenceId={referenceId}
-          onSelectFile={(file) => {
-            void stageSource(file, { kind: 'upload', label: file.name ? `本地上传 · ${file.name}` : '本地上传' });
+          pasteEnabled={busy !== 'stage' && busy !== 'submit'}
+          onSelectFile={(file, meta) => {
+            const label = meta?.source === 'paste'
+              ? (isGenericClipboardFilename(file.name) ? '剪贴板粘贴' : `剪贴板粘贴 · ${file.name}`)
+              : (file.name ? `本地上传 · ${file.name}` : '本地上传');
+            void stageSource(file, { kind: 'upload', label });
           }}
           onSubmitUrl={(nextUrl) => stageSource({ source_kind: 'url', url: nextUrl })}
           onOpenGallery={loadGalleryAssets}

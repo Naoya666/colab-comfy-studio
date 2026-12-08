@@ -26,6 +26,7 @@ import { DanbooruModal } from '../components/DanbooruModal';
 import { ImageReverseModal, type ReverseApplyMode, type ReverseLaunchSource } from '../components/ImageReverseModal';
 import { LlmPromptAssistantDrawer, type LlmBackfillPayload } from '../components/LlmPromptAssistantDrawer';
 import { addPromptFavorite } from '../lib/prompt-library-api';
+import { extractClipboardFiles, isCoveredByOtherModal } from '../lib/clipboard-paste';
 import { ReferencePicker, supportsReferences } from '../components/ReferencePicker';
 import { RuntimeSelection, hasReusableCreationInstanceForSpec, isAccountSelectable } from '../components/RuntimeSelection';
 import type { RuntimeSelectionValue } from '../components/RuntimeSelection';
@@ -544,7 +545,8 @@ export function CreatePanel({
 
   async function handleFormPaste(e: React.ClipboardEvent) {
     if (!manifest || !supportsReferences(manifest)) return;
-    const files = Array.from(e.clipboardData?.files || []).filter((f) => /^(image|video|audio)\//.test(f.type));
+    if (isCoveredByOtherModal(e.currentTarget)) return;
+    const files = extractClipboardFiles(e.clipboardData).filter((f) => /^(image|video|audio)\//.test(f.type));
     if (!files.length) return;
     e.preventDefault();
     const uploaded = await onUpload(files[0]);

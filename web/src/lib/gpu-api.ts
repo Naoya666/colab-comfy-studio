@@ -1,3 +1,4 @@
+import { fallbackImageFilename } from './clipboard-paste';
 import type { GpuSpecKey } from './gpu-spec-order';
 import type { FixedPromptConfig, PromptComposition } from './fixed-prompts';
 import type {
@@ -1110,7 +1111,7 @@ export const getReverseCatalog = (
 export const stageReverseImage = (source: File | { source_kind: 'url'; url: string } | { source_kind: 'asset'; asset_id: string }) => {
   if (source instanceof File) {
     const form = new FormData();
-    form.append('image', source);
+    form.append('image', source, source.name || fallbackImageFilename(source.type));
     return apiFetch<ReverseStage>('/api/gpu/reverse/stage', { method: 'POST', body: form }, 45000);
   }
   return apiFetch<ReverseStage>('/api/gpu/reverse/stage', post(source), 45000);

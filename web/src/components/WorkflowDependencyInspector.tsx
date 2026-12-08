@@ -10,6 +10,13 @@ import {
   X,
 } from 'lucide-react';
 import { apiMessage } from '../lib/gpu-api';
+import {
+  formatClipboardWorkflowImageError,
+  isGenericClipboardFilename,
+  isImageFile,
+  isPngFile,
+  type FileDropSource,
+} from '../lib/clipboard-paste';
 import { useBodyScrollLock } from '../lib/modal-scroll-lock';
 import {
   ACTIVE_MODEL_STATES,
@@ -582,16 +589,19 @@ export function WorkflowDependencyInspector({
     }
   }
 
-  async function handleFile(file: File) {
+  async function handleFile(file: File, meta?: { source?: FileDropSource }) {
     setError('');
-    const lower = file.name.toLowerCase();
     try {
-      if (lower.endsWith('.png') || file.type === 'image/png') {
+      if (isPngFile(file) || isImageFile(file)) {
         if (file.size > MAX_IMAGE) throw new Error('图片不能超过 32 MiB');
         const extracted = await extractPng(new Uint8Array(await file.arrayBuffer()));
+        const label =
+          meta?.source === 'paste' && isGenericClipboardFilename(file.name)
+            ? '剪贴板 PNG 图片'
+            : (file.name || 'PNG 图片');
         await runInspect(
           { workflow: extracted.workflow, prompt: extracted.prompt },
-          file.name,
+          label,
           extracted.warnings.filter((w) => !w.includes('无法可靠自动转换为 API prompt')),
         );
         return;
@@ -601,13 +611,21 @@ export function WorkflowDependencyInspector({
       if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
         throw new Error('JSON 根节点必须是对象');
       }
+      const jsonLabel =
+        meta?.source === 'paste' && isGenericClipboardFilename(file.name)
+          ? '剪贴板工作流 JSON'
+          : (file.name || '工作流 JSON');
       await runInspect(
         parsed as Record<string, unknown>,
-        file.name,
+        jsonLabel,
         sanitizedNonFinite ? ['JSON 包含非标准数值（NaN/Infinity），已自动转换为 null'] : [],
       );
     } catch (cause) {
-      setError(cause instanceof SyntaxError ? 'JSON 格式错误，请检查文件内容' : apiMessage(cause));
+      const clipboardError = formatClipboardWorkflowImageError(cause, meta?.source);
+      setError(
+        clipboardError
+        || (cause instanceof SyntaxError ? 'JSON 格式错误，请检查文件内容' : apiMessage(cause)),
+      );
     }
   }
 
@@ -689,7 +707,7 @@ export function WorkflowDependencyInspector({
       {/* Import dropzone + URL + paste JSON */}
       {showDropzone && (
         <WorkflowSourceDropzone
-          title="拖入或选择 ComfyUI 工作流文件（.json / .png 原图）"
+          title="拖入、粘贴或选择 ComfyUI 工作流文件（.json / .png 原图）"
           description="支持可视化工作流 JSON（可自动提取节点内嵌下载链接）、API Prompt JSON、PNG 原图（本地解包或服务端安全拉取远程链接）"
           busy={busy}
           busyLabel="解析检测中…"
@@ -700,6 +718,7 @@ export function WorkflowDependencyInspector({
           pastePlaceholder="粘贴 ComfyUI 工作流 JSON 或 API Prompt JSON"
           pasteSubmitLabel="检测模型依赖"
           pasteBusyLabel="检测中…"
+          pasteEnabled={!previewOpen}
           onSelectFile={handleFile}
           onSubmitUrl={handleUrlSubmit}
           onSubmitPaste={handlePasteSubmit}

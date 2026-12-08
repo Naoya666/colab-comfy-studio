@@ -1,5 +1,11 @@
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { FileCode2, Link2, Loader2, Upload } from 'lucide-react';
+import {
+  isCoveredByOtherModal,
+  isEditableTarget,
+  resolveWorkflowClipboardPaste,
+  type FileDropSource,
+} from '../lib/clipboard-paste';
 import styles from '../gpu.module.css';
 
 type SecondaryMode = 'none' | 'url' | 'paste';
@@ -16,13 +22,14 @@ export interface WorkflowSourceDropzoneProps {
   pastePlaceholder?: string;
   pasteSubmitLabel?: string;
   pasteBusyLabel?: string;
-  onSelectFile: (file: File) => void | Promise<void>;
+  pasteEnabled?: boolean;
+  onSelectFile: (file: File, meta?: { source?: FileDropSource }) => void | Promise<void>;
   onSubmitUrl: (url: string) => boolean | void | Promise<boolean | void>;
   onSubmitPaste: (text: string) => boolean | void | Promise<boolean | void>;
 }
 
 export function WorkflowSourceDropzone({
-  title = '拖入或选择 ComfyUI 工作流文件（.json / .png 原图）',
+  title = '拖入、粘贴或选择 ComfyUI 工作流文件（.json / .png 原图）',
   description,
   busy = false,
   busyLabel = '解析中…',
@@ -33,15 +40,56 @@ export function WorkflowSourceDropzone({
   pastePlaceholder = '粘贴工作流 JSON',
   pasteSubmitLabel = '解析 JSON',
   pasteBusyLabel = '处理中…',
+  pasteEnabled = true,
   onSelectFile,
   onSubmitUrl,
   onSubmitPaste,
 }: WorkflowSourceDropzoneProps) {
+  const containerRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [dragActive, setDragActive] = useState(false);
   const [mode, setMode] = useState<SecondaryMode>('none');
   const [urlText, setUrlText] = useState('');
   const [pasteText, setPasteText] = useState('');
+
+  const handlersRef = useRef({ busy, onSelectFile, onSubmitUrl, onSubmitPaste });
+  handlersRef.current = { busy, onSelectFile, onSubmitUrl, onSubmitPaste };
+
+  useEffect(() => {
+    if (!pasteEnabled) return;
+    const handleWindowPaste = (event: ClipboardEvent) => {
+      const current = handlersRef.current;
+      if (current.busy) return;
+      if (isCoveredByOtherModal(containerRef.current)) return;
+
+      const target = event.target || (typeof document !== 'undefined' ? document.activeElement : null);
+      const insideSelf = Boolean(
+        containerRef.current
+        && typeof Node !== 'undefined'
+        && target instanceof Node
+        && containerRef.current.contains(target),
+      );
+      const action = resolveWorkflowClipboardPaste(event.clipboardData, {
+        targetIsEditable: isEditableTarget(target),
+        allowFileWhenEditable: insideSelf,
+      });
+      if (action.kind === 'ignore') return;
+
+      event.preventDefault();
+      event.stopPropagation();
+      setMode('none');
+      if (action.kind === 'file') {
+        void current.onSelectFile(action.file, { source: 'paste' });
+      } else if (action.kind === 'url') {
+        void current.onSubmitUrl(action.url);
+      } else if (action.kind === 'json') {
+        void current.onSubmitPaste(action.text);
+      }
+    };
+
+    window.addEventListener('paste', handleWindowPaste, true);
+    return () => window.removeEventListener('paste', handleWindowPaste, true);
+  }, [pasteEnabled]);
 
   async function submitUrl(event: React.FormEvent) {
     event.preventDefault();
@@ -63,7 +111,7 @@ export function WorkflowSourceDropzone({
   }
 
   return (
-    <div className={styles.stack}>
+    <div ref={containerRef} className={styles.stack}>
       <div
         className={`${styles.depDropzone} ${dragActive ? styles.dropActive : ''}`}
         onDragOver={(e) => {
@@ -75,7 +123,7 @@ export function WorkflowSourceDropzone({
           e.preventDefault();
           setDragActive(false);
           const file = e.dataTransfer.files?.[0];
-          if (file) void onSelectFile(file);
+          if (file) void onSelectFile(file, { source: 'drop' });
         }}
       >
         <input
@@ -86,7 +134,7 @@ export function WorkflowSourceDropzone({
           onChange={(e) => {
             const file = e.target.files?.[0];
             e.target.value = '';
-            if (file) void onSelectFile(file);
+            if (file) void onSelectFile(file, { source: 'picker' });
           }}
         />
         <Upload size={20} strokeWidth={1.6} aria-hidden />
@@ -122,6 +170,11 @@ export function WorkflowSourceDropzone({
             {mode === 'paste' ? '收起粘贴框' : pasteLabel}
           </button>
         </div>
+        {pasteEnabled && (
+          <span className="muted small">
+            支持直接按 Ctrl+V / ⌘V 读取剪贴板中的 PNG 原图、JSON 文件或链接
+          </span>
+        )}
       </div>
 
       {mode === 'url' && (
