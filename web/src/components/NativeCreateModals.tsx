@@ -8,12 +8,13 @@ import {
   Workflow,
   X,
 } from 'lucide-react';
-import { apiMessage, assetUrl, type GalleryAsset } from '../lib/gpu-api';
+import { apiMessage } from '../lib/gpu-api';
 import { useBodyScrollLock } from '../lib/modal-scroll-lock';
 import type { WorkspaceWorkflowItem } from '../lib/native-workspace';
 import {
   nativeCoverInitial,
   nativeCoverTone,
+  nativeWorkflowCoverUrl,
   nativeWorkflowPrefSource,
   nativeWorkflowTitle,
   patchNativeWorkflowPrefs,
@@ -30,14 +31,12 @@ import styles from '../gpu.module.css';
 export function NativeCreateWorkflowPickerModal({
   workflows,
   categories,
-  gallery,
   selectedKey,
   onSelect,
   onClose,
 }: {
   workflows: WorkspaceWorkflowItem[];
   categories: string[];
-  gallery: GalleryAsset[];
   selectedKey: string;
   onSelect: (wf: WorkspaceWorkflowItem) => void;
   onClose: () => void;
@@ -47,8 +46,7 @@ export function NativeCreateWorkflowPickerModal({
   const [query, setQuery] = useState('');
   const [catFilter, setCatFilter] = useState<string>('__all__');
   const [sourceFilter, setSourceFilter] = useState<'all' | 'warmup' | 'comfy'>('all');
-
-  const galleryById = useMemo(() => new Map(gallery.map((g) => [g.id, g])), [gallery]);
+  const [brokenCovers, setBrokenCovers] = useState<Set<string>>(() => new Set());
 
   const visibleWorkflows = useMemo(
     () => workflows.filter((w) => !w.hidden && (w.source === 'warmup' || w.source === 'comfy')),
@@ -158,7 +156,9 @@ export function NativeCreateWorkflowPickerModal({
               {filtered.map((wf) => {
                 const key = `${wf.source}:${wf.path}`;
                 const title = nativeWorkflowTitle(wf);
-                const cover = wf.cover_asset_id ? galleryById.get(wf.cover_asset_id) : undefined;
+                const coverUrl = wf.cover_asset_id && !brokenCovers.has(wf.cover_asset_id)
+                  ? nativeWorkflowCoverUrl(wf.cover_asset_id, true)
+                  : null;
                 const active = key === selectedKey;
                 return (
                   <button
@@ -171,8 +171,17 @@ export function NativeCreateWorkflowPickerModal({
                   >
                     <div className={orgStyles.wfTileRow} style={{ alignItems: 'center' }}>
                       <div className={orgStyles.coverBox}>
-                        {cover ? (
-                          <img src={assetUrl(cover, true)} alt="" loading="lazy" />
+                        {coverUrl ? (
+                          <img
+                            src={coverUrl}
+                            alt=""
+                            loading="lazy"
+                            onError={() => {
+                              if (wf.cover_asset_id) {
+                                setBrokenCovers((prev) => new Set(prev).add(wf.cover_asset_id!));
+                              }
+                            }}
+                          />
                         ) : (
                           <div className={orgStyles.coverFallback} data-tone={nativeCoverTone(wf.category, wf.path)}>
                             {nativeCoverInitial(title, wf.category)}

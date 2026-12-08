@@ -811,3 +811,100 @@ def test_workspace_http_routes_auth_and_contract(tmp_path: Path, monkeypatch):
         del_resp = client.request("DELETE", "/api/gpu/native/workspace/env-cache", json={"keys": ["native-env-v2-bloated"]}, headers=auth_headers)
         assert del_resp.status_code == 200
         assert del_resp.json()["data"]["deleted_keys"] == ["native-env-v2-bloated"]
+
+
+def test_workspace_overview_persistent_sqlite_cache_and_incremental_parsing(tmp_path: Path, monkeypatch):
+    native_workspace.invalidate_workspace_cache()
+    store = Store(f"sqlite:///{tmp_path}/studio.db")
+    repo = Repository(store)
+    backend = FakeDriveBackend()
+    _seed_workspace(backend)
+
+    # Track Drive media download calls per file ID
+    orig_handler = backend.handler
+    media_downloads: list[str] = []
+
+    def counting_handler(request: httpx.Request) -> httpx.Response:
+        parsed = urlsplit(str(request.url))
+        qs = parse_qs(parsed.query)
+        if parsed.path.startswith("/drive/v3/files/") and request.method.upper() == "GET" and (qs.get("alt") or [""])[0] == "media":
+            media_downloads.append(unquote(parsed.path.rsplit("/", 1)[-1]))
+        return orig_handler(request)
+
+    client = httpx.Client(transport=httpx.MockTransport(counting_handler))
+
+    class FakeGoogle(GoogleService):
+        def access_token(self, purpose: str = "drive") -> str:
+            return "fake-drive-token"
+
+    def make_drive():
+        return DriveStorage(
+            {"id": "test-ws-cache", "owner_id": "owner"},
+            repo,
+            "owner",
+            account_id="acc-cache-1",
+            client=client,
+            google=FakeGoogle(repo, "owner", client=client),
+        )
+
+    monkeypatch.setattr(
+        native_workspace,
+        "_open_drive_for",
+        lambda r, o, drive=None, account_id=None: (make_drive(), False, "acc-cache-1", "缓存盘"),
+    )
+
+    # 1. Cold start: reads from Drive and populates both memory and SQLite persistent cache
+    ov1 = native_workspace.get_workspace_overview(repo, "owner", background_refresh=False)
+    assert ov1["cache_source"] == "drive"
+    assert ov1["cache_stale"] is False
+    assert len(ov1["workflows"]["active"]) == 3
+    ids_by_path = {w["path"]: w["id"] for w in ov1["workflows"]["active"]}
+    wf1_id = ids_by_path["工作流1.json"]
+    wf2_id = ids_by_path["anime/Anima-修复版.json"]
+    assert wf1_id in media_downloads
+    assert wf2_id in media_downloads
+
+    # 2. Hot in-memory cache hit: zero Drive downloads
+    media_downloads.clear()
+    ov2 = native_workspace.get_workspace_overview(repo, "owner", background_refresh=False)
+    assert ov2["cache_source"] == "memory"
+    assert ov2["cache_stale"] is False
+    assert media_downloads == []
+
+    # 3. Simulate VPS process restart (clear in-memory cache only): serves SQLite snapshot instantly with 0 Drive calls
+    native_workspace.invalidate_workspace_cache()
+    media_downloads.clear()
+    ov3 = native_workspace.get_workspace_overview(repo, "owner", background_refresh=False)
+    assert ov3["cache_source"] == "persisted"
+    assert ov3["cache_stale"] is True
+    assert len(ov3["workflows"]["active"]) == 3
+    assert media_downloads == []
+
+    # 4. Forced refresh with no modified workflow files: skips downloading unchanged workflow JSONs!
+    media_downloads.clear()
+    ov4 = native_workspace.get_workspace_overview(repo, "owner", refresh=True, background_refresh=False)
+    assert ov4["cache_source"] == "drive"
+    assert wf1_id not in media_downloads
+    assert wf2_id not in media_downloads
+
+    # 5. Modify only wf1 on Drive -> forced refresh downloads ONLY wf1, still skips wf2!
+    updated_doc = {"nodes": [{"id": 1, "type": "KSampler"}, {"id": 2, "type": "SaveImage"}]}
+    raw_updated = json.dumps(updated_doc).encode("utf-8")
+    backend.content[wf1_id] = raw_updated
+    backend.files[wf1_id]["size"] = str(len(raw_updated))
+    backend.files[wf1_id]["modifiedTime"] = "2026-12-09T01:02:03Z"
+    media_downloads.clear()
+    ov5 = native_workspace.get_workspace_overview(repo, "owner", refresh=True, background_refresh=False)
+    assert wf1_id in media_downloads
+    assert wf2_id not in media_downloads
+    wf_by_path = {w["path"]: w for w in ov5["workflows"]["active"]}
+    assert wf_by_path["工作流1.json"]["node_count"] == 2
+
+    # 6. Mutation invalidation marks persisted snapshot stale while preserving per-file cache
+    native_workspace.invalidate_workspace_cache("owner", repo=repo)
+    media_downloads.clear()
+    ov6 = native_workspace.get_workspace_overview(repo, "owner", background_refresh=False)
+    assert ov6["cache_source"] == "drive"
+    assert wf1_id not in media_downloads
+    assert wf2_id not in media_downloads
+    client.close()

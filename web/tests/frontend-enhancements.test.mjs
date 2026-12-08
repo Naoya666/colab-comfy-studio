@@ -213,17 +213,15 @@ test('SettingsPage removes duplicate CU usage/guard cards, uses full-width appea
   assert.match(app, /onOpenCompute=\{\(\) => \{\s*setComputeSubTab\('instances'\);\s*navigate\('算力'\)/);
 });
 
-test('Studio Gallery shows workflows, supports workflow filtering, and GalleryViewer displays metadata everywhere', () => {
-  const gallery = readFileSync(join(webRoot, 'src/pages/GalleryPage.tsx'), 'utf8');
+test('Native Gallery is sole gallery source and GalleryViewer supports native workflow covers and metadata', () => {
+  const app = readFileSync(join(webRoot, 'src/App.tsx'), 'utf8');
+  const nativeGallery = readFileSync(join(webRoot, 'src/components/NativeGalleryPanel.tsx'), 'utf8');
   const viewer = readFileSync(join(webRoot, 'src/components/GalleryViewer.tsx'), 'utf8');
-  const galleryState = readFileSync(join(webRoot, 'src/hooks/useGalleryState.ts'), 'utf8');
   const labels = readFileSync(join(webRoot, 'src/lib/labels.ts'), 'utf8');
-  assert.match(gallery, /aria-label="按工作流筛选"/);
-  assert.match(gallery, /workflowTitle/);
-  assert.match(viewer, /<summary>作品信息<\/summary>/);
-  assert.match(viewer, /<dt>工作流<\/dt>/);
-  assert.doesNotMatch(viewer, /item\.kind === 'studio' && inlineViewer && viewerJobId/);
-  assert.doesNotMatch(galleryState, /if \(!inlineViewer \|\| !viewerJobId/);
+  assert.doesNotMatch(app, /Studio 作品/);
+  assert.match(nativeGallery, /原生作品（Drive）/);
+  assert.match(viewer, /原生作品信息（Drive）/);
+  assert.match(viewer, /设为工作流封面/);
   assert.match(labels, /正向提示词/);
 });
 

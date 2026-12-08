@@ -41,6 +41,9 @@ CURRENT_ENV_CACHE_SCHEMA = 4
 DEFAULT_KEEP_HISTORY = 5
 MAX_HISTORY_ENTRIES = 20
 OVERVIEW_CACHE_TTL_SECONDS = 30.0
+PERSISTED_CACHE_SCHEMA = 1
+PERSISTED_CACHE_KIND = "native_workspace_cache"
+MAX_PERSISTED_WORKFLOW_FILES = 2000
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 
 _BUILTIN_VIRTUAL_NODES = frozenset(
@@ -63,9 +66,105 @@ _OVERVIEW_LOCK = threading.Lock()
 _OVERVIEW_CACHE: dict[tuple[str, str, int], tuple[float, dict[str, Any]]] = {}
 _HISTORY_CACHE_LOCK = threading.Lock()
 _HISTORY_JSON_CACHE: dict[tuple[str, str, str], dict[str, Any]] = {}
+_BG_REFRESH_LOCK = threading.Lock()
+_BG_REFRESH_INFLIGHT: set[tuple[str, str, int]] = set()
 
 
-def invalidate_workspace_cache(owner_id: str | None = None) -> None:
+def _workspace_cache_key(owner_id: str, drive_account_id: str | None = None) -> str:
+    acc = drive_account_id.strip() if isinstance(drive_account_id, str) and drive_account_id.strip() else None
+    if not acc:
+        return "native-workspace-cache-" + digest(owner_id)[:32]
+    return "native-workspace-cache-" + digest(f"{owner_id}:{acc}")[:32]
+
+
+def _load_persisted_workspace_cache(
+    repo,
+    owner_id: str,
+    drive_account_id: str | None = None,
+) -> dict[str, Any] | None:
+    try:
+        saved = repo.store.get("settings", _workspace_cache_key(owner_id, drive_account_id), owner_id)
+    except Exception:
+        return None
+    if (
+        not isinstance(saved, dict)
+        or saved.get("kind") != PERSISTED_CACHE_KIND
+        or saved.get("schema") != PERSISTED_CACHE_SCHEMA
+    ):
+        return None
+    if drive_account_id is not None and saved.get("drive_account_id") != drive_account_id:
+        return None
+    return saved
+
+
+def _save_persisted_workspace_cache(
+    repo,
+    owner_id: str,
+    drive_account_id: str | None,
+    *,
+    keep_history: int,
+    overview_payload: dict[str, Any],
+    workflow_files: dict[str, dict[str, Any]],
+) -> None:
+    key = _workspace_cache_key(owner_id, drive_account_id)
+    trimmed_files = dict(list(workflow_files.items())[:MAX_PERSISTED_WORKFLOW_FILES])
+    doc = {
+        "schema": PERSISTED_CACHE_SCHEMA,
+        "kind": PERSISTED_CACHE_KIND,
+        "drive_account_id": drive_account_id,
+        "updated_at": time.time(),
+        "keep_history": int(keep_history),
+        "invalidated": False,
+        "workflow_files": trimmed_files,
+        "overview_snapshot": overview_payload,
+    }
+    try:
+        existing = repo.store.get("settings", key, owner_id)
+        if existing:
+            repo.store.update("settings", key, doc, owner_id)
+        else:
+            repo.store.create("settings", owner_id, doc, record_id=key)
+    except Exception:
+        log.debug("Failed persisting native workspace cache for owner=%s", owner_id, exc_info=True)
+
+
+def _mark_persisted_cache_invalidated(
+    repo,
+    owner_id: str,
+    drive_account_id: str | None = None,
+) -> None:
+    try:
+        rows = repo.store.list("settings", owner_id)
+    except Exception:
+        return
+    for row in rows:
+        if (
+            not isinstance(row, dict)
+            or row.get("kind") != PERSISTED_CACHE_KIND
+            or row.get("schema") != PERSISTED_CACHE_SCHEMA
+        ):
+            continue
+        if drive_account_id is not None and row.get("drive_account_id") != drive_account_id:
+            continue
+        rec_id = row.get("id")
+        if not isinstance(rec_id, str) or not rec_id:
+            continue
+        if row.get("invalidated") is True:
+            continue
+        try:
+            # Mark overview snapshot stale while preserving per-file workflow_files cache for fast incremental rebuilds.
+            patched = {**row, "invalidated": True, "updated_at": time.time()}
+            repo.store.update("settings", rec_id, patched, owner_id)
+        except Exception:
+            log.debug("Failed invalidating persisted workspace cache id=%s", rec_id, exc_info=True)
+
+
+def invalidate_workspace_cache(
+    owner_id: str | None = None,
+    *,
+    repo=None,
+    drive_account_id: str | None = None,
+) -> None:
     with _OVERVIEW_LOCK:
         if owner_id is None:
             _OVERVIEW_CACHE.clear()
@@ -78,6 +177,41 @@ def invalidate_workspace_cache(owner_id: str | None = None) -> None:
         else:
             for key in [k for k in _HISTORY_JSON_CACHE if k[0] == owner_id]:
                 _HISTORY_JSON_CACHE.pop(key, None)
+    if repo is not None and owner_id is not None:
+        _mark_persisted_cache_invalidated(repo, owner_id, drive_account_id=drive_account_id)
+
+
+def _schedule_background_overview_refresh(
+    repo,
+    owner_id: str,
+    account_id: str | None,
+    keep_history: int,
+) -> bool:
+    bg_key = (owner_id, str(account_id or "default"), int(keep_history))
+    with _BG_REFRESH_LOCK:
+        if bg_key in _BG_REFRESH_INFLIGHT:
+            return True
+        _BG_REFRESH_INFLIGHT.add(bg_key)
+
+    def _run() -> None:
+        try:
+            get_workspace_overview(
+                repo,
+                owner_id,
+                refresh=True,
+                keep_history=keep_history,
+                account_id=account_id,
+                background_refresh=False,
+            )
+        except Exception:
+            log.debug("Background workspace overview refresh failed for owner=%s", owner_id, exc_info=True)
+        finally:
+            with _BG_REFRESH_LOCK:
+                _BG_REFRESH_INFLIGHT.discard(bg_key)
+
+    thread = threading.Thread(target=_run, name="workspace-overview-refresh", daemon=True)
+    thread.start()
+    return True
 
 
 def _settings_key(owner_id: str, drive_account_id: str | None = None) -> str:
@@ -1235,6 +1369,8 @@ def _scan_drive_workflows(
     plugin_lookup: dict[str, str],
     known_plugins: set[str],
     strict_drive_errors: bool = False,
+    cached_files: dict[str, dict[str, Any]] | None = None,
+    out_cache_files: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, list[dict[str, Any]]]:
     if not native_comfy_fid:
         return {"active": [], "archived": [], "warmup": []}
@@ -1256,9 +1392,44 @@ def _scan_drive_workflows(
     if not tasks:
         return {"active": [], "archived": [], "warmup": []}
 
-    wdrive.prime_token()
+    plugin_sig = digest({"plugins": sorted(known_plugins), "node_map": telemetry_node_map})
+    cache_lookup = cached_files if isinstance(cached_files, dict) else {}
 
-    def _inspect(pair: tuple[str, dict[str, Any]]) -> tuple[str, dict[str, Any]]:
+    cached_results: list[tuple[str, dict[str, Any]]] = []
+    miss_tasks: list[tuple[str, dict[str, Any]]] = []
+
+    for source, meta in tasks:
+        fid = str(meta.get("id") or "")
+        cached = cache_lookup.get(fid)
+        if (
+            isinstance(cached, dict)
+            and cached.get("parse_error") is None
+            and meta.get("modified_at") is not None
+            and cached.get("modified_at") == meta.get("modified_at")
+            and cached.get("size_bytes") == meta.get("size_bytes")
+            and cached.get("plugin_signature") == plugin_sig
+        ):
+            fp = cached.get("fingerprint")
+            item = {
+                "id": fid,
+                "source": source,
+                "path": meta["path"],
+                "size_bytes": meta["size_bytes"],
+                "modified_at": meta["modified_at"],
+                "node_count": int(cached.get("node_count") or 0),
+                "plugins": list(cached.get("plugins") or []),
+                "plugin_nodes": dict(cached.get("plugin_nodes") or {}),
+                "unresolved_nodes": list(cached.get("unresolved_nodes") or []),
+                **({"fingerprint": fp} if isinstance(fp, dict) else {}),
+                "parse_error": None,
+            }
+            cached_results.append((source, item))
+            if out_cache_files is not None and len(out_cache_files) < MAX_PERSISTED_WORKFLOW_FILES:
+                out_cache_files[fid] = cached
+        else:
+            miss_tasks.append((source, meta))
+
+    def _inspect(pair: tuple[str, dict[str, Any]]) -> tuple[str, dict[str, Any], dict[str, Any] | None]:
         from .workflow_lint import extract_workflow_fingerprint
 
         source, meta = pair
@@ -1282,7 +1453,7 @@ def _scan_drive_workflows(
             parse_error = "工作流 JSON 解析失败"
         except Exception:
             parse_error = "工作流 JSON 解析失败"
-        return source, {
+        item = {
             "id": meta["id"],
             "source": source,
             "path": meta["path"],
@@ -1295,16 +1466,49 @@ def _scan_drive_workflows(
             **({"fingerprint": fingerprint} if fingerprint is not None else {}),
             "parse_error": parse_error,
         }
+        cache_entry = (
+            {
+                "modified_at": meta["modified_at"],
+                "size_bytes": meta["size_bytes"],
+                "plugin_signature": plugin_sig,
+                "node_count": deps["node_count"],
+                "plugins": deps["plugins"],
+                "plugin_nodes": deps["plugin_nodes"],
+                "unresolved_nodes": deps["unresolved_nodes"],
+                **({"fingerprint": fingerprint} if fingerprint is not None else {}),
+                "parse_error": None,
+            }
+            if parse_error is None and meta.get("modified_at") is not None
+            else None
+        )
+        return source, item, cache_entry
 
     buckets: dict[str, list[dict[str, Any]]] = {"active": [], "archived": [], "warmup": []}
-    with ThreadPoolExecutor(max_workers=6) as pool:
-        for source, item in pool.map(_inspect, tasks):
-            if source == "comfy":
-                buckets["active"].append(item)
-            elif source == "archived":
-                buckets["archived"].append(item)
-            else:
-                buckets["warmup"].append(item)
+    for source, item in cached_results:
+        if source == "comfy":
+            buckets["active"].append(item)
+        elif source == "archived":
+            buckets["archived"].append(item)
+        else:
+            buckets["warmup"].append(item)
+
+    if miss_tasks:
+        wdrive.prime_token()
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            for source, item, cache_entry in pool.map(_inspect, miss_tasks):
+                if source == "comfy":
+                    buckets["active"].append(item)
+                elif source == "archived":
+                    buckets["archived"].append(item)
+                else:
+                    buckets["warmup"].append(item)
+                if (
+                    cache_entry is not None
+                    and out_cache_files is not None
+                    and len(out_cache_files) < MAX_PERSISTED_WORKFLOW_FILES
+                ):
+                    out_cache_files[str(item["id"])] = cache_entry
+
     for bucket in buckets.values():
         bucket.sort(key=lambda item: item["path"])
     return buckets
@@ -1321,6 +1525,8 @@ def _build_overview_payload(
     deactivated_workflow_ids: frozenset[str] = frozenset(),
     activated_workflow_ids: frozenset[str] = frozenset(),
     strict_drive_errors: bool = False,
+    cached_workflow_files: dict[str, dict[str, Any]] | None = None,
+    out_workflow_files: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     saved = _load_plugin_settings(repo, owner_id, account_id)
     telemetry = saved.get("telemetry") if isinstance(saved.get("telemetry"), dict) else None
@@ -1372,6 +1578,8 @@ def _build_overview_payload(
         plugin_lookup=plugin_lookup,
         known_plugins=known_plugins,
         strict_drive_errors=strict_drive_errors,
+        cached_files=cached_workflow_files,
+        out_cache_files=out_workflow_files,
     )
     studio_wfs = _studio_published_workflows(
         repo,
@@ -1523,6 +1731,7 @@ def get_workspace_overview(
     keep_history: int = DEFAULT_KEEP_HISTORY,
     account_id: str | None = None,
     drive: DriveStorage | None = None,
+    background_refresh: bool = True,
 ) -> dict[str, Any]:
     from . import native_workflow_prefs, recovery
 
@@ -1542,6 +1751,9 @@ def get_workspace_overview(
             "drive_account_id": None,
             "drive_account_alias": None,
             "cached_at": time.time(),
+            "cache_source": "none",
+            "cache_stale": False,
+            "cache_refreshing": False,
             "message": "尚未连接 Google Drive 账号，请先在「设置 → Google 账号」完成 Drive 授权。",
             "workflow_categories": [],
             "plugin_state": {
@@ -1569,7 +1781,51 @@ def get_workspace_overview(
                 if owns_storage:
                     storage.close()
                 enriched = native_workflow_prefs.enrich_workspace_overview(cached[1], repo, owner_id)
-                return {**enriched, "offline_writable": offline_writable, "lock_reason": lock_reason, "recovery_plan_id": recovery_plan_id}
+                return {
+                    **enriched,
+                    "offline_writable": offline_writable,
+                    "lock_reason": lock_reason,
+                    "recovery_plan_id": recovery_plan_id,
+                    "cache_source": "memory",
+                    "cache_stale": False,
+                    "cache_refreshing": False,
+                }
+
+    persisted = _load_persisted_workspace_cache(repo, owner_id, resolved_account_id)
+    if (
+        not refresh
+        and drive is None
+        and persisted is not None
+        and not persisted.get("invalidated")
+        and isinstance(persisted.get("overview_snapshot"), dict)
+        and int(persisted.get("keep_history") or 0) == keep
+    ):
+        if owns_storage:
+            storage.close()
+        refreshing = (
+            _schedule_background_overview_refresh(repo, owner_id, resolved_account_id, keep)
+            if background_refresh
+            else False
+        )
+        enriched = native_workflow_prefs.enrich_workspace_overview(
+            persisted["overview_snapshot"], repo, owner_id
+        )
+        return {
+            **enriched,
+            "offline_writable": offline_writable,
+            "lock_reason": lock_reason,
+            "recovery_plan_id": recovery_plan_id,
+            "cache_source": "persisted",
+            "cache_stale": True,
+            "cache_refreshing": refreshing,
+        }
+
+    cached_workflow_files = (
+        persisted.get("workflow_files")
+        if isinstance(persisted, dict) and isinstance(persisted.get("workflow_files"), dict)
+        else None
+    )
+    next_workflow_files: dict[str, dict[str, Any]] = {}
 
     try:
         wdrive = _WorkspaceDrive(storage, owner_id)
@@ -1580,12 +1836,30 @@ def get_workspace_overview(
             account_id=resolved_account_id,
             account_alias=account_alias,
             keep_history=keep,
+            cached_workflow_files=cached_workflow_files,
+            out_workflow_files=next_workflow_files,
         )
         if drive is None:
             with _OVERVIEW_LOCK:
                 _OVERVIEW_CACHE[cache_key] = (time.time(), payload)
+        _save_persisted_workspace_cache(
+            repo,
+            owner_id,
+            resolved_account_id,
+            keep_history=keep,
+            overview_payload=payload,
+            workflow_files=next_workflow_files,
+        )
         enriched = native_workflow_prefs.enrich_workspace_overview(payload, repo, owner_id)
-        return {**enriched, "offline_writable": offline_writable, "lock_reason": lock_reason, "recovery_plan_id": recovery_plan_id}
+        return {
+            **enriched,
+            "offline_writable": offline_writable,
+            "lock_reason": lock_reason,
+            "recovery_plan_id": recovery_plan_id,
+            "cache_source": "drive",
+            "cache_stale": False,
+            "cache_refreshing": False,
+        }
     except (DriveError, GoogleError) as exc:
         raise APIError("WORKSPACE_DRIVE_ERROR", f"读取 Google Drive 工作区失败：{exc}", 502) from exc
     finally:
@@ -1822,7 +2096,7 @@ def _reconcile_pending_plugin_commit(
         if cur_pending_gen == target_gen:
             _ensure_history_written()
             _mirror_and_clear(now)
-            invalidate_workspace_cache(owner_id)
+            invalidate_workspace_cache(owner_id, repo=repo)
             invalidate_drive_usage_cache(owner_id)
             return True
         _clear_journal()
@@ -1862,7 +2136,7 @@ def _reconcile_pending_plugin_commit(
         _ensure_history_written()
         wdrive.write_json_inplace(plugins_fid, "disabled.json", target_disabled)
         _mirror_and_clear(now)
-        invalidate_workspace_cache(owner_id)
+        invalidate_workspace_cache(owner_id, repo=repo)
         invalidate_drive_usage_cache(owner_id)
         return True
 
@@ -1877,7 +2151,7 @@ def _reconcile_pending_plugin_commit(
             # Pre-staged disable without committed pending.json: undo pre-stage cleanly.
             wdrive.restore_json(plugins_fid, "disabled.json", base_disabled_doc)
             _clear_journal()
-            invalidate_workspace_cache(owner_id)
+            invalidate_workspace_cache(owner_id, repo=repo)
             invalidate_drive_usage_cache(owner_id)
             return True
         # Defensive roll-forward for enable / rollback / remove if disabled.json changed before pending.json.
@@ -1904,7 +2178,7 @@ def _reconcile_pending_plugin_commit(
         _ensure_history_written()
         wdrive.write_json_inplace(plugins_fid, "pending.json", target_pending)
         _mirror_and_clear(now)
-        invalidate_workspace_cache(owner_id)
+        invalidate_workspace_cache(owner_id, repo=repo)
         invalidate_drive_usage_cache(owner_id)
         return True
 
@@ -1929,7 +2203,7 @@ def _reconcile_pending_plugin_commit(
                 },
             )
             _clear_journal()
-            invalidate_workspace_cache(owner_id)
+            invalidate_workspace_cache(owner_id, repo=repo)
             invalidate_drive_usage_cache(owner_id)
             return True
     if action == "disable" and cur_disabled_present and cur_disabled_digest == target_disabled_digest:
@@ -1937,7 +2211,7 @@ def _reconcile_pending_plugin_commit(
         if added_paths and added_paths.issubset(active_paths):
             wdrive.restore_json(plugins_fid, "disabled.json", base_disabled_doc)
             _clear_journal()
-            invalidate_workspace_cache(owner_id)
+            invalidate_workspace_cache(owner_id, repo=repo)
             invalidate_drive_usage_cache(owner_id)
             return True
 
@@ -2073,7 +2347,7 @@ def _commit_plugin_manifest(
         fail_on_lock_lost=False,
     )
 
-    invalidate_workspace_cache(owner_id)
+    invalidate_workspace_cache(owner_id, repo=repo)
     invalidate_drive_usage_cache(owner_id)
     return manifest
 
@@ -2239,7 +2513,7 @@ def _execute_plugin_mutation(
                 "plugins": sorted(disabled_by_path.values(), key=lambda row: row["entry"]["path"]),
             },
         )
-        invalidate_workspace_cache(owner_id)
+        invalidate_workspace_cache(owner_id, repo=repo)
         invalidate_drive_usage_cache(owner_id)
         return {
             "action": action,
@@ -2455,7 +2729,7 @@ def apply_workflow_action(
                             write_lease=write_lease,
                         )
             finally:
-                invalidate_workspace_cache(owner_id)
+                invalidate_workspace_cache(owner_id, repo=repo)
                 invalidate_drive_usage_cache(owner_id)
 
             return {
@@ -2637,7 +2911,7 @@ def delete_env_caches(
             raise APIError("WORKSPACE_DRIVE_ERROR", f"清理构建缓存失败：{exc}", 502) from exc
         finally:
             if deleted_files > 0:
-                invalidate_workspace_cache(owner_id)
+                invalidate_workspace_cache(owner_id, repo=repo)
                 invalidate_drive_usage_cache(owner_id)
             if owns_storage:
                 storage.close()
@@ -2704,7 +2978,7 @@ def cleanup_orphan_objects(
                 freed_bytes += item["size_bytes"]
         finally:
             if deleted_count > 0:
-                invalidate_workspace_cache(owner_id)
+                invalidate_workspace_cache(owner_id, repo=repo)
                 invalidate_drive_usage_cache(owner_id)
 
         return {
@@ -2853,7 +3127,7 @@ def import_workflow_offline(
             if existing and not overwrite:
                 raise APIError("WORKFLOW_CONFLICT", f"工作流「{relpath}」已存在，如需覆盖请勾选覆盖选项", 409)
             file_id = wdrive.write_json_inplace(parent_fid, parts[-1], workflow)
-            invalidate_workspace_cache(owner_id)
+            invalidate_workspace_cache(owner_id, repo=repo)
             invalidate_drive_usage_cache(owner_id)
             return {
                 "mode": "offline",

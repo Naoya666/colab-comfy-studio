@@ -16,13 +16,15 @@ Colab GPU Studio 是一个自托管的 ComfyUI 与 Google Colab 算力创作工�
 
 ## 核心特性
 
-### 创作工作台、提示词反推与双源作品库
+### 创作工作台、提示词反推与原生作品库
 
 - **多端响应式、PWA 与分类设置中心**：同时适配桌面宽屏与手机触控操作，支持安装为独立 PWA 应用，提供深色 / 浅色 / 跟随系统三档主题；「设置」页按「账号与授权 / 算力与调度 / 通知与图床 / 存储与维护 / 外观与会话」分类组织，顶栏常驻**多实例实时 GPU 状态浮窗**。
-- **提示词库、胶囊编辑与预设体系**：内置**提示词库、PoseWear 词库、Danbooru 全量中英词典、Wildcards 动态展开与自动补全**、**双语标签胶囊编辑器**（支持权重调节、单标签静音/删除与一键整理）、**按 `(项目, 工作流)` 维度固定提示词**、**LoRA 触发词快捷芯片**，以及带封面预览、收藏与改动检测的**增强预设选择器**；支持跨项目全局视图、作品迁移与可选 **E2EE 创作产物端到端加密传输**。
+- **提示词库、胶囊编辑与预设体系**：内置**提示词库、PoseWear 词库、Danbooru 全量中英词典、Wildcards 动态展开与自动补全**、**双语标签胶囊编辑器**（支持权重调节、单标签静音/删除与一键整理）、**按工作流维度固定提示词**、**LoRA 触发词快捷芯片**，以及带封面预览、收藏与改动检测的**增强预设选择器**。
 - **自部署 Colab 图片提示词反推**：零商业视觉 API、宿主机零模型负担，全部推理运行于 Colab 侧，支持 **WD14 v3**（CPU/GPU 通用）、**JoyCaption Beta One** 与 **Qwen-VL**（`Qwen2.5-VL-7B` / `Qwen3-VL-8B`），提供自然语言 Caption 与 Danbooru 标签**双模式联动反推**、实时阶段耗时与 WD14 置信度零算力二次微调；原图用完即物理销毁，仅留存去元数据的私密低清缩略图。[反推设计](docs/specs/IMAGE_PROMPT_REVERSE.md) · [体验增强](docs/specs/IMAGE_REVERSE_UX_ENHANCEMENT.md)
-- **工作流检查器、导入导出与安全审核**：内置 4 套真实模板草稿（Krea-2 + MOSS 双采文生图、MOSS-Image SFT 文生图、MiniMax H3 首尾帧有声视频、MiniMax H3 多参考图有声视频），放行 ComfyUI 官方核心节点与结构化 JSON 输入；支持本地文件、远程 URL 与 PNG/A1111 元数据导入、**已发布工作流打包导出与版本冲突处理**，以及**工作流检查器弹窗**一键向模型库移交依赖补齐；所有真实模型与工作流均经过「校验 → 审核 → 真实 GPU 冒烟 → 验收 → 发布」向导，防止误烧算力。
-- **双源作品库、CloudFlare-ImgBed 图床与存储治理**：在「作品」页可直接切换管理 Studio 本地作品与 Google Drive 原生 ComfyUI 产出（`native-comfy/output`），支持**提示词检索**、**参考图 / 反推快捷分体按钮**、**批量 ZIP 下载**、**去元数据隐私下载**（记忆分体按钮）与全屏缩放/平移浏览；原生集成 **CloudFlare-ImgBed 图床**（支持 R2 / S3 / Telegram / WebDAV / Discord / Hugging Face 等通道），可将本地及原生作品上传托管并安全卸载本地副本，配合**本地存储治理**面板按需释放宿主机磁盘与维护 SQLite。
+- **原生工作流可视化管理与本地持久化缓存**：在「资产 → 工作流」直接管理 Google Drive 原生工作流，支持在线/离线 JSON、PNG、URL 导入、封面与分类管理、节点图预览与模型依赖一键移交；后端在 VPS SQLite 持久化保存工作流索引摘要与按文件修改时间增量解析缓存，配合前端 SWR 机制实现切页秒开。
+- **原生作品库（Drive）、CloudFlare-ImgBed 图床与存储治理**：在「作品」页直接管理 Google Drive 原生 ComfyUI 产出（`native-comfy/output`，不额外占用 VPS 空间），支持**收藏、设为工作流封面、反推提示词、提取 PNG 工作流、批量 ZIP 下载、去元数据隐私下载**与全屏缩放/平移浏览；原生集成 **CloudFlare-ImgBed 图床**（支持 R2 / S3 / Telegram / WebDAV / Discord / Hugging Face 等通道），配合**本地存储治理**面板按需释放宿主机磁盘与维护 SQLite。
+
+> **⚠️ 从 v1（v0.4.x 及以前）升级提示**：v2 已移除旧版托管创作模式及「Studio 作品」页签。升级前请先在旧版「作品 → Studio 作品」导出/迁移需要保留的历史图片与视频，并参考 [v1 → v2 升级与数据迁移指南](docs/MIGRATION_V2.md) 执行数据库迁移。
 
 ### GPU 实例调度、容灾与多账号治理
 
@@ -296,7 +298,7 @@ uv run python scripts/verify_offline.py
 
 | 分类 | 文档 |
 | --- | --- |
-| **入门与账号** | [Google OAuth 与 Drive 配置](docs/OAUTH_SETUP.md) · [凭据健康治理与换号](docs/specs/CREDENTIAL_LIFECYCLE_AND_ACCOUNT_FAILOVER.md) · [内置工作流说明](docs/BUILTIN_WORKFLOWS.md) · [工作流审核与发布](docs/WORKFLOW_REVIEW.md) · [PNG 导入与 GPU 选择](docs/runtime-gpu-and-png-import.md) |
+| **入门与账号** | [v1 → v2 升级与数据迁移指南](docs/MIGRATION_V2.md) · [Google OAuth 与 Drive 配置](docs/OAUTH_SETUP.md) · [凭据健康治理与换号](docs/specs/CREDENTIAL_LIFECYCLE_AND_ACCOUNT_FAILOVER.md) · [内置工作流说明](docs/BUILTIN_WORKFLOWS.md) · [工作流审核与发布](docs/WORKFLOW_REVIEW.md) · [PNG 导入与 GPU 选择](docs/runtime-gpu-and-png-import.md) |
 | **创作与反推** | [图片提示词反推设计](docs/specs/IMAGE_PROMPT_REVERSE.md) · [图片反推体验增强](docs/specs/IMAGE_REVERSE_UX_ENHANCEMENT.md) · [创作模式启动优化](docs/specs/CREATION_STARTUP_OPTIMIZATION.md) |
 | **算力、调度与容灾** | [GPU 实例三域隔离与创作池复用](docs/specs/GPU_INSTANCE_ISOLATION_AND_REUSE.md) · [显式跨域名实例转移](docs/specs/GPU_INSTANCE_DOMAIN_TRANSFER.md) · [主动保活与 L0–L3 自动恢复](docs/specs/GPU_AUTO_RECOVERY.md) · [CU 统计与熔断设计](docs/cu-accounting-and-fuse-redesign.md) · [Colab MCP 运行时协议](docs/RUNTIME_PROTOCOL.md) |
 | **原生 ComfyUI 与模型库** | [原生 ComfyUI 部署与验收](docs/NATIVE_COMFYUI.md) · [离线工作区管理](docs/specs/NATIVE_COMFYUI_WORKSPACE_MANAGER.md) · [自定义节点持久化](docs/CUSTOM_NODES_PERSISTENCE.md) · [统一模型库说明](docs/model-library-phase3.md) · [原生重启与断点续传](docs/specs/NATIVE_COMFYUI_RESTART.md) · [启动优化 V1](docs/specs/NATIVE_COMFYUI_STARTUP_OPTIMIZATION.md) · [启动优化 V2](docs/specs/NATIVE_COMFYUI_STARTUP_OPTIMIZATION_V2.md) |

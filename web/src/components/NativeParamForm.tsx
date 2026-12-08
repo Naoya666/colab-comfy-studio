@@ -8,7 +8,7 @@ import {
   Shuffle,
   X,
 } from 'lucide-react';
-import { assetUrl, type GalleryAsset } from '../lib/gpu-api';
+import { getNativeOutputs, type NativeOutputAsset } from '../lib/gpu-api';
 import { friendlyHint, friendlyLabel } from '../lib/labels';
 import type { NativeFormField } from '../lib/native-create-api';
 import { InfoTip } from './ui';
@@ -262,27 +262,45 @@ export function NativeImageFieldsForm({
   values,
   uploadedThumbs,
   uploadingFieldKey,
-  gallery,
   nativeOnlineReady,
   onUploadFile,
-  onPickStudioAsset,
+  onPickNativeOutput,
   onClearField,
 }: {
   fields: NativeFormField[];
   values: Record<string, unknown>;
   uploadedThumbs: Record<string, string>;
   uploadingFieldKey: string;
-  gallery: GalleryAsset[];
   nativeOnlineReady: boolean;
   onUploadFile: (fieldKey: string, file: File) => void;
-  onPickStudioAsset: (fieldKey: string, asset: GalleryAsset) => void;
+  onPickNativeOutput: (fieldKey: string, asset: NativeOutputAsset) => void;
   onClearField: (fieldKey: string) => void;
 }) {
   const [openPickerKey, setOpenPickerKey] = useState<string | null>(null);
   const [dragKey, setDragKey] = useState<string | null>(null);
+  const [nativeImages, setNativeImages] = useState<NativeOutputAsset[] | null>(null);
+  const [loadingNative, setLoadingNative] = useState(false);
 
   if (!fields.length) return null;
-  const imageAssets = gallery.filter((g) => (g.mime || '').startsWith('image/') && g.local_offloaded !== true);
+
+  async function togglePicker(fieldKey: string) {
+    if (openPickerKey === fieldKey) {
+      setOpenPickerKey(null);
+      return;
+    }
+    setOpenPickerKey(fieldKey);
+    if (nativeImages === null && !loadingNative) {
+      setLoadingNative(true);
+      try {
+        const page = await getNativeOutputs({ mediaType: 'image', limit: 24 });
+        setNativeImages((page.items || []).filter((item) => (item.mime || '').startsWith('image/')));
+      } catch {
+        setNativeImages([]);
+      } finally {
+        setLoadingNative(false);
+      }
+    }
+  }
 
   return (
     <div className={styles.paramList}>
@@ -366,16 +384,14 @@ export function NativeImageFieldsForm({
                     }}
                   />
                 </label>
-                {imageAssets.length > 0 && (
-                  <button
-                    type="button"
-                    className="button secondary small"
-                    disabled={busy}
-                    onClick={() => setOpenPickerKey((prev) => (prev === f.key ? null : f.key))}
-                  >
-                    从作品库选
-                  </button>
-                )}
+                <button
+                  type="button"
+                  className="button secondary small"
+                  disabled={busy}
+                  onClick={() => void togglePicker(f.key)}
+                >
+                  从原生作品选
+                </button>
                 {thumb && (
                   <button
                     type="button"
@@ -389,31 +405,38 @@ export function NativeImageFieldsForm({
               </div>
             </div>
             {openPickerKey === f.key && (
-              <div className={styles.refGrid} style={{ marginTop: 4 }}>
-                {imageAssets.slice(0, 24).map((asset) => {
-                  const active = thumb === assetUrl(asset, true);
-                  return (
-                    <button
-                      key={asset.id}
-                      type="button"
-                      className={styles.refItem}
-                      data-on={active}
-                      title={asset.filename || asset.id}
-                      onClick={() => {
-                        setOpenPickerKey(null);
-                        onPickStudioAsset(f.key, asset);
-                      }}
-                    >
-                      <img src={assetUrl(asset, true)} alt="" loading="lazy" />
-                      {active && (
-                        <span className={styles.refCheck}>
-                          <Check size={11} aria-hidden />
-                        </span>
-                      )}
-                    </button>
-                  );
-                })}
-              </div>
+              loadingNative ? (
+                <p className="muted small" style={{ margin: '6px 0 0' }}>正在读取 Google Drive 原生作品…</p>
+              ) : (nativeImages || []).length === 0 ? (
+                <p className="muted small" style={{ margin: '6px 0 0' }}>原生作品库（Drive）暂无可选图片。</p>
+              ) : (
+                <div className={styles.refGrid} style={{ marginTop: 4 }}>
+                  {(nativeImages || []).slice(0, 24).map((asset) => {
+                    const thumbSrc = asset.thumbnail_url || asset.content_url;
+                    const active = thumb === thumbSrc;
+                    return (
+                      <button
+                        key={asset.id}
+                        type="button"
+                        className={styles.refItem}
+                        data-on={active}
+                        title={asset.filename || asset.id}
+                        onClick={() => {
+                          setOpenPickerKey(null);
+                          onPickNativeOutput(f.key, asset);
+                        }}
+                      >
+                        <img src={thumbSrc} alt="" loading="lazy" />
+                        {active && (
+                          <span className={styles.refCheck}>
+                            <Check size={11} aria-hidden />
+                          </span>
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+              )
             )}
           </div>
         );

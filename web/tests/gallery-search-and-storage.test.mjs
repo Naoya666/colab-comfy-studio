@@ -86,16 +86,12 @@ test('galleryPromptPreview prefers main_prompt, indicates negative matches, and 
   assert.ok(centered.startsWith('…'));
 });
 
-test('gallery pages and settings page wire batch ZIP download and local storage governance cleanly', () => {
-  const galleryPage = readFileSync(join(webRoot, 'src/pages/GalleryPage.tsx'), 'utf8');
+test('native gallery and settings page wire batch ZIP download and local storage governance cleanly', () => {
   const nativeGallery = readFileSync(join(webRoot, 'src/components/NativeGalleryPanel.tsx'), 'utf8');
   const settingsPage = readFileSync(join(webRoot, 'src/pages/SettingsPage.tsx'), 'utf8');
   const governance = readFileSync(join(webRoot, 'src/components/LocalStorageGovernance.tsx'), 'utf8');
   const batchBtn = readFileSync(join(webRoot, 'src/components/BatchZipDownloadButton.tsx'), 'utf8');
 
-  assert.match(galleryPage, /matchesGalleryQuery/);
-  assert.match(galleryPage, /galleryPromptPreview/);
-  assert.match(galleryPage, /<BatchZipDownloadButton\b/);
   assert.match(nativeGallery, /<BatchZipDownloadButton\b/);
   assert.match(nativeGallery, /load\(\{\s*append:\s*true,\s*offset:\s*visible\.length\s*\}\)/);
   assert.doesNotMatch(nativeGallery, /load\(\{\s*append:\s*true,\s*offset:\s*items\.length\s*\}\)/);

@@ -1,6 +1,12 @@
 #!/usr/bin/env python3
 """One-time migration CLI from v1 (Creation + Native) studio.db to v2 (Native-unified) schema.
 
+IMPORTANT:
+  v2 removes the legacy "Studio 作品" (local Studio gallery) UI tab. Before upgrading
+  from v1 to v2, users should export or migrate any legacy Studio images/videos
+  (via v1 batch ZIP download, CloudFlare-ImgBed upload, or backing up `data/assets/`).
+  See `docs/MIGRATION_V2.md` for full pre-upgrade instructions.
+
 Usage:
   # Dry run (inspect what will be migrated / cleaned without writing):
   PYTHONPATH=api uv run python scripts/migrate_v2_db.py --source ./data/studio.db --dry-run
@@ -153,6 +159,26 @@ def _table_columns(conn: sqlite3.Connection, table: str) -> list[str]:
     return [row[1] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()]
 
 
+def _count_legacy_studio_media_assets(conn: sqlite3.Connection) -> int:
+    if not _table_exists(conn, "assets"):
+        return 0
+    cols = _table_columns(conn, "assets")
+    if "data" not in cols:
+        return 0
+    count = 0
+    for row in conn.execute("SELECT data FROM assets"):
+        payload = _parse_json_object(row["data"])
+        if not payload:
+            continue
+        if not (payload.get("source_job_id") or payload.get("gpu_job_id")):
+            continue
+        mime = str(payload.get("mime") or "").lower()
+        if mime == "application/json":
+            continue
+        count += 1
+    return count
+
+
 def _count_rows(conn: sqlite3.Connection, table: str) -> int:
     if not _table_exists(conn, table):
         return 0
@@ -199,11 +225,14 @@ def migrate_database(
                 if _is_retired_setting(str(row["id"]), row["data"] if has_data else None):
                     retired_settings_count += 1
 
+        legacy_studio_media_count = _count_legacy_studio_media_assets(src_conn)
+
         report: dict[str, Any] = {
             "source": str(source),
             "dry_run": dry_run,
             "retired_tables_dropped": retired_counts,
             "retired_settings_dropped": retired_settings_count,
+            "legacy_studio_media_assets": legacy_studio_media_count,
             "tables_migrated": {},
             "rows_normalized": {},
             "target": None,
@@ -376,6 +405,13 @@ def main() -> int:
             print(f"已规范化历史记录: {result['rows_normalized']}")
         non_empty = {k: v for k, v in result["tables_migrated"].items() if v > 0}
         print(f"保留并迁移的非空表 ({len(non_empty)} 张): {non_empty}")
+        legacy_media = int(result.get("legacy_studio_media_assets") or 0)
+        if legacy_media > 0:
+            print(
+                f"\n[重要提醒] 检测到源库包含 {legacy_media} 件旧版「Studio 作品」本地媒体记录。"
+                "v2 已移除前端「Studio 作品」页签，请确保在升级前已通过旧版批量导出 ZIP 或备份 data/assets/ 完成数据迁移"
+                "（迁移脚本不会删除磁盘原图，详见 docs/MIGRATION_V2.md）。"
+            )
     return 0
 
 

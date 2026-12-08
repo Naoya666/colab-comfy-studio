@@ -1047,6 +1047,7 @@ async def save_workflow(body: dict, request: Request, user=Depends(current_user)
                 client, "POST", base, native_model_api.headers(base, auth, lease, repo=repo), "/workflows",
                 body={"name": body["name"], "workflow": body["workflow"], "overwrite": body.get("overwrite", False)},
             )
+        await asyncio.to_thread(native_workspace.invalidate_workspace_cache, user["id"], repo=repo)
         return ok(result, request, 201)
     finally:
         await asyncio.to_thread(native.update_write, repo, lease, write_id, finished=True)
@@ -1066,6 +1067,7 @@ async def delete_workflow(source: str, path: str, request: Request, user=Depends
                 client, "POST", base, native_model_api.headers(base, auth, lease, repo=repo), "/workflows/delete",
                 body={"source": source, "path": path},
             )
+        await asyncio.to_thread(native_workspace.invalidate_workspace_cache, user["id"], repo=repo)
         return ok(result, request)
     finally:
         await asyncio.to_thread(native.update_write, repo, lease, write_id, finished=True)
@@ -1691,7 +1693,7 @@ async def import_native_workflow(body: dict, request: Request, user=Depends(curr
                 if resp.status_code >= 400:
                     raise APIError("NATIVE_WORKFLOW_PUSH_FAILED", f"在线写入原生 ComfyUI 失败（HTTP {resp.status_code}）", 502)
 
-            native_workspace.invalidate_workspace_cache(user["id"])
+            await asyncio.to_thread(native_workspace.invalidate_workspace_cache, user["id"], repo=repo)
             drive_account_id = await asyncio.to_thread(
                 native_workflow_prefs.resolve_drive_account_id, repo, user["id"], lease=lease
             )

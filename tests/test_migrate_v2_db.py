@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import sqlite3
 import subprocess
 import sys
@@ -17,7 +18,7 @@ MIGRATE_SCRIPT = REPO_ROOT / "scripts" / "migrate_v2_db.py"
 def _seed_v1_database(db_path: Path) -> None:
     """Create a realistic v1 studio.db containing retained + retired tables and rows."""
     store = Store(f"sqlite:///{db_path}")
-    repo = Repository(store)
+    Repository(store)
     fixed_prompt_sha = hashlib.sha256(b"fixed-prompts:owner:proj-1:wf-1").hexdigest()
     unrelated_sha = hashlib.sha256(b"native-other:owner:item-1").hexdigest()
     store.create("projects", "owner", {"id": "proj-1", "title": "My Native Project"}, record_id="proj-1")
@@ -235,7 +236,7 @@ def test_migrate_v2_target_cleans_and_boots_cleanly(tmp_path: Path):
 
     # Verify Store + Repository boots cleanly against migrated v2 DB
     store = Store(f"sqlite:///{dst}")
-    repo = Repository(store)
+    Repository(store)
     assert len(store.list("projects", "owner")) == 1
     inst = store.get("gpu_instances", "inst-cpu-1", "owner")
     assert inst is not None and inst["instance_pool"] == "cpu_transfer"
@@ -262,3 +263,26 @@ def test_migrate_v2_in_place_creates_backup(tmp_path: Path):
     finally:
         b_conn.close()
         s_conn.close()
+
+
+def test_migrate_v2_reports_legacy_studio_media_assets_warning(tmp_path: Path):
+    src = tmp_path / "studio-media-v1.db"
+    _seed_v1_database(src)
+    store = Store(f"sqlite:///{src}")
+    store.create("assets", "owner", {"source_job_id": "job-1", "mime": "image/png"}, project_id="proj-1", record_id="a-img-1")
+    store.create("assets", "owner", {"source_job_id": "job-2", "mime": "application/json"}, project_id="proj-1", record_id="a-diag-1")
+    store.create("assets", "owner", {"mime": "image/png"}, project_id="proj-1", record_id="a-ref-1")
+    store.engine.dispose()
+
+    report = _run_cli("--source", str(src), "--dry-run")
+    assert report["legacy_studio_media_assets"] == 1
+
+    proc = subprocess.run(
+        [sys.executable, str(MIGRATE_SCRIPT), "--source", str(src), "--dry-run"],
+        capture_output=True,
+        text=True,
+        check=True,
+        env={**os.environ, "PYTHONPATH": str(REPO_ROOT / "api")},
+    )
+    assert "Studio 作品" in proc.stdout
+    assert "docs/MIGRATION_V2.md" in proc.stdout

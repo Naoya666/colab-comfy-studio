@@ -202,9 +202,8 @@ test('TSX components implement mobile lightbox fallback, scroll lock, touch dism
   assert.match(app, /useBodyScrollLock\(/);
   assert.match(app, /data-lightbox="true"/);
   assert.match(app, /mobileSettings[\s\S]*?aria-current=\{tab === '设置' \? 'page' : undefined\}/);
-
-  const galleryPage = readSrc('src/pages/GalleryPage.tsx');
-  assert.doesNotMatch(galleryPage, /if\s*\(inspectedId === undefined\)\s*setSelectedId\(asset\.id\)/);
+  assert.doesNotMatch(app, /Studio 作品/);
+  assert.match(app, /<NativeGalleryPanel/);
 
   const jobsPage = readSrc('src/pages/JobsPage.tsx');
   assert.match(jobsPage, /styles\.jobMachineBtn/);

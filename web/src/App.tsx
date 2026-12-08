@@ -1,13 +1,13 @@
 import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { LoginScreen } from './components/LoginScreen';
-import { MoveProjectDialog, NewProjectDialog, ProjectSheet } from './components/ProjectDialogs';
+import { NewProjectDialog, ProjectSheet } from './components/ProjectDialogs';
 import { GpuStatusPopover } from './components/GpuStatusPopover';
 import type { GpuStatusActionTarget } from './lib/gpu-status-summary';
 import type { JobClearRequest } from './pages/JobsPage';
-import { useGalleryState, type GallerySource } from './hooks/useGalleryState';
+import { useGalleryState } from './hooks/useGalleryState';
 import {
   Sparkles, Zap, Image as ImageIcon, Cpu, Settings as SettingsIcon, Folder, ChevronDown, Plus,
-  Triangle, Boxes, Workflow, HardDrive, Layers,
+  Triangle, Boxes, Workflow, Layers,
 } from 'lucide-react';
 import {
   apiFetch, apiMessage, cancelGpuJob, clearGpuJobHistory,
@@ -16,12 +16,11 @@ import {
   getRecoveryStatus, getGpuSettings, getGpuUsage, getProjects,
   isLoggedIn, logout, logoutSession, renameProject, restoreSession,
   setDefaultProject, stopGpuCompute,
-  type ComputeSpec, type GalleryAsset, type GpuJob, type GpuSettings,
-  type GpuUsage, type Project, type Provider, type RecoveryPlan,
+  type ComputeSpec, type GpuJob, type GpuSettings,
+  type GpuUsage, type NativeOutputAsset, type Project, type Provider, type RecoveryPlan,
 } from './lib/gpu-api';
 import type { GpuAccount, GpuInstance } from './components/AccountDirectory';
 import type { ReverseLaunchSource } from './components/ImageReverseModal';
-import { isReversibleImageMime } from './lib/reference-action-prefs';
 import { Segmented } from './components/ui';
 import { ConfirmDialog, ToastStack, type ToastItem } from './components/Feedback';
 import { resolveGpuCheckRequest } from './lib/colab-check';
@@ -33,6 +32,7 @@ import {
   type PendingWorkflowDependencyInspect,
 } from './lib/model-library';
 import {
+  clearCachedWorkspaceOverview,
   getNativeWorkspaceOverview,
   type PendingNativeWorkflowImport,
 } from './lib/native-workflows-api';
@@ -59,7 +59,6 @@ const NativeWorkflowManagerPage = lazy(() => import('./pages/NativeWorkflowManag
 const ModelLibraryPage = lazy(() => import('./pages/ModelLibraryPage').then((m) => ({ default: m.ModelLibraryPage })));
 const SetNativeWorkflowCoverModal = lazy(() => import('./components/NativeWorkflowModals').then((m) => ({ default: m.SetNativeWorkflowCoverModal })));
 const SettingsPanel = lazy(() => import('./pages/SettingsPage').then((m) => ({ default: m.SettingsPanel })));
-const GalleryPanel = lazy(() => import('./pages/GalleryPage').then((m) => ({ default: m.GalleryPanel })));
 const TasksPanel = lazy(() => import('./pages/JobsPage').then((m) => ({ default: m.TasksPanel })));
 const ComputePage = lazy(() => import('./pages/ComputePage').then((m) => ({ default: m.ComputePage })));
 const JobDetailInspector = lazy(() => import('./components/JobDetailInspector').then((m) => ({ default: m.JobDetailInspector })));
@@ -109,7 +108,7 @@ export default function App() {
   const [pendingModelInspect, setPendingModelInspect] = useState<PendingWorkflowDependencyInspect | null>(null);
   const [pendingNativeImport, setPendingNativeImport] = useState<PendingNativeWorkflowImport | null>(null);
   const [initialCreateWorkflow, setInitialCreateWorkflow] = useState<{ source: 'comfy' | 'warmup'; path: string } | null>(null);
-  const [coverPickerAsset, setCoverPickerAsset] = useState<GalleryAsset | null>(null);
+  const [coverPickerAsset, setCoverPickerAsset] = useState<NativeOutputAsset | null>(null);
   const [coverPickerWorkflows, setCoverPickerWorkflows] = useState<WorkspaceWorkflowItem[]>([]);
   const [adminRole, setAdminRole] = useState(false);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
@@ -137,11 +136,6 @@ export default function App() {
   const [projectId, setProjectId] = useState('');
   const [jobsProjectFilter, setJobsProjectFilter] = useState('');
   const [showSystemJobs, setShowSystemJobs] = useState(false);
-  const [moveDialog, setMoveDialog] = useState<{
-    ids: string[];
-    currentProjectId?: string;
-    onMoved?: (movedIds: string[]) => void;
-  } | null>(null);
   const [showProjectSheet, setShowProjectSheet] = useState(false);
   const [showNewProject, setShowNewProject] = useState(false);
   const [showGpuStatus, setShowGpuStatus] = useState(false);
@@ -151,7 +145,6 @@ export default function App() {
   const [jobs, setJobs] = useState<GpuJob[]>([]);
   const [reverseReview, setReverseReview] = useState<GpuJob | null>(null);
   const [reverseLaunch, setReverseLaunch] = useState<ReverseLaunchSource | null>(null);
-  const [llmLaunchAsset, setLlmLaunchAsset] = useState<GalleryAsset | null>(null);
 
   const [accounts, setAccounts] = useState<GpuAccount[]>([]);
   const [accountsLoaded, setAccountsLoaded] = useState(false);
@@ -186,9 +179,6 @@ export default function App() {
   const activeProject = projects.find((p) => p.id === projectId);
   const realEnabled = Boolean(settings?.real_enabled) && settings?.offline_mode !== true;
   const activeProvider: Provider = realEnabled ? 'colab' : 'mock';
-  const galleryOutputs = tab === '作品' || tab === '创作'
-    ? jobs.flatMap((job) => job.output_asset_ids || []).join(',')
-    : '';
   const detailRevision = jobs.find((job) => job.id === detailId)?.updated_at;
 
   const activeJobsCount = useMemo(
@@ -221,50 +211,11 @@ export default function App() {
   }, []);
 
   const gs = useGalleryState({
-    projectId,
-    projects,
-    loggedIn,
     tab,
     desktop,
-    galleryOutputs,
-    initialRouteAssetId: initialRoute.assetId,
     pushToast,
     onUseReverseFile: openReverseWithFile,
   });
-
-  function useAssetForReverse(asset: GalleryAsset) {
-    if (!isReversibleImageMime(asset.mime)) {
-      pushToast('当前作品不是可反推的图片格式', 'warning');
-      return;
-    }
-    if (asset.local_offloaded === true) {
-      pushToast('本地原图已清理，请先从图床拉回本地后再用作反推图', 'warning');
-      return;
-    }
-    gs.closeViewers();
-    setReverseReview(null);
-    setReverseLaunch({
-      kind: 'asset',
-      assetId: asset.id,
-      label: asset.filename ? `作品库 · ${asset.filename}` : '作品库',
-      token: keyId(),
-    });
-    setTab('创作');
-  }
-
-  function sendAssetToLlmAssistant(asset: GalleryAsset) {
-    if (!asset.mime.startsWith('image/')) {
-      pushToast('提示词助手当前仅支持附带图片文件', 'warning');
-      return;
-    }
-    if (asset.local_offloaded === true) {
-      pushToast('本地原图已清理，请先从图床拉回本地', 'warning');
-      return;
-    }
-    gs.closeViewers();
-    setLlmLaunchAsset(asset);
-    setTab('创作');
-  }
 
   // Sync route state to URL hash & listen to browser back/forward
   useEffect(() => {
@@ -275,14 +226,14 @@ export default function App() {
       computeSubTab,
       settingsSection,
       jobId: tab === '任务' ? detailId : '',
-      assetId: gs.routeAssetId,
+      assetId: '',
     });
     if (lastRouteHash.current === nextHash) return;
     lastRouteHash.current = nextHash;
     if (window.location.hash !== nextHash) {
       window.history.pushState(null, '', nextHash);
     }
-  }, [tab, assetsSubTab, computeSubTab, settingsSection, detailId, gs.routeAssetId]);
+  }, [tab, assetsSubTab, computeSubTab, settingsSection, detailId]);
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
@@ -294,13 +245,11 @@ export default function App() {
       setComputeSubTab(parsed.computeSubTab);
       setSettingsSection(parsed.settingsSection);
       setDetailId(parsed.jobId);
-      gs.setPendingRouteAssetId(parsed.assetId);
       gs.closeViewers();
-      gs.setViewerList([]);
     };
     window.addEventListener('hashchange', onHashChange);
     return () => window.removeEventListener('hashchange', onHashChange);
-  }, [gs.closeViewers, gs.setPendingRouteAssetId, gs.setViewerList]);
+  }, [gs.closeViewers]);
 
   useEffect(() => {
     if (loggedIn || !authChecking) return;
@@ -468,7 +417,6 @@ export default function App() {
     setProjectId(id);
     saveProjectId(id);
     if (opts?.syncView) {
-      if (tab === '作品') gs.setGalleryProjectFilter(id);
       if (tab === '任务') setJobsProjectFilter(id);
     }
   }
@@ -522,7 +470,6 @@ export default function App() {
         saveProjectId(nextId);
       }
       if (jobsProjectFilter === id) setJobsProjectFilter('');
-      if (gs.galleryProjectFilter === id) gs.setGalleryProjectFilter('');
       pushToast('已删除项目', 'info');
       return true;
     } catch (cause) {
@@ -619,10 +566,10 @@ export default function App() {
   }
 
   const keyStateRef = useRef({
-    gs, detailId, tab, moveDialog, confirm, showProjectSheet, showNewProject, showGpuStatus,
+    gs, detailId, tab, confirm, showProjectSheet, showNewProject, showGpuStatus,
   });
   keyStateRef.current = {
-    gs, detailId, tab, moveDialog, confirm, showProjectSheet, showNewProject, showGpuStatus,
+    gs, detailId, tab, confirm, showProjectSheet, showNewProject, showGpuStatus,
   };
 
   useEffect(() => {
@@ -633,16 +580,14 @@ export default function App() {
       if (e.key === 'Escape') {
         if (document.fullscreenElement) return;
         if (document.querySelector('[data-lightbox="true"]')) return;
-        if (state.gs.confirmDeleteViewer) state.gs.setConfirmDeleteViewer(null);
-        else if (state.gs.confirmDeleteNative) state.gs.setConfirmDeleteNative(null);
-        else if (state.moveDialog) setMoveDialog(null);
+        if (state.gs.confirmDeleteNative) state.gs.setConfirmDeleteNative(null);
         else if (state.confirm) setConfirm(null);
         else if (state.showNewProject) setShowNewProject(false);
         else if (state.showProjectSheet) setShowProjectSheet(false);
         else if (state.showGpuStatus) setShowGpuStatus(false);
         else if (state.gs.activeViewerItem) state.gs.closeViewers();
         else if (state.detailId && state.tab === '任务') setDetailId('');
-      } else if (!typing && state.gs.activeViewerItem && !state.moveDialog && !state.confirm && !state.gs.confirmDeleteViewer && !state.gs.confirmDeleteNative && !state.showNewProject && !state.showProjectSheet && !state.showGpuStatus) {
+      } else if (!typing && state.gs.activeViewerItem && !state.confirm && !state.gs.confirmDeleteNative && !state.showNewProject && !state.showProjectSheet && !state.showGpuStatus) {
         if (e.key === 'ArrowLeft') { e.preventDefault(); state.gs.stepActiveViewer(-1); }
         else if (e.key === 'ArrowRight') { e.preventDefault(); state.gs.stepActiveViewer(1); }
       }
@@ -699,7 +644,6 @@ export default function App() {
     setShowGpuStatus(false);
     if (next === tab) return;
     gs.closeViewers();
-    gs.setPendingRouteAssetId('');
     setDetailId('');
     setTab(next);
     window.scrollTo(0, 0);
@@ -743,7 +687,6 @@ export default function App() {
 
   function openJobFromViewer(jobId: string) {
     gs.closeViewers();
-    gs.setPendingRouteAssetId('');
     const target = jobs.find((j) => j.id === jobId);
     if (jobsProjectFilter && target && target.project_id !== jobsProjectFilter) {
       setJobsProjectFilter('');
@@ -756,34 +699,15 @@ export default function App() {
     window.scrollTo(0, 0);
   }
 
-  function openOutputAsset(assetId: string) {
-    gs.setGallerySource('studio');
-    const existing = gs.allGallery.find((asset) => asset.id === assetId);
-    if (existing) {
-      if (gs.galleryProjectFilter && existing.project_id !== gs.galleryProjectFilter) {
-        gs.setGalleryProjectFilter('');
-      }
-      gs.setViewerList(gs.galleryProjectFilter && existing.project_id === gs.galleryProjectFilter ? gs.projectGallery : gs.allGallery);
-      gs.setViewer(existing);
-    } else {
-      gs.setPendingRouteAssetId(assetId);
-    }
-    setDetailId('');
-    setTab('作品');
-    window.scrollTo(0, 0);
-  }
-
-  const studioViewerAsset = gs.activeViewerItem?.kind === 'studio' ? gs.activeViewerItem.asset : null;
   const viewerNode = gs.activeViewerItem && (
     <Suspense fallback={<p className="muted small" role="status">正在加载预览…</p>}>
       <GalleryViewer
         item={gs.activeViewerItem}
-        projectName={studioViewerAsset ? projectTitleById(studioViewerAsset.project_id, projects) : undefined}
         navCount={gs.activeNavCount}
         navIndex={gs.activeNavIndex}
         inlineViewer={gs.inlineViewer}
-        viewerJob={gs.viewerJob}
-        viewerJobError={gs.viewerJobError}
+        viewerJob={null}
+        viewerJobError=""
         error={gs.galleryError}
         importingRef={gs.importingNativeRef}
         nativeActionBusyMode={gs.nativeImageAction}
@@ -792,9 +716,6 @@ export default function App() {
         onError={gs.setGalleryError}
         onToast={pushToast}
         onOpenJob={openJobFromViewer}
-        onFavoriteStudio={(asset) => void gs.favorite(asset)}
-        onUseStudioForReverse={useAssetForReverse}
-        onSendStudioToLlmAssistant={sendAssetToLlmAssistant}
         onPickNativeWorkflowCover={async (asset) => {
           try {
             const overview = await getNativeWorkspaceOverview(false);
@@ -813,11 +734,6 @@ export default function App() {
             pushToast(`读取原生工作流失败：${apiMessage(cause)}`, 'error');
           }
         }}
-        onMoveStudio={studioViewerAsset && projects.some((p) => p.id !== studioViewerAsset.project_id)
-          ? (asset) => setMoveDialog({ ids: [asset.id], currentProjectId: asset.project_id })
-          : undefined}
-        onDeleteStudio={gs.setConfirmDeleteViewer}
-        onStudioAssetUpdated={(updated) => gs.patchGalleryAssets([updated])}
         onFavoriteNative={(asset) => void gs.favoriteNative(asset)}
         onNativeAssetUpdated={(updated) => gs.patchNativeOutputs([updated])}
         onReverseNativeOutput={gs.reverseNativeOutput}
@@ -923,20 +839,6 @@ export default function App() {
         onDelete={removeLocalProject}
       />
       <NewProjectDialog open={showNewProject} onClose={() => setShowNewProject(false)} onCreate={createLocalProject} />
-      <MoveProjectDialog
-        open={Boolean(moveDialog)}
-        assetIds={moveDialog?.ids || []}
-        currentProjectId={moveDialog?.currentProjectId}
-        projects={projects}
-        onClose={() => setMoveDialog(null)}
-        onConfirm={async (ids, targetProjectId) => {
-          const res = await gs.moveAssets(ids, targetProjectId);
-          if (res.movedIds.length > 0) {
-            moveDialog?.onMoved?.(res.movedIds);
-          }
-          return res;
-        }}
-      />
 
       <main className={styles.page}>
         <Suspense fallback={<p className="muted small" role="status">正在加载页面…</p>}>
@@ -950,22 +852,19 @@ export default function App() {
               accounts={accounts}
               balances={usage?.accounts}
               instances={instances}
-              gallery={gs.allGallery}
               initialWorkflow={initialCreateWorkflow}
               onConsumeInitialWorkflow={() => setInitialCreateWorkflow(null)}
               reverseLaunch={reverseLaunch}
               onConsumeReverseLaunch={() => setReverseLaunch(null)}
               reverseReview={reverseReview}
               onConsumeReverseReview={() => setReverseReview(null)}
-              llmLaunchAsset={llmLaunchAsset}
-              onConsumeLlmLaunchAsset={() => setLlmLaunchAsset(null)}
               onJob={(job) => {
                 setJobs((current) => [job, ...current.filter((item) => item.id !== job.id)]);
                 void refreshJobs();
               }}
               onOpenNative={() => navigate('原生 ComfyUI')}
               onOpenWorkflows={() => { setAssetsSubTab('workflows'); navigate('资产'); }}
-              onOpenNativeGallery={() => { gs.setGallerySource('native'); navigate('作品'); }}
+              onOpenNativeGallery={() => navigate('作品')}
               onOpenSettings={() => { setSettingsSection('integrations'); navigate('设置'); }}
               onToast={pushToast}
             />
@@ -999,7 +898,6 @@ export default function App() {
 
               {assetsSubTab === 'workflows' ? (
                 <NativeWorkflowManagerPage
-                  gallery={gs.allGallery}
                   adminRole={adminRole}
                   onlineNativeReady={onlineNativeReady}
                   pendingImport={pendingNativeImport}
@@ -1028,84 +926,36 @@ export default function App() {
           )}
 
           {tab === '作品' && (
-            <div className={styles.stack}>
-              <div className={styles.gallerySourceBar}>
-                <Segmented<GallerySource>
-                  ariaLabel="作品来源"
-                  value={gs.gallerySource}
-                  onChange={(next) => {
-                    gs.setGallerySource(next);
-                    gs.setGalleryError('');
-                    gs.closeViewers();
-                  }}
-                  options={[
-                    { value: 'native', label: '原生作品（Drive）', icon: <HardDrive size={15} strokeWidth={1.6} aria-hidden /> },
-                    { value: 'studio', label: 'Studio 作品', icon: <ImageIcon size={15} strokeWidth={1.6} aria-hidden /> },
-                  ]}
-                />
-              </div>
+            <div className={styles.detailWorkspace} data-gallery>
+              <NativeGalleryPanel
+                inspectedId={desktop ? gs.nativeViewer?.id || '' : undefined}
+                refreshToken={gs.nativeRefreshToken}
+                favoriteOverrides={gs.nativeFavOverrides}
+                imgbedOverrides={gs.nativeImgBedOverrides}
+                deletedIds={gs.nativeDeletedIds}
+                onOpen={(asset, ordered) => {
+                  gs.setNativeViewerList(ordered);
+                  gs.setNativeViewer(asset);
+                }}
+                onFavorite={(asset) => void gs.favoriteNative(asset)}
+                onAssetsUpdated={gs.patchNativeOutputs}
+                onToast={pushToast}
+                onBatchDelete={gs.batchRemoveNative}
+                onBatchDownload={gs.batchDownloadNative}
+              />
 
-              <div className={styles.detailWorkspace} data-gallery>
-                {gs.gallerySource === 'studio' ? (
-                  <GalleryPanel
-                    key={gs.galleryProjectFilter || '__all__'}
-                    gallery={gs.projectGallery}
-                    allGallery={gs.allGallery}
-                    projects={projects}
-                    projectFilter={gs.galleryProjectFilter}
-                    onProjectFilterChange={gs.setGalleryProjectFilter}
-                    workflows={[]}
-                    error={gs.viewer ? '' : gs.galleryError}
-                    refreshing={gs.refreshingGallery}
-                    onRefresh={gs.refreshGallery}
-                    inspectedId={desktop ? gs.viewer?.id || '' : undefined}
-                    onFavorite={(asset) => void gs.favorite(asset)}
-                    onBatchDelete={gs.batchRemove}
-                    onBatchDownload={gs.batchDownloadStudio}
-                    onRequestMove={(ids, opts) => setMoveDialog({ ids, currentProjectId: opts?.currentProjectId, onMoved: opts?.onMoved })}
-                    onAssetsUpdated={gs.patchGalleryAssets}
-                    onToast={pushToast}
-                    onOpen={(asset, ordered) => {
-                      gs.setViewerList(ordered || gs.projectGallery);
-                      gs.setViewer(asset);
-                      gs.setPendingRouteAssetId('');
-                    }}
-                    onGoCreate={() => navigate('创作')}
-                  />
-                ) : (
-                  <NativeGalleryPanel
-                    inspectedId={desktop ? gs.nativeViewer?.id || '' : undefined}
-                    refreshToken={gs.nativeRefreshToken}
-                    favoriteOverrides={gs.nativeFavOverrides}
-                    imgbedOverrides={gs.nativeImgBedOverrides}
-                    deletedIds={gs.nativeDeletedIds}
-                    onOpen={(asset, ordered) => {
-                      gs.setNativeViewerList(ordered);
-                      gs.setNativeViewer(asset);
-                    }}
-                    onFavorite={(asset) => void gs.favoriteNative(asset)}
-                    onAssetsUpdated={gs.patchNativeOutputs}
-                    onToast={pushToast}
-                    onBatchDelete={gs.batchRemoveNative}
-                    onBatchDownload={gs.batchDownloadNative}
-                  />
-                )}
-
-                {desktop && (
-                  <section className={`${styles.card} ${styles.inspector} ${styles.assetInspector}`} aria-label="作品详情">
-                    {viewerNode || (
-                      <>
-                        <h2>作品详情</h2>
-                        <p className="muted small">
-                          {gs.gallerySource === 'native'
-                            ? '选择原生作品查看原图、视频，支持收藏、上传图床、反推提示词与提取 PNG 工作流（键盘 ← / → 切换）。'
-                            : '选择作品查看原图、视频，支持反推提示词、发送给 LLM 助手与图床管理（键盘 ← / → 切换）。'}
-                        </p>
-                      </>
-                    )}
-                  </section>
-                )}
-              </div>
+              {desktop && (
+                <section className={`${styles.card} ${styles.inspector} ${styles.assetInspector}`} aria-label="作品详情">
+                  {viewerNode || (
+                    <>
+                      <h2>作品详情</h2>
+                      <p className="muted small">
+                        选择原生作品查看原图、视频，支持收藏、上传图床、设为工作流封面、反推提示词与提取 PNG 工作流（键盘 ← / → 切换）。
+                      </p>
+                    </>
+                  )}
+                </section>
+              )}
             </div>
           )}
 
@@ -1144,7 +994,6 @@ export default function App() {
                     detailError={detailError}
                     inspectedJob={inspectedJob}
                     workflows={[]}
-                    onOpenOutput={openOutputAsset}
                     onApplyReverse={(job) => { setReverseLaunch(null); setReverseReview(job); navigate('创作'); }}
                     onClose={() => setDetailId('')}
                   />
@@ -1187,7 +1036,6 @@ export default function App() {
               section={settingsSection}
               onSectionChange={setSettingsSection}
               onLocalStorageMutated={() => {
-                void gs.refreshGallery();
                 void refreshJobs();
                 if (detailId) setDetailRefresh((value) => value + 1);
               }}
@@ -1202,6 +1050,7 @@ export default function App() {
                 setManualLogout(true);
                 try {
                   await logoutSession();
+                  clearCachedWorkspaceOverview();
                   setStudioLogout(true);
                   setLoggedIn(false);
                 } catch (err) {
@@ -1238,19 +1087,6 @@ export default function App() {
       )}
 
       <ConfirmDialog
-        open={Boolean(gs.confirmDeleteViewer)}
-        title="删除此作品？"
-        description={gs.confirmDeleteViewer ? `将永久删除「${gs.confirmDeleteViewer.filename || gs.confirmDeleteViewer.id}」，删除后无法恢复。` : ''}
-        confirmLabel="确认删除"
-        danger
-        onCancel={() => gs.setConfirmDeleteViewer(null)}
-        onConfirm={() => {
-          if (gs.confirmDeleteViewer) void gs.remove(gs.confirmDeleteViewer);
-          gs.setConfirmDeleteViewer(null);
-        }}
-      />
-
-      <ConfirmDialog
         open={Boolean(gs.confirmDeleteNative)}
         title="移入 Google Drive 回收站？"
         description={gs.confirmDeleteNative ? `将把原生作品「${gs.confirmDeleteNative.filename}」移入 Google Drive 回收站。` : ''}
@@ -1272,7 +1108,6 @@ export default function App() {
                 detailError={detailError}
                 inspectedJob={inspectedJob}
                 workflows={[]}
-                onOpenOutput={openOutputAsset}
                 onApplyReverse={(job) => { setReverseLaunch(null); setReverseReview(job); navigate('创作'); }}
                 onClose={() => setDetailId('')}
               />
@@ -1294,7 +1129,6 @@ export default function App() {
           <SetNativeWorkflowCoverModal
             asset={coverPickerAsset}
             workflows={coverPickerWorkflows}
-            gallery={gs.allGallery}
             onClose={() => setCoverPickerAsset(null)}
             onSaved={(msg) => {
               setCoverPickerAsset(null);

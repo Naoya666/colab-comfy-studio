@@ -110,7 +110,7 @@ export function GalleryViewer({
   onError: (msg: string) => void;
   onToast: (message: string, tone?: ToastItem['tone']) => void;
   onOpenJob?: (jobId: string) => void;
-  onFavoriteStudio: (asset: GalleryAsset) => void;
+  onFavoriteStudio?: (asset: GalleryAsset) => void;
   onReuseStudio?: (asset: GalleryAsset) => void;
   onUseStudioAsReference?: (asset: GalleryAsset) => void;
   onUseStudioForUpscale?: (asset: GalleryAsset) => void;
@@ -119,9 +119,9 @@ export function GalleryViewer({
   activePresetName?: string;
   onSetStudioAsPresetCover?: (asset: GalleryAsset) => void;
   onSetStudioAsWorkflowCover?: (asset: GalleryAsset, workflowKey: string) => void;
-  onPickNativeWorkflowCover?: (asset: GalleryAsset) => void;
+  onPickNativeWorkflowCover?: (asset: NativeOutputAsset) => void;
   onMoveStudio?: (asset: GalleryAsset) => void;
-  onDeleteStudio: (asset: GalleryAsset) => void;
+  onDeleteStudio?: (asset: GalleryAsset) => void;
   onStudioAssetUpdated?: (asset: GalleryAsset) => void;
   onFavoriteNative?: (asset: NativeOutputAsset) => void;
   onNativeAssetUpdated?: (asset: NativeOutputAsset) => void;
@@ -679,7 +679,7 @@ export function GalleryViewer({
           {isExpanded && (
             <>
               {item.kind === 'studio' ? (
-                <button className="button secondary small" type="button" onClick={() => onFavoriteStudio(item.asset)}>
+                <button className="button secondary small" type="button" onClick={() => onFavoriteStudio?.(item.asset)}>
                   <Star size={14} strokeWidth={1.6} fill={item.asset.favorite ? 'currentColor' : 'none'} aria-hidden />
                   {item.asset.favorite ? '已收藏' : '收藏'}
                 </button>
@@ -947,10 +947,12 @@ export function GalleryViewer({
       {!isExpanded && <div className={styles.viewerActions}>
         {item.kind === 'studio' ? (
           <>
-            <button className="button secondary small" type="button" onClick={() => onFavoriteStudio(item.asset)}>
-              <Star size={14} strokeWidth={1.6} fill={item.asset.favorite ? 'currentColor' : 'none'} aria-hidden />
-              {item.asset.favorite ? '取消收藏' : '收藏'}
-            </button>
+            {onFavoriteStudio && (
+              <button className="button secondary small" type="button" onClick={() => onFavoriteStudio(item.asset)}>
+                <Star size={14} strokeWidth={1.6} fill={item.asset.favorite ? 'currentColor' : 'none'} aria-hidden />
+                {item.asset.favorite ? '取消收藏' : '收藏'}
+              </button>
+            )}
             {onReuseStudio && (
               <button className="button secondary small" type="button" disabled={!viewerJobId} onClick={() => onReuseStudio(item.asset)}>
                 <RotateCcw size={14} strokeWidth={1.6} aria-hidden />用同样参数再来一次
@@ -995,18 +997,7 @@ export function GalleryViewer({
                 {activePresetName ? `设为「${activePresetName}」封面` : '设为预设封面'}
               </button>
             )}
-            {isImage && onPickNativeWorkflowCover && (
-              <button
-                className="button secondary small"
-                type="button"
-                title="选择任意原生工作流并将此图设为封面"
-                onClick={() => onPickNativeWorkflowCover(item.asset)}
-              >
-                <ImageIcon size={14} strokeWidth={1.6} aria-hidden />
-                设为工作流封面
-              </button>
-            )}
-            {isImage && !onPickNativeWorkflowCover && onSetStudioAsWorkflowCover && (item.asset.workflow_key || viewerJob?.workflow_key) && (
+            {isImage && onSetStudioAsWorkflowCover && (item.asset.workflow_key || viewerJob?.workflow_key) && (
               <button
                 className="button secondary small"
                 type="button"
@@ -1073,9 +1064,11 @@ export function GalleryViewer({
                 onModeChange={handleDownloadModeChange}
               />
             )}
-            <button className="button danger small" type="button" onClick={() => onDeleteStudio(item.asset)}>
-              <Trash2 size={14} strokeWidth={1.6} aria-hidden />删除
-            </button>
+            {onDeleteStudio && (
+              <button className="button danger small" type="button" onClick={() => onDeleteStudio(item.asset)}>
+                <Trash2 size={14} strokeWidth={1.6} aria-hidden />删除
+              </button>
+            )}
           </>
         ) : (
           <>
@@ -1121,6 +1114,17 @@ export function GalleryViewer({
                   {importingRef ? '准备反推…' : '反推提示词'}
                 </button>
               )
+            )}
+            {isImage && onPickNativeWorkflowCover && (
+              <button
+                className="button secondary small"
+                type="button"
+                title="选择任意原生工作流并将此图设为封面"
+                onClick={() => onPickNativeWorkflowCover(item.asset)}
+              >
+                <ImageIcon size={14} strokeWidth={1.6} aria-hidden />
+                设为工作流封面
+              </button>
             )}
             {mime === 'image/png' && (
               <button

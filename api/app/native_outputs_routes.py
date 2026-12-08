@@ -1038,4 +1038,12 @@ async def delete_output(
         user["id"],
         file_id,
     )
+    from .gpu import native_workflow_prefs
+
+    await asyncio.to_thread(
+        native_workflow_prefs.clear_cover_asset_references,
+        request.app.state.repo,
+        user["id"],
+        f"native:{file_id}",
+    )
     return ok(result, request)

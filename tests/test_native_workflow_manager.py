@@ -150,6 +150,22 @@ def test_rich_metadata_crud_archived_enrichment_and_asset_delete_cover_cleanup(t
     assert item["llm_prompt_notes"] == "使用自然语言长句描述光线与景深"
     assert item["favorite"] is True
 
+    # Native Drive output cover_asset_id (`native:<file_id>`) is accepted.
+    native_res = native_workflow_prefs.update_prefs(
+        repo,
+        owner_id,
+        {"items": [{"source": "comfy", "path": "flux/portrait.json", "cover_asset_id": "native:driveFile_123"}]},
+        drive_account_id="acc-1",
+    )
+    assert native_res["items"]["comfy:flux/portrait.json"]["cover_asset_id"] == "native:driveFile_123"
+    # Restore asset-cover-1 for downstream assertion
+    native_workflow_prefs.update_prefs(
+        repo,
+        owner_id,
+        {"items": [{"source": "comfy", "path": "flux/portrait.json", "cover_asset_id": "asset-cover-1"}]},
+        drive_account_id="acc-1",
+    )
+
     # Invalid cover_asset_id is rejected.
     with pytest.raises(APIError) as exc:
         native_workflow_prefs.update_prefs(

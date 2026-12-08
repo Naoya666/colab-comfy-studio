@@ -31,7 +31,7 @@ test('imgbed path formatting, project segment sanitization, and share link helpe
   assert.equal(mod.formatShareLink(url, 'hero.png', 'html'), `<img src="${url}" alt="hero.png" />`);
 });
 
-test('Settings, LocalStorageGovernance, GalleryViewer, and GalleryPage wire CloudFlare-ImgBed UI', () => {
+test('Settings, LocalStorageGovernance, GalleryViewer, and NativeGalleryPanel wire CloudFlare-ImgBed UI', () => {
   const settings = fs.readFileSync(path.resolve('src/pages/SettingsPage.tsx'), 'utf8');
   assert.match(settings, /ImgBedSettings/);
 
@@ -44,8 +44,8 @@ test('Settings, LocalStorageGovernance, GalleryViewer, and GalleryPage wire Clou
   assert.match(viewer, /从图床拉回本地/);
   assert.match(viewer, /图床管理/);
 
-  const gallery = fs.readFileSync(path.resolve('src/pages/GalleryPage.tsx'), 'utf8');
-  assert.match(gallery, /ImgBedBatchModal/);
-  assert.match(gallery, /批量上传图床/);
-  assert.match(gallery, /批量从图床删除/);
+  const nativeGallery = fs.readFileSync(path.resolve('src/components/NativeGalleryPanel.tsx'), 'utf8');
+  assert.match(nativeGallery, /ImgBedBatchModal/);
+  assert.match(nativeGallery, /批量上传图床/);
+  assert.match(nativeGallery, /批量从图床删除/);
 });

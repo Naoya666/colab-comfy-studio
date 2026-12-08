@@ -9,7 +9,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import { assetUrl, type GalleryAsset } from '../lib/gpu-api';
+import { nativeWorkflowCoverUrl } from '../lib/native-workflows-api';
 import { isFixedPromptActive, type FixedPromptConfig } from '../lib/fixed-prompts';
 import type { NativeWorkflowPreset } from '../lib/native-create-api';
 import { useBodyScrollLock } from '../lib/modal-scroll-lock';
@@ -72,7 +72,6 @@ export function NativePresetPanel({
   presets,
   values,
   fixedPrompts,
-  gallery,
   disabled = false,
   selectedPresetId,
   onSelectPresetId,
@@ -86,7 +85,6 @@ export function NativePresetPanel({
   presets: NativeWorkflowPreset[];
   values: Record<string, unknown>;
   fixedPrompts: FixedPromptConfig;
-  gallery: GalleryAsset[];
   disabled?: boolean;
   selectedPresetId: string;
   onSelectPresetId: (id: string) => void;
@@ -106,7 +104,6 @@ export function NativePresetPanel({
   const [lightboxUrl, setLightboxUrl] = useState<string | null>(null);
 
   const pickerRef = useRef<HTMLDivElement>(null);
-  const galleryById = useMemo(() => new Map(gallery.map((g) => [g.id, g])), [gallery]);
 
   useBodyScrollLock(Boolean(lightboxUrl));
 
@@ -160,9 +157,7 @@ export function NativePresetPanel({
 
   function coverUrlOf(preset: NativeWorkflowPreset, thumb = true): string | null {
     if (!preset.cover_asset_id || brokenCovers.has(preset.cover_asset_id)) return null;
-    const asset = galleryById.get(preset.cover_asset_id);
-    if (!asset) return null;
-    return assetUrl(asset, thumb);
+    return nativeWorkflowCoverUrl(preset.cover_asset_id, thumb);
   }
 
   const activeCoverThumb = activePreset ? coverUrlOf(activePreset, true) : null;

@@ -1,4 +1,4 @@
-import { Suspense, lazy, useCallback, useEffect, useMemo, useState } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Archive,
@@ -26,7 +26,7 @@ import {
   Wifi,
   X,
 } from 'lucide-react';
-import { apiMessage, assetUrl, type GalleryAsset } from '../lib/gpu-api';
+import { apiMessage } from '../lib/gpu-api';
 import {
   formatRelativePreparedAt,
   type WorkflowFilterCategory,
@@ -40,10 +40,12 @@ import {
   getNativeWorkspaceOverview,
   nativeCoverInitial,
   nativeCoverTone,
+  nativeWorkflowCoverUrl,
   nativeWorkflowPrefKey,
   nativeWorkflowPrefSource,
   nativeWorkflowTitle,
   patchNativeWorkflowPrefs,
+  peekCachedWorkspaceOverview,
   runNativeWorkspaceWorkflowAction,
   type NativeWorkflowImportResponse,
   type PendingNativeWorkflowImport,
@@ -76,7 +78,6 @@ function formatModifiedAt(ts?: number | null): string {
 }
 
 export function NativeWorkflowManagerPage({
-  gallery,
   adminRole,
   onlineNativeReady,
   pendingImport,
@@ -86,7 +87,6 @@ export function NativeWorkflowManagerPage({
   onOpenInCreate,
   onToast,
 }: {
-  gallery: GalleryAsset[];
   adminRole: boolean;
   onlineNativeReady: boolean;
   pendingImport?: PendingNativeWorkflowImport | null;
@@ -96,10 +96,13 @@ export function NativeWorkflowManagerPage({
   onOpenInCreate?: (ref: { source: 'comfy' | 'warmup'; path: string }) => void;
   onToast: (message: string, tone?: ToastItem['tone']) => void;
 }) {
-  const [overview, setOverview] = useState<WorkspaceOverview | null>(null);
-  const [loading, setLoading] = useState(true);
+  const initialCached = useMemo(() => peekCachedWorkspaceOverview(), []);
+  const [overview, setOverview] = useState<WorkspaceOverview | null>(initialCached);
+  const [loading, setLoading] = useState(!initialCached);
   const [refreshing, setRefreshing] = useState(false);
+  const [bgSyncing, setBgSyncing] = useState(false);
   const [error, setError] = useState('');
+  const swrTimerRef = useRef<number | null>(null);
 
   const [bucket, setBucket] = useState<BucketFilter>('active');
   const [categoryFilter, setCategoryFilter] = useState<WorkflowFilterCategory>('__all__');
@@ -119,15 +122,29 @@ export function NativeWorkflowManagerPage({
   const [inspectingId, setInspectingId] = useState('');
   const [exportingId, setExportingId] = useState('');
 
-  const loadOverview = useCallback(async (forceRefresh = false) => {
+  const loadOverview = useCallback(async (forceRefresh = false, silentFollowUp = false) => {
+    if (swrTimerRef.current != null) {
+      window.clearTimeout(swrTimerRef.current);
+      swrTimerRef.current = null;
+    }
     if (forceRefresh) setRefreshing(true);
-    else setLoading((curr) => curr);
+    else if (!silentFollowUp) setLoading((curr) => curr);
     setError('');
     try {
       const data = await getNativeWorkspaceOverview(forceRefresh);
       setOverview(data);
+      if (data.cache_refreshing && !forceRefresh && !silentFollowUp) {
+        setBgSyncing(true);
+        swrTimerRef.current = window.setTimeout(() => {
+          swrTimerRef.current = null;
+          void loadOverview(false, true);
+        }, 1800);
+      } else {
+        setBgSyncing(false);
+      }
     } catch (cause) {
-      setError(apiMessage(cause));
+      setBgSyncing(false);
+      if (!silentFollowUp) setError(apiMessage(cause));
     } finally {
       setLoading(false);
       setRefreshing(false);
@@ -136,6 +153,12 @@ export function NativeWorkflowManagerPage({
 
   useEffect(() => {
     void loadOverview(false);
+    return () => {
+      if (swrTimerRef.current != null) {
+        window.clearTimeout(swrTimerRef.current);
+        swrTimerRef.current = null;
+      }
+    };
   }, [loadOverview]);
 
   useEffect(() => {
@@ -145,7 +168,7 @@ export function NativeWorkflowManagerPage({
     onConsumePendingImport?.();
   }, [pendingImport, onConsumePendingImport]);
 
-  const galleryById = useMemo(() => new Map(gallery.map((g) => [g.id, g])), [gallery]);
+  const [brokenCovers, setBrokenCovers] = useState<Set<string>>(() => new Set());
 
   const categories = overview?.workflow_categories || [];
 
@@ -346,7 +369,9 @@ export function NativeWorkflowManagerPage({
 
   function renderWorkflowCard(wf: WorkspaceWorkflowItem) {
     const title = nativeWorkflowTitle(wf);
-    const coverAsset = wf.cover_asset_id ? galleryById.get(wf.cover_asset_id) : undefined;
+    const coverUrl = wf.cover_asset_id && !brokenCovers.has(wf.cover_asset_id)
+      ? nativeWorkflowCoverUrl(wf.cover_asset_id, true)
+      : null;
     const tone = nativeCoverTone(wf.category, wf.path);
     const initial = nativeCoverInitial(title, wf.category);
     const isExpanded = expandedId === wf.id;
@@ -372,8 +397,17 @@ export function NativeWorkflowManagerPage({
             onClick={() => setExpandedId(isExpanded ? null : wf.id)}
           >
             <div className={`${orgStyles.coverBox} ${viewMode === 'list' ? orgStyles.coverBoxSm : ''}`}>
-              {coverAsset ? (
-                <img src={assetUrl(coverAsset, true)} alt="" loading="lazy" />
+              {coverUrl ? (
+                <img
+                  src={coverUrl}
+                  alt=""
+                  loading="lazy"
+                  onError={() => {
+                    if (wf.cover_asset_id) {
+                      setBrokenCovers((prev) => new Set(prev).add(wf.cover_asset_id!));
+                    }
+                  }}
+                />
               ) : (
                 <div className={orgStyles.coverFallback} data-tone={tone}>{initial}</div>
               )}
@@ -635,10 +669,11 @@ export function NativeWorkflowManagerPage({
               type="button"
               className="button secondary small"
               disabled={refreshing}
+              title={bgSyncing ? '已从本地缓存秒开，正在后台同步 Google Drive 最新变更' : '立即从 Google Drive 强制刷新'}
               onClick={() => void loadOverview(true)}
             >
-              <RefreshCw size={14} className={refreshing ? styles.spin : undefined} aria-hidden />
-              {refreshing ? '刷新中…' : '刷新'}
+              <RefreshCw size={14} className={refreshing || bgSyncing ? styles.spin : undefined} aria-hidden />
+              {refreshing ? '刷新中…' : bgSyncing ? '同步中…' : '刷新'}
             </button>
             <button
               type="button"
@@ -850,7 +885,6 @@ export function NativeWorkflowManagerPage({
         <NativeWorkflowMetadataModal
           workflow={editingWorkflow}
           categories={categories}
-          gallery={gallery}
           onClose={() => setEditingWorkflow(null)}
           onSaved={(msg) => {
             setEditingWorkflow(null);

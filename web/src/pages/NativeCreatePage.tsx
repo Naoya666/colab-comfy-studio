@@ -26,11 +26,11 @@ import {
 } from 'lucide-react';
 import {
   apiMessage,
-  assetUrl,
+  fetchNativeOutputBytes,
   type CuAccount,
-  type GalleryAsset,
   type GpuJob,
   type GpuWorkflow,
+  type NativeOutputAsset,
   type Provider,
 } from '../lib/gpu-api';
 import type { GpuAccount, GpuInstance } from '../components/AccountDirectory';
@@ -83,7 +83,9 @@ import {
   getNativeWorkspaceOverview,
   nativeCoverInitial,
   nativeCoverTone,
+  nativeWorkflowCoverUrl,
   nativeWorkflowTitle,
+  peekCachedWorkspaceOverview,
 } from '../lib/native-workflows-api';
 import {
   createNativeCreatePreset,
@@ -95,7 +97,6 @@ import {
   submitNativeCreate,
   updateNativeCreatePreset,
   uploadNativeCreateImageFile,
-  uploadNativeCreateStudioAsset,
   type NativeCreateOutputItem,
   type NativeCreateSchemaResponse,
   type NativeWorkflowPreset,
@@ -178,15 +179,12 @@ export interface NativeCreatePageProps {
   accounts: GpuAccount[];
   balances?: CuAccount[];
   instances: GpuInstance[];
-  gallery: GalleryAsset[];
   initialWorkflow?: SelectedWorkflowRef | null;
   onConsumeInitialWorkflow?: () => void;
   reverseLaunch?: ReverseLaunchSource | null;
   onConsumeReverseLaunch?: () => void;
   reverseReview?: GpuJob | null;
   onConsumeReverseReview?: () => void;
-  llmLaunchAsset?: GalleryAsset | null;
-  onConsumeLlmLaunchAsset?: () => void;
   onJob?: (job: GpuJob) => void;
   onOpenNative: () => void;
   onOpenWorkflows: () => void;
@@ -204,15 +202,12 @@ export function NativeCreatePage({
   accounts,
   balances,
   instances,
-  gallery,
   initialWorkflow = null,
   onConsumeInitialWorkflow,
   reverseLaunch = null,
   onConsumeReverseLaunch,
   reverseReview = null,
   onConsumeReverseReview,
-  llmLaunchAsset = null,
-  onConsumeLlmLaunchAsset,
   onJob,
   onOpenNative,
   onOpenWorkflows,
@@ -220,8 +215,10 @@ export function NativeCreatePage({
   onOpenSettings,
   onToast,
 }: NativeCreatePageProps) {
-  const [overview, setOverview] = useState<WorkspaceOverview | null>(null);
-  const [loadingOverview, setLoadingOverview] = useState(true);
+  const initialCachedOverview = useMemo(() => peekCachedWorkspaceOverview(), []);
+  const [overview, setOverview] = useState<WorkspaceOverview | null>(initialCachedOverview);
+  const [loadingOverview, setLoadingOverview] = useState(!initialCachedOverview);
+  const overviewSwrTimer = useRef<number | null>(null);
   const [selectedRef, setSelectedRef] = useState<SelectedWorkflowRef | null>(() => loadSavedWorkflowRef());
 
   const [schema, setSchema] = useState<NativeCreateSchemaResponse | null>(null);
@@ -263,7 +260,7 @@ export function NativeCreatePage({
   const [activeReverseSource, setActiveReverseSource] = useState<ReverseLaunchSource | null>(null);
   const [activeReverseJob, setActiveReverseJob] = useState<GpuJob | null>(null);
   const [llmOpen, setLlmOpen] = useState(false);
-  const [activeLlmAsset, setActiveLlmAsset] = useState<GalleryAsset | null>(null);
+  const [brokenCovers, setBrokenCovers] = useState<Set<string>>(() => new Set());
   const [promptModal, setPromptModal] = useState<
     | { kind: 'library'; target: 'positive' | 'negative' }
     | { kind: 'posewear'; target: 'positive' | 'negative' }
@@ -289,8 +286,6 @@ export function NativeCreatePage({
     && ['ready', 'busy', 'retained_idle'].includes(String(activeNativeInstance.state || '').toLowerCase()),
   );
   const nativeStarting = Boolean(activeNativeInstance && !nativeOnlineReady);
-
-  const galleryById = useMemo(() => new Map(gallery.map((g) => [g.id, g])), [gallery]);
 
   // Persist scratch prompts
   useEffect(() => {
@@ -334,19 +329,24 @@ export function NativeCreatePage({
     onConsumeReverseReview?.();
   }, [reverseReview, onConsumeReverseReview]);
 
-  useEffect(() => {
-    if (!llmLaunchAsset) return;
-    setActiveLlmAsset(llmLaunchAsset);
-    setLlmOpen(true);
-    onConsumeLlmLaunchAsset?.();
-  }, [llmLaunchAsset, onConsumeLlmLaunchAsset]);
-
-  // Load workspace overview
-  const loadOverview = useCallback(async (forceRefresh = false) => {
-    setLoadingOverview(true);
+  // Load workspace overview (instant local cache + SWR background sync)
+  const loadOverview = useCallback(async (forceRefresh = false, silentFollowUp = false) => {
+    if (overviewSwrTimer.current != null) {
+      window.clearTimeout(overviewSwrTimer.current);
+      overviewSwrTimer.current = null;
+    }
+    if (!silentFollowUp && !peekCachedWorkspaceOverview()) {
+      setLoadingOverview(true);
+    }
     try {
       const data = await getNativeWorkspaceOverview(forceRefresh);
       setOverview(data);
+      if (data.cache_refreshing && !forceRefresh && !silentFollowUp) {
+        overviewSwrTimer.current = window.setTimeout(() => {
+          overviewSwrTimer.current = null;
+          void loadOverview(false, true);
+        }, 1800);
+      }
     } catch {
       /* handled softly */
     } finally {
@@ -356,6 +356,12 @@ export function NativeCreatePage({
 
   useEffect(() => {
     void loadOverview(false);
+    return () => {
+      if (overviewSwrTimer.current != null) {
+        window.clearTimeout(overviewSwrTimer.current);
+        overviewSwrTimer.current = null;
+      }
+    };
   }, [loadOverview]);
 
   const allSelectableWorkflows = useMemo<WorkspaceWorkflowItem[]>(() => {
@@ -533,9 +539,10 @@ export function NativeCreatePage({
     : selectedRef
       ? nativeWorkflowTitle({ path: selectedRef.path, display_name: schema?.display_name })
       : '请选择原生工作流';
-  const selectedCover = (selectedWorkflowItem?.cover_asset_id || schema?.cover_asset_id)
-    ? galleryById.get((selectedWorkflowItem?.cover_asset_id || schema?.cover_asset_id)!)
-    : undefined;
+  const selectedCoverId = selectedWorkflowItem?.cover_asset_id || schema?.cover_asset_id || null;
+  const selectedCoverUrl = selectedCoverId && !brokenCovers.has(selectedCoverId)
+    ? nativeWorkflowCoverUrl(selectedCoverId, true)
+    : null;
   const selectedCategory = selectedWorkflowItem?.category || schema?.category || null;
   const selectedSubtitle = selectedWorkflowItem?.description || schema?.description || selectedRef?.path || '';
 
@@ -838,18 +845,24 @@ export function NativeCreatePage({
     [nativeOnlineReady, onToast],
   );
 
-  const handlePickStudioAsset = useCallback(
-    async (fieldKey: string, asset: GalleryAsset) => {
+  const handlePickNativeOutput = useCallback(
+    async (fieldKey: string, asset: NativeOutputAsset) => {
       if (!nativeOnlineReady) {
         onToast('请先启动原生 ComfyUI 实例后再使用参考图', 'warning');
         return;
       }
       setUploadingFieldKey(fieldKey);
       try {
-        const res = await uploadNativeCreateStudioAsset(asset.id);
+        const bytes = await fetchNativeOutputBytes(asset.content_url);
+        const copy = new Uint8Array(bytes.byteLength);
+        copy.set(bytes);
+        const file = new File([copy.buffer], asset.filename || 'reference.png', {
+          type: asset.mime || 'image/png',
+        });
+        const res = await uploadNativeCreateImageFile(file);
         const val = res.subfolder ? `${res.subfolder}/${res.name}` : res.name;
         setFormValues((prev) => ({ ...prev, [fieldKey]: val }));
-        setUploadedThumbs((prev) => ({ ...prev, [fieldKey]: assetUrl(asset, true) }));
+        setUploadedThumbs((prev) => ({ ...prev, [fieldKey]: asset.thumbnail_url || asset.content_url }));
         onToast(`已载入参考图：${res.name}`, 'success');
       } catch (cause) {
         onToast(apiMessage(cause), 'error');
@@ -1200,11 +1213,16 @@ export function NativeCreatePage({
               onClick={() => setWfPickerOpen(true)}
             >
               <span className={styles.wfThumb} style={{ padding: 0, overflow: 'hidden' }}>
-                {selectedCover ? (
+                {selectedCoverUrl ? (
                   <img
-                    src={assetUrl(selectedCover, true)}
+                    src={selectedCoverUrl}
                     alt=""
                     style={{ width: '100%', height: '100%', objectFit: 'cover', display: 'block' }}
+                    onError={() => {
+                      if (selectedCoverId) {
+                        setBrokenCovers((prev) => new Set(prev).add(selectedCoverId));
+                      }
+                    }}
                   />
                 ) : (
                   <span
@@ -1238,7 +1256,9 @@ export function NativeCreatePage({
                   const key = `${wf.source}:${wf.path}`;
                   const active = selectedRef?.source === wf.source && selectedRef?.path === wf.path;
                   const title = nativeWorkflowTitle(wf);
-                  const cover = wf.cover_asset_id ? galleryById.get(wf.cover_asset_id) : undefined;
+                  const coverUrl = wf.cover_asset_id && !brokenCovers.has(wf.cover_asset_id)
+                    ? nativeWorkflowCoverUrl(wf.cover_asset_id, true)
+                    : null;
                   return (
                     <button
                       key={key}
@@ -1253,8 +1273,18 @@ export function NativeCreatePage({
                       }}
                     >
                       <span className={orgStyles.quickPillThumb}>
-                        {cover ? (
-                          <img src={assetUrl(cover, true)} alt="" loading="lazy" decoding="async" />
+                        {coverUrl ? (
+                          <img
+                            src={coverUrl}
+                            alt=""
+                            loading="lazy"
+                            decoding="async"
+                            onError={() => {
+                              if (wf.cover_asset_id) {
+                                setBrokenCovers((prev) => new Set(prev).add(wf.cover_asset_id!));
+                              }
+                            }}
+                          />
                         ) : (
                           <span
                             className={orgStyles.coverFallback}
@@ -1308,7 +1338,6 @@ export function NativeCreatePage({
                 presets={presets}
                 values={formValues}
                 fixedPrompts={fixedPrompts}
-                gallery={gallery}
                 disabled={loadingSchema}
                 selectedPresetId={selectedPresetId}
                 onSelectPresetId={setSelectedPresetId}
@@ -1373,7 +1402,6 @@ export function NativeCreatePage({
                   className="button secondary small"
                   type="button"
                   onClick={() => {
-                    setActiveLlmAsset(null);
                     setLlmOpen(true);
                   }}
                 >
@@ -1510,10 +1538,9 @@ export function NativeCreatePage({
                 values={formValues}
                 uploadedThumbs={uploadedThumbs}
                 uploadingFieldKey={uploadingFieldKey}
-                gallery={gallery}
                 nativeOnlineReady={nativeOnlineReady}
                 onUploadFile={(key, file) => void handleUploadImageFile(key, file)}
-                onPickStudioAsset={(key, asset) => void handlePickStudioAsset(key, asset)}
+                onPickNativeOutput={(key, asset) => void handlePickNativeOutput(key, asset)}
                 onClearField={(key) => {
                   const def = imageFields.find((f) => f.key === key)?.default ?? '';
                   setFormValues((prev) => ({ ...prev, [key]: def }));
@@ -1786,7 +1813,6 @@ export function NativeCreatePage({
         <NativeCreateWorkflowPickerModal
           workflows={allSelectableWorkflows}
           categories={overview?.workflow_categories || []}
-          gallery={gallery}
           selectedKey={selectedRef ? `${selectedRef.source}:${selectedRef.path}` : ''}
           onSelect={(wf) => {
             if (wf.source === 'warmup' || wf.source === 'comfy') {
@@ -1911,15 +1937,14 @@ export function NativeCreatePage({
         currentPrompt={currentPositive}
         currentNegativePrompt={currentNegative}
         isJsonWorkflow={promptIsJson}
-        gallery={gallery}
-        initialAsset={activeLlmAsset}
-        onClearInitialAsset={() => setActiveLlmAsset(null)}
+        gallery={[]}
+        initialAsset={null}
+        onClearInitialAsset={() => {}}
         onBackfill={handleLlmBackfill}
         onSaveToPromptLibrary={(pos, neg) => void handleSaveFavorite(pos, neg)}
         onOpenSettings={onOpenSettings}
         onClose={() => {
           setLlmOpen(false);
-          setActiveLlmAsset(null);
         }}
       />
 
@@ -1928,7 +1953,7 @@ export function NativeCreatePage({
           targetLabel={promptModal.target === 'negative' ? '负面提示词' : '正面提示词'}
           initialTab="prompts"
           initialDialect={effectiveDialect}
-          gallery={gallery}
+          gallery={[]}
           onAppend={(tags) => applyPromptLibraryTags(promptModal.target, tags, 'append')}
           onReplace={(tags) => applyPromptLibraryTags(promptModal.target, tags, 'replace')}
           onClose={() => setPromptModal(null)}

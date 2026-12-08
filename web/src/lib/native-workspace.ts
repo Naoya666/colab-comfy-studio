@@ -85,6 +85,9 @@ export type WorkspaceOverview = {
   drive_account_id?: string | null;
   drive_account_alias?: string | null;
   cached_at?: number;
+  cache_source?: 'memory' | 'persisted' | 'drive' | 'none';
+  cache_stale?: boolean;
+  cache_refreshing?: boolean;
   message?: string;
   workflow_categories?: string[];
   plugin_state: {

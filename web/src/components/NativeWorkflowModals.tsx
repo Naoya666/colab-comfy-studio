@@ -20,7 +20,7 @@ import {
   Wifi,
   X,
 } from 'lucide-react';
-import { apiMessage, assetUrl, type GalleryAsset } from '../lib/gpu-api';
+import { apiMessage, getNativeOutputs, type NativeOutputAsset } from '../lib/gpu-api';
 import { useBodyScrollLock } from '../lib/modal-scroll-lock';
 import {
   extractPlainComfyWorkflow,
@@ -34,8 +34,10 @@ import {
   importNativeWorkflow,
   isApiPromptGraph,
   isUiWorkflowGraph,
+  nativeCoverAssetId,
   nativeCoverInitial,
   nativeCoverTone,
+  nativeWorkflowCoverUrl,
   nativeWorkflowPrefKey,
   nativeWorkflowPrefSource,
   nativeWorkflowTitle,
@@ -54,13 +56,11 @@ import styles from '../gpu.module.css';
 export function NativeWorkflowMetadataModal({
   workflow,
   categories,
-  gallery,
   onClose,
   onSaved,
 }: {
   workflow: WorkspaceWorkflowItem;
   categories: string[];
-  gallery: GalleryAsset[];
   onClose: () => void;
   onSaved: (message: string) => void;
 }) {
@@ -73,24 +73,48 @@ export function NativeWorkflowMetadataModal({
   const [description, setDescription] = useState(workflow.description || '');
   const [llmNotes, setLlmNotes] = useState(workflow.llm_prompt_notes || '');
   const [coverAssetId, setCoverAssetId] = useState(workflow.cover_asset_id || '');
+  const [coverBroken, setCoverBroken] = useState(false);
   const [favorite, setFavorite] = useState(Boolean(workflow.favorite));
   const [hidden, setHidden] = useState(Boolean(workflow.hidden));
   const [coverSearch, setCoverSearch] = useState('');
+  const [nativeOutputs, setNativeOutputs] = useState<NativeOutputAsset[]>([]);
+  const [loadingCovers, setLoadingCovers] = useState(true);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
 
+  useEffect(() => {
+    const controller = new AbortController();
+    let alive = true;
+    setLoadingCovers(true);
+    getNativeOutputs({ mediaType: 'image', limit: 60 }, controller.signal)
+      .then((page) => {
+        if (alive) setNativeOutputs(page.items || []);
+      })
+      .catch(() => {
+        if (alive) setNativeOutputs([]);
+      })
+      .finally(() => {
+        if (alive) setLoadingCovers(false);
+      });
+    return () => {
+      alive = false;
+      controller.abort();
+    };
+  }, []);
+
+  useEffect(() => {
+    setCoverBroken(false);
+  }, [coverAssetId]);
+
   const imageAssets = useMemo(() => {
     const q = coverSearch.trim().toLowerCase();
-    return gallery
+    return nativeOutputs
       .filter((a) => (a.mime || '').startsWith('image/'))
       .filter((a) => !q || (a.filename || '').toLowerCase().includes(q) || a.id.toLowerCase().includes(q))
       .slice(0, 60);
-  }, [gallery, coverSearch]);
+  }, [nativeOutputs, coverSearch]);
 
-  const currentCoverAsset = useMemo(
-    () => gallery.find((a) => a.id === coverAssetId) || null,
-    [gallery, coverAssetId],
-  );
+  const currentCoverUrl = coverBroken ? null : nativeWorkflowCoverUrl(coverAssetId, true);
 
   const previewTitle = displayName.trim() || nativeWorkflowTitle({ path: workflow.path, display_name: null });
   const tone = nativeCoverTone(category || null, workflow.path);
@@ -153,8 +177,8 @@ export function NativeWorkflowMetadataModal({
           {/* Cover preview + quick toggles */}
           <div className={orgStyles.coverPreviewRow}>
             <div className={orgStyles.coverBox}>
-              {currentCoverAsset ? (
-                <img src={assetUrl(currentCoverAsset, true)} alt="" />
+              {currentCoverUrl ? (
+                <img src={currentCoverUrl} alt="" onError={() => setCoverBroken(true)} />
               ) : (
                 <div className={orgStyles.coverFallback} data-tone={tone}>{initial}</div>
               )}
@@ -276,10 +300,12 @@ export function NativeWorkflowMetadataModal({
           {/* Gallery cover picker */}
           <div className="field">
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-              <span>从 Studio 作品库选择封面</span>
-              <span className="muted small">共 {imageAssets.length} 张图片</span>
+              <span>从原生作品库（Drive）选择封面</span>
+              <span className="muted small">{loadingCovers ? '读取中…' : `共 ${imageAssets.length} 张图片`}</span>
             </div>
-            {gallery.length > 0 ? (
+            {loadingCovers ? (
+              <p className="muted small">正在读取 Google Drive 原生作品…</p>
+            ) : nativeOutputs.length > 0 ? (
               <>
                 <div className={orgStyles.searchWrap} style={{ flex: 'none' }}>
                   <Search size={14} className={orgStyles.searchIcon} aria-hidden />
@@ -304,7 +330,8 @@ export function NativeWorkflowMetadataModal({
                 {imageAssets.length > 0 ? (
                   <div className={orgStyles.coverPickerGrid}>
                     {imageAssets.map((asset) => {
-                      const selected = asset.id === coverAssetId;
+                      const encodedId = nativeCoverAssetId(asset.id);
+                      const selected = encodedId === coverAssetId;
                       return (
                         <button
                           key={asset.id}
@@ -312,9 +339,9 @@ export function NativeWorkflowMetadataModal({
                           className={orgStyles.coverPickThumb}
                           data-active={selected}
                           title={asset.filename || asset.id}
-                          onClick={() => setCoverAssetId(selected ? '' : asset.id)}
+                          onClick={() => setCoverAssetId(selected ? '' : encodedId)}
                         >
-                          <img src={assetUrl(asset, true)} alt="" loading="lazy" />
+                          <img src={asset.thumbnail_url || asset.content_url} alt="" loading="lazy" />
                         </button>
                       );
                     })}
@@ -324,7 +351,7 @@ export function NativeWorkflowMetadataModal({
                 )}
               </>
             ) : (
-              <p className="muted small">Studio 作品库暂无图片；也可在「作品」页查看任意图片时点击「设为工作流封面」。</p>
+              <p className="muted small">原生作品库（Drive）暂无图片；也可在「作品」页查看任意图片时点击「设为工作流封面」。</p>
             )}
           </div>
 
@@ -996,13 +1023,11 @@ export function NativeWorkflowImportModal({
 export function SetNativeWorkflowCoverModal({
   asset,
   workflows,
-  gallery,
   onClose,
   onSaved,
 }: {
-  asset: GalleryAsset;
+  asset: NativeOutputAsset;
   workflows: WorkspaceWorkflowItem[];
-  gallery: GalleryAsset[];
   onClose: () => void;
   onSaved: (message: string) => void;
 }) {
@@ -1011,8 +1036,8 @@ export function SetNativeWorkflowCoverModal({
   const [query, setQuery] = useState('');
   const [savingKey, setSavingKey] = useState('');
   const [error, setError] = useState('');
-
-  const galleryById = useMemo(() => new Map(gallery.map((g) => [g.id, g])), [gallery]);
+  const [brokenIds, setBrokenIds] = useState<Set<string>>(() => new Set());
+  const targetCoverId = nativeCoverAssetId(asset.id);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -1033,7 +1058,7 @@ export function SetNativeWorkflowCoverModal({
           {
             source: nativeWorkflowPrefSource(wf.source),
             path: wf.path,
-            cover_asset_id: asset.id,
+            cover_asset_id: targetCoverId,
           },
         ],
       });
@@ -1066,7 +1091,7 @@ export function SetNativeWorkflowCoverModal({
 
         <div className={orgStyles.coverPreviewRow}>
           <div className={orgStyles.coverBox}>
-            <img src={assetUrl(asset, true)} alt="" />
+            <img src={asset.thumbnail_url || asset.content_url} alt="" />
           </div>
           <div style={{ minWidth: 0 }}>
             <strong style={{ fontSize: '0.86rem', display: 'block', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
@@ -1101,8 +1126,10 @@ export function SetNativeWorkflowCoverModal({
             filtered.map((wf) => {
               const key = nativeWorkflowPrefKey(wf);
               const title = nativeWorkflowTitle(wf);
-              const cover = wf.cover_asset_id ? galleryById.get(wf.cover_asset_id) : undefined;
-              const isCurrent = wf.cover_asset_id === asset.id;
+              const coverUrl = wf.cover_asset_id && !brokenIds.has(wf.cover_asset_id)
+                ? nativeWorkflowCoverUrl(wf.cover_asset_id, true)
+                : null;
+              const isCurrent = wf.cover_asset_id === targetCoverId;
               return (
                 <button
                   key={`${wf.source}:${wf.path}`}
@@ -1115,8 +1142,16 @@ export function SetNativeWorkflowCoverModal({
                 >
                   <div className={orgStyles.wfTileRow} style={{ alignItems: 'center' }}>
                     <div className={`${orgStyles.coverBox} ${orgStyles.coverBoxSm}`}>
-                      {cover ? (
-                        <img src={assetUrl(cover, true)} alt="" />
+                      {coverUrl ? (
+                        <img
+                          src={coverUrl}
+                          alt=""
+                          onError={() => {
+                            if (wf.cover_asset_id) {
+                              setBrokenIds((prev) => new Set(prev).add(wf.cover_asset_id!));
+                            }
+                          }}
+                        />
                       ) : (
                         <div className={orgStyles.coverFallback} data-tone={nativeCoverTone(wf.category, wf.path)}>
                           {nativeCoverInitial(title, wf.category)}

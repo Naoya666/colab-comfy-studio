@@ -100,9 +100,81 @@ export type PendingNativeWorkflowImport = {
   suggestedTitle?: string;
 };
 
+const OVERVIEW_STORAGE_KEY = 'studio-native-workspace-overview-v1';
+const OVERVIEW_STORAGE_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+
+let _memoryOverview: WorkspaceOverview | null = null;
+let _inflightOverview: Promise<WorkspaceOverview> | null = null;
+
+function readStoredOverview(): WorkspaceOverview | null {
+  if (typeof window === 'undefined' || typeof window.localStorage === 'undefined') return null;
+  try {
+    const raw = window.localStorage.getItem(OVERVIEW_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as { savedAt?: number; data?: WorkspaceOverview };
+    if (!parsed || typeof parsed.savedAt !== 'number' || !parsed.data || typeof parsed.data !== 'object') {
+      return null;
+    }
+    if (Date.now() - parsed.savedAt > OVERVIEW_STORAGE_MAX_AGE_MS) {
+      return null;
+    }
+    if (!parsed.data.workflows) return null;
+    return parsed.data;
+  } catch {
+    return null;
+  }
+}
+
+function writeStoredOverview(data: WorkspaceOverview): void {
+  if (typeof window === 'undefined' || typeof window.localStorage === 'undefined') return;
+  try {
+    window.localStorage.setItem(
+      OVERVIEW_STORAGE_KEY,
+      JSON.stringify({ savedAt: Date.now(), data }),
+    );
+  } catch {
+    /* ignore storage quota or private-mode errors */
+  }
+}
+
+/** Return the most recent cached WorkspaceOverview (in-memory or localStorage) for instant initial render. */
+export function peekCachedWorkspaceOverview(): WorkspaceOverview | null {
+  if (_memoryOverview) return _memoryOverview;
+  const stored = readStoredOverview();
+  if (stored) _memoryOverview = stored;
+  return stored;
+}
+
+/** Clear client-side cached WorkspaceOverview (e.g. on logout). */
+export function clearCachedWorkspaceOverview(): void {
+  _memoryOverview = null;
+  _inflightOverview = null;
+  if (typeof window !== 'undefined' && typeof window.localStorage !== 'undefined') {
+    try {
+      window.localStorage.removeItem(OVERVIEW_STORAGE_KEY);
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
 export async function getNativeWorkspaceOverview(refresh = false, signal?: AbortSignal): Promise<WorkspaceOverview> {
+  if (!refresh && !signal && _inflightOverview) {
+    return _inflightOverview;
+  }
   const qs = refresh ? '?refresh=1' : '';
-  return apiFetch<WorkspaceOverview>(`/api/gpu/native/workspace/overview${qs}`, { signal });
+  const req = apiFetch<WorkspaceOverview>(`/api/gpu/native/workspace/overview${qs}`, { signal }).then((data) => {
+    _memoryOverview = data;
+    writeStoredOverview(data);
+    return data;
+  });
+  if (!refresh && !signal) {
+    _inflightOverview = req.finally(() => {
+      if (_inflightOverview === req) _inflightOverview = null;
+    });
+    return _inflightOverview;
+  }
+  return req;
 }
 
 export async function getNativeWorkflowPrefs(signal?: AbortSignal): Promise<WorkflowPrefsResponse> {
@@ -110,10 +182,11 @@ export async function getNativeWorkflowPrefs(signal?: AbortSignal): Promise<Work
 }
 
 export async function patchNativeWorkflowPrefs(patch: NativeWorkflowPrefsPatchRequest): Promise<WorkflowPrefsResponse> {
-  return apiFetch<WorkflowPrefsResponse>('/api/gpu/native/workflow-prefs', {
+  const res = await apiFetch<WorkflowPrefsResponse>('/api/gpu/native/workflow-prefs', {
     method: 'PATCH',
     body: JSON.stringify(patch),
   });
+  return res;
 }
 
 export async function getNativeWorkflowContent(
@@ -133,19 +206,23 @@ export async function fetchNativeWorkflowUrl(url: string): Promise<FetchNativeWo
 }
 
 export async function importNativeWorkflow(payload: NativeWorkflowImportRequest): Promise<NativeWorkflowImportResponse> {
-  return apiFetch<NativeWorkflowImportResponse>('/api/gpu/native/workflows/import', {
+  const res = await apiFetch<NativeWorkflowImportResponse>('/api/gpu/native/workflows/import', {
     method: 'POST',
     body: JSON.stringify(payload),
   });
+  _memoryOverview = null;
+  return res;
 }
 
 export async function runNativeWorkspaceWorkflowAction(
   payload: NativeWorkflowWorkspaceActionRequest,
 ): Promise<Record<string, unknown>> {
-  return apiFetch<Record<string, unknown>>('/api/gpu/native/workspace/workflows/action', {
+  const res = await apiFetch<Record<string, unknown>>('/api/gpu/native/workspace/workflows/action', {
     method: 'POST',
     body: JSON.stringify(payload),
   });
+  _memoryOverview = null;
+  return res;
 }
 
 /** Map workspace workflow source to the preference key source (archived shares comfy prefs). */
@@ -176,6 +253,25 @@ export type CoverTone =
   | 'upscale'
   | 'video'
   | 'default';
+
+/** Encode a Drive native output file ID for workflow/preset cover_asset_id storage. */
+export function nativeCoverAssetId(fileId: string): string {
+  const cleaned = fileId.trim();
+  if (!cleaned) return '';
+  return cleaned.startsWith('native:') ? cleaned : `native:${cleaned}`;
+}
+
+/** Resolve a workflow/preset cover_asset_id to an image URL (supports Drive native outputs and legacy local assets). */
+export function nativeWorkflowCoverUrl(coverAssetId?: string | null, thumb = true): string | null {
+  const raw = typeof coverAssetId === 'string' ? coverAssetId.trim() : '';
+  if (!raw) return null;
+  if (raw.startsWith('native:')) {
+    const fileId = raw.slice('native:'.length).trim();
+    if (!fileId) return null;
+    return `/api/gpu/native/outputs/${encodeURIComponent(fileId)}/${thumb ? 'thumbnail' : 'content'}`;
+  }
+  return `/api/assets/${encodeURIComponent(raw)}/${thumb ? 'thumbnail' : 'download'}`;
+}
 
 /** Pick a tasteful cover fallback tone from category or filename keywords. */
 export function nativeCoverTone(category?: string | null, path?: string): CoverTone {
