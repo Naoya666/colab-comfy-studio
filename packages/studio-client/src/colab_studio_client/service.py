@@ -898,6 +898,7 @@ def list_native_workflow_fingerprints(
     *,
     refresh: bool = False,
     compare_path: str | None = None,
+    full: bool = False,
 ) -> dict[str, Any]:
     """List workflow recipe fingerprints (using server cache when available, or concurrent userdata pull)."""
     listed = client.native_workflows_list(refresh=refresh)
@@ -932,8 +933,9 @@ def list_native_workflow_fingerprints(
 
     out: dict[str, Any] = {
         "count": len(entries),
-        "workflows": entries,
     }
+    if not compare_path or full:
+        out["workflows"] = entries
     if compare_path:
         target_doc = load_json_file(compare_path)
         target_fp = extract_workflow_fingerprint_local(target_doc)
@@ -1056,6 +1058,141 @@ def summarize_model_library_item(row: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def summarize_model_wait_item(row: Any) -> Any:
+    if not isinstance(row, dict):
+        return row
+    state = row.get("state")
+    sha = row.get("sha256")
+    integrity = row.get("integrity")
+    if integrity is None:
+        if state == "ready" and isinstance(sha, str) and sha.strip():
+            integrity = "verified"
+        elif state in {"failed", "cancelled"}:
+            integrity = state
+    err = row.get("error") or row.get("error_message") or row.get("last_error")
+    out: dict[str, Any] = {
+        "id": row.get("id"),
+        "filename": row.get("filename"),
+        "model_type": row.get("model_type"),
+        "state": state,
+        "size": row.get("size"),
+    }
+    if isinstance(sha, str) and sha.strip():
+        out["sha256"] = sha.strip()
+    if integrity is not None:
+        out["integrity"] = integrity
+    if err:
+        out["error"] = err
+    return out
+
+
+def summarize_models_wait_output(result: Any, *, full: bool = False) -> Any:
+    if full or not isinstance(result, dict):
+        return result
+    models = result.get("models")
+    if not isinstance(models, list):
+        return result
+    return {
+        **result,
+        "models": [summarize_model_wait_item(m) for m in models],
+    }
+
+
+def summarize_model_ingest_item(item: Any, *, full: bool = False) -> Any:
+    if full or not isinstance(item, dict):
+        return item
+    if item.get("requires_selection"):
+        files = item.get("files") if isinstance(item.get("files"), list) else []
+        compact_files = [
+            {
+                k: f.get(k)
+                for k in ("filename", "display_name", "expected_size", "model_type", "download_url")
+                if isinstance(f, dict) and f.get(k) is not None
+            }
+            for f in files[:25]
+        ]
+        out_sel: dict[str, Any] = {
+            "url": item.get("url"),
+            "ok": False,
+            "requires_selection": True,
+            "message": item.get("message"),
+            "file_count": len(files),
+            "files": compact_files,
+        }
+        return out_sel
+    created = item.get("created") if isinstance(item.get("created"), dict) else {}
+    created_model = created.get("model") if isinstance(created.get("model"), dict) else created
+    prepared = item.get("prepare") if isinstance(item.get("prepare"), dict) else {}
+    out: dict[str, Any] = {
+        "ok": bool(item.get("ok")),
+    }
+    if item.get("model_id") or created_model.get("id"):
+        out["id"] = item.get("model_id") or created_model.get("id")
+    if created_model.get("filename"):
+        out["filename"] = created_model.get("filename")
+    if created_model.get("model_type"):
+        out["model_type"] = created_model.get("model_type")
+    state = item.get("state") or created_model.get("state")
+    if state is not None:
+        out["state"] = state
+    size = created_model.get("size") or created_model.get("expected_size")
+    if size is not None:
+        out["size"] = size
+    sha = created_model.get("sha256")
+    if isinstance(sha, str) and sha.strip():
+        out["sha256"] = sha.strip()
+        if state == "ready":
+            out["integrity"] = "verified"
+    if prepared.get("id"):
+        out["task_id"] = prepared.get("id")
+    if prepared.get("state"):
+        out["task_state"] = prepared.get("state")
+    if not out["ok"]:
+        if item.get("url"):
+            out["url"] = item.get("url")
+        if item.get("code"):
+            out["code"] = item.get("code")
+        err = item.get("error") or item.get("message")
+        if err:
+            out["error"] = err
+    return out
+
+
+def summarize_scaffold_report(report: Any, *, full: bool = False) -> Any:
+    if full or not isinstance(report, dict):
+        return report
+    out: dict[str, Any] = {}
+    for k in (
+        "param_preset",
+        "node_summary",
+        "reviewed_custom_nodes",
+        "dangerous_nodes",
+        "unsupported_custom_nodes",
+        "custom_nodes_pins",
+        "object_info_source",
+        "missing_object_info_classes",
+        "compatibility_warnings",
+        "resolved_weight_count",
+        "filename_matched_models",
+        "missing_models",
+        "validation_ok",
+        "validation_error",
+        "ready_for_review",
+        "blockers",
+    ):
+        if k in report:
+            out[k] = report[k]
+    mi = report.get("model_inspection")
+    if isinstance(mi, dict):
+        mi_summary: dict[str, Any] = {}
+        for mk in ("models_ready", "models_ready_strict", "models_ready_by_filename", "summary"):
+            if mk in mi:
+                mi_summary[mk] = mi[mk]
+        if mi_summary:
+            out["model_inspection_summary"] = mi_summary
+    return out
+
+
 def summarize_inspect_dep(dep: dict[str, Any]) -> dict[str, Any]:
     keep = (
         "node_id",
@@ -1068,6 +1205,7 @@ def summarize_inspect_dep(dep: dict[str, Any]) -> dict[str, Any]:
         "status",
         "effective_status",
         "match_kind",
+        "suggested_reference",
         "source_hint",
         "source_hint_via",
         "air_urn",
@@ -1078,12 +1216,64 @@ def summarize_inspect_dep(dep: dict[str, Any]) -> dict[str, Any]:
 
 
 def _fuzzy_stem(name: str) -> list[str]:
-    stem = Path(name).stem.lower()
+    clean_name = Path(str(name).replace("\\", "/")).name
+    stem = Path(clean_name).stem.lower()
     return [
         t
         for t in _STEM_CLEAN_RE.split(stem)
         if len(t) >= 2 and t not in {"fp8", "fp16", "bf16", "safetensors", "ckpt", "pt", "gguf", "comfy", "v1", "v2"}
     ]
+
+
+def _ready_basename_matches(dep: dict[str, Any], library_items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    raw_ref = str(dep.get("reference") or "").strip()
+    if not raw_ref:
+        return []
+    ref_basename = Path(raw_ref.replace("\\", "/")).name.lower()
+    if not ref_basename:
+        return []
+    dep_type = dep.get("model_type")
+    exp_sha = str(dep.get("expected_sha256") or "").strip().lower()
+    exp_size = dep.get("expected_size")
+    matches: list[dict[str, Any]] = []
+    for item in library_items:
+        if not isinstance(item, dict) or item.get("state") != "ready":
+            continue
+        if dep_type and dep_type != "unknown" and item.get("model_type") and item.get("model_type") != dep_type:
+            continue
+        if exp_sha:
+            cand_sha = str(item.get("sha256") or item.get("expected_sha256") or "").strip().lower()
+            if not cand_sha or cand_sha != exp_sha:
+                continue
+        if isinstance(exp_size, int) and not isinstance(exp_size, bool) and exp_size > 0:
+            cand_size = item.get("size")
+            if isinstance(cand_size, int) and not isinstance(cand_size, bool) and cand_size > 0 and cand_size != exp_size:
+                continue
+        cand_name = Path(str(item.get("filename") or "").replace("\\", "/")).name.lower()
+        if cand_name == ref_basename:
+            matches.append(
+                {
+                    "id": item.get("id"),
+                    "filename": item.get("filename"),
+                    "relative_path": item.get("relative_path") or item.get("filename"),
+                    "model_type": item.get("model_type"),
+                    "size": item.get("size"),
+                }
+            )
+    return matches
+
+
+def _unique_suggested_reference(dep: dict[str, Any], candidates: list[dict[str, Any]]) -> str | None:
+    if isinstance(dep.get("suggested_reference"), str) and dep["suggested_reference"].strip():
+        return dep["suggested_reference"].strip()
+    paths = {
+        str(c.get("relative_path") or c.get("filename") or "").strip()
+        for c in candidates
+        if isinstance(c, dict) and str(c.get("relative_path") or c.get("filename") or "").strip()
+    }
+    if len(paths) == 1:
+        return next(iter(paths))
+    return None
 
 
 def find_near_duplicates(dep: dict[str, Any], library_items: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -1380,6 +1570,8 @@ def list_models_data(
     query: str | None = None,
     state: str | None = None,
     architecture: str | None = None,
+    filenames: list[str] | None = None,
+    filenames_only: bool = False,
     summary: bool = False,
 ) -> Any:
     data = client.list_model_library(
@@ -1390,13 +1582,53 @@ def list_models_data(
     )
     if not isinstance(data, dict):
         return data
-    items = data.get("items") if isinstance(data.get("items"), list) else []
+    items = [m for m in (data.get("items") or []) if isinstance(m, dict)]
+    missing_filenames: list[str] | None = None
+    if filenames:
+        normalized_requests = [
+            (raw.strip(), Path(raw.strip().replace("\\", "/")).name.lower())
+            for raw in filenames
+            if isinstance(raw, str) and raw.strip()
+        ]
+        wanted_basenames = {bn for _, bn in normalized_requests if bn}
+        wanted_exact = {raw.replace("\\", "/").lstrip("/").lower() for raw, _ in normalized_requests}
+        matched_items: list[dict[str, Any]] = []
+        matched_basenames: set[str] = set()
+        matched_exact: set[str] = set()
+        for m in items:
+            fn = str(m.get("filename") or "").strip()
+            rel = str(m.get("relative_path") or fn).strip().replace("\\", "/").lstrip("/")
+            bn = Path(fn.replace("\\", "/")).name.lower()
+            if bn in wanted_basenames or rel.lower() in wanted_exact or fn.lower() in wanted_exact:
+                matched_items.append(m)
+                if bn:
+                    matched_basenames.add(bn)
+                if rel:
+                    matched_exact.add(rel.lower())
+                if fn:
+                    matched_exact.add(fn.lower())
+        items = matched_items
+        missing_filenames = [
+            raw
+            for raw, bn in normalized_requests
+            if bn not in matched_basenames and raw.replace("\\", "/").lstrip("/").lower() not in matched_exact
+        ]
+    if filenames_only:
+        out_names: dict[str, Any] = {
+            "matched_count": len(items),
+            "filenames": [str(m.get("filename") or "") for m in items if m.get("filename")],
+        }
+        if missing_filenames is not None:
+            out_names["missing_filenames"] = missing_filenames
+        return out_names
     if summary:
         out: dict[str, Any] = {}
         if "statistics" in data:
             out["statistics"] = data["statistics"]
         out["matched_count"] = len(items)
-        out["items"] = [summarize_model_library_item(m) for m in items if isinstance(m, dict)]
+        if missing_filenames is not None:
+            out["missing_filenames"] = missing_filenames
+        out["items"] = [summarize_model_library_item(m) for m in items]
         for extra_k, extra_v in data.items():
             if extra_k not in {"statistics", "items", "types"}:
                 out[extra_k] = extra_v
@@ -1404,8 +1636,11 @@ def list_models_data(
     ordered: dict[str, Any] = {}
     if "statistics" in data:
         ordered["statistics"] = data["statistics"]
+    ordered["items"] = items
+    if missing_filenames is not None:
+        ordered["missing_filenames"] = missing_filenames
     for k, v in data.items():
-        if k != "statistics":
+        if k not in {"statistics", "items"}:
             ordered[k] = v
     return ordered
 
@@ -1428,7 +1663,7 @@ def inspect_models_with_dedupe(
     lib = client.list_model_library()
     lib_items = lib.get("items") or []
     by_id = {item.get("id"): item for item in lib_items if isinstance(item, dict) and item.get("id")}
-    exact_ready, suspected_duplicates, missing_with_hint, missing_no_source = [], [], [], []
+    exact_ready, ready_needs_path_rewrite, suspected_duplicates, missing_with_hint, missing_no_source = [], [], [], [], []
     optional_collapsed = 0
     collapse_optional = summary and not include_optional
     for dep in result.get("dependencies") or []:
@@ -1462,6 +1697,19 @@ def inspect_models_with_dedupe(
                     }
                 )
                 continue
+            if ready_cands and mk == "path_mismatch":
+                suggested_ref = _unique_suggested_reference(dep, ready_cands)
+                if suggested_ref:
+                    ready_needs_path_rewrite.append(
+                        {
+                            **dep,
+                            "match_kind": "path_mismatch",
+                            "effective_status": "ready_by_basename_strip_prefix",
+                            "suggested_reference": suggested_ref,
+                            "matched_library_models": ready_cands,
+                        }
+                    )
+                    continue
             if ready_cands:
                 enriched_cand = {**dep, "matched_library_models": ready_cands}
                 suspected_duplicates.append(enriched_cand)
@@ -1470,6 +1718,28 @@ def inspect_models_with_dedupe(
                 else:
                     missing_no_source.append(enriched_cand)
                 continue
+        # Client-side basename fallback (also protects against older servers that didn't strip Windows '\\' prefixes).
+        basename_cands = _ready_basename_matches(dep, lib_items)
+        if basename_cands:
+            suggested_ref = _unique_suggested_reference(dep, basename_cands)
+            if suggested_ref:
+                ready_needs_path_rewrite.append(
+                    {
+                        **dep,
+                        "match_kind": "path_mismatch",
+                        "effective_status": "ready_by_basename_strip_prefix",
+                        "suggested_reference": suggested_ref,
+                        "matched_library_models": basename_cands,
+                    }
+                )
+                continue
+            enriched_base = {**dep, "matched_library_models": basename_cands}
+            suspected_duplicates.append(enriched_base)
+            if dep.get("source_hint"):
+                missing_with_hint.append(enriched_base)
+            else:
+                missing_no_source.append(enriched_base)
+            continue
         near = find_near_duplicates(dep, lib_items)
         enriched = {**dep, "near_duplicates": near}
         if near:
@@ -1480,6 +1750,9 @@ def inspect_models_with_dedupe(
             missing_no_source.append(enriched)
     dedupe_report: dict[str, Any] = {
         "ready_exact": [summarize_inspect_dep(d) for d in exact_ready] if summary else exact_ready,
+        "ready_needs_path_rewrite": (
+            [summarize_inspect_dep(d) for d in ready_needs_path_rewrite] if summary else ready_needs_path_rewrite
+        ),
         "suspected_duplicates": (
             [summarize_inspect_dep(d) for d in suspected_duplicates] if summary else suspected_duplicates
         ),
@@ -1706,6 +1979,7 @@ def submit_generation_job(
     params: dict[str, Any] | None = None,
     refs: dict[str, str] | list[tuple[str, str]] | None = None,
     ref_asset_ids: dict[str, str] | None = None,
+    max_attempts: int | None = None,
     idempotency_key: str | None = None,
 ) -> dict[str, Any]:
     wf = resolve_workflow_row(client, workflow, version=version)
@@ -1740,6 +2014,8 @@ def submit_generation_job(
         policy["account_id"] = account_id
     if instance_id:
         policy["instance_id"] = instance_id
+    if max_attempts is not None and provider == "colab":
+        policy["max_allocation_attempts"] = int(max_attempts)
 
     payload: dict[str, Any] = {
         "project_id": resolved_project,

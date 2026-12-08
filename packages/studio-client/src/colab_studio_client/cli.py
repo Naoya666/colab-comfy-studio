@@ -54,11 +54,14 @@ from .service import (
     summarize_gallery_items,
     summarize_job_detail,
     summarize_job_row,
+    summarize_model_ingest_item,
+    summarize_models_wait_output,
     summarize_native_api_check,
     summarize_native_api_template,
     summarize_native_history,
     summarize_native_queue,
     summarize_native_status,
+    summarize_scaffold_report,
     summarize_workflow_publish,
     summarize_workflow_review,
     summarize_workflow_row,
@@ -461,6 +464,8 @@ def _cmd_models(client: StudioClient, args: argparse.Namespace) -> Any:
             query=args.query,
             state=args.state,
             architecture=args.architecture,
+            filenames=getattr(args, "filenames", None),
+            filenames_only=bool(getattr(args, "filenames_only", False)),
             summary=not args.full,
         )
     if sub == "inspect":
@@ -485,6 +490,22 @@ def _cmd_models(client: StudioClient, args: argparse.Namespace) -> Any:
         )
     if sub == "resolve":
         return client.resolve_model_url(args.url, model_type=args.model_type)
+    if sub == "resolve-batch":
+        return client.resolve_model_urls_batch(
+            urls=args.urls,
+            model_type=args.model_type,
+            max_files_per_url=args.max_files_per_url,
+        )
+    if sub == "search-hf-files":
+        return client.search_hf_files(
+            repo_ids=args.repos,
+            query=args.query or "",
+            filenames=args.filenames,
+            model_type=args.model_type,
+            revision=args.revision,
+            repo_type=args.repo_type,
+            limit=args.limit,
+        )
     if sub == "tasks":
         return {"tasks": client.list_model_tasks()}
     if sub == "prepare":
@@ -522,7 +543,7 @@ def _cmd_models(client: StudioClient, args: argparse.Namespace) -> Any:
             on_progress=_make_models_batch_wait_logger(),
         )
         ok_all = bool(wait_res.get("all_ready")) if isinstance(wait_res, dict) else True
-        return _ExitResult(wait_res, exit_code=0 if ok_all else 1)
+        return _ExitResult(summarize_models_wait_output(wait_res, full=bool(getattr(args, "full", False))), exit_code=0 if ok_all else 1)
     if sub == "cancel-task":
         return client.cancel_model_task(args.task_id)
     if sub == "add":
@@ -648,10 +669,12 @@ def _cmd_models(client: StudioClient, args: argparse.Namespace) -> Any:
                 and wait_result is not None
                 and bool(wait_result.get("all_ready"))
             )
+        full_out = bool(getattr(args, "full", False))
         payload = {
             "summary": summary,
-            "results": results,
-            **({"wait": wait_result} if wait_result is not None else {}),
+            "model_ids": wait_ids,
+            "results": [summarize_model_ingest_item(r, full=full_out) for r in results],
+            **({"wait": summarize_models_wait_output(wait_result, full=full_out)} if wait_result is not None else {}),
         }
         batch_ok = failed_count == 0 and (not args.wait or bool(summary.get("all_ready")))
         return _ExitResult(payload, exit_code=0 if batch_ok else 1)
@@ -684,12 +707,36 @@ def _cmd_native(client: StudioClient, args: argparse.Namespace) -> Any:
             payload["retain_idle_minutes"] = args.idle_minutes
         if args.max_minutes is not None:
             payload["max_runtime_minutes"] = args.max_minutes
+        if getattr(args, "max_attempts", None) is not None:
+            payload["max_allocation_attempts"] = int(args.max_attempts)
         started = client.native_start(payload)
         if args.wait:
             ready = client.wait_native_ready(timeout=args.timeout, on_progress=_make_native_start_logger())
             return {"started": started, "status": ready}
         return started
     if sub == "prep":
+        clean_prep_id = (getattr(args, "prep_id", None) or "").strip() or None
+        if clean_prep_id:
+            if args.workflow or args.ref:
+                raise StudioClientError("提供 --prep-id 续等时请勿同时传 workflow 或 --ref", code="CLI_INPUT")
+            if not args.wait:
+                return client.native_prep_status(clean_prep_id)
+            try:
+                final = client.wait_native_prep(
+                    clean_prep_id,
+                    timeout=args.timeout,
+                    on_progress=_make_native_prep_logger(clean_prep_id),
+                )
+            except StudioClientError as exc:
+                if exc.code == "WAIT_TIMEOUT":
+                    return _timeout_result(
+                        exc,
+                        resume_command=f"ccs native prep --prep-id {clean_prep_id} --wait",
+                        extra={"prep_id": clean_prep_id},
+                    )
+                raise
+            exit_code = 1 if str(final.get("state") or "").lower() in {"failed", "cancelled"} else 0
+            return _ExitResult({"prep_id": clean_prep_id, "final": final}, exit_code=exit_code)
         payload = _build_native_prep_payload(args.workflow, args.ref)
         started = client.native_prep_models(payload)
         ident = started.get("id") or started.get("job_id")
@@ -704,7 +751,7 @@ def _cmd_native(client: StudioClient, args: argparse.Namespace) -> Any:
                 if exc.code == "WAIT_TIMEOUT":
                     return _timeout_result(
                         exc,
-                        resume_command=f"ccs native status  # prep id={ident}",
+                        resume_command=f"ccs native prep --prep-id {ident} --wait",
                         extra={"started": started, "prep_id": str(ident)},
                     )
                 raise
@@ -720,6 +767,7 @@ def _cmd_native(client: StudioClient, args: argparse.Namespace) -> Any:
                 client,
                 refresh=args.refresh,
                 compare_path=args.compare,
+                full=bool(getattr(args, "full", False)),
             )
         if wf_sub == "pull":
             raw_bytes, meta = client.native_workflows_pull(args.name)
@@ -799,6 +847,7 @@ def _cmd_native(client: StudioClient, args: argparse.Namespace) -> Any:
         graph = raw["prompt"] if isinstance(raw, dict) and isinstance(raw.get("prompt"), dict) else raw
         prep_result: dict[str, Any] | None = None
         if args.prep:
+            prep_id: Any = None
             try:
                 started_prep = client.native_prep_models({"workflow": graph})
                 prep_id = started_prep.get("id") or started_prep.get("job_id")
@@ -821,6 +870,14 @@ def _cmd_native(client: StudioClient, args: argparse.Namespace) -> Any:
                 if exc.code == "NATIVE_NOT_LOCAL":
                     _stderr("[native-prep] skipped (drive_mount mode)")
                     prep_result = {"skipped": True, "reason": "drive_mount"}
+                elif exc.code == "WAIT_TIMEOUT":
+                    pid_str = str(prep_id) if prep_id else None
+                    cmd = f"ccs native prep --prep-id {pid_str} --wait" if pid_str else "ccs native status"
+                    return _timeout_result(
+                        exc,
+                        resume_command=cmd,
+                        extra={"stage": "prep", **({"prep_id": pid_str} if pid_str else {})},
+                    )
                 else:
                     raise
         try:
@@ -938,6 +995,7 @@ def _cmd_workflow(client: StudioClient, args: argparse.Namespace) -> Any:
             "api_graph": raw_graph,
             "from_native": args.from_native,
             "version": args.version,
+            "param_preset": getattr(args, "param_preset", "standard") or "standard",
         }
         if args.object_info:
             payload["object_info"] = load_json_file(args.object_info)
@@ -950,11 +1008,14 @@ def _cmd_workflow(client: StudioClient, args: argparse.Namespace) -> Any:
         if args.gpu:
             payload["compute_spec"] = _gpu_spec(args.gpu)
         result = client.scaffold_workflow(payload)
+        compact_report = summarize_scaffold_report(result.get("report"), full=bool(getattr(args, "full", False)))
         if args.out:
             out_path = Path(args.out)
             out_path.parent.mkdir(parents=True, exist_ok=True)
             out_path.write_text(json.dumps(result["draft"], ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-            return {"saved_to": str(out_path.resolve()), "report": result["report"]}
+            return {"saved_to": str(out_path.resolve()), "report": compact_report}
+        if not bool(getattr(args, "full", False)) and isinstance(result, dict):
+            return {**result, "report": compact_report}
         return result
     if sub == "upsert":
         bundle = load_json_file(args.draft)
@@ -1001,6 +1062,7 @@ def _cmd_workflow(client: StudioClient, args: argparse.Namespace) -> Any:
             requested_instance_id=getattr(args, "requested_instance_id", None),
             retain_after_smoke=retain_after_smoke,
             preserve_original_images=getattr(args, "preserve_original_images", None),
+            max_allocation_attempts=args.max_attempts,
             idempotency_key=getattr(args, "idempotency_key", None),
         )
         if not args.wait:
@@ -1017,9 +1079,10 @@ def _cmd_workflow(client: StudioClient, args: argparse.Namespace) -> Any:
             if exc.code in {"WAIT_TIMEOUT", "WAIT_LEASE_TIMEOUT"}:
                 latest = exc.detail.get("job") if isinstance(exc.detail, dict) and isinstance(exc.detail.get("job"), dict) else (exc.detail if isinstance(exc.detail, dict) else job)
                 out_arg = f" --out {args.out}" if args.out else ""
+                ma_arg = f" --max-attempts {args.max_attempts}" if args.max_attempts is not None else ""
                 return _timeout_result(
                     exc,
-                    resume_command=f"ccs jobs status {job['id']} --wait{out_arg}",
+                    resume_command=f"ccs jobs status {job['id']} --wait{ma_arg}{out_arg}",
                     job=latest,
                     full=args.full,
                 )
@@ -1153,10 +1216,11 @@ def _cmd_creation_api(client: StudioClient, args: argparse.Namespace) -> Any:
         except StudioClientError as exc:
             if exc.code == "WAIT_TIMEOUT":
                 pid = (exc.detail or {}).get("prompt_id") if isinstance(exc.detail, dict) else None
+                cmd = f"ccs jobs status {pid} --wait" if pid else "ccs jobs list --active"
                 return _timeout_result(
                     exc,
-                    resume_command="ccs jobs list --active",
-                    extra={"prompt_id": pid} if pid else None,
+                    resume_command=cmd,
+                    extra={"prompt_id": pid, "job_id": pid} if pid else None,
                 )
             raise
     raise StudioClientError("未知的 creation-api 子命令")
@@ -1231,6 +1295,7 @@ def _cmd_gen(client: StudioClient, args: argparse.Namespace) -> Any:
             seed=args.seed,
             params=_parse_kv(args.param),
             refs=_parse_refs(args.ref),
+            max_attempts=args.max_attempts,
         )
         if not args.wait:
             return {"job": summarize_job_detail(job, include_events=args.events, full=args.full)}
@@ -1244,9 +1309,10 @@ def _cmd_gen(client: StudioClient, args: argparse.Namespace) -> Any:
         except StudioClientError as exc:
             if exc.code == "WAIT_TIMEOUT":
                 out_arg = f" --out {args.out}" if args.out else ""
+                ma_arg = f" --max-attempts {args.max_attempts}" if args.max_attempts is not None else ""
                 return _timeout_result(
                     exc,
-                    resume_command=f"ccs gen job {job['id']} --wait{out_arg}",
+                    resume_command=f"ccs gen job {job['id']} --wait{ma_arg}{out_arg}",
                     full=args.full,
                 )
             raise
@@ -1435,6 +1501,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_ml.add_argument("--q", dest="query")
     p_ml.add_argument("--state", help="Filter by model state (e.g. ready, pending, failed)")
     p_ml.add_argument("--architecture", help="Filter by model architecture")
+    p_ml.add_argument("--filename", dest="filenames", action="append", help="Exact/basename filename filter (repeatable)")
+    p_ml.add_argument("--filenames-only", action="store_true", help="Return only matching filenames list")
     p_ml.add_argument("--summary", action="store_true", help="Compact summary mode (default; kept for compatibility)")
     p_ml.add_argument("--full", action="store_true", help="Return full model records including source_identity and type catalog")
     p_mi = m_sub.add_parser("inspect", help="Inspect workflow JSON/URL models & near-duplicates (compact by default; pass --full for raw dependencies)")
@@ -1456,6 +1524,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_mr = m_sub.add_parser("resolve", help="Resolve a model URL into downloadable files")
     p_mr.add_argument("url")
     p_mr.add_argument("--type", dest="model_type")
+    p_mrb = m_sub.add_parser("resolve-batch", help="Concurrently resolve multiple model URLs into downloadable files")
+    p_mrb.add_argument("urls", nargs="+", help="One or more model URLs (max 25)")
+    p_mrb.add_argument("--type", dest="model_type")
+    p_mrb.add_argument("--max-files-per-url", type=int, default=None, help="Cap returned files per URL (default: 50)")
+    p_mhf = m_sub.add_parser("search-hf-files", help="Search weight files inside explicit Hugging Face repositories")
+    p_mhf.add_argument("--repo", dest="repos", action="append", required=True, help="Hugging Face repo_id (owner/repo) or URL (repeatable)")
+    p_mhf.add_argument("--q", dest="query", default="", help="Filename substring/token query")
+    p_mhf.add_argument("--filename", dest="filenames", action="append", help="Exact/basename target filename (repeatable)")
+    p_mhf.add_argument("--type", dest="model_type")
+    p_mhf.add_argument("--revision", default="main")
+    p_mhf.add_argument("--repo-type", choices=["models", "datasets"], default="models")
+    p_mhf.add_argument("--limit", type=int, default=50)
     p_ma = m_sub.add_parser("add", help="Register, enqueue (/prepare), and optionally wait for one or more models in Model Library")
     p_ma.add_argument("--url", dest="urls", action="append", help="Model URL (repeatable for batch ingestion)")
     p_ma.add_argument("--type", dest="model_type", help="Model type (required for --url; optional default for --from-json)")
@@ -1465,6 +1545,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ma.add_argument("--no-prepare", action="store_true", help="Only create metadata record without calling /prepare")
     p_ma.add_argument("--wait", action="store_true")
     p_ma.add_argument("--timeout", "--wait-seconds", dest="timeout", type=float, default=1800.0)
+    p_ma.add_argument("--full", action="store_true", help="Return full uncompacted model/task payloads for batch ingestion")
     p_mprep = m_sub.add_parser("prepare", help="Enqueue or retry /prepare download task for an existing model ID")
     p_mprep.add_argument("model_id")
     p_mprep.add_argument("--action", choices=["prepare", "verify"], default="prepare")
@@ -1474,6 +1555,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_mwait.add_argument("model_ids", nargs="*", help="Model library IDs to wait for")
     p_mwait.add_argument("--all-active", action="store_true", help="Wait for all currently active/in-progress library models")
     p_mwait.add_argument("--timeout", "--wait-seconds", dest="timeout", type=float, default=1800.0)
+    p_mwait.add_argument("--full", action="store_true", help="Return full raw model library records")
     m_sub.add_parser("tasks", help="List model download/upload tasks")
     p_mct = m_sub.add_parser("cancel-task", help="Cancel a pending/active model download task")
     p_mct.add_argument("task_id")
@@ -1492,11 +1574,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_ns.add_argument("--storage", choices=["local", "drive_mount"])
     p_ns.add_argument("--idle-minutes", type=int)
     p_ns.add_argument("--max-minutes", type=int)
+    p_ns.add_argument("--max-attempts", type=int, help="Server-side max GPU allocation attempts (1-60)")
     p_ns.add_argument("--wait", action="store_true")
     p_ns.add_argument("--timeout", "--wait-seconds", dest="timeout", type=float, default=600.0)
-    p_np = n_sub.add_parser("prep", help="Prepare workflow models onto native local SSD")
+    p_np = n_sub.add_parser("prep", help="Prepare workflow models onto native local SSD (or resume an existing --prep-id)")
     p_np.add_argument("workflow", nargs="?", help="Path to local workflow JSON (canvas or API)")
     p_np.add_argument("--ref", help="Drive workflow reference (e.g. comfy:demo.json or warmup:demo.json)")
+    p_np.add_argument("--prep-id", help="Resume waiting on or inspect an existing prep job ID")
     p_np.add_argument("--wait", action="store_true")
     p_np.add_argument("--timeout", "--wait-seconds", dest="timeout", type=float, default=900.0)
 
@@ -1507,6 +1591,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_nwfp = nw_sub.add_parser("fingerprint", help="List or compare lightweight model/LoRA recipe fingerprints across saved workflows")
     p_nwfp.add_argument("--refresh", action="store_true", help="Refresh workflow cache before listing")
     p_nwfp.add_argument("--compare", help="Compare a local workflow JSON against saved workflows to detect duplicates/overlaps")
+    p_nwfp.add_argument("--full", action="store_true", help="Include full saved workflows list even when --compare is set")
     p_nwpull = nw_sub.add_parser("pull", help="Pull a workflow JSON from ComfyUI userdata/workflows")
     p_nwpull.add_argument("name", help="Workflow relative path (e.g. demo.json or folder/demo.json)")
     p_nwpull.add_argument("-o", "--out", help="Write raw workflow bytes to local file")
@@ -1607,7 +1692,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_ws.add_argument("--version", default="1.0.0")
     p_ws.add_argument("--title")
     p_ws.add_argument("--gpu", default="L4")
+    p_ws.add_argument("--param-preset", choices=["standard", "full"], default="standard", help="Parameter exposure preset (default: standard)")
     p_ws.add_argument("-o", "--out", help="Write generated draft JSON to file")
+    p_ws.add_argument("--full", action="store_true", help="Include full raw scaffold report (core_nodes & full model_inspection.dependencies)")
     p_wu = w_sub.add_parser("upsert", help="Import new draft or update existing unpublished draft + validate (compact by default)")
     p_wu.add_argument("draft")
     p_wu.add_argument("--workflow-id")

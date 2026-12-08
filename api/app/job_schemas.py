@@ -18,6 +18,7 @@ _NEW_POLICY_FIELDS = {
     "retain_idle_minutes",
     "reuse_action",
     "replace_instance_id",
+    "max_allocation_attempts",
 }
 
 
@@ -49,6 +50,7 @@ class Policy(BaseModel):
     replace_instance_id: str | None = None
     lifecycle: Literal["save", "batch", "smart", "retain"] | None = None
     retain_idle_minutes: int = Field(default=15, ge=1)
+    max_allocation_attempts: int | None = Field(default=None, ge=1, le=60, strict=True)
 
     @field_validator("account_id", "instance_id", "replace_instance_id")
     @classmethod
@@ -118,6 +120,8 @@ def normalize_policy(policy: Policy | dict) -> dict:
         data["account_selection_strategy"] = parsed.account_selection_strategy
     if "reuse_action" in parsed.model_fields_set or parsed.reuse_action != "auto":
         data["reuse_action"] = parsed.reuse_action
+    if parsed.max_allocation_attempts is not None:
+        data["max_allocation_attempts"] = parsed.max_allocation_attempts
     if "replace_instance_id" in parsed.model_fields_set or parsed.replace_instance_id is not None:
         data["replace_instance_id"] = parsed.replace_instance_id
     return data

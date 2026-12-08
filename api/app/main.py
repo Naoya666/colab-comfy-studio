@@ -769,6 +769,7 @@ async def scaffold_workflow(body: dict, request: Request, user=Depends(current_u
             comfyui_commit=body.get("comfyui_commit"),
             max_runtime_minutes=int(body.get("max_runtime_minutes") or 40),
             object_info_source=object_info_source,
+            param_preset=str(body.get("param_preset") or "standard"),
         )
 
     try:

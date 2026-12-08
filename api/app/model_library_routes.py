@@ -1,4 +1,5 @@
 """Authenticated model catalog API, separate from the existing reviewed workflow registry."""
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 
 from fastapi import APIRouter, Depends
@@ -64,6 +65,97 @@ def list_models(q: str = "", model_type: str = "", architecture: str = "", state
 def resolve(body: dict, user=Depends(current_user), st=Depends(get_store)):
     with library(st, user) as lib:
         return ok({"files": lib.resolve(body), "requires_selection": True})
+
+
+@router.post("/model-library/resolve-batch")
+def resolve_batch(body: dict, user=Depends(current_user), st=Depends(get_store)):
+    if not isinstance(body, dict):
+        raise APIError("MODEL_LIBRARY_ERROR", "请求体必须是 JSON 对象", 422)
+    raw_items = body.get("items")
+    raw_urls = body.get("urls")
+    default_type = body.get("model_type")
+    specs: list[dict] = []
+    if isinstance(raw_items, list):
+        for entry in raw_items:
+            if not isinstance(entry, dict) or not isinstance(entry.get("url"), str) or not entry["url"].strip():
+                raise APIError("MODEL_LIBRARY_ERROR", "items 中每一项必须包含非空 url 字段", 422)
+            specs.append(
+                {
+                    "url": entry["url"].strip(),
+                    "model_type": entry.get("model_type") or entry.get("type") or default_type,
+                }
+            )
+    if isinstance(raw_urls, list):
+        for raw_u in raw_urls:
+            if not isinstance(raw_u, str) or not raw_u.strip():
+                raise APIError("MODEL_LIBRARY_ERROR", "urls 中每一项必须为非空字符串", 422)
+            specs.append({"url": raw_u.strip(), "model_type": default_type})
+    if not specs:
+        raise APIError("MODEL_LIBRARY_ERROR", "请提供 urls 或 items 数组", 422)
+    if len(specs) > 25:
+        raise APIError("MODEL_LIBRARY_ERROR", "单次批量核验最多支持 25 个链接", 422)
+
+    file_cap = 50
+    try:
+        if body.get("max_files_per_url") is not None:
+            file_cap = max(1, min(int(body["max_files_per_url"]), 200))
+    except (TypeError, ValueError) as exc:
+        raise APIError("MODEL_LIBRARY_ERROR", "max_files_per_url 必须为整数", 422) from exc
+
+    with library(st, user) as lib:
+        tokens = dict(lib.http.tokens)
+
+    def _resolve_one(spec: dict) -> dict:
+        with library(st, user) as item_lib:
+            item_lib.http.tokens = dict(tokens)
+            try:
+                files = item_lib.resolve({"url": spec["url"], **({"model_type": spec["model_type"]} if spec.get("model_type") else {})})
+                total_files = len(files)
+                return {
+                    "url": spec["url"],
+                    "ok": True,
+                    "file_count": total_files,
+                    "truncated": total_files > file_cap,
+                    "files": files[:file_cap],
+                }
+            except ModelError as exc:
+                return {"url": spec["url"], "ok": False, "error": str(exc)}
+            except Exception as exc:
+                return {"url": spec["url"], "ok": False, "error": str(exc)}
+
+    workers = min(4, len(specs))
+    if workers <= 1:
+        results = [_resolve_one(specs[0])]
+    else:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            results = list(pool.map(_resolve_one, specs))
+    succeeded = sum(1 for r in results if r.get("ok"))
+    return ok(
+        {
+            "summary": {"total": len(results), "ok": succeeded, "failed": len(results) - succeeded},
+            "results": results,
+        }
+    )
+
+
+@router.post("/model-library/search-hf-files")
+def search_hf_files(body: dict, user=Depends(current_user), st=Depends(get_store)):
+    if not isinstance(body, dict):
+        raise APIError("MODEL_LIBRARY_ERROR", "请求体必须是 JSON 对象", 422)
+    repos = body.get("repo_ids")
+    if repos is None and body.get("repo_id"):
+        repos = [body["repo_id"]]
+    with library(st, user) as lib:
+        result = Sources(lib.http).search_hf_files(
+            repos or [],
+            query=str(body.get("query") or ""),
+            filenames=body.get("filenames"),
+            model_type=body.get("model_type"),
+            revision=str(body.get("revision") or "main"),
+            repo_type=str(body.get("repo_type") or "models"),
+            limit=body.get("limit") if body.get("limit") is not None else 50,
+        )
+        return ok(result)
 
 
 @router.get("/model-library/search")

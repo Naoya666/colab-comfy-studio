@@ -931,7 +931,7 @@ def restart(body: dict, request: Request, user=Depends(current_user)):
 @router.post("/start", status_code=202)
 def start(body: dict, request: Request, user=Depends(current_user)):
     unknown = set(body) - {"account_id", "account_selection_strategy", "spec", "instance_id", "plugin_generation",
-                           "retain_idle_minutes", "max_runtime_minutes", *native.model_storage()}
+                           "retain_idle_minutes", "max_runtime_minutes", "max_allocation_attempts", *native.model_storage()}
     if unknown:
         raise APIError("NATIVE_INPUT", "不支持的启动参数", 422)
     job = native.admit(request.app.state.repo, user["id"], body, request.headers.get("Idempotency-Key"))

@@ -192,6 +192,7 @@ def _spec_from_object_info(
     *,
     kind: str,
     label: str,
+    description: str = "",
     advanced: bool = False,
     required: bool = False,
     default_override: Any = None,
@@ -226,7 +227,7 @@ def _spec_from_object_info(
     spec: dict[str, Any] = {
         "type": kind,
         "label": label,
-        "description": "",
+        "description": description,
         "required": required,
         "advanced": advanced,
     }
@@ -271,8 +272,20 @@ def _spec_from_object_info(
 def infer_parameters(
     graph: Mapping[str, Mapping[str, Any]],
     object_info: Mapping[str, Any],
+    *,
+    param_preset: str = "standard",
 ) -> dict[str, dict[str, Any]]:
-    """Heuristically extract clean, creation-mode-valid parameters from a ComfyUI API graph."""
+    """Heuristically extract clean, creation-mode-valid parameters from a ComfyUI API graph.
+
+    param_preset:
+      - 'standard' (default): expose core user-facing parameters (prompt, negative_prompt, ref_*,
+        width, height, length, seed, steps, cfg, plus denoise only when 0 < default < 1.0).
+      - 'full': also expose advanced sampler/schedule knobs (denoise==1.0, shift, sampler_name, scheduler).
+    """
+    preset = (param_preset or "standard").strip().lower()
+    if preset not in {"standard", "full"}:
+        raise ValueError(f"不支持的 param_preset：{param_preset!r}（仅支持 standard 或 full）")
+    include_full_sampler_params = preset == "full"
     params: dict[str, dict[str, Any]] = {}
     prompt_roles = _find_prompt_roles(graph)
     ordered_nodes = sorted(graph.items(), key=lambda kv: (int(kv[0]) if kv[0].isdigit() else 10**9, kv[0]))
@@ -317,10 +330,16 @@ def infer_parameters(
 
     for role, nid, cls, field, val in prompt_candidates:
         if role == "positive" and "prompt" not in params:
-            add_param("prompt", nid, cls, field, val, kind="string", label="提示词", required=True, advanced=False)
+            add_param(
+                "prompt", nid, cls, field, val,
+                kind="string", label="提示词", description="正向提示词，描述希望生成的画面内容",
+                required=True, advanced=False,
+            )
         elif role == "negative" and "negative_prompt" not in params:
             add_param(
-                "negative_prompt", nid, cls, field, val, kind="string", label="负面提示词", required=False, advanced=True
+                "negative_prompt", nid, cls, field, val,
+                kind="string", label="负面提示词", description="负面提示词，描述希望避免出现的元素",
+                required=False, advanced=True,
             )
 
     # 2. Reference images (LoadImage)
@@ -339,6 +358,7 @@ def infer_parameters(
                     None,
                     kind="image",
                     label=f"参考图 {ref_idx}",
+                    description=f"参考图输入 {ref_idx}",
                     required=True,
                     advanced=False,
                     default_override=None,
@@ -352,17 +372,20 @@ def infer_parameters(
             if "width" in inputs and isinstance(inputs["width"], int) and not isinstance(inputs["width"], bool):
                 add_param(
                     "width", nid, cls, "width", inputs["width"],
-                    kind="integer", label="宽", advanced=False, min_override=256, max_override=2048, step_override=16,
+                    kind="integer", label="宽", description="输出图像宽度（像素）",
+                    advanced=False, min_override=256, max_override=2048, step_override=16,
                 )
             if "height" in inputs and isinstance(inputs["height"], int) and not isinstance(inputs["height"], bool):
                 add_param(
                     "height", nid, cls, "height", inputs["height"],
-                    kind="integer", label="高", advanced=False, min_override=256, max_override=2048, step_override=16,
+                    kind="integer", label="高", description="输出图像高度（像素）",
+                    advanced=False, min_override=256, max_override=2048, step_override=16,
                 )
             if "length" in inputs and isinstance(inputs["length"], int) and not isinstance(inputs["length"], bool):
                 add_param(
                     "length", nid, cls, "length", inputs["length"],
-                    kind="integer", label="帧数", advanced=True, min_override=1, max_override=257,
+                    kind="integer", label="帧数", description="视频生成帧数",
+                    advanced=True, min_override=1, max_override=257,
                 )
 
     # 4. Sampler / noise / schedule params
@@ -375,39 +398,46 @@ def infer_parameters(
             if seed_field in inputs and isinstance(inputs[seed_field], int) and not isinstance(inputs[seed_field], bool):
                 add_param(
                     "seed", nid, cls, seed_field, inputs[seed_field],
-                    kind="integer", label="随机种子", advanced=True,
-                    default_override=-1, min_override=0, max_override=9007199254740991,
+                    kind="integer", label="随机种子", description="随机种子，-1 表示每次随机生成",
+                    advanced=True, default_override=-1, min_override=0, max_override=9007199254740991,
                 )
         if "steps" in inputs and isinstance(inputs["steps"], int) and not isinstance(inputs["steps"], bool):
             add_param(
                 "steps", nid, cls, "steps", inputs["steps"],
-                kind="integer", label="步数", advanced=True, min_override=1, max_override=100,
+                kind="integer", label="步数", description="采样迭代步数",
+                advanced=True, min_override=1, max_override=100,
             )
         if "cfg" in inputs and isinstance(inputs["cfg"], (int, float)) and not isinstance(inputs["cfg"], bool):
             add_param(
                 "cfg", nid, cls, "cfg", float(inputs["cfg"]),
-                kind="number", label="CFG 引导强度", advanced=True, min_override=0.0, max_override=20.0, step_override=0.1,
+                kind="number", label="CFG 引导强度", description="提示词引导强度（CFG）",
+                advanced=True, min_override=0.0, max_override=20.0, step_override=0.1,
             )
         if "denoise" in inputs and isinstance(inputs["denoise"], (int, float)) and not isinstance(inputs["denoise"], bool):
-            add_param(
-                "denoise", nid, cls, "denoise", float(inputs["denoise"]),
-                kind="number", label="重绘幅度", advanced=True, min_override=0.0, max_override=1.0, step_override=0.05,
-            )
-        if "shift" in inputs and isinstance(inputs["shift"], (int, float)) and not isinstance(inputs["shift"], bool):
-            add_param(
-                "shift", nid, cls, "shift", float(inputs["shift"]),
-                kind="number", label="采样偏移 shift", advanced=True, min_override=0.1, max_override=15.0, step_override=0.1,
-            )
-        if "sampler_name" in inputs and isinstance(inputs["sampler_name"], str):
-            add_param(
-                "sampler_name", nid, cls, "sampler_name", inputs["sampler_name"],
-                kind="enum", label="采样器", advanced=True,
-            )
-        if "scheduler" in inputs and isinstance(inputs["scheduler"], str):
-            add_param(
-                "scheduler", nid, cls, "scheduler", inputs["scheduler"],
-                kind="enum", label="调度器", advanced=True,
-            )
+            denoise_val = float(inputs["denoise"])
+            if include_full_sampler_params or (0.0 < denoise_val < 1.0):
+                add_param(
+                    "denoise", nid, cls, "denoise", denoise_val,
+                    kind="number", label="重绘幅度", description="重绘幅度（0–1，越低越保留原图）",
+                    advanced=True, min_override=0.0, max_override=1.0, step_override=0.05,
+                )
+        if include_full_sampler_params:
+            if "shift" in inputs and isinstance(inputs["shift"], (int, float)) and not isinstance(inputs["shift"], bool):
+                add_param(
+                    "shift", nid, cls, "shift", float(inputs["shift"]),
+                    kind="number", label="采样偏移 shift", description="模型采样偏移参数 shift",
+                    advanced=True, min_override=0.1, max_override=15.0, step_override=0.1,
+                )
+            if "sampler_name" in inputs and isinstance(inputs["sampler_name"], str):
+                add_param(
+                    "sampler_name", nid, cls, "sampler_name", inputs["sampler_name"],
+                    kind="enum", label="采样器", description="采样器算法", advanced=True,
+                )
+            if "scheduler" in inputs and isinstance(inputs["scheduler"], str):
+                add_param(
+                    "scheduler", nid, cls, "scheduler", inputs["scheduler"],
+                    kind="enum", label="调度器", description="噪声调度器", advanced=True,
+                )
 
     # Fallback: guarantee at least one valid parameter so manifest.parameters is non-empty.
     if not params:
@@ -578,6 +608,7 @@ def _build_weight_entries(
                     "reference": dep.get("reference"),
                     "status": dep.get("status"),
                     **({"match_kind": dep.get("match_kind")} if dep.get("match_kind") else {}),
+                    **({"suggested_reference": dep.get("suggested_reference")} if dep.get("suggested_reference") else {}),
                     "source_hint": dep.get("source_hint"),
                     "candidates": dep.get("candidates") or [],
                 }
@@ -638,6 +669,7 @@ def build_workflow_scaffold(
     comfyui_commit: str | None = None,
     max_runtime_minutes: int = 40,
     object_info_source: str = "provided",
+    param_preset: str = "standard",
 ) -> dict[str, Any]:
     """Build a creation-mode workflow draft + detailed compliance & model dependency report."""
     graph = extract_api_graph(api_graph)
@@ -662,7 +694,8 @@ def build_workflow_scaffold(
     resolved_commit = (comfyui_commit or RECOMMENDED_COMFY_COMMIT).strip().lower()
     resolved_compute = copy.deepcopy(compute_spec) if isinstance(compute_spec, dict) else copy.deepcopy(_DEFAULT_COMPUTE_SPEC)
 
-    parameters = infer_parameters(graph, trimmed_info)
+    resolved_preset = (param_preset or "standard").strip().lower()
+    parameters = infer_parameters(graph, trimmed_info, param_preset=resolved_preset)
     manifest: dict[str, Any] = {
         "workflow_key": resolved_key,
         "model_id": resolved_model_id,
@@ -719,6 +752,7 @@ def build_workflow_scaffold(
     }
     report = {
         **node_report,
+        "param_preset": resolved_preset,
         "object_info_source": object_info_source,
         "missing_object_info_classes": missing_info,
         "compatibility_warnings": inspection.get("compatibility_warnings") or [],

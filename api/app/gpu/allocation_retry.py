@@ -663,6 +663,27 @@ def _resolve_candidate_accounts_in_tx(
     return ordered, alias_map, None, cu_excluded
 
 
+def job_max_allocation_attempts(job: Mapping[str, Any] | None) -> int | None:
+    """Return explicit per-job total allocation attempt limit (1..MAX_MAX_RETRIES) if configured."""
+    if not isinstance(job, Mapping):
+        return None
+    raw = job.get("max_allocation_attempts")
+    if raw is None and isinstance(job.get("execution_policy"), Mapping):
+        raw = job["execution_policy"].get("max_allocation_attempts")
+    if isinstance(raw, int) and not isinstance(raw, bool) and raw >= 1:
+        return min(raw, MAX_MAX_RETRIES)
+    return None
+
+
+def effective_max_retries(job: Mapping[str, Any] | None, cfg: Mapping[str, Any]) -> int:
+    """Return effective retry budget (excluding initial attempt), respecting per-job max_allocation_attempts."""
+    global_max = int(cfg["max_retries"])
+    per_job_attempts = job_max_allocation_attempts(job)
+    if per_job_attempts is not None:
+        return max(0, min(per_job_attempts - 1, MAX_MAX_RETRIES))
+    return global_max
+
+
 def public_allocation_retry(raw: Any) -> dict[str, Any] | None:
     if not isinstance(raw, Mapping):
         return None
@@ -673,6 +694,7 @@ def public_allocation_retry(raw: Any) -> dict[str, Any] | None:
         "attempt",
         "retries_used",
         "max_retries",
+        "max_allocation_attempts",
         "cu_unverified_retries",
         "cu_unverified_max_retries",
         "interval_seconds",
@@ -727,6 +749,8 @@ def sync_attempt_state(
         if isinstance(acct_row, Mapping):
             cur_alias = acct_row.get("alias") or acct_row.get("label") or cur_acct
 
+    per_job_attempts = job_max_allocation_attempts(job)
+    eff_max_retries = effective_max_retries(job, cfg)
     if existing is None:
         account_order = [cur_acct] if isinstance(cur_acct, str) and cur_acct else []
         state = {
@@ -735,7 +759,8 @@ def sync_attempt_state(
             "phase": "allocating",
             "attempt": 1,
             "retries_used": 0,
-            "max_retries": int(cfg["max_retries"]),
+            "max_retries": eff_max_retries,
+            **({"max_allocation_attempts": per_job_attempts} if per_job_attempts is not None else {}),
             "cu_unverified_retries": 0,
             "cu_unverified_max_retries": CU_UNVERIFIED_MAX_CONSECUTIVE,
             "cu_unverified_since": None,
@@ -773,7 +798,8 @@ def sync_attempt_state(
             enabled=bool(cfg["enabled"]),
             active=True,
             phase="allocating",
-            max_retries=int(cfg["max_retries"]),
+            max_retries=eff_max_retries,
+            **({"max_allocation_attempts": per_job_attempts} if per_job_attempts is not None else {}),
             cu_unverified_retries=int(state.get("cu_unverified_retries") or 0),
             cu_unverified_max_retries=CU_UNVERIFIED_MAX_CONSECUTIVE,
             cu_unverified_since=state.get("cu_unverified_since"),
@@ -1071,7 +1097,8 @@ def maybe_defer_allocation_retry(
         attempt = int(state.get("attempt") or 1)
         cu_unverified_retries = int(state.get("cu_unverified_retries") or 0)
         cu_unverified_since = state.get("cu_unverified_since")
-        max_retries = int(cfg["max_retries"])
+        per_job_attempts = job_max_allocation_attempts(jdata)
+        max_retries = effective_max_retries(jdata, cfg)
         interval_seconds = int(cfg["retry_interval_seconds"])
         excluded_accounts: dict[str, dict[str, str]] = copy.deepcopy(state.get("excluded_accounts") or {})
         raw_ineligible = state.get("ineligible_pairs") or []
@@ -1111,6 +1138,7 @@ def maybe_defer_allocation_retry(
                 attempt=attempt,
                 retries_used=retries_used,
                 max_retries=max_retries,
+                **({"max_allocation_attempts": per_job_attempts} if per_job_attempts is not None else {}),
                 cu_unverified_retries=cu_unverified_retries,
                 cu_unverified_max_retries=CU_UNVERIFIED_MAX_CONSECUTIVE,
                 cu_unverified_since=cu_unverified_since,
@@ -1219,6 +1247,9 @@ def maybe_defer_allocation_retry(
                     f"连续无法确认账号 CU 余额已持续 {minutes} 分钟，已停止自动排队抢卡，请检查网络或刷新余额后重试",
                 )
                 return None
+        elif per_job_attempts is not None and attempt >= per_job_attempts:
+            _abort("exhausted", f"已达到任务最大抢卡尝试次数（{attempt}/{per_job_attempts}），停止排队抢卡")
+            return None
         elif err_kind == "retryable" and retries_used >= max_retries:
             _abort("exhausted", f"已达到最大自动重试次数（{max_retries}/{max_retries}），停止排队抢卡")
             return None
@@ -1418,6 +1449,7 @@ def maybe_defer_allocation_retry(
             attempt=next_attempt,
             retries_used=retries_used,
             max_retries=max_retries,
+            **({"max_allocation_attempts": per_job_attempts} if per_job_attempts is not None else {}),
             cu_unverified_retries=cu_unverified_retries,
             cu_unverified_max_retries=CU_UNVERIFIED_MAX_CONSECUTIVE,
             cu_unverified_since=cu_unverified_since,

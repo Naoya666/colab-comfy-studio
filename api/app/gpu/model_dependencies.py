@@ -980,7 +980,7 @@ def match(dependencies, models, previous=()):
             model = sorted(exact, key=lambda m: m.get("state") != "ready")[0]
             dep.update(model_id=model["id"], status="matched" if model.get("state") == "ready" else model.get("state", "pending"))
         else:
-            ref_name = PurePosixPath(dep["reference"]).name
+            ref_name = PurePosixPath(str(dep["reference"]).replace("\\", "/")).name
             ref_stem = _strip_weight_ext(ref_name) if dep.get("match_stem") else None
             dep["candidates"] = [
                 m["id"]
@@ -1196,6 +1196,60 @@ def _filter_ready_filename_candidates(dep, by_id):
     if not source_ok:
         return [], "source_identity_mismatch"
     return source_ok, None
+
+
+def _unique_ready_basename_candidate(dep, by_id):
+    """Return a unique ready basename candidate when only the subdirectory prefix differs."""
+    if dep.get("status") != "needs_confirmation":
+        return None
+    ready_cands = [
+        by_id[cid]
+        for cid in (dep.get("candidates") or ())
+        if cid in by_id and by_id[cid].get("state") == "ready"
+    ]
+    if not ready_cands:
+        return None
+    exp_sha = str(dep.get("expected_sha256") or "").strip().lower()
+    if exp_sha:
+        ready_cands = [
+            c
+            for c in ready_cands
+            if str(c.get("sha256") or c.get("expected_sha256") or "").strip().lower() == exp_sha
+        ]
+        if not ready_cands:
+            return None
+    exp_size = dep.get("expected_size")
+    if isinstance(exp_size, int) and not isinstance(exp_size, bool) and exp_size > 0:
+        ready_cands = [
+            c
+            for c in ready_cands
+            if not (
+                isinstance(c.get("size"), int)
+                and not isinstance(c.get("size"), bool)
+                and c["size"] > 0
+                and c["size"] != exp_size
+            )
+        ]
+        if not ready_cands:
+            return None
+    ready_cands = [c for c in ready_cands if not _weight_source_identity_conflicts(dep, c)]
+    if not ready_cands:
+        return None
+    if len(ready_cands) == 1:
+        return ready_cands[0]
+    physical_keys = {
+        (
+            str(c.get("drive_file_id") or "").strip(),
+            str(c.get("sha256") or "").strip().lower(),
+        )
+        for c in ready_cands
+    }
+    if len(physical_keys) == 1:
+        drive_id_val, sha_val = next(iter(physical_keys))
+        if drive_id_val and sha_val:
+            ready_cands.sort(key=lambda c: str(c.get("id") or ""))
+            return ready_cands[0]
+    return None
 
 
 def _unique_ready_filename_candidate(dep, by_id):
@@ -1518,6 +1572,19 @@ def inspect_workflow(payload, models, *, node_types=None):
             elif match_kind:
                 dep["match_kind"] = match_kind
                 dep["effective_status"] = "needs_confirmation"
+                if match_kind == "path_mismatch":
+                    basename_cand = _unique_ready_basename_candidate(dep, by_id)
+                    if basename_cand is not None:
+                        suggested_ref = basename_cand.get("relative_path") or basename_cand.get("filename")
+                        if suggested_ref:
+                            dep["suggested_reference"] = suggested_ref
+                        dep["resolved_candidate"] = {
+                            "id": basename_cand.get("id"),
+                            "filename": basename_cand.get("filename"),
+                            "relative_path": suggested_ref,
+                            "model_type": basename_cand.get("model_type"),
+                            "size": basename_cand.get("size"),
+                        }
             else:
                 dep["effective_status"] = "needs_confirmation"
         else:

@@ -15,6 +15,8 @@ import pickletools
 import re
 import socket
 import struct
+import threading
+import time
 import zipfile
 from contextlib import closing, contextmanager
 from contextvars import ContextVar
@@ -714,9 +716,67 @@ CIVITAI_SEARCH_TYPE_MAP = {
 }
 
 
+_HF_META_CACHE_TTL = 60.0
+_HF_META_CACHE_MAX = 32
+_HF_META_CACHE_LOCK = threading.Lock()
+_HF_META_CACHE: dict[tuple[str, str, str, str], tuple[float, dict[str, Any]]] = {}
+
+
+def clear_hf_metadata_cache() -> None:
+    """Clear the process-local short-TTL Hugging Face repo metadata cache."""
+    with _HF_META_CACHE_LOCK:
+        _HF_META_CACHE.clear()
+
+
 class Sources:
     def __init__(self, http):
         self.http = http
+        self._local_hf_cache: dict[tuple[str, str, str], dict[str, Any]] = {}
+
+    def _hf_cache_shared_enabled(self) -> bool:
+        if not isinstance(self.http, SourceHTTP):
+            return False
+        if getattr(self.http, "use_hf_metadata_cache", None) is True:
+            return True
+        if getattr(self.http, "use_hf_metadata_cache", None) is False:
+            return False
+        client = getattr(self.http, "client", None)
+        return isinstance(getattr(client, "_transport", None), httpx.HTTPTransport)
+
+    def _fetch_hf_metadata(self, repo: str, revision: str, repo_type: str = "models") -> dict[str, Any]:
+        repo_type = normalize_hf_repo_type(repo_type)
+        _validate_hf_repo_and_revision(repo, revision)
+        local_key = (repo_type, repo, revision)
+        if local_key in self._local_hf_cache:
+            return self._local_hf_cache[local_key]
+
+        use_shared = self._hf_cache_shared_enabled()
+        shared_key: tuple[str, str, str, str] | None = None
+        if use_shared:
+            raw_tok = str((getattr(self.http, "tokens", None) or {}).get("huggingface") or "")
+            tok_digest = hashlib.sha256(raw_tok.encode("utf-8")).hexdigest()[:16] if raw_tok else "anon"
+            shared_key = (repo_type, repo, revision, tok_digest)
+            now = time.monotonic()
+            with _HF_META_CACHE_LOCK:
+                entry = _HF_META_CACHE.get(shared_key)
+                if entry is not None:
+                    ts, cached_meta = entry
+                    if now - ts < _HF_META_CACHE_TTL:
+                        self._local_hf_cache[local_key] = cached_meta
+                        return cached_meta
+                    _HF_META_CACHE.pop(shared_key, None)
+
+        meta = self.http.json(hf_metadata_url(repo, revision, repo_type))
+        if isinstance(meta, dict):
+            self._local_hf_cache[local_key] = meta
+            if use_shared and shared_key is not None:
+                now = time.monotonic()
+                with _HF_META_CACHE_LOCK:
+                    if len(_HF_META_CACHE) >= _HF_META_CACHE_MAX:
+                        oldest_key = min(_HF_META_CACHE.items(), key=lambda kv: kv[1][0])[0]
+                        _HF_META_CACHE.pop(oldest_key, None)
+                    _HF_META_CACHE[shared_key] = (now, meta)
+        return meta
 
     def civitai_version(self, version, *, host: str = "civitai.com", requested_type: str | None = None):
         civitai_host = normalize_civitai_host(host) or "civitai.com"
@@ -920,7 +980,7 @@ class Sources:
         _validate_hf_repo_and_revision(repo, revision)
         if path is not None:
             path = relative_path(path)
-        meta = self.http.json(hf_metadata_url(repo, revision, repo_type))
+        meta = self._fetch_hf_metadata(repo, revision, repo_type)
         commit = meta.get("sha") or ""
         if not re.fullmatch(r"[a-fA-F0-9]{40}", commit):
             raise ModelError("无法固定 Hugging Face commit，请稍后重试")
@@ -984,6 +1044,167 @@ class Sources:
                 raise SourceNotFound("仓库中未找到指定目录，请检查路径或版本（HTTP 404）")
             raise ModelError("该目录下没有符合当前分类安全策略的受支持模型文件（目录链接需选择具体权重文件）")
         return files
+
+    def search_hf_files(
+        self,
+        repo_ids: list[str] | str,
+        *,
+        query: str = "",
+        filenames: list[str] | None = None,
+        model_type: str | None = None,
+        revision: str = "main",
+        repo_type: str = "models",
+        limit: int = 50,
+    ) -> dict[str, Any]:
+        """Search supported weight files inside one or more explicit Hugging Face repositories."""
+        raw_repos = [repo_ids] if isinstance(repo_ids, str) else list(repo_ids or [])
+        cleaned_repos: list[str] = []
+        for item in raw_repos:
+            if not isinstance(item, str):
+                continue
+            val = item.strip()
+            if val.startswith(("https://huggingface.co/", "http://huggingface.co/")):
+                parsed = urlsplit(val)
+                segs = [unquote(s) for s in parsed.path.split("/") if s]
+                if segs and segs[0] == "datasets":
+                    segs = segs[1:]
+                if len(segs) >= 2:
+                    val = f"{segs[0]}/{segs[1]}"
+            if val and val not in cleaned_repos:
+                cleaned_repos.append(val)
+        if not cleaned_repos:
+            raise ModelError("请提供至少一个 Hugging Face 仓库 ID（如 owner/repo）")
+        if len(cleaned_repos) > 10:
+            raise ModelError("单次最多检索 10 个 Hugging Face 仓库")
+        norm_repo_type = normalize_hf_repo_type(repo_type)
+        try:
+            eff_limit = max(1, min(int(limit), 200))
+        except (TypeError, ValueError) as exc:
+            raise ModelError("limit 必须为整数") from exc
+
+        clean_query = query.strip().lower() if isinstance(query, str) else ""
+        query_tokens = [tok for tok in re.split(r"\s+", clean_query) if tok]
+        requested_filenames: list[tuple[str, str]] = []
+        for fn in filenames or []:
+            if isinstance(fn, str) and fn.strip():
+                raw_fn = fn.strip()
+                bn = PurePosixPath(raw_fn.replace("\\", "/")).name.lower()
+                if bn:
+                    requested_filenames.append((raw_fn, bn))
+        wanted_basenames = {bn for _, bn in requested_filenames}
+        wanted_stems = {PurePosixPath(bn).stem.lower() for bn in wanted_basenames if PurePosixPath(bn).stem}
+
+        if model_type == "upscale_models":
+            allowed = SAFE_EXTENSIONS | CONTROLLED_UPSCALE_EXTENSIONS
+        elif model_type in ULTRALYTICS_MODEL_TYPES:
+            allowed = SAFE_EXTENSIONS | ULTRALYTICS_PT_EXTENSIONS
+        else:
+            allowed = SAFE_EXTENSIONS
+
+        repo_summaries: list[dict[str, Any]] = []
+        matches: list[dict[str, Any]] = []
+        matched_basenames: set[str] = set()
+        warnings: list[str] = []
+
+        for repo in cleaned_repos:
+            try:
+                _validate_hf_repo_and_revision(repo, revision)
+                meta = self._fetch_hf_metadata(repo, revision, norm_repo_type)
+            except ModelError as exc:
+                warnings.append(f"{repo}: {exc}")
+                repo_summaries.append({"repo_id": repo, "error": str(exc)})
+                continue
+            commit = meta.get("sha") or ""
+            if not re.fullmatch(r"[a-fA-F0-9]{40}", commit):
+                msg = "无法固定 Hugging Face commit"
+                warnings.append(f"{repo}: {msg}")
+                repo_summaries.append({"repo_id": repo, "error": msg})
+                continue
+            siblings = meta.get("siblings") or []
+            total_supported = 0
+            repo_matched = 0
+            for f in siblings:
+                if not isinstance(f, dict):
+                    continue
+                name = str(f.get("rfilename") or "")
+                if not name:
+                    continue
+                ext = PurePosixPath(name).suffix.lower()
+                if ext not in allowed:
+                    continue
+                try:
+                    relative_path(name)
+                except ModelError:
+                    continue
+                total_supported += 1
+                leaf = PurePosixPath(name).name
+                leaf_l = leaf.lower()
+                name_l = name.lower()
+                stem_l = PurePosixPath(leaf_l).stem.lower()
+
+                exact_hit = False
+                hit = False
+                if wanted_basenames:
+                    if leaf_l in wanted_basenames or name_l in wanted_basenames:
+                        exact_hit = True
+                        hit = True
+                        matched_basenames.add(leaf_l)
+                    elif stem_l in wanted_stems or any(bn in name_l for bn in wanted_basenames):
+                        hit = True
+                elif query_tokens:
+                    hit = all(tok in name_l for tok in query_tokens)
+                    exact_hit = clean_query == leaf_l or clean_query == name_l
+                else:
+                    hit = True
+
+                if not hit:
+                    continue
+                repo_matched += 1
+                lfs = f.get("lfs") or {}
+                digest = lfs.get("sha256")
+                download = hf_download_url(repo, commit, name, norm_repo_type)
+                item_type = (
+                    model_type
+                    if (ext in CONTROLLED_UPSCALE_EXTENSIONS and model_type in ULTRALYTICS_MODEL_TYPES)
+                    else ("upscale_models" if ext in CONTROLLED_UPSCALE_EXTENSIONS else (model_type or "unknown"))
+                )
+                matches.append(
+                    {
+                        "repo_id": repo,
+                        "revision": commit,
+                        "path": name,
+                        "filename": leaf,
+                        "model_type": item_type,
+                        "expected_size": lfs.get("size") or f.get("size"),
+                        "expected_sha256": digest.lower() if isinstance(digest, str) and SHA.fullmatch(digest) else None,
+                        "download_url": download,
+                        "source_url": download,
+                        "exact_match": exact_hit,
+                    }
+                )
+            repo_summaries.append(
+                {
+                    "repo_id": repo,
+                    "revision": commit,
+                    "total_model_files": total_supported,
+                    "matched_count": repo_matched,
+                }
+            )
+
+        matches.sort(key=lambda m: (not m.get("exact_match"), str(m.get("filename") or "").lower(), str(m.get("path") or "").lower()))
+        total_matched = len(matches)
+        truncated = total_matched > eff_limit
+        out: dict[str, Any] = {
+            "repos": repo_summaries,
+            "total_matched": total_matched,
+            "returned": min(total_matched, eff_limit),
+            "truncated": truncated,
+            "matches": matches[:eff_limit],
+            "warnings": warnings,
+        }
+        if requested_filenames:
+            out["missing_filenames"] = [raw_fn for raw_fn, bn in requested_filenames if bn not in matched_basenames]
+        return out
 
     def search_with_warnings(
         self,

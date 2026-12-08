@@ -62,11 +62,14 @@ from .service import (
     summarize_creation_api_status,
     summarize_job_detail,
     summarize_job_row,
+    summarize_model_ingest_item,
+    summarize_models_wait_output,
     summarize_native_api_check,
     summarize_native_api_template,
     summarize_native_history,
     summarize_native_queue,
     summarize_native_status,
+    summarize_scaffold_report,
     summarize_workflow_publish,
     summarize_workflow_review,
     summarize_workflow_row,
@@ -533,7 +536,10 @@ def create_mcp_server(
                         payload["timed_out"] = True
                         payload["still_running"] = True
                         payload["effective_wait_seconds"] = timeout
-                        payload["resume_hint"] = f"Job is still running; call job_status(job_id={job_id!r}, wait=True) to resume waiting."
+                        ma_part = f", max_attempts={max_attempts}" if max_attempts is not None else ""
+                        payload["resume_hint"] = (
+                            f"Job is still running; call job_status(job_id={job_id!r}, wait=True{ma_part}) to resume waiting."
+                        )
                     return payload, images
 
                 data, imgs = await _run(_work)
@@ -701,6 +707,7 @@ def create_mcp_server(
                         params=params,
                         refs=refs,
                         ref_asset_ids=ref_asset_ids,
+                        max_attempts=max_attempts,
                         idempotency_key=idempotency_key,
                     )
                     if not wait:
@@ -717,6 +724,7 @@ def create_mcp_server(
                     except StudioClientError as exc:
                         if exc.code == "WAIT_TIMEOUT":
                             latest = exc.detail if isinstance(exc.detail, dict) else job
+                            ma_part = f", max_attempts={max_attempts}" if max_attempts is not None else ""
                             return (
                                 {
                                     "job": summarize_job_detail(latest),
@@ -726,7 +734,7 @@ def create_mcp_server(
                                     "effective_wait_seconds": timeout,
                                     "resume_hint": (
                                         f"Generation is still running; DO NOT re-submit. "
-                                        f"Call job_status(job_id={job['id']!r}, wait=True) to resume."
+                                        f"Call job_status(job_id={job['id']!r}, wait=True{ma_part}) to resume."
                                     ),
                                 },
                                 [],
@@ -1015,13 +1023,19 @@ def create_mcp_server(
             refresh: bool = False,
             out_path: str | None = None,
             compare_path: str | None = None,
+            full: bool = False,
         ) -> CallToolResult:
             try:
                 def _work(c: StudioClient) -> dict[str, Any]:
                     if action == "list":
                         return c.native_workflows_list(refresh=refresh)
                     if action == "fingerprint":
-                        return list_native_workflow_fingerprints(c, refresh=refresh, compare_path=compare_path)
+                        return list_native_workflow_fingerprints(
+                            c,
+                            refresh=refresh,
+                            compare_path=compare_path,
+                            full=full,
+                        )
                     if not name:
                         raise StudioClientError("pull 操作需要提供 name（例如 demo.json）", code="CLI_INPUT")
                     raw_bytes, meta = c.native_workflows_pull(name)
@@ -1104,6 +1118,7 @@ def create_mcp_server(
             account_id: str | None = None,
             idle_minutes: int | None = None,
             max_minutes: int | None = None,
+            max_attempts: int | None = None,
             idempotency_key: str | None = None,
             wait: bool = True,
             wait_seconds: float | None = None,
@@ -1125,6 +1140,8 @@ def create_mcp_server(
                         payload["retain_idle_minutes"] = idle_minutes
                     if max_minutes is not None:
                         payload["max_runtime_minutes"] = max_minutes
+                    if max_attempts is not None:
+                        payload["max_allocation_attempts"] = int(max_attempts)
                     started = c.native_start(payload, idempotency_key=idempotency_key)
                     if not wait:
                         return started
@@ -1149,8 +1166,9 @@ def create_mcp_server(
         @mcp.tool(
             name="native_prep",
             description=(
-                "Prepare workflow models onto the Native ComfyUI local SSD. Pass exactly one of: "
-                "workflow_path (local JSON), workflow (inline JSON dict), or ref (e.g. 'comfy:demo.json')."
+                "Prepare workflow models onto the Native ComfyUI local SSD, or resume waiting on an existing prep_id. "
+                "Pass prep_id to inspect/resume, or pass exactly one of: workflow_path (local JSON), "
+                "workflow (inline JSON dict), or ref (e.g. 'comfy:demo.json')."
             ),
             annotations=_MUTATE_CLOUD,
         )
@@ -1158,6 +1176,7 @@ def create_mcp_server(
             workflow_path: str | None = None,
             workflow: dict[str, Any] | None = None,
             ref: str | None = None,
+            prep_id: str | None = None,
             wait: bool = True,
             wait_seconds: float | None = None,
             ctx: Context | None = None,
@@ -1166,6 +1185,33 @@ def create_mcp_server(
                 timeout = _wait_budget(wait_seconds)
 
                 def _work(c: StudioClient) -> dict[str, Any]:
+                    clean_prep_id = (prep_id or "").strip() or None
+                    if clean_prep_id:
+                        if any(x is not None and x != "" for x in (workflow_path, workflow, ref)):
+                            raise StudioClientError(
+                                "提供 prep_id 续等时请勿同时传入 workflow_path / workflow / ref",
+                                code="CLI_INPUT",
+                            )
+                        if not wait:
+                            return c.native_prep_status(clean_prep_id)
+                        on_progress = _make_progress_callback(ctx, f"native-prep:{clean_prep_id[:8]}")
+                        try:
+                            final = c.wait_native_prep(clean_prep_id, timeout=timeout, on_progress=on_progress)
+                            return {"prep_id": clean_prep_id, "final": final}
+                        except StudioClientError as exc:
+                            if exc.code == "WAIT_TIMEOUT":
+                                return {
+                                    "prep_id": clean_prep_id,
+                                    "latest": exc.detail,
+                                    "timed_out": True,
+                                    "still_running": True,
+                                    "effective_wait_seconds": timeout,
+                                    "resume_hint": (
+                                        f"Model preparation is still running on native SSD; "
+                                        f"call native_prep(prep_id={clean_prep_id!r}, wait=True) to resume."
+                                    ),
+                                }
+                            raise
                     payload = build_native_prep_payload(workflow_path=workflow_path, workflow=workflow, ref=ref)
                     started = c.native_prep_models(payload)
                     ident = started.get("id") or started.get("job_id")
@@ -1183,7 +1229,11 @@ def create_mcp_server(
                                 "latest": exc.detail,
                                 "timed_out": True,
                                 "still_running": True,
-                                "resume_hint": "Model preparation is still running on native SSD; check native_status() or re-run native_prep.",
+                                "effective_wait_seconds": timeout,
+                                "resume_hint": (
+                                    f"Model preparation is still running on native SSD; "
+                                    f"call native_prep(prep_id={str(ident)!r}, wait=True) to resume."
+                                ),
                             }
                         raise
 
@@ -1241,17 +1291,24 @@ def create_mcp_server(
                             if exc.code == "NATIVE_NOT_LOCAL":
                                 prep_result = {"skipped": True, "reason": "drive_mount"}
                             elif exc.code == "WAIT_TIMEOUT":
+                                pid_str = str(prep_id) if prep_id else None
+                                hint = (
+                                    f"Model preparation is still running; call native_prep(prep_id={pid_str!r}, wait=True) "
+                                    f"and re-run native_run once models are ready."
+                                    if pid_str
+                                    else (
+                                        "Model preparation is still running; check native_status() or call "
+                                        "native_prep(wait=True) and re-run native_run once models are ready."
+                                    )
+                                )
                                 return (
                                     {
-                                        "prep_id": str(prep_id) if prep_id else None,
+                                        "prep_id": pid_str,
                                         "stage": "prep",
                                         "timed_out": True,
                                         "still_running": True,
                                         "effective_wait_seconds": prep_budget,
-                                        "resume_hint": (
-                                            "Model preparation is still running; check native_status() or call "
-                                            "native_prep(wait=True) and re-run native_run once models are ready."
-                                        ),
+                                        "resume_hint": hint,
                                     },
                                     [],
                                 )
@@ -1392,7 +1449,10 @@ def create_mcp_server(
 
         @mcp.tool(
             name="models_list",
-            description="List models in Studio Model Library (compact summary by default) and optionally active transfer tasks.",
+            description=(
+                "List models in Studio Model Library (compact summary by default; supports batch exact/basename "
+                "lookup via filenames=[...] or lightweight filenames_only=True) and optionally active transfer tasks."
+            ),
             annotations=_RO_LOCAL,
         )
         async def models_list(
@@ -1400,6 +1460,8 @@ def create_mcp_server(
             query: str | None = None,
             state: str | None = None,
             architecture: str | None = None,
+            filenames: list[str] | None = None,
+            filenames_only: bool = False,
             summary: bool = True,
             include_tasks: bool = False,
         ) -> CallToolResult:
@@ -1411,6 +1473,8 @@ def create_mcp_server(
                         query=query,
                         state=state,
                         architecture=architecture,
+                        filenames=filenames,
+                        filenames_only=filenames_only,
                         summary=summary,
                     )
                     out = data if isinstance(data, dict) else {"items": data}
@@ -1460,21 +1524,32 @@ def create_mcp_server(
         @mcp.tool(
             name="models_search_resolve",
             description=(
-                "M1 source discovery: action='search' searches Hugging Face & Civitai (with include_nsfw=True by default, "
+                "M1 source discovery: "
+                "action='search' searches Hugging Face & Civitai (with include_nsfw=True by default, "
                 "optional creator/username filter, source filter, and model_type filter); "
-                "action='resolve' verifies a model URL into downloadable files, exact filenames, sizes, and Early Access flags."
+                "action='resolve' verifies a single model URL into downloadable files, exact filenames, sizes, and Early Access flags; "
+                "action='resolve_batch' concurrently verifies multiple urls/items in one call; "
+                "action='search_hf_files' searches weight files inside explicit Hugging Face repo_id/repo_ids by query or filenames."
             ),
             annotations=_RO_EXTERNAL,
         )
         async def models_search_resolve(
-            action: Literal["search", "resolve"],
+            action: Literal["search", "resolve", "resolve_batch", "search_hf_files"],
             query: str | None = None,
             url: str | None = None,
+            urls: list[str] | None = None,
+            items: list[dict[str, Any]] | None = None,
+            repo_id: str | None = None,
+            repo_ids: list[str] | None = None,
+            filenames: list[str] | None = None,
+            revision: str = "main",
+            repo_type: Literal["models", "datasets"] = "models",
             model_type: str | None = None,
             include_nsfw: bool = True,
             creator: str | None = None,
             source: Literal["all", "civitai", "huggingface"] | None = None,
             limit: int = 20,
+            max_files_per_url: int | None = None,
         ) -> CallToolResult:
             try:
                 def _work(c: StudioClient) -> dict[str, Any]:
@@ -1487,6 +1562,28 @@ def create_mcp_server(
                             creator=creator,
                             source=source,
                             model_type=model_type,
+                            limit=limit,
+                        )
+                    if action == "resolve_batch":
+                        if not urls and not items:
+                            raise StudioClientError("resolve_batch 操作需要提供 urls 或 items", code="CLI_INPUT")
+                        return c.resolve_model_urls_batch(
+                            urls=urls,
+                            items=items,
+                            model_type=model_type,
+                            max_files_per_url=max_files_per_url,
+                        )
+                    if action == "search_hf_files":
+                        if not (repo_id and repo_id.strip()) and not repo_ids:
+                            raise StudioClientError("search_hf_files 操作需要提供 repo_id 或 repo_ids", code="CLI_INPUT")
+                        return c.search_hf_files(
+                            repo_id=repo_id,
+                            repo_ids=repo_ids,
+                            query=query or "",
+                            filenames=filenames,
+                            model_type=model_type,
+                            revision=revision,
+                            repo_type=repo_type,
                             limit=limit,
                         )
                     if not url:
@@ -1509,6 +1606,7 @@ def create_mcp_server(
             model_ids: list[str] | None = None,
             all_active: bool = False,
             wait_seconds: float | None = None,
+            full: bool = False,
             ctx: Context | None = None,
         ) -> CallToolResult:
             try:
@@ -1534,14 +1632,16 @@ def create_mcp_server(
                             }
                         raise StudioClientError("请提供至少一个 model_ids，或设 all_active=True", code="CLI_INPUT")
                     try:
-                        return c.wait_library_models(targets, timeout=timeout, on_progress=on_progress)
+                        res = c.wait_library_models(targets, timeout=timeout, on_progress=on_progress)
+                        return summarize_models_wait_output(res, full=full)
                     except StudioClientError as exc:
                         if exc.code == "WAIT_TIMEOUT":
+                            latest = summarize_models_wait_output(exc.detail, full=full)
                             return {
                                 "timed_out": True,
                                 "still_running": True,
                                 "model_ids": targets,
-                                "latest": exc.detail,
+                                "latest": latest,
                                 "resume_hint": f"Models are still ingesting; call models_wait(model_ids={targets!r}) to resume.",
                             }
                         raise
@@ -1661,6 +1761,7 @@ def create_mcp_server(
             no_prepare: bool = False,
             wait: bool = False,
             wait_seconds: float | None = None,
+            full: bool = False,
             ctx: Context | None = None,
         ) -> CallToolResult:
             try:
@@ -1752,20 +1853,21 @@ def create_mcp_server(
                             "failed": sum(1 for r in results if not r.get("ok")),
                         },
                         "model_ids": wait_ids,
-                        "results": results,
+                        "results": [summarize_model_ingest_item(r, full=full) for r in results],
                     }
                     if wait and wait_ids:
                         try:
-                            out["wait"] = c.wait_library_models(
+                            waited = c.wait_library_models(
                                 wait_ids,
                                 timeout=timeout,
                                 on_progress=_make_progress_callback(ctx, "models-ingest"),
                             )
+                            out["wait"] = summarize_models_wait_output(waited, full=full)
                         except StudioClientError as exc:
                             if exc.code == "WAIT_TIMEOUT":
                                 out["timed_out"] = True
                                 out["still_running"] = True
-                                out["latest"] = exc.detail
+                                out["latest"] = summarize_models_wait_output(exc.detail, full=full)
                                 out["resume_hint"] = f"Call models_wait(model_ids={wait_ids!r}) to resume."
                             else:
                                 raise
@@ -1795,7 +1897,9 @@ def create_mcp_server(
             version: str = "1.0.0",
             title: str | None = None,
             gpu: str = "L4",
+            param_preset: Literal["standard", "full"] = "standard",
             out_path: str | None = None,
+            full: bool = False,
         ) -> CallToolResult:
             try:
                 def _work(c: StudioClient) -> dict[str, Any]:
@@ -1804,6 +1908,7 @@ def create_mcp_server(
                         "api_graph": graph,
                         "from_native": from_native,
                         "version": version,
+                        "param_preset": param_preset,
                     }
                     if object_info is not None:
                         payload["object_info"] = object_info
@@ -1818,11 +1923,14 @@ def create_mcp_server(
                     if gpu:
                         payload["compute_spec"] = gpu_spec(gpu)
                     result = c.scaffold_workflow(payload)
+                    compact_report = summarize_scaffold_report(result.get("report"), full=full)
                     if out_path and isinstance(result.get("draft"), dict):
                         dest = Path(out_path)
                         dest.parent.mkdir(parents=True, exist_ok=True)
                         dest.write_text(json.dumps(result["draft"], ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-                        return {"saved_to": str(dest.resolve()), "report": result.get("report")}
+                        return {"saved_to": str(dest.resolve()), "report": compact_report}
+                    if not full and isinstance(result, dict):
+                        return {**result, "report": compact_report}
                     return result
 
                 return _ok(await _run(_work))
@@ -1958,6 +2066,7 @@ def create_mcp_server(
                         requested_instance_id=target_instance_id,
                         retain_after_smoke=retain_after_smoke,
                         preserve_original_images=preserve_original_images,
+                        max_allocation_attempts=max_attempts,
                         idempotency_key=idempotency_key,
                     )
                     if not wait:
@@ -1978,6 +2087,7 @@ def create_mcp_server(
                                 if isinstance(exc.detail, dict) and isinstance(exc.detail.get("job"), dict)
                                 else (exc.detail if isinstance(exc.detail, dict) else job)
                             )
+                            ma_part = f", max_attempts={max_attempts}" if max_attempts is not None else ""
                             return (
                                 {
                                     "job": summarize_job_detail(latest),
@@ -1987,7 +2097,7 @@ def create_mcp_server(
                                     "effective_wait_seconds": timeout,
                                     "resume_hint": (
                                         f"Smoke job is still running; DO NOT re-submit. "
-                                        f"Call job_status(job_id={job['id']!r}, wait=True) to resume."
+                                        f"Call job_status(job_id={job['id']!r}, wait=True{ma_part}) to resume."
                                     ),
                                 },
                                 [],
@@ -2223,15 +2333,22 @@ def create_mcp_server(
                     except StudioClientError as exc:
                         if exc.code == "WAIT_TIMEOUT":
                             pid = (exc.detail or {}).get("prompt_id") if isinstance(exc.detail, dict) else None
+                            hint = (
+                                f"Creation API test is still running; call job_status(job_id={pid!r}, wait=True) to resume."
+                                if pid
+                                else (
+                                    "Creation API test is still running; check job_list(active_only=True) "
+                                    "and resume with job_status()."
+                                )
+                            )
                             return (
                                 {
                                     "prompt_id": pid,
+                                    "job_id": pid,
                                     "timed_out": True,
                                     "still_running": True,
-                                    "resume_hint": (
-                                        "Creation API test is still running; check job_list(active_only=True) "
-                                        "and resume with job_status()."
-                                    ),
+                                    "effective_wait_seconds": timeout,
+                                    "resume_hint": hint,
                                 },
                                 [],
                             )

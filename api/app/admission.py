@@ -556,6 +556,7 @@ def _admit_job(
                 "snapshot": snapshot, "params": params,
                 "resolved_seed": params.get("seed"),
                 "max_runtime_minutes": policy["max_runtime_minutes"],
+                **({"max_allocation_attempts": policy["max_allocation_attempts"]} if policy.get("max_allocation_attempts") is not None else {}),
                 **_job_estimate(repo, user["id"], workflow, policy, cfg, params)}
     # A worker cannot observe a queued record without its immutable snapshot.
     replace_target = (
@@ -596,6 +597,7 @@ def _admit_job(
             "resolved_seed": params.get("seed"),
             "atelier_project_id": project.get("atelier_project_id"),
             "max_runtime_minutes": policy["max_runtime_minutes"],
+            **({"max_allocation_attempts": policy["max_allocation_attempts"]} if policy.get("max_allocation_attempts") is not None else {}),
             **_job_estimate(repo, user["id"], workflow, policy, cfg, params),
         }
         if isinstance(extra_job_fields, dict):

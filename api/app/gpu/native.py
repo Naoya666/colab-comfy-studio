@@ -928,11 +928,16 @@ def _admit_locked(
     job, _ = repo.create_job(owner, raw, key)
     now_admit = time.time()
     new_hard_deadline = now_admit + timeouts["max_runtime_minutes"] * 60
+    raw_max_attempts = body.get("max_allocation_attempts")
+    if raw_max_attempts is not None and (type(raw_max_attempts) is not int or not (1 <= raw_max_attempts <= 60)):
+        raise APIError("NATIVE_INPUT", "max_allocation_attempts 必须为 1–60 的整数", 422)
     policy = {"provider": "colab", "lifecycle": "retain", "account_id": account, "native_connection_mode": mode,
               **({"account_selection_strategy": account_strategy} if account is None and account_strategy else {}),
+              **({"max_allocation_attempts": raw_max_attempts} if raw_max_attempts is not None else {}),
               **timeouts, **storage}
     patch = {
         **({"native_api_key_id": api_key_id} if api_key_id else {}),
+        **({"max_allocation_attempts": raw_max_attempts} if raw_max_attempts is not None else {}),
         "instance_pool": "native",
         "native_request_hash": digest(body), "project_id": project, "provider": "colab",
         "account_id": account, "requested_account_id": account,

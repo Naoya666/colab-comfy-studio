@@ -804,6 +804,10 @@ def real_smoke(
     preserve_original = body.get("preserve_original_images")
     if preserve_original is not None and not isinstance(preserve_original, bool):
         raise APIError("VALIDATION_ERROR", "preserve_original_images 必须为布尔值")
+    max_allocation_attempts = body.get("max_allocation_attempts")
+    if max_allocation_attempts is not None:
+        if type(max_allocation_attempts) is not int or not (1 <= max_allocation_attempts <= 60):
+            raise APIError("VALIDATION_ERROR", "max_allocation_attempts 必须为 1–60 的整数")
     cfg = GpuConfig.from_env()
     runtime = _runtime_cap(row)
     raw = {
@@ -818,6 +822,7 @@ def real_smoke(
         "retain_after_smoke": retain_after_smoke,
         "requested_instance_id": requested_instance_id,
         **({"preserve_original_images": preserve_original} if preserve_original is not None else {}),
+        **({"max_allocation_attempts": max_allocation_attempts} if max_allocation_attempts is not None else {}),
         "execution_policy": {
             "provider": "colab",
             "account_id": account_id,
@@ -826,6 +831,7 @@ def real_smoke(
             "retain_idle_minutes": 10 if retain_after_smoke else 0,
             "max_runtime_minutes": runtime,
             "idle_grace_minutes": 0,
+            **({"max_allocation_attempts": max_allocation_attempts} if max_allocation_attempts is not None else {}),
         },
     }
     previous = next(
@@ -972,6 +978,7 @@ def real_smoke(
                     "requested_spec": chosen_spec,
                     "initial_requested_spec": chosen_spec,
                     "max_runtime_minutes": runtime,
+                    **({"max_allocation_attempts": max_allocation_attempts} if max_allocation_attempts is not None else {}),
                     "estimated_units": shown,
                     "unit_rate": rate,
                     "workflow_smoke": True,

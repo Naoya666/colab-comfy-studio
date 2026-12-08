@@ -61,6 +61,7 @@ def public_job(job):
         "simulated_units",
         "unit_rate",
         "max_runtime_minutes",
+        "max_allocation_attempts",
         "output_asset_ids",
         "cancel_requested",
         "progress",

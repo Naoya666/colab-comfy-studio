@@ -442,6 +442,91 @@ class StudioClient:
             body["model_type"] = model_type
         return self.request_json("POST", "/api/gpu/model-library/resolve", json_body=body)
 
+    def resolve_model_urls_batch(
+        self,
+        *,
+        urls: list[str] | None = None,
+        items: list[dict[str, Any]] | None = None,
+        model_type: str | None = None,
+        max_files_per_url: int | None = None,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {}
+        if urls:
+            body["urls"] = list(urls)
+        if items:
+            body["items"] = list(items)
+        if model_type:
+            body["model_type"] = model_type
+        if max_files_per_url is not None:
+            body["max_files_per_url"] = int(max_files_per_url)
+        try:
+            return self.request_json("POST", "/api/gpu/model-library/resolve-batch", json_body=body)
+        except StudioClientError as exc:
+            if exc.status_code not in {404, 405}:
+                raise
+        # Graceful client-side fallback when talking to an older Studio server.
+        specs: list[dict[str, Any]] = []
+        for entry in items or []:
+            if isinstance(entry, dict) and entry.get("url"):
+                specs.append(
+                    {
+                        "url": str(entry["url"]).strip(),
+                        "model_type": entry.get("model_type") or entry.get("type") or model_type,
+                    }
+                )
+        for u in urls or []:
+            if isinstance(u, str) and u.strip():
+                specs.append({"url": u.strip(), "model_type": model_type})
+        if not specs:
+            raise StudioClientError("请提供 urls 或 items 数组", code="CLI_INPUT")
+        file_cap = max(1, min(int(max_files_per_url), 200)) if max_files_per_url is not None else 50
+        results: list[dict[str, Any]] = []
+        for spec in specs:
+            try:
+                res = self.resolve_model_url(spec["url"], model_type=spec.get("model_type"))
+                files = res.get("files") if isinstance(res, dict) and isinstance(res.get("files"), list) else []
+                results.append(
+                    {
+                        "url": spec["url"],
+                        "ok": True,
+                        "file_count": len(files),
+                        "truncated": len(files) > file_cap,
+                        "files": files[:file_cap],
+                    }
+                )
+            except StudioClientError as item_exc:
+                results.append({"url": spec["url"], "ok": False, "error": item_exc.message, "code": item_exc.code})
+        ok_cnt = sum(1 for r in results if r.get("ok"))
+        return {"summary": {"total": len(results), "ok": ok_cnt, "failed": len(results) - ok_cnt}, "results": results}
+
+    def search_hf_files(
+        self,
+        *,
+        repo_id: str | None = None,
+        repo_ids: list[str] | None = None,
+        query: str = "",
+        filenames: list[str] | None = None,
+        model_type: str | None = None,
+        revision: str = "main",
+        repo_type: str = "models",
+        limit: int = 50,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {
+            "query": query or "",
+            "revision": revision or "main",
+            "repo_type": repo_type or "models",
+            "limit": int(limit),
+        }
+        if repo_ids:
+            body["repo_ids"] = list(repo_ids)
+        elif repo_id:
+            body["repo_id"] = repo_id
+        if filenames:
+            body["filenames"] = list(filenames)
+        if model_type:
+            body["model_type"] = model_type
+        return self.request_json("POST", "/api/gpu/model-library/search-hf-files", json_body=body)
+
     def add_library_model(self, payload: dict[str, Any]) -> dict[str, Any]:
         return self.request_json("POST", "/api/gpu/model-library", json_body=payload)
 
@@ -1241,6 +1326,7 @@ class StudioClient:
         requested_instance_id: str | None = None,
         retain_after_smoke: bool = False,
         preserve_original_images: bool | None = None,
+        max_allocation_attempts: int | None = None,
         idempotency_key: str | None = None,
     ) -> dict[str, Any]:
         body: dict[str, Any] = {
@@ -1259,6 +1345,8 @@ class StudioClient:
             body["retain_after_smoke"] = True
         if preserve_original_images is not None:
             body["preserve_original_images"] = bool(preserve_original_images)
+        if max_allocation_attempts is not None:
+            body["max_allocation_attempts"] = int(max_allocation_attempts)
         return self.request_json(
             "POST",
             f"/api/gpu/workflows/{workflow_id}/real-smoke",
