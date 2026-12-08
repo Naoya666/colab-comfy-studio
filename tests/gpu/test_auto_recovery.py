@@ -20,7 +20,7 @@ from app.gpu.colab import (
     GoogleColabProvider,
 )
 from app.gpu.compute import GpuConfig
-from app.gpu.instances import POOL_CREATION, POOL_EPHEMERAL, POOL_NATIVE
+from app.gpu.instances import POOL_CPU_TRANSFER, POOL_NATIVE, POOL_REVERSE
 from app.gpu.native_models import DiskSpaceError, LocalModels
 from app.gpu.native_runtime import WATCHDOG
 from app.gpu.repository import Repository
@@ -205,56 +205,6 @@ def _seed_drive(repo, owner, account_id):
     })
 
 
-def _seed_published_workflow(repo: Repository, owner: str = "owner-1", wf_id: str = "wf-1", key: str = "txt2img", version: int = 1) -> dict:
-    if not any(m.get("model_id") == "flux-dev" for m in repo.list("models", owner)):
-        repo.create(
-            "models",
-            owner,
-            {"model_id": "flux-dev", "display_name": "Flux Dev", "enabled": True, "is_mock": False},
-            record_id="model-flux-dev",
-        )
-    return repo.create(
-        "workflows",
-        owner,
-        {
-            "workflow_key": key,
-            "workflow_version": version,
-            "model_id": "flux-dev",
-            "state": "published",
-            "active": True,
-            "review_approved": True,
-            "smoke_test_kind": "real",
-            "sha256": "a" * 64,
-            "workflow_sha256": "a" * 64,
-            "manifest": {
-                "schema_version": "1",
-                "model_id": "flux-dev",
-                "workflow_key": key,
-                "workflow_version": version,
-                "title": "Test Workflow",
-                "compute_spec": SPEC_L4,
-                "parameters": {
-                    "filename_prefix": {
-                        "type": "string",
-                        "default": "out",
-                        "binding": {"node": "1", "input": "filename_prefix"},
-                    }
-                },
-                "weight_files": [],
-            },
-            "api_graph": {"1": {"class_type": "SaveImage", "inputs": {"filename_prefix": "out"}}},
-            "object_info": {
-                "SaveImage": {
-                    "input": {"required": {"filename_prefix": ["STRING", {"default": "out"}]}},
-                    "output": [],
-                    "output_node": True,
-                }
-            },
-        },
-        record_id=wf_id,
-    )
-
-
 def _seed_project(repo: Repository, owner: str = "owner-1", project_id: str = "proj-1") -> dict:
     return repo.store.create("projects", owner, {"title": "测试项目"}, record_id=project_id)
 
@@ -286,7 +236,7 @@ def _seed_running_instance(
     hard = hard_deadline_at if hard_deadline_at is not None else now + 3600.0
     idle = idle_deadline_at if idle_deadline_at is not None else now + 1800.0
     is_native = pool == POOL_NATIVE
-    is_ephemeral = pool == POOL_EPHEMERAL
+    is_cpu_transfer = pool == POOL_CPU_TRANSFER
 
     job_payload = {
         "provider": "colab",
@@ -300,14 +250,13 @@ def _seed_running_instance(
         "workflow_version": 1 if not is_native else None,
         "workflow_version_id": "wf-1" if not is_native else None,
         "model_id": "flux-dev" if not is_native else "native-comfy",
-        "creation_fingerprint": "fp-abc" if pool == POOL_CREATION else None,
         "max_runtime_minutes": 60,
         "deadline_epoch": hard,
         "hard_deadline_at": hard,
         "attempt_number": 1,
         "snapshot": {
             "native_comfy": is_native,
-            "system_smoke": is_ephemeral,
+            "model_transfer": is_cpu_transfer,
             "workflow_sha256": "a" * 64,
             "manifest": {"compute_spec": spec, "weight_files": [], "comfy_commit": "deadbeef"},
         },
@@ -430,7 +379,7 @@ def _configure_native_mock(monkeypatch, *, mock_sync: bool = True):
 # 1. Default-off safety (GPU_AUTO_RECOVERY_ENABLED=0)
 # ---------------------------------------------------------------------------
 
-def test_default_disabled_zero_side_effects_native_and_creation(tmp_path, monkeypatch):
+def test_default_disabled_zero_side_effects_native_and_reverse(tmp_path, monkeypatch):
     monkeypatch.setenv("GPU_REAL_ENABLED", "1")
     monkeypatch.setenv("GPU_AUTO_RECOVERY_ENABLED", "0")
     repo = _make_repo(tmp_path)
@@ -439,20 +388,19 @@ def test_default_disabled_zero_side_effects_native_and_creation(tmp_path, monkey
     _seed_account(repo)
 
     _, inst_native, lease_native = _seed_running_instance(repo, clock, pool=POOL_NATIVE)
-    _, inst_cre, lease_cre = _seed_running_instance(
-        repo, clock, pool=POOL_CREATION, retention_mode="smart",
-        creation_runtime={"workflow_key": "txt2img", "workflow_version": 1, "process": "p1"},
+    _, inst_rev, lease_rev = _seed_running_instance(
+        repo, clock, pool=POOL_REVERSE, retention_mode="smart",
     )
     provider = MockColab(inspect_map={
         lease_native["runtime_id"]: {"deleted": True, "missing": True},
-        lease_cre["runtime_id"]: {"deleted": True, "missing": True},
+        lease_rev["runtime_id"]: {"deleted": True, "missing": True},
     })
     sched = Scheduler(repo, provider_factory=lambda job: provider, executor_factory=lambda job: MockExecutor(), clock=clock)
     res = sched.watchdog()
 
     assert res["recovered"] >= 2
     assert repo.get("instances", inst_native["id"], "owner-1")["state"] == "deleted"
-    assert repo.get("instances", inst_cre["id"], "owner-1")["state"] == "deleted"
+    assert repo.get("instances", inst_rev["id"], "owner-1")["state"] == "deleted"
     # Zero recovery plans created when disabled by default
     assert recovery.list_plans(repo, "owner-1") == []
 
@@ -492,7 +440,7 @@ def test_l0_active_keepalive_tfe_only_and_ws_not_touched(tmp_path, monkeypatch):
 
     # Now verify watchdog triggers keepalive_active_lease every 60s for active Colab leases.
     _, _, lease = _seed_running_instance(
-        repo, clock, pool=POOL_CREATION, instance_state="busy", lease_state="active", job_state="running",
+        repo, clock, pool=POOL_REVERSE, instance_state="busy", lease_state="active", job_state="running",
         retention_mode="smart",
     )
     mock_prov = MockColab(inspect_map={lease["runtime_id"]: {"ready": True, "deleted": False, "state": "RUNNING"}})
@@ -684,90 +632,6 @@ def test_l1_native_watchdog_comfy_and_rclone_rules(tmp_path, monkeypatch):
     assert any(cmd[0] == "rclone" for cmd in launches)
 
 
-def test_l2_creation_in_vm_retry_and_idle_process_probe(tmp_path, monkeypatch):
-    monkeypatch.setenv("GPU_REAL_ENABLED", "1")
-    monkeypatch.setenv("GPU_IN_VM_SELF_HEAL", "1")
-    monkeypatch.setenv("GPU_AUTO_RECOVERY_ENABLED", "0")
-    repo = _make_repo(tmp_path)
-    clock = FakeClock()
-    _seed_project(repo)
-    _seed_account(repo)
-
-    # Part 1: Running creation smart job fails with gpu_worker_exited while VM present -> retries once in-VM
-    job, inst, lease = _seed_running_instance(
-        repo, clock, pool=POOL_CREATION, instance_state="busy", lease_state="active", job_state="loading",
-        retention_mode="smart",
-        creation_runtime={"workflow_key": "txt2img", "workflow_version": 1, "process": "pid-99", "fingerprint": "fp-abc"},
-    )
-    job = repo.prepare_execution(job["id"], "owner-1", lease["id"], clock())
-    job = repo.transition_job(job["id"], "owner-1", "running", "started", {}, clock())
-    old_execution_id = job["execution_id"]
-    provider = MockColab(inspect_map={lease["runtime_id"]: {"ready": True, "deleted": False, "state": "RUNNING"}})
-    executor = MockExecutor(poll_plan=[
-        {"state": "failed", "execution_id": old_execution_id, "error_code": "gpu_worker_exited", "message": "worker crashed"},
-    ])
-    sched = Scheduler(repo, provider_factory=lambda j: provider, executor_factory=lambda j: executor, clock=clock)
-    updated = sched._run(repo.get("jobs", job["id"], "owner-1"))
-    assert updated["state"] == "loading"
-    assert updated["auto_retry_count"] == 1
-    assert len(updated["attempt_history"]) == 1
-    assert repo.get("instances", inst["id"], "owner-1")["creation_runtime"]["process"] is None
-    old_execution = repo.get("executions", old_execution_id, "owner-1")
-    assert old_execution["state"] == "failed"
-    assert old_execution["finished_at"] == clock()
-    assert old_execution["error_code"] == "gpu_worker_exited"
-    restarted = sched._load(updated)
-    assert restarted["state"] == "running"
-    assert restarted["execution_id"] != old_execution_id
-    assert repo.get("executions", old_execution_id, "owner-1")["state"] == "failed"
-
-    # Deterministic OOM must NEVER retry
-    job_oom, _, lease_oom = _seed_running_instance(
-        repo, clock, pool=POOL_CREATION, instance_state="busy", lease_state="active", job_state="running",
-        retention_mode="smart", job_extra={"execution_id": "exec-2"},
-    )
-    executor_oom = MockExecutor(poll_plan=[
-        {"state": "failed", "execution_id": "exec-2", "error_code": "gpu_worker_exited", "message": "torch.cuda.OutOfMemoryError"},
-    ])
-    sched_oom = Scheduler(repo, provider_factory=lambda j: provider, executor_factory=lambda j: executor_oom, clock=clock)
-    res_oom = sched_oom._run(repo.get("jobs", job_oom["id"], "owner-1"))
-    assert res_oom["state"] == "cleaning_up"
-    assert int(res_oom.get("auto_retry_count") or 0) == 0
-
-    # Part 2: Idle retained_idle probe -> 2 consecutive failures clears process while keeping workflow metadata
-    _, inst_idle, lease_idle = _seed_running_instance(
-        repo, clock, pool=POOL_CREATION, instance_state="retained_idle", lease_state="idle", job_state="completed",
-        retention_mode="smart",
-        creation_runtime={
-            "lease_id": None,  # patched below
-            "workflow_key": "txt2img",
-            "workflow_version": 1,
-            "fingerprint": "fp-abc",
-            "process": "pid-77",
-            "warmup_completed": False,
-            "health_checked_at": clock() - 60.0,
-        },
-    )
-    rt = {**inst_idle["creation_runtime"], "lease_id": lease_idle["id"]}
-    inst_idle = repo.update("instances", inst_idle["id"], {"creation_runtime": rt}, "owner-1")
-    exec_probe = MockExecutor(health_plan=[False, False])
-    sched_probe = Scheduler(repo, provider_factory=lambda j: provider, executor_factory=lambda j: exec_probe, clock=clock)
-    probe_job = {"id": lease_idle["owner_job_id"], "owner_id": "owner-1", "provider": "colab", "account_id": "acc-1"}
-
-    sched_probe._probe_creation_process(probe_job, inst_idle, lease_idle, observation="present")
-    after1 = repo.get("instances", inst_idle["id"], "owner-1")
-    assert after1["creation_runtime"]["process"] == "pid-77"
-    assert after1["creation_runtime"]["health_failures"] == 1
-
-    clock.advance(50)
-    sched_probe._probe_creation_process(probe_job, after1, lease_idle, observation="present")
-    after2 = repo.get("instances", inst_idle["id"], "owner-1")
-    assert after2["creation_runtime"]["process"] is None
-    assert after2["creation_runtime"]["status"] == "process_exited"
-    assert after2["creation_runtime"]["workflow_key"] == "txt2img"
-    assert after2["creation_runtime"]["fingerprint"] == "fp-abc"
-
-
 # ---------------------------------------------------------------------------
 # 4. L3 Double-Confirm & All Hard Vetoes
 # ---------------------------------------------------------------------------
@@ -824,7 +688,6 @@ def test_l3_hard_vetoes_all_rules(tmp_path, monkeypatch):
     clock = FakeClock()
     _seed_project(repo)
     _seed_account(repo)
-    _seed_published_workflow(repo)
 
     def reclaim_two_step(inst_row, lease_row, sched):
         prov_map = {lease_row["runtime_id"]: {"deleted": True, "missing": True}}
@@ -836,15 +699,14 @@ def test_l3_hard_vetoes_all_rules(tmp_path, monkeypatch):
 
     sched = Scheduler(repo, provider_factory=lambda j: MockColab(), executor_factory=lambda j: MockExecutor(), clock=clock)
 
-    # 1) Ephemeral pool -> no plan
-    _, inst_e, lease_e = _seed_running_instance(repo, clock, pool=POOL_EPHEMERAL, retention_mode="save")
+    # 1) CPU transfer pool -> no plan
+    _, inst_e, lease_e = _seed_running_instance(repo, clock, pool=POOL_CPU_TRANSFER, retention_mode="save")
     reclaim_two_step(inst_e, lease_e, sched)
     assert recovery.list_plans(repo, "owner-1") == []
 
-    # 2) Creation save & batch -> no plan
-    for lc in ("save", "batch"):
-        _, inst_c, lease_c = _seed_running_instance(repo, clock, pool=POOL_CREATION, retention_mode=lc)
-        reclaim_two_step(inst_c, lease_c, sched)
+    # 2) Non-native reverse pool -> no plan (Native-only L3 recovery)
+    _, inst_r_pool, lease_r_pool = _seed_running_instance(repo, clock, pool=POOL_REVERSE, retention_mode="smart")
+    reclaim_two_step(inst_r_pool, lease_r_pool, sched)
     assert recovery.list_plans(repo, "owner-1") == []
 
     # 3) Manual stop requested -> no plan
@@ -1032,137 +894,6 @@ def test_l3_fatal_error_aborts_immediately_and_round_timeout_exhausts(tmp_path, 
     clock.advance(125)  # exceed 120s round timeout
     recovery.tick(repo, clock=clock, scheduler=sched2, process_started_at=clock() - 100)
     assert recovery.get_plan(repo, "owner-1", gid2)["state"] == "exhausted"
-
-
-# ---------------------------------------------------------------------------
-# 7. Creation Pool Path A (Idle Warmup), Path B (Busy Atomic Takeover), & Uploading
-# ---------------------------------------------------------------------------
-
-def test_l3_creation_path_a_idle_warmup_and_separate_cu_segment(tmp_path, monkeypatch):
-    _enable_recovery(monkeypatch)
-    repo = _make_repo(tmp_path)
-    clock = FakeClock()
-    _seed_project(repo)
-    _seed_account(repo)
-    _seed_published_workflow(repo)
-
-    exact_hard = clock() + 3600.0
-    exact_idle = clock() + 1800.0
-    _, inst, lease = _seed_running_instance(
-        repo, clock, pool=POOL_CREATION, instance_state="retained_idle", lease_state="idle", job_state="completed",
-        retention_mode="smart", hard_deadline_at=exact_hard, idle_deadline_at=exact_idle,
-        creation_runtime={"workflow_id": "wf-1", "workflow_key": "txt2img", "workflow_version": 1, "fingerprint": "fp-abc", "process": "pid-1"},
-    )
-    prov = MockColab(inspect_map={lease["runtime_id"]: {"deleted": True, "missing": True}})
-    sched = Scheduler(repo, provider_factory=lambda j: prov, executor_factory=lambda j: MockExecutor(), clock=clock,
-                      config=GpuConfig(enabled=True, real_enabled=True, create_retries=0))
-
-    sched._inspect_runtime(repo.get("leases", lease["id"], "owner-1"))
-    clock.advance(6)
-    sched._inspect_runtime(repo.get("leases", lease["id"], "owner-1"))
-    gid = recovery.make_group_id(inst["id"])
-    plan = recovery.get_plan(repo, "owner-1", gid)
-    assert plan["state"] == "scheduled"
-    assert plan["creation_snapshot"]["mode"] == "warmup"
-
-    recovery.tick(repo, clock=clock, scheduler=sched, process_started_at=clock() - 100)
-    for _ in range(25):
-        if not sched.tick().get("advanced"):
-            break
-    recovery.tick(repo, clock=clock, scheduler=sched, process_started_at=clock() - 100)
-    plan = recovery.get_plan(repo, "owner-1", gid)
-    assert plan["state"] == "recovered"
-    assert plan["rounds_used"] == 1
-    succ = repo.get("instances", plan["successor_instance_id"], "owner-1")
-    assert succ["id"] != inst["id"]
-    assert succ["state"] == "retained_idle"
-    assert succ["idle_deadline_at"] == pytest.approx(exact_idle, abs=1e-3)
-    # Separate CU sessions for old and new physical instances
-    summary = ccu.usage_summary(repo, "owner-1")
-    sessions = [*(summary.get("active_sessions") or []), *(summary.get("recent_sessions") or [])]
-    assert {s["instance_id"] for s in sessions} >= {inst["id"], succ["id"]}
-    old_sess = next(s for s in sessions if s["instance_id"] == inst["id"])
-    assert old_sess["state"] in {"closed", "reconciling"}
-
-
-def test_l3_creation_path_b_atomic_takeover_history_and_retry_limit(tmp_path, monkeypatch):
-    _enable_recovery(monkeypatch, max_job_retries=1)
-    repo = _make_repo(tmp_path)
-    clock = FakeClock()
-    _seed_project(repo)
-    _seed_account(repo)
-    _seed_published_workflow(repo)
-
-    job, inst, lease = _seed_running_instance(
-        repo, clock, pool=POOL_CREATION, instance_state="busy", lease_state="active", job_state="running",
-        retention_mode="smart",
-        job_extra={"execution_id": "exec-initial", "attempt_number": 1},
-    )
-    prov = MockColab(inspect_map={lease["runtime_id"]: {"deleted": True, "missing": True}})
-    sched = Scheduler(repo, provider_factory=lambda j: prov, executor_factory=lambda j: MockExecutor(), clock=clock,
-                      config=GpuConfig(enabled=True, real_enabled=True, create_retries=0))
-
-    sched._inspect_runtime(repo.get("leases", lease["id"], "owner-1"))
-    clock.advance(6)
-    sched._inspect_runtime(repo.get("leases", lease["id"], "owner-1"))
-
-    # Immediately after TX commits: job NEVER hit terminal failed -> /history/{prompt_id} stays {}!
-    from app import creation_api
-
-    mid_job = repo.get("jobs", job["id"], "owner-1")
-    assert mid_job["state"] == "waiting_for_capacity"
-    assert mid_job["recovery_hold"] is True
-    assert mid_job["auto_retry_count"] == 1
-    assert creation_api.is_active(mid_job) is True
-    assert mid_job["attempt_number"] == 1  # NOT mutated in TX; incremented cleanly by prepare_execution!
-
-    # Release hold and run on successor VM -> attempt_number becomes 2, job completes!
-    recovery.tick(repo, clock=clock, scheduler=sched, process_started_at=clock() - 100)
-    for _ in range(25):
-        if not sched.tick().get("advanced"):
-            break
-    recovery.tick(repo, clock=clock, scheduler=sched, process_started_at=clock() - 100)
-    done_job = repo.get("jobs", job["id"], "owner-1")
-    assert done_job["state"] == "completed"
-    assert done_job["attempt_number"] == 2
-    assert done_job["instance_id"] != inst["id"]
-
-    # Now test 2nd reclaim when auto_retry_count == max_job_retries (1) -> stops retrying & fails cleanly
-    job2, inst2, lease2 = _seed_running_instance(
-        repo, clock, pool=POOL_CREATION, instance_state="busy", lease_state="active", job_state="running",
-        retention_mode="smart", job_extra={"auto_retry_count": 1},
-    )
-    prov2 = MockColab(inspect_map={lease2["runtime_id"]: {"deleted": True, "missing": True}})
-    sched2 = Scheduler(repo, provider_factory=lambda j: prov2, executor_factory=lambda j: MockExecutor(), clock=clock)
-    sched2._inspect_runtime(repo.get("leases", lease2["id"], "owner-1"))
-    clock.advance(6)
-    sched2._inspect_runtime(repo.get("leases", lease2["id"], "owner-1"))
-    failed_job = repo.get("jobs", job2["id"], "owner-1")
-    assert failed_job["state"] == "cleaning_up"
-    assert failed_job["cleanup_final_state"] == "failed"
-
-
-def test_l3_creation_uploading_with_persisted_local_outputs_not_rerun(tmp_path, monkeypatch):
-    _enable_recovery(monkeypatch)
-    repo = _make_repo(tmp_path)
-    clock = FakeClock()
-    _seed_project(repo)
-    _seed_account(repo)
-
-    job, inst, lease = _seed_running_instance(
-        repo, clock, pool=POOL_CREATION, instance_state="busy", lease_state="active", job_state="uploading",
-        retention_mode="smart",
-        job_extra={"outputs": [{"filename": "img.png", "content": "aGVsbG8=", "content_encoding": "base64"}]},
-    )
-    prov = MockColab(inspect_map={lease["runtime_id"]: {"deleted": True, "missing": True}})
-    sched = Scheduler(repo, provider_factory=lambda j: prov, executor_factory=lambda j: MockExecutor(), clock=clock)
-    sched._inspect_runtime(repo.get("leases", lease["id"], "owner-1"))
-    clock.advance(6)
-    sched._inspect_runtime(repo.get("leases", lease["id"], "owner-1"))
-
-    after = repo.get("jobs", job["id"], "owner-1")
-    assert after["state"] == "uploading"
-    assert recovery.list_plans(repo, "owner-1") == []
 
 
 # ---------------------------------------------------------------------------
@@ -1376,9 +1107,6 @@ def test_workspace_mutual_exclusion_api_and_manual_start_override(tmp_path, monk
 
 
 def test_disabling_auto_recovery_cancels_scheduled_plan_and_held_job(tmp_path, monkeypatch):
-    from app.db import utcnow
-    from app.gpu.repository import GpuBatchRow
-
     monkeypatch.setenv("GPU_AUTO_RECOVERY_ENABLED", "0")
     repo = _make_repo(tmp_path)
     clock = FakeClock()
@@ -1386,22 +1114,9 @@ def test_disabling_auto_recovery_cancels_scheduled_plan_and_held_job(tmp_path, m
     gid = "rec-disabled"
     job = repo.create("jobs", owner, {
         "state": "waiting_for_capacity", "recovery_hold": True, "retry_not_before_epoch": clock() + 120,
-        "batch_id": "batch-rec-1",
     })
-    with repo.store.db_lock(), repo.store.Session.begin() as session:
-        session.add(GpuBatchRow(
-            id="batch-rec-1",
-            owner_id=owner,
-            state="running",
-            idempotency_key="batch-rec-1",
-            body_hash="0" * 64,
-            data={"state": "running", "job_ids": [job["id"]], "finished_jobs": 0, "counts": {}},
-            version=0,
-            created_at=utcnow(),
-            updated_at=utcnow(),
-        ))
     recovery.save_plan(repo, owner, {
-        "plan_id": gid, "recovery_group_id": gid, "owner_id": owner, "pool": POOL_CREATION,
+        "plan_id": gid, "recovery_group_id": gid, "owner_id": owner, "pool": POOL_NATIVE,
         "state": "scheduled", "active_job_id": job["id"], "next_retry_at": clock() + 120,
     })
 
@@ -1416,9 +1131,6 @@ def test_disabling_auto_recovery_cancels_scheduled_plan_and_held_job(tmp_path, m
     assert job["retry_not_before_epoch"] == 0
     assert job["error_code"] == "disabled"
     assert "自动恢复已关闭" in (job.get("error_message") or "")
-    batch = repo.get("batches", "batch-rec-1", owner)
-    assert batch["state"] == "cancelled"
-    assert batch["finished_jobs"] == 1
     assert recovery.tick(repo, clock=clock) == 0
 
 
@@ -1536,67 +1248,6 @@ def test_native_model_restore_allows_healthy_long_downloads_and_converges_on_qua
     assert p3["last_error_code"] == "model_restore_timeout"
 
 
-def test_l3_reclaim_takeover_and_deferred_retry_close_prior_execution_rows(tmp_path, monkeypatch):
-    _enable_recovery(monkeypatch)
-    repo = _make_repo(tmp_path)
-    clock = FakeClock()
-    _seed_project(repo)
-    _seed_account(repo)
-    _seed_published_workflow(repo)
-
-    # Part 1: Running Creation Path B job reclaimed -> old execution row atomically closed as failed
-    job, inst, lease = _seed_running_instance(
-        repo, clock, pool=POOL_CREATION, instance_state="busy", lease_state="active", job_state="loading",
-        retention_mode="smart",
-    )
-    job = repo.prepare_execution(job["id"], "owner-1", lease["id"], clock())
-    job = repo.transition_job(job["id"], "owner-1", "running", "started", {}, clock())
-    exec1_id = job["execution_id"]
-
-    prov = MockColab(inspect_map={lease["runtime_id"]: {"deleted": True, "missing": True}})
-    sched = Scheduler(repo, provider_factory=lambda j: prov, executor_factory=lambda j: MockExecutor(), clock=clock)
-    sched._inspect_runtime(repo.get("leases", lease["id"], "owner-1"))
-    clock.advance(6)
-    sched._inspect_runtime(repo.get("leases", lease["id"], "owner-1"))
-
-    exec1 = repo.get("executions", exec1_id, "owner-1")
-    assert exec1["state"] == "failed"
-    assert exec1["finished_at"] == clock()
-    assert exec1["error_code"] == recovery.RUNTIME_MISSING
-    job_after = repo.get("jobs", job["id"], "owner-1")
-    assert job_after["state"] == "waiting_for_capacity"
-    assert job_after.get("execution_id") is None
-    assert job_after["attempt_history"][-1]["execution_id"] == exec1_id
-
-    # Part 2: maybe_defer_retry_job_after_cleanup also closes an open execution row before popping execution_id
-    gid = job_after["recovery_plan_id"]
-    plan = recovery.get_plan(repo, "owner-1", gid)
-    plan["state"] = "dispatching"
-    recovery.save_plan(repo, "owner-1", plan)
-
-    lease2 = repo.create("leases", "owner-1", {
-        "owner_job_id": job["id"], "state": "active", "provider": "colab", "account_id": ACC1,
-    })
-    repo.update("jobs", job["id"], {
-        "state": "loading", "lease_id": lease2["id"], "recovery_hold": False,
-    }, "owner-1")
-    job2 = repo.prepare_execution(job["id"], "owner-1", lease2["id"], clock())
-    exec2_id = job2["execution_id"]
-    repo.update("leases", lease2["id"], {"state": "deleted"}, "owner-1")
-    job2 = repo.update("jobs", job["id"], {
-        "state": "cleaning_up", "error_code": "gpu_allocation_failed", "error_message": "transient error",
-    }, "owner-1")
-
-    deferred = recovery.maybe_defer_retry_job_after_cleanup(repo, job2, repo.get("leases", lease2["id"], "owner-1"), clock())
-    assert deferred is not None
-    assert deferred["state"] == "waiting_for_capacity"
-    assert deferred.get("execution_id") is None
-    exec2 = repo.get("executions", exec2_id, "owner-1")
-    assert exec2["state"] == "failed"
-    assert exec2["finished_at"] == clock()
-    assert exec2["error_code"] == "gpu_allocation_failed"
-
-
 # ---------------------------------------------------------------------------
 # 10. All 4 High-Risk Concurrency Interleavings (§10.1(10) A / B / C / D)
 # ---------------------------------------------------------------------------
@@ -1668,16 +1319,14 @@ def test_interleaving_a_assign_timeout_cancel_waits_for_60s_nbh_reconciliation(t
 
 def test_interleaving_b_process_restart_after_reclaim_tx_commits(tmp_path, monkeypatch):
     _enable_recovery(monkeypatch)
+    _configure_native_mock(monkeypatch)
+    monkeypatch.setattr(native, "native_proxy_healthy", lambda r, o: False)
     repo = _make_repo(tmp_path)
     clock = FakeClock()
     _seed_project(repo)
     _seed_account(repo)
-    _seed_published_workflow(repo)
 
-    job, inst, lease = _seed_running_instance(
-        repo, clock, pool=POOL_CREATION, instance_state="busy", lease_state="active", job_state="running",
-        retention_mode="smart",
-    )
+    _, inst, lease = _seed_running_instance(repo, clock, pool=POOL_NATIVE)
     prov1 = MockColab(inspect_map={lease["runtime_id"]: {"deleted": True, "missing": True}})
     sched1 = Scheduler(repo, provider_factory=lambda j: prov1, executor_factory=lambda j: MockExecutor(), clock=clock)
     sched1._inspect_runtime(repo.get("leases", lease["id"], "owner-1"))
@@ -1696,15 +1345,15 @@ def test_interleaving_b_process_restart_after_reclaim_tx_commits(tmp_path, monke
     )
     gid = recovery.make_group_id(inst["id"])
     assert recovery.get_plan(repo2, "owner-1", gid)["state"] == "scheduled"
-    assert repo2.get("jobs", job["id"], "owner-1")["state"] == "waiting_for_capacity"
 
     recovery.tick(repo2, clock=clock, scheduler=sched2, process_started_at=clock() - 100)
     for _ in range(25):
         if not sched2.tick().get("advanced"):
             break
     recovery.tick(repo2, clock=clock, scheduler=sched2, process_started_at=clock() - 100)
-    assert repo2.get("jobs", job["id"], "owner-1")["state"] == "completed"
-    assert recovery.get_plan(repo2, "owner-1", gid)["state"] == "recovered"
+    plan = recovery.get_plan(repo2, "owner-1", gid)
+    assert plan["state"] == "recovered"
+    assert plan["successor_instance_id"] != inst["id"]
 
 
 def test_interleaving_c_old_deleted_lease_shares_owner_job_id(tmp_path, monkeypatch):
@@ -1715,8 +1364,8 @@ def test_interleaving_c_old_deleted_lease_shares_owner_job_id(tmp_path, monkeypa
     _seed_account(repo)
 
     job, _, old_lease = _seed_running_instance(
-        repo, clock, pool=POOL_CREATION, instance_state="deleted", lease_state="deleted", job_state="waiting_for_capacity",
-        retention_mode="smart",
+        repo, clock, pool=POOL_NATIVE, instance_state="deleted", lease_state="deleted", job_state="waiting_for_capacity",
+        retention_mode="retain",
         job_extra={"instance_id": None, "lease_id": None, "attempt_id": "att-new-2", "attempt_number": 1},
     )
     # Force job back to no lease_id/instance_id while old_lease still has owner_job_id == job["id"] and state == "deleted"

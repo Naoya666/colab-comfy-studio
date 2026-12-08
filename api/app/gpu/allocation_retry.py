@@ -23,7 +23,7 @@ from app.db import utcnow
 from .colab import _HIGH_MEM_ONLY_ACCELERATORS
 from .compute import GpuConfig
 from .cu_guard import CuGuardService
-from .instances import POOL_CREATION, POOL_EPHEMERAL, POOL_NATIVE, job_pool
+from .instances import POOL_NATIVE, POOL_REVERSE, job_pool
 from .rates import dynamic_rate_map, length_factor, minute_rate, mode_param
 from .rates import estimate as estimate_units
 from .repository import GpuAccountRow, GpuCredentialRow, GpuEventRow, GpuExecutionRow, GpuJobRow, GpuLeaseRow
@@ -304,10 +304,7 @@ def is_retry_eligible_job(job: Mapping[str, Any]) -> bool:
     if job.get("allocation_confirmed_ready") is True:
         return False
     pool = job_pool(job)
-    if pool == POOL_EPHEMERAL:
-        if not is_smoke_job(job):
-            return False
-    elif pool not in {POOL_NATIVE, POOL_CREATION}:
+    if pool not in {POOL_NATIVE, POOL_REVERSE}:
         return False
     if is_reverse_job(job):
         req = job.get("reverse_request") if isinstance(job.get("reverse_request"), Mapping) else {}
@@ -430,13 +427,6 @@ def build_candidate_specs(
             if initial is not None and compare_specs(candidate, initial, order_table) != "higher":
                 continue
             if reverse_models and not check_reverse_models_compute_eligibility(reverse_models, {"key": candidate})[0]:
-                continue
-        elif pool == POOL_CREATION and manifest:
-            if is_below_workflow_default(manifest, candidate, order_table):
-                continue
-            try:
-                check_requirements(dict(manifest), {"key": candidate})
-            except ValueError:
                 continue
         candidates.append(candidate)
     return candidates

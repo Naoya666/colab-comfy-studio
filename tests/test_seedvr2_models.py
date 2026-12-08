@@ -10,7 +10,7 @@ from types import SimpleNamespace
 
 import httpx
 import pytest
-from app import creation_api, native_api
+from app import native_api
 from app.db import Store
 from app.gpu import model_dependencies as deps
 from app.gpu import model_sources, native_models, native_runtime, runtime_worker
@@ -514,19 +514,6 @@ def test_native_local_persistence_creation_and_api_modes(tmp_path, monkeypatch):
         "SEEDVR2/seedvr2_ema_7b_Q4_K_M.gguf",
         "SEEDVR2/ema_vae_fp16.safetensors",
     ]
-
-    params, reason = creation_api.match_version(workflow["api_graph"], workflow)
-    assert reason is None and params == {"prompt": "upscale"}
-    tampered = {
-        "1": {"class_type": "SeedVR2LoadDiTModel", "inputs": {"model": "other.gguf"}},
-        "2": {"class_type": "SeedVR2LoadVAEModel", "inputs": {"model": "ema_vae_fp16.safetensors"}},
-        "3": {"class_type": "CLIPTextEncode", "inputs": {"text": "upscale"}},
-    }
-    _, bad_reason = creation_api.match_version(tampered, workflow)
-    assert bad_reason is not None
-
-    inventory = creation_api.model_inventory([workflow])
-    assert inventory["SEEDVR2"] == {"seedvr2_ema_7b_Q4_K_M.gguf", "ema_vae_fp16.safetensors"}
 
 
 @pytest.mark.parametrize("registered_key", [None, "seedvr2", "SEEDVR2"])

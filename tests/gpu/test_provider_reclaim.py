@@ -80,7 +80,7 @@ def test_studio_watchdog_only_keeps_smart_colab_leases_alive(runtime):
     repo = runtime
     repo.update("leases", "lease", {"native_comfy": False, "native_ready": False}, "owner")
     repo.update("jobs", "job", {"snapshot": {}, "execution_policy": {"lifecycle": "smart"}}, "owner")
-    repo.update("instances", "instance", {"instance_pool": "creation", "retention_mode": "smart", "idle_deadline_at": 1500}, "owner")
+    repo.update("instances", "instance", {"instance_pool": "reverse", "retention_mode": "smart", "idle_deadline_at": 1500}, "owner")
     deadline = repo.get("leases", "lease")["deadline_epoch"]
     heartbeats = []
 
@@ -368,8 +368,8 @@ def test_cu_fuse_respects_current_creation_job_and_cancels_only_for_balance_floo
 
     repo = runtime
     repo.update("leases", "lease", {"native_ready": False, "native_comfy": False, "state": "active"}, "owner")
-    repo.update("instances", "instance", {"state": "busy", "current_job_id": "job"}, "owner")
-    repo.update("jobs", "job", {"state": "running", "execution_started_at": 900, "snapshot": {},
+    repo.update("instances", "instance", {"instance_pool": "reverse", "state": "busy", "current_job_id": "job"}, "owner")
+    repo.update("jobs", "job", {"instance_pool": "reverse", "state": "running", "execution_started_at": 900, "snapshot": {},
                                 "execution_policy": {"lifecycle": "smart"}}, "owner")
     provider = ControlPlane({"ready": True, "deleted": False})
     provider.inspect = lambda _: {"ready": True, "deleted": False}

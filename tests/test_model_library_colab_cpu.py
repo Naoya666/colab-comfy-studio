@@ -16,7 +16,7 @@ from app.gpu import model_transfer_worker as worker_mod
 from app.gpu.accounts import AccountService
 from app.gpu.colab import ColabError, GoogleColabProvider
 from app.gpu.cu_guard import CuGuardService
-from app.gpu.instances import POOL_CREATION
+from app.gpu.instances import POOL_NATIVE
 from app.gpu.mcp import (
     MCPError,
     MCPGPUExecutor,
@@ -35,7 +35,7 @@ from app.gpu.model_transfer_colab import (
     get_active_transfer_instance,
     resolve_transfer_mode,
 )
-from app.gpu.prep import PREP_SPEC_KEY
+from app.gpu.specs import CPU_TRANSFER_SPEC_KEY as PREP_SPEC_KEY
 from app.gpu.repository import Repository
 from app.gpu.scheduler import Scheduler
 from app.main import app
@@ -342,7 +342,7 @@ def test_colab_cpu_prepare_reuse_dedup_and_2min_idle_watchdog_reap(env):
     repo.create(
         "instances",
         owner,
-        {"state": "busy", "account_id": "acc-busy", "provider": "colab", "instance_pool": POOL_CREATION, "runtime_deleted": False},
+        {"state": "busy", "account_id": "acc-busy", "provider": "colab", "instance_pool": POOL_NATIVE, "runtime_deleted": False},
     )
 
     now = [10_000.0]

@@ -30,7 +30,7 @@ ccs config set --set-base-url "https://your-studio.example.com" --set-token "you
 # 2. 验证连接
 ccs status
 
-# 3. 启动本地 stdio MCP Server（默认 generate 档位 13 工具；admin + all 为 35 工具）
+# 3. 启动本地 stdio MCP Server（默认 generate 档位 10 工具；admin + all 为 28 工具）
 ccs-mcp --profile admin --toolsets all
 ```
 
@@ -49,6 +49,6 @@ ccs-mcp --profile admin --toolsets all
 
 ## MCP 环境变量与响应防截断护栏
 
-- `STUDIO_MCP_MAX_WAIT_SECONDS`：单次等待上限（默认 `300` 秒；长耗时工具如 `models_ingest`/`models_wait`/`workflow_smoke`/`job_status`/`native_start`/`native_prep`/`creation_test` 默认等待 `180` 秒，普通工具默认 `90` 秒，期间每 5 秒发送 MCP 进度心跳）。
-- `STUDIO_MCP_MAX_RESPONSE_BYTES`：MCP 工具统一响应字节预算（默认 `12000` 字节，设为 `0` 关闭）。MCP 默认输出紧凑 JSON，列表工具（`workflow_list` / `models_list` / `job_list` / `instance_list` / `native_workflows_read`）内置分页与关键词过滤；任何工具响应超预算时会自动将完整 JSON 落盘至 `~/.cache/colab-comfy-studio/mcp-outputs/`（权限 `0600`，自动保留最近 50 份），并返回带 `_payload_guard` 元信息与 `full_output_path` 的合法精简 JSON，彻底避免宿主盲截断。
+- `STUDIO_MCP_MAX_WAIT_SECONDS`：单次等待上限（默认 `300` 秒；长耗时工具如 `models_ingest`/`models_wait`/`job_status`/`native_start`/`native_prep` 默认等待 `180` 秒，普通工具默认 `90` 秒，期间每 5 秒发送 MCP 进度心跳）。
+- `STUDIO_MCP_MAX_RESPONSE_BYTES`：MCP 工具统一响应字节预算（默认 `12000` 字节，设为 `0` 关闭）。MCP 默认输出紧凑 JSON，列表工具（`models_list` / `job_list` / `instance_list` / `native_workflows_read`）内置分页与关键词过滤；任何工具响应超预算时会自动将完整 JSON 落盘至 `~/.cache/colab-comfy-studio/mcp-outputs/`（权限 `0600`，自动保留最近 50 份），并返回带 `_payload_guard` 元信息与 `full_output_path` 的合法精简 JSON，彻底避免宿主盲截断。
 - `STUDIO_MCP_PRETTY_JSON=1`：可选开启缩进格式化 JSON 输出（默认紧凑输出以节省上下文）。

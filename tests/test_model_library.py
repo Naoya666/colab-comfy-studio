@@ -18,7 +18,6 @@ from app.gpu.model_sources import (
     public_addresses,
     validate_controlled_upscale_source,
 )
-from app.gpu.registry import Registry
 from app.gpu.repository import Repository
 from app.gpu.runtime_worker import _restore_weights
 from cryptography.fernet import Fernet
@@ -160,22 +159,6 @@ def test_type_and_architecture_binding_guards():
         deps.bind(d, {"id":"m","model_type":"checkpoints","architecture":"unknown"})
     with pytest.raises(ModelError, match="类型"):
         deps.bind(d, {"id":"m","model_type":"vae","architecture":"SDXL"})
-
-
-def test_filename_match_is_candidate_even_if_unique(repo):
-    lib = ModelLibrary(repo,"owner")
-    m = model(lib)
-    w = workflow(repo)
-    record = lib.dependency_record(w["id"])
-    d = record["dependencies"][0]
-    assert d["model_id"] is None and d["candidates"] == [m["id"]]
-    assert not record["models_ready"]
-    lib.bind(w["id"],d["id"],m["id"],confirm_unknown=True)
-    assert len(lib.references(m["id"])) == 1
-    with pytest.raises(ModelError, match="引用"):
-        lib.delete(m["id"])
-    lib.delete(m["id"],confirm_references=True)
-    assert lib.dependency_record(w["id"])["dependencies"][0]["model_id"] is None
 
 
 def test_encrypted_source_credentials_never_in_status(repo):
@@ -323,14 +306,6 @@ def test_runtime_mapping_copies_original_and_blocks_unreviewed_replacements():
         deps.runtime_copy(snapshot,[dep],[{**m,"sha256":"0"*64}])
 
 
-def test_png_import_preserves_original_and_adds_scan(repo):
-    visual={"nodes":[{"id":1,"type":"VAELoader","widgets_values":["v.safetensors"]}]}
-    row=Registry(repo).import_workflow("owner",{"workflow_key":"png", "image_extraction":{"workflow":visual}})
-    assert row["image_extraction"]["workflow"] == visual and row["api_graph"] == {}
-    assert row["model_dependency_scan"][0]["reference"] == "v.safetensors"
-    assert row["state"] == "draft" and not row["smoke_test_passed"]
-
-
 def test_nested_multi_lora_and_explicit_metadata_hints():
     graph={"1":{"class_type":"Power Lora Loader (rgthree)","inputs":{
         "lora_1":{"on":True,"lora":"style.safetensors","strength":0.8},
@@ -359,15 +334,6 @@ def test_disabling_lora_changes_only_runtime_graph():
     result=deps.runtime_copy(snapshot,[d],[])
     assert snapshot["bound_graph"]["1"]["inputs"]["strength_model"] == 1
     assert result["bound_graph"]["1"]["inputs"]["strength_model"] == 0
-
-
-def test_library_model_registration_has_real_source_identity_not_fake_hf_revision(repo):
-    lib=ModelLibrary(repo,"owner")
-    m=model(lib,source="drive",drive_file_id="existing-file-123456")
-    lib.update(m["id"],state="ready",sha256=HASH,size=len(DATA))
-    family=lib.register_workflow_model(m["id"],{"model_key":"custom-sdxl","license":"user-reviewed","resource_profile":{"vram_gb":12}})
-    assert family["source_kind"] == "drive" and family["revision"] is None
-    assert not family["enabled"] and not family["review_approved"]
 
 
 def test_storage_account_is_owned_and_cannot_move_existing_catalog(repo):
@@ -426,20 +392,6 @@ def test_alternate_runtime_selection_requires_previously_approved_identity():
     mapped=deps.runtime_copy(snapshot,[dep],[model],approved={('1','ckpt_name'):{HASH}})
     assert mapped['manifest']['weight_files'][0]['sha256'] == HASH
     assert snapshot['manifest']['weight_files'][0]['sha256'] == old
-
-
-def test_approved_alternates_require_matching_graph_pins_and_real_accepted_smoke(repo,monkeypatch):
-    from app import review_routes
-    m=repo.create('models','owner',{'model_id':'family'})
-    w=workflow(repo,model_id=m['model_id'],manifest={'dependencies':{'comfyui_commit':'a'*40,'custom_nodes':[],'weight_files':[{'target':'checkpoints/base.safetensors','sha256':HASH}]}})
-    job=repo.create('jobs','owner',{'state':'completed','provider':'colab','smoke_accepted':True,'acceptance_state':'accepted'})
-    repo.create('workflows','owner',{**{k:v for k,v in w.items() if k not in {'id','owner_id','created_at','updated_at'}},
-                         'workflow_version':2,'state':'published','review_approved':True,'smoke_test_kind':'real','smoke_job_id':job['id']})
-    monkeypatch.setattr(review_routes,'_job_matches_any_smoke',lambda *args:True)
-    assert deps.approved_alternates(repo,'owner',w) == {('1','ckpt_name'):{HASH}}
-    incompatible=copy.deepcopy(w)
-    incompatible['api_graph']['1']['class_type']='UnreviewedLoader'
-    assert deps.approved_alternates(repo,'owner',incompatible) == {}
 
 
 def test_drive_import_uses_native_sha_without_staging_large_file(repo,monkeypatch):
@@ -813,29 +765,6 @@ def test_hf_dataset_and_model_end_to_end_download_and_prepare_dependencies(repo)
     assert any(h == "huggingface.co" and p.startswith("/datasets/") and a == "Bearer hf-secret" for h, p, a in calls)
     assert all(a is None for h, _, a in calls if h == "cdn.hf.example")
 
-    # prepare_dependencies preserves datasets prefix when weight specifies repo_type
-    other_hash = "e" * 64
-    wf = repo.create("workflows", "owner", {
-        "workflow_key": "ds-dep",
-        "workflow_version": 1,
-        "manifest": {"weight_files": [{
-            "repo_type": "datasets",
-            "repo_id": "ACCC1380/Anima_Lora_Collection",
-            "revision": commit,
-            "filename": "upload/ds_alias.safetensors",
-            "target": "loras/ds_alias.safetensors",
-            "sha256": other_hash,
-            "size": len(DATA),
-        }]},
-        "api_graph": {"1": {"class_type": "LoraLoader", "inputs": {"lora_name": "ds_alias.safetensors", "strength_model": 1, "strength_clip": 1}}},
-        "state": "draft",
-    })
-    prep = lib.prepare_dependencies(wf["id"])
-    assert len(prep["tasks"]) == 1
-    dep_model = lib.get(prep["tasks"][0]["model_id"])
-    assert dep_model["download_url"] == f"https://huggingface.co/datasets/ACCC1380/Anima_Lora_Collection/resolve/{commit}/upload/ds_alias.safetensors"
-    assert dep_model["source_identity"]["repo_type"] == "datasets"
-
     # Existing models workflow remains unaffected (no /datasets/ prefix, no repo_type key)
     [m_candidate] = lib.resolve({"url": "https://huggingface.co/org/model-repo/blob/main/weights/base.safetensors"})
     m_saved = lib.add({**m_candidate, "model_type": "checkpoints"})
@@ -1184,9 +1113,6 @@ def test_inspect_workflow_supports_fallbacks_metadata_and_unknown_type_matching(
     assert clue_dep["model_type"] == "unknown"
     assert clue_dep["status"] == "needs_confirmation"
     assert same_name_model["id"] in clue_dep["candidates"]
-
-    # Does not create any workflow draft in repository.
-    assert repo.list("workflows", "owner") == []
 
 
 def test_search_with_warnings_tolerates_single_upstream_failure():

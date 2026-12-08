@@ -109,8 +109,8 @@ test('App code-splits non-initial routes, NativeComfyPage isolates timer, and CS
 
   assert.match(app, /lazy\(\(\) => import\('\.\/pages\/ModelLibraryPage'\)/);
   assert.match(app, /lazy\(\(\) => import\('\.\/pages\/NativeComfyPage'\)/);
+  assert.match(app, /lazy\(\(\) => import\('\.\/pages\/PromptToolsPage'\)/);
   assert.match(app, /lazy\(\(\) => import\('\.\/components\/GalleryViewer'\)/);
-  assert.match(app, /window\.setTimeout\(\(\) => \{\s*writeWorkflowDraft/);
   assert.match(nativePage, /const NativeStageTimelines = memo\(/);
   assert.match(css, /\.tile\s*\{[^}]*content-visibility:\s*auto/);
   assert.doesNotMatch(css, /\.tileType\s*\{[^}]*backdrop-filter:/);

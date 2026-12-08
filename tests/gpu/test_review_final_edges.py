@@ -123,11 +123,12 @@ def test_handoff_is_blocked_by_admission_lock():
     repo = Repository(Store("sqlite:///:memory:"))
     body = {
         "project_id": "p",
+        "compatibility_signature": "sig",
         "snapshot": {"manifest": {"mock": True}},
         "execution_policy": {"provider": "mock"},
     }
-    repo.create_batch("owner", [body, body], "handoff-lock", {"mode": "batch"})
-    first, following = sorted(repo.list("jobs", "owner"), key=lambda row: row["queue_order"])
+    first, _ = repo.create_job("owner", body, "handoff-lock-1")
+    following, _ = repo.create_job("owner", body, "handoff-lock-2")
     lease = repo.create(
         "leases",
         "owner",

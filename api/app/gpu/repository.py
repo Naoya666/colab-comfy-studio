@@ -14,24 +14,7 @@ from sqlalchemy.orm import Mapped, mapped_column
 from app import db as db_module
 from app.db import Base, CommonMixin, Store, utc_isoformat, utcnow
 
-from .manifest import digest
-
-
-class GpuModelRow(CommonMixin, Base):
-    __tablename__ = "gpu_models"
-
-
-class GpuWorkflowRow(CommonMixin, Base):
-    __tablename__ = "gpu_workflows"
-    workflow_key: Mapped[str] = mapped_column(String(255), nullable=False)
-    # Stored as text so both legacy integer versions and semver versions have
-    # one database identity.  _row converts digit-only legacy values back to int.
-    workflow_version: Mapped[str] = mapped_column(String(64), nullable=False)
-    __table_args__ = (
-        UniqueConstraint(
-            "owner_id", "workflow_key", "workflow_version", name="uq_gpu_workflows_owner_key_version"
-        ),
-    )
+from .hashing import digest
 
 
 class GpuJobRow(CommonMixin, Base):
@@ -41,13 +24,6 @@ class GpuJobRow(CommonMixin, Base):
     idempotency_key: Mapped[str] = mapped_column(String(255), nullable=False)
     body_hash: Mapped[str] = mapped_column(String(64), nullable=False)
     __table_args__ = (UniqueConstraint("owner_id", "idempotency_key", name="uq_gpu_jobs_owner_idempotency"),)
-
-
-class GpuBatchRow(CommonMixin, Base):
-    __tablename__ = "gpu_batches"
-    idempotency_key: Mapped[str] = mapped_column(String(255), nullable=False)
-    body_hash: Mapped[str] = mapped_column(String(64), nullable=False)
-    __table_args__ = (UniqueConstraint("owner_id", "idempotency_key", name="uq_gpu_batches_owner_key"),)
 
 
 class GpuExecutionRow(CommonMixin, Base):
@@ -64,10 +40,6 @@ class GpuLeaseRow(CommonMixin, Base):
 
 class GpuEventRow(CommonMixin, Base):
     __tablename__ = "gpu_events"
-
-
-class GpuPresetRow(CommonMixin, Base):
-    __tablename__ = "gpu_presets"
 
 
 class GpuUsageRow(CommonMixin, Base):
@@ -133,17 +105,13 @@ class GpuOperationRow(CommonMixin, Base):
 
 
 _GPU_MODELS = {
-    "batches": GpuBatchRow,
     "executions": GpuExecutionRow,
-    "models": GpuModelRow,
     "model_library": ModelLibraryRow,
     "model_downloads": ModelDownloadRow,
     "model_dependencies": ModelDependencyRow,
-    "workflows": GpuWorkflowRow,
     "jobs": GpuJobRow,
     "leases": GpuLeaseRow,
     "events": GpuEventRow,
-    "presets": GpuPresetRow,
     "usage": GpuUsageRow,
     "ccu_ledger": GpuCcuLedgerRow,
     "files": GpuFileRow,
@@ -219,21 +187,6 @@ def _initialize_schema(store: Store) -> None:
                 # Older databases need explicit migrations. Inspect this connection
                 # so reflection cannot request a second checkout from the pool.
                 inspector = inspect(connection)
-                columns = {column["name"] for column in inspector.get_columns("gpu_workflows")}
-                if "workflow_key" not in columns:
-                    connection.execute(
-                        text("ALTER TABLE gpu_workflows ADD COLUMN workflow_key VARCHAR(255)")
-                    )
-                if "workflow_version" not in columns:
-                    connection.execute(
-                        text("ALTER TABLE gpu_workflows ADD COLUMN workflow_version VARCHAR(64)")
-                    )
-                if store.engine.dialect.name in {"sqlite", "postgresql"}:
-                    connection.execute(
-                        text(
-                            "CREATE UNIQUE INDEX IF NOT EXISTS uq_gpu_workflows_owner_key_version ON gpu_workflows (owner_id, workflow_key, workflow_version)"
-                        )
-                    )
                 for table, column_specs in {
                     "gpu_jobs": {"account_id": "VARCHAR(64)", "instance_id": "VARCHAR(64)"},
                     "gpu_executions": {"account_id": "VARCHAR(64)", "instance_id": "VARCHAR(64)"},
@@ -353,12 +306,6 @@ class Repository:
                 value = getattr(row, field)
                 if value is not None:
                     result[field] = value
-        if isinstance(row, GpuWorkflowRow):
-            workflow_version = row.workflow_version
-            if isinstance(workflow_version, str) and workflow_version.isdigit():
-                workflow_version = int(workflow_version)
-            result["workflow_key"] = row.workflow_key
-            result["workflow_version"] = workflow_version
         if row.state is not None:
             result["state"] = row.state
         if row.version:
@@ -373,21 +320,6 @@ class Repository:
         payload = copy.deepcopy(dict(data))
         rid = record_id or str(uuid.uuid4())
         effective_project = project_id if project_id is not None else payload.get("project_id")
-        workflow_key = workflow_version = None
-        if kind == "workflows":
-            workflow_key = payload.get("workflow_key")
-            workflow_version = payload.get("workflow_version")
-            if not isinstance(workflow_key, str) or not workflow_key:
-                raise ValueError("workflow_key必填")
-            if not (
-                (
-                    isinstance(workflow_version, int)
-                    and not isinstance(workflow_version, bool)
-                    and workflow_version > 0
-                )
-                or (isinstance(workflow_version, str) and workflow_version)
-            ):
-                raise ValueError("workflow_version格式无效")
         if kind == "files" and effective_project is None:
             storage_key = payload.get("storage_key")
             parts = storage_key.split("/") if isinstance(storage_key, str) else []
@@ -407,8 +339,6 @@ class Repository:
         for field in ("account_id", "instance_id", "current_job_id", "local_date"):
             if hasattr(model, field) and field in payload:
                 kwargs[field] = payload[field]
-        if model is GpuWorkflowRow:
-            kwargs.update(workflow_key=workflow_key, workflow_version=str(workflow_version))
         if model is GpuJobRow:
             key = payload.get("idempotency_key") or f"__direct__:{rid}"
             kwargs.update(
@@ -431,8 +361,6 @@ class Repository:
             stmt = select(model).where(model.id == id)
             if owner_id is not None:
                 stmt = stmt.where(model.owner_id == owner_id)
-            if kind == "workflows":
-                stmt = stmt.where(model.state.is_distinct_from("deleted"))
             return self._row(session.scalar(stmt))
 
     def list(self, kind, owner_id=None, project_id=None, *, include_deleted=False):
@@ -443,8 +371,6 @@ class Repository:
                 stmt = stmt.where(model.owner_id == owner_id)
             if project_id is not None:
                 stmt = stmt.where(model.project_id == project_id)
-            if kind == "workflows" and not include_deleted:
-                stmt = stmt.where(model.state.is_distinct_from("deleted"))
             return [self._row(row) for row in session.scalars(stmt).all()]
 
     def list_by_states(
@@ -492,20 +418,6 @@ class Repository:
         with self.store.db_lock(), self.store.Session() as session:
             stmt = select(model).where(model.owner_id == owner_id, model.idempotency_key == key)
             return self._row(session.scalar(stmt))
-
-    def get_workflow(self, owner_id: str, workflow_key: str, workflow_version, *, include_deleted: bool = False) -> dict | None:
-        with self.store.db_lock(), self.store.Session() as session:
-            stmt = select(GpuWorkflowRow).where(
-                GpuWorkflowRow.owner_id == owner_id,
-                GpuWorkflowRow.workflow_key == workflow_key,
-                GpuWorkflowRow.workflow_version == str(workflow_version),
-            )
-            if not include_deleted:
-                stmt = stmt.where(GpuWorkflowRow.state.is_distinct_from("deleted"))
-            row = self._row(session.scalar(stmt))
-            if row is not None and row.get("workflow_version") == workflow_version:
-                return row
-            return None
 
     def _json_field_expr(self, model, field: str):
         if self.store.engine.dialect.name == "sqlite":
@@ -634,21 +546,6 @@ class Repository:
             rows = session.scalars(select(model.owner_id).where(model.owner_id.is_not(None)).distinct()).all()
             return {str(owner) for owner in rows if owner}
 
-    def delete_workflow(self, owner_id, workflow_id):
-        with self.store.db_lock(), self.store.Session.begin() as session:
-            if self.store.engine.dialect.name == "sqlite":
-                session.execute(text("BEGIN IMMEDIATE"))
-            row = session.scalar(select(GpuWorkflowRow).where(
-                GpuWorkflowRow.id == workflow_id, GpuWorkflowRow.owner_id == owner_id,
-            ).with_for_update())
-            if row is None:
-                raise KeyError(workflow_id)
-            if row.state != "deleted":
-                row.state = "deleted"
-                row.data = {**(row.data or {}), "state": "deleted", "active": False}
-                row.version += 1
-                row.updated_at = utcnow()
-
     def record_gpu_diagnostics(self, job, diagnostics):
         """Save worker-measured devices on the running job, its lease and instance."""
         from .diagnostics import gpu_diagnostics
@@ -693,13 +590,9 @@ class Repository:
             stmt = select(model).where(model.id == id)
             if owner_id is not None:
                 stmt = stmt.where(model.owner_id == owner_id)
-            if kind == "workflows":
-                stmt = stmt.where(model.state.is_distinct_from("deleted"))
             row = session.scalar(stmt.with_for_update())
             if row is None:
                 raise KeyError(id)
-            if kind == "workflows" and row.state == "published" and set(patch) - {"active"}:
-                raise ValueError("已发布workflow版本不可覆写")
             changes = copy.deepcopy(dict(patch))
             row.data = {**(row.data or {}), **changes}
             for field in ("account_id", "instance_id", "current_job_id", "local_date"):
@@ -709,23 +602,8 @@ class Repository:
                 row.state = changes["state"]
             if "project_id" in changes:
                 row.project_id = changes["project_id"]
-            if kind == "workflows":
-                if "workflow_key" in changes:
-                    if not isinstance(changes["workflow_key"], str) or not changes["workflow_key"]:
-                        raise ValueError("workflow_key格式无效")
-                    row.workflow_key = changes["workflow_key"]
-                if "workflow_version" in changes:
-                    value = changes["workflow_version"]
-                    if not (
-                        (isinstance(value, int) and not isinstance(value, bool) and value > 0)
-                        or (isinstance(value, str) and value)
-                    ):
-                        raise ValueError("workflow_version格式无效")
-                    row.workflow_version = str(value)
             row.version += 1
             row.updated_at = utcnow()
-            if kind=='jobs' and row.data.get('batch_id'):
-                self._refresh_batch(session,row.data['batch_id'],row.owner_id)
             session.flush()
             return self._row(row)
 
@@ -751,14 +629,6 @@ class Repository:
             ).with_for_update())
             if asset is None:
                 raise KeyError(asset_id)
-            presets = session.scalars(select(GpuPresetRow).where(
-                GpuPresetRow.owner_id == owner_id,
-                GpuPresetRow.data["cover_asset_id"].as_string() == asset_id,
-            ).with_for_update())
-            for preset in presets:
-                preset.data = {**preset.data, "cover_asset_id": None}
-                preset.updated_at = utcnow()
-                preset.version += 1
             session.delete(asset)
 
     def create_job(self, owner_id, body, idempotency_key, *, admitted=None, record_id=None, before_insert=None, request_hash=None):
@@ -828,111 +698,6 @@ class Repository:
                     raise
                 time.sleep(0.02 * (attempt + 1))
         raise RuntimeError("GPU job创建未完成")
-
-    def create_batch(self, owner_id, jobs, idempotency_key, policy, request_body=None, *, before_insert=None):
-        for attempt in range(8):
-            try:
-                return self._create_batch_once(owner_id, jobs, idempotency_key, policy, request_body, before_insert)
-            except IntegrityError:
-                if attempt==7:
-                    raise ValueError('batch creation contention; retry')
-            except OperationalError as exc:
-                if 'locked' not in str(exc).lower() or attempt==7:
-                    raise
-            time.sleep(0.02*(attempt+1))
-
-    def _refresh_batch(self, session, batch_id, owner_id):
-        session.flush()
-        batch=session.get(GpuBatchRow,batch_id)
-        if not batch or batch.owner_id!=owner_id:
-            return
-        prev_state = batch.state
-        jobs=list(session.scalars(select(GpuJobRow).where(
-            GpuJobRow.owner_id==owner_id,GpuJobRow.id.in_(batch.data.get('job_ids',[])))))
-        counts={state:sum(job.state==state for job in jobs) for state in ('completed','failed','cancelled')}
-        finished=sum(counts.values())
-        if jobs and finished==len(jobs):
-            state=next((name for name,count in counts.items() if count==len(jobs)),'partial')
-        else:
-            state='running' if any(job.state!='queued' for job in jobs) else 'queued'
-        batch.state=state
-        batch.data={**batch.data,'state':state,'finished_jobs':finished,'counts':counts}
-        batch.version+=1
-        batch.updated_at=utcnow()
-        if state in {'completed', 'partial', 'failed', 'cancelled'} and prev_state not in {'completed', 'partial', 'failed', 'cancelled'}:
-            from app import telegram_notify
-
-            wf_key = next(((j.data or {}).get('workflow_key') for j in jobs if (j.data or {}).get('workflow_key')), None)
-            elapsed = None
-            if batch.created_at is not None:
-                created = batch.created_at
-                now_dt = utcnow()
-                if created.tzinfo is None:
-                    now_dt = now_dt.replace(tzinfo=None)
-                elapsed = max(0.0, (now_dt - created).total_seconds())
-            telegram_notify.notify_batch_summary_in_tx(
-                session,
-                owner_id,
-                batch_id=batch.id,
-                batch_state=state,
-                total=len(jobs),
-                counts=counts,
-                project_id=batch.project_id,
-                workflow_key=wf_key,
-                elapsed_seconds=elapsed,
-            )
-
-    def _create_batch_once(self, owner_id, jobs, idempotency_key, policy, request_body=None, before_insert=None):
-        if not isinstance(jobs, list) or not 1 <= len(jobs) <= 100:
-            raise ValueError("batch requires 1..100 jobs")
-        if not isinstance(idempotency_key, str) or not 1 <= len(idempotency_key) <= 200:
-            raise ValueError("invalid idempotency key")
-        if policy.get("mode", "save") not in {"save", "smart", "batch"}:
-            raise ValueError("invalid lifecycle mode")
-        body_hash = digest(request_body if request_body is not None else {"jobs": jobs, "policy": policy})
-        with self.store.db_lock(), self.store.Session.begin() as session:
-            self.store.begin_immediate(session)
-            existing = session.scalar(select(GpuBatchRow).where(
-                GpuBatchRow.owner_id == owner_id, GpuBatchRow.idempotency_key == idempotency_key))
-            if existing:
-                if existing.body_hash != body_hash:
-                    raise ValueError("batch idempotency conflict")
-                return self._row(existing), False
-            if before_insert is not None:
-                before_insert(session)
-            batch_id = str(uuid.uuid4())
-            payload = {"policy_snapshot": copy.deepcopy(policy), "total_jobs": len(jobs),
-                       "finished_jobs": 0, "mode": policy.get("mode", "save"), "job_ids": [],
-                       "request_key":idempotency_key,"request_hash":body_hash}
-            for index, job in enumerate(jobs):
-                job_id = str(uuid.uuid4())
-                data = copy.deepcopy(job)
-                raw_jobs=(request_body or {}).get('jobs',[])
-                data['request_body']=copy.deepcopy(raw_jobs[index] if index<len(raw_jobs) else {
-                    k:v for k,v in job.items() if k in {'project_id','model_id','workflow_key','workflow_version','params','asset_ids','execution_policy','preset_id','loras','prompt_composition'}})
-                data.update(batch_id=batch_id, queue_order=index, state="queued",
-                            execution_policy={**data.get("execution_policy", {}), **policy},
-                            provider=data.get("execution_policy", {}).get("provider", "mock"))
-                if data['provider'] not in {'mock', 'colab'}:
-                    raise ValueError('batch provider is not authorized')
-                from .specs import compatibility_signature
-                data['compatibility_signature'] = compatibility_signature(
-                    data['provider'], data.get('snapshot') or {}, data.get('requested_spec'),
-                    data.get('workflow_key'), data.get('workflow_version'))
-                row = GpuJobRow(id=job_id, owner_id=owner_id, project_id=data.get('project_id'),
-                                account_id=data.get('account_id'), instance_id=data.get('instance_id'),
-                                state='queued', data=data, version=0,
-                                idempotency_key=f'batch:{batch_id}:{index}', body_hash=digest(job),
-                                created_at=utcnow(), updated_at=utcnow())
-                session.add(row)
-                payload['job_ids'].append(job_id)
-            batch = GpuBatchRow(id=batch_id, owner_id=owner_id,
-                                project_id=jobs[0].get('project_id'), state='queued', version=0,
-                                data=payload, idempotency_key=idempotency_key, body_hash=body_hash,
-                                created_at=utcnow(), updated_at=utcnow())
-            session.add(batch)
-            session.flush()
-            return self._row(batch), True
 
     def attach_idle_lease(self, owner_id, job_id, lease_id, now):
         with self.store.db_lock(), self.store.Session.begin() as session:
@@ -1767,8 +1532,6 @@ class Repository:
             session.add(GpuEventRow(id=str(uuid.uuid4()),owner_id=owner_id,
                 project_id=job.project_id,state=state,data=data,version=0,
                 created_at=utcnow(),updated_at=utcnow()))
-            if job.data.get('batch_id'):
-                self._refresh_batch(session,job.data['batch_id'],owner_id)
             session.flush()
             return self._row(job)
 

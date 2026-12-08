@@ -61,8 +61,8 @@ export function useGalleryState({
   galleryOutputs: string;
   initialRouteAssetId: string;
   pushToast: (message: string, tone?: ToastItem['tone']) => void;
-  onLoadedAgainJob: (job: GpuJob) => void;
-  onUseReference: (asset: GalleryAsset) => void;
+  onLoadedAgainJob?: (job: GpuJob) => void;
+  onUseReference?: (asset: GalleryAsset) => void;
   onUseUpscale?: (asset: GalleryAsset) => void;
   onUseReverseFile?: (file: File, label?: string) => void;
   checkReferenceWorkflowSupport?: () => ReferenceWorkflowSupport;
@@ -172,7 +172,7 @@ export function useGalleryState({
   }, [pendingRouteAssetId, gallery, projectGallery, galleryProjectFilter]);
 
   const lastLoadedKey = useRef<string | null>(null);
-  const needsGallery = tab === '作品' || (tab === '创作' && desktop) || Boolean(pendingRouteAssetId);
+  const needsGallery = tab === '作品' || tab === '提示词' || Boolean(pendingRouteAssetId);
 
   useEffect(() => {
     if (!loggedIn) {
@@ -246,7 +246,7 @@ export function useGalleryState({
     setGalleryError('');
     try {
       const job = await getGpuJob(sourceJobId);
-      onLoadedAgainJob(job);
+      onLoadedAgainJob?.(job);
       setViewer((current) => (current?.id === asset.id ? null : current));
     } catch (cause) {
       setGalleryError(`再次生成：${apiMessage(cause)}`);
@@ -364,7 +364,7 @@ export function useGalleryState({
     try {
       const imported = await importNativeOutputAsReference(asset.id, projectId);
       closeViewers();
-      onUseReference(imported);
+      onUseReference?.(imported);
     } catch (cause) {
       const msg = `导入参考素材失败：${apiMessage(cause)}`;
       setGalleryError(msg);

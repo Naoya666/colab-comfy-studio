@@ -20,7 +20,6 @@ import { ComputeSpecs } from '../components/ComputeSpecs';
 import { InstanceCenter } from '../components/InstanceCenter';
 import { RuntimeTelemetryCard } from '../components/RuntimeTelemetryCard';
 import type { GpuInstance } from '../components/AccountDirectory';
-import type { TransferFocusTarget } from '../lib/domain-transfer';
 import { Card, Segmented } from '../components/ui';
 import styles from '../gpu.module.css';
 import { cuNumber, formatDateTime, shown } from '../lib/ui-helpers';
@@ -107,7 +106,6 @@ export function ComputePage({
   onStop,
   onCheck,
   onClearSpecs,
-  onContinue,
   onOpenWorkbench,
   onOpenNative,
   onRefreshInstances,
@@ -116,8 +114,6 @@ export function ComputePage({
   specs = [],
   specsNote = '',
   error = '',
-  focusTransferTarget = null,
-  onFocusTransferHandled,
 }: {
   settings: GpuSettings | null;
   usage: GpuUsage | null;
@@ -129,7 +125,6 @@ export function ComputePage({
   onStop?: () => void;
   onCheck?: () => void;
   onClearSpecs?: () => void;
-  onContinue?: (instance: GpuInstance) => void;
   onOpenWorkbench?: (instance: GpuInstance) => void;
   onOpenNative?: () => void;
   onRefreshInstances?: () => void;
@@ -138,8 +133,6 @@ export function ComputePage({
   specs?: ComputeSpec[];
   specsNote?: string;
   error?: string;
-  focusTransferTarget?: TransferFocusTarget | null;
-  onFocusTransferHandled?: () => void;
 }) {
   const [localSubTab, setLocalSubTab] = useState<ComputeSubTab>(subTab);
   const activeSubTab = onSubTabChange ? subTab : localSubTab;
@@ -159,12 +152,6 @@ export function ComputePage({
       setLocalSubTab(next);
     }
   }
-
-  useEffect(() => {
-    if (focusTransferTarget?.instanceId && activeSubTab !== 'instances') {
-      selectSubTab('instances');
-    }
-  }, [focusTransferTarget, activeSubTab]);
 
   const realEnabled = Boolean(settings?.real_enabled) && settings?.offline_mode !== true;
   const actual = usage?.today_actual_cu;
@@ -416,12 +403,9 @@ export function ComputePage({
           <InstanceCenter
             compactHeader
             instances={instances}
-            onContinue={onContinue}
             onOpenWorkbench={onOpenWorkbench}
             onOpenNative={onOpenNative}
             onRefresh={onRefreshInstances}
-            focusTransferTarget={focusTransferTarget}
-            onFocusTransferHandled={onFocusTransferHandled}
           />
         </div>
       )}

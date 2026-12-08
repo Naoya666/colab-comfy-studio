@@ -368,11 +368,10 @@ export function TasksPanel({
     if (systemJob) {
       const wf = String(job.workflow_key || '');
       const isNative = wf === 'system/native-comfy' || wf.startsWith('system/native') || String(job.project_id || '').startsWith('native-comfy-');
-      const isSmoke = wf === 'system/cuda-smoke' || String(job.project_id || '').startsWith('system-smoke-');
-      const isTransfer = wf === 'system/domain-transfer';
+      const isTransfer = wf === 'system/model-transfer' || wf.startsWith('system/model');
       const tone = running || waiting ? 'active' : done ? 'done' : cancelled ? 'muted' : failed ? 'danger' : 'muted';
-      const Icon = isNative ? Workflow : isSmoke ? Cpu : isTransfer ? ArrowLeftRight : Terminal;
-      const badge = isNative ? '原生' : isSmoke ? '冒烟' : isTransfer ? '传输' : '系统';
+      const Icon = isNative ? Workflow : isTransfer ? ArrowLeftRight : Terminal;
+      const badge = isNative ? '原生' : isTransfer ? '传输' : '系统';
       return (
         <div className={styles.jobThumbSystem} data-tone={tone}>
           <span className={styles.jobThumbDot} aria-hidden />

@@ -78,7 +78,7 @@ import {
 } from '../lib/account-selection';
 import { AccountSelectOptions } from './AccountSelectOptions';
 import type { CuAccount } from '../lib/gpu-api';
-import { isAccountSelectable } from './RuntimeSelection';
+import { isAccountSelectable } from '../lib/instance-display';
 
 export type ReverseApplyMode = 'replace' | 'append' | 'merge';
 

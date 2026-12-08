@@ -148,14 +148,6 @@ def delete_project(project_id: str, request: Request, user=Depends(current_user)
     project = own(st, "projects", project_id, user)
     if project.get("system") is True:
         raise APIError("PROJECT_SYSTEM_PROTECTED", "系统内部项目不能手动归档删除", 409)
-    from . import creation_api
-
-    if creation_api.config(st, user["id"]).get("project_id") == project_id:
-        raise APIError(
-            "PROJECT_BOUND_BY_CREATION_API",
-            "该项目正被创作 API 绑定使用，请先到「创作 → API 设置」修改保存项目后再移除",
-            409,
-        )
     if project.get("is_default") is True:
         others = [
             row

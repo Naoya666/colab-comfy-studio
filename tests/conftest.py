@@ -63,6 +63,32 @@ def allow_ipv4_loopback(monkeypatch, offline_gate):
     monkeypatch.setattr(socket.socket, "connect", connect)
 
 
+@pytest.fixture
+def gpu_client(tmp_path, monkeypatch):
+    from cryptography.fernet import Fernet
+    from fastapi.testclient import TestClient
+
+    from app.config import settings
+    from app.db import Store
+    from app.main import app
+    from tests.studio_auth import issue_test_studio_session
+
+    st = Store("sqlite:///" + str(tmp_path / "gpu-api.db"))
+    user = st.create("users", "bootstrap", {"username": "gpu-admin", "role": "admin"})
+    project = st.create("projects", user["id"], {"title": "GPU验收项目"})
+    app.state.store = st
+    monkeypatch.setattr(settings, "data_dir", tmp_path / "media")
+    monkeypatch.setenv("GPU_REAL_ENABLED", "0")
+    monkeypatch.setenv("GPU_STORAGE", "local")
+    monkeypatch.setattr(settings, "studio_password", "test-long-login-password")
+    monkeypatch.setattr(settings, "session_secret", "test-session-private-signing-key")
+    monkeypatch.setattr(settings, "encryption_key", Fernet.generate_key().decode())
+    with TestClient(app) as c:
+        token = issue_test_studio_session(st, user["id"], "admin")
+        c.headers["Authorization"] = "Bearer " + token
+        yield c, st, user, project, {}
+
+
 def pytest_sessionfinish(session, exitstatus):
     evidence_dir = Path(os.environ.get("STUDIO_OFFLINE_EVIDENCE_DIR", "artifacts/offline-evidence"))
     target = evidence_dir / "network-audit.json"

@@ -1,7 +1,6 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
-  ArrowLeftRight,
   ArrowUpRight,
   Clock,
   Cpu,
@@ -33,12 +32,6 @@ import {
 } from '../lib/allocation-retry-copy';
 import { formatRateSourceTag } from '../lib/rate-format';
 import { normalizeGpuSpecKey } from '../lib/gpu-spec-order';
-import {
-  domainBadgeLabel,
-  findTransferableInstancesForNative,
-  instanceIdOfCard,
-  type TransferFocusTarget,
-} from '../lib/domain-transfer';
 import { WorkflowGpuSelection } from '../components/WorkflowGpuSelection';
 import { NativeModelSettings, type ModelStorage } from '../components/NativeModelSettings';
 import { NativeModelPreparation } from '../components/NativeModelPreparation';
@@ -305,15 +298,14 @@ const NativeStageTimelines = memo(function NativeStageTimelines({
     : null;
 });
 
-export function NativeComfyPage({ usage, accounts, accountsLoaded, instances, desktop, onOpenSettings, onOpenCompute, onFocusTransfer }: {
+export function NativeComfyPage({ usage, accounts, accountsLoaded, instances = [], desktop, onOpenSettings, onOpenCompute }: {
   usage: GpuUsage | null;
   accounts: GpuAccount[];
   accountsLoaded: boolean;
-  instances: GpuInstance[];
+  instances?: GpuInstance[];
   desktop: boolean;
   onOpenSettings?: () => void;
   onOpenCompute?: () => void;
-  onFocusTransfer?: (target: TransferFocusTarget) => void;
 }) {
   const initialPrefs = useMemo(() => loadNativePrefs(), []);
   const eligibleAccounts = useMemo(
@@ -489,8 +481,6 @@ export function NativeComfyPage({ usage, accounts, accountsLoaded, instances, de
   );
   const allocationRetryWaiting = Boolean(allocationRetryActive && allocationRetry?.phase === 'waiting' && allocationRetry?.next_retry_at);
   const standbyInstance = status?.standby_instance ?? null;
-  const transferringIn = status?.transferring_in ?? null;
-  const transferredOut = status?.transferred_out ?? null;
   const alignedStandbyRef = useRef<string>('');
 
   useEffect(() => {
@@ -525,14 +515,8 @@ export function NativeComfyPage({ usage, accounts, accountsLoaded, instances, de
     return () => window.clearInterval(timer);
   }, [recoveryInProgress, recoveryPlan?.next_retry_at, allocationRetryWaiting, standbyInstance?.idle_deadline_at]);
 
-  const transferableCandidates = useMemo(
-    () => findTransferableInstancesForNative(instances).filter(item =>
-      !isSsh || Boolean(item.account_id && sshEligibility?.[item.account_id]?.eligible)),
-    [instances, isSsh, sshEligibility],
-  );
-
   const nativeTransitioning = Boolean(
-    pendingStart || pendingRestart || recoveryInProgress || recoveryRestoringModels || allocationRetryActive || transferringIn
+    pendingStart || pendingRestart || recoveryInProgress || recoveryRestoringModels || allocationRetryActive
     || (status && status.state !== 'stopped' && !terminalStates.has(status.state))
     || status?.restart?.phase === 'checking' || status?.restart?.phase === 'syncing'
     || status?.restart?.phase === 'rebooting' || status?.restart?.phase === 'recovering',
@@ -861,26 +845,7 @@ export function NativeComfyPage({ usage, accounts, accountsLoaded, instances, de
         <button type="button" className="button" onClick={() => openSetupWizard(1)}>连接配置</button>
       </div>
     )}
-    {transferringIn && (
-      <div className={styles.recoveryBanner} data-tone="accent" role="status" aria-label="域转移进入原生状态">
-        <div className={styles.recoveryBannerBody}>
-          <div className={styles.recoveryBannerTitle}>
-            <Loader2 size={15} className={styles.spin} aria-hidden />
-            <strong>正在从其他域转移 GPU 至原生 ComfyUI…</strong>
-          </div>
-          <p className="muted small">
-            当前阶段：
-            {transferringIn.phase === 'cleaning'
-              ? '清理旧域环境'
-              : transferringIn.phase === 'verifying'
-                ? '校验环境纯净度'
-                : '拉起原生 ComfyUI'}
-            ，完成后将自动就绪，无需重复启动。
-          </p>
-        </div>
-      </div>
-    )}
-    {standbyInstance && !status?.ready && !transferringIn && (
+    {standbyInstance && !status?.ready && (
       <div className={styles.recoveryBanner} data-tone="warn" role="alert" aria-label="原生启动失败待命提示">
         <div className={styles.recoveryBannerBody}>
           <div className={styles.recoveryBannerTitle}>
@@ -891,47 +856,9 @@ export function NativeComfyPage({ usage, accounts, accountsLoaded, instances, de
             失败原因：{standbyInstance.error || '原生 ComfyUI 启动失败'}
           </p>
           <p className="muted small">
-            你可以直接调整下方存储或超时参数后点击「原地重试启动（复用原卡）」，或前往实例中心将该卡转移回其他域。超时未操作将自动释放。
+            你可以直接调整下方存储或超时参数后点击「原地重试启动（复用原卡）」，或前往算力页释放该实例。超时未操作将自动释放。
           </p>
         </div>
-        {onFocusTransfer && (
-          <button
-            type="button"
-            className="button secondary"
-            onClick={() => onFocusTransfer({ instanceId: standbyInstance.instance_id, targetPool: 'creation' })}
-          >
-            <ArrowLeftRight size={14} aria-hidden />
-            去实例中心转移域
-          </button>
-        )}
-      </div>
-    )}
-    {transferredOut && !status?.ready && !standbyInstance && !transferringIn && (
-      <div className={styles.recoveryBannerMuted} role="status">
-        <div className={styles.recoveryBannerBody}>
-          <strong>原原生 ComfyUI 实例已转移至{transferredOut.to_pool === 'ephemeral' ? '冒烟域' : '创作池'}</strong>
-          <p className="muted small">当前没有原生会话；如需继续使用原生 ComfyUI，可重新启动或从实例中心将空闲 GPU 转移回来。</p>
-        </div>
-      </div>
-    )}
-    {!status?.ready && !sessionDegraded && !startupPending && !restartInProgress && !recoveryInProgress && !recoveryRestoringModels && !allocationRetryActive && !standbyInstance && !transferringIn && transferableCandidates.length > 0 && onFocusTransfer && (
-      <div className={styles.recoveryBannerMuted} role="status" aria-label="其他域可转移 GPU 提示">
-        <div className={styles.recoveryBannerBody}>
-          <strong>
-            当前「{domainBadgeLabel(transferableCandidates[0])}」有空闲 {transferableCandidates[0].gpu_reported || 'GPU'} 实例可复用
-          </strong>
-          <p className="muted small">
-            如需避免重新申请 Colab GPU，可前往实例中心显式转移至原生 ComfyUI（将清理旧域环境并保留底层物理卡）。
-          </p>
-        </div>
-        <button
-          type="button"
-          className="button secondary"
-          onClick={() => onFocusTransfer({ instanceId: instanceIdOfCard(transferableCandidates[0]), targetPool: 'native' })}
-        >
-          <ArrowLeftRight size={14} aria-hidden />
-          去实例中心转移至原生 ComfyUI
-        </button>
       </div>
     )}
     {hasActiveSession && (
@@ -1396,8 +1323,8 @@ export function NativeComfyPage({ usage, accounts, accountsLoaded, instances, de
             </label>
           </div>
           <p className="muted small">参数在本次启动时生效。到期后停止接收新任务，等待生成和同步完成后释放 GPU。调整已有原生会话的参数需先停止旧实例。</p>
-          <button className="button" disabled={!!blocked || starting || startupPending || Boolean(transferringIn) || !accountsLoaded || !accountEligible || !spec || !status?.configured || !validTimeouts || !validStorage} onClick={() => void start()}>
-            {starting ? '正在提交…' : startupPending ? '正在启动…' : transferringIn ? '正在转入原生域…' : standbyInstance ? '原地重试启动（复用原卡）' : desktop || !webUiReady ? '启动 / 复用 GPU' : '启动 / 复用 GPU 并进入'}
+          <button className="button" disabled={!!blocked || starting || startupPending || !accountsLoaded || !accountEligible || !spec || !status?.configured || !validTimeouts || !validStorage} onClick={() => void start()}>
+            {starting ? '正在提交…' : startupPending ? '正在启动…' : standbyInstance ? '原地重试启动（复用原卡）' : desktop || !webUiReady ? '启动 / 复用 GPU' : '启动 / 复用 GPU 并进入'}
           </button>
           {status && !status.configured && <p className="status">请先完成{activeMode ? nativeConnectionLabel[activeMode] : '原生 ComfyUI'}连接配置。</p>}
           {!accountEligible && (nativeSpecBlockedReason || isSsh) && <p className="status" role="status">

@@ -36,10 +36,9 @@ from .cu_guard import CuGuardService
 from .google import GoogleError
 from .inputs import lock_staged_input_assets, staged_input_files
 from .instances import job_fifo_key
-from .manifest import digest
+from .hashing import digest
 from .mcp import MCPError, MCPGPUExecutor, MCPStartAborted
 from .newgpu.executor_plugins import TrustedExecutorAdapter
-from .prep import PREP_SPEC_KEY, cache_key, create_prep_job, prep_idempotency_key, prep_jobs_for
 from .scheduler_instances import SchedulerError, SchedulerInstancesMixin
 from .scheduler_reverse import SchedulerReverseMixin, borrowed_native, is_reverse
 from .scheduler_watchdog import ACTIVE_STATES, TERMINAL_STATES, SchedulerWatchdogMixin
@@ -335,89 +334,6 @@ class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin, SchedulerRevers
             for lease in self._leases_for(active_only=True)
         )
 
-    def _await_prep(self, job: dict) -> bool:
-        """A GPU job waits for its workflow's CPU cache prep; the prep job is created on the first miss.
-
-        One failed or cancelled prep stops the waiting (the job then runs uncached); it is never retried here.
-        """
-        from .instances import POOL_CREATION, instance_pool_of
-        from .node_persistence import env_flag
-
-        snapshot = job.get("snapshot") or {}
-        sha = snapshot.get("workflow_sha256")
-        weights = (snapshot.get("manifest") or {}).get("weight_files") or []
-        if (
-            self._provider_name(job) != "colab"
-            or snapshot.get("prep")
-            or snapshot.get("creation_api")
-            or snapshot.get("system_smoke")
-            or not sha
-            or not weights
-            or os.getenv("GPU_PREP", "on").strip().lower() == "off"
-        ):
-            return False
-        # When every reviewed weight is already bound to Google Drive (Model Library) and
-        # base Python dependencies are installed via fast parallel uv, CPU Prep has nothing
-        # to cache for the GPU runtime.
-        if (
-            env_flag("CREATION_SKIP_DRIVE_PREP", True)
-            and all(isinstance(w, dict) and w.get("source") == "drive" for w in weights)
-        ):
-            return False
-        # If a live creation-pool instance already has this exact workflow warm in VRAM/disk
-        # (e.g. warmed via Creation API), skip CPU prep so frontend requests can hot-reuse immediately.
-        fp = job.get("creation_fingerprint")
-        reuse_action = str((job.get("execution_policy") or {}).get("reuse_action") or job.get("reuse_action") or "auto")
-        if fp and reuse_action not in {"new", "replace"}:
-            for inst in self._list("instances", job.get("owner_id")):
-                if (
-                    instance_pool_of(inst) == POOL_CREATION
-                    and inst.get("state") in {"ready", "retained_idle", "busy"}
-                    and not inst.get("manual_stop_requested")
-                    and not inst.get("runtime_deleted")
-                    and (inst.get("creation_runtime") or {}).get("fingerprint") == fp
-                    and (inst.get("creation_runtime") or {}).get("process")
-                ):
-                    return False
-        drive_account_id = job.get("drive_account_id")
-        if not drive_account_id and job.get("account_id"):
-            from .accounts import AccountService
-
-            drive_account_id = AccountService(self.store, job["owner_id"]).resolve_drive_account_id(job["account_id"])
-        preps = prep_jobs_for(self.store, job["owner_id"], snapshot, drive_account_id=drive_account_id)
-        done = next((p for p in preps if p["state"] == "completed"), None)
-        if done:
-            if done["id"] == job.get("prep_job_id") and job.get("prep_seconds") is None:
-                # The prep ran for this job: show it as this job's first stage.
-                spent = round(sum((done.get("worker_timings") or {}).values()), 1)
-                self._update("jobs", job["id"], {"prep_seconds": spent}, job.get("owner_id"))
-            return False
-        active = next((p for p in preps if p["state"] in ACTIVE_STATES), None)
-        if active:
-            if job.get("prep_job_id") != active["id"]:
-                self._update("jobs", job["id"], {"prep_job_id": active["id"]}, job.get("owner_id"))
-            return True
-        if preps:
-            return False
-        with self.db_store.dispatch_lock() as acquired:
-            if not acquired:
-                return True
-            meta = {
-                "workflow_sha256": sha,
-                "model_id": job.get("model_id"),
-                "workflow_key": job.get("workflow_key"),
-                "workflow_version": job.get("workflow_version"),
-                "account_id": job.get("account_id") or job.get("requested_account_id"),
-                "drive_account_id": drive_account_id,
-            }
-            prep = create_prep_job(
-                self.store, job["owner_id"], job.get("project_id"), snapshot, meta,
-                prep_idempotency_key(cache_key(snapshot), drive_account_id or ""), for_job_id=job["id"],
-            )
-        self._update("jobs", job["id"], {"prep_job_id": prep["id"]}, job.get("owner_id"))
-        self._event(job, "waiting_for_capacity", "准备缓存（CPU）：为这个任务自动准备环境和模型缓存，完成后自动开始", None)
-        return True
-
     def _lease(self, job: dict) -> dict | None:
         if job.get("lease_id"):
             lease = self._get("leases", job["lease_id"], job.get("owner_id"))
@@ -572,25 +488,20 @@ class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin, SchedulerRevers
             raise SpecIneligibleError("当前无法分配所选反推算力规格")
         requested_key = requested if isinstance(requested, str) else self._spec_key(requested or {})
         snapshot = job.get("snapshot") or {}
-        smoke = snapshot.get("system_smoke") is True
-        prep = snapshot.get("prep") is True
-        # Workflow defaults and runtime overrides remain separate; never fall back to another GPU.
+        is_cpu = snapshot.get("model_transfer") is True
         reviewed_key = self._spec_key({"key": (snapshot.get("manifest") or {}).get("compute_spec")})
-        if prep:
-            requested_key = reviewed_key = self._spec_key({"key": PREP_SPEC_KEY})
+        if is_cpu:
+            from .specs import CPU_TRANSFER_SPEC_KEY
+
+            requested_key = reviewed_key = self._spec_key({"key": CPU_TRANSFER_SPEC_KEY})
         if requested_key is None:
             requested_key = reviewed_key
-        if not (smoke or snapshot.get("workflow_smoke") is True or reviewed_key is not None):
+        if requested_key is None:
             raise ComputeError("没有符合工作流runtime的GPU规格")
-        if smoke and requested_key is None:
-            raise ComputeError("system smoke必须绑定已选择的GPU规格")
         for spec in specs:
-            if spec.get("eligible") is not True or self._has_gpu(spec) == prep:
+            if spec.get("eligible") is not True or self._has_gpu(spec) == is_cpu:
                 continue
-            if requested_key is None or self._spec_key(spec) == requested_key:
-                from .specs import check_requirements
-                if not prep and not smoke:
-                    check_requirements(snapshot.get("manifest") or {}, spec)
+            if self._spec_key(spec) == requested_key:
                 return spec
         raise SpecIneligibleError("请求的 GPU 规格无申请资格或当前不可用；未切换其他 GPU：" + str(requested_key))
 
@@ -1440,14 +1351,8 @@ class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin, SchedulerRevers
         ):
             self._record_confirmed_runtime_before_delete(job, lease, self._lease_handle(lease), status)
         if status.get("ready"):
-            from .instances import POOL_CREATION, job_pool
-
             reported = status.get("runtime_spec")
             if reported and job.get("requested_spec"):
-                reused = (
-                    job_pool(job) == POOL_CREATION
-                    and job.get("selection_reason") in {"reuse_idle", "requested_instance"}
-                )
                 if is_reverse(job):
                     from .reverse_models import (
                         MODELS,
@@ -1460,17 +1365,6 @@ class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin, SchedulerRevers
                     if (spec_key(reported) != spec_key(job["requested_spec"]) or
                             not check_reverse_models_compute_eligibility(job_models, reported)[0]):
                         return self._begin_failure(job, "gpu_spec_mismatch", "实例实际规格无法执行所选反推任务")
-                elif reused:
-                    from .specs import check_requirements, gpu_spec_order_settings, is_below_workflow_default
-
-                    manifest = (job.get("snapshot") or {}).get("manifest") or {}
-                    try:
-                        check_requirements(manifest, reported)
-                        order = gpu_spec_order_settings(self.db_store, job["owner_id"])["ordered_specs"]
-                        if is_below_workflow_default(manifest, reported, order):
-                            raise ValueError("复用实例实际 GPU 规格低于工作流默认最低规格")
-                    except ValueError as exc:
-                        return self._begin_failure(job, "gpu_spec_mismatch", str(exc))
                 elif self._spec_key({"key": reported.get("key", reported)}) != self._spec_key(job["requested_spec"]):
                     return self._begin_failure(job, "gpu_spec_mismatch", "实际分配规格与请求不匹配，已停止执行并释放实例")
                 job = self._update("jobs", job["id"], {"runtime_spec_reported": reported}, job.get("owner_id"))
@@ -1629,12 +1523,6 @@ class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin, SchedulerRevers
         staging = False
         try:
             from .model_download_priority import get_model_download_priority
-            from .output_transport import (
-                E2EE,
-                ensure_execution_e2ee_keypair,
-                get_creation_output_transport,
-                should_encrypt_creation_outputs,
-            )
 
             # The Drive token is attached to an in-memory copy only; it is never persisted.
             cache = self._model_cache(job)
@@ -1648,34 +1536,8 @@ class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin, SchedulerRevers
                 if job.get("deadline_epoch") is not None
                 else lease.get("deadline_epoch"),
             }
-            if self._provider_name(job) == "colab" and should_encrypt_creation_outputs(job, E2EE):
-                transport_mode = get_creation_output_transport(self.store, job["owner_id"])
-                if transport_mode == E2EE:
-                    executor_job["output_e2ee"] = ensure_execution_e2ee_keypair(
-                        self.store, job["owner_id"], execution_id
-                    )
-            if not (job.get("snapshot") or {}).get("native_comfy"):
-                ext_sources, source_tokens = self._weight_external_context(job)
-                if ext_sources:
-                    executor_job["weight_external_sources"] = ext_sources
-                if source_tokens:
-                    executor_job["source_tokens"] = source_tokens
-            if (job.get("snapshot") or {}).get("workflow_smoke") or job.get("workflow_smoke"):
-                expected_baseline = lease.get("vm_baseline_digest")
-                if not expected_baseline and job.get("instance_id"):
-                    inst_for_base = self._get("instances", job["instance_id"], job.get("owner_id"))
-                    expected_baseline = (inst_for_base or {}).get("vm_baseline_digest")
-                if expected_baseline:
-                    executor_job["expected_baseline_digest"] = expected_baseline
-            if self._provider_name(job) == "colab" and (job.get("snapshot") or {}).get("lora_files"):
-                executor_job["lora_drive_cache"] = self._lora_cache(job, cache)
             executor = self._executor(job)
-            staging = isinstance(executor, MCPGPUExecutor) and any(staged_input_files(job.get("snapshot")))
-            if staging:
-                result = executor.start(self._lease_handle(lease), executor_job, execution_id, check_allowed=check_staged_start)
-                check_staged_start()
-            else:
-                result = executor.start(self._lease_handle(lease), executor_job, execution_id)
+            result = executor.start(self._lease_handle(lease), executor_job, execution_id)
         except Exception as exc:
             if staging:
                 current = current_loading_job()
@@ -2170,9 +2032,6 @@ class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin, SchedulerRevers
             err_code = result.get("error_code", "gpu_execution_failed")
             if timings:
                 job = self._update("jobs", job["id"], {"worker_timings": timings}, job.get("owner_id"))
-            retried = self._maybe_l2_retry_creation_job(job, lease, err_code, detail)
-            if retried is not None:
-                return retried
             return self._begin_failure(
                 job,
                 err_code,
@@ -2180,20 +2039,6 @@ class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin, SchedulerRevers
             )
         if state != "completed":
             return self._begin_failure(job, "gpu_invalid_poll", "invalid GPU poll state")
-        if 'artifacts' in result:
-            from .output_protocol import verify_output
-            try:
-                manifest=result['artifacts']
-                if not isinstance(manifest,list) or not 1 <= len(manifest) <= 100:
-                    raise ComputeError('invalid artifact manifest count')
-                if result.get('execution_id') != job.get('execution_id'):
-                    raise ComputeError('artifact execution mismatch')
-                verified=[verify_output(job,item)[0] for item in manifest]
-                return self._set_state(job,'uploading','GPU execution completed',outputs=verified,
-                                       output_bytes=sum(item['size_bytes'] for item in verified),
-                                       worker_timings=timings or {})
-            except Exception as exc:
-                return self._begin_failure(job,'gpu_output_invalid',self._safe_error(exc))
         raw_outputs = result.get("outputs")
         if not isinstance(raw_outputs, list) or not raw_outputs:
             return self._begin_failure(job, "gpu_empty_outputs", "GPU execution produced no outputs")
@@ -2227,93 +2072,6 @@ class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin, SchedulerRevers
             outputs=outputs,
             output_bytes=total,
             worker_timings=timings or {},
-        )
-
-    def _maybe_l2_retry_creation_job(self, job: dict, lease: dict, err_code: str, detail: str) -> dict | None:
-        """L2 in-VM retry for non-deterministic creation process crashes while VM is confirmed alive (§4.3(2))."""
-        from app.config import settings as app_settings
-
-        from . import recovery
-        from .instances import POOL_CREATION, job_pool
-        from .node_persistence import env_flag
-
-        if not env_flag("GPU_IN_VM_SELF_HEAL", app_settings.gpu_in_vm_self_heal):
-            return None
-        if job_pool(job) != POOL_CREATION or job.get("cancel_requested"):
-            return None
-        if self._lifecycle(job) not in {"smart", "retain"}:
-            return None
-        if not recovery.is_l2_retryable_failure(err_code, detail):
-            return None
-        cfg = recovery.RecoveryConfig.from_env()
-        retries = int(job.get("auto_retry_count") or 0)
-        if retries >= cfg.max_job_retries:
-            return None
-        now = float(self.clock())
-        deadlines = [
-            float(val)
-            for val in (
-                job.get("hard_deadline_at"),
-                job.get("deadline_epoch"),
-                job.get("task_deadline_epoch"),
-                lease.get("deadline_epoch"),
-            )
-            if val is not None
-        ]
-        if deadlines and (min(deadlines) - now) <= 120.0:
-            return None
-        # Confirm VM is genuinely still alive before retrying in-place on the same VM.
-        try:
-            provider = self._provider(job)
-            try:
-                status = provider.inspect(self._lease_handle(lease))
-            finally:
-                if isinstance(provider, GoogleColabProvider):
-                    provider.close()
-        except Exception:
-            return None
-        if self._provider_name(job) == "colab":
-            if runtime_status(status) != "present":
-                return None
-        elif status.get("deleted"):
-            return None
-
-        history = list(job.get("attempt_history") or [])
-        history.append({
-            "attempt_id": job.get("attempt_id"),
-            "attempt_number": job.get("attempt_number"),
-            "execution_id": job.get("execution_id"),
-            "instance_id": job.get("instance_id"),
-            "lease_id": lease.get("id"),
-            "ended_at": now,
-            "reason": err_code,
-            "stage": job.get("stage"),
-            "scope": "in_vm_l2",
-        })
-        if job.get("instance_id"):
-            inst = self._get("instances", job["instance_id"], job["owner_id"])
-            if inst and isinstance(inst.get("creation_runtime"), dict):
-                self._update(
-                    "instances",
-                    job["instance_id"],
-                    {"creation_runtime": {**inst["creation_runtime"], "process": None, "status": "process_exited"}},
-                    job["owner_id"],
-                )
-        next_retries = retries + 1
-        return self._set_state(
-            job,
-            "loading",
-            f"检测到同机 ComfyUI 进程异常退出（{err_code}），正在原实例内自动重启并重试（第 {next_retries}/{cfg.max_job_retries} 次）",
-            retry_execution_error=err_code,
-            execution_id=None,
-            stage=None,
-            stage_started=None,
-            error_code=None,
-            error_message=None,
-            poll_retry_count=0,
-            poll_retry_at=0,
-            attempt_history=history,
-            auto_retry_count=next_retries,
         )
 
     def _result_metadata(self, job: dict) -> dict:
@@ -2372,23 +2130,49 @@ class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin, SchedulerRevers
         result_metadata = self._result_metadata(job)
         metadata_record = None
         try:
-            if job.get('prep'):
-                for output in outputs:
-                    if 'storage' in output:
-                        from .output_protocol import read_diagnostic_report
-                        report=read_diagnostic_report(job,output)
-                    elif isinstance(output.get('metadata'),dict):
-                        report=output['metadata']
-                if not isinstance(report,dict):
-                    raise ComputeError('prep output missing verified diagnostic report')
-                outputs=[]
-                result_metadata['prep_report']=report
             for index, output in enumerate(outputs):
-                if 'storage' in output:
-                    from .output_protocol import commit_output
-                    metadata = {**result_metadata, **{k: output[k] for k in ("comfy_node", "comfy_category") if k in output}}
-                    assets.append(commit_output(self.db_store, job, output, metadata, storage=storage))
-                    continue
+                if "storage" in output:
+                    from app.config import settings as app_settings
+                    from .artifacts import LocalArtifactStore
+
+                    art_store = LocalArtifactStore(app_settings.data_dir / "assets" / "artifacts")
+                    verified, data_path = art_store.verify_manifest(output, job["owner_id"], job.get("execution_id") or "")
+                    content = data_path.read_bytes()
+                    mime = verified.get("mime") or output.get("mime") or "application/octet-stream"
+                    if mime == "application/json":
+                        # Native readiness / diagnostic report JSON: persist as asset metadata row directly.
+                        aid = verified["artifact_id"]
+                        existing = self.db_store.get("assets", aid, job["owner_id"])
+                        if existing:
+                            assets.append(existing)
+                        else:
+                            assets.append(
+                                self.db_store.create(
+                                    "assets",
+                                    job["owner_id"],
+                                    {
+                                        "id": aid,
+                                        "filename": verified["filename"],
+                                        "mime": mime,
+                                        "size_bytes": verified["size_bytes"],
+                                        "sha256": verified["sha256"],
+                                        "execution_id": job.get("execution_id"),
+                                        "gpu_job_id": job["id"],
+                                        "source_job_id": job["id"],
+                                        "storage": verified.get("storage"),
+                                        "metadata": result_metadata,
+                                    },
+                                    project_id=job.get("project_id"),
+                                    record_id=aid,
+                                )
+                            )
+                        continue
+                    output = {
+                        **output,
+                        "filename": verified.get("filename") or output.get("filename") or "output.bin",
+                        "mime": mime,
+                        "content": content,
+                    }
                 content = output.get("content", b"")
                 if output.get("content_encoding") == "base64":
                     content = base64.b64decode(content, validate=True)
@@ -2480,11 +2264,6 @@ class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin, SchedulerRevers
         }, job["owner_id"])
 
     def _finish_cleanup(self, job: dict, state: str, message: str, **patch) -> dict:
-        if job.get("execution_id") and job.get("owner_id"):
-            from .output_transport import cleanup_execution_e2ee_staging, scrub_execution_e2ee_private_key
-
-            scrub_execution_e2ee_private_key(self.store, job["owner_id"], job["execution_id"])
-            cleanup_execution_e2ee_staging(job["owner_id"], job["execution_id"])
         if state in {"completed", "cancelled"} and (
             job.get("error_code") in {"gpu_cleanup_pending", "gpu_instance_completion_pending"}
             or (state == "cancelled" and (job.get("allocation_retry") or {}).get("phase") == "cancelled")
@@ -2610,7 +2389,7 @@ class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin, SchedulerRevers
             status = "unknown"
         if status == "missing":
             from . import recovery
-            from .instances import POOL_CREATION, POOL_NATIVE, instance_pool_of
+            from .instances import POOL_NATIVE, instance_pool_of
 
             cfg = recovery.RecoveryConfig.from_env()
             pool = instance_pool_of(instance)
@@ -2621,12 +2400,8 @@ class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin, SchedulerRevers
             is_l3_candidate = (
                 cfg.enabled
                 and not instance.get("auth_lost_at")
-                and instance.get("state") != "transferring"
                 and not instance.get("native_bootstrap_failed")
-                and (
-                    pool == POOL_NATIVE
-                    or (pool == POOL_CREATION and instance.get("retention_mode") in {"smart", "retain"})
-                )
+                and pool == POOL_NATIVE
                 and not instance.get("manual_stop_requested")
                 and not instance.get("force_stop")
                 and not lease.get("force_stop")
@@ -2733,86 +2508,17 @@ class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin, SchedulerRevers
         if not (lease or {}).get("force_stop"):
             job = self._trusted_plugin_cleanup(job, lease)
         instance = self._service_instance_for_job(job)
-        from .instances import POOL_CREATION, job_pool, lease_allocation_unconfirmed
+        from .instances import lease_allocation_unconfirmed
 
         can_retain_lease = not (lease and lease_allocation_unconfirmed(
             lease.get("state"), lease, job, instance_state=(instance or {}).get("state"),
         ))
-        retention_allowed = can_retain_lease and not (instance or {}).get("manual_stop_requested")
-        if self._provider_name(job) == "colab":
-            retention_allowed = retention_allowed and not CuGuardService(self.store, self.clock).state(job["owner_id"])["soft_tripped"]
-        # Deliberate FIFO exception: a running batch hands its active lease directly to the next
-        # item in the same batch so identical-model batch jobs finish consecutively on warm VRAM.
-        if lease and retention_allowed and job.get("batch_id") and job.get("cleanup_final_state") == "completed":
-            waiting = [j for j in self._list("jobs", job["owner_id"])
-                       if j.get("batch_id") == job["batch_id"] and j["state"] not in TERMINAL_STATES
-                       and j["id"] != job["id"] and not j.get("cancel_requested")]
-            waiting.sort(key=lambda j: j.get("queue_order", 0))
-            next_job = waiting[0] if waiting else None
-            if next_job:
-                with self.db_store.dispatch_lock() as acquired:
-                    if not acquired:
-                        return job
-                    transferred=self.store.handoff_lease(job['owner_id'],job['id'],next_job['id'],lease['id'],self.clock())
-                if transferred:
-                    msg = (
-                        "Mock outputs verified; lease reused"
-                        if self._provider_name(job) == "mock"
-                        else "GPU outputs verified; lease reused"
-                    )
-                    self._event(job, "completed", msg)
-                    return self._get("jobs", job["id"], job["owner_id"])
         final_state = job.get("cleanup_final_state") or job.get("requested_outcome") or "failed"
-        if (
-            final_state == "cancelled"
-            and not is_reverse(job)
-            and lease
-            and lease.get("handle")
-            and self._provider_name(job) == "colab"
-            and job_pool(job) == POOL_CREATION
-            and self._lifecycle(job) in {"smart", "retain"}
-            and retention_allowed
-            and not lease.get("force_stop")
-            and not job.get("creation_interrupt_confirmed")
-        ):
-            if not job.get("execution_id"):
-                # Job was cancelled before any remote execution started; no prompt was queued on ComfyUI.
-                job = self._update("jobs", job["id"], {"creation_interrupt_confirmed": True}, job.get("owner_id"))
-            else:
-                interrupted = False
-                try:
-                    executor = self._executor(job)
-                    interrupt_fn = getattr(executor, "interrupt_creation_service", None)
-                    if callable(interrupt_fn):
-                        interrupted = interrupt_fn(self._lease_handle(lease), job) is True
-                except Exception:
-                    pass
-                if interrupted:
-                    job = self._update("jobs", job["id"], {"creation_interrupt_confirmed": True}, job.get("owner_id"))
-                else:
-                    # Keep the lease unavailable until the provider confirms deletion.
-                    lease = self._update("leases", lease["id"], {"force_stop": True}, job["owner_id"])
         owns_instance = bool(
             instance is None
             or instance.get("current_job_id") in {None, job["id"]}
             or job.get("lease_id") is not None
         )
-        if (
-            final_state != "completed"
-            and (job.get("transferred_native_bootstrap") or job.get("native_standby_retry"))
-            and lease
-            and lease.get("handle")
-            and not lease.get("native_ready")
-            and owns_instance
-        ):
-            from . import transfer
-
-            clean_status, job = transfer.maybe_cleanup_failed_native_bootstrap(
-                self, job, lease, instance, observation=observation
-            )
-            if clean_status in {"pending", "quarantined"}:
-                return job
-            instance = self._service_instance_for_job(job)
         if self._is_v020_job(job) and job.get("instance_id") and owns_instance:
             try:
                 job, instance = self._complete_instance(job, final_state == "completed")
@@ -2830,27 +2536,10 @@ class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin, SchedulerRevers
                         return job
                     instance = self._service_instance_for_job(job)
                     if lease and instance and instance.get("state") == "retained_idle":
-                        from .instances import POOL_EPHEMERAL
-
                         lease_patch = {"state": "idle", "current_job_id": None, "last_seen": self.clock()}
                         if instance.get("idle_deadline_at") is not None:
                             lease_patch["idle_deadline_at"] = instance["idle_deadline_at"]
-                        if instance.get("native_bootstrap_failed") is True:
-                            lease_patch.update(
-                                native_ready=False,
-                                native_draining=False,
-                                native_bootstrap_failed=True,
-                                generation_timeouts=True,
-                                deadline_epoch=instance.get("idle_deadline_at"),
-                            )
-                        elif instance.get("instance_pool") == POOL_EPHEMERAL or instance.get("ephemeral_standby") is True:
-                            lease_patch.update(
-                                generation_timeouts=True,
-                                hard_deadline_at=None,
-                                ephemeral_standby=True,
-                                deadline_epoch=instance.get("idle_deadline_at"),
-                            )
-                        elif instance.get("hard_deadline_at") is not None:
+                        if instance.get("hard_deadline_at") is not None:
                             lease_patch["deadline_epoch"] = instance["hard_deadline_at"]
                         elif lease.get("generation_timeouts") and instance.get("idle_deadline_at") is not None:
                             lease_patch["deadline_epoch"] = instance["idle_deadline_at"]
@@ -3159,13 +2848,6 @@ class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin, SchedulerRevers
                 and self.clock() >= float(job.get("reverse_queue_deadline") or float("inf"))):
             self._reverse_delete_input(job)
             return self._begin_failure(job, "reverse_stage_queue_timeout", "反推排队超过 24 小时")
-        if (
-            (job.get("domain_transfer") or (job.get("snapshot") or {}).get("domain_transfer"))
-            and state not in {"cleaning_up", "cleanup_pending"}
-        ):
-            from . import transfer
-
-            return transfer.advance_transfer_job(self, job)
         if job.get("cancel_requested") and state not in {"cleaning_up", "cleanup_pending"}:
             if self._lease(job) or job.get("instance_id"):
                 job = self._set_state(
@@ -3218,16 +2900,10 @@ class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin, SchedulerRevers
                     job, "loading", "使用已确认的原生实例",
                     task_deadline_epoch=self.clock() + self._effective_runtime(job) * 60,
                 )
-            # CPU cache preparation owns the first wait.  Do not allocate a
-            # durable/runtime instance until the prep decision is settled.
             try:
                 self._check_cu(job)
             except APIError as exc:
                 return self._begin_failure(job, exc.code, exc.message)
-            if self._await_prep(job):
-                return job if job.get("awaiting_prep") else self._update("jobs", job["id"], {"awaiting_prep": True}, job.get("owner_id"))
-            if job.get("awaiting_prep"):
-                job = self._update("jobs", job["id"], {"awaiting_prep": False}, job.get("owner_id"))
             if self._is_v020_job(job):
                 if isinstance(job.get("allocation_retry"), dict) and job["allocation_retry"].get("active"):
                     from . import allocation_retry

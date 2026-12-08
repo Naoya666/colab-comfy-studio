@@ -111,10 +111,6 @@ def main():
                         restart_tick(repo)
                     except Exception as exc:  # noqa: BLE001
                         log.warning("native restart tick failed: %s", type(exc).__name__)
-            if args.mode == "worker" and os.getenv("STUDIO_ATELIER_ENABLED", "0") == "1":
-                from .atelier_routes import auto_export_tick
-
-                auto_export_tick(store)
             if args.mode == "worker" and time.time() - last_ccu_tick >= 60:
                 if ccu_future is not None and ccu_future.done():
                     completed_ccu, ccu_future = ccu_future, None

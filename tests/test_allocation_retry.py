@@ -5,7 +5,7 @@ from __future__ import annotations
 import uuid
 
 import pytest
-from app import creation_api, native_api
+from app import native_api
 from app.common import APIError
 from app.compute_routes import router as compute_router
 from app.config import settings
@@ -385,15 +385,6 @@ def test_candidate_specs_order_and_creation_workflow_floor():
             "T4:SHAPE_STANDARD",
             "L4:SHAPE_STANDARD",
             "A100:SHAPE_STANDARD",
-        ]
-
-        # Creation: workflow default = L4_STD, user selected A100_STD -> T4_STD is below workflow default and MUST be filtered out!
-        cr_job = _make_creation_job(repo, spec=A100_STD, workflow_default=L4_STD, account_id="a1")
-        cr_specs = allocation_retry.build_candidate_specs(store, "owner", cr_job, cfg)
-        assert [f"{s['accelerator']}:{s['shape']}" for s in cr_specs] == [
-            "A100:SHAPE_STANDARD",
-            "L4:SHAPE_STANDARD",
-            "T4:SHAPE_HIGHMEM",
         ]
 
         # Empty gpu_pool: only retries selected spec
@@ -909,69 +900,6 @@ def test_ineligible_spec_on_account_skipped_without_consuming_retry_budget():
         store.engine.dispose()
 
 
-def test_creation_batch_propagates_fallback_spec_and_instant_cancel_works(monkeypatch):
-    store, repo = _make_store()
-    clock = FakeClock()
-    monkeypatch.setattr(allocation_retry.random, "uniform", lambda a, b: 0.0)
-    try:
-        _add_account(repo, "acc-a", "主号A")
-        allocation_retry.save_allocation_retry_settings(
-            store,
-            "owner",
-            {"enabled": True, "gpu_pool": [T4_STD, L4_STD], "retry_interval_seconds": 30, "max_retries": 5},
-        )
-        events: list[tuple[str, str]] = []
-        outcomes = [
-            {"error": ColabAllocationError("TUNNEL_DENIED", "NO_RUNTIMES", remote_state_unknown=False)},
-            {"ok": True},
-        ]
-        provider = ScriptedColabProvider(
-            "acc-a",
-            eligible_by_account={"acc-a": [T4_STD, L4_STD]},
-            outcomes=outcomes,
-            events=events,
-            deleted_handles=[],
-            clock=clock,
-        )
-        scheduler = Scheduler(
-            repo,
-            provider_factory=lambda job: provider,
-            executor_factory=lambda job: MockGPUExecutor(),
-            config=GpuConfig(enabled=True, real_enabled=True),
-            clock=clock,
-        )
-        j1 = _make_creation_job(
-            repo, spec=L4_STD, workflow_default=T4_STD, account_id="acc-a", batch_id="b1", queue_order=0, lifecycle="batch"
-        )
-        j2 = _make_creation_job(
-            repo, spec=L4_STD, workflow_default=T4_STD, account_id="acc-a", batch_id="b1", queue_order=1, lifecycle="batch"
-        )
-        res1 = _drive_scheduler(scheduler, repo, j1["id"], clock, stop_states={"loading", "failed"})
-        assert res1["state"] == "loading"
-        assert res1["requested_spec"]["key"] == T4_STD
-        assert res1["snapshot"]["runtime_compute_spec"] == T4_STD
-        # Sibling batch job must have stayed parked (zero parallel GPU create) and aligned to T4_STD!
-        j2_after = repo.get("jobs", j2["id"], "owner")
-        assert j2_after["state"] in {"queued", "validating", "waiting_for_capacity"}
-        assert j2_after["requested_spec"]["key"] == T4_STD
-        assert j2_after["snapshot"]["runtime_compute_spec"] == T4_STD
-        assert len(events) == 2
-
-        # Instant cancel while waiting for next retry!
-        outcomes.append({"error": ColabAllocationError("TUNNEL_DENIED", "NO_RUNTIMES", remote_state_unknown=False)})
-        j3 = _make_creation_job(repo, spec=L4_STD, workflow_default=T4_STD, account_id="acc-a", reuse_action="new")
-        res3 = _drive_scheduler(scheduler, repo, j3["id"], clock, stop_states={"waiting_for_capacity"}, max_ticks=12)
-        # Ensure we hit the post-failure waiting_for_capacity (not initial validating -> waiting)
-        while res3.get("retry_not_before_epoch") in (None, 0):
-            scheduler.tick()
-            res3 = repo.get("jobs", j3["id"], "owner")
-        cancelled = scheduler.cancel("owner", j3["id"])
-        assert cancelled["state"] == "cancelled"
-        assert cancelled["allocation_retry"]["phase"] == "cancelled"
-    finally:
-        store.engine.dispose()
-
-
 def test_excluded_jobs_never_retry_and_native_auto_account_apis(monkeypatch):
     store, repo = _make_store()
     monkeypatch.delenv("STUDIO_OFFLINE_TEST", raising=False)
@@ -989,25 +917,7 @@ def test_excluded_jobs_never_retry_and_native_auto_account_apis(monkeypatch):
             "owner",
             {"enabled": True, "gpu_pool": [T4_STD, L4_STD], "retry_interval_seconds": 30, "max_retries": 5},
         )
-        # 1) Smoke job IS eligible (fixed spec), whereas CPU prep and smoke standby reuse are excluded
-        smoke = _make_creation_job(repo, spec=L4_STD, workflow_default=T4_STD, account_id="acc-a", system_smoke=True)
-        assert allocation_retry.is_retry_eligible_job(smoke) is True
-        assert allocation_retry.build_candidate_specs(
-            store, "owner", smoke, allocation_retry.allocation_retry_settings(store, "owner")
-        ) == [L4_STD]
-        smoke_standby = {**smoke, "requested_instance_id": "inst-standby-1"}
-        assert allocation_retry.is_retry_eligible_job(smoke_standby) is False
-        prep_job = {
-            **smoke,
-            "system_smoke": False,
-            "model_id": "prep-model",
-            "workflow_key": "system/prep",
-            "prep": True,
-            "snapshot": {"prep": True},
-        }
-        assert allocation_retry.is_retry_eligible_job(prep_job) is False
-
-        # 2) Explicit reuse job is excluded
+        # 1) Explicit reuse job is excluded
         reuse_job = _make_creation_job(
             repo, spec=L4_STD, workflow_default=T4_STD, account_id="acc-a", reuse_action="reuse", requested_instance_id="inst-1"
         )
@@ -1033,21 +943,6 @@ def test_excluded_jobs_never_retry_and_native_auto_account_apis(monkeypatch):
         assert saved_pol["account_id"] is None
         started = native_api.request_start(repo, "owner", None, api_key_label="weak-api")
         assert started["id"] == admitted["id"]  # Reuses active native job cleanly
-
-        # 5) Creation API warm_status exposes allocation_retry
-        cr_warm = _make_creation_job(repo, spec=L4_STD, workflow_default=T4_STD, account_id=None)
-        cr_warm = repo.update(
-            "jobs",
-            cr_warm["id"],
-            {
-                "warmup": True,
-                "allocation_retry": {"active": True, "phase": "waiting", "retries_used": 2, "max_retries": 20},
-            },
-            "owner",
-        )
-        ws = creation_api.warm_status(repo, cr_warm)
-        assert ws["auto_select_account"] is True
-        assert ws["allocation_retry"]["retries_used"] == 2
     finally:
         store.engine.dispose()
 
@@ -1593,9 +1488,7 @@ def test_reverse_allocation_retry_upward_pool_rotation_and_staged_image_preserve
 
 
 def test_workflow_activation_exposes_retrying_smoke_and_reverse_specs_multi_account(monkeypatch):
-    from types import SimpleNamespace
-
-    from app import reverse_routes, review_routes
+    from app import reverse_routes
     from app.gpu.specs import spec_id
 
     store, repo = _make_store()
@@ -1605,7 +1498,7 @@ def test_workflow_activation_exposes_retrying_smoke_and_reverse_specs_multi_acco
         _add_account(repo, "acc-a", "主号A")
         _add_account(repo, "acc-b", "小号B")
 
-        # 1) Multi-account auto-select reverse _specs merges specs from usable accounts instead of legacy slot
+        # Multi-account auto-select reverse _specs merges specs from usable accounts instead of legacy slot
         queried_accounts: list[str | None] = []
 
         class FakeProvider:
@@ -1625,105 +1518,12 @@ def test_workflow_activation_exposes_retrying_smoke_and_reverse_specs_multi_acco
 
         monkeypatch.setattr(reverse_routes, "GoogleColabProvider", FakeProvider)
         monkeypatch.setattr(
-            "app.admission._eligible_colab_accounts",
+            "app.gpu.account_admission._eligible_colab_accounts",
             lambda _repo, _owner, **kwargs: ([{"account_id": "acc-a"}, {"account_id": "acc-b"}], []),
         )
         specs = reverse_routes._specs(repo, "owner", "colab", None)
         assert set(queried_accounts) == {"acc-a", "acc-b"}
         assert {spec_id(item) for item in specs} == {"T4:SHAPE_STANDARD", "L4:SHAPE_STANDARD"}
-
-        # 2) Workflow activation treats a smoke job in waiting_for_capacity as active/reusable and exposes allocation_retry
-        model = repo.create(
-            "models",
-            "owner",
-            {
-                "model_id": "model-smoke-1",
-                "source": "https://huggingface.co/example/model",
-                "license": "apache-2.0",
-                "review_approved": True,
-                "license_accepted": True,
-                "enabled": True,
-                "revision": "rev-1",
-            },
-        )
-        wf = repo.create(
-            "workflows",
-            "owner",
-            {
-                "model_id": model["model_id"],
-                "workflow_key": "wf/test-smoke",
-                "workflow_version": "1.0.0",
-                "state": "validated",
-                "active": False,
-                "review_approved": True,
-                "sha256": "wf-sha-1",
-                "manifest": {
-                    "compute_spec": L4_STD,
-                    "parameters": {},
-                    "max_runtime_minutes": 10,
-                    "dependencies": {
-                        "comfyui_commit": "a" * 40,
-                        "weight_files": [],
-                    },
-                },
-            },
-        )
-        smoke_job, _ = repo.create_job(
-            "owner",
-            {"project_id": "proj-1", "workflow_key": "wf/test-smoke"},
-            "idem-act-smoke-retry",
-        )
-        sig = review_routes._smoke_compatibility_signature(wf["id"], wf, model["revision"])
-        repo.update(
-            "jobs",
-            smoke_job["id"],
-            {
-                "project_id": "proj-1",
-                "state": "waiting_for_capacity",
-                "target_workflow_id": wf["id"],
-                "target_model_id": model["model_id"],
-                "workflow_key": "wf/test-smoke",
-                "workflow_version": "1.0.0",
-                "workflow_smoke": True,
-                "smoke_compatibility_signature": sig,
-                "max_runtime_minutes": 10,
-                "snapshot": {
-                    "workflow_smoke": True,
-                    "target_workflow_id": wf["id"],
-                    "target_model_id": model["model_id"],
-                    "workflow_sha256": "wf-sha-1",
-                    "model_revision": "rev-1",
-                },
-                "allocation_retry": {
-                    "enabled": True,
-                    "active": True,
-                    "phase": "waiting",
-                    "attempt": 2,
-                    "retries_used": 1,
-                    "max_retries": 20,
-                    "next_retry_at": 9999.0,
-                    "candidate_specs": [L4_STD],
-                    "next_spec": L4_STD,
-                    "next_account_id": "acc-a",
-                    "next_account_alias": "主号A",
-                },
-            },
-            "owner",
-        )
-        req = SimpleNamespace(state=SimpleNamespace(request_id="req-act-1"))
-        res = review_routes.workflow_activation(wf["id"], req, {"id": "owner", "role": "admin"}, store)
-        payload = res.body
-        import json as _json
-
-        body = _json.loads(payload)["data"]
-        smoke_step = next(s for s in body["steps"] if s["key"] == "real_smoke")
-        assert smoke_step["running"] is True
-        assert smoke_step["failed"] is False
-        assert body["smoke"]["state"] == "waiting_for_capacity"
-        assert body["smoke"]["reusable"] is True
-        assert body["smoke"]["acceptance_state"] == "pending"
-        assert body["smoke"]["allocation_retry"]["active"] is True
-        assert body["smoke"]["allocation_retry"]["candidate_specs"] == [L4_STD]
     finally:
         store.engine.dispose()
 
@@ -1969,7 +1769,7 @@ def test_reverse_auto_account_selects_account_supporting_requested_gpu_without_r
 
         monkeypatch.setattr(reverse_routes, "GoogleColabProvider", RouteFakeProvider)
         monkeypatch.setattr(
-            "app.admission._eligible_colab_accounts",
+            "app.gpu.account_admission._eligible_colab_accounts",
             lambda _repo, _owner, **kwargs: ([{"account_id": "acc-a"}, {"account_id": "acc-b"}], []),
         )
         monkeypatch.setattr(

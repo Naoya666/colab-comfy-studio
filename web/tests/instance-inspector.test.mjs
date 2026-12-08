@@ -15,7 +15,6 @@ test('InstanceWorkbench implements Plan B operations and diagnostics console tab
   assert.match(source, /getNativeLocalStorage/);
   assert.match(source, /cleanupNativeLocalStorage/);
   assert.match(source, /生命周期与 CU 成本/);
-  assert.match(source, /域转移轨迹/);
   assert.match(source, /复制日志/);
 });
 
@@ -23,7 +22,7 @@ test('InstanceCenter unifies detail and workbench entry and keeps modals mounted
   const source = readFileSync('src/components/InstanceCenter.tsx', 'utf8');
   assert.match(source, /运维台/);
   assert.match(source, /历史诊断/);
-  assert.match(source, /onTransfer=\{\(inst\) => void openTransferModal\(inst\)\}/);
+  assert.match(source, /onOpenNative=\{onOpenNative\}/);
   assert.match(source, /onRetain=\{\(inst\) =>/);
   assert.match(source, /onStop=\{\(inst\) =>/);
   assert.doesNotMatch(source, /查看详情/);

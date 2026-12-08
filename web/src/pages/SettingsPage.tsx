@@ -19,7 +19,6 @@ import { GoogleOAuthSetup } from '../components/GoogleOAuthSetup';
 import { AccountDirectory, type GpuAccount } from '../components/AccountDirectory';
 import { GpuOrderSettings } from '../components/GpuOrderSettings';
 import { ModelDownloadPrioritySettings } from '../components/ModelDownloadPrioritySettings';
-import { CreationOutputTransportSettings } from '../components/CreationOutputTransportSettings';
 import { AllocationRetrySettings } from '../components/AllocationRetrySettings';
 import { TelegramSettings } from '../components/TelegramSettings';
 import { ImgBedSettings } from '../components/ImgBedSettings';
@@ -328,7 +327,6 @@ export function SettingsPanel({
               style={activeSection === 'compute' ? undefined : { display: 'none' }}
             >
               <ModelDownloadPrioritySettings canEdit={canEditGuard} />
-              <CreationOutputTransportSettings canEdit={canEditGuard} />
               <GpuOrderSettings
                 canEdit={canEditGuard}
                 onSaved={handleGpuOrderSaved}

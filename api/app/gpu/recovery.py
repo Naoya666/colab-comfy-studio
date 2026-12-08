@@ -38,17 +38,15 @@ from app.db import SettingRow, utcnow
 from .colab import RUNTIME_MISSING
 from .compute import GpuConfig
 from .cu_guard import CuGuardService
-from .instances import POOL_CREATION, POOL_EPHEMERAL, POOL_NATIVE, instance_pool_of
-from .manifest import digest
+from .hashing import digest
+from .instances import POOL_NATIVE
 from .repository import (
     GpuAccountRow,
-    GpuBatchRow,
     GpuEventRow,
     GpuExecutionRow,
     GpuInstanceRow,
     GpuJobRow,
     GpuLeaseRow,
-    GpuWorkflowRow,
 )
 
 log = logging.getLogger("studio.recovery")
@@ -654,32 +652,6 @@ def _select_recovery_account(
             **({"drive_account_id": drive_id} if pool == POOL_NATIVE else {})}
 
 
-def _workflow_eligible_in_tx(session, owner_id: str, workflow_id: str | None, workflow_key: str | None, workflow_version: Any) -> dict | None:
-    rows = session.scalars(select(GpuWorkflowRow).where(GpuWorkflowRow.owner_id == owner_id)).all()
-    target = None
-    for row in rows:
-        data = row.data or {}
-        if workflow_id and row.id == workflow_id:
-            target = row
-            break
-        if workflow_key and row.workflow_key == workflow_key and str(row.workflow_version) == str(workflow_version):
-            target = row
-            break
-    if target is None:
-        return None
-    data = dict(target.data or {})
-    if target.state != "published" or not data.get("review_approved") or data.get("smoke_test_kind") != "real":
-        return None
-    return {
-        "id": target.id,
-        "owner_id": target.owner_id,
-        "workflow_key": target.workflow_key,
-        "workflow_version": int(target.workflow_version) if str(target.workflow_version).isdigit() else target.workflow_version,
-        "state": target.state,
-        **data,
-    }
-
-
 def _normalize_spec(raw: Any) -> dict[str, str] | None:
     if not isinstance(raw, Mapping):
         return None
@@ -742,17 +714,11 @@ def evaluate_recovery_eligibility_in_tx(
     if not cfg.enabled or not gpu_cfg.real_enabled:
         return False, "disabled", "自动恢复或真实 GPU 未启用"
 
-    # 4. Pool & policy filter
-    if was_transferring:
-        return False, "non_candidate", "实例正在执行域转移，不触发跨机自动恢复"
+    # 4. Pool & policy filter (only Native ComfyUI supports L3 cross-VM auto-recovery)
     if native_bootstrap_failed:
         return False, "non_candidate", "原生启动失败待命态不触发跨机自动恢复"
-    if pool == POOL_EPHEMERAL:
-        return False, "non_candidate", "一次性任务不触发跨机自动恢复"
-    if pool == POOL_CREATION and retention_mode not in {"smart", "retain"}:
-        return False, "non_candidate", "仅 smart/retain 长驻创作实例支持跨机自动恢复"
-    if pool not in {POOL_NATIVE, POOL_CREATION}:
-        return False, "non_candidate", "不支持的实例域"
+    if pool != POOL_NATIVE:
+        return False, "non_candidate", "仅原生 ComfyUI 实例支持跨机自动恢复"
 
     # 5. Voluntary stop / drain veto
     if manual_stop_requested or force_stop or fuse_forced_stop or native_draining:
@@ -848,41 +814,6 @@ def evaluate_recovery_eligibility_in_tx(
                     ):
                         return False, "inflight_pending", "原原生启动任务正在收尾释放，稍后复核"
                     return False, "concurrent_active", "检测到已存在进行中的原生启动任务，停止重复恢复"
-        elif pool == POOL_CREATION:
-            for inst_row in session.scalars(select(GpuInstanceRow).where(GpuInstanceRow.owner_id == owner_id)).all():
-                if inst_row.id == ignore_instance_id:
-                    continue
-                idata = inst_row.data or {}
-                if (
-                    inst_row.state in {"allocating", "ready", "busy", "retained_idle"}
-                    and instance_pool_of(idata) == POOL_CREATION
-                    and idata.get("account_id") == account_id
-                    and not idata.get("manual_stop_requested")
-                    and not idata.get("runtime_deleted")
-                ):
-                    return False, "concurrent_active", "原账号下已存在活跃创作池实例，取消重复自动恢复"
-            for job_row in session.scalars(select(GpuJobRow).where(GpuJobRow.owner_id == owner_id)).all():
-                if job_row.id == ignore_job_id:
-                    continue
-                if job_row.state not in {"allocating", "preparing", "loading", "running", "uploading"}:
-                    continue
-                jdata = job_row.data or {}
-                if jdata.get("cancel_requested"):
-                    continue
-                j_acct = jdata.get("account_id") or jdata.get("requested_account_id") or (jdata.get("execution_policy") or {}).get("account_id")
-                if j_acct != account_id:
-                    continue
-                j_pool = jdata.get("instance_pool")
-                if j_pool is None:
-                    snap = jdata.get("snapshot") or {}
-                    if snap.get("native_comfy"):
-                        j_pool = POOL_NATIVE
-                    elif snap.get("system_smoke") or (jdata.get("execution_policy") or {}).get("lifecycle") == "save":
-                        j_pool = POOL_EPHEMERAL
-                    else:
-                        j_pool = POOL_CREATION
-                if j_pool == POOL_CREATION:
-                    return False, "concurrent_active", "原账号下已存在推进中的创作池任务，取消重复自动恢复"
 
     return True, "ok", "满足自动恢复条件"
 
@@ -982,35 +913,8 @@ def on_runtime_reclaimed_in_tx(
         if not was_busy and orig_idle_deadline_at is None and existing_plan.get("orig_idle_deadline_at") is not None:
             orig_idle_deadline_at = float(existing_plan["orig_idle_deadline_at"])
 
-    # Determine interrupted job for Creation Path B
-    interrupted_job_row = None
-    interrupted_job_data: dict[str, Any] = {}
-    candidate_job_id = snapshot.get("current_job_id")
-    if pool == POOL_CREATION and was_busy and candidate_job_id:
-        interrupted_job_row = session.get(GpuJobRow, candidate_job_id)
-        if interrupted_job_row is not None and interrupted_job_row.owner_id == owner_id:
-            interrupted_job_data = dict(interrupted_job_row.data or {})
-        else:
-            interrupted_job_row = None
-
-    # Check if Path B job explicitly downgraded lifecycle to save/batch (§6.2 Path B(1))
     effective_retention = retention_mode
-    if interrupted_job_row is not None:
-        jpolicy = interrupted_job_data.get("execution_policy") if isinstance(interrupted_job_data.get("execution_policy"), Mapping) else {}
-        job_lc = jpolicy.get("lifecycle") or interrupted_job_data.get("lifecycle")
-        if job_lc in {"save", "batch"}:
-            effective_retention = job_lc
-
-    # Check if job already has local outputs persisted on VPS or is already finalizing cleanup -> do not re-run GPU (§5.3, §6.2)
-    if interrupted_job_row is not None:
-        if interrupted_job_data.get("job_kind") == "image_reverse" or _local_outputs_persisted(interrupted_job_data):
-            return None
-        if (
-            interrupted_job_row.state in {"cleaning_up", "cleanup_pending"}
-            or bool(interrupted_job_data.get("cleanup_final_state"))
-            or bool(interrupted_job_data.get("cancel_requested"))
-        ):
-            return None
+    interrupted_job_row = None
 
     from .account_selection import extract_job_strategy
     from .allocation_retry import is_auto_account_job
@@ -1065,7 +969,7 @@ def on_runtime_reclaimed_in_tx(
         vps_outage_now=checked_at,
         requested_spec=requested_spec,
         check_concurrency=True,
-        ignore_job_id=candidate_job_id if pool == POOL_CREATION and was_busy else snapshot.get("owner_job_id"),
+        ignore_job_id=snapshot.get("owner_job_id"),
         ignore_instance_id=instance_id,
         source_instance_id=instance_id,
     )
@@ -1098,58 +1002,6 @@ def on_runtime_reclaimed_in_tx(
             "model_restore_job_id": None,
             "model_restore_state": None,
         }
-    elif pool == POOL_CREATION:
-        cr = snapshot.get("creation_runtime") if isinstance(snapshot.get("creation_runtime"), Mapping) else {}
-        prev_cs = (existing_plan or {}).get("creation_snapshot") or {}
-        if (
-            was_busy
-            and interrupted_job_row is not None
-            and interrupted_job_row.state in ACTIVE_CREATION_TAKEOVER_STATES
-            and not interrupted_job_data.get("cleanup_final_state")
-            and not _local_outputs_persisted(interrupted_job_data)
-        ):
-            if interrupted_job_data.get("cancel_requested"):
-                return None
-            retries = int(interrupted_job_data.get("auto_retry_count") or 0)
-            if (eligible or code == "startup_grace") and retries >= cfg.max_job_retries:
-                eligible = False
-                code = "aborted_fatal"
-                reason_msg = f"该任务已达到自动重试上限（{cfg.max_job_retries} 次），已停止自动恢复"
-            elif eligible or code == "startup_grace":
-                takeover_job_id = interrupted_job_row.id
-            creation_snapshot = {
-                "mode": "retry_job",
-                "interrupted_job_id": interrupted_job_row.id,
-                "workflow_id": interrupted_job_data.get("workflow_version_id") or interrupted_job_data.get("creation_workflow_id") or prev_cs.get("workflow_id"),
-                "workflow_key": interrupted_job_data.get("workflow_key") or cr.get("workflow_key") or prev_cs.get("workflow_key"),
-                "workflow_version": interrupted_job_data.get("workflow_version") or cr.get("workflow_version") or prev_cs.get("workflow_version"),
-                "fingerprint": interrupted_job_data.get("creation_fingerprint") or cr.get("fingerprint") or prev_cs.get("fingerprint"),
-                "project_id": interrupted_job_row.project_id or snapshot.get("project_id") or prev_cs.get("project_id"),
-            }
-        else:
-            # Path A: idle retained warmup recovery
-            wf_id = cr.get("workflow_id") or snapshot.get("workflow_version_id") or prev_cs.get("workflow_id")
-            wf_key = cr.get("workflow_key") or snapshot.get("workflow_key") or prev_cs.get("workflow_key")
-            wf_ver = cr.get("workflow_version") if cr.get("workflow_version") is not None else (snapshot.get("workflow_version") or prev_cs.get("workflow_version"))
-            if eligible or code == "startup_grace":
-                wf_row = _workflow_eligible_in_tx(session, owner_id, wf_id, wf_key, wf_ver)
-                if wf_row is None:
-                    eligible = False
-                    code = "aborted_fatal"
-                    reason_msg = "原工作流版本已撤销或不可执行，已放弃自动再预热"
-                else:
-                    wf_id = wf_row["id"]
-                    wf_key = wf_row["workflow_key"]
-                    wf_ver = wf_row["workflow_version"]
-            creation_snapshot = {
-                "mode": "warmup",
-                "interrupted_job_id": None,
-                "workflow_id": wf_id,
-                "workflow_key": wf_key,
-                "workflow_version": wf_ver,
-                "fingerprint": cr.get("fingerprint") or prev_cs.get("fingerprint"),
-                "project_id": snapshot.get("project_id") or prev_cs.get("project_id"),
-            }
 
     # Startup grace: permanent vetoes already evaluated above; persist scheduled plan until grace ends!
     if code == "startup_grace":
@@ -1297,220 +1149,7 @@ def maybe_defer_retry_job_after_cleanup(
     lease: dict[str, Any] | None,
     now: float,
 ) -> dict[str, Any] | None:
-    """Keep a Path-B retry job alive across single-round allocation backoff once its failed lease is confirmed deleted."""
-    plan_id = job.get("recovery_plan_id")
-    if not plan_id:
-        return None
-    owner_id = job["owner_id"]
-    cfg = RecoveryConfig.from_env()
-    store = repo.store if hasattr(repo, "store") else repo
-
-    with _wait_dispatch_lock(store) as acquired:
-        if not acquired:
-            return None
-        with store.db_lock(), store.Session.begin() as session:
-            store.begin_immediate(session)
-            plan = get_plan_in_tx(session, owner_id, plan_id)
-            if (
-                not plan
-                or plan.get("pool") != POOL_CREATION
-                or (plan.get("creation_snapshot") or {}).get("mode") != "retry_job"
-                or plan.get("active_job_id") != job["id"]
-                or plan.get("state") != "dispatching"
-            ):
-                return None
-
-            # Ensure lease (and any other lease owned by this job) is genuinely deleted before scheduling another attempt.
-            if lease and lease.get("id"):
-                lrow = session.get(GpuLeaseRow, lease["id"])
-                if lrow is not None and lrow.state != "deleted":
-                    return None
-            for lrow in session.scalars(select(GpuLeaseRow).where(GpuLeaseRow.owner_id == owner_id)).all():
-                if (lrow.data or {}).get("owner_job_id") == job["id"] and lrow.state != "deleted":
-                    return None
-
-            job_row = session.get(GpuJobRow, job["id"])
-            if job_row is None or job_row.owner_id != owner_id:
-                return None
-            jdata = copy.deepcopy(job_row.data or {})
-            if jdata.get("cancel_requested"):
-                return None
-
-            err_code = jdata.get("error_code") or job.get("error_code")
-            err_msg = jdata.get("error_message") or job.get("error_message")
-            err_details = jdata.get("error_details") or job.get("error_details")
-            kind = classify_failure(err_code, err_msg, err_details)
-
-            if kind == "fatal":
-                plan["state"] = "aborted_fatal"
-                plan["last_error_code"] = err_code
-                plan["last_error_message"] = err_msg
-                plan["active_lease_id"] = None
-                plan["updated_at"] = now
-                save_plan_in_tx(session, owner_id, plan)
-                return None
-
-            round_started = float(plan.get("round_started_at") or now)
-            if now - round_started >= cfg.round_timeout_seconds:
-                plan["state"] = "exhausted"
-                plan["last_error_code"] = err_code
-                plan["last_error_message"] = f"单轮自动恢复退避超时（{cfg.round_timeout_seconds}s）：{err_msg or err_code}"
-                plan["active_lease_id"] = None
-                plan["updated_at"] = now
-                save_plan_in_tx(session, owner_id, plan)
-                return None
-
-            if kind == "local_lock":
-                next_attempt = int(plan.get("backoff_attempt") or 0)
-                delay = 5.0
-            else:
-                next_attempt = int(plan.get("backoff_attempt") or 0) + 1
-                delay = _compute_backoff_delay(cfg, next_attempt, kind)
-            next_retry_at = now + delay
-            if next_retry_at - round_started > cfg.round_timeout_seconds:
-                if (round_started + cfg.round_timeout_seconds) - now < 5.0:
-                    plan["state"] = "exhausted"
-                    plan["last_error_code"] = err_code
-                    plan["last_error_message"] = f"单轮自动恢复退避超时（{cfg.round_timeout_seconds}s）：{err_msg or err_code}"
-                    plan["active_lease_id"] = None
-                    plan["updated_at"] = now
-                    save_plan_in_tx(session, owner_id, plan)
-                    return None
-                next_retry_at = round_started + cfg.round_timeout_seconds
-
-            eligible, elig_code, elig_msg = evaluate_recovery_eligibility_in_tx(
-                repo,
-                session,
-                owner_id=owner_id,
-                pool=POOL_CREATION,
-                account_id=plan.get("account_id"),
-                retention_mode=plan.get("retention_mode"),
-                hard_deadline_at=plan.get("hard_deadline_at"),
-                orig_idle_deadline_at=plan.get("orig_idle_deadline_at"),
-                was_busy=True,
-                rounds_used=int(plan.get("rounds_used") or 0),
-                now=next_retry_at,
-                cfg=cfg,
-                check_concurrency=False,
-                ignore_job_id=job["id"],
-            )
-            if not eligible and elig_code != "startup_grace":
-                plan["state"] = "exhausted" if elig_code == "exhausted" else "aborted_fatal"
-                plan["last_error_code"] = elig_code
-                plan["last_error_message"] = elig_msg
-                plan["active_lease_id"] = None
-                plan["updated_at"] = now
-                save_plan_in_tx(session, owner_id, plan)
-                return None
-
-            # Reset job back to waiting_for_capacity with a brand-new attempt_id & recovery_hold=True.
-            old_execution_id = jdata.get("execution_id")
-            if old_execution_id:
-                exec_row = session.get(GpuExecutionRow, old_execution_id)
-                if (
-                    exec_row is not None
-                    and exec_row.owner_id == owner_id
-                    and exec_row.state not in TERMINAL_JOB_STATES
-                ):
-                    exec_row.state = "failed"
-                    exec_row.data = {
-                        **(exec_row.data or {}),
-                        "state": "failed",
-                        "finished_at": now,
-                        "error_code": err_code or "auto_recovery_retry",
-                    }
-                    exec_row.version = int(exec_row.version or 0) + 1
-                    exec_row.updated_at = utcnow()
-            old_lease_id = jdata.get("lease_id") or (lease or {}).get("id")
-            retry_keys = list(jdata.get("attempt_retry_keys") or [])
-            if old_lease_id and old_lease_id not in retry_keys:
-                retry_keys.append(old_lease_id)
-            new_attempt_id = f"att-{uuid.uuid4().hex[:12]}"
-            for key in (
-                "instance_id",
-                "lease_id",
-                "execution_id",
-                "error_code",
-                "error_message",
-                "error_details",
-                "cleanup_final_state",
-                "requested_outcome",
-                "cleanup_attempts",
-                "cleanup_next_epoch",
-                "instance_completion_recorded",
-                "stage",
-                "stage_started",
-                "selection_reason",
-                "instance_state",
-                "runtime_id",
-                "request_id",
-                "poll_retry_count",
-                "poll_retry_at",
-                "claim_token",
-                "claim_until",
-            ):
-                jdata.pop(key, None)
-            jdata.update(
-                state="waiting_for_capacity",
-                attempt_id=new_attempt_id,
-                attempt_retry_keys=retry_keys,
-                runtime_deleted=False,
-                recovery_hold=True,
-                retry_not_before_epoch=next_retry_at,
-            )
-            job_row.state = "waiting_for_capacity"
-            job_row.instance_id = None
-            job_row.data = jdata
-            job_row.version = int(job_row.version or 0) + 1
-            job_row.updated_at = utcnow()
-
-            plan["state"] = "scheduled"
-            plan["backoff_attempt"] = next_attempt
-            plan["next_retry_at"] = next_retry_at
-            plan["active_lease_id"] = None
-            plan["last_error_code"] = err_code
-            plan["last_error_message"] = f"{err_msg or err_code}；{int(round(next_retry_at - now))}s 后重试"
-            plan["updated_at"] = now
-            save_plan_in_tx(session, owner_id, plan)
-
-            _emit_event_in_tx(
-                session,
-                owner_id,
-                job_row.project_id,
-                None,
-                job_row.id,
-                "waiting_for_capacity",
-                f"自动恢复分配暂未成功（{err_code}），将在 {int(round(next_retry_at - now))} 秒后重试",
-                recovery_group_id=plan["recovery_group_id"],
-            )
-            return repo._row(job_row)
-
-
-def _refresh_batch_in_tx(session, owner_id: str, batch_id: str | None) -> None:
-    if not batch_id:
-        return
-    session.flush()
-    batch = session.get(GpuBatchRow, batch_id)
-    if batch is None or batch.owner_id != owner_id:
-        return
-    job_ids = list((batch.data or {}).get("job_ids") or [])
-    if not job_ids:
-        return
-    jobs = list(
-        session.scalars(
-            select(GpuJobRow).where(GpuJobRow.owner_id == owner_id, GpuJobRow.id.in_(job_ids))
-        )
-    )
-    counts = {st: sum(j.state == st for j in jobs) for st in ("completed", "failed", "cancelled")}
-    finished = sum(counts.values())
-    if jobs and finished == len(jobs):
-        bstate = next((name for name, count in counts.items() if count == len(jobs)), "partial")
-    else:
-        bstate = "running" if any(j.state != "queued" for j in jobs) else "queued"
-    batch.state = bstate
-    batch.data = {**(batch.data or {}), "state": bstate, "finished_jobs": finished, "counts": counts}
-    batch.version = int(batch.version or 0) + 1
-    batch.updated_at = utcnow()
+    return None
 
 
 def _cancel_held_job_in_tx(session, owner_id: str, job_id: str | None, *, state: str, message: str, error_code: str | None = None) -> None:
@@ -1540,7 +1179,6 @@ def _cancel_held_job_in_tx(session, owner_id: str, job_id: str | None, *, state:
         job_row.version = int(job_row.version or 0) + 1
         job_row.updated_at = utcnow()
         _emit_event_in_tx(session, owner_id, job_row.project_id, None, job_row.id, state, message)
-        _refresh_batch_in_tx(session, owner_id, jdata.get("batch_id"))
 
 
 def _cancel_scheduled_plan_in_tx(
@@ -1867,93 +1505,6 @@ def _dispatch_native_locked(repo, owner_id: str, plan: dict[str, Any], now: floa
         cancel_recovery_plan=False,
         connection_mode=native.resolve_lease_connection_mode(ns),
         verified_accounts=verified_accounts,
-    )
-
-
-def _dispatch_creation_warmup_locked(repo, owner_id: str, plan: dict[str, Any], now: float) -> dict[str, Any]:
-    from app import creation_api
-    from app.admission import admit_job
-    from app.job_schemas import JobInput, Policy
-
-    cs = plan.get("creation_snapshot") or {}
-    wf_id = cs.get("workflow_id")
-    wf_key = cs.get("workflow_key")
-    wf_ver = cs.get("workflow_version")
-    eligible_wfs = creation_api.eligible(repo, owner_id)
-    wf = next(
-        (
-            row
-            for row in eligible_wfs
-            if (wf_id and row["id"] == wf_id)
-            or (wf_key and row["workflow_key"] == wf_key and str(row["workflow_version"]) == str(wf_ver))
-        ),
-        None,
-    )
-    if wf is None:
-        raise APIError("WORKFLOW_UNPUBLISHED", "发布版本已撤销或不可执行", 409)
-
-    project_id = cs.get("project_id")
-    if not project_id or not repo.store.get("projects", project_id, owner_id):
-        ident = creation_api.default_project_id(owner_id)
-        if not repo.store.get("projects", ident, owner_id):
-            repo.store.create("projects", owner_id, {"title": "创作 API"}, record_id=ident)
-        project_id = ident
-
-    raw_hard = plan.get("hard_deadline_at")
-    if raw_hard is None:
-        raw_hard = plan.get("orig_idle_deadline_at")
-    if raw_hard is None:
-        raise APIError("AUTO_RECOVERY_INVALID_DEADLINE", "缺少有效的恢复截止时间", 409)
-    hard_deadline = float(raw_hard)
-    retain_minutes = max(1, int(round(float(plan.get("retain_idle_minutes") or 15))))
-    approx_runtime = max(1, min(240, int((hard_deadline - now) // 60) + 1))
-    lifecycle = str(plan.get("retention_mode") or "smart")
-    if lifecycle not in {"smart", "retain"}:
-        lifecycle = "smart"
-    pol = Policy.model_validate({
-        "provider": "colab",
-        "account_id": plan["account_id"],
-        "compute_spec": plan["requested_spec"],
-        "lifecycle": lifecycle,
-        "retain_idle_minutes": retain_minutes,
-        "max_runtime_minutes": approx_runtime,
-        "reuse_action": "new",
-    }).model_dump()
-    raw = JobInput(
-        project_id=project_id,
-        model_id=wf["model_id"],
-        workflow_key=wf["workflow_key"],
-        workflow_version=wf["workflow_version"],
-        params={},
-        execution_policy=pol,
-    ).model_dump()
-    idem_key = f"auto-recovery-warmup:{plan['plan_id']}:r{int(plan.get('rounds_used') or 0) + 1}:a{int(plan.get('backoff_attempt') or 0)}:d{int(plan.get('dispatch_seq') or 0)}"
-    extra = {
-        "hard_deadline_at": hard_deadline,
-        "deadline_epoch": hard_deadline,
-        "recovery_group_id": plan["recovery_group_id"],
-        "recovery_plan_id": plan["plan_id"],
-        "recovery_generation": int(plan.get("rounds_used") or 0) + 1,
-        "parent_instance_id": plan.get("source_instance_id"),
-        "recovery_source": "auto_recovery",
-        "recovery_was_busy": False,
-        "recovery_orig_idle_deadline_at": plan.get("orig_idle_deadline_at"),
-        "auto_recovery_warmup": True,
-    }
-    return admit_job(
-        repo.store,
-        {"id": owner_id},
-        raw,
-        idem_key,
-        creation={
-            "creation_key_id": None,
-            "creation_workflow_id": wf["id"],
-            "creation_existing_only": False,
-            "creation_body_hash": None,
-            "warmup": True,
-        },
-        _lock_held=True,
-        extra_job_fields=extra,
     )
 
 
@@ -2529,15 +2080,6 @@ def _advance_scheduled(
                     return True
         return False
 
-    # Pre-warm workflow registry bootstrap OUTSIDE dispatch_lock/admission_lock to avoid nested admission_lock!
-    if plan.get("pool") == POOL_CREATION and (plan.get("creation_snapshot") or {}).get("mode") != "retry_job":
-        try:
-            from app.admission import repo_registry
-
-            repo_registry(store, {"id": owner_id})
-        except Exception:
-            return False
-
     verified_accounts = None
     ssh_recovery = plan.get("pool") == POOL_NATIVE and native.resolve_lease_connection_mode(plan.get("native_snapshot")) == native.SSH
     if ssh_recovery:
@@ -2651,50 +2193,13 @@ def _advance_scheduled(
                     save_plan_in_tx(session, owner_id, fresh)
                     return True
 
-                # Path B Creation retry: release recovery_hold atomically in this TX
-                if fresh["pool"] == POOL_CREATION and (fresh.get("creation_snapshot") or {}).get("mode") == "retry_job":
-                    job_id = fresh.get("active_job_id")
-                    job_row = session.get(GpuJobRow, job_id) if job_id else None
-                    if job_row is None or job_row.owner_id != owner_id or job_row.state in TERMINAL_JOB_STATES:
-                        fresh["state"] = "aborted_fatal"
-                        fresh["last_error_message"] = "待重跑任务已结束或不存在"
-                        fresh["updated_at"] = now
-                        save_plan_in_tx(session, owner_id, fresh)
-                        return True
-                    jdata = copy.deepcopy(job_row.data or {})
-                    if jdata.get("cancel_requested"):
-                        fresh["state"] = "cancelled"
-                        fresh["cancelled_at"] = now
-                        fresh["updated_at"] = now
-                        save_plan_in_tx(session, owner_id, fresh)
-                        return True
-                    if fresh.get("auto_select_account"):
-                        account_id = fresh.get("account_id")
-                        jdata.update(account_id=account_id, requested_account_id=account_id,
-                                     account_alias_snapshot=fresh.get("account_alias_snapshot"))
-                        jdata["execution_policy"] = {**(jdata.get("execution_policy") or {}), "account_id": account_id}
-                        job_row.account_id = account_id
-                    jdata["recovery_hold"] = False
-                    jdata["retry_not_before_epoch"] = 0
-                    jdata["recovery_generation"] = int(fresh.get("rounds_used") or 0) + 1
-                    job_row.data = jdata
-                    job_row.version = int(job_row.version or 0) + 1
-                    job_row.updated_at = utcnow()
-                    fresh["state"] = "dispatching"
-                    fresh["active_lease_id"] = None
-                    fresh["updated_at"] = now
-                    save_plan_in_tx(session, owner_id, fresh)
-                    return True
-
                 plan_copy = copy.deepcopy(fresh)
 
-            # Still holding dispatch_lock + admission_lock (no nested lock acquisition!):
-            # Admit successor job for native or creation Path A warmup.
             try:
                 if plan_copy["pool"] == POOL_NATIVE:
                     new_job = _dispatch_native_locked(repo, owner_id, plan_copy, now, verified_accounts)
                 else:
-                    new_job = _dispatch_creation_warmup_locked(repo, owner_id, plan_copy, now)
+                    raise APIError("AUTO_RECOVERY_UNSUPPORTED_POOL", "仅原生 ComfyUI 实例支持自动恢复", 409)
             except APIError as exc:
                 kind = classify_failure(exc.code, exc.message)
                 with store.db_lock(), store.Session.begin() as session:

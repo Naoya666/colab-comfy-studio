@@ -6,27 +6,20 @@ import { join } from 'node:path';
 const root = join(process.cwd(), 'src');
 const read = (name) => readFileSync(join(root, name), 'utf8');
 
-test('App owns one runtime choice and polls account/instance resources', () => {
+test('App polls account/instance resources and avoids legacy shutdown flags', () => {
   const source = read('App.tsx');
-  assert.match(source, /runtimeChoice/);
-  assert.match(source, /getGpuAccounts|getGpuInstances|apiFetch/);
-  assert.match(source, /execution_policy/);
-  assert.match(source, /retain_idle_minutes/);
+  assert.match(source, /listGpuInstances|getGpuInstances|apiFetch/);
+  assert.match(source, /\/api\/gpu\/accounts/);
   assert.doesNotMatch(source, /shutdown_after_job/);
   assert.doesNotMatch(source, /idle_grace_minutes/);
 });
 
-test('create page delegates lifecycle controls to RuntimeSelection', () => {
-  const create = read('pages/CreatePage.tsx');
-  const selection = read('components/RuntimeSelection.tsx');
-  assert.match(create, /<RuntimeSelection\b/);
-  assert.match(create, /value=\{runtimeChoice\}/);
-  assert.match(create, /onChange=\{onRuntimeChoiceChange\}/);
-  assert.match(selection, /RuntimeLifecycle = 'save' \| 'batch' \| 'smart' \| 'retain'/);
-  assert.match(selection, /id="runtime-lifecycle"/);
-  assert.match(selection, /id="retain-idle-minutes"/);
-  assert.match(selection, /retainIdleMinutes/);
-  assert.doesNotMatch(create, /id="batch-mode-select"/);
+test('Native-first navigation exposes NativeComfyPage, ModelLibraryPage, and PromptToolsPage', () => {
+  const source = read('App.tsx');
+  assert.match(source, /'原生 ComfyUI',\s*'模型库',\s*'作品',\s*'提示词',\s*'任务',\s*'算力',\s*'设置'/);
+  assert.match(source, /<NativeComfyPage\b/);
+  assert.match(source, /<ModelLibraryPage\b/);
+  assert.match(source, /<PromptToolsPage\b/);
 });
 
 test('settings uses account directory and compute uses instance center', () => {

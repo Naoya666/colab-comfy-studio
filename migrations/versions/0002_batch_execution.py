@@ -1,6 +1,6 @@
-"""Add batches/executions without changing existing task or asset rows."""
+"""Add executions without changing existing task or asset rows."""
 from alembic import op
-from app.gpu.repository import GpuBatchRow, GpuExecutionRow
+from app.gpu.repository import GpuExecutionRow
 
 revision = '0002_batch_execution'
 down_revision = '0001_initial'
@@ -10,7 +10,6 @@ depends_on = None
 
 def upgrade():
     bind = op.get_bind()
-    GpuBatchRow.__table__.create(bind, checkfirst=True)
     GpuExecutionRow.__table__.create(bind, checkfirst=True)
 
 

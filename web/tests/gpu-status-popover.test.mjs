@@ -173,7 +173,7 @@ test('running batch shows batch progress, GPU reported, and workflow title', () 
       {
         id: 'inst-l4',
         provider: 'colab',
-        instance_pool: 'creation',
+        instance_pool: 'reverse',
         state: 'busy',
         gpu_reported: 'NVIDIA L4',
         runtime_deleted: false,
@@ -239,7 +239,7 @@ test('running batch shows batch progress, GPU reported, and workflow title', () 
   assert.match(summary.bannerText, /采样生成/);
   assert.match(summary.bannerText, /第 2\/4 个/);
   assert.equal(summary.progress.percent, 38);
-  assert.equal(summary.rows.find((r) => r.key === 'gpu')?.value, '1 台运行中（L4 · 创作池）');
+  assert.equal(summary.rows.find((r) => r.key === 'gpu')?.value, '1 台运行中（L4 · 图片反推）');
   assert.equal(summary.rows.find((r) => r.key === 'batch')?.value, '进行中 1/4');
   assert.deepEqual(summary.primaryAction, { kind: 'job', jobId: 'j-run', label: '查看任务日志' });
 });
@@ -391,7 +391,7 @@ test('GpuStatusPopover component and CSS enforce click-only trigger, portal laye
   assert.match(app, /<GpuStatusPopover/);
   assert.match(app, /recoveryPlans=\{recoveryPlans\}/);
   assert.match(app, /getRecoveryStatus/);
-  assert.match(app, /action\.kind === 'models'/);
+  assert.match(app, /actionTarget\.kind === 'models'/);
   assert.match(app, /else if \(state\.showGpuStatus\) setShowGpuStatus\(false\)/);
   assert.match(app, /hasAnyActiveJob/);
 
@@ -456,7 +456,7 @@ test('multi-track merges native GPU online + CPU model download instance equally
   assert.equal(nativeTrack.domainLabel, '原生 ComfyUI');
   assert.equal(nativeTrack.specShort, 'L4');
   assert.equal(nativeTrack.countdownLabel, '回收 18m');
-  assert.ok(nativeTrack.rows.some((r) => r.key === 'vm_elapsed' && /42 分钟/.test(r.value)));
+  assert.ok(nativeTrack.rows.some((r) => r.key === 'vm_elapsed' && /42m 0s/.test(r.value)));
   assert.deepEqual(nativeTrack.primaryAction, { kind: 'native', label: '打开原生 ComfyUI' });
 });
 

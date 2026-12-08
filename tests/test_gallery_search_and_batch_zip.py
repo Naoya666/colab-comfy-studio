@@ -14,7 +14,6 @@ from app.gpu.drive import FOLDER_MIME
 from app.gpu.repository import Repository
 from app.storage import save_asset
 
-from tests.gpu.test_routes_draft import gpu_client  # noqa: F811, F401
 from tests.studio_auth import issue_test_studio_session
 from tests.test_frontend_enhancements import _build_mock_drive, studio_client  # noqa: F811, F401
 from tests.test_image_metadata_download import (

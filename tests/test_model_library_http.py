@@ -48,20 +48,6 @@ def test_http_security_paths_and_ownership(client):
     assert c.get('/api/gpu/model-library').json()['data']['items'] == []
 
 
-def test_png_import_scans_and_preserves_metadata_http(client):
-    c,repo=client
-    extraction={"workflow":{"nodes":[{"id":1,"type":"VAELoader","widgets_values":["v.safetensors"]}]},
-                "prompt":{"1":{"class_type":"VAELoader","inputs":{"vae_name":"v.safetensors"}}},
-                "metadata":[{"keyword":"author","text":"original"}]}
-    saved=c.post('/api/gpu/workflows/import',json={"workflow_key":"http-png", "image_extraction":extraction})
-    assert saved.status_code == 201,saved.text
-    row=saved.json()['data']
-    assert row['image_extraction'] == extraction
-    dep=c.get(f"/api/gpu/workflows/{row['id']}/model-dependencies").json()['data']
-    assert dep['dependencies'][0]['reference'] == 'v.safetensors'
-    assert not dep['models_ready'] and not dep['runtime_validated']
-
-
 def test_http_hf_dataset_resolve_and_add_roundtrip(client, monkeypatch):
     import hashlib
 
@@ -179,7 +165,6 @@ def test_http_inspect_workflow_stateless_and_search_warnings(client, monkeypatch
         "links": [],
     }
 
-    before_wf = c.get("/api/gpu/workflows").json()["data"]
     resp = c.post("/api/gpu/model-library/inspect-workflow", json=raw_workflow)
     assert resp.status_code == 200, resp.text
     data = resp.json()["data"]
@@ -189,10 +174,6 @@ def test_http_inspect_workflow_stateless_and_search_warnings(client, monkeypatch
     by_ref = {d["reference"]: d for d in data["dependencies"]}
     assert by_ref["flux_dev_fp8.safetensors"]["source_hint"] == "https://huggingface.co/Comfy-Org/flux1-dev/resolve/main/flux_dev_fp8.safetensors"
     assert not by_ref["cinema_lora.safetensors"].get("source_hint")
-
-    # Confirm zero workflows/drafts were created.
-    after_wf = c.get("/api/gpu/workflows").json()["data"]
-    assert len(after_wf) == len(before_wf)
 
     # Invalid payload returns 422.
     bad = c.post("/api/gpu/model-library/inspect-workflow", json={"foo": "bar"})

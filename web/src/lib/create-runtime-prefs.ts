@@ -5,7 +5,6 @@ import {
   type AccountSelectionStrategy,
 } from './account-selection';
 import type { GpuInstance } from '../components/AccountDirectory';
-import type { RuntimeChoice } from '../pages/CreatePage';
 
 const PROJECT_KEY = 'colab-gpu-studio-project';
 const CREATE_RUNTIME_PREFS_KEY = 'studio-create-runtime-prefs';
@@ -14,7 +13,7 @@ export type SavedCreateRuntimePrefs = {
   runtime: Provider;
   accountId: string;
   accountSelectionStrategy: AccountSelectionStrategy;
-  lifecycle: RuntimeChoice['lifecycle'];
+  lifecycle: 'save' | 'smart' | 'retain';
   retainIdleMinutes: number;
   maxRuntime: number;
 };
@@ -85,9 +84,9 @@ export function loadCreateRuntimePrefs(): SavedCreateRuntimePrefs {
       DEFAULT_GPU_ACCOUNT_STRATEGY,
     );
     const rawLifecycle = parsed.lifecycle;
-    const lifecycle: RuntimeChoice['lifecycle'] = rawLifecycle === 'batch' || rawLifecycle === 'smart' || rawLifecycle === 'save'
+    const lifecycle: SavedCreateRuntimePrefs['lifecycle'] = rawLifecycle === 'retain' || rawLifecycle === 'smart' || rawLifecycle === 'save'
       ? rawLifecycle
-      : rawLifecycle === 'retain' ? 'smart' : 'save';
+      : 'save';
     const retainIdleMinutes = typeof parsed.retainIdleMinutes === 'number' && Number.isInteger(parsed.retainIdleMinutes) && parsed.retainIdleMinutes >= 1
       ? parsed.retainIdleMinutes : 15;
     const maxRuntime = typeof parsed.maxRuntime === 'number' && Number.isInteger(parsed.maxRuntime) && parsed.maxRuntime >= 1

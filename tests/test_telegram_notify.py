@@ -250,20 +250,7 @@ def test_p2_batch_expiry_billing_and_daily_report(tg_env):
         daily_report_hour=23,
     )
 
-    # 1. Batch summary on terminal transition
-    batch, _ = repo.create_batch(
-        "owner",
-        [
-            {"project_id": "p1", "workflow_key": "wf/test", "workflow_version": 1, "execution_policy": {"provider": "mock"}},
-            {"project_id": "p1", "workflow_key": "wf/test", "workflow_version": 1, "execution_policy": {"provider": "mock"}},
-        ],
-        "batch-idem-1",
-        {"mode": "batch"},
-    )
-    for jid in batch["job_ids"]:
-        repo.transition_job(jid, "owner", "completed", "done", {}, now)
-
-    # 2. Instance nearing hard deadline + closed usage segment bill
+    # 1. Instance nearing hard deadline + closed usage segment bill
     with store.db_lock(), store.Session.begin() as session:
         session.add(
             GpuInstanceRow(
@@ -312,7 +299,6 @@ def test_p2_batch_expiry_billing_and_daily_report(tg_env):
 
     deliveries = telegram_notify.list_recent_deliveries(store, "owner", limit=20)
     by_key = {d["event_key"]: [x["title"] for x in deliveries if x["event_key"] == d["event_key"]] for d in deliveries}
-    assert "batch_summary" in by_key
     assert any("即将到达" in (t or "") for t in by_key.get("instance_expiry_billing", []))
     assert any("CU 结算" in (t or "") for t in by_key.get("instance_expiry_billing", []))
     assert any("每日 CU 消费简报" in (t or "") for t in by_key.get("daily_report", []))
@@ -430,15 +416,14 @@ def test_enqueue_in_tx_failure_isolated_by_savepoint(tg_env):
 
     store, repo = tg_env
     now = 1_700_060_400.0
-    _enable_tg(store, events={"batch_summary": True})
+    _enable_tg(store, events={"instance_expiry_billing": True})
 
-    batch, _ = repo.create_batch(
+    job, _ = repo.create_job(
         "owner",
-        [{"project_id": "p1", "workflow_key": "wf/test", "workflow_version": 1, "execution_policy": {"provider": "mock"}}],
-        "batch-savepoint-idem",
-        {"mode": "batch"},
+        {"project_id": "p1", "kind": "native-comfy", "execution_policy": {"provider": "mock"}},
+        "job-savepoint-idem",
     )
-    job_id = batch["job_ids"][0]
+    job_id = job["id"]
 
     # Inject a deterministic DB write failure on telegram_notifications.
     with store.engine.begin() as conn:
@@ -457,9 +442,7 @@ def test_enqueue_in_tx_failure_isolated_by_savepoint(tg_env):
 
     assert updated_job["state"] == "completed"
     persisted_job = repo.get("jobs", job_id, "owner")
-    persisted_batch = repo.get("batches", batch["id"], "owner")
     assert persisted_job is not None and persisted_job["state"] == "completed"
-    assert persisted_batch is not None and persisted_batch["state"] == "completed"
     assert telegram_notify.list_recent_deliveries(store, "owner") == []
 
 

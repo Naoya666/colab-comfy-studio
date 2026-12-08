@@ -141,13 +141,12 @@ def test_cpu_lifecycle_privacy_idempotency_and_explicit_reuse(studio):
     job = tick_to(scheduler, repo, job_id, "completed", "failed")
     assert job["state"] == "completed", job
     assert job["reverse_result"]["format"] == "tags"
-    assert job["instance_pool"] == "creation"
+    assert job["instance_pool"] == "reverse"
     assert job["reverse_request"]["effective_spec"] == CPU
     assert repo.store.list("assets", OWNER) == []
     assert not path.exists()
     assert submit(client, body, "cpu").json()["data"]["id"] == job_id
     assert submit(client, {**body, "staged_image_id": "invalid"}, "cpu").status_code == 409
-    assert client.post(f"/api/gpu/jobs/{job_id}/retry", headers={"Idempotency-Key": "retry"}).status_code == 409
 
     second = submission(project, stage(client), target_mode="reuse_instance", target_instance_id=job["instance_id"],
                         lifecycle="save")
@@ -225,23 +224,13 @@ def test_native_downgrade_fence_probe_rollback_and_cancellation(studio):
 
 def test_json_schema_bound_on_server_and_queue_expiration(studio):
     client, repo, project = studio
-    repo.create("workflows", OWNER, {
-        "workflow_key": "reverse-json", "workflow_version": "1.0.0", "state": "published",
-        "manifest": {"parameters": {"prompt": {"type": "json", "default": {"scene": "Mountain"},
-                                             "json_schema": {"type": "object"}}}},
-    }, record_id="json-wf")
     staged = stage(client)
     request = submission(project, staged, compute_spec=T4, model_key="qwen3-vl-8b-instruct-q4",
                          output_style="workflow_json", workflow_id="json-wf")
     assert submit(client, {**request, "schema_spec": {"malicious": True}}).status_code == 422
-    assert submit(client, {**request, "compute_spec": CPU}).status_code == 422
-    response = submit(client, request)
-    assert response.status_code == 202, response.text
-    job_id = response.json()["data"]["id"]
-    job = tick_to(Scheduler(repo), repo, job_id, "completed", "failed")
-    assert job["reverse_result"]["parsed_json"] == {"scene": "Mountain"}
-    assert job["reverse_result"]["json_valid"] is True
-    assert job["snapshot"]["schema_spec"]["json_schema"] == {"type": "object"}
+    assert submit(client, {**request, "output_style": "english_detailed", "compute_spec": CPU}).status_code == 422
+    # Creation-mode workflow_json style is retired in Native-unified Phase 1
+    assert submit(client, request).status_code == 409
 
     expired = submit(client, submission(project, stage(client))).json()["data"]["id"]
     repo.update("jobs", expired, {"reverse_queue_deadline": time.time() - 1}, OWNER)

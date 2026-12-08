@@ -1222,46 +1222,8 @@ def _studio_published_workflows(
     plugin_lookup: dict[str, str],
     known_plugins: set[str],
 ) -> list[dict[str, Any]]:
-    rows = repo.list("workflows", owner_id)
-    out: list[dict[str, Any]] = []
-    for row in rows:
-        if row.get("state") != "published" and not row.get("active"):
-            continue
-        graph = row.get("api_graph") or row.get("workflow") or {}
-        deps = extract_workflow_dependencies(
-            graph,
-            telemetry_node_map=telemetry_node_map,
-            plugin_lookup=plugin_lookup,
-            known_plugins=known_plugins,
-        )
-        plugins_set = set(deps["plugins"])
-        manifest = row.get("manifest") if isinstance(row.get("manifest"), dict) else {}
-        for cn in manifest.get("custom_nodes") or []:
-            if isinstance(cn, dict):
-                matched = _match_plugin_by_meta(cn.get("dir"), cn.get("repo"), plugin_lookup)
-                if matched:
-                    plugins_set.add(matched)
-        name = row.get("workflow_key") or row.get("name") or row.get("id")
-        from .workflow_lint import extract_workflow_fingerprint
-
-        fingerprint = extract_workflow_fingerprint(graph)
-        out.append(
-            {
-                "id": str(row.get("id") or name),
-                "source": "studio_db",
-                "path": str(name),
-                "size_bytes": 0,
-                "modified_at": _iso_to_epoch(row.get("updated_at") or row.get("created_at")),
-                "node_count": deps["node_count"],
-                "plugins": sorted(plugins_set),
-                "plugin_nodes": deps["plugin_nodes"],
-                "unresolved_nodes": deps["unresolved_nodes"],
-                "fingerprint": fingerprint,
-                "readonly": True,
-            }
-        )
-    out.sort(key=lambda item: item["path"])
-    return out
+    # Creation Mode published workflows were removed in the Native-unified refactor.
+    return []
 
 
 def _scan_drive_workflows(

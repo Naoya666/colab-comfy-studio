@@ -2,7 +2,6 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   ArrowLeft,
-  ArrowLeftRight,
   Check,
   Coins,
   Copy,
@@ -10,7 +9,6 @@ import {
   ExternalLink,
   HardDrive,
   Layers,
-  Play,
   RefreshCw,
   RotateCcw,
   ScrollText,
@@ -26,16 +24,12 @@ import {
   freeNativeMemory,
   getInstanceInspector,
   getNativeLocalStorage,
-  getWorkbench,
   restartNativeComfy,
-  workbenchAction,
-  type GpuParameter,
   type InstanceBillingSummary,
   type InstanceInspectorEvent,
   type InstanceInspectorResponse,
   type NativeLocalStorageOverview,
   type NativeTelemetry,
-  type Workbench,
 } from '../lib/gpu-api';
 import { getInstanceHistory, type InstanceHistory, type InstanceHistoryJob } from '../lib/instance-history';
 import { jobErrorRows } from '../lib/job-error-copy';
@@ -44,29 +38,15 @@ import { jobStageLabel, jobStateLabel } from '../lib/job-stage-rows';
 import { formatInstanceTime as formatTime } from '../lib/instance-time';
 import { gpuLabel } from '../lib/gpu-label';
 import {
-  canShowTransferButton,
   domainBadgeLabel,
   domainBadgeTone,
   formatVmElapsed,
-  transferDisabledReason,
-} from '../lib/domain-transfer';
-import { isCreationPoolInstance } from '../lib/instance-submission';
+} from '../lib/instance-display';
 import { useSmartPoll } from '../lib/smart-poll';
 import type { GpuInstance } from './AccountDirectory';
 import { ConfirmDialog } from './Feedback';
-import { WorkflowGraphPreview, type WorkflowGraphPreviewData } from './WorkflowGraphPreview';
 import styles from './v020.module.css';
 
-export interface ReviewedWorkflow {
-  workflow_key: string;
-  workflow_version: string | number;
-  model_id?: string;
-  description?: string;
-  mock?: boolean;
-  parameters?: GpuParameter[];
-  draft?: { values?: Record<string, unknown> };
-  [key: string]: unknown;
-}
 export interface WorkbenchArtifact {
   id?: string;
   name?: string;
@@ -78,31 +58,15 @@ export interface WorkbenchArtifact {
   [key: string]: unknown;
 }
 export interface WorkbenchLog { id?: string; message?: string; created_at?: string; [key: string]: unknown; }
-export interface InstanceWorkbenchState extends Workbench {
-  allowed_workflows?: ReviewedWorkflow[];
-  read_only?: boolean;
-  comfy?: { available?: boolean; verified?: boolean };
-  artifacts?: WorkbenchArtifact[];
-  logs?: Array<WorkbenchLog | string>;
-  parameters?: GpuParameter[];
-  values?: Record<string, unknown>;
-  graph?: unknown;
-  [key: string]: unknown;
-}
 export interface WorkbenchApi {
-  getInstanceWorkbench: (instanceId: string) => Promise<InstanceWorkbenchState>;
   getInstanceHistory: (instanceId: string) => Promise<InstanceHistory>;
   getInstanceInspector: (instanceId: string, refreshTelemetry?: boolean) => Promise<InstanceInspectorResponse>;
-  workbenchAction: (instanceId: string, action: string, params: Record<string, unknown>, idempotencyKey: string) => Promise<unknown>;
 }
 export interface InstanceWorkbenchProps {
   instance: GpuInstance;
   api?: Partial<WorkbenchApi>;
   onBack?: () => void;
-  onQueued?: (result: unknown) => void;
-  onContinue?: (instance: GpuInstance) => void;
   onOpenNative?: () => void;
-  onTransfer?: (instance: GpuInstance) => void;
   onRetain?: (instance: GpuInstance) => void;
   onStop?: (instance: GpuInstance) => void;
   onRefresh?: () => void;
@@ -127,10 +91,6 @@ let keySequence = 0;
 function newKey(prefix: string) { keySequence += 1; return `${prefix}-${Date.now().toString(36)}-${keySequence.toString(36)}`; }
 function instanceId(instance: GpuInstance) { return instance.id || instance.instance_id || ''; }
 function record(value: unknown): Record<string, unknown> { return value && typeof value === 'object' ? value as Record<string, unknown> : {}; }
-function recordPayload(value: unknown): InstanceWorkbenchState {
-  const body = record(value);
-  return (body.data && typeof body.data === 'object' ? body.data : value || {}) as InstanceWorkbenchState;
-}
 function inspectorPayload(value: unknown): InstanceInspectorResponse {
   const body = record(value);
   return (body.data && typeof body.data === 'object' ? body.data : value || {}) as InstanceInspectorResponse;
@@ -180,18 +140,14 @@ function instanceStateLabel(value?: string): string {
 function poolName(pool?: string | null): string {
   return ({
     native: '原生 ComfyUI',
-    creation: '创作池',
-    ephemeral: '冒烟域',
-  } as Record<string, string>)[String(pool || 'creation')] || String(pool || '—');
+    reverse: '反推运行时',
+    cpu_transfer: 'CPU 传输',
+  } as Record<string, string>)[String(pool || 'native')] || String(pool || '—');
 }
 function sessionKindLabel(kind?: string | null): string {
   return ({
     native_comfy: '原生 ComfyUI 会话',
-    smart_reuse: '创作池复用会话',
-    single_job: '单任务会话',
-    multi_domain: '跨域转移会话',
-    smoke: '工作流冒烟',
-    prep: '环境准备',
+    reverse: '图像反推会话',
     model_transfer: '模型传输',
   } as Record<string, string>)[String(kind || '')] || String(kind || '—');
 }
@@ -265,16 +221,13 @@ function jobTiming(job: InstanceHistoryJob): Array<[string, string, string]> {
 }
 
 const defaultWorkbenchApi: WorkbenchApi = {
-  getInstanceWorkbench: async (id) => getWorkbench(id) as Promise<InstanceWorkbenchState>,
   getInstanceHistory: async (id) => historyPayload(await getInstanceHistory(id)),
   getInstanceInspector: async (id, refreshTelemetry = false) => inspectorPayload(await getInstanceInspector(id, refreshTelemetry)),
-  workbenchAction: (id, action, params, key) => workbenchAction(id, action as Parameters<typeof workbenchAction>[1], params, key),
 };
 
 const DOMAIN_TONE_CLASS: Record<ReturnType<typeof domainBadgeTone>, string> = {
-  creation: styles.domainCreation,
   native: styles.domainNative,
-  ephemeral: styles.domainEphemeral,
+  reverse: styles.domainCreation,
   cpu: styles.domainCpu,
 };
 
@@ -284,9 +237,7 @@ export function InstanceWorkbench({
   instance,
   api,
   onBack,
-  onContinue,
   onOpenNative,
-  onTransfer,
   onRetain,
   onStop,
   onRefresh,
@@ -296,7 +247,6 @@ export function InstanceWorkbench({
   const [tab, setTab] = useState<InspectorTab>('overview');
   const [inspector, setInspector] = useState<InstanceInspectorResponse | null>(null);
   const [history, setHistory] = useState<InstanceHistory | null>(null);
-  const [workbenchMeta, setWorkbenchMeta] = useState<InstanceWorkbenchState | null>(null);
   const [nativeStorage, setNativeStorage] = useState<NativeLocalStorageOverview | null>(null);
   const [storageLoading, setStorageLoading] = useState(false);
   const [storageError, setStorageError] = useState('');
@@ -307,7 +257,6 @@ export function InstanceWorkbench({
   const [error, setError] = useState('');
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [confirmRestart, setConfirmRestart] = useState(false);
-  const [previewWorkflow, setPreviewWorkflow] = useState<ReviewedWorkflow | null>(null);
   const [copiedId, setCopiedId] = useState(false);
   const [copiedLogs, setCopiedLogs] = useState(false);
 
@@ -320,7 +269,6 @@ export function InstanceWorkbench({
   const keyRef = useRef<Record<string, string>>({});
   const requestGeneration = useRef(0);
   const storageAttemptedRef = useRef<string>('');
-  const workbenchAttemptedRef = useRef<string>('');
 
   const liveInstance: GpuInstance = useMemo(() => {
     const fromInspector = inspector?.instance;
@@ -386,26 +334,13 @@ export function InstanceWorkbench({
     }
   }, []);
 
-  const loadWorkbenchCatalog = useCallback(async (targetId: string, generation = requestGeneration.current) => {
-    try {
-      const raw = await workbenchApi.getInstanceWorkbench(targetId);
-      if (generation !== requestGeneration.current) return;
-      setWorkbenchMeta(recordPayload(raw));
-    } catch {
-      // Optional catalog for graph preview; ignore if unavailable.
-    }
-  }, [workbenchApi]);
-
   useEffect(() => {
     const generation = ++requestGeneration.current;
     storageAttemptedRef.current = '';
-    workbenchAttemptedRef.current = '';
     setInspector(null);
     setHistory(null);
-    setWorkbenchMeta(null);
     setNativeStorage(null);
     setStorageError('');
-    setPreviewWorkflow(null);
     setBusyAction(null);
     setStatus('');
     setError('');
@@ -439,11 +374,7 @@ export function InstanceWorkbench({
       storageAttemptedRef.current = id;
       void loadNativeStorage(generation);
     }
-    if (!workbenchMeta && workbenchAttemptedRef.current !== id) {
-      workbenchAttemptedRef.current = id;
-      void loadWorkbenchCatalog(id, generation);
-    }
-  }, [id, tab, inspector?.runtime, nativeStorage, storageLoading, storageError, workbenchMeta, loadNativeStorage, loadWorkbenchCatalog]);
+  }, [id, tab, inspector?.runtime, nativeStorage, storageLoading, storageError, loadNativeStorage]);
 
   useSmartPoll(
     useCallback(async () => {
@@ -559,31 +490,6 @@ export function InstanceWorkbench({
     }
   };
 
-  const loadGraphPreview = useCallback(async (): Promise<WorkflowGraphPreviewData> => {
-    if (!previewWorkflow) throw new Error('未选择工作流');
-    const result = recordPayload(
-      await workbenchApi.workbenchAction(
-        id,
-        'get_reviewed_graph',
-        { workflow_key: previewWorkflow.workflow_key, workflow_version: previewWorkflow.workflow_version },
-        keyFor('get_reviewed_graph'),
-      ),
-    );
-    const graph = record(result);
-    clearKey('get_reviewed_graph');
-    return {
-      workflow_key: previewWorkflow.workflow_key,
-      workflow_version: previewWorkflow.workflow_version,
-      model_id: previewWorkflow.model_id,
-      description: previewWorkflow.description,
-      reviewed: true,
-      published: true,
-      ui_graph: graph.ui_graph,
-      api_graph: graph.api_graph || graph.graph,
-      parameters: (previewWorkflow.parameters || []) as unknown as Array<Record<string, unknown>>,
-    };
-  }, [id, previewWorkflow, workbenchApi]);
-
   const billing: InstanceBillingSummary | null = inspector?.billing || null;
   const runtime = inspector?.runtime || null;
   const telemetry: NativeTelemetry | null = runtime?.telemetry || null;
@@ -693,14 +599,11 @@ export function InstanceWorkbench({
 
   const domainText = domainBadgeLabel(liveInstance);
   const domainTone = domainBadgeTone(liveInstance);
-  const canContinue = active && isCreationPoolInstance(liveInstance) && !['releasing', 'transferring'].includes(String(liveInstance.state || ''));
-  const showTransfer = canShowTransferButton(liveInstance);
-  const transferBlock = transferDisabledReason(liveInstance);
   const canRetain = (
     active
     && !liveInstance.manual_stop_requested
-    && !['transferring', 'releasing'].includes(String(liveInstance.state || ''))
-    && liveInstance.instance_pool !== 'ephemeral'
+    && String(liveInstance.state || '') !== 'releasing'
+    && liveInstance.instance_pool !== 'cpu_transfer'
     && !liveInstance.native_bootstrap_failed
     && !runtime?.native_draining
   );
@@ -712,28 +615,6 @@ export function InstanceWorkbench({
   const ramPct = percentOf(telemetry?.ram_used_bytes, telemetry?.ram_total_bytes);
   const diskPct = percentOf(telemetry?.disk_used_bytes, telemetry?.disk_total_bytes);
 
-  const transferTimeline = useMemo(() => {
-    const fromInst = Array.isArray(liveInstance.transfer_history) ? liveInstance.transfer_history : [];
-    if (fromInst.length > 0) {
-      return fromInst.map((item, idx) => ({
-        key: item.transfer_id || String(idx),
-        from: poolName(item.from_pool),
-        to: poolName(item.to_pool),
-        at: item.completed_at || item.started_at || null,
-        generation: item.domain_generation,
-      }));
-    }
-    const fromBilling = Array.isArray(billing?.domain_transfers) ? billing.domain_transfers : [];
-    return fromBilling.map((item, idx) => ({
-      key: `bill-${idx}`,
-      from: poolName(item.from_pool),
-      to: poolName(item.to_pool),
-      at: item.at || null,
-      generation: undefined,
-    }));
-  }, [liveInstance.transfer_history, billing?.domain_transfers]);
-
-  const creationRuntime = (runtime?.creation_runtime || liveInstance.creation_runtime) as Record<string, unknown> | null | undefined;
   const completedCount = inspector?.summary?.completed_jobs ?? historyJobs.filter((j) => String(j.state).toLowerCase() === 'completed').length;
   const failedCount = inspector?.summary?.failed_jobs ?? historyJobs.filter((j) => ['failed', 'cancelled', 'timed_out'].includes(String(j.state).toLowerCase())).length;
   const visibleJobs = showAllJobs ? filteredJobs : filteredJobs.slice(0, HISTORY_COLLAPSED_LIMIT);
@@ -776,12 +657,6 @@ export function InstanceWorkbench({
 
       {/* Domain-aware Quick Actions */}
       <div className={styles.inspectorActionBar} aria-label="快捷运维操作">
-        {canContinue && onContinue && (
-          <button type="button" className={styles.button} onClick={() => onContinue(liveInstance)}>
-            <Play size={14} aria-hidden />
-            <span>用此实例创作</span>
-          </button>
-        )}
         {runtime?.is_native_live && onOpenNative && (
           <button type="button" className={styles.button} onClick={onOpenNative}>
             <ExternalLink size={14} aria-hidden />
@@ -810,18 +685,6 @@ export function InstanceWorkbench({
             <span>{busyAction === 'restart_native' ? '重启中…' : '重启 ComfyUI'}</span>
           </button>
         )}
-        {showTransfer && onTransfer && (
-          <button
-            type="button"
-            className={styles.buttonSecondary}
-            disabled={Boolean(transferBlock) || Boolean(busyAction)}
-            title={transferBlock || '保留物理 GPU 并洁净重建目标域环境'}
-            onClick={() => onTransfer(liveInstance)}
-          >
-            <ArrowLeftRight size={14} aria-hidden />
-            <span>转移域</span>
-          </button>
-        )}
         {canRetain && onRetain && (
           <button type="button" className={styles.buttonSecondary} disabled={Boolean(busyAction)} onClick={() => onRetain(liveInstance)}>
             <Timer size={14} aria-hidden />
@@ -842,7 +705,7 @@ export function InstanceWorkbench({
       {liveInstance.native_bootstrap_failed && active && (
         <div className={styles.standbyAlert} role="status">
           <strong>原生 ComfyUI 启动失败，物理 GPU 正在洁净待命</strong>
-          <span>{liveInstance.native_bootstrap_error || '已清理失败残留，未销毁物理 GPU。可前往原生页重试或转移至创作池。'}</span>
+          <span>{liveInstance.native_bootstrap_error || '已清理失败残留，未销毁物理 GPU。可前往原生页修改参数原地重试或手动停止释放。'}</span>
         </div>
       )}
       {isQuarantined && (
@@ -952,19 +815,8 @@ export function InstanceWorkbench({
             ) : (
               <div className={styles.detailGrid}>
                 <div className={styles.metaCell}><span>GPU 硬件</span><b>{gpuLabel(liveInstance)}</b></div>
-                <div className={styles.metaCell}><span>所属域</span><b>{domainText}（第 {liveInstance.domain_generation ?? 0} 代）</b></div>
+                <div className={styles.metaCell}><span>实例角色</span><b>{domainText}</b></div>
                 <div className={styles.metaCell}><span>当前任务</span><b>{liveInstance.current_job_id ? shortId(liveInstance.current_job_id) : '空闲'}</b></div>
-                <div className={styles.metaCell}><span>环境隔离</span><b>{liveInstance.venv_isolated ? '已支持域转移' : '旧版 / 非隔离'}</b></div>
-                {Boolean(creationRuntime && (creationRuntime.workflow_key || creationRuntime.process)) && (
-                  <div className={styles.metaCell}>
-                    <span>常驻工作流</span>
-                    <b>
-                      {creationRuntime?.workflow_key
-                        ? `${String(creationRuntime.workflow_key)}${creationRuntime.workflow_version != null ? ` v${String(creationRuntime.workflow_version)}` : ''}`
-                        : `进程 ${String(creationRuntime?.process || '')}`}
-                    </b>
-                  </div>
-                )}
                 {liveInstance.last_error_code && (
                   <div className={styles.metaCell}><span>最近错误码</span><b>{liveInstance.last_error_code}</b></div>
                 )}
@@ -1024,20 +876,6 @@ export function InstanceWorkbench({
                 </small>
               </div>
             </div>
-
-            {transferTimeline.length > 0 && (
-              <div className={styles.transferTimelineBox}>
-                <span className={styles.muted}>域转移轨迹（同一物理 GPU 复用的域历史）</span>
-                <div className={styles.transferChain}>
-                  {transferTimeline.map((step) => (
-                    <span key={step.key} className={styles.transferChip}>
-                      {step.from} → {step.to}
-                      {step.at ? ` · ${formatTime(typeof step.at === 'number' ? new Date(step.at * 1000).toISOString() : step.at)}` : ''}
-                    </span>
-                  ))}
-                </div>
-              </div>
-            )}
           </div>
 
           {/* Instance Metadata */}
@@ -1161,19 +999,6 @@ export function InstanceWorkbench({
                           <span className={`${styles.stateBadge} ${String(job.state).toLowerCase() === 'failed' ? styles.bad : String(job.state).toLowerCase() === 'completed' ? styles.good : ''}`}>
                             {jobStateLabel(job.state)}
                           </span>
-                          {canPreviewGraph && (
-                            <button
-                              type="button"
-                              className={styles.buttonSecondary}
-                              onClick={() => setPreviewWorkflow({
-                                workflow_key: String(job.workflow_key),
-                                workflow_version: job.workflow_version as string | number,
-                                model_id: typeof job.model_id === 'string' ? job.model_id : undefined,
-                              })}
-                            >
-                              Graph
-                            </button>
-                          )}
                         </div>
                       </div>
                       {job.error && (
@@ -1441,52 +1266,9 @@ export function InstanceWorkbench({
               {telemetry?.comfyui_version && (
                 <div className={styles.metaCell}><span>ComfyUI</span><b>{telemetry.comfyui_version}</b></div>
               )}
-              {creationRuntime && Object.entries(creationRuntime).slice(0, 6).map(([k, v]) => (
-                <div className={styles.metaCell} key={k}>
-                  <span>运行态 · {k}</span>
-                  <b>{typeof v === 'object' ? JSON.stringify(v) : String(v ?? '—')}</b>
-                </div>
-              ))}
             </div>
           </div>
-
-          {!!workbenchMeta?.allowed_workflows?.length && (
-            <div className={styles.workbenchPanel}>
-              <div className={styles.cardTop}>
-                <div>
-                  <h3>已发布受审查工作流参考</h3>
-                  <p className={styles.muted}>离线安全查看工作流节点结构（Graph），运行任务请使用左侧「创作」页或顶部「用此实例创作」。</p>
-                </div>
-                <span className={styles.stateBadge}>{workbenchMeta.allowed_workflows.length} 个工作流</span>
-              </div>
-              <div className={styles.modelCacheList}>
-                {workbenchMeta.allowed_workflows.map((wf) => (
-                  <div className={styles.modelCacheRow} key={`${wf.workflow_key}@${wf.workflow_version}`}>
-                    <div className={styles.minWidth}>
-                      <b>{wf.workflow_key} · v{String(wf.workflow_version)}</b>
-                      {wf.description && <small className={styles.muted}>{wf.description}</small>}
-                    </div>
-                    <button
-                      type="button"
-                      className={styles.buttonSecondary}
-                      onClick={() => setPreviewWorkflow(wf)}
-                    >
-                      查看 Graph
-                    </button>
-                  </div>
-                ))}
-              </div>
-            </div>
-          )}
         </div>
-      )}
-
-      {previewWorkflow && (
-        <WorkflowGraphPreview
-          workflow={previewWorkflow}
-          loadPreview={loadGraphPreview}
-          onClose={() => setPreviewWorkflow(null)}
-        />
       )}
 
       <ConfirmDialog

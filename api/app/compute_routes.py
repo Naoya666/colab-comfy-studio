@@ -15,14 +15,10 @@ from .gpu.colab import GoogleColabProvider
 from .gpu.compute import GpuConfig
 from .gpu.cu_guard import CuGuardService
 from .gpu.google import GoogleService
-from .gpu.manifest import digest
+from .gpu.hashing import digest
 from .gpu.model_download_priority import (
     model_download_priority_settings,
     save_model_download_priority_settings,
-)
-from .gpu.output_transport import (
-    creation_output_transport_settings,
-    save_creation_output_transport_settings,
 )
 from .gpu.rates import (
     dynamic_rate_map,
@@ -234,147 +230,6 @@ def _require_account(repo, owner_id: str, account_id: str | None, *, require_all
     return account
 
 
-
-@router.post("/admin/compute/smoke")
-def cuda_smoke(body: dict, request: Request, user=Depends(current_user), st=Depends(get_store)):
-    admin(user)
-    cfg = GpuConfig.from_env()
-    if body.get("confirmed") is not True:
-        raise APIError("CONFIRMATION_REQUIRED", "此测试会真实消费点数，必须明确确认", 403)
-    if not cfg.real_enabled:
-        raise APIError("REAL_GPU_DISABLED", "真实 GPU 开关尚未启用")
-    account_id = body.get("account_id")
-    if not isinstance(account_id, str) or not account_id.strip():
-        raise APIError("ACCOUNT_REQUIRED", "真实冒烟必须明确选择Google账号", 422)
-    key = request.headers.get("Idempotency-Key")
-    if not key or len(key) > 200:
-        raise APIError("IDEMPOTENCY_REQUIRED", "必须提供固定幂等键，重试沿用原值")
-    repo = Repository(st)
-    smoke_account = _require_account(repo, user["id"], account_id)
-    previous = next((j for j in repo.list("jobs", user["id"]) if j.get("idempotency_key") == key), None)
-    raw = {
-        "kind": "system-cuda-smoke",
-        "requested_spec": body.get("spec"),
-        "max_runtime_minutes": 5,
-        "execution_policy": {
-            "provider": "colab",
-            "account_id": account_id,
-            "max_runtime_minutes": 5,
-            "shutdown_after_job": True,
-        },
-    }
-    if previous:
-        if previous.get("body_hash") != digest(raw):
-            raise APIError("IDEMPOTENCY_CONFLICT", "幂等键已用于其他参数", 409)
-        return ok({"id": previous["id"], "job_id": previous["id"], "state": previous["state"]}, request, 202)
-    if body.get("spec") and smoke_account:
-        from .gpu.account_health import account_allows_allocation_spec, account_error
-
-        if not account_allows_allocation_spec(smoke_account, body.get("spec")):
-            raise account_error(
-                "ACCOUNT_SPEC_ALLOCATION_DISABLED",
-                account_alias=smoke_account.get("alias"),
-                spec=body.get("spec"),
-            )
-    CuGuardService(repo).check(user["id"], "colab", account_id)
-    google = GoogleService(repo, user["id"], account_id=account_id)
-    if not google.status()["colab"]["connected"]:
-        raise APIError("GOOGLE_NOT_CONNECTED", "请先完成个人 Colab OAuth 授权")
-    specs = GoogleColabProvider(repo, user["id"], account_id=account_id).list_specs()
-    eligible = [
-        s
-        for s in specs
-        if s.get("eligible") is True and (s.get("key") or {}).get("variant") in {"GPU", "VARIANT_GPU"}
-    ]
-    requested = body.get("spec")
-    if requested:
-        eligible = [s for s in eligible if s.get("key") == requested.get("key", requested)]
-    if not eligible:
-        raise APIError("GPU_UNAVAILABLE", "当前账号没有符合请求的可用 GPU 规格")
-    if smoke_account:
-        from .gpu.account_health import account_allows_allocation_spec, account_error
-
-        allowed_eligible = [s for s in eligible if account_allows_allocation_spec(smoke_account, s)]
-        if not allowed_eligible:
-            raise account_error(
-                "ACCOUNT_SPEC_ALLOCATION_DISABLED",
-                account_alias=smoke_account.get("alias"),
-                spec=requested or eligible[0],
-            )
-        eligible = allowed_eligible
-    project_id = "system-smoke-" + user["id"][:40]
-    with st.dispatch_lock() as acquired:
-        if not acquired:
-            raise APIError("SCHEDULER_BUSY", "调度正在同步，请稍后用相同幂等键重试", 503, True)
-        from .gpu.native import guard_generation
-
-        guard_generation(repo, user["id"], raw["execution_policy"])
-        if not st.get("projects", project_id, user["id"]):
-            st.create(
-                "projects", user["id"], {"title": "GPU 可行性检查", "system": True}, record_id=project_id
-            )
-        job, created = repo.create_job(user["id"], raw, key)
-        if created:
-            rate = minute_rate(
-                eligible[0],
-                fallback_rate=cfg.unit_rate,
-                dynamic_rates=dynamic_rate_map(repo, user["id"]),
-            )
-            snapshot = {
-                "system_smoke": True,
-                "manifest": {
-                    "executor": "cuda-smoke",
-                    "parameters": {},
-                    "state": "published",
-                    "reviewed": True,
-                },
-                "resolved_params": {},
-                "api_graph": {},
-                "bound_graph": {},
-                "model_revision": None,
-                "workflow_sha256": digest({"system": "cuda-smoke", "version": 1}),
-                "dependency_lock": {},
-            }
-            job = repo.update(
-                "jobs",
-                job["id"],
-                {
-                    "project_id": project_id,
-                    "provider": "colab",
-                    "instance_pool": "ephemeral",
-                    "account_id": account_id,
-                    "requested_account_id": account_id,
-                    "execution_policy": raw["execution_policy"],
-                    "model_id": "system-cuda-smoke",
-                    "workflow_key": "system/cuda-smoke",
-                    "workflow_version": 1,
-                    "snapshot": snapshot,
-                    "requested_spec": eligible[0],
-                    "initial_requested_spec": eligible[0],
-                    "max_runtime_minutes": raw["max_runtime_minutes"],
-                    "estimated_units": raw["max_runtime_minutes"] * rate if rate is not None else None,
-                    "unit_rate": rate,
-                },
-                user["id"],
-            )
-            repo.event(
-                job["id"],
-                user["id"],
-                "queued",
-                f"已确认真实 CUDA 冒烟：仅测试 GPU，最长{raw['max_runtime_minutes']}分钟，结束即释放运行时",
-            )
-    return ok(
-        {
-            "id": job["id"],
-            "job_id": job["id"],
-            "state": job["state"],
-            "estimated_units": job["estimated_units"],
-        },
-        request,
-        202,
-    )
-
-
 @router.get("/settings/gpu-order")
 def get_gpu_order(request: Request, user=Depends(current_user), st=Depends(get_store)):
     return ok(gpu_spec_order_settings(st, user["id"]), request)
@@ -432,25 +287,6 @@ def put_model_download_priority_route(body: dict, request: Request, user=Depends
         raise APIError("SCHEDULER_BUSY", str(exc), 503, True) from exc
     live_synced = _sync_live_native_download_priority(st, user["id"])
     return ok({**saved, "live_synced": live_synced}, request)
-
-
-@router.get("/settings/creation-output-transport")
-def get_creation_output_transport_route(request: Request, user=Depends(current_user), st=Depends(get_store)):
-    return ok(creation_output_transport_settings(st, user["id"]), request)
-
-
-@router.put("/settings/creation-output-transport")
-def put_creation_output_transport_route(body: dict, request: Request, user=Depends(current_user), st=Depends(get_store)):
-    admin(user)
-    if not isinstance(body, dict) or "mode" not in body:
-        raise APIError("CREATION_OUTPUT_TRANSPORT_INVALID", "请提供有效的 mode 字段", 422)
-    try:
-        saved = save_creation_output_transport_settings(st, user["id"], body.get("mode"))
-    except ValueError as exc:
-        raise APIError("CREATION_OUTPUT_TRANSPORT_INVALID", str(exc), 422) from exc
-    except RuntimeError as exc:
-        raise APIError("SCHEDULER_BUSY", str(exc), 503, True) from exc
-    return ok(saved, request)
 
 
 @router.put("/settings/allocation-retry")

@@ -47,6 +47,7 @@ def make_job(repo, key, **extra):
         "owner-1",
         {
             "provider": "mock",
+            "instance_pool": "reverse",
             "project_id": "project-1",
             "model_id": "demo",
             "workflow_key": "demo",

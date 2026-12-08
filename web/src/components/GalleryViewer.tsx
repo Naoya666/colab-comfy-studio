@@ -108,8 +108,8 @@ export function GalleryViewer({
   onToast: (message: string, tone?: ToastItem['tone']) => void;
   onOpenJob?: (jobId: string) => void;
   onFavoriteStudio: (asset: GalleryAsset) => void;
-  onReuseStudio: (asset: GalleryAsset) => void;
-  onUseStudioAsReference: (asset: GalleryAsset) => void;
+  onReuseStudio?: (asset: GalleryAsset) => void;
+  onUseStudioAsReference?: (asset: GalleryAsset) => void;
   onUseStudioForUpscale?: (asset: GalleryAsset) => void;
   onUseStudioForReverse?: (asset: GalleryAsset) => void;
   onSendStudioToLlmAssistant?: (asset: GalleryAsset) => void;
@@ -926,10 +926,12 @@ export function GalleryViewer({
               <Star size={14} strokeWidth={1.6} fill={item.asset.favorite ? 'currentColor' : 'none'} aria-hidden />
               {item.asset.favorite ? '取消收藏' : '收藏'}
             </button>
-            <button className="button secondary small" type="button" disabled={!viewerJobId} onClick={() => onReuseStudio(item.asset)}>
-              <RotateCcw size={14} strokeWidth={1.6} aria-hidden />用同样参数再来一次
-            </button>
-            {(mime.startsWith('image/') || mime.startsWith('video/')) && (
+            {onReuseStudio && (
+              <button className="button secondary small" type="button" disabled={!viewerJobId} onClick={() => onReuseStudio(item.asset)}>
+                <RotateCcw size={14} strokeWidth={1.6} aria-hidden />用同样参数再来一次
+              </button>
+            )}
+            {(mime.startsWith('image/') || mime.startsWith('video/')) && onUseStudioAsReference ? (
               <ImageActionSplitButton
                 itemKey={`studio:${item.asset.id}`}
                 mime={mime}
@@ -943,6 +945,19 @@ export function GalleryViewer({
                 referenceSupported={referenceSupported}
                 upscaleAvailable={upscaleAvailable}
               />
+            ) : (
+              isImage && onUseStudioForReverse && (
+                <button
+                  className="button secondary small"
+                  type="button"
+                  disabled={studioOffloaded}
+                  title={studioOffloaded ? '本地原图已清理，请先从图床拉回本地后再反推' : '用图像反推提取提示词'}
+                  onClick={() => onUseStudioForReverse(item.asset)}
+                >
+                  <Sparkles size={14} strokeWidth={1.6} aria-hidden />
+                  反推提示词
+                </button>
+              )
             )}
             {isImage && onSetStudioAsPresetCover && (
               <button
@@ -1044,7 +1059,7 @@ export function GalleryViewer({
                 {nativeImgBed ? '图床管理（已上云）' : '图床管理'}
               </button>
             )}
-            {(onImportNativeReference || onUpscaleNativeOutput || onReverseNativeOutput) && (mime.startsWith('image/') || mime.startsWith('video/')) && (
+            {(onImportNativeReference || onUpscaleNativeOutput) && (mime.startsWith('image/') || mime.startsWith('video/')) ? (
               <ImageActionSplitButton
                 itemKey={`native:${item.asset.id}`}
                 mime={mime}
@@ -1058,6 +1073,18 @@ export function GalleryViewer({
                 referenceSupported={referenceSupported}
                 upscaleAvailable={upscaleAvailable}
               />
+            ) : (
+              isImage && onReverseNativeOutput && (
+                <button
+                  className="button secondary small"
+                  type="button"
+                  disabled={Boolean(importingRef)}
+                  onClick={() => void onReverseNativeOutput(item.asset)}
+                >
+                  <Sparkles size={14} strokeWidth={1.6} aria-hidden />
+                  {importingRef ? '准备反推…' : '反推提示词'}
+                </button>
+              )
             )}
             {mime === 'image/png' && (
               <button

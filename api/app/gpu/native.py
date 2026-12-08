@@ -22,7 +22,7 @@ from app.security import decrypt_secret
 
 from . import native_config
 from .compute import GpuConfig
-from .manifest import digest
+from .hashing import digest
 from .native_connection import (
     CLOUDFLARE,
     SSH,
@@ -703,7 +703,7 @@ def _admit_locked(
 
     if mode == CLOUDFLARE:
         CuGuardService(repo).check(owner, "colab", account, body.get("instance_id"))
-    from app.admission import _eligible_colab_accounts, _require_colab_account
+    from .account_admission import _eligible_colab_accounts, _require_colab_account
 
     from .account_health import account_error, require_drive_account
 
@@ -1140,7 +1140,7 @@ def _lease_identity(lease):
 
 
 def _smart_keepalive_allowed(repo, lease, now):
-    from .instances import POOL_CREATION, POOL_EPHEMERAL, POOL_NATIVE, instance_pool_of
+    from .instances import POOL_NATIVE, POOL_REVERSE, instance_pool_of
 
     instance_id = lease.get("instance_id")
     instance = repo.get("instances", instance_id, lease["owner_id"]) if instance_id else None
@@ -1160,11 +1160,8 @@ def _smart_keepalive_allowed(repo, lease, now):
         return False
     pool = instance_pool_of(instance)
     mode = instance.get("retention_mode")
-    if pool == POOL_CREATION:
+    if pool == POOL_REVERSE:
         if lease.get("native_comfy") or instance.get("native_comfy") or mode not in {"smart", "retain"}:
-            return False
-    elif pool == POOL_EPHEMERAL:
-        if lease.get("native_comfy") or instance.get("native_comfy") or mode != "retain":
             return False
     elif pool == POOL_NATIVE:
         if not (instance.get("native_bootstrap_failed") is True and not instance.get("native_ready") and mode == "retain"):

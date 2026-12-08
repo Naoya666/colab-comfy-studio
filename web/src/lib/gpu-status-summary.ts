@@ -1,6 +1,6 @@
 import type { GpuInstance } from '../components/AccountDirectory';
 import { formatAllocationRetryHeadline, formatRetrySpec } from './allocation-retry-copy';
-import { domainBadgeLabel, formatVmElapsed, instanceIdOfCard, isCpuInstance } from './domain-transfer';
+import { domainBadgeLabel, formatVmElapsed, instanceIdOfCard, isCpuInstance } from './instance-display';
 import type { GpuJob, GpuSettings, GpuUsage, GpuWorkflow, RecoveryPlan } from './gpu-api';
 import { jobStageLabel, jobStateLabel } from './job-stage-rows';
 import { isSystemJob } from './project-label';

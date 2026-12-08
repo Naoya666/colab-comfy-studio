@@ -4,7 +4,7 @@ import pytest
 from app.common import APIError, current_user, envelope
 from app.db import Store
 from app.gpu import native
-from app.gpu.instances import POOL_CREATION, POOL_NATIVE, AllocationError, InstanceConflict, InstanceService
+from app.gpu.instances import POOL_NATIVE, POOL_REVERSE, AllocationError, InstanceConflict, InstanceService
 from app.gpu.repository import Repository
 from app.instance_routes import RetentionInput, router
 from fastapi import FastAPI, Request
@@ -102,7 +102,7 @@ def test_retention_route_forwards_renewal_options(tmp_path):
     assert payload["hard_deadline_at"] == 10000.0
 
 
-def test_creation_pool_incremental_renewal_stacks_and_syncs_lease(tmp_path):
+def test_reverse_pool_incremental_renewal_stacks_and_syncs_lease(tmp_path):
     repo = _make_repo(tmp_path)
     now = [1000.0]
     service = InstanceService(repo, clock=lambda: now[0])
@@ -116,7 +116,7 @@ def test_creation_pool_incremental_renewal_stacks_and_syncs_lease(tmp_path):
     inst = repo.create("instances", "owner", {
         "state": "retained_idle",
         "provider": "mock",
-        "instance_pool": POOL_CREATION,
+        "instance_pool": POOL_REVERSE,
         "retention_mode": "smart",
         "retain_idle_minutes": 30,
         "lease_id": lease["id"],

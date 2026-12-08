@@ -272,7 +272,7 @@ class ModelLibrary:
         if expected:
             identity_key = f"sha256:{expected.lower()}"
         elif row["source_identity"] and source in {"huggingface", "civitai"}:
-            from .manifest import digest
+            from .hashing import digest
             identity_key = source + ":" + digest(row["source_identity"])
         elif row.get("drive_file_id"):
             identity_key = "drive:" + row["drive_file_id"]
@@ -717,15 +717,6 @@ class ModelLibrary:
                     if changed:
                         self.repo.update("model_dependencies", dep_rec["id"], {"dependencies": new_deps}, self.owner)
                         rebound_deps += 1
-                for reg_model in self.repo.list("models", self.owner):
-                    if reg_model.get("library_model_id") in dup_to_keeper:
-                        self.repo.update(
-                            "models",
-                            reg_model["id"],
-                            {"library_model_id": dup_to_keeper[reg_model["library_model_id"]]},
-                            self.owner,
-                        )
-                        rebound_models += 1
 
             return {
                 "dry_run": bool(dry_run),
@@ -744,91 +735,6 @@ class ModelLibrary:
             if not acquired:
                 raise ModelError("模型库正在执行其他变更操作，请稍后重试")
             return _execute()
-
-    def adopt_cache(self, workflow_id):
-        """Index reviewed target/hash entries from the existing Drive cache, without copying bytes."""
-        from .runtime_worker import DriveCache
-        workflow = self.repo.get("workflows", workflow_id, self.owner)
-        if not workflow:
-            raise ModelError("工作流不存在")
-        cache_config = self.drive.model_cache()
-        cache = DriveCache(cache_config["access_token"], cache_config["folder_id"])
-        adopted = []
-        for weight in deps.weights_of(workflow):
-            target = weight.get("target") or ""
-            split = deps.split_target_path(target)
-            if not split or split[0] not in deps.directories():
-                continue
-            category = split[0]
-            if any(m.get("sha256") == weight.get("sha256") and m.get("state") == "ready" for m in self.models()):
-                continue
-            entry = cache.lookup(target, weight.get("sha256"), weight.get("size"))
-            if entry:
-                model = self.add({"source": "legacy_cache", "drive_file_id": entry["id"], "filename": Path(target).name,
-                                  "relative_path": split[1],
-                                  "model_type": category, "expected_sha256": weight.get("sha256"),
-                                  "expected_size": weight.get("size")})
-                adopted.append(self.enqueue(model["id"], "verify"))
-        return adopted
-
-    def register_workflow_model(self, ident, data):
-        """Create a disabled registry family; normal license review and real smoke still apply."""
-        row = self.get(ident)
-        if row.get("state") != "ready":
-            raise ModelError("请先完成模型 Drive 准备与完整性校验")
-        key = data.get("model_key")
-        if not isinstance(key, str) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,100}", key):
-            raise ModelError("工作流模型标识仅支持字母、数字、点、下划线和短横线")
-        if any(m.get("model_id") == key for m in self.repo.list("models", self.owner)):
-            raise ModelError("工作流模型标识已存在")
-        return self.repo.create("models", self.owner, {
-            "model_id": key, "display_name": row["display_name"], "enabled": False, "is_mock": False,
-            "library_model_id": ident, "source_kind": row["source"], "source": row.get("source_url"),
-            "source_identity": row.get("source_identity"), "drive_file_id": row.get("drive_file_id"),
-            "model_sha256": row["sha256"], "revision": (row.get("source_identity") or {}).get("revision"),
-            "license": str(data.get("license") or "")[:200], "resource_profile": data.get("resource_profile") or {},
-            "review_approved": False, "license_accepted": False,
-            "disabled_reason": "等待管理员来源、许可审查及真实 GPU 冒烟验证"})
-
-    def export_bound_draft(self, workflow_id):
-        """Construct a reviewable new artifact with explicit Drive weights and a copied graph."""
-        from .registry import Registry
-        original = self.repo.get("workflows", workflow_id, self.owner)
-        if not original:
-            raise ModelError("工作流不存在")
-        bundle = {k: copy.deepcopy(original.get(k) or {}) for k in ("manifest", "api_graph", "object_info", "editable_graph")}
-        bundle.update(workflow_key=original["workflow_key"], model_id=original["model_id"])
-        bundle["manifest"].pop("version", None)
-        weights = deps.weights_of(original)
-        weights = copy.deepcopy(weights)
-        optional_targets: set[str] = set()
-        bound_targets: set[str] = set()
-        for d in self.dependency_record(workflow_id)["dependencies"]:
-            if not d.get("model_id"):
-                if (not d.get("required", True) or d.get("disabled")) and d.get("model_type") in deps.directories():
-                    optional_targets.add(deps.target_for(d))
-                continue
-            m = self.get(d["model_id"])
-            if m["state"] != "ready":
-                raise ModelError("请先准备全部绑定模型")
-            target = deps.target_for(d, m)
-            bound_targets.add(target)
-            weights = [w for w in weights if w.get("target") != target]
-            weights.append({"source": "drive", "drive_file_id": m["drive_file_id"], "sha256": m["sha256"], "size": m["size"], "target": target})
-            if d.get("strengths"):
-                for field, value in d["strengths"].items():
-                    deps.set_input(bundle["api_graph"][d["node_id"]]["inputs"], field, 0 if d.get("disabled") else value)
-        weights = [
-            w for w in weights
-            if not (w.get("source") in {"civitai", "manual"} and w.get("target") in optional_targets - bound_targets)
-        ]
-        pending_rebind = [w for w in weights if w.get("source") in {"civitai", "manual"}]
-        if pending_rebind:
-            names = [str(w.get("display_name") or w.get("filename") or w.get("target") or "未命名模型") for w in pending_rebind]
-            raise ModelError(f"仍有未绑定的 Civitai / 待重绑模型（{'、'.join(names[:4])}），请先在「模型依赖」中准备并绑定后再生成草稿")
-        bundle["manifest"].setdefault("dependencies", {})["weight_files"] = weights
-        bundle["manifest"].pop("weight_files", None)
-        return Registry(self.repo).import_workflow(self.owner, bundle)
 
 
 def max_file_bytes():
@@ -955,7 +861,7 @@ class ModelTransfer:
         cls.discard_cache(stream)
 
     def source_key(self):
-        from .manifest import digest
+        from .hashing import digest
 
         return digest({key: self.model.get(key) for key in
                        ("download_url", "source_identity", "expected_size", "expected_sha256")})

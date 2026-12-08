@@ -63,14 +63,9 @@ class _DedicatedPortASGI:
                 elif msg["type"] == "lifespan.shutdown":
                     await send({"type": "lifespan.shutdown.complete"})
                     return
-        if self.kind == "creation":
-            from .creation_api import dispatch_creation_scope
+        from .native_proxy import dispatch_native_scope
 
-            await dispatch_creation_scope(self.studio_app, scope, receive, send, dedicated_port=True)
-        else:
-            from .native_proxy import dispatch_native_scope
-
-            await dispatch_native_scope(self.studio_app, scope, receive, send, dedicated_port=True)
+        await dispatch_native_scope(self.studio_app, scope, receive, send, dedicated_port=True)
 
 
 class PortListenerManager:
@@ -193,11 +188,8 @@ class PortListenerManager:
             return self.status(kind)
 
     async def start_from_store(self, store, owner: str = "owner") -> None:
-        from . import creation_api, native_api
+        from . import native_api
 
-        c_cfg = creation_api.config(store, owner)
-        if c_cfg.get("listen_port"):
-            await self.apply("creation", c_cfg["listen_port"], allow_lan=bool(c_cfg.get("allow_lan")), strict=False)
         n_pol = native_api.policy(store, owner)
         if n_pol.get("listen_port"):
             await self.apply("native", n_pol["listen_port"], allow_lan=bool(n_pol.get("allow_lan")), strict=False)

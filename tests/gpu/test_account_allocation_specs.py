@@ -14,7 +14,7 @@ from app.gpu.account_health import (
 from app.gpu.account_lifecycle import change as lifecycle_change
 from app.gpu.account_selection import STRATEGY_MAX_BALANCE, STRATEGY_SMART
 from app.gpu.accounts import AccountService
-from app.gpu.instances import POOL_CREATION, POOL_NATIVE, InstanceService
+from app.gpu.instances import POOL_NATIVE, POOL_REVERSE, InstanceService
 from app.gpu.model_sources import ModelError
 from app.gpu.model_transfer_colab import _select_colab_account
 from app.gpu.repository import Repository
@@ -88,7 +88,7 @@ def _add_idle_instance(repo: Repository, owner: str, aid: str, inst_id: str, spe
         {
             "account_id": aid,
             "provider": "colab",
-            "instance_pool": POOL_CREATION,
+            "instance_pool": POOL_REVERSE,
             "state": "retained_idle",
             "lease_id": lease["id"],
             "current_job_id": None,
@@ -111,7 +111,7 @@ def _job(
     reuse_action: str = "new",
     account_id: str | None = None,
     instance_id: str | None = None,
-    pool: str = POOL_CREATION,
+    pool: str = POOL_REVERSE,
 ):
     return {
         "id": job_id,
@@ -227,33 +227,6 @@ def test_max_balance_reuses_idle_instance_when_new_allocation_disabled(env):
 
     svc = InstanceService(repo, clock=lambda: 200.0)
 
-    # Preview under max_balance must see and offer acc-pro's reusable A100 instead of create_new on acc-ultra.
-    preview = svc.preview_creation_reuse(
-        owner,
-        project_id="proj-1",
-        provider="colab",
-        manifest={"compute_spec": A100},
-        creation_fingerprint=None,
-        selected_spec=A100,
-        account_id=None,
-        account_selection_strategy=STRATEGY_MAX_BALANCE,
-        instance_id=None,
-        lifecycle="smart",
-        retain_idle_minutes=15,
-    )
-    assert preview["decision"] != "create_new"
-    assert preview["target_instance"] is not None
-    assert preview["target_instance"]["instance_id"] == "inst-pro-a100"
-    assert preview["target_instance"]["account_id"] == "acc-pro"
-
-    # Creation API admission check must also recognize acc-pro's compatible A100.
-    capi_job = {
-        **_job(owner, "j-capi-check", A100, strategy=STRATEGY_MAX_BALANCE, reuse_action="auto"),
-        "creation_fingerprint": "fp-a100",
-    }
-    admission = svc.inspect_creation_api_admission(capi_job, [])
-    assert admission["status"] == "compatible_instance"
-
     # Auto reuse under max_balance MUST claim acc-pro's idle A100 instead of creating a new GPU on acc-ultra.
     reused = svc.allocate(_job(owner, "j-max-reuse-auto", A100, strategy=STRATEGY_MAX_BALANCE, reuse_action="auto"))
     assert reused["id"] == "inst-pro-a100"
@@ -321,7 +294,7 @@ def test_allocation_retry_skips_disallowed_account_for_a100_and_includes_for_l4(
         {
             "project_id": "proj-1",
             "provider": "colab",
-            "instance_pool": POOL_CREATION,
+            "instance_pool": POOL_REVERSE,
             "state": "allocating",
             "account_id": "acc-ultra",
             "account_alias_snapshot": "Ultra号",
@@ -407,7 +380,7 @@ def test_native_start_and_model_transfer_cpu_and_recovery_respect_disallowed_all
             owner,
             "acc-pro",
             True,
-            POOL_CREATION,
+            POOL_NATIVE,
             now=300.0,
             strategy=STRATEGY_SMART,
             project_id="proj-1",

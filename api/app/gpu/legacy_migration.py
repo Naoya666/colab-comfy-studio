@@ -481,7 +481,7 @@ def _backfill_instance_pool(bind) -> None:
     columns = _columns(bind, "gpu_instances")
     if "data" not in columns:
         return
-    valid_pools = {"native", "creation", "ephemeral"}
+    valid_pools = {"native", "reverse", "cpu_transfer"}
     job_rows = _rows(bind, "gpu_jobs")
     jobs_by_id: dict[str, dict] = {}
     jobs_by_instance: dict[str, list[dict]] = defaultdict(list)
@@ -563,9 +563,9 @@ def _backfill_instance_pool(bind) -> None:
             req_key = req_spec.get("key", req_spec) if isinstance(req_spec, dict) else {}
             is_cpu = isinstance(req_key, dict) and req_key.get("variant") in {"CPU", "VARIANT_CPU"}
             if is_cpu or any(_is_ephemeral_job(j) for j in related):
-                pool = "ephemeral"
+                pool = "cpu_transfer"
             else:
-                pool = "creation"
+                pool = "native"
         payload["instance_pool"] = pool
         bind.execute(
             text("UPDATE gpu_instances SET data=:data WHERE id=:id"),

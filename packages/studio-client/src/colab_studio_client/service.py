@@ -17,12 +17,10 @@ from typing import Any
 
 from .canvas import api_graph_to_canvas  # noqa: F401
 from .client import (
-    DEFAULT_LARGE_SEED,
     StudioClient,
     StudioClientError,
     load_json_file,
     parse_workflow_ref,
-    substitute_st_placeholders,
 )
 
 CONFIG_PATH = Path.home() / ".config" / "colab-comfy-studio" / "cli.json"
@@ -30,8 +28,6 @@ ACTIVE_JOB_STATES = frozenset({"queued", "validating", "waiting_for_capacity", "
 ACTIVE_MODEL_STATES = frozenset({"pending", "resolving", "downloading", "verifying", "uploading"})
 
 _STEM_CLEAN_RE = re.compile(r"[^a-z0-9]+")
-_PROMPT_KEY_RE = re.compile(r"(?:^|_)(?:prompt|caption)(?:$|_)", re.IGNORECASE)
-_NEGATIVE_KEY_RE = re.compile(r"neg", re.IGNORECASE)
 _NATIVE_STATUS_BULKY_KEYS = frozenset(
     {"events", "timeouts", "model_storage_defaults", "native_ssh_account_eligibility", "timing_details"}
 )
@@ -99,84 +95,6 @@ def coerce_int_seed(value: int | str | None, *, field_name: str = "seed") -> int
         if _PURE_INT_RE.fullmatch(cleaned):
             return int(cleaned)
     raise StudioClientError(f"{field_name} 必须为整数或纯数字字符串（收到 {value!r}）", code="CLI_INPUT")
-
-
-def coerce_workflow_params(
-    workflow_row: dict[str, Any] | None,
-    params: dict[str, Any] | None,
-) -> dict[str, Any]:
-    """Losslessly convert pure-integer strings inside params for integer/seed workflow parameters."""
-    if not params:
-        return {}
-    manifest = workflow_row.get("manifest") if isinstance(workflow_row, dict) else None
-    param_defs = manifest.get("parameters") if isinstance(manifest, dict) else None
-    int_keys: set[str] = set()
-    if isinstance(param_defs, dict):
-        for name, spec in param_defs.items():
-            if isinstance(spec, dict) and str(spec.get("type") or "").strip().lower() == "integer":
-                int_keys.add(str(name))
-    out: dict[str, Any] = {}
-    for k, v in params.items():
-        key_str = str(k)
-        key_lower = key_str.lower()
-        is_int_target = (
-            key_str in int_keys
-            or key_lower in {"seed", "noise_seed"}
-            or key_lower.endswith("_seed")
-        )
-        if is_int_target and isinstance(v, str):
-            cleaned = v.strip()
-            if _PURE_INT_RE.fullmatch(cleaned):
-                out[k] = int(cleaned)
-                continue
-        out[k] = v
-    return out
-
-
-def build_transfer_payload(
-    target_pool: str,
-    *,
-    confirmed: bool = True,
-    retain_idle_minutes: int | None = None,
-    creation_options: dict[str, Any] | None = None,
-    native_options: dict[str, Any] | None = None,
-    model_storage_mode: str | None = None,
-    cache_gb: int | None = None,
-    cache_max_age_minutes: int | None = None,
-    max_runtime_minutes: int | None = None,
-    plugin_generation: str | None = None,
-    expected_version: int | None = None,
-) -> dict[str, Any]:
-    """Build a normalized payload for POST /api/gpu/instances/{id}/transfer."""
-    payload: dict[str, Any] = {
-        "target_pool": target_pool,
-        "confirmed": confirmed,
-    }
-    if expected_version is not None:
-        payload["expected_version"] = int(expected_version)
-    if target_pool == "creation":
-        opts = dict(creation_options or {})
-        if retain_idle_minutes is not None:
-            opts["retain_idle_minutes"] = int(retain_idle_minutes)
-        if opts:
-            payload["creation_options"] = opts
-    elif target_pool == "native":
-        opts = dict(native_options or {})
-        if retain_idle_minutes is not None:
-            opts["retain_idle_minutes"] = int(retain_idle_minutes)
-        if model_storage_mode is not None:
-            opts["model_storage_mode"] = model_storage_mode
-        if cache_gb is not None:
-            opts["cache_gb"] = int(cache_gb)
-        if cache_max_age_minutes is not None:
-            opts["cache_max_age_minutes"] = int(cache_max_age_minutes)
-        if max_runtime_minutes is not None:
-            opts["max_runtime_minutes"] = int(max_runtime_minutes)
-        if plugin_generation is not None:
-            opts["plugin_generation"] = plugin_generation
-        if opts:
-            payload["native_options"] = opts
-    return payload
 
 
 def read_config(config_path: Path = CONFIG_PATH) -> dict[str, Any]:
@@ -249,70 +167,6 @@ def redact_api_access(data: Any) -> Any:
     if secret:
         scrubbed["secrets_redacted"] = True
     return scrubbed
-
-
-def extract_param_keys(manifest: dict[str, Any]) -> list[str]:
-    raw_params = manifest.get("parameters")
-    if isinstance(raw_params, dict):
-        return [str(k) for k in raw_params.keys()]
-    if isinstance(raw_params, list):
-        keys: list[str] = []
-        for item in raw_params:
-            if isinstance(item, dict):
-                name = item.get("name") or item.get("parameter") or item.get("id")
-                if isinstance(name, str) and name:
-                    keys.append(name)
-        return keys
-    return []
-
-
-def resolve_workflow_param_names(row: dict[str, Any]) -> tuple[str, str, str]:
-    """Return (prompt_key, negative_key, seed_key) for a workflow row."""
-    manifest = row.get("manifest") if isinstance(row.get("manifest"), dict) else {}
-    keys = extract_param_keys(manifest)
-    prompt_key = (
-        "prompt"
-        if "prompt" in keys
-        else next((k for k in keys if _PROMPT_KEY_RE.search(k) and "neg" not in k.lower()), "prompt")
-    )
-    if "negative_prompt" in keys:
-        negative_key = "negative_prompt"
-    elif "negative" in keys:
-        negative_key = "negative"
-    else:
-        negative_key = next((k for k in keys if _NEGATIVE_KEY_RE.search(k)), "negative_prompt")
-    if "seed" in keys:
-        seed_key = "seed"
-    elif "noise_seed" in keys:
-        seed_key = "noise_seed"
-    else:
-        seed_key = "seed"
-    return prompt_key, negative_key, seed_key
-
-
-def _summarize_dependency_scan(scan: Any) -> dict[str, int] | None:
-    if not isinstance(scan, list) or not scan:
-        return None
-    counts = {
-        "total": 0,
-        "matched": 0,
-        "needs_confirmation": 0,
-        "unresolved": 0,
-        "manual_review": 0,
-        "other": 0,
-    }
-    for dep in scan:
-        if not isinstance(dep, dict):
-            continue
-        counts["total"] += 1
-        st = str(dep.get("status") or "")
-        if st in counts:
-            counts[st] += 1
-        else:
-            counts["other"] += 1
-    if counts["other"] == 0:
-        counts.pop("other")
-    return counts
 
 
 def _truncate_text(value: Any, max_chars: int = 180) -> Any:
@@ -446,154 +300,6 @@ def _compact_gpu_diagnostics(diag: Any) -> dict[str, Any] | None:
     return out or None
 
 
-def summarize_workflow_models(row: dict[str, Any]) -> dict[str, list[str]] | None:
-    """Extract ultra-lightweight base model + active LoRA basenames for a Creation Mode workflow."""
-    if not isinstance(row, dict):
-        return None
-    fp = extract_workflow_fingerprint_local(row)
-    base_models = [*fp.get("checkpoints", []), *fp.get("diffusion_models", [])]
-    active_loras = [str(item["name"]) for item in fp.get("active_loras", []) if isinstance(item, dict) and item.get("name")]
-    if not base_models and not active_loras:
-        manifest = row.get("manifest") if isinstance(row.get("manifest"), dict) else {}
-        deps_obj = manifest.get("dependencies") if isinstance(manifest.get("dependencies"), dict) else {}
-        weights = manifest.get("weight_files") or deps_obj.get("weight_files") or []
-        if isinstance(weights, list):
-            for w in weights:
-                if not isinstance(w, dict):
-                    continue
-                target = str(w.get("target") or "").replace("\\", "/")
-                if not target:
-                    continue
-                bn = Path(target).name
-                low = target.lower()
-                if low.startswith(("checkpoints/", "diffusion_models/", "unet/")):
-                    if bn not in base_models:
-                        base_models.append(bn)
-                elif low.startswith("loras/"):
-                    if bn not in active_loras:
-                        active_loras.append(bn)
-    out: dict[str, list[str]] = {}
-    if base_models:
-        out["base_models"] = base_models
-    if active_loras:
-        out["active_loras"] = active_loras
-    return out or None
-
-
-def summarize_workflow_list_item(row: dict[str, Any], *, include_models: bool = True) -> dict[str, Any]:
-    """Ultra-slim projection for `workflow_list` so large catalogs stay compact."""
-    manifest = row.get("manifest") if isinstance(row.get("manifest"), dict) else {}
-    out: dict[str, Any] = {
-        "id": row.get("id"),
-        "workflow_key": row.get("workflow_key"),
-        "workflow_version": row.get("workflow_version"),
-        "title": manifest.get("title") or row.get("title"),
-        "model_id": row.get("model_id"),
-        "state": row.get("state"),
-        "active": bool(row.get("active")),
-    }
-    accel = _compact_spec_label(manifest.get("compute_spec"))
-    if accel:
-        out["accelerator"] = accel
-    modality = manifest.get("modality") or row.get("modality")
-    if modality and modality != "image":
-        out["modality"] = modality
-    if include_models:
-        models_summary = summarize_workflow_models(row)
-        if models_summary:
-            out["models_summary"] = models_summary
-    return out
-
-
-def summarize_workflow_row(row: dict[str, Any]) -> dict[str, Any]:
-    manifest = row.get("manifest") if isinstance(row.get("manifest"), dict) else {}
-    out: dict[str, Any] = {
-        "id": row.get("id"),
-        "workflow_key": row.get("workflow_key"),
-        "workflow_version": row.get("workflow_version"),
-        "model_id": row.get("model_id"),
-        "title": manifest.get("title") or row.get("title"),
-        "modality": manifest.get("modality") or row.get("modality"),
-        "state": row.get("state"),
-        "active": bool(row.get("active")),
-        "review_approved": bool(row.get("review_approved")),
-        "smoke_test_passed": bool(row.get("smoke_test_passed")),
-        "smoke_test_kind": row.get("smoke_test_kind"),
-        "compute_spec": manifest.get("compute_spec"),
-        "parameter_keys": extract_param_keys(manifest),
-        "updated_at": row.get("updated_at"),
-    }
-    if row.get("smoke_job_id"):
-        out["smoke_job_id"] = row.get("smoke_job_id")
-    if row.get("sha256"):
-        out["sha256"] = row.get("sha256")
-    dep_summary = _summarize_dependency_scan(row.get("model_dependency_scan"))
-    if dep_summary is not None:
-        out["dependency_summary"] = dep_summary
-    if row.get("model_auto_registered") is not None:
-        out["model_auto_registered"] = bool(row.get("model_auto_registered"))
-    if row.get("import_weight_summary") is not None:
-        out["import_weight_summary"] = row.get("import_weight_summary")
-    return out
-
-
-def summarize_registered_model_row(row: dict[str, Any]) -> dict[str, Any]:
-    keep = (
-        "id",
-        "model_id",
-        "display_name",
-        "enabled",
-        "review_approved",
-        "license_accepted",
-        "license_status",
-        "source_kind",
-        "modality",
-        "updated_at",
-    )
-    return {k: row[k] for k in keep if k in row}
-
-
-def summarize_workflow_upsert(result: dict[str, Any], *, full: bool = False) -> dict[str, Any]:
-    if full or not isinstance(result, dict):
-        return result
-    wf = result.get("workflow")
-    val = result.get("validation")
-    return {
-        "action": result.get("action"),
-        "workflow": summarize_workflow_row(wf) if isinstance(wf, dict) else wf,
-        "validation": summarize_workflow_row(val) if isinstance(val, dict) else val,
-        "validation_error": result.get("validation_error"),
-    }
-
-
-def summarize_workflow_review(
-    model_review: Any,
-    workflow_review: Any,
-    *,
-    full: bool = False,
-) -> dict[str, Any]:
-    if full:
-        return {"model_review": model_review, "workflow_review": workflow_review}
-    return {
-        "model_review": summarize_registered_model_row(model_review) if isinstance(model_review, dict) else model_review,
-        "workflow_review": summarize_workflow_row(workflow_review) if isinstance(workflow_review, dict) else workflow_review,
-    }
-
-
-def summarize_workflow_publish(
-    accepted_smoke: Any,
-    published: Any,
-    *,
-    full: bool = False,
-) -> dict[str, Any]:
-    if full:
-        return {"accepted_smoke": accepted_smoke, "published": published}
-    return {
-        "accepted_smoke": summarize_workflow_row(accepted_smoke) if isinstance(accepted_smoke, dict) else accepted_smoke,
-        "published": summarize_workflow_row(published) if isinstance(published, dict) else published,
-    }
-
-
 def summarize_job_detail(
     job: Any,
     *,
@@ -640,71 +346,6 @@ def summarize_job_detail(
             out["last_event"] = events[-1]
     if attempts:
         out["attempt_count"] = len(attempts)
-    return out
-
-
-def summarize_creation_api_status(
-    data: Any,
-    *,
-    show_secrets: bool = False,
-    full: bool = False,
-) -> Any:
-    base = data if show_secrets else redact_api_access(data)
-    if full or not isinstance(base, dict):
-        return base
-    out: dict[str, Any] = {}
-    for k in ("url", "path_code", "urls", "secrets_redacted", "listener", "config", "default_project_id", "keys"):
-        if k in base:
-            out[k] = base[k]
-    workflows = base.get("workflows")
-    if isinstance(workflows, list):
-        out["workflow_count"] = len(workflows)
-        max_inline = 20
-        out["workflows"] = [
-            {
-                fk: w[fk]
-                for fk in ("id", "workflow_key", "workflow_version", "title", "model_id", "modality")
-                if fk in w
-            }
-            if isinstance(w, dict)
-            else w
-            for w in workflows[:max_inline]
-        ]
-        if len(workflows) > max_inline:
-            out["workflows_truncated"] = True
-    warmups = base.get("warmups")
-    if isinstance(warmups, list):
-        active_warmups = [
-            w
-            for w in warmups
-            if isinstance(w, dict)
-            and (w.get("ready") or str(w.get("state") or "").lower() in ACTIVE_JOB_STATES)
-        ]
-        out["warmup_total_count"] = len(warmups)
-        out["warmups"] = active_warmups
-    pool_instances = base.get("pool_instances")
-    if isinstance(pool_instances, list):
-        active_pool = [
-            inst
-            for inst in pool_instances
-            if isinstance(inst, dict) and not inst.get("runtime_deleted") and inst.get("state") != "deleted"
-        ]
-        out["pool_instance_total_count"] = len(pool_instances)
-        out["pool_instances"] = active_pool
-    return out
-
-
-def summarize_creation_api_check(data: Any, *, full: bool = False) -> Any:
-    if full or not isinstance(data, dict):
-        return data
-    if data.get("status") != "matched":
-        return data
-    diffs = data.get("differences")
-    if not isinstance(diffs, list) or not diffs:
-        return data
-    out = {k: v for k, v in data.items() if k != "differences"}
-    out["differences_collapsed"] = True
-    out["unmatched_workflow_count"] = len(diffs)
     return out
 
 
@@ -1110,83 +751,18 @@ def extract_workflow_fingerprint_local(doc: Any) -> dict[str, Any]:
     }
 
 
-def _fingerprint_from_creation_row(row: dict[str, Any]) -> dict[str, Any]:
-    fp = extract_workflow_fingerprint_local(row)
-    if fp.get("digest"):
-        return fp
-    # Fallback to manifest.dependencies.weight_files when api_graph is absent.
-    manifest = row.get("manifest") if isinstance(row.get("manifest"), dict) else {}
-    deps_obj = manifest.get("dependencies") if isinstance(manifest.get("dependencies"), dict) else {}
-    weights = manifest.get("weight_files") or deps_obj.get("weight_files") or []
-    if not isinstance(weights, list) or not weights:
-        return fp
-    ckpts: set[str] = set()
-    unets: set[str] = set()
-    clips: set[str] = set()
-    vaes: set[str] = set()
-    loras: dict[str, dict[str, Any]] = {}
-    for w in weights:
-        if not isinstance(w, dict):
-            continue
-        target = str(w.get("target") or "").replace("\\", "/").strip("/")
-        if not target:
-            continue
-        bn = Path(target).name
-        low = target.lower()
-        if low.startswith("checkpoints/"):
-            ckpts.add(bn)
-        elif low.startswith(("diffusion_models/", "unet/")):
-            unets.add(bn)
-        elif low.startswith(("text_encoders/", "clip/")):
-            clips.add(bn)
-        elif low.startswith("vae/"):
-            vaes.add(bn)
-        elif low.startswith("loras/"):
-            loras.setdefault(bn.lower(), {"name": bn})
-    sorted_ckpts = sorted(ckpts, key=str.lower)
-    sorted_unets = sorted(unets, key=str.lower)
-    sorted_clips = sorted(clips, key=str.lower)
-    sorted_vaes = sorted(vaes, key=str.lower)
-    sorted_loras = [loras[k] for k in sorted(loras.keys())]
-    canonical = {
-        "checkpoints": [x.lower() for x in sorted_ckpts],
-        "diffusion_models": [x.lower() for x in sorted_unets],
-        "text_encoders": [x.lower() for x in sorted_clips],
-        "vae": [x.lower() for x in sorted_vaes],
-        "active_loras": [x["name"].lower() for x in sorted_loras],
-    }
-    has_any = any(canonical.values())
-    digest = (
-        hashlib.sha256(json.dumps(canonical, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()[:16]
-        if has_any
-        else ""
-    )
-    return {
-        "checkpoints": sorted_ckpts,
-        "diffusion_models": sorted_unets,
-        "text_encoders": sorted_clips,
-        "vae": sorted_vaes,
-        "active_loras": sorted_loras,
-        "inactive_lora_count": 0,
-        "samplers": [],
-        "digest": digest,
-    }
-
-
 def list_native_workflow_fingerprints(
     client: StudioClient,
     *,
     refresh: bool = False,
     compare_path: str | None = None,
     compare_workflow: dict[str, Any] | None = None,
-    include_creation: bool = True,
-    creation_state: str | None = "published",
     query: str | None = None,
     limit: int | None = None,
     offset: int = 0,
     full: bool = False,
 ) -> dict[str, Any]:
-    """List or cross-pool compare workflow recipe fingerprints (Native ComfyUI + Creation Mode)."""
+    """List or compare Native ComfyUI workflow recipe fingerprints."""
     listed = client.native_workflows_list(refresh=refresh)
     raw_items: list[dict[str, Any]] = []
     if isinstance(listed, dict):
@@ -1218,47 +794,10 @@ def list_native_workflow_fingerprints(
             }
         )
 
-    creation_entries: list[dict[str, Any]] = []
-    pools_checked: list[str] = ["native"]
-    creation_warning: str | None = None
     has_compare = bool(compare_path or compare_workflow is not None)
-    if include_creation and (has_compare or full):
-        try:
-            wf_rows = client.list_workflows()
-            if isinstance(wf_rows, list):
-                pools_checked.append("creation")
-                state_filter = (creation_state or "").strip().lower()
-                for row in wf_rows:
-                    if not isinstance(row, dict):
-                        continue
-                    if state_filter and state_filter != "all" and str(row.get("state") or "").lower() != state_filter:
-                        continue
-                    manifest = row.get("manifest") if isinstance(row.get("manifest"), dict) else {}
-                    fp = _fingerprint_from_creation_row(row)
-                    creation_entries.append(
-                        {
-                            "pool": "creation",
-                            "source": "creation",
-                            "workflow_id": row.get("id"),
-                            "workflow_key": row.get("workflow_key"),
-                            "workflow_version": row.get("workflow_version"),
-                            "title": manifest.get("title") or row.get("title"),
-                            "model_id": row.get("model_id"),
-                            "state": row.get("state"),
-                            "active": bool(row.get("active")),
-                            "fingerprint": fp,
-                        }
-                    )
-        except Exception as exc:
-            creation_warning = f"Creation Mode workflows unavailable for cross-pool compare: {exc}"
-
     out: dict[str, Any] = {
         "count": len(entries),
     }
-    if "creation" in pools_checked:
-        out["creation_count"] = len(creation_entries)
-    if creation_warning:
-        out["warnings"] = [creation_warning]
 
     if not has_compare:
         filtered = entries
@@ -1293,12 +832,8 @@ def list_native_workflow_fingerprints(
             out["total"] = total_filtered
             out["returned"] = len(filtered[start:])
             out["workflows"] = filtered[start:]
-        if full and creation_entries:
-            out["creation_workflows"] = creation_entries
     elif full:
         out["workflows"] = entries
-        if creation_entries:
-            out["creation_workflows"] = creation_entries
 
     if has_compare:
         target_doc = compare_workflow if compare_workflow is not None else load_json_file(str(compare_path))
@@ -1315,28 +850,16 @@ def list_native_workflow_fingerprints(
         exact_matches: list[dict[str, Any]] = []
         similar_matches: list[dict[str, Any]] = []
 
-        def _entry_ref(entry: dict[str, Any]) -> dict[str, Any]:
-            if entry.get("pool") == "creation":
-                return {
-                    "source": "creation",
-                    "workflow_id": entry.get("workflow_id"),
-                    "workflow_key": entry.get("workflow_key"),
-                    "workflow_version": entry.get("workflow_version"),
-                    "title": entry.get("title"),
-                    "state": entry.get("state"),
-                    "active": entry.get("active"),
-                }
-            return {
-                "source": entry.get("source"),
-                "path": entry.get("path"),
-            }
-
-        for entry in (*entries, *creation_entries):
+        for entry in entries:
             fp = entry.get("fingerprint")
             if not isinstance(fp, dict):
                 continue
+            ref = {
+                "source": entry.get("source"),
+                "path": entry.get("path"),
+            }
             if target_fp["digest"] and fp.get("digest") == target_fp["digest"]:
-                exact_matches.append({**_entry_ref(entry), "digest": fp["digest"]})
+                exact_matches.append({**ref, "digest": fp["digest"]})
                 continue
             cand_bases = {
                 x.lower()
@@ -1348,19 +871,19 @@ def list_native_workflow_fingerprints(
             if shared_bases or shared_loras:
                 similar_matches.append(
                     {
-                        **_entry_ref(entry),
+                        **ref,
                         "shared_base_models": shared_bases,
                         "shared_active_loras": shared_loras,
                         "digest": fp.get("digest"),
                     }
                 )
         similar_matches.sort(
-            key=lambda m: (len(m["shared_base_models"]) * 2 + len(m["shared_active_loras"]), m.get("source") == "creation"),
+            key=lambda m: len(m["shared_base_models"]) * 2 + len(m["shared_active_loras"]),
             reverse=True,
         )
         out["compare"] = {
             "target": target_label,
-            "pools_checked": pools_checked,
+            "pools_checked": ["native"],
             "fingerprint": target_fp,
             "exact_matches": exact_matches,
             "similar_matches": similar_matches,
@@ -1541,41 +1064,6 @@ def summarize_model_ingest_item(item: Any, *, full: bool = False) -> Any:
         err = item.get("error") or item.get("message")
         if err:
             out["error"] = err
-    return out
-
-
-def summarize_scaffold_report(report: Any, *, full: bool = False) -> Any:
-    if full or not isinstance(report, dict):
-        return report
-    out: dict[str, Any] = {}
-    for k in (
-        "param_preset",
-        "node_summary",
-        "reviewed_custom_nodes",
-        "dangerous_nodes",
-        "unsupported_custom_nodes",
-        "custom_nodes_pins",
-        "object_info_source",
-        "missing_object_info_classes",
-        "compatibility_warnings",
-        "resolved_weight_count",
-        "filename_matched_models",
-        "missing_models",
-        "validation_ok",
-        "validation_error",
-        "ready_for_review",
-        "blockers",
-    ):
-        if k in report:
-            out[k] = report[k]
-    mi = report.get("model_inspection")
-    if isinstance(mi, dict):
-        mi_summary: dict[str, Any] = {}
-        for mk in ("models_ready", "models_ready_strict", "models_ready_by_filename", "summary"):
-            if mk in mi:
-                mi_summary[mk] = mi[mk]
-        if mi_summary:
-            out["model_inspection_summary"] = mi_summary
     return out
 
 
@@ -1825,36 +1313,6 @@ def make_preview_thumbnail(
         return None
 
 
-def resolve_workflow_row(client: StudioClient, ident: str, version: str | None = None) -> dict[str, Any]:
-    rows = client.list_workflows()
-    exact_id = next((r for r in rows if r.get("id") == ident), None)
-    if exact_id:
-        if version is not None and str(exact_id.get("workflow_version")) != str(version):
-            raise StudioClientError(
-                f"找不到工作流 {ident} 的指定版本：{version}",
-                code="WORKFLOW_NOT_FOUND",
-            )
-        return exact_id
-    by_key = [r for r in rows if r.get("workflow_key") == ident]
-    if version is not None:
-        by_ver = [r for r in by_key if str(r.get("workflow_version")) == str(version)]
-        if by_ver:
-            return by_ver[0]
-        raise StudioClientError(
-            f"找不到工作流 {ident} 的指定版本：{version}",
-            code="WORKFLOW_NOT_FOUND",
-        )
-    published_active = [r for r in by_key if r.get("state") == "published" and r.get("active")]
-    if published_active:
-        return published_active[0]
-    published = [r for r in by_key if r.get("state") == "published"]
-    if published:
-        return published[0]
-    if by_key:
-        return by_key[0]
-    raise StudioClientError(f"找不到工作流：{ident}", code="WORKFLOW_NOT_FOUND")
-
-
 def get_studio_status(client: StudioClient) -> dict[str, Any]:
     health = client.health()
     settings_data = client.settings()
@@ -1951,74 +1409,6 @@ def list_accounts_data(
     if not full:
         rows = [summarize_account_row(r) for r in rows if isinstance(r, dict)]
     return {"accounts": rows}
-
-
-def list_workflows_data(
-    client: StudioClient,
-    *,
-    model_id: str | None = None,
-    state: str | None = None,
-    active_only: bool = False,
-    query: str | None = None,
-    limit: int | None = None,
-    offset: int = 0,
-    include_models: bool = True,
-    full: bool = False,
-) -> dict[str, Any]:
-    rows = client.list_workflows(model_id=model_id)
-    rows = [r for r in rows if isinstance(r, dict)]
-    if state:
-        rows = [r for r in rows if r.get("state") == state]
-    if active_only:
-        rows = [r for r in rows if r.get("active")]
-    q = (query or "").strip().lower()
-    if q:
-        def _matches_wf(r: dict[str, Any]) -> bool:
-            manifest = r.get("manifest") if isinstance(r.get("manifest"), dict) else {}
-            haystack = " ".join(
-                str(x or "")
-                for x in (
-                    r.get("id"),
-                    r.get("workflow_key"),
-                    r.get("model_id"),
-                    manifest.get("title"),
-                    r.get("title"),
-                )
-            ).lower()
-            if q in haystack:
-                return True
-            ms = summarize_workflow_models(r) or {}
-            for names in ms.values():
-                if any(q in str(n).lower() for n in names):
-                    return True
-            return False
-
-        rows = [r for r in rows if _matches_wf(r)]
-
-    total = len(rows)
-    start = max(0, int(offset or 0))
-    if limit is not None and limit > 0:
-        sliced = rows[start : start + int(limit)]
-        has_more = (start + len(sliced)) < total
-    else:
-        sliced = rows[start:]
-        has_more = False
-
-    projected = (
-        sliced
-        if full
-        else [summarize_workflow_list_item(r, include_models=include_models) for r in sliced]
-    )
-    out: dict[str, Any] = {
-        "total": total,
-        "returned": len(projected),
-        "offset": start,
-        **({"limit": int(limit)} if limit is not None and limit > 0 else {}),
-        "has_more": has_more,
-        **({"next_offset": start + len(projected)} if has_more else {}),
-        "workflows": projected,
-    }
-    return out
 
 
 def list_models_data(
@@ -2441,142 +1831,6 @@ def summarize_native_api_template(
     return out
 
 
-def export_creation_api_template(
-    client: StudioClient,
-    workflow: str,
-    *,
-    out_path: str | Path | None = None,
-    key_id: str | None = None,
-    weak: bool = False,
-    prompt_prefix: str = "",
-    prompt_nl_position: str = "before",
-    negative_prefix: str = "",
-    keep_negative_base: bool = False,
-    include_prompt: bool = True,
-    include_negative: bool = True,
-    include_width: bool = True,
-    include_height: bool = True,
-    include_seed: bool = True,
-    width: int | None = None,
-    height: int | None = None,
-    seed: int = DEFAULT_LARGE_SEED,
-    full: bool = False,
-) -> dict[str, Any]:
-    wf = resolve_workflow_row(client, workflow)
-    tpl = client.creation_api_template(
-        wf["id"],
-        include_prompt=include_prompt,
-        include_negative=include_negative,
-        include_width=include_width,
-        include_height=include_height,
-        include_seed=include_seed,
-        prompt_prefix=prompt_prefix,
-        prompt_nl_position=prompt_nl_position,
-        negative_prefix=negative_prefix,
-        keep_negative_base=keep_negative_base,
-    )
-    api_template = tpl["api_template"]
-    placeholders = tpl.get("placeholders") if isinstance(tpl.get("placeholders"), dict) else {}
-    saved_to = None
-    if out_path:
-        dest = Path(out_path)
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_text(json.dumps(api_template, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        saved_to = str(dest.resolve())
-    orig_w = (placeholders.get("%width%") or {}).get("original")
-    orig_h = (placeholders.get("%height%") or {}).get("original")
-    sample_w = width if width is not None else (orig_w if isinstance(orig_w, int) and not isinstance(orig_w, bool) else 1024)
-    sample_h = height if height is not None else (orig_h if isinstance(orig_h, int) and not isinstance(orig_h, bool) else 1024)
-    sample_graph = substitute_st_placeholders(
-        api_template,
-        prompt="sample verification prompt",
-        negative="",
-        seed=seed,
-        width=sample_w,
-        height=sample_h,
-    )
-    effective_key_id = "__weak_default__" if weak else key_id
-    check_res = summarize_creation_api_check(
-        client.creation_api_check(sample_graph, key_id=effective_key_id),
-        full=full,
-    )
-    return {
-        "workflow": tpl["workflow"],
-        "placeholders": placeholders,
-        "json_params": tpl.get("json_params") or [],
-        "saved_to": saved_to,
-        "api_template": None if saved_to else api_template,
-        "check": check_res,
-    }
-
-
-def submit_generation_job(
-    client: StudioClient,
-    workflow: str,
-    *,
-    version: str | None = None,
-    project_id: str | None = None,
-    provider: str = "colab",
-    gpu: str | None = None,
-    lifecycle: str | None = None,
-    account_id: str | None = None,
-    instance_id: str | None = None,
-    prompt: str | None = None,
-    negative: str | None = None,
-    seed: int | str | None = None,
-    params: dict[str, Any] | None = None,
-    refs: dict[str, str] | list[tuple[str, str]] | None = None,
-    ref_asset_ids: dict[str, str] | None = None,
-    max_attempts: int | None = None,
-    idempotency_key: str | None = None,
-) -> dict[str, Any]:
-    wf = resolve_workflow_row(client, workflow, version=version)
-    resolved_project = client.ensure_project(project_id)
-    merged_params = coerce_workflow_params(wf, params)
-    prompt_key, negative_key, seed_key = resolve_workflow_param_names(wf)
-    if prompt is not None:
-        merged_params[prompt_key] = prompt
-    if negative is not None:
-        merged_params[negative_key] = negative
-    if seed is not None:
-        merged_params[seed_key] = coerce_int_seed(seed, field_name="seed")
-
-    asset_ids: list[str] = []
-    ref_pairs = list(refs.items()) if isinstance(refs, dict) else list(refs or [])
-    for param_key, file_path in ref_pairs:
-        uploaded = client.upload_asset(resolved_project, file_path)
-        aid = uploaded["id"]
-        merged_params[param_key] = aid
-        asset_ids.append(aid)
-    for param_key, aid in (ref_asset_ids or {}).items():
-        merged_params[param_key] = aid
-        if aid not in asset_ids:
-            asset_ids.append(aid)
-
-    policy: dict[str, Any] = {"provider": provider}
-    if gpu:
-        policy["compute_spec"] = gpu_spec(gpu)
-    if lifecycle:
-        policy["lifecycle"] = lifecycle
-    if account_id:
-        policy["account_id"] = account_id
-    if instance_id:
-        policy["instance_id"] = instance_id
-    if max_attempts is not None and provider == "colab":
-        policy["max_allocation_attempts"] = int(max_attempts)
-
-    payload: dict[str, Any] = {
-        "project_id": resolved_project,
-        "model_id": wf["model_id"],
-        "workflow_key": wf["workflow_key"],
-        "workflow_version": wf["workflow_version"],
-        "params": merged_params,
-        "asset_ids": asset_ids,
-        "execution_policy": policy,
-    }
-    return client.submit_job(payload, idempotency_key=idempotency_key)
-
-
 def submit_image_reverse_job(
     client: StudioClient,
     *,
@@ -2644,7 +1898,7 @@ def submit_image_reverse_job(
     if account_id:
         payload["account_id"] = account_id
     if workflow_id:
-        payload["workflow_id"] = resolve_workflow_row(client, workflow_id)["id"]
+        payload["workflow_id"] = workflow_id
     if resolved_target_mode == "create_new":
         payload["compute_spec"] = gpu_spec(gpu or ("NONE" if provider == "mock" else "T4"))
     elif gpu:

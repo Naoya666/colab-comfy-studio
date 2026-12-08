@@ -14,11 +14,10 @@ test('duration helper formats completed, hour, missing and in-progress values ho
   assert.equal(module.formatTiming({ seconds: null, status: 'in_progress' }), '进行中');
 });
 
-test('workbench contains a separate offline history entry and graph preview component', () => {
+test('workbench contains a separate offline history entry with localized states and timings', () => {
   const source = readFileSync('src/components/InstanceWorkbench.tsx', 'utf8');
   assert.match(source, /历史日志/);
   assert.match(source, /getInstanceHistory/);
-  assert.match(source, /WorkflowGraphPreview/);
   assert.match(source, /jobStateLabel\(job\.state\)/);
   assert.match(source, /jobStageLabel\(name\)/);
   assert.match(source, /timing_details/);

@@ -391,152 +391,6 @@ class SchedulerWatchdogMixin:
             recovered += 1
         return recovered
 
-    def _probe_creation_process(self, job, instance, lease, *, observation: str | None = None):
-        runtime = instance.get("creation_runtime") or {}
-        now = float(self.clock())
-        if (runtime.get("lease_id") != lease["id"]
-                or not runtime.get("process")
-                or now - float(runtime.get("health_checked_at") or 0) < 45):
-            return
-        try:
-            executor = self._executor(job)
-            probe = getattr(executor, "creation_process_health", None)
-            healthy = probe(self._lease_handle(lease), job, runtime) if probe else None
-        except Exception:
-            return  # A temporary coordinator connection error is not proof of a dead process.
-        if healthy is None:
-            return
-        should_self_heal_warmup = False
-        heal_wf_key = runtime.get("workflow_key")
-        heal_wf_ver = runtime.get("workflow_version")
-        next_failures = int(runtime.get("health_failures") or 0) + 1
-        vm_obs = observation
-        if not healthy and next_failures >= 2 and vm_obs is None:
-            # Run provider inspection OUTSIDE admission_lock to avoid blocking HTTP admissions
-            # and prevent non-reentrant admission_lock self-deadlock / lock-order inversion.
-            vm_obs = self._inspect_runtime(lease)
-        if not healthy and next_failures >= 2 and vm_obs != "present":
-            return
-        with self.db_store.admission_lock() as acquired:
-            if not acquired:
-                return
-            latest = self._get("instances", instance["id"], instance["owner_id"])
-            if not (latest and latest["state"] == "retained_idle" and latest.get("creation_runtime") == runtime
-                    and latest.get("lease_id") == lease["id"]):
-                return
-            if healthy:
-                updated_rt = {**runtime, "health_checked_at": now, "health_failures": 0, "status": "healthy"}
-                self._update("instances", instance["id"], {"creation_runtime": updated_rt}, instance["owner_id"])
-                return
-            failures = int(runtime.get("health_failures") or 0) + 1
-            if failures < 2:
-                updated_rt = {**runtime, "health_checked_at": now, "health_failures": failures}
-                self._update("instances", instance["id"], {"creation_runtime": updated_rt}, instance["owner_id"])
-                return
-            # 2 consecutive failures and VM confirmed present (L2)
-            updated_rt = {
-                **runtime,
-                "process": None,
-                "status": "process_exited",
-                "health_failures": failures,
-                "health_checked_at": now,
-            }
-            patch: dict = {"creation_runtime": updated_rt}
-            from app.config import settings as app_settings
-
-            from .node_persistence import env_flag
-
-            deadlines = [
-                float(v)
-                for v in (latest.get("idle_deadline_at"), latest.get("hard_deadline_at"), lease.get("idle_deadline_at"), lease.get("deadline_epoch"))
-                if v is not None
-            ]
-            remaining_s = (min(deadlines) - now) if deadlines else 0.0
-            recent_heals = [
-                float(t) for t in (latest.get("in_vm_heal_timestamps") or [])
-                if isinstance(t, (int, float)) and now - float(t) < 600.0
-            ]
-            if (
-                env_flag("GPU_IN_VM_SELF_HEAL", app_settings.gpu_in_vm_self_heal)
-                and runtime.get("warmup_completed") is True
-                and remaining_s >= 600.0
-                and len(recent_heals) < 2
-                and heal_wf_key
-                and heal_wf_ver is not None
-            ):
-                recent_heals.append(now)
-                patch["in_vm_heal_timestamps"] = recent_heals
-                should_self_heal_warmup = True
-            self._update("instances", instance["id"], patch, instance["owner_id"])
-            self.store.create("events", instance["owner_id"], {
-                "instance_id": instance["id"],
-                "job_id": job.get("id"),
-                "state": "retained_idle",
-                "message": "检测到创作池常驻 ComfyUI 进程连续 2 次探活失败，已标记进程退出并准备同机恢复",
-            }, project_id=latest.get("project_id"))
-
-        if should_self_heal_warmup:
-            self._trigger_in_place_creation_warmup(instance, heal_wf_key, heal_wf_ver, now)
-
-    def _trigger_in_place_creation_warmup(self, instance: dict, workflow_key: str, workflow_version, now: float) -> None:
-        """L2: queue a lightweight in-place warmup reusing the same live creation VM."""
-        try:
-            from app import creation_api
-            from app.admission import admit_job
-            from app.job_schemas import JobInput, Policy
-
-            owner = instance["owner_id"]
-            wf = next(
-                (
-                    row
-                    for row in creation_api.eligible(self.store, owner)
-                    if row["workflow_key"] == workflow_key and str(row["workflow_version"]) == str(workflow_version)
-                ),
-                None,
-            )
-            if wf is None:
-                return
-            project_id = instance.get("project_id") or creation_api.get_project(self.db_store, owner)
-            spec = instance.get("runtime_spec_reported") or instance.get("runtime_spec_requested")
-            if isinstance(spec, dict) and "key" in spec:
-                spec = spec["key"]
-            mode = instance.get("retention_mode") if instance.get("retention_mode") in {"smart", "retain"} else "smart"
-            retain_min = max(1, int(round(float(instance.get("retain_idle_minutes") or 15))))
-            pol = Policy.model_validate({
-                "provider": "colab",
-                "account_id": instance.get("account_id"),
-                "instance_id": instance["id"],
-                "compute_spec": spec,
-                "lifecycle": mode,
-                "retain_idle_minutes": retain_min,
-                "max_runtime_minutes": 30,
-                "reuse_action": "reuse",
-            }).model_dump()
-            raw = JobInput(
-                project_id=project_id,
-                model_id=wf["model_id"],
-                workflow_key=wf["workflow_key"],
-                workflow_version=wf["workflow_version"],
-                params={},
-                execution_policy=pol,
-            ).model_dump()
-            idem = f"in-vm-heal-warmup:{instance['id']}:{int(now)}"
-            admit_job(
-                self.db_store,
-                {"id": owner},
-                raw,
-                idem,
-                creation={
-                    "creation_key_id": None,
-                    "creation_workflow_id": wf["id"],
-                    "creation_existing_only": True,
-                    "creation_body_hash": None,
-                    "warmup": True,
-                },
-            )
-        except Exception:
-            pass
-
     def watchdog(self) -> dict:
         """Independent process entrypoint for timeout, orphan, and cleanup compensation."""
         with self.db_store.dispatch_lock() as acquired:
@@ -646,27 +500,16 @@ class SchedulerWatchdogMixin:
             )
             if lease.get('state')=='idle' and not stopping and self.clock()<min(
                     float(lease.get('idle_deadline_at') or 0),float(lease.get('deadline_epoch') or 0)):
-                from .instances import POOL_CREATION, POOL_EPHEMERAL, POOL_NATIVE, instance_pool_of
+                from .instances import POOL_NATIVE, POOL_REVERSE, instance_pool_of
 
                 pool = instance_pool_of(instance) if instance else None
-                is_creation_pool = pool == POOL_CREATION
-                if is_creation_pool and instance.get("creation_runtime"):
-                    probe_job = associated or {
-                        "id": lease.get("owner_job_id") or f"probe:{instance['id']}",
-                        "owner_id": lease["owner_id"],
-                        "provider": lease.get("provider", "colab"),
-                        "account_id": lease.get("account_id"),
-                        "instance_id": instance["id"],
-                    }
-                    self._probe_creation_process(probe_job, instance, lease, observation=observation)
                 standby_keepalive_eligible = bool(
                     lease.get("provider") == "colab"
                     and not lease.get("native_ready")
                     and instance
                     and instance.get("state") == "retained_idle"
                     and (
-                        (pool == POOL_CREATION and not lease.get("native_comfy") and instance.get("retention_mode") in {"smart", "retain"})
-                        or (pool == POOL_EPHEMERAL and not lease.get("native_comfy") and instance.get("retention_mode") == "retain")
+                        (pool == POOL_REVERSE and not lease.get("native_comfy") and instance.get("retention_mode") in {"smart", "retain"})
                         or (pool == POOL_NATIVE and instance.get("native_bootstrap_failed") is True and instance.get("retention_mode") == "retain")
                     )
                 )

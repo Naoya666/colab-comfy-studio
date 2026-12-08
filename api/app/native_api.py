@@ -13,7 +13,7 @@ from .api_access import AUTH_MODES, normalize_origins, validate_listen_port
 from .common import APIError
 from .db import utc_isoformat, utcnow
 from .gpu import model_dependencies, native
-from .gpu.manifest import digest
+from .gpu.hashing import digest
 from .gpu.specs import spec_key
 
 KEYS = "native_api_keys"
@@ -101,7 +101,7 @@ def validate_policy(repo, owner, body):
     except ValueError as exc:
         raise APIError("NATIVE_API_INPUT", str(exc)) from exc
     if merged["auto_start"]:
-        from .admission import _eligible_colab_accounts, _require_colab_account
+        from .gpu.account_admission import _eligible_colab_accounts, _require_colab_account
 
         if account:
             _require_colab_account(repo, owner, account, allow_test_stub=True)

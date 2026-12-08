@@ -43,6 +43,21 @@ def _make_app(st: Store, *, google_factory=None, probe_fn=None):
 def test_colab_cli_start_uses_installed_package_config_minimal_scopes_and_pkce(tmp_path, monkeypatch):
     monkeypatch.delenv("GPU_COLAB_CLI_CLIENT_ID", raising=False)
     monkeypatch.delenv("GPU_COLAB_CLI_CLIENT_SECRET", raising=False)
+    if not colab_cli_oauth_available():
+        pkg_dir = tmp_path / "colab_cli_pkg"
+        pkg_dir.mkdir()
+        (pkg_dir / "oauth_config.json").write_text(
+            json.dumps(
+                {
+                    "installed": {
+                        "client_id": f"{COLAB_CLI_CLIENT_ID_PREFIX}pkgfixture.apps.googleusercontent.com",
+                        "client_secret": "pkg-fixture-secret",
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        monkeypatch.setattr("app.gpu.google.resources.files", lambda name: pkg_dir if name == "colab_cli" else None)
     assert colab_cli_oauth_available() is True
     cid, csecret, redirect = load_colab_cli_oauth_client()
     assert cid.startswith(COLAB_CLI_CLIENT_ID_PREFIX)

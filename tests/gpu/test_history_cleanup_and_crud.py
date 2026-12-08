@@ -86,38 +86,6 @@ def test_project_rename_preserves_atelier_binding(client):
     assert cleared.json()["data"]["atelier_project_id"] == ""
 
 
-def test_preset_update_and_delete(client):
-    repo = Repository(app.state.store)
-    wf = repo.create(
-        "workflows",
-        "owner",
-        {
-            "workflow_key": "test-wf",
-            "workflow_version": 1,
-            "model_id": "m1",
-            "state": "published",
-            "manifest": {"parameters": {"prompt": {"type": "string", "default": ""}}},
-        },
-        record_id="wf-1",
-    )
-    created = client.post(
-        "/api/gpu/presets",
-        json={"name": "P1", "workflow_version_id": wf["id"], "overrides": {"prompt": "hi"}},
-    ).json()["data"]
-
-    updated = client.patch(
-        f"/api/gpu/presets/{created['id']}",
-        json={"name": "P1-v2", "overrides": {"prompt": "hello"}},
-    )
-    assert updated.status_code == 200
-    assert updated.json()["data"]["name"] == "P1-v2"
-    assert updated.json()["data"]["overrides"] == {"prompt": "hello"}
-
-    removed = client.delete(f"/api/gpu/presets/{created['id']}")
-    assert removed.status_code == 200
-    assert all(p["id"] != created["id"] for p in client.get("/api/gpu/presets").json()["data"])
-
-
 def test_gallery_batch_enrichment_and_batch_delete_assets(client):
     project = client.post("/api/gpu/projects", json={"title": "Gal"}).json()["data"]
     pid = project["id"]
@@ -149,19 +117,3 @@ def test_gallery_batch_enrichment_and_batch_delete_assets(client):
     assert res.status_code == 200
     assert res.json()["data"]["deleted"] == 2
     assert client.get(f"/api/gpu/gallery?project_id={pid}").json()["data"] == []
-
-
-def test_creation_api_warmups_clear(client):
-    repo = Repository(app.state.store)
-    repo.create("jobs", "owner", {"state": "failed", "warmup": True}, record_id="w-fail")
-    repo.create("jobs", "owner", {"state": "running", "warmup": True}, record_id="w-run")
-
-    before = client.get("/api/gpu/creation-api").json()["data"]["warmups"]
-    assert {w["id"] for w in before} == {"w-fail", "w-run"}
-
-    cleared = client.post("/api/gpu/creation-api/warmups/clear")
-    assert cleared.status_code == 200
-    assert cleared.json()["data"] == {"cleared": 1}
-
-    after = client.get("/api/gpu/creation-api").json()["data"]["warmups"]
-    assert {w["id"] for w in after} == {"w-run"}

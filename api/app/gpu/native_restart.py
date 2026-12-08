@@ -11,7 +11,7 @@ from app.common import APIError
 
 from . import native, runtime_worker
 from .drive import DriveStorage
-from .manifest import digest
+from .hashing import digest
 from .native_runtime import _index_models
 
 RECOVERY_SECONDS = 2100

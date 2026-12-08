@@ -488,7 +488,7 @@ async def check_native_api_workflow(body: dict, request: Request, user=Depends(c
         raise APIError("NATIVE_API_INPUT", "请提供有效的 ComfyUI API 格式工作流 JSON")
 
     from .gpu.model_library import ModelLibrary
-    from .gpu.workflow_scaffold import build_native_st_template
+    from .gpu.native_template import build_native_st_template
 
     generated = None
     graph = raw_workflow
@@ -700,8 +700,7 @@ async def free_memory(
 
 
 def _load_status_snapshot(repo, owner_id: str):
-    from .gpu.instances import POOL_NATIVE, instance_pool_of
-    from .gpu.transfer import _instance_spec_key
+    from .gpu.specs import _instance_spec_key
 
     lease = native.active_lease(repo, owner_id)
     restart_lease = lease or max(
@@ -715,14 +714,6 @@ def _load_status_snapshot(repo, owner_id: str):
     last_instance_id = (job or {}).get("instance_id")
     lease_instance = repo.get("instances", lease.get("instance_id"), owner_id) if lease and lease.get("instance_id") else None
     instance = lease_instance or (repo.get("instances", last_instance_id, owner_id) if last_instance_id else None)
-
-    transferred_out = None
-    if lease is None and instance is not None and instance.get("state") != "deleted" and instance_pool_of(instance) != POOL_NATIVE:
-        transferred_out = {
-            "instance_id": instance["id"],
-            "to_pool": instance_pool_of(instance),
-            "state": instance.get("state"),
-        }
 
     standby_instance = None
     if (
@@ -745,25 +736,6 @@ def _load_status_snapshot(repo, owner_id: str):
                 "remaining_seconds": max(0, int(round(float(idle_deadline) - now))) if idle_deadline is not None else None,
                 "error": lease_instance.get("native_bootstrap_error") or (job or {}).get("error_message"),
             }
-
-    transferring_in = None
-    all_instances = (
-        repo.list_by_states("instances", ("transferring",), owner_id)
-        if hasattr(repo, "list_by_states")
-        else repo.list("instances", owner_id)
-    )
-    for inst_row in all_instances:
-        if inst_row.get("state") == "transferring":
-            ts = inst_row.get("transfer_state") or {}
-            if ts.get("to_pool") == POOL_NATIVE:
-                transferring_in = {
-                    "instance_id": inst_row["id"],
-                    "from_pool": ts.get("from_pool"),
-                    "phase": ts.get("phase"),
-                    "transfer_job_id": ts.get("transfer_job_id"),
-                    "started_at": ts.get("started_at"),
-                }
-                break
 
     job_events = (
         repo.list_events_for_job(owner_id, job["id"], asc=False)
@@ -792,9 +764,7 @@ def _load_status_snapshot(repo, owner_id: str):
         probe_backend,
         rec_plan,
         now,
-        transferred_out,
         standby_instance,
-        transferring_in,
     )
 
 
@@ -836,9 +806,7 @@ async def status(request: Request, user=Depends(current_user)):
         probe_backend,
         rec_plan,
         now,
-        transferred_out,
         standby_instance,
-        transferring_in,
     ) = await asyncio.to_thread(_load_status_snapshot, repo, user["id"])
     reclaimed = bool(instance and instance.get("state") == "deleted"
                      and instance.get("remote_delete_source") == RUNTIME_MISSING)
@@ -918,8 +886,8 @@ async def status(request: Request, user=Depends(current_user)):
         and offline_pending.get("generation")
         and offline_pending.get("generation") != (saved_plugins.get("manifest") or {}).get("generation")
     )
-    resolved_state = "stopped" if transferred_out else (job["state"] if job else "stopped")
-    resolved_ready = False if (transferred_out or standby_instance is not None) else ready
+    resolved_state = job["state"] if job else "stopped"
+    resolved_ready = False if standby_instance is not None else ready
     active_tunnel_error_code = tunnel_error_code if (probe_backend and not resolved_ready) else None
     active_tunnel_error = tunnel_error if (probe_backend and not resolved_ready) else None
     resolved_error_code = (job or {}).get("error_code") or active_tunnel_error_code
@@ -939,7 +907,7 @@ async def status(request: Request, user=Depends(current_user)):
                "connection_configured": ncfg.tunnel_configured,
                "connection_mode": ncfg.connection_mode,
                "native_ssh_account_eligibility": ssh_eligibility,
-               "active_connection_mode": native.resolve_lease_connection_mode(lease) if lease and not transferred_out else None,
+               "active_connection_mode": native.resolve_lease_connection_mode(lease) if lease else None,
                "web_ui_configured": ncfg.web_ui_configured,
                "url": ncfg.native_comfy_url,
                "timeouts": native.timeout_options(), "model_storage_defaults": native.model_storage_defaults(),
@@ -959,9 +927,7 @@ async def status(request: Request, user=Depends(current_user)):
                "allocation_retry": allocation_retry.public_allocation_retry((job or {}).get("allocation_retry")),
                "auto_select_account": bool((job or {}).get("auto_select_account")),
                "self_heal": (lease or {}).get("native_self_heal"),
-               "transferred_out": transferred_out,
                "standby_instance": standby_instance,
-               "transferring_in": transferring_in,
                "reason": RUNTIME_MISSING if reclaimed else None,
                "error_code": resolved_error_code,
                "error": resolved_error,

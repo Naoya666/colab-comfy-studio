@@ -8,7 +8,6 @@ import io
 import time
 
 import pytest
-from app import creation_api
 from app.common import current_user
 from app.config import settings
 from app.db import Store
@@ -129,66 +128,6 @@ def test_projects_hide_system_and_seed_and_manage_default(client):
 
     deleted_old = client.delete(f"/api/gpu/projects/{default_proj['id']}")
     assert deleted_old.status_code == 200
-
-
-def test_creation_api_project_binding_warmup_and_delete_protection(client, monkeypatch):
-    store = app.state.store
-    wf = _seed_published_workflow(store)
-    store.create("projects", "owner", {"title": "原生 ComfyUI", "system": True}, record_id="native-comfy-owner")
-    main_proj = client.post("/api/gpu/projects", json={"title": "主项目"}).json()["data"]
-    other_proj = client.post("/api/gpu/projects", json={"title": "副项目"}).json()["data"]
-
-    # Reject binding to a system project.
-    status_before = client.get("/api/gpu/creation-api").json()["data"]
-    cfg = status_before["config"]
-    assert cfg["project_id"] is None
-    assert status_before["default_project_id"] == creation_api.default_project_id("owner")
-
-    bad_sys = client.put("/api/gpu/creation-api/config", json={**cfg, "project_id": "native-comfy-owner"})
-    assert bad_sys.status_code == 409
-    assert bad_sys.json()["code"] == "CREATION_PROJECT_UNAVAILABLE"
-
-    # Bind to main_proj.
-    saved = client.put("/api/gpu/creation-api/config", json={**cfg, "project_id": main_proj["id"]})
-    assert saved.status_code == 200
-    assert saved.json()["data"]["project_id"] == main_proj["id"]
-    assert creation_api.get_project(store, "owner") == main_proj["id"]
-
-    # Deleting a project bound to Creation API is blocked (option B).
-    blocked = client.delete(f"/api/gpu/projects/{main_proj['id']}")
-    assert blocked.status_code == 409
-    assert blocked.json()["code"] == "PROJECT_BOUND_BY_CREATION_API"
-
-    # Both formal creation API submission and warmup job land in the bound project.
-    monkeypatch.setenv("GPU_REAL_ENABLED", "1")
-    monkeypatch.setattr(creation_api, "admit_job", lambda st, user, raw, key, **kw: {
-        "id": "stub-job",
-        "owner_id": user["id"],
-        "project_id": raw["project_id"],
-        "state": "queued",
-        "workflow_key": raw["workflow_key"],
-        "workflow_version": raw["workflow_version"],
-        "warmup": bool((kw.get("creation") or {}).get("warmup")),
-    })
-    warm_job = creation_api.submit(store, "owner", wf, {})
-    assert warm_job["project_id"] == main_proj["id"]
-    assert warm_job["warmup"] is True
-
-    formal_job = creation_api.submit(store, "owner", wf, {"prompt": "hi"}, key={"id": "k1", "owner_id": "owner"})
-    assert formal_job["project_id"] == main_proj["id"]
-    assert formal_job["warmup"] is False
-
-    # Rebind back to default Creation API project -> main_proj can now be deleted.
-    rebound = client.put("/api/gpu/creation-api/config", json={**cfg, "project_id": None})
-    assert rebound.status_code == 200
-    assert rebound.json()["data"]["project_id"] is None
-    assert creation_api.get_project(store, "owner") == creation_api.default_project_id("owner")
-    assert client.delete(f"/api/gpu/projects/{main_proj['id']}").status_code == 200
-
-    # Runtime fallback: if bound project is externally archived, get_project falls back safely.
-    assert client.put("/api/gpu/creation-api/config", json={**cfg, "project_id": other_proj["id"]}).status_code == 200
-    store.update("projects", other_proj["id"], {"archived_at": time.time()}, "owner")
-    assert creation_api.get_project(store, "owner") == creation_api.default_project_id("owner")
 
 
 def test_create_default_project_is_retryable_when_admission_lock_is_busy(client):

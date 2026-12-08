@@ -28,12 +28,9 @@ from mcp.server.fastmcp import Context, FastMCP
 from mcp.types import CallToolResult, ImageContent, TextContent, ToolAnnotations
 
 from .client import (
-    DEFAULT_LARGE_SEED,
     StudioClient,
     StudioClientError,
-    has_st_placeholders,
     load_json_file,
-    substitute_st_placeholders,
 )
 from .payload_guard import (
     DEFAULT_MAX_RESPONSE_BYTES,
@@ -47,26 +44,18 @@ from .service import (
     add_single_model_item,
     api_graph_to_canvas,
     build_native_prep_payload,
-    build_transfer_payload,
     coerce_int_seed,
-    coerce_workflow_params,
-    export_creation_api_template,
     get_studio_status,
     gpu_spec,
     inspect_models_with_dedupe,
     list_accounts_data,
     list_models_data,
     list_native_workflow_fingerprints,
-    list_workflows_data,
     load_workflow_input,
     make_preview_thumbnail,
     redact_api_access,
     resolve_connection,
-    resolve_workflow_row,
-    submit_generation_job,
     submit_image_reverse_job,
-    summarize_creation_api_check,
-    summarize_creation_api_status,
     summarize_job_detail,
     summarize_job_row,
     summarize_model_ingest_item,
@@ -76,11 +65,6 @@ from .service import (
     summarize_native_history,
     summarize_native_queue,
     summarize_native_status,
-    summarize_scaffold_report,
-    summarize_workflow_publish,
-    summarize_workflow_review,
-    summarize_workflow_row,
-    summarize_workflow_upsert,
 )
 
 PROFILE_LEVELS: dict[str, int] = {"readonly": 0, "generate": 1, "admin": 2}
@@ -459,72 +443,8 @@ def create_mcp_server(
                 return _err(exc)
 
         @mcp.tool(
-            name="workflow_list",
-            description=(
-                "List Creation Mode workflows (ultra-slim paginated summary with base model/LoRA summary by default). "
-                "Filter by state='published', model_id, active_only=True, or query (matches key/title/model/LoRA); "
-                "paginate with limit (default 20) & offset."
-            ),
-            annotations=_RO_LOCAL,
-        )
-        async def workflow_list(
-            model_id: str | None = None,
-            state: str | None = None,
-            active_only: bool = False,
-            query: str | None = None,
-            limit: int = 20,
-            offset: int = 0,
-            include_models: bool = True,
-            full: bool = False,
-        ) -> CallToolResult:
-            try:
-                capped_limit = max(1, min(int(limit), 100))
-                safe_offset = max(0, int(offset))
-                data = await _run(
-                    lambda c: list_workflows_data(
-                        c,
-                        model_id=model_id,
-                        state=state,
-                        active_only=active_only,
-                        query=query,
-                        limit=capped_limit,
-                        offset=safe_offset,
-                        include_models=include_models,
-                        full=full,
-                    )
-                )
-                return _reply(data, tool_name="workflow_list")
-            except Exception as exc:
-                return _err(exc)
-
-        @mcp.tool(
-            name="workflow_schema",
-            description=(
-                "Inspect parameter schema (and optionally full workflow metadata) for a workflow by "
-                "workflow_key or workflow ID."
-            ),
-            annotations=_RO_LOCAL,
-        )
-        async def workflow_schema(
-            workflow: str,
-            version: str | None = None,
-            include_full_record: bool = False,
-        ) -> CallToolResult:
-            try:
-                def _work(c: StudioClient) -> dict[str, Any]:
-                    row = resolve_workflow_row(c, workflow, version=version)
-                    schema = c.workflow_schema(row["id"])
-                    if include_full_record:
-                        return {"workflow": row, "schema": schema}
-                    return {"workflow_id": row["id"], "workflow_key": row.get("workflow_key"), "schema": schema}
-
-                return _reply(await _run(_work), tool_name="workflow_schema")
-            except Exception as exc:
-                return _err(exc)
-
-        @mcp.tool(
             name="job_list",
-            description="List Studio jobs (generation, smoke, warmup, image reverse). Compact paginated summary by default.",
+            description="List Studio jobs (native sessions, image reverse, etc.). Compact paginated summary by default.",
             annotations=_RO_LOCAL,
         )
         async def job_list(
@@ -569,7 +489,7 @@ def create_mcp_server(
         @mcp.tool(
             name="job_status",
             description=(
-                "Inspect or resume waiting on an existing Studio job (generation, smoke, warmup, or image reverse). "
+                "Inspect or resume waiting on an existing Studio job (native session or image reverse). "
                 "Defaults to compact job detail (summarized allocation_retry/resolved_params/gpu_diagnostics; pass full=True for raw) "
                 "and a 180s wait window (capped at 300s). When completed, returns outputs and optional inline ImageContent preview thumbnails."
             ),
@@ -744,7 +664,7 @@ def create_mcp_server(
 
         @mcp.tool(
             name="instance_list",
-            description="List active GPU instances across creation and native pools (set include_all=True for deleted history; paginated).",
+            description="List active GPU instances (set include_all=True for deleted history; paginated).",
             annotations=_RO_LOCAL,
         )
         async def instance_list(
@@ -782,112 +702,6 @@ def create_mcp_server(
                 return _err(exc)
 
     if _enabled("generate", "generate"):
-
-        @mcp.tool(
-            name="generate_run",
-            description=(
-                "Submit a Creation Mode image/video generation job. Automatically resolves prompt/negative/seed parameter "
-                "names and uploads local reference images (`refs`). For >15-digit 53-bit seeds, pass `seed` (or seed keys "
-                "in `params`) as a decimal string to prevent host JSON float rounding. Defaults to 90s wait (capped "
-                "at 300s) with inline ImageContent preview thumbnails; if still running at timeout, returns timed_out=True "
-                "+ job_id so you can resume with job_status without duplicating compute. Use provider='mock' for zero-cost dry runs."
-            ),
-            annotations=_MUTATE_CLOUD,
-        )
-        async def generate_run(
-            workflow: str,
-            prompt: str | None = None,
-            negative: str | None = None,
-            seed: int | str | None = None,
-            params: dict[str, Any] | None = None,
-            refs: dict[str, str] | None = None,
-            ref_asset_ids: dict[str, str] | None = None,
-            version: str | None = None,
-            project_id: str | None = None,
-            provider: Literal["colab", "mock"] = "colab",
-            gpu: str | None = None,
-            lifecycle: Literal["save", "batch", "smart", "retain"] | None = None,
-            account_id: str | None = None,
-            instance_id: str | None = None,
-            idempotency_key: str | None = None,
-            wait: bool = True,
-            wait_seconds: float | None = None,
-            max_attempts: int | None = None,
-            out_dir: str | None = None,
-            return_image: Literal["thumbnail", "none"] = "thumbnail",
-            full: bool = False,
-            ctx: Context | None = None,
-        ) -> CallToolResult:
-            try:
-                timeout = _wait_budget(wait_seconds)
-
-                def _work(c: StudioClient) -> tuple[dict[str, Any], list[tuple[bytes, str]]]:
-                    job = submit_generation_job(
-                        c,
-                        workflow,
-                        version=version,
-                        project_id=project_id,
-                        provider=provider,
-                        gpu=gpu,
-                        lifecycle=lifecycle,
-                        account_id=account_id,
-                        instance_id=instance_id,
-                        prompt=prompt,
-                        negative=negative,
-                        seed=seed,
-                        params=params,
-                        refs=refs,
-                        ref_asset_ids=ref_asset_ids,
-                        max_attempts=max_attempts,
-                        idempotency_key=idempotency_key,
-                    )
-                    if not wait:
-                        return {"outputs": [], "job": summarize_job_detail(job, full=full)}, []
-
-                    on_progress = _make_progress_callback(ctx, f"gen:{str(job['id'])[:8]}")
-                    try:
-                        final_job = c.wait_job(
-                            job["id"],
-                            timeout=timeout,
-                            max_attempts=max_attempts,
-                            on_progress=on_progress,
-                        )
-                    except StudioClientError as exc:
-                        if exc.code == "WAIT_TIMEOUT":
-                            latest = exc.detail if isinstance(exc.detail, dict) else job
-                            ma_part = f", max_attempts={max_attempts}" if max_attempts is not None else ""
-                            return (
-                                {
-                                    "timed_out": True,
-                                    "still_running": True,
-                                    "effective_wait_seconds": timeout,
-                                    "resume_hint": (
-                                        f"Generation is still running; DO NOT re-submit. "
-                                        f"Call job_status(job_id={job['id']!r}, wait=True{ma_part}) to resume."
-                                    ),
-                                    "outputs": [],
-                                    "job": summarize_job_detail(latest, full=full),
-                                },
-                                [],
-                            )
-                        raise
-
-                    outputs: list[dict[str, Any]] = []
-                    images: list[tuple[bytes, str]] = []
-                    if final_job.get("state") == "completed":
-                        outputs, images = _collect_job_outputs(
-                            c,
-                            final_job["id"],
-                            out_dir=out_dir,
-                            return_image=return_image,
-                            image_max_dim=max_dim,
-                        )
-                    return {"outputs": outputs, "job": summarize_job_detail(final_job, full=full)}, images
-
-                data, imgs = await _run(_work)
-                return _reply(data, imgs, tool_name="generate_run")
-            except Exception as exc:
-                return _err(exc)
 
         @mcp.tool(
             name="job_cancel",
@@ -994,78 +808,17 @@ def create_mcp_server(
 
         @mcp.tool(
             name="instance_manage",
-            description=(
-                "Manage a GPU instance: action='stop' releases the runtime; action='transfer_preview' checks "
-                "domain transfer across native, creation, and ephemeral (smoke) pools (target_pool optional); "
-                "action='transfer' executes the domain transfer with optional creation_options/native_options/"
-                "retain_idle_minutes and wait=True to poll transfer_job_id until complete."
-            ),
+            description="Manage a GPU instance: action='stop' releases the Colab GPU runtime.",
             annotations=_DESTRUCTIVE,
         )
         async def instance_manage(
             instance_id: str,
-            action: Literal["stop", "transfer_preview", "transfer"],
-            target_pool: Literal["creation", "native", "ephemeral"] | None = None,
-            retain_idle_minutes: int | None = None,
-            creation_options: dict[str, Any] | None = None,
-            native_options: dict[str, Any] | None = None,
-            expected_version: int | None = None,
+            action: Literal["stop"] = "stop",
             idempotency_key: str | None = None,
-            wait: bool = False,
-            wait_seconds: float | None = None,
-            ctx: Context | None = None,
         ) -> CallToolResult:
             try:
-                timeout = _wait_budget(wait_seconds)
-
                 def _work(c: StudioClient) -> dict[str, Any]:
-                    if action == "stop":
-                        return c.stop_instance(instance_id, idempotency_key=idempotency_key)
-                    if action == "transfer_preview":
-                        return c.transfer_instance_preview(instance_id, target_pool)
-                    if not target_pool:
-                        raise StudioClientError("transfer 需要提供 target_pool", code="CLI_INPUT")
-                    payload = build_transfer_payload(
-                        target_pool,
-                        retain_idle_minutes=retain_idle_minutes,
-                        creation_options=creation_options,
-                        native_options=native_options,
-                        expected_version=expected_version,
-                    )
-                    res = c.transfer_instance(
-                        instance_id,
-                        payload,
-                        idempotency_key=idempotency_key,
-                    )
-                    transfer_job_id = res.get("transfer_job_id") or res.get("job_id") if isinstance(res, dict) else None
-                    if not wait or not transfer_job_id:
-                        return res
-                    on_progress = _make_progress_callback(ctx, f"transfer:{str(transfer_job_id)[:8]}")
-                    try:
-                        final_job = c.wait_job(
-                            str(transfer_job_id),
-                            timeout=timeout,
-                            on_progress=on_progress,
-                        )
-                    except StudioClientError as exc:
-                        if exc.code == "WAIT_TIMEOUT":
-                            latest = exc.detail if isinstance(exc.detail, dict) else {}
-                            return {
-                                "timed_out": True,
-                                "still_running": True,
-                                "effective_wait_seconds": timeout,
-                                "resume_hint": (
-                                    f"Transfer job is still running; DO NOT re-submit. "
-                                    f"Call job_status(job_id={str(transfer_job_id)!r}, wait=True) to resume."
-                                ),
-                                "transfer": res,
-                                "job": summarize_job_detail(latest) if latest else {"id": transfer_job_id},
-                            }
-                        raise
-                    return {
-                        "transfer": res,
-                        "job": summarize_job_detail(final_job),
-                    }
+                    return c.stop_instance(instance_id, idempotency_key=idempotency_key)
 
                 return _reply(await _run(_work), tool_name="instance_manage")
             except Exception as exc:
@@ -1145,8 +898,8 @@ def create_mcp_server(
             name="native_workflows_read",
             description=(
                 "List saved Native ComfyUI workflows (action='list', supports query/limit/offset pagination), "
-                "pull one by relative name (action='pull'), or compute/compare recipe fingerprints across BOTH "
-                "Native ComfyUI and Creation Mode workflows (action='fingerprint', include_creation=True by default)."
+                "pull one by relative name (action='pull'), or compute/compare recipe fingerprints across "
+                "saved Native ComfyUI workflows (action='fingerprint')."
             ),
             annotations=_RO_LOCAL,
         )
@@ -1157,8 +910,6 @@ def create_mcp_server(
             out_path: str | None = None,
             compare_path: str | None = None,
             compare_workflow: dict[str, Any] | None = None,
-            include_creation: bool = True,
-            creation_state: str | None = "published",
             query: str | None = None,
             limit: int = 30,
             offset: int = 0,
@@ -1215,8 +966,6 @@ def create_mcp_server(
                             refresh=refresh,
                             compare_path=compare_path,
                             compare_workflow=compare_workflow,
-                            include_creation=include_creation,
-                            creation_state=creation_state,
                             query=query,
                             limit=capped_limit,
                             offset=safe_offset,
@@ -1691,7 +1440,7 @@ def create_mcp_server(
                 return _err(exc)
 
     # ══════════════════════════════════════════════════════════════════════════
-    # TOOLSET: onboarding (M1-M5: models, workflow scaffold/publish, relay APIs)
+    # TOOLSET: onboarding (M1-M3: models, Native Relay SillyTavern API)
     # ══════════════════════════════════════════════════════════════════════════
 
     if _enabled("onboarding", "readonly"):
@@ -1915,13 +1664,13 @@ def create_mcp_server(
         @mcp.tool(
             name="relay_api_check",
             description=(
-                "Read-only check & redacted status for SillyTavern Native Relay (M3) or Creation Relay (M5) APIs. "
+                "Read-only check & redacted status for SillyTavern Native Relay (M3) API. "
                 "Secrets (path_code / tokenized URLs) are ALWAYS redacted."
             ),
             annotations=_RO_LOCAL,
         )
         async def relay_api_check(
-            kind: Literal["native", "creation"],
+            kind: Literal["native"] = "native",
             action: Literal["status", "check"] = "status",
             workflow_path: str | None = None,
             workflow: dict[str, Any] | None = None,
@@ -1929,71 +1678,20 @@ def create_mcp_server(
             weak: bool = False,
             check_live_nodes: bool = True,
             summary: bool = True,
-            substitute: bool | None = None,
-            prompt: str = "sample verification prompt",
-            negative: str = "",
-            nl: str | None = None,
-            seed: int | str = DEFAULT_LARGE_SEED,
-            width: int = 1024,
-            height: int = 1024,
         ) -> CallToolResult:
             try:
-                resolved_seed = coerce_int_seed(seed, field_name="seed")
-                if resolved_seed is None:
-                    resolved_seed = DEFAULT_LARGE_SEED
-
                 def _work(c: StudioClient) -> dict[str, Any]:
                     if action == "status":
-                        if kind == "native":
-                            return redact_api_access(c.native_api_settings())
-                        return summarize_creation_api_status(
-                            c.creation_api_status(),
-                            show_secrets=False,
-                            full=not summary,
-                        )
+                        return redact_api_access(c.native_api_settings())
                     graph = load_workflow_input(workflow_path=workflow_path, workflow=workflow, unwrap_prompt=True)
-                    if kind == "native":
-                        eff_key = "__weak__" if weak else key_id
-                        res = c.native_api_check(
-                            graph,
-                            key_id=eff_key,
-                            check_live_nodes=check_live_nodes,
-                            generate_template=False,
-                        )
-                        return summarize_native_api_check(res) if summary and isinstance(res, dict) else res
-
-                    did_sub = False
-                    should_sub = has_st_placeholders(graph) if substitute is None else bool(substitute)
-                    sample_values: dict[str, Any] | None = None
-                    if should_sub:
-                        did_sub = True
-                        sample_values = {
-                            "prompt": prompt,
-                            "negative": negative,
-                            **({"nl": nl} if nl is not None else {}),
-                            "seed": resolved_seed,
-                            "width": width,
-                            "height": height,
-                        }
-                        graph = substitute_st_placeholders(
-                            graph,
-                            prompt=prompt,
-                            negative=negative,
-                            nl=nl,
-                            seed=resolved_seed,
-                            width=width,
-                            height=height,
-                        )
-                    eff_key = "__weak_default__" if weak else key_id
-                    res = c.creation_api_check(graph, key_id=eff_key)
-                    if isinstance(res, dict):
-                        payload_out = {
-                            **res,
-                            "substituted": did_sub,
-                            **({"sample_values": sample_values} if sample_values is not None else {}),
-                        }
-                        return summarize_creation_api_check(payload_out, full=not summary)
-                    return {"result": res}
+                    eff_key = "__weak__" if weak else key_id
+                    res = c.native_api_check(
+                        graph,
+                        key_id=eff_key,
+                        check_live_nodes=check_live_nodes,
+                        generate_template=False,
+                    )
+                    return summarize_native_api_check(res) if summary and isinstance(res, dict) else res
 
                 return _reply(await _run(_work), tool_name="relay_api_check")
             except Exception as exc:
@@ -2150,292 +1848,17 @@ def create_mcp_server(
                 return _err(exc)
 
         @mcp.tool(
-            name="workflow_scaffold",
-            description=(
-                "M4 scaffold: generate a Creation Mode workflow draft + node/model compliance report from a "
-                "ComfyUI API graph (local workflow_path or inline workflow dict). Automatically normalizes "
-                "HF subpath display names, fills a clean default description, and sets adaptive steps/cfg bounds; "
-                "optionally pass model_display_name / description / modality explicitly. Use from_native=True "
-                "while Native ComfyUI is warm to auto-fetch exact live /object_info."
-            ),
-            annotations=_MUTATE_SAFE,
-        )
-        async def workflow_scaffold(
-            workflow_path: str | None = None,
-            workflow: dict[str, Any] | None = None,
-            from_native: bool = False,
-            object_info_path: str | None = None,
-            object_info: dict[str, Any] | None = None,
-            workflow_key: str | None = None,
-            model_id: str | None = None,
-            model_display_name: str | None = None,
-            version: str = "1.0.0",
-            title: str | None = None,
-            description: str | None = None,
-            modality: Literal["image", "video"] | None = None,
-            gpu: str = "L4",
-            param_preset: Literal["standard", "full"] = "standard",
-            out_path: str | None = None,
-            full: bool = False,
-        ) -> CallToolResult:
-            try:
-                def _work(c: StudioClient) -> dict[str, Any]:
-                    graph = load_workflow_input(workflow_path=workflow_path, workflow=workflow, unwrap_prompt=False)
-                    payload: dict[str, Any] = {
-                        "api_graph": graph,
-                        "from_native": from_native,
-                        "version": version,
-                        "param_preset": param_preset,
-                    }
-                    if object_info is not None:
-                        payload["object_info"] = object_info
-                    elif object_info_path:
-                        payload["object_info"] = load_json_file(object_info_path)
-                    if workflow_key:
-                        payload["workflow_key"] = workflow_key
-                    if model_id:
-                        payload["model_id"] = model_id
-                    if model_display_name:
-                        payload["model_display_name"] = model_display_name
-                    if title:
-                        payload["title"] = title
-                    if description:
-                        payload["description"] = description
-                    if modality:
-                        payload["modality"] = modality
-                    if gpu:
-                        payload["compute_spec"] = gpu_spec(gpu)
-                    result = c.scaffold_workflow(payload)
-                    compact_report = summarize_scaffold_report(result.get("report"), full=full)
-                    if out_path and isinstance(result.get("draft"), dict):
-                        dest = Path(out_path)
-                        dest.parent.mkdir(parents=True, exist_ok=True)
-                        dest.write_text(json.dumps(result["draft"], ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-                        return {"saved_to": str(dest.resolve()), "report": compact_report}
-                    if not full and isinstance(result, dict):
-                        return {**result, "report": compact_report}
-                    return result
-
-                return _reply(await _run(_work), tool_name="workflow_scaffold")
-            except Exception as exc:
-                return _err(exc)
-
-        @mcp.tool(
-            name="workflow_draft_manage",
-            description=(
-                "M4 draft management: action='upsert' imports or updates an unpublished draft (and validates it); "
-                "'validate' validates workflow_id; 'deps' inspects model dependencies; 'delete' deletes a draft."
-            ),
-            annotations=_MUTATE_SAFE,
-        )
-        async def workflow_draft_manage(
-            action: Literal["upsert", "validate", "deps", "delete"],
-            draft_path: str | None = None,
-            draft: dict[str, Any] | None = None,
-            workflow_id: str | None = None,
-            auto_validate: bool = True,
-            full: bool = False,
-        ) -> CallToolResult:
-            try:
-                def _work(c: StudioClient) -> dict[str, Any]:
-                    if action == "upsert":
-                        bundle = load_workflow_input(workflow_path=draft_path, workflow=draft, unwrap_prompt=False)
-                        raw = c.upsert_workflow_draft(bundle, workflow_id=workflow_id, auto_validate=auto_validate)
-                        return summarize_workflow_upsert(raw, full=full)
-                    if not workflow_id:
-                        raise StudioClientError(f"{action} 操作需要提供 workflow_id", code="CLI_INPUT")
-                    if action == "validate":
-                        val = c.validate_workflow(workflow_id)
-                        return val if full or not isinstance(val, dict) else summarize_workflow_row(val)
-                    if action == "deps":
-                        return c.workflow_dependencies(workflow_id)
-                    return c.delete_workflow(workflow_id)
-
-                return _reply(await _run(_work), tool_name="workflow_draft_manage")
-            except Exception as exc:
-                return _err(exc)
-
-        @mcp.tool(
-            name="workflow_review_publish",
-            description=(
-                "M4 review & publish: action='review' approves model (unless skip_model=True) and workflow; "
-                "action='publish' optionally accepts smoke_job_id and publishes the workflow."
-            ),
-            annotations=_DESTRUCTIVE,
-        )
-        async def workflow_review_publish(
-            workflow_id: str,
-            action: Literal["review", "publish"],
-            skip_model: bool = False,
-            smoke_job_id: str | None = None,
-            full: bool = False,
-        ) -> CallToolResult:
-            try:
-                def _work(c: StudioClient) -> dict[str, Any]:
-                    wf = resolve_workflow_row(c, workflow_id)
-                    if action == "review":
-                        model_review = None
-                        if not skip_model:
-                            models = c.list_registered_models()
-                            model_row = next((m for m in models if m.get("model_id") == wf.get("model_id")), None)
-                            if model_row and not (model_row.get("review_approved") and model_row.get("license_accepted")):
-                                model_review = c.review_model(model_row["id"], confirmed=True, license_accepted=True)
-                        wf_review = c.review_workflow(wf["id"], confirmed=True)
-                        return summarize_workflow_review(model_review, wf_review, full=full)
-                    accepted = c.accept_smoke(wf["id"], smoke_job_id, confirmed=True) if smoke_job_id else None
-                    published = c.publish_workflow(wf["id"], confirmed=True)
-                    return summarize_workflow_publish(accepted, published, full=full)
-
-                return _reply(await _run(_work), tool_name="workflow_review_publish")
-            except Exception as exc:
-                return _err(exc)
-
-        @mcp.tool(
-            name="workflow_smoke",
-            description=(
-                "M4 real GPU smoke test for a reviewed workflow draft. Always confirm GPU spec, target account, "
-                "and CU budget with the user first. Supports reusing an online ephemeral/standby instance via "
-                "`instance_id`/`requested_instance_id` and keeping it alive via `retain_after_smoke=True`. "
-                "For >15-digit 53-bit seeds in `params`, pass them as decimal strings to avoid float rounding. "
-                "Defaults to 180s wait (capped at 300s) and compact job detail (pass full=True for raw). "
-                "Returns outputs + inline ImageContent thumbnails for visual review."
-            ),
-            annotations=_MUTATE_CLOUD,
-        )
-        async def workflow_smoke(
-            workflow_id: str,
-            gpu: str | None = None,
-            account_id: str | None = None,
-            project_id: str | None = None,
-            params: dict[str, Any] | None = None,
-            refs: dict[str, str] | None = None,
-            instance_id: str | None = None,
-            requested_instance_id: str | None = None,
-            retain_after_smoke: bool = False,
-            preserve_original_images: bool | None = None,
-            idempotency_key: str | None = None,
-            wait: bool = True,
-            wait_seconds: float | None = None,
-            max_attempts: int | None = None,
-            out_dir: str | None = None,
-            return_image: Literal["thumbnail", "none"] = "thumbnail",
-            full: bool = False,
-            ctx: Context | None = None,
-        ) -> CallToolResult:
-            try:
-                timeout = _wait_budget(wait_seconds, long_running=True)
-                req_inst = (requested_instance_id or "").strip() or None
-                alias_inst = (instance_id or "").strip() or None
-                if req_inst and alias_inst and req_inst != alias_inst:
-                    raise StudioClientError("instance_id 与 requested_instance_id 不一致", code="CLI_INPUT")
-                target_instance_id = req_inst or alias_inst
-
-                def _work(c: StudioClient) -> tuple[dict[str, Any], list[tuple[bytes, str]]]:
-                    wf = resolve_workflow_row(c, workflow_id)
-                    resolved_project = c.ensure_project(project_id)
-                    merged_params = coerce_workflow_params(wf, params)
-                    asset_ids: list[str] = []
-                    for param_key, file_path in (refs or {}).items():
-                        uploaded = c.upload_asset(resolved_project, file_path)
-                        aid = uploaded["id"]
-                        merged_params[param_key] = aid
-                        asset_ids.append(aid)
-                    spec = {"key": gpu_spec(gpu)} if gpu else None
-                    job = c.real_smoke(
-                        wf["id"],
-                        project_id=resolved_project,
-                        params=merged_params,
-                        asset_ids=asset_ids,
-                        spec=spec,
-                        account_id=account_id,
-                        requested_instance_id=target_instance_id,
-                        retain_after_smoke=retain_after_smoke,
-                        preserve_original_images=preserve_original_images,
-                        max_allocation_attempts=max_attempts,
-                        idempotency_key=idempotency_key,
-                    )
-                    if not wait:
-                        return {"outputs": [], "job": summarize_job_detail(job, full=full)}, []
-                    on_progress = _make_progress_callback(ctx, f"smoke:{str(job['id'])[:8]}")
-                    try:
-                        final_job = c.wait_job(
-                            job["id"],
-                            timeout=timeout,
-                            wait_lease_deleted=not retain_after_smoke,
-                            max_attempts=max_attempts,
-                            on_progress=on_progress,
-                        )
-                    except StudioClientError as exc:
-                        if exc.code in {"WAIT_TIMEOUT", "WAIT_LEASE_TIMEOUT"}:
-                            latest = (
-                                exc.detail["job"]
-                                if isinstance(exc.detail, dict) and isinstance(exc.detail.get("job"), dict)
-                                else (exc.detail if isinstance(exc.detail, dict) else job)
-                            )
-                            ma_part = f", max_attempts={max_attempts}" if max_attempts is not None else ""
-                            return (
-                                {
-                                    "timed_out": True,
-                                    "still_running": True,
-                                    "effective_wait_seconds": timeout,
-                                    "resume_hint": (
-                                        f"Smoke job is still running; DO NOT re-submit. "
-                                        f"Call job_status(job_id={job['id']!r}, wait=True{ma_part}) to resume."
-                                    ),
-                                    "outputs": [],
-                                    "job": summarize_job_detail(latest, full=full),
-                                },
-                                [],
-                            )
-                        raise
-                    outputs: list[dict[str, Any]] = []
-                    images: list[tuple[bytes, str]] = []
-                    if final_job.get("state") == "completed":
-                        outputs, images = _collect_job_outputs(
-                            c,
-                            final_job["id"],
-                            out_dir=out_dir,
-                            return_image=return_image,
-                            image_max_dim=max_dim,
-                        )
-                    return {"outputs": outputs, "job": summarize_job_detail(final_job, full=full)}, images
-
-                data, imgs = await _run(_work)
-                return _reply(data, imgs, tool_name="workflow_smoke")
-            except Exception as exc:
-                return _err(exc)
-
-        @mcp.tool(
             name="relay_api_manage",
             description=(
-                "M3 & M5 SillyTavern Relay API operations: "
-                "'native_template' (generate ST native template), 'native_test' (E2E run on /comfy/native), "
-                "'creation_export' (export ST creation template + unique match check), "
-                "'creation_authorize' (add/remove workflow IDs on a creation API key), "
-                "'creation_warmup' (warm up published workflow), 'creation_test' (E2E run on /comfy/creation)."
+                "M3 SillyTavern Native Relay API operations: "
+                "'native_template' (generate ST native template) and 'native_test' (E2E run on /comfy/native)."
             ),
             annotations=_MUTATE_CLOUD,
         )
         async def relay_api_manage(
-            action: Literal[
-                "native_template",
-                "native_test",
-                "creation_export",
-                "creation_authorize",
-                "creation_warmup",
-                "creation_test",
-            ],
-            workflow_id: str | None = None,
+            action: Literal["native_template", "native_test"],
             workflow_path: str | None = None,
             workflow: dict[str, Any] | None = None,
-            key_id: str | None = None,
-            weak: bool = False,
-            add_workflow_ids: list[str] | None = None,
-            remove_workflow_ids: list[str] | None = None,
-            prompt_prefix: str = "",
-            prompt_nl_position: Literal["before", "after", "none"] = "before",
-            negative_prefix: str = "",
-            keep_negative_base: bool = False,
             include_prompt: bool = True,
             include_negative: bool = True,
             include_seed: bool = True,
@@ -2450,15 +1873,13 @@ def create_mcp_server(
             height: int | None = None,
             out_path: str | None = None,
             out_dir: str | None = None,
-            wait: bool = True,
             wait_seconds: float | None = None,
             return_image: Literal["thumbnail", "none"] = "thumbnail",
             full: bool = False,
             ctx: Context | None = None,
         ) -> CallToolResult:
             try:
-                is_long = action in {"creation_warmup", "creation_test"}
-                timeout = _wait_budget(wait_seconds, long_running=is_long)
+                timeout = _wait_budget(wait_seconds)
                 resolved_seed = coerce_int_seed(seed, field_name="seed")
 
                 def _work(c: StudioClient) -> tuple[dict[str, Any], list[tuple[bytes, str]]]:
@@ -2484,126 +1905,9 @@ def create_mcp_server(
                             saved_to = str(dest.resolve())
                         return summarize_native_api_template(res, saved_to=saved_to, full=full), []
 
-                    if action == "native_test":
-                        graph = load_workflow_input(workflow_path=workflow_path, workflow=workflow, unwrap_prompt=True)
-                        try:
-                            res = c.native_api_test(
-                                graph,
-                                prompt=prompt,
-                                negative=negative,
-                                nl=nl,
-                                seed=resolved_seed if resolved_seed is not None else 42,
-                                width=width if width is not None else 1024,
-                                height=height if height is not None else 1024,
-                                out_dir=out_dir,
-                                timeout=timeout,
-                                on_progress=_make_progress_callback(ctx, "native-api-test"),
-                            )
-                        except StudioClientError as exc:
-                            if exc.code == "WAIT_TIMEOUT":
-                                pid = (exc.detail or {}).get("prompt_id") if isinstance(exc.detail, dict) else None
-                                return (
-                                    {
-                                        "timed_out": True,
-                                        "still_running": True,
-                                        "effective_wait_seconds": timeout,
-                                        "prompt_id": pid,
-                                        "resume_hint": (
-                                            f"Native API test is still running; call native_wait(prompt_id={pid!r}) to resume."
-                                        ),
-                                    },
-                                    [],
-                                )
-                            raise
-                        imgs = (
-                            _collect_comfy_outputs_images(
-                                c, res, view_path="/comfy/native/view", return_image=return_image, image_max_dim=max_dim
-                            )
-                            if res.get("status") != "error"
-                            else []
-                        )
-                        return res, imgs
-
-                    if action == "creation_export":
-                        if not workflow_id:
-                            raise StudioClientError("creation_export 需要提供 workflow_id（或 workflow_key）", code="CLI_INPUT")
-                        export_seed = resolved_seed if resolved_seed is not None else DEFAULT_LARGE_SEED
-                        return (
-                            export_creation_api_template(
-                                c,
-                                workflow_id,
-                                out_path=out_path,
-                                key_id=key_id,
-                                weak=weak,
-                                prompt_prefix=prompt_prefix,
-                                prompt_nl_position=prompt_nl_position,
-                                negative_prefix=negative_prefix,
-                                keep_negative_base=keep_negative_base,
-                                include_prompt=include_prompt,
-                                include_negative=include_negative,
-                                include_width=include_width,
-                                include_height=include_height,
-                                include_seed=include_seed,
-                                width=width,
-                                height=height,
-                                seed=export_seed,
-                                full=full,
-                            ),
-                            [],
-                        )
-
-                    if action == "creation_authorize":
-                        if not key_id:
-                            raise StudioClientError("creation_authorize 需要提供 key_id", code="CLI_INPUT")
-                        status = c.creation_api_status()
-                        key_row = next((k for k in (status.get("keys") or []) if k.get("id") == key_id), None)
-                        if not key_row:
-                            raise StudioClientError(f"找不到创作 API Key：{key_id}", code="KEY_NOT_FOUND")
-                        wf_ids = list(key_row.get("workflow_ids") or [])
-                        for wid in add_workflow_ids or []:
-                            resolved = resolve_workflow_row(c, wid)["id"]
-                            if resolved not in wf_ids:
-                                wf_ids.append(resolved)
-                        for wid in remove_workflow_ids or []:
-                            resolved = resolve_workflow_row(c, wid)["id"]
-                            wf_ids = [item for item in wf_ids if item != resolved]
-                        updated = c.creation_api_update_key(key_row["id"], name=key_row["name"], workflow_ids=wf_ids)
-                        return redact_api_access(updated), []
-
-                    if action == "creation_warmup":
-                        if not workflow_id:
-                            raise StudioClientError("creation_warmup 需要提供 workflow_id（或 workflow_key）", code="CLI_INPUT")
-                        wf = resolve_workflow_row(c, workflow_id)
-                        started = c.creation_api_warmup(wf["id"])
-                        if wait and started.get("id"):
-                            try:
-                                c.wait_job(
-                                    started["id"],
-                                    timeout=timeout,
-                                    on_progress=_make_progress_callback(ctx, f"warmup:{str(started['id'])[:8]}"),
-                                )
-                                return c.creation_api_warmup_status(started["id"]), []
-                            except StudioClientError as exc:
-                                if exc.code == "WAIT_TIMEOUT":
-                                    latest = exc.detail if isinstance(exc.detail, dict) else started
-                                    return (
-                                        {
-                                            "timed_out": True,
-                                            "still_running": True,
-                                            "effective_wait_seconds": timeout,
-                                            "resume_hint": f"Warmup still running; call job_status(job_id={started['id']!r}, wait=True).",
-                                            "job": summarize_job_detail(latest, full=full),
-                                        },
-                                        [],
-                                    )
-                                raise
-                        return started, []
-
-                    # creation_test
                     graph = load_workflow_input(workflow_path=workflow_path, workflow=workflow, unwrap_prompt=True)
-                    resolved_wf_id = resolve_workflow_row(c, workflow_id)["id"] if workflow_id else None
                     try:
-                        res = c.creation_api_test(
+                        res = c.native_api_test(
                             graph,
                             prompt=prompt,
                             negative=negative,
@@ -2611,40 +1915,31 @@ def create_mcp_server(
                             seed=resolved_seed if resolved_seed is not None else 42,
                             width=width if width is not None else 1024,
                             height=height if height is not None else 1024,
-                            workflow_id=resolved_wf_id,
-                            key_id=key_id,
                             out_dir=out_dir,
                             timeout=timeout,
-                            on_progress=_make_progress_callback(ctx, "creation-api-test"),
+                            on_progress=_make_progress_callback(ctx, "native-api-test"),
                         )
                     except StudioClientError as exc:
                         if exc.code == "WAIT_TIMEOUT":
                             pid = (exc.detail or {}).get("prompt_id") if isinstance(exc.detail, dict) else None
-                            hint = (
-                                f"Creation API test is still running; call job_status(job_id={pid!r}, wait=True) to resume."
-                                if pid
-                                else (
-                                    "Creation API test is still running; check job_list(active_only=True) "
-                                    "and resume with job_status()."
-                                )
-                            )
                             return (
                                 {
                                     "timed_out": True,
                                     "still_running": True,
                                     "effective_wait_seconds": timeout,
                                     "prompt_id": pid,
-                                    "job_id": pid,
-                                    "resume_hint": hint,
+                                    "resume_hint": (
+                                        f"Native API test is still running; call native_wait(prompt_id={pid!r}) to resume."
+                                    ),
                                 },
                                 [],
                             )
                         raise
                     imgs = (
                         _collect_comfy_outputs_images(
-                            c, res, view_path="/comfy/creation/view", return_image=return_image, image_max_dim=max_dim
+                            c, res, view_path="/comfy/native/view", return_image=return_image, image_max_dim=max_dim
                         )
-                        if res.get("status") == "success"
+                        if res.get("status") != "error"
                         else []
                     )
                     return res, imgs
@@ -2683,29 +1978,6 @@ def create_mcp_server(
         return _resource_json(await _run(get_studio_status), name="status")
 
     @mcp.resource(
-        "studio://workflows",
-        name="Published Workflows",
-        description="Ultra-slim summary of published Creation Mode workflows and their base models / LoRAs.",
-        mime_type="application/json",
-    )
-    async def resource_workflows() -> str:
-        data = await _run(lambda c: list_workflows_data(c, state="published", limit=30))
-        return _resource_json(data, name="workflows")
-
-    @mcp.resource(
-        "studio://workflows/{workflow_key}/schema",
-        name="Workflow Parameter Schema",
-        description="Exact parameter schema for a given workflow_key or workflow ID.",
-        mime_type="application/json",
-    )
-    async def resource_workflow_schema(workflow_key: str) -> str:
-        def _work(c: StudioClient) -> dict[str, Any]:
-            row = resolve_workflow_row(c, workflow_key)
-            return c.workflow_schema(row["id"])
-
-        return _resource_json(await _run(_work), name="workflow_schema")
-
-    @mcp.resource(
         "studio://models",
         name="Model Library Summary",
         description="Compact paginated summary and statistics of Studio Model Library.",
@@ -2728,7 +2000,7 @@ def create_mcp_server(
     @mcp.resource(
         "studio://instances",
         name="Active GPU Instances",
-        description="Active GPU instances across creation and native pools.",
+        description="Active GPU instances.",
         mime_type="application/json",
     )
     async def resource_instances() -> str:
@@ -2758,20 +2030,21 @@ def create_mcp_server(
 
     @mcp.prompt(
         name="studio_generate_workflow",
-        description="Guided daily image/video generation SOP with preflight, hot-instance reuse, and visual inspection.",
+        description="Guided Native ComfyUI image/video generation SOP with preflight, hot-instance reuse, and visual inspection.",
     )
     def prompt_generate(goal: str, workflow_hint: str = "") -> str:
         wf_line = f"Preferred workflow hint: `{workflow_hint}`.\n" if workflow_hint else ""
         return (
-            f"Generate media in Colab GPU Studio for goal: {goal}\n"
+            f"Generate media in Colab GPU Studio (Native ComfyUI) for goal: {goal}\n"
             f"{wf_line}\n"
             "Follow this strict SOP:\n"
-            "1. Preflight: Call `studio_status` and `studio_accounts_list(idle_only=True)`. Check CU budget, fuse guard, "
-            "and reusable warm instances before booting a new GPU.\n"
-            "2. Discover workflow: Call `workflow_list(state='published')` and `workflow_schema(workflow=...)` to inspect exact parameter keys/bounds.\n"
-            "3. Submit: Call `generate_run(...)` with `return_image='thumbnail'`. Use `provider='mock'` for zero-cost dry runs if validating parameters first.\n"
-            "4. Long-running safety: If `generate_run` returns `timed_out=True`, NEVER re-submit; resume with `job_status(job_id=..., wait=True)`.\n"
-            "5. Visually inspect the returned inline preview image(s), report key parameters/seed, and iterate if needed.\n"
+            "1. Preflight: Call `studio_status`, `native_status`, and `studio_accounts_list(idle_only=True)`. Check CU budget, fuse guard, "
+            "and whether Native ComfyUI is already ready before booting a new GPU.\n"
+            "2. Start Native ComfyUI if needed: Confirm GPU spec and CU budget with the user, then call `native_start(gpu=..., storage='local', wait=True)`.\n"
+            "3. Prepare workflow: Inspect saved workflows via `native_workflows_read(action='list')` or use a local ComfyUI API JSON.\n"
+            "4. Run: Call `native_run(workflow_path=..., prep=True, return_image='thumbnail')` (or `relay_api_manage(action='native_test', ...)` for SillyTavern placeholder templates).\n"
+            "5. Long-running safety: If `native_run` returns `timed_out=True`, NEVER re-submit; resume with `native_wait(prompt_id=...)`.\n"
+            "6. Visually inspect the returned inline preview image(s), report key parameters/seed, and iterate if needed.\n"
         )
 
     @mcp.prompt(
@@ -2786,7 +2059,7 @@ def create_mcp_server(
             "1. Call `image_reverse_catalog(provider='hf_space')` if needed to confirm model/style.\n"
             "2. Call `image_reverse_run(...)` (default free `provider='hf_space'` for WD14 tags; use `colab` only if user asks for VLM natural-language captioning and approves GPU cost).\n"
             "3. Check `staged.embedded_prompt` first (in case original PNG workflow/A1111 prompt metadata was preserved) alongside the inferred tags/caption.\n"
-            "4. Present the cleaned prompt and ask/proceed with `generate_run` if regeneration was requested.\n"
+            "4. Present the cleaned prompt and ask/proceed with `native_run` if regeneration was requested.\n"
         )
 
     @mcp.prompt(
@@ -2819,40 +2092,6 @@ def create_mcp_server(
             "3. Visually inspect the returned baseline image for black frames, NaN artifacts, or broken wiring. Use `native_diagnose` (`logs`/`plugins`/`queue`/`object_info`) on failure.\n"
             "4. Call `relay_api_manage(action='native_template', workflow_path=...)` and verify with `relay_api_check(kind='native', action='check', ...)`.\n"
             "5. Run E2E verification via `relay_api_manage(action='native_test', ...)` and inspect the returned image before delivery.\n"
-        )
-
-    @mcp.prompt(
-        name="studio_onboard_m4_creation",
-        description="M4 SOP: Scaffold Creation Mode draft, replace non-allowlisted nodes with core nodes (same-seed A/B), review, real GPU smoke, and publish.",
-    )
-    def prompt_onboard_m4(workflow_path: str, workflow_key: str, model_id: str, gpu: str = "L4") -> str:
-        return (
-            f"Run Milestone M4 (Creation Mode adaptation & publish) for `{workflow_path}` "
-            f"(key=`{workflow_key}`, model_id=`{model_id}`, gpu=`{gpu}`).\n\n"
-            "1. While Native ComfyUI is still warm, call `workflow_scaffold(workflow_path=..., from_native=True, workflow_key=..., model_id=..., gpu=...)`.\n"
-            "2. Inspect `report.dangerous_nodes` and `report.unsupported_custom_nodes`:\n"
-            "   - Priority 1: Replace unsupported custom nodes with official ComfyUI core nodes and A/B test on the warm Native instance using the exact same seed (`native_run`), visually comparing baseline vs rewritten.\n"
-            "   - Priority 2: If no equivalent core-node rewrite exists, STOP and present degradation choices to the user.\n"
-            "3. Verify 53-bit seed max (`9007199254740991`), parameter exposure, and empty `missing_models`.\n"
-            "4. Call `workflow_draft_manage(action='upsert', ...)` until validation passes.\n"
-            "5. Call `workflow_review_publish(workflow_id=..., action='review')`.\n"
-            "6. Confirm GPU spec, target idle account, and CU budget with user, then call `workflow_smoke(...)` with `return_image='thumbnail'`.\n"
-            "7. Visually inspect the smoke image before calling `workflow_review_publish(workflow_id=..., action='publish', smoke_job_id=...)`.\n"
-        )
-
-    @mcp.prompt(
-        name="studio_onboard_m5_creation_api",
-        description="M5 SOP: Export SillyTavern Creation Relay template, verify unique match with 53-bit seed, authorize key, and E2E test.",
-    )
-    def prompt_onboard_m5(workflow_id: str, key_id: str = "") -> str:
-        key_note = f"Target API key: `{key_id}`.\n" if key_id else ""
-        return (
-            f"Run Milestone M5 (Creation Relay SillyTavern API) for published workflow `{workflow_id}`.\n"
-            f"{key_note}\n"
-            "1. Call `relay_api_manage(action='creation_export', workflow_id=..., ...)` and confirm `check.status == 'matched'` with exactly 1 match.\n"
-            "2. If key authorization was requested, call `relay_api_manage(action='creation_authorize', key_id=..., add_workflow_ids=[...])`.\n"
-            "3. Call `relay_api_manage(action='creation_test', workflow_id=..., workflow=..., return_image='thumbnail')` and visually verify the output image.\n"
-            "4. Never expose raw `path_code` or tokenized URLs; direct the user to copy secrets from the Studio Web UI if needed.\n"
         )
 
     return mcp

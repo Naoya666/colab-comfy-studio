@@ -18,21 +18,21 @@ from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import UploadFile
 from starlette.formparsers import MultiPartException, MultiPartParser
 
-from .admission import _google_status, _validate_allocation, repo_registry
+from .gpu.account_admission import _google_status, _validate_allocation
 from .common import APIError, admin, current_user, get_store, ok, own
 from .gpu import ccu, reverse_borrow
 from .gpu.colab import GoogleColabProvider
 from .gpu.compute import GpuConfig
 from .gpu.cu_guard import CuGuardService
 from .gpu.instances import (
-    POOL_CREATION,
     POOL_NATIVE,
+    POOL_REVERSE,
     InstanceService,
     evaluate_lifetime_shortening,
     instance_pool_of,
 )
 from .gpu.json_prompt import is_json_param
-from .gpu.manifest import digest
+from .gpu.hashing import digest
 from .gpu.rates import dynamic_rate_map, resolve_rate_info
 from .gpu.repository import GpuEventRow, GpuJobRow, Repository
 from .gpu.reverse_models import (
@@ -194,7 +194,7 @@ def _specs_with_accounts(repo, owner, provider, account, *, project_id=None, acc
             if item.get("eligible") is True and isinstance(target_account, str) and target_account:
                 eligible_accounts.setdefault(sig, [target_account])
         return filtered_items, eligible_accounts
-    from .admission import _eligible_colab_accounts
+    from .gpu.account_admission import _eligible_colab_accounts
     from .gpu.account_selection import (
         DEFAULT_GPU_STRATEGY,
         STRATEGY_MAX_BALANCE,
@@ -368,7 +368,7 @@ def _check_cost(repo, owner, body, instance=None):
 def _instance(repo, owner, instance, body, models, *, probe_native=True):
     pool = instance_pool_of(instance)
     actual = InstanceService._instance_spec(instance)
-    if pool not in {POOL_CREATION, POOL_NATIVE} or not actual or instance.get("provider", "mock") != body.provider:
+    if pool not in {POOL_REVERSE, POOL_NATIVE} or not actual or instance.get("provider", "mock") != body.provider:
         raise APIError("REVERSE_INSTANCE_INELIGIBLE", "该实例不在可复用的算力范围内", 409)
     eligible, warning = check_reverse_models_compute_eligibility(models, actual)
     if not eligible:
@@ -603,7 +603,7 @@ def preview(body: ReverseSelection, request: Request, user=Depends(current_user)
             )
         return ok({"create_new": llm_option, "reusable_instances": []}, request)
 
-    create = {"target_mode": "create_new", "selectable": False, "instance_pool": POOL_CREATION,
+    create = {"target_mode": "create_new", "selectable": False, "instance_pool": POOL_REVERSE,
               "effective_spec": body.compute_spec, "lifecycle": body.lifecycle,
               "retain_idle_minutes": body.retain_idle_minutes, "max_runtime_minutes": body.max_runtime_minutes}
     dyn_rates = dynamic_rate_map(repo, owner) if body.provider != "mock" else {}
@@ -628,7 +628,7 @@ def preview(body: ReverseSelection, request: Request, user=Depends(current_user)
     order = gpu_spec_order_settings(store, owner)["ordered_specs"]
     for instance in repo.list("instances", owner):
         pool = instance_pool_of(instance)
-        if pool not in {POOL_CREATION, POOL_NATIVE} or instance.get("provider", "mock") != body.provider:
+        if pool not in {POOL_REVERSE, POOL_NATIVE} or instance.get("provider", "mock") != body.provider:
             continue
         actual = InstanceService._instance_spec(instance)
         if not actual or not check_reverse_models_compute_eligibility(models, actual)[0]:
@@ -655,7 +655,7 @@ def preview(body: ReverseSelection, request: Request, user=Depends(current_user)
                           shortening_reasons=reasons,
                           idle_deadline_at=option["idle_deadline_at"] or lease.get("idle_deadline_at"))
         except APIError as exc:
-            if pool == POOL_CREATION and exc.code == "REVERSE_INSTANCE_UNAVAILABLE":
+            if pool == POOL_REVERSE and exc.code == "REVERSE_INSTANCE_UNAVAILABLE":
                 continue
             option.update(reason=exc.message, reason_code=exc.code)
         instances.append(option)
@@ -665,25 +665,7 @@ def preview(body: ReverseSelection, request: Request, user=Depends(current_user)
 def _workflow_prompt(store, user, body):
     if body.output_style != "workflow_json":
         return None, None
-    if not body.workflow_id:
-        raise APIError("REVERSE_WORKFLOW_REQUIRED", "结构化反推需要绑定已发布的 JSON 提示词工作流", 422)
-    repo, _ = repo_registry(store, user)
-    workflow = repo.get("workflows", body.workflow_id, user["id"])
-    if (not workflow or workflow.get("state") != "published" or
-            (body.workflow_version is not None and str(body.workflow_version) != str(workflow["workflow_version"]))):
-        raise APIError("REVERSE_WORKFLOW_UNAVAILABLE", "绑定的工作流尚未发布或版本已变化", 409)
-    params = (workflow.get("manifest") or {}).get("parameters") or {}
-    key = "prompt" if "prompt" in params else next(
-        (key for key in params if ("prompt" in key.lower() or "caption" in key.lower()) and "negative" not in key.lower()), None,
-    )
-    param = params.get(key)
-    if not is_json_param(param):
-        raise APIError("REVERSE_WORKFLOW_NOT_JSON", "该工作流主提示词使用文本格式", 422)
-    schema = {key: param[key] for key in ("json_schema", "default") if key in param}
-    if len(json.dumps(schema).encode()) > 32768:
-        raise APIError("REVERSE_SCHEMA_TOO_LARGE", "工作流 JSON 提示词约束过大", 422)
-    return {"workflow_id": workflow["id"], "workflow_key": workflow["workflow_key"],
-            "workflow_version": workflow["workflow_version"]}, schema
+    raise APIError("REVERSE_WORKFLOW_UNAVAILABLE", "旧创作模式工作流已下线，请改用自然语言或标签反推", 409)
 
 
 def _existing(repo, owner, key, raw):
@@ -1131,7 +1113,7 @@ def _submit_locked(payload: dict, request: Request, idempotency_key: str, user: 
         **({"account_selection_strategy": account_strategy} if account_strategy is not None else {}),
         **({"eligible_account_ids": eligible_account_ids} if user_auto_account and eligible_account_ids else {}),
         "max_runtime_minutes": body.max_runtime_minutes,
-        "instance_pool": POOL_NATIVE if borrowed else POOL_CREATION, "requested_spec": effective_key,
+        "instance_pool": POOL_NATIVE if borrowed else POOL_REVERSE, "requested_spec": effective_key,
         "initial_requested_spec": effective_key,
         "reverse_stage_id": str(body.staged_image_id), "reverse_request": reverse_request,
         "reverse_queue_deadline": time.time() + 86400, "generation_timeouts": not borrowed,

@@ -7,13 +7,7 @@ import hashlib
 import json
 from pathlib import Path
 
-from app.db import Store
 from app.gpu import runtime_worker as worker
-from app.gpu.compute import MockGPUExecutor
-from app.gpu.repository import Repository
-from app.gpu.scheduler import Scheduler
-
-from tests.gpu.test_lease_handle_ownership import StrictMock
 
 COMMIT = "a" * 40
 SHA = hashlib.sha256(b"xxxx").hexdigest()
@@ -148,28 +142,3 @@ def test_warm_marker_is_valid_json_with_fingerprint(tmp_path):
     fp = worker._warm_fingerprint(COMMIT, [], items)
     worker._warm_put(tmp_path / "j", fp)
     assert json.loads((tmp_path / ".warm" / "state.json").read_text())["fingerprint"] == fp
-
-
-def run_batch(count):
-    repo = Repository(Store("sqlite:///:memory:"))
-    jobs = [{"project_id": "p", "snapshot": {"manifest": {"mock": True}}, "execution_policy": {"provider": "mock"}}
-            for _ in range(count)]
-    repo.create_batch("u", jobs, "k", {"mode": "batch"})
-    provider, executor = StrictMock(repo), MockGPUExecutor()
-    scheduler = Scheduler(repo, provider_factory=lambda j: provider, executor_factory=lambda j: executor)
-    for _ in range(300):
-        scheduler.tick()
-        if all(j["state"] in {"completed", "failed", "cancelled"} for j in repo.list("jobs", "u")):
-            break
-    return repo
-
-
-def test_batch_second_job_skips_restore_and_lease_records_signature():
-    repo = run_batch(3)
-    jobs = sorted(repo.list("jobs", "u"), key=lambda j: j["queue_order"])
-    assert [j["state"] for j in jobs] == ["completed"] * 3
-    assert [j["restore_skipped"] for j in jobs] == [False, True, True]
-    assert "restore_weights" in jobs[0]["worker_timings"]
-    assert "warm_reuse" in jobs[1]["worker_timings"] and "restore_weights" not in jobs[1]["worker_timings"]
-    (lease,) = repo.list("leases", "u")
-    assert lease["restored_signature"] == jobs[0]["compatibility_signature"]

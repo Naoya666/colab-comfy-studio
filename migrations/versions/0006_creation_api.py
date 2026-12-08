@@ -1,7 +1,4 @@
-"""Persist the keys used by the creation ComfyUI facade."""
-
-from alembic import op
-from app.db import CreationApiKeyRow
+"""Historical Creation API migration (retired in 0013_remove_creation_mode)."""
 
 revision = "0006_creation_api"
 down_revision = "0005_native_api"
@@ -10,7 +7,8 @@ depends_on = None
 
 
 def upgrade():
-    CreationApiKeyRow.__table__.create(op.get_bind(), checkfirst=True)
+    # Creation API keys were removed in 0013_remove_creation_mode.
+    pass
 
 
 def downgrade():

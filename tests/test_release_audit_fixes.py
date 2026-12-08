@@ -132,7 +132,8 @@ def test_backup_and_restore_includes_wal_db_and_pinned_thumbs(tmp_path):
     restored_dir = tmp_path / "restored"
     restored_dir.mkdir()
     with tarfile.open(archive_path, "r:gz") as tar:
-        tar.extractall(restored_dir, filter="data")
+        _tar_kwargs = {"filter": "data"} if hasattr(tarfile, "data_filter") else {}
+        tar.extractall(restored_dir, **_tar_kwargs)
 
     assert (restored_dir / "asset-thumbs-pinned" / "asset-offloaded-1.webp").read_bytes() == b"webp-thumb-bytes"
     assert (restored_dir / "assets" / "owner" / "sample.png").read_bytes() == b"png-bytes"

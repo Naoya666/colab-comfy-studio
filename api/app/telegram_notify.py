@@ -1143,8 +1143,8 @@ def _spec_text(spec: Any) -> str:
 def _pool_label(pool: str | None) -> str:
     return {
         "native": "原生 ComfyUI",
-        "creation": "创作池",
-        "ephemeral": "冒烟域",
+        "reverse": "图片反推",
+        "cpu_transfer": "CPU 模型传输",
         "image_reverse": "图片反推",
     }.get(str(pool or ""), str(pool or "GPU"))
 
@@ -1851,7 +1851,7 @@ def _check_expiry_warnings(store, owner_id: str, cfg: Mapping[str, Any], ts: flo
                 continue
             if data.get("manual_stop_requested") or data.get("native_draining") or data.get("force_stop"):
                 continue
-            pool = _pool_label(data.get("instance_pool") or ("native" if data.get("native_comfy") else "creation"))
+            pool = _pool_label(data.get("instance_pool") or ("native" if data.get("native_comfy") else "reverse"))
             spec = _spec_text(data.get("runtime_spec_reported") or data.get("runtime_spec_requested"))
             checks: list[tuple[str, str, float | None]] = [
                 ("hard", "会话上限截止", data.get("hard_deadline_at")),

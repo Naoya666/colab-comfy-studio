@@ -6,7 +6,7 @@ from sqlalchemy import event
 
 def test_transition_event_failure_rolls_back_job_and_execution():
     repo=Repository(Store('sqlite://'))
-    job=repo.create('jobs','u',{'state':'running','batch_id':'b','execution_id':'e'})
+    job=repo.create('jobs','u',{'state':'running','execution_id':'e'})
     repo.create('executions','u',{'state':'running'},record_id='e')
     def reject(mapper,connection,target):
         raise RuntimeError('event disk failure')

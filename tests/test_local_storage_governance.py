@@ -70,8 +70,6 @@ def test_local_storage_breakdown_and_safe_cleanups(file_db_client):
 
     old_unfav_p2 = save_asset(store, "owner", p2["id"], png_raw, "old_p2.png", source_job_id="job-old-2")
     _set_asset_age_days(store, old_unfav_p2["id"], 45)
-    removed_cover = repo.create("presets", "owner", {"name": "旧封面", "cover_asset_id": old_unfav_p1["id"]})
-    kept_cover = repo.create("presets", "owner", {"name": "其他项目", "cover_asset_id": old_unfav_p2["id"]})
 
     recent_unfav = save_asset(store, "owner", p1["id"], png_raw, "recent.png", source_job_id="job-recent")
     _set_asset_age_days(store, recent_unfav["id"], 2)
@@ -259,8 +257,6 @@ def test_local_storage_breakdown_and_safe_cleanups(file_db_client):
     assert c_unfav.json()["data"]["deleted_count"] == 1
     assert store.get("assets", old_unfav_p1["id"], "owner") is None
     assert not asset_path(old_unfav_p1).exists()
-    assert repo.get("presets", removed_cover["id"], "owner")["cover_asset_id"] is None
-    assert repo.get("presets", kept_cover["id"], "owner")["cover_asset_id"] == old_unfav_p2["id"]
     # Strictly preserved assets
     assert store.get("assets", fav_out["id"], "owner") is not None
     assert store.get("assets", recent_unfav["id"], "owner") is not None

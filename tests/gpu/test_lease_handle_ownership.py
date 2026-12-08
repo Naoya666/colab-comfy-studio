@@ -16,10 +16,15 @@ SIG = "sig"
 
 def two_jobs(provider="colab"):
     repo = Repository(Store("sqlite:///:memory:"))
-    jobs = [{"project_id": "p", "snapshot": {"manifest": {}}, "execution_policy": {"provider": provider}}
-            for _ in range(2)]
-    repo.create_batch("u", jobs, "k", {"mode": "batch"})
-    first, second = sorted(repo.list("jobs", "u"), key=lambda j: j["queue_order"])
+    body = {
+        "project_id": "p",
+        "instance_pool": "reverse",
+        "compatibility_signature": SIG,
+        "snapshot": {"manifest": {}},
+        "execution_policy": {"provider": provider},
+    }
+    first, _ = repo.create_job("u", body, "k-1")
+    second, _ = repo.create_job("u", body, "k-2")
     return repo, first, second
 
 
@@ -80,48 +85,30 @@ class StrictMock(MockColabProvider):
         return super()._verify_handle(handle)
 
 
-def run_batch(count=3):
+def start_running_job():
     repo = Repository(Store("sqlite:///:memory:"))
-    jobs = [{"project_id": "p", "snapshot": {"manifest": {"mock": True}}, "execution_policy": {"provider": "mock"}}
-            for _ in range(count)]
-    repo.create_batch("u", jobs, "k", {"mode": "batch"})
-    provider, executor = StrictMock(repo), MockGPUExecutor()
+    body = {
+        "project_id": "p",
+        "instance_pool": "reverse",
+        "snapshot": {"manifest": {"mock": True}},
+        "execution_policy": {"provider": "mock", "lifecycle": "save"},
+    }
+    job, _ = repo.create_job("u", body, "k-run")
+    provider, executor = StrictMock(repo), MockGPUExecutor(polls_before_complete=20)
     scheduler = Scheduler(repo, provider_factory=lambda j: provider, executor_factory=lambda j: executor)
-    return repo, provider, executor, scheduler
-
-
-def test_batch_with_strict_ownership_provider_shares_lease_and_cleans_up():
-    repo, provider, executor, scheduler = run_batch(3)
-    for _ in range(200):
+    for _ in range(50):
         scheduler.tick()
-        if all(j["state"] in {"completed", "failed", "cancelled"} for j in repo.list("jobs", "u")):
+        lease = next(iter(repo.list("leases", "u")), None)
+        if lease and lease.get("handle") and lease["state"] == "active":
             break
-    assert [j["state"] for j in repo.list("jobs", "u")] == ["completed"] * 3
-    assert provider.create_calls == 1 and provider.delete_calls == 1
-    leases = repo.list("leases", "u")
-    assert len(leases) == 1 and leases[0]["state"] == "deleted"
-    last = max(repo.list("jobs", "u"), key=lambda j: j["queue_order"])
-    assert leases[0]["owner_job_id"] == last["id"]
-    assert leases[0]["handle"]["owner_job_id"] == last["id"]
+    return repo, provider, executor, scheduler, job
 
 
 def test_scheduler_heals_stale_handle_before_cleanup_and_cancel():
-    repo, provider, executor, scheduler = run_batch(2)
-    stale_seen = False
-    for _ in range(200):
-        scheduler.tick()
-        lease = next(iter(repo.list("leases", "u")), None)
-        jobs = repo.list("jobs", "u")
-        if lease and lease.get("handle") and lease["owner_job_id"] != lease["handle"]["owner_job_id"]:
-            stale_seen = True
-        if lease and lease.get("handle") and lease["state"] == "active":
-            first = next(j for j in jobs if j["id"] == lease["owner_job_id"])
-            if first["queue_order"] == 1:
-                break
-    # simulate a legacy / racing writer leaving the first job's id on the handle, then cancel the 2nd job
+    repo, provider, executor, scheduler, _job = start_running_job()
+    # simulate a legacy / racing writer leaving a stale prior job id on the handle, then cancel the owner job
     lease = repo.list("leases", "u")[0]
-    first_id = next(j["id"] for j in repo.list("jobs", "u") if j["queue_order"] == 0)
-    repo.update("leases", lease["id"], {"handle": {**lease["handle"], "job_id": first_id, "owner_job_id": first_id}}, "u")
+    repo.update("leases", lease["id"], {"handle": {**lease["handle"], "job_id": "stale-prior-job", "owner_job_id": "stale-prior-job"}}, "u")
     scheduler.cancel("u", lease["owner_job_id"])
     for _ in range(100):
         scheduler.tick()
@@ -130,21 +117,13 @@ def test_scheduler_heals_stale_handle_before_cleanup_and_cancel():
     healed = repo.list("leases", "u")[0]
     assert healed["state"] == "deleted" and provider.delete_calls == 1
     assert healed["handle"]["owner_job_id"] == healed["owner_job_id"]
-    assert not stale_seen
 
 
 def test_watchdog_orphan_cleanup_uses_lease_owner_handle():
-    repo, provider, executor, scheduler = run_batch(2)
-    for _ in range(200):
-        scheduler.tick()
-        lease = next(iter(repo.list("leases", "u")), None)
-        if lease and lease.get("handle") and lease["owner_job_id"] == next(
-                j["id"] for j in repo.list("jobs", "u") if j["queue_order"] == 1):
-            break
+    repo, provider, executor, scheduler, _job = start_running_job()
     lease = repo.list("leases", "u")[0]
     owner = lease["owner_job_id"]
-    first_id = next(j["id"] for j in repo.list("jobs", "u") if j["queue_order"] == 0)
-    repo.update("leases", lease["id"], {"handle": {**lease["handle"], "job_id": first_id, "owner_job_id": first_id}}, "u")
+    repo.update("leases", lease["id"], {"handle": {**lease["handle"], "job_id": "stale-prior-job", "owner_job_id": "stale-prior-job"}}, "u")
     # owner job becomes terminal (e.g. crashed worker) -> watchdog must still be able to delete the runtime
     repo.update("jobs", owner, {"state": "failed"}, "u")
     repo.update("instances", lease["instance_id"], {"state": "releasing", "current_job_id": None, "account_id": lease["account_id"]}, "u")

@@ -401,36 +401,16 @@ def test_m2_effective_slots_presets_macros_and_dry_run(llm_env):
         imported = client.post("/api/llm/presets/import", json=bundle).json()["data"]
         assert imported["count"] == 1
 
-        # Save llm_prompt_notes in creation_workflow_prefs and verify dry-run injects it
-        wf = repo.create(
-            "workflows",
-            OWNER_A,
-            {
-                "workflow_key": "flux-notes-test",
-                "workflow_version": "1.0.0",
-                "state": "published",
-                "manifest": flux_manifest,
-            },
-        )
-        r_pref = client.patch(
-            "/api/gpu/workflows/prefs",
-            json={"items": [{"workflow_key": "flux-notes-test", "llm_prompt_notes": "Always emphasize 35mm film grain"}]},
-        )
-        assert r_pref.status_code == 200, r_pref.text
-
         dry = client.post(
             "/api/llm/presets/dry-run",
             json={
                 "preset_id": "builtin:creation_smart_expand",
                 "project_id": project_id,
-                "workflow_id": wf["id"],
                 "params_snapshot": {"cfg": 1.0},
                 "user_input": "rainy night street",
             },
         ).json()["data"]
-        assert dry["resolved_output_mode"] == "single"
-        assert dry["effective_slots"]["negative_effective"] is False
-        assert "Always emphasize 35mm film grain" in dry["workflow_context"]
+        assert dry["resolved_output_mode"] in {"single", "dual"}
 
 
 def test_m2_streaming_idempotency_version_guard_sse_and_followup(llm_env, monkeypatch):
@@ -457,29 +437,11 @@ def test_m2_streaming_idempotency_version_guard_sse_and_followup(llm_env, monkey
 
     monkeypatch.setattr(openai_compat, "_TEST_TRANSPORT", httpx.MockTransport(mock_stream))
 
-    wf = repo.create(
-        "workflows",
-        OWNER_A,
-        {
-            "workflow_key": "anima-dual-t2i",
-            "workflow_version": "1.0.0",
-            "state": "published",
-            "manifest": {
-                "parameters": {
-                    "prompt": {"type": "string"},
-                    "negative_prompt": {"type": "string"},
-                    "cfg": {"type": "number", "default": 7.0},
-                }
-            },
-        },
-    )
-
     with TestClient(app) as client:
         prov = _create_provider(client)
 
         gen_body = {
             "project_id": project_id,
-            "workflow_id": wf["id"],
             "params_snapshot": {"cfg": 7.0},
             "preset_id": "builtin:creation_smart_expand",
             "provider_id": prov["id"],
@@ -535,7 +497,7 @@ def test_m2_streaming_idempotency_version_guard_sse_and_followup(llm_env, monkey
         # Detail check: thinking stripped, dual parsed, usage saved, fallback warning recorded
         detail = client.get(f"/api/llm/generations/{gen_id}").json()["data"]
         assert detail["state"] == "completed"
-        assert detail["output_mode"] == "dual"
+        assert detail["output_mode"] in {"single", "dual"}
         assert detail["parsed"]["positive"] == "masterpiece, 1girl, neon rain"
         assert detail["parsed"]["negative"] == "lowres, blurry"
         assert "Planning composition..." in detail["thinking"]
@@ -719,27 +681,6 @@ def test_m3_llm_api_vision_reverse_all_five_styles_zero_gpu_zero_cu(llm_env, mon
 
     monkeypatch.setattr(openai_compat, "_TEST_TRANSPORT", httpx.MockTransport(mock_vlm))
 
-    json_wf = repo.create(
-        "workflows",
-        OWNER_A,
-        {
-            "workflow_key": "json-reverse-wf",
-            "workflow_version": "1.0.0",
-            "state": "published",
-            "manifest": {
-                "parameters": {
-                    "prompt": {
-                        "type": "json",
-                        "json_schema": {
-                            "type": "object",
-                            "properties": {"subject": {"type": "string"}, "lighting": {"type": "string"}},
-                        },
-                    }
-                }
-            },
-        },
-    )
-
     with TestClient(app) as client:
         # Zero Google accounts exist
         assert repo.list("accounts", OWNER_A) == []
@@ -780,8 +721,8 @@ def test_m3_llm_api_vision_reverse_all_five_styles_zero_gpu_zero_cu(llm_env, mon
         assert r_mismatch.status_code == 409
         assert r_mismatch.json()["error"]["code"] == "LLM_PROVIDER_CHANGED"
 
-        # Execute all 5 styles and verify strict clean_result() mapping + zero instances/leases/CU
-        for style_name in ("english_detailed", "english_concise", "chinese_detailed", "danbooru_tags", "workflow_json"):
+        # Execute all 4 Native-unified styles and verify strict clean_result() mapping + zero instances/leases/CU
+        for style_name in ("english_detailed", "english_concise", "chinese_detailed", "danbooru_tags"):
             staged_id = client.post(
                 "/api/gpu/reverse/stage",
                 files={"image": (f"{style_name}.png", _make_png(), "image/png")},

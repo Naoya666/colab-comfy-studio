@@ -4,10 +4,9 @@ from contextlib import nullcontext
 from types import SimpleNamespace
 
 import pytest
-from app import admission, review_routes
 from app.common import APIError
 from app.db import Store
-from app.gpu import accounts as account_module
+from app.gpu import account_admission as admission
 from app.gpu.colab import ColabAllocationError, ColabError, GoogleColabProvider
 from app.gpu.compute import MockColabProvider, MockGPUExecutor
 from app.gpu.repository import Repository
@@ -136,59 +135,3 @@ def test_auto_account_requires_enabled_allocation(scoped_accounts, flag):
     rows[0][flag] = False
     with pytest.raises(APIError):
         admission._validate_allocation(repo, {"id": "owner"}, {"provider": "colab", "allocation": "auto", "account_id": None})
-
-
-def test_prepare_preserves_explicit_compute_and_shared_drive_identity(monkeypatch):
-    calls = []
-    class Accounts:
-        def __init__(self, repo, owner):
-            pass
-        def resolve_drive_account_id(self, account):
-            return "drive"
-    class Google:
-        def __init__(self, repo, owner, *, account_id):
-            calls.append(account_id)
-            self.account = account_id
-        def status(self):
-            return {"colab": {"connected": self.account == "compute"}, "drive": {"connected": self.account == "drive"}}
-    monkeypatch.setattr(account_module, "AccountService", Accounts)
-    monkeypatch.setattr(review_routes, "GoogleService", Google)
-    monkeypatch.setattr(review_routes, "_require_account", lambda repo, owner, account: None)
-    assert review_routes._prepare_account_ids(None, "owner", "compute") == ("compute", "drive")
-    assert calls == ["compute", "drive"]
-
-
-def test_workflow_sync_uses_workflow_identity_and_deduplicates_shared_drive(monkeypatch):
-    from app import main
-    from app.gpu import drive, google
-
-    row = {"id": "workflow-id", "workflow_key": "example", "workflow_version": 1}
-    seen = []
-    class Accounts:
-        def __init__(self, repo, owner):
-            pass
-        def list(self):
-            return [{"account_id": name, "authorization": {"drive": {"connected": True}}} for name in ("compute-a", "compute-b")]
-        def resolve_drive_account_id(self, account):
-            return "shared-drive"
-    class Google:
-        def __init__(self, *args):
-            pass
-        def status(self):
-            return {"drive": {"connected": False}}
-    class Storage:
-        def __init__(self, job, repo):
-            seen.append(job)
-        def put(self, name, content, mime):
-            return {"name": name}
-        def verify(self, record, content):
-            return True
-    repo = SimpleNamespace(update=lambda kind, rid, patch, owner: {**row, **patch})
-    monkeypatch.setenv("GPU_STORAGE", "drive")
-    monkeypatch.setattr(main, "Repository", lambda store: repo)
-    monkeypatch.setattr(account_module, "AccountService", Accounts)
-    monkeypatch.setattr(google, "GoogleService", Google)
-    monkeypatch.setattr(drive, "DriveStorage", Storage)
-    result = main.cloud_sync_workflow(None, "owner", row)
-    assert len(result["drive_files"]) == 4
-    assert seen == [{"id": "workflow-id", "owner_id": "owner", "account_id": "shared-drive", "drive_account_id": "shared-drive"}]

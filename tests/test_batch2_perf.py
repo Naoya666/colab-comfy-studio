@@ -13,7 +13,6 @@ from app.gpu import native_outputs
 from app.gpu.accounts import AccountService
 from app.gpu.google import GoogleService
 from app.gpu.instances import InstanceService
-from app.gpu.registry import Registry
 from app.gpu.repository import Repository
 from app.history_routes import router as history_router
 from app.instance_routes import router as instance_router
@@ -103,25 +102,6 @@ def test_google_service_status_does_not_allocate_httpx_client():
     status = svc.status()
     assert "colab" in status and "drive" in status
     assert svc._client is None
-
-
-def test_registry_ensure_bootstrapped_runs_once_per_store():
-    store = Store("sqlite:///:memory:")
-    repo = Repository(store)
-    reg = Registry(repo)
-    calls = 0
-    orig = reg.bootstrap
-
-    def counted(owner_id):
-        nonlocal calls
-        calls += 1
-        return orig(owner_id)
-
-    reg.bootstrap = counted
-    reg.ensure_bootstrapped("owner-1")
-    reg.ensure_bootstrapped("owner-1")
-    reg.ensure_bootstrapped("owner-1")
-    assert calls == 1
 
 
 def test_account_service_ensure_default_fast_path_and_batch_list():

@@ -216,7 +216,7 @@ def test_media_cache_headers_thumbnail_disk_cache_etag_304_and_gzip(tmp_path: Pa
 
     with TestClient(main.app) as client:
         # 1. JSON API keeps strict private, no-store AND supports gzip for payloads >= 1 KiB.
-        r_jobs = client.get("/api/gpu/workflows", headers=headers)
+        r_jobs = client.get("/api/gpu/reverse/catalog", headers=headers)
         assert r_jobs.status_code == 200
         assert r_jobs.headers["cache-control"] == "private, no-store"
         assert r_jobs.headers.get("content-encoding") == "gzip"

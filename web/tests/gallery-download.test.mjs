@@ -149,10 +149,9 @@ test('buildGalleryDownloadTarget produces strip_metadata URLs and _clean filenam
   assert.equal(nativeVidTarget.filename, 'clip.mp4');
 });
 
-test('GalleryViewer wires remembered split download button in both inline and fullscreen views without touching CreateResults', () => {
+test('GalleryViewer wires remembered split download button in both inline and fullscreen views', () => {
   const viewer = readFileSync(join(webRoot, 'src/components/GalleryViewer.tsx'), 'utf8');
   const button = readFileSync(join(webRoot, 'src/components/GalleryDownloadButton.tsx'), 'utf8');
-  const createResults = readFileSync(join(webRoot, 'src/components/CreateResults.tsx'), 'utf8');
 
   assert.match(viewer, /loadImageDownloadMode/);
   assert.match(viewer, /saveImageDownloadMode/);
@@ -165,7 +164,4 @@ test('GalleryViewer wires remembered split download button in both inline and fu
   assert.match(button, /下载原图/);
   assert.match(button, /addEventListener\('pointerdown'/);
   assert.match(button, /event\.key === 'Escape'/);
-
-  // Create page results card must remain untouched.
-  assert.doesNotMatch(createResults, /GalleryDownloadButton|strip_metadata|download-prefs/);
 });

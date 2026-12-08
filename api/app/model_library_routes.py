@@ -289,13 +289,6 @@ def add(body: dict, user=Depends(current_user), st=Depends(get_store)):
         return ok(lib.add(body), status=201)
 
 
-@router.post("/model-library/{model_id}/workflow-model")
-def register_workflow_model(model_id: str, body: dict, user=Depends(current_user), st=Depends(get_store)):
-    admin(user)
-    with library(st, user) as lib:
-        return ok(lib.register_workflow_model(model_id, body), status=201)
-
-
 @router.get("/model-library/{model_id}")
 def detail(model_id: str, user=Depends(current_user), st=Depends(get_store)):
     with library(st, user) as lib:
@@ -346,29 +339,3 @@ def check(model_id: str, user=Depends(current_user), st=Depends(get_store)):
 def delete(model_id: str, confirm_references: bool = False, delete_file: bool = False, user=Depends(current_user), st=Depends(get_store)):
     with library(st, user) as lib:
         return ok(lib.delete(model_id, confirm_references=confirm_references, delete_file=delete_file))
-
-
-@router.get("/workflows/{workflow_id}/model-dependencies")
-def dependencies(workflow_id: str, user=Depends(current_user), st=Depends(get_store)):
-    with library(st, user) as lib:
-        return ok(lib.dependency_record(workflow_id))
-
-
-@router.post("/workflows/{workflow_id}/model-dependencies/{action}")
-def dependency_action(workflow_id: str, action: str, body: dict | None = None, user=Depends(current_user), st=Depends(get_store)):
-    body = body or {}
-    with library(st, user) as lib:
-        if action in {"scan", "match"}:
-            return ok(lib.dependency_record(workflow_id, rescan=action == "scan"))
-        if action == "prepare":
-            return ok(lib.prepare_dependencies(workflow_id), status=202)
-        if action == "adopt-cache":
-            return ok(lib.adopt_cache(workflow_id), status=202)
-        if action == "draft":
-            admin(user)
-            return ok(lib.export_bound_draft(workflow_id), status=201)
-        if action == "bind":
-            return ok(lib.bind(workflow_id, body.get("dependency_id"), body.get("model_id"),
-                               confirm_unknown=body.get("confirm_unknown") is True,
-                               strengths=body.get("strengths"), disabled=body.get("disabled") is True))
-        raise ModelError("未知依赖操作")

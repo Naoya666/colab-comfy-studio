@@ -1,18 +1,14 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Activity, ArrowLeftRight, RefreshCw, Square, Timer, Trash2 } from 'lucide-react';
+import { Activity, RefreshCw, Square, Timer, Trash2 } from 'lucide-react';
 import {
   acknowledgeInstanceAuthLost,
   apiMessage,
   cancelRecoveryPlan,
   clearGpuInstanceHistory,
-  getInstanceTransferPreview,
   getRecoveryStatus,
   setInstanceRetention,
   stopInstance,
-  transferGpuInstance,
   type RecoveryPlan,
-  type TransferInstanceRequest,
-  type TransferPreviewResponse,
 } from '../lib/gpu-api';
 import type { GpuInstance } from './AccountDirectory';
 import { InstanceWorkbench } from './InstanceWorkbench';
@@ -25,17 +21,11 @@ import {
   RENEWAL_PRESETS,
 } from '../lib/instance-renewal';
 import { gpuLabel } from '../lib/gpu-label';
-import { isCreationPoolInstance } from '../lib/instance-submission';
 import {
-  buildTransferSteps,
-  canShowTransferButton,
   domainBadgeLabel,
   domainBadgeTone,
   formatVmElapsed,
-  transferDisabledReason,
-  type TransferFocusTarget,
-  type TransferPool,
-} from '../lib/domain-transfer';
+} from '../lib/instance-display';
 import { useBodyScrollLock } from '../lib/modal-scroll-lock';
 import { ConfirmDialog } from './Feedback';
 import styles from './v020.module.css';
@@ -47,12 +37,9 @@ const COLLAPSED_LIMIT = 5;
 export interface InstanceCenterProps {
   instances?: GpuInstance[];
   compactHeader?: boolean;
-  onContinue?: (instance: GpuInstance) => void;
   onOpenWorkbench?: (instance: GpuInstance) => void;
   onOpenNative?: () => void;
   onRefresh?: () => void;
-  focusTransferTarget?: TransferFocusTarget | null;
-  onFocusTransferHandled?: () => void;
 }
 
 let keySequence = 0;
@@ -92,9 +79,9 @@ function stateLabel(value?: string): string {
 function poolLabel(pool?: string): string {
   return ({
     native: '原生 ComfyUI',
-    creation: '创作池',
-    ephemeral: '冒烟域',
-  } as Record<string, string>)[String(pool || 'creation')] || String(pool);
+    reverse: '反推运行时',
+    cpu_transfer: 'CPU 传输',
+  } as Record<string, string>)[String(pool || 'native')] || String(pool);
 }
 
 function recoveryStateLabel(state?: string): string {
@@ -146,21 +133,17 @@ function errorText(cause: unknown): string {
 }
 
 const DOMAIN_TONE_CLASS: Record<ReturnType<typeof domainBadgeTone>, string> = {
-  creation: styles.domainCreation,
   native: styles.domainNative,
-  ephemeral: styles.domainEphemeral,
+  reverse: styles.domainCreation,
   cpu: styles.domainCpu,
 };
 
 export function InstanceCenter({
   instances = [],
   compactHeader = false,
-  onContinue,
   onOpenWorkbench,
   onOpenNative,
   onRefresh,
-  focusTransferTarget,
-  onFocusTransferHandled,
 }: InstanceCenterProps) {
   const [filter, setFilter] = useState<Filter>('all');
   const [expanded, setExpanded] = useState(false);
@@ -173,21 +156,7 @@ export function InstanceCenter({
   const [retainMinutes, setRetainMinutes] = useState(DEFAULT_RENEWAL_MINUTES);
   const [extendHardDeadline, setExtendHardDeadline] = useState(false);
 
-  // Domain transfer modal state
-  const [transferModal, setTransferModal] = useState<{ instance: GpuInstance; preferredTarget?: TransferPool } | null>(null);
-  const [transferPreview, setTransferPreview] = useState<TransferPreviewResponse | null>(null);
-  const [transferPreviewLoading, setTransferPreviewLoading] = useState(false);
-  const [transferTarget, setTransferTarget] = useState<TransferPool | ''>('');
-  const [transferCreationIdle, setTransferCreationIdle] = useState(15);
-  const [transferNativeMode, setTransferNativeMode] = useState<'local' | 'drive_mount'>('local');
-  const [transferNativeCacheGb, setTransferNativeCacheGb] = useState(20);
-  const [transferNativeCacheAge, setTransferNativeCacheAge] = useState(60);
-  const [transferNativeIdle, setTransferNativeIdle] = useState(120);
-  const [transferNativeMaxRuntime, setTransferNativeMaxRuntime] = useState(720);
-  const [transferSubmitting, setTransferSubmitting] = useState(false);
-  const [transferError, setTransferError] = useState('');
-
-  useBodyScrollLock(Boolean(confirm || transferModal || authLostInstance));
+  useBodyScrollLock(Boolean(confirm || authLostInstance));
   const [busy, setBusy] = useState<string | null>(null);
   const [status, setStatus] = useState('');
   const [error, setError] = useState('');
@@ -254,110 +223,6 @@ export function InstanceCenter({
     const timer = window.setInterval(() => setClockSec(Math.floor(Date.now() / 1000)), 1000);
     return () => window.clearInterval(timer);
   }, [needsLiveClock]);
-
-  const openTransferModal = useCallback(async (instance: GpuInstance, preferredTarget?: TransferPool) => {
-    const id = instanceId(instance);
-    if (!id) return;
-    setTransferModal({ instance, preferredTarget });
-    setTransferPreview(null);
-    setTransferError('');
-    setTransferTarget('');
-    setTransferPreviewLoading(true);
-    try {
-      const preview = await getInstanceTransferPreview(id);
-      setTransferPreview(preview);
-      const targets = preview.targets || {};
-      const order: TransferPool[] = ['creation', 'native', 'ephemeral'];
-      const preferred = preferredTarget && targets[preferredTarget]?.allowed ? preferredTarget : undefined;
-      const fallback = order.find((pool) => targets[pool]?.allowed);
-      const chosen = preferred || fallback || (preferredTarget && targets[preferredTarget] ? preferredTarget : order.find((pool) => Boolean(targets[pool])) || '');
-      setTransferTarget(chosen);
-      const cDef = targets.creation?.defaults as { retain_idle_minutes?: number } | undefined;
-      if (cDef?.retain_idle_minutes) setTransferCreationIdle(Number(cDef.retain_idle_minutes) || 15);
-      const nDef = targets.native?.defaults as {
-        model_storage_mode?: 'local' | 'drive_mount';
-        cache_gb?: number;
-        cache_max_age_minutes?: number;
-        retain_idle_minutes?: number;
-        max_runtime_minutes?: number;
-      } | undefined;
-      if (nDef) {
-        if (nDef.model_storage_mode === 'local' || nDef.model_storage_mode === 'drive_mount') {
-          setTransferNativeMode(nDef.model_storage_mode);
-        }
-        if (nDef.cache_gb) setTransferNativeCacheGb(Number(nDef.cache_gb) || 20);
-        if (nDef.cache_max_age_minutes) setTransferNativeCacheAge(Number(nDef.cache_max_age_minutes) || 60);
-        if (nDef.retain_idle_minutes) setTransferNativeIdle(Number(nDef.retain_idle_minutes) || 120);
-        if (nDef.max_runtime_minutes) setTransferNativeMaxRuntime(Number(nDef.max_runtime_minutes) || 720);
-      }
-    } catch (cause) {
-      setTransferError(errorText(cause));
-    } finally {
-      setTransferPreviewLoading(false);
-    }
-  }, []);
-
-  useEffect(() => {
-    if (!focusTransferTarget?.instanceId) return;
-    const match = rows.find((item) => instanceId(item) === focusTransferTarget.instanceId);
-    if (!match) return;
-    setFilter('all');
-    setExpanded(true);
-    void openTransferModal(match, focusTransferTarget.targetPool);
-    onFocusTransferHandled?.();
-    window.requestAnimationFrame(() => {
-      document.getElementById(`instance-card-${focusTransferTarget.instanceId}`)?.scrollIntoView({ behavior: 'smooth', block: 'center' });
-    });
-  }, [focusTransferTarget, rows, openTransferModal, onFocusTransferHandled]);
-
-  async function submitTransfer() {
-    if (!transferModal || !transferTarget || transferSubmitting) return;
-    const id = instanceId(transferModal.instance);
-    if (!id) return;
-    const targetInfo = transferPreview?.targets?.[transferTarget];
-    if (targetInfo && !targetInfo.allowed) {
-      setTransferError(targetInfo.reason || '该目标域当前不可转入');
-      return;
-    }
-    const opKey = `transfer:${id}:${transferTarget}`;
-    const idempotencyKey = (keyRef.current[opKey] ||= newIdempotencyKey('instance-transfer'));
-    const version = transferPreview?.version ?? (typeof transferModal.instance.version === 'number' ? transferModal.instance.version : undefined);
-    const payload: TransferInstanceRequest = {
-      target_pool: transferTarget,
-      confirmed: true,
-      ...(version !== undefined ? { expected_version: version } : {}),
-      ...(transferTarget === 'creation'
-        ? { creation_options: { retain_idle_minutes: Math.max(1, Math.min(30, Math.round(transferCreationIdle || 15))) } }
-        : {}),
-      ...(transferTarget === 'native'
-        ? {
-            native_options: {
-              model_storage_mode: transferNativeMode,
-              cache_gb: Math.max(1, Math.round(transferNativeCacheGb || 20)),
-              cache_max_age_minutes: Math.max(1, Math.round(transferNativeCacheAge || 60)),
-              retain_idle_minutes: Math.max(1, Math.round(transferNativeIdle || 120)),
-              max_runtime_minutes: Math.max(1, Math.round(transferNativeMaxRuntime || 720)),
-            },
-          }
-        : {}),
-    };
-    setTransferSubmitting(true);
-    setTransferError('');
-    try {
-      const res = await transferGpuInstance(id, payload, idempotencyKey);
-      delete keyRef.current[opKey];
-      setTransferModal(null);
-      setTransferPreview(null);
-      updateAfterWrite(
-        res.instance as unknown as GpuInstance,
-        `已发起域转移（→ ${poolLabel(transferTarget)}），正在远端清理并校验环境纯净度…`,
-      );
-    } catch (cause) {
-      setTransferError(errorText(cause));
-    } finally {
-      setTransferSubmitting(false);
-    }
-  }
 
   async function cancelPlan(plan: RecoveryPlan) {
     if (busy) return;
@@ -500,10 +365,7 @@ export function InstanceCenter({
       <InstanceWorkbench
         instance={currentWorkbench || workbench}
         onBack={() => setWorkbench(null)}
-        onQueued={() => onRefresh?.()}
-        onContinue={onContinue}
         onOpenNative={onOpenNative}
-        onTransfer={(inst) => void openTransferModal(inst)}
         onRetain={(inst) => openRenewalModal(inst)}
         onStop={(inst) => { setError(''); setConfirm({ action: 'stop', instance: inst }); }}
         onRefresh={() => { onRefresh?.(); void refreshRecovery(); }}
@@ -515,8 +377,8 @@ export function InstanceCenter({
         <h2>实例中心</h2>
         <p className={styles.muted}>
           {compactHeader
-            ? '管理在线与历史实例，支持续租、释放与跨域转移。'
-            : '查看真实实例所属域与状态；支持显式转移域（保留原 GPU 重建洁净环境）。'}
+            ? '管理在线与历史实例，支持续租、释放与运维诊断。'
+            : '查看真实实例角色与状态，支持续租、停止与在线运维诊断。'}
         </p>
       </div>
       <button type="button" className={styles.iconButton} aria-label="刷新实例" onClick={() => { onRefresh?.(); void refreshRecovery(); }}><RefreshCw size={18} aria-hidden /></button>
@@ -599,20 +461,14 @@ export function InstanceCenter({
     {!filtered.length ? <div className={styles.empty}><strong>{rows.length ? '当前筛选没有实例' : '还没有实例'}</strong><span>{rows.length ? '切换筛选查看其他状态。' : '提交任务后，服务端分配的实例会显示在这里。'}</span></div> : <div className={styles.instanceMeta} id="instance-center-list">
       {visibleRows.map((instance) => {
         const id = instanceId(instance);
-        const isTransferring = instance.state === 'transferring';
         const isQuarantined = instance.state === 'quarantined';
         const canMutate = !isHistory(instance) && instance.state !== 'releasing';
         const authLost = isQuarantined && instance.quarantine_reason === 'credential_revoked';
         const canStop = !authLost && (canMutate || isQuarantined);
-        const canRetain = canMutate && !isTransferring && instance.instance_pool !== 'ephemeral' && !instance.native_bootstrap_failed;
-        const canContinue = canMutate && !isTransferring && isCreationPoolInstance(instance);
-        const showTransfer = canShowTransferButton(instance);
-        const transferBlock = transferDisabledReason(instance);
+        const canRetain = canMutate && instance.instance_pool !== 'cpu_transfer' && !instance.native_bootstrap_failed;
         const state = instance.remote_delete_source === 'provider_runtime_missing' ? '已回收' : stateLabel(instance.state);
         const domainText = domainBadgeLabel(instance);
         const domainToneClass = DOMAIN_TONE_CLASS[domainBadgeTone(instance)];
-        const runtime = instance.creation_runtime as { workflow_key?: string; workflow_version?: string | number; process?: string } | null | undefined;
-        const transferSteps = isTransferring ? buildTransferSteps(instance.transfer_state) : null;
         const nativeFailedStandby = Boolean(instance.native_bootstrap_failed && instance.state === 'retained_idle');
         const standbyRemain = nativeFailedStandby ? remainingCountdownText(instance.idle_deadline_at, clockSec) : null;
         return <article className={styles.instanceCard} id={`instance-card-${id}`} key={id}>
@@ -621,13 +477,12 @@ export function InstanceCenter({
               <h3 title={id}>{label(instance)}</h3>
               <p className={styles.muted}>
                 {instance.account_alias_snapshot || (instance.account_id ? `账号 ${shortId(instance.account_id)}` : '账号未确认')} · {instance.provider || '运行时未确认'}
-                {instance.domain_generation ? ` · 已转移 ${instance.domain_generation} 次` : ''}
                 {instance.parent_instance_id ? ` · 接替 ${shortId(instance.parent_instance_id)}` : ''}
                 {instance.replaced_by_instance_id ? ` · 已由 ${shortId(instance.replaced_by_instance_id)} 接替` : ''}
               </p>
             </div>
             <div className={styles.badgeGroup}>
-              <span className={`${styles.badge} ${styles.domainBadge} ${domainToneClass}`} data-domain-badge={instance.instance_pool || 'creation'}>
+              <span className={`${styles.badge} ${styles.domainBadge} ${domainToneClass}`} data-domain-badge={instance.instance_pool || 'native'}>
                 {domainText}
               </span>
               {instance.recovery_source === 'auto_recovery' && (
@@ -639,24 +494,12 @@ export function InstanceCenter({
             </div>
           </div>
 
-          {transferSteps && (
-            <div className={styles.transferProgress} role="status" aria-label="域转移进度">
-              <span>→ {poolLabel(instance.transfer_state?.to_pool)}：</span>
-              {transferSteps.map((step, idx) => (
-                <span key={step.key} className={`${styles.transferStep} ${step.status === 'active' ? styles.transferStepActive : step.status === 'done' ? styles.transferStepDone : step.status === 'failed' ? styles.transferStepFailed : ''}`}>
-                  {idx > 0 ? '→ ' : ''}{step.label}
-                </span>
-              ))}
-            </div>
-          )}
-
           {nativeFailedStandby && (
             <div className={styles.standbyAlert} role="status" aria-label="原生启动失败待命提示">
               <strong>原生 ComfyUI 启动失败，GPU 正在干净待命{standbyRemain ? `（${standbyRemain}）` : '（10 分钟）'}</strong>
-              <span>{instance.native_bootstrap_error || '已清理失败残留，未销毁物理 GPU。可直接前往原生页修改参数原地重试，或直接转移至其他域。'}</span>
+              <span>{instance.native_bootstrap_error || '已清理失败残留，未销毁物理 GPU。可直接前往原生页修改参数原地重试，或手动停止释放。'}</span>
               <div className={styles.cardActions}>
                 {onOpenNative && <button type="button" className={styles.buttonSecondary} onClick={onOpenNative}>前往原生页重试</button>}
-                <button type="button" className={styles.buttonSecondary} onClick={() => void openTransferModal(instance, 'creation')}>转回创作池</button>
               </div>
             </div>
           )}
@@ -671,43 +514,25 @@ export function InstanceCenter({
           </div>}
           {isQuarantined && !authLost && (
             <div className={styles.quarantineAlert} role="alert" aria-label="数据保护隔离告警">
-              <strong>保护性隔离告警：{instance.quarantine_reason === 'aborted_unsynced' ? '检测到原生 ComfyUI 存在未上传的 Drive 缓存' : '域转移状态未确认'}</strong>
+              <strong>保护性隔离告警：{instance.quarantine_reason === 'aborted_unsynced' ? '检测到原生 ComfyUI 存在未上传的 Drive 缓存' : '运行时状态未确认'}</strong>
               <span>为避免未同步数据丢失，系统已中止清理且未自动销毁此 GPU（仍在产生 CU 计费）。请确认数据安全后，点击下方「停止」按钮手动释放实例。</span>
             </div>
           )}
 
           <div className={styles.detailGrid}>
-            <div className={styles.metaCell}><span>所属域</span><b>{domainText}</b></div>
+            <div className={styles.metaCell}><span>实例角色</span><b>{domainText}</b></div>
             <div className={styles.metaCell}><span>GPU</span><b>{gpuLabel(instance)}</b></div>
             <div className={styles.metaCell}><span>物理卡已运行</span><b>{formatVmElapsed(instance.vm_allocated_at, clockSec)}</b></div>
             <div className={styles.metaCell}><span>实例 ID</span><b title={id}>{shortId(id)}</b></div>
             <div className={styles.metaCell}><span>当前任务</span><b title={instance.current_job_id || ''}>{instance.current_job_id ? shortId(instance.current_job_id) : '空闲'}</b></div>
             <div className={styles.metaCell}><span>空闲回收</span><b>{formatTime(instance.retained_until || instance.idle_deadline_at)}</b></div>
-            {runtime && (runtime.workflow_key || runtime.process) && (
-              <div className={styles.metaCell}><span>常驻工作流</span><b>{runtime.workflow_key ? `${runtime.workflow_key}${runtime.workflow_version != null ? ` v${runtime.workflow_version}` : ''}` : `进程 ${runtime.process}`}</b></div>
-            )}
           </div>
-          {showTransfer && instance.venv_isolated === false && (
-            <p className={styles.muted}>旧版运行时环境，不支持域转移（新启动的 GPU 实例将自动支持）。</p>
-          )}
           <div className={styles.cardActions}>
             <button type="button" className={styles.buttonSecondary} onClick={() => chooseWorkbench(instance)}>
               <Activity size={15} aria-hidden />{canMutate ? '运维台' : '历史诊断'}
             </button>
-            {onContinue && canContinue && <button type="button" className={styles.button} onClick={() => onContinue(instance)}>续用</button>}
-            {showTransfer && (
-              <button
-                type="button"
-                className={styles.buttonSecondary}
-                disabled={Boolean(transferBlock) || Boolean(busy)}
-                title={transferBlock || '保留当前物理 GPU 并洁净重建目标域环境'}
-                onClick={() => void openTransferModal(instance)}
-              >
-                <ArrowLeftRight size={15} aria-hidden />转移域
-              </button>
-            )}
-            {canMutate && <button type="button" className={styles.buttonSecondary} disabled={!canRetain || busy === `retain:${id}`} title={isTransferring ? '域转移期间不可续期' : '延长空闲回收时间'} onClick={() => openRenewalModal(instance)}><Timer size={15} aria-hidden />续期</button>}
-            {canStop && <button type="button" className={styles.buttonDanger} disabled={busy === `stop:${id}`} title={isTransferring ? '将安全中止转移并释放实例' : undefined} onClick={() => setConfirm({ action: 'stop', instance })}><Square size={14} aria-hidden />{isQuarantined ? '强制停止' : '停止'}</button>}
+            {canMutate && <button type="button" className={styles.buttonSecondary} disabled={!canRetain || busy === `retain:${id}`} title="延长空闲回收时间" onClick={() => openRenewalModal(instance)}><Timer size={15} aria-hidden />续期</button>}
+            {canStop && <button type="button" className={styles.buttonDanger} disabled={busy === `stop:${id}`} onClick={() => setConfirm({ action: 'stop', instance })}><Square size={14} aria-hidden />{isQuarantined ? '强制停止' : '停止'}</button>}
           </div>
         </article>;
       })}
@@ -717,123 +542,6 @@ export function InstanceCenter({
       {expanded ? '收起，仅显示最新 5 条' : `展开其余 ${filtered.length - COLLAPSED_LIMIT} 条`}
     </button>}
     </>}
-
-    {transferModal && (
-      <div className={styles.sheetBackdrop} role="presentation" onClick={() => { if (!transferSubmitting) setTransferModal(null); }}>
-        <div className={`${styles.sheet} ${styles.cliWizardSheet}`} role="dialog" aria-modal="true" aria-labelledby="instance-transfer-title" onClick={(e) => e.stopPropagation()}>
-          <h3 id="instance-transfer-title">转移 GPU 实例所属域</h3>
-          <p className={styles.muted}>
-            当前实例：{label(transferModal.instance)} · 当前域：{domainBadgeLabel(transferModal.instance)} · GPU：{gpuLabel(transferModal.instance)}
-          </p>
-          {transferPreviewLoading && <p className={styles.muted} role="status">正在预检可转移目标域…</p>}
-          {transferPreview && !transferPreview.transferable && transferPreview.blocked_reason && (
-            <p className={styles.error} role="alert">{transferPreview.blocked_reason}</p>
-          )}
-          {transferPreview && (
-            <>
-              <div className={styles.transferTargetList} role="radiogroup" aria-label="选择目标域">
-                {(['creation', 'native', 'ephemeral'] as TransferPool[])
-                  .filter((pool) => Boolean(transferPreview.targets?.[pool]))
-                  .map((pool) => {
-                    const info = transferPreview.targets[pool]!;
-                    const selected = transferTarget === pool;
-                    return (
-                      <button
-                        key={pool}
-                        type="button"
-                        role="radio"
-                        aria-checked={selected}
-                        disabled={!info.allowed}
-                        data-selected={selected ? 'true' : 'false'}
-                        data-disabled={info.allowed ? 'false' : 'true'}
-                        className={styles.transferTargetOption}
-                        onClick={() => { if (info.allowed) { setTransferTarget(pool); setTransferError(''); } }}
-                      >
-                        <strong>转移到 {poolLabel(pool)}</strong>
-                        <span className={styles.muted}>
-                          {info.allowed
-                            ? (pool === 'creation' ? '洁净重建创作池环境，并保留 1~30 分钟空闲待命' : pool === 'native' ? '洁净清空旧域后在原卡拉起原生 ComfyUI + Tunnel' : '洁净清空旧域后保留 10 分钟，供工作流真实冒烟认领')
-                            : (info.reason || '当前不可转入')}
-                        </span>
-                      </button>
-                    );
-                  })}
-              </div>
-
-              {transferTarget === 'creation' && transferPreview.targets.creation?.allowed && (
-                <label className={styles.field}>
-                  <span>创作池空闲保留时长（1~30 分钟）</span>
-                  <input
-                    type="number"
-                    min={1}
-                    max={30}
-                    step={1}
-                    value={transferCreationIdle}
-                    onChange={(e) => setTransferCreationIdle(Number(e.target.value) || 15)}
-                  />
-                </label>
-              )}
-
-              {transferTarget === 'native' && transferPreview.targets.native?.allowed && (
-                <div className={styles.stack}>
-                  <label className={styles.field}>
-                    <span>原生模型存储模式</span>
-                    <select value={transferNativeMode} onChange={(e) => setTransferNativeMode(e.target.value as 'local' | 'drive_mount')}>
-                      <option value="local">本地模式（local，按需高速下载）</option>
-                      <option value="drive_mount">Google Drive 挂载模式（drive_mount）</option>
-                    </select>
-                  </label>
-                  <div className={styles.transferFormGrid}>
-                    <label className={styles.field}>
-                      <span>空闲回收（分钟）</span>
-                      <input type="number" min={1} step={1} value={transferNativeIdle} onChange={(e) => setTransferNativeIdle(Number(e.target.value) || 120)} />
-                    </label>
-                    <label className={styles.field}>
-                      <span>会话上限（分钟）</span>
-                      <input type="number" min={1} step={1} value={transferNativeMaxRuntime} onChange={(e) => setTransferNativeMaxRuntime(Number(e.target.value) || 720)} />
-                    </label>
-                  </div>
-                  {transferNativeMode === 'drive_mount' && (
-                    <div className={styles.transferFormGrid}>
-                      <label className={styles.field}>
-                        <span>VFS 缓存上限（GB）</span>
-                        <input type="number" min={1} step={1} value={transferNativeCacheGb} onChange={(e) => setTransferNativeCacheGb(Number(e.target.value) || 20)} />
-                      </label>
-                      <label className={styles.field}>
-                        <span>缓存保留（分钟）</span>
-                        <input type="number" min={1} step={1} value={transferNativeCacheAge} onChange={(e) => setTransferNativeCacheAge(Number(e.target.value) || 60)} />
-                      </label>
-                    </div>
-                  )}
-                </div>
-              )}
-
-              {transferTarget === 'ephemeral' && transferPreview.targets.ephemeral?.allowed && (
-                <p className={styles.muted}>转入冒烟域后将保留 10 分钟待命；请前往「资产 → 工作流」打开目标草稿启用向导直接认领该待命卡。</p>
-              )}
-
-              <ol className={styles.transferWarnings} aria-label="域转移重要提醒">
-                <li>转移会彻底清空旧域全部进程、虚拟环境（venv）及本地模型权重目录，确保目标域 100% 洁净重建。</li>
-                <li>底层 Google 账号（{transferPreview.account_alias || transferPreview.account_id || '原账号'}）与 GPU 规格保持不变。</li>
-                <li>Colab 上游物理运行时累计总时长不会重置（当前物理卡已运行 {formatVmElapsed(transferPreview.vm_allocated_at, clockSec)}）。</li>
-              </ol>
-            </>
-          )}
-          {transferError && <p className={styles.error} role="alert">{transferError}</p>}
-          <div className={styles.sheetActions}>
-            <button type="button" className={styles.buttonSecondary} disabled={transferSubmitting} onClick={() => setTransferModal(null)}>取消</button>
-            <button
-              type="button"
-              className={styles.button}
-              disabled={transferPreviewLoading || transferSubmitting || !transferPreview?.transferable || !transferTarget || !transferPreview.targets?.[transferTarget]?.allowed}
-              onClick={() => void submitTransfer()}
-            >
-              {transferSubmitting ? '提交转移中…' : '确认转移域'}
-            </button>
-          </div>
-        </div>
-      </div>
-    )}
 
     {authLostInstance && <div className={styles.sheetBackdrop} role="presentation">
       <div className={styles.sheet} role="dialog" aria-modal="true" aria-labelledby="auth-lost-writeoff-title">

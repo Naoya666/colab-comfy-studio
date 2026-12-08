@@ -21,7 +21,6 @@ from app.image_metadata import (
 )
 from PIL import Image, PngImagePlugin
 
-from tests.gpu.test_routes_draft import gpu_client  # noqa: F401
 from tests.test_frontend_enhancements import _build_mock_drive, studio_client  # noqa: F401
 
 

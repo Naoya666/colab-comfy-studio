@@ -145,71 +145,6 @@ def _b64_json(value: Any) -> str:
     return base64.b64encode(raw).decode("ascii")
 
 
-def build_stage_input_chunk_code(
-    execution_id: str,
-    filename: str,
-    offset: int,
-    total_size: int,
-    expected_sha256: str,
-    chunk_b64: str,
-    *,
-    is_final: bool,
-) -> str:
-    """Return fixed trusted code that writes one chunk of a staged input image on Colab."""
-    execution_id = _uuid4(execution_id)
-    if not isinstance(filename, str) or not _INPUT_NAME.fullmatch(filename):
-        raise MCPError("待上传输入文件名无效")
-    if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
-        raise MCPError("输入分块偏移无效")
-    if isinstance(total_size, bool) or not isinstance(total_size, int) or total_size <= 0:
-        raise MCPError("输入文件大小无效")
-    sha_norm = str(expected_sha256 or "").lower()
-    if not _SHA256_RE.fullmatch(sha_norm):
-        raise MCPError("输入文件校验和无效")
-    return f"""# Colab GPU Studio fixed trusted input chunk writer.
-import base64 as _b64, hashlib as _hl, json as _json, os as _os
-from pathlib import Path as _Path
-_root = _Path("/content/ai-studio") / {execution_id!r} / "staged_inputs"
-_root.mkdir(mode=0o700, parents=True, exist_ok=True)
-_final = _root / {filename!r}
-_part = _root / ({filename!r} + ".partial")
-_expected_size = {total_size!r}
-_expected_sha = {sha_norm!r}
-_offset = {offset!r}
-_already = False
-if _final.is_file() and not _final.is_symlink() and _final.stat().st_size == _expected_size:
-    with _final.open("rb") as _fh:
-        if _hl.file_digest(_fh, "sha256").hexdigest() == _expected_sha:
-            _already = True
-if _already:
-    print(_json.dumps({{"ok": True, "already_staged": True}}))
-else:
-    _chunk = _b64.b64decode({chunk_b64!r})
-    if _offset == 0:
-        _mode = "wb"
-    else:
-        if not _part.is_file() or _part.is_symlink():
-            raise RuntimeError("staged input partial missing")
-        _mode = "r+b"
-    with _part.open(_mode) as _fh:
-        _fh.seek(_offset)
-        _fh.write(_chunk)
-    _written = _offset + len(_chunk)
-    if {bool(is_final)!r}:
-        if _part.stat().st_size != _expected_size:
-            raise RuntimeError("staged input size mismatch")
-        with _part.open("rb") as _fh:
-            _actual_sha = _hl.file_digest(_fh, "sha256").hexdigest()
-        if _actual_sha != _expected_sha:
-            _part.unlink(missing_ok=True)
-            raise RuntimeError("staged input sha256 mismatch")
-        _os.replace(_part, _final)
-        print(_json.dumps({{"ok": True, "done": True, "size": _expected_size}}))
-    else:
-        print(_json.dumps({{"ok": True, "written": _written}}))
-"""
-
-
 def build_bootstrap_code(execution_id: str, payload: dict, worker_source: str | None = None) -> str:
     """Return the one trusted code string accepted by ``execute_code``.
 
@@ -293,74 +228,6 @@ else:
         _marker.write_text(_json.dumps({{"execution_id": _execution_id, "state": "launched", "pid": _proc.pid}}, sort_keys=True), encoding="utf-8")
         with _proc.stdin:
             _proc.stdin.write(_base64.b64decode({secrets_b64!r}))
-        _result.update({{"started": True, "pid": _proc.pid}})
-print(_json.dumps(_result, separators=(",", ":")))
-"""
-
-
-def build_teardown_code(execution_id: str, payload: dict, worker_source: str | None = None) -> str:
-    """Return fixed trusted teardown code using the same O_EXCL lock + status.json protocol."""
-    execution_id = _uuid4(execution_id)
-    if not isinstance(payload, dict):
-        raise MCPError("teardown payload必须是对象")
-    if worker_source is None:
-        worker_source = Path(__file__).with_name("runtime_worker.py").read_text(encoding="utf-8")
-    if not isinstance(worker_source, str) or not worker_source:
-        raise MCPError("trusted worker source is unavailable")
-    allowed_fields = (
-        "execution_id",
-        "execution_dir",
-        "from_pool",
-        "to_pool",
-        "native_bootstrap_failed",
-        "clean_native_only",
-        "expected_baseline_digest",
-        "service_instance_id",
-        "allow_mock_gpu",
-    )
-    clean_payload = {k: payload[k] for k in allowed_fields if k in payload}
-    clean_payload["execution_id"] = execution_id
-    clean_payload["execution_dir"] = f"/content/ai-studio/{execution_id}"
-    source_b64 = base64.b64encode(worker_source.encode("utf-8")).decode("ascii")
-    payload_b64 = _b64_json(clean_payload)
-    execution_literal = repr(execution_id)
-    return f"""# Colab GPU Studio fixed trusted teardown; no caller Python is executed.
-import base64 as _base64
-import json as _json
-from pathlib import Path as _Path
-import subprocess as _subprocess
-import sys as _sys
-
-_execution_id = {execution_literal}
-_root = _Path("/content/ai-studio")
-_dir = _root / _execution_id
-_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-_lock = _dir / ".worker.lock"
-_marker = _dir / "marker.json"
-_status = _dir / "status.json"
-_worker = _dir / "runtime_worker.py"
-_payload = _dir / "payload.json"
-_log = _dir / "worker.log"
-_result = {{"execution_id": _execution_id, "directory": str(_dir), "started": False, "existing": False}}
-if _marker.exists() or _status.exists() or _lock.exists():
-    _result["existing"] = True
-else:
-    try:
-        _lock.open("x").close()
-    except FileExistsError:
-        _result["existing"] = True
-    else:
-        _worker.write_bytes(_base64.b64decode({source_b64!r}))
-        _payload.touch(mode=0o600)
-        _payload.chmod(0o600)
-        _payload.write_bytes(_base64.b64decode({payload_b64!r}))
-        _marker.write_text(_json.dumps({{"execution_id": _execution_id, "state": "reserved", "kind": "teardown"}}, sort_keys=True), encoding="utf-8")
-        _log_handle = _log.open("ab")
-        _proc = _subprocess.Popen([_sys.executable, str(_worker), "teardown", str(_payload)], cwd=str(_dir),
-                                  stdin=_subprocess.DEVNULL, stdout=_log_handle, stderr=_subprocess.STDOUT,
-                                  shell=False, start_new_session=True)
-        _log_handle.close()
-        _marker.write_text(_json.dumps({{"execution_id": _execution_id, "state": "launched", "kind": "teardown", "pid": _proc.pid}}, sort_keys=True), encoding="utf-8")
         _result.update({{"started": True, "pid": _proc.pid}})
 print(_json.dumps(_result, separators=(",", ":")))
 """
@@ -457,7 +324,9 @@ if not _status_path.exists():
 else:
     _status = _json.loads(_status_path.read_text(encoding="utf-8"))
     if isinstance(_status, dict):
-        _result.update({{key: _status.get(key) for key in ("state", "error_code", "error_message", "stage", "timings", "stage_started", "updated_at", "gpu_diagnostics", "creation_runtime", "venv_isolated", "vm_baseline_digest", "clean_after_smoke", "cleaned", "teardown_report", "ssh_host_pubkeys") if key in _status}})
+        for _k in ("state", "error_code", "error_message", "stage", "timings", "stage_started", "updated_at", "gpu_diagnostics", "venv_isolated", "vm_baseline_digest", "cleaned", "ssh_host_pubkeys"):
+            if _k in _status:
+                _result[_k] = _status.get(_k)
         if "ssh_host_pubkeys" in _status and _status.get("execution_id") != _execution_id:
             _result["execution_id"] = _status.get("execution_id") or "unverified"
     if _result.get("state") == "completed" and _meta_path.exists():
@@ -529,37 +398,6 @@ if _result.get('state') in ('running', 'starting', 'reserved'):
                 _result.update({{'state':'failed', 'error_code':'gpu_worker_exited',
                     'error_message':'Worker process exited before completion'}})
 print(_json.dumps(_result, separators=(",", ":")))
-"""
-
-
-def build_chunk_code(execution_id: str, index: int, offset: int, chunk_bytes: int = _DEFAULT_CHUNK_BYTES) -> str:
-    execution_id = _uuid4(execution_id)
-    if (
-        type(index) is not int
-        or not 0 <= index < 100
-        or type(offset) is not int
-        or not 0 <= offset <= 2 * 1024**3
-        or type(chunk_bytes) is not int
-        or not 1 <= chunk_bytes <= _MAX_CHUNK_BYTES
-    ):
-        raise MCPError('invalid chunk request')
-    return f"""# Trusted bounded artifact reader; no caller paths.
-import base64 as _b
-import json as _j
-from pathlib import Path as _P
-_e = {execution_id!r}
-_root = _P('/content/ai-studio') / _e
-_meta = _j.loads((_root / 'meta.json').read_text())
-if _meta.get('execution_id') != _e:
-    raise ValueError('execution mismatch')
-_item = _meta['artifacts'][{index}]
-_path = (_root / _item['path']).resolve()
-if _root.resolve() not in _path.parents or not _path.is_file():
-    raise ValueError('artifact path escaped')
-with _path.open('rb') as _f:
-    _f.seek({offset})
-    _chunk = _f.read({chunk_bytes})
-print(_j.dumps({{'execution_id': _e, 'offset': {offset}, 'content': _b.b64encode(_chunk).decode()}}))
 """
 
 
@@ -1226,30 +1064,12 @@ class MCPGPUExecutor:
             }
         if job.get("generation_timeouts"):
             payload["generation_timeouts"] = True
-        if job.get("generation_timeouts") or snapshot.get("creation_api"):
             deadlines = [job.get("deadline_epoch"), job.get("task_deadline_epoch")]
             payload["deadline_epoch"] = min((float(d) for d in deadlines if d is not None), default=None)
-        from .instances import POOL_CREATION, job_pool
-
-        is_creation_pool = job_pool(job) == POOL_CREATION
-        if snapshot.get("creation_api") or (is_creation_pool and job.get("instance_id")):
-            payload["instance_id"] = job.get("instance_id")
-            payload["use_resident_service"] = True
-            if job.get("selection_reason") in {"reuse_idle", "requested_instance"}:
-                payload["snapshot"] = {**snapshot, "runtime_compute_spec": None}
-        if job.get("expected_baseline_digest"):
-            payload["expected_baseline_digest"] = job["expected_baseline_digest"]
         if "download_priority" in job:
             raw_priority = str(job.get("download_priority") or "").strip().lower()
             if raw_priority in {"drive_first", "external_first"}:
                 payload["download_priority"] = raw_priority
-        if job.get("output_e2ee") is not None:
-            from .output_transport import OutputE2EEError, validate_output_e2ee_request
-
-            try:
-                payload["output_e2ee"] = validate_output_e2ee_request(job["output_e2ee"])
-            except OutputE2EEError as exc:
-                raise MCPError(str(exc)) from exc
         ext_sources = job.get("weight_external_sources")
         if isinstance(ext_sources, dict) and ext_sources:
             clean_ext = {}
@@ -1305,113 +1125,6 @@ class MCPGPUExecutor:
         options = {"check_allowed": check_allowed} if check_allowed is not None else {}
         return self._tool("execute_code", {"session": session, "executionId": execution_id, "code": code}, **options)
 
-    def creation_process_health(self, handle: dict, job: dict, runtime: dict) -> bool | None:
-        """Read the process identity on an already allocated idle VM."""
-        ident = runtime.get("process", "")
-        if not isinstance(ident, str) or not re.fullmatch(r"[1-9][0-9]*:[0-9]+", ident):
-            return False
-        pid, start = ident.split(":")
-        name = _instance_service_name(job["instance_id"])
-        service_root = str(COMFY_SERVICE_ROOT / name)
-        service = str(COMFY_SERVICE_ROOT / name / "ComfyUI")
-        venv_bin = str(COMFY_SERVICE_ROOT / name / "venv" / "bin")
-        loopback = _service_api_url("/system_stats")
-        session = self._session(handle, job["id"])
-        code = f"""import json, os, urllib.request
-from pathlib import Path
-proc = Path("/proc") / {pid!r}
-healthy = False
-try:
-    stat = (proc / "stat").read_text().rsplit(")", 1)[1].split()
-    raw_cmd = (proc / "cmdline").read_bytes()
-    cmdline = [item.decode("utf-8", "replace") for item in raw_cmd.split(b"\\0") if item]
-    venv_dir = Path({service_root!r}) / "venv"
-    cmd_ok = bool(cmdline)
-    if cmd_ok and venv_dir.is_dir():
-        c0 = Path(cmdline[0])
-        cmd_ok = c0.parent.resolve() == Path({venv_bin!r}).resolve() and c0.name.startswith("python")
-    if stat[19] == {start!r} and os.readlink(proc / "cwd") == {service!r} and cmd_ok:
-        with urllib.request.urlopen({loopback!r}, timeout=3) as response:
-            healthy = response.status == 200
-except (OSError, IndexError):
-    pass
-print(json.dumps({{"healthy": healthy}}))
-"""
-        result = self._exec_code_on_handle(handle, session, str(uuid.uuid4()), code)
-        return result.get("healthy") if isinstance(result, dict) else None
-
-    def start_teardown(self, handle: dict, job: dict, execution_id: str, teardown_payload: dict) -> dict:
-        execution_id = _uuid4(execution_id)
-        if not isinstance(job, dict) or not isinstance(job.get("id"), str):
-            raise MCPError("job无效")
-        session = self._session(handle, job["id"])
-        code = build_teardown_code(execution_id, teardown_payload)
-        result = self._exec_code_on_handle(handle, session, execution_id, code)
-        return {
-            "execution_id": execution_id,
-            "session": session,
-            "idempotent": bool(isinstance(result, dict) and result.get("existing")),
-            "remote": result if isinstance(result, dict) else {},
-        }
-
-    def restart_kernel(self, handle: dict) -> bool:
-        """Optionally restart the Colab Jupyter Kernel after clean teardown to free Kernel RAM."""
-        tunnel_lease = self._tunnel_lease(handle)
-        if tunnel_lease is None or not tunnel_lease.get("kernel_id"):
-            return False
-        try:
-            proxy_url, proxy_token = self._refresh_tunnel_proxy(tunnel_lease)
-            headers = {
-                "Accept": "application/json",
-                "Content-Type": "application/json",
-                "X-Colab-Client-Agent": "colab-cli",
-                "X-Colab-Runtime-Proxy-Token": proxy_token,
-            }
-            resp = self.client.post(
-                f"{proxy_url}/api/kernels/{tunnel_lease['kernel_id']}/restart",
-                headers=headers,
-                params={"colab-runtime-proxy-token": proxy_token, "authuser": "0"},
-                timeout=10.0,
-            )
-            return 200 <= resp.status_code < 300
-        except Exception:
-            return False
-
-    def interrupt_creation_service(self, handle: dict, job: dict) -> bool:
-        """Interrupt a resident prompt and confirm the worker can no longer submit work."""
-        if not job.get("execution_id"):
-            return False
-        execution_id = _uuid4(job["execution_id"])
-        interrupt_url = _service_api_url("/interrupt")
-        queue_url = _service_api_url("/queue")
-        session = self._session(handle, job["id"])
-        code = f"""import json, time, urllib.request
-from pathlib import Path
-status_path = Path("/content/ai-studio") / {execution_id!r} / "status.json"
-interrupted = False
-try:
-    req = urllib.request.Request({interrupt_url!r}, data=b"{{}}", method="POST",
-                                 headers={{"Content-Type": "application/json"}})
-    with urllib.request.urlopen(req, timeout=3) as resp:
-        accepted = 200 <= resp.status < 300
-    deadline = time.monotonic() + 4.0
-    while accepted and time.monotonic() < deadline:
-        has_status = status_path.is_file()
-        status = json.loads(status_path.read_text()) if has_status else {{}}
-        with urllib.request.urlopen({queue_url!r}, timeout=2) as qresp:
-            qdata = json.loads(qresp.read().decode("utf-8"))
-        queue_empty = qdata.get("queue_running") == qdata.get("queue_pending") == []
-        if queue_empty and (not has_status or status.get("state") in {{"completed", "failed"}}):
-            interrupted = True
-            break
-        time.sleep(0.3)
-except Exception:
-    pass
-print(json.dumps({{"interrupted": interrupted}}))
-"""
-        result = self._exec_code_on_handle(handle, session, str(uuid.uuid4()), code)
-        return bool(isinstance(result, dict) and result.get("interrupted"))
-
     def start_reverse(self, handle, job, execution_id, image_bytes, drive_cache=None):
         session = self._session(handle, job["id"])
         request = job["reverse_request"]
@@ -1439,63 +1152,6 @@ print(json.dumps({{"interrupted": interrupted}}))
             raise MCPError("反推取消状态无效")
         return result
 
-    def _stage_input_files(
-        self, handle: dict, session: str, execution_id: str, job: dict, *,
-        check_allowed: Callable[[], None] | None = None,
-    ) -> None:
-        staged_items = list(staged_input_files(job.get("snapshot")))
-        if not staged_items:
-            return
-        if self.store is None:
-            raise MCPError("分块上传原图需要本地资产存储句柄")
-        from app.storage import asset_path
-
-        owner_id = job.get("owner_id") or self.owner_id
-        base_store = getattr(self.store, "store", self.store)
-        options = {"check_allowed": check_allowed} if check_allowed is not None else {}
-        for item in staged_items:
-            filename = item.get("filename")
-            asset_id = item.get("asset_id")
-            expected_size = item.get("size")
-            expected_sha = str(item.get("sha256") or "").lower()
-            if (
-                not isinstance(filename, str)
-                or not _INPUT_NAME.fullmatch(filename)
-                or not isinstance(asset_id, str)
-                or not asset_id
-                or isinstance(expected_size, bool)
-                or not isinstance(expected_size, int)
-                or expected_size <= 0
-                or not _SHA256_RE.fullmatch(expected_sha)
-            ):
-                raise MCPError("待分块上传的原图元数据无效")
-            asset = base_store.get("assets", asset_id, owner_id)
-            if not isinstance(asset, dict):
-                raise MCPError(f"原图资产不存在或无权访问：{filename}")
-            raw = asset_path(asset).read_bytes()
-            if len(raw) != expected_size or hashlib.sha256(raw).hexdigest() != expected_sha:
-                raise MCPError(f"原图资产内容已变化或校验失败：{filename}")
-            offset = 0
-            while offset < expected_size:
-                end = min(offset + _INPUT_STAGE_CHUNK_BYTES, expected_size)
-                chunk_b64 = base64.b64encode(raw[offset:end]).decode("ascii")
-                is_final = end == expected_size
-                code = build_stage_input_chunk_code(
-                    execution_id,
-                    filename,
-                    offset,
-                    expected_size,
-                    expected_sha,
-                    chunk_b64,
-                    is_final=is_final,
-                )
-                result = self._exec_code_on_handle(handle, session, str(uuid.uuid4()), code, **options)
-                if not isinstance(result, dict) or not result.get("ok"):
-                    raise MCPError(f"原图分块上传失败：{filename}")
-                if result.get("already_staged"):
-                    break
-                offset = end
-
     def start(
         self, handle: dict, job: dict, execution_id: str, *, check_allowed: Callable[[], None] | None = None,
     ) -> dict:
@@ -1506,7 +1162,6 @@ print(json.dumps({{"interrupted": interrupted}}))
             check_allowed()
         options = {"check_allowed": check_allowed} if check_allowed is not None else {}
         session = self._session(handle, job["id"])
-        self._stage_input_files(handle, session, execution_id, job, **options)
         root = "/content/ai-studio/" + execution_id
         payload = self._payload(job, execution_id, root)
         if (job.get("snapshot") or {}).get("native_comfy"):
@@ -1514,8 +1169,6 @@ print(json.dumps({{"interrupted": interrupted}}))
             payload["native_secrets"] = runtime_secrets(self.store, job)
             payload["native_plugin_generation"] = job["snapshot"].get("native_plugin_generation")
             payload["native_flags"] = native_optimization_flags()
-        else:
-            payload["creation_flags"] = creation_optimization_flags()
         code = build_bootstrap_code(execution_id, payload)
         result = self._exec_code_on_handle(handle, session, execution_id, code, **options)
         return {
@@ -1524,159 +1177,6 @@ print(json.dumps({{"interrupted": interrupted}}))
             "idempotent": bool(isinstance(result, dict) and result.get("existing")),
             "remote": result if isinstance(result, dict) else {},
         }
-
-    def _stream_tunnel_artifact_chunks(
-        self,
-        lease: dict,
-        execution_id: str,
-        index: int,
-        size_bytes: int,
-        objects: Any,
-        key: str,
-        offset: int,
-        *,
-        chunk_bytes: int = _TUNNEL_CHUNK_BYTES,
-    ) -> tuple[int, int]:
-        """Stream remaining artifact chunks over a single persistent Jupyter WebSocket."""
-        from websockets.exceptions import InvalidStatus
-        from websockets.sync.client import connect as ws_connect
-
-        base_timeout = float(getattr(self, "timeout", 30.0))
-        ws_open_timeout = min(6.0, base_timeout)
-        per_chunk_timeout = max(20.0, base_timeout)
-        proxy_url, proxy_token = self._refresh_tunnel_proxy(lease)
-        auth_params = {"colab-runtime-proxy-token": proxy_token, "authuser": "0"}
-        headers = {
-            "Accept": "application/json",
-            "Content-Type": "application/json",
-            "X-Colab-Client-Agent": "colab-cli",
-            "X-Colab-Runtime-Proxy-Token": proxy_token,
-        }
-        kernel_id = lease.get("kernel_id")
-        if not kernel_id:
-            # Ensure a kernel exists before opening the streaming WS.
-            self._execute_tunnel_code(lease, "print('{\"ok\":true}')", exec_timeout=10.0)
-            kernel_id = lease.get("kernel_id")
-            if not kernel_id:
-                raise MCPTransient("Colab 隧道 Kernel 尚未就绪")
-        ws_base = re.sub(r"^http", "ws", proxy_url, count=1)
-        reads = 0
-
-        for ws_pass in range(2):
-            session_id = uuid.uuid4().hex
-            query = urlencode({**auth_params, "session_id": session_id})
-            ws_url = f"{ws_base}/api/kernels/{kernel_id}/channels?{query}"
-            ws_kwargs: dict[str, Any] = {
-                "additional_headers": {
-                    "X-Colab-Client-Agent": headers["X-Colab-Client-Agent"],
-                    "X-Colab-Runtime-Proxy-Token": proxy_token,
-                },
-                "open_timeout": ws_open_timeout,
-                "close_timeout": 3.0,
-                "max_size": 32 * 1024 * 1024,
-            }
-            sock = _connect_ipv4_socket(ws_url, ws_open_timeout)
-            if sock is not None:
-                ws_kwargs["sock"] = sock
-            try:
-                with ws_connect(ws_url, **ws_kwargs) as ws:
-                    while offset < size_bytes:
-                        reads += 1
-                        code = build_chunk_code(execution_id, index, offset, chunk_bytes=chunk_bytes)
-                        msg_id = uuid.uuid4().hex
-                        req_msg = {
-                            "header": {
-                                "msg_id": msg_id,
-                                "username": "studio",
-                                "session": session_id,
-                                "date": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                                "msg_type": "execute_request",
-                                "version": "5.3",
-                            },
-                            "parent_header": {},
-                            "metadata": {},
-                            "content": {
-                                "code": code,
-                                "silent": False,
-                                "store_history": False,
-                                "user_expressions": {},
-                                "allow_stdin": False,
-                                "stop_on_error": True,
-                            },
-                            "channel": "shell",
-                        }
-                        ws.send(self._ws_pack_default(req_msg))
-                        stdout_parts: list[str] = []
-                        error_info: dict | None = None
-                        reply_seen = False
-                        idle_seen = False
-                        deadline = time.monotonic() + per_chunk_timeout
-                        while time.monotonic() < deadline:
-                            remaining = max(0.5, deadline - time.monotonic())
-                            raw = ws.recv(timeout=remaining)
-                            msg = self._ws_unpack_default(raw)
-                            if (msg.get("parent_header") or {}).get("msg_id") != msg_id:
-                                continue
-                            mtype = (msg.get("header") or {}).get("msg_type") or msg.get("msg_type")
-                            content = msg.get("content") or {}
-                            if mtype == "stream":
-                                if content.get("name") == "stdout":
-                                    stdout_parts.append(str(content.get("text") or ""))
-                            elif mtype in ("execute_result", "display_data"):
-                                plain = (content.get("data") or {}).get("text/plain")
-                                if isinstance(plain, str):
-                                    stdout_parts.append(plain + "\n")
-                            elif mtype == "error":
-                                error_info = {
-                                    "name": content.get("ename") or "ExecutionError",
-                                    "value": content.get("evalue") or "",
-                                }
-                            elif mtype == "execute_reply":
-                                reply_seen = True
-                                if content.get("status") == "error" and error_info is None:
-                                    error_info = {
-                                        "name": content.get("ename") or "ExecutionError",
-                                        "value": content.get("evalue") or "",
-                                    }
-                            elif mtype == "status" and content.get("execution_state") == "idle":
-                                idle_seen = True
-                            if reply_seen and idle_seen:
-                                break
-                        if error_info is not None:
-                            reply = self._tool_value(
-                                {"isError": True, "executionError": error_info, "stdout": "".join(stdout_parts)}
-                            )
-                        else:
-                            reply = self._tool_value({"stdout": "".join(stdout_parts)})
-                        if not isinstance(reply, dict) or reply.get("execution_id") != execution_id or reply.get("offset") != offset:
-                            raise MCPError("artifact chunk identity mismatch")
-                        try:
-                            chunk = base64.b64decode(reply["content"], validate=True)
-                        except (KeyError, ValueError, TypeError) as exc:
-                            raise MCPError("artifact chunk encoding invalid") from exc
-                        if not chunk or len(chunk) > chunk_bytes:
-                            raise MCPError("artifact chunk size invalid")
-                        try:
-                            offset = objects.append(key, self.owner_id, execution_id, offset, chunk)
-                        except ValueError as exc:
-                            raise MCPError(str(exc)) from exc
-                return offset, reads
-            except InvalidStatus as exc:
-                status_code = getattr(getattr(exc, "response", None), "status_code", None)
-                if status_code in {404, 410} and ws_pass == 0:
-                    lease["kernel_id"] = None
-                    self._execute_tunnel_code(lease, "print('{\"ok\":true}')", exec_timeout=10.0)
-                    kernel_id = lease.get("kernel_id")
-                    if kernel_id:
-                        continue
-                raise MCPTransient(f"Colab 隧道产物 WebSocket HTTP {status_code or 'error'}") from exc
-            except TimeoutError as exc:
-                raise MCPTransient("Colab 隧道产物流式拉取超时") from exc
-            except (MCPError, MCPTransient):
-                raise
-            except Exception as exc:
-                raise MCPTransient(f"Colab 隧道产物流式拉取异常（{type(exc).__name__}）") from exc
-        return offset, reads
 
     def poll(self, handle: dict, job: dict) -> dict:
         if not isinstance(job, dict) or not isinstance(job.get("id"), str):
@@ -1750,207 +1250,80 @@ print(json.dumps({{"interrupted": interrupted}}))
             }
         if state != "completed":
             raise MCPError("Colab状态值无效")
-        if result.get("creation_runtime") is not None or (job.get("snapshot") or {}).get("creation_api"):
-            evidence["creation_runtime"] = result.get("creation_runtime")
-            if (job.get("snapshot") or {}).get("creation_warmup"):
-                return {**evidence, "state": "completed", "timings": result.get("timings") or {}}
-        from .output_transport import (
-            CipherStagingStore,
-            OutputE2EEError,
-            decrypt_ciphertext_file_to_artifact_store,
-            execution_expects_e2ee,
-            load_execution_e2ee_private_key,
-            scrub_execution_e2ee_private_key,
-            validate_artifact_e2ee_meta,
-        )
-
-        store_ref = getattr(self, "store", None)
-        owner_id = getattr(self, "owner_id", None) or job.get("owner_id")
-        fallback_privkey_raw = job.get("_e2ee_private_key_raw")
-        try:
-            expects_e2ee = (
-                fallback_privkey_raw is not None
-                or execution_expects_e2ee(store_ref, owner_id, execution_id, job)
-            )
-        except OutputE2EEError as exc:
-            raise MCPTransient(str(exc)) from exc
-        if 'artifacts' in result:
-            artifacts=result['artifacts']
-            if (not isinstance(artifacts,list) or not 1 <= len(artifacts) <= 100
-                    or result.get('execution_id')!=execution_id
-                    or len(json.dumps(artifacts))>1048576):
-                raise MCPError('invalid artifact manifest')
-            if any(not isinstance(item, dict) for item in artifacts):
-                raise MCPError('invalid artifact manifest')
-            if expects_e2ee and any('storage' in item for item in artifacts):
-                raise MCPError('E2EE execution requires encrypted chunked artifacts; plaintext downgrade rejected')
-            if not expects_e2ee and any('e2ee' in item for item in artifacts):
-                raise MCPError('unexpected E2EE artifact metadata')
-            t_art0 = time.monotonic()
-            chunk_reads = 0
-            inline_reads = 0
-            inline_map = result.get('inline_artifacts') if isinstance(result.get('inline_artifacts'), dict) else {}
-            if expects_e2ee or any('storage' not in item for item in artifacts):
+        timings = result.get("timings") if isinstance(result.get("timings"), dict) else {}
+        if "artifacts" in result:
+            artifacts = result["artifacts"]
+            if (
+                not isinstance(artifacts, list)
+                or not 1 <= len(artifacts) <= 100
+                or result.get("execution_id") != execution_id
+                or len(json.dumps(artifacts)) > 1048576
+                or any(not isinstance(item, dict) for item in artifacts)
+            ):
+                raise MCPError("invalid artifact manifest")
+            inline_map = result.get("inline_artifacts") if isinstance(result.get("inline_artifacts"), dict) else {}
+            if any("storage" not in item for item in artifacts):
                 from app.config import settings
 
                 from .artifacts import LocalArtifactStore
 
-                objects = self.artifact_store or LocalArtifactStore(settings.data_dir / 'assets' / 'artifacts')
-                e2ee_keypair: tuple[bytes, bytes] | None = None
-                staging = CipherStagingStore(objects.root) if expects_e2ee else None
+                objects = self.artifact_store or LocalArtifactStore(settings.data_dir / "assets" / "artifacts")
                 local = []
                 for index, item in enumerate(artifacts):
-                    has_e2ee = "e2ee" in item
-                    if expects_e2ee and not has_e2ee:
-                        raise MCPError("E2EE artifact metadata missing; plaintext downgrade rejected")
-                    if not expects_e2ee and has_e2ee:
-                        raise MCPError("unexpected E2EE artifact metadata")
-                    value = objects.begin(self.owner_id, execution_id, item['filename'], item['mime'],
-                        item['size_bytes'], item['sha256'])
-                    key = value['artifact_id']
-                    offset = objects.offset(key, self.owner_id, execution_id)
-                    tunnel_lease = (
-                        self._tunnel_lease(handle)
-                        if hasattr(self, "store") and env_flag("CREATION_FAST_CONTROL_PLANE", True)
-                        else None
+                    if "storage" in item:
+                        local.append(item)
+                        continue
+                    value = objects.begin(
+                        self.owner_id,
+                        execution_id,
+                        item["filename"],
+                        item["mime"],
+                        item["size_bytes"],
+                        item["sha256"],
                     )
-                    if expects_e2ee:
-                        assert staging is not None
-                        try:
-                            validated_e2ee = validate_artifact_e2ee_meta(item.get("e2ee"), item["size_bytes"])
-                        except OutputE2EEError as exc:
-                            raise MCPError(str(exc)) from exc
-                        if offset < item['size_bytes']:
-                            cipher_size = validated_e2ee["ciphertext_size"]
-                            cipher_sha = validated_e2ee["ciphertext_sha256"]
+                    key = value["artifact_id"]
+                    offset = objects.offset(key, self.owner_id, execution_id)
+                    if offset < item["size_bytes"]:
+                        inlined_b64 = inline_map.get(str(index))
+                        if isinstance(inlined_b64, str):
                             try:
-                                cipher_path = staging.begin(key, self.owner_id, execution_id, cipher_size, cipher_sha)
-                                cipher_offset = staging.offset(key, self.owner_id, execution_id)
-                            except OutputE2EEError as exc:
-                                raise MCPError(str(exc)) from exc
-                            inline_b64 = inline_map.get(str(index)) if cipher_offset == 0 else None
-                            if isinstance(inline_b64, str) and 0 < cipher_size <= _INLINE_ARTIFACT_MAX_BYTES:
-                                try:
-                                    inline_chunk = base64.b64decode(inline_b64, validate=True)
-                                except (ValueError, TypeError):
-                                    inline_chunk = b""
-                                if len(inline_chunk) == cipher_size:
-                                    try:
-                                        cipher_offset = staging.append(key, self.owner_id, execution_id, 0, inline_chunk)
-                                    except OutputE2EEError as exc:
-                                        raise MCPError(str(exc)) from exc
-                                    inline_reads += 1
-                            if cipher_offset < cipher_size and tunnel_lease is not None:
-                                cipher_offset, streamed_reads = self._stream_tunnel_artifact_chunks(
-                                    tunnel_lease,
-                                    execution_id,
-                                    index,
-                                    cipher_size,
-                                    staging,
-                                    key,
-                                    cipher_offset,
+                                raw = base64.b64decode(inlined_b64, validate=True)
+                            except (ValueError, TypeError) as exc:
+                                raise MCPError("Colab 产物编码无效") from exc
+                            if len(raw) != item["size_bytes"]:
+                                raise MCPError("Colab 产物大小不匹配")
+                            if offset < len(raw):
+                                objects.append(key, self.owner_id, execution_id, offset, raw[offset:])
+                        else:
+                            rel_path = item.get("path")
+                            if not isinstance(rel_path, str):
+                                raise MCPError("Colab 产物路径无效")
+                            chunk_size = 512 * 1024
+                            while offset < item["size_bytes"]:
+                                read_code = (
+                                    "import base64 as _b64, json as _j\n"
+                                    "from pathlib import Path as _P\n"
+                                    f"_root = (_P('/content/ai-studio') / {execution_id!r}).resolve()\n"
+                                    f"_fp = (_root / {rel_path!r}).resolve()\n"
+                                    "assert _root in _fp.parents and _fp.is_file()\n"
+                                    "with _fp.open('rb') as _f:\n"
+                                    f"    _f.seek({int(offset)})\n"
+                                    f"    _d = _f.read({int(chunk_size)})\n"
+                                    "print(_j.dumps({'data': _b64.b64encode(_d).decode('ascii')}))\n"
                                 )
-                                chunk_reads += streamed_reads
-                            while cipher_offset < cipher_size:
-                                chunk_reads += 1
-                                reply = self._exec_code_on_handle(
-                                    handle,
-                                    session,
-                                    str(uuid.uuid4()),
-                                    build_chunk_code(execution_id, index, cipher_offset),
-                                )
-                                if not isinstance(reply, dict) or reply.get('execution_id') != execution_id or reply.get('offset') != cipher_offset:
-                                    raise MCPError('artifact chunk identity mismatch')
-                                try:
-                                    chunk = base64.b64decode(reply['content'], validate=True)
-                                except (KeyError, ValueError, TypeError) as exc:
-                                    raise MCPError('artifact chunk encoding invalid') from exc
-                                if not chunk or len(chunk) > 1024**2:
-                                    raise MCPError('artifact chunk size invalid')
-                                try:
-                                    cipher_offset = staging.append(key, self.owner_id, execution_id, cipher_offset, chunk)
-                                except OutputE2EEError as exc:
-                                    raise MCPError(str(exc)) from exc
-                            try:
-                                if e2ee_keypair is None:
-                                    e2ee_keypair = load_execution_e2ee_private_key(
-                                        store_ref,
-                                        self.owner_id,
-                                        execution_id,
-                                        fallback_privkey_raw=fallback_privkey_raw,
-                                    )
-                                decrypt_ciphertext_file_to_artifact_store(
-                                    cipher_path=cipher_path,
-                                    objects=objects,
-                                    key=key,
-                                    owner_id=self.owner_id,
-                                    execution_id=execution_id,
-                                    filename=item["filename"],
-                                    plain_size=item["size_bytes"],
-                                    e2ee_meta=item["e2ee"],
-                                    recipient_priv_raw=e2ee_keypair[0],
-                                    recipient_pub_raw=e2ee_keypair[1],
-                                )
-                            except OutputE2EEError as exc:
-                                raise MCPError(str(exc)) from exc
-                        verified = objects.verify(key, self.owner_id, execution_id)
-                        staging.cleanup(key)
-                    else:
-                        inline_b64 = inline_map.get(str(index)) if offset == 0 else None
-                        if isinstance(inline_b64, str) and 0 < item['size_bytes'] <= _INLINE_ARTIFACT_MAX_BYTES:
-                            try:
-                                inline_chunk = base64.b64decode(inline_b64, validate=True)
-                            except (ValueError, TypeError):
-                                inline_chunk = b""
-                            if len(inline_chunk) == item['size_bytes']:
-                                offset = objects.append(key, self.owner_id, execution_id, 0, inline_chunk)
-                                inline_reads += 1
-                        if offset < item['size_bytes'] and tunnel_lease is not None:
-                            offset, streamed_reads = self._stream_tunnel_artifact_chunks(
-                                tunnel_lease,
-                                execution_id,
-                                index,
-                                item['size_bytes'],
-                                objects,
-                                key,
-                                offset,
-                            )
-                            chunk_reads += streamed_reads
-                        while offset < item['size_bytes']:
-                            chunk_reads += 1
-                            reply = self._exec_code_on_handle(
-                                handle,
-                                session,
-                                str(uuid.uuid4()),
-                                build_chunk_code(execution_id, index, offset),
-                            )
-                            if not isinstance(reply, dict) or reply.get('execution_id') != execution_id or reply.get('offset') != offset:
-                                raise MCPError('artifact chunk identity mismatch')
-                            try:
-                                chunk = base64.b64decode(reply['content'], validate=True)
-                            except (KeyError, ValueError, TypeError) as exc:
-                                raise MCPError('artifact chunk encoding invalid') from exc
-                            if not chunk or len(chunk) > 1024**2:
-                                raise MCPError('artifact chunk size invalid')
-                            try:
-                                offset = objects.append(key, self.owner_id, execution_id, offset, chunk)
-                            except ValueError as exc:
-                                raise MCPError(str(exc)) from exc
-                        verified = objects.verify(key, self.owner_id, execution_id)
-                    if (job.get("snapshot") or {}).get("creation_api"):
-                        verified.update(comfy_node=item.get("comfy_node"), comfy_category=item.get("comfy_category"))
+                                chunk_res = self._exec_code_on_handle(handle, session, str(uuid.uuid4()), read_code)
+                                data_b64 = chunk_res.get("data") if isinstance(chunk_res, dict) else None
+                                if not isinstance(data_b64, str) or not data_b64:
+                                    raise MCPError("Colab 产物分片读取失败")
+                                raw = base64.b64decode(data_b64, validate=True)
+                                if not raw:
+                                    raise MCPError("Colab 产物分片为空")
+                                objects.append(key, self.owner_id, execution_id, offset, raw)
+                                offset += len(raw)
+                    verified = objects.verify(key, self.owner_id, execution_id)
                     local.append(verified)
-                if expects_e2ee:
-                    scrub_execution_e2ee_private_key(store_ref, self.owner_id, execution_id)
                 artifacts = local
-            log.info(
-                "mcp_poll job=%s state=completed status_poll_s=%.3f artifact_s=%.3f chunks=%d inlined=%d total_s=%.3f",
-                job["id"], status_poll_s, time.monotonic() - t_art0, chunk_reads, inline_reads, time.monotonic() - t_poll0,
-            )
-            return {**evidence, 'state':'completed','artifacts':artifacts,
-                    'timings':result.get('timings') or {}}
-        if expects_e2ee:
-            raise MCPError('E2EE execution requires encrypted artifacts; legacy plaintext outputs rejected')
+            return {**evidence, "state": "completed", "outputs": [], "artifacts": artifacts, "timings": timings}
         outputs = []
         total = 0
         for item in result.get("outputs", []):
@@ -2030,7 +1403,6 @@ __all__ = [
     "MCPGPUExecutor",
     "build_bootstrap_code",
     "build_poll_code",
-    "build_teardown_code",
     "build_model_transfer_bootstrap_code",
     "build_model_transfer_poll_code",
     "build_model_transfer_cancel_code",

@@ -6,9 +6,10 @@ from concurrent.futures import ThreadPoolExecutor
 
 import httpx
 import pytest
-from app import admission, telegram_notify
+from app import telegram_notify
 from app.common import APIError
 from app.db import Store
+from app.gpu import account_admission as admission
 from app.gpu import ccu
 from app.gpu.account_health import require_drive_account
 from app.gpu.account_lifecycle import bindings, change
@@ -246,6 +247,7 @@ def test_watchdog_isolation_allows_backup_and_supports_both_exits(repo, reauthor
     account(repo, "backup")
     credential(repo, "primary")
     credential(repo, "backup")
+    credential(repo, "backup", "drive")
     instance, lease, job = leased_instance(repo)
     google = oauth(repo, "primary", lambda _: httpx.Response(400, json={"error": "invalid_grant"}))
     with pytest.raises(GoogleAuthStateError):
@@ -259,9 +261,9 @@ def test_watchdog_isolation_allows_backup_and_supports_both_exits(repo, reauthor
     from app.gpu import recovery
 
     with ccu.transaction(repo, OWNER) as session:
-        backup = recovery._select_recovery_account(repo, session, OWNER, "primary", True, "creation", NOW)
+        backup = recovery._select_recovery_account(repo, session, OWNER, "primary", True, "native", NOW)
         assert backup["account_id"] == "backup"
-        assert recovery._select_recovery_account(repo, session, OWNER, "primary", False, "creation", NOW) is None
+        assert recovery._select_recovery_account(repo, session, OWNER, "primary", False, "native", NOW) is None
 
     with pytest.raises(APIError) as error:
         admission._validate_allocation(repo, {"id": OWNER}, {"provider": "colab", "account_id": "primary"})

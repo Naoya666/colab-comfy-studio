@@ -54,7 +54,6 @@ _PRIORITY_KEYS: tuple[str, ...] = (
     "total",
     "matched_count",
     "count",
-    "creation_count",
     "returned",
     "offset",
     "limit",
@@ -71,7 +70,6 @@ _PRIORITY_KEYS: tuple[str, ...] = (
 # List fields ordered from most common collection payload to nested/secondary lists.
 _TRIMMABLE_LIST_KEYS: tuple[str, ...] = (
     "workflows",
-    "creation_workflows",
     "items",
     "models",
     "jobs",

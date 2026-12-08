@@ -33,5 +33,5 @@ def test_core_project_and_job_routes_remain():
     assert ("/api/gpu/projects", "GET") in methods
     assert ("/api/gpu/projects", "POST") in methods
     assert ("/api/gpu/projects/{project_id}", "PATCH") in methods
-    assert ("/api/gpu/jobs", "POST") in methods
     assert ("/api/gpu/jobs", "GET") in methods
+    assert ("/api/gpu/native/status", "GET") in methods

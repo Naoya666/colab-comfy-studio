@@ -210,7 +210,7 @@ test('SettingsPage removes duplicate CU usage/guard cards, uses full-width appea
   assert.match(settings, /className=\{styles\.workspaceWide\}[\s\S]*title="Google 账号"/);
   assert.match(accounts, /styles\.accountGrid/);
   assert.match(v020Css, /\.accountGrid[\s\S]*repeat\(2,\s*minmax\(0,\s*1fr\)\)/);
-  assert.match(app, /onEditGuard=\{\(\) => \{\s*navigate\('算力'\)/);
+  assert.match(app, /onOpenCompute=\{\(\) => \{\s*setComputeSubTab\('instances'\);\s*navigate\('算力'\)/);
 });
 
 test('Studio Gallery shows workflows, supports workflow filtering, and GalleryViewer displays metadata everywhere', () => {
@@ -227,19 +227,15 @@ test('Studio Gallery shows workflows, supports workflow filtering, and GalleryVi
   assert.match(labels, /正向提示词/);
 });
 
-test('CreationApiPage uses CSS module stack and styles.css defines valid progress accent & theme vars', () => {
-  const creationApi = readFileSync(join(webRoot, 'src/pages/CreationApiPage.tsx'), 'utf8');
+test('styles.css and gpu.module.css define valid progress accent & theme vars', () => {
   const stylesCss = readFileSync(join(webRoot, 'src/styles.css'), 'utf8');
   const gpuCss = readFileSync(join(webRoot, 'src/gpu.module.css'), 'utf8');
-  assert.doesNotMatch(creationApi, /className="stack"/);
-  assert.match(creationApi, /className=\{styles\.stack\}/);
   assert.doesNotMatch(stylesCss, /var\(--accent\)/);
   assert.doesNotMatch(stylesCss, /light-dark\(/);
   assert.doesNotMatch(gpuCss, /light-dark\(/);
 });
 
 test('API key management collapses in weak/open modes, CU UI uses compact popover & structured lists, and fullscreen uses dark lightbox', () => {
-  const creationApi = readFileSync(join(webRoot, 'src/pages/CreationApiPage.tsx'), 'utf8');
   const nativeApi = readFileSync(join(webRoot, 'src/components/NativeApiSettings.tsx'), 'utf8');
   const compute = readFileSync(join(webRoot, 'src/pages/ComputePage.tsx'), 'utf8');
   const cuDetails = readFileSync(join(webRoot, 'src/components/CuSessionDetails.tsx'), 'utf8');
@@ -248,8 +244,6 @@ test('API key management collapses in weak/open modes, CU UI uses compact popove
   const app = readFileSync(join(webRoot, 'src/App.tsx'), 'utf8');
   const gpuCss = readFileSync(join(webRoot, 'src/gpu.module.css'), 'utf8');
 
-  assert.match(creationApi, /isStrictMode \?/);
-  assert.match(creationApi, /历史专用 Key 仍在后台生效/);
   assert.match(nativeApi, /isStrictMode \?/);
   assert.match(nativeApi, /历史专用 Key 仍在后台生效/);
 
@@ -364,11 +358,8 @@ test('NativeLocalStorageDialog uses two-column desktop split layout and both res
   assert.match(gpuCss, /\.telemetryTile\[data-tone="danger"\]/);
 });
 
-test('pre-release audit UI guards: storage dialog race/confirmWild, RuntimeSelection spec reuse, NativeComfyPage & AccountDirectory', () => {
+test('pre-release audit UI guards: storage dialog race/confirmWild, NativeComfyPage & AccountDirectory', () => {
   const dialogTsx = readFileSync(join(webRoot, 'src/components/NativeLocalStorageDialog.tsx'), 'utf8');
-  const runtimeSel = readFileSync(join(webRoot, 'src/components/RuntimeSelection.tsx'), 'utf8');
-  const createPage = readFileSync(join(webRoot, 'src/pages/CreatePage.tsx'), 'utf8');
-  const creationApiPage = readFileSync(join(webRoot, 'src/pages/CreationApiPage.tsx'), 'utf8');
   const nativePage = readFileSync(join(webRoot, 'src/pages/NativeComfyPage.tsx'), 'utf8');
   const acctDir = readFileSync(join(webRoot, 'src/components/AccountDirectory.tsx'), 'utf8');
 
@@ -378,13 +369,6 @@ test('pre-release audit UI guards: storage dialog race/confirmWild, RuntimeSelec
   assert.match(dialogTsx, /const busy = loading \|\| cleaning/);
   assert.match(dialogTsx, /if \(item\.wild\)\s*\{\s*setConfirmWild\(false\)/);
   assert.match(dialogTsx, /rel_path/);
-
-  // RuntimeSelection + CreatePage + CreationApiPage: spec-compatible reuse & pinned account warning.
-  assert.match(runtimeSel, /hasReusableCreationInstanceForSpec/);
-  assert.match(runtimeSel, /pinnedSpecDisabledReason/);
-  assert.match(createPage, /accountSpecBlockedReason/);
-  assert.match(createPage, /gpuOrder=\{gpuOrder\}/);
-  assert.match(creationApiPage, /targetSpec=\{draft\.gpu\}/);
 
   // NativeComfyPage: localStorageOpen reset, standbyAccountId exemption, CU unverified wait banner, spec error copy.
   assert.match(nativePage, /setLocalStorageOpen\(false\)/);

@@ -2,7 +2,6 @@ import io
 
 from PIL import Image
 
-from tests.gpu.test_routes_draft import gpu_client  # noqa: F401
 
 
 def test_reference_assets_survive_reload_and_exclude_mock(gpu_client):  # noqa: F811

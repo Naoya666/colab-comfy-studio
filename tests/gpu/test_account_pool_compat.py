@@ -19,7 +19,6 @@ from app import main as main_module
 from app.common import APIError
 from app.config import settings
 from app.gpu.accounts import AccountService
-from app.gpu.compute import GpuConfig
 from app.gpu.drive import DriveStorage
 from app.security import encrypt_secret
 
@@ -68,72 +67,6 @@ class MemoryRepo:
                 row.update(patch)
                 return dict(row)
         raise KeyError(record_id)
-
-
-class SmokeStore:
-    def __init__(self):
-        self.rows = {"accounts": [], "projects": [], "jobs": [], "events": []}
-
-    @contextmanager
-    def dispatch_lock(self):
-        yield True
-
-    def get(self, kind, record_id, owner_id=None):
-        return next(
-            (
-                dict(row)
-                for row in self.rows.get(kind, [])
-                if row.get("id") == record_id
-                and (owner_id is None or row.get("owner_id") == owner_id)
-            ),
-            None,
-        )
-
-    def create(self, kind, owner_id, data, record_id=None, **_kwargs):
-        row = {"id": record_id or f"{kind}-{len(self.rows[kind]) + 1}", "owner_id": owner_id, **data}
-        self.rows.setdefault(kind, []).append(row)
-        return dict(row)
-
-
-class SmokeRepo:
-    def __init__(self, store):
-        self.store = store
-
-    def list(self, kind, owner_id=None, **_kwargs):
-        return [
-            dict(row)
-            for row in self.store.rows.get(kind, [])
-            if owner_id is None or row.get("owner_id") == owner_id
-        ]
-
-    def get(self, kind, row_id, owner_id=None):
-        return next((row for row in self.list(kind, owner_id) if row.get("id") == row_id), None)
-
-    def create_job(self, owner_id, body, key):
-        from app.gpu.manifest import digest
-
-        row = {
-            "id": "smoke-job-1",
-            "owner_id": owner_id,
-            "state": "queued",
-            "idempotency_key": key,
-            "body_hash": digest(body),
-            **body,
-        }
-        self.store.rows["jobs"].append(row)
-        return dict(row), True
-
-    def update(self, kind, record_id, patch, owner_id=None):
-        for row in self.store.rows.get(kind, []):
-            if row.get("id") == record_id and (owner_id is None or row.get("owner_id") == owner_id):
-                row.update(patch)
-                return dict(row)
-        raise KeyError(record_id)
-
-    def event(self, job_id, owner_id, state, message):
-        self.store.rows["events"].append(
-            {"id": f"event-{len(self.store.rows['events']) + 1}", "job_id": job_id, "owner_id": owner_id, "state": state, "message": message}
-        )
 
 
 def request(request_id="compat"):
@@ -233,67 +166,6 @@ def test_legacy_specs_and_subscription_without_account_id_do_not_select_secondar
     main_module.compute_specs(request(), provider="colab", account_id=None, user={"id": OWNER}, st=store)
     main_module.subscription(request(), account_id=None, user={"id": OWNER}, st=store)
     assert captured == [None, None]
-
-
-def test_cuda_smoke_routes_explicit_account_to_google_provider_and_job(monkeypatch):
-    """Account-pool CUDA smoke must not silently use the legacy OAuth slot."""
-    monkeypatch.setattr(
-        compute_routes.GpuConfig,
-        "from_env",
-        lambda: GpuConfig(real_enabled=True, unit_rate=1.0, max_runtime_minutes=5),
-    )
-    seen = {}
-
-    class Google:
-        def __init__(self, _repo, _owner, *, account_id=None):
-            seen["google_account_id"] = account_id
-
-        def status(self):
-            return {"colab": {"connected": True}}
-
-    class Provider:
-        def __init__(self, _repo, _owner, *, account_id=None):
-            seen["provider_account_id"] = account_id
-
-        def list_specs(self):
-            return [
-                {
-                    "key": {"variant": "VARIANT_GPU", "accelerator": "L4", "shape": "SHAPE_STANDARD"},
-                    "eligible": True,
-                }
-            ]
-
-    monkeypatch.setattr(compute_routes, "GoogleService", Google)
-    monkeypatch.setattr(compute_routes, "GoogleColabProvider", Provider)
-    store = SmokeStore()
-    monkeypatch.setattr(compute_routes, "Repository", SmokeRepo)
-    from app.gpu.cu_guard import CuGuardService
-
-    monkeypatch.setattr(CuGuardService, "check", lambda *_: None)
-    store.rows["accounts"].append(
-        {
-            "id": SECONDARY,
-            "account_id": SECONDARY,
-            "owner_id": OWNER,
-            "enabled": True,
-            "allow_allocation": True,
-        }
-    )
-    body = {
-        "confirmed": True,
-        "account_id": SECONDARY,
-        "spec": {"variant": "VARIANT_GPU", "accelerator": "L4", "shape": "SHAPE_STANDARD"},
-    }
-
-    response = compute_routes.cuda_smoke(body, request("smoke-account"), {"id": OWNER, "role": "admin"}, store)
-    payload = json.loads(response.body)["data"]
-    job = store.rows["jobs"][0]
-
-    assert response.status_code == 202
-    assert payload["job_id"] == job["id"]
-    assert seen["google_account_id"] == SECONDARY
-    assert seen["provider_account_id"] == SECONDARY
-    assert job["account_id"] == SECONDARY
 
 
 def test_selected_account_must_be_owned_and_enabled():

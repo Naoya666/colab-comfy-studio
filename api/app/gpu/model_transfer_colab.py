@@ -25,10 +25,10 @@ from .colab import ColabError, runtime_status
 from .compute import GpuConfig, default_provider_factory
 from .cu_guard import CuGuardService
 from .drive import DriveError, DriveStorage
-from .instances import POOL_EPHEMERAL, InstanceService
+from .instances import POOL_CPU_TRANSFER, InstanceService
 from .mcp import MCPError, MCPGPUExecutor
 from .model_sources import ModelError
-from .prep import PREP_SPEC_KEY
+from .specs import CPU_TRANSFER_SPEC_KEY as PREP_SPEC_KEY
 
 log = logging.getLogger("studio.model_transfer_colab")
 
@@ -345,7 +345,7 @@ def _pseudo_job(owner: str, instance_id: str, account_id: str, owner_job_id: str
         "account_id": account_id,
         "requested_account_id": account_id,
         "instance_id": instance_id,
-        "instance_pool": POOL_EPHEMERAL,
+        "instance_pool": POOL_CPU_TRANSFER,
         "model_transfer": True,
         "requested_spec": {"key": dict(PREP_SPEC_KEY)},
     }
@@ -577,7 +577,7 @@ def _acquire_transfer_instance(
             "provider": "colab",
             "account_id": account_id,
             "account_alias_snapshot": account_alias,
-            "instance_pool": POOL_EPHEMERAL,
+            "instance_pool": POOL_CPU_TRANSFER,
             "instance_label": "模型库下载 (CPU)",
             "model_transfer": True,
             "runtime_spec_requested": {"key": dict(PREP_SPEC_KEY)},

@@ -6,11 +6,7 @@ import json
 import re
 from typing import Any
 
-from .gpu import creation_workflow_prefs
-from .gpu import loras as lora_registry
-from .gpu.fixed_prompts import get_fixed_prompts
 from .gpu.json_prompt import is_json_param, prompt_keys_of
-from .gpu.repository import Repository
 
 MAX_RAW_JSON_BYTES = 16 * 1024
 
@@ -210,6 +206,9 @@ def compute_effective_slots(
     snap = params_snapshot if isinstance(params_snapshot, dict) else {}
 
     positive_key, negative_key = prompt_keys_of(definitions)
+    if manifest is None:
+        positive_key = positive_key or "prompt"
+        negative_key = negative_key or "negative_prompt"
     json_param_key: str | None = None
     json_schema: dict[str, Any] | None = None
 
@@ -368,161 +367,23 @@ def build_workflow_context(
     workflow_id: str | None = None,
     params_snapshot: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Build complete workflow profile, effective_slots, and all workflow macros."""
-    repo = Repository(store)
+    """Build workflow profile, effective_slots, and workflow macros for the LLM prompt assistant."""
     snap = dict(params_snapshot) if isinstance(params_snapshot, dict) else {}
-    workflow = repo.get("workflows", workflow_id, owner_id) if workflow_id else None
-
-    if not workflow:
-        effective_slots = compute_effective_slots(None, snap)
-        return {
-            "workflow_id": workflow_id,
-            "workflow_key": "",
-            "workflow_version": "",
-            "workflow_title": "",
-            "dialect": "natural",
-            "dialect_guide": dialect_guide_text("natural"),
-            "effective_slots": effective_slots,
-            "workflow_context": "No specific ComfyUI workflow bound; generate clear, high-quality prompts.",
-            "workflow_models": "",
-            "workflow_slots": "Positive prompt slot only.",
-            "workflow_notes": "",
-            "workflow_raw_json": "",
-            "lora_triggers": "",
-            "fixed_prompts": "",
-            "json_schema": "",
-        }
-
-    manifest = workflow.get("manifest") if isinstance(workflow.get("manifest"), dict) else {}
-    wf_key = str(workflow.get("workflow_key") or "")
-    wf_ver = str(workflow.get("workflow_version") or "")
-    wf_title = str(manifest.get("title") or workflow.get("title") or wf_key)
-    model_id = str(manifest.get("model_id") or workflow.get("model_id") or "")
-
-    models_info = _extract_models_from_workflow(workflow)
-    all_model_names = models_info["checkpoints"] + models_info["encoders"]
-    dialect = detect_workflow_dialect(wf_key, model_id, wf_title, all_model_names)
-    d_guide = dialect_guide_text(dialect)
-
-    effective_slots = compute_effective_slots(
-        manifest,
-        snap,
-        workflow_key=wf_key,
-        title=wf_title,
-        model_names=all_model_names,
-    )
-
-    # Read per-workflow custom llm_prompt_notes
-    wf_notes = ""
-    try:
-        prefs = creation_workflow_prefs.load_prefs(repo, owner_id)
-        pref_item = (prefs.get("items") or {}).get(wf_key)
-        if isinstance(pref_item, dict):
-            if pref_item.get("display_title"):
-                wf_title = str(pref_item["display_title"])
-            if pref_item.get("llm_prompt_notes"):
-                wf_notes = str(pref_item["llm_prompt_notes"]).strip()
-    except Exception:
-        pass
-
-    # Read active fixed prompts
-    fixed_lines: list[str] = []
-    if project_id and workflow_id:
-        try:
-            fp = get_fixed_prompts(store, owner_id, project_id, workflow_id)
-            pos_slot = fp.get("positive") or {}
-            neg_slot = fp.get("negative") or {}
-            if pos_slot.get("enabled") and str(pos_slot.get("text") or "").strip():
-                fixed_lines.append(f"Positive ({pos_slot.get('position', 'prefix')}): {str(pos_slot['text']).strip()[:400]}")
-            if effective_slots["negative_effective"] and neg_slot.get("enabled") and str(neg_slot.get("text") or "").strip():
-                fixed_lines.append(f"Negative ({neg_slot.get('position', 'prefix')}): {str(neg_slot['text']).strip()[:400]}")
-        except Exception:
-            pass
-    fixed_prompts_text = "\n".join(fixed_lines)
-
-    # LoRAs & triggers
-    lora_summaries, trigger_notes = _collect_active_lora_info(snap, models_info["loras"])
-    lora_triggers_text = "; ".join(trigger_notes)
-
-    # Dimensions & CFG
-    defs = manifest.get("parameters") if isinstance(manifest.get("parameters"), dict) else {}
-    width = snap.get("width") if snap.get("width") is not None else (defs.get("width") or {}).get("default")
-    height = snap.get("height") if snap.get("height") is not None else (defs.get("height") or {}).get("default")
-    cfg = snap.get("cfg") if snap.get("cfg") is not None else (defs.get("cfg") or {}).get("default")
-    aspect_str = f"{width}x{height}" if width and height else ""
-    modality = _infer_modality(wf_key, wf_title, effective_slots["reference_slots"])
-
-    # Build workflow_models summary
-    model_lines: list[str] = []
-    if models_info["checkpoints"]:
-        model_lines.append("Base model: " + ", ".join(models_info["checkpoints"][:4]))
-    if models_info["encoders"]:
-        model_lines.append("Text encoder/CLIP: " + ", ".join(models_info["encoders"][:4]))
-    if lora_summaries:
-        model_lines.append("Active LoRAs: " + ", ".join(lora_summaries[:6]))
-    workflow_models_text = "\n".join(model_lines)
-
-    # Build workflow_slots summary
-    slot_parts: list[str] = []
-    if effective_slots["json_param_key"]:
-        slot_parts.append(f"Structured JSON prompt slot ({effective_slots['json_param_key']})")
-    else:
-        slot_parts.append(f"Positive prompt slot ({effective_slots['positive_key'] or 'prompt'})")
-        if effective_slots["negative_effective"]:
-            slot_parts.append(f"Negative prompt slot ({effective_slots['negative_key']}) is ACTIVE")
-        else:
-            reason = "low CFG (negative disabled)" if effective_slots["negative_disabled_reason"] == "low_cfg" else "no negative slot"
-            slot_parts.append(f"Negative prompt is DISABLED ({reason}; do NOT rely on negative prompting)")
-    if aspect_str:
-        slot_parts.append(f"Resolution: {aspect_str}")
-    if cfg is not None:
-        slot_parts.append(f"CFG: {cfg}")
-    if effective_slots["reference_slots"]:
-        ref_desc = ", ".join(
-            f"{s['label']}({'loaded' if s['has_image'] else 'empty'})" for s in effective_slots["reference_slots"]
-        )
-        slot_parts.append(f"Reference slots: {ref_desc}")
-    workflow_slots_text = "; ".join(slot_parts)
-
-    json_schema_text = ""
-    if effective_slots["json_schema"] is not None:
-        json_schema_text = json.dumps(effective_slots["json_schema"], ensure_ascii=False, indent=2)
-
-    # Compact {{workflow_context}} (~150-350 tokens)
-    ctx_lines = [
-        f"Workflow: {wf_title} ({wf_key}) | Modality: {modality} | Dialect: {dialect}",
-        f"Slots: {workflow_slots_text}",
-    ]
-    if workflow_models_text:
-        ctx_lines.append(workflow_models_text)
-    if lora_triggers_text:
-        ctx_lines.append(f"LoRA triggers/notes: {lora_triggers_text}")
-    if fixed_prompts_text:
-        ctx_lines.append(f"Active fixed prompts (already auto-applied, avoid repeating):\n{fixed_prompts_text}")
-    archetype = _base_model_archetype_guidance(" ".join([wf_key, model_id, wf_title, *all_model_names]))
-    ctx_lines.append(f"Model guidance: {archetype}")
-    if json_schema_text:
-        ctx_lines.append(f"Required JSON schema:\n{json_schema_text}")
-    if wf_notes:
-        ctx_lines.append(f"Workflow custom notes: {wf_notes}")
-
-    template = _resolve_workflow_graph(workflow)
-    raw_json_text = _compact_raw_json(template if template else None)
-
+    effective_slots = compute_effective_slots(None, snap)
     return {
-        "workflow_id": workflow["id"],
-        "workflow_key": wf_key,
-        "workflow_version": wf_ver,
-        "workflow_title": wf_title,
-        "dialect": dialect,
-        "dialect_guide": d_guide,
+        "workflow_id": workflow_id,
+        "workflow_key": "",
+        "workflow_version": "",
+        "workflow_title": "",
+        "dialect": "natural",
+        "dialect_guide": dialect_guide_text("natural"),
         "effective_slots": effective_slots,
-        "workflow_context": "\n".join(ctx_lines),
-        "workflow_models": workflow_models_text,
-        "workflow_slots": workflow_slots_text,
-        "workflow_notes": wf_notes,
-        "workflow_raw_json": raw_json_text,
-        "lora_triggers": lora_triggers_text,
-        "fixed_prompts": fixed_prompts_text,
-        "json_schema": json_schema_text,
+        "workflow_context": "No specific ComfyUI workflow bound; generate clear, high-quality prompts.",
+        "workflow_models": "",
+        "workflow_slots": "Positive prompt slot only.",
+        "workflow_notes": "",
+        "workflow_raw_json": "",
+        "lora_triggers": "",
+        "fixed_prompts": "",
+        "json_schema": "",
     }

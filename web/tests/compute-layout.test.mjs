@@ -27,7 +27,7 @@ test('ComputePage uses compact KPI strip, 3 lazy-mounted sub-tabs, and puts tele
 
   assert.match(app, /subTab=\{computeSubTab\}/);
   assert.match(app, /onSubTabChange=\{setComputeSubTab\}/);
-  assert.match(app, /setComputeSubTab\('guard'\)/);
+  assert.match(app, /setComputeSubTab\([^)]*'guard'/);
   assert.match(app, /setComputeSubTab\('instances'\)/);
 
   assert.match(gpuCss, /\.computeKpiStrip\s*\{[\s\S]*repeat\(3,\s*minmax\(0,\s*1fr\)\)/);

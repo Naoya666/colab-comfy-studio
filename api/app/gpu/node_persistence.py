@@ -1042,7 +1042,8 @@ def _extract_plugin_archive(archive: Path, target_dir: Path, *, allow_pigz: bool
         for member in members:
             member.mode &= 0o777
             member.uid = member.gid = 0
-        source.extractall(target_dir, members=members, filter='data')
+        _tar_kwargs = {'filter': 'data'} if hasattr(tarfile, 'data_filter') else {}
+        source.extractall(target_dir, members=members, **_tar_kwargs)
 
 
 def _restore_git_bundle(node: Path, item: dict) -> None:
@@ -1851,7 +1852,8 @@ def _safe_extract_env_archive(archive: Path, stage_dir: Path) -> None:
 
     def _extract_one(tar: tarfile.TarFile, member: tarfile.TarInfo) -> None:
         check_member(member)
-        tar.extract(member, stage_dir, set_attrs=not member.issym(), filter='data')
+        _tar_kwargs = {'filter': 'data'} if hasattr(tarfile, 'data_filter') else {}
+        tar.extract(member, stage_dir, set_attrs=not member.issym(), **_tar_kwargs)
 
     if shutil.which('pigz'):
         proc = subprocess.Popen(['pigz', '-dc', str(archive)], stdout=subprocess.PIPE, stderr=subprocess.PIPE)

@@ -12,12 +12,12 @@ from app.gpu.account_selection import (
     STRATEGY_MAX_BALANCE,
     STRATEGY_ROUND_ROBIN,
     STRATEGY_SMART,
+    normalize_strategy,
 )
 from app.gpu.accounts import AccountService
-from app.gpu.instances import POOL_CREATION, InstanceService
+from app.gpu.instances import POOL_NATIVE, POOL_REVERSE, InstanceService
 from app.gpu.model_transfer_colab import _select_colab_account
 from app.gpu.repository import Repository
-from app.job_schemas import Policy, normalize_policy
 
 L4 = {"variant": "VARIANT_GPU", "accelerator": "L4", "shape": "SHAPE_STANDARD"}
 A100 = {"variant": "VARIANT_GPU", "accelerator": "A100", "shape": "SHAPE_STANDARD"}
@@ -52,7 +52,7 @@ def _add_account(repo: Repository, owner: str, aid: str, alias: str, balance: fl
     return row
 
 
-def _add_active_instance(repo: Repository, owner: str, aid: str, inst_id: str, *, pool: str = POOL_CREATION, state: str = "busy"):
+def _add_active_instance(repo: Repository, owner: str, aid: str, inst_id: str, *, pool: str = POOL_REVERSE, state: str = "busy"):
     return repo.create(
         "instances",
         owner,
@@ -70,7 +70,7 @@ def _add_active_instance(repo: Repository, owner: str, aid: str, inst_id: str, *
     )
 
 
-def _job(owner: str, job_id: str, strategy: str, *, reuse_action: str = "new", pool: str = POOL_CREATION, **extra):
+def _job(owner: str, job_id: str, strategy: str, *, reuse_action: str = "new", pool: str = POOL_REVERSE, **extra):
     return {
         "id": job_id,
         "owner_id": owner,
@@ -111,12 +111,11 @@ def test_reserved_account_aliases_rejected_on_create_and_rename(env):
         assert exc.value.status == 422
 
 
-def test_policy_schema_accepts_all_four_strategies_and_rejects_invalid():
+def test_normalize_strategy_accepts_all_four_strategies_and_rejects_invalid():
     for strat in (STRATEGY_SMART, STRATEGY_ROUND_ROBIN, STRATEGY_MAX_BALANCE, STRATEGY_IDLE_FIRST):
-        p = normalize_policy({"provider": "colab", "account_id": None, "account_selection_strategy": strat})
-        assert p["account_selection_strategy"] == strat
-    with pytest.raises(Exception):
-        Policy.model_validate({"provider": "colab", "account_selection_strategy": "invalid_mode"})
+        assert normalize_strategy(strat) == strat
+    with pytest.raises(ValueError):
+        normalize_strategy("invalid_mode")
 
 
 def test_smart_strategy_prefers_idle_highest_balance_then_fewest_active_highest_balance(env):
@@ -163,7 +162,7 @@ def test_max_balance_strictly_locks_single_highest_balance_account_even_when_bus
         {
             "account_id": "acc-low",
             "provider": "colab",
-            "instance_pool": POOL_CREATION,
+            "instance_pool": POOL_REVERSE,
             "state": "retained_idle",
             "lease_id": lease_low["id"],
             "current_job_id": None,
@@ -176,23 +175,6 @@ def test_max_balance_strictly_locks_single_highest_balance_account_even_when_bus
     )
 
     service = InstanceService(repo, clock=lambda: 200.0)
-
-    # Preview with max_balance must NOT offer acc-low's idle instance (only acc-high participates).
-    preview = service.preview_creation_reuse(
-        owner,
-        project_id="proj-1",
-        provider="colab",
-        manifest={"compute_spec": L4},
-        creation_fingerprint=None,
-        selected_spec=L4,
-        account_id=None,
-        account_selection_strategy=STRATEGY_MAX_BALANCE,
-        instance_id=None,
-        lifecycle="smart",
-        retain_idle_minutes=15,
-    )
-    assert preview["target_instance"] is not None
-    assert preview["target_instance"]["account_id"] == "acc-high"
 
     # Allocating with max_balance strictly picks acc-high even though acc-high is busy and acc-low is idle.
     allocated = service.allocate(_job(owner, "j-max-1", STRATEGY_MAX_BALANCE, reuse_action="auto"))
@@ -327,12 +309,12 @@ def test_recovery_account_selection_respects_strategy(env):
     with store.db_lock(), store.Session() as session:
         # max_balance must never replace with another account
         assert recovery._select_recovery_account(
-            repo, session, owner, "acc-dead", True, POOL_CREATION, 500.0, strategy=STRATEGY_MAX_BALANCE
+            repo, session, owner, "acc-dead", True, POOL_NATIVE, 500.0, strategy=STRATEGY_MAX_BALANCE
         ) is None
 
         # smart picks highest-balance idle replacement (acc-b)
         picked = recovery._select_recovery_account(
-            repo, session, owner, "acc-dead", True, POOL_CREATION, 500.0, strategy=STRATEGY_SMART
+            repo, session, owner, "acc-dead", True, POOL_NATIVE, 500.0, strategy=STRATEGY_SMART
         )
         assert picked is not None
         assert picked["account_id"] == "acc-b"
@@ -425,7 +407,7 @@ def _attach_idle_lease(repo: Repository, owner: str, inst_id: str, aid: str, *, 
     )
 
 
-def test_inspect_creation_api_admission_respects_max_balance(env):
+def test_explicit_instance_id_overrides_max_balance_narrowing_in_allocate(env):
     _store, repo, owner = env
     _add_account(repo, owner, "acc-high", "高余额", balance=200.0)
     _add_account(repo, owner, "acc-low", "低余额", balance=50.0)
@@ -433,52 +415,7 @@ def test_inspect_creation_api_admission_respects_max_balance(env):
     _attach_idle_lease(repo, owner, "inst-low", "acc-low")
 
     service = InstanceService(repo, clock=lambda: 1000.0)
-    smart_job = {
-        **_job(owner, "j-capi-smart", STRATEGY_SMART),
-        "auto_select_account": True,
-        "requested_account_id": None,
-        "creation_fingerprint": "fp-1",
-    }
-    assert service.inspect_creation_api_admission(smart_job, [])["status"] == "compatible_instance"
-
-    max_job = {
-        **_job(owner, "j-capi-max", STRATEGY_MAX_BALANCE),
-        "auto_select_account": True,
-        "requested_account_id": None,
-        "creation_fingerprint": "fp-1",
-    }
-    # Under max_balance, active instance on acc-low (50 CU) must NOT satisfy admission targeting acc-high (200 CU).
-    res = service.inspect_creation_api_admission(max_job, [])
-    assert res["status"] == "empty"
-
-
-def test_explicit_instance_id_overrides_max_balance_narrowing_in_preview_and_allocate(env):
-    _store, repo, owner = env
-    _add_account(repo, owner, "acc-high", "高余额", balance=200.0)
-    _add_account(repo, owner, "acc-low", "低余额", balance=50.0)
-    _add_active_instance(repo, owner, "acc-low", "inst-low", state="retained_idle")
-    _attach_idle_lease(repo, owner, "inst-low", "acc-low")
-
-    service = InstanceService(repo, clock=lambda: 1000.0)
-    preview = service.preview_creation_reuse(
-        owner,
-        project_id="proj-1",
-        provider="colab",
-        manifest={"requirements": {}},
-        creation_fingerprint="fp-1",
-        selected_spec=L4,
-        account_id=None,
-        account_selection_strategy=STRATEGY_MAX_BALANCE,
-        instance_id="inst-low",
-        lifecycle="save",
-        retain_idle_minutes=0,
-    )
-    assert preview["decision"] == "confirm_shorten"
-    assert preview["force_confirm"] is True
-    assert preview["target_instance"]["instance_id"] == "inst-low"
-    assert preview["shortens_lifetime"] is True
-
-    # Allocation with explicit requested_instance_id must also bypass max_balance account narrowing.
+    # Allocation with explicit requested_instance_id must bypass max_balance account narrowing.
     job = {
         **_job(owner, "j-explicit-inst", STRATEGY_MAX_BALANCE),
         "creation_fingerprint": "fp-1",
@@ -515,7 +452,7 @@ def test_recovery_account_selection_enforces_project_scope(env):
             owner,
             "acc-dead",
             True,
-            POOL_CREATION,
+            POOL_NATIVE,
             500.0,
             strategy=STRATEGY_SMART,
             project_id="proj-target",

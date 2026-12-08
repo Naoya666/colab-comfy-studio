@@ -6,10 +6,8 @@ import { build } from 'esbuild';
 const bundled = await build({
   stdin: {
     contents: `
-      export { activationSmokeParams, missingActivationInputs } from './src/lib/activation-resume.ts';
       export { selectActivationProjectId, projectOptionLabel } from './src/lib/project-label.ts';
       export { resolveInstanceSubmission } from './src/lib/instance-submission.ts';
-      export { mergeWorkflowDraft } from './src/lib/workflow-draft.ts';
       export { workflowTitle, workflowUsage } from './src/lib/workflow-copy.ts';
       export { formatDuration, timingRows } from './src/lib/job-history.ts';
       export { taskStatusNote } from './src/lib/job-detail-copy.ts';
@@ -25,12 +23,9 @@ const bundled = await build({
   logLevel: 'silent',
 });
 const {
-  activationSmokeParams,
-  missingActivationInputs,
   selectActivationProjectId,
   projectOptionLabel,
   resolveInstanceSubmission,
-  mergeWorkflowDraft,
   workflowTitle,
   workflowUsage,
   formatDuration,
@@ -38,31 +33,7 @@ const {
   taskStatusNote,
 } = await import('data:text/javascript;base64,' + Buffer.from(bundled.outputFiles[0].text).toString('base64'));
 
-const imageWorkflow = {
-  parameters: {
-    first_frame: { type: 'image', label: '首帧图', required: true },
-    last_frame: { type: 'image', label: '尾帧图', required: false },
-    prompt: { type: 'string', label: '提示词', default: 'hello' },
-    width: { type: 'integer', default: 480, min: 256, max: 1088, step: 32 },
-    height: { type: 'integer', default: 864, min: 256, max: 1088, step: 32 },
-  },
-};
-
-const imageInputs = [
-  { key: 'first_frame', label: '首帧图', type: 'image', required: true },
-  { key: 'last_frame', label: '尾帧图', type: 'image', required: false },
-];
-
-test('activation smoke keeps required images and does not invent empty ones', () => {
-  assert.deepEqual(missingActivationInputs(imageInputs, {}), ['首帧图']);
-  assert.deepEqual(missingActivationInputs(imageInputs, { first_frame: 'asset-1' }), []);
-  assert.deepEqual(activationSmokeParams(imageInputs, { first_frame: 'asset-1', last_frame: '' }), {
-    params: { first_frame: 'asset-1' },
-    assetIds: ['asset-1'],
-  });
-});
-
-test('activation uses the selected project instead of the first or a mock project', () => {
+test('project selection keeps the selected project instead of the first or a mock project', () => {
   const projects = [
     { id: 'mock-a', title: '回归验收（MOCK）' },
     { id: 'colab', title: 'colab' },
@@ -99,26 +70,6 @@ test('a released machine blocks submission and keeps the selected account', () =
   assert.equal(reusable.ok, true);
   assert.equal(reusable.allocation, 'existing');
   assert.equal(reusable.instanceId, 'live');
-});
-
-test('workflow switch keeps each draft and does not wipe a shared prompt for an incompatible size', () => {
-  const krea = {
-    parameters: {
-      prompt: { type: 'string', default: '默认提示' },
-      width: { type: 'integer', default: 832, min: 256, max: 2048, step: 16 },
-      height: { type: 'integer', default: 1248, min: 256, max: 2048, step: 16 },
-    },
-  };
-  const current = { prompt: 'a quiet garden', width: 832, height: 1248 };
-  const firstVisit = mergeWorkflowDraft(imageWorkflow, null, { prompt: current.prompt, width: current.width, height: current.height });
-  assert.equal(firstVisit.prompt, 'a quiet garden');
-  assert.equal(firstVisit.width, imageWorkflow.parameters.width.default);
-  assert.equal(firstVisit.height, imageWorkflow.parameters.height.default);
-
-  const restored = mergeWorkflowDraft(krea, current, { prompt: '别的工作流提示', width: 480, height: 864 });
-  assert.equal(restored.prompt, 'a quiet garden');
-  assert.equal(restored.width, 832);
-  assert.equal(restored.height, 1248);
 });
 
 test('workflow names stay readable while the stable key remains available', () => {

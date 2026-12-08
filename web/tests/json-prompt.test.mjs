@@ -8,7 +8,6 @@ const bundled = await build({
     contents: `
       export * from './src/lib/json-prompt.ts';
       export * from './src/lib/fixed-prompts.ts';
-      export * from './src/lib/workflow-draft.ts';
       export * from './src/lib/gallery-search.ts';
       export * from './src/lib/job-detail-copy.ts';
     `,
@@ -171,28 +170,6 @@ test('toggleTriggerWordInJson injects and removes trigger words in array and str
   let strJson = '{"summary":{"caption":"quiet garden"}}';
   strJson = mod.toggleTriggerWordInJson(strJson, 'soft_glow', 'summary.caption', 'string', 'comma');
   assert.equal(JSON.parse(strJson).summary.caption, 'quiet garden, soft_glow');
-});
-
-test('workflow-draft isolates JSON prompts from plain-text prompts across workflow switches', () => {
-  const jsonManifest = { parameters: { prompt: mossSpec, width: { type: 'integer', default: 1024, min: 512, max: 1536, step: 16 }, height: { type: 'integer', default: 1024, min: 512, max: 1536, step: 16 } } };
-  const textManifest = { parameters: { prompt: { type: 'string', default: 'plain default' }, width: { type: 'integer', default: 1024, min: 512, max: 1536, step: 16 }, height: { type: 'integer', default: 1024, min: 512, max: 1536, step: 16 } } };
-
-  // Plain text -> JSON workflow: does NOT overwrite JSON default with plain text
-  const carriedText = mod.carriedDraft({ prompt: 'a cat on roof', width: 768, height: 1024 }, textManifest);
-  assert.equal(carriedText.isJsonPrompt, false);
-  const intoJson = mod.mergeWorkflowDraft(jsonManifest, null, carriedText);
-  assert.equal(intoJson.prompt, mossSpec.default);
-  assert.equal(intoJson.width, 768);
-
-  // JSON -> plain text workflow: does NOT carry raw JSON into plain text box
-  const carriedJson = mod.carriedDraft({ prompt: '{"summary":{"caption":"moon"}}', width: 832, height: 1248 }, jsonManifest);
-  assert.equal(carriedJson.isJsonPrompt, true);
-  const intoText = mod.mergeWorkflowDraft(textManifest, null, carriedJson);
-  assert.equal(intoText.prompt, 'plain default');
-
-  // JSON -> JSON workflow: carries JSON prompt cleanly
-  const intoJson2 = mod.mergeWorkflowDraft(jsonManifest, null, carriedJson);
-  assert.equal(intoJson2.prompt, '{"summary":{"caption":"moon"}}');
 });
 
 test('galleryPromptPreview & paramRows format JSON prompts nicely', () => {

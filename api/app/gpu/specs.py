@@ -9,7 +9,9 @@ from collections.abc import Iterable, Mapping, Sequence
 from typing import Literal
 
 from .colab import _HIGH_MEM_ONLY_ACCELERATORS, ColabError, GoogleColabProvider
-from .manifest import digest
+from .hashing import digest
+
+CPU_TRANSFER_SPEC_KEY = {"variant": "VARIANT_CPU", "accelerator": "NONE", "shape": "SHAPE_STANDARD"}
 
 DEFAULT_GPU_SPEC_ORDER: list[dict[str, str]] = [
     {"variant": "VARIANT_GPU", "accelerator": "T4", "shape": "SHAPE_STANDARD"},
@@ -358,3 +360,43 @@ def compatibility_signature(
             "workflow_version": workflow_version,
         }
     )
+
+
+def _instance_spec_key(data: Mapping | None) -> dict[str, str] | None:
+    if not isinstance(data, Mapping):
+        return None
+    raw = data.get("runtime_spec_reported") or data.get("runtime_spec_requested")
+    if not isinstance(raw, Mapping):
+        return None
+    inner = raw.get("key") if isinstance(raw.get("key"), Mapping) else raw
+    if not isinstance(inner, Mapping):
+        return None
+    try:
+        return spec_key(dict(inner))
+    except ValueError:
+        if all(k in inner for k in ("variant", "accelerator", "shape")):
+            return {k: str(inner[k]) for k in ("variant", "accelerator", "shape")}
+        return None
+
+
+def _is_gpu_instance(data: Mapping | None) -> bool:
+    if not isinstance(data, Mapping):
+        return False
+    spec = _instance_spec_key(data)
+    if spec is not None:
+        return spec.get("variant") in {"GPU", "VARIANT_GPU"}
+    if data.get("provider") == "mock":
+        return True
+    return False
+
+
+def _vm_allocated_at(inst: Mapping, lease: Mapping | None = None) -> float | None:
+    for candidate in (
+        inst.get("vm_allocated_at"),
+        (lease or {}).get("vm_allocated_at"),
+        (lease or {}).get("create_started"),
+        inst.get("allocation_requested_at"),
+    ):
+        if isinstance(candidate, (int, float)) and not isinstance(candidate, bool) and float(candidate) > 0:
+            return float(candidate)
+    return None
