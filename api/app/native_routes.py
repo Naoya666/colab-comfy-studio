@@ -798,6 +798,29 @@ def _load_status_snapshot(repo, owner_id: str):
     )
 
 
+def _extract_probe_error(response) -> tuple[str | None, str | None]:
+    if not isinstance(response, httpx.Response):
+        return None, None
+    try:
+        payload = response.json()
+    except (ValueError, TypeError):
+        payload = None
+    if isinstance(payload, dict):
+        code = payload.get("error_code")
+        message = payload.get("error_message")
+        nested = payload.get("error")
+        if isinstance(nested, dict):
+            code = code or nested.get("code")
+            message = message or nested.get("message")
+        if isinstance(code, str) and code.strip() and isinstance(message, str) and message.strip():
+            return code.strip(), message.strip()
+        if isinstance(message, str) and message.strip():
+            return "NATIVE_TUNNEL_UNREACHABLE", message.strip()
+    if response.status_code >= 400:
+        return "NATIVE_TUNNEL_UNREACHABLE", f"原生实例仍在运行，但连接通道暂时不可达（HTTP {response.status_code}）"
+    return None, None
+
+
 @router.get("/status")
 async def status(request: Request, user=Depends(current_user)):
     repo = request.app.state.repo
@@ -821,6 +844,8 @@ async def status(request: Request, user=Depends(current_user)):
                      and instance.get("remote_delete_source") == RUNTIME_MISSING)
     ready = False
     disk = {}
+    tunnel_error_code: str | None = None
+    tunnel_error: str | None = None
     if probe_backend:
         try:
             url, headers = await native.backend_async(repo, user["id"], lease, request.app)
@@ -839,6 +864,9 @@ async def status(request: Request, user=Depends(current_user)):
                         state = metrics_res.json()
                         if native.resolve_lease_connection_mode(lease) == native.SSH:
                             ready = state.get("lease_id") == lease["id"]
+                            if not ready:
+                                tunnel_error_code = "NATIVE_SSH_LEASE_MISMATCH"
+                                tunnel_error = "ComfyUI 运行时租约校验失败"
                         disk = {
                             k: state[k]
                             for k in ("disk_free_bytes", "disk_total_bytes", "disk_used_bytes", "vfs_cache_bytes")
@@ -846,11 +874,26 @@ async def status(request: Request, user=Depends(current_user)):
                         }
                         if "disk_used_bytes" not in disk and "disk_total_bytes" in disk and "disk_free_bytes" in disk:
                             disk["disk_used_bytes"] = max(0, disk["disk_total_bytes"] - disk["disk_free_bytes"])
+                    if not ready and not tunnel_error:
+                        for candidate in (metrics_res, stats_res):
+                            err_code, err_msg = _extract_probe_error(candidate)
+                            if err_msg:
+                                tunnel_error_code, tunnel_error = err_code, err_msg
+                                break
                 else:
                     response = await client.get(url + "/system_stats", headers=headers, timeout=8)
                     ready = response.status_code == 200 and isinstance(response.json().get("system"), dict)
-        except (httpx.HTTPError, ValueError, AttributeError, APIError):
-            pass
+                    if not ready:
+                        tunnel_error_code, tunnel_error = _extract_probe_error(response)
+        except APIError as exc:
+            tunnel_error_code = exc.code
+            tunnel_error = exc.message
+        except (httpx.HTTPError, ValueError, AttributeError):
+            tunnel_error_code = "NATIVE_TUNNEL_UNREACHABLE"
+            tunnel_error = "原生实例仍在运行，但连接通道暂时不可达"
+        if not ready and not tunnel_error:
+            tunnel_error_code = tunnel_error_code or "NATIVE_TUNNEL_UNREACHABLE"
+            tunnel_error = "原生实例仍在运行，但连接通道暂时不可达"
     timing_details = job_timing_details(job, job_events, now=now) if job else {}
     timings = {
         name: value["seconds"]
@@ -877,6 +920,13 @@ async def status(request: Request, user=Depends(current_user)):
     )
     resolved_state = "stopped" if transferred_out else (job["state"] if job else "stopped")
     resolved_ready = False if (transferred_out or standby_instance is not None) else ready
+    active_tunnel_error_code = tunnel_error_code if (probe_backend and not resolved_ready) else None
+    active_tunnel_error = tunnel_error if (probe_backend and not resolved_ready) else None
+    resolved_error_code = (job or {}).get("error_code") or active_tunnel_error_code
+    resolved_error = (
+        RUNTIME_MISSING_MESSAGE if reclaimed
+        else ((job or {}).get("error_message") or active_tunnel_error)
+    )
     ssh_eligibility = (
         (await asyncio.to_thread(native_config._prerequisites, repo, user["id"]))["native_ssh_account_eligibility"]
         if ncfg.connection_mode == native.SSH else None
@@ -913,8 +963,10 @@ async def status(request: Request, user=Depends(current_user)):
                "standby_instance": standby_instance,
                "transferring_in": transferring_in,
                "reason": RUNTIME_MISSING if reclaimed else None,
-               "error_code": (job or {}).get("error_code"),
-               "error": RUNTIME_MISSING_MESSAGE if reclaimed else (job or {}).get("error_message"),
+               "error_code": resolved_error_code,
+               "error": resolved_error,
+               "tunnel_error_code": active_tunnel_error_code,
+               "tunnel_error": active_tunnel_error,
                "events": [{"message": e.get("message"), "state": e.get("state"), "created_at": e.get("created_at")}
                           for e in job_events[:30]]}, request)
 

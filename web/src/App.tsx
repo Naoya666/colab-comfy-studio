@@ -2407,6 +2407,7 @@ export default function App() {
             instances={instances}
             desktop={desktop}
             onOpenSettings={() => { setSettingsSection('accounts'); navigate('设置'); }}
+            onOpenCompute={() => { setComputeSubTab('instances'); navigate('算力'); }}
             onFocusTransfer={jumpToTransfer}
           />
         )}

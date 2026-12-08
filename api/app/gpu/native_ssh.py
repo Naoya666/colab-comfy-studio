@@ -31,6 +31,8 @@ STALE = NativeProbe("terminal_error", "NATIVE_SSH_SESSION_CHANGED", "原生 SSH 
 MISSING = NativeProbe("terminal_error", "NATIVE_SSH_HOSTKEY_MISSING", "Colab 未返回 SSH 主机公钥", 503)
 MISMATCH = NativeProbe("terminal_error", "NATIVE_SSH_HOSTKEY_MISMATCH", "Colab SSH 主机公钥校验失败", 503)
 TIMEOUT = NativeProbe("terminal_error", "NATIVE_SSH_START_TIMEOUT", "原生 SSH 启动超时", 503)
+READY_TERMINAL_RETRY_COOLDOWN_SECONDS = 45.0
+READY_RETRYABLE_TERMINAL_CODES = frozenset({"NATIVE_SSH_UNSUPPORTED", "NATIVE_SSH_FORBIDDEN"})
 
 
 def supported():
@@ -137,6 +139,7 @@ class SshTunnelAttemptState:
     task: asyncio.Task
     result: NativeProbe | None = None
     reported: bool = False
+    completed_at: float | None = None
 
 
 class ColabSshTunnelManager:
@@ -183,7 +186,17 @@ class ColabSshTunnelManager:
                     await self._close(old)
             state = self.attempts.get(ref)
             if state and state.task.done() and state.result:
-                if state.result.status == "terminal_error" or not state.reported:
+                if state.result.status == "terminal_error":
+                    can_retry_ready = (
+                        bool(lease.get("native_ready"))
+                        and state.result.error_code in READY_RETRYABLE_TERMINAL_CODES
+                        and state.completed_at is not None
+                        and (time.monotonic() - state.completed_at) >= READY_TERMINAL_RETRY_COOLDOWN_SECONDS
+                    )
+                    if not can_retry_ready:
+                        state.reported = True
+                        return state.result, None
+                elif not state.reported:
                     state.reported = True
                     return state.result, None
             if not state or state.task.done():
@@ -250,6 +263,7 @@ class ColabSshTunnelManager:
             state = self.attempts.get(ref)
             if state and state.task is asyncio.current_task():
                 state.result = result
+                state.completed_at = time.monotonic()
             if entry and self.entries.get(ref) is not entry:
                 await self._dispose(entry)
         return result, None

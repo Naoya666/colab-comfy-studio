@@ -59,7 +59,7 @@ import type { GpuAccount, GpuInstance } from '../components/AccountDirectory';
 import { formatInstanceTime } from '../lib/instance-time';
 import type { TimingDetail } from '../lib/job-history';
 import { submitNativeHandoff } from '../lib/native-handoff';
-import { jobStateLabel } from '../lib/job-stage-rows';
+import { deriveNativeSessionViewState } from '../lib/native-session-state';
 import {
   buildNativeRestartStages,
   buildNativeStartupStages,
@@ -164,6 +164,8 @@ type NativeStatus = {
   instance_id?: string;
   job_id?: string | null;
   error?: string;
+  tunnel_error?: string | null;
+  tunnel_error_code?: string | null;
   timeouts: { defaults: Timeouts };
   model_storage_defaults: ModelStorage;
   model_storage?: ModelStorage;
@@ -303,13 +305,14 @@ const NativeStageTimelines = memo(function NativeStageTimelines({
     : null;
 });
 
-export function NativeComfyPage({ usage, accounts, accountsLoaded, instances, desktop, onOpenSettings, onFocusTransfer }: {
+export function NativeComfyPage({ usage, accounts, accountsLoaded, instances, desktop, onOpenSettings, onOpenCompute, onFocusTransfer }: {
   usage: GpuUsage | null;
   accounts: GpuAccount[];
   accountsLoaded: boolean;
   instances: GpuInstance[];
   desktop: boolean;
   onOpenSettings?: () => void;
+  onOpenCompute?: () => void;
   onFocusTransfer?: (target: TransferFocusTarget) => void;
 }) {
   const initialPrefs = useMemo(() => loadNativePrefs(), []);
@@ -692,20 +695,25 @@ export function NativeComfyPage({ usage, accounts, accountsLoaded, instances, de
   const queuePending = telemetry?.queue_pending ?? 0;
   const hasActiveSession = Boolean(scheduledSession || instance);
   const showResourceCard = Boolean(status?.ready && !restartInProgress);
-  const sessionStatusLabel = scheduledSession?.draining
-    ? '排空中'
-    : restartInProgress
-      ? '重启中'
-      : status?.ready
-        ? '服务就绪'
-        : startupPending
-          ? '启动中'
-          : jobStateLabel(status?.state || '');
-  const sessionStatusTone: 'normal' | 'live' | 'warn' = scheduledSession?.draining
-    ? 'warn'
-    : status?.ready && !restartInProgress
-      ? 'live'
-      : 'normal';
+  const {
+    sessionDegraded,
+    showSessionPanel,
+    sessionStatusLabel,
+    sessionStatusTone,
+    activityStatusLabel,
+    degradedDetail,
+  } = deriveNativeSessionViewState({
+    status,
+    restartInProgress,
+    hasRestartRecord: Boolean(restart),
+    startupPending,
+    pendingStart,
+    draining: Boolean(scheduledSession?.draining),
+    restartPhaseLabel: restart && !['failed', 'succeeded'].includes(restart.phase)
+      ? restartMessages[restart.phase]
+      : restartMessages.checking,
+    restartSucceededLabel: restart?.phase === 'succeeded' ? restartMessages.succeeded : null,
+  });
 
   async function handleCancelRecovery() {
     if (!recoveryPlan?.plan_id || cancellingRecovery) return;
@@ -906,7 +914,7 @@ export function NativeComfyPage({ usage, accounts, accountsLoaded, instances, de
         </div>
       </div>
     )}
-    {!status?.ready && !startupPending && !restartInProgress && !recoveryInProgress && !recoveryRestoringModels && !allocationRetryActive && !standbyInstance && !transferringIn && transferableCandidates.length > 0 && onFocusTransfer && (
+    {!status?.ready && !sessionDegraded && !startupPending && !restartInProgress && !recoveryInProgress && !recoveryRestoringModels && !allocationRetryActive && !standbyInstance && !transferringIn && transferableCandidates.length > 0 && onFocusTransfer && (
       <div className={styles.recoveryBannerMuted} role="status" aria-label="其他域可转移 GPU 提示">
         <div className={styles.recoveryBannerBody}>
           <strong>
@@ -1074,9 +1082,9 @@ export function NativeComfyPage({ usage, accounts, accountsLoaded, instances, de
     )}
     <div className={styles.nativeColumns}>
       <div className={styles.nativeControls}>
-        {desktop && <h2>{status?.ready || restartInProgress ? '当前会话' : '会话配置'}</h2>}
+        {desktop && <h2>{showSessionPanel ? '当前会话' : '会话配置'}</h2>}
         {effective && !showResourceCard && <div className="status">
-          <p>{status?.ready ? '当前模型存储' : '本次启动配置'} · {isDriveMount ? 'Drive 挂载模式' : '本地模式'}</p>
+          <p>{status?.ready || sessionDegraded ? '当前模型存储' : '本次启动配置'} · {isDriveMount ? 'Drive 挂载模式' : '本地模式'}</p>
           {isDriveMount && status?.model_storage_known === false &&
             <p>旧会话未记录实际 VFS 参数。重新启动后可查看。</p>}
           {isDriveMount && status?.model_storage_known !== false &&
@@ -1202,7 +1210,39 @@ export function NativeComfyPage({ usage, accounts, accountsLoaded, instances, de
             )}
           </div>
         )}
-        {(status?.ready || restartInProgress || (status?.instance_id && restart)) ? <>
+        {showSessionPanel ? <>
+          {sessionDegraded && (
+            <div className={styles.recoveryBanner} data-tone="warn" role="alert" aria-label="原生连接通道异常提示">
+              <div className={styles.recoveryBannerBody}>
+                <div className={styles.recoveryBannerTitle}>
+                  <strong>原生实例仍在运行，但连接通道异常</strong>
+                </div>
+                <p className="muted small">{degradedDetail}</p>
+                <p className="muted small">
+                  系统会保留实例并按冷却间隔自动重试连接；若不再继续使用或需立即止损，可在下方停止当前原生实例，或前往算力中心处理。
+                </p>
+              </div>
+              <div className="actions">
+                <button
+                  type="button"
+                  className="button secondary"
+                  onClick={() => refreshStatusNow()}
+                >
+                  <RefreshCw size={14} aria-hidden />
+                  重新检测连接
+                </button>
+                {onOpenCompute && (
+                  <button
+                    type="button"
+                    className="button secondary"
+                    onClick={() => onOpenCompute()}
+                  >
+                    前往算力中心
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
           <div className="actions">
             {webUiReady ? (
               <button className="button" disabled={!status?.ready || restartInProgress || entering}
@@ -1380,17 +1420,13 @@ export function NativeComfyPage({ usage, accounts, accountsLoaded, instances, de
         <div className={styles.activityStatusRow}>
           <p className={styles.activityStatusText} role="status">
             {(startupPending || restartInProgress) && <Loader2 size={14} className={styles.spin} aria-hidden />}
-            <span>{restartInProgress
-              ? (restart && !['failed', 'succeeded'].includes(restart.phase) ? restartMessages[restart.phase] : restartMessages.checking)
-              : status?.ready && restart?.phase === 'succeeded' ? restartMessages.succeeded
-              : status?.ready ? '服务就绪' : pendingStart ? '启动请求已提交' : !status ? '正在读取会话状态…'
-              : status.state === 'stopped' ? '当前没有原生会话' : `当前状态：${jobStateLabel(status.state)}`}</span>
+            <span>{activityStatusLabel}</span>
           </p>
           {status?.gpu_reported && (!desktop || !instance) && (
             <span className={styles.activityGpuTag} title="实测 GPU 型号">{status.gpu_reported}</span>
           )}
         </div>
-        {(error || restartError || status?.error) &&
+        {(error || restartError || (!sessionDegraded && status?.error)) &&
           <p className="status error" role="alert">{error || restartError || status?.error}</p>}
         {allocationRetryActive && allocationRetry && (() => {
           const phase = allocationRetry.phase || '';

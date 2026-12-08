@@ -408,3 +408,105 @@ def test_protect_lease_releases_when_instance_already_releasing(repo, monkeypatc
     monkeypatch.setattr(native, "busy_state_for", lambda *_args, **_kwargs: ("unknown", "relay_503"))
     monkeypatch.setattr(native, "_default_busy", object())
     assert native.protect_lease(repo, lease, clock=lambda: time.time(), check_remote=False) is False
+
+
+@pytest.mark.asyncio
+async def test_ready_lease_404_retries_after_cooldown_but_startup_and_hostkey_stay_terminal(repo, monkeypatch):
+    from app.gpu import native_ssh
+    from app.gpu.native_connection import NativeProbe
+
+    key = asyncssh.generate_private_key("ssh-ed25519").export_public_key().decode().strip()
+
+    # 1. Already-ready lease: HTTP 404 is cached during cooldown, then retried once cooldown expires.
+    ready_lease = repo.create("leases", "owner", {
+        "state": "idle", "native_comfy": True, "native_connection_mode": SSH,
+        "native_bootstrap_job_id": "boot-ready", "domain_generation": 0, "native_ready": True,
+        "account_id": "acc-1", "ssh_host_pubkeys": [key],
+    })
+    ready_ref = NativeSshSessionRef.from_lease(ready_lease)
+    monkeypatch.setattr(native_ssh, "READY_TERMINAL_RETRY_COOLDOWN_SECONDS", 30.0)
+
+    clock = {"now": 1000.0}
+    monkeypatch.setattr(native_ssh.time, "monotonic", lambda: clock["now"])
+
+    class FakeEntry:
+        healthy = True
+        local_port = 18188
+        token_expires_at = time.time() + 3600
+        ws = conn = listener = None
+        pump_tasks = ()
+
+    connect_calls = []
+
+    async def fake_connect(self, ref, lease, *, force_refresh):
+        connect_calls.append(ref.lease_id)
+        if len(connect_calls) == 1:
+            return NativeProbe("terminal_error", "NATIVE_SSH_UNSUPPORTED", "此 Colab 运行时未启用 SSH，可切换 Cloudflare Tunnel", 404), None
+        return NativeProbe("ready"), FakeEntry()
+
+    manager = ColabSshTunnelManager(repo)
+    monkeypatch.setattr(ColabSshTunnelManager, "_connect", fake_connect)
+    try:
+        r1, e1 = await manager.ensure_tunnel(ready_ref)
+        assert e1 is None and r1.error_code == "NATIVE_SSH_UNSUPPORTED" and len(connect_calls) == 1
+
+        # Within cooldown: cached, no new connect attempt.
+        clock["now"] = 1015.0
+        r2, e2 = await manager.ensure_tunnel(ready_ref)
+        assert e2 is None and r2.error_code == "NATIVE_SSH_UNSUPPORTED" and len(connect_calls) == 1
+
+        # After cooldown: retries and recovers when upstream is healthy again.
+        clock["now"] = 1031.0
+        r3, e3 = await manager.ensure_tunnel(ready_ref)
+        assert r3.status == "ready" and e3 is not None and len(connect_calls) == 2
+
+        # 2. Startup (non-ready) lease: 404 stays permanently terminal even after cooldown.
+        boot_job = repo.create("jobs", "owner", {
+            "state": "running", "snapshot": {"native_comfy": True, "native_connection_mode": SSH},
+            "native_proxy_wait_started": time.time(),
+        })
+        boot_lease = repo.create("leases", "owner", {
+            "state": "active", "owner_job_id": boot_job["id"], "native_comfy": True,
+            "native_connection_mode": SSH, "native_bootstrap_job_id": boot_job["id"],
+            "domain_generation": 0, "native_ready": False, "account_id": "acc-1",
+            "ssh_host_pubkeys": [key], "deadline_epoch": time.time() + 3600,
+        })
+        repo.update("jobs", boot_job["id"], {"lease_id": boot_lease["id"]}, "owner")
+        boot_ref = NativeSshSessionRef.from_lease(boot_lease)
+
+        boot_calls = 0
+
+        async def always_404(self, ref, lease, *, force_refresh):
+            nonlocal boot_calls
+            boot_calls += 1
+            return NativeProbe("terminal_error", "NATIVE_SSH_UNSUPPORTED", "此 Colab 运行时未启用 SSH，可切换 Cloudflare Tunnel", 404), None
+
+        monkeypatch.setattr(ColabSshTunnelManager, "_connect", always_404)
+        b1, _ = await manager.ensure_tunnel(boot_ref)
+        assert b1.error_code == "NATIVE_SSH_UNSUPPORTED" and boot_calls == 1
+        clock["now"] = 2000.0
+        b2, _ = await manager.ensure_tunnel(boot_ref)
+        assert b2.error_code == "NATIVE_SSH_UNSUPPORTED" and boot_calls == 1
+
+        # 3. Security error (host key mismatch) on ready lease NEVER retries even after cooldown.
+        mismatch_lease = repo.create("leases", "owner", {
+            "state": "idle", "native_comfy": True, "native_connection_mode": SSH,
+            "native_bootstrap_job_id": "boot-mismatch", "domain_generation": 0, "native_ready": True,
+            "account_id": "acc-1", "ssh_host_pubkeys": [key],
+        })
+        mismatch_ref = NativeSshSessionRef.from_lease(mismatch_lease)
+        mismatch_calls = 0
+
+        async def always_mismatch(self, ref, lease, *, force_refresh):
+            nonlocal mismatch_calls
+            mismatch_calls += 1
+            return native_ssh.MISMATCH, None
+
+        monkeypatch.setattr(ColabSshTunnelManager, "_connect", always_mismatch)
+        m1, _ = await manager.ensure_tunnel(mismatch_ref)
+        assert m1.error_code == "NATIVE_SSH_HOSTKEY_MISMATCH" and mismatch_calls == 1
+        clock["now"] = 3000.0
+        m2, _ = await manager.ensure_tunnel(mismatch_ref)
+        assert m2.error_code == "NATIVE_SSH_HOSTKEY_MISMATCH" and mismatch_calls == 1
+    finally:
+        await manager.shutdown()

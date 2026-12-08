@@ -426,6 +426,95 @@ def test_native_status_exposes_timing_details_gpu_reported_and_event_timestamps(
     assert data["events"][0]["created_at"] == "2026-11-23T00:00:50Z"
 
 
+def test_native_status_surfaces_tunnel_errors_for_degraded_ready_session(proxy, monkeypatch):
+    from app.common import APIError
+    from app.native_routes import router
+
+    proxy.include_router(router)
+    repo = proxy.state.repo
+    repo.lease["native_ready"] = True
+    repo.lease["native_connection_mode"] = "native_ssh"
+    repo.lease["instance_id"] = "inst-degraded-1"
+    repo.lease["owner_job_id"] = "job-done-1"
+    repo.job = {
+        "id": "job-done-1",
+        "state": "completed",
+        "instance_id": "inst-degraded-1",
+        "gpu_reported": "NVIDIA A100-SXM4-40GB",
+        "snapshot": {"native_comfy": True, "native_connection_mode": "native_ssh"},
+    }
+    orig_list = repo.list
+    repo.list = lambda kind, owner=None: [repo.job] if kind == "jobs" else orig_list(kind, owner)
+
+    # Case 1: backend_async raises APIError (e.g. Native SSH manager returns cached 404 terminal_error).
+    async def fail_backend_async(*_args, **_kwargs):
+        raise APIError("NATIVE_SSH_UNSUPPORTED", "此 Colab 运行时未启用 SSH，可切换 Cloudflare Tunnel", 503)
+
+    monkeypatch.setattr(native, "backend_async", fail_backend_async)
+    with TestClient(proxy) as client:
+        res = client.get("/api/gpu/native/status", headers={"Authorization": "Bearer api-test-token"})
+    assert res.status_code == 200
+    data = res.json()["data"]
+    assert data["ready"] is False
+    assert data["instance_id"] == "inst-degraded-1"
+    assert data["state"] == "completed"
+    assert data["tunnel_error_code"] == "NATIVE_SSH_UNSUPPORTED"
+    assert data["tunnel_error"] == "此 Colab 运行时未启用 SSH，可切换 Cloudflare Tunnel"
+    assert data["error_code"] == "NATIVE_SSH_UNSUPPORTED"
+    assert data["error"] == "此 Colab 运行时未启用 SSH，可切换 Cloudflare Tunnel"
+
+    # Case 2: relay HTTP endpoint returns 503 with structured JSON error.
+    async def ok_backend_async(*_args, **_kwargs):
+        return "http://relay.invalid", {}
+
+    monkeypatch.setattr(native, "backend_async", ok_backend_async)
+    orig_async_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        httpx,
+        "AsyncClient",
+        lambda **kwargs: orig_async_client(
+            transport=httpx.MockTransport(
+                lambda _req: httpx.Response(
+                    503,
+                    json={
+                        "status": "terminal_error",
+                        "error_code": "NATIVE_SSH_UNSUPPORTED",
+                        "error_message": "此 Colab 运行时未启用 SSH，可切换 Cloudflare Tunnel",
+                    },
+                )
+            ),
+            **kwargs,
+        ),
+    )
+    with TestClient(proxy) as client:
+        res2 = client.get("/api/gpu/native/status", headers={"Authorization": "Bearer api-test-token"})
+    assert res2.status_code == 200
+    data2 = res2.json()["data"]
+    assert data2["ready"] is False
+    assert data2["tunnel_error_code"] == "NATIVE_SSH_UNSUPPORTED"
+    assert data2["tunnel_error"] == "此 Colab 运行时未启用 SSH，可切换 Cloudflare Tunnel"
+
+    # Case 3: healthy probe clears tunnel_error fields.
+    def healthy_handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path.endswith("/system_stats"):
+            return httpx.Response(200, json={"system": {"os": "posix"}})
+        return httpx.Response(200, json={"lease_id": repo.lease["id"], "busy": False})
+
+    monkeypatch.setattr(
+        httpx,
+        "AsyncClient",
+        lambda **kwargs: orig_async_client(transport=httpx.MockTransport(healthy_handler), **kwargs),
+    )
+    with TestClient(proxy) as client:
+        res3 = client.get("/api/gpu/native/status", headers={"Authorization": "Bearer api-test-token"})
+    assert res3.status_code == 200
+    data3 = res3.json()["data"]
+    assert data3["ready"] is True
+    assert data3["tunnel_error_code"] is None
+    assert data3["tunnel_error"] is None
+    assert data3["error"] is None
+
+
 def test_creation_worker_ignores_native_marker_and_uses_own_service_dir(monkeypatch, tmp_path):
     import json
 
