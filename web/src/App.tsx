@@ -1621,9 +1621,16 @@ export default function App() {
 
   async function stopCompute() {
     await action('stop', async () => {
-      await stopGpuCompute();
+      const result = await stopGpuCompute();
+      const cancelled = typeof result?.cancelled === 'number' ? result.cancelled : null;
       setConfirm(null);
-      pushToast('已发出取消任务请求；未自动释放没有任务的保留实例。', 'info');
+      if (cancelled === 0) {
+        pushToast('当前没有运行中的任务；保留中的空闲实例不会被自动关闭，如需关机请在实例列表中手动停止。', 'info');
+      } else if (cancelled !== null && cancelled > 0) {
+        pushToast(`已发出 ${cancelled} 个任务的取消请求；不会自动释放保留中的空闲实例。`, 'info');
+      } else {
+        pushToast('已发出取消任务请求；不会自动释放保留中的空闲实例。', 'info');
+      }
     });
   }
 
@@ -2543,7 +2550,7 @@ export default function App() {
             onClick={(e) => e.stopPropagation()}
           >
             <h2>停止全部任务？</h2>
-            <p className="muted">会取消所有正在跑的任务，并关闭对应的 Colab GPU 机器。已经花掉的 CU 不会退回。</p>
+            <p className="muted">会取消所有正在运行或排队中的任务，不会自动关闭保留中的空闲实例（如需关机，请在下方「实例」列表中手动停止）。已经花掉的 CU 不会退回。</p>
             <div className="actions">
               <button className="button secondary" type="button" onClick={() => setConfirm(null)}>取消</button>
               <button className="button danger" type="button" onClick={() => void stopCompute()}>确认停止</button>
