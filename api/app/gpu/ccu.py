@@ -1835,6 +1835,83 @@ def breakdown_summary(
     }
 
 
+def instance_session_summary(repo, owner: str, instance_id: str) -> dict[str, Any]:
+    """Return a safe, owner-scoped CU billing summary for a single GPU instance."""
+    if not owner or not instance_id or not hasattr(repo, "store") or not hasattr(repo.store, "Session"):
+        return {"found": False}
+    now = time.time()
+    model = GpuInstanceUsageSegmentRow
+    with repo.store.db_lock(), repo.store.Session() as session:
+        row = session.get(model, _session_id(owner, instance_id))
+        if row is not None and row.owner_id != owner:
+            row = None
+        if row is None:
+            row = session.scalar(
+                select(model)
+                .where(
+                    model.owner_id == owner,
+                    model.instance_id == instance_id,
+                    model.data["session_kind"].as_string().is_not(None),
+                )
+                .order_by(model.updated_at.desc())
+                .limit(1)
+            )
+        if row is None:
+            return {"found": False}
+        data = dict(row.data or {})
+        state = row.state
+    started_at = data.get("started_at")
+    ended_at = data.get("ended_at")
+    unit_rate = data.get("unit_rate")
+    if state == "open" and isinstance(started_at, (int, float)):
+        elapsed_min: float | None = max(0.0, now - float(started_at)) / 60.0
+    elif isinstance(data.get("duration_minutes"), (int, float)):
+        elapsed_min = float(data["duration_minutes"])
+    elif isinstance(data.get("elapsed_minutes"), (int, float)):
+        elapsed_min = float(data["elapsed_minutes"])
+    else:
+        elapsed_min = None
+    if elapsed_min is not None and isinstance(unit_rate, (int, float)):
+        estimated_cu: float | None = round(elapsed_min * float(unit_rate), 6)
+    elif isinstance(data.get("estimated_cu"), (int, float)):
+        estimated_cu = round(float(data["estimated_cu"]), 6)
+    else:
+        estimated_cu = None
+    rate_hourly = round(float(unit_rate) * 60.0, 4) if isinstance(unit_rate, (int, float)) else None
+    jobs_cu = [
+        {
+            "job_id": item.get("job_id"),
+            "workflow_key": item.get("workflow_key"),
+            "state": item.get("state"),
+            "execution_seconds": item.get("execution_seconds"),
+            "actual_cu": item.get("actual_cu"),
+        }
+        for item in (data.get("jobs") or [])
+        if isinstance(item, dict)
+    ]
+    return {
+        "found": True,
+        "state": state,
+        "session_kind": data.get("session_kind"),
+        "local_date": data.get("local_date"),
+        "gpu_label": data.get("gpu_label"),
+        "started_at": started_at,
+        "ended_at": ended_at,
+        "elapsed_minutes": round(elapsed_min, 4) if elapsed_min is not None else None,
+        "unit_rate": unit_rate,
+        "rate_hourly": rate_hourly,
+        "actual_cu": data.get("actual_cu"),
+        "estimated_cu": estimated_cu,
+        "idle_cu": data.get("idle_cu"),
+        "attribution": data.get("attribution"),
+        "close_reason": data.get("close_reason") or data.get("reason"),
+        "domain_transfers": [
+            dict(item) for item in (data.get("domain_transfers") or []) if isinstance(item, dict)
+        ],
+        "jobs": jobs_cu,
+    }
+
+
 def usage_summary(repo, owner):
     from .cu_guard import CuGuardService
 

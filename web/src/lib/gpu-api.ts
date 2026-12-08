@@ -1345,6 +1345,90 @@ export const transferGpuInstance = (
     `/api/gpu/instances/${encodeURIComponent(instanceId)}/transfer`,
     write('POST', body, idempotencyKey),
   );
+export interface InstanceBillingJobCu {
+  job_id?: string | null;
+  workflow_key?: string | null;
+  state?: string | null;
+  execution_seconds?: number | null;
+  actual_cu?: number | null;
+}
+
+export interface InstanceBillingSummary {
+  found: boolean;
+  state?: 'open' | 'closed' | 'reconciling' | string | null;
+  session_kind?: string | null;
+  local_date?: string | null;
+  gpu_label?: string | null;
+  started_at?: number | null;
+  ended_at?: number | null;
+  elapsed_minutes?: number | null;
+  unit_rate?: number | null;
+  rate_hourly?: number | null;
+  actual_cu?: number | null;
+  estimated_cu?: number | null;
+  idle_cu?: number | null;
+  attribution?: string | null;
+  close_reason?: string | null;
+  domain_transfers?: Array<{ at?: number | null; from_pool?: string; to_pool?: string }>;
+  jobs?: InstanceBillingJobCu[];
+}
+
+export interface InstanceRuntimeSummary {
+  pool: string;
+  is_active: boolean;
+  is_native_live: boolean;
+  native_ready: boolean;
+  native_restarting: boolean;
+  native_draining: boolean;
+  can_restart_native: boolean;
+  native_storage_mode?: 'local' | 'drive_mount' | string | null;
+  native_cache_gb?: number | null;
+  native_cache_max_age_minutes?: number | null;
+  creation_runtime?: Record<string, unknown> | null;
+  telemetry?: NativeTelemetry | null;
+}
+
+export interface InstanceInspectorEvent {
+  id?: string;
+  instance_id?: string;
+  job_id?: string | null;
+  state?: string | null;
+  event_type?: string | null;
+  source?: string | null;
+  reason?: string | null;
+  message?: string | null;
+  created_at?: string | null;
+}
+
+export interface InstanceInspectorSummary {
+  total_jobs: number;
+  completed_jobs: number;
+  failed_jobs: number;
+  running_jobs: number;
+  total_artifacts: number;
+  total_events: number;
+}
+
+export interface InstanceInspectorResponse {
+  instance: GpuInstance;
+  billing: InstanceBillingSummary;
+  runtime: InstanceRuntimeSummary;
+  events: InstanceInspectorEvent[];
+  recovery?: RecoveryPlan | null;
+  summary: InstanceInspectorSummary;
+}
+
+export const getInstanceInspector = (instanceId: string, refreshTelemetry = false, signal?: AbortSignal) =>
+  apiFetch<InstanceInspectorResponse>(
+    `/api/gpu/instances/${encodeURIComponent(instanceId)}/inspector${refreshTelemetry ? '?refresh_telemetry=true' : ''}`,
+    { cache: 'no-store', signal },
+  );
+export const restartNativeComfy = (instanceId: string, idempotencyKey: string) =>
+  apiFetch<{ restart_id: string }>(
+    '/api/gpu/native/restart',
+    write('POST', { instance_id: instanceId }, idempotencyKey),
+    40_000,
+  );
 export const getWorkbench = (instanceId: string) =>
   apiFetch<Workbench>(`/api/gpu/instances/${encodeURIComponent(instanceId)}/workbench`);
 export const workbenchAction = (instanceId: string, action: WorkbenchAction, params: Record<string, unknown> = {}, idempotencyKey: string) =>

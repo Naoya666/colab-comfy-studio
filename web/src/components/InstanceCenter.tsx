@@ -1,11 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ArrowLeftRight, ChevronDown, RefreshCw, Square, Timer, Trash2, Wrench } from 'lucide-react';
+import { Activity, ArrowLeftRight, RefreshCw, Square, Timer, Trash2 } from 'lucide-react';
 import {
   acknowledgeInstanceAuthLost,
   apiMessage,
   cancelRecoveryPlan,
   clearGpuInstanceHistory,
-  getGpuInstance,
   getInstanceTransferPreview,
   getRecoveryStatus,
   setInstanceRetention,
@@ -37,10 +36,6 @@ import styles from './v020.module.css';
 type Filter = 'all' | 'active' | 'retained' | 'history';
 type Action = 'retain' | 'stop';
 const COLLAPSED_LIMIT = 5;
-type Detail = GpuInstance & {
-  jobs?: Array<Record<string, unknown>>;
-  events?: Array<Record<string, unknown>>;
-};
 
 export interface InstanceCenterProps {
   instances?: GpuInstance[];
@@ -165,8 +160,6 @@ export function InstanceCenter({
   const [clearingHistory, setClearingHistory] = useState(false);
   const [authLostInstance, setAuthLostInstance] = useState<GpuInstance | null>(null);
   const [confirmClearHistory, setConfirmClearHistory] = useState(false);
-  const [selectedId, setSelectedId] = useState('');
-  const [detail, setDetail] = useState<Detail | null>(null);
   const [workbench, setWorkbench] = useState<GpuInstance | null>(null);
   const currentWorkbench = workbench ? instances.find((item) => instanceId(item) === instanceId(workbench)) || workbench : null;
   const [confirm, setConfirm] = useState<{ action: Action; instance: GpuInstance } | null>(null);
@@ -374,12 +367,6 @@ export function InstanceCenter({
     }
   }
 
-  useEffect(() => {
-    if (selectedId && !rows.some((item) => instanceId(item) === selectedId)) {
-      setSelectedId(''); setDetail(null);
-    }
-  }, [rows, selectedId]);
-
   const activeCount = rows.filter((instance) => isActive(instance) && !isHistory(instance)).length;
   const retainedCount = rows.filter(isRetained).length;
   const historyCount = rows.filter(isHistory).length;
@@ -418,23 +405,7 @@ export function InstanceCenter({
 
   function clearKey(action: Action, id: string) { delete keyRef.current[`${action}:${id}`]; }
 
-  async function openDetail(instance: GpuInstance) {
-    const id = instanceId(instance);
-    if (!id) return;
-    setSelectedId(id); setDetail(null); setError(''); setStatus('正在读取实例详情…');
-    try {
-      const result = normalizedInstance(await getGpuInstance(id) as unknown as GpuInstance) as Detail;
-      setDetail(result);
-      setStatus('实例详情已刷新。');
-    } catch (cause) {
-      setError(errorText(cause)); setStatus('详情读取未确认，请重试。');
-    }
-  }
-
-  function updateAfterWrite(result: GpuInstance, message: string) {
-    const next = normalizedInstance(result);
-    const id = instanceId(next);
-    setDetail((current) => current && instanceId(current) === id ? { ...current, ...next } : current);
+  function updateAfterWrite(_result: GpuInstance, message: string) {
     setStatus(message);
     setError('');
     onRefresh?.();
@@ -472,13 +443,20 @@ export function InstanceCenter({
     setWorkbench(normalizedInstance(instance));
   }
 
-  if (workbench) {
-    return <div className={styles.center}>
-      <InstanceWorkbench instance={currentWorkbench || workbench} onBack={() => setWorkbench(null)} onQueued={() => onRefresh?.()} />
-    </div>;
-  }
-
   return <section className={styles.center} aria-label="实例中心">
+    {workbench ? (
+      <InstanceWorkbench
+        instance={currentWorkbench || workbench}
+        onBack={() => setWorkbench(null)}
+        onQueued={() => onRefresh?.()}
+        onContinue={onContinue}
+        onOpenNative={onOpenNative}
+        onTransfer={(inst) => void openTransferModal(inst)}
+        onRetain={(inst) => { setError(''); setConfirm({ action: 'retain', instance: inst }); }}
+        onStop={(inst) => { setError(''); setConfirm({ action: 'stop', instance: inst }); }}
+        onRefresh={() => { onRefresh?.(); void refreshRecovery(); }}
+      />
+    ) : <>
     <div className={styles.sectionHeader}>
       <div>
         {!compactHeader && <p className={styles.eyebrow}>资源管理</p>}
@@ -569,7 +547,6 @@ export function InstanceCenter({
     {!filtered.length ? <div className={styles.empty}><strong>{rows.length ? '当前筛选没有实例' : '还没有实例'}</strong><span>{rows.length ? '切换筛选查看其他状态。' : '提交任务后，服务端分配的实例会显示在这里。'}</span></div> : <div className={styles.instanceMeta} id="instance-center-list">
       {visibleRows.map((instance) => {
         const id = instanceId(instance);
-        const isSelected = selectedId === id;
         const isTransferring = instance.state === 'transferring';
         const isQuarantined = instance.state === 'quarantined';
         const canMutate = !isHistory(instance) && instance.state !== 'releasing';
@@ -662,7 +639,9 @@ export function InstanceCenter({
             <p className={styles.muted}>旧版运行时环境，不支持域转移（新启动的 GPU 实例将自动支持）。</p>
           )}
           <div className={styles.cardActions}>
-            <button type="button" className={styles.buttonSecondary} onClick={() => void openDetail(instance)}><ChevronDown size={15} aria-hidden />{isSelected ? '刷新详情' : '查看详情'}</button>
+            <button type="button" className={styles.buttonSecondary} onClick={() => chooseWorkbench(instance)}>
+              <Activity size={15} aria-hidden />{canMutate ? '运维台' : '历史诊断'}
+            </button>
             {onContinue && canContinue && <button type="button" className={styles.button} onClick={() => onContinue(instance)}>续用</button>}
             {showTransfer && (
               <button
@@ -675,17 +654,9 @@ export function InstanceCenter({
                 <ArrowLeftRight size={15} aria-hidden />转移域
               </button>
             )}
-            {onOpenWorkbench && <button type="button" className={styles.buttonSecondary} onClick={() => chooseWorkbench(instance)}><Wrench size={15} aria-hidden />{canMutate ? '工作台' : '工作台历史'}</button>}
             {canMutate && <button type="button" className={styles.buttonSecondary} disabled={!canRetain || busy === `retain:${id}`} title={isTransferring ? '域转移期间不可修改保留策略' : undefined} onClick={() => setConfirm({ action: 'retain', instance })}><Timer size={15} aria-hidden />保留</button>}
             {canStop && <button type="button" className={styles.buttonDanger} disabled={busy === `stop:${id}`} title={isTransferring ? '将安全中止转移并释放实例' : undefined} onClick={() => setConfirm({ action: 'stop', instance })}><Square size={14} aria-hidden />{isQuarantined ? '强制停止' : '停止'}</button>}
           </div>
-          {isSelected && detail && <div className={styles.detailPanel} aria-label={`${label(instance)}详情`}>
-            <div className={styles.detailHeader}><strong>实例详情</strong><span className={styles.muted}>版本 {String(detail.version ?? '—')} · 创建于 {formatTime(detail.created_at)}</span></div>
-            <div className={styles.jobList}>{(detail.jobs || []).map((job, index) => <div className={styles.jobItem} key={String(job.id || index)}><b>{String(job.title || job.workflow_key || '任务')} · {shortId(String(job.id || ''))}</b><span>{stateLabel(String(job.state || '状态未知'))} · {formatTime(typeof job.created_at === 'string' ? job.created_at : null)}</span></div>)}</div>
-            {!detail.jobs?.length && <p className={styles.muted}>暂无关联任务。</p>}
-            <div className={styles.eventList}>{(detail.events || []).slice(-5).map((event, index) => <div className={styles.eventItem} key={String(event.id || index)}><b>{String(event.message || event.event_type || event.state || '事件')}</b><span>{formatTime(typeof event.created_at === 'string' ? event.created_at : null)}</span></div>)}</div>
-            {!detail.events?.length && <p className={styles.muted}>暂无实例事件。</p>}
-          </div>}
         </article>;
       })}
     </div>}
@@ -693,6 +664,7 @@ export function InstanceCenter({
       aria-expanded={expanded} onClick={() => setExpanded((current) => !current)}>
       {expanded ? '收起，仅显示最新 5 条' : `展开其余 ${filtered.length - COLLAPSED_LIMIT} 条`}
     </button>}
+    </>}
 
     {transferModal && (
       <div className={styles.sheetBackdrop} role="presentation" onClick={() => { if (!transferSubmitting) setTransferModal(null); }}>

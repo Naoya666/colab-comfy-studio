@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, Request
@@ -10,6 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from .common import APIError, current_user, ok
 from .gpu.instances import AllocationError, InstanceConflict, InstanceServiceError
 from .gpu.workbench import WorkbenchError
+from .job_history import safe_log
 from .presenters import public_job
 
 router = APIRouter(prefix="/api/gpu")
@@ -226,6 +228,173 @@ def instance_events(instance_id: str, request: Request, user=Depends(current_use
     _instance(service, instance_id, user["id"])
     events = _events_for_instance(request, instance_id, user["id"])
     return ok([_safe_public(event) for event in events], request)
+
+
+def _public_inspector_event(event: dict[str, Any]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key in ("id", "instance_id", "job_id", "state", "event_type", "source", "reason", "created_at"):
+        if event.get(key) is not None:
+            out[key] = _safe_public(event[key])
+    if event.get("message") is not None:
+        out["message"] = safe_log(event["message"])
+    return out
+
+
+_ACTIVE_INSTANCE_STATES = frozenset(
+    {"requested", "allocating", "ready", "busy", "retained_idle", "transferring", "releasing"}
+)
+_RUNNING_JOB_STATES = frozenset(
+    {"queued", "submitted", "allocating", "preparing", "running", "uploading", "cleaning_up"}
+)
+
+
+def _load_inspector_snapshot(
+    request: Request,
+    instance_id: str,
+    owner: str,
+) -> tuple[dict[str, Any], dict[str, Any], list[dict[str, Any]], dict[str, Any], dict[str, Any] | None, dict[str, Any] | None]:
+    from .gpu import ccu, native, recovery
+
+    service = _service(request)
+    repo = _repo(request)
+    row = _instance(service, instance_id, owner)
+    pub_instance = _public(service, row)
+    jobs, events = _related(request, instance_id, owner)
+    billing = ccu.instance_session_summary(repo, owner, instance_id)
+
+    pool = str(pub_instance.get("instance_pool") or "creation")
+    state = str(pub_instance.get("state") or "")
+    is_active = state in _ACTIVE_INSTANCE_STATES and not bool(pub_instance.get("runtime_deleted"))
+
+    native_lease = None
+    is_native_live = False
+    native_ready = False
+    native_restarting = False
+    native_draining = False
+    native_storage: dict[str, Any] = {}
+    can_restart_native = False
+    if pool == "native" and is_active:
+        try:
+            active_lease = native.active_lease(repo, owner)
+        except Exception:
+            active_lease = None
+        if isinstance(active_lease, dict) and active_lease.get("instance_id") == instance_id:
+            native_lease = active_lease
+            is_native_live = True
+            native_ready = bool(active_lease.get("native_ready"))
+            native_restarting = bool(native.restart_active(active_lease))
+            native_draining = bool(row.get("native_draining"))
+            can_restart_native = bool(native_ready and not native_restarting and not native_draining)
+            try:
+                native_storage = dict(native.lease_storage(repo, active_lease) or {})
+            except Exception:
+                native_storage = {}
+
+    runtime: dict[str, Any] = {
+        "pool": pool,
+        "is_active": is_active,
+        "is_native_live": is_native_live,
+        "native_ready": native_ready,
+        "native_restarting": native_restarting,
+        "native_draining": native_draining,
+        "can_restart_native": can_restart_native,
+        "native_storage_mode": native_storage.get("model_storage_mode"),
+        "native_cache_gb": native_storage.get("cache_gb"),
+        "native_cache_max_age_minutes": native_storage.get("cache_max_age_minutes"),
+        "creation_runtime": _safe_public(pub_instance.get("creation_runtime"))
+        if isinstance(pub_instance.get("creation_runtime"), dict)
+        else None,
+        "telemetry": None,
+    }
+
+    recovery_plan = None
+    try:
+        rec_summary = recovery.status_summary(repo, owner)
+        for plan in (rec_summary.get("active_plans") or []):
+            if isinstance(plan, dict) and (
+                plan.get("id") == pub_instance.get("recovery_plan_id")
+                or plan.get("source_instance_id") == instance_id
+                or plan.get("target_instance_id") == instance_id
+            ):
+                recovery_plan = _safe_public(plan)
+                break
+    except Exception:
+        recovery_plan = None
+
+    sanitized_events = [_public_inspector_event(ev) for ev in events if isinstance(ev, dict)]
+    sanitized_events.sort(key=lambda item: str(item.get("created_at") or ""), reverse=True)
+
+    artifact_ids: set[str] = set()
+    completed_jobs = 0
+    failed_jobs = 0
+    running_jobs = 0
+    for job in jobs:
+        if not isinstance(job, dict):
+            continue
+        jstate = str(job.get("state") or "").lower()
+        if jstate == "completed":
+            completed_jobs += 1
+        elif jstate in {"failed", "cancelled", "timed_out"}:
+            failed_jobs += 1
+        elif jstate in _RUNNING_JOB_STATES:
+            running_jobs += 1
+        for aid in job.get("output_asset_ids") or []:
+            if isinstance(aid, str) and aid:
+                artifact_ids.add(aid)
+
+    summary = {
+        "total_jobs": len(jobs),
+        "completed_jobs": completed_jobs,
+        "failed_jobs": failed_jobs,
+        "running_jobs": running_jobs,
+        "total_artifacts": len(artifact_ids),
+        "total_events": len(sanitized_events),
+    }
+    return pub_instance, billing, sanitized_events, runtime, recovery_plan, {"summary": summary, "native_lease": native_lease}
+
+
+@router.get("/instances/{instance_id}/inspector")
+async def instance_inspector(
+    instance_id: str,
+    request: Request,
+    refresh_telemetry: bool = False,
+    user=Depends(current_user),
+):
+    owner = user["id"]
+    pub_instance, billing, sanitized_events, runtime, recovery_plan, extra = await asyncio.to_thread(
+        _load_inspector_snapshot, request, instance_id, owner
+    )
+    native_lease = extra.get("native_lease")
+    if runtime.get("is_native_live") and runtime.get("native_ready") and not runtime.get("native_restarting") and native_lease:
+        try:
+            from .native_routes import _fetch_native_telemetry
+
+            telemetry = await _fetch_native_telemetry(
+                _repo(request),
+                owner,
+                native_lease,
+                force_refresh=refresh_telemetry,
+                app=request.app,
+            )
+            runtime["telemetry"] = _safe_public(telemetry) if isinstance(telemetry, dict) else None
+        except Exception:
+            runtime["telemetry"] = None
+
+    response = ok(
+        _safe_public(
+            {
+                "instance": pub_instance,
+                "billing": billing,
+                "runtime": runtime,
+                "events": sanitized_events,
+                "recovery": recovery_plan,
+                "summary": extra.get("summary") or {},
+            }
+        ),
+        request,
+    )
+    response.headers["Cache-Control"] = "no-store"
+    return response
 
 
 @router.patch("/instances/{instance_id}/retention", status_code=202)

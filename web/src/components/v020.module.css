@@ -965,6 +965,11 @@
 }
 
 .tabButton {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+  flex: none;
   min-height: 34px;
   padding: 0 12px;
 }
@@ -1704,4 +1709,375 @@
   font-size: 0.8rem;
   border-radius: 10px;
   margin-inline-start: auto;
+}
+
+/* Instance Operations & Diagnostics Console */
+.inspectorTitleBlock {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+  flex: 1;
+}
+
+.inspectorHeadingRow {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.inspectorHeaderActions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  flex: none;
+}
+
+.inspectorActionBar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.inlineCopyBtn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  border: 0;
+  background: transparent;
+  padding: 0 2px;
+  color: var(--v-text-2);
+  font: inherit;
+  cursor: pointer;
+}
+
+.inlineCopyBtn:hover {
+  color: var(--v-text);
+  text-decoration: underline;
+}
+
+.inlineIcon {
+  display: inline-block;
+  vertical-align: -2px;
+  margin-inline-end: 6px;
+}
+
+@keyframes inspectorSpin {
+  from { transform: rotate(0deg); }
+  to { transform: rotate(360deg); }
+}
+
+.spin {
+  animation: inspectorSpin 0.9s linear infinite;
+}
+
+.telemetryGrid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+  gap: 10px;
+  min-width: 0;
+}
+
+.meterCard {
+  display: grid;
+  gap: 6px;
+  padding: 10px 12px;
+  border: 1px solid var(--v-border);
+  border-radius: var(--r-sm, 8px);
+  background: var(--v-panel);
+  min-width: 0;
+}
+
+.meterTop, .meterFoot {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 0.78rem;
+  color: var(--v-text-2);
+}
+
+.meterTop b {
+  color: var(--v-text);
+  font-variant-numeric: tabular-nums;
+}
+
+.meterFoot {
+  flex-wrap: wrap;
+  font-size: 0.74rem;
+  color: var(--v-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.meterTrack {
+  width: 100%;
+  height: 7px;
+  border-radius: var(--r-full, 999px);
+  background: var(--v-panel-2);
+  overflow: hidden;
+}
+
+.meterFill {
+  height: 100%;
+  border-radius: var(--r-full, 999px);
+  background: var(--accent, var(--v-text));
+  transition: width 0.25s ease;
+}
+
+.meterFillWarn {
+  background: var(--v-danger);
+}
+
+.kpiGrid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+  gap: 10px;
+  min-width: 0;
+}
+
+.kpiCard {
+  display: grid;
+  gap: 4px;
+  padding: 10px 12px;
+  border: 1px solid var(--v-border);
+  border-radius: var(--r-sm, 8px);
+  background: var(--v-panel);
+  min-width: 0;
+}
+
+.kpiCard > span {
+  font-size: 0.74rem;
+  color: var(--v-muted);
+}
+
+.kpiCard > strong {
+  font-size: 1rem;
+  font-weight: 600;
+  color: var(--v-text);
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
+.kpiCard > small {
+  font-size: 0.72rem;
+  color: var(--v-muted);
+  line-height: 1.4;
+}
+
+.transferTimelineBox {
+  display: grid;
+  gap: 6px;
+  padding-top: 8px;
+  border-top: 1px solid var(--v-border);
+}
+
+.transferChain {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.transferChip {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 10px;
+  border-radius: var(--r-full, 999px);
+  border: 1px solid var(--v-border);
+  background: var(--v-panel);
+  color: var(--v-text-2);
+  font-size: 0.74rem;
+}
+
+.filterRow {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.filterBtn, .filterActive {
+  min-height: 30px;
+  padding: 0 11px;
+  border-radius: var(--r-full, 999px);
+  font-size: 0.76rem;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.filterBtn {
+  border: 1px solid var(--v-border);
+  background: var(--v-panel);
+  color: var(--v-text-2);
+}
+
+.filterBtn:hover {
+  border-color: var(--v-border-strong);
+  color: var(--v-text);
+}
+
+.filterActive {
+  border: 1px solid var(--v-text);
+  background: var(--v-text);
+  color: var(--v-bg);
+  font-weight: 500;
+}
+
+.jobHeaderRight {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  flex: none;
+}
+
+.timingPillRow {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.timingPill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px;
+  border: 1px solid var(--v-border);
+  border-radius: var(--r-sm, 8px);
+  background: var(--v-panel);
+  font-size: 0.74rem;
+}
+
+.timingPill small {
+  color: var(--v-muted);
+}
+
+.timingPill b {
+  color: var(--v-text);
+  font-variant-numeric: tabular-nums;
+}
+
+.artifactGallery {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+  gap: 10px;
+}
+
+.artifactCard {
+  display: grid;
+  gap: 6px;
+  padding: 8px;
+  border: 1px solid var(--v-border);
+  border-radius: var(--r-sm, 8px);
+  background: var(--v-panel);
+  min-width: 0;
+}
+
+.artifactThumbLink {
+  display: block;
+  border-radius: 6px;
+  overflow: hidden;
+  background: var(--v-panel-2);
+}
+
+.artifactCardImg, .artifactCardPlaceholder {
+  width: 100%;
+  aspect-ratio: 1 / 1;
+  object-fit: cover;
+  display: block;
+  border-radius: 6px;
+  background: var(--v-panel-2);
+}
+
+.artifactCardMeta {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+.artifactCardMeta b {
+  font-size: 0.78rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.logToolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.logSearchBox {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 32px;
+  padding: 0 10px;
+  border: 1px solid var(--v-border);
+  border-radius: var(--r-sm, 8px);
+  background: var(--v-panel);
+  color: var(--v-muted);
+  flex: 1 1 220px;
+  max-width: 340px;
+}
+
+.logSearchBox input {
+  border: 0;
+  background: transparent;
+  color: var(--v-text);
+  font-size: 0.8rem;
+  width: 100%;
+  min-width: 0;
+  outline: none;
+}
+
+.logItemHead {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 4px;
+}
+
+.logItemError {
+  border-color: var(--v-danger-line);
+}
+
+.modelCacheList {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+}
+
+.modelCacheRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  padding: 9px 12px;
+  border: 1px solid var(--v-border);
+  border-radius: var(--r-sm, 8px);
+  background: var(--v-panel);
+  min-width: 0;
+}
+
+.modelCacheRow b {
+  display: block;
+  font-size: 0.82rem;
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 600px) {
+  .workbenchHeader {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .logSearchBox {
+    max-width: none;
+  }
 }
