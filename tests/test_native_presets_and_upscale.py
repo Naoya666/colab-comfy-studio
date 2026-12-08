@@ -12,14 +12,22 @@ if str(ROOT / "api") not in sys.path:
     sys.path.insert(0, str(ROOT / "api"))
 
 
-def _make_app(monkeypatch, tmp_path):
-    from app import main as main_mod
+def _setup(tmp_path: Path, monkeypatch):
     from app.config import settings
+    from app.db import Store
+    from app.gpu.repository import Repository
+    from app.main import app as studio_app
+    from app.studio_sessions import issue_studio_session
 
+    store = Store(f"sqlite:///{tmp_path / 'studio.db'}")
+    repo = Repository(store)
+    monkeypatch.setattr(settings, "studio_password", "test-native-presets-pw")
+    monkeypatch.setattr(settings, "session_secret", "test-native-presets-secret-0123456789")
     monkeypatch.setattr(settings, "data_dir", tmp_path)
-    monkeypatch.setattr(settings, "auth_enabled", False)
-    app = main_mod.create_app()
-    return app
+    monkeypatch.setattr(studio_app.state, "store", store, raising=False)
+    monkeypatch.setattr(studio_app.state, "repo", repo, raising=False)
+    token, _ = issue_studio_session(store)
+    return studio_app, repo, {"Authorization": f"Bearer {token}"}
 
 
 def test_all_11_builtin_presets_have_verified_hf_urls_and_forms():
@@ -151,7 +159,7 @@ def test_preset_routes_import_schema_and_auto_prepare(monkeypatch, tmp_path):
     from app import native_model_api, native_routes
     from app.gpu import native, native_workflow_prefs, native_workspace
 
-    app = _make_app(monkeypatch, tmp_path)
+    app, _repo, headers = _setup(tmp_path, monkeypatch)
     saved_offline: list[dict] = []
 
     def fake_import_offline(repo, owner_id, *, path, workflow, target="comfy", overwrite=False, account_id=None):
@@ -172,12 +180,13 @@ def test_preset_routes_import_schema_and_auto_prepare(monkeypatch, tmp_path):
         return {"mode": "offline", "source": "warmup", "path": api_path, "drive_account_id": "acc-default"}
 
     monkeypatch.setattr(native, "active_lease", lambda repo, owner_id: None)
+    monkeypatch.setattr(native_workflow_prefs, "resolve_drive_account_id", lambda *a, **kw: "acc-default")
     monkeypatch.setattr(native_workspace, "import_workflow_offline", fake_import_offline)
     monkeypatch.setattr(native_routes, "_write_warmup_api_doc", fake_write_warmup)
 
     with TestClient(app) as client:
         # 1. List presets before import
-        r_list = client.get("/api/gpu/native/presets")
+        r_list = client.get("/api/gpu/native/presets", headers=headers)
         assert r_list.status_code == 200
         presets = r_list.json()["data"]["presets"]
         assert len(presets) == 11
@@ -185,7 +194,7 @@ def test_preset_routes_import_schema_and_auto_prepare(monkeypatch, tmp_path):
         assert upscale_row["installed"] is False
 
         # 2. One-click import upscale-fast
-        r_imp = client.post("/api/gpu/native/presets/upscale-fast/import", json={})
+        r_imp = client.post("/api/gpu/native/presets/upscale-fast/import", json={}, headers=headers)
         assert r_imp.status_code == 201
         imp_data = r_imp.json()["data"]
         assert imp_data["preset_id"] == "upscale-fast"
@@ -193,7 +202,7 @@ def test_preset_routes_import_schema_and_auto_prepare(monkeypatch, tmp_path):
         assert imp_data["bound_api_path"] == "presets/upscale-fast.json"
 
         # 3. Preset list now shows installed=True
-        r_list2 = client.get("/api/gpu/native/presets")
+        r_list2 = client.get("/api/gpu/native/presets", headers=headers)
         upscale_row2 = next(p for p in r_list2.json()["data"]["presets"] if p["id"] == "upscale-fast")
         assert upscale_row2["installed"] is True
 
@@ -201,6 +210,7 @@ def test_preset_routes_import_schema_and_auto_prepare(monkeypatch, tmp_path):
         r_schema = client.get(
             "/api/gpu/native/create/schema",
             params={"source": "comfy", "path": "presets/upscale-fast.json"},
+            headers=headers,
         )
         assert r_schema.status_code == 200
         schema_data = r_schema.json()["data"]
@@ -262,6 +272,7 @@ def test_preset_routes_import_schema_and_auto_prepare(monkeypatch, tmp_path):
                     "upscale_model": "4x-AnimeSharp.safetensors",
                 },
             },
+            headers=headers,
         )
         assert r_prep.status_code == 202
         prep_data = r_prep.json()["data"]
@@ -276,12 +287,12 @@ def test_preset_routes_import_schema_and_auto_prepare(monkeypatch, tmp_path):
 
 
 def test_model_library_inspect_workflow_enriches_preset_hf_links(monkeypatch, tmp_path):
+    from app.db import Store
     from app.gpu import native_presets
     from app.gpu.model_library import ModelLibrary
-    from app.gpu.storage import Repository
-    from app.storage import JsonStore
+    from app.gpu.repository import Repository
 
-    store = JsonStore(tmp_path)
+    store = Store(f"sqlite:///{tmp_path / 'studio.db'}")
     repo = Repository(store)
     lib = ModelLibrary(repo, "owner")
     preset = native_presets.get_preset("anima-base-t2i")

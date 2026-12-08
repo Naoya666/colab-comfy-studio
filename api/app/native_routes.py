@@ -1977,7 +1977,7 @@ async def list_native_presets(
         native_workflow_prefs.resolve_drive_account_id,
         repo,
         user["id"],
-        requested_account_id=account_id,
+        account_id=account_id,
         lease=lease,
     )
     prefs = await asyncio.to_thread(
@@ -2060,9 +2060,16 @@ async def import_native_preset(
         import_payload["account_id"] = opts["account_id"]
 
     resp = await import_native_workflow(import_payload, request, user=user)
-    if isinstance(resp, dict) and isinstance(resp.get("data"), dict):
-        resp["data"]["preset_id"] = preset["id"]
-        resp["data"]["title"] = preset["title"]
+    try:
+        payload = json.loads(resp.body) if hasattr(resp, "body") else resp
+        if isinstance(payload, dict) and isinstance(payload.get("data"), dict):
+            return ok(
+                {**payload["data"], "preset_id": preset["id"], "title": preset["title"]},
+                request,
+                201,
+            )
+    except Exception:
+        pass
     return resp
 
 

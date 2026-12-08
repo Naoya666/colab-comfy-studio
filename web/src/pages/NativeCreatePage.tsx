@@ -937,6 +937,7 @@ export function NativeCreatePage({
         return `准备模型 (${doneCount}/${models.length})：${active.name || '模型'} · ${srcLabel}${pct}`;
       };
       if (prep.state === 'preparing' && prep.id) {
+        const prepId = prep.id;
         setPrepStatusText(formatPrepProgress(prep));
         const startedAt = Date.now();
         while (prep.state === 'preparing') {
@@ -944,7 +945,7 @@ export function NativeCreatePage({
             throw new Error('模型下载等待超时，请检查 Colab 实例状态后重试');
           }
           await new Promise((resolve) => window.setTimeout(resolve, 1200));
-          prep = await getNativeModelPreparationStatus(prep.id);
+          prep = await getNativeModelPreparationStatus(prepId);
           if (prep.state === 'preparing') {
             setPrepStatusText(formatPrepProgress(prep));
           }
