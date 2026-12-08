@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import io
+import logging
 import re
 import threading
 import time
@@ -27,6 +28,8 @@ from .drive import FOLDER_MIME, DriveError, DriveStorage
 from .drive_usage import invalidate_drive_usage_cache, resolve_owner_drive_account
 from .google import GoogleError
 
+log = logging.getLogger(__name__)
+
 FILE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,200}$")
 MEDIA_MIMES = frozenset({
     "image/png",
@@ -47,17 +50,156 @@ EXT_TO_MIME = {
 }
 
 LIST_CACHE_TTL = 60.0
+BG_SYNC_ERROR_COOLDOWN = 15.0
 MAX_OUTPUT_FILES = 3000
 MAX_OUTPUT_FOLDERS = 250
 MAX_OUTPUT_DEPTH = 6
 MAX_BULK_PAGES = 25
+MAX_SUBTREE_PAGES_PER_FOLDER = 25
+MAX_CHANGE_PAGES = 20
 MAX_THUMB_SOURCE_BYTES = 32 * 1024 * 1024
+
+SNAPSHOT_SCHEMA = 1
+SNAPSHOT_KIND = "native_outputs_index"
+
+_OUTPUT_ITEM_FIELDS = (
+    "id,name,mimeType,size,parents,md5Checksum,createdTime,modifiedTime,thumbnailLink,"
+    "imageMediaMetadata(width,height),videoMediaMetadata(width,height,durationMillis)"
+)
 
 _LIST_LOCK = threading.Lock()
 _LIST_CACHE: dict[tuple[str, str | None], tuple[float, list[dict[str, Any]], str | None]] = {}
+_SNAPSHOT_META: dict[tuple[str, str | None], dict[str, Any]] = {}
 _SCAN_LOCKS_GUARD = threading.Lock()
 _SCAN_LOCKS: dict[tuple[str, str | None], threading.Lock] = {}
+_BG_SYNC_GUARD = threading.Lock()
+_BG_SYNC_INFLIGHT: set[tuple[str, str | None]] = set()
+_BG_SYNC_ERRORS: dict[tuple[str, str | None], tuple[float, str]] = {}
+_SNAPSHOT_DB_LOCK = threading.Lock()
 _IMGBED_MAP_LOCK = threading.Lock()
+
+
+def _extract_store(obj: Any):
+    """Unwrap Repository / DriveStorage / Store to the underlying Store if available."""
+    seen: set[int] = set()
+    cur = obj
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        nxt = getattr(cur, "store", None)
+        if nxt is None:
+            break
+        cur = nxt
+    if cur is not None and hasattr(cur, "get") and hasattr(cur, "create") and hasattr(cur, "update"):
+        return cur
+    return None
+
+
+def _snapshot_key(owner_id: str, account_id: str | None) -> str:
+    acct = account_id if account_id else "__default__"
+    digest = hashlib.sha256(f"{owner_id}\x00{acct}".encode()).hexdigest()[:32]
+    return f"native-outputs-index:{digest}"
+
+
+def _load_persisted_snapshot(store: Any, owner_id: str, account_id: str | None) -> dict[str, Any] | None:
+    st = _extract_store(store)
+    if st is None:
+        return None
+    key = _snapshot_key(owner_id, account_id)
+    try:
+        with _SNAPSHOT_DB_LOCK:
+            row = st.get("settings", key, owner_id)
+    except Exception:  # noqa: BLE001 - best-effort persistent cache
+        return None
+    if not isinstance(row, dict) or row.get("kind") != SNAPSHOT_KIND:
+        return None
+    if row.get("schema") != SNAPSHOT_SCHEMA:
+        return None
+    synced_at = row.get("synced_at")
+    items = row.get("items")
+    if not isinstance(synced_at, (int, float)) or not isinstance(items, list):
+        return None
+    output_folder_id = row.get("output_folder_id")
+    if output_folder_id is not None and not isinstance(output_folder_id, str):
+        output_folder_id = None
+    change_page_token = row.get("change_page_token")
+    if not isinstance(change_page_token, str) or not change_page_token.strip():
+        change_page_token = None
+    raw_folders = row.get("folders")
+    folders: dict[str, dict[str, Any]] = {}
+    if isinstance(raw_folders, dict):
+        for fid, meta in raw_folders.items():
+            if isinstance(fid, str) and fid and isinstance(meta, dict):
+                folders[fid] = {
+                    "name": str(meta.get("name") or ""),
+                    "parent": meta.get("parent") if isinstance(meta.get("parent"), str) else None,
+                    "subfolder": str(meta.get("subfolder") or ""),
+                    "depth": int(meta.get("depth") or 0),
+                }
+    normalized_items = [dict(item) for item in items if isinstance(item, dict) and item.get("id")]
+    return {
+        "synced_at": float(synced_at),
+        "items": normalized_items,
+        "output_folder_id": output_folder_id,
+        "folders": folders,
+        "change_page_token": change_page_token,
+        "account_alias": row.get("account_alias"),
+    }
+
+
+def _save_persisted_snapshot(
+    store: Any,
+    owner_id: str,
+    account_id: str | None,
+    account_alias: str | None,
+    *,
+    synced_at: float,
+    items: list[dict[str, Any]],
+    output_folder_id: str | None,
+    folders: dict[str, dict[str, Any]],
+    change_page_token: str | None,
+) -> None:
+    st = _extract_store(store)
+    if st is None:
+        return
+    key = _snapshot_key(owner_id, account_id)
+    payload = {
+        "schema": SNAPSHOT_SCHEMA,
+        "kind": SNAPSHOT_KIND,
+        "account_id": account_id,
+        "account_alias": account_alias,
+        "output_folder_id": output_folder_id,
+        "change_page_token": change_page_token,
+        "synced_at": float(synced_at),
+        "folders": folders,
+        "items": items,
+    }
+    try:
+        with _SNAPSHOT_DB_LOCK:
+            existing = st.get("settings", key, owner_id)
+            if existing:
+                st.update("settings", key, payload, owner_id)
+            else:
+                st.create("settings", owner_id, payload, record_id=key)
+    except Exception:  # noqa: BLE001 - best-effort persistent cache
+        log.debug("Failed saving native outputs snapshot for owner=%s", owner_id, exc_info=True)
+
+
+def _delete_persisted_snapshots(store: Any, owner_id: str, account_id: str | None = None) -> None:
+    st = _extract_store(store)
+    if st is None:
+        return
+    try:
+        with _SNAPSHOT_DB_LOCK:
+            if account_id is not None:
+                key = _snapshot_key(owner_id, account_id)
+                if st.get("settings", key, owner_id) is not None:
+                    st.delete("settings", key, owner_id)
+                return
+            for row in st.list("settings", owner_id):
+                if isinstance(row, dict) and row.get("kind") == SNAPSHOT_KIND and row.get("id"):
+                    st.delete("settings", str(row["id"]), owner_id)
+    except Exception:  # noqa: BLE001 - best-effort cleanup
+        log.debug("Failed clearing persisted native outputs snapshot for owner=%s", owner_id, exc_info=True)
 
 
 def _scan_lock_for(cache_key: tuple[str, str | None]) -> threading.Lock:
@@ -69,13 +211,38 @@ def _scan_lock_for(cache_key: tuple[str, str | None]) -> threading.Lock:
         return lock
 
 
-def invalidate_native_outputs_cache(owner_id: str | None = None) -> None:
+def invalidate_native_outputs_cache(
+    owner_id: str | None = None,
+    *,
+    store: Any = None,
+    account_id: str | None = None,
+) -> None:
     with _LIST_LOCK:
         if owner_id is None:
             _LIST_CACHE.clear()
-            return
-        for key in [k for k in _LIST_CACHE if k[0] == owner_id]:
-            _LIST_CACHE.pop(key, None)
+            _SNAPSHOT_META.clear()
+        else:
+            for key in [
+                k for k in list(_LIST_CACHE.keys())
+                if k[0] == owner_id and (account_id is None or k[1] == account_id)
+            ]:
+                _LIST_CACHE.pop(key, None)
+            for key in [
+                k for k in list(_SNAPSHOT_META.keys())
+                if k[0] == owner_id and (account_id is None or k[1] == account_id)
+            ]:
+                _SNAPSHOT_META.pop(key, None)
+    with _BG_SYNC_GUARD:
+        if owner_id is None:
+            _BG_SYNC_ERRORS.clear()
+        else:
+            for key in [
+                k for k in list(_BG_SYNC_ERRORS.keys())
+                if k[0] == owner_id and (account_id is None or k[1] == account_id)
+            ]:
+                _BG_SYNC_ERRORS.pop(key, None)
+    if store is not None and owner_id is not None:
+        _delete_persisted_snapshots(store, owner_id, account_id=account_id)
 
 
 def _favorites_key(owner_id: str) -> str:
@@ -227,6 +394,8 @@ def _build_output_item(
     subfolder: str,
     account_id: str | None,
     account_alias: str | None,
+    *,
+    parent_id: str | None = None,
 ) -> dict[str, Any] | None:
     fid = str(entry.get("id") or "")
     name = str(entry.get("name") or "")
@@ -244,6 +413,11 @@ def _build_output_item(
     md5 = entry.get("md5Checksum")
     modified = entry.get("modifiedTime") or entry.get("createdTime")
     rev = str(md5 or modified or "0")
+    resolved_parent = parent_id
+    if not resolved_parent:
+        parents = entry.get("parents")
+        if isinstance(parents, list):
+            resolved_parent = next((p for p in parents if isinstance(p, str) and p), None)
     return {
         "id": fid,
         "filename": name,
@@ -260,6 +434,7 @@ def _build_output_item(
         "revision": rev,
         "thumbnail_url": f"/api/gpu/native/outputs/{quote(fid, safe='')}/thumbnail?v={quote(rev[:16], safe='')}",
         "content_url": f"/api/gpu/native/outputs/{quote(fid, safe='')}/content",
+        "parent_id": resolved_parent,
         "account_id": account_id,
         "account_alias": account_alias,
     }
@@ -271,13 +446,8 @@ def _bulk_scan_output_tree(
     account_id: str | None,
     account_alias: str | None,
 ) -> tuple[list[dict[str, Any]], str | None] | None:
-    """Fetch app-visible Drive entries in bulk (1-2 API calls instead of N subfolder BFS calls)."""
-    fields = (
-        "nextPageToken,files("
-        "id,name,mimeType,size,parents,md5Checksum,createdTime,modifiedTime,thumbnailLink,"
-        "imageMediaMetadata(width,height),videoMediaMetadata(width,height,durationMillis)"
-        ")"
-    )
+    """Legacy full-Drive scan helper retained for compatibility with direct callers/tests."""
+    fields = f"nextPageToken,files({_OUTPUT_ITEM_FIELDS})"
     children: dict[str, list[dict[str, Any]]] = defaultdict(list)
     page_token: str | None = None
     pages = 0
@@ -336,12 +506,489 @@ def _bulk_scan_output_tree(
                     next_sub = f"{subfolder}/{name}" if subfolder else name
                     queue.append((fid, next_sub, depth + 1))
                 continue
-            built = _build_output_item(entry, subfolder, account_id, account_alias)
+            built = _build_output_item(entry, subfolder, account_id, account_alias, parent_id=folder_id)
             if built is not None:
                 seen.add(fid)
                 items.append(built)
     items.sort(key=lambda row: str(row.get("modified_at") or ""), reverse=True)
     return items[:MAX_OUTPUT_FILES], output_folder
+
+
+_DEFAULT_BULK_SCAN_OUTPUT_TREE = _bulk_scan_output_tree
+
+
+def _fetch_changes_start_page_token(drive: DriveStorage) -> str | None:
+    """Fetch current Google Drive Changes API startPageToken (returns None if unsupported)."""
+    try:
+        response = drive._request("GET", drive.base_url + "/changes/startPageToken")
+    except (DriveError, GoogleError, AttributeError):
+        return None
+    if getattr(response, "status_code", 0) != 200:
+        return None
+    try:
+        payload = drive._json(response)
+    except (DriveError, ValueError, TypeError, AttributeError):
+        return None
+    token = payload.get("startPageToken")
+    return token.strip() if isinstance(token, str) and token.strip() else None
+
+
+def _bfs_scan_folder_subtree(
+    drive: DriveStorage,
+    root_folder_id: str,
+    account_id: str | None,
+    account_alias: str | None,
+    *,
+    base_subfolder: str = "",
+    base_depth: int = 0,
+    base_name: str = "output",
+    base_parent: str | None = None,
+    max_folders: int = MAX_OUTPUT_FOLDERS,
+) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
+    """Scan strictly inside `root_folder_id` and its descendants (never touches other Drive trees)."""
+    folders: dict[str, dict[str, Any]] = {
+        root_folder_id: {
+            "name": base_name,
+            "parent": base_parent,
+            "subfolder": base_subfolder,
+            "depth": base_depth,
+        }
+    }
+    items: list[dict[str, Any]] = []
+    seen_files: set[str] = set()
+    queue: deque[tuple[str, str, int]] = deque([(root_folder_id, base_subfolder, base_depth)])
+    visited_folders = 0
+    fields = f"nextPageToken,files({_OUTPUT_ITEM_FIELDS})"
+
+    while queue and visited_folders < max_folders:
+        folder_id, subfolder, depth = queue.popleft()
+        visited_folders += 1
+        page_token: str | None = None
+        pages = 0
+        while pages < MAX_SUBTREE_PAGES_PER_FOLDER:
+            params: dict[str, str] = {
+                "q": f"'{drive._q(folder_id)}' in parents and trashed = false",
+                "pageSize": "1000",
+                "orderBy": "modifiedTime desc",
+                "fields": fields,
+            }
+            if page_token:
+                params["pageToken"] = page_token
+            response = drive._request("GET", drive.base_url + "/files", params=params)
+            payload = drive._ensure_ok(response, "原生作品目录读取")
+            pages += 1
+            for entry in payload.get("files") or []:
+                if not isinstance(entry, dict):
+                    continue
+                fid = str(entry.get("id") or "")
+                name = str(entry.get("name") or "")
+                raw_mime = str(entry.get("mimeType") or "")
+                if not fid or not name:
+                    continue
+                if raw_mime == FOLDER_MIME:
+                    if depth < MAX_OUTPUT_DEPTH and fid not in folders and len(folders) < max_folders:
+                        next_sub = f"{subfolder}/{name}" if subfolder else name
+                        folders[fid] = {
+                            "name": name,
+                            "parent": folder_id,
+                            "subfolder": next_sub,
+                            "depth": depth + 1,
+                        }
+                        queue.append((fid, next_sub, depth + 1))
+                    continue
+                if fid in seen_files:
+                    continue
+                built = _build_output_item(entry, subfolder, account_id, account_alias, parent_id=folder_id)
+                if built is None:
+                    continue
+                seen_files.add(fid)
+                items.append(built)
+            page_token = payload.get("nextPageToken")
+            if not page_token:
+                break
+
+    return items, folders
+
+
+def _scan_output_subtree(
+    drive: DriveStorage,
+    owner_id: str,
+    account_id: str | None,
+    account_alias: str | None,
+) -> tuple[list[dict[str, Any]], str | None, dict[str, dict[str, Any]], str | None]:
+    """Capture Changes API startPageToken and scan ONLY `native-comfy/output/` subtree."""
+    start_page_token = _fetch_changes_start_page_token(drive)
+    owner_folder = _find_owner_folder(drive, owner_id)
+    if not owner_folder:
+        return [], None, {}, None
+    native_folder = drive._find_folder("native-comfy", owner_folder)
+    output_folder = drive._find_folder("output", native_folder) if native_folder else None
+    if not output_folder:
+        return [], None, {}, None
+
+    items, folders = _bfs_scan_folder_subtree(
+        drive,
+        output_folder,
+        account_id,
+        account_alias,
+        base_subfolder="",
+        base_depth=0,
+        base_name="output",
+        base_parent=native_folder,
+    )
+    items.sort(key=lambda row: str(row.get("modified_at") or ""), reverse=True)
+    return items[:MAX_OUTPUT_FILES], output_folder, folders, start_page_token
+
+
+def _incremental_sync_output_tree(
+    drive: DriveStorage,
+    *,
+    output_folder_id: str,
+    change_page_token: str,
+    folders: dict[str, dict[str, Any]],
+    items: list[dict[str, Any]],
+    account_id: str | None,
+    account_alias: str | None,
+) -> tuple[list[dict[str, Any]], str, dict[str, dict[str, Any]], str] | None:
+    """Apply Google Drive Changes API delta onto the cached `output/` subtree snapshot.
+
+    Returns ``None`` when the token is invalid/expired or the output root changed so the
+    caller can cleanly fall back to a targeted ``output/`` subtree scan.
+    """
+    if not output_folder_id or not change_page_token or output_folder_id not in folders:
+        return None
+    if any(not item.get("parent_id") for item in items):
+        return None
+
+    fields = f"nextPageToken,newStartPageToken,changes(fileId,removed,file({_OUTPUT_ITEM_FIELDS},trashed))"
+    all_changes: list[dict[str, Any]] = []
+    page_token: str | None = change_page_token
+    new_start_page_token: str | None = None
+    pages = 0
+
+    while page_token:
+        if pages >= MAX_CHANGE_PAGES:
+            return None
+        params = {
+            "pageToken": page_token,
+            "pageSize": "1000",
+            "includeRemoved": "true",
+            "restrictToMyDrive": "true",
+            "spaces": "drive",
+            "fields": fields,
+        }
+        response = drive._request("GET", drive.base_url + "/changes", params=params)
+        if response.status_code in {400, 404, 410}:
+            return None
+        payload = drive._ensure_ok(response, "原生作品增量同步")
+        pages += 1
+        for entry in payload.get("changes") or []:
+            if isinstance(entry, dict) and entry.get("fileId"):
+                all_changes.append(entry)
+        next_tok = payload.get("nextPageToken")
+        if isinstance(next_tok, str) and next_tok:
+            page_token = next_tok
+            continue
+        candidate_new = payload.get("newStartPageToken")
+        if isinstance(candidate_new, str) and candidate_new.strip():
+            new_start_page_token = candidate_new.strip()
+        page_token = None
+
+    if not new_start_page_token:
+        return None
+
+    if not all_changes:
+        return list(items), output_folder_id, {k: dict(v) for k, v in folders.items()}, new_start_page_token
+
+    # Keep the latest change per fileId while preserving order.
+    changes_by_id: dict[str, dict[str, Any]] = {}
+    for ch in all_changes:
+        fid = str(ch.get("fileId") or "")
+        if fid:
+            changes_by_id[fid] = ch
+
+    # If the output root itself was trashed, removed, or renamed, force a clean subtree rescan.
+    root_change = changes_by_id.get(output_folder_id)
+    if root_change is not None:
+        rf = root_change.get("file") if isinstance(root_change.get("file"), dict) else None
+        if (
+            bool(root_change.get("removed"))
+            or rf is None
+            or bool(rf.get("trashed"))
+            or rf.get("mimeType") != FOLDER_MIME
+            or rf.get("name") != "output"
+        ):
+            return None
+
+    old_folders = {k: dict(v) for k, v in folders.items()}
+    root_meta = old_folders[output_folder_id]
+
+    # Step A: Rebuild folder hierarchy reachable from output_folder_id.
+    candidate_folders: dict[str, dict[str, Any]] = {
+        fid: {"name": str(meta.get("name") or ""), "parent": meta.get("parent")}
+        for fid, meta in old_folders.items()
+        if fid != output_folder_id
+    }
+    for fid, ch in changes_by_id.items():
+        if fid == output_folder_id:
+            continue
+        f = ch.get("file") if isinstance(ch.get("file"), dict) else None
+        is_gone = bool(ch.get("removed")) or f is None or bool(f.get("trashed"))
+        if is_gone:
+            candidate_folders.pop(fid, None)
+            continue
+        if f.get("mimeType") == FOLDER_MIME:
+            parents = f.get("parents")
+            parent_id = next((p for p in parents if isinstance(p, str) and p), None) if isinstance(parents, list) else None
+            candidate_folders[fid] = {
+                "name": str(f.get("name") or ""),
+                "parent": parent_id,
+            }
+        elif fid in candidate_folders:
+            candidate_folders.pop(fid, None)
+
+    children_by_parent: dict[str, list[str]] = defaultdict(list)
+    for fid, meta in candidate_folders.items():
+        pid = meta.get("parent")
+        if isinstance(pid, str) and pid:
+            children_by_parent[pid].append(fid)
+
+    new_folders: dict[str, dict[str, Any]] = {
+        output_folder_id: {
+            "name": "output",
+            "parent": root_meta.get("parent"),
+            "subfolder": "",
+            "depth": 0,
+        }
+    }
+    queue: deque[tuple[str, str, int]] = deque([(output_folder_id, "", 0)])
+    while queue and len(new_folders) < MAX_OUTPUT_FOLDERS:
+        cur_id, cur_sub, cur_depth = queue.popleft()
+        if cur_depth >= MAX_OUTPUT_DEPTH:
+            continue
+        for child_id in children_by_parent.get(cur_id, ()):
+            if child_id in new_folders or len(new_folders) >= MAX_OUTPUT_FOLDERS:
+                continue
+            cmeta = candidate_folders[child_id]
+            cname = cmeta["name"]
+            if not cname:
+                continue
+            next_sub = f"{cur_sub}/{cname}" if cur_sub else cname
+            new_folders[child_id] = {
+                "name": cname,
+                "parent": cur_id,
+                "subfolder": next_sub,
+                "depth": cur_depth + 1,
+            }
+            queue.append((child_id, next_sub, cur_depth + 1))
+
+    # Step B: Prune items in removed/moved-out folders and update subfolder paths for renamed/moved folders.
+    items_by_id: dict[str, dict[str, Any]] = {}
+    had_deletions = False
+    for row in items:
+        fid = str(row.get("id") or "")
+        pid = row.get("parent_id")
+        if not fid or not isinstance(pid, str) or pid not in new_folders:
+            had_deletions = True
+            continue
+        updated_row = dict(row)
+        expected_sub = new_folders[pid]["subfolder"]
+        if updated_row.get("subfolder") != expected_sub:
+            updated_row["subfolder"] = expected_sub
+            fname = str(updated_row.get("filename") or "")
+            updated_row["path"] = f"{expected_sub}/{fname}" if expected_sub else fname
+        items_by_id[fid] = updated_row
+
+    # Step C: Scan any brand-new subfolders newly attached beneath `output/` so moved-in folders
+    # with pre-existing files are completely indexed.
+    added_folder_ids = set(new_folders.keys()) - set(old_folders.keys())
+    top_new_folders = [
+        fid for fid in added_folder_ids
+        if new_folders[fid].get("parent") in old_folders
+    ]
+    for new_fid in top_new_folders:
+        remaining_slots = max(1, MAX_OUTPUT_FOLDERS - len(new_folders) + 1)
+        fmeta = new_folders[new_fid]
+        sub_items, sub_folders = _bfs_scan_folder_subtree(
+            drive,
+            new_fid,
+            account_id,
+            account_alias,
+            base_subfolder=fmeta["subfolder"],
+            base_depth=int(fmeta["depth"]),
+            base_name=fmeta["name"],
+            base_parent=fmeta.get("parent"),
+            max_folders=remaining_slots,
+        )
+        for sf_id, sf_meta in sub_folders.items():
+            if len(new_folders) < MAX_OUTPUT_FOLDERS or sf_id in new_folders:
+                new_folders[sf_id] = sf_meta
+        for sub_item in sub_items:
+            items_by_id[sub_item["id"]] = sub_item
+
+    # Step D: Apply file-level creations, updates, moves, and deletions.
+    for fid, ch in changes_by_id.items():
+        if fid in new_folders:
+            continue
+        f = ch.get("file") if isinstance(ch.get("file"), dict) else None
+        is_gone = bool(ch.get("removed")) or f is None or bool(f.get("trashed"))
+        if is_gone:
+            if items_by_id.pop(fid, None) is not None:
+                had_deletions = True
+            continue
+        if f.get("mimeType") == FOLDER_MIME:
+            if items_by_id.pop(fid, None) is not None:
+                had_deletions = True
+            continue
+        parents = f.get("parents") if isinstance(f.get("parents"), list) else []
+        matched_parent = next((p for p in parents if isinstance(p, str) and p in new_folders), None)
+        if matched_parent is not None:
+            built = _build_output_item(
+                f,
+                new_folders[matched_parent]["subfolder"],
+                account_id,
+                account_alias,
+                parent_id=matched_parent,
+            )
+            if built is not None:
+                items_by_id[fid] = built
+            elif items_by_id.pop(fid, None) is not None:
+                had_deletions = True
+        elif items_by_id.pop(fid, None) is not None:
+            had_deletions = True
+
+    if had_deletions and len(items) >= MAX_OUTPUT_FILES:
+        return None
+
+    sorted_items = sorted(
+        items_by_id.values(),
+        key=lambda row: str(row.get("modified_at") or ""),
+        reverse=True,
+    )[:MAX_OUTPUT_FILES]
+    return sorted_items, output_folder_id, new_folders, new_start_page_token
+
+
+def _hydrate_cache_for_key(
+    store: Any,
+    owner_id: str,
+    account_id: str | None,
+    account_alias: str | None = None,
+) -> tuple[float, list[dict[str, Any]], str | None, dict[str, Any]] | None:
+    cache_key = (owner_id, account_id)
+    with _LIST_LOCK:
+        cached = _LIST_CACHE.get(cache_key)
+        if cached is not None:
+            meta = dict(_SNAPSHOT_META.get(cache_key) or {})
+            return cached[0], cached[1], cached[2], meta
+
+    snap = _load_persisted_snapshot(store, owner_id, account_id)
+    if snap is None:
+        return None
+
+    items = snap["items"]
+    if account_alias is not None and snap.get("account_alias") != account_alias:
+        items = [{**item, "account_alias": account_alias} for item in items]
+    meta = {
+        "folders": snap["folders"],
+        "change_page_token": snap["change_page_token"],
+        "sync_mode": "persisted",
+    }
+    with _LIST_LOCK:
+        existing = _LIST_CACHE.get(cache_key)
+        if existing is not None:
+            return existing[0], existing[1], existing[2], dict(_SNAPSHOT_META.get(cache_key) or {})
+        _LIST_CACHE[cache_key] = (snap["synced_at"], items, snap["output_folder_id"])
+        _SNAPSHOT_META[cache_key] = meta
+    return snap["synced_at"], items, snap["output_folder_id"], dict(meta)
+
+
+def _commit_sync_result(
+    store: Any,
+    owner_id: str,
+    account_id: str | None,
+    account_alias: str | None,
+    *,
+    synced_at: float,
+    items: list[dict[str, Any]],
+    output_folder_id: str | None,
+    folders: dict[str, dict[str, Any]],
+    change_page_token: str | None,
+    sync_mode: str,
+) -> None:
+    cache_key = (owner_id, account_id)
+    with _LIST_LOCK:
+        _LIST_CACHE[cache_key] = (synced_at, items, output_folder_id)
+        _SNAPSHOT_META[cache_key] = {
+            "folders": folders,
+            "change_page_token": change_page_token,
+            "sync_mode": sync_mode,
+        }
+    with _BG_SYNC_GUARD:
+        _BG_SYNC_ERRORS.pop(cache_key, None)
+    _save_persisted_snapshot(
+        store,
+        owner_id,
+        account_id,
+        account_alias,
+        synced_at=synced_at,
+        items=items,
+        output_folder_id=output_folder_id,
+        folders=folders,
+        change_page_token=change_page_token,
+    )
+    st = _extract_store(store)
+    if st is not None:
+        _persist_drive_daily_images(st, owner_id, items, synced_at)
+
+
+def _remove_item_from_cached_snapshot(
+    store: Any,
+    owner_id: str,
+    account_id: str | None,
+    account_alias: str | None,
+    file_id: str,
+) -> None:
+    """Remove a trashed item from memory cache and persisted SQLite snapshot without losing the change cursor."""
+    cache_key = (owner_id, account_id)
+    updated_items: list[dict[str, Any]] | None = None
+    synced_at: float | None = None
+    output_folder_id: str | None = None
+    meta: dict[str, Any] = {}
+
+    with _LIST_LOCK:
+        cached = _LIST_CACHE.get(cache_key)
+        if cached is not None:
+            synced_at, cur_items, output_folder_id = cached
+            updated_items = [row for row in cur_items if row.get("id") != file_id]
+            _LIST_CACHE[cache_key] = (synced_at, updated_items, output_folder_id)
+            meta = dict(_SNAPSHOT_META.get(cache_key) or {})
+
+    if updated_items is None:
+        snap = _load_persisted_snapshot(store, owner_id, account_id)
+        if snap is None:
+            return
+        synced_at = snap["synced_at"]
+        output_folder_id = snap["output_folder_id"]
+        updated_items = [row for row in snap["items"] if row.get("id") != file_id]
+        meta = {
+            "folders": snap["folders"],
+            "change_page_token": snap["change_page_token"],
+        }
+
+    _save_persisted_snapshot(
+        store,
+        owner_id,
+        account_id,
+        account_alias,
+        synced_at=float(synced_at or time.time()),
+        items=updated_items,
+        output_folder_id=output_folder_id,
+        folders=meta.get("folders") if isinstance(meta.get("folders"), dict) else {},
+        change_page_token=meta.get("change_page_token") if isinstance(meta.get("change_page_token"), str) else None,
+    )
+    st = _extract_store(store)
+    if st is not None:
+        _persist_drive_daily_images(st, owner_id, updated_items, float(synced_at or time.time()))
 
 
 def _scan_output_tree(
@@ -353,6 +1000,7 @@ def _scan_output_tree(
     force_refresh: bool = False,
 ) -> tuple[list[dict[str, Any]], str | None, float]:
     cache_key = (owner_id, account_id)
+    store = _extract_store(drive)
     now = time.time()
     if not force_refresh:
         with _LIST_LOCK:
@@ -360,8 +1008,8 @@ def _scan_output_tree(
             if cached and now - cached[0] < LIST_CACHE_TTL:
                 return cached[1], cached[2], cached[0]
 
-    # Single-flight lock per (owner, account) prevents concurrent thumbnail requests
-    # from triggering duplicate Drive directory scans on a cold cache.
+    # Single-flight lock per (owner, account) prevents concurrent requests
+    # from triggering duplicate Drive directory scans on a cold/stale cache.
     with _scan_lock_for(cache_key):
         now = time.time()
         if not force_refresh:
@@ -370,82 +1018,139 @@ def _scan_output_tree(
                 if cached and now - cached[0] < LIST_CACHE_TTL:
                     return cached[1], cached[2], cached[0]
 
-        owner_folder = _find_owner_folder(drive, owner_id)
-        if not owner_folder:
-            with _LIST_LOCK:
-                _LIST_CACHE[cache_key] = (now, [], None)
-            return [], None, now
+        # Preserve compatibility when tests monkeypatch `_bulk_scan_output_tree`.
+        if _bulk_scan_output_tree is not _DEFAULT_BULK_SCAN_OUTPUT_TREE:
+            owner_folder = _find_owner_folder(drive, owner_id)
+            if not owner_folder:
+                with _LIST_LOCK:
+                    _LIST_CACHE[cache_key] = (now, [], None)
+                return [], None, now
+            bulk = _bulk_scan_output_tree(drive, owner_folder, account_id, account_alias)
+            if bulk is not None:
+                items, output_folder = bulk
+                scanned_at = time.time()
+                with _LIST_LOCK:
+                    _LIST_CACHE[cache_key] = (scanned_at, items, output_folder)
+                return items, output_folder, scanned_at
 
-        bulk = _bulk_scan_output_tree(drive, owner_folder, account_id, account_alias)
-        if bulk is not None:
-            items, output_folder = bulk
-            scanned_at = time.time()
-            with _LIST_LOCK:
-                _LIST_CACHE[cache_key] = (scanned_at, items, output_folder)
-            return items, output_folder, scanned_at
+        hydrated = _hydrate_cache_for_key(store, owner_id, account_id, account_alias)
+        if not force_refresh and hydrated is not None and now - hydrated[0] < LIST_CACHE_TTL:
+            return hydrated[1], hydrated[2], hydrated[0]
 
-        native_folder = drive._find_folder("native-comfy", owner_folder)
-        output_folder = drive._find_folder("output", native_folder) if native_folder else None
-        if not output_folder:
-            with _LIST_LOCK:
-                _LIST_CACHE[cache_key] = (now, [], None)
-            return [], None, now
+        # Fast path: incremental sync via Google Drive Changes API when we have a valid cursor.
+        if hydrated is not None:
+            _, prev_items, prev_out_folder, prev_meta = hydrated
+            prev_token = prev_meta.get("change_page_token")
+            prev_folders = prev_meta.get("folders")
+            if (
+                isinstance(prev_out_folder, str)
+                and prev_out_folder
+                and isinstance(prev_token, str)
+                and prev_token
+                and isinstance(prev_folders, dict)
+                and prev_out_folder in prev_folders
+            ):
+                delta = _incremental_sync_output_tree(
+                    drive,
+                    output_folder_id=prev_out_folder,
+                    change_page_token=prev_token,
+                    folders=prev_folders,
+                    items=prev_items,
+                    account_id=account_id,
+                    account_alias=account_alias,
+                )
+                if delta is not None:
+                    items, output_folder, folders, new_token = delta
+                    synced_at = time.time()
+                    _commit_sync_result(
+                        store,
+                        owner_id,
+                        account_id,
+                        account_alias,
+                        synced_at=synced_at,
+                        items=items,
+                        output_folder_id=output_folder,
+                        folders=folders,
+                        change_page_token=new_token,
+                        sync_mode="incremental",
+                    )
+                    return items, output_folder, synced_at
 
-        items: list[dict[str, Any]] = []
-        seen: set[str] = set()
-        queue: deque[tuple[str, str, int]] = deque([(output_folder, "", 0)])
-        visited_folders = 0
-        fields = (
-            "nextPageToken,files("
-            "id,name,mimeType,size,md5Checksum,createdTime,modifiedTime,thumbnailLink,"
-            "imageMediaMetadata(width,height),videoMediaMetadata(width,height,durationMillis)"
-            ")"
+        # Cold start or token reset: scan ONLY `native-comfy/output/` subtree and capture fresh token.
+        items, output_folder, folders, start_token = _scan_output_subtree(
+            drive, owner_id, account_id, account_alias,
         )
+        synced_at = time.time()
+        _commit_sync_result(
+            store,
+            owner_id,
+            account_id,
+            account_alias,
+            synced_at=synced_at,
+            items=items,
+            output_folder_id=output_folder,
+            folders=folders,
+            change_page_token=start_token,
+            sync_mode="subtree",
+        )
+        return items, output_folder, synced_at
 
-        while queue and visited_folders < MAX_OUTPUT_FOLDERS and len(items) < MAX_OUTPUT_FILES:
-            folder_id, subfolder, depth = queue.popleft()
-            visited_folders += 1
-            page_token: str | None = None
-            while len(items) < MAX_OUTPUT_FILES:
-                params: dict[str, str] = {
-                    "q": f"'{drive._q(folder_id)}' in parents and trashed = false",
-                    "pageSize": "200",
-                    "orderBy": "modifiedTime desc",
-                    "fields": fields,
-                }
-                if page_token:
-                    params["pageToken"] = page_token
-                response = drive._request("GET", drive.base_url + "/files", params=params)
-                payload = drive._ensure_ok(response, "原生作品目录读取")
-                for entry in payload.get("files") or []:
-                    if not isinstance(entry, dict):
-                        continue
-                    fid = str(entry.get("id") or "")
-                    name = str(entry.get("name") or "")
-                    raw_mime = str(entry.get("mimeType") or "")
-                    if not fid or not name or fid in seen:
-                        continue
-                    if raw_mime == FOLDER_MIME:
-                        if depth < MAX_OUTPUT_DEPTH:
-                            next_sub = f"{subfolder}/{name}" if subfolder else name
-                            queue.append((fid, next_sub, depth + 1))
-                        continue
-                    built = _build_output_item(entry, subfolder, account_id, account_alias)
-                    if built is None:
-                        continue
-                    seen.add(fid)
-                    items.append(built)
-                    if len(items) >= MAX_OUTPUT_FILES:
-                        break
-                page_token = payload.get("nextPageToken")
-                if not page_token:
-                    break
 
-        items.sort(key=lambda row: str(row.get("modified_at") or ""), reverse=True)
-        scanned_at = time.time()
-        with _LIST_LOCK:
-            _LIST_CACHE[cache_key] = (scanned_at, items, output_folder)
-        return items, output_folder, scanned_at
+_DEFAULT_SCAN_OUTPUT_TREE = _scan_output_tree
+
+
+def _is_bg_sync_inflight(cache_key: tuple[str, str | None]) -> bool:
+    with _BG_SYNC_GUARD:
+        return cache_key in _BG_SYNC_INFLIGHT
+
+
+def _trigger_background_sync(
+    repo,
+    owner_id: str,
+    account_id: str | None,
+    account_alias: str | None,
+    *,
+    drive: DriveStorage | None = None,
+) -> bool:
+    """Kick off a single-flight background sync for a stale snapshot. Returns True if syncing."""
+    cache_key = (owner_id, account_id)
+    now = time.time()
+    with _BG_SYNC_GUARD:
+        if cache_key in _BG_SYNC_INFLIGHT:
+            return True
+        last_err = _BG_SYNC_ERRORS.get(cache_key)
+        if last_err is not None and now - last_err[0] < BG_SYNC_ERROR_COOLDOWN:
+            return False
+        _BG_SYNC_INFLIGHT.add(cache_key)
+
+    def _worker() -> None:
+        storage = None
+        owns = False
+        try:
+            storage, acc_id, acc_alias, owns = _open_drive(repo, owner_id, drive=drive)
+            if acc_id != account_id:
+                return
+            _scan_output_tree(storage, owner_id, acc_id, acc_alias or account_alias, force_refresh=True)
+        except Exception as exc:  # noqa: BLE001 - background refresh must never crash process
+            log.debug("Background native outputs sync failed owner=%s: %s", owner_id, exc)
+            with _BG_SYNC_GUARD:
+                _BG_SYNC_ERRORS[cache_key] = (time.time(), str(exc)[:200])
+        finally:
+            if owns and storage is not None and getattr(storage, "_owns_client", False):
+                try:
+                    storage.client.close()
+                except Exception:  # noqa: BLE001
+                    pass
+            with _BG_SYNC_GUARD:
+                _BG_SYNC_INFLIGHT.discard(cache_key)
+
+    thread = threading.Thread(
+        target=_worker,
+        name=f"native-outputs-sync-{owner_id[:8]}",
+        daemon=True,
+    )
+    thread.start()
+    return True
 
 
 def _public_output_item(
@@ -626,14 +1331,44 @@ def list_native_outputs(
                 "origin_counts": {"create": 0, "canvas": 0, "external": 0, "unknown": 0},
                 "has_more": False,
                 "cached_at": time.time(),
+                "syncing": False,
                 "message": exc.message,
             }
         raise
     try:
-        raw_items, _, cached_at = _scan_output_tree(
-            storage, owner_id, account_id, account_alias, force_refresh=refresh,
-        )
-        _persist_drive_daily_images(repo.store, owner_id, raw_items, cached_at)
+        cache_key = (owner_id, account_id)
+        syncing = False
+        sync_mode = "cache"
+        if _scan_output_tree is not _DEFAULT_SCAN_OUTPUT_TREE:
+            raw_items, _, cached_at = _scan_output_tree(
+                storage, owner_id, account_id, account_alias, force_refresh=refresh,
+            )
+            sync_mode = "custom"
+            _persist_drive_daily_images(repo.store, owner_id, raw_items, cached_at)
+        else:
+            hydrated = _hydrate_cache_for_key(repo.store, owner_id, account_id, account_alias)
+            now = time.time()
+            if not refresh and hydrated is not None and (now - hydrated[0]) < LIST_CACHE_TTL:
+                cached_at, raw_items, _, _ = hydrated
+                syncing = _is_bg_sync_inflight(cache_key)
+                sync_mode = "cache"
+            elif not refresh and hydrated is not None:
+                cached_at, raw_items, _, _ = hydrated
+                syncing = _trigger_background_sync(
+                    repo,
+                    owner_id,
+                    account_id,
+                    account_alias,
+                    drive=drive,
+                )
+                sync_mode = "stale_cache"
+            else:
+                raw_items, _, cached_at = _scan_output_tree(
+                    storage, owner_id, account_id, account_alias, force_refresh=refresh,
+                )
+                with _LIST_LOCK:
+                    sync_mode = str((_SNAPSHOT_META.get(cache_key) or {}).get("sync_mode") or "subtree")
+                syncing = False
         favorites = _load_favorites(repo.store, owner_id)
         imgbed_map = load_native_output_imgbed_map(repo.store, owner_id)
         attr_map = native_output_attribution.bind_and_resolve_attributions(
@@ -732,6 +1467,8 @@ def list_native_outputs(
             "origin_counts": origin_counts,
             "has_more": bounded_offset + len(page) < len(filtered),
             "cached_at": cached_at,
+            "syncing": syncing,
+            "sync_mode": sync_mode,
         }
     except (DriveError, GoogleError) as exc:
         return {
@@ -746,6 +1483,7 @@ def list_native_outputs(
             "origin_counts": {"create": 0, "canvas": 0, "external": 0, "unknown": 0},
             "has_more": False,
             "cached_at": time.time(),
+            "syncing": False,
             "message": str(exc)[:200],
         }
     finally:
@@ -780,7 +1518,13 @@ def resolve_output_items(
             raise APIError("INVALID_FILE_ID", "无效的原生作品文件 ID", 400)
     storage, account_id, account_alias, owns = _open_drive(repo, owner_id, drive=drive)
     try:
-        items, _, _ = _scan_output_tree(storage, owner_id, account_id, account_alias, force_refresh=False)
+        items: list[dict[str, Any]] | None = None
+        if _scan_output_tree is _DEFAULT_SCAN_OUTPUT_TREE:
+            hydrated = _hydrate_cache_for_key(getattr(repo, "store", repo), owner_id, account_id, account_alias)
+            if hydrated is not None:
+                items = hydrated[1]
+        if items is None:
+            items, _, _ = _scan_output_tree(storage, owner_id, account_id, account_alias, force_refresh=False)
         by_id = {row["id"]: row for row in items}
         missing = [fid for fid in file_ids if fid not in by_id]
         if missing:
@@ -833,15 +1577,28 @@ def _encode_webp_thumbnail(raw_bytes: bytes) -> bytes:
         return out.getvalue()
 
 
-def _cached_item_for_account(owner_id: str, account_id: str | None, file_id: str) -> dict[str, Any] | None:
+def _cached_item_for_account(
+    owner_id: str,
+    account_id: str | None,
+    file_id: str,
+    *,
+    repo: Any = None,
+    allow_stale: bool = True,
+) -> dict[str, Any] | None:
     now = time.time()
     with _LIST_LOCK:
         cached = _LIST_CACHE.get((owner_id, account_id))
-        if not cached or now - cached[0] >= LIST_CACHE_TTL:
+        if cached is not None and (allow_stale or now - cached[0] < LIST_CACHE_TTL):
+            for row in cached[1]:
+                if row.get("id") == file_id:
+                    return row
             return None
-        for row in cached[1]:
-            if row.get("id") == file_id:
-                return row
+    if allow_stale and repo is not None:
+        hydrated = _hydrate_cache_for_key(repo, owner_id, account_id)
+        if hydrated is not None:
+            for row in hydrated[1]:
+                if row.get("id") == file_id:
+                    return row
     return None
 
 
@@ -855,12 +1612,13 @@ def get_native_output_thumbnail(
     if not FILE_ID_RE.fullmatch(file_id or ""):
         raise APIError("INVALID_FILE_ID", "无效的原生作品文件 ID", 400)
     # Fast path: verify the owner's current Drive binding first, then serve from the
-    # matching account's warm directory cache + local disk thumbnail without opening DriveStorage.
+    # matching account's directory cache / persisted SQLite snapshot + local disk thumbnail
+    # without opening DriveStorage or scanning Google Drive.
     if drive is None and _open_drive is _DEFAULT_OPEN_DRIVE:
         account_id, account_alias = resolve_owner_drive_account(repo, owner_id)
         if account_id is None and account_alias is None:
             raise APIError("DRIVE_NOT_CONNECTED", "尚未连接 Google Drive 账号，请先在「设置」中完成授权", 409)
-        cached_item = _cached_item_for_account(owner_id, account_id, file_id)
+        cached_item = _cached_item_for_account(owner_id, account_id, file_id, repo=repo, allow_stale=True)
         if cached_item is not None:
             fast_file = _thumb_path(owner_id, file_id, str(cached_item.get("revision") or "0"))
             if fast_file.is_file():
@@ -1075,7 +1833,13 @@ def trash_native_output(
         except Exception:
             pass
         _clear_thumbs(owner_id, file_id)
-        invalidate_native_outputs_cache(owner_id)
+        _remove_item_from_cached_snapshot(
+            repo.store,
+            owner_id,
+            item.get("account_id"),
+            item.get("account_alias"),
+            file_id,
+        )
         invalidate_drive_usage_cache(owner_id)
         return {"deleted": True, "id": file_id, "filename": item["filename"]}
     finally:

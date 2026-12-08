@@ -643,7 +643,7 @@ class GoogleService:
             from .drive_usage import invalidate_drive_usage_cache
             from .native_outputs import invalidate_native_outputs_cache
 
-            invalidate_native_outputs_cache(row["owner_id"])
+            invalidate_native_outputs_cache(row["owner_id"], store=self.store, account_id=row.get("account_id"))
             invalidate_drive_usage_cache(row["owner_id"])
         connected = self._scope_sufficient(row["oauth_purpose"], data["scope"])
         result = {"purpose": row["oauth_purpose"], "connected": connected, "owner_id": row["owner_id"]}
@@ -1130,7 +1130,7 @@ class GoogleService:
             from .drive_usage import invalidate_drive_usage_cache
             from .native_outputs import invalidate_native_outputs_cache
 
-            invalidate_native_outputs_cache(self.owner_id)
+            invalidate_native_outputs_cache(self.owner_id, store=self.store, account_id=self.account_id)
             invalidate_drive_usage_cache(self.owner_id)
         return True
 

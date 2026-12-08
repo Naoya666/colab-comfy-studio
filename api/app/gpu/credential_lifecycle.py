@@ -205,11 +205,11 @@ def confirm_remote_revoke(repo, owner, credential_id, version, status):
             patch_row(row, {"disconnect_remote_confirmed": True, "disconnect_status": status})
 
 
-def invalidate_drive_caches(owner):
+def invalidate_drive_caches(owner, *, store=None, account_id=None):
     from .drive_usage import invalidate_drive_usage_cache
     from .native_outputs import invalidate_native_outputs_cache
 
-    invalidate_native_outputs_cache(owner)
+    invalidate_native_outputs_cache(owner, store=store, account_id=account_id)
     invalidate_drive_usage_cache(owner)
 
 

@@ -650,7 +650,7 @@ class AccountService:
         from .drive_usage import invalidate_drive_usage_cache
         from .native_outputs import invalidate_native_outputs_cache
 
-        invalidate_native_outputs_cache(self.owner_id)
+        invalidate_native_outputs_cache(self.owner_id, store=self.repo, account_id=account_id)
         invalidate_drive_usage_cache(self.owner_id)
         result = {
             "account_id": account_id,

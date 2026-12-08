@@ -321,7 +321,7 @@ def change(service, account_id, action, body, key=None):
     from .google import GoogleService, invalidate_token_cache
 
     invalidate_token_cache(repo, owner)
-    invalidate_drive_caches(owner)
+    invalidate_drive_caches(owner, store=repo, account_id=account_id)
     if body.get("revoke_remote") and kept:
         google = GoogleService(repo, owner, account_id=account_id)
         for ident, version, data in kept:

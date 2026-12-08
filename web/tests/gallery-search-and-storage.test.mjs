@@ -105,3 +105,13 @@ test('native gallery and settings page wire batch ZIP download and local storage
   assert.match(governance, /vacuumLocalSqlite/);
   assert.match(governance, /createLocalSqliteSnapshot/);
 });
+
+test('NativeGalleryPanel caches list across tab remounts and handles SWR background syncing', () => {
+  const nativeGallery = readFileSync(join(webRoot, 'src/components/NativeGalleryPanel.tsx'), 'utf8');
+  const gpuApi = readFileSync(join(webRoot, 'src/lib/gpu-api.ts'), 'utf8');
+
+  assert.match(gpuApi, /syncing\?:\s*boolean/);
+  assert.match(nativeGallery, /nativeGalleryCache/);
+  assert.match(nativeGallery, /data\.syncing/);
+  assert.match(nativeGallery, /后台同步中…/);
+});

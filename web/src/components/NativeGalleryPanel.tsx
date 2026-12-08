@@ -26,6 +26,36 @@ type Filter = 'all' | 'image' | 'video' | 'favorite' | 'unfavorited' | 'imgbed';
 
 const PAGE_SIZE = 48;
 const EMPTY_IMGBED_OVERRIDES: Record<string, ImgBedAssetInfo | null> = {};
+const MAX_CACHE_ENTRIES = 8;
+const BG_SYNC_POLL_MS = 1500;
+const BG_SYNC_MAX_POLLS = 12;
+
+type CachedGalleryState = {
+  page: NativeOutputsPage;
+  items: NativeOutputAsset[];
+};
+
+const nativeGalleryCache = new Map<string, CachedGalleryState>();
+
+function buildGalleryCacheKey(
+  filter: Filter,
+  query: string,
+  subfolder: string,
+  workflowFilter: string,
+  originFilter: NativeOutputOriginFilter,
+): string {
+  return JSON.stringify([filter, query.trim(), subfolder, workflowFilter, originFilter]);
+}
+
+function writeGalleryCache(key: string, entry: CachedGalleryState): void {
+  if (nativeGalleryCache.has(key)) nativeGalleryCache.delete(key);
+  nativeGalleryCache.set(key, entry);
+  while (nativeGalleryCache.size > MAX_CACHE_ENTRIES) {
+    const oldest = nativeGalleryCache.keys().next().value;
+    if (oldest === undefined) break;
+    nativeGalleryCache.delete(oldest);
+  }
+}
 
 function dimsLabel(item: NativeOutputAsset): string {
   if (item.width && item.height) return `${item.width} × ${item.height}`;
@@ -78,9 +108,15 @@ export function NativeGalleryPanel({
     else setLocalWorkflowFilter(next);
   };
   const [originFilter, setOriginFilter] = useState<NativeOutputOriginFilter>('all');
-  const [page, setPage] = useState<NativeOutputsPage | null>(null);
-  const [items, setItems] = useState<NativeOutputAsset[]>([]);
+  const cacheKey = useMemo(
+    () => buildGalleryCacheKey(filter, query, subfolder, workflowFilter, originFilter),
+    [filter, query, subfolder, workflowFilter, originFilter],
+  );
+  const initialCached = nativeGalleryCache.get(cacheKey) || null;
+  const [page, setPage] = useState<NativeOutputsPage | null>(() => initialCached?.page ?? null);
+  const [items, setItems] = useState<NativeOutputAsset[]>(() => initialCached?.items ?? []);
   const [loading, setLoading] = useState(false);
+  const [backgroundSyncing, setBackgroundSyncing] = useState(() => Boolean(initialCached?.page?.syncing));
   const [loadingMore, setLoadingMore] = useState(false);
   const [error, setError] = useState('');
   const [brokenThumbs, setBrokenThumbs] = useState<Set<string>>(() => new Set());
@@ -94,20 +130,38 @@ export function NativeGalleryPanel({
   const [imgbedBatchAction, setImgbedBatchAction] = useState<ImgBedBatchAction | null>(null);
   const [backfillingAttribution, setBackfillingAttribution] = useState(false);
   const seqRef = useRef(0);
+  const itemsCountRef = useRef(items.length);
+  const syncPollTimerRef = useRef<number | null>(null);
+  const syncPollCountRef = useRef(0);
 
-  const load = useCallback(async (opts: { refresh?: boolean; append?: boolean; offset?: number } = {}) => {
+  itemsCountRef.current = items.length;
+
+  const clearSyncPoll = useCallback(() => {
+    if (syncPollTimerRef.current !== null) {
+      window.clearTimeout(syncPollTimerRef.current);
+      syncPollTimerRef.current = null;
+    }
+  }, []);
+
+  const load = useCallback(async (opts: { refresh?: boolean; append?: boolean; offset?: number; silent?: boolean } = {}) => {
     const seq = ++seqRef.current;
     const append = Boolean(opts.append);
+    const silent = Boolean(opts.silent);
+    if (!silent) {
+      clearSyncPoll();
+      syncPollCountRef.current = 0;
+    }
     if (append) setLoadingMore(true);
-    else setLoading(true);
-    setError('');
+    else if (!silent) setLoading(true);
+    if (!silent) setError('');
     try {
       const mediaType = filter === 'image' ? 'image' : filter === 'video' ? 'video' : 'all';
       const favorite = filter === 'favorite' ? 'only' : filter === 'unfavorited' ? 'unfavorited' : 'all';
       const imgbed = filter === 'imgbed' ? 'only' : 'all';
+      const effectiveLimit = silent && !append ? Math.max(PAGE_SIZE, Math.min(200, itemsCountRef.current || PAGE_SIZE)) : PAGE_SIZE;
       const data = await getNativeOutputs({
         refresh: Boolean(opts.refresh),
-        limit: PAGE_SIZE,
+        limit: effectiveLimit,
         offset: opts.offset ?? 0,
         mediaType,
         favorite,
@@ -119,21 +173,56 @@ export function NativeGalleryPanel({
       });
       if (seq !== seqRef.current) return;
       setPage(data);
-      setItems((curr) => (append ? [...curr, ...data.items.filter((x) => !curr.some((c) => c.id === x.id))] : data.items));
+      setBackgroundSyncing(Boolean(data.syncing));
+      setItems((curr) => {
+        const nextItems = append
+          ? [...curr, ...data.items.filter((x) => !curr.some((c) => c.id === x.id))]
+          : data.items;
+        if (data.connected) {
+          writeGalleryCache(cacheKey, { page: data, items: nextItems });
+        } else {
+          nativeGalleryCache.clear();
+        }
+        return nextItems;
+      });
+      if (data.connected && data.syncing && !opts.refresh && syncPollCountRef.current < BG_SYNC_MAX_POLLS) {
+        clearSyncPoll();
+        syncPollTimerRef.current = window.setTimeout(() => {
+          syncPollCountRef.current += 1;
+          void load({ offset: 0, silent: true });
+        }, BG_SYNC_POLL_MS);
+      } else {
+        clearSyncPoll();
+      }
     } catch (cause) {
-      if (seq === seqRef.current) setError(apiMessage(cause));
+      if (seq === seqRef.current) {
+        if (!silent) setError(apiMessage(cause));
+        setBackgroundSyncing(false);
+        clearSyncPoll();
+      }
     } finally {
       if (seq === seqRef.current) {
-        setLoading(false);
+        if (!silent) setLoading(false);
         setLoadingMore(false);
       }
     }
-  }, [filter, query, subfolder, workflowFilter, originFilter]);
+  }, [cacheKey, clearSyncPoll, filter, query, subfolder, workflowFilter, originFilter]);
 
   useEffect(() => {
-    const timer = window.setTimeout(() => void load({ offset: 0 }), query ? 220 : 0);
-    return () => window.clearTimeout(timer);
-  }, [load, query, refreshToken]);
+    clearSyncPoll();
+    syncPollCountRef.current = 0;
+    const cached = nativeGalleryCache.get(cacheKey);
+    if (cached) {
+      setPage(cached.page);
+      setItems(cached.items);
+      setBackgroundSyncing(Boolean(cached.page.syncing));
+    }
+    const timer = window.setTimeout(() => void load({ offset: 0, silent: Boolean(cached) }), query ? 220 : 0);
+    return () => {
+      window.clearTimeout(timer);
+      clearSyncPoll();
+    };
+  }, [cacheKey, clearSyncPoll, load, query, refreshToken]);
 
   const visible = useMemo(() => items
     .filter((item) => !deletedIds.has(item.id))
@@ -188,12 +277,17 @@ export function NativeGalleryPanel({
   const handleNativeAssetsUpdated = useCallback((updated: NativeOutputAsset[]) => {
     if (!updated.length) return;
     const map = new Map(updated.map((item) => [item.id, item]));
-    setItems((curr) => curr.map((item) => {
-      const next = map.get(item.id);
-      return next ? { ...item, ...next } : item;
-    }));
+    setItems((curr) => {
+      const nextItems = curr.map((item) => {
+        const next = map.get(item.id);
+        return next ? { ...item, ...next } : item;
+      });
+      const cached = nativeGalleryCache.get(cacheKey);
+      if (cached) writeGalleryCache(cacheKey, { page: cached.page, items: nextItems });
+      return nextItems;
+    });
     onAssetsUpdated?.(updated);
-  }, [onAssetsUpdated]);
+  }, [cacheKey, onAssetsUpdated]);
 
   function handleDownloadModeChange(next: ImageDownloadMode) {
     setDownloadMode(next);
@@ -291,6 +385,7 @@ export function NativeGalleryPanel({
           <ImageIcon size={20} strokeWidth={1.6} aria-hidden />
           原生作品（Drive）
           {page?.connected && <span className="pill">{page.total} 件</span>}
+          {backgroundSyncing && !loading && <span className="pill muted">后台同步中…</span>}
         </h2>
         <div className={styles.titleActions}>
           <button
@@ -299,7 +394,7 @@ export function NativeGalleryPanel({
             disabled={loading}
             onClick={() => void load({ refresh: true, offset: 0 })}
           >
-            <RefreshCw size={14} className={loading ? styles.spin : undefined} aria-hidden />
+            <RefreshCw size={14} className={loading || backgroundSyncing ? styles.spin : undefined} aria-hidden />
             {loading ? '读取中…' : '刷新 Drive'}
           </button>
           {page?.connected && (

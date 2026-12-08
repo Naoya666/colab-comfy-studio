@@ -1615,6 +1615,8 @@ export interface NativeOutputsPage {
   origin_counts?: { create: number; canvas: number; external: number; unknown: number };
   has_more: boolean;
   cached_at?: number;
+  syncing?: boolean;
+  sync_mode?: string;
   message?: string;
 }
 
