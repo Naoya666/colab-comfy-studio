@@ -101,7 +101,9 @@ async def list_outputs(
         raise APIError("VALIDATION_ERROR", "无效的收藏筛选", 422)
     if imgbed not in {"all", "only", "not_uploaded"}:
         raise APIError("VALIDATION_ERROR", "无效的图床筛选", 422)
-    if origin not in {"all", "create", "canvas", "external", "hide_external"}:
+    try:
+        native_outputs.parse_origin_filter(origin)
+    except ValueError:
         raise APIError("VALIDATION_ERROR", "无效的来源筛选", 422)
     result = await asyncio.to_thread(
         native_outputs.list_native_outputs,

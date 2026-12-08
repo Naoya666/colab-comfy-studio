@@ -1297,6 +1297,29 @@ def sync_native_drive_daily_images(
             storage.close()
 
 
+VALID_ORIGIN_TOKENS = frozenset({"create", "canvas", "external", "unknown"})
+
+
+def parse_origin_filter(origin: str) -> tuple[str, set[str] | None]:
+    """Parse the gallery `origin` query value.
+
+    Accepts `"all"`, `"hide_external"` (legacy), or a comma-separated subset of
+    `{"create", "canvas", "external", "unknown"}`.
+    """
+    raw = (origin or "").strip().lower()
+    if not raw or raw == "all":
+        return ("all", None)
+    if raw == "hide_external":
+        return ("hide_external", None)
+    tokens = [part.strip() for part in raw.split(",") if part.strip()]
+    if not tokens or any(tok not in VALID_ORIGIN_TOKENS for tok in tokens):
+        raise ValueError(f"invalid origin filter: {origin!r}")
+    selected = set(tokens)
+    if selected == VALID_ORIGIN_TOKENS:
+        return ("all", None)
+    return ("multi", selected)
+
+
 def list_native_outputs(
     repo,
     owner_id: str,
@@ -1414,7 +1437,10 @@ def list_native_outputs(
 
         q = query.strip().lower()
         wf_filter = workflow_key.strip()
-        origin_filter = origin.strip().lower() or "all"
+        try:
+            origin_mode, origin_set = parse_origin_filter(origin)
+        except ValueError:
+            origin_mode, origin_set = ("all", None)
         filtered = []
         for row in raw_items:
             is_fav = row["id"] in favorites
@@ -1423,6 +1449,7 @@ def list_native_outputs(
             row_wf_key = attr.get("workflow_key") or ""
             row_wf_title = attr.get("workflow_title") or ""
             row_origin = attr.get("origin") or ""
+            row_origin_bucket = row_origin if row_origin in ("create", "canvas", "external") else "unknown"
             row_api_key = attr.get("api_key_name") or ""
             if media_type == "image" and not row["mime"].startswith("image/"):
                 continue
@@ -1443,11 +1470,11 @@ def list_native_outputs(
                     continue
             elif wf_filter and row_wf_key != wf_filter:
                 continue
-            if origin_filter == "hide_external":
+            if origin_mode == "hide_external":
                 if row_origin == "external":
                     continue
-            elif origin_filter in ("create", "canvas", "external"):
-                if row_origin != origin_filter:
+            elif origin_mode == "multi" and origin_set is not None:
+                if row_origin_bucket not in origin_set:
                     continue
             if q and q not in f"{row['filename']} {row['subfolder']} {row_wf_title} {row_wf_key} {row_api_key}".lower():
                 continue

@@ -8711,3 +8711,256 @@
     white-space: nowrap;
   }
 }
+
+/* ───── 原生作品页紧凑布局与多选来源筛选 ───── */
+.nativeGalleryHeader {
+  flex-wrap: nowrap;
+  gap: 8px;
+}
+
+.nativeGalleryHeader h2 {
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.nativeGalleryActions {
+  flex-wrap: nowrap;
+  flex-shrink: 0;
+}
+
+.nativeActionLabelMobileHide {
+  display: inline;
+}
+
+.nativeActionLabelMobileOnly {
+  display: none;
+}
+
+.nativeSyncBadgeDesktop {
+  display: inline-flex;
+}
+
+.originMultiWrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+.originMultiTrigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 34px;
+  max-width: 220px;
+  padding: 0 10px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-full);
+  background: transparent;
+  color: var(--text-2);
+  font-size: 0.8rem;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.originMultiTrigger span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.originMultiTrigger[data-active="true"] {
+  border-color: var(--primary);
+  background: color-mix(in srgb, var(--primary) 12%, transparent);
+  color: var(--text);
+  font-weight: 600;
+}
+
+.originMultiPopover {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  z-index: 45;
+  width: 248px;
+  padding: 8px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-md);
+  background: var(--card);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.24);
+  display: grid;
+  gap: 4px;
+}
+
+.originMultiHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 2px 4px 6px;
+  border-bottom: 1px solid var(--line);
+  margin-bottom: 2px;
+}
+
+.originMultiHead span {
+  font-size: 0.74rem;
+  font-weight: 600;
+  color: var(--muted);
+}
+
+.originMultiReset {
+  border: 0;
+  background: transparent;
+  color: var(--primary);
+  font-size: 0.74rem;
+  font-weight: 600;
+  padding: 2px 4px;
+  cursor: pointer;
+}
+
+.originMultiList {
+  display: grid;
+  gap: 2px;
+}
+
+.originMultiRow {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 34px;
+  padding: 0 4px;
+  border-radius: var(--r-sm, 8px);
+}
+
+.originMultiRow:hover {
+  background: var(--card-2);
+}
+
+.originMultiCheckBtn {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 4px;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  font-size: 0.82rem;
+  text-align: left;
+  cursor: pointer;
+}
+
+.originMultiBox {
+  width: 16px;
+  height: 16px;
+  flex: none;
+  border-radius: 4px;
+  border: 1.5px solid var(--line-strong);
+  display: inline-grid;
+  place-items: center;
+  background: transparent;
+  color: var(--on-primary);
+}
+
+.originMultiBox[data-checked="true"] {
+  border-color: var(--primary);
+  background: var(--primary);
+}
+
+.originMultiName {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.originMultiCount {
+  font-size: 0.74rem;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.originMultiOnlyBtn {
+  flex: none;
+  border: 1px solid var(--line);
+  border-radius: var(--r-full);
+  background: transparent;
+  color: var(--muted);
+  font-size: 0.7rem;
+  line-height: 1;
+  padding: 4px 7px;
+  cursor: pointer;
+}
+
+.originMultiOnlyBtn:hover {
+  border-color: var(--line-strong);
+  color: var(--text);
+  background: var(--card);
+}
+
+@media (max-width: 699px) {
+  .nativeGalleryStack {
+    gap: 8px;
+  }
+
+  .nativeGalleryStack .searchBox input {
+    min-height: 38px;
+    font-size: 0.9rem;
+  }
+
+  .nativeGalleryStack .mobileFilterTrigger {
+    height: 38px;
+    padding: 0 10px;
+  }
+
+  .nativeGalleryActions :global(.button.small) {
+    min-height: 32px;
+    padding: 0 9px;
+    font-size: 0.78rem;
+  }
+
+  .nativeActionIconBtn {
+    width: 32px;
+    min-width: 32px;
+    padding: 0 !important;
+    justify-content: center;
+  }
+
+  .nativeActionLabelMobileHide,
+  .nativeSyncBadgeDesktop {
+    display: none;
+  }
+
+  .nativeActionLabelMobileOnly {
+    display: inline;
+  }
+
+  .originMultiDesktopWrap {
+    display: none;
+  }
+
+  .nativeGalleryStack .filterSelectWrap {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    width: 100%;
+    min-width: 0;
+    max-width: 100%;
+  }
+
+  .nativeGalleryStack .filterSelectWrap svg {
+    flex: none;
+  }
+
+  .nativeGalleryStack .filterSelectWrap .miniSelect {
+    flex: 1;
+    width: 100%;
+    min-width: 0;
+    max-width: 100%;
+  }
+
+  .originMultiRow {
+    min-height: 36px;
+  }
+}

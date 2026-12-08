@@ -1,12 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Check, CheckSquare, Cloud, CloudOff, CloudUpload, Film, Folder, Globe, Image as ImageIcon, Loader2, Play, RefreshCw, Search, Sparkles, Star, Trash2, Workflow, X } from 'lucide-react';
+import { Check, CheckSquare, ChevronDown, Cloud, CloudOff, CloudUpload, Film, Folder, Globe, Image as ImageIcon, Loader2, Play, RefreshCw, Search, SlidersHorizontal, Sparkles, Star, Trash2, Workflow, X } from 'lucide-react';
 import {
   apiMessage,
   backfillNativeOutputAttributions,
   getNativeOutputs,
   type ImgBedAssetInfo,
   type NativeOutputAsset,
-  type NativeOutputOriginFilter,
+  type NativeOutputOriginBucket,
   type NativeOutputsPage,
 } from '../lib/gpu-api';
 import {
@@ -37,14 +37,23 @@ type CachedGalleryState = {
 
 const nativeGalleryCache = new Map<string, CachedGalleryState>();
 
+const ALL_ORIGIN_BUCKETS: NativeOutputOriginBucket[] = ['create', 'canvas', 'external', 'unknown'];
+
+const ORIGIN_OPTIONS: { key: NativeOutputOriginBucket; label: string; shortLabel: string }[] = [
+  { key: 'create', label: 'Studio 创作页', shortLabel: '创作页' },
+  { key: 'canvas', label: '原生画布', shortLabel: '原生画布' },
+  { key: 'external', label: '外部 API', shortLabel: '外部 API' },
+  { key: 'unknown', label: '未归属', shortLabel: '未归属' },
+];
+
 function buildGalleryCacheKey(
   filter: Filter,
   query: string,
   subfolder: string,
   workflowFilter: string,
-  originFilter: NativeOutputOriginFilter,
+  originKey: string,
 ): string {
-  return JSON.stringify([filter, query.trim(), subfolder, workflowFilter, originFilter]);
+  return JSON.stringify([filter, query.trim(), subfolder, workflowFilter, originKey]);
 }
 
 function writeGalleryCache(key: string, entry: CachedGalleryState): void {
@@ -65,7 +74,7 @@ function dimsLabel(item: NativeOutputAsset): string {
 function originBadgeLabel(origin?: NativeOutputAsset['origin'], apiKeyName?: string | null): string {
   if (origin === 'create') return '创作页';
   if (origin === 'canvas') return '画布';
-  if (origin === 'external') return apiKeyName ? `外部 API · ${apiKeyName}` : '外部 API（酒馆）';
+  if (origin === 'external') return apiKeyName ? `外部 API · ${apiKeyName}` : '外部 API';
   return '';
 }
 
@@ -107,10 +116,15 @@ export function NativeGalleryPanel({
     if (onWorkflowFilterChange) onWorkflowFilterChange(next);
     else setLocalWorkflowFilter(next);
   };
-  const [originFilter, setOriginFilter] = useState<NativeOutputOriginFilter>('all');
+  const [selectedOrigins, setSelectedOrigins] = useState<NativeOutputOriginBucket[]>(() => [...ALL_ORIGIN_BUCKETS]);
+  const [mobileFiltersOpen, setMobileFiltersOpen] = useState(false);
+  const [originMenuOpen, setOriginMenuOpen] = useState(false);
+  const originMenuRef = useRef<HTMLDivElement | null>(null);
+  const isOriginFiltered = selectedOrigins.length < ALL_ORIGIN_BUCKETS.length;
+  const originCacheKey = isOriginFiltered ? selectedOrigins.join(',') : 'all';
   const cacheKey = useMemo(
-    () => buildGalleryCacheKey(filter, query, subfolder, workflowFilter, originFilter),
-    [filter, query, subfolder, workflowFilter, originFilter],
+    () => buildGalleryCacheKey(filter, query, subfolder, workflowFilter, originCacheKey),
+    [filter, query, subfolder, workflowFilter, originCacheKey],
   );
   const initialCached = nativeGalleryCache.get(cacheKey) || null;
   const [page, setPage] = useState<NativeOutputsPage | null>(() => initialCached?.page ?? null);
@@ -169,7 +183,7 @@ export function NativeGalleryPanel({
         q: query,
         subfolder,
         workflowKey: workflowFilter,
-        origin: originFilter,
+        origin: isOriginFiltered ? selectedOrigins : 'all',
       });
       if (seq !== seqRef.current) return;
       setPage(data);
@@ -206,7 +220,25 @@ export function NativeGalleryPanel({
         setLoadingMore(false);
       }
     }
-  }, [cacheKey, clearSyncPoll, filter, query, subfolder, workflowFilter, originFilter]);
+  }, [cacheKey, clearSyncPoll, filter, query, subfolder, workflowFilter, isOriginFiltered, selectedOrigins]);
+
+  useEffect(() => {
+    if (!originMenuOpen) return;
+    function onPointerDown(event: MouseEvent) {
+      if (originMenuRef.current && !originMenuRef.current.contains(event.target as Node)) {
+        setOriginMenuOpen(false);
+      }
+    }
+    function onKeyDown(event: KeyboardEvent) {
+      if (event.key === 'Escape') setOriginMenuOpen(false);
+    }
+    document.addEventListener('mousedown', onPointerDown);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', onPointerDown);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [originMenuOpen]);
 
   useEffect(() => {
     clearSyncPoll();
@@ -372,6 +404,93 @@ export function NativeGalleryPanel({
     }
   }
 
+  const visibleOriginOptions = useMemo(() => {
+    const unknownCount = page?.origin_counts?.unknown ?? 0;
+    return ORIGIN_OPTIONS.filter(
+      (opt) => opt.key !== 'unknown' || unknownCount > 0 || !selectedOrigins.includes('unknown'),
+    );
+  }, [page?.origin_counts?.unknown, selectedOrigins]);
+
+  const toggleOrigin = (key: NativeOutputOriginBucket) => {
+    setSelectedOrigins((curr) => {
+      const exists = curr.includes(key);
+      if (exists) {
+        const next = curr.filter((k) => k !== key);
+        return next.length === 0 ? [...ALL_ORIGIN_BUCKETS] : next;
+      }
+      return ALL_ORIGIN_BUCKETS.filter((k) => k === key || curr.includes(k));
+    });
+  };
+
+  const selectOnlyOrigin = (key: NativeOutputOriginBucket) => {
+    setSelectedOrigins([key]);
+  };
+
+  const resetOrigins = () => {
+    setSelectedOrigins([...ALL_ORIGIN_BUCKETS]);
+  };
+
+  const originSummaryLabel = useMemo(() => {
+    if (!isOriginFiltered) return '全部来源';
+    const selectedVisible = visibleOriginOptions.filter((opt) => selectedOrigins.includes(opt.key));
+    const unselectedVisible = visibleOriginOptions.filter((opt) => !selectedOrigins.includes(opt.key));
+    if (selectedVisible.length === 1) return selectedVisible[0].label;
+    if (unselectedVisible.length === 1) return `不含 ${unselectedVisible[0].shortLabel}`;
+    if (selectedVisible.length > 0 && selectedVisible.length <= 2) {
+      return selectedVisible.map((opt) => opt.shortLabel).join(' · ');
+    }
+    return `来源 (${selectedVisible.length})`;
+  }, [isOriginFiltered, selectedOrigins, visibleOriginOptions]);
+
+  const activeWorkflowTitle = useMemo(() => {
+    if (!workflowFilter) return '';
+    return page?.workflow_counts?.find((wf) => wf.workflow_key === workflowFilter)?.workflow_title || workflowFilter;
+  }, [page?.workflow_counts, workflowFilter]);
+
+  const activeSecondaryFilterCount =
+    (workflowFilter ? 1 : 0) + (isOriginFiltered ? 1 : 0) + (subfolder ? 1 : 0);
+
+  const driveTooltip = page?.connected
+    ? `直读 Google Drive native-comfy/output/${page.account_alias ? `（${page.account_alias}）` : ''}`
+    : '直读 Google Drive 原生作品目录';
+
+  const renderOriginChecklist = () => (
+    <div className={styles.originMultiList} role="group" aria-label="生成来源多选">
+      {visibleOriginOptions.map((opt) => {
+        const checked = selectedOrigins.includes(opt.key);
+        const count = page?.origin_counts?.[opt.key];
+        const isOnlyThis = selectedOrigins.length === 1 && selectedOrigins[0] === opt.key;
+        return (
+          <div className={styles.originMultiRow} key={opt.key}>
+            <button
+              type="button"
+              className={styles.originMultiCheckBtn}
+              role="checkbox"
+              aria-checked={checked}
+              onClick={() => toggleOrigin(opt.key)}
+            >
+              <span className={styles.originMultiBox} data-checked={checked} aria-hidden>
+                {checked && <Check size={11} strokeWidth={2.8} />}
+              </span>
+              <span className={styles.originMultiName}>{opt.label}</span>
+              {typeof count === 'number' && <span className={styles.originMultiCount}>{count}</span>}
+            </button>
+            {!isOnlyThis && (
+              <button
+                type="button"
+                className={styles.originMultiOnlyBtn}
+                onClick={() => selectOnlyOrigin(opt.key)}
+                title={`仅查看「${opt.label}」`}
+              >
+                仅看
+              </button>
+            )}
+          </div>
+        );
+      })}
+    </div>
+  );
+
   const chip = (value: Filter, label: string, icon?: React.ReactNode) => (
     <button type="button" className={styles.chip} data-active={filter === value} onClick={() => setFilter(value)}>
       {icon}{label}
@@ -379,29 +498,34 @@ export function NativeGalleryPanel({
   );
 
   return (
-    <div className={styles.stack}>
-      <div className={styles.pageTitle}>
-        <h2>
-          <ImageIcon size={20} strokeWidth={1.6} aria-hidden />
-          原生作品（Drive）
-          {page?.connected && <span className="pill">{page.total} 件</span>}
-          {backgroundSyncing && !loading && <span className="pill muted">后台同步中…</span>}
+    <div className={`${styles.stack} ${styles.nativeGalleryStack}`} data-batch-mode={batchMode}>
+      <div className={`${styles.pageTitle} ${styles.nativeGalleryHeader}`}>
+        <h2 title={driveTooltip}>
+          <ImageIcon size={19} strokeWidth={1.6} aria-hidden />
+          原生作品
+          {page?.connected && <span className="pill">{page.total}</span>}
+          {backgroundSyncing && !loading && (
+            <span className={`pill muted ${styles.nativeSyncBadgeDesktop}`}>后台同步中…</span>
+          )}
         </h2>
-        <div className={styles.titleActions}>
+        <div className={`${styles.titleActions} ${styles.nativeGalleryActions}`}>
           <button
             type="button"
-            className="button secondary small"
+            className={`button secondary small ${styles.nativeActionIconBtn}`}
             disabled={loading}
+            aria-label={loading ? '读取中' : '刷新 Drive'}
+            title={backgroundSyncing ? `后台同步中 · ${driveTooltip}` : `刷新 Drive（${driveTooltip}）`}
             onClick={() => void load({ refresh: true, offset: 0 })}
           >
             <RefreshCw size={14} className={loading || backgroundSyncing ? styles.spin : undefined} aria-hidden />
-            {loading ? '读取中…' : '刷新 Drive'}
+            <span className={styles.nativeActionLabelMobileHide}>{loading ? '读取中…' : '刷新'}</span>
           </button>
           {page?.connected && (
             <button
               type="button"
-              className="button secondary small"
+              className={`button secondary small ${styles.nativeActionIconBtn}`}
               disabled={backfillingAttribution || loading}
+              aria-label={backfillingAttribution ? '扫描中' : '同步来源'}
               title="按分片扫描历史 PNG 的 ComfyUI 元数据，补全作品来源工作流与工作流封面"
               onClick={() => void handleBackfillAttribution()}
             >
@@ -410,7 +534,7 @@ export function NativeGalleryPanel({
               ) : (
                 <Sparkles size={14} aria-hidden />
               )}
-              {backfillingAttribution ? '扫描中…' : '同步来源'}
+              <span className={styles.nativeActionLabelMobileHide}>{backfillingAttribution ? '扫描中…' : '同步来源'}</span>
             </button>
           )}
           {(onBatchDelete || onBatchDownload) && visible.length > 0 && (
@@ -419,46 +543,56 @@ export function NativeGalleryPanel({
               className={`button small ${batchMode ? '' : 'secondary'}`}
               onClick={() => (batchMode ? exitBatchMode() : setBatchMode(true))}
             >
-              {batchMode ? <><X size={14} aria-hidden />完成管理</> : <><CheckSquare size={14} aria-hidden />批量管理</>}
+              {batchMode ? (
+                <>
+                  <X size={14} aria-hidden />
+                  <span className={styles.nativeActionLabelMobileHide}>完成管理</span>
+                  <span className={styles.nativeActionLabelMobileOnly}>完成</span>
+                </>
+              ) : (
+                <>
+                  <CheckSquare size={14} aria-hidden />
+                  <span className={styles.nativeActionLabelMobileHide}>批量管理</span>
+                  <span className={styles.nativeActionLabelMobileOnly}>管理</span>
+                </>
+              )}
             </button>
           )}
         </div>
       </div>
 
-      {page?.connected && (
-        <p className="muted small">
-          直读 Google Drive `native-comfy/output/`{page.account_alias ? `（${page.account_alias}）` : ''}，无需开机即可预览、收藏、上传图床、批量打包下载、导入参考素材或提取 PNG 工作流。
-        </p>
-      )}
-
       {error && <p className="status error" role="alert">{error}</p>}
 
       {batchMode && (onBatchDelete || onBatchDownload) && (
-        <div className={styles.cleanupBar} role="toolbar" aria-label="批量管理原生作品">
-          <strong>已选 {activeCheckedIds.length} 件</strong>
-          <div className="actions">
-            <button
-              type="button"
-              className="button secondary small"
-              onClick={() => setCheckedIds(new Set(visible.map((a) => a.id)))}
-            >
-              全选当前 ({visible.length})
-            </button>
-            <button
-              type="button"
-              className="button secondary small"
-              onClick={() => setCheckedIds(new Set(visible.filter((a) => !a.favorite).map((a) => a.id)))}
-            >
-              选中未收藏 ({visible.filter((a) => !a.favorite).length})
-            </button>
-            <button
-              type="button"
-              className="button ghost small"
-              disabled={!activeCheckedIds.length}
-              onClick={() => setCheckedIds(new Set())}
-            >
-              清空选择
-            </button>
+        <div className={`${styles.cleanupBar} ${styles.galleryBatchBar}`} role="toolbar" aria-label="批量管理原生作品">
+          <div className={styles.batchSelectRow}>
+            <strong>已选 {activeCheckedIds.length} 件</strong>
+            <div className={styles.batchQuickPicks}>
+              <button
+                type="button"
+                className="button secondary small"
+                onClick={() => setCheckedIds(new Set(visible.map((a) => a.id)))}
+              >
+                全选 ({visible.length})
+              </button>
+              <button
+                type="button"
+                className="button secondary small"
+                onClick={() => setCheckedIds(new Set(visible.filter((a) => !a.favorite).map((a) => a.id)))}
+              >
+                未收藏 ({visible.filter((a) => !a.favorite).length})
+              </button>
+              <button
+                type="button"
+                className="button ghost small"
+                disabled={!activeCheckedIds.length}
+                onClick={() => setCheckedIds(new Set())}
+              >
+                清空
+              </button>
+            </div>
+          </div>
+          <div className={styles.batchDesktopActions}>
             {onBatchDownload && (
               <BatchZipDownloadButton
                 count={activeCheckedIds.length}
@@ -475,7 +609,7 @@ export function NativeGalleryPanel({
               disabled={!activeCheckedIds.length}
               onClick={() => setImgbedBatchAction('upload')}
             >
-              <CloudUpload size={14} aria-hidden />批量上传图床 ({checkedUploadableCount})
+              <CloudUpload size={14} aria-hidden />上传图床 ({checkedUploadableCount})
             </button>
             <button
               type="button"
@@ -483,7 +617,7 @@ export function NativeGalleryPanel({
               disabled={checkedUploadedCount === 0}
               onClick={() => setImgbedBatchAction('delete')}
             >
-              <CloudOff size={14} aria-hidden />批量从图床删除 ({checkedUploadedCount})
+              <CloudOff size={14} aria-hidden />移出图床 ({checkedUploadedCount})
             </button>
             {onBatchDelete && (
               <button
@@ -496,7 +630,7 @@ export function NativeGalleryPanel({
                   description: '文件将移入 Google Drive 回收站，可在 Drive 回收站中恢复。',
                 })}
               >
-                <Trash2 size={14} aria-hidden />批量移至回收站 ({activeCheckedIds.length})
+                <Trash2 size={14} aria-hidden />回收站 ({activeCheckedIds.length})
               </button>
             )}
           </div>
@@ -510,28 +644,44 @@ export function NativeGalleryPanel({
         </div>
       ) : (
         <>
-          <label className={styles.searchBox}>
-            <Search size={17} strokeWidth={1.6} aria-hidden />
-            <input
-              aria-label="搜索原生作品"
-              placeholder="搜索原生作品（文件名、子目录、来源工作流）"
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-            />
-            {query && (
-              <button
-                type="button"
-                className={styles.searchClear}
-                aria-label="清空搜索"
-                onClick={() => setQuery('')}
-              >
-                <X size={14} aria-hidden />
-              </button>
-            )}
-          </label>
+          <div className={styles.mobileSearchRow}>
+            <label className={styles.searchBox}>
+              <Search size={16} strokeWidth={1.6} aria-hidden />
+              <input
+                aria-label="搜索原生作品"
+                placeholder="搜索文件名、目录、工作流…"
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+              />
+              {query && (
+                <button
+                  type="button"
+                  className={styles.searchClear}
+                  aria-label="清空搜索"
+                  onClick={() => setQuery('')}
+                >
+                  <X size={14} aria-hidden />
+                </button>
+              )}
+            </label>
+            <button
+              type="button"
+              className={styles.mobileFilterTrigger}
+              data-active={mobileFiltersOpen || activeSecondaryFilterCount > 0}
+              aria-expanded={mobileFiltersOpen}
+              aria-label="展开筛选条件"
+              onClick={() => setMobileFiltersOpen((v) => !v)}
+            >
+              <SlidersHorizontal size={15} strokeWidth={1.8} aria-hidden />
+              <span>筛选</span>
+              {activeSecondaryFilterCount > 0 && (
+                <span className={styles.mobileFilterBadge}>{activeSecondaryFilterCount}</span>
+              )}
+            </button>
+          </div>
 
           <div className={styles.filterBar}>
-            <div className={styles.chipRow}>
+            <div className={`${styles.chipRow} ${styles.mobileChipScroll}`}>
               {chip('all', '全部')}
               {chip('image', '图片')}
               {chip('video', '视频')}
@@ -539,9 +689,21 @@ export function NativeGalleryPanel({
               {chip('unfavorited', '未收藏')}
               {chip('imgbed', '已上云', <Cloud size={13} strokeWidth={1.8} aria-hidden />)}
             </div>
-            <div className={styles.filterRight} style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
+            <div className={`${styles.filterRight} ${styles.mobileCollapsibleFilters}`} data-open={mobileFiltersOpen}>
+              <div className={styles.mobileOnlyFilterBlock}>
+                <div className={styles.originMultiHead}>
+                  <span>来源（多选）</span>
+                  {isOriginFiltered && (
+                    <button type="button" className={styles.originMultiReset} onClick={resetOrigins}>
+                      全选
+                    </button>
+                  )}
+                </div>
+                {renderOriginChecklist()}
+              </div>
+
               {Boolean(page?.workflow_counts?.length || workflowFilter) && (
-                <label className="small muted" style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                <label className={`small muted ${styles.filterSelectWrap}`}>
                   <Workflow size={13} aria-hidden />
                   <select
                     aria-label="按来源工作流筛选"
@@ -562,36 +724,37 @@ export function NativeGalleryPanel({
                 </label>
               )}
 
-              <label className="small muted" style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
-                <Globe size={13} aria-hidden />
-                <select
-                  aria-label="按生成来源筛选"
-                  className={styles.miniSelect}
-                  value={originFilter}
-                  onChange={(e) => setOriginFilter(e.target.value as NativeOutputOriginFilter)}
+              <div className={`${styles.originMultiWrap} ${styles.originMultiDesktopWrap}`} ref={originMenuRef}>
+                <button
+                  type="button"
+                  className={styles.originMultiTrigger}
+                  data-active={isOriginFiltered}
+                  aria-haspopup="dialog"
+                  aria-expanded={originMenuOpen}
+                  aria-label="按生成来源筛选（多选）"
+                  onClick={() => setOriginMenuOpen((v) => !v)}
                 >
-                  <option value="all">全部来源</option>
-                  <option value="hide_external">
-                    隐藏外部 API（酒馆）
-                    {page?.origin_counts?.external ? ` · -${page.origin_counts.external}` : ''}
-                  </option>
-                  <option value="external">
-                    仅外部 API（酒馆）
-                    {page?.origin_counts?.external ? ` (${page.origin_counts.external})` : ''}
-                  </option>
-                  <option value="create">
-                    仅 Studio 创作页
-                    {page?.origin_counts?.create ? ` (${page.origin_counts.create})` : ''}
-                  </option>
-                  <option value="canvas">
-                    仅原生画布
-                    {page?.origin_counts?.canvas ? ` (${page.origin_counts.canvas})` : ''}
-                  </option>
-                </select>
-              </label>
+                  <Globe size={13} aria-hidden />
+                  <span>{originSummaryLabel}</span>
+                  <ChevronDown size={13} aria-hidden />
+                </button>
+                {originMenuOpen && (
+                  <div className={styles.originMultiPopover} role="dialog" aria-label="生成来源多选">
+                    <div className={styles.originMultiHead}>
+                      <span>生成来源（多选）</span>
+                      {isOriginFiltered && (
+                        <button type="button" className={styles.originMultiReset} onClick={resetOrigins}>
+                          全选
+                        </button>
+                      )}
+                    </div>
+                    {renderOriginChecklist()}
+                  </div>
+                )}
+              </div>
 
               {Boolean(page?.subfolders?.length) && (
-                <label className="small muted" style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                <label className={`small muted ${styles.filterSelectWrap}`}>
                   <Folder size={13} aria-hidden />
                   <select
                     aria-label="按子目录筛选"
@@ -608,6 +771,58 @@ export function NativeGalleryPanel({
               )}
             </div>
           </div>
+
+          {!mobileFiltersOpen && activeSecondaryFilterCount > 0 && (
+            <div className={styles.mobileActiveFilters} aria-label="已启用的筛选条件">
+              {isOriginFiltered && (
+                <button
+                  type="button"
+                  className={styles.activeFilterPill}
+                  onClick={resetOrigins}
+                  title="点击恢复全部来源"
+                >
+                  <Globe size={11} aria-hidden />
+                  <span>{originSummaryLabel}</span>
+                  <X size={11} aria-hidden />
+                </button>
+              )}
+              {workflowFilter && (
+                <button
+                  type="button"
+                  className={styles.activeFilterPill}
+                  onClick={() => setWorkflowFilter('')}
+                  title="点击清除工作流筛选"
+                >
+                  <Workflow size={11} aria-hidden />
+                  <span>{activeWorkflowTitle}</span>
+                  <X size={11} aria-hidden />
+                </button>
+              )}
+              {subfolder && (
+                <button
+                  type="button"
+                  className={styles.activeFilterPill}
+                  onClick={() => setSubfolder('')}
+                  title="点击清除目录筛选"
+                >
+                  <Folder size={11} aria-hidden />
+                  <span>{subfolder}</span>
+                  <X size={11} aria-hidden />
+                </button>
+              )}
+              <button
+                type="button"
+                className={styles.activeFilterReset}
+                onClick={() => {
+                  resetOrigins();
+                  setWorkflowFilter('');
+                  setSubfolder('');
+                }}
+              >
+                清除
+              </button>
+            </div>
+          )}
 
           {loading && !visible.length ? (
             <p className="muted small" role="status">正在读取 Drive 原生作品目录…</p>
@@ -745,6 +960,52 @@ export function NativeGalleryPanel({
             </button>
           )}
         </>
+      )}
+
+      {batchMode && (onBatchDelete || onBatchDownload) && (
+        <div className={styles.mobileBatchDock} role="toolbar" aria-label="移动端批量操作">
+          {onBatchDownload && (
+            <BatchZipDownloadButton
+              count={activeCheckedIds.length}
+              hasStrippable={hasStrippableSelected}
+              busy={downloadingBatch}
+              mode={downloadMode}
+              onModeChange={handleDownloadModeChange}
+              onDownload={(mode) => void executeBatchDownload(mode)}
+            />
+          )}
+          <button
+            type="button"
+            className="button secondary small"
+            disabled={!activeCheckedIds.length}
+            onClick={() => setImgbedBatchAction('upload')}
+          >
+            <CloudUpload size={14} aria-hidden />图床 ({checkedUploadableCount})
+          </button>
+          {checkedUploadedCount > 0 && (
+            <button
+              type="button"
+              className="button secondary small"
+              onClick={() => setImgbedBatchAction('delete')}
+            >
+              <CloudOff size={14} aria-hidden />删云 ({checkedUploadedCount})
+            </button>
+          )}
+          {onBatchDelete && (
+            <button
+              type="button"
+              className="button danger small"
+              disabled={!activeCheckedIds.length || deletingBatch}
+              onClick={() => setConfirmBatchDelete({
+                ids: activeCheckedIds,
+                title: `将选中的 ${activeCheckedIds.length} 件作品移入回收站？`,
+                description: '文件将移入 Google Drive 回收站，可在 Drive 回收站中恢复。',
+              })}
+            >
+              <Trash2 size={14} aria-hidden />删除 ({activeCheckedIds.length})
+            </button>
+          )}
+        </div>
       )}
 
       <ConfirmDialog

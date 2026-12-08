@@ -1579,7 +1579,8 @@ export const freeNativeMemory = (options?: { unload_models?: boolean; free_memor
   }, 30_000);
 
 export type NativeOutputOrigin = 'create' | 'canvas' | 'external';
-export type NativeOutputOriginFilter = 'all' | 'create' | 'canvas' | 'external' | 'hide_external';
+export type NativeOutputOriginBucket = NativeOutputOrigin | 'unknown';
+export type NativeOutputOriginFilter = 'all' | NativeOutputOriginBucket | NativeOutputOriginBucket[];
 
 export interface NativeOutputWorkflowCount {
   workflow_key: string;
@@ -1662,7 +1663,14 @@ export function getNativeOutputs({
   if (q.trim()) query.set('q', q.trim());
   if (subfolder) query.set('subfolder', subfolder);
   if (workflowKey) query.set('workflow_key', workflowKey);
-  if (origin !== 'all') query.set('origin', origin);
+  if (Array.isArray(origin)) {
+    const normalized = Array.from(new Set(origin));
+    if (normalized.length > 0 && normalized.length < 4) {
+      query.set('origin', normalized.join(','));
+    }
+  } else if (origin !== 'all') {
+    query.set('origin', origin);
+  }
   return apiFetch<NativeOutputsPage>(`/api/gpu/native/outputs?${query}`, { cache: 'no-store', signal }, 30000);
 }
 

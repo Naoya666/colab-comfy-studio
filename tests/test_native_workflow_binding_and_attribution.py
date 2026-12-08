@@ -488,6 +488,20 @@ def test_attribution_auto_cover_external_tavern_and_gallery_filters(env, monkeyp
     r_only_ext = client.get("/api/gpu/native/outputs?origin=external", headers=ADMIN).json()["data"]
     assert [item["id"] for item in r_only_ext["items"]] == ["file-ext-1"]
 
+    r_multi_no_ext = client.get("/api/gpu/native/outputs?origin=create,canvas,unknown", headers=ADMIN).json()["data"]
+    assert r_multi_no_ext["total"] == 4
+    assert all(item["origin"] != "external" for item in r_multi_no_ext["items"])
+
+    r_multi_create_canvas = client.get("/api/gpu/native/outputs?origin=create,canvas", headers=ADMIN).json()["data"]
+    assert r_multi_create_canvas["total"] == 3
+    assert {item["origin"] for item in r_multi_create_canvas["items"]} == {"create", "canvas"}
+
+    r_only_unknown = client.get("/api/gpu/native/outputs?origin=unknown", headers=ADMIN).json()["data"]
+    assert [item["id"] for item in r_only_unknown["items"]] == ["file-unassigned"]
+
+    r_invalid_origin = client.get("/api/gpu/native/outputs?origin=create,bogus", headers=ADMIN)
+    assert r_invalid_origin.status_code == 422
+
     r_unassigned = client.get("/api/gpu/native/outputs?workflow_key=__unassigned__", headers=ADMIN).json()["data"]
     assert [item["id"] for item in r_unassigned["items"]] == ["file-unassigned"]
 

@@ -957,7 +957,7 @@ export function GalleryViewer({
                         ? '原生 ComfyUI 画布'
                         : item.asset.api_key_name
                           ? `外部 API（${item.asset.api_key_name}）`
-                          : '外部 API（酒馆）'}
+                          : '外部 API'}
                   </dd>
                 </>
               )}
