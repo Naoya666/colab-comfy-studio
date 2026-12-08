@@ -17,7 +17,7 @@
 uv tool install "git+https://github.com/Naoya666/colab-comfy-studio.git#subdirectory=packages/studio-client"
 
 # 或从构建好的 wheel 离线安装（可通过 uv build --package colab-studio-client 构建）
-uv tool install colab_studio_client-0.4.3-py3-none-any.whl
+uv tool install colab_studio_client-0.4.4-py3-none-any.whl
 ```
 
 然后配置远程 Studio 地址与 Token（写入 `~/.config/colab-comfy-studio/cli.json`，权限自动设为 `0600`）：

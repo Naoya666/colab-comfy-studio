@@ -1,6 +1,6 @@
 [project]
 name = "colab-studio-client"
-version = "0.4.3"
+version = "0.4.4"
 description = "Lightweight standalone CLI (ccs) and local stdio MCP server (ccs-mcp) for Colab GPU Studio"
 readme = "README.md"
 requires-python = ">=3.11"

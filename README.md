@@ -88,7 +88,7 @@ docker compose pull
 docker compose up -d --no-build
 ```
 
-- **镜像地址与标签**：`docker-compose.example.yml` 未指定 `STUDIO_IMAGE` 时默认拉取发布版本 `ghcr.io/naoya666/colab-comfy-studio:v0.4.3`，避免正式安装跟随 `:latest` 开发分支滚动。如需锁定到具体提交或不可变摘要，可在 `.env` 中显式指定 `STUDIO_IMAGE` 为 `:sha-<7位提交SHA>` 或 `@sha256:...`（单架构镜像可指定 `:sha-<7位提交SHA>-amd64` / `-arm64`；如需跟随 `main` 开发分支可设为 `:latest`）。
+- **镜像地址与标签**：`docker-compose.example.yml` 未指定 `STUDIO_IMAGE` 时默认拉取发布版本 `ghcr.io/naoya666/colab-comfy-studio:v0.4.4`，避免正式安装跟随 `:latest` 开发分支滚动。如需锁定到具体提交或不可变摘要，可在 `.env` 中显式指定 `STUDIO_IMAGE` 为 `:sha-<7位提交SHA>` 或 `@sha256:...`（单架构镜像可指定 `:sha-<7位提交SHA>-amd64` / `-arm64`；如需跟随 `main` 开发分支可设为 `:latest`）。
 - **GHCR 权限提示**：若拉取时提示 `unauthorized` / `denied`，说明该镜像包在 GitHub Packages 中为私有状态——仓库管理员可在 GitHub `Packages → colab-comfy-studio → Package settings` 将可见性设为 **Public** 以支持免登录拉取，或使用含 `read:packages` 权限的 PAT 登录：`echo <GITHUB_PAT> | docker login ghcr.io -u <GitHub用户名> --password-stdin`。
 
 启动后访问 `http://127.0.0.1:8788`，使用 `.env` 中的 `STUDIO_PASSWORD` 登录：
@@ -203,7 +203,7 @@ uv run python scripts/offline_server.py --port 18788
 
 | 变量 | 默认值 | 说明 |
 | --- | --- | --- |
-| `STUDIO_IMAGE` | `ghcr.io/naoya666/colab-comfy-studio:v0.4.3` | Docker Compose 使用的镜像地址与标签，默认固定到 `v0.4.3`，也可按需覆盖为特定提交或摘要 |
+| `STUDIO_IMAGE` | `ghcr.io/naoya666/colab-comfy-studio:v0.4.4` | Docker Compose 使用的镜像地址与标签，默认固定到 `v0.4.4`，也可按需覆盖为特定提交或摘要 |
 | `SITE_URL` | `http://localhost:8788` | 工作台外部访问地址，需与 Google OAuth / OIDC 回调域一致 |
 | `STUDIO_PASSWORD` | `init_env.py` 自动生成 | Web 工作台登录密码 |
 | `STUDIO_SESSION_TTL_SECONDS` | `43200` | 浏览器登录会话有效期（秒，范围 `300..2592000`，默认 12 小时） |
@@ -243,7 +243,7 @@ docker compose exec api alembic upgrade head
 ```
 
   - **PostgreSQL**：请使用 `pg_dump -Fc`。
-- **云端镜像升级（推荐）**：从 `v0.4.2` 或更早版本升级时，先在 `.env` 中将 `STUDIO_IMAGE` 设置为 `ghcr.io/naoya666/colab-comfy-studio:v0.4.3`。之前复制的 `docker-compose.yml` 可能仍默认使用旧镜像。然后拉取目标版本并启动服务，涉及表结构更新时执行数据库迁移。详见 [v0.4.3 更新说明](docs/RELEASE_NOTES_0.4.3.md)。
+- **云端镜像升级（推荐）**：从 `v0.4.3` 或更早版本升级时，先在 `.env` 中将 `STUDIO_IMAGE` 设置为 `ghcr.io/naoya666/colab-comfy-studio:v0.4.4`。之前复制的 `docker-compose.yml` 可能仍默认使用旧镜像。然后拉取目标版本并启动服务，涉及表结构更新时执行数据库迁移。详见 [v0.4.4 更新说明](docs/RELEASE_NOTES_0.4.4.md)。
 
 ```bash
 docker compose pull
@@ -301,7 +301,7 @@ uv run python scripts/verify_offline.py
 | **算力、调度与容灾** | [GPU 实例三域隔离与创作池复用](docs/specs/GPU_INSTANCE_ISOLATION_AND_REUSE.md) · [显式跨域名实例转移](docs/specs/GPU_INSTANCE_DOMAIN_TRANSFER.md) · [主动保活与 L0–L3 自动恢复](docs/specs/GPU_AUTO_RECOVERY.md) · [CU 统计与熔断设计](docs/cu-accounting-and-fuse-redesign.md) · [Colab MCP 运行时协议](docs/RUNTIME_PROTOCOL.md) |
 | **原生 ComfyUI 与模型库** | [原生 ComfyUI 部署与验收](docs/NATIVE_COMFYUI.md) · [离线工作区管理](docs/specs/NATIVE_COMFYUI_WORKSPACE_MANAGER.md) · [自定义节点持久化](docs/CUSTOM_NODES_PERSISTENCE.md) · [统一模型库说明](docs/model-library-phase3.md) · [原生重启与断点续传](docs/specs/NATIVE_COMFYUI_RESTART.md) · [启动优化 V1](docs/specs/NATIVE_COMFYUI_STARTUP_OPTIMIZATION.md) · [启动优化 V2](docs/specs/NATIVE_COMFYUI_STARTUP_OPTIMIZATION_V2.md) |
 | **API 接入** | [Studio API 调用文档](docs/API调用文档.md) · [创作 API 文档](docs/CREATION_API.md) · [Python 调用示例](docs/examples/studio_api_example.py) |
-| **安全与参考** | [v0.4.3 更新说明](docs/RELEASE_NOTES_0.4.3.md) · [v0.4.2 更新说明](docs/RELEASE_NOTES_0.4.2.md) · [v0.4.1 更新说明](docs/RELEASE_NOTES_0.4.1.md) · [v0.4.0 更新说明](docs/RELEASE_NOTES_0.4.0.md) · [安全说明](SECURITY.md) · [演示说明与截图](docs/DEMO.md) · [真实 GPU 验证清单](docs/REAL_GPU_VALIDATION.md) |
+| **安全与参考** | [v0.4.4 更新说明](docs/RELEASE_NOTES_0.4.4.md) · [v0.4.3 更新说明](docs/RELEASE_NOTES_0.4.3.md) · [v0.4.2 更新说明](docs/RELEASE_NOTES_0.4.2.md) · [v0.4.1 更新说明](docs/RELEASE_NOTES_0.4.1.md) · [v0.4.0 更新说明](docs/RELEASE_NOTES_0.4.0.md) · [安全说明](SECURITY.md) · [演示说明与截图](docs/DEMO.md) · [真实 GPU 验证清单](docs/REAL_GPU_VALIDATION.md) |
 
 ---
 
