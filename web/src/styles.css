@@ -300,6 +300,8 @@ input[type="number"] { -moz-appearance: textfield; }
   border: 1px solid var(--line-strong); color: var(--text-2);
 }
 .status.error { color: var(--danger); border-color: var(--danger-line); }
+.status.warn { color: var(--warning); background: var(--warning-bg); border-color: var(--warning-line); }
+.status.ok { color: var(--workspace-accent); border-color: color-mix(in srgb, var(--workspace-accent) 45%, var(--line)); }
 p.error { color: var(--danger); }
 
 .empty {

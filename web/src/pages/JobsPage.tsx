@@ -983,7 +983,7 @@ export function TasksPanel({
                     </div>
 
                     {isOpen && (
-                      <div style={{ display: 'grid', gap: 8, paddingTop: 6, borderTop: '1px solid var(--border, rgba(255,255,255,0.1))' }}>
+                      <div style={{ display: 'grid', gap: 8, paddingTop: 6, borderTop: '1px solid var(--line)' }}>
                         {detail.parsed?.negative && (
                           <div>
                             <div className="muted small">负向提示词：</div>

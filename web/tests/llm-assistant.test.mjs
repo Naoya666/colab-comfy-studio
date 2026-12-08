@@ -154,3 +154,41 @@ test('subscribeLlmGenerationStream bounds non-terminal clean EOF reconnects with
     globalThis.sessionStorage = origSessionStorage;
   }
 });
+
+test('LLM assistant drawer, preset editor, and provider modal use valid theme tokens and dialog classes', () => {
+  const llmCss = read('src/components/LlmAssistant.module.css');
+  const globalCss = read('src/styles.css');
+  const gpuCss = read('src/gpu.module.css');
+  const llmSettings = read('src/components/LlmApiSettings.tsx');
+  const drawer = read('src/components/LlmPromptAssistantDrawer.tsx');
+  const presetEditor = read('src/components/LlmPresetEditorModal.tsx');
+
+  // Theme tokens must match styles.css (:root / light / dark) rather than undefined dark fallbacks
+  for (const undefinedToken of ['--bg-elevated', '--surface', '--surface-2', '--border', '--accent']) {
+    assert.doesNotMatch(llmCss, new RegExp(`var\\(${undefinedToken}\\b`), `unexpected undefined CSS token ${undefinedToken}`);
+  }
+  assert.match(llmCss, /background:\s*var\(--bg\)/);
+  assert.match(llmCss, /background:\s*var\(--card\)/);
+  assert.match(llmCss, /background:\s*var\(--overlay\)/);
+  assert.match(llmCss, /color:\s*var\(--text\)/);
+
+  // Provider editor dialog must reference existing styles.dialog (not undefined styles.dialogCard)
+  assert.doesNotMatch(llmSettings, /styles\.dialogCard/);
+  assert.match(llmSettings, /className=\{styles\.dialog\}/);
+  assert.match(gpuCss, /^\.dialog\s*\{/m);
+  assert.match(llmSettings, /createPortal\(/);
+  assert.match(llmSettings, /useBodyScrollLock\(/);
+
+  // Drawer and preset editor portal to document.body, lock body scroll, and don't nest modal inside drawerBackdrop
+  assert.match(drawer, /createPortal\(/);
+  assert.match(drawer, /useBodyScrollLock\(/);
+  assert.match(presetEditor, /createPortal\(/);
+  assert.match(presetEditor, /useBodyScrollLock\(/);
+  const portalIdx = drawer.indexOf('createPortal(drawerNode');
+  const editorIdx = drawer.indexOf('<LlmPresetEditorModal');
+  assert.ok(portalIdx > 0 && editorIdx > portalIdx, 'LlmPresetEditorModal should render as a sibling outside drawerBackdrop');
+
+  // Global status variants used by LLM UI exist in styles.css
+  assert.match(globalCss, /\.status\.warn\b/);
+  assert.match(globalCss, /\.status\.ok\b/);
+});

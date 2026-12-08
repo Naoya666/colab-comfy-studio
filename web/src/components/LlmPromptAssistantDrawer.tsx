@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   AlertTriangle,
   BookmarkPlus,
@@ -44,6 +45,7 @@ import {
   type LlmStreamSnapshot,
 } from '../lib/llm-api';
 import { extractClipboardFiles } from '../lib/clipboard-paste';
+import { useBodyScrollLock } from '../lib/modal-scroll-lock';
 import { formatDateTime, keyId } from '../lib/ui-helpers';
 import { LlmPresetEditorModal } from './LlmPresetEditorModal';
 import styles from '../gpu.module.css';
@@ -137,6 +139,17 @@ export function LlmPromptAssistantDrawer({
 
   const unsubRef = useRef<(() => void) | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+
+  useBodyScrollLock(open);
+
+  useEffect(() => {
+    if (!open || presetEditorOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [open, presetEditorOpen, onClose]);
 
   const presets = useMemo(() => allPresets.filter((p) => p.scope === 'creation'), [allPresets]);
 
@@ -610,7 +623,7 @@ export function LlmPromptAssistantDrawer({
   const isJsonOutput = activeGen?.output_mode === 'workflow_json' || (!activeGen && isJsonWorkflow);
   const imageAssets = gallery.filter((a) => a.mime.startsWith('image/') && a.local_offloaded !== true);
 
-  return (
+  const drawerNode = (
     <div className={llmStyles.drawerBackdrop} role="presentation" onClick={onClose}>
       <aside
         className={llmStyles.drawerPanel}
@@ -657,7 +670,7 @@ export function LlmPromptAssistantDrawer({
               <div className={llmStyles.toolbarRow}>
                 <select
                   aria-label="提示词预设"
-                  style={{ flex: 1, minWidth: 180 }}
+                  className={llmStyles.presetSelect}
                   value={selectedPresetId}
                   onChange={(e) => setSelectedPresetId(e.target.value)}
                 >
@@ -677,7 +690,7 @@ export function LlmPromptAssistantDrawer({
                 </button>
                 <select
                   aria-label="渠道覆写"
-                  style={{ minWidth: 150 }}
+                  className={llmStyles.channelSelect}
                   value={overrideProviderId}
                   onChange={(e) => setOverrideProviderId(e.target.value)}
                 >
@@ -1153,7 +1166,12 @@ export function LlmPromptAssistantDrawer({
           )}
         </div>
       </aside>
+    </div>
+  );
 
+  return (
+    <>
+      {typeof document !== 'undefined' ? createPortal(drawerNode, document.body) : drawerNode}
       <LlmPresetEditorModal
         open={presetEditorOpen}
         presets={allPresets}
@@ -1173,6 +1191,6 @@ export function LlmPromptAssistantDrawer({
         }}
         onClose={() => setPresetEditorOpen(false)}
       />
-    </div>
+    </>
   );
 }

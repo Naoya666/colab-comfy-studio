@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   ArrowDown,
   ArrowUp,
@@ -13,6 +14,7 @@ import {
   X,
 } from 'lucide-react';
 import { apiMessage } from '../lib/gpu-api';
+import { useBodyScrollLock } from '../lib/modal-scroll-lock';
 import {
   createLlmPreset,
   deleteLlmPreset,
@@ -146,6 +148,17 @@ export function LlmPresetEditorModal({
   const [dryRunResult, setDryRunResult] = useState<LlmDryRunResult | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const wasOpenRef = useRef(false);
+
+  useBodyScrollLock(open);
+
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !busy) onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [open, busy, onClose]);
 
   useEffect(() => {
     if (!open) {
@@ -380,8 +393,16 @@ export function LlmPresetEditorModal({
     }
   }
 
-  return (
-    <div className={styles.dialogBackdrop} style={{ zIndex: 100 }} role="presentation" onClick={onClose}>
+  const modalNode = (
+    <div
+      className={styles.dialogBackdrop}
+      style={{ zIndex: 100 }}
+      role="presentation"
+      onClick={(e) => {
+        e.stopPropagation();
+        onClose();
+      }}
+    >
       <section
         className={llmStyles.editorModal}
         role="dialog"
@@ -668,7 +689,7 @@ export function LlmPresetEditorModal({
                           <select
                             value={blk.role}
                             disabled={isReadonly}
-                            style={{ width: 112 }}
+                            style={{ width: 112, flex: 'none' }}
                             onChange={(e) => updateBlock(idx, { role: e.target.value as LlmMessageRole })}
                           >
                             <option value="system">system</option>
@@ -679,7 +700,7 @@ export function LlmPresetEditorModal({
                             value={blk.name}
                             disabled={isReadonly}
                             placeholder="块名称"
-                            style={{ width: 170 }}
+                            style={{ flex: '1 1 130px', minWidth: 0, width: 'auto' }}
                             onChange={(e) => updateBlock(idx, { name: e.target.value })}
                           />
                           {blk.role === 'user' && (
@@ -814,4 +835,6 @@ export function LlmPresetEditorModal({
       </section>
     </div>
   );
+
+  return typeof document !== 'undefined' ? createPortal(modalNode, document.body) : modalNode;
 }

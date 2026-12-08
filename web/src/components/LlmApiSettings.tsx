@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   Bot,
   CheckCircle2,
@@ -29,6 +30,7 @@ import {
   type LlmUrlMode,
 } from '../lib/llm-api';
 import { formatDateTime } from '../lib/ui-helpers';
+import { useBodyScrollLock } from '../lib/modal-scroll-lock';
 import { Card } from './ui';
 import styles from '../gpu.module.css';
 import llmStyles from './LlmAssistant.module.css';
@@ -140,6 +142,22 @@ export function LlmApiSettings({ canEdit }: { canEdit: boolean }) {
   const [testingModel, setTestingModel] = useState(false);
   const [fetchedModels, setFetchedModels] = useState<string[]>([]);
   const dialogSessionRef = useRef(0);
+
+  useBodyScrollLock(Boolean(form));
+
+  useEffect(() => {
+    if (!form) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !formBusy) {
+        dialogSessionRef.current += 1;
+        setFetchingModels(false);
+        setTestingModel(false);
+        setForm(null);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [form, formBusy]);
 
   const load = useCallback(async (signal?: AbortSignal) => {
     setLoading(true);
@@ -519,7 +537,7 @@ export function LlmApiSettings({ canEdit }: { canEdit: boolean }) {
                     {p.last_test_status && (
                       <div className="muted small" style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
                         {p.last_test_status === 'ok' ? (
-                          <CheckCircle2 size={13} color="var(--ok, #22c55e)" aria-hidden />
+                          <CheckCircle2 size={13} color="var(--workspace-accent, #16a34a)" aria-hidden />
                         ) : (
                           <ShieldAlert size={13} color="var(--danger, #ef4444)" aria-hidden />
                         )}
@@ -559,16 +577,17 @@ export function LlmApiSettings({ canEdit }: { canEdit: boolean }) {
       )}
 
       {/* 渠道新建/编辑弹窗 */}
-      {form && (
-        <div className={styles.dialogBackdrop} role="presentation" onClick={() => closeFormDialog()}>
-          <section
-            className={styles.dialogCard}
-            style={{ width: 'min(620px, 95vw)', maxHeight: '90dvh', overflowY: 'auto' }}
-            role="dialog"
-            aria-modal="true"
-            aria-label={form.id ? '编辑 LLM 渠道' : '添加 LLM 渠道'}
-            onClick={(e) => e.stopPropagation()}
-          >
+      {form && (() => {
+        const dialogNode = (
+          <div className={styles.dialogBackdrop} role="presentation" onClick={() => closeFormDialog()}>
+            <section
+              className={styles.dialog}
+              style={{ maxWidth: 620 }}
+              role="dialog"
+              aria-modal="true"
+              aria-label={form.id ? '编辑 LLM 渠道' : '添加 LLM 渠道'}
+              onClick={(e) => e.stopPropagation()}
+            >
             <div className={styles.cardHead}>
               <h2>{form.id ? '编辑 LLM 渠道' : '添加 OpenAI 兼容渠道'}</h2>
               <button type="button" className={styles.iconGhost} aria-label="关闭" disabled={formBusy} onClick={() => closeFormDialog()}>
@@ -768,7 +787,9 @@ export function LlmApiSettings({ canEdit }: { canEdit: boolean }) {
             </div>
           </section>
         </div>
-      )}
+        );
+        return typeof document !== 'undefined' ? createPortal(dialogNode, document.body) : dialogNode;
+      })()}
     </Card>
   );
 }

@@ -1062,7 +1062,7 @@ export function CreatePanel({
               <ReferencePicker manifest={manifest} assets={gallery} selected={selectedAssets} currentProjectId={projectId} projects={projects} onChange={setSelectedAssets} onUpload={async (file) => { await onUpload(file); }} />
             )}
             {onPreserveOriginalImagesChange && imageParams.length > 0 && (
-              <div style={{ marginTop: 10, paddingTop: 10, borderTop: '1px solid var(--border, rgba(148,163,184,0.18))' }}>
+              <div style={{ marginTop: 10, paddingTop: 10, borderTop: '1px solid var(--line)' }}>
                 <label style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer', fontSize: 13 }}>
                   <input
                     type="checkbox"
