@@ -706,6 +706,10 @@ export function ImageReverseModal({
       setError('尚未配置支持视觉能力的 LLM 渠道，请前往「设置 → 通知与外部服务」添加视觉渠道。');
       return;
     }
+    if (!selectedLlmProvider.model?.trim()) {
+      setError('所选视觉渠道尚未填写默认模型名称，请前往「设置 → 通知与外部服务」补全后再试。');
+      return;
+    }
     setBusy('submit');
     setError('');
     const body: ReverseSubmission = {
@@ -743,7 +747,17 @@ export function ImageReverseModal({
     try {
       const created = await createReverseJob(body, key);
       bound.current = true;
+      const now = Date.now();
+      setFetchedAtMs(now);
+      setClockMs(now);
       setJob(created);
+      if (created.reverse_result) {
+        applyCompletedJobResult.current(created);
+      } else {
+        setResult('');
+        setCaptionResult('');
+        setTagsResult('');
+      }
       onJob(created);
     } catch (cause) {
       setError(apiMessage(cause));
@@ -972,7 +986,9 @@ export function ImageReverseModal({
             <div className={styles.reverseNotice}>
               <span className="small">
                 {selectedLlmProvider
-                  ? <>发送目标：<strong>{selectedLlmProvider.name}</strong> · <code>{selectedLlmProvider.model}</code>（0 CU · 免开机）</>
+                  ? selectedLlmProvider.model?.trim()
+                    ? <>发送目标：<strong>{selectedLlmProvider.name}</strong> · <code>{selectedLlmProvider.model}</code>（0 CU · 免开机）</>
+                    : <>视觉渠道 <strong>{selectedLlmProvider.name}</strong> 尚未配置默认模型，请先前往「设置 → 通知与外部服务」填写模型名称。</>
                   : '尚未配置可用视觉渠道，请前往「设置 → 通知与外部服务」添加并启用视觉能力。'}
               </span>
               <span className="muted small">
@@ -982,7 +998,7 @@ export function ImageReverseModal({
             <button
               className="button"
               type="button"
-              disabled={!stage || !selectedLlmProvider || Boolean(busy)}
+              disabled={!stage || !selectedLlmProvider || !selectedLlmProvider.model?.trim() || Boolean(busy)}
               onClick={() => void submitLlmApiDirectly()}
             >
               {busy === 'submit' ? '正在提交视觉反推…' : '开始 LLM 视觉反推（免 GPU）'}
@@ -1344,6 +1360,25 @@ export function ImageReverseModal({
               }}
             >
               改用 {realEnabled ? 'Colab' : '本地模拟'} 重试
+            </button>
+          </div>
+        )}
+        {!active && job.state === 'failed' && job.provider === 'llm_api' && (
+          <div className={styles.reverseActions}>
+            <button
+              type="button"
+              className="button secondary small"
+              onClick={() => {
+                setJob(null);
+                setPreview(null);
+                setStage(null);
+                stageRef.current = null;
+                bound.current = false;
+                setError('');
+                setNotice('已返回反推设置，可更换视觉渠道/预设或重新选择图片后重试。');
+              }}
+            >
+              返回设置重试
             </button>
           </div>
         )}

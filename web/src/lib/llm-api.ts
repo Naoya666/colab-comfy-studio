@@ -496,7 +496,6 @@ export function subscribeLlmGenerationStream(
         if (!resp.ok || !resp.body) {
           throw new Error(`SSE 连接失败（HTTP ${resp.status}）`);
         }
-        attempts = 0;
         const reader = resp.body.getReader();
         const decoder = new TextDecoder('utf-8');
         let buf = '';
@@ -504,6 +503,7 @@ export function subscribeLlmGenerationStream(
         let eventId = '';
         let dataLines: string[] = [];
         let gotTerminal = false;
+        let madeProgress = false;
 
         const dispatchEvent = () => {
           const ev = eventName.trim();
@@ -519,22 +519,35 @@ export function subscribeLlmGenerationStream(
           } catch {
             return;
           }
-          if (parsedSeq > (lastSeq ?? -1)) lastSeq = parsedSeq;
+          if (parsedSeq > (lastSeq ?? -1)) {
+            lastSeq = parsedSeq;
+            madeProgress = true;
+          }
           if (ev === 'snapshot') {
             const snap = payload as LlmStreamSnapshot;
-            if (typeof snap.seq === 'number' && snap.seq > (lastSeq ?? -1)) lastSeq = snap.seq;
+            if (typeof snap.seq === 'number' && snap.seq > (lastSeq ?? -1)) {
+              lastSeq = snap.seq;
+              madeProgress = true;
+            }
             callbacks.onSnapshot(snap, lastSeq ?? 0);
             if (snap.state === 'completed' || snap.state === 'cancelled' || snap.state === 'failed') {
               gotTerminal = true;
             }
           } else if (ev === 'thinking_delta') {
             const d = (payload as { delta?: string }).delta || '';
-            if (d) callbacks.onThinkingDelta(d, lastSeq ?? 0);
+            if (d) {
+              madeProgress = true;
+              callbacks.onThinkingDelta(d, lastSeq ?? 0);
+            }
           } else if (ev === 'content_delta') {
             const d = (payload as { delta?: string }).delta || '';
-            if (d) callbacks.onContentDelta(d, lastSeq ?? 0);
+            if (d) {
+              madeProgress = true;
+              callbacks.onContentDelta(d, lastSeq ?? 0);
+            }
           } else if (ev === 'done' || ev === 'cancelled' || ev === 'error') {
             gotTerminal = true;
+            madeProgress = true;
             callbacks.onTerminal(ev, payload as LlmStreamSnapshot, lastSeq ?? 0);
           }
         };
@@ -559,6 +572,14 @@ export function subscribeLlmGenerationStream(
         }
         if (dataLines.length) dispatchEvent();
         if (gotTerminal || stopped) return;
+        if (madeProgress) {
+          attempts = 0;
+        }
+        attempts += 1;
+        if (attempts > maxReconnects) {
+          callbacks.onConnectionError?.(new Error('流式连接意外中断'));
+          return;
+        }
       } catch (err) {
         if (stopped || controller.signal.aborted) return;
         attempts += 1;
@@ -567,7 +588,22 @@ export function subscribeLlmGenerationStream(
           return;
         }
       }
-      await new Promise((r) => window.setTimeout(r, Math.min(3000, 400 * attempts)));
+      const delayMs = Math.min(3000, 400 * Math.max(1, attempts));
+      await new Promise<void>((resolve) => {
+        if (stopped || controller.signal.aborted) {
+          resolve();
+          return;
+        }
+        const onAbort = () => {
+          window.clearTimeout(timer);
+          resolve();
+        };
+        const timer = window.setTimeout(() => {
+          controller.signal.removeEventListener('abort', onAbort);
+          resolve();
+        }, delayMs);
+        controller.signal.addEventListener('abort', onAbort, { once: true });
+      });
     }
   }
 

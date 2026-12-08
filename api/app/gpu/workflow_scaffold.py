@@ -10,6 +10,7 @@ from typing import Any
 from . import model_dependencies as deps
 from .comfy_core_nodes import COMFYUI_CORE_NODE_ALLOWLIST
 from .manifest import _connected, _object_input, validate_manifest
+from .model_sources import ModelError
 from .native_config import RECOMMENDED_COMFY_COMMIT
 from .runtime_worker import DRIVE_ID, REVIEWED_CUSTOM_NODES, SHA256
 
@@ -566,7 +567,25 @@ def _build_weight_entries(
             and not isinstance(model.get("size"), bool)
             and model["size"] > 0
         ):
-            target = deps.target_for(dep, model)
+            try:
+                target = deps.target_for(dep, model)
+            except ModelError:
+                suggested = str(model.get("relative_path") or model.get("filename") or "").strip()
+                missing_models.append(
+                    {
+                        "dependency_id": dep.get("id"),
+                        "node_id": dep.get("node_id"),
+                        "node_type": dep.get("node_type"),
+                        "model_type": dep.get("model_type"),
+                        "reference": dep.get("reference"),
+                        "status": "needs_confirmation",
+                        "match_kind": "path_mismatch",
+                        **({"suggested_reference": suggested} if suggested else {}),
+                        "source_hint": dep.get("source_hint"),
+                        "candidates": dep.get("candidates") or [model.get("id")],
+                    }
+                )
+                continue
             if target not in seen_targets:
                 seen_targets.add(target)
                 weights.append(

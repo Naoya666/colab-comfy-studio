@@ -4,11 +4,12 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { tmpdir } from 'node:os';
-import { transform } from 'esbuild';
+import { build } from 'esbuild';
 
 const sourcePath = join(process.cwd(), 'src/lib/gpu-api.ts');
 let api;
 let requests;
+let bundledCode;
 
 beforeEach(async () => {
   requests = [];
@@ -29,16 +30,20 @@ beforeEach(async () => {
       headers: { 'content-type': 'application/json' },
     });
   };
-  const source = readFileSync(sourcePath, 'utf8');
-  const compiled = await transform(source, {
-    loader: 'ts',
-    format: 'esm',
-    target: 'es2020',
-    define: { 'import.meta.env.VITE_API_BASE_URL': '""' },
-    sourcemap: false,
-  });
+  if (!bundledCode) {
+    const compiled = await build({
+      entryPoints: [sourcePath],
+      bundle: true,
+      write: false,
+      format: 'esm',
+      target: 'es2020',
+      define: { 'import.meta.env.VITE_API_BASE_URL': '""' },
+      sourcemap: false,
+    });
+    bundledCode = compiled.outputFiles[0].text;
+  }
   const modulePath = join(tmpdir(), `gpu-api-contract-${Date.now()}-${Math.random()}.mjs`);
-  writeFileSync(modulePath, compiled.code);
+  writeFileSync(modulePath, bundledCode);
   api = await import(`${pathToFileURL(modulePath).href}?test=${Math.random()}`);
 });
 

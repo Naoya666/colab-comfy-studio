@@ -474,6 +474,79 @@ BUILTIN_PRESETS: tuple[dict[str, Any], ...] = (
 BUILTIN_PRESET_MAP: dict[str, dict[str, Any]] = {p["id"]: p for p in BUILTIN_PRESETS}
 
 
+def _check_regex_ast_safety(pattern: str) -> None:
+    parser = getattr(re, "_parser", None)
+    if parser is None:
+        return
+    try:
+        parsed = parser.parse(pattern, re.DOTALL | re.IGNORECASE)
+    except re.error as exc:
+        raise APIError("LLM_REGEX_INVALID", f"自定义提取正则语法无效：{exc}", 422) from exc
+
+    repeat_ops = {
+        op
+        for op in (
+            getattr(parser, "MAX_REPEAT", None),
+            getattr(parser, "MIN_REPEAT", None),
+            getattr(parser, "POSSESSIVE_REPEAT", None),
+        )
+        if op is not None
+    }
+    subpattern_op = getattr(parser, "SUBPATTERN", None)
+    branch_op = getattr(parser, "BRANCH", None)
+    assert_ops = {
+        op for op in (getattr(parser, "ASSERT", None), getattr(parser, "ASSERT_NOT", None)) if op is not None
+    }
+    groupref_ops = {
+        op for op in (getattr(parser, "GROUPREF", None), getattr(parser, "GROUPREF_EXISTS", None)) if op is not None
+    }
+    maxrepeat = getattr(parser, "MAXREPEAT", 2**32 - 1)
+    unbounded_count = 0
+
+    def _walk(nodes: Any, in_repeat: bool) -> None:
+        nonlocal unbounded_count
+        for op, av in nodes:
+            if op in repeat_ops:
+                _min_c, max_c, inner = av
+                is_multi = max_c == maxrepeat or max_c > 1
+                if in_repeat and is_multi:
+                    raise APIError(
+                        "LLM_REGEX_UNSAFE",
+                        "自定义正则包含高风险嵌套量词（可能导致回溯超时），请简化表达式",
+                        422,
+                    )
+                if max_c == maxrepeat or max_c > 20:
+                    unbounded_count += 1
+                    if unbounded_count > 6:
+                        raise APIError(
+                            "LLM_REGEX_UNSAFE",
+                            "自定义正则包含过多无界量词（可能导致回溯超时），请简化表达式",
+                            422,
+                        )
+                _walk(inner, in_repeat or is_multi)
+            elif op == subpattern_op:
+                _walk(av[3], in_repeat)
+            elif op == branch_op:
+                if in_repeat:
+                    raise APIError(
+                        "LLM_REGEX_UNSAFE",
+                        "自定义正则在重复分组中包含分支选择（可能导致回溯超时），请简化表达式",
+                        422,
+                    )
+                for branch in av[1]:
+                    _walk(branch, in_repeat)
+            elif op in assert_ops:
+                _walk(av[1], in_repeat)
+            elif op in groupref_ops and in_repeat:
+                raise APIError(
+                    "LLM_REGEX_UNSAFE",
+                    "自定义正则在重复分组中包含反向引用（可能导致回溯超时），请简化表达式",
+                    422,
+                )
+
+    _walk(parsed, False)
+
+
 def validate_custom_regex(pattern: str) -> str:
     raw = str(pattern or "").strip()
     if not raw:
@@ -486,6 +559,7 @@ def validate_custom_regex(pattern: str) -> str:
         or _OVERLAPPING_ALT_QUANT_RE.search(raw)
     ):
         raise APIError("LLM_REGEX_UNSAFE", "自定义正则包含高风险嵌套量词（可能导致回溯超时），请简化表达式", 422)
+    _check_regex_ast_safety(raw)
     try:
         re.compile(raw, re.DOTALL | re.IGNORECASE)
     except re.error as exc:
@@ -686,6 +760,16 @@ def delete_preset(store, owner_id: str, preset_id: str) -> None:
     if not existing:
         raise APIError("NOT_FOUND", "提示词预设不存在", 404)
     store.delete("llm_presets", preset_id, owner_id)
+    from .integrations import openai_compat
+
+    saved = store.get("settings", openai_compat.settings_record_id(owner_id), owner_id) or {}
+    dpatch: dict[str, Any] = {}
+    if saved.get("default_creation_preset_id") == preset_id:
+        dpatch["default_creation_preset_id"] = openai_compat.DEFAULT_LLM_SETTINGS["default_creation_preset_id"]
+    if saved.get("default_reverse_preset_id") == preset_id:
+        dpatch["default_reverse_preset_id"] = openai_compat.DEFAULT_LLM_SETTINGS["default_reverse_preset_id"]
+    if dpatch:
+        openai_compat.update_llm_defaults(store, owner_id, dpatch)
 
 
 def export_presets(store, owner_id: str, *, preset_id: str | None = None, scope: str | None = None) -> dict[str, Any]:
@@ -1025,10 +1109,14 @@ def parse_llm_output(
         if warn:
             warnings.append(warn)
 
+    def _first_match_text(m: re.Match[str]) -> str:
+        val = m.group(1) if (m.lastindex and m.group(1) is not None) else m.group(0)
+        return (val or "").strip()
+
     if resolved_mode == "workflow_json":
         candidate = cleaned
         if regex_match:
-            candidate = (regex_match.group(1) if regex_match.lastindex else regex_match.group(0)).strip()
+            candidate = _first_match_text(regex_match)
         candidate = strip_markdown_json_fence(candidate)
         try:
             json_obj = parse_json_prompt(candidate)
@@ -1041,7 +1129,7 @@ def parse_llm_output(
                 "fallback_used": False,
                 "parse_warning": "; ".join(warnings),
             }, combined_thinking
-        except ValueError as exc:
+        except (ValueError, RecursionError) as exc:
             warnings.append(f"JSON 解析失败：{exc}")
             return {
                 "positive": cleaned,
@@ -1098,7 +1186,7 @@ def parse_llm_output(
                     "fallback_used": False,
                     "parse_warning": "; ".join(warnings),
                 }, combined_thinking
-        except ValueError:
+        except (ValueError, RecursionError):
             pass
 
         # Fallback 2: preserve entire cleaned text in positive without throwing
@@ -1116,7 +1204,7 @@ def parse_llm_output(
     if pos is not None:
         text_val = pos
     elif regex_match:
-        text_val = (regex_match.group(1) if regex_match.lastindex else regex_match.group(0)).strip()
+        text_val = _first_match_text(regex_match)
     else:
         text_val = cleaned
     return {

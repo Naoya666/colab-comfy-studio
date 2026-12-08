@@ -297,26 +297,52 @@ def _scan_llm_thumbs(owner_id: str) -> list[tuple[Path, int, float]]:
     ]
 
 
+def _load_llm_stage_sets(st, owner_id: str, now: float) -> tuple[set[str], set[str]] | None:
+    """Return (active_stage_ids, expired_stage_ids), or None on DB error (fail closed)."""
+    if st is None:
+        return None
+    active_stage_ids: set[str] = set()
+    expired_stage_ids: set[str] = set()
+    try:
+        for row in st.list("llm_stages", owner_id):
+            sid = str(row["id"])
+            state = str(row.get("state") or "")
+            if state == "bound":
+                exp = row.get("bound_expires_at")
+                if exp is None or float(exp) > now:
+                    active_stage_ids.add(sid)
+                else:
+                    expired_stage_ids.add(sid)
+            elif state == "staged":
+                exp = row.get("expires_at")
+                if exp is None or float(exp) > now:
+                    active_stage_ids.add(sid)
+                else:
+                    expired_stage_ids.add(sid)
+            else:
+                expired_stage_ids.add(sid)
+    except Exception:
+        return None
+    return active_stage_ids, expired_stage_ids
+
+
+def _llm_stage_id_for_filename(name: str) -> str | None:
+    if name.endswith(".thumb.webp"):
+        return name[: -len(".thumb.webp")]
+    if name.endswith(".bin"):
+        return name[: -len(".bin")]
+    return None
+
+
 def _scan_llm_stage_files(st, owner_id: str, now: float) -> list[tuple[Path, int]]:
     owner_hash = hashlib.sha256(owner_id.encode()).hexdigest()
     stage_root = settings.data_dir.resolve() / "llm-stage" / owner_hash
     if not stage_root.is_dir() or stage_root.is_symlink():
         return []
-    active_stage_ids: set[str] = set()
-    if st is not None:
-        try:
-            for row in st.list("llm_stages", owner_id):
-                state = str(row.get("state") or "")
-                if state == "bound":
-                    exp = row.get("bound_expires_at")
-                    if exp is None or float(exp) > now:
-                        active_stage_ids.add(str(row["id"]))
-                elif state == "staged":
-                    exp = row.get("expires_at")
-                    if exp is None or float(exp) > now:
-                        active_stage_ids.add(str(row["id"]))
-        except Exception:
-            pass
+    stage_sets = _load_llm_stage_sets(st, owner_id, now)
+    if stage_sets is None:
+        return []
+    active_stage_ids, expired_stage_ids = stage_sets
     reclaimable: list[tuple[Path, int]] = []
     for fp, sz, mtime in _iter_regular_files(stage_root):
         name = fp.name
@@ -324,14 +350,14 @@ def _scan_llm_stage_files(st, owner_id: str, now: float) -> list[tuple[Path, int
             if (now - mtime) >= _PARTIAL_GRACE_SECONDS:
                 reclaimable.append((fp, sz))
             continue
-        if name.endswith(".thumb.webp"):
-            sid = name[: -len(".thumb.webp")]
-        elif name.endswith(".bin"):
-            sid = fp.stem
-        else:
-            reclaimable.append((fp, sz))
+        sid = _llm_stage_id_for_filename(name)
+        if sid is None:
+            if (now - mtime) >= _PARTIAL_GRACE_SECONDS:
+                reclaimable.append((fp, sz))
             continue
-        if sid not in active_stage_ids:
+        if sid in active_stage_ids:
+            continue
+        if sid in expired_stage_ids or (now - mtime) >= _PARTIAL_GRACE_SECONDS:
             reclaimable.append((fp, sz))
     return reclaimable
 
@@ -578,8 +604,12 @@ def _build_local_storage_state(st, owner_id: str, *, now: float | None = None) -
 
     thumb_files = _scan_thumb_caches(owner_id)
     reverse_thumb_files = _scan_reverse_thumbs(owner_id)
-    llm_thumb_files = _scan_llm_thumbs(owner_id)
     llm_generations_all = st.list("llm_generations", owner_id)
+    llm_running_ids = {str(g["id"]) for g in llm_generations_all if g.get("state") == "running"}
+    llm_thumb_files = [
+        item for item in _scan_llm_thumbs(owner_id)
+        if not any(item[0].name.startswith(f"{gid}_") for gid in llm_running_ids)
+    ]
     llm_generations_terminal = [g for g in llm_generations_all if g.get("state") != "running"]
     pinned_thumb_files = _iter_regular_files(pinned_thumb_dir())
     pinned_thumb_bytes = sum(sz for _, sz, _ in pinned_thumb_files)
@@ -849,9 +879,10 @@ def preview_local_storage_cleanup(
         if pid:
             gens = [g for g in gens if str(g.get("project_id") or "") == pid]
         item_count = len(gens)
+        target_prefixes = tuple(f"{g['id']}_" for g in gens)
         thumb_map_bytes = sum(
             sz for fp, sz, _ in state["llm_thumb_files"]
-            if not pid or any(fp.name.startswith(f"{g['id']}_") for g in gens)
+            if target_prefixes and fp.name.startswith(target_prefixes)
         )
         reclaimable_bytes = thumb_map_bytes
         samples = [
@@ -1005,13 +1036,50 @@ def execute_local_storage_cleanup(
             skipped_reasons.append(f"有 {failed_count} 张反推缩略图未能删除，已保留原任务标记待重试。")
 
     elif action == "llm_thumbs":
+        deleted_names: set[str] = set()
+        affected_gen_ids: set[str] = set()
+        running_ids_now = {
+            str(g["id"])
+            for g in st.list("llm_generations", owner_id)
+            if g.get("state") == "running"
+        }
         for fp, sz, _ in state["llm_thumb_files"]:
+            gen_prefix = fp.name.rsplit("_", 1)[0] if "_" in fp.name else ""
+            if gen_prefix and gen_prefix in running_ids_now:
+                skipped_count += 1
+                continue
             try:
                 fp.unlink(missing_ok=True)
                 deleted_count += 1
                 freed_bytes += sz
+                deleted_names.add(fp.name)
+                if gen_prefix:
+                    affected_gen_ids.add(gen_prefix)
             except OSError:
                 skipped_count += 1
+        for gid in affected_gen_ids:
+            try:
+                gen = st.get("llm_generations", gid, owner_id)
+                if not gen or gen.get("state") == "running":
+                    continue
+                imgs = gen.get("attached_images")
+                if not isinstance(imgs, list):
+                    continue
+                changed = False
+                next_imgs = []
+                for img in imgs:
+                    if isinstance(img, dict) and img.get("thumb_relpath"):
+                        if Path(str(img["thumb_relpath"])).name in deleted_names:
+                            next_img = dict(img)
+                            next_img["thumb_relpath"] = ""
+                            next_imgs.append(next_img)
+                            changed = True
+                            continue
+                    next_imgs.append(img)
+                if changed:
+                    st.update("llm_generations", gid, {"attached_images": next_imgs}, owner_id)
+            except Exception:
+                pass
 
     elif action == "llm_history":
         from .llm_image_prep import delete_generation_thumbs
@@ -1019,7 +1087,11 @@ def execute_local_storage_cleanup(
         gens = state["llm_generations_terminal"]
         if pid:
             gens = [g for g in gens if str(g.get("project_id") or "") == pid]
-        thumb_sizes = {fp.name: sz for fp, sz, _ in state["llm_thumb_files"]}
+        thumb_by_gen: dict[str, list[tuple[Path, int]]] = {}
+        for fp, sz, _ in state["llm_thumb_files"]:
+            gen_prefix = fp.name.rsplit("_", 1)[0] if "_" in fp.name else ""
+            if gen_prefix:
+                thumb_by_gen.setdefault(gen_prefix, []).append((fp, sz))
         for g in gens:
             try:
                 fresh = st.get("llm_generations", g["id"], owner_id)
@@ -1028,17 +1100,28 @@ def execute_local_storage_cleanup(
                     continue
                 st.delete("llm_generations", g["id"], owner_id)
                 deleted_count += 1
-                for fname, fsz in thumb_sizes.items():
-                    if fname.startswith(f"{g['id']}_"):
-                        freed_bytes += fsz
+                candidates = thumb_by_gen.get(str(g["id"]), [])
                 delete_generation_thumbs(owner_id, g["id"])
+                for fp, fsz in candidates:
+                    if not fp.exists():
+                        freed_bytes += fsz
             except (OSError, KeyError):
                 skipped_count += 1
 
     elif action == "temp_and_orphans":
         temp = state["temp_orphans"]
         owner_assets_root = (settings.data_dir / "assets" / owner_id).resolve()
-        for fp, sz in temp.get("llm_stage_files", []):
+        llm_stage_files = temp.get("llm_stage_files", [])
+        fresh_stage_sets = _load_llm_stage_sets(st, owner_id, time.time()) if llm_stage_files else (set(), set())
+        fresh_stage_ids = fresh_stage_sets[0] if fresh_stage_sets is not None else None
+        for fp, sz in llm_stage_files:
+            if fresh_stage_ids is None:
+                skipped_count += 1
+                continue
+            sid = _llm_stage_id_for_filename(fp.name)
+            if sid is not None and sid in fresh_stage_ids:
+                skipped_count += 1
+                continue
             try:
                 fp.unlink(missing_ok=True)
                 deleted_count += 1

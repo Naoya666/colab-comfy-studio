@@ -431,16 +431,16 @@ export function CreatePanel({
     }
   }
 
-  function applyLlmBackfill(payload: LlmBackfillPayload) {
+  function applyLlmBackfill(payload: LlmBackfillPayload): boolean {
     if (!draftReady || !promptParam) {
       onToast?.('请先选择已加载的创作工作流', 'error');
-      return;
+      return false;
     }
     if (promptIsJson && payload.jsonText != null) {
       const parsed = parseJsonPrompt(payload.jsonText);
       if (!parsed.ok) {
         onToast?.(parsed.error, 'error');
-        return;
+        return false;
       }
       const schemaObj = promptParam.json_schema as JsonSchemaNode | undefined;
       const allowedProps = schemaObj && typeof schemaObj === 'object'
@@ -460,7 +460,7 @@ export function CreatePanel({
         : incoming;
       patch({ [promptKey]: JSON.stringify(value, null, 2) });
       onToast?.('已回填结构化 JSON 提示词', 'success');
-      return;
+      return true;
     }
     const updates: Record<string, unknown> = {};
     if (payload.applyPositive && payload.positive != null) {
@@ -477,7 +477,9 @@ export function CreatePanel({
     if (Object.keys(updates).length) {
       patch(updates);
       onToast?.('已回填提示词到创作表单', 'success');
+      return true;
     }
+    return false;
   }
 
   function saveLlmToPromptLibrary(positive: string) {

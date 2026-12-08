@@ -185,6 +185,7 @@ class ColabSshTunnelManager:
                 if old != ref and same_runtime:
                     await self._close(old)
             state = self.attempts.get(ref)
+            retry_force_refresh = False
             if state and state.task.done() and state.result:
                 if state.result.status == "terminal_error":
                     can_retry_ready = (
@@ -196,11 +197,14 @@ class ColabSshTunnelManager:
                     if not can_retry_ready:
                         state.reported = True
                         return state.result, None
+                    retry_force_refresh = True
                 elif not state.reported:
                     state.reported = True
                     return state.result, None
             if not state or state.task.done():
-                state = SshTunnelAttemptState(self.loop.create_task(self._establish(ref, deadline)))
+                state = SshTunnelAttemptState(
+                    self.loop.create_task(self._establish(ref, deadline, initial_force_refresh=retry_force_refresh))
+                )
                 self.attempts[ref] = state
         try:
             async with asyncio.timeout(wait_timeout):
@@ -214,10 +218,10 @@ class ColabSshTunnelManager:
             raise
         return result, entry
 
-    async def _establish(self, ref, deadline):
+    async def _establish(self, ref, deadline, *, initial_force_refresh: bool = False):
         result = TRANSIENT
         entry = None
-        force_refresh = False
+        force_refresh = bool(initial_force_refresh)
         retried_auth = False
         budget = min(25, deadline - time.time()) if deadline is not None else 25
         try:

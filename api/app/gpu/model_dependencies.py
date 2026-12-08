@@ -1084,9 +1084,10 @@ def _model_registered_paths(model):
 
 
 def _model_matches_runtime_reference(dep, model):
-    ref = str(dep.get("reference") or "").strip().replace("\\", "/").lstrip("/")
-    if not ref:
+    raw_ref = str(dep.get("reference") or "").strip()
+    if not raw_ref or "\\" in raw_ref or raw_ref.startswith("/"):
         return False
+    ref = raw_ref
     paths = _model_registered_paths(model)
     if ref in paths:
         return True

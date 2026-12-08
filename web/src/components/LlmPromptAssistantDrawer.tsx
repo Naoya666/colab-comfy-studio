@@ -43,6 +43,7 @@ import {
   type LlmPreset,
   type LlmStreamSnapshot,
 } from '../lib/llm-api';
+import { extractClipboardFiles } from '../lib/clipboard-paste';
 import { formatDateTime, keyId } from '../lib/ui-helpers';
 import { LlmPresetEditorModal } from './LlmPresetEditorModal';
 import styles from '../gpu.module.css';
@@ -78,7 +79,7 @@ export interface LlmPromptAssistantDrawerProps {
   gallery: GalleryAsset[];
   initialAsset?: GalleryAsset | null;
   onClearInitialAsset?: () => void;
-  onBackfill: (payload: LlmBackfillPayload) => void;
+  onBackfill: (payload: LlmBackfillPayload) => boolean | void;
   onSaveToPromptLibrary?: (positive: string, negative: string) => void;
   onOpenSettings?: () => void;
   onClose: () => void;
@@ -103,7 +104,7 @@ export function LlmPromptAssistantDrawer({
 }: LlmPromptAssistantDrawerProps) {
   const [tab, setTab] = useState<'generate' | 'history'>('generate');
   const [config, setConfig] = useState<LlmConfig | null>(null);
-  const [presets, setPresets] = useState<LlmPreset[]>([]);
+  const [allPresets, setAllPresets] = useState<LlmPreset[]>([]);
   const [selectedPresetId, setSelectedPresetId] = useState<string>('builtin:creation_smart_expand');
   const [overrideProviderId, setOverrideProviderId] = useState<string>('');
   const [presetEditorOpen, setPresetEditorOpen] = useState(false);
@@ -137,15 +138,18 @@ export function LlmPromptAssistantDrawer({
   const unsubRef = useRef<(() => void) | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
+  const presets = useMemo(() => allPresets.filter((p) => p.scope === 'creation'), [allPresets]);
+
   const loadConfigAndPresets = useCallback(async (selectPreset?: string) => {
     try {
-      const [cfg, list] = await Promise.all([getLlmConfig(), listLlmPresets('creation')]);
+      const [cfg, fullList] = await Promise.all([getLlmConfig(), listLlmPresets()]);
+      const creationList = fullList.filter((p) => p.scope === 'creation');
       setConfig(cfg);
-      setPresets(list);
-      if (selectPreset && list.some((p) => p.id === selectPreset)) {
+      setAllPresets(fullList);
+      if (selectPreset && creationList.some((p) => p.id === selectPreset)) {
         setSelectedPresetId(selectPreset);
-      } else if (cfg.defaults.default_creation_preset_id && list.some((p) => p.id === cfg.defaults.default_creation_preset_id)) {
-        setSelectedPresetId((cur) => (list.some((p) => p.id === cur) ? cur : cfg.defaults.default_creation_preset_id));
+      } else if (cfg.defaults.default_creation_preset_id && creationList.some((p) => p.id === cfg.defaults.default_creation_preset_id)) {
+        setSelectedPresetId((cur) => (creationList.some((p) => p.id === cur) ? cur : cfg.defaults.default_creation_preset_id));
       }
     } catch (cause) {
       setError(apiMessage(cause));
@@ -261,7 +265,7 @@ export function LlmPromptAssistantDrawer({
           key: s.key,
           label: s.label,
           assetId,
-          thumbUrl: found ? assetUrl(found, true) : `/api/assets/${encodeURIComponent(assetId)}?thumb=1`,
+          thumbUrl: found ? assetUrl(found, true) : `/api/assets/${encodeURIComponent(assetId)}/thumbnail`,
         };
       });
   }, [dryContext, paramsSnapshot, gallery]);
@@ -295,6 +299,7 @@ export function LlmPromptAssistantDrawer({
   const maxImages = config?.defaults.max_attached_images ?? 4;
 
   async function handleAddFiles(files: FileList | File[]) {
+    if (uploadingImage) return;
     const arr = Array.from(files).filter((f) => f.type.startsWith('image/'));
     if (!arr.length) return;
     if (attachments.length >= maxImages) {
@@ -477,9 +482,21 @@ export function LlmPromptAssistantDrawer({
       setEditPositive(res.generation.parsed?.positive || '');
       setEditNegative(res.generation.parsed?.negative || '');
 
-      unsubRef.current = subscribeLlmGenerationStream(res.generation_id, {
+      attachGenerationStream(res.generation_id, res.generation);
+    } catch (cause) {
+      setError(apiMessage(cause));
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  function attachGenerationStream(generationId: string, baseGen: LlmGeneration, initialAfterSeq?: number | null) {
+    unsubRef.current?.();
+    unsubRef.current = subscribeLlmGenerationStream(
+      generationId,
+      {
         onSnapshot: (snap) => {
-          applySnapshotToUi(snap, res.generation);
+          applySnapshotToUi(snap, baseGen);
         },
         onThinkingDelta: (delta) => {
           setStreamThinking((prev) => prev + delta);
@@ -488,12 +505,12 @@ export function LlmPromptAssistantDrawer({
           setStreamRaw((prev) => prev + delta);
         },
         onTerminal: (_ev, snap) => {
-          applySnapshotToUi(snap);
+          applySnapshotToUi(snap, baseGen);
           unsubRef.current = null;
         },
         onConnectionError: (err) => {
           setError(`流式连接中断（后台仍将继续运行落库）：${err.message}`);
-          void getLlmGeneration(res.generation_id)
+          void getLlmGeneration(generationId)
             .then((fresh) => {
               setActiveGen(fresh);
               setStreamState(fresh.state);
@@ -504,12 +521,9 @@ export function LlmPromptAssistantDrawer({
             })
             .catch(() => undefined);
         },
-      });
-    } catch (cause) {
-      setError(apiMessage(cause));
-    } finally {
-      setSubmitting(false);
-    }
+      },
+      { initialAfterSeq },
+    );
   }
 
   async function handleStop() {
@@ -544,6 +558,9 @@ export function LlmPromptAssistantDrawer({
       setEditPositive(detail.parsed?.positive || '');
       setEditNegative(detail.parsed?.negative || '');
       setTab('generate');
+      if (detail.state === 'running') {
+        attachGenerationStream(detail.id, detail, detail.last_seq ?? null);
+      }
     } catch (cause) {
       setError(apiMessage(cause));
     }
@@ -565,7 +582,7 @@ export function LlmPromptAssistantDrawer({
       return;
     }
     const isJson = activeGen?.output_mode === 'workflow_json' || isJsonWorkflow;
-    onBackfill({
+    const applied = onBackfill({
       mode,
       positive: editPositive,
       negative: editNegative,
@@ -573,6 +590,7 @@ export function LlmPromptAssistantDrawer({
       applyNegative: applyNegative && backfillCompat.allowNegative,
       jsonText: isJson ? editPositive : undefined,
     });
+    if (applied === false) return;
     setNotice(mode === 'replace' ? '已替换回填到创作表单。' : mode === 'merge_json' ? '已合并合法字段到 JSON 表单。' : '已追加到创作表单。');
   }
 
@@ -714,10 +732,7 @@ export function LlmPromptAssistantDrawer({
                   value={userInput}
                   onChange={(e) => setUserInput(e.target.value)}
                   onPaste={(e) => {
-                    const files = Array.from(e.clipboardData.items)
-                      .filter((it) => it.kind === 'file' && it.type.startsWith('image/'))
-                      .map((it) => it.getAsFile())
-                      .filter((f): f is File => f !== null);
+                    const files = extractClipboardFiles(e.clipboardData).filter((f) => f.type.startsWith('image/'));
                     if (files.length) {
                       e.preventDefault();
                       void handleAddFiles(files);
@@ -1141,7 +1156,7 @@ export function LlmPromptAssistantDrawer({
 
       <LlmPresetEditorModal
         open={presetEditorOpen}
-        presets={presets}
+        presets={allPresets}
         providers={config?.providers || []}
         initialPresetId={selectedPresetId}
         defaultScope="creation"

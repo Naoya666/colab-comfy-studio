@@ -75,3 +75,82 @@ test('JobsPage adds dedicated prompts tab and LocalStorageGovernance includes ll
   assert.match(storage, /清理助手缩略图/);
   assert.match(storage, /清理提示词历史/);
 });
+
+test('subscribeLlmGenerationStream bounds non-terminal clean EOF reconnects with non-zero backoff', async () => {
+  const { build } = await import('esbuild');
+  const compiled = await build({
+    entryPoints: [join(webRoot, 'src/lib/llm-api.ts')],
+    bundle: true,
+    write: false,
+    format: 'cjs',
+    target: 'es2022',
+    define: { 'import.meta.env.VITE_API_BASE_URL': '""' },
+  });
+
+  const delays = [];
+  let fetchCount = 0;
+  let connectionErrors = 0;
+  const origWindow = globalThis.window;
+  const origFetch = globalThis.fetch;
+  const origSessionStorage = globalThis.sessionStorage;
+
+  try {
+    globalThis.sessionStorage = {
+      getItem() { return ''; },
+      setItem() {},
+      removeItem() {},
+    };
+    globalThis.window = {
+      setTimeout(fn, ms) {
+        delays.push(ms);
+        return setTimeout(fn, 1);
+      },
+      clearTimeout,
+      dispatchEvent() {},
+    };
+    globalThis.fetch = async () => {
+      fetchCount += 1;
+      const stream = new ReadableStream({
+        start(controller) {
+          controller.close();
+        },
+      });
+      return new Response(stream, {
+        status: 200,
+        headers: { 'content-type': 'text/event-stream' },
+      });
+    };
+
+    const mod = { exports: {} };
+    new Function('require', 'module', 'exports', compiled.outputFiles[0].text)(
+      () => { throw new Error('unexpected require'); },
+      mod,
+      mod.exports,
+    );
+
+    await new Promise((resolve) => {
+      mod.exports.subscribeLlmGenerationStream(
+        'llmg_test_eof',
+        {
+          onSnapshot() {},
+          onThinkingDelta() {},
+          onContentDelta() {},
+          onTerminal() {},
+          onConnectionError() {
+            connectionErrors += 1;
+            resolve();
+          },
+        },
+        { maxReconnects: 2 },
+      );
+    });
+
+    assert.equal(fetchCount, 3);
+    assert.equal(connectionErrors, 1);
+    assert.deepEqual(delays, [400, 800]);
+  } finally {
+    globalThis.window = origWindow;
+    globalThis.fetch = origFetch;
+    globalThis.sessionStorage = origSessionStorage;
+  }
+});

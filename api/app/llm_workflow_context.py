@@ -14,11 +14,12 @@ from .gpu.repository import Repository
 
 MAX_RAW_JSON_BYTES = 16 * 1024
 
-_ANIMA_RE = re.compile(r"\b(?:anima|illustrious|noobai|noob|pony|sdxl|sd15|nai|anime[-_ ]?tag)\b", re.IGNORECASE)
+_ANIMA_RE = re.compile(r"\b(?:anima|illustrious|noobai|noob|pony|sdxl|sd15|nai|anime\s+tag)\b", re.IGNORECASE)
 _NATURAL_RE = re.compile(
-    r"\b(?:krea2?|moss|flux|qwen|minimax|wan|hunyuan|sd3|z[-_ ]?image|i2v|t2v|ref2v|video)\b",
+    r"\b(?:krea\d*|moss|flux\d*|qwen\d*|minimax|wan\d*|hunyuan|sd3\d*|z\s+image|i2v|t2v|ref2v|video)\b",
     re.IGNORECASE,
 )
+_WORD_SEP_RE = re.compile(r"[_./\\-]+")
 _NO_NEG_ARCH_RE = re.compile(
     r"(?:flux|schnell|krea[-_ ]?2|z[-_ ]?image|qwen[-_ ]?image|turbo|lightning|distill|lcm)",
     re.IGNORECASE,
@@ -43,6 +44,19 @@ def _as_float(val: Any) -> float | None:
     return None
 
 
+def _resolve_workflow_graph(workflow: dict[str, Any] | None) -> dict[str, Any]:
+    if not isinstance(workflow, dict):
+        return {}
+    if isinstance(workflow.get("api_graph"), dict) and workflow["api_graph"]:
+        return workflow["api_graph"]
+    manifest = workflow.get("manifest") if isinstance(workflow.get("manifest"), dict) else {}
+    if isinstance(manifest.get("template"), dict) and manifest["template"]:
+        return manifest["template"]
+    if isinstance(workflow.get("template"), dict) and workflow["template"]:
+        return workflow["template"]
+    return {}
+
+
 def _extract_models_from_workflow(workflow: dict[str, Any] | None) -> dict[str, list[str]]:
     checkpoints: list[str] = []
     encoders: list[str] = []
@@ -51,16 +65,14 @@ def _extract_models_from_workflow(workflow: dict[str, Any] | None) -> dict[str, 
         return {"checkpoints": checkpoints, "encoders": encoders, "loras": loras}
 
     manifest = workflow.get("manifest") if isinstance(workflow.get("manifest"), dict) else {}
-    template = manifest.get("template") if isinstance(manifest.get("template"), dict) else {}
-    if not template and isinstance(workflow.get("template"), dict):
-        template = workflow["template"]
+    template = _resolve_workflow_graph(workflow)
 
     def _add_unique(bucket: list[str], item: str) -> None:
         clean = item.strip()
         if clean and clean not in bucket:
             bucket.append(clean)
 
-    # 1. Inspect manifest.models declarations
+    # 1. Inspect manifest.models and manifest.dependencies.weight_files declarations
     raw_models = manifest.get("models")
     if isinstance(raw_models, list):
         for entry in raw_models:
@@ -75,6 +87,24 @@ def _extract_models_from_workflow(workflow: dict[str, Any] | None) -> dict[str, 
             elif any(k in kind for k in ("clip", "text_encoder", "t5", "umt5", "qwen")):
                 _add_unique(encoders, f"{name} ({kind})" if kind else name)
             elif any(k in kind for k in ("checkpoint", "unet", "diffusion", "model")):
+                _add_unique(checkpoints, name)
+
+    deps = manifest.get("dependencies") if isinstance(manifest.get("dependencies"), dict) else {}
+    weight_files = deps.get("weight_files")
+    if isinstance(weight_files, list):
+        for entry in weight_files:
+            if not isinstance(entry, dict):
+                continue
+            target = str(entry.get("target") or "").strip().replace("\\", "/")
+            name = str(entry.get("filename") or target.rsplit("/", 1)[-1] or entry.get("name") or "").strip()
+            kind = target.lower()
+            if not name:
+                continue
+            if "loras/" in kind or kind.startswith("loras/"):
+                _add_unique(loras, name)
+            elif any(k in kind for k in ("text_encoders/", "clip/", "clip_vision/", "t5", "umt5")):
+                _add_unique(encoders, name)
+            elif any(k in kind for k in ("diffusion_models/", "checkpoints/", "unet/")):
                 _add_unique(checkpoints, name)
 
     # 2. Scan ComfyUI API graph nodes
@@ -108,6 +138,10 @@ def _extract_models_from_workflow(workflow: dict[str, Any] | None) -> dict[str, 
     return {"checkpoints": checkpoints, "encoders": encoders, "loras": loras}
 
 
+def _normalize_dialect_haystack(text: str) -> str:
+    return _WORD_SEP_RE.sub(" ", text)
+
+
 def detect_workflow_dialect(
     workflow_key: str | None = None,
     model_id: str | None = None,
@@ -115,7 +149,7 @@ def detect_workflow_dialect(
     extra_model_names: list[str] | None = None,
 ) -> str:
     parts = [workflow_key or "", model_id or "", title or "", *(extra_model_names or [])]
-    haystack = " ".join(str(p) for p in parts if p)
+    haystack = _normalize_dialect_haystack(" ".join(str(p) for p in parts if p))
     if _ANIMA_RE.search(haystack):
         return "anima"
     if _NATURAL_RE.search(haystack):
@@ -138,7 +172,7 @@ def dialect_guide_text(dialect: str) -> str:
 
 
 def _base_model_archetype_guidance(haystack: str) -> str:
-    low = haystack.lower()
+    low = _normalize_dialect_haystack(haystack.lower())
     if _VIDEO_RE.search(low):
         return (
             "Video generation architecture (MiniMax H3 / Wan / HunyuanVideo): focus on temporal progression, "
@@ -472,8 +506,8 @@ def build_workflow_context(
     if wf_notes:
         ctx_lines.append(f"Workflow custom notes: {wf_notes}")
 
-    template = manifest.get("template") if isinstance(manifest.get("template"), dict) else workflow.get("template")
-    raw_json_text = _compact_raw_json(template if isinstance(template, dict) else None)
+    template = _resolve_workflow_graph(workflow)
+    raw_json_text = _compact_raw_json(template if template else None)
 
     return {
         "workflow_id": workflow["id"],

@@ -767,15 +767,16 @@ class Sources:
                     _HF_META_CACHE.pop(shared_key, None)
 
         meta = self.http.json(hf_metadata_url(repo, revision, repo_type))
-        if isinstance(meta, dict):
-            self._local_hf_cache[local_key] = meta
-            if use_shared and shared_key is not None:
-                now = time.monotonic()
-                with _HF_META_CACHE_LOCK:
-                    if len(_HF_META_CACHE) >= _HF_META_CACHE_MAX:
-                        oldest_key = min(_HF_META_CACHE.items(), key=lambda kv: kv[1][0])[0]
-                        _HF_META_CACHE.pop(oldest_key, None)
-                    _HF_META_CACHE[shared_key] = (now, meta)
+        if not isinstance(meta, dict):
+            raise ModelError("Hugging Face 返回的仓库元数据格式无效")
+        self._local_hf_cache[local_key] = meta
+        if use_shared and shared_key is not None:
+            now = time.monotonic()
+            with _HF_META_CACHE_LOCK:
+                if len(_HF_META_CACHE) >= _HF_META_CACHE_MAX:
+                    oldest_key = min(_HF_META_CACHE.items(), key=lambda kv: kv[1][0])[0]
+                    _HF_META_CACHE.pop(oldest_key, None)
+                _HF_META_CACHE[shared_key] = (now, meta)
         return meta
 
     def civitai_version(self, version, *, host: str = "civitai.com", requested_type: str | None = None):
@@ -1057,26 +1058,37 @@ class Sources:
         limit: int = 50,
     ) -> dict[str, Any]:
         """Search supported weight files inside one or more explicit Hugging Face repositories."""
-        raw_repos = [repo_ids] if isinstance(repo_ids, str) else list(repo_ids or [])
-        cleaned_repos: list[str] = []
+        if repo_ids is None:
+            raw_repos: list[Any] = []
+        elif isinstance(repo_ids, str):
+            raw_repos = [repo_ids]
+        elif isinstance(repo_ids, (list, tuple)):
+            raw_repos = list(repo_ids)
+        else:
+            raise ModelError("repo_ids 必须为字符串或字符串数组")
+        norm_repo_type = normalize_hf_repo_type(repo_type)
+        cleaned_repos: list[tuple[str, str]] = []
+        seen_repos: set[tuple[str, str]] = set()
         for item in raw_repos:
             if not isinstance(item, str):
                 continue
             val = item.strip()
+            eff_type = norm_repo_type
             if val.startswith(("https://huggingface.co/", "http://huggingface.co/")):
                 parsed = urlsplit(val)
                 segs = [unquote(s) for s in parsed.path.split("/") if s]
-                if segs and segs[0] == "datasets":
+                if segs and segs[0] in {"datasets", "spaces"}:
+                    eff_type = normalize_hf_repo_type(segs[0])
                     segs = segs[1:]
                 if len(segs) >= 2:
                     val = f"{segs[0]}/{segs[1]}"
-            if val and val not in cleaned_repos:
-                cleaned_repos.append(val)
+            if val and (val, eff_type) not in seen_repos:
+                seen_repos.add((val, eff_type))
+                cleaned_repos.append((val, eff_type))
         if not cleaned_repos:
             raise ModelError("请提供至少一个 Hugging Face 仓库 ID（如 owner/repo）")
         if len(cleaned_repos) > 10:
             raise ModelError("单次最多检索 10 个 Hugging Face 仓库")
-        norm_repo_type = normalize_hf_repo_type(repo_type)
         try:
             eff_limit = max(1, min(int(limit), 200))
         except (TypeError, ValueError) as exc:
@@ -1084,8 +1096,16 @@ class Sources:
 
         clean_query = query.strip().lower() if isinstance(query, str) else ""
         query_tokens = [tok for tok in re.split(r"\s+", clean_query) if tok]
+        if filenames is None:
+            raw_filenames: list[Any] = []
+        elif isinstance(filenames, str):
+            raw_filenames = [filenames]
+        elif isinstance(filenames, (list, tuple)):
+            raw_filenames = list(filenames)
+        else:
+            raise ModelError("filenames 必须为字符串数组")
         requested_filenames: list[tuple[str, str]] = []
-        for fn in filenames or []:
+        for fn in raw_filenames:
             if isinstance(fn, str) and fn.strip():
                 raw_fn = fn.strip()
                 bn = PurePosixPath(raw_fn.replace("\\", "/")).name.lower()
@@ -1106,10 +1126,10 @@ class Sources:
         matched_basenames: set[str] = set()
         warnings: list[str] = []
 
-        for repo in cleaned_repos:
+        for repo, eff_repo_type in cleaned_repos:
             try:
                 _validate_hf_repo_and_revision(repo, revision)
-                meta = self._fetch_hf_metadata(repo, revision, norm_repo_type)
+                meta = self._fetch_hf_metadata(repo, revision, eff_repo_type)
             except ModelError as exc:
                 warnings.append(f"{repo}: {exc}")
                 repo_summaries.append({"repo_id": repo, "error": str(exc)})
@@ -1162,7 +1182,7 @@ class Sources:
                 repo_matched += 1
                 lfs = f.get("lfs") or {}
                 digest = lfs.get("sha256")
-                download = hf_download_url(repo, commit, name, norm_repo_type)
+                download = hf_download_url(repo, commit, name, eff_repo_type)
                 item_type = (
                     model_type
                     if (ext in CONTROLLED_UPSCALE_EXTENSIONS and model_type in ULTRALYTICS_MODEL_TYPES)

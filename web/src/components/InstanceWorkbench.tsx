@@ -319,6 +319,8 @@ export function InstanceWorkbench({
 
   const keyRef = useRef<Record<string, string>>({});
   const requestGeneration = useRef(0);
+  const storageAttemptedRef = useRef<string>('');
+  const workbenchAttemptedRef = useRef<string>('');
 
   const liveInstance: GpuInstance = useMemo(() => {
     const fromInspector = inspector?.instance;
@@ -369,22 +371,25 @@ export function InstanceWorkbench({
     ]);
   }, [workbenchApi]);
 
-  const loadNativeStorage = useCallback(async () => {
+  const loadNativeStorage = useCallback(async (generation = requestGeneration.current) => {
     setStorageLoading(true);
     setStorageError('');
     try {
       const overview = await getNativeLocalStorage();
+      if (generation !== requestGeneration.current) return;
       setNativeStorage(overview);
     } catch (cause) {
+      if (generation !== requestGeneration.current) return;
       setStorageError(apiMessage(cause));
     } finally {
-      setStorageLoading(false);
+      if (generation === requestGeneration.current) setStorageLoading(false);
     }
   }, []);
 
-  const loadWorkbenchCatalog = useCallback(async (targetId: string) => {
+  const loadWorkbenchCatalog = useCallback(async (targetId: string, generation = requestGeneration.current) => {
     try {
       const raw = await workbenchApi.getInstanceWorkbench(targetId);
+      if (generation !== requestGeneration.current) return;
       setWorkbenchMeta(recordPayload(raw));
     } catch {
       // Optional catalog for graph preview; ignore if unavailable.
@@ -393,6 +398,8 @@ export function InstanceWorkbench({
 
   useEffect(() => {
     const generation = ++requestGeneration.current;
+    storageAttemptedRef.current = '';
+    workbenchAttemptedRef.current = '';
     setInspector(null);
     setHistory(null);
     setWorkbenchMeta(null);
@@ -417,14 +424,26 @@ export function InstanceWorkbench({
 
   useEffect(() => {
     if (!id || tab !== 'cache') return;
+    const generation = requestGeneration.current;
     const rt = inspector?.runtime;
-    if (rt?.is_native_live && rt.native_ready && !rt.native_restarting && rt.native_storage_mode === 'local' && !nativeStorage && !storageLoading) {
-      void loadNativeStorage();
+    if (
+      rt?.is_native_live
+      && rt.native_ready
+      && !rt.native_restarting
+      && rt.native_storage_mode === 'local'
+      && !nativeStorage
+      && !storageLoading
+      && !storageError
+      && storageAttemptedRef.current !== id
+    ) {
+      storageAttemptedRef.current = id;
+      void loadNativeStorage(generation);
     }
-    if (!workbenchMeta) {
-      void loadWorkbenchCatalog(id);
+    if (!workbenchMeta && workbenchAttemptedRef.current !== id) {
+      workbenchAttemptedRef.current = id;
+      void loadWorkbenchCatalog(id, generation);
     }
-  }, [id, tab, inspector?.runtime, nativeStorage, storageLoading, workbenchMeta, loadNativeStorage, loadWorkbenchCatalog]);
+  }, [id, tab, inspector?.runtime, nativeStorage, storageLoading, storageError, workbenchMeta, loadNativeStorage, loadWorkbenchCatalog]);
 
   useSmartPoll(
     useCallback(async () => {
@@ -677,7 +696,14 @@ export function InstanceWorkbench({
   const canContinue = active && isCreationPoolInstance(liveInstance) && !['releasing', 'transferring'].includes(String(liveInstance.state || ''));
   const showTransfer = canShowTransferButton(liveInstance);
   const transferBlock = transferDisabledReason(liveInstance);
-  const canRetain = active && !liveInstance.manual_stop_requested && String(liveInstance.state || '') !== 'transferring';
+  const canRetain = (
+    active
+    && !liveInstance.manual_stop_requested
+    && !['transferring', 'releasing'].includes(String(liveInstance.state || ''))
+    && liveInstance.instance_pool !== 'ephemeral'
+    && !liveInstance.native_bootstrap_failed
+    && !runtime?.native_draining
+  );
   const isQuarantined = String(liveInstance.state || '').toLowerCase() === 'quarantined';
   const authLost = liveInstance.quarantine_reason === 'credential_revoked' || liveInstance.quarantine_reason === 'auth_lost';
   const canStop = (active && !liveInstance.manual_stop_requested && String(liveInstance.state || '') !== 'releasing') || (isQuarantined && !authLost);

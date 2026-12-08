@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { build } from 'esbuild';
 import ts from 'typescript';
 
 function loadTsModule(relPath, extraExports = {}) {
@@ -163,17 +164,16 @@ test('getAuthConfig and restoreSession integrate cleanly with sessionStorage', a
     return new Response('', { status: 404 });
   };
 
-  const apiSource = readFileSync(join(process.cwd(), 'src/lib/gpu-api.ts'), 'utf8')
-    .replace(/import\.meta\.env\?\.VITE_API_BASE_URL/g, 'undefined');
-  const transpiled = ts.transpileModule(apiSource, {
-    compilerOptions: {
-      module: ts.ModuleKind.CommonJS,
-      target: ts.ScriptTarget.ES2022,
-      esModuleInterop: true,
-    },
-  }).outputText;
+  const compiled = await build({
+    entryPoints: [join(process.cwd(), 'src/lib/gpu-api.ts')],
+    bundle: true,
+    write: false,
+    format: 'cjs',
+    target: 'es2022',
+    define: { 'import.meta.env.VITE_API_BASE_URL': 'undefined' },
+  });
   const mod = { exports: {} };
-  new Function('require', 'module', 'exports', transpiled)(() => { throw new Error('unexpected'); }, mod, mod.exports);
+  new Function('require', 'module', 'exports', compiled.outputFiles[0].text)(() => { throw new Error('unexpected'); }, mod, mod.exports);
   const api = mod.exports;
 
   const cfg = await api.getAuthConfig();

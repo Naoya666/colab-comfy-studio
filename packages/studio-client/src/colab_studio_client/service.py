@@ -1258,14 +1258,31 @@ def _ready_basename_matches(dep: dict[str, Any], library_items: list[dict[str, A
                     "relative_path": item.get("relative_path") or item.get("filename"),
                     "model_type": item.get("model_type"),
                     "size": item.get("size"),
+                    "drive_file_id": item.get("drive_file_id"),
+                    "sha256": item.get("sha256"),
                 }
             )
     return matches
 
 
+def _candidates_physically_unique(candidates: list[dict[str, Any]]) -> bool:
+    if len(candidates) <= 1:
+        return bool(candidates)
+    phys_keys: set[tuple[str, str]] = set()
+    for c in candidates:
+        did = str(c.get("drive_file_id") or "").strip()
+        sha = str(c.get("sha256") or "").strip().lower()
+        if not did or not sha:
+            return False
+        phys_keys.add((did, sha))
+    return len(phys_keys) == 1
+
+
 def _unique_suggested_reference(dep: dict[str, Any], candidates: list[dict[str, Any]]) -> str | None:
     if isinstance(dep.get("suggested_reference"), str) and dep["suggested_reference"].strip():
         return dep["suggested_reference"].strip()
+    if not _candidates_physically_unique(candidates):
+        return None
     paths = {
         str(c.get("relative_path") or c.get("filename") or "").strip()
         for c in candidates
@@ -1698,7 +1715,13 @@ def inspect_models_with_dedupe(
                 )
                 continue
             if ready_cands and mk == "path_mismatch":
-                suggested_ref = _unique_suggested_reference(dep, ready_cands)
+                # Trust the server's explicit suggested_reference on path_mismatch; do not override a server rejection
+                # (e.g. SHA-256/size/source-identity conflict or physically distinct duplicates).
+                suggested_ref = (
+                    dep["suggested_reference"].strip()
+                    if isinstance(dep.get("suggested_reference"), str) and dep["suggested_reference"].strip()
+                    else None
+                )
                 if suggested_ref:
                     ready_needs_path_rewrite.append(
                         {

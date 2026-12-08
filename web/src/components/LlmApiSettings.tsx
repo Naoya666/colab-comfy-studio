@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Bot,
   CheckCircle2,
@@ -139,6 +139,7 @@ export function LlmApiSettings({ canEdit }: { canEdit: boolean }) {
   const [fetchingModels, setFetchingModels] = useState(false);
   const [testingModel, setTestingModel] = useState(false);
   const [fetchedModels, setFetchedModels] = useState<string[]>([]);
+  const dialogSessionRef = useRef(0);
 
   const load = useCallback(async (signal?: AbortSignal) => {
     setLoading(true);
@@ -189,7 +190,18 @@ export function LlmApiSettings({ canEdit }: { canEdit: boolean }) {
     }
   }
 
+  function closeFormDialog() {
+    if (formBusy) return;
+    dialogSessionRef.current += 1;
+    setFetchingModels(false);
+    setTestingModel(false);
+    setForm(null);
+  }
+
   function openNewProvider() {
+    dialogSessionRef.current += 1;
+    setFetchingModels(false);
+    setTestingModel(false);
     setForm(emptyProviderForm());
     setFormError('');
     setFormNotice('');
@@ -197,6 +209,9 @@ export function LlmApiSettings({ canEdit }: { canEdit: boolean }) {
   }
 
   function openEditProvider(p: LlmProvider, asCopy = false) {
+    dialogSessionRef.current += 1;
+    setFetchingModels(false);
+    setTestingModel(false);
     setForm(providerToForm(p, asCopy));
     setFormError('');
     setFormNotice('');
@@ -211,6 +226,7 @@ export function LlmApiSettings({ canEdit }: { canEdit: boolean }) {
 
   async function handleFetchModels() {
     if (!form || fetchingModels) return;
+    const session = dialogSessionRef.current;
     setFetchingModels(true);
     setFormError('');
     setFormNotice('');
@@ -226,12 +242,14 @@ export function LlmApiSettings({ canEdit }: { canEdit: boolean }) {
         ...(form.clear_extra_headers && !extraHeaders ? { clear_extra_headers: true } : {}),
         timeout_seconds: form.timeout_seconds,
       });
+      if (session !== dialogSessionRef.current) return;
       setFetchedModels(res.models);
       setFormNotice(`已从 ${res.models_url} 拉取 ${res.count} 个模型（耗时 ${res.latency_ms}ms），点击下方列表或下拉框即可选择。`);
     } catch (cause) {
+      if (session !== dialogSessionRef.current) return;
       setFormError(apiMessage(cause));
     } finally {
-      setFetchingModels(false);
+      if (session === dialogSessionRef.current) setFetchingModels(false);
     }
   }
 
@@ -241,6 +259,7 @@ export function LlmApiSettings({ canEdit }: { canEdit: boolean }) {
       setFormError('请先填写或选择一个模型名称再测试。');
       return;
     }
+    const session = dialogSessionRef.current;
     setTestingModel(true);
     setFormError('');
     setFormNotice('');
@@ -257,12 +276,14 @@ export function LlmApiSettings({ canEdit }: { canEdit: boolean }) {
         ...(form.clear_extra_headers && !extraHeaders ? { clear_extra_headers: true } : {}),
         timeout_seconds: form.timeout_seconds,
       });
+      if (session !== dialogSessionRef.current) return;
       setFormNotice(`测试通过：模型 ${res.model} 响应正常（${res.latency_ms}ms）${res.reply_preview ? ` · 回复：“${res.reply_preview}”` : ''}`);
       if (form.id) void load();
     } catch (cause) {
+      if (session !== dialogSessionRef.current) return;
       setFormError(apiMessage(cause));
     } finally {
-      setTestingModel(false);
+      if (session === dialogSessionRef.current) setTestingModel(false);
     }
   }
 
@@ -539,7 +560,7 @@ export function LlmApiSettings({ canEdit }: { canEdit: boolean }) {
 
       {/* 渠道新建/编辑弹窗 */}
       {form && (
-        <div className={styles.dialogBackdrop} role="presentation" onClick={() => !formBusy && setForm(null)}>
+        <div className={styles.dialogBackdrop} role="presentation" onClick={() => closeFormDialog()}>
           <section
             className={styles.dialogCard}
             style={{ width: 'min(620px, 95vw)', maxHeight: '90dvh', overflowY: 'auto' }}
@@ -550,7 +571,7 @@ export function LlmApiSettings({ canEdit }: { canEdit: boolean }) {
           >
             <div className={styles.cardHead}>
               <h2>{form.id ? '编辑 LLM 渠道' : '添加 OpenAI 兼容渠道'}</h2>
-              <button type="button" className={styles.iconGhost} aria-label="关闭" onClick={() => setForm(null)}>
+              <button type="button" className={styles.iconGhost} aria-label="关闭" disabled={formBusy} onClick={() => closeFormDialog()}>
                 <X size={18} aria-hidden />
               </button>
             </div>
@@ -736,7 +757,7 @@ export function LlmApiSettings({ canEdit }: { canEdit: boolean }) {
               </details>
 
               <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
-                <button type="button" className="button secondary small" disabled={formBusy} onClick={() => setForm(null)}>
+                <button type="button" className="button secondary small" disabled={formBusy} onClick={() => closeFormDialog()}>
                   取消
                 </button>
                 <button type="button" className="button small" disabled={formBusy} onClick={() => void handleSaveProvider()}>

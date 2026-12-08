@@ -907,6 +907,9 @@ def _admit_locked(
     inflight_plan = recovery.active_plan(repo, owner, pool="native")
     if inflight_plan and inflight_plan.get("state") in {"dispatching", "cancelling"}:
         raise APIError("NATIVE_ACTIVE", "原生 ComfyUI 自动恢复正在推进或取消中，请稍后重试", 409)
+    raw_max_attempts = body.get("max_allocation_attempts")
+    if raw_max_attempts is not None and (type(raw_max_attempts) is not int or not (1 <= raw_max_attempts <= 60)):
+        raise APIError("NATIVE_INPUT", "max_allocation_attempts 必须为 1–60 的整数", 422)
     if cancel_recovery_plan:
         with repo.store.db_lock(), repo.store.Session.begin() as session:
             repo.store.begin_immediate(session)
@@ -928,9 +931,6 @@ def _admit_locked(
     job, _ = repo.create_job(owner, raw, key)
     now_admit = time.time()
     new_hard_deadline = now_admit + timeouts["max_runtime_minutes"] * 60
-    raw_max_attempts = body.get("max_allocation_attempts")
-    if raw_max_attempts is not None and (type(raw_max_attempts) is not int or not (1 <= raw_max_attempts <= 60)):
-        raise APIError("NATIVE_INPUT", "max_allocation_attempts 必须为 1–60 的整数", 422)
     policy = {"provider": "colab", "lifecycle": "retain", "account_id": account, "native_connection_mode": mode,
               **({"account_selection_strategy": account_strategy} if account is None and account_strategy else {}),
               **({"max_allocation_attempts": raw_max_attempts} if raw_max_attempts is not None else {}),
@@ -1760,10 +1760,63 @@ def protect_lease(repo, lease, clock=time.time, *, check_remote=True, provider_f
                 if not expired and clock() < idle_deadline:
                     retained = True
         if not retained:
-            repo.update("leases", lease["id"], {"native_draining": True}, lease["owner_id"])
-            if lease.get("instance_id") and instance:
-                repo.update("instances", lease["instance_id"], {"native_draining": True}, lease["owner_id"])
-            return False
+            # Re-verify under admission_lock so a concurrent InstanceService.retention() renewal is never clobbered.
+            from contextlib import nullcontext
+
+            adm_lock = getattr(repo.store, "admission_lock", None)
+            with (adm_lock(timeout=1.0) if adm_lock is not None else nullcontext(True)) as adm_ok:
+                if not adm_ok:
+                    return True
+                fresh_lease = repo.get("leases", lease["id"], lease["owner_id"])
+                if not fresh_lease or fresh_lease.get("state") == "deleted" or _lease_identity(fresh_lease) != identity:
+                    return True
+                fresh_instance = (
+                    repo.get("instances", fresh_lease.get("instance_id"), fresh_lease["owner_id"]) or {}
+                    if fresh_lease.get("instance_id")
+                    else {}
+                )
+                fresh_ssh_cutoff = resolve_lease_connection_mode(fresh_lease) == SSH and (
+                    fresh_lease.get("state") in {"releasing", "deleting", "quarantined"}
+                    or fresh_instance.get("state") in {"releasing", "deleting", "deleted", "quarantined"}
+                )
+                fresh_manual = (
+                    bool(fresh_instance.get("manual_stop_requested"))
+                    or bool(fresh_lease.get("force_stop"))
+                    or bool(fresh_instance.get("force_stop"))
+                    or fresh_ssh_cutoff
+                )
+                fresh_cu_soft = fresh_lease.get("cu_fuse") == "soft_daily_limit"
+                if not fresh_manual and not fresh_cu_soft:
+                    fresh_last = max(
+                        float(fresh_lease.get("native_last_busy") or 0),
+                        float(fresh_lease.get("native_last_write") or 0),
+                    )
+                    fresh_idle_min = _native_idle_minutes(fresh_lease, repo=repo, instance=fresh_instance)
+                    fresh_idle_deadline = fresh_last + fresh_idle_min * 60.0
+                    fresh_ext = fresh_lease.get("native_idle_extended_until")
+                    if (
+                        isinstance(fresh_ext, (int, float))
+                        and not isinstance(fresh_ext, bool)
+                        and math.isfinite(float(fresh_ext))
+                    ):
+                        fresh_idle_deadline = max(fresh_idle_deadline, float(fresh_ext))
+                    fresh_hard = fresh_lease.get("deadline_epoch")
+                    fresh_expired = fresh_hard is not None and clock() >= float(fresh_hard)
+                    if (
+                        fresh_lease.get("reverse_borrow_job_id")
+                        or fresh_instance.get("reverse_borrow_job_id")
+                        or (restart_active(fresh_lease) and not fresh_expired)
+                        or (not fresh_expired and clock() < fresh_idle_deadline)
+                    ):
+                        lease = fresh_lease
+                        retained = True
+                if not retained:
+                    repo.update("leases", fresh_lease["id"], {"native_draining": True}, fresh_lease["owner_id"])
+                    if fresh_lease.get("instance_id") and fresh_instance:
+                        repo.update(
+                            "instances", fresh_lease["instance_id"], {"native_draining": True}, fresh_lease["owner_id"]
+                        )
+                    return False
     keepalive_lease(repo, lease, clock=clock, provider_factory=provider_factory)
     return True
 

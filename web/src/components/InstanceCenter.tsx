@@ -464,7 +464,7 @@ export function InstanceCenter({
         }
         const shouldExtendHard = Boolean(renewalPreview?.exceedsHardDeadline && extendHardDeadline);
         const version = typeof instance.version === 'number' && Number.isFinite(instance.version) ? instance.version : 0;
-        const keySuffix = `${minutes}:${shouldExtendHard ? 1 : 0}`;
+        const keySuffix = `${version}:${minutes}:${shouldExtendHard ? 1 : 0}`;
         const result = await setInstanceRetention(id, {
           retention_mode: 'retain',
           idle_minutes: minutes,

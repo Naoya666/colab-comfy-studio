@@ -2472,6 +2472,7 @@ class InstanceService:
                 # Creation pool: last job's strategy decides; smart/retain survive failure & cancellation!
                 retain = (not hard_terminate) and (mode in {"retain", "smart"} or reuse_batch)
 
+            prior_idle_deadline = data.get("idle_deadline_at")
             data.update(current_job_id=None, last_seen_at=self.clock(), retention_mode=mode, instance_pool=pool)
             if not (pool == POOL_NATIVE or data.get("native_comfy")):
                 data.update(idle_deadline_at=None, retention_reserved=0.0)
@@ -2527,6 +2528,17 @@ class InstanceService:
                     deadline = min(orig_idle, float(hard)) if hard is not None else orig_idle
                 else:
                     deadline = min(now + minutes * 60, float(hard)) if hard is not None else now + minutes * 60
+                    if (
+                        pool != POOL_EPHEMERAL
+                        and not reuse_batch
+                        and not is_transferred_native_fail
+                        and isinstance(prior_idle_deadline, (int, float))
+                        and not isinstance(prior_idle_deadline, bool)
+                        and math.isfinite(float(prior_idle_deadline))
+                        and float(prior_idle_deadline) > deadline
+                    ):
+                        cand = float(prior_idle_deadline)
+                        deadline = min(cand, float(hard)) if hard is not None else cand
                 data.update(retain_idle_minutes=minutes, idle_deadline_at=deadline)
             state = "retained_idle" if retain else "releasing"
             self._set(instance, data, state=state, session=session)
@@ -2662,6 +2674,13 @@ class InstanceService:
                 data.get("manual_stop_requested")
                 or data.get("native_draining")
                 or lease_data.get("native_draining")
+                or data.get("cleanup_claim_token")
+                or lease_data.get("cleanup_claim_token")
+                or data.get("force_stop")
+                or lease_data.get("force_stop")
+                or data.get("fuse_forced_stop")
+                or data.get("runtime_deleted")
+                or (lease is not None and lease.state in {"deleted", "releasing", "deleting", "quarantined"})
             ):
                 raise InstanceConflict("实例正在释放，暂不可续期")
             if not lease_data.get("generation_timeouts") and not is_native and minutes > float(self._cfg("max_idle_minutes", 30)):
@@ -2672,9 +2691,9 @@ class InstanceService:
                     return float(val)
                 return None
 
-            hard_sources = [data.get("hard_deadline_at")]
-            if is_native:
-                hard_sources.extend([lease_data.get("hard_deadline_at"), lease_data.get("deadline_epoch")])
+            hard_sources = [data.get("hard_deadline_at"), lease_data.get("hard_deadline_at")]
+            if is_native or not lease_data.get("generation_timeouts"):
+                hard_sources.append(lease_data.get("deadline_epoch"))
             hard_candidates = [v for v in (_valid_epoch(raw) for raw in hard_sources) if v is not None]
             hard = min(hard_candidates) if hard_candidates else None
             hard_extended = False
@@ -2736,7 +2755,14 @@ class InstanceService:
                 data["retention_mode"] = mode
                 if hard_extended:
                     data["hard_deadline_at"] = hard
-                state = "busy" if instance.state == "busy" else "retained_idle"
+                state = (
+                    instance.state
+                    if (
+                        instance.state == "busy"
+                        or (extend_mode == "extend" and instance.state in {"requested", "allocating", "ready"})
+                    )
+                    else "retained_idle"
+                )
 
                 if is_native and lease is not None and lease.state not in {"deleted", "releasing", "deleting"}:
                     if lease_data.get("instance_id") not in (None, id):
@@ -2754,8 +2780,8 @@ class InstanceService:
                         if lease_data.get("instance_id") != id or lease_data.get("current_job_id"):
                             raise InstanceConflict("GPU 租约已发生变更")
                         lease_data["idle_deadline_at"] = deadline
-                        if lease_data.get("generation_timeouts") and hard is None:
-                            lease_data["deadline_epoch"] = deadline
+                        if lease_data.get("generation_timeouts"):
+                            lease_data["deadline_epoch"] = max(float(lease_data.get("deadline_epoch") or 0), deadline)
                         if hard_extended:
                             lease_data["hard_deadline_at"] = hard
                             lease_data["deadline_epoch"] = max(float(lease_data.get("deadline_epoch") or 0), hard)

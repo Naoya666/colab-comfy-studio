@@ -755,26 +755,45 @@ async def scaffold_workflow(body: dict, request: Request, user=Depends(current_u
             library_models = lib.models()
         finally:
             lib.close()
+        def _opt_str(field_name: str) -> str | None:
+            val = body.get(field_name)
+            if val is None:
+                return None
+            if not isinstance(val, str):
+                raise ValueError(f"{field_name} 必须是字符串")
+            return val
+
+        raw_runtime = body.get("max_runtime_minutes")
+        if raw_runtime is None:
+            max_runtime_minutes = 40
+        elif isinstance(raw_runtime, bool):
+            raise ValueError("max_runtime_minutes 必须是整数")
+        else:
+            try:
+                max_runtime_minutes = int(raw_runtime)
+            except (TypeError, ValueError) as exc:
+                raise ValueError("max_runtime_minutes 必须是整数") from exc
+
         return build_workflow_scaffold(
             api_graph=raw_graph,
             object_info=object_info,
             library_models=library_models,
-            workflow_key=body.get("workflow_key"),
-            model_id=body.get("model_id"),
+            workflow_key=_opt_str("workflow_key"),
+            model_id=_opt_str("model_id"),
             version=str(body.get("version") or "1.0.0"),
-            title=body.get("title"),
+            title=_opt_str("title"),
             description=str(body.get("description") or ""),
-            modality=body.get("modality"),
+            modality=_opt_str("modality"),
             compute_spec=body.get("compute_spec"),
-            comfyui_commit=body.get("comfyui_commit"),
-            max_runtime_minutes=int(body.get("max_runtime_minutes") or 40),
+            comfyui_commit=_opt_str("comfyui_commit"),
+            max_runtime_minutes=max_runtime_minutes,
             object_info_source=object_info_source,
             param_preset=str(body.get("param_preset") or "standard"),
         )
 
     try:
         result = await asyncio.to_thread(_run_scaffold)
-    except ValueError as exc:
+    except (ValueError, TypeError) as exc:
         raise APIError("SCAFFOLD_INVALID", str(exc), 422) from exc
     return ok(result, request)
 

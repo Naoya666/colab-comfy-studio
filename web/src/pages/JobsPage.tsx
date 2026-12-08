@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Zap, Search, RefreshCw, Image as ImageIcon, Film, Loader, ChevronRight, ChevronDown,
   Square, RotateCcw, Trash2, Layers, Eraser, Folder, Terminal, ScanText,
@@ -93,6 +93,7 @@ export function TasksPanel({
   const [pendingClear, setPendingClear] = useState<{ title: string; description: string; request: JobClearRequest } | null>(null);
   const [failedReverseThumbs, setFailedReverseThumbs] = useState<Set<string>>(() => new Set());
   const [failedThumbs, setFailedThumbs] = useState<Set<string>>(() => new Set());
+  const llmDetailReqIdRef = useRef<string>('');
 
   const markThumbFailed = useCallback((key: string) => {
     setFailedThumbs((curr) => {
@@ -111,7 +112,7 @@ export function TasksPanel({
         {
           project_id: projectFilter || null,
           q: query.trim() || null,
-          state: filter === 'completed' ? 'completed' : filter === 'failed' ? 'failed' : null,
+          state: ['running', 'completed', 'failed', 'cancelled'].includes(filter) ? filter : null,
           limit: 100,
         },
         signal,
@@ -133,17 +134,23 @@ export function TasksPanel({
 
   async function toggleLlmDetail(item: LlmGeneration) {
     if (expandedLlmId === item.id) {
+      llmDetailReqIdRef.current = '';
       setExpandedLlmId('');
       setExpandedLlmDetail(null);
       return;
     }
+    llmDetailReqIdRef.current = item.id;
     setExpandedLlmId(item.id);
     setExpandedLlmDetail(item);
     try {
       const detail = await getLlmGeneration(item.id);
-      setExpandedLlmDetail(detail);
+      if (llmDetailReqIdRef.current === item.id) {
+        setExpandedLlmDetail(detail);
+      }
     } catch (cause) {
-      setLlmError(apiMessage(cause));
+      if (llmDetailReqIdRef.current === item.id) {
+        setLlmError(apiMessage(cause));
+      }
     }
   }
 

@@ -467,7 +467,7 @@ export default function App() {
       pushToast('当前作品不是可超分的图片格式', 'warning');
       return false;
     }
-    if (asset.local_file_present === false) {
+    if (asset.local_offloaded === true) {
       pushToast('本地原图已清理，请先从图床拉回本地后再送去超分/精修', 'warning');
       return false;
     }
@@ -540,7 +540,7 @@ export default function App() {
       pushToast('当前作品不是可反推的图片格式', 'warning');
       return;
     }
-    if (asset.local_file_present === false) {
+    if (asset.local_offloaded === true) {
       pushToast('本地原图已清理，请先从图床拉回本地后再用作反推图', 'warning');
       return;
     }
@@ -561,7 +561,7 @@ export default function App() {
       pushToast('提示词助手当前仅支持附带图片文件', 'warning');
       return;
     }
-    if (asset.local_file_present === false) {
+    if (asset.local_offloaded === true) {
       pushToast('本地原图已清理，请先从图床拉回本地', 'warning');
       return;
     }

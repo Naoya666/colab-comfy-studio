@@ -1259,9 +1259,10 @@ def _cmd_jobs(client: StudioClient, args: argparse.Namespace) -> Any:
             except StudioClientError as exc:
                 if exc.code == "WAIT_TIMEOUT":
                     out_arg = f" --out {args.out}" if args.out else ""
+                    ma_arg = f" --max-attempts {args.max_attempts}" if args.max_attempts is not None else ""
                     return _timeout_result(
                         exc,
-                        resume_command=f"ccs jobs status {args.job_id} --wait{out_arg}",
+                        resume_command=f"ccs jobs status {args.job_id} --wait{ma_arg}{out_arg}",
                         full=args.full,
                     )
                 raise
@@ -1333,9 +1334,10 @@ def _cmd_gen(client: StudioClient, args: argparse.Namespace) -> Any:
             except StudioClientError as exc:
                 if exc.code == "WAIT_TIMEOUT":
                     out_arg = f" --out {args.out}" if args.out else ""
+                    ma_arg = f" --max-attempts {args.max_attempts}" if args.max_attempts is not None else ""
                     return _timeout_result(
                         exc,
-                        resume_command=f"ccs gen job {args.job_id} --wait{out_arg}",
+                        resume_command=f"ccs gen job {args.job_id} --wait{ma_arg}{out_arg}",
                         full=args.full,
                     )
                 raise

@@ -32,9 +32,11 @@ MAX_OUTPUT_BYTES = 128 * 1024  # 128 KiB UTF-8 combined cap for raw_output + thi
 MAX_ERROR_CHARS = 400
 MAX_EXTRA_HEADERS = 16
 MAX_HEADER_VALUE_LEN = 1024
+MAX_JSON_RESPONSE_BYTES = 2 * 1024 * 1024
+MAX_ERROR_BODY_BYTES = 64 * 1024
 ALLOWED_IMAGE_MAX_EDGES = frozenset({0, 1024, 1536, 2048})
 
-_FORBIDDEN_HEADER_NAMES = frozenset({"host", "content-length", "transfer-encoding", "connection"})
+_FORBIDDEN_HEADER_NAMES = frozenset({"host", "content-length", "transfer-encoding", "connection", "content-type"})
 _SENSITIVE_HEADER_MARKERS = ("authorization", "key", "token", "secret", "cookie")
 _HEADER_NAME_RE = re.compile(r"^[A-Za-z0-9-]+$")
 _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
@@ -309,16 +311,77 @@ def _is_public_unicast(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> b
     return not any(addr in net for net in _NON_PUBLIC_EXTRA_NETS)
 
 
-def check_host_policy_pre_dns(host: str) -> None:
-    lowered = host.strip().lower().strip("[]")
+def _parse_ip_literal(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    cleaned = host.strip().lower().strip("[]").rstrip(".")
+    if not cleaned:
+        return None
+    try:
+        return _normalize_ip(cleaned)
+    except ValueError:
+        pass
+    # Catch non-standard IPv4 forms accepted by inet_aton / proxies (decimal, hex, octal, short dotted).
+    if re.fullmatch(r"[0-9a-fA-FxX.]+", cleaned):
+        try:
+            packed = socket.inet_aton(cleaned)
+            return ipaddress.IPv4Address(packed)
+        except OSError:
+            pass
+    return None
+
+
+def _url_uses_env_proxy(url: httpx.URL) -> bool:
+    """Return True iff environment proxy variables (HTTP_PROXY/HTTPS_PROXY/ALL_PROXY/NO_PROXY) route this URL via a proxy."""
+    try:
+        from httpx._utils import URLPattern, get_environment_proxies
+
+        env_proxies = get_environment_proxies()
+    except Exception:
+        env_proxies = {}
+        for scheme in ("http", "https", "all"):
+            val = os.environ.get(f"{scheme}_proxy") or os.environ.get(f"{scheme.upper()}_PROXY") or ""
+            if val.strip():
+                env_proxies[f"{scheme}://"] = val.strip()
+        if not env_proxies:
+            return False
+        from urllib.request import proxy_bypass
+
+        host = (url.raw_host.decode("ascii") if url.raw_host else "").strip("[]")
+        if not host or proxy_bypass(host):
+            return False
+        return bool(env_proxies.get(f"{url.scheme}://") or env_proxies.get("all://"))
+
+    if not env_proxies:
+        return False
+    mounts = sorted(
+        ((URLPattern(pattern), proxy_url) for pattern, proxy_url in env_proxies.items()),
+        key=lambda item: item[0],
+    )
+    for pattern, proxy_url in mounts:
+        if pattern.matches(url):
+            return bool(proxy_url)
+    return False
+
+
+def check_host_policy_pre_dns(host: str, *, enforce_private_policy: bool = False) -> None:
+    lowered = host.strip().lower().strip("[]").rstrip(".")
     if not lowered or lowered in _ALWAYS_BLOCKED_HOSTS:
         raise LlmApiError("LLM_ENDPOINT_BLOCKED", "目标地址被安全策略禁止（云元数据/保留地址）", 400)
-    try:
-        addr = _normalize_ip(lowered)
-    except ValueError:
+    addr = _parse_ip_literal(lowered)
+    if addr is not None:
+        if _is_always_blocked_ip(addr):
+            raise LlmApiError("LLM_ENDPOINT_BLOCKED", "目标 IP 被安全策略禁止（云元数据/非单播地址）", 400)
+        if enforce_private_policy:
+            check_resolved_ip(lowered, str(addr))
         return
-    if _is_always_blocked_ip(addr):
-        raise LlmApiError("LLM_ENDPOINT_BLOCKED", "目标 IP 被安全策略禁止（云元数据/非单播地址）", 400)
+    if enforce_private_policy and (lowered == "localhost" or lowered.endswith(".localhost")):
+        if not _env_bool("LLM_ALLOW_PRIVATE_ENDPOINTS", settings.llm_allow_private_endpoints):
+            allowed_hosts, _ = _parse_private_allowlist()
+            if lowered not in allowed_hosts:
+                raise LlmApiError(
+                    "LLM_ENDPOINT_BLOCKED",
+                    "默认仅允许访问公网 LLM 接口；如需访问本机 Ollama/vLLM 或内网服务，请显式配置 LLM_ALLOW_PRIVATE_ENDPOINTS 或 LLM_ALLOWED_PRIVATE_HOSTS",
+                    400,
+                )
 
 
 def check_resolved_ip(host: str, ip_str: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
@@ -331,7 +394,7 @@ def check_resolved_ip(host: str, ip_str: str) -> ipaddress.IPv4Address | ipaddre
         return addr
     allowed_hosts, allowed_nets = _parse_private_allowlist()
     if allowed_hosts or allowed_nets:
-        host_low = host.strip().lower().strip("[]")
+        host_low = host.strip().lower().strip("[]").rstrip(".")
         if host_low in allowed_hosts or any(addr in net for net in allowed_nets):
             return addr
     # Priority 3: Default public unicast only
@@ -352,6 +415,7 @@ def _validate_extra_headers(raw_headers: Any) -> dict[str, str]:
     if len(raw_headers) > MAX_EXTRA_HEADERS:
         raise APIError("LLM_HEADERS_INVALID", f"自定义请求头最多 {MAX_EXTRA_HEADERS} 项", 422)
     cleaned: dict[str, str] = {}
+    seen_lower: set[str] = set()
     for k, v in raw_headers.items():
         if not isinstance(k, str) or not isinstance(v, str):
             raise APIError("LLM_HEADERS_INVALID", "自定义请求头的键和值必须为字符串", 422)
@@ -359,10 +423,14 @@ def _validate_extra_headers(raw_headers: Any) -> dict[str, str]:
         val = v.strip()
         if not name or len(name) > 64 or not _HEADER_NAME_RE.fullmatch(name):
             raise APIError("LLM_HEADERS_INVALID", f"非法的请求头名称：{name}", 422)
-        if name.lower() in _FORBIDDEN_HEADER_NAMES:
+        low = name.lower()
+        if low in _FORBIDDEN_HEADER_NAMES:
             raise APIError("LLM_HEADERS_INVALID", f"禁止覆盖保留请求头：{name}", 422)
+        if low in seen_lower:
+            raise APIError("LLM_HEADERS_INVALID", f"存在重复的自定义请求头：{name}", 422)
         if _CONTROL_RE.search(val) or len(val) > MAX_HEADER_VALUE_LEN:
             raise APIError("LLM_HEADERS_INVALID", f"请求头 {name} 的值无效或过长", 422)
+        seen_lower.add(low)
         cleaned[name] = val
     return cleaned
 
@@ -377,6 +445,13 @@ def _decrypt_extra_headers(encrypted: str | None) -> dict[str, str]:
     except Exception:
         return {}
     return {}
+
+
+def _set_header_ci(headers: dict[str, str], name: str, value: str) -> None:
+    low = name.lower()
+    for existing in [k for k in headers if k.lower() == low]:
+        del headers[existing]
+    headers[name] = value
 
 
 def _build_request_headers(
@@ -396,14 +471,14 @@ def _build_request_headers(
             low = name.lower()
             if low in _FORBIDDEN_HEADER_NAMES:
                 continue
-            headers[name] = val
+            _set_header_ci(headers, name, val)
             if any(marker in low for marker in _SENSITIVE_HEADER_MARKERS):
                 secret_values.append(val)
     if api_key:
-        headers["Authorization"] = f"Bearer {api_key}"
+        _set_header_ci(headers, "Authorization", f"Bearer {api_key}")
         secret_values.append(api_key)
     if is_direct_pinned:
-        headers["Host"] = url.netloc.decode("ascii")
+        _set_header_ci(headers, "Host", url.netloc.decode("ascii"))
     return headers, secret_values
 
 
@@ -416,15 +491,18 @@ async def _prepare_connection(
     """Validate URL, enforce SSRF policy, resolve+pin IP in direct mode, or configure explicit proxy."""
     url = _checked_url(target_url)
     host = url.raw_host.decode("ascii")
-    check_host_policy_pre_dns(host)
 
     http_proxy = _env_str("LLM_HTTP_PROXY", settings.llm_http_proxy)
     trust_env_proxy = _env_bool("LLM_TRUST_ENV_PROXY", settings.llm_trust_env_proxy)
     effective_transport = transport if transport is not None else _TEST_TRANSPORT
+    uses_env_proxy = bool(not http_proxy and trust_env_proxy and _url_uses_env_proxy(url))
+    uses_proxy = bool(http_proxy or uses_env_proxy)
 
-    if http_proxy or trust_env_proxy:
+    check_host_policy_pre_dns(host, enforce_private_policy=uses_proxy)
+
+    if uses_proxy:
         client_kwargs: dict[str, Any] = {
-            "trust_env": bool(trust_env_proxy and not http_proxy),
+            "trust_env": uses_env_proxy,
             "follow_redirects": False,
             "limits": httpx.Limits(max_keepalive_connections=0),
         }
@@ -460,10 +538,28 @@ async def _prepare_connection(
     return pinned_url, extensions, True, client_kwargs
 
 
-def _extract_error_detail(resp: httpx.Response, secrets: list[str]) -> str:
+async def _read_capped_bytes(resp: httpx.Response, max_bytes: int, *, raise_on_overflow: bool = False) -> bytes:
+    buf = bytearray()
+    async for chunk in resp.aiter_bytes():
+        if not chunk:
+            continue
+        remaining = max_bytes - len(buf)
+        if len(chunk) > remaining:
+            if raise_on_overflow:
+                raise LlmApiError("LLM_INVALID_RESPONSE", "上游响应体积超过安全限制", 502)
+            buf.extend(chunk[:remaining])
+            break
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def _extract_error_detail(resp: httpx.Response, secrets: list[str], raw_body: bytes | None = None) -> str:
     raw = ""
     try:
-        body = resp.json()
+        if raw_body is not None:
+            body = json.loads(raw_body.decode("utf-8", errors="replace"))
+        else:
+            body = resp.json()
         if isinstance(body, dict):
             err = body.get("error")
             if isinstance(err, dict):
@@ -477,12 +573,12 @@ def _extract_error_detail(resp: httpx.Response, secrets: list[str]) -> str:
         else:
             raw = str(body)
     except Exception:
-        raw = resp.text or ""
+        raw = raw_body.decode("utf-8", errors="replace") if raw_body is not None else (resp.text or "")
     return redact_llm_text(raw, secrets=secrets)
 
 
-def _http_error(resp: httpx.Response, secrets: list[str], fallback: str) -> LlmApiError:
-    detail = _extract_error_detail(resp, secrets)
+def _http_error(resp: httpx.Response, secrets: list[str], fallback: str, raw_body: bytes | None = None) -> LlmApiError:
+    detail = _extract_error_detail(resp, secrets, raw_body=raw_body)
     status = resp.status_code
     if status in {301, 302, 303, 307, 308}:
         return LlmApiError("LLM_REDIRECT_BLOCKED", "为防 SSRF 禁止自动跟随重定向，请填写最终接口地址", 400)
@@ -495,7 +591,7 @@ def _http_error(resp: httpx.Response, secrets: list[str], fallback: str) -> LlmA
     return LlmApiError(
         "LLM_UPSTREAM_ERROR",
         f"{fallback}（HTTP {status}）：{detail}" if detail else f"{fallback}（HTTP {status}）",
-        502 if status >= 500 else status,
+        502 if (status < 400 or status >= 500) else status,
     )
 
 
@@ -518,12 +614,19 @@ async def fetch_models_async(
     started = time.monotonic()
     try:
         async with httpx.AsyncClient(**client_kwargs) as client:
-            resp = await client.get(
+            async with client.stream(
+                "GET",
                 pinned_url,
                 headers=headers,
                 extensions=extensions,
                 timeout=httpx.Timeout(timeout_seconds, connect=min(15.0, timeout_seconds)),
-            )
+            ) as resp:
+                if resp.status_code != 200:
+                    err_body = await _read_capped_bytes(resp, MAX_ERROR_BODY_BYTES)
+                    raise _http_error(resp, secrets, "拉取模型列表失败", raw_body=err_body)
+                raw_body = await _read_capped_bytes(resp, MAX_JSON_RESPONSE_BYTES, raise_on_overflow=True)
+    except LlmApiError:
+        raise
     except httpx.TimeoutException as exc:
         raise LlmApiError("LLM_TIMEOUT", "拉取模型列表超时，请检查网络或代理设置", 504) from exc
     except httpx.HTTPError as exc:
@@ -534,10 +637,8 @@ async def fetch_models_async(
         ) from exc
 
     latency_ms = int((time.monotonic() - started) * 1000)
-    if resp.status_code != 200:
-        raise _http_error(resp, secrets, "拉取模型列表失败")
     try:
-        payload = resp.json()
+        payload = json.loads(raw_body.decode("utf-8", errors="replace"))
     except ValueError as exc:
         raise LlmApiError("LLM_INVALID_RESPONSE", "模型列表返回不是合法 JSON", 502) from exc
 
@@ -592,13 +693,20 @@ async def test_model_async(
     started = time.monotonic()
     try:
         async with httpx.AsyncClient(**client_kwargs) as client:
-            resp = await client.post(
+            async with client.stream(
+                "POST",
                 pinned_url,
                 headers=headers,
                 json=body,
                 extensions=extensions,
                 timeout=httpx.Timeout(timeout_seconds, connect=min(15.0, timeout_seconds)),
-            )
+            ) as resp:
+                if resp.status_code != 200:
+                    err_body = await _read_capped_bytes(resp, MAX_ERROR_BODY_BYTES)
+                    raise _http_error(resp, secrets, "模型连通性测试失败", raw_body=err_body)
+                raw_body = await _read_capped_bytes(resp, MAX_JSON_RESPONSE_BYTES, raise_on_overflow=True)
+    except LlmApiError:
+        raise
     except httpx.TimeoutException as exc:
         raise LlmApiError("LLM_TIMEOUT", "模型连通性测试超时", 504) from exc
     except httpx.HTTPError as exc:
@@ -609,10 +717,8 @@ async def test_model_async(
         ) from exc
 
     latency_ms = int((time.monotonic() - started) * 1000)
-    if resp.status_code != 200:
-        raise _http_error(resp, secrets, "模型连通性测试失败")
     try:
-        payload = resp.json()
+        payload = json.loads(raw_body.decode("utf-8", errors="replace"))
     except ValueError as exc:
         raise LlmApiError("LLM_INVALID_RESPONSE", "测试响应不是合法 JSON", 502) from exc
 
@@ -728,8 +834,8 @@ async def stream_chat_completion_async(
                     timeout=httpx.Timeout(timeout_seconds, connect=min(15.0, timeout_seconds)),
                 ) as resp:
                     if resp.status_code != 200:
-                        await resp.aread()
-                        detail = _extract_error_detail(resp, secrets)
+                        err_body = await _read_capped_bytes(resp, MAX_ERROR_BODY_BYTES)
+                        detail = _extract_error_detail(resp, secrets, raw_body=err_body)
                         if (
                             attempt == 0
                             and use_stream_options
@@ -741,11 +847,11 @@ async def stream_chat_completion_async(
                                 "上游接口不支持 stream_options，已自动降级重试；建议在渠道设置中关闭「流式返回 Token 用量」。"
                             )
                             continue
-                        raise _http_error(resp, secrets, "上游大模型调用失败")
+                        raise _http_error(resp, secrets, "上游大模型调用失败", raw_body=err_body)
 
                     ctype = (resp.headers.get("content-type") or "").lower()
                     if "application/json" in ctype and "text/event-stream" not in ctype:
-                        raw_body = await resp.aread()
+                        raw_body = await _read_capped_bytes(resp, MAX_JSON_RESPONSE_BYTES, raise_on_overflow=True)
                         try:
                             data = json.loads(raw_body.decode("utf-8", errors="replace"))
                         except ValueError as exc:
@@ -954,12 +1060,29 @@ def resolve_provider_runtime(row: dict[str, Any]) -> tuple[NormalizedEndpoint, s
     return endpoint, api_key, extra_headers
 
 
+def _preset_exists_for_scope(store, owner_id: str, preset_id: str, scope: str) -> bool:
+    from ..llm_presets import get_preset
+
+    try:
+        preset = get_preset(store, owner_id, preset_id)
+    except APIError:
+        return False
+    return str(preset.get("scope") or "") == scope
+
+
 def get_llm_defaults(store, owner_id: str) -> dict[str, Any]:
     saved = store.get("settings", settings_record_id(owner_id), owner_id) or {}
     merged = dict(DEFAULT_LLM_SETTINGS)
     for key in DEFAULT_LLM_SETTINGS:
         if key in saved and saved[key] is not None:
             merged[key] = saved[key]
+    for key, scope in (
+        ("default_creation_preset_id", "creation"),
+        ("default_reverse_preset_id", "reverse"),
+    ):
+        pid = str(merged.get(key) or "").strip()
+        if not pid or not _preset_exists_for_scope(store, owner_id, pid, scope):
+            merged[key] = DEFAULT_LLM_SETTINGS[key]
     return merged
 
 
@@ -1018,11 +1141,16 @@ def update_llm_defaults(store, owner_id: str, patch: dict[str, Any]) -> dict[str
                 raise APIError("LLM_PROVIDER_UNAVAILABLE", "默认视觉渠道不存在、已停用或未启用视觉能力", 422)
             next_cfg["default_vision_provider_id"] = prov["id"]
 
-    for key in ("default_creation_preset_id", "default_reverse_preset_id"):
+    for key, scope in (
+        ("default_creation_preset_id", "creation"),
+        ("default_reverse_preset_id", "reverse"),
+    ):
         if key in patch:
             val = str(patch[key] or "").strip()
             if not val or len(val) > 128:
                 raise APIError("LLM_DEFAULTS_INVALID", f"{key} 无效", 422)
+            if not _preset_exists_for_scope(store, owner_id, val, scope):
+                raise APIError("LLM_DEFAULTS_INVALID", f"指定的默认预设不存在或适用场景不匹配：{val}", 422)
             next_cfg[key] = val
 
     if "image_max_edge" in patch:
@@ -1273,12 +1401,19 @@ def resolve_draft_or_saved_target(
     same_target = bool(saved and saved_canonical == endpoint.canonical_target)
 
     # Credential resolution with target-binding enforcement
+    saved_api_key = ""
+    saved_headers: dict[str, str] = {}
+    if same_target and saved:
+        _, saved_api_key, saved_headers = resolve_provider_runtime(saved)
+
     if payload.get("clear_api_key"):
         api_key = ""
     elif payload.get("api_key"):
         api_key = str(payload["api_key"]).strip()
+        if _CONTROL_RE.search(api_key) or len(api_key) > 512:
+            raise APIError("LLM_PROVIDER_INVALID", "API Key 格式无效", 422)
     elif same_target and saved:
-        _, api_key, _ = resolve_provider_runtime(saved)
+        api_key = saved_api_key
     else:
         api_key = ""
 
@@ -1287,11 +1422,51 @@ def resolve_draft_or_saved_target(
     elif "extra_headers" in payload and payload.get("extra_headers") is not None:
         extra_headers = _validate_extra_headers(payload.get("extra_headers"))
     elif same_target and saved:
-        _, _, extra_headers = resolve_provider_runtime(saved)
+        extra_headers = saved_headers
     else:
         extra_headers = {}
 
     model = str(payload.get("model") or (saved or {}).get("model") or "").strip()
     timeout_seconds = float(payload.get("timeout_seconds") or (saved or {}).get("timeout_seconds") or 45)
     timeout_seconds = max(5.0, min(120.0, timeout_seconds))
-    return endpoint, api_key, extra_headers, model, timeout_seconds, saved if same_target else None
+    matches_saved = bool(
+        same_target
+        and saved
+        and model == str(saved.get("model") or "").strip()
+        and api_key == saved_api_key
+        and extra_headers == saved_headers
+    )
+    return endpoint, api_key, extra_headers, model, timeout_seconds, saved if matches_saved else None
+
+
+def record_provider_test_result(
+    store,
+    owner_id: str,
+    provider_id: str,
+    expected_version: int,
+    *,
+    status: str,
+    checked_at: str,
+    error: str = "",
+) -> bool:
+    """Persist provider test metadata without bumping row.version and only if version still matches."""
+    from sqlalchemy import select
+
+    model_cls = store._model("llm_providers")
+    with store.db_lock():
+        with store.Session.begin() as session:
+            store.begin_immediate(session)
+            row = session.scalar(
+                select(model_cls).where(model_cls.id == provider_id, model_cls.owner_id == owner_id)
+            )
+            if row is None or int(row.version) != int(expected_version):
+                return False
+            row.data = {
+                **(row.data or {}),
+                "last_test_status": status,
+                "last_test_at": checked_at,
+                "last_test_error": error[:400],
+            }
+            row.updated_at = utcnow()
+            session.flush()
+            return True

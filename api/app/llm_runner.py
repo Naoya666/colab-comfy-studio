@@ -17,7 +17,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
 from .common import APIError
-from .db import AssetRow, LlmGenerationRow, ProjectRow, utc_isoformat, utcnow
+from .db import AssetRow, LlmGenerationRow, LlmStageRow, ProjectRow, utc_isoformat, utcnow
 from .gpu.repository import GpuJobRow, Repository
 from .integrations.openai_compat import (
     LlmApiError,
@@ -28,6 +28,7 @@ from .integrations.openai_compat import (
     stream_chat_completion_sync,
 )
 from .llm_image_prep import (
+    MAX_IMAGE_BYTES,
     bind_llm_stages,
     delete_generation_thumbs,
     delete_llm_stage,
@@ -134,6 +135,24 @@ class _LiveStreamState:
                 self.evicted = True
             return seq
 
+    def append_delta(self, field: str, event_type: str, piece: str) -> int:
+        payload = {"delta": piece}
+        encoded_size = len(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
+        with self.lock:
+            if field == "thinking":
+                self.thinking += piece
+            else:
+                self.raw_output += piece
+            self.seq += 1
+            seq = self.seq
+            self.ring.append((seq, event_type, payload, encoded_size))
+            self.ring_bytes += encoded_size
+            while self.ring_bytes > RING_BUFFER_MAX_BYTES and len(self.ring) > 1:
+                _, _, _, dropped = self.ring.popleft()
+                self.ring_bytes -= dropped
+                self.evicted = True
+            return seq
+
     def snapshot_payload(self) -> tuple[int, dict[str, Any]]:
         with self.lock:
             return self.seq, {
@@ -165,6 +184,32 @@ class _LiveStreamState:
     def read_after(self, after_seq: int) -> list[tuple[int, str, dict[str, Any]]]:
         with self.lock:
             return [(s, t, p) for s, t, p, _ in self.ring if s > after_seq]
+
+
+def _update_generation_if_running(
+    store, owner_id: str, generation_id: str, patch: dict[str, Any]
+) -> dict[str, Any] | None:
+    """Atomically update an llm_generations row only while its DB state is still 'running'."""
+    with store.db_lock():
+        with store.Session.begin() as session:
+            store.begin_immediate(session)
+            row = session.scalar(
+                select(LlmGenerationRow).where(
+                    LlmGenerationRow.id == generation_id,
+                    LlmGenerationRow.owner_id == owner_id,
+                )
+            )
+            if row is None or row.state != "running":
+                return None
+            row.data = {**(row.data or {}), **dict(patch)}
+            if "state" in patch:
+                row.state = patch["state"]
+            if "project_id" in patch:
+                row.project_id = patch["project_id"]
+            row.version += 1
+            row.updated_at = utcnow()
+            session.flush()
+            return store._row(row)
 
 
 def _split_utf8_chunks(text: str, max_bytes: int = MAX_SSE_CHUNK_BYTES) -> list[str]:
@@ -372,8 +417,13 @@ def _execute_generation(
         if attached_meta is not None:
             patch["attached_images"] = attached_meta
 
+        updated = None
         with contextlib.suppress(Exception):
-            store.update("llm_generations", generation_id, patch, owner_id)
+            updated = _update_generation_if_running(store, owner_id, generation_id, patch)
+        if updated is None:
+            # Already transitioned to a terminal state (e.g. cancelled concurrently); do not overwrite or emit conflicting terminal event.
+            live.done_event.set()
+            return
 
         event_type = (
             "done"
@@ -399,6 +449,9 @@ def _execute_generation(
         live.done_event.set()
 
     try:
+        if live.cancel_event.is_set():
+            raise LlmCancelledError()
+
         # Second verification of provider target & version right before sending upstream
         provider = store.get("llm_providers", provider_id, owner_id)
         if (
@@ -445,10 +498,15 @@ def _execute_generation(
                 asset = store.get("assets", spec["asset_id"], owner_id)
                 if not asset:
                     raise APIError("LLM_ASSET_UNAVAILABLE", "所选参考图片已不存在", 410)
+                if not str(asset.get("mime") or "").lower().startswith("image/"):
+                    raise APIError("LLM_IMAGE_INVALID", "所选素材不是图片文件", 422)
                 fp = asset_path(asset)
                 if not fp.is_file():
                     raise APIError("LLM_ASSET_UNAVAILABLE", "所选参考图片本地文件不可读取", 410)
-                raw_bytes = fp.read_bytes()
+                with fp.open("rb") as fh:
+                    raw_bytes = fh.read(MAX_IMAGE_BYTES + 1)
+                if len(raw_bytes) > MAX_IMAGE_BYTES:
+                    raise APIError("LLM_IMAGE_TOO_LARGE", "所选参考图片体积超过 20 MiB 限制", 413)
                 thumb_bytes = make_thumb_bytes(raw_bytes)
                 data_url, w, h = encode_image_for_llm(
                     raw_bytes, max_edge=image_max_edge, jpeg_quality=image_jpeg_quality
@@ -481,17 +539,21 @@ def _execute_generation(
 
         enforce_payload_budget(messages)
 
+        if live.cancel_event.is_set():
+            raise LlmCancelledError()
+
         # Persist preview & thumbnails metadata before streaming
-        store.update(
-            "llm_generations",
+        if _update_generation_if_running(
+            store,
+            owner_id,
             generation_id,
             {
                 "rendered_messages_preview": preview_messages,
                 "attached_images": attached_meta,
                 "warnings": render_warnings,
             },
-            owner_id,
-        )
+        ) is None:
+            raise LlmCancelledError()
 
         # Periodic checkpointing state
         last_checkpoint_time = time.monotonic()
@@ -509,8 +571,9 @@ def _execute_generation(
                 think_snap = live.thinking
                 seq_snap = live.seq
             with contextlib.suppress(Exception):
-                store.update(
-                    "llm_generations",
+                _update_generation_if_running(
+                    store,
+                    owner_id,
                     generation_id,
                     {
                         "raw_output": raw_snap,
@@ -518,7 +581,6 @@ def _execute_generation(
                         "last_seq": seq_snap,
                         "checkpoint_at": utc_isoformat(utcnow()),
                     },
-                    owner_id,
                 )
             last_checkpoint_time = now_m
             chars_since_checkpoint = 0
@@ -526,18 +588,14 @@ def _execute_generation(
         def on_thinking(delta: str) -> None:
             nonlocal chars_since_checkpoint
             for piece in _split_utf8_chunks(delta):
-                with live.lock:
-                    live.thinking += piece
-                live.push("thinking_delta", {"delta": piece})
+                live.append_delta("thinking", "thinking_delta", piece)
                 chars_since_checkpoint += len(piece)
             _maybe_checkpoint()
 
         def on_content(delta: str) -> None:
             nonlocal chars_since_checkpoint
             for piece in _split_utf8_chunks(delta):
-                with live.lock:
-                    live.raw_output += piece
-                live.push("content_delta", {"delta": piece})
+                live.append_delta("raw_output", "content_delta", piece)
                 chars_since_checkpoint += len(piece)
             _maybe_checkpoint()
 
@@ -924,6 +982,8 @@ def start_generation(
                         asset_row = session.scalar(
                             select(AssetRow).where(AssetRow.id == aid, AssetRow.owner_id == owner_id).with_for_update()
                         )
+                        if asset_row is not None and not str((asset_row.data or {}).get("mime") or "").lower().startswith("image/"):
+                            raise APIError("LLM_IMAGE_INVALID", "所选素材不是图片文件，无法作为提示词参考图", 422)
                         try:
                             readable = asset_row is not None and asset_path(asset_row.data).is_file()
                         except (ValueError, OSError):
@@ -1020,38 +1080,99 @@ def cancel_generation(store, owner_id: str, generation_id: str) -> dict[str, Any
 
     with _STATE_LOCK:
         live = _ACTIVE_STREAMS.get(generation_id)
+        future = _ACTIVE_FUTURES.get(generation_id)
+
+    cancelled_before_start = False
     if live is not None:
         live.cancel_event.set()
+    if future is not None:
+        cancelled_before_start = bool(future.cancel())
+    if live is not None and not cancelled_before_start:
         live.done_event.wait(timeout=2.0)
 
     fresh = store.get("llm_generations", generation_id, owner_id) or row
     if fresh.get("state") == "running":
-        # Fallback if running in another worker or thread didn't finish within wait window
-        raw_out = str(fresh.get("raw_output") or "")
-        thinking = str(fresh.get("thinking") or "")
+        # Fallback if cancelled before start, running in another worker, or thread didn't finish within wait window
+        if live is not None:
+            with live.lock:
+                raw_out = live.raw_output or str(fresh.get("raw_output") or "")
+                thinking = live.thinking or str(fresh.get("thinking") or "")
+                last_seq = live.seq
+        else:
+            raw_out = str(fresh.get("raw_output") or "")
+            thinking = str(fresh.get("thinking") or "")
+            last_seq = int(fresh.get("last_seq") or 0)
         parsed, combined_thinking = parse_llm_output(
             raw_out,
             resolved_mode=str(fresh.get("output_mode") or "single"),
             existing_thinking=thinking,
             json_schema=(fresh.get("effective_slots") or {}).get("json_schema"),
         )
-        fresh = store.update(
-            "llm_generations",
+        updated = _update_generation_if_running(
+            store,
+            owner_id,
             generation_id,
             {
                 "state": "cancelled",
+                "raw_output": raw_out,
                 "parsed": parsed,
                 "thinking": combined_thinking,
                 "error_code": "LLM_CANCELLED",
                 "error_message": "已手动停止生成，保留已接收的部分结果",
+                "last_seq": last_seq + 1,
                 "finished_at": utc_isoformat(utcnow()),
             },
-            owner_id,
         )
-        for img in fresh.get("attached_images") or []:
-            if isinstance(img, dict) and img.get("stage_id"):
+        if updated is not None:
+            fresh = updated
+            if live is not None:
+                with live.lock:
+                    live.state = "cancelled"
+                    live.raw_output = raw_out
+                    live.thinking = combined_thinking
+                    live.parsed = parsed
+                    live.error_code = "LLM_CANCELLED"
+                    live.error_message = "已手动停止生成，保留已接收的部分结果"
+                live.push(
+                    "cancelled",
+                    {
+                        "generation_id": generation_id,
+                        "state": "cancelled",
+                        "parsed": parsed,
+                        "thinking": combined_thinking,
+                        "raw_output": raw_out,
+                        "usage": None,
+                        "truncated": False,
+                        "duration_ms": int(fresh.get("duration_ms") or 0),
+                        "error_code": "LLM_CANCELLED",
+                        "error_message": "已手动停止生成，保留已接收的部分结果",
+                        "warnings": list(fresh.get("warnings") or []),
+                    },
+                )
+                live.done_event.set()
+            # Clean up any bound stages for this generation
+            stage_ids_to_clean: set[str] = set()
+            for img in fresh.get("attached_images") or []:
+                if isinstance(img, dict) and img.get("stage_id"):
+                    stage_ids_to_clean.add(str(img["stage_id"]))
+            with contextlib.suppress(Exception):
+                with store.db_lock(), store.Session() as session:
+                    bound_rows = session.scalars(
+                        select(LlmStageRow).where(LlmStageRow.owner_id == owner_id, LlmStageRow.state == "bound")
+                    ).all()
+                    for st_row in bound_rows:
+                        if (st_row.data or {}).get("bound_generation_id") == generation_id:
+                            stage_ids_to_clean.add(str(st_row.id))
+            for sid in stage_ids_to_clean:
                 with contextlib.suppress(Exception):
-                    delete_llm_stage(store, owner_id, str(img["stage_id"]), generation_id=generation_id)
+                    delete_llm_stage(store, owner_id, sid, generation_id=generation_id)
+        else:
+            fresh = store.get("llm_generations", generation_id, owner_id) or fresh
+
+    if cancelled_before_start:
+        with _STATE_LOCK:
+            _ACTIVE_FUTURES.pop(generation_id, None)
+            _ACTIVE_STREAMS.pop(generation_id, None)
     return _public_generation(fresh, include_detail=True)
 
 
@@ -1067,12 +1188,14 @@ async def stream_generation_sse(
     *,
     after_seq: int | None = None,
 ) -> AsyncIterator[str]:
+    with _STATE_LOCK:
+        live = _ACTIVE_STREAMS.get(generation_id)
+
     row = store.get("llm_generations", generation_id, owner_id)
     if not row:
         raise APIError("NOT_FOUND", "提示词生成记录不存在", 404)
-
-    with _STATE_LOCK:
-        live = _ACTIVE_STREAMS.get(generation_id)
+    if live is not None and live.owner_id != owner_id:
+        live = None
 
     cursor = -1
     if live is not None and after_seq is not None and live.can_replay_after(after_seq):
@@ -1084,7 +1207,8 @@ async def stream_generation_sse(
         if snap_payload["state"] in {"completed", "cancelled", "failed"}:
             return
     else:
-        # Not in active memory (already terminal or cross-process): emit full DB snapshot
+        # Not in active memory (already terminal or cross-process): re-read DB after live is None so no TOCTOU
+        row = store.get("llm_generations", generation_id, owner_id) or row
         snap_seq = int(row.get("last_seq") or 1)
         snap_payload = {
             "seq": snap_seq,

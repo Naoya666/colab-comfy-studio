@@ -145,9 +145,15 @@ export function LlmPresetEditorModal({
   const [dryRunBusy, setDryRunBusy] = useState(false);
   const [dryRunResult, setDryRunResult] = useState<LlmDryRunResult | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const wasOpenRef = useRef(false);
 
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      wasOpenRef.current = false;
+      return;
+    }
+    if (wasOpenRef.current) return;
+    wasOpenRef.current = true;
     const found =
       presets.find((p) => p.id === initialPresetId)
       || presets.find((p) => p.scope === defaultScope)
@@ -160,10 +166,11 @@ export function LlmPresetEditorModal({
       setSelectedId('');
       setDraft(makeNewDraft(defaultScope));
     }
+    setActiveBlockIdx(0);
     setError('');
     setNotice('');
     setDryRunResult(null);
-  }, [open, initialPresetId]);
+  }, [open, initialPresetId, presets, defaultScope]);
 
   if (!open) return null;
 
@@ -172,12 +179,12 @@ export function LlmPresetEditorModal({
   const isReadonly = Boolean(draft?.readonly);
   const macros = draft?.scope === 'reverse' ? REVERSE_MACROS : CREATION_MACROS;
 
-  function selectPreset(p: LlmPreset) {
+  function selectPreset(p: LlmPreset, opts?: { keepNotice?: boolean }) {
     setSelectedId(p.id);
     setDraft(structuredClone(p));
     setActiveBlockIdx(0);
     setError('');
-    setNotice('');
+    if (!opts?.keepNotice) setNotice('');
     setDryRunResult(null);
   }
 
@@ -196,12 +203,12 @@ export function LlmPresetEditorModal({
     setError('');
   }
 
-  function handleNewPreset() {
+  function handleNewPreset(opts?: { keepNotice?: boolean }) {
     setSelectedId('');
     setDraft(makeNewDraft(defaultScope));
     setActiveBlockIdx(0);
     setError('');
-    setNotice('');
+    if (!opts?.keepNotice) setNotice('');
     setDryRunResult(null);
   }
 
@@ -231,20 +238,18 @@ export function LlmPresetEditorModal({
   }
 
   function addBlock(role: LlmMessageRole) {
-    setDraft((prev) => {
-      if (!prev) return prev;
-      const newBlk: LlmMessageBlock = {
-        id: `blk_${Date.now().toString(36)}`,
-        name: role === 'system' ? '系统块' : role === 'user' ? '用户块' : 'Assistant 块',
-        role,
-        enabled: true,
-        attach_images: false,
-        content: '',
-      };
-      const next = [...prev.messages, newBlk];
-      setActiveBlockIdx(next.length - 1);
-      return { ...prev, messages: next };
-    });
+    if (!draft) return;
+    const newBlk: LlmMessageBlock = {
+      id: `blk_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+      name: role === 'system' ? '系统块' : role === 'user' ? '用户块' : 'Assistant 块',
+      role,
+      enabled: true,
+      attach_images: false,
+      content: '',
+    };
+    const nextIdx = draft.messages.length;
+    setDraft((prev) => (prev ? { ...prev, messages: [...prev.messages, newBlk] } : prev));
+    setActiveBlockIdx(nextIdx);
   }
 
   function removeBlock(idx: number) {
@@ -305,12 +310,14 @@ export function LlmPresetEditorModal({
     setBusy(true);
     setError('');
     try {
-      await deleteLlmPreset(draft.id);
-      setNotice(`已删除预设「${draft.name}」。`);
+      const deletedName = draft.name;
+      const deletedId = draft.id;
+      await deleteLlmPreset(deletedId);
       await onPresetsChanged();
-      const fallback = presets.find((p) => p.id !== draft.id);
-      if (fallback) selectPreset(fallback);
-      else handleNewPreset();
+      const fallback = presets.find((p) => p.id !== deletedId);
+      if (fallback) selectPreset(fallback, { keepNotice: true });
+      else handleNewPreset({ keepNotice: true });
+      setNotice(`已删除预设「${deletedName}」。`);
     } catch (cause) {
       setError(apiMessage(cause));
     } finally {
@@ -365,9 +372,9 @@ export function LlmPresetEditorModal({
       const text = await file.text();
       const parsed = JSON.parse(text);
       const res = await importLlmPresets(parsed);
-      setNotice(`成功导入 ${res.count} 套预设。`);
       await onPresetsChanged(res.imported[0]?.id);
-      if (res.imported[0]) selectPreset(res.imported[0]);
+      if (res.imported[0]) selectPreset(res.imported[0], { keepNotice: true });
+      setNotice(`成功导入 ${res.count} 套预设。`);
     } catch (cause) {
       setError(cause instanceof SyntaxError ? '导入文件不是合法 JSON' : apiMessage(cause));
     }
@@ -388,7 +395,7 @@ export function LlmPresetEditorModal({
             <span className="pill">内置只读 + 自定义</span>
           </div>
           <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
-            <button type="button" className="button secondary small" onClick={handleNewPreset}>
+            <button type="button" className="button secondary small" onClick={() => handleNewPreset()}>
               <Plus size={14} aria-hidden />新建
             </button>
             <button type="button" className="button secondary small" onClick={() => fileInputRef.current?.click()}>
@@ -536,6 +543,14 @@ export function LlmPresetEditorModal({
                       onChange={(e) => setDraft((d) => (d ? { ...d, provider_id: e.target.value || null } : d))}
                     >
                       <option value="">跟随系统默认渠道</option>
+                      {draft.provider_id && !providers.some((p) => p.state === 'enabled' && p.id === draft.provider_id) && (
+                        <option value={draft.provider_id}>
+                          {(() => {
+                            const matched = providers.find((p) => p.id === draft.provider_id);
+                            return matched ? `${matched.name}（已停用）` : `已失效渠道 (${draft.provider_id})`;
+                          })()}
+                        </option>
+                      )}
                       {providers.filter((p) => p.state === 'enabled').map((p) => (
                         <option key={p.id} value={p.id}>{p.name} ({p.model})</option>
                       ))}

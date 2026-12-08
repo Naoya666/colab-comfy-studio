@@ -8,7 +8,7 @@ from .common import APIError, admin, current_user, get_store, ok
 from .config import settings
 from .gpu.model_dependencies import directories
 from .gpu.model_library import ModelLibrary, external_source
-from .gpu.model_sources import ModelError, Sources
+from .gpu.model_sources import ModelError, SourceHTTP, Sources
 from .gpu.repository import Repository
 
 router = APIRouter(prefix="/api/gpu")
@@ -106,22 +106,23 @@ def resolve_batch(body: dict, user=Depends(current_user), st=Depends(get_store))
         tokens = dict(lib.http.tokens)
 
     def _resolve_one(spec: dict) -> dict:
-        with library(st, user) as item_lib:
-            item_lib.http.tokens = dict(tokens)
-            try:
-                files = item_lib.resolve({"url": spec["url"], **({"model_type": spec["model_type"]} if spec.get("model_type") else {})})
-                total_files = len(files)
-                return {
-                    "url": spec["url"],
-                    "ok": True,
-                    "file_count": total_files,
-                    "truncated": total_files > file_cap,
-                    "files": files[:file_cap],
-                }
-            except ModelError as exc:
-                return {"url": spec["url"], "ok": False, "error": str(exc)}
-            except Exception as exc:
-                return {"url": spec["url"], "ok": False, "error": str(exc)}
+        item_lib = ModelLibrary(Repository(st), user["id"], http=SourceHTTP(dict(tokens)))
+        try:
+            files = item_lib.resolve({"url": spec["url"], **({"model_type": spec["model_type"]} if spec.get("model_type") else {})})
+            total_files = len(files)
+            return {
+                "url": spec["url"],
+                "ok": True,
+                "file_count": total_files,
+                "truncated": total_files > file_cap,
+                "files": files[:file_cap],
+            }
+        except ModelError as exc:
+            return {"url": spec["url"], "ok": False, "error": str(exc)}
+        except Exception:
+            return {"url": spec["url"], "ok": False, "error": "链接核验发生内部错误，请稍后重试"}
+        finally:
+            item_lib.close()
 
     workers = min(4, len(specs))
     if workers <= 1:

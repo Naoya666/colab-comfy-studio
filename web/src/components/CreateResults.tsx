@@ -108,7 +108,7 @@ export const CreateResults = memo(function CreateResults({
                 onUseReference={() => onUseAsReference?.(preview)}
                 onUseUpscale={onUseForUpscale ? () => onUseForUpscale(preview) : undefined}
                 onUseReverse={onUseForReverse ? () => onUseForReverse(preview) : undefined}
-                disabled={preview.local_file_present === false}
+                disabled={preview.local_offloaded === true}
                 disabledTitle="本地原图已清理，请先从图床拉回本地后再用作参考图或反推图"
                 referenceSupported={referenceSupported}
                 upscaleAvailable={upscaleAvailable}
@@ -118,8 +118,8 @@ export const CreateResults = memo(function CreateResults({
               <button
                 type="button"
                 className="button secondary small"
-                disabled={preview.local_file_present === false}
-                title={preview.local_file_present === false ? '本地原图已清理，请先从图床拉回本地' : '附带此图打开 AI 提示词助手（不修改工作流参考槽）'}
+                disabled={preview.local_offloaded === true}
+                title={preview.local_offloaded === true ? '本地原图已清理，请先从图床拉回本地' : '附带此图打开 AI 提示词助手（不修改工作流参考槽）'}
                 onClick={() => onSendToLlmAssistant(preview)}
               >
                 <Sparkles size={14} strokeWidth={1.6} aria-hidden />

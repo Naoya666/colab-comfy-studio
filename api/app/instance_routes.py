@@ -246,7 +246,19 @@ _ACTIVE_INSTANCE_STATES = frozenset(
     {"requested", "allocating", "ready", "busy", "retained_idle", "transferring", "releasing"}
 )
 _RUNNING_JOB_STATES = frozenset(
-    {"queued", "submitted", "allocating", "preparing", "running", "uploading", "cleaning_up"}
+    {
+        "queued",
+        "validating",
+        "waiting_for_capacity",
+        "submitted",
+        "allocating",
+        "preparing",
+        "loading",
+        "running",
+        "uploading",
+        "cleaning_up",
+        "cleanup_pending",
+    }
 )
 
 
@@ -276,6 +288,8 @@ def _load_inspector_snapshot(
     native_storage: dict[str, Any] = {}
     can_restart_native = False
     if pool == "native" and is_active:
+        import time
+
         try:
             active_lease = native.active_lease(repo, owner)
         except Exception:
@@ -285,8 +299,30 @@ def _load_inspector_snapshot(
             is_native_live = True
             native_ready = bool(active_lease.get("native_ready"))
             native_restarting = bool(native.restart_active(active_lease))
-            native_draining = bool(row.get("native_draining"))
-            can_restart_native = bool(native_ready and not native_restarting and not native_draining)
+            native_draining = bool(
+                row.get("native_draining")
+                or active_lease.get("native_draining")
+                or row.get("manual_stop_requested")
+                or state == "releasing"
+            )
+            retry_blocked = bool((active_lease.get("native_restart") or {}).get("retry_blocked"))
+            borrowed = bool(active_lease.get("reverse_borrow_job_id") or row.get("reverse_borrow_job_id"))
+            raw_deadline = active_lease.get("deadline_epoch")
+            lease_expired = (
+                isinstance(raw_deadline, (int, float))
+                and not isinstance(raw_deadline, bool)
+                and time.time() >= float(raw_deadline)
+            )
+            busy_job = bool(active_lease.get("current_job_id") or row.get("current_job_id"))
+            can_restart_native = bool(
+                native_ready
+                and not native_restarting
+                and not native_draining
+                and not retry_blocked
+                and not borrowed
+                and not lease_expired
+                and not busy_job
+            )
             try:
                 native_storage = dict(native.lease_storage(repo, active_lease) or {})
             except Exception:
@@ -367,7 +403,13 @@ async def instance_inspector(
         _load_inspector_snapshot, request, instance_id, owner
     )
     native_lease = extra.get("native_lease")
-    if runtime.get("is_native_live") and runtime.get("native_ready") and not runtime.get("native_restarting") and native_lease:
+    if (
+        runtime.get("is_native_live")
+        and runtime.get("native_ready")
+        and not runtime.get("native_restarting")
+        and not runtime.get("native_draining")
+        and native_lease
+    ):
         try:
             from .native_routes import _fetch_native_telemetry
 

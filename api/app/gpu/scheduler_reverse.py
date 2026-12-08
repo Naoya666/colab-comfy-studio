@@ -87,7 +87,7 @@ def _clean_tags(raw):
 
 
 def clean_result(job, result):
-    if not isinstance(result, dict) or len(json.dumps(result).encode()) > 262144:
+    if not isinstance(result, dict) or len(json.dumps(result, ensure_ascii=False).encode("utf-8")) > 262144:
         raise ValueError("反推结果超过大小限制或格式无效")
     request = job["reverse_request"]
     style = request["output_style"]
@@ -201,6 +201,12 @@ class SchedulerReverseMixin:
         if now - getattr(self, "_last_reverse_sweep", -float("inf")) < 300:
             return
         sweep_stages(self.db_store, now)
+        try:
+            from ..llm_image_prep import sweep_llm_stages
+
+            sweep_llm_stages(self.db_store, now)
+        except Exception:
+            pass
         for lease in self._list("leases"):
             job_id = lease.get("reverse_borrow_job_id")
             if not job_id or now - float(lease.get("reverse_borrow_epoch") or 0) < 90:

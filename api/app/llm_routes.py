@@ -131,28 +131,28 @@ async def post_provider_test(
         )
     except openai_compat.LlmApiError as exc:
         if saved is not None:
-            store.update(
-                "llm_providers",
-                saved["id"],
-                {
-                    "last_test_status": "error",
-                    "last_test_at": utc_isoformat(utcnow()),
-                    "last_test_error": exc.message[:400],
-                },
+            await run_in_threadpool(
+                openai_compat.record_provider_test_result,
+                store,
                 user["id"],
+                saved["id"],
+                int(saved.get("version") or 0),
+                status="error",
+                checked_at=utc_isoformat(utcnow()),
+                error=exc.message,
             )
         raise APIError(exc.code, exc.message, exc.status_code) from exc
 
     if saved is not None:
-        store.update(
-            "llm_providers",
-            saved["id"],
-            {
-                "last_test_status": "ok",
-                "last_test_at": result["checked_at"],
-                "last_test_error": "",
-            },
+        await run_in_threadpool(
+            openai_compat.record_provider_test_result,
+            store,
             user["id"],
+            saved["id"],
+            int(saved.get("version") or 0),
+            status="ok",
+            checked_at=result["checked_at"],
+            error="",
         )
     return ok(result, request)
 
