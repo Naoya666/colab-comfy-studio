@@ -2039,6 +2039,34 @@ class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin, SchedulerRevers
             )
         if state != "completed":
             return self._begin_failure(job, "gpu_invalid_poll", "invalid GPU poll state")
+        if "artifacts" in result:
+            from app.config import settings as app_settings
+
+            from .artifacts import LocalArtifactStore
+
+            try:
+                manifest = result["artifacts"]
+                if not isinstance(manifest, list) or not 1 <= len(manifest) <= 100:
+                    raise ComputeError("invalid artifact manifest count")
+                if result.get("execution_id") != job.get("execution_id"):
+                    raise ComputeError("artifact execution mismatch")
+                art_store = LocalArtifactStore(app_settings.data_dir / "assets" / "artifacts")
+                verified = []
+                for item in manifest:
+                    if not isinstance(item, dict) or (item.get("storage") or {}).get("provider") not in {"local", "mock"}:
+                        raise ComputeError("unsupported output manifest storage")
+                    verified_item, _ = art_store.verify_manifest(item, job["owner_id"], job["execution_id"])
+                    verified.append(verified_item)
+                return self._set_state(
+                    job,
+                    "uploading",
+                    "GPU execution completed",
+                    outputs=verified,
+                    output_bytes=sum(int(item.get("size_bytes") or 0) for item in verified),
+                    worker_timings=timings or {},
+                )
+            except Exception as exc:
+                return self._begin_failure(job, "gpu_output_invalid", self._safe_error(exc))
         raw_outputs = result.get("outputs")
         if not isinstance(raw_outputs, list) or not raw_outputs:
             return self._begin_failure(job, "gpu_empty_outputs", "GPU execution produced no outputs")

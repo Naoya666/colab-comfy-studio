@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 
 import httpx
 
@@ -96,6 +97,7 @@ async def rpc(client, method, base, auth, suffix, *, body=None, timeout=20):
             raise ValueError("Invalid model preparation response")
         return data
     except (httpx.HTTPError, ValueError, KeyError) as exc:
+        logging.getLogger(__name__).warning("native_model_api rpc failed method=%s suffix=%s err=%s: %s", method, suffix, type(exc).__name__, exc)
         raise APIError("NATIVE_MODEL_UPSTREAM", "无法连接 Colab 模型准备服务，请确认当前实例就绪", 502) from exc
 
 
@@ -106,7 +108,7 @@ async def start(client, base, auth, repo, lease, workflow, dependencies, *, visu
         payload["workflow_ref"] = workflow_ref
     else:
         payload["workflow"] = workflow
-    return await rpc(client, "POST", base, auth, "/prepare", body=payload)
+    return await rpc(client, "POST", base, auth, "/prepare", body=payload, timeout=45)
 
 
 def rpc_sync(method, base, auth, suffix, *, body=None, timeout=20, client=None):
