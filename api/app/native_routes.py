@@ -1854,6 +1854,8 @@ async def get_native_create_schema(
     pref_key = native_workflow_prefs.workflow_key(source, relpath)
     pref_item = prefs["items"].get(pref_key) or {}
     custom_fields = list(pref_item.get("form_fields") or [])
+    fixed_prompts = pref_item.get("fixed_prompts")
+    presets = list(pref_item.get("presets") or [])
 
     api_graph: dict[str, Any] | None = None
     if _is_api_prompt_graph(wf) and not _is_visual_workflow(wf):
@@ -1863,6 +1865,22 @@ async def get_native_create_schema(
 
     if api_graph is None:
         node_count = len(wf.get("nodes")) if isinstance(wf.get("nodes"), list) else 0
+        paired_api_workflow: dict[str, str] | None = None
+        if source == "comfy":
+            try:
+                ov = await asyncio.to_thread(native_workspace.get_workspace_overview, repo, user["id"])
+                warmups = (ov.get("workflows") or {}).get("warmup") or []
+                stem = relpath.rsplit("/", 1)[-1].rsplit(".", 1)[0].strip().lower()
+                for w in warmups:
+                    if not isinstance(w, dict):
+                        continue
+                    wpath = str(w.get("path") or "")
+                    wstem = wpath.rsplit("/", 1)[-1].rsplit(".", 1)[0].strip().lower()
+                    if wpath and (wpath.lower() == relpath.lower() or wstem == stem):
+                        paired_api_workflow = {"source": "warmup", "path": wpath}
+                        break
+            except Exception:
+                paired_api_workflow = None
         return ok(
             {
                 "runnable": False,
@@ -1872,9 +1890,13 @@ async def get_native_create_schema(
                 "source_origin": source_origin,
                 "node_count": node_count,
                 "reason": "该工作流目前只有可视化画布（UI JSON），缺少 API Prompt 执行结构。请在原生 ComfyUI 画布中开启 Dev Mode →「Save (API Format)」并导入至预热目录（warmup），或直接从出图 PNG 导入 API 工作流。",
+                "paired_api_workflow": paired_api_workflow,
                 "fields": [],
                 "available_inputs": [],
                 "custom_fields": custom_fields,
+                "fixed_prompts": fixed_prompts,
+                "presets": presets,
+                "object_info_source": "none",
                 "display_name": pref_item.get("display_name"),
                 "description": pref_item.get("description"),
                 "category": pref_item.get("category"),
@@ -1884,8 +1906,9 @@ async def get_native_create_schema(
             request,
         )
 
-    # Best-effort live object_info lookup so sampler/scheduler dropdowns get exact options
+    # Best-effort live object_info lookup (cached in VPS SQLite so offline sessions still get dropdowns)
     object_info: dict[str, Any] | None = None
+    object_info_source = "none"
     lease = await asyncio.to_thread(native.active_lease, repo, user["id"])
     if lease and lease.get("native_ready") and not lease.get("native_draining") and not native.restart_active(lease):
         try:
@@ -1894,8 +1917,29 @@ async def get_native_create_schema(
                 info_resp = await client.get(f"{base.rstrip('/')}/object_info", headers=auth, timeout=6.0)
             if info_resp.status_code == 200 and isinstance(info_resp.json(), dict):
                 object_info = info_resp.json()
+                object_info_source = "live"
+                slim = native_form.slim_object_info(object_info)
+                if slim:
+                    await asyncio.to_thread(
+                        native_workflow_prefs.save_cached_object_info,
+                        repo,
+                        user["id"],
+                        slim,
+                        drive_account_id,
+                    )
         except Exception:
             object_info = None
+
+    if object_info is None:
+        cached_info = await asyncio.to_thread(
+            native_workflow_prefs.load_cached_object_info,
+            repo,
+            user["id"],
+            drive_account_id,
+        )
+        if cached_info:
+            object_info = cached_info
+            object_info_source = "cache"
 
     extracted = native_form.inspect_api_graph_form(
         api_graph,
@@ -1913,6 +1957,9 @@ async def get_native_create_schema(
             "fields": extracted["fields"],
             "available_inputs": extracted["available_inputs"],
             "custom_fields": custom_fields,
+            "fixed_prompts": fixed_prompts,
+            "presets": presets,
+            "object_info_source": object_info_source,
             "display_name": pref_item.get("display_name"),
             "description": pref_item.get("description"),
             "category": pref_item.get("category"),
@@ -2009,9 +2056,9 @@ async def submit_native_create(body: dict, request: Request, user=Depends(curren
     try:
         batch_count = int(body.get("batch_count", 1))
     except (TypeError, ValueError) as exc:
-        raise APIError("VALIDATION_ERROR", "batch_count 必须为 1~4 的整数", 422) from exc
-    if batch_count < 1 or batch_count > 4:
-        raise APIError("VALIDATION_ERROR", "单次批量生成张数限制为 1~4 张", 422)
+        raise APIError("VALIDATION_ERROR", "batch_count 必须为 1~20 的整数", 422) from exc
+    if batch_count < 1 or batch_count > 20:
+        raise APIError("VALIDATION_ERROR", "单次批量生成张数限制为 1~20 张", 422)
 
     repo = request.app.state.repo
     lease = await asyncio.to_thread(_require_ready_native_lease, repo, user["id"])
@@ -2278,4 +2325,104 @@ async def interrupt_native_create(request: Request, user=Depends(current_user)):
     if resp.status_code >= 400:
         raise APIError("NATIVE_INTERRUPT_FAILED", f"中断请求失败（HTTP {resp.status_code}）", 502)
     return ok({"interrupted": True}, request)
+
+
+@router.put("/create/fixed-prompts")
+async def save_native_create_fixed_prompts(body: dict, request: Request, user=Depends(current_user)):
+    """Save per-workflow fixed prompts (prefix/suffix) in VPS native workflow preferences."""
+    if not isinstance(body, dict):
+        raise APIError("VALIDATION_ERROR", "请求体格式无效", 422)
+    source = str(body.get("source") or "warmup").strip()
+    path = _normalize_native_workflow_path(body.get("path"))
+    account_id = _optional_account_id(body)
+    repo = request.app.state.repo
+    drive_account_id = await asyncio.to_thread(
+        native_workflow_prefs.resolve_drive_account_id, repo, user["id"], account_id=account_id
+    )
+    saved = await asyncio.to_thread(
+        native_workflow_prefs.save_workflow_fixed_prompts,
+        repo,
+        user["id"],
+        source,
+        path,
+        body.get("fixed_prompts"),
+        drive_account_id=drive_account_id,
+    )
+    return ok({"source": source, "path": path, "fixed_prompts": saved}, request)
+
+
+@router.post("/create/presets", status_code=201)
+async def create_native_create_preset(body: dict, request: Request, user=Depends(current_user)):
+    """Create a per-workflow parameter preset in VPS native workflow preferences."""
+    if not isinstance(body, dict):
+        raise APIError("VALIDATION_ERROR", "请求体格式无效", 422)
+    source = str(body.get("source") or "warmup").strip()
+    path = _normalize_native_workflow_path(body.get("path"))
+    account_id = _optional_account_id(body)
+    repo = request.app.state.repo
+    drive_account_id = await asyncio.to_thread(
+        native_workflow_prefs.resolve_drive_account_id, repo, user["id"], account_id=account_id
+    )
+    preset = await asyncio.to_thread(
+        native_workflow_prefs.upsert_workflow_preset,
+        repo,
+        user["id"],
+        source,
+        path,
+        body,
+        drive_account_id=drive_account_id,
+    )
+    return ok(preset, request, 201)
+
+
+@router.patch("/create/presets/{preset_id}")
+async def update_native_create_preset(preset_id: str, body: dict, request: Request, user=Depends(current_user)):
+    """Update a per-workflow parameter preset (rename, overwrite params, star, set/clear cover)."""
+    if not isinstance(body, dict):
+        raise APIError("VALIDATION_ERROR", "请求体格式无效", 422)
+    source = str(body.get("source") or "warmup").strip()
+    path = _normalize_native_workflow_path(body.get("path"))
+    account_id = _optional_account_id(body)
+    repo = request.app.state.repo
+    drive_account_id = await asyncio.to_thread(
+        native_workflow_prefs.resolve_drive_account_id, repo, user["id"], account_id=account_id
+    )
+    preset = await asyncio.to_thread(
+        native_workflow_prefs.upsert_workflow_preset,
+        repo,
+        user["id"],
+        source,
+        path,
+        body,
+        preset_id=preset_id,
+        drive_account_id=drive_account_id,
+    )
+    return ok(preset, request)
+
+
+@router.delete("/create/presets/{preset_id}")
+async def delete_native_create_preset(
+    preset_id: str,
+    request: Request,
+    source: str = Query(default="warmup"),
+    path: str = Query(...),
+    account_id: str | None = Query(default=None),
+    user=Depends(current_user),
+):
+    """Delete a per-workflow parameter preset."""
+    norm_path = _normalize_native_workflow_path(path)
+    repo = request.app.state.repo
+    drive_account_id = await asyncio.to_thread(
+        native_workflow_prefs.resolve_drive_account_id, repo, user["id"], account_id=account_id
+    )
+    deleted = await asyncio.to_thread(
+        native_workflow_prefs.delete_workflow_preset,
+        repo,
+        user["id"],
+        source,
+        norm_path,
+        preset_id,
+        drive_account_id=drive_account_id,
+    )
+    return ok({"deleted": deleted, "id": preset_id}, request)
 

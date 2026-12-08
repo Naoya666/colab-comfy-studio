@@ -1,28 +1,25 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ClipboardEvent } from 'react';
 import {
   ArrowLeftRight,
   BookOpen,
-  Bot,
-  Check,
-  ChevronDown,
-  Copy,
-  Dices,
+  ChevronRight,
   Download,
   ExternalLink,
-  HardDrive,
   Image as ImageIcon,
-  ImagePlus,
   Layers,
   Loader2,
-  Palette,
+  Minus,
+  Pencil,
   Play,
+  Plus,
+  Puzzle,
   RefreshCw,
   RotateCcw,
   ScanText,
   SlidersHorizontal,
   Sparkles,
   Square,
-  Trash2,
+  Star,
   Wifi,
   WifiOff,
   X,
@@ -49,8 +46,38 @@ import {
 import { PromptLibraryModal } from '../components/PromptLibraryModal';
 import { DanbooruModal } from '../components/DanbooruModal';
 import { PoseWearModal } from '../components/PoseWearModal';
+import { PromptAutocompleteInput } from '../components/PromptAutocompleteInput';
+import { TagCapsuleEditor } from '../components/TagCapsuleEditor';
+import { FixedPromptPanel } from '../components/FixedPromptPanel';
+import { JsonPromptEditor } from '../components/JsonPromptEditor';
+import { NativeParamForm, NativeImageFieldsForm } from '../components/NativeParamForm';
+import { NativePresetPanel } from '../components/NativePresetPanel';
+import {
+  NativeCreateResults,
+  type NativeOutputEntry,
+  type NativeSessionRun,
+} from '../components/NativeCreateResults';
+import {
+  NativeCreateFieldCustomizerModal,
+  NativeCreateWorkflowPickerModal,
+} from '../components/NativeCreateModals';
 import { addPromptFavorite } from '../lib/prompt-library-api';
-import type { PromptDialect } from '../lib/prompt-dialect';
+import {
+  appendTagsToPrompt,
+  detectWorkflowDialect,
+  replacePromptWithTags,
+  type PromptDialect,
+} from '../lib/prompt-dialect';
+import {
+  composePrompt,
+  defaultFixedPromptConfig,
+  isFixedPromptActive,
+  joinPromptParts,
+  normalizeFixedPromptConfig,
+  type FixedPromptConfig,
+} from '../lib/fixed-prompts';
+import { mergeJsonPrompt, parseJsonPrompt } from '../lib/json-prompt';
+import { extractClipboardFiles, isCoveredByOtherModal } from '../lib/clipboard-paste';
 import type { WorkspaceOverview, WorkspaceWorkflowItem } from '../lib/native-workspace';
 import {
   getNativeWorkspaceOverview,
@@ -59,22 +86,23 @@ import {
   nativeWorkflowTitle,
 } from '../lib/native-workflows-api';
 import {
+  createNativeCreatePreset,
+  deleteNativeCreatePreset,
   getNativeCreateSchema,
   getNativeCreateStatus,
   interruptNativeCreate,
+  saveNativeCreateFixedPrompts,
   submitNativeCreate,
+  updateNativeCreatePreset,
   uploadNativeCreateImageFile,
   uploadNativeCreateStudioAsset,
   type NativeCreateOutputItem,
   type NativeCreateSchemaResponse,
-  type NativeFormField,
+  type NativeWorkflowPreset,
 } from '../lib/native-create-api';
-import {
-  NativeCreateFieldCustomizerModal,
-  NativeCreateWorkflowPickerModal,
-} from '../components/NativeCreateModals';
-import { Card, Segmented } from '../components/ui';
-import type { ToastItem } from '../components/Feedback';
+import { Card } from '../components/ui';
+import { ConfirmDialog, type ToastItem } from '../components/Feedback';
+import promptLibStyles from '../components/PromptLibraryModals.module.css';
 import orgStyles from '../components/WorkflowOrganizer.module.css';
 import createStyles from './NativeCreatePage.module.css';
 import styles from '../gpu.module.css';
@@ -82,39 +110,35 @@ import styles from '../gpu.module.css';
 const LAST_WF_STORAGE_KEY = 'studio-native-create-last-wf-v1';
 const SCRATCH_STORAGE_KEY = 'studio-prompt-tools-scratch-v1';
 
-const ASPECT_PRESETS: Array<{ label: string; w: number; h: number }> = [
-  { label: '1:1', w: 1024, h: 1024 },
-  { label: '3:4', w: 832, h: 1216 },
-  { label: '4:3', w: 1216, h: 832 },
-  { label: '9:16', w: 768, h: 1344 },
-  { label: '16:9', w: 1344, h: 768 },
-];
+/** 常用画幅（与 main 创作工作台保持一致，含比例图标与视频小尺寸自适应）。 */
+const RATIOS = [
+  { label: '1:1', rw: 1, rh: 1, size: [1024, 1024] as const },
+  { label: '3:4', rw: 3, rh: 4, size: [832, 1216] as const },
+  { label: '9:16', rw: 9, rh: 16, size: [768, 1344] as const },
+  { label: '4:3', rw: 4, rh: 3, size: [1216, 832] as const },
+  { label: '16:9', rw: 16, rh: 9, size: [1344, 768] as const },
+] as const;
+
+const roundTo = (value: number, step: number) => Math.max(step, Math.round(value / step) * step);
+
+function buildSizes(defW: number, defH: number, step: number, min: number, max: number) {
+  const area = defW * defH;
+  const scale = area > 0 && area < 650_000;
+  const clamp = (v: number) => Math.min(max, Math.max(min, v));
+  return RATIOS.map((ratio) => {
+    let w: number = ratio.size[0];
+    let h: number = ratio.size[1];
+    if (scale) {
+      h = Math.sqrt((area * ratio.rh) / ratio.rw);
+      w = (h * ratio.rw) / ratio.rh;
+      w = roundTo(w, step);
+      h = roundTo(h, step);
+    }
+    return { ...ratio, w: clamp(w), h: clamp(h) };
+  });
+}
 
 type SelectedWorkflowRef = { source: 'comfy' | 'warmup'; path: string };
-
-type SessionRun = {
-  id: string;
-  promptId: string;
-  workflowTitle: string;
-  workflowSource: 'comfy' | 'warmup';
-  workflowPath: string;
-  createdAt: number;
-  usedSeed: number | null;
-  resolvedValues: Record<string, unknown>;
-  state: 'queued' | 'running' | 'completed' | 'failed' | 'offline' | 'unknown';
-  queuePosition: number | null;
-  error: string | null;
-  outputs: NativeCreateOutputItem[];
-};
-
-function appendTags(current: string, incoming: string[]): string {
-  const clean = incoming.map((s) => s.trim()).filter(Boolean);
-  if (!clean.length) return current;
-  const base = current.trim();
-  const joined = clean.join(', ');
-  if (!base) return joined;
-  return base.endsWith(',') ? `${base} ${joined}` : `${base}, ${joined}`;
-}
 
 function loadSavedWorkflowRef(): SelectedWorkflowRef | null {
   try {
@@ -130,23 +154,25 @@ function loadSavedWorkflowRef(): SelectedWorkflowRef | null {
   }
 }
 
-function loadPromptScratch(): { positive: string; negative: string; dialect: PromptDialect } {
+function loadPromptScratch(): { positive: string; negative: string; dialect: PromptDialect | null } {
   try {
     const raw = localStorage.getItem(SCRATCH_STORAGE_KEY);
-    if (!raw) return { positive: '', negative: '', dialect: 'anima' };
+    if (!raw) return { positive: '', negative: '', dialect: null };
     const parsed = JSON.parse(raw) as Record<string, unknown>;
     return {
       positive: typeof parsed.positive === 'string' ? parsed.positive : '',
       negative: typeof parsed.negative === 'string' ? parsed.negative : '',
-      dialect: parsed.dialect === 'natural' ? 'natural' : 'anima',
+      dialect: parsed.dialect === 'natural' ? 'natural' : parsed.dialect === 'anima' ? 'anima' : null,
     };
   } catch {
-    return { positive: '', negative: '', dialect: 'anima' };
+    return { positive: '', negative: '', dialect: null };
   }
 }
 
 export interface NativeCreatePageProps {
   projectId: string | null;
+  projectTitle?: string;
+  desktop?: boolean;
   realEnabled: boolean;
   provider: Provider;
   accounts: GpuAccount[];
@@ -171,6 +197,8 @@ export interface NativeCreatePageProps {
 
 export function NativeCreatePage({
   projectId,
+  projectTitle,
+  desktop = true,
   realEnabled,
   provider,
   accounts,
@@ -202,9 +230,17 @@ export function NativeCreatePage({
 
   const [formValues, setFormValues] = useState<Record<string, unknown>>({});
   const [scratch, setScratch] = useState(() => loadPromptScratch());
-  const [targetField, setTargetField] = useState<'positive' | 'negative'>('positive');
-  const [copiedField, setCopiedField] = useState<'positive' | 'negative' | null>(null);
+  const [customSizeOpen, setCustomSizeOpen] = useState(false);
 
+  // Per-workflow fixed prompts & presets
+  const [fixedPrompts, setFixedPrompts] = useState<FixedPromptConfig>(() => defaultFixedPromptConfig());
+  const [fixedSyncing, setFixedSyncing] = useState(false);
+  const fixedSaveTimer = useRef<number | null>(null);
+  const [presets, setPresets] = useState<NativeWorkflowPreset[]>([]);
+  const [selectedPresetId, setSelectedPresetId] = useState('');
+  const [deletingPreset, setDeletingPreset] = useState<NativeWorkflowPreset | null>(null);
+
+  // Generation controls
   const [batchCount, setBatchCount] = useState(1);
   const [randomizeSeed, setRandomizeSeed] = useState(true);
   const [lastUsedSeed, setLastUsedSeed] = useState<number | null>(null);
@@ -212,12 +248,13 @@ export function NativeCreatePage({
   const [interrupting, setInterrupting] = useState(false);
   const [submitError, setSubmitError] = useState('');
 
+  // Image uploads
   const [uploadingFieldKey, setUploadingFieldKey] = useState('');
   const [uploadedThumbs, setUploadedThumbs] = useState<Record<string, string>>({});
-  const [studioPickFieldKey, setStudioPickFieldKey] = useState<string | null>(null);
 
-  const [runs, setRuns] = useState<SessionRun[]>([]);
-  const [lightboxOutput, setLightboxOutput] = useState<{ run: SessionRun; output: NativeCreateOutputItem } | null>(null);
+  // Live session runs & lightbox
+  const [runs, setRuns] = useState<NativeSessionRun[]>([]);
+  const [lightboxEntry, setLightboxEntry] = useState<NativeOutputEntry | null>(null);
 
   // Modals & drawers
   const [wfPickerOpen, setWfPickerOpen] = useState(false);
@@ -227,9 +264,12 @@ export function NativeCreatePage({
   const [activeReverseJob, setActiveReverseJob] = useState<GpuJob | null>(null);
   const [llmOpen, setLlmOpen] = useState(false);
   const [activeLlmAsset, setActiveLlmAsset] = useState<GalleryAsset | null>(null);
-  const [promptLibTab, setPromptLibTab] = useState<'prompts' | 'wildcards' | null>(null);
-  const [danbooruOpen, setDanbooruOpen] = useState(false);
-  const [poseWearOpen, setPoseWearOpen] = useState(false);
+  const [promptModal, setPromptModal] = useState<
+    | { kind: 'library'; target: 'positive' | 'negative' }
+    | { kind: 'posewear'; target: 'positive' | 'negative' }
+    | { kind: 'danbooru'; target: 'positive' | 'negative' }
+    | null
+  >(null);
 
   // Native instance status
   const activeNativeInstance = useMemo(
@@ -238,7 +278,9 @@ export function NativeCreatePage({
         (i) =>
           !i.runtime_deleted
           && i.instance_pool === 'native'
-          && ['requested', 'allocating', 'preparing', 'ready', 'busy', 'retained_idle'].includes(String(i.state || '').toLowerCase()),
+          && ['requested', 'allocating', 'preparing', 'ready', 'busy', 'retained_idle'].includes(
+            String(i.state || '').toLowerCase(),
+          ),
       ) || null,
     [instances],
   );
@@ -269,7 +311,7 @@ export function NativeCreatePage({
     }
   }, [selectedRef]);
 
-  // Handle external handoffs
+  // External handoffs
   useEffect(() => {
     if (!initialWorkflow) return;
     setSelectedRef(initialWorkflow);
@@ -299,7 +341,7 @@ export function NativeCreatePage({
     onConsumeLlmLaunchAsset?.();
   }, [llmLaunchAsset, onConsumeLlmLaunchAsset]);
 
-  // Load overview workflows
+  // Load workspace overview
   const loadOverview = useCallback(async (forceRefresh = false) => {
     setLoadingOverview(true);
     try {
@@ -324,11 +366,26 @@ export function NativeCreatePage({
     ].filter((w) => !w.hidden);
   }, [overview]);
 
+  // Quick-switch strip: prioritize favorites + warmup API workflows
+  const quickSwitchWorkflows = useMemo<WorkspaceWorkflowItem[]>(() => {
+    return [...allSelectableWorkflows]
+      .sort((a, b) => {
+        const favDiff = (b.favorite ? 1 : 0) - (a.favorite ? 1 : 0);
+        if (favDiff !== 0) return favDiff;
+        const srcDiff = (a.source === 'warmup' ? 0 : 1) - (b.source === 'warmup' ? 0 : 1);
+        if (srcDiff !== 0) return srcDiff;
+        return (b.last_prepared_at || 0) - (a.last_prepared_at || 0)
+          || nativeWorkflowTitle(a).localeCompare(nativeWorkflowTitle(b));
+      })
+      .slice(0, 8);
+  }, [allSelectableWorkflows]);
+
   // Auto-pick first warmup workflow if nothing selected yet
   useEffect(() => {
     if (selectedRef || !allSelectableWorkflows.length) return;
+    const firstFavWarmup = allSelectableWorkflows.find((w) => w.source === 'warmup' && w.favorite);
     const firstWarmup = allSelectableWorkflows.find((w) => w.source === 'warmup');
-    const chosen = firstWarmup || allSelectableWorkflows[0];
+    const chosen = firstFavWarmup || firstWarmup || allSelectableWorkflows[0];
     if (chosen && (chosen.source === 'warmup' || chosen.source === 'comfy')) {
       setSelectedRef({ source: chosen.source, path: chosen.path });
     }
@@ -347,6 +404,9 @@ export function NativeCreatePage({
     setLoadingSchema(true);
     setSchemaError('');
     setSubmitError('');
+    setSelectedPresetId('');
+    setCustomSizeOpen(false);
+    setUploadedThumbs({});
     try {
       const data = await getNativeCreateSchema(ref.source, ref.path);
       setSchema(data);
@@ -355,14 +415,18 @@ export function NativeCreatePage({
         defaults[f.key] = f.default;
       }
       setFormValues(defaults);
-      if (typeof defaults.positive_prompt === 'string') {
+      setFixedPrompts(normalizeFixedPromptConfig(data.fixed_prompts));
+      setPresets(data.presets || []);
+      if (typeof defaults.positive_prompt === 'string' && defaults.positive_prompt.trim()) {
         setScratch((prev) => ({ ...prev, positive: prev.positive || String(defaults.positive_prompt) }));
       }
-      if (typeof defaults.negative_prompt === 'string') {
+      if (typeof defaults.negative_prompt === 'string' && defaults.negative_prompt.trim()) {
         setScratch((prev) => ({ ...prev, negative: prev.negative || String(defaults.negative_prompt) }));
       }
     } catch (cause) {
       setSchema(null);
+      setFixedPrompts(defaultFixedPromptConfig());
+      setPresets([]);
       setSchemaError(apiMessage(cause));
     } finally {
       setLoadingSchema(false);
@@ -377,7 +441,30 @@ export function NativeCreatePage({
     void fetchSchema(selectedRef);
   }, [selectedRef, fetchSchema]);
 
-  // Sync positive/negative fields smoothly between formValues & scratch
+  // Debounced persist of fixed prompts
+  const handleFixedPromptsChange = useCallback(
+    (next: FixedPromptConfig) => {
+      setFixedPrompts(next);
+      if (!selectedRef) return;
+      if (fixedSaveTimer.current != null) window.clearTimeout(fixedSaveTimer.current);
+      setFixedSyncing(true);
+      const refSnapshot = selectedRef;
+      fixedSaveTimer.current = window.setTimeout(() => {
+        void saveNativeCreateFixedPrompts(refSnapshot.source, refSnapshot.path, next)
+          .catch(() => {
+            /* keep local edits */
+          })
+          .finally(() => setFixedSyncing(false));
+      }, 450);
+    },
+    [selectedRef],
+  );
+
+  useEffect(() => () => {
+    if (fixedSaveTimer.current != null) window.clearTimeout(fixedSaveTimer.current);
+  }, []);
+
+  // Group fields matching main's 3-layer UX (prompt / image / size / options / advanced)
   const positiveField = useMemo(
     () => schema?.fields.find((f) => f.kind === 'prompt_positive') || null,
     [schema],
@@ -386,6 +473,28 @@ export function NativeCreatePage({
     () => schema?.fields.find((f) => f.kind === 'prompt_negative') || null,
     [schema],
   );
+  const imageFields = useMemo(
+    () => (schema?.fields || []).filter((f) => f.section === 'image'),
+    [schema],
+  );
+  const widthField = useMemo(
+    () => (schema?.fields || []).find((f) => f.key === 'width') || null,
+    [schema],
+  );
+  const heightField = useMemo(
+    () => (schema?.fields || []).find((f) => f.key === 'height') || null,
+    [schema],
+  );
+  const optionFields = useMemo(
+    () => (schema?.fields || []).filter((f) => f.section === 'options' || f.section === 'lora' || f.section === 'custom'),
+    [schema],
+  );
+  const advancedFields = useMemo(
+    () => (schema?.fields || []).filter((f) => f.section === 'sampler' || f.section === 'params'),
+    [schema],
+  );
+
+  const promptIsJson = Boolean(positiveField?.is_json);
 
   const currentPositive = positiveField
     ? String(formValues[positiveField.key] ?? '')
@@ -414,58 +523,147 @@ export function NativeCreatePage({
     [negativeField],
   );
 
-  // Prompt toolbox callbacks
-  const targetLabel = targetField === 'positive' ? '正向提示词' : '负向提示词';
+  const patchFormValue = useCallback((key: string, value: unknown) => {
+    setFormValues((prev) => ({ ...prev, [key]: value }));
+  }, []);
 
-  const handleAppendTags = useCallback(
-    (tags: string[]) => {
-      if (targetField === 'positive') {
-        setPositiveText(appendTags(currentPositive, tags));
-      } else {
-        setNegativeText(appendTags(currentNegative, tags));
-      }
-      onToast(`已追加 ${tags.length} 条到${targetLabel}`, 'success');
-    },
-    [targetField, targetLabel, currentPositive, currentNegative, setPositiveText, setNegativeText, onToast],
+  // Workflow metadata & dialect
+  const selectedTitle = selectedWorkflowItem
+    ? nativeWorkflowTitle(selectedWorkflowItem)
+    : selectedRef
+      ? nativeWorkflowTitle({ path: selectedRef.path, display_name: schema?.display_name })
+      : '请选择原生工作流';
+  const selectedCover = (selectedWorkflowItem?.cover_asset_id || schema?.cover_asset_id)
+    ? galleryById.get((selectedWorkflowItem?.cover_asset_id || schema?.cover_asset_id)!)
+    : undefined;
+  const selectedCategory = selectedWorkflowItem?.category || schema?.category || null;
+  const selectedSubtitle = selectedWorkflowItem?.description || schema?.description || selectedRef?.path || '';
+
+  const autoDialect = useMemo<PromptDialect>(
+    () => detectWorkflowDialect(selectedRef?.path, selectedCategory, selectedTitle),
+    [selectedTitle, selectedCategory, selectedRef],
   );
 
-  const handleReplaceTags = useCallback(
-    (tags: string[]) => {
-      const nextText = tags.map((s) => s.trim()).filter(Boolean).join(', ');
-      if (targetField === 'positive') setPositiveText(nextText);
-      else setNegativeText(nextText);
-      onToast(`已替换${targetLabel}`, 'success');
+  const effectiveDialect: PromptDialect = scratch.dialect ?? autoDialect;
+
+  // Resolution presets matching main's ratioGrid
+  const sizeStep = Number(widthField?.step || heightField?.step || 8) || 8;
+  const minSide = Number(widthField?.min || heightField?.min || 64) || 64;
+  const maxSide = Number(widthField?.max || heightField?.max || 4096) || 4096;
+  const defW = Number(widthField?.default || 1024) || 1024;
+  const defH = Number(heightField?.default || 1024) || 1024;
+  const sizes = useMemo(
+    () => buildSizes(defW, defH, sizeStep, minSide, maxSide),
+    [defW, defH, sizeStep, minSide, maxSide],
+  );
+  const curW = Number(formValues.width ?? defW);
+  const curH = Number(formValues.height ?? defH);
+  const matchedRatio = sizes.find((s) => s.w === curW && s.h === curH);
+  const showCustomSize = customSizeOpen || (!matchedRatio && Boolean(widthField || heightField));
+
+  // Advanced summary preview (e.g. "24步 · CFG 5.5 · euler")
+  const advSummary = useMemo(() => {
+    const parts: string[] = [];
+    if (formValues.steps != null) parts.push(`${formValues.steps}步`);
+    if (formValues.cfg != null) parts.push(`CFG ${formValues.cfg}`);
+    else if (formValues.guidance != null) parts.push(`引导 ${formValues.guidance}`);
+    if (typeof formValues.sampler_name === 'string' && formValues.sampler_name) parts.push(formValues.sampler_name);
+    if (typeof formValues.scheduler === 'string' && formValues.scheduler) parts.push(formValues.scheduler);
+    return parts.slice(0, 4).join(' · ');
+  }, [formValues]);
+
+  // Prompt tools handlers
+  const applyPromptLibraryTags = useCallback(
+    (target: 'positive' | 'negative', tags: string[], mode: 'append' | 'replace') => {
+      const current = target === 'positive' ? currentPositive : currentNegative;
+      const next = mode === 'replace'
+        ? replacePromptWithTags(tags)
+        : appendTagsToPrompt(current, tags);
+      if (target === 'positive') setPositiveText(next);
+      else setNegativeText(next);
+      onToast(
+        mode === 'replace'
+          ? `已替换${target === 'positive' ? '正向' : '负向'}提示词`
+          : `已追加 ${tags.length} 条到${target === 'positive' ? '正向' : '负向'}提示词`,
+        'success',
+      );
     },
-    [targetField, targetLabel, setPositiveText, setNegativeText, onToast],
+    [currentPositive, currentNegative, setPositiveText, setNegativeText, onToast],
+  );
+
+  const applyArtistsToFixedPrompt = useCallback(
+    (tags: string[]) => {
+      const nextText = appendTagsToPrompt(fixedPrompts.positive.text, tags);
+      handleFixedPromptsChange({
+        ...fixedPrompts,
+        positive: { ...fixedPrompts.positive, enabled: true, text: nextText },
+      });
+      onToast(`已将 ${tags.length} 个画师标签加入固定提示词`, 'success');
+    },
+    [fixedPrompts, handleFixedPromptsChange, onToast],
   );
 
   const handleReverseApply = useCallback(
     (text: string, mode: ReverseApplyMode): string | undefined => {
       const clean = text.trim();
       if (!clean) return '反推结果为空';
-      if (targetField === 'positive') {
-        setPositiveText(mode === 'replace' ? clean : appendTags(currentPositive, [clean]));
+      if (promptIsJson) {
+        const parsed = parseJsonPrompt(clean);
+        if (parsed.ok) {
+          const base = parseJsonPrompt(currentPositive, { allowEmpty: true });
+          const nextObj = mode === 'append' && base.ok ? mergeJsonPrompt(base.value, parsed.value) : parsed.value;
+          setPositiveText(JSON.stringify(nextObj, null, 2));
+        } else {
+          setPositiveText(clean);
+        }
       } else {
-        setNegativeText(mode === 'replace' ? clean : appendTags(currentNegative, [clean]));
+        setPositiveText(mode === 'replace' ? clean : appendTagsToPrompt(currentPositive, [clean]));
       }
-      onToast(mode === 'replace' ? `已将反推结果填入${targetLabel}` : `已将反推结果追加到${targetLabel}`, 'success');
+      onToast(mode === 'replace' ? '已将反推结果填入正向提示词' : '已将反推结果追加到正向提示词', 'success');
       return undefined;
     },
-    [targetField, targetLabel, currentPositive, currentNegative, setPositiveText, setNegativeText, onToast],
+    [promptIsJson, currentPositive, setPositiveText, onToast],
+  );
+
+  const applyReverseRatio = useCallback(
+    (width: number, height: number) => {
+      if (!widthField || !heightField || !width || !height) return;
+      const score = (c: (typeof sizes)[number]) => Math.abs(Math.log((c.w / c.h) / (width / height)));
+      const nearest = sizes.reduce((best, c) => (score(c) < score(best) ? c : best));
+      setFormValues((prev) => ({ ...prev, width: nearest.w, height: nearest.h }));
+    },
+    [widthField, heightField, sizes],
   );
 
   const handleLlmBackfill = useCallback(
     (payload: LlmBackfillPayload): boolean => {
       if (payload.jsonText && payload.applyPositive) {
+        if (payload.mode === 'merge_json') {
+          const parsed = parseJsonPrompt(payload.jsonText);
+          const base = parseJsonPrompt(currentPositive, { allowEmpty: true });
+          if (parsed.ok && base.ok) {
+            setPositiveText(JSON.stringify(mergeJsonPrompt(base.value, parsed.value), null, 2));
+            onToast('已合并回填结构化提示词', 'success');
+            return true;
+          }
+        }
         setPositiveText(payload.jsonText);
         onToast('已回填结构化提示词', 'success');
         return true;
       }
       if (payload.applyPositive && typeof payload.positive === 'string') {
-        setPositiveText(payload.mode === 'append' ? appendTags(currentPositive, [payload.positive]) : payload.positive);
+        setPositiveText(
+          payload.mode === 'append'
+            ? joinPromptParts(currentPositive, payload.positive, 'comma')
+            : payload.positive,
+        );
       }
       if (payload.applyNegative && typeof payload.negative === 'string') {
-        setNegativeText(payload.mode === 'append' ? appendTags(currentNegative, [payload.negative]) : payload.negative);
+        setNegativeText(
+          payload.mode === 'append'
+            ? joinPromptParts(currentNegative, payload.negative, 'comma')
+            : payload.negative,
+        );
       }
       onToast('已回填到创作表单', 'success');
       return true;
@@ -478,7 +676,7 @@ export function NativeCreatePage({
       const text = positive.trim() || negative.trim();
       if (!text) return;
       try {
-        await addPromptFavorite(text, '创作页收藏', text.slice(0, 32));
+        await addPromptFavorite(text, 'AI 助手', text.slice(0, 32));
         onToast('已保存到提示词收藏', 'success');
       } catch (err) {
         onToast(err instanceof Error ? err.message : '收藏失败', 'error');
@@ -487,61 +685,194 @@ export function NativeCreatePage({
     [onToast],
   );
 
-  async function copyPrompt(field: 'positive' | 'negative') {
-    const text = (field === 'positive' ? currentPositive : currentNegative).trim();
-    if (!text) return;
-    try {
-      await navigator.clipboard.writeText(text);
-      setCopiedField(field);
-      window.setTimeout(() => setCopiedField(null), 1500);
-      onToast(`已复制${field === 'positive' ? '正向' : '负向'}提示词`, 'success');
-    } catch {
-      onToast('无法访问剪贴板', 'error');
-    }
-  }
+  // Preset handlers
+  const handleApplyPreset = useCallback(
+    (preset: NativeWorkflowPreset) => {
+      setFormValues((prev) => {
+        const next = { ...prev };
+        for (const [k, v] of Object.entries(preset.values || {})) {
+          if (!preset.include_main_prompt && (k === 'positive_prompt' || k === 'negative_prompt')) continue;
+          next[k] = v;
+        }
+        return next;
+      });
+      if (preset.include_main_prompt) {
+        if (typeof preset.values?.positive_prompt === 'string') {
+          setScratch((prev) => ({ ...prev, positive: String(preset.values.positive_prompt) }));
+        }
+        if (typeof preset.values?.negative_prompt === 'string') {
+          setScratch((prev) => ({ ...prev, negative: String(preset.values.negative_prompt) }));
+        }
+      }
+      if (preset.fixed_prompts) {
+        handleFixedPromptsChange(normalizeFixedPromptConfig(preset.fixed_prompts));
+      }
+      onToast(`已应用预设「${preset.name}」`, 'success');
+    },
+    [handleFixedPromptsChange, onToast],
+  );
 
-  // Upload reference image for LoadImage fields
-  async function handleUploadImageFile(fieldKey: string, file: File) {
-    if (!nativeOnlineReady) {
-      onToast('请先启动原生 ComfyUI 实例后再上传参考图', 'warning');
-      return;
-    }
-    setUploadingFieldKey(fieldKey);
+  const buildPresetSnapshotValues = useCallback(
+    (includeMainPrompt: boolean) => {
+      const out: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(formValues)) {
+        if (!includeMainPrompt && (k === 'positive_prompt' || k === 'negative_prompt')) continue;
+        out[k] = v;
+      }
+      return out;
+    },
+    [formValues],
+  );
+
+  const handleSavePreset = useCallback(
+    async (name: string, includeMainPrompt: boolean) => {
+      if (!selectedRef) return;
+      try {
+        const created = await createNativeCreatePreset({
+          source: selectedRef.source,
+          path: selectedRef.path,
+          name,
+          include_main_prompt: includeMainPrompt,
+          values: buildPresetSnapshotValues(includeMainPrompt),
+          fixed_prompts: fixedPrompts,
+        });
+        setPresets((prev) => [created, ...prev]);
+        setSelectedPresetId(created.id);
+        onToast(`已保存预设「${created.name}」`, 'success');
+      } catch (cause) {
+        onToast(apiMessage(cause), 'error');
+      }
+    },
+    [selectedRef, buildPresetSnapshotValues, fixedPrompts, onToast],
+  );
+
+  const handleUpdatePreset = useCallback(
+    async (preset: NativeWorkflowPreset, includeMainPrompt: boolean) => {
+      if (!selectedRef) return;
+      try {
+        const updated = await updateNativeCreatePreset(preset.id, {
+          source: selectedRef.source,
+          path: selectedRef.path,
+          include_main_prompt: includeMainPrompt,
+          values: buildPresetSnapshotValues(includeMainPrompt),
+          fixed_prompts: fixedPrompts,
+        });
+        setPresets((prev) => prev.map((p) => (p.id === updated.id ? updated : p)));
+        onToast(`已更新预设「${updated.name}」`, 'success');
+      } catch (cause) {
+        onToast(apiMessage(cause), 'error');
+      }
+    },
+    [selectedRef, buildPresetSnapshotValues, fixedPrompts, onToast],
+  );
+
+  const handleToggleStarPreset = useCallback(
+    async (preset: NativeWorkflowPreset, nextStarred: boolean) => {
+      if (!selectedRef) return;
+      try {
+        const updated = await updateNativeCreatePreset(preset.id, {
+          source: selectedRef.source,
+          path: selectedRef.path,
+          starred: nextStarred,
+        });
+        setPresets((prev) => prev.map((p) => (p.id === updated.id ? updated : p)));
+      } catch (cause) {
+        onToast(apiMessage(cause), 'error');
+      }
+    },
+    [selectedRef, onToast],
+  );
+
+  const handleClearPresetCover = useCallback(
+    async (preset: NativeWorkflowPreset) => {
+      if (!selectedRef) return;
+      try {
+        const updated = await updateNativeCreatePreset(preset.id, {
+          source: selectedRef.source,
+          path: selectedRef.path,
+          cover_asset_id: null,
+        });
+        setPresets((prev) => prev.map((p) => (p.id === updated.id ? updated : p)));
+        onToast('已清除预设封面', 'success');
+      } catch (cause) {
+        onToast(apiMessage(cause), 'error');
+      }
+    },
+    [selectedRef, onToast],
+  );
+
+  const handleConfirmDeletePreset = useCallback(async () => {
+    if (!deletingPreset || !selectedRef) return;
+    const target = deletingPreset;
+    setDeletingPreset(null);
     try {
-      const res = await uploadNativeCreateImageFile(file);
-      const val = res.subfolder ? `${res.subfolder}/${res.name}` : res.name;
-      setFormValues((prev) => ({ ...prev, [fieldKey]: val }));
-      setUploadedThumbs((prev) => ({ ...prev, [fieldKey]: URL.createObjectURL(file) }));
-      onToast(`已上传参考图：${res.name}`, 'success');
+      await deleteNativeCreatePreset(target.id, selectedRef.source, selectedRef.path);
+      setPresets((prev) => prev.filter((p) => p.id !== target.id));
+      if (selectedPresetId === target.id) setSelectedPresetId('');
+      onToast(`已删除预设「${target.name}」`, 'success');
     } catch (cause) {
       onToast(apiMessage(cause), 'error');
-    } finally {
-      setUploadingFieldKey('');
     }
-  }
+  }, [deletingPreset, selectedRef, selectedPresetId, onToast]);
 
-  async function handlePickStudioAsset(fieldKey: string, asset: GalleryAsset) {
-    if (!nativeOnlineReady) {
-      onToast('请先启动原生 ComfyUI 实例后再使用参考图', 'warning');
-      return;
-    }
-    setStudioPickFieldKey(null);
-    setUploadingFieldKey(fieldKey);
-    try {
-      const res = await uploadNativeCreateStudioAsset(asset.id);
-      const val = res.subfolder ? `${res.subfolder}/${res.name}` : res.name;
-      setFormValues((prev) => ({ ...prev, [fieldKey]: val }));
-      setUploadedThumbs((prev) => ({ ...prev, [fieldKey]: assetUrl(asset, true) }));
-      onToast(`已载入参考图：${res.name}`, 'success');
-    } catch (cause) {
-      onToast(apiMessage(cause), 'error');
-    } finally {
-      setUploadingFieldKey('');
-    }
-  }
+  // Image uploads & clipboard paste
+  const handleUploadImageFile = useCallback(
+    async (fieldKey: string, file: File) => {
+      if (!nativeOnlineReady) {
+        onToast('请先启动原生 ComfyUI 实例后再上传参考图', 'warning');
+        return;
+      }
+      setUploadingFieldKey(fieldKey);
+      try {
+        const res = await uploadNativeCreateImageFile(file);
+        const val = res.subfolder ? `${res.subfolder}/${res.name}` : res.name;
+        setFormValues((prev) => ({ ...prev, [fieldKey]: val }));
+        setUploadedThumbs((prev) => ({ ...prev, [fieldKey]: URL.createObjectURL(file) }));
+        onToast(`已上传参考图：${res.name}`, 'success');
+      } catch (cause) {
+        onToast(apiMessage(cause), 'error');
+      } finally {
+        setUploadingFieldKey('');
+      }
+    },
+    [nativeOnlineReady, onToast],
+  );
 
-  // Submit generation
-  async function handleSubmit() {
+  const handlePickStudioAsset = useCallback(
+    async (fieldKey: string, asset: GalleryAsset) => {
+      if (!nativeOnlineReady) {
+        onToast('请先启动原生 ComfyUI 实例后再使用参考图', 'warning');
+        return;
+      }
+      setUploadingFieldKey(fieldKey);
+      try {
+        const res = await uploadNativeCreateStudioAsset(asset.id);
+        const val = res.subfolder ? `${res.subfolder}/${res.name}` : res.name;
+        setFormValues((prev) => ({ ...prev, [fieldKey]: val }));
+        setUploadedThumbs((prev) => ({ ...prev, [fieldKey]: assetUrl(asset, true) }));
+        onToast(`已载入参考图：${res.name}`, 'success');
+      } catch (cause) {
+        onToast(apiMessage(cause), 'error');
+      } finally {
+        setUploadingFieldKey('');
+      }
+    },
+    [nativeOnlineReady, onToast],
+  );
+
+  const handleFormPaste = useCallback(
+    async (e: ClipboardEvent<HTMLDivElement>) => {
+      if (!imageFields.length || isCoveredByOtherModal(e.currentTarget)) return;
+      const files = extractClipboardFiles(e.clipboardData).filter((f) => f.type.startsWith('image/'));
+      if (!files.length) return;
+      e.preventDefault();
+      await handleUploadImageFile(imageFields[0].key, files[0]);
+    },
+    [imageFields, handleUploadImageFile],
+  );
+
+  // Submit generation (with Fixed Prompts auto-composition!)
+  const handleSubmit = useCallback(async () => {
     if (!selectedRef || !schema?.runnable || submitting) return;
     if (!nativeOnlineReady) {
       setSubmitError('原生 ComfyUI 尚未就绪，请先前往「原生 ComfyUI」启动实例。');
@@ -550,16 +881,30 @@ export function NativeCreatePage({
     setSubmitting(true);
     setSubmitError('');
     try {
+      const submitValues: Record<string, unknown> = { ...formValues };
+      if (positiveField && !promptIsJson) {
+        submitValues[positiveField.key] = composePrompt(
+          String(formValues[positiveField.key] ?? ''),
+          fixedPrompts.positive,
+        );
+      }
+      if (negativeField) {
+        submitValues[negativeField.key] = composePrompt(
+          String(formValues[negativeField.key] ?? ''),
+          fixedPrompts.negative,
+        );
+      }
+
       const res = await submitNativeCreate({
         source: selectedRef.source,
         path: selectedRef.path,
-        values: formValues,
+        values: submitValues,
         batch_count: batchCount,
         randomize_seed: randomizeSeed,
       });
       const title = schema.display_name || nativeWorkflowTitle({ path: selectedRef.path, display_name: null });
       const now = Date.now();
-      const createdRuns: SessionRun[] = res.items.map((item, idx) => ({
+      const createdRuns: NativeSessionRun[] = res.items.map((item, idx) => ({
         id: `${item.prompt_id}-${idx}`,
         promptId: item.prompt_id,
         workflowTitle: title,
@@ -576,7 +921,7 @@ export function NativeCreatePage({
       if (res.items[0]?.used_seed != null) {
         setLastUsedSeed(res.items[0].used_seed);
       }
-      setRuns((prev) => [...createdRuns, ...prev].slice(0, 30));
+      setRuns((prev) => [...createdRuns, ...prev].slice(0, 40));
       onToast(
         res.items.length > 1
           ? `已提交 ${res.items.length} 张出图任务至原生 ComfyUI`
@@ -590,9 +935,22 @@ export function NativeCreatePage({
     } finally {
       setSubmitting(false);
     }
-  }
+  }, [
+    selectedRef,
+    schema,
+    submitting,
+    nativeOnlineReady,
+    formValues,
+    positiveField,
+    negativeField,
+    promptIsJson,
+    fixedPrompts,
+    batchCount,
+    randomizeSeed,
+    onToast,
+  ]);
 
-  async function handleInterrupt() {
+  const handleInterrupt = useCallback(async () => {
     if (interrupting) return;
     setInterrupting(true);
     try {
@@ -603,11 +961,14 @@ export function NativeCreatePage({
     } finally {
       setInterrupting(false);
     }
-  }
+  }, [interrupting, onToast]);
 
   // Poll active runs
   const activePromptIds = useMemo(
-    () => runs.filter((r) => r.state === 'queued' || r.state === 'running' || r.state === 'unknown').map((r) => r.promptId),
+    () =>
+      runs
+        .filter((r) => r.state === 'queued' || r.state === 'running' || r.state === 'unknown')
+        .map((r) => r.promptId),
     [runs],
   );
   const activePromptIdsKey = activePromptIds.join(',');
@@ -648,53 +1009,62 @@ export function NativeCreatePage({
     };
   }, [activePromptIdsKey]);
 
-  // Reverse an output directly
-  async function reverseOutput(output: NativeCreateOutputItem) {
-    try {
-      const resp = await fetch(output.view_url, { credentials: 'include' });
-      if (!resp.ok) throw new Error(`读取输出失败（HTTP ${resp.status}）`);
-      const blob = await resp.blob();
-      const file = new File([blob], output.filename, { type: blob.type || 'image/png' });
-      setActiveReverseJob(null);
-      setActiveReverseSource({ kind: 'file', file, label: `快捷出图 · ${output.filename}`, token: `${Date.now()}` });
-      setReverseOpen(true);
-    } catch (cause) {
-      onToast(apiMessage(cause), 'error');
-    }
-  }
-
-  // Reuse run parameters
-  function reuseRun(run: SessionRun) {
-    if (selectedRef?.source !== run.workflowSource || selectedRef?.path !== run.workflowPath) {
-      setSelectedRef({ source: run.workflowSource, path: run.workflowPath });
-    }
-    setFormValues((prev) => ({ ...prev, ...run.resolvedValues }));
-    if (typeof run.resolvedValues.positive_prompt === 'string') {
-      setScratch((prev) => ({ ...prev, positive: String(run.resolvedValues.positive_prompt) }));
-    }
-    if (typeof run.resolvedValues.negative_prompt === 'string') {
-      setScratch((prev) => ({ ...prev, negative: String(run.resolvedValues.negative_prompt) }));
-    }
-    if (run.usedSeed != null) {
-      setRandomizeSeed(false);
-      setLastUsedSeed(run.usedSeed);
-    }
-    onToast('已回填本次生成的参数与随机种子', 'success');
-  }
-
-  // Group non-prompt fields cleanly
-  const imageFields = useMemo(() => (schema?.fields || []).filter((f) => f.section === 'image'), [schema]);
-  const widthField = useMemo(() => (schema?.fields || []).find((f) => f.key === 'width') || null, [schema]);
-  const heightField = useMemo(() => (schema?.fields || []).find((f) => f.key === 'height') || null, [schema]);
-  const seedField = useMemo(() => (schema?.fields || []).find((f) => f.kind === 'seed') || null, [schema]);
-  const samplerFields = useMemo(
-    () => (schema?.fields || []).filter((f) => f.section === 'sampler' && f.kind !== 'seed'),
-    [schema],
+  // Output actions (reverse, use-as-reference, reuse params)
+  const reverseOutput = useCallback(
+    async (output: NativeCreateOutputItem) => {
+      try {
+        const resp = await fetch(output.view_url, { credentials: 'include' });
+        if (!resp.ok) throw new Error(`读取输出失败（HTTP ${resp.status}）`);
+        const blob = await resp.blob();
+        const file = new File([blob], output.filename, { type: blob.type || 'image/png' });
+        setActiveReverseJob(null);
+        setActiveReverseSource({ kind: 'file', file, label: `原生出图 · ${output.filename}`, token: `${Date.now()}` });
+        setReverseOpen(true);
+      } catch (cause) {
+        onToast(apiMessage(cause), 'error');
+      }
+    },
+    [onToast],
   );
-  const loraFields = useMemo(() => (schema?.fields || []).filter((f) => f.section === 'lora'), [schema]);
-  const customFields = useMemo(() => (schema?.fields || []).filter((f) => f.section === 'custom'), [schema]);
 
-  // Synthesize GpuWorkflow context for LLM Prompt Assistant so llm_prompt_notes is passed automatically
+  const useOutputAsReference = useCallback(
+    async (output: NativeCreateOutputItem) => {
+      if (!imageFields.length) return;
+      try {
+        const resp = await fetch(output.view_url, { credentials: 'include' });
+        if (!resp.ok) throw new Error(`读取输出失败（HTTP ${resp.status}）`);
+        const blob = await resp.blob();
+        const file = new File([blob], output.filename, { type: blob.type || 'image/png' });
+        await handleUploadImageFile(imageFields[0].key, file);
+      } catch (cause) {
+        onToast(apiMessage(cause), 'error');
+      }
+    },
+    [imageFields, handleUploadImageFile, onToast],
+  );
+
+  const reuseRun = useCallback(
+    (run: NativeSessionRun) => {
+      if (selectedRef?.source !== run.workflowSource || selectedRef?.path !== run.workflowPath) {
+        setSelectedRef({ source: run.workflowSource, path: run.workflowPath });
+      }
+      setFormValues((prev) => ({ ...prev, ...run.resolvedValues }));
+      if (typeof run.resolvedValues.positive_prompt === 'string') {
+        setScratch((prev) => ({ ...prev, positive: String(run.resolvedValues.positive_prompt) }));
+      }
+      if (typeof run.resolvedValues.negative_prompt === 'string') {
+        setScratch((prev) => ({ ...prev, negative: String(run.resolvedValues.negative_prompt) }));
+      }
+      if (run.usedSeed != null) {
+        setRandomizeSeed(false);
+        setLastUsedSeed(run.usedSeed);
+      }
+      onToast('已回填本次生成的参数与随机种子', 'success');
+    },
+    [selectedRef, onToast],
+  );
+
+  // LLM workflow context
   const llmWorkflowContext = useMemo<GpuWorkflow | null>(() => {
     if (!schema || !selectedRef) return null;
     return {
@@ -710,422 +1080,519 @@ export function NativeCreatePage({
     };
   }, [schema, selectedRef]);
 
-  const selectedTitle = selectedWorkflowItem
-    ? nativeWorkflowTitle(selectedWorkflowItem)
-    : selectedRef
-      ? nativeWorkflowTitle({ path: selectedRef.path, display_name: schema?.display_name })
-      : '请选择原生工作流';
-  const selectedCover = (selectedWorkflowItem?.cover_asset_id || schema?.cover_asset_id)
-    ? galleryById.get((selectedWorkflowItem?.cover_asset_id || schema?.cover_asset_id)!)
-    : undefined;
-  const selectedCategory = selectedWorkflowItem?.category || schema?.category || null;
+  const activeFixedCount =
+    (isFixedPromptActive(fixedPrompts.positive) ? 1 : 0)
+    + (isFixedPromptActive(fixedPrompts.negative) ? 1 : 0);
 
-  function renderGenericField(f: NativeFormField) {
-    const val = formValues[f.key] ?? f.default ?? '';
-    if (f.kind === 'bool') {
-      return (
-        <label key={f.key} style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: '0.84rem', cursor: 'pointer' }}>
-          <input
-            type="checkbox"
-            checked={Boolean(val)}
-            onChange={(e) => setFormValues((prev) => ({ ...prev, [f.key]: e.target.checked }))}
-          />
-          {f.label}
-        </label>
-      );
-    }
-    if (f.kind === 'select' && f.options?.length) {
-      return (
-        <label key={f.key} className="field">
-          <span>{f.label}</span>
-          <select
-            value={String(val)}
-            onChange={(e) => setFormValues((prev) => ({ ...prev, [f.key]: e.target.value }))}
-          >
-            {f.options.map((opt) => (
-              <option key={opt} value={opt}>{opt}</option>
-            ))}
-          </select>
-        </label>
-      );
-    }
-    if (f.kind === 'textarea') {
-      return (
-        <label key={f.key} className="field" style={{ gridColumn: '1 / -1' }}>
-          <span>{f.label}</span>
-          <textarea
-            rows={2}
-            value={String(val)}
-            onChange={(e) => setFormValues((prev) => ({ ...prev, [f.key]: e.target.value }))}
-          />
-        </label>
-      );
-    }
-    if (f.kind === 'int' || f.kind === 'float') {
-      return (
-        <label key={f.key} className="field">
-          <span>{f.label}</span>
-          <input
-            type="number"
-            min={f.min}
-            max={f.max}
-            step={f.step ?? (f.kind === 'float' ? 0.1 : 1)}
-            value={val === '' ? '' : Number(val)}
-            onChange={(e) =>
-              setFormValues((prev) => ({
-                ...prev,
-                [f.key]: e.target.value === '' ? '' : Number(e.target.value),
-              }))
-            }
-          />
-        </label>
-      );
-    }
-    return (
-      <label key={f.key} className="field">
-        <span>{f.label}</span>
-        <input
-          type="text"
-          value={String(val)}
-          onChange={(e) => setFormValues((prev) => ({ ...prev, [f.key]: e.target.value }))}
-        />
-      </label>
-    );
-  }
+  const submitButton = (
+    <div className="actions" style={{ gap: 8 }}>
+      {activePromptIds.length > 0 && (
+        <button
+          type="button"
+          className="button danger small"
+          disabled={interrupting}
+          onClick={() => void handleInterrupt()}
+        >
+          <Square size={13} aria-hidden />
+          {interrupting ? '中断中…' : '中断'}
+        </button>
+      )}
+      <button
+        type="button"
+        className="button"
+        disabled={submitting || !schema?.runnable || !nativeOnlineReady}
+        onClick={() => void handleSubmit()}
+      >
+        {submitting ? (
+          <>
+            <Loader2 size={15} className={styles.spin} aria-hidden />
+            提交中…
+          </>
+        ) : (
+          <>
+            <Play size={15} aria-hidden />
+            {batchCount > 1 ? `立即生成 ${batchCount} 张` : '立即生成'}
+          </>
+        )}
+      </button>
+    </div>
+  );
 
   return (
-    <div className={createStyles.layout}>
-      {/* ─────────────── LEFT COLUMN: WORKFLOW + PROMPT + FORM ─────────────── */}
-      <div className={createStyles.leftCol}>
-        {/* Workflow Selector & Live Runtime Bar */}
-        <section className={styles.card}>
-          <div className={createStyles.wfBar}>
-            <button
-              type="button"
-              className={createStyles.wfPickTrigger}
-              onClick={() => setWfPickerOpen(true)}
-            >
-              <div className={`${orgStyles.coverBox} ${orgStyles.coverBoxLg}`}>
-                {selectedCover ? (
-                  <img src={assetUrl(selectedCover, true)} alt="" />
-                ) : (
-                  <div
-                    className={orgStyles.coverFallback}
-                    data-tone={nativeCoverTone(selectedCategory, selectedRef?.path)}
+    <div className={styles.createColumns}>
+      {/* ─────────────── LEFT COLUMN: MAIN-GRADE FORM WORKBENCH ─────────────── */}
+      <div className={styles.createForm} onPaste={(e) => void handleFormPaste(e)}>
+        <section className={`${styles.stack} ${styles.createFields}`} aria-label={desktop ? '创作参数' : undefined}>
+          {/* 1. 运行状态紧凑摘要栏 */}
+          <section className={styles.card} aria-label="运行状态">
+            <div className={styles.runtimeSummaryBar}>
+              <div className={styles.runtimeSummaryText}>
+                <span className={styles.runtimeBadge} data-mode={nativeOnlineReady ? 'colab' : 'mock'}>
+                  {nativeOnlineReady ? (
+                    <Wifi size={13} aria-hidden />
+                  ) : nativeStarting ? (
+                    <Loader2 size={13} className={styles.spin} aria-hidden />
+                  ) : (
+                    <WifiOff size={13} aria-hidden />
+                  )}
+                  {nativeOnlineReady ? '原生就绪' : nativeStarting ? '启动中' : '未启动'}
+                </span>
+                <span className="small muted">
+                  {nativeOnlineReady
+                    ? `${activeNativeInstance?.gpu_reported || 'Colab GPU'} · 直连原生 ComfyUI`
+                    : nativeStarting
+                      ? '正在准备原生 ComfyUI 运行环境…'
+                      : schema?.object_info_source === 'cache'
+                        ? '离线编辑中（已启用缓存节点选项）· 出图前需先启动原生 ComfyUI'
+                        : '离线编辑中 · 出图前请先启动原生 ComfyUI 实例'}
+                </span>
+              </div>
+              <div className={styles.runtimeSummaryActions}>
+                <button type="button" className="button secondary small" onClick={onOpenNative}>
+                  {nativeOnlineReady ? '打开画布' : nativeStarting ? '查看进度' : '启动原生'}
+                </button>
+                <button
+                  type="button"
+                  className="button ghost small"
+                  title="刷新工作流列表与参数结构"
+                  onClick={() => {
+                    void loadOverview(true);
+                    if (selectedRef) void fetchSchema(selectedRef);
+                  }}
+                >
+                  <RefreshCw size={13} className={loadingSchema ? styles.spin : undefined} aria-hidden />
+                </button>
+              </div>
+            </div>
+          </section>
+
+          {/* 2. 工作流 + 快捷切换条 + 参数预设 */}
+          <Card
+            icon={<Layers size={17} strokeWidth={1.6} aria-hidden />}
+            title="工作流"
+            aside={
+              <div className="actions" style={{ gap: 6 }}>
+                {schema?.runnable && selectedRef && (
+                  <button
+                    type="button"
+                    className="button secondary small"
+                    title="自定义暴露到表单的节点参数（含模型/LoRA 切换）"
+                    onClick={() => setCustomizerOpen(true)}
                   >
-                    {nativeCoverInitial(selectedTitle, selectedCategory)}
-                  </div>
+                    <SlidersHorizontal size={13} aria-hidden />
+                    字段
+                  </button>
                 )}
-              </div>
-              <div className={createStyles.wfPickText}>
-                <span className={createStyles.wfPickTitle}>{selectedTitle}</span>
-                <span className={createStyles.wfPickMeta}>
-                  {selectedRef
-                    ? `${selectedRef.source === 'warmup' ? '预热 API' : '画布目录'} · ${selectedRef.path}`
-                    : loadingOverview
-                      ? '正在加载工作流…'
-                      : '点击选择原生工作流'}
-                </span>
-              </div>
-              <ChevronDown size={16} className="muted" aria-hidden />
-            </button>
-
-            <div className="actions" style={{ gap: 6, flexWrap: 'wrap' }}>
-              {nativeOnlineReady ? (
-                <span className="pill" title="当前原生 ComfyUI 实例在线就绪">
-                  <Wifi size={12} aria-hidden />
-                  {activeNativeInstance?.gpu_reported || '原生就绪'}
-                </span>
-              ) : nativeStarting ? (
-                <button type="button" className="button secondary small" onClick={onOpenNative}>
-                  <Loader2 size={13} className={styles.spin} aria-hidden />原生启动中…
-                </button>
-              ) : (
-                <button type="button" className="button secondary small" onClick={onOpenNative}>
-                  <WifiOff size={13} aria-hidden />去启动原生 ComfyUI
-                </button>
-              )}
-
-              {schema?.runnable && selectedRef && (
                 <button
                   type="button"
                   className="button secondary small"
-                  title="自定义此工作流暴露到表单中的节点参数"
-                  onClick={() => setCustomizerOpen(true)}
+                  onClick={() => setWfPickerOpen(true)}
                 >
-                  <SlidersHorizontal size={13} aria-hidden />字段
-                </button>
-              )}
-
-              <button
-                type="button"
-                className="button ghost small"
-                title="刷新工作流列表与参数结构"
-                onClick={() => {
-                  void loadOverview(true);
-                  if (selectedRef) void fetchSchema(selectedRef);
-                }}
-              >
-                <RefreshCw size={13} className={loadingSchema ? styles.spin : undefined} aria-hidden />
-              </button>
-            </div>
-          </div>
-
-          {schema && !schema.runnable && (
-            <div className="status" style={{ marginTop: 10, display: 'grid', gap: 8 }}>
-              <span className="small">{schema.reason}</span>
-              <div className="actions" style={{ gap: 6 }}>
-                <button type="button" className="button small" onClick={onOpenNative}>
-                  <ExternalLink size={13} aria-hidden />打开原生画布导出 API
-                </button>
-                <button type="button" className="button secondary small" onClick={onOpenWorkflows}>
-                  前往「资产 → 工作流」导入 API JSON / PNG
+                  切换工作流
+                  <ChevronRight size={14} aria-hidden />
                 </button>
               </div>
-            </div>
-          )}
+            }
+          >
+            <button
+              type="button"
+              className={styles.wfCard}
+              onClick={() => setWfPickerOpen(true)}
+            >
+              <span className={styles.wfThumb} style={{ padding: 0, overflow: 'hidden' }}>
+                {selectedCover ? (
+                  <img
+                    src={assetUrl(selectedCover, true)}
+                    alt=""
+                    style={{ width: '100%', height: '100%', objectFit: 'cover', display: 'block' }}
+                  />
+                ) : (
+                  <span
+                    className={orgStyles.coverFallback}
+                    data-tone={nativeCoverTone(selectedCategory, selectedRef?.path)}
+                    style={{ width: '100%', height: '100%', display: 'grid', placeItems: 'center' }}
+                  >
+                    {nativeCoverInitial(selectedTitle, selectedCategory)}
+                  </span>
+                )}
+              </span>
+              <span className={styles.wfBody} style={{ flex: 1 }}>
+                <span className={styles.wfName}>
+                  <strong>{selectedTitle}</strong>
+                  {selectedCategory && <span className={orgStyles.miniBadge}>{selectedCategory}</span>}
+                  {selectedRef && (
+                    <span className="pill">
+                      {selectedRef.source === 'warmup' ? 'API' : schema?.runnable ? 'API' : '画布 UI'}
+                    </span>
+                  )}
+                </span>
+                <small className="muted">
+                  {selectedSubtitle || (loadingOverview ? '正在加载工作流…' : '点击选择原生 ComfyUI 工作流')}
+                </small>
+              </span>
+            </button>
 
-          {schemaError && <p className="status error" style={{ marginTop: 10 }}>{schemaError}</p>}
-        </section>
+            {quickSwitchWorkflows.length > 1 && (
+              <div className={orgStyles.quickStrip} aria-label="常用工作流快捷切换">
+                {quickSwitchWorkflows.map((wf) => {
+                  const key = `${wf.source}:${wf.path}`;
+                  const active = selectedRef?.source === wf.source && selectedRef?.path === wf.path;
+                  const title = nativeWorkflowTitle(wf);
+                  const cover = wf.cover_asset_id ? galleryById.get(wf.cover_asset_id) : undefined;
+                  return (
+                    <button
+                      key={key}
+                      type="button"
+                      className={orgStyles.quickPill}
+                      data-active={active}
+                      title={`${title}（${wf.source === 'warmup' ? '预热 API' : '画布目录'}）`}
+                      onClick={() => {
+                        if (wf.source === 'warmup' || wf.source === 'comfy') {
+                          setSelectedRef({ source: wf.source, path: wf.path });
+                        }
+                      }}
+                    >
+                      <span className={orgStyles.quickPillThumb}>
+                        {cover ? (
+                          <img src={assetUrl(cover, true)} alt="" loading="lazy" decoding="async" />
+                        ) : (
+                          <span
+                            className={orgStyles.coverFallback}
+                            data-tone={nativeCoverTone(wf.category, wf.path)}
+                          >
+                            {nativeCoverInitial(title, wf.category)}
+                          </span>
+                        )}
+                      </span>
+                      {wf.favorite && <Star size={11} fill="#eab308" color="#eab308" aria-hidden style={{ flex: 'none' }} />}
+                      <span className={orgStyles.quickPillText}>{title}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
 
-        {/* Prompt Composer + Integrated 5-Tool Bar */}
-        <Card
-          icon={<Sparkles size={16} strokeWidth={1.6} aria-hidden />}
-          title="提示词与创作助手"
-          aside={
-            <div className="actions" style={{ gap: 6, flexWrap: 'wrap' }}>
-              <Segmented<'positive' | 'negative'>
-                ariaLabel="默认写入槽位"
-                value={targetField}
-                onChange={setTargetField}
-                options={[
-                  { value: 'positive', label: '正向' },
-                  { value: 'negative', label: '负向' },
-                ]}
-              />
-              <Segmented<PromptDialect>
-                ariaLabel="提示词风格"
-                value={scratch.dialect}
-                onChange={(dialect) => setScratch((prev) => ({ ...prev, dialect }))}
-                options={[
-                  { value: 'anima', label: 'Booru' },
-                  { value: 'natural', label: '自然语言' },
-                ]}
-              />
-            </div>
-          }
-        >
-          <div className={styles.stack} style={{ gap: 10 }}>
-            <div className={createStyles.promptToolRow}>
-              <button
-                type="button"
-                className={createStyles.toolChip}
-                onClick={() => { setActiveReverseJob(null); setActiveReverseSource(null); setReverseOpen(true); }}
-              >
-                <ScanText size={13} aria-hidden />图像反推
-              </button>
-              <button
-                type="button"
-                className={createStyles.toolChip}
-                onClick={() => { setActiveLlmAsset(null); setLlmOpen(true); }}
-              >
-                <Bot size={13} aria-hidden />AI 提示词助手
-              </button>
-              <button type="button" className={createStyles.toolChip} onClick={() => setPromptLibTab('prompts')}>
-                <BookOpen size={13} aria-hidden />词库 / Wildcard
-              </button>
-              <button type="button" className={createStyles.toolChip} onClick={() => setDanbooruOpen(true)}>
-                <Palette size={13} aria-hidden />Danbooru 灵感
-              </button>
-              <button type="button" className={createStyles.toolChip} onClick={() => setPoseWearOpen(true)}>
-                <Layers size={13} aria-hidden />姿势与服装
-              </button>
-            </div>
-
-            <div className="field">
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4 }}>
-                <label htmlFor="native-create-pos">
-                  <strong>{positiveField ? positiveField.label : '正向提示词（草稿）'}</strong>
-                  {targetField === 'positive' && <span className="pill" style={{ marginLeft: 6 }}>写入目标</span>}
-                </label>
-                <div className="actions" style={{ gap: 4 }}>
+            {schema && !schema.runnable && (
+              <div className="status" style={{ display: 'grid', gap: 8 }}>
+                <span className="small">{schema.reason}</span>
+                <div className="actions" style={{ gap: 6, flexWrap: 'wrap' }}>
+                  {schema.paired_api_workflow && (
+                    <button
+                      type="button"
+                      className="button small"
+                      onClick={() => setSelectedRef(schema.paired_api_workflow!)}
+                    >
+                      <Sparkles size={13} aria-hidden />
+                      一键切换到对应 API 版本
+                    </button>
+                  )}
                   <button
                     type="button"
-                    className="button ghost small"
-                    disabled={!currentPositive.trim()}
-                    onClick={() => void copyPrompt('positive')}
+                    className={`button small ${schema.paired_api_workflow ? 'secondary' : ''}`}
+                    onClick={onOpenNative}
                   >
-                    {copiedField === 'positive' ? <Check size={12} aria-hidden /> : <Copy size={12} aria-hidden />}
-                    {copiedField === 'positive' ? '已复制' : '复制'}
+                    <ExternalLink size={13} aria-hidden />
+                    打开画布导出 API
                   </button>
-                  <button
-                    type="button"
-                    className="button ghost small"
-                    disabled={!currentPositive.trim()}
-                    onClick={() => void handleSaveFavorite(currentPositive, '')}
-                  >
-                    收藏
-                  </button>
-                  <button
-                    type="button"
-                    className="button ghost small"
-                    disabled={!currentPositive}
-                    onClick={() => setPositiveText('')}
-                  >
-                    <Trash2 size={12} aria-hidden />
+                  <button type="button" className="button secondary small" onClick={onOpenWorkflows}>
+                    前往「资产 → 工作流」导入 API JSON / PNG
                   </button>
                 </div>
               </div>
-              <textarea
-                id="native-create-pos"
-                rows={5}
-                value={currentPositive}
-                onChange={(e) => setPositiveText(e.target.value)}
-                placeholder="输入正向提示词，或使用上方图像反推、AI 助手、词库、Danbooru、姿势服装图鉴一键写入…"
+            )}
+
+            {schemaError && <p className="status error">{schemaError}</p>}
+
+            {schema?.runnable && (
+              <NativePresetPanel
+                presets={presets}
+                values={formValues}
+                fixedPrompts={fixedPrompts}
+                gallery={gallery}
+                disabled={loadingSchema}
+                selectedPresetId={selectedPresetId}
+                onSelectPresetId={setSelectedPresetId}
+                onApplyPreset={handleApplyPreset}
+                onSavePreset={(name, inc) => void handleSavePreset(name, inc)}
+                onUpdatePreset={(p, inc) => void handleUpdatePreset(p, inc)}
+                onToggleStarPreset={(p, next) => void handleToggleStarPreset(p, next)}
+                onClearPresetCover={(p) => void handleClearPresetCover(p)}
+                onRequestDeletePreset={(p) => setDeletingPreset(p)}
               />
-            </div>
+            )}
+          </Card>
+
+          {/* 3. 提示词（完整复用 main 的补全输入框 + 标签胶囊 + 固定提示词 + 紧凑工具栏） */}
+          <Card
+            icon={<Pencil size={17} strokeWidth={1.6} aria-hidden />}
+            title={promptIsJson ? '提示词 · 结构化 JSON' : '提示词'}
+            aside={
+              <div className={promptLibStyles.promptToolbar}>
+                {!promptIsJson && (
+                  <>
+                    <button
+                      className={promptLibStyles.promptActionBtn}
+                      type="button"
+                      onClick={() => setPromptModal({ kind: 'library', target: 'positive' })}
+                    >
+                      <BookOpen size={14} aria-hidden />
+                      词库 / 卡片
+                    </button>
+                    <button
+                      className={promptLibStyles.promptActionBtn}
+                      type="button"
+                      onClick={() => setPromptModal({ kind: 'posewear', target: 'positive' })}
+                    >
+                      <Puzzle size={14} aria-hidden />
+                      搭配 / 盲盒
+                    </button>
+                    <button
+                      className={promptLibStyles.promptActionBtn}
+                      type="button"
+                      onClick={() => setPromptModal({ kind: 'danbooru', target: 'positive' })}
+                    >
+                      <Sparkles size={14} aria-hidden />
+                      Danbooru
+                    </button>
+                    <button
+                      type="button"
+                      className={createStyles.dialectBtn}
+                      title="点击切换提示词补全风格（Booru 标签 / 自然语言）"
+                      onClick={() =>
+                        setScratch((prev) => ({
+                          ...prev,
+                          dialect: effectiveDialect === 'anima' ? 'natural' : 'anima',
+                        }))
+                      }
+                    >
+                      {effectiveDialect === 'anima' ? 'Booru' : '自然语言'}
+                    </button>
+                  </>
+                )}
+                <button
+                  className="button secondary small"
+                  type="button"
+                  onClick={() => {
+                    setActiveLlmAsset(null);
+                    setLlmOpen(true);
+                  }}
+                >
+                  <Sparkles size={14} aria-hidden />
+                  AI 提示词助手
+                </button>
+                <button
+                  className="button secondary small"
+                  type="button"
+                  onClick={() => {
+                    setActiveReverseJob(null);
+                    setActiveReverseSource(null);
+                    setReverseOpen(true);
+                  }}
+                >
+                  <ScanText size={14} aria-hidden />
+                  图片反推
+                </button>
+              </div>
+            }
+          >
+            {promptIsJson ? (
+              <JsonPromptEditor
+                ariaLabel="提示词"
+                value={currentPositive}
+                schema={null}
+                defaultExample={positiveField?.default}
+                disabled={loadingSchema}
+                allowEmpty={isFixedPromptActive(fixedPrompts.positive)}
+                placeholder='{"summary": {"caption": "..."}}'
+                onChange={setPositiveText}
+                onSubmitShortcut={() => {
+                  if (schema?.runnable && nativeOnlineReady && !submitting) void handleSubmit();
+                }}
+              />
+            ) : (
+              <>
+                <PromptAutocompleteInput
+                  ariaLabel="正向提示词"
+                  value={currentPositive}
+                  disabled={loadingSchema}
+                  dialect={effectiveDialect}
+                  placeholder={
+                    loadingSchema
+                      ? '正在加载工作流参数…'
+                      : '描述想要的画面（支持中英补全、@画师、__卡片__ 动态抽卡，Ctrl+Enter 直接生成）…'
+                  }
+                  rows={3}
+                  onChange={setPositiveText}
+                  onSubmitShortcut={() => {
+                    if (schema?.runnable && nativeOnlineReady && !submitting) void handleSubmit();
+                  }}
+                />
+                <TagCapsuleEditor
+                  value={currentPositive}
+                  onChange={setPositiveText}
+                  disabled={loadingSchema}
+                  storageKey="native-positive"
+                  scopeKey={selectedRef ? `${selectedRef.source}:${selectedRef.path}` : 'draft'}
+                  defaultOpen
+                  onToast={onToast}
+                />
+              </>
+            )}
 
             {(negativeField || !schema?.runnable) && (
               <div className="field">
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4 }}>
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
                   <label htmlFor="native-create-neg">
-                    <strong>{negativeField ? negativeField.label : '负向提示词（草稿）'}</strong>
-                    {targetField === 'negative' && <span className="pill" style={{ marginLeft: 6 }}>写入目标</span>}
+                    {negativeField ? negativeField.label : '负向提示词（草稿）'}
                   </label>
-                  <div className="actions" style={{ gap: 4 }}>
-                    <button
-                      type="button"
-                      className="button ghost small"
-                      disabled={!currentNegative.trim()}
-                      onClick={() => void copyPrompt('negative')}
-                    >
-                      {copiedField === 'negative' ? <Check size={12} aria-hidden /> : <Copy size={12} aria-hidden />}
-                      {copiedField === 'negative' ? '已复制' : '复制'}
-                    </button>
-                    <button
-                      type="button"
-                      className="button ghost small"
-                      disabled={!currentNegative}
-                      onClick={() => setNegativeText('')}
-                    >
-                      <Trash2 size={12} aria-hidden />
-                    </button>
-                  </div>
+                  <button
+                    type="button"
+                    className={promptLibStyles.promptActionBtn}
+                    onClick={() => setPromptModal({ kind: 'library', target: 'negative' })}
+                  >
+                    <BookOpen size={13} aria-hidden />
+                    负面词库
+                  </button>
                 </div>
-                <textarea
+                <PromptAutocompleteInput
                   id="native-create-neg"
-                  rows={2}
+                  ariaLabel="负向提示词"
                   value={currentNegative}
-                  onChange={(e) => setNegativeText(e.target.value)}
-                  placeholder="可选：负向提示词（lowres, bad anatomy, ...）"
+                  disabled={loadingSchema}
+                  dialect={effectiveDialect}
+                  placeholder="不希望画面中出现的元素（选填），例如：lowres, blurry, extra fingers..."
+                  rows={2}
+                  onChange={setNegativeText}
+                  onSubmitShortcut={() => {
+                    if (schema?.runnable && nativeOnlineReady && !submitting) void handleSubmit();
+                  }}
+                />
+                <TagCapsuleEditor
+                  value={currentNegative}
+                  onChange={setNegativeText}
+                  disabled={loadingSchema}
+                  storageKey="native-negative"
+                  scopeKey={selectedRef ? `${selectedRef.source}:${selectedRef.path}` : 'draft'}
+                  compact
+                  onToast={onToast}
                 />
               </div>
             )}
-          </div>
-        </Card>
 
-        {/* Dynamic Parameter Form (when runnable API workflow is loaded) */}
-        {schema?.runnable && (
-          <section className={styles.card}>
-            <div className={styles.stack} style={{ gap: 12 }}>
-              {/* Reference Images */}
-              {imageFields.length > 0 && (
-                <div className={styles.stack} style={{ gap: 8 }}>
-                  <strong style={{ fontSize: '0.84rem' }}>参考图片</strong>
-                  {imageFields.map((f) => {
-                    const currentVal = String(formValues[f.key] ?? f.default ?? '');
-                    const thumb = uploadedThumbs[f.key];
-                    const busy = uploadingFieldKey === f.key;
-                    return (
-                      <div key={f.key} className={createStyles.imageInputCard}>
-                        <div className={createStyles.imageThumb}>
-                          {thumb ? <img src={thumb} alt="" /> : <ImageIcon size={20} className="muted" aria-hidden />}
-                        </div>
-                        <div style={{ flex: '1 1 160px', minWidth: 0 }}>
-                          <strong style={{ fontSize: '0.84rem', display: 'block' }}>{f.label}</strong>
-                          <span className="muted small" style={{ wordBreak: 'break-all' }}>
-                            {currentVal || '未选择参考图'}
-                          </span>
-                        </div>
-                        <div className="actions" style={{ gap: 6 }}>
-                          <label className="button secondary small" style={{ cursor: busy ? 'wait' : 'pointer' }}>
-                            {busy ? <Loader2 size={13} className={styles.spin} aria-hidden /> : <ImagePlus size={13} aria-hidden />}
-                            上传图片
-                            <input
-                              type="file"
-                              hidden
-                              accept="image/png,image/jpeg,image/webp"
-                              disabled={busy}
-                              onChange={(e) => {
-                                const file = e.target.files?.[0];
-                                e.target.value = '';
-                                if (file) void handleUploadImageFile(f.key, file);
-                              }}
-                            />
-                          </label>
-                          {gallery.length > 0 && (
-                            <button
-                              type="button"
-                              className="button secondary small"
-                              disabled={busy}
-                              onClick={() => setStudioPickFieldKey(studioPickFieldKey === f.key ? null : f.key)}
-                            >
-                              从作品库选
-                            </button>
-                          )}
-                        </div>
-                        {studioPickFieldKey === f.key && (
-                          <div className={orgStyles.coverPickerGrid} style={{ width: '100%' }}>
-                            {gallery.filter((g) => (g.mime || '').startsWith('image/')).slice(0, 30).map((asset) => (
-                              <button
-                                key={asset.id}
-                                type="button"
-                                className={orgStyles.coverPickThumb}
-                                title={asset.filename || asset.id}
-                                onClick={() => void handlePickStudioAsset(f.key, asset)}
-                              >
-                                <img src={assetUrl(asset, true)} alt="" loading="lazy" />
-                              </button>
-                            ))}
-                          </div>
-                        )}
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
+            {schema?.runnable && (
+              <FixedPromptPanel
+                config={fixedPrompts}
+                onChange={handleFixedPromptsChange}
+                scopeKey={selectedRef ? `${selectedRef.source}:${selectedRef.path}` : 'native'}
+                disabled={loadingSchema}
+                syncing={fixedSyncing}
+                mainPrompt={currentPositive}
+                negativePrompt={currentNegative}
+                hasNegative={Boolean(negativeField)}
+                triggerWords={[]}
+                onSubmitShortcut={() => {
+                  if (schema?.runnable && nativeOnlineReady && !submitting) void handleSubmit();
+                }}
+                onToast={onToast}
+              />
+            )}
+          </Card>
 
-              {/* Resolution */}
-              {(widthField || heightField) && (
-                <div className={styles.stack} style={{ gap: 6 }}>
-                  <div className={createStyles.ratioPills}>
-                    {ASPECT_PRESETS.map((p) => {
-                      const active = Number(formValues.width) === p.w && Number(formValues.height) === p.h;
-                      return (
-                        <button
-                          key={p.label}
-                          type="button"
-                          className={createStyles.ratioPill}
-                          data-active={active}
-                          onClick={() => setFormValues((prev) => ({ ...prev, width: p.w, height: p.h }))}
-                        >
-                          {p.label} ({p.w}×{p.h})
-                        </button>
-                      );
-                    })}
-                  </div>
-                  <div className={createStyles.sizeRow}>
+          {/* 4. 参考图片（LoadImage 节点） */}
+          {schema?.runnable && imageFields.length > 0 && (
+            <Card
+              icon={<ImageIcon size={17} strokeWidth={1.6} aria-hidden />}
+              title="参考图片"
+              aside={<span className="muted small">拖拽或 Ctrl+V 粘贴</span>}
+            >
+              <NativeImageFieldsForm
+                fields={imageFields}
+                values={formValues}
+                uploadedThumbs={uploadedThumbs}
+                uploadingFieldKey={uploadingFieldKey}
+                gallery={gallery}
+                nativeOnlineReady={nativeOnlineReady}
+                onUploadFile={(key, file) => void handleUploadImageFile(key, file)}
+                onPickStudioAsset={(key, asset) => void handlePickStudioAsset(key, asset)}
+                onClearField={(key) => {
+                  const def = imageFields.find((f) => f.key === key)?.default ?? '';
+                  setFormValues((prev) => ({ ...prev, [key]: def }));
+                  setUploadedThumbs((prev) => {
+                    const next = { ...prev };
+                    delete next[key];
+                    return next;
+                  });
+                }}
+              />
+            </Card>
+          )}
+
+          {/* 5. 画面尺寸（完全对齐 main 的 3×2 比例图示格 + 自定义输入） */}
+          {schema?.runnable && (widthField || heightField) && (
+            <Card
+              icon={<ImageIcon size={17} strokeWidth={1.6} aria-hidden />}
+              title="画面尺寸"
+              aside={<span className={styles.sizeBadge}>{curW} × {curH}</span>}
+            >
+              <div className={styles.ratioGrid} role="radiogroup" aria-label="常用画面比例">
+                {sizes.map((s) => {
+                  const active = !customSizeOpen && curW === s.w && curH === s.h;
+                  const maxDim = Math.max(s.rw, s.rh);
+                  const boxW = Math.round((s.rw / maxDim) * 20);
+                  const boxH = Math.round((s.rh / maxDim) * 20);
+                  return (
+                    <button
+                      key={s.label}
+                      type="button"
+                      role="radio"
+                      aria-checked={active}
+                      className={styles.ratioChip}
+                      data-active={active}
+                      onClick={() => {
+                        setCustomSizeOpen(false);
+                        setFormValues((prev) => ({ ...prev, width: s.w, height: s.h }));
+                      }}
+                    >
+                      <span className={styles.ratioShape} aria-hidden>
+                        <i style={{ width: boxW, height: boxH }} />
+                      </span>
+                      <strong>{s.label}</strong>
+                      <small>{s.w}×{s.h}</small>
+                    </button>
+                  );
+                })}
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={showCustomSize}
+                  className={styles.ratioChip}
+                  data-active={showCustomSize}
+                  onClick={() => setCustomSizeOpen((v) => !v)}
+                >
+                  <span className={styles.ratioShape} aria-hidden>
+                    <i className={styles.ratioDashed} style={{ width: 18, height: 18 }} />
+                  </span>
+                  <strong>自定义</strong>
+                  <small>{curW}×{curH}</small>
+                </button>
+              </div>
+
+              {showCustomSize && (
+                <>
+                  <div className={styles.customSize}>
                     {widthField && (
-                      <label className="field">
-                        <span>宽度</span>
+                      <label className={styles.sizeInput}>
+                        <span>宽</span>
                         <input
                           type="number"
-                          min={widthField.min ?? 64}
-                          max={widthField.max ?? 4096}
-                          step={widthField.step ?? 8}
-                          value={Number(formValues.width ?? widthField.default ?? 1024)}
-                          onChange={(e) => setFormValues((prev) => ({ ...prev, width: Number(e.target.value) }))}
+                          inputMode="numeric"
+                          min={minSide}
+                          max={maxSide}
+                          step={sizeStep}
+                          value={String(formValues.width ?? '')}
+                          onChange={(e) => patchFormValue('width', Number(e.target.value) || 0)}
                         />
+                        <em>px</em>
                       </label>
                     )}
                     {widthField && heightField && (
@@ -1133,12 +1600,11 @@ export function NativeCreatePage({
                         type="button"
                         className="button secondary small"
                         title="交换宽高"
-                        style={{ marginBottom: 2 }}
                         onClick={() =>
                           setFormValues((prev) => ({
                             ...prev,
-                            width: prev.height ?? heightField.default,
-                            height: prev.width ?? widthField.default,
+                            width: prev.height ?? defH,
+                            height: prev.width ?? defW,
                           }))
                         }
                       >
@@ -1146,244 +1612,176 @@ export function NativeCreatePage({
                       </button>
                     )}
                     {heightField && (
-                      <label className="field">
-                        <span>高度</span>
+                      <label className={styles.sizeInput}>
+                        <span>高</span>
                         <input
                           type="number"
-                          min={heightField.min ?? 64}
-                          max={heightField.max ?? 4096}
-                          step={heightField.step ?? 8}
-                          value={Number(formValues.height ?? heightField.default ?? 1024)}
-                          onChange={(e) => setFormValues((prev) => ({ ...prev, height: Number(e.target.value) }))}
+                          inputMode="numeric"
+                          min={minSide}
+                          max={maxSide}
+                          step={sizeStep}
+                          value={String(formValues.height ?? '')}
+                          onChange={(e) => patchFormValue('height', Number(e.target.value) || 0)}
                         />
+                        <em>px</em>
                       </label>
                     )}
                   </div>
-                </div>
+                  <p className="muted small" style={{ margin: 0 }}>
+                    建议取 {sizeStep} 的倍数，范围 {minSide}–{maxSide}。
+                  </p>
+                </>
               )}
+            </Card>
+          )}
 
-              {/* Sampler / Seed / LoRA / Custom fields */}
-              {(samplerFields.length > 0 || seedField || loraFields.length > 0 || customFields.length > 0) && (
-                <div className={createStyles.paramGrid}>
-                  {samplerFields.map(renderGenericField)}
-                  {seedField && (
-                    <div className="field" style={{ gridColumn: '1 / -1' }}>
-                      <span>{seedField.label}</span>
-                      <div className={createStyles.seedRow}>
-                        <input
-                          type="number"
-                          disabled={randomizeSeed}
-                          value={randomizeSeed ? -1 : Number(formValues[seedField.key] ?? seedField.default ?? 0)}
-                          onChange={(e) => setFormValues((prev) => ({ ...prev, [seedField.key]: Number(e.target.value) }))}
-                        />
-                        <button
-                          type="button"
-                          className={orgStyles.toggleChip}
-                          data-active={randomizeSeed}
-                          onClick={() => setRandomizeSeed((v) => !v)}
-                        >
-                          <Dices size={13} aria-hidden />
-                          {randomizeSeed ? '每次随机' : '固定种子'}
-                        </button>
-                        {lastUsedSeed != null && (
-                          <button
-                            type="button"
-                            className="button secondary small"
-                            title={`使用上次生成的种子：${lastUsedSeed}`}
-                            onClick={() => {
-                              setRandomizeSeed(false);
-                              setFormValues((prev) => ({ ...prev, [seedField.key]: lastUsedSeed }));
-                            }}
-                          >
-                            上次种子
-                          </button>
-                        )}
-                      </div>
-                    </div>
-                  )}
-                  {loraFields.map(renderGenericField)}
-                  {customFields.map(renderGenericField)}
-                </div>
-              )}
-
-              {submitError && <p className="status error" role="alert">{submitError}</p>}
-
-              {/* Submit bar */}
-              <div className={createStyles.submitBar}>
-                <div className={createStyles.batchGroup}>
-                  <span className="muted small">张数</span>
-                  <Segmented<'1' | '2' | '3' | '4'>
-                    ariaLabel="单次生成张数"
-                    value={String(batchCount) as '1' | '2' | '3' | '4'}
-                    onChange={(v) => setBatchCount(Number(v))}
-                    options={[
-                      { value: '1', label: '1' },
-                      { value: '2', label: '2' },
-                      { value: '3', label: '3' },
-                      { value: '4', label: '4' },
-                    ]}
-                  />
-                </div>
-                <div className="actions" style={{ gap: 8 }}>
-                  {activePromptIds.length > 0 && (
-                    <button
-                      type="button"
-                      className="button danger small"
-                      disabled={interrupting}
-                      onClick={() => void handleInterrupt()}
-                    >
-                      <Square size={13} aria-hidden />
-                      {interrupting ? '中断中…' : '中断当前'}
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    className="button"
-                    disabled={submitting || !nativeOnlineReady}
-                    onClick={() => void handleSubmit()}
-                  >
-                    {submitting ? (
-                      <><Loader2 size={15} className={styles.spin} aria-hidden />提交中…</>
-                    ) : (
-                      <><Play size={15} aria-hidden />{batchCount > 1 ? `生成 ${batchCount} 张` : '立即生成'}</>
-                    )}
-                  </button>
-                </div>
-              </div>
-            </div>
-          </section>
-        )}
-      </div>
-
-      {/* ─────────────── RIGHT COLUMN: LIVE SESSION OUTPUT FEED ─────────────── */}
-      <div className={createStyles.rightCol}>
-        <section className={styles.card}>
-          <div className={styles.cardHead}>
-            <div>
-              <h2>本次出图流</h2>
-              <p className="muted small" style={{ margin: '2px 0 0' }}>
-                直连原生 ComfyUI 输出，自动同步至 Google Drive「原生作品」（不额外占用 VPS 空间）。
-              </p>
-            </div>
-            <div className="actions" style={{ gap: 6 }}>
-              <button type="button" className="button secondary small" onClick={onOpenNativeGallery}>
-                <HardDrive size={13} aria-hidden />原生作品库
-              </button>
-              {runs.length > 0 && (
+          {/* 6. 生成选项（视频帧数/FPS、LoRA 权重、自定义钉选节点字段） */}
+          {schema?.runnable && optionFields.length > 0 && (
+            <Card
+              icon={<SlidersHorizontal size={17} strokeWidth={1.6} aria-hidden />}
+              title="生成选项"
+              aside={
                 <button
                   type="button"
                   className="button ghost small"
-                  onClick={() => setRuns([])}
+                  onClick={() => setCustomizerOpen(true)}
                 >
-                  清空列表
+                  管理字段
                 </button>
-              )}
-            </div>
-          </div>
+              }
+            >
+              <NativeParamForm
+                fields={optionFields}
+                values={formValues}
+                onChange={patchFormValue}
+                disabled={loadingSchema}
+              />
+            </Card>
+          )}
 
-          {runs.length === 0 ? (
-            <div style={{ padding: '36px 12px', textAlign: 'center', display: 'grid', gap: 8, justifyItems: 'center' }}>
-              <Sparkles size={26} strokeWidth={1.4} className="muted" aria-hidden />
-              <p className="muted small" style={{ margin: 0 }}>
-                在左侧选择 API 工作流、编辑提示词并点击「立即生成」，出图会实时展示在这里。
-              </p>
-            </div>
-          ) : (
-            <div className={createStyles.outputFeed} style={{ marginTop: 10 }}>
-              {runs.map((run) => (
-                <div key={run.id} className={createStyles.runCard}>
-                  <div className={createStyles.runHead}>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                      <strong style={{ fontSize: '0.84rem' }}>{run.workflowTitle}</strong>
-                      <span className={orgStyles.miniBadge} data-tone={run.state === 'completed' ? 'active' : undefined}>
-                        {run.state === 'running'
-                          ? '生成中…'
-                          : run.state === 'queued'
-                            ? (run.queuePosition ? `排队第 ${run.queuePosition}` : '排队中…')
-                            : run.state === 'completed'
-                              ? '已完成'
-                              : run.state === 'failed'
-                                ? '失败'
-                                : run.state === 'offline'
-                                  ? '实例已断开'
-                                  : '查询中…'}
-                      </span>
-                      {run.usedSeed != null && (
-                        <span className={orgStyles.miniBadge}>Seed {run.usedSeed}</span>
-                      )}
-                    </div>
-                    <button
-                      type="button"
-                      className="button ghost small"
-                      title="将本次生成的提示词、种子与参数回填到左侧表单"
-                      onClick={() => reuseRun(run)}
-                    >
-                      <RotateCcw size={12} aria-hidden />复用参数
-                    </button>
-                  </div>
-
-                  {(run.state === 'running' || run.state === 'queued') && (
-                    <p className="muted small" style={{ margin: 0, display: 'flex', alignItems: 'center', gap: 6 }}>
-                      <Loader2 size={13} className={styles.spin} aria-hidden />
-                      原生 ComfyUI 正在执行，完成后自动展示结果…
-                    </p>
-                  )}
-
-                  {run.error && <p className="status error" style={{ margin: 0 }}>{run.error}</p>}
-
-                  {run.outputs.length > 0 && (
-                    <div className={createStyles.outputGrid}>
-                      {run.outputs.map((out) => (
-                        <div key={`${out.node_id}:${out.filename}`} className={createStyles.outputTile}>
-                          <button
-                            type="button"
-                            className={createStyles.outputMediaBtn}
-                            onClick={() => setLightboxOutput({ run, output: out })}
-                          >
-                            {out.media_kind === 'video' ? (
-                              <video src={out.view_url} muted playsInline loop />
-                            ) : (
-                              <img src={out.view_url} alt={out.filename} loading="lazy" />
-                            )}
-                          </button>
-                          <div className={createStyles.outputFoot}>
-                            <span className="muted small" style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                              {out.filename}
-                            </span>
-                            <div style={{ display: 'inline-flex', gap: 2 }}>
-                              {out.media_kind === 'image' && (
-                                <button
-                                  type="button"
-                                  className={orgStyles.iconBtn}
-                                  title="反推此图提示词"
-                                  onClick={() => void reverseOutput(out)}
-                                >
-                                  <ScanText size={13} aria-hidden />
-                                </button>
-                              )}
-                              <a
-                                className={orgStyles.iconBtn}
-                                href={`${out.view_url}&download=true`}
-                                download={out.filename}
-                                title="下载原图"
-                              >
-                                <Download size={13} aria-hidden />
-                              </a>
-                            </div>
-                          </div>
-                        </div>
-                      ))}
-                    </div>
-                  )}
+          {/* 7. 生成数量（对齐 main 的步进器） */}
+          {schema?.runnable && (
+            <Card>
+              <div className={styles.countRow}>
+                <div>
+                  <strong>生成数量</strong>
+                  <p className="muted small" style={{ margin: '2px 0 0' }}>
+                    一次提交 1~20 张，多张会自动递增不同随机种子并按序排队执行。
+                  </p>
                 </div>
-              ))}
-            </div>
+                <div className={styles.stepper}>
+                  <button
+                    type="button"
+                    aria-label="减少数量"
+                    disabled={batchCount <= 1}
+                    onClick={() => setBatchCount((c) => Math.max(1, c - 1))}
+                  >
+                    <Minus size={16} strokeWidth={1.8} aria-hidden />
+                  </button>
+                  <input
+                    aria-label="生成数量"
+                    type="number"
+                    inputMode="numeric"
+                    min={1}
+                    max={20}
+                    value={batchCount}
+                    onChange={(e) => setBatchCount(Math.max(1, Math.min(20, Number(e.target.value) || 1)))}
+                  />
+                  <button
+                    type="button"
+                    aria-label="增加数量"
+                    disabled={batchCount >= 20}
+                    onClick={() => setBatchCount((c) => Math.min(20, c + 1))}
+                  >
+                    <Plus size={16} strokeWidth={1.8} aria-hidden />
+                  </button>
+                </div>
+              </div>
+            </Card>
+          )}
+
+          {/* 8. 高级参数（默认折叠，含步数/CFG/重绘/采样器/调度器/种子/多阶段采样器等） */}
+          {schema?.runnable && advancedFields.length > 0 && (
+            <details className={`foldable ${styles.advanced}`}>
+              <summary>
+                <span className={styles.advTitle}>
+                  <SlidersHorizontal size={17} strokeWidth={1.6} aria-hidden />
+                  高级参数
+                  <span className="pill">{advancedFields.length} 项</span>
+                </span>
+                {advSummary && <span className={createStyles.advPreview}>{advSummary}</span>}
+              </summary>
+              <div className="foldContent">
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+                  <p className="muted small" style={{ margin: 0 }}>
+                    一般不用改；不确定时保持工作流默认值即可。
+                  </p>
+                  <button
+                    type="button"
+                    className="button secondary small"
+                    onClick={() => setCustomizerOpen(true)}
+                  >
+                    <SlidersHorizontal size={13} aria-hidden />
+                    暴露更多节点参数（含模型 / LoRA）
+                  </button>
+                </div>
+                <NativeParamForm
+                  fields={advancedFields}
+                  values={formValues}
+                  onChange={patchFormValue}
+                  randomizeSeed={randomizeSeed}
+                  onRandomizeSeedChange={setRandomizeSeed}
+                  lastUsedSeed={lastUsedSeed}
+                  disabled={loadingSchema}
+                />
+              </div>
+            </details>
+          )}
+
+          {/* 移动端底部提交卡 */}
+          {!desktop && (
+            <Card
+              icon={<Play size={17} strokeWidth={1.6} aria-hidden />}
+              title="开始生成"
+              aside={projectTitle ? <span className="muted small">{projectTitle}</span> : undefined}
+            >
+              {submitError && <p className="status error" role="alert">{submitError}</p>}
+              {submitButton}
+            </Card>
           )}
         </section>
+
+        {/* 桌面端吸底提交栏（与 main 完全一致） */}
+        {desktop && (
+          <div className={styles.createSubmit}>
+            {submitError && <p className="status error" role="alert" style={{ margin: 0 }}>{submitError}</p>}
+            <div className={styles.submitRow}>
+              <span>
+                {nativeOnlineReady ? `原生 ComfyUI (${activeNativeInstance?.gpu_reported || 'GPU'})` : '原生 ComfyUI 未启动'}
+                {' · '}
+                {batchCount} 张
+                {activeFixedCount > 0 ? ` · 已启用固定提示词` : ''}
+                {projectTitle ? ` · ${projectTitle}` : ''}
+              </span>
+              {submitButton}
+            </div>
+          </div>
+        )}
       </div>
 
-      {/* ─────────────── MODALS & DRAWERS ─────────────── */}
+      {/* ─────────────── RIGHT COLUMN: STICKY MAIN-GRADE PREVIEW CANVAS ─────────────── */}
+      <NativeCreateResults
+        runs={runs}
+        hasImageField={imageFields.length > 0}
+        onOpenNativeGallery={onOpenNativeGallery}
+        onClearRuns={() => setRuns([])}
+        onOpenLightbox={setLightboxEntry}
+        onReuseRun={reuseRun}
+        onReverseOutput={(out) => void reverseOutput(out)}
+        onUseOutputAsReference={(out) => void useOutputAsReference(out)}
+      />
 
+      {/* ─────────────── MODALS & DRAWERS ─────────────── */}
       {wfPickerOpen && (
         <NativeCreateWorkflowPickerModal
           workflows={allSelectableWorkflows}
@@ -1415,11 +1813,11 @@ export function NativeCreatePage({
         />
       )}
 
-      {lightboxOutput && (
-        <div className={styles.dialogBackdrop} role="presentation" onClick={() => setLightboxOutput(null)}>
+      {lightboxEntry && (
+        <div className={styles.dialogBackdrop} role="presentation" onClick={() => setLightboxEntry(null)}>
           <section
             className={orgStyles.pickerDialog}
-            style={{ maxWidth: 880 }}
+            style={{ maxWidth: 920 }}
             role="dialog"
             aria-modal="true"
             aria-label="预览输出"
@@ -1427,38 +1825,44 @@ export function NativeCreatePage({
           >
             <div className={orgStyles.pickerHead}>
               <div className={orgStyles.pickerHeadTitle}>
-                <h2>{lightboxOutput.output.filename}</h2>
-                {lightboxOutput.run.usedSeed != null && (
-                  <span className={orgStyles.miniBadge}>Seed {lightboxOutput.run.usedSeed}</span>
+                <h2>{lightboxEntry.output.filename}</h2>
+                {lightboxEntry.run.usedSeed != null && (
+                  <span className={orgStyles.miniBadge}>Seed {lightboxEntry.run.usedSeed}</span>
                 )}
               </div>
-              <button type="button" className="iconButton" aria-label="关闭" onClick={() => setLightboxOutput(null)}>
+              <button type="button" className="iconButton" aria-label="关闭" onClick={() => setLightboxEntry(null)}>
                 <X size={16} aria-hidden />
               </button>
             </div>
-            {lightboxOutput.output.media_kind === 'video' ? (
-              <video className={createStyles.lightboxImg} src={lightboxOutput.output.view_url} controls autoPlay playsInline />
+            {lightboxEntry.output.media_kind === 'video' ? (
+              <video
+                className={createStyles.lightboxImg}
+                src={lightboxEntry.output.view_url}
+                controls
+                autoPlay
+                playsInline
+              />
             ) : (
-              <img className={createStyles.lightboxImg} src={lightboxOutput.output.view_url} alt="" />
+              <img className={createStyles.lightboxImg} src={lightboxEntry.output.view_url} alt="" />
             )}
             <div className="actions" style={{ justifyContent: 'flex-end' }}>
               <button
                 type="button"
                 className="button secondary small"
                 onClick={() => {
-                  reuseRun(lightboxOutput.run);
-                  setLightboxOutput(null);
+                  reuseRun(lightboxEntry.run);
+                  setLightboxEntry(null);
                 }}
               >
                 <RotateCcw size={13} aria-hidden />复用本次参数
               </button>
-              {lightboxOutput.output.media_kind === 'image' && (
+              {lightboxEntry.output.media_kind === 'image' && (
                 <button
                   type="button"
                   className="button secondary small"
                   onClick={() => {
-                    const out = lightboxOutput.output;
-                    setLightboxOutput(null);
+                    const out = lightboxEntry.output;
+                    setLightboxEntry(null);
                     void reverseOutput(out);
                   }}
                 >
@@ -1467,8 +1871,8 @@ export function NativeCreatePage({
               )}
               <a
                 className="button small"
-                href={`${lightboxOutput.output.view_url}&download=true`}
-                download={lightboxOutput.output.filename}
+                href={`${lightboxEntry.output.view_url}&download=true`}
+                download={lightboxEntry.output.filename}
               >
                 <Download size={13} aria-hidden />下载原图
               </a>
@@ -1481,7 +1885,7 @@ export function NativeCreatePage({
         <ImageReverseModal
           projectId={projectId || 'default'}
           workflow={null}
-          promptIsJson={false}
+          promptIsJson={promptIsJson}
           realEnabled={realEnabled}
           initialProvider={provider}
           accounts={accounts}
@@ -1495,6 +1899,7 @@ export function NativeCreatePage({
             setActiveReverseSource(null);
           }}
           onApply={handleReverseApply}
+          onRatio={widthField && heightField ? applyReverseRatio : undefined}
         />
       )}
 
@@ -1505,7 +1910,7 @@ export function NativeCreatePage({
         paramsSnapshot={formValues}
         currentPrompt={currentPositive}
         currentNegativePrompt={currentNegative}
-        isJsonWorkflow={false}
+        isJsonWorkflow={promptIsJson}
         gallery={gallery}
         initialAsset={activeLlmAsset}
         onClearInitialAsset={() => setActiveLlmAsset(null)}
@@ -1518,40 +1923,51 @@ export function NativeCreatePage({
         }}
       />
 
-      {promptLibTab && (
+      {promptModal?.kind === 'library' && (
         <PromptLibraryModal
-          targetLabel={targetLabel}
-          initialTab={promptLibTab}
-          initialDialect={scratch.dialect}
+          targetLabel={promptModal.target === 'negative' ? '负面提示词' : '正面提示词'}
+          initialTab="prompts"
+          initialDialect={effectiveDialect}
           gallery={gallery}
-          onAppend={handleAppendTags}
-          onReplace={handleReplaceTags}
-          onClose={() => setPromptLibTab(null)}
+          onAppend={(tags) => applyPromptLibraryTags(promptModal.target, tags, 'append')}
+          onReplace={(tags) => applyPromptLibraryTags(promptModal.target, tags, 'replace')}
+          onClose={() => setPromptModal(null)}
           onToast={onToast}
         />
       )}
 
-      {danbooruOpen && (
-        <DanbooruModal
-          targetLabel={targetLabel}
-          initialDialect={scratch.dialect}
-          onAppend={handleAppendTags}
-          onReplace={handleReplaceTags}
-          onClose={() => setDanbooruOpen(false)}
-          onToast={onToast}
-        />
-      )}
-
-      {poseWearOpen && (
+      {promptModal?.kind === 'posewear' && (
         <PoseWearModal
-          targetLabel={targetLabel}
-          initialDialect={scratch.dialect}
-          onAppend={handleAppendTags}
-          onReplace={handleReplaceTags}
-          onClose={() => setPoseWearOpen(false)}
+          targetLabel={promptModal.target === 'negative' ? '负面提示词' : '正面提示词'}
+          initialDialect={effectiveDialect}
+          onAppend={(tags) => applyPromptLibraryTags(promptModal.target, tags, 'append')}
+          onReplace={(tags) => applyPromptLibraryTags(promptModal.target, tags, 'replace')}
+          onClose={() => setPromptModal(null)}
           onToast={onToast}
         />
       )}
+
+      {promptModal?.kind === 'danbooru' && (
+        <DanbooruModal
+          targetLabel={promptModal.target === 'negative' ? '负面提示词' : '正面提示词'}
+          initialDialect={effectiveDialect}
+          onAppend={(tags) => applyPromptLibraryTags(promptModal.target, tags, 'append')}
+          onReplace={(tags) => applyPromptLibraryTags(promptModal.target, tags, 'replace')}
+          onApplyArtistsToFixed={schema?.runnable ? applyArtistsToFixedPrompt : undefined}
+          onClose={() => setPromptModal(null)}
+          onToast={onToast}
+        />
+      )}
+
+      <ConfirmDialog
+        open={Boolean(deletingPreset)}
+        title="删除参数预设？"
+        description={deletingPreset ? `将删除预设「${deletingPreset.name}」，不会影响已有作品。` : ''}
+        confirmLabel="确认删除"
+        danger
+        onCancel={() => setDeletingPreset(null)}
+        onConfirm={() => void handleConfirmDeletePreset()}
+      />
     </div>
   );
 }

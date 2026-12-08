@@ -344,3 +344,173 @@ def test_create_schema_submit_upload_status_view_and_interrupt(tmp_path: Path, m
     intr = client.post("/api/gpu/native/create/interrupt", headers=headers)
     assert intr.status_code == 200
     assert interrupted["count"] == 1
+
+
+def test_extended_extraction_cache_paired_api_fixed_prompts_and_presets(tmp_path: Path, monkeypatch):
+    repo, headers = _setup(tmp_path, monkeypatch)
+
+    multi_stage_graph: dict[str, dict[str, Any]] = {
+        **FULL_API_GRAPH,
+        "8": {
+            "class_type": "KSampler",
+            "_meta": {"title": "Refiner Pass"},
+            "inputs": {
+                "model": ["2", 0],
+                "positive": ["3", 0],
+                "negative": ["4", 0],
+                "latent_image": ["7", 0],
+                "seed": 555,
+                "steps": 12,
+                "cfg": 4.0,
+                "sampler_name": "dpmpp_2m",
+                "scheduler": "karras",
+                "denoise": 0.35,
+            },
+        },
+        "9": {
+            "class_type": "EmptyHunyuanLatentVideo",
+            "inputs": {"width": 832, "height": 480, "length": 81, "batch_size": 1},
+        },
+        "10": {
+            "class_type": "VHS_VideoCombine",
+            "inputs": {"frame_rate": 24.0},
+        },
+        "11": {
+            "class_type": "ModelSamplingAuraFlow",
+            "inputs": {"model": ["1", 0], "shift": 3.0},
+        },
+        "12": {
+            "class_type": "CLIPSetLastLayer",
+            "inputs": {"clip": ["1", 1], "stop_at_clip_layer": -2},
+        },
+    }
+
+    # Test V2 COMBO object_info + slim_object_info + multi-sampler + video + model candidate availability
+    raw_info = {
+        "KSampler": {
+            "input": {
+                "required": {
+                    "sampler_name": ["COMBO", {"options": ["euler", "dpmpp_2m", "uni_pc"]}],
+                    "scheduler": [["simple", "karras", "beta"]],
+                    "steps": ["INT", {"min": 1, "max": 100, "step": 1, "tooltip": "采样步数说明"}],
+                }
+            }
+        },
+        "CheckpointLoaderSimple": {
+            "input": {
+                "required": {
+                    "ckpt_name": [["flux-dev.safetensors", "anima-v2.safetensors"]],
+                }
+            }
+        },
+    }
+    slim = native_form.slim_object_info(raw_info)
+    extracted = native_form.inspect_api_graph_form(multi_stage_graph, object_info=slim)
+    fmap = {f["key"]: f for f in extracted["fields"]}
+    assert fmap["sampler_name"]["options"] == ["euler", "dpmpp_2m", "uni_pc"]
+    assert fmap["steps"]["tooltip"] == "采样步数说明"
+    assert fmap["sampler_8_steps"]["default"] == 12
+    assert fmap["sampler_8_denoise"]["default"] == 0.35
+    assert fmap["length"]["default"] == 81 and fmap["length"]["section"] == "options"
+    assert fmap["frame_rate"]["default"] == 24.0 and fmap["frame_rate"]["section"] == "options"
+    assert fmap["shift_11_shift"]["default"] == 3.0
+    assert fmap["clip_skip_12"]["default"] == -2
+
+    model_candidates = [a for a in extracted["available_inputs"] if a.get("category") == "model"]
+    ckpt_cand = next(a for a in model_candidates if a["input_name"] == "ckpt_name")
+    assert ckpt_cand["options"] == ["flux-dev.safetensors", "anima-v2.safetensors"]
+
+    # Test offline object_info cache + paired_api_workflow + fixed_prompts + presets CRUD
+    native_workflow_prefs.save_cached_object_info(repo, "owner", slim, drive_account_id="acc-1")
+
+    def fake_read(_repo, _owner, *, source, path, account_id=None):
+        if path == "anime.json" and source == "comfy":
+            return {"source": source, "path": path, "workflow": UI_ONLY_GRAPH, "drive_account_id": "acc-1", "source_origin": "drive"}
+        return {"source": source, "path": path, "workflow": FULL_API_GRAPH, "drive_account_id": "acc-1", "source_origin": "drive"}
+
+    monkeypatch.setattr(native_workspace, "read_workflow_content", fake_read)
+    monkeypatch.setattr(
+        native_workspace,
+        "get_workspace_overview",
+        lambda _r, _o: {"workflows": {"warmup": [{"source": "warmup", "path": "anime.json"}]}},
+    )
+    monkeypatch.setattr(native_workflow_prefs, "resolve_drive_account_id", lambda *_a, **_kw: "acc-1")
+    monkeypatch.setattr(native, "active_lease", lambda _repo, _owner: None)
+
+    client = TestClient(studio_app)
+
+    # UI JSON gets paired_api_workflow suggestion
+    ui_res = client.get("/api/gpu/native/create/schema", headers=headers, params={"source": "comfy", "path": "anime.json"})
+    assert ui_res.status_code == 200
+    assert ui_res.json()["data"]["paired_api_workflow"] == {"source": "warmup", "path": "anime.json"}
+
+    # Offline API JSON uses cached object_info!
+    api_res = client.get("/api/gpu/native/create/schema", headers=headers, params={"source": "warmup", "path": "anime.json"})
+    assert api_res.status_code == 200
+    adata = api_res.json()["data"]
+    assert adata["object_info_source"] == "cache"
+    afmap = {f["key"]: f for f in adata["fields"]}
+    assert afmap["sampler_name"]["options"] == ["euler", "dpmpp_2m", "uni_pc"]
+
+    # Save fixed prompts
+    fp_res = client.put(
+        "/api/gpu/native/create/fixed-prompts",
+        headers=headers,
+        json={
+            "source": "warmup",
+            "path": "anime.json",
+            "fixed_prompts": {
+                "positive": {"enabled": True, "text": "masterpiece, best quality", "position": "prefix", "separator": "comma"},
+                "negative": {"enabled": False, "text": "", "position": "prefix", "separator": "comma"},
+            },
+        },
+    )
+    assert fp_res.status_code == 200, fp_res.text
+    assert fp_res.json()["data"]["fixed_prompts"]["positive"]["text"] == "masterpiece, best quality"
+
+    # Presets CRUD + cover cleanup
+    p_create = client.post(
+        "/api/gpu/native/create/presets",
+        headers=headers,
+        json={
+            "source": "warmup",
+            "path": "anime.json",
+            "name": "高清竖图",
+            "values": {"width": 832, "height": 1216, "steps": 28},
+            "cover_asset_id": "asset-cover-1",
+            "starred": True,
+        },
+    )
+    assert p_create.status_code == 201, p_create.text
+    preset = p_create.json()["data"]
+    pid = preset["id"]
+    assert preset["starred"] is True
+    assert preset["cover_asset_id"] == "asset-cover-1"
+
+    p_patch = client.patch(
+        f"/api/gpu/native/create/presets/{pid}",
+        headers=headers,
+        json={"source": "warmup", "path": "anime.json", "name": "高清竖图 v2", "starred": False},
+    )
+    assert p_patch.status_code == 200, p_patch.text
+    assert p_patch.json()["data"]["name"] == "高清竖图 v2"
+    assert p_patch.json()["data"]["starred"] is False
+
+    # Schema reflects saved fixed_prompts & presets
+    re_res = client.get("/api/gpu/native/create/schema", headers=headers, params={"source": "warmup", "path": "anime.json"})
+    rdata = re_res.json()["data"]
+    assert rdata["fixed_prompts"]["positive"]["text"] == "masterpiece, best quality"
+    assert len(rdata["presets"]) == 1 and rdata["presets"][0]["name"] == "高清竖图 v2"
+
+    # Deleting cover asset clears preset cover_asset_id too
+    cleared = native_workflow_prefs.clear_cover_asset(repo, "owner", "asset-cover-1")
+    assert cleared == 1
+
+    p_del = client.delete(
+        f"/api/gpu/native/create/presets/{pid}",
+        headers=headers,
+        params={"source": "warmup", "path": "anime.json"},
+    )
+    assert p_del.status_code == 200
+    assert p_del.json()["data"]["deleted"] is True
+

@@ -943,6 +943,8 @@ export default function App() {
           {tab === '创作' && (
             <NativeCreatePage
               projectId={projectId || null}
+              projectTitle={projectId ? projectTitleById(projectId, projects) : undefined}
+              desktop={desktop}
               realEnabled={realEnabled}
               provider={activeProvider}
               accounts={accounts}

@@ -227,6 +227,7 @@ export function NativeCreateFieldCustomizerModal({
   useBodyScrollLock(true);
 
   const [query, setQuery] = useState('');
+  const [catFilter, setCatFilter] = useState<'all' | 'param' | 'model'>('all');
   const [selected, setSelected] = useState<Map<string, NativeCustomFormFieldSpec>>(() => {
     const map = new Map<string, NativeCustomFormFieldSpec>();
     for (const f of customFields) {
@@ -237,13 +238,20 @@ export function NativeCreateFieldCustomizerModal({
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
 
+  const modelCount = useMemo(
+    () => availableInputs.filter((inp) => inp.category === 'model').length,
+    [availableInputs],
+  );
+
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
     return availableInputs.filter((inp) => {
+      if (catFilter === 'model' && inp.category !== 'model') return false;
+      if (catFilter === 'param' && inp.category === 'model') return false;
       if (!q) return true;
       return `${inp.node_title} ${inp.class_type} ${inp.input_name} ${inp.node_id}`.toLowerCase().includes(q);
     });
-  }, [availableInputs, query]);
+  }, [availableInputs, catFilter, query]);
 
   function toggleInput(inp: NativeAvailableInput) {
     const key = `${inp.node_id}:${inp.input_name}`;
@@ -317,22 +325,37 @@ export function NativeCreateFieldCustomizerModal({
         </div>
 
         <p className="muted small" style={{ margin: 0 }}>
-          核心字段（提示词、分辨率、步数、CFG、Seed、参考图、LoRA 权重）已自动提取；你可以在下方额外勾选任意节点参数显示到快捷表单中。
+          核心字段（提示词、分辨率、步数、CFG、Seed、参考图、LoRA 权重、视频帧数/FPS）已自动提取；你可以在下方额外勾选任意节点参数（含模型 / LoRA / VAE 切换）固定到创作表单中。
         </p>
 
-        <div className={orgStyles.searchWrap} style={{ flex: 'none' }}>
-          <Search size={14} className={orgStyles.searchIcon} aria-hidden />
-          <input
-            type="text"
-            className={orgStyles.searchInput}
-            placeholder="按节点名、节点类型或字段名筛选…"
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-          />
-          {query && (
-            <button type="button" className={orgStyles.searchClear} aria-label="清空" onClick={() => setQuery('')}>
-              <X size={13} aria-hidden />
-            </button>
+        <div className={orgStyles.toolbar}>
+          <div className={orgStyles.searchWrap}>
+            <Search size={14} className={orgStyles.searchIcon} aria-hidden />
+            <input
+              type="text"
+              className={orgStyles.searchInput}
+              placeholder="按节点名、节点类型或字段名筛选…"
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+            />
+            {query && (
+              <button type="button" className={orgStyles.searchClear} aria-label="清空" onClick={() => setQuery('')}>
+                <X size={13} aria-hidden />
+              </button>
+            )}
+          </div>
+          {modelCount > 0 && (
+            <div className={orgStyles.viewToggle} role="group" aria-label="字段类型筛选">
+              <button type="button" data-active={catFilter === 'all'} onClick={() => setCatFilter('all')}>
+                全部 ({availableInputs.length})
+              </button>
+              <button type="button" data-active={catFilter === 'param'} onClick={() => setCatFilter('param')}>
+                节点参数
+              </button>
+              <button type="button" data-active={catFilter === 'model'} onClick={() => setCatFilter('model')}>
+                模型 / LoRA ({modelCount})
+              </button>
+            </div>
           )}
         </div>
 
@@ -357,8 +380,14 @@ export function NativeCreateFieldCustomizerModal({
                     </span>
                     {autoExposed ? (
                       <span className={orgStyles.miniBadge}>已自动提取</span>
+                    ) : inp.category === 'model' ? (
+                      <span className={orgStyles.miniBadge} data-tone="active">
+                        {inp.options?.length ? `模型下拉 (${inp.options.length})` : '模型'}
+                      </span>
                     ) : (
-                      <span className={orgStyles.miniBadge}>{inp.kind}</span>
+                      <span className={orgStyles.miniBadge}>
+                        {inp.options?.length ? `下拉 (${inp.options.length})` : inp.kind}
+                      </span>
                     )}
                     <span className="muted small" style={{ maxWidth: 140, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                       默认：{String(inp.default)}

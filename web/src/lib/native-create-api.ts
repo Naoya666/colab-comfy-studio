@@ -1,4 +1,5 @@
 import { apiFetch } from './gpu-api';
+import type { FixedPromptConfig } from './fixed-prompts';
 
 export type NativeFormFieldKind =
   | 'prompt_positive'
@@ -21,12 +22,14 @@ export type NativeFormField = {
   label: string;
   kind: NativeFormFieldKind;
   default: unknown;
-  section: 'prompt' | 'image' | 'size' | 'sampler' | 'lora' | 'custom' | 'params';
+  section: 'prompt' | 'image' | 'size' | 'options' | 'sampler' | 'lora' | 'custom' | 'params';
   min?: number;
   max?: number;
   step?: number;
   options?: string[];
+  tooltip?: string;
   pinned?: boolean;
+  is_json?: boolean;
 };
 
 export type NativeAvailableInput = {
@@ -37,6 +40,8 @@ export type NativeAvailableInput = {
   kind: string;
   default: unknown;
   already_exposed: boolean;
+  category?: 'model' | 'param';
+  options?: string[];
 };
 
 export type NativeCustomFormFieldSpec = {
@@ -44,6 +49,18 @@ export type NativeCustomFormFieldSpec = {
   input_name: string;
   label?: string;
   kind?: string;
+};
+
+export type NativeWorkflowPreset = {
+  id: string;
+  name: string;
+  starred: boolean;
+  cover_asset_id?: string | null;
+  include_main_prompt?: boolean;
+  values: Record<string, unknown>;
+  fixed_prompts?: FixedPromptConfig | null;
+  created_at?: number | null;
+  updated_at?: number | null;
 };
 
 export type NativeCreateSchemaResponse = {
@@ -54,9 +71,13 @@ export type NativeCreateSchemaResponse = {
   source_origin: string;
   node_count: number;
   reason?: string;
+  paired_api_workflow?: { source: 'warmup' | 'comfy'; path: string } | null;
   fields: NativeFormField[];
   available_inputs: NativeAvailableInput[];
   custom_fields: NativeCustomFormFieldSpec[];
+  fixed_prompts?: FixedPromptConfig | null;
+  presets?: NativeWorkflowPreset[];
+  object_info_source?: 'live' | 'cache' | 'none';
   display_name?: string | null;
   description?: string | null;
   category?: string | null;
@@ -155,5 +176,62 @@ export async function getNativeCreateStatus(
 export async function interruptNativeCreate(): Promise<{ interrupted: boolean }> {
   return apiFetch<{ interrupted: boolean }>('/api/gpu/native/create/interrupt', {
     method: 'POST',
+  });
+}
+
+export async function saveNativeCreateFixedPrompts(
+  source: 'comfy' | 'warmup',
+  path: string,
+  fixedPrompts: FixedPromptConfig,
+): Promise<{ source: string; path: string; fixed_prompts: FixedPromptConfig | null }> {
+  return apiFetch('/api/gpu/native/create/fixed-prompts', {
+    method: 'PUT',
+    body: JSON.stringify({ source, path, fixed_prompts: fixedPrompts }),
+  });
+}
+
+export async function createNativeCreatePreset(body: {
+  source: 'comfy' | 'warmup';
+  path: string;
+  name: string;
+  values: Record<string, unknown>;
+  fixed_prompts?: FixedPromptConfig | null;
+  include_main_prompt?: boolean;
+  starred?: boolean;
+  cover_asset_id?: string | null;
+}): Promise<NativeWorkflowPreset> {
+  return apiFetch<NativeWorkflowPreset>('/api/gpu/native/create/presets', {
+    method: 'POST',
+    body: JSON.stringify(body),
+  });
+}
+
+export async function updateNativeCreatePreset(
+  presetId: string,
+  body: {
+    source: 'comfy' | 'warmup';
+    path: string;
+    name?: string;
+    values?: Record<string, unknown>;
+    fixed_prompts?: FixedPromptConfig | null;
+    include_main_prompt?: boolean;
+    starred?: boolean;
+    cover_asset_id?: string | null;
+  },
+): Promise<NativeWorkflowPreset> {
+  return apiFetch<NativeWorkflowPreset>(`/api/gpu/native/create/presets/${encodeURIComponent(presetId)}`, {
+    method: 'PATCH',
+    body: JSON.stringify(body),
+  });
+}
+
+export async function deleteNativeCreatePreset(
+  presetId: string,
+  source: 'comfy' | 'warmup',
+  path: string,
+): Promise<{ deleted: boolean; id: string }> {
+  const qs = new URLSearchParams({ source, path }).toString();
+  return apiFetch(`/api/gpu/native/create/presets/${encodeURIComponent(presetId)}?${qs}`, {
+    method: 'DELETE',
   });
 }

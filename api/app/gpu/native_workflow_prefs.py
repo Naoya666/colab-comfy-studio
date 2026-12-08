@@ -30,10 +30,16 @@ MAX_DESCRIPTION_LEN = 600
 MAX_LLM_NOTES_LEN = 4000
 MAX_ASSET_ID_LEN = 128
 MAX_ITEMS = 2000
+MAX_PRESETS_PER_WORKFLOW = 64
+MAX_PRESET_NAME_LEN = 80
+MAX_FIXED_PROMPT_TEXT_LEN = 6000
 VALID_SOURCES = frozenset({"comfy", "warmup"})
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
 _MULTILINE_CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 _ASSET_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_PRESET_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+_VALID_SEPARATORS = frozenset({"comma", "newline", "space"})
+_VALID_POSITIONS = frozenset({"prefix", "suffix"})
 
 
 def prefs_settings_key(owner_id: str, drive_account_id: str | None = None) -> str:
@@ -186,6 +192,103 @@ def _normalize_form_fields_lenient(raw: Any) -> list[dict[str, Any]]:
     return out
 
 
+def _normalize_fixed_slot_lenient(raw: Any) -> dict[str, Any]:
+    slot = raw if isinstance(raw, dict) else {}
+    enabled = bool(slot.get("enabled"))
+    position = str(slot.get("position") or "prefix")
+    if position not in _VALID_POSITIONS:
+        position = "prefix"
+    separator = str(slot.get("separator") or "comma")
+    if separator not in _VALID_SEPARATORS:
+        separator = "comma"
+    text_raw = slot.get("text")
+    text = _MULTILINE_CONTROL_RE.sub("", text_raw)[:MAX_FIXED_PROMPT_TEXT_LEN] if isinstance(text_raw, str) else ""
+    prefix_raw = slot.get("prefix")
+    prefix = _MULTILINE_CONTROL_RE.sub("", prefix_raw)[:MAX_FIXED_PROMPT_TEXT_LEN] if isinstance(prefix_raw, str) else ""
+    suffix_raw = slot.get("suffix")
+    suffix = _MULTILINE_CONTROL_RE.sub("", suffix_raw)[:MAX_FIXED_PROMPT_TEXT_LEN] if isinstance(suffix_raw, str) else ""
+    out: dict[str, Any] = {
+        "enabled": enabled,
+        "text": text,
+        "position": position,
+        "separator": separator,
+    }
+    if prefix:
+        out["prefix"] = prefix
+    if suffix:
+        out["suffix"] = suffix
+    return out
+
+
+def _normalize_fixed_prompts_lenient(raw: Any) -> dict[str, Any] | None:
+    if not isinstance(raw, dict):
+        return None
+    pos = _normalize_fixed_slot_lenient(raw.get("positive"))
+    neg = _normalize_fixed_slot_lenient(raw.get("negative"))
+    has_any = (
+        pos["enabled"]
+        or bool(pos["text"].strip())
+        or bool(pos.get("prefix", "").strip())
+        or bool(pos.get("suffix", "").strip())
+        or neg["enabled"]
+        or bool(neg["text"].strip())
+        or bool(neg.get("prefix", "").strip())
+        or bool(neg.get("suffix", "").strip())
+    )
+    if not has_any:
+        return None
+    return {"positive": pos, "negative": neg}
+
+
+def _clean_preset_values(raw: Any) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, Any] = {}
+    for k, v in list(raw.items())[:120]:
+        if not isinstance(k, str) or not k.strip() or len(k) > 120:
+            continue
+        if isinstance(v, (str, int, float, bool)) or v is None:
+            if isinstance(v, str) and len(v) > 20000:
+                v = v[:20000]
+            out[k] = v
+    return out
+
+
+def _normalize_presets_lenient(raw: Any) -> list[dict[str, Any]]:
+    if not isinstance(raw, list):
+        return []
+    out: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    for row in raw[:MAX_PRESETS_PER_WORKFLOW]:
+        if not isinstance(row, dict):
+            continue
+        pid = str(row.get("id") or "").strip()
+        if not pid or not _PRESET_ID_RE.fullmatch(pid) or pid in seen_ids:
+            continue
+        name_raw = row.get("name")
+        name = _CONTROL_CHARS_RE.sub("", name_raw).strip()[:MAX_PRESET_NAME_LEN] if isinstance(name_raw, str) else ""
+        if not name:
+            continue
+        seen_ids.add(pid)
+        cover_raw = row.get("cover_asset_id")
+        cover_id = cover_raw.strip() if isinstance(cover_raw, str) and _ASSET_ID_RE.fullmatch(cover_raw.strip()) else None
+        ts_c = row.get("created_at")
+        ts_u = row.get("updated_at")
+        entry: dict[str, Any] = {
+            "id": pid,
+            "name": name,
+            "starred": bool(row.get("starred")),
+            "cover_asset_id": cover_id,
+            "include_main_prompt": bool(row.get("include_main_prompt")),
+            "values": _clean_preset_values(row.get("values")),
+            "fixed_prompts": _normalize_fixed_prompts_lenient(row.get("fixed_prompts")),
+            "created_at": round(float(ts_c), 3) if isinstance(ts_c, (int, float)) and not isinstance(ts_c, bool) else None,
+            "updated_at": round(float(ts_u), 3) if isinstance(ts_u, (int, float)) and not isinstance(ts_u, bool) else None,
+        }
+        out.append(entry)
+    return out
+
+
 def _empty_item() -> dict[str, Any]:
     return {
         "category": None,
@@ -197,6 +300,8 @@ def _empty_item() -> dict[str, Any]:
         "cover_asset_id": None,
         "llm_prompt_notes": None,
         "form_fields": [],
+        "fixed_prompts": None,
+        "presets": [],
     }
 
 
@@ -211,6 +316,8 @@ def _is_default_item(item: dict[str, Any]) -> bool:
         and item.get("cover_asset_id") is None
         and item.get("llm_prompt_notes") is None
         and not item.get("form_fields")
+        and item.get("fixed_prompts") is None
+        and not item.get("presets")
     )
 
 
@@ -271,6 +378,8 @@ def _normalize_doc(raw: Any, drive_account_id: str | None) -> dict[str, Any]:
                 notes = _MULTILINE_CONTROL_RE.sub("", val["llm_prompt_notes"]).strip()[:MAX_LLM_NOTES_LEN]
                 llm_prompt_notes = notes or None
             form_fields = _normalize_form_fields_lenient(val.get("form_fields"))
+            fixed_prompts = _normalize_fixed_prompts_lenient(val.get("fixed_prompts"))
+            presets = _normalize_presets_lenient(val.get("presets"))
             norm_item = {
                 "category": cat,
                 "hidden": hidden,
@@ -281,6 +390,8 @@ def _normalize_doc(raw: Any, drive_account_id: str | None) -> dict[str, Any]:
                 "cover_asset_id": cover_asset_id,
                 "llm_prompt_notes": llm_prompt_notes,
                 "form_fields": form_fields,
+                "fixed_prompts": fixed_prompts,
+                "presets": presets,
             }
             if not _is_default_item(norm_item):
                 items[key] = norm_item
@@ -577,7 +688,14 @@ def clear_cover_asset(repo, owner_id: str, asset_id: str) -> int:
         items = row.get("items")
         if not isinstance(items, dict):
             continue
-        if not any(isinstance(v, dict) and v.get("cover_asset_id") == asset_id for v in items.values()):
+        if not any(
+            isinstance(v, dict)
+            and (
+                v.get("cover_asset_id") == asset_id
+                or any(isinstance(p, dict) and p.get("cover_asset_id") == asset_id for p in (v.get("presets") or []))
+            )
+            for v in items.values()
+        ):
             continue
         drive_account_id = row.get("drive_account_id")
 
@@ -588,8 +706,12 @@ def clear_cover_asset(repo, owner_id: str, asset_id: str) -> int:
                 if item.get("cover_asset_id") == asset_id:
                     item["cover_asset_id"] = None
                     cleared += 1
-                    if _is_default_item(item):
-                        doc["items"].pop(k, None)
+                for preset in item.get("presets") or []:
+                    if isinstance(preset, dict) and preset.get("cover_asset_id") == asset_id:
+                        preset["cover_asset_id"] = None
+                        cleared += 1
+                if _is_default_item(item):
+                    doc["items"].pop(k, None)
 
         try:
             _mutate_prefs(repo, owner_id, drive_account_id, _clear, timeout=1.5)
@@ -671,3 +793,183 @@ def enrich_workspace_overview(
             "warmup": _enrich_list(workflows_section.get("warmup")),
         },
     }
+
+
+def save_workflow_fixed_prompts(
+    repo,
+    owner_id: str,
+    source: str,
+    raw_path: str,
+    fixed_prompts: Any,
+    *,
+    drive_account_id: str | None = None,
+) -> dict[str, Any] | None:
+    """Persist per-workflow fixed prompts (prefix/suffix) in VPS native workflow prefs."""
+    src, norm_path = validate_workflow_ref(source, raw_path)
+    key = workflow_key(src, norm_path)
+    normalized_fp = _normalize_fixed_prompts_lenient(fixed_prompts)
+
+    def _apply(doc: dict[str, Any]) -> None:
+        items = doc["items"]
+        cur = dict(items.get(key) or _empty_item())
+        cur["fixed_prompts"] = normalized_fp
+        if _is_default_item(cur):
+            items.pop(key, None)
+        else:
+            if key not in items and len(items) >= MAX_ITEMS:
+                raise APIError("WORKFLOW_PREFS_LIMIT", f"工作流配置记录已达上限（{MAX_ITEMS}）", 422)
+            items[key] = cur
+
+    _mutate_prefs(repo, owner_id, drive_account_id, _apply)
+    return normalized_fp
+
+
+def upsert_workflow_preset(
+    repo,
+    owner_id: str,
+    source: str,
+    raw_path: str,
+    payload: dict[str, Any],
+    *,
+    preset_id: str | None = None,
+    drive_account_id: str | None = None,
+) -> dict[str, Any]:
+    """Create or update a per-workflow parameter preset in VPS native workflow prefs."""
+    from uuid import uuid4
+
+    if not isinstance(payload, dict):
+        raise APIError("WORKFLOW_PRESET_INVALID", "预设请求体格式无效", 422)
+    src, norm_path = validate_workflow_ref(source, raw_path)
+    key = workflow_key(src, norm_path)
+    now = round(time.time(), 3)
+    saved_ref: dict[str, Any] = {}
+
+    def _apply(doc: dict[str, Any]) -> None:
+        items = doc["items"]
+        cur = dict(items.get(key) or _empty_item())
+        presets: list[dict[str, Any]] = list(cur.get("presets") or [])
+
+        if preset_id:
+            idx = next((i for i, p in enumerate(presets) if p.get("id") == preset_id), -1)
+            if idx < 0:
+                raise APIError("WORKFLOW_PRESET_NOT_FOUND", "找不到指定的参数预设", 404)
+            existing = dict(presets[idx])
+            if "name" in payload and payload["name"] is not None:
+                cleaned_name = _CONTROL_CHARS_RE.sub("", str(payload["name"])).strip()[:MAX_PRESET_NAME_LEN]
+                if not cleaned_name:
+                    raise APIError("WORKFLOW_PRESET_INVALID", "预设名称不能为空", 422)
+                existing["name"] = cleaned_name
+            if "starred" in payload and payload["starred"] is not None:
+                existing["starred"] = bool(payload["starred"])
+            if "cover_asset_id" in payload:
+                existing["cover_asset_id"] = _clean_cover_asset_id(payload["cover_asset_id"])
+            if "include_main_prompt" in payload and payload["include_main_prompt"] is not None:
+                existing["include_main_prompt"] = bool(payload["include_main_prompt"])
+            if "values" in payload and payload["values"] is not None:
+                existing["values"] = _clean_preset_values(payload["values"])
+            if "fixed_prompts" in payload:
+                existing["fixed_prompts"] = _normalize_fixed_prompts_lenient(payload["fixed_prompts"])
+            existing["updated_at"] = now
+            presets[idx] = existing
+            saved_ref["preset"] = existing
+        else:
+            raw_name = payload.get("name")
+            cleaned_name = _CONTROL_CHARS_RE.sub("", str(raw_name or "")).strip()[:MAX_PRESET_NAME_LEN]
+            if not cleaned_name:
+                raise APIError("WORKFLOW_PRESET_INVALID", "预设名称不能为空", 422)
+            if len(presets) >= MAX_PRESETS_PER_WORKFLOW:
+                raise APIError("WORKFLOW_PRESET_LIMIT", f"单个工作流最多保存 {MAX_PRESETS_PER_WORKFLOW} 个预设", 422)
+            new_preset: dict[str, Any] = {
+                "id": f"np_{uuid4().hex[:12]}",
+                "name": cleaned_name,
+                "starred": bool(payload.get("starred")),
+                "cover_asset_id": _clean_cover_asset_id(payload.get("cover_asset_id")),
+                "include_main_prompt": bool(payload.get("include_main_prompt")),
+                "values": _clean_preset_values(payload.get("values")),
+                "fixed_prompts": _normalize_fixed_prompts_lenient(payload.get("fixed_prompts")),
+                "created_at": now,
+                "updated_at": now,
+            }
+            presets.insert(0, new_preset)
+            saved_ref["preset"] = new_preset
+
+        cur["presets"] = presets
+        if key not in items and len(items) >= MAX_ITEMS:
+            raise APIError("WORKFLOW_PREFS_LIMIT", f"工作流配置记录已达上限（{MAX_ITEMS}）", 422)
+        items[key] = cur
+
+    _mutate_prefs(repo, owner_id, drive_account_id, _apply)
+    return saved_ref["preset"]
+
+
+def delete_workflow_preset(
+    repo,
+    owner_id: str,
+    source: str,
+    raw_path: str,
+    preset_id: str,
+    *,
+    drive_account_id: str | None = None,
+) -> bool:
+    """Delete a per-workflow preset from VPS native workflow prefs."""
+    src, norm_path = validate_workflow_ref(source, raw_path)
+    key = workflow_key(src, norm_path)
+    deleted_flag = {"deleted": False}
+
+    def _apply(doc: dict[str, Any]) -> None:
+        items = doc["items"]
+        cur = items.get(key)
+        if not cur:
+            return
+        cur = dict(cur)
+        before = list(cur.get("presets") or [])
+        after = [p for p in before if p.get("id") != preset_id]
+        if len(after) != len(before):
+            deleted_flag["deleted"] = True
+            cur["presets"] = after
+            if _is_default_item(cur):
+                items.pop(key, None)
+            else:
+                items[key] = cur
+
+    _mutate_prefs(repo, owner_id, drive_account_id, _apply)
+    return deleted_flag["deleted"]
+
+
+def object_info_cache_key(owner_id: str, drive_account_id: str | None = None) -> str:
+    account = drive_account_id.strip() if isinstance(drive_account_id, str) and drive_account_id.strip() else None
+    if not account:
+        return "native-object-info-" + digest(owner_id)[:32]
+    return "native-object-info-" + digest(f"{owner_id}:{account}")[:32]
+
+
+def load_cached_object_info(repo, owner_id: str, drive_account_id: str | None = None) -> dict[str, Any] | None:
+    key = object_info_cache_key(owner_id, drive_account_id)
+    row = repo.store.get("settings", key, owner_id)
+    if isinstance(row, dict) and isinstance(row.get("nodes"), dict):
+        return row["nodes"]
+    return None
+
+
+def save_cached_object_info(
+    repo,
+    owner_id: str,
+    nodes: dict[str, Any],
+    drive_account_id: str | None = None,
+) -> None:
+    if not isinstance(nodes, dict) or not nodes:
+        return
+    key = object_info_cache_key(owner_id, drive_account_id)
+    doc = {"nodes": nodes, "updated_at": round(time.time(), 3), "drive_account_id": drive_account_id}
+    try:
+        with repo.store.dispatch_lock() as acquired:
+            if not acquired:
+                return
+            existing = repo.store.get("settings", key, owner_id)
+            if existing is not None:
+                repo.store.update("settings", key, doc, owner_id)
+            else:
+                repo.store.create("settings", owner_id, doc, record_id=key)
+    except Exception:
+        log.debug("Failed persisting native object_info cache", exc_info=True)
+
