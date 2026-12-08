@@ -22,6 +22,10 @@ export type DriveWorkflowItem = {
   hidden?: boolean;
   favorite?: boolean;
   last_prepared_at?: number | null;
+  display_name?: string | null;
+  description?: string | null;
+  cover_asset_id?: string | null;
+  llm_prompt_notes?: string | null;
 };
 
 export type WorkflowSortMode = 'recent_prep' | 'modified' | 'name';
@@ -33,6 +37,10 @@ export type WorkflowPrefItem = {
   hidden: boolean;
   favorite: boolean;
   last_prepared_at: number | null;
+  display_name?: string | null;
+  description?: string | null;
+  cover_asset_id?: string | null;
+  llm_prompt_notes?: string | null;
 };
 
 export type WorkflowPrefsResponse = {
@@ -291,6 +299,10 @@ export function applyPrefsToWorkflows(
         hidden: false,
         favorite: false,
         last_prepared_at: null,
+        display_name: null,
+        description: null,
+        cover_asset_id: null,
+        llm_prompt_notes: null,
       };
     }
     const category = pref.category && validCategories.has(pref.category) ? pref.category : null;
@@ -302,6 +314,10 @@ export function applyPrefsToWorkflows(
       last_prepared_at: typeof pref.last_prepared_at === 'number' && Number.isFinite(pref.last_prepared_at)
         ? pref.last_prepared_at
         : null,
+      display_name: pref.display_name ?? null,
+      description: pref.description ?? null,
+      cover_asset_id: pref.cover_asset_id ?? null,
+      llm_prompt_notes: pref.llm_prompt_notes ?? null,
     };
   });
 }
@@ -365,7 +381,7 @@ export function filterDriveWorkflows(
     }
 
     if (query) {
-      const haystack = `${item.path} ${item.category || ''} ${item.source === 'warmup' ? 'api warmup' : ''}`.toLowerCase();
+      const haystack = `${item.path} ${item.display_name || ''} ${item.description || ''} ${item.category || ''} ${item.source === 'warmup' ? 'api warmup' : ''}`.toLowerCase();
       if (!haystack.includes(query)) return false;
     }
     return true;

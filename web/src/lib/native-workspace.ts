@@ -17,6 +17,10 @@ export type WorkspaceWorkflowItem = {
   hidden?: boolean;
   favorite?: boolean;
   last_prepared_at?: number | null;
+  display_name?: string | null;
+  description?: string | null;
+  cover_asset_id?: string | null;
+  llm_prompt_notes?: string | null;
 };
 
 export type WorkspacePluginCategory =

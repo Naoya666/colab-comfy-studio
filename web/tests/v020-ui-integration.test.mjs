@@ -14,10 +14,11 @@ test('App polls account/instance resources and avoids legacy shutdown flags', ()
   assert.doesNotMatch(source, /idle_grace_minutes/);
 });
 
-test('Native-first navigation exposes NativeComfyPage, ModelLibraryPage, and PromptToolsPage', () => {
+test('Native-first navigation exposes NativeComfyPage, NativeWorkflowManagerPage, ModelLibraryPage, and PromptToolsPage', () => {
   const source = read('App.tsx');
-  assert.match(source, /'原生 ComfyUI',\s*'模型库',\s*'作品',\s*'提示词',\s*'任务',\s*'算力',\s*'设置'/);
+  assert.match(source, /'原生 ComfyUI',\s*'资产',\s*'作品',\s*'提示词',\s*'任务',\s*'算力',\s*'设置'/);
   assert.match(source, /<NativeComfyPage\b/);
+  assert.match(source, /<NativeWorkflowManagerPage\b/);
   assert.match(source, /<ModelLibraryPage\b/);
   assert.match(source, /<PromptToolsPage\b/);
 });

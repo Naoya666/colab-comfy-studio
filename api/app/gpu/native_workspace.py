@@ -2741,3 +2741,132 @@ def cleanup_orphan_objects(
         finally:
             if owns_storage:
                 storage.close()
+
+
+_WORKFLOW_SOURCE_ROOTS: dict[str, tuple[str, ...]] = {
+    "comfy": ("user", "default", "workflows"),
+    "archived": ("workflows-archived",),
+    "warmup": ("warmup",),
+}
+
+
+def read_workflow_content(
+    repo,
+    owner_id: str,
+    *,
+    source: str,
+    path: str,
+    account_id: str | None = None,
+    drive: DriveStorage | None = None,
+) -> dict[str, Any]:
+    """Read a native ComfyUI workflow JSON directly from Google Drive (safe online or offline)."""
+    if source not in _WORKFLOW_SOURCE_ROOTS:
+        raise APIError("WORKSPACE_INVALID_SOURCE", "工作流来源无效，仅支持 comfy / archived / warmup", 422)
+    relpath = _validate_workflow_relpath(path)
+    storage, owns_storage, resolved_account_id, _ = _open_drive_for(repo, owner_id, drive=drive, account_id=account_id)
+    if storage is None:
+        raise APIError("DRIVE_NOT_CONNECTED", "尚未连接 Google Drive 账号", 503)
+    try:
+        wdrive = _WorkspaceDrive(storage, owner_id)
+        owner_fid = wdrive.find_owner_folder(create=False)
+        nc_fid = wdrive.find_child_folder(owner_fid, "native-comfy", create=False) if owner_fid else None
+        if not nc_fid:
+            raise APIError("WORKSPACE_NOT_FOUND", "尚未在 Google Drive 中找到原生工作流目录", 404)
+        root_fid = wdrive.find_folder_path(nc_fid, _WORKFLOW_SOURCE_ROOTS[source], create=False)
+        if not root_fid:
+            raise APIError("WORKSPACE_NOT_FOUND", f"未找到工作流：{relpath}", 404)
+        parts = relpath.split("/")
+        parent_fid = wdrive.find_folder_path(root_fid, tuple(parts[:-1]), create=False) if len(parts) > 1 else root_fid
+        if not parent_fid:
+            raise APIError("WORKSPACE_NOT_FOUND", f"未找到工作流：{relpath}", 404)
+        matches = wdrive.find_files_by_name(parent_fid, parts[-1])
+        if not matches:
+            raise APIError("WORKSPACE_NOT_FOUND", f"未找到工作流：{relpath}", 404)
+        file_meta = matches[0]
+        known_size = _int_or_zero(file_meta.get("size")) or None
+        try:
+            parsed = wdrive.download_json(file_meta["id"], known_size=known_size)
+        except ValueError as exc:
+            raise APIError("WORKFLOW_INVALID_JSON", f"工作流文件 JSON 解析失败：{exc}", 422) from exc
+        if not isinstance(parsed, dict):
+            raise APIError("WORKFLOW_INVALID_JSON", "工作流 JSON 根节点必须是对象", 422)
+        return {
+            "source": source,
+            "path": relpath,
+            "workflow": parsed,
+            "file_id": file_meta["id"],
+            "size_bytes": _int_or_zero(file_meta.get("size")),
+            "modified_at": _iso_to_epoch(file_meta.get("modifiedTime")),
+            "drive_account_id": resolved_account_id,
+            "source_origin": "drive",
+        }
+    except APIError:
+        raise
+    except (DriveError, GoogleError) as exc:
+        raise APIError("WORKSPACE_DRIVE_ERROR", f"读取工作流失败：{exc}", 502) from exc
+    finally:
+        if owns_storage:
+            storage.close()
+
+
+def import_workflow_offline(
+    repo,
+    owner_id: str,
+    *,
+    path: str,
+    workflow: dict[str, Any],
+    target: str = "comfy",
+    overwrite: bool = False,
+    account_id: str | None = None,
+    drive: DriveStorage | None = None,
+) -> dict[str, Any]:
+    """Write a native ComfyUI workflow JSON directly to Google Drive while native runtime is offline."""
+    if target not in {"comfy", "warmup"}:
+        raise APIError("WORKSPACE_INVALID_SOURCE", "目标目录仅支持 comfy 或 warmup", 422)
+    relpath = _validate_workflow_relpath(path)
+    if not isinstance(workflow, dict) or not workflow:
+        raise APIError("WORKFLOW_INVALID_JSON", "请提供有效的工作流 JSON 对象", 422)
+    encoded_size = len(json.dumps(workflow, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+    if encoded_size > MAX_WORKFLOW_JSON_BYTES:
+        raise APIError("WORKSPACE_FILE_TOO_LARGE", "工作流 JSON 超过 10 MiB 大小上限", 413)
+
+    with _offline_write_guard(repo, owner_id, reason="workflows:import") as write_lease:
+        storage, owns_storage, resolved_account_id, _ = _open_drive_for(repo, owner_id, drive=drive, account_id=account_id)
+        if storage is None:
+            raise APIError("DRIVE_NOT_CONNECTED", "尚未连接 Google Drive 账号", 503)
+        try:
+            wdrive = _WorkspaceDrive(storage, owner_id, write_guard=write_lease.ensure_held)
+            owner_fid = wdrive.find_owner_folder(create=True)
+            assert owner_fid is not None
+            nc_fid = wdrive.find_child_folder(owner_fid, "native-comfy", create=True)
+            assert nc_fid is not None
+            root_fid = wdrive.find_folder_path(nc_fid, _WORKFLOW_SOURCE_ROOTS[target], create=True)
+            assert root_fid is not None
+            parts = relpath.split("/")
+            parent_fid = (
+                wdrive.find_folder_path(root_fid, tuple(parts[:-1]), create=True)
+                if len(parts) > 1
+                else root_fid
+            )
+            assert parent_fid is not None
+            existing = wdrive.find_files_by_name(parent_fid, parts[-1])
+            if existing and not overwrite:
+                raise APIError("WORKFLOW_CONFLICT", f"工作流「{relpath}」已存在，如需覆盖请勾选覆盖选项", 409)
+            file_id = wdrive.write_json_inplace(parent_fid, parts[-1], workflow)
+            invalidate_workspace_cache(owner_id)
+            invalidate_drive_usage_cache(owner_id)
+            return {
+                "mode": "offline",
+                "source": target,
+                "path": relpath,
+                "file_id": file_id,
+                "size_bytes": encoded_size,
+                "drive_account_id": resolved_account_id,
+            }
+        except APIError:
+            raise
+        except (DriveError, GoogleError) as exc:
+            raise APIError("WORKSPACE_DRIVE_ERROR", f"写入 Google Drive 工作流失败：{exc}", 502) from exc
+        finally:
+            if owns_storage:
+                storage.close()

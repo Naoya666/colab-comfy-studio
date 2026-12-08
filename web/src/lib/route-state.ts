@@ -1,6 +1,18 @@
-export type MainTab = '原生 ComfyUI' | '模型库' | '作品' | '提示词' | '任务' | '算力' | '设置';
+export type MainTab = '原生 ComfyUI' | '资产' | '作品' | '提示词' | '任务' | '算力' | '设置';
+export type AssetsSubTab = 'workflows' | 'models';
 export type ComputeSubTab = 'instances' | 'billing' | 'guard';
 export type SettingsSection = 'accounts' | 'compute' | 'integrations' | 'storage' | 'general';
+
+export const ASSETS_SUB_TABS: readonly AssetsSubTab[] = [
+  'workflows',
+  'models',
+] as const;
+
+const ASSETS_SUB_TAB_SET = new Set<string>(ASSETS_SUB_TABS);
+
+export function isAssetsSubTab(value: string | null | undefined): value is AssetsSubTab {
+  return Boolean(value && ASSETS_SUB_TAB_SET.has(value));
+}
 
 export const COMPUTE_SUB_TABS: readonly ComputeSubTab[] = [
   'instances',
@@ -30,6 +42,7 @@ export function isSettingsSection(value: string | null | undefined): value is Se
 
 export interface RouteState {
   tab: MainTab;
+  assetsSubTab: AssetsSubTab;
   computeSubTab: ComputeSubTab;
   settingsSection: SettingsSection;
   jobId: string;
@@ -38,8 +51,9 @@ export interface RouteState {
 
 const SLUG_TO_TAB: Record<string, MainTab> = {
   native: '原生 ComfyUI',
-  models: '模型库',
-  assets: '模型库',
+  assets: '资产',
+  workflows: '资产',
+  models: '资产',
   gallery: '作品',
   prompts: '提示词',
   reverse: '提示词',
@@ -52,7 +66,7 @@ const SLUG_TO_TAB: Record<string, MainTab> = {
 
 const TAB_TO_SLUG: Record<MainTab, string> = {
   '原生 ComfyUI': 'native',
-  模型库: 'models',
+  资产: 'assets',
   作品: 'gallery',
   提示词: 'prompts',
   任务: 'tasks',
@@ -67,6 +81,19 @@ export function parseHashRoute(hash: string): RouteState {
   const params = new URLSearchParams(rawQuery);
 
   const tab: MainTab = SLUG_TO_TAB[slug] || '原生 ComfyUI';
+  let assetsSubTab: AssetsSubTab = 'workflows';
+  if (tab === '资产') {
+    if (slug === 'models') {
+      assetsSubTab = 'models';
+    } else if (slug === 'workflows') {
+      assetsSubTab = 'workflows';
+    } else {
+      const candidate = sub || params.get('sub') || '';
+      if (isAssetsSubTab(candidate)) {
+        assetsSubTab = candidate;
+      }
+    }
+  }
   let computeSubTab: ComputeSubTab = 'instances';
   if (tab === '算力') {
     const candidate = sub || params.get('sub') || '';
@@ -84,13 +111,16 @@ export function parseHashRoute(hash: string): RouteState {
   const jobId = tab === '任务' ? params.get('job') || '' : '';
   const assetId = tab === '作品' ? params.get('asset') || '' : '';
 
-  return { tab, computeSubTab, settingsSection, jobId, assetId };
+  return { tab, assetsSubTab, computeSubTab, settingsSection, jobId, assetId };
 }
 
 export function formatHashRoute(state: RouteState): string {
   const slug = TAB_TO_SLUG[state.tab] || 'native';
   const params = new URLSearchParams();
   let path = slug;
+  if (state.tab === '资产') {
+    path = state.assetsSubTab === 'models' ? 'assets/models' : 'assets/workflows';
+  }
   if (state.tab === '算力' && state.computeSubTab && state.computeSubTab !== 'instances') {
     path = `compute/${state.computeSubTab}`;
   }

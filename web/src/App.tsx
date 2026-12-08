@@ -7,7 +7,7 @@ import type { JobClearRequest } from './pages/JobsPage';
 import { useGalleryState, type GallerySource } from './hooks/useGalleryState';
 import {
   Sparkles, Zap, Image as ImageIcon, Cpu, Settings as SettingsIcon, Folder, ChevronDown, Plus,
-  Triangle, Boxes, Workflow, HardDrive,
+  Triangle, Boxes, Workflow, HardDrive, Layers,
 } from 'lucide-react';
 import {
   apiFetch, apiMessage, cancelGpuJob, clearGpuJobHistory,
@@ -32,12 +32,18 @@ import {
   writeStoredWorkflowInspect,
   type PendingWorkflowDependencyInspect,
 } from './lib/model-library';
+import {
+  getNativeWorkspaceOverview,
+  type PendingNativeWorkflowImport,
+} from './lib/native-workflows-api';
+import type { WorkspaceWorkflowItem } from './lib/native-workspace';
 import { useDesktopLayout } from './lib/desktop-layout';
 import { useBodyScrollLock } from './lib/modal-scroll-lock';
 import { useSmartPoll } from './lib/smart-poll';
 import {
   formatHashRoute,
   parseHashRoute,
+  type AssetsSubTab,
   type ComputeSubTab,
   type MainTab,
   type SettingsSection,
@@ -48,7 +54,9 @@ import {
 import styles from './gpu.module.css';
 
 const NativeComfyPage = lazy(() => import('./pages/NativeComfyPage').then((m) => ({ default: m.NativeComfyPage })));
+const NativeWorkflowManagerPage = lazy(() => import('./pages/NativeWorkflowManagerPage').then((m) => ({ default: m.NativeWorkflowManagerPage })));
 const ModelLibraryPage = lazy(() => import('./pages/ModelLibraryPage').then((m) => ({ default: m.ModelLibraryPage })));
+const SetNativeWorkflowCoverModal = lazy(() => import('./components/NativeWorkflowModals').then((m) => ({ default: m.SetNativeWorkflowCoverModal })));
 const PromptToolsPage = lazy(() => import('./pages/PromptToolsPage').then((m) => ({ default: m.PromptToolsPage })));
 const SettingsPanel = lazy(() => import('./pages/SettingsPage').then((m) => ({ default: m.SettingsPanel })));
 const GalleryPanel = lazy(() => import('./pages/GalleryPage').then((m) => ({ default: m.GalleryPanel })));
@@ -58,11 +66,11 @@ const JobDetailInspector = lazy(() => import('./components/JobDetailInspector').
 const GalleryViewer = lazy(() => import('./components/GalleryViewer').then((m) => ({ default: m.GalleryViewer })));
 const NativeGalleryPanel = lazy(() => import('./components/NativeGalleryPanel').then((m) => ({ default: m.NativeGalleryPanel })));
 
-const mobileTabs: MainTab[] = ['原生 ComfyUI', '模型库', '作品', '提示词', '任务', '算力'];
-const desktopTabs: MainTab[] = ['原生 ComfyUI', '模型库', '作品', '提示词', '任务', '算力', '设置'];
+const mobileTabs: MainTab[] = ['原生 ComfyUI', '资产', '作品', '提示词', '任务', '算力'];
+const desktopTabs: MainTab[] = ['原生 ComfyUI', '资产', '作品', '提示词', '任务', '算力', '设置'];
 const tabIcons: Record<MainTab, typeof Sparkles> = {
   '原生 ComfyUI': Workflow,
-  模型库: Boxes,
+  资产: Layers,
   作品: ImageIcon,
   提示词: Sparkles,
   任务: Zap,
@@ -95,9 +103,13 @@ export default function App() {
   const [authChecking, setAuthChecking] = useState(() => !isLoggedIn());
   const [manualLogout, setManualLogout] = useState(hasStudioLogout);
   const [tab, setTab] = useState<MainTab>(initialRoute.tab);
+  const [assetsSubTab, setAssetsSubTab] = useState<AssetsSubTab>(initialRoute.assetsSubTab);
   const [computeSubTab, setComputeSubTab] = useState<ComputeSubTab>(initialRoute.computeSubTab);
   const [settingsSection, setSettingsSection] = useState<SettingsSection>(initialRoute.settingsSection);
   const [pendingModelInspect, setPendingModelInspect] = useState<PendingWorkflowDependencyInspect | null>(null);
+  const [pendingNativeImport, setPendingNativeImport] = useState<PendingNativeWorkflowImport | null>(null);
+  const [coverPickerAsset, setCoverPickerAsset] = useState<GalleryAsset | null>(null);
+  const [coverPickerWorkflows, setCoverPickerWorkflows] = useState<WorkspaceWorkflowItem[]>([]);
   const [adminRole, setAdminRole] = useState(false);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
 
@@ -190,6 +202,15 @@ export default function App() {
     () => instances.some((i) => !i.runtime_deleted && activeInstanceStates.has(String(i.state || '').toLowerCase())),
     [instances],
   );
+  const onlineNativeReady = useMemo(
+    () => instances.some(
+      (i) =>
+        !i.runtime_deleted
+        && i.instance_pool === 'native'
+        && ['ready', 'busy', 'retained_idle'].includes(String(i.state || '').toLowerCase()),
+    ),
+    [instances],
+  );
   const hasActiveRecoveryPlans = recoveryPlans.length > 0;
 
   const openReverseWithFile = useCallback((file: File, label?: string) => {
@@ -249,6 +270,7 @@ export default function App() {
     if (typeof window === 'undefined') return;
     const nextHash = formatHashRoute({
       tab,
+      assetsSubTab,
       computeSubTab,
       settingsSection,
       jobId: tab === '任务' ? detailId : '',
@@ -259,7 +281,7 @@ export default function App() {
     if (window.location.hash !== nextHash) {
       window.history.pushState(null, '', nextHash);
     }
-  }, [tab, computeSubTab, settingsSection, detailId, gs.routeAssetId]);
+  }, [tab, assetsSubTab, computeSubTab, settingsSection, detailId, gs.routeAssetId]);
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
@@ -267,6 +289,7 @@ export default function App() {
       const parsed = parseHashRoute(window.location.hash);
       lastRouteHash.current = formatHashRoute(parsed);
       setTab(parsed.tab);
+      setAssetsSubTab(parsed.assetsSubTab);
       setComputeSubTab(parsed.computeSubTab);
       setSettingsSection(parsed.settingsSection);
       setDetailId(parsed.jobId);
@@ -712,7 +735,8 @@ export default function App() {
     } else if (actionTarget.kind === 'gallery') {
       navigate('作品');
     } else if (actionTarget.kind === 'models') {
-      navigate('模型库');
+      setAssetsSubTab('models');
+      navigate('资产');
     }
   }
 
@@ -770,6 +794,24 @@ export default function App() {
         onFavoriteStudio={(asset) => void gs.favorite(asset)}
         onUseStudioForReverse={useAssetForReverse}
         onSendStudioToLlmAssistant={sendAssetToLlmAssistant}
+        onPickNativeWorkflowCover={async (asset) => {
+          try {
+            const overview = await getNativeWorkspaceOverview(false);
+            const list = [
+              ...(overview.workflows?.active || []),
+              ...(overview.workflows?.warmup || []),
+              ...(overview.workflows?.archived || []),
+            ];
+            if (!list.length) {
+              pushToast('暂无可用的原生工作流，请先到「资产 → 工作流」导入或同步工作流', 'warning');
+              return;
+            }
+            setCoverPickerWorkflows(list);
+            setCoverPickerAsset(asset);
+          } catch (cause) {
+            pushToast(`读取原生工作流失败：${apiMessage(cause)}`, 'error');
+          }
+        }}
         onMoveStudio={studioViewerAsset && projects.some((p) => p.id !== studioViewerAsset.project_id)
           ? (asset) => setMoveDialog({ ids: [asset.id], currentProjectId: asset.project_id })
           : undefined}
@@ -778,11 +820,18 @@ export default function App() {
         onFavoriteNative={(asset) => void gs.favoriteNative(asset)}
         onNativeAssetUpdated={(updated) => gs.patchNativeOutputs([updated])}
         onReverseNativeOutput={gs.reverseNativeOutput}
+        onImportNativeWorkflow={(payload) => {
+          setPendingNativeImport(payload);
+          gs.closeViewers();
+          setAssetsSubTab('workflows');
+          setTab('资产');
+        }}
         onInspectWorkflowModels={(handoff) => {
           setPendingModelInspect(handoff);
           writeStoredWorkflowInspect({ ...readStoredWorkflowInspect(), open: true });
           gs.closeViewers();
-          setTab('模型库');
+          setAssetsSubTab('models');
+          setTab('资产');
         }}
         onDeleteNative={gs.setConfirmDeleteNative}
       />
@@ -902,13 +951,44 @@ export default function App() {
             />
           )}
 
-          {tab === '模型库' && (
-            <ModelLibraryPage
-              accounts={accountsLoaded ? accounts : undefined}
-              balances={usage?.accounts}
-              pendingInspect={pendingModelInspect}
-              onConsumePendingInspect={() => setPendingModelInspect(null)}
-            />
+          {tab === '资产' && (
+            <div className={styles.stack}>
+              <div className={styles.gallerySourceBar}>
+                <Segmented<AssetsSubTab>
+                  ariaLabel="资产分类"
+                  value={assetsSubTab}
+                  onChange={setAssetsSubTab}
+                  options={[
+                    { value: 'workflows', label: '工作流', icon: <Workflow size={15} strokeWidth={1.6} aria-hidden /> },
+                    { value: 'models', label: '模型库', icon: <Boxes size={15} strokeWidth={1.6} aria-hidden /> },
+                  ]}
+                />
+              </div>
+
+              {assetsSubTab === 'workflows' ? (
+                <NativeWorkflowManagerPage
+                  gallery={gs.allGallery}
+                  adminRole={adminRole}
+                  onlineNativeReady={onlineNativeReady}
+                  pendingImport={pendingNativeImport}
+                  onConsumePendingImport={() => setPendingNativeImport(null)}
+                  onInspectWorkflowModels={(handoff) => {
+                    setPendingModelInspect(handoff);
+                    writeStoredWorkflowInspect({ ...readStoredWorkflowInspect(), open: true });
+                    setAssetsSubTab('models');
+                  }}
+                  onOpenNative={() => navigate('原生 ComfyUI')}
+                  onToast={pushToast}
+                />
+              ) : (
+                <ModelLibraryPage
+                  accounts={accountsLoaded ? accounts : undefined}
+                  balances={usage?.accounts}
+                  pendingInspect={pendingModelInspect}
+                  onConsumePendingInspect={() => setPendingModelInspect(null)}
+                />
+              )}
+            </div>
           )}
 
           {tab === '作品' && (
@@ -1194,6 +1274,21 @@ export default function App() {
             {viewerNode}
           </section>
         </div>
+      )}
+
+      {coverPickerAsset && (
+        <Suspense fallback={null}>
+          <SetNativeWorkflowCoverModal
+            asset={coverPickerAsset}
+            workflows={coverPickerWorkflows}
+            gallery={gs.allGallery}
+            onClose={() => setCoverPickerAsset(null)}
+            onSaved={(msg) => {
+              setCoverPickerAsset(null);
+              pushToast(msg, 'success');
+            }}
+          />
+        </Suspense>
       )}
 
       <ToastStack items={toasts} onDismiss={(id) => setToasts((curr) => curr.filter((item) => item.id !== id))} />

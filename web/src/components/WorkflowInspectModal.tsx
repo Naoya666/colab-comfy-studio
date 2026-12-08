@@ -49,8 +49,10 @@ export interface WorkflowInspectModalProps {
   sourceHost?: string;
   note?: string;
   thumbUrl?: string;
-  /** Whether the current payload can be imported as a pending Studio workflow draft (ComfyUI PNG). */
+  /** Whether the current payload can be imported into Native ComfyUI workflows. */
   canImportDraft?: boolean;
+  /** Optional label for the import button. */
+  importLabel?: string;
   /** Optional guidance shown when draft import is unavailable (e.g. plain ComfyUI JSON or A1111 PNG). */
   draftUnavailableReason?: string;
   importing?: boolean;
@@ -111,6 +113,7 @@ export function WorkflowInspectModal({
   note,
   thumbUrl,
   canImportDraft = false,
+  importLabel = '导入至原生工作流',
   draftUnavailableReason,
   importing = false,
   error = '',
@@ -661,7 +664,7 @@ export function WorkflowInspectModal({
 
             {canImportDraft && (
               <p className={styles.emptyHint}>
-                草稿仍需补充模型来源与 SHA-256、ComfyUI 版本、节点依赖、object_info、参数映射、GPU 和许可。不会自动安装节点或标记为已验证。
+                点击「{importLabel}」可将此工作流推送至在线原生 ComfyUI 或离线写入 Google Drive 工作区，并可在「资产 → 工作流」中配置封面与分类。
               </p>
             )}
           </div>
@@ -675,7 +678,7 @@ export function WorkflowInspectModal({
                   disabled={importing}
                   onClick={() => void onImportDraft()}
                 >
-                  {importing ? '导入中…' : '导入为待配置草稿'}
+                  {importing ? '导入中…' : importLabel}
                 </button>
               )}
               {hasComfyGraph && graphPreviewData && (

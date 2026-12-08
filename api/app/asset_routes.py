@@ -596,6 +596,9 @@ def _delete_asset(repo: Repository, asset: dict, *, staged_checked: bool = False
     _delete_asset_thumbs(asset)
     delete_pinned_thumb(asset)
     repo.delete_asset(asset["owner_id"], asset["id"])
+    from .gpu import native_workflow_prefs
+
+    native_workflow_prefs.clear_cover_asset(repo, asset["owner_id"], asset["id"])
 
 
 @assets_router.delete("/api/assets/{asset_id}")

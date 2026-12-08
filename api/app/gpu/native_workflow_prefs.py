@@ -25,9 +25,15 @@ log = logging.getLogger(__name__)
 SCHEMA_VERSION = 1
 MAX_CATEGORIES = 64
 MAX_CATEGORY_LEN = 48
+MAX_DISPLAY_NAME_LEN = 120
+MAX_DESCRIPTION_LEN = 600
+MAX_LLM_NOTES_LEN = 4000
+MAX_ASSET_ID_LEN = 128
 MAX_ITEMS = 2000
 VALID_SOURCES = frozenset({"comfy", "warmup"})
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
+_MULTILINE_CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+_ASSET_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 
 
 def prefs_settings_key(owner_id: str, drive_account_id: str | None = None) -> str:
@@ -100,12 +106,43 @@ def validate_workflow_ref(source: Any, raw_path: Any) -> tuple[str, str]:
     return source, norm
 
 
+def _clean_optional_text(raw: Any, *, field: str, max_len: int, multiline: bool = False) -> str | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, str):
+        raise APIError("WORKFLOW_PREFS_INVALID", f"{field} 必须为字符串", 422)
+    pattern = _MULTILINE_CONTROL_RE if multiline else _CONTROL_CHARS_RE
+    cleaned = pattern.sub("", raw).strip()
+    if not cleaned:
+        return None
+    if len(cleaned) > max_len:
+        raise APIError("WORKFLOW_PREFS_INVALID", f"{field} 不能超过 {max_len} 个字符", 422)
+    return cleaned
+
+
+def _clean_cover_asset_id(raw: Any) -> str | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, str):
+        raise APIError("WORKFLOW_PREFS_INVALID", "cover_asset_id 必须为字符串", 422)
+    cleaned = raw.strip()
+    if not cleaned:
+        return None
+    if len(cleaned) > MAX_ASSET_ID_LEN or not _ASSET_ID_RE.fullmatch(cleaned):
+        raise APIError("WORKFLOW_PREFS_INVALID", "cover_asset_id 格式无效", 422)
+    return cleaned
+
+
 def _empty_item() -> dict[str, Any]:
     return {
         "category": None,
         "hidden": False,
         "favorite": False,
         "last_prepared_at": None,
+        "display_name": None,
+        "description": None,
+        "cover_asset_id": None,
+        "llm_prompt_notes": None,
     }
 
 
@@ -115,6 +152,10 @@ def _is_default_item(item: dict[str, Any]) -> bool:
         and not item.get("hidden")
         and not item.get("favorite")
         and item.get("last_prepared_at") is None
+        and item.get("display_name") is None
+        and item.get("description") is None
+        and item.get("cover_asset_id") is None
+        and item.get("llm_prompt_notes") is None
     )
 
 
@@ -157,11 +198,32 @@ def _normalize_doc(raw: Any, drive_account_id: str | None) -> dict[str, Any]:
             last_prepared_at: float | None = None
             if isinstance(ts_raw, (int, float)) and not isinstance(ts_raw, bool) and ts_raw > 0:
                 last_prepared_at = round(float(ts_raw), 3)
+            display_name: str | None = None
+            if isinstance(val.get("display_name"), str):
+                dn = _CONTROL_CHARS_RE.sub("", val["display_name"]).strip()[:MAX_DISPLAY_NAME_LEN]
+                display_name = dn or None
+            description: str | None = None
+            if isinstance(val.get("description"), str):
+                desc = _MULTILINE_CONTROL_RE.sub("", val["description"]).strip()[:MAX_DESCRIPTION_LEN]
+                description = desc or None
+            cover_asset_id: str | None = None
+            if isinstance(val.get("cover_asset_id"), str):
+                cid = val["cover_asset_id"].strip()
+                if cid and _ASSET_ID_RE.fullmatch(cid):
+                    cover_asset_id = cid
+            llm_prompt_notes: str | None = None
+            if isinstance(val.get("llm_prompt_notes"), str):
+                notes = _MULTILINE_CONTROL_RE.sub("", val["llm_prompt_notes"]).strip()[:MAX_LLM_NOTES_LEN]
+                llm_prompt_notes = notes or None
             norm_item = {
                 "category": cat,
                 "hidden": hidden,
                 "favorite": favorite,
                 "last_prepared_at": last_prepared_at,
+                "display_name": display_name,
+                "description": description,
+                "cover_asset_id": cover_asset_id,
+                "llm_prompt_notes": llm_prompt_notes,
             }
             if not _is_default_item(norm_item):
                 items[key] = norm_item
@@ -274,7 +336,17 @@ def update_prefs(
         for row in raw_items:
             if not isinstance(row, dict):
                 raise APIError("WORKFLOW_PREFS_INVALID", "items 中的每一项必须为对象", 422)
-            row_unknown = set(row) - {"source", "path", "category", "hidden", "favorite"}
+            row_unknown = set(row) - {
+                "source",
+                "path",
+                "category",
+                "hidden",
+                "favorite",
+                "display_name",
+                "description",
+                "cover_asset_id",
+                "llm_prompt_notes",
+            }
             if row_unknown:
                 raise APIError("WORKFLOW_PREFS_INVALID", "工作流更新项包含不支持的字段", 422)
             src, norm_path = validate_workflow_ref(row.get("source"), row.get("path"))
@@ -292,6 +364,20 @@ def update_prefs(
                 if type(row["favorite"]) is not bool:
                     raise APIError("WORKFLOW_PREFS_INVALID", "favorite 必须为布尔值", 422)
                 entry["favorite"] = row["favorite"]
+            if "display_name" in row:
+                entry["display_name"] = _clean_optional_text(
+                    row["display_name"], field="display_name", max_len=MAX_DISPLAY_NAME_LEN
+                )
+            if "description" in row:
+                entry["description"] = _clean_optional_text(
+                    row["description"], field="description", max_len=MAX_DESCRIPTION_LEN, multiline=True
+                )
+            if "cover_asset_id" in row:
+                entry["cover_asset_id"] = _clean_cover_asset_id(row["cover_asset_id"])
+            if "llm_prompt_notes" in row:
+                entry["llm_prompt_notes"] = _clean_optional_text(
+                    row["llm_prompt_notes"], field="llm_prompt_notes", max_len=MAX_LLM_NOTES_LEN, multiline=True
+                )
             parsed_items.append(entry)
 
     def _apply(doc: dict[str, Any]) -> None:
@@ -361,6 +447,9 @@ def update_prefs(
                 cur["hidden"] = update["hidden"]
             if "favorite" in update:
                 cur["favorite"] = update["favorite"]
+            for meta_field in ("display_name", "description", "cover_asset_id", "llm_prompt_notes"):
+                if meta_field in update:
+                    cur[meta_field] = update[meta_field]
 
             if _is_default_item(cur):
                 items.pop(key, None)
@@ -394,7 +483,13 @@ def record_workflow_prepared(
             evictable = [
                 (k, v.get("last_prepared_at") or 0.0)
                 for k, v in items.items()
-                if v.get("category") is None and not v.get("hidden") and not v.get("favorite")
+                if v.get("category") is None
+                and not v.get("hidden")
+                and not v.get("favorite")
+                and v.get("display_name") is None
+                and v.get("description") is None
+                and v.get("cover_asset_id") is None
+                and v.get("llm_prompt_notes") is None
             ]
             if evictable:
                 evictable.sort(key=lambda pair: pair[1])
@@ -404,6 +499,57 @@ def record_workflow_prepared(
 
     _mutate_prefs(repo, owner_id, drive_account_id, _apply, timeout=1.5)
     return ts
+
+
+def clear_cover_asset(repo, owner_id: str, asset_id: str) -> int:
+    """Clear cover_asset_id references when a Studio gallery asset is deleted."""
+    if not asset_id:
+        return 0
+    cleared = 0
+    try:
+        rows = repo.store.list("settings", owner_id)
+    except Exception:
+        return 0
+    for row in rows:
+        rid = str(row.get("id") or "")
+        if not rid.startswith("native-workflow-prefs-"):
+            continue
+        items = row.get("items")
+        if not isinstance(items, dict):
+            continue
+        if not any(isinstance(v, dict) and v.get("cover_asset_id") == asset_id for v in items.values()):
+            continue
+        drive_account_id = row.get("drive_account_id")
+
+        def _clear(doc: dict[str, Any]) -> None:
+            nonlocal cleared
+            for k in list(doc["items"]):
+                item = doc["items"][k]
+                if item.get("cover_asset_id") == asset_id:
+                    item["cover_asset_id"] = None
+                    cleared += 1
+                    if _is_default_item(item):
+                        doc["items"].pop(k, None)
+
+        try:
+            _mutate_prefs(repo, owner_id, drive_account_id, _clear, timeout=1.5)
+        except Exception:
+            log.debug("Failed clearing native workflow cover_asset_id=%s", asset_id, exc_info=True)
+    return cleared
+
+
+def _apply_pref_fields(row: dict[str, Any], pref: dict[str, Any]) -> dict[str, Any]:
+    return {
+        **row,
+        "category": pref.get("category"),
+        "hidden": bool(pref.get("hidden")),
+        "favorite": bool(pref.get("favorite")),
+        "last_prepared_at": pref.get("last_prepared_at"),
+        "display_name": pref.get("display_name"),
+        "description": pref.get("description"),
+        "cover_asset_id": pref.get("cover_asset_id"),
+        "llm_prompt_notes": pref.get("llm_prompt_notes"),
+    }
 
 
 def merge_workflows_with_prefs(
@@ -419,15 +565,7 @@ def merge_workflows_with_prefs(
         src = str(wf.get("source") or "")
         path = str(wf.get("path") or "")
         pref = items_map.get(workflow_key(src, path)) or {}
-        enriched.append(
-            {
-                **wf,
-                "category": pref.get("category"),
-                "hidden": bool(pref.get("hidden")),
-                "favorite": bool(pref.get("favorite")),
-                "last_prepared_at": pref.get("last_prepared_at"),
-            }
-        )
+        enriched.append(_apply_pref_fields(wf, pref))
     return {
         "workflows": enriched,
         "categories": categories,
@@ -449,25 +587,17 @@ def enrich_workspace_overview(
     if not isinstance(workflows_section, dict):
         return {**overview, "workflow_categories": categories}
 
-    def _enrich_list(rows: Any) -> list[dict[str, Any]]:
+    def _enrich_list(rows: Any, *, pref_source_override: str | None = None) -> list[dict[str, Any]]:
         if not isinstance(rows, list):
             return []
         out: list[dict[str, Any]] = []
         for row in rows:
             if not isinstance(row, dict):
                 continue
-            src = str(row.get("source") or "")
+            src = pref_source_override or str(row.get("source") or "")
             path = str(row.get("path") or "")
             pref = items_map.get(workflow_key(src, path)) or {}
-            out.append(
-                {
-                    **row,
-                    "category": pref.get("category"),
-                    "hidden": bool(pref.get("hidden")),
-                    "favorite": bool(pref.get("favorite")),
-                    "last_prepared_at": pref.get("last_prepared_at"),
-                }
-            )
+            out.append(_apply_pref_fields(row, pref))
         return out
 
     return {
@@ -476,6 +606,7 @@ def enrich_workspace_overview(
         "workflows": {
             **workflows_section,
             "active": _enrich_list(workflows_section.get("active")),
+            "archived": _enrich_list(workflows_section.get("archived"), pref_source_override="comfy"),
             "warmup": _enrich_list(workflows_section.get("warmup")),
         },
     }

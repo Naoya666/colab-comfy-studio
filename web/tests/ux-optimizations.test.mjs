@@ -105,30 +105,37 @@ test('groupGalleryAssets stacks same-batch assets and prefers favorited cover', 
 
 test('hash route parse and format preserve tab, sub-tab, settings section, and selection state', () => {
   const routes = [
-    { tab: '原生 ComfyUI', computeSubTab: 'instances', settingsSection: 'accounts', jobId: '', assetId: '' },
-    { tab: '模型库', computeSubTab: 'instances', settingsSection: 'accounts', jobId: '', assetId: '' },
-    { tab: '作品', computeSubTab: 'instances', settingsSection: 'accounts', jobId: '', assetId: 'asset-9' },
-    { tab: '提示词', computeSubTab: 'instances', settingsSection: 'accounts', jobId: '', assetId: '' },
-    { tab: '任务', computeSubTab: 'instances', settingsSection: 'accounts', jobId: 'job-42', assetId: '' },
-    { tab: '算力', computeSubTab: 'instances', settingsSection: 'accounts', jobId: '', assetId: '' },
-    { tab: '算力', computeSubTab: 'billing', settingsSection: 'accounts', jobId: '', assetId: '' },
-    { tab: '算力', computeSubTab: 'guard', settingsSection: 'accounts', jobId: '', assetId: '' },
-    { tab: '设置', computeSubTab: 'instances', settingsSection: 'accounts', jobId: '', assetId: '' },
-    { tab: '设置', computeSubTab: 'instances', settingsSection: 'compute', jobId: '', assetId: '' },
-    { tab: '设置', computeSubTab: 'instances', settingsSection: 'integrations', jobId: '', assetId: '' },
-    { tab: '设置', computeSubTab: 'instances', settingsSection: 'storage', jobId: '', assetId: '' },
-    { tab: '设置', computeSubTab: 'instances', settingsSection: 'general', jobId: '', assetId: '' },
+    { tab: '原生 ComfyUI', assetsSubTab: 'workflows', computeSubTab: 'instances', settingsSection: 'accounts', jobId: '', assetId: '' },
+    { tab: '资产', assetsSubTab: 'workflows', computeSubTab: 'instances', settingsSection: 'accounts', jobId: '', assetId: '' },
+    { tab: '资产', assetsSubTab: 'models', computeSubTab: 'instances', settingsSection: 'accounts', jobId: '', assetId: '' },
+    { tab: '作品', assetsSubTab: 'workflows', computeSubTab: 'instances', settingsSection: 'accounts', jobId: '', assetId: 'asset-9' },
+    { tab: '提示词', assetsSubTab: 'workflows', computeSubTab: 'instances', settingsSection: 'accounts', jobId: '', assetId: '' },
+    { tab: '任务', assetsSubTab: 'workflows', computeSubTab: 'instances', settingsSection: 'accounts', jobId: 'job-42', assetId: '' },
+    { tab: '算力', assetsSubTab: 'workflows', computeSubTab: 'instances', settingsSection: 'accounts', jobId: '', assetId: '' },
+    { tab: '算力', assetsSubTab: 'workflows', computeSubTab: 'billing', settingsSection: 'accounts', jobId: '', assetId: '' },
+    { tab: '算力', assetsSubTab: 'workflows', computeSubTab: 'guard', settingsSection: 'accounts', jobId: '', assetId: '' },
+    { tab: '设置', assetsSubTab: 'workflows', computeSubTab: 'instances', settingsSection: 'accounts', jobId: '', assetId: '' },
+    { tab: '设置', assetsSubTab: 'workflows', computeSubTab: 'instances', settingsSection: 'compute', jobId: '', assetId: '' },
+    { tab: '设置', assetsSubTab: 'workflows', computeSubTab: 'instances', settingsSection: 'integrations', jobId: '', assetId: '' },
+    { tab: '设置', assetsSubTab: 'workflows', computeSubTab: 'instances', settingsSection: 'storage', jobId: '', assetId: '' },
+    { tab: '设置', assetsSubTab: 'workflows', computeSubTab: 'instances', settingsSection: 'general', jobId: '', assetId: '' },
   ];
   for (const state of routes) {
     const hash = formatHashRoute(state);
     assert.deepEqual(parseHashRoute(hash), state);
   }
   assert.equal(parseHashRoute('').tab, '原生 ComfyUI');
-  assert.equal(formatHashRoute({ tab: '原生 ComfyUI', computeSubTab: 'instances', settingsSection: 'accounts', jobId: '', assetId: '' }), '#/native');
-  assert.equal(formatHashRoute({ tab: '模型库', computeSubTab: 'instances', settingsSection: 'accounts', jobId: '', assetId: '' }), '#/models');
-  assert.equal(formatHashRoute({ tab: '提示词', computeSubTab: 'instances', settingsSection: 'accounts', jobId: '', assetId: '' }), '#/prompts');
-  // Legacy route aliases redirect cleanly to Native-first tabs
-  assert.equal(parseHashRoute('#/assets/models').tab, '模型库');
+  assert.equal(formatHashRoute({ tab: '原生 ComfyUI', assetsSubTab: 'workflows', computeSubTab: 'instances', settingsSection: 'accounts', jobId: '', assetId: '' }), '#/native');
+  assert.equal(formatHashRoute({ tab: '资产', assetsSubTab: 'workflows', computeSubTab: 'instances', settingsSection: 'accounts', jobId: '', assetId: '' }), '#/assets/workflows');
+  assert.equal(formatHashRoute({ tab: '资产', assetsSubTab: 'models', computeSubTab: 'instances', settingsSection: 'accounts', jobId: '', assetId: '' }), '#/assets/models');
+  assert.equal(formatHashRoute({ tab: '提示词', assetsSubTab: 'workflows', computeSubTab: 'instances', settingsSection: 'accounts', jobId: '', assetId: '' }), '#/prompts');
+  // Legacy & shorthand route aliases redirect cleanly to Assets sub-tabs
+  assert.equal(parseHashRoute('#/models').tab, '资产');
+  assert.equal(parseHashRoute('#/models').assetsSubTab, 'models');
+  assert.equal(parseHashRoute('#/workflows').tab, '资产');
+  assert.equal(parseHashRoute('#/workflows').assetsSubTab, 'workflows');
+  assert.equal(parseHashRoute('#/assets').assetsSubTab, 'workflows');
+  assert.equal(parseHashRoute('#/assets/models').assetsSubTab, 'models');
   assert.equal(parseHashRoute('#/create').tab, '提示词');
   assert.equal(parseHashRoute('#/reverse').tab, '提示词');
   assert.equal(parseHashRoute('#/jobs').tab, '任务');
@@ -137,26 +144,26 @@ test('hash route parse and format preserve tab, sub-tab, settings section, and s
   assert.equal(parseHashRoute('#/compute?sub=billing').computeSubTab, 'billing');
   assert.equal(parseHashRoute('#/compute/unknown').computeSubTab, 'instances');
   assert.equal(
-    formatHashRoute({ tab: '算力', computeSubTab: 'instances', settingsSection: 'accounts', jobId: '', assetId: '' }),
+    formatHashRoute({ tab: '算力', assetsSubTab: 'workflows', computeSubTab: 'instances', settingsSection: 'accounts', jobId: '', assetId: '' }),
     '#/compute',
   );
   assert.equal(
-    formatHashRoute({ tab: '算力', computeSubTab: 'billing', settingsSection: 'accounts', jobId: '', assetId: '' }),
+    formatHashRoute({ tab: '算力', assetsSubTab: 'workflows', computeSubTab: 'billing', settingsSection: 'accounts', jobId: '', assetId: '' }),
     '#/compute/billing',
   );
   assert.equal(
-    formatHashRoute({ tab: '算力', computeSubTab: 'guard', settingsSection: 'accounts', jobId: '', assetId: '' }),
+    formatHashRoute({ tab: '算力', assetsSubTab: 'workflows', computeSubTab: 'guard', settingsSection: 'accounts', jobId: '', assetId: '' }),
     '#/compute/guard',
   );
   assert.equal(parseHashRoute('#/settings/accounts').settingsSection, 'accounts');
   assert.equal(parseHashRoute('#/settings?section=storage').settingsSection, 'storage');
   assert.equal(parseHashRoute('#/settings/unknown').settingsSection, 'accounts');
   assert.equal(
-    formatHashRoute({ tab: '设置', computeSubTab: 'instances', settingsSection: 'accounts', jobId: '', assetId: '' }),
+    formatHashRoute({ tab: '设置', assetsSubTab: 'workflows', computeSubTab: 'instances', settingsSection: 'accounts', jobId: '', assetId: '' }),
     '#/settings',
   );
   assert.equal(
-    formatHashRoute({ tab: '设置', computeSubTab: 'instances', settingsSection: 'integrations', jobId: '', assetId: '' }),
+    formatHashRoute({ tab: '设置', assetsSubTab: 'workflows', computeSubTab: 'instances', settingsSection: 'integrations', jobId: '', assetId: '' }),
     '#/settings/integrations',
   );
 });

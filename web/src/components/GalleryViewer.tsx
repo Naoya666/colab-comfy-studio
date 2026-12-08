@@ -20,6 +20,7 @@ import { useBodyScrollLock } from '../lib/modal-scroll-lock';
 import { bytesLabel } from '../lib/model-library';
 import { extractPng, MAX_IMAGE, type ExtractedWorkflow } from '../lib/png-workflow';
 import type { PendingWorkflowDependencyInspect } from '../lib/model-library';
+import type { PendingNativeWorkflowImport } from '../lib/native-workflows-api';
 import { WorkflowInspectModal } from './WorkflowInspectModal';
 import { GalleryDownloadButton } from './GalleryDownloadButton';
 import { ImageActionSplitButton } from './ImageActionSplitButton';
@@ -75,6 +76,7 @@ export function GalleryViewer({
   activePresetName,
   onSetStudioAsPresetCover,
   onSetStudioAsWorkflowCover,
+  onPickNativeWorkflowCover,
   onMoveStudio,
   onDeleteStudio,
   onStudioAssetUpdated,
@@ -84,6 +86,7 @@ export function GalleryViewer({
   onUpscaleNativeOutput,
   onReverseNativeOutput,
   onImportWorkflowBundle,
+  onImportNativeWorkflow,
   onInspectWorkflowModels,
   onDeleteNative,
 }: {
@@ -116,6 +119,7 @@ export function GalleryViewer({
   activePresetName?: string;
   onSetStudioAsPresetCover?: (asset: GalleryAsset) => void;
   onSetStudioAsWorkflowCover?: (asset: GalleryAsset, workflowKey: string) => void;
+  onPickNativeWorkflowCover?: (asset: GalleryAsset) => void;
   onMoveStudio?: (asset: GalleryAsset) => void;
   onDeleteStudio: (asset: GalleryAsset) => void;
   onStudioAssetUpdated?: (asset: GalleryAsset) => void;
@@ -125,6 +129,7 @@ export function GalleryViewer({
   onUpscaleNativeOutput?: (asset: NativeOutputAsset) => Promise<void>;
   onReverseNativeOutput?: (asset: NativeOutputAsset) => Promise<void>;
   onImportWorkflowBundle?: (bundleJson: string) => Promise<void>;
+  onImportNativeWorkflow?: (payload: PendingNativeWorkflowImport) => void;
   onInspectWorkflowModels?: (handoff: PendingWorkflowDependencyInspect) => void;
   onDeleteNative?: (asset: NativeOutputAsset) => void;
 }) {
@@ -570,7 +575,27 @@ export function GalleryViewer({
   }
 
   async function importExtractedDraft() {
-    if (!extracted || !onImportWorkflowBundle || importingDraft) return;
+    if (!extracted || importingDraft) return;
+    if (onImportNativeWorkflow) {
+      const chosen = extracted.workflow || extracted.prompt;
+      if (!chosen) return;
+      const safeStem = title.replace(/\.[^.]+$/, '').replace(/[^\w\u4e00-\u9fa5-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 48) || 'native-workflow';
+      const token = typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+        ? crypto.randomUUID()
+        : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+      onImportNativeWorkflow({
+        token,
+        filename: `${safeStem}.json`,
+        workflow: chosen,
+        isApiOnly: !extracted.workflow && Boolean(extracted.prompt),
+        sourceHint: `原生作品 PNG · ${title}`,
+        thumbUrl: isImage ? mediaSrc : undefined,
+        suggestedTitle: safeStem,
+      });
+      setExtracted(null);
+      return;
+    }
+    if (!onImportWorkflowBundle) return;
     setImportingDraft(true);
     try {
       const safeStem = title.replace(/\.[^.]+$/, '').replace(/[^\w-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 32) || 'native';
@@ -970,7 +995,18 @@ export function GalleryViewer({
                 {activePresetName ? `设为「${activePresetName}」封面` : '设为预设封面'}
               </button>
             )}
-            {isImage && onSetStudioAsWorkflowCover && (item.asset.workflow_key || viewerJob?.workflow_key) && (
+            {isImage && onPickNativeWorkflowCover && (
+              <button
+                className="button secondary small"
+                type="button"
+                title="选择任意原生工作流并将此图设为封面"
+                onClick={() => onPickNativeWorkflowCover(item.asset)}
+              >
+                <ImageIcon size={14} strokeWidth={1.6} aria-hidden />
+                设为工作流封面
+              </button>
+            )}
+            {isImage && !onPickNativeWorkflowCover && onSetStudioAsWorkflowCover && (item.asset.workflow_key || viewerJob?.workflow_key) && (
               <button
                 className="button secondary small"
                 type="button"
@@ -1118,7 +1154,8 @@ export function GalleryViewer({
         label={title}
         extracted={extracted}
         thumbUrl={isImage ? mediaSrc : undefined}
-        canImportDraft={Boolean(extracted && (extracted.workflow || extracted.prompt) && onImportWorkflowBundle)}
+        canImportDraft={Boolean(extracted && (extracted.workflow || extracted.prompt) && (onImportNativeWorkflow || onImportWorkflowBundle))}
+        importLabel="导入至原生工作流"
         draftUnavailableReason={
           extracted && !extracted.workflow && !extracted.prompt
             ? '检测到 A1111 / Forge 参数图（不含 ComfyUI 节点图），仅供查看与复制提示词和生成参数。'
@@ -1126,7 +1163,7 @@ export function GalleryViewer({
         }
         importing={importingDraft}
         onClose={() => setExtracted(null)}
-        onImportDraft={onImportWorkflowBundle ? () => void importExtractedDraft() : undefined}
+        onImportDraft={(onImportNativeWorkflow || onImportWorkflowBundle) ? () => void importExtractedDraft() : undefined}
         onInspectModels={onInspectWorkflowModels}
       />
 

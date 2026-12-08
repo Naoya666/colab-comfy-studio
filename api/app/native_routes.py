@@ -1,5 +1,6 @@
 """Studio control plane for native ComfyUI. Data plane lives on its own host, subpath, or port."""
 import asyncio
+import json
 import re
 import threading
 import time
@@ -1442,3 +1443,311 @@ async def workspace_cleanup_orphans(body: dict, request: Request, user=Depends(c
         account_id=_optional_account_id(body),
     )
     return ok(result, request)
+
+
+def _normalize_native_workflow_path(raw: Any) -> str:
+    if not isinstance(raw, str) or not raw.strip():
+        raise APIError("WORKFLOW_INVALID_PATH", "请提供有效的工作流文件名", 422)
+    cleaned = raw.strip().replace("\\", "/")
+    if not cleaned.lower().endswith(".json"):
+        cleaned = f"{cleaned}.json"
+    return native_workspace._validate_workflow_relpath(cleaned)
+
+
+@router.get("/workflows/content")
+async def get_native_workflow_content(
+    request: Request,
+    path: str = Query(...),
+    source: str = Query(default="comfy"),
+    account_id: str | None = Query(default=None),
+    user=Depends(current_user),
+):
+    from urllib.parse import quote as url_quote
+
+    from .gpu.model_dependencies import _is_api_prompt_graph, _is_visual_workflow
+
+    if account_id is not None and (not account_id.strip() or len(account_id) > 128):
+        raise APIError("WORKSPACE_INVALID_INPUT", "account_id 格式无效", 422)
+    relpath = native_workspace._validate_workflow_relpath(path)
+    repo = request.app.state.repo
+
+    # When Native ComfyUI is online and ready, prefer reading live comfy workflows from ComfyUI userdata.
+    if source == "comfy" and account_id is None:
+        lease = await asyncio.to_thread(native.active_lease, repo, user["id"])
+        if (
+            lease
+            and lease.get("native_ready")
+            and not lease.get("native_draining")
+            and not native.restart_active(lease)
+        ):
+            try:
+                base, auth = await native.backend_async(repo, user["id"], lease, request.app)
+                encoded = url_quote(f"workflows/{relpath}", safe="")
+                async with _http_client(request.app) as client:
+                    resp = await client.get(
+                        f"{base.rstrip('/')}/api/userdata/{encoded}",
+                        headers=auth,
+                        timeout=15.0,
+                    )
+                if resp.status_code == 200:
+                    parsed = resp.json()
+                    if isinstance(parsed, dict):
+                        drive_account_id = await asyncio.to_thread(
+                            native_workflow_prefs.resolve_drive_account_id, repo, user["id"], lease=lease
+                        )
+                        return ok(
+                            {
+                                "source": "comfy",
+                                "path": relpath,
+                                "workflow": parsed,
+                                "is_ui_graph": _is_visual_workflow(parsed),
+                                "is_api_graph": _is_api_prompt_graph(parsed),
+                                "drive_account_id": drive_account_id,
+                                "source_origin": "live_comfy",
+                            },
+                            request,
+                        )
+            except Exception:
+                pass
+
+    data = await asyncio.to_thread(
+        native_workspace.read_workflow_content,
+        repo,
+        user["id"],
+        source=source,
+        path=relpath,
+        account_id=account_id,
+    )
+    wf = data["workflow"]
+    data["is_ui_graph"] = _is_visual_workflow(wf)
+    data["is_api_graph"] = _is_api_prompt_graph(wf)
+    return ok(data, request)
+
+
+@router.post("/workflows/fetch-url")
+async def fetch_native_workflow_url(body: dict, request: Request, user=Depends(current_user)):
+    from .gpu import workflow_sources
+    from .gpu.model_dependencies import _is_api_prompt_graph, _is_visual_workflow
+    from .gpu.model_sources import ModelError, SourceHTTP, SourceNotFound
+
+    if not isinstance(body, dict) or not isinstance(body.get("url"), str) or not body["url"].strip():
+        raise APIError("WORKFLOW_URL_INVALID", "请提供有效的 HTTPS 工作流链接", 422)
+
+    def _run():
+        http = SourceHTTP()
+        try:
+            return workflow_sources.fetch_workflow_source(
+                http,
+                body["url"].strip(),
+                allow_parameters_only=False,
+                include_preview_thumbnail=True,
+            )
+        finally:
+            http.close()
+
+    try:
+        fetched = await asyncio.to_thread(_run)
+    except SourceNotFound as exc:
+        raise APIError("WORKFLOW_URL_NOT_FOUND", str(exc), 404) from exc
+    except ModelError as exc:
+        raise APIError("WORKFLOW_URL_INVALID", str(exc), 422) from exc
+
+    ui_graph = None
+    api_graph = None
+    if fetched.get("kind") == "png":
+        ext = fetched.get("image_extraction") or {}
+        if _is_visual_workflow(ext.get("workflow")):
+            ui_graph = ext["workflow"]
+        if _is_api_prompt_graph(ext.get("prompt")):
+            api_graph = ext["prompt"]
+    else:
+        payload = fetched.get("payload") or {}
+        if _is_visual_workflow(payload):
+            ui_graph = payload
+        elif _is_api_prompt_graph(payload):
+            api_graph = payload
+        else:
+            if _is_visual_workflow(payload.get("workflow")):
+                ui_graph = payload["workflow"]
+            if _is_api_prompt_graph(payload.get("prompt")):
+                api_graph = payload["prompt"]
+            elif _is_api_prompt_graph(payload.get("api_graph")):
+                api_graph = payload["api_graph"]
+
+    if ui_graph is None and api_graph is None:
+        raise APIError("WORKFLOW_INVALID_JSON", "链接内容不是有效的 ComfyUI 工作流（未检测到画布 JSON 或 API Prompt 图）", 422)
+
+    fmt = "both" if (ui_graph and api_graph) else ("ui" if ui_graph else "api")
+    return ok(
+        {
+            "kind": fetched.get("kind"),
+            "format": fmt,
+            "workflow": ui_graph or api_graph,
+            "ui_graph": ui_graph,
+            "api_graph": api_graph,
+            "source_name": fetched.get("source_name"),
+            "source_host": fetched.get("source_host"),
+            "note": fetched.get("note"),
+            "warnings": fetched.get("warnings") or [],
+            "preview_data_url": fetched.get("preview_data_url"),
+        },
+        request,
+    )
+
+
+@router.post("/workflows/import", status_code=201)
+async def import_native_workflow(body: dict, request: Request, user=Depends(current_user)):
+    """Import a ComfyUI workflow JSON (online via live ComfyUI or offline directly into Google Drive)."""
+    from urllib.parse import quote as url_quote
+
+    from .gpu.model_dependencies import _is_api_prompt_graph, _is_visual_workflow
+
+    admin(user)
+    if not isinstance(body, dict):
+        raise APIError("WORKFLOW_IMPORT_INVALID", "请求体格式无效", 422)
+    allowed = {"path", "name", "workflow", "overwrite", "target", "account_id", "metadata", "convert_api_to_canvas"}
+    unknown = set(body) - allowed
+    if unknown:
+        raise APIError("WORKFLOW_IMPORT_INVALID", "包含不支持的参数字段", 422)
+
+    raw_path = body.get("path") if body.get("path") is not None else body.get("name")
+    relpath = _normalize_native_workflow_path(raw_path)
+    wf = body.get("workflow")
+    if not isinstance(wf, dict) or not wf:
+        raise APIError("WORKFLOW_INVALID_JSON", "请提供有效的工作流 JSON 对象", 422)
+    if not (_is_visual_workflow(wf) or _is_api_prompt_graph(wf)):
+        raise APIError("WORKFLOW_INVALID_JSON", "不是有效的 ComfyUI 画布工作流或 API Prompt 图", 422)
+
+    overwrite = _require_bool(body, "overwrite", False)
+    convert_api = _require_bool(body, "convert_api_to_canvas", True)
+    target = str(body.get("target") or "comfy").strip()
+    if target not in {"comfy", "warmup"}:
+        raise APIError("WORKFLOW_IMPORT_INVALID", "target 仅支持 comfy 或 warmup", 422)
+    account_id = _optional_account_id(body)
+    metadata = body.get("metadata")
+    if metadata is not None and not isinstance(metadata, dict):
+        raise APIError("WORKFLOW_IMPORT_INVALID", "metadata 必须为对象", 422)
+
+    repo = request.app.state.repo
+    lease = await asyncio.to_thread(native.active_lease, repo, user["id"])
+    converted_to_canvas = False
+    is_api_only = _is_api_prompt_graph(wf) and not _is_visual_workflow(wf)
+
+    if lease:
+        if not lease.get("native_ready") or lease.get("native_draining") or native.restart_active(lease):
+            raise APIError(
+                "NATIVE_INSTANCE_TRANSITIONING",
+                "原生 ComfyUI 正在启动、重启或停止中，请等待就绪后再在线导入，或等待停止后离线导入",
+                409,
+                True,
+            )
+        # Online import path: push directly to live ComfyUI!
+        write_id = uuid4().hex
+        await asyncio.to_thread(native.begin_write, repo, lease, write_id=write_id)
+        try:
+            base, auth = await native.backend_async(repo, user["id"], lease, request.app)
+            wf_to_save = wf
+            if target == "comfy" and is_api_only and convert_api:
+                try:
+                    from colab_studio_client.canvas import api_graph_to_canvas
+
+                    object_info = {}
+                    async with _http_client(request.app) as client:
+                        info_resp = await client.get(f"{base.rstrip('/')}/object_info", headers=auth, timeout=20.0)
+                        if info_resp.status_code == 200 and isinstance(info_resp.json(), dict):
+                            object_info = info_resp.json()
+                    converted_res = api_graph_to_canvas(wf, object_info=object_info)
+                    canvas_doc = converted_res.get("canvas") if isinstance(converted_res, dict) and isinstance(converted_res.get("canvas"), dict) else converted_res
+                    if isinstance(canvas_doc, dict) and isinstance(canvas_doc.get("nodes"), list):
+                        wf_to_save = canvas_doc
+                        converted_to_canvas = True
+                except Exception:
+                    wf_to_save = wf
+
+            if target == "warmup":
+                async with _http_client(request.app) as client:
+                    await native_model_api.rpc(
+                        client,
+                        "POST",
+                        base,
+                        native_model_api.headers(base, auth, lease, repo=repo),
+                        "/workflows",
+                        body={"name": relpath, "workflow": wf_to_save, "overwrite": overwrite},
+                    )
+            else:
+                encoded = url_quote(f"workflows/{relpath}", safe="")
+                raw_bytes = json.dumps(wf_to_save, ensure_ascii=False, indent=2).encode("utf-8")
+                async with _http_client(request.app) as client:
+                    resp = await client.post(
+                        f"{base.rstrip('/')}/api/userdata/{encoded}",
+                        params={"overwrite": "true" if overwrite else "false", "full_info": "true"},
+                        headers={**auth, "Content-Type": "application/json"},
+                        content=raw_bytes,
+                        timeout=30.0,
+                    )
+                if resp.status_code == 409:
+                    raise APIError("WORKFLOW_CONFLICT", f"工作流「{relpath}」已存在，如需覆盖请勾选覆盖选项", 409)
+                if resp.status_code >= 400:
+                    raise APIError("NATIVE_WORKFLOW_PUSH_FAILED", f"在线写入原生 ComfyUI 失败（HTTP {resp.status_code}）", 502)
+
+            native_workspace.invalidate_workspace_cache(user["id"])
+            drive_account_id = await asyncio.to_thread(
+                native_workflow_prefs.resolve_drive_account_id, repo, user["id"], lease=lease
+            )
+            result: dict[str, Any] = {
+                "mode": "online",
+                "source": target,
+                "path": relpath,
+                "converted_to_canvas": converted_to_canvas,
+                "drive_account_id": drive_account_id,
+            }
+        finally:
+            await asyncio.to_thread(native.update_write, repo, lease, write_id, finished=True)
+    else:
+        # Offline import path: write directly into Google Drive!
+        wf_to_save = wf
+        if target == "comfy" and is_api_only and convert_api:
+            try:
+                from colab_studio_client.canvas import api_graph_to_canvas
+
+                converted_res = api_graph_to_canvas(wf, object_info={})
+                canvas_doc = converted_res.get("canvas") if isinstance(converted_res, dict) and isinstance(converted_res.get("canvas"), dict) else converted_res
+                if isinstance(canvas_doc, dict) and isinstance(canvas_doc.get("nodes"), list):
+                    wf_to_save = canvas_doc
+                    converted_to_canvas = True
+            except Exception:
+                wf_to_save = wf
+
+        result = await asyncio.to_thread(
+            native_workspace.import_workflow_offline,
+            repo,
+            user["id"],
+            path=relpath,
+            workflow=wf_to_save,
+            target=target,
+            overwrite=overwrite,
+            account_id=account_id,
+        )
+        result["converted_to_canvas"] = converted_to_canvas
+        drive_account_id = result.get("drive_account_id")
+
+    if metadata:
+        meta_item: dict[str, Any] = {"source": target, "path": relpath}
+        for key in ("display_name", "description", "category", "cover_asset_id", "llm_prompt_notes", "favorite", "hidden"):
+            if key in metadata:
+                meta_item[key] = metadata[key]
+        if len(meta_item) > 2:
+            prefs_payload: dict[str, Any] = {"items": [meta_item]}
+            cat_val = metadata.get("category")
+            if isinstance(cat_val, str) and cat_val.strip():
+                prefs_payload["add_category"] = cat_val.strip()
+            prefs = await asyncio.to_thread(
+                native_workflow_prefs.update_prefs,
+                repo,
+                user["id"],
+                prefs_payload,
+                drive_account_id=drive_account_id,
+            )
+            result["prefs"] = prefs
+
+    return ok(result, request, 201)
