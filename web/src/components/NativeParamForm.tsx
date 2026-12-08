@@ -32,11 +32,21 @@ export function NativeParamForm({
   lastUsedSeed?: number | null;
   disabled?: boolean;
 }) {
-  if (!fields.length) return null;
+  const defaultByKey = new Map<string, unknown>();
+  for (const f of fields) defaultByKey.set(f.key, f.default);
+
+  const visibleFields = fields.filter((field) => {
+    if (!field.visible_when) return true;
+    const depKey = field.visible_when.key;
+    const curVal = values[depKey] !== undefined ? values[depKey] : defaultByKey.get(depKey);
+    return curVal === field.visible_when.equals;
+  });
+
+  if (!visibleFields.length) return null;
 
   return (
     <div className={styles.paramList}>
-      {fields.map((field) => {
+      {visibleFields.map((field) => {
         const val = values[field.key] !== undefined ? values[field.key] : field.default;
         const label = friendlyLabel(field.input_name, field.label || field.input_name);
         const hint = field.tooltip || friendlyHint(field.input_name);
@@ -148,7 +158,7 @@ export function NativeParamForm({
                 onChange={(e) => onChange(field.key, e.target.value)}
               >
                 {options.map((opt) => (
-                  <option key={opt} value={opt}>{opt}</option>
+                  <option key={opt} value={opt}>{field.option_labels?.[opt] || opt}</option>
                 ))}
               </select>
             </div>
@@ -229,6 +239,32 @@ export function NativeParamForm({
                   value={numVal}
                   onChange={(e) => onChange(field.key, e.target.value === '' ? '' : Number(e.target.value))}
                 />
+              )}
+              {field.quick_values && field.quick_values.length > 0 && (
+                <div className="actions" style={{ gap: 6, marginTop: 6, flexWrap: 'wrap' }}>
+                  {field.quick_values.map((qv) => {
+                    const active = typeof numVal === 'number' && Math.abs(numVal - qv) < 1e-4;
+                    const chipLabel =
+                      field.key === 'upscale_factor' || field.key === 'scale_by'
+                        ? `${qv}×`
+                        : field.key === 'upscale_max_dimension' || field.key === 'largest_size'
+                          ? (qv % 1024 === 0 ? `${qv / 1024}K (${qv})` : `${qv}px`)
+                          : field.key === 'target_megapixels'
+                            ? `${qv} MP`
+                            : String(qv);
+                    return (
+                      <button
+                        key={qv}
+                        type="button"
+                        className={`button small ${active ? '' : 'secondary'}`}
+                        disabled={disabled}
+                        onClick={() => onChange(field.key, qv)}
+                      >
+                        {chipLabel}
+                      </button>
+                    );
+                  })}
+                </div>
               )}
             </div>
           );

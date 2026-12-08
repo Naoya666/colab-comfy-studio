@@ -52,6 +52,7 @@ import { FixedPromptPanel } from '../components/FixedPromptPanel';
 import { JsonPromptEditor } from '../components/JsonPromptEditor';
 import { NativeParamForm, NativeImageFieldsForm } from '../components/NativeParamForm';
 import { NativePresetPanel } from '../components/NativePresetPanel';
+import { NativePresetLibraryModal } from '../components/NativePresetLibraryModal';
 import {
   NativeCreateResults,
   type NativeOutputEntry,
@@ -93,13 +94,16 @@ import {
   deleteNativeCreatePreset,
   getNativeCreateSchema,
   getNativeCreateStatus,
+  getNativeModelPreparationStatus,
   interruptNativeCreate,
+  prepareNativeCreateModels,
   saveNativeCreateFixedPrompts,
   submitNativeCreate,
   updateNativeCreatePreset,
   uploadNativeCreateImageFile,
   type NativeCreateOutputItem,
   type NativeCreateSchemaResponse,
+  type NativeModelPrepResult,
   type NativeWorkflowPreset,
 } from '../lib/native-create-api';
 import { Card } from '../components/ui';
@@ -243,8 +247,10 @@ export function NativeCreatePage({
   const [randomizeSeed, setRandomizeSeed] = useState(true);
   const [lastUsedSeed, setLastUsedSeed] = useState<number | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  const [prepStatusText, setPrepStatusText] = useState('');
   const [interrupting, setInterrupting] = useState(false);
   const [submitError, setSubmitError] = useState('');
+  const [presetLibraryOpen, setPresetLibraryOpen] = useState(false);
 
   // Image uploads
   const [uploadingFieldKey, setUploadingFieldKey] = useState('');
@@ -887,7 +893,7 @@ export function NativeCreatePage({
     [imageFields, handleUploadImageFile],
   );
 
-  // Submit generation (with Fixed Prompts auto-composition!)
+  // Submit generation (auto-prepares missing preset/local models + Fixed Prompts auto-composition!)
   const handleSubmit = useCallback(async () => {
     if (!selectedRef || !schema?.runnable || submitting) return;
     if (!nativeOnlineReady) {
@@ -895,6 +901,7 @@ export function NativeCreatePage({
       return;
     }
     setSubmitting(true);
+    setPrepStatusText('');
     setSubmitError('');
     try {
       const submitValues: Record<string, unknown> = { ...formValues };
@@ -911,6 +918,47 @@ export function NativeCreatePage({
         );
       }
 
+      // Step 1: Auto-prepare required models (downloads missing preset models from bound HF URLs if not in Drive)
+      setPrepStatusText('正在检查工作流所需模型…');
+      let prep: NativeModelPrepResult = await prepareNativeCreateModels({
+        source: selectedRef.source,
+        path: selectedRef.path,
+        values: submitValues,
+      });
+      const formatPrepProgress = (res: NativeModelPrepResult): string => {
+        const models = res.models || [];
+        const active = models.find((m) => m.state === 'downloading') || models.find((m) => m.state === 'pending');
+        if (!active) return '正在准备所需模型…';
+        const doneCount = models.filter((m) => m.state === 'ready').length;
+        const totalBytes = Number(active.total_bytes || active.size || 0);
+        const curBytes = Number(active.bytes || 0);
+        const pct = totalBytes > 0 && curBytes > 0 ? ` ${Math.min(99, Math.round((curBytes / totalBytes) * 100))}%` : '';
+        const srcLabel = active.source === 'drive' ? '从 Drive 拉取' : active.source === 'external' ? '从公开外链下载' : '准备中';
+        return `准备模型 (${doneCount}/${models.length})：${active.name || '模型'} · ${srcLabel}${pct}`;
+      };
+      if (prep.state === 'preparing' && prep.id) {
+        setPrepStatusText(formatPrepProgress(prep));
+        const startedAt = Date.now();
+        while (prep.state === 'preparing') {
+          if (Date.now() - startedAt > 25 * 60 * 1000) {
+            throw new Error('模型下载等待超时，请检查 Colab 实例状态后重试');
+          }
+          await new Promise((resolve) => window.setTimeout(resolve, 1200));
+          prep = await getNativeModelPreparationStatus(prep.id);
+          if (prep.state === 'preparing') {
+            setPrepStatusText(formatPrepProgress(prep));
+          }
+        }
+      }
+      if (prep.state !== 'ready') {
+        const failures = (prep.models || []).filter((m) => m.state !== 'ready');
+        const detail = prep.message
+          || failures.map((m) => `${m.category || 'model'}/${m.name || ''}：${m.error || m.state}`).join('；')
+          || '模型准备失败，请检查模型库与网络连接';
+        throw new Error(detail);
+      }
+
+      setPrepStatusText('模型就绪，正在提交任务…');
       const res = await submitNativeCreate({
         source: selectedRef.source,
         path: selectedRef.path,
@@ -950,6 +998,7 @@ export function NativeCreatePage({
       onToast(msg, 'error');
     } finally {
       setSubmitting(false);
+      setPrepStatusText('');
     }
   }, [
     selectedRef,
@@ -1122,7 +1171,7 @@ export function NativeCreatePage({
         {submitting ? (
           <>
             <Loader2 size={15} className={styles.spin} aria-hidden />
-            提交中…
+            {prepStatusText ? '准备模型中…' : '提交中…'}
           </>
         ) : (
           <>
@@ -1199,6 +1248,15 @@ export function NativeCreatePage({
                     字段
                   </button>
                 )}
+                <button
+                  type="button"
+                  className="button secondary small"
+                  title="浏览并一键导入内置预设工作流（核心 8 套 + 进阶 3 套）"
+                  onClick={() => setPresetLibraryOpen(true)}
+                >
+                  <Sparkles size={13} aria-hidden />
+                  预设库
+                </button>
                 <button
                   type="button"
                   className="button secondary small"
@@ -1836,6 +1894,7 @@ export function NativeCreatePage({
               title="开始生成"
               aside={projectTitle ? <span className="muted small">{projectTitle}</span> : undefined}
             >
+              {prepStatusText && <p className="status" role="status">{prepStatusText}</p>}
               {submitError && <p className="status error" role="alert">{submitError}</p>}
               {submitButton}
             </Card>
@@ -1845,6 +1904,7 @@ export function NativeCreatePage({
         {/* 桌面端吸底提交栏（与 main 完全一致） */}
         {desktop && (
           <div className={styles.createSubmit}>
+            {prepStatusText && <p className="status" role="status" style={{ margin: 0 }}>{prepStatusText}</p>}
             {submitError && <p className="status error" role="alert" style={{ margin: 0 }}>{submitError}</p>}
             <div className={styles.submitRow}>
               <span>
@@ -2044,6 +2104,23 @@ export function NativeCreatePage({
           onReplace={(tags) => applyPromptLibraryTags(promptModal.target, tags, 'replace')}
           onApplyArtistsToFixed={schema?.runnable ? applyArtistsToFixedPrompt : undefined}
           onClose={() => setPromptModal(null)}
+          onToast={onToast}
+        />
+      )}
+
+      {presetLibraryOpen && (
+        <NativePresetLibraryModal
+          adminRole
+          canWrite={nativeOnlineReady || Boolean(overview?.drive_connected && overview?.offline_writable)}
+          onClose={() => setPresetLibraryOpen(false)}
+          onImported={() => {
+            void loadOverview(true);
+          }}
+          onOpenInCreate={(ref) => {
+            setSelectedRef(ref);
+            void loadOverview(true);
+            void fetchSchema(ref);
+          }}
           onToast={onToast}
         />
       )}

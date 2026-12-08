@@ -53,6 +53,7 @@ import {
   type PendingNativeWorkflowImport,
 } from '../lib/native-workflows-api';
 import { ConfirmDialog, type ToastItem } from '../components/Feedback';
+import { NativePresetLibraryModal } from '../components/NativePresetLibraryModal';
 import {
   NativeWorkflowApiBindModal,
   NativeWorkflowCategoryModal,
@@ -120,6 +121,7 @@ export function NativeWorkflowManagerPage({
   const [bindingWorkflow, setBindingWorkflow] = useState<WorkspaceWorkflowItem | null>(null);
   const [showCategoryModal, setShowCategoryModal] = useState(false);
   const [showImportModal, setShowImportModal] = useState(false);
+  const [showPresetLibrary, setShowPresetLibrary] = useState(false);
   const [activePendingImport, setActivePendingImport] = useState<PendingNativeWorkflowImport | null>(null);
   const [previewTarget, setPreviewTarget] = useState<WorkspaceWorkflowItem | null>(null);
   const [confirmTrash, setConfirmTrash] = useState<WorkspaceWorkflowItem | null>(null);
@@ -834,6 +836,13 @@ export function NativeWorkflowManagerPage({
             </button>
             <button
               type="button"
+              className="button secondary small"
+              onClick={() => setShowPresetLibrary(true)}
+            >
+              <Sparkles size={14} aria-hidden />预设工作流库
+            </button>
+            <button
+              type="button"
               className="button small"
               disabled={!adminRole || (!onlineNativeReady && !driveConnected)}
               title={!adminRole ? '仅管理员可导入工作流' : undefined}
@@ -1064,6 +1073,21 @@ export function NativeWorkflowManagerPage({
             onToast(msg, 'success');
             void loadOverview(false);
           }}
+        />
+      )}
+
+      {showPresetLibrary && (
+        <NativePresetLibraryModal
+          adminRole={adminRole}
+          canWrite={onlineNativeReady || (driveConnected && offlineWritable)}
+          onClose={() => setShowPresetLibrary(false)}
+          onImported={() => {
+            setBucket('active');
+            setCapFilter('all');
+            void loadOverview(true);
+          }}
+          onOpenInCreate={(ref) => onOpenInCreate?.(ref)}
+          onToast={onToast}
         />
       )}
 

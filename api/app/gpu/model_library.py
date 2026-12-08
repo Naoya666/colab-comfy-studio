@@ -408,6 +408,8 @@ class ModelLibrary:
                 extra_warnings = list(fetched.get("warnings") or [])
                 inspect_payload = fetched["payload"]
             result = deps.inspect_workflow(inspect_payload, self.models())
+            from . import native_presets
+            native_presets.enrich_dependency_sources(result.get("dependencies") or [])
             if extra_warnings:
                 result["warnings"] = [*extra_warnings, *(result.get("warnings") or [])]
             result["source_name"] = fetched["source_name"]
@@ -415,7 +417,10 @@ class ModelLibrary:
             if fetched.get("note"):
                 result["source_note"] = fetched["note"]
             return result
-        return deps.inspect_workflow(payload, self.models())
+        result = deps.inspect_workflow(payload, self.models())
+        from . import native_presets
+        native_presets.enrich_dependency_sources(result.get("dependencies") or [])
+        return result
 
     def dependency_record(self, workflow_id, *, rescan=False):
         workflow = self.repo.get("workflows", workflow_id, self.owner)

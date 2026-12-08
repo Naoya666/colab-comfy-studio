@@ -334,6 +334,28 @@ def _clean_optional_digest(raw: Any) -> str | None:
     return None
 
 
+def _clean_preset_id(raw: Any) -> str | None:
+    if raw is None or raw == "":
+        return None
+    if not isinstance(raw, str):
+        raise APIError("WORKFLOW_PREFS_INVALID", "preset_id 必须为字符串", 422)
+    cleaned = raw.strip().lower()
+    if not cleaned:
+        return None
+    if len(cleaned) > 80 or not re.fullmatch(r"[a-z0-9._-]+", cleaned):
+        raise APIError("WORKFLOW_PREFS_INVALID", "preset_id 格式无效", 422)
+    return cleaned
+
+
+def _clean_preset_id_lenient(raw: Any) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    cleaned = raw.strip().lower()
+    if not cleaned or len(cleaned) > 80 or not re.fullmatch(r"[a-z0-9._-]+", cleaned):
+        return None
+    return cleaned
+
+
 def _empty_item() -> dict[str, Any]:
     return {
         "category": None,
@@ -344,6 +366,7 @@ def _empty_item() -> dict[str, Any]:
         "description": None,
         "cover_asset_id": None,
         "llm_prompt_notes": None,
+        "preset_id": None,
         "form_fields": [],
         "fixed_prompts": None,
         "presets": [],
@@ -364,6 +387,7 @@ def _is_default_item(item: dict[str, Any]) -> bool:
         and item.get("description") is None
         and item.get("cover_asset_id") is None
         and item.get("llm_prompt_notes") is None
+        and item.get("preset_id") is None
         and not item.get("form_fields")
         and item.get("fixed_prompts") is None
         and not item.get("presets")
@@ -427,6 +451,7 @@ def _normalize_doc(raw: Any, drive_account_id: str | None) -> dict[str, Any]:
             if isinstance(val.get("llm_prompt_notes"), str):
                 notes = _MULTILINE_CONTROL_RE.sub("", val["llm_prompt_notes"]).strip()[:MAX_LLM_NOTES_LEN]
                 llm_prompt_notes = notes or None
+            preset_id = _clean_preset_id_lenient(val.get("preset_id"))
             form_fields = _normalize_form_fields_lenient(val.get("form_fields"))
             fixed_prompts = _normalize_fixed_prompts_lenient(val.get("fixed_prompts"))
             presets = _normalize_presets_lenient(val.get("presets"))
@@ -443,6 +468,7 @@ def _normalize_doc(raw: Any, drive_account_id: str | None) -> dict[str, Any]:
                 "description": description,
                 "cover_asset_id": cover_asset_id,
                 "llm_prompt_notes": llm_prompt_notes,
+                "preset_id": preset_id,
                 "form_fields": form_fields,
                 "fixed_prompts": fixed_prompts,
                 "presets": presets,
@@ -572,6 +598,7 @@ def update_prefs(
                 "description",
                 "cover_asset_id",
                 "llm_prompt_notes",
+                "preset_id",
                 "form_fields",
             }
             if row_unknown:
@@ -605,6 +632,8 @@ def update_prefs(
                 entry["llm_prompt_notes"] = _clean_optional_text(
                     row["llm_prompt_notes"], field="llm_prompt_notes", max_len=MAX_LLM_NOTES_LEN, multiline=True
                 )
+            if "preset_id" in row:
+                entry["preset_id"] = _clean_preset_id(row["preset_id"])
             if "form_fields" in row:
                 entry["form_fields"] = _clean_form_fields(row["form_fields"])
             parsed_items.append(entry)
@@ -676,7 +705,7 @@ def update_prefs(
                 cur["hidden"] = update["hidden"]
             if "favorite" in update:
                 cur["favorite"] = update["favorite"]
-            for meta_field in ("display_name", "description", "cover_asset_id", "llm_prompt_notes", "form_fields"):
+            for meta_field in ("display_name", "description", "cover_asset_id", "llm_prompt_notes", "preset_id", "form_fields"):
                 if meta_field in update:
                     cur[meta_field] = update[meta_field]
 
@@ -789,6 +818,7 @@ def _apply_pref_fields(row: dict[str, Any], pref: dict[str, Any]) -> dict[str, A
         "description": pref.get("description"),
         "cover_asset_id": pref.get("cover_asset_id"),
         "llm_prompt_notes": pref.get("llm_prompt_notes"),
+        "preset_id": pref.get("preset_id"),
         "form_fields": list(pref.get("form_fields") or []),
         "bound_api_path": pref.get("bound_api_path"),
         "bound_api_canvas_mtime": pref.get("bound_api_canvas_mtime"),

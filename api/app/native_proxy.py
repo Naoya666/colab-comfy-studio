@@ -785,7 +785,12 @@ class NativeGateway:
             if local:
                 channel = native_model_api.headers(base, auth, lease, repo=repo)
                 if request.method == "POST":
-                    task = await native_model_api.start(client, base, channel, repo, lease, json.loads(payload), [], visual=False)
+                    parsed_prompt_body = json.loads(payload)
+                    from .gpu import native_presets
+                    auto_explicit = native_presets.explicit_dependencies_for_graph(
+                        parsed_prompt_body.get("prompt") if isinstance(parsed_prompt_body, dict) else None
+                    )
+                    task = await native_model_api.start(client, base, channel, repo, lease, parsed_prompt_body, auto_explicit, visual=False)
                     last_res_refresh = time.monotonic()
                     while True:
                         if await request.is_disconnected():

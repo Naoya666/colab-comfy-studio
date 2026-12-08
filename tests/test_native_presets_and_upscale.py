@@ -1,0 +1,293 @@
+"""Tests for built-in Native ComfyUI presets (Core 8 + Advanced 3), flexible upscale forms, and auto model prep."""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+from fastapi.testclient import TestClient
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT / "api") not in sys.path:
+    sys.path.insert(0, str(ROOT / "api"))
+
+
+def _make_app(monkeypatch, tmp_path):
+    from app import main as main_mod
+    from app.config import settings
+
+    monkeypatch.setattr(settings, "data_dir", tmp_path)
+    monkeypatch.setattr(settings, "auth_enabled", False)
+    app = main_mod.create_app()
+    return app
+
+
+def test_all_11_builtin_presets_have_verified_hf_urls_and_forms():
+    from app.gpu import native_form, native_presets
+
+    summary = native_presets.list_presets()
+    assert len(summary) == 11
+    assert sum(1 for item in summary if item["tier"] == "core") == 8
+    assert sum(1 for item in summary if item["tier"] == "advanced") == 3
+
+    for item in summary:
+        preset = native_presets.get_preset(item["id"])
+        assert preset is not None
+        assert preset["api_graph"]
+        assert preset["models"]
+        for model in preset["models"]:
+            assert isinstance(model.get("url"), str) and model["url"].startswith("https://huggingface.co/")
+        explicit = native_presets.explicit_dependencies_for_graph(preset["api_graph"], preset_id=preset["id"])
+        assert len(explicit) == len(preset["models"])
+        form = native_form.inspect_api_graph_form(preset["api_graph"], preset_id=preset["id"])
+        assert form["fields"], f"Preset {preset['id']} should expose at least one editable form field"
+
+
+def test_upscale_fast_flexible_scale_and_max_dim_rewiring():
+    from app.gpu import native_form, native_presets
+
+    preset = native_presets.get_preset("upscale-fast")
+    assert preset is not None
+    form = native_form.inspect_api_graph_form(preset["api_graph"], preset_id="upscale-fast")
+    fields = form["fields"]
+    by_key = {f["key"]: f for f in fields}
+    assert {"image_1", "upscale_mode", "upscale_factor", "upscale_max_dimension", "upscale_model"} <= set(by_key)
+    assert by_key["upscale_factor"]["default"] == 2.0
+    assert "4x-AnimeSharp.safetensors" in (by_key["upscale_model"].get("options") or [])
+
+    # Scale mode: 2.5x final -> scale_by = 2.5 / 4 = 0.625, dead max_dim node pruned
+    patched_scale, resolved_scale, _ = native_form.apply_form_values(
+        preset["api_graph"],
+        fields,
+        {
+            "image_1": "photo.png",
+            "upscale_mode": "scale",
+            "upscale_factor": 2.5,
+            "upscale_model": "4x-AnimeSharp.safetensors",
+        },
+    )
+    assert resolved_scale["upscale_mode"] == "scale"
+    assert resolved_scale["upscale_factor"] == 2.5
+    assert patched_scale["4"]["inputs"]["scale_by"] == 0.625
+    assert patched_scale["2"]["inputs"]["model_name"] == "4x-AnimeSharp.safetensors"
+    assert patched_scale["6"]["inputs"]["images"] == ["4", 0]
+    assert "5" not in patched_scale
+
+    # Dynamic HF explicit dependency lookup follows the user-selected AnimeSharp model!
+    explicit = native_presets.explicit_dependencies_for_graph(patched_scale, preset_id="upscale-fast")
+    assert len(explicit) == 1
+    assert explicit[0]["name"] == "4x-AnimeSharp.safetensors"
+    assert "Kim2091/AnimeSharp" in explicit[0]["url"]
+
+    # Max-dimension mode: 6144 rewires SaveImage to node 5 and prunes node 4
+    patched_max, resolved_max, _ = native_form.apply_form_values(
+        preset["api_graph"],
+        fields,
+        {
+            "image_1": "photo.png",
+            "upscale_mode": "max_dim",
+            "upscale_max_dimension": 6144,
+        },
+    )
+    assert resolved_max["upscale_mode"] == "max_dim"
+    assert patched_max["5"]["inputs"]["largest_size"] == 6144
+    assert patched_max["6"]["inputs"]["images"] == ["5", 0]
+    assert "4" not in patched_max
+
+
+def test_seedvr2_and_moss_refine_and_minimax_optional_images():
+    from app.gpu import native_form, native_presets
+
+    # SeedVR2: max_dim rewires BOTH SeedVR2Preprocess and SeedVR2PostProcessing
+    sv = native_presets.get_preset("seedvr2-upscale")
+    sv_fields = native_form.inspect_api_graph_form(sv["api_graph"], preset_id="seedvr2-upscale")["fields"]
+    g_sv, _, _ = native_form.apply_form_values(
+        sv["api_graph"],
+        sv_fields,
+        {
+            "image_1": "blurry.png",
+            "upscale_mode": "max_dim",
+            "upscale_max_dimension": 3072,
+            "seedvr2_model": "seedvr2_7b_sharp_int8_convrot.safetensors",
+            "color_correction_method": "wavelet",
+        },
+    )
+    assert g_sv["3"]["inputs"]["largest_size"] == 3072
+    assert g_sv["4"]["inputs"]["resized_images"] == ["3", 0]
+    assert g_sv["11"]["inputs"]["original_resized_images"] == ["3", 0]
+    assert g_sv["11"]["inputs"]["color_correction_method"] == "wavelet"
+    assert "2" not in g_sv
+    sv_deps = native_presets.explicit_dependencies_for_graph(g_sv, preset_id="seedvr2-upscale")
+    assert any(d["name"] == "seedvr2_7b_sharp_int8_convrot.safetensors" for d in sv_deps)
+
+    # MOSS Refine: disabling pre-upscale bypasses ESRGAN & drops it from explicit deps
+    mr = native_presets.get_preset("moss-image-refine")
+    mr_fields = native_form.inspect_api_graph_form(mr["api_graph"], preset_id="moss-image-refine")["fields"]
+    g_mr, _, _ = native_form.apply_form_values(
+        mr["api_graph"],
+        mr_fields,
+        {"image_1": "portrait.png", "pre_upscale_enabled": False, "target_megapixels": 4.5},
+    )
+    assert g_mr["4"]["inputs"]["image"] == ["1", 0]
+    assert g_mr["4"]["inputs"]["megapixels"] == 4.5
+    assert "2" not in g_mr and "3" not in g_mr
+    mr_deps = native_presets.explicit_dependencies_for_graph(g_mr, preset_id="moss-image-refine")
+    assert not any(d["category"] == "upscale_models" for d in mr_deps)
+
+    # MiniMax H3 I2V: leaving optional last_frame empty prunes node 2 and unlinks last_frame
+    h3 = native_presets.get_preset("minimax-h3-i2v")
+    h3_fields = native_form.inspect_api_graph_form(h3["api_graph"], preset_id="minimax-h3-i2v")["fields"]
+    g_h3, _, _ = native_form.apply_form_values(
+        h3["api_graph"],
+        h3_fields,
+        {"image_1": "first.png", "image_2": ""},
+    )
+    assert g_h3["1"]["inputs"]["image"] == "first.png"
+    assert "2" not in g_h3
+    assert "last_frame" not in g_h3["20"]["inputs"]
+
+
+def test_preset_routes_import_schema_and_auto_prepare(monkeypatch, tmp_path):
+    from app import native_model_api, native_routes
+    from app.gpu import native, native_workflow_prefs, native_workspace
+
+    app = _make_app(monkeypatch, tmp_path)
+    saved_offline: list[dict] = []
+
+    def fake_import_offline(repo, owner_id, *, path, workflow, target="comfy", overwrite=False, account_id=None):
+        saved_offline.append({"path": path, "target": target, "workflow": workflow})
+        return {
+            "mode": "offline",
+            "source": target,
+            "path": path,
+            "drive_account_id": "acc-default",
+            "file_id": f"fid-{target}",
+            "size_bytes": 1234,
+        }
+
+    async def fake_write_warmup(request, repo, owner_id, *, api_path, api_graph, overwrite=True, account_id=None):
+        native_workflow_prefs.upsert_cached_api_doc(
+            repo, owner_id, api_path, api_graph, modified_at=1700000000.0, drive_account_id="acc-default"
+        )
+        return {"mode": "offline", "source": "warmup", "path": api_path, "drive_account_id": "acc-default"}
+
+    monkeypatch.setattr(native, "active_lease", lambda repo, owner_id: None)
+    monkeypatch.setattr(native_workspace, "import_workflow_offline", fake_import_offline)
+    monkeypatch.setattr(native_routes, "_write_warmup_api_doc", fake_write_warmup)
+
+    with TestClient(app) as client:
+        # 1. List presets before import
+        r_list = client.get("/api/gpu/native/presets")
+        assert r_list.status_code == 200
+        presets = r_list.json()["data"]["presets"]
+        assert len(presets) == 11
+        upscale_row = next(p for p in presets if p["id"] == "upscale-fast")
+        assert upscale_row["installed"] is False
+
+        # 2. One-click import upscale-fast
+        r_imp = client.post("/api/gpu/native/presets/upscale-fast/import", json={})
+        assert r_imp.status_code == 201
+        imp_data = r_imp.json()["data"]
+        assert imp_data["preset_id"] == "upscale-fast"
+        assert imp_data["path"] == "presets/upscale-fast.json"
+        assert imp_data["bound_api_path"] == "presets/upscale-fast.json"
+
+        # 3. Preset list now shows installed=True
+        r_list2 = client.get("/api/gpu/native/presets")
+        upscale_row2 = next(p for p in r_list2.json()["data"]["presets"] if p["id"] == "upscale-fast")
+        assert upscale_row2["installed"] is True
+
+        # 4. Quick-Create schema loads from local cache and exposes upscale controls
+        r_schema = client.get(
+            "/api/gpu/native/create/schema",
+            params={"source": "comfy", "path": "presets/upscale-fast.json"},
+        )
+        assert r_schema.status_code == 200
+        schema_data = r_schema.json()["data"]
+        assert schema_data["runnable"] is True
+        assert schema_data["preset_id"] == "upscale-fast"
+        field_keys = [f["key"] for f in schema_data["fields"]]
+        assert "upscale_mode" in field_keys
+        assert "upscale_factor" in field_keys
+        assert "upscale_max_dimension" in field_keys
+        assert "upscale_model" in field_keys
+
+        # 5. Quick-Create auto model preparation forwards patched graph + verified HF URL
+        captured_start: dict = {}
+        fake_lease = {
+            "id": "lease-1",
+            "owner_id": "owner",
+            "native_ready": True,
+            "native_draining": False,
+            "native_drive_account_id": "acc-default",
+        }
+        monkeypatch.setattr(native, "active_lease", lambda repo, owner_id: fake_lease)
+        monkeypatch.setattr(native, "lease_storage", lambda repo, lease: {"model_storage_mode": "local"})
+        monkeypatch.setattr(native, "begin_write", lambda *a, **kw: None)
+        monkeypatch.setattr(native, "update_write", lambda *a, **kw: None)
+
+        async def fake_backend_async(repo, owner_id, lease, app_obj):
+            return "http://127.0.0.1:8188", {"Authorization": "Bearer test"}
+
+        async def fake_start(client_obj, base, auth, repo, lease, workflow, dependencies, *, visual, workflow_ref=None):
+            captured_start["workflow"] = workflow
+            captured_start["dependencies"] = dependencies
+            captured_start["visual"] = visual
+            return {
+                "id": "prep-job-1",
+                "state": "preparing",
+                "models": [
+                    {
+                        "category": "upscale_models",
+                        "name": "4x-AnimeSharp.safetensors",
+                        "state": "downloading",
+                        "source": "external",
+                    }
+                ],
+            }
+
+        monkeypatch.setattr(native, "backend_async", fake_backend_async)
+        monkeypatch.setattr(native_model_api, "headers", lambda *a, **kw: {"X-Studio-Model-Channel": "ch"})
+        monkeypatch.setattr(native_model_api, "start", fake_start)
+
+        r_prep = client.post(
+            "/api/gpu/native/create/prepare",
+            json={
+                "source": "comfy",
+                "path": "presets/upscale-fast.json",
+                "values": {
+                    "image_1": "sample.png",
+                    "upscale_mode": "scale",
+                    "upscale_factor": 3.0,
+                    "upscale_model": "4x-AnimeSharp.safetensors",
+                },
+            },
+        )
+        assert r_prep.status_code == 202
+        prep_data = r_prep.json()["data"]
+        assert prep_data["id"] == "prep-job-1"
+        assert prep_data["state"] == "preparing"
+        assert captured_start["visual"] is False
+        assert captured_start["workflow"]["prompt"]["4"]["inputs"]["scale_by"] == 0.75
+        assert "5" not in captured_start["workflow"]["prompt"]
+        assert len(captured_start["dependencies"]) == 1
+        assert captured_start["dependencies"][0]["name"] == "4x-AnimeSharp.safetensors"
+        assert captured_start["dependencies"][0]["url"].startswith("https://huggingface.co/Kim2091/AnimeSharp/")
+
+
+def test_model_library_inspect_workflow_enriches_preset_hf_links(monkeypatch, tmp_path):
+    from app.gpu import native_presets
+    from app.gpu.model_library import ModelLibrary
+    from app.gpu.storage import Repository
+    from app.storage import JsonStore
+
+    store = JsonStore(tmp_path)
+    repo = Repository(store)
+    lib = ModelLibrary(repo, "owner")
+    preset = native_presets.get_preset("anima-base-t2i")
+    assert preset is not None
+    res = lib.inspect_workflow({"prompt": preset["api_graph"]})
+    deps = res.get("dependencies") or []
+    assert len(deps) == 3
+    for dep in deps:
+        assert dep.get("source_hint", "").startswith("https://huggingface.co/")

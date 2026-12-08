@@ -33,6 +33,7 @@ export type NativeWorkflowImportMetadata = {
   category?: string | null;
   cover_asset_id?: string | null;
   llm_prompt_notes?: string | null;
+  preset_id?: string | null;
   favorite?: boolean;
   hidden?: boolean;
 };
@@ -391,6 +392,69 @@ export function isApiPromptGraph(value: unknown): value is Record<string, unknow
       && typeof (entry as Record<string, unknown>).class_type === 'string'
       && Boolean((entry as Record<string, unknown>).inputs)
       && typeof (entry as Record<string, unknown>).inputs === 'object',
+  );
+}
+
+export type BuiltinNativePresetModel = {
+  category: string;
+  name: string;
+  label: string;
+  approx_gb: number;
+  url?: string | null;
+};
+
+export type BuiltinNativePreset = {
+  id: string;
+  tier: 'core' | 'advanced';
+  category: 'image' | 'video' | 'upscale';
+  category_label: string;
+  title: string;
+  subtitle: string;
+  description: string;
+  recommended_gpu: string;
+  tags: string[];
+  default_path: string;
+  default_category: string;
+  node_count: number;
+  model_count: number;
+  total_approx_gb: number;
+  models: BuiltinNativePresetModel[];
+  installed: boolean;
+  installed_source?: 'comfy' | 'warmup' | null;
+  installed_path?: string | null;
+};
+
+export type ListNativePresetsResponse = {
+  presets: BuiltinNativePreset[];
+  drive_account_id?: string | null;
+};
+
+export type ImportNativePresetResponse = NativeWorkflowImportResponse & {
+  preset_id: string;
+  title: string;
+};
+
+export async function listNativePresets(signal?: AbortSignal): Promise<ListNativePresetsResponse> {
+  return apiFetch<ListNativePresetsResponse>('/api/gpu/native/presets', { signal }, 20000);
+}
+
+export async function importNativePreset(
+  presetId: string,
+  body?: {
+    path?: string;
+    overwrite?: boolean;
+    target?: 'comfy' | 'warmup';
+    category?: string;
+    account_id?: string;
+  },
+): Promise<ImportNativePresetResponse> {
+  return apiFetch<ImportNativePresetResponse>(
+    `/api/gpu/native/presets/${encodeURIComponent(presetId)}/import`,
+    {
+      method: 'POST',
+      body: JSON.stringify(body || {}),
+    },
+    60000,
   );
 }
 

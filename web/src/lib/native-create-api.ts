@@ -27,6 +27,11 @@ export type NativeFormField = {
   max?: number;
   step?: number;
   options?: string[];
+  option_labels?: Record<string, string>;
+  quick_values?: number[];
+  visible_when?: { key: string; equals: unknown };
+  optional?: boolean;
+  virtual?: string;
   tooltip?: string;
   pinned?: boolean;
   is_json?: boolean;
@@ -86,6 +91,7 @@ export type NativeCreateSchemaResponse = {
   category?: string | null;
   cover_asset_id?: string | null;
   llm_prompt_notes?: string | null;
+  preset_id?: string | null;
 };
 
 export type NativeCreateUploadResponse = {
@@ -153,6 +159,53 @@ export async function uploadNativeCreateStudioAsset(studioAssetId: string): Prom
     method: 'POST',
     body: JSON.stringify({ studio_asset_id: studioAssetId }),
   });
+}
+
+export type NativeModelPrepItem = {
+  category?: string;
+  name?: string;
+  state: 'ready' | 'downloading' | 'pending' | 'failed' | string;
+  source?: string | null;
+  host?: string | null;
+  bytes?: number;
+  total_bytes?: number;
+  size?: number;
+  error?: string | null;
+  cache_hit?: boolean;
+};
+
+export type NativeModelPrepResult = {
+  id?: string;
+  state: 'ready' | 'preparing' | 'failed' | string;
+  skipped?: boolean;
+  message?: string | null;
+  models?: NativeModelPrepItem[];
+};
+
+export async function prepareNativeCreateModels(body: {
+  source: 'comfy' | 'warmup';
+  path: string;
+  values: Record<string, unknown>;
+}): Promise<NativeModelPrepResult> {
+  return apiFetch<NativeModelPrepResult>(
+    '/api/gpu/native/create/prepare',
+    {
+      method: 'POST',
+      body: JSON.stringify(body),
+    },
+    30000,
+  );
+}
+
+export async function getNativeModelPreparationStatus(
+  ident: string,
+  signal?: AbortSignal,
+): Promise<NativeModelPrepResult> {
+  return apiFetch<NativeModelPrepResult>(
+    `/api/gpu/native/model-preparation/${encodeURIComponent(ident)}`,
+    { signal },
+    20000,
+  );
 }
 
 export async function submitNativeCreate(body: {

@@ -22,7 +22,10 @@ _IMAGE_LOAD_HINTS = ("loadimage", "loadimagemask")
 _LORA_NODE_HINTS = ("loraloader", "lora_loader", "power lora")
 _GUIDANCE_NODE_HINTS = ("fluxguidance", "cfgguider", "basicguider")
 _CLIP_SKIP_NODE_HINTS = ("clipsetlastlayer",)
-_SAMPLING_SHIFT_HINTS = ("modelsampling",)
+_SAMPLING_SHIFT_HINTS = ("modelsampling", "minimaxh3sigmashift")
+_INLINE_PROMPT_NODE_HINTS = ("minimaxh3",)
+
+_SEEDVR2_COLOR_METHODS = ["lab", "wavelet", "adain", "none"]
 
 _MODEL_INPUT_KEYS = frozenset({
     "ckpt_name",
@@ -172,14 +175,31 @@ def inspect_api_graph_form(
     *,
     custom_fields: list[dict[str, Any]] | None = None,
     object_info: Mapping[str, Any] | None = None,
+    preset_id: str | None = None,
 ) -> dict[str, Any]:
     """Extract editable form fields and all scalar candidate inputs from a ComfyUI API graph."""
+    from . import native_presets
+
     ordered = _ordered_nodes(graph)
     prompt_roles = _find_prompt_roles(graph)
+    variant_options = native_presets.model_variant_options_for_graph(graph, preset_id=preset_id)
 
     fields: list[dict[str, Any]] = []
     seen_targets: set[tuple[str, str]] = set()
     claimed_roles: set[str] = set()
+
+    def _merge_options(primary: list[str] | None, extra: list[str] | None, current: Any = None) -> list[str] | None:
+        merged: list[str] = []
+        seen_opt: set[str] = set()
+        for src in (primary or [], extra or []):
+            for item in src:
+                s = str(item)
+                if s and s not in seen_opt:
+                    seen_opt.add(s)
+                    merged.append(s)
+        if isinstance(current, str) and current.strip() and current.strip() not in seen_opt and merged:
+            merged.insert(0, current.strip())
+        return merged or None
 
     def _lookup_spec(class_type: str, input_name: str) -> dict[str, Any]:
         if not isinstance(object_info, Mapping):
@@ -211,16 +231,24 @@ def inspect_api_graph_form(
         max_val: int | float | None = None,
         step: int | float | None = None,
         options: list[str] | None = None,
+        option_labels: dict[str, str] | None = None,
+        quick_values: list[int | float] | None = None,
+        visible_when: dict[str, Any] | None = None,
+        optional: bool = False,
+        virtual: str | None = None,
+        extra_meta: dict[str, Any] | None = None,
         tooltip: str | None = None,
         pinned: bool = False,
         is_json: bool = False,
+        allow_duplicate_target: bool = False,
     ) -> None:
         target = (node_id, input_name)
-        if target in seen_targets:
+        if not allow_duplicate_target and target in seen_targets:
             return
-        seen_targets.add(target)
+        if not allow_duplicate_target:
+            seen_targets.add(target)
         spec = _lookup_spec(class_type, input_name)
-        eff_options = options if options else spec.get("options")
+        eff_options = _merge_options(options, spec.get("options"), default if options else None)
         eff_min = spec["min"] if min_val is None and "min" in spec else min_val
         eff_max = spec["max"] if max_val is None and "max" in spec else max_val
         eff_step = spec["step"] if step is None and "step" in spec else step
@@ -246,20 +274,33 @@ def inspect_api_graph_form(
             entry["step"] = eff_step
         if eff_options:
             entry["options"] = eff_options
+        if option_labels:
+            entry["option_labels"] = dict(option_labels)
+        if quick_values:
+            entry["quick_values"] = list(quick_values)
+        if visible_when:
+            entry["visible_when"] = dict(visible_when)
+        if optional:
+            entry["optional"] = True
+        if virtual:
+            entry["virtual"] = virtual
+        if extra_meta:
+            entry.update(extra_meta)
         if eff_tip:
             entry["tooltip"] = eff_tip
         if is_json:
             entry["is_json"] = True
         fields.append(entry)
 
-    # Pass 1: Prompt nodes (positive & negative)
+    # Pass 1: Prompt nodes (positive & negative, including inline video prompt nodes like MiniMaxH3)
     for nid, node in ordered:
         cls = str(node.get("class_type") or "")
         cls_l = cls.lower()
         inputs = node.get("inputs") or {}
         if not isinstance(inputs, Mapping):
             continue
-        if any(h in cls_l for h in _PROMPT_NODE_HINTS):
+        is_prompt_node = any(h in cls_l for h in _PROMPT_NODE_HINTS) or any(h in cls_l for h in _INLINE_PROMPT_NODE_HINTS)
+        if is_prompt_node:
             text_field = next(
                 (
                     f
@@ -300,7 +341,7 @@ def inspect_api_graph_form(
                         section="prompt",
                     )
 
-    # Pass 2: LoadImage / reference images
+    # Pass 2: LoadImage / reference images (preserve meaningful custom titles & detect optional empty slots)
     img_idx = 0
     for nid, node in ordered:
         cls = str(node.get("class_type") or "")
@@ -310,17 +351,22 @@ def inspect_api_graph_form(
             continue
         if any(h in cls_l for h in _IMAGE_LOAD_HINTS) and "image" in inputs and not _connected(inputs["image"]):
             img_idx += 1
+            meta_title = (node.get("_meta") or {}).get("title") if isinstance(node.get("_meta"), Mapping) else None
+            has_custom_title = isinstance(meta_title, str) and bool(meta_title.strip()) and meta_title.strip().lower() != cls_l
             title = _node_title(node, nid)
+            default_img = str(inputs["image"] or "")
+            is_optional = (default_img == "") or ("可选" in title) or ("optional" in title.lower())
             _add_field(
                 key=f"image_{nid}",
                 node_id=nid,
                 class_type=cls,
                 node_title=title,
                 input_name="image",
-                label=title if img_idx > 1 else "参考图",
+                label=title if (has_custom_title or img_idx > 1) else "参考图",
                 kind="image",
-                default=str(inputs["image"] or ""),
+                default=default_img,
                 section="image",
+                optional=is_optional,
             )
 
     # Pass 3: Dimensions (width, height) & video/motion options
@@ -395,6 +441,307 @@ def inspect_api_graph_form(
                     max_val=vmax,
                     step=vstep,
                 )
+
+    # Pass 3.5: Upscale / Refine controls (dual-branch scaling, megapixels, upscale model, SeedVR2, ColorTransfer)
+    def _consumers_of(target_nid: str) -> list[tuple[str, str]]:
+        hits: list[tuple[str, str]] = []
+        for cnid, cnode in ordered:
+            cinputs = cnode.get("inputs") or {}
+            if not isinstance(cinputs, Mapping):
+                continue
+            for ck, cv in cinputs.items():
+                if _connected(cv) and str(cv[0]) == target_nid:
+                    hits.append((cnid, str(ck)))
+        return hits
+
+    scale_by_nodes = [
+        (nid, node)
+        for nid, node in ordered
+        if str(node.get("class_type") or "") == "ImageScaleBy"
+        and isinstance((node.get("inputs") or {}).get("scale_by"), (int, float))
+        and not isinstance((node.get("inputs") or {}).get("scale_by"), bool)
+        and not _connected((node.get("inputs") or {}).get("scale_by"))
+    ]
+    max_dim_nodes = [
+        (nid, node)
+        for nid, node in ordered
+        if str(node.get("class_type") or "") == "ImageScaleToMaxDimension"
+        and isinstance((node.get("inputs") or {}).get("largest_size"), (int, float))
+        and not isinstance((node.get("inputs") or {}).get("largest_size"), bool)
+        and not _connected((node.get("inputs") or {}).get("largest_size"))
+    ]
+    handled_scale_nids: set[str] = set()
+    handled_max_dim_nids: set[str] = set()
+
+    # Detect paired ImageScaleBy + ImageScaleToMaxDimension sharing the same upstream image source
+    for s_nid, s_node in scale_by_nodes:
+        s_img = (s_node.get("inputs") or {}).get("image")
+        if not _connected(s_img):
+            continue
+        s_src = (str(s_img[0]), int(s_img[1]))
+        matched_max: tuple[str, Mapping[str, Any]] | None = None
+        for m_nid, m_node in max_dim_nodes:
+            if m_nid in handled_max_dim_nids:
+                continue
+            m_img = (m_node.get("inputs") or {}).get("image")
+            if _connected(m_img) and (str(m_img[0]), int(m_img[1])) == s_src:
+                matched_max = (m_nid, m_node)
+                break
+        if matched_max is None:
+            continue
+        m_nid, m_node = matched_max
+        handled_scale_nids.add(s_nid)
+        handled_max_dim_nids.add(m_nid)
+
+        src_node = graph.get(s_src[0]) if isinstance(graph.get(s_src[0]), Mapping) else {}
+        is_post_4x_model = str(src_node.get("class_type") or "") == "ImageUpscaleWithModel"
+        base_model_scale = 4.0 if is_post_4x_model else 1.0
+        raw_scale_by = float((s_node.get("inputs") or {}).get("scale_by", 1.0))
+        default_factor = round(raw_scale_by * base_model_scale, 2)
+        default_largest = int(round(float((m_node.get("inputs") or {}).get("largest_size", 4096))))
+        default_mode = "max_dim" if (_consumers_of(m_nid) and not _consumers_of(s_nid)) else "scale"
+
+        _add_field(
+            key="upscale_mode",
+            node_id=s_nid,
+            class_type="ImageScaleBy",
+            node_title="缩放方式",
+            input_name="upscale_mode",
+            label="放大方式",
+            kind="select",
+            default=default_mode,
+            section="options",
+            options=["scale", "max_dim"],
+            option_labels={
+                "scale": "按倍率放大（自由倍数）",
+                "max_dim": "锁定最长边（如 2K / 4K）",
+            },
+            virtual="upscale_branch",
+            extra_meta={
+                "scale_node_id": s_nid,
+                "max_dim_node_id": m_nid,
+                "base_model_scale": base_model_scale,
+            },
+            tooltip="可在「按倍率放大」与「锁定输出最长边像素」之间自由切换。",
+            allow_duplicate_target=True,
+        )
+        _add_field(
+            key="upscale_factor",
+            node_id=s_nid,
+            class_type="ImageScaleBy",
+            node_title=_node_title(s_node, s_nid),
+            input_name="scale_by",
+            label="最终放大倍率",
+            kind="float",
+            default=default_factor,
+            section="options",
+            min_val=0.5,
+            max_val=4.0,
+            step=0.25,
+            quick_values=[1, 1.5, 2, 3, 4],
+            visible_when={"key": "upscale_mode", "equals": "scale"},
+            virtual="upscale_factor",
+            extra_meta={"base_model_scale": base_model_scale},
+            tooltip=(
+                "相对原图的最终输出倍率（已自动换算 4× 超分模型后的二次缩放比例）。"
+                if is_post_4x_model
+                else "相对原图的最终输出倍率，支持 0.5×~4× 任意数值。"
+            ),
+        )
+        _add_field(
+            key="upscale_max_dimension",
+            node_id=m_nid,
+            class_type="ImageScaleToMaxDimension",
+            node_title=_node_title(m_node, m_nid),
+            input_name="largest_size",
+            label="目标最长边（像素）",
+            kind="int",
+            default=default_largest,
+            section="options",
+            min_val=512,
+            max_val=8192,
+            step=256,
+            quick_values=[2048, 2560, 3072, 4096, 6144] if is_post_4x_model else [1536, 2048, 2560, 3072, 4096],
+            visible_when={"key": "upscale_mode", "equals": "max_dim"},
+            tooltip="按比例缩放并锁定输出图像的最长边像素值。",
+        )
+
+    # Standalone ImageScaleBy (e.g. img2img scale factor)
+    for s_nid, s_node in scale_by_nodes:
+        if s_nid in handled_scale_nids:
+            continue
+        raw_scale_by = float((s_node.get("inputs") or {}).get("scale_by", 1.0))
+        _add_field(
+            key="scale_by" if "scale_by" not in claimed_roles else f"scale_{s_nid}_by",
+            node_id=s_nid,
+            class_type="ImageScaleBy",
+            node_title=_node_title(s_node, s_nid),
+            input_name="scale_by",
+            label="输出放大倍率",
+            kind="float",
+            default=raw_scale_by,
+            section="options",
+            min_val=0.25,
+            max_val=4.0,
+            step=0.25,
+            quick_values=[1, 1.25, 1.5, 2],
+        )
+        claimed_roles.add("scale_by")
+
+    # Standalone ImageScaleToMaxDimension
+    for m_nid, m_node in max_dim_nodes:
+        if m_nid in handled_max_dim_nids:
+            continue
+        default_largest = int(round(float((m_node.get("inputs") or {}).get("largest_size", 2048))))
+        _add_field(
+            key="largest_size" if "largest_size" not in claimed_roles else f"maxdim_{m_nid}",
+            node_id=m_nid,
+            class_type="ImageScaleToMaxDimension",
+            node_title=_node_title(m_node, m_nid),
+            input_name="largest_size",
+            label="目标最长边（像素）",
+            kind="int",
+            default=default_largest,
+            section="options",
+            min_val=512,
+            max_val=8192,
+            step=256,
+            quick_values=[1536, 2048, 3072, 4096],
+        )
+        claimed_roles.add("largest_size")
+
+    # ImageScaleToTotalPixels (e.g. moss-image-refine) + optional pre-upscale bypass
+    has_pre_upscale_toggle = False
+    for nid, node in ordered:
+        cls = str(node.get("class_type") or "")
+        inputs = node.get("inputs") or {}
+        if cls != "ImageScaleToTotalPixels" or not isinstance(inputs, Mapping):
+            continue
+        mp_val = inputs.get("megapixels")
+        if isinstance(mp_val, (int, float)) and not isinstance(mp_val, bool) and not _connected(mp_val):
+            _add_field(
+                key="target_megapixels" if "target_megapixels" not in claimed_roles else f"mp_{nid}",
+                node_id=nid,
+                class_type=cls,
+                node_title=_node_title(node, nid),
+                input_name="megapixels",
+                label="目标总像素（MP）",
+                kind="float",
+                default=float(mp_val),
+                section="options",
+                min_val=0.5,
+                max_val=16.0,
+                step=0.5,
+                quick_values=[1.5, 2, 3, 4, 6, 8],
+                tooltip="按总像素数（百万像素）保持原图长宽比缩放，L4 推荐 2~6 MP。",
+            )
+            claimed_roles.add("target_megapixels")
+        img_ref = inputs.get("image")
+        if _connected(img_ref):
+            up_nid = str(img_ref[0])
+            up_node = graph.get(up_nid) if isinstance(graph.get(up_nid), Mapping) else {}
+            if str(up_node.get("class_type") or "") == "ImageUpscaleWithModel":
+                up_inputs = up_node.get("inputs") or {}
+                orig_ref = up_inputs.get("image")
+                loader_ref = up_inputs.get("upscale_model")
+                if _connected(orig_ref):
+                    has_pre_upscale_toggle = True
+                    _add_field(
+                        key="pre_upscale_enabled",
+                        node_id=nid,
+                        class_type=cls,
+                        node_title="前置超分开关",
+                        input_name="pre_upscale_enabled",
+                        label="启用前置像素超分",
+                        kind="bool",
+                        default=True,
+                        section="options",
+                        virtual="pre_upscale_bypass",
+                        extra_meta={
+                            "upscale_node_id": up_nid,
+                            "loader_node_id": str(loader_ref[0]) if _connected(loader_ref) else None,
+                            "orig_image_ref": [str(orig_ref[0]), int(orig_ref[1])],
+                        },
+                        tooltip="开启后先经像素超分模型放大再精修；关闭则直接对原图缩放精修（不下载超分模型）。",
+                        allow_duplicate_target=True,
+                    )
+
+    # UpscaleModelLoader, SeedVR2 UNETLoader, SeedVR2PostProcessing, ColorTransfer
+    has_seedvr2_nodes = any(str(n.get("class_type") or "").startswith("SeedVR2") for _, n in ordered)
+    for nid, node in ordered:
+        cls = str(node.get("class_type") or "")
+        inputs = node.get("inputs") or {}
+        if not isinstance(inputs, Mapping):
+            continue
+        title = _node_title(node, nid)
+        if cls == "UpscaleModelLoader" and isinstance(inputs.get("model_name"), str) and not _connected(inputs["model_name"]):
+            preset_opts = variant_options.get((nid, "model_name"))
+            _add_field(
+                key="upscale_model" if "upscale_model" not in claimed_roles else f"upscale_model_{nid}",
+                node_id=nid,
+                class_type=cls,
+                node_title=title,
+                input_name="model_name",
+                label="超分模型",
+                kind="select" if (preset_opts or _lookup_spec(cls, "model_name").get("options")) else "text",
+                default=inputs["model_name"],
+                section="options",
+                options=preset_opts,
+                visible_when={"key": "pre_upscale_enabled", "equals": True} if has_pre_upscale_toggle else None,
+                tooltip="写实推荐 4x-UltraSharp / 4xNomos8kSC，二次元推荐 4x-AnimeSharp。",
+            )
+            claimed_roles.add("upscale_model")
+        elif (
+            has_seedvr2_nodes
+            and cls == "UNETLoader"
+            and isinstance(inputs.get("unet_name"), str)
+            and "seedvr2" in inputs["unet_name"].lower()
+            and not _connected(inputs["unet_name"])
+        ):
+            preset_opts = variant_options.get((nid, "unet_name"))
+            _add_field(
+                key="seedvr2_model",
+                node_id=nid,
+                class_type=cls,
+                node_title=title,
+                input_name="unet_name",
+                label="SeedVR2 模型档位",
+                kind="select" if (preset_opts or _lookup_spec(cls, "unet_name").get("options")) else "text",
+                default=inputs["unet_name"],
+                section="options",
+                options=preset_opts,
+                tooltip="3B 轻量快速（T4 可跑）；7B / 7B Sharp 锐度与细节更强（推荐 L4）。",
+            )
+        elif cls == "SeedVR2PostProcessing" and isinstance(inputs.get("color_correction_method"), str) and not _connected(inputs["color_correction_method"]):
+            _add_field(
+                key="color_correction_method",
+                node_id=nid,
+                class_type=cls,
+                node_title=title,
+                input_name="color_correction_method",
+                label="锁色方式",
+                kind="select",
+                default=inputs["color_correction_method"],
+                section="options",
+                options=list(_SEEDVR2_COLOR_METHODS),
+                tooltip="lab / wavelet 可有效保持原图色调，避免扩散偏色。",
+            )
+        elif cls == "ColorTransfer" and isinstance(inputs.get("strength"), (int, float)) and not isinstance(inputs.get("strength"), bool) and not _connected(inputs["strength"]):
+            _add_field(
+                key="color_match_strength",
+                node_id=nid,
+                class_type=cls,
+                node_title=title,
+                input_name="strength",
+                label="LAB 锁色强度",
+                kind="float",
+                default=float(inputs["strength"]),
+                section="options",
+                min_val=0.0,
+                max_val=1.0,
+                step=0.05,
+                tooltip="控制精修后向原图对齐色彩的强度，0 为不锁色，0.75 为推荐值。",
+            )
 
     # Pass 4: Sampler, Guidance, Shift & CLIP Skip controls (supports multi-stage samplers)
     sampler_idx = 0
@@ -555,7 +902,12 @@ def inspect_api_graph_form(
                     break
 
         if is_shift:
-            for skey, slabel in (("shift", "采样偏移（Shift）"), ("max_shift", "最大偏移"), ("base_shift", "基础偏移")):
+            for skey, slabel in (
+                ("shift", "采样偏移（Shift）"),
+                ("shift_video", "视频采样偏移"),
+                ("max_shift", "最大偏移"),
+                ("base_shift", "基础偏移"),
+            ):
                 val = inputs.get(skey)
                 if isinstance(val, (int, float)) and not isinstance(val, bool) and not _connected(val):
                     _add_field(
@@ -691,6 +1043,33 @@ def inspect_api_graph_form(
     }
 
 
+def _rewire_node_output(patched: dict[str, dict[str, Any]], old_nid: str, new_ref: list[Any]) -> None:
+    """Replace all references to [old_nid, 0] across the graph with new_ref."""
+    for node in patched.values():
+        if not isinstance(node, dict):
+            continue
+        inputs = node.get("inputs")
+        if not isinstance(inputs, dict):
+            continue
+        for k, v in list(inputs.items()):
+            if _connected(v) and str(v[0]) == old_nid and int(v[1]) == 0:
+                inputs[k] = list(new_ref)
+
+
+def _prune_node_and_links(patched: dict[str, dict[str, Any]], dead_nid: str) -> None:
+    """Delete dead_nid from patched graph and remove any downstream inputs referencing it."""
+    patched.pop(dead_nid, None)
+    for node in patched.values():
+        if not isinstance(node, dict):
+            continue
+        inputs = node.get("inputs")
+        if not isinstance(inputs, dict):
+            continue
+        for k, v in list(inputs.items()):
+            if _connected(v) and str(v[0]) == dead_nid:
+                inputs.pop(k, None)
+
+
 def apply_form_values(
     graph: Mapping[str, Mapping[str, Any]],
     fields: list[Mapping[str, Any]],
@@ -702,19 +1081,41 @@ def apply_form_values(
     patched = copy.deepcopy(dict(graph))
     resolved: dict[str, Any] = {}
     used_seed: int | None = None
+    deferred_rewires: list[tuple[Mapping[str, Any], Any]] = []
+    optional_empty_image_nids: list[str] = []
 
     for field in fields:
         key = str(field["key"])
         nid = str(field["node_id"])
         iname = str(field["input_name"])
         kind = str(field.get("kind") or "text")
+        virtual = field.get("virtual")
+        raw = values.get(key, field.get("default"))
+
+        if virtual in {"upscale_branch", "pre_upscale_bypass"}:
+            deferred_rewires.append((field, raw))
+            continue
+
         if nid not in patched or not isinstance(patched[nid], Mapping):
             continue
         inputs = patched[nid].get("inputs")
         if not isinstance(inputs, dict) or iname not in inputs or _connected(inputs[iname]):
             continue
 
-        raw = values.get(key, field.get("default"))
+        if virtual == "upscale_factor":
+            base_scale = float(field.get("base_model_scale") or 1.0)
+            try:
+                factor = float(raw)
+            except (TypeError, ValueError):
+                factor = float(field.get("default") or 1.0)
+            if field.get("min") is not None:
+                factor = max(float(field["min"]), factor)
+            if field.get("max") is not None:
+                factor = min(float(field["max"]), factor)
+            factor = round(factor, 4)
+            inputs[iname] = round(factor / base_scale, 4)
+            resolved[key] = factor
+            continue
 
         if kind == "seed":
             parsed_seed: int | None = None
@@ -761,6 +1162,45 @@ def apply_form_values(
             sval = "" if raw is None else str(raw)
             inputs[iname] = sval
             resolved[key] = sval
+            if kind == "image" and field.get("optional") and not sval.strip():
+                optional_empty_image_nids.append(nid)
+
+    # Apply structural rewires after scalar values are patched
+    for field, raw in deferred_rewires:
+        key = str(field["key"])
+        virtual = field.get("virtual")
+        if virtual == "upscale_branch":
+            mode = str(raw or field.get("default") or "scale").strip()
+            if mode not in {"scale", "max_dim"}:
+                mode = "scale"
+            resolved[key] = mode
+            s_nid = str(field.get("scale_node_id") or "")
+            m_nid = str(field.get("max_dim_node_id") or "")
+            if mode == "max_dim" and s_nid and m_nid and m_nid in patched:
+                _rewire_node_output(patched, s_nid, [m_nid, 0])
+                patched.pop(s_nid, None)
+            elif mode == "scale" and s_nid and m_nid and s_nid in patched:
+                _rewire_node_output(patched, m_nid, [s_nid, 0])
+                patched.pop(m_nid, None)
+        elif virtual == "pre_upscale_bypass":
+            enabled = bool(field.get("default", True) if raw is None else raw)
+            resolved[key] = enabled
+            if not enabled:
+                nid = str(field.get("node_id") or "")
+                up_nid = str(field.get("upscale_node_id") or "")
+                loader_nid = str(field.get("loader_node_id") or "")
+                orig_ref = field.get("orig_image_ref")
+                if nid in patched and isinstance(orig_ref, list) and len(orig_ref) == 2:
+                    node_inputs = patched[nid].get("inputs")
+                    if isinstance(node_inputs, dict):
+                        node_inputs["image"] = list(orig_ref)
+                if up_nid:
+                    patched.pop(up_nid, None)
+                if loader_nid:
+                    patched.pop(loader_nid, None)
+
+    for dead_img_nid in optional_empty_image_nids:
+        _prune_node_and_links(patched, dead_img_nid)
 
     return patched, resolved, used_seed
 

@@ -22,6 +22,7 @@ from .gpu import (
     native_config,
     native_form,
     native_output_attribution,
+    native_presets,
     native_restart,
     native_workflow_prefs,
     native_workspace,
@@ -1080,6 +1081,26 @@ def _valid_workflow_ref(ref):
             and isinstance(ref.get("path"), str) and bool(ref["path"].strip()))
 
 
+def _merge_explicit_model_deps(
+    caller_deps: Any,
+    auto_deps: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Combine caller-supplied explicit model dependencies with verified preset HF sources."""
+    merged: list[dict[str, Any]] = list(caller_deps) if isinstance(caller_deps, list) else []
+    if not auto_deps:
+        return merged
+    seen: set[tuple[str, str]] = set()
+    for item in merged:
+        if isinstance(item, dict) and isinstance(item.get("category"), str) and isinstance(item.get("name"), str):
+            seen.add((item["category"].strip().lower(), item["name"].strip().lower()))
+    for item in auto_deps:
+        key = (str(item.get("category") or "").strip().lower(), str(item.get("name") or "").strip().lower())
+        if key not in seen:
+            seen.add(key)
+            merged.append(item)
+    return merged
+
+
 @router.post("/model-preparation", status_code=202)
 async def prepare_models(body: dict, request: Request, user=Depends(current_user)):
     repo, lease = await asyncio.to_thread(_local_lease, request, user["id"])
@@ -1092,10 +1113,50 @@ async def prepare_models(body: dict, request: Request, user=Depends(current_user
         raise APIError("NATIVE_MODEL_INPUT", "请提供工作流 JSON 或选择 Drive 工作流，并可附带显式模型依赖", 422)
     workflow = None
     workflow_ref = body.get("workflow_ref")
+    auto_explicit: list[dict[str, Any]] = []
     if has_workflow:
         workflow = body["workflow"]
         if "prompt" not in workflow and "workflow" not in workflow:
             workflow = {"workflow": workflow} if "nodes" in workflow else {"prompt": workflow}
+        api_candidate = _extract_pure_api_graph(workflow.get("prompt") if isinstance(workflow, dict) else None)
+        if api_candidate:
+            auto_explicit = native_presets.explicit_dependencies_for_graph(api_candidate)
+    elif workflow_ref is not None:
+        try:
+            drive_account_id = await asyncio.to_thread(
+                native_workflow_prefs.resolve_drive_account_id, repo, user["id"], lease=lease
+            )
+            prefs = await asyncio.to_thread(
+                native_workflow_prefs.load_prefs, repo, user["id"], drive_account_id
+            )
+            wsrc = workflow_ref["source"]
+            wpath = workflow_ref["path"]
+            pref_item = (prefs.get("items") or {}).get(native_workflow_prefs.workflow_key(wsrc, wpath)) or {}
+            preset_id = pref_item.get("preset_id")
+            api_candidate = None
+            api_lookup_path = wpath if wsrc == "warmup" else pref_item.get("bound_api_path")
+            if api_lookup_path:
+                cached = await asyncio.to_thread(
+                    native_workflow_prefs.get_cached_api_doc,
+                    repo,
+                    user["id"],
+                    api_lookup_path,
+                    drive_account_id=drive_account_id,
+                )
+                if isinstance(cached, dict) and isinstance(cached.get("api_graph"), dict):
+                    api_candidate = cached["api_graph"]
+            if api_candidate is None and preset_id:
+                preset_doc = native_presets.get_preset(preset_id)
+                if preset_doc:
+                    api_candidate = preset_doc["api_graph"]
+            if api_candidate:
+                auto_explicit = native_presets.explicit_dependencies_for_graph(
+                    api_candidate,
+                    preset_id=preset_id,
+                )
+        except Exception:
+            auto_explicit = []
+    effective_deps = _merge_explicit_model_deps(body.get("dependencies", []), auto_explicit)
     write_id = uuid4().hex
     await asyncio.to_thread(native.begin_write, repo, lease, write_id=write_id)
     try:
@@ -1103,7 +1164,7 @@ async def prepare_models(body: dict, request: Request, user=Depends(current_user
         async with _http_client(request.app) as client:
             result = await native_model_api.start(
                 client, base, native_model_api.headers(base, auth, lease, repo=repo), repo, lease,
-                workflow, body.get("dependencies", []), visual=True, workflow_ref=workflow_ref,
+                workflow, effective_deps, visual=True, workflow_ref=workflow_ref,
             )
         if workflow_ref is not None:
             try:
@@ -1881,7 +1942,7 @@ async def import_native_workflow(body: dict, request: Request, user=Depends(curr
 
     if metadata:
         meta_item: dict[str, Any] = {"source": target, "path": relpath}
-        for key in ("display_name", "description", "category", "cover_asset_id", "llm_prompt_notes", "favorite", "hidden"):
+        for key in ("display_name", "description", "category", "cover_asset_id", "llm_prompt_notes", "preset_id", "favorite", "hidden"):
             if key in metadata:
                 meta_item[key] = metadata[key]
         if len(meta_item) > 2:
@@ -1899,6 +1960,110 @@ async def import_native_workflow(body: dict, request: Request, user=Depends(curr
             result["prefs"] = prefs
 
     return ok(result, request, 201)
+
+
+@router.get("/presets")
+async def list_native_presets(
+    request: Request,
+    account_id: str | None = Query(default=None),
+    user=Depends(current_user),
+):
+    """List built-in Native ComfyUI preset workflows (Core 8 + Advanced 3) with installed state."""
+    if account_id is not None and (not account_id.strip() or len(account_id) > 128):
+        raise APIError("WORKSPACE_INVALID_INPUT", "account_id 格式无效", 422)
+    repo = request.app.state.repo
+    lease = await asyncio.to_thread(native.active_lease, repo, user["id"])
+    drive_account_id = await asyncio.to_thread(
+        native_workflow_prefs.resolve_drive_account_id,
+        repo,
+        user["id"],
+        requested_account_id=account_id,
+        lease=lease,
+    )
+    prefs = await asyncio.to_thread(
+        native_workflow_prefs.load_prefs, repo, user["id"], drive_account_id
+    )
+    installed_by_preset_id: dict[str, dict[str, str]] = {}
+    items_map = prefs.get("items") if isinstance(prefs.get("items"), dict) else {}
+    for key, item in items_map.items():
+        if not isinstance(item, dict):
+            continue
+        pid = item.get("preset_id")
+        if isinstance(pid, str) and pid and ":" in key:
+            src, wpath = key.split(":", 1)
+            if src in {"comfy", "warmup"} and pid not in installed_by_preset_id:
+                installed_by_preset_id[pid] = {"source": src, "path": wpath}
+    installed_paths: set[str] = set()
+    try:
+        ws_cache = await asyncio.to_thread(
+            native_workspace._load_persisted_workspace_cache, repo, user["id"], drive_account_id
+        )
+        snap = (ws_cache or {}).get("overview_snapshot") or {}
+        wfs = snap.get("workflows") if isinstance(snap.get("workflows"), dict) else {}
+        for bucket in ("active", "warmup"):
+            for row in wfs.get(bucket) or []:
+                if isinstance(row, dict) and isinstance(row.get("path"), str):
+                    installed_paths.add(row["path"])
+    except Exception:
+        pass
+    presets = native_presets.list_presets(
+        installed_by_preset_id=installed_by_preset_id,
+        installed_paths=installed_paths,
+    )
+    return ok({"presets": presets, "drive_account_id": drive_account_id}, request)
+
+
+@router.post("/presets/{preset_id}/import", status_code=201)
+async def import_native_preset(
+    preset_id: str,
+    request: Request,
+    body: dict | None = Body(default=None),
+    user=Depends(current_user),
+):
+    """One-click import a built-in Native ComfyUI preset workflow into the user's workspace."""
+    admin(user)
+    preset = native_presets.get_preset(preset_id)
+    if not preset:
+        raise APIError("PRESET_NOT_FOUND", f"找不到内置预设工作流：{preset_id}", 404)
+    opts = body if isinstance(body, dict) else {}
+    unknown = set(opts) - {"path", "overwrite", "target", "account_id", "category"}
+    if unknown:
+        raise APIError("WORKFLOW_IMPORT_INVALID", "包含不支持的参数字段", 422)
+    target = str(opts.get("target") or "comfy").strip()
+    if target not in {"comfy", "warmup"}:
+        raise APIError("WORKFLOW_IMPORT_INVALID", "target 仅支持 comfy 或 warmup", 422)
+    relpath = str(opts.get("path") or preset["default_path"]).strip()
+    overwrite = _require_bool(opts, "overwrite", False)
+    category = str(opts.get("category") or preset.get("default_category") or "").strip() or None
+
+    metadata: dict[str, Any] = {
+        "display_name": preset["title"],
+        "description": preset["description"],
+        "preset_id": preset["id"],
+    }
+    if category:
+        metadata["category"] = category
+    if preset.get("llm_prompt_notes"):
+        metadata["llm_prompt_notes"] = preset["llm_prompt_notes"]
+
+    import_payload: dict[str, Any] = {
+        "path": relpath,
+        "workflow": preset["api_graph"],
+        "api_workflow": preset["api_graph"],
+        "convert_api_to_canvas": target == "comfy",
+        "bind_api": target == "comfy",
+        "overwrite": overwrite,
+        "target": target,
+        "metadata": metadata,
+    }
+    if opts.get("account_id") is not None:
+        import_payload["account_id"] = opts["account_id"]
+
+    resp = await import_native_workflow(import_payload, request, user=user)
+    if isinstance(resp, dict) and isinstance(resp.get("data"), dict):
+        resp["data"]["preset_id"] = preset["id"]
+        resp["data"]["title"] = preset["title"]
+    return resp
 
 
 @router.post("/workflows/bind-api")
@@ -2393,6 +2558,7 @@ async def get_native_create_schema(
                 "category": pref_item.get("category"),
                 "cover_asset_id": pref_item.get("cover_asset_id"),
                 "llm_prompt_notes": pref_item.get("llm_prompt_notes"),
+                "preset_id": pref_item.get("preset_id"),
             },
             request,
         )
@@ -2436,6 +2602,7 @@ async def get_native_create_schema(
         api_graph,
         custom_fields=custom_fields,
         object_info=object_info,
+        preset_id=pref_item.get("preset_id"),
     )
     return ok(
         {
@@ -2459,6 +2626,7 @@ async def get_native_create_schema(
             "category": pref_item.get("category"),
             "cover_asset_id": pref_item.get("cover_asset_id"),
             "llm_prompt_notes": pref_item.get("llm_prompt_notes"),
+            "preset_id": pref_item.get("preset_id"),
         },
         request,
     )
@@ -2533,6 +2701,90 @@ async def upload_native_create_image(request: Request, user=Depends(current_user
         await asyncio.to_thread(native.update_write, repo, lease, write_id, finished=True)
 
 
+@router.post("/create/prepare", status_code=202)
+async def prepare_native_create_models(body: dict, request: Request, user=Depends(current_user)):
+    """Prepare required models for a patched Quick-Create graph before submitting prompts.
+
+    If Google Drive does not yet contain a preset model, Colab downloads it straight from the
+    preset's verified HuggingFace URL to Colab local storage without requiring Drive ingestion.
+    """
+    if not isinstance(body, dict):
+        raise APIError("VALIDATION_ERROR", "请求体格式无效", 422)
+    source = str(body.get("source") or "warmup").strip()
+    if source not in {"comfy", "warmup"}:
+        raise APIError("WORKSPACE_INVALID_SOURCE", "仅支持 comfy 或 warmup 目录中的工作流", 422)
+    relpath = _normalize_native_workflow_path(body.get("path"))
+    values = body.get("values") if isinstance(body.get("values"), dict) else {}
+    account_id = _optional_account_id(body)
+
+    repo = request.app.state.repo
+    lease = await asyncio.to_thread(_require_ready_native_lease, repo, user["id"])
+    storage = await asyncio.to_thread(native.lease_storage, repo, lease)
+    if storage.get("model_storage_mode") != "local":
+        return ok({"state": "ready", "models": [], "skipped": True}, request, 202)
+
+    api_graph, _origin, drive_account_id, pref_item, _bound_path = await _load_executable_api_for_workflow(
+        request, repo, user["id"], source=source, path=relpath, account_id=account_id
+    )
+    if api_graph is None:
+        raise APIError("WORKFLOW_NOT_API_FORMAT", "该工作流尚未绑定可执行 API 格式，无法准备模型", 422)
+
+    custom_fields = list(pref_item.get("form_fields") or [])
+    extracted = native_form.inspect_api_graph_form(
+        api_graph,
+        custom_fields=custom_fields,
+        preset_id=pref_item.get("preset_id"),
+    )
+    patched_graph, _resolved, _seed = native_form.apply_form_values(
+        api_graph, extracted["fields"], values, randomize_seed=False
+    )
+    explicit_deps = native_presets.explicit_dependencies_for_graph(
+        patched_graph,
+        preset_id=pref_item.get("preset_id"),
+    )
+
+    write_id = uuid4().hex
+    await asyncio.to_thread(native.begin_write, repo, lease, write_id=write_id)
+    try:
+        base, auth = await native.backend_async(repo, user["id"], lease, request.app)
+        async with _http_client(request.app) as client:
+            result = await native_model_api.start(
+                client,
+                base,
+                native_model_api.headers(base, auth, lease, repo=repo),
+                repo,
+                lease,
+                {"prompt": patched_graph},
+                explicit_deps,
+                visual=False,
+            )
+        try:
+            job_id = str(result.get("id") or "").strip() if isinstance(result, dict) else ""
+            if isinstance(result, dict) and result.get("state") == "ready":
+                await asyncio.to_thread(
+                    native_workflow_prefs.record_workflow_prepared,
+                    repo,
+                    user["id"],
+                    source,
+                    relpath,
+                    drive_account_id=drive_account_id,
+                )
+            elif job_id:
+                _register_pending_workflow_prep(
+                    user["id"],
+                    str(lease.get("id") or ""),
+                    job_id,
+                    source=source,
+                    path=relpath,
+                    drive_account_id=drive_account_id,
+                )
+        except Exception:
+            pass
+        return ok(result, request, 202)
+    finally:
+        await asyncio.to_thread(native.update_write, repo, lease, write_id, finished=True)
+
+
 @router.post("/create/submit", status_code=201)
 async def submit_native_create(body: dict, request: Request, user=Depends(current_user)):
     """Patch an API-format Native workflow (or canvas workflow's bound API) and submit 1..20 prompts to live ComfyUI."""
@@ -2567,7 +2819,11 @@ async def submit_native_create(body: dict, request: Request, user=Depends(curren
         else native_workflow_prefs.default_workflow_title(relpath)
     )
     custom_fields = list(pref_item.get("form_fields") or [])
-    extracted = native_form.inspect_api_graph_form(api_graph, custom_fields=custom_fields)
+    extracted = native_form.inspect_api_graph_form(
+        api_graph,
+        custom_fields=custom_fields,
+        preset_id=pref_item.get("preset_id"),
+    )
     fields = extracted["fields"]
 
     client_id = f"studio-create-{uuid4().hex[:12]}"
