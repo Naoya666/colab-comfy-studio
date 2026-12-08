@@ -152,6 +152,8 @@ test('lockModalScroll locks documentElement with ref-counted scrollbar compensat
 
 test('gpu.module.css fixes mobile stepper clipping, filter chip collapse, lightbox fallback, toast placement, and touch targets', () => {
   const css = readSrc('src/gpu.module.css');
+  assert.doesNotMatch(css, /\.cardHead\s+h2\s*\{[^}]*flex-shrink:\s*0/);
+  assert.match(css, /\.cardHead\s+h2\s*\{[^}]*max-width:\s*100%[^}]*overflow-wrap:\s*anywhere/);
   assert.match(css, /\.stepper\s*\{[^}]*flex:\s*none/);
   assert.match(css, /\.filterBar\s*\{[^}]*flex-wrap:\s*wrap/);
   assert.match(css, /\.chip\s*\{[^}]*white-space:\s*nowrap/);
@@ -179,6 +181,11 @@ test('WorkflowGraphPreview and v020 stylesheets avoid undefined theme tokens and
   assert.match(v020Css, /\.accountControls\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\)/);
   assert.match(v020Css, /\.budgetField\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\)/);
   assert.match(v020Css, /\.cardTop\s*\{[^}]*min-width:\s*0/);
+  assert.match(v020Css, /\.cardTop\s*>\s*div:first-child\s*\{[^}]*min-width:\s*0/);
+  assert.match(v020Css, /\.workbenchPanel\s+\.cardTop\s*\{[^}]*flex-wrap:\s*wrap/);
+  assert.match(v020Css, /\.workbenchPanel\s+\.cardTop\s*>\s*div:first-child\s*\{[^}]*flex:\s*1 1 180px/);
+  assert.match(v020Css, /\.healthLine\s*\{[^}]*max-width:\s*100%/);
+  assert.match(v020Css, /\.healthLine\s+\.stateBadge\s*\{[^}]*max-width:\s*100%[^}]*white-space:\s*normal/);
   assert.match(v020Css, /@media\s*\(max-width:\s*560px\)\s*\{[\s\S]*\.cardTop\s+\.muted\s*\{[^}]*white-space:\s*normal/);
   assert.match(v020Css, /\.toolbar\s*\{[^}]*flex-wrap:\s*wrap/);
   assert.match(v020Css, /\.sheet\s*\{[\s\S]*max-height:\s*88dvh[\s\S]*overflow-y:\s*auto/);

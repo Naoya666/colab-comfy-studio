@@ -251,7 +251,17 @@
   min-width: 0;
 }
 
-.cardTop > div {
+.cardTop > div:first-child {
+  min-width: 0;
+}
+
+.workbenchPanel .cardTop {
+  flex-wrap: wrap;
+  gap: 8px 10px;
+}
+
+.workbenchPanel .cardTop > div:first-child {
+  flex: 1 1 180px;
   min-width: 0;
 }
 
@@ -956,6 +966,15 @@
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
+  flex: 0 1 auto;
+  max-width: 100%;
+}
+
+.healthLine .stateBadge {
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-align: center;
 }
 
 .tabRow {
@@ -1137,6 +1156,7 @@
   gap: 6px;
   flex-wrap: wrap;
   justify-content: flex-end;
+  max-width: 100%;
 }
 
 .recoveryBadge {
@@ -2029,7 +2049,8 @@
   align-items: center;
   flex-wrap: wrap;
   gap: 6px;
-  flex: none;
+  flex: 0 1 auto;
+  max-width: 100%;
 }
 
 .timingPillRow {
