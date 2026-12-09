@@ -1066,6 +1066,10 @@ def runtime_secrets(repo, job):
                      "download_priority": context.get("download_priority", "drive_first"),
                      "local_auto_cleanup": bool(settings.native_comfy_local_auto_cleanup),
                      "local_min_free_gb": int(settings.native_comfy_local_min_free_gb),
+                     "download_mode": str(settings.native_comfy_download_mode or "range6"),
+                     "download_concurrency": int(settings.native_comfy_download_concurrency),
+                     "download_segment_mb": int(settings.native_comfy_download_segment_mb),
+                     "download_min_parallel_mb": int(settings.native_comfy_download_min_parallel_mb),
                      "directories": model_dependencies.directories(),
                      "rules": model_dependencies.rules()}
         return {"owner_folder_id": drive._owner_folder_id, "models_folder_id": cache["folder_id"],

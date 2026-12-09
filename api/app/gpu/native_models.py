@@ -17,7 +17,7 @@ import threading
 import time
 import uuid
 from collections import defaultdict
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import asynccontextmanager
 from pathlib import Path
 from urllib.parse import parse_qsl, quote, urlencode, urlsplit
@@ -59,6 +59,22 @@ DEFAULT_LOCAL_MIN_FREE_GB = 20
 MIN_LOCAL_FREE_GB = 5
 MAX_LOCAL_FREE_GB = 500
 CHUNK = 1024**2
+RANGE_CHUNK = 2 * 1024**2
+HASH_CHUNK = 8 * 1024**2
+DOWNLOAD_MODE_RANGE6 = "range6"
+DOWNLOAD_MODE_SINGLE = "single"
+DEFAULT_DOWNLOAD_MODE = DOWNLOAD_MODE_RANGE6
+DEFAULT_DOWNLOAD_CONCURRENCY = 6
+MIN_DOWNLOAD_CONCURRENCY = 1
+MAX_DOWNLOAD_CONCURRENCY = 8
+DEFAULT_DOWNLOAD_SEGMENT_MB = 32
+MIN_DOWNLOAD_SEGMENT_MB = 4
+MAX_DOWNLOAD_SEGMENT_MB = 128
+DEFAULT_DOWNLOAD_MIN_PARALLEL_MB = 32
+MIN_DOWNLOAD_MIN_PARALLEL_MB = 1
+MAX_DOWNLOAD_MIN_PARALLEL_MB = 1024
+_RETRYABLE_RANGE_STATUSES = frozenset({429, 500, 502, 503, 504})
+_RANGE_UNSUPPORTED_STATUSES = frozenset({200, 405, 416, 501})
 _HF_SAFE_CACHE_SUBDIRS = ("hub", "xet", "assets", "diffusers", "transformers")
 MAX_WORKFLOW_FILE_BYTES = 16 * 1024**2
 MAX_WORKFLOW_LIST_ITEMS = 500
@@ -105,6 +121,32 @@ def _parse_min_free_gb(value, default: int = DEFAULT_LOCAL_MIN_FREE_GB) -> int:
     except (TypeError, ValueError):
         return default
     return max(MIN_LOCAL_FREE_GB, min(MAX_LOCAL_FREE_GB, parsed))
+
+
+def _normalize_download_mode(value, default: str = DEFAULT_DOWNLOAD_MODE) -> str:
+    if isinstance(value, bool):
+        return DOWNLOAD_MODE_RANGE6 if value else DOWNLOAD_MODE_SINGLE
+    if isinstance(value, str):
+        cleaned = value.strip().lower()
+        if cleaned in {"range6", "range", "multi", "segmented", "parallel", "6", "1", "true", "yes", "on"}:
+            return DOWNLOAD_MODE_RANGE6
+        if cleaned in {"single", "legacy", "serial", "0", "false", "no", "off"}:
+            return DOWNLOAD_MODE_SINGLE
+    return default
+
+
+def _parse_clamped_int(value, default: int, minimum: int, maximum: int) -> int:
+    if isinstance(value, bool):
+        return default
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return default
+    return max(minimum, min(maximum, parsed))
+
+
+class _RangeFallback(Exception):
+    """Signal that segmented Range 206 download should fall back cleanly to single-stream."""
 
 
 class WorkflowConflictError(ModelError):
@@ -299,6 +341,51 @@ class LocalModels:
         self.tokens = config.get("tokens", {})
         self.drive_auth = config.get("drive_auth", {})
         self.download_priority = _normalize_download_priority(config.get("download_priority"))
+        raw_mode = config.get("download_mode")
+        if raw_mode is None or (isinstance(raw_mode, str) and not raw_mode.strip()):
+            raw_mode = os.getenv("NATIVE_COMFY_DOWNLOAD_MODE")
+        self.download_mode = _normalize_download_mode(raw_mode, DEFAULT_DOWNLOAD_MODE)
+        raw_concurrency = config.get("download_concurrency")
+        if raw_concurrency is None:
+            raw_concurrency = os.getenv("NATIVE_COMFY_DOWNLOAD_CONCURRENCY")
+        self.download_concurrency = _parse_clamped_int(
+            raw_concurrency,
+            DEFAULT_DOWNLOAD_CONCURRENCY,
+            MIN_DOWNLOAD_CONCURRENCY,
+            MAX_DOWNLOAD_CONCURRENCY,
+        )
+        raw_segment_bytes = config.get("download_segment_bytes")
+        if isinstance(raw_segment_bytes, int) and not isinstance(raw_segment_bytes, bool) and raw_segment_bytes > 0:
+            self.download_segment_bytes = raw_segment_bytes
+        else:
+            raw_segment_mb = config.get("download_segment_mb")
+            if raw_segment_mb is None:
+                raw_segment_mb = os.getenv("NATIVE_COMFY_DOWNLOAD_SEGMENT_MB")
+            self.download_segment_bytes = (
+                _parse_clamped_int(
+                    raw_segment_mb,
+                    DEFAULT_DOWNLOAD_SEGMENT_MB,
+                    MIN_DOWNLOAD_SEGMENT_MB,
+                    MAX_DOWNLOAD_SEGMENT_MB,
+                )
+                * 1024**2
+            )
+        raw_min_parallel_bytes = config.get("download_min_parallel_bytes")
+        if isinstance(raw_min_parallel_bytes, int) and not isinstance(raw_min_parallel_bytes, bool) and raw_min_parallel_bytes > 0:
+            self.download_min_parallel_bytes = raw_min_parallel_bytes
+        else:
+            raw_min_parallel_mb = config.get("download_min_parallel_mb")
+            if raw_min_parallel_mb is None:
+                raw_min_parallel_mb = os.getenv("NATIVE_COMFY_DOWNLOAD_MIN_PARALLEL_MB")
+            self.download_min_parallel_bytes = (
+                _parse_clamped_int(
+                    raw_min_parallel_mb,
+                    DEFAULT_DOWNLOAD_MIN_PARALLEL_MB,
+                    MIN_DOWNLOAD_MIN_PARALLEL_MB,
+                    MAX_DOWNLOAD_MIN_PARALLEL_MB,
+                )
+                * 1024**2
+            )
         self.auto_cleanup_enabled = _parse_bool(config.get("local_auto_cleanup"), DEFAULT_LOCAL_AUTO_CLEANUP)
         self.min_free_gb = _parse_min_free_gb(config.get("local_min_free_gb"), DEFAULT_LOCAL_MIN_FREE_GB)
         raw_min_free_bytes = config.get("local_min_free_bytes")
@@ -306,7 +393,13 @@ class LocalModels:
             self.min_free_bytes = raw_min_free_bytes
         else:
             self.min_free_bytes = self.min_free_gb * 1024**3
-        self.client = http or httpx.Client(timeout=45, trust_env=False, follow_redirects=False)
+        self.client = http or httpx.Client(
+            timeout=httpx.Timeout(connect=15.0, read=120.0, write=30.0, pool=60.0),
+            limits=httpx.Limits(max_connections=32, max_keepalive_connections=24),
+            trust_env=False,
+            follow_redirects=False,
+        )
+        self._range_sem = threading.Semaphore(max(6, self.download_concurrency * 2))
         self._state_lock = threading.Lock()
         self._evict_lock = threading.Lock()
         self.drive_tokens = {}
@@ -621,14 +714,18 @@ class LocalModels:
                 or (exp_md5 is not None and not known[3])
             )
             if need_compute:
+                prev_sha = known[1] if (known and known[0] == stamp) else None
+                prev_url = known[2] if (known and known[0] == stamp) else None
+                prev_md5 = known[3] if (known and known[0] == stamp) else None
+                want_sha = (exp_sha is not None) and not prev_sha
+                want_md5 = (exp_md5 is not None) and not prev_md5
                 try:
-                    sha, md5 = self.file_hashes(fpath)
+                    sha, md5 = self.file_hashes(fpath, need_sha256=want_sha, need_md5=want_md5)
                     if self.stamp(fpath) != stamp:
                         return False, False, False
                 except OSError:
                     return False, False, False
-                prev_url = known[2] if (known and known[0] == stamp) else None
-                known = (stamp, sha, prev_url, md5)
+                known = (stamp, sha or prev_sha, prev_url, md5 or prev_md5)
                 with self._state_lock:
                     self.hashes[fpath] = known
                 cache_dirty = True
@@ -1139,12 +1236,19 @@ class LocalModels:
         size = stamp[2]
         with self._state_lock:
             known = self.hashes.get(target)
-        if not known or known[0] != stamp:
+        need_sha = bool(plan["sha256"]) and (not known or known[0] != stamp or not known[1])
+        need_md5 = bool(plan["md5"]) and (not known or known[0] != stamp or not known[3])
+        if not known or known[0] != stamp or need_sha or need_md5:
             if plan["sha256"] or plan["md5"]:
-                sha, md5 = self.file_hashes(target)
+                prev_sha = known[1] if (known and known[0] == stamp) else None
+                prev_url = known[2] if (known and known[0] == stamp) else None
+                prev_md5 = known[3] if (known and known[0] == stamp) else None
+                want_sha = bool(plan["sha256"]) and not prev_sha
+                want_md5 = bool(plan["md5"]) and not prev_md5
+                sha, md5 = self.file_hashes(target, need_sha256=want_sha, need_md5=want_md5)
                 if self.stamp(target) != stamp:
                     raise ModelError("本地文件仍在写入，请完成后重试")
-                known = stamp, sha, None, md5
+                known = stamp, sha or prev_sha, prev_url, md5 or prev_md5
                 with self._state_lock:
                     self.hashes[target] = known
                 self._save_hash_cache()
@@ -1171,14 +1275,18 @@ class LocalModels:
         return True
 
     @staticmethod
-    def file_hashes(path):
-        sha = hashlib.sha256()
-        md5 = hashlib.md5(usedforsecurity=False)
+    def file_hashes(path, *, need_sha256: bool = True, need_md5: bool = True):
+        if not need_sha256 and not need_md5:
+            return None, None
+        sha = hashlib.sha256() if need_sha256 else None
+        md5 = hashlib.md5(usedforsecurity=False) if need_md5 else None
         with path.open("rb") as source:
-            for block in iter(lambda: source.read(CHUNK), b""):
-                sha.update(block)
-                md5.update(block)
-        return sha.hexdigest(), md5.hexdigest()
+            for block in iter(lambda: source.read(HASH_CHUNK), b""):
+                if sha is not None:
+                    sha.update(block)
+                if md5 is not None:
+                    md5.update(block)
+        return (sha.hexdigest() if sha is not None else None), (md5.hexdigest() if md5 is not None else None)
 
     def _resolve_model_candidates(self, category: str, name: str) -> list[Path]:
         """Return candidate paths (canonical + legacy alias directories) for a category/name."""
@@ -2211,6 +2319,539 @@ class LocalModels:
         with self._state_lock:
             self._reserved_bytes.pop(scratch, None)
 
+    def _consume_single_response(
+        self,
+        response,
+        scratch: Path,
+        plan,
+        update,
+        state: dict,
+        *,
+        offset: int,
+        need_sha256: bool,
+        need_md5: bool,
+        attempt: int,
+        deadline: float,
+        allow_evict: bool = True,
+        protected: set[Path] | None = None,
+        evictions_out: list[dict] | None = None,
+    ) -> None:
+        if response.headers.get("content-type", "").split(";")[0] in {"text/html", "application/json", "text/plain"}:
+            raise ModelError("来源未返回模型文件，请填写具体文件下载地址")
+        if response.headers.get("content-encoding", "identity").lower() != "identity":
+            raise ModelError("来源返回了不受支持的压缩传输")
+        current_etag = response.headers.get("etag")
+        current_resource = response.extensions.get("studio_source_resource")
+        if response.status_code == 206:
+            bounds = RANGE.fullmatch(response.headers.get("content-range", ""))
+            if (not bounds or int(bounds[1]) != offset or int(bounds[2]) + 1 != int(bounds[3])
+                    or current_etag != state["etag"] or current_resource != state["resource"]):
+                state["etag"] = None
+                raise ModelError("来源续传身份已变化，重新下载")
+            declared = int(bounds[3])
+        elif response.status_code == 200:
+            offset = state["written"] = 0
+            state["sha"] = hashlib.sha256() if need_sha256 else None
+            state["md5"] = hashlib.md5(usedforsecurity=False) if need_md5 else None
+            state["aligned"] = True
+            declared = int(response.headers.get("content-length") or 0)
+        else:
+            state["etag"] = None
+            raise ModelError("来源不接受续传，重新下载")
+        expected = plan["size"]
+        if expected and declared and expected != declared:
+            raise ModelError("下载文件大小与登记值不符")
+        total = expected or declared
+        if not total or offset >= total:
+            raise ModelError("来源未提供可校验的完整文件大小")
+        state["total"] = total
+        state["etag"] = current_etag if current_etag and current_etag.startswith('"') else None
+        state["resource"] = current_resource
+        if offset == 0:
+            scratch.unlink(missing_ok=True)
+        self.ensure_space(
+            total - offset,
+            scratch=scratch,
+            allow_evict=allow_evict,
+            protected=protected,
+            evictions_out=evictions_out,
+        )
+        next_space_check = state["written"] + 32 * CHUNK
+        with scratch.open("ab" if offset else "wb") as output:
+            for chunk in response.iter_raw(CHUNK):
+                if time.monotonic() >= deadline:
+                    raise ModelError("单个模型下载超过 60 分钟，请检查来源或改用 Drive 挂载")
+                if state["written"] + len(chunk) > total:
+                    raise ModelError("下载内容超过声明的文件大小")
+                if state["written"] >= next_space_check:
+                    self.ensure_space(
+                        max(len(chunk), total - state["written"]),
+                        scratch=scratch,
+                        allow_evict=allow_evict,
+                        protected=protected,
+                        evictions_out=evictions_out,
+                    )
+                    next_space_check = state["written"] + 32 * CHUNK
+                output.write(chunk)
+                if state["aligned"]:
+                    if state["sha"] is not None:
+                        state["sha"].update(chunk)
+                    if state["md5"] is not None:
+                        state["md5"].update(chunk)
+                state["written"] += len(chunk)
+                update(bytes=state["written"], total=total, attempt=attempt + 1)
+            output.flush()
+            os.fsync(output.fileno())
+
+    def _transfer_single(
+        self,
+        source: SourceHTTP,
+        url,
+        scratch: Path,
+        plan,
+        update,
+        *,
+        drive_token=None,
+        deadline: float,
+        allow_evict: bool = True,
+        protected: set[Path] | None = None,
+        evictions_out: list[dict] | None = None,
+        initial_response=None,
+    ) -> tuple[int, str | None, str | None]:
+        need_sha256 = bool(plan["sha256"])
+        need_md5 = bool(plan["md5"])
+        state = {
+            "etag": None,
+            "resource": None,
+            "written": 0,
+            "total": plan["size"],
+            "sha": hashlib.sha256() if need_sha256 else None,
+            "md5": hashlib.md5(usedforsecurity=False) if need_md5 else None,
+            "aligned": True,
+        }
+        update(download_mode=DOWNLOAD_MODE_SINGLE, streams=1)
+        for attempt in range(3):
+            offset = state["written"] if state["etag"] else 0
+            if offset == 0:
+                state["sha"] = hashlib.sha256() if need_sha256 else None
+                state["md5"] = hashlib.md5(usedforsecurity=False) if need_md5 else None
+                state["aligned"] = True
+            try:
+                if initial_response is not None and attempt == 0:
+                    resp = initial_response
+                    initial_response = None
+                    self._consume_single_response(
+                        resp,
+                        scratch,
+                        plan,
+                        update,
+                        state,
+                        offset=offset,
+                        need_sha256=need_sha256,
+                        need_md5=need_md5,
+                        attempt=attempt,
+                        deadline=deadline,
+                        allow_evict=allow_evict,
+                        protected=protected,
+                        evictions_out=evictions_out,
+                    )
+                else:
+                    with source.stream(url, offset=offset, validator=state["etag"], drive_token=drive_token) as response:
+                        self._consume_single_response(
+                            response,
+                            scratch,
+                            plan,
+                            update,
+                            state,
+                            offset=offset,
+                            need_sha256=need_sha256,
+                            need_md5=need_md5,
+                            attempt=attempt,
+                            deadline=deadline,
+                            allow_evict=allow_evict,
+                            protected=protected,
+                            evictions_out=evictions_out,
+                        )
+                if state["written"] == state["total"]:
+                    break
+                raise ModelError("模型下载中断")
+            except DiskSpaceError:
+                raise
+            except (ModelError, httpx.HTTPError, ValueError) as exc:
+                if attempt == 2:
+                    raise ModelError(str(exc) if isinstance(exc, ModelError) else "模型下载连接中断") from None
+                if state["written"] == state["total"]:
+                    state["etag"] = None
+                time.sleep(1 + attempt)
+        if state["aligned"] and state["written"] == state["total"]:
+            digest = state["sha"].hexdigest() if state["sha"] is not None else None
+            md5 = state["md5"].hexdigest() if state["md5"] is not None else None
+        else:
+            digest, md5 = self.file_hashes(scratch, need_sha256=need_sha256, need_md5=need_md5)
+        return state["written"], digest, md5
+
+    def _transfer_segmented(
+        self,
+        source: SourceHTTP,
+        url,
+        scratch: Path,
+        plan,
+        update,
+        *,
+        drive_token=None,
+        deadline: float,
+        allow_evict: bool = True,
+        protected: set[Path] | None = None,
+        evictions_out: list[dict] | None = None,
+    ) -> tuple[int, str | None, str | None]:
+        """6-way concurrent HTTP Range (206) segmented download with one-shot redirect
+        resolution (e.g. Civitai -> R2 CDN), pipelined sequential hashing, and clean fallback."""
+        if not hasattr(os, "pwrite"):
+            raise _RangeFallback("os.pwrite unavailable")
+
+        with source.stream(
+            url,
+            offset=0,
+            end=0,
+            drive_token=drive_token,
+            keep_alive=True,
+            allow_statuses={200, 206, 405, 416, 501},
+        ) as probe_resp:
+            if probe_resp.status_code == 200:
+                LOG.info("Upstream ignored Range probe (HTTP 200); streaming directly on single-stream path")
+                return self._transfer_single(
+                    source,
+                    url,
+                    scratch,
+                    plan,
+                    update,
+                    drive_token=drive_token,
+                    deadline=deadline,
+                    allow_evict=allow_evict,
+                    protected=protected,
+                    evictions_out=evictions_out,
+                    initial_response=probe_resp,
+                )
+            probe = {
+                "status_code": probe_resp.status_code,
+                "content_range": probe_resp.headers.get("content-range", ""),
+                "content_length": probe_resp.headers.get("content-length", ""),
+                "content_type": probe_resp.headers.get("content-type", ""),
+                "content_encoding": probe_resp.headers.get("content-encoding", "identity"),
+                "etag": probe_resp.headers.get("etag"),
+                "resource": probe_resp.extensions.get("studio_source_resource"),
+                "final_url": probe_resp.extensions.get("studio_source_final_url") or url,
+                "final_host": probe_resp.extensions.get("studio_source_final_host") or "",
+                "initial_host": probe_resp.extensions.get("studio_source_initial_host") or "",
+            }
+            if probe_resp.status_code == 206 and (probe_resp.headers.get("content-length") or "").strip() == "1":
+                try:
+                    probe_resp.read()
+                except httpx.HTTPError:
+                    pass
+        status_code = probe["status_code"]
+        if status_code in _RANGE_UNSUPPORTED_STATUSES:
+            raise _RangeFallback(f"probe returned HTTP {status_code}")
+        ctype = (probe.get("content_type") or "").split(";")[0].strip().lower()
+        if ctype in {"text/html", "application/json", "text/plain"}:
+            raise ModelError("来源未返回模型文件，请填写具体文件下载地址")
+        if (probe.get("content_encoding") or "identity").strip().lower() != "identity":
+            raise ModelError("来源返回了不受支持的压缩传输")
+        if status_code != 206:
+            raise _RangeFallback(f"probe returned unexpected HTTP {status_code}")
+        bounds = RANGE.fullmatch((probe.get("content_range") or "").strip())
+        if not bounds or int(bounds[1]) != 0 or int(bounds[2]) != 0:
+            raise _RangeFallback("probe returned invalid Content-Range")
+        declared = int(bounds[3])
+        expected = plan["size"]
+        if expected and declared and expected != declared:
+            raise ModelError("下载文件大小与登记值不符")
+        total = expected or declared
+        if not total or total < self.download_min_parallel_bytes:
+            raise _RangeFallback("file size below parallel threshold")
+
+        self.ensure_space(
+            total,
+            scratch=scratch,
+            allow_evict=allow_evict,
+            protected=protected,
+            evictions_out=evictions_out,
+        )
+
+        raw_etag = probe.get("etag")
+        etag = raw_etag if isinstance(raw_etag, str) and raw_etag.startswith('"') else None
+        redirected = bool(probe.get("final_host") and probe.get("final_host") != probe.get("initial_host"))
+        worker_url_box = [probe.get("final_url") or url]
+        worker_drive_token = None if redirected else drive_token
+
+        concurrency = max(2, min(self.download_concurrency, MAX_DOWNLOAD_CONCURRENCY))
+        seg_size = self.download_segment_bytes
+        if total < seg_size * concurrency:
+            seg_size = max(1, math.ceil(total / concurrency))
+        segments = [
+            (idx, idx * seg_size, min(total, (idx + 1) * seg_size) - 1)
+            for idx in range((total + seg_size - 1) // seg_size)
+        ]
+        effective_workers = min(concurrency, len(segments))
+        update(download_mode=DOWNLOAD_MODE_RANGE6, streams=effective_workers, bytes=0, total=total, attempt=1)
+
+        need_sha256 = bool(plan["sha256"])
+        need_md5 = bool(plan["md5"])
+        use_pipelined_verify = (need_sha256 or need_md5) and hasattr(os, "pread")
+
+        scratch.unlink(missing_ok=True)
+        try:
+            fd = os.open(str(scratch), os.O_CREAT | os.O_TRUNC | os.O_RDWR, 0o600)
+        except OSError as exc:
+            if exc.errno == errno.ENOSPC:
+                raise DiskSpaceError() from None
+            raise
+
+        progress_lock = threading.Lock()
+        refresh_lock = threading.Lock()
+        verify_cond = threading.Condition()
+        completed_segs: set[int] = set()
+        download_done = [False]
+        abort_event = threading.Event()
+        fallback_event = threading.Event()
+        done_bytes = [0]
+        verify_result: list[tuple[str | None, str | None, int]] = []
+        verify_err: list[BaseException | None] = [None]
+        verifier_thread: threading.Thread | None = None
+
+        try:
+            try:
+                os.ftruncate(fd, total)
+            except OSError as exc:
+                if exc.errno == errno.ENOSPC:
+                    raise DiskSpaceError() from None
+                raise
+
+            if use_pipelined_verify:
+                def _verify_worker() -> None:
+                    sha = hashlib.sha256() if need_sha256 else None
+                    md5 = hashlib.md5(usedforsecurity=False) if need_md5 else None
+                    next_idx = 0
+                    hashed_bytes = 0
+                    try:
+                        while next_idx < len(segments):
+                            with verify_cond:
+                                while next_idx not in completed_segs and not abort_event.is_set() and not download_done[0]:
+                                    verify_cond.wait(timeout=0.5)
+                                if abort_event.is_set():
+                                    return
+                                if next_idx not in completed_segs:
+                                    if download_done[0]:
+                                        return
+                                    continue
+                                completed_segs.discard(next_idx)
+                            _, seg_start, seg_end = segments[next_idx]
+                            offset = seg_start
+                            remaining = seg_end - seg_start + 1
+                            while remaining > 0:
+                                if abort_event.is_set():
+                                    return
+                                block = os.pread(fd, min(HASH_CHUNK, remaining), offset)
+                                if not block:
+                                    raise OSError("unexpected EOF while verifying segment")
+                                if sha is not None:
+                                    sha.update(block)
+                                if md5 is not None:
+                                    md5.update(block)
+                                offset += len(block)
+                                remaining -= len(block)
+                                hashed_bytes += len(block)
+                            next_idx += 1
+                        verify_result.append((
+                            sha.hexdigest() if sha is not None else None,
+                            md5.hexdigest() if md5 is not None else None,
+                            hashed_bytes,
+                        ))
+                    except BaseException as exc:  # noqa: BLE001
+                        verify_err[0] = exc
+
+                verifier_thread = threading.Thread(
+                    target=_verify_worker,
+                    name="studio-range-verify",
+                    daemon=True,
+                )
+                verifier_thread.start()
+
+            def _write_at(pos: int, data: bytes) -> None:
+                view = memoryview(data)
+                written_local = 0
+                while written_local < len(view):
+                    try:
+                        n = os.pwrite(fd, view[written_local:], pos + written_local)
+                    except OSError as exc:
+                        if exc.errno == errno.ENOSPC:
+                            raise DiskSpaceError() from None
+                        raise
+                    if n <= 0:
+                        raise OSError("short pwrite while writing model segment")
+                    written_local += n
+
+            def _refresh_redirect_url(stale_url: str) -> None:
+                with refresh_lock:
+                    if worker_url_box[0] != stale_url:
+                        return
+                    refreshed = source.probe_range(url, drive_token=drive_token)
+                    if refreshed["status_code"] != 206:
+                        raise _RangeFallback(f"refreshed probe returned HTTP {refreshed['status_code']}")
+                    ref_bounds = RANGE.fullmatch((refreshed.get("content_range") or "").strip())
+                    if not ref_bounds or int(ref_bounds[3]) != total:
+                        raise ModelError("来源续传身份已变化，重新下载")
+                    ref_etag = refreshed.get("etag")
+                    if etag and ref_etag and ref_etag != etag:
+                        raise ModelError("来源续传身份已变化，重新下载")
+                    worker_url_box[0] = refreshed.get("final_url") or url
+
+            def _fetch_segment(seg: tuple[int, int, int]) -> None:
+                idx, seg_start, seg_end = seg
+                pos = seg_start
+                for attempt in range(4):
+                    if pos > seg_end:
+                        break
+                    if abort_event.is_set() or fallback_event.is_set():
+                        return
+                    if time.monotonic() >= deadline:
+                        raise ModelError("单个模型下载超过 60 分钟，请检查来源或改用 Drive 挂载")
+                    cur_url = worker_url_box[0]
+                    try:
+                        with self._range_sem:
+                            with source.stream(
+                                cur_url,
+                                offset=pos,
+                                end=seg_end,
+                                validator=etag,
+                                drive_token=worker_drive_token,
+                                keep_alive=True,
+                                allow_statuses={200, 206, 401, 403, 405, 416, 429, 500, 501, 502, 503, 504},
+                            ) as response:
+                                code = response.status_code
+                                if code in _RANGE_UNSUPPORTED_STATUSES:
+                                    fallback_event.set()
+                                    raise _RangeFallback(f"segment {idx} returned HTTP {code}")
+                                if code in {401, 403}:
+                                    if redirected and attempt < 3:
+                                        _refresh_redirect_url(cur_url)
+                                        continue
+                                    source.check(response)
+                                if code in _RETRYABLE_RANGE_STATUSES:
+                                    if attempt == 3:
+                                        raise _RangeFallback(f"segment {idx} hit retryable HTTP {code}")
+                                    time.sleep(0.5 * (attempt + 1))
+                                    continue
+                                if code != 206:
+                                    source.check(response)
+                                    raise _RangeFallback(f"segment {idx} returned HTTP {code}")
+                                if (response.headers.get("content-encoding") or "identity").strip().lower() != "identity":
+                                    raise ModelError("来源返回了不受支持的压缩传输")
+                                seg_etag = response.headers.get("etag")
+                                if etag and seg_etag and seg_etag != etag:
+                                    raise ModelError("来源续传身份已变化，重新下载")
+                                seg_bounds = RANGE.fullmatch((response.headers.get("content-range") or "").strip())
+                                if (
+                                    not seg_bounds
+                                    or int(seg_bounds[1]) != pos
+                                    or int(seg_bounds[2]) != seg_end
+                                    or int(seg_bounds[3]) != total
+                                ):
+                                    fallback_event.set()
+                                    raise _RangeFallback(f"segment {idx} returned unexpected Content-Range")
+                                for chunk in response.iter_raw(RANGE_CHUNK):
+                                    if not chunk:
+                                        continue
+                                    if abort_event.is_set() or fallback_event.is_set():
+                                        return
+                                    if time.monotonic() >= deadline:
+                                        raise ModelError("单个模型下载超过 60 分钟，请检查来源或改用 Drive 挂载")
+                                    rem = (seg_end + 1) - pos
+                                    if rem <= 0:
+                                        break
+                                    if len(chunk) > rem:
+                                        raise ModelError("下载内容超过声明的文件大小")
+                                    _write_at(pos, chunk)
+                                    pos += len(chunk)
+                                    with progress_lock:
+                                        done_bytes[0] = min(total, done_bytes[0] + len(chunk))
+                                        update(bytes=done_bytes[0], total=total, attempt=1)
+                        if pos > seg_end:
+                            with verify_cond:
+                                completed_segs.add(idx)
+                                verify_cond.notify()
+                            return
+                        if attempt == 3:
+                            raise _RangeFallback(f"segment {idx} ended early")
+                        time.sleep(0.5 * (attempt + 1))
+                    except (DiskSpaceError, _RangeFallback):
+                        raise
+                    except ModelError as exc:
+                        # Retry transient connection drops wrapped by SourceHTTP; propagate hard errors.
+                        if "网络连接中断" in str(exc) and attempt < 3:
+                            time.sleep(0.5 * (attempt + 1))
+                            continue
+                        if "网络连接中断" in str(exc):
+                            raise _RangeFallback("transient segment connection drop") from None
+                        raise
+                    except (httpx.HTTPError, OSError) as exc:
+                        if isinstance(exc, OSError) and exc.errno == errno.ENOSPC:
+                            raise DiskSpaceError() from None
+                        if attempt == 3:
+                            raise _RangeFallback(f"segment {idx} failed with {type(exc).__name__}") from None
+                        time.sleep(0.5 * (attempt + 1))
+                if pos <= seg_end:
+                    raise _RangeFallback(f"segment {idx} incomplete after retries")
+
+            first_exc: BaseException | None = None
+            with ThreadPoolExecutor(max_workers=effective_workers, thread_name_prefix="studio-range") as pool:
+                futures = [pool.submit(_fetch_segment, seg) for seg in segments]
+                for fut in as_completed(futures):
+                    try:
+                        fut.result()
+                    except BaseException as exc:  # noqa: BLE001
+                        if first_exc is None:
+                            first_exc = exc
+                        abort_event.set()
+                        with verify_cond:
+                            verify_cond.notify_all()
+                        for pending in futures:
+                            pending.cancel()
+            if first_exc is not None:
+                raise first_exc
+            if fallback_event.is_set():
+                raise _RangeFallback("segment requested single-stream fallback")
+            try:
+                os.fsync(fd)
+            except OSError as exc:
+                if exc.errno == errno.ENOSPC:
+                    raise DiskSpaceError() from None
+                raise
+            with verify_cond:
+                download_done[0] = True
+                verify_cond.notify_all()
+            if verifier_thread is not None:
+                verifier_thread.join()
+        except BaseException:
+            abort_event.set()
+            with verify_cond:
+                download_done[0] = True
+                verify_cond.notify_all()
+            if verifier_thread is not None:
+                verifier_thread.join(timeout=5.0)
+            raise
+        finally:
+            os.close(fd)
+
+        actual_size = scratch.stat().st_size
+        if actual_size != total:
+            raise ModelError("下载文件大小与登记值不符")
+        if use_pipelined_verify and verify_err[0] is None and verify_result and verify_result[0][2] == total:
+            digest, md5, _ = verify_result[0]
+        else:
+            digest, md5 = self.file_hashes(scratch, need_sha256=need_sha256, need_md5=need_md5)
+        return actual_size, digest, md5
+
     def transfer(
         self,
         url,
@@ -2229,12 +2870,7 @@ class LocalModels:
         # Restart only within a transfer unless we can prove the partial's identity.
         scratch.unlink(missing_ok=True)
         source = SourceHTTP(self.tokens, client=self.client)
-        etag = resource = None
-        written = 0
         total = plan["size"]
-        sha_hasher = hashlib.sha256()
-        md5_hasher = hashlib.md5(usedforsecurity=False)
-        hasher_aligned = True
         try:
             self.ensure_space(
                 total or CHUNK,
@@ -2244,92 +2880,56 @@ class LocalModels:
                 evictions_out=evictions_out,
             )
             deadline = time.monotonic() + 3600
-            for attempt in range(3):
-                offset = written if etag else 0
-                if offset == 0:
-                    sha_hasher = hashlib.sha256()
-                    md5_hasher = hashlib.md5(usedforsecurity=False)
-                    hasher_aligned = True
+            use_segmented = (
+                self.download_mode == DOWNLOAD_MODE_RANGE6
+                and self.download_concurrency > 1
+                and (total is None or total >= self.download_min_parallel_bytes)
+            )
+            written = 0
+            digest = md5 = None
+            if use_segmented:
                 try:
-                    with source.stream(url, offset=offset, validator=etag, drive_token=drive_token) as response:
-                        if response.headers.get("content-type", "").split(";")[0] in {"text/html", "application/json", "text/plain"}:
-                            raise ModelError("来源未返回模型文件，请填写具体文件下载地址")
-                        if response.headers.get("content-encoding", "identity").lower() != "identity":
-                            raise ModelError("来源返回了不受支持的压缩传输")
-                        current_etag = response.headers.get("etag")
-                        current_resource = response.extensions.get("studio_source_resource")
-                        if response.status_code == 206:
-                            bounds = RANGE.fullmatch(response.headers.get("content-range", ""))
-                            if (not bounds or int(bounds[1]) != offset or int(bounds[2]) + 1 != int(bounds[3])
-                                    or current_etag != etag or current_resource != resource):
-                                etag = None
-                                raise ModelError("来源续传身份已变化，重新下载")
-                            declared = int(bounds[3])
-                        elif response.status_code == 200:
-                            offset = written = 0
-                            sha_hasher = hashlib.sha256()
-                            md5_hasher = hashlib.md5(usedforsecurity=False)
-                            hasher_aligned = True
-                            declared = int(response.headers.get("content-length") or 0)
-                        else:
-                            etag = None
-                            raise ModelError("来源不接受续传，重新下载")
-                        expected = plan["size"]
-                        if expected and declared and expected != declared:
-                            raise ModelError("下载文件大小与登记值不符")
-                        total = expected or declared
-                        if not total or offset >= total:
-                            raise ModelError("来源未提供可校验的完整文件大小")
-                        etag = current_etag if current_etag and current_etag.startswith('"') else None
-                        resource = current_resource
-                        if offset == 0:
-                            scratch.unlink(missing_ok=True)
-                        self.ensure_space(
-                            total - offset,
-                            scratch=scratch,
-                            allow_evict=allow_evict,
-                            protected=protected,
-                            evictions_out=evictions_out,
-                        )
-                        next_space_check = written + 32 * CHUNK
-                        with scratch.open("ab" if offset else "wb") as output:
-                            for chunk in response.iter_raw(CHUNK):
-                                if time.monotonic() >= deadline:
-                                    raise ModelError("单个模型下载超过 60 分钟，请检查来源或改用 Drive 挂载")
-                                if written + len(chunk) > total:
-                                    raise ModelError("下载内容超过声明的文件大小")
-                                if written >= next_space_check:
-                                    self.ensure_space(
-                                        max(len(chunk), total - written),
-                                        scratch=scratch,
-                                        allow_evict=allow_evict,
-                                        protected=protected,
-                                        evictions_out=evictions_out,
-                                    )
-                                    next_space_check = written + 32 * CHUNK
-                                output.write(chunk)
-                                if hasher_aligned:
-                                    sha_hasher.update(chunk)
-                                    md5_hasher.update(chunk)
-                                written += len(chunk)
-                                update(bytes=written, total=total, attempt=attempt + 1)
-                            output.flush()
-                            os.fsync(output.fileno())
-                    if written == total:
-                        break
-                    raise ModelError("模型下载中断")
-                except DiskSpaceError:
-                    raise
-                except (ModelError, httpx.HTTPError, ValueError) as exc:
-                    if attempt == 2:
-                        raise ModelError(str(exc) if isinstance(exc, ModelError) else "模型下载连接中断") from None
-                    if written == total:
-                        etag = None
-                    time.sleep(1 + attempt)
-            if hasher_aligned and written == total:
-                digest, md5 = sha_hasher.hexdigest(), md5_hasher.hexdigest()
+                    written, digest, md5 = self._transfer_segmented(
+                        source,
+                        url,
+                        scratch,
+                        plan,
+                        update,
+                        drive_token=drive_token,
+                        deadline=deadline,
+                        allow_evict=allow_evict,
+                        protected=protected,
+                        evictions_out=evictions_out,
+                    )
+                except _RangeFallback as reason:
+                    LOG.info("Segmented Range 206 download falling back to single-stream (%s)", reason)
+                    scratch.unlink(missing_ok=True)
+                    update(bytes=0, total=total or 0)
+                    written, digest, md5 = self._transfer_single(
+                        source,
+                        url,
+                        scratch,
+                        plan,
+                        update,
+                        drive_token=drive_token,
+                        deadline=deadline,
+                        allow_evict=allow_evict,
+                        protected=protected,
+                        evictions_out=evictions_out,
+                    )
             else:
-                digest, md5 = self.file_hashes(scratch)
+                written, digest, md5 = self._transfer_single(
+                    source,
+                    url,
+                    scratch,
+                    plan,
+                    update,
+                    drive_token=drive_token,
+                    deadline=deadline,
+                    allow_evict=allow_evict,
+                    protected=protected,
+                    evictions_out=evictions_out,
+                )
             if plan["sha256"] and digest != plan["sha256"]:
                 raise ModelError("下载文件 SHA-256 不匹配，请核对版本和来源")
             split_target = _split_model_relpath(target.relative_to(self.model_dir).as_posix())

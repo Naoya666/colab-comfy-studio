@@ -578,16 +578,73 @@ class SourceHTTP:
         self.resolver = resolver
 
     @contextmanager
-    def stream(self, url, *, offset=0, validator=None, drive_token=None):
+    def stream(
+        self,
+        url,
+        *,
+        offset=0,
+        end=None,
+        validator=None,
+        drive_token=None,
+        keep_alive=False,
+        allow_statuses=None,
+    ):
         token = _SOURCE_REQUEST.set(True)
         try:
-            with self._stream(url, offset, validator, drive_token) as response:
+            with self._stream(
+                url,
+                offset,
+                validator,
+                drive_token,
+                end=end,
+                keep_alive=keep_alive,
+                allow_statuses=allow_statuses,
+            ) as response:
                 yield response
         finally:
             _SOURCE_REQUEST.reset(token)
 
+    def probe_range(self, url, *, drive_token=None):
+        """Resolve redirects once via a 1-byte Range probe while preserving SSRF & auth rules."""
+        with self.stream(
+            url,
+            offset=0,
+            end=0,
+            drive_token=drive_token,
+            keep_alive=True,
+            allow_statuses={200, 206, 405, 416, 501},
+        ) as response:
+            info = {
+                "status_code": response.status_code,
+                "content_range": response.headers.get("content-range", ""),
+                "content_length": response.headers.get("content-length", ""),
+                "content_type": response.headers.get("content-type", ""),
+                "content_encoding": response.headers.get("content-encoding", "identity"),
+                "etag": response.headers.get("etag"),
+                "resource": response.extensions.get("studio_source_resource"),
+                "final_url": response.extensions.get("studio_source_final_url") or url,
+                "final_host": response.extensions.get("studio_source_final_host") or "",
+                "initial_host": response.extensions.get("studio_source_initial_host") or "",
+            }
+            if response.status_code == 206 and (response.headers.get("content-length") or "").strip() == "1":
+                try:
+                    response.read()
+                except httpx.HTTPError:
+                    pass
+            return info
+
     @contextmanager
-    def _stream(self, url, offset, validator, drive_token):
+    def _stream(
+        self,
+        url,
+        offset,
+        validator,
+        drive_token,
+        *,
+        end=None,
+        keep_alive=False,
+        allow_statuses=None,
+    ):
         initial_host = urlsplit(https_url(url, persisted=False)).hostname
         for _ in range(6):
             parsed = urlsplit(https_url(url, persisted=False))
@@ -595,8 +652,14 @@ class SourceHTTP:
             address = self.resolver(host)[0]
             original = httpx.URL(url)
             pinned = original.copy_with(host=address)
-            headers = {"Host": host, "Accept-Encoding": "identity", "Connection": "close"}
-            if offset:
+            headers = {"Host": host, "Accept-Encoding": "identity"}
+            if not keep_alive:
+                headers["Connection"] = "close"
+            if end is not None:
+                headers["Range"] = f"bytes={offset}-{end}"
+                if validator:
+                    headers["If-Range"] = validator
+            elif offset:
                 headers["Range"] = f"bytes={offset}-"
                 if validator:
                     headers["If-Range"] = validator
@@ -616,11 +679,15 @@ class SourceHTTP:
                             raise ModelError("下载来源重定向缺少目标")
                         url = urljoin(url, location)
                         continue
-                    if not (offset and response.status_code in {206, 416}):
+                    allowed = allow_statuses is not None and response.status_code in allow_statuses
+                    if not allowed and not ((offset or end is not None) and response.status_code in {206, 416}):
                         self.check(response)
                     response.extensions["studio_source_resource"] = hashlib.sha256(
                         f"{host}{parsed.path}".encode()
                     ).hexdigest()
+                    response.extensions["studio_source_final_url"] = url
+                    response.extensions["studio_source_final_host"] = host
+                    response.extensions["studio_source_initial_host"] = initial_host
                     yield response
                     return
             except httpx.HTTPError:

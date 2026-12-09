@@ -65,6 +65,10 @@ class Settings(BaseSettings):
     native_comfy_cache_gb: int = Field(default=20, ge=1, le=2**31 - 1)
     native_comfy_local_auto_cleanup: bool = True
     native_comfy_local_min_free_gb: int = Field(default=20, ge=5, le=500)
+    native_comfy_download_mode: str = "range6"
+    native_comfy_download_concurrency: int = Field(default=6, ge=1, le=8)
+    native_comfy_download_segment_mb: int = Field(default=32, ge=4, le=128)
+    native_comfy_download_min_parallel_mb: int = Field(default=32, ge=1, le=1024)
     native_comfy_max_upload_mb: int = Field(default=2048, ge=1)
     gpu_auto_recovery_enabled: bool = False
     gpu_auto_recovery_max_rounds: int = Field(default=3, ge=1, le=10)

@@ -1281,6 +1281,10 @@ def run(root, payload, stages):
                                                             "download_priority": secret.get("download_priority", "drive_first"),
                                                             "local_auto_cleanup": bool(secret.get("local_auto_cleanup", True)),
                                                             "local_min_free_gb": int(secret.get("local_min_free_gb", 20)),
+                                                            "download_mode": str(secret.get("download_mode", "range6")),
+                                                            "download_concurrency": int(secret.get("download_concurrency", 6)),
+                                                            "download_segment_mb": int(secret.get("download_segment_mb", 32)),
+                                                            "download_min_parallel_mb": int(secret.get("download_min_parallel_mb", 32)),
                                                             "directories": secret["directories"], "rules": secret["rules"]}))
                 else:
                     local_config.unlink(missing_ok=True)
