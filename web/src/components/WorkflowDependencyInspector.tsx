@@ -37,6 +37,7 @@ import {
   type PendingWorkflowDependencyInspect,
   type ReconciledDependency,
   type ResolvedModelFile,
+  type SourceSearchAuthStatus,
   type StoredInspectorState,
   type WorkflowInspectResult,
 } from '../lib/model-library';
@@ -458,6 +459,9 @@ export function WorkflowDependencyInspector({
   tasks,
   availableTypes,
   pendingInspect,
+  civitaiTokenConfigured,
+  onOpenSettings,
+  onSourceAuthStatus,
   onConsumePendingInspect,
   onStateChange,
   onClose,
@@ -473,6 +477,9 @@ export function WorkflowDependencyInspector({
   tasks: ModelTask[];
   availableTypes: string[];
   pendingInspect?: PendingWorkflowDependencyInspect | null;
+  civitaiTokenConfigured?: boolean | null;
+  onOpenSettings?: () => void;
+  onSourceAuthStatus?: (status: SourceSearchAuthStatus) => void;
   onConsumePendingInspect?: () => void;
   onStateChange: (patch: Partial<StoredInspectorState>) => void;
   onClose: () => void;
@@ -845,6 +852,9 @@ export function WorkflowDependencyInspector({
                   boundModel={item.bound}
                   candidateModels={item.candidates}
                   effectiveStatus={item.effectiveStatus}
+                  civitaiTokenConfigured={civitaiTokenConfigured}
+                  onOpenSettings={onOpenSettings}
+                  onSourceAuthStatus={onSourceAuthStatus}
                   refresh={onRefreshLibrary}
                   onLibraryModelImported={(depId, model) => {
                     onStateChange({ importedMap: { ...importedMap, [depId]: model.id } });

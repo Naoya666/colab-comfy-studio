@@ -404,21 +404,27 @@ class StudioClient:
         query: str = "",
         *,
         include_nsfw: bool = True,
+        include_civitai_red: bool = False,
         creator: str | None = None,
         source: str | None = None,
         model_type: str | None = None,
+        base_model: str | None = None,
         limit: int | None = None,
     ) -> dict[str, Any]:
         params: dict[str, Any] = {
             "q": query or "",
             "include_nsfw": "true" if include_nsfw else "false",
         }
+        if include_civitai_red:
+            params["include_civitai_red"] = "true"
         if creator:
             params["creator"] = creator
         if source:
             params["source"] = source
         if model_type:
             params["model_type"] = model_type
+        if base_model:
+            params["base_model"] = base_model
         if limit is not None:
             params["limit"] = int(limit)
         return self.request_json("GET", "/api/gpu/model-library/search", params=params)

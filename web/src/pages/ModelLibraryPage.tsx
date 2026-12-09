@@ -111,6 +111,7 @@ export function ModelLibraryPage({
   const [detailId, setDetailId] = useState<string | null>(null);
   const [addOpen, setAddOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [sourceAuthStatus, setSourceAuthStatus] = useState<{ civitai?: boolean; huggingface?: boolean } | null>(null);
   const [openMenuId, setOpenMenuId] = useState<string | null>(null);
   const [openMenuUp, setOpenMenuUp] = useState(false);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
@@ -607,6 +608,9 @@ export function ModelLibraryPage({
         tasks={tasks}
         availableTypes={availableTypes}
         pendingInspect={pendingInspect}
+        civitaiTokenConfigured={sourceAuthStatus?.civitai ?? null}
+        onOpenSettings={() => setSettingsOpen(true)}
+        onSourceAuthStatus={(next) => setSourceAuthStatus((curr) => ({ ...curr, ...next }))}
         onConsumePendingInspect={onConsumePendingInspect}
         onStateChange={updateInspector}
         onClose={() => updateInspector({ open: false })}
@@ -1247,6 +1251,9 @@ export function ModelLibraryPage({
         onTransferSettingsSaved={(next) => {
           setTransferSettings(next);
           void refresh();
+        }}
+        onSourceSettingsSaved={(next) => {
+          setSourceAuthStatus((curr) => ({ ...curr, ...next }));
         }}
       />
 

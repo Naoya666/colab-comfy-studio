@@ -561,7 +561,7 @@ def _resolve_hint_category(raw_dir, directory_map, *, node_type="", field="", re
 
 
 def _apply_hint_metadata(dep, candidates):
-    urls, digests, sizes = set(), set(), set()
+    urls, digests, short_hashes, sizes = set(), set(), set(), set()
     for hint in candidates:
         if isinstance(hint.get("url"), str) and hint["url"].strip():
             try:
@@ -573,6 +573,12 @@ def _apply_hint_metadata(dep, candidates):
             digest = hint.get("hash")
         if isinstance(digest, str) and SHA.fullmatch(digest):
             digests.add(digest.lower())
+        else:
+            raw_short = hint.get("hash") or hint.get("autov2") or hint.get("auto_v2")
+            if isinstance(raw_short, str):
+                cleaned_short = raw_short.strip()
+                if _HEX_HASH_PREFIX_RE.fullmatch(cleaned_short) and len(cleaned_short) < 64:
+                    short_hashes.add(cleaned_short.lower())
         if type(hint.get("size")) is int and hint["size"] > 0:
             sizes.add(hint["size"])
         if isinstance(hint.get("architecture"), str) and hint["architecture"].strip():
@@ -583,6 +589,8 @@ def _apply_hint_metadata(dep, candidates):
         dep["source_hint"] = next(iter(urls))
     if len(digests) == 1:
         dep["expected_sha256"] = next(iter(digests))
+    elif len(short_hashes) == 1 and not dep.get("expected_sha256"):
+        dep["hash_prefix"] = next(iter(short_hashes))
     if len(sizes) == 1:
         dep["expected_size"] = next(iter(sizes))
 
@@ -1531,6 +1539,8 @@ def _attach_civitai_air_hints(dependencies, air_hints):
             dep["source_hint"] = chosen["url"]
             dep["air_urn"] = chosen["urn"]
             dep["source_hint_via"] = "civitai_air"
+            if chosen.get("hash_prefix") and not dep.get("expected_sha256") and not dep.get("hash_prefix"):
+                dep["hash_prefix"] = chosen["hash_prefix"]
             continue
 
         # Tier 2: AIR present on the exact same node with matching model_type, only when the node has
@@ -1553,6 +1563,8 @@ def _attach_civitai_air_hints(dependencies, air_hints):
                 dep["source_hint"] = chosen["url"]
                 dep["air_urn"] = chosen["urn"]
                 dep["source_hint_via"] = "civitai_air"
+                if chosen.get("hash_prefix") and not dep.get("expected_sha256") and not dep.get("hash_prefix"):
+                    dep["hash_prefix"] = chosen["hash_prefix"]
                 continue
 
         # Tier 3: single-slot model type (checkpoint/vae/diffusion_models) with exactly 1 active dep
@@ -1571,6 +1583,8 @@ def _attach_civitai_air_hints(dependencies, air_hints):
                 dep["source_hint"] = chosen["url"]
                 dep["air_urn"] = chosen["urn"]
                 dep["source_hint_via"] = "civitai_air"
+                if chosen.get("hash_prefix") and not dep.get("expected_sha256") and not dep.get("hash_prefix"):
+                    dep["hash_prefix"] = chosen["hash_prefix"]
 
 
 def inspect_workflow(payload, models, *, node_types=None):

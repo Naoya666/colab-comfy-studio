@@ -1518,3 +1518,181 @@ def test_remote_only_virtual_model_lifecycle_dependencies_and_native_catalog(tmp
     task = lib.enqueue(virtual["id"], "prepare")
     assert task["state"] == "pending"
     assert lib.get(virtual["id"])["state"] == "pending"
+
+
+def test_search_civitai_red_base_model_dedup_and_token_forwarding():
+    seen: list[tuple[str, dict[str, str], str | None]] = []
+
+    def handler(request):
+        host = request.headers["host"]
+        seen.append((host, dict(request.url.params), request.headers.get("authorization")))
+        if host == "civitai.com":
+            return httpx.Response(
+                200,
+                json={
+                    "items": [
+                        {
+                            "id": 1001,
+                            "name": "Shared Style LoRA",
+                            "type": "LORA",
+                            "nsfw": False,
+                            "creator": {"username": "alice"},
+                            "stats": {"downloadCount": 5200},
+                            "modelVersions": [{"baseModel": "Illustrious"}],
+                        }
+                    ]
+                },
+            )
+        if host == "civitai.red":
+            return httpx.Response(
+                200,
+                json={
+                    "items": [
+                        {
+                            "id": 1001,
+                            "name": "Shared Style LoRA",
+                            "type": "LORA",
+                            "nsfw": False,
+                            "creator": {"username": "alice"},
+                            "stats": {"downloadCount": 5200},
+                            "modelVersions": [{"baseModel": "Illustrious"}],
+                        },
+                        {
+                            "id": 2002,
+                            "name": "Red Exclusive LoRA",
+                            "type": "LORA",
+                            "nsfw": True,
+                            "creator": {"username": "bob"},
+                            "stats": {"downloadCount": 980},
+                            "modelVersions": [{"baseModel": "Illustrious"}],
+                        },
+                    ]
+                },
+            )
+        if host == "huggingface.co":
+            return httpx.Response(200, json=[{"id": "org/style-lora", "downloads": 77}])
+        return httpx.Response(404)
+
+    sources = Sources(source_http(handler, {"civitai": "shared-civitai-key"}))
+
+    # 1. Explicit civitai_red (and alias civitai.red) sends Bearer token and returns civitai_red items.
+    red_only, warnings = sources.search_with_warnings(
+        "style",
+        source="civitai.red",
+        include_nsfw=True,
+        model_type="loras",
+        base_model="Illustrious",
+    )
+    assert warnings == []
+    assert seen == [
+        (
+            "civitai.red",
+            {
+                "limit": "20",
+                "nsfw": "true",
+                "query": "style",
+                "types": "LORA",
+                "baseModels": "Illustrious",
+            },
+            "Bearer shared-civitai-key",
+        )
+    ]
+    assert len(red_only) == 2
+    assert red_only[1]["source"] == "civitai_red"
+    assert red_only[1]["url"] == "https://civitai.red/models/2002"
+    assert red_only[1]["downloads"] == 980
+    assert red_only[1]["nsfw"] is True
+
+    # 2. source="all" with include_civitai_red=True deduplicates by Civitai model id while keeping .red exclusives.
+    seen.clear()
+    merged, merged_warnings = sources.search_with_warnings("style", source="all", include_civitai_red=True)
+    assert merged_warnings == []
+    assert [entry[0] for entry in seen] == ["civitai.com", "civitai.red", "huggingface.co"]
+    assert [(c["source"], c["url"]) for c in merged] == [
+        ("civitai", "https://civitai.com/models/1001"),
+        ("civitai_red", "https://civitai.red/models/2002"),
+        ("huggingface", "https://huggingface.co/org/style-lora"),
+    ]
+
+    # 3. base_model on source="all" skips HF with warning; on source="huggingface" fails fast.
+    seen.clear()
+    typed_base, base_warnings = sources.search_with_warnings("style", source="all", base_model="Illustrious")
+    assert len(typed_base) == 1
+    assert any("Hugging Face" in w and "底模" in w for w in base_warnings)
+    with pytest.raises(ModelError, match="底模"):
+        sources.search_with_warnings("style", source="huggingface", base_model="Illustrious")
+
+
+def test_civitai_com_404_auto_fallback_to_red_and_short_hash_resolve():
+    version = {
+        "id": 77701,
+        "modelId": 66601,
+        "name": "v1.0",
+        "baseModel": "Pony",
+        "trainedWords": ["red_trigger"],
+        "model": {"name": "Red Migrated LoRA", "type": "LORA", "nsfw": True, "creator": {"username": "red_author"}},
+        "files": [
+            {
+                "id": 88801,
+                "name": "red_migrated.safetensors",
+                "sizeKB": 153600,
+                "hashes": {"SHA256": HASH, "AutoV2": "ABCDE12345"},
+                "downloadUrl": "https://civitai.red/api/download/models/77701?fileId=88801",
+            },
+            {
+                "id": 88802,
+                "name": "extra_variant.safetensors",
+                "sizeKB": 102400,
+                "hashes": {"AutoV2": "FFFFF99999"},
+                "downloadUrl": "https://civitai.red/api/download/models/77701?fileId=88802",
+            },
+        ],
+    }
+    model_payload = {
+        "id": 66601,
+        "name": "Red Migrated LoRA",
+        "type": "LORA",
+        "nsfw": True,
+        "creator": {"username": "red_author"},
+        "modelVersions": [version],
+    }
+
+    def handler(request):
+        host = request.headers["host"]
+        path = request.url.path
+        if host == "civitai.com":
+            return httpx.Response(404)
+        if host == "civitai.red":
+            if path == "/api/v1/model-versions/77701":
+                return httpx.Response(200, json=version)
+            if path == "/api/v1/models/66601":
+                return httpx.Response(200, json=model_payload)
+            if path == "/api/v1/model-versions/by-hash/abcde12345":
+                return httpx.Response(200, json=version)
+        return httpx.Response(404)
+
+    sources = Sources(source_http(handler, {"civitai": "shared-key"}))
+
+    # 1. civitai.com version URL 404 falls back to civitai.red
+    by_ver = sources.resolve({"url": "https://civitai.com/models/66601?modelVersionId=77701"})
+    assert len(by_ver) == 2
+    assert by_ver[0]["source_url"] == "https://civitai.red/models/66601?modelVersionId=77701"
+    assert by_ver[0]["nsfw"] is True
+
+    # 2. civitai.com model URL 404 falls back to civitai.red
+    by_model = sources.resolve({"url": "https://civitai.com/models/66601"})
+    assert len(by_model) == 2
+    assert by_model[0]["source_url"] == "https://civitai.red/models/66601?modelVersionId=77701"
+
+    # 3. Short AutoV2 hash lookup narrows to exact file and keeps full SHA-256 without treating short hash as SHA-256
+    by_short = sources.resolve({"hash": "abcde12345"})
+    assert len(by_short) == 1
+    assert by_short[0]["filename"] == "red_migrated.safetensors"
+    assert by_short[0]["expected_sha256"] == HASH
+    assert by_short[0]["source_url"] == "https://civitai.red/models/66601?modelVersionId=77701"
+
+    # 4. sha256 parameter still rejects short hashes strictly
+    with pytest.raises(ModelError, match="完整 SHA-256"):
+        sources.resolve({"sha256": "abcde12345"})
+    with pytest.raises(ModelError, match="8–64"):
+        sources.resolve({"hash": "not-a-hash"})

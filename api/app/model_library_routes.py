@@ -164,9 +164,11 @@ def search_hf_files(body: dict, user=Depends(current_user), st=Depends(get_store
 def search(
     q: str = "",
     include_nsfw: bool = True,
+    include_civitai_red: bool = False,
     creator: str | None = None,
     source: str | None = None,
     model_type: str | None = None,
+    base_model: str | None = None,
     limit: int = 20,
     user=Depends(current_user),
     st=Depends(get_store),
@@ -175,12 +177,22 @@ def search(
         candidates, warnings = Sources(lib.http).search_with_warnings(
             q,
             include_nsfw=include_nsfw,
+            include_civitai_red=include_civitai_red,
             creator=creator,
             source=source,
             model_type=model_type,
+            base_model=base_model,
             limit=limit,
         )
-        return ok({"candidates": candidates, "warnings": warnings, "requires_confirmation": True})
+        return ok({
+            "candidates": candidates,
+            "warnings": warnings,
+            "requires_confirmation": True,
+            "auth_status": {
+                "civitai": bool(lib.http.tokens.get("civitai")),
+                "huggingface": bool(lib.http.tokens.get("huggingface")),
+            },
+        })
 
 
 @router.post("/model-library/inspect-workflow")

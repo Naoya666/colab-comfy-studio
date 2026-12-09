@@ -4511,6 +4511,11 @@
 .depSourceBadge[data-platform="civitai"] {
   border-color: var(--line-strong);
 }
+.depSourceBadge[data-platform="civitai_red"] {
+  border-color: color-mix(in srgb, var(--danger) 55%, var(--line));
+  color: var(--danger);
+  background: color-mix(in srgb, var(--danger) 10%, var(--bg));
+}
 .depSourceBadge[data-platform="hf"] {
   border-color: var(--workspace-accent);
   color: var(--workspace-accent);
@@ -4592,6 +4597,141 @@
 .depSubPanelHead strong {
   font-size: 0.84rem;
   font-weight: 600;
+}
+.depSearchHeadRight {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.depSearchHintBar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.depSearchControls {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  flex-wrap: wrap;
+}
+.depSearchControlsRight {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.depSearchSelect {
+  width: auto;
+  min-width: 108px;
+  min-height: 28px;
+  padding: 2px 24px 2px 8px;
+  font-size: 0.76rem;
+  border-radius: 999px;
+}
+.depSearchToggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 0.78rem;
+  color: var(--text-2);
+  cursor: pointer;
+  user-select: none;
+  white-space: nowrap;
+}
+.depSearchToggle input {
+  width: auto;
+  margin: 0;
+  accent-color: var(--workspace-accent);
+}
+.depSearchAdvRow {
+  display: flex;
+  align-items: flex-end;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 8px 10px;
+  border: 1px dashed var(--line);
+  border-radius: var(--r-sm);
+  background: var(--bg);
+}
+.depSearchAdvField {
+  display: grid;
+  gap: 3px;
+  flex: 1 1 160px;
+  min-width: 140px;
+}
+.depSearchAdvField input {
+  min-height: 30px;
+  padding: 4px 8px;
+  font-size: 0.8rem;
+  border-radius: 8px;
+}
+.depTokenHint {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 7px 10px;
+  border: 1px solid color-mix(in srgb, var(--warning) 45%, var(--line));
+  border-radius: var(--r-sm);
+  background: color-mix(in srgb, var(--warning) 8%, var(--bg));
+  color: var(--text-2);
+}
+.depTokenHint svg {
+  color: var(--warning);
+  flex: none;
+}
+.depCandidateMeta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-top: 2px;
+}
+.depNsfwTag {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border: 1px solid color-mix(in srgb, var(--danger) 50%, var(--line));
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--danger) 10%, var(--bg));
+  color: var(--danger);
+  font-size: 0.68rem;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.depCreatorLink {
+  border: 0;
+  padding: 0;
+  background: transparent;
+  color: var(--text-2);
+  font-size: 0.74rem;
+  cursor: pointer;
+}
+.depCreatorLink:hover {
+  color: var(--text);
+  text-decoration: underline;
+}
+.depExternalSearchRow {
+  display: flex;
+  align-items: center;
+  gap: 8px 10px;
+  flex-wrap: wrap;
+  padding-top: 6px;
+  border-top: 1px solid var(--line);
+}
+.depExternalLink {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-size: 0.76rem;
+  color: var(--text-2);
+  text-decoration: none;
+}
+.depExternalLink:hover {
+  color: var(--text);
+  text-decoration: underline;
 }
 .depBindGrid {
   display: grid;

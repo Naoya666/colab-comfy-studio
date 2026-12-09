@@ -106,6 +106,7 @@ export interface Dependency {
   source_error?: string;
   source_conflict?: boolean;
   expected_sha256?: string;
+  hash_prefix?: string;
   expected_size?: number;
   remote_only?: boolean;
   detected_via?: 'rule' | 'metadata' | 'heuristic';
@@ -119,17 +120,107 @@ export interface DependencyRecord {
   runtime_validated: boolean;
 }
 
+export type ModelSearchPlatform = 'all' | 'civitai' | 'civitai_red' | 'huggingface';
+
 export interface SourceCandidate {
   name: string;
   url: string;
   source?: string;
+  creator?: string;
+  type?: string;
+  nsfw?: boolean;
+  base_models?: string[];
+  early_access?: boolean;
+  downloads?: number;
+  likes?: number;
+  gated?: boolean | string;
+}
+
+export interface SourceSearchAuthStatus {
+  civitai?: boolean;
+  huggingface?: boolean;
 }
 
 export interface SourceSearchResponse {
   candidates: SourceCandidate[];
   warnings?: string[];
   requires_confirmation?: boolean;
+  auth_status?: SourceSearchAuthStatus;
 }
+
+export interface ModelSearchPrefs {
+  includeNsfw: boolean;
+}
+
+const MODEL_SEARCH_PREFS_KEY = 'studio-model-library-search-prefs-v1';
+
+export function readStoredModelSearchPrefs(storage?: Pick<Storage, 'getItem'> | null): ModelSearchPrefs {
+  try {
+    const store = storage === undefined
+      ? (typeof localStorage !== 'undefined' ? localStorage : null)
+      : storage;
+    const raw = store?.getItem(MODEL_SEARCH_PREFS_KEY);
+    if (!raw) return { includeNsfw: true };
+    const parsed = JSON.parse(raw) as Partial<ModelSearchPrefs>;
+    return { includeNsfw: parsed.includeNsfw !== false };
+  } catch {
+    return { includeNsfw: true };
+  }
+}
+
+export function writeStoredModelSearchPrefs(
+  prefs: ModelSearchPrefs,
+  storage?: Pick<Storage, 'setItem'> | null,
+): void {
+  try {
+    const store = storage === undefined
+      ? (typeof localStorage !== 'undefined' ? localStorage : null)
+      : storage;
+    store?.setItem(MODEL_SEARCH_PREFS_KEY, JSON.stringify({ includeNsfw: Boolean(prefs.includeNsfw) }));
+  } catch {
+    // Ignore storage quota or private mode restrictions.
+  }
+}
+
+export const CIVITAI_SEARCHABLE_TYPES = new Set([
+  'checkpoints',
+  'loras',
+  'locon',
+  'dora',
+  'vae',
+  'embeddings',
+  'controlnet',
+  'upscale_models',
+]);
+
+export const CIVITAI_SEARCH_TYPE_OPTIONS: ReadonlyArray<{ value: string; label: string }> = [
+  { value: '', label: '全部类型' },
+  { value: 'loras', label: 'LoRA' },
+  { value: 'locon', label: 'LoCon' },
+  { value: 'dora', label: 'DoRA' },
+  { value: 'checkpoints', label: 'Checkpoint' },
+  { value: 'vae', label: 'VAE' },
+  { value: 'embeddings', label: 'Embedding' },
+  { value: 'controlnet', label: 'ControlNet' },
+  { value: 'upscale_models', label: 'Upscaler' },
+];
+
+export const COMMON_CIVITAI_BASE_MODELS: readonly string[] = [
+  'Illustrious',
+  'NoobAI',
+  'Pony',
+  'SDXL 1.0',
+  'Flux.1 D',
+  'Flux.1 S',
+  'SD 1.5',
+  'Wan Video 14B t2v',
+  'Wan Video 14B i2v',
+  'Hunyuan Video',
+  'Qwen',
+  'ZImageTurbo',
+  'SD 3.5 Large',
+  'Krea 2',
+];
 
 export interface ResolvedModelFile {
   display_name?: string;
@@ -146,6 +237,10 @@ export interface ResolvedModelFile {
   source_identity?: Record<string, unknown>;
   version_name?: string;
   trigger_words?: string[];
+  creator?: string;
+  nsfw?: boolean;
+  early_access?: boolean;
+  early_access_ends_at?: string;
   [key: string]: unknown;
 }
 
@@ -773,6 +868,145 @@ export function defaultSearchQuery(reference: string): string {
   return (stripped || base).slice(0, 200);
 }
 
+const SEARCH_NOISE_TOKENS = new Set([
+  'fp16',
+  'fp32',
+  'fp8',
+  'fp8e4m3fn',
+  'fp8e5m2',
+  'e4m3fn',
+  'e5m2',
+  'bf16',
+  'int8',
+  'int4',
+  'q4',
+  'q5',
+  'q6',
+  'q8',
+  'scaled',
+  'pruned',
+  'emaonly',
+  'noema',
+  'ema',
+  'safetensors',
+  'ckpt',
+  'lora',
+  'lycoris',
+  'locon',
+  'dora',
+  'comfy',
+  'comfyui',
+  'ranked',
+]);
+
+const SEARCH_NOISE_TOKEN_RE = /^(?:v\d+(?:\.\d+)*[a-z]?|r\d+|ep(?:och)?\d+|step\d+|st\d+|s\d{3,}|q[2-8]_[0-9a-z_]+|fp8_[a-z0-9]+)$/i;
+
+export function cleanSearchQuery(reference: string): string {
+  const raw = defaultSearchQuery(reference);
+  if (!raw || raw.startsWith('.')) return raw;
+  const spaced = raw
+    .replace(/[_]+/g, ' ')
+    .replace(/(?<=\S)-(?=\S)/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const tokens = spaced.split(' ').filter(Boolean);
+  if (tokens.length <= 1) return spaced.slice(0, 200);
+  const kept = tokens.filter((tok) => {
+    const lower = tok.toLowerCase();
+    return !SEARCH_NOISE_TOKENS.has(lower) && !SEARCH_NOISE_TOKEN_RE.test(lower);
+  });
+  const candidate = (kept.length > 0 ? kept : tokens).join(' ').trim();
+  if (candidate.length < 2) return spaced.slice(0, 200);
+  return candidate.slice(0, 200);
+}
+
+const LOOKUP_HASH_RE = /^[a-f0-9]{8,64}$/i;
+
+export function isLookupHashInput(value: string): boolean {
+  return LOOKUP_HASH_RE.test(value.trim());
+}
+
+export function candidatePlatform(candidate: Pick<SourceCandidate, 'url' | 'source'>): 'civitai' | 'civitai_red' | 'huggingface' | 'other' {
+  const src = (candidate.source || '').trim().toLowerCase();
+  if (src === 'civitai_red' || src === 'civitai.red') return 'civitai_red';
+  if (src === 'civitai') return 'civitai';
+  if (src === 'huggingface' || src === 'hf') return 'huggingface';
+  try {
+    const host = new URL(candidate.url).hostname.toLowerCase();
+    if (host === 'civitai.red' || host.endsWith('.civitai.red')) return 'civitai_red';
+    if (host === 'civitai.com' || host.endsWith('.civitai.com')) return 'civitai';
+    if (host === 'huggingface.co' || host.endsWith('.huggingface.co')) return 'huggingface';
+  } catch {
+    // ignore malformed URL
+  }
+  return 'other';
+}
+
+export function candidatePlatformLabel(candidate: Pick<SourceCandidate, 'url' | 'source'>): string {
+  const platform = candidatePlatform(candidate);
+  if (platform === 'civitai_red') return 'Civitai.red';
+  if (platform === 'civitai') return 'Civitai';
+  if (platform === 'huggingface') return 'HF';
+  return sourceHostLabel(candidate.url, candidate.source);
+}
+
+export function formatCompactCount(value?: number | null): string {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) return '';
+  if (value >= 1_000_000) return `${(value / 1_000_000).toFixed(1)}M`;
+  if (value >= 1_000) return `${(value / 1_000).toFixed(1)}k`;
+  return String(Math.round(value));
+}
+
+export interface SourceSearchQueryOptions {
+  query: string;
+  platform: ModelSearchPlatform;
+  includeNsfw: boolean;
+  creator?: string;
+  modelType?: string;
+  baseModel?: string;
+  limit?: number;
+}
+
+export function buildSourceSearchParams(opts: SourceSearchQueryOptions): URLSearchParams {
+  const params = new URLSearchParams();
+  const q = opts.query.trim();
+  const creator = (opts.creator || '').trim();
+  const modelType = (opts.modelType || '').trim().toLowerCase();
+  const baseModel = (opts.baseModel || '').trim();
+  if (q) params.set('q', q);
+  if (creator) params.set('creator', creator);
+  params.set('source', opts.platform);
+  params.set('include_nsfw', opts.includeNsfw ? 'true' : 'false');
+  if (opts.platform === 'all' && opts.includeNsfw) {
+    params.set('include_civitai_red', 'true');
+  }
+  if (opts.platform !== 'huggingface') {
+    if (modelType && CIVITAI_SEARCHABLE_TYPES.has(modelType)) {
+      params.set('model_type', modelType);
+    }
+    if (baseModel) {
+      params.set('base_model', baseModel);
+    }
+  }
+  if (typeof opts.limit === 'number' && Number.isFinite(opts.limit) && opts.limit > 0) {
+    params.set('limit', String(Math.round(opts.limit)));
+  }
+  return params;
+}
+
+export function buildExternalSearchUrls(query: string): {
+  civitai: string;
+  civitaiRed: string;
+  huggingface: string;
+} {
+  const encoded = encodeURIComponent(query.trim());
+  return {
+    civitai: `https://civitai.com/search/models?query=${encoded}`,
+    civitaiRed: `https://civitai.red/search/models?query=${encoded}`,
+    huggingface: `https://huggingface.co/models?search=${encoded}`,
+  };
+}
+
 export function shortHash(sha?: string | null): string {
   if (!sha) return '';
   const cleaned = sha.trim();
@@ -783,6 +1017,7 @@ export function shortHash(sha?: string | null): string {
 export function sourceHostLabel(url: string, explicitSource?: string): string {
   const lower = (explicitSource || '').toLowerCase();
   if (lower === 'huggingface') return 'Hugging Face';
+  if (lower === 'civitai_red') return 'Civitai.red';
   if (lower === 'civitai') return 'Civitai';
   try {
     const host = new URL(url).hostname.toLowerCase();

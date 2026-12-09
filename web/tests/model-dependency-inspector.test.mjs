@@ -7,14 +7,23 @@ const bundled = await build({
   stdin: {
     contents: `
       export {
+        buildExternalSearchUrls,
+        buildSourceSearchParams,
+        candidatePlatform,
+        candidatePlatformLabel,
+        cleanSearchQuery,
         defaultSearchQuery,
         dependencySourceUrl,
+        formatCompactCount,
+        isLookupHashInput,
         pickUniqueResolvedFile,
+        readStoredModelSearchPrefs,
         readStoredWorkflowInspect,
         reconcileDependencyWithCatalog,
         safeRelativePathFor,
         shortHash,
         sourceHostLabel,
+        writeStoredModelSearchPrefs,
         writeStoredWorkflowInspect,
       } from './src/lib/model-library.ts';
     `,
@@ -31,14 +40,23 @@ const bundled = await build({
 });
 
 const {
+  buildExternalSearchUrls,
+  buildSourceSearchParams,
+  candidatePlatform,
+  candidatePlatformLabel,
+  cleanSearchQuery,
   defaultSearchQuery,
   dependencySourceUrl,
+  formatCompactCount,
+  isLookupHashInput,
   pickUniqueResolvedFile,
+  readStoredModelSearchPrefs,
   reconcileDependencyWithCatalog,
   safeRelativePathFor,
   shortHash,
   sourceHostLabel,
   readStoredWorkflowInspect,
+  writeStoredModelSearchPrefs,
   writeStoredWorkflowInspect,
 } = await import('data:text/javascript;base64,' + Buffer.from(bundled.outputFiles[0].text).toString('base64'));
 
@@ -245,4 +263,90 @@ test('reconcileDependencyWithCatalog recognizes remote_only virtual models and p
   const both = reconcileDependencyWithCatalog(dep, [virtModel, readyModel], []);
   assert.equal(both.bound?.id, 'm-ready');
   assert.equal(both.effectiveStatus, 'matched');
+});
+
+test('cleanSearchQuery simplifies noisy filenames without collapsing short names', () => {
+  assert.equal(cleanSearchQuery('loras/anime_style_v2.0_fp16_pruned.safetensors'), 'anime style');
+  assert.equal(cleanSearchQuery('flux/krea2-turbo_fp8_scaled.safetensors'), 'krea2 turbo');
+  assert.equal(cleanSearchQuery('char_epoch10_st6000.safetensors'), 'char');
+  assert.equal(cleanSearchQuery('.safetensors'), '.safetensors');
+});
+
+test('isLookupHashInput detects 8-64 hex hashes and rejects URLs or short strings', () => {
+  assert.equal(isLookupHashInput('abcde12345'), true);
+  assert.equal(isLookupHashInput('a'.repeat(64)), true);
+  assert.equal(isLookupHashInput('1234567'), false);
+  assert.equal(isLookupHashInput('https://civitai.red/models/123'), false);
+  assert.equal(isLookupHashInput('not-hex-1234'), false);
+});
+
+test('buildSourceSearchParams encodes Plan B platforms, NSFW toggle, civitai.red, and filters', () => {
+  const allNsfw = buildSourceSearchParams({
+    query: 'style',
+    platform: 'all',
+    includeNsfw: true,
+    creator: 'alice',
+    modelType: 'loras',
+    baseModel: 'Illustrious',
+  });
+  assert.equal(allNsfw.get('q'), 'style');
+  assert.equal(allNsfw.get('source'), 'all');
+  assert.equal(allNsfw.get('include_nsfw'), 'true');
+  assert.equal(allNsfw.get('include_civitai_red'), 'true');
+  assert.equal(allNsfw.get('creator'), 'alice');
+  assert.equal(allNsfw.get('model_type'), 'loras');
+  assert.equal(allNsfw.get('base_model'), 'Illustrious');
+
+  const allSafe = buildSourceSearchParams({
+    query: 'style',
+    platform: 'all',
+    includeNsfw: false,
+  });
+  assert.equal(allSafe.get('include_nsfw'), 'false');
+  assert.equal(allSafe.get('include_civitai_red'), null);
+
+  const redOnly = buildSourceSearchParams({
+    query: 'style',
+    platform: 'civitai_red',
+    includeNsfw: true,
+    modelType: 'locon',
+  });
+  assert.equal(redOnly.get('source'), 'civitai_red');
+  assert.equal(redOnly.get('include_civitai_red'), null);
+  assert.equal(redOnly.get('model_type'), 'locon');
+
+  const hfOnly = buildSourceSearchParams({
+    query: 'flux',
+    platform: 'huggingface',
+    includeNsfw: true,
+    modelType: 'loras',
+    baseModel: 'Illustrious',
+  });
+  assert.equal(hfOnly.get('source'), 'huggingface');
+  assert.equal(hfOnly.get('model_type'), null);
+  assert.equal(hfOnly.get('base_model'), null);
+});
+
+test('candidatePlatform, labels, counts, external URLs, and search prefs persistence work reliably', () => {
+  assert.equal(candidatePlatform({ url: 'https://civitai.red/models/1', source: 'civitai_red' }), 'civitai_red');
+  assert.equal(candidatePlatformLabel({ url: 'https://civitai.red/models/1', source: 'civitai_red' }), 'Civitai.red');
+  assert.equal(candidatePlatformLabel({ url: 'https://civitai.com/models/1', source: 'civitai' }), 'Civitai');
+  assert.equal(candidatePlatformLabel({ url: 'https://huggingface.co/org/repo', source: 'huggingface' }), 'HF');
+  assert.equal(formatCompactCount(980), '980');
+  assert.equal(formatCompactCount(12340), '12.3k');
+  assert.equal(formatCompactCount(2500000), '2.5M');
+
+  const ext = buildExternalSearchUrls('my lora');
+  assert.equal(ext.civitai, 'https://civitai.com/search/models?query=my%20lora');
+  assert.equal(ext.civitaiRed, 'https://civitai.red/search/models?query=my%20lora');
+  assert.equal(ext.huggingface, 'https://huggingface.co/models?search=my%20lora');
+
+  const store = new Map();
+  const mockStorage = {
+    getItem: (k) => (store.has(k) ? store.get(k) : null),
+    setItem: (k, v) => { store.set(k, String(v)); },
+  };
+  assert.deepEqual(readStoredModelSearchPrefs(mockStorage), { includeNsfw: true });
+  writeStoredModelSearchPrefs({ includeNsfw: false }, mockStorage);
+  assert.deepEqual(readStoredModelSearchPrefs(mockStorage), { includeNsfw: false });
 });

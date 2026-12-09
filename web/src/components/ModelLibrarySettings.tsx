@@ -43,7 +43,13 @@ const SOURCE_META = [
   },
 ] as const;
 
-function ModelSourceSettingsPanel({ active }: { active: boolean }) {
+function ModelSourceSettingsPanel({
+  active,
+  onSaved,
+}: {
+  active: boolean;
+  onSaved?: (status: Record<string, boolean>) => void;
+}) {
   const [status, setStatus] = useState<Record<string, boolean>>({});
   const [values, setValues] = useState<Record<string, string>>({});
   const [loading, setLoading] = useState(false);
@@ -61,6 +67,7 @@ function ModelSourceSettingsPanel({ active }: { active: boolean }) {
       .then((next) => {
         if (!alive) return;
         setStatus(next);
+        onSaved?.(next);
       })
       .catch((e) => {
         if (alive) setError(apiMessage(e));
@@ -80,6 +87,7 @@ function ModelSourceSettingsPanel({ active }: { active: boolean }) {
     try {
       const next = await libraryApi<Record<string, boolean>>(`/source-settings/${sourceKey}`, { token }, 'PUT');
       setStatus(next);
+      onSaved?.(next);
       setValues((curr) => ({ ...curr, [sourceKey]: '' }));
       setMessage(`${label} 已加密保存`);
     } catch (e) {
@@ -97,6 +105,7 @@ function ModelSourceSettingsPanel({ active }: { active: boolean }) {
     try {
       const next = await libraryApi<Record<string, boolean>>(`/source-settings/${sourceKey}`, { token: '' }, 'PUT');
       setStatus(next);
+      onSaved?.(next);
       setValues((curr) => ({ ...curr, [sourceKey]: '' }));
       setMessage(`${label} 已清除`);
     } catch (e) {
@@ -559,12 +568,14 @@ export function ModelLibrarySettingsDialog({
   balances,
   onClose,
   onTransferSettingsSaved,
+  onSourceSettingsSaved,
 }: {
   open: boolean;
   accounts?: ModelStorageAccountOption[];
   balances?: AccountBalanceLike[];
   onClose: () => void;
   onTransferSettingsSaved?: (next: ModelTransferSettings) => void;
+  onSourceSettingsSaved?: (status: Record<string, boolean>) => void;
 }) {
   useBodyScrollLock(open);
 
@@ -631,9 +642,9 @@ export function ModelLibrarySettingsDialog({
             </h3>
           </div>
           <p className="muted small">
-            下载受限的 Hugging Face 仓库或需登录的 Civitai 模型时自动携带凭据，服务端加密保存。
+            下载或搜索受限的 Hugging Face 仓库、Civitai 里站（civitai.red）及 NSFW / 需登录模型时自动携带凭据，服务端加密保存。
           </p>
-          <ModelSourceSettingsPanel active={open} />
+          <ModelSourceSettingsPanel active={open} onSaved={onSourceSettingsSaved} />
         </section>
       </section>
     </div>

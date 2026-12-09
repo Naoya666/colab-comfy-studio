@@ -198,7 +198,7 @@ class ModelLibrary:
 
     def resolve(self, body):
         files = Sources(self.http).resolve(body)
-        if body.get("url") and not body.get("sha256") and not body.get("repo_id"):
+        if body.get("url") and not body.get("sha256") and not body.get("hash") and not body.get("repo_id"):
             return [{**item, "original_source_url": normalize_source_url(body["url"])} for item in files]
         return files
 

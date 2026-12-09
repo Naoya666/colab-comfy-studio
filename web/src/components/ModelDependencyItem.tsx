@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Check,
@@ -7,43 +7,65 @@ import {
   Copy,
   Download,
   ExternalLink,
+  Fingerprint,
   HelpCircle,
+  KeyRound,
   Link2,
   Loader2,
   Search,
   SlidersHorizontal,
+  Sparkles,
   X,
 } from 'lucide-react';
 import { apiMessage } from '../lib/gpu-api';
 import {
   ACTIVE_MODEL_STATES,
+  buildExternalSearchUrls,
+  buildSourceSearchParams,
   bytesLabel,
+  candidatePlatform,
+  candidatePlatformLabel,
+  CIVITAI_SEARCH_TYPE_OPTIONS,
+  CIVITAI_SEARCHABLE_TYPES,
+  cleanSearchQuery,
+  COMMON_CIVITAI_BASE_MODELS,
   defaultSearchQuery,
   dependencyApi,
   dependencySourceUrl,
   effectiveModelSize,
+  formatCompactCount,
+  isLookupHashInput,
   libraryApi,
   modelBasename,
   modelStatus,
+  readStoredModelSearchPrefs,
   safeRelativePathFor,
   shortHash,
   sourceHostLabel,
+  writeStoredModelSearchPrefs,
   type Dependency,
   type LibraryModel,
+  type ModelSearchPlatform,
   type ModelTask,
   type ResolvedModelFile,
   type SourceCandidate,
+  type SourceSearchAuthStatus,
   type SourceSearchResponse,
 } from '../lib/model-library';
 import styles from '../gpu.module.css';
 
 type SourceLookup =
-  | { kind: 'search' | 'resolve'; pending: true; query?: string }
-  | { kind: 'search' | 'resolve'; error: string; query?: string }
-  | { kind: 'search'; candidates: SourceCandidate[]; warnings: string[]; query: string }
-  | { kind: 'resolve'; files: ResolvedModelFile[]; resolvedUrl: string };
-
-type SourcePlatformFilter = 'all' | 'civitai' | 'huggingface';
+  | { kind: 'search' | 'resolve'; pending: true; query?: string; platform?: ModelSearchPlatform; resolveLabel?: string }
+  | { kind: 'search' | 'resolve'; error: string; query?: string; platform?: ModelSearchPlatform; resolveLabel?: string }
+  | {
+      kind: 'search';
+      candidates: SourceCandidate[];
+      warnings: string[];
+      query: string;
+      platform: ModelSearchPlatform;
+      authStatus?: SourceSearchAuthStatus;
+    }
+  | { kind: 'resolve'; files: ResolvedModelFile[]; resolvedUrl: string; resolveLabel?: string };
 
 function statusTone(status: string, optional: boolean): 'ready' | 'active' | 'warn' | 'danger' | 'muted' {
   if (optional && status !== 'matched' && status !== 'remote_only' && !ACTIVE_MODEL_STATES.has(status)) return 'muted';
@@ -71,6 +93,9 @@ export interface DependencyCardProps {
   boundModel?: LibraryModel;
   candidateModels?: LibraryModel[];
   effectiveStatus?: string;
+  civitaiTokenConfigured?: boolean | null;
+  onOpenSettings?: () => void;
+  onSourceAuthStatus?: (status: SourceSearchAuthStatus) => void;
   refresh: () => Promise<void>;
   onBind?: (modelId: string, strengths: Record<string, number>, disabled: boolean) => void;
   onLibraryModelImported?: (depId: string, model: LibraryModel) => void;
@@ -87,6 +112,9 @@ export function DependencyCard({
   boundModel,
   candidateModels,
   effectiveStatus,
+  civitaiTokenConfigured,
+  onOpenSettings,
+  onSourceAuthStatus,
   refresh,
   onBind,
   onLibraryModelImported,
@@ -120,7 +148,12 @@ export function DependencyCard({
     ? hintDisplayName
     : dep.reference;
   const [searchQuery, setSearchQuery] = useState(() => defaultSearchQuery(preferredSearchSeed));
-  const [platformFilter, setPlatformFilter] = useState<SourcePlatformFilter>('all');
+  const [searchPlatform, setSearchPlatform] = useState<ModelSearchPlatform>('all');
+  const [includeNsfw, setIncludeNsfw] = useState<boolean>(() => readStoredModelSearchPrefs().includeNsfw);
+  const [searchTypeFilter, setSearchTypeFilter] = useState<string>('');
+  const [searchCreator, setSearchCreator] = useState<string>('');
+  const [searchBaseModel, setSearchBaseModel] = useState<string>('');
+  const [showAdvancedSearch, setShowAdvancedSearch] = useState(false);
   const [lookup, setLookup] = useState<SourceLookup | null>(null);
   const [showManualUrl, setShowManualUrl] = useState(false);
   const [showBindEditor, setShowBindEditor] = useState(false);
@@ -128,8 +161,11 @@ export function DependencyCard({
   const [actionError, setActionError] = useState('');
   const [actionNotice, setActionNotice] = useState('');
   const [copiedKey, setCopiedKey] = useState<string>('');
+  const searchSeqRef = useRef(0);
 
   const pending = lookup !== null && 'pending' in lookup;
+  const defaultCivitaiType = CIVITAI_SEARCHABLE_TYPES.has(dep.model_type) ? dep.model_type : '';
+  const cleanedSeedQuery = useMemo(() => cleanSearchQuery(preferredSearchSeed), [preferredSearchSeed]);
 
   useEffect(() => {
     setChosen(dep.model_id || '');
@@ -146,6 +182,9 @@ export function DependencyCard({
   useEffect(() => {
     setUrl(sourceUrl || '');
     setSearchQuery(defaultSearchQuery(preferredSearchSeed));
+    setSearchCreator('');
+    setSearchBaseModel('');
+    setSearchTypeFilter('');
   }, [dep.id, preferredSearchSeed, sourceUrl]);
 
   const compatibleModels = useMemo(
@@ -153,28 +192,12 @@ export function DependencyCard({
     [models, dep.model_type],
   );
 
-  const searchCounts = useMemo(() => {
-    if (lookup?.kind !== 'search' || !('candidates' in lookup)) {
-      return { all: 0, civitai: 0, huggingface: 0 };
+  const effectiveCivitaiTokenConfigured = useMemo(() => {
+    if (lookup?.kind === 'search' && 'authStatus' in lookup && typeof lookup.authStatus?.civitai === 'boolean') {
+      return lookup.authStatus.civitai;
     }
-    let civitai = 0;
-    let huggingface = 0;
-    for (const item of lookup.candidates) {
-      const src = (item.source || sourceHostLabel(item.url)).toLowerCase();
-      if (src.includes('civitai')) civitai += 1;
-      else if (src.includes('hugging')) huggingface += 1;
-    }
-    return { all: lookup.candidates.length, civitai, huggingface };
-  }, [lookup]);
-
-  const filteredCandidates = useMemo(() => {
-    if (lookup?.kind !== 'search' || !('candidates' in lookup)) return [];
-    if (platformFilter === 'all') return lookup.candidates;
-    return lookup.candidates.filter((item) => {
-      const src = (item.source || sourceHostLabel(item.url)).toLowerCase();
-      return platformFilter === 'civitai' ? src.includes('civitai') : src.includes('hugging');
-    });
-  }, [lookup, platformFilter]);
+    return civitaiTokenConfigured;
+  }, [lookup, civitaiTokenConfigured]);
 
   function copyText(key: string, text: string) {
     void navigator.clipboard?.writeText(text).then(() => {
@@ -183,44 +206,132 @@ export function DependencyCard({
     }).catch(() => {});
   }
 
-  async function runSearch(overrideQuery?: string) {
-    const q = (overrideQuery ?? searchQuery).trim();
-    if (!q) return;
-    setPlatformFilter('all');
-    setLookup({ kind: 'search', pending: true, query: q });
+  async function runSearch(overrides?: {
+    query?: string;
+    platform?: ModelSearchPlatform;
+    includeNsfw?: boolean;
+    creator?: string;
+    modelType?: string;
+    baseModel?: string;
+  }) {
+    const q = (overrides?.query ?? searchQuery).trim();
+    const creator = (overrides?.creator ?? searchCreator).trim();
+    const platform = overrides?.platform ?? searchPlatform;
+    const nsfw = overrides?.includeNsfw ?? includeNsfw;
+    const modelType = overrides?.modelType !== undefined ? overrides.modelType : searchTypeFilter;
+    const baseModel = (overrides?.baseModel ?? searchBaseModel).trim();
+    if (!q && !creator) {
+      setActionError('请输入搜索关键词或作者名');
+      return;
+    }
+    const seq = ++searchSeqRef.current;
+    setLookup({ kind: 'search', pending: true, query: q || `@${creator}`, platform });
     setActionError('');
     setActionNotice('');
     try {
-      const res = await libraryApi<SourceSearchResponse>('/search?q=' + encodeURIComponent(q));
+      const params = buildSourceSearchParams({
+        query: q,
+        platform,
+        includeNsfw: nsfw,
+        creator,
+        modelType,
+        baseModel,
+      });
+      const res = await libraryApi<SourceSearchResponse>('/search?' + params.toString());
+      if (searchSeqRef.current !== seq) return;
+      if (res.auth_status) {
+        onSourceAuthStatus?.(res.auth_status);
+      }
       setLookup({
         kind: 'search',
         candidates: res.candidates || [],
         warnings: res.warnings || [],
-        query: q,
+        query: q || `@${creator}`,
+        platform,
+        authStatus: res.auth_status,
       });
     } catch (e) {
-      setLookup({ kind: 'search', error: apiMessage(e), query: q });
+      if (searchSeqRef.current !== seq) return;
+      setLookup({ kind: 'search', error: apiMessage(e), query: q || `@${creator}`, platform });
     }
   }
 
-  async function runResolve(overrideUrl?: string) {
-    const targetUrl = (overrideUrl ?? url).trim();
-    if (!targetUrl) return;
-    setUrl(targetUrl);
-    setLookup({ kind: 'resolve', pending: true });
+  async function runResolve(overrideInput?: string) {
+    const targetInput = (overrideInput ?? url).trim();
+    if (!targetInput) return;
+    if (isLookupHashInput(targetInput)) {
+      await runHashResolve(targetInput);
+      return;
+    }
+    setUrl(targetInput);
+    setLookup({ kind: 'resolve', pending: true, resolveLabel: targetInput });
     setActionError('');
     setActionNotice('');
     try {
       const resolvedModelType = targetType || (dep.model_type !== 'unknown' ? dep.model_type : undefined);
       const { files } = await libraryApi<{ files: ResolvedModelFile[] }>('/resolve', {
-        url: targetUrl,
+        url: targetInput,
         model_type: resolvedModelType,
         filename: modelBasename(dep.reference),
         expected_sha256: dep.expected_sha256 || undefined,
       });
-      setLookup({ kind: 'resolve', files: files || [], resolvedUrl: targetUrl });
+      setLookup({ kind: 'resolve', files: files || [], resolvedUrl: targetInput });
     } catch (e) {
       setLookup({ kind: 'resolve', error: apiMessage(e) });
+    }
+  }
+
+  async function runHashResolve(hashValue: string) {
+    const cleaned = hashValue.trim();
+    if (!isLookupHashInput(cleaned)) {
+      setActionError('请输入 8–64 位十六进制 Hash（支持 AutoV2 短 Hash 或完整 SHA-256）');
+      return;
+    }
+    const label = `Hash ${shortHash(cleaned)}`;
+    setLookup({ kind: 'resolve', pending: true, resolveLabel: label });
+    setActionError('');
+    setActionNotice('');
+    try {
+      const resolvedModelType = targetType || (dep.model_type !== 'unknown' ? dep.model_type : undefined);
+      const payload: Record<string, unknown> = cleaned.length === 64
+        ? { sha256: cleaned }
+        : { hash: cleaned };
+      if (resolvedModelType) payload.model_type = resolvedModelType;
+      const { files } = await libraryApi<{ files: ResolvedModelFile[] }>('/resolve', payload);
+      setLookup({
+        kind: 'resolve',
+        files: files || [],
+        resolvedUrl: files?.[0]?.source_url || '',
+        resolveLabel: label,
+      });
+    } catch (e) {
+      setLookup({ kind: 'resolve', error: apiMessage(e), resolveLabel: label });
+    }
+  }
+
+  function handlePlatformSelect(nextPlatform: ModelSearchPlatform) {
+    setSearchPlatform(nextPlatform);
+    let nextType = searchTypeFilter;
+    if (nextPlatform === 'huggingface') {
+      nextType = '';
+      setSearchTypeFilter('');
+    } else if ((nextPlatform === 'civitai' || nextPlatform === 'civitai_red') && !searchTypeFilter && defaultCivitaiType) {
+      nextType = defaultCivitaiType;
+      setSearchTypeFilter(defaultCivitaiType);
+    } else if (nextPlatform === 'all' && searchTypeFilter === defaultCivitaiType) {
+      nextType = '';
+      setSearchTypeFilter('');
+    }
+    if (searchQuery.trim() || searchCreator.trim()) {
+      void runSearch({ platform: nextPlatform, modelType: nextType });
+    }
+  }
+
+  function handleToggleNsfw(nextNsfw: boolean) {
+    setIncludeNsfw(nextNsfw);
+    writeStoredModelSearchPrefs({ includeNsfw: nextNsfw });
+    if (searchQuery.trim() || searchCreator.trim()) {
+      void runSearch({ includeNsfw: nextNsfw });
     }
   }
 
@@ -286,8 +397,21 @@ export function DependencyCard({
   const strengthEntries = Object.entries(strengths);
   const effectiveFileSize = dep.expected_size || dep.weight?.size;
   const effectiveSha = dep.expected_sha256 || dep.weight?.sha256;
+  const lookupHash = effectiveSha || dep.hash_prefix || '';
   const expectedBasename = modelBasename(dep.reference);
   const showInlineUrlForm = showManualUrl || (!sourceUrl && !isReady && !isManualReview && !bound);
+  const externalSearchSeed = (searchQuery.trim() || cleanedSeedQuery || defaultSearchQuery(preferredSearchSeed));
+  const externalUrls = useMemo(() => buildExternalSearchUrls(externalSearchSeed), [externalSearchSeed]);
+  const showCleanedSuggestion = Boolean(
+    cleanedSeedQuery
+    && cleanedSeedQuery.toLowerCase() !== searchQuery.trim().toLowerCase(),
+  );
+  const showCivitaiTokenHint = (
+    effectiveCivitaiTokenConfigured === false
+    && searchPlatform !== 'huggingface'
+    && (includeNsfw || searchPlatform === 'civitai_red' || (lookup?.kind === 'search' && 'candidates' in lookup && lookup.candidates.length === 0))
+  );
+  const baseModelListId = `civitai-base-models-${dep.id}`;
 
   return (
     <article className={styles.depCard} data-tone={tone}>
@@ -328,6 +452,16 @@ export function DependencyCard({
                 onClick={() => copyText('sha', effectiveSha)}
               >
                 SHA {shortHash(effectiveSha)}
+                {copiedKey === 'sha' ? <Check size={11} aria-hidden /> : <Copy size={11} aria-hidden />}
+              </button>
+            ) : dep.hash_prefix ? (
+              <button
+                type="button"
+                className={styles.depHashChip}
+                title={`点击复制模型短 Hash：${dep.hash_prefix}`}
+                onClick={() => copyText('sha', dep.hash_prefix!)}
+              >
+                Hash {shortHash(dep.hash_prefix)}
                 {copiedKey === 'sha' ? <Check size={11} aria-hidden /> : <Copy size={11} aria-hidden />}
               </button>
             ) : null}
@@ -519,6 +653,19 @@ export function DependencyCard({
             搜索来源候选
           </button>
 
+          {lookupHash && !isReady && !activeTask && (
+            <button
+              type="button"
+              className="button secondary small"
+              disabled={pending || submittingFile}
+              title={`使用 ${effectiveSha ? 'SHA-256' : '短 Hash'} 在 Civitai 表站与里站精确反查`}
+              onClick={() => void runHashResolve(lookupHash)}
+            >
+              <Fingerprint size={13} aria-hidden />
+              按 Hash 精确反查
+            </button>
+          )}
+
           {(!showInlineUrlForm || sourceUrl) && (
             <button
               type="button"
@@ -526,7 +673,7 @@ export function DependencyCard({
               onClick={() => setShowManualUrl((open) => !open)}
             >
               <Link2 size={13} aria-hidden />
-              {showManualUrl ? '收起链接输入' : sourceUrl ? '更换 / 手动填链接' : '手动填链接'}
+              {showManualUrl ? '收起链接输入' : sourceUrl ? '更换 / 手动填链接' : '手动填链接 / Hash'}
             </button>
           )}
 
@@ -602,18 +749,18 @@ export function DependencyCard({
           }}
         >
           <input
-            type="url"
-            aria-label={`${dep.reference} 模型来源链接`}
+            type="text"
+            aria-label={`${dep.reference} 模型来源链接或 Hash`}
             value={url}
             onChange={(e) => setUrl(e.target.value)}
-            placeholder="粘贴 Civitai / Hugging Face / HTTPS 链接"
+            placeholder="粘贴 Civitai / Civitai.red / Hugging Face / HTTPS 链接，或 8–64 位模型 Hash"
           />
           <button
             type="submit"
             className="button secondary small"
             disabled={!url.trim() || pending || submittingFile}
           >
-            解析链接
+            {isLookupHashInput(url) ? '反查 Hash' : '解析链接'}
           </button>
         </form>
       )}
@@ -626,14 +773,25 @@ export function DependencyCard({
         <section className={styles.depSubPanel} aria-label="搜索来源候选">
           <div className={styles.depSubPanelHead}>
             <strong>来源候选搜索</strong>
-            <button
-              type="button"
-              className={styles.iconGhost}
-              aria-label="关闭搜索候选"
-              onClick={() => setLookup(null)}
-            >
-              <X size={15} aria-hidden />
-            </button>
+            <div className={styles.depSearchHeadRight}>
+              <button
+                type="button"
+                className="button ghost small"
+                aria-expanded={showAdvancedSearch}
+                onClick={() => setShowAdvancedSearch((v) => !v)}
+              >
+                <SlidersHorizontal size={13} aria-hidden />
+                {showAdvancedSearch ? '收起筛选' : '作者 / 底模筛选'}
+              </button>
+              <button
+                type="button"
+                className={styles.iconGhost}
+                aria-label="关闭搜索候选"
+                onClick={() => setLookup(null)}
+              >
+                <X size={15} aria-hidden />
+              </button>
+            </div>
           </div>
 
           <form
@@ -647,18 +805,179 @@ export function DependencyCard({
               aria-label="候选搜索关键词"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="可删减版本后缀微调关键词后重搜"
+              placeholder="输入模型关键词（可留空并配合下方作者名搜索）"
             />
-            <button type="submit" className="button secondary small" disabled={!searchQuery.trim() || pending}>
+            <button
+              type="submit"
+              className="button secondary small"
+              disabled={(!searchQuery.trim() && !searchCreator.trim()) || pending}
+            >
               <Search size={13} aria-hidden />
-              重搜
+              搜索
             </button>
           </form>
+
+          {showCleanedSuggestion && (
+            <div className={styles.depSearchHintBar}>
+              <span className="muted small">关键词较长或含精度/版本后缀？试试精简词：</span>
+              <button
+                type="button"
+                className={styles.depFilterChip}
+                disabled={pending}
+                onClick={() => {
+                  setSearchQuery(cleanedSeedQuery);
+                  void runSearch({ query: cleanedSeedQuery });
+                }}
+              >
+                <Sparkles size={11} aria-hidden />
+                {cleanedSeedQuery}
+              </button>
+            </div>
+          )}
+
+          {/* Plan B: explicit platform selector + independent NSFW toggle + type selector */}
+          <div className={styles.depSearchControls}>
+            <div className={styles.depFilterBar} role="group" aria-label="搜索平台">
+              {([
+                ['all', includeNsfw ? '全部（含里站）' : '全部'],
+                ['civitai', 'Civitai'],
+                ['civitai_red', 'Civitai.red'],
+                ['huggingface', 'Hugging Face'],
+              ] as const).map(([key, label]) => (
+                <button
+                  key={key}
+                  type="button"
+                  className={styles.depFilterChip}
+                  data-active={searchPlatform === key}
+                  data-platform={key}
+                  disabled={pending}
+                  onClick={() => handlePlatformSelect(key)}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+
+            <div className={styles.depSearchControlsRight}>
+              {searchPlatform !== 'huggingface' && (
+                <select
+                  aria-label="模型类型筛选"
+                  className={styles.depSearchSelect}
+                  value={searchTypeFilter}
+                  disabled={pending}
+                  onChange={(e) => {
+                    const nextType = e.target.value;
+                    setSearchTypeFilter(nextType);
+                    if (searchQuery.trim() || searchCreator.trim()) {
+                      void runSearch({ modelType: nextType });
+                    }
+                  }}
+                >
+                  {CIVITAI_SEARCH_TYPE_OPTIONS.map((opt) => (
+                    <option key={opt.value || 'all'} value={opt.value}>{opt.label}</option>
+                  ))}
+                </select>
+              )}
+
+              <label className={styles.depSearchToggle} title="控制 Civitai 表站与里站的 NSFW 过滤条件">
+                <input
+                  type="checkbox"
+                  checked={includeNsfw}
+                  disabled={pending}
+                  onChange={(e) => handleToggleNsfw(e.target.checked)}
+                />
+                <span>包含 NSFW</span>
+              </label>
+            </div>
+          </div>
+
+          {(showAdvancedSearch || searchCreator.trim() || searchBaseModel.trim()) && (
+            <form
+              className={styles.depSearchAdvRow}
+              onSubmit={(e) => {
+                e.preventDefault();
+                void runSearch();
+              }}
+            >
+              <label className={styles.depSearchAdvField}>
+                <span className="muted small">作者</span>
+                <input
+                  aria-label="按作者筛选"
+                  value={searchCreator}
+                  disabled={pending}
+                  placeholder="Civitai / HF 作者用户名"
+                  onChange={(e) => setSearchCreator(e.target.value)}
+                />
+              </label>
+              {searchPlatform !== 'huggingface' && (
+                <label className={styles.depSearchAdvField}>
+                  <span className="muted small">底模 (Civitai)</span>
+                  <input
+                    aria-label="按底模筛选"
+                    list={baseModelListId}
+                    value={searchBaseModel}
+                    disabled={pending}
+                    placeholder="如 Illustrious / Pony / Flux.1 D"
+                    onChange={(e) => setSearchBaseModel(e.target.value)}
+                  />
+                  <datalist id={baseModelListId}>
+                    {COMMON_CIVITAI_BASE_MODELS.map((bm) => (
+                      <option key={bm} value={bm} />
+                    ))}
+                  </datalist>
+                </label>
+              )}
+              <button
+                type="submit"
+                className="button secondary small"
+                disabled={(!searchQuery.trim() && !searchCreator.trim()) || pending}
+              >
+                应用筛选
+              </button>
+              {(searchCreator || searchBaseModel || searchTypeFilter) && (
+                <button
+                  type="button"
+                  className="button ghost small"
+                  disabled={pending}
+                  onClick={() => {
+                    setSearchCreator('');
+                    setSearchBaseModel('');
+                    setSearchTypeFilter('');
+                    if (searchQuery.trim()) {
+                      void runSearch({ creator: '', baseModel: '', modelType: '' });
+                    }
+                  }}
+                >
+                  重置
+                </button>
+              )}
+            </form>
+          )}
+
+          {showCivitaiTokenHint && (
+            <div className={styles.depTokenHint}>
+              <KeyRound size={13} aria-hidden />
+              <span className="small">
+                当前未配置 Civitai API Key：里站（Civitai.red）及部分 NSFW / 需登录 LoRA 可能无法搜出或下载。
+              </span>
+              {onOpenSettings && (
+                <button type="button" className="button ghost small" onClick={onOpenSettings}>
+                  去配置 Key
+                </button>
+              )}
+            </div>
+          )}
 
           {'pending' in lookup && (
             <p role="status" className={styles.depLoadingLine}>
               <Loader2 size={14} className={styles.spin} aria-hidden />
-              正在 Civitai 与 Hugging Face 搜索「{lookup.query}」…
+              {lookup.platform === 'civitai_red'
+                ? `正在 Civitai.red（里站）搜索「${lookup.query}」…`
+                : lookup.platform === 'civitai'
+                  ? `正在 Civitai 搜索「${lookup.query}」…`
+                  : lookup.platform === 'huggingface'
+                    ? `正在 Hugging Face 搜索「${lookup.query}」…`
+                    : `正在${includeNsfw ? ' Civitai / Civitai.red / Hugging Face ' : ' Civitai 与 Hugging Face '}搜索「${lookup.query}」…`}
             </p>
           )}
           {'error' in lookup && <p role="alert" className="status error">{lookup.error}</p>}
@@ -670,88 +989,123 @@ export function DependencyCard({
               )}
 
               {lookup.candidates.length > 0 ? (
-                <>
-                  <div className={styles.depFilterBar}>
-                    {([
-                      ['all', `全部 ${searchCounts.all}`],
-                      ['civitai', `Civitai ${searchCounts.civitai}`],
-                      ['huggingface', `Hugging Face ${searchCounts.huggingface}`],
-                    ] as const).map(([key, label]) => (
-                      <button
-                        key={key}
-                        type="button"
-                        className={styles.depFilterChip}
-                        data-active={platformFilter === key}
-                        onClick={() => setPlatformFilter(key)}
-                      >
-                        {label}
-                      </button>
-                    ))}
-                  </div>
-
-                  <div className={styles.depCandidateList}>
-                    {filteredCandidates.map((candidate, index) => {
-                      const hostLabel = sourceHostLabel(candidate.url, candidate.source);
-                      const shortUrl = candidate.url.replace(/^https?:\/\//, '');
-                      return (
-                        <div className={styles.depCandidateItem} key={`${candidate.url}-${index}`}>
-                          <div className={styles.depCandidateMain}>
-                            <div className={styles.depCandidateTitleRow}>
-                              <span
-                                className={styles.depSourceBadge}
-                                data-platform={hostLabel === 'Civitai' ? 'civitai' : hostLabel === 'Hugging Face' ? 'hf' : 'other'}
-                              >
-                                {hostLabel === 'Hugging Face' ? 'HF' : hostLabel}
-                              </span>
-                              <a
-                                href={candidate.url}
-                                target="_blank"
-                                rel="noreferrer"
-                                className={styles.depCandidateName}
-                                title={candidate.name}
-                              >
-                                {candidate.name}
-                              </a>
-                            </div>
-                            <span className={styles.depCandidateUrl}>{shortUrl}</span>
-                          </div>
-                          <div className={styles.depCandidateActions}>
+                <div className={styles.depCandidateList}>
+                  {lookup.candidates.map((candidate, index) => {
+                    const platform = candidatePlatform(candidate);
+                    const platformLabel = candidatePlatformLabel(candidate);
+                    const shortUrl = candidate.url.replace(/^https?:\/\//, '');
+                    const baseModels = candidate.base_models || [];
+                    const visibleBaseModels = baseModels.slice(0, 3);
+                    const extraBaseModelCount = Math.max(0, baseModels.length - visibleBaseModels.length);
+                    const downloadsLabel = formatCompactCount(candidate.downloads);
+                    return (
+                      <div className={styles.depCandidateItem} key={`${candidate.url}-${index}`}>
+                        <div className={styles.depCandidateMain}>
+                          <div className={styles.depCandidateTitleRow}>
+                            <span
+                              className={styles.depSourceBadge}
+                              data-platform={platform === 'huggingface' ? 'hf' : platform}
+                            >
+                              {platformLabel}
+                            </span>
                             <a
                               href={candidate.url}
                               target="_blank"
                               rel="noreferrer"
-                              className="button ghost small"
-                              title="在新标签页确认"
+                              className={styles.depCandidateName}
+                              title={candidate.name}
                             >
-                              <ExternalLink size={13} aria-hidden />
-                              打开
+                              {candidate.name}
                             </a>
-                            <button
-                              type="button"
-                              className="button secondary small"
-                              disabled={pending || submittingFile}
-                              onClick={() => {
-                                setShowManualUrl(true);
-                                void runResolve(candidate.url);
-                              }}
-                            >
-                              填入并解析
-                            </button>
                           </div>
+                          <div className={styles.depCandidateMeta}>
+                            {candidate.type && <span className={styles.depTag}>{candidate.type}</span>}
+                            {visibleBaseModels.map((bm) => (
+                              <span key={bm} className={styles.depTag}>{bm}</span>
+                            ))}
+                            {extraBaseModelCount > 0 && (
+                              <span className="muted small" title={baseModels.join(', ')}>+{extraBaseModelCount}</span>
+                            )}
+                            {candidate.nsfw && <span className={styles.depNsfwTag}>NSFW</span>}
+                            {candidate.early_access && (
+                              <span className={styles.depWarnTag} title="该模型存在 Early Access / 需 Buzz 解锁的版本">
+                                Early Access
+                              </span>
+                            )}
+                            {candidate.gated && (
+                              <span className={styles.depWarnTag} title="Hugging Face 受限仓库，需接受许可并配置 HF Token">
+                                需授权
+                              </span>
+                            )}
+                            {candidate.creator && (
+                              <button
+                                type="button"
+                                className={styles.depCreatorLink}
+                                title={`点击按作者 ${candidate.creator} 搜索`}
+                                onClick={() => {
+                                  setSearchCreator(candidate.creator!);
+                                  setShowAdvancedSearch(true);
+                                  void runSearch({ creator: candidate.creator! });
+                                }}
+                              >
+                                @{candidate.creator}
+                              </button>
+                            )}
+                            {downloadsLabel && (
+                              <span className="muted small">{downloadsLabel} 下载</span>
+                            )}
+                          </div>
+                          <span className={styles.depCandidateUrl}>{shortUrl}</span>
                         </div>
-                      );
-                    })}
-                    {!filteredCandidates.length && (
-                      <p className="muted small">当前平台筛选下暂无结果，可切换「全部」或调整关键词。</p>
-                    )}
-                  </div>
-                </>
+                        <div className={styles.depCandidateActions}>
+                          <a
+                            href={candidate.url}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="button ghost small"
+                            title="在新标签页确认"
+                          >
+                            <ExternalLink size={13} aria-hidden />
+                            打开
+                          </a>
+                          <button
+                            type="button"
+                            className="button secondary small"
+                            disabled={pending || submittingFile}
+                            onClick={() => {
+                              setShowManualUrl(true);
+                              void runResolve(candidate.url);
+                            }}
+                          >
+                            填入并解析
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
               ) : (
                 <p role="status" className="muted small">
-                  未找到匹配候选，可尝试缩短上方关键词（如只保留模型核心名）重新搜索。
+                  未找到匹配候选，可尝试缩短关键词、切换至 Civitai.red（里站）、放宽类型/底模筛选，或使用下方网页直搜找到页面链接后粘贴解析。
                 </p>
               )}
             </>
+          )}
+
+          {/* External web search fallback */}
+          {externalSearchSeed && (
+            <div className={styles.depExternalSearchRow}>
+              <span className="muted small">网页直搜兜底：</span>
+              <a href={externalUrls.civitai} target="_blank" rel="noreferrer" className={styles.depExternalLink}>
+                Civitai <ExternalLink size={11} aria-hidden />
+              </a>
+              <a href={externalUrls.civitaiRed} target="_blank" rel="noreferrer" className={styles.depExternalLink}>
+                Civitai.red <ExternalLink size={11} aria-hidden />
+              </a>
+              <a href={externalUrls.huggingface} target="_blank" rel="noreferrer" className={styles.depExternalLink}>
+                Hugging Face <ExternalLink size={11} aria-hidden />
+              </a>
+            </div>
           )}
         </section>
       )}
@@ -760,7 +1114,10 @@ export function DependencyCard({
       {lookup?.kind === 'resolve' && (
         <section className={styles.depSubPanel} aria-label="解析来源候选">
           <div className={styles.depSubPanelHead}>
-            <strong>解析出的模型文件</strong>
+            <strong>
+              解析出的模型文件
+              {lookup.resolveLabel ? ` · ${lookup.resolveLabel}` : ''}
+            </strong>
             <button
               type="button"
               className={styles.iconGhost}
@@ -774,7 +1131,7 @@ export function DependencyCard({
           {'pending' in lookup && (
             <p role="status" className={styles.depLoadingLine}>
               <Loader2 size={14} className={styles.spin} aria-hidden />
-              正在解析模型链接并读取文件元信息…
+              正在解析模型来源并读取文件元信息…
             </p>
           )}
           {'error' in lookup && <p role="alert" className="status error">{lookup.error}</p>}
@@ -789,19 +1146,28 @@ export function DependencyCard({
                   const fileTypeLabel = (file.model_type && file.model_type !== 'unknown')
                     ? file.model_type
                     : (targetType || dep.model_type);
+                  const filePlatform = file.source_url
+                    ? candidatePlatform({ url: file.source_url, source: file.source === 'civitai' ? undefined : file.source })
+                    : null;
                   return (
                     <div className={styles.depFileRow} key={`${file.filename}-${index}`} data-exact={isExactName}>
                       <div className={styles.depFileMain}>
                         <div className={styles.depNameRow}>
                           <code className={styles.depFileName}>{file.filename}</code>
                           {isExactName && <span className={styles.depExactBadge}>文件名匹配</span>}
+                          {filePlatform === 'civitai_red' && (
+                            <span className={styles.depSourceBadge} data-platform="civitai_red">Civitai.red</span>
+                          )}
                         </div>
                         <div className={styles.depMetaRow}>
                           <span className={styles.depTag}>{fileTypeLabel}</span>
                           {file.architecture && file.architecture !== 'unknown' && (
                             <span className={styles.depTag}>{String(file.architecture)}</span>
                           )}
+                          {file.nsfw && <span className={styles.depNsfwTag}>NSFW</span>}
+                          {file.early_access && <span className={styles.depWarnTag}>Early Access</span>}
                           {file.version_name && <span className="muted small">{String(file.version_name)}</span>}
+                          {file.creator && <span className="muted small">@{String(file.creator)}</span>}
                           <span className="muted small">{bytesLabel(fileSize)}</span>
                           {fileSha && (
                             <span className="muted small" title={fileSha}>SHA {shortHash(fileSha)}</span>

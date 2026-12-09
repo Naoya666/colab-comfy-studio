@@ -194,6 +194,31 @@ def test_http_inspect_workflow_stateless_and_search_warnings(client, monkeypatch
     search_data = search_resp.json()["data"]
     assert search_data["candidates"] == [{"name": "Comfy-Org/flux1-dev", "source": "huggingface", "url": "https://huggingface.co/Comfy-Org/flux1-dev"}]
     assert len(search_data["warnings"]) == 1
+    assert search_data["auth_status"] == {"civitai": False, "huggingface": False}
+
+    # Saving Civitai token reflects in search auth_status and forwards to civitai.red searches.
+    c.put("/api/gpu/model-library/source-settings/civitai", json={"token": "civitai-secret-token"})
+    seen_red = []
+
+    def red_handler(request):
+        seen_red.append((request.headers.get("host"), dict(request.url.params), request.headers.get("authorization")))
+        if request.headers.get("host") == "civitai.red":
+            return httpx.Response(200, json={"items": [{"id": 55, "name": "Red LoRA", "type": "LORA", "nsfw": True}]})
+        return httpx.Response(404)
+
+    monkeypatch.setattr(
+        "app.gpu.model_library.SourceHTTP",
+        lambda tokens=None: SourceHTTP(tokens, client=httpx.Client(transport=httpx.MockTransport(red_handler)), resolver=lambda _h: ["8.8.8.8"]),
+    )
+    red_resp = c.get("/api/gpu/model-library/search?q=red&source=civitai_red&include_nsfw=true&base_model=Illustrious")
+    assert red_resp.status_code == 200, red_resp.text
+    red_data = red_resp.json()["data"]
+    assert red_data["auth_status"] == {"civitai": True, "huggingface": False}
+    assert red_data["candidates"][0]["source"] == "civitai_red"
+    assert red_data["candidates"][0]["url"] == "https://civitai.red/models/55"
+    assert seen_red == [
+        ("civitai.red", {"limit": "20", "nsfw": "true", "query": "red", "baseModels": "Illustrious"}, "Bearer civitai-secret-token")
+    ]
 
 
 @pytest.mark.parametrize("payload", [
