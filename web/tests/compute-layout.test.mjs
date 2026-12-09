@@ -48,3 +48,24 @@ test('RuntimeTelemetryCard hides when idle and InstanceCenter merges counts into
   assert.match(instanceCenter, /styles\.filterCount/);
   assert.match(instanceCenter, /compactHeader = false/);
 });
+
+test('Tasks view uses full-width layout with on-demand slide-over detail drawer and clickable cards', () => {
+  const app = read('src/App.tsx');
+  const jobsPage = read('src/pages/JobsPage.tsx');
+  const inspector = read('src/components/JobDetailInspector.tsx');
+  const gpuCss = read('src/gpu.module.css');
+
+  // tasksSlot renders TasksPanel directly without permanent 2-column detailWorkspace empty inspector
+  assert.match(app, /tasksSlot=\{\(\s*<TasksPanel/);
+  assert.match(app, /styles\.drawerBackdrop[\s\S]*styles\.jobDetailDrawer[\s\S]*<JobDetailInspector[\s\S]*inDrawer/);
+  assert.match(inspector, /inDrawer = false/);
+  assert.match(inspector, /styles\.drawerHeader/);
+  assert.match(inspector, /styles\.drawerBody/);
+
+  // Task cards are clickable with compact detail trigger and unified desktop toolbar row
+  assert.match(jobsPage, /handleJobCardClick/);
+  assert.match(jobsPage, /styles\.jobDetailTrigger/);
+  assert.match(jobsPage, /styles\.tasksToolbarRow/);
+  assert.match(gpuCss, /\.jobDetailDrawer\s*\{/);
+  assert.match(gpuCss, /\.tasksToolbarRow\s*\{/);
+});

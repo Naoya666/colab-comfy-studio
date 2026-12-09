@@ -371,13 +371,87 @@
 .list { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; min-width: 0; }
 
 /* 任务卡 */
-.jobCard { display: grid; gap: 10px; padding: 12px; border: 1px solid var(--line); border-radius: var(--r-lg); background: var(--card); }
-.jobTop { display: flex; gap: 12px; }
-.jobThumb { display: grid; place-items: center; width: 64px; height: 64px; flex: none; overflow: hidden; border-radius: 10px; background: var(--card-2); color: var(--muted); }
+.jobCard {
+  display: grid;
+  gap: 10px;
+  padding: 14px 16px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-lg);
+  background: var(--card);
+  cursor: pointer;
+  transition: border-color 0.14s ease, background-color 0.14s ease, box-shadow 0.14s ease;
+}
+.jobCard:hover {
+  border-color: var(--line-strong);
+  background: color-mix(in srgb, var(--card-2) 45%, var(--card));
+}
+.jobCard[data-inspected="true"] {
+  border-color: var(--workspace-accent);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--workspace-accent) 45%, transparent);
+}
+.jobTop { display: flex; gap: 14px; align-items: flex-start; }
+.jobThumb { display: grid; place-items: center; width: 60px; height: 60px; flex: none; overflow: hidden; border-radius: 10px; background: var(--card-2); color: var(--muted); }
 .jobThumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
-.jobInfo { display: grid; gap: 1px; min-width: 0; flex: 1; align-content: start; }
-.jobTitleRow { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; }
-.jobTitleRow strong { font-size: 0.92rem; font-weight: 600; overflow-wrap: anywhere; }
+.jobInfo { display: grid; gap: 3px; min-width: 0; flex: 1; align-content: start; }
+.jobTitleRow { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.jobTitleMain { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; flex: 1; }
+.jobTitleRow strong { font-size: 0.94rem; font-weight: 600; overflow-wrap: anywhere; }
+.jobMetaLine { line-height: 1.45; }
+.jobCardActions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+  flex-wrap: wrap;
+}
+.jobCardActions .iconGhost {
+  width: 32px;
+  height: 32px;
+  border-radius: 8px;
+}
+.jobCardActions .iconGhost:hover {
+  background: var(--card-2);
+  color: var(--text);
+}
+.jobDetailTrigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  min-height: 30px;
+  padding: 0 10px 0 11px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-full);
+  background: transparent;
+  color: var(--text-2);
+  font-size: 0.78rem;
+  font-weight: 500;
+  cursor: pointer;
+  transition: border-color 0.14s ease, background-color 0.14s ease, color 0.14s ease;
+}
+.jobCard:hover .jobDetailTrigger,
+.jobDetailTrigger:hover {
+  border-color: var(--line-strong);
+  background: var(--card-2);
+  color: var(--text);
+}
+.jobDetailTrigger[aria-pressed="true"] {
+  border-color: var(--primary);
+  background: var(--primary);
+  color: var(--on-primary);
+}
+.tasksToolbarRow {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+.tasksToolbarRow .desktopFilterKindRow {
+  flex: none;
+}
+.tasksToolbarRow .mobileSearchRow {
+  flex: 1;
+  min-width: 0;
+}
 .progressBlock { display: grid; gap: 6px; }
 .progressText { display: flex; justify-content: space-between; font-size: 0.78rem; color: var(--text-2); }
 .progress { height: 4px; overflow: hidden; border-radius: 2px; background: var(--card-3); }
@@ -5512,6 +5586,9 @@
     border-radius: 0;
     animation: slideInRight 0.18s cubic-bezier(0.16, 1, 0.3, 1);
   }
+  .jobDetailDrawer {
+    width: min(540px, 92vw);
+  }
 }
 @keyframes slideInRight {
   from { transform: translateX(28px); opacity: 0; }
@@ -7034,7 +7111,19 @@
 .reverseTarget:has(input:checked) { outline: 2px solid currentColor; outline-offset: -2px; }
 .reverseTarget input { width: auto; }
 .reverseNotice { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; padding: 10px; border: 1px solid var(--line-strong); border-radius: 10px; font-size: 0.84rem; }
-.reverseSummary { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; }
+.reverseSummary {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  font-size: 0.84rem;
+  line-height: 1.5;
+  color: var(--text-2);
+  padding: 8px 10px;
+  border-radius: var(--r-md);
+  background: color-mix(in srgb, var(--card-2) 60%, transparent);
+}
 .reverseResultBlock { display: grid; gap: 8px; padding: 10px; border: 1px solid var(--line); border-radius: 10px; }
 .reverseResultText { max-height: 300px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
 
@@ -8814,14 +8903,24 @@
   }
 
   .jobThumb {
-    width: 56px;
-    height: 56px;
+    width: 54px;
+    height: 54px;
     border-radius: 10px;
+  }
+
+  .jobTitleRow {
+    gap: 6px;
   }
 
   .jobTitleRow strong {
     font-size: 0.88rem;
     line-height: 1.3;
+  }
+
+  .jobCardActions {
+    width: 100%;
+    justify-content: flex-end;
+    padding-top: 2px;
   }
 
   .jobCard .cardActions {

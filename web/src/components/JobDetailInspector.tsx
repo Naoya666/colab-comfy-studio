@@ -19,6 +19,7 @@ export function JobDetailInspector({
   detailError,
   inspectedJob,
   workflows = [],
+  inDrawer = false,
   onOpenOutput,
   onApplyReverse,
   onClose,
@@ -27,6 +28,7 @@ export function JobDetailInspector({
   detailError: string;
   inspectedJob: GpuJob | null;
   workflows?: GpuWorkflow[];
+  inDrawer?: boolean;
   onOpenOutput?: (assetId: string) => void;
   onApplyReverse?: (job: GpuJob) => void;
   onClose: () => void;
@@ -40,17 +42,12 @@ export function JobDetailInspector({
   const isVideo = /i2v|video|ref2v|t2v/i.test(wfKey);
   const failureMessage = jobErrorMessage(inspectedJob);
   const failureRows = jobErrorRows(inspectedJob);
+  const stateLower = String(inspectedJob?.state || '').toLowerCase();
+  const isDone = stateLower === 'completed' || stateLower === 'succeeded';
+  const isFailed = ['failed', 'failed_final', 'cancelled', 'cancelled_local', 'blocked'].includes(stateLower);
 
-  return (
+  const bodyContent = (
     <>
-      <div className={styles.cardHead}>
-        <h2>任务详情{detailId && ` · ${detailId.slice(0, 8)}`}</h2>
-        {detailId && (
-          <button className={styles.iconGhost} type="button" aria-label="关闭任务详情" onClick={onClose}>
-            <X size={18} aria-hidden />
-          </button>
-        )}
-      </div>
       {detailId && detailError && <p className="status error" role="alert">{detailError}</p>}
       {inspectedJob ? (
         <>
@@ -211,6 +208,56 @@ export function JobDetailInspector({
       )}
     </>
   );
+
+  if (inDrawer) {
+    return (
+      <>
+        <header className={styles.drawerHeader}>
+          <div className={styles.drawerTitleGroup}>
+            <div className={styles.drawerTitleRow}>
+              <h3>任务详情{detailId && ` · ${detailId.slice(0, 8)}`}</h3>
+              {inspectedJob && (
+                <span className={`pill ${isDone ? 'solid' : isFailed ? 'danger' : ''}`}>
+                  {jobStateLabel(inspectedJob.state)}
+                </span>
+              )}
+            </div>
+            {inspectedJob && (
+              <span className="muted small">
+                {inspectedJob.job_kind === 'image_reverse'
+                  ? (inspectedJob.reverse_request?.model_label || '图片反推')
+                  : wfName || inspectedJob.id}
+                {' · '}
+                {formatInstanceTime(inspectedJob.created_at)}
+              </span>
+            )}
+          </div>
+          <div className={styles.drawerHeaderActions}>
+            <button className={styles.iconGhost} type="button" aria-label="关闭任务详情" onClick={onClose}>
+              <X size={18} aria-hidden />
+            </button>
+          </div>
+        </header>
+        <div className={styles.drawerBody}>
+          {bodyContent}
+        </div>
+      </>
+    );
+  }
+
+  return (
+    <>
+      <div className={styles.cardHead}>
+        <h2>任务详情{detailId && ` · ${detailId.slice(0, 8)}`}</h2>
+        {detailId && (
+          <button className={styles.iconGhost} type="button" aria-label="关闭任务详情" onClick={onClose}>
+            <X size={18} aria-hidden />
+          </button>
+        )}
+      </div>
+      {bodyContent}
+    </>
+  );
 }
 
 
@@ -236,6 +283,18 @@ function ReverseDetails({ job, onApply }: { job: GpuJob; onApply?: (job: GpuJob)
     setThumbError(false);
     setZoomThumb(false);
   }, [job.id, source?.has_thumbnail]);
+
+  useEffect(() => {
+    if (!zoomThumb) return;
+    function onKeyDown(event: KeyboardEvent) {
+      if (event.key === 'Escape') {
+        event.stopPropagation();
+        setZoomThumb(false);
+      }
+    }
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [zoomThumb]);
 
   async function copy(text: string, label = '已复制提示词') {
     try {
@@ -288,6 +347,7 @@ function ReverseDetails({ job, onApply }: { job: GpuJob; onApply?: (job: GpuJob)
       <div
         className={styles.reverseThumbLightbox}
         role="dialog"
+        data-lightbox="true"
         aria-label="放大查看反推缩略图"
         onClick={() => setZoomThumb(false)}
       >

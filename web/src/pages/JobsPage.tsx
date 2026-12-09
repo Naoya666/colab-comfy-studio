@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent } from 'react';
 import {
   Zap, Search, RefreshCw, Image as ImageIcon, Film, Loader, ChevronRight, ChevronDown,
   Square, RotateCcw, Trash2, Layers, Eraser, Terminal, ScanText,
@@ -385,6 +385,13 @@ export function TasksPanel({
     );
   }
 
+  function handleJobCardClick(event: MouseEvent<HTMLElement>, job: GpuJob) {
+    const target = event.target as HTMLElement | null;
+    if (target?.closest('button, a, input, select, summary')) return;
+    if (typeof window !== 'undefined' && window.getSelection()?.toString().trim()) return;
+    onDetail(job);
+  }
+
   function renderJobCard(job: GpuJob, index: number, nested = false) {
     const jobKey = String(job.id || job.job_id || `job-${index}`);
     const s = stateOf(job);
@@ -427,8 +434,22 @@ export function TasksPanel({
     const retained = liveInstance && Boolean(job.retained_until || job.instance_state === 'retained_idle');
     const isTerminal = terminalStates.has(s);
 
+    const metaSummary = [
+      reverse && job.reverse_request ? formatReverseStyleLabel(job.reverse_request)
+        : systemJob ? '系统任务' : video ? '视频' : '图片',
+      reverse && isHfSpace ? '云端免费' : reverse && job.reverse_request?.borrowed_native ? '复用原生实例' : reverse ? '独立 Colab 实例' : '',
+      size,
+      job.provider === 'mock' ? '模拟' : job.provider === 'colab' ? 'Colab' : isHfSpace ? 'HF Space' : '',
+      `创建于 ${formatDateTime(job.created_at)}`,
+    ].filter(Boolean).join(' · ');
+
     return (
-      <article className={`${styles.jobCard} ${nested ? styles.nestedJobCard : ''}`} key={jobKey} data-inspected={selectedId === job.id}>
+      <article
+        className={`${styles.jobCard} ${nested ? styles.nestedJobCard : ''}`}
+        key={jobKey}
+        data-inspected={selectedId === job.id}
+        onClick={(event) => handleJobCardClick(event, job)}
+      >
         <div className={styles.jobTop}>
           <div className={styles.jobThumb}>
             {renderJobThumbContent(job, {
@@ -446,25 +467,57 @@ export function TasksPanel({
           </div>
           <div className={styles.jobInfo}>
             <div className={styles.jobTitleRow}>
-              <strong title={job.workflow_key ? `${wfName(job.workflow_key)} (${job.workflow_key})` : job.id}>
-                {reverse ? formatReverseModelLabel(job.reverse_request) : job.workflow_key ? wfName(job.workflow_key) : `任务 ${job.id.slice(0, 8)}`}
-              </strong>
-              <span className={styles.jobBadges}>
-                {reverse && <span className="pill">图片反推</span>}
-                {retained && <span className="pill">已保留</span>}
-                <span className={`pill ${done ? 'solid' : failed ? 'danger' : ''}`}>{jobStateLabel(job.state)}</span>
-              </span>
+              <div className={styles.jobTitleMain}>
+                <strong title={job.workflow_key ? `${wfName(job.workflow_key)} (${job.workflow_key})` : job.id}>
+                  {reverse ? formatReverseModelLabel(job.reverse_request) : job.workflow_key ? wfName(job.workflow_key) : `任务 ${job.id.slice(0, 8)}`}
+                </strong>
+                <span className={styles.jobBadges}>
+                  {reverse && <span className="pill">图片反推</span>}
+                  {retained && <span className="pill">已保留</span>}
+                  <span className={`pill ${done ? 'solid' : failed ? 'danger' : ''}`}>{jobStateLabel(job.state)}</span>
+                </span>
+              </div>
+              <div className={styles.jobCardActions}>
+                {liveInstance && !retained && onRetain && (
+                  <button className="button secondary small" type="button" onClick={() => onRetain(job)}>保留这台机器</button>
+                )}
+                {!isTerminal ? (
+                  <button className="button secondary small" type="button" onClick={() => onCancel(job.id)}>
+                    <Square size={13} strokeWidth={1.8} aria-hidden />取消
+                  </button>
+                ) : (
+                  <>
+                    {!reverse && onRetry && (
+                      <button className="button secondary small" type="button" onClick={() => onRetry(job.id)}>
+                        <RotateCcw size={13} strokeWidth={1.8} aria-hidden />{failed ? '重试' : '再来一次'}
+                      </button>
+                    )}
+                    {onClearHistory && (
+                      <button
+                        className={styles.iconGhost}
+                        type="button"
+                        disabled={clearingHistory}
+                        title="隐藏此任务历史"
+                        aria-label="隐藏此任务历史"
+                        onClick={() => void onClearHistory({ jobIds: [job.id] })}
+                      >
+                        <Trash2 size={15} strokeWidth={1.6} aria-hidden />
+                      </button>
+                    )}
+                  </>
+                )}
+                <button
+                  className={styles.jobDetailTrigger}
+                  type="button"
+                  aria-pressed={selectedId === job.id}
+                  onClick={() => onDetail(job)}
+                >
+                  <span>详情</span>
+                  <ChevronRight size={14} strokeWidth={1.8} aria-hidden />
+                </button>
+              </div>
             </div>
-            <p className="muted small">
-              {[
-                reverse && job.reverse_request ? formatReverseStyleLabel(job.reverse_request)
-                  : systemJob ? '系统任务' : video ? '视频' : '图片',
-                reverse && isHfSpace ? '云端免费' : reverse && job.reverse_request?.borrowed_native ? '复用原生实例' : reverse ? '独立 Colab 实例' : '',
-                size,
-                job.provider === 'mock' ? '模拟' : job.provider === 'colab' ? 'Colab' : isHfSpace ? 'HF Space' : '',
-              ].filter(Boolean).join(' · ')}
-            </p>
-            <p className="muted small">创建于 {formatDateTime(job.created_at)}</p>
+            <p className={`muted small ${styles.jobMetaLine}`}>{metaSummary}</p>
             {instanceId ? <button type="button" className={styles.jobMachineBtn} onClick={() => onInstance?.(job)}>{machineInfo}</button>
               : <p className="muted small">{machineInfo}</p>}
           </div>
@@ -485,34 +538,6 @@ export function TasksPanel({
 
         {reverse && job.reverse_result && <p className={styles.reverseSummary}>{job.reverse_result.prompt_text}</p>}
         {err && <p className="status error" role="alert">{err}</p>}
-
-        <div className={styles.cardActions}>
-          <button className="button small" style={{ flex: 1 }} type="button" aria-pressed={selectedId === job.id} onClick={() => onDetail(job)}>查看详情</button>
-          {liveInstance && !retained && onRetain && <button className="button secondary small" type="button" onClick={() => onRetain(job)}>保留这台机器</button>}
-          {!isTerminal ? (
-            <button className="button secondary small" style={{ flex: 1 }} type="button" onClick={() => onCancel(job.id)}>
-              <Square size={13} strokeWidth={1.8} aria-hidden />取消
-            </button>
-          ) : (
-            <>
-              {!reverse && onRetry && <button className="button secondary small" style={{ flex: 1 }} type="button" onClick={() => onRetry(job.id)}>
-                <RotateCcw size={13} strokeWidth={1.8} aria-hidden />{failed ? '重试' : '再来一次'}
-              </button>}
-              {onClearHistory && (
-                <button
-                  className={styles.iconGhost}
-                  type="button"
-                  disabled={clearingHistory}
-                  title="隐藏此任务历史"
-                  aria-label="隐藏此任务历史"
-                  onClick={() => void onClearHistory({ jobIds: [job.id] })}
-                >
-                  <Trash2 size={15} strokeWidth={1.6} aria-hidden />
-                </button>
-              )}
-            </>
-          )}
-        </div>
       </article>
     );
   }
@@ -700,41 +725,42 @@ export function TasksPanel({
 
       {error && <p className="status error" role="alert">{error}</p>}
 
-      <div className={styles.mobileSearchRow}>
-        <label className={styles.searchBox}>
-          <Search size={17} strokeWidth={1.6} aria-hidden />
-          <input aria-label="搜索任务" placeholder="搜索任务（名称、编号、批次）" value={query} onChange={(e) => { setQuery(e.target.value); setLimit(30); }} />
-          {query && (
-            <button
-              type="button"
-              className={styles.searchClear}
-              aria-label="清空搜索"
-              onClick={() => { setQuery(''); setLimit(30); }}
-            >
-              <X size={14} aria-hidden />
-            </button>
-          )}
-        </label>
-        <button
-          type="button"
-          className={styles.mobileFilterTrigger}
-          data-active={mobileFiltersOpen || activeSecondaryFilterCount > 0}
-          aria-expanded={mobileFiltersOpen}
-          aria-label="展开筛选条件"
-          onClick={() => setMobileFiltersOpen((v) => !v)}
-        >
-          <SlidersHorizontal size={15} strokeWidth={1.8} aria-hidden />
-          <span>筛选</span>
-          {activeSecondaryFilterCount > 0 && (
-            <span className={styles.mobileFilterBadge}>{activeSecondaryFilterCount}</span>
-          )}
-        </button>
-      </div>
-
-      <div className={`${styles.chipRow} ${styles.desktopFilterKindRow}`} role="group" aria-label="任务类型">
-        {([['all', '全部'], ['reverse', '反推'], ['prompts', '提示词']] as const).map(([key, label]) =>
-          <button key={key} type="button" className={styles.chip} data-active={jobKind === key}
-            aria-pressed={jobKind === key} onClick={() => { setJobKind(key); setLimit(30); }}>{label}</button>)}
+      <div className={styles.tasksToolbarRow}>
+        <div className={`${styles.chipRow} ${styles.desktopFilterKindRow}`} role="group" aria-label="任务类型">
+          {([['all', '全部'], ['reverse', '反推'], ['prompts', '提示词']] as const).map(([key, label]) =>
+            <button key={key} type="button" className={styles.chip} data-active={jobKind === key}
+              aria-pressed={jobKind === key} onClick={() => { setJobKind(key); setLimit(30); }}>{label}</button>)}
+        </div>
+        <div className={styles.mobileSearchRow}>
+          <label className={styles.searchBox}>
+            <Search size={17} strokeWidth={1.6} aria-hidden />
+            <input aria-label="搜索任务" placeholder="搜索任务（名称、编号、批次）" value={query} onChange={(e) => { setQuery(e.target.value); setLimit(30); }} />
+            {query && (
+              <button
+                type="button"
+                className={styles.searchClear}
+                aria-label="清空搜索"
+                onClick={() => { setQuery(''); setLimit(30); }}
+              >
+                <X size={14} aria-hidden />
+              </button>
+            )}
+          </label>
+          <button
+            type="button"
+            className={styles.mobileFilterTrigger}
+            data-active={mobileFiltersOpen || activeSecondaryFilterCount > 0}
+            aria-expanded={mobileFiltersOpen}
+            aria-label="展开筛选条件"
+            onClick={() => setMobileFiltersOpen((v) => !v)}
+          >
+            <SlidersHorizontal size={15} strokeWidth={1.8} aria-hidden />
+            <span>筛选</span>
+            {activeSecondaryFilterCount > 0 && (
+              <span className={styles.mobileFilterBadge}>{activeSecondaryFilterCount}</span>
+            )}
+          </button>
+        </div>
       </div>
 
       <div className={styles.filterBar}>

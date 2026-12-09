@@ -577,7 +577,7 @@ export default function App() {
   useBodyScrollLock(Boolean(
     loggedIn && (
       confirm
-      || (detailId && tab === '监控' && computeSubTab === 'tasks' && !desktop)
+      || (detailId && tab === '监控' && computeSubTab === 'tasks')
       || (gs.activeViewerItem && !gs.inlineViewer)
     ),
   ));
@@ -991,43 +991,29 @@ export default function App() {
               error={error}
               activeJobsCount={activeJobsCount}
               tasksSlot={(
-                <div className={styles.detailWorkspace}>
-                  <TasksPanel
-                    embedded
-                    jobs={jobs}
-                    showSystemJobs={showSystemJobs}
-                    onShowSystemJobsChange={setShowSystemJobs}
-                    workflows={[]}
-                    error={jobError}
-                    refreshing={refreshingJobs}
-                    clearingHistory={loading === 'clear-jobs'}
-                    onRefresh={() => void refreshJobs()}
-                    onCancel={(id) => void action('cancel', async () => { await cancelGpuJob(id); await refreshJobs(); })}
-                    onDetail={(job) => inspectJob(job.id)}
-                    selectedId={detailId}
-                    onRetain={(job) => void retainJob(job)}
-                    onClearHistory={clearJobs}
-                    onInstance={(job) => {
-                      const instance = instances.find((item) => instanceIdOf(item) === String(job.instance_id || ''));
-                      if (instance) {
-                        setComputeSubTab('instances');
-                        setTab('监控');
-                      }
-                    }}
-                  />
-                  {desktop && (
-                    <section className={`${styles.card} ${styles.inspector}`} aria-label="任务详情">
-                      <JobDetailInspector
-                        detailId={detailId}
-                        detailError={detailError}
-                        inspectedJob={inspectedJob}
-                        workflows={[]}
-                        onApplyReverse={(job) => { setReverseLaunch(null); setReverseReview(job); navigate('创作'); }}
-                        onClose={() => setDetailId('')}
-                      />
-                    </section>
-                  )}
-                </div>
+                <TasksPanel
+                  embedded
+                  jobs={jobs}
+                  showSystemJobs={showSystemJobs}
+                  onShowSystemJobsChange={setShowSystemJobs}
+                  workflows={[]}
+                  error={jobError}
+                  refreshing={refreshingJobs}
+                  clearingHistory={loading === 'clear-jobs'}
+                  onRefresh={() => void refreshJobs()}
+                  onCancel={(id) => void action('cancel', async () => { await cancelGpuJob(id); await refreshJobs(); })}
+                  onDetail={(job) => inspectJob(job.id)}
+                  selectedId={detailId}
+                  onRetain={(job) => void retainJob(job)}
+                  onClearHistory={clearJobs}
+                  onInstance={(job) => {
+                    const instance = instances.find((item) => instanceIdOf(item) === String(job.instance_id || ''));
+                    if (instance) {
+                      setComputeSubTab('instances');
+                      setTab('监控');
+                    }
+                  }}
+                />
               )}
             />
           )}
@@ -1102,11 +1088,18 @@ export default function App() {
         }}
       />
 
-      {detailId && tab === '监控' && computeSubTab === 'tasks' && !desktop && (
-        <div className={styles.dialogBackdrop} role="presentation" onClick={() => setDetailId('')}>
-          <section className={styles.dialog} role="dialog" aria-modal="true" aria-label="任务详情" onClick={(event) => event.stopPropagation()}>
-            <Suspense fallback={<p className="muted small" role="status">正在加载详情…</p>}>
+      {detailId && tab === '监控' && computeSubTab === 'tasks' && (
+        <div className={styles.drawerBackdrop} role="presentation" onClick={() => setDetailId('')}>
+          <aside
+            className={`${styles.drawer} ${styles.jobDetailDrawer}`}
+            role="dialog"
+            aria-modal="true"
+            aria-label="任务详情"
+            onClick={(event) => event.stopPropagation()}
+          >
+            <Suspense fallback={<div className={styles.drawerBody}><p className="muted small" role="status">正在加载详情…</p></div>}>
               <JobDetailInspector
+                inDrawer
                 detailId={detailId}
                 detailError={detailError}
                 inspectedJob={inspectedJob}
@@ -1115,7 +1108,7 @@ export default function App() {
                 onClose={() => setDetailId('')}
               />
             </Suspense>
-          </section>
+          </aside>
         </div>
       )}
 
