@@ -1,10 +1,10 @@
-import { memo, useMemo, useState } from 'react';
+import { memo, useMemo, useState, type CSSProperties } from 'react';
 import {
+  AlertCircle,
   ArrowUpRight,
   Download,
   Film,
   Grid2x2,
-  Image as ImageIcon,
   ImagePlus,
   Loader2,
   Maximize2,
@@ -17,6 +17,54 @@ import {
 import { isMossLayoutPrompt } from '../lib/moss-layout';
 import type { NativeCreateOutputItem } from '../lib/native-create-api';
 import styles from '../gpu.module.css';
+
+function gcd(a: number, b: number): number {
+  let x = Math.abs(Math.round(a));
+  let y = Math.abs(Math.round(b));
+  while (y !== 0) {
+    const t = x % y;
+    x = y;
+    y = t;
+  }
+  return x || 1;
+}
+
+function resolveViewfinderMetrics(
+  targetWidth?: number | null,
+  targetHeight?: number | null,
+  ratioLabel?: string | null,
+): {
+  visualRatio: number;
+  ratioText: string | null;
+  sizeText: string | null;
+} {
+  const w = Number(targetWidth);
+  const h = Number(targetHeight);
+  const hasDims = Number.isFinite(w) && Number.isFinite(h) && w > 0 && h > 0;
+  if (!hasDims) {
+    return {
+      visualRatio: 4 / 3,
+      ratioText: ratioLabel || null,
+      sizeText: null,
+    };
+  }
+  const rawRatio = w / h;
+  const visualRatio = Math.min(1.95, Math.max(0.52, rawRatio));
+  let ratioText = ratioLabel || null;
+  if (!ratioText) {
+    const g = gcd(w, h);
+    const rw = Math.round(w / g);
+    const rh = Math.round(h / g);
+    if (rw <= 21 && rh <= 21) {
+      ratioText = `${rw}:${rh}`;
+    }
+  }
+  return {
+    visualRatio,
+    ratioText,
+    sizeText: `${Math.round(w)} × ${Math.round(h)}`,
+  };
+}
 
 export type NativeSessionRun = {
   id: string;
@@ -42,6 +90,15 @@ export type NativeOutputEntry = {
 export const NativeCreateResults = memo(function NativeCreateResults({
   runs,
   hasImageField,
+  workflowTitle,
+  targetWidth,
+  targetHeight,
+  ratioLabel,
+  batchCount,
+  mediaKind = 'image',
+  runtimeState,
+  gpuLabel,
+  onOpenNative,
   onOpenNativeGallery,
   onClearRuns,
   onOpenLightbox,
@@ -52,6 +109,15 @@ export const NativeCreateResults = memo(function NativeCreateResults({
 }: {
   runs: NativeSessionRun[];
   hasImageField: boolean;
+  workflowTitle?: string;
+  targetWidth?: number | null;
+  targetHeight?: number | null;
+  ratioLabel?: string | null;
+  batchCount?: number;
+  mediaKind?: 'image' | 'video';
+  runtimeState?: 'ready' | 'starting' | 'offline';
+  gpuLabel?: string | null;
+  onOpenNative?: () => void;
   onOpenNativeGallery: () => void;
   onClearRuns: () => void;
   onOpenLightbox: (entry: NativeOutputEntry) => void;
@@ -92,10 +158,71 @@ export const NativeCreateResults = memo(function NativeCreateResults({
         ? `排队第 ${activeRun.queuePosition} 位 · ${activeRun.workflowTitle}`
         : `已入队等待执行 · ${activeRun.workflowTitle}`
     : failedRun
-      ? `执行失败：${failedRun.error || '原生 ComfyUI 报错'}`
-      : runs.length > 0
+      ? failedRun.error
+        ? ''
+        : '执行失败：原生 ComfyUI 报错'
+      : runs.length > 0 && activeEntry
         ? `本次会话已完成 ${completedCount}/${runs.length} 个任务 · 自动同步至 Drive 原生作品`
         : '';
+
+  const showTopStatusLine = Boolean(statusLine) && (Boolean(activeEntry) || !activeRun);
+
+  const viewfinder = useMemo(
+    () => resolveViewfinderMetrics(targetWidth, targetHeight, ratioLabel),
+    [targetWidth, targetHeight, ratioLabel],
+  );
+
+  const emptyState: 'active' | 'error' | 'idle' = activeRun
+    ? 'active'
+    : failedRun
+      ? 'error'
+      : 'idle';
+
+  const emptyTitle = activeRun
+    ? activeRun.state === 'running'
+      ? mediaKind === 'video'
+        ? '正在生成视频'
+        : '正在生成'
+      : activeRun.queuePosition
+        ? `排队第 ${activeRun.queuePosition} 位`
+        : '已入队等待'
+    : failedRun
+      ? '生成未完成'
+      : '等待生成';
+
+  const emptySubtitle = activeRun
+    ? activeRun.workflowTitle || '完成后实时展示'
+    : failedRun
+      ? '可调整参数后重试'
+      : '完成后实时预览';
+
+  const cornerRatioBadge = viewfinder.ratioText
+    ? mediaKind === 'video'
+      ? `视频 · ${viewfinder.ratioText}`
+      : viewfinder.ratioText
+    : mediaKind === 'video'
+      ? '视频画幅'
+      : null;
+
+  const effectiveBatch = typeof batchCount === 'number' && batchCount > 0 ? batchCount : null;
+  const metaParts: string[] = [];
+  if (activeRun?.workflowTitle && emptyState !== 'active') {
+    metaParts.push(activeRun.workflowTitle);
+  } else if (workflowTitle && emptyState !== 'active') {
+    metaParts.push(workflowTitle);
+  }
+  if (effectiveBatch && effectiveBatch > 1) {
+    metaParts.push(`${effectiveBatch} 张`);
+  } else if (mediaKind === 'video') {
+    metaParts.push('视频输出');
+  } else if (effectiveBatch === 1) {
+    metaParts.push('1 张');
+  }
+  if (allOutputs.length === 0 && runs.length > 0 && !activeRun && !failedRun) {
+    metaParts.push(`最近 ${runs.length} 次提交暂无可预览输出`);
+  } else {
+    metaParts.push('自动同步 Drive');
+  }
 
   return (
     <section className={`${styles.card} ${styles.createResults}`} aria-label="结果预览">
@@ -119,7 +246,7 @@ export const NativeCreateResults = memo(function NativeCreateResults({
         </p>
       )}
 
-      {statusLine && (
+      {showTopStatusLine && (
         <div className={styles.resultStatus} role="status">
           <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
             {activeRun && <Loader2 size={13} className={styles.spin} aria-hidden />}
@@ -165,17 +292,77 @@ export const NativeCreateResults = memo(function NativeCreateResults({
             </button>
           )
         ) : (
-          <div className={styles.resultEmpty}>
-            {activeRun ? (
-              <Loader2 size={28} strokeWidth={1.5} className={styles.spin} aria-hidden />
-            ) : (
-              <Sparkles size={26} strokeWidth={1.4} aria-hidden />
-            )}
-            <span>
-              {activeRun
-                ? '原生 ComfyUI 正在出图，完成后实时展示'
-                : '生成后在这里实时预览（输出自动同步 Google Drive）'}
-            </span>
+          <div
+            className={styles.resultEmptyStage}
+            data-state={emptyState}
+            role={activeRun ? 'status' : undefined}
+          >
+            <div className={styles.resultViewfinderSlot}>
+              <div
+                className={styles.resultViewfinder}
+                style={{ '--vf-ratio': String(viewfinder.visualRatio) } as CSSProperties}
+              >
+                <span className={`${styles.vfCorner} ${styles.vfCornerTL}`} aria-hidden />
+                <span className={`${styles.vfCorner} ${styles.vfCornerTR}`} aria-hidden />
+                <span className={`${styles.vfCorner} ${styles.vfCornerBL}`} aria-hidden />
+                <span className={`${styles.vfCorner} ${styles.vfCornerBR}`} aria-hidden />
+
+                {cornerRatioBadge && (
+                  <span className={`${styles.vfTag} ${styles.vfTagTop}`}>{cornerRatioBadge}</span>
+                )}
+                {viewfinder.sizeText && (
+                  <span className={`${styles.vfTag} ${styles.vfTagBottom}`}>{viewfinder.sizeText}</span>
+                )}
+
+                <div className={styles.vfCenter}>
+                  <span className={styles.vfIcon} aria-hidden>
+                    {activeRun ? (
+                      <Loader2 size={18} strokeWidth={1.7} className={styles.spin} />
+                    ) : failedRun ? (
+                      <AlertCircle size={18} strokeWidth={1.6} />
+                    ) : mediaKind === 'video' ? (
+                      <Film size={18} strokeWidth={1.5} />
+                    ) : (
+                      <Sparkles size={18} strokeWidth={1.5} />
+                    )}
+                  </span>
+                  <strong className={styles.vfTitle}>{emptyTitle}</strong>
+                  <span className={styles.vfSub}>{emptySubtitle}</span>
+                </div>
+              </div>
+            </div>
+
+            <div className={styles.resultEmptyMeta}>
+              <span className={styles.resultEmptyMetaText}>
+                {metaParts.join(' · ')}
+              </span>
+              {!activeRun && runtimeState === 'ready' && (
+                <span className={styles.resultRuntimePill} data-tone="ready">
+                  <i aria-hidden />
+                  {gpuLabel ? `${gpuLabel} 就绪` : '原生就绪'}
+                </span>
+              )}
+              {!activeRun && runtimeState === 'starting' && onOpenNative && (
+                <button
+                  type="button"
+                  className={styles.resultRuntimeAction}
+                  onClick={onOpenNative}
+                >
+                  <Loader2 size={11} className={styles.spin} aria-hidden />
+                  原生启动中
+                </button>
+              )}
+              {!activeRun && runtimeState === 'offline' && onOpenNative && (
+                <button
+                  type="button"
+                  className={styles.resultRuntimeAction}
+                  onClick={onOpenNative}
+                >
+                  原生未启动 · 去启动
+                  <ArrowUpRight size={12} aria-hidden />
+                </button>
+              )}
+            </div>
           </div>
         )}
       </div>
@@ -264,13 +451,6 @@ export const NativeCreateResults = memo(function NativeCreateResults({
               )}
             </button>
           ))}
-        </div>
-      )}
-
-      {allOutputs.length === 0 && runs.length > 0 && !activeRun && (
-        <div className="muted small" style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-          <ImageIcon size={14} aria-hidden />
-          <span>最近 {runs.length} 次提交暂无可预览图片输出</span>
         </div>
       )}
     </section>

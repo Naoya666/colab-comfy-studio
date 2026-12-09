@@ -2980,6 +2980,15 @@ export function NativeCreatePage({
       <NativeCreateResults
         runs={runs}
         hasImageField={imageFields.length > 0 || Boolean(h3Mode)}
+        workflowTitle={selectedRef ? selectedTitle : undefined}
+        targetWidth={widthField && heightField ? curW : null}
+        targetHeight={widthField && heightField ? curH : null}
+        ratioLabel={matchedRatio?.label || null}
+        batchCount={batchCount}
+        mediaKind={h3Mode || isSeedvr2Video || videoFields.length > 0 ? 'video' : 'image'}
+        runtimeState={nativeOnlineReady ? 'ready' : nativeStarting ? 'starting' : 'offline'}
+        gpuLabel={activeNativeInstance?.gpu_reported || null}
+        onOpenNative={onOpenNative}
         onOpenNativeGallery={onOpenNativeGallery}
         onClearRuns={() => setRuns([])}
         onOpenLightbox={setLightboxEntry}
