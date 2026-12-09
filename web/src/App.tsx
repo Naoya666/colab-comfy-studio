@@ -19,6 +19,7 @@ import {
 } from './lib/gpu-api';
 import type { GpuAccount, GpuInstance } from './components/AccountDirectory';
 import type { ReverseLaunchSource } from './components/ImageReverseModal';
+import type { MossLayoutLaunchRequest } from './lib/moss-layout';
 import { Segmented } from './components/ui';
 import { ConfirmDialog, ToastStack, type ToastItem } from './components/Feedback';
 import { resolveGpuCheckRequest } from './lib/colab-check';
@@ -148,6 +149,7 @@ export default function App() {
   const [jobs, setJobs] = useState<GpuJob[]>([]);
   const [reverseReview, setReverseReview] = useState<GpuJob | null>(null);
   const [reverseLaunch, setReverseLaunch] = useState<ReverseLaunchSource | null>(null);
+  const [mossLayoutLaunch, setMossLayoutLaunch] = useState<MossLayoutLaunchRequest | null>(null);
 
   const [accounts, setAccounts] = useState<GpuAccount[]>([]);
   const [accountsLoaded, setAccountsLoaded] = useState(false);
@@ -727,6 +729,12 @@ export default function App() {
           setAssetsSubTab('models');
           setTab('资产');
         }}
+        onEditMossLayout={(payload) => {
+          setMossLayoutLaunch(payload);
+          gs.closeViewers();
+          setTab('创作');
+          window.scrollTo(0, 0);
+        }}
         onDeleteNative={gs.setConfirmDeleteNative}
       />
     </Suspense>
@@ -804,6 +812,8 @@ export default function App() {
               instances={instances}
               initialWorkflow={initialCreateWorkflow}
               onConsumeInitialWorkflow={() => setInitialCreateWorkflow(null)}
+              mossLayoutLaunch={mossLayoutLaunch}
+              onConsumeMossLayoutLaunch={() => setMossLayoutLaunch(null)}
               reverseLaunch={reverseLaunch}
               onConsumeReverseLaunch={() => setReverseLaunch(null)}
               reverseReview={reverseReview}

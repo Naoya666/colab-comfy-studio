@@ -3,6 +3,7 @@ import {
   ArrowUpRight,
   Download,
   Film,
+  Grid2x2,
   Image as ImageIcon,
   ImagePlus,
   Loader2,
@@ -13,6 +14,7 @@ import {
   Trash2,
   Volume2,
 } from 'lucide-react';
+import { isMossLayoutPrompt } from '../lib/moss-layout';
 import type { NativeCreateOutputItem } from '../lib/native-create-api';
 import styles from '../gpu.module.css';
 
@@ -44,6 +46,7 @@ export const NativeCreateResults = memo(function NativeCreateResults({
   onClearRuns,
   onOpenLightbox,
   onReuseRun,
+  onEditMossLayout,
   onReverseOutput,
   onUseOutputAsReference,
 }: {
@@ -53,6 +56,7 @@ export const NativeCreateResults = memo(function NativeCreateResults({
   onClearRuns: () => void;
   onOpenLightbox: (entry: NativeOutputEntry) => void;
   onReuseRun: (run: NativeSessionRun) => void;
+  onEditMossLayout?: (entry: NativeOutputEntry) => void;
   onReverseOutput: (output: NativeCreateOutputItem) => void;
   onUseOutputAsReference?: (output: NativeCreateOutputItem) => void;
 }) {
@@ -191,6 +195,18 @@ export const NativeCreateResults = memo(function NativeCreateResults({
             </button>
           </div>
           <div className={styles.viewerActions}>
+            {activeEntry.output.media_kind === 'image'
+              && onEditMossLayout
+              && isMossLayoutPrompt(activeEntry.run.resolvedValues?.positive_prompt) && (
+              <button
+                type="button"
+                className="button small"
+                title="回填本次坐标提示词并以此图为对照原图打开坐标编排器"
+                onClick={() => onEditMossLayout(activeEntry)}
+              >
+                <Grid2x2 size={14} strokeWidth={1.6} aria-hidden />对照调坐标
+              </button>
+            )}
             <button
               type="button"
               className="button secondary small"

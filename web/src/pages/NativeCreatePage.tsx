@@ -99,6 +99,8 @@ import {
   rescaleCompiledMossLayout,
   snap16,
   stripNegativeTextConflicts,
+  type MossLayoutLaunchRequest,
+  type MossLayoutReferenceImage,
 } from '../lib/moss-layout';
 import { extractClipboardFiles, isCoveredByOtherModal } from '../lib/clipboard-paste';
 import type { WorkspaceOverview, WorkspaceWorkflowItem } from '../lib/native-workspace';
@@ -207,6 +209,8 @@ export interface NativeCreatePageProps {
   instances: GpuInstance[];
   initialWorkflow?: SelectedWorkflowRef | null;
   onConsumeInitialWorkflow?: () => void;
+  mossLayoutLaunch?: MossLayoutLaunchRequest | null;
+  onConsumeMossLayoutLaunch?: () => void;
   reverseLaunch?: ReverseLaunchSource | null;
   onConsumeReverseLaunch?: () => void;
   reverseReview?: GpuJob | null;
@@ -230,6 +234,8 @@ export function NativeCreatePage({
   instances,
   initialWorkflow = null,
   onConsumeInitialWorkflow,
+  mossLayoutLaunch = null,
+  onConsumeMossLayoutLaunch,
   reverseLaunch = null,
   onConsumeReverseLaunch,
   reverseReview = null,
@@ -325,9 +331,17 @@ export function NativeCreatePage({
   const [activeReverseSource, setActiveReverseSource] = useState<ReverseLaunchSource | null>(null);
   const [activeReverseJob, setActiveReverseJob] = useState<GpuJob | null>(null);
   const [llmOpen, setLlmOpen] = useState(false);
-  const [mossLayoutModal, setMossLayoutModal] = useState<{ open: boolean; initialTab: 'inspector' | 'ai' }>({
+  const [mossLayoutModal, setMossLayoutModal] = useState<{
+    open: boolean;
+    initialTab: 'inspector' | 'ai';
+    initialReference?: MossLayoutReferenceImage | null;
+    overridePrompt?: string;
+    overrideWidth?: number;
+    overrideHeight?: number;
+  }>({
     open: false,
     initialTab: 'inspector',
+    initialReference: null,
   });
   const [maskEditorReq, setMaskEditorReq] = useState<MaskEditorLaunchRequest | null>(null);
   const [brokenCovers, setBrokenCovers] = useState<Set<string>>(() => new Set());
@@ -398,6 +412,64 @@ export function NativeCreatePage({
     setReverseOpen(true);
     onConsumeReverseReview?.();
   }, [reverseReview, onConsumeReverseReview]);
+
+  useEffect(() => {
+    if (!mossLayoutLaunch) return;
+    const req = mossLayoutLaunch;
+    const rawKey = String(req.workflowKey || '');
+    const sep = rawKey.indexOf(':');
+    const wfSource = sep > 0 ? rawKey.slice(0, sep) : '';
+    const wfPath = sep > 0 ? rawKey.slice(sep + 1) : '';
+    const targetRef: SelectedWorkflowRef | null =
+      (wfSource === 'comfy' || wfSource === 'warmup') && wfPath
+        ? { source: wfSource, path: wfPath }
+        : null;
+
+    const patchValues: Record<string, unknown> = {};
+    if (req.prompt) patchValues.positive_prompt = req.prompt;
+    if (req.width && req.width >= 256) patchValues.width = snap16(req.width);
+    if (req.height && req.height >= 256) patchValues.height = snap16(req.height);
+
+    if (targetRef && (selectedRef?.source !== targetRef.source || selectedRef?.path !== targetRef.path)) {
+      if (Object.keys(patchValues).length > 0) {
+        pendingReuseRef.current = {
+          source: targetRef.source,
+          path: targetRef.path,
+          values: patchValues,
+        };
+      }
+      setSelectedRef(targetRef);
+    } else if (Object.keys(patchValues).length > 0) {
+      setFormValues((prev) => ({ ...prev, ...patchValues }));
+    }
+
+    if (req.prompt) {
+      setScratch((prev) => ({ ...prev, positive: req.prompt! }));
+    }
+    if (req.seed != null) {
+      setLastUsedSeed(req.seed);
+    }
+
+    const refItem: MossLayoutReferenceImage = {
+      id: `gallery:${req.token}`,
+      label: req.label,
+      imageUrl: req.imageUrl,
+      ...(req.prompt ? { prompt: req.prompt } : {}),
+      ...(req.width ? { width: snap16(req.width) } : {}),
+      ...(req.height ? { height: snap16(req.height) } : {}),
+      ...(req.seed != null ? { seed: req.seed } : {}),
+      source: 'gallery',
+    };
+    setMossLayoutModal({
+      open: true,
+      initialTab: 'inspector',
+      initialReference: refItem,
+      overridePrompt: req.prompt || undefined,
+      overrideWidth: req.width ? snap16(req.width) : undefined,
+      overrideHeight: req.height ? snap16(req.height) : undefined,
+    });
+    onConsumeMossLayoutLaunch?.();
+  }, [mossLayoutLaunch, selectedRef, onConsumeMossLayoutLaunch]);
 
   // Load workspace overview (instant local cache + SWR background sync)
   const loadOverview = useCallback(async (forceRefresh = false, silentFollowUp = false) => {
@@ -1358,6 +1430,79 @@ export function NativeCreatePage({
     [selectedRef, onToast],
   );
 
+  const recentMossReferences = useMemo<MossLayoutReferenceImage[]>(() => {
+    const out: MossLayoutReferenceImage[] = [];
+    for (const run of runs) {
+      const rawPrompt = typeof run.resolvedValues?.positive_prompt === 'string'
+        ? run.resolvedValues.positive_prompt
+        : '';
+      const hasMossPrompt = isMossLayoutPrompt(rawPrompt);
+      const runW = Number(run.resolvedValues?.width);
+      const runH = Number(run.resolvedValues?.height);
+      for (const output of run.outputs) {
+        if (output.media_kind !== 'image') continue;
+        out.push({
+          id: `session:${run.id}:${output.node_id}:${output.filename}`,
+          label: `${output.filename}${run.usedSeed != null ? ` · Seed ${run.usedSeed}` : ''}`,
+          imageUrl: output.view_url,
+          ...(hasMossPrompt ? { prompt: rawPrompt } : {}),
+          ...(Number.isFinite(runW) && runW >= 256 ? { width: snap16(runW) } : {}),
+          ...(Number.isFinite(runH) && runH >= 256 ? { height: snap16(runH) } : {}),
+          ...(run.usedSeed != null ? { seed: run.usedSeed } : {}),
+          source: 'session',
+        });
+      }
+    }
+    return out;
+  }, [runs]);
+
+  const openMossLayoutEditor = useCallback(
+    (initialTab: 'inspector' | 'ai' = 'inspector') => {
+      const trimmed = currentPositive.trim();
+      const matchedRecent = trimmed
+        ? recentMossReferences.find((r) => r.prompt && r.prompt.trim() === trimmed) || null
+        : null;
+      setMossLayoutModal({
+        open: true,
+        initialTab,
+        initialReference: matchedRecent,
+      });
+    },
+    [currentPositive, recentMossReferences],
+  );
+
+  const openMossLayoutWithEntry = useCallback(
+    (entry: NativeOutputEntry) => {
+      reuseRun(entry.run);
+      const rawPrompt = typeof entry.run.resolvedValues?.positive_prompt === 'string'
+        ? entry.run.resolvedValues.positive_prompt
+        : '';
+      const runW = Number(entry.run.resolvedValues?.width);
+      const runH = Number(entry.run.resolvedValues?.height);
+      const w = Number.isFinite(runW) && runW >= 256 ? snap16(runW) : curW;
+      const h = Number.isFinite(runH) && runH >= 256 ? snap16(runH) : curH;
+      const refItem: MossLayoutReferenceImage = {
+        id: `session:${entry.run.id}:${entry.output.node_id}:${entry.output.filename}`,
+        label: `${entry.output.filename}${entry.run.usedSeed != null ? ` · Seed ${entry.run.usedSeed}` : ''}`,
+        imageUrl: entry.output.view_url,
+        ...(isMossLayoutPrompt(rawPrompt) ? { prompt: rawPrompt } : {}),
+        width: w,
+        height: h,
+        ...(entry.run.usedSeed != null ? { seed: entry.run.usedSeed } : {}),
+        source: 'session',
+      };
+      setMossLayoutModal({
+        open: true,
+        initialTab: 'inspector',
+        initialReference: refItem,
+        overridePrompt: rawPrompt || undefined,
+        overrideWidth: w,
+        overrideHeight: h,
+      });
+    },
+    [reuseRun, curW, curH],
+  );
+
   // LLM workflow context
   const llmWorkflowContext = useMemo<GpuWorkflow | null>(() => {
     if (!schema || !selectedRef) return null;
@@ -1712,8 +1857,8 @@ export function NativeCreatePage({
                   <button
                     className={isLayoutPrompt ? 'button small' : 'button secondary small'}
                     type="button"
-                    title="打开 MOSS 可视化坐标排版编辑器（支持拖拽画框 + AI 按编号填词联动）"
-                    onClick={() => setMossLayoutModal({ open: true, initialTab: 'inspector' })}
+                    title="打开 MOSS 可视化坐标排版编辑器（支持拖拽画框 + 原图对照微调 + AI 按编号填词联动）"
+                    onClick={() => openMossLayoutEditor('inspector')}
                   >
                     <Grid2x2 size={14} aria-hidden />
                     坐标排版
@@ -1837,14 +1982,14 @@ export function NativeCreatePage({
                         <button
                           type="button"
                           className="button secondary small"
-                          onClick={() => setMossLayoutModal({ open: true, initialTab: 'inspector' })}
+                          onClick={() => openMossLayoutEditor('inspector')}
                         >
                           可视化编辑
                         </button>
                         <button
                           type="button"
                           className="button secondary small"
-                          onClick={() => setMossLayoutModal({ open: true, initialTab: 'ai' })}
+                          onClick={() => openMossLayoutEditor('ai')}
                         >
                           <Bot size={13} aria-hidden />
                           AI 框选填词
@@ -2286,6 +2431,7 @@ export function NativeCreatePage({
         onClearRuns={() => setRuns([])}
         onOpenLightbox={setLightboxEntry}
         onReuseRun={reuseRun}
+        onEditMossLayout={openMossLayoutWithEntry}
         onReverseOutput={(out) => void reverseOutput(out)}
         onUseOutputAsReference={(out) => void useOutputAsReference(out)}
       />
@@ -2365,6 +2511,20 @@ export function NativeCreatePage({
               <img className={createStyles.lightboxImg} src={lightboxEntry.output.view_url} alt="" />
             )}
             <div className="actions" style={{ justifyContent: 'flex-end' }}>
+              {lightboxEntry.output.media_kind === 'image'
+                && isMossLayoutPrompt(lightboxEntry.run.resolvedValues?.positive_prompt) && (
+                <button
+                  type="button"
+                  className="button small"
+                  onClick={() => {
+                    const entry = lightboxEntry;
+                    setLightboxEntry(null);
+                    openMossLayoutWithEntry(entry);
+                  }}
+                >
+                  <Grid2x2 size={13} aria-hidden />对照调坐标
+                </button>
+              )}
               <button
                 type="button"
                 className="button secondary small"
@@ -2455,15 +2615,17 @@ export function NativeCreatePage({
 
       {mossLayoutModal.open && (
         <MossLayoutModal
-          width={curW}
-          height={curH}
-          currentPrompt={currentPositive}
+          width={mossLayoutModal.overrideWidth ?? curW}
+          height={mossLayoutModal.overrideHeight ?? curH}
+          currentPrompt={mossLayoutModal.overridePrompt ?? currentPositive}
           currentNegativePrompt={currentNegative}
           workflow={llmWorkflowContext}
           paramsSnapshot={formValues}
           initialTab={mossLayoutModal.initialTab}
+          initialReference={mossLayoutModal.initialReference ?? null}
+          recentReferences={recentMossReferences}
           onOpenLlmSettings={onOpenSettings}
-          onClose={() => setMossLayoutModal((prev) => ({ ...prev, open: false }))}
+          onClose={() => setMossLayoutModal({ open: false, initialTab: 'inspector', initialReference: null })}
           onApply={({ prompt: compiledPrompt, width: nextW, height: nextH, hasTextItems }) => {
             setPositiveText(compiledPrompt);
             setFormValues((prev) => ({

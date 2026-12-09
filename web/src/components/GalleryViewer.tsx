@@ -1,6 +1,6 @@
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  ArrowUpRight, ChevronLeft, ChevronRight, Cloud, CloudDownload, Copy, Download, FileCode2, FolderInput, Image as ImageIcon, Maximize2, Minimize2, RotateCcw, Sparkles, Star, Trash2, ZoomIn, ZoomOut,
+  ArrowUpRight, ChevronLeft, ChevronRight, Cloud, CloudDownload, Copy, Download, FileCode2, FolderInput, Grid2x2, Image as ImageIcon, Maximize2, Minimize2, RotateCcw, Sparkles, Star, Trash2, ZoomIn, ZoomOut,
 } from 'lucide-react';
 import {
   apiMessage, assetUrl, fetchNativeOutputBytes, pullAssetFromImgBedToLocal,
@@ -19,6 +19,11 @@ import { paramRows, promptCompositionRows } from '../lib/job-detail-copy';
 import { useBodyScrollLock } from '../lib/modal-scroll-lock';
 import { bytesLabel } from '../lib/model-library';
 import { extractPng, MAX_IMAGE, type ExtractedWorkflow } from '../lib/png-workflow';
+import {
+  extractMossLayoutFromExtractedPng,
+  isMossWorkflowMeta,
+  type MossLayoutLaunchRequest,
+} from '../lib/moss-layout';
 import type { PendingWorkflowDependencyInspect } from '../lib/model-library';
 import type { PendingNativeWorkflowImport } from '../lib/native-workflows-api';
 import { WorkflowInspectModal } from './WorkflowInspectModal';
@@ -91,6 +96,7 @@ export function GalleryViewer({
   onImportNativeWorkflow,
   onBindNativeWorkflowApi,
   onInspectWorkflowModels,
+  onEditMossLayout,
   onDeleteNative,
 }: {
   item: ViewerItem;
@@ -141,9 +147,11 @@ export function GalleryViewer({
     label: string;
   }) => void;
   onInspectWorkflowModels?: (handoff: PendingWorkflowDependencyInspect) => void;
+  onEditMossLayout?: (payload: MossLayoutLaunchRequest) => void;
   onDeleteNative?: (asset: NativeOutputAsset) => void;
 }) {
   const [extracting, setExtracting] = useState(false);
+  const [openingMossLayout, setOpeningMossLayout] = useState(false);
   const [extracted, setExtracted] = useState<ExtractedWorkflow | null>(null);
   const [extractError, setExtractError] = useState('');
   const [importingDraft, setImportingDraft] = useState(false);
@@ -581,6 +589,49 @@ export function GalleryViewer({
       setExtractError(apiMessage(cause));
     } finally {
       setExtracting(false);
+    }
+  }
+
+  async function handleEditMossLayout() {
+    if (item.kind !== 'native' || !isImage || !onEditMossLayout || openingMossLayout) return;
+    setOpeningMossLayout(true);
+    setExtractError('');
+    try {
+      let parsedPng = extracted;
+      if (!parsedPng && mime === 'image/png' && item.asset.size <= MAX_IMAGE) {
+        try {
+          const bytes = await fetchNativeOutputBytes(item.asset.content_url);
+          parsedPng = await extractPng(bytes, { allowParametersOnly: true });
+        } catch {
+          // Non-ComfyUI PNG: still allow opening editor with this image as reference background
+        }
+      }
+      const moss = extractMossLayoutFromExtractedPng(parsedPng);
+      const token = typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+        ? crypto.randomUUID()
+        : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+      const fallbackW = item.asset.width || naturalSize.width || undefined;
+      const fallbackH = item.asset.height || naturalSize.height || undefined;
+      onEditMossLayout({
+        token,
+        imageUrl: mediaSrc,
+        label: title,
+        ...(moss.found ? { prompt: moss.prompt } : {}),
+        width: moss.width || fallbackW,
+        height: moss.height || fallbackH,
+        seed: moss.seed ?? null,
+        workflowKey: item.asset.workflow_key || null,
+      });
+      onToast(
+        moss.found
+          ? '已从作品 PNG 提取 MOSS 坐标并打开对照编排器'
+          : '未在图片元数据中检出 MOSS 坐标，已将该图载入为对照底图',
+        moss.found ? 'success' : 'info',
+      );
+    } catch (cause) {
+      setExtractError(apiMessage(cause));
+    } finally {
+      setOpeningMossLayout(false);
     }
   }
 
@@ -1188,6 +1239,18 @@ export function GalleryViewer({
               >
                 <ImageIcon size={14} strokeWidth={1.6} aria-hidden />
                 {item.asset.workflow_key && onQuickSetNativeWorkflowCover ? '设为其他工作流封面' : '设为工作流封面'}
+              </button>
+            )}
+            {isImage && onEditMossLayout && (
+              <button
+                className={`button small ${isMossWorkflowMeta(item.asset.workflow_key, null, item.asset.workflow_title) ? '' : 'secondary'}`}
+                type="button"
+                disabled={openingMossLayout}
+                title="提取图片内的 MOSS 坐标提示词（如有），并以此图为对照原图在坐标编排器中微调"
+                onClick={() => void handleEditMossLayout()}
+              >
+                <Grid2x2 size={14} strokeWidth={1.6} aria-hidden />
+                {openingMossLayout ? '解析坐标中…' : '对照调坐标'}
               </button>
             )}
             {mime === 'image/png' && (

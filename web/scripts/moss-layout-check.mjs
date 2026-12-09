@@ -2,11 +2,13 @@ import assert from 'node:assert/strict';
 import {
   MOSS_LAYOUT_PRESETS,
   applyLlmMossLayoutToDraft,
+  buildBlankMossLayoutDraft,
   buildMossLayoutDraftSnapshotForLlm,
   buildMossLayoutPreset,
   buildNumberedBoxInstructionTemplate,
   compileMossLayout,
   composeFixedPromptIntoMossLayout,
+  extractMossLayoutFromExtractedPng,
   fitMossLayoutToCanvas,
   hasNegativeTextConflicts,
   isAnyMossLayoutJson,
@@ -165,4 +167,57 @@ assert.ok(parsedRescaled.draft.items.every((it) => it.bbox[0] >= 0 && it.bbox[1]
 assert.equal(hasNegativeTextConflicts('lowres, blurry, text, speech bubbles, watermark'), true);
 assert.equal(stripNegativeTextConflicts('lowres, blurry, text, speech bubbles, watermark'), 'lowres, blurry, watermark');
 
-console.log('moss-layout unit checks passed (9/9)');
+// 10. Blank canvas draft + custom size + AI backfill fallback on 0 boxes
+const blank = buildBlankMossLayoutDraft(1020, 1540);
+assert.equal(blank.width, 1024);
+assert.equal(blank.height, 1536);
+assert.equal(blank.items.length, 0);
+assert.throws(() => compileMossLayout(blank), /items 至少需要 1 个排版区块/);
+const blankFitted = fitMossLayoutToCanvas(blank, 1536, 1024);
+assert.equal(blankFitted.width, 1536);
+assert.equal(blankFitted.height, 1024);
+assert.equal(blankFitted.items.length, 0);
+const aiIntoBlank = applyLlmMossLayoutToDraft(blank, llmResponseWithDriftedCoords, {
+  preserveCoordinates: true,
+});
+assert.equal(aiIntoBlank.ok, true);
+assert.equal(aiIntoBlank.preservedCoords, false);
+assert.equal(aiIntoBlank.draft.items.length, 4);
+
+// 11. Extract embedded MOSS layout JSON from ComfyUI PNG metadata (API prompt & visual workflow fallback)
+const extractedFromApi = extractMossLayoutFromExtractedPng({
+  image_width: 832,
+  image_height: 1248,
+  prompt: {
+    '3': { class_type: 'KSampler', inputs: { seed: 424242, steps: 20 } },
+    '6': { class_type: 'CLIPTextEncode', inputs: { text: compiledSample } },
+    '5': { class_type: 'EmptySD3LatentImage', inputs: { width: 832, height: 1248 } },
+  },
+});
+assert.equal(extractedFromApi.found, true);
+assert.equal(extractedFromApi.prompt, compiledSample);
+assert.equal(extractedFromApi.width, 832);
+assert.equal(extractedFromApi.height, 1248);
+assert.equal(extractedFromApi.seed, 424242);
+
+const extractedFromWorkflow = extractMossLayoutFromExtractedPng({
+  workflow: {
+    nodes: [{ id: 1, widgets_values: ['unrelated', compiledSample] }],
+  },
+  image_width: 1104,
+  image_height: 1472,
+});
+assert.equal(extractedFromWorkflow.found, true);
+assert.equal(extractedFromWorkflow.prompt, compiledSample);
+assert.equal(extractedFromWorkflow.width, 1104);
+assert.equal(extractedFromWorkflow.height, 1472);
+
+const extractedNone = extractMossLayoutFromExtractedPng({
+  prompt: { '6': { class_type: 'CLIPTextEncode', inputs: { text: 'a cute cat sitting on a desk' } } },
+  image_width: 1024,
+  image_height: 1024,
+});
+assert.equal(extractedNone.found, false);
+assert.equal(extractedNone.width, 1024);
+
+console.log('moss-layout unit checks passed (11/11)');

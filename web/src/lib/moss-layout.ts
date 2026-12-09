@@ -165,14 +165,14 @@ export function compileMossLayout(draft: MossLayoutDraft): string {
   if (bbox_format !== 'xyxy') {
     throw new Error('草稿 bbox_format 必须为 "xyxy"');
   }
+  if (!Array.isArray(items) || items.length === 0) {
+    throw new Error('items 至少需要 1 个排版区块');
+  }
   if (!summary || typeof summary !== 'object' || typeof summary.caption !== 'string' || !summary.caption.trim()) {
     throw new Error('summary.caption 不能为空');
   }
   if (summary.canvas !== undefined && !['single', 'multi_panel', 'collage'].includes(summary.canvas)) {
     throw new Error('summary.canvas 必须是 single、multi_panel 或 collage');
-  }
-  if (!Array.isArray(items) || items.length === 0) {
-    throw new Error('items 至少需要 1 个排版区块');
   }
 
   const outSummary: Record<string, unknown> = {
@@ -598,7 +598,7 @@ export function applyLlmMossLayoutToDraft(
   llmOutput: unknown,
   opts: { preserveCoordinates?: boolean } = {},
 ): ApplyLlmMossLayoutResult {
-  const preserveCoordinates = opts.preserveCoordinates ?? true;
+  const preserveCoordinates = (opts.preserveCoordinates ?? true) && currentDraft.items.length > 0;
 
   // First try raw JSON extraction to inspect optional explicit `index` fields
   let rawObj: Record<string, unknown> | null = null;
@@ -994,6 +994,150 @@ export const MOSS_LAYOUT_PRESETS: MossLayoutPreset[] = [
     ],
   },
 ];
+
+export interface MossLayoutReferenceImage {
+  id: string;
+  label: string;
+  imageUrl: string;
+  prompt?: string;
+  width?: number;
+  height?: number;
+  seed?: number | null;
+  source?: 'session' | 'gallery' | 'upload';
+}
+
+export interface MossLayoutLaunchRequest {
+  token: string;
+  imageUrl: string;
+  label: string;
+  prompt?: string;
+  width?: number;
+  height?: number;
+  seed?: number | null;
+  workflowKey?: string | null;
+}
+
+export interface ExtractedPngMossLayout {
+  found: boolean;
+  prompt: string;
+  width?: number;
+  height?: number;
+  seed?: number | null;
+}
+
+export function buildBlankMossLayoutDraft(
+  width = 832,
+  height = 1248,
+  opts: { triggerPrefix?: string } = {},
+): MossLayoutDraft {
+  const W = snap16(width, 832);
+  const H = snap16(height, 1248);
+  const trigger = String(opts.triggerPrefix || '').trim();
+  return {
+    width: W,
+    height: H,
+    bbox_coord_space: 'abs',
+    bbox_format: 'xyxy',
+    summary: {
+      meta: [],
+      canvas: 'single',
+      caption: trigger || '',
+    },
+    items: [],
+  };
+}
+
+function collectMossJsonCandidate(val: unknown, out: string[]): void {
+  if (typeof val === 'string') {
+    const trimmed = val.trim();
+    if (trimmed.length >= 24 && trimmed.includes('"items"') && isAnyMossLayoutJson(trimmed)) {
+      out.push(trimmed);
+    }
+    return;
+  }
+  if (Array.isArray(val)) {
+    for (const item of val) collectMossJsonCandidate(item, out);
+  }
+}
+
+/**
+ * Inspect ComfyUI PNG metadata (`prompt` API graph, `workflow` canvas graph, `parameters`, `metadata`)
+ * to recover an embedded MOSS-Image layout JSON prompt, original resolution, and seed.
+ */
+export function extractMossLayoutFromExtractedPng(extracted: {
+  prompt?: Record<string, unknown>;
+  workflow?: Record<string, unknown>;
+  parameters?: string;
+  metadata?: Array<{ keyword: string; text: string }>;
+  image_width?: number;
+  image_height?: number;
+} | null | undefined): ExtractedPngMossLayout {
+  if (!extracted) return { found: false, prompt: '' };
+
+  const candidates: string[] = [];
+  let graphWidth: number | undefined;
+  let graphHeight: number | undefined;
+  let seed: number | null = null;
+
+  // 1. Scan ComfyUI API `prompt` graph (most authoritative for actual run values)
+  if (extracted.prompt && typeof extracted.prompt === 'object') {
+    for (const nodeVal of Object.values(extracted.prompt)) {
+      if (!nodeVal || typeof nodeVal !== 'object' || Array.isArray(nodeVal)) continue;
+      const node = nodeVal as Record<string, unknown>;
+      const inputs = node.inputs;
+      if (!inputs || typeof inputs !== 'object' || Array.isArray(inputs)) continue;
+      const rec = inputs as Record<string, unknown>;
+      for (const v of Object.values(rec)) {
+        collectMossJsonCandidate(v, candidates);
+      }
+      const w = Number(rec.width);
+      const h = Number(rec.height);
+      if (Number.isFinite(w) && w >= 256 && Number.isFinite(h) && h >= 256 && (!graphWidth || !graphHeight)) {
+        graphWidth = w;
+        graphHeight = h;
+      }
+      if (seed === null) {
+        const s = Number(rec.seed ?? rec.noise_seed);
+        if (Number.isInteger(s) && s >= 0) seed = s;
+      }
+    }
+  }
+
+  // 2. Scan visual `workflow.nodes[].widgets_values` as fallback
+  if (!candidates.length && extracted.workflow && typeof extracted.workflow === 'object') {
+    const nodes = (extracted.workflow as Record<string, unknown>).nodes;
+    if (Array.isArray(nodes)) {
+      for (const n of nodes) {
+        if (!n || typeof n !== 'object') continue;
+        const widgets = (n as Record<string, unknown>).widgets_values;
+        collectMossJsonCandidate(widgets, candidates);
+      }
+    }
+  }
+
+  // 3. Scan A1111 `parameters` & raw PNG text `metadata`
+  if (!candidates.length && extracted.parameters) {
+    collectMossJsonCandidate(extracted.parameters, candidates);
+  }
+  if (!candidates.length && Array.isArray(extracted.metadata)) {
+    for (const m of extracted.metadata) {
+      collectMossJsonCandidate(m?.text, candidates);
+    }
+  }
+
+  // Prefer compiled abs_centralized/yxyx prompt if multiple candidates exist
+  const chosen = candidates.find((c) => isMossLayoutPrompt(c)) || candidates[0] || '';
+  const rawW = (extracted.image_width && extracted.image_width >= 256 ? extracted.image_width : graphWidth);
+  const rawH = (extracted.image_height && extracted.image_height >= 256 ? extracted.image_height : graphHeight);
+
+  return {
+    found: Boolean(chosen),
+    prompt: chosen,
+    ...(rawW ? { width: snap16(rawW) } : {}),
+    ...(rawH ? { height: snap16(rawH) } : {}),
+    ...(seed !== null ? { seed } : {}),
+  };
+}
 
 export function buildMossLayoutPreset(
   presetId: string,

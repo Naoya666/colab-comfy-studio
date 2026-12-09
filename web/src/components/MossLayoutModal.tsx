@@ -2,23 +2,32 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
   ArrowDown,
+  ArrowLeftRight,
   ArrowUp,
   Bot,
   Check,
   ChevronDown,
   ChevronRight,
+  Columns2,
   Copy,
+  Eye,
+  EyeOff,
   Grid2x2,
+  Image as ImageIcon,
+  Layers,
   ListPlus,
   Loader2,
   Lock,
   Maximize2,
   Plus,
+  RotateCcw,
   Send,
   Sparkles,
   Square,
+  SquareDashed,
   Trash2,
   Unlock,
+  Upload,
   X,
 } from 'lucide-react';
 import { apiMessage, type GpuWorkflow } from '../lib/gpu-api';
@@ -42,10 +51,12 @@ import {
   MOSS_LABEL_SHORT,
   MOSS_LAYOUT_PRESETS,
   applyLlmMossLayoutToDraft,
+  buildBlankMossLayoutDraft,
   buildMossLayoutDraftSnapshotForLlm,
   buildMossLayoutPreset,
   buildNumberedBoxInstructionTemplate,
   compileMossLayout,
+  extractMossLayoutFromExtractedPng,
   fitMossLayoutToCanvas,
   parseMossLayoutPrompt,
   snap16,
@@ -54,7 +65,9 @@ import {
   type MossItemLabel,
   type MossLayoutDraft,
   type MossLayoutItem,
+  type MossLayoutReferenceImage,
 } from '../lib/moss-layout';
+import { extractPng, MAX_IMAGE } from '../lib/png-workflow';
 import { useBodyScrollLock } from '../lib/modal-scroll-lock';
 import { keyId } from '../lib/ui-helpers';
 import modalStyles from './MossLayoutModal.module.css';
@@ -94,6 +107,8 @@ export interface MossLayoutModalProps {
   paramsSnapshot?: Record<string, unknown>;
   defaultTrigger?: string;
   initialTab?: 'inspector' | 'ai';
+  initialReference?: MossLayoutReferenceImage | null;
+  recentReferences?: MossLayoutReferenceImage[];
   onOpenLlmSettings?: () => void;
   onClose: () => void;
   onApply: (payload: MossLayoutApplyPayload) => void;
@@ -156,6 +171,8 @@ export function MossLayoutModal({
   paramsSnapshot = {},
   defaultTrigger = '',
   initialTab = 'inspector',
+  initialReference = null,
+  recentReferences = [],
   onOpenLlmSettings,
   onClose,
   onApply,
@@ -167,6 +184,14 @@ export function MossLayoutModal({
         ? fitMossLayoutToCanvas(parsed.draft, snap16(width, 832), snap16(height, 1248))
         : parsed.draft;
     }
+    if (initialReference?.prompt) {
+      const refW = snap16(initialReference.width ?? width, 832);
+      const refH = snap16(initialReference.height ?? height, 1248);
+      const parsedRef = parseMossLayoutPrompt(initialReference.prompt, refW, refH);
+      if (parsedRef.ok && parsedRef.draft) {
+        return parsedRef.outOfBounds ? fitMossLayoutToCanvas(parsedRef.draft, refW, refH) : parsedRef.draft;
+      }
+    }
     return buildMossLayoutPreset('poster-guochao', snap16(width, 832), snap16(height, 1248), {
       triggerPrefix: defaultTrigger,
     });
@@ -175,13 +200,29 @@ export function MossLayoutModal({
   const [selectedIdx, setSelectedIdx] = useState(0);
   const [presetId, setPresetId] = useState<string>(() => {
     const parsed = parseMossLayoutPrompt(currentPrompt, width, height);
-    return parsed.ok ? '' : 'poster-guochao';
+    if (parsed.ok) return '';
+    if (initialReference?.prompt && parseMossLayoutPrompt(initialReference.prompt, width, height).ok) return '';
+    return 'poster-guochao';
   });
+  const [customWidthText, setCustomWidthText] = useState(() => String(draft.width));
+  const [customHeightText, setCustomHeightText] = useState(() => String(draft.height));
   const [rightTab, setRightTab] = useState<'inspector' | 'ai'>(initialTab);
   const [jsonOpen, setJsonOpen] = useState(false);
   const [importText, setImportText] = useState('');
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
+
+  // Reference image comparison & PNG backfill state
+  const [uploadedRefs, setUploadedRefs] = useState<MossLayoutReferenceImage[]>([]);
+  const [activeRefId, setActiveRefId] = useState<string>(() => initialReference?.id || '');
+  const [refViewMode, setRefViewMode] = useState<'overlay' | 'side'>('overlay');
+  const [overlayVisible, setOverlayVisible] = useState(true);
+  const [overlayOpacity, setOverlayOpacity] = useState(55);
+  const [peekOriginal, setPeekOriginal] = useState(false);
+  const [syncSideHighlight, setSyncSideHighlight] = useState(true);
+  const [refNaturalSize, setRefNaturalSize] = useState<{ width: number; height: number } | null>(null);
+  const [stageDragOver, setStageDragOver] = useState(false);
+  const [importingRefFile, setImportingRefFile] = useState(false);
 
   // AI layout fill linkage state
   const [llmConfig, setLlmConfig] = useState<LlmConfig | null>(null);
@@ -203,6 +244,8 @@ export function MossLayoutModal({
 
   const stageRef = useRef<HTMLDivElement | null>(null);
   const dragRef = useRef<DragState | null>(null);
+  const refFileInputRef = useRef<HTMLInputElement | null>(null);
+  const createdBlobUrlsRef = useRef<string[]>([]);
   const aiUnsubRef = useRef<(() => void) | null>(null);
   const aiTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const draftRef = useRef<MossLayoutDraft>(draft);
@@ -212,23 +255,84 @@ export function MossLayoutModal({
   const autoBackfillRef = useRef<boolean>(autoBackfill);
   autoBackfillRef.current = autoBackfill;
 
+  const allReferences = useMemo<MossLayoutReferenceImage[]>(() => {
+    const out: MossLayoutReferenceImage[] = [];
+    const seenIds = new Set<string>();
+    const seenUrls = new Set<string>();
+    const pushUnique = (item: MossLayoutReferenceImage | null | undefined) => {
+      if (!item || !item.imageUrl) return;
+      if (seenIds.has(item.id) || seenUrls.has(item.imageUrl)) return;
+      seenIds.add(item.id);
+      seenUrls.add(item.imageUrl);
+      out.push(item);
+    };
+    pushUnique(initialReference);
+    uploadedRefs.forEach(pushUnique);
+    recentReferences.forEach(pushUnique);
+    return out;
+  }, [initialReference, uploadedRefs, recentReferences]);
+
+  const activeRef = useMemo(
+    () => (activeRefId ? allReferences.find((r) => r.id === activeRefId) || null : null),
+    [activeRefId, allReferences],
+  );
+
+  useEffect(() => {
+    setCustomWidthText(String(draft.width));
+    setCustomHeightText(String(draft.height));
+  }, [draft.width, draft.height]);
+
+  useEffect(() => {
+    setRefNaturalSize(null);
+    setPeekOriginal(false);
+  }, [activeRef?.imageUrl]);
+
   useBodyScrollLock(true);
 
   useEffect(() => {
+    const isTypingTarget = (target: EventTarget | null) => {
+      const el = target as HTMLElement | null;
+      if (!el) return false;
+      return (
+        el.tagName === 'INPUT'
+        || el.tagName === 'TEXTAREA'
+        || el.tagName === 'SELECT'
+        || el.isContentEditable
+      );
+    };
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.preventDefault();
         onClose();
+        return;
+      }
+      if (e.code === 'Space' && !e.repeat && activeRef && refViewMode === 'overlay' && !isTypingTarget(e.target)) {
+        e.preventDefault();
+        setPeekOriginal(true);
       }
     };
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (e.code === 'Space') {
+        setPeekOriginal(false);
+      }
+    };
+    const onBlur = () => setPeekOriginal(false);
     window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [onClose]);
+    window.addEventListener('keyup', onKeyUp);
+    window.addEventListener('blur', onBlur);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keyup', onKeyUp);
+      window.removeEventListener('blur', onBlur);
+    };
+  }, [onClose, activeRef, refViewMode]);
 
   useEffect(() => {
     return () => {
       aiUnsubRef.current?.();
       aiUnsubRef.current = null;
+      createdBlobUrlsRef.current.forEach((url) => URL.revokeObjectURL(url));
+      createdBlobUrlsRef.current = [];
     };
   }, []);
 
@@ -299,6 +403,14 @@ export function MossLayoutModal({
 
   const applyPreset = (id: string) => {
     setPresetId(id);
+    if (id === '__empty__') {
+      setDraft(buildBlankMossLayoutDraft(draft.width, draft.height, { triggerPrefix: defaultTrigger }));
+      setLockCoordinates(false);
+      setSelectedIdx(0);
+      setError('');
+      setNotice(`已切换为空白画布（${draft.width}×${draft.height}），可自由设定尺寸并添加画框或交给 AI 规划`);
+      return;
+    }
     if (id === '__blank4__') {
       setDraft(buildBlankFourPanelDraft(draft.width, draft.height));
     } else {
@@ -309,10 +421,126 @@ export function MossLayoutModal({
     setNotice('');
   };
 
-  const changeCanvasSize = (nextW: number, nextH: number) => {
-    setDraft((old) => fitMossLayoutToCanvas(old, snap16(nextW, 832), snap16(nextH, 1248)));
+  const changeCanvasSize = useCallback((nextW: number, nextH: number) => {
+    const clampedW = Math.min(4096, snap16(nextW, 832));
+    const clampedH = Math.min(4096, snap16(nextH, 1248));
+    setDraft((old) => fitMossLayoutToCanvas(old, clampedW, clampedH));
+    setCustomWidthText(String(clampedW));
+    setCustomHeightText(String(clampedH));
     setError('');
-  };
+  }, []);
+
+  const commitCustomSize = useCallback(
+    (rawW = customWidthText, rawH = customHeightText) => {
+      const parsedW = Number(rawW);
+      const parsedH = Number(rawH);
+      const nextW = Number.isFinite(parsedW) && parsedW > 0 ? parsedW : draft.width;
+      const nextH = Number.isFinite(parsedH) && parsedH > 0 ? parsedH : draft.height;
+      changeCanvasSize(nextW, nextH);
+    },
+    [customWidthText, customHeightText, draft.width, draft.height, changeCanvasSize],
+  );
+
+  const applyReferencePromptToDraft = useCallback(
+    (ref: MossLayoutReferenceImage, silent = false) => {
+      if (!ref.prompt) {
+        if (!silent) setError('该参照图未携带可解析的 MOSS 坐标提示词');
+        return false;
+      }
+      const targetW = snap16(ref.width || refNaturalSize?.width || draftRef.current.width, 832);
+      const targetH = snap16(ref.height || refNaturalSize?.height || draftRef.current.height, 1248);
+      const parsed = parseMossLayoutPrompt(ref.prompt, targetW, targetH);
+      if (!parsed.ok || !parsed.draft) {
+        if (!silent) setError(parsed.error || '参照图中的提示词不是有效的 MOSS 坐标 JSON');
+        return false;
+      }
+      const nextDraft = parsed.outOfBounds
+        ? fitMossLayoutToCanvas(parsed.draft, targetW, targetH)
+        : parsed.draft;
+      setDraft(nextDraft);
+      setPresetId('');
+      setSelectedIdx(0);
+      setError('');
+      if (!silent) {
+        setNotice(`已从「${ref.label}」回填 ${nextDraft.items.length} 个画框与提示词（${nextDraft.width}×${nextDraft.height}）`);
+      }
+      return true;
+    },
+    [refNaturalSize],
+  );
+
+  const handleImportReferenceFile = useCallback(
+    async (file: File) => {
+      if (!file.type.startsWith('image/') && !/\.(png|jpe?g|webp)$/i.test(file.name)) {
+        setError('请拖入或选择 PNG / WebP / JPG 图片文件');
+        return;
+      }
+      setImportingRefFile(true);
+      setError('');
+      try {
+        const blobUrl = URL.createObjectURL(file);
+        createdBlobUrlsRef.current.push(blobUrl);
+
+        let extractedPrompt = '';
+        let extractedW: number | undefined;
+        let extractedH: number | undefined;
+        let extractedSeed: number | null = null;
+
+        const isPng = file.type === 'image/png' || /\.png$/i.test(file.name);
+        if (isPng && file.size <= MAX_IMAGE) {
+          try {
+            const bytes = new Uint8Array(await file.arrayBuffer());
+            const extracted = await extractPng(bytes, { allowParametersOnly: true });
+            const moss = extractMossLayoutFromExtractedPng(extracted);
+            if (moss.found) extractedPrompt = moss.prompt;
+            extractedW = moss.width;
+            extractedH = moss.height;
+            extractedSeed = moss.seed ?? null;
+          } catch {
+            // Non-ComfyUI PNG or unreadable chunks: still load as reference image
+          }
+        }
+
+        const refItem: MossLayoutReferenceImage = {
+          id: `upload:${Date.now()}:${file.name}`,
+          label: file.name,
+          imageUrl: blobUrl,
+          ...(extractedPrompt ? { prompt: extractedPrompt } : {}),
+          ...(extractedW ? { width: extractedW } : {}),
+          ...(extractedH ? { height: extractedH } : {}),
+          ...(extractedSeed !== null ? { seed: extractedSeed } : {}),
+          source: 'upload',
+        };
+        setUploadedRefs((prev) => [refItem, ...prev]);
+        setActiveRefId(refItem.id);
+        setOverlayVisible(true);
+
+        if (extractedPrompt) {
+          const targetW = snap16(extractedW || draftRef.current.width, 832);
+          const targetH = snap16(extractedH || draftRef.current.height, 1248);
+          const parsed = parseMossLayoutPrompt(extractedPrompt, targetW, targetH);
+          if (parsed.ok && parsed.draft) {
+            const nextDraft = parsed.outOfBounds
+              ? fitMossLayoutToCanvas(parsed.draft, targetW, targetH)
+              : parsed.draft;
+            setDraft(nextDraft);
+            setPresetId('');
+            setSelectedIdx(0);
+            setNotice(`已导入「${file.name}」为对照原图，并自动回填 ${nextDraft.items.length} 个坐标框与提示词（${nextDraft.width}×${nextDraft.height}）`);
+          } else {
+            setNotice(`已载入「${file.name}」为对照原图（内嵌坐标解析失败，可手动微调）`);
+          }
+        } else {
+          setNotice(`已载入「${file.name}」为对照原图（未检出内嵌 MOSS 坐标，仅铺底对照）`);
+        }
+      } catch (cause) {
+        setError(`导入对照图失败：${apiMessage(cause)}`);
+      } finally {
+        setImportingRefFile(false);
+      }
+    },
+    [],
+  );
 
   const updateItem = useCallback((idx: number, patch: Partial<MossLayoutItem>) => {
     setDraft((old) => ({
@@ -363,14 +591,16 @@ export function MossLayoutModal({
   };
 
   const removeItem = (idx: number) => {
-    if (draft.items.length <= 1) {
-      setError('至少需要保留 1 个排版区块');
-      return;
-    }
-    setDraft((old) => ({
-      ...old,
-      items: old.items.filter((_, i) => i !== idx),
-    }));
+    setDraft((old) => {
+      const nextItems = old.items.filter((_, i) => i !== idx);
+      if (nextItems.length === 0) {
+        setLockCoordinates(false);
+      }
+      return {
+        ...old,
+        items: nextItems,
+      };
+    });
     setSelectedIdx((i) => Math.max(0, i >= idx ? i - 1 : i));
     setError('');
   };
@@ -585,7 +815,7 @@ export function MossLayoutModal({
     aiUnsubRef.current?.();
     aiUnsubRef.current = null;
 
-    const draftSnapshot = buildMossLayoutDraftSnapshotForLlm(draft, lockCoordinates);
+    const draftSnapshot = buildMossLayoutDraftSnapshotForLlm(draft, lockCoordinates && draft.items.length > 0);
     const mergedSnapshot: Record<string, unknown> = {
       ...paramsSnapshot,
       width: draft.width,
@@ -701,11 +931,24 @@ export function MossLayoutModal({
 
   const stageAspect = draft.width / Math.max(1, draft.height);
   const stageMaxWidth = draft.height > draft.width ? `${Math.round(440 * stageAspect)}px` : '100%';
+  const isSideBySide = Boolean(activeRef && refViewMode === 'side');
+  const showOverlayRef = Boolean(activeRef && refViewMode === 'overlay' && (overlayVisible || peekOriginal));
+  const refKnownW = refNaturalSize?.width || activeRef?.width || 0;
+  const refKnownH = refNaturalSize?.height || activeRef?.height || 0;
+  const refRatioMismatch = Boolean(
+    activeRef
+      && refKnownW > 0
+      && refKnownH > 0
+      && Math.abs(refKnownW / refKnownH - draft.width / Math.max(1, draft.height)) > 0.02,
+  );
+  const refAspect = refKnownW > 0 && refKnownH > 0 ? refKnownW / refKnownH : stageAspect;
+  const refMaxWidth = refAspect < 1 ? `${Math.round(440 * refAspect)}px` : '100%';
 
   const modalNode = (
     <div className={modalStyles.backdrop} role="presentation" onClick={onClose}>
       <section
         className={modalStyles.dialog}
+        data-side-by-side={isSideBySide}
         role="dialog"
         aria-modal="true"
         aria-label="MOSS 可视化坐标排版编辑器"
@@ -733,7 +976,7 @@ export function MossLayoutModal({
             </p>
           )}
 
-          {/* Template presets + quick canvas sizes */}
+          {/* Template presets + quick/custom canvas sizes */}
           <div className={modalStyles.topControls}>
             <div className={modalStyles.chipRow}>
               {MOSS_LAYOUT_PRESETS.map((p) => (
@@ -758,6 +1001,16 @@ export function MossLayoutModal({
                 <Grid2x2 size={12} aria-hidden />
                 四格起步框架
               </button>
+              <button
+                type="button"
+                className={modalStyles.chipBtn}
+                data-active={presetId === '__empty__' || draft.items.length === 0}
+                onClick={() => applyPreset('__empty__')}
+                title="清空画布内全部画框，自由自定义尺寸后从零排版或交给 AI 规划"
+              >
+                <SquareDashed size={12} aria-hidden />
+                空白画布
+              </button>
             </div>
             <div className={modalStyles.chipRowBetween}>
               <div className={modalStyles.chipRow}>
@@ -773,26 +1026,310 @@ export function MossLayoutModal({
                   </button>
                 ))}
               </div>
-              <span className="muted small">
-                画布 {draft.width}×{draft.height}（须为 16 倍数）
-              </span>
+              <div className={modalStyles.sizeEditor} aria-label="自定义画布尺寸">
+                <span className="muted small">画布</span>
+                <input
+                  type="number"
+                  className={modalStyles.sizeInput}
+                  aria-label="自定义画布宽度"
+                  min={256}
+                  max={4096}
+                  step={16}
+                  value={customWidthText}
+                  onChange={(e) => setCustomWidthText(e.target.value)}
+                  onBlur={() => commitCustomSize()}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      commitCustomSize();
+                    }
+                  }}
+                />
+                <button
+                  type="button"
+                  className={modalStyles.sizeSwapBtn}
+                  title="交换画布宽高（横竖切换）"
+                  aria-label="交换画布宽高"
+                  onClick={() => changeCanvasSize(draft.height, draft.width)}
+                >
+                  <ArrowLeftRight size={13} aria-hidden />
+                </button>
+                <input
+                  type="number"
+                  className={modalStyles.sizeInput}
+                  aria-label="自定义画布高度"
+                  min={256}
+                  max={4096}
+                  step={16}
+                  value={customHeightText}
+                  onChange={(e) => setCustomHeightText(e.target.value)}
+                  onBlur={() => commitCustomSize()}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      commitCustomSize();
+                    }
+                  }}
+                />
+                <span className="muted small" title="MOSS 要求宽高须为 16 的倍数，失焦或回车自动对齐">
+                  ×16
+                </span>
+              </div>
             </div>
           </div>
 
-          {/* Left visual canvas (always visible) + Right inspector / AI box-fill tabs */}
-          <div className={modalStyles.mainGrid}>
-            {/* LEFT: Interactive visual stage */}
+          {/* Reference image bar: select recent output or import local PNG, switch overlay/side-by-side */}
+          <div className={modalStyles.refBar}>
+            <div className={modalStyles.refBarRow}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6, flex: 1, minWidth: 180 }}>
+                <ImageIcon size={14} className="muted" aria-hidden />
+                <select
+                  className={modalStyles.refSelect}
+                  aria-label="选择对照原图"
+                  value={activeRefId}
+                  onChange={(e) => {
+                    setActiveRefId(e.target.value);
+                    if (e.target.value) setOverlayVisible(true);
+                  }}
+                >
+                  <option value="">
+                    {allReferences.length > 0 ? '对照原图：未启用（选择最近生成或导入 PNG）' : '对照原图：未加载（可导入 PNG 自动提取坐标）'}
+                  </option>
+                  {allReferences.map((ref) => (
+                    <option key={ref.id} value={ref.id}>
+                      {ref.label}
+                      {ref.width && ref.height ? ` (${ref.width}×${ref.height})` : ''}
+                      {ref.prompt ? ' · 含坐标' : ''}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div className="actions" style={{ gap: 6 }}>
+                <input
+                  ref={refFileInputRef}
+                  type="file"
+                  accept="image/png,image/webp,image/jpeg"
+                  style={{ display: 'none' }}
+                  onChange={(e) => {
+                    const file = e.target.files?.[0];
+                    e.target.value = '';
+                    if (file) void handleImportReferenceFile(file);
+                  }}
+                />
+                <button
+                  type="button"
+                  className="button secondary small"
+                  disabled={importingRefFile}
+                  title="导入本地成图作为对照原图；若为 ComfyUI PNG 则自动提取 MOSS 坐标并回填"
+                  onClick={() => refFileInputRef.current?.click()}
+                >
+                  {importingRefFile ? (
+                    <Loader2 size={12} className={modalStyles.spin} aria-hidden />
+                  ) : (
+                    <Upload size={12} aria-hidden />
+                  )}
+                  导入原图 / PNG回填
+                </button>
+                {activeRef?.prompt && (
+                  <button
+                    type="button"
+                    className="button secondary small"
+                    title="将当前对照原图对应的 MOSS 坐标、提示词与画布尺寸回填到编辑器"
+                    onClick={() => applyReferencePromptToDraft(activeRef)}
+                  >
+                    <RotateCcw size={12} aria-hidden />
+                    回填此图坐标
+                  </button>
+                )}
+                {activeRef && (
+                  <button
+                    type="button"
+                    className="button ghost small"
+                    title="移除对照原图"
+                    onClick={() => setActiveRefId('')}
+                  >
+                    <X size={13} aria-hidden />
+                    关闭对照
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {activeRef && (
+              <div className={modalStyles.refBarRow}>
+                <div className={modalStyles.refModeTabs} role="group" aria-label="原图对照模式">
+                  <button
+                    type="button"
+                    className={modalStyles.refModeBtn}
+                    data-active={refViewMode === 'overlay'}
+                    onClick={() => setRefViewMode('overlay')}
+                  >
+                    <Layers size={12} aria-hidden />
+                    透写台叠加
+                  </button>
+                  <button
+                    type="button"
+                    className={modalStyles.refModeBtn}
+                    data-active={refViewMode === 'side'}
+                    onClick={() => setRefViewMode('side')}
+                  >
+                    <Columns2 size={12} aria-hidden />
+                    并排对照
+                  </button>
+                </div>
+
+                {refViewMode === 'overlay' ? (
+                  <div className="actions" style={{ gap: 8, flexWrap: 'wrap' }}>
+                    <button
+                      type="button"
+                      className="button secondary small"
+                      onClick={() => setOverlayVisible((v) => !v)}
+                    >
+                      {overlayVisible ? <Eye size={12} aria-hidden /> : <EyeOff size={12} aria-hidden />}
+                      {overlayVisible ? '隐藏底图' : '显示底图'}
+                    </button>
+                    <label className={modalStyles.refSliderWrap}>
+                      <span>透明度 {overlayOpacity}%</span>
+                      <input
+                        type="range"
+                        className={modalStyles.refSlider}
+                        min={10}
+                        max={100}
+                        step={5}
+                        value={overlayOpacity}
+                        disabled={!overlayVisible}
+                        onChange={(e) => setOverlayOpacity(Number(e.target.value))}
+                      />
+                    </label>
+                    <button
+                      type="button"
+                      className="button secondary small"
+                      title="按住此按钮或按住键盘空格键，临时隐藏全部画框查看纯净原图"
+                      onPointerDown={() => setPeekOriginal(true)}
+                      onPointerUp={() => setPeekOriginal(false)}
+                      onPointerLeave={() => setPeekOriginal(false)}
+                      onPointerCancel={() => setPeekOriginal(false)}
+                    >
+                      <Eye size={12} aria-hidden />
+                      按住看原图 (Space)
+                    </button>
+                  </div>
+                ) : (
+                  <label className={modalStyles.checkLabel}>
+                    <input
+                      type="checkbox"
+                      checked={syncSideHighlight}
+                      onChange={(e) => setSyncSideHighlight(e.target.checked)}
+                    />
+                    在原图同步标出当前选中区块位置
+                  </label>
+                )}
+              </div>
+            )}
+          </div>
+
+          {/* Visual stage (+ optional side-by-side original image) + Right inspector / AI tabs */}
+          <div className={modalStyles.mainGrid} data-side-by-side={isSideBySide}>
+            {isSideBySide && activeRef && (
+              <div className={modalStyles.refCompareCol} aria-label="对照原图面板">
+                <div className={modalStyles.stageWrap}>
+                  <div
+                    className={modalStyles.refCompareFrame}
+                    style={{
+                      aspectRatio: `${refKnownW || draft.width} / ${refKnownH || draft.height}`,
+                      maxWidth: refMaxWidth,
+                    }}
+                  >
+                    <img
+                      className={modalStyles.refCompareImg}
+                      src={activeRef.imageUrl}
+                      alt={activeRef.label}
+                      onLoad={(e) => {
+                        const img = e.currentTarget;
+                        if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+                          setRefNaturalSize({ width: img.naturalWidth, height: img.naturalHeight });
+                        }
+                      }}
+                    />
+                    {syncSideHighlight && selectedItem && (
+                      <div
+                        className={modalStyles.refCompareHighlight}
+                        style={{
+                          left: `${(selectedItem.bbox[0] / draft.width) * 100}%`,
+                          top: `${(selectedItem.bbox[1] / draft.height) * 100}%`,
+                          width: `${((selectedItem.bbox[2] - selectedItem.bbox[0]) / draft.width) * 100}%`,
+                          height: `${((selectedItem.bbox[3] - selectedItem.bbox[1]) / draft.height) * 100}%`,
+                        }}
+                      >
+                        <span className={modalStyles.refCompareHighlightTag}>#{safeIdx + 1}</span>
+                      </div>
+                    )}
+                    {refRatioMismatch && (
+                      <span className={modalStyles.stageRatioWarn}>
+                        原图 {refKnownW}×{refKnownH} 与当前画布比例不同
+                      </span>
+                    )}
+                  </div>
+                </div>
+                <span className="muted small" style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                  对照原图：{activeRef.label}
+                  {refKnownW > 0 && refKnownH > 0 ? ` · ${refKnownW}×${refKnownH}` : ''}
+                  {activeRef.seed != null ? ` · Seed ${activeRef.seed}` : ''}
+                </span>
+              </div>
+            )}
+
+            {/* Interactive visual stage */}
             <div className={modalStyles.stageCol}>
-              <div className={modalStyles.stageWrap}>
+              <div
+                className={modalStyles.stageWrap}
+                data-drag-over={stageDragOver}
+                onDragOver={(e) => {
+                  if (e.dataTransfer.types.includes('Files')) {
+                    e.preventDefault();
+                    setStageDragOver(true);
+                  }
+                }}
+                onDragLeave={() => setStageDragOver(false)}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  setStageDragOver(false);
+                  const file = e.dataTransfer.files?.[0];
+                  if (file) void handleImportReferenceFile(file);
+                }}
+              >
                 <div
                   ref={stageRef}
                   className={modalStyles.stage}
+                  data-has-ref={showOverlayRef}
+                  data-peek={peekOriginal}
                   style={{
                     aspectRatio: `${draft.width} / ${draft.height}`,
                     maxWidth: stageMaxWidth,
                   }}
                 >
+                  {showOverlayRef && activeRef && (
+                    <img
+                      className={modalStyles.stageRefImg}
+                      data-fit={refRatioMismatch ? 'contain' : 'fill'}
+                      src={activeRef.imageUrl}
+                      alt=""
+                      style={{ opacity: peekOriginal ? 1 : overlayOpacity / 100 }}
+                      onLoad={(e) => {
+                        const img = e.currentTarget;
+                        if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+                          setRefNaturalSize({ width: img.naturalWidth, height: img.naturalHeight });
+                        }
+                      }}
+                    />
+                  )}
                   <div className={modalStyles.crosshair} aria-hidden="true" />
+                  {draft.items.length === 0 && (
+                    <div className={modalStyles.stageEmptyHint}>
+                      <strong>空白画布（{draft.width}×{draft.height}）</strong>
+                      <span>点击下方「+ 角色 / + 分格 / + 文字」新增画框，或切到右侧「AI 按编号填词」自动规划布局</span>
+                    </div>
+                  )}
                   {draft.items.map((item, idx) => {
                     const [x1, y1, x2, y2] = item.bbox;
                     const left = `${(x1 / draft.width) * 100}%`;
@@ -865,6 +1402,11 @@ export function MossLayoutModal({
                       </div>
                     );
                   })}
+                  {showOverlayRef && refRatioMismatch && !peekOriginal && (
+                    <span className={modalStyles.stageRatioWarn}>
+                      底图 {refKnownW}×{refKnownH} 与画布比例不同
+                    </span>
+                  )}
                 </div>
               </div>
 
@@ -887,7 +1429,7 @@ export function MossLayoutModal({
               </div>
 
               <p className="muted small" style={{ margin: 0 }}>
-                拖动方框移动位置，拖动四角白点缩放（方向键微调，Shift 步进 16px）；导出时自动换算为 MOSS 官方中心坐标{' '}
+                拖动方框移动位置，拖动四角白点缩放（方向键微调，Shift 步进 16px；可将本地 PNG 拖入画布自动回填坐标）；导出时自动换算为 MOSS 官方中心坐标{' '}
                 <code>abs_centralized / yxyx</code>。
               </p>
             </div>
@@ -981,22 +1523,44 @@ export function MossLayoutModal({
                   </div>
 
                   {/* Item selector pills */}
-                  <div className={modalStyles.chipRow}>
-                    {draft.items.map((it, idx) => (
-                      <button
-                        type="button"
-                        key={idx}
-                        className={modalStyles.chipBtn}
-                        data-active={idx === safeIdx}
-                        onClick={() => setSelectedIdx(idx)}
-                      >
-                        #{idx + 1}{' '}
-                        {it.label === 'text'
-                          ? `字:${(it.text || '').replace(/\s+/g, ' ').slice(0, 6)}`
-                          : MOSS_LABEL_SHORT[it.label]}
-                      </button>
-                    ))}
-                  </div>
+                  {draft.items.length > 0 ? (
+                    <div className={modalStyles.chipRow}>
+                      {draft.items.map((it, idx) => (
+                        <button
+                          type="button"
+                          key={idx}
+                          className={modalStyles.chipBtn}
+                          data-active={idx === safeIdx}
+                          onClick={() => setSelectedIdx(idx)}
+                        >
+                          #{idx + 1}{' '}
+                          {it.label === 'text'
+                            ? `字:${(it.text || '').replace(/\s+/g, ' ').slice(0, 6)}`
+                            : MOSS_LABEL_SHORT[it.label]}
+                        </button>
+                      ))}
+                    </div>
+                  ) : (
+                    <div className={modalStyles.panelCard}>
+                      <span className="muted small">
+                        当前画布暂无排版区块，请先添加画框或切换到「AI 按编号填词联动」让 AI 自动规划布局。
+                      </span>
+                      <div className="actions" style={{ gap: 6 }}>
+                        <button type="button" className="button secondary small" onClick={() => addItem('character')}>
+                          <Plus size={12} aria-hidden />
+                          添加角色框
+                        </button>
+                        <button type="button" className="button secondary small" onClick={() => addItem('object')}>
+                          <Plus size={12} aria-hidden />
+                          添加分格/物体框
+                        </button>
+                        <button type="button" className="button secondary small" onClick={() => addItem('text')}>
+                          <Plus size={12} aria-hidden />
+                          添加文字框
+                        </button>
+                      </div>
+                    </div>
+                  )}
 
                   {selectedItem && (
                     <div className={modalStyles.panelCard}>
@@ -1200,11 +1764,18 @@ export function MossLayoutModal({
                     <label className={modalStyles.checkLabel}>
                       <input
                         type="checkbox"
-                        checked={lockCoordinates}
+                        checked={lockCoordinates && draft.items.length > 0}
+                        disabled={draft.items.length === 0}
                         onChange={(e) => setLockCoordinates(e.target.checked)}
                       />
-                      {lockCoordinates ? <Lock size={13} aria-hidden /> : <Unlock size={13} aria-hidden />}
-                      锁定当前画框坐标与数量（按 #1~#{draft.items.length} 填词）
+                      {lockCoordinates && draft.items.length > 0 ? (
+                        <Lock size={13} aria-hidden />
+                      ) : (
+                        <Unlock size={13} aria-hidden />
+                      )}
+                      {draft.items.length > 0
+                        ? `锁定当前画框坐标与数量（按 #1~#${draft.items.length} 填词）`
+                        : '空白画布：将由 AI 自动规划画框坐标与数量'}
                     </label>
                     <label className={modalStyles.checkLabel}>
                       <input
@@ -1220,15 +1791,17 @@ export function MossLayoutModal({
                   <div className={modalStyles.field}>
                     <div className={modalStyles.chipRowBetween}>
                       <label htmlFor="moss-ai-input">描述整体画面与各编号画框内容</label>
-                      <button
-                        type="button"
-                        className="button secondary small"
-                        onClick={handleInsertNumberedTemplate}
-                        title="按当前画布的 #1..#N 编号生成填词模板"
-                      >
-                        <ListPlus size={13} aria-hidden />
-                        插入 #1~#{draft.items.length} 模板
-                      </button>
+                      {draft.items.length > 0 && (
+                        <button
+                          type="button"
+                          className="button secondary small"
+                          onClick={handleInsertNumberedTemplate}
+                          title="按当前画布的 #1..#N 编号生成填词模板"
+                        >
+                          <ListPlus size={13} aria-hidden />
+                          插入 #1~#{draft.items.length} 模板
+                        </button>
+                      )}
                     </div>
 
                     <div className={modalStyles.aiBoxChips}>
