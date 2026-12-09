@@ -62,8 +62,8 @@ EVENT_CATALOG: tuple[dict[str, Any], ...] = (
         "key": "cleanup_failed",
         "priority": "P0",
         "default": True,
-        "label": "实例清理反复失败 / 疑似泄漏运行时",
-        "description": "远端释放多次未确认（cleanup_pending），或检测到云端仍有活跃分配但本地无对应租约。",
+        "label": "实例清理反复失败 / 未纳管与泄漏运行时",
+        "description": "远端释放多次未确认（cleanup_pending），或检测到云端存在未纳管、项目外并行或历史残留的活跃运行时。",
     },
     {
         "key": "account_fatal",
@@ -1283,6 +1283,25 @@ def notify_cleanup_failed(
     )
 
 
+def _format_untracked_runtime_summary(
+    untracked_runtimes: Sequence[Mapping[str, Any]] | None,
+    *,
+    unlisted_count: int = 0,
+) -> str | None:
+    parts: list[str] = []
+    for item in untracked_runtimes or ():
+        if not isinstance(item, Mapping):
+            continue
+        spec = str(item.get("spec_label") or "未知规格").strip() or "未知规格"
+        origin_label = "历史孤儿" if item.get("origin") == "historical_orphan" else "项目外"
+        ep = str(item.get("endpoint") or "").strip()
+        ep_tail = f" · …{ep[-6:]}" if len(ep) > 6 else (f" · {ep}" if ep else "")
+        parts.append(f"{spec}（{origin_label}{ep_tail}）")
+    if unlisted_count > 0:
+        parts.append(f"另有 {unlisted_count} 台未在隧道列表（可能为网页版 Colab）")
+    return "、".join(parts) if parts else None
+
+
 def notify_leaked_runtime_in_tx(
     session,
     owner_id: str,
@@ -1290,26 +1309,57 @@ def notify_leaked_runtime_in_tx(
     account_id: str,
     account_label: str | None,
     assignments: int,
+    managed_count: int = 0,
+    untracked_count: int | None = None,
+    unlisted_count: int = 0,
+    kind: str | None = None,
+    untracked_runtimes: Sequence[Mapping[str, Any]] | None = None,
     balance: float | None = None,
     rate_hourly: float | None = None,
     now: float | None = None,
 ) -> dict[str, Any] | None:
+    effective_managed = max(0, int(managed_count or 0))
+    effective_untracked = max(
+        1,
+        int(untracked_count) if untracked_count is not None else max(1, int(assignments) - effective_managed),
+    )
+    effective_kind = kind or ("idle_untracked" if effective_managed == 0 else "external_parallel")
+
+    if effective_kind == "historical_orphan":
+        title = "检测到本项目历史残留的 Colab 孤儿实例"
+        advice = "存在本项目已结束租约但云端仍在计费的残留实例，请立即登录 Colab 检查并断开"
+        dedupe_key = f"leaked_runtime:{account_id}:orphan:{effective_untracked}"
+    elif effective_kind == "external_parallel":
+        title = "检测到项目外并行的 Colab 运行时"
+        advice = "该账号除本项目受管实例外还有未纳管运行时，其 CU 消耗会一并计入账号余额与熔断阈值，请确认或前往 Colab 断开"
+        dedupe_key = f"leaked_runtime:{account_id}:{effective_untracked}"
+    else:
+        title = "检测到疑似泄漏的 Colab 运行时"
+        advice = "可能存在残留 Colab 运行时正在计费，请立即登录 Colab 检查并断开"
+        dedupe_key = f"leaked_runtime:{account_id}:{effective_untracked}"
+
     lines: list[tuple[str, Any]] = [
         ("账号", account_label or account_id),
-        ("云端活跃分配", f"{assignments} 台（本地无对应活跃任务或租约）"),
+        (
+            "实例对照",
+            f"云端 {assignments} 台 · 本项目 {effective_managed} 台 · 未纳管 {effective_untracked} 台",
+        ),
     ]
+    detail_text = _format_untracked_runtime_summary(untracked_runtimes, unlisted_count=max(0, int(unlisted_count or 0)))
+    if detail_text:
+        lines.append(("未纳管明细", detail_text))
     if balance is not None:
         lines.append(("当前余额", f"{balance:g} CU"))
     if rate_hourly is not None:
         lines.append(("当前消耗速率", f"{rate_hourly:g} CU/小时"))
-    lines.append(("建议", "可能存在残留 Colab 运行时正在计费，请立即登录 Colab 检查并断开"))
+    lines.append(("建议", advice))
     return enqueue_in_tx(
         session,
         owner_id,
         "cleanup_failed",
-        "检测到疑似泄漏的 Colab 运行时",
+        title,
         lines,
-        dedupe_key=f"leaked_runtime:{account_id}",
+        dedupe_key=dedupe_key,
         cooldown_seconds=1800,
         link_url=_site_link("compute"),
         link_label="查看算力监控",

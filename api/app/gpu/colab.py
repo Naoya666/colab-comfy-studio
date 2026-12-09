@@ -663,6 +663,61 @@ class GoogleColabProvider:
             for r in rows
         ]
 
+    def list_runtime_inventory(self) -> list[dict]:
+        """Return safe per-runtime metadata (never proxy/connection secrets) for orphan reconciliation."""
+        if self._is_cli_tunnel():
+            out: list[dict] = []
+            for a in self._tunnel_assignments():
+                endpoint = a.get("endpoint")
+                if not isinstance(endpoint, str) or not endpoint:
+                    continue
+                spec = self._assignment_spec(a)
+                if spec is None:
+                    variant_num = a.get("variant")
+                    variant = (
+                        "VARIANT_GPU"
+                        if variant_num in (1, "GPU", "VARIANT_GPU")
+                        else ("VARIANT_TPU" if variant_num in (2, "TPU", "VARIANT_TPU") else "VARIANT_CPU")
+                    )
+                    accelerator = str(a.get("accelerator") or "NONE").upper()
+                    shape_num = a.get("machineShape")
+                    shape = "SHAPE_HIGHMEM" if shape_num in (1, "HIGH_RAM", "HIGHMEM", "SHAPE_HIGHMEM") else "SHAPE_STANDARD"
+                    if accelerator in _HIGH_MEM_ONLY_ACCELERATORS:
+                        shape = "SHAPE_STANDARD"
+                    if any(k in a for k in ("variant", "accelerator", "machineShape")):
+                        spec = {"variant": variant, "accelerator": accelerator, "shape": shape}
+                nbh = a.get("nbh")
+                out.append(
+                    {
+                        "endpoint": endpoint,
+                        "runtime_name": f"runtimes/{endpoint}",
+                        "nbh": nbh if isinstance(nbh, str) and nbh else None,
+                        "runtime_spec": spec,
+                        "source": "colab_tunnel",
+                    }
+                )
+            return out
+        rows = self._json(self._request("GET", "/v1beta/runtimes")).get("runtimes", [])
+        out = []
+        for r in rows:
+            if not isinstance(r, dict):
+                continue
+            name = r.get("name")
+            if not isinstance(name, str) or not name:
+                continue
+            runtime_id = name.split("/", 1)[1] if name.startswith("runtimes/") else name
+            spec = r.get("runtimeSpec") if isinstance(r.get("runtimeSpec"), dict) else None
+            out.append(
+                {
+                    "endpoint": runtime_id,
+                    "runtime_name": name,
+                    "nbh": None,
+                    "runtime_spec": spec,
+                    "source": "colab_rest",
+                }
+            )
+        return out
+
     def _lease(self, runtime_id, request_id=None, job_id=None):
         for lease in self.store.list("leases", self.owner_id):
             if (

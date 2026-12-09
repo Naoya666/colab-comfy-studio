@@ -12,7 +12,7 @@ import {
   X,
   Zap,
 } from 'lucide-react';
-import { apiMessage, queryCcuBalance, type ComputeSpec, type GpuSettings, type GpuUsage, type RecoveryPlan } from '../lib/gpu-api';
+import { apiMessage, queryCcuBalance, type CcuAnomaly, type ComputeSpec, type GpuSettings, type GpuUsage, type RecoveryPlan } from '../lib/gpu-api';
 import type { ComputeSubTab } from '../lib/route-state';
 import { CuDynamicRatesCard } from '../components/CuDynamicRatesCard';
 import { CuGuardSettings } from '../components/CuGuardSettings';
@@ -94,6 +94,22 @@ function CcuAccountBalanceList({ usage, error }: { usage: GpuUsage | null; error
       )}
     </div>
   );
+}
+
+function anomalyHeadline(items: CcuAnomaly[]): string {
+  if (items.some(item => item.kind === 'historical_orphan' || (item.historical_orphan_count ?? 0) > 0)) {
+    return '检测到未纳管 Colab 运行时（含项目历史残留孤儿）';
+  }
+  if (items.every(item => item.kind === 'external_parallel')) {
+    return '检测到项目外并行的 Colab 运行时';
+  }
+  return '检测到未纳管 / 空转 Colab 运行时';
+}
+
+function shortEndpoint(endpoint?: string | null): string {
+  const raw = String(endpoint || '').trim();
+  if (!raw) return '';
+  return raw.length > 6 ? `…${raw.slice(-6)}` : raw;
 }
 
 export function ComputePage({
@@ -315,9 +331,59 @@ export function ComputePage({
             </div>
           )}
           {unresolved.length > 0 && (
-            <p className={styles.cuWarning} role="status">
-              检测到空转机器 · {unresolved.map(item => `${item.alias || item.account_id}（${shown(item.assignments)} 台）`).join('、')}
-            </p>
+            <div
+              className={`${unresolved.some(item => item.kind === 'historical_orphan') ? 'status error' : styles.cuWarning} ${styles.anomalyAlertBox}`}
+              role="alert"
+            >
+              <div className={styles.anomalyAlertHead}>
+                <span>{anomalyHeadline(unresolved)}</span>
+              </div>
+              <div className={styles.anomalyItemList}>
+                {unresolved.map((item) => {
+                  const totalRemote = Number(item.assignments ?? 0);
+                  const managed = Number(item.managed_count ?? 0);
+                  const untracked = Number(item.untracked_count ?? Math.max(0, totalRemote - managed));
+                  const runtimes = item.untracked_runtimes || [];
+                  const unlisted = Number(item.unlisted_count ?? 0);
+                  return (
+                    <div key={item.account_id} className={styles.anomalyItemRow}>
+                      <span className={styles.anomalyItemSummary}>
+                        <strong>{item.alias || item.account_id}</strong>
+                        <span>
+                          云端 {shown(totalRemote)} 台 / 本项目 {shown(managed)} 台（未纳管 {shown(untracked)} 台）
+                        </span>
+                        {item.rate != null && item.rate > 0 && (
+                          <span>· {cuNumber(item.rate)} CU/h</span>
+                        )}
+                      </span>
+                      {(runtimes.length > 0 || unlisted > 0) && (
+                        <span className={styles.anomalySpecChips}>
+                          {runtimes.map((rt) => {
+                            const isOrphan = rt.origin === 'historical_orphan';
+                            const tail = shortEndpoint(rt.endpoint);
+                            return (
+                              <span
+                                key={`${item.account_id}:${rt.endpoint}`}
+                                className={styles.anomalyChip}
+                                data-origin={isOrphan ? 'historical_orphan' : 'external'}
+                              >
+                                {rt.spec_label || '未知规格'} · {isOrphan ? '历史孤儿' : '项目外'}
+                                {tail ? ` · ${tail}` : ''}
+                              </span>
+                            );
+                          })}
+                          {unlisted > 0 && (
+                            <span className={styles.anomalyChip} data-origin="external">
+                              另有 {unlisted} 台未在隧道列表（可能为网页版 Colab）
+                            </span>
+                          )}
+                        </span>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
           )}
           {balanceError && <p className="status error" role="alert">{balanceError}</p>}
           {error && <p className="status error" role="alert">{error}</p>}

@@ -41,11 +41,16 @@ def cu_balance(request: Request, user=Depends(current_user), st=Depends(get_stor
         raise APIError("CCU_SAMPLING_DISABLED", "当前环境未启用 Colab CU 余额查询", 409)
     repo = Repository(st)
     owner = user["id"]
-    ccu.sync_sessions(repo, owner, time.time())
-    snapshots = ccu.balance_snapshots(repo, owner)
+    now = time.time()
+    ccu.sync_sessions(repo, owner, now)
+    snapshots = ccu.balance_snapshots(repo, owner, now=now)
+    anomalies = ccu.reconcile_anomalies(repo, owner, snapshots, source="manual", now=now, notify=False)
     guard = CuGuardService(repo)
     guard.enforce(owner)
-    return ok({**ccu.summarize(snapshots), "snapshots": snapshots, "guard": guard.state(owner)}, request)
+    return ok(
+        {**ccu.summarize(snapshots), "snapshots": snapshots, "anomalies": anomalies, "guard": guard.state(owner)},
+        request,
+    )
 
 
 @router.get("/cu/guard")

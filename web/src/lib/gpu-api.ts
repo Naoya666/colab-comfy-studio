@@ -668,9 +668,37 @@ export interface CcuBalance {
   stale_balance?: number | null;
   total_balance: number | null;
   snapshots: Record<string, CcuSnapshot>;
+  anomalies?: CcuAnomaly[];
   guard: CuGuard;
 }
-export interface CcuAnomaly { account_id: string; alias?: string | null; assignments?: number | null; first_seen?: number | null; last_seen?: number | null; resolved_at?: number | null; }
+export interface UntrackedRuntimeDetail {
+  endpoint: string;
+  spec_label?: string | null;
+  variant?: string | null;
+  accelerator?: string | null;
+  shape?: string | null;
+  origin?: 'historical_orphan' | 'external' | string;
+  matched_lease_id?: string | null;
+  matched_instance_id?: string | null;
+}
+export interface CcuAnomaly {
+  account_id: string;
+  alias?: string | null;
+  assignments?: number | null;
+  managed_count?: number | null;
+  untracked_count?: number | null;
+  unlisted_count?: number | null;
+  historical_orphan_count?: number | null;
+  external_count?: number | null;
+  kind?: 'historical_orphan' | 'idle_untracked' | 'external_parallel' | string | null;
+  inventory_checked?: boolean;
+  untracked_runtimes?: UntrackedRuntimeDetail[];
+  balance?: number | null;
+  rate?: number | null;
+  first_seen?: number | null;
+  last_seen?: number | null;
+  resolved_at?: number | null;
+}
 export interface RecentNativeWorkflow {
   workflow_key?: string | null;
   workflow_title?: string | null;

@@ -35,7 +35,9 @@ log = logging.getLogger(__name__)
 ACTIVE_LEASE_STATES = frozenset(
     {"creating", "active", "busy", "idle", "cleanup_pending", "quarantined", "releasing"}
 )
+TRANSITIONAL_LEASE_STATES = frozenset({"creating", "releasing", "cleanup_pending"})
 TERMINAL_JOB_STATES = frozenset({"completed", "failed", "cancelled", "expired"})
+PRE_ALLOCATION_JOB_STATES = frozenset({"queued", "validating", "waiting_for_capacity"})
 UNALLOCATED_RECONCILIATION_MARKERS = frozenset(
     {"pre_post_unallocated", "explicit_provider_refusal", "exact_nbh_unassigned_and_absent"}
 )
@@ -43,6 +45,8 @@ ARCHIVE_UNALLOCATED_SETTING_KEY = "cu-unallocated-sessions-archived-v1"
 BALANCE_DROP_MIN_WINDOW_SECONDS = 900.0
 BALANCE_DROP_RATE_MULTIPLIER = 2.5
 BALANCE_DROP_ABS_BUFFER_CU = 5.0
+INVENTORY_AUDIT_INTERVAL_SECONDS = 300.0
+MAX_UNTRACKED_RUNTIME_DETAILS = 10
 
 
 def lease_has_confirmed_runtime(lease: dict | None) -> bool:
@@ -314,6 +318,51 @@ def sample_account_balance(repo, owner_id: str, account_id: str | None, *, timeo
 
 
 _DEFAULT_SAMPLE_ACCOUNT_BALANCE = sample_account_balance
+
+
+def _format_runtime_spec_label(spec: dict | None) -> str:
+    if not isinstance(spec, dict) or not spec:
+        return "未知规格"
+    variant = str(spec.get("variant") or "").strip().upper()
+    accel = str(spec.get("accelerator") or "NONE").strip().upper()
+    shape = str(spec.get("shape") or "SHAPE_STANDARD").strip().upper()
+    highmem = shape in {"SHAPE_HIGHMEM", "HIGH_RAM", "HIGHMEM"}
+    if variant == "VARIANT_CPU" or (accel in {"", "NONE"} and variant != "VARIANT_TPU"):
+        return "CPU HighMem" if highmem else "CPU"
+    if variant == "VARIANT_TPU":
+        return f"TPU {accel}" if accel and accel != "NONE" else "TPU"
+    base = accel if accel and accel != "NONE" else "GPU"
+    return f"{base} HighMem" if highmem else base
+
+
+def inspect_account_runtimes(repo, owner_id: str, account_id: str | None, *, timeout: float = 8.0) -> list[dict] | None:
+    """Best-effort read of live Colab runtime inventory for exact orphan/external reconciliation."""
+    if not account_id or not owner_id:
+        return None
+    from .colab import GoogleColabProvider
+
+    provider = None
+    try:
+        provider = GoogleColabProvider(repo, owner_id, account_id=account_id, timeout=timeout)
+        rows = provider.list_runtime_inventory()
+        return rows if isinstance(rows, list) else None
+    except Exception as exc:  # noqa: BLE001 - best-effort secondary inventory probe
+        log.warning(
+            "ccu runtime inventory probe failed for account %s: exc=%s code=%s",
+            str(account_id)[:8],
+            type(exc).__name__,
+            getattr(exc, "error_code", None),
+        )
+        return None
+    finally:
+        if provider is not None:
+            try:
+                provider.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+
+_DEFAULT_INSPECT_ACCOUNT_RUNTIMES = inspect_account_runtimes
 
 
 def active_lease_count(repo, owner_id: str, account_id: str | None, *, exclude_lease_id: str | None = None) -> int:
@@ -1052,25 +1101,322 @@ def sample_and_record(repo, owner, account, source, *, sampler=None, now=None):
             return snapshot
 
 
+def _extract_lease_identifiers(lease: dict) -> dict[str, Any]:
+    tunnel_endpoint = lease.get("tunnel_endpoint")
+    if not isinstance(tunnel_endpoint, str) or not tunnel_endpoint:
+        tunnel_endpoint = None
+    tunnel_nbh = lease.get("tunnel_nbh")
+    if not isinstance(tunnel_nbh, str) or not tunnel_nbh:
+        assign_params = lease.get("tunnel_assign_params")
+        tunnel_nbh = assign_params.get("nbh") if isinstance(assign_params, dict) and isinstance(assign_params.get("nbh"), str) and assign_params.get("nbh") else None
+    handle = lease.get("handle") if isinstance(lease.get("handle"), dict) else {}
+    runtime_name = handle.get("runtime_name") if isinstance(handle.get("runtime_name"), str) and handle.get("runtime_name") else None
+    runtime_id = lease.get("runtime_id") if isinstance(lease.get("runtime_id"), str) and lease.get("runtime_id") else None
+    if not runtime_id and isinstance(handle.get("runtime_id"), str) and handle.get("runtime_id"):
+        runtime_id = handle.get("runtime_id")
+    is_tunnel = bool(tunnel_endpoint or tunnel_nbh or lease.get("tunnel_assign_params"))
+    return {
+        "tunnel_endpoint": tunnel_endpoint,
+        "tunnel_nbh": tunnel_nbh,
+        "rest_runtime_name": None if is_tunnel else runtime_name,
+        "rest_runtime_id": None if is_tunnel else runtime_id,
+        "meta": {
+            "lease_id": lease.get("id"),
+            "instance_id": lease.get("instance_id"),
+            "job_id": lease.get("owner_job_id"),
+        },
+    }
+
+
+def _build_local_inventory(all_leases: list[dict], all_jobs: list[dict], account_id: str) -> dict[str, Any]:
+    active_leases: list[dict] = []
+    historical_leases: list[dict] = []
+    for lease in all_leases:
+        if lease.get("account_id") != account_id or lease.get("provider") == "mock":
+            continue
+        if lease.get("state") in ACTIVE_LEASE_STATES:
+            active_leases.append(lease)
+        else:
+            historical_leases.append(lease)
+
+    active_tunnel_endpoints: set[str] = set()
+    active_tunnel_nbhs: set[str] = set()
+    active_rest_names: set[str] = set()
+    active_rest_ids: set[str] = set()
+    lease_job_ids: set[str] = set()
+    lease_ids: set[str] = set()
+    lease_instance_ids: set[str] = set()
+    has_transitional_lease = False
+
+    for lease in active_leases:
+        if lease.get("id"):
+            lease_ids.add(str(lease["id"]))
+        if lease.get("owner_job_id"):
+            lease_job_ids.add(str(lease["owner_job_id"]))
+        if lease.get("instance_id"):
+            lease_instance_ids.add(str(lease["instance_id"]))
+        if lease.get("state") in TRANSITIONAL_LEASE_STATES or not lease_has_confirmed_runtime(lease):
+            has_transitional_lease = True
+        ids = _extract_lease_identifiers(lease)
+        if ids["tunnel_endpoint"]:
+            active_tunnel_endpoints.add(ids["tunnel_endpoint"])
+        if ids["tunnel_nbh"]:
+            active_tunnel_nbhs.add(ids["tunnel_nbh"])
+        if ids["rest_runtime_name"]:
+            active_rest_names.add(ids["rest_runtime_name"])
+        if ids["rest_runtime_id"]:
+            active_rest_ids.add(ids["rest_runtime_id"])
+
+    hist_tunnel_endpoints: dict[str, dict] = {}
+    hist_tunnel_nbhs: dict[str, dict] = {}
+    hist_rest_names: dict[str, dict] = {}
+    hist_rest_ids: dict[str, dict] = {}
+    for lease in historical_leases:
+        ids = _extract_lease_identifiers(lease)
+        meta = ids["meta"]
+        if ids["tunnel_endpoint"]:
+            hist_tunnel_endpoints[ids["tunnel_endpoint"]] = meta
+        if ids["tunnel_nbh"]:
+            hist_tunnel_nbhs[ids["tunnel_nbh"]] = meta
+        if ids["rest_runtime_name"]:
+            hist_rest_names[ids["rest_runtime_name"]] = meta
+        if ids["rest_runtime_id"]:
+            hist_rest_ids[ids["rest_runtime_id"]] = meta
+
+    active_jobs_all = 0
+    unleased_runtime_jobs = 0
+    for job in all_jobs:
+        if job.get("account_id") != account_id or job.get("provider") == "mock":
+            continue
+        state = job.get("state")
+        if state in TERMINAL_JOB_STATES:
+            continue
+        active_jobs_all += 1
+        if state in PRE_ALLOCATION_JOB_STATES:
+            continue
+        jid = str(job.get("id") or "")
+        jlid = str(job.get("lease_id") or "")
+        jiid = str(job.get("instance_id") or "")
+        if (jid and jid in lease_job_ids) or (jlid and jlid in lease_ids) or (jiid and jiid in lease_instance_ids):
+            continue
+        unleased_runtime_jobs += 1
+
+    return {
+        "active_leases_count": len(active_leases),
+        "active_jobs_count": active_jobs_all,
+        "unleased_runtime_jobs": unleased_runtime_jobs,
+        "managed_count": len(active_leases) + unleased_runtime_jobs,
+        "has_transitional_lease": has_transitional_lease or unleased_runtime_jobs > 0,
+        "active_tunnel_endpoints": active_tunnel_endpoints,
+        "active_tunnel_nbhs": active_tunnel_nbhs,
+        "active_rest_names": active_rest_names,
+        "active_rest_ids": active_rest_ids,
+        "hist_tunnel_endpoints": hist_tunnel_endpoints,
+        "hist_tunnel_nbhs": hist_tunnel_nbhs,
+        "hist_rest_names": hist_rest_names,
+        "hist_rest_ids": hist_rest_ids,
+    }
+
+
+def _reconcile_account_runtimes(
+    snapshot: dict[str, Any],
+    local_inv: dict[str, Any],
+    remote_items: list[dict] | None,
+) -> dict[str, Any]:
+    raw_assignments = int(snapshot.get("assignments") or 0)
+    managed_count = int(local_inv["managed_count"])
+
+    if remote_items is None:
+        untracked_count = max(0, raw_assignments - managed_count)
+        kind = None
+        if untracked_count > 0:
+            kind = "idle_untracked" if managed_count == 0 else "external_parallel"
+        return {
+            "effective_assignments": raw_assignments,
+            "managed_count": managed_count,
+            "untracked_count": untracked_count,
+            "unlisted_count": untracked_count,
+            "historical_orphan_count": 0,
+            "external_count": untracked_count,
+            "kind": kind,
+            "inventory_checked": False,
+            "untracked_runtimes": [],
+        }
+
+    seen_keys: set[str] = set()
+    matched_active_count = 0
+    untracked_runtimes: list[dict[str, Any]] = []
+
+    for row in remote_items:
+        if not isinstance(row, dict):
+            continue
+        endpoint = row.get("endpoint")
+        runtime_name = row.get("runtime_name") or row.get("name")
+        if (not isinstance(endpoint, str) or not endpoint) and isinstance(runtime_name, str) and runtime_name:
+            endpoint = runtime_name.split("/", 1)[1] if runtime_name.startswith("runtimes/") else runtime_name
+        if not isinstance(endpoint, str) or not endpoint:
+            continue
+        if not isinstance(runtime_name, str) or not runtime_name:
+            runtime_name = f"runtimes/{endpoint}"
+        dedupe_id = f"{runtime_name}:{endpoint}"
+        if dedupe_id in seen_keys:
+            continue
+        seen_keys.add(dedupe_id)
+
+        nbh = row.get("nbh") if isinstance(row.get("nbh"), str) and row.get("nbh") else None
+        source = str(row.get("source") or "").strip().lower()
+        spec = row.get("runtime_spec") if isinstance(row.get("runtime_spec"), dict) else (
+            row.get("runtimeSpec") if isinstance(row.get("runtimeSpec"), dict) else None
+        )
+
+        if source == "colab_tunnel":
+            is_active = (
+                endpoint in local_inv["active_tunnel_endpoints"]
+                or (nbh is not None and nbh in local_inv["active_tunnel_nbhs"])
+            )
+            hist_match = (
+                local_inv["hist_tunnel_endpoints"].get(endpoint)
+                or (local_inv["hist_tunnel_nbhs"].get(nbh) if nbh else None)
+            )
+        elif source == "colab_rest":
+            is_active = (
+                runtime_name in local_inv["active_rest_names"]
+                or endpoint in local_inv["active_rest_ids"]
+            )
+            hist_match = (
+                local_inv["hist_rest_names"].get(runtime_name)
+                or local_inv["hist_rest_ids"].get(endpoint)
+            )
+        else:
+            is_active = (
+                endpoint in local_inv["active_tunnel_endpoints"]
+                or endpoint in local_inv["active_rest_ids"]
+                or runtime_name in local_inv["active_rest_names"]
+                or (nbh is not None and nbh in local_inv["active_tunnel_nbhs"])
+            )
+            hist_match = (
+                local_inv["hist_tunnel_endpoints"].get(endpoint)
+                or local_inv["hist_rest_ids"].get(endpoint)
+                or local_inv["hist_rest_names"].get(runtime_name)
+                or (local_inv["hist_tunnel_nbhs"].get(nbh) if nbh else None)
+            )
+
+        if is_active:
+            matched_active_count += 1
+            continue
+
+        origin = "historical_orphan" if hist_match else "external"
+        spec_label = row.get("spec_label") if isinstance(row.get("spec_label"), str) and row.get("spec_label") else _format_runtime_spec_label(spec)
+        detail: dict[str, Any] = {
+            "endpoint": endpoint,
+            "spec_label": spec_label,
+            "origin": origin,
+        }
+        if isinstance(spec, dict):
+            if spec.get("variant"):
+                detail["variant"] = spec.get("variant")
+            if spec.get("accelerator"):
+                detail["accelerator"] = spec.get("accelerator")
+            if spec.get("shape"):
+                detail["shape"] = spec.get("shape")
+        if hist_match:
+            if hist_match.get("lease_id"):
+                detail["matched_lease_id"] = hist_match["lease_id"]
+            if hist_match.get("instance_id"):
+                detail["matched_instance_id"] = hist_match["instance_id"]
+        untracked_runtimes.append(detail)
+
+    untracked_runtimes.sort(
+        key=lambda item: (
+            0 if item.get("origin") == "historical_orphan" else 1,
+            1 if item.get("variant") == "VARIANT_CPU" or item.get("spec_label", "").startswith("CPU") else 0,
+            str(item.get("endpoint") or ""),
+        )
+    )
+    unmatched_managed = max(0, managed_count - matched_active_count)
+    unlisted_remote = max(0, raw_assignments - len(seen_keys))
+    unlisted_count = max(0, unlisted_remote - unmatched_managed)
+    historical_orphan_count = sum(1 for item in untracked_runtimes if item.get("origin") == "historical_orphan")
+    external_count = sum(1 for item in untracked_runtimes if item.get("origin") != "historical_orphan") + unlisted_count
+    untracked_count = len(untracked_runtimes) + unlisted_count
+    effective_assignments = max(raw_assignments, len(seen_keys))
+
+    kind = None
+    if untracked_count > 0:
+        if historical_orphan_count > 0:
+            kind = "historical_orphan"
+        elif managed_count == 0:
+            kind = "idle_untracked"
+        else:
+            kind = "external_parallel"
+
+    return {
+        "effective_assignments": effective_assignments,
+        "managed_count": managed_count,
+        "untracked_count": untracked_count,
+        "unlisted_count": unlisted_count,
+        "historical_orphan_count": historical_orphan_count,
+        "external_count": external_count,
+        "kind": kind,
+        "inventory_checked": True,
+        "untracked_runtimes": untracked_runtimes[:MAX_UNTRACKED_RUNTIME_DETAILS],
+    }
+
+
 def _detect(snapshots: dict[str, dict], previous: list[dict], now: float) -> list[dict]:
-    """An assignment with no job behind it is a leaked runtime, i.e. money on fire."""
-    known = {item.get("account_id"): item for item in previous if isinstance(item, dict)}
+    """Detect untracked Colab runtimes (idle leaks, historical orphans, and parallel external runtimes)."""
+    active_known: dict[str, dict] = {}
+    resolved_history: list[dict] = []
+    for item in previous:
+        if not isinstance(item, dict) or not item.get("account_id"):
+            continue
+        if item.get("resolved_at") is None:
+            active_known[str(item["account_id"])] = item
+        else:
+            resolved_history.append(item)
+
     anomalies: list[dict] = []
     for account_id, snapshot in snapshots.items():
-        assignments = snapshot.get("assignments") or 0
-        leaked = (
-            assignments > 0
-            and not snapshot.get("active_jobs")
-            and not snapshot.get("active_leases")
-        )
-        if not leaked:
+        recon = snapshot.get("reconciliation") if isinstance(snapshot.get("reconciliation"), dict) else None
+        if recon is not None:
+            assignments = int(recon.get("effective_assignments") or 0)
+            managed_count = int(recon.get("managed_count") or 0)
+            untracked_count = int(recon.get("untracked_count") or 0)
+            unlisted_count = int(recon.get("unlisted_count") or 0)
+            historical_orphan_count = int(recon.get("historical_orphan_count") or 0)
+            external_count = int(recon.get("external_count") or 0)
+            kind = recon.get("kind")
+            inventory_checked = bool(recon.get("inventory_checked"))
+            untracked_runtimes = list(recon.get("untracked_runtimes") or [])
+        else:
+            assignments = int(snapshot.get("assignments") or 0)
+            active_leases = int(snapshot.get("active_leases") or 0)
+            active_jobs = int(snapshot.get("active_jobs") or 0)
+            managed_count = active_leases if active_leases > 0 else active_jobs
+            untracked_count = max(0, assignments - managed_count)
+            unlisted_count = untracked_count
+            historical_orphan_count = 0
+            external_count = untracked_count
+            kind = ("idle_untracked" if managed_count == 0 else "external_parallel") if untracked_count > 0 else None
+            inventory_checked = False
+            untracked_runtimes = []
+
+        if untracked_count <= 0:
             continue
-        previous_item = known.get(account_id) or {}
+        previous_item = active_known.get(account_id) or {}
         anomalies.append(
             {
                 "account_id": account_id,
                 "alias": snapshot.get("alias"),
                 "assignments": assignments,
+                "managed_count": managed_count,
+                "untracked_count": untracked_count,
+                "unlisted_count": unlisted_count,
+                "historical_orphan_count": historical_orphan_count,
+                "external_count": external_count,
+                "kind": kind or ("idle_untracked" if managed_count == 0 else "external_parallel"),
+                "inventory_checked": inventory_checked,
+                "untracked_runtimes": untracked_runtimes,
                 "balance": snapshot.get("balance"),
                 "rate": snapshot.get("rate_hourly"),
                 "first_seen": previous_item.get("first_seen") or now,
@@ -1079,12 +1425,122 @@ def _detect(snapshots: dict[str, dict], previous: list[dict], now: float) -> lis
             }
         )
     active_accounts = {item["account_id"] for item in anomalies}
-    for account_id, previous_item in known.items():
-        if account_id in active_accounts or previous_item.get("resolved_at"):
+    for account_id, previous_item in active_known.items():
+        if account_id in active_accounts:
             continue
-        anomalies.append({**previous_item, "resolved_at": now})
-    anomalies.sort(key=lambda item: item.get("last_seen") or 0, reverse=True)
-    return anomalies[:20]
+        resolved_history.append({**previous_item, "resolved_at": now})
+    combined = anomalies + resolved_history
+    combined.sort(key=lambda item: item.get("last_seen") or 0, reverse=True)
+    return combined[:20]
+
+
+def reconcile_anomalies(
+    repo,
+    owner_id: str,
+    values: dict[str, dict],
+    *,
+    source: str = "tick",
+    now: float | None = None,
+    sampler=None,
+    runtime_inspector=None,
+    notify: bool = True,
+) -> list[dict]:
+    """Run two-stage untracked runtime reconciliation outside DB lock, persist anomalies, and optionally alert."""
+    moment = time.time() if now is None else float(now)
+    all_leases = repo.list("leases", owner_id)
+    all_jobs = repo.list("jobs", owner_id)
+
+    with repo.store.db_lock(), repo.store.Session() as session:
+        stored = setting(session, f"cu-anomalies:{owner_id}")
+    prev_items = stored.get("items", []) if isinstance(stored.get("items"), list) else []
+    prev_active_accounts = {
+        str(item["account_id"])
+        for item in prev_items
+        if isinstance(item, dict) and item.get("account_id") and item.get("resolved_at") is None
+    }
+    raw_checked = stored.get("inventory_checked_at")
+    checked_at: dict[str, float] = (
+        {str(k): float(v) for k, v in raw_checked.items() if isinstance(v, (int, float))}
+        if isinstance(raw_checked, dict)
+        else {}
+    )
+
+    custom_inspector = runtime_inspector is not None or inspect_account_runtimes is not _DEFAULT_INSPECT_ACCOUNT_RUNTIMES
+    inspector_fn = runtime_inspector or inspect_account_runtimes
+    allow_live_inspect = custom_inspector or (sampler is None and sampling_enabled())
+
+    for account_id, snapshot in values.items():
+        local_inv = _build_local_inventory(all_leases, all_jobs, account_id)
+        snapshot["active_jobs"] = local_inv["active_jobs_count"]
+        snapshot["active_leases"] = local_inv["active_leases_count"]
+        snapshot["managed_count"] = local_inv["managed_count"]
+
+        raw_assignments = int(snapshot.get("assignments") or 0)
+        last_checked = float(checked_at.get(account_id) or 0.0)
+        should_inspect = False
+        if allow_live_inspect and raw_assignments > 0:
+            if custom_inspector or has_colab_credential(repo, owner_id, account_id):
+                if (
+                    raw_assignments > local_inv["managed_count"]
+                    or account_id in prev_active_accounts
+                    or source == "manual"
+                    or local_inv["has_transitional_lease"]
+                    or (moment - last_checked) >= INVENTORY_AUDIT_INTERVAL_SECONDS
+                ):
+                    should_inspect = True
+
+        remote_items = None
+        if should_inspect:
+            try:
+                remote_items = inspector_fn(repo, owner_id, account_id)
+            except Exception:  # noqa: BLE001
+                remote_items = None
+            if isinstance(remote_items, list):
+                checked_at[account_id] = moment
+            else:
+                remote_items = None
+
+        recon = _reconcile_account_runtimes(snapshot, local_inv, remote_items)
+        snapshot["untracked_count"] = recon["untracked_count"]
+        snapshot["reconciliation"] = recon
+
+    with transaction(repo, owner_id) as session:
+        key = f"cu-anomalies:{owner_id}"
+        fresh_stored = setting(session, key)
+        fresh_prev = fresh_stored.get("items", []) if isinstance(fresh_stored.get("items"), list) else []
+        anomalies = _detect(values, fresh_prev, moment)
+        # Keep inventory_checked_at bounded to currently monitored/active accounts.
+        active_checked = {
+            k: v for k, v in checked_at.items() if k in values
+        }
+        setting(session, key, {"items": anomalies, "inventory_checked_at": active_checked}, owner_id)
+        if notify:
+            from app import telegram_notify
+
+            for item in anomalies:
+                if item.get("resolved_at") is None and float(item.get("last_seen") or 0) - float(item.get("first_seen") or 0) >= 120.0:
+                    telegram_notify.notify_leaked_runtime_in_tx(
+                        session,
+                        owner_id,
+                        account_id=str(item.get("account_id") or ""),
+                        account_label=item.get("alias"),
+                        assignments=int(item.get("assignments") or 1),
+                        managed_count=int(item.get("managed_count") or 0),
+                        untracked_count=int(item.get("untracked_count") or item.get("assignments") or 1),
+                        unlisted_count=int(item.get("unlisted_count") or 0),
+                        kind=item.get("kind"),
+                        untracked_runtimes=item.get("untracked_runtimes") or (),
+                        balance=item.get("balance"),
+                        rate_hourly=item.get("rate"),
+                        now=moment,
+                    )
+        if source == "tick":
+            rows = _segments(session, owner_id, states=("open", "reconciling"))
+            _seal(session, rows, moment)
+            for row in rows:
+                if row.state == "open" and (row.data.get("elapsed_minutes") is None or row.account_id not in values or values[row.account_id].get("error")):
+                    _refresh(session, row, moment)
+    return anomalies
 
 
 def balance_snapshots(repo, owner_id, *, sampler=None, source="manual", now=None):
@@ -1125,36 +1581,20 @@ def sync_sessions(repo, owner, now):
             open_instance_session(repo, job, lease, job.get("started_epoch") or instance.get("allocation_requested_at") or now)
 
 
-def tick_ccu(repo, owner_id, *, sampler=None, now=None):
+def tick_ccu(repo, owner_id, *, sampler=None, runtime_inspector=None, now=None):
     moment = time.time() if now is None else now
     sync_sessions(repo, owner_id, moment)
     values = balance_snapshots(repo, owner_id, sampler=sampler, source="tick", now=now)
-    for key, snapshot in values.items():
-        snapshot["active_jobs"] = active_job_count(repo, owner_id, key)
-        snapshot["active_leases"] = active_lease_count(repo, owner_id, key)
-    with transaction(repo, owner_id) as session:
-        key = f"cu-anomalies:{owner_id}"
-        anomalies = _detect(values, setting(session, key).get("items", []), moment)
-        setting(session, key, {"items": anomalies}, owner_id)
-        from app import telegram_notify
-
-        for item in anomalies:
-            if item.get("resolved_at") is None and float(item.get("last_seen") or 0) - float(item.get("first_seen") or 0) >= 120.0:
-                telegram_notify.notify_leaked_runtime_in_tx(
-                    session,
-                    owner_id,
-                    account_id=str(item.get("account_id") or ""),
-                    account_label=item.get("alias"),
-                    assignments=int(item.get("assignments") or 1),
-                    balance=item.get("balance"),
-                    rate_hourly=item.get("rate"),
-                    now=moment,
-                )
-        rows = _segments(session, owner_id, states=("open", "reconciling"))
-        _seal(session, rows, moment)
-        for row in rows:
-            if row.state == "open" and (row.data.get("elapsed_minutes") is None or row.account_id not in values or values[row.account_id].get("error")):
-                _refresh(session, row, moment)
+    anomalies = reconcile_anomalies(
+        repo,
+        owner_id,
+        values,
+        source="tick",
+        now=moment,
+        sampler=sampler,
+        runtime_inspector=runtime_inspector,
+        notify=True,
+    )
     if sampling_enabled() and sampler is None:
         try:
             from .native_outputs import sync_native_drive_daily_images

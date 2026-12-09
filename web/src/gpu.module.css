@@ -3871,6 +3871,57 @@
   gap: 8px 12px;
   flex-wrap: wrap;
 }
+.anomalyAlertBox {
+  display: grid;
+  gap: 6px;
+}
+.anomalyAlertHead {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-weight: 600;
+}
+.anomalyItemList {
+  display: grid;
+  gap: 6px;
+}
+.anomalyItemRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 12px;
+  flex-wrap: wrap;
+  font-size: 0.86rem;
+}
+.anomalyItemSummary {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.anomalySpecChips {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.anomalyChip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid currentColor;
+  font-size: 0.76rem;
+  line-height: 1.4;
+  font-variant-numeric: tabular-nums;
+}
+.anomalyChip[data-origin="historical_orphan"] {
+  background: var(--danger-bg, rgba(220, 38, 38, 0.12));
+  color: var(--danger, #dc2626);
+  border-color: var(--danger-line, rgba(220, 38, 38, 0.35));
+}
 .computeSubBar {
   width: 100%;
   max-width: 640px;

@@ -1641,3 +1641,407 @@ def test_sample_account_balance_does_not_retry_auth_or_rate_limit(tmp_path, monk
     assert rl_res["error_code"] == "colab_rate_limited"
     assert rl_calls["count"] == 1
     assert sleeps == []
+
+
+def _telegram_texts(repo) -> list[str]:
+    from app.db import TelegramNotificationRow
+
+    with repo.store.Session() as session:
+        rows = session.query(TelegramNotificationRow).all()
+        return [str((row.data or {}).get("text") or "") for row in rows]
+
+
+def _enable_p0_telegram(repo):
+    from app import telegram_notify
+
+    telegram_notify.save_config(
+        repo.store,
+        OWNER,
+        {
+            "enabled": True,
+            "bot_token": "123456789:ABCDEFghijkLMNOPqrstUVWXYZ123456789",
+            "chat_id": "987654321",
+        },
+    )
+
+
+def test_tick_ccu_detects_parallel_external_runtime_and_alerts_p0(tmp_path):
+    from app import telegram_notify
+
+    repo = make_repo(tmp_path, "parallel_external.db")
+    _enable_p0_telegram(repo)
+    repo.create(
+        "accounts",
+        OWNER,
+        {"account_id": "acc-1", "alias": "主力号", "enabled": True, "provider": "colab"},
+        record_id="acc-1",
+    )
+    repo.create(
+        "jobs",
+        OWNER,
+        {"id": "job-1", "account_id": "acc-1", "provider": "colab", "state": "running", "lease_id": "lease-1"},
+        record_id="job-1",
+    )
+    repo.create(
+        "leases",
+        OWNER,
+        {
+            "id": "lease-1",
+            "account_id": "acc-1",
+            "provider": "colab",
+            "state": "active",
+            "owner_job_id": "job-1",
+            "instance_id": "inst-1",
+            "tunnel_endpoint": "m-s-managed111",
+            "tunnel_nbh": "nbh-managed111",
+            "handle": {"runtime_name": "runtimes/rt-1", "ready": True},
+        },
+        record_id="lease-1",
+    )
+
+    sampler = lambda *args, **kwargs: {"balance": 80.0, "rate": 6.5, "assignments": 2, "at": 100.0}  # noqa: E731
+    inspector = lambda *args, **kwargs: [  # noqa: E731
+        {
+            "endpoint": "m-s-managed111",
+            "runtime_name": "runtimes/m-s-managed111",
+            "nbh": "nbh-managed111",
+            "runtime_spec": {"variant": "VARIANT_GPU", "accelerator": "T4", "shape": "SHAPE_STANDARD"},
+            "source": "colab_tunnel",
+        },
+        {
+            "endpoint": "m-s-external999",
+            "runtime_name": "runtimes/m-s-external999",
+            "nbh": "nbh-ext999",
+            "runtime_spec": {"variant": "VARIANT_GPU", "accelerator": "L4", "shape": "SHAPE_STANDARD"},
+            "source": "colab_tunnel",
+        },
+    ]
+
+    first = ccu.tick_ccu(repo, OWNER, sampler=sampler, runtime_inspector=inspector, now=1000.0)
+    assert len(first["anomalies"]) == 1
+    item = first["anomalies"][0]
+    assert item["account_id"] == "acc-1"
+    assert item["assignments"] == 2
+    assert item["managed_count"] == 1
+    assert item["untracked_count"] == 1
+    assert item["external_count"] == 1
+    assert item["historical_orphan_count"] == 0
+    assert item["kind"] == "external_parallel"
+    assert item["inventory_checked"] is True
+    assert len(item["untracked_runtimes"]) == 1
+    assert item["untracked_runtimes"][0]["endpoint"] == "m-s-external999"
+    assert item["untracked_runtimes"][0]["spec_label"] == "L4"
+    assert item["untracked_runtimes"][0]["origin"] == "external"
+    # Not yet >= 120s debounce
+    assert telegram_notify.list_recent_deliveries(repo.store, OWNER) == []
+
+    # After 120s persistence, P0 Telegram notification is enqueued with rich breakdown
+    ccu.tick_ccu(repo, OWNER, sampler=sampler, runtime_inspector=inspector, now=1120.0)
+    deliveries = telegram_notify.list_recent_deliveries(repo.store, OWNER)
+    assert len(deliveries) == 1
+    note = deliveries[0]
+    assert note["priority"] == "P0"
+    assert note["event_key"] == "cleanup_failed"
+    assert "项目外并行" in note["title"]
+    texts = _telegram_texts(repo)
+    assert len(texts) == 1
+    assert "云端 2 台 · 本项目 1 台 · 未纳管 1 台" in texts[0]
+    assert "L4（项目外 · …nal999）" in texts[0]
+
+
+def test_tick_ccu_identifies_historical_orphan_vs_external_runtime(tmp_path):
+    from app import telegram_notify
+
+    repo = make_repo(tmp_path, "historical_orphan.db")
+    _enable_p0_telegram(repo)
+    repo.create(
+        "accounts",
+        OWNER,
+        {"account_id": "acc-1", "alias": "主力号", "enabled": True, "provider": "colab"},
+        record_id="acc-1",
+    )
+    repo.create(
+        "leases",
+        OWNER,
+        {
+            "id": "lease-live",
+            "account_id": "acc-1",
+            "provider": "colab",
+            "state": "active",
+            "instance_id": "inst-live",
+            "tunnel_endpoint": "m-s-live001",
+            "tunnel_nbh": "nbh-live001",
+            "handle": {"runtime_name": "runtimes/rt-live", "ready": True},
+        },
+        record_id="lease-live",
+    )
+    repo.create(
+        "leases",
+        OWNER,
+        {
+            "id": "lease-old",
+            "account_id": "acc-1",
+            "provider": "colab",
+            "state": "deleted",
+            "instance_id": "inst-old",
+            "tunnel_endpoint": "m-s-orphan777",
+            "tunnel_nbh": "nbh-orphan777",
+            "handle": {"runtime_name": "runtimes/rt-old", "ready": True},
+        },
+        record_id="lease-old",
+    )
+
+    sampler = lambda *args, **kwargs: {"balance": 50.0, "rate": 15.0, "assignments": 2, "at": 100.0}  # noqa: E731
+    inspector = lambda *args, **kwargs: [  # noqa: E731
+        {
+            "endpoint": "m-s-live001",
+            "runtime_name": "runtimes/m-s-live001",
+            "nbh": "nbh-live001",
+            "runtime_spec": {"variant": "VARIANT_GPU", "accelerator": "T4", "shape": "SHAPE_STANDARD"},
+            "source": "colab_tunnel",
+        },
+        {
+            "endpoint": "m-s-orphan777",
+            "runtime_name": "runtimes/m-s-orphan777",
+            "nbh": "nbh-orphan777",
+            "runtime_spec": {"variant": "VARIANT_GPU", "accelerator": "A100", "shape": "SHAPE_STANDARD"},
+            "source": "colab_tunnel",
+        },
+    ]
+
+    ccu.tick_ccu(repo, OWNER, sampler=sampler, runtime_inspector=inspector, now=2000.0)
+    res = ccu.tick_ccu(repo, OWNER, sampler=sampler, runtime_inspector=inspector, now=2130.0)
+    anomaly = res["anomalies"][0]
+    assert anomaly["kind"] == "historical_orphan"
+    assert anomaly["historical_orphan_count"] == 1
+    assert anomaly["external_count"] == 0
+    rt = anomaly["untracked_runtimes"][0]
+    assert rt["origin"] == "historical_orphan"
+    assert rt["spec_label"] == "A100"
+    assert rt["matched_lease_id"] == "lease-old"
+    assert rt["matched_instance_id"] == "inst-old"
+
+    deliveries = telegram_notify.list_recent_deliveries(repo.store, OWNER)
+    assert len(deliveries) == 1
+    assert deliveries[0]["priority"] == "P0"
+    assert "历史残留" in deliveries[0]["title"]
+    texts = _telegram_texts(repo)
+    assert len(texts) == 1
+    assert "A100（历史孤儿 · …han777）" in texts[0]
+
+
+def test_tick_ccu_catches_one_to_one_doppelganger_and_respects_creating_nbh(tmp_path):
+    repo = make_repo(tmp_path, "doppelganger.db")
+    repo.create(
+        "accounts",
+        OWNER,
+        {"account_id": "acc-1", "alias": "算力号", "enabled": True, "provider": "colab"},
+        record_id="acc-1",
+    )
+    repo.create(
+        "leases",
+        OWNER,
+        {
+            "id": "lease-creating",
+            "account_id": "acc-1",
+            "provider": "colab",
+            "state": "creating",
+            "tunnel_nbh": "nbh-ours-123",
+            "handle": {"runtime_name": "runtimes/rt-creating", "ready": False},
+        },
+        record_id="lease-creating",
+    )
+
+    sampler = lambda *args, **kwargs: {"balance": 60.0, "rate": 2.0, "assignments": 1, "at": 100.0}  # noqa: E731
+
+    # Case 1: remote assignment has OUR nbh before local tunnel_endpoint is persisted -> NO false positive
+    same_nbh = ccu.tick_ccu(
+        repo,
+        OWNER,
+        sampler=sampler,
+        runtime_inspector=lambda *a, **kw: [
+            {
+                "endpoint": "m-s-new001",
+                "runtime_name": "runtimes/m-s-new001",
+                "nbh": "nbh-ours-123",
+                "runtime_spec": {"variant": "VARIANT_GPU", "accelerator": "T4", "shape": "SHAPE_HIGHMEM"},
+                "source": "colab_tunnel",
+            }
+        ],
+        now=3000.0,
+    )
+    assert same_nbh["anomalies"] == []
+
+    # Case 2: remote assignment is a DIFFERENT runtime even though counts are 1 == 1 -> CAUGHT!
+    doppel = ccu.tick_ccu(
+        repo,
+        OWNER,
+        sampler=sampler,
+        runtime_inspector=lambda *a, **kw: [
+            {
+                "endpoint": "m-s-stranger888",
+                "runtime_name": "runtimes/m-s-stranger888",
+                "nbh": "nbh-other-999",
+                "runtime_spec": {"variant": "VARIANT_GPU", "accelerator": "T4", "shape": "SHAPE_HIGHMEM"},
+                "source": "colab_tunnel",
+            }
+        ],
+        now=3060.0,
+    )
+    assert len(doppel["anomalies"]) == 1
+    assert doppel["anomalies"][0]["untracked_count"] == 1
+    assert doppel["anomalies"][0]["untracked_runtimes"][0]["endpoint"] == "m-s-stranger888"
+    assert doppel["anomalies"][0]["untracked_runtimes"][0]["spec_label"] == "T4 HighMem"
+
+
+def test_tick_ccu_queued_jobs_do_not_mask_untracked_runtime_and_unlisted_fallback(tmp_path):
+    repo = make_repo(tmp_path, "queued_and_unlisted.db")
+    repo.create(
+        "accounts",
+        OWNER,
+        {"account_id": "acc-1", "alias": "排队号", "enabled": True, "provider": "colab"},
+        record_id="acc-1",
+    )
+    repo.create(
+        "jobs",
+        OWNER,
+        {"id": "job-q", "account_id": "acc-1", "provider": "colab", "state": "waiting_for_capacity"},
+        record_id="job-q",
+    )
+    repo.create(
+        "jobs",
+        OWNER,
+        {"id": "job-q2", "account_id": "acc-1", "provider": "colab", "state": "queued"},
+        record_id="job-q2",
+    )
+
+    # Cloud has 1 assignment (not even in tunnel list, e.g. web Colab notebook)
+    res = ccu.tick_ccu(
+        repo,
+        OWNER,
+        sampler=lambda *a, **kw: {"balance": 30.0, "rate": 1.2, "assignments": 1, "at": 10.0},
+        runtime_inspector=lambda *a, **kw: [],
+        now=4000.0,
+    )
+    assert len(res["anomalies"]) == 1
+    anomaly = res["anomalies"][0]
+    assert anomaly["managed_count"] == 0
+    assert anomaly["untracked_count"] == 1
+    assert anomaly["unlisted_count"] == 1
+    assert anomaly["kind"] == "idle_untracked"
+
+
+def test_tick_ccu_resolved_anomaly_resets_first_seen_and_respects_audit_interval(tmp_path):
+    from app import telegram_notify
+
+    repo = make_repo(tmp_path, "reset_and_audit.db")
+    _enable_p0_telegram(repo)
+    repo.create(
+        "accounts",
+        OWNER,
+        {"account_id": "acc-1", "alias": "复发号", "enabled": True, "provider": "colab"},
+        record_id="acc-1",
+    )
+    repo.create(
+        "leases",
+        OWNER,
+        {
+            "id": "lease-ok",
+            "account_id": "acc-1",
+            "provider": "colab",
+            "state": "active",
+            "tunnel_endpoint": "m-s-ok1",
+            "tunnel_nbh": "nbh-ok1",
+            "handle": {"runtime_name": "runtimes/rt-ok", "ready": True},
+        },
+        record_id="lease-ok",
+    )
+
+    probe_calls = {"count": 0}
+    state_ref = {"assignments": 0, "remote": []}
+
+    def sampler(*args, **kwargs):
+        return {"balance": 40.0, "rate": 1.0 if state_ref["assignments"] else 0.0, "assignments": state_ref["assignments"], "at": 10.0}
+
+    def inspector(*args, **kwargs):
+        probe_calls["count"] += 1
+        return list(state_ref["remote"])
+
+    # Idle account (assignments=0) triggers ZERO remote inventory probes
+    ccu.tick_ccu(repo, OWNER, sampler=sampler, runtime_inspector=inspector, now=1000.0)
+    assert probe_calls["count"] == 0
+
+    # Normal 1==1 confirmed lease: probes once on first audit, skips within 300s interval, probes again after 300s
+    state_ref["assignments"] = 1
+    state_ref["remote"] = [{"endpoint": "m-s-ok1", "nbh": "nbh-ok1", "source": "colab_tunnel"}]
+    ccu.tick_ccu(repo, OWNER, sampler=sampler, runtime_inspector=inspector, now=1060.0)
+    assert probe_calls["count"] == 1
+    ccu.tick_ccu(repo, OWNER, sampler=sampler, runtime_inspector=inspector, now=1120.0)
+    assert probe_calls["count"] == 1
+    ccu.tick_ccu(repo, OWNER, sampler=sampler, runtime_inspector=inspector, now=1365.0)
+    assert probe_calls["count"] == 2
+
+    # First external anomaly at t=2000, resolved at t=2060
+    state_ref["assignments"] = 2
+    state_ref["remote"] = [
+        {"endpoint": "m-s-ok1", "nbh": "nbh-ok1", "source": "colab_tunnel"},
+        {"endpoint": "m-s-ext1", "nbh": "nbh-ext1", "source": "colab_tunnel"},
+    ]
+    r1 = ccu.tick_ccu(repo, OWNER, sampler=sampler, runtime_inspector=inspector, now=2000.0)
+    assert r1["anomalies"][0]["first_seen"] == 2000.0
+
+    state_ref["assignments"] = 1
+    state_ref["remote"] = [{"endpoint": "m-s-ok1", "nbh": "nbh-ok1", "source": "colab_tunnel"}]
+    r2 = ccu.tick_ccu(repo, OWNER, sampler=sampler, runtime_inspector=inspector, now=2060.0)
+    assert r2["anomalies"][0]["resolved_at"] == 2060.0
+
+    # New anomaly much later at t=5000 must start fresh first_seen=5000 (not 2000) and NOT bypass 120s debounce
+    state_ref["assignments"] = 2
+    state_ref["remote"] = [
+        {"endpoint": "m-s-ok1", "nbh": "nbh-ok1", "source": "colab_tunnel"},
+        {"endpoint": "m-s-ext2", "nbh": "nbh-ext2", "source": "colab_tunnel"},
+    ]
+    r3 = ccu.tick_ccu(repo, OWNER, sampler=sampler, runtime_inspector=inspector, now=5000.0)
+    active_items = [a for a in r3["anomalies"] if a.get("resolved_at") is None]
+    assert len(active_items) == 1
+    assert active_items[0]["first_seen"] == 5000.0
+    assert telegram_notify.list_recent_deliveries(repo.store, OWNER) == []
+
+
+def test_colab_list_runtime_inventory_redacts_proxy_secrets(tmp_path, monkeypatch):
+    from app.gpu.colab import GoogleColabProvider
+
+    repo = make_repo(tmp_path, "inventory_redact.db")
+    provider = GoogleColabProvider(repo, OWNER, account_id="acc-1")
+    try:
+        monkeypatch.setattr(provider, "_is_cli_tunnel", lambda lease=None: True)
+        monkeypatch.setattr(
+            provider,
+            "_tunnel_assignments",
+            lambda: [
+                {
+                    "endpoint": "m-s-secret-ep",
+                    "nbh": "nbh-xyz",
+                    "variant": 1,
+                    "accelerator": "L4",
+                    "machineShape": 0,
+                    "runtimeProxyInfo": {
+                        "url": "https://secret-proxy.example.com",
+                        "token": "super-secret-proxy-token",
+                    },
+                }
+            ],
+        )
+        inv = provider.list_runtime_inventory()
+        assert len(inv) == 1
+        assert inv[0]["endpoint"] == "m-s-secret-ep"
+        assert inv[0]["nbh"] == "nbh-xyz"
+        assert inv[0]["runtime_spec"] == {
+            "variant": "VARIANT_GPU",
+            "accelerator": "L4",
+            "shape": "SHAPE_STANDARD",
+        }
+        assert "runtimeProxyInfo" not in inv[0]
+        assert "super-secret-proxy-token" not in str(inv[0])
+    finally:
+        provider.close()
