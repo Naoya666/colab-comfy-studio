@@ -71,7 +71,6 @@ export interface LlmBackfillPayload {
 
 export interface LlmPromptAssistantDrawerProps {
   open: boolean;
-  projectId: string | null;
   workflow: GpuWorkflow | null;
   paramsSnapshot: Record<string, unknown>;
   currentPrompt: string;
@@ -89,7 +88,6 @@ export interface LlmPromptAssistantDrawerProps {
 
 export function LlmPromptAssistantDrawer({
   open,
-  projectId,
   workflow,
   paramsSnapshot,
   currentPrompt,
@@ -134,7 +132,6 @@ export function LlmPromptAssistantDrawer({
   // History tab
   const [historyItems, setHistoryItems] = useState<LlmGeneration[]>([]);
   const [historyLoading, setHistoryLoading] = useState(false);
-  const [historyAllProjects, setHistoryAllProjects] = useState(false);
   const [historySearch, setHistorySearch] = useState('');
 
   const unsubRef = useRef<(() => void) | null>(null);
@@ -180,7 +177,6 @@ export function LlmPromptAssistantDrawer({
     let alive = true;
     dryRunLlmPreset({
       preset_id: selectedPresetId,
-      project_id: projectId,
       workflow_id: workflow?.id || null,
       params_snapshot: paramsSnapshot,
       current_prompt: currentPrompt,
@@ -195,7 +191,7 @@ export function LlmPromptAssistantDrawer({
     return () => {
       alive = false;
     };
-  }, [open, selectedPresetId, projectId, workflow?.id]);
+  }, [open, selectedPresetId, workflow?.id]);
 
   // Attach initialAsset when opened via 「发给提示词助手」
   useEffect(() => {
@@ -231,7 +227,6 @@ export function LlmPromptAssistantDrawer({
     setHistoryLoading(true);
     try {
       const res = await listLlmGenerations({
-        project_id: historyAllProjects ? null : projectId,
         q: historySearch.trim() || null,
         limit: 60,
       });
@@ -241,7 +236,7 @@ export function LlmPromptAssistantDrawer({
     } finally {
       setHistoryLoading(false);
     }
-  }, [historyAllProjects, projectId, historySearch]);
+  }, [historySearch]);
 
   useEffect(() => {
     if (open && tab === 'history') {
@@ -455,7 +450,6 @@ export function LlmPromptAssistantDrawer({
     try {
       const res = await startLlmGeneration(
         {
-          project_id: projectId,
           workflow_id: workflow?.id || null,
           params_snapshot: paramsSnapshot,
           preset_id: selectedPresetId,
@@ -1101,14 +1095,6 @@ export function LlmPromptAssistantDrawer({
                   placeholder="搜索历史输入、提示词或模型…"
                   onChange={(e) => setHistorySearch(e.target.value)}
                 />
-                <label style={{ display: 'flex', alignItems: 'center', gap: 5, fontSize: 12.5 }}>
-                  <input
-                    type="checkbox"
-                    checked={historyAllProjects}
-                    onChange={(e) => setHistoryAllProjects(e.target.checked)}
-                  />
-                  查看全部项目
-                </label>
               </div>
 
               {historyLoading ? (
@@ -1179,7 +1165,6 @@ export function LlmPromptAssistantDrawer({
         initialPresetId={selectedPresetId}
         defaultScope="creation"
         contextSnapshot={{
-          project_id: projectId,
           workflow_id: workflow?.id || null,
           params_snapshot: paramsSnapshot,
           current_prompt: currentPrompt,

@@ -19,82 +19,48 @@ def client(tmp_path, monkeypatch):
 
 
 def test_job_history_clear_scopes_and_preserves_active_and_detail(client):
-    project = client.post("/api/gpu/projects", json={"title": "Demo"}).json()["data"]
-    pid = project["id"]
     repo = Repository(app.state.store)
-    repo.create("jobs", "owner", {"state": "running", "provider": "colab"}, project_id=pid, record_id="j-run")
-    repo.create("jobs", "owner", {"state": "failed", "provider": "colab"}, project_id=pid, record_id="j-fail")
-    repo.create("jobs", "owner", {"state": "completed", "provider": "mock"}, project_id=pid, record_id="j-mock")
-    repo.create("jobs", "owner", {"state": "completed", "provider": "colab"}, project_id=pid, record_id="j-done")
+    repo.create("jobs", "owner", {"state": "running", "provider": "colab"}, record_id="j-run")
+    repo.create("jobs", "owner", {"state": "failed", "provider": "colab"}, record_id="j-fail")
+    repo.create("jobs", "owner", {"state": "completed", "provider": "mock"}, record_id="j-mock")
+    repo.create("jobs", "owner", {"state": "completed", "provider": "colab"}, record_id="j-done")
 
     # Clear only failed/cancelled
-    res = client.post("/api/gpu/jobs/history/clear", json={"project_id": pid, "scope": "failed_cancelled"})
+    res = client.post("/api/gpu/jobs/history/clear", json={"scope": "failed_cancelled"})
     assert res.status_code == 200
     assert res.json()["data"] == {"cleared": 1}
-    ids = {j["id"] for j in client.get(f"/api/gpu/jobs?project_id={pid}").json()["data"]}
+    ids = {j["id"] for j in client.get("/api/gpu/jobs").json()["data"]}
     assert ids == {"j-run", "j-mock", "j-done"}
 
     # Detail & include_cleared still return cleared jobs
     assert client.get("/api/gpu/jobs/j-fail").status_code == 200
-    all_ids = {j["id"] for j in client.get(f"/api/gpu/jobs?project_id={pid}&include_cleared=true").json()["data"]}
+    all_ids = {j["id"] for j in client.get("/api/gpu/jobs?include_cleared=true").json()["data"]}
     assert "j-fail" in all_ids
 
     # Clear mock
-    res = client.post("/api/gpu/jobs/history/clear", json={"project_id": pid, "scope": "mock"})
+    res = client.post("/api/gpu/jobs/history/clear", json={"scope": "mock"})
     assert res.json()["data"] == {"cleared": 1}
-    ids = {j["id"] for j in client.get(f"/api/gpu/jobs?project_id={pid}").json()["data"]}
+    ids = {j["id"] for j in client.get("/api/gpu/jobs").json()["data"]}
     assert ids == {"j-run", "j-done"}
 
     # Clear all terminal leaves active running job intact
-    res = client.post("/api/gpu/jobs/history/clear", json={"project_id": pid, "scope": "all_terminal"})
+    res = client.post("/api/gpu/jobs/history/clear", json={"scope": "all_terminal"})
     assert res.json()["data"] == {"cleared": 1}
-    ids = {j["id"] for j in client.get(f"/api/gpu/jobs?project_id={pid}").json()["data"]}
+    ids = {j["id"] for j in client.get("/api/gpu/jobs").json()["data"]}
     assert ids == {"j-run"}
 
 
-def test_project_archive_delete_blocks_when_active_jobs_exist(client):
-    project = client.post("/api/gpu/projects", json={"title": "Temp"}).json()["data"]
-    pid = project["id"]
-    repo = Repository(app.state.store)
-    repo.create("jobs", "owner", {"state": "running", "provider": "mock"}, project_id=pid, record_id="j-active")
-
-    blocked = client.delete(f"/api/gpu/projects/{pid}")
-    assert blocked.status_code == 409
-
-    repo.update("jobs", "j-active", {"state": "completed"}, "owner")
-    deleted = client.delete(f"/api/gpu/projects/{pid}")
-    assert deleted.status_code == 200
-    assert deleted.json()["data"]["deleted"] is True
-
-    remaining = [p["id"] for p in client.get("/api/gpu/projects").json()["data"]]
-    assert pid not in remaining
-
-
-def test_project_rename_preserves_atelier_binding(client):
-    project = client.post(
-        "/api/gpu/projects", json={"title": "Before", "atelier_project_id": "atelier-project"}
-    ).json()["data"]
-    path = f"/api/gpu/projects/{project['id']}"
-
-    renamed = client.patch(path, json={"title": "After"})
-    assert renamed.status_code == 200
-    assert renamed.json()["data"]["title"] == "After"
-    assert renamed.json()["data"]["atelier_project_id"] == "atelier-project"
-
-    cleared = client.patch(path, json={"title": "After", "atelier_project_id": ""})
-    assert cleared.status_code == 200
-    assert cleared.json()["data"]["atelier_project_id"] == ""
+def test_projects_routes_are_removed(client):
+    assert client.get("/api/gpu/projects").status_code == 404
+    assert client.post("/api/gpu/projects", json={"title": "Demo"}).status_code in {404, 405}
 
 
 def test_gallery_batch_enrichment_and_batch_delete_assets(client):
-    project = client.post("/api/gpu/projects", json={"title": "Gal"}).json()["data"]
-    pid = project["id"]
     repo = Repository(app.state.store)
     repo.create(
         "jobs",
         "owner",
         {"state": "completed", "batch_id": "batch-xyz", "workflow_key": "flux-dev", "provider": "colab"},
-        project_id=pid,
         record_id="job-1",
     )
     # 1x1 valid PNG
@@ -105,10 +71,10 @@ def test_gallery_batch_enrichment_and_batch_delete_assets(client):
     buf = io.BytesIO()
     Image.new("RGB", (4, 4), color=(10, 20, 30)).save(buf, format="PNG")
     png = buf.getvalue()
-    a1 = save_asset(app.state.store, "owner", pid, png, "one.png", source_job_id="job-1")
-    a2 = save_asset(app.state.store, "owner", pid, png, "two.png", source_job_id="job-1")
+    a1 = save_asset(app.state.store, "owner", None, png, "one.png", source_job_id="job-1")
+    a2 = save_asset(app.state.store, "owner", None, png, "two.png", source_job_id="job-1")
 
-    gallery = client.get(f"/api/gpu/gallery?project_id={pid}").json()["data"]
+    gallery = client.get("/api/gpu/gallery").json()["data"]
     assert len(gallery) == 2
     assert all(item["batch_id"] == "batch-xyz" for item in gallery)
     assert all(item["workflow_key"] == "flux-dev" for item in gallery)
@@ -116,4 +82,4 @@ def test_gallery_batch_enrichment_and_batch_delete_assets(client):
     res = client.post("/api/assets/batch-delete", json={"asset_ids": [a1["id"], a2["id"]]})
     assert res.status_code == 200
     assert res.json()["data"]["deleted"] == 2
-    assert client.get(f"/api/gpu/gallery?project_id={pid}").json()["data"] == []
+    assert client.get("/api/gpu/gallery").json()["data"] == []

@@ -1747,7 +1747,6 @@ def test_reverse_auto_account_selects_account_supporting_requested_gpu_without_r
         assert allocation_retry.allocation_retry_settings(store, "owner")["enabled"] is False
         _add_account(repo, "acc-a", "主号A")
         _add_account(repo, "acc-b", "小号B")
-        proj = store.create("projects", "owner", {"name": "RevProj"})
 
         buf = io.BytesIO()
         Image.new("RGB", (64, 64), (200, 100, 50)).save(buf, format="PNG")
@@ -1782,7 +1781,6 @@ def test_reverse_auto_account_selects_account_supporting_requested_gpu_without_r
         req = SimpleNamespace(state=SimpleNamespace(request_id="req-rev-auto-spec"))
         resp = reverse_routes.submit(
             {
-                "project_id": proj["id"],
                 "staged_image_id": staged["staged_image_id"],
                 "model_key": "qwen3-vl-8b-instruct-q4",
                 "output_style": "english_detailed",
@@ -1964,12 +1962,10 @@ def test_reverse_specs_respect_project_scope_and_empty_eligible_intersection_fai
     store, repo = _make_store()
     clock = FakeClock()
     try:
-        proj_p1 = store.create("projects", "owner", {"name": "Project P1"})
-        proj_other = store.create("projects", "owner", {"name": "Other Project"})
         _add_account(repo, "acc-a", "主号A")
         _add_account(repo, "acc-b", "小号B")
-        # Restrict acc-b so it is NOT allowed on proj_p1
-        repo.update("accounts", "acc-b", {"allowed_project_ids": [proj_other["id"]]}, "owner")
+        # Restrict acc-b so it is NOT allowed to allocate
+        repo.update("accounts", "acc-b", {"allow_allocation": False}, "owner")
         for aid in ("acc-a", "acc-b"):
             repo.create(
                 "credentials",
@@ -1987,7 +1983,7 @@ def test_reverse_specs_respect_project_scope_and_empty_eligible_intersection_fai
                 },
             )
 
-        class ProjectScopedProvider:
+        class AllocationScopedProvider:
             def __init__(self, _repo, _owner, *, account_id=None):
                 self.account_id = account_id
 
@@ -2001,14 +1997,14 @@ def test_reverse_specs_respect_project_scope_and_empty_eligible_intersection_fai
             def close(self):
                 pass
 
-        monkeypatch.setattr(reverse_routes, "GoogleColabProvider", ProjectScopedProvider)
+        monkeypatch.setattr(reverse_routes, "GoogleColabProvider", AllocationScopedProvider)
         monkeypatch.setattr(reverse_routes, "_check_cost", lambda *args, **kwargs: None)
 
-        # 1) Specs query scoped to proj_p1 excludes acc-b's L4
-        specs_p1 = reverse_routes._specs(repo, "owner", "colab", None, project_id=proj_p1["id"])
+        # 1) Specs query excludes acc-b's L4 because acc-b has allow_allocation=False
+        specs_p1 = reverse_routes._specs(repo, "owner", "colab", None)
         assert {spec_id(item) for item in specs_p1} == {"T4:SHAPE_STANDARD"}
 
-        # Submitting L4 on proj_p1 fails immediately at admission with REVERSE_COMPUTE_UNAVAILABLE
+        # Submitting L4 fails immediately at admission with REVERSE_COMPUTE_UNAVAILABLE
         buf = io.BytesIO()
         Image.new("RGB", (64, 64), (100, 150, 200)).save(buf, format="PNG")
         staged = reverse_stage.stage_image(store, "owner", "upload", buf.getvalue())
@@ -2016,7 +2012,6 @@ def test_reverse_specs_respect_project_scope_and_empty_eligible_intersection_fai
         with pytest.raises(APIError) as exc_info:
             reverse_routes.submit(
                 {
-                    "project_id": proj_p1["id"],
                     "staged_image_id": staged["staged_image_id"],
                     "model_key": "qwen3-vl-8b-instruct-q4",
                     "output_style": "english_detailed",
@@ -2037,11 +2032,11 @@ def test_reverse_specs_respect_project_scope_and_empty_eligible_intersection_fai
         staged2 = reverse_stage.stage_image(store, "owner", "upload", buf.getvalue())
         job_empty, _ = repo.create_job(
             "owner",
-            {"kind": "image_reverse", "project_id": proj_p1["id"]},
+            {"kind": "image_reverse"},
             "idem-empty-eligible-intersection",
             admitted={
                 "provider": "colab",
-                "project_id": proj_p1["id"],
+                "project_id": None,
                 "job_kind": "image_reverse",
                 "workflow_key": "tool/image-reverse",
                 "workflow_version": "1.0.0",

@@ -176,8 +176,6 @@ function loadPromptScratch(): { positive: string; negative: string; dialect: Pro
 }
 
 export interface NativeCreatePageProps {
-  projectId: string | null;
-  projectTitle?: string;
   desktop?: boolean;
   realEnabled: boolean;
   provider: Provider;
@@ -200,8 +198,6 @@ export interface NativeCreatePageProps {
 }
 
 export function NativeCreatePage({
-  projectId,
-  projectTitle,
   desktop = true,
   realEnabled,
   provider,
@@ -1897,7 +1893,6 @@ export function NativeCreatePage({
             <Card
               icon={<Play size={17} strokeWidth={1.6} aria-hidden />}
               title="开始生成"
-              aside={projectTitle ? <span className="muted small">{projectTitle}</span> : undefined}
             >
               {prepStatusText && <p className="status" role="status">{prepStatusText}</p>}
               {submitError && <p className="status error" role="alert">{submitError}</p>}
@@ -1917,7 +1912,6 @@ export function NativeCreatePage({
                 {' · '}
                 {batchCount} 张
                 {activeFixedCount > 0 ? ` · 已启用固定提示词` : ''}
-                {projectTitle ? ` · ${projectTitle}` : ''}
               </span>
               {submitButton}
             </div>
@@ -2038,7 +2032,6 @@ export function NativeCreatePage({
 
       {reverseOpen && (
         <ImageReverseModal
-          projectId={projectId || 'default'}
           workflow={null}
           promptIsJson={promptIsJson}
           realEnabled={realEnabled}
@@ -2060,7 +2053,6 @@ export function NativeCreatePage({
 
       <LlmPromptAssistantDrawer
         open={llmOpen}
-        projectId={projectId}
         workflow={llmWorkflowContext}
         paramsSnapshot={formValues}
         currentPrompt={currentPositive}

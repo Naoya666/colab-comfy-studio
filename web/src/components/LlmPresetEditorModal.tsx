@@ -120,7 +120,6 @@ export interface LlmPresetEditorModalProps {
   initialPresetId?: string;
   defaultScope?: LlmPresetScope;
   contextSnapshot?: {
-    project_id?: string | null;
     workflow_id?: string | null;
     params_snapshot?: Record<string, unknown>;
     current_prompt?: string;
@@ -421,7 +420,6 @@ export function LlmPresetEditorModal({
     try {
       const res = await dryRunLlmPreset({
         preset: draft,
-        project_id: contextSnapshot?.project_id,
         workflow_id: contextSnapshot?.workflow_id,
         params_snapshot: contextSnapshot?.params_snapshot,
         current_prompt: contextSnapshot?.current_prompt || '',

@@ -83,7 +83,6 @@ LLM_API_SPEC = {"variant": "VARIANT_CLOUD", "accelerator": "LLM_API", "shape": "
 
 class ReverseSelection(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    project_id: Id | None = None
     model_key: Id
     tag_model_key: Id | None = None
     provider: Provider = "mock"
@@ -101,7 +100,6 @@ class ReverseSelection(BaseModel):
 
 
 class ReverseJob(ReverseSelection):
-    project_id: Id
     staged_image_id: uuid.UUID
     target_mode: Literal["create_new", "reuse_instance", "hf_space", "llm_api"]
     target_instance_id: Id | None = None
@@ -143,7 +141,7 @@ def _real_enabled():
     return GpuConfig.from_env().real_enabled and os.getenv("STUDIO_OFFLINE_TEST") != "1"
 
 
-def _specs_with_accounts(repo, owner, provider, account, *, project_id=None, account_selection_strategy=None):
+def _specs_with_accounts(repo, owner, provider, account, *, account_selection_strategy=None):
     if provider == "mock":
         specs = [
             {"key": {"variant": "VARIANT_GPU" if accelerator != "NONE" else "VARIANT_CPU",
@@ -157,18 +155,6 @@ def _specs_with_accounts(repo, owner, provider, account, *, project_id=None, acc
     policy = _validate_allocation(repo, {"id": owner}, {"provider": provider, "account_id": account})
     target_account = policy.get("account_id")
     if target_account is not None:
-        if project_id is not None:
-            from .gpu.account_health import account_error, colab_account_eligibility
-
-            acc_row = repo.get("accounts", target_account, owner)
-            if acc_row is not None:
-                allowed, code = colab_account_eligibility(
-                    acc_row, repo.list("credentials", owner), project_id=project_id, allow_test_stub=True
-                )
-                if not allowed:
-                    if code in {"ACCOUNT_COLAB_REAUTH_REQUIRED", "OAUTH_CLIENT_MISCONFIGURED", "ACCOUNT_ARCHIVED"}:
-                        raise account_error(code)
-                    raise APIError("ACCOUNT_UNAVAILABLE", "指定账号不允许当前项目使用", 409)
         try:
             adapter = GoogleColabProvider(repo, owner, account_id=target_account)
             try:
@@ -202,13 +188,7 @@ def _specs_with_accounts(repo, owner, provider, account, *, project_id=None, acc
         order_accounts_in_tx,
     )
 
-    usable, _ = (
-        _eligible_colab_accounts(repo, owner, project_id=project_id)
-        if project_id is not None
-        else _eligible_colab_accounts(repo, owner)
-    )
-    if project_id is not None and not usable:
-        return [], {}
+    usable, _ = _eligible_colab_accounts(repo, owner)
     try:
         strategy = normalize_strategy(account_selection_strategy, default=DEFAULT_GPU_STRATEGY)
     except ValueError:
@@ -233,7 +213,7 @@ def _specs_with_accounts(repo, owner, provider, account, *, project_id=None, acc
                     session,
                     usable,
                     owner,
-                    project_id,
+                    None,
                     strategy=STRATEGY_MAX_BALANCE,
                     provider=provider,
                     id_of=aid_of,
@@ -243,7 +223,7 @@ def _specs_with_accounts(repo, owner, provider, account, *, project_id=None, acc
                 None,
                 usable,
                 owner,
-                project_id,
+                None,
                 strategy=STRATEGY_MAX_BALANCE,
                 provider=provider,
                 id_of=aid_of,
@@ -291,13 +271,12 @@ def _specs_with_accounts(repo, owner, provider, account, *, project_id=None, acc
     return merged, eligible_accounts
 
 
-def _specs(repo, owner, provider, account, *, project_id=None, account_selection_strategy=None):
+def _specs(repo, owner, provider, account, *, account_selection_strategy=None):
     specs, _ = _specs_with_accounts(
         repo,
         owner,
         provider,
         account,
-        project_id=project_id,
         account_selection_strategy=account_selection_strategy,
     )
     return specs
@@ -324,7 +303,6 @@ def _pick_spec_with_accounts(repo, owner, body, models):
         owner,
         body.provider,
         body.account_id,
-        project_id=getattr(body, "project_id", None),
         account_selection_strategy=getattr(body, "account_selection_strategy", None),
     )
     for spec in specs:
@@ -418,7 +396,6 @@ def _relation(actual, selected, order):
 
 @router.get("/catalog")
 def catalog(request: Request, provider: Provider = "mock", account_id: Id | None = None,
-            project_id: Id | None = None,
             account_selection_strategy: Literal["smart", "round_robin", "max_balance", "idle_first"] | None = None,
             user=Depends(current_user), store=Depends(get_store)):
     repo = Repository(store)
@@ -430,7 +407,6 @@ def catalog(request: Request, provider: Provider = "mock", account_id: Id | None
                 user["id"],
                 provider,
                 account_id,
-                project_id=project_id,
                 account_selection_strategy=account_selection_strategy,
             )
             dyn_rates = dynamic_rate_map(repo, user["id"]) if provider != "mock" else {}
@@ -737,7 +713,6 @@ def _submit_locked(payload: dict, request: Request, idempotency_key: str, user: 
         body = ReverseJob.model_validate(payload)
     except ValidationError as exc:
         raise APIError("REVERSE_REQUEST_INVALID", "反推任务参数无效", 422) from exc
-    own(store, "projects", body.project_id, user)
     if body.provider == "colab" and not _real_enabled():
         raise APIError("REAL_GPU_DISABLED", "真实 Colab 算力未启用", 409)
     model, tag_model, _, models = _selected_models(body)
@@ -778,7 +753,7 @@ def _submit_locked(payload: dict, request: Request, idempotency_key: str, user: 
                 "hf_space_custom": is_custom,
             }
             admitted = {
-                "provider": "hf_space", "project_id": body.project_id, "job_kind": "image_reverse",
+                "provider": "hf_space", "project_id": None, "job_kind": "image_reverse",
                 "workflow_key": "tool/image-reverse", "workflow_version": "1.0.0", "model_id": body.model_key,
                 "execution_policy": {"provider": "hf_space", "reuse_action": "hf_space"},
                 "account_id": None, "requested_account_id": None, "auto_select_account": False,
@@ -797,7 +772,7 @@ def _submit_locked(payload: dict, request: Request, idempotency_key: str, user: 
                     bind_stage(session, row, str(body.staged_image_id))
 
                 job, created = repo.create_job(
-                    owner, {"kind": "image_reverse", "project_id": body.project_id}, idempotency_key, admitted=admitted,
+                    owner, {"kind": "image_reverse"}, idempotency_key, admitted=admitted,
                     record_id=job_id, before_insert=before_insert_hf, request_hash=digest(raw),
                 )
             except APIError:
@@ -933,7 +908,7 @@ def _submit_locked(payload: dict, request: Request, idempotency_key: str, user: 
             }
             admitted = {
                 "provider": "llm_api",
-                "project_id": body.project_id,
+                "project_id": None,
                 "job_kind": "image_reverse",
                 "workflow_key": "tool/image-reverse",
                 "workflow_version": "1.0.0",
@@ -963,7 +938,7 @@ def _submit_locked(payload: dict, request: Request, idempotency_key: str, user: 
 
                 job, created = repo.create_job(
                     owner,
-                    {"kind": "image_reverse", "project_id": body.project_id},
+                    {"kind": "image_reverse"},
                     idempotency_key,
                     admitted=admitted,
                     record_id=job_id,
@@ -1105,7 +1080,7 @@ def _submit_locked(payload: dict, request: Request, idempotency_key: str, user: 
         "confirm_lifetime_shortening": body.confirm_lifetime_shortening,
     }
     admitted = {
-        "provider": body.provider, "project_id": body.project_id, "job_kind": "image_reverse",
+        "provider": body.provider, "project_id": None, "job_kind": "image_reverse",
         "workflow_key": "tool/image-reverse", "workflow_version": "1.0.0", "model_id": body.model_key,
         "execution_policy": policy, "account_id": account,
         "requested_account_id": None if user_auto_account else account,
@@ -1141,7 +1116,7 @@ def _submit_locked(payload: dict, request: Request, idempotency_key: str, user: 
             bind_stage(session, row, str(body.staged_image_id))
 
         job, created = repo.create_job(
-            owner, {"kind": "image_reverse", "project_id": body.project_id}, idempotency_key, admitted=admitted,
+            owner, {"kind": "image_reverse"}, idempotency_key, admitted=admitted,
             record_id=job_id, before_insert=before_insert, request_hash=digest(raw),
         )
     except APIError:

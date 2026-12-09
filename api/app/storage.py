@@ -62,7 +62,8 @@ def save_asset(store, owner_id, project_id, content, filename, source_job_id=Non
         content.startswith(b"ID3") or content[:2] in (b"\xff\xfb", b"\xff\xf3", b"\xff\xf2")
     ):
         raise ValueError("MP3内容无效")
-    key = f"{owner_id}/{project_id}/{uuid.uuid4().hex}-{name}"
+    folder_seg = str(project_id).strip() if project_id else "default"
+    key = f"{owner_id}/{folder_seg}/{uuid.uuid4().hex}-{name}"
     row = {
         "filename": name,
         "mime": mime,

@@ -322,10 +322,6 @@ def test_native_outputs_gallery_full_lifecycle(studio_client, monkeypatch):
     client, store, headers = studio_client
     repo = Repository(store)
 
-    # Create a Studio project for reference import
-    proj = client.post("/api/gpu/projects", json={"title": "Test Project"}, headers=headers).json()["data"]
-    project_id = proj["id"]
-
     png_data = _png_bytes()
     mp4_data = b"\x00\x00\x00\x18ftypmp42" + b"0" * 64
     trashed: list[str] = []
@@ -416,15 +412,14 @@ def test_native_outputs_gallery_full_lifecycle(studio_client, monkeypatch):
     # 6. Import as Studio reference asset
     r_imp = client.post(
         "/api/gpu/native/outputs/img-1/import-reference",
-        json={"project_id": project_id},
+        json={},
         headers=headers,
     )
     assert r_imp.status_code == 201
     imported = r_imp.json()["data"]
-    assert imported["project_id"] == project_id
     assert imported["filename"] == "anima_00001_.png"
 
-    refs = client.get(f"/api/assets?project_id={project_id}", headers=headers).json()["data"]
+    refs = client.get("/api/assets", headers=headers).json()["data"]
     assert any(a["id"] == imported["id"] for a in refs)
 
     # A folder moved outside output after listing must no longer authorize deletion.

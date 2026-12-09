@@ -156,7 +156,7 @@ def test_native_single_upload_stripped_move_filter_and_delete(native_imgbed_env)
     assert r_vid.status_code == 422
     assert r_vid.json()["error"]["code"] == "IMGBED_IMAGE_ONLY"
 
-    # Upload with default sub_folder ("native") & stripped metadata
+    # Upload with omitted sub_folder (mirrors Drive subfolder "2026-11-30") & stripped metadata
     r_up = client.post(
         "/api/gpu/native/outputs/img-sub/imgbed/upload",
         json={"mode": "stripped"},
@@ -167,11 +167,11 @@ def test_native_single_upload_stripped_move_filter_and_delete(native_imgbed_env)
     assert asset["id"] == "img-sub"
     ib = asset["imgbed"]
     assert ib is not None
-    assert ib["folder"] == "colab-studio/native"
+    assert ib["folder"] == "colab-studio/2026-11-30"
     assert ib["root_folder"] == "colab-studio"
-    assert ib["sub_folder"] == "native"
+    assert ib["sub_folder"] == "2026-11-30"
     assert ib["upload_mode"] == "stripped"
-    assert ib["remote_id"].startswith("colab-studio/native/")
+    assert ib["remote_id"].startswith("colab-studio/2026-11-30/")
 
     # Verify uploaded bytes had workflow/prompt PNG text chunks stripped
     uploaded_bytes, _mime = fake.files[ib["remote_id"]]
@@ -285,26 +285,26 @@ def test_native_batch_upload_by_subfolder_and_batch_delete(native_imgbed_env):
     headers = native_imgbed_env["headers"]
     fake = native_imgbed_env["fake_imgbed"]
 
-    # Pre-upload img-root to custom empty sub_folder (root folder)
+    # Pre-upload img-root with omitted sub_folder (mirrors Drive root -> root folder)
     r_pre = client.post(
         "/api/gpu/native/outputs/img-root/imgbed/upload",
-        json={"mode": "original", "sub_folder": ""},
+        json={"mode": "original"},
         headers=headers,
     )
     assert r_pre.status_code == 200
     assert r_pre.json()["data"]["asset"]["imgbed"]["folder"] == "colab-studio"
+    assert r_pre.json()["data"]["asset"]["imgbed"]["sub_folder"] == ""
     # Verify original PNG retains workflow metadata
     pre_rid = r_pre.json()["data"]["asset"]["imgbed"]["remote_id"]
     with Image.open(io.BytesIO(fake.files[pre_rid][0])) as im:
         assert "workflow" in im.info
 
-    # Batch upload with by_subfolder: img-root skipped (already uploaded), vid-1 skipped (non-image), img-sub uploaded
+    # Batch upload with default folder_mode (by_subfolder): mirrors Drive subfolder without native/ prefix
     r_batch = client.post(
         "/api/gpu/native/outputs/batch-imgbed-upload",
         json={
             "file_ids": ["img-root", "img-sub", "vid-1"],
             "mode": "original",
-            "folder_mode": "by_subfolder",
         },
         headers=headers,
     )
@@ -317,10 +317,10 @@ def test_native_batch_upload_by_subfolder_and_batch_delete(native_imgbed_env):
     assert by_id["img-root"]["status"] == "skipped"
     assert by_id["vid-1"]["status"] == "skipped"
     assert by_id["img-sub"]["status"] == "uploaded"
-    assert by_id["img-sub"]["folder"] == "colab-studio/native/2026-11-30"
+    assert by_id["img-sub"]["folder"] == "colab-studio/2026-11-30"
     assert len(bdata["assets"]) == 1
     assert bdata["assets"][0]["id"] == "img-sub"
-    assert bdata["assets"][0]["imgbed"]["sub_folder"] == "native/2026-11-30"
+    assert bdata["assets"][0]["imgbed"]["sub_folder"] == "2026-11-30"
 
     # Batch delete from ImgBed
     r_bdel = client.post(

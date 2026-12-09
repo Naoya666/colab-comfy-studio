@@ -13,7 +13,7 @@ import {
   Sun,
 } from 'lucide-react';
 import { LocalStorageGovernance } from '../components/LocalStorageGovernance';
-import type { GpuSettings, GpuSpecKey, GpuUsage, Project } from '../lib/gpu-api';
+import type { GpuSettings, GpuSpecKey, GpuUsage } from '../lib/gpu-api';
 import type { SettingsSection } from '../lib/route-state';
 import { GoogleOAuthSetup } from '../components/GoogleOAuthSetup';
 import { AccountDirectory, type GpuAccount } from '../components/AccountDirectory';
@@ -102,7 +102,6 @@ export function SettingsPanel({
   error,
   accounts = [],
   accountsLoaded = false,
-  projects = [],
   section = 'accounts',
   onSectionChange,
   onLocalStorageMutated,
@@ -120,7 +119,6 @@ export function SettingsPanel({
   onBack?: () => void;
   accounts?: GpuAccount[];
   accountsLoaded?: boolean;
-  projects?: Project[];
   section?: SettingsSection;
   onSectionChange?: (section: SettingsSection) => void;
   onLocalStorageMutated?: () => void;
@@ -356,7 +354,6 @@ export function SettingsPanel({
             >
               <LocalStorageGovernance
                 canEdit={canEditGuard}
-                projects={projects}
                 compact={!desktop}
                 onMutated={onLocalStorageMutated}
               />

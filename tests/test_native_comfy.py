@@ -1831,7 +1831,6 @@ def test_scheduler_native_upload_skips_drive_storage(monkeypatch, tmp_path):
     monkeypatch.setattr(drive_mod, "DriveStorage", lambda *a, **kw: pytest.fail("native boot must not upload report to Drive"))
 
     store = Store(f"sqlite:///{tmp_path / 'sched.db'}")
-    store.create("projects", "owner", {"title": "Native"}, record_id="proj-native")
     sched = Scheduler(store)
     exec_id = "11111111-2222-4333-8444-555555555555"
     report_bytes = json.dumps({"native_comfy": True, "commit": "a" * 40, "stage_seconds": {"comfy_start": 12.3}}).encode()
@@ -2180,7 +2179,6 @@ def test_scheduler_native_wait_event_emitted_even_when_stage_already_native_tunn
     from app.gpu.scheduler import Scheduler
 
     store = Store(f"sqlite:///{tmp_path / 'wait_event.db'}")
-    store.create("projects", "owner", {"title": "Native"}, record_id="proj-native")
 
     class FakeExec:
         def poll(self, handle, job):

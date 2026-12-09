@@ -206,7 +206,7 @@ def _seed_drive(repo, owner, account_id):
 
 
 def _seed_project(repo: Repository, owner: str = "owner-1", project_id: str = "proj-1") -> dict:
-    return repo.store.create("projects", owner, {"title": "测试项目"}, record_id=project_id)
+    return {"id": project_id, "owner_id": owner, "title": "默认空间"}
 
 
 def _seed_running_instance(

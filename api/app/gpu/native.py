@@ -924,9 +924,6 @@ def _admit_locked(
         canonical_spec_key = raw_spec.get("key", raw_spec) if isinstance(raw_spec, dict) else raw_spec
         normalized_spec = raw_spec
     rate = minute_rate(normalized_spec, fallback_rate=cfg.unit_rate, dynamic_rates=dynamic_rate_map(repo, owner))
-    project = "native-comfy-" + owner
-    if not repo.store.get("projects", project, owner):
-        repo.store.create("projects", owner, {"title": "原生 ComfyUI", "system": True}, record_id=project)
     raw = {"kind": "native-comfy", **body}
     job, _ = repo.create_job(owner, raw, key)
     now_admit = time.time()
@@ -939,7 +936,7 @@ def _admit_locked(
         **({"native_api_key_id": api_key_id} if api_key_id else {}),
         **({"max_allocation_attempts": raw_max_attempts} if raw_max_attempts is not None else {}),
         "instance_pool": "native",
-        "native_request_hash": digest(body), "project_id": project, "provider": "colab",
+        "native_request_hash": digest(body), "project_id": None, "provider": "colab",
         "account_id": account, "requested_account_id": account,
         "auto_select_account": account is None,
         **({"account_selection_strategy": account_strategy} if account is None and account_strategy else {}),

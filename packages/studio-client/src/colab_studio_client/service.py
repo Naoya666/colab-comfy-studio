@@ -1837,7 +1837,6 @@ def submit_image_reverse_job(
     file_path: str | None = None,
     asset_id: str | None = None,
     url: str | None = None,
-    project_id: str | None = None,
     model_key: str = "wd14-eva02-large-v3",
     tag_model_key: str | None = None,
     provider: str = "hf_space",
@@ -1860,7 +1859,6 @@ def submit_image_reverse_job(
     sources = sum(bool(x) for x in (file_path, asset_id, url))
     if sources != 1:
         raise StudioClientError("图片反推需提供 file_path、asset_id 或 url（三选一）", code="CLI_INPUT")
-    resolved_project = client.ensure_project(project_id)
     if file_path:
         staged = client.reverse_stage_file(file_path)
     elif asset_id:
@@ -1882,7 +1880,6 @@ def submit_image_reverse_job(
             resolved_target_mode = "create_new"
 
     payload: dict[str, Any] = {
-        "project_id": resolved_project,
         "staged_image_id": str(stage_id),
         "model_key": model_key,
         "provider": provider,

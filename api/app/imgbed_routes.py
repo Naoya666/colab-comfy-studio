@@ -609,24 +609,18 @@ async def batch_upload_assets_to_imgbed(
         raise APIError("VALIDATION_ERROR", "请求体格式无效", 422)
     mode = _validate_upload_mode(body.get("mode", "original"))
     folder_mode = str(body.get("folder_mode") or "custom").strip().lower()
-    if folder_mode not in {"custom", "by_project"}:
-        raise APIError("VALIDATION_ERROR", "folder_mode 必须为 custom 或 by_project", 422)
+    if folder_mode != "custom":
+        raise APIError("VALIDATION_ERROR", "folder_mode 必须为 custom", 422)
     custom_sub = str(body.get("sub_folder") or "")
     assets = _resolve_batch_assets(st, user, body.get("asset_ids"))
 
     def _run():
         with _open_client(st, user["id"]) as (client, cfg):
             root_folder = str(cfg.get("default_root_folder") or "")
-            if folder_mode == "custom":
-                try:
-                    compose_upload_folder(root_folder, custom_sub)
-                except ValueError as exc:
-                    raise APIError("VALIDATION_ERROR", str(exc), 422) from exc
-
-            project_titles: dict[str, str] = {}
-            if folder_mode == "by_project":
-                for proj in st.list("projects", user["id"]):
-                    project_titles[str(proj["id"])] = sanitize_project_segment(str(proj.get("title") or ""))
+            try:
+                compose_upload_folder(root_folder, custom_sub)
+            except ValueError as exc:
+                raise APIError("VALIDATION_ERROR", str(exc), 422) from exc
 
             # Partition into pre-skipped vs actionable
             results: list[dict[str, Any] | None] = [None] * len(assets)
@@ -660,8 +654,7 @@ async def batch_upload_assets_to_imgbed(
                         "reason": "本地原图已清理",
                     }
                     continue
-                sub = project_titles.get(str(asset.get("project_id") or ""), "") if folder_mode == "by_project" else custom_sub
-                actionable.append((idx, asset, sub))
+                actionable.append((idx, asset, custom_sub))
 
             updated_assets: list[dict[str, Any]] = []
 

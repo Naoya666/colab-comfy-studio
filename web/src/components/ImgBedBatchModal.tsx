@@ -21,22 +21,17 @@ import {
   type ImgBedSettings,
   type ImgBedUploadMode,
   type NativeOutputAsset,
-  type Project,
 } from '../lib/gpu-api';
 import { isStrippableImageMime } from '../lib/download-prefs';
 import {
   formatImgBedFullPath,
   formatRootPrefix,
   formatShareLink,
-  sanitizeProjectFolderSegment,
 } from '../lib/imgbed';
-import { projectTitleById } from '../lib/project-label';
 import { useBodyScrollLock } from '../lib/modal-scroll-lock';
 import styles from '../gpu.module.css';
 
 export type ImgBedBatchAction = 'upload' | 'delete';
-
-const EMPTY_PROJECTS: Project[] = [];
 
 type ImgBedBatchModalProps =
   | {
@@ -44,7 +39,6 @@ type ImgBedBatchModalProps =
       open: boolean;
       action: ImgBedBatchAction;
       assets: GalleryAsset[];
-      projects: Project[];
       onClose: () => void;
       onAssetsUpdated: (updated: GalleryAsset[]) => void;
       onToast: (message: string, tone?: 'info' | 'success' | 'error') => void;
@@ -54,7 +48,6 @@ type ImgBedBatchModalProps =
       open: boolean;
       action: ImgBedBatchAction;
       assets: NativeOutputAsset[];
-      projects?: Project[];
       onClose: () => void;
       onAssetsUpdated: (updated: NativeOutputAsset[]) => void;
       onToast: (message: string, tone?: 'info' | 'success' | 'error') => void;
@@ -63,14 +56,13 @@ type ImgBedBatchModalProps =
 export function ImgBedBatchModal(props: ImgBedBatchModalProps) {
   const { open, action, assets, onClose, onToast } = props;
   const isNative = props.kind === 'native';
-  const projects = props.projects ?? EMPTY_PROJECTS;
   useBodyScrollLock(open);
 
   const [config, setConfig] = useState<ImgBedSettings | null>(null);
   const [loadingConfig, setLoadingConfig] = useState(false);
 
   const [uploadMode, setUploadMode] = useState<ImgBedUploadMode>('original');
-  const [folderMode, setFolderMode] = useState<'custom' | 'by_project' | 'by_subfolder'>('custom');
+  const [folderMode, setFolderMode] = useState<'custom' | 'by_subfolder'>(isNative ? 'by_subfolder' : 'custom');
   const [subFolder, setSubFolder] = useState('');
 
   const [confirmDataLoss, setConfirmDataLoss] = useState(false);
@@ -98,10 +90,6 @@ export function ImgBedBatchModal(props: ImgBedBatchModalProps) {
         uploadable.push(a);
       }
     }
-    const projectIds = isNative
-      ? new Set<string>()
-      : new Set(uploadable.map((a) => (a as GalleryAsset).project_id).filter(Boolean));
-    const singleProjectId = projectIds.size === 1 ? [...projectIds][0] : '';
     const hasDriveSubfolders = isNative
       && uploadable.some((a) => Boolean((a as NativeOutputAsset).subfolder));
     const hasStrippable = uploadable.some((a) => isStrippableImageMime(a.mime));
@@ -110,8 +98,6 @@ export function ImgBedBatchModal(props: ImgBedBatchModalProps) {
       alreadyUploaded,
       nonUploadable,
       offloadedUploaded,
-      singleProjectId,
-      multiProject: projectIds.size > 1,
       hasDriveSubfolders,
       hasStrippable,
     };
@@ -129,13 +115,7 @@ export function ImgBedBatchModal(props: ImgBedBatchModalProps) {
     setUploadMode('original');
 
     if (isNative) {
-      setFolderMode('custom');
-      setSubFolder('native');
-    } else if (stats.singleProjectId) {
-      setFolderMode('custom');
-      setSubFolder(sanitizeProjectFolderSegment(projectTitleById(stats.singleProjectId, projects)));
-    } else if (stats.multiProject) {
-      setFolderMode('by_project');
+      setFolderMode('by_subfolder');
       setSubFolder('');
     } else {
       setFolderMode('custom');
@@ -148,7 +128,7 @@ export function ImgBedBatchModal(props: ImgBedBatchModalProps) {
       .finally(() => { if (alive) setLoadingConfig(false); });
 
     return () => { alive = false; };
-  }, [open, action, isNative, stats.singleProjectId, stats.multiProject, projects]);
+  }, [open, action, isNative]);
 
   useEffect(() => {
     if (!open) return;
@@ -187,12 +167,11 @@ export function ImgBedBatchModal(props: ImgBedBatchModalProps) {
           res.failed_count > 0 ? 'info' : 'success',
         );
       } else {
-        const studioFolderMode = folderMode === 'by_project' ? 'by_project' : 'custom';
         const res = await batchUploadAssetsToImgBed({
           asset_ids: props.assets.map((a) => a.id),
           mode: uploadMode,
-          folder_mode: studioFolderMode,
-          sub_folder: studioFolderMode === 'custom' ? subFolder.trim() : undefined,
+          folder_mode: 'custom',
+          sub_folder: subFolder.trim(),
         });
         setUploadResult(res);
         if (res.assets.length > 0) props.onAssetsUpdated(res.assets);
@@ -405,20 +384,20 @@ export function ImgBedBatchModal(props: ImgBedBatchModalProps) {
 
                   <div className={styles.inlinePanel}>
                     <strong className="small">上传目录</strong>
-                    {!isNative && stats.multiProject && (
+                    {isNative && (
                       <div className={styles.imgbedModeChoices} style={{ marginBottom: 8 }}>
-                        <label className={styles.imgbedRadioCard} data-active={folderMode === 'by_project'}>
+                        <label className={styles.imgbedRadioCard} data-active={folderMode === 'by_subfolder'}>
                           <input
                             type="radio"
                             name="batch-folder-mode"
-                            value="by_project"
-                            checked={folderMode === 'by_project'}
+                            value="by_subfolder"
+                            checked={folderMode === 'by_subfolder'}
                             disabled={busy}
-                            onChange={() => setFolderMode('by_project')}
+                            onChange={() => setFolderMode('by_subfolder')}
                           />
                           <span>
-                            <strong>按各自项目名分目录</strong>
-                            <small className="muted">路径：<code>{formatImgBedFullPath(rootFolder, '各自项目名')}</code></small>
+                            <strong>与 Drive 目录保持一致（默认）</strong>
+                            <small className="muted">路径：<code>{formatImgBedFullPath(rootFolder, '<Drive子目录>')}</code></small>
                           </span>
                         </label>
                         <label className={styles.imgbedRadioCard} data-active={folderMode === 'custom'}>
@@ -438,39 +417,6 @@ export function ImgBedBatchModal(props: ImgBedBatchModalProps) {
                       </div>
                     )}
 
-                    {isNative && stats.hasDriveSubfolders && (
-                      <div className={styles.imgbedModeChoices} style={{ marginBottom: 8 }}>
-                        <label className={styles.imgbedRadioCard} data-active={folderMode === 'custom'}>
-                          <input
-                            type="radio"
-                            name="batch-folder-mode"
-                            value="custom"
-                            checked={folderMode === 'custom'}
-                            disabled={busy}
-                            onChange={() => setFolderMode('custom')}
-                          />
-                          <span>
-                            <strong>统一指定目录</strong>
-                            <small className="muted">默认 <code>{formatImgBedFullPath(rootFolder, 'native')}</code>，可自由修改</small>
-                          </span>
-                        </label>
-                        <label className={styles.imgbedRadioCard} data-active={folderMode === 'by_subfolder'}>
-                          <input
-                            type="radio"
-                            name="batch-folder-mode"
-                            value="by_subfolder"
-                            checked={folderMode === 'by_subfolder'}
-                            disabled={busy}
-                            onChange={() => setFolderMode('by_subfolder')}
-                          />
-                          <span>
-                            <strong>按 Drive 子目录归类</strong>
-                            <small className="muted">路径：<code>{formatImgBedFullPath(rootFolder, 'native/<Drive子目录>')}</code></small>
-                          </span>
-                        </label>
-                      </div>
-                    )}
-
                     {folderMode === 'custom' ? (
                       <>
                         <div className={styles.imgbedPathGroup}>
@@ -483,11 +429,7 @@ export function ImgBedBatchModal(props: ImgBedBatchModalProps) {
                           <input
                             type="text"
                             aria-label="批量上传子目录"
-                            placeholder={
-                              isNative
-                                ? '留空则传到根目录，默认：native，如 native/精选'
-                                : '留空则传到根目录，如：项目名 或 自定义路径'
-                            }
+                            placeholder="留空则直接传到根目录，如：精选"
                             value={subFolder}
                             disabled={busy}
                             onChange={(e) => setSubFolder(e.target.value)}
@@ -497,13 +439,9 @@ export function ImgBedBatchModal(props: ImgBedBatchModalProps) {
                           最终目录：<code>{formatImgBedFullPath(rootFolder, subFolder)}</code>（左侧根目录不可编辑）
                         </p>
                       </>
-                    ) : folderMode === 'by_subfolder' ? (
-                      <p className="muted small">
-                        每张图片将自动上传至 <code>{formatImgBedFullPath(rootFolder, 'native/<Drive子目录>')}</code>（无子目录则落入 <code>{formatImgBedFullPath(rootFolder, 'native')}</code>）。
-                      </p>
                     ) : (
                       <p className="muted small">
-                        每张图片将自动上传至 <code>{formatImgBedFullPath(rootFolder, '<所属项目名>')}</code>。
+                        每张图片将自动与 Drive 路径保持一致：有子目录则上传至 <code>{formatImgBedFullPath(rootFolder, '<Drive子目录>')}</code>，根目录作品直接上传至 <code>{formatImgBedFullPath(rootFolder, '')}</code>。
                       </p>
                     )}
                   </div>

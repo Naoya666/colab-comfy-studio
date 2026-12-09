@@ -4,7 +4,6 @@ import {
   Database,
   Download,
   Eraser,
-  Folder,
   HardDrive,
   RefreshCw,
   ShieldCheck,
@@ -22,9 +21,7 @@ import {
   type LocalStorageCleanupAction,
   type LocalStorageCleanupPreview,
   type LocalStorageOverview,
-  type Project,
 } from '../lib/gpu-api';
-import { projectOptionLabel } from '../lib/project-label';
 import { formatDateTime } from '../lib/ui-helpers';
 import { ConfirmDialog } from './Feedback';
 import styles from '../gpu.module.css';
@@ -61,12 +58,10 @@ const AGE_OPTIONS = [
 
 export function LocalStorageGovernance({
   canEdit,
-  projects = [],
   compact = false,
   onMutated,
 }: {
   canEdit: boolean;
-  projects?: Project[];
   compact?: boolean;
   onMutated?: () => void;
 }) {
@@ -76,8 +71,6 @@ export function LocalStorageGovernance({
   const [notice, setNotice] = useState('');
 
   const [olderThanDays, setOlderThanDays] = useState<number>(30);
-  const [cleanupProjectId, setCleanupProjectId] = useState<string>('');
-  const [uploadedCleanupProjectId, setUploadedCleanupProjectId] = useState<string>('');
   const [previewBusy, setPreviewBusy] = useState<LocalStorageCleanupAction | null>(null);
   const [pendingPreview, setPendingPreview] = useState<LocalStorageCleanupPreview | null>(null);
   const [cleanupBusy, setCleanupBusy] = useState(false);
@@ -129,16 +122,7 @@ export function LocalStorageGovernance({
     try {
       const preview = await previewLocalStorageCleanup({
         action,
-        ...(action === 'unfavorited_outputs'
-          ? {
-              older_than_days: olderThanDays,
-              project_id: cleanupProjectId || null,
-            }
-          : action === 'uploaded_local_originals'
-            ? {
-                project_id: uploadedCleanupProjectId || null,
-              }
-            : {}),
+        ...(action === 'unfavorited_outputs' ? { older_than_days: olderThanDays } : {}),
       });
       if (preview.item_count === 0) {
         const extra = preview.protected_skipped_count > 0
@@ -163,7 +147,6 @@ export function LocalStorageGovernance({
       const result = await executeLocalStorageCleanup({
         action: pendingPreview.action,
         older_than_days: pendingPreview.older_than_days ?? undefined,
-        project_id: pendingPreview.project_id ?? undefined,
         confirmed: true,
       });
       setOverview(result.overview);
@@ -240,16 +223,10 @@ export function LocalStorageGovernance({
       const ageText = pendingPreview.older_than_days === 0
         ? '全部时间范围的未收藏作品'
         : `${pendingPreview.older_than_days} 天前的未收藏作品`;
-      const proj = pendingPreview.project_id
-        ? projects.find((p) => p.id === pendingPreview.project_id)
-        : null;
-      lines.unshift(`清理范围：${proj ? `项目「${projectOptionLabel(proj, projects)}」中` : '全部项目中'}${ageText}。`);
+      lines.unshift(`清理范围：${ageText}。`);
     } else if (pendingPreview.action === 'uploaded_local_originals') {
-      const proj = pendingPreview.project_id
-        ? projects.find((p) => p.id === pendingPreview.project_id)
-        : null;
       lines.unshift(
-        `清理范围：${proj ? `项目「${projectOptionLabel(proj, projects)}」中` : '全部项目中'}已上传到图床的本地原图（默认含已收藏作品）。`,
+        '清理范围：已上传到图床的本地原图（默认含已收藏作品）。',
       );
     }
     if (pendingPreview.samples.length > 0) {
@@ -261,7 +238,7 @@ export function LocalStorageGovernance({
     }
     for (const w of pendingPreview.warnings) lines.push(w);
     return lines.join('\n');
-  }, [pendingPreview, projects]);
+  }, [pendingPreview]);
 
   return (
     <section className={styles.card} aria-label="本地存储治理">
@@ -376,43 +353,7 @@ export function LocalStorageGovernance({
             </details>
           </div>
 
-          {/* 3. Per-project disk usage ranking */}
-          {overview.projects.length > 0 && (
-            <details className="foldable">
-              <summary>
-                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-                  <Folder size={14} aria-hidden />
-                  按项目占用排行（{overview.projects.length} 个项目）
-                </span>
-              </summary>
-              <div className="foldContent">
-                <ul className={styles.driveBreakdownList}>
-                  {overview.projects.map((proj) => (
-                    <li key={proj.project_id || '__unassigned__'} className={styles.driveBreakdownRow}>
-                      <div className={styles.driveBreakdownName}>
-                        <div>
-                          <strong>{proj.title}</strong>
-                          <small className="muted">
-                            收藏 {proj.favorite_count}（{formatStorageBytes(proj.favorite_bytes)}）
-                            · 未收藏 {proj.unfavorited_count}（{formatStorageBytes(proj.unfavorited_bytes)}）
-                            {proj.reference_count > 0
-                              ? ` · 参考素材 ${proj.reference_count}（${formatStorageBytes(proj.reference_bytes)}）`
-                              : ''}
-                          </small>
-                        </div>
-                      </div>
-                      <div className={styles.driveBreakdownMetric}>
-                        <strong>{formatStorageBytes(proj.total_bytes)}</strong>
-                        <small className="muted">{proj.total_count} 件</small>
-                      </div>
-                    </li>
-                  ))}
-                </ul>
-              </div>
-            </details>
-          )}
-
-          {/* 4. Safe cleanup actions */}
+          {/* 3. Safe cleanup actions */}
           <div className={styles.inlinePanel}>
             <div className={styles.storageRowHead}>
               <strong className="small" style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
@@ -507,20 +448,6 @@ export function LocalStorageGovernance({
                         ({overview.uploaded_local_count || 0} 张 · {formatStorageBytes(overview.uploaded_local_bytes || 0)})
                       </span>
                     </span>
-                    <label className="small muted" style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-                      <Folder size={13} aria-hidden />
-                      <select
-                        aria-label="按项目限定已上传图床本地原图清理范围"
-                        className={styles.miniSelect}
-                        value={uploadedCleanupProjectId}
-                        onChange={(e) => setUploadedCleanupProjectId(e.target.value)}
-                      >
-                        <option value="">全部项目</option>
-                        {projects.map((p) => (
-                          <option key={p.id} value={p.id}>{projectOptionLabel(p, projects)}</option>
-                        ))}
-                      </select>
-                    </label>
                   </div>
                   <button
                     type="button"
@@ -551,20 +478,6 @@ export function LocalStorageGovernance({
                       >
                         {AGE_OPTIONS.map((opt) => (
                           <option key={opt.value} value={opt.value}>{opt.label}</option>
-                        ))}
-                      </select>
-                    </label>
-                    <label className="small muted" style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-                      <Folder size={13} aria-hidden />
-                      <select
-                        aria-label="按项目限定清理范围"
-                        className={styles.miniSelect}
-                        value={cleanupProjectId}
-                        onChange={(e) => setCleanupProjectId(e.target.value)}
-                      >
-                        <option value="">全部项目</option>
-                        {projects.map((p) => (
-                          <option key={p.id} value={p.id}>{projectOptionLabel(p, projects)}</option>
                         ))}
                       </select>
                     </label>

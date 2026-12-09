@@ -62,7 +62,6 @@ async def local_storage_cleanup_preview(
         user["id"],
         action=str(body.get("action") or ""),
         older_than_days=body.get("older_than_days"),
-        project_id=body.get("project_id"),
     )
     return ok(result, request)
 
@@ -83,7 +82,6 @@ async def local_storage_cleanup(
         user["id"],
         action=str(body.get("action") or ""),
         older_than_days=body.get("older_than_days"),
-        project_id=body.get("project_id"),
     )
     return ok(result, request)
 

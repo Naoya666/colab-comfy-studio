@@ -221,12 +221,11 @@ def test_single_asset_upload_move_offload_pull_and_delete(imgbed_env):
     client, store, _data_dir, headers, fake = imgbed_env
     _configure_imgbed(client, headers, root_folder="colab-studio")
 
-    proj = store.create("projects", "owner", {"title": "角色设计"})
     png_raw = _make_png_with_workflow_and_color()
-    fav_asset = save_asset(store, "owner", proj["id"], png_raw, "hero.png", source_job_id="job-1")
+    fav_asset = save_asset(store, "owner", None, png_raw, "hero.png", source_job_id="job-1")
     store.update("assets", fav_asset["id"], {"favorite": True}, "owner")
 
-    stripped_asset = save_asset(store, "owner", proj["id"], png_raw, "share.png", source_job_id="job-2")
+    stripped_asset = save_asset(store, "owner", None, png_raw, "share.png", source_job_id="job-2")
 
     # 1. Path traversal rejected
     r_bad_path = client.post(
@@ -380,30 +379,29 @@ def test_batch_imgbed_upload_and_delete(imgbed_env):
     client, store, _data_dir, headers, _fake = imgbed_env
     _configure_imgbed(client, headers, root_folder="colab-studio")
 
-    p1 = store.create("projects", "owner", {"title": "项目甲"})
-    p2 = store.create("projects", "owner", {"title": "项目乙"})
     png_raw = _make_png_with_workflow_and_color()
 
-    a1 = save_asset(store, "owner", p1["id"], png_raw, "one.png", source_job_id="j1")
-    a2 = save_asset(store, "owner", p2["id"], png_raw, "two.png", source_job_id="j2")
+    a1 = save_asset(store, "owner", None, png_raw, "one.png", source_job_id="j1")
+    a2 = save_asset(store, "owner", None, png_raw, "two.png", source_job_id="j2")
     diag = save_asset(
         store,
         "owner",
-        p1["id"],
+        None,
         b'{"ok": true}',
         "diag.json",
         source_job_id="j3",
         metadata={"system_smoke": True},
     )
 
-    # Batch upload by_project across two projects + one non-image
+    # Batch upload custom folder across two images + one non-image
     r_bu = client.post(
         "/api/assets/batch-imgbed-upload",
         headers=headers,
         json={
             "asset_ids": [a1["id"], a2["id"], diag["id"]],
             "mode": "stripped",
-            "folder_mode": "by_project",
+            "folder_mode": "custom",
+            "sub_folder": "精选",
         },
     )
     assert r_bu.status_code == 200, r_bu.text
@@ -412,8 +410,8 @@ def test_batch_imgbed_upload_and_delete(imgbed_env):
     assert bu["skipped_count"] == 1
     assert bu["failed_count"] == 0
     by_id = {r["asset_id"]: r for r in bu["results"]}
-    assert by_id[a1["id"]]["folder"] == "colab-studio/项目甲"
-    assert by_id[a2["id"]]["folder"] == "colab-studio/项目乙"
+    assert by_id[a1["id"]]["folder"] == "colab-studio/精选"
+    assert by_id[a2["id"]]["folder"] == "colab-studio/精选"
     assert by_id[diag["id"]]["status"] == "skipped"
 
     # Re-running batch upload skips already-uploaded items
@@ -431,14 +429,14 @@ def test_batch_imgbed_upload_and_delete(imgbed_env):
     assert r_bu2.json()["data"]["uploaded_count"] == 0
     assert r_bu2.json()["data"]["skipped_count"] == 2
 
-    # Offload a1 locally, then verify batch delete requires confirm_data_loss
+    # Offload locally, then verify batch delete requires confirm_data_loss
     r_off = client.post(
         "/api/gpu/storage/local/cleanup",
         headers=headers,
-        json={"action": "uploaded_local_originals", "project_id": p1["id"], "confirmed": True},
+        json={"action": "uploaded_local_originals", "confirmed": True},
     )
     assert r_off.status_code == 200
-    assert r_off.json()["data"]["deleted_count"] == 1
+    assert r_off.json()["data"]["deleted_count"] == 2
 
     r_bd_block = client.post(
         "/api/assets/batch-imgbed-delete",
@@ -523,9 +521,8 @@ def test_switching_imgbed_site_blocks_move_and_delete_on_new_site(imgbed_env, mo
         },
     ).status_code == 200
 
-    proj = store.create("projects", "owner", {"title": "切换测试"})
     png_raw = _make_png_with_workflow_and_color()
-    asset = save_asset(store, "owner", proj["id"], png_raw, "hero.png", source_job_id="job-a")
+    asset = save_asset(store, "owner", None, png_raw, "hero.png", source_job_id="job-a")
     r_up = client.post(
         f"/api/assets/{asset['id']}/imgbed/upload",
         headers=headers,
@@ -601,10 +598,9 @@ def test_local_cleanup_skips_asset_when_remote_copy_missing(imgbed_env):
     client, store, _data_dir, headers, fake = imgbed_env
     _configure_imgbed(client, headers, root_folder="colab-studio")
 
-    proj = store.create("projects", "owner", {"title": "远端校验"})
     png_raw = _make_png_with_workflow_and_color()
-    alive_asset = save_asset(store, "owner", proj["id"], png_raw, "alive.png", source_job_id="j-alive")
-    gone_asset = save_asset(store, "owner", proj["id"], png_raw, "gone.png", source_job_id="j-gone")
+    alive_asset = save_asset(store, "owner", None, png_raw, "alive.png", source_job_id="j-alive")
+    gone_asset = save_asset(store, "owner", None, png_raw, "gone.png", source_job_id="j-gone")
 
     r1 = client.post(f"/api/assets/{alive_asset['id']}/imgbed/upload", headers=headers, json={"mode": "original"})
     r2 = client.post(f"/api/assets/{gone_asset['id']}/imgbed/upload", headers=headers, json={"mode": "original"})
@@ -641,9 +637,8 @@ def test_concurrent_imgbed_delete_and_local_cleanup_never_lose_both_copies(imgbe
     client, store, _data_dir, headers, fake = imgbed_env
     _configure_imgbed(client, headers, root_folder="colab-studio")
 
-    proj = store.create("projects", "owner", {"title": "并发保护"})
     png_raw = _make_png_with_workflow_and_color()
-    asset = save_asset(store, "owner", proj["id"], png_raw, "race.png", source_job_id="j-race")
+    asset = save_asset(store, "owner", None, png_raw, "race.png", source_job_id="j-race")
 
     r_up = client.post(f"/api/assets/{asset['id']}/imgbed/upload", headers=headers, json={"mode": "original"})
     assert r_up.status_code == 200, r_up.text

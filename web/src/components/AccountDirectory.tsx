@@ -512,7 +512,7 @@ export function AccountDirectory({ accounts: suppliedAccounts, accountsLoaded = 
         const operation = `account-replace-${account.account_id}-${targetId}-${migrate.join(',')}-${archiveSource}-${copy}`;
         await replaceGoogleAccount(account.account_id, {
           target_account_id: targetId || null, migrate_kinds: migrate, archive_source: archiveSource,
-          copy_account_settings: { drive_account_id: copy, allow_allocation: copy, projects: copy, workflows: copy },
+          copy_account_settings: { drive_account_id: copy, allow_allocation: copy, workflows: copy },
         }, keyFor(operation));
         finishKey(operation);
       }

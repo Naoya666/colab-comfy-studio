@@ -137,14 +137,6 @@ def is_colab_account_schedulable(
         return False, "ACCOUNT_ALLOCATION_DISABLED"
     if require_allow_allocation and requested_spec is not None and not account_allows_allocation_spec(account_row, requested_spec):
         return False, "ACCOUNT_SPEC_ALLOCATION_DISABLED"
-    allowed_projects = None
-    for key in ("allowed_projects", "allowed_project_ids", "project_ids", "projects"):
-        value = account_row.get(key)
-        if value:
-            allowed_projects = value
-            break
-    if project_id and allowed_projects and project_id not in set(allowed_projects):
-        return False, "ACCOUNT_PROJECT_NOT_ALLOWED"
     return True, None
 
 
@@ -180,7 +172,6 @@ def account_error(code, *, account_alias: str | None = None, spec: Any = None):
         "ACCOUNT_COLAB_NOT_CONNECTED": "账号尚未授权 Colab 算力",
         "ACCOUNT_DISABLED": "账号已停用，请启用或切换账号",
         "ACCOUNT_ALLOCATION_DISABLED": "账号未允许分配算力",
-        "ACCOUNT_PROJECT_NOT_ALLOWED": "账号未授权当前项目",
     }
     return APIError(code, messages[code], 409)
 

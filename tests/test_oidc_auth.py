@@ -280,12 +280,12 @@ def test_oidc_full_rs256_pkce_flow_and_session_recovery(monkeypatch):
             "id": "owner",
             "role": "admin",
         }
-        create_proj = client.post(
-            "/api/gpu/projects",
-            json={"title": "OIDC Project"},
-            headers={"Authorization": f"Bearer {bearer}"},
+        create_account = client.post(
+            "/api/gpu/accounts",
+            json={"alias": "OIDC Account"},
+            headers={"Authorization": f"Bearer {bearer}", "Idempotency-Key": "oidc-create-account"},
         )
-        assert create_proj.status_code == 201
+        assert create_account.status_code == 201
 
         # Local logout clears Studio session without redirecting to Authentik.
         logout = client.post("/api/auth/logout")

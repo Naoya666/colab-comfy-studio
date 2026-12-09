@@ -53,7 +53,7 @@ test('all 4 account selector entrypoints are wired to AccountSelectOptions with 
   // Audit regressions: effectiveAccount for balance check, no dead duplicated blocks, invalid/empty select guards
   assert.match(nativePage, /row\.account_id === effectiveAccount/);
   assert.equal((reverseModal.match(/const selectedAccountLabel =/g) || []).length, 1);
-  assert.match(reverseModal, /getReverseCatalog\(provider,\s*catalogAccount,\s*controller\.signal,\s*projectId,\s*catalogStrategy\)/);
+  assert.match(reverseModal, /getReverseCatalog\(provider,\s*catalogAccount,\s*controller\.signal,\s*catalogStrategy\)/);
   assert.match(reverseModal, /invalidAccountLabel=/);
   assert.match(reverseModal, /forceShowAutoOption=/);
   assert.match(modelSettings, /allow_allocation !== false/);

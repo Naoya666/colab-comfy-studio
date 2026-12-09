@@ -18,6 +18,8 @@ test('imgbed path formatting, project segment sanitization, and share link helpe
   const mod = await loadTsModule('src/lib/imgbed.ts');
   assert.equal(mod.normalizeDisplayFolder('/colab-studio//角色/'), 'colab-studio/角色');
   assert.equal(mod.sanitizeProjectFolderSegment('角色 / 设定: v1, test'), '角色 - 设定- v1- test');
+  assert.equal(mod.sanitizeDriveSubfolder('2026-12/角色A/SeedVR2'), '2026-12/角色A/SeedVR2');
+  assert.equal(mod.sanitizeDriveSubfolder(''), '');
   assert.equal(mod.formatRootPrefix('/colab-studio/'), '/colab-studio/');
   assert.equal(mod.formatRootPrefix(''), '/');
   assert.equal(mod.formatImgBedFullPath('colab-studio', '项目A/精选'), '/colab-studio/项目A/精选');
@@ -46,6 +48,14 @@ test('Settings, LocalStorageGovernance, GalleryViewer, and NativeGalleryPanel wi
 
   const nativeGallery = fs.readFileSync(path.resolve('src/components/NativeGalleryPanel.tsx'), 'utf8');
   assert.match(nativeGallery, /ImgBedBatchModal/);
-  assert.match(nativeGallery, /批量上传图床/);
-  assert.match(nativeGallery, /批量从图床删除/);
+  assert.match(nativeGallery, /上传图床/);
+
+  const assetModal = fs.readFileSync(path.resolve('src/components/ImgBedAssetModal.tsx'), 'utf8');
+  assert.match(assetModal, /sanitizeDriveSubfolder\(props\.asset\.subfolder\)/);
+  assert.doesNotMatch(assetModal, /isNative\s*\?\s*'native'/);
+
+  const batchModal = fs.readFileSync(path.resolve('src/components/ImgBedBatchModal.tsx'), 'utf8');
+  assert.match(batchModal, /setFolderMode\('by_subfolder'\)/);
+  assert.match(batchModal, /与 Drive 目录保持一致/);
+  assert.doesNotMatch(batchModal, /by_project/);
 });

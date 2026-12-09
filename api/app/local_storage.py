@@ -527,8 +527,6 @@ def _scan_temp_and_orphans(
 def _build_local_storage_state(st, owner_id: str, *, now: float | None = None) -> dict[str, Any]:
     current = time.time() if now is None else now
     raw_assets = st.list("assets", owner_id)
-    raw_projects = st.list("projects", owner_id)
-    project_titles = {str(p["id"]): str(p.get("title") or p["id"]) for p in raw_projects}
     known_asset_ids = {str(a["id"]) for a in raw_assets}
     protections = _collect_active_protections(st, owner_id, known_asset_ids, raw_assets)
     protected_asset_ids = protections["protected_asset_ids"]
@@ -542,27 +540,6 @@ def _build_local_storage_state(st, owner_id: str, *, now: float | None = None) -
     missing_disk_assets = 0
     offloaded_asset_count = 0
 
-    project_buckets: dict[str, dict[str, Any]] = {}
-
-    def _project_bucket(pid: str) -> dict[str, Any]:
-        key = pid or "__unassigned__"
-        bucket = project_buckets.get(key)
-        if bucket is None:
-            bucket = {
-                "project_id": pid,
-                "title": project_titles.get(pid) or (pid if pid else "未归属项目"),
-                "total_bytes": 0,
-                "total_count": 0,
-                "favorite_bytes": 0,
-                "favorite_count": 0,
-                "unfavorited_bytes": 0,
-                "unfavorited_count": 0,
-                "reference_bytes": 0,
-                "reference_count": 0,
-            }
-            project_buckets[key] = bucket
-        return bucket
-
     for asset in raw_assets:
         try:
             fp = asset_path(asset)
@@ -575,30 +552,17 @@ def _build_local_storage_state(st, owner_id: str, *, now: float | None = None) -
             offloaded_asset_count += 1
         elif not exists:
             missing_disk_assets += 1
-        pid = str(asset.get("project_id") or "")
         if _is_diagnostic_asset(asset):
             diagnostic_assets.append((asset, fp, disk_size))
         elif _is_generated_asset(asset):
-            bucket = _project_bucket(pid)
-            bucket["total_bytes"] += disk_size
-            bucket["total_count"] += 1
             if asset.get("favorite") is True:
                 outputs_favorite.append((asset, fp, disk_size))
-                bucket["favorite_bytes"] += disk_size
-                bucket["favorite_count"] += 1
             else:
                 outputs_unfavorited.append((asset, fp, disk_size))
-                bucket["unfavorited_bytes"] += disk_size
-                bucket["unfavorited_count"] += 1
             if not is_offloaded and exists and _is_uploaded_imgbed_image(asset):
                 uploaded_local_originals.append((asset, fp, disk_size))
         else:
             reference_uploads.append((asset, fp, disk_size))
-            bucket = _project_bucket(pid)
-            bucket["total_bytes"] += disk_size
-            bucket["total_count"] += 1
-            bucket["reference_bytes"] += disk_size
-            bucket["reference_count"] += 1
             if not is_offloaded and exists and _is_uploaded_imgbed_image(asset):
                 uploaded_local_originals.append((asset, fp, disk_size))
 
@@ -735,11 +699,6 @@ def _build_local_storage_state(st, owner_id: str, *, now: float | None = None) -
     studio_total_bytes = sum(cat["bytes"] for cat in categories) + pinned_thumb_bytes
     safe_reclaimable_bytes = thumb_bytes + reverse_thumb_bytes + llm_thumb_bytes + temp_bytes + diag_bytes + db_info["reclaimable_bytes"]
 
-    projects_list = sorted(
-        [b for b in project_buckets.values() if b["total_count"] > 0 or b["total_bytes"] > 0],
-        key=lambda item: (-item["total_bytes"], -item["total_count"], item["title"]),
-    )
-
     summary = {
         "scanned_at": current,
         "disk": disk,
@@ -755,7 +714,6 @@ def _build_local_storage_state(st, owner_id: str, *, now: float | None = None) -
         "protected_asset_count": len(protected_asset_ids),
         "missing_disk_assets": missing_disk_assets,
         "categories": categories,
-        "projects": projects_list,
         "database": db_info,
         "llm_generations_count": len(llm_generations_terminal),
     }
@@ -780,7 +738,7 @@ def get_local_storage_overview(st, owner_id: str) -> dict[str, Any]:
     return _build_local_storage_state(st, owner_id)["summary"]
 
 
-def _validate_cleanup_request(st, owner_id: str, action: str, older_than_days: int | None, project_id: str | None) -> tuple[str, int, str | None]:
+def _validate_cleanup_request(action: str, older_than_days: int | None) -> tuple[str, int]:
     if action not in _CLEANUP_ACTIONS:
         raise APIError("VALIDATION_ERROR", "不支持的本地清理操作类型", 422)
     days = 30
@@ -791,18 +749,13 @@ def _validate_cleanup_request(st, owner_id: str, action: str, older_than_days: i
             raise APIError("VALIDATION_ERROR", f"older_than_days 必须为 0~{_MAX_OLDER_THAN_DAYS} 的整数", 422)
         else:
             days = older_than_days
-    pid: str | None = None
-    if project_id is not None and str(project_id).strip():
-        pid = str(project_id).strip()
-        own(st, "projects", pid, {"id": owner_id})
-    return action, days, pid
+    return action, days
 
 
 def _select_unfavorited_targets(
     state: dict[str, Any],
     *,
     older_than_days: int,
-    project_id: str | None,
 ) -> tuple[list[tuple[dict, Path, int]], int]:
     now = state["now"]
     cutoff = now - older_than_days * 86400.0 if older_than_days > 0 else None
@@ -810,8 +763,6 @@ def _select_unfavorited_targets(
     targets: list[tuple[dict, Path, int]] = []
     protected_skipped = 0
     for asset, fp, disk_size in state["outputs_unfavorited"]:
-        if project_id and str(asset.get("project_id") or "") != project_id:
-            continue
         if cutoff is not None:
             created_epoch = _parse_iso_epoch(asset.get("created_at"))
             if created_epoch is None or created_epoch > cutoff:
@@ -825,15 +776,11 @@ def _select_unfavorited_targets(
 
 def _select_uploaded_local_targets(
     state: dict[str, Any],
-    *,
-    project_id: str | None,
 ) -> tuple[list[tuple[dict, Path, int]], int]:
     protected = state["protected_asset_ids"]
     targets: list[tuple[dict, Path, int]] = []
     protected_skipped = 0
     for asset, fp, disk_size in state["uploaded_local_originals"]:
-        if project_id and str(asset.get("project_id") or "") != project_id:
-            continue
         if str(asset["id"]) in protected:
             protected_skipped += 1
             continue
@@ -847,9 +794,8 @@ def preview_local_storage_cleanup(
     *,
     action: str,
     older_than_days: int | None = None,
-    project_id: str | None = None,
 ) -> dict[str, Any]:
-    action, days, pid = _validate_cleanup_request(st, owner_id, action, older_than_days, project_id)
+    action, days = _validate_cleanup_request(action, older_than_days)
     state = _build_local_storage_state(st, owner_id)
     warnings: list[str] = []
     samples: list[dict[str, Any]] = []
@@ -876,8 +822,6 @@ def preview_local_storage_cleanup(
         warnings.append("仅清理提示词助手附图历史缩略图，保留生成文本与历史记录。")
     elif action == "llm_history":
         gens = state["llm_generations_terminal"]
-        if pid:
-            gens = [g for g in gens if str(g.get("project_id") or "") == pid]
         item_count = len(gens)
         target_prefixes = tuple(f"{g['id']}_" for g in gens)
         thumb_map_bytes = sum(
@@ -912,7 +856,7 @@ def preview_local_storage_cleanup(
         for fp, sz, _ in gpu_files[:3]:
             samples.append({"name": f"{fp.parent.name}/{fp.name}", "bytes": sz, "kind": "gpu_result"})
     elif action == "uploaded_local_originals":
-        targets, protected_skipped = _select_uploaded_local_targets(state, project_id=pid)
+        targets, protected_skipped = _select_uploaded_local_targets(state)
         item_count = len(targets)
         reclaimable_bytes = sum(sz for _, _, sz in targets)
         favorite_count = sum(1 for asset, _, _ in targets if asset.get("favorite") is True)
@@ -939,7 +883,7 @@ def preview_local_storage_cleanup(
             )
         warnings.append("清理前会先生成受保护的本地 WebP 缩略图（不会被清空缩略图缓存误删），后续可随时在作品详情点击「从图床拉回本地」。")
     else:  # unfavorited_outputs
-        targets, protected_skipped = _select_unfavorited_targets(state, older_than_days=days, project_id=pid)
+        targets, protected_skipped = _select_unfavorited_targets(state, older_than_days=days)
         item_count = len(targets)
         reclaimable_bytes = sum(sz for _, _, sz in targets)
         samples = [
@@ -958,7 +902,6 @@ def preview_local_storage_cleanup(
     result: dict[str, Any] = {
         "action": action,
         "older_than_days": days if action == "unfavorited_outputs" else None,
-        "project_id": pid,
         "item_count": item_count,
         "reclaimable_bytes": reclaimable_bytes,
         "protected_skipped_count": protected_skipped,
@@ -990,9 +933,8 @@ def execute_local_storage_cleanup(
     *,
     action: str,
     older_than_days: int | None = None,
-    project_id: str | None = None,
 ) -> dict[str, Any]:
-    action, days, pid = _validate_cleanup_request(st, owner_id, action, older_than_days, project_id)
+    action, days = _validate_cleanup_request(action, older_than_days)
     state = _build_local_storage_state(st, owner_id)
     deleted_count = 0
     freed_bytes = 0
@@ -1085,8 +1027,6 @@ def execute_local_storage_cleanup(
         from .llm_image_prep import delete_generation_thumbs
 
         gens = state["llm_generations_terminal"]
-        if pid:
-            gens = [g for g in gens if str(g.get("project_id") or "") == pid]
         thumb_by_gen: dict[str, list[tuple[Path, int]]] = {}
         for fp, sz, _ in state["llm_thumb_files"]:
             gen_prefix = fp.name.rsplit("_", 1)[0] if "_" in fp.name else ""
@@ -1203,7 +1143,7 @@ def execute_local_storage_cleanup(
     elif action == "uploaded_local_originals":
         from .imgbed_routes import open_optional_client, verify_asset_remote_copy
 
-        targets, protected_skipped = _select_uploaded_local_targets(state, project_id=pid)
+        targets, protected_skipped = _select_uploaded_local_targets(state)
         skipped_count += protected_skipped
         if protected_skipped > 0:
             skipped_reasons.append(f"已跳过 {protected_skipped} 件正被活跃任务引用的作品。")
@@ -1275,7 +1215,7 @@ def execute_local_storage_cleanup(
 
     else:  # unfavorited_outputs
         repo = Repository(st)
-        targets, protected_skipped = _select_unfavorited_targets(state, older_than_days=days, project_id=pid)
+        targets, protected_skipped = _select_unfavorited_targets(state, older_than_days=days)
         skipped_count += protected_skipped
         if protected_skipped > 0:
             skipped_reasons.append(f"已跳过 {protected_skipped} 件正被活跃任务引用的作品。")

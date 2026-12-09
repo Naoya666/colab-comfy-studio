@@ -1,30 +1,28 @@
 import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { LoginScreen } from './components/LoginScreen';
-import { NewProjectDialog, ProjectSheet } from './components/ProjectDialogs';
 import { GpuStatusPopover } from './components/GpuStatusPopover';
 import type { GpuStatusActionTarget } from './lib/gpu-status-summary';
 import type { JobClearRequest } from './pages/JobsPage';
 import { useGalleryState } from './hooks/useGalleryState';
 import {
-  Sparkles, Zap, Image as ImageIcon, Cpu, Settings as SettingsIcon, Folder, ChevronDown, Plus,
+  Sparkles, Zap, Image as ImageIcon, Cpu, Settings as SettingsIcon,
   Triangle, Boxes, Workflow, Layers,
 } from 'lucide-react';
 import {
   apiFetch, apiMessage, cancelGpuJob, clearGpuJobHistory,
-  createProject, deleteProject,
   getGpuComputeSpecs, getGpuJob, getGpuJobs, listGpuInstances,
-  getRecoveryStatus, getGpuSettings, getGpuUsage, getProjects,
-  isLoggedIn, logout, logoutSession, renameProject, restoreSession,
-  setDefaultProject, stopGpuCompute,
+  getRecoveryStatus, getGpuSettings, getGpuUsage,
+  isLoggedIn, logout, logoutSession, restoreSession,
+  stopGpuCompute,
   type ComputeSpec, type GpuJob, type GpuSettings,
-  type GpuUsage, type NativeOutputAsset, type Project, type Provider, type RecoveryPlan,
+  type GpuUsage, type NativeOutputAsset, type Provider, type RecoveryPlan,
 } from './lib/gpu-api';
 import type { GpuAccount, GpuInstance } from './components/AccountDirectory';
 import type { ReverseLaunchSource } from './components/ImageReverseModal';
 import { Segmented } from './components/ui';
 import { ConfirmDialog, ToastStack, type ToastItem } from './components/Feedback';
 import { resolveGpuCheckRequest } from './lib/colab-check';
-import { isSystemJob, pickInitialProjectId, projectOptionLabel, projectTitleById } from './lib/project-label';
+import { isSystemJob } from './lib/project-label';
 import { OIDC_REDIRECT_AT_KEY, OIDC_RETURN_HASH_KEY, STUDIO_LOGOUT_KEY, hasStudioLogout, setStudioLogout } from './lib/oidc-auth';
 import {
   readStoredWorkflowInspect,
@@ -51,7 +49,7 @@ import {
   type SettingsSection,
 } from './lib/route-state';
 import {
-  instanceIdOf, keyId, record, savedProjectId, saveProjectId, uniqueBy,
+  instanceIdOf, keyId, record, uniqueBy,
 } from './lib/create-runtime-prefs';
 import styles from './gpu.module.css';
 
@@ -135,12 +133,7 @@ export default function App() {
     return () => { current = false; };
   }, [loggedIn]);
 
-  const [projects, setProjects] = useState<Project[]>([]);
-  const [projectId, setProjectId] = useState('');
-  const [jobsProjectFilter, setJobsProjectFilter] = useState('');
   const [showSystemJobs, setShowSystemJobs] = useState(false);
-  const [showProjectSheet, setShowProjectSheet] = useState(false);
-  const [showNewProject, setShowNewProject] = useState(false);
   const [showGpuStatus, setShowGpuStatus] = useState(false);
   const closeGpuStatus = useCallback(() => setShowGpuStatus(false), []);
   const lastStatusRefreshRef = useRef(0);
@@ -179,7 +172,6 @@ export default function App() {
   const resourceSequenceRef = useRef(0);
   const appliedResourceSequenceRef = useRef(0);
 
-  const activeProject = projects.find((p) => p.id === projectId);
   const realEnabled = Boolean(settings?.real_enabled) && settings?.offline_mode !== true;
   const activeProvider: Provider = realEnabled ? 'colab' : 'mock';
   const detailRevision = jobs.find((job) => job.id === detailId)?.updated_at;
@@ -300,20 +292,11 @@ export default function App() {
   useEffect(() => {
     if (!loggedIn) return;
     let alive = true;
-    Promise.allSettled([getProjects(), getGpuSettings()]).then(([projR, setR]) => {
-      if (!alive) return;
-      if (projR.status === 'fulfilled') {
-        setProjects(projR.value);
-        const list = projR.value;
-        setProjectId((curr) => {
-          if (curr && list.some((p) => p.id === curr)) return curr;
-          return pickInitialProjectId(list, savedProjectId());
-        });
-      } else {
-        setError(apiMessage(projR.reason));
-      }
-      if (setR.status === 'fulfilled') setSettings(setR.value);
-    }).catch((cause) => alive && setError(apiMessage(cause)));
+    getGpuSettings()
+      .then((value) => {
+        if (alive) setSettings(value);
+      })
+      .catch((cause) => alive && setError(apiMessage(cause)));
     return () => { alive = false; };
   }, [loggedIn, loginRefresh]);
 
@@ -365,7 +348,7 @@ export default function App() {
     const seq = ++jobSequence.current;
     if (!signal) setRefreshingJobs(true);
     try {
-      const next = await getGpuJobs(undefined, signal);
+      const next = await getGpuJobs(signal);
       if (!signal?.aborted && seq === jobSequence.current) {
         setJobs(next);
         setJobError('');
@@ -416,78 +399,12 @@ export default function App() {
     }
   }
 
-  function chooseProject(id: string, opts?: { syncView?: boolean }) {
-    setProjectId(id);
-    saveProjectId(id);
-    if (opts?.syncView) {
-      if (tab === '任务') setJobsProjectFilter(id);
-    }
-  }
-
-  async function createLocalProject(title: string): Promise<boolean> {
-    try {
-      const created = await createProject(title);
-      setProjects((curr) => [created, ...curr.filter((item) => item.id !== created.id)]);
-      chooseProject(created.id, { syncView: true });
-      pushToast(`已创建项目「${created.title}」`, 'success');
-      return true;
-    } catch (cause) {
-      pushToast(apiMessage(cause), 'error');
-      return false;
-    }
-  }
-
-  async function renameLocalProject(id: string, title: string): Promise<boolean> {
-    try {
-      const updated = await renameProject(id, title);
-      setProjects((curr) => curr.map((item) => (item.id === id ? updated : item)));
-      pushToast(`已重命名为「${updated.title}」`, 'success');
-      return true;
-    } catch (cause) {
-      pushToast(apiMessage(cause), 'error');
-      return false;
-    }
-  }
-
-  async function setDefaultLocalProject(id: string): Promise<boolean> {
-    try {
-      const updated = await setDefaultProject(id);
-      setProjects((curr) => curr.map((item) => ({ ...item, is_default: item.id === updated.id })));
-      pushToast(`已将「${updated.title}」设为默认项目`, 'success');
-      return true;
-    } catch (cause) {
-      pushToast(apiMessage(cause), 'error');
-      return false;
-    }
-  }
-
-  async function removeLocalProject(project: Project): Promise<boolean> {
-    try {
-      const id = project.id;
-      await deleteProject(id);
-      const nextList = projects.filter((item) => item.id !== id);
-      setProjects(nextList);
-      if (projectId === id) {
-        const nextId = pickInitialProjectId(nextList, '');
-        setProjectId(nextId);
-        saveProjectId(nextId);
-      }
-      if (jobsProjectFilter === id) setJobsProjectFilter('');
-      pushToast('已删除项目', 'info');
-      return true;
-    } catch (cause) {
-      pushToast(apiMessage(cause), 'error');
-      return false;
-    }
-  }
-
   async function clearJobs(request: JobClearRequest) {
     await action('clear-jobs', async () => {
       const res = await clearGpuJobHistory({
         scope: request.scope,
         job_ids: request.jobIds,
         include_system: request.includeSystem,
-        project_id: jobsProjectFilter || undefined,
       });
       if (detailId && res.cleared > 0) setDetailId('');
       await refreshJobs();
@@ -569,10 +486,10 @@ export default function App() {
   }
 
   const keyStateRef = useRef({
-    gs, detailId, tab, confirm, showProjectSheet, showNewProject, showGpuStatus,
+    gs, detailId, tab, confirm, showGpuStatus,
   });
   keyStateRef.current = {
-    gs, detailId, tab, confirm, showProjectSheet, showNewProject, showGpuStatus,
+    gs, detailId, tab, confirm, showGpuStatus,
   };
 
   useEffect(() => {
@@ -585,12 +502,10 @@ export default function App() {
         if (document.querySelector('[data-lightbox="true"]')) return;
         if (state.gs.confirmDeleteNative) state.gs.setConfirmDeleteNative(null);
         else if (state.confirm) setConfirm(null);
-        else if (state.showNewProject) setShowNewProject(false);
-        else if (state.showProjectSheet) setShowProjectSheet(false);
         else if (state.showGpuStatus) setShowGpuStatus(false);
         else if (state.gs.activeViewerItem) state.gs.closeViewers();
         else if (state.detailId && state.tab === '任务') setDetailId('');
-      } else if (!typing && state.gs.activeViewerItem && !state.confirm && !state.gs.confirmDeleteNative && !state.showNewProject && !state.showProjectSheet && !state.showGpuStatus) {
+      } else if (!typing && state.gs.activeViewerItem && !state.confirm && !state.gs.confirmDeleteNative && !state.showGpuStatus) {
         if (e.key === 'ArrowLeft') { e.preventDefault(); state.gs.stepActiveViewer(-1); }
         else if (e.key === 'ArrowRight') { e.preventDefault(); state.gs.stepActiveViewer(1); }
       }
@@ -691,9 +606,6 @@ export default function App() {
   function openJobFromViewer(jobId: string) {
     gs.closeViewers();
     const target = jobs.find((j) => j.id === jobId);
-    if (jobsProjectFilter && target && target.project_id !== jobsProjectFilter) {
-      setJobsProjectFilter('');
-    }
     if (target && isSystemJob(target)) {
       setShowSystemJobs(true);
     }
@@ -790,20 +702,6 @@ export default function App() {
           </span>
         </div>
         <div className="topbarActions">
-          <button
-            className="projectChip"
-            type="button"
-            aria-label="切换项目"
-            title={activeProject ? `当前项目：${projectOptionLabel(activeProject, projects)}（点击切换与管理）` : '选择与管理项目'}
-            onClick={() => { setShowGpuStatus(false); setShowProjectSheet(true); }}
-          >
-            <Folder size={15} strokeWidth={1.6} aria-hidden />
-            <span>{activeProject ? projectOptionLabel(activeProject, projects) : '选择项目'}</span>
-            <ChevronDown size={14} strokeWidth={1.6} aria-hidden />
-          </button>
-          <button className="iconButton" type="button" aria-label="新建项目" title="新建项目" onClick={() => { setShowGpuStatus(false); setShowNewProject(true); }}>
-            <Plus size={18} strokeWidth={1.6} aria-hidden />
-          </button>
           <GpuStatusPopover
             open={showGpuStatus}
             desktop={desktop}
@@ -852,24 +750,10 @@ export default function App() {
         })}
       </nav>
 
-      <ProjectSheet
-        open={showProjectSheet}
-        projects={projects}
-        projectId={projectId}
-        onClose={() => setShowProjectSheet(false)}
-        onSelect={(id) => chooseProject(id, { syncView: true })}
-        onRename={renameLocalProject}
-        onSetDefault={setDefaultLocalProject}
-        onDelete={removeLocalProject}
-      />
-      <NewProjectDialog open={showNewProject} onClose={() => setShowNewProject(false)} onCreate={createLocalProject} />
-
       <main className={styles.page}>
         <Suspense fallback={<p className="muted small" role="status">正在加载页面…</p>}>
           {tab === '创作' && (
             <NativeCreatePage
-              projectId={projectId || null}
-              projectTitle={projectId ? projectTitleById(projectId, projects) : undefined}
               desktop={desktop}
               realEnabled={realEnabled}
               provider={activeProvider}
@@ -990,9 +874,6 @@ export default function App() {
             <div className={styles.detailWorkspace}>
               <TasksPanel
                 jobs={jobs}
-                projects={projects}
-                projectFilter={jobsProjectFilter}
-                onProjectFilterChange={setJobsProjectFilter}
                 showSystemJobs={showSystemJobs}
                 onShowSystemJobsChange={setShowSystemJobs}
                 workflows={[]}
@@ -1059,7 +940,6 @@ export default function App() {
             <SettingsPanel
               accounts={accounts}
               accountsLoaded={accountsLoaded}
-              projects={projects}
               section={settingsSection}
               onSectionChange={setSettingsSection}
               onLocalStorageMutated={() => {

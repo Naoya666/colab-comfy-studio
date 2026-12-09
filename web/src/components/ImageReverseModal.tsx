@@ -87,10 +87,9 @@ export type ReverseLaunchSource =
   | { kind: 'file'; file: File; label?: string; token: string };
 
 export function ImageReverseModal({
-  projectId, workflow, promptIsJson, realEnabled, initialProvider, initialAccount, initialAccountStrategy, accounts, balances, referenceId,
+  workflow, promptIsJson, realEnabled, initialProvider, initialAccount, initialAccountStrategy, accounts, balances, referenceId,
   initialJob, initialSource, onJob, onClose, onApply, onRatio,
 }: {
-  projectId: string;
   workflow: ReverseBinding | null;
   promptIsJson: boolean;
   realEnabled: boolean;
@@ -209,7 +208,7 @@ export function ImageReverseModal({
     setError('');
     const catalogAccount = provider === 'colab' ? effectiveAccount : '';
     const catalogStrategy = provider === 'colab' && !effectiveAccount ? accountStrategy : undefined;
-    void getReverseCatalog(provider, catalogAccount, controller.signal, projectId, catalogStrategy).then((next) => {
+    void getReverseCatalog(provider, catalogAccount, controller.signal, catalogStrategy).then((next) => {
       if (!controller.signal.aborted) {
         setCatalog(next);
         if (next.llm_vision_providers?.length) {
@@ -228,7 +227,7 @@ export function ImageReverseModal({
       if (!controller.signal.aborted) setError(apiMessage(cause));
     });
     return () => controller.abort();
-  }, [accountStrategy, effectiveAccount, initialJob, projectId, provider]);
+  }, [accountStrategy, effectiveAccount, initialJob, provider]);
 
   useEffect(() => {
     if (initialJob) return;
@@ -691,7 +690,6 @@ export function ImageReverseModal({
       const next = await previewReverseJob({
         ...selection,
         ...(isHfSpace ? { compute_spec: null, account_id: null } : {}),
-        project_id: projectId,
       });
       setPreview(next);
       setSelected(next.create_new.target_mode === 'hf_space' && next.create_new.selectable ? targetKey(next.create_new) : '');
@@ -726,7 +724,6 @@ export function ImageReverseModal({
       expected_provider_version: selectedLlmProvider.version,
       expected_target: selectedLlmProvider.canonical_target,
       expected_model: selectedLlmProvider.model,
-      project_id: projectId,
       staged_image_id: stage.staged_image_id,
       target_mode: 'llm_api',
       target_instance_id: null,
@@ -776,7 +773,7 @@ export function ImageReverseModal({
     const body: ReverseSubmission = {
       ...selection,
       ...(isHfSpace ? { compute_spec: null, account_id: null, expected_space_url: target.space_url } : {}),
-      project_id: projectId, staged_image_id: stage.staged_image_id,
+      staged_image_id: stage.staged_image_id,
       target_mode: target.target_mode, target_instance_id: target.target_instance_id || null,
       confirm_lifetime_shortening: shortening, output_style: currentStyle,
       ...(currentStyle === 'workflow_json' && workflow ? {

@@ -43,11 +43,10 @@ def png(prompt="sunlight over a mountain"):
 def studio(tmp_path, monkeypatch):
     store = Store(f"sqlite:///{tmp_path / 'reverse.sqlite'}")
     repo = Repository(store)
-    project = store.create("projects", OWNER, {"title": "Reverse testing"})
     monkeypatch.setattr(app.state, "store", store, raising=False)
     monkeypatch.setitem(app.dependency_overrides, current_user, lambda: {"id": OWNER, "role": "admin"})
     with TestClient(app) as client:
-        yield client, repo, project["id"]
+        yield client, repo, "default"
 
 
 def stage(client):
@@ -60,7 +59,7 @@ def stage(client):
 
 
 def submission(project_id, staged, **changes):
-    return {"project_id": project_id, "staged_image_id": staged, "model_key": "wd14-swinv2-v3",
+    return {"staged_image_id": staged, "model_key": "wd14-swinv2-v3",
             "output_style": "danbooru_tags", "compute_spec": CPU, "target_mode": "create_new", **changes}
 
 

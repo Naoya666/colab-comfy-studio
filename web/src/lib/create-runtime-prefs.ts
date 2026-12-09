@@ -6,7 +6,6 @@ import {
 } from './account-selection';
 import type { GpuInstance } from '../components/AccountDirectory';
 
-const PROJECT_KEY = 'colab-gpu-studio-project';
 const CREATE_RUNTIME_PREFS_KEY = 'studio-create-runtime-prefs';
 
 export type SavedCreateRuntimePrefs = {
@@ -99,12 +98,4 @@ export function loadCreateRuntimePrefs(): SavedCreateRuntimePrefs {
 
 export function saveCreateRuntimePrefs(prefs: SavedCreateRuntimePrefs): void {
   try { localStorage.setItem(CREATE_RUNTIME_PREFS_KEY, JSON.stringify(prefs)); } catch { /* storage can be unavailable */ }
-}
-
-export function savedProjectId(): string {
-  try { return localStorage.getItem(PROJECT_KEY) || ''; } catch { return ''; }
-}
-
-export function saveProjectId(id: string): void {
-  try { if (id) localStorage.setItem(PROJECT_KEY, id); } catch { /* storage can be unavailable */ }
 }

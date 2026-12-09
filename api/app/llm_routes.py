@@ -240,14 +240,12 @@ def post_presets_dry_run(
         preset_id = str(body.get("preset_id") or "builtin:creation_smart_expand")
         preset = get_preset(store, user["id"], preset_id)
 
-    project_id = str(body.get("project_id") or "").strip() or None
     workflow_id = str(body.get("workflow_id") or "").strip() or None
     params_snapshot = body.get("params_snapshot") if isinstance(body.get("params_snapshot"), dict) else {}
 
     wf_ctx = build_workflow_context(
         store,
         user["id"],
-        project_id=project_id,
         workflow_id=workflow_id,
         params_snapshot=params_snapshot,
     )
@@ -482,7 +480,6 @@ def post_generations_clear(
     store=Depends(get_store),
 ):
     payload = body or {}
-    project_id = str(payload.get("project_id") or "").strip() or None
     state = str(payload.get("state") or "").strip() or None
     older_than_days = payload.get("older_than_days")
     if older_than_days is not None:
@@ -491,7 +488,6 @@ def post_generations_clear(
     result = clear_generations(
         store,
         user["id"],
-        project_id=project_id,
         state=state,
         older_than_days=older_than_days,
     )
@@ -501,7 +497,6 @@ def post_generations_clear(
 @llm_router.get("/generations")
 def get_generations(
     request: Request,
-    project_id: str | None = Query(default=None),
     workflow_key: str | None = Query(default=None),
     state: str | None = Query(default=None),
     q: str | None = Query(default=None),
@@ -513,7 +508,6 @@ def get_generations(
     result = list_generations(
         store,
         user["id"],
-        project_id=project_id,
         workflow_key=workflow_key,
         state=state,
         q=q,

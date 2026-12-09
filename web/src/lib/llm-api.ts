@@ -238,7 +238,6 @@ export interface LlmGeneration {
 }
 
 export interface LlmStartGenerationInput {
-  project_id?: string | null;
   workflow_id?: string | null;
   params_snapshot?: Record<string, unknown>;
   preset_id?: string;
@@ -375,7 +374,6 @@ export const importLlmPresets = (bundle: unknown) =>
 export const dryRunLlmPreset = (body: {
   preset?: Partial<LlmPreset>;
   preset_id?: string;
-  project_id?: string | null;
   workflow_id?: string | null;
   params_snapshot?: Record<string, unknown>;
   user_input?: string;
@@ -426,7 +424,6 @@ export const cancelLlmGeneration = (generationId: string) =>
 
 export const listLlmGenerations = (
   params?: {
-    project_id?: string | null;
     workflow_key?: string | null;
     state?: string | null;
     q?: string | null;
@@ -436,7 +433,6 @@ export const listLlmGenerations = (
   signal?: AbortSignal,
 ) => {
   const sp = new URLSearchParams();
-  if (params?.project_id) sp.set('project_id', params.project_id);
   if (params?.workflow_key) sp.set('workflow_key', params.workflow_key);
   if (params?.state) sp.set('state', params.state);
   if (params?.q) sp.set('q', params.q);
@@ -457,7 +453,7 @@ export const deleteLlmGeneration = (generationId: string) =>
     method: 'DELETE',
   });
 
-export const clearLlmGenerations = (body?: { project_id?: string | null; state?: string | null; older_than_days?: number }) =>
+export const clearLlmGenerations = (body?: { state?: string | null; older_than_days?: number }) =>
   apiFetch<{ deleted: number; thumbs_deleted: number }>('/api/llm/generations/clear', {
     method: 'POST',
     body: JSON.stringify(body || {}),

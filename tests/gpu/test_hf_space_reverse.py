@@ -44,11 +44,10 @@ def make_png() -> bytes:
 def studio(tmp_path, monkeypatch):
     store = Store(f"sqlite:///{tmp_path / 'hf_reverse.sqlite'}")
     repo = Repository(store)
-    project = store.create("projects", OWNER, {"title": "HF Reverse Project"})
     monkeypatch.setattr(app.state, "store", store, raising=False)
     monkeypatch.setitem(app.dependency_overrides, current_user, lambda: {"id": OWNER, "role": "admin"})
     with TestClient(app) as client:
-        yield client, store, repo, project["id"]
+        yield client, store, repo, "default"
 
 
 def stage_image(client: TestClient) -> str:
@@ -340,7 +339,7 @@ def test_hf_space_reverse_job_lifecycle_validation_and_scheduler_isolation(studi
     # 2. Preview for WD14 returns selectable 0-CU hf_space target; VLM is rejected
     prev_ok = client.post(
         "/api/gpu/reverse/preview",
-        json={"project_id": project_id, "model_key": "wd14-swinv2-v3", "provider": "hf_space"},
+        json={"model_key": "wd14-swinv2-v3", "provider": "hf_space"},
     )
     assert prev_ok.status_code == 200
     assert prev_ok.json()["data"]["create_new"]["target_mode"] == "hf_space"
@@ -349,7 +348,7 @@ def test_hf_space_reverse_job_lifecycle_validation_and_scheduler_isolation(studi
 
     prev_vlm = client.post(
         "/api/gpu/reverse/preview",
-        json={"project_id": project_id, "model_key": "joycaption-beta-one-q4", "provider": "hf_space"},
+        json={"model_key": "joycaption-beta-one-q4", "provider": "hf_space"},
     )
     assert prev_vlm.status_code == 200
     assert prev_vlm.json()["data"]["create_new"]["selectable"] is False
@@ -359,7 +358,6 @@ def test_hf_space_reverse_job_lifecycle_validation_and_scheduler_isolation(studi
     bad_resp = client.post(
         "/api/gpu/reverse/jobs",
         json={
-            "project_id": project_id,
             "staged_image_id": staged_bad,
             "model_key": "joycaption-beta-one-q4",
             "provider": "hf_space",
@@ -376,7 +374,6 @@ def test_hf_space_reverse_job_lifecycle_validation_and_scheduler_isolation(studi
     sub = client.post(
         "/api/gpu/reverse/jobs",
         json={
-            "project_id": project_id,
             "staged_image_id": staged,
             "model_key": "wd14-eva02-large-v3",
             "provider": "hf_space",
@@ -430,7 +427,6 @@ def test_hf_space_reverse_job_cancel_in_flight(studio, monkeypatch):
     sub = client.post(
         "/api/gpu/reverse/jobs",
         json={
-            "project_id": project_id,
             "staged_image_id": staged,
             "model_key": "wd14-swinv2-v3",
             "provider": "hf_space",
@@ -575,7 +571,6 @@ def test_hf_space_queue_limit_and_scheduler_active_expiry(studio, monkeypatch):
     sub1 = client.post(
         "/api/gpu/reverse/jobs",
         json={
-            "project_id": project_id,
             "staged_image_id": staged1,
             "model_key": "wd14-swinv2-v3",
             "provider": "hf_space",
@@ -592,7 +587,6 @@ def test_hf_space_queue_limit_and_scheduler_active_expiry(studio, monkeypatch):
     sub2 = client.post(
         "/api/gpu/reverse/jobs",
         json={
-            "project_id": project_id,
             "staged_image_id": staged2,
             "model_key": "wd14-swinv2-v3",
             "provider": "hf_space",
@@ -647,7 +641,6 @@ def test_hf_space_queued_job_pins_submitted_space_url_and_bound_token(studio, mo
     sub = client.post(
         "/api/gpu/reverse/jobs",
         json={
-            "project_id": project_id,
             "staged_image_id": staged,
             "model_key": "wd14-swinv2-v3",
             "provider": "hf_space",
@@ -693,7 +686,6 @@ def test_hf_space_queue_full_429_is_retryable_with_same_idempotency_key_and_stag
     sub1 = client.post(
         "/api/gpu/reverse/jobs",
         json={
-            "project_id": project_id,
             "staged_image_id": staged1,
             "model_key": "wd14-swinv2-v3",
             "provider": "hf_space",
@@ -709,7 +701,6 @@ def test_hf_space_queue_full_429_is_retryable_with_same_idempotency_key_and_stag
     staged2 = stage_image(client)
     idem2 = str(uuid.uuid4())
     payload2 = {
-        "project_id": project_id,
         "staged_image_id": staged2,
         "model_key": "wd14-swinv2-v3",
         "provider": "hf_space",
@@ -738,7 +729,7 @@ def _submit_hf_job(client, project_id, stage, key, **extra):
     return client.post(
         "/api/gpu/reverse/jobs",
         json={
-            "project_id": project_id, "staged_image_id": stage, "model_key": "wd14-swinv2-v3",
+            "staged_image_id": stage, "model_key": "wd14-swinv2-v3",
             "provider": "hf_space", "target_mode": "hf_space", "output_style": "danbooru_tags", **extra,
         },
         headers={"Idempotency-Key": key},
@@ -752,7 +743,7 @@ def test_hf_stale_preview_preserves_stage_until_new_target_confirmed(studio, mon
     monkeypatch.setattr(reverse_hf_runner, "_CLIENT_FACTORY", lambda url, _: HfSpaceWdTaggerClient(url, transport=transport))
     stage = stage_image(client)
     preview = client.post("/api/gpu/reverse/preview", json={
-        "provider": "hf_space", "model_key": "wd14-swinv2-v3", "project_id": project_id,
+        "provider": "hf_space", "model_key": "wd14-swinv2-v3",
     })
     preview_url = preview.json()["data"]["create_new"]["space_url"]
     new_url = "https://other-space.example"
@@ -873,7 +864,6 @@ def test_hf_space_launch_failure_rolls_back_and_allows_idempotent_retry(studio, 
     staged = stage_image(client)
     idem_key = f"hf-retry-{uuid.uuid4()}"
     payload = {
-        "project_id": project_id,
         "staged_image_id": staged,
         "model_key": "wd14-swinv2-v3",
         "provider": "hf_space",
@@ -924,7 +914,6 @@ def test_hf_space_concurrent_same_idempotency_key_never_returns_rolled_back_job_
     staged = stage_image(client)
     idem_key = f"hf-concurrent-{uuid.uuid4()}"
     payload = {
-        "project_id": project_id,
         "staged_image_id": staged,
         "model_key": "wd14-swinv2-v3",
         "provider": "hf_space",

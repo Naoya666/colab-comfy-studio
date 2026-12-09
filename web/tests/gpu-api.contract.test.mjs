@@ -227,24 +227,10 @@ test('createGpuBatch accepts the v0.2 retain mode and envelopes are unwrapped', 
   assert.deepEqual(JSON.parse(request.init.body), { jobs: [], mode: 'retain' });
 });
 
-test('project default, batch asset move, and optional project_id queries match backend contract', async () => {
-  await api.setDefaultProject('proj/1');
-  let request = lastRequest();
-  assert.equal(request.url, '/api/gpu/projects/proj%2F1/default');
-  assert.equal(request.init.method, 'POST');
-
-  requests = [];
-  const moved = await jsonBody(api.batchMoveAssets(['a1', 'a2'], 'proj-2'));
-  assert.equal(moved.request.url, '/api/assets/batch-move');
-  assert.equal(moved.request.init.method, 'POST');
-  assert.deepEqual(moved.body, { asset_ids: ['a1', 'a2'], target_project_id: 'proj-2' });
-
+test('jobs, gallery, assets, and workflow export clients match backend contract without projects', async () => {
   requests = [];
   await api.getGpuJobs();
   assert.equal(lastRequest().url, '/api/gpu/jobs');
-  requests = [];
-  await api.getGpuJobs('p1');
-  assert.equal(lastRequest().url, '/api/gpu/jobs?project_id=p1');
 
   requests = [];
   await api.getGpuGallery();
@@ -277,10 +263,10 @@ test('batch ZIP download and local storage governance clients match backend cont
   assert.equal(lastRequest().init.method, undefined);
 
   requests = [];
-  result = await jsonBody(api.previewLocalStorageCleanup({ action: 'unfavorited_outputs', older_than_days: 30, project_id: 'p1' }));
+  result = await jsonBody(api.previewLocalStorageCleanup({ action: 'unfavorited_outputs', older_than_days: 30 }));
   assert.equal(result.request.url, '/api/gpu/storage/local/cleanup/preview');
   assert.equal(result.request.init.method, 'POST');
-  assert.deepEqual(result.body, { action: 'unfavorited_outputs', older_than_days: 30, project_id: 'p1' });
+  assert.deepEqual(result.body, { action: 'unfavorited_outputs', older_than_days: 30 });
 
   requests = [];
   result = await jsonBody(api.executeLocalStorageCleanup({ action: 'thumb_cache', confirmed: true }));

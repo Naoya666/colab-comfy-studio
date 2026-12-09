@@ -224,10 +224,6 @@ test('TSX components implement mobile lightbox fallback, scroll lock, touch dism
   assert.match(graphPreview, /useBodyScrollLock\(true\)/);
   assert.match(graphPreview, /pinchRef/);
 
-  const projectDialogs = readSrc('src/components/ProjectDialogs.tsx');
-  assert.match(projectDialogs, /useBodyScrollLock\(open\)/);
-  assert.match(projectDialogs, /<\/section>\s*<\/div>\s*<ConfirmDialog/);
-
   const createPage = readSrc('src/pages/NativeCreatePage.tsx');
   assert.match(createPage, /<ImageReverseModal/);
   assert.match(createPage, /<LlmPromptAssistantDrawer/);

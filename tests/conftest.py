@@ -75,7 +75,7 @@ def gpu_client(tmp_path, monkeypatch):
 
     st = Store("sqlite:///" + str(tmp_path / "gpu-api.db"))
     user = st.create("users", "bootstrap", {"username": "gpu-admin", "role": "admin"})
-    project = st.create("projects", user["id"], {"title": "GPU验收项目"})
+    project = {"id": "default", "title": "默认空间"}
     app.state.store = st
     monkeypatch.setattr(settings, "data_dir", tmp_path / "media")
     monkeypatch.setenv("GPU_REAL_ENABLED", "0")

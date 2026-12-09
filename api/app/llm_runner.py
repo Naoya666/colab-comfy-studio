@@ -17,7 +17,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
 from .common import APIError
-from .db import AssetRow, LlmGenerationRow, LlmStageRow, ProjectRow, utc_isoformat, utcnow
+from .db import AssetRow, LlmGenerationRow, LlmStageRow, utc_isoformat, utcnow
 from .gpu.repository import GpuJobRow, Repository
 from .integrations.openai_compat import (
     LlmApiError,
@@ -972,12 +972,6 @@ def start_generation(
             try:
                 with store.db_lock(), store.Session.begin() as session:
                     store.begin_immediate(session)
-                    if project_id:
-                        proj = session.scalar(
-                            select(ProjectRow).where(ProjectRow.id == project_id, ProjectRow.owner_id == owner_id)
-                        )
-                        if proj is None:
-                            raise APIError("NOT_FOUND", "项目不存在或不属于当前用户", 404)
                     for aid in dict.fromkeys(asset_ids):
                         asset_row = session.scalar(
                             select(AssetRow).where(AssetRow.id == aid, AssetRow.owner_id == owner_id).with_for_update()
@@ -995,7 +989,7 @@ def start_generation(
                     row = LlmGenerationRow(
                         id=generation_id,
                         owner_id=owner_id,
-                        project_id=project_id,
+                        project_id=None,
                         state="running",
                         version=0,
                         idempotency_key=idempotency_key,
@@ -1046,7 +1040,7 @@ def start_generation(
                 "state": "running",
                 "reused": False,
                 "generation": _public_generation(
-                    {"id": generation_id, "project_id": project_id, "state": "running", **gen_data},
+                    {"id": generation_id, "project_id": None, "state": "running", **gen_data},
                     include_detail=True,
                 ),
             }

@@ -436,31 +436,6 @@ def test_explicit_instance_id_overrides_max_balance_narrowing_in_allocate(env):
     assert alloc["account_id"] == "acc-low"
 
 
-def test_recovery_account_selection_enforces_project_scope(env):
-    store, repo, owner = env
-    _add_account(repo, owner, "acc-dead", "失效号", balance=10.0)
-    repo.update("accounts", "acc-dead", {"colab_auth_state": "reauth_required"}, owner)
-    _add_account(repo, owner, "acc-other-proj", "限制号", balance=250.0)
-    repo.update("accounts", "acc-other-proj", {"projects": ["proj-other"]}, owner)
-    _add_account(repo, owner, "acc-allowed", "允许号", balance=80.0)
-    repo.update("accounts", "acc-allowed", {"projects": ["proj-target"]}, owner)
-
-    with store.db_lock(), store.Session() as session:
-        picked = recovery._select_recovery_account(
-            repo,
-            session,
-            owner,
-            "acc-dead",
-            True,
-            POOL_NATIVE,
-            500.0,
-            strategy=STRATEGY_SMART,
-            project_id="proj-target",
-        )
-        assert picked is not None
-        assert picked["account_id"] == "acc-allowed"
-
-
 def test_round_robin_includes_healthy_unsampled_account(env):
     _store, repo, owner = env
     _add_account(repo, owner, "acc-1", "已采样", balance=120.0)

@@ -21,7 +21,6 @@ def _seed_v1_database(db_path: Path) -> None:
     Repository(store)
     fixed_prompt_sha = hashlib.sha256(b"fixed-prompts:owner:proj-1:wf-1").hexdigest()
     unrelated_sha = hashlib.sha256(b"native-other:owner:item-1").hexdigest()
-    store.create("projects", "owner", {"id": "proj-1", "title": "My Native Project"}, record_id="proj-1")
     store.create("settings", "owner", {"id": "creation-workflow-prefs:owner", "items": {}}, record_id="creation-workflow-prefs:owner")
     store.create("settings", "owner", {"items": {"wf-1": {"family": "Flux"}}}, record_id="creation-workflow-prefs-0123456789abcdef0123456789abcdef")
     store.create("settings", "owner", {"account_id": "acc-1", "path_code": "secret"}, record_id="creation-api:owner")
@@ -123,6 +122,11 @@ def _seed_v1_database(db_path: Path) -> None:
                 owner_id TEXT NOT NULL,
                 data TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS projects (
+                id TEXT PRIMARY KEY,
+                owner_id TEXT NOT NULL,
+                data TEXT NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS alembic_version (
                 version_num VARCHAR(32) NOT NULL
             );
@@ -133,6 +137,7 @@ def _seed_v1_database(db_path: Path) -> None:
         conn.execute("INSERT INTO gpu_workflows VALUES ('w-1', 'owner', '{}')")
         conn.execute("INSERT INTO gpu_batches VALUES ('b-1', 'owner', '{}')")
         conn.execute("INSERT INTO gpu_presets VALUES ('p-1', 'owner', '{}')")
+        conn.execute("INSERT INTO projects VALUES ('proj-1', 'owner', '{\"title\": \"My Native Project\"}')")
         conn.execute("DELETE FROM alembic_version")
         conn.execute("INSERT INTO alembic_version VALUES ('0012_recovery_plans')")
         conn.commit()
@@ -163,10 +168,10 @@ def test_migrate_v2_dry_run_does_not_modify_source(tmp_path: Path):
         "gpu_workflows",
         "gpu_batches",
         "gpu_presets",
+        "projects",
     }
     assert report["retired_settings_dropped"] == 6
     assert report["tables_migrated"]["settings"] >= 4
-    assert report["tables_migrated"]["projects"] == 1
 
     # Confirm source database is completely untouched
     conn = sqlite3.connect(str(src))
@@ -186,20 +191,17 @@ def test_migrate_v2_target_cleans_and_boots_cleanly(tmp_path: Path):
     report = _run_cli("--source", str(src), "--target", str(dst))
     assert report["dry_run"] is False
     assert dst.is_file()
-    assert report["alembic_revision"] == "0013_remove_creation_mode"
+    assert report["alembic_revision"] == "0014_remove_projects"
     assert report["rows_normalized"]["gpu_instances"] == 2
     assert report["rows_normalized"]["gpu_jobs"] == 1
 
     conn = sqlite3.connect(str(dst))
     try:
         tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-        for retired in ("creation_api_keys", "gpu_models", "gpu_workflows", "gpu_batches", "gpu_presets"):
+        for retired in ("creation_api_keys", "gpu_models", "gpu_workflows", "gpu_batches", "gpu_presets", "projects"):
             assert retired not in tables
-        assert "projects" in tables
         assert "gpu_instances" in tables
 
-        proj_ids = [r[0] for r in conn.execute("SELECT id FROM projects")]
-        assert proj_ids == ["proj-1"]
         fixed_prompt_sha = hashlib.sha256(b"fixed-prompts:owner:proj-1:wf-1").hexdigest()
         unrelated_sha = hashlib.sha256(b"native-other:owner:item-1").hexdigest()
         setting_ids = {r[0] for r in conn.execute("SELECT id FROM settings")}
@@ -230,14 +232,13 @@ def test_migrate_v2_target_cleans_and_boots_cleanly(tmp_path: Path):
         assert "creation_key_id" not in rev_job
 
         rev = conn.execute("SELECT version_num FROM alembic_version").fetchone()[0]
-        assert rev == "0013_remove_creation_mode"
+        assert rev == "0014_remove_projects"
     finally:
         conn.close()
 
     # Verify Store + Repository boots cleanly against migrated v2 DB
     store = Store(f"sqlite:///{dst}")
     Repository(store)
-    assert len(store.list("projects", "owner")) == 1
     inst = store.get("gpu_instances", "inst-cpu-1", "owner")
     assert inst is not None and inst["instance_pool"] == "cpu_transfer"
     store.engine.dispose()

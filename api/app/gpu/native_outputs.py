@@ -1778,11 +1778,10 @@ def import_native_output_as_reference(
     repo,
     owner_id: str,
     file_id: str,
-    project_id: str,
+    project_id: str | None = None,
     *,
     drive: DriveStorage | None = None,
 ) -> dict[str, Any]:
-    own(repo.store, "projects", project_id, {"id": owner_id})
     item, content = download_native_output_bytes(
         repo, owner_id, file_id, max_bytes=settings.max_upload_bytes, drive=drive,
     )

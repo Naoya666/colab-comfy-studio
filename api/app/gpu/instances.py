@@ -380,9 +380,6 @@ class InstanceService:
         if row.owner_id != owner_id:
             return False
         data = self._data(row)
-        allowed = self._value(data, "allowed_projects", "allowed_project_ids", "project_ids", "projects")
-        if allowed and project_id not in set(allowed):
-            return False
         if provider == "mock":
             return not data.get("archived") and data.get("enabled", True) and data.get("allow_allocation", True)
         if data.get("provider", "colab") not in {None, provider, "colab", "google"} or data.get("is_mock"):
@@ -428,7 +425,7 @@ class InstanceService:
                     _, code = colab_account_eligibility(self.repo._row(row), credentials, project_id=project_id, allow_test_stub=True)
                     if code in {"ACCOUNT_COLAB_REAUTH_REQUIRED", "OAUTH_CLIENT_MISCONFIGURED", "ACCOUNT_ARCHIVED"}:
                         raise account_error(code)
-                raise AllocationError("指定账号未连接、已禁用或不允许该项目")
+                raise AllocationError("指定账号未连接或已禁用")
             return [row]
         legal = [r for r in rows if self._account_legal(r, owner_id, project_id, provider, credentials)]
         if not legal and provider == "mock":

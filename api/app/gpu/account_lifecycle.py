@@ -36,7 +36,7 @@ from .repository import (
 )
 
 _COMPUTE_BINDINGS = {"creation_api", "native_api", "model_transfer"}
-_COPY_FIELDS = {"drive_account_id", "allow_allocation", "projects", "workflows"}
+_COPY_FIELDS = {"drive_account_id", "allow_allocation", "workflows"}
 
 
 def _owned(session, model, owner, ident):
@@ -238,7 +238,7 @@ def _replace_in_tx(session, repo, owner, source, target, inventory, records, acc
             if not usable:
                 raise account_error(code)
         source_data = source.data or {}
-        patch = {name: source_data[name] for name in ("allow_allocation", "projects", "workflows")
+        patch = {name: source_data[name] for name in ("allow_allocation", "workflows")
                  if copy.get(name) and name in source_data}
         if copy.get("allow_allocation") and "disallowed_allocations" in source_data:
             patch["disallowed_allocations"] = list(source_data.get("disallowed_allocations") or [])

@@ -57,33 +57,30 @@ def test_local_storage_breakdown_and_safe_cleanups(file_db_client):
     repo = Repository(store)
     png_raw = _make_png_with_workflow_and_color()
 
-    p1 = store.create("projects", "owner", {"title": "主项目"})
-    p2 = store.create("projects", "owner", {"title": "测试项目"})
-
     # 1. Seed assets across all categories
-    fav_out = save_asset(store, "owner", p1["id"], png_raw, "fav.png", source_job_id="job-fav")
+    fav_out = save_asset(store, "owner", None, png_raw, "fav.png", source_job_id="job-fav")
     store.update("assets", fav_out["id"], {"favorite": True}, "owner")
     _set_asset_age_days(store, fav_out["id"], 60)
 
-    old_unfav_p1 = save_asset(store, "owner", p1["id"], png_raw, "old_p1.png", source_job_id="job-old-1")
-    _set_asset_age_days(store, old_unfav_p1["id"], 45)
+    old_unfav_1 = save_asset(store, "owner", None, png_raw, "old_1.png", source_job_id="job-old-1")
+    _set_asset_age_days(store, old_unfav_1["id"], 45)
 
-    old_unfav_p2 = save_asset(store, "owner", p2["id"], png_raw, "old_p2.png", source_job_id="job-old-2")
-    _set_asset_age_days(store, old_unfav_p2["id"], 45)
+    old_unfav_2 = save_asset(store, "owner", None, png_raw, "old_2.png", source_job_id="job-old-2")
+    _set_asset_age_days(store, old_unfav_2["id"], 45)
 
-    recent_unfav = save_asset(store, "owner", p1["id"], png_raw, "recent.png", source_job_id="job-recent")
+    recent_unfav = save_asset(store, "owner", None, png_raw, "recent.png", source_job_id="job-recent")
     _set_asset_age_days(store, recent_unfav["id"], 2)
 
-    active_protected_out = save_asset(store, "owner", p1["id"], png_raw, "protected.png", source_job_id="job-protected")
+    active_protected_out = save_asset(store, "owner", None, png_raw, "protected.png", source_job_id="job-protected")
     _set_asset_age_days(store, active_protected_out["id"], 60)
 
-    ref_upload = save_asset(store, "owner", p1["id"], png_raw, "reference.png", source_job_id=None)
+    ref_upload = save_asset(store, "owner", None, png_raw, "reference.png", source_job_id=None)
     _set_asset_age_days(store, ref_upload["id"], 90)
 
     diag_asset = save_asset(
         store,
         "owner",
-        p1["id"],
+        None,
         b'{"ok": true, "smoke": "diag"}',
         "smoke-report.json",
         source_job_id="job-smoke",
@@ -95,16 +92,14 @@ def test_local_storage_breakdown_and_safe_cleanups(file_db_client):
         "jobs",
         "owner",
         {
-            "project_id": p1["id"],
             "state": "running",
             "execution_id": "exec-active",
             "asset_ids": [active_protected_out["id"]],
         },
-        project_id=p1["id"],
     )
 
     # 3. Seed thumbnail caches (Studio + Native)
-    studio_thumb = data_dir / "asset-thumb-cache" / f"{old_unfav_p1['id']}-v1.webp"
+    studio_thumb = data_dir / "asset-thumb-cache" / f"{old_unfav_1['id']}-v1.webp"
     studio_thumb.parent.mkdir(parents=True, exist_ok=True)
     studio_thumb.write_bytes(b"WEBP" + b"x" * 200)
 
@@ -123,16 +118,16 @@ def test_local_storage_breakdown_and_safe_cleanups(file_db_client):
     act_res.write_bytes(b'{"running": true}')
 
     # 5. Seed orphans, stale/fresh .partial, terminal/active artifacts, and stale/active model-scratch
-    orphan_file = data_dir / "assets" / "owner" / p1["id"] / "orphan-stray.png"
+    orphan_file = data_dir / "assets" / "owner" / "default" / "orphan-stray.png"
     orphan_file.parent.mkdir(parents=True, exist_ok=True)
     orphan_file.write_bytes(b"ORPHAN" * 40)
 
-    stale_partial = data_dir / "assets" / "owner" / p1["id"] / "old-upload.png.partial"
+    stale_partial = data_dir / "assets" / "owner" / "default" / "old-upload.png.partial"
     stale_partial.write_bytes(b"PARTIAL" * 20)
     old_mtime = time.time() - 3600
     os.utime(stale_partial, (old_mtime, old_mtime))
 
-    fresh_partial = data_dir / "assets" / "owner" / p1["id"] / "live-upload.png.partial"
+    fresh_partial = data_dir / "assets" / "owner" / "default" / "live-upload.png.partial"
     fresh_partial.write_bytes(b"FRESH" * 20)
 
     artifacts_dir = data_dir / "assets" / "artifacts"
@@ -174,7 +169,7 @@ def test_local_storage_breakdown_and_safe_cleanups(file_db_client):
     assert cats["thumb_cache"]["count"] == 2
     assert cats["temp_and_orphans"]["count"] >= 5  # orphan + stale_partial + 2 term artifact files + stale_scratch
     assert ov["protected_asset_count"] == 1
-    assert len(ov["projects"]) == 2
+    assert "projects" not in ov
 
     # --- Non-admin cannot preview or execute cleanup ---
     r_forbid = client.post(
@@ -237,39 +232,39 @@ def test_local_storage_breakdown_and_safe_cleanups(file_db_client):
     assert not term_res.exists()
     assert act_res.exists()
 
-    # --- Cleanup 4: unfavorited_outputs older than 30 days scoped to p1 ---
+    # --- Cleanup 4: unfavorited_outputs older than 30 days ---
     p_unfav = client.post(
         "/api/gpu/storage/local/cleanup/preview",
-        json={"action": "unfavorited_outputs", "older_than_days": 30, "project_id": p1["id"]},
+        json={"action": "unfavorited_outputs", "older_than_days": 30},
         headers=headers,
     )
     assert p_unfav.status_code == 200, p_unfav.text
     pv = p_unfav.json()["data"]
-    assert pv["item_count"] == 1  # Only old_unfav_p1; fav, recent, ref, p2, and active_protected skipped!
+    assert pv["item_count"] == 2  # old_unfav_1 + old_unfav_2; fav, recent, ref, and active_protected skipped!
     assert pv["protected_skipped_count"] == 1
 
     c_unfav = client.post(
         "/api/gpu/storage/local/cleanup",
-        json={"action": "unfavorited_outputs", "older_than_days": 30, "project_id": p1["id"], "confirmed": True},
+        json={"action": "unfavorited_outputs", "older_than_days": 30, "confirmed": True},
         headers=headers,
     )
     assert c_unfav.status_code == 200, c_unfav.text
-    assert c_unfav.json()["data"]["deleted_count"] == 1
-    assert store.get("assets", old_unfav_p1["id"], "owner") is None
-    assert not asset_path(old_unfav_p1).exists()
+    assert c_unfav.json()["data"]["deleted_count"] == 2
+    assert store.get("assets", old_unfav_1["id"], "owner") is None
+    assert store.get("assets", old_unfav_2["id"], "owner") is None
+    assert not asset_path(old_unfav_1).exists()
     # Strictly preserved assets
     assert store.get("assets", fav_out["id"], "owner") is not None
     assert store.get("assets", recent_unfav["id"], "owner") is not None
     assert store.get("assets", active_protected_out["id"], "owner") is not None
     assert store.get("assets", ref_upload["id"], "owner") is not None
-    assert store.get("assets", old_unfav_p2["id"], "owner") is not None
 
 
 def test_local_storage_sqlite_vacuum_and_consistent_snapshot(file_db_client, tmp_path):
     client, store, _data_dir, headers, user_headers = file_db_client
 
-    # Create a durable project and inflate then delete bulky settings rows to produce real SQLite freelist pages.
-    proj = store.create("projects", "owner", {"title": "快照测试项目"})
+    # Create a durable setting and inflate then delete bulky settings rows to produce real SQLite freelist pages.
+    durable = store.create("settings", "owner", {"title": "快照测试记录"}, record_id="snapshot-sentinel")
     bulk_ids = []
     for i in range(40):
         row = store.create("settings", "owner", {"kind": "bloat", "blob": "X" * 8192}, record_id=f"bloat-{i}")
@@ -295,7 +290,7 @@ def test_local_storage_sqlite_vacuum_and_consistent_snapshot(file_db_client, tmp
     assert vac_data["freed_bytes"] > 0
     assert vac_data["after_bytes"] < vac_data["before_bytes"]
     assert vac_data["reclaimable_bytes_after"] == 0
-    assert store.get("projects", proj["id"], "owner")["title"] == "快照测试项目"
+    assert store.get("settings", durable["id"], "owner")["title"] == "快照测试记录"
 
     # Request and download consistent SQLite snapshot
     r_snap_ticket = client.post("/api/gpu/storage/local/snapshot", headers=headers)
@@ -316,9 +311,9 @@ def test_local_storage_sqlite_vacuum_and_consistent_snapshot(file_db_client, tmp
     snap_file.write_bytes(r_snap.content)
     with sqlite3.connect(str(snap_file)) as conn:
         assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
-        rows = conn.execute("SELECT id, data FROM projects WHERE id = ?", (proj["id"],)).fetchall()
+        rows = conn.execute("SELECT id, data FROM settings WHERE id = ?", (durable["id"],)).fetchall()
         assert len(rows) == 1
-        assert json.loads(rows[0][1])["title"] == "快照测试项目"
+        assert json.loads(rows[0][1])["title"] == "快照测试记录"
 
 
 def test_local_storage_skips_model_scratch_when_transfer_lock_is_held(file_db_client):
@@ -372,10 +367,9 @@ def test_orphan_cleanup_protects_concurrent_upload_and_committed_artifact(file_d
 
     client, store, data_dir, headers, _user_headers = file_db_client
     png_raw = _make_png_with_workflow_and_color()
-    proj = store.create("projects", "owner", {"title": "并发上传保护"})
 
     # Seed a true stray orphan file.
-    stray = data_dir / "assets" / "owner" / proj["id"] / "true-orphan.png"
+    stray = data_dir / "assets" / "owner" / "default" / "true-orphan.png"
     stray.parent.mkdir(parents=True, exist_ok=True)
     stray.write_bytes(b"ORPHAN" * 16)
 
@@ -398,7 +392,6 @@ def test_orphan_cleanup_protects_concurrent_upload_and_committed_artifact(file_d
             "favorite": False,
             "source_job_id": "job-done",
         },
-        project_id=proj["id"],
         record_id=committed_aid,
     )
 
@@ -408,7 +401,7 @@ def test_orphan_cleanup_protects_concurrent_upload_and_committed_artifact(file_d
 
     def racing_iter(root):
         if not uploaded_holder and root == (data_dir / "assets" / "owner").resolve():
-            uploaded_holder.append(save_asset(store, "owner", proj["id"], png_raw, "concurrent-ref.png"))
+            uploaded_holder.append(save_asset(store, "owner", None, png_raw, "concurrent-ref.png"))
         return orig_iter(root)
 
     monkeypatch.setattr(local_storage, "_iter_regular_files", racing_iter)
@@ -435,23 +428,20 @@ def test_unfavorited_cleanup_protects_uploading_job_outputs_via_source_job_id(fi
     client, store, _data_dir, headers, _user_headers = file_db_client
     repo = Repository(store)
     png_raw = _make_png_with_workflow_and_color()
-    proj = store.create("projects", "owner", {"title": "上传中任务保护"})
 
     uploading_job = repo.create(
         "jobs",
         "owner",
         {
-            "project_id": proj["id"],
             "state": "uploading",
             "execution_id": "exec-uploading-1",
             "output_asset_ids": [],
         },
-        project_id=proj["id"],
     )
     in_flight_out = save_asset(
         store,
         "owner",
-        proj["id"],
+        None,
         png_raw,
         "in-flight.png",
         source_job_id=uploading_job["id"],
@@ -459,7 +449,7 @@ def test_unfavorited_cleanup_protects_uploading_job_outputs_via_source_job_id(fi
 
     p_res = client.post(
         "/api/gpu/storage/local/cleanup/preview",
-        json={"action": "unfavorited_outputs", "older_than_days": 0, "project_id": proj["id"]},
+        json={"action": "unfavorited_outputs", "older_than_days": 0},
         headers=headers,
     )
     assert p_res.status_code == 200, p_res.text
@@ -468,7 +458,7 @@ def test_unfavorited_cleanup_protects_uploading_job_outputs_via_source_job_id(fi
 
     c_res = client.post(
         "/api/gpu/storage/local/cleanup",
-        json={"action": "unfavorited_outputs", "older_than_days": 0, "project_id": proj["id"], "confirmed": True},
+        json={"action": "unfavorited_outputs", "older_than_days": 0, "confirmed": True},
         headers=headers,
     )
     assert c_res.status_code == 200, c_res.text
@@ -479,7 +469,6 @@ def test_unfavorited_cleanup_protects_uploading_job_outputs_via_source_job_id(fi
 
 def test_local_storage_reverse_thumbs_scan_preview_and_cleanup_keeps_job_prompt(file_db_client):
     client, store, _data_dir, headers, _user_headers = file_db_client
-    proj = store.create("projects", "owner", {"title": "Reverse Thumb Project"})
     from app.gpu.repository import Repository
     from app.reverse_stage import job_thumbnail_path
 
@@ -509,7 +498,6 @@ def test_local_storage_reverse_thumbs_scan_preview_and_cleanup_keeps_job_prompt(
                 "format": "tags",
             },
         },
-        proj["id"],
     )
     thumb_fp = job_thumbnail_path("owner", job["id"])
     thumb_fp.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
@@ -554,12 +542,10 @@ def test_local_storage_reverse_thumbs_scan_preview_and_cleanup_keeps_job_prompt(
 def test_local_storage_reclaims_e2ee_bin_staging_and_protects_active(file_db_client):
     client, store, data_dir, headers, _user_headers = file_db_client
     repo = Repository(store)
-    p1 = store.create("projects", "owner", {"title": "E2EE 清理项目"})
     repo.create(
         "jobs",
         "owner",
-        {"project_id": p1["id"], "state": "running", "execution_id": "exec-e2ee-active"},
-        project_id=p1["id"],
+        {"state": "running", "execution_id": "exec-e2ee-active"},
     )
 
     artifacts_dir = data_dir / "assets" / "artifacts"

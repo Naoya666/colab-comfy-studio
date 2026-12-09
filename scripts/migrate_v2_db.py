@@ -46,6 +46,7 @@ RETIRED_TABLES = (
     "gpu_workflows",
     "gpu_batches",
     "gpu_presets",
+    "projects",
 )
 
 RETIRED_SETTING_PREFIXES = (
@@ -69,7 +70,7 @@ RETIRED_SETTING_KINDS = frozenset({
     "fixed_prompts",
 })
 
-TARGET_ALEMBIC_REVISION = "0013_remove_creation_mode"
+TARGET_ALEMBIC_REVISION = "0014_remove_projects"
 
 _POOL_TABLES = ("gpu_instances", "gpu_leases", "gpu_jobs")
 

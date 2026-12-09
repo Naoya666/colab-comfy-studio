@@ -140,8 +140,7 @@ async def test_mcp_profile_toolset_gating_and_annotations():
 @pytest.mark.asyncio
 async def test_mcp_status_gallery_asset_and_reverse_catalog(monkeypatch, tmp_path):
     store, _repo = _setup_app(monkeypatch, tmp_path)
-    proj = store.create("projects", "owner", {"title": "MCP Native Project"})
-    saved = save_asset(store, "owner", proj["id"], _make_png_bytes(800, 600), "demo.png", source_job_id="job-1")
+    saved = save_asset(store, "owner", None, _make_png_bytes(800, 600), "demo.png", source_job_id="job-1")
 
     with TestClient(app) as http_client:
         studio = StudioClient("http://testserver", "mcp-test-tok", client=http_client)

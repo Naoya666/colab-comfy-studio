@@ -31,7 +31,7 @@ import {
   formatImgBedFullPath,
   formatRootPrefix,
   formatShareLink,
-  sanitizeProjectFolderSegment,
+  sanitizeDriveSubfolder,
   type ShareLinkFormat,
 } from '../lib/imgbed';
 import { formatInstanceTime } from '../lib/instance-time';
@@ -43,7 +43,6 @@ type ImgBedAssetModalProps =
       kind?: 'studio';
       open: boolean;
       asset: GalleryAsset;
-      projectName?: string;
       onClose: () => void;
       onAssetUpdated: (updated: GalleryAsset) => void;
       onToast: (message: string, tone?: 'info' | 'success' | 'error') => void;
@@ -52,15 +51,15 @@ type ImgBedAssetModalProps =
       kind: 'native';
       open: boolean;
       asset: NativeOutputAsset;
-      projectName?: string;
       onClose: () => void;
       onAssetUpdated: (updated: NativeOutputAsset) => void;
       onToast: (message: string, tone?: 'info' | 'success' | 'error') => void;
     };
 
 export function ImgBedAssetModal(props: ImgBedAssetModalProps) {
-  const { open, asset, projectName, onClose, onToast } = props;
+  const { open, asset, onClose, onToast } = props;
   const isNative = props.kind === 'native';
+  const nativeSubfolder = props.kind === 'native' ? sanitizeDriveSubfolder(props.asset.subfolder) : '';
   const localOffloaded = !isNative && Boolean(props.asset.local_offloaded);
   useBodyScrollLock(open);
 
@@ -94,7 +93,7 @@ export function ImgBedAssetModal(props: ImgBedAssetModalProps) {
       .then((cfg) => {
         if (!alive) return;
         setConfig(cfg);
-        const defaultSub = isNative ? 'native' : sanitizeProjectFolderSegment(projectName);
+        const defaultSub = isNative ? nativeSubfolder : '';
         setSubFolder(defaultSub);
         if (asset.imgbed) {
           setMoveSubFolder(
@@ -112,7 +111,7 @@ export function ImgBedAssetModal(props: ImgBedAssetModalProps) {
       });
 
     return () => { alive = false; };
-  }, [open, asset.id, asset.imgbed, isNative, projectName]);
+  }, [open, asset.id, asset.imgbed, isNative, nativeSubfolder]);
 
   useEffect(() => {
     if (!open) return;
@@ -220,7 +219,7 @@ export function ImgBedAssetModal(props: ImgBedAssetModalProps) {
       setConfirmDeleteOpen(false);
       setConfirmDataLoss(false);
       setForceUnlink(false);
-      setSubFolder(isNative ? 'native' : sanitizeProjectFolderSegment(projectName));
+      setSubFolder(isNative ? nativeSubfolder : '');
       onToast(
         forceUnlink
           ? '已解除本地图床关联'
@@ -352,8 +351,8 @@ export function ImgBedAssetModal(props: ImgBedAssetModalProps) {
                       aria-label="图床上传子目录"
                       placeholder={
                         isNative
-                          ? '留空则直接传到根目录，默认：native，如 native/精选'
-                          : '留空则直接传到根目录，如：项目名 或 项目名/精选'
+                          ? '留空则直接传到根目录，默认与 Drive 子目录一致'
+                          : '留空则直接传到根目录，如：精选'
                       }
                       value={subFolder}
                       disabled={Boolean(busy)}

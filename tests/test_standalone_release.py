@@ -30,8 +30,7 @@ def test_standalone_frontend_has_no_atelier_surface():
 
 def test_core_project_and_job_routes_remain():
     methods = route_methods()
-    assert ("/api/gpu/projects", "GET") in methods
-    assert ("/api/gpu/projects", "POST") in methods
-    assert ("/api/gpu/projects/{project_id}", "PATCH") in methods
+    assert ("/api/gpu/projects", "GET") not in methods
+    assert ("/api/gpu/projects", "POST") not in methods
     assert ("/api/gpu/jobs", "GET") in methods
     assert ("/api/gpu/native/status", "GET") in methods

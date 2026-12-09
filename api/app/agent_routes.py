@@ -19,7 +19,7 @@ AGENT_TOOLS = {
     "job.get",
     "job.cancel",
     "job.list_logs_redacted",
-    "storage.list_project_files",
+    "storage.list_files",
     "usage.inspect",
 }
 
@@ -57,9 +57,8 @@ def agent_invoke(body: dict, request: Request, st=Depends(get_store)):
             if tool.endswith("redacted")
             else public_job(job)
         )
-    elif tool == "storage.list_project_files":
-        own(st, "projects", args.get("project_id"), user)
-        result = [public_asset(a) for a in st.list("assets", user["id"], args["project_id"])]
+    elif tool == "storage.list_files":
+        result = [public_asset(a) for a in st.list("assets", user["id"])]
     else:
         raise APIError("TOOL_FORBIDDEN", "工具不可用", 403)
     return ok(result, request)

@@ -372,22 +372,6 @@ class StudioClient:
     def usage(self) -> dict[str, Any]:
         return self.request_json("GET", "/api/gpu/usage")
 
-    def list_projects(self) -> list[dict[str, Any]]:
-        return self.request_json("GET", "/api/gpu/projects")
-
-    def create_project(self, title: str) -> dict[str, Any]:
-        return self.request_json("POST", "/api/gpu/projects", json_body={"title": title})
-
-    def ensure_project(self, project_id: str | None = None, default_title: str = "Agent Studio") -> str:
-        if project_id:
-            return project_id
-        projects = self.list_projects()
-        active = [p for p in projects if not p.get("archived_at") and not p.get("system")]
-        if active:
-            return active[0]["id"]
-        created = self.create_project(default_title)
-        return created["id"]
-
     # ── Model Library (M1 & M2) ──────────────────────────────────────────────
 
     def list_model_library(
@@ -1232,7 +1216,7 @@ class StudioClient:
 
     # ── Jobs, Assets & Gallery ───────────────────────────────────────────────
 
-    def upload_asset(self, project_id: str, file_path: str | Path) -> dict[str, Any]:
+    def upload_asset(self, file_path: str | Path) -> dict[str, Any]:
         path = Path(file_path)
         if not path.is_file():
             raise StudioClientError(f"本地参考文件不存在：{path}", code="FILE_NOT_FOUND")
@@ -1241,7 +1225,6 @@ class StudioClient:
             return self.request_json(
                 "POST",
                 "/api/assets",
-                data={"project_id": project_id},
                 files={"file": (path.name, handle, mime or "application/octet-stream")},
             )
 
@@ -1258,12 +1241,9 @@ class StudioClient:
     def list_jobs(
         self,
         *,
-        project_id: str | None = None,
         include_cleared: bool = False,
     ) -> list[dict[str, Any]]:
         params: dict[str, Any] = {}
-        if project_id:
-            params["project_id"] = project_id
         if include_cleared:
             params["include_cleared"] = "true"
         data = self.request_json("GET", "/api/gpu/jobs", params=params or None)
@@ -1421,10 +1401,8 @@ class StudioClient:
             saved.append({**asset, "local_path": local_path, **meta})
         return saved
 
-    def gallery(self, *, project_id: str | None = None, query: str | None = None) -> list[dict[str, Any]]:
+    def gallery(self, *, query: str | None = None) -> list[dict[str, Any]]:
         params: dict[str, Any] = {}
-        if project_id:
-            params["project_id"] = project_id
         if query:
             params["q"] = query
         return self.request_json("GET", "/api/gpu/gallery", params=params or None)
@@ -1457,14 +1435,11 @@ class StudioClient:
         *,
         provider: str = "hf_space",
         account_id: str | None = None,
-        project_id: str | None = None,
         account_selection_strategy: str | None = None,
     ) -> dict[str, Any]:
         params: dict[str, Any] = {"provider": provider}
         if account_id:
             params["account_id"] = account_id
-        if project_id:
-            params["project_id"] = project_id
         if account_selection_strategy:
             params["account_selection_strategy"] = account_selection_strategy
         return self.request_json("GET", "/api/gpu/reverse/catalog", params=params)

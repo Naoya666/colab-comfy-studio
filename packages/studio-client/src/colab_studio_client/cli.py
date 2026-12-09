@@ -979,7 +979,7 @@ def _cmd_accounts(client: StudioClient, args: argparse.Namespace) -> Any:
 def _cmd_jobs(client: StudioClient, args: argparse.Namespace) -> Any:
     sub = args.jobs_cmd
     if sub == "list":
-        rows = [r for r in client.list_jobs(project_id=args.project_id, include_cleared=args.include_cleared) if isinstance(r, dict)]
+        rows = [r for r in client.list_jobs(include_cleared=args.include_cleared) if isinstance(r, dict)]
         if args.active:
             rows = [r for r in rows if str(r.get("state") or "").lower() in _ACTIVE_JOB_STATES]
         total = len(rows)
@@ -1034,14 +1034,14 @@ def _cmd_jobs(client: StudioClient, args: argparse.Namespace) -> Any:
 
 
 def _cmd_gallery(client: StudioClient, args: argparse.Namespace) -> Any:
-    items = client.gallery(project_id=args.project_id, query=args.query)
+    items = client.gallery(query=args.query)
     return summarize_gallery_items(items, limit=args.limit, full=args.full)
 
 
 def _cmd_gen(client: StudioClient, args: argparse.Namespace) -> Any:
     sub = args.gen_cmd
     if sub == "gallery":
-        items = client.gallery(project_id=args.project_id, query=args.query)
+        items = client.gallery(query=args.query)
         return summarize_gallery_items(items, limit=args.limit, full=args.full)
     if sub == "download":
         path = client.download_asset(args.asset_id, args.out)
@@ -1059,7 +1059,6 @@ def _cmd_reverse(client: StudioClient, args: argparse.Namespace) -> Any:
             file_path=args.file,
             asset_id=args.asset_id,
             url=args.url,
-            project_id=args.project_id,
             model_key=args.model_key,
             tag_model_key=args.tag_model_key,
             provider=args.provider,
@@ -1350,7 +1349,6 @@ def build_parser() -> argparse.ArgumentParser:
     j_sub = p_j.add_subparsers(dest="jobs_cmd", required=True)
     p_jl = j_sub.add_parser("list", help="List jobs (compact summary by default)")
     p_jl.add_argument("--active", action="store_true", help="Only show active/in-progress jobs")
-    p_jl.add_argument("--project-id")
     p_jl.add_argument("--include-cleared", action="store_true")
     p_jl.add_argument("--limit", type=int, default=None, help="Page size limit")
     p_jl.add_argument("--offset", type=int, default=0, help="Pagination offset (default: 0)")
@@ -1368,7 +1366,6 @@ def build_parser() -> argparse.ArgumentParser:
 
     # gallery (top-level shortcut)
     p_gal = sub.add_parser("gallery", help="List/search generated gallery works (compact & limited by default)")
-    p_gal.add_argument("--project-id")
     p_gal.add_argument("--q", dest="query")
     p_gal.add_argument("--limit", type=int, default=20, help="Max items to return (default: 20)")
     p_gal.add_argument("--full", action="store_true", help="Return full gallery asset records")
@@ -1377,7 +1374,6 @@ def build_parser() -> argparse.ArgumentParser:
     p_g = sub.add_parser("gen", help="Gallery listing and Studio asset download")
     g_sub = p_g.add_subparsers(dest="gen_cmd", required=True)
     p_gg = g_sub.add_parser("gallery", help="List/search generated gallery works (compact & limited by default)")
-    p_gg.add_argument("--project-id")
     p_gg.add_argument("--q", dest="query")
     p_gg.add_argument("--limit", type=int, default=20, help="Max items to return (default: 20)")
     p_gg.add_argument("--full", action="store_true", help="Return full gallery asset records")
@@ -1394,7 +1390,6 @@ def build_parser() -> argparse.ArgumentParser:
     p_rrun.add_argument("--file", help="Local image file path")
     p_rrun.add_argument("--asset-id", help="Existing Studio asset ID")
     p_rrun.add_argument("--url", help="Remote image URL")
-    p_rrun.add_argument("--project-id")
     p_rrun.add_argument("--provider", choices=["hf_space", "colab", "mock"], default="hf_space")
     p_rrun.add_argument("--model-key", default="wd14-eva02-large-v3")
     p_rrun.add_argument("--tag-model-key")

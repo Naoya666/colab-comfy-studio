@@ -49,7 +49,6 @@ export type ViewerItem =
 export function GalleryViewer({
   item,
   workflows = [],
-  projectName,
   navCount,
   navIndex,
   inlineViewer,
@@ -94,7 +93,6 @@ export function GalleryViewer({
 }: {
   item: ViewerItem;
   workflows?: GpuWorkflow[];
-  projectName?: string;
   navCount: number;
   navIndex: number;
   inlineViewer: boolean;
@@ -557,7 +555,7 @@ export function GalleryViewer({
       : (matchedViewerJob?.gpu_reported || item.asset.gpu_reported || ''))
     : '';
   const studioCreatedAt = item.kind === 'studio' ? (item.asset.created_at || matchedViewerJob?.created_at || '') : '';
-  const hasStudioInfo = Boolean(projectName || studioWfName || (studioWidth > 0 && studioHeight > 0) || studioGpu || studioCreatedAt || viewerJobId);
+  const hasStudioInfo = Boolean(studioWfName || (studioWidth > 0 && studioHeight > 0) || studioGpu || studioCreatedAt || viewerJobId);
 
   async function handleExtractPng() {
     if (item.kind !== 'native' || extracting) return;
@@ -826,9 +824,6 @@ export function GalleryViewer({
           <summary>作品信息</summary>
           <div className="foldContent">
             <dl className={styles.kv}>
-              {projectName && (
-                <><dt>所属项目</dt><dd>{projectName}</dd></>
-              )}
               {studioWfName && (
                 <>
                   <dt>工作流</dt>
@@ -1225,7 +1220,6 @@ export function GalleryViewer({
           kind="studio"
           open={imgbedModalOpen}
           asset={item.asset}
-          projectName={projectName}
           onClose={() => setImgbedModalOpen(false)}
           onAssetUpdated={(updated) => onStudioAssetUpdated?.(updated)}
           onToast={onToast}

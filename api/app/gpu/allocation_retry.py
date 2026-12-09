@@ -448,9 +448,6 @@ def _account_row_usable(row: GpuAccountRow, owner_id: str, project_id: str | Non
         return False
     if data.get("allow_allocation", True) is not True:
         return False
-    allowed = data.get("allowed_projects") or data.get("allowed_project_ids") or data.get("project_ids") or data.get("projects")
-    if allowed and project_id and project_id not in set(allowed):
-        return False
     acct_provider = data.get("provider")
     if acct_provider not in {None, "colab", "google"}:
         return False

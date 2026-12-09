@@ -72,13 +72,12 @@ def llm_env(tmp_path, monkeypatch):
 
     store = Store(f"sqlite:///{tmp_path / 'llm_test.sqlite'}")
     repo = Repository(store)
-    project = store.create("projects", OWNER_A, {"title": "LLM Test Project"})
     active_user = {"id": OWNER_A, "role": "admin"}
 
     monkeypatch.setattr(app.state, "store", store, raising=False)
     monkeypatch.setitem(app.dependency_overrides, current_user, lambda: dict(active_user))
 
-    yield store, repo, project["id"], active_user
+    yield store, repo, "default", active_user
 
     monkeypatch.setattr(openai_compat, "_TEST_RESOLVER", None)
     monkeypatch.setattr(openai_compat, "_TEST_TRANSPORT", None)
@@ -696,7 +695,7 @@ def test_m3_llm_api_vision_reverse_all_five_styles_zero_gpu_zero_cu(llm_env, mon
         # Preview returns llm_api target with 0 CU and 1344px cap
         prev = client.post(
             "/api/gpu/reverse/preview",
-            json={"project_id": project_id, "provider": "llm_api", "model_key": "llm-api-vision", "llm_provider_id": vprov["id"]},
+            json={"provider": "llm_api", "model_key": "llm-api-vision", "llm_provider_id": vprov["id"]},
         ).json()["data"]
         assert prev["create_new"]["selectable"] is True
         assert prev["create_new"]["hourly_rate"] == 0.0
@@ -707,7 +706,6 @@ def test_m3_llm_api_vision_reverse_all_five_styles_zero_gpu_zero_cu(llm_env, mon
         r_mismatch = client.post(
             "/api/gpu/reverse/jobs",
             json={
-                "project_id": project_id,
                 "staged_image_id": staged0,
                 "provider": "llm_api",
                 "target_mode": "llm_api",
@@ -732,7 +730,6 @@ def test_m3_llm_api_vision_reverse_all_five_styles_zero_gpu_zero_cu(llm_env, mon
             assert stage_file.is_file()
 
             body: dict[str, Any] = {
-                "project_id": project_id,
                 "staged_image_id": staged_id,
                 "provider": "llm_api",
                 "target_mode": "llm_api",

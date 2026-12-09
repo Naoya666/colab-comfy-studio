@@ -64,7 +64,6 @@ export type Provider = 'mock' | 'colab';
 export type ParamType = 'string' | 'text' | 'integer' | 'number' | 'boolean' | 'image' | 'video' | 'file' | 'json' | 'object' | 'array' | string;
 
 export interface ApiEnvelope<T> { data?: T; error?: { code?: string; message?: string; detail?: unknown } | string | null; request_id?: string; }
-export interface Project { id: string; title: string; is_default?: boolean; system?: boolean; [key: string]: unknown; }
 export interface GpuModel { model_id: string; display_name: string; enabled: boolean; reason?: string; [key: string]: unknown; }
 export interface GpuOption { value: string | number | boolean; label?: string; }
 export interface GpuParameter {
@@ -391,7 +390,6 @@ export interface ReverseStage {
   embedded_prompt: { detected: boolean; prompt_text?: string; format?: string };
 }
 export interface ReverseSelection {
-  project_id?: string;
   model_key: string;
   tag_model_key?: string | null;
   provider: ReverseProvider;
@@ -438,7 +436,6 @@ export interface ReverseTarget {
 }
 export interface ReversePreview { create_new: ReverseTarget; reusable_instances: ReverseTarget[]; }
 export interface ReverseSubmission extends ReverseSelection {
-  project_id: string;
   staged_image_id: string;
   output_style: ReverseStyle;
   target_mode: ReverseTarget['target_mode'];
@@ -482,7 +479,7 @@ export interface GpuJob {
   borrowed_native_session_id?: string;
   estimated_reference_cu?: number | null;
   batch_id?: string;
-  project_id: string;
+  project_id?: string | null;
   model_id?: string;
   workflow_key?: string;
   workflow_version?: string | number;
@@ -957,11 +954,6 @@ export async function login(password: string): Promise<string> {
   sessionStorage.setItem(TOKEN_KEY, result.access_token);
   return result.access_token;
 }
-export const getProjects = () => apiFetch<Project[]>('/api/gpu/projects');
-export const createProject = (title: string) => apiFetch<Project>('/api/gpu/projects', post({ title }));
-export const renameProject = (id: string, title: string) => apiFetch<Project>(`/api/gpu/projects/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify({ title }) });
-export const setDefaultProject = (id: string) => apiFetch<Project>(`/api/gpu/projects/${encodeURIComponent(id)}/default`, post({}));
-export const deleteProject = (id: string) => apiFetch<{ deleted: boolean; id: string }>(`/api/gpu/projects/${encodeURIComponent(id)}`, { method: 'DELETE' });
 export const getGpuModels = () => apiFetch<GpuModel[]>('/api/gpu/models');
 export const getGpuWorkflows = (modelId?: string) => apiFetch<GpuWorkflow[]>(`/api/gpu/workflows${modelId ? `?model_id=${encodeURIComponent(modelId)}` : ''}`);
 export const getGpuWorkflowSchema = (id: string, spec?: Record<string, unknown>) => {
@@ -1080,22 +1072,20 @@ export const deleteGpuPreset = (id: string) =>
 export async function createGpuJob(body: GpuJobRequest, idempotencyKey: string): Promise<GpuJob> {
   return apiFetch<GpuJob>('/api/gpu/jobs', { method: 'POST', headers: { 'Idempotency-Key': idempotencyKey }, body: JSON.stringify(body) });
 }
-export const getGpuJobs = (projectId?: string, signal?: AbortSignal) =>
-  apiFetch<GpuJob[]>(projectId ? `/api/gpu/jobs?project_id=${encodeURIComponent(projectId)}` : '/api/gpu/jobs', { signal });
+export const getGpuJobs = (signal?: AbortSignal) =>
+  apiFetch<GpuJob[]>('/api/gpu/jobs', { signal });
 export const getGpuJob = (id: string) => apiFetch<GpuJob>(`/api/gpu/jobs/${encodeURIComponent(id)}`);
 export const cancelGpuJob = (id: string) => apiFetch<GpuJob>(`/api/gpu/jobs/${encodeURIComponent(id)}/cancel`, post({}));
 export const getReverseCatalog = (
   provider: ReverseProvider,
   accountId: string,
   signal?: AbortSignal,
-  projectId?: string,
   accountSelectionStrategy?: string,
 ) =>
   apiFetch<ReverseCatalog>(
     `/api/gpu/reverse/catalog?${new URLSearchParams({
       provider,
       ...(accountId ? { account_id: accountId } : {}),
-      ...(projectId ? { project_id: projectId } : {}),
       ...(!accountId && accountSelectionStrategy ? { account_selection_strategy: accountSelectionStrategy } : {}),
     })}`,
     { signal },
@@ -1120,12 +1110,12 @@ export const getReverseNativeSession = (jobId: string) =>
     actual_cu?: number | null; estimated_cu?: number | null }>(
     `/api/gpu/reverse/jobs/${encodeURIComponent(jobId)}/native-session`);
 export const retryGpuJob = (id: string, idempotencyKey: string) => apiFetch<GpuJob>(`/api/gpu/jobs/${encodeURIComponent(id)}/retry`, { method: 'POST', headers: { 'Idempotency-Key': idempotencyKey }, body: JSON.stringify({}) });
-export const clearGpuJobHistory = (body: { project_id?: string; scope?: 'all_terminal' | 'failed_cancelled' | 'mock'; job_ids?: string[]; include_system?: boolean } = {}) =>
+export const clearGpuJobHistory = (body: { scope?: 'all_terminal' | 'failed_cancelled' | 'mock'; job_ids?: string[]; include_system?: boolean } = {}) =>
   apiFetch<{ cleared: number; failed_ids?: string[]; failed_count?: number }>('/api/gpu/jobs/history/clear', post(body));
 export const clearCreationWarmups = () =>
   apiFetch<{ cleared: number }>('/api/gpu/creation-api/warmups/clear', post({}));
-export const getGpuGallery = (projectId?: string, signal?: AbortSignal) =>
-  apiFetch<GalleryAsset[]>(projectId ? `/api/gpu/gallery?project_id=${encodeURIComponent(projectId)}` : '/api/gpu/gallery', { signal });
+export const getGpuGallery = (signal?: AbortSignal) =>
+  apiFetch<GalleryAsset[]>('/api/gpu/gallery', { signal });
 export const getGpuUsage = (signal?: AbortSignal) => apiFetch<GpuUsage>('/api/gpu/usage', { cache: 'no-store', signal });
 export const saveCuGuard = (limits: Pick<CuGuard, 'daily_limit_cu' | 'min_balance_cu'>) =>
   apiFetch<CuGuard>('/api/gpu/cu/guard', { method: 'PUT', body: JSON.stringify(limits) });
@@ -1298,7 +1288,7 @@ export const unarchiveGoogleAccount = (id: string) =>
 export const replaceGoogleAccount = (id: string, body: {
   target_account_id: string | null;
   migrate_kinds: AccountBinding['kind'][];
-  copy_account_settings: { drive_account_id: boolean; allow_allocation: boolean; projects: boolean; workflows: boolean };
+  copy_account_settings: { drive_account_id: boolean; allow_allocation: boolean; workflows: boolean };
   archive_source: boolean;
 }, idempotencyKey: string) =>
   apiFetch<{ archived: boolean }>(`${accountPath(id)}/replace`, write('POST', body, idempotencyKey));
@@ -1445,8 +1435,8 @@ export const listInstanceEvents = getInstanceEvents;
 export const stopGpuCompute = () => apiFetch<Record<string, unknown>>('/api/gpu/admin/compute/stop', post({}));
 export const smokeTestGpuWorkflow = (id: string) => apiFetch<GpuWorkflow>(`/api/gpu/workflows/${encodeURIComponent(id)}/smoke-test`, post({}));
 
-export async function uploadAsset(projectId: string, file: File, onProgress?: (progress: number) => void): Promise<GalleryAsset> {
-  const body = new FormData(); body.append('project_id', projectId); body.append('file', file);
+export async function uploadAsset(file: File, onProgress?: (progress: number) => void): Promise<GalleryAsset> {
+  const body = new FormData(); body.append('file', file);
   const token = sessionToken();
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest(); xhr.open('POST', `${API_BASE}/api/assets`); xhr.withCredentials = true;
@@ -1478,11 +1468,6 @@ export interface BatchDownloadTicket {
 }
 
 export const batchDeleteAssets = (assetIds: string[]) => apiFetch<{ deleted: number; ids: string[] }>('/api/assets/batch-delete', post({ asset_ids: assetIds }));
-export const batchMoveAssets = (assetIds: string[], targetProjectId: string) =>
-  apiFetch<{ moved: number; ids: string[]; target_project_id: string }>('/api/assets/batch-move', post({
-    asset_ids: assetIds,
-    target_project_id: targetProjectId,
-  }));
 export const createBatchAssetDownload = (assetIds: string[], stripMetadata = false) =>
   apiFetch<BatchDownloadTicket>('/api/assets/batch-download', post({
     asset_ids: assetIds,
@@ -1510,7 +1495,7 @@ export function triggerFileDownload(url: string, filename?: string): void {
 export interface GoogleClientConfig { configured: boolean; client_id?: string; redirect_uri: string; source?: string; }
 export const getGoogleClientConfig = (accountId?: string) => apiFetch<GoogleClientConfig>(`/api/gpu/auth/google/config${accountId ? `?account_id=${encodeURIComponent(accountId)}` : ''}`);
 export const saveGoogleClientConfig = (body: {account_id?: string; client_id?: string; client_secret?: string; client_json?: Record<string, unknown>; confirmed: true}) => apiFetch<GoogleClientConfig>('/api/gpu/auth/google/config', post(body));
-export const getReferenceAssets = (projectId?: string) => apiFetch<GalleryAsset[]>(projectId ? `/api/assets?project_id=${encodeURIComponent(projectId)}` : '/api/assets');
+export const getReferenceAssets = () => apiFetch<GalleryAsset[]>('/api/assets');
 
 export function createGpuBatch(jobs: GpuJobRequest[], mode: 'save'|'smart'|'batch'|'retain', idempotencyKey: string) {
   return apiFetch<{ id: string; job_ids: string[] }>('/api/gpu/batches', {method:'POST',headers:{'Idempotency-Key':idempotencyKey},body:JSON.stringify({jobs,mode})});
@@ -1711,10 +1696,10 @@ export const favoriteNativeOutput = (fileId: string, favorite: boolean) =>
     body: JSON.stringify({ favorite }),
   });
 
-export const importNativeOutputAsReference = (fileId: string, projectId: string) =>
+export const importNativeOutputAsReference = (fileId: string) =>
   apiFetch<GalleryAsset>(`/api/gpu/native/outputs/${encodeURIComponent(fileId)}/import-reference`, {
     method: 'POST',
-    body: JSON.stringify({ project_id: projectId }),
+    body: JSON.stringify({}),
   }, 60000);
 
 export const deleteNativeOutput = (fileId: string) =>
@@ -2067,19 +2052,6 @@ export interface LocalStorageCategory {
   cleanable: boolean;
 }
 
-export interface LocalStorageProjectUsage {
-  project_id: string;
-  title: string;
-  total_bytes: number;
-  total_count: number;
-  favorite_bytes: number;
-  favorite_count: number;
-  unfavorited_bytes: number;
-  unfavorited_count: number;
-  reference_bytes: number;
-  reference_count: number;
-}
-
 export interface LocalStorageDatabaseInfo {
   dialect: string;
   supported: boolean;
@@ -2110,7 +2082,6 @@ export interface LocalStorageOverview {
   protected_asset_count: number;
   missing_disk_assets: number;
   categories: LocalStorageCategory[];
-  projects: LocalStorageProjectUsage[];
   database: LocalStorageDatabaseInfo;
   llm_generations_count?: number;
 }
@@ -2118,7 +2089,6 @@ export interface LocalStorageOverview {
 export interface LocalStorageCleanupPreview {
   action: LocalStorageCleanupAction;
   older_than_days: number | null;
-  project_id: string | null;
   item_count: number;
   reclaimable_bytes: number;
   protected_skipped_count: number;
@@ -2160,13 +2130,11 @@ export const getLocalStorageOverview = (signal?: AbortSignal) =>
 export const previewLocalStorageCleanup = (body: {
   action: LocalStorageCleanupAction;
   older_than_days?: number;
-  project_id?: string | null;
 }) => apiFetch<LocalStorageCleanupPreview>('/api/gpu/storage/local/cleanup/preview', post(body), 30000);
 
 export const executeLocalStorageCleanup = (body: {
   action: LocalStorageCleanupAction;
   older_than_days?: number;
-  project_id?: string | null;
   confirmed: true;
 }) => apiFetch<LocalStorageCleanupResult>('/api/gpu/storage/local/cleanup', post(body), 60000);
 
@@ -2380,7 +2348,7 @@ export const pullAssetFromImgBedToLocal = (assetId: string) =>
 export const batchUploadAssetsToImgBed = (body: {
   asset_ids: string[];
   mode: ImgBedUploadMode;
-  folder_mode: 'custom' | 'by_project';
+  folder_mode: 'custom';
   sub_folder?: string;
 }) =>
   apiFetch<ImgBedBatchUploadResponse>('/api/assets/batch-imgbed-upload', post(body), 300000);

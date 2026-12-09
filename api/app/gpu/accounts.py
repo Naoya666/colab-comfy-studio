@@ -36,7 +36,6 @@ class AccountService:
             "drive_account_id",
             "drive_account_alias",
             "drive_dependents",
-            "projects",
             "workflows",
             "budget",
             "strategy",
@@ -53,7 +52,7 @@ class AccountService:
         }
     )
     MUTABLE_FIELDS = frozenset(
-        {"alias", "enabled", "allow_allocation", "disallowed_allocations", "drive_account_id", "projects", "workflows", "budget", "strategy"}
+        {"alias", "enabled", "allow_allocation", "disallowed_allocations", "drive_account_id", "workflows", "budget", "strategy"}
     )
     ACTIVE_INSTANCE_STATES = frozenset(
         {"requested", "allocating", "ready", "busy", "retained_idle", "releasing", "unknown", "cleanup_pending", "quarantined", "transferring"}
@@ -167,7 +166,6 @@ class AccountService:
                 "alias": "Google账号",
                 "enabled": True,
                 "allow_allocation": False,
-                "projects": [],
                 "workflows": [],
                 "budget": {},
                 "strategy": "manual",
@@ -330,7 +328,6 @@ class AccountService:
             "drive_account_id": drive_account_id,
             "drive_account_alias": drive_alias,
             "drive_dependents": self._drive_dependents(account_id, all_accounts=all_accounts),
-            "projects": list(row.get("projects") or []),
             "workflows": list(row.get("workflows") or []),
             "budget": dict(row.get("budget") or {}) if isinstance(row.get("budget") or {}, dict) else row.get("budget"),
             "strategy": self._clean_text(row.get("strategy"), 32, "manual"),
@@ -403,7 +400,6 @@ class AccountService:
             "allow_allocation": bool(body.get("allow_allocation", False)),
             "disallowed_allocations": disallowed,
             "drive_account_id": drive_account_id,
-            "projects": [self._clean_text(item, 128) for item in body.get("projects", [])] if isinstance(body.get("projects", []), list) else [],
             "workflows": [self._clean_text(item, 128) for item in body.get("workflows", [])] if isinstance(body.get("workflows", []), list) else [],
             "budget": body.get("budget") if isinstance(body.get("budget"), dict) else {},
             "strategy": self._clean_text(body.get("strategy"), 32, "manual"),
@@ -438,8 +434,6 @@ class AccountService:
             from .account_health import normalize_disallowed_allocations
 
             patch["disallowed_allocations"] = normalize_disallowed_allocations(patch["disallowed_allocations"], strict=True)
-        if "projects" in patch and not isinstance(patch["projects"], list):
-            raise APIError("VALIDATION_ERROR", "projects必须为数组", 422)
         if "workflows" in patch and not isinstance(patch["workflows"], list):
             raise APIError("VALIDATION_ERROR", "workflows必须为数组", 422)
         if "drive_account_id" in patch:

@@ -219,7 +219,8 @@ test('Native Gallery is sole gallery source and GalleryViewer supports native wo
   const viewer = readFileSync(join(webRoot, 'src/components/GalleryViewer.tsx'), 'utf8');
   const labels = readFileSync(join(webRoot, 'src/lib/labels.ts'), 'utf8');
   assert.doesNotMatch(app, /Studio 作品/);
-  assert.match(nativeGallery, /原生作品（Drive）/);
+  assert.doesNotMatch(app, /ProjectSheet|NewProjectDialog|切换项目/);
+  assert.match(nativeGallery, /原生作品/);
   assert.match(viewer, /原生作品信息（Drive）/);
   assert.match(viewer, /设为工作流封面/);
   assert.match(labels, /正向提示词/);

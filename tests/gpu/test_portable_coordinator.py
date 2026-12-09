@@ -28,10 +28,10 @@ def test_process_lock_exclusion_and_release(tmp_path):
 
 def test_sqlite_rows_keep_explicit_utc_after_round_trip(tmp_path):
     store = Store("sqlite:///" + str(tmp_path / "studio.db"))
-    project = store.create("projects", "owner", {"title": "example"})
+    setting = store.create("settings", "owner", {"title": "example"})
     repo = Repository(store)
     job = repo.create("jobs", "owner", {"state": "queued"})
-    for row in [store.get("projects", project["id"], "owner"), repo.get("jobs", job["id"], "owner")]:
+    for row in [store.get("settings", setting["id"], "owner"), repo.get("jobs", job["id"], "owner")]:
         for field in ("created_at", "updated_at"):
             assert datetime.fromisoformat(row[field]).utcoffset().total_seconds() == 0
     assert utc_isoformat(datetime(2026, 11, 10, 3, 2)) == "2026-11-10T03:02:00+00:00"

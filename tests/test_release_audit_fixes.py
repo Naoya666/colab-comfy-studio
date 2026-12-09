@@ -105,7 +105,7 @@ def test_backup_and_restore_includes_wal_db_and_pinned_thumbs(tmp_path):
     data_dir.mkdir()
     db_path = data_dir / "studio.db"
     store = Store(f"sqlite:///{db_path}")
-    store.create("projects", "owner", {"title": "Backup Project"}, record_id="proj-bak-1")
+    store.create("settings", "owner", {"title": "Backup Setting"}, record_id="setting-bak-1")
 
     # Populate assets and durable asset-thumbs-pinned directory.
     asset_file = data_dir / "assets" / "owner" / "sample.png"
@@ -138,9 +138,9 @@ def test_backup_and_restore_includes_wal_db_and_pinned_thumbs(tmp_path):
     assert (restored_dir / "asset-thumbs-pinned" / "asset-offloaded-1.webp").read_bytes() == b"webp-thumb-bytes"
     assert (restored_dir / "assets" / "owner" / "sample.png").read_bytes() == b"png-bytes"
     restored_store = Store(f"sqlite:///{restored_dir / 'studio.db'}")
-    restored_proj = restored_store.get("projects", "proj-bak-1", "owner")
-    assert restored_proj is not None
-    assert restored_proj["title"] == "Backup Project"
+    restored_setting = restored_store.get("settings", "setting-bak-1", "owner")
+    assert restored_setting is not None
+    assert restored_setting["title"] == "Backup Setting"
 
 
 def test_logout_clears_session_cookie_and_blocks_subsequent_reads(monkeypatch):
@@ -157,7 +157,7 @@ def test_logout_clears_session_cookie_and_blocks_subsequent_reads(monkeypatch):
 
         # Cookie-only GET requests succeed while logged in.
         assert client.get("/api/me").status_code == 200
-        assert client.get("/api/gpu/projects").status_code == 200
+        assert client.get("/api/gpu/jobs").status_code == 200
 
         # Server-side logout clears studio_session cookie.
         logout_resp = client.post("/api/auth/logout")
@@ -169,7 +169,7 @@ def test_logout_clears_session_cookie_and_blocks_subsequent_reads(monkeypatch):
 
         # Protected reads using the same browser cookie jar now return 401.
         assert client.get("/api/me").status_code == 401
-        assert client.get("/api/gpu/projects").status_code == 401
+        assert client.get("/api/gpu/jobs").status_code == 401
 
         # Logout remains idempotent when already logged out.
         assert client.post("/api/auth/logout").status_code == 200
@@ -183,7 +183,7 @@ def test_backup_streams_sha256_and_cleans_up_on_hash_failure(monkeypatch, tmp_pa
     data_dir.mkdir()
     db_path = data_dir / "studio.db"
     store = Store(f"sqlite:///{db_path}")
-    store.create("projects", "owner", {"title": "Streaming Hash Project"}, record_id="proj-stream-1")
+    store.create("settings", "owner", {"title": "Streaming Hash Setting"}, record_id="setting-stream-1")
 
     def forbid_read_bytes(self):
         raise AssertionError("backup must hash archives via streaming, not Path.read_bytes()")
@@ -231,7 +231,7 @@ def test_restore_verifies_before_replacing_and_supports_stdin_stream(tmp_path, m
     source_dir.mkdir()
     source_db = source_dir / "studio.db"
     source_store = Store(f"sqlite:///{source_db}")
-    source_store.create("projects", "owner", {"title": "Restored Project"}, record_id="proj-restored-1")
+    source_store.create("settings", "owner", {"title": "Restored Setting"}, record_id="setting-restored-1")
     (source_dir / "asset-thumbs-pinned").mkdir()
     (source_dir / "asset-thumbs-pinned" / "a1.webp").write_bytes(b"restored-thumb")
     (source_dir / "assets").mkdir()
@@ -250,7 +250,7 @@ def test_restore_verifies_before_replacing_and_supports_stdin_stream(tmp_path, m
     target_dir.mkdir()
     target_db = target_dir / "studio.db"
     target_store = Store(f"sqlite:///{target_db}")
-    target_store.create("projects", "owner", {"title": "Existing Live Project"}, record_id="proj-live-1")
+    target_store.create("settings", "owner", {"title": "Existing Live Setting"}, record_id="setting-live-1")
     target_store.engine.dispose()
     (target_dir / "asset-thumbs-pinned").mkdir()
     (target_dir / "asset-thumbs-pinned" / "live.webp").write_bytes(b"live-thumb")
@@ -258,7 +258,7 @@ def test_restore_verifies_before_replacing_and_supports_stdin_stream(tmp_path, m
     def _read_live_title() -> str | None:
         check_store = Store(f"sqlite:///{target_db}")
         try:
-            row = check_store.get("projects", "proj-live-1", "owner")
+            row = check_store.get("settings", "setting-live-1", "owner")
             return row["title"] if row else None
         finally:
             check_store.engine.dispose()
@@ -270,7 +270,7 @@ def test_restore_verifies_before_replacing_and_supports_stdin_stream(tmp_path, m
             database_url=f"sqlite:///{target_db}",
             data_dir=target_dir,
         )
-    assert _read_live_title() == "Existing Live Project"
+    assert _read_live_title() == "Existing Live Setting"
     assert (target_dir / "asset-thumbs-pinned" / "live.webp").read_bytes() == b"live-thumb"
 
     # 2b. Unreadable/missing archive file path must fail without deleting existing data.
@@ -280,7 +280,7 @@ def test_restore_verifies_before_replacing_and_supports_stdin_stream(tmp_path, m
             database_url=f"sqlite:///{target_db}",
             data_dir=target_dir,
         )
-    assert _read_live_title() == "Existing Live Project"
+    assert _read_live_title() == "Existing Live Setting"
 
     # 2c. Archive with a 0-table SQLite file must fail without deleting existing data.
     empty_db = tmp_path / "empty.db"
@@ -298,7 +298,7 @@ def test_restore_verifies_before_replacing_and_supports_stdin_stream(tmp_path, m
             database_url=f"sqlite:///{target_db}",
             data_dir=target_dir,
         )
-    assert _read_live_title() == "Existing Live Project"
+    assert _read_live_title() == "Existing Live Setting"
 
     # 2d. Valid backup streamed over stdin replaces DB, removes stale WAL/SHM, and restores durable thumbs.
     Path(f"{target_db}-wal").write_bytes(b"stale-wal")
@@ -318,8 +318,8 @@ def test_restore_verifies_before_replacing_and_supports_stdin_stream(tmp_path, m
     assert (target_dir / "assets" / "img.png").read_bytes() == b"restored-asset"
     restored_store = Store(f"sqlite:///{target_db}")
     try:
-        assert restored_store.get("projects", "proj-restored-1", "owner")["title"] == "Restored Project"
-        assert restored_store.get("projects", "proj-live-1", "owner") is None
+        assert restored_store.get("settings", "setting-restored-1", "owner")["title"] == "Restored Setting"
+        assert restored_store.get("settings", "setting-live-1", "owner") is None
     finally:
         restored_store.engine.dispose()
     assert list(target_dir.glob(".restore-stage-*")) == []

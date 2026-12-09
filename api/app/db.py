@@ -65,10 +65,9 @@ def _entity(name: str, table: str):
     return type(name, (CommonMixin, Base), {"__tablename__": table})
 
 
-# The parent API uses these ordinary tables for its own auth/project/storage
+# The parent API uses these ordinary tables for its own auth/storage
 # boundary.  They are independent copies, not Atelier tables.
 UserRow = _entity("UserRow", "users")
-ProjectRow = _entity("ProjectRow", "projects")
 AssetRow = _entity("AssetRow", "assets")
 SettingRow = _entity("SettingRow", "settings")
 ProviderCredentialRow = _entity("ProviderCredentialRow", "provider_credentials")
@@ -135,7 +134,6 @@ class StudioOidcLogoutRow(Base):
 MODELS.update(
     {
         "users": UserRow,
-        "projects": ProjectRow,
         "assets": AssetRow,
         "settings": SettingRow,
         "provider_credentials": ProviderCredentialRow,

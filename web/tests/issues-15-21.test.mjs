@@ -6,7 +6,6 @@ import { build } from 'esbuild';
 const bundled = await build({
   stdin: {
     contents: `
-      export { selectActivationProjectId, projectOptionLabel } from './src/lib/project-label.ts';
       export { resolveInstanceSubmission } from './src/lib/instance-submission.ts';
       export { workflowTitle, workflowUsage } from './src/lib/workflow-copy.ts';
       export { formatDuration, timingRows } from './src/lib/job-history.ts';
@@ -23,8 +22,6 @@ const bundled = await build({
   logLevel: 'silent',
 });
 const {
-  selectActivationProjectId,
-  projectOptionLabel,
   resolveInstanceSubmission,
   workflowTitle,
   workflowUsage,
@@ -32,19 +29,6 @@ const {
   timingRows,
   taskStatusNote,
 } = await import('data:text/javascript;base64,' + Buffer.from(bundled.outputFiles[0].text).toString('base64'));
-
-test('project selection keeps the selected project instead of the first or a mock project', () => {
-  const projects = [
-    { id: 'mock-a', title: '回归验收（MOCK）' },
-    { id: 'colab', title: 'colab' },
-    { id: 'mock-b', title: '回归验收（MOCK）' },
-  ];
-  assert.equal(selectActivationProjectId(projects, 'colab'), 'colab');
-  assert.equal(selectActivationProjectId(projects, ''), '');
-  assert.equal(selectActivationProjectId(projects, 'missing'), '');
-  assert.equal(projectOptionLabel(projects[0], projects), '回归验收（MOCK） · mock-a');
-  assert.equal(projectOptionLabel(projects[1], projects), 'colab');
-});
 
 test('a released machine blocks submission and keeps the selected account', () => {
   const instances = [

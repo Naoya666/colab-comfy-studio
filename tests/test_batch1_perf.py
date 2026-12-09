@@ -200,8 +200,7 @@ def test_media_cache_headers_thumbnail_disk_cache_etag_304_and_gzip(tmp_path: Pa
     main.app.state.store = store
     main.app.state.repo = Repository(store)
 
-    proj = store.create("projects", "owner", {"title": "p1"})
-    asset = save_asset(store, "owner", proj["id"], _png_bytes(), "sample.png")
+    asset = save_asset(store, "owner", None, _png_bytes(), "sample.png")
     headers = {"Authorization": "Bearer test-batch1-token", "Accept-Encoding": "gzip"}
 
     open_calls = 0

@@ -152,7 +152,7 @@ def test_account_service_whitelist_default_migration_and_disconnect_guard():
     assert len(rows) == 1
     assert rows[0]["account_id"] == str(__import__("uuid").uuid5(DEFAULT_ACCOUNT_NAMESPACE, "colab-gpu-studio:v0.2.0:legacy-account:owner-1"))
     assert "encrypted_access_token" not in str(rows)
-    account = service.create({"alias": "实验", "projects": ["p1"], "workflows": ["wf"], "budget": {"daily": 2}, "allow_allocation": True})
+    account = service.create({"alias": "实验", "workflows": ["wf"], "budget": {"daily": 2}, "allow_allocation": True})
     assert set(account) <= set(AccountService.PUBLIC_FIELDS)
     repo.create("instances", "owner-1", {"account_id": account["account_id"], "state": "ready", "current_job_id": None})
     with pytest.raises(APIError, match="资源"):

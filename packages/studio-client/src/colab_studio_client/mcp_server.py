@@ -449,7 +449,6 @@ def create_mcp_server(
         )
         async def job_list(
             active_only: bool = False,
-            project_id: str | None = None,
             include_cleared: bool = False,
             limit: int = 20,
             offset: int = 0,
@@ -460,7 +459,7 @@ def create_mcp_server(
                 safe_offset = max(0, int(offset))
 
                 def _work(c: StudioClient) -> dict[str, Any]:
-                    rows = [r for r in c.list_jobs(project_id=project_id, include_cleared=include_cleared) if isinstance(r, dict)]
+                    rows = [r for r in c.list_jobs(include_cleared=include_cleared) if isinstance(r, dict)]
                     if active_only:
                         rows = [
                             r
@@ -566,12 +565,11 @@ def create_mcp_server(
 
         @mcp.tool(
             name="gallery_search",
-            description="List or search generated works in Studio gallery by keyword or project_id.",
+            description="List or search generated works in Studio gallery by keyword.",
             annotations=_RO_LOCAL,
         )
         async def gallery_search(
             query: str | None = None,
-            project_id: str | None = None,
             limit: int = 20,
             offset: int = 0,
         ) -> CallToolResult:
@@ -580,7 +578,7 @@ def create_mcp_server(
                 safe_offset = max(0, int(offset))
 
                 def _work(c: StudioClient) -> dict[str, Any]:
-                    items = c.gallery(project_id=project_id, query=query)
+                    items = c.gallery(query=query)
                     all_items = items if isinstance(items, list) else []
                     total = len(all_items)
                     sliced = all_items[safe_offset : safe_offset + capped_limit]
@@ -652,11 +650,10 @@ def create_mcp_server(
         async def image_reverse_catalog(
             provider: Literal["hf_space", "colab", "mock"] = "hf_space",
             account_id: str | None = None,
-            project_id: str | None = None,
         ) -> CallToolResult:
             try:
                 data = await _run(
-                    lambda c: c.reverse_catalog(provider=provider, account_id=account_id, project_id=project_id)
+                    lambda c: c.reverse_catalog(provider=provider, account_id=account_id)
                 )
                 return _reply(data, tool_name="image_reverse_catalog")
             except Exception as exc:
@@ -736,7 +733,6 @@ def create_mcp_server(
             target_instance_id: str | None = None,
             gpu: str | None = None,
             account_id: str | None = None,
-            project_id: str | None = None,
             workflow_id: str | None = None,
             extra_instruction: str = "",
             wd14_general_threshold: float | None = None,
@@ -759,7 +755,6 @@ def create_mcp_server(
                         file_path=file_path,
                         asset_id=asset_id,
                         url=url,
-                        project_id=project_id,
                         model_key=model_key,
                         tag_model_key=tag_model_key,
                         provider=provider,

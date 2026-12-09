@@ -53,7 +53,6 @@ from .oauth_config_routes import router as oauth_config_router
 from .oidc import auth_config_payload
 from .oidc import router as oidc_router
 from .presenters import public_asset, public_job
-from .project_routes import router as project_router
 from .prompt_library_routes import router as prompt_library_router
 from .recovery_routes import router as recovery_router
 from .reverse_routes import hf_settings_router as reverse_hf_settings_router
@@ -443,14 +442,11 @@ _FAILED_JOB_STATES = {"failed", "failed_final", "cancelled", "cancelled_local", 
 @router.get("/jobs")
 def jobs(
     request: Request,
-    project_id: str | None = None,
     include_cleared: bool = False,
     user=Depends(current_user),
     st=Depends(get_store),
 ):
-    if project_id:
-        own(st, "projects", project_id, user)
-    rows = Repository(st).list("jobs", user["id"], project_id)
+    rows = Repository(st).list("jobs", user["id"])
     if not include_cleared:
         rows = [
             j
@@ -468,9 +464,6 @@ def clear_job_history(
     st=Depends(get_store),
 ):
     payload = body if isinstance(body, dict) else {}
-    project_id = payload.get("project_id")
-    if project_id:
-        own(st, "projects", project_id, user)
     scope = str(payload.get("scope") or "all_terminal")
     if scope not in {"all_terminal", "failed_cancelled", "mock"}:
         raise APIError("VALIDATION_ERROR", "无效的任务清理范围")
@@ -482,7 +475,7 @@ def clear_job_history(
         target_ids = set(raw_ids)
     include_system = bool(payload.get("include_system"))
     repo = Repository(st)
-    rows = repo.list_by_states("jobs", _TERMINAL_JOB_STATES, user["id"], project_id=project_id)
+    rows = repo.list_by_states("jobs", _TERMINAL_JOB_STATES, user["id"])
     now = time.time()
     cleared = 0
     failed_ids: list[str] = []
@@ -494,7 +487,7 @@ def clear_job_history(
             if row["id"] not in target_ids:
                 continue
         else:
-            if not project_id and not include_system:
+            if not include_system:
                 snap = row.get("snapshot") or {}
                 wf_key = str(row.get("workflow_key") or "")
                 if snap.get("native_comfy") is True or snap.get("system_smoke") is True or wf_key.startswith("system/"):
@@ -731,7 +724,6 @@ async def google_error(request, exc):
     return error_response(request, APIError("GOOGLE_REQUEST_FAILED", str(exc)[:250], 422))
 
 
-router.include_router(project_router)
 router.include_router(gallery_router)
 router.include_router(agent_router)
 app.include_router(router, prefix="/api/gpu")

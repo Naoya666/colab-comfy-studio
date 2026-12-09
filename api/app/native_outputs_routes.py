@@ -347,7 +347,7 @@ def _sanitize_drive_subfolder_segments(subfolder: str) -> str:
     return "/".join(seg for seg in cleaned if seg)
 
 
-def _compose_native_by_subfolder(drive_subfolder: str, base_sub_folder: str = "native") -> str:
+def _compose_native_by_subfolder(drive_subfolder: str, base_sub_folder: str = "") -> str:
     base = str(base_sub_folder or "").strip().strip("/")
     clean_sub = _sanitize_drive_subfolder_segments(drive_subfolder)
     if base and clean_sub:
@@ -453,10 +453,10 @@ async def batch_upload_native_outputs_to_imgbed(
     if not isinstance(body, dict):
         raise APIError("VALIDATION_ERROR", "请求体格式无效", 422)
     mode = imgbed_routes._validate_upload_mode(body.get("mode", "original"))
-    folder_mode = str(body.get("folder_mode") or "custom").strip().lower()
+    folder_mode = str(body.get("folder_mode") or "by_subfolder").strip().lower()
     if folder_mode not in {"custom", "by_subfolder"}:
         raise APIError("VALIDATION_ERROR", "folder_mode 必须为 custom 或 by_subfolder", 422)
-    custom_sub = str(body.get("sub_folder") if body.get("sub_folder") is not None else "native")
+    custom_sub = str(body.get("sub_folder") if body.get("sub_folder") is not None else "")
     unique_ids = _validate_native_batch_imgbed_ids(body.get("file_ids"))
 
     def _run():
@@ -496,7 +496,7 @@ async def batch_upload_native_outputs_to_imgbed(
                         }
                         continue
                     sub = (
-                        _compose_native_by_subfolder(str(item.get("subfolder") or ""), "native")
+                        _compose_native_by_subfolder(str(item.get("subfolder") or ""))
                         if folder_mode == "by_subfolder"
                         else custom_sub
                     )
@@ -960,11 +960,16 @@ async def upload_native_output_to_imgbed(
     if not isinstance(body, dict):
         raise APIError("VALIDATION_ERROR", "请求体格式无效", 422)
     mode = imgbed_routes._validate_upload_mode(body.get("mode", "original"))
-    sub_folder = str(body.get("sub_folder") if body.get("sub_folder") is not None else "native")
+    explicit_sub = body.get("sub_folder")
 
     def _run():
         item, storage, owns = native_outputs.resolve_output_item(request.app.state.repo, user["id"], file_id)
         try:
+            sub_folder = (
+                str(explicit_sub)
+                if explicit_sub is not None
+                else _compose_native_by_subfolder(str(item.get("subfolder") or ""))
+            )
             with imgbed_routes._open_client(st, user["id"]) as (client, cfg):
                 return _upload_single_native_output_sync(
                     st,
@@ -1096,18 +1101,15 @@ async def delete_native_output_from_imgbed(
 @router.post("/{file_id}/import-reference", status_code=201)
 async def import_reference(
     file_id: str,
-    body: dict,
-    request: Request,
+    body: dict | None = None,
+    request: Request = None,
     user=Depends(current_user),
 ):
-    if not isinstance(body, dict) or not isinstance(body.get("project_id"), str) or not body["project_id"].strip():
-        raise APIError("VALIDATION_ERROR", "请提供目标项目 project_id", 422)
     asset = await asyncio.to_thread(
         native_outputs.import_native_output_as_reference,
         request.app.state.repo,
         user["id"],
         file_id,
-        body["project_id"].strip(),
     )
     return ok(asset, request, 201)
 

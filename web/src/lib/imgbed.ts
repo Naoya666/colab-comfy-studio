@@ -24,6 +24,16 @@ export function sanitizeProjectFolderSegment(name?: string | null): string {
   return cleaned.slice(0, 80);
 }
 
+export function sanitizeDriveSubfolder(subfolder?: string | null): string {
+  if (!subfolder) return '';
+  return subfolder
+    .replace(/\\/g, '/')
+    .split('/')
+    .map((seg) => sanitizeProjectFolderSegment(seg))
+    .filter(Boolean)
+    .join('/');
+}
+
 export function formatImgBedFullPath(rootFolder: string, subFolder: string): string {
   const root = normalizeDisplayFolder(rootFolder);
   const sub = normalizeDisplayFolder(subFolder);

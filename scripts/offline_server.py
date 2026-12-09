@@ -82,8 +82,6 @@ def main():
     async def lifespan(application):
         async with original_lifespan(application):
             st = application.state.store
-            if not st.list("projects", "owner"):
-                st.create("projects", "owner", {"title": "Mock / 演示项目"})
 
             async def tick():
                 while True:

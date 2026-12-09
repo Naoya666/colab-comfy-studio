@@ -1,10 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Zap, Search, RefreshCw, Image as ImageIcon, Film, Loader, ChevronRight, ChevronDown,
-  Square, RotateCcw, Trash2, Layers, Eraser, Folder, Terminal, ScanText,
+  Square, RotateCcw, Trash2, Layers, Eraser, Terminal, ScanText,
   SlidersHorizontal, X, Workflow, Cpu, ArrowLeftRight, Sparkles, Copy,
 } from 'lucide-react';
-import { apiMessage, formatReverseModelLabel, formatReverseStyleLabel, reverseJobThumbnailUrl, type GpuJob, type GpuWorkflow, type Project } from '../lib/gpu-api';
+import { apiMessage, formatReverseModelLabel, formatReverseStyleLabel, reverseJobThumbnailUrl, type GpuJob, type GpuWorkflow } from '../lib/gpu-api';
 import {
   clearLlmGenerations,
   deleteLlmGeneration,
@@ -18,7 +18,7 @@ import { jobStageLabel, jobStateLabel } from '../lib/job-stage-rows';
 import { formatAllocationRetryHeadline } from '../lib/allocation-retry-copy';
 import { canRetainJobInstance, gpuLabel } from '../lib/gpu-label';
 import { groupJobsByBatch, partitionJobEntries, type DateBucketKey, type JobBatchEntry, type JobDisplayEntry } from '../lib/history-grouping';
-import { isSystemJob, projectOptionLabel, projectTitleById } from '../lib/project-label';
+import { isSystemJob } from '../lib/project-label';
 import { workflowTitle } from '../lib/workflow-copy';
 import { ConfirmDialog } from '../components/Feedback';
 
@@ -33,9 +33,6 @@ export type JobClearRequest = { scope?: 'all_terminal' | 'failed_cancelled' | 'm
 
 export function TasksPanel({
   jobs,
-  projects = [],
-  projectFilter = '',
-  onProjectFilterChange,
   showSystemJobs = false,
   onShowSystemJobsChange,
   workflows = [],
@@ -52,9 +49,6 @@ export function TasksPanel({
   selectedId,
 }: {
   jobs: GpuJob[];
-  projects?: Project[];
-  projectFilter?: string;
-  onProjectFilterChange?: (projectId: string) => void;
   showSystemJobs?: boolean;
   onShowSystemJobsChange?: (show: boolean) => void;
   workflows?: GpuWorkflow[];
@@ -110,7 +104,6 @@ export function TasksPanel({
     try {
       const res = await listLlmGenerations(
         {
-          project_id: projectFilter || null,
           q: query.trim() || null,
           state: ['running', 'completed', 'failed', 'cancelled'].includes(filter) ? filter : null,
           limit: 100,
@@ -123,7 +116,7 @@ export function TasksPanel({
     } finally {
       if (!signal?.aborted) setLlmLoading(false);
     }
-  }, [projectFilter, query, filter]);
+  }, [query, filter]);
 
   useEffect(() => {
     if (jobKind !== 'prompts') return;
@@ -171,12 +164,12 @@ export function TasksPanel({
 
   async function handleClearLlmHistory() {
     if (llmClearing) return;
-    if (!window.confirm(`确定清理${projectFilter ? '当前项目' : '全部项目'}中所有已结束的提示词助手历史及附图缩略图吗？`)) return;
+    if (!window.confirm('确定清理所有已结束的提示词助手历史及附图缩略图吗？')) return;
     setLlmClearing(true);
     setLlmError('');
     setLlmNotice('');
     try {
-      const res = await clearLlmGenerations({ project_id: projectFilter || null });
+      const res = await clearLlmGenerations({});
       setLlmNotice(`已清理 ${res.deleted} 条提示词历史（同步删除 ${res.thumbs_deleted} 张缩略图）。`);
       await loadLlmHistory();
     } catch (cause) {
@@ -204,26 +197,10 @@ export function TasksPanel({
     [allUniqueJobs],
   );
 
-  const projectJobCounts = useMemo(() => {
-    const map = new Map<string, number>();
-    let nonSystemTotal = 0;
-    for (const job of allUniqueJobs) {
-      if (isSystemJob(job)) continue;
-      nonSystemTotal += 1;
-      if (job.project_id) map.set(job.project_id, (map.get(job.project_id) || 0) + 1);
-    }
-    return { map, nonSystemTotal };
-  }, [allUniqueJobs]);
-
-  const uniqueJobs = useMemo(() => {
-    if (projectFilter) {
-      return allUniqueJobs.filter((job) => job.project_id === projectFilter);
-    }
-    return showSystemJobs ? allUniqueJobs : allUniqueJobs.filter((job) => !isSystemJob(job));
-  }, [allUniqueJobs, projectFilter, showSystemJobs]);
-
-  const scopeLabel = projectFilter ? `项目「${projectTitleById(projectFilter, projects)}」` : '全部项目';
-  const showProjectTag = !projectFilter;
+  const uniqueJobs = useMemo(
+    () => (showSystemJobs ? allUniqueJobs : allUniqueJobs.filter((job) => !isSystemJob(job))),
+    [allUniqueJobs, showSystemJobs],
+  );
 
   const counts = useMemo(() => ({
     running: uniqueJobs.filter(isActive).length,
@@ -254,9 +231,8 @@ export function TasksPanel({
     if (filter === 'completed' && !DONE.includes(s)) return false;
     if (filter === 'failed' && !FAILED.includes(s)) return false;
     if (!['all', 'running', 'completed', 'failed'].includes(filter) && job.state !== filter) return false;
-    const projName = projectTitleById(job.project_id, projects);
-    return `${job.workflow_key || ''} ${wfName(job.workflow_key)} ${job.id} ${job.batch_id || ''} ${projName} ${job.reverse_request?.model_label || ''} ${job.reverse_request?.tag_model_label || ''} ${job.reverse_result?.prompt_text || ''} ${job.reverse_result?.caption_text || ''} ${job.reverse_result?.tags_text || ''}`.toLowerCase().includes(query.toLowerCase());
-  }), [uniqueJobs, filter, jobKind, query, wfName, projects]);
+    return `${job.workflow_key || ''} ${wfName(job.workflow_key)} ${job.id} ${job.batch_id || ''} ${job.reverse_request?.model_label || ''} ${job.reverse_request?.tag_model_label || ''} ${job.reverse_result?.prompt_text || ''} ${job.reverse_result?.caption_text || ''} ${job.reverse_result?.tags_text || ''}`.toLowerCase().includes(query.toLowerCase());
+  }), [uniqueJobs, filter, jobKind, query, wfName]);
 
   const entries = useMemo<JobDisplayEntry[]>(() => {
     if (!stackBatches) {
@@ -287,14 +263,12 @@ export function TasksPanel({
   const isCustomStateFilter = !['all', 'running', 'completed', 'failed'].includes(filter);
   const activeSecondaryFilterCount =
     (jobKind !== 'all' ? 1 : 0)
-    + (projectFilter ? 1 : 0)
-    + (!projectFilter && showSystemJobs ? 1 : 0)
+    + (showSystemJobs ? 1 : 0)
     + (hasMultiBatches && !stackBatches ? 1 : 0)
     + (isCustomStateFilter ? 1 : 0);
 
   function resetSecondaryFilters() {
     setJobKind('all');
-    if (projectFilter && onProjectFilterChange) onProjectFilterChange('');
     if (showSystemJobs && onShowSystemJobsChange) onShowSystemJobsChange(false);
     if (!stackBatches) setStackBatches(true);
     if (isCustomStateFilter) setFilter('all');
@@ -481,7 +455,6 @@ export function TasksPanel({
             </div>
             <p className="muted small">
               {[
-                showProjectTag ? projectTitleById(job.project_id, projects) : '',
                 reverse && job.reverse_request ? formatReverseStyleLabel(job.reverse_request)
                   : systemJob ? '系统任务' : video ? '视频' : '图片',
                 reverse && isHfSpace ? '云端免费' : reverse && job.reverse_request?.borrowed_native ? '借用原生域' : reverse ? '创作域' : '',
@@ -579,7 +552,6 @@ export function TasksPanel({
               </span>
               <small className="muted">
                 {[
-                  showProjectTag ? projectTitleById(entry.jobs[0]?.project_id, projects) : '',
                   summaryParts,
                   entry.provider === 'mock' ? '模拟' : entry.provider === 'colab' ? 'Colab' : '任务',
                   formatDateTime(entry.latestCreatedAt),
@@ -683,8 +655,8 @@ export function TasksPanel({
                 disabled={clearingHistory}
                 onClick={() => setPendingClear({
                   title: '清理失败和已取消任务？',
-                  description: `将隐藏${scopeLabel}中 ${counts.failed} 条失败/已取消的任务记录。`,
-                  request: { scope: 'failed_cancelled', includeSystem: !projectFilter && showSystemJobs },
+                  description: `将隐藏 ${counts.failed} 条失败/已取消的任务记录。`,
+                  request: { scope: 'failed_cancelled', includeSystem: showSystemJobs },
                 })}
               >
                 清理失败/取消 ({counts.failed})
@@ -697,8 +669,8 @@ export function TasksPanel({
                 disabled={clearingHistory}
                 onClick={() => setPendingClear({
                   title: '清理离线模拟任务？',
-                  description: `将隐藏${scopeLabel}中 ${counts.mockTerminal} 条已结束的模拟任务记录。`,
-                  request: { scope: 'mock', includeSystem: !projectFilter && showSystemJobs },
+                  description: `将隐藏 ${counts.mockTerminal} 条已结束的模拟任务记录。`,
+                  request: { scope: 'mock', includeSystem: showSystemJobs },
                 })}
               >
                 清理模拟任务 ({counts.mockTerminal})
@@ -710,8 +682,8 @@ export function TasksPanel({
               disabled={clearingHistory}
               onClick={() => setPendingClear({
                 title: '清理全部已结束任务？',
-                description: `将隐藏${scopeLabel}中 ${counts.terminal} 条已结束任务（进行中的任务不受影响），已生成的作品和账单会保留。`,
-                request: { scope: 'all_terminal', includeSystem: !projectFilter && showSystemJobs },
+                description: `将隐藏 ${counts.terminal} 条已结束任务（进行中的任务不受影响），已生成的作品和账单会保留。`,
+                request: { scope: 'all_terminal', includeSystem: showSystemJobs },
               })}
             >
               清理全部已结束 ({counts.terminal})
@@ -785,25 +757,7 @@ export function TasksPanel({
             </div>
           </div>
 
-          {onProjectFilterChange && projects.length > 0 && (
-            <label className={`small muted ${styles.filterSelectWrap}`}>
-              <Folder size={13} aria-hidden />
-              <select
-                aria-label="按项目筛选任务"
-                className={styles.miniSelect}
-                value={projectFilter}
-                onChange={(e) => { onProjectFilterChange(e.target.value); setLimit(30); }}
-              >
-                <option value="">全部项目 ({projectJobCounts.nonSystemTotal})</option>
-                {projects.map((p) => (
-                  <option key={p.id} value={p.id}>
-                    {projectOptionLabel(p, projects)}{p.is_default ? ' · 默认' : ''} ({projectJobCounts.map.get(p.id) || 0})
-                  </option>
-                ))}
-              </select>
-            </label>
-          )}
-          {!projectFilter && systemJobsCount > 0 && onShowSystemJobsChange && (
+          {systemJobsCount > 0 && onShowSystemJobsChange && (
             <button
               type="button"
               className={styles.chip}
@@ -841,13 +795,7 @@ export function TasksPanel({
               <X size={11} aria-hidden />
             </button>
           )}
-          {projectFilter && onProjectFilterChange && (
-            <button type="button" className={styles.activeFilterPill} onClick={() => onProjectFilterChange('')}>
-              <span>项目: {projectTitleById(projectFilter, projects)}</span>
-              <X size={11} aria-hidden />
-            </button>
-          )}
-          {!projectFilter && showSystemJobs && onShowSystemJobsChange && (
+          {showSystemJobs && onShowSystemJobsChange && (
             <button type="button" className={styles.activeFilterPill} onClick={() => onShowSystemJobsChange(false)}>
               <span>含系统任务</span>
               <X size={11} aria-hidden />
