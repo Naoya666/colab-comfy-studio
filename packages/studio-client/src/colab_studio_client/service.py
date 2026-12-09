@@ -1299,6 +1299,8 @@ def summarize_model_wait_item(row: Any) -> Any:
     if integrity is None:
         if state == "ready" and isinstance(sha, str) and sha.strip():
             integrity = "verified"
+        elif state == "remote_only":
+            integrity = "remote_only"
         elif state in {"failed", "cancelled"}:
             integrity = state
     err = row.get("error") or row.get("error_message") or row.get("last_error")
@@ -1307,7 +1309,7 @@ def summarize_model_wait_item(row: Any) -> Any:
         "filename": row.get("filename"),
         "model_type": row.get("model_type"),
         "state": state,
-        "size": row.get("size"),
+        "size": row.get("size") or row.get("expected_size"),
     }
     if isinstance(sha, str) and sha.strip():
         out["sha256"] = sha.strip()
@@ -1909,10 +1911,11 @@ def inspect_models_with_dedupe(
                     "filename": by_id[cid].get("filename"),
                     "relative_path": by_id[cid].get("relative_path") or by_id[cid].get("filename"),
                     "model_type": by_id[cid].get("model_type"),
-                    "size": by_id[cid].get("size"),
+                    "size": by_id[cid].get("size") or by_id[cid].get("expected_size"),
+                    "state": by_id[cid].get("state"),
                 }
                 for cid in dep["candidates"]
-                if cid in by_id and by_id[cid].get("state") == "ready"
+                if cid in by_id and by_id[cid].get("state") in {"ready", "remote_only"}
             ]
             collapsed_cands, dup_ids = _collapse_physical_duplicates(ready_cands)
             mk = dep.get("match_kind")
@@ -2052,6 +2055,7 @@ def add_single_model_item(
     filename: str | None = None,
     sha256: str | None = None,
     no_prepare: bool = False,
+    remote_only: bool = False,
 ) -> dict[str, Any]:
     resolved = client.resolve_model_url(url, model_type=model_type)
     files = resolved.get("files") or []
@@ -2091,11 +2095,13 @@ def add_single_model_item(
                 payload[field] = chosen[field]
     if sha256:
         payload["expected_sha256"] = sha256
+    if remote_only:
+        payload["remote_only"] = True
     created = client.add_library_model(payload)
     model_id = created.get("id") or (created.get("model") or {}).get("id")
     created_state = created.get("state") or (created.get("model") or {}).get("state")
     prepared = None
-    if model_id and not no_prepare and created_state != "ready":
+    if model_id and not no_prepare and not remote_only and created_state not in {"ready", "remote_only"}:
         prepared = client.prepare_library_model(str(model_id))
     return {
         "created": created,

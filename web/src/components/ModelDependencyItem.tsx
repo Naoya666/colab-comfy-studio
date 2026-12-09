@@ -21,6 +21,7 @@ import {
   defaultSearchQuery,
   dependencyApi,
   dependencySourceUrl,
+  effectiveModelSize,
   libraryApi,
   modelBasename,
   modelStatus,
@@ -45,8 +46,8 @@ type SourceLookup =
 type SourcePlatformFilter = 'all' | 'civitai' | 'huggingface';
 
 function statusTone(status: string, optional: boolean): 'ready' | 'active' | 'warn' | 'danger' | 'muted' {
-  if (optional && status !== 'matched' && !ACTIVE_MODEL_STATES.has(status)) return 'muted';
-  if (status === 'matched' || status === 'ready') return 'ready';
+  if (optional && status !== 'matched' && status !== 'remote_only' && !ACTIVE_MODEL_STATES.has(status)) return 'muted';
+  if (status === 'matched' || status === 'ready' || status === 'remote_only') return 'ready';
   if (ACTIVE_MODEL_STATES.has(status)) return 'active';
   if (status === 'failed' || status === 'missing') return 'danger';
   return 'warn';
@@ -102,12 +103,12 @@ export function DependencyCard({
     ? tasks.find((t) => t.model_id === bound.id && ACTIVE_MODEL_STATES.has(t.state))
     : undefined;
   const displayStatus = effectiveStatus || (bound
-    ? (bound.state === 'ready' ? 'matched' : (activeTask?.state || bound.state))
+    ? (bound.state === 'ready' ? 'matched' : bound.state === 'remote_only' ? 'remote_only' : (activeTask?.state || bound.state))
     : dep.status);
   const isOptional = !dep.required || Boolean(dep.disabled) || Boolean(dep.bypassed);
   const tone = statusTone(displayStatus, isOptional);
   const isManualReview = displayStatus === 'manual_review';
-  const isReady = displayStatus === 'matched' || displayStatus === 'ready';
+  const isReady = displayStatus === 'matched' || displayStatus === 'ready' || displayStatus === 'remote_only';
 
   const [chosen, setChosen] = useState(dep.model_id || '');
   const [strengths, setStrengths] = useState<Record<string, number>>(dep.strengths || {});
@@ -223,7 +224,8 @@ export function DependencyCard({
     }
   }
 
-  async function commitResolvedFile(file: ResolvedModelFile) {
+  async function commitResolvedFile(file: ResolvedModelFile, options?: { remoteOnly?: boolean }) {
+    const remoteOnly = Boolean(options?.remoteOnly);
     const resolvedType = (
       (dep.model_type !== 'unknown' ? dep.model_type : '')
       || targetType
@@ -245,6 +247,7 @@ export function DependencyCard({
         ...file,
         model_type: resolvedType,
         ...(relPath ? { relative_path: relPath } : {}),
+        ...(remoteOnly ? { remote_only: true } : {}),
       });
       if (mode === 'workflow' && workflowId) {
         await dependencyApi(workflowId, 'bind', {
@@ -253,12 +256,22 @@ export function DependencyCard({
           confirm_unknown: true,
         });
       }
-      await libraryApi(`/${model.id}/prepare`, {});
+      if (!remoteOnly) {
+        await libraryApi(`/${model.id}/prepare`, {});
+      }
       if (mode === 'library') {
         onLibraryModelImported?.(dep.id, model);
-        setActionNotice(`已加入模型库准备队列：${model.filename}`);
+        setActionNotice(
+          remoteOnly
+            ? `已绑定为虚拟模型（不存 Drive）：${model.filename}`
+            : `已加入模型库准备队列：${model.filename}`,
+        );
       } else {
-        setActionNotice(`已绑定并加入准备队列：${model.filename}`);
+        setActionNotice(
+          remoteOnly
+            ? `已绑定为虚拟模型（不存 Drive）：${model.filename}`
+            : `已绑定并加入准备队列：${model.filename}`,
+        );
       }
       await refresh();
       setLookup(null);
@@ -347,7 +360,7 @@ export function DependencyCard({
           <div className={styles.depMatchedInfo}>
             <strong>{bound.display_name}</strong>
             <span className="muted small">
-              {bound.relative_path || bound.filename} · {modelStatus[bound.state] || bound.state} · {bytesLabel(bound.size)}
+              {bound.relative_path || bound.filename} · {modelStatus[bound.state] || bound.state} · {bytesLabel(effectiveModelSize(bound))}
               {strengthEntries.length > 0 && ` · ${strengthEntries.map(([k, v]) => `${k}=${v}`).join(' / ')}`}
             </span>
             {bound.trigger_words?.length ? (
@@ -367,7 +380,7 @@ export function DependencyCard({
                 className="button secondary small"
                 onClick={() => void libraryApi(`/${bound.id}/prepare`, {}).then(refresh).catch((e) => setActionError(apiMessage(e)))}
               >
-                准备模型
+                {bound.state === 'remote_only' ? '缓存到 Drive' : '准备模型'}
               </button>
             )}
           </div>
@@ -795,18 +808,30 @@ export function DependencyCard({
                           )}
                         </div>
                       </div>
-                      <button
-                        type="button"
-                        className="button small"
-                        disabled={submittingFile}
-                        onClick={() => void commitResolvedFile(file)}
-                      >
-                        {submittingFile
-                          ? '提交中…'
-                          : mode === 'library'
-                            ? '入库并准备'
-                            : '绑定并准备'}
-                      </button>
+                      <div className={styles.depFileActions}>
+                        <button
+                          type="button"
+                          className="button secondary small"
+                          disabled={submittingFile}
+                          title="仅记录模型名、SHA-256 与下载链接，不写入 Google Drive"
+                          onClick={() => void commitResolvedFile(file, { remoteOnly: true })}
+                        >
+                          <Link2 size={13} aria-hidden />
+                          {submittingFile ? '提交中…' : '仅绑定链接'}
+                        </button>
+                        <button
+                          type="button"
+                          className="button small"
+                          disabled={submittingFile}
+                          onClick={() => void commitResolvedFile(file)}
+                        >
+                          {submittingFile
+                            ? '提交中…'
+                            : mode === 'library'
+                              ? '下载到 Drive'
+                              : '绑定并下载'}
+                        </button>
+                      </div>
                     </div>
                   );
                 })}

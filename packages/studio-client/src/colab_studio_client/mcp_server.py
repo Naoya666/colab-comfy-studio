@@ -2368,6 +2368,7 @@ def create_mcp_server(
             delete_file: bool = False,
             dry_run: bool = True,
             no_prepare: bool = False,
+            remote_only: bool = False,
             wait: bool = False,
             wait_seconds: float | None = None,
             full: bool = False,
@@ -2433,6 +2434,7 @@ def create_mcp_server(
                                 "model_type": entry.get("model_type") or entry.get("type") or model_type,
                                 "filename": entry.get("filename"),
                                 "sha256": entry.get("sha256") or entry.get("expected_sha256"),
+                                "remote_only": bool(entry.get("remote_only")) or remote_only,
                             }
                         )
                     if url:
@@ -2442,6 +2444,7 @@ def create_mcp_server(
                                 "model_type": model_type,
                                 "filename": filename,
                                 "sha256": sha256,
+                                "remote_only": remote_only,
                             }
                         )
                     if not specs:
@@ -2461,6 +2464,7 @@ def create_mcp_server(
                                 filename=spec.get("filename"),
                                 sha256=spec.get("sha256"),
                                 no_prepare=no_prepare,
+                                remote_only=bool(spec.get("remote_only")),
                             )
                             if outcome.get("requires_selection"):
                                 results.append({"url": spec["url"], "ok": False, **outcome})

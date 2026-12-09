@@ -28,7 +28,10 @@ def runtime_context(repo, lease, *, credentials=True):
         job = repo.get("jobs", lease.get("native_bootstrap_job_id") or lease.get("owner_job_id"), owner) or {}
         mount_account = accounts.resolve_drive_account_id(job.get("drive_account_id") or job.get("account_id")) or default
     allowed = {library_account, mount_account}
-    catalog = [row for row in native.local_catalog(repo, owner) if row["account"] in allowed]
+    catalog = [
+        row for row in native.local_catalog(repo, owner)
+        if row["account"] in allowed or (not row.get("drive_file_id") and row.get("source"))
+    ]
     download_priority = get_model_download_priority(repo, owner)
     if not credentials:
         return {"catalog": catalog, "download_priority": download_priority}

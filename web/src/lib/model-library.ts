@@ -10,6 +10,7 @@ export interface LibraryModel {
   external_source?: { url: string; status: 'verified' | 'unverified' } | null;
   state: string;
   size?: number;
+  expected_size?: number | null;
   sha256?: string;
   expected_sha256?: string;
   error?: string;
@@ -106,6 +107,7 @@ export interface Dependency {
   source_conflict?: boolean;
   expected_sha256?: string;
   expected_size?: number;
+  remote_only?: boolean;
   detected_via?: 'rule' | 'metadata' | 'heuristic';
   weight?: DependencyWeight;
 }
@@ -150,6 +152,7 @@ export interface ResolvedModelFile {
 export interface WorkflowInspectSummary {
   total: number;
   ready: number;
+  remote_only?: number;
   in_progress: number;
   needs_confirmation: number;
   unresolved: number;
@@ -225,6 +228,7 @@ export interface Catalog {
   types: Record<string, string>;
   statistics: {
     count: number;
+    remote_only_count?: number;
     bytes: number;
     by_type: Record<string, { count: number; bytes: number }>;
   };
@@ -299,6 +303,7 @@ export const modelStatus: Record<string, string> = {
   verifying: '校验中',
   uploading: '上传至 Drive',
   ready: 'Drive 已就绪',
+  remote_only: '仅外链',
   failed: '失败',
   missing: 'Drive 文件缺失',
   unverified: '待校验',
@@ -496,13 +501,21 @@ function modelPriorityRank(model: LibraryModel, activeTaskIds: Set<string>): num
   return 3;
 }
 
+export function effectiveModelSize(model: Pick<LibraryModel, 'size' | 'expected_size'>): number {
+  const actual = model.size;
+  if (typeof actual === 'number' && Number.isFinite(actual) && actual > 0) return actual;
+  const expected = model.expected_size;
+  if (typeof expected === 'number' && Number.isFinite(expected) && expected > 0) return expected;
+  return 0;
+}
+
 export function sortModels(items: LibraryModel[], tasks: ModelTask[], mode: ModelSortMode): LibraryModel[] {
   const activeTaskIds = new Set(tasks.filter((t) => ACTIVE_MODEL_STATES.has(t.state)).map((t) => t.model_id));
   return [...items].sort((a, b) => {
     if (mode === 'smart') {
       const rankDiff = modelPriorityRank(a, activeTaskIds) - modelPriorityRank(b, activeTaskIds);
       if (rankDiff !== 0) return rankDiff;
-      const sizeDiff = (b.size || 0) - (a.size || 0);
+      const sizeDiff = effectiveModelSize(b) - effectiveModelSize(a);
       if (sizeDiff !== 0) return sizeDiff;
       return displayModelTitles(a).primary.localeCompare(displayModelTitles(b).primary);
     }
@@ -515,7 +528,7 @@ export function sortModels(items: LibraryModel[], tasks: ModelTask[], mode: Mode
       return displayModelTitles(a).primary.localeCompare(displayModelTitles(b).primary);
     }
     if (mode === 'size_desc') {
-      const sizeDiff = (b.size || 0) - (a.size || 0);
+      const sizeDiff = effectiveModelSize(b) - effectiveModelSize(a);
       if (sizeDiff !== 0) return sizeDiff;
       return displayModelTitles(a).primary.localeCompare(displayModelTitles(b).primary);
     }
@@ -607,7 +620,8 @@ export function findCatalogDuplicates(
     }
     const nameHit = Boolean(candBase && (mBase === candBase || (mRelBase && mRelBase === candBase)));
     if (nameHit) {
-      const mSize = typeof m.size === 'number' && m.size > 0 ? m.size : null;
+      const effSize = effectiveModelSize(m);
+      const mSize = effSize > 0 ? effSize : null;
       const typeMatch = !candType || m.model_type === candType;
       if (candSize && mSize && candSize === mSize && typeMatch) {
         exactMatches.push(m);
@@ -895,7 +909,9 @@ export function reconcileDependencyWithCatalog(
       (m) => m.sha256?.toLowerCase() === targetSha || m.expected_sha256?.toLowerCase() === targetSha,
     );
     const matches = pool.filter(typeCompatible);
-    bound = matches.find((m) => m.state === 'ready') || matches[0];
+    bound = matches.find((m) => m.state === 'ready')
+      || matches.find((m) => m.state === 'remote_only')
+      || matches[0];
   }
   if (!bound && sourceUrl) {
     const pool = index ? (index.byUrl.get(sourceUrl) || []) : models.filter((m) => {
@@ -903,7 +919,9 @@ export function reconcileDependencyWithCatalog(
       return urls.includes(sourceUrl);
     });
     const matches = pool.filter(typeCompatible);
-    bound = matches.find((m) => m.state === 'ready') || matches[0];
+    bound = matches.find((m) => m.state === 'ready')
+      || matches.find((m) => m.state === 'remote_only')
+      || matches[0];
   }
 
   const baseName = modelBasename(dep.reference);
@@ -917,7 +935,11 @@ export function reconcileDependencyWithCatalog(
 
   let effectiveStatus = dep.status;
   if (bound) {
-    effectiveStatus = bound.state === 'ready' ? 'matched' : (task?.state || bound.state || 'pending');
+    effectiveStatus = bound.state === 'ready'
+      ? 'matched'
+      : bound.state === 'remote_only'
+        ? 'remote_only'
+        : (task?.state || bound.state || 'pending');
   } else if (dep.status !== 'manual_review') {
     effectiveStatus = candidates.length ? 'needs_confirmation' : 'unresolved';
   }

@@ -207,3 +207,62 @@ def test_payload_guard_spills_oversized_response_and_canvas_converts_api_graph(t
     assert isinstance(converted["canvas"]["nodes"], list)
     assert len(converted["canvas"]["nodes"]) >= 7
     assert converted["summary"]["node_count"] >= 7
+
+
+def test_cli_models_add_remote_only_skips_prepare_and_wait_treats_terminal(capsys):
+    import httpx
+
+    calls: list[tuple[str, str, Any]] = []
+    sha = "a" * 64
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8")) if request.content else None
+        calls.append((request.method, request.url.path, body))
+        if request.url.path == "/api/gpu/model-library/resolve":
+            return httpx.Response(200, json={"error": None, "data": {"files": [{
+                "source": "huggingface",
+                "filename": "virt.safetensors",
+                "model_type": "loras",
+                "expected_sha256": sha,
+                "expected_size": 2048,
+                "source_url": "https://huggingface.co/org/repo/blob/main/virt.safetensors",
+                "download_url": "https://huggingface.co/org/repo/resolve/main/virt.safetensors",
+                "source_identity": {"repo_id": "org/repo", "revision": "main", "filename": "virt.safetensors"},
+            }]}})
+        if request.url.path == "/api/gpu/model-library" and request.method == "POST":
+            assert body["remote_only"] is True
+            return httpx.Response(201, json={"error": None, "data": {
+                "id": "m-virt-1",
+                "filename": "virt.safetensors",
+                "model_type": "loras",
+                "state": "remote_only",
+                "expected_sha256": sha,
+                "expected_size": 2048,
+            }})
+        if request.url.path == "/api/gpu/model-library/m-virt-1" and request.method == "GET":
+            return httpx.Response(200, json={"error": None, "data": {
+                "id": "m-virt-1",
+                "filename": "virt.safetensors",
+                "model_type": "loras",
+                "state": "remote_only",
+                "expected_sha256": sha,
+                "expected_size": 2048,
+            }})
+        return httpx.Response(404, json={"error": {"code": "NOT_FOUND", "message": "not found"}})
+
+    with httpx.Client(base_url="http://studio.local", transport=httpx.MockTransport(handler)) as http:
+        studio = StudioClient("http://studio.local", "tok", client=http)
+        rc = cli.main([
+            "models", "add",
+            "--url", "https://huggingface.co/org/repo/blob/main/virt.safetensors",
+            "--type", "loras",
+            "--remote-only",
+        ], client=studio)
+        assert rc == 0
+        out = json.loads(capsys.readouterr().out)
+        assert out["state"] == "remote_only"
+        assert not any(path.endswith("/prepare") for _, path, _ in calls)
+
+        wait_res = studio.wait_library_models(["m-virt-1"], timeout=5.0, poll_interval=0.01)
+        assert wait_res["all_ready"] is True
+        assert wait_res["summary"]["ready"] == 1

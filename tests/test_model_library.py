@@ -1436,3 +1436,85 @@ def test_inspect_workflow_summary_separates_ready_by_filename_from_needs_confirm
     assert res_mixed["summary"]["ready_by_filename"] == 1
     assert res_mixed["summary"]["needs_confirmation"] == 1
     assert res_mixed["summary"]["action_required"] == 1
+
+
+def test_remote_only_virtual_model_lifecycle_dependencies_and_native_catalog(tmp_path):
+    from app import native_model_api
+    from app.gpu import native
+
+    repo = Repository(Store(f"sqlite:///{tmp_path / 'studio.db'}"))
+    drive = FakeDrive()
+    lib = ModelLibrary(repo, "owner", drive=drive)
+
+    # Reject remote_only for Drive/upload sources
+    with pytest.raises(ModelError, match="虚拟模型"):
+        lib.add({
+            "source": "upload",
+            "drive_file_id": "drive-abc",
+            "filename": "local.safetensors",
+            "model_type": "loras",
+            "remote_only": True,
+        })
+
+    # Create a virtual link-only model (no Drive file, no transfer task)
+    virtual = lib.add({
+        "source": "huggingface",
+        "filename": "flux_virtual.safetensors",
+        "model_type": "diffusion_models",
+        "architecture": "FLUX",
+        "expected_sha256": HASH,
+        "expected_size": len(DATA),
+        "source_url": "https://huggingface.co/org/flux/blob/main/flux_virtual.safetensors",
+        "original_source_url": "https://huggingface.co/org/flux/blob/main/flux_virtual.safetensors",
+        "download_url": "https://huggingface.co/org/flux/resolve/main/flux_virtual.safetensors",
+        "source_identity": {"repo_id": "org/flux", "revision": "main", "filename": "flux_virtual.safetensors"},
+        "remote_only": True,
+    })
+    assert virtual["state"] == "remote_only"
+    assert virtual.get("drive_file_id") is None
+    assert virtual["size"] is None
+    assert virtual["expected_size"] == len(DATA)
+    assert virtual["expected_sha256"] == HASH
+    assert repo.list("model_downloads", "owner") == []
+
+    # Cannot unbind external source on a remote_only virtual model
+    with pytest.raises(ModelError, match="外部下载链接"):
+        lib.bind_external_source(virtual, "")
+
+    # Cannot verify a remote_only model before caching to Drive
+    with pytest.raises(ModelError, match="缓存到 Drive"):
+        lib.enqueue(virtual["id"], "verify")
+
+    # Workflow inspection recognizes remote_only models as available (by filename and by identity)
+    graph = {
+        "1": {"class_type": "UNETLoader", "inputs": {"unet_name": "flux_virtual.safetensors"}},
+    }
+    inspected = deps.inspect_workflow(graph, lib.models())
+    assert inspected["models_ready"] is True
+    assert inspected["summary"]["ready_by_filename"] == 1
+    assert inspected["summary"]["remote_only"] == 1
+    assert inspected["dependencies"][0]["resolved_candidate"]["state"] == "remote_only"
+    assert inspected["dependencies"][0]["resolved_candidate"]["size"] == len(DATA)
+
+    # Native local_catalog & runtime_context include remote_only models for local SSD on-demand download,
+    # while drive_mount ready_models() excludes them.
+    local_cat = native.local_catalog(repo, "owner")
+    assert len(local_cat) == 1
+    assert local_cat[0]["filename"] == "flux_virtual.safetensors"
+    assert local_cat[0]["drive_file_id"] is None
+    assert local_cat[0]["sha256"] == HASH
+    assert local_cat[0]["size"] == len(DATA)
+    assert local_cat[0]["source"]["download_url"] == "https://huggingface.co/org/flux/resolve/main/flux_virtual.safetensors"
+    assert native.ready_models(repo, "owner", None) == []
+
+    ctx = native_model_api.runtime_context(
+        repo,
+        {"owner_id": "owner", "native_drive_account_id": "other-account"},
+        credentials=False,
+    )
+    assert any(item["filename"] == "flux_virtual.safetensors" for item in ctx["catalog"])
+
+    # Upgrading remote_only -> Drive cache via enqueue("prepare") works seamlessly
+    task = lib.enqueue(virtual["id"], "prepare")
+    assert task["state"] == "pending"
+    assert lib.get(virtual["id"])["state"] == "pending"

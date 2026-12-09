@@ -310,6 +310,7 @@ def _add_single_model_item(
     filename: str | None = None,
     sha256: str | None = None,
     no_prepare: bool = False,
+    remote_only: bool = False,
 ) -> dict[str, Any]:
     return add_single_model_item(
         client,
@@ -318,6 +319,7 @@ def _add_single_model_item(
         filename=filename,
         sha256=sha256,
         no_prepare=no_prepare,
+        remote_only=remote_only,
     )
 
 
@@ -580,6 +582,7 @@ def _cmd_models(client: StudioClient, args: argparse.Namespace) -> Any:
                 filename=spec["filename"],
                 sha256=spec["sha256"],
                 no_prepare=args.no_prepare,
+                remote_only=bool(getattr(args, "remote_only", False)),
             )
             if outcome.get("requires_selection"):
                 return outcome
@@ -619,6 +622,7 @@ def _cmd_models(client: StudioClient, args: argparse.Namespace) -> Any:
                     filename=spec.get("filename"),
                     sha256=spec.get("sha256"),
                     no_prepare=args.no_prepare,
+                    remote_only=bool(getattr(args, "remote_only", False)) or bool(spec.get("remote_only")),
                 )
                 if outcome.get("requires_selection"):
                     results.append({"url": spec["url"], "ok": False, **outcome})
@@ -1615,6 +1619,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ma.add_argument("--filename")
     p_ma.add_argument("--sha256")
     p_ma.add_argument("--no-prepare", action="store_true", help="Only create metadata record without calling /prepare")
+    p_ma.add_argument("--remote-only", action="store_true", help="Bind model to its download URL as a virtual model without downloading to Drive")
     p_ma.add_argument("--wait", action="store_true")
     p_ma.add_argument("--timeout", "--wait-seconds", dest="timeout", type=float, default=1800.0)
     p_ma.add_argument("--full", action="store_true", help="Return full uncompacted model/task payloads for batch ingestion")

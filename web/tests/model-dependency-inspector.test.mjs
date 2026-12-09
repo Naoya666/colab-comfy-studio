@@ -203,3 +203,46 @@ test('sessionStorage persistence retains workflow inspect state across tab switc
   writeStoredWorkflowInspect({ open: false, fileName: '', result: null, importedMap: {} });
   assert.equal(store.size, 0);
 });
+
+test('reconcileDependencyWithCatalog recognizes remote_only virtual models and prefers ready copies', () => {
+  const dep = {
+    id: 'dep-virt',
+    node_id: '1',
+    node_type: 'UNETLoader',
+    field: 'unet_name',
+    reference: 'flux_virt.safetensors',
+    model_type: 'diffusion_models',
+    architecture: 'FLUX',
+    status: 'unresolved',
+    required: true,
+    expected_sha256: 'deadbeef'.repeat(8),
+  };
+  const virtModel = {
+    id: 'm-virt',
+    display_name: 'Flux Virt',
+    filename: 'flux_virt.safetensors',
+    model_type: 'diffusion_models',
+    architecture: 'FLUX',
+    state: 'remote_only',
+    expected_sha256: 'deadbeef'.repeat(8),
+    download_url: 'https://huggingface.co/org/flux/resolve/main/flux_virt.safetensors',
+  };
+  const readyModel = {
+    id: 'm-ready',
+    display_name: 'Flux Ready',
+    filename: 'flux_virt.safetensors',
+    model_type: 'diffusion_models',
+    architecture: 'FLUX',
+    state: 'ready',
+    sha256: 'deadbeef'.repeat(8),
+    drive_file_id: 'drv-ready',
+  };
+
+  const onlyVirt = reconcileDependencyWithCatalog(dep, [virtModel], []);
+  assert.equal(onlyVirt.bound?.id, 'm-virt');
+  assert.equal(onlyVirt.effectiveStatus, 'remote_only');
+
+  const both = reconcileDependencyWithCatalog(dep, [virtModel, readyModel], []);
+  assert.equal(both.bound?.id, 'm-ready');
+  assert.equal(both.effectiveStatus, 'matched');
+});

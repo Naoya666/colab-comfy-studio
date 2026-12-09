@@ -104,7 +104,7 @@ export function ModelAddDialog({
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [choices, setChoices] = useState<ResolvedModelFile[]>([]);
   const [choiceTypes, setChoiceTypes] = useState<Record<number, string>>({});
-  const [addedKeys, setAddedKeys] = useState<Record<string, boolean>>({});
+  const [addedKeys, setAddedKeys] = useState<Record<string, 'prepare' | 'remote_only'>>({});
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [statusMsg, setStatusMsg] = useState('');
@@ -199,7 +199,13 @@ export function ModelAddDialog({
     }
   }
 
-  async function commitAdd(data: Record<string, unknown>, key?: string, keepOpen = false) {
+  async function commitAdd(
+    data: Record<string, unknown>,
+    key?: string,
+    keepOpen = false,
+    options?: { remoteOnly?: boolean },
+  ) {
+    const remoteOnly = Boolean(options?.remoteOnly);
     setBusy(true);
     setError('');
     setStatusMsg('');
@@ -215,12 +221,17 @@ export function ModelAddDialog({
         relative_path: relativePath.trim() || undefined,
         model_type: targetType,
         architecture: targetArch,
+        ...(remoteOnly ? { remote_only: true } : {}),
       });
-      await libraryApi(`/${model.id}/prepare`, {});
-      const msg = `「${model.display_name || model.filename}」已入库并加入准备队列`;
+      if (!remoteOnly) {
+        await libraryApi(`/${model.id}/prepare`, {});
+      }
+      const msg = remoteOnly
+        ? `「${model.display_name || model.filename}」已绑定为虚拟模型（不下载到 Drive）`
+        : `「${model.display_name || model.filename}」已入库并加入准备队列`;
       await onAdded(model, msg);
       if (key) {
-        setAddedKeys((curr) => ({ ...curr, [key]: true }));
+        setAddedKeys((curr) => ({ ...curr, [key]: remoteOnly ? 'remote_only' : 'prepare' }));
       }
       if (keepOpen) {
         setStatusMsg(msg);
@@ -408,11 +419,15 @@ export function ModelAddDialog({
                   <strong className="small">解析结果（{choices.length} 个文件）</strong>
                   <span className="muted small">已自动比对现有模型库</span>
                 </div>
+                <p className="muted small">
+                  可选「仅绑定链接」：只记录模型名、SHA-256 与下载地址而不写入 Drive，原生 ComfyUI 本地 SSD 模式按需直下，后续可随时缓存到 Drive。
+                </p>
                 {choices.map((c, idx) => {
                   const chosenType = choiceTypes[idx] || type;
                   const choiceKey = `${idx}:${c.filename}`;
                   const dup = findCatalogDuplicates({ ...c, model_type: chosenType }, models);
-                  const alreadyAdded = Boolean(addedKeys[choiceKey]);
+                  const addedMode = addedKeys[choiceKey];
+                  const alreadyAdded = Boolean(addedMode);
                   const sizeVal = Number(c.expected_size || c.reported_size || 0);
 
                   return (
@@ -449,7 +464,7 @@ export function ModelAddDialog({
                         {alreadyAdded ? (
                           <span className={styles.depDoneLine}>
                             <CheckCircle2 size={14} aria-hidden />
-                            已入库并加入准备队列
+                            {addedMode === 'remote_only' ? '已绑定为虚拟模型（不存 Drive）' : '已入库并加入准备队列'}
                           </span>
                         ) : dup.level === 'exact' ? (
                           <>
@@ -464,20 +479,42 @@ export function ModelAddDialog({
                               type="button"
                               disabled={busy}
                               className="button secondary small"
+                              title="仅绑定模型元信息与下载链接，不下载到 Drive"
+                              onClick={() => void commitAdd({ ...c, model_type: chosenType }, choiceKey, choices.length > 1, { remoteOnly: true })}
+                            >
+                              <Link2 size={13} aria-hidden />
+                              仅绑定链接
+                            </button>
+                            <button
+                              type="button"
+                              disabled={busy}
+                              className="button secondary small"
                               onClick={() => void commitAdd({ ...c, model_type: chosenType }, choiceKey, choices.length > 1)}
                             >
-                              仍要重复入库
+                              仍要下载到 Drive
                             </button>
                           </>
                         ) : (
-                          <button
-                            type="button"
-                            disabled={busy}
-                            className="button small"
-                            onClick={() => void commitAdd({ ...c, model_type: chosenType }, choiceKey, choices.length > 1)}
-                          >
-                            {dup.level === 'name' ? '确认非重复并准备' : '选择此文件并准备'}
-                          </button>
+                          <>
+                            <button
+                              type="button"
+                              disabled={busy}
+                              className="button secondary small"
+                              title="仅绑定模型名、SHA-256 与下载链接，不写入 Google Drive"
+                              onClick={() => void commitAdd({ ...c, model_type: chosenType }, choiceKey, choices.length > 1, { remoteOnly: true })}
+                            >
+                              <Link2 size={13} aria-hidden />
+                              仅绑定链接
+                            </button>
+                            <button
+                              type="button"
+                              disabled={busy}
+                              className="button small"
+                              onClick={() => void commitAdd({ ...c, model_type: chosenType }, choiceKey, choices.length > 1)}
+                            >
+                              {dup.level === 'name' ? '确认非重复并下载' : '下载到 Drive'}
+                            </button>
+                          </>
                         )}
                       </div>
                     </div>

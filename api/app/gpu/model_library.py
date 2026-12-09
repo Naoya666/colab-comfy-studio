@@ -204,6 +204,8 @@ class ModelLibrary:
 
     def bind_external_source(self, row, url):
         if url is None or url == "":
+            if row.get("state") == "remote_only" and not row.get("drive_file_id"):
+                raise ModelError("仅外链虚拟模型必须保留外部下载链接，如需移除请删除该模型索引")
             return None
         original = normalize_source_url(url)
         choices = self.resolve({"url": original, "filename": row["filename"], "model_type": row.get("model_type")})
@@ -243,6 +245,9 @@ class ModelLibrary:
         source = data.get("source") or "https"
         if source not in {"https", "huggingface", "civitai", "drive", "upload", "legacy_cache"}:
             raise ModelError("不支持的模型来源")
+        remote_only = bool(data.get("remote_only"))
+        if remote_only and source in {"drive", "upload", "legacy_cache"}:
+            raise ModelError("仅下载链接来源支持绑定为虚拟模型（不下载到 Drive）")
         account = self.storage_account()
         # All source fields are selected explicitly: never persist arbitrary client metadata/tokens.
         row = {"display_name": str(data.get("display_name") or name)[:300], "filename": name,
@@ -252,7 +257,7 @@ class ModelLibrary:
                "source_url": https_url(data["source_url"]) if data.get("source_url") else None,
                "original_source_url": https_url(data["original_source_url"]) if data.get("original_source_url") else None,
                "download_url": https_url(data["download_url"]) if data.get("download_url") else None,
-               "source_identity": {}, "state": "pending", "error": None,
+               "source_identity": {}, "state": "remote_only" if remote_only else "pending", "error": None,
                "version_name": str(data.get("version_name") or "")[:200],
                "trigger_words": [str(x)[:200] for x in (data.get("trigger_words") or [])[:100]],
                "tags": [], "last_used_at": None, "managed_file": False,
@@ -290,6 +295,20 @@ class ModelLibrary:
         record_id = hashlib.sha256(
             json.dumps([self.owner, account, category, model_path, identity_key, row_origin, row.get("drive_file_id")]).encode()
         ).hexdigest() if identity_key else None
+        def _maybe_mark_remote_only(existing):
+            if (
+                remote_only
+                and existing.get("state") in {"pending", "failed"}
+                and not existing.get("drive_file_id")
+                and existing.get("download_url")
+                and not any(
+                    t.get("model_id") == existing["id"] and t.get("state") in ACTIVE
+                    for t in self.repo.list("model_downloads", self.owner)
+                )
+            ):
+                return self.update(existing["id"], state="remote_only", error=None)
+            return existing
+
         if expected:
             from .accounts import AccountService
 
@@ -300,13 +319,13 @@ class ModelLibrary:
                         and (existing.get("original_source_url") or existing.get("source_url") or existing.get("download_url")) == row_origin
                         and expected.lower() in {existing.get("expected_sha256"), existing.get("sha256")}
                         and (not row.get("drive_file_id") or row["drive_file_id"] == existing.get("drive_file_id"))):
-                    return existing
+                    return _maybe_mark_remote_only(existing)
         try:
             return self.repo.create("model_library", self.owner, row, record_id=record_id)
         except ValueError:
             existing = self.repo.get("model_library", record_id, self.owner) if record_id else None
             if existing:
-                return existing
+                return _maybe_mark_remote_only(existing)
             raise
 
     def references(self, ident):
@@ -319,6 +338,8 @@ class ModelLibrary:
         model = self.get(ident)
         if action not in {"prepare", "verify"}:
             raise ModelError("未知模型任务操作")
+        if action == "verify" and model.get("state") == "remote_only" and not model.get("drive_file_id"):
+            raise ModelError("该模型仅绑定外部链接、尚未写入 Drive，请先执行「缓存到 Drive」")
         with self.repo.store.admission_lock() as acquired:
             if not acquired:
                 raise ModelError("模型队列繁忙，请重试")

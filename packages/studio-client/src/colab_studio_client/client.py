@@ -590,7 +590,7 @@ class StudioClient:
         on_progress: Callable[[dict[str, Any]], None] | None = None,
     ) -> dict[str, Any]:
         deadline = time.monotonic() + timeout
-        terminal = {"ready", "failed", "cancelled"}
+        terminal = {"ready", "remote_only", "failed", "cancelled"}
         while True:
             model = self.get_library_model(model_id)
             if on_progress:
@@ -618,7 +618,7 @@ class StudioClient:
         """Concurrently poll multiple model library records until all reach a terminal state."""
         ordered_ids = list(dict.fromkeys(str(mid).strip() for mid in model_ids if str(mid).strip()))
         deadline = time.monotonic() + timeout
-        terminal = {"ready", "failed", "cancelled"}
+        terminal = {"ready", "remote_only", "failed", "cancelled"}
         latest: dict[str, dict[str, Any]] = {}
         while True:
             tasks_by_model: dict[str, dict[str, Any]] = {}
@@ -648,7 +648,7 @@ class StudioClient:
                 latest[mid] = self.get_library_model(mid)
 
             models_list = [latest[mid] for mid in ordered_ids if mid in latest]
-            ready_cnt = sum(1 for m in models_list if m.get("state") == "ready")
+            ready_cnt = sum(1 for m in models_list if m.get("state") in {"ready", "remote_only"})
             failed_cnt = sum(1 for m in models_list if m.get("state") == "failed")
             cancelled_cnt = sum(1 for m in models_list if m.get("state") == "cancelled")
             done_cnt = ready_cnt + failed_cnt + cancelled_cnt

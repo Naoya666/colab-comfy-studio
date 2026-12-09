@@ -41,6 +41,7 @@ def list_models(q: str = "", model_type: str = "", architecture: str = "", state
         return ok({
             "statistics": {
                 "count": len(models),
+                "remote_only_count": sum(m.get("state") == "remote_only" for m in models),
                 "bytes": sum(physical.values()),
                 "by_type": {
                     t: {
@@ -285,7 +286,14 @@ def add(body: dict, user=Depends(current_user), st=Depends(get_store)):
             selected = [f for f in options if f.get("source_identity") == body.get("source_identity")]
             if len(selected) != 1:
                 raise ModelError("所选来源文件身份已变化，请重新解析")
-            body = {**selected[0], **{k: body[k] for k in ("model_type", "architecture", "display_name", "relative_path") if k in body}}
+            preserved = {
+                k: body[k]
+                for k in ("model_type", "architecture", "display_name", "relative_path", "remote_only")
+                if k in body
+            }
+            if not selected[0].get("expected_sha256") and body.get("expected_sha256"):
+                preserved["expected_sha256"] = body["expected_sha256"]
+            body = {**selected[0], **preserved}
         return ok(lib.add(body), status=201)
 
 

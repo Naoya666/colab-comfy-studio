@@ -932,7 +932,7 @@ def identity_matches(dep, model):
     if sha and model_sha and model_sha != sha:
         return False
     exp_size = dep.get("expected_size")
-    model_size = model.get("size")
+    model_size = model.get("size") or model.get("expected_size")
     if (
         isinstance(exp_size, int)
         and not isinstance(exp_size, bool)
@@ -963,6 +963,29 @@ def _type_compatible(dep_type, model_type):
     return dep_type == "unknown" or model_type == dep_type
 
 
+def _is_available_model(model):
+    """True when a library record is ready in Drive or explicitly bound as a remote-only link."""
+    if not isinstance(model, dict):
+        return False
+    state = model.get("state")
+    if state == "ready":
+        return True
+    if state == "remote_only":
+        ext = model.get("external_source")
+        return bool(model.get("download_url") or (isinstance(ext, dict) and ext.get("download_url")))
+    return False
+
+
+def _model_match_rank(model):
+    if not isinstance(model, dict):
+        return 3
+    if model.get("state") == "ready":
+        return 0
+    if _is_available_model(model):
+        return 1
+    return 2
+
+
 def match(dependencies, models, previous=()):
     previous = {d["id"]: d for d in previous}
     for dep in dependencies:
@@ -970,15 +993,23 @@ def match(dependencies, models, previous=()):
         bound = next((m for m in models if m["id"] == old.get("model_id")), None)
         if bound:
             dep.update({k: old[k] for k in ("model_id", "confirmed", "strengths", "disabled", "replacement", "required") if k in old})
-            dep["status"] = "matched" if bound.get("state") == "ready" else bound.get("state", "pending")
+            dep["status"] = "matched" if _is_available_model(bound) else bound.get("state", "pending")
+            if bound.get("state") == "remote_only" and _is_available_model(bound):
+                dep["remote_only"] = True
+            else:
+                dep.pop("remote_only", None)
             continue
         if dep["status"] == "manual_review":
             continue
         dep["model_id"] = None
+        dep.pop("remote_only", None)
         exact = [m for m in models if _type_compatible(dep["model_type"], m.get("model_type")) and identity_matches(dep, m)]
         if exact:
-            model = sorted(exact, key=lambda m: m.get("state") != "ready")[0]
-            dep.update(model_id=model["id"], status="matched" if model.get("state") == "ready" else model.get("state", "pending"))
+            model = sorted(exact, key=_model_match_rank)[0]
+            avail = _is_available_model(model)
+            dep.update(model_id=model["id"], status="matched" if avail else model.get("state", "pending"))
+            if avail and model.get("state") == "remote_only":
+                dep["remote_only"] = True
         else:
             ref_name = PurePosixPath(str(dep["reference"]).replace("\\", "/")).name
             ref_stem = _strip_weight_ext(ref_name) if dep.get("match_stem") else None
@@ -1158,7 +1189,7 @@ def _filter_ready_filename_candidates(dep, by_id):
     ready_cands = [
         by_id[cid]
         for cid in (dep.get("candidates") or ())
-        if cid in by_id and by_id[cid].get("state") == "ready"
+        if cid in by_id and _is_available_model(by_id[cid])
     ]
     if not ready_cands:
         return [], None
@@ -1184,10 +1215,10 @@ def _filter_ready_filename_candidates(dep, by_id):
             c
             for c in path_ready
             if not (
-                isinstance(c.get("size"), int)
-                and not isinstance(c.get("size"), bool)
-                and c["size"] > 0
-                and c["size"] != exp_size
+                isinstance(c.get("size") or c.get("expected_size"), int)
+                and not isinstance(c.get("size") or c.get("expected_size"), bool)
+                and (c.get("size") or c.get("expected_size")) > 0
+                and (c.get("size") or c.get("expected_size")) != exp_size
             )
         ]
         if not size_ok:
@@ -1206,7 +1237,7 @@ def _unique_ready_basename_candidate(dep, by_id):
     ready_cands = [
         by_id[cid]
         for cid in (dep.get("candidates") or ())
-        if cid in by_id and by_id[cid].get("state") == "ready"
+        if cid in by_id and _is_available_model(by_id[cid])
     ]
     if not ready_cands:
         return None
@@ -1225,10 +1256,10 @@ def _unique_ready_basename_candidate(dep, by_id):
             c
             for c in ready_cands
             if not (
-                isinstance(c.get("size"), int)
-                and not isinstance(c.get("size"), bool)
-                and c["size"] > 0
-                and c["size"] != exp_size
+                isinstance(c.get("size") or c.get("expected_size"), int)
+                and not isinstance(c.get("size") or c.get("expected_size"), bool)
+                and (c.get("size") or c.get("expected_size")) > 0
+                and (c.get("size") or c.get("expected_size")) != exp_size
             )
         ]
         if not ready_cands:
@@ -1568,8 +1599,11 @@ def inspect_workflow(payload, models, *, node_types=None):
                     "filename": unique_ready.get("filename"),
                     "relative_path": unique_ready.get("relative_path") or unique_ready.get("filename"),
                     "model_type": unique_ready.get("model_type"),
-                    "size": unique_ready.get("size"),
+                    "size": unique_ready.get("size") or unique_ready.get("expected_size"),
+                    "state": unique_ready.get("state"),
                 }
+                if unique_ready.get("state") == "remote_only":
+                    dep["remote_only"] = True
             elif match_kind:
                 dep["match_kind"] = match_kind
                 dep["effective_status"] = "needs_confirmation"
@@ -1584,7 +1618,8 @@ def inspect_workflow(payload, models, *, node_types=None):
                             "filename": basename_cand.get("filename"),
                             "relative_path": suggested_ref,
                             "model_type": basename_cand.get("model_type"),
-                            "size": basename_cand.get("size"),
+                            "size": basename_cand.get("size") or basename_cand.get("expected_size"),
+                            "state": basename_cand.get("state"),
                         }
             else:
                 dep["effective_status"] = "needs_confirmation"
@@ -1626,6 +1661,7 @@ def inspect_workflow(payload, models, *, node_types=None):
             "ready_by_identity": ready_count,
             "ready_by_filename": ready_by_filename_count,
             "ready_effective": ready_count + ready_by_filename_count,
+            "remote_only": sum(1 for d in matched if d.get("remote_only")),
             "in_progress": in_progress_count,
             "needs_confirmation": needs_confirm_count,
             "unresolved": unresolved_count,

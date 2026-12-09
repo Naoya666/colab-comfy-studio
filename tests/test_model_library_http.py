@@ -304,3 +304,66 @@ def test_http_civitai_red_resolve_and_add_roundtrip(client, monkeypatch):
         assert row["source"] == "civitai"
         assert row["filename"] == "z3zz4-k2-5_c1-st6000.safetensors"
         assert row["expected_sha256"] == digest
+
+
+def test_http_remote_only_virtual_model_roundtrip_and_upgrade(client, monkeypatch):
+    import hashlib
+
+    import httpx
+    from app.gpu.model_sources import SourceHTTP
+
+    c, _repo = client
+    commit = "e" * 40
+    digest = hashlib.sha256(b"virtual-hf-weights").hexdigest()
+
+    def handler(request):
+        if request.url.path == "/api/models/org/demo/revision/main":
+            return httpx.Response(200, json={
+                "sha": commit,
+                "siblings": [{
+                    "rfilename": "demo_virtual.safetensors",
+                    "lfs": {"sha256": digest, "size": 4096},
+                }],
+            })
+        return httpx.Response(404)
+
+    monkeypatch.setattr(
+        "app.gpu.model_library.SourceHTTP",
+        lambda tokens=None: SourceHTTP(tokens, client=httpx.Client(transport=httpx.MockTransport(handler)), resolver=lambda _h: ["8.8.8.8"]),
+    )
+
+    resolved = c.post("/api/gpu/model-library/resolve", json={
+        "url": "https://huggingface.co/org/demo/blob/main/demo_virtual.safetensors",
+        "model_type": "diffusion_models",
+    })
+    assert resolved.status_code == 200, resolved.text
+    choice = resolved.json()["data"]["files"][0]
+
+    created = c.post("/api/gpu/model-library", json={**choice, "model_type": "diffusion_models", "remote_only": True})
+    assert created.status_code == 201, created.text
+    row = created.json()["data"]
+    assert row["state"] == "remote_only"
+    assert row.get("drive_file_id") is None
+    assert row["expected_sha256"] == digest
+    assert row["expected_size"] == 4096
+
+    listed = c.get("/api/gpu/model-library")
+    assert listed.status_code == 200
+    stats = listed.json()["data"]["statistics"]
+    assert stats["count"] == 1
+    assert stats["remote_only_count"] == 1
+    assert stats["bytes"] == 0
+
+    filtered = c.get("/api/gpu/model-library", params={"state": "remote_only"})
+    assert filtered.status_code == 200
+    assert len(filtered.json()["data"]["items"]) == 1
+
+    # No download task was created
+    tasks = c.get("/api/gpu/model-library/tasks")
+    assert tasks.status_code == 200
+    assert tasks.json()["data"] == []
+
+    # Upgrading to Drive cache via /prepare creates a pending task
+    prep = c.post(f"/api/gpu/model-library/{row['id']}/prepare", json={"action": "prepare"})
+    assert prep.status_code == 202
+    assert prep.json()["data"]["state"] == "pending"

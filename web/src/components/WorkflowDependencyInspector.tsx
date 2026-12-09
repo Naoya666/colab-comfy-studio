@@ -4,6 +4,7 @@ import {
   CheckCircle2,
   Download,
   FileSearch,
+  Link2,
   Loader2,
   RefreshCw,
   Trash2,
@@ -69,6 +70,7 @@ interface BatchPreviewEntry {
   reason?: string;
   error?: string;
   importedModel?: LibraryModel;
+  importedRemoteOnly?: boolean;
 }
 
 function BatchImportPreviewDialog({
@@ -212,8 +214,9 @@ function BatchImportPreviewDialog({
   const hasMissingType = selectedEntries.some((e) => !e.targetType);
   const allDone = entries.length > 0 && entries.every((e) => e.phase === 'done' || e.phase === 'skipped');
 
-  async function confirmImport() {
+  async function confirmImport(options?: { remoteOnly?: boolean }) {
     if (committing || !selectedEntries.length || hasMissingType) return;
+    const remoteOnly = Boolean(options?.remoteOnly);
     setCommitting(true);
     setGlobalError('');
     const created: Array<{ depId: string; model: LibraryModel }> = [];
@@ -229,11 +232,14 @@ function BatchImportPreviewDialog({
           ...entry.file,
           model_type: entry.targetType,
           ...(relPath ? { relative_path: relPath } : {}),
+          ...(remoteOnly ? { remote_only: true } : {}),
         });
-        await libraryApi(`/${model.id}/prepare`, {});
+        if (!remoteOnly) {
+          await libraryApi(`/${model.id}/prepare`, {});
+        }
         created.push({ depId: entry.dep.id, model });
         setEntries((prev) => prev.map((item) => (
-          item.key === entry.key ? { ...item, phase: 'done', importedModel: model } : item
+          item.key === entry.key ? { ...item, phase: 'done', importedModel: model, importedRemoteOnly: remoteOnly } : item
         )));
       } catch (cause) {
         setEntries((prev) => prev.map((item) => (
@@ -373,7 +379,10 @@ function BatchImportPreviewDialog({
                         <span className={styles.depLoadingLine}><Loader2 size={12} className={styles.spin} aria-hidden /> 正在提交入库…</span>
                       )}
                       {entry.phase === 'done' && (
-                        <span className={styles.depDoneLine}><CheckCircle2 size={12} aria-hidden /> 已加入后台准备队列</span>
+                        <span className={styles.depDoneLine}>
+                          <CheckCircle2 size={12} aria-hidden />
+                          {entry.importedRemoteOnly ? ' 已绑定为虚拟模型（不存 Drive）' : ' 已加入后台准备队列'}
+                        </span>
                       )}
                       {entry.error && <span className={styles.errorText}>{entry.error}</span>}
                     </div>
@@ -414,13 +423,25 @@ function BatchImportPreviewDialog({
           </button>
           <button
             type="button"
+            className="button secondary"
+            disabled={committing || resolvingCount > 0 || !selectedEntries.length || hasMissingType}
+            title="仅绑定模型名、SHA-256 与下载链接，不写入 Google Drive"
+            onClick={() => void confirmImport({ remoteOnly: true })}
+          >
+            <Link2 size={14} aria-hidden />
+            {committing
+              ? '提交中…'
+              : `仅绑定链接（${selectedEntries.length} 项）`}
+          </button>
+          <button
+            type="button"
             className="button"
             disabled={committing || resolvingCount > 0 || !selectedEntries.length || hasMissingType}
             onClick={() => void confirmImport()}
           >
             {committing
               ? '入库提交中…'
-              : `确认入库并准备（${selectedEntries.length} 项）`}
+              : `下载到 Drive（${selectedEntries.length} 项）`}
           </button>
         </div>
       </section>
@@ -534,7 +555,7 @@ export function WorkflowDependencyInspector({
     let missing = 0;
     let withLink = 0;
     for (const item of reconciled) {
-      if (item.effectiveStatus === 'matched' || item.effectiveStatus === 'ready') ready += 1;
+      if (item.effectiveStatus === 'matched' || item.effectiveStatus === 'ready' || item.effectiveStatus === 'remote_only') ready += 1;
       else if (ACTIVE_MODEL_STATES.has(item.effectiveStatus)) inProgress += 1;
       else if (item.effectiveStatus === 'needs_confirmation') candidates += 1;
       else missing += 1;
@@ -554,10 +575,22 @@ export function WorkflowDependencyInspector({
 
   const visibleItems = useMemo(() => {
     if (filter === 'all') return reconciled;
-    if (filter === 'ready') return reconciled.filter((i) => i.effectiveStatus === 'matched' || i.effectiveStatus === 'ready' || ACTIVE_MODEL_STATES.has(i.effectiveStatus));
+    if (filter === 'ready') {
+      return reconciled.filter(
+        (i) => i.effectiveStatus === 'matched'
+          || i.effectiveStatus === 'ready'
+          || i.effectiveStatus === 'remote_only'
+          || ACTIVE_MODEL_STATES.has(i.effectiveStatus),
+      );
+    }
     if (filter === 'candidates') return reconciled.filter((i) => i.effectiveStatus === 'needs_confirmation');
     if (filter === 'with_link') return reconciled.filter((i) => Boolean(i.sourceUrl));
-    return reconciled.filter((i) => i.effectiveStatus !== 'matched' && i.effectiveStatus !== 'ready' && !ACTIVE_MODEL_STATES.has(i.effectiveStatus));
+    return reconciled.filter(
+      (i) => i.effectiveStatus !== 'matched'
+        && i.effectiveStatus !== 'ready'
+        && i.effectiveStatus !== 'remote_only'
+        && !ACTIVE_MODEL_STATES.has(i.effectiveStatus),
+    );
   }, [reconciled, filter]);
 
   if (!open) return null;

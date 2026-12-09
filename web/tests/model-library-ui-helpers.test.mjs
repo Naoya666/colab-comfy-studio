@@ -9,6 +9,7 @@ const bundled = await build({
       export {
         computeCategorySlots,
         displayModelTitles,
+        effectiveModelSize,
         findCatalogDuplicates,
         formatModelCreatedFull,
         formatModelCreatedShort,
@@ -37,6 +38,7 @@ const bundled = await build({
 const {
   computeCategorySlots,
   displayModelTitles,
+  effectiveModelSize,
   findCatalogDuplicates,
   formatModelCreatedFull,
   formatModelCreatedShort,
@@ -324,4 +326,47 @@ test('recordSessionAddedModels tracks sequential and batch additions with dedupl
   seen.add('m3');
   const afterDelete = pruneSessionAddedModels(list, new Set(['m1', 'm3']), seen);
   assert.deepEqual(afterDelete.map((e) => e.modelId), ['m3', 'm1']);
+});
+
+test('remote_only virtual models sort by expected_size, match duplicates, and delete index-only', () => {
+  const virtualBig = {
+    id: 'virt-big',
+    display_name: 'Flux Virtual',
+    filename: 'flux_virtual.safetensors',
+    model_type: 'diffusion_models',
+    architecture: 'FLUX',
+    state: 'remote_only',
+    size: undefined,
+    expected_size: 12000,
+    expected_sha256: 'abc123',
+    download_url: 'https://huggingface.co/org/flux/resolve/main/flux_virtual.safetensors',
+    managed_file: false,
+  };
+  const readySmall = {
+    id: 'ready-small',
+    display_name: 'Small LoRA',
+    filename: 'small.safetensors',
+    model_type: 'loras',
+    architecture: 'FLUX',
+    state: 'ready',
+    size: 500,
+    drive_file_id: 'drv-1',
+    managed_file: true,
+  };
+
+  assert.equal(effectiveModelSize(virtualBig), 12000);
+  const sorted = sortModels([readySmall, virtualBig], [], 'smart');
+  assert.deepEqual(sorted.map((m) => m.id), ['virt-big', 'ready-small']);
+
+  const dup = findCatalogDuplicates({
+    filename: 'flux_virtual.safetensors',
+    model_type: 'diffusion_models',
+    expected_size: 12000,
+  }, [virtualBig]);
+  assert.equal(dup.level, 'exact');
+
+  const delPlan = planBatchDeletion([virtualBig], [virtualBig, readySmall], [], 'delete_file');
+  assert.equal(delPlan.activeBlocked.length, 0);
+  assert.equal(delPlan.deletable.length, 1);
+  assert.equal(delPlan.deletable[0].deletePhysical, false);
 });

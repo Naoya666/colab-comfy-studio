@@ -16,6 +16,7 @@ import {
   ACTIVE_MODEL_STATES,
   bytesLabel,
   displayModelTitles,
+  effectiveModelSize,
   formatModelCreatedFull,
   libraryApi,
   modelStatus,
@@ -131,9 +132,10 @@ export function ModelDetailDrawer({
   const activeModel = detail && detail.id === model.id ? detail : model;
   const titles = displayModelTitles(activeModel);
   const isActiveTask = Boolean(task && ACTIVE_MODEL_STATES.has(task.state));
+  const isRemoteOnly = !isActiveTask && activeModel.state === 'remote_only';
   const statusTone = isActiveTask
     ? 'active'
-    : activeModel.state === 'ready'
+    : (activeModel.state === 'ready' || activeModel.state === 'remote_only')
       ? 'ready'
       : activeModel.state === 'failed' || activeModel.state === 'missing'
         ? 'danger'
@@ -261,12 +263,12 @@ export function ModelDetailDrawer({
                 {modelStatus[isActiveTask && task ? task.state : activeModel.state] || activeModel.state}
               </span>
               <span className={styles.depTag}>{activeModel.model_type}</span>
-              <span className={styles.depTag}>{bytesLabel(activeModel.size)}</span>
+              <span className={styles.depTag}>{bytesLabel(effectiveModelSize(activeModel))}</span>
               {activeModel.architecture && activeModel.architecture !== 'unknown' && (
                 <span className={styles.depTag}>{activeModel.architecture}</span>
               )}
               <span className={styles.depTag}>
-                {activeModel.managed_file ? '应用托管' : '外部 / 缓存'}
+                {isRemoteOnly ? '仅外链（不占 Drive）' : activeModel.managed_file ? '应用托管' : '外部 / 缓存'}
               </span>
             </div>
           </div>
@@ -321,10 +323,13 @@ export function ModelDetailDrawer({
                 type="button"
                 className="button secondary small"
                 disabled={busy}
-                onClick={() => void runAction(() => libraryApi(`/${activeModel.id}/prepare`, { action: 'prepare' }), '已加入准备队列')}
+                onClick={() => void runAction(
+                  () => libraryApi(`/${activeModel.id}/prepare`, { action: 'prepare' }),
+                  isRemoteOnly ? '已加入 Drive 缓存下载队列' : '已加入准备队列',
+                )}
               >
                 <RefreshCw size={13} aria-hidden />
-                准备 / 重试
+                {isRemoteOnly ? '缓存到 Drive' : '准备 / 重试'}
               </button>
             )}
             <button
@@ -370,6 +375,12 @@ export function ModelDetailDrawer({
             </div>
           )}
 
+          {isRemoteOnly && (
+            <p className="muted small">
+              当前为仅外链虚拟模型，不占用 Google Drive 空间；原生 ComfyUI 本地 SSD 模式下会按需从外部链接直下（若使用 Drive 挂载模式，请先点击上方「缓存到 Drive」）。
+            </p>
+          )}
+
           {activeModel.error && <p className="status error" role="alert">{activeModel.error}</p>}
           {error && <p className="status error" role="alert">{error}</p>}
           {loading && !detail && <p className="muted small" role="status">正在加载完整详情…</p>}
@@ -411,8 +422,19 @@ export function ModelDetailDrawer({
               {activeModel.expected_sha256 && (
                 <>
                   <dt>预期 SHA-256</dt>
-                  <dd className={styles.monoInline} title={activeModel.expected_sha256}>
-                    {shortHash(activeModel.expected_sha256)}
+                  <dd className={styles.drawerCopyVal}>
+                    <span className={styles.monoInline} title={activeModel.expected_sha256}>
+                      {shortHash(activeModel.expected_sha256)}
+                    </span>
+                    <button
+                      type="button"
+                      className={styles.depCopyBtn}
+                      title="复制完整预期 SHA-256"
+                      aria-label="复制预期 SHA-256"
+                      onClick={() => void copyText('expected_sha', activeModel.expected_sha256!)}
+                    >
+                      {copiedField === 'expected_sha' ? <Check size={13} aria-hidden /> : <Copy size={13} aria-hidden />}
+                    </button>
                   </dd>
                 </>
               )}

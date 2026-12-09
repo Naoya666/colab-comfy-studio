@@ -5,6 +5,7 @@ import {
   Cpu,
   FileSearch,
   HardDrive,
+  Link2,
   MoreHorizontal,
   Plus,
   RefreshCw,
@@ -21,6 +22,7 @@ import {
   bytesLabel,
   computeCategorySlots,
   displayModelTitles,
+  effectiveModelSize,
   formatModelCreatedFull,
   formatModelCreatedShort,
   libraryApi,
@@ -74,6 +76,7 @@ const COMPACT_STATUS_LABEL: Record<string, string> = {
   verifying: '校验中',
   uploading: '上传中',
   ready: '已就绪',
+  remote_only: '仅外链',
   failed: '失败',
   missing: '文件缺失',
   unverified: '待校验',
@@ -284,13 +287,13 @@ export function ModelLibraryPage({
       const statusLabel = showPct ? `${baseLabel} ${pct}%` : baseLabel;
       const tone = isActive
         ? 'active'
-        : effectiveState === 'ready'
+        : (effectiveState === 'ready' || effectiveState === 'remote_only')
           ? 'ready'
           : (effectiveState === 'failed' || effectiveState === 'missing')
             ? 'danger'
             : 'warn';
       if (isActive) active += 1;
-      else if (effectiveState === 'ready') ready += 1;
+      else if (effectiveState === 'ready' || effectiveState === 'remote_only') ready += 1;
       else if (effectiveState === 'failed' || effectiveState === 'missing') failed += 1;
       else other += 1;
       return {
@@ -326,7 +329,7 @@ export function ModelLibraryPage({
   }, [allItems, query, category, stateFilter, architectureFilter, unreferencedOnly, sortMode, tasks]);
 
   const maxVisibleSize = useMemo(
-    () => visibleItems.reduce((max, item) => Math.max(max, item.size || 0), 0),
+    () => visibleItems.reduce((max, item) => Math.max(max, effectiveModelSize(item)), 0),
     [visibleItems],
   );
 
@@ -544,7 +547,11 @@ export function ModelLibraryPage({
       </div>
 
       <p className="muted small">
-        {catalog?.statistics.count || 0} 个模型 · Drive 已索引 {bytesLabel(catalog?.statistics.bytes)}。
+        {catalog?.statistics.count || 0} 个模型
+        {(catalog?.statistics.remote_only_count || 0) > 0
+          ? `（含 ${catalog?.statistics.remote_only_count} 个仅外链）`
+          : ''}
+        {' '}· Drive 已索引 {bytesLabel(catalog?.statistics.bytes)}。
         {transferSettings?.mode === 'colab_cpu'
           ? ` 当前下载方式：Colab CPU 云端下载${transferSettings.small_file_filter_enabled ? `（≤ ${transferSettings.small_file_threshold_mb} MB 走本机）` : ''}。`
           : ' 下载与校验由独立模型进程执行，无需启动 GPU。'}
@@ -792,7 +799,7 @@ export function ModelLibraryPage({
                 onChange={(e) => setStateFilter(e.target.value)}
               >
                 <option value="">全部状态</option>
-                {['pending', 'downloading', 'verifying', 'uploading', 'ready', 'failed', 'missing', 'unverified'].map((s) => (
+                {['ready', 'remote_only', 'pending', 'downloading', 'verifying', 'uploading', 'failed', 'missing', 'unverified'].map((s) => (
                   <option key={s} value={s}>{modelStatus[s]}</option>
                 ))}
               </select>
@@ -902,11 +909,13 @@ export function ModelLibraryPage({
                 const menuOpen = openMenuId === m.id;
                 const flipUp = openMenuUp || idx >= Math.max(2, visibleItems.length - 2);
                 const refCount = m.reference_count || 0;
-                const sizeRatio = m.size && maxVisibleSize > 0 ? Math.max(3, Math.round((m.size / maxVisibleSize) * 100)) : 0;
+                const displaySize = effectiveModelSize(m);
+                const sizeRatio = displaySize && maxVisibleSize > 0 ? Math.max(3, Math.round((displaySize / maxVisibleSize) * 100)) : 0;
                 const effectiveState = isActive && task ? task.state : m.state;
+                const isRemoteOnly = !isActive && effectiveState === 'remote_only';
                 const statusTone = isActive
                   ? 'active'
-                  : m.state === 'ready'
+                  : (m.state === 'ready' || m.state === 'remote_only')
                     ? 'ready'
                     : m.state === 'failed' || m.state === 'missing'
                       ? 'danger'
@@ -959,7 +968,7 @@ export function ModelLibraryPage({
                           </span>
                         )}
                       </div>
-                      {(titles.secondary || createdShort || m.external_source?.status === 'unverified') && (
+                      {(titles.secondary || createdShort || (m.external_source?.status === 'unverified' && !isRemoteOnly)) && (
                         <div className={styles.modelSubLine}>
                           {titles.secondary && (
                             <span className={styles.modelSubPath} title={titles.secondary}>{titles.secondary}</span>
@@ -969,7 +978,7 @@ export function ModelLibraryPage({
                               {createdShort} 入库
                             </span>
                           )}
-                          {m.external_source?.status === 'unverified' && (
+                          {m.external_source?.status === 'unverified' && !isRemoteOnly && (
                             <span className={styles.modelSubWarn}>来源待验证</span>
                           )}
                         </div>
@@ -1011,7 +1020,12 @@ export function ModelLibraryPage({
                         </span>
                       )}
                       <span className={styles.modelMobileOnly}>
-                        {statusTone === 'ready' ? (
+                        {isRemoteOnly ? (
+                          <span className={styles.modelStatusRemote} title="仅绑定外链（不占 Drive 空间），原生 ComfyUI 本地模式按需直下">
+                            <Link2 size={12} aria-hidden />
+                            仅外链
+                          </span>
+                        ) : statusTone === 'ready' ? (
                           <span className={styles.modelStatusReady}>
                             <i aria-hidden />
                             {COMPACT_STATUS_LABEL[effectiveState] || '已就绪'}
@@ -1035,7 +1049,12 @@ export function ModelLibraryPage({
                     </div>
 
                     <div className={styles.modelColStatus} role="cell">
-                      {statusTone === 'ready' ? (
+                      {isRemoteOnly ? (
+                        <span className={styles.modelStatusRemote} title="仅绑定外链（不占 Drive 空间），原生 ComfyUI 本地模式按需直下">
+                          <Link2 size={12} aria-hidden />
+                          仅外链
+                        </span>
+                      ) : statusTone === 'ready' ? (
                         <span className={styles.modelStatusReady}>
                           <i aria-hidden />
                           {COMPACT_STATUS_LABEL[effectiveState] || '已就绪'}
@@ -1048,7 +1067,12 @@ export function ModelLibraryPage({
                     </div>
 
                     <div className={styles.modelColSize} role="cell">
-                      <span className={styles.modelSizeText}>{bytesLabel(m.size)}</span>
+                      <span
+                        className={styles.modelSizeText}
+                        title={isRemoteOnly ? '未占 Drive 空间（预计文件体积）' : undefined}
+                      >
+                        {displaySize > 0 ? bytesLabel(displaySize) : (isRemoteOnly ? '0 B (外链)' : bytesLabel(m.size))}
+                      </span>
                       {sizeRatio > 0 && (
                         <span className={styles.modelSizeTrack} aria-hidden="true">
                           <i style={{ width: `${sizeRatio}%` }} data-slot={slot} />
@@ -1129,11 +1153,14 @@ export function ModelLibraryPage({
                               disabled={busy || isActive}
                               onClick={() => {
                                 setOpenMenuId(null);
-                                void runAction(() => libraryApi(`/${m.id}/prepare`, { action: 'prepare' }), '已加入准备队列');
+                                void runAction(
+                                  () => libraryApi(`/${m.id}/prepare`, { action: 'prepare' }),
+                                  isRemoteOnly ? '已加入 Drive 缓存下载队列' : '已加入准备队列',
+                                );
                               }}
                             >
                               <RefreshCw size={13} aria-hidden />
-                              准备 / 重试
+                              {isRemoteOnly ? '缓存到 Drive' : '准备 / 重试'}
                             </button>
                             <button
                               type="button"

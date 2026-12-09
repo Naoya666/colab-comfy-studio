@@ -4665,6 +4665,12 @@
   min-width: 0;
   flex: 1 1 240px;
 }
+.depFileActions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
 
 /* 一键入库预览弹窗 */
 .depPreviewDialog {
@@ -5251,6 +5257,14 @@
   border-radius: 50%;
   background: var(--workspace-accent);
   flex: none;
+}
+.modelStatusRemote {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 0.78rem;
+  color: var(--workspace-accent);
+  white-space: nowrap;
 }
 
 .modelColSize {
