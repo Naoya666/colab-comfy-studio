@@ -228,8 +228,16 @@ def test_create_schema_submit_upload_status_view_and_interrupt(tmp_path: Path, m
             return httpx.Response(200, json={})
         return httpx.Response(404)
 
+    from contextlib import asynccontextmanager
+
     transport = httpx.MockTransport(handler)
-    monkeypatch.setattr(native_routes, "_http_client", lambda _app: httpx.AsyncClient(transport=transport))
+    shared_gateway_client = httpx.AsyncClient(transport=transport)
+
+    @asynccontextmanager
+    async def fake_http_client(_app, *, timeout: float | None = None):
+        yield shared_gateway_client
+
+    monkeypatch.setattr(native_routes, "_http_client", fake_http_client)
 
     async def fake_backend(_repo, _owner, _lease, _app):
         return "https://live-comfy.example.test", {"X-Test": "1"}
@@ -343,7 +351,7 @@ def test_create_schema_submit_upload_status_view_and_interrupt(tmp_path: Path, m
     assert sitems["pid-err"]["state"] == "failed"
     assert "OOM" in sitems["pid-err"]["error"]
 
-    # 6. View proxy + traversal guard
+    # 6. View proxy + traversal guard (must keep shared gateway client open)
     v_ok = client.get(
         "/api/gpu/native/create/view",
         headers=headers,
@@ -352,6 +360,7 @@ def test_create_schema_submit_upload_status_view_and_interrupt(tmp_path: Path, m
     assert v_ok.status_code == 200
     assert v_ok.content.startswith(b"\x89PNG")
     assert "attachment" in v_ok.headers.get("content-disposition", "")
+    assert not shared_gateway_client.is_closed
 
     v_bad = client.get(
         "/api/gpu/native/create/view",

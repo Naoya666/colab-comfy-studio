@@ -3293,7 +3293,8 @@ async def view_native_create_output(
     if range_hdr:
         req_headers["Range"] = range_hdr
 
-    client = _http_client(request.app)
+    client_cm = _http_client(request.app)
+    client = await client_cm.__aenter__()
     try:
         req = client.build_request(
             "GET",
@@ -3304,17 +3305,20 @@ async def view_native_create_output(
         )
         resp = await client.send(req, stream=True)
     except httpx.HTTPError as exc:
-        await client.aclose()
+        await client_cm.__aexit__(type(exc), exc, exc.__traceback__)
         raise APIError("NATIVE_VIEW_FAILED", "读取原生输出连接失败，请确认原生 ComfyUI 在线", 502) from exc
+    except BaseException as exc:
+        await client_cm.__aexit__(type(exc), exc, exc.__traceback__)
+        raise
 
     if resp.status_code == 404:
         await resp.aclose()
-        await client.aclose()
+        await client_cm.__aexit__(None, None, None)
         raise APIError("NOT_FOUND", "输出文件在当前 ComfyUI 实例中不存在（如已关机请在「作品 → 原生作品」中查看）", 404)
     if resp.status_code >= 400:
         status_code = resp.status_code
         await resp.aclose()
-        await client.aclose()
+        await client_cm.__aexit__(None, None, None)
         raise APIError("NATIVE_VIEW_FAILED", f"读取原生输出失败（HTTP {status_code}）", 502)
 
     raw_ctype = (resp.headers.get("content-type") or "application/octet-stream").split(";", 1)[0].strip().lower()
@@ -3339,7 +3343,7 @@ async def view_native_create_output(
                     yield chunk
         finally:
             await resp.aclose()
-            await client.aclose()
+            await client_cm.__aexit__(None, None, None)
 
     return StreamingResponse(_stream_body(), status_code=resp.status_code, media_type=media_type, headers=headers)
 
