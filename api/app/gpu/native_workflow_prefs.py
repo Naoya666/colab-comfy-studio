@@ -1244,6 +1244,7 @@ def set_workflow_api_binding(
     api_path: str,
     canvas_mtime: float | None = None,
     canvas_digest: str | None = None,
+    cover_asset_id_if_empty: str | None = None,
     drive_account_id: str | None = None,
 ) -> dict[str, Any]:
     """Bind a warmup API workflow path onto a canvas workflow (`comfy:<canvas_path>`)."""
@@ -1253,6 +1254,8 @@ def set_workflow_api_binding(
     now = round(time.time(), 3)
     clean_mtime = _clean_optional_timestamp(canvas_mtime)
     clean_digest = _clean_optional_digest(canvas_digest)
+    clean_cover = _clean_cover_asset_id(cover_asset_id_if_empty) if cover_asset_id_if_empty else None
+    cover_assigned = {"flag": False}
 
     def _apply(doc: dict[str, Any]) -> None:
         items = doc["items"]
@@ -1261,12 +1264,18 @@ def set_workflow_api_binding(
         cur["bound_api_canvas_mtime"] = clean_mtime
         cur["bound_api_canvas_digest"] = clean_digest
         cur["bound_api_updated_at"] = now
+        if clean_cover and not cur.get("cover_asset_id"):
+            cur["cover_asset_id"] = clean_cover
+            cover_assigned["flag"] = True
         if key not in items and len(items) >= MAX_ITEMS:
             raise APIError("WORKFLOW_PREFS_LIMIT", f"工作流配置记录已达上限（{MAX_ITEMS}）", 422)
         items[key] = cur
 
     prefs = _mutate_prefs(repo, owner_id, drive_account_id, _apply)
-    return prefs["items"].get(key) or _empty_item()
+    result = dict(prefs["items"].get(key) or _empty_item())
+    if cover_assigned["flag"]:
+        result["_cover_assigned"] = True
+    return result
 
 
 def clear_workflow_api_binding(

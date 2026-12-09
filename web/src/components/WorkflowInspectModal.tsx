@@ -16,6 +16,7 @@ import {
   FileText,
   Globe,
   Layers,
+  Link2,
   Maximize2,
   Minimize2,
   Network,
@@ -53,6 +54,8 @@ export interface WorkflowInspectModalProps {
   canImportDraft?: boolean;
   /** Optional label for the import button. */
   importLabel?: string;
+  /** Whether the current payload can be bound as an API prompt to an existing canvas workflow. */
+  canBindToWorkflow?: boolean;
   /** Optional guidance shown when draft import is unavailable (e.g. plain ComfyUI JSON or A1111 PNG). */
   draftUnavailableReason?: string;
   importing?: boolean;
@@ -60,6 +63,7 @@ export interface WorkflowInspectModalProps {
   onClose: () => void;
   onReset?: () => void;
   onImportDraft?: () => void | Promise<void>;
+  onBindToWorkflow?: () => void | Promise<void>;
   onInspectModels?: (handoff: PendingWorkflowDependencyInspect) => void;
 }
 
@@ -114,12 +118,14 @@ export function WorkflowInspectModal({
   thumbUrl,
   canImportDraft = false,
   importLabel = '导入至原生工作流',
+  canBindToWorkflow = false,
   draftUnavailableReason,
   importing = false,
   error = '',
   onClose,
   onReset,
   onImportDraft,
+  onBindToWorkflow,
   onInspectModels,
 }: WorkflowInspectModalProps) {
   const [copiedKey, setCopiedKey] = useState('');
@@ -679,6 +685,17 @@ export function WorkflowInspectModal({
                   onClick={() => void onImportDraft()}
                 >
                   {importing ? '导入中…' : importLabel}
+                </button>
+              )}
+              {canBindToWorkflow && onBindToWorkflow && extracted?.prompt && (
+                <button
+                  type="button"
+                  className="button secondary small"
+                  disabled={importing}
+                  onClick={() => void onBindToWorkflow()}
+                >
+                  <Link2 size={14} strokeWidth={1.7} aria-hidden />
+                  绑定至已有工作流
                 </button>
               )}
               {hasComfyGraph && graphPreviewData && (

@@ -753,6 +753,22 @@ async def favorite_output(
     return ok(updated, request)
 
 
+@router.get("/{file_id}/workflow")
+async def get_native_output_workflow(
+    file_id: str,
+    request: Request,
+    user=Depends(current_user),
+):
+    """Extract embedded ComfyUI API Prompt / UI workflow metadata from a Drive PNG via Range read."""
+    result = await asyncio.to_thread(
+        native_outputs.extract_native_output_workflow,
+        request.app.state.repo,
+        user["id"],
+        file_id,
+    )
+    return ok(result, request)
+
+
 @router.get("/{file_id}/thumbnail")
 async def output_thumbnail(
     file_id: str,

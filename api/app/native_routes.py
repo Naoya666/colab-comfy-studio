@@ -2239,16 +2239,45 @@ async def bind_native_workflow_api(body: dict, request: Request, user=Depends(cu
     admin(user)
     if not isinstance(body, dict):
         raise APIError("VALIDATION_ERROR", "请求体格式无效", 422)
-    allowed = {"canvas_path", "api_workflow", "api_path", "warmup_path", "use_captured", "account_id"}
+    allowed = {
+        "canvas_path",
+        "api_workflow",
+        "api_path",
+        "warmup_path",
+        "use_captured",
+        "source_asset_id",
+        "cover_asset_id",
+        "set_cover_if_empty",
+        "account_id",
+    }
     if set(body) - allowed:
         raise APIError("VALIDATION_ERROR", "包含不支持的参数字段", 422)
 
     canvas_path = _normalize_native_workflow_path(body.get("canvas_path"))
     account_id = _optional_account_id(body)
     use_captured = _require_bool(body, "use_captured", False)
+    set_cover_if_empty = _require_bool(body, "set_cover_if_empty", False)
     warmup_path_raw = body.get("warmup_path")
     api_path_raw = body.get("api_path")
     raw_api_workflow = body.get("api_workflow")
+    source_asset_id_raw = body.get("source_asset_id")
+    cover_asset_id_raw = body.get("cover_asset_id")
+
+    source_file_id: str | None = None
+    if source_asset_id_raw is not None:
+        if not isinstance(source_asset_id_raw, str) or not source_asset_id_raw.strip():
+            raise APIError("VALIDATION_ERROR", "source_asset_id 必须为非空字符串", 422)
+        cleaned_src = source_asset_id_raw.strip()
+        source_file_id = cleaned_src[len("native:"):] if cleaned_src.startswith("native:") else cleaned_src
+        if not source_file_id:
+            raise APIError("VALIDATION_ERROR", "source_asset_id 格式无效", 422)
+
+    cover_candidate: str | None = None
+    if set_cover_if_empty:
+        if isinstance(cover_asset_id_raw, str) and cover_asset_id_raw.strip():
+            cover_candidate = cover_asset_id_raw.strip()
+        elif source_file_id:
+            cover_candidate = f"native:{source_file_id}"
 
     repo = request.app.state.repo
     drive_account_id = await asyncio.to_thread(
@@ -2340,6 +2369,35 @@ async def bind_native_workflow_api(body: dict, request: Request, user=Depends(cu
                 raise
             except Exception:
                 pass
+    elif source_file_id:
+        from .gpu import native_outputs
+
+        extracted = await asyncio.to_thread(
+            native_outputs.extract_native_output_workflow,
+            repo,
+            user["id"],
+            source_file_id,
+        )
+        api_graph = _extract_pure_api_graph(extracted.get("api_graph"))
+        if api_graph is None:
+            raise APIError(
+                "WORKFLOW_INVALID_JSON",
+                "所选历史图片中未检测到可执行的 ComfyUI API Prompt 元数据",
+                422,
+            )
+        target_api_path = _normalize_native_workflow_path(api_path_raw) if api_path_raw else canvas_path
+        res = await _write_warmup_api_doc(
+            request,
+            repo,
+            user["id"],
+            api_path=target_api_path,
+            api_graph=api_graph,
+            overwrite=True,
+            account_id=account_id,
+        )
+        bound_api_path = res["path"]
+        write_mode = res["mode"]
+        drive_account_id = drive_account_id or res.get("drive_account_id")
     else:
         api_graph = _extract_pure_api_graph(raw_api_workflow)
         if api_graph is None:
@@ -2366,6 +2424,7 @@ async def bind_native_workflow_api(body: dict, request: Request, user=Depends(cu
         api_path=bound_api_path,
         canvas_mtime=canvas_mtime or time.time(),
         canvas_digest=canvas_digest,
+        cover_asset_id_if_empty=cover_candidate,
         drive_account_id=drive_account_id,
     )
     return ok(
@@ -2374,6 +2433,8 @@ async def bind_native_workflow_api(body: dict, request: Request, user=Depends(cu
             "bound_api_path": bound_api_path,
             "mode": write_mode,
             "bound_api_updated_at": pref.get("bound_api_updated_at"),
+            "cover_assigned": bool(pref.get("_cover_assigned")),
+            "cover_asset_id": pref.get("cover_asset_id"),
         },
         request,
     )

@@ -15,12 +15,10 @@ import {
   Loader2,
   Pencil,
   Plus,
-  RefreshCw,
   Search,
   Sparkles,
   Star,
   Trash2,
-  Unlink,
   Upload,
   Wifi,
   X,
@@ -36,6 +34,7 @@ import {
 import type { WorkspaceWorkflowItem } from '../lib/native-workspace';
 import {
   bindNativeWorkflowApi,
+  clearCachedWorkspaceOverview,
   fetchNativeWorkflowUrl,
   importNativeWorkflow,
   isApiPromptGraph,
@@ -49,29 +48,28 @@ import {
   nativeWorkflowTitle,
   normalizeImportFilename,
   patchNativeWorkflowPrefs,
-  unbindNativeWorkflowApi,
   type NativeWorkflowImportResponse,
   type NativeWorkflowImportTarget,
   type PendingNativeWorkflowImport,
 } from '../lib/native-workflows-api';
+import { NativeWorkflowApiBindPanel } from './NativeWorkflowApiBindPanel';
 import { WorkflowSourceDropzone } from './WorkflowSourceDropzone';
 import orgStyles from './WorkflowOrganizer.module.css';
 import styles from '../gpu.module.css';
 
-/* ────────────────────── 1. Metadata & Cover Editor Modal ────────────────────── */
+/* ────────────────────── 1. Metadata & Cover Editor Form / Modal ────────────────────── */
 
-export function NativeWorkflowMetadataModal({
+export function NativeWorkflowMetadataForm({
   workflow,
   categories,
-  onClose,
+  onCancel,
   onSaved,
 }: {
   workflow: WorkspaceWorkflowItem;
   categories: string[];
-  onClose: () => void;
+  onCancel?: () => void;
   onSaved: (message: string) => void;
 }) {
-  useBodyScrollLock(true);
 
   const [displayName, setDisplayName] = useState(workflow.display_name || '');
   const [category, setCategory] = useState(workflow.category || '');
@@ -292,25 +290,7 @@ export function NativeWorkflowMetadataModal({
   }
 
   return (
-    <div className={styles.dialogBackdrop} role="presentation" onClick={onClose}>
-      <section
-        className={orgStyles.subDialog}
-        role="dialog"
-        aria-modal="true"
-        aria-label="编辑工作流信息与封面"
-        onClick={(e) => e.stopPropagation()}
-      >
-        <div className={orgStyles.pickerHead}>
-          <div className={orgStyles.pickerHeadTitle}>
-            <h2>编辑工作流信息</h2>
-            <span className="muted small" style={{ fontFamily: 'ui-monospace, monospace' }}>{workflow.path}</span>
-          </div>
-          <button type="button" className="iconButton" aria-label="关闭" onClick={onClose}>
-            <X size={16} aria-hidden />
-          </button>
-        </div>
-
-        <form className={orgStyles.formStack} onSubmit={(e) => void handleSubmit(e)}>
+    <form className={orgStyles.formStack} onSubmit={(e) => void handleSubmit(e)}>
           {/* Cover preview + quick toggles */}
           <div className={orgStyles.coverPreviewRow}>
             <div className={orgStyles.coverBox}>
@@ -552,14 +532,57 @@ export function NativeWorkflowMetadataModal({
           {error && <p className="status error" role="alert">{error}</p>}
 
           <div className="actions" style={{ justifyContent: 'flex-end' }}>
-            <button type="button" className="button secondary" disabled={saving} onClick={onClose}>
-              取消
-            </button>
+            {onCancel && (
+              <button type="button" className="button secondary" disabled={saving} onClick={onCancel}>
+                取消
+              </button>
+            )}
             <button type="submit" className="button" disabled={saving}>
               {saving ? <><Loader2 size={14} className={styles.spin} aria-hidden />保存中…</> : '保存更改'}
             </button>
           </div>
         </form>
+  );
+}
+
+export function NativeWorkflowMetadataModal({
+  workflow,
+  categories,
+  onClose,
+  onSaved,
+}: {
+  workflow: WorkspaceWorkflowItem;
+  categories: string[];
+  onClose: () => void;
+  onSaved: (message: string) => void;
+}) {
+  useBodyScrollLock(true);
+
+  return (
+    <div className={styles.dialogBackdrop} role="presentation" onClick={onClose}>
+      <section
+        className={orgStyles.subDialog}
+        role="dialog"
+        aria-modal="true"
+        aria-label="编辑工作流信息与封面"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className={orgStyles.pickerHead}>
+          <div className={orgStyles.pickerHeadTitle}>
+            <h2>编辑工作流信息</h2>
+            <span className="muted small" style={{ fontFamily: 'ui-monospace, monospace' }}>{workflow.path}</span>
+          </div>
+          <button type="button" className="iconButton" aria-label="关闭" onClick={onClose}>
+            <X size={16} aria-hidden />
+          </button>
+        </div>
+        <NativeWorkflowMetadataForm
+          key={workflow.id}
+          workflow={workflow}
+          categories={categories}
+          onCancel={onClose}
+          onSaved={onSaved}
+        />
       </section>
     </div>
   );
@@ -1443,165 +1466,7 @@ export function NativeWorkflowApiBindModal({
   onChanged: (message: string) => void;
 }) {
   useBodyScrollLock(true);
-
-  const [tab, setTab] = useState<'upload' | 'existing'>('upload');
-  const [parsing, setParsing] = useState(false);
-  const [parsedApi, setParsedApi] = useState<{
-    graph: Record<string, unknown>;
-    nodeCount: number;
-    sourceLabel: string;
-  } | null>(null);
-  const [selectedWarmupPath, setSelectedWarmupPath] = useState('');
-  const [deleteWarmupOnUnbind, setDeleteWarmupOnUnbind] = useState(false);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState('');
-
   const title = nativeWorkflowTitle(workflow);
-  const canWriteDriveOrOnline = onlineAvailable || offlineWritable;
-
-  function applyApiPayload(
-    wf: Record<string, unknown> | undefined,
-    prompt: Record<string, unknown> | undefined,
-    sourceLabel: string,
-  ) {
-    const candidate = (prompt && isApiPromptGraph(prompt) ? prompt : undefined)
-      || (wf && !isUiWorkflowGraph(wf) && isApiPromptGraph(wf) ? wf : undefined);
-    if (!candidate) {
-      throw new Error('未检测到有效的 ComfyUI API Prompt 数据（请导入 Save (API Format) JSON 或 ComfyUI 出图 PNG）');
-    }
-    setParsedApi({
-      graph: candidate,
-      nodeCount: Object.keys(candidate).length,
-      sourceLabel,
-    });
-    setError('');
-  }
-
-  async function handleSelectFile(file: File) {
-    setParsing(true);
-    setError('');
-    try {
-      const lower = file.name.toLowerCase();
-      if (lower.endsWith('.png') || file.type === 'image/png') {
-        if (file.size > MAX_IMAGE) throw new Error('PNG 图片超过 32 MiB 限制');
-        const buf = await file.arrayBuffer();
-        const extracted = await extractPng(new Uint8Array(buf));
-        applyApiPayload(extracted.workflow, extracted.prompt, `PNG 原图 · ${file.name}`);
-      } else {
-        const text = await file.text();
-        const { value } = parseWorkflowJson(text);
-        if (!value || typeof value !== 'object' || Array.isArray(value)) {
-          throw new Error('JSON 根节点必须是对象');
-        }
-        const extracted = extractPlainComfyWorkflow(value as Record<string, unknown>, { fileSize: file.size });
-        applyApiPayload(extracted.workflow, extracted.prompt, `JSON 文件 · ${file.name}`);
-      }
-    } catch (cause) {
-      setError(apiMessage(cause));
-    } finally {
-      setParsing(false);
-    }
-  }
-
-  async function handleSubmitUrl(url: string): Promise<boolean> {
-    setParsing(true);
-    setError('');
-    try {
-      const res = await fetchNativeWorkflowUrl(url.trim());
-      applyApiPayload(res.ui_graph || res.workflow, res.api_graph || undefined, `URL · ${res.source_host || 'HTTPS'}`);
-      return true;
-    } catch (cause) {
-      setError(apiMessage(cause));
-      return false;
-    } finally {
-      setParsing(false);
-    }
-  }
-
-  async function handleSubmitPaste(text: string): Promise<boolean> {
-    setParsing(true);
-    setError('');
-    try {
-      const { value } = parseWorkflowJson(text);
-      if (!value || typeof value !== 'object' || Array.isArray(value)) {
-        throw new Error('粘贴的内容不是有效的 JSON 对象');
-      }
-      const extracted = extractPlainComfyWorkflow(value as Record<string, unknown>);
-      applyApiPayload(extracted.workflow, extracted.prompt, '剪贴板 API JSON');
-      return true;
-    } catch (cause) {
-      setError(apiMessage(cause));
-      return false;
-    } finally {
-      setParsing(false);
-    }
-  }
-
-  async function handleBindUploaded() {
-    if (!parsedApi || busy) return;
-    setBusy(true);
-    setError('');
-    try {
-      const res = await bindNativeWorkflowApi({
-        canvas_path: workflow.path,
-        api_workflow: parsedApi.graph,
-      });
-      onChanged(`已为「${title}」绑定 API 工作流（${res.bound_api_path}，已备份至 Drive 并本地缓存）`);
-    } catch (cause) {
-      setError(apiMessage(cause));
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function handleBindExisting() {
-    if (!selectedWarmupPath || busy) return;
-    setBusy(true);
-    setError('');
-    try {
-      const res = await bindNativeWorkflowApi({
-        canvas_path: workflow.path,
-        warmup_path: selectedWarmupPath,
-      });
-      onChanged(`已将「${res.bound_api_path}」绑定到「${title}」`);
-    } catch (cause) {
-      setError(apiMessage(cause));
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function handleBindCaptured() {
-    if (busy) return;
-    setBusy(true);
-    setError('');
-    try {
-      const res = await bindNativeWorkflowApi({
-        canvas_path: workflow.path,
-        use_captured: true,
-      });
-      onChanged(`已同步画布最近运行生成的 API 并绑定到「${title}」（${res.bound_api_path}）`);
-    } catch (cause) {
-      setError(apiMessage(cause));
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function handleUnbind() {
-    if (busy) return;
-    setBusy(true);
-    setError('');
-    try {
-      const res = await unbindNativeWorkflowApi(workflow.path, deleteWarmupOnUnbind);
-      const note = res.deleted_warmup_file ? '并移除了对应 Drive 文件' : '（Drive 备份文件已保留为独立纯 API 条目）';
-      onChanged(`已解除「${title}」的 API 绑定${note}`);
-    } catch (cause) {
-      setError(apiMessage(cause));
-    } finally {
-      setBusy(false);
-    }
-  }
 
   return (
     <div className={styles.dialogBackdrop} role="presentation" onClick={onClose}>
@@ -1625,190 +1490,238 @@ export function NativeWorkflowApiBindModal({
         </div>
 
         <div className={orgStyles.pickerBody}>
-          {/* Current binding summary */}
-          {workflow.bound_api_path ? (
-            <div className={orgStyles.coverPreviewRow} style={{ alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap' }}>
-              <div style={{ display: 'grid', gap: 4, minWidth: 0, flex: '1 1 240px' }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                  <strong style={{ fontSize: '0.86rem' }}>当前已绑定 API</strong>
-                  <span className={orgStyles.miniBadge} data-tone="active">
-                    {workflow.bound_api_exists ? 'Drive 备份 + 本地缓存' : '需重新同步'}
-                  </span>
-                  {typeof workflow.bound_api_node_count === 'number' && (
-                    <span className={orgStyles.miniBadge}>{workflow.bound_api_node_count} 节点</span>
-                  )}
-                  {workflow.bound_api_stale && (
-                    <span
-                      className={orgStyles.miniBadge}
-                      style={{ borderColor: 'var(--warn, #d97706)', color: 'var(--warn, #d97706)' }}
-                    >
-                      <AlertTriangle size={10} aria-hidden />画布已更新，建议重新绑定
-                    </span>
-                  )}
-                </div>
-                <span className="muted small" style={{ fontFamily: 'ui-monospace, monospace' }}>
-                  warmup/{workflow.bound_api_path}
-                </span>
-              </div>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                {offlineWritable && (
-                  <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: '0.76rem', cursor: 'pointer' }}>
-                    <input
-                      type="checkbox"
-                      checked={deleteWarmupOnUnbind}
-                      onChange={(e) => setDeleteWarmupOnUnbind(e.target.checked)}
-                    />
-                    同时移至回收站
-                  </label>
-                )}
-                <button
-                  type="button"
-                  className="button secondary small"
-                  disabled={busy}
-                  onClick={() => void handleUnbind()}
-                >
-                  <Unlink size={13} aria-hidden />解除绑定
-                </button>
-              </div>
-            </div>
-          ) : (
-            <p className="muted small" style={{ margin: 0 }}>
-              为此画布工作流绑定可执行 API Prompt（Save API Format JSON 或出图 PNG）后，即可直接在「创作」页通过表单出图，或一键导出为酒馆模板。API JSON 将在 Google Drive 保存备份并在本地持久化缓存。
-            </p>
-          )}
+          <NativeWorkflowApiBindPanel
+            workflow={workflow}
+            standaloneWarmups={standaloneWarmups}
+            onlineAvailable={onlineAvailable}
+            offlineWritable={offlineWritable}
+            lockReason={lockReason}
+            onChanged={onChanged}
+            onCancel={onClose}
+          />
+        </div>
+      </section>
+    </div>
+  );
+}
 
-          {/* Captured canvas run API quick-sync */}
-          {workflow.canvas_captured_api_available && (
-            <div
-              className="status"
-              style={{
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'space-between',
-                gap: 10,
-                flexWrap: 'wrap',
-              }}
-            >
-              <div style={{ display: 'grid', gap: 2 }}>
-                <strong style={{ fontSize: '0.84rem', display: 'inline-flex', alignItems: 'center', gap: 5 }}>
-                  <Sparkles size={14} aria-hidden />
-                  发现画布最近一次运行的 API 记录
-                </strong>
-                <span className="muted small">
-                  在原生 ComfyUI 运行该画布时已自动捕获编译后的 API Prompt，可一键同步并绑定。
-                </span>
-              </div>
-              <button
-                type="button"
-                className="button small"
-                disabled={busy || !canWriteDriveOrOnline}
-                title={!canWriteDriveOrOnline ? (lockReason || '当前不可写 Drive') : undefined}
-                onClick={() => void handleBindCaptured()}
-              >
-                {busy ? <Loader2 size={13} className={styles.spin} aria-hidden /> : <RefreshCw size={13} aria-hidden />}
-                一键同步绑定
-              </button>
-            </div>
-          )}
+/* ────────────────────── 6. Bind Extracted API from Gallery to Existing Canvas Workflow ────────────────────── */
 
-          {/* Source tabs */}
-          {standaloneWarmups.length > 0 && (
-            <div className={orgStyles.viewToggle} role="tablist" style={{ alignSelf: 'flex-start' }}>
-              <button type="button" role="tab" data-active={tab === 'upload'} onClick={() => setTab('upload')}>
-                上传 / 粘贴 API 或 PNG
-              </button>
-              <button type="button" role="tab" data-active={tab === 'existing'} onClick={() => setTab('existing')}>
-                绑定已有纯 API ({standaloneWarmups.length})
-              </button>
-            </div>
-          )}
+export function BindNativeOutputToWorkflowModal({
+  asset,
+  apiGraph,
+  label,
+  workflows,
+  onClose,
+  onBound,
+}: {
+  asset?: NativeOutputAsset | null;
+  apiGraph: Record<string, unknown>;
+  label: string;
+  workflows: WorkspaceWorkflowItem[];
+  onClose: () => void;
+  onBound: (message: string) => void;
+}) {
+  useBodyScrollLock(true);
 
-          {tab === 'upload' ? (
-            !parsedApi ? (
-              <WorkflowSourceDropzone
-                description="拖入/选择 Save (API Format) .json、含 prompt 的出图 .png、粘贴 API JSON 或输入链接"
-                busy={parsing}
-                busyLabel="正在解析 API Prompt…"
-                onSelectFile={handleSelectFile}
-                onSubmitUrl={handleSubmitUrl}
-                onSubmitPaste={handleSubmitPaste}
-              />
-            ) : (
-              <div className={orgStyles.coverPreviewRow} style={{ justifyContent: 'space-between', alignItems: 'center' }}>
-                <div style={{ display: 'grid', gap: 4 }}>
-                  <strong style={{ fontSize: '0.86rem' }}>{parsedApi.sourceLabel}</strong>
-                  <div style={{ display: 'flex', gap: 6 }}>
-                    <span className={orgStyles.miniBadge} data-tone="active">API Prompt 有效</span>
-                    <span className={orgStyles.miniBadge}>{parsedApi.nodeCount} 节点</span>
-                  </div>
-                </div>
-                <button
-                  type="button"
-                  className="button ghost small"
-                  disabled={busy}
-                  onClick={() => setParsedApi(null)}
-                >
-                  重选来源
-                </button>
-              </div>
-            )
-          ) : (
-            <div className={orgStyles.listStack} style={{ maxHeight: 240, overflowY: 'auto' }}>
-              {standaloneWarmups.map((w) => {
-                const selected = selectedWarmupPath === w.path;
-                return (
-                  <button
-                    key={w.path}
-                    type="button"
-                    className={orgStyles.wfTile}
-                    data-on={selected}
-                    style={{ textAlign: 'left', cursor: 'pointer' }}
-                    onClick={() => setSelectedWarmupPath(w.path)}
-                  >
-                    <div className={orgStyles.wfTileRow} style={{ alignItems: 'center' }}>
-                      <div className={orgStyles.wfInfo}>
-                        <span className={orgStyles.wfTitle}>{nativeWorkflowTitle(w)}</span>
-                        <span className={orgStyles.wfKeyLine}>{w.path} · {w.node_count} 节点</span>
-                      </div>
-                      {selected && <Check size={15} aria-hidden />}
-                    </div>
-                  </button>
-                );
-              })}
-            </div>
-          )}
+  const [query, setQuery] = useState('');
+  const [setCoverIfEmpty, setSetCoverIfEmpty] = useState(Boolean(asset));
+  const [savingKey, setSavingKey] = useState('');
+  const [error, setError] = useState('');
+  const [brokenIds, setBrokenIds] = useState<Set<string>>(() => new Set());
 
-          {!canWriteDriveOrOnline && tab === 'upload' && (
-            <p className="muted small" style={{ margin: 0 }}>
-              {lockReason || '当前实例处于过渡状态，暂无法写入新 API 文件；请等待就绪或切换绑定已有纯 API。'}
-            </p>
-          )}
-          {error && <p className="status error" role="alert">{error}</p>}
+  const nodeCount = useMemo(() => Object.keys(apiGraph).length, [apiGraph]);
+  const attributedKey = asset?.workflow_key || '';
+
+  const filtered = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    const list = workflows
+      .filter((wf) => wf.source === 'comfy')
+      .filter((wf) => {
+        if (!q) return true;
+        const hay = `${nativeWorkflowTitle(wf)} ${wf.path} ${wf.category || ''}`.toLowerCase();
+        return hay.includes(q);
+      });
+    return [...list].sort((a, b) => {
+      const aMatch = attributedKey && nativeWorkflowPrefKey(a) === attributedKey ? 1 : 0;
+      const bMatch = attributedKey && nativeWorkflowPrefKey(b) === attributedKey ? 1 : 0;
+      if (aMatch !== bMatch) return bMatch - aMatch;
+      const aUnbound = !a.bound_api_exists ? 1 : 0;
+      const bUnbound = !b.bound_api_exists ? 1 : 0;
+      if (aUnbound !== bUnbound) return bUnbound - aUnbound;
+      const favDiff = (b.favorite ? 1 : 0) - (a.favorite ? 1 : 0);
+      if (favDiff !== 0) return favDiff;
+      return nativeWorkflowTitle(a).localeCompare(nativeWorkflowTitle(b), undefined, { numeric: true, sensitivity: 'base' });
+    });
+  }, [workflows, query, attributedKey]);
+
+  async function bindToWorkflow(wf: WorkspaceWorkflowItem) {
+    const key = nativeWorkflowPrefKey(wf);
+    setSavingKey(key);
+    setError('');
+    try {
+      const shouldSetCover = Boolean(asset && setCoverIfEmpty && !wf.cover_asset_id);
+      const res = await bindNativeWorkflowApi({
+        canvas_path: wf.path,
+        api_workflow: apiGraph,
+        cover_asset_id: shouldSetCover && asset ? nativeCoverAssetId(asset.id) : undefined,
+        set_cover_if_empty: shouldSetCover,
+      });
+      clearCachedWorkspaceOverview();
+      const coverNote = res.cover_assigned ? '，并已将该图设为封面' : '';
+      onBound(`已将 API 工作流绑定到「${nativeWorkflowTitle(wf)}」（${res.bound_api_path}）${coverNote}`);
+    } catch (cause) {
+      setError(apiMessage(cause));
+    } finally {
+      setSavingKey('');
+    }
+  }
+
+  return (
+    <div className={styles.dialogBackdrop} role="presentation" onClick={onClose}>
+      <section
+        className={orgStyles.subDialog}
+        style={{ maxWidth: 600 }}
+        role="dialog"
+        aria-modal="true"
+        aria-label="绑定 API 至已有原生工作流"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className={orgStyles.pickerHead}>
+          <div className={orgStyles.pickerHeadTitle}>
+            <Link2 size={16} aria-hidden />
+            <h2>绑定 API 至已有工作流</h2>
+          </div>
+          <button type="button" className="iconButton" aria-label="关闭" onClick={onClose}>
+            <X size={16} aria-hidden />
+          </button>
         </div>
 
-        <div className="actions" style={{ justifyContent: 'flex-end', flexShrink: 0 }}>
-          <button type="button" className="button secondary" disabled={busy} onClick={onClose}>
-            关闭
-          </button>
-          {tab === 'upload' && parsedApi && (
-            <button
-              type="button"
-              className="button"
-              disabled={busy || !canWriteDriveOrOnline}
-              onClick={() => void handleBindUploaded()}
-            >
-              {busy ? <><Loader2 size={14} className={styles.spin} aria-hidden />保存中…</> : '保存并绑定 API'}
+        <div className={orgStyles.coverPreviewRow}>
+          {asset ? (
+            <div className={orgStyles.coverBox}>
+              <img src={asset.thumbnail_url || asset.content_url} alt="" />
+            </div>
+          ) : null}
+          <div style={{ minWidth: 0, display: 'grid', gap: 4 }}>
+            <strong style={{ fontSize: '0.86rem', display: 'block', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+              {asset?.filename || label}
+            </strong>
+            <div className={orgStyles.wfMetaLine}>
+              <span className={orgStyles.miniBadge} data-tone="active">API Prompt · {nodeCount} 节点</span>
+              {asset?.workflow_title && (
+                <span className={orgStyles.miniBadge}>来源：{asset.workflow_title}</span>
+              )}
+            </div>
+            <span className="muted small">点击下方任意画布工作流即可将其绑定为该工作流的可执行 API。</span>
+          </div>
+        </div>
+
+        {asset && (
+          <label className={orgStyles.coverCheckboxRow}>
+            <input
+              type="checkbox"
+              checked={setCoverIfEmpty}
+              onChange={(e) => setSetCoverIfEmpty(e.target.checked)}
+            />
+            若目标工作流暂无封面，同时将此图设为封面
+          </label>
+        )}
+
+        <div className={orgStyles.searchWrap} style={{ flex: 'none' }}>
+          <Search size={14} className={orgStyles.searchIcon} aria-hidden />
+          <input
+            type="text"
+            className={orgStyles.searchInput}
+            placeholder="搜索画布工作流名称、路径或分类…"
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+          />
+          {query && (
+            <button type="button" className={orgStyles.searchClear} aria-label="清空" onClick={() => setQuery('')}>
+              <X size={13} aria-hidden />
             </button>
           )}
-          {tab === 'existing' && (
-            <button
-              type="button"
-              className="button"
-              disabled={busy || !selectedWarmupPath}
-              onClick={() => void handleBindExisting()}
-            >
-              {busy ? <><Loader2 size={14} className={styles.spin} aria-hidden />绑定中…</> : '确认绑定'}
-            </button>
+        </div>
+
+        {error && <p className="status error" role="alert" style={{ margin: 0 }}>{error}</p>}
+
+        <div className={orgStyles.listStack} style={{ maxHeight: 320, overflowY: 'auto' }}>
+          {filtered.length === 0 ? (
+            <p className="muted small">没有找到可绑定的画布工作流。</p>
+          ) : (
+            filtered.map((wf) => {
+              const key = nativeWorkflowPrefKey(wf);
+              const title = nativeWorkflowTitle(wf);
+              const isAttributedSource = Boolean(attributedKey && key === attributedKey);
+              const coverUrl = wf.cover_asset_id && !brokenIds.has(wf.cover_asset_id)
+                ? nativeWorkflowCoverUrl(wf.cover_asset_id, true)
+                : null;
+              return (
+                <button
+                  key={`${wf.source}:${wf.path}`}
+                  type="button"
+                  className={orgStyles.wfTile}
+                  style={{ textAlign: 'left', cursor: 'pointer' }}
+                  data-on={isAttributedSource}
+                  disabled={Boolean(savingKey)}
+                  onClick={() => void bindToWorkflow(wf)}
+                >
+                  <div className={orgStyles.wfTileRow} style={{ alignItems: 'center' }}>
+                    <div className={`${orgStyles.coverBox} ${orgStyles.coverBoxSm}`}>
+                      {coverUrl ? (
+                        <img
+                          src={coverUrl}
+                          alt=""
+                          onError={() => {
+                            if (wf.cover_asset_id) {
+                              setBrokenIds((prev) => new Set(prev).add(wf.cover_asset_id!));
+                            }
+                          }}
+                        />
+                      ) : (
+                        <div className={orgStyles.coverFallback} data-tone={nativeCoverTone(wf.category, wf.path)}>
+                          {nativeCoverInitial(title, wf.category)}
+                        </div>
+                      )}
+                    </div>
+                    <div className={orgStyles.wfInfo}>
+                      <div className={orgStyles.wfTitleRow}>
+                        <span className={orgStyles.wfTitle}>{title}</span>
+                      </div>
+                      <span className={orgStyles.wfKeyLine}>{wf.path}</span>
+                      <div className={orgStyles.wfMetaLine}>
+                        {isAttributedSource && (
+                          <span className={orgStyles.miniBadge} data-tone="active">
+                            <Sparkles size={10} aria-hidden />来源工作流 · 推荐
+                          </span>
+                        )}
+                        {wf.bound_api_exists ? (
+                          <span className={orgStyles.miniBadge}>已有 API · 点击覆盖</span>
+                        ) : (
+                          <span className={orgStyles.miniBadge}>仅画布</span>
+                        )}
+                        {wf.bound_api_stale && (
+                          <span
+                            className={orgStyles.miniBadge}
+                            style={{ borderColor: 'var(--warn, #d97706)', color: 'var(--warn, #d97706)' }}
+                          >
+                            <AlertTriangle size={10} aria-hidden />API 可能过期
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                    {savingKey === key ? (
+                      <Loader2 size={14} className={styles.spin} aria-hidden />
+                    ) : (
+                      <span className={orgStyles.miniBadge} data-tone={isAttributedSource ? 'active' : undefined}>
+                        绑定
+                      </span>
+                    )}
+                  </div>
+                </button>
+              );
+            })
           )}
         </div>
       </section>

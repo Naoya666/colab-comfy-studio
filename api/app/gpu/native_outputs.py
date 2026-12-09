@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import hashlib
 import io
+import json
 import logging
+import math
 import re
 import threading
 import time
@@ -2078,6 +2080,112 @@ def backfill_native_output_attributions(
         result["account_id"] = account_id
         result["account_alias"] = account_alias
         return result
+    finally:
+        if owns and storage._owns_client:
+            storage.client.close()
+
+
+def _sanitize_json_numbers(val: Any) -> Any:
+    if isinstance(val, float):
+        return val if math.isfinite(val) else None
+    if isinstance(val, dict):
+        return {k: _sanitize_json_numbers(v) for k, v in val.items()}
+    if isinstance(val, list):
+        return [_sanitize_json_numbers(v) for v in val]
+    return val
+
+
+def _parse_json_chunk(raw: Any) -> dict[str, Any] | None:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        parsed = json.loads(raw)
+    except Exception:
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    return _sanitize_json_numbers(parsed)
+
+
+def _is_valid_api_prompt_graph(obj: Any) -> bool:
+    if not isinstance(obj, dict) or not obj:
+        return False
+    if isinstance(obj.get("nodes"), list):
+        return False
+    node_hits = 0
+    for value in obj.values():
+        if isinstance(value, dict) and isinstance(value.get("class_type"), str) and value["class_type"].strip():
+            inputs = value.get("inputs")
+            if inputs is None or isinstance(inputs, dict):
+                node_hits += 1
+    return node_hits > 0
+
+
+def extract_native_output_workflow(
+    repo,
+    owner_id: str,
+    file_id: str,
+    *,
+    drive: DriveStorage | None = None,
+) -> dict[str, Any]:
+    """Extract embedded ComfyUI API prompt / UI workflow from a Drive PNG via fast HTTP Range reads."""
+    from . import native_output_attribution
+
+    item, storage, owns = resolve_output_item(repo, owner_id, file_id, drive=drive)
+    try:
+        mime = str(item.get("mime") or "")
+        filename = str(item.get("filename") or "")
+        if mime != "image/png" and not filename.lower().endswith(".png"):
+            raise APIError(
+                "UNSUPPORTED_MEDIA",
+                "仅支持从 PNG 原图提取 ComfyUI 工作流元数据",
+                422,
+            )
+        file_size = int(item.get("size") or 0)
+        try:
+            chunks = native_output_attribution.fetch_png_metadata_chunks_via_range(
+                storage,
+                file_id,
+                file_size=file_size,
+            )
+        except Exception as exc:
+            log.warning("Failed Range PNG metadata read for file_id=%s: %s", file_id, exc)
+            raise APIError("DRIVE_READ_FAILED", f"读取 PNG 元数据失败：{exc}", 502) from exc
+
+        if chunks:
+            try:
+                if native_output_attribution.needs_png_backfill(repo.store, owner_id, file_id):
+                    native_output_attribution.backfill_attribution_from_png_chunks(
+                        repo,
+                        owner_id,
+                        file_id,
+                        chunks,
+                        drive_account_id=item.get("account_id"),
+                    )
+            except Exception:
+                pass
+
+        raw_prompt = _parse_json_chunk(chunks.get("prompt"))
+        raw_workflow = _parse_json_chunk(chunks.get("workflow"))
+
+        api_graph = raw_prompt if _is_valid_api_prompt_graph(raw_prompt) else None
+        if api_graph is None and _is_valid_api_prompt_graph(raw_workflow):
+            api_graph = raw_workflow
+        ui_graph = raw_workflow if isinstance(raw_workflow, dict) and isinstance(raw_workflow.get("nodes"), list) else None
+
+        return {
+            "file_id": file_id,
+            "filename": filename,
+            "mime": mime or "image/png",
+            "workflow_key": item.get("workflow_key"),
+            "workflow_title": item.get("workflow_title"),
+            "has_api_graph": api_graph is not None,
+            "api_graph": api_graph,
+            "api_node_count": len(api_graph) if api_graph else 0,
+            "has_ui_graph": ui_graph is not None,
+            "ui_graph": ui_graph,
+            "ui_node_count": len(ui_graph.get("nodes") or []) if ui_graph else 0,
+        }
     finally:
         if owns and storage._owns_client:
             storage.client.close()

@@ -89,6 +89,7 @@ export function GalleryViewer({
   onReverseNativeOutput,
   onImportWorkflowBundle,
   onImportNativeWorkflow,
+  onBindNativeWorkflowApi,
   onInspectWorkflowModels,
   onDeleteNative,
 }: {
@@ -134,6 +135,11 @@ export function GalleryViewer({
   onReverseNativeOutput?: (asset: NativeOutputAsset) => Promise<void>;
   onImportWorkflowBundle?: (bundleJson: string) => Promise<void>;
   onImportNativeWorkflow?: (payload: PendingNativeWorkflowImport) => void;
+  onBindNativeWorkflowApi?: (payload: {
+    asset: NativeOutputAsset;
+    apiGraph: Record<string, unknown>;
+    label: string;
+  }) => void;
   onInspectWorkflowModels?: (handoff: PendingWorkflowDependencyInspect) => void;
   onDeleteNative?: (asset: NativeOutputAsset) => void;
 }) {
@@ -1218,6 +1224,7 @@ export function GalleryViewer({
         thumbUrl={isImage ? mediaSrc : undefined}
         canImportDraft={Boolean(extracted && (extracted.workflow || extracted.prompt) && (onImportNativeWorkflow || onImportWorkflowBundle))}
         importLabel="导入至原生工作流"
+        canBindToWorkflow={Boolean(item.kind === 'native' && extracted?.prompt && onBindNativeWorkflowApi)}
         draftUnavailableReason={
           extracted && !extracted.workflow && !extracted.prompt
             ? '检测到 A1111 / Forge 参数图（不含 ComfyUI 节点图），仅供查看与复制提示词和生成参数。'
@@ -1226,6 +1233,15 @@ export function GalleryViewer({
         importing={importingDraft}
         onClose={() => setExtracted(null)}
         onImportDraft={(onImportNativeWorkflow || onImportWorkflowBundle) ? () => void importExtractedDraft() : undefined}
+        onBindToWorkflow={
+          item.kind === 'native' && extracted?.prompt && onBindNativeWorkflowApi
+            ? () => {
+                const promptGraph = extracted.prompt!;
+                setExtracted(null);
+                onBindNativeWorkflowApi({ asset: item.asset, apiGraph: promptGraph, label: title });
+              }
+            : undefined
+        }
         onInspectModels={onInspectWorkflowModels}
       />
 

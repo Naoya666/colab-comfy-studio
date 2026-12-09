@@ -67,6 +67,9 @@ export type BindNativeWorkflowApiRequest = {
   api_path?: string;
   warmup_path?: string;
   use_captured?: boolean;
+  source_asset_id?: string;
+  cover_asset_id?: string;
+  set_cover_if_empty?: boolean;
 };
 
 export type BindNativeWorkflowApiResponse = {
@@ -74,6 +77,22 @@ export type BindNativeWorkflowApiResponse = {
   bound_api_path: string;
   mode: 'online' | 'offline' | 'existing';
   bound_api_updated_at?: number | null;
+  cover_assigned?: boolean;
+  cover_asset_id?: string | null;
+};
+
+export type NativeOutputWorkflowResponse = {
+  file_id: string;
+  filename: string;
+  mime: string;
+  workflow_key?: string | null;
+  workflow_title?: string | null;
+  has_api_graph: boolean;
+  api_graph?: Record<string, unknown> | null;
+  api_node_count: number;
+  has_ui_graph: boolean;
+  ui_graph?: Record<string, unknown> | null;
+  ui_node_count: number;
 };
 
 export type UnbindNativeWorkflowApiResponse = {
@@ -248,6 +267,16 @@ export async function importNativeWorkflow(payload: NativeWorkflowImportRequest)
   });
   _memoryOverview = null;
   return res;
+}
+
+export async function getNativeOutputWorkflow(
+  fileId: string,
+  signal?: AbortSignal,
+): Promise<NativeOutputWorkflowResponse> {
+  return apiFetch<NativeOutputWorkflowResponse>(
+    `/api/gpu/native/outputs/${encodeURIComponent(fileId)}/workflow`,
+    { signal },
+  );
 }
 
 export async function bindNativeWorkflowApi(payload: BindNativeWorkflowApiRequest): Promise<BindNativeWorkflowApiResponse> {

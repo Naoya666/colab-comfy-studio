@@ -1006,3 +1006,141 @@ def test_recent_native_workflow_tracks_create_canvas_relay_and_ignores_png_backf
     assert recent_relay["workflow_key"] == "warmup:st_portrait.json"
     assert recent_relay["workflow_title"] == "酒馆人像"
     assert recent_relay["api_key_name"] == "SillyTavern"
+
+
+def test_extract_output_workflow_and_bind_from_history_asset_with_cover(env, monkeypatch):
+    client, repo, _ = env
+    png_with_api = _make_png_with_pre_idat_text(
+        {
+            "prompt": json.dumps(SAMPLE_API),
+            "workflow": json.dumps(SAMPLE_CANVAS),
+        }
+    )
+    png_no_prompt = _make_png_with_pre_idat_text({"Comment": "plain image"})
+
+    fake_files = {
+        "fid-hist-api": (
+            {
+                "id": "fid-hist-api",
+                "filename": "hist_api_01.png",
+                "mime": "image/png",
+                "size": len(png_with_api),
+                "account_id": "acc-1",
+                "workflow_key": "comfy:portrait.json",
+                "workflow_title": "人像精修",
+            },
+            png_with_api,
+        ),
+        "fid-hist-empty": (
+            {
+                "id": "fid-hist-empty",
+                "filename": "hist_plain.png",
+                "mime": "image/png",
+                "size": len(png_no_prompt),
+                "account_id": "acc-1",
+            },
+            png_no_prompt,
+        ),
+        "fid-hist-jpg": (
+            {
+                "id": "fid-hist-jpg",
+                "filename": "photo.jpg",
+                "mime": "image/jpeg",
+                "size": 1024,
+                "account_id": "acc-1",
+            },
+            b"\xff\xd8\xff",
+        ),
+    }
+
+    class _FakeGoogle:
+        def access_token(self, scope: str) -> str:
+            return "fake-token"
+
+    def _range_transport(req: httpx.Request) -> httpx.Response:
+        for fid, (_, content) in fake_files.items():
+            if f"/files/{fid}" in str(req.url):
+                rng = req.headers.get("Range")
+                if rng and rng.startswith("bytes="):
+                    start_s, end_s = rng[len("bytes=") :].split("-", 1)
+                    start = int(start_s)
+                    end = min(int(end_s), len(content) - 1)
+                    return httpx.Response(206, content=content[start : end + 1])
+                return httpx.Response(200, content=content)
+        return httpx.Response(404)
+
+    class _FakeStorage:
+        base_url = "https://drive.example.test/v3"
+        google = _FakeGoogle()
+        _owns_client = False
+        client = httpx.Client(transport=httpx.MockTransport(_range_transport))
+
+    monkeypatch.setattr(
+        native_outputs,
+        "resolve_output_item",
+        lambda repo_arg, owner_id, fid, drive=None: (fake_files[fid][0], _FakeStorage(), False),
+    )
+
+    # 1. GET /api/gpu/native/outputs/{file_id}/workflow extracts both API & UI graphs via Range read
+    r1 = client.get("/api/gpu/native/outputs/fid-hist-api/workflow", headers=ADMIN)
+    assert r1.status_code == 200, r1.text
+    d1 = r1.json()["data"]
+    assert d1["has_api_graph"] is True
+    assert d1["api_node_count"] == len(SAMPLE_API)
+    assert d1["api_graph"]["1"]["inputs"]["ckpt_name"] == "model.safetensors"
+    assert d1["has_ui_graph"] is True
+
+    # 2. Plain PNG without prompt returns has_api_graph=False cleanly
+    r2 = client.get("/api/gpu/native/outputs/fid-hist-empty/workflow", headers=ADMIN)
+    assert r2.status_code == 200
+    assert r2.json()["data"]["has_api_graph"] is False
+
+    # 3. Non-PNG returns 422
+    r3 = client.get("/api/gpu/native/outputs/fid-hist-jpg/workflow", headers=ADMIN)
+    assert r3.status_code == 422
+
+    # 4. Bind API directly from source_asset_id with set_cover_if_empty=True -> assigns empty cover
+    b1 = client.post(
+        "/api/gpu/native/workflows/bind-api",
+        headers=ADMIN,
+        json={
+            "canvas_path": "portrait.json",
+            "source_asset_id": "fid-hist-api",
+            "set_cover_if_empty": True,
+        },
+    )
+    assert b1.status_code == 200, b1.text
+    bd1 = b1.json()["data"]
+    assert bd1["bound_api_path"] == "portrait.json"
+    assert bd1["cover_assigned"] is True
+    assert bd1["cover_asset_id"] == "native:fid-hist-api"
+    cached = native_workflow_prefs.get_cached_api_doc(repo, "owner", "portrait.json", drive_account_id="acc-1")
+    assert cached is not None
+    assert cached["api_graph"]["1"]["inputs"]["ckpt_name"] == "model.safetensors"
+
+    # 5. Re-binding with another cover_asset_id and set_cover_if_empty=True must NOT overwrite existing cover
+    b2 = client.post(
+        "/api/gpu/native/workflows/bind-api",
+        headers=ADMIN,
+        json={
+            "canvas_path": "portrait.json",
+            "api_workflow": SAMPLE_API,
+            "cover_asset_id": "native:fid-another",
+            "set_cover_if_empty": True,
+        },
+    )
+    assert b2.status_code == 200, b2.text
+    bd2 = b2.json()["data"]
+    assert bd2["cover_assigned"] is False
+    assert bd2["cover_asset_id"] == "native:fid-hist-api"
+
+    # 6. Trying to bind from a PNG without API prompt returns 422
+    b3 = client.post(
+        "/api/gpu/native/workflows/bind-api",
+        headers=ADMIN,
+        json={
+            "canvas_path": "portrait.json",
+            "source_asset_id": "fid-hist-empty",
+        },
+    )
+    assert b3.status_code == 422

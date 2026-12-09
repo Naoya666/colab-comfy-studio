@@ -1,22 +1,15 @@
 import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
-  Archive,
-  ArchiveRestore,
+  ChevronLeft,
+  ChevronRight,
   Cloud,
-  Download,
-  ExternalLink,
-  Eye,
-  EyeOff,
-  FileSearch,
   FolderOpen,
   LayoutGrid,
   Link2,
   List,
   Loader2,
   MoreHorizontal,
-  Network,
-  Pencil,
   Puzzle,
   RefreshCw,
   Search,
@@ -24,7 +17,6 @@ import {
   Sparkles,
   Star,
   Tag,
-  Trash2,
   Upload,
   X,
 } from 'lucide-react';
@@ -35,7 +27,6 @@ import {
   type WorkflowSortMode,
 } from '../lib/native-model-prep';
 import type { WorkspaceOverview, WorkspaceWorkflowItem } from '../lib/native-workspace';
-import { formatWorkspaceBytes } from '../lib/native-workspace';
 import type { PendingWorkflowDependencyInspect } from '../lib/model-library';
 import {
   exportNativeWorkflowTavern,
@@ -56,10 +47,12 @@ import {
 import { ConfirmDialog, type ToastItem } from '../components/Feedback';
 import { NativePresetLibraryModal } from '../components/NativePresetLibraryModal';
 import {
-  NativeWorkflowApiBindModal,
+  NativeWorkflowDetailDrawer,
+  type WorkflowDetailDrawerTab,
+} from '../components/NativeWorkflowDetailDrawer';
+import {
   NativeWorkflowCategoryModal,
   NativeWorkflowImportModal,
-  NativeWorkflowMetadataModal,
 } from '../components/NativeWorkflowModals';
 import type { WorkflowGraphPreviewData } from '../components/WorkflowGraphPreview';
 import orgStyles from '../components/WorkflowOrganizer.module.css';
@@ -73,14 +66,46 @@ type BucketFilter = 'active' | 'archived' | 'hidden';
 type CapabilityFilter = 'all' | 'runnable' | 'canvas_only' | 'pure_api';
 type ViewMode = 'grid' | 'list';
 
-function formatModifiedAt(ts?: number | null): string {
-  if (typeof ts !== 'number' || !Number.isFinite(ts) || ts <= 0) return '';
-  const d = new Date(ts * 1000);
-  if (Number.isNaN(d.getTime())) return '';
-  const yyyy = d.getFullYear();
-  const mm = String(d.getMonth() + 1).padStart(2, '0');
-  const dd = String(d.getDate()).padStart(2, '0');
-  return `${yyyy}-${mm}-${dd}`;
+const PAGE_SIZE_STORAGE_KEY = 'studio-native-workflow-page-size-v1';
+const VIEW_MODE_STORAGE_KEY = 'studio-native-workflow-view-mode-v1';
+const PAGE_SIZE_OPTIONS = [12, 20, 36, 48] as const;
+
+function readStoredViewMode(): ViewMode {
+  if (typeof window === 'undefined' || typeof window.localStorage === 'undefined') return 'grid';
+  try {
+    const val = window.localStorage.getItem(VIEW_MODE_STORAGE_KEY);
+    return val === 'list' ? 'list' : 'grid';
+  } catch {
+    return 'grid';
+  }
+}
+
+function readStoredPageSize(viewMode: ViewMode): number {
+  if (typeof window !== 'undefined' && typeof window.localStorage !== 'undefined') {
+    try {
+      const raw = Number(window.localStorage.getItem(PAGE_SIZE_STORAGE_KEY));
+      if (PAGE_SIZE_OPTIONS.includes(raw as (typeof PAGE_SIZE_OPTIONS)[number])) {
+        return raw;
+      }
+    } catch {
+      /* ignore */
+    }
+  }
+  return viewMode === 'list' ? 20 : 12;
+}
+
+function buildPageNumbers(current: number, total: number): Array<number | 'ellipsis'> {
+  if (total <= 7) {
+    return Array.from({ length: total }, (_, idx) => idx + 1);
+  }
+  const pages: Array<number | 'ellipsis'> = [1];
+  const start = Math.max(2, current - 1);
+  const end = Math.min(total - 1, current + 1);
+  if (start > 2) pages.push('ellipsis');
+  for (let p = start; p <= end; p += 1) pages.push(p);
+  if (end < total - 1) pages.push('ellipsis');
+  pages.push(total);
+  return pages;
 }
 
 export function NativeWorkflowManagerPage({
@@ -115,11 +140,13 @@ export function NativeWorkflowManagerPage({
   const [categoryFilter, setCategoryFilter] = useState<WorkflowFilterCategory>('__all__');
   const [query, setQuery] = useState('');
   const [sortMode, setSortMode] = useState<WorkflowSortMode>('recent_prep');
-  const [viewMode, setViewMode] = useState<ViewMode>('grid');
-  const [expandedId, setExpandedId] = useState<string | null>(null);
+  const [viewMode, setViewMode] = useState<ViewMode>(() => readStoredViewMode());
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState<number>(() => readStoredPageSize(readStoredViewMode()));
+  const pageSizeTouchedRef = useRef(false);
+  const listTopRef = useRef<HTMLDivElement | null>(null);
 
-  const [editingWorkflow, setEditingWorkflow] = useState<WorkspaceWorkflowItem | null>(null);
-  const [bindingWorkflow, setBindingWorkflow] = useState<WorkspaceWorkflowItem | null>(null);
+  const [drawerTarget, setDrawerTarget] = useState<{ id: string; tab: WorkflowDetailDrawerTab } | null>(null);
   const [showCategoryModal, setShowCategoryModal] = useState(false);
   const [showImportModal, setShowImportModal] = useState(false);
   const [showPresetLibrary, setShowPresetLibrary] = useState(false);
@@ -318,6 +345,64 @@ export function NativeWorkflowManagerPage({
     return sorted;
   }, [bucketItems, capFilter, categoryFilter, query, sortMode]);
 
+  const allWorkflowsById = useMemo(() => {
+    const map = new Map<string, WorkspaceWorkflowItem>();
+    for (const item of [...activeItems, ...standaloneWarmups, ...archivedItems]) {
+      map.set(item.id, item);
+    }
+    return map;
+  }, [activeItems, standaloneWarmups, archivedItems]);
+
+  const activeDrawerWorkflow = drawerTarget ? (allWorkflowsById.get(drawerTarget.id) || null) : null;
+
+  const totalPages = Math.max(1, Math.ceil(filteredItems.length / pageSize));
+  const safePage = Math.min(page, totalPages);
+  const pageStartIdx = (safePage - 1) * pageSize;
+  const pagedItems = useMemo(
+    () => filteredItems.slice(pageStartIdx, pageStartIdx + pageSize),
+    [filteredItems, pageStartIdx, pageSize],
+  );
+  const pageNumbers = useMemo(() => buildPageNumbers(safePage, totalPages), [safePage, totalPages]);
+
+  useEffect(() => {
+    setPage(1);
+  }, [bucket, capFilter, categoryFilter, query, sortMode, pageSize]);
+
+  useEffect(() => {
+    if (page > totalPages) {
+      setPage(totalPages);
+    }
+  }, [page, totalPages]);
+
+  function handleChangeViewMode(next: ViewMode) {
+    setViewMode(next);
+    try {
+      window.localStorage.setItem(VIEW_MODE_STORAGE_KEY, next);
+    } catch {
+      /* ignore */
+    }
+    if (!pageSizeTouchedRef.current) {
+      setPageSize(next === 'list' ? 20 : 12);
+    }
+  }
+
+  function handleChangePageSize(next: number) {
+    pageSizeTouchedRef.current = true;
+    setPageSize(next);
+    try {
+      window.localStorage.setItem(PAGE_SIZE_STORAGE_KEY, String(next));
+    } catch {
+      /* ignore */
+    }
+  }
+
+  function handleGoToPage(nextPage: number) {
+    const clamped = Math.max(1, Math.min(totalPages, nextPage));
+    if (clamped === safePage) return;
+    setPage(clamped);
+    listTopRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  }
+
   async function toggleFavorite(wf: WorkspaceWorkflowItem) {
     const key = nativeWorkflowPrefKey(wf);
     setBusyKey(`fav:${key}`);
@@ -424,7 +509,7 @@ export function NativeWorkflowManagerPage({
       await loadOverview(true);
       const verb = action === 'archive' ? '已归档' : action === 'restore' ? '已恢复至活跃画布' : '已移至 Drive 回收站';
       onToast(`${verb}「${nativeWorkflowTitle(wf)}」`, 'success');
-      if (expandedId === wf.id) setExpandedId(null);
+      if (drawerTarget?.id === wf.id) setDrawerTarget(null);
     } catch (cause) {
       onToast(apiMessage(cause), 'error');
     } finally {
@@ -483,27 +568,33 @@ export function NativeWorkflowManagerPage({
       : null;
     const tone = nativeCoverTone(wf.category, wf.path);
     const initial = nativeCoverInitial(title, wf.category);
-    const isExpanded = expandedId === wf.id;
+    const isSelected = drawerTarget?.id === wf.id;
     const prefKey = nativeWorkflowPrefKey(wf);
     const isRowBusy = busyKey === `fav:${prefKey}` || busyKey === `hide:${prefKey}` || busyKey === `act:${wf.id}`;
-    const canDriveMutate = adminRole && offlineWritable && wf.source !== 'studio_db' && !wf.readonly;
-    const lockHint = !adminRole
-      ? '仅管理员可执行文件归档与回收操作'
-      : (overview?.lock_reason || '原生实例运行中，文件归档/删除已锁定以防并发冲突');
+    const isRunnable = wf.source === 'warmup' || Boolean(wf.bound_api_exists) || Boolean(wf.api_runnable);
+    const canBind = wf.source === 'comfy' && adminRole;
 
     return (
       <article
         key={wf.id}
         className={orgStyles.wfTile}
-        data-on={isExpanded}
+        data-on={isSelected}
         data-hidden={Boolean(wf.hidden)}
       >
         <div className={orgStyles.wfTileRow}>
-          <button
-            type="button"
+          <div
+            role="button"
+            tabIndex={0}
             className={orgStyles.wfSelectBtn}
-            aria-expanded={isExpanded}
-            onClick={() => setExpandedId(isExpanded ? null : wf.id)}
+            aria-label={`打开工作流「${title}」详情与管理`}
+            onClick={() => setDrawerTarget({ id: wf.id, tab: 'overview' })}
+            onKeyDown={(e) => {
+              if (e.target !== e.currentTarget) return;
+              if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault();
+                setDrawerTarget({ id: wf.id, tab: 'overview' });
+              }
+            }}
           >
             <div className={`${orgStyles.coverBox} ${viewMode === 'list' ? orgStyles.coverBoxSm : ''}`}>
               {coverUrl ? (
@@ -537,33 +628,73 @@ export function NativeWorkflowManagerPage({
                 {wf.category && (
                   <span className={orgStyles.miniBadge} data-tone="active">{wf.category}</span>
                 )}
-                {wf.source === 'warmup' ? (
+
+                {/* Direct high-frequency surface CTA */}
+                {isRunnable && onOpenInCreate && (wf.source === 'warmup' || wf.source === 'comfy') && (
+                  <button
+                    type="button"
+                    className={orgStyles.wfCardQuickCta}
+                    data-tone="solid"
+                    title="直接在创作页使用此工作流出图"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onOpenInCreate({ source: wf.source as 'comfy' | 'warmup', path: wf.path });
+                    }}
+                  >
+                    <Sparkles size={10} aria-hidden />去创作
+                  </button>
+                )}
+
+                {canBind && !wf.bound_api_exists ? (
+                  <button
+                    type="button"
+                    className={orgStyles.wfCardQuickCta}
+                    title="为此画布工作流绑定可执行 API（支持直接从历史出图 PNG 提取）"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setDrawerTarget({ id: wf.id, tab: 'api' });
+                    }}
+                  >
+                    <Link2 size={10} aria-hidden />去绑定 API
+                  </button>
+                ) : wf.source === 'warmup' ? (
                   <span className={orgStyles.miniBadge} data-tone="active">纯 API</span>
                 ) : wf.bound_api_exists ? (
-                  <span className={orgStyles.miniBadge} data-tone="active" title={`已绑定 API：warmup/${wf.bound_api_path}`}>
+                  <span className={orgStyles.miniBadge} title={`已绑定 API：warmup/${wf.bound_api_path}`}>
                     <Link2 size={10} aria-hidden />API 已就绪
                   </span>
                 ) : wf.source === 'comfy' ? (
                   <span className={orgStyles.miniBadge}>仅画布</span>
                 ) : null}
-                {wf.bound_api_stale && (
-                  <span
-                    className={orgStyles.miniBadge}
-                    style={{ borderColor: 'var(--warn, #d97706)', color: 'var(--warn, #d97706)' }}
-                    title="画布修改时间或模型配方已变化，建议重新绑定 API"
+
+                {canBind && wf.bound_api_stale && (
+                  <button
+                    type="button"
+                    className={orgStyles.wfCardQuickCta}
+                    data-tone="warn"
+                    title="画布修改时间或模型配方已变化，点击重新绑定 API"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setDrawerTarget({ id: wf.id, tab: 'api' });
+                    }}
                   >
                     <AlertTriangle size={10} aria-hidden />API 可能过期
-                  </span>
+                  </button>
                 )}
-                {wf.canvas_captured_api_available && (
-                  <span
-                    className={orgStyles.miniBadge}
-                    style={{ borderColor: 'var(--accent, #2563eb)', color: 'var(--accent, #2563eb)' }}
-                    title="原生 ComfyUI 画布最近运行已捕获 API，可点击「绑定 API」一键同步"
+                {canBind && wf.canvas_captured_api_available && (
+                  <button
+                    type="button"
+                    className={orgStyles.wfCardQuickCta}
+                    title="原生 ComfyUI 画布最近运行已捕获 API，点击一键同步"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setDrawerTarget({ id: wf.id, tab: 'api' });
+                    }}
                   >
-                    <Sparkles size={10} aria-hidden />有画布新运行
-                  </span>
+                    <Sparkles size={10} aria-hidden />同步新 API
+                  </button>
                 )}
+
                 {wf.source === 'archived' && (
                   <span className={orgStyles.miniBadge} data-tone="hidden">已归档</span>
                 )}
@@ -606,7 +737,7 @@ export function NativeWorkflowManagerPage({
                 )}
               </div>
             </div>
-          </button>
+          </div>
 
           <div className={`${orgStyles.wfTileActions} ${viewMode === 'list' ? orgStyles.wfTileActionsRow : ''}`}>
             <button
@@ -623,180 +754,14 @@ export function NativeWorkflowManagerPage({
             <button
               type="button"
               className={orgStyles.iconBtn}
-              title="编辑信息与封面"
-              aria-label="编辑信息与封面"
-              disabled={isRowBusy}
-              onClick={() => setEditingWorkflow(wf)}
+              title="查看详情与管理"
+              aria-label="查看详情与管理"
+              onClick={() => setDrawerTarget({ id: wf.id, tab: 'overview' })}
             >
-              <Pencil size={14} aria-hidden />
+              <ChevronRight size={16} aria-hidden />
             </button>
-            {wf.source !== 'archived' && (
-              <button
-                type="button"
-                className={orgStyles.iconBtn}
-                title={wf.hidden ? '恢复显示' : '隐藏此工作流'}
-                aria-label={wf.hidden ? '恢复显示' : '隐藏此工作流'}
-                disabled={isRowBusy}
-                onClick={() => void toggleHidden(wf)}
-              >
-                {wf.hidden ? <Eye size={14} aria-hidden /> : <EyeOff size={14} aria-hidden />}
-              </button>
-            )}
           </div>
         </div>
-
-        {isExpanded && (
-          <div className={orgStyles.detailBox}>
-            {wf.description && <p className={orgStyles.detailDesc}>{wf.description}</p>}
-
-            {wf.llm_prompt_notes && (
-              <div>
-                <strong style={{ fontSize: '0.73rem', color: 'var(--text-2)' }}>AI 提示词写作笔记：</strong>
-                <p className={orgStyles.detailDesc} style={{ marginTop: 2 }}>{wf.llm_prompt_notes}</p>
-              </div>
-            )}
-
-            <div className={orgStyles.wfMetaLine}>
-              <span className="muted small">文件大小：{formatWorkspaceBytes(wf.size_bytes)}</span>
-              {wf.modified_at ? <span className="muted small">· 修改于 {formatModifiedAt(wf.modified_at)}</span> : null}
-              {wf.bound_api_path ? (
-                <span className="muted small">· 绑定 API：<code>warmup/{wf.bound_api_path}</code></span>
-              ) : null}
-            </div>
-
-            {wf.plugins.length > 0 && (
-              <div className={orgStyles.wfMetaLine}>
-                <span className="muted small">依赖插件：</span>
-                {wf.plugins.map((plugin) => (
-                  <span key={plugin} className={orgStyles.miniBadge}>{plugin}</span>
-                ))}
-              </div>
-            )}
-
-            {wf.unresolved_nodes.length > 0 && (
-              <div className={orgStyles.wfMetaLine}>
-                <span className="muted small" style={{ color: 'var(--warn, #d97706)' }}>未识别节点：</span>
-                {wf.unresolved_nodes.slice(0, 8).map((u) => (
-                  <span key={u.type} className={orgStyles.miniBadge}>{u.type}</span>
-                ))}
-                {wf.unresolved_nodes.length > 8 && (
-                  <span className="muted small">等 {wf.unresolved_nodes.length} 个</span>
-                )}
-              </div>
-            )}
-
-            <div className="actions" style={{ gap: 6, flexWrap: 'wrap', paddingTop: 2 }}>
-              {onOpenInCreate && (wf.source === 'warmup' || wf.source === 'comfy') && (
-                <button
-                  type="button"
-                  className={wf.source === 'warmup' || wf.bound_api_exists ? 'button small' : 'button secondary small'}
-                  onClick={() => onOpenInCreate({ source: wf.source as 'comfy' | 'warmup', path: wf.path })}
-                >
-                  <Sparkles size={13} aria-hidden />在创作页打开
-                </button>
-              )}
-              {wf.source === 'comfy' && adminRole && (
-                <button
-                  type="button"
-                  className={wf.canvas_captured_api_available || wf.bound_api_stale || !wf.bound_api_exists ? 'button small' : 'button secondary small'}
-                  onClick={() => setBindingWorkflow(wf)}
-                >
-                  <Link2 size={13} aria-hidden />
-                  {wf.bound_api_exists
-                    ? (wf.canvas_captured_api_available ? '同步新 API' : '管理 API')
-                    : '绑定 API'}
-                </button>
-              )}
-              {(wf.source === 'warmup' || wf.bound_api_exists) && (
-                <button
-                  type="button"
-                  className="button secondary small"
-                  disabled={exportingTavernId === wf.id}
-                  onClick={() => void handleExportTavern(wf)}
-                >
-                  {exportingTavernId === wf.id
-                    ? <><Loader2 size={13} className={styles.spin} aria-hidden />生成中…</>
-                    : <><Download size={13} aria-hidden />导出酒馆模板</>}
-                </button>
-              )}
-              <button
-                type="button"
-                className="button secondary small"
-                onClick={() => setPreviewTarget(wf)}
-              >
-                <Network size={13} aria-hidden />查看节点图
-              </button>
-              <button
-                type="button"
-                className="button secondary small"
-                disabled={inspectingId === wf.id}
-                onClick={() => void handleInspectModels(wf)}
-              >
-                {inspectingId === wf.id
-                  ? <><Loader2 size={13} className={styles.spin} aria-hidden />读取中…</>
-                  : <><FileSearch size={13} aria-hidden />检测缺失模型</>}
-              </button>
-              <button
-                type="button"
-                className="button secondary small"
-                disabled={exportingId === wf.id}
-                onClick={() => void handleExportJson(wf)}
-              >
-                {exportingId === wf.id
-                  ? <><Loader2 size={13} className={styles.spin} aria-hidden />导出中…</>
-                  : <><Download size={13} aria-hidden />导出 JSON</>}
-              </button>
-              <button
-                type="button"
-                className="button secondary small"
-                onClick={() => setEditingWorkflow(wf)}
-              >
-                <Pencil size={13} aria-hidden />编辑信息/封面
-              </button>
-              <button
-                type="button"
-                className="button ghost small"
-                onClick={onOpenNative}
-              >
-                <ExternalLink size={13} aria-hidden />打开原生 ComfyUI
-              </button>
-
-              {wf.source === 'comfy' && (
-                <button
-                  type="button"
-                  className="button secondary small"
-                  disabled={!canDriveMutate || isRowBusy}
-                  title={canDriveMutate ? '移入归档目录（保留文件，开机不自动加载）' : lockHint}
-                  onClick={() => void handleWorkspaceAction(wf, 'archive')}
-                >
-                  <Archive size={13} aria-hidden />归档
-                </button>
-              )}
-              {wf.source === 'archived' && (
-                <button
-                  type="button"
-                  className="button secondary small"
-                  disabled={!canDriveMutate || isRowBusy}
-                  title={canDriveMutate ? '恢复至 ComfyUI 活跃画布目录' : lockHint}
-                  onClick={() => void handleWorkspaceAction(wf, 'restore')}
-                >
-                  <ArchiveRestore size={13} aria-hidden />恢复至活跃
-                </button>
-              )}
-              {(wf.source === 'comfy' || wf.source === 'archived' || wf.source === 'warmup') && (
-                <button
-                  type="button"
-                  className="button danger small"
-                  disabled={!canDriveMutate || isRowBusy}
-                  title={canDriveMutate ? '移入 Google Drive 回收站' : lockHint}
-                  onClick={() => setConfirmTrash(wf)}
-                >
-                  <Trash2 size={13} aria-hidden />移至回收站
-                </button>
-              )}
-            </div>
-          </div>
-        )}
       </article>
     );
   }
@@ -1076,14 +1041,14 @@ export function NativeWorkflowManagerPage({
                     <button
                       type="button"
                       data-active={viewMode === 'grid'}
-                      onClick={() => setViewMode('grid')}
+                      onClick={() => handleChangeViewMode('grid')}
                     >
                       <LayoutGrid size={13} aria-hidden />卡片
                     </button>
                     <button
                       type="button"
                       data-active={viewMode === 'list'}
-                      onClick={() => setViewMode('list')}
+                      onClick={() => handleChangeViewMode('list')}
                     >
                       <List size={13} aria-hidden />列表
                     </button>
@@ -1169,22 +1134,114 @@ export function NativeWorkflowManagerPage({
             )}
           </div>
         ) : (
-          <div
-            className={viewMode === 'grid' ? orgStyles.cardGrid : orgStyles.listStack}
-            style={{ marginTop: 12 }}
-          >
-            {filteredItems.map(renderWorkflowCard)}
-          </div>
+          <>
+            <div ref={listTopRef} />
+            <div
+              className={viewMode === 'grid' ? orgStyles.cardGrid : orgStyles.listStack}
+              style={{ marginTop: 12 }}
+            >
+              {pagedItems.map(renderWorkflowCard)}
+            </div>
+
+            {(filteredItems.length > PAGE_SIZE_OPTIONS[0] || totalPages > 1) && (
+              <nav className={orgStyles.paginationBar} aria-label="工作流分页导航">
+                <div className={orgStyles.paginationInfo}>
+                  <span>
+                    共 {filteredItems.length} 个 · 显示 {pageStartIdx + 1}–{Math.min(pageStartIdx + pageSize, filteredItems.length)}
+                  </span>
+                  <select
+                    aria-label="每页显示条数"
+                    className={orgStyles.paginationSizeSelect}
+                    value={pageSize}
+                    onChange={(e) => handleChangePageSize(Number(e.target.value))}
+                  >
+                    {PAGE_SIZE_OPTIONS.map((size) => (
+                      <option key={size} value={size}>每页 {size} 条</option>
+                    ))}
+                  </select>
+                </div>
+
+                {totalPages > 1 && (
+                  <div className={orgStyles.paginationControls}>
+                    <button
+                      type="button"
+                      className={orgStyles.paginationPageBtn}
+                      disabled={safePage <= 1}
+                      aria-label="上一页"
+                      onClick={() => handleGoToPage(safePage - 1)}
+                    >
+                      <ChevronLeft size={14} aria-hidden />
+                      上一页
+                    </button>
+                    {pageNumbers.map((entry, idx) =>
+                      entry === 'ellipsis' ? (
+                        <span key={`e-${idx}`} className={orgStyles.paginationEllipsis} aria-hidden>…</span>
+                      ) : (
+                        <button
+                          key={entry}
+                          type="button"
+                          className={orgStyles.paginationPageBtn}
+                          data-active={entry === safePage}
+                          aria-current={entry === safePage ? 'page' : undefined}
+                          onClick={() => handleGoToPage(entry)}
+                        >
+                          {entry}
+                        </button>
+                      ),
+                    )}
+                    <button
+                      type="button"
+                      className={orgStyles.paginationPageBtn}
+                      disabled={safePage >= totalPages}
+                      aria-label="下一页"
+                      onClick={() => handleGoToPage(safePage + 1)}
+                    >
+                      下一页
+                      <ChevronRight size={14} aria-hidden />
+                    </button>
+                  </div>
+                )}
+              </nav>
+            )}
+          </>
         )}
       </section>
 
-      {editingWorkflow && (
-        <NativeWorkflowMetadataModal
-          workflow={editingWorkflow}
+      {activeDrawerWorkflow && drawerTarget && (
+        <NativeWorkflowDetailDrawer
+          workflow={activeDrawerWorkflow}
+          initialTab={drawerTarget.tab}
           categories={categories}
-          onClose={() => setEditingWorkflow(null)}
-          onSaved={(msg) => {
-            setEditingWorkflow(null);
+          standaloneWarmups={standaloneWarmups}
+          adminRole={adminRole}
+          onlineAvailable={onlineNativeReady}
+          offlineWritable={offlineWritable}
+          lockReason={overview?.lock_reason}
+          isBusy={
+            busyKey === `fav:${nativeWorkflowPrefKey(activeDrawerWorkflow)}`
+            || busyKey === `hide:${nativeWorkflowPrefKey(activeDrawerWorkflow)}`
+            || busyKey === `act:${activeDrawerWorkflow.id}`
+          }
+          isInspecting={inspectingId === activeDrawerWorkflow.id}
+          isExporting={exportingId === activeDrawerWorkflow.id}
+          isExportingTavern={exportingTavernId === activeDrawerWorkflow.id}
+          onClose={() => setDrawerTarget(null)}
+          onToggleFavorite={(wf) => void toggleFavorite(wf)}
+          onToggleHidden={(wf) => void toggleHidden(wf)}
+          onOpenInCreate={onOpenInCreate}
+          onOpenNative={onOpenNative}
+          onPreviewGraph={(wf) => setPreviewTarget(wf)}
+          onInspectModels={(wf) => void handleInspectModels(wf)}
+          onExportJson={(wf) => void handleExportJson(wf)}
+          onExportTavern={(wf) => void handleExportTavern(wf)}
+          onArchive={(wf) => void handleWorkspaceAction(wf, 'archive')}
+          onRestore={(wf) => void handleWorkspaceAction(wf, 'restore')}
+          onRequestTrash={(wf) => setConfirmTrash(wf)}
+          onApiChanged={(msg) => {
+            onToast(msg, 'success');
+            void loadOverview(true);
+          }}
+          onMetadataSaved={(msg) => {
             onToast(msg, 'success');
             void loadOverview(false);
           }}
@@ -1238,22 +1295,6 @@ export function NativeWorkflowManagerPage({
             onToast(`已将「${res.path}」导入至${targetDesc}${convNote}${bindNote}`, 'success');
             setBucket('active');
             setCapFilter('all');
-            void loadOverview(true);
-          }}
-        />
-      )}
-
-      {bindingWorkflow && (
-        <NativeWorkflowApiBindModal
-          workflow={bindingWorkflow}
-          standaloneWarmups={standaloneWarmups}
-          onlineAvailable={onlineNativeReady}
-          offlineWritable={offlineWritable}
-          lockReason={overview?.lock_reason}
-          onClose={() => setBindingWorkflow(null)}
-          onChanged={(msg) => {
-            setBindingWorkflow(null);
-            onToast(msg, 'success');
             void loadOverview(true);
           }}
         />

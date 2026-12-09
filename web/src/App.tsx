@@ -58,6 +58,7 @@ const NativeComfyPage = lazy(() => import('./pages/NativeComfyPage').then((m) =>
 const NativeWorkflowManagerPage = lazy(() => import('./pages/NativeWorkflowManagerPage').then((m) => ({ default: m.NativeWorkflowManagerPage })));
 const ModelLibraryPage = lazy(() => import('./pages/ModelLibraryPage').then((m) => ({ default: m.ModelLibraryPage })));
 const SetNativeWorkflowCoverModal = lazy(() => import('./components/NativeWorkflowModals').then((m) => ({ default: m.SetNativeWorkflowCoverModal })));
+const BindNativeOutputToWorkflowModal = lazy(() => import('./components/NativeWorkflowModals').then((m) => ({ default: m.BindNativeOutputToWorkflowModal })));
 const SettingsPanel = lazy(() => import('./pages/SettingsPage').then((m) => ({ default: m.SettingsPanel })));
 const TasksPanel = lazy(() => import('./pages/JobsPage').then((m) => ({ default: m.TasksPanel })));
 const ComputePage = lazy(() => import('./pages/ComputePage').then((m) => ({ default: m.ComputePage })));
@@ -109,6 +110,12 @@ export default function App() {
   const [pendingNativeImport, setPendingNativeImport] = useState<PendingNativeWorkflowImport | null>(null);
   const [initialCreateWorkflow, setInitialCreateWorkflow] = useState<{ source: 'comfy' | 'warmup'; path: string } | null>(null);
   const [coverPickerAsset, setCoverPickerAsset] = useState<NativeOutputAsset | null>(null);
+  const [apiBindTarget, setApiBindTarget] = useState<{
+    asset: NativeOutputAsset;
+    apiGraph: Record<string, unknown>;
+    label: string;
+    workflows: WorkspaceWorkflowItem[];
+  } | null>(null);
   const [coverPickerWorkflows, setCoverPickerWorkflows] = useState<WorkspaceWorkflowItem[]>([]);
   const [nativeGalleryWorkflowFilter, setNativeGalleryWorkflowFilter] = useState('');
   const [adminRole, setAdminRole] = useState(false);
@@ -700,6 +707,19 @@ export default function App() {
           setAssetsSubTab('workflows');
           setTab('资产');
         }}
+        onBindNativeWorkflowApi={adminRole ? async ({ asset, apiGraph, label }) => {
+          try {
+            const overview = await getNativeWorkspaceOverview(false);
+            const canvasList = overview.workflows?.active || [];
+            if (!canvasList.length) {
+              pushToast('暂无可绑定的原生画布工作流，请先到「资产 → 工作流」导入画布工作流', 'warning');
+              return;
+            }
+            setApiBindTarget({ asset, apiGraph, label, workflows: canvasList });
+          } catch (cause) {
+            pushToast(`读取原生工作流失败：${apiMessage(cause)}`, 'error');
+          }
+        } : undefined}
         onInspectWorkflowModels={(handoff) => {
           setPendingModelInspect(handoff);
           writeStoredWorkflowInspect({ ...readStoredWorkflowInspect(), open: true });
@@ -1071,6 +1091,22 @@ export default function App() {
             onClose={() => setCoverPickerAsset(null)}
             onSaved={(msg) => {
               setCoverPickerAsset(null);
+              pushToast(msg, 'success');
+            }}
+          />
+        </Suspense>
+      )}
+
+      {apiBindTarget && (
+        <Suspense fallback={null}>
+          <BindNativeOutputToWorkflowModal
+            asset={apiBindTarget.asset}
+            apiGraph={apiBindTarget.apiGraph}
+            label={apiBindTarget.label}
+            workflows={apiBindTarget.workflows}
+            onClose={() => setApiBindTarget(null)}
+            onBound={(msg) => {
+              setApiBindTarget(null);
               pushToast(msg, 'success');
             }}
           />
