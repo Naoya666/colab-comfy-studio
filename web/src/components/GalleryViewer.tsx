@@ -51,6 +51,7 @@ export function GalleryViewer({
   workflows = [],
   navCount,
   navIndex,
+  navBusy = false,
   inlineViewer,
   viewerJob,
   viewerJobError,
@@ -95,6 +96,7 @@ export function GalleryViewer({
   workflows?: GpuWorkflow[];
   navCount: number;
   navIndex: number;
+  navBusy?: boolean;
   inlineViewer: boolean;
   viewerJob: GpuJob | null;
   viewerJobError: string;
@@ -626,11 +628,25 @@ export function GalleryViewer({
         <div className={styles.viewerHeadActions}>
           {navCount > 1 && navIndex >= 0 && (
             <div className={styles.viewerNavGroup}>
-              <button type="button" className="button secondary small" aria-label="上一张" title="上一张 (←)" onClick={() => onStep(-1)}>
+              <button
+                type="button"
+                className="button secondary small"
+                aria-label="上一张"
+                title="上一张 (←)"
+                disabled={navBusy || navIndex <= 0}
+                onClick={() => onStep(-1)}
+              >
                 <ChevronLeft size={14} aria-hidden />
               </button>
               <span className="muted small">{navIndex + 1}/{navCount}</span>
-              <button type="button" className="button secondary small" aria-label="下一张" title="下一张 (→)" onClick={() => onStep(1)}>
+              <button
+                type="button"
+                className="button secondary small"
+                aria-label="下一张"
+                title="下一张 (→)"
+                disabled={navBusy || navIndex >= navCount - 1}
+                onClick={() => onStep(1)}
+              >
                 <ChevronRight size={14} aria-hidden />
               </button>
             </div>

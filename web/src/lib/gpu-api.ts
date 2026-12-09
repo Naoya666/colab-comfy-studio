@@ -1461,6 +1461,7 @@ export interface NativeOutputsPage {
   origin_counts?: { create: number; canvas: number; external: number; unknown: number };
   has_more: boolean;
   cached_at?: number;
+  local_date?: string;
   syncing?: boolean;
   sync_mode?: string;
   message?: string;
@@ -1477,6 +1478,8 @@ export function getNativeOutputs({
   subfolder = '',
   workflowKey = '',
   origin = 'all',
+  startDate = '',
+  endDate = '',
 }: {
   refresh?: boolean;
   limit?: number;
@@ -1488,6 +1491,8 @@ export function getNativeOutputs({
   subfolder?: string;
   workflowKey?: string;
   origin?: NativeOutputOriginFilter;
+  startDate?: string;
+  endDate?: string;
 } = {}, signal?: AbortSignal) {
   const query = new URLSearchParams({
     limit: String(limit),
@@ -1500,6 +1505,8 @@ export function getNativeOutputs({
   if (q.trim()) query.set('q', q.trim());
   if (subfolder) query.set('subfolder', subfolder);
   if (workflowKey) query.set('workflow_key', workflowKey);
+  if (startDate.trim()) query.set('start_date', startDate.trim());
+  if (endDate.trim()) query.set('end_date', endDate.trim());
   if (Array.isArray(origin)) {
     const normalized = Array.from(new Set(origin));
     if (normalized.length > 0 && normalized.length < 4) {

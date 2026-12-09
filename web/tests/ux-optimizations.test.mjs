@@ -103,25 +103,39 @@ test('groupGalleryAssets stacks same-batch assets and prefers favorited cover', 
 
 test('hash route parse and format preserve tab, sub-tab, settings section, and selection state', () => {
   const routes = [
-    { tab: '创作', assetsSubTab: 'workflows', computeSubTab: 'instances', settingsSection: 'accounts', jobId: '', assetId: '' },
-    { tab: '原生 ComfyUI', assetsSubTab: 'workflows', computeSubTab: 'instances', settingsSection: 'accounts', jobId: '', assetId: '' },
-    { tab: '资产', assetsSubTab: 'workflows', computeSubTab: 'instances', settingsSection: 'accounts', jobId: '', assetId: '' },
-    { tab: '资产', assetsSubTab: 'models', computeSubTab: 'instances', settingsSection: 'accounts', jobId: '', assetId: '' },
-    { tab: '作品', assetsSubTab: 'workflows', computeSubTab: 'instances', settingsSection: 'accounts', jobId: '', assetId: 'asset-9' },
-    { tab: '任务', assetsSubTab: 'workflows', computeSubTab: 'instances', settingsSection: 'accounts', jobId: 'job-42', assetId: '' },
-    { tab: '算力', assetsSubTab: 'workflows', computeSubTab: 'instances', settingsSection: 'accounts', jobId: '', assetId: '' },
-    { tab: '算力', assetsSubTab: 'workflows', computeSubTab: 'billing', settingsSection: 'accounts', jobId: '', assetId: '' },
-    { tab: '算力', assetsSubTab: 'workflows', computeSubTab: 'guard', settingsSection: 'accounts', jobId: '', assetId: '' },
-    { tab: '设置', assetsSubTab: 'workflows', computeSubTab: 'instances', settingsSection: 'accounts', jobId: '', assetId: '' },
-    { tab: '设置', assetsSubTab: 'workflows', computeSubTab: 'instances', settingsSection: 'compute', jobId: '', assetId: '' },
-    { tab: '设置', assetsSubTab: 'workflows', computeSubTab: 'instances', settingsSection: 'integrations', jobId: '', assetId: '' },
-    { tab: '设置', assetsSubTab: 'workflows', computeSubTab: 'instances', settingsSection: 'storage', jobId: '', assetId: '' },
-    { tab: '设置', assetsSubTab: 'workflows', computeSubTab: 'instances', settingsSection: 'general', jobId: '', assetId: '' },
+    { tab: '创作', assetsSubTab: 'workflows', computeSubTab: 'instances', settingsSection: 'accounts', jobId: '', assetId: '', galleryPage: 1 },
+    { tab: '原生 ComfyUI', assetsSubTab: 'workflows', computeSubTab: 'instances', settingsSection: 'accounts', jobId: '', assetId: '', galleryPage: 1 },
+    { tab: '资产', assetsSubTab: 'workflows', computeSubTab: 'instances', settingsSection: 'accounts', jobId: '', assetId: '', galleryPage: 1 },
+    { tab: '资产', assetsSubTab: 'models', computeSubTab: 'instances', settingsSection: 'accounts', jobId: '', assetId: '', galleryPage: 1 },
+    { tab: '作品', assetsSubTab: 'workflows', computeSubTab: 'instances', settingsSection: 'accounts', jobId: '', assetId: 'asset-9', galleryPage: 1 },
+    { tab: '作品', assetsSubTab: 'workflows', computeSubTab: 'instances', settingsSection: 'accounts', jobId: '', assetId: '', galleryPage: 3 },
+    { tab: '作品', assetsSubTab: 'workflows', computeSubTab: 'instances', settingsSection: 'accounts', jobId: '', assetId: 'asset-9', galleryPage: 4 },
+    { tab: '任务', assetsSubTab: 'workflows', computeSubTab: 'instances', settingsSection: 'accounts', jobId: 'job-42', assetId: '', galleryPage: 1 },
+    { tab: '算力', assetsSubTab: 'workflows', computeSubTab: 'instances', settingsSection: 'accounts', jobId: '', assetId: '', galleryPage: 1 },
+    { tab: '算力', assetsSubTab: 'workflows', computeSubTab: 'billing', settingsSection: 'accounts', jobId: '', assetId: '', galleryPage: 1 },
+    { tab: '算力', assetsSubTab: 'workflows', computeSubTab: 'guard', settingsSection: 'accounts', jobId: '', assetId: '', galleryPage: 1 },
+    { tab: '设置', assetsSubTab: 'workflows', computeSubTab: 'instances', settingsSection: 'accounts', jobId: '', assetId: '', galleryPage: 1 },
+    { tab: '设置', assetsSubTab: 'workflows', computeSubTab: 'instances', settingsSection: 'compute', jobId: '', assetId: '', galleryPage: 1 },
+    { tab: '设置', assetsSubTab: 'workflows', computeSubTab: 'instances', settingsSection: 'integrations', jobId: '', assetId: '', galleryPage: 1 },
+    { tab: '设置', assetsSubTab: 'workflows', computeSubTab: 'instances', settingsSection: 'storage', jobId: '', assetId: '', galleryPage: 1 },
+    { tab: '设置', assetsSubTab: 'workflows', computeSubTab: 'instances', settingsSection: 'general', jobId: '', assetId: '', galleryPage: 1 },
   ];
   for (const state of routes) {
     const hash = formatHashRoute(state);
     assert.deepEqual(parseHashRoute(hash), state);
   }
+  assert.equal(parseHashRoute('#/gallery?page=1').galleryPage, 1);
+  assert.equal(parseHashRoute('#/gallery?page=0').galleryPage, 1);
+  assert.equal(parseHashRoute('#/gallery?page=abc').galleryPage, 1);
+  assert.equal(parseHashRoute('#/gallery?page=5').galleryPage, 5);
+  assert.equal(
+    formatHashRoute({ tab: '作品', assetsSubTab: 'workflows', computeSubTab: 'instances', settingsSection: 'accounts', jobId: '', assetId: '', galleryPage: 1 }),
+    '#/gallery',
+  );
+  assert.equal(
+    formatHashRoute({ tab: '作品', assetsSubTab: 'workflows', computeSubTab: 'instances', settingsSection: 'accounts', jobId: '', assetId: '', galleryPage: 3 }),
+    '#/gallery?page=3',
+  );
   assert.equal(parseHashRoute('').tab, '创作');
   assert.equal(formatHashRoute({ tab: '创作', assetsSubTab: 'workflows', computeSubTab: 'instances', settingsSection: 'accounts', jobId: '', assetId: '' }), '#/create');
   assert.equal(formatHashRoute({ tab: '原生 ComfyUI', assetsSubTab: 'workflows', computeSubTab: 'instances', settingsSection: 'accounts', jobId: '', assetId: '' }), '#/native');

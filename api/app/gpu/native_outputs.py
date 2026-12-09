@@ -1374,6 +1374,19 @@ def parse_origin_filter(origin: str) -> tuple[str, set[str] | None]:
     return ("multi", selected)
 
 
+def _item_local_date(row: dict[str, Any], tz: ZoneInfo) -> str | None:
+    raw_ts = row.get("modified_at") or row.get("created_at")
+    if not isinstance(raw_ts, str) or not raw_ts:
+        return None
+    try:
+        dt = datetime.fromisoformat(raw_ts.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(tz).date().isoformat()
+
+
 def list_native_outputs(
     repo,
     owner_id: str,
@@ -1388,9 +1401,18 @@ def list_native_outputs(
     subfolder: str = "",
     workflow_key: str = "",
     origin: str = "all",
+    start_date: str | None = None,
+    end_date: str | None = None,
     drive: DriveStorage | None = None,
 ) -> dict[str, Any]:
     from . import native_output_attribution
+
+    tz = ZoneInfo(settings.studio_timezone)
+    local_date = datetime.now(tz).date().isoformat()
+    start_day = (start_date or "").strip() or None
+    end_day = (end_date or "").strip() or None
+    if start_day and end_day and start_day > end_day:
+        raise APIError("INVALID_DATE_RANGE", "起始日期不能晚于终止日期", 422)
 
     try:
         storage, account_id, account_alias, owns = _open_drive(repo, owner_id, drive=drive)
@@ -1408,6 +1430,7 @@ def list_native_outputs(
                 "origin_counts": {"create": 0, "canvas": 0, "external": 0, "unknown": 0},
                 "has_more": False,
                 "cached_at": time.time(),
+                "local_date": local_date,
                 "syncing": False,
                 "message": exc.message,
             }
@@ -1530,6 +1553,14 @@ def list_native_outputs(
             elif origin_mode == "multi" and origin_set is not None:
                 if row_origin_bucket not in origin_set:
                     continue
+            if start_day or end_day:
+                item_day = _item_local_date(row, tz)
+                if not item_day:
+                    continue
+                if start_day and item_day < start_day:
+                    continue
+                if end_day and item_day > end_day:
+                    continue
             if q and q not in f"{row['filename']} {row['subfolder']} {row_wf_title} {row_wf_key} {row_api_key}".lower():
                 continue
             filtered.append(_public_output_item(row, favorites, imgbed_map, attr_map))
@@ -1548,6 +1579,7 @@ def list_native_outputs(
             "origin_counts": origin_counts,
             "has_more": bounded_offset + len(page) < len(filtered),
             "cached_at": cached_at,
+            "local_date": local_date,
             "syncing": syncing,
             "sync_mode": sync_mode,
         }
@@ -1564,6 +1596,7 @@ def list_native_outputs(
             "origin_counts": {"create": 0, "canvas": 0, "external": 0, "unknown": 0},
             "has_more": False,
             "cached_at": time.time(),
+            "local_date": local_date,
             "syncing": False,
             "message": str(exc)[:200],
         }

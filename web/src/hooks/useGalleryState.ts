@@ -19,20 +19,44 @@ import type { ToastItem } from '../components/Feedback';
 import type { ViewerItem } from '../components/GalleryViewer';
 import type { MainTab } from '../lib/route-state';
 
+export interface NativePageMeta {
+  page: number;
+  pageSize: number;
+  total: number;
+  totalPages: number;
+}
+
+export interface PendingNativePageTurn {
+  targetPage: number;
+  edge: 'first' | 'last';
+}
+
+const DEFAULT_PAGE_META: NativePageMeta = {
+  page: 1,
+  pageSize: 48,
+  total: 0,
+  totalPages: 1,
+};
+
 export function useGalleryState({
   tab,
   desktop,
   pushToast,
   onUseReverseFile,
+  onRequestPageTurn,
+  navBusy = false,
 }: {
   tab: MainTab;
   desktop: boolean;
   pushToast: (message: string, tone?: ToastItem['tone']) => void;
   onUseReverseFile?: (file: File, label?: string) => void;
+  onRequestPageTurn?: (targetPage: number, edge: 'first' | 'last') => void;
+  navBusy?: boolean;
 }) {
   const [galleryError, setGalleryError] = useState('');
   const [nativeViewerSelection, setNativeViewer] = useState<NativeOutputAsset | null>(null);
   const [nativeViewerList, setNativeViewerList] = useState<NativeOutputAsset[]>([]);
+  const [nativePageMeta, setNativePageMeta] = useState<NativePageMeta>(DEFAULT_PAGE_META);
   const [nativeFavOverrides, setNativeFavOverrides] = useState<Record<string, boolean>>({});
   const [nativeImgBedOverrides, setNativeImgBedOverrides] = useState<Record<string, ImgBedAssetInfo | null>>({});
   const [nativeDeletedIds, setNativeDeletedIds] = useState<Set<string>>(() => new Set());
@@ -75,9 +99,20 @@ export function useGalleryState({
     [nativeViewerList, nativeDeletedIds, nativeFavOverrides, nativeImgBedOverrides],
   );
 
-  const activeNavCount = activeViewerItem ? nativeNavList.length : 0;
-  const activeNavIndex = activeViewerItem
+  const syncNativePageData = useCallback((ordered: NativeOutputAsset[], meta: NativePageMeta) => {
+    setNativeViewerList(ordered);
+    setNativePageMeta(meta);
+  }, []);
+
+  const pageLocalIndex = activeViewerItem
     ? nativeNavList.findIndex((a) => a.id === activeViewerItem.asset.id)
+    : -1;
+  const globalPageOffset = Math.max(0, (nativePageMeta.page - 1) * nativePageMeta.pageSize);
+  const activeNavCount = activeViewerItem && pageLocalIndex >= 0
+    ? Math.max(nativePageMeta.total, globalPageOffset + nativeNavList.length)
+    : 0;
+  const activeNavIndex = activeViewerItem && pageLocalIndex >= 0
+    ? globalPageOffset + pageLocalIndex
     : -1;
 
   const closeViewers = useCallback(() => {
@@ -85,10 +120,20 @@ export function useGalleryState({
   }, []);
 
   const stepActiveViewer = useCallback((delta: number) => {
-    if (!activeViewerItem || activeNavIndex < 0 || activeNavCount < 2) return;
-    const nextIndex = (activeNavIndex + delta + activeNavCount) % activeNavCount;
-    setNativeViewer(nativeNavList[nextIndex]);
-  }, [activeViewerItem, activeNavIndex, activeNavCount, nativeNavList]);
+    if (!activeViewerItem || pageLocalIndex < 0 || navBusy || delta === 0) return;
+    const nextLocal = pageLocalIndex + delta;
+    if (nextLocal >= 0 && nextLocal < nativeNavList.length) {
+      setNativeViewer(nativeNavList[nextLocal]);
+      return;
+    }
+    if (delta > 0 && nativePageMeta.page < nativePageMeta.totalPages) {
+      onRequestPageTurn?.(nativePageMeta.page + 1, 'first');
+      return;
+    }
+    if (delta < 0 && nativePageMeta.page > 1) {
+      onRequestPageTurn?.(nativePageMeta.page - 1, 'last');
+    }
+  }, [activeViewerItem, pageLocalIndex, navBusy, nativeNavList, nativePageMeta, onRequestPageTurn]);
 
   async function favoriteNative(asset: NativeOutputAsset) {
     setGalleryError('');
@@ -228,6 +273,8 @@ export function useGalleryState({
     nativeViewer,
     setNativeViewer,
     setNativeViewerList,
+    syncNativePageData,
+    nativePageMeta,
     nativeFavOverrides,
     nativeImgBedOverrides,
     nativeDeletedIds,

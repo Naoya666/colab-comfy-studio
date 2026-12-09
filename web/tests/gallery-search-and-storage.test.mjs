@@ -93,8 +93,9 @@ test('native gallery and settings page wire batch ZIP download and local storage
   const batchBtn = readFileSync(join(webRoot, 'src/components/BatchZipDownloadButton.tsx'), 'utf8');
 
   assert.match(nativeGallery, /<BatchZipDownloadButton\b/);
-  assert.match(nativeGallery, /load\(\{\s*append:\s*true,\s*offset:\s*visible\.length\s*\}\)/);
+  assert.match(nativeGallery, /const offset = \(targetPage - 1\) \* pageSize;/);
   assert.doesNotMatch(nativeGallery, /load\(\{\s*append:\s*true,\s*offset:\s*items\.length\s*\}\)/);
+  assert.match(nativeGallery, /galleryPaginationBar/);
   assert.match(batchBtn, /无元数据打包 ZIP/);
   assert.match(batchBtn, /原图打包 ZIP/);
 

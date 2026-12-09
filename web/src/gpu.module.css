@@ -8899,6 +8899,169 @@
   background: var(--card);
 }
 
+.galleryDateDesktopWrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+.galleryDatePopover {
+  left: auto;
+  right: 0;
+  z-index: 46;
+}
+
+.galleryMobileDateBlock {
+  gap: 10px;
+}
+
+.galleryTopPagerBar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  min-height: 30px;
+  font-variant-numeric: tabular-nums;
+}
+
+.galleryCompactPager {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.galleryPageIconBtn {
+  width: 30px;
+  min-width: 30px;
+  height: 30px;
+  min-height: 30px;
+  padding: 0 !important;
+  justify-content: center;
+}
+
+.galleryCompactPageInfo {
+  min-width: 48px;
+  text-align: center;
+  font-size: 0.8rem;
+  font-weight: 500;
+  color: var(--text-2);
+  font-variant-numeric: tabular-nums;
+}
+
+.galleryPaginationBar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px 16px;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  background: var(--card);
+  font-variant-numeric: tabular-nums;
+}
+
+.galleryPaginationMeta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 14px;
+}
+
+.galleryPageSizeLabel {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.galleryPaginationControls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.galleryPageNumbers {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.galleryPageNumBtn {
+  min-width: 32px;
+  height: 32px;
+  padding: 0 8px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  background: var(--card-2);
+  color: var(--text-2);
+  font-size: 0.82rem;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+  transition: background 0.12s, border-color 0.12s, color 0.12s;
+}
+
+.galleryPageNumBtn:hover:not(:disabled) {
+  border-color: var(--line-strong);
+  color: var(--text);
+  background: var(--card);
+}
+
+.galleryPageNumBtn[data-active="true"] {
+  border-color: var(--primary);
+  background: var(--primary);
+  color: var(--on-primary);
+  font-weight: 600;
+}
+
+.galleryPageNumBtn:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+.galleryPageEllipsis {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 24px;
+  color: var(--muted);
+  font-size: 0.85rem;
+  user-select: none;
+}
+
+.galleryMobilePageIndicator {
+  display: none;
+  font-size: 0.82rem;
+  color: var(--text-2);
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+}
+
+.galleryJumpForm {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: 4px;
+}
+
+.galleryJumpLabel {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.galleryJumpLabel input {
+  width: 58px;
+  min-height: 32px;
+  height: 32px;
+  padding: 0 8px;
+  text-align: center;
+  font-size: 0.82rem;
+  border-radius: var(--r-sm);
+  font-variant-numeric: tabular-nums;
+}
+
 @media (max-width: 699px) {
   .nativeGalleryStack {
     gap: 8px;
@@ -8936,8 +9099,40 @@
     display: inline;
   }
 
-  .originMultiDesktopWrap {
+  .originMultiDesktopWrap,
+  .galleryDateDesktopWrap {
     display: none;
+  }
+
+  .galleryPaginationBar {
+    padding: 10px 12px;
+    gap: 10px;
+  }
+
+  .galleryPaginationMeta {
+    width: 100%;
+    justify-content: space-between;
+  }
+
+  .galleryPaginationControls {
+    width: 100%;
+    justify-content: space-between;
+  }
+
+  .galleryPageNumbers {
+    display: none;
+  }
+
+  .galleryMobilePageIndicator {
+    display: inline;
+  }
+
+  .galleryJumpForm {
+    width: 100%;
+    margin-left: 0;
+    justify-content: flex-end;
+    padding-top: 6px;
+    border-top: 1px solid var(--line);
   }
 
   .nativeGalleryStack .filterSelectWrap {

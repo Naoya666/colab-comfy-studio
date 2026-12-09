@@ -47,6 +47,7 @@ export interface RouteState {
   settingsSection: SettingsSection;
   jobId: string;
   assetId: string;
+  galleryPage: number;
 }
 
 const SLUG_TO_TAB: Record<string, MainTab> = {
@@ -110,11 +111,21 @@ export function parseHashRoute(hash: string): RouteState {
   }
   const jobId = tab === '任务' ? params.get('job') || '' : '';
   const assetId = tab === '作品' ? params.get('asset') || '' : '';
+  let galleryPage = 1;
+  if (tab === '作品') {
+    const rawPage = params.get('page');
+    if (rawPage && /^\d+$/.test(rawPage)) {
+      const parsedPage = Number.parseInt(rawPage, 10);
+      if (Number.isSafeInteger(parsedPage) && parsedPage >= 1) {
+        galleryPage = parsedPage;
+      }
+    }
+  }
 
-  return { tab, assetsSubTab, computeSubTab, settingsSection, jobId, assetId };
+  return { tab, assetsSubTab, computeSubTab, settingsSection, jobId, assetId, galleryPage };
 }
 
-export function formatHashRoute(state: RouteState): string {
+export function formatHashRoute(state: Omit<RouteState, 'galleryPage'> & { galleryPage?: number }): string {
   const slug = TAB_TO_SLUG[state.tab] || 'create';
   const params = new URLSearchParams();
   let path = slug;
@@ -130,8 +141,13 @@ export function formatHashRoute(state: RouteState): string {
   if (state.tab === '任务' && state.jobId) {
     params.set('job', state.jobId);
   }
-  if (state.tab === '作品' && state.assetId) {
-    params.set('asset', state.assetId);
+  if (state.tab === '作品') {
+    if (state.galleryPage && state.galleryPage > 1) {
+      params.set('page', String(Math.floor(state.galleryPage)));
+    }
+    if (state.assetId) {
+      params.set('asset', state.assetId);
+    }
   }
   const query = params.toString();
   return `#/${path}${query ? `?${query}` : ''}`;

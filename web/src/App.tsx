@@ -3,7 +3,7 @@ import { LoginScreen } from './components/LoginScreen';
 import { GpuStatusPopover } from './components/GpuStatusPopover';
 import type { GpuStatusActionTarget } from './lib/gpu-status-summary';
 import type { JobClearRequest } from './pages/JobsPage';
-import { useGalleryState } from './hooks/useGalleryState';
+import { useGalleryState, type PendingNativePageTurn } from './hooks/useGalleryState';
 import {
   Sparkles, Zap, Image as ImageIcon, Cpu, Settings as SettingsIcon,
   Triangle, Boxes, Workflow, Layers,
@@ -164,6 +164,8 @@ export default function App() {
   const [detail, setDetail] = useState<GpuJob | null>(null);
   const [detailId, setDetailId] = useState(initialRoute.jobId);
   const [pendingGalleryAssetId, setPendingGalleryAssetId] = useState(initialRoute.assetId);
+  const [galleryPage, setGalleryPage] = useState(initialRoute.galleryPage);
+  const [pendingNativePageTurn, setPendingNativePageTurn] = useState<PendingNativePageTurn | null>(null);
   const [detailError, setDetailError] = useState('');
   const [detailRefresh, setDetailRefresh] = useState(0);
   const [loginRefresh, setLoginRefresh] = useState(0);
@@ -206,11 +208,18 @@ export default function App() {
     setTab('创作');
   }, []);
 
+  const requestNativePageTurn = useCallback((targetPage: number, edge: 'first' | 'last') => {
+    setPendingNativePageTurn({ targetPage, edge });
+    setGalleryPage(targetPage);
+  }, []);
+
   const gs = useGalleryState({
     tab,
     desktop,
     pushToast,
     onUseReverseFile: openReverseWithFile,
+    onRequestPageTurn: requestNativePageTurn,
+    navBusy: Boolean(pendingNativePageTurn),
   });
 
   // Sync route state to URL hash & listen to browser back/forward
@@ -224,13 +233,14 @@ export default function App() {
       settingsSection,
       jobId: tab === '任务' ? detailId : '',
       assetId: activeGalleryAssetId,
+      galleryPage: tab === '作品' ? galleryPage : 1,
     });
     if (lastRouteHash.current === nextHash) return;
     lastRouteHash.current = nextHash;
     if (window.location.hash !== nextHash) {
       window.history.pushState(null, '', nextHash);
     }
-  }, [tab, assetsSubTab, computeSubTab, settingsSection, detailId, activeGalleryAssetId]);
+  }, [tab, assetsSubTab, computeSubTab, settingsSection, detailId, activeGalleryAssetId, galleryPage]);
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
@@ -243,6 +253,8 @@ export default function App() {
       setSettingsSection(parsed.settingsSection);
       setDetailId(parsed.jobId);
       setPendingGalleryAssetId(parsed.assetId);
+      setGalleryPage(parsed.galleryPage);
+      setPendingNativePageTurn(null);
       if (!parsed.assetId) gs.closeViewers();
     };
     window.addEventListener('hashchange', onHashChange);
@@ -623,6 +635,7 @@ export default function App() {
         item={gs.activeViewerItem}
         navCount={gs.activeNavCount}
         navIndex={gs.activeNavIndex}
+        navBusy={Boolean(pendingNativePageTurn)}
         inlineViewer={gs.inlineViewer}
         viewerJob={null}
         viewerJobError=""
@@ -630,7 +643,10 @@ export default function App() {
         importingRef={gs.importingNativeRef}
         nativeActionBusyMode={gs.nativeImageAction}
         onStep={gs.stepActiveViewer}
-        onClose={gs.closeViewers}
+        onClose={() => {
+          setPendingNativePageTurn(null);
+          gs.closeViewers();
+        }}
         onError={gs.setGalleryError}
         onToast={pushToast}
         onOpenJob={openJobFromViewer}
@@ -652,6 +668,8 @@ export default function App() {
         }}
         onFilterNativeByWorkflow={(workflowKey) => {
           setNativeGalleryWorkflowFilter(workflowKey);
+          setGalleryPage(1);
+          setPendingNativePageTurn(null);
           setTab('作品');
           if (!desktop) gs.closeViewers();
         }}
@@ -844,14 +862,23 @@ export default function App() {
                 inspectedId={desktop ? gs.nativeViewer?.id || '' : undefined}
                 initialAssetId={pendingGalleryAssetId}
                 onInitialAssetConsumed={() => setPendingGalleryAssetId('')}
+                currentPage={galleryPage}
+                onPageChange={(nextPage) => {
+                  setPendingNativePageTurn(null);
+                  setGalleryPage(nextPage);
+                }}
+                pendingViewerTurn={pendingNativePageTurn}
+                onPendingViewerTurnConsumed={() => setPendingNativePageTurn(null)}
+                onPageDataChange={gs.syncNativePageData}
+                fallbackToday={usage?.local_date}
                 refreshToken={gs.nativeRefreshToken}
                 workflowFilter={nativeGalleryWorkflowFilter}
                 onWorkflowFilterChange={setNativeGalleryWorkflowFilter}
                 favoriteOverrides={gs.nativeFavOverrides}
                 imgbedOverrides={gs.nativeImgBedOverrides}
                 deletedIds={gs.nativeDeletedIds}
-                onOpen={(asset, ordered) => {
-                  gs.setNativeViewerList(ordered);
+                onOpen={(asset, ordered, meta) => {
+                  gs.syncNativePageData(ordered, meta);
                   gs.setNativeViewer(asset);
                 }}
                 onFavorite={(asset) => void gs.favoriteNative(asset)}

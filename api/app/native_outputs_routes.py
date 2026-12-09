@@ -7,6 +7,7 @@ import hashlib
 import re
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
+from datetime import date as LocalDate
 from typing import Any
 from urllib.parse import quote
 
@@ -123,6 +124,8 @@ async def list_outputs(
     subfolder: str = "",
     workflow_key: str = "",
     origin: str = "all",
+    start_date: LocalDate | None = None,
+    end_date: LocalDate | None = None,
     user=Depends(current_user),
 ):
     if media_type not in {"all", "image", "video"}:
@@ -131,6 +134,8 @@ async def list_outputs(
         raise APIError("VALIDATION_ERROR", "无效的收藏筛选", 422)
     if imgbed not in {"all", "only", "not_uploaded"}:
         raise APIError("VALIDATION_ERROR", "无效的图床筛选", 422)
+    if start_date and end_date and start_date > end_date:
+        raise APIError("INVALID_DATE_RANGE", "起始日期不能晚于终止日期", 422)
     try:
         native_outputs.parse_origin_filter(origin)
     except ValueError:
@@ -149,6 +154,8 @@ async def list_outputs(
         subfolder=subfolder,
         workflow_key=workflow_key,
         origin=origin,
+        start_date=start_date.isoformat() if start_date else None,
+        end_date=end_date.isoformat() if end_date else None,
     )
     return ok(result, request)
 

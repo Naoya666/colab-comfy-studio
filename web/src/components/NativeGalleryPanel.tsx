@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Check, CheckSquare, ChevronDown, Cloud, CloudOff, CloudUpload, Film, Folder, Globe, Image as ImageIcon, Loader2, Play, RefreshCw, Search, SlidersHorizontal, Sparkles, Star, Trash2, Workflow, X } from 'lucide-react';
+import { Calendar, Check, CheckSquare, ChevronDown, ChevronLeft, ChevronRight, Cloud, CloudOff, CloudUpload, Film, Folder, Globe, Image as ImageIcon, Loader2, Play, RefreshCw, Search, SlidersHorizontal, Sparkles, Star, Trash2, Workflow, X } from 'lucide-react';
 import {
   apiMessage,
   backfillNativeOutputAttributions,
@@ -15,7 +15,23 @@ import {
   saveImageDownloadMode,
   type ImageDownloadMode,
 } from '../lib/download-prefs';
+import {
+  GALLERY_DATE_PRESETS,
+  GALLERY_PAGE_SIZE_OPTIONS,
+  buildPaginationTokens,
+  clampGalleryPage,
+  computeTotalPages,
+  formatGalleryDateRangeLabel,
+  galleryDatePresetRange,
+  isGalleryPageSize,
+  loadGalleryPageSize,
+  localTodayIsoFallback,
+  matchGalleryDatePreset,
+  saveGalleryPageSize,
+  type GalleryPageSize,
+} from '../lib/gallery-pagination';
 import { bytesLabel } from '../lib/model-library';
+import type { NativePageMeta, PendingNativePageTurn } from '../hooks/useGalleryState';
 import { BatchZipDownloadButton } from './BatchZipDownloadButton';
 import { ConfirmDialog } from './Feedback';
 import { ImgBedAssetModal } from './ImgBedAssetModal';
@@ -24,9 +40,8 @@ import styles from '../gpu.module.css';
 
 type Filter = 'all' | 'image' | 'video' | 'favorite' | 'unfavorited' | 'imgbed';
 
-const PAGE_SIZE = 48;
 const EMPTY_IMGBED_OVERRIDES: Record<string, ImgBedAssetInfo | null> = {};
-const MAX_CACHE_ENTRIES = 8;
+const MAX_CACHE_ENTRIES = 24;
 const BG_SYNC_POLL_MS = 1500;
 const BG_SYNC_MAX_POLLS = 12;
 
@@ -46,14 +61,21 @@ const ORIGIN_OPTIONS: { key: NativeOutputOriginBucket; label: string; shortLabel
   { key: 'unknown', label: '未归属', shortLabel: '未归属' },
 ];
 
-function buildGalleryCacheKey(
+function buildGalleryFilterSignature(
   filter: Filter,
   query: string,
   subfolder: string,
   workflowFilter: string,
   originKey: string,
+  startDate: string,
+  endDate: string,
+  pageSize: GalleryPageSize,
 ): string {
-  return JSON.stringify([filter, query.trim(), subfolder, workflowFilter, originKey]);
+  return JSON.stringify([filter, query.trim(), subfolder, workflowFilter, originKey, startDate, endDate, pageSize]);
+}
+
+function buildGalleryCacheKey(filterSignature: string, pageNum: number): string {
+  return `${filterSignature}#p${pageNum}`;
 }
 
 function writeGalleryCache(key: string, entry: CachedGalleryState): void {
@@ -82,6 +104,12 @@ export function NativeGalleryPanel({
   inspectedId,
   initialAssetId,
   onInitialAssetConsumed,
+  currentPage: controlledCurrentPage,
+  onPageChange,
+  pendingViewerTurn,
+  onPendingViewerTurnConsumed,
+  onPageDataChange,
+  fallbackToday,
   refreshToken,
   workflowFilter: controlledWorkflowFilter,
   onWorkflowFilterChange,
@@ -98,13 +126,19 @@ export function NativeGalleryPanel({
   inspectedId?: string;
   initialAssetId?: string;
   onInitialAssetConsumed?: () => void;
+  currentPage?: number;
+  onPageChange?: (nextPage: number) => void;
+  pendingViewerTurn?: PendingNativePageTurn | null;
+  onPendingViewerTurnConsumed?: () => void;
+  onPageDataChange?: (ordered: NativeOutputAsset[], meta: NativePageMeta) => void;
+  fallbackToday?: string;
   refreshToken?: number;
   workflowFilter?: string;
   onWorkflowFilterChange?: (next: string) => void;
   favoriteOverrides: Record<string, boolean>;
   imgbedOverrides?: Record<string, ImgBedAssetInfo | null>;
   deletedIds: Set<string>;
-  onOpen: (asset: NativeOutputAsset, ordered: NativeOutputAsset[]) => void;
+  onOpen: (asset: NativeOutputAsset, ordered: NativeOutputAsset[], meta: NativePageMeta) => void;
   onFavorite: (asset: NativeOutputAsset) => void;
   onAssetsUpdated?: (updated: NativeOutputAsset[]) => void;
   onToast?: (message: string, tone?: 'info' | 'success' | 'error') => void;
@@ -121,21 +155,48 @@ export function NativeGalleryPanel({
     else setLocalWorkflowFilter(next);
   };
   const [selectedOrigins, setSelectedOrigins] = useState<NativeOutputOriginBucket[]>(() => [...ALL_ORIGIN_BUCKETS]);
+  const [startDate, setStartDate] = useState('');
+  const [endDate, setEndDate] = useState('');
+  const [draftStartDate, setDraftStartDate] = useState('');
+  const [draftEndDate, setDraftEndDate] = useState('');
+  const [dateMenuOpen, setDateMenuOpen] = useState(false);
+  const dateMenuRef = useRef<HTMLDivElement | null>(null);
+  const [pageSize, setPageSize] = useState<GalleryPageSize>(() => loadGalleryPageSize());
+  const [localPage, setLocalPage] = useState(1);
+  const currentPage = Math.max(1, Math.floor(controlledCurrentPage ?? localPage));
+  const [jumpInput, setJumpInput] = useState('');
   const [mobileFiltersOpen, setMobileFiltersOpen] = useState(false);
   const [originMenuOpen, setOriginMenuOpen] = useState(false);
   const originMenuRef = useRef<HTMLDivElement | null>(null);
+  const topRef = useRef<HTMLDivElement | null>(null);
+  const shouldScrollTopRef = useRef(false);
+
+  const setCurrentPage = useCallback((nextPage: number, opts?: { scrollTop?: boolean }) => {
+    const normalized = Math.max(1, Math.floor(nextPage));
+    if (opts?.scrollTop) shouldScrollTopRef.current = true;
+    if (onPageChange) onPageChange(normalized);
+    else setLocalPage(normalized);
+  }, [onPageChange]);
+
   const isOriginFiltered = selectedOrigins.length < ALL_ORIGIN_BUCKETS.length;
   const originCacheKey = isOriginFiltered ? selectedOrigins.join(',') : 'all';
+  const isDateFiltered = Boolean(startDate || endDate);
+  const filterSignature = useMemo(
+    () => buildGalleryFilterSignature(filter, query, subfolder, workflowFilter, originCacheKey, startDate, endDate, pageSize),
+    [filter, query, subfolder, workflowFilter, originCacheKey, startDate, endDate, pageSize],
+  );
   const cacheKey = useMemo(
-    () => buildGalleryCacheKey(filter, query, subfolder, workflowFilter, originCacheKey),
-    [filter, query, subfolder, workflowFilter, originCacheKey],
+    () => buildGalleryCacheKey(filterSignature, currentPage),
+    [filterSignature, currentPage],
   );
   const initialCached = nativeGalleryCache.get(cacheKey) || null;
   const [page, setPage] = useState<NativeOutputsPage | null>(() => initialCached?.page ?? null);
   const [items, setItems] = useState<NativeOutputAsset[]>(() => initialCached?.items ?? []);
+  const [loadedTarget, setLoadedTarget] = useState<{ cacheKey: string; page: number } | null>(() =>
+    initialCached ? { cacheKey, page: currentPage } : null,
+  );
   const [loading, setLoading] = useState(false);
   const [backgroundSyncing, setBackgroundSyncing] = useState(() => Boolean(initialCached?.page?.syncing));
-  const [loadingMore, setLoadingMore] = useState(false);
   const [error, setError] = useState('');
   const [brokenThumbs, setBrokenThumbs] = useState<Set<string>>(() => new Set());
   const [batchMode, setBatchMode] = useState(false);
@@ -148,11 +209,11 @@ export function NativeGalleryPanel({
   const [imgbedBatchAction, setImgbedBatchAction] = useState<ImgBedBatchAction | null>(null);
   const [backfillingAttribution, setBackfillingAttribution] = useState(false);
   const seqRef = useRef(0);
-  const itemsCountRef = useRef(items.length);
   const syncPollTimerRef = useRef<number | null>(null);
   const syncPollCountRef = useRef(0);
-
-  itemsCountRef.current = items.length;
+  const prevFilterSigRef = useRef(filterSignature);
+  const prevPageRef = useRef(currentPage);
+  const prevRefreshTokenRef = useRef(refreshToken);
 
   const clearSyncPoll = useCallback(() => {
     if (syncPollTimerRef.current !== null) {
@@ -161,26 +222,29 @@ export function NativeGalleryPanel({
     }
   }, []);
 
-  const load = useCallback(async (opts: { refresh?: boolean; append?: boolean; offset?: number; silent?: boolean } = {}) => {
+  const load = useCallback(async (opts: { refresh?: boolean; page?: number; silent?: boolean } = {}) => {
     const seq = ++seqRef.current;
-    const append = Boolean(opts.append);
+    const targetPage = Math.max(1, Math.floor(opts.page ?? currentPage));
+    const targetCacheKey = buildGalleryCacheKey(filterSignature, targetPage);
     const silent = Boolean(opts.silent);
     if (!silent) {
       clearSyncPoll();
       syncPollCountRef.current = 0;
     }
-    if (append) setLoadingMore(true);
-    else if (!silent) setLoading(true);
+    if (opts.refresh) {
+      nativeGalleryCache.clear();
+    }
+    if (!silent) setLoading(true);
     if (!silent) setError('');
     try {
       const mediaType = filter === 'image' ? 'image' : filter === 'video' ? 'video' : 'all';
       const favorite = filter === 'favorite' ? 'only' : filter === 'unfavorited' ? 'unfavorited' : 'all';
       const imgbed = filter === 'imgbed' ? 'only' : 'all';
-      const effectiveLimit = silent && !append ? Math.max(PAGE_SIZE, Math.min(200, itemsCountRef.current || PAGE_SIZE)) : PAGE_SIZE;
+      const offset = (targetPage - 1) * pageSize;
       const data = await getNativeOutputs({
         refresh: Boolean(opts.refresh),
-        limit: effectiveLimit,
-        offset: opts.offset ?? 0,
+        limit: pageSize,
+        offset,
         mediaType,
         favorite,
         imgbed,
@@ -188,26 +252,30 @@ export function NativeGalleryPanel({
         subfolder,
         workflowKey: workflowFilter,
         origin: isOriginFiltered ? selectedOrigins : 'all',
+        startDate,
+        endDate,
       });
       if (seq !== seqRef.current) return;
+      if (data.connected) {
+        const nextTotalPages = computeTotalPages(data.total, pageSize);
+        if (targetPage > nextTotalPages) {
+          onPendingViewerTurnConsumed?.();
+          setCurrentPage(nextTotalPages);
+          return;
+        }
+        writeGalleryCache(targetCacheKey, { page: data, items: data.items });
+      } else {
+        nativeGalleryCache.clear();
+      }
       setPage(data);
       setBackgroundSyncing(Boolean(data.syncing));
-      setItems((curr) => {
-        const nextItems = append
-          ? [...curr, ...data.items.filter((x) => !curr.some((c) => c.id === x.id))]
-          : data.items;
-        if (data.connected) {
-          writeGalleryCache(cacheKey, { page: data, items: nextItems });
-        } else {
-          nativeGalleryCache.clear();
-        }
-        return nextItems;
-      });
+      setItems(data.items);
+      setLoadedTarget({ cacheKey: targetCacheKey, page: targetPage });
       if (data.connected && data.syncing && !opts.refresh && syncPollCountRef.current < BG_SYNC_MAX_POLLS) {
         clearSyncPoll();
         syncPollTimerRef.current = window.setTimeout(() => {
           syncPollCountRef.current += 1;
-          void load({ offset: 0, silent: true });
+          void load({ page: targetPage, silent: true });
         }, BG_SYNC_POLL_MS);
       } else {
         clearSyncPoll();
@@ -217,14 +285,29 @@ export function NativeGalleryPanel({
         if (!silent) setError(apiMessage(cause));
         setBackgroundSyncing(false);
         clearSyncPoll();
+        onPendingViewerTurnConsumed?.();
       }
     } finally {
       if (seq === seqRef.current) {
         if (!silent) setLoading(false);
-        setLoadingMore(false);
       }
     }
-  }, [cacheKey, clearSyncPoll, filter, query, subfolder, workflowFilter, isOriginFiltered, selectedOrigins]);
+  }, [
+    clearSyncPoll,
+    currentPage,
+    endDate,
+    filter,
+    filterSignature,
+    isOriginFiltered,
+    onPendingViewerTurnConsumed,
+    pageSize,
+    query,
+    selectedOrigins,
+    setCurrentPage,
+    startDate,
+    subfolder,
+    workflowFilter,
+  ]);
 
   useEffect(() => {
     if (!originMenuOpen) return;
@@ -245,20 +328,74 @@ export function NativeGalleryPanel({
   }, [originMenuOpen]);
 
   useEffect(() => {
+    setDraftStartDate(startDate);
+    setDraftEndDate(endDate);
+  }, [startDate, endDate, dateMenuOpen]);
+
+  useEffect(() => {
+    if (!dateMenuOpen) return;
+    function onPointerDown(event: PointerEvent) {
+      if (dateMenuRef.current && !dateMenuRef.current.contains(event.target as Node)) {
+        setDateMenuOpen(false);
+      }
+    }
+    function onKeyDown(event: KeyboardEvent) {
+      if (event.key === 'Escape') setDateMenuOpen(false);
+    }
+    document.addEventListener('pointerdown', onPointerDown);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [dateMenuOpen]);
+
+  useEffect(() => {
+    const filterChanged = prevFilterSigRef.current !== filterSignature;
+    if (filterChanged) {
+      prevFilterSigRef.current = filterSignature;
+      setCheckedIds(new Set());
+      setJumpInput('');
+      if (currentPage !== 1) {
+        setCurrentPage(1);
+        return;
+      }
+    }
+    if (prevPageRef.current !== currentPage) {
+      prevPageRef.current = currentPage;
+      setCheckedIds(new Set());
+      setJumpInput('');
+      if (shouldScrollTopRef.current) {
+        shouldScrollTopRef.current = false;
+        const rect = topRef.current?.getBoundingClientRect();
+        if (rect && rect.top < 0) {
+          topRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        }
+      }
+    }
+    if (prevRefreshTokenRef.current !== refreshToken) {
+      prevRefreshTokenRef.current = refreshToken;
+      nativeGalleryCache.clear();
+    }
+
     clearSyncPoll();
     syncPollCountRef.current = 0;
     const cached = nativeGalleryCache.get(cacheKey);
     if (cached) {
       setPage(cached.page);
       setItems(cached.items);
+      setLoadedTarget({ cacheKey, page: currentPage });
       setBackgroundSyncing(Boolean(cached.page.syncing));
     }
-    const timer = window.setTimeout(() => void load({ offset: 0, silent: Boolean(cached) }), query ? 220 : 0);
+    const timer = window.setTimeout(
+      () => void load({ page: currentPage, silent: Boolean(cached) }),
+      filterChanged && query ? 220 : 0,
+    );
     return () => {
       window.clearTimeout(timer);
       clearSyncPoll();
     };
-  }, [cacheKey, clearSyncPoll, load, query, refreshToken]);
+  }, [cacheKey, clearSyncPoll, currentPage, filterSignature, load, query, refreshToken, setCurrentPage]);
 
   const visible = useMemo(() => items
     .filter((item) => !deletedIds.has(item.id))
@@ -281,18 +418,54 @@ export function NativeGalleryPanel({
 
   const visibleById = useMemo(() => new Map(visible.map((item) => [item.id, item])), [visible]);
 
+  const totalItems = page?.total ?? 0;
+  const totalPages = computeTotalPages(totalItems, pageSize);
+  const pageMeta = useMemo<NativePageMeta>(
+    () => ({ page: currentPage, pageSize, total: totalItems, totalPages }),
+    [currentPage, pageSize, totalItems, totalPages],
+  );
+  const isCurrentPageLoaded = loadedTarget?.cacheKey === cacheKey && loadedTarget.page === currentPage;
+
+  useEffect(() => {
+    if (!isCurrentPageLoaded) return;
+    onPageDataChange?.(visible, pageMeta);
+  }, [isCurrentPageLoaded, visible, pageMeta, onPageDataChange]);
+
+  useEffect(() => {
+    if (!pendingViewerTurn) return;
+    if (!isCurrentPageLoaded || currentPage !== pendingViewerTurn.targetPage) return;
+    if (visible.length > 0) {
+      const picked = pendingViewerTurn.edge === 'first' ? visible[0] : visible[visible.length - 1];
+      onOpen(picked, visible, pageMeta);
+      onPendingViewerTurnConsumed?.();
+      return;
+    }
+    if (!loading) {
+      onPendingViewerTurnConsumed?.();
+    }
+  }, [
+    pendingViewerTurn,
+    isCurrentPageLoaded,
+    currentPage,
+    visible,
+    pageMeta,
+    loading,
+    onOpen,
+    onPendingViewerTurnConsumed,
+  ]);
+
   useEffect(() => {
     if (!initialAssetId) return;
     const matched = visibleById.get(initialAssetId);
     if (matched) {
-      onOpen(matched, visible);
+      onOpen(matched, visible, pageMeta);
       onInitialAssetConsumed?.();
       return;
     }
-    if (page && !loading && !page.has_more) {
+    if (isCurrentPageLoaded && page && !loading) {
       onInitialAssetConsumed?.();
     }
-  }, [initialAssetId, visibleById, visible, onOpen, onInitialAssetConsumed, page, loading]);
+  }, [initialAssetId, visibleById, visible, pageMeta, onOpen, onInitialAssetConsumed, isCurrentPageLoaded, page, loading]);
   const activeCheckedIds = useMemo(() => {
     return [...checkedIds].filter((id) => visibleById.has(id));
   }, [checkedIds, visibleById]);
@@ -400,7 +573,8 @@ export function NativeGalleryPanel({
     setBackfillingAttribution(true);
     try {
       const res = await backfillNativeOutputAttributions({ max_scan: 300 });
-      await load({ refresh: false, offset: 0 });
+      nativeGalleryCache.clear();
+      await load({ refresh: false, page: currentPage });
       const parts: string[] = [];
       if (res.scanned > 0) parts.push(`扫描 ${res.scanned} 张历史 PNG`);
       if (res.matched > 0) parts.push(`归属 ${res.matched} 张`);
@@ -459,17 +633,141 @@ export function NativeGalleryPanel({
     return `来源 (${selectedVisible.length})`;
   }, [isOriginFiltered, selectedOrigins, visibleOriginOptions]);
 
+  const todayIso = page?.local_date || fallbackToday || localTodayIsoFallback();
+  const draftDateInvalid = Boolean(draftStartDate && draftEndDate && draftStartDate > draftEndDate);
+  const activeDraftDatePreset = matchGalleryDatePreset(todayIso, draftStartDate, draftEndDate);
+  const dateSummaryLabel = useMemo(
+    () => formatGalleryDateRangeLabel(todayIso, startDate, endDate),
+    [todayIso, startDate, endDate],
+  );
+
+  const applyDateRange = (nextStart: string, nextEnd: string) => {
+    if (nextStart && nextEnd && nextStart > nextEnd) return;
+    setStartDate(nextStart);
+    setEndDate(nextEnd);
+    setDraftStartDate(nextStart);
+    setDraftEndDate(nextEnd);
+  };
+
+  const resetDateRange = () => {
+    applyDateRange('', '');
+  };
+
+  const handlePageSizeChange = (nextSize: number) => {
+    if (!isGalleryPageSize(nextSize) || nextSize === pageSize) return;
+    saveGalleryPageSize(nextSize);
+    setPageSize(nextSize);
+  };
+
+  const handleJumpSubmit = (event: React.FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    const parsed = Number.parseInt(jumpInput.trim(), 10);
+    if (!Number.isFinite(parsed)) return;
+    const clamped = clampGalleryPage(parsed, totalItems, pageSize);
+    setJumpInput('');
+    if (clamped !== currentPage) {
+      setCurrentPage(clamped, { scrollTop: true });
+    }
+  };
+
+  const rangeStart = totalItems > 0 && visible.length > 0 ? (currentPage - 1) * pageSize + 1 : 0;
+  const rangeEnd = rangeStart > 0 ? Math.min(totalItems, (currentPage - 1) * pageSize + visible.length) : 0;
+  const paginationTokens = useMemo(
+    () => buildPaginationTokens(currentPage, totalPages),
+    [currentPage, totalPages],
+  );
+
   const activeWorkflowTitle = useMemo(() => {
     if (!workflowFilter) return '';
     return page?.workflow_counts?.find((wf) => wf.workflow_key === workflowFilter)?.workflow_title || workflowFilter;
   }, [page?.workflow_counts, workflowFilter]);
 
   const activeSecondaryFilterCount =
-    (workflowFilter ? 1 : 0) + (isOriginFiltered ? 1 : 0) + (subfolder ? 1 : 0);
+    (isDateFiltered ? 1 : 0) + (workflowFilter ? 1 : 0) + (isOriginFiltered ? 1 : 0) + (subfolder ? 1 : 0);
 
   const driveTooltip = page?.connected
     ? `直读 Google Drive native-comfy/output/${page.account_alias ? `（${page.account_alias}）` : ''}`
     : '直读 Google Drive 原生作品目录';
+
+  const renderDateRangeBody = (opts: { closeOnApply?: boolean } = {}) => {
+    const dirty = draftStartDate !== startDate || draftEndDate !== endDate;
+    return (
+      <>
+        <div className={styles.cuDateInputsRow}>
+          <label className={styles.cuDateField}>
+            <span>起始日期</span>
+            <input
+              type="date"
+              aria-label="起始日期"
+              value={draftStartDate}
+              max={draftEndDate || undefined}
+              onChange={(event) => setDraftStartDate(event.target.value)}
+            />
+          </label>
+          <span className={styles.cuDateTil} aria-hidden>~</span>
+          <label className={styles.cuDateField}>
+            <span>终止日期</span>
+            <input
+              type="date"
+              aria-label="终止日期"
+              value={draftEndDate}
+              min={draftStartDate || undefined}
+              onChange={(event) => setDraftEndDate(event.target.value)}
+            />
+          </label>
+        </div>
+
+        {draftDateInvalid && <p className={styles.cuDateError} role="alert">起始日期不能晚于终止日期</p>}
+
+        <div className={styles.cuPresetRow} role="group" aria-label="快捷日期范围">
+          {GALLERY_DATE_PRESETS.map((preset) => {
+            const range = galleryDatePresetRange(todayIso, preset.key);
+            const active = activeDraftDatePreset === preset.key;
+            return (
+              <button
+                key={preset.key}
+                type="button"
+                className={styles.cuPresetChip}
+                data-active={active}
+                aria-pressed={active}
+                onClick={() => {
+                  applyDateRange(range.start, range.end);
+                  if (opts.closeOnApply) setDateMenuOpen(false);
+                }}
+              >
+                {preset.label}
+              </button>
+            );
+          })}
+        </div>
+
+        <div className={styles.cuDatePopoverFoot}>
+          <button
+            type="button"
+            className="button ghost small"
+            disabled={!isDateFiltered && !draftStartDate && !draftEndDate}
+            onClick={() => {
+              resetDateRange();
+              if (opts.closeOnApply) setDateMenuOpen(false);
+            }}
+          >
+            全部日期
+          </button>
+          <button
+            type="button"
+            className="button small"
+            disabled={draftDateInvalid || (!opts.closeOnApply && !dirty)}
+            onClick={() => {
+              applyDateRange(draftStartDate, draftEndDate);
+              if (opts.closeOnApply) setDateMenuOpen(false);
+            }}
+          >
+            确认
+          </button>
+        </div>
+      </>
+    );
+  };
 
   const renderOriginChecklist = () => (
     <div className={styles.originMultiList} role="group" aria-label="生成来源多选">
@@ -515,7 +813,7 @@ export function NativeGalleryPanel({
   );
 
   return (
-    <div className={`${styles.stack} ${styles.nativeGalleryStack}`} data-batch-mode={batchMode}>
+    <div ref={topRef} className={`${styles.stack} ${styles.nativeGalleryStack}`} data-batch-mode={batchMode}>
       <div className={`${styles.pageTitle} ${styles.nativeGalleryHeader}`}>
         <h2 title={driveTooltip}>
           <ImageIcon size={19} strokeWidth={1.6} aria-hidden />
@@ -532,7 +830,7 @@ export function NativeGalleryPanel({
             disabled={loading}
             aria-label={loading ? '读取中' : '刷新 Drive'}
             title={backgroundSyncing ? `后台同步中 · ${driveTooltip}` : `刷新 Drive（${driveTooltip}）`}
-            onClick={() => void load({ refresh: true, offset: 0 })}
+            onClick={() => void load({ refresh: true, page: currentPage })}
           >
             <RefreshCw size={14} className={loading || backgroundSyncing ? styles.spin : undefined} aria-hidden />
             <span className={styles.nativeActionLabelMobileHide}>{loading ? '读取中…' : '刷新'}</span>
@@ -590,14 +888,14 @@ export function NativeGalleryPanel({
                 className="button secondary small"
                 onClick={() => setCheckedIds(new Set(visible.map((a) => a.id)))}
               >
-                全选 ({visible.length})
+                全选本页 ({visible.length})
               </button>
               <button
                 type="button"
                 className="button secondary small"
                 onClick={() => setCheckedIds(new Set(visible.filter((a) => !a.favorite).map((a) => a.id)))}
               >
-                未收藏 ({visible.filter((a) => !a.favorite).length})
+                本页未收藏 ({visible.filter((a) => !a.favorite).length})
               </button>
               <button
                 type="button"
@@ -707,6 +1005,18 @@ export function NativeGalleryPanel({
               {chip('imgbed', '已上云', <Cloud size={13} strokeWidth={1.8} aria-hidden />)}
             </div>
             <div className={`${styles.filterRight} ${styles.mobileCollapsibleFilters}`} data-open={mobileFiltersOpen}>
+              <div className={`${styles.mobileOnlyFilterBlock} ${styles.galleryMobileDateBlock}`}>
+                <div className={styles.originMultiHead}>
+                  <span>日期范围</span>
+                  {isDateFiltered && (
+                    <button type="button" className={styles.originMultiReset} onClick={resetDateRange}>
+                      全部日期
+                    </button>
+                  )}
+                </div>
+                {renderDateRangeBody({ closeOnApply: false })}
+              </div>
+
               <div className={styles.mobileOnlyFilterBlock}>
                 <div className={styles.originMultiHead}>
                   <span>来源（多选）</span>
@@ -717,6 +1027,27 @@ export function NativeGalleryPanel({
                   )}
                 </div>
                 {renderOriginChecklist()}
+              </div>
+
+              <div className={`${styles.cuDatePickerWrap} ${styles.galleryDateDesktopWrap}`} ref={dateMenuRef}>
+                <button
+                  type="button"
+                  className={styles.originMultiTrigger}
+                  data-active={isDateFiltered}
+                  aria-haspopup="dialog"
+                  aria-expanded={dateMenuOpen}
+                  aria-label="按日期范围筛选作品"
+                  onClick={() => setDateMenuOpen((v) => !v)}
+                >
+                  <Calendar size={13} aria-hidden />
+                  <span>{dateSummaryLabel}</span>
+                  <ChevronDown size={13} aria-hidden />
+                </button>
+                {dateMenuOpen && (
+                  <div className={`${styles.cuDatePopover} ${styles.galleryDatePopover}`} role="dialog" aria-label="选择作品日期范围">
+                    {renderDateRangeBody({ closeOnApply: true })}
+                  </div>
+                )}
               </div>
 
               {Boolean(page?.workflow_counts?.length || workflowFilter) && (
@@ -791,6 +1122,18 @@ export function NativeGalleryPanel({
 
           {!mobileFiltersOpen && activeSecondaryFilterCount > 0 && (
             <div className={styles.mobileActiveFilters} aria-label="已启用的筛选条件">
+              {isDateFiltered && (
+                <button
+                  type="button"
+                  className={styles.activeFilterPill}
+                  onClick={resetDateRange}
+                  title="点击清除日期筛选"
+                >
+                  <Calendar size={11} aria-hidden />
+                  <span>{dateSummaryLabel}</span>
+                  <X size={11} aria-hidden />
+                </button>
+              )}
               {isOriginFiltered && (
                 <button
                   type="button"
@@ -831,6 +1174,7 @@ export function NativeGalleryPanel({
                 type="button"
                 className={styles.activeFilterReset}
                 onClick={() => {
+                  resetDateRange();
                   resetOrigins();
                   setWorkflowFilter('');
                   setSubfolder('');
@@ -838,6 +1182,43 @@ export function NativeGalleryPanel({
               >
                 清除
               </button>
+            </div>
+          )}
+
+          {page?.connected && totalItems > 0 && (
+            <div className={styles.galleryTopPagerBar} aria-label="作品分页概览">
+              <span className="muted small">
+                {rangeStart > 0
+                  ? `第 ${rangeStart}–${rangeEnd} 项 · 共 ${totalItems} 件`
+                  : `共 ${totalItems} 件`}
+              </span>
+              {totalPages > 1 && (
+                <div className={styles.galleryCompactPager} role="navigation" aria-label="快捷翻页">
+                  <button
+                    type="button"
+                    className={`button secondary small ${styles.galleryPageIconBtn}`}
+                    disabled={loading || currentPage <= 1}
+                    aria-label="上一页"
+                    title="上一页"
+                    onClick={() => setCurrentPage(currentPage - 1, { scrollTop: true })}
+                  >
+                    <ChevronLeft size={14} aria-hidden />
+                  </button>
+                  <span className={styles.galleryCompactPageInfo} aria-live="polite">
+                    {currentPage} / {totalPages}
+                  </span>
+                  <button
+                    type="button"
+                    className={`button secondary small ${styles.galleryPageIconBtn}`}
+                    disabled={loading || currentPage >= totalPages}
+                    aria-label="下一页"
+                    title="下一页"
+                    onClick={() => setCurrentPage(currentPage + 1, { scrollTop: true })}
+                  >
+                    <ChevronRight size={14} aria-hidden />
+                  </button>
+                </div>
+              )}
             </div>
           )}
 
@@ -864,7 +1245,7 @@ export function NativeGalleryPanel({
                             toggleChecked(asset.id);
                             return;
                           }
-                          onOpen(asset, visible);
+                          onOpen(asset, visible, pageMeta);
                         }}
                       >
                         {isVideo && thumbBroken ? (
@@ -966,15 +1347,103 @@ export function NativeGalleryPanel({
             </div>
           )}
 
-          {page?.has_more && (
-            <button
-              className="button secondary block"
-              type="button"
-              disabled={loadingMore}
-              onClick={() => void load({ append: true, offset: visible.length })}
-            >
-              {loadingMore ? '加载中…' : '加载更多原生作品'}
-            </button>
+          {page?.connected && totalItems > 0 && (
+            <nav className={styles.galleryPaginationBar} aria-label="作品分页导航">
+              <div className={styles.galleryPaginationMeta}>
+                <span className="muted small">
+                  {rangeStart > 0
+                    ? `第 ${rangeStart}–${rangeEnd} 项 / 共 ${totalItems} 件`
+                    : `共 ${totalItems} 件`}
+                </span>
+                <label className={`small muted ${styles.galleryPageSizeLabel}`}>
+                  <span>每页</span>
+                  <select
+                    aria-label="每页显示数量"
+                    className={styles.miniSelect}
+                    value={pageSize}
+                    onChange={(event) => handlePageSizeChange(Number.parseInt(event.target.value, 10))}
+                  >
+                    {GALLERY_PAGE_SIZE_OPTIONS.map((opt) => (
+                      <option key={opt} value={opt}>{opt} 件</option>
+                    ))}
+                  </select>
+                </label>
+              </div>
+
+              {totalPages > 1 && (
+                <div className={styles.galleryPaginationControls}>
+                  <button
+                    type="button"
+                    className="button secondary small"
+                    disabled={loading || currentPage <= 1}
+                    onClick={() => setCurrentPage(currentPage - 1, { scrollTop: true })}
+                  >
+                    <ChevronLeft size={14} aria-hidden />
+                    <span>上一页</span>
+                  </button>
+
+                  <div className={styles.galleryPageNumbers}>
+                    {paginationTokens.map((token) =>
+                      typeof token === 'number' ? (
+                        <button
+                          key={token}
+                          type="button"
+                          className={styles.galleryPageNumBtn}
+                          data-active={token === currentPage}
+                          aria-current={token === currentPage ? 'page' : undefined}
+                          disabled={loading}
+                          onClick={() => {
+                            if (token !== currentPage) setCurrentPage(token, { scrollTop: true });
+                          }}
+                        >
+                          {token}
+                        </button>
+                      ) : (
+                        <span key={token} className={styles.galleryPageEllipsis} aria-hidden>…</span>
+                      ),
+                    )}
+                  </div>
+
+                  <span className={styles.galleryMobilePageIndicator} aria-live="polite">
+                    第 {currentPage} / {totalPages} 页
+                  </span>
+
+                  <button
+                    type="button"
+                    className="button secondary small"
+                    disabled={loading || currentPage >= totalPages}
+                    onClick={() => setCurrentPage(currentPage + 1, { scrollTop: true })}
+                  >
+                    <span>下一页</span>
+                    <ChevronRight size={14} aria-hidden />
+                  </button>
+
+                  <form className={styles.galleryJumpForm} onSubmit={handleJumpSubmit}>
+                    <label className={styles.galleryJumpLabel}>
+                      <span className="muted small">跳至</span>
+                      <input
+                        type="number"
+                        min={1}
+                        max={totalPages}
+                        inputMode="numeric"
+                        aria-label="跳转到指定页码"
+                        placeholder={String(currentPage)}
+                        value={jumpInput}
+                        onChange={(event) => setJumpInput(event.target.value)}
+                      />
+                      <span className="muted small">页</span>
+                    </label>
+                    <button
+                      type="submit"
+                      className="button secondary small"
+                      disabled={loading || !jumpInput.trim()}
+                    >
+                      跳转
+                    </button>
+                  </form>
+                </div>
+              )}
+            </nav>
           )}
         </>
       )}
