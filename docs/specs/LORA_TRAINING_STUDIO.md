@@ -1,6 +1,6 @@
 # Colab LoRA 炼丹工作台（数据集、Colab 批量打标与 Anima / Krea-2 / MOSS-Image 训练）技术设计方案
 
-> **基线版本**：本文档基于 `main` 分支提交 `c80325a`（v2 原生 ComfyUI 统一架构，Alembic 基线 `0015_v2_cleanup`）编写。方案严格遵循项目既有工程原则：受控远端执行（[RUNTIME_PROTOCOL.md](../RUNTIME_PROTOCOL.md)）、宿主机零大模型/零原图囤积（[local_storage.py](../../api/app/local_storage.py)）、算力与 Google Drive 长期存储解耦（[MODEL_LIBRARY.md](../MODEL_LIBRARY.md)）、权威 CU 账本与两道熔断（[CU_ACCOUNTING_AND_FUSES.md](../CU_ACCOUNTING_AND_FUSES.md)）及原生借用互斥围栏（[reverse_borrow.py](../../api/app/gpu/reverse_borrow.py)）。
+> **基线版本**：本文档基于 `main` 分支提交 `c80325a`（v2 原生 ComfyUI 统一架构，Alembic 基线 `0015_v2_cleanup`）编写，为 **v2 审计修订稿**，已全量吸纳静态审计的 2 项 P0、5 项 P1 与 2 项收口建议。方案严格遵循项目既有工程原则：受控远端执行（[RUNTIME_PROTOCOL.md](../RUNTIME_PROTOCOL.md)）、宿主机零大模型/零原图囤积（[local_storage.py](../../api/app/local_storage.py)）、算力与 Google Drive 长期存储解耦（[MODEL_LIBRARY.md](../MODEL_LIBRARY.md)）、权威 CU 账本与两道熔断（[CU_ACCOUNTING_AND_FUSES.md](../CU_ACCOUNTING_AND_FUSES.md)）、控制面代签可续传上传会话（[model_transfer_worker.py](../../api/app/gpu/model_transfer_worker.py)）及原生借用互斥围栏（[reverse_borrow.py](../../api/app/gpu/reverse_borrow.py)）。
 
 ---
 
@@ -10,20 +10,21 @@
 
 在 ComfyUI 进阶创作场景中，面对特定画师画风、固定原创/同人角色或垂直视觉概念，仅靠底模权重与提示词工程往往难以稳定复现细节。Colab GPU Studio 已经具备了多账号调度、权威 CU 账本、两道真熔断、统一模型库、Google Drive 持久化、L0 活跃态保活与自部署 Colab 图片反推等核心底座。
 
-本方案旨在这些既有底座之上，构建一套**闭环、低成本、防白练、与原生 ComfyUI 零冲突**的 **Colab LoRA 炼丹工作台**，实现「**选图建集 → Colab 批量打标与精修 → 配方化发起训练 → 在线看丹与早停/续训 → 网格挑丹一键入库 → 创作页立即试画**」的端到端体验。
+本方案旨在这些既有底座之上，构建一套**闭环、低成本、可止损、与原生 ComfyUI 零冲突**的 **Colab LoRA 炼丹工作台**，实现「**选图建集 → Colab 批量打标与精修 → 能力驱动配方发起训练 → 在线看丹与可控早停/续训 → 网格挑丹一键入库 → 创作页立即试画**」的端到端体验。
 
 ### 1.2 已确认产品与架构决策矩阵
 
 | 维度 | 已确认决策 |
 | :--- | :--- |
 | **首批目标底模架构** | 聚焦当前主力三类现代 DiT 架构：**Anima**、**Krea-2**、**MOSS-Image**。初版仅支持**常规文生图 LoRA**（角色 / 画风 / 概念，单图 + 文本标注），**不**纳入 Krea-2 / MOSS-Image 的成对图 Edit / 多参考图训练（留作后续扩展）。 |
-| **统一训练引擎** | 首选锁定 commit 的 **`kohya-ss/musubi-tuner`** 作为统一主引擎（原生覆盖 Anima / Krea-2 / MOSS-Image，直接消费模型库单文件 `.safetensors`，内置 Latent/TE 预缓存、ConvRot INT8/FP8 与 Block Swap）。代码层封装 `TrainerBackend` 抽象，预留后续扩展 `ai-toolkit` 等后端的接口。 |
-| **数据集准备方式** | 在 **Studio 网页一站式完成**：支持从「原生作品库」多选直导入（Drive 内零流量复制，可选继承生图正向提示词）、本地多图上传、以及本地 ZIP 批量导入（自动配对同名 `.txt`）。同时保留**一键导出标准数据集 ZIP（含 `dataset.toml`）**与导入外部训练 LoRA 的互操作能力。 |
-| **批量打标策略** | 以 **Colab 自部署算力为主**（避免商业视觉 LLM API 持续 token 成本及内容审查限制）：WD14 v3 默认跑在低价 **Colab CPU**，JoyCaption / Qwen-VL 默认跑在 **Colab T4**（常驻 `llama-server` 批量连续推理）；同时保留免 GPU 通道（HF Space WD14 / 内置 LLM Vision API）作为可选补充。 |
-| **GPU 实例与池隔离** | 确立 **四池隔离架构**：原有 `native`、`reverse`、`cpu_transfer` 保持不变，新增独立 **`training`** 池。<br>1. **炼丹（`training`）**：绝对独立按需分配，跑完/早停/熔断立即销毁，绝不与 ComfyUI 混跑，也不承担打标；<br>2. **批量打标（`dataset_caption`）**：归入 `reverse` 体系，采用**显式二选一确认**——新建独立低价实例（CPU / T4，跑完即毁）或借用当前空闲的 `native` 原生实例（复用 `reverse_borrow.py` 互斥围栏），绝不复用炼丹实例。 |
-| **参数配置体验** | 采用三层渐进式表单：**场景配方（6 套预设） + 少量关键参数（常显） + 可选高级参数（折叠展开）**，兼顾防踩坑与进阶调优。 |
-| **容错、早停与续训** | 支持训练中实时 Loss 曲线与定时验证采样图预览、**一键保存并早停（`save_and_stop`）**、滚动保留最新 1 份 `save_state` 支持**用户显式断点续训**，以及触发「今日 CU 上限温和熔断」或临近硬时限时发送**优雅存盘退出信号**。 |
-| **产物入库与空间治理** | 训练结束后提供 **`Checkpoint × 验证提示词` 二维网格挑丹**，选中最佳 `.safetensors` 一键零流量归档注册至统一模型库（`category=loras`，自动带触发词/架构/训练溯源），并支持勾选**联动清理本次训练未选中的中间检查点与续训状态**以节省 Google Drive 空间。 |
+| **双受控训练引擎架构** | 保留 `TrainerBackend` 统一抽象，按上游实际维护入口拆分为两个受控后端实现（各自独立锁定 40 位 commit SHA、依赖锁文件、模型哈希与导出格式）：<br>1. **`SdScriptsBackend`**（`kohya-ss/sd-scripts`）：负责 **Anima**（`anima_train_network.py`，阶段 2 打样）与 **MOSS-Image**（`moss_image_train_network.py`，阶段 3）；<br>2. **`MusubiTunerBackend`**（`kohya-ss/musubi-tuner`）：负责 **Krea-2**（`krea2_train_network.py`，阶段 3）。 |
+| **阶段 2 前置实测门禁** | 在阶段 2 正式编码前，先完成一次真实 Colab 短跑 PoC（Anima + `sd-scripts`）：验收有限 Loss、真实验证采样图、权重落盘，以及在原生 ComfyUI 加载后 LoRA 确实生效；T4 `fp16` 与各档显存配置以实测结果定案。 |
+| **数据集准备方式** | 在 **Studio 网页一站式完成**：支持从「原生作品库」多选导入（预检区分同 Drive 账号 `files.copy` 与跨 Drive 账号受控流式传输，可选继承正向提示词）、本地多图上传、以及本地 ZIP 批量导入（自动配对同名 `.txt`）。同时保留**一键导出标准数据集 ZIP（图片与同名 `.txt` 同目录 + `dataset.toml`）**与导入外部 LoRA 的互操作能力。 |
+| **批量打标策略** | 以 **Colab 自部署算力为主**：WD14 v3 默认跑在低价 **Colab CPU**，JoyCaption / Qwen-VL 默认跑在 **Colab T4**（常驻 `llama-server` 批量连续推理）；同时保留免 GPU 通道（HF Space WD14 / 内置 LLM Vision API）作为可选补充。采用**可重放待确认结果日志 + 条目版本乐观锁**防漏标与并发编辑冲突。 |
+| **GPU 实例与四池隔离** | 原有 `native`、`reverse`、`cpu_transfer` 保持不变，新增独立 **`training`** 池：<br>1. **炼丹（`training`）**：绝对独立按需分配，跑完/早停/熔断立即销毁，绝不与 ComfyUI 混跑，也不承担打标；<br>2. **批量打标（`dataset_caption`）**：归入 `reverse` 体系，采用**显式二选一确认**——新建独立低价实例（CPU / T4，跑完即毁）或借用当前空闲的 `native` 原生实例（复用 `reverse_borrow.py` 互斥围栏），绝不复用炼丹实例。 |
+| **能力驱动的三层配方** | 采用**场景配方（6 套预设） + 少量关键参数（常显） + 可选高级参数（折叠）**三层体验；参数合法性与互斥关系由服务端按 **`backend × arch × gpu`** 动态下发能力矩阵（`capabilities`）并在提交时二次强校验。 |
+| **止损、续训与凭据机制** | 1. 确立硬优先级：**`余额底线强制熔断 / 绝对硬时限 > 优雅存盘与上传窗口（固定超时封顶） > 正常训练`**，到期先回收 VM，保留上一个已核验检查点；<br>2. 续训依赖不可变 **`manifest.json`** 冻结输入与**代际目录提交 `state/step-<N>/`**；<br>3. 绝不向 Colab 下发 Refresh Token，多小时上传复用控制面代签的 **Google Drive Resumable Upload Session URL**；<br>4. 首版**关闭** Drive 可执行 `venv` 归档缓存，统一采用锁定依赖安装，规避 Colab 镜像 ABI 漂移与校验风险。 |
+| **产物入库与清理边界** | 网格挑丹后严格执行**「仅复制（绝不 move）并核验目标 → 幂等提交模型库 `ready` → 独立且默认不勾选的显式清理」**；活跃训练及被续训引用的状态与检查点受保护拒绝清理。 |
 
 ---
 
@@ -35,38 +36,37 @@
 flowchart TB
     subgraph FE["Web 前端 (web/src)"]
         Gallery["作品库 (NativeGalleryPanel)\n多选导入数据集"]
-        DSUI["炼丹 - 数据集工作台\n上传/ZIP导入/批量打标/词频精修/导出ZIP"]
-        TrainUI["炼丹 - 发起与任务详情\n三层配方表单 / 8阶段进度 / Loss曲线 / 网格挑丹"]
+        DSUI["炼丹 - 数据集工作台\n上传 / ZIP导入 / 批量打标 / 词频精修 / 导出ZIP"]
+        TrainUI["炼丹 - 发起与任务详情\n能力驱动配方 / 8阶段进度 / Loss曲线 / 网格挑丹"]
         CreateUI["创作页 (NativeCreatePage)\n一键带入已入库 LoRA 与触发词"]
     end
 
     subgraph CP["VPS 控制面 (api / worker / watchdog)"]
-        TrainAPI["train_routes.py\n数据集CRUD / 批量打标预检与提交 / 训练任务控制"]
-        DSMgr["dataset_service.py\nDrive原图同步 / ZIP校验 / 400px缩略图 / 标签批处理"]
-        Recipe["train_recipes.py\n三大架构配方 / 白名单底模 / 受控TOML与CLI渲染"]
+        TrainAPI["train_routes.py\n数据集CRUD / 批量打标 / 能力下发 / 训练控制"]
+        DSMgr["dataset_service.py\nDrive同步 / 跨号预检 / ZIP校验 / 缩略图 / 标签批处理"]
+        Backend["train_backends.py + train_recipes.py\nSdScriptsBackend / MusubiTunerBackend / 能力校验"]
         Borrow["reverse_borrow.py\n复用原生ComfyUI互斥围栏"]
-        Sched["scheduler.py & watchdog\n四池调度 / L0保活 / 温和熔断优雅存盘 / CU账本"]
-        ModLib["model_library.py\nDrive侧零流量归档入库 (loras)"]
-        DB[("SQLite / Postgres\ntrain_datasets / train_dataset_items\ntrain_runs / train_checkpoints\ngpu_jobs / gpu_instances / gpu_leases")]
+        Sched["scheduler.py + cu_guard.py + watchdog\n四池调度 / 上传会话签发 / 止损优先级仲裁 / CU账本"]
+        ModLib["model_library.py\n仅复制核验归档入库 (loras)"]
+        DB[("SQLite / Postgres\n0016: train_datasets / train_dataset_items\n0017: train_runs / train_checkpoints\ngpu_jobs / gpu_instances / gpu_leases")]
     end
 
     subgraph Drive["Google Drive (drive.file 长期存储)"]
         DrvDS["datasets/{dataset_id}/images/"]
-        DrvRun["training-runs/{run_id}/\ncheckpoints / samples / state"]
-        DrvEnv["training-env-cache/\nmusubi-tuner 依赖缓存"]
+        DrvRun["training-runs/{run_id}/\nmanifest.json / checkpoints / samples / state/step-N"]
         DrvMod["models/by-sha256/\n底模复用与 LoRA 归档"]
     end
 
     subgraph Colab["Google Colab 远端执行层"]
-        CapVM["批量打标运行时 (POOL_REVERSE 或借用 POOL_NATIVE)\ncaption_batch_worker.py\nCPU WD14 / T4 llama-server 连续批处理"]
-        TrainVM["独立炼丹运行时 (POOL_TRAINING)\ntrain_worker.py (独立 venv)\n预缓存 Latent & TE -> DiT LoRA 训练 -> 异步回传"]
+        CapVM["批量打标运行时 (POOL_REVERSE 或借用 POOL_NATIVE)\ncaption_batch_worker.py\nCPU WD14 / T4 llama-server + 待确认结果日志"]
+        TrainVM["独立炼丹运行时 (POOL_TRAINING)\ntrain_worker.py (独立 venv)\nSdScripts / MusubiTuner + 可续传会话上传"]
     end
 
     Gallery --> DSUI
     DSUI --> TrainAPI
     TrainUI --> TrainAPI
     TrainAPI --> DSMgr
-    TrainAPI --> Recipe
+    TrainAPI --> Backend
     TrainAPI --> ModLib
     TrainAPI --> DB
     DSMgr --> DrvDS
@@ -76,14 +76,13 @@ flowchart TB
     TrainAPI --> Sched
     Sched <--> Borrow
     Sched --> DB
-    Sched -->|"受控引导 + status.json 轮询"| CapVM
-    Sched -->|"受控引导 + 信号控制 + status.json"| TrainVM
+    Sched -->|"受控引导 / acked_seq 确认"| CapVM
+    Sched -->|"受控引导 / control.json / upload_grants.json"| TrainVM
 
     CapVM <--> DrvDS
     TrainVM <--> DrvMod
     TrainVM <--> DrvDS
     TrainVM <--> DrvRun
-    TrainVM <--> DrvEnv
 ```
 
 ### 2.2 四算力池隔离与借用矩阵
@@ -103,181 +102,190 @@ VALID_POOLS = frozenset({POOL_NATIVE, POOL_REVERSE, POOL_CPU_TRANSFER, POOL_TRAI
 | **`native`** | `native_comfy` | T4 / L4 / A100 | 空闲时可被单图反推与 `dataset_caption` 临时借用（受 `reverse_borrow.fence` 保护） | 长驻空闲超时回收 + L0/L1/L2/L3 |
 | **`reverse`** | `image_reverse`、`dataset_caption` | CPU (WD14) / T4 (VLM) | 同池内短保留实例可被后续反推/打标复用 | 默认批量打标跑完即毁（`idle_retention_minutes=0`），可选短保留 5–15 分钟；不触发 L3 |
 | **`cpu_transfer`** | `model_transfer` | CPU | 不可复用/借用 | 传输完即毁；不触发 L3 |
-| **`training`** | `lora_train` | T4 / L4 / A100 / H100 | **严格独占，绝不被任何其他池复用或借用** | 开启 L0 活跃态 TFE 保活；完成后 / 早停后 / 熔断优雅落盘后**立即销毁**；**不自动触发 L3 换机**（改由用户显式一键「从最近状态续训」，防止失控烧卡） |
+| **`training`** | `lora_train` | T4 / L4 / A100 / H100 | **严格独占，绝不被任何其他池复用或借用** | 开启 L0 活跃态 TFE 保活；完成后 / 早停后 / 熔断或硬时限回收时**立即销毁**；**不自动触发 L3 换机**（由用户显式一键「从已核验状态续训」，防止失控烧卡） |
 
 ### 2.3 核心系统不变量
 
-1. **宿主机零大模型与零原图囤积**：VPS 控制面绝不加载 PyTorch / ONNX / llama.cpp，也绝不长期留存数据集原图、checkpoint 或 `save_state`；原图与训练产物统一落在 Google Drive，VPS 仅存 400px 去 EXIF WebP 缩略图与 SQLite 结构化索引。
-2. **受控代码与零任意执行**：延续 [RUNTIME_PROTOCOL.md](../RUNTIME_PROTOCOL.md) 安全模型，远端仅执行仓库审定的 `caption_batch_worker.py`、`train_worker.py` 与锁定 40 位 commit SHA 的 `musubi-tuner`；前端只能提交结构化 JSON 配置，严禁传入任意 Shell 命令、自定义 Python 脚本、任意下载 URL 或原始未校验 TOML。
-3. **训练池硬隔离**：`POOL_TRAINING` 实例在准入、调度、借用与清理路径上与 `POOL_NATIVE` / `POOL_REVERSE` 完全隔离；原生代理写操作、图片反推、批量打标均不可触碰 `training` 实例，训练环境位于 `/content/ai-studio/train/`，绝不污染 ComfyUI 插件或全局 `site-packages`。
-4. **复用原生打标零破坏不变量**：`dataset_caption` 借用 `native` 实例时，100% 沿用 [reverse_borrow.py](../../api/app/gpu/reverse_borrow.py) 的 `dispatch_lock` 互斥围栏、`/queue` 空闲校验、`/free` 只清显存不清模型、不改 `instance_pool`、不缩减原定保留时长。
-5. **批量打标增量防丢**：批量打标每完成一个小批次（默认每 5 张或每 10 秒）即通过 `status.json` 回报并原子写入 `train_dataset_items`，任何中断均不丢失已完成标注。
-6. **炼丹防白练与优雅止损**：每个保存点异步回传 `.safetensors`（及可选最新 1 份 `save_state`）至 Drive；收到用户早停、今日 CU 上限温和熔断或临近硬时限时，向训练子进程发受控保存退出信号，待当前检查点同步完成再释放 VM；余额底线强制熔断则保持立即释放止损。
-7. **产物格式与完整性闭环**：入库模型库的 LoRA 必须校验 `.safetensors` 扩展名、魔数头与 SHA-256，严禁 pickle 权重静默入库；归档写入 `AI-Studio/<owner>/models/by-sha256/` 后核对远端 Drive 大小与校验和才标记 `ready`。
-8. **幂等与单锁短事务**：创建数据集导入、批量打标作业、训练任务与断点续训均要求 `Idempotency-Key`，准入校验与状态切换在短数据库事务内完成，不持锁执行任何 Colab / Drive 外部 I/O。
-9. **本地存储治理全覆盖**：新增 `dataset-thumbs/` 与 `train-sample-thumbs/` 私有目录均纳入 [local_storage.py](../../api/app/local_storage.py) 统计与清理动作，严格执行「先删盘、后写库」与 `Cache-Control: private, no-store`。
-10. **离线零 GPU 可验证**：在 `GPU_REAL_ENABLED=0` 离线 Mock 模式下，数据集管理、ZIP 导入导出、Mock 批量打标、Mock 训练 8 阶段推进、早停/续训与挑丹入库全链路可离线运行与自动化测试。
+1. **宿主机零大模型与零原图囤积**：VPS 控制面绝不加载 PyTorch / ONNX / llama.cpp，也绝不长期留存数据集原图、checkpoint 或 `save_state`；原图与训练产物统一落在 Google Drive，VPS 仅存去 EXIF WebP 缩略图与 SQLite 结构化索引。
+2. **受控代码与零任意执行**：延续 [RUNTIME_PROTOCOL.md](../RUNTIME_PROTOCOL.md) 安全模型，远端仅执行仓库审定的 `caption_batch_worker.py`、`train_worker.py` 与锁定 40 位 commit SHA 的 `sd-scripts` / `musubi-tuner`；前端只能提交结构化 JSON 配置，严禁传入任意 Shell 命令、自定义 Python 脚本、任意下载 URL 或原始未校验 TOML。
+3. **训练池硬隔离**：`POOL_TRAINING` 实例在准入、调度、借用与清理路径上与 `POOL_NATIVE` / `POOL_REVERSE` 完全隔离；训练环境位于 `/content/ai-studio/train/`，绝不污染 ComfyUI 插件或全局 `site-packages`。
+4. **原生借用打标零破坏**：`dataset_caption` 借用 `native` 实例时，100% 沿用 [reverse_borrow.py](../../api/app/gpu/reverse_borrow.py) 的 `dispatch_lock` 互斥围栏、`/queue` 空闲校验、`/free` 只清显存不清模型、不改 `instance_pool`、不缩减原定保留时长。
+5. **批量打标可重放且尊重人工编辑**：远端结果按 `execution_id` 持久化待确认队列，控制面同事务落库与推进 `acked_seq`，并使用条目 `version` 乐观锁保护用户在途手工修改；已确认落库的结果可保留，未确认项可安全重跑。
+6. **止损优先级绝对权威**：任何情况下遵循 **`余额底线强制熔断 / 绝对硬时限 > 优雅存盘与上传窗口 > 正常训练`**；优雅上传超期必须立刻回收 VM 止损，绝不因 Drive 故障无限拖住实例空烧 CU。
+7. **无长效凭据外泄**：绝不向 Colab VM 传递 Google OAuth Refresh Token；多小时训练上传全部经由控制面按需签发的 Google Drive Resumable Upload Session URL 完成，下载短令牌由控制面按需刷新。
+8. **续训输入不可变与状态代际提交**：训练提交时冻结不可变 `manifest.json`，被引用原图受删除保护；`save_state` 按代际目录 `state/step-<N>/` 上传并核验完整后才切换活跃指针，绝不就地覆写上一代有效状态。
+9. **入库与清理严格解耦**：挑丹入库强制先**仅复制**至 `models/by-sha256/` 并核验后幂等提交 `ready`；清理中间产物为独立且默认不勾选的显式动作，且拒绝清理活跃训练或被续训引用的产物。
+10. **分期平滑升级与离线可测**：阶段 1（`0016`）与阶段 2（`0017`）使用独立 Alembic revision；在 `GPU_REAL_ENABLED=0` 离线 Mock 模式下，全部核心路径（含故障注入与并发冲突）均可零真 GPU 自动化验证。
 
 ---
 
 ## 3. 数据模型与存储布局
 
-### 3.1 新增数据库表（Alembic `0016_lora_training.py`）
+### 3.1 分期独立数据库迁移
 
-沿用 [db.py](../../api/app/db.py) 的 `CommonMixin`（`id`, `owner_id`, `state`, `version`, `data` JSON, `created_at`, `updated_at`）风格，所有表严格按 `owner_id` 隔离：
+严格拆分为两次独立 Alembic 迁移（沿用 [db.py](../../api/app/db.py) 的 `CommonMixin`：`id`, `owner_id`, `state`, `version`, `data` JSON, `created_at`, `updated_at`，全部按 `owner_id` 隔离），确保阶段 1 已部署实例平滑升级至阶段 2：
 
-#### 1. `train_datasets`（炼丹数据集）
-- `id`：`str(64)`（`tds_<uuid>`）
-- `owner_id`：`str(64)`（索引）
-- `state`：`"ready"` / `"importing"` / `"deleting"`
-- `data`（JSON）：
-  ```json
-  {
-    "name": "画师A-水彩风",
-    "description": "45张精选图，目标 Anima / Krea-2",
-    "target_arch": "anima",
-    "concept_type": "style",
-    "trigger_word": "artist_alpha_watercolor",
-    "keep_tokens": 1,
-    "drive_account_id": "acct_xxx",
-    "drive_folder_id": "<google_drive_folder_id>",
-    "image_count": 45,
-    "included_count": 43,
-    "captioned_count": 43,
-    "total_bytes": 182451200,
-    "cover_item_id": "tdi_xxx",
-    "default_caption_prompt": "Describe the subject, pose, clothing, composition and background. Ignore the painting style, brush strokes and color palette."
-  }
-  ```
+#### 阶段 1 迁移：`migrations/versions/0016_lora_datasets.py`
 
-#### 2. `train_dataset_items`（数据集图片与标注条目）
-- `id`：`str(64)`（`tdi_<uuid>`）
-- `owner_id`：`str(64)`（索引）
-- `dataset_id`：`str(64)`（索引）
-- `sha256`：`str(64)`（复合索引 `(owner_id, dataset_id, sha256)`，用于集内去重）
-- `state`：`"ready"` / `"pending_upload"` / `"deleted"`
-- `data`（JSON）：
-  ```json
-  {
-    "filename": "001.png",
-    "mime": "image/png",
-    "width": 1024,
-    "height": 1536,
-    "size_bytes": 2418200,
-    "drive_file_id": "<google_drive_file_id>",
-    "source_kind": "native_gallery",
-    "source_asset_id": "nat_xxx",
-    "included": true,
-    "caption": "artist_alpha_watercolor, 1girl, solo, standing by window...",
-    "caption_source": "colab_qwen3_vl",
-    "caption_updated_at": "2026-12-09T06:00:00Z",
-    "wd14_tags": ["1girl", "solo", "window"],
-    "vlm_caption": "A young woman standing by a sunlit window...",
-    "quality_warnings": []
-  }
-  ```
+1. **`train_datasets`（炼丹数据集）**
+   - `id`：`str(64)`（`tds_<uuid>`），`owner_id`（索引），`state`：`"ready"` / `"importing"` / `"deleting"`
+   - `data`（JSON）：
+     ```json
+     {
+       "name": "画师A-水彩风",
+       "description": "45张精选图，目标 Anima / Krea-2",
+       "target_arch": "anima",
+       "concept_type": "style",
+       "trigger_word": "artist_alpha_watercolor",
+       "keep_tokens": 1,
+       "drive_account_id": "acct_xxx",
+       "drive_folder_id": "<google_drive_folder_id>",
+       "image_count": 45,
+       "included_count": 43,
+       "captioned_count": 43,
+       "total_bytes": 182451200,
+       "cover_item_id": "tdi_xxx",
+       "default_caption_prompt": "Describe the subject, pose, clothing, composition and background. Ignore the painting style, brush strokes and color palette."
+     }
+     ```
 
-#### 3. `train_runs`（LoRA 训练运行记录）
-- `id`：`str(64)`（`trn_<uuid>`）
-- `owner_id`：`str(64)`（索引）
-- `dataset_id`：`str(64)`（索引）
-- `job_id`：`str(64)`（索引，关联 `gpu_jobs.id`，承载统一调度、执行日志、租约与 CU 账本归属）
-- `parent_run_id`：`str(64) | None`（断点续训时指向被续训的源 `train_run.id`）
-- `state`：`"queued"` / `"running"` / `"stopping"` / `"completed"` / `"stopped_early"` / `"interrupted_resumable"` / `"failed"` / `"cancelled"`
-- `data`（JSON）：
-  ```json
-  {
-    "name": "artist_alpha_anima_v1",
-    "arch": "anima",
-    "recipe_id": "anima-style-lora",
-    "backend": "musubi_tuner",
-    "backend_commit": "<pinned-40-char-sha>",
-    "trigger_word": "artist_alpha_watercolor",
-    "base_models": {
-      "dit": {"model_id": "ml_xxx", "filename": "anima-base-v1.0.safetensors", "source_mode": "library"},
-      "text_encoder": {"model_id": "ml_yyy", "filename": "qwen_3_06b_base.safetensors", "source_mode": "library"},
-      "vae": {"model_id": "ml_zzz", "filename": "qwen_image_vae.safetensors", "source_mode": "library"}
-    },
-    "dataset_snapshot": {
-      "included_count": 43,
-      "manifest_sha256": "<sha256>"
-    },
-    "config": {
-      "max_train_steps": 1200,
-      "save_every_n_steps": 300,
-      "sample_every_n_steps": 300,
-      "sample_prompts": ["artist_alpha_watercolor, 1girl, portrait...", "..."],
-      "network_dim": 16,
-      "network_alpha": 16,
-      "learning_rate": 5e-5,
-      "optimizer": "adamw8bit",
-      "lr_scheduler": "cosine",
-      "resolution": 1024,
-      "precision_mode": "bf16",
-      "block_swap": 0,
-      "save_state": true,
-      "max_cu_budget": 15.0,
-      "max_runtime_minutes": 180
-    },
-    "requested_spec": {"variant": "VARIANT_GPU", "accelerator": "T4", "shape": "SHAPE_STANDARD"},
-    "drive_run_folder_id": "<google_drive_folder_id>",
-    "progress": {
-      "stage": "train_loop",
-      "current_step": 600,
-      "total_steps": 1200,
-      "current_epoch": 5,
-      "loss_ema": 0.142,
-      "lr": 4.2e-5,
-      "it_per_sec": 0.85,
-      "eta_seconds": 705,
-      "vram_used_gb": 11.8
-    },
-    "loss_history": [{"step": 50, "loss": 0.28}, {"step": 100, "loss": 0.21}],
-    "latest_state_drive_folder_id": "<drive_state_folder_id>",
-    "latest_state_step": 600,
-    "stop_reason": null,
-    "cu_spent": 1.85
-  }
-  ```
+2. **`train_dataset_items`（数据集图片与标注条目）**
+   - `id`：`str(64)`（`tdi_<uuid>`），`owner_id`（索引），`dataset_id`（索引），`sha256`（复合索引 `(owner_id, dataset_id, sha256)`）
+   - `version`：`int`（**每次标注或状态变更自增，用于批量打标落库的乐观锁冲突保护**）
+   - `state`：`"ready"` / `"pending_upload"` / `"soft_deleted"` / `"deleted"`（被活跃或可续训训练 `manifest.json` 引用的条目删除时置 `soft_deleted` 并保留 Drive 原图直至引用解除）
+   - `data`（JSON）：
+     ```json
+     {
+       "filename": "001.png",
+       "mime": "image/png",
+       "width": 1024,
+       "height": 1536,
+       "size_bytes": 2418200,
+       "drive_file_id": "<google_drive_file_id>",
+       "source_kind": "native_gallery",
+       "source_account_id": "acct_xxx",
+       "source_asset_id": "nat_xxx",
+       "included": true,
+       "caption": "artist_alpha_watercolor, 1girl, solo, standing by window...",
+       "caption_source": "colab_qwen3_vl",
+       "caption_updated_at": "2026-12-09T06:00:00Z",
+       "wd14_tags": ["1girl", "solo", "window"],
+       "vlm_caption": "A young woman standing by a sunlit window...",
+       "quality_warnings": []
+     }
+     ```
 
-#### 4. `train_checkpoints`（训练检查点与验证样图索引）
-- `id`：`str(64)`（`tck_<uuid>`）
-- `owner_id`：`str(64)`（索引）
-- `run_id`：`str(64)`（索引）
-- `step`：`int`（索引）
-- `state`：`"uploading"` / `"ready"` / `"promoted"` / `"cleaned"`
-- `data`（JSON）：
-  ```json
-  {
-    "epoch": 5,
-    "filename": "artist_alpha_anima_v1-step00000600.safetensors",
-    "drive_file_id": "<drive_file_id>",
-    "size_bytes": 114294784,
-    "sha256": "<sha256>",
-    "samples": [
-      {
-        "prompt_index": 0,
-        "prompt": "artist_alpha_watercolor, 1girl, portrait...",
-        "seed": 42,
-        "drive_file_id": "<drive_sample_png_id>",
-        "thumb_relpath": "<owner_hash>/<run_id>/s600_p0.webp"
-      }
-    ],
-    "promoted_model_id": null,
-    "cleaned_at": null
-  }
-  ```
+3. **`train_caption_runs`（批量打标批次进度与确认游标）**
+   - `id`：`str(64)`（`tcap_<uuid>`），`owner_id`（索引），`dataset_id`（索引），`job_id`（索引，关联 `gpu_jobs.id`）
+   - `state`：`"queued"` / `"running"` / `"completed"` / `"partial_interrupted"` / `"cancelled"` / `"failed"`
+   - `data`（JSON）：
+     ```json
+     {
+       "execution_id": "<uuid4>",
+       "engine": "qwen3-vl-8b-instruct-q4",
+       "overwrite_mode": "missing_only",
+       "target_items": [
+         {"item_id": "tdi_001", "expected_version": 2}
+       ],
+       "acked_seq": 25,
+       "completed_item_ids": ["tdi_001", "..."],
+       "conflict_items": [
+         {"item_id": "tdi_009", "expected_version": 2, "actual_version": 3, "candidate_caption": "..."}
+       ],
+       "failed_items": []
+     }
+     ```
 
-#### 5. 与现有 `gpu_jobs` 的协同
-- 新增两个任务类型：`job_kind = "dataset_caption"`（`workflow_key = "tool/dataset-caption"`）与 `job_kind = "lora_train"`（`workflow_key = "tool/lora-train"`）；
-- 严禁使用 `system/` 前缀，确保在 [JobsPage.tsx](../../web/src/pages/JobsPage.tsx) 正常可见并纳入统一账单与任务历史；
-- 实例、租约、CU 账本与 Telegram 告警 100% 复用既有 `gpu_instances`、`gpu_leases`、`gpu_instance_usage_segments` 与 `gpu_ccu_ledger`。
+#### 阶段 2 迁移：`migrations/versions/0017_lora_training_runs.py`
+
+4. **`train_runs`（LoRA 训练运行记录）**
+   - `id`：`str(64)`（`trn_<uuid>`），`owner_id`（索引），`dataset_id`（索引），`job_id`（索引，关联 `gpu_jobs.id`），`parent_run_id`（`str(64) | None`，续训来源）
+   - `state`：`"queued"` / `"running"` / `"stopping"` / `"completed"` / `"stopped_early"` / `"interrupted_resumable"` / `"failed"` / `"cancelled"`
+   - `data`（JSON）：
+     ```json
+     {
+       "name": "artist_alpha_anima_v1",
+       "arch": "anima",
+       "recipe_id": "anima-style-lora",
+       "backend": "sd_scripts",
+       "backend_commit": "<pinned-40-char-sha>",
+       "trigger_word": "artist_alpha_watercolor",
+       "base_models": {
+         "dit": {"model_id": "ml_xxx", "filename": "anima-base-v1.0.safetensors", "sha256": "...", "source_mode": "library"},
+         "text_encoder": {"model_id": "ml_yyy", "filename": "qwen_3_06b_base.safetensors", "sha256": "...", "source_mode": "library"},
+         "vae": {"model_id": "ml_zzz", "filename": "qwen_image_vae.safetensors", "sha256": "...", "source_mode": "library"}
+       },
+       "manifest": {
+         "drive_file_id": "<manifest_json_drive_file_id>",
+         "sha256": "<manifest_sha256>",
+         "included_count": 43,
+         "referenced_item_ids": ["tdi_001", "..."]
+       },
+       "config": {
+         "max_train_steps": 1200,
+         "save_every_n_steps": 300,
+         "sample_every_n_steps": 300,
+         "sample_prompts": ["artist_alpha_watercolor, 1girl, portrait..."],
+         "network_dim": 16,
+         "network_alpha": 16,
+         "learning_rate": 5e-5,
+         "optimizer": "adamw8bit",
+         "lr_scheduler": "cosine",
+         "resolution": 1024,
+         "precision_mode": "fp16",
+         "cache_te_outputs": false,
+         "shuffle_caption": true,
+         "block_swap": 0,
+         "save_state": true,
+         "max_cu_budget": 15.0,
+         "max_runtime_minutes": 180
+       },
+       "requested_spec": {"variant": "VARIANT_GPU", "accelerator": "T4", "shape": "SHAPE_STANDARD"},
+       "drive_run_folder_id": "<google_drive_folder_id>",
+       "stop_control": {
+         "requested_mode": null,
+         "requested_reason": null,
+         "requested_at": null,
+         "grace_deadline_epoch": null,
+         "ack_at": null
+       },
+       "progress": {
+         "stage": "train_loop",
+         "current_step": 600,
+         "total_steps": 1200,
+         "current_epoch": 5,
+         "loss_ema": 0.142,
+         "lr": 4.2e-5,
+         "it_per_sec": 0.85,
+         "eta_seconds": 705,
+         "vram_used_gb": 11.8
+       },
+       "loss_history": [{"step": 50, "loss": 0.28}, {"step": 100, "loss": 0.21}],
+       "verified_states": [
+         {"step": 300, "drive_folder_id": "<fid_300>", "files_sha256": "...", "verified_at": "..."},
+         {"step": 600, "drive_folder_id": "<fid_600>", "files_sha256": "...", "verified_at": "..."}
+       ],
+       "latest_verified_state_step": 600,
+       "latest_verified_state_folder_id": "<fid_600>",
+       "stop_reason": null,
+       "cu_spent": 1.85
+     }
+     ```
+
+5. **`train_checkpoints`（训练检查点与验证样图索引）**
+   - `id`：`str(64)`（`tck_<uuid>`），`owner_id`（索引），`run_id`（索引），`step`（索引）
+   - `state`：`"uploading"` / `"ready"` / `"promoted"` / `"cleaned"`
+   - `data`（JSON）：含 `epoch`、`filename`、`drive_file_id`、`size_bytes`、`sha256`、`samples`（`prompt_index`、`prompt`、`seed`、`drive_file_id`、`thumb_relpath`）、`promoted_model_id`、`promote_idempotency_key`、`cleaned_at`。
+
+6. **与既有 `gpu_jobs` 的协同**
+   - 新增两个 `job_kind`：`dataset_caption`（`workflow_key = "tool/dataset-caption"`）与 `lora_train`（`workflow_key = "tool/lora-train"`）；
+   - 严禁使用 `system/` 前缀，确保在 [JobsPage.tsx](../../web/src/pages/JobsPage.tsx) 正常展示并完整纳入 CU 账本。
 
 ---
 
 ### 3.2 Google Drive 存储布局
 
-继续绑定统一模型库使用的长期存储 Drive 账号（`model_library.storage_settings().account_id`，仅需既有 `drive.file` 权限），在 `AI-Studio/<owner>/` 下新增 3 个隔离顶层目录：
+绑定统一模型库使用的长期存储 Drive 账号（`model_library.storage_settings().account_id`，仅需既有 `drive.file` 权限），在 `AI-Studio/<owner>/` 下新增 2 个隔离顶层目录（**首版不建 `training-env-cache/`**）：
 
 ```text
 AI-Studio/<owner>/
@@ -285,155 +293,155 @@ AI-Studio/<owner>/
   native-comfy/                        # 既有：原生 ComfyUI 工作流/输出/插件归档/env-cache
   datasets/                            # 新增：炼丹数据集原图存储
     <dataset_id>/
-      images/<item_id>.<ext>           # 不可变原图文件（caption 权威源在 DB，下发前动态生成 .txt）
+      images/<item_id>.<ext>           # 不可变原图文件
       meta.json                        # 轻量灾备元数据快照
   training-runs/                       # 新增：炼丹运行产物
     <run_id>/
+      manifest.json                    # 提交时冻结的不可变输入清单（图片/哈希/最终caption/底模/后端commit）
       checkpoints/<name>-step000300.safetensors
       samples/step000300_p0.png
-      state/latest/                    # 滚动覆盖仅留最新 1 份 save_state（防爆盘）
-      run_config.json                  # 实际执行配方与锁定版本快照
-  training-env-cache/                  # 新增：musubi-tuner 独立虚拟环境缓存归档
-    musubi-<commit_short>-py311-cu12x.tar.zst
+      state/
+        step-000300/                   # 代际目录：先完整上传并核验，再切换 DB 活跃指针
+        step-000600/                   # 切换成功后再异步清理 step-000300 等更老代际
 ```
 
 ### 3.3 VPS 本地轻量存储与存储治理扩展
 
-在 `data_dir` 下新增两类受治理私有缓存目录（响应头统一 `Cache-Control: private, no-store`，严格校验 `owner_id`）：
 - `data_dir/dataset-thumbs/<owner_hash>/<dataset_id>/<item_id>.webp`（400px 去 EXIF 缩略图）
 - `data_dir/train-sample-thumbs/<owner_hash>/<run_id>/s<step>_p<idx>.webp`（512px 去 EXIF 验证样图预览）
-- `data_dir/train-import-tmp/`（ZIP 导入流式解压临时目录，单请求结束后立即物理删除，纳入 `temp_and_orphans` 兜底清理）
-
-在 [local_storage.py](../../api/app/local_storage.py#L48-L57) 的 `_CLEANUP_ACTIONS` 中新增 `train_sample_thumbs`（仅清理已终态且超过保留天数的训练样图缩略图；数据集缩略图随数据集删除联动物理清理，避免误清在用数据集预览）。
+- `data_dir/train-import-tmp/`（ZIP 导入流式解压临时目录，单请求结束后 `finally` 立即物理删除，纳入 `temp_and_orphans` 兜底清理）
+- 在 [local_storage.py](../../api/app/local_storage.py#L48-L57) 的 `_CLEANUP_ACTIONS` 新增 `train_sample_thumbs`，严格执行「先删盘、后写库」与 `Cache-Control: private, no-store`。
 
 ---
 
 ## 4. 一站式数据集工作台与 Colab 批量打标设计
 
-### 4.1 三种入图通路与安全护栏
+### 4.1 三种入图通路、跨账号边界与安全护栏
 
-1. **从「原生作品库」多选直导入**：
-   - 在 [NativeGalleryPanel.tsx](../../web/src/components/NativeGalleryPanel.tsx) 多选模式新增「加入炼丹数据集」动作；
-   - 后端校验所选作品归属当前 `owner_id` 后，直接调用 Google Drive API `files.copy` 复制至 `datasets/<dataset_id>/images/`（**零 VPS 下行/上行流量**）；
-   - 自动复用作品库已有的缩略图生成 `dataset-thumbs`，并支持勾选**「继承 PNG 元数据中的正向提示词作为初始标注草稿」**（过滤掉 LoRA 语法与多余权重括号）。
+1. **从「原生作品库」多选导入（含 Drive 跨账号边界）**：
+   - 核对 [native_outputs.py:480](../../api/app/gpu/native_outputs.py#L480) 可知，每条原生作品记录自带 `account_id`，可能与数据集绑定的模型库 `drive_account_id` 不同（Google Drive `files.copy` 不支持跨账号直拷贝）；
+   - 因此引入导入预检接口（`POST /api/gpu/train/datasets/{id}/import/gallery/preview`），逐条校验归属与账号：
+     - **同 Drive 账号**：走服务端 Drive API `files.copy` 零流量复制；
+     - **跨 Drive 账号**：预检显式标注 `cross_account_count` 与预计传输体积。当 `LORA_DATASET_ALLOW_CROSS_ACCOUNT_IMPORT=1`（默认开启）时，由控制面按 **16 MiB 分块流式转发**（从源账号下载流直接写入目标账号 Drive Resumable Upload，**零 VPS 落盘**，受单次数量上限 `100` 与并发锁保护）；当该开关设为 `0` 时，预检明确拒绝跨账号条目并提示原因。
+   - 支持勾选「继承 PNG 元数据中的正向提示词作为初始标注草稿」。
 2. **本地多图上传**：
-   - 前端分批并发上传（单图上限 `32 MiB`，硬像素上限 `64 MP`，复用 Pillow 校验与魔数检查），服务端流式计算 SHA-256 查重 → 直传 Drive → 本地落盘 400px WebP 缩略图 → 立即丢弃原图缓冲。
+   - 单图上限 `32 MiB`，硬像素上限 `64 MP`（Pillow 魔数与尺寸校验），流式计算 SHA-256 集内查重 → 直传 Drive → 落盘 400px WebP 缩略图 → 立即丢弃原图缓冲。
 3. **本地 ZIP 批量导入**：
-   - 严格防 Zip Bomb 护栏：单 ZIP 上限默认 `2 GiB`（可配）、最大条目数 `2000`、最大解压总字节 `4 GiB`、压缩比异常拒绝、严格路径归一化防 `../` 穿越、忽略 `__MACOSX` 与隐藏文件；
-   - 自动识别允许的图片格式（`.png` / `.jpg` / `.jpeg` / `.webp`）与同主文件名 `.txt`（UTF-8 解码，上限 16 KiB）自动配对为初始 `caption`；
-   - 遇到集内相同 SHA-256 图片自动跳过并汇报去重计数。
+   - 防 Zip Bomb 护栏：单 ZIP 上限默认 `2 GiB`、最大条目数 `2000`、最大解压总字节 `4 GiB`、异常压缩比拒绝、严格拒绝绝对路径 / `../` / 符号链接、忽略 `__MACOSX` 与隐藏文件；
+   - 仅放行 `.png/.jpg/.jpeg/.webp` 与同目录同主文件名 `.txt`（UTF-8，上限 `16 KiB`）自动配对为初始 `caption`，集内同 SHA-256 自动去重。
 
-### 4.2 标签精修工具条与数据集导出后门
+### 4.2 标签精修工具条与标准 ZIP 导出契约
 
-- **触发词治理**：设置 `trigger_word` 与 `keep_tokens`（默认 `1`），一键批量前置到所有选中图片标注开头（自动幂等防重复前缀）；训练时自动锁定前 `keep_tokens` 个 token 不参与随机打乱与 dropout。
-- **词频统计与特征剥离（Tag 模式利器）**：前端/后端统计当前数据集内英文逗号分隔 tag 出现频次 TOP 列表，点击即可「全集移除该 tag」（炼角色时用于一键剥离固定发色/瞳色/服装词，强迫模型绑定到触发词）。
-- **批量编辑操作**：全集/勾选图片的批量查找替换（支持纯文本与安全子串）、统一追加前后缀、批量清空标注、单图 `included` 参训开关。
-- **数据体检与分桶预览**：自动检测 `< 512px` 过小图、宽高比 `> 3:1` 极端图、空标注图，并按目标分辨率（如 `1024`）预演分桶（Bucketing）分布图，提前发现单桶样本过少问题。
-- **标准 ZIP 导出后门**：`POST /api/gpu/train/datasets/{id}/export-zip` 流式打包导出 `images/<idx>.<ext>` + `<idx>.txt` + `dataset.toml`（复用 [batch_zip.py](../../api/app/batch_zip.py) 的流式压缩机制），方便用户随时迁移到本地显卡或其他云平台训练。
+- **触发词与词频治理**：支持 `trigger_word` + `keep_tokens` 一键幂等前置；统计全集英文逗号分隔 tag 词频 TOP 列表，支持一键全集移除指定高频特征词（炼角色去偏利器）；支持批量查找替换、追加前后缀、单图 `included` 开关与分辨率/长宽比体检。
+- **标准 ZIP 导出布局与临时盘预算（`POST /api/gpu/train/datasets/{id}/export-zip`）**：
+  - **目录结构严格兼容真实训练器**：图片与同名 `.txt` **位于同一目录**，根目录提供可直接被 `sd-scripts` / `musubi-tuner` 读取的 `dataset.toml`：
+    ```text
+    <dataset_slug>/
+      dataset.toml                     # image_directory = "./dataset", caption_extension = ".txt"
+      dataset/
+        0001.png
+        0001.txt
+        0002.webp
+        0002.txt
+    ```
+  - **临时盘与并发保护**：鉴于 [batch_zip.py:195](file:///home/dev/workspace/projects/colab-comfy-studio/api/app/batch_zip.py#L195) 的 `open_zip_spool()` 在超过内存阈值后会溢写至临时盘，导出接口强制施加：
+    - 并发上限：每用户最多 `1` 个、全局最多 `2` 个在途导出；
+    - 体积预算：导出前校验数据集总字节不超过 `LORA_DATASET_MAX_EXPORT_MB`（默认 `4096 MiB`）且临时盘剩余空间至少为预估体积的 `1.5× + 1 GiB`；
+    - 断连回收：使用显式 `try / finally` 与流式响应关闭钩子，客户端中途断开或异常时立即关闭并解除临时 spool 文件。
 
-### 4.3 Colab 批量打标引擎与算力分配机制（`dataset_caption`）
+### 4.3 Colab 批量打标引擎、算力分配与可重放一致性（`dataset_caption`）
 
-#### 1. 支持的打标引擎与适用推荐
+#### 1. 支持的打标引擎
 
 | 引擎 Key | 底层实现 | 最低算力 | 适用架构 | 说明 |
 | :--- | :--- | :--- | :--- | :--- |
-| `wd14-swinv2-v3` / `wd14-eva02-large-v3` | Colab `onnxruntime`（CPU） | **Colab CPU** (`~0.07 CU/h`) | **Anima**（主力） | 复用 [reverse_models.py](../../api/app/gpu/reverse_models.py) 锁定权重，100 张图约 1–2 分钟 |
-| `qwen3-vl-8b-instruct-q4` | Colab `llama-server`（CUDA） | **T4** (15GB VRAM) | **Krea-2 / MOSS-Image / Anima** | 细节与中英双语理解最强，适合自然语言描述 |
+| `wd14-swinv2-v3` / `wd14-eva02-large-v3` | Colab `onnxruntime`（CPU） | **Colab CPU** (`~0.07 CU/h`) | **Anima**（主力） | 复用 [reverse_models.py](../../api/app/gpu/reverse_models.py) 锁定权重，单进程常驻推理 |
+| `qwen3-vl-8b-instruct-q4` | Colab `llama-server`（CUDA） | **T4** (15GB VRAM) | **Krea-2 / MOSS-Image / Anima** | 细节与中英双语描述最强 |
 | `qwen25-vl-7b-captioner-relaxed-q4` | Colab `llama-server`（CUDA） | **T4** (15GB VRAM) | **Krea-2 / MOSS-Image** | 生图专精、无审查、叙事自然 |
-| `joycaption-beta-one-q4` | Colab `llama-server`（CUDA） | **T4** (15GB VRAM) | **Krea-2 / Anima** | 欧美/二次元风格化描述能力强 |
-| `anima-dual`（串联模式） | 同机先 WD14 后 Qwen-VL/JoyCaption | **T4** (15GB VRAM) | **Anima**（双模态推荐） | 一次开机输出 `tags + natural language` 组合标注 |
-| `hf_space_wd14` / `llm_api`（可选免 GPU） | 复用既有免 GPU 反推链路 | **免 GPU** | 轻量/小批量补标 | 作为低图量或零 CU 备选保留 |
+| `joycaption-beta-one-q4` | Colab `llama-server`（CUDA） | **T4** (15GB VRAM) | **Krea-2 / Anima** | 欧美/二次元风格化描述强 |
+| `anima-dual`（串联） | 同机先 WD14 后 VLM | **T4** (15GB VRAM) | **Anima**（双模态推荐） | 一次开机输出 `tags + natural language` 组合标注 |
+| `hf_space_wd14` / `llm_api`（可选免 GPU） | 复用既有免 GPU 反推链路 | **免 GPU** | 轻量补标 | 零 CU 备选 |
 
-#### 2. GPU 实例分配决策（与炼丹实例解耦）
+#### 2. GPU 实例分配策略（与炼丹实例完全解耦）
 
-沿用单图反推的「**预检 → 显式二次确认弹窗 → 提交**」三步交互（`POST /api/gpu/train/datasets/{id}/caption/preview` → `POST /api/gpu/train/datasets/{id}/caption/jobs`）：
+沿用单图反推的「**预检 → 显式二次确认弹窗 → 提交**」三步交互（绝不允许选择或复用 `POOL_TRAINING` 实例）：
+- **WD14 v3**：默认推荐 **新建独立 Colab CPU 实例（跑完即毁）**；有空闲 `native` 实例也列出供“0 等待复用”，若为 L4/A100 标示「无需占用大卡」。
+- **VLM 或串联模式**：
+  - 存在空闲 `native` 实例（显存 ≥ 15GB、规格 `T4/L4`）且待打标图数 `≤ 80` 张 → 推荐 **借用该空闲 `native` 实例**（经 [reverse_borrow.py](../../api/app/gpu/reverse_borrow.py) 互斥围栏保护，明示预计占用分钟数）；
+  - 无空闲 `native` 实例、或 `native` 为 `A100/H100`、或待打标图数 `> 80` 张 → 推荐 **新建独立 T4 实例（默认跑完即毁，可选 5–15 分钟短保留）**。
 
-- **硬约束**：`dataset_caption` 绝不允许选择或复用 `POOL_TRAINING` 实例。
-- **智能推荐规则（弹窗展示推荐徽章，最终由用户显式勾选 `target_mode`）**：
-  1. 选 **WD14 v3**：默认推荐 **新建独立 Colab CPU 实例（跑完即毁）**；若存在空闲 `native` 实例也列出供“0 等待复用”，但当 `native` 为 L4/A100 时标注「无需占用大卡」。
-  2. 选 **VLM（JoyCaption / Qwen-VL）或串联模式**：
-     - 当存在空闲 `native` 实例、显存 ≥ 15GB、规格为 `T4` / `L4`、且待打标图数 `≤ 80` 张时：推荐 **借用该空闲 `native` 实例**（免新卡排队与开机摊销，明示预计占用分钟数与借用期间暂停出图）；
-     - 无空闲 `native` 实例、或 `native` 为 `A100/H100`、或待打标图数 `> 80` 张时：推荐 **新建独立 T4 实例（跑完立即销毁）**，并允许手动勾选 `5 / 15` 分钟短保留以便连续打标多个数据集。
+#### 3. 批量打标 Worker 与可重放回报 / 并发编辑冲突规则
 
-#### 3. 批量打标 Worker（`caption_batch_worker.py`）核心优化
-
-1. **常驻进程单次加载模型**：
-   - VLM 模式在 Colab 本机 `127.0.0.1:<random_free_port>` 拉起预编译 `llama-server`（复用 [reverse_models.py](../../api/app/gpu/reverse_models.py#L31-L38) 锁定的 `LLAMA_ARTIFACTS` 与 `/content/ai-studio/reverse-models/`，并复用 Drive 侧 VLM 权重缓存），加载一次权重后通过本地 HTTP 循环推理完整批次，彻底消除逐图冷启动开销。
-   - WD14 模式在单一 Python 进程中常驻 `onnxruntime.InferenceSession` 顺序推理。
-2. **Colab 直拉 Drive 原图**：
-   - Payload 仅携带 `[{item_id, drive_file_id, sha256}]` 清单与短期 Drive 只读令牌，Colab 并发拉图到本地 `/content/ai-studio/caption-batch/<execution_id>/`，不经过 VPS 中转；每张图处理完即清理本地临时图。
-3. **数据集级去偏提示词模板**：
-   - 内置三套针对炼丹优化的 VLM System Prompt：
-     - **画风去偏模板**：要求详细描述人物、服饰、动作、构图、背景，**刻意省略画风、笔触、上色质感与渲染媒介**；
-     - **角色去偏模板**：要求重点描述场景、姿势、表情、光线与可变服饰，**刻意省略角色的固定五官/发色/瞳色/标志性特征**；
-     - **完整描述模板**：客观全面描述画面。
-   - 允许用户在数据集层面自定义并保存该提示词。
-4. **增量回写与断点续标**：
-   - Worker 每处理完 `5` 张图（或每 `10` 秒）将结果增量写入 `status.json` 的 `batch_results` 滑动批次（带单调序号 `cursor`）；控制面 `Scheduler` 轮询拉取后立即落库 `train_dataset_items` 并推进确认游标；
-   - 任何中途取消、超时或 Colab 回收后，已完成项全部安全持久化，下次默认勾选「仅打标未完成/空标注项」续跑。
+1. **常驻单次加载 + Drive 直拉原图**：VLM 模式起本机 `127.0.0.1` `llama-server` 仅加载一次权重连续处理整批图；Colab 凭控制面下发的短期只读令牌直拉 Drive 原图至 `/content/ai-studio/caption-batch/<execution_id>/`（若耗时超 45 分钟由控制面在轮询周期刷写更新后的短令牌），每张图处理完即删本地临时图。
+2. **去偏提示词模板**：内置「画风去偏」「角色去偏」「完整客观」三套 VLM System Prompt，支持数据集级自定义保存。
+3. **可重放待确认结果日志（防轮询落后丢结果）**：
+   - 远端按 `execution_id` 维护 append-only 的 `pending_results.jsonl`，每条记录分配严格单调递增序号 `seq`（`{seq, item_id, caption, wd14_tags, vlm_caption, error}`）；
+   - `status.json` 暴露 `max_seq` 与未确认窗口，控制面按 `after_seq = train_caption_runs.acked_seq` 分页拉取全部未确认条目；**只有控制面在轮询请求中显式回传最新 `acked_seq` 后，远端才可裁剪 `seq <= acked_seq` 的旧记录**。
+4. **同事务落库 + 乐观锁编辑冲突保护**：
+   - 控制面启动打标时在 `train_caption_runs.target_items` 快照每个待处理项的 `expected_version`；
+   - 收到结果批次时在**同一数据库事务**内：
+     - 跳过 `seq <= acked_seq`（幂等防重复回报）；
+     - 校验 `train_dataset_items.version == expected_version`：
+       - **版本一致**：更新 `caption`、`version += 1`，将 `item_id` 写入 `completed_item_ids`；
+       - **版本已变（用户在打标期间手工改过该图）**：**绝不静默覆盖**，将新生成结果写入 `conflict_items`（保留人工版本，前端高亮提示用户选择“采用新标 / 保留手改”），同样计入已处理避免死循环；
+     - 同事务推进 `train_caption_runs.acked_seq`。
+   - **明确续跑语义**：承诺为**「已确认落库的结果保留，未确认项可重跑」**。无论最初是「仅补标空标注」还是「覆盖重打标」，续跑均精确筛选 `target_items - completed_item_ids - resolved_conflicts` 中的未确认条目，不再依赖“是否为空”猜测。
 
 ---
 
-## 5. 训练引擎抽象、三大架构配方与三层参数体系
+## 5. 双训练引擎抽象、后端能力矩阵与三层配方体系
 
-### 5.1 受控引擎抽象（`TrainerBackend` + `musubi-tuner`）
+### 5.1 双受控训练后端（`TrainerBackend`）
 
-后端定义统一的 `TrainerBackend` 接口（位于 `api/app/gpu/train_backends.py`）：
-- `validate_config(arch, recipe, params, compute_spec) -> ValidatedTrainPlan`
-- `render_remote_plan(plan) -> RemoteTrainPayload`（生成锁定版本的 `dataset.toml` 内容与参数化 CLI 列表，严禁拼 Shell 字符串）
-- `parse_progress(stdout_line, metrics_file) -> ProgressSnapshot`
+在 `api/app/gpu/train_backends.py` 定义统一抽象 `TrainerBackend`：
+- `capabilities(arch, gpu_spec) -> BackendCapabilities`（返回允许的精度档位、缓存开关、互斥约束与参数合法区间）
+- `validate_and_normalize(arch, recipe, params, gpu_spec) -> ValidatedTrainPlan`
+- `render_remote_plan(plan) -> RemoteTrainPayload`（生成锁定结构的 `dataset.toml` 与纯参数数组，严禁拼 Shell 字符串）
+- `parse_metrics(stdout_line, metrics_file) -> MetricEvent | None`
 
-首期唯一启用的实现为 **`MusubiTunerBackend`**（锁定 `kohya-ss/musubi-tuner` 精确 40 位 commit SHA 及配套 Python 依赖锁定文件），远端采用 `Popen([...], shell=False)` 分步执行：
-1. 预缓存 Latent（如 `krea2_cache_latents.py` / `anima_cache_latents.py` / `moss_cache_latents.py` 等对应脚本）
-2. 预缓存 Text Encoder 输出（对应 `*_cache_text_encoder_outputs.py`）
-3. 主训练循环（对应 `*_train_network.py`）
+两个具体受控实现各自独立锁定上游仓库 40 位 commit SHA 与 `requirements` 锁文件：
 
-> **注意（实施前版本核验门禁）**：在进入 Phase 2 编码前，必须先对上游 `kohya-ss/musubi-tuner` 目标 commit 的实际脚本文件名、CLI 参数名与三架构最新实测兼容性做一次锁定校验，并把实测通过的 40 位 commit SHA 写入 `api/app/gpu/train_backends.py` 常量与 `train-env-cache` 缓存键中。
+| 后端实现 | 上游仓库 | 负责架构与训练入口 | 备注 |
+| :--- | :--- | :--- | :--- |
+| **`SdScriptsBackend`** | `kohya-ss/sd-scripts` | **Anima**（`anima_train_network.py`）<br>**MOSS-Image**（`moss_image_train_network.py`） | 阶段 2 先打样 Anima；原生支持 `--run_control`，便于实现可控安全保存点早停 |
+| **`MusubiTunerBackend`** | `kohya-ss/musubi-tuner` | **Krea-2**（`krea2_train_network.py` + `krea2_cache_latents.py` + `krea2_cache_text_encoder_outputs.py`） | 阶段 3 接入；支持 `--fp8_base --fp8_scaled` / `--convrot_int8` / `--block_swap` / `--turbo_lora` |
 
-### 5.2 三大架构“训练底模 vs 推理底模”与显存矩阵
+> **阶段 2 编码前强制 PoC 门禁**：在正式编写阶段 2 代码前，必须在真实 Colab（T4 与 L4）上用目标锁定 commit 跑通一次 Anima 短跑训练，实测并冻结：
+> 1. `sd-scripts` 目标 40 位 commit SHA 与完整依赖锁文件；
+> 2. 有限 Loss 收敛、定时验证采样图正常生成、`.safetensors` 落盘格式；
+> 3. 产物 LoRA 加载到原生 ComfyUI `anima-base-t2i` 工作流中肉眼可确认生效；
+> 4. T4（`fp16` 稳态参数与显存峰值）与 L4（`bf16` 参数与显存峰值）的最终配方定值。
 
-对照 [native_presets.py](../../api/app/gpu/native_presets.py#L53-L150)，为每类架构维护独立的**训练底模目录（`TRAIN_BASE_MODEL_CATALOG`）**，明确区分「训练用底模」与「推理用底模」：
+### 5.2 三大架构训练底模、显存护栏与后端互斥约束
 
-| 架构 | 训练用 DiT 底模（推荐） | 配套 TE / VAE（可复用模型库） | 最低 / 推荐 GPU | 关键显存与数值护栏 |
-| :--- | :--- | :--- | :--- | :--- |
-| **Anima** | `anima-base-v1.0.safetensors` (~4.1GB，**直接复用现有预设**) | `qwen_3_06b_base.safetensors` + 对应 VAE | 最低 **T4 (16GB)** / 推荐 **T4 或 L4** | **T4 强制禁用 `bf16` 切 `fp16` 稳态配置**；L4+ 默认 `bf16`；开启预缓存后显存占用极低 |
-| **Krea-2** | **Krea-2 RAW**（非蒸馏 12B 原版底模，**禁止拿 `krea2_turbo_fp8` 直接训练**） | `qwen3vl_4b` + `qwen_image_vae.safetensors` | 最低 **L4 (24GB)** / 推荐 **L4 或 A100** | **强制先缓存 Latent + 4B Qwen3-VL TE 再卸载**；L4 默认启用 `--fp8_base`（或 `--convrot_int8`）+ 自动计算 `block_swap` + `gradient_checkpointing`；验证采样支持挂 Turbo LoRA 加速出图；练完的 LoRA 兼容 RAW 与 Turbo 推理 |
-| **MOSS-Image** | **MOSS-Image Base**（5B 非蒸馏版；SFT 作为高级选项开放并提示降步数） | `qwen3.5_9b` + `flux2-vae.safetensors` | 最低 **L4 (24GB)**（T4 实验性高 swap） / 推荐 **L4 或 A100** | **强制冻结并预缓存 9B Qwen3.5 TE 后彻底释放内存/显存**；L4 默认 `bf16` 或 `convrot_int8` + 轻量 `block_swap`；**严格收敛步数默认上限（600–1200 步）**防止过拟合崩图 |
+对照 [native_presets.py](../../api/app/gpu/native_presets.py#L53-L150) 维护训练底模白名单 `TRAIN_BASE_MODEL_CATALOG`（严格区分训练用底模与推理用底模）：
 
-底模拉取完全沿用既有 `model_download_priority`（`drive_first` / `external_first`）与 `range6` 6 路并发校验逻辑：若模型库已有对应文件则走 Drive 内网拉取，否则从白名单 HF 源按锁定 SHA-256 直拉 Colab 本地 SSD，不强制提前占用 Drive 空间。
+| 架构 | 后端 | 训练用 DiT 底模（推荐） | 配套 TE / VAE | 最低 / 推荐 GPU | 服务端强制能力约束（`capabilities`） |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **Anima** | `sd_scripts` | `anima-base-v1.0.safetensors`（直接复用现有预设） | `qwen_3_06b_base.safetensors` + 配套 VAE | 最低 **T4** / 推荐 **T4 或 L4** | 1. **T4 禁用 `bf16`**，仅允许经 PoC 验证的 `fp16` 稳态配置；<br>2. **`cache_te_outputs` 与 `shuffle_caption` 严格互斥**：开启 `shuffle_caption`（角色配方默认）时强制关闭 TE 静态缓存（`qwen_3_06b_base` 仅 1.2GB，在线编码轻量）；开启 TE 缓存时强制关闭 `shuffle_caption` |
+| **Krea-2** | `musubi_tuner` | **Krea-2 RAW**（12B 非蒸馏原版，**禁止拿 `krea2_turbo_fp8` 直接训练**） | `qwen3vl_4b` + `qwen_image_vae.safetensors` | 最低 **L4** / 推荐 **L4 或 A100** | 1. **强制先缓存 Latent + 4B Qwen3-VL TE 后卸载**（关闭 `shuffle_caption`）；<br>2. **FP8 必须成对下发 `--fp8_base` + `--fp8_scaled`**，不得单传；<br>3. **采样与 `block_swap` 互斥约束**：启用 `block_swap` 时禁止走完整 Turbo 底模采样，改为 `--turbo_lora` 或兼容采样路径，且验证采样显存峰值必须纳入 L4 实测验收 |
+| **MOSS-Image** | `sd_scripts` | **MOSS-Image Base**（5B 非蒸馏版；SFT 作为高级选项开放并警示降步数） | `qwen3.5_9b` + `flux2-vae.safetensors` | 最低 **L4** / 推荐 **L4 或 A100** | 1. **强制冻结并预缓存 9B Qwen3.5 TE 后释放显存**（同步禁用 `shuffle_caption`）；<br>2. 收紧默认步数上限（600–1200 步）防止快速过拟合 |
 
-### 5.3 六套预置场景配方（`TRAIN_RECIPES`）
+### 5.3 六套预置场景配方（初版默认参考值，以 PoC 实测微调定案）
 
-| 配方 ID | 名称 | 默认 `dim/alpha` | 默认学习率 | 优化器 | 默认总步数 | 默认保存/采样间隔 | 特点说明 |
+| 配方 ID | 后端 | 默认 `dim/alpha` | 默认 LR | 优化器 | 默认总步数 | 保存/采样间隔 | 缓存与增强默认策略 |
 | :--- | :--- | :---: | :---: | :--- | :---: | :---: | :--- |
-| `anima-character` | **Anima · 角色 LoRA** | `16 / 16` | `5e-5` | `adamw8bit` | `1200` | 每 `300` 步（4 个点） | 保护原底模文本对齐，支持 Tag 随机打乱（保留触发词） |
-| `anima-style` | **Anima · 画风 LoRA** | `32 / 16` | `8e-5` | `adamw8bit` | `1600` | 每 `400` 步（4 个点） | 较高 rank 捕捉笔触/色彩分布，关闭水平翻转可选 |
-| `krea2-character` | **Krea-2 · 角色 LoRA** | `16 / 16` | `1e-4` | `adamw8bit` | `1200` | 每 `300` 步（4 个点） | RAW 训 + Turbo 采样预览，L4 自动配 FP8 + block swap |
-| `krea2-style` | **Krea-2 · 画风 LoRA** | `32 / 16` | `1e-4` | `adamw8bit` | `1500` | 每 `300` 步（5 个点） | 侧重构图、光影与材质风格迁移 |
-| `moss-character` | **MOSS-Image · 角色 LoRA** | `16 / 16` | `8e-5` | `adamw8bit` | `800` | 每 `200` 步（4 个点） | MOSS 收敛极快，刻意收紧步数并高频留点防过拟合 |
-| `moss-style` | **MOSS-Image · 画风 LoRA** | `24 / 16` | `1e-4` | `adamw8bit` | `1000` | 每 `200` 步（5 个点） | 冻结 9B TE 预缓存，高保真保留中英双语提示词能力 |
+| `anima-character` | `sd_scripts` | `16 / 16` | `5e-5` | `adamw8bit` | `1200` | 每 `300` 步 | `cache_latents=true`，`cache_te_outputs=false`，`shuffle_caption=true`（锁 `keep_tokens`） |
+| `anima-style` | `sd_scripts` | `32 / 16` | `8e-5` | `adamw8bit` | `1600` | 每 `400` 步 | `cache_latents=true`，`cache_te_outputs=true`，`shuffle_caption=false` |
+| `krea2-character` | `musubi_tuner` | `16 / 16` | `1e-4` | `adamw8bit` | `1200` | 每 `300` 步 | `cache_latents=true`，`cache_te_outputs=true`，L4 默认 `fp8_base+fp8_scaled` |
+| `krea2-style` | `musubi_tuner` | `32 / 16` | `1e-4` | `adamw8bit` | `1500` | 每 `300` 步 | 同上，较高 rank 捕捉构图光影风格 |
+| `moss-character` | `sd_scripts` | `16 / 16` | `8e-5` | `adamw8bit` | `800` | 每 `200` 步 | `cache_latents=true`，`cache_te_outputs=true`，高频留点防早熟 |
+| `moss-style` | `sd_scripts` | `24 / 16` | `1e-4` | `adamw8bit` | `1000` | 每 `200` 步 | 同上 |
 
-### 5.4 三层参数表单契约
+### 5.4 三层参数表单与能力驱动校验
 
-1. **第 1 层：场景配方卡片（必填单选）**
-   选定 6 套配方之一后，自动填充全部默认参数并锁定合法底模架构与最低 GPU 门槛。
-2. **第 2 层：核心参数区（常显，7 项）**
-   - 数据集选择（展示有效图数、标注覆盖率；未打标图占比 > 0 时弹出温和提示并支持跳转补标）；
-   - 训练底模（默认命中白名单推荐 Base/RAW，支持从模型库切换同架构底模）；
-   - 产物名称 & 触发词（默认继承数据集 `trigger_word`）；
-   - 训练总步数（`200..6000`）与保存/采样步长间隔（控制最终产出 `2..10` 个检查点）；
-   - 验证采样提示词（`1..4` 条，默认自动附带触发词示例，固定 Seed 便于跨步数公平对比）；
-   - 目标 GPU 规格（按架构显存门槛过滤，联动 [rates.py](../../api/app/gpu/rates.py) 展示实时动态小时费率与预估 CU 区间）；
-   - **单次任务护栏**：单次 CU 软预算（可选，默认 `0` 表示跟随全局熔断）+ 单次最大运行时长（默认 `180` 分钟，上限 `600` 分钟）。
-3. **第 3 层：高级参数区（默认折叠，按需展开）**
-   - 网络：`network_dim`（`4..128`）、`network_alpha`（`1..128`）；
-   - 优化器与调度：`optimizer`（`adamw8bit` / `adafactor` / `prodigy`）、`learning_rate`、`lr_scheduler`（`cosine` / `constant_with_warmup` / `linear`）、`lr_warmup_ratio`（`0..0.3`）；
-   - 数据与分桶：`resolution`（`512 / 768 / 1024`）、`batch_size`（`1..4`）、`gradient_accumulation_steps`（`1..8`）、`caption_dropout_rate`（`0..0.3`）、`shuffle_caption`（Anima 常用）、`flip_aug`（默认关）；
-   - 显存与续训：`precision_mode`（`auto / bf16 / fp16 / fp8_base / convrot_int8`，选 T4 时服务端强制拒绝 `bf16`）、`block_swap`（`auto` 或手动整数层数）、`save_state`（默认开，仅滚动保留最新 1 份）。
+- **第 1 层（场景配方卡片）**：选定 6 套配方之一，自动拉取对应 `backend × arch × gpu` 能力矩阵。
+- **第 2 层（核心必填/常显区，7 项）**：数据集、训练底模、产物名称与触发词、总步数与保存/采样步长、验证采样提示词（1–4 条固定 Seed）、目标 GPU（按显存门槛过滤 + 动态费率 CU 预估）、单次任务护栏（单次 CU 软预算 + 单次最大运行时长）。
+- **第 3 层（高级参数折叠区）**：`network_dim` / `network_alpha`、优化器与调度器、`resolution` / `batch_size` / `gradient_accumulation_steps`、`caption_dropout_rate`、`shuffle_caption`（受 `capabilities` 实时联动开关）、`flip_aug`、`precision_mode`、`block_swap`、`save_state`。所有互斥规则前后端共享同一份能力契约，提交时服务端二次强校验拒绝非法组合。
 
 ---
 
-## 6. Colab 远端训练作业协议（`lora_train`）与容错状态机
+## 6. Colab 远端训练作业协议（`lora_train`）、止损契约与续训闭环
 
 ### 6.1 八阶段受控状态机
 
@@ -441,55 +449,73 @@ AI-Studio/<owner>/
 stateDiagram-v2
     [*] --> allocate_gpu: 提交训练任务 (POOL_TRAINING)
     allocate_gpu --> prepare_env: 分配独立 VM 成功
-    prepare_env --> fetch_models: 恢复 train-env-cache / uv 安装 musubi-tuner
+    prepare_env --> fetch_models: uv 锁定依赖安装受控后端 (首版无 Drive venv 缓存)
     fetch_models --> fetch_dataset: range6 拉取 DiT/TE/VAE 到本地 SSD
-    fetch_dataset --> cache_latents: 拉取数据集原图 + 生成 captions/*.txt & dataset.toml
-    cache_latents --> cache_te_outputs: 预缓存 VAE Latent 并卸载 VAE
-    cache_te_outputs --> train_loop: 预缓存 Text Encoder 并卸载 TE
-    train_loop --> train_loop: 周期上报 Loss / 异步上传 checkpoint & state / 出验证样图
-    train_loop --> finalize_cleanup: 达到总步数 / 早停信号 / 温和熔断优雅存盘
-    finalize_cleanup --> [*]: 核验 Drive 产物 -> 立即释放 VM -> 发 Telegram 通知
+    fetch_dataset --> cache_latents: 按不可变 manifest.json 拉图并生成同目录 .txt
+    cache_latents --> cache_te_outputs: 预缓存 Latent 并卸载 VAE
+    cache_te_outputs --> train_loop: 按能力开关执行 TE 缓存或直进训练
+    train_loop --> graceful_stopping: 用户早停 / 温和熔断 / 单次预算 / 距硬时限缓冲
+    train_loop --> finalize_cleanup: 达到目标总步数
+    graceful_stopping --> finalize_cleanup: 存盘上传完成 或 优雅上传窗口到期强制截断
+    train_loop --> force_teardown: 余额底线强制熔断 / 到达绝对硬时限 / 用户强停
+    graceful_stopping --> force_teardown: 优雅窗口期间触发余额底线或到达绝对硬时限
+    finalize_cleanup --> [*]: 核验产物 -> 释放 VM -> 发 Telegram 通知
+    force_teardown --> [*]: 立即强制释放 VM 止损 (保留上一已核验检查点)
 ```
 
-每个阶段均由 `train_worker.py` 原子写入 `/content/ai-studio/<execution_id>/status.json`（与 [RUNTIME_PROTOCOL.md](../RUNTIME_PROTOCOL.md) 保持一致），字段包含：`stage`、`stage_progress`、`current_step`、`total_steps`、`current_epoch`、`loss`、`loss_ema`、`lr`、`it_per_sec`、`eta_seconds`、`vram_used_gb`、`vram_total_gb`、`uploaded_checkpoints`、`latest_samples`、`latest_state`。
+### 6.2 环境安装、模型拉取与多小时凭据续传（零 Refresh Token 外泄）
 
-### 6.2 环境加速与本地 SSD 空间治理
+1. **首版关闭 Drive 可执行 `venv` 缓存**：
+   - 在 `/content/ai-studio/train/venv` 中使用 `uv` 按仓库内置锁定依赖清单安装对应后端（`sd-scripts` 或 `musubi-tuner` 锁定 commit），彻底避免把二进制可执行 venv 归档存 Drive 带来的 Colab CUDA/Python ABI 漂移与校验隐患；
+   - 保留 `LORA_TRAIN_ENV_CACHE_ENABLED=0` 配置项，待后续实测冷启动耗时确有瓶颈、并补全 ABI 键 + 锁文件 + SHA-256 信任校验契约后再评估启用。
+2. **模型与数据集拉取（短令牌按需刷新）**：
+   - 模型复用既有 `drive_first` / `external_first` + `range6` 6 路并发拉取并校验 SHA-256；数据集按冻结的 `manifest.json` 并行拉至本地 SSD 并落地同目录 `.txt`；
+   - 仅下发短期只读 Drive Access Token 至 `0600` 令牌文件；若拉取阶段临近过期或遇 401，Worker 通过 `status.json` 请求续期，由控制面刷新 OAuth 后下发新短令牌。
+3. **多小时产物上传（完全复用控制面代签可续传上传会话）**：
+   - 遵循 [model_transfer_worker.py:1-6](../../api/app/gpu/model_transfer_worker.py#L1-L6) 安全模式，**绝不向 Colab VM 发送 Google Refresh Token**；
+   - 每当产出新检查点 `.safetensors`、验证样图 `.png` 或代际状态文件 `state/step-<N>/*`，Worker 在 `status.json` 声明 `upload_requests: [{artifact_id, kind, step, filename, size_bytes, sha256}]`；
+   - 控制面（持有加密 Refresh Token）自动刷新有效 OAuth 凭据，为每个文件在目标 Drive 目录创建 **Google Drive Resumable Upload Session URL**，写回远端 `upload_grants.json`；
+   - Worker 仅允许向白名单上传域名（`www.googleapis.com` / `content.googleapis.com`）以 16–64 MiB 分块直传，单文件上传设硬超时封顶；遇 401/404/410 时上报 `grant_expired` 由控制面重新签发新 Session URL，无缝支持 6+ 小时训练而零凭据过期中断。
 
-- **独立环境缓存**：首次成功构建 `/content/ai-studio/train/venv` 后，将打包归档（按 `musubi_commit + python_ver + cuda_major` 哈希命名）上传至 Drive `training-env-cache/`；后续新机优先拉取解压，冷启动时间压缩至 ~1–2 分钟。
-- **SSD 空间预检**：拉模型与数据集前检测 `/content` 剩余空间，若不足 `模型总体积 + 数据集体积 + 15 GB 预留` 则提前快速失败并给出明确提示（例如建议切 HighRAM / L4 更大盘或关闭 `save_state`）。
-- **绝不挂载 FUSE 训练**：数据集与底模一律先落地 Colab 本地 SSD 再进入缓存与训练，彻底规避 rclone FUSE 随机读 I/O 抖动饿死 GPU。
+### 6.3 止损契约与优先级仲裁（阶段 2 必落地）
 
-### 6.3 在线看丹、早停控制与熔断/续训联动
+补齐与 [cu_guard.py](../../api/app/gpu/cu_guard.py#L263-L294) 和 [scheduler.py](../../api/app/gpu/scheduler.py#L2901-L2915) 的精确衔接：
 
-控制面通过轻量控制文件（经 Colab Kernel/Runtime 写入 `/content/ai-studio/<execution_id>/control.json`）向运行中的 `train_worker.py` 下发异步信号：
+1. **四级硬优先级（高位永远抢占低位）**：
+   - **P0（最高，立即强停）**：**余额底线强制熔断**、**到达绝对硬时限 `hard_deadline_epoch`**、**用户显式点击「立即强停」** → 无论当前处于训练还是优雅存盘上传阶段，立刻终止训练进程并强制释放 VM 止损，回退保留上一个 `state="ready"` 且已核验的检查点。
+   - **P1（触发优雅存盘与上传窗口）**：**用户点击「保存并早停」**、**今日 CU 上限温和熔断**（在 `cu_guard.py` 中对 `POOL_TRAINING` 专设分支：立即置 `stop_control.requested_mode="save_and_stop"`，不再像普通短任务那样傻等自然跑完）、**触及单次 CU 软预算**、**到达 `soft_deadline_epoch = hard_deadline_epoch - LORA_TRAIN_GRACEFUL_STOP_LEAD_MINUTES`**。
+   - **P2（优雅上传窗口封顶）**：进入 `stopping` 后，计算 `grace_deadline_epoch = min(now + LORA_TRAIN_GRACEFUL_UPLOAD_TIMEOUT_SECONDS, hard_deadline_epoch)`（默认上传窗口上限 `360` 秒 / 6 分钟）。若在此窗口内安全保存点落盘并全部核验上传完成，正常进入 `stopped_early` / `interrupted_resumable` 并释放 VM；**若窗口到期仍因 Drive 持续失败或卡死未传完，调度器直接强制释放 VM 止损**，未核验完成的文件标记 `upload_aborted`，确保上一个已核验 `ready` 检查点完好无损。
+2. **持久化停止指令与控制面重启幂等**：
+   - 停止意图持久化于 `train_runs.data.stop_control`（含 `requested_mode`、`requested_reason`、`requested_at`、`grace_deadline_epoch`、`ack_at`）；
+   - 调度器每次轮询检查到 `requested_mode != None` 且 `ack_at == None` 时，幂等重投远端 `control.json`（含唯一 `command_id`），直到 Worker 在 `status.json` 回传 `ack_command_id`；即使 VPS 在停止中途重启，恢复后也能继续投递并严格执行 `grace_deadline_epoch` 与 `hard_deadline_epoch` 回收。
+3. **训练器安全保存点协议**：
+   - `SdScriptsBackend` 优先利用 `sd-scripts` 原生 `--run_control` 机制（或约定的安全步边界保存钩子）在当前 optimizer step 完成后触发完整权重 + 状态保存并有序退出，杜绝写半截损坏文件；
+   - `MusubiTunerBackend` 在阶段 3 同样以安全步边界保存钩子或约定信号实现等效语义，并经实测验收。
 
-1. **`save_and_stop`（保存并早停）**：
-   - 触发场景：用户在网页看到验证样图已达标或出现过拟合趋势主动点击「保存并停止」；或触及**今日 CU 上限温和熔断**、**单次 CU 软预算**、**临近单次硬时限（提前 10 分钟）**；
-   - 执行语义：Worker 拦截训练循环（或发约定信号触发 `musubi-tuner` 保存当前 checkpoint 与 `save_state`）→ 等待后台上传线程将全部已产出 `.safetensors`、样图与 `state` 同步至 Drive 并核验成功 → 状态置为 `stopped_early`（主动早停）或 `interrupted_resumable`（熔断/时限中断）→ 立即释放 Colab VM 停止计费。
-2. **`force_abort`（强制中止）**：
-   - 触发场景：触及**账号余额底线强制熔断**或用户显式点击「立即强停」；
-   - 执行语义：立即终止训练进程并强制释放 VM（此前已经上传至 Drive 的历史保存点依然保留可用）。
-3. **显式断点续训（Resume Run）**：
-   - 当 `train_run.state == "interrupted_resumable"`（或 `stopped_early` / `failed` 且存在有效 `latest_state_drive_folder_id`）时，用户可在详情页点击「从第 N 步续训」；
-   - 控制面创建一个新的 `train_run`（`parent_run_id = 原 run_id`，继承原数据集快照、配方与历史 `loss_history`）并分配新 VM；
-   - 新 VM 完成环境与模型拉取后，先从 Drive 拉回 `state/latest/`，以 `--resume <state_dir>` 从断点步数继续训练，**绝不复用旧 `instance_id` 或污染旧 CU 账本分段**。
-   - **不接入自动无人 L3 换机**：炼丹属于高 CU 消耗批处理任务，Colab 意外回收后将任务置为 `interrupted_resumable` 并通过 Telegram **P1** 通知用户，由用户确认后一键续训，杜绝无人值守死循环烧光额度。
+### 6.4 续训输入冻结、状态代际提交与步数语义验证
 
-### 6.4 产物网格挑丹、一键入库与空间清理
+1. **不可变输入冻结（`manifest.json`）**：
+   - 创建训练任务时，服务端读取当前所有 `included=true` 且 `state="ready"` 的 `train_dataset_items`，生成包含每张图 `item_id`、`drive_file_id`、`sha256`、`filename`、`最终生效 caption`（已展开触发词与格式）、底模清单、后端 commit 与完整配置的 `manifest.json`，上传至 `training-runs/<run_id>/manifest.json` 并落库哈希；
+   - 后续即使数据集被修改标注或删除条目（触发 `soft_deleted` 保留底层 Drive 文件直至无活跃/可续训 run 引用），任何断点续训都 100% 还原原始训练输入。
+2. **代际目录原子提交（绝不覆写 `latest`）**：
+   - 第 `N` 步的状态上传至独立目录 `state/step-<N>/`（含 `state_manifest.json` 列出所有分片文件与 SHA-256）；
+   - 控制面逐一核验该代际所有文件在 Drive 侧大小与校验和均无误后，才在数据库原子追加 `verified_states` 并切换 `latest_verified_state_step = N`；
+   - 仅当新一代切换成功后，才异步删除更老代际（保留最新 1 代，最多允许 2 代并存于切换窗口）。
+3. **显式续训与 `musubi-tuner` 步数语义实测门禁**：
+   - 不接入自动无人 L3 换机；中断后标记 `interrupted_resumable` 并推送 Telegram **P1**，由用户显式点击「从第 N 步续训」创建新的 `train_run`（`parent_run_id = 原 run_id`、新 `instance_id`、独立 CU 账本分段）；
+   - **针对 `musubi-tuner` 已知陷阱的专项验收**：鉴于上游 `musubi-tuner` 的 `trainer_base.py` 在 `load_state()` 后训练循环可能仍将 `global_step` 与 epoch 起点置为 `0`，**阶段 3 在开放 Krea-2「从第 N 步续训」前，必须先实测并确认（或在受控封装中显式适配）恢复后的 `global_step` 续接、LR 调度位置、采样/保存步长对齐以及仅执行剩余步数**，验收不通过则保持 Krea-2 续训入口禁用。
 
-1. **网格挑丹**：训练详情页展示 `Checkpoint (行) × 验证提示词 (列)` 对比矩阵，支持点击放大查看原图与叠加 Loss 曲线判断欠拟合/过拟合拐点。
-2. **一键注册至统一模型库（`POST /api/gpu/train/runs/{run_id}/checkpoints/{ckpt_id}/promote`）**：
-   - 支持自定义展示名与相对子路径（默认 `loras/<arch>/<name>.safetensors`）；
-   - 后端在 Google Drive 内直接将 `training-runs/<run_id>/checkpoints/<file>` 归档复制至 `models/by-sha256/<prefix>/<sha256>`（或同盘移动，**零 VPS 流量**），校验 `.safetensors` 头部与大小后写入 `gpu_model_library`：
-     - `category = "loras"`
-     - `architecture = run.arch`（`anima` / `krea2` / `moss_image`）
-     - `trigger_words = [run.trigger_word]`
-     - `source_kind = "studio_training"`，`training_run_id = run_id`
-   - 若当前有在线原生 ComfyUI 实例，提示可点击「重启原生 ComfyUI」立即刷新 LoRA 列表，并提供「去创作页使用」快捷按钮。
-3. **中间产物联动清理**：
-   - 入库弹窗默认勾选**「同时清理本次训练未选中的其他中间检查点与续训状态（保留已选中的权重与样图记录）」**；
-   - 独立提供 `POST /api/gpu/train/runs/{run_id}/cleanup-artifacts` 随时手动清理 Drive 中间检查点与 `state/latest/`，并将对应 `train_checkpoints.state` 置为 `cleaned`。
-4. **外部 LoRA 导入**：直接复用现有模型库浏览器分块直传（`POST /api/gpu/model-library/upload-session`），在炼丹页提供快捷入口并预填 `category=loras`。
+### 6.5 产物网格挑丹、可恢复入库与独立清理边界
+
+1. **网格挑丹**：训练详情页展示 `Checkpoint × 验证提示词` 二维矩阵与 Loss 曲线，支持查看原图比对欠拟合/过拟合拐点。
+2. **两段式可恢复入库（`POST /api/gpu/train/runs/{run_id}/checkpoints/{ckpt_id}/promote`，强制 `Idempotency-Key`）**：
+   - **步骤 A（仅复制，绝不 move）**：后端在 Drive 内将 `training-runs/<run_id>/checkpoints/<file>` **复制**至 `models/by-sha256/<prefix>/<sha256>`，校验 `.safetensors` 头部与目标文件大小/校验和；
+   - **步骤 B（幂等提交 DB）**：事务写入 `gpu_model_library`（`category="loras"`、`state="ready"`、`architecture=run.arch`、`trigger_words=[run.trigger_word]`、`source_kind="studio_training"`、`training_run_id=run_id`）并更新 `train_checkpoints`（`state="promoted"`、`promoted_model_id`）；
+   - 若步骤 A 成功但步骤 B 失败，重试同一 `Idempotency-Key` 直接复用已校验目标对象完成幂等提交，绝不丢失源权重。
+3. **独立且默认不勾选的显式清理（`POST /api/gpu/train/runs/{run_id}/cleanup-artifacts`）**：
+   - 前端入库成功后**不默认勾选自动清理**，仅在页面提供独立的「清理未入库中间产物与续训状态」操作按钮及二次确认；
+   - **保护锁**：若该 `run` 仍处于活跃态（`queued / running / stopping`），或存在任何子 `train_run`（`parent_run_id == run_id`）正在排队/运行/续训引用其 `state`，清理接口直接返回 `409 Conflict` 拒绝执行；
+   - 清理仅移除未 `promoted` 的中间检查点与 `state/step-*`，永久保留样图记录与已入库模型库文件。
 
 ---
 
@@ -497,132 +523,131 @@ stateDiagram-v2
 
 ### 7.1 后端模块规划
 
-| 模块路径 | 职责说明 |
-| :--- | :--- |
-| `migrations/versions/0016_lora_training.py` | 新增 `train_datasets`、`train_dataset_items`、`train_runs`、`train_checkpoints` 表与索引 |
-| `api/app/gpu/train_repository.py` | 炼丹四张表的 SQLAlchemy ORM 模型与事务仓储方法（按 `owner_id` 隔离） |
-| `api/app/gpu/dataset_service.py` | 数据集 CRUD、作品库 Drive 内复制导入、多图/ZIP 安全解包校验、SHA-256 去重、400px 缩略图管理、批量标签工具、标准 ZIP + `dataset.toml` 流式导出 |
-| `api/app/gpu/caption_batch_worker.py` | 远端 Colab 批量打标执行脚本（stdlib + 隔离环境驱动 `llama-server` / `onnxruntime`，Drive 直拉原图、增量 `status.json` 回报） |
-| `api/app/gpu/train_recipes.py` | 三大架构训练底模白名单、6 套默认配方、三层参数白名单校验与 CU 粗估 |
-| `api/app/gpu/train_backends.py` | `TrainerBackend` 抽象与锁定版本的 `MusubiTunerBackend`（受控 TOML & CLI 生成、日志/Loss 解析） |
-| `api/app/gpu/train_worker.py` | 远端 Colab 8 阶段训练引导脚本（独立 venv 缓存、SSD 预检、预缓存、异步上传 checkpoint/state/samples、`control.json` 早停响应） |
-| `api/app/train_routes.py` | FastAPI 路由注册（数据集、批量打标、配方、训练生命周期、挑丹入库与清理） |
+| 模块路径 | 阶段 | 职责说明 |
+| :--- | :---: | :--- |
+| `migrations/versions/0016_lora_datasets.py` | P1 | 新增 `train_datasets`、`train_dataset_items`、`train_caption_runs` |
+| `migrations/versions/0017_lora_training_runs.py` | P2 | 新增 `train_runs`、`train_checkpoints` |
+| `api/app/gpu/train_repository.py` | P1/P2 | 炼丹相关 ORM 模型、乐观锁更新与事务仓储方法 |
+| `api/app/gpu/dataset_service.py` | P1 | 数据集 CRUD、作品库同/跨号预检与导入、多图/ZIP 护栏导入、缩略图、词频/批量标签工具、同目录标准 ZIP + `dataset.toml` 受控导出 |
+| `api/app/gpu/caption_batch_worker.py` | P1 | 远端 Colab 批量打标脚本（CPU WD14 / T4 `llama-server`、Drive 直拉原图、可重放 `pending_results.jsonl` + `acked_seq`） |
+| `api/app/gpu/train_recipes.py` | P2/P3 | 训练底模白名单、6 套默认配方、动态费率 CU 预估 |
+| `api/app/gpu/train_backends.py` | P2/P3 | `TrainerBackend` 抽象、`SdScriptsBackend`（Anima / MOSS）、`MusubiTunerBackend`（Krea-2）、`capabilities` 能力矩阵与二次强校验 |
+| `api/app/gpu/train_worker.py` | P2/P3 | 远端 Colab 训练引导脚本（锁定依赖安装、SSD 预检、安全保存点早停、`upload_grants.json` 分块续传、代际 `state/step-<N>/` 校验上传） |
+| `api/app/train_routes.py` | P1/P2 | FastAPI 路由注册与权限/幂等校验 |
 
 #### 既有模块最小侵入集成点
 - [api/app/gpu/instances.py](../../api/app/gpu/instances.py)：新增 `POOL_TRAINING = "training"`，更新 `job_pool` / `instance_pool_of`；
-- [api/app/gpu/scheduler.py](../../api/app/gpu/scheduler.py) 与 [api/app/gpu/scheduler_watchdog.py](../../api/app/gpu/scheduler_watchdog.py)：新增 `dataset_caption` 与 `lora_train` 的调度派发、增量结果回写、L0 活跃态保活、温和熔断优雅存盘信号下发及完成后即时释放；
-- [api/app/gpu/runtime_worker.py](../../api/app/gpu/runtime_worker.py)：注册受控模块 `caption_batch_worker.py` 与 `train_worker.py` 的白名单分发入口；
-- [api/app/gpu/model_library.py](../../api/app/gpu/model_library.py)：新增 `register_from_drive_file(...)` 支持同 Drive 账号内零流量校验归档至 `by-sha256`；
-- [api/app/local_storage.py](../../api/app/local_storage.py)：将 `dataset-thumbs` 与 `train-sample-thumbs` 纳入本地磁盘统计与清理动作；
-- [api/app/telegram_notify.py](../../api/app/telegram_notify.py)：接入 P1 事件（批量打标完成/失败、炼丹阶段样图产出、训练完成/早停/中断可续训）；
-- [api/app/main.py](../../api/app/main.py)：挂载 `train_routes.router`。
+- [api/app/gpu/cu_guard.py](../../api/app/gpu/cu_guard.py)：针对 `POOL_TRAINING` 区分 `soft` 温和熔断（立即下发 `save_and_stop` 与上传窗口）与 `hard` 余额底线强制熔断（抢占一切立即强停释放）；
+- [api/app/gpu/scheduler.py](../../api/app/gpu/scheduler.py) & [api/app/gpu/scheduler_watchdog.py](../../api/app/gpu/scheduler_watchdog.py)：新增 `dataset_caption` 确认游标同步、`lora_train` 停止指令重投、上传会话签发、`soft_deadline` / `grace_deadline` / `hard_deadline` 仲裁与 L0 保活；
+- [api/app/gpu/runtime_worker.py](../../api/app/gpu/runtime_worker.py)：注册受控模块 `caption_batch_worker.py` 与 `train_worker.py`；
+- [api/app/gpu/model_library.py](../../api/app/gpu/model_library.py)：新增 `copy_and_register_from_drive_file(...)`（仅复制不 move，核验后幂等落库 `ready`）；
+- [api/app/local_storage.py](../../api/app/local_storage.py) & [api/app/telegram_notify.py](../../api/app/telegram_notify.py) & [api/app/main.py](../../api/app/main.py)：存储治理、P1 通知与路由挂载。
 
 ### 7.2 核心 HTTP API 契约
 
-全部端点要求既有登录鉴权 `current_user`（严格校验资源 `owner_id`）；涉及真实算力派发的写接口强制要求 `Idempotency-Key` 请求头：
+全部端点要求 `current_user` 登录鉴权与 `owner_id` 严格归属校验；涉及算力派发、入库与清理的写接口强制要求 `Idempotency-Key`：
 
 | 分类 | 方法与路径 | 说明 |
 | :--- | :--- | :--- |
-| **数据集管理** | `GET /api/gpu/train/datasets` | 分页列表（含图数、标注进度、封面缩略图） |
-| | `POST /api/gpu/train/datasets` | 创建数据集（绑定模型库 Drive 账号并建目录） |
-| | `GET/PATCH/DELETE /api/gpu/train/datasets/{id}` | 查看详情（含分页图片、词频统计、体检警告）/ 修改元数据 / 删除（联动清理 Drive 与缩略图） |
-| | `POST /api/gpu/train/datasets/{id}/import/gallery` | 从原生作品库多选直导入（可选继承正向提示词） |
-| | `POST /api/gpu/train/datasets/{id}/import/files` | 本地多图上传（multipart） |
-| | `POST /api/gpu/train/datasets/{id}/import/zip` | 本地 ZIP 导入（含同名 `.txt` 自动配对与去重） |
-| | `PATCH /api/gpu/train/datasets/{id}/items/{item_id}` | 修改单图标注或 `included` 参训开关 |
-| | `POST /api/gpu/train/datasets/{id}/items/batch-caption-edit` | 批量操作（前置触发词 / 删除高频词 / 查找替换 / 排除） |
+| **数据集管理** | `GET/POST /api/gpu/train/datasets` | 列表 / 创建数据集 |
+| | `GET/PATCH/DELETE /api/gpu/train/datasets/{id}` | 详情（含分页图、词频、体检）/ 修改 / 删除（受引用条目软删保护） |
+| | `POST /api/gpu/train/datasets/{id}/import/gallery/preview` | 作品库导入预检（识别同账号 vs 跨账号条目与传输策略） |
+| | `POST /api/gpu/train/datasets/{id}/import/gallery` | 执行作品库导入（同号 `files.copy`，跨号受控流式转发或按配置拒绝） |
+| | `POST /api/gpu/train/datasets/{id}/import/files` | 本地多图上传 |
+| | `POST /api/gpu/train/datasets/{id}/import/zip` | 本地 ZIP 安全导入（同目录 `.txt` 自动配对与去重） |
+| | `PATCH /api/gpu/train/datasets/{id}/items/{item_id}` | 更新单图标注或 `included`（校验乐观锁 `expected_version`） |
+| | `POST /api/gpu/train/datasets/{id}/items/batch-caption-edit` | 批量触发词前置 / 删除高频词 / 查找替换 / 排除 |
 | | `GET /api/gpu/train/datasets/{id}/items/{item_id}/thumb` | 获取 400px 私有 WebP 缩略图 |
-| | `POST /api/gpu/train/datasets/{id}/export-zip` | 导出标准数据集 ZIP（图片 + `.txt` + `dataset.toml`） |
-| **批量打标** | `POST /api/gpu/train/datasets/{id}/caption/preview` | 预检目标图数、返回候选算力列表（独立 CPU/T4 vs 空闲 `native` 借用）与智能推荐 |
-| | `POST /api/gpu/train/datasets/{id}/caption/jobs` | 幂等提交 `dataset_caption` 作业（显式传 `target_mode`、`engine`、`prompt_template`） |
-| | `POST /api/gpu/train/caption/jobs/{job_id}/cancel` | 取消在途批量打标（保留已完成项并释放实例/借用围栏） |
-| **配方与训练** | `GET /api/gpu/train/recipes` | 返回 6 套场景配方、三大架构训练底模目录、当前模型库匹配状态与兼容 GPU 列表 |
-| | `POST /api/gpu/train/runs/preview` | 校验三层参数、检查底模与 SSD 预估占用、返回动态费率 CU 预估与风险提示 |
-| | `POST /api/gpu/train/runs` | 幂等提交 `lora_train` 作业并创建 `train_runs` 记录 |
-| | `GET /api/gpu/train/runs` & `GET /api/gpu/train/runs/{run_id}` | 列表与详情（含 8 阶段状态、Loss 曲线、所有检查点与验证样图） |
-| | `POST /api/gpu/train/runs/{run_id}/stop` | 下发早停信号（`mode: "save_and_stop" | "force_abort"`） |
-| | `POST /api/gpu/train/runs/{run_id}/resume` | 幂等发起断点续训（从最新 `save_state` 派生新 `train_run`） |
+| | `POST /api/gpu/train/datasets/{id}/export-zip` | 受控并发流式导出标准 ZIP（图片与 `.txt` 同目录 + `dataset.toml`） |
+| **批量打标** | `POST /api/gpu/train/datasets/{id}/caption/preview` | 预检待标项、返回候选算力列表（独立 CPU/T4 vs 空闲 `native` 借用）与推荐 |
+| | `POST /api/gpu/train/datasets/{id}/caption/jobs` | 幂等提交 `dataset_caption` 作业（支持续跑未确认项） |
+| | `GET /api/gpu/train/caption/runs/{run_id}` | 查看批量打标进度、已确认数与人工编辑冲突项列表 |
+| | `POST /api/gpu/train/caption/runs/{run_id}/resolve-conflicts` | 解决批量打标与人工编辑冲突项（采用新标或保留人工版） |
+| | `POST /api/gpu/train/caption/jobs/{job_id}/cancel` | 取消在途批量打标（保留已确认落库结果并释放实例/围栏） |
+| **配方与训练** | `GET /api/gpu/train/recipes` | 返回 6 套配方、训练底模目录与按 `backend × arch × gpu` 生成的 `capabilities` 矩阵 |
+| | `POST /api/gpu/train/runs/preview` | 二次校验参数与互斥约束、SSD 预估与动态费率 CU 区间 |
+| | `POST /api/gpu/train/runs` | 幂等冻结 `manifest.json` 并提交 `lora_train` 作业 |
+| | `GET /api/gpu/train/runs` & `GET /api/gpu/train/runs/{run_id}` | 列表与详情（8 阶段状态、止损控制状态、Loss 曲线、检查点与样图） |
+| | `POST /api/gpu/train/runs/{run_id}/stop` | 幂等持久化停止指令（`save_and_stop` 或 `force_abort`） |
+| | `POST /api/gpu/train/runs/{run_id}/resume` | 幂等从 `latest_verified_state` 派生新 `train_run` 续训 |
 | | `GET /api/gpu/train/runs/{run_id}/samples/{ckpt_id}/{prompt_idx}/thumb` | 获取验证样图缩略图 |
-| | `POST /api/gpu/train/runs/{run_id}/checkpoints/{ckpt_id}/promote` | 一键归档注册至模型库 `loras`（可选联动清理未选中检查点与 `save_state`） |
-| | `POST /api/gpu/train/runs/{run_id}/cleanup-artifacts` | 手动清理 Drive 中间检查点与 `save_state` 释放空间 |
+| | `POST /api/gpu/train/runs/{run_id}/checkpoints/{ckpt_id}/promote` | 幂等入库（仅复制核验后提交模型库 `ready`，不隐式清理） |
+| | `POST /api/gpu/train/runs/{run_id}/cleanup-artifacts` | 显式独立清理未入库中间检查点与未被引用的代际 `state` |
 
 ---
 
 ## 8. 前端信息架构与交互流设计
 
-### 8.1 导航与页面规划
-
-在 [App.tsx](../../web/src/App.tsx#L68-L78) 与 `web/src/lib/route-state.ts` 中：
-- 推荐在**「资产」**顶栏内扩展为三子页签：**`工作流` / `模型库` / `炼丹`**（或独立顶栏项，优先放入「资产」或独立「炼丹」Tab 以免移动端底部导航拥挤；桌面端侧/顶栏与移动端保持一致哈希路由 `#/train/datasets`、`#/train/runs`）；
-- 炼丹模块内部采用清晰的双子视图 + 详情抽屉/子页：
-  1. **`数据集`（Datasets）**：卡片列表 → 进入某数据集详情页（左侧图片网格 + 参训开关 + 缩略图；右侧单图标注编辑器 + 词频统计面板 + 触发词与批量操作工具条；顶部「作品库导入 / 上传图片 / 导入 ZIP / 批量打标 / 导出 ZIP / 用此数据集炼丹」）。
-  2. **`炼丹任务`（Runs）**：发起训练向导（三层配方表单）+ 历史与进行中任务列表 → 点击进入任务详情页：
-     - 顶部：8 阶段进度条、实时步数/速度/ETA/VRAM 遥测、当前 CU 消耗、「保存并早停 / 强停 / 断点续训」操作按钮；
-     - 中部：平滑 Loss 曲线图（SVG 轻量渲染，零重图表依赖）；
-     - 下部：**`Checkpoint × 验证提示词` 二维网格挑丹区**，每行检查点带「入库到模型库」与大小标注。
-
-### 8.2 与现有界面的无缝联动
-
-- **作品库联动**：[NativeGalleryPanel.tsx](../../web/src/components/NativeGalleryPanel.tsx) 多选工具条新增「加入炼丹数据集」弹窗。
-- **任务页联动**：[JobsPage.tsx](../../web/src/pages/JobsPage.tsx) 顶部筛选器扩展为 `全部 / 生成 / 反推 / 打标 / 炼丹 / 提示词`。
-- **顶栏状态浮窗联动**：`GpuStatusPopover` 展示 `training` 池活跃实例、当前步数与 CU 消耗，支持快捷跳转对应训练详情页。
-- **创作页闭环**：挑丹入库成功后，提供「前往创作页试用」按钮，跳转至 [NativeCreatePage.tsx](../../web/src/pages/NativeCreatePage.tsx) 并提示刚入库的 LoRA 文件名与触发词一键复制/填充。
+1. **导航与路由**：在 [App.tsx](../../web/src/App.tsx#L68-L78) 的「资产」内扩展为 **`工作流 / 模型库 / 炼丹`** 三子页签（哈希路由 `#/assets/train/datasets`、`#/assets/train/runs`），桌面与移动端一致响应式适配。
+2. **数据集工作台视图**：图片网格 + 参训开关 + 单图标注编辑 + 词频统计一键剥离 + 批量编辑条 + 作品库导入（含跨号提示）/ 多图 / ZIP 导入 / 标准 ZIP 导出 + 批量打标二次确认弹窗 + 编辑冲突解决提示条。
+3. **能力驱动炼丹表单与详情页**：
+   - 选配方与 GPU 后实时按服务端 `capabilities` 联动禁用冲突开关（例如 Anima 开启 `shuffle_caption` 时明确灰显 `cache_te_outputs` 并附说明）；
+   - 详情页展示 8 阶段进度、停止指令投递/确认状态与优雅上传倒计时、SVG Loss 曲线、`Checkpoint × Prompt` 网格挑丹区、独立「入库到模型库」与「清理未入库中间产物」按钮。
+4. **跨页联动**：[NativeGalleryPanel.tsx](../../web/src/components/NativeGalleryPanel.tsx) 多选加入数据集；[JobsPage.tsx](../../web/src/pages/JobsPage.tsx) 筛选增加 `打标 / 炼丹`；顶栏 `GpuStatusPopover` 展示 `training` 池状态；挑丹入库后快捷跳转 [NativeCreatePage.tsx](../../web/src/pages/NativeCreatePage.tsx) 试用。
 
 ---
 
-## 9. 安全边界、环境变量与运维配置
+## 9. 安全边界与新增环境变量
 
 ### 9.1 安全清单
+- **Drive 最小权限与零长效凭据外泄**：仅需既有 `drive.file` 权限；Colab VM 永不接触 Refresh Token，上传仅限白名单 Google 域名与控制面代签的 Resumable Session URL；
+- **ZIP 与跨号流式防护**：严格防 Zip Bomb、路径穿越与符号链接；跨账号作品导入仅走受控流式转发（零落盘、限单次数量与并发）；
+- **无 Shell 注入**：`train_worker.py` 与 `caption_batch_worker.py` 全部使用参数数组（`shell=False`），文本内容仅写入 TOML/JSON 数据文件；
+- **权重与校验**：仅放行通过 `.safetensors` 魔数头与 SHA-256 校验的产物入库模型库。
 
-- **Drive 最小权限**：全程仅依赖既有 `drive.file` 权限，仅读写由本 Studio 创建的目录与文件；
-- **ZIP 与图片防攻击**：所有解压路径强制解析为相对安全 POSIX 路径，拒绝符号链接、绝对路径、越界路径与超大解压包；图片解码强制 `Image.MAX_IMAGE_PIXELS` 限幅并剥离 EXIF 后生成缩略图；
-- **无 Shell 注入**：`train_worker.py` 与 `caption_batch_worker.py` 全部使用参数数组调用子进程（`shell=False`），触发词与提示词仅写入 TOML/JSON 数据文件，绝不拼入命令行字符串；
-- **凭据脱敏**：Drive / HF 短期令牌通过独立 `0600` 凭据文件传入并在任务结束销毁，严禁写入 `run_config.json`、`status.json` 或标准输出日志；
-- **权重安全校验**：仅允许 `.safetensors` 产物进入模型库，校验文件头 JSON 元数据合法性与 SHA-256。
-
-### 9.2 新增环境变量（均写入 `.env.example` 与 `api/app/config.py`）
+### 9.2 新增环境变量（`.env.example` & `api/app/config.py`）
 
 | 环境变量 | 默认值 | 说明 |
 | :--- | :--- | :--- |
-| `LORA_TRAINING_ENABLED` | `1` | 总功能开关（`0` 时隐藏入口并拒绝炼丹 API） |
-| `LORA_TRAIN_MAX_RUNTIME_MINUTES` | `360` | 单次炼丹默认硬时限上限（分钟，`30..720`） |
-| `LORA_TRAIN_GRACEFUL_STOP_LEAD_MINUTES` | `10` | 距硬时限提前触发 `save_and_stop` 优雅落盘的缓冲分钟数 |
-| `LORA_TRAIN_ENV_CACHE_ENABLED` | `1` | 是否启用 Drive `training-env-cache` 加速 `musubi-tuner` 冷启动 |
-| `LORA_DATASET_MAX_IMAGES` | `500` | 单个数据集允许的最大图片数量 |
+| `LORA_TRAINING_ENABLED` | `1` | 总开关（`0` 隐藏入口并拒绝炼丹 API） |
+| `LORA_TRAIN_MAX_RUNTIME_MINUTES` | `360` | 单次炼丹默认绝对硬时限上限（分钟，`30..720`） |
+| `LORA_TRAIN_GRACEFUL_STOP_LEAD_MINUTES` | `10` | 距绝对硬时限提前触发 `save_and_stop` 的缓冲分钟数 |
+| `LORA_TRAIN_GRACEFUL_UPLOAD_TIMEOUT_SECONDS` | `360` | 进入优雅停止后的上传截止窗口上限（秒），超时强收 VM |
+| `LORA_TRAIN_ENV_CACHE_ENABLED` | `0` | **首版默认关闭** Drive 可执行 `venv` 缓存（待锁文件/ABI/校验契约完备后再评估） |
+| `LORA_DATASET_MAX_IMAGES` | `500` | 单数据集最大图片数 |
 | `LORA_DATASET_MAX_ZIP_MB` | `2048` | 本地 ZIP 导入单包体积上限（MiB） |
-| `LORA_CAPTION_BATCH_FLUSH_SIZE` | `5` | 批量打标每完成多少张图增量刷盘回报一次 |
+| `LORA_DATASET_MAX_EXPORT_MB` | `4096` | 标准 ZIP 导出单包体积上限（MiB）与临时盘预算基线 |
+| `LORA_DATASET_EXPORT_MAX_CONCURRENCY` | `2` | 全局同时导出 ZIP 的最大并发数（单用户固定为 `1`） |
+| `LORA_DATASET_ALLOW_CROSS_ACCOUNT_IMPORT` | `1` | `1` 允许跨 Drive 账号作品走 16 MiB 流式转发导入；`0` 预检直接拒绝 |
+| `LORA_CAPTION_BATCH_FLUSH_SIZE` | `5` | 批量打标每完成多少张刷新待确认结果日志 |
 | `LORA_CAPTION_MAX_BORROW_IMAGES` | `80` | 推荐借用空闲原生实例而非新建独立 T4 的图量阈值 |
 
 ---
 
 ## 10. 分期实施路线与自动化验收标准
 
-### 阶段 1：一站式数据集工作台 + Colab 批量打标
+### 阶段 1：一站式数据集工作台 + Colab 批量打标（迁移 `0016_lora_datasets.py`）
 - **交付范围**：
-  - Alembic `0016`（先落 `train_datasets`、`train_dataset_items`）；
-  - `dataset_service.py`（作品库 Drive 复制导入、多图上传、ZIP 安全解包配对、缩略图、词频/触发词/批量标签精修、标准 ZIP + `dataset.toml` 导出）；
-  - `caption_batch_worker.py`（Colab CPU WD14 与 T4 `llama-server` 常驻批处理、Drive 直拉原图、增量回写断点续标、`reverse_borrow` 原生借用二选一确认）；
-  - 前端数据集管理页、作品库多选导入入口、批量打标确认弹窗、存储治理扩展。
+  - `0016_lora_datasets.py`、`dataset_service.py`、`caption_batch_worker.py`、数据集与批量打标路由及前端工作台；
+  - 作品库导入（含同/跨号预检）、多图/ZIP 安全导入、标准同目录 ZIP + `dataset.toml` 导出（含并发与临时盘清理）；
+  - Colab CPU WD14 与 T4 常驻 `llama-server` 批量打标、原生借用二选一、可重放待确认日志与条目乐观锁冲突保护。
 - **验收门禁**：
-  - 离线 Mock 全链路单测覆盖 ZIP 安全边界（Zip Bomb / 路径穿越 / 去重 / 同名 `.txt` 配对）、作品库导入、批量标签编辑、原生借用互斥围栏冲突与增量断点续标；
-  - 真实 Colab 冒烟验证：CPU WD14 扫 30 张图与 T4 Qwen3-VL 扫 20 张图均正常增量落库并自动释放实例。
+  - **离线自动化测试覆盖**：ZIP 攻击边界（Zip Bomb / 路径穿越 / 去重 / 配对）、**跨 Drive 账号作品导入与拒绝分支**、导出临时盘上限与客户端断开清理、**批量打标轮询落后多批次、重复回报、控制面重启恢复、并发人工编辑冲突保护**、原生借用互斥围栏冲突；
+  - **真实 Colab 冒烟**：CPU WD14 扫 30 张图、T4 Qwen3-VL 扫 20 张图增量落库并自动释放实例；用真实 `sd-scripts` 读取导出的 ZIP 包验证 `dataset.toml` 与同目录 `.txt` 可直接解析。
 
-### 阶段 2：`lora_train` 核心闭环与 Anima 单架构打样
-- **交付范围**：
-  - 补全 `train_runs`、`train_checkpoints` 表与 `POOL_TRAINING` 池隔离调度；
-  - 落地 `train_recipes.py`、`train_backends.py`（锁定实测通过的 `musubi-tuner` commit）与 `train_worker.py` 8 阶段状态机；
-  - 先启用 **Anima** 两套配方（角色 / 画风）+ 三层表单 + 实时 Loss 曲线 + 定时验证样图 + `save_and_stop` 早停 + 网格挑丹一键入库 `loras` + 中间产物联动清理。
-- **验收门禁**：
-  - 离线 Mock 单测覆盖四池硬隔离（确认 `training` 不可被 `reverse` 借用）、幂等防重、8 阶段状态跃迁、早停、挑丹零流量归档与中间产物清理；
-  - 真实 Colab T4 端到端实测：从数据集发起 Anima 角色 LoRA 训练 → 实时看到 Loss 与验证样图 → 结束后自动释放 VM → 一键入库并在原生 ComfyUI 创作页加载出图。
+### 阶段 2 前置门禁：真实 Colab 短跑 PoC（编码前必过）
+- 使用锁定 commit 的 `kohya-ss/sd-scripts` 在真实 Colab T4 与 L4 上对 Anima 执行短跑训练；
+- 验收项：有限 Loss、实际采样出图、`.safetensors` 落盘、原生 ComfyUI 加载后 LoRA 确实生效、实测定案 T4 `fp16` 与 L4 `bf16` 及采样显存配置。
 
-### 阶段 3：横向扩展 Krea-2 & MOSS-Image + 断点续训与熔断强化
+### 阶段 2：`lora_train` 核心闭环 + Anima（`SdScriptsBackend`）（迁移 `0017_lora_training_runs.py`）
 - **交付范围**：
-  - 接入 **Krea-2**（RAW 训 + Turbo 采样预览 + FP8/ConvRot INT8 + `block_swap`）与 **MOSS-Image**（Base 训 + 9B Qwen3.5 TE 冻结预缓存 + 严控步数配方）；
-  - 补齐 `save_state` 滚动上传与显式一键断点续训（`POST /api/gpu/train/runs/{run_id}/resume`）；
-  - 补齐「今日 CU 上限温和熔断 / 临近硬时限 / 单次 CU 软预算」自动下发 `save_and_stop` 优雅落盘信号与 Telegram P1 通知；
-  - 同步补充用户文档（`docs/LORA_TRAINING.md`）并在 `README.md` 与 `docs/RUNTIME_PROTOCOL.md` 增加索引。
+  - `0017_lora_training_runs.py`、`POOL_TRAINING` 池隔离、`SdScriptsBackend`、`train_worker.py`、`cu_guard.py` 训练池温和熔断联动、控制面代签可续传上传会话、不可变 `manifest.json`、代际 `state/step-<N>/` 上传；
+  - Anima 角色/画风两套配方、后端 `capabilities` 矩阵与二次校验、止损优先级仲裁、在线 Loss/样图、早停、两段式仅复制挑丹入库与独立清理接口。
 - **验收门禁**：
-  - 离线单测覆盖温和熔断触发优雅存盘、余额底线触发强制止损、续训不复用旧 `instance_id` 且独立建账；
-  - 真实 Colab L4 实测 Krea-2 与 MOSS-Image 各跑通一轮完整训练、中断续训与入库验证；
-  - 全仓回归：`uv run ruff check api packages/studio-client/src tests`、`uv run pytest -q`、`npm --prefix web run test:contract`、`(cd web && node --test tests/*.test.mjs)`、`npm --prefix web run build` 全部通过。
+  - **离线自动化测试覆盖**：
+    - 四池硬隔离（确认 `training` 不可被 `reverse` 借用）；
+    - **止损故障注入**：Drive 持续上传失败触发优雅窗口超时强制回收、VPS 重启后停止指令幂等重投、停止请求重复投递、**保存上传期间触发余额底线强制熔断立即抢占回收**；
+    - **凭据过期模拟**：首次保存前 OAuth 过期、分块上传期间 401/410 触发控制面重建 Resumable Upload Session；
+    - **入库与清理边界**：Drive 复制成功后 DB 写入失败幂等重试、重复入库幂等、活跃训练/被续训引用状态下清理返回 `409`；
+    - 后端能力互斥校验（如 Anima `cache_te_outputs` 与 `shuffle_caption` 同时开启被服务端拒绝）。
+  - **真实 Colab 端到端**：从数据集发起 Anima 训练 → 实时看到 Loss 与验证样图 → 主动早停与自然跑完各验证一次 → 自动释放 VM → 挑丹入库并在原生 ComfyUI 创作页出图确认 LoRA 生效。
+
+### 阶段 3：横向扩展 Krea-2（`MusubiTunerBackend`）& MOSS-Image（`SdScriptsBackend`）+ 断点续训全开
+- **交付范围**：
+  - 接入 `MusubiTunerBackend`（Krea-2 RAW 训 + `--fp8_base --fp8_scaled` + 采样与 `block_swap` 互斥约束）与 `SdScriptsBackend` 的 MOSS-Image Base 配方（冻结预缓存 9B Qwen3.5 TE）；
+  - 开放显式「从已核验代际 `state/step-<N>/` 断点续训」；
+  - 同步补充用户文档（`docs/LORA_TRAINING.md`）并更新 `README.md` 与 `docs/RUNTIME_PROTOCOL.md` 索引。
+- **验收门禁**：
+  - **续训专项实测**：实测 Anima（`sd-scripts`）与 Krea-2（`musubi-tuner`）恢复训练后的 `global_step` 续接、LR 曲线、采样/保存步长以及**仅执行剩余步数**；确认不复用旧 `instance_id` 且独立建账；
+  - **显存与采样实测**：在真实 Colab L4 上分别跑通 Krea-2 与 MOSS-Image 训练含验证采样的完整显存峰值验收与入库验证；
+  - **全仓回归**：`uv run ruff check api packages/studio-client/src tests`、`uv run pytest -q`、`npm --prefix web run test:contract`、`(cd web && node --test tests/*.test.mjs)`、`npm --prefix web run build` 全绿通过。
