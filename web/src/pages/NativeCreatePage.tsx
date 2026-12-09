@@ -6,6 +6,7 @@ import {
   ChevronRight,
   Download,
   ExternalLink,
+  Film,
   Grid2x2,
   Image as ImageIcon,
   Layers,
@@ -61,6 +62,17 @@ import {
   NativeImageFieldsForm,
   type MaskEditorLaunchRequest,
 } from '../components/NativeParamForm';
+import {
+  NativeH3MediaPanel,
+  NativeH3VideoConfigSection,
+  NativeVideoFieldsForm,
+  SeedVR2VideoProfileBar,
+} from '../components/NativeVideoControls';
+import {
+  alignH3Length,
+  type H3KeyframeDraft,
+  type SeedVR2VideoProfilePreset,
+} from '../lib/h3-video';
 import { NativePresetPanel } from '../components/NativePresetPanel';
 import { NativePresetLibraryModal } from '../components/NativePresetLibraryModal';
 import {
@@ -125,6 +137,9 @@ import {
   submitNativeCreate,
   updateNativeCreatePreset,
   uploadNativeCreateImageFile,
+  uploadNativeCreateStudioAsset,
+  uploadNativeCreateVideoAsset,
+  uploadNativeCreateVideoFile,
   type NativeCreateOutputItem,
   type NativeCreateSchemaResponse,
   type NativeModelPrepResult,
@@ -280,10 +295,12 @@ export function NativeCreatePage({
   const [submitError, setSubmitError] = useState('');
   const [presetLibraryOpen, setPresetLibraryOpen] = useState(false);
 
-  // Image uploads
+  // Image & video uploads
   const [uploadingFieldKey, setUploadingFieldKey] = useState('');
   const [uploadedThumbs, setUploadedThumbs] = useState<Record<string, string>>({});
+  const [h3MediaThumbs, setH3MediaThumbs] = useState<Record<string, string>>({});
   const uploadedThumbsRef = useRef<Record<string, string>>({});
+  const h3MediaThumbsRef = useRef<Record<string, string>>({});
   const alphaBaseThumbsRef = useRef<Record<string, string>>({});
   const mountedRef = useRef(true);
   const overviewSeqRef = useRef(0);
@@ -304,8 +321,10 @@ export function NativeCreatePage({
       });
     };
     collect(uploadedThumbsRef.current);
+    collect(h3MediaThumbsRef.current);
     collect(alphaBaseThumbsRef.current);
     uploadedThumbsRef.current = {};
+    h3MediaThumbsRef.current = {};
     alphaBaseThumbsRef.current = {};
   }, []);
 
@@ -595,6 +614,7 @@ export function NativeCreatePage({
     setCustomSizeOpen(false);
     revokeAllThumbs();
     setUploadedThumbs({});
+    setH3MediaThumbs({});
     try {
       const data = await getNativeCreateSchema(ref.source, ref.path, controller.signal);
       if (!mountedRef.current || seq !== schemaSeqRef.current) return;
@@ -710,6 +730,35 @@ export function NativeCreatePage({
     () => (schema?.fields || []).filter((f) => f.section === 'image'),
     [schema],
   );
+  const videoFields = useMemo(
+    () => (schema?.fields || []).filter((f) => f.section === 'video'),
+    [schema],
+  );
+  const videoProfile = schema?.video_profile || null;
+  const h3Mode = videoProfile?.h3_mode || null;
+  const isSeedvr2Video = Boolean(videoProfile?.seedvr2_video);
+  const h3Keyframes = useMemo<H3KeyframeDraft[]>(() => {
+    const raw = formValues.h3_keyframes;
+    if (!Array.isArray(raw)) return [];
+    return raw
+      .map((item): H3KeyframeDraft | null => {
+        if (typeof item === 'string' && item.trim()) return { image: item.trim(), frame_idx: null };
+        if (item && typeof item === 'object' && typeof (item as { image?: unknown }).image === 'string') {
+          const img = String((item as { image: string }).image).trim();
+          if (!img) return null;
+          const rawIdx = (item as { frame_idx?: unknown }).frame_idx;
+          const frameIdx = rawIdx != null && rawIdx !== '' && Number.isFinite(Number(rawIdx)) ? Math.round(Number(rawIdx)) : null;
+          return { image: img, frame_idx: frameIdx };
+        }
+        return null;
+      })
+      .filter((x): x is H3KeyframeDraft => x !== null);
+  }, [formValues.h3_keyframes]);
+  const h3RefImages = useMemo<string[]>(() => {
+    const raw = formValues.h3_ref_images;
+    if (!Array.isArray(raw)) return [];
+    return raw.map((x) => (typeof x === 'string' ? x.trim() : '')).filter(Boolean);
+  }, [formValues.h3_ref_images]);
   const widthField = useMemo(
     () => (schema?.fields || []).find((f) => f.key === 'width') || null,
     [schema],
@@ -1239,16 +1288,176 @@ export function NativeCreatePage({
     [nativeOnlineReady, onToast],
   );
 
+  const handleUploadVideoFile = useCallback(
+    async (fieldKey: string, file: File) => {
+      if (!nativeOnlineReady) {
+        onToast('请先启动原生 ComfyUI 实例后再上传源视频', 'warning');
+        return;
+      }
+      const seqAtStart = schemaSeqRef.current;
+      setUploadingFieldKey(fieldKey);
+      try {
+        const res = await uploadNativeCreateVideoFile(file);
+        if (!mountedRef.current || schemaSeqRef.current !== seqAtStart) return;
+        const remotePath = res.subfolder ? `${res.subfolder}/${res.name}` : res.name;
+        const blobUrl = URL.createObjectURL(file);
+        setFormValues((prev) => ({ ...prev, [fieldKey]: remotePath }));
+        setUploadedThumbs((prev) => {
+          const old = prev[fieldKey];
+          if (old && old.startsWith('blob:')) URL.revokeObjectURL(old);
+          const next = { ...prev, [fieldKey]: blobUrl };
+          uploadedThumbsRef.current = next;
+          return next;
+        });
+        onToast(`已上传源视频：${res.name}`, 'success');
+      } catch (cause) {
+        onToast(apiMessage(cause), 'error');
+      } finally {
+        if (mountedRef.current && schemaSeqRef.current === seqAtStart) {
+          setUploadingFieldKey('');
+        }
+      }
+    },
+    [nativeOnlineReady, onToast],
+  );
+
+  const handlePickNativeVideoOutput = useCallback(
+    async (fieldKey: string, asset: NativeOutputAsset) => {
+      if (!nativeOnlineReady) {
+        onToast('请先启动原生 ComfyUI 实例后再使用原生视频', 'warning');
+        return;
+      }
+      const seqAtStart = schemaSeqRef.current;
+      setUploadingFieldKey(fieldKey);
+      try {
+        const res = await uploadNativeCreateVideoAsset(`native:${asset.id}`);
+        if (!mountedRef.current || schemaSeqRef.current !== seqAtStart) return;
+        const remotePath = res.subfolder ? `${res.subfolder}/${res.name}` : res.name;
+        setFormValues((prev) => ({ ...prev, [fieldKey]: remotePath }));
+        setUploadedThumbs((prev) => {
+          const old = prev[fieldKey];
+          if (old && old.startsWith('blob:')) URL.revokeObjectURL(old);
+          const next = { ...prev, [fieldKey]: asset.content_url };
+          uploadedThumbsRef.current = next;
+          return next;
+        });
+        onToast(`已从原生作品载入视频：${asset.filename || res.name}`, 'success');
+      } catch (cause) {
+        onToast(apiMessage(cause), 'error');
+      } finally {
+        if (mountedRef.current && schemaSeqRef.current === seqAtStart) {
+          setUploadingFieldKey('');
+        }
+      }
+    },
+    [nativeOnlineReady, onToast],
+  );
+
+  const handleUploadH3MediaFile = useCallback(
+    async (file: File): Promise<string | null> => {
+      if (!nativeOnlineReady) {
+        onToast('请先启动原生 ComfyUI 实例后再上传图片', 'warning');
+        return null;
+      }
+      const seqAtStart = schemaSeqRef.current;
+      setUploadingFieldKey('__h3_media__');
+      try {
+        const res = await uploadNativeCreateImageFile(file);
+        if (!mountedRef.current || schemaSeqRef.current !== seqAtStart) return null;
+        const remotePath = res.subfolder ? `${res.subfolder}/${res.name}` : res.name;
+        const blobUrl = URL.createObjectURL(file);
+        setH3MediaThumbs((prev) => {
+          const next = { ...prev, [remotePath]: blobUrl };
+          h3MediaThumbsRef.current = next;
+          return next;
+        });
+        onToast(`已添加图片：${res.name}`, 'success');
+        return remotePath;
+      } catch (cause) {
+        onToast(apiMessage(cause), 'error');
+        return null;
+      } finally {
+        if (mountedRef.current && schemaSeqRef.current === seqAtStart) {
+          setUploadingFieldKey('');
+        }
+      }
+    },
+    [nativeOnlineReady, onToast],
+  );
+
+  const handlePickH3NativeAsset = useCallback(
+    async (asset: NativeOutputAsset): Promise<string | null> => {
+      if (!nativeOnlineReady) {
+        onToast('请先启动原生 ComfyUI 实例后再选取参考图', 'warning');
+        return null;
+      }
+      const seqAtStart = schemaSeqRef.current;
+      setUploadingFieldKey('__h3_media__');
+      try {
+        const res = await uploadNativeCreateStudioAsset(`native:${asset.id}`);
+        if (!mountedRef.current || schemaSeqRef.current !== seqAtStart) return null;
+        const remotePath = res.subfolder ? `${res.subfolder}/${res.name}` : res.name;
+        setH3MediaThumbs((prev) => {
+          const next = { ...prev, [remotePath]: asset.thumbnail_url || asset.content_url };
+          h3MediaThumbsRef.current = next;
+          return next;
+        });
+        onToast(`已从原生作品载入：${asset.filename || res.name}`, 'success');
+        return remotePath;
+      } catch (cause) {
+        onToast(apiMessage(cause), 'error');
+        return null;
+      } finally {
+        if (mountedRef.current && schemaSeqRef.current === seqAtStart) {
+          setUploadingFieldKey('');
+        }
+      }
+    },
+    [nativeOnlineReady, onToast],
+  );
+
+  const handleApplySeedVR2VideoProfile = useCallback(
+    (profile: SeedVR2VideoProfilePreset) => {
+      setFormValues((prev) => ({ ...prev, ...profile.values }));
+      onToast(`已应用「${profile.title}」超分档位`, 'success');
+    },
+    [onToast],
+  );
+
   const handleFormPaste = useCallback(
     async (e: ClipboardEvent<HTMLDivElement>) => {
-      if (!imageFields.length || isCoveredByOtherModal(e.currentTarget)) return;
+      if ((!imageFields.length && !h3Mode) || isCoveredByOtherModal(e.currentTarget)) return;
       const files = extractClipboardFiles(e.clipboardData).filter((f) => f.type.startsWith('image/'));
       if (!files.length) return;
       e.preventDefault();
+      if (h3Mode === 'ref') {
+        const maxItems = videoProfile?.max_ref_images || 9;
+        if (h3RefImages.length >= maxItems) {
+          onToast(`最多支持 ${maxItems} 张参考图`, 'warning');
+          return;
+        }
+        const remoteName = await handleUploadH3MediaFile(files[0]);
+        if (remoteName) {
+          patchFormValue('h3_ref_images', [...h3RefImages, remoteName].slice(0, maxItems));
+        }
+        return;
+      }
+      if (h3Mode === 'keyframes' || h3Mode === 'continue') {
+        const maxItems = videoProfile?.max_keyframes || (h3Mode === 'continue' ? 8 : 9);
+        if (h3Keyframes.length >= maxItems) {
+          onToast(`最多支持 ${maxItems} 张关键帧`, 'warning');
+          return;
+        }
+        const remoteName = await handleUploadH3MediaFile(files[0]);
+        if (remoteName) {
+          patchFormValue('h3_keyframes', [...h3Keyframes, { image: remoteName, frame_idx: null }].slice(0, maxItems));
+        }
+        return;
+      }
       const targetField = imageFields.find((f) => f.image_role !== 'mask') || imageFields[0];
       await handleUploadImageFile(targetField.key, files[0]);
     },
-    [imageFields, handleUploadImageFile],
+    [imageFields, h3Mode, videoProfile, h3RefImages, h3Keyframes, handleUploadH3MediaFile, patchFormValue, handleUploadImageFile, onToast],
   );
 
   // Submit generation (auto-prepares missing preset/local models + Fixed Prompts auto-composition!)
@@ -2201,8 +2410,96 @@ export function NativeCreatePage({
             )}
           </Card>
 
-          {/* 4. 参考图片（LoadImage 节点） */}
-          {schema?.runnable && imageFields.length > 0 && (
+          {/* 4a. 源视频（LoadVideo 节点：H3 续写 / SeedVR2 视频超分 / 任意视频转视频） */}
+          {schema?.runnable && videoFields.length > 0 && (
+            <Card
+              icon={<Film size={17} strokeWidth={1.6} aria-hidden />}
+              title={h3Mode === 'continue' ? '上一段源视频（路线 B 尾段续写）' : '源视频素材'}
+              aside={<span className="muted small">MP4 / WebM / MOV / MKV</span>}
+            >
+              <NativeVideoFieldsForm
+                fields={videoFields}
+                values={formValues}
+                uploadedPreviews={uploadedThumbs}
+                uploadingFieldKey={uploadingFieldKey}
+                nativeOnlineReady={nativeOnlineReady}
+                onUploadFile={(key, file) => void handleUploadVideoFile(key, file)}
+                onPickNativeOutput={(key, asset) => void handlePickNativeVideoOutput(key, asset)}
+                onClearField={(key) => {
+                  const def = videoFields.find((f) => f.key === key)?.default ?? '';
+                  setFormValues((prev) => ({ ...prev, [key]: def }));
+                  setUploadedThumbs((prev) => {
+                    const oldUrl = prev[key];
+                    if (oldUrl && oldUrl.startsWith('blob:')) URL.revokeObjectURL(oldUrl);
+                    const next = { ...prev };
+                    delete next[key];
+                    uploadedThumbsRef.current = next;
+                    return next;
+                  });
+                }}
+              />
+            </Card>
+          )}
+
+          {/* 4a-2. SeedVR2 视频超分一键档位 */}
+          {schema?.runnable && isSeedvr2Video && (
+            <Card
+              icon={<Sparkles size={17} strokeWidth={1.6} aria-hidden />}
+              title="SeedVR2 视频超分档位"
+              aside={<span className="muted small">零插件 · 保留原音轨</span>}
+            >
+              <SeedVR2VideoProfileBar
+                values={formValues}
+                onApplyProfile={handleApplySeedVR2VideoProfile}
+              />
+            </Card>
+          )}
+
+          {/* 4b. MiniMax H3 动态多关键帧 / 多参考图（1~9 张） */}
+          {schema?.runnable && h3Mode && (
+            <Card
+              icon={<ImageIcon size={17} strokeWidth={1.6} aria-hidden />}
+              title={
+                h3Mode === 'ref'
+                  ? '多参考图锁主体（1~9 张）'
+                  : h3Mode === 'continue'
+                    ? '目标关键帧引导（可选 · 0~8 张）'
+                    : '多关键帧时间轴（1~9 张 · 路线 A）'
+              }
+              aside={
+                <span className="muted small">
+                  {h3Mode === 'ref' ? '<Picture 1..9>' : '动态 MiniMaxH3AddGuide'}
+                </span>
+              }
+            >
+              <NativeH3MediaPanel
+                mode={h3Mode}
+                length={Number(formValues.length ?? 124)}
+                continueFrames={Number(formValues.h3_continue_frames ?? 5)}
+                maxItems={
+                  h3Mode === 'ref'
+                    ? (videoProfile?.max_ref_images || 9)
+                    : (videoProfile?.max_keyframes || (h3Mode === 'continue' ? 8 : 9))
+                }
+                keyframes={h3Keyframes}
+                refImages={h3RefImages}
+                thumbByRemoteName={h3MediaThumbs}
+                uploading={uploadingFieldKey === '__h3_media__'}
+                nativeOnlineReady={nativeOnlineReady}
+                onUploadFile={handleUploadH3MediaFile}
+                onPickNativeAsset={handlePickH3NativeAsset}
+                onChangeKeyframes={(next) => patchFormValue('h3_keyframes', next)}
+                onChangeRefImages={(next) => patchFormValue('h3_ref_images', next)}
+                onInsertPictureToken={(token) => {
+                  const base = currentPositive.trim();
+                  setPositiveText(base ? `${base} ${token}` : `${token} `);
+                }}
+              />
+            </Card>
+          )}
+
+          {/* 4c. 参考图片（普通 LoadImage 节点） */}
+          {schema?.runnable && !h3Mode && imageFields.length > 0 && (
             <Card
               icon={<ImageIcon size={17} strokeWidth={1.6} aria-hidden />}
               title="参考图片"
@@ -2251,8 +2548,34 @@ export function NativeCreatePage({
             </Card>
           )}
 
-          {/* 5. 画面尺寸（完全对齐 main 的 3×2 比例图示格 + 自定义输入） */}
-          {schema?.runnable && (widthField || heightField) && (
+          {/* 5. 画面尺寸 / H3 视频规格与画质 */}
+          {schema?.runnable && h3Mode && (
+            <Card
+              icon={<Film size={17} strokeWidth={1.6} aria-hidden />}
+              title="视频规格与画质"
+              aside={
+                <span className={styles.sizeBadge}>
+                  {curW} × {curH} · {(alignH3Length(Number(formValues.length ?? 124)) / 24).toFixed(1)}s
+                </span>
+              }
+            >
+              <NativeH3VideoConfigSection
+                mode={h3Mode}
+                width={curW}
+                height={curH}
+                length={Number(formValues.length ?? 124)}
+                continueFrames={String(formValues.h3_continue_frames ?? '5')}
+                videoCrf={String(formValues.video_crf ?? '15')}
+                hasSaveVideo={Boolean(videoProfile?.has_save_video)}
+                onChangeWidthHeight={(w, h) => setFormValues((prev) => ({ ...prev, width: w, height: h }))}
+                onChangeLength={(len) => patchFormValue('length', len)}
+                onChangeContinueFrames={(cf) => patchFormValue('h3_continue_frames', cf)}
+                onChangeVideoCrf={(crf) => patchFormValue('video_crf', crf)}
+              />
+            </Card>
+          )}
+
+          {schema?.runnable && !h3Mode && (widthField || heightField) && (
             <Card
               icon={<ImageIcon size={17} strokeWidth={1.6} aria-hidden />}
               title="画面尺寸"

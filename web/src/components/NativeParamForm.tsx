@@ -252,7 +252,11 @@ export function NativeParamForm({
                           ? (qv % 1024 === 0 ? `${qv / 1024}K (${qv})` : `${qv}px`)
                           : field.key === 'target_megapixels'
                             ? `${qv} MP`
-                            : String(qv);
+                            : field.key === 'seedvr2_temporal_size' || field.key === 'length'
+                              ? `${qv} 帧`
+                              : field.key === 'seedvr2_tile_size'
+                                ? `${qv}px`
+                                : String(qv);
                     return (
                       <button
                         key={qv}

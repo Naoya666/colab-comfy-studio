@@ -34,9 +34,9 @@ def test_all_11_builtin_presets_have_verified_hf_urls_and_forms():
     from app.gpu import native_form, native_presets
 
     summary = native_presets.list_presets()
-    assert len(summary) == 13
+    assert len(summary) == 15
     assert sum(1 for item in summary if item["tier"] == "core") == 8
-    assert sum(1 for item in summary if item["tier"] == "advanced") == 5
+    assert sum(1 for item in summary if item["tier"] == "advanced") == 7
 
     for item in summary:
         preset = native_presets.get_preset(item["id"])
@@ -189,7 +189,7 @@ def test_preset_routes_import_schema_and_auto_prepare(monkeypatch, tmp_path):
         r_list = client.get("/api/gpu/native/presets", headers=headers)
         assert r_list.status_code == 200
         presets = r_list.json()["data"]["presets"]
-        assert len(presets) == 13
+        assert len(presets) == 15
         upscale_row = next(p for p in presets if p["id"] == "upscale-fast")
         assert upscale_row["installed"] is False
 
@@ -400,3 +400,221 @@ def test_list_native_presets_ignores_orphaned_prefs_when_workspace_cache_authori
         assert by_id["upscale-fast"]["installed"] is True
         assert by_id["upscale-fast"]["installed_source"] == "warmup"
         assert by_id["upscale-fast"]["installed_path"] == "presets/upscale-fast.json"
+
+
+def test_h3_keyframes_continue_ref2v_seedvr2_video_and_save_video_crf():
+    from app.gpu import native_form, native_presets
+
+    save_video_crf_obj_info = {
+        "SaveVideo": {
+            "input": {
+                "required": {
+                    "format": [
+                        "COMFY_DYNAMICCOMBO_V3",
+                        {
+                            "options": [
+                                {
+                                    "key": "mp4",
+                                    "inputs": {
+                                        "codec": [
+                                            "COMFY_DYNAMICCOMBO_V3",
+                                            {
+                                                "options": [
+                                                    {
+                                                        "key": "h264",
+                                                        "inputs": {
+                                                            "encoding": [
+                                                                "COMFY_DYNAMICCOMBO_V3",
+                                                                {
+                                                                    "options": [
+                                                                        {
+                                                                            "key": "re-encode",
+                                                                            "inputs": {"crf": ["FLOAT", {"default": 19}]},
+                                                                        }
+                                                                    ]
+                                                                },
+                                                            ]
+                                                        },
+                                                    }
+                                                ]
+                                            },
+                                        ]
+                                    },
+                                }
+                            ]
+                        },
+                    ]
+                }
+            }
+        }
+    }
+
+    # 1. Route A: multi-keyframe (4 images) + 32px/17k+5 alignment + SaveVideo CRF 12
+    h3_i2v = native_presets.get_preset("minimax-h3-i2v")
+    assert h3_i2v is not None
+    i2v_schema = native_form.inspect_api_graph_form(h3_i2v["api_graph"], preset_id="minimax-h3-i2v")
+    assert i2v_schema["video_profile"]["h3_mode"] == "keyframes"
+    assert i2v_schema["video_profile"]["has_save_video"] is True
+
+    g_kf, res_kf, _ = native_form.apply_form_values(
+        h3_i2v["api_graph"],
+        i2v_schema["fields"],
+        {
+            "width": 550,
+            "height": 950,
+            "length": 190,
+            "video_crf": "12",
+            "h3_keyframes": [
+                {"image": "kf0.png"},
+                {"image": "kf1.png"},
+                {"image": "kf2.png"},
+                {"image": "kf3.png"},
+            ],
+        },
+        object_info=save_video_crf_obj_info,
+    )
+    assert g_kf["20"]["inputs"]["width"] == 544
+    assert g_kf["20"]["inputs"]["height"] == 960
+    assert g_kf["20"]["inputs"]["length"] == 192  # 5 + 17*11
+    assert res_kf["length"] == 192
+    # First & last frames wired to MiniMaxH3ImageToVideo, middle 2 via MiniMaxH3AddGuide
+    assert "first_frame" in g_kf["20"]["inputs"]
+    assert "last_frame" in g_kf["20"]["inputs"]
+    guides = [n for n in g_kf.values() if n.get("class_type") == "MiniMaxH3AddGuide"]
+    assert len(guides) == 2
+    assert sorted(n["inputs"]["frame_idx"] for n in guides) == [64, 127]
+    # BasicGuider (node 24) rewired to tail of guide chain
+    assert g_kf["24"]["inputs"]["conditioning"][0].startswith("h3_guide_")
+    # SaveVideo upgraded to mp4/h264/re-encode CRF 12
+    assert g_kf["29"]["inputs"]["format"] == "mp4"
+    assert g_kf["29"]["inputs"]["format.codec"] == "h264"
+    assert g_kf["29"]["inputs"]["format.codec.encoding"] == "re-encode"
+    assert g_kf["29"]["inputs"]["format.codec.encoding.crf"] == 12.0
+
+    # 2. Route B: minimax-h3-continue (LoadVideo + 22 overlap frames + 2 target keyframes)
+    h3_cont = native_presets.get_preset("minimax-h3-continue")
+    assert h3_cont is not None
+    cont_schema = native_form.inspect_api_graph_form(h3_cont["api_graph"], preset_id="minimax-h3-continue")
+    assert cont_schema["video_profile"]["h3_mode"] == "continue"
+    assert any(f["kind"] == "video" and f["section"] == "video" for f in cont_schema["fields"])
+
+    g_cont, res_cont, _ = native_form.apply_form_values(
+        h3_cont["api_graph"],
+        cont_schema["fields"],
+        {
+            "video_1": "clip_part1.mp4",
+            "length": 124,
+            "h3_continue_frames": "22",
+            "h3_keyframes": [{"image": "mid.png"}, {"image": "end.png"}],
+        },
+        object_info=save_video_crf_obj_info,
+    )
+    assert g_cont["1"]["inputs"]["file"] == "clip_part1.mp4"
+    assert g_cont["3"]["inputs"]["batch_index"] == -22
+    assert g_cont["3"]["inputs"]["length"] == 22
+    assert g_cont["4"]["inputs"]["start_index"] == -0.9167
+    assert g_cont["4"]["inputs"]["duration"] == 0.9167
+    assert "first_frame" not in g_cont["20"]["inputs"]
+    assert "last_frame" in g_cont["20"]["inputs"]
+    # Existing guide node 30 remains, plus 1 new guide for mid.png chained after node 30
+    extra_guides = [k for k, n in g_cont.items() if n.get("class_type") == "MiniMaxH3AddGuide" and k != "30"]
+    assert len(extra_guides) == 1
+    assert g_cont[extra_guides[0]]["inputs"]["positive"] == ["30", 0]
+    assert g_cont["24"]["inputs"]["conditioning"] == [extra_guides[0], 0]
+    assert res_cont["h3_continue_frames"] == "22"
+
+    # 3. Ref2V: dynamic 5 reference images (ref_images.ref_image_0..4) + orphan cleanup
+    h3_ref = native_presets.get_preset("minimax-h3-ref2v")
+    assert h3_ref is not None
+    ref_schema = native_form.inspect_api_graph_form(h3_ref["api_graph"], preset_id="minimax-h3-ref2v")
+    assert ref_schema["video_profile"]["h3_mode"] == "ref"
+    g_ref, _, _ = native_form.apply_form_values(
+        h3_ref["api_graph"],
+        ref_schema["fields"],
+        {"h3_ref_images": ["r1.png", "r2.png", "r3.png", "r4.png", "r5.png"]},
+    )
+    ref_inputs = g_ref["20"]["inputs"]
+    for i in range(5):
+        link = ref_inputs[f"ref_images.ref_image_{i}"]
+        assert g_ref[link[0]]["inputs"]["image"] == f"r{i + 1}.png"
+    assert "1" not in g_ref and "2" not in g_ref and "3" not in g_ref
+
+    # 4. SeedVR2 Video Upscale: LoadVideo + max_dim default + synced temporal/tile size + SaveVideo CRF
+    sv_vid = native_presets.get_preset("seedvr2-video-upscale")
+    assert sv_vid is not None
+    sv_schema = native_form.inspect_api_graph_form(sv_vid["api_graph"], preset_id="seedvr2-video-upscale")
+    assert sv_schema["video_profile"]["seedvr2_video"] is True
+    g_sv, _, _ = native_form.apply_form_values(
+        sv_vid["api_graph"],
+        sv_schema["fields"],
+        {
+            "video_1": "raw_480p.mp4",
+            "upscale_mode": "max_dim",
+            "upscale_max_dimension": 1920,
+            "seedvr2_temporal_size": 16,
+            "seedvr2_tile_size": 384,
+            "video_crf": "18",
+        },
+        object_info=save_video_crf_obj_info,
+    )
+    assert g_sv["1"]["inputs"]["file"] == "raw_480p.mp4"
+    assert g_sv["3"]["inputs"]["largest_size"] == 1920
+    assert "2" not in g_sv
+    assert g_sv["7"]["inputs"]["temporal_size"] == 16
+    assert g_sv["10"]["inputs"]["temporal_size"] == 16
+    assert g_sv["7"]["inputs"]["tile_size"] == 384
+    assert g_sv["10"]["inputs"]["tile_size"] == 384
+    assert g_sv["15"]["inputs"]["format.codec.encoding.crf"] == 18.0
+
+
+def test_upload_native_create_video_route(monkeypatch, tmp_path):
+    from app import native_routes
+    from app.gpu import native
+
+    app, _repo, headers = _setup(tmp_path, monkeypatch)
+    uploaded_payloads: list[dict] = []
+
+    class FakeResp:
+        status_code = 200
+
+        def json(self):
+            return {"name": "clip.mp4", "subfolder": "", "type": "input"}
+
+    class FakeClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, url, headers=None, data=None, files=None, timeout=None):
+            uploaded_payloads.append({"url": url, "data": data, "files": files})
+            return FakeResp()
+
+    async def fake_backend_async(repo, owner_id, lease, app_obj):
+        return "http://127.0.0.1:8188", {}
+
+    monkeypatch.setattr(native_routes, "_require_ready_native_lease", lambda repo, uid: {"id": "lease-1"})
+    monkeypatch.setattr(native, "begin_write", lambda *a, **kw: None)
+    monkeypatch.setattr(native, "update_write", lambda *a, **kw: None)
+    monkeypatch.setattr(native, "backend_async", fake_backend_async)
+    monkeypatch.setattr(native_routes, "_http_client", lambda app_obj, **kw: FakeClient())
+
+    mp4_bytes = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom"
+    with TestClient(app) as client:
+        ok_resp = client.post(
+            "/api/gpu/native/create/upload-video",
+            headers=headers,
+            files={"file": ("demo.mp4", mp4_bytes, "video/mp4")},
+        )
+        assert ok_resp.status_code == 200
+        assert ok_resp.json()["data"]["name"] == "clip.mp4"
+        assert uploaded_payloads[0]["url"].endswith("/upload/image")
+        assert uploaded_payloads[0]["files"]["image"][2] == "video/mp4"
+
+        bad_resp = client.post(
+            "/api/gpu/native/create/upload-video",
+            headers=headers,
+            files={"file": ("not_video.txt", b"hello world text", "text/plain")},
+        )
+        assert bad_resp.status_code == 422

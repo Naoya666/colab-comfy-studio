@@ -1,4 +1,4 @@
-"""Built-in Native ComfyUI preset workflows (Core 8 + Advanced 5) and verified HF model sources.
+"""Built-in Native ComfyUI preset workflows (Core 8 + Advanced 7) and verified HF model sources.
 
 Every preset uses 100% ComfyUI v0.46+ core nodes (zero custom nodes required) and public
 HuggingFace weights without token requirements.
@@ -192,6 +192,15 @@ KNOWN_MODEL_LIST: list[dict[str, Any]] = [
     ),
     _model_entry(
         "vae",
+        "minimax_h3_video_vae_fp16.safetensors",
+        "Comfy-Org/MiniMax-H3",
+        "vae/minimax_h3_video_vae_fp16.safetensors",
+        revision="54472221d27c695fca9621b0c3ed52f06c4af707",
+        approx_gb=2.5,
+        label="MiniMax H3 Video VAE FP16",
+    ),
+    _model_entry(
+        "vae",
         "minimax_h3_audio_vae_fp32.safetensors",
         "Comfy-Org/MiniMax-H3",
         "vae/minimax_h3_audio_vae_fp32.safetensors",
@@ -202,13 +211,21 @@ KNOWN_MODEL_LIST: list[dict[str, Any]] = [
     ),
     _model_entry(
         "loras",
+        "minimax_h3_fl2v_turbo_8step_v1.2_768p_comfyui_bf16.safetensors",
+        "lightx2v/Minimax-h3-Turbo",
+        "minimax_h3_fl2v_turbo_8step_v1.2_768p_comfyui_bf16.safetensors",
+        approx_gb=0.7,
+        label="MiniMax H3 FL2V 8-Step Turbo v1.2 (768p)",
+    ),
+    _model_entry(
+        "loras",
         "minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors",
         "Comfy-Org/MiniMax-H3",
         "loras/minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors",
         revision="54472221d27c695fca9621b0c3ed52f06c4af707",
         sha256="2339acdf19bfe123f46b971ea35d367a84adb85de43627e1eceafa5a5b2b111e",
         size=1956193000,
-        label="MiniMax H3 FL2V 8-Step Turbo",
+        label="MiniMax H3 FL2V 8-Step Turbo v1.0",
     ),
     _model_entry(
         "loras",
@@ -770,14 +787,14 @@ _PRESET_SPECS: list[dict[str, Any]] = [
         "tier": "core",
         "category": "video",
         "category_label": "视频生成",
-        "title": "MiniMax H3 首尾帧视频 (INT8 · 8步)",
-        "subtitle": "上传首帧（可选尾帧）生成带原生环境音/对白的短视频",
-        "description": "使用 MiniMax H3 FL2VA INT8 量化底模 + 8 步 Turbo LoRA + SigmaShift，0 自定义节点直出带声音的 24fps 视频；尾帧留空即走单首帧图生视频。",
+        "title": "MiniMax H3 多关键帧 / 首尾帧视频 (INT8 · 8步)",
+        "subtitle": "支持单首帧、首尾帧及 3~9 张多关键帧时间轴衔接，直出带原生音频视频",
+        "description": "路线 A（多关键帧时间轴衔接）：使用 MiniMax H3 FL2VA INT8 量化底模 + 8 步 Turbo v1.2 (768p) LoRA + SigmaShift，0 自定义节点直出带声音的 24fps 视频；上传 1 张为纯首帧 I2V，2 张为首尾帧平滑过渡，3~9 张自动沿时间轴动态插入 MiniMaxH3AddGuide 锚定，减少镜头快切。",
         "recommended_gpu": "L4",
-        "tags": ["图生视频", "首尾帧", "带音频", "8步加速"],
+        "tags": ["图生视频", "多关键帧", "首尾帧", "带音频", "8步加速"],
         "default_path": "presets/minimax-h3-i2v.json",
         "default_category": "预设 · 视频生成",
-        "llm_prompt_notes": "MiniMax H3 视频提示词适合清晰描述主体动作节奏、运镜方式，并在末尾用 Audio: 描述环境音或对话。",
+        "llm_prompt_notes": "MiniMax H3 视频提示词适合清晰描述主体动作节奏、一镜到底运镜方式，并在末尾用 Audio: 描述环境音或对话。",
         "api_graph": {
             "1": {
                 "class_type": "LoadImage",
@@ -801,10 +818,10 @@ _PRESET_SPECS: list[dict[str, Any]] = [
                 "class_type": "LoraLoaderModelOnly",
                 "inputs": {
                     "model": ["10", 0],
-                    "lora_name": "minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors",
+                    "lora_name": "minimax_h3_fl2v_turbo_8step_v1.2_768p_comfyui_bf16.safetensors",
                     "strength_model": 1.0,
                 },
-                "_meta": {"title": "FL2V 8步加速 LoRA"},
+                "_meta": {"title": "FL2V 8步加速 LoRA v1.2"},
             },
             "15": {
                 "class_type": "MiniMaxH3SigmaShift",
@@ -835,9 +852,9 @@ _PRESET_SPECS: list[dict[str, Any]] = [
                 "inputs": {
                     "clip": ["12", 0],
                     "vae": ["13", 0],
-                    "prompt": "Gentle natural motion, hair and fabric swaying softly in a light breeze, smooth slow camera push.\nAudio: calm natural ambient breeze, no dialogue.",
-                    "width": 480,
-                    "height": 864,
+                    "prompt": "One continuous unbroken single-take shot, no cuts, no scene transitions. Gentle natural motion, hair and fabric swaying softly in a light breeze, smooth slow camera push.\nAudio: calm natural ambient breeze, no dialogue.",
+                    "width": 544,
+                    "height": 960,
                     "length": 124,
                     "first_frame": ["1", 0],
                     "last_frame": ["2", 0],
@@ -846,7 +863,7 @@ _PRESET_SPECS: list[dict[str, Any]] = [
             },
             "21": {
                 "class_type": "KSamplerSelect",
-                "inputs": {"sampler_name": "res_multistep"},
+                "inputs": {"sampler_name": "euler"},
                 "_meta": {"title": "采样器选择"},
             },
             "22": {
@@ -909,12 +926,12 @@ _PRESET_SPECS: list[dict[str, Any]] = [
         "category_label": "视频生成",
         "title": "MiniMax H3 多参考图视频 (INT8 · 8步)",
         "subtitle": "零插件多参考图锁角色/画风，8 步极速生成有声视频",
-        "description": "使用 MiniMax H3 Ref2VA INT8 底模 + 8 步 Turbo v1.1 LoRA，支持上传 1~3 张参考图（通过 <Picture 1> 等占位符引用角色或场景），0 自定义节点即可稳定出片。",
+        "description": "使用 MiniMax H3 Ref2VA INT8 底模 + 8 步 Turbo v1.1 LoRA，支持动态上传 1~9 张参考图（通过 <Picture 1>~<Picture 9> 引用角色或场景），0 自定义节点即可稳定出片。",
         "recommended_gpu": "L4",
         "tags": ["参考图视频", "锁角色", "带音频", "8步加速"],
         "default_path": "presets/minimax-h3-ref2v.json",
         "default_category": "预设 · 视频生成",
-        "llm_prompt_notes": "MiniMax H3 Ref2V 可在提示词中使用 <Picture 1>、<Picture 2>、<Picture 3> 引用对应参考图的主体或场景，并在末尾附 Audio: 音效说明。",
+        "llm_prompt_notes": "MiniMax H3 Ref2V 可在提示词中使用 <Picture 1>~<Picture 9> 引用对应参考图的主体或场景，并在末尾附 Audio: 音效说明。",
         "api_graph": {
             "1": {
                 "class_type": "LoadImage",
@@ -1435,12 +1452,12 @@ _PRESET_SPECS: list[dict[str, Any]] = [
         "category_label": "视频生成",
         "title": "MiniMax H3 多参考图高画质 (INT8 · 20步)",
         "subtitle": "无 Turbo 蒸馏损失，20 步高动态质感与自然光影",
-        "description": "与快速版完全共享 MiniMax H3 Ref2VA INT8 底模和编码器，去除加速 LoRA 直接 20 步原生采样，人物一致性、运动物理感与画面细腻度更高。",
+        "description": "与快速版完全共享 MiniMax H3 Ref2VA INT8 底模和编码器，去除加速 LoRA 直接 20 步原生采样，支持动态上传 1~9 张参考图（<Picture 1>~<Picture 9>），人物一致性、运动物理感与画面细腻度更高。",
         "recommended_gpu": "L4",
         "tags": ["参考图视频", "高画质", "20步", "进阶"],
         "default_path": "presets/minimax-h3-ref2v-hq20.json",
         "default_category": "预设 · 视频生成",
-        "llm_prompt_notes": "20 步高画质版对镜头语言、肢体连续动作和环境细节的响应更细腻，推荐用 <Picture 1> 引用主体并描述清晰的时间轴动作。",
+        "llm_prompt_notes": "20 步高画质版对镜头语言、肢体连续动作和环境细节的响应更细腻，推荐用 <Picture 1>~<Picture 9> 引用主体并描述清晰的时间轴动作。",
         "api_graph": {
             "1": {
                 "class_type": "LoadImage",
@@ -1785,6 +1802,289 @@ _PRESET_SPECS: list[dict[str, Any]] = [
                 "class_type": "SaveImage",
                 "inputs": {"images": ["15", 0], "filename_prefix": "MOSS_Inpaint"},
                 "_meta": {"title": "保存图像"},
+            },
+        },
+    },
+    {
+        "id": "minimax-h3-continue",
+        "tier": "advanced",
+        "category": "video",
+        "category_label": "视频生成",
+        "title": "MiniMax H3 视频尾段惯性续写 (INT8 · 8步)",
+        "subtitle": "读取上一段视频尾段 5/22 帧与音频惯性续写，支持叠加目标关键帧",
+        "description": "路线 B（视频尾段惯性续写）：与首尾帧版完全共享 MiniMax H3 FL2VA INT8 底模和编码器，使用 ComfyUI 官方 LoadVideo + GetVideoComponents + MiniMaxH3AddGuide 锚定上一段视频最后 5 帧（或 22 帧强惯性）与音频尾段到新片段开头，自然延续动作速度、运镜轨迹与环境音，并可选附加 1~8 张目标关键帧引导后半段走向。",
+        "recommended_gpu": "L4",
+        "tags": ["视频续写", "尾段惯性", "带音频", "8步加速", "进阶"],
+        "default_path": "presets/minimax-h3-continue.json",
+        "default_category": "预设 · 视频生成",
+        "llm_prompt_notes": "MiniMax H3 尾段续写建议强调 One continuous unbroken single-take continuation，延续前一段的人物动作、光影与镜头速度，并在末尾用 Audio: 衔接声音。",
+        "api_graph": {
+            "1": {
+                "class_type": "LoadVideo",
+                "inputs": {"file": "source_clip.mp4"},
+                "_meta": {"title": "上一段源视频（必填）"},
+            },
+            "2": {
+                "class_type": "GetVideoComponents",
+                "inputs": {"video": ["1", 0]},
+                "_meta": {"title": "拆分源视频帧与音频"},
+            },
+            "3": {
+                "class_type": "ImageFromBatch",
+                "inputs": {"image": ["2", 0], "batch_index": -5, "length": 5},
+                "_meta": {"title": "截取尾段参考帧"},
+            },
+            "4": {
+                "class_type": "TrimAudioDuration",
+                "inputs": {"audio": ["2", 1], "start_index": -0.2083, "duration": 0.2083},
+                "_meta": {"title": "截取尾段参考音频"},
+            },
+            "10": {
+                "class_type": "UNETLoader",
+                "inputs": {
+                    "unet_name": "minimax_h3_fl2va_pruned_int8_convrot.safetensors",
+                    "weight_dtype": "default",
+                },
+                "_meta": {"title": "MiniMax H3 FL2VA INT8"},
+            },
+            "11": {
+                "class_type": "LoraLoaderModelOnly",
+                "inputs": {
+                    "model": ["10", 0],
+                    "lora_name": "minimax_h3_fl2v_turbo_8step_v1.2_768p_comfyui_bf16.safetensors",
+                    "strength_model": 1.0,
+                },
+                "_meta": {"title": "FL2V 8步加速 LoRA v1.2"},
+            },
+            "15": {
+                "class_type": "MiniMaxH3SigmaShift",
+                "inputs": {"model": ["11", 0], "shift_video": 8.0, "shift_audio": 3.0},
+                "_meta": {"title": "H3 Sigma 偏移"},
+            },
+            "12": {
+                "class_type": "CLIPLoader",
+                "inputs": {
+                    "clip_name": "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
+                    "type": "minimax",
+                    "device": "default",
+                },
+                "_meta": {"title": "Qwen3-VL 32B 编码器"},
+            },
+            "13": {
+                "class_type": "VAELoader",
+                "inputs": {"vae_name": "minimax_h3_video_vae_int8_convrot.safetensors"},
+                "_meta": {"title": "H3 视频 VAE"},
+            },
+            "14": {
+                "class_type": "VAELoader",
+                "inputs": {"vae_name": "minimax_h3_audio_vae_fp32.safetensors"},
+                "_meta": {"title": "H3 音频 VAE"},
+            },
+            "20": {
+                "class_type": "MiniMaxH3ImageToVideo",
+                "inputs": {
+                    "clip": ["12", 0],
+                    "vae": ["13", 0],
+                    "prompt": "One continuous unbroken single-take continuation with no cuts. Maintain the exact character, lighting, momentum, and camera trajectory from the opening frames while smoothly continuing the action.\nAudio: seamless continuation of ambient sound, no abrupt change.",
+                    "width": 544,
+                    "height": 960,
+                    "length": 124,
+                },
+                "_meta": {"title": "MiniMax H3 续写条件"},
+            },
+            "30": {
+                "class_type": "MiniMaxH3AddGuide",
+                "inputs": {
+                    "positive": ["20", 0],
+                    "vae": ["13", 0],
+                    "latent": ["20", 1],
+                    "image": ["3", 0],
+                    "frame_idx": 0,
+                    "audio": ["4", 0],
+                    "audio_vae": ["14", 0],
+                },
+                "_meta": {"title": "锚定尾段惯性帧与音频"},
+            },
+            "21": {
+                "class_type": "KSamplerSelect",
+                "inputs": {"sampler_name": "euler"},
+                "_meta": {"title": "采样器选择"},
+            },
+            "22": {
+                "class_type": "BasicScheduler",
+                "inputs": {"model": ["15", 0], "scheduler": "simple", "steps": 8, "denoise": 1.0},
+                "_meta": {"title": "步数调度"},
+            },
+            "23": {
+                "class_type": "RandomNoise",
+                "inputs": {"noise_seed": 1},
+                "_meta": {"title": "随机种子"},
+            },
+            "24": {
+                "class_type": "BasicGuider",
+                "inputs": {"model": ["15", 0], "conditioning": ["30", 0]},
+                "_meta": {"title": "引导器"},
+            },
+            "25": {
+                "class_type": "SamplerCustomAdvanced",
+                "inputs": {
+                    "noise": ["23", 0],
+                    "guider": ["24", 0],
+                    "sampler": ["21", 0],
+                    "sigmas": ["22", 0],
+                    "latent_image": ["20", 1],
+                },
+                "_meta": {"title": "H3 音视频联合采样"},
+            },
+            "26": {
+                "class_type": "VAEDecode",
+                "inputs": {"samples": ["25", 0], "vae": ["13", 0]},
+                "_meta": {"title": "视频帧解码"},
+            },
+            "27": {
+                "class_type": "VAEDecodeAudio",
+                "inputs": {"samples": ["25", 0], "vae": ["14", 0]},
+                "_meta": {"title": "音频解码"},
+            },
+            "28": {
+                "class_type": "CreateVideo",
+                "inputs": {"images": ["26", 0], "fps": 24.0, "audio": ["27", 0]},
+                "_meta": {"title": "合成视频"},
+            },
+            "29": {
+                "class_type": "SaveVideo",
+                "inputs": {
+                    "video": ["28", 0],
+                    "filename_prefix": "video/MiniMax_H3_Continue",
+                    "format": "auto",
+                    "format.codec": "auto",
+                },
+                "_meta": {"title": "保存视频"},
+            },
+        },
+    },
+    {
+        "id": "seedvr2-video-upscale",
+        "tier": "advanced",
+        "category": "upscale",
+        "category_label": "超分精修",
+        "title": "SeedVR2 视频扩散超分修复（免提示词）",
+        "subtitle": "零插件原生 SeedVR2 视频时序高清重建，保留原音轨与帧率",
+        "description": "复用 SeedVR2 3B / 7B / 7B Sharp INT8 权重，基于 ComfyUI v0.46 官方核心节点（LoadVideo + GetVideoComponents + SeedVR2 + CreateVideo），零第三方插件将 480p/544p 视频放大修复至 720p/1080p/2K 并完整保留原视频音轨与帧率，内置低显存 / 均衡 / 高画质推荐配置。",
+        "recommended_gpu": "L4 (3B) / A100 (7B)",
+        "tags": ["视频超分", "扩散修复", "保留音频", "0插件", "进阶"],
+        "default_path": "presets/seedvr2-video-upscale.json",
+        "default_category": "预设 · 超分精修",
+        "model_variant_options": {
+            "5.unet_name": SEEDVR2_MODEL_OPTIONS,
+        },
+        "api_graph": {
+            "1": {
+                "class_type": "LoadVideo",
+                "inputs": {"file": "source_clip.mp4"},
+                "_meta": {"title": "待超分视频（必填）"},
+            },
+            "13": {
+                "class_type": "GetVideoComponents",
+                "inputs": {"video": ["1", 0]},
+                "_meta": {"title": "拆分视频帧、音频与帧率"},
+            },
+            "2": {
+                "class_type": "ImageScaleBy",
+                "inputs": {"image": ["13", 0], "upscale_method": "lanczos", "scale_by": 2.0},
+                "_meta": {"title": "按倍率缩放"},
+            },
+            "3": {
+                "class_type": "ImageScaleToMaxDimension",
+                "inputs": {"image": ["13", 0], "upscale_method": "lanczos", "largest_size": 1920},
+                "_meta": {"title": "按最长边锁定"},
+            },
+            "4": {
+                "class_type": "SeedVR2Preprocess",
+                "inputs": {"resized_images": ["3", 0]},
+                "_meta": {"title": "SeedVR2 预处理"},
+            },
+            "5": {
+                "class_type": "UNETLoader",
+                "inputs": {
+                    "unet_name": "seedvr2_3b_int8_convrot.safetensors",
+                    "weight_dtype": "default",
+                },
+                "_meta": {"title": "SeedVR2 扩散模型"},
+            },
+            "6": {
+                "class_type": "VAELoader",
+                "inputs": {"vae_name": "seedvr2_ema_vae_fp16.safetensors"},
+                "_meta": {"title": "SeedVR2 VAE"},
+            },
+            "7": {
+                "class_type": "VAEEncodeTiled",
+                "inputs": {
+                    "pixels": ["4", 0],
+                    "vae": ["6", 0],
+                    "tile_size": 512,
+                    "overlap": 128,
+                    "temporal_size": 32,
+                    "temporal_overlap": 8,
+                },
+                "_meta": {"title": "分块时序 VAE 编码"},
+            },
+            "8": {
+                "class_type": "SeedVR2Conditioning",
+                "inputs": {"model": ["5", 0], "vae_conditioning": ["7", 0]},
+                "_meta": {"title": "SeedVR2 条件"},
+            },
+            "9": {
+                "class_type": "KSampler",
+                "inputs": {
+                    "model": ["5", 0],
+                    "seed": 42,
+                    "steps": 1,
+                    "cfg": 1.0,
+                    "sampler_name": "euler",
+                    "scheduler": "simple",
+                    "positive": ["8", 0],
+                    "negative": ["8", 1],
+                    "latent_image": ["7", 0],
+                    "denoise": 1.0,
+                },
+                "_meta": {"title": "SeedVR2 单步扩散修复"},
+            },
+            "10": {
+                "class_type": "VAEDecodeTiled",
+                "inputs": {
+                    "samples": ["9", 0],
+                    "vae": ["6", 0],
+                    "tile_size": 512,
+                    "overlap": 128,
+                    "temporal_size": 32,
+                    "temporal_overlap": 8,
+                },
+                "_meta": {"title": "分块时序 VAE 解码"},
+            },
+            "11": {
+                "class_type": "SeedVR2PostProcessing",
+                "inputs": {
+                    "images": ["10", 0],
+                    "original_resized_images": ["3", 0],
+                    "color_correction_method": "lab",
+                },
+                "_meta": {"title": "SeedVR2 锁色后处理"},
+            },
+            "14": {
+                "class_type": "CreateVideo",
+                "inputs": {"images": ["11", 0], "fps": ["13", 2], "audio": ["13", 1]},
+                "_meta": {"title": "合成高清视频（保留原音轨）"},
+            },
+            "15": {
+                "class_type": "SaveVideo",
+                "inputs": {
+                    "video": ["14", 0],
+                    "filename_prefix": "video/SeedVR2_Video_Upscale",
+                    "format": "auto",
+                    "format.codec": "auto",
+                },
+                "_meta": {"title": "保存视频"},
             },
         },
     },

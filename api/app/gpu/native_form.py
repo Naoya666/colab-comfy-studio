@@ -20,6 +20,8 @@ from .native_template import (
 )
 
 _IMAGE_LOAD_HINTS = ("loadimage", "loadimagemask")
+_VIDEO_LOAD_HINTS = ("loadvideo", "vhs_loadvideo", "vhs_loadvideoupload")
+_H3_VIDEO_NODES = ("MiniMaxH3ImageToVideo", "MiniMaxH3ReferenceToVideo")
 _MASK_TITLE_RE = re.compile(r"(?:\bmask\b|蒙版|遮罩)", re.IGNORECASE)
 _MASK_CONSUMER_CLASSES = frozenset({
     "ImageToMask",
@@ -71,6 +73,224 @@ _VIDEO_OPTION_SPECS: dict[str, tuple[str, str, int | float, int | float, int | f
 
 _SAFE_SEED_MAX = 2**50 - 1
 _MAX_CACHED_OPTIONS = 250
+_H3_MAX_FRAMES = 3609  # 5 + 17 * 212
+_H3_MAX_KEYFRAMES = 9
+_H3_MAX_REF_IMAGES = 9
+
+_VIDEO_CRF_OPTIONS = ["12", "15", "18", "22"]
+_VIDEO_CRF_LABELS = {
+    "12": "CRF 12 · 近无损母版（文件较大）",
+    "15": "CRF 15 · 极高画质（推荐）",
+    "18": "CRF 18 · 高画质均衡",
+    "22": "CRF 22 · 轻量压缩",
+}
+
+
+def align_h3_length(frames: int) -> int:
+    """Align requested H3 video frames upward to ComfyUI MiniMaxH3's 17k+5 constraint."""
+    raw = max(5, int(round(frames)))
+    aligned = 5 + 17 * max(0, math.ceil((raw - 5) / 17.0 - 1e-9))
+    return min(_H3_MAX_FRAMES, max(5, aligned))
+
+
+def align_multiple_of(value: int, step: int, *, lo: int = 64, hi: int = 4096) -> int:
+    """Round an integer to the nearest multiple of `step`, clamped within [lo, hi]."""
+    step = max(1, int(step))
+    rounded = int(round(value / step)) * step
+    if rounded < lo:
+        rounded = math.ceil(lo / step) * step
+    if rounded > hi:
+        rounded = (hi // step) * step
+    return max(lo, min(hi, rounded))
+
+
+def parse_h3_continue_frames(value: Any, length: int) -> int:
+    """Normalize H3 continuation overlap frames to 17k+5 (e.g. 5 or 22) strictly smaller than `length`."""
+    if value in (None, ""):
+        return 5 if length > 5 else 5
+    try:
+        if isinstance(value, bool):
+            return 5
+        frames = int(round(float(value)))
+    except (TypeError, ValueError, OverflowError):
+        return 5
+    if frames < 5:
+        frames = 5
+    if (frames - 5) % 17 != 0:
+        frames = align_h3_length(frames)
+    while frames >= length and frames > 5:
+        frames -= 17
+    return max(5, frames)
+
+
+def compute_h3_keyframe_indices(
+    count: int,
+    length: int,
+    *,
+    continue_mode: bool = False,
+    continue_frames: int = 5,
+    custom_frames: list[Any] | None = None,
+) -> list[int]:
+    """Compute anchor frame indices (0 .. length-1) for 1..9 H3 keyframes."""
+    if count <= 0:
+        return []
+    length = max(2, int(length))
+    if continue_mode:
+        if count == 1:
+            auto = [length - 1]
+        else:
+            auto = [round((i + 1) * (length - 1) / count) for i in range(count)]
+            min_idx = min(length - 1, max(1, int(continue_frames)))
+            for i in range(count):
+                floor = min_idx if i == 0 else min(length - 1, auto[i - 1] + 1)
+                if auto[i] < floor:
+                    auto[i] = floor
+            auto[-1] = length - 1
+    else:
+        if count == 1:
+            auto = [0]
+        else:
+            auto = [round(i * (length - 1) / (count - 1)) for i in range(count)]
+
+    if not isinstance(custom_frames, list) or len(custom_frames) != count:
+        return auto
+    min_allowed = min(length - 1, max(1, int(continue_frames))) if continue_mode else 0
+    resolved: list[int] = []
+    for i, raw in enumerate(custom_frames):
+        if raw in (None, ""):
+            idx = auto[i]
+        else:
+            try:
+                if isinstance(raw, bool):
+                    idx = auto[i]
+                else:
+                    idx = int(round(float(raw)))
+            except (TypeError, ValueError, OverflowError):
+                idx = auto[i]
+            if idx < 0:
+                idx = length + idx
+        idx = max(min_allowed, min(length - 1, idx))
+        resolved.append(idx)
+    return resolved
+
+
+def parse_video_crf(value: Any, default: int = 15) -> int:
+    """Clamp video export CRF into [0, 30] (lower = higher visual quality)."""
+    if value in (None, "") or isinstance(value, bool):
+        return default
+    try:
+        numeric = float(value)
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(numeric):
+        return default
+    return max(0, min(30, int(round(numeric))))
+
+
+def _find_input_spec(schema: Any, key: str) -> Any:
+    if not isinstance(schema, Mapping):
+        return None
+    for group in ("required", "optional"):
+        group_dict = schema.get(group)
+        if isinstance(group_dict, Mapping) and key in group_dict:
+            return group_dict[key]
+    return schema.get(key)
+
+
+def _dynamic_option_inputs(spec: Any, option_key: str) -> Mapping[str, Any] | None:
+    if not (isinstance(spec, (list, tuple)) and len(spec) >= 2):
+        return None
+    if spec[0] != "COMFY_DYNAMICCOMBO_V3" or not isinstance(spec[1], Mapping):
+        return None
+    for option in spec[1].get("options") or []:
+        if isinstance(option, Mapping) and option.get("key") == option_key:
+            inps = option.get("inputs")
+            return inps if isinstance(inps, Mapping) else {}
+    return None
+
+
+def save_video_supports_h264_crf(object_info: Mapping[str, Any] | None) -> bool:
+    """Return True when ComfyUI's SaveVideo exposes DynamicCombo mp4 -> h264 -> re-encode -> crf."""
+    if not isinstance(object_info, Mapping):
+        return False
+    sv_info = object_info.get("SaveVideo")
+    if not isinstance(sv_info, Mapping):
+        return False
+    if sv_info.get("__supports_h264_crf") is True:
+        return True
+    schema = sv_info.get("input")
+    fmt_spec = _find_input_spec(schema, "format")
+    mp4_inputs = _dynamic_option_inputs(fmt_spec, "mp4")
+    codec_spec = _find_input_spec(mp4_inputs, "codec")
+    h264_inputs = _dynamic_option_inputs(codec_spec, "h264")
+    encoding_spec = _find_input_spec(h264_inputs, "encoding")
+    reencode_inputs = _dynamic_option_inputs(encoding_spec, "re-encode")
+    return _find_input_spec(reencode_inputs, "crf") is not None
+
+
+def adapt_save_video_graph(
+    prompt: dict[str, dict[str, Any]],
+    object_info: Mapping[str, Any] | None,
+    *,
+    crf: Any = 15,
+) -> dict[str, dict[str, Any]]:
+    """Upgrade SaveVideo nodes from format=auto to H.264 re-encode with CRF when supported."""
+    if not save_video_supports_h264_crf(object_info):
+        return prompt
+    target_crf = float(parse_video_crf(crf, default=15))
+    for node in prompt.values():
+        if not isinstance(node, dict) or node.get("class_type") != "SaveVideo":
+            continue
+        inputs = node.setdefault("inputs", {})
+        if not isinstance(inputs, dict):
+            continue
+        fmt_val = inputs.get("format", "auto")
+        codec_val = inputs.get("format.codec", inputs.get("codec", "auto"))
+        if fmt_val in ("auto", "mp4") and codec_val in ("auto", "h264"):
+            inputs["format"] = "mp4"
+            inputs["format.codec"] = "h264"
+            inputs.pop("codec", None)
+            inputs["format.codec.encoding"] = "re-encode"
+            inputs["format.codec.encoding.crf"] = target_crf
+    return prompt
+
+
+def detect_video_profile(graph: Mapping[str, Mapping[str, Any]]) -> dict[str, Any]:
+    """Inspect a ComfyUI API graph for MiniMax H3, SeedVR2 Video, and SaveVideo capabilities."""
+    h3_i2v = False
+    h3_ref = False
+    has_load_video = False
+    has_save_video = False
+    has_seedvr2 = False
+    for node in graph.values():
+        if not isinstance(node, Mapping):
+            continue
+        cls = str(node.get("class_type") or "")
+        cls_l = cls.lower()
+        if cls == "MiniMaxH3ImageToVideo":
+            h3_i2v = True
+        elif cls == "MiniMaxH3ReferenceToVideo":
+            h3_ref = True
+        elif cls == "SaveVideo":
+            has_save_video = True
+        if cls.startswith("SeedVR2"):
+            has_seedvr2 = True
+        if any(h in cls_l for h in _VIDEO_LOAD_HINTS):
+            has_load_video = True
+    h3_mode: str | None = None
+    if h3_i2v:
+        h3_mode = "continue" if has_load_video else "keyframes"
+    elif h3_ref:
+        h3_mode = "ref"
+    return {
+        "h3_mode": h3_mode,
+        "has_load_video": has_load_video,
+        "has_save_video": has_save_video,
+        "seedvr2_video": bool(has_seedvr2 and has_load_video),
+        "default_fps": 24.0 if h3_mode else None,
+        "max_keyframes": (_H3_MAX_KEYFRAMES - 1) if h3_mode == "continue" else (_H3_MAX_KEYFRAMES if h3_mode == "keyframes" else 0),
+        "max_ref_images": _H3_MAX_REF_IMAGES if h3_mode == "ref" else 0,
+    }
 
 
 def _node_title(node: Mapping[str, Any], node_id: str) -> str:
@@ -178,7 +398,12 @@ def slim_object_info(raw: Mapping[str, Any] | None) -> dict[str, Any]:
             if cleaned_bucket:
                 slim_inp[bucket] = cleaned_bucket
         if slim_inp:
-            slim[cls_name] = {"input": slim_inp}
+            entry: dict[str, Any] = {"input": slim_inp}
+            if cls_name == "SaveVideo" and save_video_supports_h264_crf({cls_name: info}):
+                entry["__supports_h264_crf"] = True
+            slim[cls_name] = entry
+        elif cls_name == "SaveVideo" and save_video_supports_h264_crf({cls_name: info}):
+            slim[cls_name] = {"input": {}, "__supports_h264_crf": True}
     return slim
 
 
@@ -195,6 +420,10 @@ def inspect_api_graph_form(
     ordered = _ordered_nodes(graph)
     prompt_roles = _find_prompt_roles(graph)
     variant_options = native_presets.model_variant_options_for_graph(graph, preset_id=preset_id)
+    video_profile = detect_video_profile(graph)
+    h3_mode = video_profile["h3_mode"]
+    has_load_video = video_profile["has_load_video"]
+    has_save_video = video_profile["has_save_video"]
 
     fields: list[dict[str, Any]] = []
     seen_targets: set[tuple[str, str]] = set()
@@ -443,6 +672,38 @@ def inspect_api_graph_form(
             extra_meta=extra_img_meta,
         )
 
+    # Pass 2b: Video inputs (LoadVideo / VHS_LoadVideo)
+    vid_idx = 0
+    for nid, node in ordered:
+        cls = str(node.get("class_type") or "")
+        cls_l = cls.lower()
+        inputs = node.get("inputs") or {}
+        if not isinstance(inputs, Mapping):
+            continue
+        if not any(h in cls_l for h in _VIDEO_LOAD_HINTS):
+            continue
+        v_input_key = "file" if "file" in inputs else ("video" if "video" in inputs else None)
+        if not v_input_key or _connected(inputs[v_input_key]):
+            continue
+        vid_idx += 1
+        meta_title = (node.get("_meta") or {}).get("title") if isinstance(node.get("_meta"), Mapping) else None
+        has_custom_title = isinstance(meta_title, str) and bool(meta_title.strip()) and meta_title.strip().lower() != cls_l
+        title = _node_title(node, nid)
+        default_vid = str(inputs[v_input_key] or "")
+        is_optional = (default_vid == "") or ("可选" in title) or ("optional" in title.lower())
+        _add_field(
+            key=f"video_{nid}",
+            node_id=nid,
+            class_type=cls,
+            node_title=title,
+            input_name=v_input_key,
+            label=title if (has_custom_title or vid_idx > 1) else "源视频",
+            kind="video",
+            default=default_vid,
+            section="video",
+            optional=is_optional,
+        )
+
     # Pass 3: Dimensions (width, height) & video/motion options
     for nid, node in ordered:
         cls = str(node.get("class_type") or "")
@@ -451,6 +712,7 @@ def inspect_api_graph_form(
         if not isinstance(inputs, Mapping):
             continue
         title = _node_title(node, nid)
+        is_h3_node = cls in _H3_VIDEO_NODES
         is_latent = any(h in cls_l for h in _LATENT_NODE_HINTS) or (
             "width" in inputs
             and "height" in inputs
@@ -460,6 +722,9 @@ def inspect_api_graph_form(
             and not isinstance(inputs.get("height"), bool)
         )
         if is_latent:
+            dim_min = 256 if is_h3_node else 64
+            dim_max = 1920 if is_h3_node else 4096
+            dim_step = 32 if is_h3_node else 8
             if (
                 "width" not in claimed_roles
                 and isinstance(inputs.get("width"), int)
@@ -477,9 +742,10 @@ def inspect_api_graph_form(
                     kind="int",
                     default=inputs["width"],
                     section="size",
-                    min_val=64,
-                    max_val=4096,
-                    step=8,
+                    min_val=dim_min,
+                    max_val=dim_max,
+                    step=dim_step,
+                    tooltip="MiniMax H3 要求宽高必须为 32 的正整数倍（提交时自动对齐）。" if is_h3_node else None,
                 )
             if (
                 "height" not in claimed_roles
@@ -498,9 +764,10 @@ def inspect_api_graph_form(
                     kind="int",
                     default=inputs["height"],
                     section="size",
-                    min_val=64,
-                    max_val=4096,
-                    step=8,
+                    min_val=dim_min,
+                    max_val=dim_max,
+                    step=dim_step,
+                    tooltip="MiniMax H3 要求宽高必须为 32 的正整数倍（提交时自动对齐）。" if is_h3_node else None,
                 )
 
         # Video / motion options (length, frames, fps, duration, motion_bucket_id)
@@ -513,20 +780,38 @@ def inspect_api_graph_form(
                 if vkey == "length" and not (is_latent or "video" in cls_l or "wan" in cls_l or "hunyuan" in cls_l or "ltx" in cls_l or "cogvideo" in cls_l):
                     continue
                 claimed_roles.add(vkey)
-                _add_field(
-                    key=vkey,
-                    node_id=nid,
-                    class_type=cls,
-                    node_title=title,
-                    input_name=vkey,
-                    label=vlabel,
-                    kind=vkind,
-                    default=int(val) if vkind == "int" else float(val),
-                    section="options",
-                    min_val=vmin,
-                    max_val=vmax,
-                    step=vstep,
-                )
+                if vkey == "length" and is_h3_node:
+                    _add_field(
+                        key=vkey,
+                        node_id=nid,
+                        class_type=cls,
+                        node_title=title,
+                        input_name=vkey,
+                        label="视频帧数（17k+5 · 24fps）",
+                        kind="int",
+                        default=align_h3_length(int(val)),
+                        section="options",
+                        min_val=5,
+                        max_val=_H3_MAX_FRAMES,
+                        step=17,
+                        quick_values=[124, 192, 243, 294, 362],
+                        tooltip="MiniMax H3 基准帧率为 24fps，帧数自动向上对齐为 17k+5（124≈5.2s / 192=8s / 243≈10.1s / 294≈12.3s / 362≈15.1s）。",
+                    )
+                else:
+                    _add_field(
+                        key=vkey,
+                        node_id=nid,
+                        class_type=cls,
+                        node_title=title,
+                        input_name=vkey,
+                        label=vlabel,
+                        kind=vkind,
+                        default=int(val) if vkind == "int" else float(val),
+                        section="options",
+                        min_val=vmin,
+                        max_val=vmax,
+                        step=vstep,
+                    )
 
     # Pass 3.5: Upscale / Refine controls (dual-branch scaling, megapixels, upscale model, SeedVR2, ColorTransfer)
     def _consumers_of(target_nid: str) -> list[tuple[str, str]]:
@@ -647,9 +932,13 @@ def inspect_api_graph_form(
             min_val=512,
             max_val=8192,
             step=256,
-            quick_values=[2048, 2560, 3072, 4096, 6144] if is_post_4x_model else [1536, 2048, 2560, 3072, 4096],
+            quick_values=(
+                [1280, 1920, 2560, 3840]
+                if has_load_video
+                else ([2048, 2560, 3072, 4096, 6144] if is_post_4x_model else [1536, 2048, 2560, 3072, 4096])
+            ),
             visible_when={"key": "upscale_mode", "equals": "max_dim"},
-            tooltip="按比例缩放并锁定输出图像的最长边像素值。",
+            tooltip="按比例缩放并锁定输出画面的最长边像素值。",
         )
 
     # Standalone ImageScaleBy (e.g. img2img scale factor)
@@ -864,6 +1153,99 @@ def inspect_api_graph_form(
                 tooltip="正值向外扩张蒙版、负值收缩蒙版，推荐 8~16 px 以获得自然过渡。",
             )
             claimed_roles.add("grow_mask_expand")
+
+    # Pass 3.6: H3 continuation overlap, SeedVR2 video tiled sync, and SaveVideo CRF quality
+    if h3_mode == "continue":
+        first_i2v_nid = next((nid for nid, n in ordered if str(n.get("class_type") or "") == "MiniMaxH3ImageToVideo"), "")
+        if first_i2v_nid:
+            _add_field(
+                key="h3_continue_frames",
+                node_id=first_i2v_nid,
+                class_type="MiniMaxH3ImageToVideo",
+                node_title="尾段惯性续写重叠帧",
+                input_name="h3_continue_frames",
+                label="尾段重叠惯性帧数",
+                kind="select",
+                default="5",
+                section="options",
+                options=["5", "22"],
+                option_labels={
+                    "5": "5 帧（约 0.21s · 推荐）",
+                    "22": "22 帧（约 0.92s · 强惯性）",
+                },
+                virtual="h3_continue_frames",
+                tooltip="提取上一段视频末尾的 5 帧或 22 帧（及对应音频尾段）锚定到新片段开头，延续动作速度与镜头惯性。",
+                allow_duplicate_target=True,
+            )
+
+    if has_seedvr2_nodes and has_load_video:
+        tiled_nids = [
+            nid
+            for nid, n in ordered
+            if str(n.get("class_type") or "") in {"VAEEncodeTiled", "VAEDecodeTiled"}
+            and isinstance((n.get("inputs") or {}).get("temporal_size"), int)
+        ]
+        if tiled_nids:
+            ref_inputs = graph[tiled_nids[0]].get("inputs") or {}
+            _add_field(
+                key="seedvr2_temporal_size",
+                node_id=tiled_nids[0],
+                class_type="VAEEncodeTiled",
+                node_title="时序分块大小",
+                input_name="temporal_size",
+                label="时序分块帧数（Temporal Size）",
+                kind="int",
+                default=int(ref_inputs.get("temporal_size", 32)),
+                section="options",
+                min_val=8,
+                max_val=128,
+                step=8,
+                quick_values=[16, 32, 64],
+                virtual="seedvr2_tiled_sync",
+                extra_meta={"sync_node_ids": tiled_nids, "sync_input_name": "temporal_size"},
+                tooltip="同步控制编解码 VAE 的时序分块大小：16 省显存（T4/L4）、32 均衡（L4 推荐）、64 更高时序一致性（A100/H100）。",
+                allow_duplicate_target=True,
+            )
+            if isinstance(ref_inputs.get("tile_size"), int):
+                _add_field(
+                    key="seedvr2_tile_size",
+                    node_id=tiled_nids[0],
+                    class_type="VAEEncodeTiled",
+                    node_title="空间分块大小",
+                    input_name="tile_size",
+                    label="空间分块尺寸（Tile Size）",
+                    kind="int",
+                    default=int(ref_inputs.get("tile_size", 512)),
+                    section="options",
+                    min_val=256,
+                    max_val=1536,
+                    step=64,
+                    quick_values=[384, 512, 768, 1024],
+                    virtual="seedvr2_tiled_sync",
+                    extra_meta={"sync_node_ids": tiled_nids, "sync_input_name": "tile_size"},
+                    tooltip="同步控制编解码 VAE 的空间分块尺寸：越小越省显存，越大接缝越少。",
+                    allow_duplicate_target=True,
+                )
+
+    if has_save_video:
+        first_sv_nid = next((nid for nid, n in ordered if str(n.get("class_type") or "") == "SaveVideo"), "")
+        if first_sv_nid:
+            _add_field(
+                key="video_crf",
+                node_id=first_sv_nid,
+                class_type="SaveVideo",
+                node_title="视频导出画质（CRF）",
+                input_name="video_crf",
+                label="视频导出画质（H.264 CRF）",
+                kind="select",
+                default="15",
+                section="options",
+                options=list(_VIDEO_CRF_OPTIONS),
+                option_labels=dict(_VIDEO_CRF_LABELS),
+                virtual="save_video_crf",
+                tooltip="数值越低画质越锐利（体积更大）；ComfyUI 支持动态 H.264 重编码时自动生效，推荐 CRF 15。",
+                allow_duplicate_target=True,
+            )
 
     # Pass 4: Sampler, Guidance, Shift & CLIP Skip controls (supports multi-stage samplers)
     sampler_idx = 0
@@ -1162,6 +1544,7 @@ def inspect_api_graph_form(
         "fields": fields,
         "available_inputs": available_inputs,
         "node_count": len(ordered),
+        "video_profile": video_profile,
     }
 
 
@@ -1244,19 +1627,243 @@ def _finite_int(raw: Any, fallback: int) -> int:
         return fallback
 
 
+def _next_unique_node_id(graph: Mapping[str, Any], prefix: str) -> str:
+    ident = prefix
+    while ident in graph:
+        ident += "_"
+    return ident
+
+
+def _apply_h3_dynamic_graph_rules(
+    patched: dict[str, dict[str, Any]],
+    values: Mapping[str, Any],
+    resolved: dict[str, Any],
+    *,
+    video_profile: Mapping[str, Any],
+) -> None:
+    """Enforce H3 32px/17k+5 constraints, continuation overlap frames, multi-keyframe AddGuide, and 1..9 Ref2V."""
+    h3_mode = video_profile.get("h3_mode")
+    if not h3_mode:
+        return
+
+    h3_i2v_nids = [nid for nid, n in patched.items() if isinstance(n, dict) and n.get("class_type") == "MiniMaxH3ImageToVideo"]
+    h3_ref_nids = [nid for nid, n in patched.items() if isinstance(n, dict) and n.get("class_type") == "MiniMaxH3ReferenceToVideo"]
+    h3_all_nids = h3_i2v_nids + h3_ref_nids
+
+    effective_length = 124
+    for nid in h3_all_nids:
+        inputs = patched[nid].get("inputs")
+        if not isinstance(inputs, dict):
+            continue
+        if isinstance(inputs.get("width"), int) and not isinstance(inputs["width"], bool):
+            aligned_w = align_multiple_of(inputs["width"], 32, lo=256, hi=1920)
+            inputs["width"] = aligned_w
+            if "width" in resolved:
+                resolved["width"] = aligned_w
+        if isinstance(inputs.get("height"), int) and not isinstance(inputs["height"], bool):
+            aligned_h = align_multiple_of(inputs["height"], 32, lo=256, hi=1920)
+            inputs["height"] = aligned_h
+            if "height" in resolved:
+                resolved["height"] = aligned_h
+        if isinstance(inputs.get("length"), int) and not isinstance(inputs["length"], bool):
+            aligned_len = align_h3_length(inputs["length"])
+            inputs["length"] = aligned_len
+            effective_length = aligned_len
+            if "length" in resolved:
+                resolved["length"] = aligned_len
+
+    # Route B: continuation overlap frames (5 / 22 -> ImageFromBatch + TrimAudioDuration)
+    continue_frames = 5
+    if h3_mode == "continue":
+        continue_frames = parse_h3_continue_frames(values.get("h3_continue_frames", resolved.get("h3_continue_frames", 5)), effective_length)
+        resolved["h3_continue_frames"] = str(continue_frames)
+        cf_sec = round(continue_frames / 24.0, 4)
+        for node in patched.values():
+            if not isinstance(node, dict):
+                continue
+            cls = node.get("class_type")
+            inputs = node.get("inputs")
+            if not isinstance(inputs, dict):
+                continue
+            if cls == "ImageFromBatch":
+                img_link = inputs.get("image")
+                if _connected(img_link) and (patched.get(str(img_link[0])) or {}).get("class_type") == "GetVideoComponents":
+                    inputs["batch_index"] = -continue_frames
+                    inputs["length"] = continue_frames
+            elif cls == "TrimAudioDuration":
+                aud_link = inputs.get("audio")
+                if _connected(aud_link) and (patched.get(str(aud_link[0])) or {}).get("class_type") == "GetVideoComponents":
+                    inputs["start_index"] = -cf_sec
+                    inputs["duration"] = cf_sec
+
+    # Dynamic 1..9 reference images for MiniMaxH3ReferenceToVideo
+    raw_refs = values.get("h3_ref_images")
+    if h3_mode == "ref" and isinstance(raw_refs, list):
+        clean_refs = [str(item).strip() for item in raw_refs if isinstance(item, str) and item.strip()][:_H3_MAX_REF_IMAGES]
+        if clean_refs:
+            resolved["h3_ref_images"] = clean_refs
+            old_loads: set[str] = set()
+            for nid in h3_ref_nids:
+                inputs = patched[nid].get("inputs")
+                if not isinstance(inputs, dict):
+                    continue
+                for key in list(inputs):
+                    if key == "ref_images" or key.startswith("ref_images.ref_image_"):
+                        link = inputs[key]
+                        if _connected(link):
+                            old_loads.add(str(link[0]))
+                        del inputs[key]
+                for index, img_name in enumerate(clean_refs):
+                    load_id = _next_unique_node_id(patched, f"h3_ref_{nid}_{index}")
+                    patched[load_id] = {
+                        "class_type": "LoadImage",
+                        "inputs": {"image": img_name},
+                        "_meta": {"title": f"参考图 {index + 1} (<Picture {index + 1}>)"},
+                    }
+                    inputs[f"ref_images.ref_image_{index}"] = [load_id, 0]
+            for old_nid in old_loads:
+                if (patched.get(old_nid) or {}).get("class_type") == "LoadImage" and not _is_node_referenced(patched, old_nid, ignore_nids={old_nid}):
+                    patched.pop(old_nid, None)
+
+    # Dynamic 1..9 keyframes (Route A) or 0..8 target keyframes (Route B) via MiniMaxH3AddGuide
+    raw_kfs = values.get("h3_keyframes")
+    if h3_mode in {"keyframes", "continue"} and isinstance(raw_kfs, list):
+        max_kfs = (_H3_MAX_KEYFRAMES - 1) if h3_mode == "continue" else _H3_MAX_KEYFRAMES
+        kf_images: list[str] = []
+        raw_custom_frames: list[Any] = []
+        has_custom_frame_specs = False
+        for item in raw_kfs:
+            if len(kf_images) >= max_kfs:
+                break
+            if isinstance(item, Mapping):
+                img_s = str(item.get("image") or "").strip()
+                if not img_s:
+                    continue
+                kf_images.append(img_s)
+                fidx = item.get("frame_idx")
+                raw_custom_frames.append(fidx)
+                if fidx not in (None, ""):
+                    has_custom_frame_specs = True
+            elif isinstance(item, str) and item.strip():
+                kf_images.append(item.strip())
+                raw_custom_frames.append(None)
+
+        explicit_frames = values.get("h3_keyframe_frames")
+        custom_frames: list[Any] | None = None
+        if isinstance(explicit_frames, list) and len(explicit_frames) == len(kf_images):
+            custom_frames = explicit_frames
+        elif has_custom_frame_specs and len(raw_custom_frames) == len(kf_images):
+            custom_frames = raw_custom_frames
+
+        should_apply_kfs = bool(kf_images) or h3_mode == "continue"
+        if should_apply_kfs:
+            indices = compute_h3_keyframe_indices(
+                len(kf_images),
+                effective_length,
+                continue_mode=(h3_mode == "continue"),
+                continue_frames=continue_frames,
+                custom_frames=custom_frames,
+            )
+            resolved["h3_keyframes"] = [
+                {"image": img_name, "frame_idx": fidx}
+                for img_name, fidx in zip(kf_images, indices)
+            ]
+            old_loads = set()
+            for nid in h3_i2v_nids:
+                inputs = patched[nid].get("inputs")
+                if not isinstance(inputs, dict):
+                    continue
+                clear_keys = ("last_frame",) if h3_mode == "continue" else ("first_frame", "last_frame")
+                for key in clear_keys:
+                    link = inputs.pop(key, None)
+                    if _connected(link):
+                        old_loads.add(str(link[0]))
+                if not kf_images:
+                    continue
+                # Find tail of any existing MiniMaxH3AddGuide chain attached to this I2V node.
+                cond_ref: list[Any] = [nid, 0]
+                visited = {nid}
+                while True:
+                    nxt = next(
+                        (
+                            k
+                            for k, n in patched.items()
+                            if k not in visited
+                            and isinstance(n, dict)
+                            and n.get("class_type") == "MiniMaxH3AddGuide"
+                            and (n.get("inputs") or {}).get("positive") == cond_ref
+                        ),
+                        None,
+                    )
+                    if not nxt:
+                        break
+                    visited.add(nxt)
+                    cond_ref = [nxt, 0]
+                consumers: list[tuple[str, str]] = []
+                for cid, cnode in patched.items():
+                    cinputs = cnode.get("inputs") if isinstance(cnode, dict) else None
+                    if not isinstance(cinputs, dict):
+                        continue
+                    for cfield, cval in cinputs.items():
+                        if cval == cond_ref:
+                            consumers.append((cid, cfield))
+                vae_ref = copy.deepcopy(inputs.get("vae"))
+                used_first = False
+                used_last = False
+                current_cond = cond_ref
+                for idx, (img_name, frame_idx) in enumerate(zip(kf_images, indices)):
+                    load_id = _next_unique_node_id(patched, f"h3_kf_{nid}_{idx}")
+                    patched[load_id] = {
+                        "class_type": "LoadImage",
+                        "inputs": {"image": img_name},
+                        "_meta": {"title": f"关键帧 #{idx + 1} (第 {frame_idx} 帧)"},
+                    }
+                    if h3_mode != "continue" and frame_idx == 0 and not used_first:
+                        inputs["first_frame"] = [load_id, 0]
+                        used_first = True
+                    elif frame_idx == effective_length - 1 and not used_last:
+                        inputs["last_frame"] = [load_id, 0]
+                        used_last = True
+                    else:
+                        guide_id = _next_unique_node_id(patched, f"h3_guide_{nid}_{idx}")
+                        guide_inputs: dict[str, Any] = {
+                            "positive": list(current_cond),
+                            "latent": [nid, 1],
+                            "image": [load_id, 0],
+                            "frame_idx": int(frame_idx),
+                        }
+                        if vae_ref is not None:
+                            guide_inputs["vae"] = copy.deepcopy(vae_ref)
+                        patched[guide_id] = {
+                            "class_type": "MiniMaxH3AddGuide",
+                            "inputs": guide_inputs,
+                            "_meta": {"title": f"时间轴锚定帧 #{frame_idx}"},
+                        }
+                        current_cond = [guide_id, 0]
+                if current_cond != cond_ref:
+                    for cid, cfield in consumers:
+                        patched[cid]["inputs"][cfield] = list(current_cond)
+            for old_nid in old_loads:
+                if (patched.get(old_nid) or {}).get("class_type") == "LoadImage" and not _is_node_referenced(patched, old_nid, ignore_nids={old_nid}):
+                    patched.pop(old_nid, None)
+
+
 def apply_form_values(
     graph: Mapping[str, Mapping[str, Any]],
     fields: list[Mapping[str, Any]],
     values: Mapping[str, Any],
     *,
     randomize_seed: bool = False,
+    object_info: Mapping[str, Any] | None = None,
 ) -> tuple[dict[str, dict[str, Any]], dict[str, Any], int | None]:
     """Return (patched_graph, resolved_values, used_seed) without mutating the source graph."""
     patched = copy.deepcopy(dict(graph))
     resolved: dict[str, Any] = {}
     used_seed: int | None = None
     deferred_rewires: list[tuple[Mapping[str, Any], Any]] = []
-    optional_empty_image_nids: list[str] = []
+    optional_empty_media_nids: list[str] = []
+    video_profile = detect_video_profile(patched)
+    requested_video_crf: Any = None
 
     for field in fields:
         key = str(field["key"])
@@ -1268,6 +1875,30 @@ def apply_form_values(
 
         if virtual in {"upscale_branch", "pre_upscale_bypass"}:
             deferred_rewires.append((field, raw))
+            continue
+
+        if virtual == "h3_continue_frames":
+            resolved[key] = str(raw if raw not in (None, "") else field.get("default", "5"))
+            continue
+
+        if virtual == "save_video_crf":
+            crf_int = parse_video_crf(raw, default=parse_video_crf(field.get("default"), default=15))
+            resolved[key] = str(crf_int)
+            requested_video_crf = crf_int
+            continue
+
+        if virtual == "seedvr2_tiled_sync":
+            ival = _finite_int(raw, _finite_int(field.get("default"), 32))
+            if field.get("min") is not None:
+                ival = max(int(field["min"]), ival)
+            if field.get("max") is not None:
+                ival = min(int(field["max"]), ival)
+            sync_name = str(field.get("sync_input_name") or iname)
+            for snid in field.get("sync_node_ids") or [nid]:
+                snode = patched.get(str(snid))
+                if isinstance(snode, dict) and isinstance(snode.get("inputs"), dict) and sync_name in snode["inputs"]:
+                    snode["inputs"][sync_name] = ival
+            resolved[key] = ival
             continue
 
         if nid not in patched or not isinstance(patched[nid], Mapping):
@@ -1331,8 +1962,8 @@ def apply_form_values(
             sval = "" if raw is None else str(raw)
             inputs[iname] = sval
             resolved[key] = sval
-            if kind == "image" and field.get("optional") and not sval.strip():
-                optional_empty_image_nids.append(nid)
+            if kind in {"image", "video"} and field.get("optional") and not sval.strip():
+                optional_empty_media_nids.append(nid)
 
     # Apply structural rewires after scalar values are patched
     for field, raw in deferred_rewires:
@@ -1368,8 +1999,14 @@ def apply_form_values(
                 if loader_nid and not _is_node_referenced(patched, loader_nid, ignore_nids={loader_nid}):
                     patched.pop(loader_nid, None)
 
-    for dead_img_nid in optional_empty_image_nids:
-        _prune_node_and_links(patched, dead_img_nid)
+    for dead_nid in optional_empty_media_nids:
+        _prune_node_and_links(patched, dead_nid)
+
+    _apply_h3_dynamic_graph_rules(patched, values, resolved, video_profile=video_profile)
+
+    if video_profile["has_save_video"] and object_info is not None:
+        crf_val = requested_video_crf if requested_video_crf is not None else values.get("video_crf", 15)
+        adapt_save_video_graph(patched, object_info, crf=crf_val)
 
     return patched, resolved, used_seed
 

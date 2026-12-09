@@ -5,6 +5,7 @@ export type NativeFormFieldKind =
   | 'prompt_positive'
   | 'prompt_negative'
   | 'image'
+  | 'video'
   | 'seed'
   | 'int'
   | 'float'
@@ -12,6 +13,16 @@ export type NativeFormFieldKind =
   | 'select'
   | 'text'
   | 'textarea';
+
+export type NativeVideoProfile = {
+  h3_mode: 'keyframes' | 'continue' | 'ref' | null;
+  has_load_video: boolean;
+  has_save_video: boolean;
+  seedvr2_video: boolean;
+  default_fps: number | null;
+  max_keyframes: number;
+  max_ref_images: number;
+};
 
 export type NativeFormField = {
   key: string;
@@ -22,7 +33,7 @@ export type NativeFormField = {
   label: string;
   kind: NativeFormFieldKind;
   default: unknown;
-  section: 'prompt' | 'image' | 'size' | 'options' | 'sampler' | 'lora' | 'custom' | 'params';
+  section: 'prompt' | 'image' | 'video' | 'size' | 'options' | 'sampler' | 'lora' | 'custom' | 'params';
   min?: number;
   max?: number;
   step?: number;
@@ -85,6 +96,7 @@ export type NativeCreateSchemaResponse = {
   paired_api_workflow?: { source: 'warmup' | 'comfy'; path: string } | null;
   fields: NativeFormField[];
   available_inputs: NativeAvailableInput[];
+  video_profile?: NativeVideoProfile | null;
   custom_fields: NativeCustomFormFieldSpec[];
   fixed_prompts?: FixedPromptConfig | null;
   presets?: NativeWorkflowPreset[];
@@ -164,12 +176,35 @@ export async function uploadNativeCreateStudioAsset(studioAssetId: string): Prom
   });
 }
 
+export async function uploadNativeCreateVideoFile(file: File): Promise<NativeCreateUploadResponse> {
+  const form = new FormData();
+  form.append('file', file);
+  return apiFetch<NativeCreateUploadResponse>(
+    '/api/gpu/native/create/upload-video',
+    { method: 'POST', body: form },
+    120000,
+  );
+}
+
+export async function uploadNativeCreateVideoAsset(studioAssetId: string): Promise<NativeCreateUploadResponse> {
+  return apiFetch<NativeCreateUploadResponse>(
+    '/api/gpu/native/create/upload-video',
+    {
+      method: 'POST',
+      body: JSON.stringify({ studio_asset_id: studioAssetId }),
+    },
+    120000,
+  );
+}
+
 const PLACEHOLDER_INPUT_NAMES = new Set([
   'input_image.png',
   'input_mask.png',
+  'input_first_frame.jpg',
   'input_ref_1.jpg',
   'input_ref_2.jpg',
   'input_ref_3.jpg',
+  'source_clip.mp4',
   'example.png',
 ]);
 

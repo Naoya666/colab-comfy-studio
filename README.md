@@ -22,8 +22,8 @@ Colab GPU Studio 是一个基于 **原生 ComfyUI 统一架构（v2）** 的自�
 
 ### 1. 原生快捷创作工作台、内置预设与五大提示词工具
 
-- **原生工作流自动解析表单（`创作`）**：直接读取 Google Drive 原生 ComfyUI 工作流，自动提取正负提示词、画面尺寸与比例、多阶段采样器、Shift / CLIP Skip、Seed、参考图（`LoadImage`）与**交互式局部重绘蒙版涂鸦编辑器**、**MOSS 坐标排版可视化编排与参考图对照**、LoRA 强度、一键生图前高清放大开关、JSON 提示词检测及自定义钉选节点输入，直连在线原生实例实时出图。
-- **13 套零插件内置原生预设（核心 8 套 + 进阶 5 套）**：100% 基于 ComfyUI v0.46+ 官方核心节点、使用公开 Hugging Face 权重，涵盖 **Anima Base、Illustrious / SDXL（文生图 / 图生图 / 局部重绘）、MOSS-Image SFT（文生图 / 局部重绘 / AI 精修）、Krea-2 + MOSS 双采、MiniMax H3（首尾帧 / 多参考图 8 步与 20 步有声视频）、极速像素超分与 SeedVR2 扩散修复**，一键导入即用，无需审核或冒烟流程。[内置原生预设说明](docs/BUILTIN_WORKFLOWS.md)
+- **原生工作流自动解析表单（`创作`）**：直接读取 Google Drive 原生 ComfyUI 工作流，自动提取正负提示词、画面尺寸与比例、多阶段采样器、Shift / CLIP Skip、Seed、参考图（`LoadImage`）与源视频（`LoadVideo`）上传、**交互式局部重绘蒙版涂鸦编辑器**、**MOSS 坐标排版可视化编排与参考图对照**、**MiniMax H3 1–9 张多关键帧/多参考图、尾段惯性续写、`17k+5`/32px 约束对齐与 H.264 CRF 画质控制**、LoRA 强度、一键生图前高清放大开关、JSON 提示词检测及自定义钉选节点输入，直连在线原生实例实时出图/出片。
+- **15 套零插件内置原生预设（核心 8 套 + 进阶 7 套）**：100% 基于 ComfyUI v0.46+ 官方核心节点、使用公开 Hugging Face 权重，涵盖 **Anima Base、Illustrious / SDXL（文生图 / 图生图 / 局部重绘）、MOSS-Image SFT（文生图 / 局部重绘 / AI 精修）、Krea-2 + MOSS 双采、MiniMax H3（多关键帧首尾帧 / 视频尾段惯性续写 / 1–9 多参考图 8 步与 20 步有声视频）、极速像素超分与 SeedVR2 单图/视频扩散修复**，一键导入即用，无需审核或冒烟流程。[内置原生预设说明](docs/BUILTIN_WORKFLOWS.md)
 - **五大创作提示词工具与预设体系**：
   - **内置 LLM 提示词助手**：接入任意 OpenAI 兼容大模型 API（支持流式输出、自定义扩写/润色/视觉反推预设、工作流上下文备注与 SSRF 外发护栏）；[LLM 助手设计](docs/specs/BUILTIN_LLM_PROMPT_ASSISTANT.md)
   - **多引擎图片提示词反推**：支持免 GPU 的 **HF Space WD14**、**LLM Vision API** 与自部署 **Colab 引擎**（WD14 v3 / JoyCaption Beta One / Qwen-VL，支持自然语言 + Danbooru 双模式联动、实时阶段耗时与 WD14 置信度零算力微调；原图用完即物理销毁）；[反推设计](docs/specs/IMAGE_PROMPT_REVERSE.md) · [体验增强](docs/specs/IMAGE_REVERSE_UX_ENHANCEMENT.md)

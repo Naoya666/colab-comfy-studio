@@ -7,6 +7,7 @@ import threading
 import time
 from collections.abc import Iterable, Mapping
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Any
 from urllib.parse import quote as url_quote
 from urllib.parse import urlsplit
@@ -2565,6 +2566,7 @@ _SAFE_INLINE_MEDIA_TYPES = frozenset({
     "audio/webm",
 })
 _MAX_CREATE_UPLOAD_BYTES = 32 * 1024 * 1024
+_MAX_CREATE_VIDEO_UPLOAD_BYTES = 128 * 1024 * 1024
 _VIDEO_EXTS = frozenset({".mp4", ".webm", ".mov", ".mkv"})
 _AUDIO_EXTS = frozenset({".wav", ".mp3", ".flac", ".ogg"})
 
@@ -2878,6 +2880,7 @@ async def get_native_create_schema(
             "node_count": extracted["node_count"],
             "fields": extracted["fields"],
             "available_inputs": extracted["available_inputs"],
+            "video_profile": extracted.get("video_profile"),
             "custom_fields": custom_fields,
             "fixed_prompts": fixed_prompts,
             "presets": presets,
@@ -2996,6 +2999,125 @@ async def upload_native_create_image(request: Request, user=Depends(current_user
             )
         if resp.status_code >= 400:
             raise APIError("NATIVE_UPLOAD_FAILED", f"上传参考图至原生 ComfyUI 失败（HTTP {resp.status_code}）", 502)
+        payload = resp.json()
+        return ok(
+            {
+                "name": str(payload.get("name") or safe_name),
+                "subfolder": str(payload.get("subfolder") or ""),
+                "type": str(payload.get("type") or "input"),
+            },
+            request,
+        )
+    finally:
+        await asyncio.to_thread(native.update_write, repo, lease, write_id, finished=True)
+
+
+def _detect_video_upload_mime(raw_bytes: bytes, filename: str) -> str | None:
+    ext = Path(filename).suffix.lower()
+    if len(raw_bytes) >= 12 and raw_bytes[4:8] == b"ftyp":
+        if raw_bytes[8:12] == b"qt  " or ext == ".mov":
+            return "video/quicktime"
+        return "video/mp4"
+    if raw_bytes.startswith(b"\x1a\x45\xdf\xa3"):
+        if ext == ".mkv":
+            return "video/x-matroska"
+        return "video/webm"
+    return None
+
+
+@router.post("/create/upload-video")
+async def upload_native_create_video(request: Request, user=Depends(current_user)):
+    """Upload a source video (multipart file or Native Drive asset ID) to live Native ComfyUI /upload/image."""
+    from .common import own
+    from .storage import read_asset
+
+    repo = request.app.state.repo
+    lease = await asyncio.to_thread(_require_ready_native_lease, repo, user["id"])
+    content_type = (request.headers.get("content-type") or "").lower()
+
+    filename = "source_clip.mp4"
+    raw_bytes: bytes
+
+    if content_type.startswith("application/json"):
+        body = await request.json()
+        if not isinstance(body, dict) or not isinstance(body.get("studio_asset_id"), str) or not body["studio_asset_id"].strip():
+            raise APIError("VALIDATION_ERROR", "请提供有效的 studio_asset_id", 422)
+        aid = body["studio_asset_id"].strip()
+        if aid.startswith("native:"):
+            file_id = aid.removeprefix("native:").strip()
+            if not file_id:
+                raise APIError("VALIDATION_ERROR", "请提供有效的原生作品 ID", 422)
+            from .gpu import native_outputs
+
+            item, raw_bytes = await asyncio.to_thread(
+                native_outputs.download_native_output_bytes,
+                repo,
+                user["id"],
+                file_id,
+                max_bytes=_MAX_CREATE_VIDEO_UPLOAD_BYTES,
+            )
+            filename = str(item.get("filename") or "source_clip.mp4")
+        else:
+            asset = await asyncio.to_thread(own, repo.store, "assets", aid, user)
+            if asset.get("local_offloaded") is True:
+                raise APIError("ASSET_LOCAL_OFFLOADED", "该作品本地文件已清理，请先恢复本地后再使用", 409)
+            raw_bytes = await asyncio.to_thread(read_asset, asset)
+            filename = str(asset.get("filename") or "source_clip.mp4")
+    else:
+        form = await request.form()
+        upload = form.get("file")
+        try:
+            if upload is None or not hasattr(upload, "read"):
+                raise APIError("VALIDATION_ERROR", "请上传有效的视频文件", 422)
+            buf = bytearray()
+            while True:
+                chunk = await upload.read(65536)
+                if not chunk:
+                    break
+                if len(buf) + len(chunk) > _MAX_CREATE_VIDEO_UPLOAD_BYTES:
+                    raise APIError("PAYLOAD_TOO_LARGE", "源视频文件不能超过 128 MiB", 413)
+                buf.extend(chunk)
+            raw_bytes = bytes(buf)
+            filename = str(getattr(upload, "filename", None) or "source_clip.mp4")
+        finally:
+            if upload is not None and hasattr(upload, "close"):
+                try:
+                    await upload.close()
+                except Exception:
+                    pass
+            try:
+                await form.close()
+            except Exception:
+                pass
+
+    if not raw_bytes:
+        raise APIError("VALIDATION_ERROR", "上传的视频文件为空", 422)
+    if len(raw_bytes) > _MAX_CREATE_VIDEO_UPLOAD_BYTES:
+        raise APIError("PAYLOAD_TOO_LARGE", "源视频文件不能超过 128 MiB", 413)
+
+    detected_mime = _detect_video_upload_mime(raw_bytes, filename)
+    if detected_mime is None:
+        raise APIError("VALIDATION_ERROR", "源视频仅支持 MP4 / WebM / MOV / MKV 格式", 422)
+
+    safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", filename.split("/")[-1].split("\\")[-1])[:120] or "source_clip.mp4"
+    if Path(safe_name).suffix.lower() not in _VIDEO_EXTS:
+        ext_default = ".webm" if "webm" in detected_mime else (".mov" if "quicktime" in detected_mime else ".mp4")
+        safe_name = f"{safe_name}{ext_default}"
+
+    write_id = uuid4().hex
+    await asyncio.to_thread(native.begin_write, repo, lease, write_id=write_id)
+    try:
+        base, auth = await native.backend_async(repo, user["id"], lease, request.app)
+        async with _http_client(request.app) as client:
+            resp = await client.post(
+                f"{base.rstrip('/')}/upload/image",
+                headers=auth,
+                data={"type": "input", "overwrite": "true"},
+                files={"image": (safe_name, raw_bytes, detected_mime)},
+                timeout=120.0,
+            )
+        if resp.status_code >= 400:
+            raise APIError("NATIVE_UPLOAD_FAILED", f"上传源视频至原生 ComfyUI 失败（HTTP {resp.status_code}）", 502)
         payload = resp.json()
         return ok(
             {
@@ -3141,6 +3263,7 @@ async def submit_native_create(body: dict, request: Request, user=Depends(curren
         preset_id=pref_item.get("preset_id"),
     )
     fields = extracted["fields"]
+    video_profile = extracted.get("video_profile") or {}
 
     client_id = f"studio-create-{uuid4().hex[:12]}"
     studio_meta = {
@@ -3154,11 +3277,40 @@ async def submit_native_create(body: dict, request: Request, user=Depends(curren
     await asyncio.to_thread(native.begin_write, repo, lease, write_id=write_id)
     try:
         base, auth = await native.backend_async(repo, user["id"], lease, request.app)
+        submit_object_info: dict[str, Any] | None = None
         async with _http_client(request.app) as client:
+            if video_profile.get("has_save_video"):
+                try:
+                    sv_info, any_ok = await _fetch_scoped_object_info(
+                        client,
+                        base,
+                        auth,
+                        ["SaveVideo"],
+                        per_node_timeout=4.0,
+                        total_timeout=5.0,
+                    )
+                    if any_ok and sv_info:
+                        submit_object_info = sv_info
+                except Exception:
+                    submit_object_info = None
+                if submit_object_info is None:
+                    try:
+                        submit_object_info = await asyncio.to_thread(
+                            native_workflow_prefs.get_cached_object_info,
+                            repo,
+                            user["id"],
+                            _drive_account_id,
+                        )
+                    except Exception:
+                        submit_object_info = None
             for idx in range(batch_count):
                 force_random = randomize_seed or idx > 0
                 patched_graph, resolved_vals, used_seed = native_form.apply_form_values(
-                    api_graph, fields, values, randomize_seed=force_random
+                    api_graph,
+                    fields,
+                    values,
+                    randomize_seed=force_random,
+                    object_info=submit_object_info,
                 )
                 resp = await client.post(
                     f"{base.rstrip('/')}/prompt",
