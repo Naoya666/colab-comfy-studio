@@ -682,6 +682,8 @@ export function GalleryViewer({
         token,
         filename: `${safeStem}.json`,
         workflow: chosen,
+        apiWorkflow: extracted.workflow && extracted.prompt ? extracted.prompt : undefined,
+        extracted,
         isApiOnly: !extracted.workflow && Boolean(extracted.prompt),
         sourceHint: `原生作品 PNG · ${title}`,
         thumbUrl: isImage ? mediaSrc : undefined,

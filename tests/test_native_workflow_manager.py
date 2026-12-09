@@ -416,3 +416,83 @@ def test_fetch_url_endpoint_json_and_validation(tmp_path: Path, monkeypatch):
 
     bad = client.post("/api/gpu/native/workflows/fetch-url", headers=headers, json={"url": ""})
     assert bad.status_code == 422
+
+
+def test_fetch_url_endpoint_png_extraction_and_allow_preview(tmp_path: Path, monkeypatch):
+    _repo, headers = _setup_app(tmp_path, monkeypatch)
+    from app.gpu import workflow_sources
+
+    seen_allow_params: list[bool] = []
+
+    def fake_fetch(_http, url, **kw):
+        seen_allow_params.append(bool(kw.get("allow_parameters_only")))
+        if "a1111" in url:
+            return {
+                "kind": "png",
+                "source_name": "a1111.png",
+                "source_host": "cdn.example.com",
+                "preview_data_url": "data:image/png;base64,AAAA",
+                "image_extraction": {
+                    "parameters": "masterpiece, 1girl\nNegative prompt: lowres\nSteps: 28, Sampler: Euler a, CFG scale: 7, Seed: 42, Size: 832x1216",
+                    "metadata": [],
+                    "warnings": [],
+                    "node_count": 0,
+                    "node_types": [],
+                    "model_files": [],
+                    "image_width": 832,
+                    "image_height": 1216,
+                    "file_size": 12345,
+                },
+            }
+        return {
+            "kind": "png",
+            "source_name": "comfy.png",
+            "source_host": "cdn.discordapp.com",
+            "preview_data_url": "data:image/png;base64,BBBB",
+            "image_extraction": {
+                "prompt": SAMPLE_API_GRAPH,
+                "metadata": [],
+                "warnings": [],
+                "node_count": len(SAMPLE_API_GRAPH),
+                "node_types": sorted({n["class_type"] for n in SAMPLE_API_GRAPH.values()}),
+                "model_files": ["flux1-dev.safetensors"],
+                "image_width": 1024,
+                "image_height": 1024,
+                "file_size": 54321,
+            },
+        }
+
+    monkeypatch.setattr(workflow_sources, "fetch_workflow_source", fake_fetch)
+
+    client = TestClient(studio_app)
+    resp = client.post(
+        "/api/gpu/native/workflows/fetch-url",
+        headers=headers,
+        json={"url": "https://cdn.discordapp.com/attachments/1/2/comfy.png", "allow_preview": True},
+    )
+    assert resp.status_code == 200, resp.text
+    fdata = resp.json()["data"]
+    assert fdata["kind"] == "png"
+    assert fdata["format"] == "api"
+    assert fdata["extraction"]["model_files"] == ["flux1-dev.safetensors"]
+    assert fdata["extraction"]["image_width"] == 1024
+
+    # A1111 parameters-only PNG succeeds when allow_preview=True, fails with 422 when False
+    preview_resp = client.post(
+        "/api/gpu/native/workflows/fetch-url",
+        headers=headers,
+        json={"url": "https://cdn.example.com/a1111.png", "allow_preview": True},
+    )
+    assert preview_resp.status_code == 200, preview_resp.text
+    pdata = preview_resp.json()["data"]
+    assert pdata["format"] == "parameters"
+    assert pdata["workflow"] is None
+    assert "Steps: 28" in pdata["extraction"]["parameters"]
+
+    strict_resp = client.post(
+        "/api/gpu/native/workflows/fetch-url",
+        headers=headers,
+        json={"url": "https://cdn.example.com/a1111.png", "allow_preview": False},
+    )
+    assert strict_resp.status_code == 422
+    assert seen_allow_params == [True, True, False]

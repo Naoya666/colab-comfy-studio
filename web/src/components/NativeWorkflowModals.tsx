@@ -24,13 +24,23 @@ import {
   X,
 } from 'lucide-react';
 import { apiMessage, getNativeOutputs, type NativeOutputAsset } from '../lib/gpu-api';
+import {
+  formatClipboardWorkflowImageError,
+  isGenericClipboardFilename,
+  isImageFile,
+  isPngFile,
+  type FileDropSource,
+} from '../lib/clipboard-paste';
 import { useBodyScrollLock } from '../lib/modal-scroll-lock';
+import type { PendingWorkflowDependencyInspect } from '../lib/model-library';
 import {
   extractPlainComfyWorkflow,
   extractPng,
   MAX_IMAGE,
   parseWorkflowJson,
+  type ExtractedWorkflow,
 } from '../lib/png-workflow';
+import { validateWorkflowUrlInput } from '../lib/workflow-import';
 import type { WorkspaceWorkflowItem } from '../lib/native-workspace';
 import {
   bindNativeWorkflowApi,
@@ -53,6 +63,7 @@ import {
   type PendingNativeWorkflowImport,
 } from '../lib/native-workflows-api';
 import { NativeWorkflowApiBindPanel } from './NativeWorkflowApiBindPanel';
+import { WorkflowInspectModal } from './WorkflowInspectModal';
 import { WorkflowSourceDropzone } from './WorkflowSourceDropzone';
 import orgStyles from './WorkflowOrganizer.module.css';
 import styles from '../gpu.module.css';
@@ -848,12 +859,110 @@ type ParsedImportSource = {
   thumbUrl?: string;
 };
 
+type InspectedImportSource = {
+  extracted: ExtractedWorkflow;
+  label: string;
+  sourceHost?: string;
+  note?: string;
+  thumbUrl?: string;
+};
+
+type ImportModalStep = 'select' | 'inspect' | 'form';
+
+const A1111_PREVIEW_NOTE =
+  '检测到 A1111 / Forge 参数图（不含 ComfyUI 节点图），仅供查看与复制提示词和生成参数，无法导入为 ComfyUI 工作流。';
+
+function buildParsedFromExtracted(
+  extracted: ExtractedWorkflow,
+  sourceLabel: string,
+  thumbUrl?: string,
+): ParsedImportSource | null {
+  const wf = extracted.workflow;
+  const prompt = extracted.prompt;
+  const uiCandidate = wf && isUiWorkflowGraph(wf) ? wf : undefined;
+  const apiCandidate = prompt && isApiPromptGraph(prompt)
+    ? prompt
+    : (wf && !uiCandidate && isApiPromptGraph(wf) ? wf : undefined);
+  const chosen = uiCandidate || apiCandidate || wf || prompt;
+  if (!chosen) return null;
+  const isUi = isUiWorkflowGraph(chosen);
+  const isApi = !isUi && isApiPromptGraph(chosen);
+  const hasBoth = Boolean(uiCandidate && apiCandidate);
+  const nodeCount = isUi && Array.isArray(chosen.nodes)
+    ? chosen.nodes.length
+    : Object.keys(chosen).length;
+  return {
+    workflow: chosen,
+    apiWorkflow: hasBoth ? apiCandidate! : (isApi ? chosen : null),
+    isUi,
+    isApi,
+    hasBoth,
+    nodeCount,
+    modelFiles: extracted.model_files || [],
+    warnings: extracted.warnings || [],
+    sourceLabel,
+    thumbUrl,
+  };
+}
+
+function buildInitialImportState(initialImport?: PendingNativeWorkflowImport | null): {
+  inspected: InspectedImportSource | null;
+  parsed: ParsedImportSource | null;
+} {
+  if (!initialImport) return { inspected: null, parsed: null };
+  const sourceLabel = initialImport.sourceHint || '来自 PNG 原图提取';
+  let extracted: ExtractedWorkflow | null = initialImport.extracted || null;
+  if (!extracted) {
+    try {
+      const combined: Record<string, unknown> = initialImport.apiWorkflow && isUiWorkflowGraph(initialImport.workflow)
+        ? { workflow: initialImport.workflow, prompt: initialImport.apiWorkflow }
+        : initialImport.workflow;
+      extracted = extractPlainComfyWorkflow(combined);
+    } catch {
+      extracted = null;
+    }
+  }
+  if (extracted) {
+    const parsed = buildParsedFromExtracted(extracted, sourceLabel, initialImport.thumbUrl);
+    return {
+      inspected: {
+        extracted,
+        label: initialImport.suggestedTitle || initialImport.filename || '已提取工作流',
+        thumbUrl: initialImport.thumbUrl,
+      },
+      parsed,
+    };
+  }
+  const isUi = isUiWorkflowGraph(initialImport.workflow);
+  const isApi = !isUi && isApiPromptGraph(initialImport.workflow);
+  const hasBoth = Boolean(isUi && initialImport.apiWorkflow && isApiPromptGraph(initialImport.apiWorkflow));
+  const nodeCount = isUi && Array.isArray(initialImport.workflow.nodes)
+    ? initialImport.workflow.nodes.length
+    : Object.keys(initialImport.workflow).length;
+  return {
+    inspected: null,
+    parsed: {
+      workflow: initialImport.workflow,
+      apiWorkflow: hasBoth ? initialImport.apiWorkflow : (isApi ? initialImport.workflow : null),
+      isUi,
+      isApi,
+      hasBoth,
+      nodeCount,
+      modelFiles: [],
+      warnings: isApi ? ['检测到纯 API Prompt 格式：可直接作为「纯 API」工作流导入，或转为画布并保留 API 绑定。'] : [],
+      sourceLabel,
+      thumbUrl: initialImport.thumbUrl,
+    },
+  };
+}
+
 export function NativeWorkflowImportModal({
   categories,
   onlineAvailable,
   offlineWritable,
   lockReason,
   initialImport,
+  onInspectModels,
   onClose,
   onImported,
 }: {
@@ -862,33 +971,19 @@ export function NativeWorkflowImportModal({
   offlineWritable: boolean;
   lockReason?: string | null;
   initialImport?: PendingNativeWorkflowImport | null;
+  onInspectModels?: (handoff: PendingWorkflowDependencyInspect) => void;
   onClose: () => void;
   onImported: (res: NativeWorkflowImportResponse) => void;
 }) {
   useBodyScrollLock(true);
 
-  const [parsed, setParsed] = useState<ParsedImportSource | null>(() => {
-    if (!initialImport) return null;
-    const isUi = isUiWorkflowGraph(initialImport.workflow);
-    const isApi = !isUi && isApiPromptGraph(initialImport.workflow);
-    const nodeCount = isUi && Array.isArray(initialImport.workflow.nodes)
-      ? initialImport.workflow.nodes.length
-      : Object.keys(initialImport.workflow).length;
-    return {
-      workflow: initialImport.workflow,
-      apiWorkflow: null,
-      isUi,
-      isApi,
-      hasBoth: false,
-      nodeCount,
-      modelFiles: [],
-      warnings: isApi ? ['检测到纯 API Prompt 格式：可直接作为「纯 API」工作流导入，或转为画布并保留 API 绑定。'] : [],
-      sourceLabel: initialImport.sourceHint || '来自 PNG 原图提取',
-      thumbUrl: initialImport.thumbUrl,
-    };
-  });
+  const initialState = useMemo(() => buildInitialImportState(initialImport), [initialImport]);
+  const [step, setStep] = useState<ImportModalStep>(() => (initialState.parsed ? 'form' : 'select'));
+  const [inspected, setInspected] = useState<InspectedImportSource | null>(() => initialState.inspected);
+  const [parsed, setParsed] = useState<ParsedImportSource | null>(() => initialState.parsed);
   const [parsing, setParsing] = useState(false);
   const [parseError, setParseError] = useState('');
+  const parseSeqRef = useRef(0);
 
   const [pathInput, setPathInput] = useState(() =>
     initialImport ? normalizeImportFilename(initialImport.filename) : '',
@@ -906,14 +1001,15 @@ export function NativeWorkflowImportModal({
   const [submitError, setSubmitError] = useState('');
   const importThumbUrlRef = useRef<string | undefined>(undefined);
 
+  const activeThumbUrl = inspected?.thumbUrl || parsed?.thumbUrl;
   useEffect(() => {
     const prev = importThumbUrlRef.current;
-    const next = parsed?.thumbUrl;
+    const next = activeThumbUrl;
     if (prev && prev !== next && prev.startsWith('blob:')) {
       URL.revokeObjectURL(prev);
     }
     importThumbUrlRef.current = next;
-  }, [parsed?.thumbUrl]);
+  }, [activeThumbUrl]);
 
   useEffect(() => {
     return () => {
@@ -927,80 +1023,110 @@ export function NativeWorkflowImportModal({
 
   useEffect(() => {
     if (!initialImport) return;
+    setInspected(initialState.inspected);
+    setParsed(initialState.parsed);
+    setStep(initialState.parsed ? 'form' : 'select');
+    setTarget(initialImport.isApiOnly ? 'warmup' : 'comfy');
+    setBindApi(true);
     setPathInput(normalizeImportFilename(initialImport.filename));
     if (initialImport.suggestedTitle) setDisplayName(initialImport.suggestedTitle);
-  }, [initialImport]);
+  }, [initialImport, initialState]);
 
-  function applyExtractedPayload(
-    wf: Record<string, unknown> | undefined,
-    prompt: Record<string, unknown> | undefined,
+  useEffect(() => {
+    if (step === 'inspect') return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape' && !submitting) {
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [step, submitting, onClose]);
+
+  function resetToSelect() {
+    parseSeqRef.current += 1;
+    setParsing(false);
+    setInspected(null);
+    setParsed(null);
+    setParseError('');
+    setSubmitError('');
+    setStep('select');
+  }
+
+  function enterInspection(
+    extracted: ExtractedWorkflow,
     meta: {
+      label: string;
       filename: string;
       sourceLabel: string;
-      modelFiles?: string[];
-      warnings?: string[];
+      sourceHost?: string;
+      note?: string;
       thumbUrl?: string;
     },
   ) {
-    const uiCandidate = wf && isUiWorkflowGraph(wf) ? wf : undefined;
-    const apiCandidate = prompt && isApiPromptGraph(prompt)
-      ? prompt
-      : (wf && !uiCandidate && isApiPromptGraph(wf) ? wf : undefined);
-    const chosen = uiCandidate || apiCandidate || wf || prompt;
-    if (!chosen) {
-      throw new Error('未检测到有效的 ComfyUI 工作流或 API Prompt 数据');
+    const nextParsed = buildParsedFromExtracted(extracted, meta.sourceLabel, meta.thumbUrl);
+    if (!nextParsed && !extracted.parameters?.trim()) {
+      throw new Error('未检测到有效的 ComfyUI 工作流或参数元数据');
     }
-    const isUi = isUiWorkflowGraph(chosen);
-    const isApi = !isUi && isApiPromptGraph(chosen);
-    const hasBoth = Boolean(uiCandidate && apiCandidate);
-    const nodeCount = isUi && Array.isArray(chosen.nodes)
-      ? chosen.nodes.length
-      : Object.keys(chosen).length;
-    setParsed({
-      workflow: chosen,
-      apiWorkflow: hasBoth ? apiCandidate! : (isApi ? chosen : null),
-      isUi,
-      isApi,
-      hasBoth,
-      nodeCount,
-      modelFiles: meta.modelFiles || [],
-      warnings: meta.warnings || [],
-      sourceLabel: meta.sourceLabel,
+    setInspected({
+      extracted,
+      label: meta.label,
+      sourceHost: meta.sourceHost,
+      note: meta.note,
       thumbUrl: meta.thumbUrl,
     });
-    if (isApi && !hasBoth) {
-      setTarget('warmup');
-    } else {
-      setTarget('comfy');
+    setParsed(nextParsed);
+    if (nextParsed) {
+      if (nextParsed.isApi && !nextParsed.hasBoth) {
+        setTarget('warmup');
+      } else {
+        setTarget('comfy');
+      }
+      setBindApi(true);
+      const normalized = normalizeImportFilename(meta.filename);
+      if (normalized) setPathInput(normalized);
     }
-    setBindApi(true);
-    const normalized = normalizeImportFilename(meta.filename);
-    if (normalized) setPathInput(normalized);
     setParseError('');
     setSubmitError('');
+    setStep('inspect');
   }
 
-  async function handleSelectFile(file: File) {
+  async function handleSelectFile(file: File, meta?: { source?: FileDropSource }) {
+    const token = ++parseSeqRef.current;
     setParsing(true);
     setParseError('');
     setSubmitError('');
+    let createdBlobUrl: string | undefined;
     try {
-      const lower = file.name.toLowerCase();
-      if (lower.endsWith('.png') || file.type === 'image/png') {
+      if (isPngFile(file) || isImageFile(file)) {
         if (file.size > MAX_IMAGE) throw new Error('PNG 图片超过 32 MiB 限制');
         const buf = await file.arrayBuffer();
-        const extracted = await extractPng(new Uint8Array(buf));
-        const thumbUrl = URL.createObjectURL(file);
-        applyExtractedPayload(extracted.workflow, extracted.prompt, {
-          filename: file.name,
-          sourceLabel: `PNG 原图 · ${file.name}`,
-          modelFiles: extracted.model_files,
-          warnings: extracted.warnings,
-          thumbUrl,
+        const extracted = await extractPng(new Uint8Array(buf), { allowParametersOnly: true });
+        if (token !== parseSeqRef.current) return;
+        const label =
+          meta?.source === 'paste' && isGenericClipboardFilename(file.name)
+            ? '剪贴板 PNG 图片'
+            : (file.name || 'PNG 图片');
+        createdBlobUrl = URL.createObjectURL(file);
+        enterInspection(extracted, {
+          label,
+          filename: file.name || 'pasted-workflow.png',
+          sourceLabel: `PNG 原图 · ${label}`,
+          thumbUrl: createdBlobUrl,
         });
+        createdBlobUrl = undefined;
       } else {
         const text = await file.text();
-        const { value, sanitizedNonFinite } = parseWorkflowJson(text);
+        let value: unknown;
+        let sanitizedNonFinite = false;
+        try {
+          const res = parseWorkflowJson(text);
+          value = res.value;
+          sanitizedNonFinite = res.sanitizedNonFinite;
+        } catch {
+          throw new Error('JSON 格式错误，请检查文件内容');
+        }
+        if (token !== parseSeqRef.current) return;
         if (!value || typeof value !== 'object' || Array.isArray(value)) {
           throw new Error('JSON 根节点必须是对象');
         }
@@ -1008,69 +1134,120 @@ export function NativeWorkflowImportModal({
           fileSize: file.size,
           warnings: sanitizedNonFinite ? ['已自动清理非标准数值（NaN/Infinity）'] : [],
         });
-        applyExtractedPayload(extracted.workflow, extracted.prompt, {
-          filename: file.name,
-          sourceLabel: `JSON 文件 · ${file.name}`,
-          modelFiles: extracted.model_files,
-          warnings: extracted.warnings,
+        const jsonLabel =
+          meta?.source === 'paste' && isGenericClipboardFilename(file.name)
+            ? '剪贴板工作流 JSON'
+            : (file.name || '工作流 JSON');
+        enterInspection(extracted, {
+          label: jsonLabel,
+          filename: file.name || 'pasted-workflow.json',
+          sourceLabel: `JSON 文件 · ${jsonLabel}`,
         });
       }
     } catch (cause) {
-      setParseError(apiMessage(cause));
+      if (createdBlobUrl) URL.revokeObjectURL(createdBlobUrl);
+      if (token === parseSeqRef.current) {
+        const clipboardError = formatClipboardWorkflowImageError(cause, meta?.source);
+        setParseError(clipboardError || apiMessage(cause));
+      }
     } finally {
-      setParsing(false);
+      if (token === parseSeqRef.current) setParsing(false);
     }
   }
 
   async function handleSubmitUrl(url: string): Promise<boolean> {
+    const checked = validateWorkflowUrlInput(url);
+    if (!checked.ok) {
+      setParseError(checked.error);
+      return false;
+    }
+    const token = ++parseSeqRef.current;
     setParsing(true);
     setParseError('');
     setSubmitError('');
     try {
-      const res = await fetchNativeWorkflowUrl(url.trim());
-      if (!res.ui_graph && !res.api_graph && !res.workflow) {
-        throw new Error('该链接中未找到 ComfyUI 工作流节点数据（可能是 A1111 参数图或普通图片）');
+      const res = await fetchNativeWorkflowUrl(checked.url, { allowPreview: true });
+      if (token !== parseSeqRef.current) return false;
+      let extracted: ExtractedWorkflow;
+      if (res.kind === 'png' && res.extraction) {
+        const mergedWarnings = [...(res.extraction.warnings || [])];
+        for (const w of res.warnings || []) {
+          if (w && !mergedWarnings.includes(w)) mergedWarnings.push(w);
+        }
+        extracted = {
+          ...res.extraction,
+          warnings: mergedWarnings,
+        };
+      } else {
+        const payload: Record<string, unknown> | null =
+          res.ui_graph && res.api_graph
+            ? { workflow: res.ui_graph, prompt: res.api_graph }
+            : (res.ui_graph || res.api_graph || res.workflow || null);
+        if (!payload) {
+          throw new Error('该链接中未找到 ComfyUI 工作流节点数据（可能是普通图片或无效 JSON）');
+        }
+        extracted = extractPlainComfyWorkflow(payload, {
+          fileSize: typeof res.file_size === 'number' ? res.file_size : undefined,
+          warnings: res.warnings || [],
+        });
       }
-      applyExtractedPayload(res.ui_graph || undefined, res.api_graph || (res.ui_graph ? undefined : res.workflow), {
+      const label = res.source_name || res.source_host || (res.kind === 'png' ? '远程 PNG 图片' : '远程 ComfyUI 工作流');
+      enterInspection(extracted, {
+        label,
         filename: res.source_name || 'imported-workflow.json',
         sourceLabel: `URL 拉取 · ${res.source_host || 'HTTPS'}`,
-        modelFiles: [],
-        warnings: res.warnings || [],
+        sourceHost: res.source_host || undefined,
+        note: res.note || undefined,
         thumbUrl: res.preview_data_url || undefined,
       });
       return true;
     } catch (cause) {
-      setParseError(apiMessage(cause));
+      if (token === parseSeqRef.current) {
+        setParseError(apiMessage(cause));
+      }
       return false;
     } finally {
-      setParsing(false);
+      if (token === parseSeqRef.current) setParsing(false);
     }
   }
 
   async function handleSubmitPaste(text: string): Promise<boolean> {
+    const token = ++parseSeqRef.current;
     setParsing(true);
     setParseError('');
     setSubmitError('');
     try {
-      const { value, sanitizedNonFinite } = parseWorkflowJson(text);
+      let value: unknown;
+      let sanitizedNonFinite = false;
+      try {
+        const res = parseWorkflowJson(text);
+        value = res.value;
+        sanitizedNonFinite = res.sanitizedNonFinite;
+      } catch {
+        setParseError('JSON 格式错误，请检查粘贴内容');
+        return false;
+      }
+      if (token !== parseSeqRef.current) return false;
       if (!value || typeof value !== 'object' || Array.isArray(value)) {
         throw new Error('粘贴的内容不是有效的 JSON 对象');
       }
       const extracted = extractPlainComfyWorkflow(value as Record<string, unknown>, {
+        fileSize: new TextEncoder().encode(text).length,
         warnings: sanitizedNonFinite ? ['已自动清理非标准数值（NaN/Infinity）'] : [],
       });
-      applyExtractedPayload(extracted.workflow, extracted.prompt, {
+      enterInspection(extracted, {
+        label: '粘贴的工作流 JSON',
         filename: 'pasted-workflow.json',
         sourceLabel: '剪贴板 JSON',
-        modelFiles: extracted.model_files,
-        warnings: extracted.warnings,
       });
       return true;
     } catch (cause) {
-      setParseError(apiMessage(cause));
+      if (token === parseSeqRef.current) {
+        setParseError(apiMessage(cause));
+      }
       return false;
     } finally {
-      setParsing(false);
+      if (token === parseSeqRef.current) setParsing(false);
     }
   }
 
@@ -1119,6 +1296,26 @@ export function NativeWorkflowImportModal({
       ? '当前无运行实例：将离线直写 Google Drive 工作区，下次开机自动加载'
       : (lockReason || '实例处于过渡状态，请稍后再试');
 
+  if (step === 'inspect' && inspected) {
+    return (
+      <WorkflowInspectModal
+        open
+        label={inspected.label}
+        extracted={inspected.extracted}
+        sourceHost={inspected.sourceHost}
+        note={inspected.note}
+        thumbUrl={inspected.thumbUrl}
+        canImportDraft={Boolean(parsed)}
+        importLabel="导入至原生工作流"
+        draftUnavailableReason={parsed ? undefined : A1111_PREVIEW_NOTE}
+        onClose={onClose}
+        onReset={resetToSelect}
+        onImportDraft={parsed ? () => setStep('form') : undefined}
+        onInspectModels={onInspectModels}
+      />
+    );
+  }
+
   return (
     <div className={styles.dialogBackdrop} role="presentation" onClick={onClose}>
       <section
@@ -1148,7 +1345,7 @@ export function NativeWorkflowImportModal({
         <div className={orgStyles.pickerBody}>
           {!parsed ? (
             <WorkflowSourceDropzone
-              description="支持拖拽/选择 ComfyUI 工作流 .json、含元数据的 .png 原图、粘贴 JSON 文本或输入 GitHub / HuggingFace / Civitai 链接"
+              description="支持拖拽/选择 ComfyUI 工作流 .json、含元数据的 .png 原图、粘贴 JSON 文本或输入 GitHub / HuggingFace / Civitai 链接；解析后将先进入工作流验货台预览模型、参数与节点图"
               busy={parsing}
               busyLabel="正在解析工作流…"
               onSelectFile={handleSelectFile}
@@ -1184,13 +1381,25 @@ export function NativeWorkflowImportModal({
                     <span className="muted small">{parsed.warnings[0]}</span>
                   )}
                 </div>
-                <button
-                  type="button"
-                  className="button ghost small"
-                  onClick={() => { setParsed(null); setSubmitError(''); }}
-                >
-                  重选来源
-                </button>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+                  {inspected && (
+                    <button
+                      type="button"
+                      className="button secondary small"
+                      onClick={() => setStep('inspect')}
+                    >
+                      <Search size={13} aria-hidden />
+                      返回验货台
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="button ghost small"
+                    onClick={resetToSelect}
+                  >
+                    重选来源
+                  </button>
+                </div>
               </div>
 
               <label className="field">

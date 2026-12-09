@@ -409,7 +409,7 @@ export function NativeWorkflowApiBindPanel({
     setError('');
     try {
       const res = await fetchNativeWorkflowUrl(url.trim());
-      applyApiPayload(res.ui_graph || res.workflow, res.api_graph || undefined, `URL · ${res.source_host || 'HTTPS'}`);
+      applyApiPayload(res.ui_graph || res.workflow || undefined, res.api_graph || undefined, `URL · ${res.source_host || 'HTTPS'}`);
       return true;
     } catch (cause) {
       setError(apiMessage(cause));

@@ -1,6 +1,7 @@
 import { apiFetch } from './gpu-api';
 import type { WorkflowPrefsResponse } from './native-model-prep';
 import type { WorkspaceOverview, WorkspaceWorkflowItem } from './native-workspace';
+import type { ExtractedWorkflow } from './png-workflow';
 
 export type NativeWorkflowContentResponse = {
   source: 'comfy' | 'archived' | 'warmup';
@@ -14,10 +15,12 @@ export type NativeWorkflowContentResponse = {
 
 export type FetchNativeWorkflowUrlResponse = {
   kind: 'json' | 'png';
-  format: 'ui' | 'api' | 'both';
-  workflow: Record<string, unknown>;
+  format: 'ui' | 'api' | 'both' | 'parameters';
+  workflow?: Record<string, unknown> | null;
   ui_graph?: Record<string, unknown> | null;
   api_graph?: Record<string, unknown> | null;
+  extraction?: ExtractedWorkflow | null;
+  file_size?: number | null;
   source_name?: string | null;
   source_host?: string | null;
   note?: string | null;
@@ -149,6 +152,8 @@ export type PendingNativeWorkflowImport = {
   token: string;
   filename: string;
   workflow: Record<string, unknown>;
+  apiWorkflow?: Record<string, unknown> | null;
+  extracted?: ExtractedWorkflow | null;
   isApiOnly: boolean;
   sourceHint?: string;
   thumbUrl?: string;
@@ -253,10 +258,16 @@ export async function getNativeWorkflowContent(
   return apiFetch<NativeWorkflowContentResponse>(`/api/gpu/native/workflows/content?${qs}`, { signal });
 }
 
-export async function fetchNativeWorkflowUrl(url: string): Promise<FetchNativeWorkflowUrlResponse> {
+export async function fetchNativeWorkflowUrl(
+  url: string,
+  options?: { allowPreview?: boolean },
+): Promise<FetchNativeWorkflowUrlResponse> {
   return apiFetch<FetchNativeWorkflowUrlResponse>('/api/gpu/native/workflows/fetch-url', {
     method: 'POST',
-    body: JSON.stringify({ url }),
+    body: JSON.stringify({
+      url,
+      ...(options?.allowPreview ? { allow_preview: true } : {}),
+    }),
   });
 }
 

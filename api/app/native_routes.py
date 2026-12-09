@@ -1732,13 +1732,15 @@ async def fetch_native_workflow_url(body: dict, request: Request, user=Depends(c
     if not isinstance(body, dict) or not isinstance(body.get("url"), str) or not body["url"].strip():
         raise APIError("WORKFLOW_URL_INVALID", "请提供有效的 HTTPS 工作流链接", 422)
 
+    allow_preview = bool(body.get("allow_preview"))
+
     def _run():
         http = SourceHTTP()
         try:
             return workflow_sources.fetch_workflow_source(
                 http,
                 body["url"].strip(),
-                allow_parameters_only=False,
+                allow_parameters_only=allow_preview,
                 include_preview_thumbnail=True,
             )
         finally:
@@ -1753,8 +1755,10 @@ async def fetch_native_workflow_url(body: dict, request: Request, user=Depends(c
 
     ui_graph = None
     api_graph = None
+    extraction = None
     if fetched.get("kind") == "png":
         ext = fetched.get("image_extraction") or {}
+        extraction = ext
         if _is_visual_workflow(ext.get("workflow")):
             ui_graph = ext["workflow"]
         if _is_api_prompt_graph(ext.get("prompt")):
@@ -1773,10 +1777,28 @@ async def fetch_native_workflow_url(body: dict, request: Request, user=Depends(c
             elif _is_api_prompt_graph(payload.get("api_graph")):
                 api_graph = payload["api_graph"]
 
-    if ui_graph is None and api_graph is None:
+    has_parameters_only = bool(
+        allow_preview
+        and fetched.get("kind") == "png"
+        and isinstance(extraction, dict)
+        and isinstance(extraction.get("parameters"), str)
+        and extraction["parameters"].strip()
+    )
+
+    if ui_graph is None and api_graph is None and not has_parameters_only:
         raise APIError("WORKFLOW_INVALID_JSON", "链接内容不是有效的 ComfyUI 工作流（未检测到画布 JSON 或 API Prompt 图）", 422)
 
-    fmt = "both" if (ui_graph and api_graph) else ("ui" if ui_graph else "api")
+    fmt = (
+        "both"
+        if (ui_graph and api_graph)
+        else ("ui" if ui_graph else ("api" if api_graph else "parameters"))
+    )
+    warnings = list(fetched.get("warnings") or [])
+    if isinstance(extraction, dict) and isinstance(extraction.get("warnings"), list):
+        for w in extraction["warnings"]:
+            if isinstance(w, str) and w not in warnings:
+                warnings.append(w)
+
     return ok(
         {
             "kind": fetched.get("kind"),
@@ -1784,10 +1806,12 @@ async def fetch_native_workflow_url(body: dict, request: Request, user=Depends(c
             "workflow": ui_graph or api_graph,
             "ui_graph": ui_graph,
             "api_graph": api_graph,
+            "extraction": extraction,
+            "file_size": fetched.get("file_size"),
             "source_name": fetched.get("source_name"),
             "source_host": fetched.get("source_host"),
             "note": fetched.get("note"),
-            "warnings": fetched.get("warnings") or [],
+            "warnings": warnings,
             "preview_data_url": fetched.get("preview_data_url"),
         },
         request,

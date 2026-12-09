@@ -1295,6 +1295,7 @@ export function NativeWorkflowManagerPage({
           offlineWritable={offlineWritable}
           lockReason={overview?.lock_reason}
           initialImport={activePendingImport}
+          onInspectModels={onInspectWorkflowModels}
           onClose={() => {
             setShowImportModal(false);
             setActivePendingImport(null);
