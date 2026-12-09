@@ -3049,6 +3049,14 @@ async def prepare_native_create_models(body: dict, request: Request, user=Depend
                 explicit_deps,
                 visual=False,
             )
+        if isinstance(result, dict):
+            job_id = str(result.get("id") or "").strip()
+            if job_id and not result.get("state"):
+                result = {
+                    **result,
+                    "state": "preparing",
+                    "models": result.get("models") if isinstance(result.get("models"), list) else [],
+                }
         try:
             job_id = str(result.get("id") or "").strip() if isinstance(result, dict) else ""
             if isinstance(result, dict) and result.get("state") == "ready":

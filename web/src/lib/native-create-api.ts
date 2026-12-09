@@ -199,7 +199,7 @@ export type NativeModelPrepItem = {
 
 export type NativeModelPrepResult = {
   id?: string;
-  state: 'ready' | 'preparing' | 'failed' | string;
+  state?: 'ready' | 'preparing' | 'failed' | 'partial_disk_limit' | string;
   skipped?: boolean;
   message?: string | null;
   models?: NativeModelPrepItem[];

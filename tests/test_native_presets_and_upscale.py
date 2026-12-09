@@ -285,6 +285,32 @@ def test_preset_routes_import_schema_and_auto_prepare(monkeypatch, tmp_path):
         assert captured_start["dependencies"][0]["name"] == "4x-AnimeSharp.safetensors"
         assert captured_start["dependencies"][0]["url"].startswith("https://huggingface.co/Kim2091/AnimeSharp/")
 
+        # Real Colab /studio_native/models/prepare only returns {"id": ident} without state/models.
+        # Ensure /create/prepare normalizes it so the Create page polls /model-preparation/{id}.
+        async def fake_start_id_only(client_obj, base, auth, repo, lease, workflow, dependencies, *, visual, workflow_ref=None):
+            return {"id": "a" * 32}
+
+        monkeypatch.setattr(native_model_api, "start", fake_start_id_only)
+        r_prep2 = client.post(
+            "/api/gpu/native/create/prepare",
+            json={
+                "source": "comfy",
+                "path": "presets/upscale-fast.json",
+                "values": {
+                    "image_1": "sample.png",
+                    "upscale_mode": "scale",
+                    "upscale_factor": 3.0,
+                    "upscale_model": "4x-AnimeSharp.safetensors",
+                },
+            },
+            headers=headers,
+        )
+        assert r_prep2.status_code == 202
+        prep_data2 = r_prep2.json()["data"]
+        assert prep_data2["id"] == "a" * 32
+        assert prep_data2["state"] == "preparing"
+        assert prep_data2["models"] == []
+
 
 def test_model_library_inspect_workflow_enriches_preset_hf_links(monkeypatch, tmp_path):
     from app.db import Store

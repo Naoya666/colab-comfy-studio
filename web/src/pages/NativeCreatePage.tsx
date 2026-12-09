@@ -1111,16 +1111,19 @@ export function NativeCreatePage({
         const srcLabel = active.source === 'drive' ? '从 Drive 拉取' : active.source === 'external' ? '从公开外链下载' : '准备中';
         return `准备模型 (${doneCount}/${models.length})：${active.name || '模型'} · ${srcLabel}${pct}`;
       };
-      if (prep.state === 'preparing' && prep.id) {
+      if (prep.id && (!prep.state || prep.state === 'preparing')) {
         const prepId = prep.id;
         setPrepStatusText(formatPrepProgress(prep));
         const startedAt = Date.now();
-        while (prep.state === 'preparing') {
+        let isFirstPoll = true;
+        while (isFirstPoll || prep.state === 'preparing') {
           if (!mountedRef.current) return;
           if (Date.now() - startedAt > 25 * 60 * 1000) {
             throw new Error('模型下载等待超时，请检查 Colab 实例状态后重试');
           }
-          await new Promise((resolve) => window.setTimeout(resolve, 1200));
+          const delayMs = isFirstPoll && (!prep.state || !(prep.models && prep.models.length > 0)) ? 200 : 1200;
+          isFirstPoll = false;
+          await new Promise((resolve) => window.setTimeout(resolve, delayMs));
           if (!mountedRef.current) return;
           prep = await getNativeModelPreparationStatus(prepId);
           if (!mountedRef.current) return;
