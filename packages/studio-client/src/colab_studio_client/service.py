@@ -422,6 +422,298 @@ def summarize_gallery_items(
     return {"total": total, "returned": len(compact), "items": compact}
 
 
+def summarize_gallery_page(page: dict[str, Any], *, full: bool = False) -> dict[str, Any]:
+    raw_items = page.get("items") if isinstance(page.get("items"), list) else []
+    out: dict[str, Any] = {
+        k: page[k]
+        for k in ("source", "total", "returned", "offset", "limit", "has_more", "next_offset")
+        if k in page
+    }
+    if full:
+        out["items"] = raw_items
+        return out
+    summarized = summarize_gallery_items(raw_items, limit=None, full=False)
+    out["items"] = summarized["items"]
+    return out
+
+
+def summarize_create_schema(schema: Any, *, full: bool = False) -> Any:
+    if full or not isinstance(schema, dict):
+        return schema
+    fields_raw = schema.get("fields") if isinstance(schema.get("fields"), list) else []
+    compact_fields: list[dict[str, Any]] = []
+    for f in fields_raw:
+        if not isinstance(f, dict):
+            continue
+        item = {
+            k: f[k]
+            for k in (
+                "id",
+                "key",
+                "name",
+                "label",
+                "role",
+                "kind",
+                "type",
+                "widget_type",
+                "node_id",
+                "class_type",
+                "input_name",
+                "min",
+                "max",
+                "step",
+                "required",
+                "group",
+                "section",
+            )
+            if k in f and f[k] is not None
+        }
+        if "default" in f:
+            val = f["default"]
+            item["default"] = _truncate_text(val, 240) if isinstance(val, str) else val
+        if isinstance(f.get("options"), list):
+            opts = f["options"]
+            item["options"] = opts[:30]
+            if len(opts) > 30:
+                item["options_total"] = len(opts)
+        compact_fields.append(item)
+
+    avail = schema.get("available_inputs") if isinstance(schema.get("available_inputs"), list) else []
+    presets = schema.get("presets") if isinstance(schema.get("presets"), list) else []
+    compact_presets = [
+        {k: p[k] for k in ("id", "name", "description", "updated_at") if k in p and p[k] is not None}
+        if isinstance(p, dict)
+        else p
+        for p in presets
+    ]
+    out: dict[str, Any] = {}
+    for k in (
+        "runnable",
+        "format",
+        "source",
+        "path",
+        "source_origin",
+        "display_name",
+        "description",
+        "category",
+        "preset_id",
+        "cover_asset_id",
+        "bound_api_path",
+        "bound_api_stale",
+        "canvas_captured_api_available",
+        "paired_api_workflow",
+        "reason",
+        "node_count",
+        "object_info_source",
+        "fixed_prompts",
+        "llm_prompt_notes",
+    ):
+        if k in schema and schema[k] is not None:
+            out[k] = _truncate_text(schema[k], 400) if k in {"description", "llm_prompt_notes"} and isinstance(schema[k], str) else schema[k]
+    out["fields"] = compact_fields
+    out["presets"] = compact_presets
+    out["available_inputs_count"] = len(avail)
+    return out
+
+
+def summarize_workspace_overview(overview: Any, *, full: bool = False) -> Any:
+    if full or not isinstance(overview, dict):
+        return overview
+    out: dict[str, Any] = {}
+    for k in ("drive_account_id", "cached", "cache_age_seconds", "refreshed_at", "categories"):
+        if k in overview and overview[k] is not None:
+            out[k] = overview[k]
+    wfs = overview.get("workflows")
+    if isinstance(wfs, dict):
+        compact_wfs: dict[str, Any] = {}
+        for bucket in ("active", "warmup", "archived"):
+            rows = wfs.get(bucket)
+            if not isinstance(rows, list):
+                continue
+            compact_wfs[bucket] = [
+                {
+                    k: row[k]
+                    for k in (
+                        "source",
+                        "path",
+                        "display_name",
+                        "category",
+                        "bound_api_path",
+                        "preset_id",
+                        "favorite",
+                        "hidden",
+                        "size",
+                        "modified_at",
+                        "node_count",
+                    )
+                    if k in row and row[k] is not None
+                }
+                for row in rows
+                if isinstance(row, dict)
+            ]
+        out["workflows"] = compact_wfs
+    plugins = overview.get("plugins")
+    if isinstance(plugins, dict):
+        out["plugins"] = {
+            k: len(v) if isinstance(v, list) else v
+            for k, v in plugins.items()
+            if k in {"active", "archived", "generation", "history", "count"}
+        }
+    elif isinstance(plugins, list):
+        out["plugin_count"] = len(plugins)
+    env_caches = overview.get("env_caches")
+    if isinstance(env_caches, list):
+        out["env_caches"] = [
+            {k: c[k] for k in ("key", "size", "updated_at") if k in c and c[k] is not None}
+            if isinstance(c, dict)
+            else c
+            for c in env_caches
+        ]
+    if isinstance(overview.get("orphan_objects"), dict):
+        out["orphan_objects"] = overview["orphan_objects"]
+    return out
+
+
+def summarize_native_presets(data: Any, *, full: bool = False) -> Any:
+    if full or not isinstance(data, dict):
+        return data
+    presets = data.get("presets") if isinstance(data.get("presets"), list) else []
+    compact = [
+        {
+            k: p[k]
+            for k in (
+                "id",
+                "title",
+                "tier",
+                "category",
+                "default_category",
+                "default_path",
+                "description",
+                "installed",
+                "installed_path",
+                "installed_source",
+                "min_vram_gb",
+                "tags",
+            )
+            if k in p and p[k] is not None
+        }
+        for p in presets
+        if isinstance(p, dict)
+    ]
+    return {
+        "total": len(compact),
+        "installed_count": sum(1 for p in compact if p.get("installed")),
+        **({"drive_account_id": data["drive_account_id"]} if data.get("drive_account_id") else {}),
+        "presets": compact,
+    }
+
+
+def parse_key_value_overrides(pairs: list[str] | None) -> dict[str, Any]:
+    """Parse CLI `--set key=value` overrides into typed values (JSON-aware with str fallback)."""
+    out: dict[str, Any] = {}
+    for raw in pairs or []:
+        if "=" not in raw:
+            raise StudioClientError(f"--set 参数必须为 key=value 格式（收到 {raw!r}）", code="CLI_INPUT")
+        k, v_str = raw.split("=", 1)
+        key = k.strip()
+        if not key:
+            raise StudioClientError(f"--set 键名不能为空（收到 {raw!r}）", code="CLI_INPUT")
+        stripped = v_str.strip()
+        if stripped in {"true", "false", "null"} or (
+            stripped and (stripped[0] in "[{\"-0123456789")
+        ):
+            try:
+                out[key] = json.loads(stripped)
+                continue
+            except ValueError:
+                pass
+        out[key] = v_str
+    return out
+
+
+def prepare_and_submit_native_create(
+    client: StudioClient,
+    *,
+    path: str,
+    source: str = "comfy",
+    values: dict[str, Any] | None = None,
+    images: dict[str, str] | None = None,
+    batch_count: int = 1,
+    randomize_seed: bool = False,
+    account_id: str | None = None,
+    prep: bool = False,
+    prep_timeout: float = 300.0,
+    on_prep_progress: Any = None,
+) -> dict[str, Any]:
+    """Upload optional image inputs, optionally prepare models, and submit Native Quick-Create prompts."""
+    merged_values: dict[str, Any] = dict(values or {})
+    uploaded_images: dict[str, Any] = {}
+    for field_key, img_ref in (images or {}).items():
+        ref_str = str(img_ref or "").strip()
+        if not ref_str:
+            continue
+        if ref_str.startswith("native:"):
+            up = client.native_create_upload_image(studio_asset_id=ref_str)
+        elif ref_str.startswith("asset:"):
+            up = client.native_create_upload_image(studio_asset_id=ref_str.removeprefix("asset:").strip())
+        elif Path(ref_str).is_file():
+            up = client.native_create_upload_image(file_path=ref_str)
+        else:
+            up = client.native_create_upload_image(studio_asset_id=ref_str)
+        uploaded_images[field_key] = up
+        if isinstance(up, dict) and up.get("name"):
+            subf = str(up.get("subfolder") or "").strip("/")
+            merged_values[field_key] = f"{subf}/{up['name']}" if subf else str(up["name"])
+
+    prep_result: dict[str, Any] | None = None
+    if prep:
+        started_prep = client.native_create_prepare(
+            path,
+            source=source,
+            values=merged_values,
+            account_id=account_id,
+        )
+        if isinstance(started_prep, dict) and started_prep.get("skipped"):
+            prep_result = {"skipped": True, "started": started_prep}
+        else:
+            prep_id = started_prep.get("id") or started_prep.get("job_id") if isinstance(started_prep, dict) else None
+            prep_state = started_prep.get("state") if isinstance(started_prep, dict) else None
+            if prep_id and prep_state not in {"ready", "completed"}:
+                final_prep = client.wait_native_prep(
+                    str(prep_id),
+                    timeout=prep_timeout,
+                    on_progress=on_prep_progress,
+                )
+                prep_result = {"started": started_prep, "final": final_prep}
+                if final_prep.get("state") not in {"ready", "completed"}:
+                    raise StudioClientError(
+                        final_prep.get("message") or f"原生模型预热未就绪：{final_prep.get('state')}",
+                        code="NATIVE_PREP_FAILED",
+                        detail=final_prep,
+                    )
+            else:
+                prep_result = {"started": started_prep}
+
+    submitted = client.native_create_submit(
+        path,
+        source=source,
+        values=merged_values,
+        batch_count=batch_count,
+        randomize_seed=randomize_seed,
+        account_id=account_id,
+    )
+    items = submitted.get("items") if isinstance(submitted, dict) and isinstance(submitted.get("items"), list) else []
+    prompt_ids = [str(it["prompt_id"]) for it in items if isinstance(it, dict) and it.get("prompt_id")]
+    if not prompt_ids:
+        raise StudioClientError("原生快捷创作未返回 prompt_id", detail=submitted)
+    return {
+        "submitted": submitted,
+        "prompt_ids": prompt_ids,
+        **({"uploaded_images": uploaded_images} if uploaded_images else {}),
+        **({"prep": prep_result} if prep_result is not None else {}),
+    }
+
+
 def extract_workflow_fingerprint_local(doc: Any) -> dict[str, Any]:
     """Client-side lightweight workflow recipe fingerprint (no backend imports required)."""
     empty: dict[str, Any] = {
@@ -783,9 +1075,10 @@ def list_native_workflow_fingerprints(
     entries: list[dict[str, Any]] = []
     for item in raw_items:
         fp = item.get("fingerprint") if isinstance(item.get("fingerprint"), dict) else None
-        if fp is None and item.get("source") in {None, "comfy"} and item.get("path"):
+        src = str(item.get("source") or "comfy")
+        if fp is None and src in {"comfy", "warmup"} and item.get("path"):
             try:
-                raw_bytes, _ = client.native_workflows_pull(str(item["path"]))
+                raw_bytes, _ = client.native_workflows_pull(str(item["path"]), source=src)
                 parsed = json.loads(raw_bytes.decode("utf-8"))
                 fp = extract_workflow_fingerprint_local(parsed)
             except Exception:
@@ -1387,7 +1680,7 @@ def get_studio_status(client: StudioClient) -> dict[str, Any]:
             "active": bool(
                 native_st.get("instance_id")
                 or native_st.get("ready")
-                or native_st.get("state") not in {None, "stopped", "deleted"}
+                or str(native_st.get("state") or "").lower() in ACTIVE_JOB_STATES
             ),
             "state": native_st.get("state"),
             "stage": native_st.get("stage"),
@@ -1843,7 +2136,7 @@ def submit_image_reverse_job(
     file_path: str | None = None,
     asset_id: str | None = None,
     url: str | None = None,
-    model_key: str = "wd14-eva02-large-v3",
+    model_key: str | None = None,
     tag_model_key: str | None = None,
     provider: str = "hf_space",
     output_style: str = "danbooru_tags",
@@ -1851,7 +2144,13 @@ def submit_image_reverse_job(
     target_instance_id: str | None = None,
     gpu: str | None = None,
     account_id: str | None = None,
+    account_selection_strategy: str | None = None,
     lifecycle: str = "smart",
+    llm_provider_id: str | None = None,
+    llm_preset_id: str | None = None,
+    expected_provider_version: int | None = None,
+    expected_target: str | None = None,
+    expected_model: str | None = None,
     workflow_id: str | None = None,
     extra_instruction: str = "",
     wd14_general_threshold: float | None = None,
@@ -1876,6 +2175,9 @@ def submit_image_reverse_job(
     if not stage_id:
         raise StudioClientError("图片暂存未返回 staged_image_id", detail=staged)
 
+    resolved_model_key = (model_key or "").strip() or (
+        "llm-api-vision" if provider == "llm_api" else "wd14-eva02-large-v3"
+    )
     resolved_target_mode = target_mode
     if not resolved_target_mode:
         if provider == "hf_space":
@@ -1889,7 +2191,7 @@ def submit_image_reverse_job(
 
     payload: dict[str, Any] = {
         "staged_image_id": str(stage_id),
-        "model_key": model_key,
+        "model_key": resolved_model_key,
         "provider": provider,
         "target_mode": resolved_target_mode,
         "output_style": output_style,
@@ -1902,6 +2204,18 @@ def submit_image_reverse_job(
         payload["target_instance_id"] = target_instance_id
     if account_id:
         payload["account_id"] = account_id
+    if account_selection_strategy:
+        payload["account_selection_strategy"] = account_selection_strategy
+    if llm_provider_id:
+        payload["llm_provider_id"] = llm_provider_id
+    if llm_preset_id:
+        payload["llm_preset_id"] = llm_preset_id
+    if expected_provider_version is not None:
+        payload["expected_provider_version"] = int(expected_provider_version)
+    if expected_target:
+        payload["expected_target"] = expected_target
+    if expected_model:
+        payload["expected_model"] = expected_model
     if workflow_id:
         payload["workflow_id"] = workflow_id
     if resolved_target_mode == "create_new":

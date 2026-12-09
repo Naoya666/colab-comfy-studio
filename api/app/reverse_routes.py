@@ -459,6 +459,19 @@ async def _limited_body(request, limit):
 
 
 def _read_asset(store, user, asset_id):
+    if isinstance(asset_id, str) and asset_id.startswith("native:"):
+        file_id = asset_id.removeprefix("native:").strip()
+        if not file_id:
+            raise APIError("REVERSE_ASSET_UNAVAILABLE", "无法读取所选原生作品", 404)
+        from .gpu import native_outputs
+
+        _item, data = native_outputs.download_native_output_bytes(
+            Repository(store),
+            user["id"],
+            file_id,
+            max_bytes=MAX_IMAGE_BYTES,
+        )
+        return data
     asset = own(store, "assets", asset_id, user)
     try:
         with asset_path(asset).open("rb") as stream:

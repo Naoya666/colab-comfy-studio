@@ -21,11 +21,36 @@ Check:
 
 ## 2. Native ComfyUI Generation
 
+### Option A · Native Quick-Create (Recommended for Saved Drive Workflows)
+
+1. Discover saved Drive workflows or built-in presets (works **offline** before booting a GPU):
+   ```bash
+   uv run ccs native workflows list
+   uv run ccs native presets list
+   uv run ccs create schema <name>.json
+   ```
+2. Check readiness (`uv run ccs native status`). Start if needed (confirm GPU spec with user first):
+   ```bash
+   uv run ccs native start --gpu L4 --storage local --wait
+   ```
+3. Run via Quick-Create form values (automatically records output attribution, supports `--image field=<path-or-native:id>`, `--prep`, `--batch`, `--randomize-seed`):
+   ```bash
+   uv run ccs create run <name>.json \
+     --set positive="your prompt here" \
+     --set seed=42 \
+     --prep --out ./tmp-outputs/create/
+
+   # Resume waiting if a long cold-load timed out (do NOT re-submit)
+   uv run ccs create status <prompt_id> --wait --out ./tmp-outputs/create/
+   ```
+
+### Option B · Raw ComfyUI API JSON / SillyTavern Template
+
 1. Check readiness (`uv run ccs native status`). Start if needed (confirm GPU spec with user first):
    ```bash
    uv run ccs native start --gpu L4 --storage local --wait
    ```
-2. Optionally inspect saved ComfyUI workflows or pull one locally:
+2. Optionally inspect saved ComfyUI workflows or pull one locally (works online or offline):
    ```bash
    uv run ccs native workflows list
    uv run ccs native workflows pull <name>.json -o ./tmp-outputs/workflow.json
@@ -63,10 +88,12 @@ Check:
 
 ## 3. Gallery, Jobs & Image Prompt Reverse
 
-- Search or download past works from the Native Drive gallery (IDs are prefixed with `native:<file_id>`):
+- Search, filter, inspect workflow metadata, or download past works from the Native Drive gallery (IDs are prefixed with `native:<file_id>`):
   ```bash
-  uv run ccs gallery --q "keyword"
+  uv run ccs gallery --q "keyword" --start-date 2026-12-01 --origin create --limit 20 --offset 0
   uv run ccs gen download native:<file_id> -o ./tmp-outputs/work.png
+  uv run ccs gen workflow native:<file_id> -o ./tmp-outputs/extracted-workflow.json
+  uv run ccs gen favorite native:<file_id> --on
   ```
 - Inspect, resume waiting on, or cancel Studio jobs:
   ```bash
@@ -74,10 +101,11 @@ Check:
   uv run ccs jobs status <job_id> --wait --out ./tmp-outputs/
   uv run ccs jobs cancel <job_id>
   ```
-- Reverse-engineer prompts/tags from an image (defaults to free Hugging Face Space WD14 tagger; use `--provider mock` for zero-cost dry runs):
+- Reverse-engineer prompts/tags from an image (defaults to free Hugging Face Space WD14 tagger; also supports `--provider llm_api` for zero-GPU Vision LLM and `--asset-id native:<file_id>` from gallery):
   ```bash
   uv run ccs reverse catalog --provider hf_space
   uv run ccs reverse run --file ./reference.png --provider hf_space --wait
+  uv run ccs reverse run --asset-id native:<file_id> --provider llm_api --wait
   ```
 
 ## 4. Instance Management

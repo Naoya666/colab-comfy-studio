@@ -106,16 +106,23 @@ After the user confirms which items to ingest/remap:
      ```bash
      uv run ccs native api-to-canvas <workflow-api.json> --from-native --title "<title>" -o ./tmp-onboarding/<name>-canvas.json
      ```
-   - To deliver or update a ComfyUI sidebar canvas workflow on Drive and verify readback (`verified: true` / `readback.json_equal: true`; pass `--sync-local` if you also want canonicalized formatting written back to the local file for exact byte SHA-256 parity):
+   - To deliver or update a ComfyUI sidebar canvas workflow on Drive (works both online & offline) and bind its executable API workflow so Quick-Create works out of the box:
      ```bash
      uv run ccs native workflows list --refresh
      uv run ccs native workflows push <canvas.json> --name <name>.json --overwrite [--sync-local]
+     uv run ccs native workflows bind-api <name>.json --api-file <workflow-api.json>
+     # Or one-step import + auto canvas conversion + API binding (works offline too):
+     uv run ccs native workflows import <workflow-api.json> --name <name>.json --bind-api --overwrite
+     # Or bind from a historical Drive PNG output:
+     uv run ccs native workflows bind-api <name>.json --from-output native:<file_id> --set-cover-if-empty
      uv run ccs native workflows pull <name>.json -o ./tmp-onboarding/readback.json
      ```
    - Note: `ccs native-api settings` redacts `path_code` and tokenized URLs by default; pass `--show-secrets` only when the user explicitly requests the raw URL.
 4. Generate the **Native Relay SillyTavern API template** (supports `%prompt%`, `%negative_prompt%`, `%seed%`, `%width%`, `%height%`, `%nl%`):
    ```bash
    uv run ccs native-api template <workflow-api.json> -o ./tmp-onboarding/<name>-native-st.json
+   # Or export directly from a saved Drive workflow (including its fixed prompts):
+   uv run ccs native workflows export-tavern <name>.json -o ./tmp-onboarding/<name>.tavern.json
    ```
    - Review `template_bindings`, `warnings`, `live_nodes`, and `model_inspection`.
    - If the user uses `approved` mode on a key or weak channel, verify compatibility (pass `--summary` for compact output):

@@ -534,6 +534,40 @@ class StudioClient:
         data = self.request_json("GET", "/api/gpu/model-library/tasks")
         return data if isinstance(data, list) else data.get("items", [])
 
+    def model_drive_usage(self) -> dict[str, Any]:
+        return self.request_json("GET", "/api/gpu/model-library/drive-usage")
+
+    def model_storage_settings(self) -> dict[str, Any]:
+        return self.request_json("GET", "/api/gpu/model-library/storage-settings")
+
+    def update_model_storage_settings(self, payload: dict[str, Any]) -> dict[str, Any]:
+        return self.request_json("PUT", "/api/gpu/model-library/storage-settings", json_body=payload)
+
+    def model_transfer_settings(self) -> dict[str, Any]:
+        return self.request_json("GET", "/api/gpu/model-library/transfer-settings")
+
+    def update_model_transfer_settings(self, payload: dict[str, Any]) -> dict[str, Any]:
+        return self.request_json("PUT", "/api/gpu/model-library/transfer-settings", json_body=payload)
+
+    def update_library_model(self, model_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        return self.request_json("PATCH", f"/api/gpu/model-library/{model_id}", json_body=payload)
+
+    def check_library_model(self, model_id: str) -> dict[str, Any]:
+        return self.request_json("POST", f"/api/gpu/model-library/{model_id}/check")
+
+    def delete_library_model(
+        self,
+        model_id: str,
+        *,
+        confirm_references: bool = False,
+        delete_file: bool = False,
+    ) -> dict[str, Any]:
+        params = {
+            "confirm_references": "true" if confirm_references else "false",
+            "delete_file": "true" if delete_file else "false",
+        }
+        return self.request_json("DELETE", f"/api/gpu/model-library/{model_id}", params=params)
+
     def _find_model_task(self, model_id: str) -> dict[str, Any] | None:
         try:
             tasks = self.list_model_tasks()
@@ -752,7 +786,542 @@ class StudioClient:
             headers={"Idempotency-Key": idempotency_key or f"native-restart-{uuid.uuid4()}"},
         )
 
-    def native_workflows_list(self, *, refresh: bool = False) -> dict[str, Any]:
+    def native_storage(self) -> dict[str, Any]:
+        return self.request_json("GET", "/api/gpu/native/storage")
+
+    def native_storage_cleanup(self, payload: dict[str, Any]) -> dict[str, Any]:
+        return self.request_json("POST", "/api/gpu/native/storage/cleanup", json_body=payload)
+
+    def native_workspace_overview(
+        self,
+        *,
+        refresh: bool = False,
+        keep_history: int | None = None,
+        account_id: str | None = None,
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {}
+        if refresh:
+            params["refresh"] = "true"
+        if keep_history is not None:
+            params["keep_history"] = int(keep_history)
+        if account_id:
+            params["account_id"] = account_id
+        return self.request_json("GET", "/api/gpu/native/workspace/overview", params=params or None)
+
+    def native_workflow_content(
+        self,
+        path: str,
+        *,
+        source: str = "comfy",
+        account_id: str | None = None,
+    ) -> dict[str, Any]:
+        rel = normalize_native_workflow_path(path, ensure_json_ext=True)
+        params: dict[str, Any] = {"path": rel, "source": source}
+        if account_id:
+            params["account_id"] = account_id
+        return self.request_json("GET", "/api/gpu/native/workflows/content", params=params)
+
+    def native_workflow_fetch_url(self, url: str) -> dict[str, Any]:
+        return self.request_json("POST", "/api/gpu/native/workflows/fetch-url", json_body={"url": url})
+
+    def native_workflow_import(
+        self,
+        path: str,
+        workflow: dict[str, Any],
+        *,
+        api_workflow: dict[str, Any] | None = None,
+        bind_api: bool | None = None,
+        overwrite: bool = False,
+        target: str = "comfy",
+        account_id: str | None = None,
+        metadata: dict[str, Any] | None = None,
+        convert_api_to_canvas: bool = True,
+    ) -> dict[str, Any]:
+        rel = normalize_native_workflow_path(path, ensure_json_ext=True)
+        body: dict[str, Any] = {
+            "path": rel,
+            "workflow": workflow,
+            "overwrite": bool(overwrite),
+            "target": target,
+            "convert_api_to_canvas": bool(convert_api_to_canvas),
+        }
+        if api_workflow is not None:
+            body["api_workflow"] = api_workflow
+        if bind_api is not None:
+            body["bind_api"] = bool(bind_api)
+        if account_id:
+            body["account_id"] = account_id
+        if metadata is not None:
+            body["metadata"] = metadata
+        return self.request_json("POST", "/api/gpu/native/workflows/import", json_body=body)
+
+    def native_workflow_delete(self, path: str, *, source: str = "warmup") -> dict[str, Any]:
+        rel = normalize_native_workflow_path(path, ensure_json_ext=True)
+        return self.request_json("DELETE", "/api/gpu/native/workflows", params={"source": source, "path": rel})
+
+    def native_workflow_prefs_get(self, *, account_id: str | None = None) -> dict[str, Any]:
+        params = {"account_id": account_id} if account_id else None
+        return self.request_json("GET", "/api/gpu/native/workflow-prefs", params=params)
+
+    def native_workflow_prefs_patch(self, payload: dict[str, Any]) -> dict[str, Any]:
+        return self.request_json("PATCH", "/api/gpu/native/workflow-prefs", json_body=payload)
+
+    def native_workflow_bind_api(
+        self,
+        canvas_path: str,
+        *,
+        api_workflow: dict[str, Any] | None = None,
+        api_path: str | None = None,
+        warmup_path: str | None = None,
+        use_captured: bool = False,
+        source_asset_id: str | None = None,
+        cover_asset_id: str | None = None,
+        set_cover_if_empty: bool = False,
+        account_id: str | None = None,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {
+            "canvas_path": normalize_native_workflow_path(canvas_path, ensure_json_ext=True),
+        }
+        if api_workflow is not None:
+            body["api_workflow"] = api_workflow
+        if api_path:
+            body["api_path"] = normalize_native_workflow_path(api_path, ensure_json_ext=True)
+        if warmup_path:
+            body["warmup_path"] = normalize_native_workflow_path(warmup_path, ensure_json_ext=True)
+        if use_captured:
+            body["use_captured"] = True
+        if source_asset_id:
+            body["source_asset_id"] = source_asset_id
+        if cover_asset_id:
+            body["cover_asset_id"] = cover_asset_id
+        if set_cover_if_empty:
+            body["set_cover_if_empty"] = True
+        if account_id:
+            body["account_id"] = account_id
+        return self.request_json("POST", "/api/gpu/native/workflows/bind-api", json_body=body)
+
+    def native_workflow_unbind_api(
+        self,
+        canvas_path: str,
+        *,
+        delete_warmup_file: bool = False,
+        account_id: str | None = None,
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {
+            "canvas_path": normalize_native_workflow_path(canvas_path, ensure_json_ext=True),
+            "delete_warmup_file": "true" if delete_warmup_file else "false",
+        }
+        if account_id:
+            params["account_id"] = account_id
+        return self.request_json("DELETE", "/api/gpu/native/workflows/bind-api", params=params)
+
+    def native_workflow_export_tavern(
+        self,
+        path: str,
+        *,
+        source: str = "comfy",
+        include_fixed_prompts: bool = True,
+        account_id: str | None = None,
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {
+            "path": normalize_native_workflow_path(path, ensure_json_ext=True),
+            "source": source,
+            "include_fixed_prompts": "true" if include_fixed_prompts else "false",
+        }
+        if account_id:
+            params["account_id"] = account_id
+        return self.request_json("GET", "/api/gpu/native/workflows/export-tavern", params=params)
+
+    def native_workspace_workflows_action(
+        self,
+        action: str,
+        items: list[dict[str, Any]],
+        *,
+        overwrite: bool = False,
+        also_plugins: dict[str, Any] | None = None,
+        account_id: str | None = None,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {"action": action, "items": list(items), "overwrite": bool(overwrite)}
+        if also_plugins is not None:
+            body["also_plugins"] = also_plugins
+        if account_id:
+            body["account_id"] = account_id
+        return self.request_json("POST", "/api/gpu/native/workspace/workflows/action", json_body=body)
+
+    def native_workspace_plugins_action(
+        self,
+        action: str,
+        paths: list[str],
+        *,
+        force_in_use: bool = False,
+        account_id: str | None = None,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {"action": action, "paths": list(paths), "force_in_use": bool(force_in_use)}
+        if account_id:
+            body["account_id"] = account_id
+        return self.request_json("POST", "/api/gpu/native/workspace/plugins/action", json_body=body)
+
+    def native_workspace_plugins_rollback(
+        self,
+        generation: str,
+        *,
+        account_id: str | None = None,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {"generation": generation}
+        if account_id:
+            body["account_id"] = account_id
+        return self.request_json("POST", "/api/gpu/native/workspace/plugins/rollback", json_body=body)
+
+    def native_workspace_delete_env_cache(
+        self,
+        *,
+        keys: list[str] | None = None,
+        delete_all: bool = False,
+        account_id: str | None = None,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {}
+        if keys:
+            body["keys"] = list(keys)
+        if delete_all:
+            body["all"] = True
+        if account_id:
+            body["account_id"] = account_id
+        return self.request_json("DELETE", "/api/gpu/native/workspace/env-cache", json_body=body)
+
+    def native_workspace_cleanup_orphans(
+        self,
+        *,
+        keep_history: int | None = None,
+        dry_run: bool = True,
+        account_id: str | None = None,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {"dry_run": bool(dry_run)}
+        if keep_history is not None:
+            body["keep_history"] = int(keep_history)
+        if account_id:
+            body["account_id"] = account_id
+        return self.request_json("POST", "/api/gpu/native/workspace/orphan-objects/cleanup", json_body=body)
+
+    def native_presets_list(self, *, account_id: str | None = None) -> dict[str, Any]:
+        params = {"account_id": account_id} if account_id else None
+        return self.request_json("GET", "/api/gpu/native/presets", params=params)
+
+    def native_preset_import(
+        self,
+        preset_id: str,
+        *,
+        path: str | None = None,
+        overwrite: bool = False,
+        target: str = "comfy",
+        category: str | None = None,
+        account_id: str | None = None,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {"overwrite": bool(overwrite), "target": target}
+        if path:
+            body["path"] = path
+        if category:
+            body["category"] = category
+        if account_id:
+            body["account_id"] = account_id
+        return self.request_json("POST", f"/api/gpu/native/presets/{quote(preset_id, safe='')}/import", json_body=body)
+
+    # ── Native Quick-Create Form API (v2) ────────────────────────────────────
+
+    def native_create_schema(
+        self,
+        path: str,
+        *,
+        source: str = "comfy",
+        account_id: str | None = None,
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {
+            "path": normalize_native_workflow_path(path, ensure_json_ext=True),
+            "source": source,
+        }
+        if account_id:
+            params["account_id"] = account_id
+        return self.request_json("GET", "/api/gpu/native/create/schema", params=params)
+
+    def native_create_upload_image(
+        self,
+        *,
+        file_path: str | Path | None = None,
+        studio_asset_id: str | None = None,
+    ) -> dict[str, Any]:
+        if bool(file_path) == bool(studio_asset_id):
+            raise StudioClientError("上传参考图需提供 file_path 或 studio_asset_id（二选一）", code="CLI_INPUT")
+        if file_path:
+            path = Path(file_path)
+            if not path.is_file():
+                raise StudioClientError(f"本地参考图不存在：{path}", code="FILE_NOT_FOUND")
+            mime, _ = mimetypes.guess_type(path.name)
+            with path.open("rb") as handle:
+                return self.request_json(
+                    "POST",
+                    "/api/gpu/native/create/upload-image",
+                    files={"file": (path.name, handle, mime or "application/octet-stream")},
+                )
+        aid = str(studio_asset_id).strip()
+        try:
+            return self.request_json(
+                "POST",
+                "/api/gpu/native/create/upload-image",
+                json_body={"studio_asset_id": aid},
+            )
+        except StudioClientError as exc:
+            if aid.startswith("native:") and exc.status_code == 404:
+                imported = self.native_output_import_reference(aid)
+                imported_id = imported.get("id") if isinstance(imported, dict) else None
+                if imported_id:
+                    return self.request_json(
+                        "POST",
+                        "/api/gpu/native/create/upload-image",
+                        json_body={"studio_asset_id": str(imported_id)},
+                    )
+            raise
+
+    def native_create_prepare(
+        self,
+        path: str,
+        *,
+        source: str = "comfy",
+        values: dict[str, Any] | None = None,
+        account_id: str | None = None,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {
+            "source": source,
+            "path": normalize_native_workflow_path(path, ensure_json_ext=True),
+            "values": dict(values or {}),
+        }
+        if account_id:
+            body["account_id"] = account_id
+        return self.request_json("POST", "/api/gpu/native/create/prepare", json_body=body)
+
+    def native_create_submit(
+        self,
+        path: str,
+        *,
+        source: str = "comfy",
+        values: dict[str, Any] | None = None,
+        batch_count: int = 1,
+        randomize_seed: bool = False,
+        account_id: str | None = None,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {
+            "source": source,
+            "path": normalize_native_workflow_path(path, ensure_json_ext=True),
+            "values": dict(values or {}),
+            "batch_count": max(1, min(int(batch_count), 20)),
+            "randomize_seed": bool(randomize_seed),
+        }
+        if account_id:
+            body["account_id"] = account_id
+        return self.request_json("POST", "/api/gpu/native/create/submit", json_body=body)
+
+    def native_create_status(self, prompt_ids: list[str] | str) -> dict[str, Any]:
+        if isinstance(prompt_ids, str):
+            joined = prompt_ids.strip()
+        else:
+            joined = ",".join(str(p).strip() for p in prompt_ids if str(p).strip())
+        return self.request_json("GET", "/api/gpu/native/create/status", params={"prompt_ids": joined})
+
+    def native_create_view(
+        self,
+        filename: str,
+        *,
+        subfolder: str = "",
+        file_type: str = "output",
+        download: bool = False,
+    ) -> tuple[bytes, str]:
+        params: dict[str, Any] = {"filename": filename, "subfolder": subfolder, "type": file_type}
+        if download:
+            params["download"] = "true"
+        return self.request_bytes("GET", "/api/gpu/native/create/view", params=params)
+
+    def native_create_wait(
+        self,
+        prompt_ids: list[str],
+        *,
+        out_dir: str | Path | None = None,
+        timeout: float = 600.0,
+        poll_interval: float = 2.0,
+        on_progress: Callable[[dict[str, Any]], None] | None = None,
+    ) -> dict[str, Any]:
+        ordered_ids = list(dict.fromkeys(str(pid).strip() for pid in prompt_ids if str(pid).strip()))
+        if not ordered_ids:
+            raise StudioClientError("请提供至少一个 prompt_id", code="CLI_INPUT")
+        started = time.monotonic()
+        deadline = started + timeout
+        terminal = {"completed", "failed", "offline"}
+        latest: dict[str, Any] = {}
+        while True:
+            resp = self.native_create_status(ordered_ids)
+            items_map = resp.get("items") if isinstance(resp, dict) and isinstance(resp.get("items"), dict) else {}
+            latest = {pid: items_map.get(pid, {"state": "unknown", "outputs": []}) for pid in ordered_ids}
+            done_cnt = sum(1 for row in latest.values() if isinstance(row, dict) and row.get("state") in terminal)
+            if on_progress:
+                first_active = next(
+                    (row for row in latest.values() if isinstance(row, dict) and row.get("state") not in terminal),
+                    None,
+                )
+                on_progress(
+                    {
+                        "state": (first_active or {}).get("state") or ("completed" if done_cnt >= len(ordered_ids) else "running"),
+                        "ready": done_cnt,
+                        "total": len(ordered_ids),
+                        "queue_position": (first_active or {}).get("queue_position"),
+                        "elapsed_s": round(time.monotonic() - started, 1),
+                    }
+                )
+            if done_cnt >= len(ordered_ids):
+                break
+            if time.monotonic() >= deadline:
+                raise StudioClientError(
+                    f"等待快捷创作任务超时（已完成 {done_cnt}/{len(ordered_ids)}）",
+                    code="WAIT_TIMEOUT",
+                    detail={"prompt_ids": ordered_ids, "items": latest},
+                    retryable=True,
+                )
+            time.sleep(poll_interval)
+
+        all_outputs: list[dict[str, Any]] = []
+        errors: list[dict[str, Any]] = []
+        saved_paths: list[str] = []
+        dest_root = Path(out_dir) if out_dir else None
+        if dest_root:
+            dest_root.mkdir(parents=True, exist_ok=True)
+        for pid in ordered_ids:
+            row = latest.get(pid) if isinstance(latest.get(pid), dict) else {}
+            st = str(row.get("state") or "unknown")
+            if st in {"failed", "offline"}:
+                errors.append({"prompt_id": pid, "state": st, "error": row.get("error") or st})
+            for idx, out_item in enumerate(row.get("outputs") or []):
+                if not isinstance(out_item, dict) or not out_item.get("filename"):
+                    continue
+                entry = {"prompt_id": pid, **out_item}
+                if dest_root is not None and st == "completed":
+                    blob, _ = self.native_create_view(
+                        entry["filename"],
+                        subfolder=str(entry.get("subfolder") or ""),
+                        file_type=str(entry.get("type") or "output"),
+                    )
+                    fname = _safe_filename(entry["filename"], f"create-{idx}.png")
+                    target = _unique_dest_path(dest_root, fname)
+                    target.write_bytes(blob)
+                    entry["local_path"] = str(target.resolve())
+                    entry.update(_inspect_output_bytes(blob))
+                    saved_paths.append(entry["local_path"])
+                all_outputs.append(entry)
+
+        completed_cnt = sum(1 for row in latest.values() if isinstance(row, dict) and row.get("state") == "completed")
+        failed_cnt = sum(1 for row in latest.values() if isinstance(row, dict) and row.get("state") in {"failed", "offline"})
+        overall = "error" if (failed_cnt > 0 and completed_cnt == 0) else ("partial" if failed_cnt > 0 else "success")
+        return {
+            "prompt_ids": ordered_ids,
+            "status": overall,
+            "elapsed_seconds": round(time.monotonic() - started, 2),
+            "summary": {"total": len(ordered_ids), "completed": completed_cnt, "failed": failed_cnt},
+            "items": latest,
+            "errors": errors,
+            "outputs": all_outputs,
+            "saved_paths": saved_paths,
+        }
+
+    def native_create_interrupt(self) -> dict[str, Any]:
+        return self.request_json("POST", "/api/gpu/native/create/interrupt")
+
+    def native_create_save_fixed_prompts(
+        self,
+        path: str,
+        fixed_prompts: dict[str, Any] | None,
+        *,
+        source: str = "comfy",
+        account_id: str | None = None,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {
+            "source": source,
+            "path": normalize_native_workflow_path(path, ensure_json_ext=True),
+            "fixed_prompts": fixed_prompts,
+        }
+        if account_id:
+            body["account_id"] = account_id
+        return self.request_json("PUT", "/api/gpu/native/create/fixed-prompts", json_body=body)
+
+    def native_create_preset_create(
+        self,
+        path: str,
+        preset: dict[str, Any],
+        *,
+        source: str = "comfy",
+        account_id: str | None = None,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {
+            **preset,
+            "source": source,
+            "path": normalize_native_workflow_path(path, ensure_json_ext=True),
+        }
+        if account_id:
+            body["account_id"] = account_id
+        return self.request_json("POST", "/api/gpu/native/create/presets", json_body=body)
+
+    def native_create_preset_update(
+        self,
+        preset_id: str,
+        path: str,
+        preset: dict[str, Any],
+        *,
+        source: str = "comfy",
+        account_id: str | None = None,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {
+            **preset,
+            "source": source,
+            "path": normalize_native_workflow_path(path, ensure_json_ext=True),
+        }
+        if account_id:
+            body["account_id"] = account_id
+        return self.request_json("PATCH", f"/api/gpu/native/create/presets/{quote(preset_id, safe='')}", json_body=body)
+
+    def native_create_preset_delete(
+        self,
+        preset_id: str,
+        path: str,
+        *,
+        source: str = "comfy",
+        account_id: str | None = None,
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {
+            "source": source,
+            "path": normalize_native_workflow_path(path, ensure_json_ext=True),
+        }
+        if account_id:
+            params["account_id"] = account_id
+        return self.request_json("DELETE", f"/api/gpu/native/create/presets/{quote(preset_id, safe='')}", params=params)
+
+    def native_workflows_list(
+        self,
+        *,
+        refresh: bool = False,
+        offline: bool = False,
+        account_id: str | None = None,
+    ) -> dict[str, Any]:
+        def _from_workspace_overview() -> dict[str, Any]:
+            ov = self.native_workspace_overview(refresh=refresh, account_id=account_id)
+            wf_group = ov.get("workflows") if isinstance(ov, dict) and isinstance(ov.get("workflows"), dict) else {}
+            merged: list[dict[str, Any]] = []
+            for bucket, default_src in (("active", "comfy"), ("warmup", "warmup")):
+                for row in wf_group.get(bucket) or []:
+                    if isinstance(row, dict) and row.get("path"):
+                        merged.append({"source": row.get("source") or default_src, **row})
+            out: dict[str, Any] = {"workflows": merged, "via": "workspace_offline"}
+            for extra_k in ("categories", "drive_account_id"):
+                if isinstance(ov, dict) and extra_k in ov:
+                    out[extra_k] = ov[extra_k]
+            return out
+
+        if offline or account_id:
+            return _from_workspace_overview()
+
         try:
             return self.request_json(
                 "GET",
@@ -760,25 +1329,30 @@ class StudioClient:
                 params={"refresh": "true"} if refresh else None,
             )
         except StudioClientError as exc:
-            if exc.code != "NATIVE_NOT_LOCAL":
+            if exc.code != "NATIVE_NOT_LOCAL" and exc.status_code not in {409, 502, 503}:
                 raise
-        # Fallback for drive_mount mode: list via ComfyUI userdata API.
+        # Fallback for drive_mount mode: list via ComfyUI userdata API when live.
         try:
-            raw = self.request_json(
-                "GET",
-                "/comfy/native/v2/userdata",
-                params={"path": "workflows"},
-                unwrap_envelope=False,
-            )
+            try:
+                raw = self.request_json(
+                    "GET",
+                    "/comfy/native/v2/userdata",
+                    params={"path": "workflows"},
+                    unwrap_envelope=False,
+                )
+            except StudioClientError as exc:
+                if exc.status_code != 404:
+                    raise
+                raw = self.request_json(
+                    "GET",
+                    "/comfy/native/userdata",
+                    params={"dir": "workflows"},
+                    unwrap_envelope=False,
+                )
         except StudioClientError as exc:
-            if exc.status_code != 404:
-                raise
-            raw = self.request_json(
-                "GET",
-                "/comfy/native/userdata",
-                params={"dir": "workflows"},
-                unwrap_envelope=False,
-            )
+            if exc.status_code in {404, 409, 502, 503}:
+                return _from_workspace_overview()
+            raise
         items: list[dict[str, Any]] = []
         if isinstance(raw, list):
             for entry in raw:
@@ -799,12 +1373,35 @@ class StudioClient:
                         )
         return {"workflows": items, "via": "userdata"}
 
-    def native_workflows_pull(self, name: str) -> tuple[bytes, dict[str, Any]]:
+    def native_workflows_pull(
+        self,
+        name: str,
+        *,
+        source: str = "comfy",
+        account_id: str | None = None,
+    ) -> tuple[bytes, dict[str, Any]]:
         rel = normalize_native_workflow_path(name, ensure_json_ext=True)
-        encoded = quote(f"workflows/{rel}", safe="")
-        raw, content_type = self.request_bytes("GET", f"/comfy/native/userdata/{encoded}")
+        if source == "comfy" and not account_id:
+            encoded = quote(f"workflows/{rel}", safe="")
+            try:
+                raw, content_type = self.request_bytes("GET", f"/comfy/native/userdata/{encoded}")
+                digest = hashlib.sha256(raw).hexdigest()
+                return raw, {"path": rel, "source": "comfy", "size": len(raw), "sha256": digest, "content_type": content_type, "via": "userdata"}
+            except StudioClientError as exc:
+                if exc.status_code not in {404, 409, 502, 503}:
+                    raise
+        res = self.native_workflow_content(rel, source=source, account_id=account_id)
+        wf_obj = res.get("workflow") if isinstance(res, dict) else res
+        raw = (json.dumps(wf_obj, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
         digest = hashlib.sha256(raw).hexdigest()
-        return raw, {"path": rel, "size": len(raw), "sha256": digest, "content_type": content_type}
+        return raw, {
+            "path": rel,
+            "source": str(res.get("source") or source) if isinstance(res, dict) else source,
+            "size": len(raw),
+            "sha256": digest,
+            "content_type": "application/json",
+            "via": str(res.get("source_origin") or "workflows_content") if isinstance(res, dict) else "workflows_content",
+        }
 
     def native_workflows_push(
         self,
@@ -815,6 +1412,11 @@ class StudioClient:
         refresh: bool = True,
         via_userdata: bool = False,
         sync_local: str | Path | None = None,
+        target: str = "comfy",
+        convert_api_to_canvas: bool = False,
+        bind_api: bool | None = None,
+        api_workflow: dict[str, Any] | None = None,
+        account_id: str | None = None,
     ) -> dict[str, Any]:
         rel = normalize_native_workflow_path(name, ensure_json_ext=True)
         try:
@@ -827,23 +1429,57 @@ class StudioClient:
         local_sha = hashlib.sha256(raw_bytes).hexdigest()
         used_via = "control_plane"
         saved_meta: dict[str, Any] = {}
-        saved_source = "comfy"
+        saved_source = target
 
         if not via_userdata:
             try:
-                res = self.request_json(
-                    "POST",
-                    "/api/gpu/native/workflows",
-                    json_body={"name": rel, "workflow": parsed, "overwrite": overwrite},
-                )
+                if convert_api_to_canvas or bind_api is not None or api_workflow is not None or account_id is not None:
+                    res = self.native_workflow_import(
+                        rel,
+                        parsed,
+                        api_workflow=api_workflow,
+                        bind_api=bind_api,
+                        overwrite=overwrite,
+                        target=target,
+                        account_id=account_id,
+                        convert_api_to_canvas=convert_api_to_canvas,
+                    )
+                    used_via = f"import:{res.get('mode', 'auto')}" if isinstance(res, dict) else "import"
+                else:
+                    res = self.request_json(
+                        "POST",
+                        "/api/gpu/native/workflows",
+                        json_body={"name": rel, "workflow": parsed, "overwrite": overwrite},
+                    )
                 saved_meta = res.get("workflow") if isinstance(res, dict) and isinstance(res.get("workflow"), dict) else (res if isinstance(res, dict) else {})
-                saved_source = str(saved_meta.get("source") or "comfy")
+                saved_source = str(saved_meta.get("source") or (res.get("source") if isinstance(res, dict) else None) or target)
                 if saved_meta.get("path"):
                     rel = str(saved_meta["path"])
             except StudioClientError as exc:
-                if exc.code != "NATIVE_NOT_LOCAL":
+                if exc.code != "NATIVE_NOT_LOCAL" and exc.status_code not in {409, 502, 503}:
                     raise
-                via_userdata = True
+                # Offline or drive_mount fallback: prefer /api/gpu/native/workflows/import (works both online & offline).
+                try:
+                    res = self.native_workflow_import(
+                        rel,
+                        parsed,
+                        api_workflow=api_workflow,
+                        bind_api=bind_api,
+                        overwrite=overwrite,
+                        target=target,
+                        account_id=account_id,
+                        convert_api_to_canvas=convert_api_to_canvas,
+                    )
+                    used_via = f"import:{res.get('mode', 'offline')}" if isinstance(res, dict) else "import"
+                    saved_meta = res if isinstance(res, dict) else {}
+                    saved_source = str(saved_meta.get("source") or target)
+                    if saved_meta.get("path"):
+                        rel = str(saved_meta["path"])
+                except StudioClientError as imp_exc:
+                    if imp_exc.status_code in {404, 405}:
+                        via_userdata = True
+                    else:
+                        raise
 
         if via_userdata:
             used_via = "userdata"
@@ -860,8 +1496,8 @@ class StudioClient:
 
         readback: dict[str, Any] | None = None
         synced_local = False
-        if saved_source == "comfy":
-            rb_bytes, rb_meta = self.native_workflows_pull(rel)
+        if saved_source == "comfy" and not (isinstance(saved_meta, dict) and saved_meta.get("converted_to_canvas")):
+            rb_bytes, rb_meta = self.native_workflows_pull(rel, source="comfy", account_id=account_id)
             try:
                 rb_parsed = json.loads(rb_bytes.decode("utf-8"))
                 json_match = rb_parsed == parsed
@@ -889,7 +1525,7 @@ class StudioClient:
         refreshed_count: int | None = None
         if refresh:
             try:
-                listed = self.native_workflows_list(refresh=True)
+                listed = self.native_workflows_list(refresh=True, account_id=account_id)
                 refreshed_count = len(listed.get("workflows") or [])
             except StudioClientError:
                 refreshed_count = None
@@ -1168,6 +1804,33 @@ class StudioClient:
     def native_api_update_settings(self, payload: dict[str, Any]) -> dict[str, Any]:
         return self.request_json("PUT", "/api/gpu/native/api-settings", json_body=payload)
 
+    def native_api_create_key(
+        self,
+        name: str,
+        *,
+        mode: str = "approved",
+        auto_start: bool = False,
+        workflow: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {
+            "name": name,
+            "mode": mode,
+            "auto_start": bool(auto_start),
+        }
+        if workflow is not None:
+            body["workflow"] = workflow
+        return self.request_json("POST", "/api/gpu/native/api-keys", json_body=body)
+
+    def native_api_update_key(self, key_id: str, *, auto_start: bool) -> dict[str, Any]:
+        return self.request_json(
+            "PATCH",
+            f"/api/gpu/native/api-keys/{quote(key_id, safe='')}",
+            json_body={"auto_start": bool(auto_start)},
+        )
+
+    def native_api_revoke_key(self, key_id: str) -> dict[str, Any]:
+        return self.request_json("DELETE", f"/api/gpu/native/api-keys/{quote(key_id, safe='')}")
+
     def native_api_check(
         self,
         workflow: dict[str, Any],
@@ -1416,9 +2079,17 @@ class StudioClient:
         self,
         *,
         query: str | None = None,
-        limit: int = 100,
+        limit: int = 48,
         offset: int = 0,
         refresh: bool = False,
+        media_type: str | None = None,
+        favorite: str | None = None,
+        imgbed: str | None = None,
+        subfolder: str | None = None,
+        workflow_key: str | None = None,
+        origin: str | None = None,
+        start_date: str | None = None,
+        end_date: str | None = None,
     ) -> dict[str, Any]:
         params: dict[str, Any] = {
             "limit": max(1, min(int(limit), 200)),
@@ -1428,29 +2099,157 @@ class StudioClient:
             params["q"] = query
         if refresh:
             params["refresh"] = "true"
+        if media_type and media_type != "all":
+            params["media_type"] = media_type
+        if favorite and favorite != "all":
+            params["favorite"] = favorite
+        if imgbed and imgbed != "all":
+            params["imgbed"] = imgbed
+        if subfolder:
+            params["subfolder"] = subfolder
+        if workflow_key:
+            params["workflow_key"] = workflow_key
+        if origin and origin != "all":
+            params["origin"] = origin
+        if start_date:
+            params["start_date"] = start_date
+        if end_date:
+            params["end_date"] = end_date
         return self.request_json("GET", "/api/gpu/native/outputs", params=params)
 
-    def gallery(self, *, query: str | None = None, source: str = "auto") -> list[dict[str, Any]]:
+    def native_output_workflow(self, file_id: str) -> dict[str, Any]:
+        fid = file_id.removeprefix("native:").strip()
+        return self.request_json("GET", f"/api/gpu/native/outputs/{quote(fid, safe='')}/workflow")
+
+    def native_output_favorite(self, file_id: str, favorite: bool) -> dict[str, Any]:
+        fid = file_id.removeprefix("native:").strip()
+        return self.request_json(
+            "PATCH",
+            f"/api/gpu/native/outputs/{quote(fid, safe='')}",
+            json_body={"favorite": bool(favorite)},
+        )
+
+    def native_output_delete(self, file_id: str) -> dict[str, Any]:
+        fid = file_id.removeprefix("native:").strip()
+        return self.request_json("DELETE", f"/api/gpu/native/outputs/{quote(fid, safe='')}")
+
+    def native_output_import_reference(self, file_id: str) -> dict[str, Any]:
+        fid = file_id.removeprefix("native:").strip()
+        return self.request_json("POST", f"/api/gpu/native/outputs/{quote(fid, safe='')}/import-reference")
+
+    def native_outputs_backfill_attribution(
+        self,
+        *,
+        max_scan: int = 300,
+        force_rescan: bool = False,
+        only_missing_covers: bool = False,
+        refresh: bool = False,
+    ) -> dict[str, Any]:
+        return self.request_json(
+            "POST",
+            "/api/gpu/native/outputs/backfill-attribution",
+            json_body={
+                "max_scan": max(1, min(int(max_scan), 1000)),
+                "force_rescan": bool(force_rescan),
+                "only_missing_covers": bool(only_missing_covers),
+                "refresh": bool(refresh),
+            },
+        )
+
+    @staticmethod
+    def _normalize_native_output_items(raw_items: list[Any]) -> list[dict[str, Any]]:
+        normalized: list[dict[str, Any]] = []
+        for row in raw_items:
+            if not isinstance(row, dict) or not row.get("id"):
+                continue
+            raw_id = str(row["id"])
+            prefixed = raw_id if raw_id.startswith("native:") else f"native:{raw_id}"
+            normalized.append(
+                {
+                    **row,
+                    "id": prefixed,
+                    "asset_id": prefixed,
+                    "drive_file_id": raw_id,
+                    "source": "native",
+                }
+            )
+        return normalized
+
+    def gallery_page(
+        self,
+        *,
+        query: str | None = None,
+        source: str = "auto",
+        limit: int = 20,
+        offset: int = 0,
+        refresh: bool = False,
+        media_type: str | None = None,
+        favorite: str | None = None,
+        imgbed: str | None = None,
+        subfolder: str | None = None,
+        workflow_key: str | None = None,
+        origin: str | None = None,
+        start_date: str | None = None,
+        end_date: str | None = None,
+    ) -> dict[str, Any]:
         mode = (source or "auto").strip().lower()
+        safe_limit = max(1, min(int(limit), 200))
+        safe_offset = max(0, int(offset))
+        has_native_filters = any(
+            [
+                refresh,
+                media_type and media_type != "all",
+                favorite and favorite != "all",
+                imgbed and imgbed != "all",
+                subfolder,
+                workflow_key,
+                origin and origin != "all",
+                start_date,
+                end_date,
+            ]
+        )
         if mode in {"auto", "native"}:
             try:
-                data = self.native_outputs_list(query=query, limit=200)
+                data = self.native_outputs_list(
+                    query=query,
+                    limit=safe_limit,
+                    offset=safe_offset,
+                    refresh=refresh,
+                    media_type=media_type,
+                    favorite=favorite,
+                    imgbed=imgbed,
+                    subfolder=subfolder,
+                    workflow_key=workflow_key,
+                    origin=origin,
+                    start_date=start_date,
+                    end_date=end_date,
+                )
                 raw_items = data.get("items") if isinstance(data, dict) else None
-                if isinstance(raw_items, list) and (raw_items or mode == "native"):
-                    normalized: list[dict[str, Any]] = []
-                    for row in raw_items:
-                        if not isinstance(row, dict) or not row.get("id"):
-                            continue
-                        raw_id = str(row["id"])
-                        prefixed = raw_id if raw_id.startswith("native:") else f"native:{raw_id}"
-                        normalized.append({
-                            **row,
-                            "id": prefixed,
-                            "asset_id": prefixed,
-                            "drive_file_id": raw_id,
-                            "source": "native",
-                        })
-                    return normalized
+                server_total = int(data.get("total")) if isinstance(data, dict) and isinstance(data.get("total"), int) else None
+                if isinstance(raw_items, list) and (
+                    raw_items
+                    or (server_total is not None and server_total > 0)
+                    or mode == "native"
+                    or has_native_filters
+                    or safe_offset > 0
+                ):
+                    normalized = self._normalize_native_output_items(raw_items)
+                    total = server_total if server_total is not None else (safe_offset + len(normalized))
+                    has_more = (
+                        bool(data.get("has_more"))
+                        if isinstance(data, dict) and "has_more" in data
+                        else (safe_offset + len(normalized)) < total
+                    )
+                    return {
+                        "source": "native",
+                        "total": total,
+                        "returned": len(normalized),
+                        "offset": safe_offset,
+                        "limit": safe_limit,
+                        "has_more": has_more,
+                        **({"next_offset": safe_offset + len(normalized)} if has_more else {}),
+                        "items": normalized,
+                    }
             except StudioClientError as exc:
                 if mode == "native" or exc.status_code not in {404, 409, 503}:
                     raise
@@ -1458,7 +2257,54 @@ class StudioClient:
         if query:
             params["q"] = query
         legacy = self.request_json("GET", "/api/gpu/gallery", params=params or None)
-        return legacy if isinstance(legacy, list) else []
+        all_legacy = legacy if isinstance(legacy, list) else []
+        sliced = all_legacy[safe_offset : safe_offset + safe_limit]
+        has_more = (safe_offset + len(sliced)) < len(all_legacy)
+        return {
+            "source": "legacy",
+            "total": len(all_legacy),
+            "returned": len(sliced),
+            "offset": safe_offset,
+            "limit": safe_limit,
+            "has_more": has_more,
+            **({"next_offset": safe_offset + len(sliced)} if has_more else {}),
+            "items": sliced,
+        }
+
+    def gallery(
+        self,
+        *,
+        query: str | None = None,
+        source: str = "auto",
+        limit: int = 200,
+        offset: int = 0,
+        refresh: bool = False,
+        media_type: str | None = None,
+        favorite: str | None = None,
+        imgbed: str | None = None,
+        subfolder: str | None = None,
+        workflow_key: str | None = None,
+        origin: str | None = None,
+        start_date: str | None = None,
+        end_date: str | None = None,
+    ) -> list[dict[str, Any]]:
+        page = self.gallery_page(
+            query=query,
+            source=source,
+            limit=limit,
+            offset=offset,
+            refresh=refresh,
+            media_type=media_type,
+            favorite=favorite,
+            imgbed=imgbed,
+            subfolder=subfolder,
+            workflow_key=workflow_key,
+            origin=origin,
+            start_date=start_date,
+            end_date=end_date,
+        )
+        items = page.get("items")
+        return items if isinstance(items, list) else []
 
     # ── Instances ────────────────────────────────────────────────────────────
 
@@ -1510,11 +2356,24 @@ class StudioClient:
             )
 
     def reverse_stage_asset(self, asset_id: str) -> dict[str, Any]:
-        return self.request_json(
-            "POST",
-            "/api/gpu/reverse/stage",
-            json_body={"source_kind": "asset", "asset_id": asset_id},
-        )
+        aid = str(asset_id).strip()
+        try:
+            return self.request_json(
+                "POST",
+                "/api/gpu/reverse/stage",
+                json_body={"source_kind": "asset", "asset_id": aid},
+            )
+        except StudioClientError as exc:
+            if aid.startswith("native:") and exc.status_code == 404:
+                imported = self.native_output_import_reference(aid)
+                imported_id = imported.get("id") if isinstance(imported, dict) else None
+                if imported_id:
+                    return self.request_json(
+                        "POST",
+                        "/api/gpu/reverse/stage",
+                        json_body={"source_kind": "asset", "asset_id": str(imported_id)},
+                    )
+            raise
 
     def reverse_stage_url(self, url: str) -> dict[str, Any]:
         return self.request_json(

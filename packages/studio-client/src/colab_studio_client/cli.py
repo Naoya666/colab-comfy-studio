@@ -37,11 +37,14 @@ from .service import (
     list_accounts_data,
     list_models_data,
     list_native_workflow_fingerprints,
+    parse_key_value_overrides,
+    prepare_and_submit_native_create,
     read_config,
     redact_api_access,
     resolve_connection,
     submit_image_reverse_job,
-    summarize_gallery_items,
+    summarize_create_schema,
+    summarize_gallery_page,
     summarize_job_detail,
     summarize_job_row,
     summarize_model_ingest_item,
@@ -49,8 +52,10 @@ from .service import (
     summarize_native_api_check,
     summarize_native_api_template,
     summarize_native_history,
+    summarize_native_presets,
     summarize_native_queue,
     summarize_native_status,
+    summarize_workspace_overview,
     write_config,
 )
 
@@ -506,6 +511,31 @@ def _cmd_models(client: StudioClient, args: argparse.Namespace) -> Any:
         return _ExitResult(summarize_models_wait_output(wait_res, full=bool(getattr(args, "full", False))), exit_code=0 if ok_all else 1)
     if sub == "cancel-task":
         return client.cancel_model_task(args.task_id)
+    if sub == "drive-usage":
+        return client.model_drive_usage()
+    if sub == "check":
+        return client.check_library_model(args.model_id)
+    if sub == "update":
+        patch: dict[str, Any] = {}
+        if args.display_name is not None:
+            patch["display_name"] = args.display_name
+        if args.architecture is not None:
+            patch["architecture"] = args.architecture
+        if args.tags is not None:
+            patch["tags"] = list(args.tags)
+        if args.trigger_words is not None:
+            patch["trigger_words"] = list(args.trigger_words)
+        if args.external_source_url is not None:
+            patch["external_source_url"] = args.external_source_url
+        if not patch:
+            raise StudioClientError("models update 至少需提供一个待更新字段", code="CLI_INPUT")
+        return client.update_library_model(args.model_id, patch)
+    if sub == "delete":
+        return client.delete_library_model(
+            args.model_id,
+            confirm_references=bool(args.confirm_references),
+            delete_file=bool(args.delete_file),
+        )
     if sub == "add":
         urls = list(args.urls or [])
         batch_specs: list[dict[str, Any]] = []
@@ -661,6 +691,10 @@ def _cmd_native(client: StudioClient, args: argparse.Namespace) -> Any:
             payload["spec"] = _gpu_spec(args.gpu)
         if args.account_id:
             payload["account_id"] = args.account_id
+        if getattr(args, "account_selection_strategy", None):
+            payload["account_selection_strategy"] = args.account_selection_strategy
+        if getattr(args, "instance_id", None):
+            payload["instance_id"] = args.instance_id
         if args.storage:
             payload["model_storage_mode"] = args.storage
         if args.idle_minutes is not None:
@@ -721,7 +755,11 @@ def _cmd_native(client: StudioClient, args: argparse.Namespace) -> Any:
     if sub in {"workflows", "workflow"}:
         wf_sub = args.native_workflows_cmd
         if wf_sub == "list":
-            return client.native_workflows_list(refresh=args.refresh)
+            return client.native_workflows_list(
+                refresh=args.refresh,
+                offline=bool(getattr(args, "offline", False)),
+                account_id=getattr(args, "account_id", None),
+            )
         if wf_sub == "fingerprint":
             return list_native_workflow_fingerprints(
                 client,
@@ -733,7 +771,11 @@ def _cmd_native(client: StudioClient, args: argparse.Namespace) -> Any:
                 full=bool(getattr(args, "full", False)),
             )
         if wf_sub == "pull":
-            raw_bytes, meta = client.native_workflows_pull(args.name)
+            raw_bytes, meta = client.native_workflows_pull(
+                args.name,
+                source=getattr(args, "source", "comfy"),
+                account_id=getattr(args, "account_id", None),
+            )
             if args.out:
                 out_path = Path(args.out)
                 out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -749,6 +791,7 @@ def _cmd_native(client: StudioClient, args: argparse.Namespace) -> Any:
             if not src_path.is_file():
                 raise StudioClientError(f"本地工作流文件不存在：{src_path}", code="FILE_NOT_FOUND")
             target_name = args.name or src_path.name
+            api_wf_obj = load_json_file(args.api_file) if getattr(args, "api_file", None) else None
             return client.native_workflows_push(
                 target_name,
                 src_path.read_bytes(),
@@ -756,8 +799,184 @@ def _cmd_native(client: StudioClient, args: argparse.Namespace) -> Any:
                 refresh=not args.no_refresh,
                 via_userdata=args.userdata,
                 sync_local=src_path if args.sync_local else None,
+                target=getattr(args, "target", "comfy"),
+                convert_api_to_canvas=bool(getattr(args, "convert_canvas", False)),
+                bind_api=True if getattr(args, "bind_api", False) else None,
+                api_workflow=api_wf_obj,
+                account_id=getattr(args, "account_id", None),
+            )
+        if wf_sub == "fetch-url":
+            res = client.native_workflow_fetch_url(args.url)
+            if args.out and isinstance(res, dict) and isinstance(res.get("workflow"), dict):
+                out_path = Path(args.out)
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                out_path.write_text(json.dumps(res["workflow"], ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                return {
+                    **{k: v for k, v in res.items() if k not in {"workflow", "ui_graph", "api_graph", "preview_data_url"}},
+                    "saved_to": str(out_path.resolve()),
+                }
+            if isinstance(res, dict):
+                res = {k: v for k, v in res.items() if k != "preview_data_url"}
+            return res
+        if wf_sub == "import":
+            src_str = str(args.source).strip()
+            api_wf_obj = load_json_file(args.api_file) if args.api_file else None
+            if src_str.startswith(("http://", "https://")):
+                fetched = client.native_workflow_fetch_url(src_str)
+                wf_doc = fetched.get("workflow")
+                if not isinstance(wf_doc, dict):
+                    raise StudioClientError("远程链接未解析出有效工作流 JSON", detail=fetched)
+                if api_wf_obj is None and isinstance(fetched.get("api_graph"), dict):
+                    api_wf_obj = fetched["api_graph"]
+                target_name = args.name or str(fetched.get("source_name") or "imported-workflow.json")
+            else:
+                src_path = Path(src_str)
+                if not src_path.is_file():
+                    raise StudioClientError(f"本地工作流文件不存在：{src_path}", code="FILE_NOT_FOUND")
+                wf_doc = load_json_file(src_path)
+                target_name = args.name or src_path.name
+            meta: dict[str, Any] = {}
+            if args.display_name:
+                meta["display_name"] = args.display_name
+            if args.category:
+                meta["category"] = args.category
+            if args.description:
+                meta["description"] = args.description
+            return client.native_workflow_import(
+                target_name,
+                wf_doc,
+                api_workflow=api_wf_obj,
+                bind_api=True if (args.bind_api or api_wf_obj is not None) else None,
+                overwrite=args.overwrite,
+                target=args.target,
+                account_id=args.account_id,
+                metadata=meta or None,
+                convert_api_to_canvas=not args.no_convert_canvas,
+            )
+        if wf_sub == "bind-api":
+            api_wf_obj = load_json_file(args.api_file) if args.api_file else None
+            return client.native_workflow_bind_api(
+                args.canvas_path,
+                api_workflow=api_wf_obj,
+                api_path=args.api_path,
+                warmup_path=args.warmup_path,
+                use_captured=bool(args.use_captured),
+                source_asset_id=args.from_output,
+                cover_asset_id=args.cover_asset_id,
+                set_cover_if_empty=bool(args.set_cover_if_empty),
+                account_id=args.account_id,
+            )
+        if wf_sub == "unbind-api":
+            return client.native_workflow_unbind_api(
+                args.canvas_path,
+                delete_warmup_file=bool(args.delete_warmup),
+                account_id=args.account_id,
+            )
+        if wf_sub == "export-tavern":
+            res = client.native_workflow_export_tavern(
+                args.path,
+                source=args.source,
+                include_fixed_prompts=not args.no_fixed_prompts,
+                account_id=args.account_id,
+            )
+            if args.out and isinstance(res, dict) and isinstance(res.get("template"), dict):
+                out_path = Path(args.out)
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                out_path.write_text(json.dumps(res["template"], ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                return {**{k: v for k, v in res.items() if k != "template"}, "saved_to": str(out_path.resolve())}
+            return res
+        if wf_sub == "prefs":
+            if args.prefs_cmd == "get":
+                return client.native_workflow_prefs_get(account_id=args.account_id)
+            raw_patch = _load_json_arg(args.json)
+            if not isinstance(raw_patch, dict):
+                raise StudioClientError("--json 必须为 JSON 对象", code="CLI_INPUT")
+            return client.native_workflow_prefs_patch(raw_patch)
+        if wf_sub == "delete":
+            return client.native_workflow_delete(args.path, source=args.source)
+        if wf_sub == "action":
+            parsed_items: list[dict[str, Any]] = []
+            for raw_it in args.items:
+                if ":" in raw_it:
+                    src, pth = raw_it.split(":", 1)
+                    parsed_items.append({"source": src.strip() or "comfy", "path": pth.strip()})
+                else:
+                    parsed_items.append({"source": "comfy", "path": raw_it.strip()})
+            return client.native_workspace_workflows_action(
+                args.action,
+                parsed_items,
+                overwrite=bool(args.overwrite),
+                account_id=args.account_id,
             )
         raise StudioClientError("未知的 native workflows 子命令")
+    if sub in {"presets", "preset"}:
+        if args.native_presets_cmd == "list":
+            raw = client.native_presets_list(account_id=args.account_id)
+            return summarize_native_presets(raw, full=args.full)
+        if args.native_presets_cmd == "import":
+            return client.native_preset_import(
+                args.preset_id,
+                path=args.path,
+                overwrite=args.overwrite,
+                target=args.target,
+                category=args.category,
+                account_id=args.account_id,
+            )
+        raise StudioClientError("未知的 native presets 子命令")
+    if sub == "storage":
+        if args.native_storage_cmd == "status":
+            return client.native_storage()
+        if args.native_storage_cmd == "cleanup":
+            body: dict[str, Any] = {}
+            if args.models:
+                body["models"] = list(args.models)
+            if args.allow_wild:
+                body["allow_wild"] = True
+            if args.evict_lru:
+                body["evict_recoverable_lru"] = True
+            if args.clean_partials:
+                body["clean_partials"] = True
+            if args.clean_temp:
+                body["clean_comfy_temp"] = True
+            if args.clean_hf_cache:
+                body["clean_hf_cache"] = True
+            if args.unload_after:
+                body["unload_models_after"] = True
+            if not body:
+                raise StudioClientError("storage cleanup 至少需提供一个清理选项", code="CLI_INPUT")
+            return client.native_storage_cleanup(body)
+        raise StudioClientError("未知的 native storage 子命令")
+    if sub == "workspace":
+        ws_sub = args.native_workspace_cmd
+        if ws_sub == "overview":
+            raw = client.native_workspace_overview(
+                refresh=args.refresh,
+                keep_history=args.keep_history,
+                account_id=args.account_id,
+            )
+            return summarize_workspace_overview(raw, full=args.full)
+        if ws_sub == "plugins":
+            return client.native_workspace_plugins_action(
+                args.action,
+                args.paths,
+                force_in_use=bool(args.force_in_use),
+                account_id=args.account_id,
+            )
+        if ws_sub == "plugins-rollback":
+            return client.native_workspace_plugins_rollback(args.generation, account_id=args.account_id)
+        if ws_sub == "clean-env-cache":
+            return client.native_workspace_delete_env_cache(
+                keys=args.keys,
+                delete_all=bool(args.all_caches),
+                account_id=args.account_id,
+            )
+        if ws_sub == "clean-orphans":
+            return client.native_workspace_cleanup_orphans(
+                keep_history=args.keep_history,
+                dry_run=not bool(args.apply),
+                account_id=args.account_id,
+            )
+        raise StudioClientError("未知的 native workspace 子命令")
     if sub == "api-to-canvas":
         raw = load_json_file(args.api_graph)
         graph = raw["prompt"] if isinstance(raw, dict) and isinstance(raw.get("prompt"), dict) else raw
@@ -961,7 +1180,151 @@ def _cmd_native_api(client: StudioClient, args: argparse.Namespace) -> Any:
                 cmd = f"ccs native wait {pid}{out_arg}" if pid else "ccs native queue"
                 return _timeout_result(exc, resume_command=cmd, extra={"prompt_id": pid} if pid else None)
             raise
+    if sub == "keys":
+        k_sub = args.native_api_keys_cmd
+        if k_sub == "create":
+            wf_obj = None
+            if args.workflow:
+                raw_wf = load_json_file(args.workflow)
+                wf_obj = raw_wf["prompt"] if isinstance(raw_wf, dict) and isinstance(raw_wf.get("prompt"), dict) else raw_wf
+            return client.native_api_create_key(
+                args.name,
+                mode=args.mode,
+                auto_start=bool(args.auto_start),
+                workflow=wf_obj,
+            )
+        if k_sub == "update":
+            return client.native_api_update_key(args.key_id, auto_start=bool(args.auto_start))
+        if k_sub == "revoke":
+            return client.native_api_revoke_key(args.key_id)
+        raise StudioClientError("未知的 native-api keys 子命令")
     raise StudioClientError("未知的 native-api 子命令")
+
+
+def _load_json_arg(raw: str) -> Any:
+    p = Path(raw)
+    if p.is_file():
+        return load_json_file(p)
+    try:
+        return json.loads(raw)
+    except ValueError as exc:
+        raise StudioClientError(f"无效的 JSON 参数或不存在的文件：{raw}", code="CLI_INPUT") from exc
+
+
+def _cmd_create(client: StudioClient, args: argparse.Namespace) -> Any:
+    sub = args.create_cmd
+    if sub == "schema":
+        raw = client.native_create_schema(args.path, source=args.source, account_id=args.account_id)
+        return summarize_create_schema(raw, full=args.full)
+    if sub == "upload-image":
+        return client.native_create_upload_image(file_path=args.file, studio_asset_id=args.asset_id)
+    if sub == "interrupt":
+        return client.native_create_interrupt()
+    if sub == "fixed-prompts":
+        fp_obj = None if args.clear else _load_json_arg(args.json)
+        return client.native_create_save_fixed_prompts(
+            args.path,
+            fp_obj,
+            source=args.source,
+            account_id=args.account_id,
+        )
+    if sub == "presets":
+        p_sub = args.create_presets_cmd
+        if p_sub == "create":
+            doc = _load_json_arg(args.json)
+            if not isinstance(doc, dict):
+                raise StudioClientError("--json 必须为 JSON 对象", code="CLI_INPUT")
+            return client.native_create_preset_create(args.path, doc, source=args.source, account_id=args.account_id)
+        if p_sub == "update":
+            doc = _load_json_arg(args.json)
+            if not isinstance(doc, dict):
+                raise StudioClientError("--json 必须为 JSON 对象", code="CLI_INPUT")
+            return client.native_create_preset_update(
+                args.preset_id, args.path, doc, source=args.source, account_id=args.account_id
+            )
+        if p_sub == "delete":
+            return client.native_create_preset_delete(
+                args.preset_id, args.path, source=args.source, account_id=args.account_id
+            )
+        raise StudioClientError("未知的 create presets 子命令")
+    if sub == "status":
+        if not args.wait:
+            return client.native_create_status(args.prompt_ids)
+        try:
+            res = client.native_create_wait(
+                args.prompt_ids,
+                out_dir=args.out,
+                timeout=args.timeout,
+                on_progress=_make_native_run_logger("create-wait"),
+            )
+            failed = isinstance(res, dict) and str(res.get("status") or "").lower() == "error"
+            return _ExitResult(res, exit_code=1 if failed else 0)
+        except StudioClientError as exc:
+            if exc.code == "WAIT_TIMEOUT":
+                pids = " ".join(args.prompt_ids)
+                out_arg = f" --out {args.out}" if args.out else ""
+                return _timeout_result(
+                    exc,
+                    resume_command=f"ccs create status {pids} --wait{out_arg}",
+                    extra={"prompt_ids": list(args.prompt_ids)},
+                )
+            raise
+    if sub == "run":
+        values: dict[str, Any] = {}
+        if args.values_json:
+            loaded = _load_json_arg(args.values_json)
+            if not isinstance(loaded, dict):
+                raise StudioClientError("--values-json 必须为 JSON 对象", code="CLI_INPUT")
+            values.update(loaded)
+        if args.overrides:
+            values.update(parse_key_value_overrides(args.overrides))
+        images: dict[str, str] = {}
+        for img_pair in args.images or []:
+            if "=" not in img_pair:
+                raise StudioClientError(f"--image 必须为 field=path_or_asset 格式（收到 {img_pair!r}）", code="CLI_INPUT")
+            fk, fv = img_pair.split("=", 1)
+            images[fk.strip()] = fv.strip()
+        try:
+            sub_res = prepare_and_submit_native_create(
+                client,
+                path=args.path,
+                source=args.source,
+                values=values,
+                images=images or None,
+                batch_count=args.batch,
+                randomize_seed=bool(args.randomize_seed),
+                account_id=args.account_id,
+                prep=bool(args.prep),
+                prep_timeout=args.prep_timeout,
+                on_prep_progress=_make_native_prep_logger("create"),
+            )
+        except StudioClientError as exc:
+            if exc.code == "WAIT_TIMEOUT":
+                return _timeout_result(exc, resume_command="ccs native status", extra={"stage": "prep"})
+            raise
+        prompt_ids = sub_res["prompt_ids"]
+        if args.no_wait:
+            return sub_res
+        try:
+            waited = client.native_create_wait(
+                prompt_ids,
+                out_dir=args.out,
+                timeout=args.timeout,
+                on_progress=_make_native_run_logger("create-run"),
+            )
+        except StudioClientError as exc:
+            if exc.code == "WAIT_TIMEOUT":
+                out_arg = f" --out {args.out}" if args.out else ""
+                return _timeout_result(
+                    exc,
+                    resume_command=f"ccs create status {' '.join(prompt_ids)} --wait{out_arg}",
+                    extra={"prompt_ids": prompt_ids, **{k: v for k, v in sub_res.items() if k != "prompt_ids"}},
+                )
+            raise
+        payload = {**waited, **{k: v for k, v in sub_res.items() if k in {"uploaded_images", "prep"}}}
+        failed = isinstance(waited, dict) and str(waited.get("status") or "").lower() == "error"
+        return _ExitResult(payload, exit_code=1 if failed else 0)
+    raise StudioClientError("未知的 create 子命令")
 
 
 def _cmd_accounts(client: StudioClient, args: argparse.Namespace) -> Any:
@@ -1034,25 +1397,65 @@ def _cmd_jobs(client: StudioClient, args: argparse.Namespace) -> Any:
 
 
 def _cmd_gallery(client: StudioClient, args: argparse.Namespace) -> Any:
-    items = client.gallery(query=args.query, source=getattr(args, "source", "auto"))
-    return summarize_gallery_items(items, limit=args.limit, full=args.full)
+    page = client.gallery_page(
+        query=args.query,
+        source=getattr(args, "source", "auto"),
+        limit=args.limit,
+        offset=int(getattr(args, "offset", 0) or 0),
+        refresh=bool(getattr(args, "refresh", False)),
+        media_type=getattr(args, "media_type", None),
+        favorite=getattr(args, "favorite", None),
+        imgbed=getattr(args, "imgbed", None),
+        subfolder=getattr(args, "subfolder", None),
+        workflow_key=getattr(args, "workflow_key", None),
+        origin=getattr(args, "origin", None),
+        start_date=getattr(args, "start_date", None),
+        end_date=getattr(args, "end_date", None),
+    )
+    return summarize_gallery_page(page, full=args.full)
 
 
 def _cmd_gen(client: StudioClient, args: argparse.Namespace) -> Any:
     sub = args.gen_cmd
     if sub == "gallery":
-        items = client.gallery(query=args.query, source=getattr(args, "source", "auto"))
-        return summarize_gallery_items(items, limit=args.limit, full=args.full)
+        return _cmd_gallery(client, args)
     if sub == "download":
         path = client.download_asset(args.asset_id, args.out)
         return {"asset_id": args.asset_id, "saved_to": path}
+    if sub == "workflow":
+        res = client.native_output_workflow(args.asset_id)
+        if args.out and isinstance(res, dict):
+            graph = res.get("api_graph") or res.get("ui_graph") or res.get("workflow")
+            if isinstance(graph, dict):
+                out_path = Path(args.out)
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                out_path.write_text(json.dumps(graph, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                return {**{k: v for k, v in res.items() if k not in {"api_graph", "ui_graph", "workflow"}}, "saved_to": str(out_path.resolve())}
+        return res
+    if sub == "favorite":
+        return client.native_output_favorite(args.asset_id, favorite=bool(args.favorite))
+    if sub == "delete":
+        return client.native_output_delete(args.asset_id)
+    if sub == "import-reference":
+        return client.native_output_import_reference(args.asset_id)
+    if sub == "backfill":
+        return client.native_outputs_backfill_attribution(
+            max_scan=args.max_scan,
+            force_rescan=bool(args.force_rescan),
+            only_missing_covers=bool(args.only_missing_covers),
+            refresh=bool(args.refresh),
+        )
     raise StudioClientError("未知的 gen 子命令")
 
 
 def _cmd_reverse(client: StudioClient, args: argparse.Namespace) -> Any:
     sub = args.reverse_cmd
     if sub == "catalog":
-        return client.reverse_catalog(provider=args.provider)
+        return client.reverse_catalog(
+            provider=args.provider,
+            account_id=getattr(args, "account_id", None),
+            account_selection_strategy=getattr(args, "account_selection_strategy", None),
+        )
     if sub == "run":
         submitted = submit_image_reverse_job(
             client,
@@ -1067,8 +1470,11 @@ def _cmd_reverse(client: StudioClient, args: argparse.Namespace) -> Any:
             target_instance_id=args.instance_id,
             gpu=args.gpu,
             account_id=args.account_id,
+            account_selection_strategy=getattr(args, "account_selection_strategy", None),
             lifecycle=args.lifecycle,
-            workflow_id=args.workflow_id,
+            llm_provider_id=getattr(args, "llm_provider_id", None),
+            llm_preset_id=getattr(args, "llm_preset_id", None),
+            workflow_id=getattr(args, "workflow_id", None),
             extra_instruction=args.extra_instruction or "",
         )
         job = submitted["job"]
@@ -1212,6 +1618,20 @@ def build_parser() -> argparse.ArgumentParser:
     m_sub.add_parser("tasks", help="List model download/upload tasks")
     p_mct = m_sub.add_parser("cancel-task", help="Cancel a pending/active model download task")
     p_mct.add_argument("task_id")
+    m_sub.add_parser("drive-usage", help="Inspect Google Drive model library storage usage")
+    p_mchk = m_sub.add_parser("check", help="Check remote file status/availability for a model library entry")
+    p_mchk.add_argument("model_id")
+    p_mupd = m_sub.add_parser("update", help="Update metadata (display_name, architecture, tags, trigger_words, source URL) of a library model")
+    p_mupd.add_argument("model_id")
+    p_mupd.add_argument("--display-name")
+    p_mupd.add_argument("--architecture")
+    p_mupd.add_argument("--tag", dest="tags", action="append", help="Tag value (repeatable)")
+    p_mupd.add_argument("--trigger-word", dest="trigger_words", action="append", help="LoRA trigger word (repeatable)")
+    p_mupd.add_argument("--external-source-url", help="Bind external HuggingFace/Civitai source URL")
+    p_mdel = m_sub.add_parser("delete", help="Delete a model library index record (optionally deleting the Drive file)")
+    p_mdel.add_argument("model_id")
+    p_mdel.add_argument("--confirm-references", action="store_true", help="Confirm deletion even if referenced")
+    p_mdel.add_argument("--delete-file", action="store_true", help="Also delete the physical file on Google Drive")
 
     # native
     p_n = sub.add_parser("native", help="Native ComfyUI lifecycle, model prep, and direct execution")
@@ -1224,6 +1644,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_ns = n_sub.add_parser("start", help="Start native ComfyUI session")
     p_ns.add_argument("--gpu")
     p_ns.add_argument("--account-id")
+    p_ns.add_argument(
+        "--account-selection-strategy",
+        choices=["smart", "round_robin", "max_balance", "idle_first"],
+        default=None,
+        help="Multi-account allocation strategy",
+    )
+    p_ns.add_argument("--instance-id", help="Optional standby instance ID to reuse")
     p_ns.add_argument("--storage", choices=["local", "drive_mount"])
     p_ns.add_argument("--idle-minutes", type=int)
     p_ns.add_argument("--max-minutes", type=int)
@@ -1237,10 +1664,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_np.add_argument("--wait", action="store_true")
     p_np.add_argument("--timeout", "--wait-seconds", dest="timeout", type=float, default=900.0)
 
-    p_nw = n_sub.add_parser("workflows", aliases=["workflow"], help="List, pull, and push ComfyUI userdata/Drive workflows")
+    p_nw = n_sub.add_parser("workflows", aliases=["workflow"], help="List, pull, push, import, bind API, and manage Drive/ComfyUI workflows (online & offline)")
     nw_sub = p_nw.add_subparsers(dest="native_workflows_cmd", required=True)
-    p_nwl = nw_sub.add_parser("list", help="List saved native ComfyUI workflows")
-    p_nwl.add_argument("--refresh", action="store_true", help="Refresh rclone VFS cache before listing")
+    p_nwl = nw_sub.add_parser("list", help="List saved native ComfyUI workflows (auto-falls back to offline Drive workspace)")
+    p_nwl.add_argument("--refresh", action="store_true", help="Refresh workflow cache before listing")
+    p_nwl.add_argument("--offline", action="store_true", help="Read directly from offline Drive workspace overview")
+    p_nwl.add_argument("--account-id", help="Optional Drive account ID")
     p_nwfp = nw_sub.add_parser("fingerprint", help="List or compare lightweight model/LoRA recipe fingerprints across saved Native ComfyUI workflows")
     p_nwfp.add_argument("--refresh", action="store_true", help="Refresh workflow cache before listing")
     p_nwfp.add_argument("--compare", help="Compare a local workflow JSON against saved Native ComfyUI workflows to detect duplicates/overlaps")
@@ -1248,16 +1677,121 @@ def build_parser() -> argparse.ArgumentParser:
     p_nwfp.add_argument("--limit", type=int, default=None, help="Page size limit when listing fingerprints")
     p_nwfp.add_argument("--offset", type=int, default=0, help="Pagination offset (default: 0)")
     p_nwfp.add_argument("--full", action="store_true", help="Include full saved workflows list even when --compare is set")
-    p_nwpull = nw_sub.add_parser("pull", help="Pull a workflow JSON from ComfyUI userdata/workflows")
+    p_nwpull = nw_sub.add_parser("pull", help="Pull a workflow JSON from ComfyUI or offline Drive cache")
     p_nwpull.add_argument("name", help="Workflow relative path (e.g. demo.json or folder/demo.json)")
+    p_nwpull.add_argument("--source", choices=["comfy", "warmup"], default="comfy")
+    p_nwpull.add_argument("--account-id")
     p_nwpull.add_argument("-o", "--out", help="Write raw workflow bytes to local file")
-    p_nwpush = nw_sub.add_parser("push", help="Push a local workflow JSON to ComfyUI workflows and verify SHA-256")
+    p_nwpush = nw_sub.add_parser("push", help="Push a local workflow JSON to ComfyUI/Drive (online or offline) and verify readback")
     p_nwpush.add_argument("file", help="Path to local workflow JSON file")
     p_nwpush.add_argument("--name", help="Remote workflow name/path (default: local filename)")
     p_nwpush.add_argument("--overwrite", action="store_true", help="Overwrite if target workflow already exists")
     p_nwpush.add_argument("--no-refresh", action="store_true", help="Skip post-push workflow list refresh")
     p_nwpush.add_argument("--userdata", action="store_true", help="Write directly to /comfy/native/userdata")
     p_nwpush.add_argument("--sync-local", action="store_true", help="Write canonicalized readback bytes back to local file when json_equal")
+    p_nwpush.add_argument("--target", choices=["comfy", "warmup"], default="comfy")
+    p_nwpush.add_argument("--convert-canvas", action="store_true", help="Convert API graph to canvas via /workflows/import")
+    p_nwpush.add_argument("--bind-api", action="store_true", help="Also bind companion API graph")
+    p_nwpush.add_argument("--api-file", help="Optional companion API JSON file to bind")
+    p_nwpush.add_argument("--account-id")
+    p_nwfurl = nw_sub.add_parser("fetch-url", help="Fetch and parse a ComfyUI workflow JSON or PNG from an HTTPS URL")
+    p_nwfurl.add_argument("url")
+    p_nwfurl.add_argument("-o", "--out", help="Save parsed workflow JSON to file")
+    p_nwimp = nw_sub.add_parser("import", help="Import a local JSON or remote HTTPS workflow URL into Native ComfyUI / Drive (online or offline)")
+    p_nwimp.add_argument("source", help="Local workflow JSON file path or HTTPS URL")
+    p_nwimp.add_argument("--name", help="Target workflow relative path (e.g. demo.json)")
+    p_nwimp.add_argument("--api-file", help="Optional companion API workflow JSON file to bind")
+    p_nwimp.add_argument("--bind-api", action="store_true", help="Bind executable API graph (auto-enabled when --api-file is provided)")
+    p_nwimp.add_argument("--no-convert-canvas", action="store_true", help="Keep raw API format without converting to LiteGraph canvas")
+    p_nwimp.add_argument("--overwrite", action="store_true")
+    p_nwimp.add_argument("--target", choices=["comfy", "warmup"], default="comfy")
+    p_nwimp.add_argument("--display-name")
+    p_nwimp.add_argument("--category")
+    p_nwimp.add_argument("--description")
+    p_nwimp.add_argument("--account-id")
+    p_nwbind = nw_sub.add_parser("bind-api", help="Bind an executable API workflow to a canvas workflow (from JSON file, warmup path, captured run, or Drive PNG output)")
+    p_nwbind.add_argument("canvas_path", help="Canvas workflow relative path (e.g. demo.json)")
+    p_nwbind.add_argument("--api-file", help="Local ComfyUI API Prompt JSON file")
+    p_nwbind.add_argument("--warmup-path", help="Existing warmup API workflow path on Drive")
+    p_nwbind.add_argument("--use-captured", action="store_true", help="Bind from most recent captured canvas run")
+    p_nwbind.add_argument("--from-output", help="Extract & bind API graph from a Drive PNG output ID (e.g. native:<file_id>)")
+    p_nwbind.add_argument("--api-path", help="Optional custom warmup API storage path")
+    p_nwbind.add_argument("--cover-asset-id", help="Optional cover asset ID when --set-cover-if-empty is set")
+    p_nwbind.add_argument("--set-cover-if-empty", action="store_true", help="Set workflow cover if currently empty")
+    p_nwbind.add_argument("--account-id")
+    p_nwunbind = nw_sub.add_parser("unbind-api", help="Unbind the API workflow from a canvas workflow")
+    p_nwunbind.add_argument("canvas_path")
+    p_nwunbind.add_argument("--delete-warmup", action="store_true", help="Also trash the Drive warmup file when offline")
+    p_nwunbind.add_argument("--account-id")
+    p_nwtav = nw_sub.add_parser("export-tavern", help="Export a saved workflow as a SillyTavern placeholder template JSON")
+    p_nwtav.add_argument("path")
+    p_nwtav.add_argument("--source", choices=["comfy", "warmup"], default="comfy")
+    p_nwtav.add_argument("--no-fixed-prompts", action="store_true")
+    p_nwtav.add_argument("--account-id")
+    p_nwtav.add_argument("-o", "--out", help="Write exported template JSON to local file")
+    p_nwpref = nw_sub.add_parser("prefs", help="Get or patch Native workflow preferences (display_name, category, favorite, cover, etc.)")
+    nwpref_sub = p_nwpref.add_subparsers(dest="prefs_cmd", required=True)
+    p_nwpref_g = nwpref_sub.add_parser("get", help="Get workflow preferences")
+    p_nwpref_g.add_argument("--account-id")
+    p_nwpref_p = nwpref_sub.add_parser("patch", help="Patch workflow preferences with a JSON object or file")
+    p_nwpref_p.add_argument("--json", required=True, help="JSON string or local JSON file path")
+    p_nwdel = nw_sub.add_parser("delete", help="Delete an online warmup API workflow")
+    p_nwdel.add_argument("path")
+    p_nwdel.add_argument("--source", choices=["warmup"], default="warmup")
+    p_nwact = nw_sub.add_parser("action", help="Apply offline workspace workflow actions (trash, restore, delete)")
+    p_nwact.add_argument("action", choices=["trash", "restore", "delete"])
+    p_nwact.add_argument("--item", dest="items", action="append", required=True, help="Workflow reference (e.g. comfy:demo.json or warmup:demo.json; repeatable)")
+    p_nwact.add_argument("--overwrite", action="store_true")
+    p_nwact.add_argument("--account-id")
+
+    p_npre = n_sub.add_parser("presets", aliases=["preset"], help="List or one-click import built-in zero-plugin Native ComfyUI preset workflows")
+    npre_sub = p_npre.add_subparsers(dest="native_presets_cmd", required=True)
+    p_npre_l = npre_sub.add_parser("list", help="List built-in Native presets with installed state")
+    p_npre_l.add_argument("--account-id")
+    p_npre_l.add_argument("--full", action="store_true")
+    p_npre_i = npre_sub.add_parser("import", help="One-click import a built-in preset into Drive / ComfyUI")
+    p_npre_i.add_argument("preset_id")
+    p_npre_i.add_argument("--path", help="Custom relative path")
+    p_npre_i.add_argument("--overwrite", action="store_true")
+    p_npre_i.add_argument("--target", choices=["comfy", "warmup"], default="comfy")
+    p_npre_i.add_argument("--category")
+    p_npre_i.add_argument("--account-id")
+
+    p_nstor = n_sub.add_parser("storage", help="Inspect or clean up local SSD storage on active Native ComfyUI instance")
+    nstor_sub = p_nstor.add_subparsers(dest="native_storage_cmd", required=True)
+    nstor_sub.add_parser("status", help="Inspect local SSD model & cache storage usage")
+    p_nstor_c = nstor_sub.add_parser("cleanup", help="Clean up local SSD models/caches on active Native ComfyUI")
+    p_nstor_c.add_argument("--model", dest="models", action="append", help="Specific model relative path to evict (repeatable)")
+    p_nstor_c.add_argument("--allow-wild", action="store_true")
+    p_nstor_c.add_argument("--evict-lru", action="store_true")
+    p_nstor_c.add_argument("--clean-partials", action="store_true")
+    p_nstor_c.add_argument("--clean-temp", action="store_true")
+    p_nstor_c.add_argument("--clean-hf-cache", action="store_true")
+    p_nstor_c.add_argument("--unload-after", action="store_true")
+
+    p_nws = n_sub.add_parser("workspace", help="Offline Drive workspace overview, plugin management, env-cache & orphan cleanup")
+    nws_sub = p_nws.add_subparsers(dest="native_workspace_cmd", required=True)
+    p_nws_ov = nws_sub.add_parser("overview", help="Get offline Drive workspace overview (workflows, plugins, env caches)")
+    p_nws_ov.add_argument("--refresh", action="store_true")
+    p_nws_ov.add_argument("--keep-history", type=int, default=None)
+    p_nws_ov.add_argument("--account-id")
+    p_nws_ov.add_argument("--full", action="store_true")
+    p_nws_pl = nws_sub.add_parser("plugins", help="Apply offline workspace plugin action (trash, restore, delete)")
+    p_nws_pl.add_argument("action")
+    p_nws_pl.add_argument("paths", nargs="+")
+    p_nws_pl.add_argument("--force-in-use", action="store_true")
+    p_nws_pl.add_argument("--account-id")
+    p_nws_rb = nws_sub.add_parser("plugins-rollback", help="Rollback persisted plugins manifest to a previous generation")
+    p_nws_rb.add_argument("generation")
+    p_nws_rb.add_argument("--account-id")
+    p_nws_ec = nws_sub.add_parser("clean-env-cache", help="Delete Drive env-cache entries")
+    p_nws_ec.add_argument("--key", dest="keys", action="append", help="Specific env-cache key (repeatable)")
+    p_nws_ec.add_argument("--all", dest="all_caches", action="store_true", help="Delete all env-cache entries")
+    p_nws_ec.add_argument("--account-id")
+    p_nws_or = nws_sub.add_parser("clean-orphans", help="Preview (default) or clean up orphan Drive objects")
+    p_nws_or.add_argument("--keep-history", type=int, default=None)
+    p_nws_or.add_argument("--apply", action="store_true", help="Actually delete orphan objects (default is dry-run)")
+    p_nws_or.add_argument("--account-id")
 
     p_natc = n_sub.add_parser("api-to-canvas", help="Convert a ComfyUI API prompt JSON into a grouped Native LiteGraph canvas JSON")
     p_natc.add_argument("api_graph", help="Path to local ComfyUI API prompt JSON")
@@ -1335,6 +1869,77 @@ def build_parser() -> argparse.ArgumentParser:
     p_natest.add_argument("--height", type=int, default=1024)
     p_natest.add_argument("--out")
     p_natest.add_argument("--timeout", "--wait-seconds", dest="timeout", type=float, default=600.0)
+    p_nak = na_sub.add_parser("keys", help="Create, update, or revoke Native Relay API keys")
+    nak_sub = p_nak.add_subparsers(dest="native_api_keys_cmd", required=True)
+    p_nak_c = nak_sub.add_parser("create", help="Create a new Native Relay API key")
+    p_nak_c.add_argument("--name", required=True, help="Display name for the API key")
+    p_nak_c.add_argument("--mode", choices=["approved", "trusted"], default="approved")
+    p_nak_c.add_argument("--auto-start", action="store_true", help="Allow this key to auto-start Native ComfyUI")
+    p_nak_c.add_argument("--workflow", help="Approved ComfyUI API JSON file (required when --mode approved)")
+    p_nak_u = nak_sub.add_parser("update", help="Update auto_start permission of an active API key")
+    p_nak_u.add_argument("key_id")
+    p_nak_u_grp = p_nak_u.add_mutually_exclusive_group(required=True)
+    p_nak_u_grp.add_argument("--auto-start", dest="auto_start", action="store_true")
+    p_nak_u_grp.add_argument("--no-auto-start", dest="auto_start", action="store_false")
+    p_nak_r = nak_sub.add_parser("revoke", help="Revoke an API key by ID")
+    p_nak_r.add_argument("key_id")
+
+    # create (Native Quick-Create Form API)
+    p_cr = sub.add_parser("create", help="Native Quick-Create workbench: inspect workflow form schema, upload reference images, run & wait")
+    cr_sub = p_cr.add_subparsers(dest="create_cmd", required=True)
+    p_crs = cr_sub.add_parser("schema", help="Inspect structured Quick-Create form schema for a saved workflow")
+    p_crs.add_argument("path", help="Saved workflow relative path (e.g. demo.json)")
+    p_crs.add_argument("--source", choices=["comfy", "warmup"], default="comfy")
+    p_crs.add_argument("--account-id")
+    p_crs.add_argument("--full", action="store_true", help="Include raw available_inputs and uncompacted schema")
+    p_cru = cr_sub.add_parser("upload-image", help="Upload a reference/mask image (local file or Studio/native asset ID) to live Native ComfyUI")
+    p_cru.add_argument("--file", help="Local image file path")
+    p_cru.add_argument("--asset-id", help="Studio asset ID or native:<file_id>")
+    p_crr = cr_sub.add_parser("run", help="Submit a Native Quick-Create form job (with optional image upload & model prep) and wait for outputs")
+    p_crr.add_argument("path", help="Saved workflow relative path (e.g. demo.json)")
+    p_crr.add_argument("--source", choices=["comfy", "warmup"], default="comfy")
+    p_crr.add_argument("--set", dest="overrides", action="append", help="Form field override key=value (repeatable; JSON-parsed for numbers/bools/objects)")
+    p_crr.add_argument("--values-json", help="JSON object string or local JSON file of form field values")
+    p_crr.add_argument("--image", dest="images", action="append", help="Upload & bind image field: field_key=local_path_or_asset_id (repeatable)")
+    p_crr.add_argument("--batch", type=int, default=1, help="Batch count (1-20, default: 1)")
+    p_crr.add_argument("--randomize-seed", action="store_true")
+    p_crr.add_argument("--account-id")
+    p_crr.add_argument("--prep", action="store_true", help="Prepare required models on local SSD before submitting")
+    p_crr.add_argument("--prep-timeout", type=float, default=900.0)
+    p_crr.add_argument("--no-wait", action="store_true", help="Submit and return prompt_ids without waiting")
+    p_crr.add_argument("--out", help="Directory to download outputs")
+    p_crr.add_argument("--timeout", "--wait-seconds", dest="timeout", type=float, default=600.0)
+    p_crst = cr_sub.add_parser("status", help="Inspect or resume waiting on Quick-Create prompt_id(s)")
+    p_crst.add_argument("prompt_ids", nargs="+")
+    p_crst.add_argument("--wait", action="store_true")
+    p_crst.add_argument("--out")
+    p_crst.add_argument("--timeout", "--wait-seconds", dest="timeout", type=float, default=600.0)
+    cr_sub.add_parser("interrupt", help="Interrupt the currently executing Quick-Create prompt")
+    p_crfp = cr_sub.add_parser("fixed-prompts", help="Save or clear per-workflow fixed prompts")
+    p_crfp.add_argument("path")
+    p_crfp.add_argument("--source", choices=["comfy", "warmup"], default="comfy")
+    p_crfp.add_argument("--account-id")
+    p_crfp_grp = p_crfp.add_mutually_exclusive_group(required=True)
+    p_crfp_grp.add_argument("--json", help="Fixed prompts JSON object string or file path")
+    p_crfp_grp.add_argument("--clear", action="store_true")
+    p_crpr = cr_sub.add_parser("presets", help="Create, update, or delete per-workflow Quick-Create parameter presets")
+    crpr_sub = p_crpr.add_subparsers(dest="create_presets_cmd", required=True)
+    p_crpr_c = crpr_sub.add_parser("create", help="Create a parameter preset")
+    p_crpr_c.add_argument("path")
+    p_crpr_c.add_argument("--json", required=True)
+    p_crpr_c.add_argument("--source", choices=["comfy", "warmup"], default="comfy")
+    p_crpr_c.add_argument("--account-id")
+    p_crpr_u = crpr_sub.add_parser("update", help="Update a parameter preset")
+    p_crpr_u.add_argument("preset_id")
+    p_crpr_u.add_argument("path")
+    p_crpr_u.add_argument("--json", required=True)
+    p_crpr_u.add_argument("--source", choices=["comfy", "warmup"], default="comfy")
+    p_crpr_u.add_argument("--account-id")
+    p_crpr_d = crpr_sub.add_parser("delete", help="Delete a parameter preset")
+    p_crpr_d.add_argument("preset_id")
+    p_crpr_d.add_argument("path")
+    p_crpr_d.add_argument("--source", choices=["comfy", "warmup"], default="comfy")
+    p_crpr_d.add_argument("--account-id")
 
     # accounts
     p_acc = sub.add_parser("accounts", aliases=["account"], help="Inspect sanitized Google Colab/Drive accounts and active instance counts")
@@ -1365,43 +1970,86 @@ def build_parser() -> argparse.ArgumentParser:
     p_jc.add_argument("job_id")
 
     # gallery (top-level shortcut)
-    p_gal = sub.add_parser("gallery", help="List/search generated gallery works (compact & limited by default)")
-    p_gal.add_argument("--q", dest="query")
-    p_gal.add_argument("--limit", type=int, default=20, help="Max items to return (default: 20)")
-    p_gal.add_argument("--source", choices=["auto", "native", "legacy"], default="auto", help="Gallery source (default: auto = Native Drive outputs with legacy fallback)")
-    p_gal.add_argument("--full", action="store_true", help="Return full gallery asset records")
+    p_gal = sub.add_parser("gallery", help="List/search generated gallery works (compact & paginated by default)")
+    for _gp in (p_gal,):
+        _gp.add_argument("--q", dest="query")
+        _gp.add_argument("--limit", type=int, default=20, help="Max items to return (default: 20)")
+        _gp.add_argument("--offset", type=int, default=0, help="Pagination offset (default: 0)")
+        _gp.add_argument("--source", choices=["auto", "native", "legacy"], default="auto", help="Gallery source (default: auto = Native Drive outputs with legacy fallback)")
+        _gp.add_argument("--media-type", choices=["all", "image", "video"], default=None)
+        _gp.add_argument("--favorite", choices=["all", "only", "unfavorited"], default=None)
+        _gp.add_argument("--imgbed", choices=["all", "only", "not_uploaded"], default=None)
+        _gp.add_argument("--subfolder", default=None)
+        _gp.add_argument("--workflow-key", default=None)
+        _gp.add_argument("--origin", default=None, help="Origin filter (e.g. create, comfy, relay, or comma-separated)")
+        _gp.add_argument("--start-date", default=None, help="Start date YYYY-MM-DD (Studio timezone)")
+        _gp.add_argument("--end-date", default=None, help="End date YYYY-MM-DD (Studio timezone)")
+        _gp.add_argument("--refresh", action="store_true", help="Force incremental Drive sync before listing")
+        _gp.add_argument("--full", action="store_true", help="Return full gallery asset records")
 
-    # gen (Gallery & asset download)
-    p_g = sub.add_parser("gen", help="Gallery listing and Studio asset download")
+    # gen (Gallery & native output operations)
+    p_g = sub.add_parser("gen", help="Gallery listing, download, workflow extraction, favorite/delete & attribution backfill")
     g_sub = p_g.add_subparsers(dest="gen_cmd", required=True)
-    p_gg = g_sub.add_parser("gallery", help="List/search generated gallery works (compact & limited by default)")
+    p_gg = g_sub.add_parser("gallery", help="List/search generated gallery works (compact & paginated by default)")
     p_gg.add_argument("--q", dest="query")
     p_gg.add_argument("--limit", type=int, default=20, help="Max items to return (default: 20)")
+    p_gg.add_argument("--offset", type=int, default=0, help="Pagination offset (default: 0)")
     p_gg.add_argument("--source", choices=["auto", "native", "legacy"], default="auto", help="Gallery source (default: auto = Native Drive outputs with legacy fallback)")
+    p_gg.add_argument("--media-type", choices=["all", "image", "video"], default=None)
+    p_gg.add_argument("--favorite", choices=["all", "only", "unfavorited"], default=None)
+    p_gg.add_argument("--imgbed", choices=["all", "only", "not_uploaded"], default=None)
+    p_gg.add_argument("--subfolder", default=None)
+    p_gg.add_argument("--workflow-key", default=None)
+    p_gg.add_argument("--origin", default=None)
+    p_gg.add_argument("--start-date", default=None)
+    p_gg.add_argument("--end-date", default=None)
+    p_gg.add_argument("--refresh", action="store_true")
     p_gg.add_argument("--full", action="store_true", help="Return full gallery asset records")
-    p_gd = g_sub.add_parser("download", help="Download a Studio asset by ID")
+    p_gd = g_sub.add_parser("download", help="Download a Studio asset or native:<file_id> output by ID")
     p_gd.add_argument("asset_id")
     p_gd.add_argument("-o", "--out", required=True)
+    p_gwf = g_sub.add_parser("workflow", help="Extract embedded ComfyUI API / UI workflow JSON from a native:<file_id> Drive PNG")
+    p_gwf.add_argument("asset_id")
+    p_gwf.add_argument("-o", "--out", help="Write extracted workflow JSON to local file")
+    p_gfav = g_sub.add_parser("favorite", help="Favorite or unfavorite a native:<file_id> Drive output")
+    p_gfav.add_argument("asset_id")
+    p_gfav_grp = p_gfav.add_mutually_exclusive_group(required=True)
+    p_gfav_grp.add_argument("--on", dest="favorite", action="store_true")
+    p_gfav_grp.add_argument("--off", dest="favorite", action="store_false")
+    p_gdel = g_sub.add_parser("delete", help="Move a native:<file_id> Drive output to trash")
+    p_gdel.add_argument("asset_id")
+    p_gref = g_sub.add_parser("import-reference", help="Import a native:<file_id> Drive output as a Studio reference asset")
+    p_gref.add_argument("asset_id")
+    p_gbf = g_sub.add_parser("backfill", help="Backfill workflow attributions & missing covers for historical Drive PNG outputs")
+    p_gbf.add_argument("--max-scan", type=int, default=300)
+    p_gbf.add_argument("--force-rescan", action="store_true")
+    p_gbf.add_argument("--only-missing-covers", action="store_true")
+    p_gbf.add_argument("--refresh", action="store_true")
 
     # reverse (Image Prompt Reverse)
     p_rev = sub.add_parser("reverse", help="Reverse-engineer prompts/tags from an image (HF Space WD14, LLM Vision API, Colab VLM, or mock)")
     rev_sub = p_rev.add_subparsers(dest="reverse_cmd", required=True)
     p_rcat = rev_sub.add_parser("catalog", help="List available image reverse models")
     p_rcat.add_argument("--provider", choices=["hf_space", "llm_api", "colab", "mock"], default="hf_space")
+    p_rcat.add_argument("--account-id")
+    p_rcat.add_argument("--account-selection-strategy", choices=["smart", "round_robin", "max_balance", "idle_first"])
     p_rrun = rev_sub.add_parser("run", help="Run an image prompt reverse job")
     p_rrun.add_argument("--file", help="Local image file path")
-    p_rrun.add_argument("--asset-id", help="Existing Studio asset ID")
+    p_rrun.add_argument("--asset-id", help="Existing Studio asset ID or native:<file_id>")
     p_rrun.add_argument("--url", help="Remote image URL")
     p_rrun.add_argument("--provider", choices=["hf_space", "llm_api", "colab", "mock"], default="hf_space")
-    p_rrun.add_argument("--model-key", default="wd14-eva02-large-v3")
+    p_rrun.add_argument("--model-key", default=None, help="Reverse model key (auto: llm-api-vision for llm_api, wd14-eva02-large-v3 otherwise)")
     p_rrun.add_argument("--tag-model-key")
     p_rrun.add_argument("--output-style", default="danbooru_tags")
     p_rrun.add_argument("--target-mode", choices=["hf_space", "llm_api", "create_new", "reuse_instance"])
     p_rrun.add_argument("--instance-id")
     p_rrun.add_argument("--gpu")
     p_rrun.add_argument("--account-id")
+    p_rrun.add_argument("--account-selection-strategy", choices=["smart", "round_robin", "max_balance", "idle_first"])
+    p_rrun.add_argument("--llm-provider-id", help="Optional LLM vision provider ID (for provider=llm_api)")
+    p_rrun.add_argument("--llm-preset-id", help="Optional LLM reverse preset ID (for provider=llm_api)")
     p_rrun.add_argument("--lifecycle", choices=["save", "smart", "retain"], default="smart")
-    p_rrun.add_argument("--workflow-id")
+    p_rrun.add_argument("--workflow-id", help=argparse.SUPPRESS)
     p_rrun.add_argument("--extra-instruction", default="")
     p_rrun.add_argument("--wait", action="store_true")
     p_rrun.add_argument("--timeout", "--wait-seconds", dest="timeout", type=float, default=300.0)
@@ -1497,6 +2145,7 @@ def main(argv: list[str] | None = None, *, client: StudioClient | None = None) -
                 "model": _cmd_models,
                 "native": _cmd_native,
                 "native-api": _cmd_native_api,
+                "create": _cmd_create,
                 "accounts": _cmd_accounts,
                 "account": _cmd_accounts,
                 "jobs": _cmd_jobs,

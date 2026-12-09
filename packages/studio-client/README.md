@@ -30,7 +30,7 @@ ccs config set --set-base-url "https://your-studio.example.com" --set-token "you
 # 2. 验证连接
 ccs status
 
-# 3. 启动本地 stdio MCP Server（默认 generate 档位 10 工具；admin + all 为 28 工具）
+# 3. 启动本地 stdio MCP Server（默认 generate 档位 16 工具，含原生快捷创作与开机闭环；admin + all 为 33 工具）
 ccs-mcp --profile admin --toolsets all
 ```
 

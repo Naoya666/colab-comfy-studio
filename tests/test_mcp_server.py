@@ -75,25 +75,53 @@ def test_make_preview_thumbnail_downscales_and_preserves_metadata():
 async def test_mcp_profile_toolset_gating_and_annotations():
     ro_gen = create_mcp_server(profile="readonly", toolsets="generate")
     ro_tools = {t.name: t for t in await ro_gen.list_tools()}
-    assert "studio_status" in ro_tools
-    assert "gallery_search" in ro_tools
-    assert "image_reverse_catalog" in ro_tools
+    assert {
+        "studio_status",
+        "studio_accounts_list",
+        "job_list",
+        "job_status",
+        "gallery_search",
+        "asset_get",
+        "image_reverse_catalog",
+        "instance_list",
+        "native_status",
+        "native_workflows_read",
+        "native_create_schema",
+    } == set(ro_tools)
     assert "image_reverse_run" not in ro_tools
+    assert "native_start" not in ro_tools
+    assert "native_create_run" not in ro_tools
     assert "instance_manage" not in ro_tools
     assert all(t.annotations and t.annotations.readOnlyHint is True for t in ro_tools.values())
 
     gen_default = create_mcp_server(profile="generate", toolsets="generate")
     gen_tools = {t.name: t for t in await gen_default.list_tools()}
-    assert {"studio_status", "gallery_search", "asset_get", "job_cancel", "image_reverse_run"}.issubset(gen_tools)
+    assert len(gen_tools) == 16
+    assert {
+        "studio_status",
+        "gallery_search",
+        "asset_get",
+        "gallery_manage",
+        "job_cancel",
+        "image_reverse_run",
+        "native_status",
+        "native_workflows_read",
+        "native_create_schema",
+        "native_start",
+        "native_create_run",
+    }.issubset(gen_tools)
     assert "models_ingest" not in gen_tools
-    assert "native_start" not in gen_tools
+    assert "native_run" not in gen_tools
+    assert "native_workflow_manage" not in gen_tools
     assert "instance_manage" not in gen_tools
     assert gen_tools["image_reverse_run"].annotations.readOnlyHint is False
+    assert gen_tools["native_start"].annotations.readOnlyHint is False
+    assert gen_tools["native_create_run"].annotations.readOnlyHint is False
     assert gen_tools["job_cancel"].annotations.destructiveHint is True
 
     admin_all = create_mcp_server(profile="admin", toolsets="all")
     all_tools = {t.name: t for t in await admin_all.list_tools()}
-    assert len(all_tools) == 28
+    assert len(all_tools) == 33
     assert {
         "studio_status",
         "studio_accounts_list",
@@ -102,6 +130,7 @@ async def test_mcp_profile_toolset_gating_and_annotations():
         "job_cancel",
         "gallery_search",
         "asset_get",
+        "gallery_manage",
         "image_reverse_catalog",
         "image_reverse_run",
         "instance_list",
@@ -109,12 +138,16 @@ async def test_mcp_profile_toolset_gating_and_annotations():
         "native_status",
         "native_diagnose",
         "native_workflows_read",
+        "native_create_schema",
         "native_api_to_canvas",
         "native_wait",
         "native_start",
+        "native_create_run",
         "native_prep",
         "native_run",
         "native_workflow_push",
+        "native_workflow_manage",
+        "native_create_config",
         "native_control",
         "models_list",
         "models_inspect",
@@ -201,7 +234,7 @@ async def test_mcp_native_run_returns_inline_image_and_resources_prompts(monkeyp
         assert len(run_imgs) == 1
         assert run_data["outputs"][0]["thumb_width"] == 400
 
-        # MCP Resources (5 resources; retired workflow resources removed)
+        # MCP Resources (7 resources including v2 native workflows & built-in presets)
         resources = await mcp.list_resources()
         uris = {str(r.uri) for r in resources}
         assert uris == {
@@ -210,6 +243,8 @@ async def test_mcp_native_run_returns_inline_image_and_resources_prompts(monkeyp
             "studio://accounts",
             "studio://instances",
             "studio://reverse/catalog",
+            "studio://native/workflows",
+            "studio://native/presets",
         }
 
         st_res = await mcp.read_resource("studio://status")
@@ -250,3 +285,308 @@ async def test_mcp_instance_manage_stop_and_cli_arg_parser(monkeypatch, tmp_path
         assert not is_err
         assert called == ["inst-1"]
         assert data["state"] == "releasing"
+
+
+@pytest.mark.asyncio
+async def test_mcp_v2_quick_create_flow_and_inline_preview(monkeypatch, tmp_path):
+    _setup_app(monkeypatch, tmp_path)
+    png_bytes = _make_png_bytes(800, 600, (90, 180, 120))
+    ref_file = tmp_path / "ref.png"
+    ref_file.write_bytes(png_bytes)
+
+    with TestClient(app) as http_client:
+        studio = StudioClient("http://testserver", "mcp-test-tok", client=http_client)
+        captured: dict[str, Any] = {}
+
+        monkeypatch.setattr(
+            studio,
+            "native_create_schema",
+            lambda path, source="comfy", account_id=None: {
+                "runnable": True,
+                "format": "api",
+                "source": source,
+                "path": path,
+                "node_count": 5,
+                "fields": [{"key": "positive", "label": "Positive", "default": "a cat"}, {"key": "image", "kind": "image"}],
+                "available_inputs": [{"node_id": "1", "input_name": "text"} for _ in range(50)],
+                "presets": [{"id": "p1", "name": "Fast", "values": {"steps": 4}}],
+                "fixed_prompts": {"positive_prefix": "masterpiece"},
+            },
+        )
+        monkeypatch.setattr(
+            studio,
+            "native_create_upload_image",
+            lambda **kw: (captured.setdefault("upload", kw), {"name": "uploaded_ref.png", "subfolder": "", "type": "input"})[1],
+        )
+        monkeypatch.setattr(
+            studio,
+            "native_create_prepare",
+            lambda path, **kw: {"state": "ready", "models": [], "skipped": True},
+        )
+        monkeypatch.setattr(
+            studio,
+            "native_create_submit",
+            lambda path, **kw: (
+                captured.setdefault("submit", {"path": path, **kw}),
+                {"client_id": "c-1", "source": kw.get("source", "comfy"), "path": path, "items": [{"prompt_id": "qc-p-1"}]},
+            )[1],
+        )
+        monkeypatch.setattr(
+            studio,
+            "native_create_status",
+            lambda pids: {
+                "online": True,
+                "items": {
+                    "qc-p-1": {
+                        "state": "completed",
+                        "queue_position": None,
+                        "error": None,
+                        "outputs": [{"node_id": "9", "filename": "qc.png", "subfolder": "", "type": "output", "media_kind": "image"}],
+                    }
+                },
+            },
+        )
+        monkeypatch.setattr(studio, "request_bytes", lambda method, path, **kw: (png_bytes, "image/png"))
+        monkeypatch.setattr(studio, "native_create_view", lambda filename, **kw: (png_bytes, "image/png"))
+
+        # Default generate profile + generate toolset MUST be able to inspect schema and run Quick-Create!
+        mcp = create_mcp_server(client=studio, profile="generate", toolsets="generate", image_max_dim=400)
+
+        sc_data, _, sc_err = _parse_result(await mcp.call_tool("native_create_schema", {"path": "demo.json"}))
+        assert not sc_err
+        assert sc_data["runnable"] is True
+        assert sc_data["available_inputs_count"] == 50
+        assert "available_inputs" not in sc_data
+
+        run_data, run_imgs, run_err = _parse_result(
+            await mcp.call_tool(
+                "native_create_run",
+                {
+                    "path": "demo.json",
+                    "values": {"positive": "sunset castle"},
+                    "images": {"image": str(ref_file)},
+                    "prep": True,
+                    "out_dir": str(tmp_path / "out"),
+                    "return_image": "thumbnail",
+                },
+            )
+        )
+        assert not run_err
+        assert run_data["status"] == "success"
+        assert run_data["prompt_ids"] == ["qc-p-1"]
+        assert captured["submit"]["values"]["image"] == "uploaded_ref.png"
+        assert captured["submit"]["values"]["positive"] == "sunset castle"
+        assert len(run_imgs) == 1
+        assert Path(run_data["saved_paths"][0]).is_file()
+
+
+@pytest.mark.asyncio
+async def test_mcp_v2_relay_api_keys_real_backend(monkeypatch, tmp_path):
+    _setup_app(monkeypatch, tmp_path)
+    with TestClient(app) as http_client:
+        studio = StudioClient("http://testserver", "mcp-test-tok", client=http_client)
+        mcp = create_mcp_server(client=studio, profile="admin", toolsets="onboarding")
+
+        c_data, _, c_err = _parse_result(
+            await mcp.call_tool(
+                "relay_api_manage",
+                {"action": "key_create", "key_name": "st-client", "key_mode": "trusted", "auto_start": False},
+            )
+        )
+        assert not c_err
+        key_id = c_data["id"]
+        assert c_data["token"].startswith("nca_")
+        assert c_data["auto_start"] is False
+
+        u_data, _, u_err = _parse_result(
+            await mcp.call_tool("relay_api_manage", {"action": "key_update", "key_id": key_id, "auto_start": True})
+        )
+        assert not u_err
+        assert u_data["auto_start"] is True
+
+        r_data, _, r_err = _parse_result(
+            await mcp.call_tool("relay_api_manage", {"action": "key_revoke", "key_id": key_id})
+        )
+        assert not r_err
+        assert r_data.get("revoked_at")
+
+
+@pytest.mark.asyncio
+async def test_mcp_v2_gallery_pagination_filters_manage_and_workflow_extract(monkeypatch, tmp_path):
+    _setup_app(monkeypatch, tmp_path)
+    with TestClient(app) as http_client:
+        studio = StudioClient("http://testserver", "mcp-test-tok", client=http_client)
+        seen_params: dict[str, Any] = {}
+
+        def _fake_outputs(**kw):
+            seen_params.update(kw)
+            return {
+                "total": 350,
+                "has_more": True,
+                "items": [{"id": f"drv-{i}", "filename": f"img_{i}.png", "origin": "create"} for i in range(kw["offset"], kw["offset"] + 2)],
+            }
+
+        monkeypatch.setattr(studio, "native_outputs_list", _fake_outputs)
+        monkeypatch.setattr(
+            studio,
+            "native_output_workflow",
+            lambda fid: {"file_id": fid.removeprefix("native:"), "format": "api", "api_graph": {"1": {"class_type": "SaveImage", "inputs": {}}}},
+        )
+        monkeypatch.setattr(studio, "native_output_favorite", lambda fid, favorite: {"id": fid, "favorite": favorite})
+        monkeypatch.setattr(studio, "native_output_delete", lambda fid: {"id": fid, "trashed": True})
+
+        mcp_gen = create_mcp_server(client=studio, profile="generate", toolsets="generate")
+        g_data, _, g_err = _parse_result(
+            await mcp_gen.call_tool(
+                "gallery_search",
+                {"limit": 2, "offset": 250, "start_date": "2026-12-01", "end_date": "2026-12-09", "origin": "create"},
+            )
+        )
+        assert not g_err
+        assert g_data["total"] == 350
+        assert g_data["offset"] == 250
+        assert g_data["has_more"] is True
+        assert g_data["next_offset"] == 252
+        assert g_data["items"][0]["id"] == "native:drv-250"
+        assert seen_params["start_date"] == "2026-12-01"
+        assert seen_params["origin"] == "create"
+
+        # Extract workflow from native output PNG
+        wf_data, _, wf_err = _parse_result(
+            await mcp_gen.call_tool("asset_get", {"asset_id": "native:drv-250", "extract_workflow": True})
+        )
+        assert not wf_err
+        assert wf_data["api_graph"]["1"]["class_type"] == "SaveImage"
+
+        # gallery_manage favorite works in generate, delete requires admin
+        fav_data, _, fav_err = _parse_result(
+            await mcp_gen.call_tool("gallery_manage", {"action": "favorite", "asset_id": "native:drv-250", "favorite": True})
+        )
+        assert not fav_err
+        assert fav_data["favorite"] is True
+
+        del_data, _, del_err = _parse_result(
+            await mcp_gen.call_tool("gallery_manage", {"action": "delete", "asset_id": "native:drv-250"})
+        )
+        assert del_err is True
+        assert del_data["code"] == "PROFILE_FORBIDDEN"
+
+        mcp_admin = create_mcp_server(client=studio, profile="admin", toolsets="generate")
+        del_ok, _, del_ok_err = _parse_result(
+            await mcp_admin.call_tool("gallery_manage", {"action": "delete", "asset_id": "native:drv-250"})
+        )
+        assert not del_ok_err
+        assert del_ok["trashed"] is True
+
+
+@pytest.mark.asyncio
+async def test_mcp_v2_reverse_native_asset_and_llm_api_defaults_real_backend(monkeypatch, tmp_path):
+    store, _repo = _setup_app(monkeypatch, tmp_path)
+    png_bytes = _make_png_bytes(256, 256, (10, 120, 200))
+
+    from app.gpu import native_outputs
+
+    monkeypatch.setattr(
+        native_outputs,
+        "download_native_output_bytes",
+        lambda repo, owner_id, file_id, max_bytes=None: ({"id": file_id, "filename": "from_drive.png", "mime": "image/png"}, png_bytes),
+    )
+    # Create an enabled vision LLM provider in store so /api/gpu/reverse/jobs validates llm_api end-to-end!
+    prov = store.create(
+        "llm_providers",
+        "owner",
+        {
+            "name": "Test Vision",
+            "state": "enabled",
+            "supports_vision": True,
+            "model": "gpt-4o-mini",
+            "base_url": "https://api.example.com/v1",
+            "canonical_target": "https://api.example.com/v1",
+            "version": 1,
+        },
+    )
+    from app import reverse_routes
+
+    monkeypatch.setattr(reverse_routes, "launch_llm_reverse_job", lambda *a, **kw: None)
+
+    with TestClient(app) as http_client:
+        studio = StudioClient("http://testserver", "mcp-test-tok", client=http_client)
+        mcp = create_mcp_server(client=studio, profile="generate", toolsets="generate")
+
+        # Calling image_reverse_run with provider='llm_api' WITHOUT model_key must auto-select llm-api-vision
+        # and native:<file_id> must stage directly through real backend!
+        res_data, _, is_err = _parse_result(
+            await mcp.call_tool(
+                "image_reverse_run",
+                {
+                    "asset_id": "native:drive-file-99",
+                    "provider": "llm_api",
+                    "llm_provider_id": prov["id"],
+                    "wait": False,
+                },
+            )
+        )
+        assert not is_err, res_data
+        assert res_data["job"]["provider"] == "llm_api"
+        assert res_data["job"]["model_id"] == "llm-api-vision"
+        assert res_data["job"]["reverse_request"]["llm_provider_id"] == prov["id"]
+
+
+@pytest.mark.asyncio
+async def test_mcp_v2_status_native_active_false_when_terminal_and_agent_storage(monkeypatch, tmp_path):
+    _store, repo = _setup_app(monkeypatch, tmp_path)
+    # Create a completed historical native job with no active lease
+    repo.create(
+        "jobs",
+        "owner",
+        {
+            "state": "completed",
+            "job_kind": "native_comfy",
+            "snapshot": {"native_comfy": True},
+        },
+    )
+    from app.gpu import native_outputs
+
+    monkeypatch.setattr(
+        native_outputs,
+        "list_native_outputs",
+        lambda repo, owner_id, limit=200: {"items": [{"id": "file-123", "filename": "out.png"}]},
+    )
+
+    with TestClient(app) as http_client:
+        studio = StudioClient("http://testserver", "mcp-test-tok", client=http_client)
+        mcp = create_mcp_server(client=studio, profile="readonly", toolsets="generate")
+        st_data, _, st_err = _parse_result(await mcp.call_tool("studio_status", {}))
+        assert not st_err
+        assert st_data["native"]["active"] is False
+
+        # /agent/invoke storage.list_files returns native outputs prefixed with native:
+        resp = http_client.post(
+            "/api/gpu/agent/invoke",
+            headers={"Authorization": "Bearer mcp-test-tok"},
+            json={"tool": "storage.list_files", "arguments": {}},
+        )
+        assert resp.status_code == 200
+        body = resp.json()["data"]
+        assert body and body[0]["id"] == "native:file-123"
+
+
+@pytest.mark.asyncio
+async def test_mcp_v2_offline_workflows_and_presets(monkeypatch, tmp_path):
+    _setup_app(monkeypatch, tmp_path)
+    with TestClient(app) as http_client:
+        studio = StudioClient("http://testserver", "mcp-test-tok", client=http_client)
+        mcp = create_mcp_server(client=studio, profile="admin", toolsets="all")
+
+        # Built-in presets list works offline directly against real backend!
+        pr_data, _, pr_err = _parse_result(
+            await mcp.call_tool("native_workflows_read", {"action": "presets"})
+        )
+        assert not pr_err
+        assert pr_data["total"] >= 11
+        assert any(p["id"] == "illustrious-sdxl-inpaint" for p in pr_data["presets"])
+
+        # Resource studio://native/presets also works offline
+        pr_res = await mcp.read_resource("studio://native/presets")
+        pr_payload = json.loads(pr_res[0].content)
+        assert pr_payload["total"] >= 11

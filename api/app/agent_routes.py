@@ -58,7 +58,19 @@ def agent_invoke(body: dict, request: Request, st=Depends(get_store)):
             else public_job(job)
         )
     elif tool == "storage.list_files":
-        result = [public_asset(a) for a in st.list("assets", user["id"])]
+        native_items: list[dict] = []
+        try:
+            from .gpu import native_outputs
+
+            out = native_outputs.list_native_outputs(repo, user["id"], limit=200)
+            for row in out.get("items") or []:
+                if isinstance(row, dict) and row.get("id"):
+                    rid = str(row["id"])
+                    prefixed = rid if rid.startswith("native:") else f"native:{rid}"
+                    native_items.append({**row, "id": prefixed, "drive_file_id": rid, "source": "native"})
+        except APIError:
+            native_items = []
+        result = native_items if native_items else [public_asset(a) for a in st.list("assets", user["id"])]
     else:
         raise APIError("TOOL_FORBIDDEN", "工具不可用", 403)
     return ok(result, request)

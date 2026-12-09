@@ -2911,12 +2911,29 @@ async def upload_native_create_image(request: Request, user=Depends(current_user
         body = await request.json()
         if not isinstance(body, dict) or not isinstance(body.get("studio_asset_id"), str) or not body["studio_asset_id"].strip():
             raise APIError("VALIDATION_ERROR", "请提供有效的 studio_asset_id", 422)
-        asset = await asyncio.to_thread(own, repo.store, "assets", body["studio_asset_id"].strip(), user)
-        if asset.get("local_offloaded") is True:
-            raise APIError("ASSET_LOCAL_OFFLOADED", "该作品本地原图已清理，请先从图床拉回本地后再作为参考图", 409)
-        raw_bytes = await asyncio.to_thread(read_asset, asset)
-        filename = str(asset.get("filename") or "reference.png")
-        mime = str(asset.get("mime") or "image/png")
+        aid = body["studio_asset_id"].strip()
+        if aid.startswith("native:"):
+            file_id = aid.removeprefix("native:").strip()
+            if not file_id:
+                raise APIError("VALIDATION_ERROR", "请提供有效的原生作品 ID", 422)
+            from .gpu import native_outputs
+
+            item, raw_bytes = await asyncio.to_thread(
+                native_outputs.download_native_output_bytes,
+                repo,
+                user["id"],
+                file_id,
+                max_bytes=_MAX_CREATE_UPLOAD_BYTES,
+            )
+            filename = str(item.get("filename") or "reference.png")
+            mime = str(item.get("mime") or "image/png")
+        else:
+            asset = await asyncio.to_thread(own, repo.store, "assets", aid, user)
+            if asset.get("local_offloaded") is True:
+                raise APIError("ASSET_LOCAL_OFFLOADED", "该作品本地原图已清理，请先从图床拉回本地后再作为参考图", 409)
+            raw_bytes = await asyncio.to_thread(read_asset, asset)
+            filename = str(asset.get("filename") or "reference.png")
+            mime = str(asset.get("mime") or "image/png")
     else:
         form = await request.form()
         upload = form.get("file")

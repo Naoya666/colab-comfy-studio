@@ -291,7 +291,7 @@ def _require_staged(row, owner, stage_id):
 def bind_stage(session, job, stage_id):
     row = _row(session, job.owner_id, stage_id)
     _require_staged(row, job.owner_id, stage_id)
-    if asset_id := row.data.get("source_asset_id"):
+    if (asset_id := row.data.get("source_asset_id")) and not str(asset_id).startswith("native:"):
         asset = session.get(AssetRow, asset_id, with_for_update=True)
         try:
             readable = asset is not None and asset.owner_id == job.owner_id and asset_path(asset.data).is_file()
