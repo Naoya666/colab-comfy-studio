@@ -214,8 +214,12 @@ class FakeDrive:
             self.bytes = bytearray()
             return httpx.Response(200, headers={"location":"https://www.googleapis.com/upload/drive/v3/files?upload_id=session"})
         if method == "PUT":
-            for chunk in kwargs["content"]:
-                self.bytes.extend(chunk)
+            raw = kwargs["content"]
+            if isinstance(raw, (bytes, bytearray)):
+                self.bytes.extend(raw)
+            else:
+                for chunk in raw:
+                    self.bytes.extend(chunk)
             self.files["remote"]={"id":"remote","size":str(len(self.bytes)),"mimeType":"application/octet-stream", "trashed":False,
                                   "md5Checksum":hashlib.md5(self.bytes,usedforsecurity=False).hexdigest()}
             return httpx.Response(200,json=self.files["remote"])
@@ -422,6 +426,7 @@ class InterruptedDownload(httpx.SyncByteStream):
 def test_interrupted_download_checks_prefix_and_range(repo, monkeypatch, range_behavior):
     from app.gpu import model_library
 
+    monkeypatch.setenv("MODEL_LIBRARY_LOCAL_STREAM", "0")
     monkeypatch.setattr(model_library, "CHECKPOINT_BYTES", model_library.BUFFER)
     prefix = b"p" * model_library.BUFFER
     payload = prefix + DATA
@@ -464,6 +469,7 @@ def test_interrupted_download_checks_prefix_and_range(repo, monkeypatch, range_b
 
 
 def test_complete_download_reused_after_worker_killed(repo, monkeypatch):
+    monkeypatch.setenv("MODEL_LIBRARY_LOCAL_STREAM", "0")
     drive = FakeDrive()
     calls = []
     lib = ModelLibrary(repo, "owner", drive=drive, http=source_http(
@@ -489,6 +495,7 @@ def test_drive_resumes_confirmed_offset_and_dedupes_final_response(repo, monkeyp
     from app.gpu import model_library
     from app.gpu.drive import DriveStorage, _DriveTransportError
 
+    monkeypatch.setenv("MODEL_LIBRARY_LOCAL_STREAM", "0")
     monkeypatch.setattr(model_library, "UPLOAD_CHUNK", 8)
 
     class ResumingDrive(FakeDrive):

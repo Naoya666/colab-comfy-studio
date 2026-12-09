@@ -57,7 +57,7 @@ class DriveStorage:
         google: GoogleService | None = None,
         base_url: str = "https://www.googleapis.com/drive/v3",
         upload_url: str = "https://www.googleapis.com/upload/drive/v3",
-        timeout: float = 20.0,
+        timeout: float | httpx.Timeout = 20.0,
         max_retries: int = 3,
         sleeper=time.sleep,
     ):
@@ -74,7 +74,8 @@ class DriveStorage:
         if not self.store or not self.owner_id:
             raise DriveError("DriveStorage需要Repository和owner_id")
         self.account_id = self._resolve_storage_account_id(raw_account_id)
-        self.client = client or httpx.Client(timeout=httpx.Timeout(timeout), follow_redirects=False)
+        resolved_timeout = timeout if isinstance(timeout, httpx.Timeout) else httpx.Timeout(timeout)
+        self.client = client or httpx.Client(timeout=resolved_timeout, follow_redirects=False)
         self._owns_client = client is None
         self.google = google or GoogleService(store, self.owner_id, account_id=self.account_id, client=self.client)
         self._injected_google = google is not None

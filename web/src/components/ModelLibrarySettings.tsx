@@ -533,7 +533,7 @@ function ModelTransferSettingsPanel({
         </>
       ) : (
         <p className="muted small">
-          由当前服务器直接下载并上传至 Google Drive，不消耗 Colab CU；如需节省服务器流量和临时磁盘，可切换为 Colab CPU 云端下载。
+          由当前服务器按 16 MiB 分块流式直传 Google Drive，宿主机零磁盘占用且不消耗 Colab CU；如需节省服务器出口流量，可切换为 Colab CPU 云端下载。
         </p>
       )}
 

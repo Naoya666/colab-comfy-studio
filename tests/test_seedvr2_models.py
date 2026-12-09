@@ -99,7 +99,7 @@ class _FakeDrive:
             return _FakeDriveResponse(200, {"files": []})
         if method == "PUT" and "upload_id=" in url:
             fid = url.split("upload_id=", 1)[1]
-            data = b"".join(content) if content is not None else b""
+            data = bytes(content) if isinstance(content, (bytes, bytearray)) else (b"".join(content) if content is not None else b"")
             self.files[fid] = data
             return _FakeDriveResponse(200, {
                 "id": fid,

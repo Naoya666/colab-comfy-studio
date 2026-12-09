@@ -16,6 +16,8 @@ from contextlib import contextmanager
 from pathlib import Path, PurePosixPath
 from urllib.parse import quote, urlsplit
 
+import httpx
+
 from app.config import settings
 from app.filelocks import file_lock
 from app.security import decrypt_secret, encrypt_secret
@@ -23,6 +25,7 @@ from app.security import decrypt_secret, encrypt_secret
 from . import model_dependencies as deps
 from .drive import _RETRYABLE_STATUSES, DriveError, DriveStorage, _DriveSessionExpired, _DriveTransportError
 from .model_sources import (
+    SAFE_EXTENSIONS,
     SHA,
     ModelError,
     SourceHTTP,
@@ -37,12 +40,16 @@ from .model_sources import (
     relative_path,
     validate_controlled_upscale_source,
     validate_weight_file,
+    validate_weight_prefix,
 )
 
 ACTIVE = {"pending", "downloading", "verifying", "uploading"}
 BUFFER = 1024 ** 2
 CHECKPOINT_BYTES = 256 * BUFFER
 UPLOAD_CHUNK = 64 * BUFFER
+CHUNK_ALIGNMENT = 256 * 1024
+STREAM_UPLOAD_CHUNK = 16 * 1024 * 1024  # 16 MiB (64 x 256 KiB), zero-disk resumable stream chunk
+STREAM_READ_BYTES = 512 * 1024
 FIELDS = "id,name,size,mimeType,trashed,md5Checksum,sha256Checksum,appProperties"
 
 
@@ -64,8 +71,12 @@ class ModelLibrary:
     @property
     def drive(self):
         if self._drive is None:
-            self._drive = DriveStorage({"id": "model-library", "owner_id": self.owner}, self.repo,
-                                       account_id=self.storage_settings().get("account_id"))
+            self._drive = DriveStorage(
+                {"id": "model-library", "owner_id": self.owner},
+                self.repo,
+                account_id=self.storage_settings().get("account_id"),
+                timeout=httpx.Timeout(30.0, read=180.0, write=180.0),
+            )
         return self._drive
 
     @property
@@ -746,6 +757,22 @@ def max_file_bytes():
     return int(os.getenv("MODEL_LIBRARY_MAX_FILE_BYTES", str(150 * 1024**3)))
 
 
+def local_stream_enabled() -> bool:
+    raw = os.getenv("MODEL_LIBRARY_LOCAL_STREAM", "1").strip().lower()
+    return raw not in {"0", "false", "no", "off"}
+
+
+def stream_upload_chunk_size() -> int:
+    size = int(STREAM_UPLOAD_CHUNK)
+    if size <= 0 or size % CHUNK_ALIGNMENT != 0:
+        raise ValueError("STREAM_UPLOAD_CHUNK must be a positive multiple of 256 KiB")
+    return size
+
+
+class _UpstreamInterrupted(ModelError):
+    """Transient upstream truncation or network drop eligible for in-stream Range resume."""
+
+
 def transfer_directory(task_id):
     scratch = Path(os.getenv("MODEL_LIBRARY_SCRATCH", str(settings.data_dir / "model-scratch")))
     return scratch / ("transfer-" + hashlib.sha256(task_id.encode()).hexdigest())
@@ -844,6 +871,52 @@ class ModelTransfer:
         if written != total:
             raise ModelError("Drive 文件读取不完整，请重试")
         return meta, (sha, md5, written)
+
+    def read_drive_stream(self):
+        meta = self.lib.metadata(self.model["drive_file_id"])
+        total = int(meta["size"])
+        if total > max_file_bytes():
+            raise ModelError("模型文件超过管理员设置的单文件大小限制")
+        token = self.lib.drive.google.access_token("drive")
+        from .runtime_worker import DriveCache
+        cache = DriveCache(token, self.lib.drive.model_cache()["folder_id"])
+        written = 0
+        sha, md5 = hashlib.sha256(), hashlib.md5(usedforsecurity=False)
+        prefix = bytearray()
+        prefix_checked = False
+        with cache._open("GET", f"https://www.googleapis.com/drive/v3/files/{quote(meta['id'])}?alt=media") as response:
+            for block in iter(lambda: response.read(BUFFER), b""):
+                written += len(block)
+                if written > total:
+                    raise ModelError("Drive 文件大小变化，请重试")
+                if not prefix_checked:
+                    need = 64 - len(prefix)
+                    prefix.extend(block[:need])
+                    if len(prefix) >= 64:
+                        validate_weight_prefix(
+                            bytes(prefix),
+                            self.model["filename"],
+                            total,
+                            model_type=self.model.get("model_type"),
+                        )
+                        prefix_checked = True
+                sha.update(block)
+                md5.update(block)
+                self.progress("verifying", written, total)
+        if written != total:
+            raise ModelError("Drive 文件读取不完整，请重试")
+        if not prefix_checked:
+            validate_weight_prefix(
+                bytes(prefix),
+                self.model["filename"],
+                total,
+                model_type=self.model.get("model_type"),
+            )
+        return meta, (sha, md5, written)
+
+    def _use_zero_disk_stream(self) -> bool:
+        ext = PurePosixPath(self.model["filename"]).suffix.lower()
+        return local_stream_enabled() and ext in SAFE_EXTENSIONS
 
     def ensure_space(self, path, size):
         if size > max_file_bytes():
@@ -1057,6 +1130,567 @@ class ModelTransfer:
             raise ModelError("Drive 已存在的上传对象大小或校验值不匹配")
         return entry
 
+    def find_uploaded_by_sha(self, drive, parent, sha, expected_size=None):
+        query = f"'{drive._q(parent)}' in parents and trashed = false and name = '{sha}'"
+        params = {"q": query, "fields": f"nextPageToken,files({FIELDS})"}
+        while True:
+            response = drive._request("GET", drive.base_url + "/files", params=params)
+            data = drive._ensure_ok(response, "模型去重查询")
+            for entry in data.get("files") or []:
+                if entry.get("trashed"):
+                    continue
+                remote_sha = (entry.get("sha256Checksum") or "").lower()
+                remote_md5 = entry.get("md5Checksum")
+                try:
+                    remote_size = int(entry.get("size") or 0)
+                except (TypeError, ValueError):
+                    continue
+                if (
+                    remote_sha == sha
+                    and remote_md5
+                    and remote_size > 0
+                    and (expected_size is None or remote_size == expected_size)
+                ):
+                    return entry
+            if not data.get("nextPageToken"):
+                return None
+            params["pageToken"] = data["nextPageToken"]
+
+    @staticmethod
+    def _abort_drive_session(drive, upload_url: str | None) -> None:
+        if not upload_url:
+            return
+        try:
+            drive._request("DELETE", upload_url, retryable=False)
+        except Exception:
+            pass
+
+    @staticmethod
+    def _trash_drive_file(drive, file_id: str | None) -> None:
+        if not file_id:
+            return
+        try:
+            drive._request(
+                "PATCH",
+                drive.base_url + "/files/" + quote(file_id, safe=""),
+                json_body={"trashed": True},
+                retryable=False,
+            )
+        except Exception:
+            pass
+
+    @staticmethod
+    def _parse_308_offset(response, prev_offset: int, max_end: int) -> int:
+        value = response.headers.get("Range")
+        match = re.fullmatch(r"bytes=0-(\d+)", value or "", re.IGNORECASE)
+        if value and not match:
+            raise ModelError("Drive 返回的上传范围无效")
+        offset = int(match.group(1)) + 1 if match else 0
+        if not prev_offset <= offset <= max_end:
+            raise ModelError("Drive 返回的模型上传偏移无效")
+        return offset
+
+    @staticmethod
+    def _stream_query_drive_offset(drive, upload_url: str, total_size: int | None, mime: str) -> tuple[int, dict | None]:
+        cr = f"bytes */{total_size}" if total_size is not None else "bytes */*"
+        response = drive._request(
+            "PUT",
+            upload_url,
+            content=b"",
+            retryable=False,
+            headers={"Content-Type": mime, "Content-Length": "0", "Content-Range": cr},
+        )
+        if response.status_code in {200, 201}:
+            row = drive._ensure_ok(response, "模型上传状态确认")
+            size = int(row.get("size") or total_size or 0)
+            return size, row
+        if response.status_code in {404, 410}:
+            raise _DriveSessionExpired("Drive 模型上传会话已过期")
+        if response.status_code != 308:
+            raise ModelError(f"Drive 断点偏移查询失败（HTTP {response.status_code}）")
+        value = response.headers.get("Range")
+        match = re.fullmatch(r"bytes=0-(\d+)", value or "", re.IGNORECASE)
+        if value and not match:
+            raise ModelError("Drive 返回的上传范围无效")
+        offset = int(match.group(1)) + 1 if match else 0
+        if offset < 0 or (total_size is not None and offset > total_size):
+            raise ModelError("Drive 返回的模型上传偏移无效")
+        return offset, None
+
+    def _start_stream_upload_session(
+        self,
+        drive,
+        *,
+        total_size: int | None,
+        target_sha: str | None,
+        mime: str,
+    ) -> tuple[str, str, str | None, bool]:
+        root = drive.model_cache()["folder_id"]
+        by_sha = drive._cached_folder("by-sha256", "by-sha256", root) if hasattr(drive, "_cached_folder") else drive._folder("by-sha256", root)
+        if target_sha:
+            parent = (
+                drive._cached_folder(f"by-sha256/{target_sha[:2]}", target_sha[:2], by_sha)
+                if hasattr(drive, "_cached_folder")
+                else drive._folder(target_sha[:2], by_sha)
+            )
+            staging_parent = None
+            name = target_sha
+            app_props = {"sha256": target_sha}
+            if total_size is not None:
+                app_props["size"] = str(total_size)
+            had_size = total_size is not None
+        else:
+            parent = (
+                drive._cached_folder("streaming-staging", "streaming-staging", root)
+                if hasattr(drive, "_cached_folder")
+                else drive._folder("streaming-staging", root)
+            )
+            staging_parent = parent
+            name = f"pending-{self.task['id']}"
+            app_props = {"streaming_task_id": str(self.task["id"])}
+            had_size = False
+
+        response = drive._request("GET", drive.base_url + "/files/generateIds", params={"count": 1})
+        ids = drive._ensure_ok(response, "模型上传文件 ID 分配").get("ids") or []
+        if len(ids) != 1 or not re.fullmatch(r"[A-Za-z0-9_-]+", ids[0]):
+            raise ModelError("Drive 未返回有效的上传文件 ID")
+        file_id = ids[0]
+
+        headers = {"X-Upload-Content-Type": mime}
+        if total_size is not None:
+            headers["X-Upload-Content-Length"] = str(total_size)
+        response = drive._request(
+            "POST",
+            drive.upload_url + "/files",
+            params={"uploadType": "resumable", "fields": FIELDS},
+            json_body={"id": file_id, "name": name, "parents": [parent], "appProperties": app_props},
+            headers=headers,
+        )
+        location = response.headers.get("location") or ""
+        if response.status_code not in {200, 201} or not DriveStorage._controlled_upload_location(location):
+            raise ModelError(f"Drive 模型上传会话创建失败（HTTP {response.status_code}）")
+        return location, file_id, staging_parent, had_size
+
+    def _stream_put_chunk(
+        self,
+        drive,
+        upload_url: str,
+        block: bytes,
+        *,
+        offset: int,
+        total_size: int | None,
+        is_final: bool,
+        mime: str,
+    ) -> tuple[int, int, dict | None]:
+        initial_offset = offset
+        sent_in_block = 0
+        stalled = 0
+        max_attempts = 4
+        for attempt in range(max_attempts):
+            remaining = block[sent_in_block:]
+            if not remaining:
+                return offset, sent_in_block, None
+            if not is_final and len(remaining) % CHUNK_ALIGNMENT != 0:
+                return offset, sent_in_block, None
+            end = offset + len(remaining) - 1
+            cr_total = str(offset + len(remaining)) if is_final else (str(total_size) if total_size is not None else "*")
+            headers = {
+                "Content-Type": mime,
+                "Content-Length": str(len(remaining)),
+                "Content-Range": f"bytes {offset}-{end}/{cr_total}",
+            }
+            try:
+                response = drive._request("PUT", upload_url, content=remaining, retryable=False, headers=headers)
+            except _DriveTransportError:
+                response = None
+
+            if response is not None and response.status_code in {200, 201}:
+                row = drive._ensure_ok(response, "模型上传")
+                return initial_offset + len(block), len(block), row
+
+            if response is not None and response.status_code in {404, 410}:
+                raise _DriveSessionExpired("Drive 模型上传会话已过期")
+
+            if response is not None and response.status_code == 308:
+                new_offset = self._parse_308_offset(response, offset, end + 1)
+                advanced = new_offset - offset
+                sent_in_block += advanced
+                offset = new_offset
+                if sent_in_block == len(block):
+                    if is_final:
+                        _, row = self._stream_query_drive_offset(drive, upload_url, offset, mime)
+                        if row is not None:
+                            return offset, len(block), row
+                        raise ModelError("Drive 最终分片未确认完成，请重试")
+                    return offset, sent_in_block, None
+                if not is_final and advanced > 0:
+                    return offset, sent_in_block, None
+                stalled = stalled + 1 if advanced == 0 else 0
+                if stalled >= 3:
+                    raise ModelError("Drive 模型流式上传未继续推进，请重试")
+                self.sleep(min(2**attempt, 4))
+                continue
+
+            if response is None or response.status_code in _RETRYABLE_STATUSES:
+                if attempt + 1 >= max_attempts:
+                    raise ModelError(
+                        f"Drive 分块上传失败（HTTP {response.status_code}）"
+                        if response is not None
+                        else "Drive 分块上传网络中断，请重试"
+                    )
+                self.sleep(min(2**attempt, 4))
+                q_total = (offset + len(remaining)) if is_final else total_size
+                confirmed, row = self._stream_query_drive_offset(drive, upload_url, q_total, mime)
+                if row is not None:
+                    return initial_offset + len(block), len(block), row
+                if not offset <= confirmed <= offset + len(remaining):
+                    raise ModelError("Drive 返回的模型上传偏移无效")
+                advanced = confirmed - offset
+                sent_in_block += advanced
+                offset = confirmed
+                if sent_in_block == len(block):
+                    return offset, sent_in_block, None
+                if not is_final and advanced > 0:
+                    return offset, sent_in_block, None
+                continue
+
+            raise ModelError(f"Drive 分块上传失败（HTTP {response.status_code}）")
+        raise ModelError("Drive 分块上传重试次数耗尽，请稍后重试")
+
+    @staticmethod
+    def _is_retryable_upstream_error(exc: Exception) -> bool:
+        if isinstance(exc, (_UpstreamInterrupted, httpx.HTTPError)):
+            return True
+        if isinstance(exc, ModelError):
+            msg = str(exc)
+            return (
+                "来源网络连接中断" in msg
+                or "来源限流" in msg
+                or any(f"HTTP {code}" in msg for code in (429, 500, 502, 503, 504))
+            )
+        return False
+
+    def stream_to_drive(self, *, expected_sha: str | None = None) -> tuple[dict, str, str, int, bool]:
+        """Stream model directly from upstream to Google Drive in 16 MiB (256 KiB aligned) chunks.
+
+        Zero host disk space is used: SHA-256, MD5, and weight prefix validation are computed
+        in-stream while writing chunks directly to Drive's resumable upload endpoint.
+        """
+        drive = self.lib.drive
+        chunk_size = stream_upload_chunk_size()
+        mime = "application/octet-stream"
+        expected_sha = expected_sha.lower() if expected_sha else None
+        expected_size = self.model.get("expected_size")
+        if expected_size is not None and expected_size > max_file_bytes():
+            raise ModelError("模型文件超过管理员设置的单文件大小限制")
+
+        root = drive.model_cache()["folder_id"]
+        by_sha = drive._cached_folder("by-sha256", "by-sha256", root) if hasattr(drive, "_cached_folder") else drive._folder("by-sha256", root)
+
+        if expected_sha:
+            parent_known = (
+                drive._cached_folder(f"by-sha256/{expected_sha[:2]}", expected_sha[:2], by_sha)
+                if hasattr(drive, "_cached_folder")
+                else drive._folder(expected_sha[:2], by_sha)
+            )
+            existing = self.find_uploaded_by_sha(drive, parent_known, expected_sha, expected_size)
+            if existing:
+                return existing, expected_sha, existing["md5Checksum"], int(existing["size"]), False
+
+        sha = hashlib.sha256()
+        md5 = hashlib.md5(usedforsecurity=False)
+        uploaded_offset = 0
+        total_bytes: int | None = expected_size
+        etag: str | None = None
+        resource: str | None = None
+        prefix_checked = False
+        prefix_buf = bytearray()
+
+        upload_url: str | None = None
+        staging_parent: str | None = None
+        session_had_size = False
+        drive_row: dict | None = None
+        final_size = 0
+        sha_hex = ""
+        md5_hex = ""
+
+        def abort_active_session() -> None:
+            nonlocal upload_url
+            if upload_url:
+                self._abort_drive_session(drive, upload_url)
+                upload_url = None
+
+        def reset_stream_state() -> None:
+            nonlocal sha, md5, uploaded_offset, total_bytes, etag, resource
+            nonlocal prefix_checked, prefix_buf, upload_url, staging_parent, session_had_size, drive_row
+            abort_active_session()
+            staging_parent = None
+            session_had_size = False
+            drive_row = None
+            uploaded_offset = 0
+            total_bytes = expected_size
+            etag = None
+            resource = None
+            sha = hashlib.sha256()
+            md5 = hashlib.md5(usedforsecurity=False)
+            prefix_checked = False
+            prefix_buf = bytearray()
+
+        pinned_upstream = bool(
+            self.model.get("source") in {"huggingface", "civitai"}
+            and self.model.get("source_identity")
+            and expected_sha
+        )
+
+        max_attempts = 5
+        for attempt in range(max_attempts):
+            use_range = uploaded_offset > 0
+            if use_range and not (etag or pinned_upstream):
+                reset_stream_state()
+                use_range = False
+
+            self.progress("downloading", uploaded_offset, total_bytes, force=(attempt == 0))
+            try:
+                with self.lib.http.stream(
+                    self.model["download_url"],
+                    offset=uploaded_offset if use_range else 0,
+                    validator=etag if use_range else None,
+                ) as response:
+                    if response.headers.get("content-encoding", "identity").lower() != "identity":
+                        raise ModelError("下载来源返回了压缩传输，无法验证文件字节范围")
+
+                    if use_range:
+                        matched_range = False
+                        if response.status_code == 206:
+                            match = re.fullmatch(r"bytes (\d+)-(\d+)/(\d+)", response.headers.get("content-range", ""))
+                            cl = response.headers.get("content-length")
+                            if match:
+                                start, end, range_total = map(int, match.groups())
+                                if (
+                                    start == uploaded_offset
+                                    and end == range_total - 1
+                                    and start < range_total
+                                    and total_bytes in {None, range_total}
+                                    and expected_size in {None, range_total}
+                                    and (not cl or cl == str(range_total - start))
+                                    and (
+                                        not etag
+                                        or (
+                                            self.response_etag(response) == etag
+                                            and response.extensions.get("studio_source_resource") == resource
+                                        )
+                                    )
+                                ):
+                                    if range_total > max_file_bytes():
+                                        raise ModelError("模型文件超过管理员设置的单文件大小限制")
+                                    total_bytes = range_total
+                                    matched_range = True
+                        if not matched_range:
+                            reset_stream_state()
+                            if response.status_code != 200:
+                                if attempt + 1 >= max_attempts:
+                                    raise ModelError("下载来源未返回匹配的 HTTP Range，请重试")
+                                self.sleep(min(2**attempt, 4))
+                                continue
+                            cl = response.headers.get("content-length")
+                            if cl and cl.isdecimal():
+                                cl_val = int(cl)
+                                if expected_size is not None and cl_val != expected_size:
+                                    raise ModelError("来源声明的文件大小与预期不匹配")
+                                if cl_val > max_file_bytes():
+                                    raise ModelError("模型文件超过管理员设置的单文件大小限制")
+                                total_bytes = cl_val
+                            etag = self.response_etag(response)
+                            resource = response.extensions.get("studio_source_resource")
+                    else:
+                        cl = response.headers.get("content-length")
+                        if cl and cl.isdecimal():
+                            cl_val = int(cl)
+                            if expected_size is not None and cl_val != expected_size:
+                                raise ModelError("来源声明的文件大小与预期不匹配")
+                            if cl_val > max_file_bytes():
+                                raise ModelError("模型文件超过管理员设置的单文件大小限制")
+                            total_bytes = cl_val
+                        etag = self.response_etag(response)
+                        resource = response.extensions.get("studio_source_resource")
+
+                    buf = bytearray()
+                    read_size = min(STREAM_READ_BYTES, chunk_size)
+                    for piece in response.iter_bytes(read_size):
+                        if not piece:
+                            continue
+                        pending_total = uploaded_offset + len(buf) + len(piece)
+                        if pending_total > max_file_bytes() or (total_bytes is not None and pending_total > total_bytes):
+                            abort_active_session()
+                            raise ModelError("下载文件大小超过预期或限制")
+
+                        if not prefix_checked:
+                            need = 64 - len(prefix_buf)
+                            prefix_buf.extend(piece[:need])
+                            if len(prefix_buf) >= 64:
+                                validate_weight_prefix(
+                                    bytes(prefix_buf),
+                                    self.model["filename"],
+                                    total_bytes,
+                                    model_type=self.model.get("model_type"),
+                                )
+                                prefix_checked = True
+
+                        buf.extend(piece)
+                        # Strictly > chunk_size holds the final 1..chunk_size tail until EOF so
+                        # we validate SHA-256 and size before committing the file in Google Drive.
+                        while len(buf) > chunk_size:
+                            if upload_url is None:
+                                upload_url, _fid, staging_parent, session_had_size = self._start_stream_upload_session(
+                                    drive,
+                                    total_size=total_bytes,
+                                    target_sha=expected_sha,
+                                    mime=mime,
+                                )
+                            block = bytes(buf[:chunk_size])
+                            del buf[:chunk_size]
+                            new_offset, committed, maybe_row = self._stream_put_chunk(
+                                drive,
+                                upload_url,
+                                block,
+                                offset=uploaded_offset,
+                                total_size=total_bytes,
+                                is_final=False,
+                                mime=mime,
+                            )
+                            if committed > 0:
+                                sha.update(block[:committed])
+                                md5.update(block[:committed])
+                            if committed < len(block):
+                                buf[:0] = block[committed:]
+                            uploaded_offset = new_offset
+                            if maybe_row is not None:
+                                drive_row = maybe_row
+                            self.progress("downloading", uploaded_offset, total_bytes)
+
+                        self.progress("downloading", uploaded_offset + len(buf), total_bytes)
+
+                    final_size = uploaded_offset + len(buf)
+                    if not final_size or (total_bytes is not None and final_size != total_bytes):
+                        raise _UpstreamInterrupted("下载中断或文件不完整，请重试")
+
+                    if not prefix_checked:
+                        validate_weight_prefix(
+                            bytes(prefix_buf),
+                            self.model["filename"],
+                            final_size,
+                            model_type=self.model.get("model_type"),
+                        )
+                        prefix_checked = True
+
+                    final_sha = sha.copy()
+                    final_md5 = md5.copy()
+                    if buf:
+                        final_sha.update(buf)
+                        final_md5.update(buf)
+                    sha_hex = final_sha.hexdigest()
+                    md5_hex = final_md5.hexdigest()
+
+                    if (expected_sha and sha_hex != expected_sha) or (expected_size is not None and final_size != expected_size):
+                        abort_active_session()
+                        if drive_row and drive_row.get("id"):
+                            self._trash_drive_file(drive, drive_row["id"])
+                        raise ModelError("模型 SHA-256 或文件大小不匹配，未提交 ready；请核对来源和预期值")
+
+                    if upload_url is None:
+                        target_parent = (
+                            drive._cached_folder(f"by-sha256/{sha_hex[:2]}", sha_hex[:2], by_sha)
+                            if hasattr(drive, "_cached_folder")
+                            else drive._folder(sha_hex[:2], by_sha)
+                        )
+                        existing = self.find_uploaded(drive, target_parent, sha_hex, md5_hex, final_size)
+                        if existing:
+                            return existing, sha_hex, md5_hex, final_size, False
+                        upload_url, _fid, staging_parent, session_had_size = self._start_stream_upload_session(
+                            drive,
+                            total_size=final_size,
+                            target_sha=sha_hex,
+                            mime=mime,
+                        )
+
+                    if buf:
+                        self.progress("uploading", uploaded_offset, final_size, force=True)
+                        new_offset, _committed, drive_row = self._stream_put_chunk(
+                            drive,
+                            upload_url,
+                            bytes(buf),
+                            offset=uploaded_offset,
+                            total_size=final_size,
+                            is_final=True,
+                            mime=mime,
+                        )
+                        uploaded_offset = new_offset
+                    elif drive_row is None:
+                        self.progress("uploading", uploaded_offset, final_size, force=True)
+                        _, drive_row = self._stream_query_drive_offset(drive, upload_url, final_size, mime)
+                        if drive_row is None:
+                            raise ModelError("Drive 尚未确认模型已完整上传，请重试")
+
+                    sha = final_sha
+                    md5 = final_md5
+                break
+            except _DriveSessionExpired:
+                reset_stream_state()
+                if attempt + 1 >= max_attempts:
+                    raise ModelError("Drive 上传会话反复失效，请稍后重试")
+                self.sleep(min(2**attempt, 4))
+            except TransferPaused:
+                abort_active_session()
+                raise
+            except Exception as exc:
+                if self._is_retryable_upstream_error(exc) and attempt + 1 < max_attempts:
+                    self.sleep(min(2**attempt, 8))
+                    continue
+                abort_active_session()
+                if isinstance(exc, ModelError):
+                    raise
+                if isinstance(exc, httpx.HTTPError):
+                    raise ModelError("来源网络连接中断，请重试；不会记录可能含凭据的响应内容") from None
+                raise
+
+        if not drive_row or not drive_row.get("id"):
+            raise ModelError("Drive 尚未确认模型已完整上传，请重试")
+
+        newly_uploaded = True
+        if staging_parent is not None:
+            target_parent = (
+                drive._cached_folder(f"by-sha256/{sha_hex[:2]}", sha_hex[:2], by_sha)
+                if hasattr(drive, "_cached_folder")
+                else drive._folder(sha_hex[:2], by_sha)
+            )
+            existing = self.find_uploaded(drive, target_parent, sha_hex, md5_hex, final_size)
+            if existing and existing.get("id") != drive_row.get("id"):
+                self._trash_drive_file(drive, drive_row["id"])
+                drive_row = existing
+                newly_uploaded = False
+            else:
+                patch_resp = drive._request(
+                    "PATCH",
+                    drive.base_url + "/files/" + quote(drive_row["id"], safe=""),
+                    params={"addParents": target_parent, "removeParents": staging_parent, "fields": FIELDS},
+                    json_body={"name": sha_hex, "appProperties": {"sha256": sha_hex, "size": str(final_size)}},
+                )
+                drive_row = drive._ensure_ok(patch_resp, "模型文件归档")
+        elif not session_had_size:
+            try:
+                patch_resp = drive._request(
+                    "PATCH",
+                    drive.base_url + "/files/" + quote(drive_row["id"], safe=""),
+                    params={"fields": FIELDS},
+                    json_body={"appProperties": {"sha256": sha_hex, "size": str(final_size)}},
+                )
+                if 200 <= patch_resp.status_code < 300:
+                    drive_row = drive._ensure_ok(patch_resp, "模型元数据更新")
+            except Exception:
+                pass
+
+        return drive_row, sha_hex, md5_hex, final_size, newly_uploaded
+
     def upload(self, path, sha, md5, size):
         drive = self.lib.drive
         root = drive.model_cache()["folder_id"]
@@ -1166,7 +1800,6 @@ class ModelTransfer:
 
     def run(self):
         directory = transfer_directory(self.task["id"])
-        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         path = directory / "weight.partial"
         self.task_update(attempt=self.task.get("attempt", 0) + 1)
         try:
@@ -1236,13 +1869,34 @@ class ModelTransfer:
                     poll_interval=self.poll_interval,
                 )
                 return
+            use_stream_verify = False
             if imported:
-                drive_result = self.read_drive(path)
-                if isinstance(drive_result, tuple) and len(drive_result) == 2:
-                    meta, verified = drive_result
+                use_stream_verify = (
+                    self._use_zero_disk_stream()
+                    and type(self).read_drive is _DEFAULT_READ_DRIVE
+                    and type(self).hash_file is _DEFAULT_HASH_FILE
+                )
+                if use_stream_verify:
+                    meta, verified = self.read_drive_stream()
                 else:
-                    meta, verified = drive_result, None
+                    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+                    drive_result = self.read_drive(path)
+                    if isinstance(drive_result, tuple) and len(drive_result) == 2:
+                        meta, verified = drive_result
+                    else:
+                        meta, verified = drive_result, None
+            elif self._use_zero_disk_stream():
+                meta, sha, md5, size, newly_uploaded = self.stream_to_drive(expected_sha=expected)
+                self.progress("verifying", size, size, force=True)
+                remote = self.lib.metadata(meta["id"])
+                if not self.matches(remote, sha, md5, size):
+                    if newly_uploaded:
+                        self._trash_drive_file(self.lib.drive, meta["id"])
+                    raise ModelError("Drive 最终完整性检查失败，未提交 ready")
+                self.finish(meta["id"], sha, size, md5, True, source_verified=True)
+                return
             else:
+                directory.mkdir(mode=0o700, parents=True, exist_ok=True)
                 meta = None
                 verified = self.download(path)
             self.progress("verifying", force=True)
@@ -1255,12 +1909,13 @@ class ModelTransfer:
                 path.unlink(missing_ok=True)
                 path.with_suffix(".json").unlink(missing_ok=True)
                 raise ModelError("模型 SHA-256 或文件大小不匹配，未提交 ready；请核对来源和预期值")
-            try:
-                validate_weight_file(path, self.model["filename"], size, model_type=self.model.get("model_type"))
-            except ModelError:
-                path.unlink(missing_ok=True)
-                path.with_suffix(".json").unlink(missing_ok=True)
-                raise
+            if not use_stream_verify:
+                try:
+                    validate_weight_file(path, self.model["filename"], size, model_type=self.model.get("model_type"))
+                except ModelError:
+                    path.unlink(missing_ok=True)
+                    path.with_suffix(".json").unlink(missing_ok=True)
+                    raise
             if imported and meta.get("md5Checksum") and md5 != meta["md5Checksum"]:
                 raise ModelError("Drive 文件传输校验失败，请重试")
             if not imported:
@@ -1277,7 +1932,7 @@ class ModelTransfer:
         except Exception as exc:
             # Provider exception messages/responses may contain signed URLs or credentials.
             error = str(exc) if isinstance(exc, ModelError) else (
-                str(exc) if isinstance(exc, DriveError) and "HTTP " in str(exc) else "模型准备失败，请检查 Drive 授权、网络、配额和临时磁盘后重试")
+                str(exc) if isinstance(exc, DriveError) and "HTTP " in str(exc) else "模型准备失败，请检查 Drive 授权、网络、配额后重试")
             cancelled = (self.lib.repo.get("model_downloads", self.task["id"], self.lib.owner) or {}).get("cancel_requested")
             self.lib.update(self.model["id"], state="failed", error=error)
             self.lib.repo.update("model_downloads", self.task["id"], {"state": "cancelled" if cancelled else "failed", "error": error}, self.lib.owner)
@@ -1297,7 +1952,7 @@ class ModelTransfer:
 
         finally:
             current = self.lib.repo.get("model_downloads", self.task["id"], self.lib.owner) or {}
-            if current.get("state") in {"ready", "cancelled"} or not path.exists():
+            if directory.exists() and (current.get("state") in {"ready", "cancelled"} or not path.exists()):
                 shutil.rmtree(directory, ignore_errors=True)
 
     def finish(self, file_id, sha, size, md5, managed, *, source_verified=False):
@@ -1329,6 +1984,7 @@ class ModelTransfer:
 
 
 _DEFAULT_HASH_FILE = ModelTransfer.hash_file
+_DEFAULT_READ_DRIVE = ModelTransfer.read_drive
 
 
 def transfer_tick(repo, *, stopping=lambda: False):

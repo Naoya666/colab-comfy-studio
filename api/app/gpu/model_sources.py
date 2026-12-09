@@ -393,13 +393,11 @@ def _inspect_pickle_stream(stream, *, expect_magic: int | None = None, model_typ
     return globals_seen, any(mod in {"torch", "torch._utils"} for mod, _ in globals_seen)
 
 
-def validate_weight_file(path: Path, filename_value: str, size: int, *, model_type: str | None = None) -> None:
-    """Byte-only static validation preventing spoofing and unsafe pickle payloads."""
-    if size <= 0:
+def validate_weight_prefix(prefix: bytes, filename_value: str, size: int | None = None, *, model_type: str | None = None) -> None:
+    """Validate leading weight bytes without requiring the full file on disk."""
+    if size is not None and size <= 0:
         raise ModelError("模型文件为空，已拒绝导入")
     ext = PurePosixPath(filename_value).suffix.lower()
-    with path.open("rb") as stream:
-        prefix = stream.read(64)
     lower_prefix = prefix.lstrip().lower()
 
     if ext in SAFE_EXTENSIONS:
@@ -413,8 +411,28 @@ def validate_weight_file(path: Path, filename_value: str, size: int, *, model_ty
     if ext in CONTROLLED_UPSCALE_EXTENSIONS:
         if not is_allowed_controlled_pt(filename_value, model_type):
             raise ModelError("仅 upscale_models 分类允许受控导入 .pt/.pth 文件，ultralytics_bbox / ultralytics_segm 分类允许导入经安全校验的 .pt 文件")
-        if size < 16:
+        if size is not None and size < 16:
             raise ModelError("PyTorch 权重文件过小或已损坏，已拒绝导入")
+        if not prefix.startswith((b"PK\x03\x04", b"\x80\x02")):
+            raise ModelError("无效或不受支持的 PyTorch 权重文件格式（文件内容与 .pt/.pth 不匹配）")
+        return
+
+    raise ModelError("不支持的模型文件扩展名")
+
+
+def validate_weight_file(path: Path, filename_value: str, size: int, *, model_type: str | None = None) -> None:
+    """Byte-only static validation preventing spoofing and unsafe pickle payloads."""
+    if size <= 0:
+        raise ModelError("模型文件为空，已拒绝导入")
+    ext = PurePosixPath(filename_value).suffix.lower()
+    with path.open("rb") as stream:
+        prefix = stream.read(64)
+
+    validate_weight_prefix(prefix, filename_value, size, model_type=model_type)
+    if ext in SAFE_EXTENSIONS:
+        return
+
+    if ext in CONTROLLED_UPSCALE_EXTENSIONS:
         if prefix.startswith(b"PK\x03\x04"):
             try:
                 with zipfile.ZipFile(path, "r") as archive:
@@ -561,10 +579,29 @@ def parse_hf_url(url: str) -> tuple[str, str, str, str | None, bool]:
     return repo_type, repo, revision, subpath, action == "tree"
 
 
+MAX_REDIRECTS = 10
+
+
+def _is_forbidden_ip(ip_str: str) -> bool:
+    try:
+        addr = ipaddress.ip_address(ip_str.split("%", 1)[0])
+    except ValueError:
+        return True
+    return bool(
+        not addr.is_global
+        or addr.is_private
+        or addr.is_loopback
+        or addr.is_link_local
+        or addr.is_multicast
+        or addr.is_reserved
+        or addr.is_unspecified
+    )
+
+
 def public_addresses(host: str) -> list[str]:
     try:
         addresses = list(dict.fromkeys(x[4][0] for x in socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)))
-        if not addresses or any(not ipaddress.ip_address(ip).is_global or ipaddress.ip_address(ip).is_multicast or ipaddress.ip_address(ip).is_reserved for ip in addresses):
+        if not addresses or any(_is_forbidden_ip(ip) for ip in addresses):
             raise ModelError("下载地址指向内部、保留或本地网络，已拒绝")
         return addresses
     except OSError as exc:
@@ -574,7 +611,11 @@ def public_addresses(host: str) -> list[str]:
 class SourceHTTP:
     def __init__(self, tokens=None, client=None, resolver=public_addresses):
         self.tokens = tokens or {}
-        self.client = client or httpx.Client(timeout=60, follow_redirects=False, trust_env=False)
+        self.client = client or httpx.Client(
+            timeout=httpx.Timeout(30.0, read=180.0),
+            follow_redirects=False,
+            trust_env=False,
+        )
         self.resolver = resolver
 
     @contextmanager
@@ -646,7 +687,7 @@ class SourceHTTP:
         allow_statuses=None,
     ):
         initial_host = urlsplit(https_url(url, persisted=False)).hostname
-        for _ in range(6):
+        for _ in range(MAX_REDIRECTS + 1):
             parsed = urlsplit(https_url(url, persisted=False))
             host = parsed.hostname
             address = self.resolver(host)[0]
