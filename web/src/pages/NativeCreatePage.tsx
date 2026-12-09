@@ -719,6 +719,41 @@ export function NativeCreatePage({
     return parts.slice(0, 4).join(' · ');
   }, [formValues]);
 
+  const visibleOptionFields = useMemo(() => {
+    const defaultByKey = new Map<string, unknown>();
+    for (const f of schema?.fields || []) defaultByKey.set(f.key, f.default);
+    return optionFields.filter((field) => {
+      if (!field.visible_when) return true;
+      const depKey = field.visible_when.key;
+      const curVal = formValues[depKey] !== undefined ? formValues[depKey] : defaultByKey.get(depKey);
+      return curVal === field.visible_when.equals;
+    });
+  }, [optionFields, schema?.fields, formValues]);
+
+  const optionModifiedCount = useMemo(() => {
+    let count = 0;
+    for (const f of visibleOptionFields) {
+      const cur = formValues[f.key] !== undefined ? formValues[f.key] : f.default;
+      const def = f.default;
+      if (typeof cur === 'number' && typeof def === 'number') {
+        if (Math.abs(cur - def) > 1e-6) count += 1;
+      } else if (cur !== def) {
+        count += 1;
+      }
+    }
+    return count;
+  }, [visibleOptionFields, formValues]);
+
+  const resetOptionFields = useCallback(() => {
+    setFormValues((prev) => {
+      const next = { ...prev };
+      for (const f of optionFields) {
+        next[f.key] = f.default;
+      }
+      return next;
+    });
+  }, [optionFields]);
+
   // Prompt tools handlers
   const applyPromptLibraryTags = useCallback(
     (target: 'positive' | 'negative', tags: string[], mode: 'append' | 'replace') => {
@@ -2082,28 +2117,55 @@ export function NativeCreatePage({
             </Card>
           )}
 
-          {/* 6. 生成选项（视频帧数/FPS、LoRA 权重、自定义钉选节点字段） */}
-          {schema?.runnable && optionFields.length > 0 && (
-            <Card
-              icon={<SlidersHorizontal size={17} strokeWidth={1.6} aria-hidden />}
-              title="生成选项"
-              aside={
-                <button
-                  type="button"
-                  className="button ghost small"
-                  onClick={() => setCustomizerOpen(true)}
-                >
-                  管理字段
-                </button>
-              }
+          {/* 6. 生成选项（默认折叠，含视频帧数/FPS、LoRA 权重、自定义钉选节点字段） */}
+          {schema?.runnable && visibleOptionFields.length > 0 && (
+            <details
+              key={selectedRef ? `options:${selectedRef.source}:${selectedRef.path}` : 'options'}
+              className={`foldable ${styles.advanced}`}
             >
-              <NativeParamForm
-                fields={optionFields}
-                values={formValues}
-                onChange={patchFormValue}
-                disabled={loadingSchema}
-              />
-            </Card>
+              <summary>
+                <span className={styles.advTitle}>
+                  <SlidersHorizontal size={17} strokeWidth={1.6} aria-hidden />
+                  生成选项
+                  <span className="pill">{visibleOptionFields.length} 项</span>
+                </span>
+                <span className={createStyles.advPreview}>
+                  {optionModifiedCount > 0 ? `已调整 ${optionModifiedCount} 项` : '工作流默认'}
+                </span>
+              </summary>
+              <div className="foldContent">
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+                  <p className="muted small" style={{ margin: 0 }}>
+                    默认使用工作流预设值，不需要调整时保持折叠即可防误触。
+                  </p>
+                  <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                    {optionModifiedCount > 0 && (
+                      <button
+                        type="button"
+                        className="button ghost small"
+                        disabled={loadingSchema}
+                        onClick={resetOptionFields}
+                      >
+                        恢复默认
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="button secondary small"
+                      onClick={() => setCustomizerOpen(true)}
+                    >
+                      管理字段
+                    </button>
+                  </div>
+                </div>
+                <NativeParamForm
+                  fields={optionFields}
+                  values={formValues}
+                  onChange={patchFormValue}
+                  disabled={loadingSchema}
+                />
+              </div>
+            </details>
           )}
 
           {/* 7. 生成数量（对齐 main 的步进器） */}
