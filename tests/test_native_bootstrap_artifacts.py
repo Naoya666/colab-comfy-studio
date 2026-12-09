@@ -1,14 +1,13 @@
 import asyncio
 import hashlib
 import json
-from pathlib import Path
 
+from app import native_model_api
 from app.config import settings
 from app.db import Store
 from app.gpu.artifacts import LocalArtifactStore
 from app.gpu.repository import Repository
 from app.gpu.scheduler import Scheduler
-from app import native_model_api
 
 
 def test_scheduler_accepts_completed_artifact_manifest_for_native_bootstrap(tmp_path, monkeypatch):

@@ -26,14 +26,9 @@ import httpx
 from app.security import decrypt_secret
 
 from .google import GoogleService
-from .inputs import staged_input_files
 from .node_persistence import env_flag
 from .runtime_worker import (
-    COMFY_SERVICE_ROOT,
     MAX_OUTPUT_BYTES,
-    _instance_service_name,
-    _service_api_url,
-    creation_optimization_flags,
 )
 
 log = logging.getLogger("studio.mcp")

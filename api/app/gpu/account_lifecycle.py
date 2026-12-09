@@ -35,7 +35,7 @@ from .repository import (
     ModelLibraryRow,
 )
 
-_COMPUTE_BINDINGS = {"creation_api", "native_api", "model_transfer"}
+_COMPUTE_BINDINGS = {"native_api", "model_transfer"}
 _COPY_FIELDS = {"drive_account_id", "allow_allocation", "workflows"}
 
 
@@ -56,7 +56,6 @@ def _inventory(session, owner, account_id, accounts):
     bindings = []
     targets = {}
     specs = (
-        ("creation_api", "创作 API 默认算力账号", "settings", SettingRow, f"creation-api:{owner}"),
         ("native_api", "原生 ComfyUI API 默认算力账号", "settings", SettingRow, f"native-api:{owner}"),
         ("model_transfer", "模型库云端下载专用账号", "gpu_files", GpuFileRow, transfer_settings_id(owner)),
     )

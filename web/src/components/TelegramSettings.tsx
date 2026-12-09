@@ -25,12 +25,12 @@ const GROUP_META: Record<TelegramPriority, { title: string; subtitle: string; ba
   },
   P1: {
     title: 'P1 · 长耗时运维与实例生命周期',
-    subtitle: '默认勾选：原生 ComfyUI、抢卡、自动恢复、跨域转移与模型库后台传输结果。',
+    subtitle: '默认勾选：原生 ComfyUI、抢卡、自动恢复、同机重启与模型库后台传输结果。',
     badge: '默认开启',
   },
   P2: {
-    title: 'P2 · 任务产出与定时摘要',
-    subtitle: '默认不勾选：按需开启批次/创作任务结果、到期结算与每日 CU 简报。',
+    title: 'P2 · 任务结果与定时摘要',
+    subtitle: '默认不勾选：按需开启后台任务结果、实例到期结算与每日 CU 简报。',
     badge: '可选',
   },
 };
@@ -52,7 +52,6 @@ export function TelegramSettings({ canEdit, compact = false }: { canEdit: boolea
   const [threadIdText, setThreadIdText] = useState('');
   const [apiBaseUrl, setApiBaseUrl] = useState(DEFAULT_API_BASE);
   const [events, setEvents] = useState<Record<string, boolean>>({});
-  const [includeCreationApiSuccess, setIncludeCreationApiSuccess] = useState(false);
   const [expiryWarnText, setExpiryWarnText] = useState('15');
   const [dailyHourText, setDailyHourText] = useState('23');
   const [drivePctText, setDrivePctText] = useState('10');
@@ -76,7 +75,6 @@ export function TelegramSettings({ canEdit, compact = false }: { canEdit: boolea
     setThreadIdText(cfg.message_thread_id != null ? String(cfg.message_thread_id) : '');
     setApiBaseUrl(cfg.api_base_url || DEFAULT_API_BASE);
     setEvents({ ...(cfg.events || {}) });
-    setIncludeCreationApiSuccess(Boolean(cfg.include_creation_api_success));
     setExpiryWarnText(String(cfg.expiry_warn_minutes ?? 15));
     setDailyHourText(String(cfg.daily_report_hour ?? 23));
     setDrivePctText(String(cfg.drive_low_quota_percent ?? 10));
@@ -153,14 +151,13 @@ export function TelegramSettings({ canEdit, compact = false }: { canEdit: boolea
       || parsedThreadId !== (saved.message_thread_id ?? null)
       || (apiBaseUrl.trim() || DEFAULT_API_BASE) !== (saved.api_base_url || DEFAULT_API_BASE)
       || eventsChanged
-      || includeCreationApiSuccess !== Boolean(saved.include_creation_api_success)
       || parsedExpiryWarn !== saved.expiry_warn_minutes
       || parsedDailyHour !== saved.daily_report_hour
       || parsedDrivePct !== saved.drive_low_quota_percent
     );
   }, [
     saved, enabled, botTokenInput, clearToken, chatId, parsedThreadId, apiBaseUrl,
-    events, includeCreationApiSuccess, parsedExpiryWarn, parsedDailyHour, parsedDrivePct,
+    events, parsedExpiryWarn, parsedDailyHour, parsedDrivePct,
   ]);
 
   function toggleEvent(key: string) {
@@ -184,7 +181,6 @@ export function TelegramSettings({ canEdit, compact = false }: { canEdit: boolea
       next[item.key] = Boolean(item.default);
     }
     setEvents(next);
-    setIncludeCreationApiSuccess(false);
     setExpiryWarnText('15');
     setDailyHourText('23');
     setDrivePctText('10');
@@ -205,7 +201,6 @@ export function TelegramSettings({ canEdit, compact = false }: { canEdit: boolea
         message_thread_id: parsedThreadId,
         api_base_url: apiBaseUrl.trim() || DEFAULT_API_BASE,
         events,
-        include_creation_api_success: includeCreationApiSuccess,
         expiry_warn_minutes: parsedExpiryWarn,
         daily_report_hour: parsedDailyHour,
         drive_low_quota_percent: parsedDrivePct,
@@ -448,20 +443,6 @@ export function TelegramSettings({ canEdit, compact = false }: { canEdit: boolea
 
                 {priority === 'P2' && (
                   <div className={styles.tgP2Options}>
-                    <label className={styles.retryToggleRow}>
-                      <input
-                        type="checkbox"
-                        checked={includeCreationApiSuccess}
-                        disabled={!canEdit || busy || !events.single_job}
-                        onChange={(e) => {
-                          setIncludeCreationApiSuccess(e.target.checked);
-                          setStatus('');
-                        }}
-                      />
-                      <span className="small">
-                        同时推送 Creation API / 酒馆的高频成功生图（默认仅推失败以防刷屏）
-                      </span>
-                    </label>
                     <div className={styles.retryFieldsRow}>
                       <label className="field">
                         实例到期提前提醒（5 ~ 60 分钟）

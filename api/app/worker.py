@@ -2,7 +2,6 @@
 
 import argparse
 import logging
-import os
 import signal
 import time
 from concurrent.futures import ThreadPoolExecutor

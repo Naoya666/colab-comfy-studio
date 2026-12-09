@@ -1228,7 +1228,13 @@ class StudioClient:
                 files={"file": (path.name, handle, mime or "application/octet-stream")},
             )
 
+    def download_native_output_bytes(self, file_id: str) -> tuple[bytes, str]:
+        fid = file_id.removeprefix("native:").strip()
+        return self.request_bytes("GET", f"/api/gpu/native/outputs/{quote(fid, safe='')}/content")
+
     def download_asset_bytes(self, asset_id: str) -> tuple[bytes, str]:
+        if isinstance(asset_id, str) and asset_id.startswith("native:"):
+            return self.download_native_output_bytes(asset_id)
         return self.request_bytes("GET", f"/api/assets/{asset_id}/download")
 
     def download_asset(self, asset_id: str, dest_path: str | Path) -> str:
@@ -1263,7 +1269,12 @@ class StudioClient:
         return self.request_json("POST", f"/api/gpu/jobs/{job_id}/cancel")
 
     def list_leases(self) -> list[dict[str, Any]]:
-        return self.request_json("GET", "/api/gpu/leases")
+        data = self.request_json("GET", "/api/gpu/instances")
+        if isinstance(data, list):
+            return data
+        if isinstance(data, dict):
+            return list(data.get("instances") or data.get("items") or [])
+        return []
 
     def list_accounts(self) -> list[dict[str, Any]]:
         data = self.request_json("GET", "/api/gpu/accounts")
@@ -1401,11 +1412,53 @@ class StudioClient:
             saved.append({**asset, "local_path": local_path, **meta})
         return saved
 
-    def gallery(self, *, query: str | None = None) -> list[dict[str, Any]]:
+    def native_outputs_list(
+        self,
+        *,
+        query: str | None = None,
+        limit: int = 100,
+        offset: int = 0,
+        refresh: bool = False,
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {
+            "limit": max(1, min(int(limit), 200)),
+            "offset": max(0, int(offset)),
+        }
+        if query:
+            params["q"] = query
+        if refresh:
+            params["refresh"] = "true"
+        return self.request_json("GET", "/api/gpu/native/outputs", params=params)
+
+    def gallery(self, *, query: str | None = None, source: str = "auto") -> list[dict[str, Any]]:
+        mode = (source or "auto").strip().lower()
+        if mode in {"auto", "native"}:
+            try:
+                data = self.native_outputs_list(query=query, limit=200)
+                raw_items = data.get("items") if isinstance(data, dict) else None
+                if isinstance(raw_items, list) and (raw_items or mode == "native"):
+                    normalized: list[dict[str, Any]] = []
+                    for row in raw_items:
+                        if not isinstance(row, dict) or not row.get("id"):
+                            continue
+                        raw_id = str(row["id"])
+                        prefixed = raw_id if raw_id.startswith("native:") else f"native:{raw_id}"
+                        normalized.append({
+                            **row,
+                            "id": prefixed,
+                            "asset_id": prefixed,
+                            "drive_file_id": raw_id,
+                            "source": "native",
+                        })
+                    return normalized
+            except StudioClientError as exc:
+                if mode == "native" or exc.status_code not in {404, 409, 503}:
+                    raise
         params: dict[str, Any] = {}
         if query:
             params["q"] = query
-        return self.request_json("GET", "/api/gpu/gallery", params=params or None)
+        legacy = self.request_json("GET", "/api/gpu/gallery", params=params or None)
+        return legacy if isinstance(legacy, list) else []
 
     # ── Instances ────────────────────────────────────────────────────────────
 

@@ -160,12 +160,6 @@ def validate_listen_port(port, *, kind: str, store, owner: str = "owner") -> int
     bind_port = int(bind_port_raw) if bind_port_raw.isdigit() else 8788
     if port in {site_port, bind_port}:
         raise APIError("PORT_CONFLICT", f"端口 {port} 与 Studio 主服务端口冲突，请更换其他端口", 409)
-    other_setting = f"native-api:{owner}" if kind == "creation" else f"creation-api:{owner}"
-    other_label = "原生 ComfyUI API" if kind == "creation" else "创作 API"
-    other_row = store.get("settings", other_setting, owner) or {}
-    other_port = (other_row.get("policy") or {}).get("listen_port")
-    if other_port == port:
-        raise APIError("PORT_CONFLICT", f"端口 {port} 已被{other_label}使用，请分别设置不同端口", 409)
     return port
 
 

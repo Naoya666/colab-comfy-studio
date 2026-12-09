@@ -2,21 +2,18 @@
 
 from __future__ import annotations
 
-import asyncio
-import copy
 import gzip
 import io
-import json
 import logging
 import os
 import secrets
 import threading
 import time
 import uuid
-from contextlib import ExitStack, asynccontextmanager, contextmanager
+from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import APIRouter, Depends, FastAPI, Header, Request
+from fastapi import APIRouter, Depends, FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
@@ -58,7 +55,6 @@ from .recovery_routes import router as recovery_router
 from .reverse_routes import hf_settings_router as reverse_hf_settings_router
 from .reverse_routes import router as reverse_router
 from .reverse_stage import sweep_stages
-from .storage import asset_mutation_lock
 from .storage_routes import router as local_storage_router
 from .studio_sessions import (
     is_https_site,

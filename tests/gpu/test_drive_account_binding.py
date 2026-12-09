@@ -209,13 +209,12 @@ def test_account_delete_guards_drive_dependents_clears_api_defaults_and_preserve
     assert deleted.status_code == 200
     payload = deleted.json()["data"]
     assert payload["deleted"] is True
-    assert set(payload["cleared_defaults"]) == {"创作 API", "原生 ComfyUI API"}
+    assert set(payload["cleared_defaults"]) == {"原生 ComfyUI API"}
 
     retried = client.delete(f"/api/gpu/accounts/{colab_acc['account_id']}", headers={"Idempotency-Key": "del-colab-ok"})
     assert retried.status_code == 200
     assert retried.json()["data"] == payload
 
-    assert st.get("settings", "creation-api:owner-1", "owner-1")["account_id"] is None
     native_cfg = st.get("settings", "native-api:owner-1", "owner-1")
     assert native_cfg["account_id"] is None and native_cfg["auto_start"] is False
     assert st.get("settings", ccu._snapshot_key("owner-1", colab_acc["account_id"]), "owner-1") is None

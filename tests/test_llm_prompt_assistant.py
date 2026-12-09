@@ -741,9 +741,6 @@ def test_m3_llm_api_vision_reverse_all_five_styles_zero_gpu_zero_cu(llm_env, mon
                 "expected_target": vprov["canonical_target"],
                 "expected_model": vprov["model"],
             }
-            if style_name == "workflow_json":
-                body["workflow_id"] = json_wf["id"]
-                body["workflow_version"] = json_wf["workflow_version"]
 
             resp = client.post(
                 "/api/gpu/reverse/jobs",

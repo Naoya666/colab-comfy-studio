@@ -159,6 +159,14 @@ def _mark_persisted_cache_invalidated(
             log.debug("Failed invalidating persisted workspace cache id=%s", rec_id, exc_info=True)
 
 
+_OVERVIEW_GEN: dict[str, int] = {}
+_GLOBAL_OVERVIEW_GEN: list[int] = [0]
+
+
+def _overview_epoch(owner_id: str) -> tuple[int, int]:
+    return (_GLOBAL_OVERVIEW_GEN[0], _OVERVIEW_GEN.get(owner_id, 0))
+
+
 def invalidate_workspace_cache(
     owner_id: str | None = None,
     *,
@@ -167,8 +175,10 @@ def invalidate_workspace_cache(
 ) -> None:
     with _OVERVIEW_LOCK:
         if owner_id is None:
+            _GLOBAL_OVERVIEW_GEN[0] += 1
             _OVERVIEW_CACHE.clear()
         else:
+            _OVERVIEW_GEN[owner_id] = _OVERVIEW_GEN.get(owner_id, 0) + 1
             for key in [k for k in _OVERVIEW_CACHE if k[0] == owner_id]:
                 _OVERVIEW_CACHE.pop(key, None)
     with _HISTORY_CACHE_LOCK:
@@ -318,11 +328,21 @@ def _validate_workflow_relpath(raw: Any) -> str:
     if not isinstance(raw, str) or not raw.strip():
         raise APIError("WORKSPACE_INVALID_PATH", "工作流路径无效", 422)
     cleaned = raw.strip()
-    if cleaned.startswith("/") or "\\" in cleaned:
+    if (
+        cleaned.startswith("/")
+        or "\\" in cleaned
+        or ":" in cleaned
+        or any(ord(c) < 32 or ord(c) == 127 for c in cleaned)
+    ):
         raise APIError("WORKSPACE_INVALID_PATH", "工作流路径无效", 422)
     norm = posixpath.normpath(cleaned)
     parts = norm.split("/")
-    if norm in {".", ".."} or norm.startswith("../") or any(not p or p in {".", ".."} or len(p) > 200 for p in parts):
+    if (
+        len(norm) > 255
+        or norm in {".", ".."}
+        or norm.startswith("../")
+        or any(not p or p in {".", ".."} or p.startswith(".") or len(p) > 200 for p in parts)
+    ):
         raise APIError("WORKSPACE_INVALID_PATH", "工作流路径无效", 422)
     if not norm.lower().endswith(".json"):
         raise APIError("WORKSPACE_INVALID_PATH", "仅支持 .json 工作流文件", 422)
@@ -333,12 +353,18 @@ def _validate_plugin_path(raw: Any) -> str:
     if not isinstance(raw, str) or not raw.strip():
         raise APIError("WORKSPACE_INVALID_PLUGIN", "插件名称无效", 422)
     cleaned = raw.strip()
-    if cleaned.startswith("/") or "\\" in cleaned:
+    if (
+        cleaned.startswith("/")
+        or "\\" in cleaned
+        or ":" in cleaned
+        or any(ord(c) < 32 or ord(c) == 127 for c in cleaned)
+    ):
         raise APIError("WORKSPACE_INVALID_PLUGIN", "插件名称无效", 422)
     norm = posixpath.normpath(cleaned)
     parts = norm.split("/")
     if (
-        norm in {".", ".."}
+        len(norm) > 255
+        or norm in {".", ".."}
         or norm.startswith("../")
         or len(parts) > 2
         or any(not p or p in {".", ".."} or len(p) > 200 for p in parts)
@@ -418,7 +444,9 @@ def extract_workflow_dependencies(
     raw_nodes: list[tuple[str, int, Any, Any]] = []
     subgraph_ids: set[str] = set()
 
-    def _collect_graph(graph: dict[str, Any]) -> None:
+    def _collect_graph(graph: dict[str, Any], depth: int = 0) -> None:
+        if depth > 64:
+            return
         defs = graph.get("definitions")
         if isinstance(defs, dict):
             subgraphs = defs.get("subgraphs")
@@ -428,7 +456,7 @@ def extract_workflow_dependencies(
                         sg_id = sg.get("id")
                         if isinstance(sg_id, str) and sg_id:
                             subgraph_ids.add(sg_id)
-                        _collect_graph(sg)
+                        _collect_graph(sg, depth + 1)
         nodes = graph.get("nodes")
         if isinstance(nodes, list):
             for node in nodes:
@@ -641,32 +669,48 @@ class _WorkspaceDrive:
             raise APIError("WORKSPACE_FILE_TOO_LARGE", f"文件超过大小上限（{max_bytes // (1024 * 1024)} MiB）", 413)
         token = self.storage.google.access_token("drive")
         url = self.storage.base_url + f"/files/{file_id}"
-        headers = {"Authorization": "Bearer " + token, "Accept": "application/octet-stream"}
-        buf = bytearray()
-        try:
-            with self.storage.client.stream("GET", url, params={"alt": "media"}, headers=headers) as response:
-                if response.status_code < 200 or response.status_code >= 300:
-                    raise DriveError(f"Drive 文件下载失败（HTTP {response.status_code}）")
-                cl_raw = response.headers.get("content-length")
-                if cl_raw is not None:
-                    try:
-                        if int(cl_raw) > max_bytes:
-                            raise APIError("WORKSPACE_FILE_TOO_LARGE", f"文件超过大小上限（{max_bytes // (1024 * 1024)} MiB）", 413)
-                    except ValueError:
-                        pass
-                for chunk in response.iter_bytes(65536):
-                    if not chunk:
+        for attempt in range(2):
+            headers = {"Authorization": "Bearer " + token, "Accept": "application/octet-stream"}
+            buf = bytearray()
+            try:
+                with self.storage.client.stream("GET", url, params={"alt": "media"}, headers=headers) as response:
+                    if response.status_code == 401 and attempt == 0:
+                        try:
+                            refreshed = self.storage.google.access_token("drive", failed_token=token)
+                        except TypeError:
+                            refreshed = None
+                        if isinstance(refreshed, str) and refreshed and refreshed != token:
+                            token = refreshed
+                            continue
+                    if response.status_code in {429, 500, 502, 503, 504} and attempt == 0:
+                        time.sleep(0.3)
                         continue
-                    buf.extend(chunk)
-                    if len(buf) > max_bytes:
-                        raise APIError("WORKSPACE_FILE_TOO_LARGE", f"文件超过大小上限（{max_bytes // (1024 * 1024)} MiB）", 413)
-        except APIError:
-            raise
-        except DriveError:
-            raise
-        except Exception as exc:
-            raise DriveError("Drive 文件下载连接失败") from exc
-        return bytes(buf)
+                    if response.status_code < 200 or response.status_code >= 300:
+                        raise DriveError(f"Drive 文件下载失败（HTTP {response.status_code}）")
+                    cl_raw = response.headers.get("content-length")
+                    if cl_raw is not None:
+                        try:
+                            if int(cl_raw) > max_bytes:
+                                raise APIError("WORKSPACE_FILE_TOO_LARGE", f"文件超过大小上限（{max_bytes // (1024 * 1024)} MiB）", 413)
+                        except ValueError:
+                            pass
+                    for chunk in response.iter_bytes(65536):
+                        if not chunk:
+                            continue
+                        buf.extend(chunk)
+                        if len(buf) > max_bytes:
+                            raise APIError("WORKSPACE_FILE_TOO_LARGE", f"文件超过大小上限（{max_bytes // (1024 * 1024)} MiB）", 413)
+                    return bytes(buf)
+            except APIError:
+                raise
+            except DriveError:
+                raise
+            except Exception as exc:
+                if attempt == 0:
+                    time.sleep(0.3)
+                    continue
+                raise DriveError("Drive 文件下载连接失败") from exc
+        raise DriveError("Drive 文件下载失败")
 
     def download_json(self, file_id: str, *, max_bytes: int = MAX_WORKFLOW_JSON_BYTES, known_size: int | None = None) -> Any:
         raw = self.download_bytes(file_id, max_bytes=max_bytes, known_size=known_size)
@@ -1436,6 +1480,7 @@ def _scan_drive_workflows(
 
     def _inspect(pair: tuple[str, dict[str, Any]]) -> tuple[str, dict[str, Any], dict[str, Any] | None, dict[str, Any] | None]:
         from app import native_api
+
         from .model_dependencies import _is_api_prompt_graph, _is_visual_workflow
         from .workflow_lint import extract_workflow_fingerprint
 
@@ -1880,6 +1925,9 @@ def get_workspace_overview(
     )
     next_workflow_files: dict[str, dict[str, Any]] = {}
 
+    with _OVERVIEW_LOCK:
+        build_epoch = _overview_epoch(owner_id)
+
     try:
         wdrive = _WorkspaceDrive(storage, owner_id)
         payload = _build_overview_payload(
@@ -1892,17 +1940,20 @@ def get_workspace_overview(
             cached_workflow_files=cached_workflow_files,
             out_workflow_files=next_workflow_files,
         )
-        if drive is None:
-            with _OVERVIEW_LOCK:
+        still_fresh = True
+        with _OVERVIEW_LOCK:
+            still_fresh = _overview_epoch(owner_id) == build_epoch
+            if drive is None and still_fresh:
                 _OVERVIEW_CACHE[cache_key] = (time.time(), payload)
-        _save_persisted_workspace_cache(
-            repo,
-            owner_id,
-            resolved_account_id,
-            keep_history=keep,
-            overview_payload=payload,
-            workflow_files=next_workflow_files,
-        )
+        if still_fresh:
+            _save_persisted_workspace_cache(
+                repo,
+                owner_id,
+                resolved_account_id,
+                keep_history=keep,
+                overview_payload=payload,
+                workflow_files=next_workflow_files,
+            )
         enriched = native_workflow_prefs.enrich_workspace_overview(payload, repo, owner_id)
         return {
             **enriched,
@@ -3168,9 +3219,13 @@ def import_workflow_offline(
     relpath = _validate_workflow_relpath(path)
     if not isinstance(workflow, dict) or not workflow:
         raise APIError("WORKFLOW_INVALID_JSON", "请提供有效的工作流 JSON 对象", 422)
-    encoded_size = len(json.dumps(workflow, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
-    if encoded_size > MAX_WORKFLOW_JSON_BYTES:
-        raise APIError("WORKSPACE_FILE_TOO_LARGE", "工作流 JSON 超过 10 MiB 大小上限", 413)
+    try:
+        encoded_size = len(json.dumps(workflow, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8"))
+    except (TypeError, ValueError) as exc:
+        raise APIError("WORKFLOW_INVALID_JSON", "工作流 JSON 包含非法数值（如 NaN / Infinity）", 422) from exc
+    max_import_bytes = min(MAX_WORKFLOW_JSON_BYTES, 16 * 1024 * 1024)
+    if encoded_size > max_import_bytes:
+        raise APIError("WORKSPACE_FILE_TOO_LARGE", f"工作流 JSON 超过 {max_import_bytes // (1024 * 1024)} MiB 大小上限", 413)
 
     with _offline_write_guard(repo, owner_id, reason="workflows:import") as write_lease:
         storage, owns_storage, resolved_account_id, _ = _open_drive_for(repo, owner_id, drive=drive, account_id=account_id)

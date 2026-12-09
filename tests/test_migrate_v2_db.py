@@ -168,6 +168,7 @@ def test_migrate_v2_dry_run_does_not_modify_source(tmp_path: Path):
         "gpu_workflows",
         "gpu_batches",
         "gpu_presets",
+        "gpu_model_dependencies",
         "projects",
     }
     assert report["retired_settings_dropped"] == 6
@@ -191,14 +192,14 @@ def test_migrate_v2_target_cleans_and_boots_cleanly(tmp_path: Path):
     report = _run_cli("--source", str(src), "--target", str(dst))
     assert report["dry_run"] is False
     assert dst.is_file()
-    assert report["alembic_revision"] == "0014_remove_projects"
+    assert report["alembic_revision"] == "0015_v2_cleanup"
     assert report["rows_normalized"]["gpu_instances"] == 2
     assert report["rows_normalized"]["gpu_jobs"] == 1
 
     conn = sqlite3.connect(str(dst))
     try:
         tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-        for retired in ("creation_api_keys", "gpu_models", "gpu_workflows", "gpu_batches", "gpu_presets", "projects"):
+        for retired in ("creation_api_keys", "gpu_models", "gpu_workflows", "gpu_batches", "gpu_presets", "gpu_model_dependencies", "projects"):
             assert retired not in tables
         assert "gpu_instances" in tables
 
@@ -232,7 +233,7 @@ def test_migrate_v2_target_cleans_and_boots_cleanly(tmp_path: Path):
         assert "creation_key_id" not in rev_job
 
         rev = conn.execute("SELECT version_num FROM alembic_version").fetchone()[0]
-        assert rev == "0014_remove_projects"
+        assert rev == "0015_v2_cleanup"
     finally:
         conn.close()
 

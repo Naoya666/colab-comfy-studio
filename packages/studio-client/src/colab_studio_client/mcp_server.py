@@ -565,20 +565,25 @@ def create_mcp_server(
 
         @mcp.tool(
             name="gallery_search",
-            description="List or search generated works in Studio gallery by keyword.",
+            description=(
+                "List or search generated works in Studio gallery by keyword. "
+                "Defaults to Native ComfyUI Drive outputs (IDs prefixed with 'native:<file_id>' for asset_get), "
+                "falling back to legacy Studio assets when Drive is disconnected or empty."
+            ),
             annotations=_RO_LOCAL,
         )
         async def gallery_search(
             query: str | None = None,
             limit: int = 20,
             offset: int = 0,
+            source: Literal["auto", "native", "legacy"] = "auto",
         ) -> CallToolResult:
             try:
                 capped_limit = max(1, min(int(limit), 100))
                 safe_offset = max(0, int(offset))
 
                 def _work(c: StudioClient) -> dict[str, Any]:
-                    items = c.gallery(query=query)
+                    items = c.gallery(query=query, source=source)
                     all_items = items if isinstance(items, list) else []
                     total = len(all_items)
                     sliced = all_items[safe_offset : safe_offset + capped_limit]
@@ -600,8 +605,8 @@ def create_mcp_server(
         @mcp.tool(
             name="asset_get",
             description=(
-                "Fetch a Studio asset by asset_id. Returns inline ImageContent preview thumbnail (when image) "
-                "and optionally saves original bytes to out_path."
+                "Fetch a Studio asset or Native ComfyUI Drive output by asset_id (supports 'native:<drive_file_id>'). "
+                "Returns inline ImageContent preview thumbnail (when image) and optionally saves original bytes to out_path."
             ),
             annotations=_RO_LOCAL,
         )
@@ -648,7 +653,7 @@ def create_mcp_server(
             annotations=_RO_LOCAL,
         )
         async def image_reverse_catalog(
-            provider: Literal["hf_space", "colab", "mock"] = "hf_space",
+            provider: Literal["hf_space", "llm_api", "colab", "mock"] = "hf_space",
             account_id: str | None = None,
         ) -> CallToolResult:
             try:
@@ -716,7 +721,8 @@ def create_mcp_server(
             description=(
                 "Extract prompt/tags from an image (local file_path, Studio asset_id, or image url). "
                 "Defaults to free cloud Hugging Face Space WD14 tagger (provider='hf_space'); also supports "
-                "provider='colab' (VLM/WD14 on Colab GPU, can reuse warm instance) or provider='mock' for dry runs. "
+                "provider='llm_api' (configured LLM Vision API), provider='colab' (VLM/WD14 on Colab GPU, can reuse warm instance), "
+                "or provider='mock' for dry runs. "
                 "Also returns any embedded A1111/ComfyUI metadata detected during staging."
             ),
             annotations=_MUTATE_CLOUD,
@@ -727,9 +733,9 @@ def create_mcp_server(
             url: str | None = None,
             model_key: str = "wd14-eva02-large-v3",
             tag_model_key: str | None = None,
-            provider: Literal["hf_space", "colab", "mock"] = "hf_space",
+            provider: Literal["hf_space", "llm_api", "colab", "mock"] = "hf_space",
             output_style: str = "danbooru_tags",
-            target_mode: Literal["create_new", "reuse_instance", "hf_space"] | None = None,
+            target_mode: Literal["create_new", "reuse_instance", "hf_space", "llm_api"] | None = None,
             target_instance_id: str | None = None,
             gpu: str | None = None,
             account_id: str | None = None,

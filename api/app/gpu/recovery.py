@@ -43,7 +43,6 @@ from .instances import POOL_NATIVE
 from .repository import (
     GpuAccountRow,
     GpuEventRow,
-    GpuExecutionRow,
     GpuInstanceRow,
     GpuJobRow,
     GpuLeaseRow,

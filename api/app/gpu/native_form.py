@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import json
+import math
 import random
 import re
 from collections.abc import Mapping
@@ -381,10 +382,17 @@ def inspect_api_graph_form(
             "width" in inputs
             and "height" in inputs
             and isinstance(inputs.get("width"), int)
+            and not isinstance(inputs.get("width"), bool)
             and isinstance(inputs.get("height"), int)
+            and not isinstance(inputs.get("height"), bool)
         )
         if is_latent:
-            if "width" not in claimed_roles and isinstance(inputs.get("width"), int) and not _connected(inputs["width"]):
+            if (
+                "width" not in claimed_roles
+                and isinstance(inputs.get("width"), int)
+                and not isinstance(inputs.get("width"), bool)
+                and not _connected(inputs["width"])
+            ):
                 claimed_roles.add("width")
                 _add_field(
                     key="width",
@@ -400,7 +408,12 @@ def inspect_api_graph_form(
                     max_val=4096,
                     step=8,
                 )
-            if "height" not in claimed_roles and isinstance(inputs.get("height"), int) and not _connected(inputs["height"]):
+            if (
+                "height" not in claimed_roles
+                and isinstance(inputs.get("height"), int)
+                and not isinstance(inputs.get("height"), bool)
+                and not _connected(inputs["height"])
+            ):
                 claimed_roles.add("height")
                 _add_field(
                     key="height",
@@ -1070,6 +1083,58 @@ def _prune_node_and_links(patched: dict[str, dict[str, Any]], dead_nid: str) -> 
                 inputs.pop(k, None)
 
 
+def _parse_bool(raw: Any, default: bool = False) -> bool:
+    if isinstance(raw, bool):
+        return raw
+    if raw is None:
+        return default
+    if isinstance(raw, (int, float)):
+        return bool(raw)
+    if isinstance(raw, str):
+        norm = raw.strip().lower()
+        if norm in {"false", "0", "no", "off", ""}:
+            return False
+        if norm in {"true", "1", "yes", "on"}:
+            return True
+    return bool(raw)
+
+
+def _is_node_referenced(graph: Mapping[str, Any], target_nid: str, *, ignore_nids: set[str] | None = None) -> bool:
+    skip = ignore_nids or set()
+    for nid, node in graph.items():
+        if str(nid) in skip or not isinstance(node, Mapping):
+            continue
+        inputs = node.get("inputs")
+        if not isinstance(inputs, Mapping):
+            continue
+        for val in inputs.values():
+            if _connected(val) and str(val[0]) == target_nid:
+                return True
+    return False
+
+
+def _finite_float(raw: Any, fallback: float) -> float:
+    try:
+        if isinstance(raw, bool):
+            return fallback
+        val = float(raw)
+        return val if math.isfinite(val) else fallback
+    except (TypeError, ValueError, OverflowError):
+        return fallback
+
+
+def _finite_int(raw: Any, fallback: int) -> int:
+    try:
+        if isinstance(raw, bool):
+            return fallback
+        fval = float(raw)
+        if not math.isfinite(fval):
+            return fallback
+        return int(round(fval))
+    except (TypeError, ValueError, OverflowError):
+        return fallback
+
+
 def apply_form_values(
     graph: Mapping[str, Mapping[str, Any]],
     fields: list[Mapping[str, Any]],
@@ -1103,11 +1168,8 @@ def apply_form_values(
             continue
 
         if virtual == "upscale_factor":
-            base_scale = float(field.get("base_model_scale") or 1.0)
-            try:
-                factor = float(raw)
-            except (TypeError, ValueError):
-                factor = float(field.get("default") or 1.0)
+            base_scale = _finite_float(field.get("base_model_scale"), 1.0) or 1.0
+            factor = _finite_float(raw, _finite_float(field.get("default"), 1.0))
             if field.get("min") is not None:
                 factor = max(float(field["min"]), factor)
             if field.get("max") is not None:
@@ -1121,8 +1183,12 @@ def apply_form_values(
             parsed_seed: int | None = None
             if raw is not None and raw != "":
                 try:
-                    parsed_seed = int(raw)
-                except (TypeError, ValueError):
+                    if isinstance(raw, bool):
+                        parsed_seed = -1
+                    else:
+                        f_seed = float(raw)
+                        parsed_seed = int(f_seed) if math.isfinite(f_seed) else -1
+                except (TypeError, ValueError, OverflowError):
                     parsed_seed = -1
             if randomize_seed or parsed_seed is None or parsed_seed < 0:
                 parsed_seed = random.randint(0, _SAFE_SEED_MAX)
@@ -1133,10 +1199,7 @@ def apply_form_values(
             if used_seed is None:
                 used_seed = parsed_seed
         elif kind == "int":
-            try:
-                ival = int(round(float(raw)))
-            except (TypeError, ValueError):
-                ival = int(field.get("default") or 0)
+            ival = _finite_int(raw, _finite_int(field.get("default"), 0))
             if field.get("min") is not None:
                 ival = max(int(field["min"]), ival)
             if field.get("max") is not None:
@@ -1144,10 +1207,7 @@ def apply_form_values(
             inputs[iname] = ival
             resolved[key] = ival
         elif kind == "float":
-            try:
-                fval = float(raw)
-            except (TypeError, ValueError):
-                fval = float(field.get("default") or 0.0)
+            fval = _finite_float(raw, _finite_float(field.get("default"), 0.0))
             if field.get("min") is not None:
                 fval = max(float(field["min"]), fval)
             if field.get("max") is not None:
@@ -1155,7 +1215,7 @@ def apply_form_values(
             inputs[iname] = round(fval, 4)
             resolved[key] = inputs[iname]
         elif kind == "bool":
-            bval = bool(raw)
+            bval = _parse_bool(raw, default=_parse_bool(field.get("default"), False))
             inputs[iname] = bval
             resolved[key] = bval
         else:
@@ -1183,7 +1243,7 @@ def apply_form_values(
                 _rewire_node_output(patched, m_nid, [s_nid, 0])
                 patched.pop(m_nid, None)
         elif virtual == "pre_upscale_bypass":
-            enabled = bool(field.get("default", True) if raw is None else raw)
+            enabled = _parse_bool(raw, default=_parse_bool(field.get("default"), True))
             resolved[key] = enabled
             if not enabled:
                 nid = str(field.get("node_id") or "")
@@ -1194,9 +1254,9 @@ def apply_form_values(
                     node_inputs = patched[nid].get("inputs")
                     if isinstance(node_inputs, dict):
                         node_inputs["image"] = list(orig_ref)
-                if up_nid:
+                if up_nid and not _is_node_referenced(patched, up_nid, ignore_nids={up_nid}):
                     patched.pop(up_nid, None)
-                if loader_nid:
+                if loader_nid and not _is_node_referenced(patched, loader_nid, ignore_nids={loader_nid}):
                     patched.pop(loader_nid, None)
 
     for dead_img_nid in optional_empty_image_nids:

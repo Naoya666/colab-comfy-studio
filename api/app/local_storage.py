@@ -17,7 +17,7 @@ from sqlalchemy import text
 
 from .asset_routes import _asset_thumb_dir, _delete_asset, _delete_asset_thumbs
 from .batch_zip import STREAM_CHUNK_BYTES, open_zip_spool
-from .common import APIError, own
+from .common import APIError
 from .config import settings
 from .db import utc_isoformat, utcnow
 from .gpu.inputs import active_staged_input_assets

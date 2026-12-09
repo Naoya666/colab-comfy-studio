@@ -163,6 +163,7 @@ export default function App() {
   const [confirm, setConfirm] = useState<'stop' | null>(null);
   const [detail, setDetail] = useState<GpuJob | null>(null);
   const [detailId, setDetailId] = useState(initialRoute.jobId);
+  const [pendingGalleryAssetId, setPendingGalleryAssetId] = useState(initialRoute.assetId);
   const [detailError, setDetailError] = useState('');
   const [detailRefresh, setDetailRefresh] = useState(0);
   const [loginRefresh, setLoginRefresh] = useState(0);
@@ -213,6 +214,7 @@ export default function App() {
   });
 
   // Sync route state to URL hash & listen to browser back/forward
+  const activeGalleryAssetId = tab === '作品' ? (gs.nativeViewer?.id || pendingGalleryAssetId) : '';
   useEffect(() => {
     if (typeof window === 'undefined') return;
     const nextHash = formatHashRoute({
@@ -221,14 +223,14 @@ export default function App() {
       computeSubTab,
       settingsSection,
       jobId: tab === '任务' ? detailId : '',
-      assetId: '',
+      assetId: activeGalleryAssetId,
     });
     if (lastRouteHash.current === nextHash) return;
     lastRouteHash.current = nextHash;
     if (window.location.hash !== nextHash) {
       window.history.pushState(null, '', nextHash);
     }
-  }, [tab, assetsSubTab, computeSubTab, settingsSection, detailId]);
+  }, [tab, assetsSubTab, computeSubTab, settingsSection, detailId, activeGalleryAssetId]);
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
@@ -240,7 +242,8 @@ export default function App() {
       setComputeSubTab(parsed.computeSubTab);
       setSettingsSection(parsed.settingsSection);
       setDetailId(parsed.jobId);
-      gs.closeViewers();
+      setPendingGalleryAssetId(parsed.assetId);
+      if (!parsed.assetId) gs.closeViewers();
     };
     window.addEventListener('hashchange', onHashChange);
     return () => window.removeEventListener('hashchange', onHashChange);
@@ -755,6 +758,7 @@ export default function App() {
           {tab === '创作' && (
             <NativeCreatePage
               desktop={desktop}
+              adminRole={adminRole}
               realEnabled={realEnabled}
               provider={activeProvider}
               accounts={accounts}
@@ -838,6 +842,8 @@ export default function App() {
             <div className={styles.detailWorkspace} data-gallery>
               <NativeGalleryPanel
                 inspectedId={desktop ? gs.nativeViewer?.id || '' : undefined}
+                initialAssetId={pendingGalleryAssetId}
+                onInitialAssetConsumed={() => setPendingGalleryAssetId('')}
                 refreshToken={gs.nativeRefreshToken}
                 workflowFilter={nativeGalleryWorkflowFilter}
                 onWorkflowFilterChange={setNativeGalleryWorkflowFilter}
@@ -882,7 +888,6 @@ export default function App() {
                 clearingHistory={loading === 'clear-jobs'}
                 onRefresh={() => void refreshJobs()}
                 onCancel={(id) => void action('cancel', async () => { await cancelGpuJob(id); await refreshJobs(); })}
-                onRetry={() => pushToast('原生任务请在对应工作区重新发起', 'info')}
                 onDetail={(job) => inspectJob(job.id)}
                 selectedId={detailId}
                 onRetain={(job) => void retainJob(job)}

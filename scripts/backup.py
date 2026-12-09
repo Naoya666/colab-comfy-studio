@@ -11,7 +11,17 @@ from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import quote
 
-BACKUP_DATA_DIRS = ("assets", "asset-thumbs-pinned", "gpu", "gpu-results", "metadata")
+BACKUP_DATA_DIRS = (
+    "assets",
+    "asset-thumbs-pinned",
+    "gpu",
+    "gpu-results",
+    "metadata",
+    "prompt_library",
+    "wildcards",
+    "reverse-thumbs",
+    "llm-thumbs",
+)
 
 
 def _sqlite_ro_uri(db: Path) -> str:

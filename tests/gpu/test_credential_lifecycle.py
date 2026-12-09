@@ -322,14 +322,13 @@ def test_drive_independence_protection_and_atomic_migration(repo):
         assert error.value.code == "MODEL_LIBRARY_STORAGE_IN_USE"
     assert not repo.get("credentials", drive["id"], OWNER).get("revoked")
     result = change(service, "primary", "replace", {
-        "target_account_id": "backup", "migrate_kinds": ["creation_api", "native_api", "model_transfer"],
+        "target_account_id": "backup", "migrate_kinds": ["native_api", "model_transfer"],
         "copy_account_settings": {"drive_account_id": True}, "archive_source": True,
     }, "replace-key")
-    assert result["archived"] and len(result["migrated"]) == 3
+    assert result["archived"] and len(result["migrated"]) == 2
     assert service.require("backup")["drive_account_id"] == "shared"
-    for kind in ("creation-api", "native-api"):
-        row = repo.store.get("settings", f"{kind}:{OWNER}", OWNER)
-        assert row["policy"] == {"account_id": "backup", "auto_start": True, "gpu": {"key": "gpu"}}
+    row = repo.store.get("settings", f"native-api:{OWNER}", OWNER)
+    assert row["policy"] == {"account_id": "backup", "auto_start": True, "gpu": {"key": "gpu"}}
     assert bindings(service, "shared")["bindings"][0]["model_count"] == 1
     google = oauth(repo, "shared", lambda _: httpx.Response(400, json={"error": "invalid_grant"}))
     with pytest.raises(GoogleAuthStateError):

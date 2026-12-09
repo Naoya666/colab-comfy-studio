@@ -17,7 +17,6 @@ from app.main import app as studio_app
 from app.studio_sessions import issue_studio_session
 from starlette.testclient import TestClient
 
-
 SAMPLE_UI_GRAPH: dict[str, Any] = {
     "last_node_id": 2,
     "last_link_id": 1,

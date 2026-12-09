@@ -28,7 +28,8 @@ RATE_PER_MINUTE = 20
 MAX_OUTSTANDING = 4
 
 TEXT_MARKERS = {"%prompt%", "%negative_prompt%", "%nl%"}
-NUMBER_MARKERS = {"%seed%": (0, 2**53 - 1), "%width%": (64, 2048), "%height%": (64, 2048)}
+_TEXT_MARKER_SPLIT_RE = re.compile(r"(%prompt%|%negative_prompt%|%nl%)")
+NUMBER_MARKERS = {"%seed%": (0, 2**53 - 1), "%width%": (64, 4096), "%height%": (64, 4096)}
 
 
 def policy(store, owner):
@@ -281,10 +282,39 @@ def workflow_switch_fingerprint(body) -> str | None:
     return digest({"structure": structure, "models": sorted(models)})
 
 
+def _matches_text_template(template: str, value: str) -> bool:
+    if len(value) > 12000:
+        return False
+    if template in TEXT_MARKERS:
+        return True
+    parts = _TEXT_MARKER_SPLIT_RE.split(template)
+    if len(parts) <= 1:
+        return template == value
+    literals = parts[0::2]
+    prefix = literals[0]
+    suffix = literals[-1]
+    if prefix and not value.startswith(prefix):
+        return False
+    if suffix and not value.endswith(suffix):
+        return False
+    if len(prefix) + len(suffix) > len(value):
+        return False
+    pos = len(prefix)
+    end = len(value) - len(suffix)
+    for middle in literals[1:-1]:
+        if not middle:
+            continue
+        idx = value.find(middle, pos, end)
+        if idx < 0:
+            return False
+        pos = idx + len(middle)
+    return True
+
+
 def _matches(template, value, *, allow_markers=False):
     if allow_markers and isinstance(template, str):
-        if template in TEXT_MARKERS:
-            return isinstance(value, str) and len(value) <= 12000
+        if template in TEXT_MARKERS or any(m in template for m in TEXT_MARKERS):
+            return isinstance(value, str) and _matches_text_template(template, value)
         if template in NUMBER_MARKERS:
             minimum, maximum = NUMBER_MARKERS[template]
             return type(value) is int and minimum <= value <= maximum

@@ -16,7 +16,17 @@ from pathlib import Path, PurePosixPath
 from typing import BinaryIO
 from urllib.parse import quote
 
-BACKUP_DATA_DIRS = ("assets", "asset-thumbs-pinned", "gpu", "gpu-results", "metadata")
+BACKUP_DATA_DIRS = (
+    "assets",
+    "asset-thumbs-pinned",
+    "gpu",
+    "gpu-results",
+    "metadata",
+    "prompt_library",
+    "wildcards",
+    "reverse-thumbs",
+    "llm-thumbs",
+)
 ALLOWED_TOP_LEVEL = frozenset({"studio.db", *BACKUP_DATA_DIRS})
 
 

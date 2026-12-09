@@ -30,6 +30,7 @@ import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 # Ensure api/ is importable when invoked from repo root.
 _REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -37,7 +38,7 @@ _API_DIR = _REPO_ROOT / "api"
 if str(_API_DIR) not in sys.path:
     sys.path.insert(0, str(_API_DIR))
 
-from app.db import Store  # noqa: E402
+from app.db import Base, Store  # noqa: E402
 from app.gpu.repository import Repository  # noqa: E402
 
 RETIRED_TABLES = (
@@ -46,6 +47,7 @@ RETIRED_TABLES = (
     "gpu_workflows",
     "gpu_batches",
     "gpu_presets",
+    "gpu_model_dependencies",
     "projects",
 )
 
@@ -70,7 +72,7 @@ RETIRED_SETTING_KINDS = frozenset({
     "fixed_prompts",
 })
 
-TARGET_ALEMBIC_REVISION = "0014_remove_projects"
+TARGET_ALEMBIC_REVISION = "0015_v2_cleanup"
 
 _POOL_TABLES = ("gpu_instances", "gpu_leases", "gpu_jobs")
 
@@ -201,7 +203,8 @@ def migrate_database(
     if not dry_run and not in_place and target_path is None:
         raise ValueError("必须指定 --target 或 --in-place（或使用 --dry-run）")
 
-    src_conn = sqlite3.connect(f"file:{source}?mode=ro", uri=True)
+    src_uri = f"file:{quote(source.as_posix(), safe='/')}?mode=ro"
+    src_conn = sqlite3.connect(src_uri, uri=True)
     src_conn.row_factory = sqlite3.Row
     try:
         integrity = src_conn.execute("PRAGMA integrity_check").fetchone()[0]
@@ -242,7 +245,8 @@ def migrate_database(
         }
 
         if dry_run:
-            for table in sorted(src_tables - set(RETIRED_TABLES) - {"alembic_version"}):
+            v2_schema_tables = set(Base.metadata.tables.keys()) - set(RETIRED_TABLES)
+            for table in sorted((src_tables & v2_schema_tables) - {"alembic_version"}):
                 count = _count_rows(src_conn, table)
                 if table == "settings":
                     count -= retired_settings_count
@@ -265,20 +269,21 @@ def migrate_database(
             staging_path = work_dir / final_target.name
 
         try:
-            # 1. Initialize clean v2 schema via SQLAlchemy Store + Repository.
+            # 1. Initialize clean v2 schema via SQLAlchemy metadata only (defer Repository bootstrap until after data copy).
             store = Store(f"sqlite:///{staging_path}")
-            Repository(store)
             store.engine.dispose()
 
             dst_conn = sqlite3.connect(str(staging_path))
             try:
                 dst_conn.execute("PRAGMA foreign_keys=OFF")
+                for retired in RETIRED_TABLES:
+                    dst_conn.execute(f'DROP TABLE IF EXISTS "{retired}"')
                 dst_tables = {
                     row[0]
                     for row in dst_conn.execute(
                         "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
                     ).fetchall()
-                }
+                } - set(RETIRED_TABLES)
 
                 # 2. Copy all retained tables using intersection of columns.
                 for table in sorted(dst_tables):
@@ -305,6 +310,7 @@ def migrate_database(
                             str(values.get("id") or ""), values.get("data")
                         ):
                             continue
+                        row_changed = False
                         if table in _POOL_TABLES and "data" in values and values["data"] is not None:
                             raw_data = values["data"]
                             try:
@@ -313,11 +319,18 @@ def migrate_database(
                                 parsed = None
                             if isinstance(parsed, dict):
                                 new_payload, changed = _normalize_pool_in_payload(table, parsed)
+                                if table == "gpu_instances" and values.get("state") == "transferring":
+                                    if new_payload.get("state") != "unknown":
+                                        new_payload["state"] = "unknown"
+                                        changed = True
                                 if changed:
-                                    normalized += 1
+                                    row_changed = True
                                     values["data"] = json.dumps(new_payload, ensure_ascii=False)
-                                    if table == "gpu_instances" and values.get("state") == "transferring":
-                                        values["state"] = "unknown"
+                        if table == "gpu_instances" and values.get("state") == "transferring":
+                            values["state"] = "unknown"
+                            row_changed = True
+                        if row_changed:
+                            normalized += 1
                         batch.append(tuple(values[c] for c in shared_cols))
                         migrated += 1
                         if len(batch) >= 500:
@@ -339,12 +352,25 @@ def migrate_database(
                     (TARGET_ALEMBIC_REVISION,),
                 )
                 dst_conn.commit()
-                dst_conn.execute("VACUUM")
-                dst_integrity = dst_conn.execute("PRAGMA integrity_check").fetchone()[0]
+            finally:
+                dst_conn.close()
+
+            # 3b. Run Repository post-copy bootstrap on populated data, then remove any retired tables recreated by metadata and VACUUM.
+            post_store = Store(f"sqlite:///{staging_path}")
+            Repository(post_store)
+            post_store.engine.dispose()
+
+            final_conn = sqlite3.connect(str(staging_path))
+            try:
+                for retired in RETIRED_TABLES:
+                    final_conn.execute(f'DROP TABLE IF EXISTS "{retired}"')
+                final_conn.commit()
+                final_conn.execute("VACUUM")
+                dst_integrity = final_conn.execute("PRAGMA integrity_check").fetchone()[0]
                 if str(dst_integrity).lower() != "ok":
                     raise RuntimeError(f"目标数据库完整性校验失败: {dst_integrity}")
             finally:
-                dst_conn.close()
+                final_conn.close()
 
             # 4. Commit atomically.
             if in_place and backup_path is not None:
@@ -362,6 +388,10 @@ def migrate_database(
                 os.replace(staging_path, final_target)
                 report["backup"] = str(backup_path)
             else:
+                for suffix in ("-wal", "-shm"):
+                    sidecar = Path(str(final_target) + suffix)
+                    if sidecar.exists():
+                        sidecar.unlink()
                 os.replace(staging_path, final_target)
             report["target"] = str(final_target)
             return report

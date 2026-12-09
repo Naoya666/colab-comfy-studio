@@ -76,6 +76,11 @@ def normalize_output_relpath(subfolder: Any, filename: Any) -> str:
     return f"{sub}/{fname}" if sub else fname
 
 
+def _scoped_relpath_key(relpath: str, drive_account_id: str | None) -> str:
+    acc = str(drive_account_id or "").strip()
+    return f"{acc}::{relpath}" if acc else relpath
+
+
 def _clean_origin(raw: Any, default: str = "canvas") -> str:
     val = str(raw or "").strip().lower()
     return val if val in VALID_ORIGINS else default
@@ -90,7 +95,13 @@ def _clean_workflow_key(raw: Any) -> str | None:
     src, path = s.split(":", 1)
     if src not in {"comfy", "warmup"} or not path.strip():
         return None
-    return f"{src}:{path.strip()}"
+    try:
+        from . import native_workflow_prefs
+
+        norm_src, norm_path = native_workflow_prefs.validate_workflow_ref(src, path)
+        return native_workflow_prefs.workflow_key(norm_src, norm_path)
+    except Exception:
+        return None
 
 
 def _clean_text(raw: Any, max_len: int = 120) -> str | None:
@@ -181,16 +192,19 @@ def record_prompt_attribution(
     workflow_title: str | None = None,
     origin: str = "create",
     api_key_name: str | None = None,
+    drive_account_id: str | None = None,
 ) -> None:
     """Record pending attribution for a submitted ComfyUI `prompt_id`."""
     pid = str(prompt_id or "").strip()
     if not pid:
         return
+    acc = _clean_text(drive_account_id, 80)
     rec = {
         "workflow_key": _clean_workflow_key(workflow_key),
         "workflow_title": _clean_text(workflow_title, 120),
         "origin": _clean_origin(origin, "create"),
         "api_key_name": _clean_text(api_key_name, 80),
+        "drive_account_id": acc,
         "recorded_at": round(time.time(), 3),
     }
     try:
@@ -207,6 +221,8 @@ def record_prompt_outputs(
     owner_id: str,
     prompt_id: str,
     outputs: list[tuple[str, str]],
+    *,
+    drive_account_id: str | None = None,
 ) -> int:
     """Bind output `(subfolder, filename)` tuples from ComfyUI `/history/{prompt_id}` to recorded prompt attribution."""
     pid = str(prompt_id or "").strip()
@@ -225,13 +241,16 @@ def record_prompt_outputs(
             doc = _load_attr_doc(store, owner_id)
             by_rel = doc["by_relpath"]
             now = round(time.time(), 3)
+            acc = _clean_text(drive_account_id or pending.get("drive_account_id"), 80)
             count = 0
             for rel in relpaths:
-                by_rel[rel] = {
+                key = _scoped_relpath_key(rel, acc)
+                by_rel[key] = {
                     "workflow_key": _clean_workflow_key(pending.get("workflow_key")),
                     "workflow_title": _clean_text(pending.get("workflow_title"), 120),
                     "origin": _clean_origin(pending.get("origin"), "create"),
                     "api_key_name": _clean_text(pending.get("api_key_name"), 80),
+                    "drive_account_id": acc,
                     "recorded_at": now,
                 }
                 count += 1
@@ -251,18 +270,21 @@ def record_relpath_attribution(
     workflow_title: str | None = None,
     origin: str = "create",
     api_key_name: str | None = None,
+    drive_account_id: str | None = None,
 ) -> None:
     norm = str(relpath or "").strip().replace("\\", "/").lstrip("/")
     if not norm:
         return
+    acc = _clean_text(drive_account_id, 80)
     try:
         with _LOCK:
             doc = _load_attr_doc(store, owner_id)
-            doc["by_relpath"][norm] = {
+            doc["by_relpath"][_scoped_relpath_key(norm, acc)] = {
                 "workflow_key": _clean_workflow_key(workflow_key),
                 "workflow_title": _clean_text(workflow_title, 120),
                 "origin": _clean_origin(origin, "create"),
                 "api_key_name": _clean_text(api_key_name, 80),
+                "drive_account_id": acc,
                 "recorded_at": round(time.time(), 3),
             }
             _save_attr_doc(store, owner_id, doc)
@@ -482,7 +504,16 @@ def bind_and_resolve_attributions(
                 resolved[fid] = dict(existing)
                 continue
             rel = normalize_output_relpath(item.get("subfolder"), item.get("filename"))
-            rel_hit = by_rel.get(rel) if rel else None
+            rel_hit = None
+            if rel:
+                if drive_account_id:
+                    rel_hit = by_rel.get(_scoped_relpath_key(rel, drive_account_id))
+                if not isinstance(rel_hit, dict):
+                    bare_hit = by_rel.get(rel)
+                    if isinstance(bare_hit, dict):
+                        rec_acc = bare_hit.get("drive_account_id")
+                        if not rec_acc or not drive_account_id or rec_acc == drive_account_id:
+                            rel_hit = bare_hit
             if isinstance(rel_hit, dict):
                 bound_rec = {**rel_hit, "recorded_at": rel_hit.get("recorded_at") or round(time.time(), 3)}
                 by_fid[fid] = bound_rec
@@ -531,11 +562,26 @@ def bind_and_resolve_attributions(
 # ──────────────────── PNG Chunk Metadata Extraction & Lazy Backfill ────────────────────
 
 
-def _decode_png_text_chunk(ctype: bytes, data: bytes) -> tuple[str, str] | None:
+def _zlib_decompress_bounded(raw: bytes, max_bytes: int) -> bytes | None:
+    if max_bytes <= 0:
+        return None
+    dec = zlib.decompressobj()
+    out = dec.decompress(raw, max_bytes + 1)
+    if len(out) > max_bytes or dec.unconsumed_tail:
+        return None
+    tail = dec.flush(max_bytes - len(out) + 1)
+    if len(out) + len(tail) > max_bytes:
+        return None
+    return out + tail
+
+
+def _decode_png_text_chunk(ctype: bytes, data: bytes, *, max_bytes: int = _MAX_TEXT_CHUNK_BYTES) -> tuple[str, str] | None:
     try:
         if ctype == b"tEXt":
             sep = data.find(b"\x00")
             if sep > 0:
+                if len(data) - (sep + 1) > max_bytes:
+                    return None
                 k = data[:sep].decode("latin-1", errors="ignore")
                 v = data[sep + 1 :].decode("utf-8", errors="replace")
                 return k, v
@@ -543,7 +589,10 @@ def _decode_png_text_chunk(ctype: bytes, data: bytes) -> tuple[str, str] | None:
             sep = data.find(b"\x00")
             if sep > 0 and sep + 2 <= len(data) and data[sep + 1] == 0:
                 k = data[:sep].decode("latin-1", errors="ignore")
-                v = zlib.decompress(data[sep + 2 :]).decode("utf-8", errors="replace")
+                decompressed = _zlib_decompress_bounded(data[sep + 2 :], max_bytes)
+                if decompressed is None:
+                    return None
+                v = decompressed.decode("utf-8", errors="replace")
                 return k, v
         elif ctype == b"iTXt":
             sep = data.find(b"\x00")
@@ -559,7 +608,12 @@ def _decode_png_text_chunk(ctype: bytes, data: bytes) -> tuple[str, str] | None:
                     if s2 >= 0:
                         text_bytes = rest[s2 + 1 :]
                         if comp_flag == 1 and comp_method == 0:
-                            text_bytes = zlib.decompress(text_bytes)
+                            decompressed = _zlib_decompress_bounded(text_bytes, max_bytes)
+                            if decompressed is None:
+                                return None
+                            text_bytes = decompressed
+                        elif len(text_bytes) > max_bytes:
+                            return None
                         return k, text_bytes.decode("utf-8", errors="replace")
     except Exception:
         return None
@@ -583,6 +637,7 @@ class StreamingPngTextSniffer:
         self._capture_buf = bytearray()
         self._remaining: int = 0
         self._captured_total: int = 0
+        self._decoded_total: int = 0
 
     @property
     def has_attribution_chunks(self) -> bool:
@@ -655,8 +710,10 @@ class StreamingPngTextSniffer:
                 self._remaining -= take
                 self._captured_total += take
                 if self._remaining == 0:
-                    decoded = _decode_png_text_chunk(self._capture_type, bytes(self._capture_buf))
+                    budget = min(_MAX_TEXT_CHUNK_BYTES, max(0, _MAX_TOTAL_TEXT_BYTES - self._decoded_total))
+                    decoded = _decode_png_text_chunk(self._capture_type, bytes(self._capture_buf), max_bytes=budget) if budget > 0 else None
                     if decoded is not None:
+                        self._decoded_total += len(decoded[1].encode("utf-8", errors="ignore"))
                         self.chunks[decoded[0]] = decoded[1]
                     self._capture_buf = bytearray()
                     self._capture_type = b""
@@ -686,10 +743,11 @@ def extract_trailing_png_text_chunks(tail_bytes: bytes) -> dict[str, str]:
     if not tail_bytes or len(tail_bytes) < 16:
         return {}
     chunks: dict[str, str] = {}
+    decoded_total = 0
     total = len(tail_bytes)
     for ctype in (b"tEXt", b"zTXt", b"iTXt"):
         start = 4
-        while start < total - 8:
+        while start < total - 8 and decoded_total < _MAX_TOTAL_TEXT_BYTES:
             idx = tail_bytes.find(ctype, start)
             if idx < 4:
                 break
@@ -700,8 +758,10 @@ def extract_trailing_png_text_chunks(tail_bytes: bytes) -> dict[str, str]:
                 expected_crc = struct.unpack(">I", tail_bytes[data_end : data_end + 4])[0]
                 actual_crc = zlib.crc32(tail_bytes[idx:data_end]) & 0xFFFFFFFF
                 if actual_crc == expected_crc:
-                    decoded = _decode_png_text_chunk(ctype, tail_bytes[data_start:data_end])
+                    budget = min(_MAX_TEXT_CHUNK_BYTES, max(0, _MAX_TOTAL_TEXT_BYTES - decoded_total))
+                    decoded = _decode_png_text_chunk(ctype, tail_bytes[data_start:data_end], max_bytes=budget)
                     if decoded is not None:
+                        decoded_total += len(decoded[1].encode("utf-8", errors="ignore"))
                         chunks[decoded[0]] = decoded[1]
                     start = data_end + 4
                     continue
@@ -734,6 +794,21 @@ def fetch_png_metadata_chunks_via_range(
         headers={**base_headers, "Range": f"bytes=0-{head_end}"},
         timeout=20.0,
     )
+    if resp.status_code == 401:
+        try:
+            refreshed = storage.google.access_token("drive", failed_token=access_token)
+        except TypeError:
+            refreshed = None
+        except Exception:
+            refreshed = None
+        if isinstance(refreshed, str) and refreshed and refreshed != access_token:
+            access_token = refreshed
+            base_headers = {"Authorization": "Bearer " + access_token, "Accept-Encoding": "identity"}
+            resp = storage.client.get(
+                url,
+                headers={**base_headers, "Range": f"bytes=0-{head_end}"},
+                timeout=20.0,
+            )
     if resp.status_code not in (200, 206):
         raise RuntimeError(f"Drive range read failed (HTTP {resp.status_code})")
 
@@ -744,7 +819,17 @@ def fetch_png_metadata_chunks_via_range(
     sniffer.feed(raw_head)
     if sniffer.invalid:
         return {}
-    if sniffer.has_attribution_chunks or sniffer.done or resp.status_code == 200:
+    # Only skip Range expansion if no text chunk was truncated AND we either have attribution chunks
+    # after all pre-IDAT text chunks (saw_idat) or already captured Layer 1 studio_meta.
+    if (
+        resp.status_code == 200
+        or sniffer.done
+        or (
+            sniffer.has_attribution_chunks
+            and not sniffer.in_text_chunk
+            and (sniffer.saw_idat or "studio_meta" in sniffer.chunks)
+        )
+    ):
         return sniffer.chunks
 
     # If a large workflow tEXt/iTXt chunk started in the first 256 KB and was truncated, expand once.
@@ -1064,7 +1149,6 @@ def backfill_attributions_batch(
             }
 
         batch_items = to_scan[:bounded_max]
-        has_more = len(to_scan) > len(batch_items)
         if not batch_items:
             return {
                 "total_outputs": len(items),
@@ -1094,110 +1178,131 @@ def backfill_attributions_batch(
             except Exception as exc:  # noqa: BLE001
                 return fid, None, str(exc)[:160]
 
-        probe_results: dict[str, tuple[dict[str, str] | None, str | None]] = {}
-        # Use a dedicated pooled client when running concurrent workers against real HTTP,
-        # while honoring custom/fake storage.client objects in tests.
         use_shared_storage_client = not isinstance(storage.client, httpx.Client)
-        if use_shared_storage_client or workers == 1:
-            for it in batch_items:
-                fid, chunks, err = _probe_one(it)
-                probe_results[fid] = (chunks, err)
-        else:
-            class _WorkerStorageProxy:
-                def __init__(self, client: httpx.Client) -> None:
-                    self.client = client
-                    self.base_url = base_url
-                    self.google = storage.google
-
-            with httpx.Client(
-                timeout=httpx.Timeout(connect=15.0, read=25.0, write=15.0, pool=15.0),
-                limits=httpx.Limits(max_connections=workers + 4, max_keepalive_connections=workers + 2),
-            ) as pool_client:
-                proxy_storage = _WorkerStorageProxy(pool_client)
-
-                def _probe_pooled(it: dict[str, Any]) -> tuple[str, dict[str, str] | None, str | None]:
-                    fid = str(it["id"])
-                    fsize = int(it.get("size") or 0)
-                    try:
-                        chunks = fetch_png_metadata_chunks_via_range(
-                            proxy_storage, fid, file_size=fsize, token=token,
-                        )
-                        return fid, chunks, None
-                    except Exception as exc:  # noqa: BLE001
-                        return fid, None, str(exc)[:160]
-
-                with ThreadPoolExecutor(max_workers=workers) as executor:
-                    futures = [executor.submit(_probe_pooled, it) for it in batch_items]
-                    for fut in as_completed(futures):
-                        fid, chunks, err = fut.result()
-                        probe_results[fid] = (chunks, err)
-
-        now = round(time.time(), 3)
+        chunk_size = 24 if only_missing_covers else len(batch_items)
         scanned = 0
         matched_count = 0
         unmatched_count = 0
         error_count = 0
-        new_records: dict[str, dict[str, Any]] = {}
-        ordered_matched: list[tuple[str, dict[str, Any]]] = []
+        processed_count = 0
 
-        # Process in original newest-first order so newest output wins cover assignment!
-        for it in batch_items:
-            fid = str(it["id"])
-            chunks, err = probe_results.get(fid, (None, "missing"))
-            if err is not None or chunks is None:
-                error_count += 1
-                continue
-            scanned += 1
-            matched = match_attribution_from_png_chunks(chunks, lookup)
-            if matched:
-                rec = {
-                    **matched,
-                    "recorded_at": now,
-                    "png_scanned": True,
-                }
-                matched_count += 1
-                ordered_matched.append((fid, rec))
-            else:
-                rec = {
-                    "workflow_key": None,
-                    "workflow_title": None,
-                    "origin": None,
-                    "api_key_name": None,
-                    "recorded_at": now,
-                    "png_scanned": True,
-                }
-                unmatched_count += 1
-            new_records[fid] = rec
+        class _WorkerStorageProxy:
+            def __init__(self, client: httpx.Client) -> None:
+                self.client = client
+                self.base_url = base_url
+                self.google = storage.google
 
-        if new_records:
-            with _LOCK:
-                doc = _load_attr_doc(repo.store, owner_id)
-                by_fid = doc["by_file_id"]
-                for fid, rec in new_records.items():
-                    cur = by_fid.get(fid)
-                    if not force_rescan and isinstance(cur, dict) and cur.get("workflow_key"):
+        pool_client: httpx.Client | None = None
+        if not use_shared_storage_client and workers > 1:
+            pool_client = httpx.Client(
+                timeout=httpx.Timeout(connect=15.0, read=25.0, write=15.0, pool=15.0),
+                limits=httpx.Limits(max_connections=workers + 4, max_keepalive_connections=workers + 2),
+            )
+
+        try:
+            proxy_storage = _WorkerStorageProxy(pool_client) if pool_client is not None else None
+
+            def _probe_pooled(it: dict[str, Any]) -> tuple[str, dict[str, str] | None, str | None]:
+                fid = str(it["id"])
+                fsize = int(it.get("size") or 0)
+                try:
+                    chunks = fetch_png_metadata_chunks_via_range(
+                        proxy_storage, fid, file_size=fsize, token=token,
+                    )
+                    return fid, chunks, None
+                except Exception as exc:  # noqa: BLE001
+                    return fid, None, str(exc)[:160]
+
+            for offset in range(0, len(batch_items), chunk_size):
+                chunk_items = batch_items[offset : offset + chunk_size]
+                probe_results: dict[str, tuple[dict[str, str] | None, str | None]] = {}
+                if proxy_storage is None:
+                    for it in chunk_items:
+                        fid, chunks, err = _probe_one(it)
+                        probe_results[fid] = (chunks, err)
+                else:
+                    with ThreadPoolExecutor(max_workers=workers) as executor:
+                        futures = [executor.submit(_probe_pooled, it) for it in chunk_items]
+                        for fut in as_completed(futures):
+                            fid, chunks, err = fut.result()
+                            probe_results[fid] = (chunks, err)
+
+                now = round(time.time(), 3)
+                new_records: dict[str, dict[str, Any]] = {}
+                ordered_matched: list[tuple[str, dict[str, Any]]] = []
+
+                # Process in original newest-first order so newest output wins cover assignment!
+                for it in chunk_items:
+                    fid = str(it["id"])
+                    chunks, err = probe_results.get(fid, (None, "missing"))
+                    if err is not None or chunks is None:
+                        error_count += 1
                         continue
-                    by_fid[fid] = rec
-                _save_attr_doc(repo.store, owner_id, doc)
+                    scanned += 1
+                    matched = match_attribution_from_png_chunks(chunks, lookup)
+                    if matched:
+                        rec = {
+                            **matched,
+                            "recorded_at": now,
+                            "png_scanned": True,
+                        }
+                        matched_count += 1
+                        ordered_matched.append((fid, rec))
+                    else:
+                        rec = {
+                            "workflow_key": None,
+                            "workflow_title": None,
+                            "origin": None,
+                            "api_key_name": None,
+                            "recorded_at": now,
+                            "png_scanned": True,
+                        }
+                        unmatched_count += 1
+                    new_records[fid] = rec
 
-        for fid, rec in ordered_matched:
-            wkey = _clean_workflow_key(rec.get("workflow_key"))
-            if not wkey or wkey in covered_now:
-                continue
-            if _maybe_auto_assign_cover(
-                repo, owner_id, file_id=fid, mime="image/png", attr=rec, drive_account_id=resolved_acc
-            ):
-                covered_now.add(wkey)
-                missing_covers.discard(wkey)
-                assigned_workflows.append({
-                    "workflow_key": wkey,
-                    "workflow_title": str(
-                        rec.get("workflow_title")
-                        or (lookup.get("titles_by_key") or {}).get(wkey)
-                        or wkey.split(":", 1)[-1]
-                    ),
-                    "file_id": fid,
-                })
+                processed_count += len(chunk_items)
+
+                if new_records:
+                    with _LOCK:
+                        doc = _load_attr_doc(repo.store, owner_id)
+                        by_fid = doc["by_file_id"]
+                        for fid, rec in new_records.items():
+                            cur = by_fid.get(fid)
+                            if not force_rescan and isinstance(cur, dict) and cur.get("workflow_key"):
+                                continue
+                            by_fid[fid] = rec
+                        _save_attr_doc(repo.store, owner_id, doc)
+
+                for fid, rec in ordered_matched:
+                    wkey = _clean_workflow_key(rec.get("workflow_key"))
+                    if not wkey or wkey in covered_now:
+                        continue
+                    if _maybe_auto_assign_cover(
+                        repo, owner_id, file_id=fid, mime="image/png", attr=rec, drive_account_id=resolved_acc
+                    ):
+                        covered_now.add(wkey)
+                        missing_covers.discard(wkey)
+                        assigned_workflows.append({
+                            "workflow_key": wkey,
+                            "workflow_title": str(
+                                rec.get("workflow_title")
+                                or (lookup.get("titles_by_key") or {}).get(wkey)
+                                or wkey.split(":", 1)[-1]
+                            ),
+                            "file_id": fid,
+                        })
+
+                if only_missing_covers and not missing_covers:
+                    break
+        finally:
+            if pool_client is not None:
+                pool_client.close()
+
+        effective_has_more = (
+            False
+            if (only_missing_covers and not missing_covers)
+            else (len(to_scan) > processed_count)
+        )
 
         return {
             "total_outputs": len(items),
@@ -1210,5 +1315,5 @@ def backfill_attributions_batch(
             "covers_assigned": len(assigned_workflows),
             "assigned_workflows": assigned_workflows,
             "remaining_without_cover": len(missing_covers),
-            "has_more": has_more,
+            "has_more": effective_has_more,
         }

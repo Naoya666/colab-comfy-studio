@@ -59,10 +59,40 @@ def _get_stream_client(app) -> tuple[httpx.AsyncClient, bool]:
             client = httpx.AsyncClient(
                 timeout=httpx.Timeout(connect=15.0, read=120.0, write=30.0, pool=15.0),
                 limits=httpx.Limits(max_connections=40, max_keepalive_connections=20),
+                follow_redirects=False,
+                trust_env=False,
             )
             app.state._native_outputs_http_client = client
         return client, False
-    return httpx.AsyncClient(timeout=httpx.Timeout(connect=15.0, read=120.0, write=30.0, pool=15.0)), True
+    return httpx.AsyncClient(
+        timeout=httpx.Timeout(connect=15.0, read=120.0, write=30.0, pool=15.0),
+        follow_redirects=False,
+        trust_env=False,
+    ), True
+
+
+def _drive_stream_error_status(status: int) -> int:
+    # Never forward raw Google Drive 401/403 directly (browser treats 401 as Studio session expiry).
+    if status >= 500 or status in {401, 403}:
+        return 502
+    return status
+
+
+def _refresh_drive_token(storage, failed_token: str) -> str | None:
+    try:
+        refreshed = storage.google.access_token("drive", failed_token=failed_token)
+        if isinstance(refreshed, str) and refreshed and refreshed != failed_token:
+            return refreshed
+    except TypeError:
+        try:
+            refreshed = storage.google.access_token("drive")
+            if isinstance(refreshed, str) and refreshed and refreshed != failed_token:
+                return refreshed
+        except Exception:
+            pass
+    except Exception:
+        pass
+    return None
 
 
 def _etag_matches(header: str | None, etag: str) -> bool:
@@ -297,7 +327,7 @@ async def download_native_batch_zip(
                         raise APIError(
                             "DRIVE_STREAM_FAILED",
                             f"读取 Drive 原生作品失败（HTTP {status}）",
-                            502 if status >= 500 else status,
+                            _drive_stream_error_status(status),
                         )
                     if strip_metadata and strippable:
                         buf = bytearray()
@@ -308,11 +338,15 @@ async def download_native_batch_zip(
                                 raise APIError("PAYLOAD_TOO_LARGE", "图片超过大小限制，无法去除元数据", 413)
                             if running_bytes > NATIVE_BATCH_ZIP_MAX_BYTES:
                                 raise APIError("PAYLOAD_TOO_LARGE", "所选原生作品总大小超过单次打包上限，请分批下载", 413)
+                        raw_img = bytes(buf)
+                        buf.clear()
                         try:
-                            cleaned = await asyncio.to_thread(strip_image_metadata, bytes(buf), mime)
+                            cleaned = await asyncio.to_thread(strip_image_metadata, raw_img, mime)
                         except ImageMetadataStripError as exc:
                             raise APIError("IMAGE_METADATA_STRIP_FAILED", f"去除图片元数据失败：{exc}", 422) from exc
-                        write_zip_bytes_entry(zf, arcname, cleaned)
+                        del raw_img
+                        await asyncio.to_thread(write_zip_bytes_entry, zf, arcname, cleaned)
+                        del cleaned
                     else:
                         info = zipfile.ZipInfo(filename=arcname)
                         info.compress_type = zipfile.ZIP_STORED
@@ -321,7 +355,7 @@ async def download_native_batch_zip(
                                 running_bytes += len(chunk)
                                 if running_bytes > NATIVE_BATCH_ZIP_MAX_BYTES:
                                     raise APIError("PAYLOAD_TOO_LARGE", "所选原生作品总大小超过单次打包上限，请分批下载", 413)
-                                dst.write(chunk)
+                                await asyncio.to_thread(dst.write, chunk)
                 except httpx.HTTPError as exc:
                     raise APIError("DRIVE_STREAM_FAILED", "读取 Google Drive 文件流失败", 502, True) from exc
                 finally:
@@ -752,53 +786,53 @@ async def output_content(
     item, storage, owns = await asyncio.to_thread(
         native_outputs.resolve_output_item, repo, user["id"], file_id,
     )
-    if strip_metadata:
-        mime = str(item.get("mime") or "")
-        if not is_strippable_image_mime(mime):
-            if owns and storage._owns_client:
-                storage.client.close()
-            raise APIError("STRIP_METADATA_UNSUPPORTED", "仅支持对图片去除元数据", 422)
-        declared_size = int(item.get("size") or 0)
-        if declared_size > settings.max_upload_bytes:
-            if owns and storage._owns_client:
-                storage.client.close()
-            raise APIError("PAYLOAD_TOO_LARGE", "图片超过大小限制，无法去除元数据", 413)
-        safe_rev = re.sub(r"[^A-Za-z0-9_-]+", "", str(item.get("revision") or "v0"))[:32] or "v0"
-        clean_etag = f'W/"native-clean-{file_id[:32]}-{safe_rev}"'
-        clean_headers: dict[str, str] = {
-            "Cache-Control": "private, max-age=3600",
-            "ETag": clean_etag,
-            "Vary": "Cookie, Authorization",
-        }
-        if _etag_matches(request.headers.get("if-none-match"), clean_etag):
-            if owns and storage._owns_client:
-                storage.client.close()
-            return Response(status_code=304, headers=clean_headers)
-
+    clean_headers: dict[str, str] = {}
     try:
+        if strip_metadata:
+            mime = str(item.get("mime") or "")
+            if not is_strippable_image_mime(mime):
+                raise APIError("STRIP_METADATA_UNSUPPORTED", "仅支持对图片去除元数据", 422)
+            declared_size = int(item.get("size") or 0)
+            if declared_size > settings.max_upload_bytes:
+                raise APIError("PAYLOAD_TOO_LARGE", "图片超过大小限制，无法去除元数据", 413)
+            safe_rev = re.sub(r"[^A-Za-z0-9_-]+", "", str(item.get("revision") or "v0"))[:32] or "v0"
+            clean_etag = f'W/"native-clean-{file_id[:32]}-{safe_rev}"'
+            clean_headers = {
+                "Cache-Control": "private, max-age=3600",
+                "ETag": clean_etag,
+                "Vary": "Cookie, Authorization",
+            }
+            if _etag_matches(request.headers.get("if-none-match"), clean_etag):
+                return Response(status_code=304, headers=clean_headers)
+
         token = await asyncio.to_thread(storage.google.access_token, "drive")
         base_url = storage.base_url
+        headers = {"Authorization": "Bearer " + token, "Accept-Encoding": "identity"}
+        range_header = None if strip_metadata else request.headers.get("range")
+        if range_header:
+            headers["Range"] = range_header
+        if_none_match = None if strip_metadata else request.headers.get("if-none-match")
+        if if_none_match and not range_header:
+            headers["If-None-Match"] = if_none_match
+        url = f"{base_url}/files/{quote(file_id, safe='')}?alt=media"
+
+        client, owns_client = _get_stream_client(request.app)
+        req = client.build_request("GET", url, headers=headers)
+        try:
+            upstream = await client.send(req, stream=True)
+            if upstream.status_code == 401:
+                refreshed = await asyncio.to_thread(_refresh_drive_token, storage, token)
+                if refreshed:
+                    await upstream.aclose()
+                    headers["Authorization"] = "Bearer " + refreshed
+                    upstream = await client.send(client.build_request("GET", url, headers=headers), stream=True)
+        except httpx.HTTPError as exc:
+            if owns_client:
+                await client.aclose()
+            raise APIError("DRIVE_STREAM_FAILED", "连接 Google Drive 流式读取失败", 502, True) from exc
     finally:
         if owns and storage._owns_client:
             storage.client.close()
-
-    headers = {"Authorization": "Bearer " + token, "Accept-Encoding": "identity"}
-    range_header = None if strip_metadata else request.headers.get("range")
-    if range_header:
-        headers["Range"] = range_header
-    if_none_match = None if strip_metadata else request.headers.get("if-none-match")
-    if if_none_match and not range_header:
-        headers["If-None-Match"] = if_none_match
-    url = f"{base_url}/files/{quote(file_id, safe='')}?alt=media"
-
-    client, owns_client = _get_stream_client(request.app)
-    req = client.build_request("GET", url, headers=headers)
-    try:
-        upstream = await client.send(req, stream=True)
-    except httpx.HTTPError as exc:
-        if owns_client:
-            await client.aclose()
-        raise APIError("DRIVE_STREAM_FAILED", "连接 Google Drive 流式读取失败", 502, True) from exc
 
     if strip_metadata:
         try:
@@ -807,7 +841,7 @@ async def output_content(
                 raise APIError(
                     "DRIVE_STREAM_FAILED",
                     f"读取 Drive 原生作品失败（HTTP {status}）",
-                    502 if status >= 500 else status,
+                    _drive_stream_error_status(status),
                 )
             buf = bytearray()
             async for chunk in upstream.aiter_bytes(65536):
@@ -867,7 +901,11 @@ async def output_content(
         await upstream.aclose()
         if owns_client:
             await client.aclose()
-        raise APIError("DRIVE_STREAM_FAILED", f"读取 Drive 原生作品失败（HTTP {status}）", 502 if status >= 500 else status)
+        raise APIError(
+            "DRIVE_STREAM_FAILED",
+            f"读取 Drive 原生作品失败（HTTP {status}）",
+            _drive_stream_error_status(status),
+        )
 
     resp_headers: dict[str, str] = {
         "Accept-Ranges": "bytes",

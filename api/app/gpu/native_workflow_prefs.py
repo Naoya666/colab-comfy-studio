@@ -33,18 +33,21 @@ MAX_CATEGORY_LEN = 48
 MAX_DISPLAY_NAME_LEN = 120
 MAX_DESCRIPTION_LEN = 600
 MAX_LLM_NOTES_LEN = 4000
-MAX_ASSET_ID_LEN = 128
+MAX_ASSET_ID_LEN = 207
 MAX_ITEMS = 2000
-MAX_CACHED_API_DOCS = 200
-MAX_CAPTURED_API_DOCS = 48
+MAX_CACHED_API_DOCS = 64
+MAX_CAPTURED_API_DOCS = 32
 MAX_CACHED_API_JSON_BYTES = 1024 * 1024
+MAX_CACHED_API_TOTAL_BYTES = 12 * 1024 * 1024
+MAX_CACHED_OBJECT_INFO_NODES = 400
+MAX_CACHED_OBJECT_INFO_BYTES = 4 * 1024 * 1024
 MAX_PRESETS_PER_WORKFLOW = 64
 MAX_PRESET_NAME_LEN = 80
 MAX_FIXED_PROMPT_TEXT_LEN = 6000
 VALID_SOURCES = frozenset({"comfy", "warmup"})
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
 _MULTILINE_CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
-_ASSET_ID_RE = re.compile(r"^(?:native:)?[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_ASSET_ID_RE = re.compile(r"^(?:native:[A-Za-z0-9_-]{1,200}|[A-Za-z0-9][A-Za-z0-9._-]{0,127})$")
 _PRESET_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _HEX64_RE = re.compile(r"^[0-9a-f]{16,128}$")
 _VALID_SEPARATORS = frozenset({"comma", "newline", "space"})
@@ -741,13 +744,7 @@ def record_workflow_prepared(
             evictable = [
                 (k, v.get("last_prepared_at") or 0.0)
                 for k, v in items.items()
-                if v.get("category") is None
-                and not v.get("hidden")
-                and not v.get("favorite")
-                and v.get("display_name") is None
-                and v.get("description") is None
-                and v.get("cover_asset_id") is None
-                and v.get("llm_prompt_notes") is None
+                if _is_default_item({**v, "last_prepared_at": None})
             ]
             if evictable:
                 evictable.sort(key=lambda pair: pair[1])
@@ -1151,6 +1148,26 @@ def load_cached_object_info(repo, owner_id: str, drive_account_id: str | None = 
     return None
 
 
+def _acquire_dispatch_lock_retry(repo, *, timeout: float = 1.5):
+    from contextlib import contextmanager
+
+    @contextmanager
+    def _ctx():
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        while True:
+            with repo.store.dispatch_lock() as acquired:
+                if acquired:
+                    yield True
+                    return
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                yield False
+                return
+            time.sleep(min(0.02, remaining))
+
+    return _ctx()
+
+
 def save_cached_object_info(
     repo,
     owner_id: str,
@@ -1163,13 +1180,22 @@ def save_cached_object_info(
         return
     key = object_info_cache_key(owner_id, drive_account_id)
     try:
-        with repo.store.dispatch_lock() as acquired:
+        with _acquire_dispatch_lock_retry(repo, timeout=1.5) as acquired:
             if not acquired:
                 return
             existing = repo.store.get("settings", key, owner_id)
-            merged_nodes = nodes
+            merged_nodes = dict(nodes)
             if merge and isinstance(existing, dict) and isinstance(existing.get("nodes"), dict):
                 merged_nodes = {**existing["nodes"], **nodes}
+            if len(merged_nodes) > MAX_CACHED_OBJECT_INFO_NODES:
+                # Keep the most recently updated/inserted keys (dict preserves insertion order).
+                kept_keys = list(merged_nodes.keys())[-MAX_CACHED_OBJECT_INFO_NODES:]
+                merged_nodes = {k: merged_nodes[k] for k in kept_keys}
+            raw_size = len(json.dumps(merged_nodes, ensure_ascii=False).encode("utf-8"))
+            while raw_size > MAX_CACHED_OBJECT_INFO_BYTES and len(merged_nodes) > 1:
+                oldest_key = next(iter(merged_nodes))
+                merged_nodes.pop(oldest_key, None)
+                raw_size = len(json.dumps(merged_nodes, ensure_ascii=False).encode("utf-8"))
             doc = {"nodes": merged_nodes, "updated_at": round(time.time(), 3), "drive_account_id": drive_account_id}
             if existing is not None:
                 repo.store.update("settings", key, doc, owner_id)
@@ -1323,8 +1349,11 @@ def set_cover_if_empty(
     drive_account_id: str | None = None,
 ) -> bool:
     """Auto-assign cover_asset_id ONLY if the workflow currently has no cover set."""
-    src, norm_path = validate_workflow_ref(source, raw_path)
-    clean_cover = _clean_cover_asset_id(cover_asset_id)
+    try:
+        src, norm_path = validate_workflow_ref(source, raw_path)
+        clean_cover = _clean_cover_asset_id(cover_asset_id)
+    except APIError:
+        return False
     if not clean_cover:
         return False
     key = workflow_key(src, norm_path)
@@ -1460,19 +1489,28 @@ def upsert_cached_api_doc(
     }
     key = api_cache_key(owner_id, drive_account_id)
     try:
-        with repo.store.dispatch_lock() as acquired:
+        with _acquire_dispatch_lock_retry(repo, timeout=1.5) as acquired:
             if not acquired:
                 return entry
             existing = repo.store.get("settings", key, owner_id)
             items = dict(existing.get("items")) if isinstance(existing, dict) and isinstance(existing.get("items"), dict) else {}
             items[norm_api] = entry
-            if len(items) > MAX_CACHED_API_DOCS:
-                ordered = sorted(
-                    items.items(),
-                    key=lambda kv: float((kv[1] or {}).get("updated_at") or 0.0),
-                    reverse=True,
+            ordered = sorted(
+                items.items(),
+                key=lambda kv: float((kv[1] or {}).get("updated_at") or 0.0),
+                reverse=True,
+            )[:MAX_CACHED_API_DOCS]
+            bounded: dict[str, Any] = {}
+            total_bytes = 0
+            for k_item, v_item in ordered:
+                est = int((v_item or {}).get("size_bytes") or 0) or len(
+                    json.dumps(v_item, ensure_ascii=False).encode("utf-8")
                 )
-                items = dict(ordered[:MAX_CACHED_API_DOCS])
+                if bounded and total_bytes + est > MAX_CACHED_API_TOTAL_BYTES:
+                    break
+                bounded[k_item] = v_item
+                total_bytes += est
+            items = bounded
             doc = {
                 "schema": API_CACHE_SCHEMA_VERSION,
                 "kind": API_CACHE_KIND,
@@ -1502,7 +1540,7 @@ def remove_cached_api_doc(
         return
     key = api_cache_key(owner_id, drive_account_id)
     try:
-        with repo.store.dispatch_lock() as acquired:
+        with _acquire_dispatch_lock_retry(repo, timeout=1.5) as acquired:
             if not acquired:
                 return
             existing = repo.store.get("settings", key, owner_id)
@@ -1597,19 +1635,26 @@ def save_captured_canvas_api(
     }
     key = captured_api_cache_key(owner_id, drive_account_id)
     try:
-        with repo.store.dispatch_lock() as acquired:
+        with _acquire_dispatch_lock_retry(repo, timeout=1.5) as acquired:
             if not acquired:
                 return entry
             existing = repo.store.get("settings", key, owner_id)
             items = dict(existing.get("items")) if isinstance(existing, dict) and isinstance(existing.get("items"), dict) else {}
             items[norm_canvas] = entry
-            if len(items) > MAX_CAPTURED_API_DOCS:
-                ordered = sorted(
-                    items.items(),
-                    key=lambda kv: float((kv[1] or {}).get("captured_at") or 0.0),
-                    reverse=True,
-                )
-                items = dict(ordered[:MAX_CAPTURED_API_DOCS])
+            ordered = sorted(
+                items.items(),
+                key=lambda kv: float((kv[1] or {}).get("captured_at") or 0.0),
+                reverse=True,
+            )[:MAX_CAPTURED_API_DOCS]
+            bounded: dict[str, Any] = {}
+            total_bytes = 0
+            for k_item, v_item in ordered:
+                est = len(json.dumps(v_item, ensure_ascii=False).encode("utf-8"))
+                if bounded and total_bytes + est > MAX_CACHED_API_TOTAL_BYTES:
+                    break
+                bounded[k_item] = v_item
+                total_bytes += est
+            items = bounded
             doc = {
                 "schema": CAPTURED_API_SCHEMA_VERSION,
                 "kind": CAPTURED_API_KIND,
@@ -1639,7 +1684,7 @@ def clear_captured_canvas_api(
         return
     key = captured_api_cache_key(owner_id, drive_account_id)
     try:
-        with repo.store.dispatch_lock() as acquired:
+        with _acquire_dispatch_lock_retry(repo, timeout=1.5) as acquired:
             if not acquired:
                 return
             existing = repo.store.get("settings", key, owner_id)

@@ -222,7 +222,7 @@ def test_inspector_recovers_valid_visual_graph_from_bundle(client):
     assert result["models_ready"] is False
 
 
-def test_catalog_items_include_workflow_reference_counts(client):
+def test_catalog_items_ignore_retired_workflow_dependencies_and_allow_delete(client):
     c, repo = client
     owner = "library-http-owner"
     m1 = repo.create("model_library", owner, {
@@ -233,7 +233,7 @@ def test_catalog_items_include_workflow_reference_counts(client):
         "display_name": "Unused LoRA", "filename": "unused.safetensors", "model_type": "loras",
         "architecture": "FLUX", "state": "ready", "size": 2048, "managed_file": False,
     })
-    # Referenced twice in workflow A (counts as 1 workflow) and once in workflow B (total 2 workflows)
+    # Legacy v1 model_dependencies rows should neither inflate counts nor crash model deletion in v2
     repo.create("model_dependencies", owner, {
         "workflow_id": "wf-a",
         "dependencies": [
@@ -241,16 +241,16 @@ def test_catalog_items_include_workflow_reference_counts(client):
             {"id": "d2", "node_id": "2", "model_id": m1["id"]},
         ],
     })
-    repo.create("model_dependencies", owner, {
-        "workflow_id": "wf-b",
-        "dependencies": [{"id": "d3", "node_id": "3", "model_id": m1["id"]}],
-    })
 
     items = {item["id"]: item for item in c.get("/api/gpu/model-library").json()["data"]["items"]}
-    assert items[m1["id"]]["reference_count"] == 2
+    assert items[m1["id"]]["reference_count"] == 0
     assert items[m1["id"]]["managed_file"] is True
     assert items[m2["id"]]["reference_count"] == 0
     assert items[m2["id"]]["managed_file"] is False
+
+    deleted = c.delete(f"/api/gpu/model-library/{m1['id']}")
+    assert deleted.status_code == 200, deleted.text
+    assert deleted.json()["data"]["removed"] == m1["id"]
 
 
 def test_http_civitai_red_resolve_and_add_roundtrip(client, monkeypatch):

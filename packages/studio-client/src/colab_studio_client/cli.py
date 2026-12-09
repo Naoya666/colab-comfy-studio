@@ -1034,14 +1034,14 @@ def _cmd_jobs(client: StudioClient, args: argparse.Namespace) -> Any:
 
 
 def _cmd_gallery(client: StudioClient, args: argparse.Namespace) -> Any:
-    items = client.gallery(query=args.query)
+    items = client.gallery(query=args.query, source=getattr(args, "source", "auto"))
     return summarize_gallery_items(items, limit=args.limit, full=args.full)
 
 
 def _cmd_gen(client: StudioClient, args: argparse.Namespace) -> Any:
     sub = args.gen_cmd
     if sub == "gallery":
-        items = client.gallery(query=args.query)
+        items = client.gallery(query=args.query, source=getattr(args, "source", "auto"))
         return summarize_gallery_items(items, limit=args.limit, full=args.full)
     if sub == "download":
         path = client.download_asset(args.asset_id, args.out)
@@ -1368,6 +1368,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_gal = sub.add_parser("gallery", help="List/search generated gallery works (compact & limited by default)")
     p_gal.add_argument("--q", dest="query")
     p_gal.add_argument("--limit", type=int, default=20, help="Max items to return (default: 20)")
+    p_gal.add_argument("--source", choices=["auto", "native", "legacy"], default="auto", help="Gallery source (default: auto = Native Drive outputs with legacy fallback)")
     p_gal.add_argument("--full", action="store_true", help="Return full gallery asset records")
 
     # gen (Gallery & asset download)
@@ -1376,25 +1377,26 @@ def build_parser() -> argparse.ArgumentParser:
     p_gg = g_sub.add_parser("gallery", help="List/search generated gallery works (compact & limited by default)")
     p_gg.add_argument("--q", dest="query")
     p_gg.add_argument("--limit", type=int, default=20, help="Max items to return (default: 20)")
+    p_gg.add_argument("--source", choices=["auto", "native", "legacy"], default="auto", help="Gallery source (default: auto = Native Drive outputs with legacy fallback)")
     p_gg.add_argument("--full", action="store_true", help="Return full gallery asset records")
     p_gd = g_sub.add_parser("download", help="Download a Studio asset by ID")
     p_gd.add_argument("asset_id")
     p_gd.add_argument("-o", "--out", required=True)
 
     # reverse (Image Prompt Reverse)
-    p_rev = sub.add_parser("reverse", help="Reverse-engineer prompts/tags from an image (HF Space WD14, Colab VLM, or mock)")
+    p_rev = sub.add_parser("reverse", help="Reverse-engineer prompts/tags from an image (HF Space WD14, LLM Vision API, Colab VLM, or mock)")
     rev_sub = p_rev.add_subparsers(dest="reverse_cmd", required=True)
     p_rcat = rev_sub.add_parser("catalog", help="List available image reverse models")
-    p_rcat.add_argument("--provider", choices=["hf_space", "colab", "mock"], default="hf_space")
+    p_rcat.add_argument("--provider", choices=["hf_space", "llm_api", "colab", "mock"], default="hf_space")
     p_rrun = rev_sub.add_parser("run", help="Run an image prompt reverse job")
     p_rrun.add_argument("--file", help="Local image file path")
     p_rrun.add_argument("--asset-id", help="Existing Studio asset ID")
     p_rrun.add_argument("--url", help="Remote image URL")
-    p_rrun.add_argument("--provider", choices=["hf_space", "colab", "mock"], default="hf_space")
+    p_rrun.add_argument("--provider", choices=["hf_space", "llm_api", "colab", "mock"], default="hf_space")
     p_rrun.add_argument("--model-key", default="wd14-eva02-large-v3")
     p_rrun.add_argument("--tag-model-key")
     p_rrun.add_argument("--output-style", default="danbooru_tags")
-    p_rrun.add_argument("--target-mode", choices=["hf_space", "create_new", "reuse_instance"])
+    p_rrun.add_argument("--target-mode", choices=["hf_space", "llm_api", "create_new", "reuse_instance"])
     p_rrun.add_argument("--instance-id")
     p_rrun.add_argument("--gpu")
     p_rrun.add_argument("--account-id")

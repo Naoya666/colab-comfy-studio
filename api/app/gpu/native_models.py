@@ -2440,21 +2440,27 @@ class LocalModels:
                 if initial_response is not None and attempt == 0:
                     resp = initial_response
                     initial_response = None
-                    self._consume_single_response(
-                        resp,
-                        scratch,
-                        plan,
-                        update,
-                        state,
-                        offset=offset,
-                        need_sha256=need_sha256,
-                        need_md5=need_md5,
-                        attempt=attempt,
-                        deadline=deadline,
-                        allow_evict=allow_evict,
-                        protected=protected,
-                        evictions_out=evictions_out,
-                    )
+                    try:
+                        self._consume_single_response(
+                            resp,
+                            scratch,
+                            plan,
+                            update,
+                            state,
+                            offset=offset,
+                            need_sha256=need_sha256,
+                            need_md5=need_md5,
+                            attempt=attempt,
+                            deadline=deadline,
+                            allow_evict=allow_evict,
+                            protected=protected,
+                            evictions_out=evictions_out,
+                        )
+                    finally:
+                        try:
+                            resp.close()
+                        except Exception:
+                            pass
                 else:
                     with source.stream(url, offset=offset, validator=state["etag"], drive_token=drive_token) as response:
                         self._consume_single_response(
@@ -2478,6 +2484,26 @@ class LocalModels:
             except DiskSpaceError:
                 raise
             except (ModelError, httpx.HTTPError, ValueError) as exc:
+                if isinstance(exc, ModelError):
+                    msg = str(exc)
+                    non_retryable = any(
+                        token in msg
+                        for token in (
+                            "访问被拒绝",
+                            "未找到",
+                            "无效或已过期",
+                            "未返回模型文件",
+                            "大小与登记值不符",
+                            "压缩传输",
+                            "下载内容超过声明",
+                            "内部、保留或本地网络",
+                            "HTTP 401",
+                            "HTTP 403",
+                            "HTTP 404",
+                        )
+                    )
+                    if non_retryable:
+                        raise
                 if attempt == 2:
                     raise ModelError(str(exc) if isinstance(exc, ModelError) else "模型下载连接中断") from None
                 if state["written"] == state["total"]:
@@ -2514,7 +2540,7 @@ class LocalModels:
             offset=0,
             end=0,
             drive_token=drive_token,
-            keep_alive=True,
+            keep_alive=False,
             allow_statuses={200, 206, 405, 416, 501},
         ) as probe_resp:
             if probe_resp.status_code == 200:
@@ -2618,6 +2644,17 @@ class LocalModels:
         verify_result: list[tuple[str | None, str | None, int]] = []
         verify_err: list[BaseException | None] = [None]
         verifier_thread: threading.Thread | None = None
+        seg_client: httpx.Client | None = None
+        if isinstance(getattr(source.client, "_transport", None), httpx.HTTPTransport):
+            seg_client = httpx.Client(
+                timeout=source.client.timeout,
+                follow_redirects=False,
+                trust_env=False,
+                limits=httpx.Limits(max_connections=effective_workers + 4, max_keepalive_connections=effective_workers + 4),
+            )
+            seg_source = SourceHTTP(source.tokens, client=seg_client, resolver=source.resolver)
+        else:
+            seg_source = source
 
         try:
             try:
@@ -2700,10 +2737,12 @@ class LocalModels:
                         raise _RangeFallback(f"refreshed probe returned HTTP {refreshed['status_code']}")
                     ref_bounds = RANGE.fullmatch((refreshed.get("content_range") or "").strip())
                     if not ref_bounds or int(ref_bounds[3]) != total:
-                        raise ModelError("来源续传身份已变化，重新下载")
+                        fallback_event.set()
+                        raise _RangeFallback("来源续传身份已变化，回退重下")
                     ref_etag = refreshed.get("etag")
                     if etag and ref_etag and ref_etag != etag:
-                        raise ModelError("来源续传身份已变化，重新下载")
+                        fallback_event.set()
+                        raise _RangeFallback("来源续传身份已变化，回退重下")
                     worker_url_box[0] = refreshed.get("final_url") or url
 
             def _fetch_segment(seg: tuple[int, int, int]) -> None:
@@ -2719,20 +2758,20 @@ class LocalModels:
                     cur_url = worker_url_box[0]
                     try:
                         with self._range_sem:
-                            with source.stream(
+                            with seg_source.stream(
                                 cur_url,
                                 offset=pos,
                                 end=seg_end,
                                 validator=etag,
                                 drive_token=worker_drive_token,
                                 keep_alive=True,
-                                allow_statuses={200, 206, 401, 403, 405, 416, 429, 500, 501, 502, 503, 504},
+                                allow_statuses={200, 206, 400, 401, 403, 405, 416, 429, 500, 501, 502, 503, 504},
                             ) as response:
                                 code = response.status_code
                                 if code in _RANGE_UNSUPPORTED_STATUSES:
                                     fallback_event.set()
                                     raise _RangeFallback(f"segment {idx} returned HTTP {code}")
-                                if code in {401, 403}:
+                                if code in {400, 401, 403}:
                                     if redirected and attempt < 3:
                                         _refresh_redirect_url(cur_url)
                                         continue
@@ -2749,7 +2788,8 @@ class LocalModels:
                                     raise ModelError("来源返回了不受支持的压缩传输")
                                 seg_etag = response.headers.get("etag")
                                 if etag and seg_etag and seg_etag != etag:
-                                    raise ModelError("来源续传身份已变化，重新下载")
+                                    fallback_event.set()
+                                    raise _RangeFallback("来源续传身份已变化，回退重下")
                                 seg_bounds = RANGE.fullmatch((response.headers.get("content-range") or "").strip())
                                 if (
                                     not seg_bounds
@@ -2775,7 +2815,11 @@ class LocalModels:
                                     pos += len(chunk)
                                     with progress_lock:
                                         done_bytes[0] = min(total, done_bytes[0] + len(chunk))
-                                        update(bytes=done_bytes[0], total=total, attempt=1)
+                                        cur_done = done_bytes[0]
+                                        update(bytes=cur_done, total=total, attempt=1)
+                                    with self._state_lock:
+                                        if scratch in self._reserved_bytes:
+                                            self._reserved_bytes[scratch] = max(0, total - cur_done)
                         if pos > seg_end:
                             with verify_cond:
                                 completed_segs.add(idx)
@@ -2838,9 +2882,14 @@ class LocalModels:
                 download_done[0] = True
                 verify_cond.notify_all()
             if verifier_thread is not None:
-                verifier_thread.join(timeout=5.0)
+                verifier_thread.join()
             raise
         finally:
+            if seg_client is not None:
+                try:
+                    seg_client.close()
+                except Exception:
+                    pass
             os.close(fd)
 
         actual_size = scratch.stat().st_size

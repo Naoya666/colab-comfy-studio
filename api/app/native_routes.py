@@ -13,7 +13,7 @@ from urllib.parse import urlsplit
 from uuid import uuid4
 
 import httpx
-from fastapi import APIRouter, Body, Depends, Query, Request, Response
+from fastapi import APIRouter, Body, Depends, Query, Request
 
 from . import native_api, native_model_api
 from .api_access import build_access_urls, get_or_create_path_code, peek_path_code, reset_path_code
@@ -1159,6 +1159,18 @@ async def save_workflow(body: dict, request: Request, user=Depends(current_user)
                 body={"name": body["name"], "workflow": body["workflow"], "overwrite": body.get("overwrite", False)},
             )
         await asyncio.to_thread(native_workspace.invalidate_workspace_cache, user["id"], repo=repo)
+        saved_path = (result.get("path") if isinstance(result, dict) else None) or body["name"]
+        drive_acct = await asyncio.to_thread(
+            native_workflow_prefs.resolve_drive_account_id, repo, user["id"], lease=lease,
+        )
+        await asyncio.to_thread(
+            native_workflow_prefs.upsert_cached_api_doc,
+            repo,
+            user["id"],
+            saved_path,
+            body["workflow"],
+            drive_account_id=drive_acct,
+        )
         return ok(result, request, 201)
     finally:
         await asyncio.to_thread(native.update_write, repo, lease, write_id, finished=True)
@@ -1179,6 +1191,15 @@ async def delete_workflow(source: str, path: str, request: Request, user=Depends
                 body={"source": source, "path": path},
             )
         await asyncio.to_thread(native_workspace.invalidate_workspace_cache, user["id"], repo=repo)
+        drive_acct = await asyncio.to_thread(
+            native_workflow_prefs.resolve_drive_account_id, repo, user["id"], lease=lease,
+        )
+        await asyncio.to_thread(
+            native_workflow_prefs.remove_cached_api_doc, repo, user["id"], path, drive_account_id=drive_acct,
+        )
+        await asyncio.to_thread(
+            native_workflow_prefs.clear_bindings_for_api_path, repo, user["id"], path, drive_account_id=drive_acct,
+        )
         return ok(result, request)
     finally:
         await asyncio.to_thread(native.update_write, repo, lease, write_id, finished=True)
@@ -2364,7 +2385,7 @@ async def unbind_native_workflow_api(
     if delete_warmup_file and prev_api_path:
         try:
             await asyncio.to_thread(
-                native_workspace.run_workflow_action,
+                native_workspace.apply_workflow_action,
                 repo,
                 user["id"],
                 action="trash",
@@ -2441,6 +2462,24 @@ async def export_native_workflow_tavern(
 
 _SAFE_COMFY_NAME_RE = re.compile(r"^[^/\\\x00-\x1f]{1,200}$")
 _SAFE_COMFY_SUBFOLDER_RE = re.compile(r"^[A-Za-z0-9._/\- ]{0,200}$")
+_SAFE_INLINE_MEDIA_TYPES = frozenset({
+    "image/png",
+    "image/jpeg",
+    "image/jpg",
+    "image/webp",
+    "image/gif",
+    "image/avif",
+    "video/mp4",
+    "video/webm",
+    "video/quicktime",
+    "audio/mpeg",
+    "audio/wav",
+    "audio/x-wav",
+    "audio/flac",
+    "audio/ogg",
+    "audio/mp4",
+    "audio/webm",
+})
 _MAX_CREATE_UPLOAD_BYTES = 32 * 1024 * 1024
 _VIDEO_EXTS = frozenset({".mp4", ".webm", ".mov", ".mkv"})
 _AUDIO_EXTS = frozenset({".wav", ".mp3", ".flac", ".ogg"})
@@ -2797,18 +2836,48 @@ async def upload_native_create_image(request: Request, user=Depends(current_user
     else:
         form = await request.form()
         upload = form.get("file")
-        if upload is None or not hasattr(upload, "read"):
-            raise APIError("VALIDATION_ERROR", "请上传有效的参考图片文件", 422)
-        raw_bytes = await upload.read()
-        filename = str(getattr(upload, "filename", None) or "reference.png")
-        mime = str(getattr(upload, "content_type", None) or "image/png")
+        try:
+            if upload is None or not hasattr(upload, "read"):
+                raise APIError("VALIDATION_ERROR", "请上传有效的参考图片文件", 422)
+            buf = bytearray()
+            while True:
+                chunk = await upload.read(65536)
+                if not chunk:
+                    break
+                if len(buf) + len(chunk) > _MAX_CREATE_UPLOAD_BYTES:
+                    raise APIError("PAYLOAD_TOO_LARGE", "参考图片不能超过 32 MiB", 413)
+                buf.extend(chunk)
+            raw_bytes = bytes(buf)
+            filename = str(getattr(upload, "filename", None) or "reference.png")
+            mime = str(getattr(upload, "content_type", None) or "image/png")
+        finally:
+            if upload is not None and hasattr(upload, "close"):
+                try:
+                    await upload.close()
+                except Exception:
+                    pass
+            try:
+                await form.close()
+            except Exception:
+                pass
 
     if not raw_bytes:
         raise APIError("VALIDATION_ERROR", "上传的参考图为空", 422)
     if len(raw_bytes) > _MAX_CREATE_UPLOAD_BYTES:
         raise APIError("PAYLOAD_TOO_LARGE", "参考图片不能超过 32 MiB", 413)
-    if not mime.startswith("image/"):
-        raise APIError("VALIDATION_ERROR", "参考图仅支持图片格式（PNG / JPG / WebP）", 422)
+
+    detected_mime: str | None = None
+    if raw_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+        detected_mime = "image/png"
+    elif raw_bytes.startswith(b"\xff\xd8\xff"):
+        detected_mime = "image/jpeg"
+    elif len(raw_bytes) >= 12 and raw_bytes[:4] == b"RIFF" and raw_bytes[8:12] == b"WEBP":
+        detected_mime = "image/webp"
+    elif raw_bytes.startswith((b"GIF87a", b"GIF89a")):
+        detected_mime = "image/gif"
+    if detected_mime is None:
+        raise APIError("VALIDATION_ERROR", "参考图仅支持 PNG / JPG / WebP / GIF 图片格式", 422)
+    mime = detected_mime
 
     safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", filename.split("/")[-1].split("\\")[-1])[:120] or "reference.png"
 
@@ -3197,12 +3266,20 @@ async def view_native_create_output(
     download: bool = Query(default=False),
     user=Depends(current_user),
 ):
-    """Proxy an output image/video from live Native ComfyUI /view without duplicating to VPS disk."""
+    """Stream an output image/video from live Native ComfyUI /view without buffering or duplicating to VPS disk."""
     from urllib.parse import quote as url_quote
+
+    from fastapi.responses import StreamingResponse
 
     if not _SAFE_COMFY_NAME_RE.fullmatch(filename) or filename in {".", ".."}:
         raise APIError("VALIDATION_ERROR", "文件名格式无效", 422)
-    if not _SAFE_COMFY_SUBFOLDER_RE.fullmatch(subfolder) or ".." in subfolder.split("/"):
+    if (
+        not _SAFE_COMFY_SUBFOLDER_RE.fullmatch(subfolder)
+        or subfolder.startswith("/")
+        or subfolder.endswith("/")
+        or "//" in subfolder
+        or ".." in subfolder.split("/")
+    ):
         raise APIError("VALIDATION_ERROR", "子目录格式无效", 422)
     if type not in {"output", "temp", "input"}:
         raise APIError("VALIDATION_ERROR", "输出类型无效", 422)
@@ -3211,23 +3288,60 @@ async def view_native_create_output(
     lease = await asyncio.to_thread(_require_ready_native_lease, repo, user["id"])
     base, auth = await native.backend_async(repo, user["id"], lease, request.app)
 
-    async with _http_client(request.app) as client:
-        resp = await client.get(
+    req_headers = dict(auth)
+    range_hdr = request.headers.get("range")
+    if range_hdr:
+        req_headers["Range"] = range_hdr
+
+    client = _http_client(request.app)
+    try:
+        req = client.build_request(
+            "GET",
             f"{base.rstrip('/')}/view",
             params={"filename": filename, "subfolder": subfolder, "type": type},
-            headers=auth,
-            timeout=30.0,
+            headers=req_headers,
+            timeout=httpx.Timeout(30.0, read=120.0),
         )
+        resp = await client.send(req, stream=True)
+    except httpx.HTTPError as exc:
+        await client.aclose()
+        raise APIError("NATIVE_VIEW_FAILED", "读取原生输出连接失败，请确认原生 ComfyUI 在线", 502) from exc
+
     if resp.status_code == 404:
+        await resp.aclose()
+        await client.aclose()
         raise APIError("NOT_FOUND", "输出文件在当前 ComfyUI 实例中不存在（如已关机请在「作品 → 原生作品」中查看）", 404)
     if resp.status_code >= 400:
-        raise APIError("NATIVE_VIEW_FAILED", f"读取原生输出失败（HTTP {resp.status_code}）", 502)
+        status_code = resp.status_code
+        await resp.aclose()
+        await client.aclose()
+        raise APIError("NATIVE_VIEW_FAILED", f"读取原生输出失败（HTTP {status_code}）", 502)
 
-    media_type = resp.headers.get("content-type", "application/octet-stream")
-    headers = {"Cache-Control": "private, max-age=3600"}
-    if download:
+    raw_ctype = (resp.headers.get("content-type") or "application/octet-stream").split(";", 1)[0].strip().lower()
+    safe_inline = (not download) and (raw_ctype in _SAFE_INLINE_MEDIA_TYPES)
+    media_type = raw_ctype if safe_inline else "application/octet-stream"
+    headers = {
+        "Cache-Control": "private, max-age=3600",
+        "X-Content-Type-Options": "nosniff",
+        "Vary": "Cookie, Authorization",
+    }
+    for passthrough_key in ("content-length", "content-range", "accept-ranges", "etag"):
+        val = resp.headers.get(passthrough_key)
+        if val:
+            headers[passthrough_key.title()] = val
+    if not safe_inline:
         headers["Content-Disposition"] = f"attachment; filename*=UTF-8''{url_quote(filename)}"
-    return Response(content=resp.content, media_type=media_type, headers=headers)
+
+    async def _stream_body():
+        try:
+            async for chunk in resp.aiter_bytes(65536):
+                if chunk:
+                    yield chunk
+        finally:
+            await resp.aclose()
+            await client.aclose()
+
+    return StreamingResponse(_stream_body(), status_code=resp.status_code, media_type=media_type, headers=headers)
 
 
 @router.post("/create/interrupt")

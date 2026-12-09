@@ -35,9 +35,9 @@ from app.gpu.model_transfer_colab import (
     get_active_transfer_instance,
     resolve_transfer_mode,
 )
-from app.gpu.specs import CPU_TRANSFER_SPEC_KEY as PREP_SPEC_KEY
 from app.gpu.repository import Repository
 from app.gpu.scheduler import Scheduler
+from app.gpu.specs import CPU_TRANSFER_SPEC_KEY as PREP_SPEC_KEY
 from app.main import app
 from cryptography.fernet import Fernet
 from fastapi.testclient import TestClient

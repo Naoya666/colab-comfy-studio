@@ -15,15 +15,12 @@ from .gpu.colab import GoogleColabProvider
 from .gpu.compute import GpuConfig
 from .gpu.cu_guard import CuGuardService
 from .gpu.google import GoogleService
-from .gpu.hashing import digest
 from .gpu.model_download_priority import (
     model_download_priority_settings,
     save_model_download_priority_settings,
 )
 from .gpu.rates import (
-    dynamic_rate_map,
     dynamic_rates_overview,
-    minute_rate,
     recalculate_dynamic_rates,
     reset_dynamic_rates,
 )

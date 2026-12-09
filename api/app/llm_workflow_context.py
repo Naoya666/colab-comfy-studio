@@ -297,32 +297,18 @@ def _collect_active_lora_info(
     """Return (active_lora_summaries, trigger_notes)."""
     summaries = list(graph_loras)
     triggers: list[str] = []
-    curated_map = {item["id"]: item for item in lora_registry.CURATED}
 
     raw_loras = params_snapshot.get("loras")
     if isinstance(raw_loras, list):
         for entry in raw_loras:
             if isinstance(entry, str) and entry.strip():
-                cid = entry.strip()
-                if cid in curated_map:
-                    c = curated_map[cid]
-                    summaries.append(f"{c['label']} (w={c.get('strength', 1.0)})")
-                    if c.get("note"):
-                        triggers.append(f"{c['id']}: {c['note']}")
-                else:
-                    summaries.append(cid)
+                summaries.append(entry.strip())
             elif isinstance(entry, dict):
                 if entry.get("enabled") is False:
                     continue
                 lid = str(entry.get("id") or entry.get("name") or entry.get("filename") or "").strip()
                 strength = _as_float(entry.get("strength") or entry.get("weight"))
-                if lid in curated_map:
-                    c = curated_map[lid]
-                    w = strength if strength is not None else c.get("strength", 1.0)
-                    summaries.append(f"{c['label']} (w={w:g})")
-                    if c.get("note"):
-                        triggers.append(f"{c['id']}: {c['note']}")
-                elif lid:
+                if lid:
                     summaries.append(f"{lid} (w={strength:g})" if strength is not None else lid)
                 trig = entry.get("trigger_words") or entry.get("triggers")
                 if isinstance(trig, str) and trig.strip():
@@ -359,6 +345,32 @@ def _compact_raw_json(template: dict[str, Any] | None) -> str:
     return encoded[: MAX_RAW_JSON_BYTES - 3].decode("utf-8", errors="ignore") + "..."
 
 
+def _format_fixed_prompts_summary(fixed: Any) -> str:
+    if not isinstance(fixed, dict):
+        return ""
+    lines: list[str] = []
+    for role, label in (("positive", "Positive fixed"), ("negative", "Negative fixed")):
+        slot = fixed.get(role)
+        if not isinstance(slot, dict) or not slot.get("enabled"):
+            continue
+        prefix = str(slot.get("prefix") or "").strip()
+        suffix = str(slot.get("suffix") or "").strip()
+        legacy = str(slot.get("text") or "").strip()
+        if not prefix and not suffix and legacy:
+            if str(slot.get("position") or "prefix") == "suffix":
+                suffix = legacy
+            else:
+                prefix = legacy
+        parts = []
+        if prefix:
+            parts.append(f"prefix={prefix}")
+        if suffix:
+            parts.append(f"suffix={suffix}")
+        if parts:
+            lines.append(f"{label}: {'; '.join(parts)}")
+    return "\n".join(lines)
+
+
 def build_workflow_context(
     store,
     owner_id: str,
@@ -368,22 +380,215 @@ def build_workflow_context(
     params_snapshot: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build workflow profile, effective_slots, and workflow macros for the LLM prompt assistant."""
+    from types import SimpleNamespace
+
+    from .gpu import native_form, native_workflow_prefs
+
     snap = dict(params_snapshot) if isinstance(params_snapshot, dict) else {}
-    effective_slots = compute_effective_slots(None, snap)
+    wkey_raw = str(workflow_id or "").strip()
+
+    pref_item: dict[str, Any] = {}
+    api_graph: dict[str, Any] | None = None
+    workflow_key = ""
+    workflow_title = ""
+    workflow_desc = ""
+    workflow_notes = ""
+    fixed_prompts_text = ""
+
+    if wkey_raw and ":" in wkey_raw:
+        src_part, path_part = wkey_raw.split(":", 1)
+        if src_part in {"comfy", "warmup"} and path_part.strip():
+            try:
+                norm_src, norm_path = native_workflow_prefs.validate_workflow_ref(src_part, path_part)
+                workflow_key = native_workflow_prefs.workflow_key(norm_src, norm_path)
+                repo_like = SimpleNamespace(store=store)
+                drive_acct = native_workflow_prefs._resolve_read_only_drive_account_id(repo_like, owner_id)
+                prefs_doc = native_workflow_prefs.load_prefs(repo_like, owner_id, drive_acct)
+                pref_item = dict((prefs_doc.get("items") or {}).get(workflow_key) or {})
+                workflow_title = str(
+                    pref_item.get("display_name") or native_workflow_prefs.default_workflow_title(norm_path)
+                ).strip()
+                workflow_desc = str(pref_item.get("description") or "").strip()
+                workflow_notes = str(pref_item.get("llm_prompt_notes") or "").strip()
+                fixed_prompts_text = _format_fixed_prompts_summary(pref_item.get("fixed_prompts"))
+
+                if norm_src == "warmup":
+                    cached = native_workflow_prefs.get_cached_api_doc(
+                        repo_like, owner_id, norm_path, drive_account_id=drive_acct
+                    )
+                    if isinstance(cached, dict) and isinstance(cached.get("api_graph"), dict):
+                        api_graph = cached["api_graph"]
+                else:
+                    bound_api = pref_item.get("bound_api_path")
+                    if isinstance(bound_api, str) and bound_api.strip():
+                        cached_bound = native_workflow_prefs.get_cached_api_doc(
+                            repo_like, owner_id, bound_api.strip(), drive_account_id=drive_acct
+                        )
+                        if isinstance(cached_bound, dict) and isinstance(cached_bound.get("api_graph"), dict):
+                            api_graph = cached_bound["api_graph"]
+                    if api_graph is None:
+                        captured = native_workflow_prefs.get_captured_canvas_api(
+                            repo_like, owner_id, norm_path, drive_account_id=drive_acct
+                        )
+                        if isinstance(captured, dict) and isinstance(captured.get("api_graph"), dict):
+                            api_graph = captured["api_graph"]
+            except Exception:
+                pass
+
+    if not workflow_key and not api_graph:
+        effective_slots = compute_effective_slots(None, snap)
+        has_neg_snap = "negative_prompt" in snap or "negative" in snap
+        if has_neg_snap and not effective_slots.get("negative_effective"):
+            effective_slots = {
+                **effective_slots,
+                "negative_key": "negative_prompt" if "negative_prompt" in snap else "negative",
+                "negative_effective": True,
+                "negative_disabled_reason": None,
+            }
+        slot_desc = (
+            "Positive + Negative prompt slots."
+            if effective_slots.get("negative_effective")
+            else "Positive prompt slot only."
+        )
+        return {
+            "workflow_id": workflow_id,
+            "workflow_key": "",
+            "workflow_version": "",
+            "workflow_title": "",
+            "dialect": "natural",
+            "dialect_guide": dialect_guide_text("natural"),
+            "effective_slots": effective_slots,
+            "workflow_context": "No specific ComfyUI workflow bound; generate clear, high-quality prompts.",
+            "workflow_models": "",
+            "workflow_slots": slot_desc,
+            "workflow_notes": "",
+            "workflow_raw_json": "",
+            "lora_triggers": "",
+            "fixed_prompts": "",
+            "json_schema": "",
+        }
+
+    models_info = _extract_models_from_workflow({"api_graph": api_graph} if api_graph else None)
+    extra_model_names = [
+        *models_info["checkpoints"],
+        *models_info["encoders"],
+        *models_info["loras"],
+    ]
+    dialect = detect_workflow_dialect(
+        workflow_key=workflow_key,
+        title=workflow_title,
+        extra_model_names=extra_model_names,
+    )
+
+    fields: list[dict[str, Any]] = []
+    if isinstance(api_graph, dict) and api_graph:
+        try:
+            inspected = native_form.inspect_api_graph_form(
+                api_graph,
+                custom_fields=pref_item.get("form_fields") if isinstance(pref_item.get("form_fields"), list) else None,
+            )
+            fields = list(inspected.get("fields") or [])
+        except Exception:
+            fields = []
+
+    positive_key: str | None = None
+    negative_key: str | None = None
+    reference_slots: list[dict[str, Any]] = []
+    cfg_val: float | None = _as_float(snap.get("cfg"))
+
+    for field in fields:
+        fkey = str(field.get("key") or "")
+        fkind = str(field.get("kind") or "")
+        if fkey == "positive_prompt" and positive_key is None:
+            positive_key = fkey
+        elif fkey == "negative_prompt" and negative_key is None:
+            negative_key = fkey
+        elif fkey == "cfg" and cfg_val is None:
+            cfg_val = _as_float(field.get("default"))
+        elif fkind == "image":
+            val = snap.get(fkey)
+            reference_slots.append({
+                "key": fkey,
+                "label": str(field.get("label") or fkey),
+                "has_image": bool(val and str(val).strip()),
+            })
+
+    if positive_key is None:
+        positive_key = "positive_prompt" if "positive_prompt" in snap else "prompt"
+    if negative_key is None and ("negative_prompt" in snap or "negative" in snap):
+        negative_key = "negative_prompt" if "negative_prompt" in snap else "negative"
+
+    negative_effective = False
+    negative_disabled_reason: str | None = None
+    if negative_key:
+        if cfg_val is not None and cfg_val <= 1.0:
+            negative_effective = False
+            negative_disabled_reason = f"CFG={cfg_val:g} <= 1.0，负向提示词不生效"
+        else:
+            negative_effective = True
+
+    effective_slots = {
+        "positive_key": positive_key,
+        "negative_key": negative_key,
+        "negative_effective": negative_effective,
+        "negative_disabled_reason": negative_disabled_reason,
+        "json_param_key": None,
+        "json_schema": None,
+        "reference_slots": reference_slots,
+    }
+
+    active_loras, lora_triggers_list = _collect_active_lora_info(snap, models_info["loras"])
+    model_lines: list[str] = []
+    if models_info["checkpoints"]:
+        model_lines.append("Checkpoints / UNet: " + ", ".join(models_info["checkpoints"]))
+    if models_info["encoders"]:
+        model_lines.append("Text Encoders / CLIP: " + ", ".join(models_info["encoders"]))
+    if active_loras:
+        model_lines.append("LoRAs: " + ", ".join(active_loras))
+    workflow_models_text = "\n".join(model_lines)
+
+    modality = _infer_modality(workflow_key, workflow_title, reference_slots)
+    slot_parts = [f"Positive slot: {positive_key}"]
+    if negative_effective and negative_key:
+        slot_parts.append(f"Negative slot: {negative_key} (active)")
+    elif negative_disabled_reason:
+        slot_parts.append(f"Negative slot disabled ({negative_disabled_reason})")
+    else:
+        slot_parts.append("Negative slot: none")
+    if reference_slots:
+        ref_desc = ", ".join(f"{s['label']}({'loaded' if s['has_image'] else 'empty'})" for s in reference_slots)
+        slot_parts.append(f"Reference images: {ref_desc}")
+    workflow_slots_text = "; ".join(slot_parts) + "."
+
+    haystack = " ".join(p for p in (workflow_key, workflow_title, *extra_model_names) if p)
+    context_lines = [
+        f"Workflow: {workflow_title or workflow_key} ({modality})",
+        f"Style guidance: {_base_model_archetype_guidance(haystack)}",
+    ]
+    if workflow_desc:
+        context_lines.append(f"Description: {workflow_desc}")
+    if workflow_models_text:
+        context_lines.append(workflow_models_text)
+    context_lines.append(f"Slots: {workflow_slots_text}")
+    if workflow_notes:
+        context_lines.append(f"Workflow prompt notes: {workflow_notes}")
+    if fixed_prompts_text:
+        context_lines.append(f"Fixed prompts already injected by Studio:\n{fixed_prompts_text}")
+
     return {
         "workflow_id": workflow_id,
-        "workflow_key": "",
+        "workflow_key": workflow_key,
         "workflow_version": "",
-        "workflow_title": "",
-        "dialect": "natural",
-        "dialect_guide": dialect_guide_text("natural"),
+        "workflow_title": workflow_title,
+        "dialect": dialect,
+        "dialect_guide": dialect_guide_text(dialect),
         "effective_slots": effective_slots,
-        "workflow_context": "No specific ComfyUI workflow bound; generate clear, high-quality prompts.",
-        "workflow_models": "",
-        "workflow_slots": "Positive prompt slot only.",
-        "workflow_notes": "",
-        "workflow_raw_json": "",
-        "lora_triggers": "",
-        "fixed_prompts": "",
+        "workflow_context": "\n".join(context_lines),
+        "workflow_models": workflow_models_text,
+        "workflow_slots": workflow_slots_text,
+        "workflow_notes": workflow_notes,
+        "workflow_raw_json": _compact_raw_json(api_graph),
+        "lora_triggers": "\n".join(lora_triggers_list),
+        "fixed_prompts": fixed_prompts_text,
         "json_schema": "",
     }

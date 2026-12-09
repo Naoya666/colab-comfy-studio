@@ -13,13 +13,13 @@ from collections import defaultdict, deque
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, urljoin, urlsplit
 from zoneinfo import ZoneInfo
 
 import httpx
 from PIL import Image
 
-from app.common import APIError, own
+from app.common import APIError
 from app.config import settings
 from app.presenters import public_asset
 from app.storage import save_asset
@@ -77,6 +77,19 @@ _BG_SYNC_INFLIGHT: set[tuple[str, str | None]] = set()
 _BG_SYNC_ERRORS: dict[tuple[str, str | None], tuple[float, str]] = {}
 _SNAPSHOT_DB_LOCK = threading.Lock()
 _IMGBED_MAP_LOCK = threading.Lock()
+_FAVORITES_LOCK = threading.Lock()
+_DAILY_STATS_LOCK = threading.Lock()
+_CACHE_GEN: dict[tuple[str, str | None], int] = {}
+_OWNER_CACHE_GEN: dict[str, int] = {}
+_GLOBAL_CACHE_GEN: list[int] = [0]
+
+
+def _snapshot_cache_generation(cache_key: tuple[str, str | None]) -> tuple[int, int, int]:
+    return (
+        _GLOBAL_CACHE_GEN[0],
+        _OWNER_CACHE_GEN.get(cache_key[0], 0),
+        _CACHE_GEN.get(cache_key, 0),
+    )
 
 
 def _extract_store(obj: Any):
@@ -219,9 +232,15 @@ def invalidate_native_outputs_cache(
 ) -> None:
     with _LIST_LOCK:
         if owner_id is None:
+            _GLOBAL_CACHE_GEN[0] += 1
             _LIST_CACHE.clear()
             _SNAPSHOT_META.clear()
         else:
+            if account_id is None:
+                _OWNER_CACHE_GEN[owner_id] = _OWNER_CACHE_GEN.get(owner_id, 0) + 1
+            else:
+                ck = (owner_id, account_id)
+                _CACHE_GEN[ck] = _CACHE_GEN.get(ck, 0) + 1
             for key in [
                 k for k in list(_LIST_CACHE.keys())
                 if k[0] == owner_id and (account_id is None or k[1] == account_id)
@@ -267,6 +286,29 @@ def _save_favorites(store, owner_id: str, fav_ids: set[str]) -> None:
         store.update("settings", key, payload, owner_id)
     else:
         store.create("settings", owner_id, payload, record_id=key)
+
+
+def _mutate_favorites(store, owner_id: str, mutator) -> set[str]:
+    with _FAVORITES_LOCK:
+        if hasattr(store, "dispatch_lock"):
+            deadline = time.monotonic() + 1.5
+            while True:
+                with store.dispatch_lock() as acquired:
+                    if acquired:
+                        favs = _load_favorites(store, owner_id)
+                        changed = mutator(favs)
+                        if changed:
+                            _save_favorites(store, owner_id, favs)
+                        return favs
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                time.sleep(min(0.02, remaining))
+        favs = _load_favorites(store, owner_id)
+        changed = mutator(favs)
+        if changed:
+            _save_favorites(store, owner_id, favs)
+        return favs
 
 
 def _imgbed_map_key(owner_id: str) -> str:
@@ -914,9 +956,12 @@ def _commit_sync_result(
     folders: dict[str, dict[str, Any]],
     change_page_token: str | None,
     sync_mode: str,
-) -> None:
+    expected_gen: tuple[int, int, int] | None = None,
+) -> bool:
     cache_key = (owner_id, account_id)
     with _LIST_LOCK:
+        if expected_gen is not None and _snapshot_cache_generation(cache_key) != expected_gen:
+            return False
         _LIST_CACHE[cache_key] = (synced_at, items, output_folder_id)
         _SNAPSHOT_META[cache_key] = {
             "folders": folders,
@@ -939,6 +984,7 @@ def _commit_sync_result(
     st = _extract_store(store)
     if st is not None:
         _persist_drive_daily_images(st, owner_id, items, synced_at)
+    return True
 
 
 def _remove_item_from_cached_snapshot(
@@ -950,45 +996,47 @@ def _remove_item_from_cached_snapshot(
 ) -> None:
     """Remove a trashed item from memory cache and persisted SQLite snapshot without losing the change cursor."""
     cache_key = (owner_id, account_id)
-    updated_items: list[dict[str, Any]] | None = None
-    synced_at: float | None = None
-    output_folder_id: str | None = None
-    meta: dict[str, Any] = {}
+    with _scan_lock_for(cache_key):
+        updated_items: list[dict[str, Any]] | None = None
+        synced_at: float | None = None
+        output_folder_id: str | None = None
+        meta: dict[str, Any] = {}
 
-    with _LIST_LOCK:
-        cached = _LIST_CACHE.get(cache_key)
-        if cached is not None:
-            synced_at, cur_items, output_folder_id = cached
-            updated_items = [row for row in cur_items if row.get("id") != file_id]
-            _LIST_CACHE[cache_key] = (synced_at, updated_items, output_folder_id)
-            meta = dict(_SNAPSHOT_META.get(cache_key) or {})
+        with _LIST_LOCK:
+            _CACHE_GEN[cache_key] = _CACHE_GEN.get(cache_key, 0) + 1
+            cached = _LIST_CACHE.get(cache_key)
+            if cached is not None:
+                synced_at, cur_items, output_folder_id = cached
+                updated_items = [row for row in cur_items if row.get("id") != file_id]
+                _LIST_CACHE[cache_key] = (synced_at, updated_items, output_folder_id)
+                meta = dict(_SNAPSHOT_META.get(cache_key) or {})
 
-    if updated_items is None:
-        snap = _load_persisted_snapshot(store, owner_id, account_id)
-        if snap is None:
-            return
-        synced_at = snap["synced_at"]
-        output_folder_id = snap["output_folder_id"]
-        updated_items = [row for row in snap["items"] if row.get("id") != file_id]
-        meta = {
-            "folders": snap["folders"],
-            "change_page_token": snap["change_page_token"],
-        }
+        if updated_items is None:
+            snap = _load_persisted_snapshot(store, owner_id, account_id)
+            if snap is None:
+                return
+            synced_at = snap["synced_at"]
+            output_folder_id = snap["output_folder_id"]
+            updated_items = [row for row in snap["items"] if row.get("id") != file_id]
+            meta = {
+                "folders": snap["folders"],
+                "change_page_token": snap["change_page_token"],
+            }
 
-    _save_persisted_snapshot(
-        store,
-        owner_id,
-        account_id,
-        account_alias,
-        synced_at=float(synced_at or time.time()),
-        items=updated_items,
-        output_folder_id=output_folder_id,
-        folders=meta.get("folders") if isinstance(meta.get("folders"), dict) else {},
-        change_page_token=meta.get("change_page_token") if isinstance(meta.get("change_page_token"), str) else None,
-    )
-    st = _extract_store(store)
-    if st is not None:
-        _persist_drive_daily_images(st, owner_id, updated_items, float(synced_at or time.time()))
+        _save_persisted_snapshot(
+            store,
+            owner_id,
+            account_id,
+            account_alias,
+            synced_at=float(synced_at or time.time()),
+            items=updated_items,
+            output_folder_id=output_folder_id,
+            folders=meta.get("folders") if isinstance(meta.get("folders"), dict) else {},
+            change_page_token=meta.get("change_page_token") if isinstance(meta.get("change_page_token"), str) else None,
+        )
+        st = _extract_store(store)
+        if st is not None:
+            _persist_drive_daily_images(st, owner_id, updated_items, float(synced_at or time.time()))
 
 
 def _scan_output_tree(
@@ -1033,6 +1081,9 @@ def _scan_output_tree(
                     _LIST_CACHE[cache_key] = (scanned_at, items, output_folder)
                 return items, output_folder, scanned_at
 
+        with _LIST_LOCK:
+            scan_gen = _snapshot_cache_generation(cache_key)
+
         hydrated = _hydrate_cache_for_key(store, owner_id, account_id, account_alias)
         if not force_refresh and hydrated is not None and now - hydrated[0] < LIST_CACHE_TTL:
             return hydrated[1], hydrated[2], hydrated[0]
@@ -1073,6 +1124,7 @@ def _scan_output_tree(
                         folders=folders,
                         change_page_token=new_token,
                         sync_mode="incremental",
+                        expected_gen=scan_gen,
                     )
                     return items, output_folder, synced_at
 
@@ -1092,6 +1144,7 @@ def _scan_output_tree(
             folders=folders,
             change_page_token=start_token,
             sync_mode="subtree",
+            expected_gen=scan_gen,
         )
         return items, output_folder, synced_at
 
@@ -1256,11 +1309,12 @@ def _persist_drive_daily_images(
         "paths_by_day": {day: sorted(vals) for day, vals in paths_by_day.items()},
     }
     try:
-        existing = store.get("settings", key, owner_id)
-        if existing:
-            store.update("settings", key, payload, owner_id)
-        else:
-            store.create("settings", owner_id, payload, record_id=key)
+        with _DAILY_STATS_LOCK:
+            existing = store.get("settings", key, owner_id)
+            if existing:
+                store.update("settings", key, payload, owner_id)
+            else:
+                store.create("settings", owner_id, payload, record_id=key)
     except Exception:  # noqa: BLE001 - best-effort analytics cache
         pass
     return by_day
@@ -1579,12 +1633,18 @@ def set_native_output_favorite(
 ) -> dict[str, Any]:
     item, storage, owns = resolve_output_item(repo, owner_id, file_id, drive=drive)
     try:
-        favs = _load_favorites(repo.store, owner_id)
-        if favorite:
-            favs.add(file_id)
-        else:
-            favs.discard(file_id)
-        _save_favorites(repo.store, owner_id, favs)
+        def _toggle(fav_set: set[str]) -> bool:
+            if favorite:
+                if file_id in fav_set:
+                    return False
+                fav_set.add(file_id)
+                return True
+            if file_id not in fav_set:
+                return False
+            fav_set.discard(file_id)
+            return True
+
+        favs = _mutate_favorites(repo.store, owner_id, _toggle)
         imgbed_map = load_native_output_imgbed_map(repo.store, owner_id)
         from . import native_output_attribution
 
@@ -1595,8 +1655,69 @@ def set_native_output_favorite(
             storage.client.close()
 
 
+_MAX_THUMB_PIXELS = 40_000_000
+_ALLOWED_GOOGLE_THUMB_SUFFIXES = (".googleusercontent.com", ".google.com", ".googleapis.com")
+
+
+def _is_allowed_google_thumb_url(url: str) -> bool:
+    if not isinstance(url, str) or not url.startswith("https://"):
+        return False
+    parsed = urlsplit(url)
+    if parsed.scheme.lower() != "https" or not parsed.hostname or parsed.username or parsed.password:
+        return False
+    host = parsed.hostname.lower().rstrip(".")
+    return any(host == suffix[1:] or host.endswith(suffix) for suffix in _ALLOWED_GOOGLE_THUMB_SUFFIXES)
+
+
+def _fetch_bounded_thumb_bytes(
+    client: httpx.Client,
+    url: str,
+    headers: dict[str, str],
+    *,
+    max_bytes: int = MAX_THUMB_SOURCE_BYTES,
+) -> bytes | None:
+    current = url
+    req_headers = dict(headers)
+    for _ in range(4):
+        if not _is_allowed_google_thumb_url(current):
+            return None
+        current_host = (urlsplit(current).hostname or "").lower()
+        with client.stream("GET", current, headers=req_headers, timeout=15.0, follow_redirects=False) as resp:
+            if resp.status_code in {301, 302, 303, 307, 308}:
+                loc = resp.headers.get("location")
+                if not loc:
+                    return None
+                next_url = urljoin(current, loc)
+                if not _is_allowed_google_thumb_url(next_url):
+                    return None
+                next_host = (urlsplit(next_url).hostname or "").lower()
+                if next_host != current_host:
+                    req_headers.pop("Authorization", None)
+                current = next_url
+                continue
+            if resp.status_code != 200:
+                return None
+            ctype = resp.headers.get("content-type", "").split(";")[0].strip().lower()
+            if not ctype.startswith("image/"):
+                return None
+            cl = resp.headers.get("content-length")
+            if cl and cl.isdecimal() and int(cl) > max_bytes:
+                return None
+            buf = bytearray()
+            for chunk in resp.iter_bytes(65536):
+                if not chunk:
+                    continue
+                if len(buf) + len(chunk) > max_bytes:
+                    return None
+                buf.extend(chunk)
+            return bytes(buf) if buf else None
+    return None
+
+
 def _encode_webp_thumbnail(raw_bytes: bytes) -> bytes:
     with Image.open(io.BytesIO(raw_bytes)) as image:
+        if image.width * image.height > _MAX_THUMB_PIXELS:
+            raise ValueError("image dimensions exceed thumbnail safety limit")
         image.thumbnail((480, 480))
         out = io.BytesIO()
         mode = "RGBA" if image.mode in {"RGBA", "LA"} else "RGB"
@@ -1659,44 +1780,61 @@ def get_native_output_thumbnail(
 
         raw_thumb: bytes | None = None
         thumb_link = item.get("thumbnail_link")
-        if isinstance(thumb_link, str) and thumb_link.startswith("https://"):
+        if isinstance(thumb_link, str) and _is_allowed_google_thumb_url(thumb_link):
             resized_link = re.sub(r"=s\d+$", "=s480", thumb_link)
             token = storage.google.access_token("drive")
             for headers in ({"Authorization": "Bearer " + token}, {}):
                 try:
-                    resp = storage.client.get(resized_link, headers=headers, timeout=15.0, follow_redirects=True)
-                    if resp.status_code == 200 and resp.content and len(resp.content) <= MAX_THUMB_SOURCE_BYTES:
-                        ctype = resp.headers.get("content-type", "").split(";")[0].strip().lower()
-                        if ctype.startswith("image/"):
-                            raw_thumb = resp.content
-                            break
+                    fetched = _fetch_bounded_thumb_bytes(storage.client, resized_link, headers)
+                    if fetched:
+                        raw_thumb = fetched
+                        break
                 except httpx.HTTPError:
                     continue
 
         if raw_thumb is None and item["mime"].startswith("image/"):
-            if int(item.get("size") or 0) <= MAX_THUMB_SOURCE_BYTES:
-                resp = storage._request(
-                    "GET",
-                    f"{storage.base_url}/files/{quote(file_id, safe='')}",
-                    params={"alt": "media"},
-                    headers={"Accept": "*/*"},
-                )
-                if resp.status_code == 200 and resp.content and len(resp.content) <= MAX_THUMB_SOURCE_BYTES:
-                    raw_thumb = resp.content
-                    if item["mime"] == "image/png":
-                        try:
-                            from . import native_output_attribution
+            declared_size = int(item.get("size") or 0)
+            if 0 <= declared_size <= MAX_THUMB_SOURCE_BYTES:
+                token = storage.google.access_token("drive")
+                media_url = f"{storage.base_url}/files/{quote(file_id, safe='')}?alt=media"
+                try:
+                    with storage.client.stream(
+                        "GET",
+                        media_url,
+                        headers={"Authorization": "Bearer " + token, "Accept": "*/*"},
+                        timeout=30.0,
+                        follow_redirects=False,
+                    ) as resp:
+                        if resp.status_code == 200:
+                            cl = resp.headers.get("content-length")
+                            if not (cl and cl.isdecimal() and int(cl) > MAX_THUMB_SOURCE_BYTES):
+                                buf = bytearray()
+                                exceeded = False
+                                for chunk in resp.iter_bytes(65536):
+                                    if not chunk:
+                                        continue
+                                    if len(buf) + len(chunk) > MAX_THUMB_SOURCE_BYTES:
+                                        exceeded = True
+                                        break
+                                    buf.extend(chunk)
+                                if not exceeded and buf:
+                                    raw_thumb = bytes(buf)
+                except httpx.HTTPError:
+                    pass
+                if raw_thumb is not None and item["mime"] == "image/png":
+                    try:
+                        from . import native_output_attribution
 
-                            native_output_attribution.backfill_attribution_from_png_bytes(
-                                repo,
-                                owner_id,
-                                file_id,
-                                raw_thumb,
-                                mime=item["mime"],
-                                drive_account_id=item.get("account_id"),
-                            )
-                        except Exception:
-                            pass
+                        native_output_attribution.backfill_attribution_from_png_bytes(
+                            repo,
+                            owner_id,
+                            file_id,
+                            raw_thumb,
+                            mime=item["mime"],
+                            drive_account_id=item.get("account_id"),
+                        )
+                    except Exception:
+                        pass
 
         if raw_thumb is None:
             raise APIError("THUMBNAIL_UNAVAILABLE", "暂时无法生成该原生作品的缩略图", 404)
@@ -1847,10 +1985,13 @@ def trash_native_output(
         )
         if response.status_code != 404:
             storage._ensure_ok(response, "移入回收站")
-        favs = _load_favorites(repo.store, owner_id)
-        if file_id in favs:
-            favs.discard(file_id)
-            _save_favorites(repo.store, owner_id, favs)
+        def _discard_fav(fav_set: set[str]) -> bool:
+            if file_id in fav_set:
+                fav_set.discard(file_id)
+                return True
+            return False
+
+        _mutate_favorites(repo.store, owner_id, _discard_fav)
         set_native_output_imgbed(repo.store, owner_id, file_id, None)
         try:
             from . import native_output_attribution

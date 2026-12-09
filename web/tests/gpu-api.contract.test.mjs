@@ -64,13 +64,13 @@ async function jsonBody(call) {
   return { request, body: JSON.parse(request.init.body) };
 }
 
-test('exports the v0.2 account, instance, and workbench client functions', () => {
+test('exports the v2 account, instance, and native output client functions', () => {
   for (const name of [
     'getGoogleAccounts', 'createGoogleAccount', 'updateGoogleAccount',
     'disconnectGoogleAccount', 'deleteGoogleAccount', 'startGoogleAccountAuth',
     'startColabCliAuth', 'completeColabCliAuth', 'importColabCliCredentials', 'getAccountRuntimes',
     'listGpuInstances', 'getGpuInstance', 'getInstanceJobs', 'getInstanceEvents',
-    'setInstanceRetention', 'stopInstance', 'getWorkbench', 'workbenchAction',
+    'setInstanceRetention', 'stopInstance', 'getNativeOutputs', 'restartNativeComfy',
   ]) assert.equal(typeof api[name], 'function', `${name} should be exported`);
 });
 
@@ -166,7 +166,7 @@ test('instance reads encode ids and query state', async () => {
   assert.equal(lastRequest().url, '/api/gpu/instances/instance%2F1/events');
 });
 
-test('retention, stop, and workbench writes send exact safe bodies', async () => {
+test('retention and stop writes send exact safe bodies', async () => {
   let result = await jsonBody(api.setInstanceRetention('instance/1', {
     retention_mode: 'retain', idle_minutes: 15, expected_version: 7,
   }, 'retain-1'));
@@ -180,20 +180,6 @@ test('retention, stop, and workbench writes send exact safe bodies', async () =>
   assert.equal(result.request.url, '/api/gpu/instances/instance%2F1/stop');
   assert.equal(header(result.request, 'Idempotency-Key'), 'stop-1');
   assert.deepEqual(result.body, { confirmed: true });
-
-  requests = [];
-  await api.getWorkbench('instance/1');
-  assert.equal(lastRequest().url, '/api/gpu/instances/instance%2F1/workbench');
-  requests = [];
-  result = await jsonBody(api.workbenchAction('instance/1', 'health', { verbose: true }, 'workbench-1'));
-  assert.equal(result.request.url, '/api/gpu/instances/instance%2F1/workbench/actions');
-  assert.equal(header(result.request, 'Idempotency-Key'), 'workbench-1');
-  assert.deepEqual(result.body, { action: 'health', verbose: true });
-  requests = [];
-  result = await jsonBody(api.workbenchAction('instance/1', 'get_reviewed_graph', {
-    workflow_key: 'demo-mock', workflow_version: 1,
-  }, 'graph-1'));
-  assert.deepEqual(result.body, { action: 'get_reviewed_graph', workflow_key: 'demo-mock', workflow_version: 1 });
 });
 
 test('Google OAuth config reads target the shared app or the selected account', async () => {
@@ -219,30 +205,17 @@ test('Google OAuth config writes include account_id only for account-specific ap
   assert.deepEqual(result.body, { account_id: 'account/1', client_json: { web: {} }, confirmed: true });
 });
 
-test('createGpuBatch accepts the v0.2 retain mode and envelopes are unwrapped', async () => {
-  const result = await api.createGpuBatch([], 'retain', 'batch-1');
-  assert.deepEqual(result, { ok: true });
-  const request = lastRequest();
-  assert.equal(header(request, 'Idempotency-Key'), 'batch-1');
-  assert.deepEqual(JSON.parse(request.init.body), { jobs: [], mode: 'retain' });
-});
-
-test('jobs, gallery, assets, and workflow export clients match backend contract without projects', async () => {
+test('jobs, native outputs, and assets clients match backend contract without projects', async () => {
   requests = [];
   await api.getGpuJobs();
   assert.equal(lastRequest().url, '/api/gpu/jobs');
 
   requests = [];
-  await api.getGpuGallery();
-  assert.equal(lastRequest().url, '/api/gpu/gallery');
+  await api.getNativeOutputs({ limit: 24, offset: 0 });
+  assert.equal(lastRequest().url, '/api/gpu/native/outputs?limit=24&offset=0&media_type=all&favorite=all');
   requests = [];
   await api.getReferenceAssets();
   assert.equal(lastRequest().url, '/api/assets');
-
-  requests = [];
-  await api.exportGpuWorkflow('wf/1');
-  assert.equal(lastRequest().url, '/api/gpu/workflows/wf%2F1/export');
-  assert.equal(lastRequest().init.method, undefined);
 });
 
 test('batch ZIP download and local storage governance clients match backend contract', async () => {

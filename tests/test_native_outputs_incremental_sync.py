@@ -8,7 +8,6 @@ import time
 from typing import Any
 
 import httpx
-import pytest
 from app.config import settings
 from app.db import Store
 from app.gpu import native_outputs

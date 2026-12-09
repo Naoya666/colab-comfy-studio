@@ -28,10 +28,8 @@ from .rates import dynamic_rate_map, length_factor, minute_rate, mode_param
 from .rates import estimate as estimate_units
 from .repository import GpuAccountRow, GpuCredentialRow, GpuEventRow, GpuExecutionRow, GpuJobRow, GpuLeaseRow
 from .specs import (
-    check_requirements,
     compare_specs,
     gpu_spec_order_settings,
-    is_below_workflow_default,
     spec_id,
     spec_key,
     spec_rank,
@@ -413,7 +411,6 @@ def build_candidate_specs(
     rest_entries.sort(key=lambda entry: (entry[0], entry[1]))
     ordered_rest = [entry[2] for entry in rest_entries]
 
-    pool = job_pool(job)
     reverse = is_reverse_job(job)
     reverse_models: list[dict[str, Any]] = []
     if reverse:

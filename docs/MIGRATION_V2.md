@@ -24,18 +24,20 @@ v2 架构全面统一至 **原生 ComfyUI**，移除了旧版托管「创作模�
 
 ---
 
-## 数据库迁移步骤（`scripts/migrate_v2_db.py`）
+## 数据库迁移步骤（`scripts/migrate_v2_db.py` / Alembic）
 
-升级代码并拉取/构建新版镜像前，建议先停止运行中的容器，再使用迁移脚本将旧版 `studio.db` 转换为干净的 v2 Schema（Alembic 版本 `0013_remove_creation_mode`）：
+升级代码并拉取/构建新版镜像前，建议先停止运行中的容器，再将旧版数据库转换为干净的 v2 Schema（Alembic 版本 `0015_v2_cleanup`）：
 
-### 1. 预检（不修改任何文件）
+> **PostgreSQL 部署说明**：`scripts/migrate_v2_db.py` 仅用于 SQLite。若使用 PostgreSQL，请先使用 `pg_dump -Fc` 完成备份，然后运行 `PYTHONPATH=api uv run alembic upgrade head` 即可自动执行 `0013` → `0015` 清理旧表、旧创作配置项与历史 `transferring` 实例状态。
+
+### 1. 预检（不修改任何文件，SQLite）
 
 ```bash
 PYTHONPATH=api uv run python scripts/migrate_v2_db.py --source ./data/studio.db --dry-run
 ```
 
 预检报告会列出：
-- 将要移除的旧版创作模式表（`creation_api_keys`、`gpu_models`、`gpu_workflows`、`gpu_batches`、`gpu_presets`）；
+- 将要移除的旧版创作模式与多项目表（`creation_api_keys`、`gpu_models`、`gpu_workflows`、`gpu_batches`、`gpu_presets`、`gpu_model_dependencies`、`projects`）；
 - 将要清理的旧版创作配置项；
 - 源库中仍存在的旧版 **Studio 本地媒体作品数量**（`legacy_studio_media_assets`），若大于 0 会给出升级前迁移提醒。
 

@@ -3,7 +3,6 @@ import io
 from PIL import Image
 
 
-
 def test_reference_assets_survive_reload_and_exclude_mock(gpu_client):  # noqa: F811
     client, store, user, project, headers = gpu_client
     raw = io.BytesIO()

@@ -884,8 +884,6 @@ class Repository:
             if instance is not None:
                 instance.version += 1
                 instance.updated_at=utcnow()
-            if job.data.get('batch_id'):
-                self._refresh_batch(session,job.data['batch_id'],owner_id)
             return True
 
     @staticmethod
@@ -1402,8 +1400,6 @@ class Repository:
             job.updated_at=utcnow()
             session.add(GpuEventRow(id=str(uuid.uuid4()),owner_id=owner_id,project_id=job.project_id,state='queued',
                 version=0,created_at=utcnow(),updated_at=utcnow(),data={'job_id':job_id,'state':'queued','message':'Mock retry attempt queued; previous evidence retained'}))
-            if data.get('batch_id'):
-                self._refresh_batch(session,data['batch_id'],owner_id)
             session.flush()
             return self._row(job)
 

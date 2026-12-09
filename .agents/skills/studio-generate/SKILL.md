@@ -63,10 +63,10 @@ Check:
 
 ## 3. Gallery, Jobs & Image Prompt Reverse
 
-- Search or download past works from the gallery:
+- Search or download past works from the Native Drive gallery (IDs are prefixed with `native:<file_id>`):
   ```bash
   uv run ccs gallery --q "keyword"
-  uv run ccs gen download <asset_id> -o ./tmp-outputs/work.png
+  uv run ccs gen download native:<file_id> -o ./tmp-outputs/work.png
   ```
 - Inspect, resume waiting on, or cancel Studio jobs:
   ```bash

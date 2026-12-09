@@ -1760,38 +1760,6 @@ class InstanceService:
                 result = self._dict(instance)
             elif instance.state == "unknown":
                 raise InstanceConflict("unknown instance requires reconciliation before stop")
-            elif instance.state == "transferring":
-                # Do NOT overwrite state="releasing" while transferring: coordinate via manual_stop_requested
-                # + cancel_requested so the transfer coordinator converges safely without losing unsynced VFS data.
-                data = self._data(instance)
-                data.update(
-                    manual_stop_requested=True,
-                    retention_mode="save",
-                    idle_deadline_at=None,
-                    retention_reserved=0.0,
-                    last_seen_at=self.clock(),
-                )
-                self._set(instance, data, state="transferring", session=session)
-                tjob_id = data.get("current_job_id") or (data.get("transfer_state") or {}).get("transfer_job_id")
-                if tjob_id:
-                    tjob = self._find(session, "jobs", tjob_id, owner)
-                    if tjob is not None and tjob.state not in {"completed", "failed", "cancelled"}:
-                        tdata = self._data(tjob)
-                        tdata["cancel_requested"] = True
-                        self._set(tjob, tdata, state=tjob.state, session=session)
-                from . import recovery
-
-                recovery.cancel_plans_for_instance_in_tx(session, owner, id, self.clock())
-                result = self._dict(instance)
-                self._emit(
-                    session,
-                    owner,
-                    instance.project_id,
-                    id,
-                    tjob_id,
-                    "transferring",
-                    "域转移期间收到手动停止请求，正在安全中止并准备释放实例",
-                )
             elif instance.state == "quarantined":
                 data = self._data(instance)
                 if data.get("quarantine_reason") == "credential_revoked":

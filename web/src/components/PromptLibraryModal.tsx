@@ -1477,7 +1477,7 @@ export function PromptLibraryModal({
                         onClick={() => void handlePickGalleryCover(asset.id)}
                       >
                         <img
-                          src={asset.thumbnail_url || asset.download_url || `/api/assets/${asset.id}/content`}
+                          src={asset.thumbnail_url || asset.download_url || `/api/assets/${encodeURIComponent(asset.id)}/thumbnail`}
                           alt={asset.filename || ''}
                           loading="lazy"
                         />

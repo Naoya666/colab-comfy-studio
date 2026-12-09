@@ -46,6 +46,10 @@ import time
 import uuid
 
 ROOT = Path("/content/ai-studio/native")
+CATEGORY_DIRECTORIES = {
+    "ultralytics_bbox": "ultralytics/bbox",
+    "ultralytics_segm": "ultralytics/segm",
+}
 BOOT_ID = uuid.uuid4().hex
 LEASE_ID = (ROOT / "restart-lease").read_text() if (ROOT / "restart-lease").is_file() else None
 REBOOT_ID = None
@@ -178,8 +182,9 @@ def index_status(models, refresh):
     missing = []
     for model in models:
         category, alias = model["category"], model["alias"]
+        rel_dir = CATEGORY_DIRECTORIES.get(category, category)
         if refresh:
-            if not (ROOT / "drive" / "models" / "native-index" / category / alias).is_file():
+            if not (ROOT / "drive" / "models" / "native-index" / rel_dir / alias).is_file():
                 missing.append(alias)
             continue
         loader = {"unet": "diffusion_models", "clip": "text_encoders"}.get(category, category)
@@ -190,8 +195,8 @@ def index_status(models, refresh):
                     names.update(get_filename_list(candidate_loader))
                 except KeyError:
                     pass
-            if loader == "SEEDVR2" and not names:
-                idx_dir = ROOT / "drive" / "models" / "native-index" / "SEEDVR2"
+            if not names and (loader == "SEEDVR2" or category in CATEGORY_DIRECTORIES):
+                idx_dir = ROOT / "drive" / "models" / "native-index" / rel_dir
                 if idx_dir.is_dir():
                     names.update(p.name for p in idx_dir.iterdir() if p.is_file())
             available[loader] = names
@@ -806,10 +811,25 @@ def install_cloudflared(root, worker):
     binary = root / "cloudflared"
     if binary.is_file():
         return str(binary)
+    pinned_version = os.getenv("CLOUDFLARED_VERSION", "").strip()
+    expected_sha256 = os.getenv("CLOUDFLARED_SHA256", "").strip().lower()
+    if pinned_version:
+        if not re.fullmatch(r"[0-9A-Za-z._-]{1,64}", pinned_version):
+            raise RuntimeError("invalid CLOUDFLARED_VERSION format")
+        url = f"https://github.com/cloudflare/cloudflared/releases/download/{pinned_version}/cloudflared-linux-amd64"
+    else:
+        url = "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64"
+    if expected_sha256 and not re.fullmatch(r"[0-9a-f]{64}", expected_sha256):
+        raise RuntimeError("invalid CLOUDFLARED_SHA256 format")
     partial = root / "cloudflared.partial"
     try:
-        with urlopen("https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64", timeout=60) as response:
+        with urlopen(url, timeout=60) as response:
             worker._stream_output(response, partial, 100 * 1024**2)
+        if expected_sha256:
+            with partial.open("rb") as source:
+                actual = hashlib.file_digest(source, "sha256").hexdigest()
+            if actual != expected_sha256:
+                raise RuntimeError("cloudflared release checksum mismatch")
         partial.chmod(0o700)
         partial.replace(binary)
         return str(binary)

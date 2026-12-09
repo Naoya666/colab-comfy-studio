@@ -704,7 +704,6 @@ def _admit_locked(
     if mode == CLOUDFLARE:
         CuGuardService(repo).check(owner, "colab", account, body.get("instance_id"))
     from .account_admission import _eligible_colab_accounts, _require_colab_account
-
     from .account_health import account_error, require_drive_account
 
     candidates, rejected = _eligible_colab_accounts(repo, owner, allow_test_stub=True)

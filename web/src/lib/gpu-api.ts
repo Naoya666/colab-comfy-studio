@@ -954,124 +954,6 @@ export async function login(password: string): Promise<string> {
   sessionStorage.setItem(TOKEN_KEY, result.access_token);
   return result.access_token;
 }
-export const getGpuModels = () => apiFetch<GpuModel[]>('/api/gpu/models');
-export const getGpuWorkflows = (modelId?: string) => apiFetch<GpuWorkflow[]>(`/api/gpu/workflows${modelId ? `?model_id=${encodeURIComponent(modelId)}` : ''}`);
-export const getGpuWorkflowSchema = (id: string, spec?: Record<string, unknown>) => {
-  const query = spec ? `?compute_spec=${encodeURIComponent(JSON.stringify(spec))}` : '';
-  return apiFetch<GpuManifest>(`/api/gpu/workflows/${encodeURIComponent(id)}/schema${query}`);
-};
-export const importGpuWorkflow = (bundle: WorkflowBundle) => apiFetch<GpuWorkflow>('/api/gpu/workflows/import', post(bundle));
-export const exportGpuWorkflow = (id: string) => apiFetch<WorkflowExportResponse>(`/api/gpu/workflows/${encodeURIComponent(id)}/export`);
-export const validateGpuWorkflow = (id: string) => apiFetch<GpuWorkflow>(`/api/gpu/workflows/${encodeURIComponent(id)}/validate`, post({}));
-export const publishGpuWorkflow = (id: string) => apiFetch<GpuWorkflow>(`/api/gpu/workflows/${encodeURIComponent(id)}/publish`, post({ confirmed: true }));
-export const rollbackGpuWorkflow = (workflow_key: string, version: string | number) => apiFetch<GpuWorkflow>('/api/gpu/workflows/rollback', post({ workflow_key, version }));
-export const deleteGpuWorkflow = (id: string) => apiFetch<{ id: string }>(`/api/gpu/workflows/${encodeURIComponent(id)}`, { method: 'DELETE' });
-export const deactivateGpuWorkflow = (id: string) => apiFetch<GpuWorkflow>(`/api/gpu/workflows/${encodeURIComponent(id)}/deactivate`, post({ confirmed: true }));
-
-export type ActivationStep = { key: string; label: string; done: boolean; next?: boolean; running?: boolean; failed?: boolean };
-export type ActivationInput = { key: string; label: string; description?: string; type: string; required: boolean };
-export type StandbyEphemeralInstance = {
-  instance_id: string;
-  account_id?: string | null;
-  account_alias?: string | null;
-  spec?: Record<string, unknown> | null;
-  gpu_reported?: string | null;
-  idle_deadline_at?: number | null;
-  remaining_seconds?: number | null;
-};
-export type TransferableOtherInstance = {
-  instance_id: string;
-  instance_pool: 'creation' | 'native' | string;
-  account_id?: string | null;
-  account_alias?: string | null;
-  spec?: Record<string, unknown> | null;
-  gpu_reported?: string | null;
-  idle_deadline_at?: number | null;
-  vm_allocated_at?: number | null;
-  native_bootstrap_failed?: boolean;
-};
-export type WorkflowActivation = {
-  workflow: { id: string; workflow_key: string; version: string; state: string; active: boolean };
-  model: null | { model_id: string; review_approved: boolean; license_accepted: boolean; enabled: boolean; license?: string; source?: string };
-  steps: ActivationStep[];
-  smoke: null | {
-    job_id: string;
-    project_id?: string | null;
-    state: string;
-    error_code?: string;
-    error_message?: string;
-    cancel_requested?: boolean;
-    allocation_retry?: AllocationRetryState | null;
-    max_runtime_minutes?: number | null;
-  };
-  required_inputs?: ActivationInput[];
-  smoke_job_completed: boolean;
-  smoke_kind?: string;
-  real_enabled: boolean;
-  max_runtime_minutes?: number;
-  blockers: string[];
-  done: boolean;
-  standby_ephemeral_instance?: StandbyEphemeralInstance | null;
-  transferable_other_instances?: TransferableOtherInstance[];
-};
-export const getWorkflowActivation = (id: string) => apiFetch<WorkflowActivation>(`/api/gpu/workflows/${encodeURIComponent(id)}/activation`);
-export const reviewGpuModel = (modelId: string) => apiFetch<unknown>(`/api/gpu/models/${encodeURIComponent(modelId)}/review`, post({ confirmed: true, license_accepted: true }));
-export const reviewGpuWorkflow = (id: string) => apiFetch<GpuWorkflow>(`/api/gpu/workflows/${encodeURIComponent(id)}/review`, post({ confirmed: true }));
-export interface RealSmokeGpuWorkflowRequest {
-  confirmed: true;
-  project_id: string;
-  params: Record<string, unknown>;
-  asset_ids: string[];
-  account_id: string;
-  spec: ComputeSpec;
-  retain_after_smoke?: boolean;
-  requested_instance_id?: string | null;
-}
-export const realSmokeGpuWorkflow = (
-  id: string,
-  body: RealSmokeGpuWorkflowRequest,
-  idempotencyKey: string,
-) => apiFetch<unknown>(`/api/gpu/workflows/${encodeURIComponent(id)}/real-smoke`, {
-  method: 'POST', headers: { 'Idempotency-Key': idempotencyKey }, body: JSON.stringify(body),
-});
-export const acceptGpuWorkflowSmoke = (id: string, jobId: string) => apiFetch<GpuWorkflow>(`/api/gpu/workflows/${encodeURIComponent(id)}/accept-smoke`, post({ confirmed: true, job_id: jobId }));
-export const getGpuFixedPrompts = (projectId: string, workflowId: string, signal?: AbortSignal) =>
-  apiFetch<FixedPromptsResponse>(
-    `/api/gpu/projects/${encodeURIComponent(projectId)}/workflows/${encodeURIComponent(workflowId)}/fixed-prompts`,
-    { signal },
-  );
-export const saveGpuFixedPrompts = (projectId: string, workflowId: string, body: FixedPromptConfig) =>
-  apiFetch<FixedPromptsResponse>(
-    `/api/gpu/projects/${encodeURIComponent(projectId)}/workflows/${encodeURIComponent(workflowId)}/fixed-prompts`,
-    { method: 'PUT', body: JSON.stringify(body) },
-  );
-export const getGpuPresets = () => apiFetch<GpuPreset[]>('/api/gpu/presets');
-export const saveGpuPreset = (body: {
-  name: string;
-  workflow_version_id: string;
-  overrides: Record<string, unknown>;
-  fixed_prompts?: FixedPromptConfig | null;
-  starred?: boolean;
-  cover_asset_id?: string | null;
-}) => apiFetch<GpuPreset>('/api/gpu/presets', post(body));
-export const updateGpuPreset = (
-  id: string,
-  body: {
-    name?: string;
-    workflow_version_id?: string;
-    overrides?: Record<string, unknown>;
-    fixed_prompts?: FixedPromptConfig | null;
-    starred?: boolean;
-    cover_asset_id?: string | null;
-  },
-) =>
-  apiFetch<GpuPreset>(`/api/gpu/presets/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify(body) });
-export const deleteGpuPreset = (id: string) =>
-  apiFetch<{ deleted: boolean; id: string }>(`/api/gpu/presets/${encodeURIComponent(id)}`, { method: 'DELETE' });
-
-export async function createGpuJob(body: GpuJobRequest, idempotencyKey: string): Promise<GpuJob> {
-  return apiFetch<GpuJob>('/api/gpu/jobs', { method: 'POST', headers: { 'Idempotency-Key': idempotencyKey }, body: JSON.stringify(body) });
-}
 export const getGpuJobs = (signal?: AbortSignal) =>
   apiFetch<GpuJob[]>('/api/gpu/jobs', { signal });
 export const getGpuJob = (id: string) => apiFetch<GpuJob>(`/api/gpu/jobs/${encodeURIComponent(id)}`);
@@ -1109,13 +991,8 @@ export const getReverseNativeSession = (jobId: string) =>
   apiFetch<{ id: string; state: string; gpu_label: string; started_at: number; ended_at?: number;
     actual_cu?: number | null; estimated_cu?: number | null }>(
     `/api/gpu/reverse/jobs/${encodeURIComponent(jobId)}/native-session`);
-export const retryGpuJob = (id: string, idempotencyKey: string) => apiFetch<GpuJob>(`/api/gpu/jobs/${encodeURIComponent(id)}/retry`, { method: 'POST', headers: { 'Idempotency-Key': idempotencyKey }, body: JSON.stringify({}) });
 export const clearGpuJobHistory = (body: { scope?: 'all_terminal' | 'failed_cancelled' | 'mock'; job_ids?: string[]; include_system?: boolean } = {}) =>
   apiFetch<{ cleared: number; failed_ids?: string[]; failed_count?: number }>('/api/gpu/jobs/history/clear', post(body));
-export const clearCreationWarmups = () =>
-  apiFetch<{ cleared: number }>('/api/gpu/creation-api/warmups/clear', post({}));
-export const getGpuGallery = (signal?: AbortSignal) =>
-  apiFetch<GalleryAsset[]>('/api/gpu/gallery', { signal });
 export const getGpuUsage = (signal?: AbortSignal) => apiFetch<GpuUsage>('/api/gpu/usage', { cache: 'no-store', signal });
 export const saveCuGuard = (limits: Pick<CuGuard, 'daily_limit_cu' | 'min_balance_cu'>) =>
   apiFetch<CuGuard>('/api/gpu/cu/guard', { method: 'PUT', body: JSON.stringify(limits) });
@@ -1318,17 +1195,6 @@ export const setInstanceRetention = (instanceId: string, body: InstanceRetention
   apiFetch<GpuInstance>(`/api/gpu/instances/${encodeURIComponent(instanceId)}/retention`, write('PATCH', body, idempotencyKey));
 export const stopInstance = (instanceId: string, idempotencyKey: string) =>
   apiFetch<GpuInstance>(`/api/gpu/instances/${encodeURIComponent(instanceId)}/stop`, write('POST', { confirmed: true }, idempotencyKey));
-export const getInstanceTransferPreview = (instanceId: string) =>
-  apiFetch<TransferPreviewResponse>(`/api/gpu/instances/${encodeURIComponent(instanceId)}/transfer-preview`, { cache: 'no-store' });
-export const transferGpuInstance = (
-  instanceId: string,
-  body: TransferInstanceRequest,
-  idempotencyKey: string,
-) =>
-  apiFetch<TransferInstanceResponse>(
-    `/api/gpu/instances/${encodeURIComponent(instanceId)}/transfer`,
-    write('POST', body, idempotencyKey),
-  );
 export interface InstanceBillingJobCu {
   job_id?: string | null;
   workflow_key?: string | null;
@@ -1413,13 +1279,6 @@ export const restartNativeComfy = (instanceId: string, idempotencyKey: string) =
     write('POST', { instance_id: instanceId }, idempotencyKey),
     40_000,
   );
-export const getWorkbench = (instanceId: string) =>
-  apiFetch<Workbench>(`/api/gpu/instances/${encodeURIComponent(instanceId)}/workbench`);
-export const workbenchAction = (instanceId: string, action: WorkbenchAction, params: Record<string, unknown> = {}, idempotencyKey: string) =>
-  apiFetch<WorkbenchActionResult>(
-    `/api/gpu/instances/${encodeURIComponent(instanceId)}/workbench/actions`,
-    write('POST', { ...params, action }, idempotencyKey),
-  );
 
 // Short aliases keep the domain names usable from settings/compute pages.
 export const getAccounts = getGoogleAccounts;
@@ -1433,7 +1292,6 @@ export const getInstance = getGpuInstance;
 export const listInstanceJobs = getInstanceJobs;
 export const listInstanceEvents = getInstanceEvents;
 export const stopGpuCompute = () => apiFetch<Record<string, unknown>>('/api/gpu/admin/compute/stop', post({}));
-export const smokeTestGpuWorkflow = (id: string) => apiFetch<GpuWorkflow>(`/api/gpu/workflows/${encodeURIComponent(id)}/smoke-test`, post({}));
 
 export async function uploadAsset(file: File, onProgress?: (progress: number) => void): Promise<GalleryAsset> {
   const body = new FormData(); body.append('file', file);
@@ -1496,12 +1354,6 @@ export interface GoogleClientConfig { configured: boolean; client_id?: string; r
 export const getGoogleClientConfig = (accountId?: string) => apiFetch<GoogleClientConfig>(`/api/gpu/auth/google/config${accountId ? `?account_id=${encodeURIComponent(accountId)}` : ''}`);
 export const saveGoogleClientConfig = (body: {account_id?: string; client_id?: string; client_secret?: string; client_json?: Record<string, unknown>; confirmed: true}) => apiFetch<GoogleClientConfig>('/api/gpu/auth/google/config', post(body));
 export const getReferenceAssets = () => apiFetch<GalleryAsset[]>('/api/assets');
-
-export function createGpuBatch(jobs: GpuJobRequest[], mode: 'save'|'smart'|'batch'|'retain', idempotencyKey: string) {
-  return apiFetch<{ id: string; job_ids: string[] }>('/api/gpu/batches', {method:'POST',headers:{'Idempotency-Key':idempotencyKey},body:JSON.stringify({jobs,mode})});
-}
-
-export const retryGpuAttempt = (id: string, key: string) => apiFetch<GpuJob>(`/api/gpu/jobs/${encodeURIComponent(id)}/attempts`, { method: "POST", headers: { "Idempotency-Key": key }, body: JSON.stringify({}) });
 
 export interface NativeTelemetry {
   sampled_at: number;
@@ -1696,12 +1548,6 @@ export const favoriteNativeOutput = (fileId: string, favorite: boolean) =>
     body: JSON.stringify({ favorite }),
   });
 
-export const importNativeOutputAsReference = (fileId: string) =>
-  apiFetch<GalleryAsset>(`/api/gpu/native/outputs/${encodeURIComponent(fileId)}/import-reference`, {
-    method: 'POST',
-    body: JSON.stringify({}),
-  }, 60000);
-
 export const deleteNativeOutput = (fileId: string) =>
   apiFetch<{ deleted: boolean; id: string; filename?: string }>(`/api/gpu/native/outputs/${encodeURIComponent(fileId)}`, {
     method: 'DELETE',
@@ -1787,99 +1633,6 @@ export const saveModelDownloadPriority = async (priority: ModelDownloadPriority)
   }
   return saved;
 };
-
-export type CreationOutputTransportMode = 'binary' | 'e2ee';
-
-export interface CreationOutputTransportSettings {
-  mode: CreationOutputTransportMode;
-  default: CreationOutputTransportMode;
-  e2ee_available: boolean;
-  drive_storage_enabled: boolean;
-  updated_at: string | null;
-}
-
-export const CREATION_OUTPUT_TRANSPORT_EVENT = 'studio:creation-output-transport-changed';
-
-export const getCreationOutputTransport = (signal?: AbortSignal) =>
-  apiFetch<CreationOutputTransportSettings>('/api/gpu/settings/creation-output-transport', {
-    cache: 'no-store',
-    signal,
-  });
-
-export const saveCreationOutputTransport = async (mode: CreationOutputTransportMode) => {
-  const saved = await apiFetch<CreationOutputTransportSettings>('/api/gpu/settings/creation-output-transport', {
-    method: 'PUT',
-    body: JSON.stringify({ mode }),
-  });
-  if (typeof window !== 'undefined') {
-    window.dispatchEvent(
-      new CustomEvent<CreationOutputTransportMode>(CREATION_OUTPUT_TRANSPORT_EVENT, { detail: saved.mode }),
-    );
-  }
-  return saved;
-};
-
-export type ReusePreviewDecision =
-  | 'unsupported_spec'
-  | 'reuse_direct'
-  | 'confirm_shorten'
-  | 'confirm_busy_same_spec'
-  | 'confirm_higher_spec'
-  | 'confirm_lower_spec'
-  | 'create_new';
-
-export interface ReusePreviewInstance {
-  id?: string;
-  instance_id: string;
-  label?: string | null;
-  instance_label?: string | null;
-  account_id?: string | null;
-  account_alias_snapshot?: string | null;
-  state: string;
-  is_busy: boolean;
-  spec?: GpuSpecKey | null;
-  spec_id?: string | null;
-  gpu_reported?: string | null;
-  retention_mode?: string;
-  retain_idle_minutes?: number | null;
-  idle_deadline_at?: number | null;
-  hard_deadline_at?: number | null;
-  expires_at?: number | null;
-  remaining_seconds?: number | null;
-  warm_hit?: boolean;
-  loaded_workflow_key?: string | null;
-  loaded_workflow_version?: string | number | null;
-  loaded_fingerprint?: string | null;
-}
-
-export interface ReusePreviewRequest {
-  workflow_key: string;
-  workflow_version: string | number;
-  project_id?: string | null;
-  provider: Provider;
-  account_id?: string | null;
-  account_selection_strategy?: 'smart' | 'round_robin' | 'max_balance' | 'idle_first' | null;
-  instance_id?: string | null;
-  compute_spec?: Record<string, unknown> | null;
-  lifecycle: 'save' | 'batch' | 'smart' | 'retain';
-  retain_idle_minutes: number;
-  model_overrides?: Array<Record<string, unknown>>;
-}
-
-export interface ReusePreviewResponse {
-  workflow_default_spec?: GpuSpecKey | null;
-  selected_spec?: GpuSpecKey | null;
-  decision: ReusePreviewDecision;
-  reason?: string | null;
-  target_instance?: ReusePreviewInstance | null;
-  shortens_lifetime: boolean;
-  shorten_reasons: string[];
-  allowed_actions: string[];
-  force_confirm: boolean;
-}
-
-export const previewGpuJobReuse = (body: ReusePreviewRequest) =>
-  apiFetch<ReusePreviewResponse>('/api/gpu/jobs/reuse-preview', post(body));
 
 export interface RecoveryConfig {
   enabled: boolean;
@@ -1970,54 +1723,6 @@ export interface RecoveryStatusResponse {
 
 export const getRecoveryStatus = (signal?: AbortSignal) =>
   apiFetch<RecoveryStatusResponse>('/api/gpu/recovery/status', { cache: 'no-store', signal });
-
-export type FetchedWorkflowUrlResult =
-  | {
-      kind: 'png';
-      source_name: string;
-      source_host: string;
-      note?: string;
-      preview_data_url?: string;
-      extraction: {
-        workflow?: Record<string, unknown>;
-        prompt?: Record<string, unknown>;
-        parameters?: string;
-        metadata?: Array<{ keyword: string; text: string }>;
-        warnings: string[];
-        node_count: number;
-        node_types: string[];
-        model_files: string[];
-        image_width?: number;
-        image_height?: number;
-        file_size?: number;
-      };
-    }
-  | {
-      kind: 'bundle';
-      source_name: string;
-      source_host: string;
-      note?: string;
-      bundle: Record<string, unknown>;
-    }
-  | {
-      kind: 'plain_comfyui';
-      source_name: string;
-      source_host: string;
-      file_size?: number;
-      note?: string;
-      warnings?: string[];
-      payload: Record<string, unknown>;
-    };
-
-export const fetchWorkflowFromUrl = (url: string, options?: { allowPreview?: boolean }) =>
-  apiFetch<FetchedWorkflowUrlResult>(
-    '/api/gpu/workflows/fetch-url',
-    {
-      method: 'POST',
-      body: JSON.stringify(options?.allowPreview ? { url, allow_preview: true } : { url }),
-    },
-    45000,
-  );
 
 export const cancelRecoveryPlan = (planId: string, idempotencyKey?: string) =>
   apiFetch<RecoveryPlan>(`/api/gpu/recovery/${encodeURIComponent(planId)}/cancel`, {
@@ -2162,7 +1867,7 @@ export interface TelegramNotificationSettings {
   message_thread_id?: number | null;
   api_base_url: string;
   events: Record<string, boolean>;
-  include_creation_api_success: boolean;
+  include_creation_api_success?: boolean;
   expiry_warn_minutes: number;
   daily_report_hour: number;
   drive_low_quota_percent: number;
@@ -2179,7 +1884,7 @@ export interface TelegramSettingsSaveRequest {
   message_thread_id?: number | null;
   api_base_url?: string;
   events: Record<string, boolean>;
-  include_creation_api_success: boolean;
+  include_creation_api_success?: boolean;
   expiry_warn_minutes: number;
   daily_report_hour: number;
   drive_low_quota_percent: number;

@@ -80,6 +80,8 @@ function originBadgeLabel(origin?: NativeOutputAsset['origin'], apiKeyName?: str
 
 export function NativeGalleryPanel({
   inspectedId,
+  initialAssetId,
+  onInitialAssetConsumed,
   refreshToken,
   workflowFilter: controlledWorkflowFilter,
   onWorkflowFilterChange,
@@ -94,6 +96,8 @@ export function NativeGalleryPanel({
   onBatchDownload,
 }: {
   inspectedId?: string;
+  initialAssetId?: string;
+  onInitialAssetConsumed?: () => void;
   refreshToken?: number;
   workflowFilter?: string;
   onWorkflowFilterChange?: (next: string) => void;
@@ -276,6 +280,19 @@ export function NativeGalleryPanel({
     }), [items, deletedIds, favoriteOverrides, imgbedOverrides, filter]);
 
   const visibleById = useMemo(() => new Map(visible.map((item) => [item.id, item])), [visible]);
+
+  useEffect(() => {
+    if (!initialAssetId) return;
+    const matched = visibleById.get(initialAssetId);
+    if (matched) {
+      onOpen(matched, visible);
+      onInitialAssetConsumed?.();
+      return;
+    }
+    if (page && !loading && !page.has_more) {
+      onInitialAssetConsumed?.();
+    }
+  }, [initialAssetId, visibleById, visible, onOpen, onInitialAssetConsumed, page, loading]);
   const activeCheckedIds = useMemo(() => {
     return [...checkedIds].filter((id) => visibleById.has(id));
   }, [checkedIds, visibleById]);

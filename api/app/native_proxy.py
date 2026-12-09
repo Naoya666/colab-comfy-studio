@@ -71,6 +71,7 @@ def _normalized_gateway_path(scope: dict) -> str:
     else:
         url_path = scope.get("path", "/")
     norm = posixpath.normpath(url_path or "/")
+    norm = re.sub(r"/{2,}", "/", norm)
     return norm if norm.startswith("/") else "/" + norm
 
 
@@ -186,7 +187,12 @@ def identity(headers, cookies, *, native_url: str | None = None, store=None):
 def check_origin(headers, *, native_url: str | None = None):
     origin = headers.get("origin")
     resolved_url = (native_url if native_url is not None else settings.native_comfy_url).rstrip("/")
-    if origin and origin.rstrip("/") != resolved_url:
+    if origin:
+        if origin.rstrip("/") != resolved_url:
+            raise APIError("CSRF_ORIGIN", "跨站请求被拒绝", 403)
+        return
+    sec_fetch_site = (headers.get("sec-fetch-site") or "").strip().lower()
+    if sec_fetch_site in {"cross-site", "same-site"}:
         raise APIError("CSRF_ORIGIN", "跨站请求被拒绝", 403)
 
 
@@ -468,7 +474,7 @@ class NativeGateway:
                 if sec_site and sec_site != "same-origin":
                     raise APIError("CSRF_ORIGIN", "跨站控制请求被拒绝", 403)
 
-            path, file, payload = None, None, None
+            path, file, payload, payload_rewritten = None, None, None, False
             if key:
                 path = native_api.scope_path(scope["path"], request.method, scope["query_string"])
                 await asyncio.to_thread(native_api.touch, repo.store, key)
@@ -483,9 +489,11 @@ class NativeGateway:
             if key and submit:
                 _, graph = await self.read_prompt(request)
                 payload = json.dumps(native_api.submission(key, graph), allow_nan=False).encode()
+                payload_rewritten = True
             elif weak_policy is not None and submit and weak_policy.get("weak_workflow_mode") == "approved":
                 _, graph = await self.read_prompt(request)
                 payload = json.dumps(native_api.weak_submission(weak_policy, graph), allow_nan=False).encode()
+                payload_rewritten = True
 
             if lease and submit and not lease.get("native_ready"):
                 await self.check_stopping(repo, lease, owner)
@@ -500,6 +508,7 @@ class NativeGateway:
                         raw_bytes, graph = await self.read_prompt(request)
                         if weak_policy is not None:
                             payload = json.dumps(native_api.weak_submission(weak_policy, graph), allow_nan=False).encode()
+                            payload_rewritten = True
                         else:
                             native_api.submission({"mode": "trusted"}, graph)
                             payload = raw_bytes
@@ -540,7 +549,11 @@ class NativeGateway:
                     pol = await asyncio.to_thread(native_api.policy, repo.store, owner)
                     auto_free_enabled = bool(pol.get("auto_free_on_workflow_switch"))
             if submit and payload is None:
-                payload, _ = await self.read_prompt(request, limit=16 * 1024**2)
+                req_ct = headers.get("content-type", "").split(";", 1)[0].strip().lower()
+                if local:
+                    payload, _ = await self.read_prompt(request, limit=16 * 1024**2)
+                elif not req_ct or "json" in req_ct or req_ct == "text/plain":
+                    payload = await self.read_raw_body(request, limit=16 * 1024**2)
             if submit and payload is not None:
                 is_external_client = bool(key or weak_policy is not None)
                 api_key_label = (key.get("name") if isinstance(key, dict) else None) or ("外部 API" if weak_policy is not None else None)
@@ -564,7 +577,8 @@ class NativeGateway:
                         prompt_fingerprint = None
             return await self.http(
                 request, lease, scope, receive, send,
-                key=key, path=path, file=file, payload=payload, local=local, cors_headers=cors_headers,
+                key=key, path=path, file=file, payload=payload, payload_rewritten=payload_rewritten,
+                local=local, cors_headers=cors_headers,
                 prompt_fingerprint=prompt_fingerprint,
                 auto_free_on_switch=bool(auto_free_enabled and is_api_prompt),
                 prompt_attribution=prompt_attribution,
@@ -585,6 +599,18 @@ class NativeGateway:
         if (lease.get("native_draining") or (instance or {}).get("manual_stop_requested")
                 or time.time() >= float(lease.get("deadline_epoch") or float("inf"))):
             raise APIError("NATIVE_DRAINING", "会话已到运行时限或正在停止；等待已有任务及同步结束后重启", 409)
+
+    @staticmethod
+    async def read_raw_body(request, limit=16 * 1024**2) -> bytes:
+        body = bytearray()
+        try:
+            async for chunk in request.stream():
+                if len(body) + len(chunk) > limit:
+                    raise APIError("PAYLOAD_TOO_LARGE", f"工作流请求不能超过 {limit // 1024**2} MiB", 413)
+                body.extend(chunk)
+        except ClientDisconnect as exc:
+            raise APIError("NATIVE_REQUEST_CLOSED", "连接已关闭，工作流未提交", 499) from exc
+        return bytes(body)
 
     @staticmethod
     async def read_prompt(request, limit=native_api.MAX_WORKFLOW_BYTES):
@@ -736,7 +762,7 @@ class NativeGateway:
 
     async def http(
         self, request, lease, scope, receive, send,
-        *, key=None, path=None, file=None, payload=None, local=False, cors_headers=None,
+        *, key=None, path=None, file=None, payload=None, payload_rewritten=False, local=False, cors_headers=None,
         prompt_fingerprint=None, auto_free_on_switch=False, prompt_attribution=None,
     ):
         cors_headers = cors_headers or {}
@@ -763,8 +789,11 @@ class NativeGateway:
             request.method == "GET" and path in {"/manager/reboot", "/v2/manager/reboot", "/manager/queue/start"}
         )
         if payload is not None:
-            headers = [(k, v) for k, v in headers if k.lower() not in {"content-length", "content-type", "content-encoding"}]
-            headers.append(("Content-Type", "application/json"))
+            if payload_rewritten:
+                headers = [(k, v) for k, v in headers if k.lower() not in {"content-length", "content-type", "content-encoding"}]
+                headers.append(("Content-Type", "application/json"))
+            else:
+                headers = [(k, v) for k, v in headers if k.lower() not in {"content-length"}]
         if key:
             headers = [(k, v) for k, v in headers if k.lower() != "accept-encoding"]
             headers.append(("Accept-Encoding", "identity"))
@@ -945,58 +974,94 @@ class NativeGateway:
                     return await JSONResponse(
                         data, status_code=response.status_code, headers={"Cache-Control": "no-store", **cors_headers}
                     )(scope, receive, send)
-                if not key and response.is_success:
+                if not key and response.status_code == 200:
+                    resp_ct = (response.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
+                    raw_cl_hdr = response.headers.get("content-length")
+                    try:
+                        resp_cl = int(raw_cl_hdr) if raw_cl_hdr is not None else None
+                    except ValueError:
+                        resp_cl = None
+                    is_json_response = "json" in resp_ct
+                    within_cap = resp_cl is None or (0 <= resp_cl <= 16 * 1024**2)
                     is_prompt_post = request.method == "POST" and normalized_internal == "/prompt" and isinstance(prompt_attribution, dict)
                     is_single_history_get = (
                         request.method == "GET"
                         and normalized_internal.startswith("/history/")
                         and len(normalized_internal.split("/")) == 3
                     )
-                    if is_prompt_post or is_single_history_get:
-                        raw_body = await response.aread()
-                        try:
-                            data = json.loads(raw_body)
-                            if isinstance(data, dict):
-                                from .gpu import native_output_attribution
+                    if is_json_response and within_cap and (is_prompt_post or is_single_history_get):
+                        buf = bytearray()
+                        overflowed = False
+                        async for chunk in response.aiter_bytes():
+                            if len(buf) + len(chunk) > 16 * 1024**2:
+                                overflowed = True
+                                buf.extend(chunk)
+                                break
+                            buf.extend(chunk)
+                        if not overflowed:
+                            raw_body = bytes(buf)
+                            try:
+                                data = json.loads(raw_body)
+                                if isinstance(data, dict):
+                                    from .gpu import native_output_attribution
 
-                                if is_prompt_post:
-                                    pid = data.get("prompt_id")
-                                    if isinstance(pid, str) and native_api.PROMPT_ID.fullmatch(pid):
-                                        await asyncio.to_thread(
-                                            native_output_attribution.record_prompt_attribution,
-                                            repo.store,
-                                            lease["owner_id"],
-                                            pid,
-                                            workflow_key=prompt_attribution.get("workflow_key"),
-                                            workflow_title=prompt_attribution.get("workflow_title"),
-                                            origin=str(prompt_attribution.get("origin") or "canvas"),
-                                            api_key_name=prompt_attribution.get("api_key_name"),
-                                        )
-                                else:
-                                    pid = normalized_internal.rsplit("/", 1)[1]
-                                    pairs = native_output_attribution.extract_history_output_pairs(data.get(pid))
-                                    if pairs:
-                                        await asyncio.to_thread(
-                                            native_output_attribution.record_prompt_outputs,
-                                            repo.store,
-                                            lease["owner_id"],
-                                            pid,
-                                            pairs,
-                                        )
-                        except Exception:
-                            pass
-                        passthrough_headers = {
-                            "Cache-Control": "no-store",
-                            "X-Content-Type-Options": "nosniff",
-                            **cors_headers,
-                        }
-                        ctype = response.headers.get("content-type") or "application/json"
-                        return await Response(
-                            content=raw_body,
-                            status_code=response.status_code,
-                            media_type=ctype,
-                            headers=passthrough_headers,
-                        )(scope, receive, send)
+                                    if is_prompt_post:
+                                        pid = data.get("prompt_id")
+                                        if isinstance(pid, str) and native_api.PROMPT_ID.fullmatch(pid):
+                                            await asyncio.to_thread(
+                                                native_output_attribution.record_prompt_attribution,
+                                                repo.store,
+                                                lease["owner_id"],
+                                                pid,
+                                                workflow_key=prompt_attribution.get("workflow_key"),
+                                                workflow_title=prompt_attribution.get("workflow_title"),
+                                                origin=str(prompt_attribution.get("origin") or "canvas"),
+                                                api_key_name=prompt_attribution.get("api_key_name"),
+                                            )
+                                    else:
+                                        pid = normalized_internal.rsplit("/", 1)[1]
+                                        pairs = native_output_attribution.extract_history_output_pairs(data.get(pid))
+                                        if pairs:
+                                            await asyncio.to_thread(
+                                                native_output_attribution.record_prompt_outputs,
+                                                repo.store,
+                                                lease["owner_id"],
+                                                pid,
+                                                pairs,
+                                            )
+                            except Exception:
+                                pass
+                            cleaned = [
+                                (k, v) for k, v in clean_headers(response.headers)
+                                if k.lower() not in {"content-length", "content-encoding"}
+                            ]
+                            cleaned += [("X-Content-Type-Options", "nosniff"), ("Cache-Control", "no-store")]
+                            for ck, cv in cors_headers.items():
+                                cleaned.append((ck, cv))
+                            resp_obj = Response(content=raw_body, status_code=response.status_code)
+                            cleaned.append(("Content-Length", str(len(raw_body))))
+                            resp_obj.raw_headers = [(k.lower().encode("latin1"), _header_bytes(k, v)) for k, v in cleaned]
+                            downstream_started = True
+                            return await resp_obj(scope, receive, send)
+                        # Overflowed >16 MiB: stream buffered prefix + remainder without attribution.
+                        prefix_bytes = bytes(buf)
+
+                        async def _stream_rest():
+                            yield prefix_bytes
+                            async for rest_chunk in response.aiter_bytes():
+                                yield rest_chunk
+
+                        cleaned = [
+                            (k, v) for k, v in clean_headers(response.headers)
+                            if k.lower() not in {"content-length", "content-encoding"}
+                        ]
+                        cleaned += [("X-Content-Type-Options", "nosniff"), ("Cache-Control", "no-store")]
+                        for ck, cv in cors_headers.items():
+                            cleaned.append((ck, cv))
+                        downstream = StreamingResponse(_stream_rest(), status_code=response.status_code)
+                        downstream.raw_headers = [(k.lower().encode("latin1"), _header_bytes(k, v)) for k, v in cleaned]
+                        downstream_started = True
+                        return await downstream(scope, receive, send)
                 response_headers = clean_headers(response.headers)
                 public_origin = (native_config.public_url(repo, lease["owner_id"]) or settings.site_url).rstrip("/")
                 base_host = urlsplit(base).netloc
@@ -1085,6 +1150,9 @@ class NativeGateway:
             if owner:
                 check_origin(ws.headers, native_url=native_url)
             else:
+                if ws.headers.get("authorization", "").strip():
+                    close_code = 1008
+                    return await ws.close(code=1008)
                 if not is_native_weak_allowed(scope["path"], scope.get("raw_path"), websocket=True):
                     close_code = 1008
                     return await ws.close(code=1008)
@@ -1110,7 +1178,7 @@ class NativeGateway:
                 compression=None,
                 open_timeout=15,
                 ping_timeout=90 if transport.mode == native.SSH else 20,
-                proxy=None if transport.mode == native.SSH else True,
+                proxy=None,
             ) as upstream:
                 await ws.accept(subprotocol=upstream.subprotocol)
 

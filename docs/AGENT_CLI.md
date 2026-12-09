@@ -30,13 +30,11 @@ uv run ccs status
 
 仓库内置两份通用 `SKILL.md`（位于 `.agents/skills/`，可直接使用或软链到 Codex / AGY / T3 Code 的全局 skills 目录）：
 
-- [studio-workflow-onboarding](/.agents/skills/studio-workflow-onboarding/SKILL.md)：覆盖 5 个可独立叫停的里程碑：
+- [studio-workflow-onboarding](/.agents/skills/studio-workflow-onboarding/SKILL.md)：覆盖 3 个可独立叫停的里程碑（v2 统一原生架构）：
   - **M1**：模型盘点、库内去重（含疑似同款检测）与 HF/Civitai 找源汇总（零下载、零 GPU，暂停等确认）
   - **M2**：模型批量入库（零 GPU）
-  - **M3**：原生 ComfyUI 跑通基准图 + **原生中继酒馆 API** 生成、校验与实测（高频主产线）
-  - **M4**：创作模式脚手架 `scaffold` + 非白名单节点官方核心节点等价替换（热原生同 seed 视觉对照）+ 原地更新草稿 + 审核/真实冒烟/发布
-  - **M5**：**创作中继酒馆 API** 模板导出、唯一匹配校验、Key 授权与实测
-- [studio-generate](/.agents/skills/studio-generate/SKILL.md)：日常创作模式与原生 ComfyUI 生图、热实例复用、本地参考图自动上传绑定、产物拉取与看图迭代。
+  - **M3**：原生 ComfyUI 跑通基准图 + 画布工作流交付 + **原生中继酒馆 API** 生成、校验与实测
+- [studio-generate](/.agents/skills/studio-generate/SKILL.md)：原生 ComfyUI 与原生中继酒馆 API 生图、热实例复用、模型预热、画廊检索、图片反推与看图迭代。
 
 ## 3. 常用命令速查
 
@@ -48,8 +46,6 @@ uv run ccs status
 | M3 原生跑通 | `uv run ccs native start --gpu L4 --storage local --wait`、`native prep wf.json --wait`（或 `--ref comfy:demo.json`）、`native run wf.json --prep --out ./out` |
 | M3 原生工作流与续等/排障 | `native workflows list/pull/push`、`native wait <prompt_id> --out ./out`、`native queue`、`native interrupt`、`native plugins`、`native logs --tail 200` |
 | M3 原生中继酒馆 API | `uv run ccs native-api template wf.json -o st-native.json`、`native-api check st-native.json`、`native-api test st-native.json --out ./out` |
-| M4 创作模式脚手架 | `uv run ccs workflow scaffold wf.json --from-native --key my-wf --model-id my-model -o draft.json` |
-| M4 草稿迭代与发布 | `uv run ccs workflow upsert draft.json`、`workflow review <id>`、`workflow smoke <id> --gpu L4 --wait --out ./smoke`、`workflow publish <id> --smoke-job <job_id>` |
-| M5 创作中继酒馆 API | `uv run ccs creation-api export <id> -o st-creation.json`、`creation-api check st-creation.json --substitute`、`creation-api test st-creation.json --workflow-id <id> --out ./out` |
-| 日常生图 | `uv run ccs gen run <workflow_key> --prompt "..." --ref ref_1=./a.png --wait --out ./out` |
-| 实例域转移 | `uv run ccs instances list`、`instances transfer <id> --target creation --preview` |
+| 画廊检索与下载 | `uv run ccs gen gallery --q <词> --limit 20`、`gen download <asset_id> -o ./out.png` |
+| 图片反推 | `uv run ccs reverse catalog --provider hf_space\|llm_api\|colab`、`reverse run --file ./a.png --provider hf_space --wait` |
+| 实例管理 | `uv run ccs instances list`、`instances stop <id>` |

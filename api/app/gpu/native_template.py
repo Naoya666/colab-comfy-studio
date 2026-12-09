@@ -15,7 +15,8 @@ _PROMPT_NODE_HINTS = (
     "stringmultiline",
     "primitive",
 )
-_SAMPLER_NODE_HINTS = ("ksampler", "samplercustom", "randomnoise", "basicscheduler", "modelsampling")
+_INLINE_PROMPT_NODE_HINTS = ("minimaxh3",)
+_SAMPLER_NODE_HINTS = ("ksampler", "samplercustom", "randomnoise", "basicscheduler")
 _LATENT_NODE_HINTS = ("emptylatent", "emptysd3latent", "emptyflux", "emptyhunyuan", "emptyimage")
 
 
@@ -58,9 +59,9 @@ def _find_prompt_roles(graph: Mapping[str, Mapping[str, Any]]) -> dict[str, str]
         node = graph[node_id]
         cls = str(node.get("class_type") or "").lower()
         inputs = node.get("inputs") or {}
-        if any(hint in cls for hint in _PROMPT_NODE_HINTS) and any(
+        if any(hint in cls for hint in (*_PROMPT_NODE_HINTS, *_INLINE_PROMPT_NODE_HINTS)) and any(
             isinstance(inputs.get(k), str) and not _connected(inputs.get(k))
-            for k in ("text", "prompt", "string", "value")
+            for k in ("text", "prompt", "positive", "string", "value")
         ):
             roles.setdefault(node_id, role)
             return
@@ -101,7 +102,7 @@ def build_native_st_template(
         cls_l = cls.lower()
         inputs = node.get("inputs") or {}
 
-        if any(hint in cls_l for hint in _PROMPT_NODE_HINTS):
+        if any(hint in cls_l for hint in (*_PROMPT_NODE_HINTS, *_INLINE_PROMPT_NODE_HINTS)):
             text_field = next(
                 (f for f in ("text", "prompt", "positive", "string", "value") if f in inputs and isinstance(inputs[f], str)),
                 None,
@@ -130,5 +131,24 @@ def build_native_st_template(
                         bindings["%seed%"] = {"node": nid, "class_type": cls, "input": seed_field, "original": inputs[seed_field]}
                         inputs[seed_field] = "%seed%"
                         break
+
+    # Fallback: bind width/height on non-EmptyLatent generator nodes (e.g. MiniMax H3 / video generators)
+    if (enabled.get("width") and "%width%" not in bindings) or (enabled.get("height") and "%height%" not in bindings):
+        for nid, node in ordered_nodes:
+            cls = str(node["class_type"])
+            inputs = node.get("inputs") or {}
+            if (
+                "width" in inputs
+                and "height" in inputs
+                and not _connected(inputs["width"])
+                and not _connected(inputs["height"])
+                and type(inputs["width"]) is int
+                and type(inputs["height"]) is int
+            ):
+                for dim, marker in (("width", "%width%"), ("height", "%height%")):
+                    if enabled.get(dim) and marker not in bindings:
+                        bindings[marker] = {"node": nid, "class_type": cls, "input": dim, "original": inputs[dim]}
+                        inputs[dim] = marker
+                break
 
     return {"template": template, "bindings": bindings}

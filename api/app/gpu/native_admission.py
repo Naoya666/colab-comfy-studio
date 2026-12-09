@@ -61,7 +61,6 @@ def eligibility(repo, owner, accounts):
 
 def verify_live(repo, owner, account):
     from .account_admission import _require_colab_account
-
     from .account_health import require_drive_account
 
     _require_colab_account(repo, owner, account)
@@ -103,7 +102,6 @@ def candidate_error(reasons):
 def select_verified_account(repo, job):
     """Rank eligible accounts and try the live balance gate in that order."""
     from .account_admission import _eligible_colab_accounts
-
     from .account_health import require_drive_account
     from .account_selection import (
         STRATEGY_MAX_BALANCE,

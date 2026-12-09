@@ -31,7 +31,6 @@ from .model_sources import (
     SourceHTTP,
     Sources,
     filename,
-    hf_download_url,
     https_url,
     is_controlled_upscale_extension,
     is_ultralytics_model_type,
@@ -311,17 +310,10 @@ class ModelLibrary:
             raise
 
     def references(self, ident):
-        return [{"workflow_id": row["workflow_id"], "nodes": [d["node_id"] for d in row["dependencies"] if d.get("model_id") == ident]}
-                for row in self.repo.list("model_dependencies", self.owner)
-                if any(d.get("model_id") == ident for d in row["dependencies"])]
+        return []
 
     def reference_counts(self):
-        counts = {}
-        for row in self.repo.list("model_dependencies", self.owner):
-            seen = {d.get("model_id") for d in (row.get("dependencies") or []) if d.get("model_id")}
-            for model_id in seen:
-                counts[model_id] = counts.get(model_id, 0) + 1
-        return counts
+        return {}
 
     def enqueue(self, ident, action="prepare"):
         model = self.get(ident)
@@ -433,175 +425,8 @@ class ModelLibrary:
         native_presets.enrich_dependency_sources(result.get("dependencies") or [])
         return result
 
-    def dependency_record(self, workflow_id, *, rescan=False):
-        workflow = self.repo.get("workflows", workflow_id, self.owner)
-        if not workflow:
-            raise ModelError("工作流不存在")
-        ident = hashlib.sha256(f"model-deps:{self.owner}:{workflow_id}".encode()).hexdigest()
-        old = self.repo.get("model_dependencies", ident, self.owner)
-        scanned = deps.scan(workflow) if rescan or not old else copy.deepcopy(old["dependencies"])
-        matched = deps.match(scanned, self.models(), (old or {}).get("dependencies") or [])
-        complete = all(not d.get("required") or d.get("disabled") or d["status"] == "matched" for d in matched)
-        data = {"workflow_id": workflow_id, "dependencies": matched, "models_ready": complete,
-                "workflow_state": workflow.get("state"), "runtime_validated": workflow.get("smoke_test_kind") == "real"}
-        if old:
-            return self.repo.update("model_dependencies", ident, data, self.owner)
-        return self.repo.create("model_dependencies", self.owner, data, record_id=ident)
-
-    def bind(self, workflow_id, dep_id, model_id, **options):
-        record = self.dependency_record(workflow_id)
-        model = self.get(model_id)
-        found = False
-        for index, dependency in enumerate(record["dependencies"]):
-            if dependency["id"] == dep_id:
-                record["dependencies"][index] = deps.bind(dependency, model, **options)
-                found = True
-        if not found:
-            raise ModelError("依赖不存在，请重新扫描")
-        self.repo.update("model_dependencies", record["id"], {"dependencies": record["dependencies"]}, self.owner)
-        return self.dependency_record(workflow_id)
-
-    def prepare_dependencies(self, workflow_id, *, auto_import: bool = False):
-        record = self.dependency_record(workflow_id)
-        tasks, unresolved = [], []
-        for dep in record["dependencies"]:
-            if not dep.get("required") or dep.get("disabled"):
-                continue
-            model_id = dep.get("model_id")
-            if not model_id and dep.get("weight"):
-                weight = dep["weight"]
-                target = weight.get("target") or weight.get("filename") or ""
-                weight_source = weight.get("source")
-                if weight_source == "drive":
-                    data = {"source": "drive", "drive_file_id": weight.get("drive_file_id")}
-                    model = self.add({**data, "filename": Path(target).name, "model_type": dep["model_type"],
-                                      "expected_sha256": weight.get("sha256"), "expected_size": weight.get("size"), "legacy_target": target})
-                    model_id = model["id"]
-                    dep.update(model_id=model_id, confirmed=True)
-                elif weight_source in {None, "huggingface"} and all(weight.get(k) for k in ("repo_id", "revision", "filename")):
-                    repo_type = normalize_hf_repo_type(weight.get("repo_type"))
-                    url = hf_download_url(weight["repo_id"], weight["revision"], weight["filename"], repo_type)
-                    identity = {"repo_id": weight["repo_id"], "revision": weight["revision"], "filename": weight["filename"]}
-                    if repo_type != "models":
-                        identity["repo_type"] = repo_type
-                    data = {"source": "huggingface", "download_url": url, "source_url": url, "source_identity": identity}
-                    model = self.add({**data, "filename": Path(target).name, "model_type": dep["model_type"],
-                                      "expected_sha256": weight.get("sha256"), "expected_size": weight.get("size"), "legacy_target": target})
-                    model_id = model["id"]
-                    dep.update(model_id=model_id, confirmed=True)
-                elif auto_import:
-                    unresolved.append(dep["id"])
-                    continue
-                elif weight_source == "civitai":
-                    civitai_url = deps.source_url_of(dep)
-                    expected_sha = (dep.get("expected_sha256") or weight.get("sha256") or "").lower() or None
-                    raw_fid = (weight.get("source_identity") or {}).get("file_id")
-                    expected_fid = (
-                        str(raw_fid)
-                        if raw_fid is not None and not isinstance(raw_fid, bool) and str(raw_fid) != ""
-                        else None
-                    )
-                    if civitai_url or expected_sha:
-                        try:
-                            candidates = self.resolve({"url": civitai_url, "model_type": dep["model_type"]} if civitai_url else {"sha256": expected_sha, "model_type": dep["model_type"]})
-                            exact = [
-                                f for f in candidates
-                                if (expected_sha and (f.get("expected_sha256") or "").lower() == expected_sha)
-                                or (
-                                    not expected_sha
-                                    and expected_fid is not None
-                                    and (f.get("source_identity") or {}).get("file_id") is not None
-                                    and str((f.get("source_identity") or {}).get("file_id")) == expected_fid
-                                )
-                            ]
-                            if not exact and not expected_sha and expected_fid is None and len(candidates) == 1:
-                                exact = candidates
-                            if len(exact) == 1:
-                                selected = exact[0]
-                                split = deps.split_target_path(target) if "/" in target else None
-                                rel = split[1] if split else (target.split("/", 1)[-1] if "/" in target else None)
-                                if rel and PurePosixPath(rel).name != selected["filename"]:
-                                    rel = None
-                                model = self.add({
-                                    **selected,
-                                    "model_type": dep["model_type"],
-                                    **({"relative_path": rel} if rel else {}),
-                                    "expected_sha256": expected_sha or selected.get("expected_sha256"),
-                                })
-                                model_id = model["id"]
-                                dep.update(model_id=model_id, confirmed=True)
-                            else:
-                                dep["source_error"] = "Civitai 来源包含多个或不匹配的文件，请点击「解析并绑定准备」手动选择具体文件"
-                        except ModelError as exc:
-                            dep["source_error"] = str(exc)
-                    else:
-                        dep["source_error"] = "缺少 Civitai 链接或 SHA-256，请手动搜索并绑定模型"
-                    if not model_id:
-                        unresolved.append(dep["id"])
-                        continue
-                elif weight_source == "manual":
-                    hint_url = deps.source_url_of(dep)
-                    expected_sha = (dep.get("expected_sha256") or weight.get("sha256") or "").lower() or None
-                    if hint_url:
-                        try:
-                            candidates = self.resolve({"url": hint_url, "model_type": dep["model_type"]})
-                            exact = [
-                                f for f in candidates
-                                if not expected_sha or (f.get("expected_sha256") or "").lower() == expected_sha
-                            ]
-                            if len(exact) == 1:
-                                selected = exact[0]
-                                split = deps.split_target_path(target) if "/" in target else None
-                                rel = split[1] if split else (target.split("/", 1)[-1] if "/" in target else None)
-                                if rel and PurePosixPath(rel).name != selected["filename"]:
-                                    rel = None
-                                model = self.add({
-                                    **selected,
-                                    "model_type": dep["model_type"],
-                                    **({"relative_path": rel} if rel else {}),
-                                    "expected_sha256": expected_sha or selected.get("expected_sha256"),
-                                })
-                                model_id = model["id"]
-                                dep.update(model_id=model_id, confirmed=True)
-                            else:
-                                dep["source_error"] = "参考来源包含多个或不匹配的文件，请手动解析并核对 SHA-256 后绑定"
-                        except ModelError as exc:
-                            dep["source_error"] = str(exc)
-                    else:
-                        dep["source_error"] = "该模型来自原导出者的私有存储，请根据模型名称与 SHA-256 自行查找或上传后绑定"
-                    if not model_id:
-                        unresolved.append(dep["id"])
-                        continue
-                else:
-                    unresolved.append(dep["id"])
-                    continue
-            if not model_id and not auto_import and (dep.get("source_hint") or dep.get("expected_sha256")):
-                try:
-                    candidates = self.resolve({"url": dep["source_hint"], "model_type": dep["model_type"]} if dep.get("source_hint") else {"sha256": dep["expected_sha256"], "model_type": dep["model_type"]})
-                    exact = [f for f in candidates if not dep.get("expected_sha256") or f.get("expected_sha256") == dep["expected_sha256"]]
-                    if len(exact) == 1:
-                        selected = exact[0]
-                        model = self.add({**selected, "model_type": dep["model_type"],
-                                          "expected_sha256": dep.get("expected_sha256") or selected.get("expected_sha256")})
-                        model_id = model["id"]
-                        dep.update(model_id=model_id, confirmed=True)
-                    else:
-                        dep["source_error"] = "来源包含多个或不匹配的文件，请选择具体文件"
-                except ModelError as exc:
-                    dep["source_error"] = str(exc)
-            if model_id:
-                if self.get(model_id).get("state") != "ready":
-                    tasks.append(self.enqueue(model_id))
-            else:
-                unresolved.append(dep["id"])
-        self.repo.update("model_dependencies", record["id"], {"dependencies": record["dependencies"]}, self.owner)
-        return {"tasks": list({t["id"]: t for t in tasks}.values()), "unresolved": unresolved}
-
     def delete(self, ident, *, confirm_references=False, delete_file=False):
         row = self.get(ident)
-        refs = self.references(ident)
-        if refs and not confirm_references:
-            raise ModelError(f"模型仍被 {len(refs)} 个工作流引用，请明确确认删除")
         if any(t["model_id"] == ident and t.get("state") in ACTIVE for t in self.repo.list("model_downloads", self.owner)):
             raise ModelError("请先取消模型准备任务并等待停止")
         if delete_file and row.get("drive_file_id"):
@@ -612,9 +437,7 @@ class ModelLibrary:
             response = self.drive._request("PATCH", self.drive.base_url + "/files/" + quote(row["drive_file_id"]), json_body={"trashed": True})
             self.drive._ensure_ok(response, "模型删除")
         self.repo.store.delete("gpu_model_library", ident, self.owner)
-        for ref in refs:
-            self.dependency_record(ref["workflow_id"])
-        return {"removed": ident, "references": len(refs)}
+        return {"removed": ident, "references": 0}
 
     def deduplicate_physical_records(self, *, dry_run: bool = True) -> dict:
         """Detect and optionally merge ready library index rows that point to the exact same physical file.
@@ -717,22 +540,6 @@ class ModelLibrary:
 
             rebound_deps = 0
             rebound_models = 0
-            if not dry_run and dup_to_keeper:
-                for dep_rec in self.repo.list("model_dependencies", self.owner):
-                    changed = False
-                    new_deps = copy.deepcopy(dep_rec.get("dependencies") or [])
-                    for dep in new_deps:
-                        if isinstance(dep, dict) and dep.get("model_id") in dup_to_keeper:
-                            dep["model_id"] = dup_to_keeper[dep["model_id"]]
-                            changed = True
-                        if isinstance(dep, dict) and isinstance(dep.get("candidates"), list):
-                            new_cands = list(dict.fromkeys(dup_to_keeper.get(c, c) for c in dep["candidates"]))
-                            if new_cands != dep["candidates"]:
-                                dep["candidates"] = new_cands
-                                changed = True
-                    if changed:
-                        self.repo.update("model_dependencies", dep_rec["id"], {"dependencies": new_deps}, self.owner)
-                        rebound_deps += 1
 
             return {
                 "dry_run": bool(dry_run),
@@ -767,6 +574,10 @@ def stream_upload_chunk_size() -> int:
     if size <= 0 or size % CHUNK_ALIGNMENT != 0:
         raise ValueError("STREAM_UPLOAD_CHUNK must be a positive multiple of 256 KiB")
     return size
+
+
+class _DriveUploadError(ModelError):
+    """Google Drive resumable upload failure (not an upstream source error)."""
 
 
 class _UpstreamInterrupted(ModelError):
@@ -1247,6 +1058,15 @@ class ModelTransfer:
             )
             staging_parent = parent
             name = f"pending-{self.task['id']}"
+            try:
+                q_str = f"'{drive._q(parent)}' in parents and name='{drive._q(name)}' and trashed=false"
+                list_resp = drive._request("GET", drive.base_url + "/files", params={"q": q_str, "fields": "files(id)"})
+                if 200 <= list_resp.status_code < 300:
+                    for stale in (list_resp.json().get("files") or []):
+                        if stale.get("id"):
+                            self._trash_drive_file(drive, stale["id"])
+            except Exception:
+                pass
             app_props = {"streaming_task_id": str(self.task["id"])}
             had_size = False
 
@@ -1321,19 +1141,19 @@ class ModelTransfer:
                         _, row = self._stream_query_drive_offset(drive, upload_url, offset, mime)
                         if row is not None:
                             return offset, len(block), row
-                        raise ModelError("Drive 最终分片未确认完成，请重试")
+                        raise _DriveUploadError("Drive 最终分片未确认完成，请重试")
                     return offset, sent_in_block, None
                 if not is_final and advanced > 0:
                     return offset, sent_in_block, None
                 stalled = stalled + 1 if advanced == 0 else 0
                 if stalled >= 3:
-                    raise ModelError("Drive 模型流式上传未继续推进，请重试")
+                    raise _DriveUploadError("Drive 模型流式上传未继续推进，请重试")
                 self.sleep(min(2**attempt, 4))
                 continue
 
             if response is None or response.status_code in _RETRYABLE_STATUSES:
                 if attempt + 1 >= max_attempts:
-                    raise ModelError(
+                    raise _DriveUploadError(
                         f"Drive 分块上传失败（HTTP {response.status_code}）"
                         if response is not None
                         else "Drive 分块上传网络中断，请重试"
@@ -1344,21 +1164,28 @@ class ModelTransfer:
                 if row is not None:
                     return initial_offset + len(block), len(block), row
                 if not offset <= confirmed <= offset + len(remaining):
-                    raise ModelError("Drive 返回的模型上传偏移无效")
+                    raise _DriveUploadError("Drive 返回的模型上传偏移无效")
                 advanced = confirmed - offset
                 sent_in_block += advanced
                 offset = confirmed
                 if sent_in_block == len(block):
+                    if is_final:
+                        _, row2 = self._stream_query_drive_offset(drive, upload_url, offset, mime)
+                        if row2 is not None:
+                            return offset, len(block), row2
+                        raise _DriveUploadError("Drive 最终分片未确认完成，请重试")
                     return offset, sent_in_block, None
                 if not is_final and advanced > 0:
                     return offset, sent_in_block, None
                 continue
 
-            raise ModelError(f"Drive 分块上传失败（HTTP {response.status_code}）")
-        raise ModelError("Drive 分块上传重试次数耗尽，请稍后重试")
+            raise _DriveUploadError(f"Drive 分块上传失败（HTTP {response.status_code}）")
+        raise _DriveUploadError("Drive 分块上传重试次数耗尽，请稍后重试")
 
     @staticmethod
     def _is_retryable_upstream_error(exc: Exception) -> bool:
+        if isinstance(exc, _DriveUploadError):
+            return False
         if isinstance(exc, (_UpstreamInterrupted, httpx.HTTPError)):
             return True
         if isinstance(exc, ModelError):
@@ -1565,7 +1392,10 @@ class ModelTransfer:
                                 buf[:0] = block[committed:]
                             uploaded_offset = new_offset
                             if maybe_row is not None:
-                                drive_row = maybe_row
+                                if maybe_row.get("id"):
+                                    self._trash_drive_file(drive, maybe_row["id"])
+                                abort_active_session()
+                                raise ModelError("Drive 提前结束上传，文件大小与来源不匹配")
                             self.progress("downloading", uploaded_offset, total_bytes)
 
                         self.progress("downloading", uploaded_offset + len(buf), total_bytes)
@@ -1573,6 +1403,16 @@ class ModelTransfer:
                     final_size = uploaded_offset + len(buf)
                     if not final_size or (total_bytes is not None and final_size != total_bytes):
                         raise _UpstreamInterrupted("下载中断或文件不完整，请重试")
+                    if (
+                        total_bytes is None
+                        and not expected_sha
+                        and PurePosixPath(self.model["filename"]).suffix.lower() == ".safetensors"
+                        and len(prefix_buf) >= 9
+                        and prefix_buf[8:9] == b"{"
+                    ):
+                        header_len = int.from_bytes(prefix_buf[:8], "little")
+                        if 0 < header_len <= 100 * 1024 * 1024 and 8 + header_len > final_size:
+                            raise _UpstreamInterrupted("下载中断或 safetensors 文件不完整，请重试")
 
                     if not prefix_checked:
                         validate_weight_prefix(
@@ -1644,6 +1484,17 @@ class ModelTransfer:
                 raise
             except Exception as exc:
                 if self._is_retryable_upstream_error(exc) and attempt + 1 < max_attempts:
+                    if upload_url is not None:
+                        try:
+                            confirmed, maybe_done = self._stream_query_drive_offset(drive, upload_url, total_bytes, mime)
+                            if maybe_done is not None:
+                                if maybe_done.get("id"):
+                                    self._trash_drive_file(drive, maybe_done["id"])
+                                reset_stream_state()
+                            elif confirmed != uploaded_offset:
+                                reset_stream_state()
+                        except Exception:
+                            reset_stream_state()
                     self.sleep(min(2**attempt, 8))
                     continue
                 abort_active_session()
@@ -1669,13 +1520,18 @@ class ModelTransfer:
                 drive_row = existing
                 newly_uploaded = False
             else:
-                patch_resp = drive._request(
-                    "PATCH",
-                    drive.base_url + "/files/" + quote(drive_row["id"], safe=""),
-                    params={"addParents": target_parent, "removeParents": staging_parent, "fields": FIELDS},
-                    json_body={"name": sha_hex, "appProperties": {"sha256": sha_hex, "size": str(final_size)}},
-                )
-                drive_row = drive._ensure_ok(patch_resp, "模型文件归档")
+                try:
+                    patch_resp = drive._request(
+                        "PATCH",
+                        drive.base_url + "/files/" + quote(drive_row["id"], safe=""),
+                        params={"addParents": target_parent, "removeParents": staging_parent, "fields": FIELDS},
+                        json_body={"name": sha_hex, "appProperties": {"sha256": sha_hex, "size": str(final_size)}},
+                    )
+                    drive_row = drive._ensure_ok(patch_resp, "模型文件归档")
+                except Exception:
+                    if drive_row and drive_row.get("id"):
+                        self._trash_drive_file(drive, drive_row["id"])
+                    raise
         elif not session_had_size:
             try:
                 patch_resp = drive._request(

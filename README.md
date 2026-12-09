@@ -2,7 +2,7 @@
 
 Colab GPU Studio 是一个自托管的 ComfyUI 与 Google Colab 算力创作工作台。Web 控制面、任务队列、作品库、模型传输与实例回收服务运行在你自己的本机或 VPS 上，真实图像/视频推理与原生节点编辑由 Google Colab GPU 按需执行。
 
-新部署默认关闭真实 GPU（`GPU_REAL_ENABLED=0`），启动后可用内置 `demo-mock` 体验完整的创作、排队与作品管理流程。接入 Google 账号后，可按需申请 Colab GPU，并结合权威 CU 账本、两道熔断保护与三域实例隔离稳定控费。
+新部署默认关闭真实 GPU（`GPU_REAL_ENABLED=0`）。接入 Google 账号并开启 `GPU_REAL_ENABLED=1` 后，可按需申请 Colab GPU，通过统一的原生 ComfyUI 架构完成「快捷创作 / 官方节点画布 / 原生中继 API」全链路出图，并结合权威 CU 账本、两道熔断保护与保活恢复稳定控费。
 
 [核心特性](#核心特性) · [系统架构](#系统架构) · [快速开始](#快速开始) · [接入真实 Colab GPU](#接入真实-colab-gpu) · [原生 ComfyUI 与模型库](#原生-comfyui-与模型库) · [API 接入](#api-接入) · [运维与配置](#运维与配置) · [开发与验证](#开发与验证) · [文档索引](#文档索引)
 
@@ -28,11 +28,10 @@ Colab GPU Studio 是一个自托管的 ComfyUI 与 Google Colab 算力创作工�
 
 ### GPU 实例调度、容灾与多账号治理
 
-- **三域硬隔离与显式域转移**：严格划分 `native`（原生 ComfyUI）、`creation`（创作池：前端创作页 + 创作 API）与 `ephemeral`（一次性域：冒烟测试 + CPU 缓存准备），三域互不自动复用、互不阻塞；底层采用三域独立 `venv --system-site-packages` 隔离，支持在「算力 → 实例中心」**人工显式「转移域」**——保留底层 Colab GPU 运行时，彻底清理旧域环境并校验纯净度后原位切换至目标域，避免算力紧张期释放重抢。[三域隔离规范](docs/specs/GPU_INSTANCE_ISOLATION_AND_REUSE.md) · [显式域转移设计](docs/specs/GPU_INSTANCE_DOMAIN_TRANSFER.md)
-- **创作池双向互通与启动深度优化**：网页创作与创作 API 共享常驻 ComfyUI 进程与 4 级优先级复用（已预热命中 → 规格精确匹配 → 更高规格最低档 → 空闲最近活跃），支持同机切换工作流或用户 LoRA 时原地保留环境快速重启；内置 `uv` 合并安装、并行引导、单遍双哈希 Drive 下载、本地 Stamp 哈希缓存、纯 Drive 模型自动跳过 CPU Prep 与单连接 4 MiB 流式回传等全链路提速。[创作启动优化](docs/specs/CREATION_STARTUP_OPTIMIZATION.md)
-- **多账号选号策略与自动排队抢卡**：跨 GPU 申请与模型传输入口支持**智能调度 / 轮询 / 余额最多 / 空闲优先**四种选号策略；内置可配置 GPU 档位顺序表（`T4` → `T4 HighMem` → `L4` → `A100` → `G4` → `H100`，支持自动探测上游新卡与风险操作强制二次确认），并支持**自动排队重试分配**（自定义候选 GPU 池与多账号轮询，覆盖创作、原生、反推与冒烟测试）。
+- **统一原生 ComfyUI 快捷创作与实时出图**：v2 将「创作」页统一架构于原生 ComfyUI 之上——从 Drive 原生工作流自动解析可调表单（提示词、尺寸、步数、CFG、Seed、参考图、LoRA、一键生图前高清放大开关等），支持在线直连原生活跃实例出图、工作流预设、固定提示词、内置 LLM 提示词扩写助手与自定义字段配置，出图结果自动同步至 Google Drive 原生作品库。
+- **多账号选号策略与自动排队抢卡**：跨 GPU 申请与模型传输入口支持**智能调度 / 轮询 / 余额最多 / 空闲优先**四种选号策略；内置可配置 GPU 档位顺序表（`T4` → `T4 HighMem` → `L4` → `A100` → `G4` → `H100`，支持自动探测上游新卡与风险操作强制二次确认），并支持**自动排队重试分配**（自定义候选 GPU 池与多账号轮询，覆盖原生 ComfyUI 与图片反推）。
 - **OAuth 凭据健康治理与故障摘流**：精细区分配置错误（`client_misconfigured`）与令牌失效/吊销（`reauth_required`），按 `colab` 与 `drive` 用途独立维护健康态；自动摘流失效账号并放行健康备号接管，避免单个账号吊销阻塞全局调度，同时支持账号安全归档折叠与一键换号迁移（硬保护模型库已绑定的 Drive 账号）。[凭据健康治理与换号](docs/specs/CREDENTIAL_LIFECYCLE_AND_ACCOUNT_FAILOVER.md)
-- **四层主动保活与自动恢复（L0–L3）**：默认开启零新卡成本的 **L0 活跃态轻量 TFE 保活**与 **L1/L2 同机链路/挂载/ComfyUI 进程自愈**；支持通过 `GPU_AUTO_RECOVERY_ENABLED=1` 按需开启 **L3 跨机自动重建**——当长驻 `native` 或 `creation(smart/retain)` 实例被 Colab 意外回收时，在严格守原账号、原规格与 CU 熔断边界内自动拉起继任实例并回拉本地模型或重跑中断任务。[保活与自动恢复设计](docs/specs/GPU_AUTO_RECOVERY.md)
+- **四层主动保活与自动恢复（L0–L3）**：默认开启零新卡成本的 **L0 活跃态轻量 TFE 保活**与 **L1/L2 同机链路/挂载/ComfyUI 进程自愈**；支持通过 `GPU_AUTO_RECOVERY_ENABLED=1` 按需开启 **L3 跨机自动重建**——当长驻 `native` 实例被 Colab 意外回收时，在严格守原账号、原规格与 CU 熔断边界内自动拉起继任实例并回拉本地模型。[保活与自动恢复设计](docs/specs/GPU_AUTO_RECOVERY.md)
 
 ### 原生 ComfyUI、离线工作区与启动加速
 
@@ -49,7 +48,7 @@ Colab GPU Studio 是一个自托管的 ComfyUI 与 Google Colab 算力创作工�
 ### 权威 CU 账本、实时告警与两道熔断
 
 - **动态 GPU 费率、双轴趋势与多维度下钻分析**：按工作台本地时区（默认 `Asia/Shanghai`）以 Google 账号实时余额变动为权威基准，基于历史结算账单自动计算**动态 GPU 小时费率**并联动各算力选择器，统计今日扣费与历史累计，提供**每日 CU 消耗 + 生图数量双轴平滑面积图**、**按账号 / GPU 维度多序列对比/堆叠拆解与下钻**，支持零 CU 记录筛选及单轮任务与空闲待机精确拆解。
-- **实时遥测与 Telegram Bot 分级推送**：算力页集中展示运行中实例的 GPU / VRAM / 系统内存 / VFS 缓存 / 磁盘余量与多账号余额；内置 **Telegram Bot 推送通知**，按 **P0（高危止损与凭据失效）/ P1（长耗时运维、抢卡、自动恢复、域转移与模型传输）/ P2（任务产出与每日 CU 简报）** 三级控制事件订阅并记录投递历史。
+- **实时遥测与 Telegram Bot 分级推送**：算力页集中展示运行中实例的 GPU / VRAM / 系统内存 / VFS 缓存 / 磁盘余量与多账号余额；内置 **Telegram Bot 推送通知**，按 **P0（高危止损与凭据失效）/ P1（长耗时运维、抢卡、自动恢复、原生同机重启与模型传输）/ P2（任务结果与每日 CU 简报）** 三级控制事件订阅并记录投递历史。
 - **极简两道真熔断**：直接在网页配置并持久化，取代旧版分散的静态预算门禁：
   - **今日总上限（温和熔断）**：当日实扣达到上限后拒绝新任务；正在执行的创作任务改为完成后即释放，原生会话进入排空模式等待队列与同步完成后释放。
   - **余额底线（强制熔断）**：账号有效余额降至底线及以下时，立即阻止该账号新开并强制释放其在线实例止损（网络采样失败防误杀）。
@@ -68,8 +67,8 @@ Docker Compose 默认由 4 个职责分离的容器协作（共享 `studio-data`
 
 | 服务 | 职责 |
 | --- | --- |
-| `api` | 提供 React 前端静态资源、Studio / 创作 / 原生 ComfyUI HTTP & WebSocket 网关与管理接口 |
-| `worker` | 消费创作、批次、冒烟、原生启动等调度任务，管理 Colab 运行时与生命周期 |
+| `api` | 提供 React 前端静态资源、Studio / 原生 ComfyUI HTTP & WebSocket 网关与管理接口 |
+| `worker` | 消费原生 ComfyUI 启动、图片反推、模型同步等调度任务，管理 Colab 运行时与生命周期 |
 | `model-worker` | 独立执行模型权重下载、哈希校验、断点续传与 Google Drive 入库（不占 GPU） |
 | `watchdog` | 定期巡检租约保活、空闲超时、硬时限排空、CU 余额采样与熔断回收 |
 
@@ -93,10 +92,7 @@ docker compose up -d --no-build
 - **镜像地址与标签**：`docker-compose.example.yml` 未指定 `STUDIO_IMAGE` 时默认拉取发布版本 `ghcr.io/naoya666/colab-comfy-studio:v0.4.4`，避免正式安装跟随 `:latest` 开发分支滚动。如需锁定到具体提交或不可变摘要，可在 `.env` 中显式指定 `STUDIO_IMAGE` 为 `:sha-<7位提交SHA>` 或 `@sha256:...`（单架构镜像可指定 `:sha-<7位提交SHA>-amd64` / `-arm64`；如需跟随 `main` 开发分支可设为 `:latest`）。
 - **GHCR 权限提示**：若拉取时提示 `unauthorized` / `denied`，说明该镜像包在 GitHub Packages 中为私有状态——仓库管理员可在 GitHub `Packages → colab-comfy-studio → Package settings` 将可见性设为 **Public** 以支持免登录拉取，或使用含 `read:packages` 权限的 PAT 登录：`echo <GITHUB_PAT> | docker login ghcr.io -u <GitHub用户名> --password-stdin`。
 
-启动后访问 `http://127.0.0.1:8788`，使用 `.env` 中的 `STUDIO_PASSWORD` 登录：
-
-1. 在「创作」页选择 `demo-mock` 提交第一条离线任务；
-2. 到「任务」与「作品」页查看执行阶段和生成结果。
+启动后访问 `http://127.0.0.1:8788`，使用 `.env` 中的 `STUDIO_PASSWORD` 登录，即可在「设置 → 账号与授权」接入 Google Colab / Drive 账号，并在「原生 ComfyUI」与「创作」页管理工作流、模型库和出图。
 
 > **部署到 VPS 时的关键提示**：
 > - 将 `--site-url` 改为实际访问的 HTTPS 地址（例如 `https://studio.example.com`），通过 Nginx / Caddy 反向代理转发默认监听的 `127.0.0.1:8788`。
@@ -165,7 +161,7 @@ uv run python scripts/offline_server.py --port 18788
    - 若算力号与 Drive 主账号分开（如购买的第三方 CU 算力号），在算力号卡片的 **「Drive 存储来源」** 选择复用主账号的 Drive 即可，后续更换算力号不会丢失模型库与自定义节点缓存；当某个算力号凭据失效时，可直接在卡片执行一键换号迁移或归档折叠。详见 [Google Colab 与 Drive 授权配置](docs/OAUTH_SETUP.md) · [凭据健康治理与换号](docs/specs/CREDENTIAL_LIFECYCLE_AND_ACCOUNT_FAILOVER.md)。
 3. **启用真实 GPU**：编辑 `.env`，将 `GPU_REAL_ENABLED` 设为 `1`（需要 Drive 模型缓存与持久化时同步设 `GPU_STORAGE=drive`，并按需确认 `STUDIO_TIMEZONE=Asia/Shanghai`），再执行 `docker compose up -d` 使配置生效。完整变量说明见 [`.env.example`](.env.example)。
 4. **配置 CU 熔断保护与调度策略**：进入「算力」页设置**今日总上限（温和熔断）**与**余额底线（强制熔断）**，点击「检查可用 GPU」确认账号可分配的规格（如 T4 / L4 / A100）；如需调整 GPU 选卡顺序、配置自动排队抢卡或切换模型下载源优先级，可在「设置 → 算力与调度」中编辑；如需接收止损告警与每日 CU 简报，可在「设置 → 通知与图床」配置 Telegram Bot。详见 [CU 统计与熔断说明](docs/cu-accounting-and-fuse-redesign.md)。
-5. **启用工作流草稿**：进入「资产 → 工作流」，点击内置模板右侧的**一键启用**，按五步向导完成校验、模型许可确认、依赖锁定、真实 GPU 冒烟测试与发布；也可自行导入 ComfyUI 工作流或从 PNG 图片提取。详见 [内置工作流说明](docs/BUILTIN_WORKFLOWS.md) · [工作流审核流程](docs/WORKFLOW_REVIEW.md) · [PNG 导入与 GPU 选择](docs/runtime-gpu-and-png-import.md)。
+5. **导入与使用原生工作流**：进入「资产 → 工作流」，导入本地 ComfyUI 工作流 JSON、带元数据 PNG 图片或一键导入内置预设工作流，即可在「原生 ComfyUI」画布编辑，或在「创作」页以表单快捷出图。
 
 > GPU 实际可用规格受 Google Colab 当时容量影响，参考费率仅作界面提示，实际扣费以 Google Colab 账号余额流水与官方账单为准。解绑或删除 Colab CLI 账号时，默认**仅从本站移除本地凭据**而不向 Google 远端吊销令牌，避免影响其他复用端。
 
@@ -180,20 +176,19 @@ uv run python scripts/offline_server.py --port 18788
   - 既可通过独立 `model-worker` 在宿主机下载校验权重至 Drive，也可按需启用 **Colab CPU 云端下载与校验**直写 Drive（全程免 GPU）；
   - 原生会话与 API 自动开机默认采用 **本地模式**，配合「检查并下载此工作流所需模型」按需预热直读 **Colab 实例本地 SSD**，也可切换 **Drive 挂载模式（rclone VFS 缓存）**；可在「设置 → 算力与调度」随时热切换**云盘优先 / 外链优先**下载源。
   - 新模型入库后，可在原生页点击「重启原生 ComfyUI」，在不释放当前 GPU 实例的前提下刷新模型索引并重载进程。[模型库配置](docs/model-library-phase3.md) · [下载恢复与原生重启](docs/specs/NATIVE_COMFYUI_RESTART.md)
-- **自定义节点与启动加速**：自定义节点经校验归档保存至 Google Drive 并自动恢复依赖；原生与创作模式冷启动优化（`NATIVE_*` 与 `CREATION_*` 开关组）默认开启，可按需通过环境变量独立回退。[自定义节点持久化](docs/CUSTOM_NODES_PERSISTENCE.md) · [启动优化 V1](docs/specs/NATIVE_COMFYUI_STARTUP_OPTIMIZATION.md) · [启动优化 V2](docs/specs/NATIVE_COMFYUI_STARTUP_OPTIMIZATION_V2.md) · [创作启动优化](docs/specs/CREATION_STARTUP_OPTIMIZATION.md)
+- **自定义节点与启动加速**：自定义节点经校验归档保存至 Google Drive 并自动恢复依赖；原生 ComfyUI 冷启动优化（`NATIVE_*` 开关组）默认开启，可按需通过环境变量独立回退。[自定义节点持久化](docs/CUSTOM_NODES_PERSISTENCE.md) · [启动优化 V1](docs/specs/NATIVE_COMFYUI_STARTUP_OPTIMIZATION.md) · [启动优化 V2](docs/specs/NATIVE_COMFYUI_STARTUP_OPTIMIZATION_V2.md)
 
 ---
 
 ## API 接入
 
-所有对外 ComfyUI 兼容接口（创作 API / 原生 ComfyUI API）均支持**三档鉴权并存**（强鉴权 Bearer Key / 弱鉴权 URL 路径短码 / 免鉴权本机或受信内网），并可自由选择**同端口子路径**、**独立 HTTPS 域名**或**独立监听端口（1024–65535）**接入，SillyTavern、柏宝绘等不支持自定义请求头的客户端可直接填入路径短码 URL 免中继出图。
+对外 **原生 ComfyUI API** 支持**三档鉴权并存**（强鉴权 Bearer Key / 弱鉴权 URL 路径短码 / 免鉴权本机或受信内网），并可自由选择**同端口子路径**、**独立 HTTPS 域名**或**独立监听端口（1024–65535）**接入，SillyTavern、柏宝绘等不支持自定义请求头的客户端可直接填入路径短码 URL 免中继出图。
 
 | 接口 | 核心能力 | 鉴权与路由方式 | 文档与示例 |
 | --- | --- | --- | --- |
-| **Studio API** | 上传参考素材、提交单任务/批次、查询进度与 CU 用量、下载产物 | `Authorization: Bearer <STUDIO_API_TOKEN>` | [API 调用文档](docs/API调用文档.md) · [Python 示例](docs/examples/studio_api_example.py) |
-| **创作 API** | 面向已审核发布工作流的 ComfyUI 兼容接口；支持版本授权、预热复用、与网页创作池双向互通、严禁自动多开 | 强 Key / 短码 `<SITE_URL>/comfy/c/<短码>` / 本机免密；支持子路径、独立域名或独立端口 | [创作 API 文档](docs/CREATION_API.md) · [Nginx 中继示例](docs/deploy/sillytavern-creation.nginx.conf.example) |
-| **原生 ComfyUI API** | 直连原生 ComfyUI 推理接口；弱/免鉴权放开 `/prompt`、`/history`、`/view`、`/upload/image`、`/ws` 等完整推理链路并硬性隔离节点管理接口 | 强 Key / 短码 `<SITE_URL>/comfy/n/<短码>` / 本机免密；支持子路径、独立域名或独立端口 | [专用 API 接入](docs/NATIVE_COMFYUI.md#专用-api-接入) · [SillyTavern 配置](docs/NATIVE_COMFYUI.md#sillytavern) · [Nginx 中继示例](docs/deploy/sillytavern-comfy.nginx.conf.example) |
-| **Agent CLI & Skills (`ccs`)** | 面向 T3 Code / Codex CLI / AGY CLI 的无 SSH 接入：模型盘点去重与入库、原生与创作双酒馆 API 制作校验、创作草稿脚手架与日常生图 | `STUDIO_BASE_URL` + `STUDIO_API_TOKEN`（支持本地 `ccs config set`） | [Agent CLI 指南](docs/AGENT_CLI.md) · [工作流上新 Skill](.agents/skills/studio-workflow-onboarding/SKILL.md) · [生图 Skill](.agents/skills/studio-generate/SKILL.md) |
+| **Studio API** | 管理账号/实例/模型库/原生作品库、查询进度与 CU 用量、执行图片反推 | `Authorization: Bearer <STUDIO_API_TOKEN>` | [API 调用文档](docs/API调用文档.md) |
+| **原生 ComfyUI API** | 直连原生 ComfyUI 推理接口；弱/免鉴权放开 `/prompt`、`/history`、`/view`、`/upload/image`、`/ws` 等完整推理链路并硬性隔离节点管理接口，支持工作流白名单授权 | 强 Key / 短码 `<SITE_URL>/comfy/n/<短码>` / 本机免密；支持子路径、独立域名或独立端口 | [专用 API 接入](docs/NATIVE_COMFYUI.md#专用-api-接入) · [SillyTavern 配置](docs/NATIVE_COMFYUI.md#sillytavern) · [Nginx 中继示例](docs/deploy/sillytavern-comfy.nginx.conf.example) |
+| **Agent CLI & MCP (`ccs` / `ccs-mcp`)** | 面向 T3 Code / Codex CLI / AGY CLI / Claude Desktop 的无 SSH 接入：模型盘点去重与入库、原生 ComfyUI 启停/跑图/排障、原生酒馆 API 模板制作与实测、画廊检索与图片反推 | `STUDIO_BASE_URL` + `STUDIO_API_TOKEN`（支持本地 `ccs config set`） | [Agent CLI 指南](docs/AGENT_CLI.md) · [Agent MCP 指南](docs/AGENT_MCP.md) · [工作流上新 Skill](.agents/skills/studio-workflow-onboarding/SKILL.md) · [生图 Skill](.agents/skills/studio-generate/SKILL.md) |
 
 ---
 
@@ -219,7 +214,7 @@ uv run python scripts/offline_server.py --port 18788
 | `NATIVE_COMFY_CONNECTION_MODE` | 自动推断 | `native_ssh` 或 `cloudflare_tunnel` |
 | `NATIVE_COMFY_URL` / `NATIVE_COMFY_BACKEND_URL` | 空 | 原生 ComfyUI 公网域名与 Cloudflare Tunnel 内部地址（也可直接在网页向导配置） |
 | `NATIVE_COMFY_IDLE_MINUTES` / `NATIVE_COMFY_MAX_RUNTIME_MINUTES` | `120` / `720` | 原生会话默认空闲回收与会话上限时间（正整数分钟） |
-| `NATIVE_*` / `CREATION_*` 优化开关组 | 默认启用 | 原生与创作模式启动加速开关组（如 `NATIVE_ENV_CACHE`、`CREATION_USE_UV`、`CREATION_SKIP_DRIVE_PREP` 等），可逐项置 `0` 回退 |
+| `NATIVE_*` 优化开关组 | 默认启用 | 原生 ComfyUI 冷启动加速开关组（如 `NATIVE_ENV_CACHE`、`NATIVE_PIP_CACHE` 等），可逐项置 `0` 回退 |
 
 ### 备份与版本升级
 

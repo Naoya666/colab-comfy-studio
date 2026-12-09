@@ -394,18 +394,24 @@ def summarize_gallery_items(
         return {"total": total, "returned": len(sliced), "items": sliced}
     compact_keys = (
         "id",
+        "drive_file_id",
+        "source",
         "filename",
+        "subfolder",
         "mime",
         "mime_type",
         "size",
         "width",
         "height",
+        "origin",
         "workflow_key",
+        "workflow_title",
         "workflow_version",
-        "project_id",
+        "favorite",
         "source_job_id",
         "job_id",
         "created_at",
+        "modified_at",
     )
     compact = [
         {k: row[k] for k in compact_keys if k in row and row[k] is not None}
@@ -1874,6 +1880,8 @@ def submit_image_reverse_job(
     if not resolved_target_mode:
         if provider == "hf_space":
             resolved_target_mode = "hf_space"
+        elif provider == "llm_api":
+            resolved_target_mode = "llm_api"
         elif target_instance_id:
             resolved_target_mode = "reuse_instance"
         else:

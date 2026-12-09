@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-from contextlib import contextmanager
 from types import SimpleNamespace
 
 import httpx

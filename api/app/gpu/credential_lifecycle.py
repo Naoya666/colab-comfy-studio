@@ -324,8 +324,6 @@ def handle_lease_auth_failure(repo, lease, now, *, claim_token=None, cleanup=Fal
                     patch_row(execution, failure)
             session.add(GpuEventRow(id=str(uuid.uuid4()), owner_id=owner, project_id=current.project_id, state="failed",
                                     data={"job_id": current.id, "instance_id": row.instance_id, "state": "failed", "message": message}))
-            if job_data.get("batch_id"):
-                repo._refresh_batch(session, job_data["batch_id"], owner)
         tg.enqueue_in_tx(
             session, owner, "instance_auth_lost", "Colab 授权失效，待确认实例释放",
             [("实例", (row.instance_id or row.id)[:12]), "可重新授权原账号恢复清理，或在实例中心确认本地核销"],

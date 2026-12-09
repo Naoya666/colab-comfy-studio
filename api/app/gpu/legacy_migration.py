@@ -481,7 +481,7 @@ def _backfill_instance_pool(bind) -> None:
     columns = _columns(bind, "gpu_instances")
     if "data" not in columns:
         return
-    valid_pools = {"native", "reverse", "cpu_transfer"}
+    valid_pools = {"native", "reverse", "cpu_transfer", "legacy_creation"}
     job_rows = _rows(bind, "gpu_jobs")
     jobs_by_id: dict[str, dict] = {}
     jobs_by_instance: dict[str, list[dict]] = defaultdict(list)
@@ -533,7 +533,15 @@ def _backfill_instance_pool(bind) -> None:
 
     for row in _rows(bind, "gpu_instances"):
         payload = _json(row.get("data"))
+        state_needs_fix = row.get("state") == "transferring" or payload.get("state") == "transferring"
+        if state_needs_fix:
+            payload["state"] = "unknown"
         if payload.get("instance_pool") in valid_pools:
+            if state_needs_fix:
+                bind.execute(
+                    text("UPDATE gpu_instances SET state='unknown', data=:data WHERE id=:id"),
+                    {"data": json.dumps(payload, ensure_ascii=False, separators=(",", ":")), "id": row["id"]},
+                )
             continue
         related = list(jobs_by_instance.get(row["id"], []))
         current_job_id = _identity_from_row(row, "current_job_id")
@@ -567,10 +575,16 @@ def _backfill_instance_pool(bind) -> None:
             else:
                 pool = "native"
         payload["instance_pool"] = pool
-        bind.execute(
-            text("UPDATE gpu_instances SET data=:data WHERE id=:id"),
-            {"data": json.dumps(payload, ensure_ascii=False, separators=(",", ":")), "id": row["id"]},
-        )
+        if state_needs_fix:
+            bind.execute(
+                text("UPDATE gpu_instances SET state='unknown', data=:data WHERE id=:id"),
+                {"data": json.dumps(payload, ensure_ascii=False, separators=(",", ":")), "id": row["id"]},
+            )
+        else:
+            bind.execute(
+                text("UPDATE gpu_instances SET data=:data WHERE id=:id"),
+                {"data": json.dumps(payload, ensure_ascii=False, separators=(",", ":")), "id": row["id"]},
+            )
 
 
 def upgrade_legacy_identity(bind) -> None:

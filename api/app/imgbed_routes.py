@@ -30,7 +30,6 @@ from .integrations.imgbed import (
     normalize_base_url,
     normalize_upload_channel,
     sanitize_folder_path,
-    sanitize_project_segment,
     verify_public_image_url,
 )
 from .presenters import public_asset

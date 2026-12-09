@@ -15,7 +15,6 @@ from app.main import app as studio_app
 from app.studio_sessions import issue_studio_session
 from starlette.testclient import TestClient
 
-
 FULL_API_GRAPH: dict[str, dict[str, Any]] = {
     "1": {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": "flux-dev.safetensors"}},
     "2": {

@@ -589,7 +589,7 @@ class AccountService:
         cleared_defaults: list[str] = []
         store = getattr(self.repo, "store", None)
         if store is not None:
-            for key_prefix, label in (("creation-api", "创作 API"), ("native-api", "原生 ComfyUI API")):
+            for key_prefix, label in (("native-api", "原生 ComfyUI API"),):
                 setting_id = f"{key_prefix}:{self.owner_id}"
                 saved = store.get("settings", setting_id, self.owner_id)
                 if not isinstance(saved, dict):
@@ -598,17 +598,13 @@ class AccountService:
                 patch: dict[str, Any] = {}
                 if isinstance(policy, dict) and policy.get("account_id") == account_id:
                     next_policy = {**policy, "account_id": None}
-                    if key_prefix == "native-api":
-                        next_policy["auto_start"] = False
-                        next_policy["gpu"] = None
-                    elif key_prefix == "creation-api":
-                        next_policy["auto_start"] = False
+                    next_policy["auto_start"] = False
+                    next_policy["gpu"] = None
                     patch["policy"] = next_policy
                 if saved.get("account_id") == account_id:
                     patch["account_id"] = None
-                    if key_prefix == "native-api":
-                        patch["auto_start"] = False
-                        patch["gpu"] = None
+                    patch["auto_start"] = False
+                    patch["gpu"] = None
                 if patch:
                     if hasattr(store, "admission_lock"):
                         with store.admission_lock(timeout=1.0):

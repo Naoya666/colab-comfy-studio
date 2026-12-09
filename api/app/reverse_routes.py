@@ -18,12 +18,13 @@ from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import UploadFile
 from starlette.formparsers import MultiPartException, MultiPartParser
 
-from .gpu.account_admission import _google_status, _validate_allocation
 from .common import APIError, admin, current_user, get_store, ok, own
 from .gpu import ccu, reverse_borrow
+from .gpu.account_admission import _google_status, _validate_allocation
 from .gpu.colab import GoogleColabProvider
 from .gpu.compute import GpuConfig
 from .gpu.cu_guard import CuGuardService
+from .gpu.hashing import digest
 from .gpu.instances import (
     POOL_NATIVE,
     POOL_REVERSE,
@@ -31,8 +32,6 @@ from .gpu.instances import (
     evaluate_lifetime_shortening,
     instance_pool_of,
 )
-from .gpu.json_prompt import is_json_param
-from .gpu.hashing import digest
 from .gpu.rates import dynamic_rate_map, resolve_rate_info
 from .gpu.repository import GpuEventRow, GpuJobRow, Repository
 from .gpu.reverse_models import (

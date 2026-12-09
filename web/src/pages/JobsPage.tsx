@@ -57,7 +57,7 @@ export function TasksPanel({
   clearingHistory?: boolean;
   onRefresh: () => void;
   onCancel: (id: string) => void;
-  onRetry: (id: string) => void;
+  onRetry?: (id: string) => void;
   onDetail: (job: GpuJob) => void;
   selectedId?: string;
   onRetain?: (job: GpuJob) => void;
@@ -65,7 +65,7 @@ export function TasksPanel({
   onClearHistory?: (request: JobClearRequest) => Promise<void> | void;
 }) {
   const [filter, setFilter] = useState<Filter>('all');
-  const [jobKind, setJobKind] = useState<'all' | 'creation' | 'reverse' | 'prompts'>('all');
+  const [jobKind, setJobKind] = useState<'all' | 'reverse' | 'prompts'>('all');
   const [query, setQuery] = useState('');
   const [llmItems, setLlmItems] = useState<LlmGeneration[]>([]);
   const [llmLoading, setLlmLoading] = useState(false);
@@ -226,7 +226,7 @@ export function TasksPanel({
   const filtered = useMemo(() => uniqueJobs.filter((job) => {
     const s = stateOf(job);
     const reverse = job.job_kind === 'image_reverse';
-    if ((jobKind === 'reverse' && !reverse) || (jobKind === 'creation' && (reverse || isSystemJob(job)))) return false;
+    if (jobKind === 'reverse' && !reverse) return false;
     if (filter === 'running' && !isActive(job)) return false;
     if (filter === 'completed' && !DONE.includes(s)) return false;
     if (filter === 'failed' && !FAILED.includes(s)) return false;
@@ -457,7 +457,7 @@ export function TasksPanel({
               {[
                 reverse && job.reverse_request ? formatReverseStyleLabel(job.reverse_request)
                   : systemJob ? '系统任务' : video ? '视频' : '图片',
-                reverse && isHfSpace ? '云端免费' : reverse && job.reverse_request?.borrowed_native ? '借用原生域' : reverse ? '创作域' : '',
+                reverse && isHfSpace ? '云端免费' : reverse && job.reverse_request?.borrowed_native ? '复用原生实例' : reverse ? '独立 Colab 实例' : '',
                 size,
                 job.provider === 'mock' ? '模拟' : job.provider === 'colab' ? 'Colab' : isHfSpace ? 'HF Space' : '',
               ].filter(Boolean).join(' · ')}
@@ -493,7 +493,7 @@ export function TasksPanel({
             </button>
           ) : (
             <>
-              {!reverse && <button className="button secondary small" style={{ flex: 1 }} type="button" onClick={() => onRetry(job.id)}>
+              {!reverse && onRetry && <button className="button secondary small" style={{ flex: 1 }} type="button" onClick={() => onRetry(job.id)}>
                 <RotateCcw size={13} strokeWidth={1.8} aria-hidden />{failed ? '重试' : '再来一次'}
               </button>}
               {onClearHistory && (
@@ -583,7 +583,7 @@ export function TasksPanel({
                 <Square size={13} strokeWidth={1.8} aria-hidden />取消本批 ({activeJobs.length})
               </button>
             )}
-            {failedJobs.length > 0 && (
+            {failedJobs.length > 0 && onRetry && (
               <button
                 type="button"
                 className="button secondary small"
@@ -726,7 +726,7 @@ export function TasksPanel({
       </div>
 
       <div className={`${styles.chipRow} ${styles.desktopFilterKindRow}`} role="group" aria-label="任务类型">
-        {([['all', '全部'], ['creation', '创作'], ['reverse', '反推'], ['prompts', '提示词']] as const).map(([key, label]) =>
+        {([['all', '全部'], ['reverse', '反推'], ['prompts', '提示词']] as const).map(([key, label]) =>
           <button key={key} type="button" className={styles.chip} data-active={jobKind === key}
             aria-pressed={jobKind === key} onClick={() => { setJobKind(key); setLimit(30); }}>{label}</button>)}
       </div>
@@ -742,7 +742,7 @@ export function TasksPanel({
           <div className={styles.mobileOnlyFilterBlock}>
             <span className={styles.mobileFilterLabel}>任务类型</span>
             <div className={styles.chipRow} role="group" aria-label="任务类型">
-              {([['all', '全部'], ['creation', '创作'], ['reverse', '反推'], ['prompts', '提示词']] as const).map(([key, label]) => (
+              {([['all', '全部'], ['reverse', '反推'], ['prompts', '提示词']] as const).map(([key, label]) => (
                 <button
                   key={key}
                   type="button"
@@ -791,7 +791,7 @@ export function TasksPanel({
         <div className={styles.mobileActiveFilters}>
           {jobKind !== 'all' && (
             <button type="button" className={styles.activeFilterPill} onClick={() => setJobKind('all')}>
-              <span>类型: {jobKind === 'creation' ? '创作' : jobKind === 'reverse' ? '反推' : '提示词'}</span>
+              <span>类型: {jobKind === 'reverse' ? '反推' : '提示词'}</span>
               <X size={11} aria-hidden />
             </button>
           )}

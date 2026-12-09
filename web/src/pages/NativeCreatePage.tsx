@@ -27,7 +27,9 @@ import {
 import {
   apiMessage,
   fetchNativeOutputBytes,
+  getNativeOutputs,
   type CuAccount,
+  type GalleryAsset,
   type GpuJob,
   type GpuWorkflow,
   type NativeOutputAsset,
@@ -177,6 +179,7 @@ function loadPromptScratch(): { positive: string; negative: string; dialect: Pro
 
 export interface NativeCreatePageProps {
   desktop?: boolean;
+  adminRole?: boolean;
   realEnabled: boolean;
   provider: Provider;
   accounts: GpuAccount[];
@@ -199,6 +202,7 @@ export interface NativeCreatePageProps {
 
 export function NativeCreatePage({
   desktop = true,
+  adminRole = false,
   realEnabled,
   provider,
   accounts,
@@ -253,10 +257,46 @@ export function NativeCreatePage({
   // Image uploads
   const [uploadingFieldKey, setUploadingFieldKey] = useState('');
   const [uploadedThumbs, setUploadedThumbs] = useState<Record<string, string>>({});
+  const uploadedThumbsRef = useRef<Record<string, string>>({});
+  const mountedRef = useRef(true);
+  const schemaSeqRef = useRef(0);
+  const schemaAbortRef = useRef<AbortController | null>(null);
+  const pendingReuseRef = useRef<{ source: 'comfy' | 'warmup'; path: string; values: Record<string, unknown> } | null>(null);
+  const [nativeGalleryAssets, setNativeGalleryAssets] = useState<GalleryAsset[]>([]);
+  const nativeGalleryLoadedRef = useRef(false);
+
+  const revokeAllThumbs = useCallback(() => {
+    const prev = uploadedThumbsRef.current;
+    Object.values(prev).forEach((url) => {
+      if (url.startsWith('blob:')) URL.revokeObjectURL(url);
+    });
+    uploadedThumbsRef.current = {};
+  }, []);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      schemaAbortRef.current?.abort();
+      revokeAllThumbs();
+    };
+  }, [revokeAllThumbs]);
 
   // Live session runs & lightbox
   const [runs, setRuns] = useState<NativeSessionRun[]>([]);
   const [lightboxEntry, setLightboxEntry] = useState<NativeOutputEntry | null>(null);
+
+  useEffect(() => {
+    if (!lightboxEntry) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        setLightboxEntry(null);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [lightboxEntry]);
 
   // Modals & drawers
   const [wfPickerOpen, setWfPickerOpen] = useState(false);
@@ -414,18 +454,30 @@ export function NativeCreatePage({
 
   // Load schema whenever selectedRef changes
   const fetchSchema = useCallback(async (ref: SelectedWorkflowRef) => {
+    schemaAbortRef.current?.abort();
+    const controller = new AbortController();
+    schemaAbortRef.current = controller;
+    const seq = ++schemaSeqRef.current;
+
     setLoadingSchema(true);
     setSchemaError('');
     setSubmitError('');
     setSelectedPresetId('');
     setCustomSizeOpen(false);
+    revokeAllThumbs();
     setUploadedThumbs({});
     try {
-      const data = await getNativeCreateSchema(ref.source, ref.path);
+      const data = await getNativeCreateSchema(ref.source, ref.path, controller.signal);
+      if (!mountedRef.current || seq !== schemaSeqRef.current) return;
       setSchema(data);
       const defaults: Record<string, unknown> = {};
       for (const f of data.fields) {
         defaults[f.key] = f.default;
+      }
+      const pendingReuse = pendingReuseRef.current;
+      if (pendingReuse && pendingReuse.source === ref.source && pendingReuse.path === ref.path) {
+        pendingReuseRef.current = null;
+        Object.assign(defaults, pendingReuse.values);
       }
       setFormValues(defaults);
       setFixedPrompts(normalizeFixedPromptConfig(data.fixed_prompts));
@@ -437,22 +489,57 @@ export function NativeCreatePage({
         setScratch((prev) => ({ ...prev, negative: prev.negative || String(defaults.negative_prompt) }));
       }
     } catch (cause) {
+      if (controller.signal.aborted || !mountedRef.current || seq !== schemaSeqRef.current) return;
       setSchema(null);
       setFixedPrompts(defaultFixedPromptConfig());
       setPresets([]);
       setSchemaError(apiMessage(cause));
     } finally {
-      setLoadingSchema(false);
+      if (mountedRef.current && seq === schemaSeqRef.current) {
+        setLoadingSchema(false);
+      }
     }
-  }, []);
+  }, [revokeAllThumbs]);
 
   useEffect(() => {
     if (!selectedRef) {
+      schemaAbortRef.current?.abort();
       setSchema(null);
       return;
     }
     void fetchSchema(selectedRef);
   }, [selectedRef, fetchSchema]);
+
+  useEffect(() => {
+    if (!llmOpen && promptModal?.kind !== 'library') return;
+    if (nativeGalleryLoadedRef.current) return;
+    nativeGalleryLoadedRef.current = true;
+    void getNativeOutputs({ limit: 48 })
+      .then((res) => {
+        if (!mountedRef.current) return;
+        const mapped: GalleryAsset[] = (res.items || [])
+          .filter((item) => String(item.mime || '').toLowerCase().startsWith('image/'))
+          .map((item) => ({
+            id: `native:${item.id}`,
+            project_id: '',
+            filename: item.filename,
+            mime: item.mime,
+            size: item.size,
+            created_at: item.created_at || item.modified_at || undefined,
+            thumbnail_url: item.thumbnail_url,
+            download_url: item.content_url,
+            metadata: {
+              workflow_key: item.workflow_key || undefined,
+              width: item.width || undefined,
+              height: item.height || undefined,
+            },
+          }));
+        setNativeGalleryAssets(mapped);
+      })
+      .catch(() => {
+        nativeGalleryLoadedRef.current = false;
+      });
+  }, [llmOpen, promptModal]);
 
   // Debounced persist of fixed prompts
   const handleFixedPromptsChange = useCallback(
@@ -841,7 +928,14 @@ export function NativeCreatePage({
         const res = await uploadNativeCreateImageFile(file);
         const val = res.subfolder ? `${res.subfolder}/${res.name}` : res.name;
         setFormValues((prev) => ({ ...prev, [fieldKey]: val }));
-        setUploadedThumbs((prev) => ({ ...prev, [fieldKey]: URL.createObjectURL(file) }));
+        const nextBlobUrl = URL.createObjectURL(file);
+        setUploadedThumbs((prev) => {
+          const oldUrl = prev[fieldKey];
+          if (oldUrl && oldUrl.startsWith('blob:')) URL.revokeObjectURL(oldUrl);
+          const next = { ...prev, [fieldKey]: nextBlobUrl };
+          uploadedThumbsRef.current = next;
+          return next;
+        });
         onToast(`已上传参考图：${res.name}`, 'success');
       } catch (cause) {
         onToast(apiMessage(cause), 'error');
@@ -869,7 +963,13 @@ export function NativeCreatePage({
         const res = await uploadNativeCreateImageFile(file);
         const val = res.subfolder ? `${res.subfolder}/${res.name}` : res.name;
         setFormValues((prev) => ({ ...prev, [fieldKey]: val }));
-        setUploadedThumbs((prev) => ({ ...prev, [fieldKey]: asset.thumbnail_url || asset.content_url }));
+        setUploadedThumbs((prev) => {
+          const oldUrl = prev[fieldKey];
+          if (oldUrl && oldUrl.startsWith('blob:')) URL.revokeObjectURL(oldUrl);
+          const next = { ...prev, [fieldKey]: asset.thumbnail_url || asset.content_url };
+          uploadedThumbsRef.current = next;
+          return next;
+        });
         onToast(`已载入参考图：${res.name}`, 'success');
       } catch (cause) {
         onToast(apiMessage(cause), 'error');
@@ -939,16 +1039,20 @@ export function NativeCreatePage({
         setPrepStatusText(formatPrepProgress(prep));
         const startedAt = Date.now();
         while (prep.state === 'preparing') {
+          if (!mountedRef.current) return;
           if (Date.now() - startedAt > 25 * 60 * 1000) {
             throw new Error('模型下载等待超时，请检查 Colab 实例状态后重试');
           }
           await new Promise((resolve) => window.setTimeout(resolve, 1200));
+          if (!mountedRef.current) return;
           prep = await getNativeModelPreparationStatus(prepId);
+          if (!mountedRef.current) return;
           if (prep.state === 'preparing') {
             setPrepStatusText(formatPrepProgress(prep));
           }
         }
       }
+      if (!mountedRef.current) return;
       if (prep.state !== 'ready') {
         const failures = (prep.models || []).filter((m) => m.state !== 'ready');
         const detail = prep.message
@@ -1111,10 +1215,18 @@ export function NativeCreatePage({
 
   const reuseRun = useCallback(
     (run: NativeSessionRun) => {
-      if (selectedRef?.source !== run.workflowSource || selectedRef?.path !== run.workflowPath) {
+      const switchingWorkflow =
+        selectedRef?.source !== run.workflowSource || selectedRef?.path !== run.workflowPath;
+      if (switchingWorkflow) {
+        pendingReuseRef.current = {
+          source: run.workflowSource,
+          path: run.workflowPath,
+          values: { ...run.resolvedValues },
+        };
         setSelectedRef({ source: run.workflowSource, path: run.workflowPath });
+      } else {
+        setFormValues((prev) => ({ ...prev, ...run.resolvedValues }));
       }
-      setFormValues((prev) => ({ ...prev, ...run.resolvedValues }));
       if (typeof run.resolvedValues.positive_prompt === 'string') {
         setScratch((prev) => ({ ...prev, positive: String(run.resolvedValues.positive_prompt) }));
       }
@@ -1963,7 +2075,12 @@ export function NativeCreatePage({
       )}
 
       {lightboxEntry && (
-        <div className={styles.dialogBackdrop} role="presentation" onClick={() => setLightboxEntry(null)}>
+        <div
+          className={styles.dialogBackdrop}
+          data-lightbox="true"
+          role="presentation"
+          onClick={() => setLightboxEntry(null)}
+        >
           <section
             className={orgStyles.pickerDialog}
             style={{ maxWidth: 920 }}
@@ -1990,6 +2107,12 @@ export function NativeCreatePage({
                 controls
                 autoPlay
                 playsInline
+              />
+            ) : lightboxEntry.output.media_kind === 'audio' ? (
+              <audio
+                src={lightboxEntry.output.view_url}
+                controls
+                style={{ width: '100%', margin: '16px 0' }}
               />
             ) : (
               <img className={createStyles.lightboxImg} src={lightboxEntry.output.view_url} alt="" />
@@ -2023,7 +2146,7 @@ export function NativeCreatePage({
                 href={`${lightboxEntry.output.view_url}&download=true`}
                 download={lightboxEntry.output.filename}
               >
-                <Download size={13} aria-hidden />下载原图
+                <Download size={13} aria-hidden />{lightboxEntry.output.media_kind === 'image' ? '下载原图' : '下载'}
               </a>
             </div>
           </section>
@@ -2058,7 +2181,7 @@ export function NativeCreatePage({
         currentPrompt={currentPositive}
         currentNegativePrompt={currentNegative}
         isJsonWorkflow={promptIsJson}
-        gallery={[]}
+        gallery={nativeGalleryAssets}
         initialAsset={null}
         onClearInitialAsset={() => {}}
         onBackfill={handleLlmBackfill}
@@ -2074,7 +2197,7 @@ export function NativeCreatePage({
           targetLabel={promptModal.target === 'negative' ? '负面提示词' : '正面提示词'}
           initialTab="prompts"
           initialDialect={effectiveDialect}
-          gallery={[]}
+          gallery={nativeGalleryAssets}
           onAppend={(tags) => applyPromptLibraryTags(promptModal.target, tags, 'append')}
           onReplace={(tags) => applyPromptLibraryTags(promptModal.target, tags, 'replace')}
           onClose={() => setPromptModal(null)}
@@ -2107,7 +2230,7 @@ export function NativeCreatePage({
 
       {presetLibraryOpen && (
         <NativePresetLibraryModal
-          adminRole
+          adminRole={adminRole}
           canWrite={nativeOnlineReady || Boolean(overview?.drive_connected && overview?.offline_writable)}
           onClose={() => setPresetLibraryOpen(false)}
           onImported={() => {
@@ -2116,7 +2239,6 @@ export function NativeCreatePage({
           onOpenInCreate={(ref) => {
             setSelectedRef(ref);
             void loadOverview(true);
-            void fetchSchema(ref);
           }}
           onToast={onToast}
         />

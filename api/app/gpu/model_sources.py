@@ -91,16 +91,101 @@ SAFE_ULTRALYTICS_PICKLE_GLOBALS = frozenset({
     ("numpy._core.multiarray", "scalar"),
     ("numpy._core.multiarray", "_reconstruct"),
 })
-SAFE_ULTRALYTICS_EXACT_MODULES = frozenset({
-    "ultralytics.nn.tasks",
-    "ultralytics.nn.modules",
-    "ultralytics.nn.modules.block",
-    "ultralytics.nn.modules.conv",
-    "ultralytics.nn.modules.head",
-    "ultralytics.nn.modules.transformer",
-    "models.yolo",
-    "models.common",
-})
+SAFE_ULTRALYTICS_MODULE_CLASSES: dict[str, frozenset[str]] = {
+    "ultralytics.nn.tasks": frozenset({
+        "BaseModel", "DetectionModel", "SegmentationModel", "PoseModel",
+        "ClassificationModel", "OBBModel", "RTDETRDetectionModel", "WorldModel", "Ensemble",
+    }),
+    "ultralytics.nn.modules": frozenset({
+        "Conv", "Conv2", "LightConv", "DWConv", "DWConvTranspose2d", "ConvTranspose",
+        "Focus", "GhostConv", "ChannelAttention", "SpatialAttention", "CBAM", "Concat", "RepConv", "Index",
+        "DFL", "HGBlock", "HGStem", "SPP", "SPPF", "C1", "C2", "C3", "C2f", "C3x", "C3TR", "C3Ghost",
+        "GhostBottleneck", "Bottleneck", "BottleneckCSP", "Proto", "RepC3", "C2fAttn", "C2fCIB", "C2PSA",
+        "C3k", "C3k2", "PSA", "SCDown", "CIB", "Attention", "RepVGGDW", "A2C2f", "ABlock", "AAttn",
+        "AreaAttention", "SPPELAN", "RepNCSPELAN4", "ADown", "CBFuse", "CBLinear", "Silence", "ELAN1",
+        "AConv", "RepNBottleneck", "RepNCSP", "ResNetLayer", "ContrastiveHead", "BNContrastiveHead",
+        "MaxSigmoidAttnBlock", "Detect", "Segment", "Pose", "Classify", "OBB", "RTDETRDecoder",
+        "WorldDetect", "v10Detect", "YOLOEDetect", "YOLOESegment", "TransformerEncoderLayer", "AIFI",
+        "TransformerLayer", "TransformerBlock", "MLPBlock", "MLP", "LayerNorm2d", "MSDeformAttn",
+        "DeformableTransformerDecoder", "DeformableTransformerDecoderLayer", "RTDETRTransformer",
+    }),
+    "ultralytics.nn.modules.conv": frozenset({
+        "Conv", "Conv2", "LightConv", "DWConv", "DWConvTranspose2d", "ConvTranspose",
+        "Focus", "GhostConv", "ChannelAttention", "SpatialAttention", "CBAM", "Concat", "RepConv", "Index",
+    }),
+    "ultralytics.nn.modules.block": frozenset({
+        "DFL", "HGBlock", "HGStem", "SPP", "SPPF", "C1", "C2", "C3", "C2f", "C3x", "C3TR", "C3Ghost",
+        "GhostBottleneck", "Bottleneck", "BottleneckCSP", "Proto", "RepC3", "C2fAttn", "C2fCIB", "C2PSA",
+        "C3k", "C3k2", "PSA", "SCDown", "CIB", "Attention", "RepVGGDW", "A2C2f", "ABlock", "AAttn",
+        "AreaAttention", "SPPELAN", "RepNCSPELAN4", "ADown", "CBFuse", "CBLinear", "Silence", "ELAN1",
+        "AConv", "RepNBottleneck", "RepNCSP", "ResNetLayer", "ContrastiveHead", "BNContrastiveHead",
+        "MaxSigmoidAttnBlock",
+    }),
+    "ultralytics.nn.modules.head": frozenset({
+        "Detect", "Segment", "Pose", "Classify", "OBB", "RTDETRDecoder",
+        "WorldDetect", "v10Detect", "YOLOEDetect", "YOLOESegment",
+    }),
+    "ultralytics.nn.modules.transformer": frozenset({
+        "TransformerEncoderLayer", "AIFI", "TransformerLayer", "TransformerBlock", "MLPBlock", "MLP",
+        "LayerNorm2d", "MSDeformAttn", "DeformableTransformerDecoder",
+        "DeformableTransformerDecoderLayer", "RTDETRTransformer",
+    }),
+    "models.yolo": frozenset({
+        "Model", "BaseModel", "DetectionModel", "SegmentationModel", "ClassificationModel",
+        "Detect", "Segment", "IDetect", "IKeypoint", "IAuxDetect",
+    }),
+    "models.common": frozenset({
+        "Conv", "DWConv", "DWConvTranspose2d", "TransformerLayer", "TransformerBlock",
+        "Bottleneck", "BottleneckCSP", "C3", "C3TR", "C3SPP", "C3Ghost", "SPP", "SPPF",
+        "Focus", "GhostConv", "GhostBottleneck", "Contract", "Expand", "Concat", "Proto",
+        "CrossConv", "RepC3", "MP", "SPPCSPC", "ImplicitA", "ImplicitM",
+    }),
+    "torch.nn.modules.container": frozenset({
+        "Sequential", "ModuleList", "ModuleDict", "ParameterList", "ParameterDict",
+    }),
+    "torch.nn.modules.conv": frozenset({
+        "Conv1d", "Conv2d", "Conv3d", "ConvTranspose1d", "ConvTranspose2d", "ConvTranspose3d",
+    }),
+    "torch.nn.modules.batchnorm": frozenset({
+        "BatchNorm1d", "BatchNorm2d", "BatchNorm3d", "SyncBatchNorm",
+    }),
+    "torch.nn.modules.normalization": frozenset({
+        "LayerNorm", "GroupNorm", "LocalResponseNorm", "RMSNorm",
+    }),
+    "torch.nn.modules.instancenorm": frozenset({
+        "InstanceNorm1d", "InstanceNorm2d", "InstanceNorm3d",
+    }),
+    "torch.nn.modules.activation": frozenset({
+        "ReLU", "ReLU6", "SiLU", "GELU", "LeakyReLU", "PReLU", "ELU", "CELU", "SELU",
+        "Sigmoid", "Tanh", "Hardswish", "Hardsigmoid", "Hardtanh", "Softmax", "Softmax2d",
+        "LogSoftmax", "Mish", "MultiheadAttention",
+    }),
+    "torch.nn.modules.pooling": frozenset({
+        "MaxPool1d", "MaxPool2d", "MaxPool3d", "AvgPool1d", "AvgPool2d", "AvgPool3d",
+        "AdaptiveAvgPool1d", "AdaptiveAvgPool2d", "AdaptiveAvgPool3d",
+        "AdaptiveMaxPool1d", "AdaptiveMaxPool2d", "AdaptiveMaxPool3d",
+    }),
+    "torch.nn.modules.upsampling": frozenset({
+        "Upsample", "UpsamplingNearest2d", "UpsamplingBilinear2d",
+    }),
+    "torch.nn.modules.linear": frozenset({"Linear", "Identity", "Bilinear"}),
+    "torch.nn.modules.dropout": frozenset({
+        "Dropout", "Dropout1d", "Dropout2d", "Dropout3d", "AlphaDropout",
+    }),
+    "torch.nn.modules.padding": frozenset({
+        "ZeroPad2d", "ConstantPad1d", "ConstantPad2d", "ConstantPad3d",
+        "ReflectionPad1d", "ReflectionPad2d", "ReplicationPad1d", "ReplicationPad2d",
+    }),
+    "torch.nn.modules.flatten": frozenset({"Flatten", "Unflatten"}),
+    "torch.nn.modules.pixelshuffle": frozenset({"PixelShuffle", "PixelUnshuffle"}),
+    "torch.nn.modules.fold": frozenset({"Fold", "Unfold"}),
+    "torch.nn.modules.sparse": frozenset({"Embedding"}),
+    "torch.nn.modules.loss": frozenset({
+        "BCEWithLogitsLoss", "CrossEntropyLoss", "MSELoss", "L1Loss", "SmoothL1Loss",
+    }),
+}
+MAX_ZIP_ENTRIES = 10_000
+MAX_PICKLE_ENTRIES = 4
 
 
 def _is_early_access_active(availability, early_access_ends_at) -> bool:
@@ -205,13 +290,9 @@ def _is_allowed_pickle_global(mod: str, attr: str, *, model_type: str | None = N
     if model_type in ULTRALYTICS_MODEL_TYPES:
         if (mod, attr) in SAFE_ULTRALYTICS_PICKLE_GLOBALS:
             return True
-        if _SAFE_ATTR_RE.fullmatch(attr):
-            if mod in SAFE_ULTRALYTICS_EXACT_MODULES:
-                return True
-            if mod.startswith("torch.nn.modules."):
-                tail = mod[len("torch.nn.modules."):]
-                if tail and all(_SAFE_ATTR_RE.fullmatch(seg) for seg in tail.split(".")):
-                    return True
+        allowed_classes = SAFE_ULTRALYTICS_MODULE_CLASSES.get(mod)
+        if allowed_classes is not None and attr in allowed_classes:
+            return True
     return False
 
 
@@ -437,6 +518,8 @@ def validate_weight_file(path: Path, filename_value: str, size: int, *, model_ty
             try:
                 with zipfile.ZipFile(path, "r") as archive:
                     infos = archive.infolist()
+                    if len(infos) > MAX_ZIP_ENTRIES:
+                        raise ModelError("PyTorch ZIP 权重包含过多条目，已拒绝导入")
                     seen_names: set[str] = set()
                     pkl_infos: list[zipfile.ZipInfo] = []
                     for info in infos:
@@ -451,14 +534,21 @@ def validate_weight_file(path: Path, filename_value: str, size: int, *, model_ty
                             pkl_infos.append(info)
                     if not pkl_infos:
                         raise ModelError("ZIP 文件缺少 PyTorch data.pkl 权重元数据，禁止伪造扩展名")
+                    if len(pkl_infos) > MAX_PICKLE_ENTRIES:
+                        raise ModelError("PyTorch ZIP 权重包含过多 data.pkl 条目，已拒绝导入")
                     saw_tensor = False
+                    total_pkl_bytes = 0
                     for info in pkl_infos:
                         if info.file_size <= 0 or info.file_size > MAX_PICKLE_ENTRY_BYTES:
                             raise ModelError("PyTorch 权重元数据大小异常，已拒绝导入")
+                        remaining_budget = MAX_PICKLE_ENTRY_BYTES - total_pkl_bytes
+                        if remaining_budget <= 0:
+                            raise ModelError("PyTorch 权重元数据总大小超出限制，已拒绝导入")
                         with archive.open(info, "r") as entry_stream:
-                            raw_pkl = entry_stream.read(MAX_PICKLE_ENTRY_BYTES + 1)
-                            if not raw_pkl or len(raw_pkl) > MAX_PICKLE_ENTRY_BYTES:
+                            raw_pkl = entry_stream.read(remaining_budget + 1)
+                            if not raw_pkl or len(raw_pkl) > remaining_budget:
                                 raise ModelError("PyTorch 权重元数据大小异常，已拒绝导入")
+                            total_pkl_bytes += len(raw_pkl)
                             _, has_tensor = _inspect_pickle_stream(io.BytesIO(raw_pkl), model_type=model_type)
                             saw_tensor = saw_tensor or has_tensor
                     if not saw_tensor:
@@ -610,13 +700,42 @@ def public_addresses(host: str) -> list[str]:
 
 class SourceHTTP:
     def __init__(self, tokens=None, client=None, resolver=public_addresses):
+        import threading
+
         self.tokens = tokens or {}
+        self._owns_client = client is None
         self.client = client or httpx.Client(
             timeout=httpx.Timeout(30.0, read=180.0),
             follow_redirects=False,
             trust_env=False,
         )
         self.resolver = resolver
+        self._pool_lock = threading.Lock()
+        self._host_clients: dict[str, httpx.Client] = {}
+        self._ip_last_host: dict[str, str] = {}
+
+    def _client_for_host(self, host: str, *, keep_alive: bool) -> httpx.Client:
+        if not self._owns_client or not keep_alive:
+            return self.client
+        with self._pool_lock:
+            existing = self._host_clients.get(host)
+            if existing is not None:
+                return existing
+            if len(self._host_clients) >= 16:
+                oldest_host, oldest_client = next(iter(self._host_clients.items()))
+                self._host_clients.pop(oldest_host, None)
+                try:
+                    oldest_client.close()
+                except Exception:
+                    pass
+            dedicated = httpx.Client(
+                timeout=httpx.Timeout(30.0, read=180.0),
+                follow_redirects=False,
+                trust_env=False,
+                limits=httpx.Limits(max_connections=16, max_keepalive_connections=16),
+            )
+            self._host_clients[host] = dedicated
+            return dedicated
 
     @contextmanager
     def stream(
@@ -652,7 +771,7 @@ class SourceHTTP:
             offset=0,
             end=0,
             drive_token=drive_token,
-            keep_alive=True,
+            keep_alive=False,
             allow_statuses={200, 206, 405, 416, 501},
         ) as response:
             info = {
@@ -687,14 +806,24 @@ class SourceHTTP:
         allow_statuses=None,
     ):
         initial_host = urlsplit(https_url(url, persisted=False)).hostname
-        for _ in range(MAX_REDIRECTS + 1):
+        for hop in range(MAX_REDIRECTS + 1):
             parsed = urlsplit(https_url(url, persisted=False))
             host = parsed.hostname
             address = self.resolver(host)[0]
             original = httpx.URL(url)
             pinned = original.copy_with(host=address)
             headers = {"Host": host, "Accept-Encoding": "identity"}
-            if not keep_alive:
+            effective_keep_alive = bool(keep_alive)
+            # Never pool across distinct hostnames that share a CDN edge IP:
+            # httpcore pools by (scheme, ip, port) and ignores sni_hostname.
+            if effective_keep_alive and not self._owns_client:
+                with self._pool_lock:
+                    prev_host = self._ip_last_host.get(address)
+                    if prev_host is not None and prev_host != host:
+                        effective_keep_alive = False
+                    else:
+                        self._ip_last_host[address] = host
+            if not effective_keep_alive:
                 headers["Connection"] = "close"
             if end is not None:
                 headers["Range"] = f"bytes={offset}-{end}"
@@ -709,11 +838,12 @@ class SourceHTTP:
                 headers["Authorization"] = "Bearer " + self.tokens[source]
             if host == initial_host == "www.googleapis.com" and drive_token:
                 headers["Authorization"] = "Bearer " + drive_token
+            active_client = self._client_for_host(host, keep_alive=effective_keep_alive)
             try:
-                request = self.client.build_request("GET", pinned, headers=headers,
-                                                    extensions={"sni_hostname": host.encode()})
+                request = active_client.build_request("GET", pinned, headers=headers,
+                                                      extensions={"sni_hostname": host.encode()})
                 request.headers.pop("Cookie", None)
-                with closing(self.client.send(request, stream=True)) as response:
+                with closing(active_client.send(request, stream=True)) as response:
                     if response.status_code in {301, 302, 303, 307, 308}:
                         location = response.headers.get("location")
                         if not location:
@@ -809,6 +939,15 @@ class SourceHTTP:
             raise ModelError("来源未返回有效 JSON") from exc
 
     def close(self):
+        with self._pool_lock:
+            clients = list(self._host_clients.values())
+            self._host_clients.clear()
+            self._ip_last_host.clear()
+        for cl in clients:
+            try:
+                cl.close()
+            except Exception:
+                pass
         self.client.close()
 
 

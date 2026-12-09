@@ -34,10 +34,10 @@ from .compute import (
 )
 from .cu_guard import CuGuardService
 from .google import GoogleError
+from .hashing import digest
 from .inputs import lock_staged_input_assets, staged_input_files
 from .instances import job_fifo_key
-from .hashing import digest
-from .mcp import MCPError, MCPGPUExecutor, MCPStartAborted
+from .mcp import MCPError, MCPStartAborted
 from .newgpu.executor_plugins import TrustedExecutorAdapter
 from .scheduler_instances import SchedulerError, SchedulerInstancesMixin
 from .scheduler_reverse import SchedulerReverseMixin, borrowed_native, is_reverse
@@ -2161,6 +2161,7 @@ class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin, SchedulerRevers
             for index, output in enumerate(outputs):
                 if "storage" in output:
                     from app.config import settings as app_settings
+
                     from .artifacts import LocalArtifactStore
 
                     art_store = LocalArtifactStore(app_settings.data_dir / "assets" / "artifacts")

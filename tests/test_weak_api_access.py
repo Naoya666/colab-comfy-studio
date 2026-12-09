@@ -3,11 +3,9 @@
 from __future__ import annotations
 
 import asyncio
-import copy
 import json
 import signal
 import socket
-import uuid
 from contextlib import asynccontextmanager
 
 import httpx
@@ -19,7 +17,7 @@ from app.db import Store
 from app.gpu import native
 from app.gpu.repository import Repository
 from app.main import app
-from app.port_listeners import PortListenerManager, _DedicatedPortASGI
+from app.port_listeners import PortListenerManager
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 

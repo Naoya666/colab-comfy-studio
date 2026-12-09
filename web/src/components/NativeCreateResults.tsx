@@ -11,6 +11,7 @@ import {
   ScanText,
   Sparkles,
   Trash2,
+  Volume2,
 } from 'lucide-react';
 import type { NativeCreateOutputItem } from '../lib/native-create-api';
 import styles from '../gpu.module.css';
@@ -137,6 +138,15 @@ export const NativeCreateResults = memo(function NativeCreateResults({
               preload="metadata"
               aria-label={activeEntry.output.filename}
             />
+          ) : activeEntry.output.media_kind === 'audio' ? (
+            <audio
+              key={activeEntry.key}
+              src={activeEntry.output.view_url}
+              controls
+              preload="metadata"
+              style={{ width: '100%', maxWidth: 420 }}
+              aria-label={activeEntry.output.filename}
+            />
           ) : (
             <button
               type="button"
@@ -231,6 +241,8 @@ export const NativeCreateResults = memo(function NativeCreateResults({
             >
               {entry.output.media_kind === 'video' ? (
                 <Film size={18} aria-hidden />
+              ) : entry.output.media_kind === 'audio' ? (
+                <Volume2 size={18} aria-hidden />
               ) : (
                 <img src={entry.output.view_url} alt="" loading="lazy" decoding="async" />
               )}

@@ -65,12 +65,12 @@ def allow_ipv4_loopback(monkeypatch, offline_gate):
 
 @pytest.fixture
 def gpu_client(tmp_path, monkeypatch):
-    from cryptography.fernet import Fernet
-    from fastapi.testclient import TestClient
-
     from app.config import settings
     from app.db import Store
     from app.main import app
+    from cryptography.fernet import Fernet
+    from fastapi.testclient import TestClient
+
     from tests.studio_auth import issue_test_studio_session
 
     st = Store("sqlite:///" + str(tmp_path / "gpu-api.db"))
