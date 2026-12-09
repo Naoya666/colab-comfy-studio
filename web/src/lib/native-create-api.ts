@@ -35,6 +35,9 @@ export type NativeFormField = {
   tooltip?: string;
   pinned?: boolean;
   is_json?: boolean;
+  image_role?: 'image' | 'mask';
+  mask_mode?: 'bw_image' | 'alpha';
+  base_image_key?: string;
 };
 
 export type NativeAvailableInput = {
@@ -159,6 +162,26 @@ export async function uploadNativeCreateStudioAsset(studioAssetId: string): Prom
     method: 'POST',
     body: JSON.stringify({ studio_asset_id: studioAssetId }),
   });
+}
+
+const PLACEHOLDER_INPUT_NAMES = new Set([
+  'input_image.png',
+  'input_mask.png',
+  'input_ref_1.jpg',
+  'input_ref_2.jpg',
+  'input_ref_3.jpg',
+  'example.png',
+]);
+
+export function buildNativeInputViewUrl(rawPath: string): string | null {
+  const clean = String(rawPath || '').trim().replace(/^\/+/, '');
+  if (!clean || PLACEHOLDER_INPUT_NAMES.has(clean.toLowerCase())) return null;
+  const parts = clean.split('/').filter(Boolean);
+  if (!parts.length) return null;
+  const filename = parts.pop()!;
+  const subfolder = parts.join('/');
+  const qs = new URLSearchParams({ filename, subfolder, type: 'input' }).toString();
+  return `/api/gpu/native/create/view?${qs}`;
 }
 
 export type NativeModelPrepItem = {

@@ -338,7 +338,7 @@ export function NativePresetLibraryModal({
           <div className={orgStyles.pickerHeadTitle}>
             <h2 style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
               <Layers size={18} aria-hidden />
-              内置预设工作流库（核心 8 套 + 进阶 3 套）
+              内置预设工作流库（核心 8 套 + 进阶 5 套）
             </h2>
             <span className="muted small">
               全部基于 ComfyUI v0.46 原生核心节点（0 插件）；首次使用即使 Drive 未入库模型，也会自动从公开 HF 外链直下到 Colab 本地运行。

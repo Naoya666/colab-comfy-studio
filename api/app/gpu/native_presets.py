@@ -1,4 +1,4 @@
-"""Built-in Native ComfyUI preset workflows (Core 8 + Advanced 3) and verified HF model sources.
+"""Built-in Native ComfyUI preset workflows (Core 8 + Advanced 5) and verified HF model sources.
 
 Every preset uses 100% ComfyUI v0.46+ core nodes (zero custom nodes required) and public
 HuggingFace weights without token requirements.
@@ -1556,6 +1556,235 @@ _PRESET_SPECS: list[dict[str, Any]] = [
                     "format.codec": "auto",
                 },
                 "_meta": {"title": "保存视频"},
+            },
+        },
+    },
+    {
+        "id": "illustrious-sdxl-inpaint",
+        "tier": "advanced",
+        "category": "image",
+        "category_label": "局部重绘",
+        "title": "Illustrious / SDXL 局部涂鸦重绘",
+        "subtitle": "画笔涂抹蒙版精准局部重绘，未涂抹区域像素级无损保留",
+        "description": "复用 Illustrious SDXL 底模，上传待重绘原图后点击「画笔涂抹蒙版」直接在线涂抹需要修改的区域；工作流通过 VAEEncodeForInpaint + ImageCompositeMasked 实现无缝局部重绘，未涂抹区域 100% 保持原图不变。",
+        "recommended_gpu": "T4",
+        "tags": ["局部重绘", "蒙版", "Inpaint", "SDXL", "进阶"],
+        "default_path": "presets/illustrious-sdxl-inpaint.json",
+        "default_category": "预设 · 局部重绘",
+        "llm_prompt_notes": "局部重绘建议重点描述涂抹区域内想要生成的新元素、材质与光影，同时简述周围环境色调以保证衔接自然。",
+        "api_graph": {
+            "1": {
+                "class_type": "CheckpointLoaderSimple",
+                "inputs": {"ckpt_name": "wai_illustrious_sdxl_v17.safetensors"},
+                "_meta": {"title": "Illustrious SDXL 主模型"},
+            },
+            "2": {
+                "class_type": "CLIPSetLastLayer",
+                "inputs": {"clip": ["1", 1], "stop_at_clip_layer": -2},
+                "_meta": {"title": "CLIP 跳过层"},
+            },
+            "3": {
+                "class_type": "LoadImage",
+                "inputs": {"image": "input_image.png"},
+                "_meta": {"title": "待重绘原图"},
+            },
+            "4": {
+                "class_type": "LoadImage",
+                "inputs": {"image": "input_mask.png"},
+                "_meta": {"title": "重绘蒙版（涂抹生成）"},
+            },
+            "5": {
+                "class_type": "ImageToMask",
+                "inputs": {"image": ["4", 0], "channel": "red"},
+                "_meta": {"title": "黑白图转蒙版"},
+            },
+            "6": {
+                "class_type": "VAEEncodeForInpaint",
+                "inputs": {
+                    "pixels": ["3", 0],
+                    "vae": ["1", 2],
+                    "mask": ["5", 0],
+                    "grow_mask_by": 8,
+                },
+                "_meta": {"title": "局部重绘编码"},
+            },
+            "7": {
+                "class_type": "CLIPTextEncode",
+                "inputs": {
+                    "text": "masterpiece, best quality, newest, crisp anime illustration, seamless detail, refined lighting",
+                    "clip": ["2", 0],
+                },
+                "_meta": {"title": "正向提示词"},
+            },
+            "8": {
+                "class_type": "CLIPTextEncode",
+                "inputs": {
+                    "text": "worst quality, low quality, lowres, bad anatomy, bad hands, blurry, seam, artifacts, watermark",
+                    "clip": ["2", 0],
+                },
+                "_meta": {"title": "负向提示词"},
+            },
+            "9": {
+                "class_type": "KSampler",
+                "inputs": {
+                    "model": ["1", 0],
+                    "seed": 42,
+                    "steps": 28,
+                    "cfg": 5.5,
+                    "sampler_name": "euler_ancestral",
+                    "scheduler": "normal",
+                    "positive": ["7", 0],
+                    "negative": ["8", 0],
+                    "latent_image": ["6", 0],
+                    "denoise": 0.82,
+                },
+                "_meta": {"title": "局部重绘采样器"},
+            },
+            "10": {
+                "class_type": "VAEDecode",
+                "inputs": {"samples": ["9", 0], "vae": ["1", 2]},
+                "_meta": {"title": "VAE 解码"},
+            },
+            "11": {
+                "class_type": "ImageCompositeMasked",
+                "inputs": {
+                    "destination": ["3", 0],
+                    "source": ["10", 0],
+                    "x": 0,
+                    "y": 0,
+                    "resize_source": False,
+                    "mask": ["5", 0],
+                },
+                "_meta": {"title": "无损原图蒙版合成"},
+            },
+            "12": {
+                "class_type": "SaveImage",
+                "inputs": {"images": ["11", 0], "filename_prefix": "Illustrious_Inpaint"},
+                "_meta": {"title": "保存图像"},
+            },
+        },
+    },
+    {
+        "id": "moss-image-inpaint",
+        "tier": "advanced",
+        "category": "image",
+        "category_label": "局部重绘",
+        "title": "MOSS-Image SFT 局部涂鸦重绘 (INT8)",
+        "subtitle": "自然语言精准改图改字，FLUX.2 VAE + 蒙版无损合成",
+        "description": "复用 MOSS-Image SFT INT8 底模与 Qwen3.5-9B 编码器，支持用自然语言或中英文精准替换涂抹区域的服饰、物件、光影甚至海报文字；通过 GrowMask + SetLatentNoiseMask + ImageCompositeMasked 实现边界自然融合与未涂抹区无损保留。",
+        "recommended_gpu": "L4",
+        "tags": ["局部重绘", "蒙版", "Inpaint", "MOSS", "自然语言", "进阶"],
+        "default_path": "presets/moss-image-inpaint.json",
+        "default_category": "预设 · 局部重绘",
+        "llm_prompt_notes": "MOSS 局部重绘推荐用流畅的自然语言描述涂抹区域的新内容与周围光影衔接；若需替换文字，直接写出要渲染的准确中英文文本并避免负向词包含 text。",
+        "api_graph": {
+            "1": {
+                "class_type": "UNETLoader",
+                "inputs": {
+                    "unet_name": "moss_image_sft_int8_convrot.safetensors",
+                    "weight_dtype": "default",
+                },
+                "_meta": {"title": "MOSS-Image SFT INT8 底模"},
+            },
+            "2": {
+                "class_type": "ModelSamplingAuraFlow",
+                "inputs": {"model": ["1", 0], "shift": 3.5},
+                "_meta": {"title": "MOSS 采样偏移"},
+            },
+            "3": {
+                "class_type": "CLIPLoader",
+                "inputs": {
+                    "clip_name": "qwen3.5_9b_w4a8_gptq.safetensors",
+                    "type": "moss_image",
+                    "device": "default",
+                },
+                "_meta": {"title": "Qwen3.5-9B W4A8 编码器"},
+            },
+            "4": {
+                "class_type": "VAELoader",
+                "inputs": {"vae_name": "flux2-vae.safetensors"},
+                "_meta": {"title": "FLUX.2 VAE"},
+            },
+            "5": {
+                "class_type": "LoadImage",
+                "inputs": {"image": "input_image.png"},
+                "_meta": {"title": "待重绘原图"},
+            },
+            "6": {
+                "class_type": "LoadImage",
+                "inputs": {"image": "input_mask.png"},
+                "_meta": {"title": "重绘蒙版（涂抹生成）"},
+            },
+            "7": {
+                "class_type": "ImageToMask",
+                "inputs": {"image": ["6", 0], "channel": "red"},
+                "_meta": {"title": "黑白图转蒙版"},
+            },
+            "8": {
+                "class_type": "GrowMask",
+                "inputs": {"mask": ["7", 0], "expand": 8, "tapered_corners": True},
+                "_meta": {"title": "蒙版边缘扩展"},
+            },
+            "9": {
+                "class_type": "VAEEncode",
+                "inputs": {"pixels": ["5", 0], "vae": ["4", 0]},
+                "_meta": {"title": "VAE 编码"},
+            },
+            "10": {
+                "class_type": "SetLatentNoiseMask",
+                "inputs": {"samples": ["9", 0], "mask": ["8", 0]},
+                "_meta": {"title": "注入潜在蒙版"},
+            },
+            "11": {
+                "class_type": "CLIPTextEncode",
+                "inputs": {
+                    "text": "Seamless high-resolution inpainted detail matching surrounding lighting, texture, and color palette naturally.",
+                    "clip": ["3", 0],
+                },
+                "_meta": {"title": "正向提示词"},
+            },
+            "12": {
+                "class_type": "CLIPTextEncode",
+                "inputs": {"text": "blurry, distorted seam, low quality, artifacts", "clip": ["3", 0]},
+                "_meta": {"title": "负向提示词"},
+            },
+            "13": {
+                "class_type": "KSampler",
+                "inputs": {
+                    "model": ["2", 0],
+                    "seed": 42,
+                    "steps": 24,
+                    "cfg": 4.0,
+                    "sampler_name": "euler",
+                    "scheduler": "simple",
+                    "positive": ["11", 0],
+                    "negative": ["12", 0],
+                    "latent_image": ["10", 0],
+                    "denoise": 0.85,
+                },
+                "_meta": {"title": "MOSS 局部重绘采样器"},
+            },
+            "14": {
+                "class_type": "VAEDecode",
+                "inputs": {"samples": ["13", 0], "vae": ["4", 0]},
+                "_meta": {"title": "VAE 解码"},
+            },
+            "15": {
+                "class_type": "ImageCompositeMasked",
+                "inputs": {
+                    "destination": ["5", 0],
+                    "source": ["14", 0],
+                    "x": 0,
+                    "y": 0,
+                    "resize_source": True,
+                    "mask": ["8", 0],
+                },
+                "_meta": {"title": "无损原图蒙版合成"},
+            },
+            "16": {
+                "class_type": "SaveImage",
+                "inputs": {"images": ["15", 0], "filename_prefix": "MOSS_Inpaint"},
+                "_meta": {"title": "保存图像"},
             },
         },
     },

@@ -34,9 +34,9 @@ def test_all_11_builtin_presets_have_verified_hf_urls_and_forms():
     from app.gpu import native_form, native_presets
 
     summary = native_presets.list_presets()
-    assert len(summary) == 11
+    assert len(summary) == 13
     assert sum(1 for item in summary if item["tier"] == "core") == 8
-    assert sum(1 for item in summary if item["tier"] == "advanced") == 3
+    assert sum(1 for item in summary if item["tier"] == "advanced") == 5
 
     for item in summary:
         preset = native_presets.get_preset(item["id"])
@@ -189,7 +189,7 @@ def test_preset_routes_import_schema_and_auto_prepare(monkeypatch, tmp_path):
         r_list = client.get("/api/gpu/native/presets", headers=headers)
         assert r_list.status_code == 200
         presets = r_list.json()["data"]["presets"]
-        assert len(presets) == 11
+        assert len(presets) == 13
         upscale_row = next(p for p in presets if p["id"] == "upscale-fast")
         assert upscale_row["installed"] is False
 

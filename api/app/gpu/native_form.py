@@ -20,6 +20,17 @@ from .native_template import (
 )
 
 _IMAGE_LOAD_HINTS = ("loadimage", "loadimagemask")
+_MASK_TITLE_RE = re.compile(r"(?:\bmask\b|蒙版|遮罩)", re.IGNORECASE)
+_MASK_CONSUMER_CLASSES = frozenset({
+    "ImageToMask",
+    "VAEEncodeForInpaint",
+    "SetLatentNoiseMask",
+    "GrowMask",
+    "InvertMask",
+    "FeatherMask",
+    "ImageCompositeMasked",
+    "InpaintModelConditioning",
+})
 _LORA_NODE_HINTS = ("loraloader", "lora_loader", "power lora")
 _GUIDANCE_NODE_HINTS = ("fluxguidance", "cfgguider", "basicguider")
 _CLIP_SKIP_NODE_HINTS = ("clipsetlastlayer",)
@@ -342,7 +353,28 @@ def inspect_api_graph_form(
                         section="prompt",
                     )
 
-    # Pass 2: LoadImage / reference images (preserve meaningful custom titles & detect optional empty slots)
+    # Pass 2: LoadImage / LoadImageMask with mask topology detection (dual-node BW mask & single-node alpha mask)
+    alpha_mask_nids: set[str] = set()
+    bw_mask_nids: set[str] = set()
+    for _dnid, dnode in ordered:
+        dcls = str(dnode.get("class_type") or "")
+        dinputs = dnode.get("inputs") or {}
+        if not isinstance(dinputs, Mapping):
+            continue
+        for diname, dval in dinputs.items():
+            if not _connected(dval):
+                continue
+            src_nid = str(dval[0])
+            src_slot = int(dval[1]) if len(dval) > 1 and isinstance(dval[1], int) else 0
+            if src_slot == 1:
+                alpha_mask_nids.add(src_nid)
+            elif src_slot == 0:
+                if dcls == "ImageToMask" and diname == "image":
+                    bw_mask_nids.add(src_nid)
+                elif diname == "mask" or (dcls in _MASK_CONSUMER_CLASSES and "mask" in str(diname).lower()):
+                    bw_mask_nids.add(src_nid)
+
+    image_candidates: list[dict[str, Any]] = []
     img_idx = 0
     for nid, node in ordered:
         cls = str(node.get("class_type") or "")
@@ -357,18 +389,59 @@ def inspect_api_graph_form(
             title = _node_title(node, nid)
             default_img = str(inputs["image"] or "")
             is_optional = (default_img == "") or ("可选" in title) or ("optional" in title.lower())
-            _add_field(
-                key=f"image_{nid}",
-                node_id=nid,
-                class_type=cls,
-                node_title=title,
-                input_name="image",
-                label=title if (has_custom_title or img_idx > 1) else "参考图",
-                kind="image",
-                default=default_img,
-                section="image",
-                optional=is_optional,
+            is_bw_mask = (
+                "loadimagemask" in cls_l
+                or nid in bw_mask_nids
+                or (has_custom_title and bool(_MASK_TITLE_RE.search(title)))
             )
+            image_candidates.append(
+                {
+                    "key": f"image_{nid}",
+                    "nid": nid,
+                    "cls": cls,
+                    "title": title,
+                    "has_custom_title": has_custom_title,
+                    "idx": img_idx,
+                    "default_img": default_img,
+                    "is_optional": is_optional,
+                    "is_bw_mask": is_bw_mask,
+                    "is_alpha_mask": (not is_bw_mask) and (nid in alpha_mask_nids),
+                }
+            )
+
+    primary_base_image_key = next((c["key"] for c in image_candidates if not c["is_bw_mask"]), None)
+    for cand in image_candidates:
+        extra_img_meta: dict[str, Any]
+        if cand["is_bw_mask"]:
+            extra_img_meta = {
+                "image_role": "mask",
+                "mask_mode": "bw_image",
+                **({"base_image_key": primary_base_image_key} if primary_base_image_key else {}),
+            }
+            default_label = "重绘蒙版"
+        elif cand["is_alpha_mask"]:
+            extra_img_meta = {
+                "image_role": "image",
+                "mask_mode": "alpha",
+            }
+            default_label = "待重绘原图"
+        else:
+            extra_img_meta = {"image_role": "image"}
+            default_label = "参考图"
+
+        _add_field(
+            key=cand["key"],
+            node_id=cand["nid"],
+            class_type=cand["cls"],
+            node_title=cand["title"],
+            input_name="image",
+            label=cand["title"] if (cand["has_custom_title"] or cand["idx"] > 1) else default_label,
+            kind="image",
+            default=cand["default_img"],
+            section="image",
+            optional=cand["is_optional"],
+            extra_meta=extra_img_meta,
+        )
 
     # Pass 3: Dimensions (width, height) & video/motion options
     for nid, node in ordered:
@@ -755,6 +828,42 @@ def inspect_api_graph_form(
                 step=0.05,
                 tooltip="控制精修后向原图对齐色彩的强度，0 为不锁色，0.75 为推荐值。",
             )
+        elif cls == "VAEEncodeForInpaint" and isinstance(inputs.get("grow_mask_by"), int) and not isinstance(inputs.get("grow_mask_by"), bool) and not _connected(inputs["grow_mask_by"]):
+            _add_field(
+                key="grow_mask_by" if "grow_mask_by" not in claimed_roles else f"grow_mask_{nid}",
+                node_id=nid,
+                class_type=cls,
+                node_title=title,
+                input_name="grow_mask_by",
+                label="蒙版羽化扩展（px）",
+                kind="int",
+                default=int(inputs["grow_mask_by"]),
+                section="options",
+                min_val=0,
+                max_val=64,
+                step=2,
+                quick_values=[0, 6, 12, 24],
+                tooltip="向外扩展涂抹蒙版边缘的像素数，可消除重绘接缝，推荐 6~12 px。",
+            )
+            claimed_roles.add("grow_mask_by")
+        elif cls == "GrowMask" and isinstance(inputs.get("expand"), int) and not isinstance(inputs.get("expand"), bool) and not _connected(inputs["expand"]):
+            _add_field(
+                key="grow_mask_expand" if "grow_mask_expand" not in claimed_roles else f"grow_mask_expand_{nid}",
+                node_id=nid,
+                class_type=cls,
+                node_title=title,
+                input_name="expand",
+                label="蒙版扩展像素（px）",
+                kind="int",
+                default=int(inputs["expand"]),
+                section="options",
+                min_val=-64,
+                max_val=64,
+                step=2,
+                quick_values=[0, 8, 16, 24],
+                tooltip="正值向外扩张蒙版、负值收缩蒙版，推荐 8~16 px 以获得自然过渡。",
+            )
+            claimed_roles.add("grow_mask_expand")
 
     # Pass 4: Sampler, Guidance, Shift & CLIP Skip controls (supports multi-stage samplers)
     sampler_idx = 0

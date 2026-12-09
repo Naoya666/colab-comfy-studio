@@ -54,8 +54,13 @@ import { PromptAutocompleteInput } from '../components/PromptAutocompleteInput';
 import { TagCapsuleEditor } from '../components/TagCapsuleEditor';
 import { FixedPromptPanel } from '../components/FixedPromptPanel';
 import { JsonPromptEditor } from '../components/JsonPromptEditor';
+import { MaskEditorModal } from '../components/MaskEditorModal';
 import { MossLayoutModal } from '../components/MossLayoutModal';
-import { NativeParamForm, NativeImageFieldsForm } from '../components/NativeParamForm';
+import {
+  NativeParamForm,
+  NativeImageFieldsForm,
+  type MaskEditorLaunchRequest,
+} from '../components/NativeParamForm';
 import { NativePresetPanel } from '../components/NativePresetPanel';
 import { NativePresetLibraryModal } from '../components/NativePresetLibraryModal';
 import {
@@ -324,6 +329,7 @@ export function NativeCreatePage({
     open: false,
     initialTab: 'inspector',
   });
+  const [maskEditorReq, setMaskEditorReq] = useState<MaskEditorLaunchRequest | null>(null);
   const [brokenCovers, setBrokenCovers] = useState<Set<string>>(() => new Set());
   const [promptModal, setPromptModal] = useState<
     | { kind: 'library'; target: 'positive' | 'negative' }
@@ -1056,7 +1062,8 @@ export function NativeCreatePage({
       const files = extractClipboardFiles(e.clipboardData).filter((f) => f.type.startsWith('image/'));
       if (!files.length) return;
       e.preventDefault();
-      await handleUploadImageFile(imageFields[0].key, files[0]);
+      const targetField = imageFields.find((f) => f.image_role !== 'mask') || imageFields[0];
+      await handleUploadImageFile(targetField.key, files[0]);
     },
     [imageFields, handleUploadImageFile],
   );
@@ -1275,7 +1282,8 @@ export function NativeCreatePage({
         if (!resp.ok) throw new Error(`读取输出失败（HTTP ${resp.status}）`);
         const blob = await resp.blob();
         const file = new File([blob], output.filename, { type: blob.type || 'image/png' });
-        await handleUploadImageFile(imageFields[0].key, file);
+        const targetField = imageFields.find((f) => f.image_role !== 'mask') || imageFields[0];
+        await handleUploadImageFile(targetField.key, file);
       } catch (cause) {
         onToast(apiMessage(cause), 'error');
       }
@@ -1434,7 +1442,7 @@ export function NativeCreatePage({
                 <button
                   type="button"
                   className="button secondary small"
-                  title="浏览并一键导入内置预设工作流（核心 8 套 + 进阶 3 套）"
+                  title="浏览并一键导入内置预设工作流（核心 8 套 + 进阶 5 套）"
                   onClick={() => setPresetLibraryOpen(true)}
                 >
                   <Sparkles size={13} aria-hidden />
@@ -1949,6 +1957,7 @@ export function NativeCreatePage({
                 nativeOnlineReady={nativeOnlineReady}
                 onUploadFile={(key, file) => void handleUploadImageFile(key, file)}
                 onPickNativeOutput={(key, asset) => void handlePickNativeOutput(key, asset)}
+                onOpenMaskEditor={(req) => setMaskEditorReq(req)}
                 onClearField={(key) => {
                   const def = imageFields.find((f) => f.key === key)?.default ?? '';
                   setFormValues((prev) => ({ ...prev, [key]: def }));
@@ -2365,6 +2374,19 @@ export function NativeCreatePage({
           setLlmOpen(false);
         }}
       />
+
+      {maskEditorReq && (
+        <MaskEditorModal
+          title={maskEditorReq.title}
+          imageUrl={maskEditorReq.baseImageUrl}
+          existingMaskUrl={maskEditorReq.existingMaskUrl}
+          exportMode={maskEditorReq.exportMode}
+          onClose={() => setMaskEditorReq(null)}
+          onSave={async (file) => {
+            await handleUploadImageFile(maskEditorReq.fieldKey, file);
+          }}
+        />
+      )}
 
       {mossLayoutModal.open && (
         <MossLayoutModal

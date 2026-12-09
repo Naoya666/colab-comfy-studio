@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import {
+  Brush,
   Check,
   Dices,
   Image as ImageIcon,
@@ -10,7 +11,7 @@ import {
 } from 'lucide-react';
 import { getNativeOutputs, type NativeOutputAsset } from '../lib/gpu-api';
 import { friendlyHint, friendlyLabel } from '../lib/labels';
-import type { NativeFormField } from '../lib/native-create-api';
+import { buildNativeInputViewUrl, type NativeFormField } from '../lib/native-create-api';
 import { InfoTip } from './ui';
 import orgStyles from './WorkflowOrganizer.module.css';
 import styles from '../gpu.module.css';
@@ -293,6 +294,14 @@ export function NativeParamForm({
   );
 }
 
+export interface MaskEditorLaunchRequest {
+  fieldKey: string;
+  baseImageUrl: string;
+  existingMaskUrl: string | null;
+  exportMode: 'bw_image' | 'alpha';
+  title: string;
+}
+
 export function NativeImageFieldsForm({
   fields,
   values,
@@ -302,6 +311,7 @@ export function NativeImageFieldsForm({
   onUploadFile,
   onPickNativeOutput,
   onClearField,
+  onOpenMaskEditor,
 }: {
   fields: NativeFormField[];
   values: Record<string, unknown>;
@@ -311,6 +321,7 @@ export function NativeImageFieldsForm({
   onUploadFile: (fieldKey: string, file: File) => void;
   onPickNativeOutput: (fieldKey: string, asset: NativeOutputAsset) => void;
   onClearField: (fieldKey: string) => void;
+  onOpenMaskEditor?: (req: MaskEditorLaunchRequest) => void;
 }) {
   const [openPickerKey, setOpenPickerKey] = useState<string | null>(null);
   const [dragKey, setDragKey] = useState<string | null>(null);
@@ -318,6 +329,15 @@ export function NativeImageFieldsForm({
   const [loadingNative, setLoadingNative] = useState(false);
 
   if (!fields.length) return null;
+
+  const resolveFieldPreviewUrl = (fieldKey: string): string | null => {
+    if (uploadedThumbs[fieldKey]) return uploadedThumbs[fieldKey];
+    if (!nativeOnlineReady) return null;
+    const rawVal = String(values[fieldKey] ?? '');
+    return buildNativeInputViewUrl(rawVal);
+  };
+
+  const fallbackBaseKey = fields.find((item) => item.image_role !== 'mask')?.key || null;
 
   async function togglePicker(fieldKey: string) {
     if (openPickerKey === fieldKey) {
@@ -342,9 +362,19 @@ export function NativeImageFieldsForm({
     <div className={styles.paramList}>
       {fields.map((f) => {
         const currentVal = String(values[f.key] ?? f.default ?? '');
-        const thumb = uploadedThumbs[f.key];
+        const thumb = resolveFieldPreviewUrl(f.key);
         const busy = uploadingFieldKey === f.key;
         const dragging = dragKey === f.key;
+        const isMaskSlot = f.image_role === 'mask';
+        const isAlphaMaskSlot = f.mask_mode === 'alpha';
+        const baseKey = f.base_image_key || fallbackBaseKey;
+        const baseImageUrl = isMaskSlot
+          ? (baseKey ? resolveFieldPreviewUrl(baseKey) : null)
+          : isAlphaMaskSlot
+            ? thumb
+            : null;
+        const canOpenMaskEditor = Boolean(onOpenMaskEditor && (isMaskSlot || isAlphaMaskSlot));
+        const hasMaskDrawn = Boolean(isMaskSlot && thumb);
         return (
           <div
             key={f.key}
@@ -362,7 +392,19 @@ export function NativeImageFieldsForm({
             }}
           >
             <div className={styles.paramLabel}>
-              <label>{f.label}</label>
+              <label>
+                {f.label}
+                {isMaskSlot && (
+                  <span className={orgStyles.miniBadge} style={{ marginLeft: 6 }}>
+                    蒙版槽位
+                  </span>
+                )}
+                {isAlphaMaskSlot && (
+                  <span className={orgStyles.miniBadge} style={{ marginLeft: 6 }}>
+                    支持 Alpha 蒙版
+                  </span>
+                )}
+              </label>
               <span className="muted small">节点 #{f.node_id}</span>
             </div>
             <div
@@ -398,16 +440,47 @@ export function NativeImageFieldsForm({
               </div>
               <div style={{ flex: '1 1 150px', minWidth: 0 }}>
                 <div style={{ fontSize: '0.82rem', fontWeight: 500, wordBreak: 'break-all' }}>
-                  {currentVal || '未选择参考图（支持拖拽或 Ctrl+V 粘贴）'}
+                  {currentVal || (isMaskSlot ? '尚未涂抹或上传蒙版' : '未选择参考图（支持拖拽或 Ctrl+V 粘贴）')}
                 </div>
-                {!nativeOnlineReady && (
-                  <span className={styles.hint}>上传新参考图需先启动原生 ComfyUI 实例</span>
-                )}
+                {!nativeOnlineReady ? (
+                  <span className={styles.hint}>上传图片或保存涂抹蒙版需先启动原生 ComfyUI 实例</span>
+                ) : isMaskSlot && !baseImageUrl ? (
+                  <span className={styles.hint}>请先上传或选择待重绘原图，再点击「画笔涂抹蒙版」</span>
+                ) : null}
               </div>
-              <div className="actions" style={{ gap: 6 }}>
+              <div className="actions" style={{ gap: 6, flexWrap: 'wrap' }}>
+                {canOpenMaskEditor && (
+                  <button
+                    type="button"
+                    className={`button small ${isMaskSlot && !hasMaskDrawn ? '' : 'secondary'}`}
+                    disabled={busy || !baseImageUrl || !nativeOnlineReady}
+                    title={
+                      !nativeOnlineReady
+                        ? '请先启动原生 ComfyUI 实例'
+                        : !baseImageUrl
+                          ? '请先上传待重绘原图'
+                          : isAlphaMaskSlot
+                            ? '在原图上涂抹局部重绘区域并写入 Alpha 蒙版'
+                            : '在原图上用画笔涂抹局部重绘区域，自动导出黑白蒙版'
+                    }
+                    onClick={() => {
+                      if (!baseImageUrl || !onOpenMaskEditor) return;
+                      onOpenMaskEditor({
+                        fieldKey: f.key,
+                        baseImageUrl,
+                        existingMaskUrl: isMaskSlot ? thumb : null,
+                        exportMode: isAlphaMaskSlot ? 'alpha' : 'bw_image',
+                        title: isAlphaMaskSlot ? `编辑 Alpha 重绘蒙版 · ${f.label}` : `画笔涂抹蒙版 · ${f.label}`,
+                      });
+                    }}
+                  >
+                    <Brush size={13} aria-hidden />
+                    {isAlphaMaskSlot ? '编辑蒙版' : hasMaskDrawn ? '重涂蒙版' : '画笔涂抹蒙版'}
+                  </button>
+                )}
                 <label className="button secondary small" style={{ cursor: busy ? 'wait' : 'pointer' }}>
                   {busy ? <Loader2 size={13} className={styles.spin} aria-hidden /> : <ImagePlus size={13} aria-hidden />}
-                  上传图片
+                  {isMaskSlot ? '上传蒙版' : '上传图片'}
                   <input
                     type="file"
                     hidden
@@ -420,15 +493,17 @@ export function NativeImageFieldsForm({
                     }}
                   />
                 </label>
-                <button
-                  type="button"
-                  className="button secondary small"
-                  disabled={busy}
-                  onClick={() => void togglePicker(f.key)}
-                >
-                  从原生作品选
-                </button>
-                {thumb && (
+                {!isMaskSlot && (
+                  <button
+                    type="button"
+                    className="button secondary small"
+                    disabled={busy}
+                    onClick={() => void togglePicker(f.key)}
+                  >
+                    从原生作品选
+                  </button>
+                )}
+                {uploadedThumbs[f.key] && (
                   <button
                     type="button"
                     className="button ghost small"
