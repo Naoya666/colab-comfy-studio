@@ -7,6 +7,7 @@ import copy
 import gzip
 import io
 import json
+import logging
 import os
 import secrets
 import threading
@@ -78,6 +79,11 @@ def usage(st, owner):
 
 @asynccontextmanager
 async def lifespan(app):
+    if not logging.getLogger().handlers:
+        logging.basicConfig(level=logging.INFO)
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("httpcore").setLevel(logging.WARNING)
+    logging.getLogger("asyncssh").setLevel(logging.WARNING)
     if not getattr(app.state, "store", None):
         app.state.store = Store(settings.database_url)
     from .gpu.instances import InstanceService

@@ -1086,6 +1086,7 @@ class Persistence:
         self.error = None
         self.backup_failed = False
         self._inv_lock = threading.Lock()
+        self._scan_lock = threading.Lock()
         self._inv_cache: tuple[str, str, float] | None = None
 
     def _resolved_venv_dir(self) -> Path | None:
@@ -1415,13 +1416,14 @@ class Persistence:
 
     def tick(self, busy=False, now=None):
         now = time.monotonic() if now is None else now
-        tree_before = _full_tree_stat_fingerprint(self.nodes)
-        plugins = inventory(self.nodes)
-        fingerprint = digest(plugins)
-        tree_after = _full_tree_stat_fingerprint(self.nodes)
-        if tree_before == tree_after:
-            with self._inv_lock:
-                self._inv_cache = (tree_after, fingerprint, time.monotonic())
+        with self._scan_lock:
+            tree_before = _full_tree_stat_fingerprint(self.nodes)
+            plugins = inventory(self.nodes)
+            fingerprint = digest(plugins)
+            tree_after = _full_tree_stat_fingerprint(self.nodes)
+            if tree_before == tree_after:
+                with self._inv_lock:
+                    self._inv_cache = (tree_after, fingerprint, time.monotonic())
         if busy or fingerprint != self.previous:
             self.previous, self.stable_since = fingerprint, now
             return False
@@ -1530,6 +1532,8 @@ class Persistence:
             self.manifest = manifest
         return True
 
+    _INV_CACHE_TTL_SECONDS = 60.0
+
     def status(self, *, use_cache: bool = False):
         pending_doc = read(self.root / 'plugins-pending.json', {})
         pending = pending_doc.get('manifest')
@@ -1541,15 +1545,25 @@ class Persistence:
             if use_cache and cache_allowed:
                 with self._inv_lock:
                     cached = self._inv_cache
-            if cached and cached[0] == tree_stamp and time.monotonic() - cached[2] < 15.0:
+            if cached and cached[0] == tree_stamp and time.monotonic() - cached[2] < self._INV_CACHE_TTL_SECONDS:
                 current_fp = cached[1]
                 stable = True
             else:
-                current_fp = digest(inventory(self.nodes))
-                stable = _full_tree_stat_fingerprint(self.nodes) == tree_stamp
-                if cache_allowed and stable:
-                    with self._inv_lock:
-                        self._inv_cache = (tree_stamp, current_fp, time.monotonic())
+                with self._scan_lock:
+                    tree_stamp = _full_tree_stat_fingerprint(self.nodes)
+                    cached = None
+                    if use_cache and cache_allowed:
+                        with self._inv_lock:
+                            cached = self._inv_cache
+                    if cached and cached[0] == tree_stamp and time.monotonic() - cached[2] < self._INV_CACHE_TTL_SECONDS:
+                        current_fp = cached[1]
+                        stable = True
+                    else:
+                        current_fp = digest(inventory(self.nodes))
+                        stable = _full_tree_stat_fingerprint(self.nodes) == tree_stamp
+                        if cache_allowed and stable:
+                            with self._inv_lock:
+                                self._inv_cache = (tree_stamp, current_fp, time.monotonic())
             durable = stable and pending_doc.get('source') == current_fp
         except Exception as exc:
             durable = False

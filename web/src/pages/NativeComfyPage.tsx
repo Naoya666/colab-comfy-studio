@@ -1142,7 +1142,11 @@ export function NativeComfyPage({ usage, accounts, accountsLoaded, instances = [
             <div className={styles.recoveryBanner} data-tone="warn" role="alert" aria-label="原生连接通道异常提示">
               <div className={styles.recoveryBannerBody}>
                 <div className={styles.recoveryBannerTitle}>
-                  <strong>原生实例仍在运行，但连接通道异常</strong>
+                  <strong>
+                    {status?.tunnel_error_code === 'NATIVE_COMFY_TIMEOUT'
+                      ? '原生实例仍在运行，但 ComfyUI 暂时响应超时'
+                      : '原生实例仍在运行，但连接通道异常'}
+                  </strong>
                 </div>
                 <p className="muted small">{degradedDetail}</p>
                 <p className="muted small">

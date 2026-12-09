@@ -1,11 +1,14 @@
 """Studio control plane for native ComfyUI. Data plane lives on its own host, subpath, or port."""
 import asyncio
 import json
+import logging
 import re
 import threading
 import time
+from collections.abc import Iterable, Mapping
 from contextlib import asynccontextmanager
 from typing import Any
+from urllib.parse import quote as url_quote
 from urllib.parse import urlsplit
 from uuid import uuid4
 
@@ -35,6 +38,7 @@ from .port_listeners import probe_port_available
 from .security import sign_session
 
 router = APIRouter(prefix="/api/gpu/native")
+log = logging.getLogger(__name__)
 
 _ORIGINAL_ASYNC_CLIENT = httpx.AsyncClient
 _TELEMETRY_CACHE_TTL = 4.0
@@ -401,16 +405,104 @@ def revoke_api_key(key_id: str, request: Request, user=Depends(current_user)):
     return ok(native_api.revoke_key(request.app.state.repo.store, user["id"], key_id), request)
 
 
-async def fetch_live_native_object_info(app, repo: Any, owner_id: str, *, required: bool = False) -> dict[str, Any] | None:
-    """Fetch /object_info from the active ready native ComfyUI session if available."""
+def _extract_api_graph_node_classes(api_graph: Mapping[str, Any] | None) -> list[str]:
+    """Return sorted unique ComfyUI class_type names referenced by an API prompt graph."""
+    if not isinstance(api_graph, Mapping):
+        return []
+    prompt = api_graph.get("prompt")
+    graph = prompt if isinstance(prompt, Mapping) else api_graph
+    classes: set[str] = set()
+    for node in graph.values():
+        if isinstance(node, Mapping):
+            cls_name = node.get("class_type")
+            if isinstance(cls_name, str) and cls_name.strip():
+                classes.add(cls_name.strip())
+    return sorted(classes)
+
+
+async def _fetch_scoped_object_info(
+    client: httpx.AsyncClient,
+    base: str,
+    headers: Mapping[str, str],
+    node_classes: Iterable[str],
+    *,
+    per_node_timeout: float = 4.0,
+    total_timeout: float = 8.0,
+    concurrency: int = 4,
+) -> tuple[dict[str, Any], bool]:
+    """Fetch /object_info/{node_class} per class to avoid blocking ComfyUI's event loop with full /object_info."""
+    unique_classes = sorted({str(c).strip() for c in node_classes if isinstance(c, str) and str(c).strip()})
+    if not unique_classes:
+        return {}, False
+
+    base_clean = base.rstrip("/")
+    sem = asyncio.Semaphore(max(1, concurrency))
+    merged: dict[str, Any] = {}
+    any_succeeded = False
+
+    async def _fetch_one(cls_name: str) -> None:
+        nonlocal any_succeeded
+        encoded = url_quote(cls_name, safe="")
+        async with sem:
+            try:
+                resp = await client.get(
+                    f"{base_clean}/object_info/{encoded}",
+                    headers=headers,
+                    timeout=per_node_timeout,
+                )
+            except Exception:
+                return
+        if not resp.is_success:
+            return
+        try:
+            payload = resp.json()
+        except Exception:
+            return
+        if isinstance(payload, dict):
+            any_succeeded = True
+            for key, val in payload.items():
+                if isinstance(key, str) and isinstance(val, dict):
+                    merged[key] = val
+
+    tasks = [asyncio.create_task(_fetch_one(cls_name)) for cls_name in unique_classes]
+    try:
+        async with asyncio.timeout(total_timeout):
+            await asyncio.gather(*tasks, return_exceptions=True)
+    except TimeoutError:
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+    return merged, any_succeeded
+
+
+async def fetch_live_native_object_info(
+    app,
+    repo: Any,
+    owner_id: str,
+    *,
+    required: bool = False,
+    node_classes: Iterable[str] | None = None,
+) -> dict[str, Any] | None:
+    """Fetch /object_info (scoped per class when node_classes is given) from the active ready native ComfyUI session."""
     lease = await asyncio.to_thread(native.active_lease, repo, owner_id)
     if not lease or not lease.get("native_ready") or native.restart_active(lease):
         if required:
             raise APIError("NATIVE_NOT_READY", "原生 ComfyUI 尚未就绪，无法自动拉取 /object_info", 409)
         return None
+    scoped = [str(c).strip() for c in (node_classes or ()) if isinstance(c, str) and str(c).strip()]
     try:
         url, headers = await native.backend_async(repo, owner_id, lease, app)
         async with _http_client(app, timeout=30) as client:
+            if scoped:
+                data, any_ok = await _fetch_scoped_object_info(
+                    client, url, headers, scoped, per_node_timeout=6.0, total_timeout=20.0
+                )
+                if not any_ok:
+                    if required:
+                        raise APIError("NATIVE_UPSTREAM_UNAVAILABLE", "无法从原生 ComfyUI 拉取节点定义 /object_info", 502)
+                    return None
+                return data
             resp = await client.get(url + "/object_info", headers=headers, timeout=30)
             if not resp.is_success:
                 if required:
@@ -547,9 +639,11 @@ async def check_native_api_workflow(body: dict, request: Request, user=Depends(c
 
     live_nodes: dict[str, Any] = {"checked": False, "missing_classes": [], "ready": False}
     if body.get("check_live_nodes", True):
-        live_info = await fetch_live_native_object_info(request.app, repo, owner, required=False)
+        used_classes = sorted({str(node["class_type"]) for node in graph.values()})
+        live_info = await fetch_live_native_object_info(
+            request.app, repo, owner, required=False, node_classes=used_classes
+        )
         if isinstance(live_info, dict):
-            used_classes = sorted({str(node["class_type"]) for node in graph.values()})
             missing_classes = [cls for cls in used_classes if cls not in live_info]
             live_nodes = {"checked": True, "ready": True, "missing_classes": missing_classes}
 
@@ -773,6 +867,11 @@ def _load_status_snapshot(repo, owner_id: str):
 
 
 def _extract_probe_error(response) -> tuple[str | None, str | None]:
+    if isinstance(response, httpx.ReadTimeout):
+        return (
+            "NATIVE_COMFY_TIMEOUT",
+            "连接通道正常，但原生 ComfyUI 响应超时（可能正在执行重负载操作），请稍候自动恢复",
+        )
     if not isinstance(response, httpx.Response):
         return None, None
     try:
@@ -860,12 +959,22 @@ async def status(request: Request, user=Depends(current_user)):
         except APIError as exc:
             tunnel_error_code = exc.code
             tunnel_error = exc.message
+        except httpx.ReadTimeout:
+            tunnel_error_code = "NATIVE_COMFY_TIMEOUT"
+            tunnel_error = "连接通道正常，但原生 ComfyUI 响应超时（可能正在执行重负载操作），请稍候自动恢复"
         except (httpx.HTTPError, ValueError, AttributeError):
             tunnel_error_code = "NATIVE_TUNNEL_UNREACHABLE"
             tunnel_error = "原生实例仍在运行，但连接通道暂时不可达"
         if not ready and not tunnel_error:
             tunnel_error_code = tunnel_error_code or "NATIVE_TUNNEL_UNREACHABLE"
             tunnel_error = "原生实例仍在运行，但连接通道暂时不可达"
+        if not ready:
+            log.warning(
+                "native_status_degraded lease=%s mode=%s error_code=%s",
+                lease.get("id") if lease else None,
+                native.resolve_lease_connection_mode(lease) if lease else None,
+                tunnel_error_code,
+            )
     timing_details = job_timing_details(job, job_events, now=now) if job else {}
     timings = {
         name: value["seconds"]
@@ -1822,10 +1931,17 @@ async def import_native_workflow(body: dict, request: Request, user=Depends(curr
                     from colab_studio_client.canvas import api_graph_to_canvas
 
                     object_info = {}
-                    async with _http_client(request.app) as client:
-                        info_resp = await client.get(f"{base.rstrip('/')}/object_info", headers=auth, timeout=20.0)
-                        if info_resp.status_code == 200 and isinstance(info_resp.json(), dict):
-                            object_info = info_resp.json()
+                    wf_classes = _extract_api_graph_node_classes(wf)
+                    if wf_classes:
+                        async with _http_client(request.app) as client:
+                            object_info, _ = await _fetch_scoped_object_info(
+                                client,
+                                base,
+                                auth,
+                                wf_classes,
+                                per_node_timeout=6.0,
+                                total_timeout=20.0,
+                            )
                     converted_res = api_graph_to_canvas(wf, object_info=object_info)
                     canvas_doc = converted_res.get("canvas") if isinstance(converted_res, dict) and isinstance(converted_res.get("canvas"), dict) else converted_res
                     if isinstance(canvas_doc, dict) and isinstance(canvas_doc.get("nodes"), list):
@@ -2570,19 +2686,40 @@ async def get_native_create_schema(
             request,
         )
 
-    # Best-effort live object_info lookup (cached in VPS SQLite so offline sessions still get dropdowns)
+    # Best-effort scoped live /object_info/{node_class} lookup (merged into VPS SQLite cache so
+    # offline sessions keep dropdowns without ever triggering ComfyUI's full blocking /object_info scan).
+    cached_info = await asyncio.to_thread(
+        native_workflow_prefs.load_cached_object_info,
+        repo,
+        user["id"],
+        drive_account_id,
+    )
     object_info: dict[str, Any] | None = None
     object_info_source = "none"
+    node_classes = _extract_api_graph_node_classes(api_graph)
     lease = await asyncio.to_thread(native.active_lease, repo, user["id"])
-    if lease and lease.get("native_ready") and not lease.get("native_draining") and not native.restart_active(lease):
+    if (
+        node_classes
+        and lease
+        and lease.get("native_ready")
+        and not lease.get("native_draining")
+        and not native.restart_active(lease)
+    ):
         try:
             base, auth = await native.backend_async(repo, user["id"], lease, request.app)
             async with _http_client(request.app) as client:
-                info_resp = await client.get(f"{base.rstrip('/')}/object_info", headers=auth, timeout=6.0)
-            if info_resp.status_code == 200 and isinstance(info_resp.json(), dict):
-                object_info = info_resp.json()
+                live_info, any_ok = await _fetch_scoped_object_info(
+                    client,
+                    base,
+                    auth,
+                    node_classes,
+                    per_node_timeout=4.0,
+                    total_timeout=8.0,
+                )
+            if any_ok and live_info:
+                object_info = {**(cached_info or {}), **live_info}
                 object_info_source = "live"
-                slim = native_form.slim_object_info(object_info)
+                slim = native_form.slim_object_info(live_info)
                 if slim:
                     await asyncio.to_thread(
                         native_workflow_prefs.save_cached_object_info,
@@ -2590,20 +2727,14 @@ async def get_native_create_schema(
                         user["id"],
                         slim,
                         drive_account_id,
+                        merge=True,
                     )
         except Exception:
             object_info = None
 
-    if object_info is None:
-        cached_info = await asyncio.to_thread(
-            native_workflow_prefs.load_cached_object_info,
-            repo,
-            user["id"],
-            drive_account_id,
-        )
-        if cached_info:
-            object_info = cached_info
-            object_info_source = "cache"
+    if object_info is None and cached_info:
+        object_info = cached_info
+        object_info_source = "cache"
 
     extracted = native_form.inspect_api_graph_form(
         api_graph,

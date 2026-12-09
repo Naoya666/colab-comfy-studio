@@ -319,7 +319,7 @@ def test_online_import_read_and_transitioning_guard(tmp_path: Path, monkeypatch)
     posted: list[tuple[str, dict[str, str], bytes]] = []
 
     def handler(req: httpx.Request) -> httpx.Response:
-        if req.method == "GET" and req.url.path == "/object_info":
+        if req.method == "GET" and (req.url.path == "/object_info" or req.url.path.startswith("/object_info/")):
             return httpx.Response(200, json={})
         if req.method == "POST" and req.url.path.startswith("/api/userdata/"):
             posted.append((str(req.url), dict(req.headers), req.content))

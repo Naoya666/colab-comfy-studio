@@ -1156,16 +1156,21 @@ def save_cached_object_info(
     owner_id: str,
     nodes: dict[str, Any],
     drive_account_id: str | None = None,
+    *,
+    merge: bool = False,
 ) -> None:
     if not isinstance(nodes, dict) or not nodes:
         return
     key = object_info_cache_key(owner_id, drive_account_id)
-    doc = {"nodes": nodes, "updated_at": round(time.time(), 3), "drive_account_id": drive_account_id}
     try:
         with repo.store.dispatch_lock() as acquired:
             if not acquired:
                 return
             existing = repo.store.get("settings", key, owner_id)
+            merged_nodes = nodes
+            if merge and isinstance(existing, dict) and isinstance(existing.get("nodes"), dict):
+                merged_nodes = {**existing["nodes"], **nodes}
+            doc = {"nodes": merged_nodes, "updated_at": round(time.time(), 3), "drive_account_id": drive_account_id}
             if existing is not None:
                 repo.store.update("settings", key, doc, owner_id)
             else:

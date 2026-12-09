@@ -63,17 +63,21 @@ export function deriveNativeSessionViewState(input: NativeSessionViewInput): Nat
     || sessionDegraded,
   );
 
+  const isComfyTimeout = sessionDegraded && status?.tunnel_error_code === 'NATIVE_COMFY_TIMEOUT';
+
   const sessionStatusLabel = draining
     ? '排空中'
     : restartInProgress
       ? '重启中'
       : status?.ready
         ? '服务就绪'
-        : sessionDegraded
-          ? '通道异常'
-          : startupPending
-            ? '启动中'
-            : jobStateLabel(status?.state || '');
+        : isComfyTimeout
+          ? '响应超时'
+          : sessionDegraded
+            ? '通道异常'
+            : startupPending
+              ? '启动中'
+              : jobStateLabel(status?.state || '');
 
   const sessionStatusTone: 'normal' | 'live' | 'warn' = draining || sessionDegraded
     ? 'warn'
@@ -87,15 +91,17 @@ export function deriveNativeSessionViewState(input: NativeSessionViewInput): Nat
       ? restartSucceededLabel
       : status?.ready
         ? '服务就绪'
-        : sessionDegraded
-          ? '实例运行中，连接通道异常'
-          : pendingStart
-            ? '启动请求已提交'
-            : !status
-              ? '正在读取会话状态…'
-              : status.state === 'stopped'
-                ? '当前没有原生会话'
-                : `当前状态：${jobStateLabel(status.state || '')}`;
+        : isComfyTimeout
+          ? '实例运行中，ComfyUI 暂时响应超时'
+          : sessionDegraded
+            ? '实例运行中，连接通道异常'
+            : pendingStart
+              ? '启动请求已提交'
+              : !status
+                ? '正在读取会话状态…'
+                : status.state === 'stopped'
+                  ? '当前没有原生会话'
+                  : `当前状态：${jobStateLabel(status.state || '')}`;
 
   const degradedDetail = sessionDegraded
     ? (status?.tunnel_error || status?.error || DEFAULT_DEGRADED_DETAIL)

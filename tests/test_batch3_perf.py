@@ -50,6 +50,47 @@ def test_node_persistence_status_cache_avoids_redundant_inventory(tmp_path, monk
     assert inv_calls == 2
 
 
+def test_node_persistence_status_singleflight_prevents_inventory_stampede(tmp_path, monkeypatch):
+    root = tmp_path / "native"
+    comfy = tmp_path / "ComfyUI"
+    nodes = comfy / "custom_nodes"
+    plugin = nodes / "demo-plugin"
+    plugin.mkdir(parents=True)
+    (plugin / "__init__.py").write_text("NODE_CLASS_MAPPINGS = {}\n", encoding="utf-8")
+
+    p = node_persistence.Persistence(root, comfy, tmp_path / "user")
+    inv_calls = 0
+    inv_lock = threading.Lock()
+    orig_inv = node_persistence.inventory
+
+    def slow_inventory(*args, **kwargs):
+        nonlocal inv_calls
+        with inv_lock:
+            inv_calls += 1
+        time.sleep(0.12)
+        return orig_inv(*args, **kwargs)
+
+    monkeypatch.setattr(node_persistence, "inventory", slow_inventory)
+    barrier = threading.Barrier(6)
+    results: list[dict] = []
+    res_lock = threading.Lock()
+
+    def worker():
+        barrier.wait()
+        st = p.status(use_cache=True)
+        with res_lock:
+            results.append(st)
+
+    threads = [threading.Thread(target=worker) for _ in range(6)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=5)
+
+    assert len(results) == 6
+    assert inv_calls == 1
+
+
 def test_protect_lease_fetches_studio_native_state_only_once(monkeypatch):
     store = Store("sqlite:///:memory:")
     repo = Repository(store)

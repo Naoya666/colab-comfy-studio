@@ -41,6 +41,31 @@ test('degraded active native session keeps session panel visible and surfaces tu
   assert.equal(view.sessionStatusTone, 'warn');
   assert.equal(view.activityStatusLabel, '实例运行中，连接通道异常');
   assert.equal(view.degradedDetail, '此 Colab 运行时未启用 SSH，可切换 Cloudflare Tunnel');
+
+  const timeoutView = deriveNativeSessionViewState({
+    status: {
+      instance_id: 'inst-l4-1',
+      ready: false,
+      state: 'completed',
+      tunnel_error_code: 'NATIVE_COMFY_TIMEOUT',
+      tunnel_error: '连接通道正常，但原生 ComfyUI 响应超时（可能正在执行重负载操作），请稍候自动恢复',
+      error: '连接通道正常，但原生 ComfyUI 响应超时（可能正在执行重负载操作），请稍候自动恢复',
+      standby_instance: null,
+      transferring_in: null,
+      transferred_out: null,
+    },
+    restartInProgress: false,
+    hasRestartRecord: false,
+    startupPending: false,
+    pendingStart: false,
+    draining: false,
+  });
+
+  assert.equal(timeoutView.sessionDegraded, true);
+  assert.equal(timeoutView.sessionStatusLabel, '响应超时');
+  assert.equal(timeoutView.sessionStatusTone, 'warn');
+  assert.equal(timeoutView.activityStatusLabel, '实例运行中，ComfyUI 暂时响应超时');
+  assert.match(timeoutView.degradedDetail || '', /响应超时/);
 });
 
 test('healthy, starting, standby, and stopped states preserve existing NativeComfyPage semantics', async () => {

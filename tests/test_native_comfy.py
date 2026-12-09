@@ -494,6 +494,23 @@ def test_native_status_surfaces_tunnel_errors_for_degraded_ready_session(proxy, 
     assert data2["tunnel_error_code"] == "NATIVE_SSH_UNSUPPORTED"
     assert data2["tunnel_error"] == "此 Colab 运行时未启用 SSH，可切换 Cloudflare Tunnel"
 
+    # Case 2b: ReadTimeout over a healthy tunnel reports NATIVE_COMFY_TIMEOUT instead of tunnel unreachable.
+    def timeout_handler(req: httpx.Request) -> httpx.Response:
+        raise httpx.ReadTimeout("timed out", request=req)
+
+    monkeypatch.setattr(
+        httpx,
+        "AsyncClient",
+        lambda **kwargs: orig_async_client(transport=httpx.MockTransport(timeout_handler), **kwargs),
+    )
+    with TestClient(proxy) as client:
+        res_timeout = client.get("/api/gpu/native/status", headers={"Authorization": "Bearer api-test-token"})
+    assert res_timeout.status_code == 200
+    data_timeout = res_timeout.json()["data"]
+    assert data_timeout["ready"] is False
+    assert data_timeout["tunnel_error_code"] == "NATIVE_COMFY_TIMEOUT"
+    assert "响应超时" in data_timeout["tunnel_error"]
+
     # Case 3: healthy probe clears tunnel_error fields.
     def healthy_handler(req: httpx.Request) -> httpx.Response:
         if req.url.path.endswith("/system_stats"):

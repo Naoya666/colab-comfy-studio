@@ -173,11 +173,19 @@ def test_create_schema_submit_upload_status_view_and_interrupt(tmp_path: Path, m
 
     submitted_prompts: list[dict[str, Any]] = []
     uploaded_files: list[bytes] = []
+    object_info_paths: list[str] = []
     interrupted = {"count": 0}
 
     def handler(req: httpx.Request) -> httpx.Response:
         if req.method == "GET" and req.url.path == "/object_info":
-            return httpx.Response(200, json={"KSampler": {"input": {"required": {"sampler_name": [["euler", "heun"]]}}}})
+            object_info_paths.append(req.url.path)
+            return httpx.Response(500, json={"error": "full /object_info must not be called by /create/schema"})
+        if req.method == "GET" and req.url.path.startswith("/object_info/"):
+            object_info_paths.append(req.url.path)
+            cls_name = req.url.path.removeprefix("/object_info/")
+            if cls_name == "KSampler":
+                return httpx.Response(200, json={"KSampler": {"input": {"required": {"sampler_name": [["euler", "heun"]]}}}})
+            return httpx.Response(200, json={})
         if req.method == "POST" and req.url.path == "/upload/image":
             uploaded_files.append(req.content)
             return httpx.Response(200, json={"name": "ref_uploaded.png", "subfolder": "", "type": "input"})
@@ -246,7 +254,13 @@ def test_create_schema_submit_upload_status_view_and_interrupt(tmp_path: Path, m
     assert ui_schema.status_code == 200
     assert ui_schema.json()["data"]["runnable"] is False
 
-    # 2. Online & ready: schema includes live object_info + custom_fields + llm_prompt_notes
+    # 2. Online & ready: schema fetches scoped /object_info/{class} (never full /object_info) and merges into cache
+    native_workflow_prefs.save_cached_object_info(
+        repo,
+        "owner",
+        {"ExistingUnrelatedNode": {"input": {"required": {"mode": [["fast", "hq"]]}}}},
+        drive_account_id="acc-1",
+    )
     monkeypatch.setattr(
         native,
         "active_lease",
@@ -256,6 +270,13 @@ def test_create_schema_submit_upload_status_view_and_interrupt(tmp_path: Path, m
     assert s_resp.status_code == 200, s_resp.text
     sdata = s_resp.json()["data"]
     assert sdata["runnable"] is True
+    assert sdata["object_info_source"] == "live"
+    assert "/object_info" not in object_info_paths
+    assert "/object_info/KSampler" in object_info_paths
+    merged_cache = native_workflow_prefs.load_cached_object_info(repo, "owner", drive_account_id="acc-1")
+    assert merged_cache is not None
+    assert "ExistingUnrelatedNode" in merged_cache
+    assert "KSampler" in merged_cache
     assert sdata["display_name"] == "Flux API 快捷版"
     assert sdata["llm_prompt_notes"] == "自然语言长句效果最佳"
     fmap = {f["key"]: f for f in sdata["fields"]}
