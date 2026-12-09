@@ -1,6 +1,6 @@
-export type MainTab = '创作' | '原生 ComfyUI' | '资产' | '作品' | '任务' | '算力' | '设置';
+export type MainTab = '创作' | '原生 ComfyUI' | '资产' | '作品' | '监控' | '设置';
 export type AssetsSubTab = 'workflows' | 'models';
-export type ComputeSubTab = 'instances' | 'billing' | 'guard';
+export type ComputeSubTab = 'instances' | 'tasks' | 'billing' | 'guard';
 export type SettingsSection = 'accounts' | 'compute' | 'integrations' | 'storage' | 'general';
 
 export const ASSETS_SUB_TABS: readonly AssetsSubTab[] = [
@@ -16,6 +16,7 @@ export function isAssetsSubTab(value: string | null | undefined): value is Asset
 
 export const COMPUTE_SUB_TABS: readonly ComputeSubTab[] = [
   'instances',
+  'tasks',
   'billing',
   'guard',
 ] as const;
@@ -59,9 +60,10 @@ const SLUG_TO_TAB: Record<string, MainTab> = {
   workflows: '资产',
   models: '资产',
   gallery: '作品',
-  tasks: '任务',
-  jobs: '任务',
-  compute: '算力',
+  monitor: '监控',
+  tasks: '监控',
+  jobs: '监控',
+  compute: '监控',
   settings: '设置',
 };
 
@@ -70,8 +72,7 @@ const TAB_TO_SLUG: Record<MainTab, string> = {
   '原生 ComfyUI': 'native',
   资产: 'assets',
   作品: 'gallery',
-  任务: 'tasks',
-  算力: 'compute',
+  监控: 'monitor',
   设置: 'settings',
 };
 
@@ -96,10 +97,18 @@ export function parseHashRoute(hash: string): RouteState {
     }
   }
   let computeSubTab: ComputeSubTab = 'instances';
-  if (tab === '算力') {
-    const candidate = sub || params.get('sub') || '';
-    if (isComputeSubTab(candidate)) {
-      computeSubTab = candidate;
+  if (tab === '监控') {
+    if (slug === 'tasks' || slug === 'jobs') {
+      computeSubTab = 'tasks';
+    } else {
+      const candidate = sub || params.get('sub') || '';
+      if (candidate === 'jobs') {
+        computeSubTab = 'tasks';
+      } else if (isComputeSubTab(candidate)) {
+        computeSubTab = candidate;
+      } else if (params.get('job')) {
+        computeSubTab = 'tasks';
+      }
     }
   }
   let settingsSection: SettingsSection = 'accounts';
@@ -109,7 +118,7 @@ export function parseHashRoute(hash: string): RouteState {
       settingsSection = candidate;
     }
   }
-  const jobId = tab === '任务' ? params.get('job') || '' : '';
+  const jobId = tab === '监控' && computeSubTab === 'tasks' ? params.get('job') || '' : '';
   const assetId = tab === '作品' ? params.get('asset') || '' : '';
   let galleryPage = 1;
   if (tab === '作品') {
@@ -132,13 +141,13 @@ export function formatHashRoute(state: Omit<RouteState, 'galleryPage'> & { galle
   if (state.tab === '资产') {
     path = state.assetsSubTab === 'models' ? 'assets/models' : 'assets/workflows';
   }
-  if (state.tab === '算力' && state.computeSubTab && state.computeSubTab !== 'instances') {
-    path = `compute/${state.computeSubTab}`;
+  if (state.tab === '监控' && state.computeSubTab && state.computeSubTab !== 'instances') {
+    path = `monitor/${state.computeSubTab}`;
   }
   if (state.tab === '设置' && state.settingsSection && state.settingsSection !== 'accounts') {
     path = `settings/${state.settingsSection}`;
   }
-  if (state.tab === '任务' && state.jobId) {
+  if (state.tab === '监控' && state.computeSubTab === 'tasks' && state.jobId) {
     params.set('job', state.jobId);
   }
   if (state.tab === '作品') {

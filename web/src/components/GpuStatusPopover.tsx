@@ -366,16 +366,16 @@ export function GpuStatusPopover({
             <button
               type="button"
               className="button secondary"
-              onClick={() => handleAction({ kind: 'compute', label: '算力中心' })}
+              onClick={() => handleAction({ kind: 'compute', label: '运行监控' })}
             >
-              算力中心
+              运行监控
             </button>
             <button
               type="button"
               className="button secondary"
-              onClick={() => handleAction({ kind: 'jobs', label: '查看任务队列' })}
+              onClick={() => handleAction({ kind: 'jobs', label: '查看任务记录' })}
             >
-              查看任务队列
+              查看任务记录
             </button>
           </div>
         </>

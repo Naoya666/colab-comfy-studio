@@ -112,7 +112,7 @@ test('idle state reports zero CU burn and recent batch summary', () => {
   assert.equal(summary.rows.find((r) => r.key === 'workflow'), undefined);
   assert.equal(summary.rows.find((r) => r.key === 'cu')?.value, '1.25 CU · 余 48.50 CU');
   assert.deepEqual(summary.primaryAction, { kind: 'gallery', label: '查看最近作品' });
-  assert.deepEqual(summary.secondaryAction, { kind: 'compute', label: '算力中心' });
+  assert.deepEqual(summary.secondaryAction, { kind: 'compute', label: '运行监控' });
 });
 
 test('allocation retry waiting shows retry count, live countdown, and jumps to job log', () => {
@@ -165,7 +165,7 @@ test('allocation retry waiting shows retry count, live countdown, and jumps to j
   assert.equal(summary.rows.find((r) => r.key === 'gpu')?.value, '已释放（0 消耗）');
   assert.equal(summary.rows.find((r) => r.key === 'batch')?.value, '进行中 0/4');
   assert.deepEqual(summary.primaryAction, { kind: 'job', jobId: 'job-1', label: '查看抢卡日志' });
-  assert.deepEqual(summary.secondaryAction, { kind: 'compute', label: '算力中心' });
+  assert.deepEqual(summary.secondaryAction, { kind: 'compute', label: '运行监控' });
 });
 
 test('running batch shows batch progress, GPU reported, and workflow title', () => {
@@ -632,7 +632,7 @@ test('single CPU model download instance is labeled as CPU rather than GPU and r
   assert.equal(summary.pillLabel, 'CPU 下载中');
   assert.match(summary.bannerText, /wan2\.safetensors/);
   assert.deepEqual(summary.primaryAction, { kind: 'models', label: '查看模型库' });
-  assert.deepEqual(summary.secondaryAction, { kind: 'compute', label: '算力中心' });
+  assert.deepEqual(summary.secondaryAction, { kind: 'compute', label: '运行监控' });
 });
 
 test('quarantined and cleanup_pending instances are surfaced as urgent warnings instead of 0-cost idle', () => {

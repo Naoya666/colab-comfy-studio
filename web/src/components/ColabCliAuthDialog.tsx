@@ -324,7 +324,7 @@ export function ColabCliAuthDialog({
 
             {driveBoundAlias && (
               <p className={styles.status} role="status">
-                已将 Drive 存储来源绑定至「{driveBoundAlias}」，现在可以直接前往算力页检查可用 GPU 或开始创作。
+                已将 Drive 存储来源绑定至「{driveBoundAlias}」，现在可以直接前往监控页检查可用 GPU 或开始创作。
               </p>
             )}
 

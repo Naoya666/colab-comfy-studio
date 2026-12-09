@@ -747,7 +747,7 @@ function buildRetryTrack(
       : { kind: 'job', jobId: job.id, label: '查看抢卡日志' },
     secondaryAction: isNative
       ? { kind: 'job', jobId: job.id, label: '查看抢卡日志' }
-      : { kind: 'compute', label: '算力中心' },
+      : { kind: 'compute', label: '运行监控' },
     needsCountdownTick: retry.phase === 'waiting' && Boolean(retry.next_retry_at),
     sortDeadline: retry.next_retry_at ?? undefined,
   };
@@ -846,7 +846,7 @@ function buildRecoveryPlanTrack(plan: RecoveryPlan, nowSec: number): GpuStatusTr
       : { kind: 'compute', label: '查看恢复计划' },
     secondaryAction: plan.active_job_id
       ? { kind: 'job', jobId: plan.active_job_id, label: '查看任务日志' }
-      : (plan.pool === 'native' ? { kind: 'compute', label: '算力中心' } : { kind: 'jobs', label: '查看任务队列' }),
+      : (plan.pool === 'native' ? { kind: 'compute', label: '运行监控' } : { kind: 'jobs', label: '查看任务记录' }),
     needsCountdownTick: (plan.state === 'scheduled' && Boolean(plan.next_retry_at)) || Boolean(plan.orig_idle_deadline_at),
     sortDeadline: toEpochSeconds(plan.next_retry_at) ?? undefined,
   };
@@ -941,7 +941,7 @@ function buildPendingJobTrack(
       : { kind: 'job', jobId: job.id, label: '查看任务日志' },
     secondaryAction: isNative
       ? { kind: 'job', jobId: job.id, label: '查看启动日志' }
-      : { kind: 'compute', label: '算力中心' },
+      : { kind: 'compute', label: '运行监控' },
     needsCountdownTick: false,
   };
 }
@@ -989,10 +989,10 @@ function buildInstanceTrack(
     const displaySpec = isCpu ? 'Colab CPU' : gpuFull;
     const statusText = isQuarantined ? '隔离待处理' : isCleanupPending ? '清理挂起' : '状态未知';
     const detailBanner = isQuarantined
-      ? `${displaySpec} 已进入隔离状态，物理运行时可能仍在消耗 Colab CU，请前往算力中心检查并手动释放或重新授权。`
+      ? `${displaySpec} 已进入隔离状态，物理运行时可能仍在消耗 Colab CU，请前往运行监控检查并手动释放或重新授权。`
       : isCleanupPending
         ? `${displaySpec} 正在等待清理确认，释放完成前仍可能消耗 Colab CU。`
-        : `${displaySpec} 远程状态暂未确认，请前往算力中心核对是否仍在计费。`;
+        : `${displaySpec} 远程状态暂未确认，请前往运行监控核对是否仍在计费。`;
     return {
       id: `inst:${id}`,
       kind: 'instance',
@@ -1013,8 +1013,8 @@ function buildInstanceTrack(
         { key: 'env', label: '运行环境', value: account ? `${displaySpec} · ${account}` : displaySpec, tone: isQuarantined ? 'danger' : 'warning' },
         ...timingRows,
       ],
-      primaryAction: { kind: 'compute', label: '前往算力中心处理' },
-      secondaryAction: { kind: 'jobs', label: '查看任务队列' },
+      primaryAction: { kind: 'compute', label: '前往运行监控处理' },
+      secondaryAction: { kind: 'jobs', label: '查看任务记录' },
       needsCountdownTick: hasTimedClock,
       sortDeadline: toEpochSeconds(idleDeadline) ?? undefined,
     };
@@ -1086,9 +1086,9 @@ function buildInstanceTrack(
       rows,
       primaryAction: inst.model_transfer
         ? { kind: 'models', label: '查看模型库' }
-        : { kind: 'compute', label: '算力中心' },
+        : { kind: 'compute', label: '运行监控' },
       secondaryAction: inst.model_transfer
-        ? { kind: 'compute', label: '算力中心' }
+        ? { kind: 'compute', label: '运行监控' }
         : undefined,
       needsCountdownTick: hasTimedClock,
       sortDeadline: toEpochSeconds(idleDeadline) ?? undefined,
@@ -1126,8 +1126,8 @@ function buildInstanceTrack(
         ? { kind: 'native', label: '打开原生 ComfyUI' }
         : { kind: 'compute', label: '查看转移进度' },
       secondaryAction: toPool === 'native'
-        ? { kind: 'compute', label: '算力中心' }
-        : { kind: 'jobs', label: '查看任务队列' },
+        ? { kind: 'compute', label: '运行监控' }
+        : { kind: 'jobs', label: '查看任务记录' },
       needsCountdownTick: hasIdleDeadline,
       sortDeadline: toEpochSeconds(idleDeadline) ?? undefined,
     };
@@ -1243,7 +1243,7 @@ function buildInstanceTrack(
       },
       rows,
       primaryAction: { kind: 'job', jobId: boundJob.id, label: '查看任务日志' },
-      secondaryAction: { kind: 'compute', label: '算力中心' },
+      secondaryAction: { kind: 'compute', label: '运行监控' },
       needsCountdownTick: hasIdleDeadline,
       sortDeadline: toEpochSeconds(idleDeadline) ?? undefined,
     };
@@ -1276,7 +1276,7 @@ function buildInstanceTrack(
       progress: { percent: null, indeterminate: true, active: true },
       rows,
       primaryAction: { kind: 'native', label: '打开原生 ComfyUI' },
-      secondaryAction: { kind: 'compute', label: '算力中心' },
+      secondaryAction: { kind: 'compute', label: '运行监控' },
       needsCountdownTick: hasIdleDeadline,
       sortDeadline: toEpochSeconds(idleDeadline) ?? undefined,
     };
@@ -1336,7 +1336,7 @@ function buildInstanceTrack(
       },
       rows,
       primaryAction: { kind: 'native', label: '打开原生 ComfyUI' },
-      secondaryAction: { kind: 'compute', label: '算力中心' },
+      secondaryAction: { kind: 'compute', label: '运行监控' },
       needsCountdownTick: hasTimedClock,
       sortDeadline: toEpochSeconds(idleDeadline) ?? undefined,
     };
@@ -1387,7 +1387,7 @@ function buildInstanceTrack(
       },
       rows,
       primaryAction: { kind: 'compute', label: '管理算力与释放' },
-      secondaryAction: { kind: 'jobs', label: '查看任务队列' },
+      secondaryAction: { kind: 'jobs', label: '查看任务记录' },
       needsCountdownTick: hasTimedClock,
       sortDeadline: toEpochSeconds(idleDeadline) ?? undefined,
     };
@@ -1417,7 +1417,7 @@ function buildInstanceTrack(
         ...timingRows,
       ],
       primaryAction: { kind: 'compute', label: '查看算力状态' },
-      secondaryAction: { kind: 'jobs', label: '查看任务队列' },
+      secondaryAction: { kind: 'jobs', label: '查看任务记录' },
       needsCountdownTick: hasTimedClock,
       sortDeadline: toEpochSeconds(idleDeadline) ?? undefined,
     };
@@ -1458,8 +1458,8 @@ function buildInstanceTrack(
     detailBanner,
     progress: { percent: barPercent, indeterminate: barIndeterminate, active: barPercent !== null || barIndeterminate },
     rows: genericRows,
-    primaryAction: { kind: 'compute', label: '算力中心' },
-    secondaryAction: { kind: 'jobs', label: '查看任务队列' },
+    primaryAction: { kind: 'compute', label: '运行监控' },
+    secondaryAction: { kind: 'jobs', label: '查看任务记录' },
     needsCountdownTick: hasTimedClock,
     sortDeadline: toEpochSeconds(idleDeadline) ?? undefined,
   };
@@ -1757,7 +1757,7 @@ export function buildGpuStatusSummary(input: GpuStatusInput): GpuStatusSummary {
       primaryAction: isNative
         ? { kind: 'native', label: '查看原生状态' }
         : { kind: 'job', jobId: retryingAny.id, label: '查看抢卡日志' },
-      secondaryAction: { kind: 'compute', label: '算力中心' },
+      secondaryAction: { kind: 'compute', label: '运行监控' },
       footerNote,
       needsCountdownTick: anyTrackNeedsTick || (retry.phase === 'waiting' && Boolean(retry.next_retry_at)),
     };
@@ -1788,7 +1788,7 @@ export function buildGpuStatusSummary(input: GpuStatusInput): GpuStatusSummary {
       tracks,
       onlineInstances,
       primaryAction: recoveryTrack.primaryAction,
-      secondaryAction: recoveryTrack.secondaryAction || { kind: 'compute', label: '算力中心' },
+      secondaryAction: recoveryTrack.secondaryAction || { kind: 'compute', label: '运行监控' },
       footerNote,
       needsCountdownTick: anyTrackNeedsTick || recoveryTrack.needsCountdownTick,
     };
@@ -1862,7 +1862,7 @@ export function buildGpuStatusSummary(input: GpuStatusInput): GpuStatusSummary {
       tracks,
       onlineInstances,
       primaryAction: { kind: 'job', jobId: leadJob.id, label: '查看任务日志' },
-      secondaryAction: { kind: 'compute', label: '算力中心' },
+      secondaryAction: { kind: 'compute', label: '运行监控' },
       footerNote,
       needsCountdownTick: anyTrackNeedsTick || hasRetainedElsewhere,
     };
@@ -1895,8 +1895,8 @@ export function buildGpuStatusSummary(input: GpuStatusInput): GpuStatusSummary {
         ? { kind: 'native', label: '打开原生 ComfyUI' }
         : { kind: 'compute', label: '查看转移进度' },
       secondaryAction: toPool === 'native'
-        ? { kind: 'compute', label: '算力中心' }
-        : { kind: 'jobs', label: '查看任务队列' },
+        ? { kind: 'compute', label: '运行监控' }
+        : { kind: 'jobs', label: '查看任务记录' },
       footerNote,
       needsCountdownTick: anyTrackNeedsTick,
     };
@@ -1946,7 +1946,7 @@ export function buildGpuStatusSummary(input: GpuStatusInput): GpuStatusSummary {
       primaryAction: { kind: 'native', label: '打开原生 ComfyUI' },
       secondaryAction: activeNativeJob
         ? { kind: 'job', jobId: activeNativeJob.id, label: '查看启动日志' }
-        : { kind: 'compute', label: '算力中心' },
+        : { kind: 'compute', label: '运行监控' },
       footerNote,
       needsCountdownTick: anyTrackNeedsTick,
     };
@@ -1978,7 +1978,7 @@ export function buildGpuStatusSummary(input: GpuStatusInput): GpuStatusSummary {
       tracks,
       onlineInstances,
       primaryAction: { kind: 'job', jobId: otherSystemJob.id, label: '查看任务日志' },
-      secondaryAction: { kind: 'compute', label: '算力中心' },
+      secondaryAction: { kind: 'compute', label: '运行监控' },
       footerNote,
       needsCountdownTick: anyTrackNeedsTick,
     };
@@ -1999,8 +1999,8 @@ export function buildGpuStatusSummary(input: GpuStatusInput): GpuStatusSummary {
       globalRows: [],
       tracks: [],
       onlineInstances: [],
-      primaryAction: { kind: 'jobs', label: '查看任务队列' },
-      secondaryAction: { kind: 'compute', label: '算力中心' },
+      primaryAction: { kind: 'jobs', label: '查看任务记录' },
+      secondaryAction: { kind: 'compute', label: '运行监控' },
       footerNote,
       needsCountdownTick: false,
     };
@@ -2040,8 +2040,8 @@ export function buildGpuStatusSummary(input: GpuStatusInput): GpuStatusSummary {
         globalRows,
         tracks,
         onlineInstances,
-        primaryAction: { kind: 'compute', label: '前往算力中心处理' },
-        secondaryAction: { kind: 'jobs', label: '查看任务队列' },
+        primaryAction: { kind: 'compute', label: '前往运行监控处理' },
+        secondaryAction: { kind: 'jobs', label: '查看任务记录' },
         footerNote,
         needsCountdownTick: anyTrackNeedsTick,
       };
@@ -2083,7 +2083,7 @@ export function buildGpuStatusSummary(input: GpuStatusInput): GpuStatusSummary {
         tracks,
         onlineInstances,
         primaryAction: { kind: 'native', label: '打开原生 ComfyUI' },
-        secondaryAction: { kind: 'compute', label: '算力中心' },
+        secondaryAction: { kind: 'compute', label: '运行监控' },
         footerNote,
         needsCountdownTick: anyTrackNeedsTick || Boolean(nativeOnline.idle_deadline_at || nativeOnline.retained_until || nativeOnline.hard_deadline_at || nativeOnline.vm_allocated_at),
       };
@@ -2122,7 +2122,7 @@ export function buildGpuStatusSummary(input: GpuStatusInput): GpuStatusSummary {
         onlineInstances,
         primaryAction: { kind: 'compute', label: '管理算力与释放' },
         secondaryAction: latestCreationJob
-          ? { kind: 'jobs', label: '查看任务队列' }
+          ? { kind: 'jobs', label: '查看任务记录' }
           : { kind: 'gallery', label: '查看作品' },
         footerNote,
         needsCountdownTick: anyTrackNeedsTick || Boolean(retainedGpu.idle_deadline_at || retainedGpu.retained_until || retainedGpu.hard_deadline_at || retainedGpu.vm_allocated_at),
@@ -2172,10 +2172,10 @@ export function buildGpuStatusSummary(input: GpuStatusInput): GpuStatusSummary {
         onlineInstances,
         primaryAction: leadCpu.model_transfer
           ? { kind: 'models', label: '查看模型库' }
-          : { kind: 'compute', label: '算力中心' },
+          : { kind: 'compute', label: '运行监控' },
         secondaryAction: leadCpu.model_transfer
-          ? { kind: 'compute', label: '算力中心' }
-          : { kind: 'jobs', label: '查看任务队列' },
+          ? { kind: 'compute', label: '运行监控' }
+          : { kind: 'jobs', label: '查看任务记录' },
         footerNote,
         needsCountdownTick: anyTrackNeedsTick,
       };
@@ -2199,7 +2199,7 @@ export function buildGpuStatusSummary(input: GpuStatusInput): GpuStatusSummary {
         tracks,
         onlineInstances,
         primaryAction: { kind: 'compute', label: '查看算力状态' },
-        secondaryAction: { kind: 'jobs', label: '查看任务队列' },
+        secondaryAction: { kind: 'jobs', label: '查看任务记录' },
         footerNote,
         needsCountdownTick: anyTrackNeedsTick,
       };
@@ -2233,8 +2233,8 @@ export function buildGpuStatusSummary(input: GpuStatusInput): GpuStatusSummary {
       globalRows,
       tracks,
       onlineInstances,
-      primaryAction: { kind: 'compute', label: '算力中心' },
-      secondaryAction: { kind: 'jobs', label: '查看任务队列' },
+      primaryAction: { kind: 'compute', label: '运行监控' },
+      secondaryAction: { kind: 'jobs', label: '查看任务记录' },
       footerNote,
       needsCountdownTick: anyTrackNeedsTick,
     };
@@ -2245,7 +2245,7 @@ export function buildGpuStatusSummary(input: GpuStatusInput): GpuStatusSummary {
   if (guardStatus === 'hard_balance_floor' || guardStatus === 'soft_daily_limit') {
     const isHard = guardStatus === 'hard_balance_floor';
     const bannerText = (isHard ? usage?.guard?.message : (usage?.guard?.daily_message || usage?.guard?.message))
-      || (isHard ? '账号 CU 余额已低于下限熔断阈值，已阻止新分配。' : '今日 CU 消耗已达到上限，请前往算力页检查或调整预算。');
+      || (isHard ? '账号 CU 余额已低于下限熔断阈值，已阻止新分配。' : '今日 CU 消耗已达到上限，请前往监控页检查或调整预算。');
     return {
       phase: 'guard_tripped',
       tone: isHard ? 'danger' : 'warning',
@@ -2259,8 +2259,8 @@ export function buildGpuStatusSummary(input: GpuStatusInput): GpuStatusSummary {
       globalRows,
       tracks: [],
       onlineInstances: [],
-      primaryAction: { kind: 'compute', label: '前往算力检查' },
-      secondaryAction: { kind: 'jobs', label: '查看任务队列' },
+      primaryAction: { kind: 'compute', label: '前往保护检查' },
+      secondaryAction: { kind: 'jobs', label: '查看任务记录' },
       footerNote,
       needsCountdownTick: false,
     };
@@ -2283,8 +2283,8 @@ export function buildGpuStatusSummary(input: GpuStatusInput): GpuStatusSummary {
     onlineInstances: [],
     primaryAction: latestHasOutput
       ? { kind: 'gallery', label: '查看最近作品' }
-      : { kind: 'jobs', label: '查看任务队列' },
-    secondaryAction: { kind: 'compute', label: '算力中心' },
+      : { kind: 'jobs', label: '查看任务记录' },
+    secondaryAction: { kind: 'compute', label: '运行监控' },
     footerNote,
     needsCountdownTick: false,
   };

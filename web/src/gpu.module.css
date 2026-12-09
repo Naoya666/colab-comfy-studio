@@ -21,6 +21,7 @@
 
 .pageTitle { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
 .pageTitle h2, .pageHead h2, .subHead h2 { display: flex; align-items: center; gap: 8px; font-size: 1.15rem; font-weight: 650; }
+.pageTitle h3 { display: flex; align-items: center; gap: 7px; margin: 0; font-size: 1rem; font-weight: 650; }
 .pageTitle h2 .pill { margin-left: 4px; font-weight: 400; }
 .pageHead { display: grid; gap: 4px; }
 .subHead { display: flex; align-items: center; gap: 8px; }
@@ -3549,7 +3550,7 @@
 }
 .computeSubBar {
   width: 100%;
-  max-width: 540px;
+  max-width: 640px;
   min-width: 0;
 }
 .computeSubBar .segmented button {
@@ -3610,11 +3611,16 @@
   }
   .computeSubBar .segmented button {
     padding: 6px 4px;
-    gap: 4px;
-    font-size: 0.8rem;
+    gap: 3px;
+    font-size: 0.78rem;
   }
   .computeSubBar .segmented button svg {
     flex: none;
+  }
+}
+@media (max-width: 480px) {
+  .computeSubBar .segmented button svg {
+    display: none;
   }
 }
 

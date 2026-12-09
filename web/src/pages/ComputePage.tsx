@@ -1,7 +1,7 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useState, type ReactNode } from 'react';
 import {
+  Activity,
   BarChart3,
-  Cpu,
   HardDrive,
   Info,
   RefreshCw,
@@ -10,6 +10,7 @@ import {
   Shield,
   Square,
   X,
+  Zap,
 } from 'lucide-react';
 import { apiMessage, queryCcuBalance, type ComputeSpec, type GpuSettings, type GpuUsage } from '../lib/gpu-api';
 import type { ComputeSubTab } from '../lib/route-state';
@@ -114,6 +115,8 @@ export function ComputePage({
   specs = [],
   specsNote = '',
   error = '',
+  activeJobsCount = 0,
+  tasksSlot,
 }: {
   settings: GpuSettings | null;
   usage: GpuUsage | null;
@@ -133,6 +136,8 @@ export function ComputePage({
   specs?: ComputeSpec[];
   specsNote?: string;
   error?: string;
+  activeJobsCount?: number;
+  tasksSlot?: ReactNode;
 }) {
   const [localSubTab, setLocalSubTab] = useState<ComputeSubTab>(subTab);
   const activeSubTab = onSubTabChange ? subTab : localSubTab;
@@ -205,7 +210,7 @@ export function ComputePage({
     <div className={`${styles.stack} ${styles.computePage}`}>
       <div className={styles.computeHeader}>
         <div className={styles.computeTitleRow}>
-          <h2><Cpu size={20} strokeWidth={1.6} aria-hidden />算力</h2>
+          <h2><Activity size={20} strokeWidth={1.6} aria-hidden />监控</h2>
           <span className={`pill ${realEnabled ? 'solid' : ''}`}>{realEnabled ? '真实 GPU' : '模拟模式'}</span>
         </div>
         <div className={styles.computeQuickActions}>
@@ -230,7 +235,7 @@ export function ComputePage({
         </div>
       </div>
 
-      <section className={styles.computeKpiStrip} aria-label="算力核心摘要">
+      <section className={styles.computeKpiStrip} aria-label="监控核心摘要">
         <div className={styles.computeKpiCell} data-tone={onlineCount > 0 ? 'active' : undefined}>
           <span className={styles.computeKpiLabel}>在线机器</span>
           <strong className={styles.computeKpiValue}>
@@ -319,7 +324,7 @@ export function ComputePage({
 
       <div className={styles.computeSubBar}>
         <Segmented<ComputeSubTab>
-          ariaLabel="算力分类"
+          ariaLabel="监控分类"
           value={activeSubTab}
           onChange={selectSubTab}
           options={[
@@ -336,11 +341,23 @@ export function ComputePage({
               ),
             },
             {
+              value: 'tasks',
+              icon: <Zap size={15} strokeWidth={1.7} aria-hidden />,
+              label: (
+                <span className={styles.computeTabLabel}>
+                  <span>任务</span>
+                  {activeJobsCount > 0 && (
+                    <span className={styles.computeTabBadge}>{activeJobsCount}</span>
+                  )}
+                </span>
+              ),
+            },
+            {
               value: 'billing',
               icon: <BarChart3 size={15} strokeWidth={1.7} aria-hidden />,
               label: (
                 <span className={styles.computeTabLabel}>
-                  <span>用量与账单</span>
+                  <span>用量账单</span>
                   {failedBalanceCount > 0 && (
                     <span className={styles.computeTabDot} data-tone="danger" aria-label="有账号查询失败" />
                   )}
@@ -352,7 +369,7 @@ export function ComputePage({
               icon: <Shield size={15} strokeWidth={1.7} aria-hidden />,
               label: (
                 <span className={styles.computeTabLabel}>
-                  <span>保护与费率</span>
+                  <span>保护费率</span>
                   {hasGuardAlert && (
                     <span
                       className={styles.computeTabDot}
@@ -407,6 +424,16 @@ export function ComputePage({
             onOpenNative={onOpenNative}
             onRefresh={onRefreshInstances}
           />
+        </div>
+      )}
+
+      {(visitedTabs.has('tasks') || activeSubTab === 'tasks') && (
+        <div
+          className={styles.stack}
+          hidden={activeSubTab !== 'tasks'}
+          style={activeSubTab === 'tasks' ? undefined : { display: 'none' }}
+        >
+          {tasksSlot}
         </div>
       )}
 

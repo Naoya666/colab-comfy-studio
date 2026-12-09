@@ -33,6 +33,7 @@ export type JobClearRequest = { scope?: 'all_terminal' | 'failed_cancelled' | 'm
 
 export function TasksPanel({
   jobs,
+  embedded = false,
   showSystemJobs = false,
   onShowSystemJobsChange,
   workflows = [],
@@ -49,6 +50,7 @@ export function TasksPanel({
   selectedId,
 }: {
   jobs: GpuJob[];
+  embedded?: boolean;
   showSystemJobs?: boolean;
   onShowSystemJobsChange?: (show: boolean) => void;
   workflows?: GpuWorkflow[];
@@ -625,7 +627,11 @@ export function TasksPanel({
   return (
     <div className={styles.stack}>
       <div className={styles.pageTitle}>
-        <h2><Zap size={20} strokeWidth={1.6} aria-hidden />任务队列</h2>
+        {embedded ? (
+          <h3><Zap size={17} strokeWidth={1.7} aria-hidden />任务记录</h3>
+        ) : (
+          <h2><Zap size={20} strokeWidth={1.6} aria-hidden />任务记录</h2>
+        )}
         <div className={styles.titleActions}>
           {onClearHistory && counts.terminal > 0 && (
             <button
@@ -1010,8 +1016,12 @@ export function TasksPanel({
         </div>
       ) : (
         <div className="empty">
-          <strong>还没有任务</strong>
-          <span>在「创作」里点「立即生成」，任务会出现在这里。</span>
+          <strong>还没有任务记录</strong>
+          <span>
+            {jobKind === 'reverse'
+              ? '在图片预览或「创作」页发起反推后，记录会显示在这里。'
+              : '图片反推、AI 提示词助手及系统运维任务记录会显示在这里。'}
+          </span>
         </div>
       )}
 

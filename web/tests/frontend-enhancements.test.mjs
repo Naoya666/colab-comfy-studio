@@ -210,7 +210,7 @@ test('SettingsPage removes duplicate CU usage/guard cards, uses full-width appea
   assert.match(settings, /className=\{styles\.workspaceWide\}[\s\S]*title="Google 账号"/);
   assert.match(accounts, /styles\.accountGrid/);
   assert.match(v020Css, /\.accountGrid[\s\S]*repeat\(2,\s*minmax\(0,\s*1fr\)\)/);
-  assert.match(app, /onOpenCompute=\{\(\) => \{\s*setComputeSubTab\('instances'\);\s*navigate\('算力'\)/);
+  assert.match(app, /onOpenCompute=\{\(\) => \{\s*setComputeSubTab\('instances'\);\s*navigate\('监控'\)/);
 });
 
 test('Native Gallery is sole gallery source and GalleryViewer supports native workflow covers and metadata', () => {

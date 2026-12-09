@@ -5,7 +5,7 @@ import type { GpuStatusActionTarget } from './lib/gpu-status-summary';
 import type { JobClearRequest } from './pages/JobsPage';
 import { useGalleryState, type PendingNativePageTurn } from './hooks/useGalleryState';
 import {
-  Sparkles, Zap, Image as ImageIcon, Cpu, Settings as SettingsIcon,
+  Activity, Sparkles, Image as ImageIcon, Settings as SettingsIcon,
   Triangle, Boxes, Workflow, Layers,
 } from 'lucide-react';
 import {
@@ -67,15 +67,14 @@ const JobDetailInspector = lazy(() => import('./components/JobDetailInspector').
 const GalleryViewer = lazy(() => import('./components/GalleryViewer').then((m) => ({ default: m.GalleryViewer })));
 const NativeGalleryPanel = lazy(() => import('./components/NativeGalleryPanel').then((m) => ({ default: m.NativeGalleryPanel })));
 
-const mobileTabs: MainTab[] = ['创作', '原生 ComfyUI', '资产', '作品', '任务', '算力'];
-const desktopTabs: MainTab[] = ['创作', '原生 ComfyUI', '资产', '作品', '任务', '算力', '设置'];
+const mobileTabs: MainTab[] = ['创作', '原生 ComfyUI', '资产', '作品', '监控'];
+const desktopTabs: MainTab[] = ['创作', '原生 ComfyUI', '资产', '作品', '监控', '设置'];
 const tabIcons: Record<MainTab, typeof Sparkles> = {
   创作: Sparkles,
   '原生 ComfyUI': Workflow,
   资产: Layers,
   作品: ImageIcon,
-  任务: Zap,
-  算力: Cpu,
+  监控: Activity,
   设置: SettingsIcon,
 };
 const mobileLabels: Partial<Record<MainTab, string>> = { '原生 ComfyUI': '原生' };
@@ -243,7 +242,7 @@ export default function App() {
       assetsSubTab,
       computeSubTab,
       settingsSection,
-      jobId: tab === '任务' ? detailId : '',
+      jobId: tab === '监控' && computeSubTab === 'tasks' ? detailId : '',
       assetId: activeGalleryAssetId,
       galleryPage: tab === '作品' ? galleryPage : 1,
     });
@@ -359,14 +358,14 @@ export default function App() {
     try { await refreshUsage(signal); } catch { /* Retry on the next refresh. */ }
   }, {
     enabled: loggedIn,
-    active: tab === '算力' || tab === '设置' || tab === '原生 ComfyUI' || hasActiveInstances,
+    active: tab === '监控' || tab === '设置' || tab === '原生 ComfyUI' || hasActiveInstances,
     activeMs: 10000,
     idleMs: 25000,
   });
 
   useSmartPoll(refreshResources, {
     enabled: loggedIn,
-    active: hasActiveInstances || hasAnyActiveJob || hasActiveRecoveryPlans || tab === '算力',
+    active: hasActiveInstances || hasAnyActiveJob || hasActiveRecoveryPlans || tab === '监控',
     activeMs: 5000,
     idleMs: 25000,
   });
@@ -391,10 +390,16 @@ export default function App() {
 
   useSmartPoll(refreshJobs, {
     enabled: loggedIn,
-    active: hasAnyActiveJob || tab === '任务',
+    active: hasAnyActiveJob || (tab === '监控' && computeSubTab === 'tasks'),
     activeMs: 4000,
     idleMs: 20000,
   });
+
+  useEffect(() => {
+    if (tab !== '监控' || computeSubTab !== 'tasks') {
+      setDetailId('');
+    }
+  }, [tab, computeSubTab]);
 
   useEffect(() => {
     if (!detailId || !loggedIn) {
@@ -483,7 +488,7 @@ export default function App() {
     const id = instanceIdOf(instance);
     if (!id) return;
     setComputeSubTab('instances');
-    setTab('算力');
+    setTab('监控');
   }
 
   async function retainJob(job: GpuJob) {
@@ -513,10 +518,10 @@ export default function App() {
   }
 
   const keyStateRef = useRef({
-    gs, detailId, tab, confirm, showGpuStatus,
+    gs, detailId, tab, computeSubTab, confirm, showGpuStatus,
   });
   keyStateRef.current = {
-    gs, detailId, tab, confirm, showGpuStatus,
+    gs, detailId, tab, computeSubTab, confirm, showGpuStatus,
   };
 
   useEffect(() => {
@@ -531,7 +536,7 @@ export default function App() {
         else if (state.confirm) setConfirm(null);
         else if (state.showGpuStatus) setShowGpuStatus(false);
         else if (state.gs.activeViewerItem) state.gs.closeViewers();
-        else if (state.detailId && state.tab === '任务') setDetailId('');
+        else if (state.detailId && state.tab === '监控' && state.computeSubTab === 'tasks') setDetailId('');
       } else if (!typing && state.gs.activeViewerItem && !state.confirm && !state.gs.confirmDeleteNative && !state.showGpuStatus) {
         if (e.key === 'ArrowLeft') { e.preventDefault(); state.gs.stepActiveViewer(-1); }
         else if (e.key === 'ArrowRight') { e.preventDefault(); state.gs.stepActiveViewer(1); }
@@ -544,7 +549,7 @@ export default function App() {
   useBodyScrollLock(Boolean(
     loggedIn && (
       confirm
-      || (detailId && tab === '任务' && !desktop)
+      || (detailId && tab === '监控' && computeSubTab === 'tasks' && !desktop)
       || (gs.activeViewerItem && !gs.inlineViewer)
     ),
   ));
@@ -581,7 +586,7 @@ export default function App() {
 
   function inspectJob(id: string) {
     setDetailError('');
-    if (id === detailId && tab === '任务') setDetailRefresh((value) => value + 1);
+    if (id === detailId && tab === '监控' && computeSubTab === 'tasks') setDetailRefresh((value) => value + 1);
     setDetailId(id);
   }
 
@@ -616,12 +621,13 @@ export default function App() {
       return;
     }
     if (actionTarget.kind === 'compute') {
-      setComputeSubTab(actionTarget.label === '前往算力检查' ? 'guard' : 'instances');
-      navigate('算力');
+      setComputeSubTab(actionTarget.label === '前往保护检查' || actionTarget.label === '前往算力检查' ? 'guard' : 'instances');
+      navigate('监控');
     } else if (actionTarget.kind === 'native') {
       navigate('原生 ComfyUI');
     } else if (actionTarget.kind === 'jobs') {
-      navigate('任务');
+      setComputeSubTab('tasks');
+      navigate('监控');
     } else if (actionTarget.kind === 'gallery') {
       navigate('作品');
     } else if (actionTarget.kind === 'models') {
@@ -636,7 +642,8 @@ export default function App() {
     if (target && isSystemJob(target)) {
       setShowSystemJobs(true);
     }
-    setTab('任务');
+    setComputeSubTab('tasks');
+    setTab('监控');
     inspectJob(jobId);
     window.scrollTo(0, 0);
   }
@@ -796,7 +803,7 @@ export default function App() {
             >
               <Icon size={20} strokeWidth={1.6} aria-hidden />
               <span>{desktop ? item : (mobileLabels[item] || item)}</span>
-              {item === '任务' && activeJobsCount > 0 && <span className="tabBadge">{activeJobsCount}</span>}
+              {item === '监控' && activeJobsCount > 0 && <span className="tabBadge">{activeJobsCount}</span>}
             </button>
           );
         })}
@@ -842,7 +849,7 @@ export default function App() {
               instances={instances}
               desktop={desktop}
               onOpenSettings={() => { setSettingsSection('accounts'); navigate('设置'); }}
-              onOpenCompute={() => { setComputeSubTab('instances'); navigate('算力'); }}
+              onOpenCompute={() => { setComputeSubTab('instances'); navigate('监控'); }}
             />
           )}
 
@@ -936,46 +943,7 @@ export default function App() {
             </div>
           )}
 
-          {tab === '任务' && (
-            <div className={styles.detailWorkspace}>
-              <TasksPanel
-                jobs={jobs}
-                showSystemJobs={showSystemJobs}
-                onShowSystemJobsChange={setShowSystemJobs}
-                workflows={[]}
-                error={jobError}
-                refreshing={refreshingJobs}
-                clearingHistory={loading === 'clear-jobs'}
-                onRefresh={() => void refreshJobs()}
-                onCancel={(id) => void action('cancel', async () => { await cancelGpuJob(id); await refreshJobs(); })}
-                onDetail={(job) => inspectJob(job.id)}
-                selectedId={detailId}
-                onRetain={(job) => void retainJob(job)}
-                onClearHistory={clearJobs}
-                onInstance={(job) => {
-                  const instance = instances.find((item) => instanceIdOf(item) === String(job.instance_id || ''));
-                  if (instance) {
-                    setComputeSubTab('instances');
-                    setTab('算力');
-                  }
-                }}
-              />
-              {desktop && (
-                <section className={`${styles.card} ${styles.inspector}`} aria-label="任务详情">
-                  <JobDetailInspector
-                    detailId={detailId}
-                    detailError={detailError}
-                    inspectedJob={inspectedJob}
-                    workflows={[]}
-                    onApplyReverse={(job) => { setReverseLaunch(null); setReverseReview(job); navigate('创作'); }}
-                    onClose={() => setDetailId('')}
-                  />
-                </section>
-              )}
-            </div>
-          )}
-
-          {tab === '算力' && (
+          {tab === '监控' && (
             <ComputePage
               settings={settings}
               usage={usage}
@@ -998,6 +966,46 @@ export default function App() {
               specs={specs}
               specsNote={specsNote}
               error={error}
+              activeJobsCount={activeJobsCount}
+              tasksSlot={(
+                <div className={styles.detailWorkspace}>
+                  <TasksPanel
+                    embedded
+                    jobs={jobs}
+                    showSystemJobs={showSystemJobs}
+                    onShowSystemJobsChange={setShowSystemJobs}
+                    workflows={[]}
+                    error={jobError}
+                    refreshing={refreshingJobs}
+                    clearingHistory={loading === 'clear-jobs'}
+                    onRefresh={() => void refreshJobs()}
+                    onCancel={(id) => void action('cancel', async () => { await cancelGpuJob(id); await refreshJobs(); })}
+                    onDetail={(job) => inspectJob(job.id)}
+                    selectedId={detailId}
+                    onRetain={(job) => void retainJob(job)}
+                    onClearHistory={clearJobs}
+                    onInstance={(job) => {
+                      const instance = instances.find((item) => instanceIdOf(item) === String(job.instance_id || ''));
+                      if (instance) {
+                        setComputeSubTab('instances');
+                        setTab('监控');
+                      }
+                    }}
+                  />
+                  {desktop && (
+                    <section className={`${styles.card} ${styles.inspector}`} aria-label="任务详情">
+                      <JobDetailInspector
+                        detailId={detailId}
+                        detailError={detailError}
+                        inspectedJob={inspectedJob}
+                        workflows={[]}
+                        onApplyReverse={(job) => { setReverseLaunch(null); setReverseReview(job); navigate('创作'); }}
+                        onClose={() => setDetailId('')}
+                      />
+                    </section>
+                  )}
+                </div>
+              )}
             />
           )}
 
@@ -1071,7 +1079,7 @@ export default function App() {
         }}
       />
 
-      {detailId && tab === '任务' && !desktop && (
+      {detailId && tab === '监控' && computeSubTab === 'tasks' && !desktop && (
         <div className={styles.dialogBackdrop} role="presentation" onClick={() => setDetailId('')}>
           <section className={styles.dialog} role="dialog" aria-modal="true" aria-label="任务详情" onClick={(event) => event.stopPropagation()}>
             <Suspense fallback={<p className="muted small" role="status">正在加载详情…</p>}>

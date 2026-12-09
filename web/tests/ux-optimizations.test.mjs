@@ -110,10 +110,11 @@ test('hash route parse and format preserve tab, sub-tab, settings section, and s
     { tab: '作品', assetsSubTab: 'workflows', computeSubTab: 'instances', settingsSection: 'accounts', jobId: '', assetId: 'asset-9', galleryPage: 1 },
     { tab: '作品', assetsSubTab: 'workflows', computeSubTab: 'instances', settingsSection: 'accounts', jobId: '', assetId: '', galleryPage: 3 },
     { tab: '作品', assetsSubTab: 'workflows', computeSubTab: 'instances', settingsSection: 'accounts', jobId: '', assetId: 'asset-9', galleryPage: 4 },
-    { tab: '任务', assetsSubTab: 'workflows', computeSubTab: 'instances', settingsSection: 'accounts', jobId: 'job-42', assetId: '', galleryPage: 1 },
-    { tab: '算力', assetsSubTab: 'workflows', computeSubTab: 'instances', settingsSection: 'accounts', jobId: '', assetId: '', galleryPage: 1 },
-    { tab: '算力', assetsSubTab: 'workflows', computeSubTab: 'billing', settingsSection: 'accounts', jobId: '', assetId: '', galleryPage: 1 },
-    { tab: '算力', assetsSubTab: 'workflows', computeSubTab: 'guard', settingsSection: 'accounts', jobId: '', assetId: '', galleryPage: 1 },
+    { tab: '监控', assetsSubTab: 'workflows', computeSubTab: 'instances', settingsSection: 'accounts', jobId: '', assetId: '', galleryPage: 1 },
+    { tab: '监控', assetsSubTab: 'workflows', computeSubTab: 'tasks', settingsSection: 'accounts', jobId: '', assetId: '', galleryPage: 1 },
+    { tab: '监控', assetsSubTab: 'workflows', computeSubTab: 'tasks', settingsSection: 'accounts', jobId: 'job-42', assetId: '', galleryPage: 1 },
+    { tab: '监控', assetsSubTab: 'workflows', computeSubTab: 'billing', settingsSection: 'accounts', jobId: '', assetId: '', galleryPage: 1 },
+    { tab: '监控', assetsSubTab: 'workflows', computeSubTab: 'guard', settingsSection: 'accounts', jobId: '', assetId: '', galleryPage: 1 },
     { tab: '设置', assetsSubTab: 'workflows', computeSubTab: 'instances', settingsSection: 'accounts', jobId: '', assetId: '', galleryPage: 1 },
     { tab: '设置', assetsSubTab: 'workflows', computeSubTab: 'instances', settingsSection: 'compute', jobId: '', assetId: '', galleryPage: 1 },
     { tab: '设置', assetsSubTab: 'workflows', computeSubTab: 'instances', settingsSection: 'integrations', jobId: '', assetId: '', galleryPage: 1 },
@@ -150,22 +151,39 @@ test('hash route parse and format preserve tab, sub-tab, settings section, and s
   assert.equal(parseHashRoute('#/assets/models').assetsSubTab, 'models');
   assert.equal(parseHashRoute('#/prompts').tab, '创作');
   assert.equal(parseHashRoute('#/reverse').tab, '创作');
-  assert.equal(parseHashRoute('#/jobs').tab, '任务');
+  assert.equal(parseHashRoute('#/jobs').tab, '监控');
+  assert.equal(parseHashRoute('#/jobs').computeSubTab, 'tasks');
+  assert.equal(parseHashRoute('#/jobs?job=job-7').jobId, 'job-7');
+  assert.equal(parseHashRoute('#/tasks').tab, '监控');
+  assert.equal(parseHashRoute('#/tasks').computeSubTab, 'tasks');
+  assert.equal(parseHashRoute('#/tasks?job=job-8').jobId, 'job-8');
 
+  assert.equal(parseHashRoute('#/compute').tab, '监控');
   assert.equal(parseHashRoute('#/compute/instances').computeSubTab, 'instances');
   assert.equal(parseHashRoute('#/compute?sub=billing').computeSubTab, 'billing');
   assert.equal(parseHashRoute('#/compute/unknown').computeSubTab, 'instances');
+  assert.equal(parseHashRoute('#/monitor/tasks?job=job-9').jobId, 'job-9');
+  assert.equal(parseHashRoute('#/monitor?job=job-10').computeSubTab, 'tasks');
+  assert.equal(parseHashRoute('#/monitor?job=job-10').jobId, 'job-10');
   assert.equal(
-    formatHashRoute({ tab: '算力', assetsSubTab: 'workflows', computeSubTab: 'instances', settingsSection: 'accounts', jobId: '', assetId: '' }),
-    '#/compute',
+    formatHashRoute({ tab: '监控', assetsSubTab: 'workflows', computeSubTab: 'instances', settingsSection: 'accounts', jobId: '', assetId: '' }),
+    '#/monitor',
   );
   assert.equal(
-    formatHashRoute({ tab: '算力', assetsSubTab: 'workflows', computeSubTab: 'billing', settingsSection: 'accounts', jobId: '', assetId: '' }),
-    '#/compute/billing',
+    formatHashRoute({ tab: '监控', assetsSubTab: 'workflows', computeSubTab: 'tasks', settingsSection: 'accounts', jobId: '', assetId: '' }),
+    '#/monitor/tasks',
   );
   assert.equal(
-    formatHashRoute({ tab: '算力', assetsSubTab: 'workflows', computeSubTab: 'guard', settingsSection: 'accounts', jobId: '', assetId: '' }),
-    '#/compute/guard',
+    formatHashRoute({ tab: '监控', assetsSubTab: 'workflows', computeSubTab: 'tasks', settingsSection: 'accounts', jobId: 'job-42', assetId: '' }),
+    '#/monitor/tasks?job=job-42',
+  );
+  assert.equal(
+    formatHashRoute({ tab: '监控', assetsSubTab: 'workflows', computeSubTab: 'billing', settingsSection: 'accounts', jobId: '', assetId: '' }),
+    '#/monitor/billing',
+  );
+  assert.equal(
+    formatHashRoute({ tab: '监控', assetsSubTab: 'workflows', computeSubTab: 'guard', settingsSection: 'accounts', jobId: '', assetId: '' }),
+    '#/monitor/guard',
   );
   assert.equal(parseHashRoute('#/settings/accounts').settingsSection, 'accounts');
   assert.equal(parseHashRoute('#/settings?section=storage').settingsSection, 'storage');

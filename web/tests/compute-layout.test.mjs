@@ -7,16 +7,16 @@ import { join } from 'node:path';
 const webRoot = fileURLToPath(new URL('..', import.meta.url));
 const read = (rel) => readFileSync(join(webRoot, rel), 'utf8');
 
-test('ComputePage uses compact KPI strip, 3 lazy-mounted sub-tabs, and puts telemetry above InstanceCenter', () => {
+test('ComputePage uses compact KPI strip, 4 lazy-mounted sub-tabs (with tasks), and puts telemetry above InstanceCenter', () => {
   const compute = read('src/pages/ComputePage.tsx');
   const app = read('src/App.tsx');
   const gpuCss = read('src/gpu.module.css');
 
-  assert.match(compute, /aria-label="算力核心摘要"/);
-  assert.match(compute, /ariaLabel="算力分类"/);
+  assert.match(compute, /aria-label="监控核心摘要"/);
+  assert.match(compute, /ariaLabel="监控分类"/);
   assert.match(compute, /visitedTabs/);
 
-  for (const subTab of ['instances', 'billing', 'guard']) {
+  for (const subTab of ['instances', 'tasks', 'billing', 'guard']) {
     assert.match(compute, new RegExp(`value:\\s*'${subTab}'`));
     assert.match(compute, new RegExp(`activeSubTab === '${subTab}'`));
   }
@@ -29,6 +29,8 @@ test('ComputePage uses compact KPI strip, 3 lazy-mounted sub-tabs, and puts tele
   assert.match(app, /onSubTabChange=\{setComputeSubTab\}/);
   assert.match(app, /setComputeSubTab\([^)]*'guard'/);
   assert.match(app, /setComputeSubTab\('instances'\)/);
+  assert.match(app, /setComputeSubTab\('tasks'\)/);
+  assert.match(app, /tasksSlot=/);
 
   assert.match(gpuCss, /\.computeKpiStrip\s*\{[\s\S]*repeat\(3,\s*minmax\(0,\s*1fr\)\)/);
   assert.match(gpuCss, /\.computeSubBar\s*\{/);

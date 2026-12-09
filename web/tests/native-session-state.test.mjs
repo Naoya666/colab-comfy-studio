@@ -131,5 +131,5 @@ test('NativeComfyPage renders degraded warning banner and recheck action without
   assert.match(src, /deriveNativeSessionViewState/);
   assert.match(src, /原生实例仍在运行，但连接通道异常/);
   assert.match(src, /重新检测连接/);
-  assert.match(src, /前往算力中心/);
+  assert.match(src, /前往运行监控/);
 });

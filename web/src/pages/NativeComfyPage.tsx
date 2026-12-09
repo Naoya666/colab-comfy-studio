@@ -856,7 +856,7 @@ export function NativeComfyPage({ usage, accounts, accountsLoaded, instances = [
             失败原因：{standbyInstance.error || '原生 ComfyUI 启动失败'}
           </p>
           <p className="muted small">
-            你可以直接调整下方存储或超时参数后点击「原地重试启动（复用原卡）」，或前往算力页释放该实例。超时未操作将自动释放。
+            你可以直接调整下方存储或超时参数后点击「原地重试启动（复用原卡）」，或前往监控页释放该实例。超时未操作将自动释放。
           </p>
         </div>
       </div>
@@ -1150,7 +1150,7 @@ export function NativeComfyPage({ usage, accounts, accountsLoaded, instances = [
                 </div>
                 <p className="muted small">{degradedDetail}</p>
                 <p className="muted small">
-                  系统会保留实例并按冷却间隔自动重试连接；若不再继续使用或需立即止损，可在下方停止当前原生实例，或前往算力中心处理。
+                  系统会保留实例并按冷却间隔自动重试连接；若不再继续使用或需立即止损，可在下方停止当前原生实例，或前往运行监控处理。
                 </p>
               </div>
               <div className="actions">
@@ -1168,7 +1168,7 @@ export function NativeComfyPage({ usage, accounts, accountsLoaded, instances = [
                     className="button secondary"
                     onClick={() => onOpenCompute()}
                   >
-                    前往算力中心
+                    前往运行监控
                   </button>
                 )}
               </div>
