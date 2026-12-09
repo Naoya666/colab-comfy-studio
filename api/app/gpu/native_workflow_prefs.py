@@ -1339,6 +1339,97 @@ def clear_bindings_for_api_path(
     return cleared["count"]
 
 
+def find_exclusive_bound_warmup_paths(
+    repo,
+    owner_id: str,
+    canvas_paths: list[str],
+    *,
+    drive_account_id: str | None = None,
+) -> list[str]:
+    """Return companion warmup API paths exclusively bound to `canvas_paths`.
+
+    A bound warmup file qualifies as an exclusive companion when:
+    - No other `comfy:*` workflow outside `canvas_paths` binds to it, AND
+    - Either its path matches the canvas path (e.g. preset/dual-import companion)
+      or its own `warmup:<path>` pref has no user-curated title/category/favorite.
+    """
+    norm_canvases: set[str] = set()
+    for raw in canvas_paths:
+        try:
+            _, norm = validate_workflow_ref("comfy", raw)
+            norm_canvases.add(norm)
+        except APIError:
+            continue
+    if not norm_canvases:
+        return []
+    try:
+        prefs = load_prefs(repo, owner_id, drive_account_id)
+    except Exception:
+        return []
+    items = prefs.get("items") if isinstance(prefs.get("items"), dict) else {}
+
+    other_bound: set[str] = set()
+    candidates: list[tuple[str, str]] = []
+    for k, val in items.items():
+        if not isinstance(val, dict) or not k.startswith("comfy:"):
+            continue
+        cpath = k[len("comfy:") :]
+        bpath = val.get("bound_api_path")
+        if not isinstance(bpath, str) or not bpath.strip():
+            continue
+        if cpath in norm_canvases:
+            candidates.append((cpath, bpath))
+        else:
+            other_bound.add(bpath)
+
+    result: list[str] = []
+    seen: set[str] = set()
+    for cpath, bpath in candidates:
+        if bpath in seen or bpath in other_bound:
+            continue
+        wpref = items.get(workflow_key("warmup", bpath))
+        is_curated_standalone = isinstance(wpref, dict) and bool(
+            wpref.get("display_name") or wpref.get("category") or wpref.get("favorite")
+        )
+        if bpath == cpath or not is_curated_standalone:
+            seen.add(bpath)
+            result.append(bpath)
+    return result
+
+
+def remove_workflow_prefs(
+    repo,
+    owner_id: str,
+    refs: list[tuple[str, str]],
+    *,
+    drive_account_id: str | None = None,
+) -> int:
+    """Delete persisted preference entries for permanently removed workflows."""
+    keys: set[str] = set()
+    for src, raw_path in refs:
+        try:
+            norm_src, norm_path = validate_workflow_ref(src, raw_path)
+            keys.add(workflow_key(norm_src, norm_path))
+        except APIError:
+            continue
+    if not keys:
+        return 0
+    removed = {"count": 0}
+
+    def _apply(doc: dict[str, Any]) -> None:
+        items = doc["items"]
+        for k in list(keys):
+            if k in items:
+                items.pop(k, None)
+                removed["count"] += 1
+
+    try:
+        _mutate_prefs(repo, owner_id, drive_account_id, _apply, timeout=1.5)
+    except Exception:
+        log.debug("Failed removing workflow prefs for keys=%s", sorted(keys), exc_info=True)
+    return removed["count"]
+
+
 def set_cover_if_empty(
     repo,
     owner_id: str,

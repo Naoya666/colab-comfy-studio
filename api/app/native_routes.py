@@ -1200,6 +1200,9 @@ async def delete_workflow(source: str, path: str, request: Request, user=Depends
         await asyncio.to_thread(
             native_workflow_prefs.clear_bindings_for_api_path, repo, user["id"], path, drive_account_id=drive_acct,
         )
+        await asyncio.to_thread(
+            native_workflow_prefs.remove_workflow_prefs, repo, user["id"], [("warmup", path)], drive_account_id=drive_acct,
+        )
         return ok(result, request)
     finally:
         await asyncio.to_thread(native.update_write, repo, lease, write_id, finished=True)
@@ -2120,6 +2123,33 @@ async def list_native_presets(
     prefs = await asyncio.to_thread(
         native_workflow_prefs.load_prefs, repo, user["id"], drive_account_id
     )
+    installed_paths: set[str] = set()
+    installed_path_sources: dict[str, str] = {}
+    existing_refs: set[tuple[str, str]] = set()
+    cache_authoritative = False
+    try:
+        ws_cache = await asyncio.to_thread(
+            native_workspace._load_persisted_workspace_cache, repo, user["id"], drive_account_id
+        )
+        snap = (ws_cache or {}).get("overview_snapshot") or {}
+        wfs = snap.get("workflows") if isinstance(snap.get("workflows"), dict) else None
+        if wfs is not None:
+            for row in wfs.get("active") or []:
+                if isinstance(row, dict) and isinstance(row.get("path"), str):
+                    p = row["path"]
+                    existing_refs.add(("comfy", p))
+                    installed_paths.add(p)
+                    installed_path_sources[p.lower()] = "comfy"
+            for row in wfs.get("warmup") or []:
+                if isinstance(row, dict) and isinstance(row.get("path"), str):
+                    p = row["path"]
+                    existing_refs.add(("warmup", p))
+                    installed_paths.add(p)
+                    installed_path_sources.setdefault(p.lower(), "warmup")
+            cache_authoritative = not bool((ws_cache or {}).get("invalidated"))
+    except Exception:
+        pass
+
     installed_by_preset_id: dict[str, dict[str, str]] = {}
     items_map = prefs.get("items") if isinstance(prefs.get("items"), dict) else {}
     for key, item in items_map.items():
@@ -2128,24 +2158,17 @@ async def list_native_presets(
         pid = item.get("preset_id")
         if isinstance(pid, str) and pid and ":" in key:
             src, wpath = key.split(":", 1)
-            if src in {"comfy", "warmup"} and pid not in installed_by_preset_id:
+            if src not in {"comfy", "warmup"}:
+                continue
+            if cache_authoritative and (src, wpath) not in existing_refs:
+                continue
+            existing_entry = installed_by_preset_id.get(pid)
+            if existing_entry is None or (existing_entry["source"] == "warmup" and src == "comfy"):
                 installed_by_preset_id[pid] = {"source": src, "path": wpath}
-    installed_paths: set[str] = set()
-    try:
-        ws_cache = await asyncio.to_thread(
-            native_workspace._load_persisted_workspace_cache, repo, user["id"], drive_account_id
-        )
-        snap = (ws_cache or {}).get("overview_snapshot") or {}
-        wfs = snap.get("workflows") if isinstance(snap.get("workflows"), dict) else {}
-        for bucket in ("active", "warmup"):
-            for row in wfs.get(bucket) or []:
-                if isinstance(row, dict) and isinstance(row.get("path"), str):
-                    installed_paths.add(row["path"])
-    except Exception:
-        pass
     presets = native_presets.list_presets(
         installed_by_preset_id=installed_by_preset_id,
         installed_paths=installed_paths,
+        installed_path_sources=installed_path_sources,
     )
     return ok({"presets": presets, "drive_account_id": drive_account_id}, request)
 

@@ -1837,16 +1837,24 @@ def list_presets(
     *,
     installed_by_preset_id: Mapping[str, dict[str, str]] | None = None,
     installed_paths: set[str] | None = None,
+    installed_path_sources: Mapping[str, str] | None = None,
 ) -> list[dict[str, Any]]:
-    """Return UI-ready summaries of all 11 built-in presets without embedding raw API graphs."""
+    """Return UI-ready summaries of all built-in presets without embedding raw API graphs."""
     installed_map = installed_by_preset_id or {}
     path_set = {p.strip().lower() for p in (installed_paths or set()) if isinstance(p, str)}
+    path_sources = {
+        k.strip().lower(): v
+        for k, v in (installed_path_sources or {}).items()
+        if isinstance(k, str) and v in {"comfy", "warmup"}
+    }
     items: list[dict[str, Any]] = []
     for spec in _PRESET_SPECS:
         models = _collect_graph_models(spec["api_graph"])
         installed_ref = installed_map.get(spec["id"])
         default_path_lower = spec["default_path"].lower()
-        is_installed = bool(installed_ref) or default_path_lower in path_set
+        path_matched = default_path_lower in path_set or default_path_lower in path_sources
+        is_installed = bool(installed_ref) or path_matched
+        fallback_source = path_sources.get(default_path_lower) or ("comfy" if default_path_lower in path_set else None)
         items.append({
             "id": spec["id"],
             "tier": spec["tier"],
@@ -1873,8 +1881,8 @@ def list_presets(
                 for m in models
             ],
             "installed": is_installed,
-            "installed_source": installed_ref.get("source") if installed_ref else ("comfy" if default_path_lower in path_set else None),
-            "installed_path": installed_ref.get("path") if installed_ref else (spec["default_path"] if default_path_lower in path_set else None),
+            "installed_source": installed_ref.get("source") if installed_ref else fallback_source,
+            "installed_path": installed_ref.get("path") if installed_ref else (spec["default_path"] if path_matched else None),
         })
     return items
 

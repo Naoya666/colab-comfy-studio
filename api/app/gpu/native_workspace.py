@@ -2756,6 +2756,8 @@ def apply_workflow_action(
             changes: list[tuple[dict[str, Any], str, str | None, tuple[str, ...], list[dict[str, Any]]]] = []
             deactivated_ids: set[str] = set()
             activated_ids: set[str] = set()
+            trashed_canvas_without_counterpart: list[str] = []
+            trashed_warmup_paths: set[str] = set()
             for source, relpath in validated:
                 src_root = source_roots.get(source)
                 if not src_root:
@@ -2769,6 +2771,18 @@ def apply_workflow_action(
                     changes.append((file_meta, src_parent, None, (), []))
                     deactivated_ids.add(file_meta["id"])
                     processed.append({"source": source, "path": relpath, "action": "trash"})
+                    if source == "warmup":
+                        trashed_warmup_paths.add(relpath)
+                    elif source in {"comfy", "archived"}:
+                        other_src = "archived" if source == "comfy" else "comfy"
+                        other_root = source_roots.get(other_src)
+                        other_exists = bool(
+                            other_root
+                            and (other_src, relpath) not in seen
+                            and wdrive.locate_workflow_file(other_root, relpath) is not None
+                        )
+                        if not other_exists:
+                            trashed_canvas_without_counterpart.append(relpath)
                 else:
                     dst_key = "archived" if action == "archive" else "comfy"
                     dst_root = source_roots[dst_key]
@@ -2789,6 +2803,38 @@ def apply_workflow_action(
                     else:
                         activated_ids.add(file_meta["id"])
                     processed.append({"source": source, "path": relpath, "action": action, "target_source": dst_key})
+
+            # When trashing canvas workflows that have no remaining copy in active/archived,
+            # also trash their exclusively-bound companion warmup API files in the same Drive transaction
+            # so they don't leak as orphaned raw-named pure-API workflows.
+            companion_warmup_paths: list[str] = []
+            if action == "trash" and trashed_canvas_without_counterpart:
+                try:
+                    from . import native_workflow_prefs
+
+                    companion_warmup_paths = native_workflow_prefs.find_exclusive_bound_warmup_paths(
+                        repo,
+                        owner_id,
+                        trashed_canvas_without_counterpart,
+                        drive_account_id=resolved_account_id,
+                    )
+                except Exception:
+                    log.debug("Failed resolving companion warmup files for trash", exc_info=True)
+                    companion_warmup_paths = []
+                warmup_root = source_roots.get("warmup")
+                for wpath in companion_warmup_paths:
+                    if wpath in trashed_warmup_paths:
+                        continue
+                    trashed_warmup_paths.add(wpath)
+                    if warmup_root:
+                        wloc = wdrive.locate_workflow_file(warmup_root, wpath)
+                        if wloc:
+                            wmeta, wparent = wloc
+                            changes.append((wmeta, wparent, None, (), []))
+                            deactivated_ids.add(wmeta["id"])
+                            processed.append(
+                                {"source": "warmup", "path": wpath, "action": "trash", "companion": True}
+                            )
 
             plugin_result = None
             if plugin_paths:
@@ -2840,16 +2886,23 @@ def apply_workflow_action(
                 try:
                     from . import native_workflow_prefs
 
-                    for entry in processed:
-                        if entry.get("source") == "warmup" and entry.get("path"):
-                            native_workflow_prefs.remove_cached_api_doc(
-                                repo, owner_id, str(entry["path"]), drive_account_id=resolved_account_id
-                            )
-                            native_workflow_prefs.clear_bindings_for_api_path(
-                                repo, owner_id, str(entry["path"]), drive_account_id=resolved_account_id
-                            )
+                    pref_refs_to_remove: list[tuple[str, str]] = [
+                        ("comfy", cpath) for cpath in trashed_canvas_without_counterpart
+                    ]
+                    for wpath in sorted(trashed_warmup_paths):
+                        pref_refs_to_remove.append(("warmup", wpath))
+                        native_workflow_prefs.remove_cached_api_doc(
+                            repo, owner_id, wpath, drive_account_id=resolved_account_id
+                        )
+                        native_workflow_prefs.clear_bindings_for_api_path(
+                            repo, owner_id, wpath, drive_account_id=resolved_account_id
+                        )
+                    if pref_refs_to_remove:
+                        native_workflow_prefs.remove_workflow_prefs(
+                            repo, owner_id, pref_refs_to_remove, drive_account_id=resolved_account_id
+                        )
                 except Exception:
-                    log.debug("Failed cleaning warmup API cache/bindings after trash", exc_info=True)
+                    log.debug("Failed cleaning workflow prefs/API cache after trash", exc_info=True)
 
             return {
                 "action": action,

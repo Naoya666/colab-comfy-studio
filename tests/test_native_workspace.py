@@ -908,3 +908,115 @@ def test_workspace_overview_persistent_sqlite_cache_and_incremental_parsing(tmp_
     assert wf1_id not in media_downloads
     assert wf2_id not in media_downloads
     client.close()
+
+
+def test_trash_canvas_workflow_cleans_prefs_and_exclusive_companion_warmup(tmp_path: Path):
+    from app.gpu import native_workflow_prefs
+
+    native_workspace.invalidate_workspace_cache()
+    store = Store(f"sqlite:///{tmp_path}/studio.db")
+    repo = Repository(store)
+    backend = FakeDriveBackend()
+    seeded = _seed_workspace(backend)
+    drive = _make_fake_drive_storage(repo, "owner", backend)
+    acct_id = drive.account_id
+
+    # Add a preset-style canvas workflow + its exclusive companion warmup API file
+    wf_dir = seeded["wfs"]
+    warmup_dir = seeded["warmup"]
+    canvas_id = backend.put_json("preset_demo.json", wf_dir, {"nodes": [{"id": 1, "type": "SaveImage"}]})
+    comp_warmup_id = backend.put_json(
+        "preset_demo.json",
+        warmup_dir,
+        {"1": {"class_type": "SaveImage", "inputs": {}}},
+    )
+    # Also add a shared warmup bound by two canvases (must NOT be trashed when only one canvas is deleted)
+    shared_c1_id = backend.put_json("shared_a.json", wf_dir, {"nodes": [{"id": 1, "type": "SaveImage"}]})
+    backend.put_json("shared_b.json", wf_dir, {"nodes": [{"id": 1, "type": "SaveImage"}]})
+    shared_warmup_id = backend.put_json(
+        "shared_api.json",
+        warmup_dir,
+        {"1": {"class_type": "SaveImage", "inputs": {}}},
+    )
+
+    native_workflow_prefs.update_prefs(
+        repo,
+        "owner",
+        {
+            "items": [
+                {
+                    "source": "comfy",
+                    "path": "preset_demo.json",
+                    "display_name": "Demo Preset",
+                    "preset_id": "illustrious-sdxl-t2i",
+                    "category": "预设 · 文生图",
+                },
+                {
+                    "source": "comfy",
+                    "path": "shared_a.json",
+                    "display_name": "Shared A",
+                },
+                {
+                    "source": "comfy",
+                    "path": "shared_b.json",
+                    "display_name": "Shared B",
+                },
+            ]
+        },
+        drive_account_id=acct_id,
+    )
+    native_workflow_prefs.set_workflow_api_binding(
+        repo, "owner", "preset_demo.json", api_path="preset_demo.json", drive_account_id=acct_id
+    )
+    native_workflow_prefs.set_workflow_api_binding(
+        repo, "owner", "shared_a.json", api_path="shared_api.json", drive_account_id=acct_id
+    )
+    native_workflow_prefs.set_workflow_api_binding(
+        repo, "owner", "shared_b.json", api_path="shared_api.json", drive_account_id=acct_id
+    )
+    native_workflow_prefs.upsert_cached_api_doc(
+        repo,
+        "owner",
+        "preset_demo.json",
+        {"1": {"class_type": "SaveImage", "inputs": {}}},
+        drive_account_id=acct_id,
+    )
+    native_workflow_prefs.upsert_cached_api_doc(
+        repo,
+        "owner",
+        "shared_api.json",
+        {"1": {"class_type": "SaveImage", "inputs": {}}},
+        drive_account_id=acct_id,
+    )
+
+    # Trash preset_demo.json and shared_a.json
+    res = native_workspace.apply_workflow_action(
+        repo,
+        "owner",
+        action="trash",
+        items=[
+            {"source": "comfy", "path": "preset_demo.json"},
+            {"source": "comfy", "path": "shared_a.json"},
+        ],
+        drive=drive,
+    )
+
+    # Exclusive companion warmup for preset_demo.json MUST be trashed along with canvas
+    assert backend.files[canvas_id]["trashed"] is True
+    assert backend.files[comp_warmup_id]["trashed"] is True
+    assert any(p.get("source") == "warmup" and p.get("path") == "preset_demo.json" and p.get("companion") for p in res["processed"])
+
+    # Shared warmup still referenced by shared_b.json MUST remain untouched
+    assert backend.files[shared_c1_id]["trashed"] is True
+    assert backend.files[shared_warmup_id]["trashed"] is False
+
+    # Prefs for trashed canvases and exclusive companion warmup MUST be removed
+    prefs_after = native_workflow_prefs.load_prefs(repo, "owner", acct_id)
+    assert "comfy:preset_demo.json" not in prefs_after["items"]
+    assert "warmup:preset_demo.json" not in prefs_after["items"]
+    assert "comfy:shared_a.json" not in prefs_after["items"]
+    assert "comfy:shared_b.json" in prefs_after["items"]
+
+    # Cached API doc for exclusive companion warmup MUST be removed, shared one kept
+    assert native_workflow_prefs.get_cached_api_doc(repo, "owner", "preset_demo.json", drive_account_id=acct_id) is None
+    assert native_workflow_prefs.get_cached_api_doc(repo, "owner", "shared_api.json", drive_account_id=acct_id) is not None

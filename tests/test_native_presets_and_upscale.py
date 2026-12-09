@@ -302,3 +302,75 @@ def test_model_library_inspect_workflow_enriches_preset_hf_links(monkeypatch, tm
     assert len(deps) == 3
     for dep in deps:
         assert dep.get("source_hint", "").startswith("https://huggingface.co/")
+
+
+def test_list_native_presets_ignores_orphaned_prefs_when_workspace_cache_authoritative(monkeypatch, tmp_path):
+    from app.gpu import native, native_workflow_prefs, native_workspace
+
+    app, repo, headers = _setup(tmp_path, monkeypatch)
+    monkeypatch.setattr(native, "active_lease", lambda r, o: None)
+    monkeypatch.setattr(native_workflow_prefs, "resolve_drive_account_id", lambda *a, **kw: "acc-1")
+
+    # Seed an orphaned pref pointing to a deleted comfy workflow + a valid installed preset
+    native_workflow_prefs.update_prefs(
+        repo,
+        "owner",
+        {
+            "items": [
+                {
+                    "source": "comfy",
+                    "path": "__accept_sdxl_t2i.json",
+                    "display_name": "Illustrious / SDXL 文生图",
+                    "preset_id": "illustrious-sdxl-t2i",
+                    "category": "预设 · 文生图",
+                },
+                {
+                    "source": "comfy",
+                    "path": "presets/anima-base-t2i.json",
+                    "display_name": "Anima Base 文生图",
+                    "preset_id": "anima-base-t2i",
+                    "category": "预设 · 文生图",
+                },
+            ]
+        },
+        drive_account_id="acc-1",
+    )
+
+    # Authoritative workspace cache: __accept_sdxl_t2i.json only exists in warmup (not active comfy),
+    # presets/anima-base-t2i.json exists in active, and presets/upscale-fast.json exists only in warmup.
+    native_workspace._save_persisted_workspace_cache(
+        repo,
+        "owner",
+        "acc-1",
+        keep_history=5,
+        overview_payload={
+            "workflows": {
+                "active": [{"path": "presets/anima-base-t2i.json", "node_count": 10}],
+                "archived": [],
+                "warmup": [
+                    {"path": "__accept_sdxl_t2i.json", "node_count": 8},
+                    {"path": "presets/upscale-fast.json", "node_count": 6},
+                ],
+            }
+        },
+        workflow_files={},
+    )
+
+    with TestClient(app) as client:
+        resp = client.get("/api/gpu/native/presets", headers=headers)
+        assert resp.status_code == 200
+        by_id = {p["id"]: p for p in resp.json()["data"]["presets"]}
+
+        # Orphaned comfy:__accept_sdxl_t2i.json must NOT mark illustrious-sdxl-t2i as installed
+        assert by_id["illustrious-sdxl-t2i"]["installed"] is False
+        assert by_id["illustrious-sdxl-t2i"]["installed_path"] is None
+
+        # Actually present comfy preset IS installed
+        assert by_id["anima-base-t2i"]["installed"] is True
+        assert by_id["anima-base-t2i"]["installed_source"] == "comfy"
+        assert by_id["anima-base-t2i"]["installed_path"] == "presets/anima-base-t2i.json"
+
+        # Default-path fallback matched only in warmup reports installed_source="warmup"
+        assert by_id["upscale-fast"]["installed"] is True
+        assert by_id["upscale-fast"]["installed_source"] == "warmup"
+        assert by_id["upscale-fast"]["installed_path"] == "presets/upscale-fast.json"

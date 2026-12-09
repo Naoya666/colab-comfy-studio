@@ -56,15 +56,43 @@ export function NativeCreateWorkflowPickerModal({
     [workflows],
   );
 
+  const visibleCategories = useMemo(() => {
+    const used = new Set<string>();
+    for (const wf of visibleWorkflows) {
+      if (wf.category) used.add(wf.category);
+    }
+    const ordered: string[] = [];
+    for (const cat of categories) {
+      if (used.has(cat)) {
+        ordered.push(cat);
+        used.delete(cat);
+      }
+    }
+    for (const extra of used) {
+      ordered.push(extra);
+    }
+    return ordered;
+  }, [categories, visibleWorkflows]);
+
+  const effectiveCatFilter =
+    catFilter !== '__all__' && catFilter !== '__favorites__' && catFilter !== '__uncategorized__' && !visibleCategories.includes(catFilter)
+      ? '__all__'
+      : catFilter;
+
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
     return visibleWorkflows
       .filter((wf) => {
         if (modeFilter === 'runnable' && !isRunnableWf(wf)) return false;
         if (modeFilter === 'canvas_only' && isRunnableWf(wf)) return false;
-        if (catFilter === '__favorites__' && !wf.favorite) return false;
-        if (catFilter === '__uncategorized__' && wf.category) return false;
-        if (catFilter !== '__all__' && catFilter !== '__favorites__' && catFilter !== '__uncategorized__' && wf.category !== catFilter) {
+        if (effectiveCatFilter === '__favorites__' && !wf.favorite) return false;
+        if (effectiveCatFilter === '__uncategorized__' && wf.category) return false;
+        if (
+          effectiveCatFilter !== '__all__' &&
+          effectiveCatFilter !== '__favorites__' &&
+          effectiveCatFilter !== '__uncategorized__' &&
+          wf.category !== effectiveCatFilter
+        ) {
           return false;
         }
         if (q) {
@@ -81,7 +109,7 @@ export function NativeCreateWorkflowPickerModal({
         if (favDiff !== 0) return favDiff;
         return (b.last_prepared_at || 0) - (a.last_prepared_at || 0) || nativeWorkflowTitle(a).localeCompare(nativeWorkflowTitle(b));
       });
-  }, [visibleWorkflows, modeFilter, catFilter, query]);
+  }, [visibleWorkflows, modeFilter, effectiveCatFilter, query]);
 
   const runnableCount = visibleWorkflows.filter(isRunnableWf).length;
   const canvasOnlyCount = visibleWorkflows.length - runnableCount;
@@ -139,14 +167,14 @@ export function NativeCreateWorkflowPickerModal({
         </div>
 
         <div className={orgStyles.familyBar}>
-          <button type="button" className={orgStyles.familyChip} data-active={catFilter === '__all__'} onClick={() => setCatFilter('__all__')}>
+          <button type="button" className={orgStyles.familyChip} data-active={effectiveCatFilter === '__all__'} onClick={() => setCatFilter('__all__')}>
             全部
           </button>
-          <button type="button" className={orgStyles.familyChip} data-active={catFilter === '__favorites__'} onClick={() => setCatFilter('__favorites__')}>
+          <button type="button" className={orgStyles.familyChip} data-active={effectiveCatFilter === '__favorites__'} onClick={() => setCatFilter('__favorites__')}>
             <Star size={12} aria-hidden />收藏
           </button>
-          {categories.map((cat) => (
-            <button key={cat} type="button" className={orgStyles.familyChip} data-active={catFilter === cat} onClick={() => setCatFilter(cat)}>
+          {visibleCategories.map((cat) => (
+            <button key={cat} type="button" className={orgStyles.familyChip} data-active={effectiveCatFilter === cat} onClick={() => setCatFilter(cat)}>
               {cat}
             </button>
           ))}
