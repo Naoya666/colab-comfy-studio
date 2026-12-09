@@ -2,9 +2,11 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ClipboardEvent 
 import {
   ArrowLeftRight,
   BookOpen,
+  Bot,
   ChevronRight,
   Download,
   ExternalLink,
+  Grid2x2,
   Image as ImageIcon,
   Layers,
   Loader2,
@@ -52,6 +54,7 @@ import { PromptAutocompleteInput } from '../components/PromptAutocompleteInput';
 import { TagCapsuleEditor } from '../components/TagCapsuleEditor';
 import { FixedPromptPanel } from '../components/FixedPromptPanel';
 import { JsonPromptEditor } from '../components/JsonPromptEditor';
+import { MossLayoutModal } from '../components/MossLayoutModal';
 import { NativeParamForm, NativeImageFieldsForm } from '../components/NativeParamForm';
 import { NativePresetPanel } from '../components/NativePresetPanel';
 import { NativePresetLibraryModal } from '../components/NativePresetLibraryModal';
@@ -80,6 +83,18 @@ import {
   type FixedPromptConfig,
 } from '../lib/fixed-prompts';
 import { mergeJsonPrompt, parseJsonPrompt } from '../lib/json-prompt';
+import {
+  composeFixedPromptIntoMossLayout,
+  hasNegativeTextConflicts,
+  isAnyMossLayoutJson,
+  isMossLayoutPrompt,
+  isMossWorkflowMeta,
+  normalizeLlmMossLayoutToCompiled,
+  parseMossLayoutPrompt,
+  rescaleCompiledMossLayout,
+  snap16,
+  stripNegativeTextConflicts,
+} from '../lib/moss-layout';
 import { extractClipboardFiles, isCoveredByOtherModal } from '../lib/clipboard-paste';
 import type { WorkspaceOverview, WorkspaceWorkflowItem } from '../lib/native-workspace';
 import {
@@ -305,6 +320,10 @@ export function NativeCreatePage({
   const [activeReverseSource, setActiveReverseSource] = useState<ReverseLaunchSource | null>(null);
   const [activeReverseJob, setActiveReverseJob] = useState<GpuJob | null>(null);
   const [llmOpen, setLlmOpen] = useState(false);
+  const [mossLayoutModal, setMossLayoutModal] = useState<{ open: boolean; initialTab: 'inspector' | 'ai' }>({
+    open: false,
+    initialTab: 'inspector',
+  });
   const [brokenCovers, setBrokenCovers] = useState<Set<string>>(() => new Set());
   const [promptModal, setPromptModal] = useState<
     | { kind: 'library'; target: 'positive' | 'negative' }
@@ -662,6 +681,27 @@ export function NativeCreatePage({
   const matchedRatio = sizes.find((s) => s.w === curW && s.h === curH);
   const showCustomSize = customSizeOpen || (!matchedRatio && Boolean(widthField || heightField));
 
+  const isMossWorkflow = useMemo(() => {
+    if (isMossWorkflowMeta(selectedRef?.path, schema?.preset_id, selectedTitle)) return true;
+    return Boolean(
+      (schema?.available_inputs || []).some((inp) => {
+        const val = typeof inp.default === 'string' ? inp.default : '';
+        return /\bmoss(?:[-_ ]?image)?\b/i.test(val.replace(/[_./\\-]+/g, ' '));
+      }),
+    );
+  }, [selectedRef?.path, schema?.preset_id, schema?.available_inputs, selectedTitle]);
+  const isLayoutPrompt = useMemo(() => isMossLayoutPrompt(currentPositive), [currentPositive]);
+  const parsedMossLayout = useMemo(
+    () => (isLayoutPrompt ? parseMossLayoutPrompt(currentPositive, curW, curH) : null),
+    [isLayoutPrompt, currentPositive, curW, curH],
+  );
+  const mossNeedsSizeFix = Boolean(
+    isLayoutPrompt && (parsedMossLayout?.outOfBounds || curW % 16 !== 0 || curH % 16 !== 0),
+  );
+  const mossHasNegConflict = Boolean(
+    isLayoutPrompt && parsedMossLayout?.hasTextItems && hasNegativeTextConflicts(currentNegative),
+  );
+
   // Advanced summary preview (e.g. "24步 · CFG 5.5 · euler")
   const advSummary = useMemo(() => {
     const parts: string[] = [];
@@ -738,6 +778,24 @@ export function NativeCreatePage({
 
   const handleLlmBackfill = useCallback(
     (payload: LlmBackfillPayload): boolean => {
+      const candidateJson = payload.jsonText || (payload.applyPositive ? payload.positive : '');
+      if (candidateJson && payload.applyPositive && !promptIsJson && (isMossWorkflow || isAnyMossLayoutJson(candidateJson))) {
+        const normalized = normalizeLlmMossLayoutToCompiled(candidateJson, curW, curH);
+        if (normalized.ok) {
+          setPositiveText(normalized.compiled);
+          setFormValues((prev) => ({
+            ...prev,
+            ...(widthField ? { width: normalized.width } : {}),
+            ...(heightField ? { height: normalized.height } : {}),
+          }));
+          if (normalized.hasTextItems && currentNegative && hasNegativeTextConflicts(currentNegative)) {
+            const cleanedNeg = stripNegativeTextConflicts(currentNegative);
+            if (cleanedNeg !== currentNegative) setNegativeText(cleanedNeg);
+          }
+          onToast('已套用 AI 生成的 MOSS 坐标排版，可点击「坐标排版」继续拖拽微调', 'success');
+          return true;
+        }
+      }
       if (payload.jsonText && payload.applyPositive) {
         if (payload.mode === 'merge_json') {
           const parsed = parseJsonPrompt(payload.jsonText);
@@ -769,7 +827,19 @@ export function NativeCreatePage({
       onToast('已回填到创作表单', 'success');
       return true;
     },
-    [currentPositive, currentNegative, setPositiveText, setNegativeText, onToast],
+    [
+      promptIsJson,
+      isMossWorkflow,
+      curW,
+      curH,
+      widthField,
+      heightField,
+      currentPositive,
+      currentNegative,
+      setPositiveText,
+      setNegativeText,
+      onToast,
+    ],
   );
 
   const handleSaveFavorite = useCallback(
@@ -1004,10 +1074,10 @@ export function NativeCreatePage({
     try {
       const submitValues: Record<string, unknown> = { ...formValues };
       if (positiveField && !promptIsJson) {
-        submitValues[positiveField.key] = composePrompt(
-          String(formValues[positiveField.key] ?? ''),
-          fixedPrompts.positive,
-        );
+        const rawPos = String(formValues[positiveField.key] ?? '');
+        submitValues[positiveField.key] = isMossLayoutPrompt(rawPos)
+          ? composeFixedPromptIntoMossLayout(rawPos, fixedPrompts.positive)
+          : composePrompt(rawPos, fixedPrompts.positive);
       }
       if (negativeField) {
         submitValues[negativeField.key] = composePrompt(
@@ -1589,9 +1659,20 @@ export function NativeCreatePage({
           {/* 3. 提示词（完整复用 main 的补全输入框 + 标签胶囊 + 固定提示词 + 紧凑工具栏） */}
           <Card
             icon={<Pencil size={17} strokeWidth={1.6} aria-hidden />}
-            title={promptIsJson ? '提示词 · 结构化 JSON' : '提示词'}
+            title={promptIsJson ? '提示词 · 结构化 JSON' : isLayoutPrompt ? '提示词 · MOSS 坐标排版' : '提示词'}
             aside={
               <div className={promptLibStyles.promptToolbar}>
+                {(isMossWorkflow || isLayoutPrompt) && (
+                  <button
+                    className={isLayoutPrompt ? 'button small' : 'button secondary small'}
+                    type="button"
+                    title="打开 MOSS 可视化坐标排版编辑器（支持拖拽画框 + AI 按编号填词联动）"
+                    onClick={() => setMossLayoutModal({ open: true, initialTab: 'inspector' })}
+                  >
+                    <Grid2x2 size={14} aria-hidden />
+                    坐标排版
+                  </button>
+                )}
                 {!promptIsJson && (
                   <>
                     <button
@@ -1690,15 +1771,107 @@ export function NativeCreatePage({
                     if (schema?.runnable && nativeOnlineReady && !submitting) void handleSubmit();
                   }}
                 />
-                <TagCapsuleEditor
-                  value={currentPositive}
-                  onChange={setPositiveText}
-                  disabled={loadingSchema}
-                  storageKey="native-positive"
-                  scopeKey={selectedRef ? `${selectedRef.source}:${selectedRef.path}` : 'draft'}
-                  defaultOpen
-                  onToast={onToast}
-                />
+                {isLayoutPrompt ? (
+                  <>
+                    <div className={createStyles.mossBanner}>
+                      <span className={createStyles.mossBannerTitle}>
+                        <Grid2x2 size={14} aria-hidden />
+                        <strong>MOSS 坐标排版</strong>
+                        <span>
+                          ·{' '}
+                          {parsedMossLayout?.draft?.summary?.canvas === 'multi_panel'
+                            ? '多格漫画'
+                            : parsedMossLayout?.draft?.summary?.canvas === 'collage'
+                              ? '视觉拼贴'
+                              : '单幅海报'}{' '}
+                          · {parsedMossLayout?.draft?.items?.length || 0} 个区块
+                        </span>
+                      </span>
+                      <div className="actions" style={{ gap: 6 }}>
+                        <button
+                          type="button"
+                          className="button secondary small"
+                          onClick={() => setMossLayoutModal({ open: true, initialTab: 'inspector' })}
+                        >
+                          可视化编辑
+                        </button>
+                        <button
+                          type="button"
+                          className="button secondary small"
+                          onClick={() => setMossLayoutModal({ open: true, initialTab: 'ai' })}
+                        >
+                          <Bot size={13} aria-hidden />
+                          AI 框选填词
+                        </button>
+                        <button
+                          type="button"
+                          className="button ghost small"
+                          onClick={() => {
+                            const cap = parsedMossLayout?.draft?.summary?.caption || '';
+                            setPositiveText(cap);
+                            onToast('已还原为纯文本全局描述', 'info');
+                          }}
+                        >
+                          还原为纯文本
+                        </button>
+                      </div>
+                    </div>
+
+                    {mossNeedsSizeFix && (
+                      <div className={createStyles.mossWarnBanner} role="status">
+                        <span>
+                          当前尺寸 {curW}×{curH} 与 JSON 坐标框越界或非 16 倍数，建议同步重算坐标以防切边报错。
+                        </span>
+                        <button
+                          type="button"
+                          className="button secondary small"
+                          onClick={() => {
+                            const w16 = snap16(curW, 832);
+                            const h16 = snap16(curH, 1248);
+                            const rescaled = rescaleCompiledMossLayout(currentPositive, w16, h16);
+                            setPositiveText(rescaled);
+                            setFormValues((prev) => ({
+                              ...prev,
+                              ...(widthField ? { width: w16 } : {}),
+                              ...(heightField ? { height: h16 } : {}),
+                            }));
+                            onToast(`已自动重算 JSON 坐标适配 ${w16}×${h16}`, 'success');
+                          }}
+                        >
+                          自动适配当前尺寸
+                        </button>
+                      </div>
+                    )}
+
+                    {mossHasNegConflict && (
+                      <div className={createStyles.mossWarnBanner} role="status">
+                        <span>
+                          JSON 排版中包含文字区块，但负向提示词带有 <code>text</code> / <code>speech bubbles</code>，可能拦截出字。
+                        </span>
+                        <button
+                          type="button"
+                          className="button secondary small"
+                          onClick={() => {
+                            setNegativeText(stripNegativeTextConflicts(currentNegative));
+                            onToast('已移除负向中的 text / speech bubbles 冲突词', 'success');
+                          }}
+                        >
+                          一键清理负向文字冲突
+                        </button>
+                      </div>
+                    )}
+                  </>
+                ) : (
+                  <TagCapsuleEditor
+                    value={currentPositive}
+                    onChange={setPositiveText}
+                    disabled={loadingSchema}
+                    storageKey="native-positive"
+                    scopeKey={selectedRef ? `${selectedRef.source}:${selectedRef.path}` : 'draft'}
+                    defaultOpen
+                    onToast={onToast}
+                  />
+                )}
               </>
             )}
 
@@ -2181,6 +2354,7 @@ export function NativeCreatePage({
         currentPrompt={currentPositive}
         currentNegativePrompt={currentNegative}
         isJsonWorkflow={promptIsJson}
+        allowMossLayout={isMossWorkflow || isLayoutPrompt}
         gallery={nativeGalleryAssets}
         initialAsset={null}
         onClearInitialAsset={() => {}}
@@ -2191,6 +2365,33 @@ export function NativeCreatePage({
           setLlmOpen(false);
         }}
       />
+
+      {mossLayoutModal.open && (
+        <MossLayoutModal
+          width={curW}
+          height={curH}
+          currentPrompt={currentPositive}
+          currentNegativePrompt={currentNegative}
+          workflow={llmWorkflowContext}
+          paramsSnapshot={formValues}
+          initialTab={mossLayoutModal.initialTab}
+          onOpenLlmSettings={onOpenSettings}
+          onClose={() => setMossLayoutModal((prev) => ({ ...prev, open: false }))}
+          onApply={({ prompt: compiledPrompt, width: nextW, height: nextH, hasTextItems }) => {
+            setPositiveText(compiledPrompt);
+            setFormValues((prev) => ({
+              ...prev,
+              ...(widthField ? { width: nextW } : {}),
+              ...(heightField ? { height: nextH } : {}),
+            }));
+            if (hasTextItems && currentNegative && hasNegativeTextConflicts(currentNegative)) {
+              const cleanedNeg = stripNegativeTextConflicts(currentNegative);
+              if (cleanedNeg !== currentNegative) setNegativeText(cleanedNeg);
+            }
+            onToast(`已应用 MOSS 坐标排版（${nextW}×${nextH}）`, 'success');
+          }}
+        />
+      )}
 
       {promptModal?.kind === 'library' && (
         <PromptLibraryModal

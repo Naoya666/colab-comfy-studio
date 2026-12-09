@@ -1,6 +1,7 @@
 /** Typed API client, replayable cursor SSE reader, and helpers for the built-in LLM Prompt Assistant. */
 
 import { apiFetch, sessionToken } from './gpu-api';
+import { isAnyMossLayoutJson } from './moss-layout';
 
 export type LlmUrlMode = 'auto_v1' | 'exact_prefix';
 export type LlmPresetScope = 'creation' | 'reverse';
@@ -718,6 +719,7 @@ export function evaluateBackfillCompatibility(
     workflow_key?: string | null;
     workflow_version?: string | number | null;
     isJsonMode: boolean;
+    allowMossLayout?: boolean;
     hasEffectiveNegative: boolean;
     jsonSchemaKeys?: string[];
   },
@@ -729,8 +731,11 @@ export function evaluateBackfillCompatibility(
       || (generation.workflow_version && String(generation.workflow_version) !== String(currentWorkflow.workflow_version ?? ''))),
   );
   const genIsJson = generation.output_mode === 'workflow_json' || generation.parsed?.json_output != null;
+  const genIsMossLayout = Boolean(
+    genIsJson && isAnyMossLayoutJson(generation.parsed?.json_output ?? generation.parsed?.positive),
+  );
 
-  if (genIsJson && !currentWorkflow.isJsonMode) {
+  if (genIsJson && !currentWorkflow.isJsonMode && !(currentWorkflow.allowMossLayout && genIsMossLayout)) {
     return {
       canBackfill: false,
       isCrossWorkflow,

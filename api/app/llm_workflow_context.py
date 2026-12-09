@@ -273,6 +273,164 @@ def compute_effective_slots(
     }
 
 
+def _snap16(val: Any, fallback: int) -> int:
+    try:
+        num = float(val)
+        if not (num > 0):
+            return fallback
+        return max(256, int(round(num / 16.0)) * 16)
+    except (TypeError, ValueError):
+        return fallback
+
+
+def _describe_box_region(bbox: list[int], width: int, height: int) -> str:
+    x1, y1, x2, y2 = bbox
+    cx = (x1 + x2) / 2.0 / max(1, width)
+    cy = (y1 + y2) / 2.0 / max(1, height)
+    bw_pct = max(1, round(((x2 - x1) / max(1, width)) * 100))
+    bh_pct = max(1, round(((y2 - y1) / max(1, height)) * 100))
+    horiz = "left" if cx < 0.36 else ("right" if cx > 0.64 else "center")
+    vert = "top" if cy < 0.36 else ("bottom" if cy > 0.64 else "middle")
+    pos = "center" if (horiz == "center" and vert == "middle") else f"{vert}-{horiz}"
+    return f"{pos}, {bw_pct}%W×{bh_pct}%H"
+
+
+def build_moss_layout_context(
+    params_snapshot: dict[str, Any] | None = None,
+    current_prompt: str = "",
+) -> str:
+    """Build structured canvas & numbered box context for MOSS Layout LLM presets."""
+    snap = params_snapshot if isinstance(params_snapshot, dict) else {}
+    raw_draft = snap.get("moss_layout_draft")
+
+    width = _snap16(snap.get("width"), 832)
+    height = _snap16(snap.get("height"), 1248)
+    canvas = "single"
+    lock_coords = False
+    summary_caption = ""
+    summary_meta: list[str] = []
+    items_xyxy: list[dict[str, Any]] = []
+
+    if isinstance(raw_draft, dict):
+        width = _snap16(raw_draft.get("width"), width)
+        height = _snap16(raw_draft.get("height"), height)
+        raw_canvas = str(raw_draft.get("canvas") or (raw_draft.get("summary") or {}).get("canvas") or "single")
+        if raw_canvas in {"single", "multi_panel", "collage"}:
+            canvas = raw_canvas
+        lock_coords = bool(raw_draft.get("lock_coordinates", False))
+        raw_summary = raw_draft.get("summary") if isinstance(raw_draft.get("summary"), dict) else {}
+        summary_caption = str(raw_summary.get("caption") or "").strip()
+        if isinstance(raw_summary.get("meta"), list):
+            summary_meta = [str(m).strip() for m in raw_summary["meta"] if str(m).strip()]
+        raw_items = raw_draft.get("items")
+        if isinstance(raw_items, list):
+            for idx, item in enumerate(raw_items[:24], start=1):
+                if not isinstance(item, dict):
+                    continue
+                raw_bbox = item.get("bbox")
+                if not isinstance(raw_bbox, list) or len(raw_bbox) != 4:
+                    continue
+                try:
+                    x1, y1, x2, y2 = [int(round(float(v))) for v in raw_bbox]
+                except (TypeError, ValueError):
+                    continue
+                items_xyxy.append(
+                    {
+                        "index": idx,
+                        "label": str(item.get("label") or "object"),
+                        "bbox": [x1, y1, x2, y2],
+                        "caption": str(item.get("caption") or "").strip(),
+                        "text": str(item.get("text") or ""),
+                    }
+                )
+    elif current_prompt and current_prompt.strip().startswith("{"):
+        try:
+            parsed = json.loads(current_prompt.strip())
+        except Exception:
+            parsed = None
+        if (
+            isinstance(parsed, dict)
+            and isinstance(parsed.get("summary"), dict)
+            and isinstance(parsed.get("items"), list)
+            and parsed.get("bbox_coord_space") in {"abs", "abs_centralized"}
+        ):
+            coord_space = parsed.get("bbox_coord_space")
+            bbox_fmt = parsed.get("bbox_format")
+            width = _snap16(parsed.get("width"), width)
+            height = _snap16(parsed.get("height"), height)
+            raw_canvas = str(parsed["summary"].get("canvas") or "single")
+            if raw_canvas in {"single", "multi_panel", "collage"}:
+                canvas = raw_canvas
+            summary_caption = str(parsed["summary"].get("caption") or "").strip()
+            if isinstance(parsed["summary"].get("meta"), list):
+                summary_meta = [str(m).strip() for m in parsed["summary"]["meta"] if str(m).strip()]
+            half_w = width // 2
+            half_h = height // 2
+            for idx, item in enumerate(parsed["items"][:24], start=1):
+                if not isinstance(item, dict):
+                    continue
+                raw_bbox = item.get("bbox")
+                if not isinstance(raw_bbox, list) or len(raw_bbox) != 4:
+                    continue
+                try:
+                    nums = [int(round(float(v))) for v in raw_bbox]
+                except (TypeError, ValueError):
+                    continue
+                if coord_space == "abs_centralized" and bbox_fmt == "yxyx":
+                    cy1, cx1, cy2, cx2 = nums
+                    box = [cx1 + half_w, cy1 + half_h, cx2 + half_w, cy2 + half_h]
+                elif coord_space == "abs" and bbox_fmt == "xyxy":
+                    box = nums
+                else:
+                    continue
+                items_xyxy.append(
+                    {
+                        "index": idx,
+                        "label": str(item.get("label") or "object"),
+                        "bbox": box,
+                        "caption": str(item.get("caption") or "").strip(),
+                        "text": str(item.get("text") or ""),
+                    }
+                )
+
+    lines = [
+        f"Canvas size: {width} × {height} px (coordinate space: abs, format: xyxy, valid bounds: 0<=x1<x2<={width}, 0<=y1<y2<={height})",
+        f"Canvas mode: {canvas}",
+    ]
+    if summary_meta:
+        lines.append(f"Current style meta: {', '.join(summary_meta)}")
+    if summary_caption:
+        lines.append(f"Current global summary.caption: {summary_caption[:320]}")
+
+    if items_xyxy:
+        if lock_coords:
+            lines.append(
+                f"Coordinate mode: LOCKED ({len(items_xyxy)} user-placed boxes). "
+                f"You MUST output EXACTLY {len(items_xyxy)} items in order (#1..#{len(items_xyxy)}) "
+                "and preserve each item's exact bbox [x1, y1, x2, y2] verbatim."
+            )
+        else:
+            lines.append(
+                f"Existing canvas boxes ({len(items_xyxy)} boxes; keep numbered mapping #1..#{len(items_xyxy)} "
+                "unless the user explicitly asks to add, remove, or rearrange boxes):"
+            )
+        for it in items_xyxy:
+            region = _describe_box_region(it["bbox"], width, height)
+            desc = f"  #{it['index']} [{it['label']}] bbox={it['bbox']} ({region})"
+            if it["label"] == "text" and it["text"]:
+                desc += f" | current text={json.dumps(it['text'], ensure_ascii=False)}"
+            if it["caption"]:
+                desc += f" | current caption={it['caption'][:140]}"
+            lines.append(desc)
+    else:
+        lines.append(
+            "Existing canvas boxes: none yet. Design 3 to 6 well-composed boxes matching the user's request "
+            f"within 0..{width} × 0..{height}."
+        )
+
+    return "\n".join(lines)
+
+
 def _infer_modality(workflow_key: str, title: str, reference_slots: list[dict[str, Any]]) -> str:
     low = f"{workflow_key} {title}".lower()
     is_video = bool(_VIDEO_RE.search(low))

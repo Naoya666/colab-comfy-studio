@@ -45,6 +45,7 @@ import {
   type LlmStreamSnapshot,
 } from '../lib/llm-api';
 import { extractClipboardFiles } from '../lib/clipboard-paste';
+import { isAnyMossLayoutJson } from '../lib/moss-layout';
 import { useBodyScrollLock } from '../lib/modal-scroll-lock';
 import { formatDateTime, keyId } from '../lib/ui-helpers';
 import { LlmPresetEditorModal } from './LlmPresetEditorModal';
@@ -76,6 +77,7 @@ export interface LlmPromptAssistantDrawerProps {
   currentPrompt: string;
   currentNegativePrompt: string;
   isJsonWorkflow: boolean;
+  allowMossLayout?: boolean;
   jsonSchemaKeys?: string[];
   gallery: GalleryAsset[];
   initialAsset?: GalleryAsset | null;
@@ -93,6 +95,7 @@ export function LlmPromptAssistantDrawer({
   currentPrompt,
   currentNegativePrompt,
   isJsonWorkflow,
+  allowMossLayout = false,
   jsonSchemaKeys,
   gallery,
   initialAsset,
@@ -293,10 +296,11 @@ export function LlmPromptAssistantDrawer({
       workflow_key: workflow?.workflow_key,
       workflow_version: workflow?.workflow_version,
       isJsonMode: isJsonWorkflow,
+      allowMossLayout,
       hasEffectiveNegative,
       jsonSchemaKeys,
     });
-  }, [activeGen, workflow?.workflow_key, workflow?.workflow_version, isJsonWorkflow, hasEffectiveNegative, jsonSchemaKeys]);
+  }, [activeGen, workflow?.workflow_key, workflow?.workflow_version, isJsonWorkflow, allowMossLayout, hasEffectiveNegative, jsonSchemaKeys]);
 
   useEffect(() => {
     setApplyNegative(backfillCompat.allowNegative && Boolean(editNegative.trim()));
@@ -615,6 +619,9 @@ export function LlmPromptAssistantDrawer({
     || (activeGen == null && dryContext?.resolved_output_mode === 'dual')
     || Boolean(editNegative.trim());
   const isJsonOutput = activeGen?.output_mode === 'workflow_json' || (!activeGen && isJsonWorkflow);
+  const isMossLayoutOutput = Boolean(
+    isJsonOutput && allowMossLayout && !isJsonWorkflow && isAnyMossLayoutJson(activeGen?.parsed?.json_output ?? editPositive),
+  );
   const imageAssets = gallery.filter((a) => a.mime.startsWith('image/') && a.local_offloaded !== true);
 
   const drawerNode = (
@@ -1007,7 +1014,16 @@ export function LlmPromptAssistantDrawer({
 
                       {/* 回填与存库动作 */}
                       <div className={llmStyles.toolbarRow}>
-                        {isJsonOutput ? (
+                        {isMossLayoutOutput ? (
+                          <button
+                            type="button"
+                            className="button small"
+                            disabled={!backfillCompat.canBackfill || !editPositive.trim()}
+                            onClick={() => handleBackfillClick('replace')}
+                          >
+                            套用为 MOSS 坐标排版
+                          </button>
+                        ) : isJsonOutput ? (
                           <>
                             <button
                               type="button"

@@ -47,7 +47,7 @@ from .llm_presets import (
     render_preset_messages,
     resolve_output_mode,
 )
-from .llm_workflow_context import build_workflow_context
+from .llm_workflow_context import build_moss_layout_context, build_workflow_context
 from .reverse_stage import delete_stage as delete_reverse_stage
 from .security import hash_request
 from .storage import asset_path
@@ -886,6 +886,7 @@ def start_generation(
             "lora_triggers": wf_ctx["lora_triggers"],
             "fixed_prompts": wf_ctx["fixed_prompts"],
             "json_schema": wf_ctx["json_schema"],
+            "moss_layout_context": build_moss_layout_context(params_snapshot, str(payload.get("current_prompt") or "")),
             "current_prompt": str(payload.get("current_prompt") or ""),
             "current_negative_prompt": str(payload.get("current_negative_prompt") or ""),
             "attached_images_info": attached_info,

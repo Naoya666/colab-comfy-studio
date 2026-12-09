@@ -47,6 +47,7 @@ const CREATION_MACROS = [
   '{{lora_triggers}}',
   '{{fixed_prompts}}',
   '{{json_schema}}',
+  '{{moss_layout_context}}',
   '{{current_prompt}}',
   '{{current_negative_prompt}}',
   '{{attached_images_info}}',

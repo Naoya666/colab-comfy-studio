@@ -38,3 +38,37 @@
   display: block;
   margin: 0 auto;
 }
+
+.mossBanner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 8px 11px;
+  border-radius: var(--r-md);
+  border: 1px solid color-mix(in srgb, #3b82f6 42%, var(--line));
+  background: color-mix(in srgb, #3b82f6 10%, var(--card-2));
+  font-size: 0.8rem;
+}
+
+.mossBannerTitle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--text);
+}
+
+.mossWarnBanner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 8px 11px;
+  border-radius: var(--r-md);
+  border: 1px solid var(--warning-line);
+  background: var(--warning-bg);
+  color: var(--warning);
+  font-size: 0.78rem;
+}

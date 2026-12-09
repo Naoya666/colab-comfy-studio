@@ -41,7 +41,7 @@ from .llm_runner import (
     start_generation,
     stream_generation_sse,
 )
-from .llm_workflow_context import build_workflow_context
+from .llm_workflow_context import build_moss_layout_context, build_workflow_context
 
 settings_router = APIRouter(prefix="/api/settings/llm", tags=["llm settings"])
 llm_router = APIRouter(prefix="/api/llm", tags=["llm prompt assistant"])
@@ -275,6 +275,7 @@ def post_presets_dry_run(
         "lora_triggers": wf_ctx["lora_triggers"],
         "fixed_prompts": wf_ctx["fixed_prompts"],
         "json_schema": wf_ctx["json_schema"],
+        "moss_layout_context": build_moss_layout_context(params_snapshot, str(body.get("current_prompt") or "")),
         "current_prompt": str(body.get("current_prompt") or ""),
         "current_negative_prompt": str(body.get("current_negative_prompt") or ""),
         "attached_images_info": attached_info,

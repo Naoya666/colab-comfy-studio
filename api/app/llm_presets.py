@@ -368,6 +368,75 @@ BUILTIN_PRESETS: tuple[dict[str, Any], ...] = (
         "postprocess": _default_postprocess(),
     },
     {
+        "id": "builtin:creation_moss_layout",
+        "name": "MOSS 坐标排版 · 海报 / 漫画分镜",
+        "description": "面向 MOSS-Image 原生 JSON 坐标排版：读取画布上已画好的编号框（#1/#2/…）按框填词并锁定坐标，或按画布尺寸自动规划海报与漫画分镜。",
+        "scope": "creation",
+        "output_mode": "workflow_json",
+        "readonly": True,
+        "provider_id": None,
+        "model_override": None,
+        "sampling": {**_default_sampling(), "temperature": 0.55, "max_tokens": 3072},
+        "messages": [
+            {
+                "id": "blk_sys",
+                "name": "MOSS 坐标排版系统指令",
+                "role": "system",
+                "enabled": True,
+                "attach_images": False,
+                "content": (
+                    "You are a MOSS-Image visual layout & poster/comic director inside Colab GPU Studio.\n"
+                    "You translate user ideas (and optional per-box numbered instructions like #1, #2, #3, #4) "
+                    "into a strict MOSS Layout JSON object in top-left pixel coordinates (bbox_coord_space='abs', bbox_format='xyxy').\n\n"
+                    "Output ONLY a single valid JSON object with NO markdown fences and NO commentary, using this exact structure:\n"
+                    "{\n"
+                    '  "width": <int, multiple of 16>,\n'
+                    '  "height": <int, multiple of 16>,\n'
+                    '  "bbox_coord_space": "abs",\n'
+                    '  "bbox_format": "xyxy",\n'
+                    '  "summary": {\n'
+                    '    "canvas": "single" | "multi_panel" | "collage",\n'
+                    '    "meta": ["poster", "editorial", ...],\n'
+                    '    "caption": "Vivid natural-language English description of the overall art style, palette, lighting, camera/texture, and composition."\n'
+                    "  },\n"
+                    '  "items": [\n'
+                    "    {\n"
+                    '      "index": 1,\n'
+                    '      "label": "character" | "object" | "text",\n'
+                    '      "caption": "Vivid English visual description of this region (pose, expression, props, panel action, occlusion/depth, or font style/color/material for text).",\n'
+                    '      "text": "Exact rendered text string (REQUIRED ONLY when label is \'text\'; preserve user\'s Chinese/English copy and use \\n for line breaks; omit for non-text items).",\n'
+                    '      "bbox": [x1, y1, x2, y2]\n'
+                    "    }\n"
+                    "  ]\n"
+                    "}\n\n"
+                    "Strict Rules:\n"
+                    "1. All captions (summary.caption and each item.caption) MUST be fluent, concrete natural-language English (avoid Danbooru underscore tags).\n"
+                    "2. When label is 'text', put the exact visible lettering (Chinese, English, or bilingual) in item.text, and describe typography style, color, weight, and layering in item.caption.\n"
+                    "3. Respect the active canvas layout context below. When Coordinate mode is LOCKED, keep the EXACT item count, exact index order #1..#N, and exact bbox [x1, y1, x2, y2] for every box! Map user's #1/#2/... descriptions strictly to the matching box number.\n"
+                    "4. For overlapping boxes (e.g. a character in front of a masthead headline), explicitly describe the foreground/background occlusion relationship in captions.\n"
+                    "5. Every bbox MUST satisfy 0 <= x1 < x2 <= width and 0 <= y1 < y2 <= height.\n\n"
+                    "{{workflow_context}}\n\n"
+                    "Active MOSS Canvas Layout Context:\n{{moss_layout_context}}"
+                ),
+            },
+            {
+                "id": "blk_user",
+                "name": "画框需求与用户输入",
+                "role": "user",
+                "enabled": True,
+                "attach_images": True,
+                "content": (
+                    "Previous JSON draft: {{previous_json}}\n"
+                    "Attached reference images: {{attached_images_info}}\n\n"
+                    "User layout & per-box instructions:\n{{user_input}}"
+                ),
+            },
+        ],
+        "prefill_stitch": True,
+        "skip_prefill_if_unsupported": True,
+        "postprocess": _default_postprocess(),
+    },
+    {
         "id": "builtin:reverse_default",
         "name": "默认 · 通用视觉反推",
         "description": "注入反推输出风格说明，完整兼容 5 种反推输出风格（详细/精简英文、中文、Danbooru、JSON）。",
@@ -1118,8 +1187,27 @@ def parse_llm_output(
         if regex_match:
             candidate = _first_match_text(regex_match)
         candidate = strip_markdown_json_fence(candidate)
+        json_obj = None
+        last_exc: Exception | None = None
         try:
             json_obj = parse_json_prompt(candidate)
+        except (ValueError, RecursionError) as exc:
+            last_exc = exc
+            # Fallback: extract embedded fenced block or outermost {...} object if LLM included prose
+            fence_m = re.search(r"```(?:json)?\s*\r?\n([\s\S]*?)\r?\n?\s*```", candidate, re.IGNORECASE)
+            extracted = fence_m.group(1).strip() if fence_m else ""
+            if not extracted:
+                first_brace = candidate.find("{")
+                last_brace = candidate.rfind("}")
+                if first_brace >= 0 and last_brace > first_brace:
+                    extracted = candidate[first_brace : last_brace + 1].strip()
+            if extracted and extracted != candidate:
+                try:
+                    json_obj = parse_json_prompt(extracted)
+                    last_exc = None
+                except (ValueError, RecursionError):
+                    pass
+        if json_obj is not None:
             schema_warnings = validate_json_against_schema(json_obj, json_schema)
             return {
                 "positive": json.dumps(json_obj, ensure_ascii=False, indent=2),
@@ -1129,16 +1217,15 @@ def parse_llm_output(
                 "fallback_used": False,
                 "parse_warning": "; ".join(warnings),
             }, combined_thinking
-        except (ValueError, RecursionError) as exc:
-            warnings.append(f"JSON 解析失败：{exc}")
-            return {
-                "positive": cleaned,
-                "negative": "",
-                "json_output": None,
-                "json_schema_warnings": [],
-                "fallback_used": True,
-                "parse_warning": "; ".join(warnings),
-            }, combined_thinking
+        warnings.append(f"JSON 解析失败：{last_exc}")
+        return {
+            "positive": cleaned,
+            "negative": "",
+            "json_output": None,
+            "json_schema_warnings": [],
+            "fallback_used": True,
+            "parse_warning": "; ".join(warnings),
+        }, combined_thinking
 
     if resolved_mode == "dual":
         pos = _extract_tag(cleaned, pos_tag)

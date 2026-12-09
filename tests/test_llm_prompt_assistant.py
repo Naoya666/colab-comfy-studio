@@ -361,9 +361,9 @@ def test_m2_effective_slots_presets_macros_and_dry_run(llm_env):
     assert any("subject" in w for w in parsed_json["json_schema_warnings"])
 
     with TestClient(app) as client:
-        # 8 builtin presets
+        # 9 builtin presets (including MOSS layout)
         all_presets = client.get("/api/llm/presets").json()["data"]["presets"]
-        assert len(all_presets) == len(BUILTIN_PRESETS) == 8
+        assert len(all_presets) == len(BUILTIN_PRESETS) == 9
 
         # Builtin readonly protection -> 403
         assert client.patch("/api/llm/presets/builtin:creation_smart_expand", json={"name": "hack"}).status_code == 403
