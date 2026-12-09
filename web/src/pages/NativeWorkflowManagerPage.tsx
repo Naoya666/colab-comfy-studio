@@ -14,17 +14,18 @@ import {
   Link2,
   List,
   Loader2,
+  MoreHorizontal,
   Network,
   Pencil,
   Puzzle,
   RefreshCw,
   Search,
+  SlidersHorizontal,
   Sparkles,
   Star,
   Tag,
   Trash2,
   Upload,
-  Wifi,
   X,
 } from 'lucide-react';
 import { apiMessage, backfillNativeOutputAttributions } from '../lib/gpu-api';
@@ -131,6 +132,27 @@ export function NativeWorkflowManagerPage({
   const [exportingId, setExportingId] = useState('');
   const [exportingTavernId, setExportingTavernId] = useState('');
   const [backfillingCovers, setBackfillingCovers] = useState(false);
+  const [moreMenuOpen, setMoreMenuOpen] = useState(false);
+  const [filtersOpen, setFiltersOpen] = useState(false);
+  const moreMenuRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!moreMenuOpen) return;
+    const onPointerDown = (e: PointerEvent) => {
+      if (moreMenuRef.current && !moreMenuRef.current.contains(e.target as Node)) {
+        setMoreMenuOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setMoreMenuOpen(false);
+    };
+    window.addEventListener('pointerdown', onPointerDown);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('pointerdown', onPointerDown);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [moreMenuOpen]);
 
   const loadOverview = useCallback(async (forceRefresh = false, silentFollowUp = false) => {
     if (swrTimerRef.current != null) {
@@ -779,149 +801,137 @@ export function NativeWorkflowManagerPage({
     );
   }
 
+  const activeSecondaryFilterCount =
+    (bucket !== 'active' ? 1 : 0) +
+    (bucket === 'active' && capFilter !== 'all' ? 1 : 0) +
+    (sortMode !== 'recent_prep' ? 1 : 0);
+
   return (
     <div className={styles.stack}>
       <section className={styles.card}>
-        <div className={styles.cardHead}>
-          <div>
+        <div className={orgStyles.managerHead}>
+          <div className={orgStyles.managerHeadTitle}>
             <h2>原生工作流</h2>
-            <p className="muted small" style={{ margin: '4px 0 0' }}>
-              统一管理 Google Drive 与在线 ComfyUI 画布工作流，支持封面图、架构分类、离线/在线导入、节点图预览与模型依赖检测。
-            </p>
-          </div>
-          <div className="actions" style={{ gap: 8, flexWrap: 'wrap' }}>
-            {overview?.drive_account_alias && (
-              <span className="pill" title="当前绑定的 Google Drive 工作区账号">
-                <Cloud size={13} aria-hidden />
-                {overview.drive_account_alias}
+            <div className={orgStyles.managerStatusLine}>
+              {overview?.drive_account_alias && (
+                <>
+                  <span className={orgStyles.managerStatusItem} title="当前绑定的 Google Drive 工作区账号">
+                    <Cloud size={12} aria-hidden />
+                    {overview.drive_account_alias}
+                  </span>
+                  <span aria-hidden>·</span>
+                </>
+              )}
+              <span
+                className={orgStyles.managerStatusItem}
+                title={onlineNativeReady ? '实时原生 ComfyUI 实例在线，导入将直接推送到画布' : '当前无运行中的原生实例，导入将离线写入 Google Drive'}
+              >
+                <span className={orgStyles.managerStatusDot} data-online={onlineNativeReady} aria-hidden />
+                {onlineNativeReady ? '在线就绪' : '离线 Drive'}
               </span>
-            )}
-            <span
-              className="pill"
-              title={onlineNativeReady ? '实时原生 ComfyUI 实例在线，导入将直接推送到画布' : '当前无运行中的原生实例，导入将离线写入 Google Drive'}
-            >
-              {onlineNativeReady ? <Wifi size={13} aria-hidden /> : <Cloud size={13} aria-hidden />}
-              {onlineNativeReady ? '在线实例就绪' : '离线 Drive 模式'}
-            </span>
+            </div>
+          </div>
+          <div className={orgStyles.managerHeadActions}>
             <button
               type="button"
-              className="button secondary small"
+              className={orgStyles.managerIconBtn}
               disabled={refreshing}
+              aria-label={refreshing ? '刷新中' : bgSyncing ? '同步中' : '刷新工作流'}
               title={bgSyncing ? '已从本地缓存秒开，正在后台同步 Google Drive 最新变更' : '立即从 Google Drive 强制刷新'}
               onClick={() => void loadOverview(true)}
             >
-              <RefreshCw size={14} className={refreshing || bgSyncing ? styles.spin : undefined} aria-hidden />
-              {refreshing ? '刷新中…' : bgSyncing ? '同步中…' : '刷新'}
+              <RefreshCw size={15} className={refreshing || bgSyncing ? styles.spin : undefined} aria-hidden />
             </button>
-            <button
-              type="button"
-              className="button secondary small"
-              disabled={backfillingCovers || !driveConnected}
-              title="扫描 Drive 历史 PNG 作品元数据，自动归属来源工作流并为无封面的工作流补全封面"
-              onClick={() => void handleBackfillCovers()}
-            >
-              {backfillingCovers ? (
-                <Loader2 size={14} className={styles.spin} aria-hidden />
-              ) : (
-                <Sparkles size={14} aria-hidden />
+            <div className={orgStyles.moreMenuWrap} ref={moreMenuRef}>
+              <button
+                type="button"
+                className={orgStyles.managerIconBtn}
+                data-active={moreMenuOpen}
+                aria-haspopup="menu"
+                aria-expanded={moreMenuOpen}
+                aria-label="更多操作"
+                title="预设工作流库、管理分类、补全封面"
+                onClick={() => setMoreMenuOpen((v) => !v)}
+              >
+                {backfillingCovers ? (
+                  <Loader2 size={15} className={styles.spin} aria-hidden />
+                ) : (
+                  <MoreHorizontal size={16} aria-hidden />
+                )}
+              </button>
+              {moreMenuOpen && (
+                <div className={orgStyles.moreMenuPopover} role="menu" aria-label="更多工作流操作">
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className={orgStyles.moreMenuItem}
+                    onClick={() => {
+                      setMoreMenuOpen(false);
+                      setShowPresetLibrary(true);
+                    }}
+                  >
+                    <Sparkles size={14} aria-hidden />
+                    预设工作流库
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className={orgStyles.moreMenuItem}
+                    onClick={() => {
+                      setMoreMenuOpen(false);
+                      setShowCategoryModal(true);
+                    }}
+                  >
+                    <Tag size={14} aria-hidden />
+                    管理分类
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className={orgStyles.moreMenuItem}
+                    disabled={backfillingCovers || !driveConnected}
+                    title="扫描 Drive 历史 PNG 作品元数据，自动归属来源工作流并为无封面的工作流补全封面"
+                    onClick={() => {
+                      setMoreMenuOpen(false);
+                      void handleBackfillCovers();
+                    }}
+                  >
+                    {backfillingCovers ? (
+                      <Loader2 size={14} className={styles.spin} aria-hidden />
+                    ) : (
+                      <Sparkles size={14} aria-hidden />
+                    )}
+                    {backfillingCovers ? '正在补全封面…' : '补全封面'}
+                  </button>
+                </div>
               )}
-              {backfillingCovers ? '扫描中…' : '补全封面'}
-            </button>
-            <button
-              type="button"
-              className="button secondary small"
-              onClick={() => setShowCategoryModal(true)}
-            >
-              <Tag size={14} aria-hidden />管理分类
-            </button>
-            <button
-              type="button"
-              className="button secondary small"
-              onClick={() => setShowPresetLibrary(true)}
-            >
-              <Sparkles size={14} aria-hidden />预设工作流库
-            </button>
+            </div>
             <button
               type="button"
               className="button small"
               disabled={!adminRole || (!onlineNativeReady && !driveConnected)}
-              title={!adminRole ? '仅管理员可导入工作流' : undefined}
+              title={!adminRole ? '仅管理员可导入工作流' : '导入工作流 JSON / PNG / 链接'}
               onClick={() => {
                 setActivePendingImport(null);
                 setShowImportModal(true);
               }}
             >
-              <Upload size={14} aria-hidden />导入工作流
+              <Upload size={14} aria-hidden />
+              <span className={orgStyles.importLabelShort}>导入</span>
+              <span className={orgStyles.importLabelFull}>导入工作流</span>
             </button>
           </div>
         </div>
 
-        {/* Status bucket tabs */}
-        <div className={orgStyles.managerToolbar} style={{ marginTop: 12 }}>
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
-            <div className={orgStyles.familyBar} role="tablist" aria-label="工作流目录">
-              <button
-                type="button"
-                role="tab"
-                aria-selected={bucket === 'active'}
-                className={orgStyles.familyChip}
-                data-active={bucket === 'active'}
-                onClick={() => { setBucket('active'); setCategoryFilter('__all__'); setCapFilter('all'); }}
-              >
-                工作流 <span className={orgStyles.familyChipCount}>{unifiedActiveItems.length}</span>
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={bucket === 'archived'}
-                className={orgStyles.familyChip}
-                data-active={bucket === 'archived'}
-                onClick={() => { setBucket('archived'); setCategoryFilter('__all__'); setCapFilter('all'); }}
-              >
-                已归档 <span className={orgStyles.familyChipCount}>{archivedCount}</span>
-              </button>
-              {hiddenItems.length > 0 && (
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={bucket === 'hidden'}
-                  className={orgStyles.familyChip}
-                  data-active={bucket === 'hidden'}
-                  onClick={() => { setBucket('hidden'); setCategoryFilter('__all__'); setCapFilter('all'); }}
-                >
-                  已隐藏 <span className={orgStyles.familyChipCount}>{hiddenItems.length}</span>
-                </button>
-              )}
-            </div>
-
-            {bucket === 'active' && (
-              <div className={orgStyles.viewToggle} role="group" aria-label="API 形态筛选">
-                <button type="button" data-active={capFilter === 'all'} onClick={() => setCapFilter('all')}>
-                  全部 ({bucketItems.length})
-                </button>
-                <button type="button" data-active={capFilter === 'runnable'} onClick={() => setCapFilter('runnable')}>
-                  可创作 ({capCounts.runnable})
-                </button>
-                <button type="button" data-active={capFilter === 'canvas_only'} onClick={() => setCapFilter('canvas_only')}>
-                  仅画布 ({capCounts.canvasOnly})
-                </button>
-                {capCounts.pureApi > 0 && (
-                  <button type="button" data-active={capFilter === 'pure_api'} onClick={() => setCapFilter('pure_api')}>
-                    纯 API ({capCounts.pureApi})
-                  </button>
-                )}
-              </div>
-            )}
-          </div>
-
-          {/* Search + Sort + View toggle */}
-          <div className={orgStyles.toolbar}>
+        {/* Compact search + filter + category toolbar */}
+        <div className={orgStyles.managerToolbar} style={{ marginTop: 10 }}>
+          <div className={orgStyles.managerSearchRow}>
             <div className={orgStyles.searchWrap}>
               <Search size={15} className={orgStyles.searchIcon} aria-hidden />
               <input
                 type="text"
                 className={orgStyles.searchInput}
-                placeholder="搜索名称、路径、分类、简介或提示词笔记…"
+                placeholder="搜索名称、路径、分类或笔记…"
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
               />
@@ -936,35 +946,152 @@ export function NativeWorkflowManagerPage({
                 </button>
               )}
             </div>
-
-            <select
-              aria-label="排序方式"
-              className={orgStyles.sortSelect}
-              value={sortMode}
-              onChange={(e) => setSortMode(e.target.value as WorkflowSortMode)}
+            <button
+              type="button"
+              className={orgStyles.managerFilterBtn}
+              data-active={filtersOpen || activeSecondaryFilterCount > 0}
+              aria-expanded={filtersOpen}
+              aria-label="展开筛选与视图选项"
+              onClick={() => setFiltersOpen((v) => !v)}
             >
-              <option value="recent_prep">收藏与最近预热</option>
-              <option value="modified">最近修改</option>
-              <option value="name">按名称排序</option>
-            </select>
-
-            <div className={orgStyles.viewToggle} role="group" aria-label="视图切换">
-              <button
-                type="button"
-                data-active={viewMode === 'grid'}
-                onClick={() => setViewMode('grid')}
-              >
-                <LayoutGrid size={13} aria-hidden />卡片
-              </button>
-              <button
-                type="button"
-                data-active={viewMode === 'list'}
-                onClick={() => setViewMode('list')}
-              >
-                <List size={13} aria-hidden />列表
-              </button>
-            </div>
+              <SlidersHorizontal size={14} aria-hidden />
+              <span>筛选</span>
+              {activeSecondaryFilterCount > 0 && (
+                <span className={orgStyles.managerFilterBadge}>{activeSecondaryFilterCount}</span>
+              )}
+            </button>
           </div>
+
+          {!filtersOpen && activeSecondaryFilterCount > 0 && (
+            <div className={orgStyles.activeFilterChips}>
+              {bucket !== 'active' && (
+                <button
+                  type="button"
+                  className={orgStyles.activeFilterChip}
+                  onClick={() => { setBucket('active'); setCategoryFilter('__all__'); setCapFilter('all'); }}
+                >
+                  {bucket === 'archived' ? '已归档' : '已隐藏'}
+                  <X size={12} aria-hidden />
+                </button>
+              )}
+              {bucket === 'active' && capFilter !== 'all' && (
+                <button
+                  type="button"
+                  className={orgStyles.activeFilterChip}
+                  onClick={() => setCapFilter('all')}
+                >
+                  {capFilter === 'runnable' ? '可创作' : capFilter === 'canvas_only' ? '仅画布' : '纯 API'}
+                  <X size={12} aria-hidden />
+                </button>
+              )}
+              {sortMode !== 'recent_prep' && (
+                <button
+                  type="button"
+                  className={orgStyles.activeFilterChip}
+                  onClick={() => setSortMode('recent_prep')}
+                >
+                  {sortMode === 'modified' ? '最近修改' : '按名称排序'}
+                  <X size={12} aria-hidden />
+                </button>
+              )}
+            </div>
+          )}
+
+          {filtersOpen && (
+            <div className={orgStyles.managerFilterDrawer}>
+              <div className={orgStyles.managerFilterGroup}>
+                <span className={orgStyles.managerFilterLabel}>目录</span>
+                <div className={orgStyles.familyBar} role="tablist" aria-label="工作流目录" style={{ paddingBottom: 0 }}>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={bucket === 'active'}
+                    className={orgStyles.familyChip}
+                    data-active={bucket === 'active'}
+                    onClick={() => { setBucket('active'); setCategoryFilter('__all__'); setCapFilter('all'); }}
+                  >
+                    工作流 <span className={orgStyles.familyChipCount}>{unifiedActiveItems.length}</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={bucket === 'archived'}
+                    className={orgStyles.familyChip}
+                    data-active={bucket === 'archived'}
+                    onClick={() => { setBucket('archived'); setCategoryFilter('__all__'); setCapFilter('all'); }}
+                  >
+                    已归档 <span className={orgStyles.familyChipCount}>{archivedCount}</span>
+                  </button>
+                  {hiddenItems.length > 0 && (
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={bucket === 'hidden'}
+                      className={orgStyles.familyChip}
+                      data-active={bucket === 'hidden'}
+                      onClick={() => { setBucket('hidden'); setCategoryFilter('__all__'); setCapFilter('all'); }}
+                    >
+                      已隐藏 <span className={orgStyles.familyChipCount}>{hiddenItems.length}</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {bucket === 'active' && (
+                <div className={orgStyles.managerFilterGroup}>
+                  <span className={orgStyles.managerFilterLabel}>形态</span>
+                  <div className={orgStyles.viewToggle} role="group" aria-label="API 形态筛选">
+                    <button type="button" data-active={capFilter === 'all'} onClick={() => setCapFilter('all')}>
+                      全部 ({bucketItems.length})
+                    </button>
+                    <button type="button" data-active={capFilter === 'runnable'} onClick={() => setCapFilter('runnable')}>
+                      可创作 ({capCounts.runnable})
+                    </button>
+                    <button type="button" data-active={capFilter === 'canvas_only'} onClick={() => setCapFilter('canvas_only')}>
+                      仅画布 ({capCounts.canvasOnly})
+                    </button>
+                    {capCounts.pureApi > 0 && (
+                      <button type="button" data-active={capFilter === 'pure_api'} onClick={() => setCapFilter('pure_api')}>
+                        纯 API ({capCounts.pureApi})
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              <div className={orgStyles.managerFilterGroup}>
+                <span className={orgStyles.managerFilterLabel}>排序与视图</span>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                  <select
+                    aria-label="排序方式"
+                    className={orgStyles.sortSelect}
+                    value={sortMode}
+                    onChange={(e) => setSortMode(e.target.value as WorkflowSortMode)}
+                  >
+                    <option value="recent_prep">收藏与最近预热</option>
+                    <option value="modified">最近修改</option>
+                    <option value="name">按名称排序</option>
+                  </select>
+                  <div className={orgStyles.viewToggle} role="group" aria-label="视图切换">
+                    <button
+                      type="button"
+                      data-active={viewMode === 'grid'}
+                      onClick={() => setViewMode('grid')}
+                    >
+                      <LayoutGrid size={13} aria-hidden />卡片
+                    </button>
+                    <button
+                      type="button"
+                      data-active={viewMode === 'list'}
+                      onClick={() => setViewMode('list')}
+                    >
+                      <List size={13} aria-hidden />列表
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
 
           {/* Architecture / Category pills */}
           <div className={orgStyles.familyBar} aria-label="分类筛选">
@@ -1025,17 +1152,17 @@ export function NativeWorkflowManagerPage({
           <div style={{ padding: '32px 12px', textAlign: 'center', display: 'grid', gap: 10, justifyItems: 'center' }}>
             <FolderOpen size={28} strokeWidth={1.4} className="muted" aria-hidden />
             <p className="muted small" style={{ margin: 0 }}>
-              {query || categoryFilter !== '__all__'
+              {query || categoryFilter !== '__all__' || capFilter !== 'all'
                 ? '没有符合当前筛选条件的工作流。'
                 : bucket === 'active'
-                  ? 'Google Drive 画布目录中还没有工作流，可点击右上角「导入工作流」上传 JSON / PNG / 链接。'
+                  ? 'Google Drive 画布目录中还没有工作流，可点击右上角「导入」上传 JSON / PNG / 链接。'
                   : '当前目录下暂无工作流。'}
             </p>
-            {(query || categoryFilter !== '__all__') && (
+            {(query || categoryFilter !== '__all__' || capFilter !== 'all') && (
               <button
                 type="button"
                 className="button secondary small"
-                onClick={() => { setQuery(''); setCategoryFilter('__all__'); }}
+                onClick={() => { setQuery(''); setCategoryFilter('__all__'); setCapFilter('all'); }}
               >
                 清除筛选
               </button>

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowDown,
@@ -84,23 +84,62 @@ export function NativeWorkflowMetadataModal({
   const [favorite, setFavorite] = useState(Boolean(workflow.favorite));
   const [hidden, setHidden] = useState(Boolean(workflow.hidden));
   const [coverSearch, setCoverSearch] = useState('');
-  const [onlyOwnOutputs, setOnlyOwnOutputs] = useState(false);
-  const [nativeOutputs, setNativeOutputs] = useState<NativeOutputAsset[]>([]);
+  const [debouncedCoverSearch, setDebouncedCoverSearch] = useState('');
+  const [coverScope, setCoverScope] = useState<'own' | 'all'>('all');
+  const scopeTouchedRef = useRef(false);
+  const [ownCovers, setOwnCovers] = useState<{ items: NativeOutputAsset[]; total: number; hasMore: boolean }>({
+    items: [],
+    total: 0,
+    hasMore: false,
+  });
+  const [allCovers, setAllCovers] = useState<{ items: NativeOutputAsset[]; total: number; hasMore: boolean }>({
+    items: [],
+    total: 0,
+    hasMore: false,
+  });
+  const [searchCovers, setSearchCovers] = useState<{ items: NativeOutputAsset[]; total: number; hasMore: boolean }>({
+    items: [],
+    total: 0,
+    hasMore: false,
+  });
   const [loadingCovers, setLoadingCovers] = useState(true);
+  const [searchingCovers, setSearchingCovers] = useState(false);
+  const [loadingMoreCovers, setLoadingMoreCovers] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
   const currentWfKey = nativeWorkflowPrefKey(workflow);
+  const COVER_PAGE_SIZE = 48;
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => setDebouncedCoverSearch(coverSearch.trim()), 200);
+    return () => window.clearTimeout(timer);
+  }, [coverSearch]);
 
   useEffect(() => {
     const controller = new AbortController();
     let alive = true;
     setLoadingCovers(true);
-    getNativeOutputs({ mediaType: 'image', limit: 120 }, controller.signal)
-      .then((page) => {
-        if (alive) setNativeOutputs(page.items || []);
-      })
-      .catch(() => {
-        if (alive) setNativeOutputs([]);
+    Promise.all([
+      getNativeOutputs(
+        { mediaType: 'image', workflowKey: currentWfKey, limit: COVER_PAGE_SIZE, offset: 0 },
+        controller.signal,
+      ).catch(() => null),
+      getNativeOutputs(
+        { mediaType: 'image', limit: COVER_PAGE_SIZE, offset: 0 },
+        controller.signal,
+      ).catch(() => null),
+    ])
+      .then(([ownPage, allPage]) => {
+        if (!alive) return;
+        const ownItems = (ownPage?.items || []).filter((a) => (a.mime || '').startsWith('image/'));
+        const ownTotal = typeof ownPage?.total === 'number' ? ownPage.total : ownItems.length;
+        const allItems = (allPage?.items || []).filter((a) => (a.mime || '').startsWith('image/'));
+        const allTotal = typeof allPage?.total === 'number' ? allPage.total : allItems.length;
+        setOwnCovers({ items: ownItems, total: ownTotal, hasMore: Boolean(ownPage?.has_more) });
+        setAllCovers({ items: allItems, total: allTotal, hasMore: Boolean(allPage?.has_more) });
+        if (!scopeTouchedRef.current) {
+          setCoverScope(ownTotal > 0 ? 'own' : 'all');
+        }
       })
       .finally(() => {
         if (alive) setLoadingCovers(false);
@@ -109,30 +148,108 @@ export function NativeWorkflowMetadataModal({
       alive = false;
       controller.abort();
     };
-  }, []);
+  }, [currentWfKey]);
+
+  useEffect(() => {
+    if (!debouncedCoverSearch) {
+      setSearchingCovers(false);
+      return;
+    }
+    const controller = new AbortController();
+    let alive = true;
+    setSearchingCovers(true);
+    getNativeOutputs(
+      {
+        mediaType: 'image',
+        workflowKey: coverScope === 'own' ? currentWfKey : '',
+        q: debouncedCoverSearch,
+        limit: COVER_PAGE_SIZE,
+        offset: 0,
+      },
+      controller.signal,
+    )
+      .then((page) => {
+        if (!alive) return;
+        const items = (page.items || []).filter((a) => (a.mime || '').startsWith('image/'));
+        setSearchCovers({
+          items,
+          total: typeof page.total === 'number' ? page.total : items.length,
+          hasMore: Boolean(page.has_more),
+        });
+      })
+      .catch(() => {
+        if (alive) setSearchCovers({ items: [], total: 0, hasMore: false });
+      })
+      .finally(() => {
+        if (alive) setSearchingCovers(false);
+      });
+    return () => {
+      alive = false;
+      controller.abort();
+    };
+  }, [debouncedCoverSearch, coverScope, currentWfKey]);
 
   useEffect(() => {
     setCoverBroken(false);
   }, [coverAssetId]);
 
-  const ownOutputCount = useMemo(
-    () => nativeOutputs.filter((a) => a.workflow_key === currentWfKey).length,
-    [nativeOutputs, currentWfKey],
-  );
+  const activeCoverState = debouncedCoverSearch
+    ? searchCovers
+    : coverScope === 'own'
+      ? ownCovers
+      : allCovers;
+  const imageAssets = activeCoverState.items;
+  const activeCoverTotal = activeCoverState.total;
+  const activeCoverHasMore = activeCoverState.hasMore;
 
-  const imageAssets = useMemo(() => {
-    const q = coverSearch.trim().toLowerCase();
-    return nativeOutputs
-      .filter((a) => (a.mime || '').startsWith('image/'))
-      .filter((a) => !onlyOwnOutputs || a.workflow_key === currentWfKey)
-      .filter((a) => !q || (a.filename || '').toLowerCase().includes(q) || a.id.toLowerCase().includes(q))
-      .sort((a, b) => {
-        const aOwn = a.workflow_key === currentWfKey ? 1 : 0;
-        const bOwn = b.workflow_key === currentWfKey ? 1 : 0;
-        return bOwn - aOwn;
-      })
-      .slice(0, 60);
-  }, [nativeOutputs, coverSearch, onlyOwnOutputs, currentWfKey]);
+  async function handleLoadMoreCovers() {
+    if (loadingMoreCovers || !activeCoverHasMore) return;
+    setLoadingMoreCovers(true);
+    try {
+      const page = await getNativeOutputs({
+        mediaType: 'image',
+        workflowKey: coverScope === 'own' ? currentWfKey : '',
+        q: debouncedCoverSearch,
+        limit: COVER_PAGE_SIZE,
+        offset: imageAssets.length,
+      });
+      const nextItems = (page.items || []).filter((a) => (a.mime || '').startsWith('image/'));
+      const mergeUnique = (prev: NativeOutputAsset[], incoming: NativeOutputAsset[]) => {
+        const seen = new Set(prev.map((a) => a.id));
+        const merged = [...prev];
+        for (const item of incoming) {
+          if (!seen.has(item.id)) {
+            seen.add(item.id);
+            merged.push(item);
+          }
+        }
+        return merged;
+      };
+      if (debouncedCoverSearch) {
+        setSearchCovers((prev) => ({
+          items: mergeUnique(prev.items, nextItems),
+          total: typeof page.total === 'number' ? page.total : prev.total,
+          hasMore: Boolean(page.has_more),
+        }));
+      } else if (coverScope === 'own') {
+        setOwnCovers((prev) => ({
+          items: mergeUnique(prev.items, nextItems),
+          total: typeof page.total === 'number' ? page.total : prev.total,
+          hasMore: Boolean(page.has_more),
+        }));
+      } else {
+        setAllCovers((prev) => ({
+          items: mergeUnique(prev.items, nextItems),
+          total: typeof page.total === 'number' ? page.total : prev.total,
+          hasMore: Boolean(page.has_more),
+        }));
+      }
+    } catch {
+      // Ignore transient pagination errors; user can retry.
+    } finally {
+      setLoadingMoreCovers(false);
+    }
+  }
 
   const currentCoverUrl = coverBroken ? null : nativeWorkflowCoverUrl(coverAssetId, true);
 
@@ -319,25 +436,44 @@ export function NativeWorkflowMetadataModal({
 
           {/* Gallery cover picker */}
           <div className="field">
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+            <div className={orgStyles.coverScopeBar}>
               <span>从原生作品库（Drive）选择封面</span>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                {ownOutputCount > 0 && (
-                  <button
-                    type="button"
-                    className={orgStyles.toggleChip}
-                    data-active={onlyOwnOutputs}
-                    onClick={() => setOnlyOwnOutputs((v) => !v)}
-                  >
-                    仅本工作流 ({ownOutputCount})
-                  </button>
-                )}
-                <span className="muted small">{loadingCovers ? '读取中…' : `共 ${imageAssets.length} 张图片`}</span>
-              </div>
+              {!loadingCovers && allCovers.total > 0 && (
+                ownCovers.total > 0 ? (
+                  <div className={orgStyles.coverScopeSegmented} role="tablist" aria-label="封面图片来源">
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={coverScope === 'own'}
+                      data-active={coverScope === 'own'}
+                      onClick={() => {
+                        scopeTouchedRef.current = true;
+                        setCoverScope('own');
+                      }}
+                    >
+                      本工作流 <span className={orgStyles.coverScopeCount}>{ownCovers.total}</span>
+                    </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={coverScope === 'all'}
+                      data-active={coverScope === 'all'}
+                      onClick={() => {
+                        scopeTouchedRef.current = true;
+                        setCoverScope('all');
+                      }}
+                    >
+                      全部 <span className={orgStyles.coverScopeCount}>{allCovers.total}</span>
+                    </button>
+                  </div>
+                ) : (
+                  <span className="muted small">共 {allCovers.total} 张图片</span>
+                )
+              )}
             </div>
             {loadingCovers ? (
               <p className="muted small">正在读取 Google Drive 原生作品…</p>
-            ) : nativeOutputs.length > 0 ? (
+            ) : allCovers.total > 0 ? (
               <>
                 <div className={orgStyles.searchWrap} style={{ flex: 'none' }}>
                   <Search size={14} className={orgStyles.searchIcon} aria-hidden />
@@ -359,24 +495,50 @@ export function NativeWorkflowMetadataModal({
                     </button>
                   )}
                 </div>
-                {imageAssets.length > 0 ? (
-                  <div className={orgStyles.coverPickerGrid}>
-                    {imageAssets.map((asset) => {
-                      const encodedId = nativeCoverAssetId(asset.id);
-                      const selected = encodedId === coverAssetId;
-                      return (
+                {searchingCovers ? (
+                  <p className="muted small">筛选中…</p>
+                ) : imageAssets.length > 0 ? (
+                  <div className={orgStyles.coverPickerScroll}>
+                    <div className={orgStyles.coverPickerGrid}>
+                      {imageAssets.map((asset) => {
+                        const encodedId = nativeCoverAssetId(asset.id);
+                        const selected = encodedId === coverAssetId;
+                        return (
+                          <button
+                            key={asset.id}
+                            type="button"
+                            className={orgStyles.coverPickThumb}
+                            data-active={selected}
+                            aria-pressed={selected}
+                            title={asset.filename || asset.id}
+                            onClick={() => setCoverAssetId(selected ? '' : encodedId)}
+                          >
+                            <img src={asset.thumbnail_url || asset.content_url} alt="" loading="lazy" />
+                            {selected && (
+                              <span className={orgStyles.coverPickCheck} aria-hidden>
+                                <Check size={12} strokeWidth={2.6} />
+                              </span>
+                            )}
+                          </button>
+                        );
+                      })}
+                    </div>
+                    {activeCoverHasMore && (
+                      <div className={orgStyles.coverLoadMoreRow}>
                         <button
-                          key={asset.id}
                           type="button"
-                          className={orgStyles.coverPickThumb}
-                          data-active={selected}
-                          title={asset.filename || asset.id}
-                          onClick={() => setCoverAssetId(selected ? '' : encodedId)}
+                          className="button secondary small"
+                          disabled={loadingMoreCovers}
+                          onClick={() => void handleLoadMoreCovers()}
                         >
-                          <img src={asset.thumbnail_url || asset.content_url} alt="" loading="lazy" />
+                          {loadingMoreCovers ? (
+                            <><Loader2 size={13} className={styles.spin} aria-hidden />加载中…</>
+                          ) : (
+                            `加载更多（已显示 ${imageAssets.length} / ${activeCoverTotal}）`
+                          )}
                         </button>
-                      );
-                    })}
+                      </div>
+                    )}
                   </div>
                 ) : (
                   <p className="muted small">没有匹配的图片。</p>
