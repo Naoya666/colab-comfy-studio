@@ -251,7 +251,7 @@ npm --prefix web run build
 uv run python scripts/verify_offline.py
 ```
 
-CI 每次推送自动在 `amd64` 与 `arm64` 双架构并行构建并发布多架构 GHCR 镜像清单与 14 天离线镜像归档（详见 [`.github/workflows/ci.yml`](.github/workflows/ci.yml) 与 [发布维护说明](docs/GITHUB_RELEASE.md)）。
+CI 通过 GitHub Actions 手动触发（`workflow_dispatch`），执行前后端测试并在 `amd64` 与 `arm64` 双架构并行构建、发布多架构 GHCR 镜像清单与 14 天离线镜像归档（详见 [`.github/workflows/ci.yml`](.github/workflows/ci.yml) 与 [发布维护说明](docs/GITHUB_RELEASE.md)）。
 
 ---
 
