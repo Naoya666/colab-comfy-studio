@@ -1,57 +1,59 @@
+**简体中文** | [English](README.en.md)
+
 # Colab GPU Studio
 
-Colab GPU Studio 是一个自托管的 ComfyUI 与 Google Colab 算力创作工作台。Web 控制面、任务队列、作品库、模型传输与实例回收服务运行在你自己的本机或 VPS 上，真实图像/视频推理与原生节点编辑由 Google Colab GPU 按需执行。
+Colab GPU Studio 是一个基于 **原生 ComfyUI 统一架构（v2）** 的自托管 Google Colab 算力与 AI 创作工作台。Web 控制面、模型入库、任务队列、CU 账本与实例回收运行在你自己的本机或 VPS 上，真实图像/视频推理、原生节点画布与图片反推由 Google Colab GPU 按需执行，产出与工作流直接持久化至你自己的 Google Drive。
 
-新部署默认关闭真实 GPU（`GPU_REAL_ENABLED=0`）。接入 Google 账号并开启 `GPU_REAL_ENABLED=1` 后，可按需申请 Colab GPU，通过统一的原生 ComfyUI 架构完成「快捷创作 / 官方节点画布 / 原生中继 API」全链路出图，并结合权威 CU 账本、两道熔断保护与保活恢复稳定控费。
+新部署默认关闭真实 GPU（`GPU_REAL_ENABLED=0`）。接入 Google 账号并开启 `GPU_REAL_ENABLED=1` 后，即可按需申请 Colab GPU，在同一套原生 ComfyUI 运行时上完成 **「快捷创作表单 / 官方节点画布 / 原生中继 API（SillyTavern 等）/ Agent CLI & MCP」** 全链路出图，并依托权威 CU 账本、两道真熔断与 L0–L3 保活恢复稳定控费。
 
-[核心特性](#核心特性) · [系统架构](#系统架构) · [快速开始](#快速开始) · [接入真实 Colab GPU](#接入真实-colab-gpu) · [原生 ComfyUI 与模型库](#原生-comfyui-与模型库) · [API 接入](#api-接入) · [运维与配置](#运维与配置) · [开发与验证](#开发与验证) · [文档索引](#文档索引)
+[核心特性](#核心特性) · [系统架构](#系统架构) · [快速开始](#快速开始) · [接入真实 Colab GPU](#接入真实-colab-gpu) · [原生 ComfyUI 与模型库](#原生-comfyui-与模型库) · [API 与 Agent 接入](#api-与-agent-接入) · [运维与配置](#运维与配置) · [开发与验证](#开发与验证) · [文档索引](#文档索引)
 
 | 手机创作页 | 桌面创作页 |
 | --- | --- |
 | <img src="docs/screenshots/mobile-create.png" width="240" alt="手机上的创作页面"> | <img src="docs/screenshots/desktop-create.jpg" width="640" alt="桌面上的创作页面"> |
 
-> 当前版本真实界面截图（浅色主题），支持桌面 / 移动端响应式布局与深色、浅色、跟随系统主题切换。上游原项目只读演示见 [演示说明](docs/DEMO.md)。
+> 支持桌面宽屏 / 移动端触控响应式布局、PWA 安装与深色 / 浅色 / 跟随系统三档主题切换，顶栏常驻实时 GPU 状态浮窗（展示多实例状态与最近运行工作流归因）。
+
+> **⚠️ 从 v1（v0.4.x 及以前）升级提示**：v2 已全面统一至原生 ComfyUI 架构，移除了旧版托管创作模式、创作 API、多项目管理与「Studio 作品」页签。升级前请先在旧版导出需保留的历史本地作品，并参考 [v1 → v2 升级与数据迁移指南](docs/MIGRATION_V2.md) 完成数据库迁移（Alembic `0015_v2_cleanup`）。
 
 ---
 
 ## 核心特性
 
-### 创作工作台、提示词反推与原生作品库
+### 1. 原生快捷创作工作台、内置预设与五大提示词工具
 
-- **多端响应式、PWA 与分类设置中心**：同时适配桌面宽屏与手机触控操作，支持安装为独立 PWA 应用，提供深色 / 浅色 / 跟随系统三档主题；「设置」页按「账号与授权 / 算力与调度 / 通知与图床 / 存储与维护 / 外观与会话」分类组织，顶栏常驻**多实例实时 GPU 状态浮窗**。
-- **提示词库、胶囊编辑与预设体系**：内置**提示词库、PoseWear 词库、Danbooru 全量中英词典、Wildcards 动态展开与自动补全**、**双语标签胶囊编辑器**（支持权重调节、单标签静音/删除与一键整理）、**按工作流维度固定提示词**、**LoRA 触发词快捷芯片**，以及带封面预览、收藏与改动检测的**增强预设选择器**。
-- **自部署 Colab 图片提示词反推**：零商业视觉 API、宿主机零模型负担，全部推理运行于 Colab 侧，支持 **WD14 v3**（CPU/GPU 通用）、**JoyCaption Beta One** 与 **Qwen-VL**（`Qwen2.5-VL-7B` / `Qwen3-VL-8B`），提供自然语言 Caption 与 Danbooru 标签**双模式联动反推**、实时阶段耗时与 WD14 置信度零算力二次微调；原图用完即物理销毁，仅留存去元数据的私密低清缩略图。[反推设计](docs/specs/IMAGE_PROMPT_REVERSE.md) · [体验增强](docs/specs/IMAGE_REVERSE_UX_ENHANCEMENT.md)
-- **原生工作流可视化管理与本地持久化缓存**：在「资产 → 工作流」直接管理 Google Drive 原生工作流，支持在线/离线 JSON、PNG、URL 导入、封面与分类管理、节点图预览与模型依赖一键移交；后端在 VPS SQLite 持久化保存工作流索引摘要与按文件修改时间增量解析缓存，配合前端 SWR 机制实现切页秒开。
-- **原生作品库（Drive）、CloudFlare-ImgBed 图床与存储治理**：在「作品」页直接管理 Google Drive 原生 ComfyUI 产出（`native-comfy/output`，不额外占用 VPS 空间），支持**收藏、设为工作流封面、反推提示词、提取 PNG 工作流、批量 ZIP 下载、去元数据隐私下载**与全屏缩放/平移浏览；原生集成 **CloudFlare-ImgBed 图床**（支持 R2 / S3 / Telegram / WebDAV / Discord / Hugging Face 等通道），配合**本地存储治理**面板按需释放宿主机磁盘与维护 SQLite。
+- **原生工作流自动解析表单（`创作`）**：直接读取 Google Drive 原生 ComfyUI 工作流，自动提取正负提示词、画面尺寸与比例、多阶段采样器、Shift / CLIP Skip、Seed、参考图（`LoadImage`）、LoRA 强度、一键生图前高清放大开关、JSON 提示词检测及自定义钉选节点输入，直连在线原生实例实时出图。
+- **11 套零插件内置原生预设（核心 8 套 + 进阶 3 套）**：100% 基于 ComfyUI v0.46+ 官方核心节点、使用公开 Hugging Face 权重，涵盖 **Anima Base、Illustrious / SDXL（文生图 / 图生图）、MOSS-Image SFT、Krea-2 + MOSS 双采、MiniMax H3（首尾帧 / 多参考图 8 步与 20 步有声视频）、极速像素超分、SeedVR2 扩散修复与 MOSS-Image AI 精修**，一键导入即用，无需审核或冒烟流程。[内置原生预设说明](docs/BUILTIN_WORKFLOWS.md)
+- **五大创作提示词工具与预设体系**：
+  - **内置 LLM 提示词助手**：接入任意 OpenAI 兼容大模型 API（支持流式输出、自定义扩写/润色/视觉反推预设、工作流上下文备注与 SSRF 外发护栏）；[LLM 助手设计](docs/specs/BUILTIN_LLM_PROMPT_ASSISTANT.md)
+  - **多引擎图片提示词反推**：支持免 GPU 的 **HF Space WD14**、**LLM Vision API** 与自部署 **Colab 引擎**（WD14 v3 / JoyCaption Beta One / Qwen-VL，支持自然语言 + Danbooru 双模式联动、实时阶段耗时与 WD14 置信度零算力微调；原图用完即物理销毁）；[反推设计](docs/specs/IMAGE_PROMPT_REVERSE.md) · [体验增强](docs/specs/IMAGE_REVERSE_UX_ENHANCEMENT.md)
+  - **提示词库与 Wildcards**：支持分类收藏、自定义卡片封面与动态随机展开；
+  - **Danbooru 全量中英双语标签胶囊编辑器**：支持自动补全、权重调节、单标签静音/删除与一键整理；
+  - **PoseWear 词库** + **按工作流维度固定提示词 & 参数预设**。
 
-> **⚠️ 从 v1（v0.4.x 及以前）升级提示**：v2 已移除旧版托管创作模式及「Studio 作品」页签。升级前请先在旧版「作品 → Studio 作品」导出/迁移需要保留的历史图片与视频，并参考 [v1 → v2 升级与数据迁移指南](docs/MIGRATION_V2.md) 执行数据库迁移。
+### 2. 可视化工作流管理与原生作品库（Drive 统一存储）
 
-### GPU 实例调度、容灾与多账号治理
+- **原生工作流管理器（`资产 → 工作流`）**：在线/离线导入 ComfyUI 工作流 JSON、带元数据 PNG 图片、远程 URL 与内置预设；提供紧凑卡片墙、架构分类、带分页检索的原生作品封面选择器、节点图预览、模型依赖盘点、API 快照绑定与 **SillyTavern 模板一键导出**；后端在 SQLite 持久化索引摘要与按修改时间增量解析缓存，配合前端 SWR 实现切页秒开。
+- **原生作品库（`作品`）与 CloudFlare-ImgBed 图床**：直接管理 Google Drive `native-comfy/output` 产出（不额外占用 VPS 磁盘），支持增量 Drive 同步与 SQLite 持久化作品索引、来源工作流与多选入口筛选（快捷创作 / 画布 / 中继 API）、流式 PNG 元数据归因回填、自动封面指派、收藏、反推、提取 PNG 工作流、批量 ZIP 下载、去元数据隐私下载、全屏缩放预览及 **CloudFlare-ImgBed** 一键/批量上传；配套 **本地存储治理** 面板维护宿主机磁盘与 SQLite。
 
-- **统一原生 ComfyUI 快捷创作与实时出图**：v2 将「创作」页统一架构于原生 ComfyUI 之上——从 Drive 原生工作流自动解析可调表单（提示词、尺寸、步数、CFG、Seed、参考图、LoRA、一键生图前高清放大开关等），支持在线直连原生活跃实例出图、工作流预设、固定提示词、内置 LLM 提示词扩写助手与自定义字段配置，出图结果自动同步至 Google Drive 原生作品库。
-- **多账号选号策略与自动排队抢卡**：跨 GPU 申请与模型传输入口支持**智能调度 / 轮询 / 余额最多 / 空闲优先**四种选号策略；内置可配置 GPU 档位顺序表（`T4` → `T4 HighMem` → `L4` → `A100` → `G4` → `H100`，支持自动探测上游新卡与风险操作强制二次确认），并支持**自动排队重试分配**（自定义候选 GPU 池与多账号轮询，覆盖原生 ComfyUI 与图片反推）。
-- **OAuth 凭据健康治理与故障摘流**：精细区分配置错误（`client_misconfigured`）与令牌失效/吊销（`reauth_required`），按 `colab` 与 `drive` 用途独立维护健康态；自动摘流失效账号并放行健康备号接管，避免单个账号吊销阻塞全局调度，同时支持账号安全归档折叠与一键换号迁移（硬保护模型库已绑定的 Drive 账号）。[凭据健康治理与换号](docs/specs/CREDENTIAL_LIFECYCLE_AND_ACCOUNT_FAILOVER.md)
-- **四层主动保活与自动恢复（L0–L3）**：默认开启零新卡成本的 **L0 活跃态轻量 TFE 保活**与 **L1/L2 同机链路/挂载/ComfyUI 进程自愈**；支持通过 `GPU_AUTO_RECOVERY_ENABLED=1` 按需开启 **L3 跨机自动重建**——当长驻 `native` 实例被 Colab 意外回收时，在严格守原账号、原规格与 CU 熔断边界内自动拉起继任实例并回拉本地模型。[保活与自动恢复设计](docs/specs/GPU_AUTO_RECOVERY.md)
+### 3. 原生 ComfyUI、离线工作区与冷启动加速
 
-### 原生 ComfyUI、离线工作区与启动加速
+- **官方节点编辑器透明代理（`原生 ComfyUI`）**：通过独立 HTTPS 域名透明代理 Colab 上的官方 ComfyUI（内置 `--enable-manager` 与完整 HTTP/WebSocket），采用 Studio 鉴权；全新部署默认使用 **Native SSH**（无需配置 Cloudflare 即可免开机预检直连），同时完整保留 **Cloudflare Tunnel + Access** 兼容模式。[原生 ComfyUI 部署与接入](docs/NATIVE_COMFYUI.md)
+- **离线工作区管理（免开 GPU）**：实例未启动时即可在网页分析跨工作流插件依赖图、联动清理独占插件、离线停用重型插件跳过冷启动加载、回滚最近 20 版自定义节点快照、查看插件 `import` 耗时遥测，并回收 `env-cache` 与孤立归档对象。[离线工作区管理设计](docs/specs/NATIVE_COMFYUI_WORKSPACE_MANAGER.md)
+- **双模型存储、显存治理与 6 路并发下载**：默认采用 **本地模式**——权重通过 **6 路并发 HTTP Range 206 分段下载（`range6`）**直写 **Colab 实例本地 SSD** 并支持自动 LRU 空间清理，也可切换 **Drive 挂载模式（rclone VFS）**；支持同实例原地 **「重启原生 ComfyUI」** 刷新模型索引、实时 VRAM/RAM 观测、一键 `/free` 释放显存与 API 切换工作流自动清显存。
+- **自定义节点持久化与多阶段冷启动优化**：第三方插件以不可变校验归档持久化至 Drive 并自动恢复依赖；内置并行系统/插件恢复、二进制跳过快速扫描、`uv` 依赖合并与 `.dist-info` 精确增量 `env-cache` 等多阶段加速（均可按环境变量单项开关）。[自定义节点持久化](docs/CUSTOM_NODES_PERSISTENCE.md) · [启动优化 V1](docs/specs/NATIVE_COMFYUI_STARTUP_OPTIMIZATION.md) · [启动优化 V2](docs/specs/NATIVE_COMFYUI_STARTUP_OPTIMIZATION_V2.md)
 
-- **透明代理官方编辑器**：通过独立 HTTPS 域名代理 Colab 上的官方 ComfyUI（含内置 `--enable-manager` 与完整 HTTP/WebSocket），使用 Studio 鉴权，数据通道支持 Native SSH 与 Cloudflare Tunnel。可在「连接配置」切换模式并执行免开机预检。
-- **离线工作区管理（免开 GPU）**：原生实例停止时即可在网页管理 Drive 上的原生工作流（架构分类、收藏、预热隐藏与管理弹窗）、自定义插件（跨工作流依赖图分析、联动清理、离线停用跳过冷启动加载、最近 20 版历史回滚）、启动插件 `import` 耗时遥测与 `env-cache` / 孤立归档空间回收。[离线工作区管理设计](docs/specs/NATIVE_COMFYUI_WORKSPACE_MANAGER.md)
-- **双模型存储、显存治理与实时观测**：默认采用 **本地模式（按需完整下载校验至 Colab 实例本地 SSD + 工作流模型预热）**，也支持切换为 **Drive 挂载模式（rclone VFS 按需缓存）**，支持同实例同步模型库索引并重启 ComfyUI；会话面板实时展示热力阶段时间轴与显存/内存条，提供**手动一键清理显存/缓存**及原生 API 切换工作流时自动释放显存。
-- **节点持久化与冷启动加速**：自定义节点以校验归档持久化至 Google Drive 并在新实例自动恢复依赖；内置并行系统/插件恢复、`uv` 合并与插件依赖快速路径、`.dist-info` 精确增量 `env-cache`、异步启动扫描、IPv4 优先隧道轮询与小产物内联回传等多阶段优化（均配独立环境变量开关）。
+### 4. 统一模型库（零宿主机磁盘流式直传 & 云端加速）
 
-### 统一模型库（免 GPU 准备与云端加速）
+- **零宿主机磁盘流式入库 + Colab CPU 云端下载**：独立的 CPU-only `model-worker` 支持解析 Hugging Face（Model/Dataset/Space）、Civitai（含 `civitai.red`）与 HTTPS 直链；安全权重（`.safetensors`/`.gguf`/`.onnx`）默认以 **16 MiB 分块流式校验直传 Google Drive（零宿主机磁盘占用）**，也可在网页开启 **可选 Colab CPU 云端下载**（免 GPU 利用云端带宽直写 Drive）或浏览器分块直传。
+- **热配置下载源优先级与扩展生态**：可在「设置 → 算力与调度」随时热切换 **云盘优先（`drive_first`）** 或 **外链优先（`external_first`）**（对在线原生会话实时生效）；支持工作流依赖静态盘点、精准/疑似同款去重、Impact-Subpack Ultralytics（`bbox`/`segm`）、SeedVR2 专用模型及全量 `drive.file` 空间占用明细。[统一模型库指南](docs/MODEL_LIBRARY.md)
 
-- **本地与 Colab CPU 双路入库**：独立的 CPU-only `model-worker` 支持从 Hugging Face（Model / Dataset / Space）、Civitai（含 `civitai.red`）或 HTTPS 直链流式下载权重、校验哈希并断点续传至 Google Drive；亦可在网页按需开启**可选 Colab CPU 云端下载与校验**，利用云端带宽直接校验写入 Drive，全过程不申请 GPU。
-- **热配置下载源优先级与扩展生态**：支持在「设置 → 算力与调度」中热切换模型下载优先级——**云盘优先（`drive_first`）** 或 **外链优先（`external_first`）**，统一作用于原生、创作与反推场景（运行中原生会话支持实时热同步）；前端提供紧凑资产表、详情抽屉、重复检查、队列历史与批量清理，额外支持 **Impact-Subpack Ultralytics（`bbox`/`segm`）** 与 **SeedVR2** 专用模型及全量 `drive.file` 空间占用明细。
+### 5. 多账号治理、权威 CU 账本、两道熔断与自动恢复
 
-### 权威 CU 账本、实时告警与两道熔断
-
-- **动态 GPU 费率、双轴趋势与多维度下钻分析**：按工作台本地时区（默认 `Asia/Shanghai`）以 Google 账号实时余额变动为权威基准，基于历史结算账单自动计算**动态 GPU 小时费率**并联动各算力选择器，统计今日扣费与历史累计，提供**每日 CU 消耗 + 生图数量双轴平滑面积图**、**按账号 / GPU 维度多序列对比/堆叠拆解与下钻**，支持零 CU 记录筛选及单轮任务与空闲待机精确拆解。
-- **实时遥测与 Telegram Bot 分级推送**：算力页集中展示运行中实例的 GPU / VRAM / 系统内存 / VFS 缓存 / 磁盘余量与多账号余额；内置 **Telegram Bot 推送通知**，按 **P0（高危止损与凭据失效）/ P1（长耗时运维、抢卡、自动恢复、原生同机重启与模型传输）/ P2（任务结果与每日 CU 简报）** 三级控制事件订阅并记录投递历史。
-- **极简两道真熔断**：直接在网页配置并持久化，取代旧版分散的静态预算门禁：
-  - **今日总上限（温和熔断）**：当日实扣达到上限后拒绝新任务；正在执行的创作任务改为完成后即释放，原生会话进入排空模式等待队列与同步完成后释放。
-  - **余额底线（强制熔断）**：账号有效余额降至底线及以下时，立即阻止该账号新开并强制释放其在线实例止损（网络采样失败防误杀）。
+- **算力与存储解耦 + 凭据健康治理**：网页内置 **Colab CLI 授权向导**（支持纯自用与第三方交付 CU，零命令行折腾、最小必要权限）与独立 **Google Drive Web OAuth**（仅 `drive.file` 权限，多算力号共用同一模型库与作品盘）；精准区分配置错误与令牌失效，自动摘流故障号并支持归档折叠与一键换号迁移。[OAuth 配置指南](docs/OAUTH_SETUP.md) · [凭据健康治理与换号](docs/specs/CREDENTIAL_LIFECYCLE_AND_ACCOUNT_FAILOVER.md)
+- **多账号选号与自动排队抢卡**：支持智能调度 / 轮询 / 余额最多 / 空闲优先四种选号策略、可配置 GPU 档位顺序表（`T4` → `T4 HighMem` → `L4` → `A100` → `G4` → `H100`，支持上游新卡探测）及自动排队重试抢卡。
+- **权威 CU 账本、动态费率与两道真熔断**：以 Google 账号实时余额流水为权威基准，按本地自然日（默认 `Asia/Shanghai`）统计今日与历史扣费，自动从历史结算账单计算动态 GPU 小时费率，提供每日 CU + 出图双轴趋势图、按账号/GPU 多维下钻及 Telegram Bot **P0 / P1 / P2** 分级告警；网页直配极简两道真熔断——**今日总上限（温和熔断排空）**与**余额底线（强制熔断止损）**。[CU 账本与两道熔断](docs/CU_ACCOUNTING_AND_FUSES.md)
+- **L0–L3 主动保活与跨机恢复**：默认开启零额外算力成本的 **L0 TFE 保活** 与 **L1/L2 同机链路/挂载/ComfyUI 自愈**；按需设置 `GPU_AUTO_RECOVERY_ENABLED=1` 可启用 **L3 跨机自动重建**（严格遵守原账号、原规格与 CU 熔断边界）。[主动保活与自动恢复设计](docs/specs/GPU_AUTO_RECOVERY.md)
 
 ---
 
@@ -67,10 +69,10 @@ Docker Compose 默认由 4 个职责分离的容器协作（共享 `studio-data`
 
 | 服务 | 职责 |
 | --- | --- |
-| `api` | 提供 React 前端静态资源、Studio / 原生 ComfyUI HTTP & WebSocket 网关与管理接口 |
-| `worker` | 消费原生 ComfyUI 启动、图片反推、模型同步等调度任务，管理 Colab 运行时与生命周期 |
-| `model-worker` | 独立执行模型权重下载、哈希校验、断点续传与 Google Drive 入库（不占 GPU） |
-| `watchdog` | 定期巡检租约保活、空闲超时、硬时限排空、CU 余额采样与熔断回收 |
+| `api` | 提供 React 19 前端静态资源、Studio 控制面、原生 ComfyUI HTTP & WebSocket 网关、Native SSH 隧道持有者与内部中继 |
+| `worker` | 消费原生 ComfyUI 启动、图片反推、Colab CPU 传输等调度任务，管理 Colab 运行时引导与生命周期 |
+| `model-worker` | 独立执行模型权重 16 MiB 流式校验直传 Google Drive 与完整性检查（不占 GPU、不占宿主机磁盘） |
+| `watchdog` | 定期巡检 L0 保活心跳、空闲超时、硬时限排空、CU 余额采样、两道熔断回收与 L3 自动恢复 |
 
 ---
 
@@ -78,7 +80,7 @@ Docker Compose 默认由 4 个职责分离的容器协作（共享 `studio-data`
 
 ### 方式一：拉取 GHCR 云端镜像部署（推荐，免本机编译）
 
-需要 Git、Docker、Docker Compose 和 `uv`。云端预构建镜像发布于 GitHub Container Registry，原生支持 **`linux/amd64`** 与 **`linux/arm64`** 双架构（Docker 自动匹配 x86_64 VPS、ARM 服务器、树莓派与 Apple Silicon 宿主机），无需在本机或低配 VPS 编译前端与 Python 依赖：
+需要 Git、Docker、Docker Compose 与 `uv`。GHCR 预构建镜像原生支持 **`linux/amd64`** 与 **`linux/arm64`** 双架构：
 
 ```bash
 git clone https://github.com/Naoya666/colab-comfy-studio.git
@@ -89,24 +91,18 @@ docker compose pull
 docker compose up -d --no-build
 ```
 
-- **镜像地址与标签**：`docker-compose.example.yml` 未指定 `STUDIO_IMAGE` 时默认拉取发布版本 `ghcr.io/naoya666/colab-comfy-studio:v0.4.4`，避免正式安装跟随 `:latest` 开发分支滚动。如需锁定到具体提交或不可变摘要，可在 `.env` 中显式指定 `STUDIO_IMAGE` 为 `:sha-<7位提交SHA>` 或 `@sha256:...`（单架构镜像可指定 `:sha-<7位提交SHA>-amd64` / `-arm64`；如需跟随 `main` 开发分支可设为 `:latest`）。
-- **GHCR 权限提示**：若拉取时提示 `unauthorized` / `denied`，说明该镜像包在 GitHub Packages 中为私有状态——仓库管理员可在 GitHub `Packages → colab-comfy-studio → Package settings` 将可见性设为 **Public** 以支持免登录拉取，或使用含 `read:packages` 权限的 PAT 登录：`echo <GITHUB_PAT> | docker login ghcr.io -u <GitHub用户名> --password-stdin`。
+- **镜像标签说明**：`docker-compose.example.yml` 未指定 `STUDIO_IMAGE` 时默认固定到发布标签，避免意外跟随 `:latest` 滚动。如需锁定到特定提交或跟随开发分支，可在 `.env` 中显式设置 `STUDIO_IMAGE=ghcr.io/naoya666/colab-comfy-studio:sha-<7位SHA>` 或 `:latest`。
+- **GHCR 拉取鉴权**：若包为私有状态，请先使用含 `read:packages` 权限的 PAT 登录：`echo <GITHUB_PAT> | docker login ghcr.io -u <GitHub用户名> --password-stdin`。
 
-启动后访问 `http://127.0.0.1:8788`，使用 `.env` 中的 `STUDIO_PASSWORD` 登录，即可在「设置 → 账号与授权」接入 Google Colab / Drive 账号，并在「原生 ComfyUI」与「创作」页管理工作流、模型库和出图。
+启动后访问 `http://127.0.0.1:8788`，使用 `.env` 中的 `STUDIO_PASSWORD` 登录。
 
 > **部署到 VPS 时的关键提示**：
-> - 将 `--site-url` 改为实际访问的 HTTPS 地址（例如 `https://studio.example.com`），通过 Nginx / Caddy 反向代理转发默认监听的 `127.0.0.1:8788`。
-> - 数据库与本地产物保存在 `studio-data` 数据卷；迁移或升级前请同时备份数据卷与 `.env`（其中的 `ENCRYPTION_KEY` 用于解密已保存的 OAuth 令牌与原生隧道凭据，切勿丢失或提交到 Git）。
+> - 将 `--site-url` 设为实际公网 HTTPS 地址（如 `https://studio.example.com`），通过 Nginx / Caddy 反向代理本地监听的 `127.0.0.1:8788`。
+> - 数据库与本地数据保存在 `studio-data` 卷；备份或迁移前务必同时保管 `.env`（含加密 OAuth 令牌与隧道凭据的 `ENCRYPTION_KEY`，切勿丢失或提交 Git）。
 
-**可选的 Authentik 单点登录**。在 Authentik 创建 Confidential OAuth2/OIDC Provider，选用发布到 JWKS 的非对称签名密钥（例如 RS256），将 `${SITE_URL}/api/auth/oidc/callback` 注册为严格匹配的授权回调。将 Discovery 中的 `issuer`（含末尾斜杠）、客户端 ID 和密钥填入 [`.env.example`](.env.example) 对应的 OIDC 设置。生产站点和 IdP 均使用 HTTPS。
-
-- 推荐用专门的管理员组设置 `OIDC_ALLOWED_GROUPS`，并为 Provider 分配 `profile` scope，或用 `OIDC_ALLOWED_SUBS` 绑定固定身份。通过任一白名单的人都会获得 Studio 管理员权限。Authentik 2025.10 起默认邮箱声明未经验证，使用邮箱白名单时需要映射真实的邮箱验证结果。
-- 在 Provider 将退出方式设为 Back-channel，退出地址填 `${SITE_URL}/api/auth/oidc/backchannel-logout`。Studio 退出会立即撤销本站会话。Authentik 禁用账号或结束其会话时，通过后端通知撤销关联的 Studio 会话。单纯变更 IdP 组成员时，可结束该账号的 IdP 会话以立即撤销权限，否则 Studio 会在 `OIDC_SESSION_MAX_AGE_SECONDS` 到期时重新验证，默认 15 分钟。
-- 先保留密码登录并验证 SSO，再按需打开 `OIDC_DISABLE_PASSWORD_LOGIN`。可设置 `OIDC_AUTO_REDIRECT=0` 以显示手动登录入口。
+**可选 Authentik / OIDC 单点登录**：创建 Confidential OAuth2/OIDC Provider（选用 RS256 等非对称签名密钥），回调 URI 设为 `${SITE_URL}/api/auth/oidc/callback`，Back-channel Logout 设为 `${SITE_URL}/api/auth/oidc/backchannel-logout`，并按 [`.env.example`](.env.example) 填写 `OIDC_*` 与 `OIDC_ALLOWED_GROUPS` / `OIDC_ALLOWED_SUBS` 白名单。建议先保留密码登录验证通过后再开启 `OIDC_DISABLE_PASSWORD_LOGIN=1`。
 
 ### 方式二：从源码本地构建 Docker 镜像
-
-适用于需要自行修改代码、定制镜像或在无法访问 GHCR 的环境中构建的场景（完成上述 `.env` 与 `docker-compose.yml` 初始化后执行）：
 
 ```bash
 docker compose up -d --build
@@ -116,7 +112,7 @@ docker compose up -d --build
 
 ### 方式三：本机一体化启动 / Android Termux
 
-如果希望在单机直接运行（不含独立 `model-worker` 容器，自动拉起 `api`、`worker` 与 `watchdog` 并在首次运行时自动生成 `.env`）：
+单机直接拉起 `api`、`worker` 与 `watchdog`（首次运行自动生成 `.env`；如需独立模型入库进程可另起 `model-worker`）：
 
 ```bash
 uv sync
@@ -125,7 +121,7 @@ npm --prefix web run build
 PYTHONPATH=api uv run python -m app.launcher --host 127.0.0.1 --port 8788
 ```
 
-Android Termux 环境可直接在仓库根目录执行一键安装与启动脚本：
+Android Termux 一键安装与启动：
 
 ```bash
 bash scripts/termux_setup.sh
@@ -133,7 +129,7 @@ bash scripts/termux_setup.sh
 
 ### 方式四：离线 Mock 演示（零云端依赖）
 
-需要 Python 3.11+、`uv`、Node.js 与 npm。使用临时数据库和本地文件，不发起任何外网或 Google 调用：
+使用隔离临时数据库与本地 Mock，不发起任何 Google / 外网调用：
 
 ```bash
 uv sync
@@ -148,47 +144,37 @@ uv run python scripts/offline_server.py --port 18788
 
 ## 接入真实 Colab GPU
 
-系统将 **Google Colab 算力** 与 **Google Drive 存储** 解耦管理，同时支持「纯自用账号」与「第三方交付 CU（Colab CLI）+ 自有 Drive」两种常见场景：
-
 1. **连接 Google Colab 算力（推荐网页内置 Colab CLI 授权）**：
-   - 登录 Studio 后进入 **「设置 → 账号与授权」**，新增账号并点击 **「Colab CLI 授权（推荐）」**；
-   - **纯自用**：点击「新窗口打开」登录自己的 Google 账号，将页面返回的 `4/0A...` 授权码粘贴回网页即可；
-   - **异地 / 第三方交付 CU**：点击「复制授权链接」发给交付方，收到对方返回的授权码后粘贴回网页即可完成授权（会话持久化 30 分钟，刷新不丢失）。
-   - 该向导**无需**在宿主机手动安装 `google-colab-cli`、配置 keyring 或设置 `OAUTHLIB_RELAX_TOKEN_SCOPE`，仅请求 Colab 最小必要权限（不访问对方 Drive / GCP），提交后自动加密入库并探测余额与可用 GPU；如已有现成 CLI 凭据 JSON 也可在向导底部折叠区直接导入。
-   - **备用方式**：如需使用自建 GCP Web OAuth 应用授权 Colab，可点击账号卡片上的 **「Web OAuth 授权（实验性）」**（需在 GCP 开通 Colaboratory API；当前长驻保活与实时 CU 速率在 Colab CLI 通道上实测覆盖更充分）。
-2. **配置 Google Drive 授权（模型库、缓存与原生 ComfyUI 必需）**：
-   - 在 Google Cloud 创建一个 **Web 应用** OAuth 客户端（只需启用 **Google Drive API**，仅申请 `drive.file` 权限，不扫描网盘中其他文件），进入「设置 → 账号与授权 → Google Web OAuth 应用配置」导入 JSON 并为一个主账号完成 **Drive 授权**；
-   - 若算力号与 Drive 主账号分开（如购买的第三方 CU 算力号），在算力号卡片的 **「Drive 存储来源」** 选择复用主账号的 Drive 即可，后续更换算力号不会丢失模型库与自定义节点缓存；当某个算力号凭据失效时，可直接在卡片执行一键换号迁移或归档折叠。详见 [Google Colab 与 Drive 授权配置](docs/OAUTH_SETUP.md) · [凭据健康治理与换号](docs/specs/CREDENTIAL_LIFECYCLE_AND_ACCOUNT_FAILOVER.md)。
-3. **启用真实 GPU**：编辑 `.env`，将 `GPU_REAL_ENABLED` 设为 `1`（需要 Drive 模型缓存与持久化时同步设 `GPU_STORAGE=drive`，并按需确认 `STUDIO_TIMEZONE=Asia/Shanghai`），再执行 `docker compose up -d` 使配置生效。完整变量说明见 [`.env.example`](.env.example)。
-4. **配置 CU 熔断保护与调度策略**：进入「算力」页设置**今日总上限（温和熔断）**与**余额底线（强制熔断）**，点击「检查可用 GPU」确认账号可分配的规格（如 T4 / L4 / A100）；如需调整 GPU 选卡顺序、配置自动排队抢卡或切换模型下载源优先级，可在「设置 → 算力与调度」中编辑；如需接收止损告警与每日 CU 简报，可在「设置 → 通知与图床」配置 Telegram Bot。详见 [CU 统计与熔断说明](docs/cu-accounting-and-fuse-redesign.md)。
-5. **导入与使用原生工作流**：进入「资产 → 工作流」，导入本地 ComfyUI 工作流 JSON、带元数据 PNG 图片或一键导入内置预设工作流，即可在「原生 ComfyUI」画布编辑，或在「创作」页以表单快捷出图。
+   - 登录 Studio → **「设置 → 账号与授权」** → 新增账号 → 点击 **「Colab CLI 授权（推荐）」**；
+   - 支持**纯自用**（新窗口打开完成授权后粘贴 `4/0A...` 授权码）与**第三方 / 异地交付 CU**（复制授权链接发给对方，收回授权码粘贴即可，会话持久化 30 分钟）；
+   - 无需宿主机安装命令行工具，仅申请 Colab 最小权限，自动加密入库并探测余额与可用 GPU；也支持导入现成 CLI 凭据 JSON 或使用实验性 Web OAuth。
+2. **配置 Google Drive 授权（模型库、工作流与原生作品库必需）**：
+   - 在 Google Cloud 创建 **Web 应用** OAuth 客户端（仅启用 **Google Drive API**，申请 `drive.file` 最小权限），在「设置 → 账号与授权 → Google Web OAuth 应用配置」导入 JSON 并为主账号完成 Drive 授权；
+   - 其余算力号在卡片的「Drive 存储来源」选择复用该 Drive 主账号，更换算力号永不丢失模型库、工作流与自定义节点。[完整授权指南](docs/OAUTH_SETUP.md)
+3. **开启真实 GPU**：编辑 `.env`，设置 `GPU_REAL_ENABLED=1`、`GPU_STORAGE=drive`（及按需确认 `STUDIO_TIMEZONE=Asia/Shanghai`），执行 `docker compose up -d` 生效。
+4. **配置熔断与导入预设**：在 **「算力 → 熔断保护」** 设置今日总上限与余额底线；在 **「资产 → 工作流」** 一键导入内置预设工作流或上传本地 JSON / PNG；随后在 **「原生 ComfyUI」** 启动 GPU，即可在 **「创作」** 快捷表单或官方画布中直接出图。
 
-> GPU 实际可用规格受 Google Colab 当时容量影响，参考费率仅作界面提示，实际扣费以 Google Colab 账号余额流水与官方账单为准。解绑或删除 Colab CLI 账号时，默认**仅从本站移除本地凭据**而不向 Google 远端吊销令牌，避免影响其他复用端。
+> GPU 实际可用规格受 Google Colab 当时容量影响，界面费率仅作参考，实际扣费以 Google Colab 官方余额与账单为准。解绑或删除 Colab CLI 账号时默认仅移除本站本地凭据，不向 Google 远端吊销令牌。
 
 ---
 
 ## 原生 ComfyUI 与模型库
 
-- **连接配置**：全新部署默认使用 Native SSH，需要 Colab CLI 隧道授权、Google Drive 和确认大于 0 的 CU 余额。已有 Cloudflare 配置的部署沿用原连接方式。填写独立 HTTPS 域名可打开官方节点编辑器，留空时可使用原生 API。 [部署与验收说明](docs/NATIVE_COMFYUI.md) · [Nginx 反代示例](docs/deploy/native-comfy.nginx.conf.example)
-- **会话策略、显存治理与保活**：支持自定义任意正整数分钟的「空闲回收时间」（默认 120 分钟）与「会话上限时间」（默认 720 分钟），看门狗按周期维持 L0 保活与 L1/L2 同机进程自愈（按需可开 L3 跨机自动重建）；面板支持实时显存/内存观测与**手动清理显存/缓存**，原生 API 支持切换工作流自动释放显存。
-- **离线工作区管理**：原生实例未运行时，可在「工作流、插件与构建缓存管理」页面免开 GPU 直接对 Drive 中的工作流进行分类、收藏、归档与联动插件清理，离线停用重型插件或回滚历史快照，并清理异常 `env-cache` 与孤立归档。[离线工作区管理](docs/specs/NATIVE_COMFYUI_WORKSPACE_MANAGER.md)
-- **统一模型库、双路入库与下载优先级**：
-  - 既可通过独立 `model-worker` 在宿主机下载校验权重至 Drive，也可按需启用 **Colab CPU 云端下载与校验**直写 Drive（全程免 GPU）；
-  - 原生会话与 API 自动开机默认采用 **本地模式**，配合「检查并下载此工作流所需模型」按需预热直读 **Colab 实例本地 SSD**，也可切换 **Drive 挂载模式（rclone VFS 缓存）**；可在「设置 → 算力与调度」随时热切换**云盘优先 / 外链优先**下载源。
-  - 新模型入库后，可在原生页点击「重启原生 ComfyUI」，在不释放当前 GPU 实例的前提下刷新模型索引并重载进程。[模型库配置](docs/model-library-phase3.md) · [下载恢复与原生重启](docs/specs/NATIVE_COMFYUI_RESTART.md)
-- **自定义节点与启动加速**：自定义节点经校验归档保存至 Google Drive 并自动恢复依赖；原生 ComfyUI 冷启动优化（`NATIVE_*` 开关组）默认开启，可按需通过环境变量独立回退。[自定义节点持久化](docs/CUSTOM_NODES_PERSISTENCE.md) · [启动优化 V1](docs/specs/NATIVE_COMFYUI_STARTUP_OPTIMIZATION.md) · [启动优化 V2](docs/specs/NATIVE_COMFYUI_STARTUP_OPTIMIZATION_V2.md)
+- **连接配置与免开机预检**：全新部署默认 **Native SSH**，无需 Cloudflare 即可直接使用快捷创作与原生中继 API；配置独立 HTTPS 域名 `NATIVE_COMFY_URL` 后可在浏览器打开官方节点编辑器。[原生 ComfyUI 指南](docs/NATIVE_COMFYUI.md) · [Nginx 反代示例](docs/deploy/native-comfy.nginx.conf.example)
+- **模型存储与高速拉取**：默认使用 **本地模式（Colab SSD + 6 路并发 Range 206 分段下载 + 自动 LRU 空间回收）**，也支持 **Drive 挂载模式（rclone VFS）**；下载源优先级可在「设置 → 算力与调度」随时在 **云盘优先 / 外链优先** 间热切换。
+- **零磁盘入库与同机重启**：通过独立 `model-worker` 16 MiB 流式校验直传 Drive 或可选 Colab CPU 云端下载免 GPU 入库；新模型入库后在原生页点击「重启原生 ComfyUI」即可在不释放 GPU 的前提下刷新模型索引。[统一模型库指南](docs/MODEL_LIBRARY.md) · [原生重启设计](docs/specs/NATIVE_COMFYUI_RESTART.md)
 
 ---
 
-## API 接入
+## API 与 Agent 接入
 
-对外 **原生 ComfyUI API** 支持**三档鉴权并存**（强鉴权 Bearer Key / 弱鉴权 URL 路径短码 / 免鉴权本机或受信内网），并可自由选择**同端口子路径**、**独立 HTTPS 域名**或**独立监听端口（1024–65535）**接入，SillyTavern、柏宝绘等不支持自定义请求头的客户端可直接填入路径短码 URL 免中继出图。
+对外 **原生 ComfyUI 中继 API** 支持 **三档鉴权并存**（强鉴权 Bearer Key / 弱鉴权 URL 路径短码 / 免鉴权本机或受信内网）与 **同端口子路径 / 独立域名 / 独立监听端口（1024–65535）** 接入，SillyTavern、柏宝绘等插件可直接填入短码 URL 免中继直连。
 
-| 接口 | 核心能力 | 鉴权与路由方式 | 文档与示例 |
+| 接口 / 工具 | 核心能力 | 鉴权与接入方式 | 文档与示例 |
 | --- | --- | --- | --- |
-| **Studio API** | 管理账号/实例/模型库/原生作品库、查询进度与 CU 用量、执行图片反推 | `Authorization: Bearer <STUDIO_API_TOKEN>` | [API 调用文档](docs/API调用文档.md) |
-| **原生 ComfyUI API** | 直连原生 ComfyUI 推理接口；弱/免鉴权放开 `/prompt`、`/history`、`/view`、`/upload/image`、`/ws` 等完整推理链路并硬性隔离节点管理接口，支持工作流白名单授权 | 强 Key / 短码 `<SITE_URL>/comfy/n/<短码>` / 本机免密；支持子路径、独立域名或独立端口 | [专用 API 接入](docs/NATIVE_COMFYUI.md#专用-api-接入) · [SillyTavern 配置](docs/NATIVE_COMFYUI.md#sillytavern) · [Nginx 中继示例](docs/deploy/sillytavern-comfy.nginx.conf.example) |
-| **Agent CLI & MCP (`ccs` / `ccs-mcp`)** | 面向 T3 Code / Codex CLI / AGY CLI / Claude Desktop 的无 SSH 接入：模型盘点去重与入库、原生 ComfyUI 启停/跑图/排障、原生酒馆 API 模板制作与实测、画廊检索与图片反推 | `STUDIO_BASE_URL` + `STUDIO_API_TOKEN`（支持本地 `ccs config set`） | [Agent CLI 指南](docs/AGENT_CLI.md) · [Agent MCP 指南](docs/AGENT_MCP.md) · [工作流上新 Skill](.agents/skills/studio-workflow-onboarding/SKILL.md) · [生图 Skill](.agents/skills/studio-generate/SKILL.md) |
+| **Studio HTTP API** | 管理原生会话/工作流/快捷创作/原生作品库/模型库/图片反推/内置 LLM 助手/多账号与 CU 账本 | `Authorization: Bearer <STUDIO_API_TOKEN>` 或登录会话 Token | [API 调用文档](docs/API调用文档.md) |
+| **原生 ComfyUI 中继 API** | 直连原生 ComfyUI 完整推理链路（`/prompt`、`/history`、`/view`、`/upload/image`、`/ws`），硬性隔离节点管理接口，支持工作流白名单与酒馆模板一键导出 | 强 Key / 短码 `<SITE_URL>/comfy/n/<短码>` / 本机免密 | [专用 API 接入](docs/NATIVE_COMFYUI.md#专用-api-接入) · [SillyTavern 配置](docs/NATIVE_COMFYUI.md#sillytavern) · [Nginx 中继示例](docs/deploy/sillytavern-comfy.nginx.conf.example) |
+| **Agent CLI & MCP (`ccs` / `ccs-mcp`)** | 独立轻量客户端包 `colab-studio-client`（无需克隆全仓、无需 SSH）：模型盘点去重与入库、原生启停/预热/跑图/排障、酒馆模板实测、画廊检索与图片反推 | `STUDIO_BASE_URL` + `STUDIO_API_TOKEN`（支持 `ccs config set`） | [独立客户端包](packages/studio-client/README.md) · [Agent CLI 指南](docs/AGENT_CLI.md) · [Agent MCP 指南](docs/AGENT_MCP.md) · [工作流上新 Skill](.agents/skills/studio-workflow-onboarding/SKILL.md) · [生图 Skill](.agents/skills/studio-generate/SKILL.md) |
 
 ---
 
@@ -196,30 +182,30 @@ uv run python scripts/offline_server.py --port 18788
 
 ### 常用环境变量
 
-完整配置项与注释见 [`.env.example`](.env.example)，以下列出日常部署最常调整的项：
+完整说明见 [`.env.example`](.env.example)，以下列出最常调整的配置项：
 
 | 变量 | 默认值 | 说明 |
 | --- | --- | --- |
-| `STUDIO_IMAGE` | `ghcr.io/naoya666/colab-comfy-studio:v0.4.4` | Docker Compose 使用的镜像地址与标签，默认固定到 `v0.4.4`，也可按需覆盖为特定提交或摘要 |
+| `STUDIO_IMAGE` | 见 `docker-compose.example.yml` | Docker Compose 使用的镜像地址与标签 |
 | `SITE_URL` | `http://localhost:8788` | 工作台外部访问地址，需与 Google OAuth / OIDC 回调域一致 |
-| `STUDIO_PASSWORD` | `init_env.py` 自动生成 | Web 工作台登录密码 |
-| `STUDIO_SESSION_TTL_SECONDS` | `43200` | 浏览器登录会话有效期（秒，范围 `300..2592000`，默认 12 小时） |
-| `ENCRYPTION_KEY` | `init_env.py` 自动生成 | 数据库敏感凭据（OAuth 令牌、隧道密钥等）加密主密钥 |
-| `OIDC_ENABLED` / `OIDC_ISSUER_URL` | `0` / 空 | 可选 OIDC 单点登录开关与 Discovery Issuer（配合 `OIDC_SESSION_MAX_AGE_SECONDS` 等控制重验证与白名单） |
-| `GPU_REAL_ENABLED` | `0` | 真实 Colab GPU 总开关，设为 `1` 后允许申请真实算力 |
-| `GPU_STORAGE` | `local` | 设为 `drive` 以启用 Google Drive 模型缓存与持久化 |
+| `STUDIO_PASSWORD` / `STUDIO_SESSION_TTL_SECONDS` | 自动生成 / `43200` | Web 登录密码与会话有效期（秒，`300..2592000`） |
+| `ENCRYPTION_KEY` | 自动生成 | 数据库敏感凭据加密主密钥（迁移/备份务必妥善保管） |
+| `OIDC_ENABLED` / `OIDC_ISSUER_URL` | `0` / 空 | 可选 OIDC 单点登录开关与 Discovery Issuer |
+| `GPU_REAL_ENABLED` / `GPU_STORAGE` | `0` / `local` | 真实 Colab GPU 总开关；接入 Drive 时将 `GPU_STORAGE` 设为 `drive` |
 | `STUDIO_TIMEZONE` | `Asia/Shanghai` | 本地自然日切日时区，用于今日 CU 统计与每日熔断重置 |
-| `GPU_ACTIVE_KEEPALIVE` / `GPU_IN_VM_SELF_HEAL` | `1` / `1` | L0 活跃态 TFE 保活与 L1/L2 同机链路/挂载/ComfyUI 进程自愈开关 |
-| `GPU_AUTO_RECOVERY_ENABLED` | `0` | L3 跨机自动重建总开关（默认关闭，设为 `1` 后允许在 Colab 意外回收长驻实例时自动恢复） |
-| `NATIVE_COMFY_CONNECTION_MODE` | 自动推断 | `native_ssh` 或 `cloudflare_tunnel` |
-| `NATIVE_COMFY_URL` / `NATIVE_COMFY_BACKEND_URL` | 空 | 原生 ComfyUI 公网域名与 Cloudflare Tunnel 内部地址（也可直接在网页向导配置） |
-| `NATIVE_COMFY_IDLE_MINUTES` / `NATIVE_COMFY_MAX_RUNTIME_MINUTES` | `120` / `720` | 原生会话默认空闲回收与会话上限时间（正整数分钟） |
-| `NATIVE_*` 优化开关组 | 默认启用 | 原生 ComfyUI 冷启动加速开关组（如 `NATIVE_ENV_CACHE`、`NATIVE_PIP_CACHE` 等），可逐项置 `0` 回退 |
+| `MODEL_LIBRARY_LOCAL_STREAM` | `1` | `1` 启用安全权重 16 MiB 分块流式直传 Drive（零宿主机磁盘占用） |
+| `NATIVE_COMFY_CONNECTION_MODE` | 自动推断（新部署 `native_ssh`） | `native_ssh` 或 `cloudflare_tunnel` |
+| `NATIVE_COMFY_URL` / `NATIVE_COMFY_COMMIT` | 空 / 推荐值 | 原生节点编辑器公网 HTTPS 域名与官方 ComfyUI 40 位提交 SHA |
+| `NATIVE_COMFY_IDLE_MINUTES` / `NATIVE_COMFY_MAX_RUNTIME_MINUTES` | `120` / `720` | 原生会话默认空闲回收与硬时限分钟数 |
+| `NATIVE_COMFY_DOWNLOAD_MODE` / `NATIVE_COMFY_DOWNLOAD_CONCURRENCY` | `range6` / `6` | Colab 本地 SSD 下载模式（6 路 HTTP Range 206 分段或 `single`） |
+| `NATIVE_COMFY_LOCAL_AUTO_CLEANUP` / `NATIVE_COMFY_LOCAL_MIN_FREE_GB` | `true` / `20` | 本地模式下载前自动 LRU 清理旧权重及保留最小剩余空间 |
+| `GPU_ACTIVE_KEEPALIVE` / `GPU_IN_VM_SELF_HEAL` / `GPU_AUTO_RECOVERY_ENABLED` | `1` / `1` / `0` | L0 活跃保活、L1/L2 同机自愈与 L3 跨机自动重建开关 |
+| `NATIVE_*` 冷启动加速开关组 | `1` | 如 `NATIVE_FAST_SCAN`、`NATIVE_USE_UV`、`NATIVE_ENV_CACHE` 等，可按项置 `0` 回退 |
+| `PROMPT_LIBRARY_PROXY_URL` / `LLM_HTTP_PROXY` / `LLM_ALLOW_PRIVATE_ENDPOINTS` | 空 / 空 / `0` | 提示词图库外部代理、LLM 外发代理与内网端点白名单控制 |
 
-### 备份与版本升级
+### 备份、恢复与版本升级
 
-- **数据备份**：
-  - **Docker Compose（默认命名卷 `studio-data:/data`）**：数据库位于容器内 `/data/studio.db`，请在 `api` 容器内执行备份并拷贝归档到宿主机（归档包含一致性 SQLite 快照及 `assets`、`asset-thumbs-pinned`、`gpu`、`gpu-results`、`metadata`，不会打包 `.env`，请单独安全保管 `.env` 与 `ENCRYPTION_KEY`）：
+- **Docker Compose 备份（默认 `studio-data:/data`）**：归档包含一致性 SQLite 快照与数据目录，不含 `.env`（请单独保管 `.env` 与 `ENCRYPTION_KEY`）：
 
 ```bash
 mkdir -p backups
@@ -228,8 +214,7 @@ docker compose cp "api:${BACKUP_PATH}" ./backups/
 docker compose exec -T api rm -f "${BACKUP_PATH}"
 ```
 
-  - **本机直接运行（非 Docker，使用 `./data/studio.db`）**：运行 `PYTHONPATH=api uv run python scripts/backup.py` 生成归档到 `./backups/`。恢复前先停止服务，再运行 `PYTHONPATH=api uv run python scripts/restore.py --archive ./backups/gpu-studio-YYYYMMDDTHHMMSSZ.tgz`，将文件名替换为实际归档名。
-  - **数据恢复（Docker Compose）**：确认 `.env` 中的 `ENCRYPTION_KEY` 与备份时一致，并将下方 `archive` 设为实际归档路径。宿主机读取归档，通过标准输入传给容器。脚本在切换前校验完整归档与 SQLite。如果切换失败，脚本尝试回滚，回滚未完成时会保留暂存目录并打印路径。此时保持服务停止，先检查暂存目录中的 `previous`。
+- **Docker Compose 恢复**：确认 `.env` 中 `ENCRYPTION_KEY` 与备份一致后执行（脚本在切换前校验完整归档与 SQLite，失败自动回滚）：
 
 ```bash
 archive=./backups/gpu-studio-YYYYMMDDTHHMMSSZ.tgz
@@ -239,53 +224,34 @@ docker compose up -d --no-build --wait &&
 docker compose exec api alembic upgrade head
 ```
 
-  - **PostgreSQL**：请使用 `pg_dump -Fc`。
-- **云端镜像升级（推荐）**：从 `v0.4.3` 或更早版本升级时，先在 `.env` 中将 `STUDIO_IMAGE` 设置为 `ghcr.io/naoya666/colab-comfy-studio:v0.4.4`。之前复制的 `docker-compose.yml` 可能仍默认使用旧镜像。然后拉取目标版本并启动服务，涉及表结构更新时执行数据库迁移。详见 [v0.4.4 更新说明](docs/RELEASE_NOTES_0.4.4.md)。
-
-```bash
-docker compose pull
-docker compose up -d --no-build
-docker compose exec api alembic upgrade head
-```
-
-- **源码构建升级**：若采用本地构建方式，拉取代码后重建并执行迁移：
-
-```bash
-git pull
-docker compose up -d --build
-docker compose exec api alembic upgrade head
-```
+- **本机直接运行**：备份 `PYTHONPATH=api uv run python scripts/backup.py`；停止服务后恢复 `PYTHONPATH=api uv run python scripts/restore.py --archive <归档路径>`。PostgreSQL 请使用 `pg_dump -Fc`。
+- **升级服务**：从 v1（v0.4.x 及以前）升级到 v2 请务必先阅读 [v1 → v2 升级与数据迁移指南](docs/MIGRATION_V2.md)；常规小版本升级拉取新镜像或重建后执行 `docker compose exec api alembic upgrade head`。
 
 ---
 
 ## 开发与验证
 
-后端采用 **Python 3.11+ / FastAPI / SQLAlchemy 2 / Alembic**（`uv` 管理依赖），前端采用 **React 19 / TypeScript / Vite 6**（`npm` 管理依赖）。
+后端采用 **Python 3.11+ / FastAPI / SQLAlchemy 2 / Alembic**（`uv` Workspace 管理后端与 `packages/studio-client`），前端采用 **React 19 / TypeScript / Vite 6**（`npm` 管理）。
 
-每次推送（及手动触发 `workflow_dispatch`）都会运行 GitHub Actions。前后端测试均通过后，CI 在 `ubuntu-latest`（`amd64`）与 `ubuntu-24.04-arm`（`arm64`）上原生并行构建根目录的 `Dockerfile`：
-
-- **推送双架构镜像到 GHCR**：两路架构各自推送 `:sha-<7位提交SHA>-amd64` / `:sha-<7位提交SHA>-arm64`，随后通过 `docker buildx imagetools create` 合并发布为多架构清单 `ghcr.io/naoya666/colab-comfy-studio:sha-<7位提交SHA>`（默认分支同步更新 `:latest` 与 `:main`，Tag 推送同步发布对应版本标签）。
-- **双架构离线 Artifact 归档**：同时分别导出 `colab-gpu-studio-amd64.tar.gz` 与 `colab-gpu-studio-arm64.tar.gz` 到该次运行的 **Artifacts**（保留 14 天）。离线或受限网络环境可下载对应架构的产物 ZIP 并解压，执行 `docker load -i colab-gpu-studio-<arch>.tar.gz`，再以 `STUDIO_IMAGE=colab-gpu-studio:<完整提交SHA>-<arch> docker compose up -d --no-build` 启动。
-
-在仓库根目录执行完整离线自动化验证与构建：
+在仓库根目录执行完整离线自动化验证与构建（全程隔离本地库与 Mock，不申请真实 GPU、不消耗 CU）：
 
 ```bash
 uv sync --extra test
 npm --prefix web ci
-uv run ruff check api tests
+uv run ruff check api packages/studio-client/src tests
 uv run pytest -q
 npm --prefix web run test:contract
 (cd web && node --test tests/*.test.mjs)
 npm --prefix web run build
 ```
 
-如需进行本地端到端浏览器覆盖验证，可运行：
+如需本地 Playwright 端到端浏览器覆盖验证：
 
 ```bash
 uv run python scripts/verify_offline.py
 ```
 
-> 离线自动化测试使用本地隔离数据库与 Mock 传输，不申请真实 GPU、不消耗 CU。真实云端环境验证清单与记录见 [真实 GPU 验证](docs/REAL_GPU_VALIDATION.md) 与 [原生 ComfyUI 自动测试与真实验收](docs/NATIVE_COMFYUI.md#自动测试与真实验收)。
+CI 每次推送自动在 `amd64` 与 `arm64` 双架构并行构建并发布多架构 GHCR 镜像清单与 14 天离线镜像归档（详见 [`.github/workflows/ci.yml`](.github/workflows/ci.yml) 与 [发布维护说明](docs/GITHUB_RELEASE.md)）。
 
 ---
 
@@ -293,12 +259,12 @@ uv run python scripts/verify_offline.py
 
 | 分类 | 文档 |
 | --- | --- |
-| **入门与账号** | [v1 → v2 升级与数据迁移指南](docs/MIGRATION_V2.md) · [Google OAuth 与 Drive 配置](docs/OAUTH_SETUP.md) · [凭据健康治理与换号](docs/specs/CREDENTIAL_LIFECYCLE_AND_ACCOUNT_FAILOVER.md) · [内置工作流说明](docs/BUILTIN_WORKFLOWS.md) · [工作流审核与发布](docs/WORKFLOW_REVIEW.md) · [PNG 导入与 GPU 选择](docs/runtime-gpu-and-png-import.md) |
-| **创作与反推** | [图片提示词反推设计](docs/specs/IMAGE_PROMPT_REVERSE.md) · [图片反推体验增强](docs/specs/IMAGE_REVERSE_UX_ENHANCEMENT.md) · [创作模式启动优化](docs/specs/CREATION_STARTUP_OPTIMIZATION.md) |
-| **算力、调度与容灾** | [GPU 实例三域隔离与创作池复用](docs/specs/GPU_INSTANCE_ISOLATION_AND_REUSE.md) · [显式跨域名实例转移](docs/specs/GPU_INSTANCE_DOMAIN_TRANSFER.md) · [主动保活与 L0–L3 自动恢复](docs/specs/GPU_AUTO_RECOVERY.md) · [CU 统计与熔断设计](docs/cu-accounting-and-fuse-redesign.md) · [Colab MCP 运行时协议](docs/RUNTIME_PROTOCOL.md) |
-| **原生 ComfyUI 与模型库** | [原生 ComfyUI 部署与验收](docs/NATIVE_COMFYUI.md) · [离线工作区管理](docs/specs/NATIVE_COMFYUI_WORKSPACE_MANAGER.md) · [自定义节点持久化](docs/CUSTOM_NODES_PERSISTENCE.md) · [统一模型库说明](docs/model-library-phase3.md) · [原生重启与断点续传](docs/specs/NATIVE_COMFYUI_RESTART.md) · [启动优化 V1](docs/specs/NATIVE_COMFYUI_STARTUP_OPTIMIZATION.md) · [启动优化 V2](docs/specs/NATIVE_COMFYUI_STARTUP_OPTIMIZATION_V2.md) |
-| **API 接入** | [Studio API 调用文档](docs/API调用文档.md) · [创作 API 文档](docs/CREATION_API.md) · [Python 调用示例](docs/examples/studio_api_example.py) |
-| **安全与参考** | [v0.4.4 更新说明](docs/RELEASE_NOTES_0.4.4.md) · [v0.4.3 更新说明](docs/RELEASE_NOTES_0.4.3.md) · [v0.4.2 更新说明](docs/RELEASE_NOTES_0.4.2.md) · [v0.4.1 更新说明](docs/RELEASE_NOTES_0.4.1.md) · [v0.4.0 更新说明](docs/RELEASE_NOTES_0.4.0.md) · [安全说明](SECURITY.md) · [演示说明与截图](docs/DEMO.md) · [真实 GPU 验证清单](docs/REAL_GPU_VALIDATION.md) |
+| **升级、账号与预设** | [v1 → v2 升级与数据迁移指南](docs/MIGRATION_V2.md) · [Google Colab 与 Drive 授权配置](docs/OAUTH_SETUP.md) · [凭据健康治理与换号](docs/specs/CREDENTIAL_LIFECYCLE_AND_ACCOUNT_FAILOVER.md) · [内置原生预设工作流](docs/BUILTIN_WORKFLOWS.md) |
+| **原生 ComfyUI 与模型库** | [原生 ComfyUI 部署与接入](docs/NATIVE_COMFYUI.md) · [统一模型库指南](docs/MODEL_LIBRARY.md) · [自定义节点持久化](docs/CUSTOM_NODES_PERSISTENCE.md) · [离线工作区管理](docs/specs/NATIVE_COMFYUI_WORKSPACE_MANAGER.md) · [Native SSH 连接设计](docs/specs/NATIVE_COMFYUI_CONNECTION_AND_NATIVE_SSH.md) · [原生重启设计](docs/specs/NATIVE_COMFYUI_RESTART.md) · [启动优化 V1](docs/specs/NATIVE_COMFYUI_STARTUP_OPTIMIZATION.md) · [启动优化 V2](docs/specs/NATIVE_COMFYUI_STARTUP_OPTIMIZATION_V2.md) |
+| **提示词、反推与 LLM** | [内置 LLM 提示词助手设计](docs/specs/BUILTIN_LLM_PROMPT_ASSISTANT.md) · [图片提示词反推设计](docs/specs/IMAGE_PROMPT_REVERSE.md) · [图片反推体验增强](docs/specs/IMAGE_REVERSE_UX_ENHANCEMENT.md) |
+| **算力、账本与容灾** | [权威 CU 账本与两道熔断](docs/CU_ACCOUNTING_AND_FUSES.md) · [主动保活与 L0–L3 自动恢复](docs/specs/GPU_AUTO_RECOVERY.md) · [Colab 运行时执行协议](docs/RUNTIME_PROTOCOL.md) |
+| **API 与 Agent** | [Studio HTTP API 调用文档](docs/API调用文档.md) · [Agent CLI 指南 (`ccs`)](docs/AGENT_CLI.md) · [Agent MCP 指南 (`ccs-mcp`)](docs/AGENT_MCP.md) · [独立客户端包 (`colab-studio-client`)](packages/studio-client/README.md) |
+| **安全、发布与归档** | [安全说明](SECURITY.md) · [GitHub 维护与发布说明](docs/GITHUB_RELEASE.md) · [v1 过时文档与历史发布归档索引](docs/archive/README.md) |
 
 ---
 
@@ -307,4 +273,3 @@ uv run python scripts/verify_offline.py
 - 本项目基于 [TizenryA/colab-gpu-studio](https://github.com/TizenryA/colab-gpu-studio) 持续演进，沿用 [GNU AGPL-3.0](LICENSE) 许可证。
 - 原生 ComfyUI 网关代理与隧道机制参考了 [FireTable/comfy-colab-kit](https://github.com/FireTable/comfy-colab-kit)，其 MIT 许可声明保留于 [docs/licenses/comfy-colab-kit.txt](docs/licenses/comfy-colab-kit.txt)。
 - ComfyUI、ComfyUI-Manager、第三方自定义节点与各模型权重均受其各自独立许可证约束，本仓库不内置第三方模型权重。
-- 上游参考：[上游英文说明](README.en.md) · [上游 0.3.1 更新记录](docs/RELEASE_NOTES_0.3.1.md)

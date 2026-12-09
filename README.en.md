@@ -1,184 +1,158 @@
-**English** | [简体中文](README.md)
-
-> Current version: 0.3.1. Fixes #27, #29, #30 and #31. See [0.3.1](#031) and the [0.3.0 release notes](#030-release-notes) below and the [offline implementation notes](docs/OFFLINE_IMPLEMENTATION.md).
+[简体中文](README.md) | **English**
 
 # Colab GPU Studio
 
-A personal AI workspace that lets you run ComfyUI on Colab GPUs from your phone, for image generation and H3 video.
+Colab GPU Studio is a self-hosted AI creation workbench built on a **unified Native ComfyUI architecture (v2)** powered by on-demand Google Colab GPUs. Your web control plane, model ingestion pipeline, CU accounting ledger, and instance lifecycle watchdog stay on your own machine or VPS, while image/video inference, the official ComfyUI node editor, and image prompt reversal run on Google Colab GPUs on demand — with workflows, plugins, models, and outputs persisted directly to your own Google Drive.
 
-The frontend is a React single-page app optimized for mobile touch controls, and the backend uses FastAPI. Your website, task queue, and past creations normally stay on your own VPS, without occupying a GPU. Only when you click “Generate” does the backend request a GPU from Google Colab. Once the job is done, it saves the results back and **immediately destroys the runtime by default (or keeps it briefly when Retain mode is selected), so your compute units (CU) are not wasted on an idle GPU**.
+Fresh deployments keep real GPUs disabled by default (`GPU_REAL_ENABLED=0`). After linking a Google account and setting `GPU_REAL_ENABLED=1`, you can launch Colab GPUs on demand and drive **Quick-Create forms, the official ComfyUI canvas, the Native Relay API (SillyTavern, etc.), and Agent CLI / MCP** from the same Native ComfyUI runtime, protected by an authoritative CU ledger, two real spending fuses, and L0–L3 keepalive & recovery.
 
-## Downloads and Online Demo
+| Mobile Create View | Desktop Create View |
+| --- | --- |
+| <img src="docs/screenshots/mobile-create.png" width="240" alt="Mobile Create page"> | <img src="docs/screenshots/desktop-create.jpg" width="640" alt="Desktop Create page"> |
 
-- **Latest version**: [0.3.1 release](https://github.com/TizenryA/colab-gpu-studio/releases/tag/v0.3.1) (source + release notes).
-- **Prebuilt multi-platform bundles**: the [0.3.1 release assets](https://github.com/TizenryA/colab-gpu-studio/releases/tag/v0.3.1) ship Windows x86_64 / Linux x86_64 / macOS x64 / macOS arm64 / Android Termux packages. Desktop bundles include Python and dependencies; Termux installs its native dependencies online at first launch; checksums are in `SHA256SUMS.txt`.
-- **Read-only UI demo**: [Open the Cloudflare Workers demo](https://gpu-colab-studio-demo.tizenry.tech). Public demo password: `demo-readonly`.
-- The demo uses the **original 0.1.31-dev.8 frontend** with a separate Mock data snapshot. It does not connect to the production site, Google, or a real GPU, and does not consume CU. Generation, uploads, edits, deletion, and authorization are unavailable; download and self-host the full version for complete functionality.
-- [Demo details and more screenshots](docs/DEMO.md). The screenshots below were captured in a real browser on the live demo site; they are not design mockups.
+> **Upgrading from v1 (v0.4.x or earlier)?** v2 unifies the studio on Native ComfyUI and removes legacy managed Creation Mode, Creation API, Projects, and the local Studio Gallery tab. Export any local Studio media you wish to keep before upgrading and follow the [v1 → v2 Migration Guide](docs/MIGRATION_V2.md) (Alembic `0015_v2_cleanup`).
 
-| Mobile creation page | Settings · Light theme |
-|---|---|
-| <img src="docs/demo/screenshots/mobile-create.png" width="280" alt="Mobile creation page: black-and-white interface and offline Mock workflow"> | <img src="docs/demo/screenshots/mobile-settings-light.png" width="280" alt="Settings page: light theme and offline mode"> |
+---
 
-<details>
-<summary>View the desktop screenshot</summary>
+## Key Capabilities
 
-![Desktop creation page](docs/demo/screenshots/desktop-create.png)
+### 1. Native Quick-Create, Built-in Presets & Five Prompt Tools
+- **Auto-Parsed Native Quick-Create (`Create`)**: Reads ComfyUI workflows directly from Google Drive and automatically generates an editable form (positive/negative prompts, aspect ratios & resolution, multi-stage samplers, Shift / CLIP Skip, Seed, `LoadImage` reference uploads, LoRA weights, pre-upscale toggle, JSON prompt detection, and custom pinned node fields) connected live to your active Native ComfyUI instance.
+- **11 Zero-Plugin Built-in Native Presets** (8 Core + 3 Advanced): 100% ComfyUI v0.46+ core nodes and public Hugging Face weights covering **Anima Base, Illustrious / SDXL (T2I & I2I), MOSS-Image SFT, Krea-2 + MOSS Dual-Sampling, MiniMax H3 (I2V & Multi-Ref Video, 8-step & 20-step with audio), Fast Pixel Upscale, SeedVR2 Diffusion Upscale, and MOSS-Image AI Refine** — one-click import into Drive with no review/smoke gate ([Built-in Presets](docs/BUILTIN_WORKFLOWS.md)).
+- **Integrated Prompt Workspace**:
+  - **Built-in LLM Prompt Assistant**: Connects to any OpenAI-compatible API with SSE streaming, prompt rewrite/vision presets, workflow context notes, and SSRF controls.
+  - **Multi-Engine Image Prompt Reversal**: Supports GPU-free **HF Space WD14**, **LLM Vision API**, and self-hosted **Colab engines** (WD14 v3, JoyCaption Beta One, Qwen-VL) with zero-compute WD14 threshold tuning and immediate source-image destruction after processing.
+  - **Prompt & Wildcard Library**, **Bilingual Danbooru Tag Capsule Editor**, **PoseWear Library**, plus per-workflow fixed prompts and parameter presets.
 
-</details>
+### 2. Visual Workflow Manager & Unified Drive Gallery
+- **Native Workflow Manager (`Assets → Workflows`)**: Online/offline import via JSON, metadata-embedded PNG, URL fetch, or built-in presets; compact card grid, architecture categories, paginated Drive-output cover picker, node graph preview, dependency inspection, API binding, and one-click **SillyTavern template export**, backed by SQLite incremental metadata caching and SWR loading.
+- **Native Gallery (`Gallery`) & CloudFlare-ImgBed**: Manages Google Drive `native-comfy/output` directly (zero extra VPS disk usage) with incremental Drive sync, persisted SQLite index, live/PNG workflow & multi-select origin filtering (`quick-create` / `canvas` / `relay`), batch ZIP download, metadata-stripped privacy download, fullscreen zoom/pan viewer, CloudFlare-ImgBed upload, and local storage governance.
 
-## 0.3.1
+### 3. Native ComfyUI Proxy, Offline Workspace & Fast Cold Starts
+- **Official ComfyUI Transparent Proxy (`Native ComfyUI`)**: Proxies the official ComfyUI editor (with `--enable-manager` and full HTTP/WebSocket support) under Studio authentication. Fresh deployments default to **Native SSH** (no Cloudflare required); **Cloudflare Tunnel + Access** remains supported ([Native ComfyUI Guide](docs/NATIVE_COMFYUI.md)).
+- **Offline Workspace Manager (No GPU Required)**: Organize Drive workflows, inspect cross-workflow custom-node dependency graphs, disable heavy plugins before startup, roll back to any of the last 20 verified plugin snapshots, inspect plugin import timings, and reclaim `env-cache` / orphaned plugin archives.
+- **Local SSD Mode (Default) & 6-Way Range 206 Downloads**: Downloads verified weights directly to Colab instance local SSD via **6-way concurrent HTTP Range 206 segmented transfers (`range6`)** with automatic LRU cleanup; **Drive Mount mode (rclone VFS)** is also selectable. Includes in-place ComfyUI restart (preserving the GPU instance), live VRAM/RAM telemetry, one-click `/free` memory release, and optional automatic VRAM release on API workflow switches.
+- **Custom Nodes Persistence & Multi-Phase Cold-Start Acceleration**: Immutable verified plugin archives on Drive with `torch`/`triton`/`nvidia-*` constraint pinning, parallel bootstrap/restore, fast binary-skip scanning, `uv` batched installs, and incremental `.dist-info` `env-cache` ([Custom Nodes Persistence](docs/CUSTOM_NODES_PERSISTENCE.md)).
 
-Small bug-fix release, no data migration.
+### 4. Unified Model Library (Zero-Disk Streaming & Cloud Transfer)
+- **Zero-Host-Disk Direct-to-Drive Streaming**: The dedicated CPU-only `model-worker` resolves Hugging Face (Model/Dataset/Space), Civitai (including `civitai.red`), and HTTPS URLs and streams safe weights (`.safetensors` / `.gguf` / `.onnx`) in **16 MiB chunks** directly to Google Drive with live SHA-256 verification and zero VPS disk footprint. Optional **Colab CPU cloud transfer** (no GPU) and browser resumable uploads are also built in.
+- **Hot-Switchable Download Source Priority**: Toggle between `drive_first` and `external_first` in Settings (hot-synced to running Native sessions), with workflow dependency scanning, deduplication, Ultralytics (`bbox`/`segm`), SeedVR2 support, and `drive.file` storage breakdown ([Model Library Guide](docs/MODEL_LIBRARY.md)).
 
-- **#29** Job list shows Chinese labels for every backend state (e.g. `waiting_for_capacity` → 等待算力), and the "in progress" count includes queued / waiting / allocating jobs.
-- **#30** If a job fails before a runtime is created, its instance is closed as released instead of staying "releasing" forever. File SQLite now uses WAL with a 30 s lock wait to reduce `OperationalError` (database is locked).
-- **#31** The offline workflow preview loads once per workflow instead of reloading on every page refresh, and text versions like `1.0.0` no longer return a 422.
-- **First start** On a fresh database the API and worker no longer race to create tables (`table already exists`); schema creation is serialized across processes.
-- **#27** Windows frontend tests convert the file URL with `fileURLToPath` (thanks @CyrusAuyeung, PR #28).
+### 5. Multi-Account OAuth, Authoritative CU Ledger & Auto-Recovery
+- **Decoupled Compute & Drive Auth**: Built-in web **Colab CLI OAuth wizard** (minimal Colab scope, supports self-use and third-party CU delivery without CLI tools) paired with your own **Google Drive Web OAuth app** (`drive.file` scope shared across compute accounts), credential health failover, account archiving, and one-click account replacement ([OAuth Setup](docs/OAUTH_SETUP.md)).
+- **Authoritative CU Ledger & Two Real Fuses**: Tracks real Google account balance deltas by local calendar day (`STUDIO_TIMEZONE`), computes dynamic hourly GPU rates from settled sessions, renders dual-axis daily CU + output charts, sends P0/P1/P2 Telegram alerts, and enforces two real fuses configured in the UI: **Daily CU Soft Cap** (drains gracefully) and **Account Balance Hard Floor** (immediate stop-loss) ([CU Accounting & Fuses](docs/CU_ACCOUNTING_AND_FUSES.md)).
+- **L0–L3 Keepalive & Recovery**: Default-on **L0** TFE keepalive and **L1/L2** in-VM tunnel/mount/ComfyUI self-heal, plus opt-in **L3** cross-VM auto-recovery (`GPU_AUTO_RECOVERY_ENABLED=1`) within strict account, spec, and fuse boundaries ([Auto-Recovery Spec](docs/specs/GPU_AUTO_RECOVERY.md)).
 
-**Downloads**
+---
 
-- [Colab-GPU-Studio-v0.3.1-windows-x86_64.zip](https://github.com/TizenryA/colab-gpu-studio/releases/download/v0.3.1/Colab-GPU-Studio-v0.3.1-windows-x86_64.zip)
-- [Colab-GPU-Studio-v0.3.1-linux-x86_64.tar.gz](https://github.com/TizenryA/colab-gpu-studio/releases/download/v0.3.1/Colab-GPU-Studio-v0.3.1-linux-x86_64.tar.gz)
-- [Colab-GPU-Studio-v0.3.1-macos-x86_64.tar.gz](https://github.com/TizenryA/colab-gpu-studio/releases/download/v0.3.1/Colab-GPU-Studio-v0.3.1-macos-x86_64.tar.gz)
-- [Colab-GPU-Studio-v0.3.1-macos-arm64.tar.gz](https://github.com/TizenryA/colab-gpu-studio/releases/download/v0.3.1/Colab-GPU-Studio-v0.3.1-macos-arm64.tar.gz)
-- [Colab-GPU-Studio-v0.3.1-android-termux.zip](https://github.com/TizenryA/colab-gpu-studio/releases/download/v0.3.1/Colab-GPU-Studio-v0.3.1-android-termux.zip)
-- [SHA256SUMS.txt](https://github.com/TizenryA/colab-gpu-studio/releases/download/v0.3.1/SHA256SUMS.txt)
+## Architecture
 
-## 0.3.0 Release Notes
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/architecture-dark.png">
+  <source media="(prefers-color-scheme: light)" srcset="docs/images/architecture-light.png">
+  <img alt="Colab GPU Studio Architecture" src="docs/images/architecture-light.png">
+</picture>
 
-No new features in this release. It does two things: cleans up the code and fixes #24.
+Docker Compose runs four decoupled services sharing the `studio-data` volume and `.env`:
 
-**Defensive code cleanup** (about 1270 lines removed, 490 added)
+| Service | Responsibility |
+| --- | --- |
+| `api` | Serves the React 19 UI, Studio HTTP API, Native ComfyUI HTTP/WS proxy, Native SSH tunnel holder, and internal relay |
+| `worker` | Executes Native ComfyUI startup, Colab image reversal, and Colab CPU model transfer jobs |
+| `model-worker` | Runs CPU-only 16 MiB streaming model ingestion, verification, and Drive indexing (no GPU) |
+| `watchdog` | Runs periodic L0 keepalive, idle/hard-limit draining, CU balance polling, fuse enforcement, and L3 auto-recovery |
 
-- The scheduler, instance, account, Drive and workbench services talk only to the real data layer; probing, fallback calls and compatibility branches for test doubles are gone.
-- Removed try/except blocks that only swallowed errors, repeated checks, impossible branches and unused options.
-- Authentication, per-user isolation, path checks, secret handling, and error handling around Colab, Drive and subprocess calls are kept.
+---
 
-**#24 fixes** (based on and merged from @CyrusAuyeung's work in #25, thank you)
+## Quick Start
 
-- The runtime reports the actual GPU via nvidia-smi; jobs, instances and leases record the real model, and the UI shows "actual GPU" and "requested spec" separately.
-- With exactly one authorized Colab account, auto allocation binds that account first; cache prep and Drive sync use the right compute and Drive accounts.
-- Allocation failures distinguish "no GPU available (NO_RUNTIMES)" from other errors, and Google's raw error text is no longer shown.
-- Released or cleaning-up leases are never reallocated; a successful cleanup retry clears the temporary warning and keeps the original failure reason.
-- The Windows coordinator uses a cross-platform file lock, and timestamps always carry a time zone.
+### Option 1: Prebuilt Multi-Arch GHCR Docker Image (Recommended)
 
-**Testing**
-
-- 509 backend and 43 frontend tests pass; type check, production build and contract checks pass.
-- One real CUDA smoke test on a Colab L4: it detected an NVIDIA L4 and the runtime was released after the job.
-- Not yet verified: the Windows file lock has not been tried on a real Windows machine.
-
-Back up the database and `.env` before upgrading; no data migration is needed. Full notes (Chinese): [0.3.0 release notes](docs/RELEASE_NOTES_0.3.0.md).
-
-**Downloads**
-
-- [Colab-GPU-Studio-v0.3.0-windows-x86_64.zip](https://github.com/TizenryA/colab-gpu-studio/releases/download/v0.3.0/Colab-GPU-Studio-v0.3.0-windows-x86_64.zip)
-- [Colab-GPU-Studio-v0.3.0-linux-x86_64.tar.gz](https://github.com/TizenryA/colab-gpu-studio/releases/download/v0.3.0/Colab-GPU-Studio-v0.3.0-linux-x86_64.tar.gz)
-- [Colab-GPU-Studio-v0.3.0-macos-x86_64.tar.gz](https://github.com/TizenryA/colab-gpu-studio/releases/download/v0.3.0/Colab-GPU-Studio-v0.3.0-macos-x86_64.tar.gz)
-- [Colab-GPU-Studio-v0.3.0-macos-arm64.tar.gz](https://github.com/TizenryA/colab-gpu-studio/releases/download/v0.3.0/Colab-GPU-Studio-v0.3.0-macos-arm64.tar.gz)
-- [Colab-GPU-Studio-v0.3.0-android-termux.zip](https://github.com/TizenryA/colab-gpu-studio/releases/download/v0.3.0/Colab-GPU-Studio-v0.3.0-android-termux.zip)
-- [SHA256SUMS.txt](https://github.com/TizenryA/colab-gpu-studio/releases/download/v0.3.0/SHA256SUMS.txt)
-
-## Why Build This?
-
-1. **Saving CU comes first**: The ComfyUI environment and tens of gigabytes of large-model weights are cached in your Google Drive. Let an inexpensive CPU runtime handle the heavy lifting of downloading models and setting up the environment. The expensive GPU (T4 / L4) only does three things after startup: **restore the environment → sample the output → shut down and delete the instance immediately**.
-2. **Comfortable image and video creation on your phone**: No more struggling with dense ComfyUI node connections in a mobile browser or watching a Colab tab to prevent disconnections. The frontend automatically renders forms from each workflow, while queued jobs keep running in the background even after you close the browser.
-3. **One-click enablement in the browser**: built-in templates start as drafts; the Workflows page walks you through validation, license confirmation, weight locking, a real GPU smoke test and publishing, polling automatically and stopping at the failing step.
-4. **Four refined workflow templates included**: Built-in templates cover Krea+MOSS dual-sampling image generation, MOSS text-to-image, MiniMax H3 image-to-video with first and last frames, and MiniMax H3 multi-reference image-to-video (supporting up to 6 reference images, 8-step Turbo v1.1, 1.2x latent refinement, a seamless anime VAE, and multiple SFW LoRAs for motion, camera movement, and consistent visual style).
-
-> **Safety note**: a fresh install only enables the offline `demo-mock` workflow (no Google, no cost). The four real built-in workflows sit in the list as drafts; clicking "enable" and confirming the cost runs one real GPU smoke test (billed per minute) and publishes automatically once it passes. See [built-in workflows](docs/BUILTIN_WORKFLOWS.md).
-
-## Built-in Workflows
-
-| Workflow | Version | Recommended GPU | Description |
-|---|---|---|---|
-| `krea2-moss-dual-t2i` | 1.0.0 / 1.1.1 | T4 HighRAM | 1.0.0 is the original template; 1.1.1 chains 4 publicly downloadable film/MJ texture LoRAs (1.1.0 referenced 7 LoRAs but shipped none of the weight files, so it has been retired) |
-| `moss-image-sft-t2i` | 1.0.0 | T4 | Single-image text-to-image generation with OpenMOSS |
-| `minimax-h3-i2v` | 1.1.0 | L4 | Generate a short video with audio from a first frame and an optional last frame, with an 8-step acceleration LoRA |
-| `minimax-h3-ref2v` | 1.4.0 | L4 | Generate video with audio from up to 6 reference images; choose 4-step, 8-step, refinement, or 20-step modes, with a seamless anime VAE |
-
-See the [built-in workflow guide](docs/BUILTIN_WORKFLOWS.md) for details and activation steps.
-
-## Quick Deployment
-
-### Option 1: One-command Docker Startup (Recommended for VPS Deployment)
-
-Install Docker, Docker Compose, and Python first (Python is used to generate the initial random secrets):
+Supports `linux/amd64` and `linux/arm64` out of the box (requires Git, Docker, Docker Compose, and `uv`):
 
 ```bash
-# 1. Generate your private .env configuration file (replace the domain with your own; leave it unchanged for local use)
-uv run python scripts/init_env.py --site-url https://your-domain
-
-# 2. Copy your own compose file (port/mount tweaks live here, so the git tree stays clean)
+git clone https://github.com/Naoya666/colab-comfy-studio.git
+cd colab-comfy-studio
+uv run python scripts/init_env.py --site-url http://127.0.0.1:8788
 cp docker-compose.example.yml docker-compose.yml
-
-# 3. Start the services (three containers: api / worker / watchdog)
-docker compose up -d --build
+docker compose pull
+docker compose up -d --no-build
 ```
 
-> Only `docker-compose.example.yml` is tracked; your local `docker-compose.yml` is git-ignored, so changing ports or mounts no longer conflicts with `git pull`. `scripts/deploy.sh` creates it automatically when missing.
+Open `http://127.0.0.1:8788` and sign in with `STUDIO_PASSWORD` from `.env`. For VPS deployments, pass your public HTTPS domain to `--site-url` and reverse-proxy `127.0.0.1:8788` with Nginx or Caddy. Optional Authentik / OIDC SSO configuration is documented in [`.env.example`](.env.example).
 
-By default, the service listens only on the local address `127.0.0.1:8788`. For public access, use Caddy or Nginx as a reverse proxy with HTTPS. All data is stored in the `studio-data` volume. **Do not accidentally run `docker compose down -v`, which deletes the data volume.**
+### Option 2: Build Docker Locally
 
-### Option 2: Run Locally
+```bash
+docker compose up -d --build
+# or run the build + healthcheck helper:
+./scripts/deploy.sh
+```
 
-Requires Python 3.11+, `uv`, Node.js, and `npm`:
+### Option 3: Local Single-Machine Launcher / Android Termux
+
+```bash
+uv sync
+npm --prefix web ci
+npm --prefix web run build
+PYTHONPATH=api uv run python -m app.launcher --host 127.0.0.1 --port 8788
+```
+
+For Android Termux, run `bash scripts/termux_setup.sh`.
+
+### Option 4: Offline Mock Mode (Zero Cloud Calls)
+
+```bash
+uv sync
+npm --prefix web ci
+npm --prefix web run build
+uv run python scripts/offline_server.py --port 18788
+```
+
+Open `http://127.0.0.1:18788` with password `mock-local-only`.
+
+---
+
+## APIs, SillyTavern & AI Agent Integration
+
+- **Studio HTTP API**: Full REST API authenticated via `Authorization: Bearer <STUDIO_API_TOKEN>` — see [API Reference](docs/API调用文档.md) or live `/docs`.
+- **Native ComfyUI Relay API**: Supports three concurrent auth modes — strong Bearer API Keys, **weak URL path short-codes** (`<SITE_URL>/comfy/n/<code_id>`, allowing direct SillyTavern connection without an Nginx relay), and loopback/LAN no-auth — over subpaths, dedicated HTTPS domains, or dedicated ports (`1024–65535`), while strictly blocking `/manager/*` and `/customnode/*` endpoints ([Native ComfyUI API](docs/NATIVE_COMFYUI.md#专用-api-接入)).
+- **Standalone Agent CLI & MCP Server (`colab-studio-client`)**: Lightweight pure-client package (`ccs` / `ccs-mcp`, only depends on `httpx`, `pillow`, and `mcp`) for T3 Code, Codex CLI, Claude Desktop, and Cursor without cloning the server repository or using SSH:
+  ```bash
+  uv tool install "git+https://github.com/Naoya666/colab-comfy-studio.git#subdirectory=packages/studio-client"
+  ```
+  See [studio-client README](packages/studio-client/README.md), [Agent CLI Guide](docs/AGENT_CLI.md), and [Agent MCP Guide](docs/AGENT_MCP.md).
+
+---
+
+## Development & Offline Verification
 
 ```bash
 uv sync --extra test
-uv run python scripts/init_env.py --site-url http://127.0.0.1:8788
 npm --prefix web ci
-npm --prefix web run build
-
-# Terminal 1: Start the Web API
-uv run --env-file .env uvicorn app.main:app --app-dir api --host 127.0.0.1 --port 8788 --no-access-log
-
-# Terminal 2: Start the task queue worker
-uv run --env-file .env python -m app.worker worker
-
-# Terminal 3: Start the timeout-cleanup watchdog
-uv run --env-file .env python -m app.worker watchdog
-```
-
-After startup, open `http://127.0.0.1:8788`. The login password is the `STUDIO_PASSWORD` value in the newly generated `.env` file.
-
-## How Do I Connect My Own Google Colab Account to Run Real Models?
-
-To prevent secret leaks and unintended charges, real GPU access is disabled by default (`GPU_REAL_ENABLED=0`). Follow these steps in order to connect your own account:
-
-1. **Connect Google OAuth**: Follow the [Google OAuth and Drive setup guide](docs/OAUTH_SETUP.md), import your Google Cloud Web client JSON in the web settings, and connect Colab and Drive separately.
-2. **Enable built-in workflows or import new ones**: Refer to the [built-in workflow guide](docs/BUILTIN_WORKFLOWS.md) and the [model and workflow review process](docs/WORKFLOW_REVIEW.md). Set `GPU_REAL_ENABLED=1`, configure budget limits, and review and enable the workflows.
-
-## API Documentation
-
-See the [Chinese API guide](docs/API调用文档.md) for authentication, asset uploads, jobs and batches, polling, downloads, and retries, with a [Python client example](docs/examples/studio_api_example.py). The guide targets 0.1.31-dev.8; its verification scope is documented.
-
-## Development and Testing
-
-```bash
+uv run ruff check api packages/studio-client/src tests
 uv run pytest -q
-uv run ruff check api tests
 npm --prefix web run test:contract
+(cd web && node --test tests/*.test.mjs)
 npm --prefix web run build
 ```
 
-## Important Notes and Disclaimer
+Run end-to-end local Playwright browser verification with `uv run python scripts/verify_offline.py`. All automated tests run against isolated local databases and mock transports without calling Google or spending CU.
 
-- **Protect your secrets**: Never upload `.env`, databases, or Google OAuth client JSON files to a public repository or send them to others. The `ENCRYPTION_KEY` in `.env` decrypts OAuth tokens stored in the database. Keep an offline backup; if you lose it, you will need to authorize your accounts again.
-- **Google is the billing authority**: CU usage shown on the website is only an estimate calculated from past jobs. Check your Google Colab account for the actual number of compute units charged.
-- **Designed for personal use**: This project is intended for personal use and does not implement multi-tenant isolation. Do not deploy it directly as a public, multi-user SaaS service.
-- **License**: This project's code is open source under **GNU AGPL-3.0** (if you modify it and provide a service over a network, you must also make the complete modified source code available). ComfyUI, third-party nodes, model weights, and LoRAs used in workflows remain subject to their respective licenses (no model weight files are included in this repository).
+---
 
-## Support the Community
+## Documentation Index
 
-- [LINUX DO](https://linux.do)
+- **Setup & Migration**: [v1 → v2 Migration](docs/MIGRATION_V2.md) · [OAuth & Drive Setup](docs/OAUTH_SETUP.md) · [Built-in Native Presets](docs/BUILTIN_WORKFLOWS.md)
+- **Native ComfyUI & Models**: [Native ComfyUI Guide](docs/NATIVE_COMFYUI.md) · [Unified Model Library](docs/MODEL_LIBRARY.md) · [Custom Nodes Persistence](docs/CUSTOM_NODES_PERSISTENCE.md) · [Runtime Protocol](docs/RUNTIME_PROTOCOL.md)
+- **Compute & Billing**: [CU Ledger & Fuses](docs/CU_ACCOUNTING_AND_FUSES.md) · [Auto-Recovery Spec](docs/specs/GPU_AUTO_RECOVERY.md) · [Credential Failover Spec](docs/specs/CREDENTIAL_LIFECYCLE_AND_ACCOUNT_FAILOVER.md)
+- **APIs & Agents**: [Studio HTTP API](docs/API调用文档.md) · [Agent CLI (`ccs`)](docs/AGENT_CLI.md) · [Agent MCP (`ccs-mcp`)](docs/AGENT_MCP.md) · [`colab-studio-client`](packages/studio-client/README.md)
+- **Security, Releases & Archive**: [Security Policy](SECURITY.md) · [Release Checklist](docs/GITHUB_RELEASE.md) · [Archived v1 Design Docs & Release Notes](docs/archive/README.md)
 
-Issues and pull requests are welcome to improve the project or share better workflows! If you find it useful, please consider giving it a Star.
+---
 
-### Reproducible Offline Acceptance Checks (No Real GPU Startup)
+## Credits & License
 
-After installing dependencies, run `uv run python scripts/verify_offline.py`. This command isolates the configuration, runs backend tests, Ruff, frontend contract checks, and a frontend build. It also starts and stops two temporary Mock services to run browser tests for batches, retries after failure, and long lists. The browser origin must be the local address `127.0.0.1`; use `OFFLINE_CHROMIUM` to specify the Chromium executable. Test logs and network audits are saved in `docs/offline-evidence/`, and `verification-run.json` is written only after all checks pass.
-
-`.github/workflows/offline.yml` provides CI configuration for the same command. Verification has currently been performed locally only, not in GitHub Actions. Dependency installation accesses package repositories, but real Colab, OAuth, Drive operations, and GPU calls are prohibited during acceptance checks. These checks do not establish that real cloud storage or models are usable.
+- Evolved from [TizenryA/colab-gpu-studio](https://github.com/TizenryA/colab-gpu-studio) under the [GNU AGPL-3.0](LICENSE) license.
+- Native ComfyUI proxy and tunnel design references [FireTable/comfy-colab-kit](https://github.com/FireTable/comfy-colab-kit) (MIT notice preserved in [docs/licenses/comfy-colab-kit.txt](docs/licenses/comfy-colab-kit.txt)).
+- ComfyUI, ComfyUI-Manager, third-party custom nodes, and model weights remain subject to their own licenses. No model weights are bundled in this repository.

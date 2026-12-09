@@ -1,6 +1,6 @@
 # 创作页图片反推（自部署 Colab 多引擎）技术设计方案
 
-> **基线版本**：本文档基于提交 `fde3a81` 编写（v2 审计修订稿），建立在既有的 [三域硬隔离模型](GPU_INSTANCE_ISOLATION_AND_REUSE.md)、[显式域转移方案](GPU_INSTANCE_DOMAIN_TRANSFER.md) 与 [主动保活和自动恢复机制](GPU_AUTO_RECOVERY.md) 之上。
+> **基线版本**：本文档基于提交 `fde3a81` 编写（v2 审计修订稿），最初建立在历史[三域硬隔离模型](../archive/v1-design/GPU_INSTANCE_ISOLATION_AND_REUSE.md)、[显式域转移方案](../archive/v1-design/GPU_INSTANCE_DOMAIN_TRANSFER.md)（两者中的旧版托管 `creation` 池与跨域名转移已在 v2 原生统一架构中移除）与[主动保活和自动恢复机制](GPU_AUTO_RECOVERY.md)之上。本文档中的自部署 Colab 多引擎图片反推与原生实例借用机制在 v2 持续运行，并与后续新增的免 GPU `hf_space` / `llm_api` 反推通道协同工作。
 
 ---
 

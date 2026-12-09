@@ -30,11 +30,11 @@ uv run ccs status
 
 仓库内置两份通用 `SKILL.md`（位于 `.agents/skills/`，可直接使用或软链到 Codex / AGY / T3 Code 的全局 skills 目录）：
 
-- [studio-workflow-onboarding](/.agents/skills/studio-workflow-onboarding/SKILL.md)：覆盖 3 个可独立叫停的里程碑（v2 统一原生架构）：
+- [studio-workflow-onboarding](../.agents/skills/studio-workflow-onboarding/SKILL.md)：覆盖 3 个可独立叫停的里程碑（v2 统一原生架构）：
   - **M1**：模型盘点、库内去重（含疑似同款检测）与 HF/Civitai 找源汇总（零下载、零 GPU，暂停等确认）
   - **M2**：模型批量入库（零 GPU）
   - **M3**：原生 ComfyUI 跑通基准图 + 画布工作流交付 + **原生中继酒馆 API** 生成、校验与实测
-- [studio-generate](/.agents/skills/studio-generate/SKILL.md)：原生 ComfyUI 与原生中继酒馆 API 生图、热实例复用、模型预热、画廊检索、图片反推与看图迭代。
+- [studio-generate](../.agents/skills/studio-generate/SKILL.md)：原生 ComfyUI 与原生中继酒馆 API 生图、热实例复用、模型预热、画廊检索、图片反推与看图迭代。
 
 ## 3. 常用命令速查
 
