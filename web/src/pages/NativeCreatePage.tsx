@@ -70,6 +70,7 @@ import {
 } from '../components/NativeVideoControls';
 import {
   alignH3Length,
+  computeH3KeyframeIndices,
   type H3KeyframeDraft,
   type SeedVR2VideoProfilePreset,
 } from '../lib/h3-video';
@@ -212,6 +213,28 @@ function loadPromptScratch(): { positive: string; negative: string; dialect: Pro
   } catch {
     return { positive: '', negative: '', dialect: null };
   }
+}
+
+function normalizeH3Keyframes(raw: unknown): H3KeyframeDraft[] {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .map((item): H3KeyframeDraft | null => {
+      if (typeof item === 'string' && item.trim()) return { image: item.trim(), frame_idx: null };
+      if (item && typeof item === 'object' && typeof (item as { image?: unknown }).image === 'string') {
+        const img = String((item as { image: string }).image).trim();
+        if (!img) return null;
+        const rawIdx = (item as { frame_idx?: unknown }).frame_idx;
+        const frameIdx = rawIdx != null && rawIdx !== '' && Number.isFinite(Number(rawIdx)) ? Math.round(Number(rawIdx)) : null;
+        return { image: img, frame_idx: frameIdx };
+      }
+      return null;
+    })
+    .filter((x): x is H3KeyframeDraft => x !== null);
+}
+
+function normalizeH3RefImages(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.map((x) => (typeof x === 'string' ? x.trim() : '')).filter(Boolean);
 }
 
 export interface NativeCreatePageProps {
@@ -737,28 +760,14 @@ export function NativeCreatePage({
   const videoProfile = schema?.video_profile || null;
   const h3Mode = videoProfile?.h3_mode || null;
   const isSeedvr2Video = Boolean(videoProfile?.seedvr2_video);
-  const h3Keyframes = useMemo<H3KeyframeDraft[]>(() => {
-    const raw = formValues.h3_keyframes;
-    if (!Array.isArray(raw)) return [];
-    return raw
-      .map((item): H3KeyframeDraft | null => {
-        if (typeof item === 'string' && item.trim()) return { image: item.trim(), frame_idx: null };
-        if (item && typeof item === 'object' && typeof (item as { image?: unknown }).image === 'string') {
-          const img = String((item as { image: string }).image).trim();
-          if (!img) return null;
-          const rawIdx = (item as { frame_idx?: unknown }).frame_idx;
-          const frameIdx = rawIdx != null && rawIdx !== '' && Number.isFinite(Number(rawIdx)) ? Math.round(Number(rawIdx)) : null;
-          return { image: img, frame_idx: frameIdx };
-        }
-        return null;
-      })
-      .filter((x): x is H3KeyframeDraft => x !== null);
-  }, [formValues.h3_keyframes]);
-  const h3RefImages = useMemo<string[]>(() => {
-    const raw = formValues.h3_ref_images;
-    if (!Array.isArray(raw)) return [];
-    return raw.map((x) => (typeof x === 'string' ? x.trim() : '')).filter(Boolean);
-  }, [formValues.h3_ref_images]);
+  const h3Keyframes = useMemo<H3KeyframeDraft[]>(
+    () => normalizeH3Keyframes(formValues.h3_keyframes),
+    [formValues.h3_keyframes],
+  );
+  const h3RefImages = useMemo<string[]>(
+    () => normalizeH3RefImages(formValues.h3_ref_images),
+    [formValues.h3_ref_images],
+  );
   const widthField = useMemo(
     () => (schema?.fields || []).find((f) => f.key === 'width') || null,
     [schema],
@@ -808,6 +817,28 @@ export function NativeCreatePage({
   const patchFormValue = useCallback((key: string, value: unknown) => {
     setFormValues((prev) => ({ ...prev, [key]: value }));
   }, []);
+
+  const updateH3Keyframes = useCallback(
+    (updater: H3KeyframeDraft[] | ((prev: H3KeyframeDraft[]) => H3KeyframeDraft[])) => {
+      setFormValues((prev) => {
+        const current = normalizeH3Keyframes(prev.h3_keyframes);
+        const next = typeof updater === 'function' ? updater(current) : updater;
+        return { ...prev, h3_keyframes: next };
+      });
+    },
+    [],
+  );
+
+  const updateH3RefImages = useCallback(
+    (updater: string[] | ((prev: string[]) => string[])) => {
+      setFormValues((prev) => {
+        const current = normalizeH3RefImages(prev.h3_ref_images);
+        const next = typeof updater === 'function' ? updater(current) : updater;
+        return { ...prev, h3_ref_images: next };
+      });
+    },
+    [],
+  );
 
   // Workflow metadata & dialect
   const selectedTitle = selectedWorkflowItem
@@ -1189,7 +1220,7 @@ export function NativeCreatePage({
     async (
       fieldKey: string,
       file: File,
-      options?: { rethrow?: boolean; preserveAlphaBase?: boolean },
+      options?: { rethrow?: boolean; preserveAlphaBase?: boolean; preserveAlphaBaseUrl?: string },
     ) => {
       if (!nativeOnlineReady) {
         const msg = '请先启动原生 ComfyUI 实例后再上传参考图';
@@ -1210,8 +1241,11 @@ export function NativeCreatePage({
         setUploadedThumbs((prev) => {
           const oldUrl = prev[fieldKey];
           if (options?.preserveAlphaBase) {
-            if (!alphaBaseThumbsRef.current[fieldKey] && oldUrl) {
-              alphaBaseThumbsRef.current[fieldKey] = oldUrl;
+            if (!alphaBaseThumbsRef.current[fieldKey]) {
+              const baseToPreserve = oldUrl || options.preserveAlphaBaseUrl;
+              if (baseToPreserve) {
+                alphaBaseThumbsRef.current[fieldKey] = baseToPreserve;
+              }
             } else if (
               oldUrl
               && oldUrl.startsWith('blob:')
@@ -1264,6 +1298,7 @@ export function NativeCreatePage({
         if (!mountedRef.current || schemaSeqRef.current !== seqAtStart) return;
         const val = res.subfolder ? `${res.subfolder}/${res.name}` : res.name;
         setFormValues((prev) => ({ ...prev, [fieldKey]: val }));
+        const nextBlobUrl = URL.createObjectURL(file);
         setUploadedThumbs((prev) => {
           const oldUrl = prev[fieldKey];
           const oldBase = alphaBaseThumbsRef.current[fieldKey];
@@ -1272,7 +1307,7 @@ export function NativeCreatePage({
           }
           delete alphaBaseThumbsRef.current[fieldKey];
           if (oldUrl && oldUrl.startsWith('blob:')) URL.revokeObjectURL(oldUrl);
-          const next = { ...prev, [fieldKey]: asset.thumbnail_url || asset.content_url };
+          const next = { ...prev, [fieldKey]: nextBlobUrl };
           uploadedThumbsRef.current = next;
           return next;
         });
@@ -1438,7 +1473,7 @@ export function NativeCreatePage({
         }
         const remoteName = await handleUploadH3MediaFile(files[0]);
         if (remoteName) {
-          patchFormValue('h3_ref_images', [...h3RefImages, remoteName].slice(0, maxItems));
+          updateH3RefImages((prev) => (prev.length >= maxItems ? prev : [...prev, remoteName].slice(0, maxItems)));
         }
         return;
       }
@@ -1450,14 +1485,16 @@ export function NativeCreatePage({
         }
         const remoteName = await handleUploadH3MediaFile(files[0]);
         if (remoteName) {
-          patchFormValue('h3_keyframes', [...h3Keyframes, { image: remoteName, frame_idx: null }].slice(0, maxItems));
+          updateH3Keyframes((prev) =>
+            prev.length >= maxItems ? prev : [...prev, { image: remoteName, frame_idx: null }].slice(0, maxItems),
+          );
         }
         return;
       }
       const targetField = imageFields.find((f) => f.image_role !== 'mask') || imageFields[0];
       await handleUploadImageFile(targetField.key, files[0]);
     },
-    [imageFields, h3Mode, videoProfile, h3RefImages, h3Keyframes, handleUploadH3MediaFile, patchFormValue, handleUploadImageFile, onToast],
+    [imageFields, h3Mode, videoProfile, h3RefImages.length, h3Keyframes.length, handleUploadH3MediaFile, updateH3RefImages, updateH3Keyframes, handleUploadImageFile, onToast],
   );
 
   // Submit generation (auto-prepares missing preset/local models + Fixed Prompts auto-composition!)
@@ -1616,20 +1653,44 @@ export function NativeCreatePage({
   const activePromptIdsKey = activePromptIds.join(',');
   const activePromptIdsRef = useRef<string[]>(activePromptIds);
   activePromptIdsRef.current = activePromptIds;
+  const statusPollSeqRef = useRef(0);
 
   useEffect(() => {
     if (!activePromptIdsKey) return;
-    let alive = true;
+    const controller = new AbortController();
+    let timer: number | undefined;
+    let inFlight = false;
+
+    const clearTimer = () => {
+      if (timer !== undefined) {
+        window.clearTimeout(timer);
+        timer = undefined;
+      }
+    };
+
+    const schedule = () => {
+      clearTimer();
+      if (controller.signal.aborted || (typeof document !== 'undefined' && document.hidden)) return;
+      timer = window.setTimeout(() => {
+        void poll();
+      }, 1800);
+    };
+
     const poll = async () => {
+      clearTimer();
+      if (controller.signal.aborted || inFlight) return;
       const ids = activePromptIdsRef.current;
       if (!ids.length) return;
+      inFlight = true;
+      const seq = ++statusPollSeqRef.current;
       try {
-        const res = await getNativeCreateStatus(ids);
-        if (!alive) return;
+        const res = await getNativeCreateStatus(ids, controller.signal);
+        if (controller.signal.aborted || seq !== statusPollSeqRef.current) return;
         setRuns((prev) =>
           prev.map((run) => {
             const next = res.items[run.promptId];
             if (!next) return run;
+            if (run.state === 'completed' && next.state !== 'completed') return run;
             return {
               ...run,
               state: next.state,
@@ -1641,13 +1702,36 @@ export function NativeCreatePage({
         );
       } catch {
         /* retry next tick */
+      } finally {
+        inFlight = false;
+        schedule();
       }
     };
-    void poll();
-    const timer = window.setInterval(() => void poll(), 1800);
+
+    const onVisibilityChange = () => {
+      if (controller.signal.aborted) return;
+      if (document.hidden) {
+        clearTimer();
+      } else {
+        void poll();
+      }
+    };
+
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', onVisibilityChange);
+    }
+
+    if (typeof document === 'undefined' || !document.hidden) {
+      void poll();
+    }
+
     return () => {
-      alive = false;
-      window.clearInterval(timer);
+      statusPollSeqRef.current += 1;
+      controller.abort();
+      clearTimer();
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', onVisibilityChange);
+      }
     };
   }, [activePromptIdsKey]);
 
@@ -1671,19 +1755,68 @@ export function NativeCreatePage({
 
   const useOutputAsReference = useCallback(
     async (output: NativeCreateOutputItem) => {
-      if (!imageFields.length) return;
+      if (!imageFields.length && !h3Mode) return;
+      if (h3Mode === 'ref') {
+        const maxItems = videoProfile?.max_ref_images || 9;
+        if (h3RefImages.length >= maxItems) {
+          onToast(`最多支持 ${maxItems} 张参考图`, 'warning');
+          return;
+        }
+      } else if (h3Mode === 'keyframes' || h3Mode === 'continue') {
+        const maxItems = videoProfile?.max_keyframes || (h3Mode === 'continue' ? 8 : 9);
+        if (h3Keyframes.length >= maxItems) {
+          onToast(`最多支持 ${maxItems} 张关键帧`, 'warning');
+          return;
+        }
+      }
       try {
         const resp = await fetch(output.view_url, { credentials: 'include' });
         if (!resp.ok) throw new Error(`读取输出失败（HTTP ${resp.status}）`);
         const blob = await resp.blob();
         const file = new File([blob], output.filename, { type: blob.type || 'image/png' });
+        if (h3Mode === 'ref') {
+          const maxItems = videoProfile?.max_ref_images || 9;
+          const remoteName = await handleUploadH3MediaFile(file);
+          if (remoteName) {
+            setFormValues((prev) => {
+              const current = normalizeH3RefImages(prev.h3_ref_images);
+              if (current.length >= maxItems) return prev;
+              return { ...prev, h3_ref_images: [...current, remoteName].slice(0, maxItems) };
+            });
+          }
+          return;
+        }
+        if (h3Mode === 'keyframes' || h3Mode === 'continue') {
+          const maxItems = videoProfile?.max_keyframes || (h3Mode === 'continue' ? 8 : 9);
+          const remoteName = await handleUploadH3MediaFile(file);
+          if (remoteName) {
+            setFormValues((prev) => {
+              const current = normalizeH3Keyframes(prev.h3_keyframes);
+              if (current.length >= maxItems) return prev;
+              const hasCustom = current.some((item) => item.frame_idx != null);
+              const safeLen = alignH3Length(Number(prev.length ?? 124));
+              const continueFrames = Number(prev.h3_continue_frames ?? 5);
+              const indices = computeH3KeyframeIndices(current.length + 1, safeLen, {
+                continueMode: h3Mode === 'continue',
+                continueFrames,
+                customFrames: hasCustom ? [...current.map((item) => item.frame_idx), null] : null,
+              });
+              const defaultFrameIdx = hasCustom ? (indices[current.length] ?? null) : null;
+              return {
+                ...prev,
+                h3_keyframes: [...current, { image: remoteName, frame_idx: defaultFrameIdx }].slice(0, maxItems),
+              };
+            });
+          }
+          return;
+        }
         const targetField = imageFields.find((f) => f.image_role !== 'mask') || imageFields[0];
         await handleUploadImageFile(targetField.key, file);
       } catch (cause) {
         onToast(apiMessage(cause), 'error');
       }
     },
-    [imageFields, handleUploadImageFile, onToast],
+    [imageFields, h3Mode, videoProfile, h3RefImages.length, h3Keyframes.length, handleUploadH3MediaFile, handleUploadImageFile, onToast],
   );
 
   const reuseRun = useCallback(
@@ -2488,8 +2621,8 @@ export function NativeCreatePage({
                 nativeOnlineReady={nativeOnlineReady}
                 onUploadFile={handleUploadH3MediaFile}
                 onPickNativeAsset={handlePickH3NativeAsset}
-                onChangeKeyframes={(next) => patchFormValue('h3_keyframes', next)}
-                onChangeRefImages={(next) => patchFormValue('h3_ref_images', next)}
+                onChangeKeyframes={updateH3Keyframes}
+                onChangeRefImages={updateH3RefImages}
                 onInsertPictureToken={(token) => {
                   const base = currentPositive.trim();
                   setPositiveText(base ? `${base} ${token}` : `${token} `);
@@ -2846,7 +2979,7 @@ export function NativeCreatePage({
       {/* ─────────────── RIGHT COLUMN: STICKY MAIN-GRADE PREVIEW CANVAS ─────────────── */}
       <NativeCreateResults
         runs={runs}
-        hasImageField={imageFields.length > 0}
+        hasImageField={imageFields.length > 0 || Boolean(h3Mode)}
         onOpenNativeGallery={onOpenNativeGallery}
         onClearRuns={() => setRuns([])}
         onOpenLightbox={setLightboxEntry}
@@ -3031,6 +3164,7 @@ export function NativeCreatePage({
             await handleUploadImageFile(maskEditorReq.fieldKey, file, {
               rethrow: true,
               preserveAlphaBase: maskEditorReq.exportMode === 'alpha',
+              preserveAlphaBaseUrl: maskEditorReq.exportMode === 'alpha' ? maskEditorReq.baseImageUrl : undefined,
             });
           }}
         />

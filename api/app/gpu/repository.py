@@ -65,10 +65,6 @@ class ModelDownloadRow(CommonMixin, Base):
     __tablename__ = "gpu_model_downloads"
 
 
-class ModelDependencyRow(CommonMixin, Base):
-    __tablename__ = "gpu_model_dependencies"
-
-
 class GpuCredentialRow(CommonMixin, Base):
     __tablename__ = "gpu_credentials"
     account_id: Mapped[str | None] = mapped_column(String(64), index=True, nullable=True)
@@ -108,7 +104,6 @@ _GPU_MODELS = {
     "executions": GpuExecutionRow,
     "model_library": ModelLibraryRow,
     "model_downloads": ModelDownloadRow,
-    "model_dependencies": ModelDependencyRow,
     "jobs": GpuJobRow,
     "leases": GpuLeaseRow,
     "events": GpuEventRow,

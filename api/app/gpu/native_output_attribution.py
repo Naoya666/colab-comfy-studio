@@ -769,6 +769,104 @@ def extract_trailing_png_text_chunks(tail_bytes: bytes) -> dict[str, str]:
     return chunks
 
 
+def _refresh_drive_token_after_401(storage: Any, failed_token: str) -> str | None:
+    """Ask GoogleService to force-refresh a rejected Drive access token."""
+    try:
+        refreshed = storage.google.access_token(
+            "drive",
+            refresh_mode="recover_401",
+            failed_token=failed_token,
+        )
+    except TypeError:
+        try:
+            refreshed = storage.google.access_token("drive", failed_token=failed_token)
+        except Exception:
+            return None
+    except Exception:
+        return None
+    if isinstance(refreshed, str) and refreshed and refreshed != failed_token:
+        return refreshed
+    return None
+
+
+def _stream_drive_range_bytes(
+    storage: Any,
+    url: str,
+    *,
+    range_header: str,
+    token_state: list[str],
+    timeout: float,
+    max_bytes: int,
+    sniffer: StreamingPngTextSniffer | None = None,
+    stop_when_idat_or_done: bool = False,
+) -> tuple[int, bytes, bool]:
+    """Perform a bounded streaming Drive Range GET with 401 token recovery.
+
+    Returns ``(status_code, collected_bytes, reached_eof)``. When ``sniffer`` is
+    provided, chunks are fed incrementally so HTTP 200 full-file responses can stop early
+    once pre-IDAT metadata is read and can never exhaust process memory.
+    """
+    cap = max(1, int(max_bytes))
+
+    def _run_once(current_token: str) -> tuple[int, bytes, bool]:
+        headers = {
+            "Authorization": "Bearer " + current_token,
+            "Accept-Encoding": "identity",
+            "Range": range_header,
+        }
+        stream_fn = getattr(storage.client, "stream", None)
+        if callable(stream_fn):
+            with stream_fn("GET", url, headers=headers, timeout=timeout) as resp:
+                status = int(resp.status_code)
+                if status not in (200, 206):
+                    return status, b"", False
+                buf = bytearray()
+                reached_eof = True
+                for chunk in resp.iter_bytes(65536):
+                    if not chunk:
+                        continue
+                    remaining = cap - len(buf)
+                    if remaining <= 0:
+                        reached_eof = False
+                        break
+                    if len(chunk) > remaining:
+                        piece = chunk[:remaining]
+                        buf.extend(piece)
+                        if sniffer is not None:
+                            sniffer.feed(piece)
+                        reached_eof = False
+                        break
+                    buf.extend(chunk)
+                    if sniffer is not None:
+                        sniffer.feed(chunk)
+                        if sniffer.invalid or sniffer.done:
+                            break
+                        if stop_when_idat_or_done and sniffer.saw_idat and not sniffer.in_text_chunk:
+                            reached_eof = False
+                            break
+                return status, bytes(buf), reached_eof
+        resp = storage.client.get(url, headers=headers, timeout=timeout)
+        status = int(resp.status_code)
+        if status not in (200, 206):
+            return status, b"", False
+        raw = resp.content or b""
+        reached_eof = len(raw) <= cap
+        raw = raw[:cap]
+        if sniffer is not None and raw:
+            sniffer.feed(raw)
+        return status, raw, reached_eof
+
+    status, raw, reached_eof = _run_once(token_state[0])
+    if status == 401:
+        refreshed = _refresh_drive_token_after_401(storage, token_state[0])
+        if refreshed:
+            token_state[0] = refreshed
+            if sniffer is not None:
+                sniffer.__init__()
+            status, raw, reached_eof = _run_once(token_state[0])
+    return status, raw, reached_eof
+
+
 def fetch_png_metadata_chunks_via_range(
     storage,
     file_id: str,
@@ -783,41 +881,29 @@ def fetch_png_metadata_chunks_via_range(
     256 KB Range request extracts all workflow/prompt metadata without downloading multi-MB pixels.
     """
     access_token = token or storage.google.access_token("drive")
+    token_state = [access_token]
     url = f"{storage.base_url}/files/{quote(file_id, safe='')}?alt=media"
-    base_headers = {"Authorization": "Bearer " + access_token, "Accept-Encoding": "identity"}
 
     head_end = _RANGE_HEAD_BYTES - 1
     if file_size > 0 and file_size <= _RANGE_HEAD_BYTES:
         head_end = file_size - 1
 
-    resp = storage.client.get(
+    sniffer = StreamingPngTextSniffer()
+    head_status, raw_head, head_eof = _stream_drive_range_bytes(
+        storage,
         url,
-        headers={**base_headers, "Range": f"bytes=0-{head_end}"},
+        range_header=f"bytes=0-{head_end}",
+        token_state=token_state,
         timeout=20.0,
+        max_bytes=_RANGE_EXPAND_MAX_BYTES,
+        sniffer=sniffer,
+        stop_when_idat_or_done=True,
     )
-    if resp.status_code == 401:
-        try:
-            refreshed = storage.google.access_token("drive", failed_token=access_token)
-        except TypeError:
-            refreshed = None
-        except Exception:
-            refreshed = None
-        if isinstance(refreshed, str) and refreshed and refreshed != access_token:
-            access_token = refreshed
-            base_headers = {"Authorization": "Bearer " + access_token, "Accept-Encoding": "identity"}
-            resp = storage.client.get(
-                url,
-                headers={**base_headers, "Range": f"bytes=0-{head_end}"},
-                timeout=20.0,
-            )
-    if resp.status_code not in (200, 206):
-        raise RuntimeError(f"Drive range read failed (HTTP {resp.status_code})")
+    if head_status not in (200, 206):
+        raise RuntimeError(f"Drive range read failed (HTTP {head_status})")
 
-    raw_head = resp.content
     if not raw_head:
         return {}
-    sniffer = StreamingPngTextSniffer()
-    sniffer.feed(raw_head)
     if sniffer.invalid:
         return {}
 
@@ -829,7 +915,7 @@ def fetch_png_metadata_chunks_via_range(
     # Only skip Range expansion if no text chunk was truncated AND we either have target chunks
     # after all pre-IDAT text chunks (saw_idat) or (for attribution-only reads) captured Layer 1 studio_meta.
     if (
-        resp.status_code == 200
+        (head_status == 200 and head_eof)
         or sniffer.done
         or (
             _has_target_chunks()
@@ -852,32 +938,38 @@ def fetch_png_metadata_chunks_via_range(
         if file_size > 0:
             target_end = min(target_end, file_size)
         if target_end > len(raw_head):
-            resp2 = storage.client.get(
+            exp_status, exp_bytes, _ = _stream_drive_range_bytes(
+                storage,
                 url,
-                headers={**base_headers, "Range": f"bytes={len(raw_head)}-{target_end - 1}"},
+                range_header=f"bytes={len(raw_head)}-{target_end - 1}",
+                token_state=token_state,
                 timeout=25.0,
+                max_bytes=max(1, target_end - len(raw_head)),
             )
-            if resp2.status_code == 206 and resp2.content:
-                sniffer.feed(resp2.content)
-            elif resp2.status_code == 200 and resp2.content:
-                return extract_png_text_chunks(resp2.content)
+            if exp_status == 206 and exp_bytes:
+                sniffer.feed(exp_bytes)
+            elif exp_status == 200 and exp_bytes:
+                return extract_png_text_chunks(exp_bytes)
         if _has_target_chunks() or sniffer.done:
             return sniffer.chunks
 
     # Fallback: some custom save nodes write tEXt/iTXt chunks after IDAT (near EOF).
     if sniffer.saw_idat and not _has_target_chunks() and file_size > _RANGE_HEAD_BYTES:
         tail_start = max(_RANGE_HEAD_BYTES, file_size - _RANGE_TAIL_BYTES)
-        resp_tail = storage.client.get(
+        tail_status, tail_bytes, _ = _stream_drive_range_bytes(
+            storage,
             url,
-            headers={**base_headers, "Range": f"bytes={tail_start}-{file_size - 1}"},
+            range_header=f"bytes={tail_start}-{file_size - 1}",
+            token_state=token_state,
             timeout=20.0,
+            max_bytes=_RANGE_TAIL_BYTES,
         )
-        if resp_tail.status_code == 206 and resp_tail.content:
-            trailing = extract_trailing_png_text_chunks(resp_tail.content)
+        if tail_status == 206 and tail_bytes:
+            trailing = extract_trailing_png_text_chunks(tail_bytes)
             if trailing:
                 sniffer.chunks.update(trailing)
-        elif resp_tail.status_code == 200 and resp_tail.content:
-            return extract_png_text_chunks(resp_tail.content)
+        elif tail_status == 200 and tail_bytes:
+            return extract_png_text_chunks(tail_bytes)
 
     return sniffer.chunks
 
@@ -1211,6 +1303,8 @@ def backfill_attributions_batch(
             pool_client = httpx.Client(
                 timeout=httpx.Timeout(connect=15.0, read=25.0, write=15.0, pool=15.0),
                 limits=httpx.Limits(max_connections=workers + 4, max_keepalive_connections=workers + 2),
+                follow_redirects=False,
+                trust_env=False,
             )
 
         try:

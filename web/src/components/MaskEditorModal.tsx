@@ -465,15 +465,23 @@ export function MaskEditorModal({
     lastPointRef.current = { x, y };
   };
 
-  const handlePointerUpOrCancel = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    if (activePointerIdRef.current !== e.pointerId) return;
-    if (e.currentTarget.hasPointerCapture?.(e.pointerId)) {
-      e.currentTarget.releasePointerCapture(e.pointerId);
+  const finalizePointerStroke = (pointerId: number, target?: HTMLCanvasElement | null) => {
+    if (activePointerIdRef.current !== pointerId) return;
+    if (target?.hasPointerCapture?.(pointerId)) {
+      target.releasePointerCapture(pointerId);
     }
     activePointerIdRef.current = null;
     lastPointRef.current = null;
     const canvas = canvasRef.current;
     if (canvas) pushSnapshot(canvas);
+  };
+
+  const handlePointerUpOrCancel = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    finalizePointerStroke(e.pointerId, e.currentTarget);
+  };
+
+  const handleLostPointerCapture = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    finalizePointerStroke(e.pointerId);
   };
 
   const handleClear = () => {
@@ -713,6 +721,7 @@ export function MaskEditorModal({
                 onPointerMove={handlePointerMove}
                 onPointerUp={handlePointerUpOrCancel}
                 onPointerCancel={handlePointerUpOrCancel}
+                onLostPointerCapture={handleLostPointerCapture}
                 onPointerLeave={() => setCursorPos((prev) => ({ ...prev, visible: false }))}
               />
               {cursorPos.visible && (

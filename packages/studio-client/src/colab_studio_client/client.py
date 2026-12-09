@@ -1080,6 +1080,32 @@ class StudioClient:
                     )
             raise
 
+    def native_create_upload_video(
+        self,
+        *,
+        file_path: str | Path | None = None,
+        studio_asset_id: str | None = None,
+    ) -> dict[str, Any]:
+        if bool(file_path) == bool(studio_asset_id):
+            raise StudioClientError("上传源视频需提供 file_path 或 studio_asset_id（二选一）", code="CLI_INPUT")
+        if file_path:
+            path = Path(file_path)
+            if not path.is_file():
+                raise StudioClientError(f"本地源视频不存在：{path}", code="FILE_NOT_FOUND")
+            mime, _ = mimetypes.guess_type(path.name)
+            with path.open("rb") as handle:
+                return self.request_json(
+                    "POST",
+                    "/api/gpu/native/create/upload-video",
+                    files={"file": (path.name, handle, mime or "application/octet-stream")},
+                )
+        aid = str(studio_asset_id).strip()
+        return self.request_json(
+            "POST",
+            "/api/gpu/native/create/upload-video",
+            json_body={"studio_asset_id": aid},
+        )
+
     def native_create_prepare(
         self,
         path: str,
@@ -1433,7 +1459,13 @@ class StudioClient:
 
         if not via_userdata:
             try:
-                if convert_api_to_canvas or bind_api is not None or api_workflow is not None or account_id is not None:
+                if (
+                    convert_api_to_canvas
+                    or bind_api is not None
+                    or api_workflow is not None
+                    or account_id is not None
+                    or target != "comfy"
+                ):
                     res = self.native_workflow_import(
                         rel,
                         parsed,

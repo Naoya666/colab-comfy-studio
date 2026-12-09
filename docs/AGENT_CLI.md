@@ -46,7 +46,7 @@ uv run ccs status
 | M1 模型盘点与去重 | `uv run ccs models inspect wf.json`、`models search <词>`、`models resolve <url>`、`models drive-usage` |
 | M2 模型入库与维护 | `uv run ccs models add --url <url> --type loras --wait`、`models check <id>`、`models update <id> ...`、`models delete <id>` |
 | M3 原生跑通 | `uv run ccs native start --gpu L4 --storage local --wait`、`native prep wf.json --wait`（或 `--ref comfy:demo.json`）、`native run wf.json --prep --out ./out` |
-| M3 离线/在线工作流管理与绑定 | `native workflows list [--offline]`、`pull`/`push`、`import <file-or-url>`、`bind-api <canvas.json> --from-output native:<id>`、`unbind-api`、`export-tavern <path>`、`prefs get/patch`、`action trash/restore/delete` |
+| M3 离线/在线工作流管理与绑定 | `native workflows list [--offline]`、`pull`/`push`、`import <file-or-url>`、`bind-api <canvas.json> --from-output native:<id>`、`unbind-api`、`export-tavern <path>`、`prefs get/patch`、`action archive/restore/trash` |
 | 原生排障与存储/工作区运维 | `native wait <prompt_id> --out ./out`、`native queue`、`native interrupt`、`native plugins`、`native logs --tail 200`、`native storage status/cleanup`、`native workspace overview/plugins/clean-env-cache/clean-orphans` |
 | M3 原生中继酒馆 API | `uv run ccs native-api template wf.json -o st-native.json`、`native-api check st-native.json`、`native-api test st-native.json --out ./out`、`native-api keys create/update/revoke` |
 | 画廊筛选、提取与管理 | `uv run ccs gallery --q <词> --start-date 2026-12-01 --origin create --limit 20 --offset 0`、`gen download native:<id> -o ./out.png`、`gen workflow native:<id> -o ./wf.json`、`gen favorite native:<id> --on`、`gen delete native:<id>`、`gen backfill` |

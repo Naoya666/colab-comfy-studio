@@ -362,6 +362,24 @@ class ModelLibrary:
             raise ModelError("Drive 模型文件为空、已删除或是非权重文件")
         return meta
 
+    def read_drive_prefix(self, file_id: str, max_bytes: int = 64) -> bytes:
+        cap = max(1, int(max_bytes))
+        response = self.drive._request(
+            "GET",
+            self.drive.base_url + "/files/" + quote(file_id, safe=""),
+            params={"alt": "media"},
+            headers={
+                "Range": f"bytes=0-{cap - 1}",
+                "Accept": "*/*",
+                "Accept-Encoding": "identity",
+            },
+        )
+        if response.status_code == 404:
+            raise ModelError("Drive 文件不存在，请重新导入或下载")
+        if response.status_code not in (200, 206):
+            raise ModelError(f"Drive 模型文件头校验失败（HTTP {response.status_code}）")
+        return (response.content or b"")[:cap]
+
     def check_remote(self, ident):
         row = self.get(ident)
         if not row.get("drive_file_id"):
@@ -1686,6 +1704,13 @@ class ModelTransfer:
                     size = int(remote["size"])
                     if (expected and native_hash != expected) or (self.model.get("expected_size") and size != self.model["expected_size"]):
                         raise ModelError("Drive 原生 SHA-256 或大小不匹配，未提交 ready")
+                    prefix = self.lib.read_drive_prefix(remote["id"], 64)
+                    validate_weight_prefix(
+                        prefix,
+                        self.model["filename"],
+                        size,
+                        model_type=self.model.get("model_type"),
+                    )
                     self.finish(remote["id"], native_hash, size, remote["md5Checksum"], self.model.get("managed_file", False))
                     return
             legacy = False

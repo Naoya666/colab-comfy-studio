@@ -1832,30 +1832,47 @@ def get_native_output_thumbnail(
             if 0 <= declared_size <= MAX_THUMB_SOURCE_BYTES:
                 token = storage.google.access_token("drive")
                 media_url = f"{storage.base_url}/files/{quote(file_id, safe='')}?alt=media"
-                try:
-                    with storage.client.stream(
-                        "GET",
-                        media_url,
-                        headers={"Authorization": "Bearer " + token, "Accept": "*/*"},
-                        timeout=30.0,
-                        follow_redirects=False,
-                    ) as resp:
-                        if resp.status_code == 200:
-                            cl = resp.headers.get("content-length")
-                            if not (cl and cl.isdecimal() and int(cl) > MAX_THUMB_SOURCE_BYTES):
-                                buf = bytearray()
-                                exceeded = False
-                                for chunk in resp.iter_bytes(65536):
-                                    if not chunk:
-                                        continue
-                                    if len(buf) + len(chunk) > MAX_THUMB_SOURCE_BYTES:
-                                        exceeded = True
-                                        break
-                                    buf.extend(chunk)
-                                if not exceeded and buf:
-                                    raw_thumb = bytes(buf)
-                except httpx.HTTPError:
-                    pass
+                for attempt in range(2):
+                    try:
+                        with storage.client.stream(
+                            "GET",
+                            media_url,
+                            headers={"Authorization": "Bearer " + token, "Accept": "*/*"},
+                            timeout=30.0,
+                            follow_redirects=False,
+                        ) as resp:
+                            if resp.status_code == 401 and attempt == 0:
+                                try:
+                                    refreshed = storage.google.access_token(
+                                        "drive",
+                                        refresh_mode="recover_401",
+                                        failed_token=token,
+                                    )
+                                except TypeError:
+                                    refreshed = None
+                                except Exception:
+                                    refreshed = None
+                                if isinstance(refreshed, str) and refreshed and refreshed != token:
+                                    token = refreshed
+                                    continue
+                                break
+                            if resp.status_code == 200:
+                                cl = resp.headers.get("content-length")
+                                if not (cl and cl.isdecimal() and int(cl) > MAX_THUMB_SOURCE_BYTES):
+                                    buf = bytearray()
+                                    exceeded = False
+                                    for chunk in resp.iter_bytes(65536):
+                                        if not chunk:
+                                            continue
+                                        if len(buf) + len(chunk) > MAX_THUMB_SOURCE_BYTES:
+                                            exceeded = True
+                                            break
+                                        buf.extend(chunk)
+                                    if not exceeded and buf:
+                                        raw_thumb = bytes(buf)
+                            break
+                    except httpx.HTTPError:
+                        break
                 if raw_thumb is not None and item["mime"] == "image/png":
                     try:
                         from . import native_output_attribution
@@ -1905,15 +1922,31 @@ def download_native_output_item_bytes(
     access_token = token or storage.google.access_token("drive")
     file_id = str(item["id"])
     url = f"{storage.base_url}/files/{quote(file_id, safe='')}?alt=media"
-    buf = bytearray()
-    with storage.client.stream("GET", url, headers={"Authorization": "Bearer " + access_token}, timeout=60.0) as resp:
-        if resp.status_code < 200 or resp.status_code >= 300:
-            raise APIError("DRIVE_DOWNLOAD_FAILED", f"读取 Drive 原生作品失败（HTTP {resp.status_code}）", 502)
-        for chunk in resp.iter_bytes(65536):
-            buf.extend(chunk)
-            if len(buf) > limit:
-                raise APIError("PAYLOAD_TOO_LARGE", "原生作品超过大小限制，无法读取", 413)
-    return bytes(buf)
+    for attempt in range(2):
+        buf = bytearray()
+        with storage.client.stream("GET", url, headers={"Authorization": "Bearer " + access_token}, timeout=60.0) as resp:
+            if resp.status_code == 401 and attempt == 0:
+                try:
+                    refreshed = storage.google.access_token(
+                        "drive",
+                        refresh_mode="recover_401",
+                        failed_token=access_token,
+                    )
+                except TypeError:
+                    refreshed = None
+                except Exception:
+                    refreshed = None
+                if isinstance(refreshed, str) and refreshed and refreshed != access_token:
+                    access_token = refreshed
+                    continue
+            if resp.status_code < 200 or resp.status_code >= 300:
+                raise APIError("DRIVE_DOWNLOAD_FAILED", f"读取 Drive 原生作品失败（HTTP {resp.status_code}）", 502)
+            for chunk in resp.iter_bytes(65536):
+                buf.extend(chunk)
+                if len(buf) > limit:
+                    raise APIError("PAYLOAD_TOO_LARGE", "原生作品超过大小限制，无法读取", 413)
+        return bytes(buf)
+    raise APIError("DRIVE_DOWNLOAD_FAILED", "读取 Drive 原生作品失败（HTTP 401）", 502)
 
 
 def download_native_output_bytes(
@@ -2168,6 +2201,27 @@ def extract_native_output_workflow(
             except Exception:
                 pass
 
+        workflow_key = item.get("workflow_key")
+        workflow_title = item.get("workflow_title")
+        try:
+            attr_rec = native_output_attribution.load_attribution_map(repo.store, owner_id).get(file_id)
+            if isinstance(attr_rec, dict):
+                workflow_key = attr_rec.get("workflow_key") or workflow_key
+                workflow_title = attr_rec.get("workflow_title") or workflow_title
+                if workflow_key and not workflow_title:
+                    from . import native_workflow_prefs
+
+                    prefs = native_workflow_prefs.load_prefs(
+                        repo,
+                        owner_id,
+                        drive_account_id=item.get("account_id"),
+                    )
+                    pref_entry = (prefs.get("items") or {}).get(workflow_key)
+                    if isinstance(pref_entry, dict) and pref_entry.get("title"):
+                        workflow_title = str(pref_entry["title"])
+        except Exception:
+            pass
+
         raw_prompt = _parse_json_chunk(chunks.get("prompt"))
         raw_workflow = _parse_json_chunk(chunks.get("workflow"))
 
@@ -2180,8 +2234,8 @@ def extract_native_output_workflow(
             "file_id": file_id,
             "filename": filename,
             "mime": mime or "image/png",
-            "workflow_key": item.get("workflow_key"),
-            "workflow_title": item.get("workflow_title"),
+            "workflow_key": workflow_key,
+            "workflow_title": workflow_title,
             "has_api_graph": api_graph is not None,
             "api_graph": api_graph,
             "api_node_count": len(api_graph) if api_graph else 0,

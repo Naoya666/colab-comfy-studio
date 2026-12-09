@@ -233,14 +233,10 @@ def test_catalog_items_ignore_retired_workflow_dependencies_and_allow_delete(cli
         "display_name": "Unused LoRA", "filename": "unused.safetensors", "model_type": "loras",
         "architecture": "FLUX", "state": "ready", "size": 2048, "managed_file": False,
     })
-    # Legacy v1 model_dependencies rows should neither inflate counts nor crash model deletion in v2
-    repo.create("model_dependencies", owner, {
-        "workflow_id": "wf-a",
-        "dependencies": [
-            {"id": "d1", "node_id": "1", "model_id": m1["id"]},
-            {"id": "d2", "node_id": "2", "model_id": m1["id"]},
-        ],
-    })
+    # Verify retired v1 gpu_model_dependencies table is not registered and model deletion succeeds cleanly
+    from sqlalchemy import inspect as sa_inspect
+
+    assert "gpu_model_dependencies" not in set(sa_inspect(repo.store.engine).get_table_names())
 
     items = {item["id"]: item for item in c.get("/api/gpu/model-library").json()["data"]["items"]}
     assert items[m1["id"]]["reference_count"] == 0

@@ -67,8 +67,8 @@ _PRIORITY_KEYS: tuple[str, ...] = (
     "compatibility_warnings",
 )
 
-# List fields ordered from most common collection payload to nested/secondary lists.
-_TRIMMABLE_LIST_KEYS: tuple[str, ...] = (
+# Primary paginated collection keys (at most one per payload updates top-level total/returned/has_more/next_offset).
+_PRIMARY_PAGINATED_LIST_KEYS: tuple[str, ...] = (
     "workflows",
     "items",
     "models",
@@ -77,12 +77,17 @@ _TRIMMABLE_LIST_KEYS: tuple[str, ...] = (
     "candidates",
     "results",
     "files",
+    "accounts",
+)
+
+# List fields ordered from most common collection payload to nested/secondary lists.
+_TRIMMABLE_LIST_KEYS: tuple[str, ...] = (
+    *_PRIMARY_PAGINATED_LIST_KEYS,
     "dependencies",
     "events",
     "logs",
     "nodes",
     "tasks",
-    "accounts",
     "differences",
     "active",
     "studio_db",
@@ -274,6 +279,50 @@ def _trim_primary_list_to_fit(
     return True
 
 
+def _trim_secondary_list_to_fit(
+    candidate: dict[str, Any],
+    *,
+    list_key: str,
+    budget: int,
+    pretty: bool,
+) -> bool:
+    """Binary-search largest prefix of a secondary list without corrupting top-level pagination."""
+    raw_list = candidate.get(list_key)
+    if not isinstance(raw_list, list) or not raw_list:
+        return False
+    orig_len = len(raw_list)
+    trunc_key = f"_{list_key}_truncated"
+
+    def _with_count(n: int) -> dict[str, Any]:
+        trial = dict(candidate)
+        trial[list_key] = raw_list[:n]
+        if n < orig_len:
+            trial[trunc_key] = {"total": orig_len, "returned": n}
+        else:
+            trial.pop(trunc_key, None)
+        return trial
+
+    if serialized_size_bytes(_with_count(0), pretty=pretty) > budget:
+        candidate[list_key] = []
+        candidate[trunc_key] = {"total": orig_len, "returned": 0}
+        return False
+
+    lo, hi = 0, orig_len
+    best = 0
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        if serialized_size_bytes(_with_count(mid), pretty=pretty) <= budget:
+            best = mid
+            lo = mid + 1
+        else:
+            hi = mid - 1
+
+    updated = _with_count(best)
+    candidate.clear()
+    candidate.update(updated)
+    return True
+
+
 def _build_hint(tool_name: str, trimmed_lists: list[str], spill_path: str | None) -> str:
     parts: list[str] = []
     if trimmed_lists:
@@ -323,20 +372,31 @@ def enforce_response_budget(
     work = copy.deepcopy(data)
     trimmed_lists: list[str] = []
 
-    # Step 1: Trim largest known top-level list containers first (clean pagination semantics).
-    list_candidates = [
+    # Step 1: Trim secondary lists BEFORE the single primary paginated list so secondary arrays
+    # (e.g. `tasks` alongside `items`) never zero out the primary list or corrupt top-level pagination.
+    primary_list_key = next(
+        (k for k in _PRIMARY_PAGINATED_LIST_KEYS if isinstance(work.get(k), list) and work[k]),
+        None,
+    )
+    secondary_candidates = [
         (serialized_size_bytes(work[k], pretty=pretty), k)
         for k in _TRIMMABLE_LIST_KEYS
-        if isinstance(work.get(k), list) and work[k]
+        if k != primary_list_key and isinstance(work.get(k), list) and work[k]
     ]
-    list_candidates.sort(reverse=True)
-    for _, list_key in list_candidates:
+    secondary_candidates.sort(reverse=True)
+    for _, list_key in secondary_candidates:
         if serialized_size_bytes(work, pretty=pretty) <= inner_budget:
             break
         before_len = len(work[list_key])
-        _trim_primary_list_to_fit(work, list_key=list_key, budget=inner_budget, pretty=pretty)
+        _trim_secondary_list_to_fit(work, list_key=list_key, budget=inner_budget, pretty=pretty)
         if len(work.get(list_key) or []) < before_len:
             trimmed_lists.append(list_key)
+
+    if primary_list_key is not None and serialized_size_bytes(work, pretty=pretty) > inner_budget:
+        before_len = len(work[primary_list_key])
+        _trim_primary_list_to_fit(work, list_key=primary_list_key, budget=inner_budget, pretty=pretty)
+        if len(work.get(primary_list_key) or []) < before_len:
+            trimmed_lists.append(primary_list_key)
 
     # Step 2: Progressive recursive shrinking of bulky strings, lists, and huge nested dicts.
     shrink_passes = (
@@ -353,6 +413,7 @@ def enforce_response_budget(
                 (serialized_size_bytes(v, pretty=pretty), k)
                 for k, v in work.items()
                 if k not in {"total", "returned", "offset", "limit", "has_more", "next_offset", "timed_out", "still_running", "resume_hint", "saved_to"}
+                and not (k.startswith("_") and k.endswith("_truncated"))
             ),
             reverse=True,
         )
@@ -369,15 +430,25 @@ def enforce_response_budget(
     # Step 3: Ultimate hard-cap fallback (e.g. raw 500-key object_info) — preserve priority keys + overview.
     if serialized_size_bytes(work, pretty=pretty) > inner_budget:
         compact_overview: dict[str, Any] = {}
+        priority_cap = max(128, inner_budget - 192)
         for k in _PRIORITY_KEYS:
             if k in data and k != "_payload_guard":
                 val = _shrink_value(data[k], max_str=160, max_list=4, max_dict_keys=12)
                 trial = {**compact_overview, k: val}
-                if serialized_size_bytes(trial, pretty=pretty) <= inner_budget - 256:
+                if serialized_size_bytes(trial, pretty=pretty) <= priority_cap:
                     compact_overview[k] = val
-        omitted_keys = [k for k in data.keys() if k not in compact_overview]
+        omitted_keys = [str(k) for k in data.keys() if k not in compact_overview]
         compact_overview["omitted_top_level_key_count"] = len(omitted_keys)
-        compact_overview["omitted_top_level_keys_sample"] = omitted_keys[:20]
+        sample: list[str] = []
+        for raw_key in omitted_keys[:20]:
+            short_key = _truncate_str(raw_key, 64)
+            trial = {**compact_overview, "omitted_top_level_keys_sample": [*sample, short_key]}
+            if serialized_size_bytes(trial, pretty=pretty) <= inner_budget:
+                sample.append(short_key)
+            else:
+                break
+        if sample:
+            compact_overview["omitted_top_level_keys_sample"] = sample
         work = compact_overview
 
     guard_meta: dict[str, Any] = {
@@ -390,6 +461,16 @@ def enforce_response_budget(
     }
     ordered = _reorder_priority_first({"_payload_guard": guard_meta, **work})
     guard_meta["returned_bytes"] = serialized_size_bytes(ordered, pretty=pretty)
+    # Final hard-cap safety: trim sample keys if header metadata pushed total size above budget.
+    if serialized_size_bytes(ordered, pretty=pretty) > budget and isinstance(
+        ordered.get("omitted_top_level_keys_sample"), list
+    ):
+        sample_list = ordered["omitted_top_level_keys_sample"]
+        while sample_list and serialized_size_bytes(ordered, pretty=pretty) > budget:
+            sample_list.pop()
+        if not sample_list:
+            ordered.pop("omitted_top_level_keys_sample", None)
     # Recompute once with exact returned_bytes digit length.
+    guard_meta["returned_bytes"] = serialized_size_bytes(ordered, pretty=pretty)
     guard_meta["returned_bytes"] = serialized_size_bytes(ordered, pretty=pretty)
     return ordered

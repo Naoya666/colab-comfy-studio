@@ -1,6 +1,6 @@
 """Add independent model catalog, transfers and workflow bindings (no weight migration)."""
 from alembic import op
-from app.gpu.repository import ModelDependencyRow, ModelDownloadRow, ModelLibraryRow
+from app.gpu.repository import ModelDownloadRow, ModelLibraryRow
 
 revision = "0004_model_library"
 down_revision = "0003_accounts_instances"
@@ -9,7 +9,7 @@ depends_on = None
 
 
 def upgrade():
-    for model in (ModelLibraryRow, ModelDownloadRow, ModelDependencyRow):
+    for model in (ModelLibraryRow, ModelDownloadRow):
         model.__table__.create(op.get_bind(), checkfirst=True)
 
 

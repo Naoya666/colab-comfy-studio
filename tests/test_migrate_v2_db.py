@@ -122,6 +122,11 @@ def _seed_v1_database(db_path: Path) -> None:
                 owner_id TEXT NOT NULL,
                 data TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS gpu_model_dependencies (
+                id TEXT PRIMARY KEY,
+                owner_id TEXT NOT NULL,
+                data TEXT NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS projects (
                 id TEXT PRIMARY KEY,
                 owner_id TEXT NOT NULL,

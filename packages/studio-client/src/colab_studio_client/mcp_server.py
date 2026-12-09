@@ -153,18 +153,32 @@ def _ok(
     return CallToolResult(content=content, structuredContent=guarded, isError=False)
 
 
-def _err(exc: Exception) -> CallToolResult:
+def _format_err(
+    exc: Exception,
+    *,
+    max_response_bytes: int | None = None,
+    spill_dir: Path | None = None,
+) -> CallToolResult:
     if isinstance(exc, StudioClientError):
         payload: dict[str, Any] = {"ok": False, **exc.to_dict()}
     else:
         payload = {"ok": False, "error": str(exc), "code": "MCP_TOOL_ERROR"}
     pretty = _pretty_json_enabled()
-    guarded = enforce_response_budget(payload, tool_name="error", pretty=pretty)
+    guarded = enforce_response_budget(
+        payload,
+        max_bytes=max_response_bytes,
+        tool_name="error",
+        pretty=pretty,
+        spill_dir=spill_dir,
+    )
     return CallToolResult(
         content=[TextContent(type="text", text=dumps_compact(guarded, pretty=pretty))],
         structuredContent=guarded,
         isError=True,
     )
+
+
+_err = _format_err
 
 
 def _resolve_max_wait_seconds(max_wait_seconds: float | None = None) -> float:
@@ -355,6 +369,13 @@ def create_mcp_server(
             data,
             images,
             tool_name=tool_name,
+            max_response_bytes=effective_max_response_bytes,
+            spill_dir=spill_dir,
+        )
+
+    def _err(exc: Exception) -> CallToolResult:
+        return _format_err(
+            exc,
             max_response_bytes=effective_max_response_bytes,
             spill_dir=spill_dir,
         )
@@ -1203,7 +1224,7 @@ def create_mcp_server(
             description=(
                 "Run, poll, resume waiting on, or interrupt Native Quick-Create form generations for a saved Drive workflow "
                 "(automatically records workflow output attribution). "
-                "action='run' (default): pass path + values dict (field keys from native_create_schema), optional images dict "
+                "action='run' (default): pass path + values dict (field keys from native_create_schema), optional images/videos dicts "
                 "mapping field_key -> local file path or 'native:<file_id>'/asset_id (auto-uploaded), batch_count (1-20), "
                 "randomize_seed, and prep=True to prepare local SSD models first; returns outputs + inline ImageContent previews. "
                 "action='wait' or 'status': pass prompt_ids to inspect or resume waiting without re-submitting. "
@@ -1217,6 +1238,7 @@ def create_mcp_server(
             source: Literal["comfy", "warmup"] = "comfy",
             values: dict[str, Any] | None = None,
             images: dict[str, str] | None = None,
+            videos: dict[str, str] | None = None,
             batch_count: int = 1,
             randomize_seed: bool = False,
             account_id: str | None = None,
@@ -1287,6 +1309,7 @@ def create_mcp_server(
                             source=source,
                             values=values,
                             images=images,
+                            videos=videos,
                             batch_count=batch_count,
                             randomize_seed=randomize_seed,
                             account_id=account_id,
@@ -1328,7 +1351,7 @@ def create_mcp_server(
                                         f"Quick-Create prompts are still running; DO NOT re-submit. "
                                         f"Call native_create_run(action='wait', prompt_ids={pids!r}) to resume."
                                     ),
-                                    **{k: v for k, v in sub_res.items() if k in {"uploaded_images", "prep"}},
+                                    **{k: v for k, v in sub_res.items() if k in {"uploaded_images", "uploaded_videos", "prep"}},
                                 },
                                 [],
                             )
@@ -1344,7 +1367,7 @@ def create_mcp_server(
                         if waited.get("status") != "error"
                         else []
                     )
-                    merged = {**waited, **{k: v for k, v in sub_res.items() if k in {"uploaded_images", "prep"}}}
+                    merged = {**waited, **{k: v for k, v in sub_res.items() if k in {"uploaded_images", "uploaded_videos", "prep"}}}
                     return merged, imgs
 
                 data, imgs = await _run(_work)
@@ -1783,7 +1806,7 @@ def create_mcp_server(
                 "'import_preset' (one-click import one of the 13 built-in zero-plugin presets by preset_id), "
                 "'bind_api' (bind API graph from file/inline/warmup_path/use_captured/source_asset_id PNG), "
                 "'unbind_api' (unbind API graph), 'prefs_get' / 'prefs_patch' (display_name/category/cover/favorite/pinned nodes), "
-                "'delete_warmup' (delete online warmup API workflow), or 'trash' / 'restore' / 'delete' (workspace workflow actions)."
+                "'delete_warmup' (delete online warmup API workflow), or 'archive' / 'restore' / 'trash' (workspace workflow actions)."
             ),
             annotations=_MUTATE_SAFE,
         )
@@ -1796,9 +1819,9 @@ def create_mcp_server(
                 "prefs_get",
                 "prefs_patch",
                 "delete_warmup",
-                "trash",
+                "archive",
                 "restore",
-                "delete",
+                "trash",
             ],
             path: str | None = None,
             preset_id: str | None = None,
@@ -1817,7 +1840,7 @@ def create_mcp_server(
             bind_api: bool | None = None,
             convert_api_to_canvas: bool = True,
             overwrite: bool = False,
-            target: Literal["comfy", "warmup"] = "comfy",
+            target: Literal["comfy", "warmup", "archived"] | None = None,
             category: str | None = None,
             metadata: dict[str, Any] | None = None,
             prefs_patch: dict[str, Any] | None = None,
@@ -1829,15 +1852,21 @@ def create_mcp_server(
                     if action == "import_preset":
                         if not preset_id:
                             raise StudioClientError("import_preset 操作需要提供 preset_id", code="CLI_INPUT")
+                        resolved_target = target or "comfy"
+                        if resolved_target not in {"comfy", "warmup"}:
+                            raise StudioClientError("import_preset 操作的 target 仅支持 comfy 或 warmup", code="CLI_INPUT")
                         return c.native_preset_import(
                             preset_id,
                             path=path,
                             overwrite=overwrite,
-                            target=target,
+                            target=resolved_target,
                             category=category,
                             account_id=account_id,
                         )
                     if action == "import":
+                        resolved_target = target or "comfy"
+                        if resolved_target not in {"comfy", "warmup"}:
+                            raise StudioClientError("import 操作的 target 仅支持 comfy 或 warmup", code="CLI_INPUT")
                         resolved_api = api_workflow
                         if resolved_api is None and api_file_path:
                             resolved_api = load_json_file(api_file_path)
@@ -1866,7 +1895,7 @@ def create_mcp_server(
                             api_workflow=resolved_api,
                             bind_api=bind_api,
                             overwrite=overwrite,
-                            target=target,
+                            target=resolved_target,
                             account_id=account_id,
                             metadata=meta or None,
                             convert_api_to_canvas=convert_api_to_canvas,
@@ -1901,7 +1930,10 @@ def create_mcp_server(
                     if action == "prefs_patch":
                         if not isinstance(prefs_patch, dict):
                             raise StudioClientError("prefs_patch 操作需要提供 prefs_patch 对象", code="CLI_INPUT")
-                        return c.native_workflow_prefs_patch(prefs_patch)
+                        patch_payload = dict(prefs_patch)
+                        if account_id and not patch_payload.get("account_id"):
+                            patch_payload["account_id"] = account_id
+                        return c.native_workflow_prefs_patch(patch_payload)
                     if action == "delete_warmup":
                         if not path:
                             raise StudioClientError("delete_warmup 操作需要提供 path", code="CLI_INPUT")
@@ -1909,7 +1941,8 @@ def create_mcp_server(
                     if not items:
                         if not path:
                             raise StudioClientError(f"{action} 操作需要提供 items 或 path", code="CLI_INPUT")
-                        wf_items = [{"source": target, "path": path}]
+                        default_source = "archived" if action == "restore" else "comfy"
+                        wf_items = [{"source": target if target is not None else default_source, "path": path}]
                     else:
                         wf_items = items
                     return c.native_workspace_workflows_action(
@@ -1971,7 +2004,8 @@ def create_mcp_server(
                 "Control an active Native ComfyUI instance or maintain its Drive workspace: "
                 "action='free_memory', 'interrupt', 'queue_clear', 'queue_delete' (pass delete_ids), 'restart', "
                 "'cleanup_storage' (clean local SSD models/caches via cleanup_options), "
-                "'plugin_action' (pass plugin_action & plugin_paths), 'plugin_rollback' (pass generation), "
+                "'plugin_action' (pass plugin_action in 'disable' | 'enable' | 'remove' | 'purge_disabled' & plugin_paths), "
+                "'plugin_rollback' (pass generation), "
                 "'clean_env_cache' (pass env_cache_keys or delete_all=True), or 'clean_orphans' (dry_run=True by default)."
             ),
             annotations=_DESTRUCTIVE,
@@ -1993,7 +2027,7 @@ def create_mcp_server(
             delete_ids: list[str] | None = None,
             instance_id: str | None = None,
             cleanup_options: dict[str, Any] | None = None,
-            plugin_action: str | None = None,
+            plugin_action: Literal["disable", "enable", "remove", "purge_disabled"] | None = None,
             plugin_paths: list[str] | None = None,
             force_in_use: bool = False,
             generation: str | None = None,

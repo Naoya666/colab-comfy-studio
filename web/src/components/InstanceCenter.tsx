@@ -27,6 +27,7 @@ import {
   formatVmElapsed,
 } from '../lib/instance-display';
 import { useBodyScrollLock } from '../lib/modal-scroll-lock';
+import { useSmartPoll } from '../lib/smart-poll';
 import { ConfirmDialog } from './Feedback';
 import styles from './v020.module.css';
 
@@ -36,6 +37,8 @@ const COLLAPSED_LIMIT = 5;
 
 export interface InstanceCenterProps {
   instances?: GpuInstance[];
+  recoveryPlans?: RecoveryPlan[];
+  active?: boolean;
   compactHeader?: boolean;
   onOpenWorkbench?: (instance: GpuInstance) => void;
   onOpenNative?: () => void;
@@ -140,6 +143,8 @@ const DOMAIN_TONE_CLASS: Record<ReturnType<typeof domainBadgeTone>, string> = {
 
 export function InstanceCenter({
   instances = [],
+  recoveryPlans,
+  active = true,
   compactHeader = false,
   onOpenWorkbench,
   onOpenNative,
@@ -160,7 +165,9 @@ export function InstanceCenter({
   const [busy, setBusy] = useState<string | null>(null);
   const [status, setStatus] = useState('');
   const [error, setError] = useState('');
-  const [activePlans, setActivePlans] = useState<RecoveryPlan[]>([]);
+  const [localActivePlans, setLocalActivePlans] = useState<RecoveryPlan[]>([]);
+  const hasParentRecoveryPlans = recoveryPlans !== undefined;
+  const activePlans = hasParentRecoveryPlans ? recoveryPlans : localActivePlans;
   const [clockSec, setClockSec] = useState(() => Math.floor(Date.now() / 1000));
   const keyRef = useRef<Record<string, string>>({});
 
@@ -182,23 +189,21 @@ export function InstanceCenter({
   }
 
   const refreshRecovery = useCallback(async (signal?: AbortSignal) => {
+    if (hasParentRecoveryPlans) return;
     try {
       const res = await getRecoveryStatus(signal);
-      if (!signal?.aborted) setActivePlans(res.active_plans || []);
+      if (!signal?.aborted) setLocalActivePlans(res.active_plans || []);
     } catch {
       // Recovery status is supplemental; do not disrupt the instance list on transient read errors.
     }
-  }, []);
+  }, [hasParentRecoveryPlans]);
 
-  useEffect(() => {
-    const controller = new AbortController();
-    void refreshRecovery(controller.signal);
-    const interval = window.setInterval(() => void refreshRecovery(), activePlans.length ? 4000 : 15000);
-    return () => {
-      controller.abort();
-      window.clearInterval(interval);
-    };
-  }, [refreshRecovery, activePlans.length, instances.length]);
+  useSmartPoll(refreshRecovery, {
+    enabled: active && !hasParentRecoveryPlans,
+    active: active && (localActivePlans.length > 0 || instances.length > 0),
+    activeMs: localActivePlans.length > 0 ? 4000 : 15000,
+    idleMs: 15000,
+  });
 
   const rows = useMemo(() => {
     const seen = new Set<string>();
@@ -218,11 +223,35 @@ export function InstanceCenter({
   );
 
   useEffect(() => {
-    if (!needsLiveClock) return;
-    setClockSec(Math.floor(Date.now() / 1000));
-    const timer = window.setInterval(() => setClockSec(Math.floor(Date.now() / 1000)), 1000);
-    return () => window.clearInterval(timer);
-  }, [needsLiveClock]);
+    if (!active || !needsLiveClock) return;
+    let timer: number | undefined;
+    const stop = () => {
+      if (timer !== undefined) {
+        window.clearInterval(timer);
+        timer = undefined;
+      }
+    };
+    const start = () => {
+      stop();
+      if (typeof document !== 'undefined' && document.hidden) return;
+      setClockSec(Math.floor(Date.now() / 1000));
+      timer = window.setInterval(() => setClockSec(Math.floor(Date.now() / 1000)), 1000);
+    };
+    const onVisibilityChange = () => {
+      if (document.hidden) stop();
+      else start();
+    };
+    start();
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', onVisibilityChange);
+    }
+    return () => {
+      stop();
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', onVisibilityChange);
+      }
+    };
+  }, [active, needsLiveClock]);
 
   async function cancelPlan(plan: RecoveryPlan) {
     if (busy) return;
@@ -232,7 +261,9 @@ export function InstanceCenter({
     try {
       const res = await cancelRecoveryPlan(plan.plan_id, `instance-center-cancel:${plan.plan_id}`);
       setStatus(res.state === 'cancelling' ? '已提交取消，等待在途租约确认释放。' : '已取消自动恢复计划。');
-      await refreshRecovery();
+      if (!hasParentRecoveryPlans) {
+        await refreshRecovery();
+      }
       onRefresh?.();
     } catch (cause) {
       setError(errorText(cause));

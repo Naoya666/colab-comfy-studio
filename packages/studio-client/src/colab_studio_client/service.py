@@ -463,6 +463,9 @@ def summarize_create_schema(schema: Any, *, full: bool = False) -> Any:
                 "max",
                 "step",
                 "required",
+                "optional",
+                "virtual",
+                "image_role",
                 "group",
                 "section",
             )
@@ -504,6 +507,7 @@ def summarize_create_schema(schema: Any, *, full: bool = False) -> Any:
         "paired_api_workflow",
         "reason",
         "node_count",
+        "video_profile",
         "object_info_source",
         "fixed_prompts",
         "llm_prompt_notes",
@@ -638,6 +642,7 @@ def prepare_and_submit_native_create(
     source: str = "comfy",
     values: dict[str, Any] | None = None,
     images: dict[str, str] | None = None,
+    videos: dict[str, str] | None = None,
     batch_count: int = 1,
     randomize_seed: bool = False,
     account_id: str | None = None,
@@ -645,7 +650,7 @@ def prepare_and_submit_native_create(
     prep_timeout: float = 300.0,
     on_prep_progress: Any = None,
 ) -> dict[str, Any]:
-    """Upload optional image inputs, optionally prepare models, and submit Native Quick-Create prompts."""
+    """Upload optional image/video inputs, optionally prepare models, and submit Native Quick-Create prompts."""
     merged_values: dict[str, Any] = dict(values or {})
     uploaded_images: dict[str, Any] = {}
     for field_key, img_ref in (images or {}).items():
@@ -661,6 +666,24 @@ def prepare_and_submit_native_create(
         else:
             up = client.native_create_upload_image(studio_asset_id=ref_str)
         uploaded_images[field_key] = up
+        if isinstance(up, dict) and up.get("name"):
+            subf = str(up.get("subfolder") or "").strip("/")
+            merged_values[field_key] = f"{subf}/{up['name']}" if subf else str(up["name"])
+
+    uploaded_videos: dict[str, Any] = {}
+    for field_key, vid_ref in (videos or {}).items():
+        ref_str = str(vid_ref or "").strip()
+        if not ref_str:
+            continue
+        if ref_str.startswith("native:"):
+            up = client.native_create_upload_video(studio_asset_id=ref_str)
+        elif ref_str.startswith("asset:"):
+            up = client.native_create_upload_video(studio_asset_id=ref_str.removeprefix("asset:").strip())
+        elif Path(ref_str).is_file():
+            up = client.native_create_upload_video(file_path=ref_str)
+        else:
+            up = client.native_create_upload_video(studio_asset_id=ref_str)
+        uploaded_videos[field_key] = up
         if isinstance(up, dict) and up.get("name"):
             subf = str(up.get("subfolder") or "").strip("/")
             merged_values[field_key] = f"{subf}/{up['name']}" if subf else str(up["name"])
@@ -710,6 +733,7 @@ def prepare_and_submit_native_create(
         "submitted": submitted,
         "prompt_ids": prompt_ids,
         **({"uploaded_images": uploaded_images} if uploaded_images else {}),
+        **({"uploaded_videos": uploaded_videos} if uploaded_videos else {}),
         **({"prep": prep_result} if prep_result is not None else {}),
     }
 

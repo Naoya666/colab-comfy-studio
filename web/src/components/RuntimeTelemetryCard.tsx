@@ -78,10 +78,12 @@ export function RuntimeTelemetryCard({
   settings,
   usage,
   instances,
+  active = true,
 }: {
   settings: GpuSettings | null;
   usage: GpuUsage | null;
   instances: GpuInstance[];
+  active?: boolean;
 }) {
   const realEnabled = Boolean(settings?.real_enabled) && settings?.offline_mode !== true;
 
@@ -114,8 +116,8 @@ export function RuntimeTelemetryCard({
   useSmartPoll(
     useCallback((signal) => pollTelemetry(signal, false), [pollTelemetry]),
     {
-      enabled: shouldPollTelemetry,
-      active: shouldPollTelemetry,
+      enabled: active && shouldPollTelemetry,
+      active: active && shouldPollTelemetry,
       activeMs: 5000,
       idleMs: 15000,
     },

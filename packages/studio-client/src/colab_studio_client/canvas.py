@@ -443,12 +443,29 @@ def _schema_from_object_info(cls: str, object_info: Mapping[str, Any] | None) ->
     if not isinstance(spec, Mapping):
         return None
     inp_root = spec.get("input") if isinstance(spec.get("input"), Mapping) else {}
-    inputs: list[tuple[str, str, bool, bool]] = []
+    inp_order_root = spec.get("input_order") if isinstance(spec.get("input_order"), Mapping) else {}
+    inputs: list[tuple[str, str, bool, bool, Any]] = []
     for section in ("required", "optional"):
         entries = inp_root.get(section)
         if not isinstance(entries, Mapping):
             continue
-        for name, raw_def in entries.items():
+        raw_order = inp_order_root.get(section)
+        if isinstance(raw_order, (list, tuple)):
+            ordered_names: list[str] = []
+            seen_names: set[str] = set()
+            for item in raw_order:
+                if isinstance(item, str) and item in entries and item not in seen_names:
+                    ordered_names.append(item)
+                    seen_names.add(item)
+            for k in entries.keys():
+                ks = str(k)
+                if ks not in seen_names:
+                    ordered_names.append(ks)
+                    seen_names.add(ks)
+        else:
+            ordered_names = [str(k) for k in entries.keys()]
+        for name in ordered_names:
+            raw_def = entries.get(name)
             if not isinstance(raw_def, (list, tuple)) or not raw_def:
                 continue
             kind = raw_def[0]
@@ -468,7 +485,15 @@ def _schema_from_object_info(cls: str, object_info: Mapping[str, Any] | None) ->
                 and type_str == "INT"
                 and (meta.get("control_after_generate") or name in {"seed", "noise_seed"})
             )
-            inputs.append((str(name), type_str, is_widget, is_seed_control))
+            if "default" in meta:
+                default_val = copy.deepcopy(meta["default"])
+            elif isinstance(kind, (list, tuple)) and len(kind) > 0:
+                default_val = copy.deepcopy(kind[0])
+            elif kind == "COMBO" and isinstance(meta.get("options"), (list, tuple)) and len(meta["options"]) > 0:
+                default_val = copy.deepcopy(meta["options"][0])
+            else:
+                default_val = None
+            inputs.append((str(name), type_str, is_widget, is_seed_control, default_val))
 
     raw_outputs = spec.get("output") if isinstance(spec.get("output"), list) else []
     raw_out_names = spec.get("output_name") if isinstance(spec.get("output_name"), list) else []
@@ -561,14 +586,14 @@ def _estimate_node_size(cls: str, input_count: int, output_count: int, widget_va
 
 def _topological_order(graph: Mapping[str, Mapping[str, Any]]) -> list[str]:
     deps_map: dict[str, set[str]] = {nid: set() for nid in graph}
-    children: dict[str, list[str]] = {nid: [] for nid in graph}
+    children: dict[str, set[str]] = {nid: set() for nid in graph}
     for nid, node in graph.items():
         for val in (node.get("inputs") or {}).values():
             if _is_link(val):
                 src = str(val[0])
                 if src in graph and src != nid:
                     deps_map[nid].add(src)
-                    children[src].append(nid)
+                    children[src].add(nid)
 
     def _sort_key(nid: str) -> tuple[int, str]:
         return (int(nid), nid) if nid.isdigit() else (10**9, nid)
@@ -729,12 +754,26 @@ def api_graph_to_canvas(
         widgets_values: list[Any] = []
 
         # Process inputs in schema order first, then any extra keys from API graph.
-        ordered_specs = list(schema["inputs"])
+        ordered_specs: list[tuple[str, str, bool, bool, Any]] = [
+            (
+                str(entry[0]),
+                str(entry[1]),
+                bool(entry[2]),
+                bool(entry[3]),
+                entry[4] if len(entry) >= 5 else None,
+            )
+            for entry in schema["inputs"]
+        ]
         for extra_k, extra_v in raw_inputs.items():
             if extra_k not in schema_input_names:
-                ordered_specs.append((str(extra_k), "*", not _is_link(extra_v), False))
+                ordered_specs.append((str(extra_k), "*", not _is_link(extra_v), False, None))
 
-        for name, type_str, is_widget, is_seed_control in ordered_specs:
+        last_present_widget_idx = -1
+        for idx, (spec_name, _spec_type, spec_is_widget, _spec_is_seed, _spec_default) in enumerate(ordered_specs):
+            if spec_is_widget and spec_name in raw_inputs:
+                last_present_widget_idx = idx
+
+        for idx, (name, type_str, is_widget, is_seed_control, default_val) in enumerate(ordered_specs):
             has_val = name in raw_inputs
             val = raw_inputs.get(name)
             if has_val and _is_link(val):
@@ -761,6 +800,11 @@ def api_graph_to_canvas(
             if is_widget:
                 if has_val:
                     widgets_values.append(copy.deepcopy(val))
+                    if is_seed_control:
+                        widgets_values.append(seed_control)
+                elif idx < last_present_widget_idx:
+                    # Pad omitted optional widget with its default so later widgets keep exact positional indices.
+                    widgets_values.append(copy.deepcopy(default_val))
                     if is_seed_control:
                         widgets_values.append(seed_control)
             else:

@@ -1990,13 +1990,21 @@ async def import_native_workflow(body: dict, request: Request, user=Depends(curr
                 encoded = url_quote(f"workflows/{relpath}", safe="")
                 raw_bytes = json.dumps(wf_to_save, ensure_ascii=False, indent=2).encode("utf-8")
                 async with _http_client(request.app) as client:
-                    resp = await client.post(
-                        f"{base.rstrip('/')}/api/userdata/{encoded}",
-                        params={"overwrite": "true" if overwrite else "false", "full_info": "true"},
-                        headers={**auth, "Content-Type": "application/json"},
-                        content=raw_bytes,
-                        timeout=30.0,
-                    )
+                    try:
+                        resp = await client.post(
+                            f"{base.rstrip('/')}/api/userdata/{encoded}",
+                            params={"overwrite": "true" if overwrite else "false", "full_info": "true"},
+                            headers={**auth, "Content-Type": "application/json"},
+                            content=raw_bytes,
+                            timeout=30.0,
+                        )
+                    except httpx.HTTPError as exc:
+                        raise APIError(
+                            "NATIVE_WORKFLOW_PUSH_FAILED",
+                            "在线写入原生 ComfyUI 连接失败，请确认原生实例在线",
+                            502,
+                            retryable=True,
+                        ) from exc
                 if resp.status_code == 409:
                     raise APIError("WORKFLOW_CONFLICT", f"工作流「{relpath}」已存在，如需覆盖请勾选覆盖选项", 409)
                 if resp.status_code >= 400:
@@ -2990,16 +2998,34 @@ async def upload_native_create_image(request: Request, user=Depends(current_user
     try:
         base, auth = await native.backend_async(repo, user["id"], lease, request.app)
         async with _http_client(request.app) as client:
-            resp = await client.post(
-                f"{base.rstrip('/')}/upload/image",
-                headers=auth,
-                data={"type": "input", "overwrite": "true"},
-                files={"image": (safe_name, raw_bytes, mime)},
-                timeout=30.0,
-            )
+            try:
+                resp = await client.post(
+                    f"{base.rstrip('/')}/upload/image",
+                    headers=auth,
+                    data={"type": "input", "overwrite": "true"},
+                    files={"image": (safe_name, raw_bytes, mime)},
+                    timeout=30.0,
+                )
+            except httpx.HTTPError as exc:
+                raise APIError(
+                    "NATIVE_UPLOAD_FAILED",
+                    "上传参考图至原生 ComfyUI 连接失败，请确认实例在线后重试",
+                    502,
+                    retryable=True,
+                ) from exc
         if resp.status_code >= 400:
             raise APIError("NATIVE_UPLOAD_FAILED", f"上传参考图至原生 ComfyUI 失败（HTTP {resp.status_code}）", 502)
-        payload = resp.json()
+        try:
+            payload = resp.json()
+        except ValueError as exc:
+            raise APIError(
+                "NATIVE_UPLOAD_FAILED",
+                "原生 ComfyUI 上传参考图返回了无效响应",
+                502,
+                retryable=True,
+            ) from exc
+        if not isinstance(payload, dict):
+            raise APIError("NATIVE_UPLOAD_FAILED", "原生 ComfyUI 上传参考图返回了无效响应", 502, retryable=True)
         return ok(
             {
                 "name": str(payload.get("name") or safe_name),
@@ -3109,16 +3135,34 @@ async def upload_native_create_video(request: Request, user=Depends(current_user
     try:
         base, auth = await native.backend_async(repo, user["id"], lease, request.app)
         async with _http_client(request.app) as client:
-            resp = await client.post(
-                f"{base.rstrip('/')}/upload/image",
-                headers=auth,
-                data={"type": "input", "overwrite": "true"},
-                files={"image": (safe_name, raw_bytes, detected_mime)},
-                timeout=120.0,
-            )
+            try:
+                resp = await client.post(
+                    f"{base.rstrip('/')}/upload/image",
+                    headers=auth,
+                    data={"type": "input", "overwrite": "true"},
+                    files={"image": (safe_name, raw_bytes, detected_mime)},
+                    timeout=120.0,
+                )
+            except httpx.HTTPError as exc:
+                raise APIError(
+                    "NATIVE_UPLOAD_FAILED",
+                    "上传源视频至原生 ComfyUI 连接失败，请确认实例在线后重试",
+                    502,
+                    retryable=True,
+                ) from exc
         if resp.status_code >= 400:
             raise APIError("NATIVE_UPLOAD_FAILED", f"上传源视频至原生 ComfyUI 失败（HTTP {resp.status_code}）", 502)
-        payload = resp.json()
+        try:
+            payload = resp.json()
+        except ValueError as exc:
+            raise APIError(
+                "NATIVE_UPLOAD_FAILED",
+                "原生 ComfyUI 上传源视频返回了无效响应",
+                502,
+                retryable=True,
+            ) from exc
+        if not isinstance(payload, dict):
+            raise APIError("NATIVE_UPLOAD_FAILED", "原生 ComfyUI 上传源视频返回了无效响应", 502, retryable=True)
         return ok(
             {
                 "name": str(payload.get("name") or safe_name),
@@ -3296,7 +3340,7 @@ async def submit_native_create(body: dict, request: Request, user=Depends(curren
                 if submit_object_info is None:
                     try:
                         submit_object_info = await asyncio.to_thread(
-                            native_workflow_prefs.get_cached_object_info,
+                            native_workflow_prefs.load_cached_object_info,
                             repo,
                             user["id"],
                             _drive_account_id,
@@ -3312,16 +3356,24 @@ async def submit_native_create(body: dict, request: Request, user=Depends(curren
                     randomize_seed=force_random,
                     object_info=submit_object_info,
                 )
-                resp = await client.post(
-                    f"{base.rstrip('/')}/prompt",
-                    headers={**auth, "Content-Type": "application/json"},
-                    json={
-                        "prompt": patched_graph,
-                        "client_id": client_id,
-                        "extra_data": {"extra_pnginfo": {"studio_meta": studio_meta}},
-                    },
-                    timeout=30.0,
-                )
+                try:
+                    resp = await client.post(
+                        f"{base.rstrip('/')}/prompt",
+                        headers={**auth, "Content-Type": "application/json"},
+                        json={
+                            "prompt": patched_graph,
+                            "client_id": client_id,
+                            "extra_data": {"extra_pnginfo": {"studio_meta": studio_meta}},
+                        },
+                        timeout=30.0,
+                    )
+                except httpx.HTTPError as exc:
+                    raise APIError(
+                        "NATIVE_PROMPT_FAILED",
+                        "提交原生 ComfyUI 连接失败，请确认实例在线后重试",
+                        502,
+                        retryable=True,
+                    ) from exc
                 if resp.status_code >= 400:
                     detail_msg = f"提交原生 ComfyUI 失败（HTTP {resp.status_code}）"
                     try:
@@ -3337,7 +3389,17 @@ async def submit_native_create(body: dict, request: Request, user=Depends(curren
                     except Exception:
                         pass
                     raise APIError("NATIVE_PROMPT_REJECTED", detail_msg, 422 if resp.status_code == 400 else 502)
-                res_json = resp.json()
+                try:
+                    res_json = resp.json()
+                except ValueError as exc:
+                    raise APIError(
+                        "NATIVE_PROMPT_FAILED",
+                        "原生 ComfyUI 提交返回了无效响应",
+                        502,
+                        retryable=True,
+                    ) from exc
+                if not isinstance(res_json, dict):
+                    raise APIError("NATIVE_PROMPT_FAILED", "原生 ComfyUI 提交返回了无效响应", 502, retryable=True)
                 prompt_id = str(res_json.get("prompt_id") or "")
                 if not prompt_id:
                     raise APIError("NATIVE_PROMPT_FAILED", "原生 ComfyUI 未返回有效的 prompt_id", 502)
@@ -3443,7 +3505,11 @@ async def get_native_create_status(
                 items_out[pid] = {"state": "unknown", "queue_position": None, "error": None, "outputs": []}
                 continue
 
-            hist_doc = h_resp.json()
+            try:
+                hist_doc = h_resp.json()
+            except ValueError:
+                items_out[pid] = {"state": "unknown", "queue_position": None, "error": None, "outputs": []}
+                continue
             rec = hist_doc.get(pid) if isinstance(hist_doc, dict) else None
             if not isinstance(rec, dict):
                 items_out[pid] = {"state": "queued", "queue_position": None, "error": None, "outputs": []}
@@ -3531,6 +3597,7 @@ async def view_native_create_output(
     from urllib.parse import quote as url_quote
 
     from fastapi.responses import StreamingResponse
+    from starlette.background import BackgroundTask
 
     if not _SAFE_COMFY_NAME_RE.fullmatch(filename) or filename in {".", ".."}:
         raise APIError("VALIDATION_ERROR", "文件名格式无效", 422)
@@ -3549,7 +3616,7 @@ async def view_native_create_output(
     lease = await asyncio.to_thread(_require_ready_native_lease, repo, user["id"])
     base, auth = await native.backend_async(repo, user["id"], lease, request.app)
 
-    req_headers = dict(auth)
+    req_headers = {**auth, "Accept-Encoding": "identity"}
     range_hdr = request.headers.get("range")
     if range_hdr:
         req_headers["Range"] = range_hdr
@@ -3590,12 +3657,27 @@ async def view_native_create_output(
         "X-Content-Type-Options": "nosniff",
         "Vary": "Cookie, Authorization",
     }
+    upstream_encoded = bool((resp.headers.get("content-encoding") or "").strip())
     for passthrough_key in ("content-length", "content-range", "accept-ranges", "etag"):
+        if passthrough_key == "content-length" and upstream_encoded:
+            continue
         val = resp.headers.get(passthrough_key)
         if val:
             headers[passthrough_key.title()] = val
     if not safe_inline:
         headers["Content-Disposition"] = f"attachment; filename*=UTF-8''{url_quote(filename)}"
+
+    upstream_closed = False
+
+    async def _close_upstream():
+        nonlocal upstream_closed
+        if upstream_closed:
+            return
+        upstream_closed = True
+        try:
+            await resp.aclose()
+        finally:
+            await client_cm.__aexit__(None, None, None)
 
     async def _stream_body():
         try:
@@ -3603,10 +3685,15 @@ async def view_native_create_output(
                 if chunk:
                     yield chunk
         finally:
-            await resp.aclose()
-            await client_cm.__aexit__(None, None, None)
+            await _close_upstream()
 
-    return StreamingResponse(_stream_body(), status_code=resp.status_code, media_type=media_type, headers=headers)
+    return StreamingResponse(
+        _stream_body(),
+        status_code=resp.status_code,
+        media_type=media_type,
+        headers=headers,
+        background=BackgroundTask(_close_upstream),
+    )
 
 
 @router.post("/create/interrupt")
@@ -3616,7 +3703,15 @@ async def interrupt_native_create(request: Request, user=Depends(current_user)):
     lease = await asyncio.to_thread(_require_ready_native_lease, repo, user["id"])
     base, auth = await native.backend_async(repo, user["id"], lease, request.app)
     async with _http_client(request.app) as client:
-        resp = await client.post(f"{base.rstrip('/')}/interrupt", headers=auth, timeout=15.0)
+        try:
+            resp = await client.post(f"{base.rstrip('/')}/interrupt", headers=auth, timeout=15.0)
+        except httpx.HTTPError as exc:
+            raise APIError(
+                "NATIVE_INTERRUPT_FAILED",
+                "中断请求连接原生 ComfyUI 失败，请确认实例在线后重试",
+                502,
+                retryable=True,
+            ) from exc
     if resp.status_code >= 400:
         raise APIError("NATIVE_INTERRUPT_FAILED", f"中断请求失败（HTTP {resp.status_code}）", 502)
     return ok({"interrupted": True}, request)

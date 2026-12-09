@@ -178,13 +178,17 @@ export function NativeGalleryPanel({
   const originMenuRef = useRef<HTMLDivElement | null>(null);
   const topRef = useRef<HTMLDivElement | null>(null);
   const shouldScrollTopRef = useRef(false);
+  const onPageChangeRef = useRef(onPageChange);
+  onPageChangeRef.current = onPageChange;
+  const onPendingViewerTurnConsumedRef = useRef(onPendingViewerTurnConsumed);
+  onPendingViewerTurnConsumedRef.current = onPendingViewerTurnConsumed;
 
   const setCurrentPage = useCallback((nextPage: number, opts?: { scrollTop?: boolean }) => {
     const normalized = Math.max(1, Math.floor(nextPage));
     if (opts?.scrollTop) shouldScrollTopRef.current = true;
-    if (onPageChange) onPageChange(normalized);
+    if (onPageChangeRef.current) onPageChangeRef.current(normalized);
     else setLocalPage(normalized);
-  }, [onPageChange]);
+  }, []);
 
   const isOriginFiltered = selectedOrigins.length < ALL_ORIGIN_BUCKETS.length;
   const originCacheKey = isOriginFiltered ? selectedOrigins.join(',') : 'all';
@@ -285,7 +289,7 @@ export function NativeGalleryPanel({
         cachedGalleryAccountId = nextAccountId;
         const nextTotalPages = computeTotalPages(data.total, pageSize);
         if (targetPage > nextTotalPages) {
-          onPendingViewerTurnConsumed?.();
+          onPendingViewerTurnConsumedRef.current?.();
           setCurrentPage(nextTotalPages);
           return;
         }
@@ -313,7 +317,7 @@ export function NativeGalleryPanel({
         if (!silent) setError(apiMessage(cause));
         setBackgroundSyncing(false);
         clearSyncPoll();
-        onPendingViewerTurnConsumed?.();
+        onPendingViewerTurnConsumedRef.current?.();
       }
     } finally {
       if (mountedRef.current && seq === seqRef.current) {
@@ -327,7 +331,6 @@ export function NativeGalleryPanel({
     filter,
     filterSignature,
     isOriginFiltered,
-    onPendingViewerTurnConsumed,
     pageSize,
     query,
     selectedOrigins,

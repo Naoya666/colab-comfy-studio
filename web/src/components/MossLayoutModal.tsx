@@ -651,6 +651,7 @@ export function MossLayoutModal({
   const onDragMove = (e: React.PointerEvent<HTMLElement>) => {
     const d = dragRef.current;
     if (!d) return;
+    e.stopPropagation();
     const dxPx = ((e.clientX - d.startX) / d.rectW) * draft.width;
     const dyPx = ((e.clientY - d.startY) / d.rectH) * draft.height;
     const [ox1, oy1, ox2, oy2] = d.orig;
@@ -686,6 +687,7 @@ export function MossLayoutModal({
 
   const endDrag = (e: React.PointerEvent<HTMLElement>) => {
     if (!dragRef.current) return;
+    e.stopPropagation();
     if (e.currentTarget.hasPointerCapture?.(e.pointerId)) {
       e.currentTarget.releasePointerCapture(e.pointerId);
     }
@@ -718,11 +720,18 @@ export function MossLayoutModal({
       setError(res.error || 'JSON 格式无法识别');
       return;
     }
-    setDraft(res.draft);
+    const nextDraft = res.outOfBounds
+      ? fitMossLayoutToCanvas(res.draft, draft.width, draft.height)
+      : res.draft;
+    setDraft(nextDraft);
     setSelectedIdx(0);
     setImportText('');
     setError('');
-    setNotice('已导入外部 MOSS 坐标布局');
+    setNotice(
+      res.outOfBounds
+        ? `已导入外部 MOSS 坐标布局，并将越界画框自动缩放适配至当前画布（${draft.width}×${draft.height}）`
+        : '已导入外部 MOSS 坐标布局',
+    );
   };
 
   const applyAiOutputToCanvas = useCallback((source: unknown, preserveCoords: boolean) => {
@@ -1398,6 +1407,7 @@ export function MossLayoutModal({
                         onPointerMove={onDragMove}
                         onPointerUp={endDrag}
                         onPointerCancel={endDrag}
+                        onLostPointerCapture={endDrag}
                       >
                         <div className={modalStyles.boxHeader}>
                           <span className={modalStyles.boxIndex}>#{idx + 1}</span>
@@ -1417,6 +1427,7 @@ export function MossLayoutModal({
                               onPointerMove={onDragMove}
                               onPointerUp={endDrag}
                               onPointerCancel={endDrag}
+                              onLostPointerCapture={endDrag}
                             />
                             <span
                               className={`${modalStyles.handle} ${modalStyles.handleNe}`}
@@ -1425,6 +1436,7 @@ export function MossLayoutModal({
                               onPointerMove={onDragMove}
                               onPointerUp={endDrag}
                               onPointerCancel={endDrag}
+                              onLostPointerCapture={endDrag}
                             />
                             <span
                               className={`${modalStyles.handle} ${modalStyles.handleSw}`}
@@ -1433,6 +1445,7 @@ export function MossLayoutModal({
                               onPointerMove={onDragMove}
                               onPointerUp={endDrag}
                               onPointerCancel={endDrag}
+                              onLostPointerCapture={endDrag}
                             />
                           </>
                         )}
@@ -1443,6 +1456,7 @@ export function MossLayoutModal({
                           onPointerMove={onDragMove}
                           onPointerUp={endDrag}
                           onPointerCancel={endDrag}
+                          onLostPointerCapture={endDrag}
                         />
                       </div>
                     );

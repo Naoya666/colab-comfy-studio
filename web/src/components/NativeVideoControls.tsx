@@ -305,14 +305,15 @@ export function NativeH3MediaPanel({
   nativeOnlineReady: boolean;
   onUploadFile: (file: File) => Promise<string | null>;
   onPickNativeAsset: (asset: NativeOutputAsset) => Promise<string | null>;
-  onChangeKeyframes: (next: H3KeyframeDraft[]) => void;
-  onChangeRefImages: (next: string[]) => void;
+  onChangeKeyframes: (next: H3KeyframeDraft[] | ((prev: H3KeyframeDraft[]) => H3KeyframeDraft[])) => void;
+  onChangeRefImages: (next: string[] | ((prev: string[]) => string[])) => void;
   onInsertPictureToken?: (token: string) => void;
 }) {
   const [pickerOpen, setPickerOpen] = useState(false);
   const [dragging, setDragging] = useState(false);
   const [nativeImages, setNativeImages] = useState<NativeOutputAsset[] | null>(null);
   const [loadingNative, setLoadingNative] = useState(false);
+  const [editingFrameDraft, setEditingFrameDraft] = useState<{ idx: number; image: string; value: string } | null>(null);
 
   const isRefMode = mode === 'ref';
   const isContinueMode = mode === 'continue';
@@ -368,10 +369,10 @@ export function NativeH3MediaPanel({
     if (!uploadedNames.length) return;
 
     if (isRefMode) {
-      onChangeRefImages([...refImages, ...uploadedNames].slice(0, maxItems));
+      onChangeRefImages((prev) => [...prev, ...uploadedNames].slice(0, maxItems));
     } else {
-      onChangeKeyframes([
-        ...keyframes,
+      onChangeKeyframes((prev) => [
+        ...prev,
         ...uploadedNames.map((img) => ({ image: img, frame_idx: null })),
       ].slice(0, maxItems));
     }
@@ -382,10 +383,28 @@ export function NativeH3MediaPanel({
     const name = await onPickNativeAsset(asset);
     if (!name) return;
     if (isRefMode) {
-      onChangeRefImages([...refImages, name].slice(0, maxItems));
+      onChangeRefImages((prev) => [...prev, name].slice(0, maxItems));
     } else {
-      onChangeKeyframes([...keyframes, { image: name, frame_idx: null }].slice(0, maxItems));
+      onChangeKeyframes((prev) => [...prev, { image: name, frame_idx: null }].slice(0, maxItems));
     }
+  }
+
+  function commitFrameDraft(idx: number, raw: string, minFrame: number, maxFrame: number) {
+    setEditingFrameDraft((curr) => (curr?.idx === idx ? null : curr));
+    const trimmed = raw.trim();
+    if (trimmed === '') {
+      onChangeKeyframes((prev) =>
+        prev.map((item, i) => (i === idx ? { ...item, frame_idx: null } : item)),
+      );
+      return;
+    }
+    const parsed = Number(trimmed);
+    const nextVal = Number.isFinite(parsed)
+      ? Math.max(minFrame, Math.min(maxFrame, Math.round(parsed)))
+      : null;
+    onChangeKeyframes((prev) =>
+      prev.map((item, i) => (i === idx ? { ...item, frame_idx: nextVal } : item)),
+    );
   }
 
   const helperText = isRefMode
@@ -469,7 +488,7 @@ export function NativeH3MediaPanel({
                         className="button ghost small"
                         disabled={idx === 0}
                         title="上移"
-                        onClick={() => onChangeRefImages(moveListItem(refImages, idx, -1))}
+                        onClick={() => onChangeRefImages((prev) => moveListItem(prev, idx, -1))}
                       >
                         <ArrowUp size={13} aria-hidden />
                       </button>
@@ -478,7 +497,7 @@ export function NativeH3MediaPanel({
                         className="button ghost small"
                         disabled={idx === refImages.length - 1}
                         title="下移"
-                        onClick={() => onChangeRefImages(moveListItem(refImages, idx, 1))}
+                        onClick={() => onChangeRefImages((prev) => moveListItem(prev, idx, 1))}
                       >
                         <ArrowDown size={13} aria-hidden />
                       </button>
@@ -486,7 +505,7 @@ export function NativeH3MediaPanel({
                         type="button"
                         className="button ghost small"
                         title="移除"
-                        onClick={() => onChangeRefImages(refImages.filter((_, i) => i !== idx))}
+                        onClick={() => onChangeRefImages((prev) => prev.filter((_, i) => i !== idx))}
                       >
                         <X size={13} aria-hidden />
                       </button>
@@ -556,13 +575,48 @@ export function NativeH3MediaPanel({
                         min={minFrame}
                         max={safeLength - 1}
                         placeholder={String(resolvedFrame)}
-                        value={kf.frame_idx ?? ''}
+                        value={
+                          editingFrameDraft && editingFrameDraft.idx === idx && editingFrameDraft.image === kf.image
+                            ? editingFrameDraft.value
+                            : (kf.frame_idx ?? '')
+                        }
+                        onFocus={() => {
+                          setEditingFrameDraft({
+                            idx,
+                            image: kf.image,
+                            value: kf.frame_idx == null ? '' : String(kf.frame_idx),
+                          });
+                        }}
                         onChange={(e) => {
-                          const raw = e.target.value.trim();
-                          const nextVal = raw === '' ? null : Math.max(minFrame, Math.min(safeLength - 1, Math.round(Number(raw) || 0)));
-                          onChangeKeyframes(
-                            keyframes.map((item, i) => (i === idx ? { ...item, frame_idx: nextVal } : item)),
-                          );
+                          const raw = e.target.value;
+                          setEditingFrameDraft({ idx, image: kf.image, value: raw });
+                          const trimmed = raw.trim();
+                          if (trimmed === '') {
+                            onChangeKeyframes((prev) =>
+                              prev.map((item, i) => (i === idx ? { ...item, frame_idx: null } : item)),
+                            );
+                            return;
+                          }
+                          const parsed = Number(trimmed);
+                          if (Number.isFinite(parsed)) {
+                            const rounded = Math.round(parsed);
+                            if (rounded >= minFrame && rounded <= safeLength - 1) {
+                              onChangeKeyframes((prev) =>
+                                prev.map((item, i) => (i === idx ? { ...item, frame_idx: rounded } : item)),
+                              );
+                            }
+                          }
+                        }}
+                        onBlur={(e) => commitFrameDraft(idx, e.currentTarget.value, minFrame, safeLength - 1)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            e.preventDefault();
+                            commitFrameDraft(idx, e.currentTarget.value, minFrame, safeLength - 1);
+                            e.currentTarget.blur();
+                          } else if (e.key === 'Escape') {
+                            setEditingFrameDraft(null);
+                            e.currentTarget.blur();
+                          }
                         }}
                         style={{ width: 66, padding: '4px 6px', minHeight: 'auto', textAlign: 'center' }}
                       />
@@ -573,7 +627,10 @@ export function NativeH3MediaPanel({
                         className="button ghost small"
                         disabled={idx === 0}
                         title="上移"
-                        onClick={() => onChangeKeyframes(moveListItem(keyframes, idx, -1))}
+                        onClick={() => {
+                          setEditingFrameDraft(null);
+                          onChangeKeyframes((prev) => moveListItem(prev, idx, -1));
+                        }}
                       >
                         <ArrowUp size={13} aria-hidden />
                       </button>
@@ -582,7 +639,10 @@ export function NativeH3MediaPanel({
                         className="button ghost small"
                         disabled={idx === keyframes.length - 1}
                         title="下移"
-                        onClick={() => onChangeKeyframes(moveListItem(keyframes, idx, 1))}
+                        onClick={() => {
+                          setEditingFrameDraft(null);
+                          onChangeKeyframes((prev) => moveListItem(prev, idx, 1));
+                        }}
                       >
                         <ArrowDown size={13} aria-hidden />
                       </button>
@@ -590,7 +650,10 @@ export function NativeH3MediaPanel({
                         type="button"
                         className="button ghost small"
                         title="移除"
-                        onClick={() => onChangeKeyframes(keyframes.filter((_, i) => i !== idx))}
+                        onClick={() => {
+                          setEditingFrameDraft(null);
+                          onChangeKeyframes((prev) => prev.filter((_, i) => i !== idx));
+                        }}
                       >
                         <X size={13} aria-hidden />
                       </button>

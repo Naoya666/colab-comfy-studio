@@ -139,7 +139,10 @@ async def security_context(request, call_next):
                 content_length = int(raw_cl.strip())
             except ValueError as exc:
                 raise APIError("VALIDATION_ERROR", "无效的 Content-Length 请求头", 400) from exc
-            if content_length < 0 or content_length > settings.max_upload_bytes + 1048576:
+            max_body_bytes = settings.max_upload_bytes
+            if request.url.path.rstrip("/") == "/api/gpu/native/create/upload-video":
+                max_body_bytes = max(max_body_bytes, 128 * 1024 * 1024)
+            if content_length < 0 or content_length > max_body_bytes + 1048576:
                 raise APIError("PAYLOAD_TOO_LARGE", "请求超过上传限制", 413)
         response = await call_next(request)
     except APIError as exc:

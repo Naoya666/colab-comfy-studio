@@ -3,7 +3,7 @@ import { LoginScreen } from './components/LoginScreen';
 import { GpuStatusPopover } from './components/GpuStatusPopover';
 import type { GpuStatusActionTarget } from './lib/gpu-status-summary';
 import type { JobClearRequest } from './pages/JobsPage';
-import { useGalleryState, type PendingNativePageTurn } from './hooks/useGalleryState';
+import { useGalleryState, type NativePageMeta, type PendingNativePageTurn } from './hooks/useGalleryState';
 import {
   Activity, Sparkles, Image as ImageIcon, Settings as SettingsIcon,
   Triangle, Boxes, Workflow, Layers,
@@ -229,6 +229,34 @@ export default function App() {
     onRequestPageTurn: requestNativePageTurn,
     navBusy: Boolean(pendingNativePageTurn),
   });
+
+  const favoriteNativeRef = useRef(gs.favoriteNative);
+  favoriteNativeRef.current = gs.favoriteNative;
+
+  const handleInitialAssetConsumed = useCallback(() => {
+    setPendingGalleryAssetId('');
+  }, []);
+
+  const handleGalleryPageChange = useCallback((nextPage: number) => {
+    setPendingNativePageTurn(null);
+    setGalleryPage(nextPage);
+  }, []);
+
+  const handlePendingViewerTurnConsumed = useCallback(() => {
+    setPendingNativePageTurn(null);
+  }, []);
+
+  const handleOpenNativeAsset = useCallback(
+    (asset: NativeOutputAsset, ordered: NativeOutputAsset[], meta: NativePageMeta) => {
+      gs.syncNativePageData(ordered, meta);
+      gs.setNativeViewer(asset);
+    },
+    [gs.syncNativePageData, gs.setNativeViewer],
+  );
+
+  const handleFavoriteNativeAsset = useCallback((asset: NativeOutputAsset) => {
+    void favoriteNativeRef.current(asset);
+  }, []);
 
   // Sync route state to URL hash & listen to browser back/forward
   const activeGalleryAssetId = tab === '作品' ? (gs.nativeViewer?.id || pendingGalleryAssetId) : '';
@@ -901,14 +929,11 @@ export default function App() {
               <NativeGalleryPanel
                 inspectedId={desktop ? gs.nativeViewer?.id || '' : undefined}
                 initialAssetId={pendingGalleryAssetId}
-                onInitialAssetConsumed={() => setPendingGalleryAssetId('')}
+                onInitialAssetConsumed={handleInitialAssetConsumed}
                 currentPage={galleryPage}
-                onPageChange={(nextPage) => {
-                  setPendingNativePageTurn(null);
-                  setGalleryPage(nextPage);
-                }}
+                onPageChange={handleGalleryPageChange}
                 pendingViewerTurn={pendingNativePageTurn}
-                onPendingViewerTurnConsumed={() => setPendingNativePageTurn(null)}
+                onPendingViewerTurnConsumed={handlePendingViewerTurnConsumed}
                 onPageDataChange={gs.syncNativePageData}
                 fallbackToday={usage?.local_date}
                 refreshToken={gs.nativeRefreshToken}
@@ -917,11 +942,8 @@ export default function App() {
                 favoriteOverrides={gs.nativeFavOverrides}
                 imgbedOverrides={gs.nativeImgBedOverrides}
                 deletedIds={gs.nativeDeletedIds}
-                onOpen={(asset, ordered, meta) => {
-                  gs.syncNativePageData(ordered, meta);
-                  gs.setNativeViewer(asset);
-                }}
-                onFavorite={(asset) => void gs.favoriteNative(asset)}
+                onOpen={handleOpenNativeAsset}
+                onFavorite={handleFavoriteNativeAsset}
                 onAssetsUpdated={gs.patchNativeOutputs}
                 onToast={pushToast}
                 onBatchDelete={gs.batchRemoveNative}
@@ -952,6 +974,7 @@ export default function App() {
               onSubTabChange={setComputeSubTab}
               onRefreshUsage={refreshUsage}
               instances={instances}
+              recoveryPlans={recoveryPlans}
               onOpenWorkbench={openInstanceWorkbench}
               onOpenNative={() => navigate('原生 ComfyUI')}
               onRefreshInstances={() => resourceRefresh.current?.()}

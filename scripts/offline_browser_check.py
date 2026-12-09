@@ -65,7 +65,7 @@ with sync_playwright() as p:
         )
         for width in [360, 390, 430, 768, 1024, 1440]:
             page.set_viewport_size({"width": width, "height": 844})
-            tabs = ["创作", "原生 ComfyUI", "资产", "作品", "任务", "算力", "设置"]
+            tabs = ["创作", "原生 ComfyUI", "资产", "作品", "监控", "设置"]
             for name in tabs:
                 if name == "设置" and width < 1024:
                     page.get_by_role("button", name="打开设置", exact=True).click()

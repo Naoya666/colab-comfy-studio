@@ -12,7 +12,7 @@ import {
   X,
   Zap,
 } from 'lucide-react';
-import { apiMessage, queryCcuBalance, type ComputeSpec, type GpuSettings, type GpuUsage } from '../lib/gpu-api';
+import { apiMessage, queryCcuBalance, type ComputeSpec, type GpuSettings, type GpuUsage, type RecoveryPlan } from '../lib/gpu-api';
 import type { ComputeSubTab } from '../lib/route-state';
 import { CuDynamicRatesCard } from '../components/CuDynamicRatesCard';
 import { CuGuardSettings } from '../components/CuGuardSettings';
@@ -104,6 +104,7 @@ export function ComputePage({
   onSubTabChange,
   onRefreshUsage,
   instances = [],
+  recoveryPlans,
   onStop,
   onCheck,
   onClearSpecs,
@@ -125,6 +126,7 @@ export function ComputePage({
   onSubTabChange?: (next: ComputeSubTab) => void;
   onRefreshUsage: () => Promise<void>;
   instances?: GpuInstance[];
+  recoveryPlans?: RecoveryPlan[];
   onStop?: () => void;
   onCheck?: () => void;
   onClearSpecs?: () => void;
@@ -415,11 +417,18 @@ export function ComputePage({
             </Card>
           )}
 
-          <RuntimeTelemetryCard settings={settings} usage={usage} instances={instances} />
+          <RuntimeTelemetryCard
+            settings={settings}
+            usage={usage}
+            instances={instances}
+            active={activeSubTab === 'instances'}
+          />
 
           <InstanceCenter
             compactHeader
+            active={activeSubTab === 'instances'}
             instances={instances}
+            recoveryPlans={recoveryPlans}
             onOpenWorkbench={onOpenWorkbench}
             onOpenNative={onOpenNative}
             onRefresh={onRefreshInstances}

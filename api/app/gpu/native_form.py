@@ -779,6 +779,9 @@ def inspect_api_graph_form(
                 # Avoid false-positive "length" on unrelated non-latent/non-video nodes
                 if vkey == "length" and not (is_latent or "video" in cls_l or "wan" in cls_l or "hunyuan" in cls_l or "ltx" in cls_l or "cogvideo" in cls_l):
                     continue
+                # Avoid false-positive "duration" on audio-trim/utility nodes (e.g. TrimAudioDuration in minimax-h3-continue)
+                if vkey == "duration" and ("audio" in cls_l or "trim" in cls_l):
+                    continue
                 claimed_roles.add(vkey)
                 if vkey == "length" and is_h3_node:
                     _add_field(

@@ -891,17 +891,21 @@ def _cmd_native(client: StudioClient, args: argparse.Namespace) -> Any:
             raw_patch = _load_json_arg(args.json)
             if not isinstance(raw_patch, dict):
                 raise StudioClientError("--json 必须为 JSON 对象", code="CLI_INPUT")
-            return client.native_workflow_prefs_patch(raw_patch)
+            patch_payload = dict(raw_patch)
+            if args.account_id and not patch_payload.get("account_id"):
+                patch_payload["account_id"] = args.account_id
+            return client.native_workflow_prefs_patch(patch_payload)
         if wf_sub == "delete":
             return client.native_workflow_delete(args.path, source=args.source)
         if wf_sub == "action":
+            default_src = "archived" if args.action == "restore" else "comfy"
             parsed_items: list[dict[str, Any]] = []
             for raw_it in args.items:
                 if ":" in raw_it:
                     src, pth = raw_it.split(":", 1)
-                    parsed_items.append({"source": src.strip() or "comfy", "path": pth.strip()})
+                    parsed_items.append({"source": src.strip() or default_src, "path": pth.strip()})
                 else:
-                    parsed_items.append({"source": "comfy", "path": raw_it.strip()})
+                    parsed_items.append({"source": default_src, "path": raw_it.strip()})
             return client.native_workspace_workflows_action(
                 args.action,
                 parsed_items,
@@ -1218,6 +1222,8 @@ def _cmd_create(client: StudioClient, args: argparse.Namespace) -> Any:
         return summarize_create_schema(raw, full=args.full)
     if sub == "upload-image":
         return client.native_create_upload_image(file_path=args.file, studio_asset_id=args.asset_id)
+    if sub == "upload-video":
+        return client.native_create_upload_video(file_path=args.file, studio_asset_id=args.asset_id)
     if sub == "interrupt":
         return client.native_create_interrupt()
     if sub == "fixed-prompts":
@@ -1284,6 +1290,12 @@ def _cmd_create(client: StudioClient, args: argparse.Namespace) -> Any:
                 raise StudioClientError(f"--image 必须为 field=path_or_asset 格式（收到 {img_pair!r}）", code="CLI_INPUT")
             fk, fv = img_pair.split("=", 1)
             images[fk.strip()] = fv.strip()
+        videos: dict[str, str] = {}
+        for vid_pair in args.videos or []:
+            if "=" not in vid_pair:
+                raise StudioClientError(f"--video 必须为 field=path_or_asset 格式（收到 {vid_pair!r}）", code="CLI_INPUT")
+            fk, fv = vid_pair.split("=", 1)
+            videos[fk.strip()] = fv.strip()
         try:
             sub_res = prepare_and_submit_native_create(
                 client,
@@ -1291,6 +1303,7 @@ def _cmd_create(client: StudioClient, args: argparse.Namespace) -> Any:
                 source=args.source,
                 values=values,
                 images=images or None,
+                videos=videos or None,
                 batch_count=args.batch,
                 randomize_seed=bool(args.randomize_seed),
                 account_id=args.account_id,
@@ -1321,7 +1334,7 @@ def _cmd_create(client: StudioClient, args: argparse.Namespace) -> Any:
                     extra={"prompt_ids": prompt_ids, **{k: v for k, v in sub_res.items() if k != "prompt_ids"}},
                 )
             raise
-        payload = {**waited, **{k: v for k, v in sub_res.items() if k in {"uploaded_images", "prep"}}}
+        payload = {**waited, **{k: v for k, v in sub_res.items() if k in {"uploaded_images", "uploaded_videos", "prep"}}}
         failed = isinstance(waited, dict) and str(waited.get("status") or "").lower() == "error"
         return _ExitResult(payload, exit_code=1 if failed else 0)
     raise StudioClientError("未知的 create 子命令")
@@ -1735,12 +1748,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_nwpref_g.add_argument("--account-id")
     p_nwpref_p = nwpref_sub.add_parser("patch", help="Patch workflow preferences with a JSON object or file")
     p_nwpref_p.add_argument("--json", required=True, help="JSON string or local JSON file path")
+    p_nwpref_p.add_argument("--account-id")
     p_nwdel = nw_sub.add_parser("delete", help="Delete an online warmup API workflow")
     p_nwdel.add_argument("path")
     p_nwdel.add_argument("--source", choices=["warmup"], default="warmup")
-    p_nwact = nw_sub.add_parser("action", help="Apply offline workspace workflow actions (trash, restore, delete)")
-    p_nwact.add_argument("action", choices=["trash", "restore", "delete"])
-    p_nwact.add_argument("--item", dest="items", action="append", required=True, help="Workflow reference (e.g. comfy:demo.json or warmup:demo.json; repeatable)")
+    p_nwact = nw_sub.add_parser("action", help="Apply offline workspace workflow actions (archive, restore, trash)")
+    p_nwact.add_argument("action", choices=["archive", "restore", "trash"])
+    p_nwact.add_argument("--item", dest="items", action="append", required=True, help="Workflow reference (e.g. comfy:demo.json, archived:demo.json, or warmup:demo.json; repeatable)")
     p_nwact.add_argument("--overwrite", action="store_true")
     p_nwact.add_argument("--account-id")
 
@@ -1776,8 +1790,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_nws_ov.add_argument("--keep-history", type=int, default=None)
     p_nws_ov.add_argument("--account-id")
     p_nws_ov.add_argument("--full", action="store_true")
-    p_nws_pl = nws_sub.add_parser("plugins", help="Apply offline workspace plugin action (trash, restore, delete)")
-    p_nws_pl.add_argument("action")
+    p_nws_pl = nws_sub.add_parser("plugins", help="Apply offline workspace plugin action (disable, enable, remove, purge_disabled)")
+    p_nws_pl.add_argument("action", choices=["disable", "enable", "remove", "purge_disabled"])
     p_nws_pl.add_argument("paths", nargs="+")
     p_nws_pl.add_argument("--force-in-use", action="store_true")
     p_nws_pl.add_argument("--account-id")
@@ -1895,12 +1909,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_cru = cr_sub.add_parser("upload-image", help="Upload a reference/mask image (local file or Studio/native asset ID) to live Native ComfyUI")
     p_cru.add_argument("--file", help="Local image file path")
     p_cru.add_argument("--asset-id", help="Studio asset ID or native:<file_id>")
-    p_crr = cr_sub.add_parser("run", help="Submit a Native Quick-Create form job (with optional image upload & model prep) and wait for outputs")
+    p_crv = cr_sub.add_parser("upload-video", help="Upload a source video (local file or Studio/native asset ID) to live Native ComfyUI")
+    p_crv.add_argument("--file", help="Local video file path")
+    p_crv.add_argument("--asset-id", help="Studio asset ID or native:<file_id>")
+    p_crr = cr_sub.add_parser("run", help="Submit a Native Quick-Create form job (with optional image/video upload & model prep) and wait for outputs")
     p_crr.add_argument("path", help="Saved workflow relative path (e.g. demo.json)")
     p_crr.add_argument("--source", choices=["comfy", "warmup"], default="comfy")
     p_crr.add_argument("--set", dest="overrides", action="append", help="Form field override key=value (repeatable; JSON-parsed for numbers/bools/objects)")
     p_crr.add_argument("--values-json", help="JSON object string or local JSON file of form field values")
     p_crr.add_argument("--image", dest="images", action="append", help="Upload & bind image field: field_key=local_path_or_asset_id (repeatable)")
+    p_crr.add_argument("--video", dest="videos", action="append", help="Upload & bind video field: field_key=local_path_or_asset_id (repeatable)")
     p_crr.add_argument("--batch", type=int, default=1, help="Batch count (1-20, default: 1)")
     p_crr.add_argument("--randomize-seed", action="store_true")
     p_crr.add_argument("--account-id")
