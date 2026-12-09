@@ -72,21 +72,27 @@ export function NativeWorkflowApiBindPanel({
   const scopeTouchedRef = useRef(false);
   const [historySearch, setHistorySearch] = useState('');
   const [debouncedHistorySearch, setDebouncedHistorySearch] = useState('');
-  const [ownOutputs, setOwnOutputs] = useState<{ items: NativeOutputAsset[]; total: number; hasMore: boolean }>({
+  const [ownOutputs, setOwnOutputs] = useState<{ items: NativeOutputAsset[]; rawCount: number; total: number; hasMore: boolean }>({
     items: [],
+    rawCount: 0,
     total: 0,
     hasMore: false,
   });
-  const [allOutputs, setAllOutputs] = useState<{ items: NativeOutputAsset[]; total: number; hasMore: boolean }>({
+  const [allOutputs, setAllOutputs] = useState<{ items: NativeOutputAsset[]; rawCount: number; total: number; hasMore: boolean }>({
     items: [],
+    rawCount: 0,
     total: 0,
     hasMore: false,
   });
-  const [searchOutputs, setSearchOutputs] = useState<{ items: NativeOutputAsset[]; total: number; hasMore: boolean }>({
+  const [searchOutputs, setSearchOutputs] = useState<{ items: NativeOutputAsset[]; rawCount: number; total: number; hasMore: boolean }>({
     items: [],
+    rawCount: 0,
     total: 0,
     hasMore: false,
   });
+  const mountedRef = useRef(true);
+  const extractSeqRef = useRef(0);
+  const loadMoreSeqRef = useRef(0);
   const [loadingHistory, setLoadingHistory] = useState(true);
   const [searchingHistory, setSearchingHistory] = useState(false);
   const [loadingMoreHistory, setLoadingMoreHistory] = useState(false);
@@ -121,9 +127,21 @@ export function NativeWorkflowApiBindPanel({
   const canWriteDriveOrOnline = onlineAvailable || offlineWritable;
   const HISTORY_PAGE_SIZE = 36;
 
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      extractSeqRef.current += 1;
+      loadMoreSeqRef.current += 1;
+    };
+  }, []);
+
   // Reset transient selection when switching workflow in drawer
   useEffect(() => {
+    extractSeqRef.current += 1;
+    loadMoreSeqRef.current += 1;
     setSelectedAsset(null);
+    setExtractingAssetId('');
     setExtractedHistoryApi(null);
     setHistoryExtractError('');
     setParsedApi(null);
@@ -134,7 +152,7 @@ export function NativeWorkflowApiBindPanel({
     setSetCoverIfEmpty(!workflow.cover_asset_id);
     sourceTabTouchedRef.current = false;
     scopeTouchedRef.current = false;
-  }, [workflow.id, workflow.cover_asset_id]);
+  }, [workflow.id]);
 
   useEffect(() => {
     const timer = window.setTimeout(() => setDebouncedHistorySearch(historySearch.trim()), 200);
@@ -157,17 +175,19 @@ export function NativeWorkflowApiBindPanel({
     ])
       .then(([ownPage, allPage]) => {
         if (!alive) return;
-        const ownPngs = (ownPage?.items || []).filter(isPngAsset);
-        const allPngs = (allPage?.items || []).filter(isPngAsset);
+        const ownRaw = ownPage?.items || [];
+        const allRaw = allPage?.items || [];
+        const ownPngs = ownRaw.filter(isPngAsset);
+        const allPngs = allRaw.filter(isPngAsset);
         const ownTotal = typeof ownPage?.total === 'number' ? ownPage.total : ownPngs.length;
         const allTotal = typeof allPage?.total === 'number' ? allPage.total : allPngs.length;
-        setOwnOutputs({ items: ownPngs, total: ownTotal, hasMore: Boolean(ownPage?.has_more) });
-        setAllOutputs({ items: allPngs, total: allTotal, hasMore: Boolean(allPage?.has_more) });
+        setOwnOutputs({ items: ownPngs, rawCount: ownRaw.length, total: ownTotal, hasMore: Boolean(ownPage?.has_more) });
+        setAllOutputs({ items: allPngs, rawCount: allRaw.length, total: allTotal, hasMore: Boolean(allPage?.has_more) });
         if (!scopeTouchedRef.current) {
-          setHistoryScope(ownPngs.length > 0 ? 'own' : 'all');
+          setHistoryScope(ownPngs.length > 0 || ownPage?.has_more ? 'own' : 'all');
         }
         if (!sourceTabTouchedRef.current) {
-          setSourceTab(ownPngs.length > 0 || allPngs.length > 0 ? 'history' : 'upload');
+          setSourceTab(ownPngs.length > 0 || allPngs.length > 0 || Boolean(ownPage?.has_more || allPage?.has_more) ? 'history' : 'upload');
         }
       })
       .finally(() => {
@@ -199,15 +219,17 @@ export function NativeWorkflowApiBindPanel({
     )
       .then((page) => {
         if (!alive) return;
-        const pngs = (page.items || []).filter(isPngAsset);
+        const rawItems = page.items || [];
+        const pngs = rawItems.filter(isPngAsset);
         setSearchOutputs({
           items: pngs,
+          rawCount: rawItems.length,
           total: typeof page.total === 'number' ? page.total : pngs.length,
           hasMore: Boolean(page.has_more),
         });
       })
       .catch(() => {
-        if (alive) setSearchOutputs({ items: [], total: 0, hasMore: false });
+        if (alive) setSearchOutputs({ items: [], rawCount: 0, total: 0, hasMore: false });
       })
       .finally(() => {
         if (alive) setSearchingHistory(false);
@@ -225,20 +247,33 @@ export function NativeWorkflowApiBindPanel({
       : allOutputs;
 
   const historyItems = activeHistoryState.items;
+  const activeHistoryRawCount = activeHistoryState.rawCount;
   const activeHistoryHasMore = activeHistoryState.hasMore;
+
+  useEffect(() => {
+    loadMoreSeqRef.current += 1;
+    setLoadingMoreHistory(false);
+  }, [historyScope, debouncedHistorySearch, currentWfKey]);
 
   async function handleLoadMoreHistory() {
     if (loadingMoreHistory || !activeHistoryHasMore) return;
+    const seq = ++loadMoreSeqRef.current;
+    const reqScope = historyScope;
+    const reqSearch = debouncedHistorySearch;
+    const reqWfKey = currentWfKey;
     setLoadingMoreHistory(true);
     try {
       const page = await getNativeOutputs({
         mediaType: 'image',
-        workflowKey: historyScope === 'own' ? currentWfKey : '',
-        q: debouncedHistorySearch,
+        workflowKey: reqScope === 'own' ? reqWfKey : '',
+        q: reqSearch,
         limit: HISTORY_PAGE_SIZE,
-        offset: historyItems.length,
+        offset: activeHistoryRawCount,
       });
-      const nextItems = (page.items || []).filter(isPngAsset);
+      if (!mountedRef.current || seq !== loadMoreSeqRef.current) return;
+      const rawBatch = page.items || [];
+      const nextItems = rawBatch.filter(isPngAsset);
+      const nextHasMore = Boolean(page.has_more) && rawBatch.length > 0;
       const mergeUnique = (prev: NativeOutputAsset[], incoming: NativeOutputAsset[]) => {
         const seen = new Set(prev.map((a) => a.id));
         const merged = [...prev];
@@ -250,34 +285,40 @@ export function NativeWorkflowApiBindPanel({
         }
         return merged;
       };
-      if (debouncedHistorySearch) {
+      if (reqSearch) {
         setSearchOutputs((prev) => ({
           items: mergeUnique(prev.items, nextItems),
+          rawCount: prev.rawCount + rawBatch.length,
           total: typeof page.total === 'number' ? page.total : prev.total,
-          hasMore: Boolean(page.has_more),
+          hasMore: nextHasMore,
         }));
-      } else if (historyScope === 'own') {
+      } else if (reqScope === 'own') {
         setOwnOutputs((prev) => ({
           items: mergeUnique(prev.items, nextItems),
+          rawCount: prev.rawCount + rawBatch.length,
           total: typeof page.total === 'number' ? page.total : prev.total,
-          hasMore: Boolean(page.has_more),
+          hasMore: nextHasMore,
         }));
       } else {
         setAllOutputs((prev) => ({
           items: mergeUnique(prev.items, nextItems),
+          rawCount: prev.rawCount + rawBatch.length,
           total: typeof page.total === 'number' ? page.total : prev.total,
-          hasMore: Boolean(page.has_more),
+          hasMore: nextHasMore,
         }));
       }
     } catch {
       // Ignore transient pagination error; user can retry.
     } finally {
-      setLoadingMoreHistory(false);
+      if (mountedRef.current && seq === loadMoreSeqRef.current) {
+        setLoadingMoreHistory(false);
+      }
     }
   }
 
   async function handlePickHistoryAsset(asset: NativeOutputAsset) {
     if (extractingAssetId === asset.id) return;
+    const seq = ++extractSeqRef.current;
     setSelectedAsset(asset);
     setExtractedHistoryApi(null);
     setHistoryExtractError('');
@@ -285,6 +326,7 @@ export function NativeWorkflowApiBindPanel({
     setExtractingAssetId(asset.id);
     try {
       const res = await getNativeOutputWorkflow(asset.id);
+      if (!mountedRef.current || seq !== extractSeqRef.current) return;
       if (!res.has_api_graph || !res.api_graph || !isApiPromptGraph(res.api_graph)) {
         setHistoryExtractError('该 PNG 图片中未包含可执行的 ComfyUI API Prompt 元数据，请换一张 ComfyUI 原图试试。');
         return;
@@ -309,9 +351,12 @@ export function NativeWorkflowApiBindPanel({
         models: modelList,
       });
     } catch (cause) {
+      if (!mountedRef.current || seq !== extractSeqRef.current) return;
       setHistoryExtractError(apiMessage(cause));
     } finally {
-      setExtractingAssetId('');
+      if (mountedRef.current && seq === extractSeqRef.current) {
+        setExtractingAssetId('');
+      }
     }
   }
 
@@ -664,7 +709,7 @@ export function NativeWorkflowApiBindPanel({
             <p className="muted small" style={{ margin: 0 }}>
               <Loader2 size={13} className={styles.spin} aria-hidden /> 正在读取 Drive 历史出图…
             </p>
-          ) : allOutputs.items.length === 0 && ownOutputs.items.length === 0 ? (
+          ) : allOutputs.items.length === 0 && ownOutputs.items.length === 0 && !allOutputs.hasMore && !ownOutputs.hasMore ? (
             <div className="status">
               原生作品库中暂无 PNG 历史出图；请切换到「上传 / 粘贴 API 或 PNG」，或先在原生 ComfyUI 中生成一张 PNG 图。
             </div>
@@ -742,11 +787,31 @@ export function NativeWorkflowApiBindPanel({
                   )}
                 </div>
               ) : (
-                <p className="muted small" style={{ margin: 0 }}>
-                  {historyScope === 'own' && !debouncedHistorySearch
-                    ? '暂未发现归属到本工作流的历史 PNG，可切换右上角「全部」查找，或先在工作流页「更多 → 补全封面」扫描历史归属。'
-                    : '没有匹配的 PNG 历史图片。'}
-                </p>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                  <p className="muted small" style={{ margin: 0 }}>
+                    {activeHistoryHasMore
+                      ? '当前页未命中 PNG 图片，可继续向后加载更多历史出图。'
+                      : historyScope === 'own' && !debouncedHistorySearch
+                        ? '暂未发现归属到本工作流的历史 PNG，可切换右上角「全部」查找，或先在工作流页「更多 → 补全封面」扫描历史归属。'
+                        : '没有匹配的 PNG 历史图片。'}
+                  </p>
+                  {activeHistoryHasMore && (
+                    <div className={orgStyles.coverLoadMoreRow}>
+                      <button
+                        type="button"
+                        className="button secondary small"
+                        disabled={loadingMoreHistory}
+                        onClick={() => void handleLoadMoreHistory()}
+                      >
+                        {loadingMoreHistory ? (
+                          <><Loader2 size={13} className={styles.spin} aria-hidden />加载中…</>
+                        ) : (
+                          '继续向后扫描 PNG'
+                        )}
+                      </button>
+                    </div>
+                  )}
+                </div>
               )}
 
               {/* Selected asset extraction preview */}

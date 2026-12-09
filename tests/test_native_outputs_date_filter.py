@@ -10,8 +10,8 @@ from app.gpu import native_outputs
 from app.gpu.repository import Repository
 
 from tests.test_native_outputs_incremental_sync import (
-    _ChangesAwareMockDrive,
     _base_tree,
+    _ChangesAwareMockDrive,
     _make_drive,
 )
 

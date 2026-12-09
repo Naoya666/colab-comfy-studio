@@ -775,6 +775,7 @@ def fetch_png_metadata_chunks_via_range(
     *,
     file_size: int = 0,
     token: str | None = None,
+    require_workflow: bool = False,
 ) -> dict[str, str]:
     """Read ComfyUI/Studio PNG metadata chunks from Google Drive via minimal HTTP Range requests.
 
@@ -819,22 +820,35 @@ def fetch_png_metadata_chunks_via_range(
     sniffer.feed(raw_head)
     if sniffer.invalid:
         return {}
-    # Only skip Range expansion if no text chunk was truncated AND we either have attribution chunks
-    # after all pre-IDAT text chunks (saw_idat) or already captured Layer 1 studio_meta.
+
+    def _has_target_chunks() -> bool:
+        if require_workflow:
+            return "prompt" in sniffer.chunks or "workflow" in sniffer.chunks
+        return sniffer.has_attribution_chunks
+
+    # Only skip Range expansion if no text chunk was truncated AND we either have target chunks
+    # after all pre-IDAT text chunks (saw_idat) or (for attribution-only reads) captured Layer 1 studio_meta.
     if (
         resp.status_code == 200
         or sniffer.done
         or (
-            sniffer.has_attribution_chunks
+            _has_target_chunks()
             and not sniffer.in_text_chunk
-            and (sniffer.saw_idat or "studio_meta" in sniffer.chunks)
+            and (sniffer.saw_idat or (not require_workflow and "studio_meta" in sniffer.chunks))
         )
     ):
         return sniffer.chunks
 
-    # If a large workflow tEXt/iTXt chunk started in the first 256 KB and was truncated, expand once.
+    # If a large workflow tEXt/iTXt chunk started in the first 256 KB and was truncated,
+    # or (for workflow extraction) pre-IDAT non-text chunks pushed prompt/workflow past 256 KB, expand once.
+    expand_target: int | None = None
     if sniffer.in_text_chunk and sniffer.pending_text_end is not None:
-        target_end = min(sniffer.pending_text_end + 4096, _RANGE_EXPAND_MAX_BYTES)
+        expand_target = min(sniffer.pending_text_end + 4096, _RANGE_EXPAND_MAX_BYTES)
+    elif require_workflow and not sniffer.saw_idat and not _has_target_chunks():
+        expand_target = _RANGE_EXPAND_MAX_BYTES
+
+    if expand_target is not None:
+        target_end = expand_target
         if file_size > 0:
             target_end = min(target_end, file_size)
         if target_end > len(raw_head):
@@ -847,11 +861,11 @@ def fetch_png_metadata_chunks_via_range(
                 sniffer.feed(resp2.content)
             elif resp2.status_code == 200 and resp2.content:
                 return extract_png_text_chunks(resp2.content)
-        if sniffer.has_attribution_chunks or sniffer.done:
+        if _has_target_chunks() or sniffer.done:
             return sniffer.chunks
 
     # Fallback: some custom save nodes write tEXt/iTXt chunks after IDAT (near EOF).
-    if sniffer.saw_idat and not sniffer.has_attribution_chunks and file_size > _RANGE_HEAD_BYTES:
+    if sniffer.saw_idat and not _has_target_chunks() and file_size > _RANGE_HEAD_BYTES:
         tail_start = max(_RANGE_HEAD_BYTES, file_size - _RANGE_TAIL_BYTES)
         resp_tail = storage.client.get(
             url,

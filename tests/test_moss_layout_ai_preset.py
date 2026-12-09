@@ -228,3 +228,28 @@ def test_moss_layout_dry_run_and_e2e_generation(moss_llm_env, monkeypatch):
     assert len(out_obj["items"]) == 4
     assert out_obj["items"][1]["text"] == "破晓"
     assert out_obj["items"][0]["bbox"] == [32, 48, 400, 600]
+
+
+def test_build_moss_layout_context_handles_non_finite_and_bool_values():
+    """Malformed inf/nan/bool values in params_snapshot or current_prompt must not raise OverflowError."""
+    from app.llm_workflow_context import build_moss_layout_context
+
+    ctx = build_moss_layout_context(
+        params_snapshot={
+            "width": "1e309",
+            "height": True,
+            "moss_layout_draft": {
+                "width": "inf",
+                "height": "nan",
+                "items": [
+                    {"label": "character", "bbox": ["inf", 0, 100, 100], "caption": "bad"},
+                    {"label": "object", "bbox": [True, 0, 100, 100], "caption": "bool"},
+                    {"label": "text", "bbox": [10, 20, 300, 120], "text": "OK", "caption": "good"},
+                ],
+            },
+        },
+    )
+    assert "Canvas size: 832 × 1248 px" in ctx
+    assert "#3 [text] bbox=[10, 20, 300, 120]" in ctx
+    assert "bad" not in ctx
+    assert "bool" not in ctx

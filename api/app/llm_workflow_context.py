@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 from typing import Any
 
@@ -274,13 +275,32 @@ def compute_effective_slots(
 
 
 def _snap16(val: Any, fallback: int) -> int:
+    if isinstance(val, bool):
+        return fallback
     try:
         num = float(val)
-        if not (num > 0):
+        if not math.isfinite(num) or not (num > 0):
             return fallback
         return max(256, int(round(num / 16.0)) * 16)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return fallback
+
+
+def _parse_finite_bbox4(raw_bbox: Any) -> list[int] | None:
+    if not isinstance(raw_bbox, list) or len(raw_bbox) != 4:
+        return None
+    nums: list[int] = []
+    for v in raw_bbox:
+        if isinstance(v, bool):
+            return None
+        try:
+            f = float(v)
+            if not math.isfinite(f):
+                return None
+            nums.append(int(round(f)))
+        except (TypeError, ValueError, OverflowError):
+            return None
+    return nums
 
 
 def _describe_box_region(bbox: list[int], width: int, height: int) -> str:
@@ -327,13 +347,10 @@ def build_moss_layout_context(
             for idx, item in enumerate(raw_items[:24], start=1):
                 if not isinstance(item, dict):
                     continue
-                raw_bbox = item.get("bbox")
-                if not isinstance(raw_bbox, list) or len(raw_bbox) != 4:
+                parsed_bbox = _parse_finite_bbox4(item.get("bbox"))
+                if parsed_bbox is None:
                     continue
-                try:
-                    x1, y1, x2, y2 = [int(round(float(v))) for v in raw_bbox]
-                except (TypeError, ValueError):
-                    continue
+                x1, y1, x2, y2 = parsed_bbox
                 items_xyxy.append(
                     {
                         "index": idx,
@@ -369,12 +386,8 @@ def build_moss_layout_context(
             for idx, item in enumerate(parsed["items"][:24], start=1):
                 if not isinstance(item, dict):
                     continue
-                raw_bbox = item.get("bbox")
-                if not isinstance(raw_bbox, list) or len(raw_bbox) != 4:
-                    continue
-                try:
-                    nums = [int(round(float(v))) for v in raw_bbox]
-                except (TypeError, ValueError):
+                nums = _parse_finite_bbox4(item.get("bbox"))
+                if nums is None:
                     continue
                 if coord_space == "abs_centralized" and bbox_fmt == "yxyx":
                     cy1, cx1, cy2, cx2 = nums

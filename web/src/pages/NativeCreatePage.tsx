@@ -284,19 +284,29 @@ export function NativeCreatePage({
   const [uploadingFieldKey, setUploadingFieldKey] = useState('');
   const [uploadedThumbs, setUploadedThumbs] = useState<Record<string, string>>({});
   const uploadedThumbsRef = useRef<Record<string, string>>({});
+  const alphaBaseThumbsRef = useRef<Record<string, string>>({});
   const mountedRef = useRef(true);
+  const overviewSeqRef = useRef(0);
   const schemaSeqRef = useRef(0);
   const schemaAbortRef = useRef<AbortController | null>(null);
-  const pendingReuseRef = useRef<{ source: 'comfy' | 'warmup'; path: string; values: Record<string, unknown> } | null>(null);
+  const pendingReuseRef = useRef<{ source?: 'comfy' | 'warmup'; path?: string; values: Record<string, unknown> } | null>(null);
   const [nativeGalleryAssets, setNativeGalleryAssets] = useState<GalleryAsset[]>([]);
   const nativeGalleryLoadedRef = useRef(false);
 
   const revokeAllThumbs = useCallback(() => {
-    const prev = uploadedThumbsRef.current;
-    Object.values(prev).forEach((url) => {
-      if (url.startsWith('blob:')) URL.revokeObjectURL(url);
-    });
+    const seen = new Set<string>();
+    const collect = (map: Record<string, string>) => {
+      Object.values(map).forEach((url) => {
+        if (url.startsWith('blob:') && !seen.has(url)) {
+          seen.add(url);
+          URL.revokeObjectURL(url);
+        }
+      });
+    };
+    collect(uploadedThumbsRef.current);
+    collect(alphaBaseThumbsRef.current);
     uploadedThumbsRef.current = {};
+    alphaBaseThumbsRef.current = {};
   }, []);
 
   useEffect(() => {
@@ -430,6 +440,14 @@ export function NativeCreatePage({
     if (req.width && req.width >= 256) patchValues.width = snap16(req.width);
     if (req.height && req.height >= 256) patchValues.height = snap16(req.height);
 
+    const schemaReadyForSelected = Boolean(
+      schema
+      && !loadingSchema
+      && selectedRef
+      && schema.source === selectedRef.source
+      && schema.path === selectedRef.path,
+    );
+
     if (targetRef && (selectedRef?.source !== targetRef.source || selectedRef?.path !== targetRef.path)) {
       if (Object.keys(patchValues).length > 0) {
         pendingReuseRef.current = {
@@ -440,6 +458,13 @@ export function NativeCreatePage({
       }
       setSelectedRef(targetRef);
     } else if (Object.keys(patchValues).length > 0) {
+      if (!schemaReadyForSelected) {
+        pendingReuseRef.current = {
+          source: (targetRef || selectedRef)?.source,
+          path: (targetRef || selectedRef)?.path,
+          values: patchValues,
+        };
+      }
       setFormValues((prev) => ({ ...prev, ...patchValues }));
     }
 
@@ -469,10 +494,11 @@ export function NativeCreatePage({
       overrideHeight: req.height ? snap16(req.height) : undefined,
     });
     onConsumeMossLayoutLaunch?.();
-  }, [mossLayoutLaunch, selectedRef, onConsumeMossLayoutLaunch]);
+  }, [mossLayoutLaunch, selectedRef, schema, loadingSchema, onConsumeMossLayoutLaunch]);
 
   // Load workspace overview (instant local cache + SWR background sync)
   const loadOverview = useCallback(async (forceRefresh = false, silentFollowUp = false) => {
+    const seq = ++overviewSeqRef.current;
     if (overviewSwrTimer.current != null) {
       window.clearTimeout(overviewSwrTimer.current);
       overviewSwrTimer.current = null;
@@ -482,23 +508,29 @@ export function NativeCreatePage({
     }
     try {
       const data = await getNativeWorkspaceOverview(forceRefresh);
+      if (!mountedRef.current || seq !== overviewSeqRef.current) return;
       setOverview(data);
       if (data.cache_refreshing && !forceRefresh && !silentFollowUp) {
         overviewSwrTimer.current = window.setTimeout(() => {
           overviewSwrTimer.current = null;
-          void loadOverview(false, true);
+          if (mountedRef.current) {
+            void loadOverview(false, true);
+          }
         }, 1800);
       }
     } catch {
       /* handled softly */
     } finally {
-      setLoadingOverview(false);
+      if (mountedRef.current && seq === overviewSeqRef.current) {
+        setLoadingOverview(false);
+      }
     }
   }, []);
 
   useEffect(() => {
     void loadOverview(false);
     return () => {
+      overviewSeqRef.current += 1;
       if (overviewSwrTimer.current != null) {
         window.clearTimeout(overviewSwrTimer.current);
         overviewSwrTimer.current = null;
@@ -572,7 +604,11 @@ export function NativeCreatePage({
         defaults[f.key] = f.default;
       }
       const pendingReuse = pendingReuseRef.current;
-      if (pendingReuse && pendingReuse.source === ref.source && pendingReuse.path === ref.path) {
+      if (
+        pendingReuse
+        && (!pendingReuse.source || pendingReuse.source === ref.source)
+        && (!pendingReuse.path || pendingReuse.path === ref.path)
+      ) {
         pendingReuseRef.current = null;
         Object.assign(defaults, pendingReuse.values);
       }
@@ -1101,20 +1137,47 @@ export function NativeCreatePage({
 
   // Image uploads & clipboard paste
   const handleUploadImageFile = useCallback(
-    async (fieldKey: string, file: File) => {
+    async (
+      fieldKey: string,
+      file: File,
+      options?: { rethrow?: boolean; preserveAlphaBase?: boolean },
+    ) => {
       if (!nativeOnlineReady) {
-        onToast('请先启动原生 ComfyUI 实例后再上传参考图', 'warning');
+        const msg = '请先启动原生 ComfyUI 实例后再上传参考图';
+        onToast(msg, 'warning');
+        if (options?.rethrow) throw new Error(msg);
         return;
       }
+      const seqAtStart = schemaSeqRef.current;
       setUploadingFieldKey(fieldKey);
       try {
         const res = await uploadNativeCreateImageFile(file);
+        if (!mountedRef.current || schemaSeqRef.current !== seqAtStart) {
+          return;
+        }
         const val = res.subfolder ? `${res.subfolder}/${res.name}` : res.name;
         setFormValues((prev) => ({ ...prev, [fieldKey]: val }));
         const nextBlobUrl = URL.createObjectURL(file);
         setUploadedThumbs((prev) => {
           const oldUrl = prev[fieldKey];
-          if (oldUrl && oldUrl.startsWith('blob:')) URL.revokeObjectURL(oldUrl);
+          if (options?.preserveAlphaBase) {
+            if (!alphaBaseThumbsRef.current[fieldKey] && oldUrl) {
+              alphaBaseThumbsRef.current[fieldKey] = oldUrl;
+            } else if (
+              oldUrl
+              && oldUrl.startsWith('blob:')
+              && oldUrl !== alphaBaseThumbsRef.current[fieldKey]
+            ) {
+              URL.revokeObjectURL(oldUrl);
+            }
+          } else {
+            const oldBase = alphaBaseThumbsRef.current[fieldKey];
+            if (oldBase && oldBase.startsWith('blob:') && oldBase !== oldUrl) {
+              URL.revokeObjectURL(oldBase);
+            }
+            delete alphaBaseThumbsRef.current[fieldKey];
+            if (oldUrl && oldUrl.startsWith('blob:')) URL.revokeObjectURL(oldUrl);
+          }
           const next = { ...prev, [fieldKey]: nextBlobUrl };
           uploadedThumbsRef.current = next;
           return next;
@@ -1122,8 +1185,11 @@ export function NativeCreatePage({
         onToast(`已上传参考图：${res.name}`, 'success');
       } catch (cause) {
         onToast(apiMessage(cause), 'error');
+        if (options?.rethrow) throw cause;
       } finally {
-        setUploadingFieldKey('');
+        if (mountedRef.current && schemaSeqRef.current === seqAtStart) {
+          setUploadingFieldKey('');
+        }
       }
     },
     [nativeOnlineReady, onToast],
@@ -1135,19 +1201,27 @@ export function NativeCreatePage({
         onToast('请先启动原生 ComfyUI 实例后再使用参考图', 'warning');
         return;
       }
+      const seqAtStart = schemaSeqRef.current;
       setUploadingFieldKey(fieldKey);
       try {
         const bytes = await fetchNativeOutputBytes(asset.content_url);
+        if (!mountedRef.current || schemaSeqRef.current !== seqAtStart) return;
         const copy = new Uint8Array(bytes.byteLength);
         copy.set(bytes);
         const file = new File([copy.buffer], asset.filename || 'reference.png', {
           type: asset.mime || 'image/png',
         });
         const res = await uploadNativeCreateImageFile(file);
+        if (!mountedRef.current || schemaSeqRef.current !== seqAtStart) return;
         const val = res.subfolder ? `${res.subfolder}/${res.name}` : res.name;
         setFormValues((prev) => ({ ...prev, [fieldKey]: val }));
         setUploadedThumbs((prev) => {
           const oldUrl = prev[fieldKey];
+          const oldBase = alphaBaseThumbsRef.current[fieldKey];
+          if (oldBase && oldBase.startsWith('blob:') && oldBase !== oldUrl) {
+            URL.revokeObjectURL(oldBase);
+          }
+          delete alphaBaseThumbsRef.current[fieldKey];
           if (oldUrl && oldUrl.startsWith('blob:')) URL.revokeObjectURL(oldUrl);
           const next = { ...prev, [fieldKey]: asset.thumbnail_url || asset.content_url };
           uploadedThumbsRef.current = next;
@@ -1155,9 +1229,11 @@ export function NativeCreatePage({
         });
         onToast(`已载入参考图：${res.name}`, 'success');
       } catch (cause) {
-        onToast(apiMessage(cause), 'error');
+        if (mountedRef.current) onToast(apiMessage(cause), 'error');
       } finally {
-        setUploadingFieldKey('');
+        if (mountedRef.current && schemaSeqRef.current === seqAtStart) {
+          setUploadingFieldKey('');
+        }
       }
     },
     [nativeOnlineReady, onToast],
@@ -2140,13 +2216,34 @@ export function NativeCreatePage({
                 nativeOnlineReady={nativeOnlineReady}
                 onUploadFile={(key, file) => void handleUploadImageFile(key, file)}
                 onPickNativeOutput={(key, asset) => void handlePickNativeOutput(key, asset)}
-                onOpenMaskEditor={(req) => setMaskEditorReq(req)}
+                onOpenMaskEditor={(req) => {
+                  if (req.exportMode === 'alpha') {
+                    const origBase = alphaBaseThumbsRef.current[req.fieldKey];
+                    if (origBase) {
+                      setMaskEditorReq({
+                        ...req,
+                        baseImageUrl: origBase,
+                        existingMaskUrl: uploadedThumbsRef.current[req.fieldKey] || req.existingMaskUrl,
+                      });
+                      return;
+                    }
+                  }
+                  setMaskEditorReq(req);
+                }}
                 onClearField={(key) => {
                   const def = imageFields.find((f) => f.key === key)?.default ?? '';
                   setFormValues((prev) => ({ ...prev, [key]: def }));
                   setUploadedThumbs((prev) => {
+                    const oldUrl = prev[key];
+                    const oldBase = alphaBaseThumbsRef.current[key];
+                    if (oldBase && oldBase.startsWith('blob:') && oldBase !== oldUrl) {
+                      URL.revokeObjectURL(oldBase);
+                    }
+                    delete alphaBaseThumbsRef.current[key];
+                    if (oldUrl && oldUrl.startsWith('blob:')) URL.revokeObjectURL(oldUrl);
                     const next = { ...prev };
                     delete next[key];
+                    uploadedThumbsRef.current = next;
                     return next;
                   });
                 }}
@@ -2608,7 +2705,10 @@ export function NativeCreatePage({
           exportMode={maskEditorReq.exportMode}
           onClose={() => setMaskEditorReq(null)}
           onSave={async (file) => {
-            await handleUploadImageFile(maskEditorReq.fieldKey, file);
+            await handleUploadImageFile(maskEditorReq.fieldKey, file, {
+              rethrow: true,
+              preserveAlphaBase: maskEditorReq.exportMode === 'alpha',
+            });
           }}
         />
       )}

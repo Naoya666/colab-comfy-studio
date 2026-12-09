@@ -51,6 +51,14 @@ type CachedGalleryState = {
 };
 
 const nativeGalleryCache = new Map<string, CachedGalleryState>();
+let cachedGalleryAccountId: string | null = null;
+
+if (typeof window !== 'undefined') {
+  window.addEventListener('gpu-auth-expired', () => {
+    nativeGalleryCache.clear();
+    cachedGalleryAccountId = null;
+  });
+}
 
 const ALL_ORIGIN_BUCKETS: NativeOutputOriginBucket[] = ['create', 'canvas', 'external', 'unknown'];
 
@@ -214,6 +222,19 @@ export function NativeGalleryPanel({
   const prevFilterSigRef = useRef(filterSignature);
   const prevPageRef = useRef(currentPage);
   const prevRefreshTokenRef = useRef(refreshToken);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      seqRef.current += 1;
+      if (syncPollTimerRef.current !== null) {
+        window.clearTimeout(syncPollTimerRef.current);
+        syncPollTimerRef.current = null;
+      }
+    };
+  }, []);
 
   const clearSyncPoll = useCallback(() => {
     if (syncPollTimerRef.current !== null) {
@@ -255,8 +276,13 @@ export function NativeGalleryPanel({
         startDate,
         endDate,
       });
-      if (seq !== seqRef.current) return;
+      if (!mountedRef.current || seq !== seqRef.current) return;
       if (data.connected) {
+        const nextAccountId = data.account_id || null;
+        if (cachedGalleryAccountId !== null && nextAccountId !== cachedGalleryAccountId) {
+          nativeGalleryCache.clear();
+        }
+        cachedGalleryAccountId = nextAccountId;
         const nextTotalPages = computeTotalPages(data.total, pageSize);
         if (targetPage > nextTotalPages) {
           onPendingViewerTurnConsumed?.();
@@ -266,6 +292,7 @@ export function NativeGalleryPanel({
         writeGalleryCache(targetCacheKey, { page: data, items: data.items });
       } else {
         nativeGalleryCache.clear();
+        cachedGalleryAccountId = null;
       }
       setPage(data);
       setBackgroundSyncing(Boolean(data.syncing));
@@ -274,6 +301,7 @@ export function NativeGalleryPanel({
       if (data.connected && data.syncing && !opts.refresh && syncPollCountRef.current < BG_SYNC_MAX_POLLS) {
         clearSyncPoll();
         syncPollTimerRef.current = window.setTimeout(() => {
+          if (!mountedRef.current || seq !== seqRef.current) return;
           syncPollCountRef.current += 1;
           void load({ page: targetPage, silent: true });
         }, BG_SYNC_POLL_MS);
@@ -281,14 +309,14 @@ export function NativeGalleryPanel({
         clearSyncPoll();
       }
     } catch (cause) {
-      if (seq === seqRef.current) {
+      if (mountedRef.current && seq === seqRef.current) {
         if (!silent) setError(apiMessage(cause));
         setBackgroundSyncing(false);
         clearSyncPoll();
         onPendingViewerTurnConsumed?.();
       }
     } finally {
-      if (seq === seqRef.current) {
+      if (mountedRef.current && seq === seqRef.current) {
         if (!silent) setLoading(false);
       }
     }
@@ -392,6 +420,7 @@ export function NativeGalleryPanel({
       filterChanged && query ? 220 : 0,
     );
     return () => {
+      seqRef.current += 1;
       window.clearTimeout(timer);
       clearSyncPoll();
     };

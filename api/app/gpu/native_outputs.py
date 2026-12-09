@@ -2147,10 +2147,13 @@ def extract_native_output_workflow(
                 storage,
                 file_id,
                 file_size=file_size,
+                require_workflow=True,
             )
+        except APIError:
+            raise
         except Exception as exc:
             log.warning("Failed Range PNG metadata read for file_id=%s: %s", file_id, exc)
-            raise APIError("DRIVE_READ_FAILED", f"读取 PNG 元数据失败：{exc}", 502) from exc
+            raise APIError("DRIVE_READ_FAILED", "读取 PNG 元数据失败，请稍后重试", 502) from exc
 
         if chunks:
             try:

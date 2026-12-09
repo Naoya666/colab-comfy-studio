@@ -233,8 +233,11 @@ export default function App() {
 
   // Sync route state to URL hash & listen to browser back/forward
   const activeGalleryAssetId = tab === '作品' ? (gs.nativeViewer?.id || pendingGalleryAssetId) : '';
+  const isTurningGalleryPage = Boolean(pendingNativePageTurn);
   useEffect(() => {
     if (typeof window === 'undefined') return;
+    // Avoid pushing a mismatched intermediate #/gallery?page=N+1&asset=<pageN_id> hash while a cross-page viewer turn is loading.
+    if (tab === '作品' && isTurningGalleryPage) return;
     const nextHash = formatHashRoute({
       tab,
       assetsSubTab,
@@ -249,7 +252,7 @@ export default function App() {
     if (window.location.hash !== nextHash) {
       window.history.pushState(null, '', nextHash);
     }
-  }, [tab, assetsSubTab, computeSubTab, settingsSection, detailId, activeGalleryAssetId, galleryPage]);
+  }, [tab, assetsSubTab, computeSubTab, settingsSection, detailId, activeGalleryAssetId, galleryPage, isTurningGalleryPage]);
 
   useEffect(() => {
     if (typeof window === 'undefined') return;

@@ -1,6 +1,6 @@
 # 内置原生预设工作流说明
 
-v2 移除了旧版「托管草稿 → 审核 → 冒烟 → 发布」五步工作流封装，改为内置 **11 套原生 ComfyUI 预设工作流**（**核心精选 8 套 + 进阶拓展 3 套**，定义于 [native_presets.py](../api/app/gpu/native_presets.py)）。
+v2 移除了旧版「托管草稿 → 审核 → 冒烟 → 发布」五步工作流封装，改为内置 **13 套原生 ComfyUI 预设工作流**（**核心精选 8 套 + 进阶拓展 5 套**，定义于 [native_presets.py](../api/app/gpu/native_presets.py)）。
 
 所有内置预设具备以下特点：
 - **零自定义节点**：100% 使用 ComfyUI v0.46+ 官方核心节点，无需安装任何第三方插件即可运行；
@@ -23,13 +23,15 @@ v2 移除了旧版「托管草稿 → 审核 → 冒烟 → 发布」五步工�
 | `upscale-fast` | **极速像素超分（写实 / 二次元）** | 超分 | `T4` | 内置 4 款公开 `.safetensors` 超分模型（`4x-UltraSharp` / `RealESRGAN_x4plus` / `4xNomos8kSC` / 二次元专用 `4x-AnimeSharp`），支持倍率与最长边控制 |
 | `seedvr2-upscale` | **SeedVR2 扩散超分修复（免提示词）** | 超分 | `T4 (3B) / L4 (7B)` | 基于 ComfyUI v0.46 原生 SeedVR2 核心节点，支持 `3B` / `7B` / `7B Sharp` INT8 切换与单步扩散修复 |
 
-## 2. 进阶拓展（3 套）
+## 2. 进阶拓展（5 套）
 
 | 预设 ID | 名称 | 分类 | 推荐 GPU | 简介与特点 |
 | --- | --- | --- | --- | --- |
 | `moss-image-refine` | **MOSS-Image AI 超分精修** | 超分 | `L4` | 复用 MOSS-Image SFT INT8 权重，支持自定义目标总像素（0.5–16 MP）、自由开关前置像素超分、调节重绘幅度与 LAB 锁色 |
 | `illustrious-sdxl-img2img` | **Illustrious / SDXL 图生图与重绘** | 图像 | `T4` | 上传参考图并配合 `ImageScaleBy` 与可调 Denoise 重绘，适合线稿上色、细节修改，与文生图版共享底模 |
 | `minimax-h3-ref2v-hq20` | **MiniMax H3 多参考图高画质 (INT8 · 20步)** | 视频 | `L4` | 与快速版共享 MiniMax H3 Ref2VA INT8 底模，去除加速 LoRA 直接 20 步原生采样，一致性与画面细腻度更高 |
+| `illustrious-sdxl-inpaint` | **Illustrious / SDXL 局部涂鸦重绘** | 局部重绘 | `T4` | 复用 Illustrious SDXL 底模，配合交互式画笔蒙版编辑器、`VAEEncodeForInpaint` 与 `ImageCompositeMasked` 实现未涂抹区无损保留 |
+| `moss-image-inpaint` | **MOSS-Image SFT 局部涂鸦重绘 (INT8)** | 局部重绘 | `L4` | 复用 MOSS-Image SFT INT8 + Qwen3.5-9B，支持中英文自然语言精准改图改字，通过 `GrowMask` + `SetLatentNoiseMask` + `ImageCompositeMasked` 自然融合 |
 
 ---
 

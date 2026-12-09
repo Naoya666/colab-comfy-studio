@@ -230,7 +230,7 @@ flowchart TB
    }
    ```
 2. **工作流级提示词备注（扩展现有 `CreationWorkflowPrefs`）**：
-   - 在 [WorkflowMetadataEditor.tsx](../../web/src/components/WorkflowMetadataEditor.tsx) 对应的 `creation_workflow_prefs` 条目中增加可选字段 `llm_prompt_notes?: string`（上限 2000 字符），自动注入 `{{workflow_context}}` 与 `{{workflow_notes}}`。
+   - 在原 `WorkflowMetadataEditor.tsx`（v2 已合并至 [NativeWorkflowModals.tsx](../../web/src/components/NativeWorkflowModals.tsx)）对应的工作流偏好条目中增加可选字段 `llm_prompt_notes?: string`（上限 2000 字符），自动注入 `{{workflow_context}}` 与 `{{workflow_notes}}`。
 3. **视觉反推任务（复用现有 `GpuJobRow`）**：
    - 扩展 `provider = "llm_api"`，在 `job.data.reverse_request` 与 `job.data.reverse_result` 中补录 `llm_provider_id`、`llm_provider_version`、`llm_provider_name`、`llm_canonical_target`、`llm_model`、`llm_preset_id`、`llm_preset_name`、`thinking`、`usage`，`cu_cost` 固定为 `0`。
 
@@ -260,15 +260,15 @@ flowchart TB
 
 **所有出站调用（拉取模型、测试模型、提示词生成、视觉反推）强制共用同一传输封装**：
 
-1. **URL 语法校验**：沿用 [reverse_url_fetch.py:31-42](../../api/app/reverse_url_fetch.py:31-42)，仅允许 `http` / `https`，长度 ≤ 2048，禁止控制字符、userinfo（`user:pass@`）、host 中含 `%`、反斜杠 `\`，且 `follow_redirects=False`。
+1. **URL 语法校验**：沿用 [reverse_url_fetch.py:31-42](../../api/app/reverse_url_fetch.py#L31-L42)，仅允许 `http` / `https`，长度 ≤ 2048，禁止控制字符、userinfo（`user:pass@`）、host 中含 `%`、反斜杠 `\`，且 `follow_redirects=False`。
 2. **地址过滤优先级（由高到低，不可颠倒）**：
    - **第一优先级（绝对禁令，永不可绕过）**：云元数据与非单播地址（`169.254.0.0/16`、`fe80::/10`、`fd00:ec2::254/128`、`0.0.0.0/8`、`::/128`、组播/保留网段）——即使开启内网放行也始终拒绝。
    - **第二优先级（显式内网白名单）**：仅当运维在环境变量显式配置 `LLM_ALLOW_PRIVATE_ENDPOINTS=1` 或 `LLM_ALLOWED_PRIVATE_HOSTS`（逗号分隔主机名或 CIDR，如 `127.0.0.1,host.docker.internal,192.168.1.0/24`）时，才放行匹配的内网/回环地址（用于本机 Ollama / vLLM / 局域网 One-API）。
    - **第三优先级（默认公网策略）**：默认仅允许公网全球单播 IP（同 `_public_ip`）。
 3. **直连 IP Pinning 与显式代理策略（绝不静默继承环境代理）**：
-   - **直连模式（默认）**：`httpx.AsyncClient(trust_env=False, follow_redirects=False)`；每次连接前异步解析 DNS，校验返回的**全部 IP**均通过上述地址策略，随后固定连接首个校验通过的 IP（`pinned = url.copy_with(host=ip)`），手动传递原始 `Host` 头与 `extensions={"sni_hostname": host}` 完成 TLS 证书主机名校验（与 [reverse_url_fetch.py:66-81](../../api/app/reverse_url_fetch.py:66-81) 保持同等安全等级）。
+   - **直连模式（默认）**：`httpx.AsyncClient(trust_env=False, follow_redirects=False)`；每次连接前异步解析 DNS，校验返回的**全部 IP**均通过上述地址策略，随后固定连接首个校验通过的 IP（`pinned = url.copy_with(host=ip)`），手动传递原始 `Host` 头与 `extensions={"sni_hostname": host}` 完成 TLS 证书主机名校验（与 [reverse_url_fetch.py:66-81](../../api/app/reverse_url_fetch.py#L66-L81) 保持同等安全等级）。
    - **显式代理模式**：仅当运维显式设置 `LLM_HTTP_PROXY`（或 `LLM_TRUST_ENV_PROXY=1`）时启用代理；启用代理前仍强制执行 URL 语法校验、绝对禁令 Host/字面量 IP 校验与 `follow_redirects=False`，并在设置页状态区明示当前处于代理模式。
-4. **凭据强绑定 `canonical_target`（对齐 [hf_wd_tagger.py:227-260](../../api/app/integrations/hf_wd_tagger.py:227-260)）**：
+4. **凭据强绑定 `canonical_target`（对齐 [hf_wd_tagger.py:227-260](../../api/app/integrations/hf_wd_tagger.py#L227-L260)）**：
    - 保存渠道时记录 `credential_target = canonical_target`。
    - 编辑渠道修改 `base_url` 或 `url_mode` 导致 `canonical_target` 变化时：
      - 若请求未提供新 `api_key` 且未显式传 `clear_api_key=true`（或存在加密自定义 Header 且未重填/未传 `clear_extra_headers=true`），后端直接返回 `409 LLM_CREDENTIAL_RECONFIRM_REQUIRED`，拒绝把旧目标凭据默默带往新地址。
@@ -281,7 +281,7 @@ flowchart TB
 | :--- | :--- |
 | **单图原始大小与像素** | `≤ 20 MiB`；Pillow 解码前启用 `DecompressionBombWarning` 报错，硬限制 `max(w, h) ≤ 16384` 且 `w * h ≤ 64,000,000`（64MP，与 `reverse_stage.py` 对齐）；全局解码并发信号量 = 4。 |
 | **单次附图张数** | 默认最多 4 张，配置上限 6 张。 |
-| **创作页 vs 反推分辨率边界** | 创作页 `llm-stage/` 暂存阶段保留至多 `2048px`（当配置为 `原图(0)` 时保留去 EXIF 后的原分辨率，受 20 MiB / 64MP 约束），发送前按用户 `image_max_edge`（`1024 / 1536 / 2048 / 0`）与 `image_jpeg_quality`（`60..95`，默认 `85`）编码为 JPEG（透明通道铺白底）。<br>视觉反推复用现有 [reverse_stage.py:154](../../api/app/reverse_stage.py:154) 的 `1344px` 暂存预处理，因此实际缩放上限为 `min(image_max_edge, 1344)`（设置 `0` 时保持 `1344px`），前端反推页明确标注「反推输入最高 1344px」，避免与 Colab 反推冲突或虚标规格。 |
+| **创作页 vs 反推分辨率边界** | 创作页 `llm-stage/` 暂存阶段保留至多 `2048px`（当配置为 `原图(0)` 时保留去 EXIF 后的原分辨率，受 20 MiB / 64MP 约束），发送前按用户 `image_max_edge`（`1024 / 1536 / 2048 / 0`）与 `image_jpeg_quality`（`60..95`，默认 `85`）编码为 JPEG（透明通道铺白底）。<br>视觉反推复用现有 [reverse_stage.py:154](../../api/app/reverse_stage.py#L154) 的 `1344px` 暂存预处理，因此实际缩放上限为 `min(image_max_edge, 1344)`（设置 `0` 时保持 `1344px`），前端反推页明确标注「反推输入最高 1344px」，避免与 Colab 反推冲突或虚标规格。 |
 | **单次编码后整包请求上限** | 全部图片 Base64 + 文本 messages 序列化后 `≤ 12 MiB`；超限时在出站前返回 `413 LLM_PAYLOAD_TOO_LARGE` 并建议减少附图张数或调低长边上限。 |
 | **SSE 事件与累计输出上限** | 单条 SSE 推送切片 `≤ 16 KiB`；单次生成累计 `len(raw_output) + len(thinking) ≤ 128 KiB`（UTF-8 字节）；触顶后主动中止上游流、标记 `truncated=true` 并保存已有结果，防止慢速无限吐字撑爆内存与 SQLite。 |
 | **后台执行器并发上限** | 提示词助手有界线程池 `MAX_WORKERS=6`、`MAX_INFLIGHT=24`；视觉反推独立池 `MAX_WORKERS=4`、`MAX_INFLIGHT=16`；超载返回 `429 LLM_QUEUE_FULL`。 |
@@ -548,8 +548,8 @@ flowchart TB
 
 ### 9.2 创作页：提示词助手抽屉（`web/src/components/LlmPromptAssistantDrawer.tsx`）
 - **入口**：
-  1. [CreatePage.tsx](../../web/src/pages/CreatePage.tsx) 提示词卡片右上角（紧邻「图片反推」）新增 **「AI 助手」** 按钮；
-  2. [CreateResults.tsx](../../web/src/components/CreateResults.tsx) 与 [GalleryViewer.tsx](../../web/src/components/GalleryViewer.tsx) 新增快捷按钮 **「发给提示词助手」**。
+  1. 创作页（v2 为 [NativeCreatePage.tsx](../../web/src/pages/NativeCreatePage.tsx)，原 `CreatePage.tsx` 已退役）提示词卡片右上角（紧邻「图片反推」）新增 **「AI 助手」** 按钮；
+  2. 创作结果区（v2 为 [NativeCreateResults.tsx](../../web/src/components/NativeCreateResults.tsx)，原 `CreateResults.tsx` 已退役）与 [GalleryViewer.tsx](../../web/src/components/GalleryViewer.tsx) 新增快捷按钮 **「发给提示词助手」**。
 - **抽屉布局（桌面右侧宽抽屉 / 移动端全屏 Sheet）**：
   - **顶栏**：`生成` / `历史记录` Tab、预设选择 +「编辑预设」按钮、渠道/模型快捷覆写；
   - **工作流上下文折叠条**：紧凑展示已识别底模、方言、有效正负向/JSON 槽位状态（点开查看完整 `{{workflow_context}}`）；
@@ -566,7 +566,7 @@ flowchart TB
 ### 9.4 反推弹窗、任务页、工作流备注与存储治理联动
 - **[ImageReverseModal.tsx](../../web/src/components/ImageReverseModal.tsx)**：计算来源新增 **「LLM 视觉 API（免 GPU）」**，选择视觉渠道与反推预设后直接发起（无 Colab 账号/GPU 确认步），界面标注「反推输入最高 1344px」，沿用现有轮询与结果审阅交互（新增可折叠思考过程与 Token 展示）。
 - **[JobsPage.tsx](../../web/src/pages/JobsPage.tsx)**：筛选扩展为 `全部 | 创作 | 反推 | 提示词`（「全部」默认仅含 GPU 创作与反推，不刷屏；「提示词」Tab 查看、搜索、回填与清理 `llm_generations`）。
-- **[WorkflowMetadataEditor.tsx](../../web/src/components/WorkflowMetadataEditor.tsx)**：新增可选「LLM 提示词备注」字段（保存至 `CreationWorkflowPrefs.llm_prompt_notes`）。
+- **工作流元数据编辑器**（v2 位于 [NativeWorkflowModals.tsx](../../web/src/components/NativeWorkflowModals.tsx)，原 `WorkflowMetadataEditor.tsx` 已退役）：新增可选「LLM 提示词备注」字段（保存至 `llm_prompt_notes`）。
 - **[local_storage.py](../../api/app/local_storage.py) 与 [LocalStorageGovernance.tsx](../../web/src/components/LocalStorageGovernance.tsx)**：纳入 `llm-stage/`、`llm-thumbs/` 磁盘占用与 `llm_generations` 清理管理。
 
 ---

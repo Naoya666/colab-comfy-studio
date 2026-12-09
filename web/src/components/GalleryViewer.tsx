@@ -248,10 +248,26 @@ export function GalleryViewer({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [lightbox]);
 
+  const extractSeqRef = useRef(0);
+  const mossLaunchSeqRef = useRef(0);
+  const viewerMountedRef = useRef(true);
+
   useEffect(() => {
+    viewerMountedRef.current = true;
+    return () => {
+      viewerMountedRef.current = false;
+      extractSeqRef.current += 1;
+      mossLaunchSeqRef.current += 1;
+    };
+  }, []);
+
+  useEffect(() => {
+    extractSeqRef.current += 1;
+    mossLaunchSeqRef.current += 1;
     setExtracted(null);
     setExtractError('');
     setExtracting(false);
+    setOpeningMossLayout(false);
     setView(IDENTITY_TRANSFORM);
     setDragging(false);
     setSmoothTransform(false);
@@ -575,6 +591,8 @@ export function GalleryViewer({
 
   async function handleExtractPng() {
     if (item.kind !== 'native' || extracting) return;
+    const seq = ++extractSeqRef.current;
+    const targetAssetId = assetId;
     setExtracting(true);
     setExtractError('');
     setExtracted(null);
@@ -583,44 +601,57 @@ export function GalleryViewer({
         throw new Error('图片超过 32 MiB，暂不支持在线解析工作流');
       }
       const bytes = await fetchNativeOutputBytes(item.asset.content_url);
+      if (!viewerMountedRef.current || seq !== extractSeqRef.current) return;
       const parsed = await extractPng(bytes, { allowParametersOnly: true });
+      if (!viewerMountedRef.current || seq !== extractSeqRef.current) return;
+      if (targetAssetId !== assetId) return;
       setExtracted(parsed);
     } catch (cause) {
+      if (!viewerMountedRef.current || seq !== extractSeqRef.current) return;
       setExtractError(apiMessage(cause));
     } finally {
-      setExtracting(false);
+      if (viewerMountedRef.current && seq === extractSeqRef.current) {
+        setExtracting(false);
+      }
     }
   }
 
   async function handleEditMossLayout() {
     if (item.kind !== 'native' || !isImage || !onEditMossLayout || openingMossLayout) return;
+    const seq = ++mossLaunchSeqRef.current;
+    const snapAsset = item.asset;
+    const snapMediaSrc = mediaSrc;
+    const snapTitle = title;
+    const snapNatural = { ...naturalSize };
     setOpeningMossLayout(true);
     setExtractError('');
     try {
       let parsedPng = extracted;
-      if (!parsedPng && mime === 'image/png' && item.asset.size <= MAX_IMAGE) {
+      if (!parsedPng && mime === 'image/png' && snapAsset.size <= MAX_IMAGE) {
         try {
-          const bytes = await fetchNativeOutputBytes(item.asset.content_url);
+          const bytes = await fetchNativeOutputBytes(snapAsset.content_url);
+          if (!viewerMountedRef.current || seq !== mossLaunchSeqRef.current) return;
           parsedPng = await extractPng(bytes, { allowParametersOnly: true });
         } catch {
           // Non-ComfyUI PNG: still allow opening editor with this image as reference background
         }
       }
+      if (!viewerMountedRef.current || seq !== mossLaunchSeqRef.current) return;
       const moss = extractMossLayoutFromExtractedPng(parsedPng);
       const token = typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
         ? crypto.randomUUID()
         : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
-      const fallbackW = item.asset.width || naturalSize.width || undefined;
-      const fallbackH = item.asset.height || naturalSize.height || undefined;
+      const fallbackW = snapAsset.width || snapNatural.width || undefined;
+      const fallbackH = snapAsset.height || snapNatural.height || undefined;
       onEditMossLayout({
         token,
-        imageUrl: mediaSrc,
-        label: title,
+        imageUrl: snapMediaSrc,
+        label: snapTitle,
         ...(moss.found ? { prompt: moss.prompt } : {}),
         width: moss.width || fallbackW,
         height: moss.height || fallbackH,
         seed: moss.seed ?? null,
-        workflowKey: item.asset.workflow_key || null,
+        workflowKey: snapAsset.workflow_key || null,
       });
       onToast(
         moss.found
@@ -629,9 +660,12 @@ export function GalleryViewer({
         moss.found ? 'success' : 'info',
       );
     } catch (cause) {
+      if (!viewerMountedRef.current || seq !== mossLaunchSeqRef.current) return;
       setExtractError(apiMessage(cause));
     } finally {
-      setOpeningMossLayout(false);
+      if (viewerMountedRef.current && seq === mossLaunchSeqRef.current) {
+        setOpeningMossLayout(false);
+      }
     }
   }
 

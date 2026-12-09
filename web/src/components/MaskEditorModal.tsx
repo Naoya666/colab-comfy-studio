@@ -30,6 +30,126 @@ export interface MaskEditorModalProps {
 
 const MAX_UNDO_STEPS = 25;
 
+const PNG_CRC_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let n = 0; n < 256; n += 1) {
+    let c = n;
+    for (let k = 0; k < 8; k += 1) {
+      c = (c & 1) !== 0 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    }
+    table[n] = c >>> 0;
+  }
+  return table;
+})();
+
+function pngCrc32(bytes: Uint8Array): number {
+  let crc = 0xffffffff;
+  for (let i = 0; i < bytes.length; i += 1) {
+    crc = PNG_CRC_TABLE[(crc ^ bytes[i]) & 0xff] ^ (crc >>> 8);
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+function pngAdler32(bytes: Uint8Array): number {
+  let a = 1;
+  let b = 0;
+  for (let i = 0; i < bytes.length; i += 1) {
+    a = (a + bytes[i]) % 65521;
+    b = (b + a) % 65521;
+  }
+  return ((b << 16) | a) >>> 0;
+}
+
+function zlibStore(raw: Uint8Array): Uint8Array {
+  const maxBlock = 65535;
+  const blockCount = Math.max(1, Math.ceil(raw.length / maxBlock));
+  const out = new Uint8Array(2 + raw.length + blockCount * 5 + 4);
+  out[0] = 0x78;
+  out[1] = 0x01;
+  let dst = 2;
+  let src = 0;
+  for (let b = 0; b < blockCount; b += 1) {
+    const len = Math.min(maxBlock, raw.length - src);
+    const isFinal = b === blockCount - 1 ? 1 : 0;
+    out[dst++] = isFinal;
+    out[dst++] = len & 0xff;
+    out[dst++] = (len >>> 8) & 0xff;
+    const nlen = ~len & 0xffff;
+    out[dst++] = nlen & 0xff;
+    out[dst++] = (nlen >>> 8) & 0xff;
+    out.set(raw.subarray(src, src + len), dst);
+    dst += len;
+    src += len;
+  }
+  const adler = pngAdler32(raw);
+  out[dst++] = (adler >>> 24) & 0xff;
+  out[dst++] = (adler >>> 16) & 0xff;
+  out[dst++] = (adler >>> 8) & 0xff;
+  out[dst++] = adler & 0xff;
+  return out;
+}
+
+async function zlibDeflate(raw: Uint8Array): Promise<Uint8Array> {
+  if (typeof CompressionStream !== 'undefined') {
+    try {
+      const cs = new CompressionStream('deflate');
+      const writer = cs.writable.getWriter();
+      const copy = new Uint8Array(raw.byteLength);
+      copy.set(raw);
+      void writer.write(copy);
+      void writer.close();
+      const buf = await new Response(cs.readable).arrayBuffer();
+      return new Uint8Array(buf);
+    } catch {
+      /* fallback to stored zlib stream */
+    }
+  }
+  return zlibStore(raw);
+}
+
+function makePngChunk(type: string, data: Uint8Array): Uint8Array {
+  const out = new Uint8Array(12 + data.length);
+  const view = new DataView(out.buffer);
+  view.setUint32(0, data.length, false);
+  for (let i = 0; i < 4; i += 1) {
+    out[4 + i] = type.charCodeAt(i);
+  }
+  out.set(data, 8);
+  const crc = pngCrc32(out.subarray(4, 8 + data.length));
+  view.setUint32(8 + data.length, crc, false);
+  return out;
+}
+
+/**
+ * Lossless non-premultiplied RGBA PNG encoder so alpha=0 masked pixels preserve
+ * the exact underlying RGB pixels (Canvas 2D toBlob premultiplies RGB to black).
+ */
+async function encodeRgbaPng(rgba: Uint8ClampedArray, width: number, height: number): Promise<Blob> {
+  const rowBytes = width * 4;
+  const raw = new Uint8Array((rowBytes + 1) * height);
+  for (let y = 0; y < height; y += 1) {
+    const dstOff = y * (rowBytes + 1);
+    raw[dstOff] = 0; // filter type None
+    raw.set(rgba.subarray(y * rowBytes, (y + 1) * rowBytes), dstOff + 1);
+  }
+  const compressed = await zlibDeflate(raw);
+  const ihdr = new Uint8Array(13);
+  const ihdrView = new DataView(ihdr.buffer);
+  ihdrView.setUint32(0, width, false);
+  ihdrView.setUint32(4, height, false);
+  ihdr[8] = 8; // bit depth
+  ihdr[9] = 6; // color type RGBA
+  ihdr[10] = 0;
+  ihdr[11] = 0;
+  ihdr[12] = 0;
+
+  const sig = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  const cIhdr = makePngChunk('IHDR', ihdr);
+  const cIdat = makePngChunk('IDAT', compressed);
+  const cIend = makePngChunk('IEND', new Uint8Array(0));
+  return new Blob([sig.buffer as ArrayBuffer, cIhdr.buffer as ArrayBuffer, cIdat.buffer as ArrayBuffer, cIend.buffer as ArrayBuffer], { type: 'image/png' });
+}
+
 function canvasHasPaintedPixels(canvas: HTMLCanvasElement): boolean {
   const ctx = canvas.getContext('2d');
   if (!ctx || canvas.width <= 0 || canvas.height <= 0) return false;
@@ -60,6 +180,7 @@ export function MaskEditorModal({
   const [overlayOpacity, setOverlayOpacity] = useState(0.62);
   const [showOverlay, setShowOverlay] = useState(true);
   const [imgLoaded, setImgLoaded] = useState(false);
+  const [maskInitializing, setMaskInitializing] = useState(false);
   const [imgDims, setImgDims] = useState<{ w: number; h: number } | null>(null);
   const [hasPainted, setHasPainted] = useState(false);
   const [canUndo, setCanUndo] = useState(false);
@@ -178,13 +299,15 @@ export function MaskEditorModal({
     historyIdxRef.current = -1;
 
     let cancelled = false;
+    setMaskInitializing(Boolean(existingMaskUrl));
 
     const finalizeInitial = () => {
       if (cancelled) return;
+      setMaskInitializing(false);
       pushSnapshot(canvas);
     };
 
-    if (exportMode === 'alpha') {
+    if (exportMode === 'alpha' && !existingMaskUrl) {
       // Restore existing alpha mask (alpha < 250 => painted region) from the base image itself
       try {
         const tmp = document.createElement('canvas');
@@ -214,7 +337,7 @@ export function MaskEditorModal({
       }
       finalizeInitial();
     } else if (existingMaskUrl) {
-      // Re-load existing BW mask PNG so user can refine rather than redraw from scratch
+      // Re-load existing mask PNG (alpha channel in alpha mode, or bright luma in BW mode)
       const maskImg = new Image();
       maskImg.crossOrigin = 'anonymous';
       maskImg.onload = () => {
@@ -229,9 +352,11 @@ export function MaskEditorModal({
             const src = tctx.getImageData(0, 0, natW, natH).data;
             const out = ctx.createImageData(natW, natH);
             for (let i = 0; i < src.length; i += 4) {
-              // White / bright pixels in BW mask correspond to painted area
-              const luma = (src[i] + src[i + 1] + src[i + 2]) / 3;
-              if (luma > 127 && src[i + 3] > 10) {
+              const isMasked =
+                exportMode === 'alpha'
+                  ? src[i + 3] < 250
+                  : ((src[i] + src[i + 1] + src[i + 2]) / 3) > 127 && src[i + 3] > 10;
+              if (isMasked) {
                 out.data[i] = 255;
                 out.data[i + 1] = 60;
                 out.data[i + 2] = 60;
@@ -307,6 +432,7 @@ export function MaskEditorModal({
   };
 
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (maskInitializing || saving) return;
     if (e.button !== 0 && e.pointerType === 'mouse') return;
     if (activePointerIdRef.current !== null) return;
     const canvas = canvasRef.current;
@@ -401,15 +527,17 @@ export function MaskEditorModal({
       const expCtx = exportCanvas.getContext('2d');
       if (!expCtx) throw new Error('导出画布不可用');
 
+      let blob: Blob | null = null;
       if (exportMode === 'alpha') {
-        // ComfyUI LoadImage MASK output = 1 - alpha: painted region -> alpha=0, untouched -> alpha=255
+        // ComfyUI LoadImage MASK output = 1 - alpha: painted region -> alpha=0, untouched -> alpha=255.
+        // Encode directly from non-premultiplied RGBA pixels so RGB under alpha=0 stays lossless!
         expCtx.drawImage(img, 0, 0, w, h);
         const outImg = expCtx.getImageData(0, 0, w, h);
         const out = outImg.data;
         for (let i = 0; i < drawData.length; i += 4) {
           out[i + 3] = drawData[i + 3] > 10 ? 0 : 255;
         }
-        expCtx.putImageData(outImg, 0, 0);
+        blob = await encodeRgbaPng(out, w, h);
       } else {
         // Standard BW mask PNG: painted region -> #FFFFFF, untouched -> #000000
         const outImg = expCtx.createImageData(w, h);
@@ -423,9 +551,9 @@ export function MaskEditorModal({
           out[i + 3] = 255;
         }
         expCtx.putImageData(outImg, 0, 0);
+        blob = await new Promise<Blob | null>((resolve) => exportCanvas.toBlob(resolve, 'image/png'));
       }
 
-      const blob = await new Promise<Blob | null>((resolve) => exportCanvas.toBlob(resolve, 'image/png'));
       if (!blob) throw new Error('导出蒙版 PNG 失败');
       const filename = exportMode === 'alpha' ? `inpaint_alpha_${Date.now()}.png` : `mask_${Date.now()}.png`;
       const file = new File([blob], filename, { type: 'image/png' });

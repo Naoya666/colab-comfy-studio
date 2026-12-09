@@ -181,7 +181,11 @@ export function NativeWorkflowManagerPage({
     };
   }, [moreMenuOpen]);
 
+  const overviewSeqRef = useRef(0);
+  const mountedRef = useRef(true);
+
   const loadOverview = useCallback(async (forceRefresh = false, silentFollowUp = false) => {
+    const seq = ++overviewSeqRef.current;
     if (swrTimerRef.current != null) {
       window.clearTimeout(swrTimerRef.current);
       swrTimerRef.current = null;
@@ -191,28 +195,37 @@ export function NativeWorkflowManagerPage({
     setError('');
     try {
       const data = await getNativeWorkspaceOverview(forceRefresh);
+      if (!mountedRef.current || seq !== overviewSeqRef.current) return;
       setOverview(data);
       if (data.cache_refreshing && !forceRefresh && !silentFollowUp) {
         setBgSyncing(true);
         swrTimerRef.current = window.setTimeout(() => {
           swrTimerRef.current = null;
-          void loadOverview(false, true);
+          if (mountedRef.current) {
+            void loadOverview(false, true);
+          }
         }, 1800);
       } else {
         setBgSyncing(false);
       }
     } catch (cause) {
+      if (!mountedRef.current || seq !== overviewSeqRef.current) return;
       setBgSyncing(false);
       if (!silentFollowUp) setError(apiMessage(cause));
     } finally {
-      setLoading(false);
-      setRefreshing(false);
+      if (mountedRef.current && seq === overviewSeqRef.current) {
+        setLoading(false);
+        setRefreshing(false);
+      }
     }
   }, []);
 
   useEffect(() => {
+    mountedRef.current = true;
     void loadOverview(false);
     return () => {
+      mountedRef.current = false;
+      overviewSeqRef.current += 1;
       if (swrTimerRef.current != null) {
         window.clearTimeout(swrTimerRef.current);
         swrTimerRef.current = null;
@@ -487,7 +500,7 @@ export function NativeWorkflowManagerPage({
       document.body.appendChild(a);
       a.click();
       a.remove();
-      URL.revokeObjectURL(url);
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
       const replacedNote = res.replaced.length > 0
         ? `（已注入占位符：${res.replaced.join('、')}）`
         : '（未检测到可自动替换的提示词/尺寸字段，已导出原 API 图）';

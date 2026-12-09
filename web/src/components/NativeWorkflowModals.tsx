@@ -199,18 +199,38 @@ export function NativeWorkflowMetadataForm({
   const imageAssets = activeCoverState.items;
   const activeCoverTotal = activeCoverState.total;
   const activeCoverHasMore = activeCoverState.hasMore;
+  const loadMoreCoversSeqRef = useRef(0);
+  const coverMountedRef = useRef(true);
+
+  useEffect(() => {
+    coverMountedRef.current = true;
+    return () => {
+      coverMountedRef.current = false;
+      loadMoreCoversSeqRef.current += 1;
+    };
+  }, []);
+
+  useEffect(() => {
+    loadMoreCoversSeqRef.current += 1;
+    setLoadingMoreCovers(false);
+  }, [coverScope, debouncedCoverSearch, currentWfKey]);
 
   async function handleLoadMoreCovers() {
     if (loadingMoreCovers || !activeCoverHasMore) return;
+    const seq = ++loadMoreCoversSeqRef.current;
+    const reqScope = coverScope;
+    const reqSearch = debouncedCoverSearch;
+    const reqWfKey = currentWfKey;
     setLoadingMoreCovers(true);
     try {
       const page = await getNativeOutputs({
         mediaType: 'image',
-        workflowKey: coverScope === 'own' ? currentWfKey : '',
-        q: debouncedCoverSearch,
+        workflowKey: reqScope === 'own' ? reqWfKey : '',
+        q: reqSearch,
         limit: COVER_PAGE_SIZE,
         offset: imageAssets.length,
       });
+      if (!coverMountedRef.current || seq !== loadMoreCoversSeqRef.current) return;
       const nextItems = (page.items || []).filter((a) => (a.mime || '').startsWith('image/'));
       const mergeUnique = (prev: NativeOutputAsset[], incoming: NativeOutputAsset[]) => {
         const seen = new Set(prev.map((a) => a.id));
@@ -223,13 +243,13 @@ export function NativeWorkflowMetadataForm({
         }
         return merged;
       };
-      if (debouncedCoverSearch) {
+      if (reqSearch) {
         setSearchCovers((prev) => ({
           items: mergeUnique(prev.items, nextItems),
           total: typeof page.total === 'number' ? page.total : prev.total,
           hasMore: Boolean(page.has_more),
         }));
-      } else if (coverScope === 'own') {
+      } else if (reqScope === 'own') {
         setOwnCovers((prev) => ({
           items: mergeUnique(prev.items, nextItems),
           total: typeof page.total === 'number' ? page.total : prev.total,
@@ -245,7 +265,9 @@ export function NativeWorkflowMetadataForm({
     } catch {
       // Ignore transient pagination errors; user can retry.
     } finally {
-      setLoadingMoreCovers(false);
+      if (coverMountedRef.current && seq === loadMoreCoversSeqRef.current) {
+        setLoadingMoreCovers(false);
+      }
     }
   }
 
@@ -882,6 +904,26 @@ export function NativeWorkflowImportModal({
   const [description, setDescription] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState('');
+  const importThumbUrlRef = useRef<string | undefined>(undefined);
+
+  useEffect(() => {
+    const prev = importThumbUrlRef.current;
+    const next = parsed?.thumbUrl;
+    if (prev && prev !== next && prev.startsWith('blob:')) {
+      URL.revokeObjectURL(prev);
+    }
+    importThumbUrlRef.current = next;
+  }, [parsed?.thumbUrl]);
+
+  useEffect(() => {
+    return () => {
+      const cur = importThumbUrlRef.current;
+      if (cur && cur.startsWith('blob:')) {
+        URL.revokeObjectURL(cur);
+      }
+      importThumbUrlRef.current = undefined;
+    };
+  }, []);
 
   useEffect(() => {
     if (!initialImport) return;

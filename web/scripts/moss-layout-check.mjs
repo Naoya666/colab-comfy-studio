@@ -220,4 +220,51 @@ const extractedNone = extractMossLayoutFromExtractedPng({
 assert.equal(extractedNone.found, false);
 assert.equal(extractedNone.width, 1024);
 
-console.log('moss-layout unit checks passed (11/11)');
+// 12. Regression checks: ceil16 out-of-bounds centralized expansion, omitted width/height xyxy rescale, and clearing stale text on label change
+const edgeCentralized = JSON.stringify({
+  bbox_coord_space: 'abs_centralized',
+  bbox_format: 'yxyx',
+  summary: { canvas: 'single', meta: ['poster'], caption: 'Edge coordinate test.' },
+  items: [{ label: 'object', caption: 'Near edge.', bbox: [-497, -497, 497, 497] }],
+});
+const parsedEdge = parseMossLayoutPrompt(edgeCentralized, 832, 832);
+assert.equal(parsedEdge.ok, true);
+assert.equal(parsedEdge.outOfBounds, true);
+assert.equal(parsedEdge.draft.width, 1008);
+assert.equal(parsedEdge.draft.height, 1008);
+assert.doesNotThrow(() => compileMossLayout(parsedEdge.draft));
+
+const omittedDimXyxy = JSON.stringify({
+  bbox_coord_space: 'abs',
+  bbox_format: 'xyxy',
+  summary: { canvas: 'single', meta: ['poster'], caption: 'Omitted dimensions test.' },
+  items: [{ label: 'character', caption: 'Large canvas hero.', bbox: [800, 1000, 1600, 2000] }],
+});
+const parsedOmitted = parseMossLayoutPrompt(omittedDimXyxy, 832, 1248);
+assert.equal(parsedOmitted.ok, true);
+assert.equal(parsedOmitted.outOfBounds, true);
+assert.equal(parsedOmitted.draft.width, 1600);
+assert.equal(parsedOmitted.draft.height, 2000);
+const fittedOmitted = fitMossLayoutToCanvas(parsedOmitted.draft, 832, 1248);
+assert.ok(fittedOmitted.items[0].bbox[2] - fittedOmitted.items[0].bbox[0] > 300);
+
+const textDraft = buildMossLayoutPreset('poster-guochao', 832, 1248);
+const textIdx = textDraft.items.findIndex((it) => it.label === 'text');
+assert.ok(textIdx >= 0 && textDraft.items[textIdx].text);
+const relabeled = applyLlmMossLayoutToDraft(
+  textDraft,
+  {
+    items: textDraft.items.map((it, idx) => ({
+      index: idx + 1,
+      label: idx === textIdx ? 'object' : it.label,
+      caption: 'Converted to object',
+      bbox: it.bbox,
+    })),
+  },
+  { preserveCoordinates: true },
+);
+assert.equal(relabeled.ok, true);
+assert.equal(relabeled.draft.items[textIdx].label, 'object');
+assert.equal(relabeled.draft.items[textIdx].text, undefined);
+
+console.log('moss-layout unit checks passed (12/12)');

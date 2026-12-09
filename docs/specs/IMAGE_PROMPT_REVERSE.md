@@ -230,7 +230,7 @@ VLM 模式额外支持可选 `extra_instruction`（纯文本，长度 ≤ 500 �
   - **已绑定任务（`state == "bound"`）**：`bound_expires_at = bound_at + 24 小时`（防止极端长排队导致临时图片无限期留存；若任务排队超 24 小时仍未启动，由 watchdog 自动置为 `failed`（`reverse_stage_queue_timeout`）并立刻物理删除暂存文件）。
 - **原子绑定与幂等重放顺序**：
   - `POST /api/gpu/reverse/jobs` 在数据库锁/事务中严格按以下顺序执行：
-    1. **先查 `Idempotency-Key`**（对齐 [admission.py](../../api/app/admission.py#L167-L176)）：若已存在同键任务且请求体哈希一致，**直接返回原任务**（即便此时任务已完成且暂存图已删除，也绝不误报 `410`）；若哈希不一致返回 `409 IDEMPOTENCY_CONFLICT`。
+    1. **先查 `Idempotency-Key`**（对齐原 v1 `admission.py` 幂等策略）：若已存在同键任务且请求体哈希一致，**直接返回原任务**（即便此时任务已完成且暂存图已删除，也绝不误报 `410`）；若哈希不一致返回 `409 IDEMPOTENCY_CONFLICT`。
     2. 再查询 `reverse_stages` 记录：校验归属、`state == "staged"`、未过 `expires_at`、磁盘文件存在（若为 `asset` 来源则校验原资产可读）。
     3. 在同一事务内更新 `reverse_stages` 为 `state = "bound", bound_job_id = job.id, bound_expires_at = now + 86400` 并创建 `jobs` 记录（若为 `native` 借用则在同一围栏内完成绑定与失败回滚）。
   - `DELETE /api/gpu/reverse/stage/{staged_image_id}` 仅允许删除 `state == "staged"` 且 `bound_job_id is None` 的记录；若已绑定任务则拒绝删除（返回 `409` 或静默忽略），彻底消除“关窗删除与提交并发产生缺图任务”的竞态。
@@ -472,7 +472,7 @@ VLM 模式额外支持可选 `extra_instruction`（纯文本，长度 ≤ 500 �
 
 ### 8.1 创作页入口与 `ImageReverseModal` 弹窗
 
-在 [CreatePage.tsx](../../web/src/pages/CreatePage.tsx#L497-L501)「提示词」卡片 `aside` 区域新增 **`图片反推`** 按钮，打开 `web/src/components/ImageReverseModal.tsx`（桌面居中模态框、移动端全屏抽屉，复用 `useBodyScrollLock`）：
+在创作页（v2 为 [NativeCreatePage.tsx](../../web/src/pages/NativeCreatePage.tsx)，原 v1 `CreatePage.tsx` 已退役）「提示词」卡片 `aside` 区域新增 **`图片反推`** 按钮，打开 `web/src/components/ImageReverseModal.tsx`（桌面居中模态框、移动端全屏抽屉，复用 `useBodyScrollLock`）：
 
 1. **图片来源区**：
    - 上传 / 拖拽 / 剪贴板粘贴（`Ctrl+V` / `Cmd+V`）；
@@ -541,7 +541,7 @@ VLM 模式额外支持可选 `extra_instruction`（纯文本，长度 ≤ 500 �
    - `api/app/reverse_routes.py` 注册至 `api/app/main.py`；更新 `api/app/presenters.py`。
 4. **阶段 4：前端弹窗、创作页联动与任务页筛选**
    - `web/src/lib/gpu-api.ts`、`web/src/components/ImageReverseModal.tsx`（含 URL 加载、二次确认多选与降级标注、JSON 结构化合并与工作流版本检查）；
-   - 更新 [CreatePage.tsx](../../web/src/pages/CreatePage.tsx)、[JobsPage.tsx](../../web/src/pages/JobsPage.tsx)（`全部 / 生成 / 反推`）与 [JobDetailInspector.tsx](../../web/src/components/JobDetailInspector.tsx)。
+   - 更新创作页（v2 为 [NativeCreatePage.tsx](../../web/src/pages/NativeCreatePage.tsx)）、[JobsPage.tsx](../../web/src/pages/JobsPage.tsx)（`全部 / 生成 / 反推`）与 [JobDetailInspector.tsx](../../web/src/components/JobDetailInspector.tsx)。
 5. **阶段 5：自动化测试 + 真实 Colab 最小硬件基线实测验收**。
 
 ### 10.2 自动化测试清单

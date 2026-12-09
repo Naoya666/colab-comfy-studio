@@ -344,7 +344,7 @@ AI-Studio/<owner>/
         0002.webp
         0002.txt
     ```
-  - **临时盘与并发保护**：鉴于 [batch_zip.py:195](file:///home/dev/workspace/projects/colab-comfy-studio/api/app/batch_zip.py#L195) 的 `open_zip_spool()` 在超过内存阈值后会溢写至临时盘，导出接口强制施加：
+  - **临时盘与并发保护**：鉴于 [batch_zip.py:195](../../api/app/batch_zip.py#L195) 的 `open_zip_spool()` 在超过内存阈值后会溢写至临时盘，导出接口强制施加：
     - 并发上限：每用户最多 `1` 个、全局最多 `2` 个在途导出；
     - 体积预算：导出前校验数据集总字节不超过 `LORA_DATASET_MAX_EXPORT_MB`（默认 `4096 MiB`）且临时盘剩余空间至少为预估体积的 `1.5× + 1 GiB`；
     - 断连回收：使用显式 `try / finally` 与流式响应关闭钩子，客户端中途断开或异常时立即关闭并解除临时 spool 文件。

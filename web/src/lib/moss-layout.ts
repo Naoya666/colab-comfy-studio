@@ -102,6 +102,12 @@ export function snap16(value: unknown, fallback = 832): number {
   return Math.max(256, Math.round(n / 16) * 16);
 }
 
+function ceil16(value: unknown, fallback = 832): number {
+  const n = Number(value);
+  if (!Number.isFinite(n) || n <= 0) return fallback;
+  return Math.max(256, Math.ceil(n / 16) * 16);
+}
+
 function normalizeLabel(raw: unknown): MossItemLabel {
   if (raw === 'character' || raw === 'object' || raw === 'text') return raw;
   const low = String(raw || '').trim().toLowerCase();
@@ -357,8 +363,8 @@ export function parseMossLayoutPrompt(
       }
     }
     if (outOfBounds) {
-      sourceW = Math.max(targetW, snap16(Math.ceil(maxAbsX * 2)));
-      sourceH = Math.max(targetH, snap16(Math.ceil(maxAbsY * 2)));
+      sourceW = Math.max(targetW, ceil16(Math.ceil(maxAbsX * 2), targetW));
+      sourceH = Math.max(targetH, ceil16(Math.ceil(maxAbsY * 2), targetH));
     }
     const useHalfW = Math.trunc(sourceW / 2);
     const useHalfH = Math.trunc(sourceH / 2);
@@ -379,13 +385,19 @@ export function parseMossLayoutPrompt(
     (coordSpace === 'abs' && bboxFormat === 'xyxy')
     || (coordSpace === undefined && bboxFormat === undefined)
   ) {
-    sourceW = snap16(parsed.width, targetW);
-    sourceH = snap16(parsed.height, targetH);
+    const hasExplicitW = Number.isFinite(Number(parsed.width)) && Number(parsed.width) > 0;
+    const hasExplicitH = Number.isFinite(Number(parsed.height)) && Number(parsed.height) > 0;
+    sourceW = hasExplicitW ? snap16(parsed.width, targetW) : targetW;
+    sourceH = hasExplicitH ? snap16(parsed.height, targetH) : targetH;
     outOfBounds = sourceW !== targetW || sourceH !== targetH;
+    let maxX = 0;
+    let maxY = 0;
     items = rawItems.map((rawItem) => {
       const item = rawItem as Record<string, unknown>;
       const rawBox = Array.isArray(item?.bbox) && item.bbox.length === 4 ? item.bbox : [0, 0, 128, 128];
       const [x1, y1, x2, y2] = rawBox.map((n) => (Number.isFinite(Number(n)) ? Math.round(Number(n)) : 0));
+      maxX = Math.max(maxX, x1, x2);
+      maxY = Math.max(maxY, y1, y2);
       if (x1 < 0 || y1 < 0 || x2 > targetW || y2 > targetH) outOfBounds = true;
       const label = normalizeLabel(item?.label);
       return {
@@ -397,6 +409,14 @@ export function parseMossLayoutPrompt(
         bbox: [x1, y1, x2, y2] as MossBBox,
       };
     });
+    if (!hasExplicitW && maxX > sourceW) {
+      sourceW = ceil16(maxX, sourceW);
+      outOfBounds = true;
+    }
+    if (!hasExplicitH && maxY > sourceH) {
+      sourceH = ceil16(maxY, sourceH);
+      outOfBounds = true;
+    }
   } else {
     return {
       ok: false,
@@ -706,13 +726,18 @@ export function applyLlmMossLayoutToDraft(
         : undefined;
 
     updatedBoxes += 1;
-    return {
+    const nextItem: MossLayoutItem = {
       ...orig,
       label: nextLabel,
       caption: nextCaption,
-      ...(nextLabel === 'text' ? { text: nextText } : {}),
       bbox: [...orig.bbox] as MossBBox,
     };
+    if (nextLabel === 'text') {
+      nextItem.text = nextText;
+    } else {
+      delete nextItem.text;
+    }
+    return nextItem;
   });
 
   const nextSummary: MossLayoutSummary = {

@@ -1144,3 +1144,57 @@ def test_extract_output_workflow_and_bind_from_history_asset_with_cover(env, mon
         },
     )
     assert b3.status_code == 422
+
+
+def test_range_png_workflow_extract_does_not_short_circuit_on_studio_meta():
+    """studio_meta before IDAT must not prevent require_workflow=True from reading trailing prompt chunks."""
+    import struct
+    import zlib
+
+    def _chunk(ctype: bytes, data: bytes) -> bytes:
+        crc = zlib.crc32(ctype + data) & 0xFFFFFFFF
+        return struct.pack(">I", len(data)) + ctype + data + struct.pack(">I", crc)
+
+    studio_meta_payload = b"studio_meta\x00" + json.dumps({"workflow_key": "comfy:a.json", "origin": "create"}).encode("utf-8")
+    prompt_payload = b"prompt\x00" + json.dumps(SAMPLE_API).encode("utf-8")
+    # Place studio_meta before IDAT, large 300 KB IDAT payload, then prompt after IDAT (tail).
+    ihdr = struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0)
+    large_idat = b"\x00" * (300 * 1024)
+    png_bytes = (
+        b"\x89PNG\r\n\x1a\n"
+        + _chunk(b"IHDR", ihdr)
+        + _chunk(b"tEXt", studio_meta_payload)
+        + _chunk(b"IDAT", large_idat)
+        + _chunk(b"tEXt", prompt_payload)
+        + _chunk(b"IEND", b"")
+    )
+
+    class _FakeGoogle:
+        def access_token(self, scope: str, failed_token: str | None = None) -> str:
+            return "tok"
+
+    def _transport(req: httpx.Request) -> httpx.Response:
+        rng = req.headers.get("Range")
+        if rng and rng.startswith("bytes="):
+            s_str, e_str = rng[len("bytes=") :].split("-", 1)
+            start, end = int(s_str), min(int(e_str), len(png_bytes) - 1)
+            return httpx.Response(206, content=png_bytes[start : end + 1])
+        return httpx.Response(200, content=png_bytes)
+
+    class _FakeStorage:
+        base_url = "https://drive.example.test/v3"
+        google = _FakeGoogle()
+        client = httpx.Client(transport=httpx.MockTransport(_transport))
+
+    # Attribution-only mode may short-circuit on studio_meta
+    attr_chunks = native_output_attribution.fetch_png_metadata_chunks_via_range(
+        _FakeStorage(), "fid-tail", file_size=len(png_bytes)
+    )
+    assert "studio_meta" in attr_chunks
+
+    # Workflow extraction mode MUST continue to tail and recover the prompt chunk
+    wf_chunks = native_output_attribution.fetch_png_metadata_chunks_via_range(
+        _FakeStorage(), "fid-tail", file_size=len(png_bytes), require_workflow=True
+    )
+    assert "prompt" in wf_chunks
+    assert json.loads(wf_chunks["prompt"])["1"]["inputs"]["ckpt_name"] == "model.safetensors"

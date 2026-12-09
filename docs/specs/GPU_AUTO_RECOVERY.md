@@ -354,7 +354,7 @@ Colab `/tun/m/assignments` 在极少数上游抖动下可能出现瞬时不一�
      - ② 调用 `recovery.on_runtime_reclaimed_in_tx(session, snapshot, checked_at)` 评估恢复门禁：若通过，**同事务写入/更新 `recovery_plan`（`state = "scheduled"`）并冻结目标快照**；
      - ③ 针对旧实例关联的未终态 `job` 分流处理：
        - 若为 **`uploading` 阶段且产物已在 VPS 本地落盘**（`output_asset_ids` / `persisted_outputs` 或本地产物文件完整）：保持 `uploading` 续传路径，不误伤重跑 GPU；
-       - 若为 **确定由 L3 接管重跑的 `creation` 域长驻 `job`**（满足 §6.2 路径 B 全部条件）：**不推进至 `cleaning_up(failed)`**，而是同事务直接赋予新 `attempt_id`、记录 `attempt_history`、置 `auto_retry_count += 1`、`retry_not_before_epoch = plan.next_retry_at` 并原子转回 `waiting_for_capacity`——由此 [creation_api.py](../../api/app/creation_api.py) `GET /history/{prompt_id}` 中的 `is_active(job)` 全程保持 `True`，绝不会在切换瞬间提前向酒馆返回 `execution_error` 终态失败；
+       - 若为 **确定由 L3 接管重跑的 `creation` 域长驻 `job`**（历史 v1 路径 B，v2 已移除 `creation_api.py`）：**不推进至 `cleaning_up(failed)`**，而是同事务直接赋予新 `attempt_id`、记录 `attempt_history`、置 `auto_retry_count += 1`、`retry_not_before_epoch = plan.next_retry_at` 并原子转回 `waiting_for_capacity`——由此原 v1 `creation_api.py` `GET /history/{prompt_id}` 中的 `is_active(job)` 全程保持 `True`，绝不会在切换瞬间提前向酒馆返回 `execution_error` 终态失败；
        - 其余不符合 L3 接管条件的 `job`（含 `native` 启动任务、已达重试上限任务、`save`/`batch` 任务等）：按原有逻辑进入 `cleaning_up(failed)` 收尾。
 
 ### 5.4 恢复资格门禁、单锁事务边界与硬性否决清单

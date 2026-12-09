@@ -3,7 +3,7 @@
 import json
 
 from alembic import op
-from sqlalchemy import inspect, text
+from sqlalchemy import JSON, bindparam, inspect, text
 
 revision = "0015_v2_cleanup"
 down_revision = "0014_remove_projects"
@@ -59,16 +59,16 @@ def upgrade():
         inst_rows = bind.execute(
             text("SELECT id, data FROM gpu_instances WHERE state = 'transferring'")
         ).fetchall()
+        update_stmt = text(
+            "UPDATE gpu_instances SET state = 'unknown', data = :data WHERE id = :id"
+        ).bindparams(bindparam("data", type_=JSON))
         for row in inst_rows:
             iid = row[0]
             raw = row[1]
             if isinstance(raw, dict):
                 payload = dict(raw)
                 payload["state"] = "unknown"
-                bind.execute(
-                    text("UPDATE gpu_instances SET state = 'unknown', data = :data WHERE id = :id"),
-                    {"data": json.dumps(payload, ensure_ascii=False), "id": iid},
-                )
+                bind.execute(update_stmt, {"data": payload, "id": iid})
             elif isinstance(raw, (str, bytes, bytearray)):
                 try:
                     payload = json.loads(raw)
@@ -76,10 +76,7 @@ def upgrade():
                     payload = None
                 if isinstance(payload, dict):
                     payload["state"] = "unknown"
-                    bind.execute(
-                        text("UPDATE gpu_instances SET state = 'unknown', data = :data WHERE id = :id"),
-                        {"data": json.dumps(payload, ensure_ascii=False), "id": iid},
-                    )
+                    bind.execute(update_stmt, {"data": payload, "id": iid})
                 else:
                     bind.execute(
                         text("UPDATE gpu_instances SET state = 'unknown' WHERE id = :id"),

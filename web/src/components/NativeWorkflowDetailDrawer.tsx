@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Archive,
@@ -19,6 +19,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
+import { isCoveredByOtherModal } from '../lib/clipboard-paste';
 import { useBodyScrollLock } from '../lib/modal-scroll-lock';
 import { formatRelativePreparedAt } from '../lib/native-model-prep';
 import type { WorkspaceWorkflowItem } from '../lib/native-workspace';
@@ -110,6 +111,7 @@ export function NativeWorkflowDetailDrawer({
     initialTab === 'api' && !canBindApi ? 'overview' : initialTab;
   const [activeTab, setActiveTab] = useState<WorkflowDetailDrawerTab>(resolvedInitialTab);
   const [coverBroken, setCoverBroken] = useState(false);
+  const drawerRef = useRef<HTMLElement | null>(null);
 
   useEffect(() => {
     setActiveTab(initialTab === 'api' && !canBindApi ? 'overview' : initialTab);
@@ -121,7 +123,9 @@ export function NativeWorkflowDetailDrawer({
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
+      if (e.key !== 'Escape') return;
+      if (drawerRef.current && isCoveredByOtherModal(drawerRef.current)) return;
+      onClose();
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
@@ -146,6 +150,7 @@ export function NativeWorkflowDetailDrawer({
   return (
     <div className={orgStyles.detailDrawerBackdrop} role="presentation" onClick={onClose}>
       <aside
+        ref={drawerRef}
         className={orgStyles.detailDrawer}
         role="dialog"
         aria-modal="true"

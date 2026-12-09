@@ -206,6 +206,7 @@ export function MossLayoutModal({
   });
   const [customWidthText, setCustomWidthText] = useState(() => String(draft.width));
   const [customHeightText, setCustomHeightText] = useState(() => String(draft.height));
+  const [metaText, setMetaText] = useState(() => (draft.summary.meta || []).join(', '));
   const [rightTab, setRightTab] = useState<'inspector' | 'ai'>(initialTab);
   const [jsonOpen, setJsonOpen] = useState(false);
   const [importText, setImportText] = useState('');
@@ -246,7 +247,10 @@ export function MossLayoutModal({
   const dragRef = useRef<DragState | null>(null);
   const refFileInputRef = useRef<HTMLInputElement | null>(null);
   const createdBlobUrlsRef = useRef<string[]>([]);
+  const mountedRef = useRef(true);
+  const aiSubmitSeqRef = useRef(0);
   const aiUnsubRef = useRef<(() => void) | null>(null);
+  const metaEditingRef = useRef(false);
   const aiTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const draftRef = useRef<MossLayoutDraft>(draft);
   draftRef.current = draft;
@@ -328,13 +332,23 @@ export function MossLayoutModal({
   }, [onClose, activeRef, refViewMode]);
 
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
+      aiSubmitSeqRef.current += 1;
       aiUnsubRef.current?.();
       aiUnsubRef.current = null;
       createdBlobUrlsRef.current.forEach((url) => URL.revokeObjectURL(url));
       createdBlobUrlsRef.current = [];
     };
   }, []);
+
+  const draftMetaJoined = (draft.summary.meta || []).join(', ');
+  useEffect(() => {
+    if (!metaEditingRef.current) {
+      setMetaText(draftMetaJoined);
+    }
+  }, [draftMetaJoined]);
 
   // Load LLM config & presets lazily when switching to AI tab
   useEffect(() => {
@@ -582,25 +596,21 @@ export function MossLayoutModal({
       ...(label === 'text' ? { text: '主视觉标题' } : {}),
       bbox: [x1, y1, Math.min(W, x1 + w), Math.min(H, y1 + h)],
     };
-    setDraft((old) => {
-      const items = [...old.items, newItem];
-      setSelectedIdx(items.length - 1);
-      return { ...old, items };
-    });
+    const nextIndex = draftRef.current.items.length;
+    setDraft((old) => ({ ...old, items: [...old.items, newItem] }));
+    setSelectedIdx(nextIndex);
     setError('');
   };
 
   const removeItem = (idx: number) => {
-    setDraft((old) => {
-      const nextItems = old.items.filter((_, i) => i !== idx);
-      if (nextItems.length === 0) {
-        setLockCoordinates(false);
-      }
-      return {
-        ...old,
-        items: nextItems,
-      };
-    });
+    const remaining = draftRef.current.items.length - 1;
+    setDraft((old) => ({
+      ...old,
+      items: old.items.filter((_, i) => i !== idx),
+    }));
+    if (remaining <= 0) {
+      setLockCoordinates(false);
+    }
     setSelectedIdx((i) => Math.max(0, i >= idx ? i - 1 : i));
     setError('');
   };
@@ -823,6 +833,7 @@ export function MossLayoutModal({
       moss_layout_draft: draftSnapshot,
     };
 
+    const seq = ++aiSubmitSeqRef.current;
     try {
       const res = await startLlmGeneration(
         {
@@ -852,6 +863,8 @@ export function MossLayoutModal({
         keyId(),
       );
 
+      if (!mountedRef.current || seq !== aiSubmitSeqRef.current) return;
+
       if (isFollowup) setAiFollowup('');
       setAiGen(res.generation);
       setAiStreamState(res.state);
@@ -859,18 +872,46 @@ export function MossLayoutModal({
       setAiRaw(res.generation.raw_output || '');
       setAiResultJson(res.generation.parsed?.json_output ?? (res.generation.parsed?.positive || null));
 
+      if (res.state === 'completed' || res.state === 'failed' || res.state === 'cancelled') {
+        if (res.state === 'completed' && autoBackfillRef.current) {
+          const candidate =
+            res.generation.parsed?.json_output ?? res.generation.parsed?.positive ?? res.generation.raw_output;
+          if (candidate) {
+            applyAiOutputToCanvas(candidate, lockCoordinatesRef.current);
+          }
+        }
+        return;
+      }
+
       aiUnsubRef.current = subscribeLlmGenerationStream(res.generation_id, {
-        onSnapshot: (snap) => applyAiSnapshot(snap, res.generation, false),
-        onThinkingDelta: (delta) => setAiThinking((prev) => prev + delta),
-        onContentDelta: (delta) => setAiRaw((prev) => prev + delta),
+        onSnapshot: (snap) => {
+          if (!mountedRef.current || seq !== aiSubmitSeqRef.current) return;
+          const isDone = snap.state === 'completed' || snap.state === 'failed' || snap.state === 'cancelled';
+          applyAiSnapshot(snap, res.generation, isDone);
+          if (isDone) {
+            aiUnsubRef.current?.();
+            aiUnsubRef.current = null;
+          }
+        },
+        onThinkingDelta: (delta) => {
+          if (!mountedRef.current || seq !== aiSubmitSeqRef.current) return;
+          setAiThinking((prev) => prev + delta);
+        },
+        onContentDelta: (delta) => {
+          if (!mountedRef.current || seq !== aiSubmitSeqRef.current) return;
+          setAiRaw((prev) => prev + delta);
+        },
         onTerminal: (_ev, snap) => {
+          if (!mountedRef.current || seq !== aiSubmitSeqRef.current) return;
           applyAiSnapshot(snap, res.generation, true);
           aiUnsubRef.current = null;
         },
         onConnectionError: (err) => {
+          if (!mountedRef.current || seq !== aiSubmitSeqRef.current) return;
           setAiError(`流式连接中断：${err.message}`);
           void getLlmGeneration(res.generation_id)
             .then((fresh) => {
+              if (!mountedRef.current || seq !== aiSubmitSeqRef.current) return;
               setAiGen(fresh);
               setAiStreamState(fresh.state);
               setAiThinking(fresh.thinking || '');
@@ -881,9 +922,13 @@ export function MossLayoutModal({
         },
       });
     } catch (cause) {
-      setAiError(apiMessage(cause));
+      if (mountedRef.current && seq === aiSubmitSeqRef.current) {
+        setAiError(apiMessage(cause));
+      }
     } finally {
-      setAiSubmitting(false);
+      if (mountedRef.current && seq === aiSubmitSeqRef.current) {
+        setAiSubmitting(false);
+      }
     }
   };
 
@@ -1487,20 +1532,29 @@ export function MossLayoutModal({
                         <label htmlFor="moss-meta-tags">风格标签 meta</label>
                         <input
                           id="moss-meta-tags"
-                          value={(draft.summary.meta || []).join(', ')}
+                          value={metaText}
                           placeholder="poster, editorial, comic"
-                          onChange={(e) =>
+                          onFocus={() => {
+                            metaEditingRef.current = true;
+                          }}
+                          onChange={(e) => {
+                            const raw = e.target.value;
+                            setMetaText(raw);
                             setDraft((old) => ({
                               ...old,
                               summary: {
                                 ...old.summary,
-                                meta: e.target.value
+                                meta: raw
                                   .split(/[,，]/)
                                   .map((s) => s.trim())
                                   .filter(Boolean),
                               },
-                            }))
-                          }
+                            }));
+                          }}
+                          onBlur={() => {
+                            metaEditingRef.current = false;
+                            setMetaText((draftRef.current.summary.meta || []).join(', '));
+                          }}
                         />
                       </div>
                     </div>
@@ -1605,7 +1659,7 @@ export function MossLayoutModal({
                             const nextLabel = e.target.value as MossItemLabel;
                             updateItem(safeIdx, {
                               label: nextLabel,
-                              ...(nextLabel === 'text' && !selectedItem.text ? { text: '主视觉标题' } : {}),
+                              text: nextLabel === 'text' ? (selectedItem.text || '主视觉标题') : undefined,
                             });
                           }}
                         >

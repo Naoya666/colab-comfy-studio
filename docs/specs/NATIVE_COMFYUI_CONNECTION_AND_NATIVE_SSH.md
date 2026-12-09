@@ -83,7 +83,7 @@ flowchart TB
 3. **软排空与强制断流严格分离**：
    - `native_draining=True`（软排空）**保持 SSH 隧道存活**，仅拒绝新的写入请求，允许既有 ComfyUI 队列、Drive VFS 上传与 `watchdog` 探测平稳完成；
    - 域转出、强停或租约终止时切断对应的 SSH 会话。会话由持久化的租约 ID、域代次和原生 bootstrap job ID 共同标识。旧会话的关闭通知和墓碑仅作用于该会话。
-4. **全路径模式固化与互斥**：普通启动（`_admit_locked`）、域转入（[transfer.py](../../api/app/gpu/transfer.py)）、自动恢复（[recovery.py](../../api/app/gpu/recovery.py)）以及配置保存/清除（`PUT/DELETE /setup`）全部在 `dispatch_lock` 下复核并固化 `native_connection_mode`。历史缺失该字段的 `job`/`lease` 一律固定视为 `"cloudflare_tunnel"`；域转出至创作域时清理旧模式与旧主机公钥。
+4. **全路径模式固化与互斥**：普通启动（`_admit_locked`）、历史域转入（v1 `transfer.py`，v2 已统一至纯原生架构）、自动恢复（[recovery.py](../../api/app/gpu/recovery.py)）以及配置保存/清除（`PUT/DELETE /setup`）全部在 `dispatch_lock` 下复核并固化 `native_connection_mode`。历史缺失该字段的 `job`/`lease` 一律固定视为 `"cloudflare_tunnel"`；域转出至创作域时清理旧模式与旧主机公钥。
 5. **端到端身份绑定（Fail-Closed）**：
    - 校验 `proxy_url` 必须属于受信任 Colab 代理域白名单且走标准 CA 校验的 HTTPS/WSS；
    - 通过 §4.3 的完整控制面状态链路绑定该会话的 `sshd` 主机公钥。SSH 握手必须通过 `known_hosts` 校验。
@@ -290,8 +290,8 @@ class SshTunnelAttemptState:
 | 入口路径 | 涉及文件 | 改造动作 |
 | --- | --- | --- |
 | 普通原生启动及待命重试 | [native.py](../../api/app/gpu/native.py#L522-L786)、[scheduler.py](../../api/app/gpu/scheduler.py) | 在 `dispatch_lock` 下解析并固化模式到 job 的 `execution_policy` 和 `snapshot`。创建或认领租约时写入同一模式、域代次以及本次 `native_bootstrap_job_id`，随后才提交 VM bootstrap |
-| 创作域 → 原生域 | [transfer.py](../../api/app/gpu/transfer.py#L233-L273) | 按目标模式复核账号资格。在域转入事务内将模式和本次会话标识一起固化到 bootstrap job 与租约，随后启动 VM 服务 |
-| 原生域 → 创作域 | [transfer.py](../../api/app/gpu/transfer.py) | 提交转出及 `native_ready=False` 后，关闭转出前的完整会话标识。转出完成后清除租约上的旧模式和主机公钥 |
+| 创作域 → 原生域 | 历史 v1 `transfer.py`（v2 已移除） | 按目标模式复核账号资格。在域转入事务内将模式和本次会话标识一起固化到 bootstrap job 与租约，随后启动 VM 服务 |
+| 原生域 → 创作域 | 历史 v1 `transfer.py`（v2 已移除） | 提交转出及 `native_ready=False` 后，关闭转出前的完整会话标识。转出完成后清除租约上的旧模式和主机公钥 |
 | L3 自动恢复 | [recovery.py](../../api/app/gpu/recovery.py) | 在恢复计划快照记录源会话模式。恢复 bootstrap 继承它并执行该模式的准入规则，随后按普通启动写入新租约 |
 | 历史 job / lease | 全模块统一 `resolve_lease_connection_mode()` | 升级前缺少模式字段的记录视为 `cloudflare_tunnel` |
 

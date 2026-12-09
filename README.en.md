@@ -17,8 +17,8 @@ Fresh deployments keep real GPUs disabled by default (`GPU_REAL_ENABLED=0`). Aft
 ## Key Capabilities
 
 ### 1. Native Quick-Create, Built-in Presets & Five Prompt Tools
-- **Auto-Parsed Native Quick-Create (`Create`)**: Reads ComfyUI workflows directly from Google Drive and automatically generates an editable form (positive/negative prompts, aspect ratios & resolution, multi-stage samplers, Shift / CLIP Skip, Seed, `LoadImage` reference uploads, LoRA weights, pre-upscale toggle, JSON prompt detection, and custom pinned node fields) connected live to your active Native ComfyUI instance.
-- **11 Zero-Plugin Built-in Native Presets** (8 Core + 3 Advanced): 100% ComfyUI v0.46+ core nodes and public Hugging Face weights covering **Anima Base, Illustrious / SDXL (T2I & I2I), MOSS-Image SFT, Krea-2 + MOSS Dual-Sampling, MiniMax H3 (I2V & Multi-Ref Video, 8-step & 20-step with audio), Fast Pixel Upscale, SeedVR2 Diffusion Upscale, and MOSS-Image AI Refine** — one-click import into Drive with no review/smoke gate ([Built-in Presets](docs/BUILTIN_WORKFLOWS.md)).
+- **Auto-Parsed Native Quick-Create (`Create`)**: Reads ComfyUI workflows directly from Google Drive and automatically generates an editable form (positive/negative prompts, aspect ratios & resolution, multi-stage samplers, Shift / CLIP Skip, Seed, `LoadImage` reference uploads, interactive inpainting mask editor, visual MOSS coordinate layout editor with reference comparison, LoRA weights, pre-upscale toggle, JSON prompt detection, and custom pinned node fields) connected live to your active Native ComfyUI instance.
+- **13 Zero-Plugin Built-in Native Presets** (8 Core + 5 Advanced): 100% ComfyUI v0.46+ core nodes and public Hugging Face weights covering **Anima Base, Illustrious / SDXL (T2I, I2I & Inpaint), MOSS-Image SFT (T2I, Inpaint & AI Refine), Krea-2 + MOSS Dual-Sampling, MiniMax H3 (I2V & Multi-Ref Video, 8-step & 20-step with audio), Fast Pixel Upscale, and SeedVR2 Diffusion Upscale** — one-click import into Drive with no review/smoke gate ([Built-in Presets](docs/BUILTIN_WORKFLOWS.md)).
 - **Integrated Prompt Workspace**:
   - **Built-in LLM Prompt Assistant**: Connects to any OpenAI-compatible API with SSE streaming, prompt rewrite/vision presets, workflow context notes, and SSRF controls.
   - **Multi-Engine Image Prompt Reversal**: Supports GPU-free **HF Space WD14**, **LLM Vision API**, and self-hosted **Colab engines** (WD14 v3, JoyCaption Beta One, Qwen-VL) with zero-compute WD14 threshold tuning and immediate source-image destruction after processing.
@@ -137,7 +137,7 @@ npm --prefix web run test:contract
 npm --prefix web run build
 ```
 
-Run end-to-end local Playwright browser verification with `uv run python scripts/verify_offline.py`. All automated tests run against isolated local databases and mock transports without calling Google or spending CU.
+Run end-to-end local Playwright browser verification with `uv run python scripts/verify_offline.py`. All automated tests run against isolated local databases and mock transports without calling Google or spending CU. GitHub Actions CI runs on manual `workflow_dispatch` triggers to test and publish multi-arch (`amd64` / `arm64`) GHCR images (see [`.github/workflows/ci.yml`](.github/workflows/ci.yml) and [Release Checklist](docs/GITHUB_RELEASE.md)).
 
 ---
 
