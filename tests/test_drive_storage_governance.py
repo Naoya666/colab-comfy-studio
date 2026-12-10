@@ -320,7 +320,7 @@ def test_phase1_9bucket_dual_metrics_truncation_snapshot_and_verified_trash(gov_
     assert ov["quota"]["usage_in_drive"] == 7500
     assert ov["other_google_services_bytes"] == 1500
 
-    # Verify 9 buckets & dual metering (size vs quota_bytes)
+    # Verify 11 buckets & dual metering (size vs quota_bytes)
     by_key = {c["key"]: c for c in ov["categories"]}
     assert set(by_key.keys()) == {
         "models_indexed",
@@ -330,6 +330,8 @@ def test_phase1_9bucket_dual_metrics_truncation_snapshot_and_verified_trash(gov_
         "native_plugins",
         "native_input",
         "native_workspace",
+        "train_datasets",
+        "train_runs",
         "studio_other",
         "studio_trash",
     }
@@ -1014,7 +1016,7 @@ def test_phase2_alembic_0016_upgrade_from_0015(tmp_path):
     conn.close()
 
     env = {**os.environ, "DATABASE_URL": f"sqlite:///{db_file}"}
-    res = subprocess.run([sys.executable, "-m", "alembic", "upgrade", "head"], env=env, capture_output=True, text=True)
+    res = subprocess.run([sys.executable, "-m", "alembic", "upgrade", "0016_drive_storage_governance"], env=env, capture_output=True, text=True)
     assert res.returncode == 0, res.stderr
 
     conn = sqlite3.connect(str(db_file))

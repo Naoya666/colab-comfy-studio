@@ -4,6 +4,7 @@ import {
   ChevronLeft,
   Cloud,
   Cpu,
+  Flame,
   HardDrive,
   LogOut,
   Monitor,
@@ -28,6 +29,7 @@ import { HfReverseSettings } from '../components/HfReverseSettings';
 import { LlmApiSettings } from '../components/LlmApiSettings';
 import { Card, Segmented } from '../components/ui';
 import { applyTheme, readStoredTheme, type ThemeMode } from '../lib/theme';
+import { loadShowTrainTab, saveShowTrainTab } from '../lib/train-prefs';
 import styles from '../gpu.module.css';
 
 interface SettingsNavItem {
@@ -113,6 +115,8 @@ export function SettingsPanel({
   onLocalStorageMutated,
   onAccountsChange,
   onGpuOrderChange,
+  showTrainTab: controlledShowTrainTab,
+  onShowTrainTabChange,
   onLogout,
   onBack,
 }: {
@@ -134,7 +138,16 @@ export function SettingsPanel({
   onLocalStorageMutated?: () => void;
   onAccountsChange?: (accounts: GpuAccount[]) => void;
   onGpuOrderChange?: (orderedSpecs: GpuSpecKey[]) => void;
+  showTrainTab?: boolean;
+  onShowTrainTabChange?: (enabled: boolean) => void;
 }) {
+  const [localShowTrainTab, setLocalShowTrainTab] = useState<boolean>(() => loadShowTrainTab());
+  const showTrainTab = controlledShowTrainTab ?? localShowTrainTab;
+  const toggleShowTrainTab = (next: boolean) => {
+    setLocalShowTrainTab(next);
+    saveShowTrainTab(next);
+    onShowTrainTabChange?.(next);
+  };
   const [localSection, setLocalSection] = useState<SettingsSection>(section);
   const [localStorageTab, setLocalStorageTab] = useState<StorageTab>(storageTab || 'drive');
   const activeStorageTab: StorageTab = onStorageTabChange ? (storageTab || 'drive') : localStorageTab;
@@ -416,6 +429,31 @@ export function SettingsPanel({
                   </div>
                   <div className={styles.appearanceControl}>
                     <ThemePicker />
+                  </div>
+                </div>
+
+                <div className={styles.settingsRow}>
+                  <div className={styles.settingsRowInfo}>
+                    <span className={styles.settingsRowIcon} aria-hidden>
+                      <Flame size={17} strokeWidth={1.6} />
+                    </span>
+                    <div>
+                      <h2>显示炼丹工作台（进阶功能）</h2>
+                      <p className="muted small">
+                        默认关闭以保持创作界面简洁；开启后在导航栏显示「炼丹」入口，并在作品库启用「加入数据集」快捷导入（仅控制界面入口显示，不影响后端接口）。
+                      </p>
+                    </div>
+                  </div>
+                  <div className={styles.settingsRowAction}>
+                    <label style={{ display: 'inline-flex', alignItems: 'center', gap: 8, cursor: 'pointer' }}>
+                      <input
+                        type="checkbox"
+                        aria-label="显示炼丹工作台（进阶功能）"
+                        checked={showTrainTab}
+                        onChange={(e) => toggleShowTrainTab(e.target.checked)}
+                      />
+                      <span className="small">{showTrainTab ? '已开启' : '已隐藏'}</span>
+                    </label>
                   </div>
                 </div>
 

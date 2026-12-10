@@ -89,6 +89,16 @@ class Settings(BaseSettings):
     llm_allowed_private_hosts: str = ""
     llm_http_proxy: str = ""
     llm_trust_env_proxy: bool = False
+    # LoRA Training Studio (Stage 1+ dataset & training operational guardrails)
+    lora_training_enabled: bool = True
+    lora_dataset_max_images: int = Field(default=500, ge=1, le=5000)
+    lora_dataset_max_zip_mb: int = Field(default=2048, ge=16, le=16384)
+    lora_dataset_upload_chunk_mb: int = Field(default=64, ge=1, le=100)
+    lora_dataset_max_export_mb: int = Field(default=4096, ge=64, le=16384)
+    lora_dataset_export_max_concurrency: int = Field(default=2, ge=1, le=8)
+    lora_dataset_allow_cross_account_import: bool = True
+    lora_caption_batch_flush_size: int = Field(default=5, ge=1, le=100)
+    lora_caption_max_borrow_images: int = Field(default=80, ge=1, le=500)
 
 
 if os.getenv("STUDIO_OFFLINE_TEST") == "1":

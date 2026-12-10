@@ -5,7 +5,7 @@ import type { GpuStatusActionTarget } from './lib/gpu-status-summary';
 import type { JobClearRequest } from './pages/JobsPage';
 import { useGalleryState, type NativePageMeta, type PendingNativePageTurn } from './hooks/useGalleryState';
 import {
-  Activity, Sparkles, Image as ImageIcon, Settings as SettingsIcon,
+  Activity, Flame, Sparkles, Image as ImageIcon, Settings as SettingsIcon,
   Triangle, Boxes, Workflow, Layers,
 } from 'lucide-react';
 import {
@@ -50,7 +50,12 @@ import {
   type SettingsSection,
   type StorageFocus,
   type StorageTab,
+  type TrainSubTab,
 } from './lib/route-state';
+import {
+  loadShowTrainTab,
+  TRAIN_TAB_PREF_EVENT,
+} from './lib/train-prefs';
 import { listDriveStorageAccounts, type DriveQuotaAlert } from './lib/drive-storage';
 import {
   instanceIdOf, keyId, record, uniqueBy,
@@ -69,6 +74,7 @@ const ComputePage = lazy(() => import('./pages/ComputePage').then((m) => ({ defa
 const JobDetailInspector = lazy(() => import('./components/JobDetailInspector').then((m) => ({ default: m.JobDetailInspector })));
 const GalleryViewer = lazy(() => import('./components/GalleryViewer').then((m) => ({ default: m.GalleryViewer })));
 const NativeGalleryPanel = lazy(() => import('./components/NativeGalleryPanel').then((m) => ({ default: m.NativeGalleryPanel })));
+const TrainStudioPage = lazy(() => import('./pages/TrainStudioPage').then((m) => ({ default: m.TrainStudioPage })));
 
 const mobileTabs: MainTab[] = ['创作', '原生 ComfyUI', '资产', '作品', '监控'];
 const desktopTabs: MainTab[] = ['创作', '原生 ComfyUI', '资产', '作品', '监控', '设置'];
@@ -77,6 +83,7 @@ const tabIcons: Record<MainTab, typeof Sparkles> = {
   '原生 ComfyUI': Workflow,
   资产: Layers,
   作品: ImageIcon,
+  炼丹: Flame,
   监控: Activity,
   设置: SettingsIcon,
 };
@@ -107,6 +114,9 @@ export default function App() {
   const [manualLogout, setManualLogout] = useState(hasStudioLogout);
   const [tab, setTab] = useState<MainTab>(initialRoute.tab);
   const [assetsSubTab, setAssetsSubTab] = useState<AssetsSubTab>(initialRoute.assetsSubTab);
+  const [trainSubTab, setTrainSubTab] = useState<TrainSubTab>(initialRoute.trainSubTab || 'datasets');
+  const [trainDatasetId, setTrainDatasetId] = useState<string>(initialRoute.trainDatasetId || '');
+  const [showTrainTab, setShowTrainTab] = useState<boolean>(() => loadShowTrainTab());
   const [computeSubTab, setComputeSubTab] = useState<ComputeSubTab>(initialRoute.computeSubTab);
   const [settingsSection, setSettingsSection] = useState<SettingsSection>(initialRoute.settingsSection);
   const [storageTab, setStorageTab] = useState<StorageTab>(initialRoute.storageTab || 'drive');
@@ -264,6 +274,25 @@ export default function App() {
     void favoriteNativeRef.current(asset);
   }, []);
 
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const onPrefChange = () => setShowTrainTab(loadShowTrainTab());
+    window.addEventListener(TRAIN_TAB_PREF_EVENT, onPrefChange);
+    window.addEventListener('storage', onPrefChange);
+    return () => {
+      window.removeEventListener(TRAIN_TAB_PREF_EVENT, onPrefChange);
+      window.removeEventListener('storage', onPrefChange);
+    };
+  }, []);
+
+  const visibleTabs = useMemo<MainTab[]>(() => {
+    const base = desktop ? desktopTabs : mobileTabs;
+    if (!showTrainTab) return base;
+    const idx = base.indexOf('作品');
+    if (idx === -1) return [...base, '炼丹'];
+    return [...base.slice(0, idx + 1), '炼丹', ...base.slice(idx + 1)];
+  }, [desktop, showTrainTab]);
+
   // Sync route state to URL hash & listen to browser back/forward
   const activeGalleryAssetId = tab === '作品' ? (gs.nativeViewer?.id || pendingGalleryAssetId) : '';
   const isTurningGalleryPage = Boolean(pendingNativePageTurn);
@@ -274,6 +303,7 @@ export default function App() {
     const nextHash = formatHashRoute({
       tab,
       assetsSubTab,
+      ...(tab === '炼丹' ? { trainSubTab, trainDatasetId } : {}),
       computeSubTab,
       settingsSection,
       ...(tab === '设置' && settingsSection === 'storage' ? { storageTab, storageFocus } : {}),
@@ -286,7 +316,7 @@ export default function App() {
     if (window.location.hash !== nextHash) {
       window.history.pushState(null, '', nextHash);
     }
-  }, [tab, assetsSubTab, computeSubTab, settingsSection, storageTab, storageFocus, detailId, activeGalleryAssetId, galleryPage, isTurningGalleryPage]);
+  }, [tab, assetsSubTab, trainSubTab, trainDatasetId, computeSubTab, settingsSection, storageTab, storageFocus, detailId, activeGalleryAssetId, galleryPage, isTurningGalleryPage]);
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
@@ -295,6 +325,8 @@ export default function App() {
       lastRouteHash.current = formatHashRoute(parsed);
       setTab(parsed.tab);
       setAssetsSubTab(parsed.assetsSubTab);
+      if (parsed.trainSubTab) setTrainSubTab(parsed.trainSubTab);
+      setTrainDatasetId(parsed.trainDatasetId || '');
       setComputeSubTab(parsed.computeSubTab);
       setSettingsSection(parsed.settingsSection);
       setStorageTab(parsed.storageTab || 'drive');
@@ -859,7 +891,7 @@ export default function App() {
       </header>
 
       <nav className="bottomNav" aria-label="工作区导航">
-        {(desktop ? desktopTabs : mobileTabs).map((item) => {
+        {visibleTabs.map((item) => {
           const Icon = tabIcons[item];
           return (
             <button
@@ -991,6 +1023,7 @@ export default function App() {
                 onBatchDelete={gs.batchRemoveNative}
                 onBatchDownload={gs.batchDownloadNative}
                 onOpenStorageGovernance={() => openDriveStorage('outputs')}
+                showTrainTab={showTrainTab}
               />
 
               {desktop && (
@@ -1006,6 +1039,17 @@ export default function App() {
                 </section>
               )}
             </div>
+          )}
+
+          {tab === '炼丹' && (
+            <TrainStudioPage
+              subTab={trainSubTab}
+              onSubTabChange={setTrainSubTab}
+              datasetId={trainDatasetId}
+              onDatasetIdChange={setTrainDatasetId}
+              onOpenGallery={() => navigate('作品')}
+              onToast={pushToast}
+            />
           )}
 
           {tab === '监控' && (
@@ -1079,6 +1123,8 @@ export default function App() {
                 if (detailId) setDetailRefresh((value) => value + 1);
               }}
               onAccountsChange={setAccounts}
+              showTrainTab={showTrainTab}
+              onShowTrainTabChange={setShowTrainTab}
               settings={settings}
               usage={usage}
               canEditGuard={adminRole}

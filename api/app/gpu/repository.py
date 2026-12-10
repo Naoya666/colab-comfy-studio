@@ -15,6 +15,7 @@ from app import db as db_module
 from app.db import Base, CommonMixin, Store, utc_isoformat, utcnow
 
 from .hashing import digest
+from .train_repository import TRAIN_TABLES
 
 
 class GpuJobRow(CommonMixin, Base):
@@ -117,7 +118,7 @@ _GPU_MODELS = {
     "allocation_cursors": GpuAllocationCursorRow,
     "operations": GpuOperationRow,
 }
-_GPU_TABLES = [model.__table__ for model in _GPU_MODELS.values()]
+_GPU_TABLES = [*[model.__table__ for model in _GPU_MODELS.values()], *TRAIN_TABLES]
 for _kind, _model in _GPU_MODELS.items():
     db_module.MODELS.setdefault("gpu_" + _kind, _model)
 

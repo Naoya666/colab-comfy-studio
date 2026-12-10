@@ -34,6 +34,7 @@ from .repository import (
     GpuOperationRow,
     ModelLibraryRow,
 )
+from .train_repository import TrainDatasetRow
 
 _COMPUTE_BINDINGS = {"native_api", "model_transfer"}
 _COPY_FIELDS = {"drive_account_id", "allow_allocation", "workflows"}
@@ -72,13 +73,49 @@ def _inventory(session, owner, account_id, accounts):
     storage_id = (storage.data or {}).get("account_id") if storage else None
     storage_id = storage_id or AccountService.default_account_id(owner)
     resolved = (accounts[storage_id].data or {}).get("drive_account_id") if storage_id in accounts else None
+    active_datasets = session.scalars(
+        select(TrainDatasetRow).where(
+            TrainDatasetRow.owner_id == owner,
+            TrainDatasetRow.state != "deleted",
+        )
+    ).all()
     if account_id in {storage_id, resolved}:
-        count = session.scalar(select(func.count()).select_from(ModelLibraryRow).where(ModelLibraryRow.owner_id == owner))
+        count = session.scalar(select(func.count()).select_from(ModelLibraryRow).where(ModelLibraryRow.owner_id == owner)) or 0
+        dataset_count = sum(
+            1
+            for ds in active_datasets
+            if (ds.data or {}).get("drive_account_id") in {None, "", storage_id, resolved, account_id}
+        )
+        reasons = []
+        if count:
+            reasons.append(f"已有 {count} 项模型索引")
+        if dataset_count:
+            reasons.append(f"已有 {dataset_count} 个炼丹数据集")
+        block_reason = f"{'且'.join(reasons)}，须先迁移或清理后再解绑" if reasons else None
         targets["model_library_storage"] = storage
-        bindings.append({"kind": "model_library_storage", "label": "模型库 Google Drive 存储账号",
-                         "storage": "gpu_files", "record_id": ident, "purpose": "drive", "model_count": count,
-                         "supports_auto_pool": False, "blocking": count > 0,
-                         **({"block_reason": f"已有 {count} 项模型索引，须先迁移文件与索引"} if count else {})})
+        bindings.append({"kind": "model_library_storage", "label": "模型库与炼丹 Google Drive 存储账号",
+                         "storage": "gpu_files", "record_id": ident, "purpose": "drive",
+                         "model_count": count, "dataset_count": dataset_count,
+                         "supports_auto_pool": False, "blocking": (count > 0 or dataset_count > 0),
+                         **({"block_reason": block_reason} if block_reason else {})})
+    else:
+        bound_datasets = [
+            ds for ds in active_datasets
+            if (ds.data or {}).get("drive_account_id") == account_id
+        ]
+        if bound_datasets:
+            ds_count = len(bound_datasets)
+            bindings.append({
+                "kind": "train_datasets",
+                "label": "炼丹数据集 Google Drive 存储绑定",
+                "storage": "train_datasets",
+                "record_id": bound_datasets[0].id,
+                "purpose": "drive",
+                "dataset_count": ds_count,
+                "supports_auto_pool": False,
+                "blocking": True,
+                "block_reason": f"已有 {ds_count} 个炼丹数据集存储在此 Drive 账号，须先迁移或删除数据集",
+            })
     dependents = [
         {"account_id": row.id, "alias": (row.data or {}).get("alias") or row.id}
         for row in accounts.values()
@@ -121,8 +158,10 @@ def protect_library_storage(service, account_id):
 
 
 def _check_library(inventory):
-    if any(item["kind"] == "model_library_storage" and item["blocking"] for item in inventory["bindings"]):
-        raise APIError("MODEL_LIBRARY_STORAGE_IN_USE", "模型库已有模型索引，请先迁移文件与索引", 409)
+    for item in inventory["bindings"]:
+        if item["kind"] in {"model_library_storage", "train_datasets"} and item.get("blocking"):
+            reason = item.get("block_reason") or "模型库已有模型索引，请先迁移文件与索引"
+            raise APIError("MODEL_LIBRARY_STORAGE_IN_USE", reason, 409)
 
 
 def _check_archive(inventory, *, clear_bindings=False):

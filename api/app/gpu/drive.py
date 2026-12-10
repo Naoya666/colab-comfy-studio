@@ -32,7 +32,7 @@ class _DriveTransportError(DriveError):
 
 
 FOLDER_MIME = "application/vnd.google-apps.folder"
-_ALLOWED_ROOTS = {"workflows", "outputs", "inputs", "registry", "presets"}
+_ALLOWED_ROOTS = {"workflows", "outputs", "inputs", "registry", "presets", "datasets", "training-runs"}
 _RETRYABLE_STATUSES = {429, 500, 502, 503, 504}
 _GOOGLE_UPLOAD_HOSTS = {"www.googleapis.com", "content.googleapis.com"}
 _RANGE_RE = re.compile(r"bytes\s*=\s*\d+-(\d+)", re.IGNORECASE)
@@ -915,6 +915,176 @@ class DriveStorage:
             return remote_sha.lower() == expected_hash.lower()
         downloaded = self._media_download(record["id"], limit)
         return downloaded == (len(raw), expected_hash)
+
+    def ensure_dataset_images_folder(self, dataset_id: str) -> tuple[str, str]:
+        """Ensure ``AI-Studio/<owner>/datasets/<dataset_id>/images`` exists and return ``(dataset_folder_id, images_folder_id)``."""
+        owner_folder = self._owner_folder()
+        datasets_root = self._cached_folder("datasets", "datasets", owner_folder)
+        dataset_folder = self._cached_folder(f"datasets/{dataset_id}", dataset_id, datasets_root)
+        images_folder = self._cached_folder(f"datasets/{dataset_id}/images", "images", dataset_folder)
+        return dataset_folder, images_folder
+
+    def copy_file_to_folder(
+        self,
+        source_file_id: str,
+        target_folder_id: str,
+        name: str,
+        *,
+        app_properties: dict[str, str] | None = None,
+    ) -> dict:
+        """Zero-traffic same-account Drive API server-side copy."""
+        body: dict = {"name": name, "parents": [target_folder_id]}
+        if app_properties:
+            body["appProperties"] = app_properties
+        response = self._request(
+            "POST",
+            f"{self.base_url}/files/{source_file_id}/copy",
+            params={"fields": "id,name,size,mimeType,sha256Checksum,md5Checksum,parents,appProperties"},
+            json_body=body,
+            retryable=False,
+        )
+        return self._ensure_ok(response, "文件复制")
+
+    def delete_file(self, file_id: str) -> bool:
+        """Delete a Drive file permanently; returns False if already missing (404)."""
+        response = self._request("DELETE", f"{self.base_url}/files/{file_id}", retryable=False)
+        if response.status_code == 404:
+            return False
+        if response.status_code < 200 or response.status_code >= 300:
+            raise DriveError(f"Drive 文件删除失败（HTTP {response.status_code}）")
+        return True
+
+    def start_resumable_upload(
+        self,
+        parent_folder_id: str,
+        name: str,
+        mime: str,
+        total_size: int | None = None,
+        *,
+        app_properties: dict[str, str] | None = None,
+    ) -> str:
+        """Initiate a Drive resumable upload session into ``parent_folder_id``."""
+        headers = {"X-Upload-Content-Type": mime}
+        if total_size is not None and total_size >= 0:
+            headers["X-Upload-Content-Length"] = str(total_size)
+        body: dict = {"name": name, "parents": [parent_folder_id], "mimeType": mime}
+        if app_properties:
+            body["appProperties"] = app_properties
+        response = self._request(
+            "POST",
+            self.upload_url + "/files",
+            params={"uploadType": "resumable", "fields": "id,name,size,mimeType,sha256Checksum,appProperties"},
+            json_body=body,
+            headers=headers,
+            retryable=False,
+        )
+        location = response.headers.get("location", "")
+        if response.status_code not in (200, 201) or not self._controlled_upload_location(location):
+            raise DriveError(f"Drive 可续传上传会话创建失败（HTTP {response.status_code}）")
+        return location
+
+    def upload_bytes_to_folder(
+        self,
+        parent_folder_id: str,
+        name: str,
+        content: bytes,
+        mime: str,
+        *,
+        app_properties: dict[str, str] | None = None,
+    ) -> dict:
+        """Upload in-memory bytes directly to a Drive folder via resumable upload."""
+        raw = bytes(content)
+        total = len(raw)
+        location = self.start_resumable_upload(
+            parent_folder_id,
+            name,
+            mime,
+            total,
+            app_properties=app_properties,
+        )
+        if total == 0:
+            response = self._request(
+                "PUT",
+                location,
+                content=b"",
+                retryable=False,
+                headers={"Content-Type": mime, "Content-Length": "0"},
+            )
+            return self._ensure_ok(response, "空文件上传")
+        chunk_size = 8 * 1024 * 1024
+        offset = 0
+        result: dict | None = None
+        while offset < total:
+            part = raw[offset : offset + chunk_size]
+            end = offset + len(part) - 1
+            response = self._request(
+                "PUT",
+                location,
+                content=part,
+                retryable=False,
+                headers={
+                    "Content-Type": mime,
+                    "Content-Range": f"bytes {offset}-{end}/{total}",
+                },
+            )
+            if response.status_code in (200, 201):
+                result = self._json(response)
+                break
+            if response.status_code == 308:
+                acked = self._range_end(response)
+                offset = acked + 1 if acked is not None else end + 1
+                continue
+            raise DriveError(f"Drive 文件上传失败（HTTP {response.status_code}）")
+        if not result or not result.get("id"):
+            raise DriveError("Drive 文件上传结果无效")
+        return result
+
+    def stream_upload_chunks(
+        self,
+        parent_folder_id: str,
+        name: str,
+        mime: str,
+        total_size: int,
+        chunks,
+        *,
+        app_properties: dict[str, str] | None = None,
+    ) -> dict:
+        """Upload a stream of exact-sized byte chunks to Drive with zero VPS disk staging."""
+        location = self.start_resumable_upload(
+            parent_folder_id,
+            name,
+            mime,
+            total_size,
+            app_properties=app_properties,
+        )
+        offset = 0
+        result: dict | None = None
+        for chunk in chunks:
+            if not chunk:
+                continue
+            part = bytes(chunk)
+            end = offset + len(part) - 1
+            response = self._request(
+                "PUT",
+                location,
+                content=part,
+                retryable=False,
+                headers={
+                    "Content-Type": mime,
+                    "Content-Range": f"bytes {offset}-{end}/{total_size}",
+                },
+            )
+            if response.status_code in (200, 201):
+                result = self._json(response)
+                offset = end + 1
+                break
+            if response.status_code == 308:
+                offset = end + 1
+                continue
+            raise DriveError(f"Drive 流式分块上传失败（HTTP {response.status_code}）")
+        if not result or not result.get("id"):
+            raise DriveError("Drive 流式上传未返回有效文件 ID")
+        return result
 
     def close(self) -> None:
         if self._owns_client:

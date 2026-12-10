@@ -1,5 +1,6 @@
-export type MainTab = '创作' | '原生 ComfyUI' | '资产' | '作品' | '监控' | '设置';
+export type MainTab = '创作' | '原生 ComfyUI' | '资产' | '作品' | '炼丹' | '监控' | '设置';
 export type AssetsSubTab = 'workflows' | 'models';
+export type TrainSubTab = 'datasets' | 'runs' | 'fizgig';
 export type ComputeSubTab = 'instances' | 'tasks' | 'billing' | 'guard';
 export type SettingsSection = 'accounts' | 'compute' | 'integrations' | 'storage' | 'general';
 export type StorageTab = 'drive' | 'local';
@@ -26,6 +27,18 @@ const ASSETS_SUB_TAB_SET = new Set<string>(ASSETS_SUB_TABS);
 
 export function isAssetsSubTab(value: string | null | undefined): value is AssetsSubTab {
   return Boolean(value && ASSETS_SUB_TAB_SET.has(value));
+}
+
+export const TRAIN_SUB_TABS: readonly TrainSubTab[] = [
+  'datasets',
+  'runs',
+  'fizgig',
+] as const;
+
+const TRAIN_SUB_TAB_SET = new Set<string>(TRAIN_SUB_TABS);
+
+export function isTrainSubTab(value: string | null | undefined): value is TrainSubTab {
+  return Boolean(value && TRAIN_SUB_TAB_SET.has(value));
 }
 
 export const COMPUTE_SUB_TABS: readonly ComputeSubTab[] = [
@@ -58,6 +71,8 @@ export function isSettingsSection(value: string | null | undefined): value is Se
 export interface RouteState {
   tab: MainTab;
   assetsSubTab: AssetsSubTab;
+  trainSubTab?: TrainSubTab;
+  trainDatasetId?: string;
   computeSubTab: ComputeSubTab;
   settingsSection: SettingsSection;
   storageTab?: StorageTab;
@@ -76,6 +91,7 @@ const SLUG_TO_TAB: Record<string, MainTab> = {
   workflows: '资产',
   models: '资产',
   gallery: '作品',
+  train: '炼丹',
   monitor: '监控',
   tasks: '监控',
   jobs: '监控',
@@ -88,6 +104,7 @@ const TAB_TO_SLUG: Record<MainTab, string> = {
   '原生 ComfyUI': 'native',
   资产: 'assets',
   作品: 'gallery',
+  炼丹: 'train',
   监控: 'monitor',
   设置: 'settings',
 };
@@ -159,7 +176,22 @@ export function parseHashRoute(hash: string): RouteState {
     }
   }
 
+  let trainSubTab: TrainSubTab = 'datasets';
+  let trainDatasetId = '';
+  if (tab === '炼丹') {
+    const candidate = sub || params.get('sub') || '';
+    if (isTrainSubTab(candidate)) {
+      trainSubTab = candidate;
+    }
+    if (trainSubTab === 'datasets') {
+      trainDatasetId = params.get('dataset') || '';
+    }
+  }
   const parsed: RouteState = { tab, assetsSubTab, computeSubTab, settingsSection, jobId, assetId, galleryPage };
+  if (tab === '炼丹') {
+    parsed.trainSubTab = trainSubTab;
+    if (trainDatasetId) parsed.trainDatasetId = trainDatasetId;
+  }
   if (storageTab) parsed.storageTab = storageTab;
   if (storageFocus) parsed.storageFocus = storageFocus;
   return parsed;
@@ -171,6 +203,13 @@ export function formatHashRoute(state: Omit<RouteState, 'galleryPage'> & { galle
   let path = slug;
   if (state.tab === '资产') {
     path = state.assetsSubTab === 'models' ? 'assets/models' : 'assets/workflows';
+  }
+  if (state.tab === '炼丹') {
+    const sub = state.trainSubTab && isTrainSubTab(state.trainSubTab) ? state.trainSubTab : 'datasets';
+    path = `train/${sub}`;
+    if (sub === 'datasets' && state.trainDatasetId) {
+      params.set('dataset', state.trainDatasetId);
+    }
   }
   if (state.tab === '监控' && state.computeSubTab && state.computeSubTab !== 'instances') {
     path = `monitor/${state.computeSubTab}`;

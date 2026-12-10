@@ -112,8 +112,15 @@ class ModelLibrary:
             raise ModelError("Drive 存储账号不存在或不属于当前用户")
         resolved = AccountService(self.repo, self.owner).resolve_drive_account_id(account_id)
         old = self.storage_settings()
-        if self.models() and old.get("account_id") != resolved:
-            raise ModelError("已有模型索引，不能直接切换存储账号；请先迁移文件与索引")
+        if old.get("account_id") != resolved:
+            if self.models():
+                raise ModelError("已有模型索引，不能直接切换存储账号；请先迁移文件与索引")
+            if hasattr(self.repo, "store"):
+                from .train_repository import TrainRepository
+
+                dataset_count = TrainRepository(self.repo.store).count_active_datasets(self.owner)
+                if dataset_count > 0:
+                    raise ModelError(f"已有 {dataset_count} 个炼丹数据集存储于当前 Drive，不能直接切换存储账号")
         ident = hashlib.sha256(f"model-storage:{self.owner}".encode()).hexdigest()
         data = {"kind": "model_library_storage", "account_id": resolved}
         if old.get("id"):

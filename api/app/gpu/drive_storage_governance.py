@@ -1276,7 +1276,7 @@ def preview_cleanup(
         else:
             selected = pool_items
 
-        protected_roots = {"models", "native-comfy"}
+        protected_roots = {"models", "native-comfy", "datasets", "training-runs"}
         for item in selected:
             fid = str(item["id"])
             path = str(item.get("path") or "")

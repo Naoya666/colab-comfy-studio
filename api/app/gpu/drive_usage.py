@@ -35,6 +35,8 @@ _ACTIVE_CATEGORY_META: tuple[tuple[str, str, str], ...] = (
     ("native_plugins", "自定义节点归档", "native-comfy/plugins/ 与旧版 custom_nodes 归档"),
     ("native_input", "原生上传参考素材", "native-comfy/input/ 中上传的参考图与视频素材"),
     ("native_workspace", "原生工作流与配置", "native-comfy/user、warmup 与工作流归档配置"),
+    ("train_datasets", "炼丹数据集", "datasets/ 中的 LoRA 炼丹数据集原图与元数据"),
+    ("train_runs", "炼丹产物与状态", "training-runs/ 中的训练检查点、样图与断点状态"),
     ("studio_other", "其他 Studio 残留", "runtime-cache、旧版 outputs 及其他顶层目录"),
 )
 
@@ -163,6 +165,10 @@ def _classify_path(rel_parts: tuple[str, ...], file_id: str, indexed_ids: set[st
         if sub == "input":
             return "native_input"
         return "native_workspace"
+    if top == "datasets":
+        return "train_datasets"
+    if top == "training-runs":
+        return "train_runs"
     return "studio_other"
 
 

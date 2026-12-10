@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ArrowDownWideNarrow, Calendar, Check, CheckSquare, ChevronDown, ChevronLeft, ChevronRight, Cloud, CloudOff, CloudUpload, Film, Folder, Globe, HardDrive, Image as ImageIcon, Loader2, Play, RefreshCw, Search, SlidersHorizontal, Sparkles, Star, Trash2, Workflow, X } from 'lucide-react';
+import { ArrowDownWideNarrow, Calendar, Check, CheckSquare, ChevronDown, ChevronLeft, ChevronRight, Cloud, CloudOff, CloudUpload, Database, Film, Folder, Globe, HardDrive, Image as ImageIcon, Loader2, Play, RefreshCw, Search, SlidersHorizontal, Sparkles, Star, Trash2, Workflow, X } from 'lucide-react';
 import {
   apiMessage,
   backfillNativeOutputAttributions,
@@ -34,6 +34,7 @@ import { bytesLabel } from '../lib/model-library';
 import type { NativePageMeta, PendingNativePageTurn } from '../hooks/useGalleryState';
 import { BatchZipDownloadButton } from './BatchZipDownloadButton';
 import { ConfirmDialog } from './Feedback';
+import { GalleryImportDatasetModal } from './GalleryImportDatasetModal';
 import { ImgBedAssetModal } from './ImgBedAssetModal';
 import { ImgBedBatchModal, type ImgBedBatchAction } from './ImgBedBatchModal';
 import styles from '../gpu.module.css';
@@ -133,6 +134,7 @@ export function NativeGalleryPanel({
   onBatchDelete,
   onBatchDownload,
   onOpenStorageGovernance,
+  showTrainTab = false,
 }: {
   inspectedId?: string;
   initialAssetId?: string;
@@ -156,7 +158,9 @@ export function NativeGalleryPanel({
   onBatchDelete?: (ids: string[]) => Promise<{ removedIds: string[]; error?: string }>;
   onBatchDownload?: (ids: string[], mode: ImageDownloadMode) => Promise<{ error?: string }>;
   onOpenStorageGovernance?: () => void;
+  showTrainTab?: boolean;
 }) {
+  const [datasetImportOpen, setDatasetImportOpen] = useState(false);
   const [filter, setFilter] = useState<Filter>('all');
   const [sort, setSort] = useState<'newest' | 'largest'>('newest');
   const [storageFilter, setStorageFilter] = useState<'all' | 'on_drive' | 'offloaded'>('all');
@@ -976,6 +980,16 @@ export function NativeGalleryPanel({
                 onDownload={(mode) => void executeBatchDownload(mode)}
               />
             )}
+            {showTrainTab && (
+              <button
+                type="button"
+                className="button secondary small"
+                disabled={!activeCheckedIds.length}
+                onClick={() => setDatasetImportOpen(true)}
+              >
+                <Database size={14} aria-hidden />加入数据集 ({activeCheckedIds.length})
+              </button>
+            )}
             <button
               type="button"
               className="button secondary small"
@@ -1560,6 +1574,16 @@ export function NativeGalleryPanel({
               onDownload={(mode) => void executeBatchDownload(mode)}
             />
           )}
+          {showTrainTab && (
+            <button
+              type="button"
+              className="button secondary small"
+              disabled={!activeCheckedIds.length}
+              onClick={() => setDatasetImportOpen(true)}
+            >
+              <Database size={14} aria-hidden />数据集 ({activeCheckedIds.length})
+            </button>
+          )}
           <button
             type="button"
             className="button secondary small"
@@ -1614,6 +1638,19 @@ export function NativeGalleryPanel({
           onClose={() => setQuickImgBedAssetId(null)}
           onAssetUpdated={(updated) => handleNativeAssetsUpdated([updated])}
           onToast={(msg, tone) => onToast?.(msg, tone)}
+        />
+      )}
+
+      {showTrainTab && (
+        <GalleryImportDatasetModal
+          open={datasetImportOpen}
+          fileIds={activeCheckedIds}
+          onClose={() => setDatasetImportOpen(false)}
+          onImported={(summary) => {
+            onToast?.(summary, 'success');
+            setCheckedIds(new Set());
+            setBatchMode(false);
+          }}
         />
       )}
 

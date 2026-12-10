@@ -65,6 +65,7 @@ from .studio_sessions import (
     revoke_studio_session,
 )
 from .telegram_routes import router as telegram_router
+from .train_routes import router as train_router
 
 
 def usage(st, owner):
@@ -731,6 +732,7 @@ app.include_router(assets_router)
 app.include_router(prompt_library_router)
 app.include_router(llm_settings_router)
 app.include_router(llm_router)
+app.include_router(train_router)
 
 
 @app.exception_handler(GoogleAuthStateError)
