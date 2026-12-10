@@ -1472,6 +1472,7 @@ export interface NativeOutputAsset {
   origin?: NativeOutputOrigin | null;
   api_key_name?: string | null;
   thumbnail_url: string;
+  preview_url?: string | null;
   content_url: string;
   account_id?: string | null;
   account_alias?: string | null;
@@ -1783,6 +1784,7 @@ export const cancelRecoveryPlan = (planId: string, idempotencyKey?: string) =>
 
 export type LocalStorageCleanupAction =
   | 'thumb_cache'
+  | 'preview_cache'
   | 'reverse_thumbs'
   | 'llm_thumbs'
   | 'llm_history'
@@ -1827,6 +1829,7 @@ export interface LocalStorageOverview {
   disk: LocalStorageDiskUsage;
   studio_total_bytes: number;
   safe_reclaimable_bytes: number;
+  preview_cache_limit_bytes?: number;
   unfavorited_bytes: number;
   unfavorited_count: number;
   uploaded_local_bytes?: number;

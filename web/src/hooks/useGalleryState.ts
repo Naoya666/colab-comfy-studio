@@ -152,6 +152,9 @@ export function useGalleryState({
   const activeNavIndex = activeViewerItem && pageLocalIndex >= 0
     ? globalPageOffset + pageLocalIndex
     : -1;
+  const nextPreviewUrl = activeViewerItem && pageLocalIndex >= 0 && pageLocalIndex + 1 < nativeNavList.length
+    ? (nativeNavList[pageLocalIndex + 1].preview_url || null)
+    : null;
 
   const closeViewers = useCallback(() => {
     setNativeViewer(null);
@@ -329,6 +332,7 @@ export function useGalleryState({
     activeViewerItem,
     activeNavCount,
     activeNavIndex,
+    nextPreviewUrl,
     inlineViewer,
     confirmDeleteNative,
     setConfirmDeleteNative,

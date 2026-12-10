@@ -248,6 +248,18 @@ test('batch ZIP download and local storage governance clients match backend cont
   assert.deepEqual(result.body, { action: 'thumb_cache', confirmed: true });
 
   requests = [];
+  result = await jsonBody(api.previewLocalStorageCleanup({ action: 'preview_cache' }));
+  assert.equal(result.request.url, '/api/gpu/storage/local/cleanup/preview');
+  assert.equal(result.request.init.method, 'POST');
+  assert.deepEqual(result.body, { action: 'preview_cache' });
+
+  requests = [];
+  result = await jsonBody(api.executeLocalStorageCleanup({ action: 'preview_cache', confirmed: true }));
+  assert.equal(result.request.url, '/api/gpu/storage/local/cleanup');
+  assert.equal(result.request.init.method, 'POST');
+  assert.deepEqual(result.body, { action: 'preview_cache', confirmed: true });
+
+  requests = [];
   result = await jsonBody(api.vacuumLocalSqlite());
   assert.equal(result.request.url, '/api/gpu/storage/local/vacuum');
   assert.equal(result.request.init.method, 'POST');

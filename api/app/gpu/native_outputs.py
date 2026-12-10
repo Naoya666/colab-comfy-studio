@@ -7,11 +7,13 @@ import io
 import json
 import logging
 import math
+import os
 import re
 import threading
 import time
 import uuid
 from collections import defaultdict, deque
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -19,7 +21,7 @@ from urllib.parse import quote, urljoin, urlsplit
 from zoneinfo import ZoneInfo
 
 import httpx
-from PIL import Image
+from PIL import Image, ImageOps
 
 from app.common import APIError
 from app.config import settings
@@ -60,6 +62,11 @@ MAX_BULK_PAGES = 25
 MAX_SUBTREE_PAGES_PER_FOLDER = 25
 MAX_CHANGE_PAGES = 20
 MAX_THUMB_SOURCE_BYTES = 32 * 1024 * 1024
+PREVIEW_MAX_DIM = 1600
+PREVIEW_WEBP_QUALITY = 88
+MAX_PREVIEW_SOURCE_BYTES = 64 * 1024 * 1024
+_MAX_PREVIEW_PIXELS = 40_000_000
+_PREVIEW_MTIME_TOUCH_INTERVAL = 60.0
 
 SNAPSHOT_SCHEMA = 1
 SNAPSHOT_KIND = "native_outputs_index"
@@ -84,6 +91,9 @@ _DAILY_STATS_LOCK = threading.Lock()
 _CACHE_GEN: dict[tuple[str, str | None], int] = {}
 _OWNER_CACHE_GEN: dict[str, int] = {}
 _GLOBAL_CACHE_GEN: list[int] = [0]
+_PREVIEW_LOCKS_GUARD = threading.Lock()
+_PREVIEW_LOCKS: dict[tuple[str, str, str], tuple[threading.Lock, int]] = {}
+_PREVIEW_TRIM_LOCK = threading.Lock()
 
 
 def _snapshot_cache_generation(cache_key: tuple[str, str | None]) -> tuple[int, int, int]:
@@ -402,6 +412,170 @@ def _clear_thumbs(owner_id: str, file_id: str) -> None:
         item.unlink(missing_ok=True)
 
 
+def native_preview_cache_root() -> Path:
+    root = (settings.data_dir / "native-preview-cache").resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    return root
+
+
+def _preview_dir(owner_id: str) -> Path:
+    owner_hash = hashlib.sha256(owner_id.encode()).hexdigest()[:20]
+    path = (native_preview_cache_root() / owner_hash).resolve()
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def _safe_revision_token(revision: str) -> str:
+    return re.sub(r"[^A-Za-z0-9_-]+", "", str(revision or ""))[:32] or "v0"
+
+
+def _preview_path(owner_id: str, file_id: str, revision: str) -> Path:
+    safe_rev = _safe_revision_token(revision)
+    root = _preview_dir(owner_id)
+    target = (root / f"{file_id}-{safe_rev}.webp").resolve()
+    if not target.is_relative_to(root):
+        raise APIError("INVALID_FILE_ID", "无效的预览图路径", 400)
+    return target
+
+
+def _clear_previews(owner_id: str, file_id: str) -> None:
+    root = (settings.data_dir / "native-preview-cache").resolve()
+    owner_hash = hashlib.sha256(owner_id.encode()).hexdigest()[:20]
+    owner_dir = (root / owner_hash).resolve()
+    if not owner_dir.is_dir() or not owner_dir.is_relative_to(root):
+        return
+    for item in owner_dir.glob(f"{file_id}-*.webp"):
+        item.unlink(missing_ok=True)
+
+
+def _preview_url_for(file_id: str, mime: str, revision: str | None) -> str | None:
+    norm_mime = str(mime or "").lower()
+    if not norm_mime.startswith("image/") or norm_mime == "image/gif":
+        return None
+    rev = str(revision or "0")
+    return f"/api/gpu/native/outputs/{quote(file_id, safe='')}/preview?v={quote(rev[:16], safe='')}"
+
+
+@contextmanager
+def _preview_flight_lock(owner_id: str, file_id: str, safe_rev: str):
+    key = (owner_id, file_id, safe_rev)
+    with _PREVIEW_LOCKS_GUARD:
+        entry = _PREVIEW_LOCKS.get(key)
+        if entry is None:
+            lock = threading.Lock()
+            _PREVIEW_LOCKS[key] = (lock, 1)
+        else:
+            lock, refs = entry
+            _PREVIEW_LOCKS[key] = (lock, refs + 1)
+    try:
+        with lock:
+            yield
+    finally:
+        with _PREVIEW_LOCKS_GUARD:
+            cur = _PREVIEW_LOCKS.get(key)
+            if cur is not None:
+                cur_lock, refs = cur
+                if refs <= 1:
+                    _PREVIEW_LOCKS.pop(key, None)
+                else:
+                    _PREVIEW_LOCKS[key] = (cur_lock, refs - 1)
+
+
+def _preview_cache_max_bytes() -> int:
+    return max(1, int(settings.native_preview_cache_mb)) * 1024 * 1024
+
+
+def _touch_cache_mtime(path: Path) -> None:
+    try:
+        st = path.stat()
+        if (time.time() - st.st_mtime) > _PREVIEW_MTIME_TOUCH_INTERVAL:
+            os.utime(path, None)
+    except OSError:
+        pass
+
+
+def trim_native_preview_cache(
+    *,
+    max_bytes: int | None = None,
+    exclude_path: Path | None = None,
+    root: Path | None = None,
+) -> int:
+    """Evict least-recently-used preview WebP files globally across all owners when over budget."""
+    limit = _preview_cache_max_bytes() if max_bytes is None else max(0, int(max_bytes))
+    cache_root = (
+        root.resolve()
+        if root is not None
+        else (settings.data_dir / "native-preview-cache").resolve()
+    )
+    if not cache_root.is_dir() or cache_root.is_symlink():
+        return 0
+    exclude_resolved: Path | None = None
+    if exclude_path is not None:
+        try:
+            exclude_resolved = exclude_path.resolve()
+        except OSError:
+            exclude_resolved = None
+    entries: list[tuple[float, int, Path]] = []
+    total_bytes = 0
+    for dirpath, dirnames, filenames in os.walk(cache_root, followlinks=False):
+        dir_p = Path(dirpath)
+        dirnames[:] = [d for d in dirnames if not (dir_p / d).is_symlink()]
+        for name in filenames:
+            if name.startswith(".") or not name.endswith(".webp"):
+                continue
+            fp = dir_p / name
+            try:
+                if fp.is_symlink():
+                    continue
+                st_info = fp.lstat()
+                if not os.path.isfile(fp):
+                    continue
+            except OSError:
+                continue
+            total_bytes += int(st_info.st_size)
+            try:
+                if exclude_resolved is not None and fp.resolve() == exclude_resolved:
+                    continue
+            except OSError:
+                pass
+            entries.append((float(st_info.st_mtime), int(st_info.st_size), fp))
+    if total_bytes <= limit:
+        return 0
+    entries.sort(key=lambda item: item[0])
+    removed = 0
+    for _mtime, sz, fp in entries:
+        if total_bytes <= limit:
+            break
+        try:
+            fp.unlink(missing_ok=True)
+        except OSError:
+            continue
+        total_bytes -= sz
+        removed += 1
+    return removed
+
+
+def _schedule_preview_cache_trim(exclude_path: Path | None = None) -> None:
+    if not _PREVIEW_TRIM_LOCK.acquire(blocking=False):
+        return
+    captured_root = (settings.data_dir / "native-preview-cache").resolve()
+    captured_limit = _preview_cache_max_bytes()
+
+    def _worker() -> None:
+        try:
+            trim_native_preview_cache(
+                max_bytes=captured_limit,
+                exclude_path=exclude_path,
+                root=captured_root,
+            )
+        except Exception:  # noqa: BLE001
+            log.debug("Native preview cache trim failed", exc_info=True)
+        finally:
+            _PREVIEW_TRIM_LOCK.release()
+
+    threading.Thread(target=_worker, name="native-preview-lru-trim", daemon=True).start()
+
+
 def _find_owner_folder(drive: DriveStorage, owner_id: str) -> str | None:
     root_id = None
     files = drive._repo_files()
@@ -477,6 +651,7 @@ def _build_output_item(
         "thumbnail_link": entry.get("thumbnailLink"),
         "revision": rev,
         "thumbnail_url": f"/api/gpu/native/outputs/{quote(fid, safe='')}/thumbnail?v={quote(rev[:16], safe='')}",
+        "preview_url": _preview_url_for(fid, mime, rev),
         "content_url": f"/api/gpu/native/outputs/{quote(fid, safe='')}/content",
         "parent_id": resolved_parent,
         "account_id": account_id,
@@ -1234,6 +1409,15 @@ def _public_output_item(
         "origin": attr.get("origin") or None,
         "api_key_name": attr.get("api_key_name") or None,
         "thumbnail_url": item["thumbnail_url"],
+        "preview_url": (
+            item["preview_url"]
+            if "preview_url" in item
+            else _preview_url_for(
+                str(item["id"]),
+                str(item.get("mime") or ""),
+                str(item.get("revision") or item.get("md5") or item.get("modified_at") or "0"),
+            )
+        ),
         "content_url": item["content_url"],
         "account_id": item.get("account_id"),
         "account_alias": item.get("account_alias"),
@@ -1856,6 +2040,19 @@ def _fetch_bounded_thumb_bytes(
     return None
 
 
+def _lanczos_resample():
+    return getattr(getattr(Image, "Resampling", Image), "LANCZOS", Image.BICUBIC)
+
+
+def _webp_mode_image(image: Image.Image, *, preserve_alpha: bool = False) -> Image.Image:
+    if preserve_alpha and (
+        image.mode in ("RGBA", "LA")
+        or (image.mode == "P" and "transparency" in getattr(image, "info", {}))
+    ):
+        return image.convert("RGBA")
+    return image.convert("RGB")
+
+
 def _encode_webp_thumbnail(raw_bytes: bytes) -> bytes:
     with Image.open(io.BytesIO(raw_bytes)) as image:
         if image.width * image.height > _MAX_THUMB_PIXELS:
@@ -1865,6 +2062,52 @@ def _encode_webp_thumbnail(raw_bytes: bytes) -> bytes:
         mode = "RGBA" if image.mode in {"RGBA", "LA"} else "RGB"
         image.convert(mode).save(out, "WEBP", quality=80)
         return out.getvalue()
+
+
+def _encode_webp_hd_preview(
+    raw_bytes: bytes,
+    *,
+    max_dim: int = PREVIEW_MAX_DIM,
+    quality: int = PREVIEW_WEBP_QUALITY,
+    also_thumbnail: bool = False,
+) -> tuple[bytes | None, bytes | None]:
+    """Encode a 1600px HD WebP preview (preserving alpha); optionally also build a 480px WebP thumbnail.
+
+    Returns ``(None, None)`` for animated images (GIF / animated WebP) so callers can serve
+    original bytes without stripping animation frames.
+    """
+    with Image.open(io.BytesIO(raw_bytes)) as opened:
+        if getattr(opened, "is_animated", False) and getattr(opened, "n_frames", 1) > 1:
+            return None, None
+        if opened.width * opened.height > _MAX_PREVIEW_PIXELS:
+            raise ValueError("image dimensions exceed preview safety limit")
+        image = ImageOps.exif_transpose(opened)
+        hd = _webp_mode_image(image, preserve_alpha=True)
+        hd.thumbnail((max_dim, max_dim), _lanczos_resample())
+        out_hd = io.BytesIO()
+        hd.save(out_hd, "WEBP", quality=quality)
+        hd_bytes = out_hd.getvalue()
+
+        thumb_bytes: bytes | None = None
+        if also_thumbnail:
+            thumb = _webp_mode_image(image, preserve_alpha=True)
+            thumb.thumbnail((480, 480), _lanczos_resample())
+            out_thumb = io.BytesIO()
+            thumb.save(out_thumb, "WEBP", quality=80)
+            thumb_bytes = out_thumb.getvalue()
+
+        return hd_bytes, thumb_bytes
+
+
+def _atomic_write_bytes(target: Path, payload: bytes) -> bool:
+    tmp = target.with_name(f".{target.name}.{uuid.uuid4().hex[:8]}.tmp")
+    try:
+        tmp.write_bytes(payload)
+        tmp.replace(target)
+        return True
+    except OSError:
+        tmp.unlink(missing_ok=True)
+        return False
 
 
 def _cached_item_for_account(
@@ -2021,6 +2264,227 @@ def get_native_output_thumbnail(
         except OSError:
             tmp.unlink(missing_ok=True)
         return webp, "image/webp"
+    finally:
+        if owns and storage._owns_client:
+            storage.client.close()
+
+
+def get_native_output_preview(
+    repo,
+    owner_id: str,
+    file_id: str,
+    *,
+    drive: DriveStorage | None = None,
+) -> dict[str, Any]:
+    """Return a 1600px HD WebP preview (with global LRU disk cache), or signal content fallback."""
+    from app import imgbed_routes
+    from app.integrations.imgbed import ImgBedError
+
+    from . import drive_outputs_governance
+
+    if not FILE_ID_RE.fullmatch(file_id or ""):
+        raise APIError("INVALID_FILE_ID", "无效的原生作品文件 ID", 400)
+
+    store = getattr(repo, "store", repo)
+    resolved_id = (
+        drive_outputs_governance.resolve_output_redirect(store, owner_id, file_id)
+        if store is not None
+        else file_id
+    )
+
+    offloaded = (
+        drive_outputs_governance.get_offloaded_output(store, owner_id, resolved_id)
+        if store is not None
+        else None
+    )
+    if offloaded is not None:
+        mime = str(offloaded.get("mime") or "image/png").lower()
+        if not mime.startswith("image/") or mime == "image/gif":
+            return {"kind": "fallback_content", "file_id": resolved_id}
+        declared_size = int(offloaded.get("size") or 0)
+        if declared_size > MAX_PREVIEW_SOURCE_BYTES:
+            return {"kind": "fallback_content", "file_id": resolved_id}
+        rev = str(offloaded.get("md5") or offloaded.get("modified_at") or offloaded.get("offloaded_at") or "0")
+        safe_rev = _safe_revision_token(rev)
+        cache_file = _preview_path(owner_id, resolved_id, rev)
+        if cache_file.is_file():
+            _touch_cache_mtime(cache_file)
+            return {
+                "kind": "bytes",
+                "data": cache_file.read_bytes(),
+                "media_type": "image/webp",
+                "file_id": resolved_id,
+                "rev": safe_rev,
+                "cached": True,
+            }
+        with _preview_flight_lock(owner_id, resolved_id, safe_rev):
+            if cache_file.is_file():
+                _touch_cache_mtime(cache_file)
+                return {
+                    "kind": "bytes",
+                    "data": cache_file.read_bytes(),
+                    "media_type": "image/webp",
+                    "file_id": resolved_id,
+                    "rev": safe_rev,
+                    "cached": True,
+                }
+            ib = get_native_output_imgbed(store, owner_id, resolved_id) or offloaded.get("imgbed")
+            if not isinstance(ib, dict) or not ib.get("url"):
+                raise APIError("IMGBED_NOT_UPLOADED", "该托管作品缺少有效的图床链接", 404)
+            with imgbed_routes._open_client(store, owner_id) as (ib_client, cfg):
+                allow_auth = imgbed_routes._sites_match(ib.get("base_url"), cfg.get("base_url"))
+                try:
+                    raw_bytes, _ctype = ib_client.download_file(
+                        str(ib["url"]),
+                        max_bytes=MAX_PREVIEW_SOURCE_BYTES,
+                        allow_auth=allow_auth,
+                    )
+                except ImgBedError as exc:
+                    imgbed_routes._raise_imgbed_error(exc)
+            try:
+                hd_bytes, _ = _encode_webp_hd_preview(raw_bytes, also_thumbnail=False)
+            except Exception:  # noqa: BLE001
+                return {"kind": "fallback_content", "file_id": resolved_id}
+            if hd_bytes is None:
+                return {
+                    "kind": "bytes",
+                    "data": raw_bytes,
+                    "media_type": mime,
+                    "file_id": resolved_id,
+                    "rev": safe_rev,
+                    "cached": False,
+                    "fallback": True,
+                }
+            if _atomic_write_bytes(cache_file, hd_bytes):
+                _schedule_preview_cache_trim(exclude_path=cache_file)
+            return {
+                "kind": "bytes",
+                "data": hd_bytes,
+                "media_type": "image/webp",
+                "file_id": resolved_id,
+                "rev": safe_rev,
+                "cached": False,
+            }
+
+    file_id = resolved_id
+    # Fast path: serve from local preview cache using owner's cached Drive index without touching Drive.
+    if drive is None and _open_drive is _DEFAULT_OPEN_DRIVE:
+        account_id, account_alias = resolve_owner_drive_account(repo, owner_id)
+        if account_id is None and account_alias is None:
+            raise APIError("DRIVE_NOT_CONNECTED", "尚未连接 Google Drive 账号，请先在「设置」中完成授权", 409)
+        cached_item = _cached_item_for_account(owner_id, account_id, file_id, repo=repo, allow_stale=True)
+        if cached_item is not None:
+            cached_mime = str(cached_item.get("mime") or "").lower()
+            if not cached_mime.startswith("image/") or cached_mime == "image/gif":
+                return {"kind": "fallback_content", "file_id": file_id}
+            rev = str(cached_item.get("revision") or "0")
+            fast_file = _preview_path(owner_id, file_id, rev)
+            if fast_file.is_file():
+                _touch_cache_mtime(fast_file)
+                return {
+                    "kind": "bytes",
+                    "data": fast_file.read_bytes(),
+                    "media_type": "image/webp",
+                    "file_id": file_id,
+                    "rev": _safe_revision_token(rev),
+                    "cached": True,
+                }
+
+    item, storage, owns = resolve_output_item(repo, owner_id, file_id, drive=drive)
+    try:
+        mime = str(item.get("mime") or "").lower()
+        if not mime.startswith("image/") or mime == "image/gif":
+            return {"kind": "fallback_content", "file_id": file_id}
+        declared_size = int(item.get("size") or 0)
+        if declared_size > MAX_PREVIEW_SOURCE_BYTES:
+            return {"kind": "fallback_content", "file_id": file_id}
+
+        rev = str(item.get("revision") or "0")
+        safe_rev = _safe_revision_token(rev)
+        cache_file = _preview_path(owner_id, file_id, rev)
+        if cache_file.is_file():
+            _touch_cache_mtime(cache_file)
+            return {
+                "kind": "bytes",
+                "data": cache_file.read_bytes(),
+                "media_type": "image/webp",
+                "file_id": file_id,
+                "rev": safe_rev,
+                "cached": True,
+            }
+
+        with _preview_flight_lock(owner_id, file_id, safe_rev):
+            if cache_file.is_file():
+                _touch_cache_mtime(cache_file)
+                return {
+                    "kind": "bytes",
+                    "data": cache_file.read_bytes(),
+                    "media_type": "image/webp",
+                    "file_id": file_id,
+                    "rev": safe_rev,
+                    "cached": True,
+                }
+
+            try:
+                raw_bytes = download_native_output_item_bytes(
+                    item,
+                    storage,
+                    max_bytes=MAX_PREVIEW_SOURCE_BYTES,
+                )
+            except APIError as exc:
+                if exc.code == "PAYLOAD_TOO_LARGE":
+                    return {"kind": "fallback_content", "file_id": file_id}
+                raise
+
+            if mime == "image/png":
+                try:
+                    from . import native_output_attribution
+
+                    native_output_attribution.backfill_attribution_from_png_bytes(
+                        repo,
+                        owner_id,
+                        file_id,
+                        raw_bytes,
+                        mime=mime,
+                        drive_account_id=item.get("account_id"),
+                    )
+                except Exception:
+                    pass
+
+            thumb_file = _thumb_path(owner_id, file_id, rev)
+            need_thumb = not thumb_file.is_file()
+            try:
+                hd_bytes, thumb_bytes = _encode_webp_hd_preview(
+                    raw_bytes,
+                    also_thumbnail=need_thumb,
+                )
+            except Exception:  # noqa: BLE001
+                return {"kind": "fallback_content", "file_id": file_id}
+
+            if hd_bytes is None:
+                return {
+                    "kind": "bytes",
+                    "data": raw_bytes,
+                    "media_type": mime,
+                    "file_id": file_id,
+                    "rev": safe_rev,
+                    "cached": False,
+                    "fallback": True,
+                }
+
+            if thumb_bytes is not None and not thumb_file.is_file():
+                _atomic_write_bytes(thumb_file, thumb_bytes)
+            if _atomic_write_bytes(cache_file, hd_bytes):
+                _schedule_preview_cache_trim(exclude_path=cache_file)
+
+            return {
+                "kind": "bytes",
+                "data": hd_bytes,
+                "media_type": "image/webp",
+                "file_id": file_id,
+                "rev": safe_rev,
+                "cached": False,
+            }
     finally:
         if owns and storage._owns_client:
             storage.client.close()
@@ -2257,6 +2721,7 @@ def trash_native_output(
         except Exception:
             pass
         _clear_thumbs(owner_id, resolved_id)
+        _clear_previews(owner_id, resolved_id)
         _remove_item_from_cached_snapshot(
             repo.store,
             owner_id,

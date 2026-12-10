@@ -716,6 +716,7 @@ export default function App() {
         item={gs.activeViewerItem}
         navCount={gs.activeNavCount}
         navIndex={gs.activeNavIndex}
+        nextPreviewUrl={gs.nextPreviewUrl}
         navBusy={Boolean(pendingNativePageTurn)}
         inlineViewer={gs.inlineViewer}
         viewerJob={null}

@@ -116,3 +116,18 @@ test('NativeGalleryPanel caches list across tab remounts and handles SWR backgro
   assert.match(nativeGallery, /data\.syncing/);
   assert.match(nativeGallery, /后台同步中…/);
 });
+
+test('GalleryViewer defaults to HD preview with manual original toggle and LocalStorageGovernance exposes preview_cache', () => {
+  const viewer = readFileSync(join(webRoot, 'src/components/GalleryViewer.tsx'), 'utf8');
+  const governance = readFileSync(join(webRoot, 'src/components/LocalStorageGovernance.tsx'), 'utf8');
+  const galleryState = readFileSync(join(webRoot, 'src/hooks/useGalleryState.ts'), 'utf8');
+
+  assert.match(viewer, /item\.asset\.preview_url/);
+  assert.match(viewer, /usingNativePreview \? nativePreviewUrl! : item\.asset\.content_url/);
+  assert.match(viewer, /查看原图/);
+  assert.match(viewer, /setPreviewFailed\(true\)/);
+  assert.match(viewer, /nextPreviewUrl/);
+  assert.match(galleryState, /nextPreviewUrl/);
+  assert.match(governance, /preview_cache:\s*'清空高清预览缓存'/);
+  assert.match(governance, /openCleanupPreview\('preview_cache'\)/);
+});

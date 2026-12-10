@@ -62,6 +62,7 @@ export function GalleryViewer({
   workflows = [],
   navCount,
   navIndex,
+  nextPreviewUrl = null,
   navBusy = false,
   inlineViewer,
   viewerJob,
@@ -109,6 +110,7 @@ export function GalleryViewer({
   workflows?: GpuWorkflow[];
   navCount: number;
   navIndex: number;
+  nextPreviewUrl?: string | null;
   navBusy?: boolean;
   inlineViewer: boolean;
   viewerJob: GpuJob | null;
@@ -172,6 +174,9 @@ export function GalleryViewer({
   const [offloadAllowStripped, setOffloadAllowStripped] = useState(false);
   const [offloadingDrive, setOffloadingDrive] = useState(false);
   const [downloadMode, setDownloadMode] = useState<ImageDownloadMode>(() => loadImageDownloadMode());
+  const [showOriginal, setShowOriginal] = useState(false);
+  const [previewFailed, setPreviewFailed] = useState(false);
+  const [loadingOriginal, setLoadingOriginal] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [lightbox, setLightbox] = useState(false);
   const [view, setView] = useState<ViewTransform>(IDENTITY_TRANSFORM);
@@ -286,6 +291,9 @@ export function GalleryViewer({
     setOffloadAllowStripped(false);
     setOffloadDeleteMode(DEFAULT_DRIVE_DELETE_MODE);
     setImgbedModalOpen(false);
+    setShowOriginal(false);
+    setPreviewFailed(false);
+    setLoadingOriginal(false);
     setView(IDENTITY_TRANSFORM);
     setDragging(false);
     setSmoothTransform(false);
@@ -548,6 +556,16 @@ export function GalleryViewer({
     setView((curr) => toggleDoubleClickZoom(curr, clickX, clickY, getBaseImageSize()));
   }
 
+  useEffect(() => {
+    if (!nextPreviewUrl || typeof Image === 'undefined') return;
+    const timer = window.setTimeout(() => {
+      const preloader = new Image();
+      preloader.decoding = 'async';
+      preloader.src = nextPreviewUrl;
+    }, 180);
+    return () => window.clearTimeout(timer);
+  }, [nextPreviewUrl]);
+
   const title = item.asset.filename || item.asset.id;
   const studioOffloaded = item.kind === 'studio' && Boolean(item.asset.local_offloaded);
   const nativeOffloaded = item.kind === 'native' && item.asset.storage_state === 'drive_offloaded';
@@ -555,9 +573,13 @@ export function GalleryViewer({
   const studioImgBed = item.kind === 'studio' ? (item.asset.imgbed || null) : null;
   const nativeImgBed = item.kind === 'native' ? (item.asset.imgbed || null) : null;
   const nativeImgBedIsStripped = nativeImgBed?.upload_mode === 'stripped';
+  const nativePreviewUrl = item.kind === 'native' && isImage && mime !== 'image/gif'
+    ? (item.asset.preview_url || null)
+    : null;
+  const usingNativePreview = Boolean(nativePreviewUrl && !showOriginal && !previewFailed);
   const mediaSrc = item.kind === 'studio'
     ? (studioOffloaded ? (studioImgBed?.url || assetUrl(item.asset, true)) : assetUrl(item.asset))
-    : item.asset.content_url;
+    : (usingNativePreview ? nativePreviewUrl! : item.asset.content_url);
 
   async function handlePullFromImgBed() {
     if (item.kind !== 'studio' || pullingLocal) return;
@@ -595,6 +617,9 @@ export function GalleryViewer({
           ...snapAsset,
           id: nextId,
           content_url: `/api/gpu/native/outputs/${encodedNextId}/content`,
+          preview_url: isImage && mime !== 'image/gif'
+            ? `/api/gpu/native/outputs/${encodedNextId}/preview?v=${encodeURIComponent(nextId.slice(0, 16))}`
+            : null,
           thumbnail_url: `/api/gpu/native/outputs/${encodedNextId}/thumbnail?v=${encodeURIComponent(nextId.slice(0, 16))}`,
           storage_state: 'on_drive',
           offloaded_at: null,
@@ -881,13 +906,46 @@ export function GalleryViewer({
                 <button
                   type="button"
                   className="button secondary small"
-                  title={Math.abs(view.scale - nativeScale) < 0.08 ? '恢复适应屏幕' : '查看 1:1 原始像素尺寸'}
+                  title={
+                    Math.abs(view.scale - nativeScale) < 0.08
+                      ? '恢复适应屏幕'
+                      : usingNativePreview
+                        ? '按当前 1600px 预览图 1:1 像素尺寸查看（点击「查看原图」可载入完整原图）'
+                        : '查看 1:1 原始像素尺寸'
+                  }
                   onClick={() => (Math.abs(view.scale - nativeScale) < 0.08 ? resetZoom() : zoomToScale(nativeScale))}
                 >
                   {Math.abs(view.scale - nativeScale) < 0.08 ? '适应' : '1:1'}
                 </button>
               )}
             </div>
+          )}
+          {item.kind === 'native' && nativePreviewUrl && (
+            usingNativePreview ? (
+              <button
+                type="button"
+                className="button secondary small"
+                title={
+                  item.asset.size > 0
+                    ? `当前为 1600px 高清 WebP 预览；点击加载完整原图（${bytesLabel(item.asset.size)}）`
+                    : '当前为 1600px 高清 WebP 预览；点击加载完整原图'
+                }
+                onClick={() => {
+                  setLoadingOriginal(true);
+                  setShowOriginal(true);
+                }}
+              >
+                <ImageIcon size={14} strokeWidth={1.6} aria-hidden />
+                {item.asset.size > 0 ? `查看原图 (${bytesLabel(item.asset.size)})` : '查看原图'}
+              </button>
+            ) : loadingOriginal ? (
+              <button type="button" className="button secondary small" disabled>
+                <ImageIcon size={14} strokeWidth={1.6} aria-hidden />
+                加载原图中…
+              </button>
+            ) : showOriginal && !previewFailed ? (
+              <span className="pill" title="当前已显示完整原图">原图</span>
+            ) : null
           )}
           {isExpanded && (
             <>
@@ -998,6 +1056,16 @@ export function GalleryViewer({
               onLoad={(event) => {
                 const target = event.currentTarget;
                 setNaturalSize({ width: target.naturalWidth, height: target.naturalHeight });
+                if (loadingOriginal) {
+                  setLoadingOriginal(false);
+                }
+              }}
+              onError={() => {
+                if (usingNativePreview) {
+                  setPreviewFailed(true);
+                } else if (loadingOriginal) {
+                  setLoadingOriginal(false);
+                }
               }}
             />
           ) : (

@@ -158,6 +158,11 @@ def _offloaded_row_to_dict(row: NativeOffloadedOutputRow) -> dict[str, Any]:
         "imgbed": imgbed,
         "restore_attempt_token": data.get("restore_attempt_token"),
         "thumbnail_url": f"/api/gpu/native/outputs/{fid}/thumbnail",
+        "preview_url": native_outputs._preview_url_for(
+            fid,
+            str(data.get("mime") or "image/png"),
+            str(data.get("md5") or data.get("modified_at") or data.get("offloaded_at") or "0"),
+        ),
         "content_url": f"/api/gpu/native/outputs/{fid}/content",
     }
 
@@ -208,6 +213,7 @@ def delete_offloaded_output_record(
                     except ImgBedError as exc:
                         imgbed_routes._raise_imgbed_error(exc)
         delete_offloaded_output_row(store, owner_id, file_id, remove_thumb=True)
+        native_outputs._clear_previews(owner_id, file_id)
         native_outputs._mutate_favorites(store, owner_id, lambda favs: (favs.discard(file_id) or True) if file_id in favs else False)
         native_outputs.set_native_output_imgbed(store, owner_id, file_id, None)
         native_outputs.invalidate_native_outputs_cache(owner_id, store=store, account_id=rec.get("account_id"))

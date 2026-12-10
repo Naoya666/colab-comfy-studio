@@ -84,6 +84,7 @@ class Settings(BaseSettings):
     danbooru_proxy_url: str = ""
     posewear_proxy_url: str = ""
     prompt_image_cache_mb: int = Field(default=256, ge=16, le=4096)
+    native_preview_cache_mb: int = Field(default=512, ge=32, le=16384)
     llm_allow_private_endpoints: bool = False
     llm_allowed_private_hosts: str = ""
     llm_http_proxy: str = ""

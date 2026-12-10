@@ -38,6 +38,7 @@ export function formatStorageBytes(value?: number | null): string {
 
 const ACTION_TITLES: Record<LocalStorageCleanupAction, string> = {
   thumb_cache: '清空本地缩略图缓存',
+  preview_cache: '清空高清预览缓存',
   reverse_thumbs: '清理图片反推历史缩略图',
   llm_thumbs: '清理提示词助手附图缩略图',
   llm_history: '清理提示词助手历史记录',
@@ -207,6 +208,7 @@ export function LocalStorageGovernance({
 
   const diskPct = overview?.disk.used_percent ?? 0;
   const thumbCat = categoryMap.get('thumb_cache');
+  const previewCat = categoryMap.get('preview_cache');
   const reverseThumbCat = categoryMap.get('reverse_thumbs');
   const llmThumbCat = categoryMap.get('llm_thumbs');
   const tempCat = categoryMap.get('temp_and_orphans');
@@ -261,7 +263,7 @@ export function LocalStorageGovernance({
       </div>
 
       <p className="muted small">
-        管理本机 / VPS 数据目录（作品、参考素材、缩略图缓存、临时残留与 SQLite 数据库）。所有清理均先统计预演并自动保护已收藏作品与活跃任务。
+        管理本机 / VPS 数据目录（作品、参考素材、缩略图与高清预览缓存、临时残留与 SQLite 数据库）。所有清理均先统计预演并自动保护已收藏作品与活跃任务。
       </p>
 
       {error && <p className="status error" role="alert">{error}</p>}
@@ -381,6 +383,17 @@ export function LocalStorageGovernance({
                     {previewBusy === 'thumb_cache'
                       ? '统计中…'
                       : `清空缩略图缓存${thumbCat?.bytes ? ` (${formatStorageBytes(thumbCat.bytes)})` : ''}`}
+                  </button>
+                  <button
+                    type="button"
+                    className="button secondary small"
+                    disabled={Boolean(previewBusy) || !previewCat?.count}
+                    onClick={() => void openCleanupPreview('preview_cache')}
+                  >
+                    <Sparkles size={13} aria-hidden />
+                    {previewBusy === 'preview_cache'
+                      ? '统计中…'
+                      : `清空高清预览缓存${previewCat?.bytes ? ` (${formatStorageBytes(previewCat.bytes)})` : ''}`}
                   </button>
                   <button
                     type="button"

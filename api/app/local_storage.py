@@ -48,6 +48,7 @@ _SCRATCH_GRACE_SECONDS = 60.0
 _MAX_OLDER_THAN_DAYS = 3650
 _CLEANUP_ACTIONS = frozenset({
     "thumb_cache",
+    "preview_cache",
     "reverse_thumbs",
     "llm_thumbs",
     "llm_history",
@@ -275,6 +276,16 @@ def _scan_thumb_caches(owner_id: str) -> list[tuple[Path, int, float]]:
     owner_hash = hashlib.sha256(owner_id.encode()).hexdigest()[:20]
     native_thumb_root = (settings.data_dir / "native-thumb-cache" / owner_hash).resolve()
     files.extend(_iter_regular_files(native_thumb_root))
+    return files
+
+
+def _scan_preview_caches(*, now: float) -> list[tuple[Path, int, float]]:
+    preview_root = (settings.data_dir / "native-preview-cache").resolve()
+    files: list[tuple[Path, int, float]] = []
+    for fp, sz, mtime in _iter_regular_files(preview_root):
+        if fp.name.endswith(".tmp") and (now - mtime) < _SCRATCH_GRACE_SECONDS:
+            continue
+        files.append((fp, sz, mtime))
     return files
 
 
@@ -568,6 +579,7 @@ def _build_local_storage_state(st, owner_id: str, *, now: float | None = None) -
                 uploaded_local_originals.append((asset, fp, disk_size))
 
     thumb_files = _scan_thumb_caches(owner_id)
+    preview_files = _scan_preview_caches(now=current)
     reverse_thumb_files = _scan_reverse_thumbs(owner_id)
     llm_generations_all = st.list("llm_generations", owner_id)
     llm_running_ids = {str(g["id"]) for g in llm_generations_all if g.get("state") == "running"}
@@ -613,6 +625,8 @@ def _build_local_storage_state(st, owner_id: str, *, now: float | None = None) -
     diag_bytes = sum(sz for _, _, sz in diagnostic_assets) + sum(sz for _, sz, _ in gpu_result_files)
     diag_count = len(diagnostic_assets) + len(gpu_result_files)
     thumb_bytes = sum(sz for _, sz, _ in thumb_files)
+    preview_bytes = sum(sz for _, sz, _ in preview_files)
+    preview_limit_mb = max(1, int(settings.native_preview_cache_mb))
     reverse_thumb_bytes = sum(sz for _, sz, _ in reverse_thumb_files)
     llm_thumb_bytes = sum(sz for _, sz, _ in llm_thumb_files)
     temp_bytes = temp_orphans["total_bytes"]
@@ -660,6 +674,14 @@ def _build_local_storage_state(st, owner_id: str, *, now: float | None = None) -
             "cleanable": True,
         },
         {
+            "key": "preview_cache",
+            "label": "高清预览缓存",
+            "description": f"原生图库 1600px WebP 高清预览本地缓存（全站自动 LRU 上限 {preview_limit_mb} MB），清空后按需自动重建",
+            "bytes": preview_bytes,
+            "count": len(preview_files),
+            "cleanable": True,
+        },
+        {
             "key": "reverse_thumbs",
             "label": "图片反推历史缩略图",
             "description": "图片反推历史任务的低清 WebP 缩略图，清理后保留提示词文本",
@@ -698,13 +720,22 @@ def _build_local_storage_state(st, owner_id: str, *, now: float | None = None) -
         1 for asset, _, _ in uploaded_local_originals if (asset.get("imgbed") or {}).get("upload_mode") == "stripped"
     )
     studio_total_bytes = sum(cat["bytes"] for cat in categories) + pinned_thumb_bytes
-    safe_reclaimable_bytes = thumb_bytes + reverse_thumb_bytes + llm_thumb_bytes + temp_bytes + diag_bytes + db_info["reclaimable_bytes"]
+    safe_reclaimable_bytes = (
+        thumb_bytes
+        + preview_bytes
+        + reverse_thumb_bytes
+        + llm_thumb_bytes
+        + temp_bytes
+        + diag_bytes
+        + db_info["reclaimable_bytes"]
+    )
 
     summary = {
         "scanned_at": current,
         "disk": disk,
         "studio_total_bytes": studio_total_bytes,
         "safe_reclaimable_bytes": safe_reclaimable_bytes,
+        "preview_cache_limit_bytes": preview_limit_mb * 1024 * 1024,
         "unfavorited_bytes": unfav_bytes,
         "unfavorited_count": len(outputs_unfavorited),
         "uploaded_local_bytes": uploaded_local_bytes,
@@ -726,6 +757,7 @@ def _build_local_storage_state(st, owner_id: str, *, now: float | None = None) -
         "gpu_result_files": gpu_result_files,
         "gpu_result_dirs": gpu_result_dirs,
         "thumb_files": thumb_files,
+        "preview_files": preview_files,
         "reverse_thumb_files": reverse_thumb_files,
         "llm_thumb_files": llm_thumb_files,
         "llm_generations_terminal": llm_generations_terminal,
@@ -809,6 +841,12 @@ def preview_local_storage_cleanup(
         item_count = len(files)
         reclaimable_bytes = sum(sz for _, sz, _ in files)
         samples = [{"name": fp.name, "bytes": sz} for fp, sz, _ in files[:8]]
+    elif action == "preview_cache":
+        files = state["preview_files"]
+        item_count = len(files)
+        reclaimable_bytes = sum(sz for _, sz, _ in files)
+        samples = [{"name": fp.name, "bytes": sz, "kind": "preview_cache"} for fp, sz, _ in files[:8]]
+        warnings.append("仅清理本地 1600px 高清预览 WebP 缓存，不影响列表缩略图与 Drive 原图；下次点开大图时按需重建。")
     elif action == "reverse_thumbs":
         files = state["reverse_thumb_files"]
         item_count = len(files)
@@ -948,6 +986,17 @@ def execute_local_storage_cleanup(
                 fp.unlink(missing_ok=True)
                 deleted_count += 1
                 freed_bytes += sz
+            except OSError:
+                skipped_count += 1
+
+    elif action == "preview_cache":
+        preview_root = (settings.data_dir / "native-preview-cache").resolve()
+        for fp, sz, _ in state["preview_files"]:
+            try:
+                fp.unlink(missing_ok=True)
+                deleted_count += 1
+                freed_bytes += sz
+                _prune_empty_dirs(fp.parent, stop_at=preview_root)
             except OSError:
                 skipped_count += 1
 

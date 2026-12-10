@@ -805,6 +805,47 @@ async def output_thumbnail(
     )
 
 
+@router.get("/{file_id}/preview")
+async def output_preview(
+    file_id: str,
+    request: Request,
+    user=Depends(current_user),
+):
+    result = await asyncio.to_thread(
+        native_outputs.get_native_output_preview,
+        request.app.state.repo,
+        user["id"],
+        file_id,
+    )
+    if result.get("kind") == "fallback_content":
+        resolved_id = str(result.get("file_id") or file_id)
+        return await output_content(
+            resolved_id,
+            request,
+            download=False,
+            strip_metadata=False,
+            user=user,
+        )
+    data: bytes = result["data"]
+    media_type = str(result.get("media_type") or "image/webp")
+    resolved_id = str(result.get("file_id") or file_id)
+    rev = str(result.get("rev") or "v0")
+    digest = hashlib.sha256(data).hexdigest()[:16]
+    etag = f'W/"native-preview-{resolved_id[:32]}-{rev}-{digest}"'
+    headers = {
+        "Cache-Control": "private, max-age=86400",
+        "ETag": etag,
+        "Vary": "Cookie, Authorization",
+    }
+    if _etag_matches(request.headers.get("if-none-match"), etag):
+        return Response(status_code=304, headers=headers)
+    return Response(
+        data,
+        media_type=media_type,
+        headers=headers,
+    )
+
+
 @router.get("/{file_id}/content")
 async def output_content(
     file_id: str,
