@@ -3,11 +3,14 @@ import {
   AlertTriangle,
   ArrowLeft,
   Check,
+  Download,
+  FileArchive,
   FolderPlus,
   Image as ImageIcon,
   Loader2,
   Plus,
   RefreshCw,
+  RotateCcw,
   Search,
   Sparkles,
   Tag,
@@ -19,19 +22,26 @@ import { ApiError, apiMessage } from '../lib/gpu-api';
 import { bytesLabel } from '../lib/model-library';
 import {
   batchEditDatasetCaptions,
+  cancelZipDatasetImport,
   createTrainDataset,
   deleteTrainDataset,
   deleteTrainDatasetItem,
+  exportTrainDatasetZip,
   getTrainDatasetDetail,
+  getZipDatasetImport,
   listTrainDatasets,
+  listZipDatasetImports,
   updateTrainDataset,
   updateTrainDatasetItem,
   uploadTrainDatasetFiles,
+  uploadZipWithResume,
   type TrainConceptType,
   type TrainDataset,
   type TrainDatasetDetail,
+  type TrainDatasetImport,
   type TrainDatasetItem,
   type TrainTargetArch,
+  type ZipUploadProgress,
 } from '../lib/train-api';
 import { ConfirmDialog } from './Feedback';
 import styles from './TrainStudio.module.css';
@@ -110,6 +120,16 @@ export function DatasetWorkbench({
   const [uploading, setUploading] = useState(false);
   const [inheritPromptOnUpload, setInheritPromptOnUpload] = useState(true);
 
+  // Chunked ZIP import + Standard ZIP export
+  const zipInputRef = useRef<HTMLInputElement | null>(null);
+  const zipAbortRef = useRef<AbortController | null>(null);
+  const [zipFileRef, setZipFileRef] = useState<File | null>(null);
+  const [zipImport, setZipImport] = useState<TrainDatasetImport | null>(null);
+  const [zipUploadProgress, setZipUploadProgress] = useState<ZipUploadProgress | null>(null);
+  const [zipUploading, setZipUploading] = useState(false);
+  const [zipError, setZipError] = useState('');
+  const [exportingZip, setExportingZip] = useState(false);
+
   // Batch edit state
   const [batchFind, setBatchFind] = useState('');
   const [batchReplace, setBatchReplace] = useState('');
@@ -172,11 +192,53 @@ export function DatasetWorkbench({
   useEffect(() => {
     if (selectedDatasetId) {
       void fetchDetail(selectedDatasetId);
+      void listZipDatasetImports(selectedDatasetId)
+        .then((rows) => {
+          const active = rows.find((r) => r.state === 'uploading_chunks' || r.state === 'queued' || r.state === 'processing');
+          setZipImport(active || null);
+          setZipError('');
+        })
+        .catch(() => {});
     } else {
+      zipAbortRef.current?.abort();
       setDetail(null);
       setSelectedItemId('');
+      setZipImport(null);
+      setZipFileRef(null);
+      setZipUploadProgress(null);
+      setZipError('');
     }
   }, [selectedDatasetId, fetchDetail]);
+
+  // Poll async ZIP extraction status while queued / processing
+  useEffect(() => {
+    if (!selectedDatasetId || !zipImport) return;
+    if (zipImport.state !== 'queued' && zipImport.state !== 'processing') return;
+    let cancelled = false;
+    const timer = window.setInterval(() => {
+      void getZipDatasetImport(selectedDatasetId, zipImport.id)
+        .then((fresh) => {
+          if (cancelled) return;
+          setZipImport(fresh);
+          if (fresh.state === 'completed') {
+            const parts = [`ZIP 导入完成：入库 ${fresh.imported_count} 张`];
+            if (fresh.deduped_count > 0) parts.push(`去重 ${fresh.deduped_count} 张`);
+            if (fresh.error_count > 0) parts.push(`跳过异常 ${fresh.error_count} 项`);
+            onToast?.(parts.join('，'), fresh.error_count > 0 ? 'warning' : 'success');
+            setZipFileRef(null);
+            void fetchDetail(selectedDatasetId);
+          } else if (fresh.state === 'failed' || fresh.state === 'expired') {
+            setZipError(fresh.error_message || 'ZIP 异步解包失败');
+            onToast?.(`ZIP 导入失败：${fresh.error_message || fresh.state}`, 'error');
+          }
+        })
+        .catch(() => {});
+    }, 2000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [selectedDatasetId, zipImport?.id, zipImport?.state, fetchDetail, onToast]);
 
   const selectedItem = detail?.items.find((i) => i.id === selectedItemId) || null;
 
@@ -252,6 +314,85 @@ export function DatasetWorkbench({
     } finally {
       setUploading(false);
       if (fileInputRef.current) fileInputRef.current.value = '';
+    }
+  }
+
+  async function startZipUpload(file: File, existing: TrainDatasetImport | null = null) {
+    if (!detail) return;
+    zipAbortRef.current?.abort();
+    const controller = new AbortController();
+    zipAbortRef.current = controller;
+    setZipFileRef(file);
+    setZipUploading(true);
+    setZipError('');
+    try {
+      const queued = await uploadZipWithResume({
+        datasetId: detail.dataset.id,
+        file,
+        inheritPrompt: inheritPromptOnUpload,
+        existingImport: existing,
+        signal: controller.signal,
+        onProgress: (prog) => {
+          setZipUploadProgress(prog);
+          if (prog.importRecord) setZipImport(prog.importRecord);
+        },
+      });
+      setZipImport(queued);
+      setZipUploadProgress(null);
+      onToast?.('ZIP 分片上传完毕，已提交后台异步解包与入库', 'info');
+    } catch (err) {
+      if (err instanceof ApiError && err.code === 'ABORTED') {
+        setZipError('分片上传已暂停，可点击「断点续传」或取消作业。');
+      } else {
+        const msg = apiMessage(err);
+        setZipError(msg);
+        onToast?.(`ZIP 分片上传中断：${msg}`, 'error');
+      }
+    } finally {
+      setZipUploading(false);
+      if (zipInputRef.current) zipInputRef.current.value = '';
+    }
+  }
+
+  function handleSelectZipFile(fileList: FileList | null) {
+    if (!fileList || fileList.length === 0) return;
+    const file = fileList[0];
+    if (!file) return;
+    void startZipUpload(file, null);
+  }
+
+  function handleResumeZipUpload() {
+    if (!zipFileRef || !zipImport || zipImport.state !== 'uploading_chunks') return;
+    void startZipUpload(zipFileRef, zipImport);
+  }
+
+  async function handleCancelZipImport() {
+    if (!detail || !zipImport) return;
+    zipAbortRef.current?.abort();
+    try {
+      const cancelled = await cancelZipDatasetImport(detail.dataset.id, zipImport.id);
+      setZipImport(cancelled);
+      setZipUploadProgress(null);
+      setZipFileRef(null);
+      setZipError('');
+      onToast?.('已取消 ZIP 导入作业并清理临时分片', 'info');
+    } catch (err) {
+      onToast?.(`取消失败：${apiMessage(err)}`, 'error');
+    }
+  }
+
+  async function handleExportZip() {
+    if (!detail) return;
+    setExportingZip(true);
+    try {
+      const res = await exportTrainDatasetZip(detail.dataset.id, {
+        fallbackFilename: `${detail.dataset.name || detail.dataset.id}.zip`,
+      });
+      onToast?.(`已导出标准数据集 ZIP：${res.filename}（${bytesLabel(res.size)}）`, 'success');
+    } catch (err) {
+      onToast?.(`导出 ZIP 失败：${apiMessage(err)}`, 'error');
+    } finally {
+      setExportingZip(false);
     }
   }
 
@@ -599,6 +740,13 @@ export function DatasetWorkbench({
               hidden
               onChange={(e) => void handleUploadFiles(e.target.files)}
             />
+            <input
+              ref={zipInputRef}
+              type="file"
+              accept=".zip,application/zip,application/x-zip-compressed"
+              hidden
+              onChange={(e) => handleSelectZipFile(e.target.files)}
+            />
             <label className={styles.toggleSwitch} title="上传 PNG 时自动提取正向提示词作为初始标注">
               <input
                 type="checkbox"
@@ -615,9 +763,29 @@ export function DatasetWorkbench({
             >
               <Upload size={14} aria-hidden /> {uploading ? '上传中…' : '上传本地多图'}
             </button>
+            <button
+              type="button"
+              className="button secondary small"
+              disabled={zipUploading || zipImport?.state === 'queued' || zipImport?.state === 'processing'}
+              onClick={() => zipInputRef.current?.click()}
+            >
+              <FileArchive size={14} aria-hidden /> {zipUploading ? 'ZIP 分片上传中…' : '上传 ZIP 压缩包'}
+            </button>
             {onOpenGallery && (
               <button type="button" className="button secondary small" onClick={onOpenGallery}>
                 <ImageIcon size={14} aria-hidden /> 从作品库导入
+              </button>
+            )}
+            {ds && (
+              <button
+                type="button"
+                className="button secondary small"
+                disabled={exportingZip || ds.included_count === 0}
+                title="导出图片与同名 .txt 同目录 + Fizgig/Kohya 标准 dataset.toml"
+                onClick={() => void handleExportZip()}
+              >
+                {exportingZip ? <Loader2 size={14} className="spin" aria-hidden /> : <Download size={14} aria-hidden />}
+                {' '}{exportingZip ? '打包导出中…' : '导出标准 ZIP'}
               </button>
             )}
             {ds && (
@@ -700,6 +868,109 @@ export function DatasetWorkbench({
           </div>
         )}
       </div>
+
+      {/* Chunked ZIP Import Progress Banner */}
+      {(zipImport || zipUploading) && (() => {
+        const state = zipImport?.state || 'uploading_chunks';
+        const isActive = state === 'uploading_chunks' || state === 'queued' || state === 'processing';
+        const chunkPct = zipUploadProgress && zipUploadProgress.totalBytes > 0
+          ? Math.min(100, Math.round((zipUploadProgress.uploadedBytes / zipUploadProgress.totalBytes) * 100))
+          : zipImport && zipImport.total_bytes > 0
+            ? Math.min(100, Math.round((zipImport.received_bytes / zipImport.total_bytes) * 100))
+            : 0;
+        const procPct = zipImport && zipImport.total_entries > 0
+          ? Math.min(100, Math.round((zipImport.processed_count / zipImport.total_entries) * 100))
+          : 0;
+        const barPct = state === 'uploading_chunks' ? chunkPct : state === 'completed' ? 100 : procPct;
+        const stateLabel: Record<string, string> = {
+          uploading_chunks: zipUploading ? '分片上传中' : '上传已暂停（可断点续传）',
+          queued: '排队等待后台解包',
+          processing: '后台安全解包并上传 Drive 中',
+          completed: 'ZIP 导入完成',
+          failed: 'ZIP 导入失败',
+          cancelled: '已取消导入',
+          expired: '分片上传会话已过期',
+        };
+        const canResume = !zipUploading && state === 'uploading_chunks' && Boolean(zipFileRef);
+        return (
+          <section className={styles.importBanner} aria-label="大 ZIP 分片导入进度">
+            <div className={styles.importBannerHeader}>
+              <div className={styles.importBannerTitle}>
+                {(zipUploading || state === 'queued' || state === 'processing')
+                  ? <Loader2 size={14} className="spin" aria-hidden />
+                  : <FileArchive size={14} aria-hidden />}
+                <span>{zipImport?.filename || zipFileRef?.name || 'dataset.zip'}</span>
+                <span className={styles.healthPill}>{stateLabel[state] || state}</span>
+              </div>
+              <div className={styles.headerActions}>
+                {canResume && (
+                  <button
+                    type="button"
+                    className="button primary small"
+                    onClick={handleResumeZipUpload}
+                  >
+                    <RotateCcw size={13} aria-hidden /> 断点续传
+                  </button>
+                )}
+                {isActive && zipImport && (
+                  <button
+                    type="button"
+                    className="button danger small"
+                    onClick={() => void handleCancelZipImport()}
+                  >
+                    取消导入
+                  </button>
+                )}
+                {!isActive && (
+                  <button
+                    type="button"
+                    className="button secondary small"
+                    onClick={() => {
+                      setZipImport(null);
+                      setZipUploadProgress(null);
+                      setZipFileRef(null);
+                      setZipError('');
+                    }}
+                  >
+                    关闭
+                  </button>
+                )}
+              </div>
+            </div>
+            <div className={styles.progressTrack}>
+              <div className={styles.progressFill} style={{ width: `${barPct}%` }} />
+            </div>
+            <div className={styles.importBannerMeta}>
+              {state === 'uploading_chunks' ? (
+                <>
+                  <span>
+                    已上传分片 {Object.keys(zipImport?.received_chunks || {}).length} / {zipImport?.expected_chunk_count || zipUploadProgress?.totalChunks || 1}
+                  </span>
+                  <span>
+                    {bytesLabel(zipImport?.received_bytes || zipUploadProgress?.uploadedBytes || 0)} / {bytesLabel(zipImport?.total_bytes || zipUploadProgress?.totalBytes || 0)} ({chunkPct}%)
+                  </span>
+                  {zipUploadProgress?.attempt && zipUploadProgress.attempt > 1 && (
+                    <span>第 {zipUploadProgress.attempt} 次重试…</span>
+                  )}
+                </>
+              ) : (
+                <>
+                  <span>已处理 {zipImport?.processed_count ?? 0} / {zipImport?.total_entries ?? 0}</span>
+                  <span>入库 {zipImport?.imported_count ?? 0} 张</span>
+                  <span>去重 {zipImport?.deduped_count ?? 0}</span>
+                  <span>跳过 {zipImport?.skipped_count ?? 0}</span>
+                  {(zipImport?.error_count ?? 0) > 0 && <span>异常 {zipImport?.error_count}</span>}
+                </>
+              )}
+            </div>
+            {(zipError || zipImport?.error_message) && (
+              <div className={styles.importBannerError}>
+                {zipError || zipImport?.error_message}
+              </div>
+            )}
+          </section>
+        );
+      })()}
 
       {/* Collapsible Tag Frequency Cloud */}
       {detail && detail.tag_frequencies.length > 0 && (

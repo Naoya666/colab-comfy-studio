@@ -59,6 +59,24 @@ def _run_telegram_periodic(store: Store) -> None:
         log.warning("telegram periodic tick failed: %s", type(exc).__name__)
 
 
+def _run_dataset_zip_import(store: Store) -> bool:
+    try:
+        from .gpu.dataset_service import process_next_zip_import
+
+        result = process_next_zip_import(store, stopping=lambda: not running)
+        if result is not None:
+            log.info(
+                "dataset_zip_import=%s state=%s imported=%s",
+                result.get("id"),
+                result.get("state"),
+                result.get("imported_count"),
+            )
+            return True
+    except Exception as exc:  # noqa: BLE001 - isolate dataset import failures from GPU worker
+        log.warning("dataset zip import tick failed: %s", type(exc).__name__)
+    return False
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("mode", choices=["worker", "watchdog", "model-worker"], default="worker", nargs="?")
@@ -82,9 +100,11 @@ def main():
     restart_pool = ThreadPoolExecutor(max_workers=1) if args.mode == "worker" and not args.once else None
     ccu_pool = ThreadPoolExecutor(max_workers=1) if args.mode == "worker" and not args.once else None
     tg_pool = ThreadPoolExecutor(max_workers=1) if args.mode == "worker" and not args.once else None
+    zip_import_pool = ThreadPoolExecutor(max_workers=1) if args.mode == "worker" and not args.once else None
     restart_future = None
     ccu_future = None
     tg_future = None
+    zip_import_future = None
     while running:
         advanced = False
         fast_control = env_flag("NATIVE_FAST_CONTROL_PLANE", True)
@@ -146,6 +166,17 @@ def main():
                         tg_future = tg_pool.submit(_tg_step)
                     else:
                         _tg_step()
+                if zip_import_future is not None and zip_import_future.done():
+                    completed_zip, zip_import_future = zip_import_future, None
+                    try:
+                        completed_zip.result()
+                    except Exception as exc:  # noqa: BLE001
+                        log.warning("dataset zip import background tick failed: %s", type(exc).__name__)
+                if zip_import_future is None:
+                    if zip_import_pool is not None:
+                        zip_import_future = zip_import_pool.submit(_run_dataset_zip_import, store)
+                    else:
+                        _run_dataset_zip_import(store)
             advanced = bool(result.get("advanced"))
             if advanced:
                 log.info("job=%s state=%s", result.get("job_id"), result.get("state"))
@@ -162,6 +193,8 @@ def main():
         ccu_pool.shutdown()
     if tg_pool:
         tg_pool.shutdown()
+    if zip_import_pool:
+        zip_import_pool.shutdown()
 
 
 if __name__ == "__main__":

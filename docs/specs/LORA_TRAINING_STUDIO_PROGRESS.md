@@ -2,7 +2,7 @@
 
 > **对应技术设计定稿**：[LORA_TRAINING_STUDIO.md](./LORA_TRAINING_STUDIO.md)（v3.2）  
 > **起始代码基线**：`main @ 4da43ce`（Alembic 基线 `0016_drive_storage_governance`）  
-> **当前 Alembic 进度**：`0017_lora_datasets`（阶段 1.1 已完成，未提交 commit / 工作区就绪）  
+> **当前 Alembic 进度**：`0017_lora_datasets`（步骤 1.1 与 1.2 已完成，未提交 commit / 工作区就绪）  
 > **最后更新**：2026-12-10
 
 ---
@@ -26,7 +26,7 @@
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: |
 | **阶段 0** | 基线回归检查 + 阶段 1 `LORA_*` 配置骨架 | — | **已完成** | 通过 | 不适用 | 2026-12-10 |
 | **步骤 1.1（P1-PR1）** | `0017` 迁移、数据集基础 CRUD/多图上传/作品库同跨号导入、标签乐观锁与批处理、`0016` 存储治理与账号生命周期保护、前端默认隐藏开关与数据集工作台 | `0017` | **已完成** | 通过 | 待随 P1 联调 | 2026-12-10 |
-| **步骤 1.2（P1-PR2）** | 大 ZIP 分片可恢复异步导入（`chunks/<idx>.part` + `complete` 互斥 + `worker` 租约 + `watchdog` 回收）与标准同目录 ZIP + `dataset.toml` 受控导出 | `0017` | 待开始 | 待验证 | 待用候选 Fizgig commit 验证导出包 | — |
+| **步骤 1.2（P1-PR2）** | 大 ZIP 分片可恢复异步导入（`chunks/<idx>.part` + `complete` 互斥 + `worker` 租约 + `watchdog` 回收）与标准同目录 ZIP + `dataset.toml` 受控导出 | `0017` | **已完成** | 通过 | 已用候选 Fizgig `f1b2db92b513114219986be078851f2d8acbd6d4` 实测验证导出包解析通过 | 2026-12-10 |
 | **步骤 1.3（P1-PR3）** | Colab 批量打标闭环（`caption_batch_worker.py`、CPU WD14 / T4 `llama-server`、`anima-dual`、借用 `native` 二选一、可重放 `acked_seq`、严格末批收口与二次乐观锁） | `0017` | 待开始 | 待验证 | 待 `bero`（`s妈妈的ultra` + `CPU`/`T4`）冒烟 | — |
 | **阶段 2 前置 PoC 门禁** | 真实 Colab `T4`/`L4` 双形态实测：锁定 40 位 `LORA_FIZGIG_COMMIT`、`uv` 依赖、Anima CLI 闭环、Native WebUI `8081` 鉴权协议、`prefs.json` 注入、热切显存释放 | — | 待开始 | 不适用 | **强门禁**：`bero`（`s妈妈的ultra` + `T4`/`L4`） | — |
 | **步骤 2.1（P2-A）** | `0018` 迁移、`POOL_TRAINING` 单实例槽位与进程互斥、实例中心统一续期权威源反转、单次负载 CU 增量切段、`cu_guard` 温和/强制熔断、L0 保活、P1 通知 | `0018` | 待开始 | 待验证 | 待随 2.3 联调 | — |
@@ -68,19 +68,32 @@
 
 ---
 
-### 步骤 1.2（P1-PR2）：大 ZIP 可恢复分片异步导入 + 标准 ZIP 导出 — ⬜ 待开始
+### 步骤 1.2（P1-PR2）：大 ZIP 可恢复分片异步导入 + 标准 ZIP 导出 — ✅ 已完成
 
-#### 实施项
-- [ ] 三步大 ZIP 分片上传 API：`POST .../import/zip/init`、`PUT .../import/zip/{import_id}/chunks/{idx}`、`POST .../import/zip/{import_id}/complete`、`GET/DELETE .../imports/{import_id}`
-- [ ] 独立分片文件 `train-import-tmp/<import_id>/chunks/<idx>.part`（校验 `offset`/`size`/`chunk_sha256`、`os.replace` 原子落盘、`complete` 事务互斥拒绝迟到分片 returns `409`、磁盘预留预算 `total_bytes * 1.5 + 1 GiB`）
-- [ ] 防 Zip Bomb 护栏（最大 2000 条目 / 解压总字节 ≤ 4 GiB / 异常压缩比拒绝 / 拒绝绝对路径、`../`、符号链接 / 忽略 `__MACOSX` 与隐藏文件 / 自动配对同名 `.txt` ≤ 16 KiB）
-- [ ] `worker` 基于 `claim_token` + `lease_until` 异步拼接解压上传 Drive；`watchdog` 统一基于 `expires_at` / `lease_until` 回收过期与崩溃作业（避免多进程重启互删在途文件）
-- [ ] `POST /api/gpu/train/datasets/{id}/export-zip`：同目录图片 + 同名 `.txt` + Fizgig/Kohya 标准 `dataset.toml`，受单用户 `1` / 全局 `LORA_DATASET_EXPORT_MAX_CONCURRENCY=2` 并发与临时盘预算保护，断连 `try/finally` 及时释放 spool
-- [ ] 前端补齐数据集工作台「大 ZIP 分片上传（带断点重试与进度条）」与「一键导出标准 ZIP」按钮
+#### 已交付文件清单
+- **仓储与分片状态机**：`api/app/gpu/train_repository.py`（`init_zip_import_atomic`、`record_zip_chunk_atomic`、`complete_zip_import_atomic`、`cancel_import_atomic`、`claim_next_queued_zip_import`、`renew_zip_import_lease`、`finish_zip_import`、`reclaim_stale_zip_imports`、`list_active_import_ids`）
+- **大 ZIP 分片引擎与标准导出**：`api/app/gpu/dataset_zip.py`（`ChunkedPartsReader` 零拷贝拼接读取、防 Zip Bomb/路径穿越/符号链接护栏、Worker 租约解包入库、Watchdog 回收、Fizgig/Kohya 标准 `dataset.toml` 生成、单用户 `1` / 全局 `2` 导出并发与临时盘预算保护）
+- **服务、Drive 下载与 Spool 回收**：`api/app/gpu/dataset_service.py`、`api/app/gpu/drive.py`（`download_file_bytes`）、`api/app/batch_zip.py`（`spooled_file_streaming_response` 增加 `on_close` 断连释放回调）
+- **路由、体长控制、Worker/Watchdog 与本地存储治理**：`api/app/train_routes.py`、`api/app/main.py`（分片路由 `PUT .../chunks/{idx}` 按 `LORA_DATASET_UPLOAD_CHUNK_MB` 体长控制）、`api/app/worker.py`（独立后台线程池消费队列不阻塞 GPU 调度）、`api/app/gpu/scheduler_watchdog.py`（租约/过期回收）、`api/app/local_storage.py`（`temp_and_orphans` 兜底清理孤儿 `train-import-tmp` 且跳过在途作业）
+- **前端**：`web/src/lib/train-api.ts`（WebCrypto + 纯 JS SHA-256 兜底、带自动重试与断点续传的 `uploadZipWithResume`、标准 ZIP 下载）、`web/src/components/DatasetWorkbench.tsx`、`web/src/components/TrainStudio.module.css`
+- **自动化测试**：`tests/test_lora_dataset_zip.py`、`web/tests/train-studio-stage1.test.mjs`
 
-#### 验收门禁
-- [ ] 离线测试：Zip Bomb / 路径穿越 / 符号链接拦截、分片断点重试、`complete` 与分片写入互斥、`watchdog` 过期与租约崩溃回收、导出并发上限与断连清理
-- [ ] 真机/实测验证：使用候选 40 位 Fizgig commit 对导出并解压后的标准 ZIP 目录执行缓存读取入口，验证 `dataset.toml` 与同目录 `.txt` 可直接解析
+#### 实施项与验收门禁（全部已通过）
+- [x] 三步大 ZIP 分片上传 API：`POST .../import/zip/init`（`Idempotency-Key` 幂等与冲突校验）、`PUT .../import/zip/{import_id}/chunks/{idx}`、`POST .../import/zip/{import_id}/complete`、`GET .../imports`、`GET/DELETE .../imports/{import_id}`
+- [x] 独立分片文件 `train-import-tmp/<import_id>/chunks/<idx>.part`（校验 `offset`/`size`/`chunk_sha256`、`os.replace` 原子落盘、跨进程文件锁 + `complete` 事务互斥拒绝迟到分片返回 `409`、磁盘预留预算 `total_bytes * 1.5 + 1 GiB`）
+- [x] 防 Zip Bomb 护栏（最大 2000 条目 / 解压总字节 ≤ 4 GiB / 异常压缩比拒绝 / 拒绝绝对路径、`../`、符号链接 / 忽略 `__MACOSX` 与隐藏文件 / 自动配对同名 `.txt` ≤ 16 KiB）
+- [x] `worker` 基于 `claim_token` + `lease_until` 零拷贝拼接解压直传 Drive 并 `finally` 删除临时目录；`watchdog` 统一基于 `expires_at` / `lease_until` 回收过期与崩溃作业（避免多进程重启互删在途文件）
+- [x] `POST /api/gpu/train/datasets/{id}/export-zip`：同目录图片 + 同名 `.txt` + Fizgig/Kohya 严格 Schema 校验的 `dataset.toml`，受单用户 `1` / 全局 `LORA_DATASET_EXPORT_MAX_CONCURRENCY=2` 并发与临时盘预算保护，断连 `try/finally` 与 `on_close` 立即释放 spool 与并发槽位
+- [x] 前端数据集工作台补齐「上传 ZIP 压缩包（含分片进度条、自动重试、断点续传与后台解包轮询）」与「导出标准 ZIP」按钮
+- [x] 离线测试：Zip Bomb / 路径穿越 / 符号链接拦截、分片断点重试、`complete` 与分片写入并发互斥、`watchdog` 过期与租约崩溃回收、`local_storage` 跳过在途目录并清理孤儿目录、导出并发上限与断连清理
+- [x] 实测验证：使用候选 40 位 Fizgig commit（`shootthesound/Fizgig @ f1b2db92b513114219986be078851f2d8acbd6d4`）的真实 `ConfigSanitizer` + `BlueprintGenerator` + `generate_dataset_group_by_blueprint` + `retrieve_text_encoder_output_cache_batches()` 对导出并解压后的标准 ZIP 目录直接解析 `dataset.toml` 与同目录 `.txt` 通过
+
+#### 已执行的回归命令与实测结果（2026-12-10）
+- `uv run ruff check api packages/studio-client/src tests` → **All checks passed!**
+- `uv run pytest -q tests/test_lora_dataset_zip.py tests/test_lora_datasets.py tests/test_drive_storage_governance.py tests/test_local_storage_governance.py tests/test_frontend_enhancements.py tests/test_model_library.py tests/gpu/` → **627 passed, 3 subtests passed**
+- `npm --prefix web run test:contract` → **全部契约检查通过**
+- `(cd web && node --test tests/*.test.mjs)` → **276/276 passed**
+- `npm --prefix web run build` → **`tsc -b && vite build` 通过**（`TrainStudioPage` 独立分包 29.77 kB）
 
 ---
 
@@ -177,3 +190,4 @@
 | 日期 | 里程碑 | 执行环境 | 关键结果与备注 |
 | :--- | :--- | :--- | :--- |
 | 2026-12-10 | 阶段 0 + 步骤 1.1（P1-PR1） | 本地离线测试环境 | 完成 `0017` 迁移、数据集基础层、Drive 存储治理与账号生命周期保护、前端默认隐藏开关与数据集工作台；`ruff`、620+18 后端 pytest、274 前端单测、契约检查与 Vite 构建全绿。 |
+| 2026-12-10 | 步骤 1.2（P1-PR2） | 本地离线测试环境 + 候选 Fizgig 实测 | 完成三步大 ZIP 分片可恢复异步导入（`chunks/<idx>.part`、`complete` 互斥、`worker` 租约、`watchdog` 过期与崩溃回收、防 Zip Bomb/路径穿越/符号链接）、标准同目录 ZIP + `dataset.toml` 受控导出与前端 UI；候选 `shootthesound/Fizgig @ f1b2db92b513114219986be078851f2d8acbd6d4` 实测 `ConfigSanitizer` + `retrieve_text_encoder_output_cache_batches()` 解析导出包通过；`ruff`、627 后端 pytest、276 前端单测、契约检查与 Vite 构建全绿。 |

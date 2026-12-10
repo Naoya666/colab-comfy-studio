@@ -518,19 +518,55 @@ def _scan_temp_and_orphans(
 
     llm_stage_files = _scan_llm_stage_files(st, owner_id, now)
 
+    # 4. Orphaned train-import-tmp/<import_id> directories (never touch active uploading/queued/processing imports)
+    train_import_orphan_dirs: list[tuple[Path, int, int]] = []
+    train_tmp_root = (settings.data_dir / "train-import-tmp").resolve()
+    if train_tmp_root.is_dir() and not train_tmp_root.is_symlink():
+        active_train_imports: set[str] | None = None
+        if st is not None:
+            try:
+                from .gpu.train_repository import TrainRepository
+
+                active_train_imports = TrainRepository(st).list_active_import_ids()
+            except Exception:
+                active_train_imports = None
+        if active_train_imports is not None:
+            for entry in train_tmp_root.iterdir():
+                if entry.is_symlink() or not entry.is_dir() or entry.name.startswith("."):
+                    continue
+                if entry.name in active_train_imports:
+                    continue
+                try:
+                    st_info = entry.lstat()
+                    if (now - st_info.st_mtime) < _SCRATCH_GRACE_SECONDS:
+                        continue
+                except OSError:
+                    continue
+                nested = _iter_regular_files(entry)
+                dir_bytes = sum(sz for _, sz, _ in nested)
+                train_import_orphan_dirs.append((entry, dir_bytes, max(1, len(nested))))
+
     total_bytes = (
         sum(sz for _, sz in orphan_files)
         + sum(sz for _, sz in artifact_files)
         + sum(sz for _, sz, _ in scratch_dirs)
         + sum(sz for _, sz in llm_stage_files)
+        + sum(sz for _, sz, _ in train_import_orphan_dirs)
     )
-    total_count = len(orphan_files) + len(artifact_files) + sum(cnt for _, _, cnt in scratch_dirs) + len(llm_stage_files)
+    total_count = (
+        len(orphan_files)
+        + len(artifact_files)
+        + sum(cnt for _, _, cnt in scratch_dirs)
+        + len(llm_stage_files)
+        + sum(cnt for _, _, cnt in train_import_orphan_dirs)
+    )
     return {
         "orphan_files": orphan_files,
         "artifact_files": artifact_files,
         "artifact_meta": artifact_meta,
         "scratch_dirs": scratch_dirs,
         "llm_stage_files": llm_stage_files,
+        "train_import_orphan_dirs": train_import_orphan_dirs,
         "total_bytes": total_bytes,
         "total_count": total_count,
     }
@@ -1166,6 +1202,25 @@ def execute_local_storage_cleanup(
                             freed_bytes += sz
                         except OSError:
                             skipped_count += cnt
+
+        train_orphan_dirs = temp.get("train_import_orphan_dirs") or []
+        if train_orphan_dirs:
+            try:
+                from .gpu.train_repository import TrainRepository
+
+                fresh_active_imports = TrainRepository(st).list_active_import_ids()
+            except Exception:
+                fresh_active_imports = None
+            for dp, sz, cnt in train_orphan_dirs:
+                if fresh_active_imports is None or dp.name in fresh_active_imports:
+                    skipped_count += cnt
+                    continue
+                try:
+                    shutil.rmtree(dp)
+                    deleted_count += cnt
+                    freed_bytes += sz
+                except OSError:
+                    skipped_count += cnt
 
     elif action == "diagnostics":
         repo = Repository(st)

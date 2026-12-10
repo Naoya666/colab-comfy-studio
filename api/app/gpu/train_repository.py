@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import copy
 import re
+import time
 import uuid
 from collections import Counter
-from typing import Any
+from typing import Any, Callable
 
 from sqlalchemy import Index, String, func, select, text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app import db as db_module
@@ -154,6 +156,10 @@ def _recompute_dataset_summary_in_session(session, owner_id: str, dataset_row: T
     data["cover_item_ids"] = cover_ids
     dataset_row.data = data
     dataset_row.updated_at = utcnow()
+
+
+ACTIVE_IMPORT_STATES = frozenset({"uploading_chunks", "queued", "processing"})
+TERMINAL_IMPORT_STATES = frozenset({"completed", "failed", "cancelled", "expired"})
 
 
 class TrainRepository:
@@ -668,6 +674,481 @@ class TrainRepository:
             _recompute_dataset_summary_in_session(session, owner_id, ds)
             session.commit()
             return _serialize_row(ds)
+
+    # ── Chunked ZIP Dataset Imports ───────────────────────────────────────────
+
+    def init_zip_import_atomic(
+        self,
+        owner_id: str,
+        dataset_id: str,
+        *,
+        idempotency_key: str,
+        data: dict[str, Any],
+        max_per_user: int = 1,
+        max_global: int = 2,
+        before_insert: Callable[[int], None] | None = None,
+        import_id: str | None = None,
+    ) -> tuple[dict[str, Any], bool]:
+        """Atomically initialize a chunked ZIP import job with idempotency and concurrency checks."""
+        idem = str(idempotency_key or "").strip()
+        if not idem or len(idem) > 200:
+            raise APIError("IDEMPOTENCY_KEY_REQUIRED", "写操作必须提供有效的 Idempotency-Key 请求头", 422)
+
+        rid = import_id or f"tdimp_{uuid.uuid4().hex[:24]}"
+        payload = copy.deepcopy(data)
+        now = utcnow()
+
+        def _validate_replay(existing_row: TrainDatasetImportRow) -> dict[str, Any]:
+            edata = existing_row.data if isinstance(existing_row.data, dict) else {}
+            if (
+                existing_row.dataset_id != dataset_id
+                or int(edata.get("total_bytes") or 0) != int(payload.get("total_bytes") or 0)
+                or int(edata.get("chunk_size_bytes") or 0) != int(payload.get("chunk_size_bytes") or 0)
+            ):
+                raise APIError(
+                    "IDEMPOTENCY_CONFLICT",
+                    "Idempotency-Key 已绑定其他数据集或不同大小的导入作业",
+                    409,
+                )
+            return _serialize_row(existing_row)  # type: ignore[return-value]
+
+        with self.store.db_lock(), self.store.Session() as session:
+            self.store.begin_immediate(session)
+            ds = session.get(TrainDatasetRow, dataset_id)
+            if ds is None or ds.owner_id != owner_id or ds.state == "deleted":
+                raise APIError("NOT_FOUND", "数据集不存在或已删除", 404)
+
+            existing = session.scalars(
+                select(TrainDatasetImportRow).where(
+                    TrainDatasetImportRow.owner_id == owner_id,
+                    TrainDatasetImportRow.idempotency_key == idem,
+                )
+            ).first()
+            if existing is not None:
+                return _validate_replay(existing), False
+
+            active_rows = session.scalars(
+                select(TrainDatasetImportRow).where(
+                    TrainDatasetImportRow.state.in_(tuple(ACTIVE_IMPORT_STATES))
+                )
+            ).all()
+
+            owner_active = sum(1 for r in active_rows if r.owner_id == owner_id)
+            if owner_active >= max_per_user:
+                raise APIError(
+                    "IMPORT_CONCURRENCY_LIMIT",
+                    f"单用户同时最多允许 {max_per_user} 个在途大 ZIP 导入作业，请等待完成或取消后重试",
+                    409,
+                )
+            if len(active_rows) >= max_global:
+                raise APIError(
+                    "IMPORT_GLOBAL_CONCURRENCY_LIMIT",
+                    f"系统当前并发大 ZIP 导入已达上限（{max_global}），请稍后重试",
+                    409,
+                )
+
+            existing_reserved = 0
+            for r in active_rows:
+                rdata = r.data if isinstance(r.data, dict) else {}
+                try:
+                    existing_reserved += max(0, int(rdata.get("reserved_disk_bytes") or 0))
+                except (TypeError, ValueError):
+                    pass
+
+            if before_insert is not None:
+                before_insert(existing_reserved)
+
+            row = TrainDatasetImportRow(
+                id=rid,
+                owner_id=owner_id,
+                dataset_id=dataset_id,
+                idempotency_key=idem,
+                state="uploading_chunks",
+                version=1,
+                data=payload,
+                created_at=now,
+                updated_at=now,
+            )
+            session.add(row)
+            try:
+                session.commit()
+            except IntegrityError:
+                session.rollback()
+                replay = session.scalars(
+                    select(TrainDatasetImportRow).where(
+                        TrainDatasetImportRow.owner_id == owner_id,
+                        TrainDatasetImportRow.idempotency_key == idem,
+                    )
+                ).first()
+                if replay is not None:
+                    return _validate_replay(replay), False
+                raise
+            return _serialize_row(row), True  # type: ignore[return-value]
+
+    def get_import(
+        self,
+        owner_id: str,
+        import_id: str,
+        *,
+        dataset_id: str | None = None,
+    ) -> dict[str, Any] | None:
+        with self.store.db_lock(), self.store.Session() as session:
+            row = session.get(TrainDatasetImportRow, import_id)
+            if row is None or row.owner_id != owner_id:
+                return None
+            if dataset_id is not None and row.dataset_id != dataset_id:
+                return None
+            return _serialize_row(row)
+
+    def list_imports(
+        self,
+        owner_id: str,
+        dataset_id: str,
+        *,
+        limit: int = 20,
+    ) -> list[dict[str, Any]]:
+        with self.store.db_lock(), self.store.Session() as session:
+            rows = session.scalars(
+                select(TrainDatasetImportRow)
+                .where(
+                    TrainDatasetImportRow.owner_id == owner_id,
+                    TrainDatasetImportRow.dataset_id == dataset_id,
+                )
+                .order_by(TrainDatasetImportRow.created_at.desc(), TrainDatasetImportRow.id.desc())
+                .limit(max(1, min(int(limit or 20), 100)))
+            ).all()
+            return [_serialize_row(r) for r in rows if r is not None]
+
+    def list_active_import_ids(self) -> set[str]:
+        with self.store.db_lock(), self.store.Session() as session:
+            rows = session.scalars(
+                select(TrainDatasetImportRow.id).where(
+                    TrainDatasetImportRow.state.in_(tuple(ACTIVE_IMPORT_STATES))
+                )
+            ).all()
+            return {str(rid) for rid in rows if rid}
+
+    def record_zip_chunk_atomic(
+        self,
+        owner_id: str,
+        dataset_id: str,
+        import_id: str,
+        *,
+        chunk_idx: int,
+        offset: int,
+        size: int,
+        sha256: str,
+        now_epoch: float,
+        commit_file_fn: Callable[[], None],
+    ) -> dict[str, Any]:
+        """Atomically verify state & chunk bounds, commit part file via os.replace, and record chunk metadata."""
+        now = utcnow()
+        with self.store.db_lock(), self.store.Session() as session:
+            self.store.begin_immediate(session)
+            row = session.get(TrainDatasetImportRow, import_id)
+            if row is None or row.owner_id != owner_id or row.dataset_id != dataset_id:
+                raise APIError("NOT_FOUND", "导入作业不存在", 404)
+            if row.state != "uploading_chunks":
+                raise APIError(
+                    "IMPORT_NOT_ACCEPTING_CHUNKS",
+                    f"导入作业当前状态为 {row.state}，不再接收新分片",
+                    409,
+                )
+            data = dict(row.data or {})
+            expires_at = float(data.get("expires_at") or 0)
+            if expires_at > 0 and now_epoch > expires_at:
+                raise APIError("IMPORT_EXPIRED", "分片上传会话已过期，请重新初始化导入", 409)
+
+            expected_count = int(data.get("expected_chunk_count") or 0)
+            chunk_size_bytes = int(data.get("chunk_size_bytes") or 0)
+            total_bytes = int(data.get("total_bytes") or 0)
+            if chunk_idx < 0 or chunk_idx >= expected_count:
+                raise APIError(
+                    "INVALID_CHUNK_INDEX",
+                    f"分片序号 {chunk_idx} 越界（有效范围 0..{max(0, expected_count - 1)}）",
+                    422,
+                )
+            expected_offset = chunk_idx * chunk_size_bytes
+            if offset != expected_offset:
+                raise APIError(
+                    "CHUNK_OFFSET_MISMATCH",
+                    f"分片偏移不匹配：期望 {expected_offset}，实际 {offset}",
+                    422,
+                )
+            expected_size = min(chunk_size_bytes, total_bytes - expected_offset)
+            if size != expected_size:
+                raise APIError(
+                    "CHUNK_SIZE_MISMATCH",
+                    f"分片长度不匹配：期望 {expected_size} 字节，实际 {size} 字节",
+                    422,
+                )
+
+            # Atomic rename `.tmp` -> `chunks/<idx>.part` happens inside the exclusive DB transaction
+            # so `complete` cannot race with an in-flight chunk commit.
+            commit_file_fn()
+
+            received = dict(data.get("received_chunks") or {})
+            received[str(chunk_idx)] = {
+                "offset": offset,
+                "size": size,
+                "sha256": sha256.lower(),
+                "received_at": utc_isoformat(now),
+            }
+            data["received_chunks"] = received
+            data["received_bytes"] = sum(
+                int(meta.get("size") or 0) for meta in received.values() if isinstance(meta, dict)
+            )
+            row.data = data
+            row.version = int(row.version or 0) + 1
+            row.updated_at = now
+            session.commit()
+            return _serialize_row(row)  # type: ignore[return-value]
+
+    def complete_zip_import_atomic(
+        self,
+        owner_id: str,
+        dataset_id: str,
+        import_id: str,
+        *,
+        now_epoch: float,
+        verify_parts_fn: Callable[[dict[str, Any], int], None],
+    ) -> dict[str, Any]:
+        """Atomically verify all chunks are contiguous and present on disk, then transition to `queued`."""
+        now = utcnow()
+        with self.store.db_lock(), self.store.Session() as session:
+            self.store.begin_immediate(session)
+            row = session.get(TrainDatasetImportRow, import_id)
+            if row is None or row.owner_id != owner_id or row.dataset_id != dataset_id:
+                raise APIError("NOT_FOUND", "导入作业不存在", 404)
+            if row.state in {"queued", "processing", "completed"}:
+                return _serialize_row(row)  # type: ignore[return-value]
+            if row.state != "uploading_chunks":
+                raise APIError(
+                    "IMPORT_INVALID_STATE",
+                    f"导入作业当前状态为 {row.state}，无法提交解包",
+                    409,
+                )
+            data = dict(row.data or {})
+            expires_at = float(data.get("expires_at") or 0)
+            if expires_at > 0 and now_epoch > expires_at:
+                raise APIError("IMPORT_EXPIRED", "分片上传会话已过期，无法提交解包", 409)
+
+            expected_count = int(data.get("expected_chunk_count") or 0)
+            chunk_size_bytes = int(data.get("chunk_size_bytes") or 0)
+            total_bytes = int(data.get("total_bytes") or 0)
+            received = data.get("received_chunks") if isinstance(data.get("received_chunks"), dict) else {}
+
+            missing: list[int] = []
+            running_offset = 0
+            for idx in range(expected_count):
+                meta = received.get(str(idx))
+                if not isinstance(meta, dict):
+                    missing.append(idx)
+                    continue
+                if int(meta.get("offset", -1)) != running_offset:
+                    raise APIError(
+                        "INCOMPLETE_CHUNKS",
+                        f"分片 #{idx} 偏移不连续（期望 {running_offset}）",
+                        422,
+                        detail={"missing_chunks": [idx]},
+                    )
+                expected_sz = min(chunk_size_bytes, total_bytes - running_offset)
+                if int(meta.get("size", -1)) != expected_sz:
+                    raise APIError(
+                        "INCOMPLETE_CHUNKS",
+                        f"分片 #{idx} 字节长度不匹配（期望 {expected_sz}）",
+                        422,
+                        detail={"missing_chunks": [idx]},
+                    )
+                running_offset += expected_sz
+
+            if missing:
+                raise APIError(
+                    "INCOMPLETE_CHUNKS",
+                    f"仍有 {len(missing)} 个分片未上传完成",
+                    422,
+                    detail={"missing_chunks": missing[:100]},
+                )
+            if running_offset != total_bytes:
+                raise APIError(
+                    "INCOMPLETE_CHUNKS",
+                    f"分片总字节数 ({running_offset}) 与声明总大小 ({total_bytes}) 不一致",
+                    422,
+                )
+
+            verify_parts_fn(received, expected_count)
+
+            data["received_bytes"] = total_bytes
+            data["queued_at"] = utc_isoformat(now)
+            row.data = data
+            row.state = "queued"
+            row.version = int(row.version or 0) + 1
+            row.updated_at = now
+            session.commit()
+            return _serialize_row(row)  # type: ignore[return-value]
+
+    def cancel_import_atomic(
+        self,
+        owner_id: str,
+        dataset_id: str,
+        import_id: str,
+    ) -> tuple[dict[str, Any], bool, bool]:
+        """Cancel an active import job. Returns ``(record, changed, was_processing)``."""
+        now = utcnow()
+        with self.store.db_lock(), self.store.Session() as session:
+            self.store.begin_immediate(session)
+            row = session.get(TrainDatasetImportRow, import_id)
+            if row is None or row.owner_id != owner_id or row.dataset_id != dataset_id:
+                raise APIError("NOT_FOUND", "导入作业不存在", 404)
+            if row.state == "completed":
+                raise APIError("IMPORT_ALREADY_COMPLETED", "该导入作业已完成，无法取消", 409)
+            if row.state in {"cancelled", "expired", "failed"}:
+                return _serialize_row(row), False, False  # type: ignore[return-value]
+
+            was_processing = row.state == "processing"
+            data = dict(row.data or {})
+            data["claim_token"] = None
+            data["lease_until"] = None
+            data["cancelled_at"] = utc_isoformat(now)
+            row.data = data
+            row.state = "cancelled"
+            row.version = int(row.version or 0) + 1
+            row.updated_at = now
+            session.commit()
+            return _serialize_row(row), True, was_processing  # type: ignore[return-value]
+
+    def claim_next_queued_zip_import(
+        self,
+        *,
+        lease_seconds: float = 120.0,
+        now_epoch: float | None = None,
+    ) -> dict[str, Any] | None:
+        """Atomically claim the oldest queued ZIP import job with a worker lease."""
+        current = time.time() if now_epoch is None else float(now_epoch)
+        now = utcnow()
+        with self.store.db_lock(), self.store.Session() as session:
+            self.store.begin_immediate(session)
+            row = session.scalars(
+                select(TrainDatasetImportRow)
+                .where(TrainDatasetImportRow.state == "queued")
+                .order_by(TrainDatasetImportRow.created_at.asc(), TrainDatasetImportRow.id.asc())
+            ).first()
+            if row is None:
+                return None
+            token = uuid.uuid4().hex
+            data = dict(row.data or {})
+            data["claim_token"] = token
+            data["lease_until"] = current + max(10.0, float(lease_seconds))
+            data["started_at"] = utc_isoformat(now)
+            row.data = data
+            row.state = "processing"
+            row.version = int(row.version or 0) + 1
+            row.updated_at = now
+            session.commit()
+            return _serialize_row(row)
+
+    def renew_zip_import_lease(
+        self,
+        import_id: str,
+        claim_token: str,
+        *,
+        lease_seconds: float = 120.0,
+        progress_patch: dict[str, Any] | None = None,
+        now_epoch: float | None = None,
+    ) -> bool:
+        """Renew worker lease and persist incremental progress; returns False if cancelled or lost lease."""
+        current = time.time() if now_epoch is None else float(now_epoch)
+        now = utcnow()
+        with self.store.db_lock(), self.store.Session() as session:
+            self.store.begin_immediate(session)
+            row = session.get(TrainDatasetImportRow, import_id)
+            if row is None or row.state != "processing":
+                return False
+            data = dict(row.data or {})
+            if data.get("claim_token") != claim_token:
+                return False
+            if progress_patch:
+                for k, v in progress_patch.items():
+                    if k not in _RESERVED:
+                        data[k] = copy.deepcopy(v)
+            data["lease_until"] = current + max(10.0, float(lease_seconds))
+            row.data = data
+            row.updated_at = now
+            session.commit()
+            return True
+
+    def finish_zip_import(
+        self,
+        import_id: str,
+        claim_token: str,
+        *,
+        final_state: str,
+        summary_patch: dict[str, Any],
+    ) -> dict[str, Any] | None:
+        """Finalize a claimed ZIP import job if it still holds the active claim_token."""
+        now = utcnow()
+        with self.store.db_lock(), self.store.Session() as session:
+            self.store.begin_immediate(session)
+            row = session.get(TrainDatasetImportRow, import_id)
+            if row is None or row.state != "processing":
+                return _serialize_row(row)
+            data = dict(row.data or {})
+            if data.get("claim_token") != claim_token:
+                return _serialize_row(row)
+            for k, v in summary_patch.items():
+                if k not in _RESERVED:
+                    data[k] = copy.deepcopy(v)
+            data["claim_token"] = None
+            data["lease_until"] = None
+            data["completed_at"] = utc_isoformat(now)
+            row.data = data
+            row.state = final_state
+            row.version = int(row.version or 0) + 1
+            row.updated_at = now
+            session.commit()
+            return _serialize_row(row)
+
+    def reclaim_stale_zip_imports(self, *, now_epoch: float | None = None) -> list[dict[str, Any]]:
+        """Watchdog lease-based cleanup for expired uploads and crashed processing workers."""
+        current = time.time() if now_epoch is None else float(now_epoch)
+        now = utcnow()
+        reclaimed: list[dict[str, Any]] = []
+        with self.store.db_lock(), self.store.Session() as session:
+            self.store.begin_immediate(session)
+            rows = session.scalars(
+                select(TrainDatasetImportRow).where(
+                    TrainDatasetImportRow.state.in_(("uploading_chunks", "processing"))
+                )
+            ).all()
+            for row in rows:
+                data = dict(row.data or {})
+                if row.state == "uploading_chunks":
+                    expires_at = float(data.get("expires_at") or 0)
+                    if expires_at > 0 and current > expires_at:
+                        data["claim_token"] = None
+                        data["lease_until"] = None
+                        data["error_message"] = "分片上传超时未完成，已由 Watchdog 自动过期回收"
+                        data["expired_at"] = utc_isoformat(now)
+                        row.data = data
+                        row.state = "expired"
+                        row.version = int(row.version or 0) + 1
+                        row.updated_at = now
+                        reclaimed.append(_serialize_row(row))  # type: ignore[arg-type]
+                elif row.state == "processing":
+                    lease_until = float(data.get("lease_until") or 0)
+                    if lease_until > 0 and current > lease_until:
+                        data["claim_token"] = None
+                        data["lease_until"] = None
+                        data["error_message"] = "异步解包 Worker 租约超时失联，已由 Watchdog 回收"
+                        data["failed_at"] = utc_isoformat(now)
+                        row.data = data
+                        row.state = "failed"
+                        row.version = int(row.version or 0) + 1
+                        row.updated_at = now
+                        reclaimed.append(_serialize_row(row))  # type: ignore[arg-type]
+            if reclaimed:
+                session.commit()
+        return reclaimed
 
 
 def compute_tag_frequencies(items: list[dict[str, Any]], *, top_n: int = 60) -> list[dict[str, Any]]:

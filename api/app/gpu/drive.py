@@ -10,7 +10,7 @@ import re
 import time
 import uuid
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 import httpx
 
@@ -953,6 +953,50 @@ class DriveStorage:
         if response.status_code < 200 or response.status_code >= 300:
             raise DriveError(f"Drive 文件删除失败（HTTP {response.status_code}）")
         return True
+
+    def download_file_bytes(self, file_id: str, *, max_bytes: int = 32 * 1024 * 1024) -> bytes:
+        """Stream-download a Drive file's bytes with bounded memory ceiling and 401 token refresh."""
+        token = self._access_token()
+        headers = {"Authorization": "Bearer " + token, "Accept": "application/octet-stream"}
+        recovered = False
+        url = f"{self.base_url}/files/{quote(file_id, safe='')}"
+        for attempt in range(self.max_retries):
+            response = None
+            try:
+                request = self.client.build_request("GET", url, params={"alt": "media"}, headers=headers)
+                response = self.client.send(request, stream=True)
+                if response.status_code == 401 and not recovered:
+                    response.close()
+                    recovered = True
+                    token = self._access_token(failed_token=token)
+                    headers["Authorization"] = "Bearer " + token
+                    request = self.client.build_request("GET", url, params={"alt": "media"}, headers=headers)
+                    response = self.client.send(request, stream=True)
+                if response.status_code in _RETRYABLE_STATUSES and attempt + 1 < self.max_retries:
+                    response.close()
+                    self.sleeper(min(2**attempt, 4))
+                    continue
+                if response.status_code < 200 or response.status_code >= 300:
+                    raise DriveError(f"Drive 文件下载失败（HTTP {response.status_code}）")
+                length = response.headers.get("Content-Length")
+                if length and length.isdigit() and int(length) > max_bytes:
+                    raise DriveError(f"Drive 文件大小超过 {max_bytes} 字节上限")
+                buf = bytearray()
+                for part in response.iter_bytes(chunk_size=64 * 1024):
+                    if not part:
+                        continue
+                    buf.extend(part)
+                    if len(buf) > max_bytes:
+                        raise DriveError(f"Drive 文件下载体积超过 {max_bytes} 字节上限")
+                return bytes(buf)
+            except httpx.HTTPError as exc:
+                if attempt + 1 >= self.max_retries:
+                    raise DriveError(f"Drive 文件下载网络异常: {type(exc).__name__}") from exc
+                self.sleeper(min(2**attempt, 4))
+            finally:
+                if response is not None:
+                    response.close()
+        raise DriveError("Drive 文件下载失败")
 
     def start_resumable_upload(
         self,

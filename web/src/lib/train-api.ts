@@ -1,4 +1,7 @@
-import { apiFetch } from './gpu-api';
+import { ApiError, apiFetch, sessionToken } from './gpu-api';
+
+const API_BASE = (import.meta.env?.VITE_API_BASE_URL as string | undefined) ?? '';
+const DEFAULT_ZIP_CHUNK_BYTES = 16 * 1024 * 1024; // 16 MiB client chunk size (well within 64 MiB server & 100 MiB proxy limit)
 
 export type TrainTargetArch = 'anima' | 'krea2' | 'moss' | 'other';
 export type TrainConceptType = 'style' | 'character' | 'concept' | 'general';
@@ -286,4 +289,463 @@ export async function batchEditDatasetCaptions(
     `/api/gpu/train/datasets/${encodeURIComponent(datasetId)}/items/batch-caption-edit`,
     { method: 'POST', body: JSON.stringify(payload) },
   );
+}
+
+// ── Chunked Resumable ZIP Import & Standard ZIP Export ────────────────────────
+
+export type TrainDatasetImportState =
+  | 'uploading_chunks'
+  | 'queued'
+  | 'processing'
+  | 'completed'
+  | 'failed'
+  | 'cancelled'
+  | 'expired';
+
+export interface TrainDatasetImportChunkMeta {
+  offset: number;
+  size: number;
+  sha256: string;
+  received_at?: string;
+}
+
+export interface TrainDatasetImport {
+  id: string;
+  owner_id: string;
+  dataset_id: string;
+  state: TrainDatasetImportState;
+  version: number;
+  source_kind: string;
+  filename: string;
+  total_bytes: number;
+  chunk_size_bytes: number;
+  expected_chunk_count: number;
+  received_chunks: Record<string, TrainDatasetImportChunkMeta>;
+  received_bytes: number;
+  expires_at?: number;
+  reserved_disk_bytes?: number;
+  total_entries: number;
+  processed_count: number;
+  imported_count: number;
+  deduped_count: number;
+  skipped_count: number;
+  error_count: number;
+  errors?: Array<{ filename: string; code: string; message: string }>;
+  error_message?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ZipUploadProgress {
+  phase: 'init' | 'uploading' | 'completing';
+  importRecord: TrainDatasetImport | null;
+  uploadedChunks: number;
+  totalChunks: number;
+  uploadedBytes: number;
+  totalBytes: number;
+  currentChunkIdx?: number;
+  attempt?: number;
+}
+
+// Pure-JS SHA-256 fallback for insecure HTTP contexts where `crypto.subtle` is absent
+const SHA256_K = new Uint32Array([
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+]);
+
+export function sha256FallbackHex(data: Uint8Array): string {
+  const len = data.length;
+  const bitLenHi = Math.floor((len * 8) / 0x100000000);
+  const bitLenLo = (len * 8) >>> 0;
+  const paddedLen = Math.ceil((len + 9) / 64) * 64;
+  const buf = new Uint8Array(paddedLen);
+  buf.set(data);
+  buf[len] = 0x80;
+  const view = new DataView(buf.buffer);
+  view.setUint32(paddedLen - 8, bitLenHi, false);
+  view.setUint32(paddedLen - 4, bitLenLo, false);
+
+  let h0 = 0x6a09e667, h1 = 0xbb67ae85, h2 = 0x3c6ef372, h3 = 0xa54ff53a;
+  let h4 = 0x510e527f, h5 = 0x9b05688c, h6 = 0x1f83d9ab, h7 = 0x5be0cd19;
+  const w = new Uint32Array(64);
+
+  for (let off = 0; off < paddedLen; off += 64) {
+    for (let i = 0; i < 16; i++) w[i] = view.getUint32(off + i * 4, false);
+    for (let i = 16; i < 64; i++) {
+      const s0 = ((w[i - 15] >>> 7) | (w[i - 15] << 25)) ^ ((w[i - 15] >>> 18) | (w[i - 15] << 14)) ^ (w[i - 15] >>> 3);
+      const s1 = ((w[i - 2] >>> 17) | (w[i - 2] << 15)) ^ ((w[i - 2] >>> 19) | (w[i - 2] << 13)) ^ (w[i - 2] >>> 10);
+      w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
+    }
+    let a = h0, b = h1, c = h2, d = h3, e = h4, f = h5, g = h6, h = h7;
+    for (let i = 0; i < 64; i++) {
+      const S1 = ((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7));
+      const ch = (e & f) ^ (~e & g);
+      const t1 = (h + S1 + ch + SHA256_K[i] + w[i]) >>> 0;
+      const S0 = ((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10));
+      const maj = (a & b) ^ (a & c) ^ (b & c);
+      const t2 = (S0 + maj) >>> 0;
+      h = g; g = f; f = e; e = (d + t1) >>> 0;
+      d = c; c = b; b = a; a = (t1 + t2) >>> 0;
+    }
+    h0 = (h0 + a) >>> 0; h1 = (h1 + b) >>> 0; h2 = (h2 + c) >>> 0; h3 = (h3 + d) >>> 0;
+    h4 = (h4 + e) >>> 0; h5 = (h5 + f) >>> 0; h6 = (h6 + g) >>> 0; h7 = (h7 + h) >>> 0;
+  }
+
+  return [h0, h1, h2, h3, h4, h5, h6, h7]
+    .map((v) => v.toString(16).padStart(8, '0'))
+    .join('');
+}
+
+export async function sha256Hex(buffer: ArrayBuffer): Promise<string> {
+  if (globalThis.crypto?.subtle) {
+    const digest = await globalThis.crypto.subtle.digest('SHA-256', buffer);
+    return Array.from(new Uint8Array(digest))
+      .map((b) => b.toString(16).padStart(2, '0'))
+      .join('');
+  }
+  return sha256FallbackHex(new Uint8Array(buffer));
+}
+
+function makeIdempotencyKey(prefix: string): string {
+  if (globalThis.crypto?.randomUUID) {
+    return `${prefix}-${globalThis.crypto.randomUUID()}`;
+  }
+  return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 12)}`;
+}
+
+async function parseErrorResponse(response: Response): Promise<ApiError> {
+  const text = await response.text().catch(() => '');
+  let body: Record<string, unknown> = {};
+  try {
+    const parsed = text ? JSON.parse(text) : {};
+    if (parsed && typeof parsed === 'object') body = parsed as Record<string, unknown>;
+  } catch {
+    body = {};
+  }
+  const errObj = body.error && typeof body.error === 'object'
+    ? (body.error as Record<string, unknown>)
+    : body;
+  return new ApiError(
+    String(errObj.message || `请求失败（${response.status}）`),
+    response.status,
+    String(errObj.code || 'HTTP_ERROR'),
+    typeof body.request_id === 'string' ? body.request_id : undefined,
+    errObj.detail,
+  );
+}
+
+export async function initZipDatasetImport(
+  datasetId: string,
+  payload: {
+    filename: string;
+    total_bytes: number;
+    chunk_size_bytes?: number;
+    inherit_prompt?: boolean;
+  },
+  idempotencyKey = makeIdempotencyKey('zipimp'),
+): Promise<TrainDatasetImport> {
+  return apiFetch<TrainDatasetImport>(
+    `/api/gpu/train/datasets/${encodeURIComponent(datasetId)}/import/zip/init`,
+    {
+      method: 'POST',
+      headers: { 'Idempotency-Key': idempotencyKey },
+      body: JSON.stringify(payload),
+    },
+    30000,
+  );
+}
+
+export async function uploadZipDatasetChunk(
+  datasetId: string,
+  importId: string,
+  chunkIdx: number,
+  chunkBytes: ArrayBuffer,
+  params: { offset: number; size: number; chunkSha256: string; signal?: AbortSignal },
+  timeoutMs = 180000,
+): Promise<TrainDatasetImport> {
+  const qs = new URLSearchParams({
+    offset: String(params.offset),
+    size: String(params.size),
+    chunk_sha256: params.chunkSha256,
+  });
+  const headers = new Headers({
+    'Content-Type': 'application/octet-stream',
+    'X-Chunk-Offset': String(params.offset),
+    'X-Chunk-Size': String(params.size),
+    'X-Chunk-Sha256': params.chunkSha256,
+  });
+  const token = sessionToken();
+  if (token) headers.set('Authorization', `Bearer ${token}`);
+
+  const controller = new AbortController();
+  const timeout = globalThis.setTimeout(() => controller.abort(), timeoutMs);
+  const onParentAbort = () => controller.abort();
+  params.signal?.addEventListener('abort', onParentAbort, { once: true });
+
+  let response: Response;
+  try {
+    response = await fetch(
+      `${API_BASE}/api/gpu/train/datasets/${encodeURIComponent(datasetId)}/import/zip/${encodeURIComponent(importId)}/chunks/${chunkIdx}?${qs.toString()}`,
+      {
+        method: 'PUT',
+        headers,
+        body: chunkBytes,
+        credentials: 'include',
+        signal: controller.signal,
+      },
+    );
+  } catch (err) {
+    if (controller.signal.aborted) {
+      throw new ApiError(
+        params.signal?.aborted ? '上传已取消' : '分片上传超时或网络中断，可断点重试',
+        0,
+        params.signal?.aborted ? 'ABORTED' : 'NETWORK_TIMEOUT',
+      );
+    }
+    throw err;
+  } finally {
+    globalThis.clearTimeout(timeout);
+    params.signal?.removeEventListener('abort', onParentAbort);
+  }
+
+  if (!response.ok) {
+    throw await parseErrorResponse(response);
+  }
+  const envelope = (await response.json()) as { data?: TrainDatasetImport };
+  return (envelope.data ?? (envelope as unknown as TrainDatasetImport));
+}
+
+export async function completeZipDatasetImport(
+  datasetId: string,
+  importId: string,
+): Promise<TrainDatasetImport> {
+  return apiFetch<TrainDatasetImport>(
+    `/api/gpu/train/datasets/${encodeURIComponent(datasetId)}/import/zip/${encodeURIComponent(importId)}/complete`,
+    { method: 'POST', body: JSON.stringify({}) },
+    60000,
+  );
+}
+
+export async function listZipDatasetImports(datasetId: string): Promise<TrainDatasetImport[]> {
+  const res = await apiFetch<{ imports: TrainDatasetImport[] }>(
+    `/api/gpu/train/datasets/${encodeURIComponent(datasetId)}/imports`,
+  );
+  return res.imports || [];
+}
+
+export async function getZipDatasetImport(
+  datasetId: string,
+  importId: string,
+): Promise<TrainDatasetImport> {
+  return apiFetch<TrainDatasetImport>(
+    `/api/gpu/train/datasets/${encodeURIComponent(datasetId)}/imports/${encodeURIComponent(importId)}`,
+  );
+}
+
+export async function cancelZipDatasetImport(
+  datasetId: string,
+  importId: string,
+): Promise<TrainDatasetImport> {
+  return apiFetch<TrainDatasetImport>(
+    `/api/gpu/train/datasets/${encodeURIComponent(datasetId)}/imports/${encodeURIComponent(importId)}`,
+    { method: 'DELETE' },
+  );
+}
+
+export async function uploadZipWithResume(options: {
+  datasetId: string;
+  file: Blob & { name?: string };
+  filename?: string;
+  inheritPrompt?: boolean;
+  chunkSizeBytes?: number;
+  existingImport?: TrainDatasetImport | null;
+  maxRetriesPerChunk?: number;
+  signal?: AbortSignal;
+  onProgress?: (progress: ZipUploadProgress) => void;
+}): Promise<TrainDatasetImport> {
+  const {
+    datasetId,
+    file,
+    inheritPrompt = false,
+    chunkSizeBytes = DEFAULT_ZIP_CHUNK_BYTES,
+    maxRetriesPerChunk = 3,
+    signal,
+    onProgress,
+  } = options;
+  const filename = options.filename || file.name || 'dataset.zip';
+
+  let record = options.existingImport ?? null;
+  if (!record) {
+    onProgress?.({
+      phase: 'init',
+      importRecord: null,
+      uploadedChunks: 0,
+      totalChunks: Math.max(1, Math.ceil(file.size / chunkSizeBytes)),
+      uploadedBytes: 0,
+      totalBytes: file.size,
+    });
+    record = await initZipDatasetImport(datasetId, {
+      filename,
+      total_bytes: file.size,
+      chunk_size_bytes: Math.min(chunkSizeBytes, file.size || chunkSizeBytes),
+      inherit_prompt: inheritPrompt,
+    });
+  } else if (record.state === 'uploading_chunks') {
+    // Refresh server-side received_chunks before resuming
+    record = await getZipDatasetImport(datasetId, record.id);
+  }
+
+  const effectiveChunkSize = record.chunk_size_bytes;
+  const totalChunks = record.expected_chunk_count;
+
+  for (let idx = 0; idx < totalChunks; idx++) {
+    if (signal?.aborted) {
+      throw new ApiError('上传已取消', 0, 'ABORTED');
+    }
+    const existingMeta = record.received_chunks?.[String(idx)];
+    const offset = idx * effectiveChunkSize;
+    const end = Math.min(file.size, offset + effectiveChunkSize);
+    const expectedSize = end - offset;
+
+    if (existingMeta && existingMeta.size === expectedSize && existingMeta.offset === offset) {
+      onProgress?.({
+        phase: 'uploading',
+        importRecord: record,
+        uploadedChunks: Object.keys(record.received_chunks || {}).length,
+        totalChunks,
+        uploadedBytes: record.received_bytes || 0,
+        totalBytes: record.total_bytes,
+        currentChunkIdx: idx,
+      });
+      continue;
+    }
+
+    const sliceBuffer = await file.slice(offset, end).arrayBuffer();
+    const chunkSha256 = await sha256Hex(sliceBuffer);
+
+    let lastErr: unknown = null;
+    for (let attempt = 1; attempt <= maxRetriesPerChunk; attempt++) {
+      onProgress?.({
+        phase: 'uploading',
+        importRecord: record,
+        uploadedChunks: Object.keys(record.received_chunks || {}).length,
+        totalChunks,
+        uploadedBytes: record.received_bytes || 0,
+        totalBytes: record.total_bytes,
+        currentChunkIdx: idx,
+        attempt,
+      });
+      try {
+        record = await uploadZipDatasetChunk(datasetId, record.id, idx, sliceBuffer, {
+          offset,
+          size: expectedSize,
+          chunkSha256,
+          signal,
+        });
+        lastErr = null;
+        break;
+      } catch (err) {
+        lastErr = err;
+        // Never retry user aborts or deterministic 4xx rejections (except 408/429)
+        if (
+          signal?.aborted
+          || (err instanceof ApiError && err.code === 'ABORTED')
+          || (err instanceof ApiError && err.status >= 400 && err.status < 500 && err.status !== 408 && err.status !== 429)
+        ) {
+          throw err;
+        }
+        if (attempt < maxRetriesPerChunk) {
+          await new Promise((resolve) => globalThis.setTimeout(resolve, 400 * attempt));
+        }
+      }
+    }
+    if (lastErr) throw lastErr;
+
+    onProgress?.({
+      phase: 'uploading',
+      importRecord: record,
+      uploadedChunks: Object.keys(record.received_chunks || {}).length,
+      totalChunks,
+      uploadedBytes: record.received_bytes || 0,
+      totalBytes: record.total_bytes,
+      currentChunkIdx: idx,
+    });
+  }
+
+  onProgress?.({
+    phase: 'completing',
+    importRecord: record,
+    uploadedChunks: totalChunks,
+    totalChunks,
+    uploadedBytes: record.total_bytes,
+    totalBytes: record.total_bytes,
+  });
+
+  return completeZipDatasetImport(datasetId, record.id);
+}
+
+export function extractFilenameFromContentDisposition(headerValue: string | null, fallback: string): string {
+  if (!headerValue) return fallback;
+  const starMatch = headerValue.match(/filename\*\s*=\s*UTF-8''([^;]+)/i);
+  if (starMatch && starMatch[1]) {
+    try {
+      return decodeURIComponent(starMatch[1].trim());
+    } catch {
+      return starMatch[1].trim();
+    }
+  }
+  const plainMatch = headerValue.match(/filename\s*=\s*"?([^";]+)"?/i);
+  if (plainMatch && plainMatch[1]) {
+    return plainMatch[1].trim();
+  }
+  return fallback;
+}
+
+export async function exportTrainDatasetZip(
+  datasetId: string,
+  options: { includeExcluded?: boolean; fallbackFilename?: string } = {},
+): Promise<{ filename: string; size: number }> {
+  const headers = new Headers({ 'Content-Type': 'application/json' });
+  const token = sessionToken();
+  if (token) headers.set('Authorization', `Bearer ${token}`);
+
+  const response = await fetch(
+    `${API_BASE}/api/gpu/train/datasets/${encodeURIComponent(datasetId)}/export-zip`,
+    {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ include_excluded: Boolean(options.includeExcluded) }),
+      credentials: 'include',
+    },
+  );
+
+  if (!response.ok) {
+    throw await parseErrorResponse(response);
+  }
+
+  const blob = await response.blob();
+  const filename = extractFilenameFromContentDisposition(
+    response.headers.get('Content-Disposition'),
+    options.fallbackFilename || `${datasetId}.zip`,
+  );
+
+  const url = URL.createObjectURL(blob);
+  try {
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+  } finally {
+    globalThis.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
+  return { filename, size: blob.size };
 }

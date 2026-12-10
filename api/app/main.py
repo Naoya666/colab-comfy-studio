@@ -165,8 +165,16 @@ async def security_context(request, call_next):
             except ValueError as exc:
                 raise APIError("VALIDATION_ERROR", "无效的 Content-Length 请求头", 400) from exc
             max_body_bytes = settings.max_upload_bytes
-            if request.url.path.rstrip("/") == "/api/gpu/native/create/upload-video":
+            req_path = request.url.path.rstrip("/")
+            if req_path == "/api/gpu/native/create/upload-video":
                 max_body_bytes = max(max_body_bytes, 128 * 1024 * 1024)
+            elif (
+                request.method == "PUT"
+                and req_path.startswith("/api/gpu/train/datasets/")
+                and "/import/zip/" in req_path
+                and "/chunks/" in req_path
+            ):
+                max_body_bytes = int(settings.lora_dataset_upload_chunk_mb) * 1024 * 1024
             if content_length < 0 or content_length > max_body_bytes + 1048576:
                 raise APIError("PAYLOAD_TOO_LARGE", "请求超过上传限制", 413)
         response = await call_next(request)

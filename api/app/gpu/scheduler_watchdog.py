@@ -537,4 +537,10 @@ class SchedulerWatchdogMixin:
             scheduler=self,
             process_started_at=getattr(self, "_started_at", None),
         )
+        try:
+            from .dataset_service import reclaim_stale_zip_imports
+
+            recovered += reclaim_stale_zip_imports(self.db_store, now_epoch=self.clock())
+        except Exception:  # noqa: BLE001 - isolate dataset import reclaim from GPU watchdog
+            pass
         return {"acquired": True, "recovered": recovered}

@@ -234,6 +234,7 @@ def spooled_file_streaming_response(
     *,
     filename: str,
     media_type: str,
+    on_close=None,
 ) -> StreamingResponse:
     spool.seek(0, 2)
     size = spool.tell()
@@ -250,6 +251,11 @@ def spooled_file_streaming_response(
             spool.close()
         except Exception:
             pass
+        if on_close is not None:
+            try:
+                on_close()
+            except Exception:
+                pass
 
     def body_stream():
         try:

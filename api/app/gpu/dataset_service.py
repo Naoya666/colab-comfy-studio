@@ -10,6 +10,7 @@ import os
 import re
 import shutil
 import threading
+import time
 import uuid
 from pathlib import Path
 from typing import Any
@@ -1326,3 +1327,375 @@ class DatasetService:
         if not path.is_file() or path.is_symlink():
             raise APIError("NOT_FOUND", "条目缩略图不存在", 404)
         return path.read_bytes()
+
+    # ── Chunked Resumable ZIP Import ──────────────────────────────────────────
+
+    def init_zip_import(
+        self,
+        dataset_id: str,
+        *,
+        filename: str,
+        total_bytes: int,
+        chunk_size_bytes: int | None = None,
+        inherit_prompt: bool = False,
+        idempotency_key: str,
+        now_epoch: float | None = None,
+        free_bytes_override: int | None = None,
+    ) -> dict[str, Any]:
+        from .dataset_zip import (
+            ZIP_IMPORT_EXPIRES_SECONDS,
+            ZIP_IMPORT_MAX_CHUNKS,
+            ZIP_IMPORT_MAX_GLOBAL,
+            ZIP_IMPORT_MAX_PER_USER,
+            check_disk_budget,
+            compute_reserved_disk_bytes,
+            train_import_tmp_root,
+            zip_import_chunks_dir,
+        )
+
+        clean_name = Path(str(filename or "").replace("\\", "/")).name.strip()
+        if not clean_name or len(clean_name) > 255:
+            raise APIError("VALIDATION_ERROR", "ZIP 文件名不能为空且不能超过 255 字符", 422)
+        if total_bytes <= 0:
+            raise APIError("VALIDATION_ERROR", "ZIP 文件大小必须大于 0 字节", 422)
+
+        max_zip_bytes = int(settings.lora_dataset_max_zip_mb) * 1024 * 1024
+        if total_bytes > max_zip_bytes:
+            raise APIError(
+                "ZIP_TOO_LARGE",
+                f"ZIP 文件大小超过 {settings.lora_dataset_max_zip_mb} MiB 上限",
+                413,
+                detail={"total_bytes": total_bytes, "max_zip_bytes": max_zip_bytes},
+            )
+
+        max_chunk_bytes = int(settings.lora_dataset_upload_chunk_mb) * 1024 * 1024
+        effective_chunk = int(chunk_size_bytes) if chunk_size_bytes is not None else max_chunk_bytes
+        if effective_chunk <= 0 or effective_chunk > max_chunk_bytes:
+            raise APIError(
+                "CHUNK_SIZE_TOO_LARGE",
+                f"单个分片大小必须位于 1..{max_chunk_bytes} 字节之间（上限 {settings.lora_dataset_upload_chunk_mb} MiB）",
+                422,
+            )
+
+        expected_chunk_count = (total_bytes + effective_chunk - 1) // effective_chunk
+        if expected_chunk_count > ZIP_IMPORT_MAX_CHUNKS:
+            raise APIError(
+                "TOO_MANY_CHUNKS",
+                f"分片总数 ({expected_chunk_count}) 超过上限 ({ZIP_IMPORT_MAX_CHUNKS})，请增大单片大小",
+                422,
+            )
+
+        current = time.time() if now_epoch is None else float(now_epoch)
+        reserved_disk_bytes = compute_reserved_disk_bytes(total_bytes)
+        tmp_root = train_import_tmp_root()
+        tmp_root.mkdir(parents=True, exist_ok=True)
+
+        payload = {
+            "source_kind": "zip_chunked",
+            "filename": clean_name,
+            "total_bytes": int(total_bytes),
+            "chunk_size_bytes": int(effective_chunk),
+            "expected_chunk_count": int(expected_chunk_count),
+            "inherit_prompt": bool(inherit_prompt),
+            "received_chunks": {},
+            "received_bytes": 0,
+            "claim_token": None,
+            "lease_until": None,
+            "expires_at": current + ZIP_IMPORT_EXPIRES_SECONDS,
+            "reserved_disk_bytes": reserved_disk_bytes,
+            "total_entries": 0,
+            "processed_count": 0,
+            "imported_count": 0,
+            "deduped_count": 0,
+            "skipped_count": 0,
+            "error_count": 0,
+            "errors": [],
+            "error_message": None,
+        }
+
+        def _check_budget(existing_reserved: int) -> None:
+            check_disk_budget(
+                tmp_root,
+                reserved_disk_bytes,
+                existing_reserved_bytes=existing_reserved,
+                free_bytes_override=free_bytes_override,
+            )
+
+        record, _created = self.train_repo.init_zip_import_atomic(
+            self.owner_id,
+            dataset_id,
+            idempotency_key=idempotency_key,
+            data=payload,
+            max_per_user=ZIP_IMPORT_MAX_PER_USER,
+            max_global=ZIP_IMPORT_MAX_GLOBAL,
+            before_insert=_check_budget,
+        )
+        zip_import_chunks_dir(str(record["id"])).mkdir(parents=True, exist_ok=True)
+        return record
+
+    def validate_zip_chunk_precheck(
+        self,
+        dataset_id: str,
+        import_id: str,
+        *,
+        chunk_idx: int,
+        offset: int,
+        size: int,
+        chunk_sha256: str,
+        now_epoch: float | None = None,
+    ) -> Path:
+        """Fast pre-flight validation before streaming chunk bytes to temp disk."""
+        from .dataset_zip import _SHA256_RE, zip_import_chunks_dir
+
+        if not _SHA256_RE.fullmatch(str(chunk_sha256 or "").strip()):
+            raise APIError("VALIDATION_ERROR", "chunk_sha256 必须为 64 位十六进制 SHA-256 摘要", 422)
+        max_chunk_bytes = int(settings.lora_dataset_upload_chunk_mb) * 1024 * 1024
+        if size <= 0 or size > max_chunk_bytes:
+            raise APIError(
+                "CHUNK_SIZE_TOO_LARGE",
+                f"分片长度必须位于 1..{max_chunk_bytes} 字节之间",
+                413 if size > max_chunk_bytes else 422,
+            )
+
+        job = self.train_repo.get_import(self.owner_id, import_id, dataset_id=dataset_id)
+        if job is None:
+            raise APIError("NOT_FOUND", "导入作业不存在", 404)
+        if job.get("state") != "uploading_chunks":
+            raise APIError(
+                "IMPORT_NOT_ACCEPTING_CHUNKS",
+                f"导入作业当前状态为 {job.get('state')}，不再接收新分片",
+                409,
+            )
+        current = time.time() if now_epoch is None else float(now_epoch)
+        expires_at = float(job.get("expires_at") or 0)
+        if expires_at > 0 and current > expires_at:
+            raise APIError("IMPORT_EXPIRED", "分片上传会话已过期，请重新初始化导入", 409)
+
+        expected_count = int(job.get("expected_chunk_count") or 0)
+        chunk_size_bytes = int(job.get("chunk_size_bytes") or 0)
+        total_bytes = int(job.get("total_bytes") or 0)
+        if chunk_idx < 0 or chunk_idx >= expected_count:
+            raise APIError("INVALID_CHUNK_INDEX", f"分片序号 {chunk_idx} 越界", 422)
+        expected_offset = chunk_idx * chunk_size_bytes
+        if offset != expected_offset:
+            raise APIError("CHUNK_OFFSET_MISMATCH", f"分片偏移不匹配：期望 {expected_offset}，实际 {offset}", 422)
+        expected_size = min(chunk_size_bytes, total_bytes - expected_offset)
+        if size != expected_size:
+            raise APIError("CHUNK_SIZE_MISMATCH", f"分片长度不匹配：期望 {expected_size}，实际 {size}", 422)
+
+        chunks_dir = zip_import_chunks_dir(import_id)
+        chunks_dir.mkdir(parents=True, exist_ok=True)
+        return chunks_dir
+
+    def commit_zip_chunk_temp_file(
+        self,
+        dataset_id: str,
+        import_id: str,
+        *,
+        chunk_idx: int,
+        offset: int,
+        size: int,
+        chunk_sha256: str,
+        tmp_path: Path,
+        actual_size: int,
+        actual_sha256: str,
+        now_epoch: float | None = None,
+    ) -> dict[str, Any]:
+        """Verify written chunk temp file digest & atomically commit it under exclusive import lock."""
+        from .dataset_zip import zip_import_file_lock, zip_import_part_path
+
+        try:
+            if actual_size != size:
+                raise APIError(
+                    "CHUNK_SIZE_MISMATCH",
+                    f"实际接收分片长度 ({actual_size}) 与声明长度 ({size}) 不一致",
+                    400,
+                )
+            norm_expected = str(chunk_sha256 or "").strip().lower()
+            if actual_sha256.lower() != norm_expected:
+                raise APIError(
+                    "CHUNK_SHA256_MISMATCH",
+                    "分片 SHA-256 校验失败，请重试上传该分片",
+                    400,
+                )
+
+            current = time.time() if now_epoch is None else float(now_epoch)
+            part_path = zip_import_part_path(import_id, chunk_idx)
+
+            def _atomic_replace() -> None:
+                part_path.parent.mkdir(parents=True, exist_ok=True)
+                os.replace(tmp_path, part_path)
+
+            with zip_import_file_lock(import_id):
+                return self.train_repo.record_zip_chunk_atomic(
+                    self.owner_id,
+                    dataset_id,
+                    import_id,
+                    chunk_idx=chunk_idx,
+                    offset=offset,
+                    size=size,
+                    sha256=norm_expected,
+                    now_epoch=current,
+                    commit_file_fn=_atomic_replace,
+                )
+        finally:
+            if tmp_path.exists():
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    pass
+
+    def upload_zip_chunk_bytes(
+        self,
+        dataset_id: str,
+        import_id: str,
+        *,
+        chunk_idx: int,
+        offset: int,
+        chunk_bytes: bytes,
+        chunk_sha256: str,
+        size: int | None = None,
+        now_epoch: float | None = None,
+    ) -> dict[str, Any]:
+        """Synchronous helper to upload a chunk from in-memory bytes (used by tests/CLI)."""
+        declared_size = len(chunk_bytes) if size is None else int(size)
+        chunks_dir = self.validate_zip_chunk_precheck(
+            dataset_id,
+            import_id,
+            chunk_idx=chunk_idx,
+            offset=offset,
+            size=declared_size,
+            chunk_sha256=chunk_sha256,
+            now_epoch=now_epoch,
+        )
+        tmp_path = chunks_dir / f".chunk_{chunk_idx}_{uuid.uuid4().hex[:10]}.tmp"
+        tmp_path.write_bytes(chunk_bytes)
+        return self.commit_zip_chunk_temp_file(
+            dataset_id,
+            import_id,
+            chunk_idx=chunk_idx,
+            offset=offset,
+            size=declared_size,
+            chunk_sha256=chunk_sha256,
+            tmp_path=tmp_path,
+            actual_size=len(chunk_bytes),
+            actual_sha256=hashlib.sha256(chunk_bytes).hexdigest(),
+            now_epoch=now_epoch,
+        )
+
+    def complete_zip_import(
+        self,
+        dataset_id: str,
+        import_id: str,
+        *,
+        now_epoch: float | None = None,
+    ) -> dict[str, Any]:
+        from .dataset_zip import verify_and_collect_zip_parts, zip_import_file_lock
+
+        current = time.time() if now_epoch is None else float(now_epoch)
+        with zip_import_file_lock(import_id):
+            return self.train_repo.complete_zip_import_atomic(
+                self.owner_id,
+                dataset_id,
+                import_id,
+                now_epoch=current,
+                verify_parts_fn=lambda received, count: verify_and_collect_zip_parts(
+                    import_id,
+                    received,
+                    count,
+                    verify_sha256=False,
+                ),
+            )
+
+    def list_zip_imports(self, dataset_id: str, *, limit: int = 20) -> list[dict[str, Any]]:
+        ds = self.train_repo.get_dataset(self.owner_id, dataset_id)
+        if ds is None:
+            raise APIError("NOT_FOUND", "数据集不存在", 404)
+        return self.train_repo.list_imports(self.owner_id, dataset_id, limit=limit)
+
+    def get_zip_import(self, dataset_id: str, import_id: str) -> dict[str, Any]:
+        job = self.train_repo.get_import(self.owner_id, import_id, dataset_id=dataset_id)
+        if job is None:
+            raise APIError("NOT_FOUND", "导入作业不存在", 404)
+        return job
+
+    def cancel_zip_import(self, dataset_id: str, import_id: str) -> dict[str, Any]:
+        from .dataset_zip import cleanup_zip_import_dir, zip_import_file_lock
+
+        with zip_import_file_lock(import_id):
+            record, _changed, was_processing = self.train_repo.cancel_import_atomic(
+                self.owner_id,
+                dataset_id,
+                import_id,
+            )
+        if not was_processing:
+            cleanup_zip_import_dir(import_id)
+        return record
+
+    # ── Standard Fizgig/Kohya ZIP Export ──────────────────────────────────────
+
+    def export_dataset_zip(
+        self,
+        dataset_id: str,
+        *,
+        include_excluded: bool = False,
+        drive: DriveStorage | None = None,
+        free_bytes_override: int | None = None,
+    ):
+        from .dataset_zip import build_standard_dataset_zip_response
+
+        ds = self.train_repo.get_dataset(self.owner_id, dataset_id)
+        if ds is None:
+            raise APIError("NOT_FOUND", "数据集不存在", 404)
+
+        all_items = self.train_repo.list_ready_items(self.owner_id, dataset_id)
+        # Preserve chronological/stable order (0001, 0002, ...)
+        all_items.reverse()
+        selected = [
+            item for item in all_items
+            if include_excluded or bool(item.get("included", True))
+        ]
+        if not selected:
+            raise APIError("DATASET_EMPTY", "数据集内暂无可导出的启用图片", 422)
+
+        drive_account_id = ds.get("drive_account_id")
+        storage, owns = self._open_drive(drive_account_id, drive)
+        try:
+            def _read_item_bytes(item: dict[str, Any]) -> tuple[bytes, str]:
+                mime = str(item.get("mime") or "").lower()
+                ext = {"image/png": ".png", "image/jpeg": ".jpg", "image/webp": ".webp"}.get(mime, ".png")
+                fid = str(item.get("drive_file_id") or "")
+                if storage is not None and fid and not fid.startswith("mock_"):
+                    try:
+                        raw = storage.download_file_bytes(fid, max_bytes=MAX_IMAGE_BYTES)
+                        return raw, ext
+                    except DriveError as exc:
+                        raise APIError("DRIVE_DOWNLOAD_FAILED", f"导出读取原图失败: {exc}", 502) from exc
+                # Offline/mock mode fallback: use stored local WebP thumbnail so ZIP export remains valid
+                thumb_path = dataset_thumb_path(self.owner_id, dataset_id, str(item["id"]))
+                if thumb_path.is_file() and not thumb_path.is_symlink():
+                    return thumb_path.read_bytes(), ".webp"
+                raise APIError("DRIVE_NOT_CONNECTED", "无法读取数据集原图（Google Drive 未连接）", 422)
+
+            return build_standard_dataset_zip_response(
+                dataset=ds,
+                items=selected,
+                owner_id=self.owner_id,
+                read_item_bytes=_read_item_bytes,
+                free_bytes_override=free_bytes_override,
+            )
+        finally:
+            if owns and storage is not None:
+                storage.close()
+
+
+def process_next_zip_import(store, **kwargs) -> dict[str, Any] | None:
+    from .dataset_zip import process_next_zip_import as _impl
+
+    return _impl(store, **kwargs)
+
+
+def reclaim_stale_zip_imports(store, **kwargs) -> int:
+    from .dataset_zip import reclaim_stale_zip_imports as _impl
+
+    return _impl(store, **kwargs)
