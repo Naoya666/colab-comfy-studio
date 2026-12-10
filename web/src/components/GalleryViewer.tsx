@@ -141,7 +141,10 @@ export function GalleryViewer({
   onDeleteStudio?: (asset: GalleryAsset) => void;
   onStudioAssetUpdated?: (asset: GalleryAsset) => void;
   onFavoriteNative?: (asset: NativeOutputAsset) => void;
-  onNativeAssetUpdated?: (asset: NativeOutputAsset) => void;
+  onNativeAssetUpdated?: (
+    asset: NativeOutputAsset,
+    opts?: { previousId?: string; refreshGallery?: boolean },
+  ) => void;
   onImportNativeReference?: (asset: NativeOutputAsset) => Promise<void>;
   onUpscaleNativeOutput?: (asset: NativeOutputAsset) => Promise<void>;
   onReverseNativeOutput?: (asset: NativeOutputAsset) => Promise<void>;
@@ -279,6 +282,10 @@ export function GalleryViewer({
     setExtractError('');
     setExtracting(false);
     setOpeningMossLayout(false);
+    setOffloadModalOpen(false);
+    setOffloadAllowStripped(false);
+    setOffloadDeleteMode(DEFAULT_DRIVE_DELETE_MODE);
+    setImgbedModalOpen(false);
     setView(IDENTITY_TRANSFORM);
     setDragging(false);
     setSmoothTransform(false);
@@ -552,10 +559,6 @@ export function GalleryViewer({
     ? (studioOffloaded ? (studioImgBed?.url || assetUrl(item.asset, true)) : assetUrl(item.asset))
     : item.asset.content_url;
 
-  useEffect(() => {
-    setImgbedModalOpen(false);
-  }, [assetId]);
-
   async function handlePullFromImgBed() {
     if (item.kind !== 'studio' || pullingLocal) return;
     setPullingLocal(true);
@@ -578,42 +581,59 @@ export function GalleryViewer({
 
   async function handleRestoreNativeToDrive() {
     if (item.kind !== 'native' || restoringDrive) return;
+    const snapAsset = item.asset;
+    const oldId = snapAsset.id;
     setRestoringDrive(true);
     onError('');
     try {
-      const res = await restoreNativeOutputToDrive(item.asset.id);
-      onNativeAssetUpdated?.({
-        ...item.asset,
-        id: res.new_file_id || item.asset.id,
-        storage_state: 'on_drive',
-        offloaded_at: null,
-        offload_upload_mode: null,
-      });
+      const res = await restoreNativeOutputToDrive(oldId);
+      if (!viewerMountedRef.current) return;
+      const nextId = res.new_file_id || oldId;
+      const encodedNextId = encodeURIComponent(nextId);
+      onNativeAssetUpdated?.(
+        {
+          ...snapAsset,
+          id: nextId,
+          content_url: `/api/gpu/native/outputs/${encodedNextId}/content`,
+          thumbnail_url: `/api/gpu/native/outputs/${encodedNextId}/thumbnail?v=${encodeURIComponent(nextId.slice(0, 16))}`,
+          storage_state: 'on_drive',
+          offloaded_at: null,
+          offload_upload_mode: null,
+        },
+        { previousId: oldId, refreshGallery: true },
+      );
       onToast(
         res.already_restored ? '作品已在 Google Drive 中' : '已从图床拉回 Google Drive',
         'success',
       );
     } catch (cause) {
+      if (!viewerMountedRef.current) return;
       const msg = apiMessage(cause);
       onError(msg);
       onToast(`拉回 Google Drive 失败：${msg}`, 'error');
     } finally {
-      setRestoringDrive(false);
+      if (viewerMountedRef.current) {
+        setRestoringDrive(false);
+      }
     }
   }
 
   async function handleConfirmOffloadNativeDrive() {
     if (item.kind !== 'native' || offloadingDrive) return;
+    if (nativeImgBedIsStripped && !offloadAllowStripped) return;
+    const snapAsset = item.asset;
+    const snapImgBedIsStripped = nativeImgBedIsStripped;
     setOffloadingDrive(true);
     onError('');
     try {
-      const job = await offloadSingleNativeOutput(item.asset.id, {
-        expected_account_id: item.asset.account_id || undefined,
-        expected_drive_file_id: item.asset.id,
+      const job = await offloadSingleNativeOutput(snapAsset.id, {
+        expected_account_id: snapAsset.account_id || undefined,
+        expected_drive_file_id: snapAsset.id,
         delete_mode: offloadDeleteMode,
-        allow_stripped: nativeImgBedIsStripped ? offloadAllowStripped : false,
+        allow_stripped: snapImgBedIsStripped ? offloadAllowStripped : false,
         confirmed: true,
       });
+      if (!viewerMountedRef.current) return;
       if (job.state === 'needs_reconcile') {
         throw new Error('远端删除状态待对账，请前往「设置 → 存储与维护 → Google Drive」执行对账');
       }
@@ -622,19 +642,25 @@ export function GalleryViewer({
         throw new Error(reason);
       }
       setOffloadModalOpen(false);
-      onNativeAssetUpdated?.({
-        ...item.asset,
-        storage_state: 'drive_offloaded',
-        offloaded_at: new Date().toISOString(),
-        offload_upload_mode: nativeImgBedIsStripped ? 'stripped' : 'original',
-      });
+      onNativeAssetUpdated?.(
+        {
+          ...snapAsset,
+          storage_state: 'drive_offloaded',
+          offloaded_at: new Date().toISOString(),
+          offload_upload_mode: snapImgBedIsStripped ? 'stripped' : 'original',
+        },
+        { previousId: snapAsset.id, refreshGallery: true },
+      );
       onToast('已释放 Drive 原图，当前保留图床托管态', 'success');
     } catch (cause) {
+      if (!viewerMountedRef.current) return;
       const msg = apiMessage(cause);
       onError(msg);
       onToast(`释放 Drive 原图失败：${msg}`, 'error');
     } finally {
-      setOffloadingDrive(false);
+      if (viewerMountedRef.current) {
+        setOffloadingDrive(false);
+      }
     }
   }
 
@@ -1466,7 +1492,8 @@ export function GalleryViewer({
           description="系统将先实际下载并校验图床远端图片完整性，通过后再释放 Google Drive 原图，作品页将继续保留缩略图、收藏与浏览能力。"
           confirmLabel={offloadDeleteMode === 'permanent' ? '确认永久释放原图' : '确认移入回收站并托管'}
           danger={offloadDeleteMode === 'permanent'}
-          busy={offloadingDrive || (nativeImgBedIsStripped && !offloadAllowStripped)}
+          busy={offloadingDrive}
+          confirmDisabled={nativeImgBedIsStripped && !offloadAllowStripped}
           onCancel={() => { if (!offloadingDrive) setOffloadModalOpen(false); }}
           onConfirm={() => void handleConfirmOffloadNativeDrive()}
         >

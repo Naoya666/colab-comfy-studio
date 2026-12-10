@@ -587,15 +587,19 @@ export default function App() {
       const state = keyStateRef.current;
       const target = e.target as HTMLElement | null;
       const typing = target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT' || target.isContentEditable);
+      const hasOverlayDialog = Boolean(
+        document.querySelector('[role="dialog"][aria-modal="true"]:not([data-gallery-viewer-dialog="true"])'),
+      );
       if (e.key === 'Escape') {
         if (document.fullscreenElement) return;
         if (document.querySelector('[data-lightbox="true"]')) return;
         if (state.gs.confirmDeleteNative) state.gs.setConfirmDeleteNative(null);
         else if (state.confirm) setConfirm(null);
         else if (state.showGpuStatus) setShowGpuStatus(false);
+        else if (hasOverlayDialog) return;
         else if (state.gs.activeViewerItem) state.gs.closeViewers();
         else if (state.detailId && state.tab === '监控' && state.computeSubTab === 'tasks') setDetailId('');
-      } else if (!typing && state.gs.activeViewerItem && !state.confirm && !state.gs.confirmDeleteNative && !state.showGpuStatus) {
+      } else if (!typing && !hasOverlayDialog && state.gs.activeViewerItem && !state.confirm && !state.gs.confirmDeleteNative && !state.showGpuStatus) {
         if (e.key === 'ArrowLeft') { e.preventDefault(); state.gs.stepActiveViewer(-1); }
         else if (e.key === 'ArrowRight') { e.preventDefault(); state.gs.stepActiveViewer(1); }
       }
@@ -769,7 +773,12 @@ export default function App() {
           }
         }}
         onFavoriteNative={(asset) => void gs.favoriteNative(asset)}
-        onNativeAssetUpdated={(updated) => gs.patchNativeOutputs([updated])}
+        onNativeAssetUpdated={(updated, opts) =>
+          gs.patchNativeOutputs([updated], {
+            previousId: opts?.previousId,
+            refresh: opts?.refreshGallery,
+          })
+        }
         onReverseNativeOutput={gs.reverseNativeOutput}
         onImportNativeWorkflow={(payload) => {
           setPendingNativeImport(payload);
@@ -1154,7 +1163,14 @@ export default function App() {
 
       {gs.activeViewerItem && !gs.inlineViewer && (
         <div className={styles.dialogBackdrop} role="presentation" onClick={gs.closeViewers}>
-          <section className={styles.dialog} role="dialog" aria-modal="true" aria-label="查看作品" onClick={(event) => event.stopPropagation()}>
+          <section
+            className={styles.dialog}
+            role="dialog"
+            aria-modal="true"
+            aria-label="查看作品"
+            data-gallery-viewer-dialog="true"
+            onClick={(event) => event.stopPropagation()}
+          >
             {viewerNode}
           </section>
         </div>

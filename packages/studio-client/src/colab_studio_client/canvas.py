@@ -474,11 +474,35 @@ def _schema_from_object_info(cls: str, object_info: Mapping[str, Any] | None) ->
             if kind == "COMFY_AUTOGROW_V3" and isinstance(meta.get("template"), Mapping):
                 tmpl = meta["template"]
                 tmpl_input = tmpl.get("input")
+                tmpl_meta: Mapping[str, Any] = {}
+                tmpl_is_widget = False
+                tmpl_is_seed_control = False
+                tmpl_default: Any = None
                 if isinstance(tmpl_input, (list, tuple)) and tmpl_input:
                     t_kind = tmpl_input[0]
-                    slot_type = "COMBO" if isinstance(t_kind, (list, tuple)) else (str(t_kind) if isinstance(t_kind, str) else "*")
+                    tmpl_meta = tmpl_input[1] if len(tmpl_input) > 1 and isinstance(tmpl_input[1], Mapping) else {}
+                    t_force_input = bool(tmpl_meta.get("forceInput"))
+                    if isinstance(t_kind, (list, tuple)):
+                        slot_type = "COMBO"
+                        tmpl_is_widget = not t_force_input
+                    elif isinstance(t_kind, str):
+                        slot_type = t_kind
+                        tmpl_is_widget = (not t_force_input) and (t_kind in _WIDGET_PRIMITIVES)
+                    else:
+                        slot_type = "*"
+                        tmpl_is_widget = False
+                    if "default" in tmpl_meta:
+                        tmpl_default = copy.deepcopy(tmpl_meta["default"])
+                    elif isinstance(t_kind, (list, tuple)) and len(t_kind) > 0:
+                        tmpl_default = copy.deepcopy(t_kind[0])
+                    elif t_kind == "COMBO" and isinstance(tmpl_meta.get("options"), (list, tuple)) and len(tmpl_meta["options"]) > 0:
+                        tmpl_default = copy.deepcopy(tmpl_meta["options"][0])
+                    tmpl_is_seed_control = bool(
+                        tmpl_is_widget and slot_type == "INT" and tmpl_meta.get("control_after_generate")
+                    )
                 elif isinstance(tmpl_input, str) and tmpl_input.strip():
                     slot_type = tmpl_input.strip()
+                    tmpl_is_widget = slot_type in _WIDGET_PRIMITIVES
                 else:
                     slot_type = "*"
                 prefix = str(tmpl.get("prefix") or name)
@@ -493,6 +517,9 @@ def _schema_from_object_info(cls: str, object_info: Mapping[str, Any] | None) ->
                     "min": max(0, min_slots),
                     "max": max(1, max_slots),
                     "slot_type": slot_type,
+                    "is_widget": tmpl_is_widget,
+                    "is_seed_control": tmpl_is_seed_control,
+                    "default": tmpl_default,
                 }
                 inputs.append((str(name), "COMFY_AUTOGROW_V3", False, False, None))
                 continue
@@ -788,6 +815,9 @@ def api_graph_to_canvas(
             if etype == "COMFY_AUTOGROW_V3" and ename in autogrow_map:
                 ag = autogrow_map[ename]
                 slot_type = str(ag.get("slot_type") or "*")
+                slot_is_widget = bool(ag.get("is_widget"))
+                slot_is_seed = bool(ag.get("is_seed_control"))
+                slot_default = ag.get("default")
                 fixed_names = ag.get("names")
                 if isinstance(fixed_names, list) and fixed_names:
                     labels = list(fixed_names)
@@ -807,7 +837,16 @@ def api_graph_to_canvas(
                 for lbl in labels:
                     full_name = f"{ename}.{lbl}"
                     schema_input_names.add(full_name)
-                    ordered_specs.append((full_name, slot_type, False, False, None, {"label": lbl, "shape": 7}))
+                    ordered_specs.append(
+                        (
+                            full_name,
+                            slot_type,
+                            slot_is_widget,
+                            slot_is_seed,
+                            copy.deepcopy(slot_default),
+                            {"label": lbl, "shape": 7},
+                        )
+                    )
                 continue
             ordered_specs.append(
                 (
@@ -854,6 +893,17 @@ def api_graph_to_canvas(
                             widgets_values.append(seed_control)
                     built_inputs.append(slot_obj)
                     continue
+                # Dangling link (source node missing from graph): never push raw [src_id, slot] into widgets_values.
+                slot_obj = {"name": name, "type": type_str, "link": None}
+                if slot_extra:
+                    slot_obj.update(slot_extra)
+                if is_widget:
+                    slot_obj["widget"] = {"name": name}
+                    widgets_values.append(copy.deepcopy(default_val))
+                    if is_seed_control:
+                        widgets_values.append(seed_control)
+                built_inputs.append(slot_obj)
+                continue
             if is_widget:
                 if has_val:
                     widgets_values.append(copy.deepcopy(val))

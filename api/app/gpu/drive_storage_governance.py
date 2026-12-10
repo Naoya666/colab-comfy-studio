@@ -578,7 +578,12 @@ def verify_model_external_source(lib: ModelLibrary, model: dict[str, Any]) -> tu
     expected_sha = str(model.get("sha256") or model.get("expected_sha256") or "").strip().lower()
 
     try:
-        if source in {"huggingface", "civitai"} or "huggingface.co" in url or "civitai.com" in url:
+        if (
+            source in {"huggingface", "civitai", "civitai_red"}
+            or "huggingface.co" in url
+            or "civitai.com" in url
+            or "civitai.red" in url
+        ):
             files = Sources(lib.http).resolve({"url": url, "model_type": model.get("model_type")})
             if not files:
                 return False, "外部下载源未找到对应权重文件（可能已删除或私有化）"
@@ -598,9 +603,28 @@ def verify_model_external_source(lib: ModelLibrary, model: dict[str, Any]) -> tu
             return True, None
 
         probe = lib.http.probe_range(url)
-        if not probe:
+        if not isinstance(probe, dict) or not probe:
             return False, "外部直链探测失败（可能已失效或返回 404/403）"
-        remote_size = probe.get("total_size") or probe.get("size") if isinstance(probe, dict) else None
+        status_code = probe.get("status_code")
+        if status_code not in {200, 206}:
+            return False, f"外部直链不可取回（HTTP {status_code or '未知'}），已禁止卸载"
+        content_type = str(probe.get("content_type") or "").split(";", 1)[0].strip().lower()
+        if content_type in {"text/html", "application/xhtml+xml"}:
+            return False, "外部直链返回 HTML 页面而非权重文件，已禁止卸载"
+        remote_size: int | None = None
+        content_range = str(probe.get("content_range") or "").strip()
+        if "/" in content_range:
+            total_part = content_range.rsplit("/", 1)[-1].strip()
+            if total_part.isdigit():
+                remote_size = int(total_part)
+        if remote_size is None and status_code == 200:
+            raw_cl = str(probe.get("content_length") or "").strip()
+            if raw_cl.isdigit():
+                remote_size = int(raw_cl)
+        if remote_size is None:
+            fallback_size = probe.get("total_size") or probe.get("size")
+            if fallback_size is not None and str(fallback_size).isdigit():
+                remote_size = int(fallback_size)
         if expected_size and remote_size and int(remote_size) != int(expected_size):
             return False, "外部直链文件大小与当前记录不一致，已禁止卸载"
         return True, None
@@ -1042,6 +1066,9 @@ def preview_cleanup(
                 drive=drive,
             )
             ref_by_model = ref_analysis.get("by_model") or {}
+            from .accounts import AccountService
+
+            default_acct = AccountService.default_account_id(owner_id)
 
             blocked_details: list[dict[str, str]] = []
             for mid in selected_ids:
@@ -1050,6 +1077,12 @@ def preview_cleanup(
                     protected_skipped_count += 1
                     blocked_details.append({"id": mid, "reason": "模型不存在"})
                     continue
+                if resolved_account_id and row.get("drive_file_id"):
+                    row_effective_acct = str(row.get("drive_account_id") or default_acct or "")
+                    if row_effective_acct and row_effective_acct != str(resolved_account_id):
+                        protected_skipped_count += 1
+                        blocked_details.append({"id": mid, "reason": "模型物理文件属于其他 Google Drive 账号，请切换到对应账号操作"})
+                        continue
                 if mid in active_downloads:
                     protected_skipped_count += 1
                     blocked_details.append({"id": mid, "reason": "模型存在活跃下载/校验任务"})
@@ -1522,13 +1555,14 @@ def _execute_single_item(
     drive_file_id = str(item_data.get("drive_file_id") or "")
     remote_op = str(item_data.get("remote_op") or ("permanent_delete" if delete_mode == "permanent" else "trash"))
 
-    storage = drive or DriveStorage(
-        {"id": f"cleanup-{job_id}", "owner_id": owner_id},
-        repo,
-        account_id=account_id,
-    )
+    storage: DriveStorage | None = None
     owns_storage = drive is None
     try:
+        storage = drive or DriveStorage(
+            {"id": f"cleanup-{job_id}", "owner_id": owner_id},
+            repo,
+            account_id=account_id,
+        )
         if action in {"trash_empty", "trash_delete", "trash_restore"}:
             # Re-verify live Drive metadata before touching any trash item!
             state, meta = _probe_drive_file_state(storage, drive_file_id, owner_folder_id=owner_folder_id)
@@ -1694,31 +1728,33 @@ def _execute_single_item(
             if str(meta.get("mimeType") or "") == FOLDER_MIME:
                 _update_item_state(store, item_id, state="skipped", patch={"skip_reason": "禁止通过文件清理删除文件夹"})
                 return
-            if owner_folder_id:
-                under_owner, rel_path = _verify_parent_chain_under_folder(storage, meta, owner_folder_id)
-                if not under_owner:
-                    _update_item_state(store, item_id, state="skipped", patch={"skip_reason": "文件已移出 AI-Studio 目录，已跳过"})
+            if not owner_folder_id:
+                _update_item_state(store, item_id, state="skipped", patch={"skip_reason": "缺少 AI-Studio 根目录边界信息，已安全跳过"})
+                return
+            under_owner, rel_path = _verify_parent_chain_under_folder(storage, meta, owner_folder_id)
+            if not under_owner:
+                _update_item_state(store, item_id, state="skipped", patch={"skip_reason": "文件已移出 AI-Studio 目录，已跳过"})
+                return
+            if action == "models_other_cleanup":
+                if not rel_path.startswith("models/") or rel_path.startswith("models/native-index/"):
+                    _update_item_state(store, item_id, state="skipped", patch={"skip_reason": "文件不在 models/ 可清理范围内"})
                     return
-                if action == "models_other_cleanup":
-                    if not rel_path.startswith("models/") or rel_path.startswith("models/native-index/"):
-                        _update_item_state(store, item_id, state="skipped", patch={"skip_reason": "文件不在 models/ 可清理范围内"})
+                lib = ModelLibrary(repo, owner_id)
+                try:
+                    if any(m.get("drive_file_id") == drive_file_id for m in lib.models()):
+                        _update_item_state(store, item_id, state="skipped", patch={"skip_reason": "文件已被模型库索引，已跳过"})
                         return
-                    lib = ModelLibrary(repo, owner_id)
-                    try:
-                        if any(m.get("drive_file_id") == drive_file_id for m in lib.models()):
-                            _update_item_state(store, item_id, state="skipped", patch={"skip_reason": "文件已被模型库索引，已跳过"})
-                            return
-                    finally:
-                        lib.close()
-                elif action == "native_input_cleanup":
-                    if not rel_path.startswith("native-comfy/input/"):
-                        _update_item_state(store, item_id, state="skipped", patch={"skip_reason": "文件不在 native-comfy/input/ 内"})
-                        return
-                elif action == "studio_other_cleanup":
-                    top = rel_path.split("/", 1)[0] if rel_path else ""
-                    if top in {"models", "native-comfy"}:
-                        _update_item_state(store, item_id, state="skipped", patch={"skip_reason": "受保护核心目录文件，已跳过"})
-                        return
+                finally:
+                    lib.close()
+            elif action == "native_input_cleanup":
+                if not rel_path.startswith("native-comfy/input/"):
+                    _update_item_state(store, item_id, state="skipped", patch={"skip_reason": "文件不在 native-comfy/input/ 内"})
+                    return
+            elif action == "studio_other_cleanup":
+                top = rel_path.split("/", 1)[0] if rel_path else ""
+                if top in {"models", "native-comfy"}:
+                    _update_item_state(store, item_id, state="skipped", patch={"skip_reason": "受保护核心目录文件，已跳过"})
+                    return
 
             _update_item_state(store, item_id, state="in_progress", patch={"attempt_count": 1})
             outcome, msg = _remote_delete_or_trash(
@@ -1759,8 +1795,28 @@ def _execute_single_item(
             return
 
         _update_item_state(store, item_id, state="failed", patch={"last_error": f"不支持的动作 {action}"})
+    except Exception as exc:
+        logger.warning("Drive cleanup item %s in job %s failed unexpectedly: %s", item_id, job_id, exc)
+        cur_state = None
+        try:
+            with store.db_lock():
+                with store.Session() as session:
+                    row = session.get(DriveCleanupItemRow, item_id)
+                    cur_state = row.state if row is not None else None
+        except Exception:
+            cur_state = None
+        next_state = "uncertain_reconcile" if cur_state == "in_progress" else "failed"
+        try:
+            _update_item_state(
+                store,
+                item_id,
+                state=next_state,
+                patch={"last_error": f"清理执行异常：{str(exc)[:200]}"},
+            )
+        except Exception:
+            pass
     finally:
-        if owns_storage and storage._owns_client:
+        if owns_storage and storage is not None and storage._owns_client:
             storage.client.close()
 
 
@@ -1798,28 +1854,12 @@ def _run_cleanup_job(
                 ).all()
             ]
 
-    if items:
-        workers = 1 if (drive is not None or len(items) == 1) else min(MAX_WORKERS, len(items))
-        if workers <= 1:
-            for item_id, item_data in items:
-                _execute_single_item(
-                    repo,
-                    owner_id,
-                    job_id=job_id,
-                    account_id=account_id,
-                    owner_folder_id=owner_folder_id,
-                    action=action,
-                    delete_mode=delete_mode,
-                    params=params,
-                    item_id=item_id,
-                    item_data=item_data,
-                    drive=drive,
-                )
-        else:
-            with ThreadPoolExecutor(max_workers=workers) as pool:
-                futures = [
-                    pool.submit(
-                        _execute_single_item,
+    try:
+        if items:
+            workers = 1 if (drive is not None or len(items) == 1) else min(MAX_WORKERS, len(items))
+            if workers <= 1:
+                for item_id, item_data in items:
+                    _execute_single_item(
                         repo,
                         owner_id,
                         job_id=job_id,
@@ -1830,23 +1870,51 @@ def _run_cleanup_job(
                         params=params,
                         item_id=item_id,
                         item_data=item_data,
-                        drive=None,
+                        drive=drive,
                     )
-                    for item_id, item_data in items
-                ]
-                for fut in as_completed(futures):
-                    try:
-                        fut.result()
-                    except Exception as exc:
-                        logger.warning("Drive cleanup worker error in job %s: %s", job_id, exc)
+            else:
+                with ThreadPoolExecutor(max_workers=workers) as pool:
+                    future_to_item = {
+                        pool.submit(
+                            _execute_single_item,
+                            repo,
+                            owner_id,
+                            job_id=job_id,
+                            account_id=account_id,
+                            owner_folder_id=owner_folder_id,
+                            action=action,
+                            delete_mode=delete_mode,
+                            params=params,
+                            item_id=item_id,
+                            item_data=item_data,
+                            drive=None,
+                        ): item_id
+                        for item_id, item_data in items
+                    }
+                    for fut in as_completed(future_to_item):
+                        try:
+                            fut.result()
+                        except Exception as exc:
+                            failed_item_id = future_to_item[fut]
+                            logger.warning("Drive cleanup worker error in job %s item %s: %s", job_id, failed_item_id, exc)
+                            try:
+                                _update_item_state(
+                                    store,
+                                    failed_item_id,
+                                    state="uncertain_reconcile",
+                                    patch={"last_error": f"后台清理线程异常：{str(exc)[:200]}"},
+                                )
+                            except Exception:
+                                pass
+    finally:
+        drive_usage.invalidate_drive_usage_cache(owner_id, account_id, store=store)
+        invalidate_model_reference_cache(owner_id)
+        if action.startswith("outputs_") or action == "trash_restore":
+            from . import native_outputs
 
-    drive_usage.invalidate_drive_usage_cache(owner_id, account_id)
-    invalidate_model_reference_cache(owner_id)
-    if action.startswith("outputs_") or action == "trash_restore":
-        from . import native_outputs
-
-        native_outputs.invalidate_native_outputs_cache(owner_id)
-    return _finalize_job_state(store, job_id)
+            native_outputs.invalidate_native_outputs_cache(owner_id, store=store, account_id=account_id)
+        final_payload = _finalize_job_state(store, job_id)
+    return final_payload
 
 
 def execute_cleanup(
@@ -2028,6 +2096,8 @@ def execute_cleanup(
                     )
                 )
                 if existing_job is not None:
+                    if existing_job.preview_id != pid:
+                        raise APIError("IDEMPOTENCY_CONFLICT", "Idempotency-Key 已绑定其他预演批次", 409)
                     items = list(
                         session.scalars(
                             select(DriveCleanupItemRow).where(DriveCleanupItemRow.job_id == existing_job.id)
@@ -2083,6 +2153,7 @@ def reconcile_cleanup_job(
     job_id: str,
     *,
     drive: DriveStorage | None = None,
+    allow_active: bool = False,
 ) -> dict[str, Any]:
     """Reconcile any uncertain_reconcile / interrupted items of a cleanup job against live Drive state."""
     store = _store_of(repo)
@@ -2097,6 +2168,12 @@ def reconcile_cleanup_job(
             )
             if job_row is None:
                 raise APIError("NOT_FOUND", "清理作业不存在", 404)
+            if not allow_active and job_row.state in {"queued", "running", "reconciling"}:
+                raise APIError(
+                    "CLEANUP_JOB_ACTIVE",
+                    "清理作业正在执行或对账中，请等待当前阶段结束后再试",
+                    409,
+                )
             job_data = dict(job_row.data or {})
             account_id = job_row.account_id
             owner_folder_id = job_data.get("owner_folder_id")
@@ -2228,9 +2305,48 @@ def reconcile_cleanup_job(
         if owns_storage and storage._owns_client:
             storage.client.close()
 
-    drive_usage.invalidate_drive_usage_cache(owner_id, account_id)
+    drive_usage.invalidate_drive_usage_cache(owner_id, account_id, store=store)
     invalidate_model_reference_cache(owner_id)
+    if action.startswith("outputs_") or action == "trash_restore":
+        from . import native_outputs
+
+        native_outputs.invalidate_native_outputs_cache(owner_id, store=store, account_id=account_id)
     return _finalize_job_state(store, job_id)
+
+
+def mark_interrupted_drive_governance_on_startup(store) -> bool:
+    """Fast local-DB pass in lifespan: mark crashed active jobs needs_reconcile and check pending recovery work."""
+    has_work = False
+    with store.db_lock():
+        with store.Session.begin() as session:
+            store.begin_immediate(session)
+            rows = session.scalars(
+                select(DriveCleanupJobRow).where(
+                    DriveCleanupJobRow.state.in_(("queued", "running", "reconciling", "needs_reconcile"))
+                )
+            ).all()
+            for r in rows:
+                has_work = True
+                if r.state in {"queued", "running", "reconciling"}:
+                    r.state = "needs_reconcile"
+                    r.updated_at = utcnow()
+            if not has_work:
+                stuck_output = session.scalar(
+                    select(NativeOffloadedOutputRow.id).where(
+                        NativeOffloadedOutputRow.state.in_(("offloading", "restoring"))
+                    )
+                )
+                if stuck_output is not None:
+                    has_work = True
+    if not has_work:
+        try:
+            for m in store.list("gpu_model_library"):
+                if m.get("state") == "offloading" and m.get("owner_id"):
+                    has_work = True
+                    break
+        except Exception:
+            pass
+    return has_work
 
 
 def reconcile_drive_governance_on_startup(store, *, drive_factory=None) -> dict[str, int]:
@@ -2260,7 +2376,7 @@ def reconcile_drive_governance_on_startup(store, *, drive_factory=None) -> dict[
     for owner_id, job_id, account_id in job_targets:
         try:
             custom_drive = drive_factory(owner_id, account_id) if drive_factory else None
-            reconcile_cleanup_job(repo, owner_id, job_id, drive=custom_drive)
+            reconcile_cleanup_job(repo, owner_id, job_id, drive=custom_drive, allow_active=True)
             stats["jobs_reconciled"] += 1
         except Exception as exc:
             logger.warning("Startup reconcile for drive cleanup job %s deferred: %s", job_id, exc)
@@ -2364,12 +2480,15 @@ def reconcile_drive_governance_on_startup(store, *, drive_factory=None) -> dict[
                                 rec.updated_at = utcnow()
                     stats["outputs_reconciled"] += 1
                 elif remote_state == "active":
+                    from . import drive_outputs_governance
+
                     with store.db_lock():
                         with store.Session.begin() as session:
                             store.begin_immediate(session)
                             rec = session.get(NativeOffloadedOutputRow, row_id)
                             if rec is not None and rec.state == "offloading":
                                 session.delete(rec)
+                    drive_outputs_governance.delete_native_pinned_thumb(owner_id, fid)
                     stats["outputs_reconciled"] += 1
             elif st == "restoring":
                 # Reset interrupted restoring back to offloaded (restore_attempt_token is preserved for idempotent retry)
@@ -2414,6 +2533,28 @@ def offload_single_model_to_remote(
 
     preview_id = str(body.get("preview_id") or "").strip()
     if preview_id:
+        store = _store_of(repo)
+        with store.db_lock():
+            with store.Session() as session:
+                prow = session.scalar(
+                    select(DriveCleanupPreviewRow).where(
+                        DriveCleanupPreviewRow.id == preview_id,
+                        DriveCleanupPreviewRow.owner_id == owner_id,
+                    )
+                )
+                if prow is not None:
+                    pdata = dict(prow.data or {})
+                    cands = list(pdata.get("candidates") or [])
+                    if (
+                        str(pdata.get("action") or "") != "models_offload_remote"
+                        or len(cands) != 1
+                        or str(cands[0].get("target_id") or "") != str(model_id)
+                    ):
+                        raise APIError(
+                            "PREVIEW_TARGET_MISMATCH",
+                            "预演批次与当前目标模型不匹配，请重新发起单模型卸载",
+                            409,
+                        )
         return execute_cleanup(
             repo,
             owner_id,
@@ -2443,8 +2584,12 @@ def offload_single_model_to_remote(
         raise APIError("FINGERPRINT_MISMATCH", "模型绑定的 Drive 文件已变化，请刷新后重试", 409)
     if int(row.get("version") or 0) != int(expected_version):
         raise APIError("FINGERPRINT_MISMATCH", "模型记录已被修改，请刷新后重试", 409)
+    from .accounts import AccountService
+
+    default_acct = AccountService.default_account_id(owner_id)
     row_acct = row.get("drive_account_id")
-    if expected_account_id and row_acct and str(row_acct) != str(expected_account_id):
+    effective_row_acct = str(row_acct or default_acct or "")
+    if expected_account_id and effective_row_acct and effective_row_acct != str(expected_account_id):
         raise APIError("FINGERPRINT_MISMATCH", "模型所属 Google Drive 账号不匹配", 409)
 
     preview = preview_cleanup(

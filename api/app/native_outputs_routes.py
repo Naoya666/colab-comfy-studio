@@ -848,8 +848,17 @@ async def output_content(
                     imgbed_routes._raise_imgbed_error(exc)
             mime = str(offloaded.get("mime") or "image/png")
             fname = str(offloaded.get("filename") or f"{resolved_id}.png")
-            if strip_metadata and is_strippable_image_mime(mime):
-                raw_bytes = strip_image_metadata(raw_bytes, mime)
+            if strip_metadata:
+                if not is_strippable_image_mime(mime):
+                    raise APIError(
+                        "STRIP_METADATA_UNSUPPORTED",
+                        "仅支持对 PNG / JPEG / WebP 图片执行去元数据净化下载",
+                        422,
+                    )
+                try:
+                    raw_bytes = strip_image_metadata(raw_bytes, mime)
+                except ImageMetadataStripError as exc:
+                    raise APIError("STRIP_METADATA_FAILED", str(exc), 422) from exc
                 fname = clean_download_filename(fname)
             return raw_bytes, mime, fname
 
@@ -1200,9 +1209,10 @@ async def delete_native_output_from_imgbed(
                 409,
             )
         item, storage, owns = native_outputs.resolve_output_item(request.app.state.repo, user["id"], resolved_id)
+        effective_id = str(item.get("id") or resolved_id)
         try:
-            with asset_mutation_lock(user["id"], f"native:{file_id}"):
-                fresh_imgbed = native_outputs.get_native_output_imgbed(st, user["id"], file_id)
+            with asset_mutation_lock(user["id"], f"native:{effective_id}"):
+                fresh_imgbed = native_outputs.get_native_output_imgbed(st, user["id"], effective_id)
                 if not isinstance(fresh_imgbed, dict) or not fresh_imgbed.get("remote_id"):
                     raise APIError("IMGBED_NOT_UPLOADED", "该图片尚未上传到图床", 409)
                 existed = True
@@ -1219,7 +1229,7 @@ async def delete_native_output_from_imgbed(
                             existed = bool(res.get("existed", True))
                         except ImgBedError as exc:
                             imgbed_routes._raise_imgbed_error(exc)
-                native_outputs.set_native_output_imgbed(st, user["id"], file_id, None)
+                native_outputs.set_native_output_imgbed(st, user["id"], effective_id, None)
                 return native_outputs.format_native_output_item(st, user["id"], item), existed
         finally:
             if owns and storage._owns_client:
@@ -1311,4 +1321,12 @@ async def delete_output(
         user["id"],
         f"native:{file_id}",
     )
+    resolved_deleted_id = str((result or {}).get("id") or "")
+    if resolved_deleted_id and resolved_deleted_id != file_id:
+        await asyncio.to_thread(
+            native_workflow_prefs.clear_cover_asset,
+            request.app.state.repo,
+            user["id"],
+            f"native:{resolved_deleted_id}",
+        )
     return ok(result, request)

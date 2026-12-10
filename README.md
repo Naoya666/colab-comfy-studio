@@ -34,7 +34,7 @@ Colab GPU Studio 是一个基于 **原生 ComfyUI 统一架构（v2）** 的自�
 ### 2. 可视化工作流管理与原生作品库（Drive 统一存储）
 
 - **原生工作流管理器（`资产 → 工作流`）**：在线/离线导入 ComfyUI 工作流 JSON、带元数据 PNG 图片、远程 URL 与内置预设；提供紧凑卡片墙、架构分类、带分页检索的原生作品封面选择器、节点图预览、模型依赖盘点、API 快照绑定与 **SillyTavern 模板一键导出**；后端在 SQLite 持久化索引摘要与按修改时间增量解析缓存，配合前端 SWR 实现切页秒开。
-- **原生作品库（`作品`）与 CloudFlare-ImgBed 图床**：直接管理 Google Drive `native-comfy/output` 产出（不额外占用 VPS 磁盘），支持增量 Drive 同步与 SQLite 持久化作品索引、来源工作流与多选入口筛选（快捷创作 / 画布 / 中继 API）、流式 PNG 元数据归因回填、自动封面指派、收藏、反推、提取 PNG 工作流、批量 ZIP 下载、去元数据隐私下载、全屏缩放预览及 **CloudFlare-ImgBed** 一键/批量上传；配套 **本地存储治理** 面板维护宿主机磁盘与 SQLite。
+- **原生作品库（`作品`）、CloudFlare-ImgBed 与 Drive 存储治理**：直接管理 Google Drive `native-comfy/output` 产出（不额外占用 VPS 磁盘），支持增量 Drive 同步与 SQLite 持久化作品索引、来源工作流与多选入口筛选（快捷创作 / 画布 / 中继 API）、流式 PNG 元数据归因回填、自动封面指派、收藏、反推、提取 PNG 工作流、批量 ZIP 下载、去元数据隐私下载、全屏缩放预览、**CloudFlare-ImgBed** 一键/批量上传与 **图床托管释放 / 幂等拉回 Drive**；内置 **Google Drive 存储空间治理中心**（配额全景、预演锁单清理、回收站归属核验与杂项回收）及 **本地存储治理** 面板。[Drive 存储治理设计](docs/specs/GOOGLE_DRIVE_STORAGE_GOVERNANCE.md)
 
 ### 3. 原生 ComfyUI、离线工作区与冷启动加速
 
@@ -152,7 +152,7 @@ uv run python scripts/offline_server.py --port 18788
    - 在 Google Cloud 创建 **Web 应用** OAuth 客户端（仅启用 **Google Drive API**，申请 `drive.file` 最小权限），在「设置 → 账号与授权 → Google Web OAuth 应用配置」导入 JSON 并为主账号完成 Drive 授权；
    - 其余算力号在卡片的「Drive 存储来源」选择复用该 Drive 主账号，更换算力号永不丢失模型库、工作流与自定义节点。[完整授权指南](docs/OAUTH_SETUP.md)
 3. **开启真实 GPU**：编辑 `.env`，设置 `GPU_REAL_ENABLED=1`、`GPU_STORAGE=drive`（及按需确认 `STUDIO_TIMEZONE=Asia/Shanghai`），执行 `docker compose up -d` 生效。
-4. **配置熔断与导入预设**：在 **「算力 → 熔断保护」** 设置今日总上限与余额底线；在 **「资产 → 工作流」** 一键导入内置预设工作流或上传本地 JSON / PNG；随后在 **「原生 ComfyUI」** 启动 GPU，即可在 **「创作」** 快捷表单或官方画布中直接出图。
+4. **配置熔断与导入预设**：在 **「监控 → 保护费率」** 设置今日总上限与余额底线；在 **「资产 → 工作流」** 一键导入内置预设工作流或上传本地 JSON / PNG；随后在 **「原生 ComfyUI」** 启动 GPU，即可在 **「创作」** 快捷表单或官方画布中直接出图。
 
 > GPU 实际可用规格受 Google Colab 当时容量影响，界面费率仅作参考，实际扣费以 Google Colab 官方余额与账单为准。解绑或删除 Colab CLI 账号时默认仅移除本站本地凭据，不向 Google 远端吊销令牌。
 
@@ -262,7 +262,7 @@ CI 通过 GitHub Actions 手动触发（`workflow_dispatch`），执行前后端
 | **升级、账号与预设** | [v1 → v2 升级与数据迁移指南](docs/MIGRATION_V2.md) · [Google Colab 与 Drive 授权配置](docs/OAUTH_SETUP.md) · [凭据健康治理与换号](docs/specs/CREDENTIAL_LIFECYCLE_AND_ACCOUNT_FAILOVER.md) · [内置原生预设工作流](docs/BUILTIN_WORKFLOWS.md) |
 | **原生 ComfyUI 与模型库** | [原生 ComfyUI 部署与接入](docs/NATIVE_COMFYUI.md) · [统一模型库指南](docs/MODEL_LIBRARY.md) · [自定义节点持久化](docs/CUSTOM_NODES_PERSISTENCE.md) · [离线工作区管理](docs/specs/NATIVE_COMFYUI_WORKSPACE_MANAGER.md) · [Native SSH 连接设计](docs/specs/NATIVE_COMFYUI_CONNECTION_AND_NATIVE_SSH.md) · [原生重启设计](docs/specs/NATIVE_COMFYUI_RESTART.md) · [启动优化 V1](docs/specs/NATIVE_COMFYUI_STARTUP_OPTIMIZATION.md) · [启动优化 V2](docs/specs/NATIVE_COMFYUI_STARTUP_OPTIMIZATION_V2.md) |
 | **提示词、反推与 LLM** | [内置 LLM 提示词助手设计](docs/specs/BUILTIN_LLM_PROMPT_ASSISTANT.md) · [图片提示词反推设计](docs/specs/IMAGE_PROMPT_REVERSE.md) · [图片反推体验增强](docs/specs/IMAGE_REVERSE_UX_ENHANCEMENT.md) |
-| **算力、账本与容灾** | [权威 CU 账本与两道熔断](docs/CU_ACCOUNTING_AND_FUSES.md) · [主动保活与 L0–L3 自动恢复](docs/specs/GPU_AUTO_RECOVERY.md) · [Colab 运行时执行协议](docs/RUNTIME_PROTOCOL.md) |
+| **算力、账本与容灾** | [权威 CU 账本与两道熔断](docs/CU_ACCOUNTING_AND_FUSES.md) · [Google Drive 存储治理设计](docs/specs/GOOGLE_DRIVE_STORAGE_GOVERNANCE.md) · [主动保活与 L0–L3 自动恢复](docs/specs/GPU_AUTO_RECOVERY.md) · [Colab 运行时执行协议](docs/RUNTIME_PROTOCOL.md) |
 | **API 与 Agent** | [Studio HTTP API 调用文档](docs/API调用文档.md) · [Agent CLI 指南 (`ccs`)](docs/AGENT_CLI.md) · [Agent MCP 指南 (`ccs-mcp`)](docs/AGENT_MCP.md) · [独立客户端包 (`colab-studio-client`)](packages/studio-client/README.md) |
 | **安全、发布与归档** | [安全说明](SECURITY.md) · [GitHub 维护与发布说明](docs/GITHUB_RELEASE.md) · [v1 过时文档与历史发布归档索引](docs/archive/README.md) |
 

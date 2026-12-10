@@ -199,6 +199,15 @@ export function DependencyCard({
     return civitaiTokenConfigured;
   }, [lookup, civitaiTokenConfigured]);
 
+  useEffect(() => () => {
+    searchSeqRef.current += 1;
+  }, []);
+
+  function closeLookup() {
+    searchSeqRef.current += 1;
+    setLookup(null);
+  }
+
   function copyText(key: string, text: string) {
     void navigator.clipboard?.writeText(text).then(() => {
       setCopiedKey(key);
@@ -263,6 +272,7 @@ export function DependencyCard({
       await runHashResolve(targetInput);
       return;
     }
+    const seq = ++searchSeqRef.current;
     setUrl(targetInput);
     setLookup({ kind: 'resolve', pending: true, resolveLabel: targetInput });
     setActionError('');
@@ -275,8 +285,10 @@ export function DependencyCard({
         filename: modelBasename(dep.reference),
         expected_sha256: dep.expected_sha256 || undefined,
       });
+      if (searchSeqRef.current !== seq) return;
       setLookup({ kind: 'resolve', files: files || [], resolvedUrl: targetInput });
     } catch (e) {
+      if (searchSeqRef.current !== seq) return;
       setLookup({ kind: 'resolve', error: apiMessage(e) });
     }
   }
@@ -287,6 +299,7 @@ export function DependencyCard({
       setActionError('请输入 8–64 位十六进制 Hash（支持 AutoV2 短 Hash 或完整 SHA-256）');
       return;
     }
+    const seq = ++searchSeqRef.current;
     const label = `Hash ${shortHash(cleaned)}`;
     setLookup({ kind: 'resolve', pending: true, resolveLabel: label });
     setActionError('');
@@ -298,6 +311,7 @@ export function DependencyCard({
         : { hash: cleaned };
       if (resolvedModelType) payload.model_type = resolvedModelType;
       const { files } = await libraryApi<{ files: ResolvedModelFile[] }>('/resolve', payload);
+      if (searchSeqRef.current !== seq) return;
       setLookup({
         kind: 'resolve',
         files: files || [],
@@ -305,6 +319,7 @@ export function DependencyCard({
         resolveLabel: label,
       });
     } catch (e) {
+      if (searchSeqRef.current !== seq) return;
       setLookup({ kind: 'resolve', error: apiMessage(e), resolveLabel: label });
     }
   }
@@ -385,7 +400,7 @@ export function DependencyCard({
         );
       }
       await refresh();
-      setLookup(null);
+      closeLookup();
       setShowManualUrl(false);
     } catch (e) {
       setActionError(apiMessage(e));
@@ -787,7 +802,7 @@ export function DependencyCard({
                 type="button"
                 className={styles.iconGhost}
                 aria-label="关闭搜索候选"
-                onClick={() => setLookup(null)}
+                onClick={closeLookup}
               >
                 <X size={15} aria-hidden />
               </button>
@@ -1122,7 +1137,7 @@ export function DependencyCard({
               type="button"
               className={styles.iconGhost}
               aria-label="关闭文件解析列表"
-              onClick={() => setLookup(null)}
+              onClick={closeLookup}
             >
               <X size={15} aria-hidden />
             </button>

@@ -362,16 +362,29 @@ class ModelLibrary:
                              if t["model_id"] == ident and t.get("state") in ACTIVE), None)
             if existing:
                 return existing
+            restore_remote_only = bool(
+                model.get("state") == "remote_only" and not model.get("drive_file_id") and model.get("download_url")
+            )
             failed = next((t for t in self.repo.list("model_downloads", self.owner)
                            if t["model_id"] == ident and t.get("state") == "failed" and t.get("action") == action), None)
             if failed:
-                task = self.repo.update("model_downloads", failed["id"],
-                                        {"state": "pending", "error": None, "cancel_requested": False}, self.owner)
+                task = self.repo.update(
+                    "model_downloads",
+                    failed["id"],
+                    {
+                        "state": "pending",
+                        "error": None,
+                        "cancel_requested": False,
+                        "restore_remote_only": restore_remote_only or bool(failed.get("restore_remote_only")),
+                    },
+                    self.owner,
+                )
                 self.update(ident, state="pending", error=None)
                 return task
             task = self.repo.create("model_downloads", self.owner,
                                     {"model_id": ident, "action": action, "state": "pending", "bytes": 0,
                                      "original_source_url": model.get("original_source_url") or model.get("source_url") or model.get("download_url"),
+                                     "restore_remote_only": restore_remote_only,
                                      "total": None, "speed": None, "error": None, "attempt": 0, "cancel_requested": False})
             self.update(ident, state="pending", error=None)
             return task
@@ -386,7 +399,13 @@ class ModelLibrary:
         patch = {"cancel_requested": True}
         if task["state"] == "pending":
             patch["state"] = "cancelled"
-            self.update(task["model_id"], state="failed", error="模型准备已取消，可重试")
+            model_row = self.repo.get("model_library", task["model_id"], self.owner) or {}
+            fallback_state = (
+                "remote_only"
+                if task.get("restore_remote_only") and not model_row.get("drive_file_id") and model_row.get("download_url")
+                else "failed"
+            )
+            self.update(task["model_id"], state=fallback_state, error="模型准备已取消，可重试")
         return self.repo.update("model_downloads", task_id, patch, self.owner)
 
     def metadata(self, file_id):
@@ -1850,8 +1869,19 @@ class ModelTransfer:
             # Provider exception messages/responses may contain signed URLs or credentials.
             error = str(exc) if isinstance(exc, ModelError) else (
                 str(exc) if isinstance(exc, DriveError) and "HTTP " in str(exc) else "模型准备失败，请检查 Drive 授权、网络、配额后重试")
-            cancelled = (self.lib.repo.get("model_downloads", self.task["id"], self.lib.owner) or {}).get("cancel_requested")
-            self.lib.update(self.model["id"], state="failed", error=error)
+            fresh_task = self.lib.repo.get("model_downloads", self.task["id"], self.lib.owner) or self.task
+            cancelled = bool(fresh_task.get("cancel_requested"))
+            fresh_model = self.lib.repo.get("model_library", self.model["id"], self.lib.owner) or self.model
+            fallback_state = (
+                "remote_only"
+                if (
+                    fresh_task.get("restore_remote_only")
+                    and not fresh_model.get("drive_file_id")
+                    and fresh_model.get("download_url")
+                )
+                else "failed"
+            )
+            self.lib.update(self.model["id"], state=fallback_state, error=error)
             self.lib.repo.update("model_downloads", self.task["id"], {"state": "cancelled" if cancelled else "failed", "error": error}, self.lib.owner)
             if not cancelled:
                 from app import telegram_notify

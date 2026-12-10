@@ -12,7 +12,7 @@ Colab GPU Studio 的**独立轻量纯客户端包**，包含 Agent CLI（`ccs` /
 uv tool install "git+https://github.com/Naoya666/colab-comfy-studio.git#subdirectory=packages/studio-client"
 
 # 方式 B：从打包好的 wheel 文件离线安装
-uv tool install colab_studio_client-0.5.0-py3-none-any.whl
+uv tool install colab_studio_client-0.5.1-py3-none-any.whl
 ```
 
 升级到最新版本：

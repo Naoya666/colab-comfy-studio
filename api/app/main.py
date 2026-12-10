@@ -30,6 +30,7 @@ from .compute_routes import _require_account
 from .compute_routes import router as compute_router
 from .config import settings
 from .db import Store
+from .drive_storage_routes import router as drive_storage_router
 from .gpu.compute import GpuConfig, MockColabProvider
 from .gpu.google import GoogleAuthStateError, GoogleError
 from .gpu.rates import dynamic_rate_map, resolve_rate_info
@@ -55,7 +56,6 @@ from .recovery_routes import router as recovery_router
 from .reverse_routes import hf_settings_router as reverse_hf_settings_router
 from .reverse_routes import router as reverse_router
 from .reverse_stage import sweep_stages
-from .drive_storage_routes import router as drive_storage_router
 from .storage_routes import router as local_storage_router
 from .studio_sessions import (
     is_https_site,
@@ -89,12 +89,29 @@ async def lifespan(app):
     settings.data_dir.mkdir(parents=True, exist_ok=True)
     sweep_stages(app.state.store)
     reconcile_llm_on_startup(app.state.store)
-    from .gpu.drive_storage_governance import reconcile_drive_governance_on_startup
+    from .gpu.drive_storage_governance import (
+        mark_interrupted_drive_governance_on_startup,
+        reconcile_drive_governance_on_startup,
+    )
 
     try:
-        reconcile_drive_governance_on_startup(app.state.store)
+        pending_startup_reconcile = mark_interrupted_drive_governance_on_startup(app.state.store)
     except Exception:
-        logging.getLogger(__name__).warning("Drive governance startup reconcile failed", exc_info=True)
+        pending_startup_reconcile = False
+        logging.getLogger(__name__).warning("Drive governance startup mark failed", exc_info=True)
+    if pending_startup_reconcile:
+        def _bg_drive_reconcile(target_store) -> None:
+            try:
+                reconcile_drive_governance_on_startup(target_store)
+            except Exception:
+                logging.getLogger(__name__).warning("Drive governance startup reconcile failed", exc_info=True)
+
+        threading.Thread(
+            target=_bg_drive_reconcile,
+            args=(app.state.store,),
+            daemon=True,
+            name="drive-governance-startup-reconcile",
+        ).start()
     from .gpu import native_relay, native_ssh
     from .port_listeners import PortListenerManager
 

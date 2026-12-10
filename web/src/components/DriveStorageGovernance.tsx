@@ -18,6 +18,7 @@ import { apiMessage } from '../lib/gpu-api';
 import {
   buildQuotaBarModel,
   cleanupNativeOrphanPluginArchives,
+  createIdempotencyKey,
   DEFAULT_DRIVE_DELETE_MODE,
   deleteAllNativeEnvCaches,
   executeDriveCleanup,
@@ -45,6 +46,7 @@ import {
 import type { StorageFocus } from '../lib/route-state';
 import { formatDateTime } from '../lib/ui-helpers';
 import { DriveCleanupConfirmModal } from './DriveCleanupConfirmModal';
+import { ConfirmDialog } from './Feedback';
 import { formatStorageBytes } from './LocalStorageGovernance';
 import styles from '../gpu.module.css';
 import driveStyles from './DriveStorageGovernance.module.css';
@@ -98,53 +100,120 @@ export function DriveStorageGovernance({
   const [selectedOtherIds, setSelectedOtherIds] = useState<Set<string>>(() => new Set());
   const [selectedTrashIds, setSelectedTrashIds] = useState<Set<string>>(() => new Set());
   const [wsCleanupBusy, setWsCleanupBusy] = useState(false);
+  const [wsCleanupError, setWsCleanupError] = useState('');
+  const [pendingWsCleanup, setPendingWsCleanup] = useState<{
+    kind: 'env_cache' | 'orphan_plugins';
+    accountId: string;
+    accountLabel: string;
+    count: number;
+    bytes: number;
+  } | null>(null);
+  const wsCleanupBusyRef = useRef(false);
 
   // Unified preview_id modal & job execution state
   const [previewBusy, setPreviewBusy] = useState(false);
   const [repreviewBusy, setRepreviewBusy] = useState(false);
   const [pendingRequest, setPendingRequest] = useState<PendingCleanupRequest | null>(null);
   const [pendingPreview, setPendingPreview] = useState<DriveCleanupPreview | null>(null);
+  const [pendingIdempotencyKey, setPendingIdempotencyKey] = useState<string>('');
   const [executeBusy, setExecuteBusy] = useState(false);
+  const executeBusyRef = useRef(false);
   const [modalError, setModalError] = useState('');
   const [activeJob, setActiveJob] = useState<DriveCleanupJob | null>(null);
   const [reconcilingJob, setReconcilingJob] = useState(false);
 
+  const loadAbortRef = useRef<AbortController | null>(null);
+  const loadSeqRef = useRef(0);
   const overviewSectionRef = useRef<HTMLElement | null>(null);
   const modelsSectionRef = useRef<HTMLElement | null>(null);
   const outputsSectionRef = useRef<HTMLElement | null>(null);
   const trashSectionRef = useRef<HTMLElement | null>(null);
   const miscSectionRef = useRef<HTMLElement | null>(null);
 
+  useEffect(() => () => {
+    loadSeqRef.current += 1;
+    loadAbortRef.current?.abort();
+    loadAbortRef.current = null;
+  }, []);
+
   const loadAccountData = useCallback(
-    async (accountId: string, opts: { refresh?: boolean; signal?: AbortSignal } = {}) => {
+    async (accountId: string, opts: { refresh?: boolean; signal?: AbortSignal } = {}): Promise<boolean> => {
+      loadAbortRef.current?.abort();
+      const controller = new AbortController();
+      loadAbortRef.current = controller;
+      const seq = ++loadSeqRef.current;
+
+      const externalSignal = opts.signal;
+      const onExternalAbort = () => controller.abort();
+      if (externalSignal) {
+        if (externalSignal.aborted) {
+          controller.abort();
+          return false;
+        }
+        externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+      }
+
+      const signal = controller.signal;
       const isRefresh = Boolean(opts.refresh);
       if (isRefresh) setRefreshing(true);
       else setLoading(true);
       setError('');
       try {
-        const [ov, tr, ml, outSum, misc] = await Promise.all([
-          getDriveStorageOverview(
-            { accountId: accountId || undefined, refresh: isRefresh },
-            opts.signal,
-          ),
-          getDriveStorageTrash(
-            { accountId: accountId || undefined, refresh: false },
-            opts.signal,
-          ),
-          getDriveStorageModels(
-            { accountId: accountId || undefined, refresh: false },
-            opts.signal,
-          ),
-          getDriveStorageOutputsSummary(
-            { accountId: accountId || undefined, refresh: isRefresh },
-            opts.signal,
-          ).catch(() => null),
-          getDriveStorageMisc(
-            { accountId: accountId || undefined, refresh: false },
-            opts.signal,
-          ).catch(() => null),
-        ]);
-        if (opts.signal?.aborted) return;
+        let ov: DriveStorageOverview;
+        let tr: DriveStorageTrashResponse;
+        let ml: DriveModelsGovernanceResponse;
+        let outSum: DriveOutputsSummary | null;
+        let misc: DriveMiscGovernanceResponse | null;
+
+        if (isRefresh) {
+          ov = await getDriveStorageOverview(
+            { accountId: accountId || undefined, refresh: true },
+            signal,
+          );
+          if (signal.aborted || seq !== loadSeqRef.current) return false;
+          [tr, ml, outSum, misc] = await Promise.all([
+            getDriveStorageTrash(
+              { accountId: accountId || undefined, refresh: false },
+              signal,
+            ),
+            getDriveStorageModels(
+              { accountId: accountId || undefined, refresh: false },
+              signal,
+            ),
+            getDriveStorageOutputsSummary(
+              { accountId: accountId || undefined, refresh: true },
+              signal,
+            ).catch(() => null),
+            getDriveStorageMisc(
+              { accountId: accountId || undefined, refresh: false },
+              signal,
+            ).catch(() => null),
+          ]);
+        } else {
+          [ov, tr, ml, outSum, misc] = await Promise.all([
+            getDriveStorageOverview(
+              { accountId: accountId || undefined, refresh: false },
+              signal,
+            ),
+            getDriveStorageTrash(
+              { accountId: accountId || undefined, refresh: false },
+              signal,
+            ),
+            getDriveStorageModels(
+              { accountId: accountId || undefined, refresh: false },
+              signal,
+            ),
+            getDriveStorageOutputsSummary(
+              { accountId: accountId || undefined, refresh: false },
+              signal,
+            ).catch(() => null),
+            getDriveStorageMisc(
+              { accountId: accountId || undefined, refresh: false },
+              signal,
+            ).catch(() => null),
+          ]);
+        }
+        if (signal.aborted || seq !== loadSeqRef.current) return false;
         setOverview(ov);
         setTrashData(tr);
         setModelsData(ml);
@@ -159,8 +228,9 @@ export function DriveStorageGovernance({
         if (!accountId && ov.account_id) {
           setSelectedAccountId(ov.account_id);
         }
+        return true;
       } catch (cause) {
-        if (opts.signal?.aborted) return;
+        if (signal.aborted || seq !== loadSeqRef.current) return false;
         // Strict explicit account errors are displayed directly without silent fallback
         setOverview(null);
         setTrashData(null);
@@ -168,8 +238,15 @@ export function DriveStorageGovernance({
         setOutputsSummary(null);
         setMiscData(null);
         setError(apiMessage(cause));
+        return false;
       } finally {
-        if (!opts.signal?.aborted) {
+        if (externalSignal) {
+          externalSignal.removeEventListener('abort', onExternalAbort);
+        }
+        if (loadAbortRef.current === controller) {
+          loadAbortRef.current = null;
+        }
+        if (!signal.aborted && seq === loadSeqRef.current) {
           setLoading(false);
           setRefreshing(false);
         }
@@ -247,12 +324,17 @@ export function DriveStorageGovernance({
     setSelectedAccountId(accountId);
     setActiveJob(null);
     setNotice('');
+    if (!wsCleanupBusyRef.current) {
+      setPendingWsCleanup(null);
+      setWsCleanupError('');
+    }
     void loadAccountData(accountId, { refresh: false });
   };
 
   const handleRefreshScan = () => {
     if (refreshing || loading) return;
-    void loadAccountData(selectedAccountId, { refresh: true }).then(() => {
+    void loadAccountData(selectedAccountId, { refresh: true }).then((applied) => {
+      if (!applied) return;
       void listDriveStorageAccounts().then(setAccountsData).catch(() => {});
     });
   };
@@ -280,6 +362,7 @@ export function DriveStorageGovernance({
       }
       setPendingRequest(req);
       setPendingPreview(prev);
+      setPendingIdempotencyKey(createIdempotencyKey(`cleanup-${prev.preview_id}`));
     } catch (cause) {
       setError(`预演失败：${apiMessage(cause)}`);
     } finally {
@@ -302,6 +385,7 @@ export function DriveStorageGovernance({
       });
       setPendingRequest(nextReq);
       setPendingPreview(prev);
+      setPendingIdempotencyKey(createIdempotencyKey(`cleanup-${prev.preview_id}`));
     } catch (cause) {
       setModalError(apiMessage(cause));
     } finally {
@@ -310,13 +394,16 @@ export function DriveStorageGovernance({
   };
 
   const handleConfirmExecute = async () => {
-    if (!pendingPreview || executeBusy) return;
+    if (!pendingPreview || executeBusyRef.current) return;
+    executeBusyRef.current = true;
     setExecuteBusy(true);
     setModalError('');
     try {
-      const job = await executeDriveCleanup(pendingPreview.preview_id);
+      const idemKey = pendingIdempotencyKey || `cleanup-${pendingPreview.preview_id}`;
+      const job = await executeDriveCleanup(pendingPreview.preview_id, idemKey);
       setPendingPreview(null);
       setPendingRequest(null);
+      setPendingIdempotencyKey('');
       setActiveJob(job);
       if (['completed', 'completed_with_errors', 'needs_reconcile', 'failed'].includes(job.state)) {
         setNotice(
@@ -324,14 +411,71 @@ export function DriveStorageGovernance({
           (job.uncertain_count > 0 ? `，待对账 ${job.uncertain_count} 项` : '') +
           `，释放 ${formatStorageBytes(job.freed_bytes)}。`,
         );
-        void loadAccountData(selectedAccountId, { refresh: true }).then(() => {
+        void loadAccountData(selectedAccountId, { refresh: true }).then((applied) => {
+          if (!applied) return;
           void listDriveStorageAccounts().then(setAccountsData).catch(() => {});
         });
       }
     } catch (cause) {
       setModalError(apiMessage(cause));
     } finally {
+      executeBusyRef.current = false;
       setExecuteBusy(false);
+    }
+  };
+
+  const requestWsCleanup = (kind: 'env_cache' | 'orphan_plugins') => {
+    if (!canEdit || wsCleanupBusyRef.current || !miscData) return;
+    const targetAccountId = (selectedAccountId || overview?.account_id || '').trim();
+    if (!targetAccountId) {
+      setError('未解析到明确的 Google Drive 账号，已拒绝执行清理以防误操作其他账号。');
+      return;
+    }
+    const targetAccountAlias =
+      accountsData?.accounts.find((a) => a.account_id === targetAccountId)?.alias
+      || overview?.account_alias
+      || targetAccountId;
+    const targetStats = kind === 'env_cache' ? miscData.env_cache : miscData.plugins;
+    setWsCleanupError('');
+    setPendingWsCleanup({
+      kind,
+      accountId: targetAccountId,
+      accountLabel: targetAccountAlias,
+      count: targetStats.count,
+      bytes: targetStats.bytes,
+    });
+  };
+
+  const handleConfirmWsCleanup = async () => {
+    if (!pendingWsCleanup || wsCleanupBusyRef.current) return;
+    if (!pendingWsCleanup.accountId) {
+      setWsCleanupError('未解析到明确的 Google Drive 账号，无法执行清理。');
+      return;
+    }
+    wsCleanupBusyRef.current = true;
+    setWsCleanupBusy(true);
+    setWsCleanupError('');
+    setError('');
+    try {
+      const target = pendingWsCleanup;
+      if (target.kind === 'env_cache') {
+        const res = await deleteAllNativeEnvCaches(target.accountId);
+        setPendingWsCleanup(null);
+        setNotice(`已清空账号「${target.accountLabel}」的原生环境缓存（删除 ${res.deleted_files} 个文件，释放 ${formatStorageBytes(res.freed_bytes)}）。`);
+      } else {
+        const res = await cleanupNativeOrphanPluginArchives(3, target.accountId);
+        setPendingWsCleanup(null);
+        setNotice(`已清理账号「${target.accountLabel}」的 ${res.deleted_count} 个孤立插件归档，释放 ${formatStorageBytes(res.freed_bytes)}。`);
+      }
+      void loadAccountData(target.accountId, { refresh: true }).then((applied) => {
+        if (!applied) return;
+        void listDriveStorageAccounts().then(setAccountsData).catch(() => {});
+      });
+    } catch (cause) {
+      setWsCleanupError(apiMessage(cause));
+    } finally {
+      wsCleanupBusyRef.current = false;
+      setWsCleanupBusy(false);
     }
   };
 
@@ -1427,19 +1571,7 @@ export function DriveStorageGovernance({
                   type="button"
                   className="button secondary small"
                   disabled={wsCleanupBusy || miscData.runtime_active || miscData.env_cache.count === 0}
-                  onClick={async () => {
-                    setWsCleanupBusy(true);
-                    setError('');
-                    try {
-                      const res = await deleteAllNativeEnvCaches();
-                      setNotice(`已清空原生环境缓存（删除 ${res.deleted_files} 个文件，释放 ${formatStorageBytes(res.freed_bytes)}）。`);
-                      void loadAccountData(selectedAccountId, { refresh: true });
-                    } catch (cause) {
-                      setError(apiMessage(cause));
-                    } finally {
-                      setWsCleanupBusy(false);
-                    }
-                  }}
+                  onClick={() => requestWsCleanup('env_cache')}
                 >
                   清空环境缓存
                 </button>
@@ -1458,19 +1590,7 @@ export function DriveStorageGovernance({
                   type="button"
                   className="button secondary small"
                   disabled={wsCleanupBusy || miscData.runtime_active || miscData.plugins.count === 0}
-                  onClick={async () => {
-                    setWsCleanupBusy(true);
-                    setError('');
-                    try {
-                      const res = await cleanupNativeOrphanPluginArchives(3);
-                      setNotice(`已清理 ${res.deleted_count} 个孤立插件归档，释放 ${formatStorageBytes(res.freed_bytes)}。`);
-                      void loadAccountData(selectedAccountId, { refresh: true });
-                    } catch (cause) {
-                      setError(apiMessage(cause));
-                    } finally {
-                      setWsCleanupBusy(false);
-                    }
-                  }}
+                  onClick={() => requestWsCleanup('orphan_plugins')}
                 >
                   清理孤立插件归档
                 </button>
@@ -1618,12 +1738,36 @@ export function DriveStorageGovernance({
         onRepreview={() => void handleRepreview()}
         onConfirm={() => void handleConfirmExecute()}
         onCancel={() => {
-          if (!executeBusy) {
+          if (!executeBusy && !executeBusyRef.current) {
             setPendingPreview(null);
             setPendingRequest(null);
+            setPendingIdempotencyKey('');
             setModalError('');
           }
         }}
+      />
+
+      <ConfirmDialog
+        open={Boolean(pendingWsCleanup)}
+        title={pendingWsCleanup?.kind === 'env_cache' ? '清空原生环境缓存？' : '清理孤立插件归档？'}
+        description={
+          pendingWsCleanup
+            ? pendingWsCleanup.kind === 'env_cache'
+              ? `目标账号「${pendingWsCleanup.accountLabel}」(${pendingWsCleanup.accountId}) · 当前 ${pendingWsCleanup.count} 个文件（${formatStorageBytes(pendingWsCleanup.bytes)}）。清空后下次启动原生 ComfyUI 将执行冷构建，确认继续？`
+              : `目标账号「${pendingWsCleanup.accountLabel}」(${pendingWsCleanup.accountId}) · 当前插件目录共 ${pendingWsCleanup.count} 个文件（${formatStorageBytes(pendingWsCleanup.bytes)}）。将清理未被引用的孤立插件归档（保留最近 3 版历史快照），确认继续？`
+            : ''
+        }
+        confirmLabel={pendingWsCleanup?.kind === 'env_cache' ? '确认清空环境缓存' : '确认清理孤立归档'}
+        danger
+        busy={wsCleanupBusy}
+        error={wsCleanupError}
+        onCancel={() => {
+          if (!wsCleanupBusy && !wsCleanupBusyRef.current) {
+            setPendingWsCleanup(null);
+            setWsCleanupError('');
+          }
+        }}
+        onConfirm={() => void handleConfirmWsCleanup()}
       />
     </div>
   );

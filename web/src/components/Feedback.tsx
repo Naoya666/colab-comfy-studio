@@ -44,6 +44,7 @@ export interface ConfirmDialogProps {
   cancelLabel?: string;
   danger?: boolean;
   busy?: boolean;
+  confirmDisabled?: boolean;
   error?: string;
   children?: React.ReactNode;
   onConfirm: () => void;
@@ -58,6 +59,7 @@ export function ConfirmDialog({
   cancelLabel = '取消',
   danger = false,
   busy = false,
+  confirmDisabled = false,
   error = '',
   children,
   onConfirm,
@@ -99,7 +101,7 @@ export function ConfirmDialog({
         {error && <p className="status error" role="alert">{error}</p>}
         <div className="actions">
           <button type="button" className="button secondary" disabled={busy} onClick={onCancel}>{cancelLabel}</button>
-          <button type="button" className={`button ${danger ? 'danger' : ''}`} disabled={busy} onClick={onConfirm}>
+          <button type="button" className={`button ${danger ? 'danger' : ''}`} disabled={busy || confirmDisabled} onClick={onConfirm}>
             {busy ? '处理中…' : confirmLabel}
           </button>
         </div>

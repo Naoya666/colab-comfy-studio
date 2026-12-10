@@ -357,19 +357,26 @@ def enforce_response_budget(
         return data
 
     spill_path = _write_spill_file(data, tool_name=tool_name, spill_dir=spill_dir)
-    # Reserve space for the _payload_guard header we'll prepend at the end.
+    # Reserve space for the _payload_guard header we'll prepend at the end, including
+    # worst-case hint / trimmed_fields overhead (especially when pretty=True).
+    worst_hint = max(
+        (_build_hint(tool_name, [], spill_path), _build_hint(tool_name, ["items"], spill_path)),
+        key=len,
+    )
     header_stub: dict[str, Any] = {
         "truncated": True,
         "original_bytes": original_bytes,
         "returned_bytes": budget,
         "budget_bytes": budget,
+        "trimmed_fields": ["workflows", "tasks"],
         **({"full_output_path": spill_path} if spill_path else {}),
-        "hint": _build_hint(tool_name, [], spill_path),
+        "hint": worst_hint,
     }
-    header_reserve = serialized_size_bytes({"_payload_guard": header_stub}, pretty=pretty) + 128
-    inner_budget = max(512, budget - header_reserve)
+    header_reserve = serialized_size_bytes({"_payload_guard": header_stub}, pretty=pretty) + (160 if pretty else 96)
+    inner_budget = max(64, budget - header_reserve)
 
     work = copy.deepcopy(data)
+    work.pop("_payload_guard", None)
     trimmed_lists: list[str] = []
 
     # Step 1: Trim secondary lists BEFORE the single primary paginated list so secondary arrays
@@ -399,13 +406,15 @@ def enforce_response_budget(
             trimmed_lists.append(primary_list_key)
 
     # Step 2: Progressive recursive shrinking of bulky strings, lists, and huge nested dicts.
+    # Track incremental byte deltas to avoid O(N^2) full-dict json.dumps on every key.
     shrink_passes = (
         (400, 12, 40),
         (200, 6, 20),
         (100, 3, 10),
     )
+    current_size = serialized_size_bytes(work, pretty=pretty)
     for max_str, max_list, max_dict_keys in shrink_passes:
-        if serialized_size_bytes(work, pretty=pretty) <= inner_budget:
+        if current_size <= inner_budget:
             break
         # Preserve priority scalar fields intact while shrinking heavy non-priority fields first.
         heavy_keys = sorted(
@@ -417,27 +426,36 @@ def enforce_response_budget(
             ),
             reverse=True,
         )
-        for _, k in heavy_keys:
-            if serialized_size_bytes(work, pretty=pretty) <= inner_budget:
-                break
-            work[k] = _shrink_value(
+        est_size = current_size
+        for old_val_size, k in heavy_keys:
+            if est_size <= inner_budget:
+                current_size = serialized_size_bytes(work, pretty=pretty)
+                est_size = current_size
+                if current_size <= inner_budget:
+                    break
+            shrunk = _shrink_value(
                 work[k],
                 max_str=max_str,
                 max_list=max_list,
                 max_dict_keys=max_dict_keys,
             )
+            if shrunk != work[k]:
+                new_val_size = serialized_size_bytes(shrunk, pretty=pretty)
+                work[k] = shrunk
+                est_size -= max(0, old_val_size - new_val_size)
+        current_size = serialized_size_bytes(work, pretty=pretty)
 
     # Step 3: Ultimate hard-cap fallback (e.g. raw 500-key object_info) — preserve priority keys + overview.
-    if serialized_size_bytes(work, pretty=pretty) > inner_budget:
+    if current_size > inner_budget:
         compact_overview: dict[str, Any] = {}
-        priority_cap = max(128, inner_budget - 192)
+        priority_cap = max(64, inner_budget - 192)
         for k in _PRIORITY_KEYS:
             if k in data and k != "_payload_guard":
                 val = _shrink_value(data[k], max_str=160, max_list=4, max_dict_keys=12)
                 trial = {**compact_overview, k: val}
                 if serialized_size_bytes(trial, pretty=pretty) <= priority_cap:
                     compact_overview[k] = val
-        omitted_keys = [str(k) for k in data.keys() if k not in compact_overview]
+        omitted_keys = [str(k) for k in data.keys() if k not in compact_overview and k != "_payload_guard"]
         compact_overview["omitted_top_level_key_count"] = len(omitted_keys)
         sample: list[str] = []
         for raw_key in omitted_keys[:20]:
@@ -454,14 +472,15 @@ def enforce_response_budget(
     guard_meta: dict[str, Any] = {
         "truncated": True,
         "original_bytes": original_bytes,
+        "returned_bytes": budget,
         "budget_bytes": budget,
         **({"trimmed_fields": trimmed_lists} if trimmed_lists else {}),
         **({"full_output_path": spill_path} if spill_path else {}),
         "hint": _build_hint(tool_name, trimmed_lists, spill_path),
     }
-    ordered = _reorder_priority_first({"_payload_guard": guard_meta, **work})
-    guard_meta["returned_bytes"] = serialized_size_bytes(ordered, pretty=pretty)
-    # Final hard-cap safety: trim sample keys if header metadata pushed total size above budget.
+    ordered = _reorder_priority_first({**work, "_payload_guard": guard_meta})
+
+    # Final hard-cap safety: guarantee total serialized size (including guard_meta & pretty indent) <= budget.
     if serialized_size_bytes(ordered, pretty=pretty) > budget and isinstance(
         ordered.get("omitted_top_level_keys_sample"), list
     ):
@@ -470,7 +489,62 @@ def enforce_response_budget(
             sample_list.pop()
         if not sample_list:
             ordered.pop("omitted_top_level_keys_sample", None)
-    # Recompute once with exact returned_bytes digit length.
+
+    if (
+        serialized_size_bytes(ordered, pretty=pretty) > budget
+        and primary_list_key is not None
+        and isinstance(ordered.get(primary_list_key), list)
+        and ordered[primary_list_key]
+    ):
+        before_len = len(ordered[primary_list_key])
+        _trim_primary_list_to_fit(ordered, list_key=primary_list_key, budget=budget, pretty=pretty)
+        if len(ordered.get(primary_list_key) or []) < before_len and primary_list_key not in trimmed_lists:
+            trimmed_lists.append(primary_list_key)
+            guard_meta["trimmed_fields"] = trimmed_lists
+
+    if serialized_size_bytes(ordered, pretty=pretty) > budget:
+        priority_set = set(_PRIORITY_KEYS)
+        non_priority = sorted(
+            (
+                (serialized_size_bytes(v, pretty=pretty), k)
+                for k, v in ordered.items()
+                if k not in priority_set and k != "omitted_top_level_key_count"
+            ),
+            reverse=True,
+        )
+        dropped_extra = 0
+        for _, k in non_priority:
+            if serialized_size_bytes(ordered, pretty=pretty) <= budget:
+                break
+            ordered.pop(k, None)
+            dropped_extra += 1
+        if dropped_extra:
+            prev_omitted = int(ordered.get("omitted_top_level_key_count") or 0)
+            ordered["omitted_top_level_key_count"] = prev_omitted + dropped_extra
+
+    if serialized_size_bytes(ordered, pretty=pretty) > budget:
+        # Drop remaining bulky non-guard keys if still above budget (e.g. small budget + pretty=True).
+        essential = {"_payload_guard", "ok", "error", "code", "status", "state", "timed_out", "still_running"}
+        other_keys = sorted(
+            ((serialized_size_bytes(v, pretty=pretty), k) for k, v in ordered.items() if k not in essential),
+            reverse=True,
+        )
+        for _, k in other_keys:
+            if serialized_size_bytes(ordered, pretty=pretty) <= budget:
+                break
+            ordered.pop(k, None)
+
+    if serialized_size_bytes(ordered, pretty=pretty) > budget:
+        # Last resort for extreme small budgets + long spill paths: compact hint / metadata.
+        hint_val = str(guard_meta.get("hint") or "")
+        if hint_val:
+            guard_meta["hint"] = _truncate_str(hint_val, 80)
+        if serialized_size_bytes(ordered, pretty=pretty) > budget:
+            guard_meta.pop("hint", None)
+        if serialized_size_bytes(ordered, pretty=pretty) > budget:
+            guard_meta.pop("trimmed_fields", None)
+
+    # Recompute exact returned_bytes digit length (two passes settle width transitions).
     guard_meta["returned_bytes"] = serialized_size_bytes(ordered, pretty=pretty)
     guard_meta["returned_bytes"] = serialized_size_bytes(ordered, pretty=pretty)
     return ordered

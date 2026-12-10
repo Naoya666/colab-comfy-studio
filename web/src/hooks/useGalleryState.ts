@@ -31,6 +31,44 @@ export interface PendingNativePageTurn {
   edge: 'first' | 'last';
 }
 
+export interface PatchNativeOutputsOptions {
+  previousId?: string;
+  refresh?: boolean;
+}
+
+export function applyNativeOutputPatches(
+  currentList: NativeOutputAsset[],
+  updatedList: NativeOutputAsset[],
+  previousId?: string,
+): NativeOutputAsset[] {
+  if (!updatedList.length) return currentList;
+  const map = new Map<string, NativeOutputAsset>();
+  for (const item of updatedList) {
+    map.set(item.id, item);
+  }
+  if (previousId && updatedList.length === 1) {
+    map.set(previousId, updatedList[0]);
+  }
+  return currentList.map((item) => {
+    const next = map.get(item.id);
+    return next ? { ...item, ...next } : item;
+  });
+}
+
+export function applyNativeOutputPatchSingle(
+  current: NativeOutputAsset | null,
+  updatedList: NativeOutputAsset[],
+  previousId?: string,
+): NativeOutputAsset | null {
+  if (!current || !updatedList.length) return current;
+  const matched = updatedList.find(
+    (item) =>
+      item.id === current.id
+      || (Boolean(previousId) && updatedList.length === 1 && current.id === previousId),
+  );
+  return matched ? { ...current, ...matched } : current;
+}
+
 const DEFAULT_PAGE_META: NativePageMeta = {
   page: 1,
   pageSize: 48,
@@ -243,27 +281,34 @@ export function useGalleryState({
     }
   }
 
-  const patchNativeOutputs = useCallback((updatedList: NativeOutputAsset[]) => {
+  const patchNativeOutputs = useCallback((updatedList: NativeOutputAsset[], opts?: PatchNativeOutputsOptions) => {
     if (!updatedList.length) return;
-    const map = new Map(updatedList.map((item) => [item.id, item]));
+    const previousId = opts?.previousId;
+    const renamedSingle = Boolean(previousId && updatedList.length === 1 && previousId !== updatedList[0].id);
+    if (renamedSingle && previousId) {
+      const nextId = updatedList[0].id;
+      setNativeFavOverrides((curr) => {
+        if (!Object.prototype.hasOwnProperty.call(curr, previousId)) return curr;
+        const next = { ...curr, [nextId]: curr[previousId] };
+        delete next[previousId];
+        return next;
+      });
+    }
     setNativeImgBedOverrides((curr) => {
       const next = { ...curr };
+      if (renamedSingle && previousId) {
+        delete next[previousId];
+      }
       for (const item of updatedList) {
         next[item.id] = item.imgbed ?? null;
       }
       return next;
     });
-    setNativeViewer((curr) => {
-      if (!curr) return curr;
-      const next = map.get(curr.id);
-      return next ? { ...curr, ...next } : curr;
-    });
-    setNativeViewerList((curr) =>
-      curr.map((item) => {
-        const next = map.get(item.id);
-        return next ? { ...item, ...next } : item;
-      }),
-    );
+    setNativeViewer((curr) => applyNativeOutputPatchSingle(curr, updatedList, previousId));
+    setNativeViewerList((curr) => applyNativeOutputPatches(curr, updatedList, previousId));
+    if (opts?.refresh) {
+      setNativeRefreshToken((n) => n + 1);
+    }
   }, []);
 
   return {

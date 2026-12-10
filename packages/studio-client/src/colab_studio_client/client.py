@@ -782,7 +782,7 @@ class StudioClient:
         wait_for_plugins_durable: bool = False,
         timeout: float = 300.0,
         poll_interval: float = 2.5,
-        on_progress: Callable[[str], None] | None = None,
+        on_progress: Callable[[dict[str, Any]], None] | None = None,
     ) -> dict[str, Any]:
         target_id = instance_id
         if not target_id:
@@ -807,7 +807,13 @@ class StudioClient:
                         retryable=True,
                     )
                 if on_progress:
-                    on_progress("waiting for plugins archive durable=true")
+                    on_progress(
+                        {
+                            "state": "waiting_durable",
+                            "stage": "plugins_durable",
+                            "message": "waiting for plugins archive durable=true",
+                        }
+                    )
                 time.sleep(min(poll_interval, max(0.2, deadline - time.monotonic())))
 
         req_key = idempotency_key or f"native-restart-{uuid.uuid4()}"
@@ -829,7 +835,13 @@ class StudioClient:
                     and time.monotonic() < deadline
                 ):
                     if on_progress:
-                        on_progress(f"restart busy ({exc.message}), retrying...")
+                        on_progress(
+                            {
+                                "state": "retrying",
+                                "stage": "restart_busy",
+                                "message": f"restart busy ({exc.message}), retrying...",
+                            }
+                        )
                     time.sleep(min(poll_interval, max(0.2, deadline - time.monotonic())))
                     continue
                 raise
@@ -837,17 +849,25 @@ class StudioClient:
         if not wait:
             return submitted
 
-        restart_id = submitted.get("id") or submitted.get("restart_id") if isinstance(submitted, dict) else None
+        restart_id = (submitted.get("restart_id") or submitted.get("id")) if isinstance(submitted, dict) else None
         last_phase: str | None = None
         while True:
             st = self.native_status()
-            op = st.get("native_restart") if isinstance(st, dict) else None
+            op = (st.get("restart") or st.get("native_restart")) if isinstance(st, dict) else None
             phase = op.get("phase") if isinstance(op, dict) else None
-            same_op = (not restart_id) or (isinstance(op, dict) and op.get("id") == restart_id)
+            op_id = (op.get("restart_id") or op.get("id")) if isinstance(op, dict) else None
+            same_op = (not restart_id) or (isinstance(op, dict) and op_id == restart_id)
             if same_op and phase != last_phase:
                 last_phase = phase
                 if on_progress and phase:
-                    on_progress(f"restart phase={phase}")
+                    on_progress(
+                        {
+                            "state": phase,
+                            "stage": f"restart:{phase}",
+                            "restart_id": restart_id or op_id,
+                            "message": f"restart phase={phase}",
+                        }
+                    )
             if same_op and phase in {"succeeded", "failed"}:
                 return {"restart": submitted, "final_restart": op, "phase": phase, "status": st}
             if time.monotonic() >= deadline:
@@ -871,7 +891,7 @@ class StudioClient:
         wait: bool = False,
         timeout: float = 180.0,
         poll_interval: float = 2.0,
-        on_progress: Callable[[str], None] | None = None,
+        on_progress: Callable[[dict[str, Any]], None] | None = None,
     ) -> dict[str, Any]:
         """Install or uninstall a ComfyUI-Manager custom node online via ``/comfy/native/v2/manager/queue/task``."""
         norm_action = action.strip().lower()
@@ -908,24 +928,49 @@ class StudioClient:
             json_body=payload,
             unwrap_envelope=False,
         )
-        # Ensure queue worker is started (ComfyUI-Manager v4 may require /queue/start)
+        # Ensure queue worker is started (ComfyUI-Manager v4 uses /v2/manager/queue/start; older builds use /manager/queue/start).
         try:
             self.request_json("GET", "/comfy/native/v2/manager/queue/start", unwrap_envelope=False)
-        except StudioClientError:
-            pass
+        except StudioClientError as exc:
+            if exc.status_code in {404, 405}:
+                self.request_json("GET", "/comfy/native/manager/queue/start", unwrap_envelope=False)
+            else:
+                raise
         if not wait:
             return {"action": norm_action, "plugin_id": clean_id, "ui_id": ui_id, "submitted": submitted}
         deadline = time.monotonic() + max(5.0, float(timeout))
         last_status: Any = None
+        observed_activity = False
+        empty_polls = 0
+        min_empty_grace_polls = 3
         while True:
             q_stat = self.request_json("GET", "/comfy/native/v2/manager/queue/status", unwrap_envelope=False)
             last_status = q_stat
             is_proc = bool(q_stat.get("is_processing")) if isinstance(q_stat, dict) else False
             total_cnt = int(q_stat.get("total_count") or 0) if isinstance(q_stat, dict) else 0
             done_cnt = int(q_stat.get("done_count") or 0) if isinstance(q_stat, dict) else 0
+            if is_proc or total_cnt > 0:
+                observed_activity = True
+                empty_polls = 0
+            else:
+                empty_polls += 1
             if on_progress:
-                on_progress(f"manager {norm_action}: processing={is_proc} ({done_cnt}/{total_cnt})")
-            if not is_proc and (total_cnt == 0 or done_cnt >= total_cnt):
+                on_progress(
+                    {
+                        "state": "running" if is_proc else ("completed" if observed_activity else "idle"),
+                        "stage": f"manager:{norm_action}",
+                        "node_id": clean_id,
+                        "is_processing": is_proc,
+                        "done": done_cnt,
+                        "total": total_cnt,
+                        "message": f"manager {norm_action}: processing={is_proc} ({done_cnt}/{total_cnt})",
+                    }
+                )
+            done_after_activity = observed_activity and not is_proc and (total_cnt == 0 or done_cnt >= total_cnt)
+            done_after_grace = (
+                not observed_activity and not is_proc and total_cnt == 0 and empty_polls >= min_empty_grace_polls
+            )
+            if done_after_activity or done_after_grace:
                 return {
                     "action": norm_action,
                     "plugin_id": clean_id,
@@ -1502,9 +1547,14 @@ class StudioClient:
                     if isinstance(row, dict) and row.get("path"):
                         merged.append({"source": row.get("source") or default_src, **row})
             out: dict[str, Any] = {"workflows": merged, "via": "workspace_offline"}
-            for extra_k in ("categories", "drive_account_id"):
-                if isinstance(ov, dict) and extra_k in ov:
-                    out[extra_k] = ov[extra_k]
+            if isinstance(ov, dict):
+                cats = ov.get("workflow_categories")
+                if cats is None:
+                    cats = ov.get("categories")
+                if cats is not None:
+                    out["categories"] = cats
+                if "drive_account_id" in ov:
+                    out["drive_account_id"] = ov["drive_account_id"]
             return out
 
         if offline or account_id:
@@ -1620,14 +1670,15 @@ class StudioClient:
         saved_source = target
 
         if not via_userdata:
+            use_import_primary = bool(
+                convert_api_to_canvas
+                or bind_api is not None
+                or api_workflow is not None
+                or account_id is not None
+                or target != "comfy"
+            )
             try:
-                if (
-                    convert_api_to_canvas
-                    or bind_api is not None
-                    or api_workflow is not None
-                    or account_id is not None
-                    or target != "comfy"
-                ):
+                if use_import_primary:
                     res = self.native_workflow_import(
                         rel,
                         parsed,
@@ -1650,7 +1701,12 @@ class StudioClient:
                 if saved_meta.get("path"):
                     rel = str(saved_meta["path"])
             except StudioClientError as exc:
-                if exc.code != "NATIVE_NOT_LOCAL" and exc.status_code not in {409, 502, 503}:
+                if use_import_primary:
+                    raise
+                if (
+                    exc.code not in {"NATIVE_NOT_LOCAL", "NATIVE_NOT_READY", "NATIVE_NOT_RUNNING"}
+                    and exc.status_code not in {502, 503}
+                ):
                     raise
                 # Offline or drive_mount fallback: prefer /api/gpu/native/workflows/import (works both online & offline).
                 try:

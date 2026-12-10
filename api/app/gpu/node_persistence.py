@@ -1012,6 +1012,7 @@ def prestartup(root):
             and read(root / 'plugin-dependencies.json', {}).get('key') == verified.get('dep_key')
             and fast_tree_fingerprint(Path(config['comfy']) / 'custom_nodes') == verified.get('tree_fp')
         ):
+            (root / 'plugin-errors.json').unlink(missing_ok=True)
             print('[studio-native] Prestartup fast-path verified; skipping redundant plugin scan', flush=True)
             return
     try:
@@ -1292,12 +1293,16 @@ class Persistence:
         opencv = _layerstyle_opencv(plugins) if vdir is not None else None
         if read(self.root / 'plugin-dependencies.json', {}).get('key') == key:
             if not opencv:
+                (self.root / 'plugin-errors.json').unlink(missing_ok=True)
+                self.error = None
                 return key
             try:
                 _check_layerstyle_opencv(py_bin, env, opencv)
             except RuntimeError:
                 pass  # An installer may have overwritten cv2 since the dependency stamp.
             else:
+                (self.root / 'plugin-errors.json').unlink(missing_ok=True)
+                self.error = None
                 return key
         if env_flag('NATIVE_BATCH_PLUGIN_PIP', True):
             arch_list = _detected_cuda_arch_list()

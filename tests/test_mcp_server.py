@@ -594,7 +594,7 @@ async def test_mcp_v2_offline_workflows_and_presets(monkeypatch, tmp_path):
 
 @pytest.mark.asyncio
 async def test_mcp_all_tool_schemas_flattened_no_nullable_anyof():
-    """Every MCP tool parameter schema must expose explicit top-level type (no [T, null] anyOf)."""
+    """Every MCP tool parameter schema must expose explicit top-level type (zero anyOf/oneOf/$ref/$defs)."""
     mcp = create_mcp_server(base_url="http://testserver", token="tok", profile="admin", toolsets="all")
     listed = await mcp.list_tools()
     assert len(listed) >= 33
@@ -606,13 +606,8 @@ async def test_mcp_all_tool_schemas_flattened_no_nullable_anyof():
             return
         if not isinstance(node, dict):
             return
-        if "anyOf" in node:
-            branches = node["anyOf"]
-            assert not any(
-                isinstance(b, dict) and b.get("type") == "null" and len(b) == 1
-                for b in branches
-            ), f"Unflattened null branch in {path}: {node}"
-            assert len(branches) > 1, f"Single-branch anyOf not flattened in {path}: {node}"
+        for forbidden in ("anyOf", "oneOf", "$ref", "$defs"):
+            assert forbidden not in node, f"Unexpected {forbidden} in {path}: {node}"
         for k, v in node.items():
             _walk(v, f"{path}.{k}")
 
@@ -621,7 +616,7 @@ async def test_mcp_all_tool_schemas_flattened_no_nullable_anyof():
         _walk(schema, name)
         props = schema.get("properties") or {}
         for pname, pspec in props.items():
-            assert "type" in pspec or "anyOf" in pspec, f"{name}.{pname} missing type/anyOf: {pspec}"
+            assert "type" in pspec, f"{name}.{pname} missing top-level type: {pspec}"
 
     # Verify previously failing object/array fields now carry explicit top-level type
     assert by_name["native_create_config"]["properties"]["fixed_prompts"]["type"] == "object"
@@ -632,6 +627,74 @@ async def test_mcp_all_tool_schemas_flattened_no_nullable_anyof():
     assert by_name["models_ingest"]["properties"]["items"]["type"] == "array"
     assert by_name["models_ingest"]["properties"]["update_fields"]["type"] == "object"
     assert by_name["native_api_to_canvas"]["properties"]["workflow"]["type"] == "object"
-    # Multi-type union (seed: int | str | None) preserves integer/string without null branch
+    # relay_api_manage.seed is also flat integer (accepts int or numeric string via Pydantic coercion)
     seed_schema = by_name["relay_api_manage"]["properties"]["seed"]
-    assert {b.get("type") for b in seed_schema["anyOf"]} == {"integer", "string"}
+    assert seed_schema["type"] == "integer"
+    assert "anyOf" not in seed_schema
+
+
+@pytest.mark.asyncio
+async def test_mcp_destructive_annotations_and_civitai_red_and_seed_coercion(monkeypatch):
+    import httpx
+
+    seen_search: list[dict] = []
+    seen_test_seeds: list[int] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/gpu/model-library/search":
+            seen_search.append(dict(request.url.params))
+            return httpx.Response(200, json={"error": None, "data": {"items": [], "total": 0}})
+        return httpx.Response(404, json={"error": {"code": "NOT_FOUND", "message": "not found"}})
+
+    with httpx.Client(base_url="http://studio.local", transport=httpx.MockTransport(handler)) as http:
+        studio = StudioClient("http://studio.local", "tok", client=http)
+        monkeypatch.setattr(
+            studio,
+            "native_api_test",
+            lambda graph, **kw: (seen_test_seeds.append(kw["seed"]), {"status": "success", "seed": kw["seed"], "outputs": []})[1],
+        )
+        mcp = create_mcp_server(client=studio, profile="admin", toolsets="all")
+        listed = {t.name: t for t in await mcp.list_tools()}
+
+        for tool_name in (
+            "gallery_manage",
+            "native_workflow_manage",
+            "native_create_config",
+            "models_ingest",
+            "relay_api_manage",
+        ):
+            assert listed[tool_name].annotations is not None, f"{tool_name} missing annotations"
+            assert listed[tool_name].annotations.destructiveHint is True, f"{tool_name} must declare destructiveHint=True"
+
+        # Civitai.red + base_model search forwarding
+        data, _, is_err = _parse_result(
+            await mcp.call_tool(
+                "models_search_resolve",
+                {
+                    "action": "search",
+                    "query": "anime",
+                    "source": "civitai_red",
+                    "include_civitai_red": True,
+                    "base_model": "Illustrious",
+                },
+            )
+        )
+        assert not is_err, data
+        assert seen_search and seen_search[0]["source"] == "civitai_red"
+        assert seen_search[0]["include_civitai_red"] == "true"
+        assert seen_search[0]["base_model"] == "Illustrious"
+
+        # relay_api_manage accepts both int and numeric string seeds losslessly
+        wf = {"1": {"class_type": "SaveImage", "inputs": {}}}
+        res_int, _, err_int = _parse_result(
+            await mcp.call_tool("relay_api_manage", {"action": "native_test", "workflow": wf, "seed": 12345})
+        )
+        assert not err_int, res_int
+        res_str, _, err_str = _parse_result(
+            await mcp.call_tool(
+                "relay_api_manage",
+                {"action": "native_test", "workflow": wf, "seed": "9007199254740993"},
+            )
+        )
+        assert not err_str, res_str
+        assert seen_test_seeds == [12345, 9007199254740993]

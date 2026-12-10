@@ -1497,6 +1497,14 @@ def reconcile_anomalies(
                 remote_items = None
             if isinstance(remote_items, list):
                 checked_at[account_id] = moment
+                # Re-read local leases/jobs after live HTTP inspection to avoid false-positive
+                # untracked runtime alerts when a lease was created/updated during the probe window.
+                fresh_leases = repo.list("leases", owner_id)
+                fresh_jobs = repo.list("jobs", owner_id)
+                local_inv = _build_local_inventory(fresh_leases, fresh_jobs, account_id)
+                snapshot["active_jobs"] = local_inv["active_jobs_count"]
+                snapshot["active_leases"] = local_inv["active_leases_count"]
+                snapshot["managed_count"] = local_inv["managed_count"]
             else:
                 remote_items = None
 
@@ -1509,9 +1517,19 @@ def reconcile_anomalies(
         fresh_stored = setting(session, key)
         fresh_prev = fresh_stored.get("items", []) if isinstance(fresh_stored.get("items"), list) else []
         anomalies = _detect(values, fresh_prev, moment)
+        # Merge persisted inventory_checked_at so concurrent reconciliations don't drop timestamps.
+        fresh_checked = fresh_stored.get("inventory_checked_at")
+        merged_checked: dict[str, float] = (
+            {str(k): float(v) for k, v in fresh_checked.items() if isinstance(v, (int, float))}
+            if isinstance(fresh_checked, dict)
+            else {}
+        )
+        for k, v in checked_at.items():
+            if v > merged_checked.get(k, 0.0):
+                merged_checked[k] = v
         # Keep inventory_checked_at bounded to currently monitored/active accounts.
         active_checked = {
-            k: v for k, v in checked_at.items() if k in values
+            k: v for k, v in merged_checked.items() if k in values
         }
         setting(session, key, {"items": anomalies, "inventory_checked_at": active_checked}, owner_id)
         if notify:

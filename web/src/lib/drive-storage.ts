@@ -487,9 +487,10 @@ export function previewDriveCleanup(body: {
 
 export function executeDriveCleanup(
   previewId: string,
-  opts: { idempotencyKey?: string } = {},
+  opts: string | { idempotencyKey?: string } = {},
 ) {
-  const idem = opts.idempotencyKey || createIdempotencyKey(`cleanup-${previewId}`);
+  const explicitKey = typeof opts === 'string' ? opts : opts.idempotencyKey;
+  const idem = explicitKey || createIdempotencyKey(`cleanup-${previewId}`);
   return apiFetch<DriveCleanupJob>(
     '/api/gpu/storage/drive/cleanup/execute',
     {
@@ -676,18 +677,33 @@ export function getDriveStorageMisc(
   );
 }
 
-export function deleteAllNativeEnvCaches() {
+export function deleteAllNativeEnvCaches(accountId?: string) {
+  const normalizedAccountId = accountId?.trim() || undefined;
   return apiFetch<{ deleted_files: number; freed_bytes: number }>(
     '/api/gpu/native/workspace/env-cache',
-    { method: 'DELETE', body: JSON.stringify({ all: true }) },
+    {
+      method: 'DELETE',
+      body: JSON.stringify({
+        all: true,
+        ...(normalizedAccountId ? { account_id: normalizedAccountId } : {}),
+      }),
+    },
     60000,
   );
 }
 
-export function cleanupNativeOrphanPluginArchives(keepHistory = 3) {
+export function cleanupNativeOrphanPluginArchives(keepHistory = 3, accountId?: string) {
+  const normalizedAccountId = accountId?.trim() || undefined;
   return apiFetch<{ deleted_count: number; freed_bytes: number; keep_history: number }>(
     '/api/gpu/native/workspace/orphan-objects/cleanup',
-    { method: 'POST', body: JSON.stringify({ keep_history: keepHistory, dry_run: false }) },
+    {
+      method: 'POST',
+      body: JSON.stringify({
+        keep_history: keepHistory,
+        dry_run: false,
+        ...(normalizedAccountId ? { account_id: normalizedAccountId } : {}),
+      }),
+    },
     60000,
   );
 }

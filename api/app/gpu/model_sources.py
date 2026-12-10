@@ -1190,37 +1190,41 @@ class Sources:
         if not model_id or not str(model_id).isdigit():
             return version
         civitai_host = normalize_civitai_host(host) or "civitai.com"
-        model_doc = None
+        version_id = str(version.get("id") or "")
+        model_doc: dict[str, Any] | None = None
+        by_file_id: dict[str, str] = {}
+        by_sha256: dict[str, str] = {}
         for cand_host in ((civitai_host, "civitai.red") if civitai_host == "civitai.com" else (civitai_host,)):
             try:
                 fetched = self.http.json(f"https://{cand_host}/api/v1/models/{model_id}")
-                if isinstance(fetched, dict):
-                    model_doc = fetched
-                    break
             except ModelError:
                 continue
-        if not model_doc:
-            return version
-        version_id = str(version.get("id") or "")
-        matched_ver = next(
-            (v for v in (model_doc.get("modelVersions") or []) if isinstance(v, dict) and str(v.get("id") or "") == version_id),
-            None,
-        )
-        if not matched_ver:
-            return version
-        by_file_id: dict[str, str] = {}
-        by_sha256: dict[str, str] = {}
-        for mf in matched_ver.get("files") or []:
-            if not isinstance(mf, dict):
+            if not isinstance(fetched, dict):
                 continue
-            mname = mf.get("name")
-            if not isinstance(mname, str) or not mname.strip() or is_civitai_obfuscated_filename(mname):
+            matched_ver = next(
+                (v for v in (fetched.get("modelVersions") or []) if isinstance(v, dict) and str(v.get("id") or "") == version_id),
+                None,
+            )
+            if not matched_ver:
                 continue
-            if mf.get("id") is not None:
-                by_file_id[str(mf["id"])] = mname
-            msha = (mf.get("hashes") or {}).get("SHA256")
-            if isinstance(msha, str) and msha.strip():
-                by_sha256[msha.strip().lower()] = mname
+            cand_by_file_id: dict[str, str] = {}
+            cand_by_sha256: dict[str, str] = {}
+            for mf in matched_ver.get("files") or []:
+                if not isinstance(mf, dict):
+                    continue
+                mname = mf.get("name")
+                if not isinstance(mname, str) or not mname.strip() or is_civitai_obfuscated_filename(mname):
+                    continue
+                if mf.get("id") is not None:
+                    cand_by_file_id[str(mf["id"])] = mname
+                msha = (mf.get("hashes") or {}).get("SHA256")
+                if isinstance(msha, str) and msha.strip():
+                    cand_by_sha256[msha.strip().lower()] = mname
+            if cand_by_file_id or cand_by_sha256:
+                model_doc = fetched
+                by_file_id = cand_by_file_id
+                by_sha256 = cand_by_sha256
+                break
         if not by_file_id and not by_sha256:
             return version
         patched_files = []
@@ -1724,9 +1728,13 @@ class Sources:
                 else:
                     supported = "、".join(sorted(set(CIVITAI_SEARCH_TYPE_MAP) | _HF_ONLY_SEARCH_TYPES))
                     raise ModelError(f"不支持的 model_type 类型筛选「{clean_type}」，仅支持：{supported}")
-            if norm_source == "huggingface":
+            if norm_source == "huggingface" and not is_hf_only_type:
                 raise ModelError(
                     f"Hugging Face 搜索不支持按 model_type（{clean_type}）筛选，请去掉 model_type 或改用 source=civitai"
+                )
+            if is_hf_only_type and norm_source in {"civitai", "civitai_red"}:
+                raise ModelError(
+                    f"Civitai 不支持按 {clean_type} 分类筛选，请去掉 model_type 或改用 source=huggingface / source=all"
                 )
         if clean_base_model is not None and norm_source == "huggingface":
             raise ModelError(
@@ -1756,10 +1764,13 @@ class Sources:
         if clean_base_model:
             civitai_params["baseModels"] = clean_base_model
 
-        if is_hf_only_type and norm_source in {"all", "civitai", "civitai_red"}:
+        if is_hf_only_type and norm_source == "all":
             warnings.append(
-                f"Civitai 无原生 {clean_type} 分类筛选，已跳过 Civitai 类型过滤"
-                + ("并保留 Hugging Face 关键词搜索" if norm_source == "all" else "")
+                f"Civitai 无原生 {clean_type} 分类筛选，已跳过 Civitai 并保留 Hugging Face 关键词搜索"
+            )
+        elif is_hf_only_type and norm_source == "huggingface":
+            warnings.append(
+                f"Hugging Face 无原生 {clean_type} 分类筛选，已按关键词搜索 Hugging Face"
             )
 
         if norm_source in {"all", "civitai"} and not is_hf_only_type:

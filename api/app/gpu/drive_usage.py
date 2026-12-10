@@ -64,7 +64,30 @@ def snapshot_setting_key(owner_id: str, account_id: str | None) -> str:
     return f"drive-usage-snapshot:{digest}"
 
 
-def invalidate_drive_usage_cache(owner_id: str | None = None, account_id: str | None = None) -> None:
+def _delete_persisted_snapshots(store: Any, owner_id: str, account_id: str | None = None) -> None:
+    store = _store_of(store)
+    if not hasattr(store, "delete"):
+        return
+    try:
+        if account_id is not None:
+            key = snapshot_setting_key(owner_id, account_id)
+            store.delete("settings", key, owner_id)
+            return
+        if hasattr(store, "list"):
+            for row in store.list("settings", owner_id):
+                rid = str(row.get("id") or "")
+                if rid.startswith("drive-usage-snapshot:"):
+                    store.delete("settings", rid, owner_id)
+    except Exception:
+        pass
+
+
+def invalidate_drive_usage_cache(
+    owner_id: str | None = None,
+    account_id: str | None = None,
+    *,
+    store: Any = None,
+) -> None:
     with _CACHE_LOCK:
         if owner_id is None:
             _CACHE.clear()
@@ -75,6 +98,8 @@ def invalidate_drive_usage_cache(owner_id: str | None = None, account_id: str | 
             if k[0] == owner_id and (account_id is None or k[1] == str(account_id or "default"))
         ]:
             _CACHE.pop(key, None)
+    if store is not None and owner_id is not None:
+        _delete_persisted_snapshots(store, owner_id, account_id=account_id)
 
 
 def _store_of(repo):
@@ -642,7 +667,7 @@ def _collect_historical_studio_ids(repo, owner_id: str, indexed_model_ids: set[s
             for row in store.list("settings", owner_id):
                 rid = str(row.get("id") or "")
                 if rid.startswith("native-output-favorites:") or rid.startswith("native-output-imgbed:"):
-                    for field in ("favorites", "items", "records"):
+                    for field in ("ids", "favorites", "items", "records"):
                         val = row.get(field)
                         if isinstance(val, dict):
                             known.update(str(k) for k in val.keys() if k)

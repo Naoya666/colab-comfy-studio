@@ -262,3 +262,70 @@ test('[P2-13] NativeCreatePage run-status polling uses AbortController, in-fligh
   assert.match(block, /controller\.abort\(\)/);
   assert.match(block, /run\.state === 'completed' && next\.state !== 'completed'/);
 });
+
+test('[P2-5] ModelDependencyItem uses unified searchSeqRef across search, URL resolve, hash resolve, and lookup close', () => {
+  const item = read('src/components/ModelDependencyItem.tsx');
+
+  const closeStart = item.indexOf('function closeLookup()');
+  const closeEnd = item.indexOf('function copyText(', closeStart);
+  const closeBlock = item.slice(closeStart, closeEnd);
+  assert.match(closeBlock, /searchSeqRef\.current \+= 1;/);
+  assert.match(closeBlock, /setLookup\(null\);/);
+
+  const searchStart = item.indexOf('async function runSearch(');
+  const resolveStart = item.indexOf('async function runResolve(', searchStart);
+  const hashStart = item.indexOf('async function runHashResolve(', resolveStart);
+  const platformStart = item.indexOf('function handlePlatformSelect(', hashStart);
+
+  for (const [label, block] of [
+    ['runSearch', item.slice(searchStart, resolveStart)],
+    ['runResolve', item.slice(resolveStart, hashStart)],
+    ['runHashResolve', item.slice(hashStart, platformStart)],
+  ]) {
+    assert.match(block, /const seq = \+\+searchSeqRef\.current;/, `${label} must capture monotonic seq`);
+    const guards = block.match(/if \(searchSeqRef\.current !== seq\) return;/g) || [];
+    assert.ok(guards.length >= 2, `${label} must guard both try and catch against stale seq`);
+  }
+
+  assert.doesNotMatch(item, /onClick=\{\(\) => setLookup\(null\)\}/);
+  const closeClickMatches = item.match(/onClick=\{closeLookup\}/g) || [];
+  assert.equal(closeClickMatches.length, 2, 'both search and resolve panel close buttons must call closeLookup');
+});
+
+test('[P2-6] GalleryViewer resets offload/imgbed modals on asset navigation, guards unmount, and App blocks arrow nav behind dialogs', () => {
+  const viewer = read('src/components/GalleryViewer.tsx');
+  const app = read('src/App.tsx');
+
+  const resetEffectStart = viewer.indexOf('extractSeqRef.current += 1;\n    mossLaunchSeqRef.current += 1;');
+  const resetEffectEnd = viewer.indexOf('}, [assetId, item.kind]);', resetEffectStart);
+  const resetEffectBlock = viewer.slice(resetEffectStart, resetEffectEnd);
+
+  assert.match(resetEffectBlock, /setOffloadModalOpen\(false\);/);
+  assert.match(resetEffectBlock, /setOffloadAllowStripped\(false\);/);
+  assert.match(resetEffectBlock, /setOffloadDeleteMode\(DEFAULT_DRIVE_DELETE_MODE\);/);
+  assert.match(resetEffectBlock, /setImgbedModalOpen\(false\);/);
+
+  const restoreStart = viewer.indexOf('async function handleRestoreNativeToDrive()');
+  const offloadStart = viewer.indexOf('async function handleConfirmOffloadNativeDrive()', restoreStart);
+  const dlModeStart = viewer.indexOf('const handleDownloadModeChange = useCallback(', offloadStart);
+  const restoreBlock = viewer.slice(restoreStart, offloadStart);
+  const offloadBlock = viewer.slice(offloadStart, dlModeStart);
+
+  for (const [name, block] of [
+    ['handleRestoreNativeToDrive', restoreBlock],
+    ['handleConfirmOffloadNativeDrive', offloadBlock],
+  ]) {
+    const mountGuards = block.match(/if \(!viewerMountedRef\.current\) return;/g) || [];
+    assert.ok(mountGuards.length >= 2, `${name} must guard post-await success and catch paths with viewerMountedRef`);
+    assert.match(block, /if \(viewerMountedRef\.current\)/, `${name} must guard finally state updates`);
+  }
+
+  const keyStart = app.indexOf('function onKeyDown(e: KeyboardEvent)');
+  const keyEnd = app.indexOf("window.addEventListener('keydown', onKeyDown);", keyStart);
+  const keyBlock = app.slice(keyStart, keyEnd);
+
+  assert.match(keyBlock, /hasOverlayDialog/);
+  assert.match(keyBlock, /\[role="dialog"\]\[aria-modal="true"\]:not\(\[data-gallery-viewer-dialog="true"\]\)/);
+  assert.match(keyBlock, /!typing && !hasOverlayDialog && state\.gs\.activeViewerItem/);
+  assert.match(app, /data-gallery-viewer-dialog="true"/);
+});

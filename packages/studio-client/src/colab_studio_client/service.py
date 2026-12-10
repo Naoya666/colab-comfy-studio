@@ -562,9 +562,32 @@ def summarize_workspace_overview(overview: Any, *, full: bool = False) -> Any:
     if full or not isinstance(overview, dict):
         return overview
     out: dict[str, Any] = {}
-    for k in ("drive_account_id", "cached", "cache_age_seconds", "refreshed_at", "categories"):
+    for k in (
+        "drive_connected",
+        "drive_account_id",
+        "drive_account_alias",
+        "offline_writable",
+        "lock_reason",
+        "recovery_plan_id",
+        "cached_at",
+        "cache_source",
+        "cache_stale",
+        "cache_refreshing",
+        "cached",
+        "cache_age_seconds",
+        "refreshed_at",
+        "message",
+    ):
         if k in overview and overview[k] is not None:
             out[k] = overview[k]
+    if "workflow_categories" in overview and overview["workflow_categories"] is not None:
+        out["workflow_categories"] = overview["workflow_categories"]
+    elif "categories" in overview and overview["categories"] is not None:
+        out["workflow_categories"] = overview["categories"]
+    if "categories" in overview and overview["categories"] is not None:
+        out["categories"] = overview["categories"]
+    if isinstance(overview.get("plugin_state"), dict):
+        out["plugin_state"] = overview["plugin_state"]
     wfs = overview.get("workflows")
     if isinstance(wfs, dict):
         compact_wfs: dict[str, Any] = {}
@@ -599,16 +622,50 @@ def summarize_workspace_overview(overview: Any, *, full: bool = False) -> Any:
         out["plugins"] = {
             k: len(v) if isinstance(v, list) else v
             for k, v in plugins.items()
-            if k in {"active", "archived", "generation", "history", "count"}
+            if k
+            in {
+                "active",
+                "disabled",
+                "archived",
+                "generation",
+                "history",
+                "count",
+                "total_active_archive_bytes",
+                "total_active_import_seconds",
+            }
         }
     elif isinstance(plugins, list):
         out["plugin_count"] = len(plugins)
     env_caches = overview.get("env_caches")
-    if isinstance(env_caches, list):
+    _env_item_keys = (
+        "key",
+        "schema",
+        "size_bytes",
+        "size",
+        "created_at",
+        "updated_at",
+        "complete",
+        "flags",
+        "gpu_tag",
+    )
+    if isinstance(env_caches, dict):
+        compact_ec: dict[str, Any] = {}
+        for k in ("total_bytes", "count", "item_count", "oversized_threshold_bytes", "current_schema"):
+            if k in env_caches and env_caches[k] is not None:
+                compact_ec[k] = env_caches[k]
+        raw_items = env_caches.get("items")
+        if isinstance(raw_items, list):
+            compact_items = [
+                {k: c[k] for k in _env_item_keys if k in c and c[k] is not None} if isinstance(c, dict) else c
+                for c in raw_items
+            ]
+            compact_ec["items"] = compact_items
+            if "count" not in compact_ec and "item_count" not in compact_ec:
+                compact_ec["count"] = len(compact_items)
+        out["env_caches"] = compact_ec
+    elif isinstance(env_caches, list):
         out["env_caches"] = [
-            {k: c[k] for k in ("key", "size", "updated_at") if k in c and c[k] is not None}
-            if isinstance(c, dict)
-            else c
+            {k: c[k] for k in _env_item_keys if k in c and c[k] is not None} if isinstance(c, dict) else c
             for c in env_caches
         ]
     if isinstance(overview.get("orphan_objects"), dict):

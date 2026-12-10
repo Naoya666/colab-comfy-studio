@@ -1483,19 +1483,43 @@ def list_native_outputs(
         favorites = _load_favorites(repo.store, owner_id)
         imgbed_map = load_native_output_imgbed_map(repo.store, owner_id)
 
-        # Merge drive_offloaded records (active Drive takes precedence & self-heals redundant offloaded rows)
+        # Merge drive_offloaded records.
+        # Only self-heal redundant offloaded rows when backed by a fresh live Drive scan
+        # strictly newer than offloaded_at; NEVER delete offloaded rows based on cached or
+        # persisted snapshots (which may pre-date a recent offload).
         from . import drive_outputs_governance
 
         active_drive_ids = {str(r["id"]) for r in raw_items}
         offloaded_rows = drive_outputs_governance.list_offloaded_outputs(repo.store, owner_id)
+        is_fresh_live_scan = sync_mode not in {"cache", "stale_cache"}
         merged_items: list[dict[str, Any]] = list(raw_items)
         active_offloaded_count = 0
         for off in offloaded_rows:
             oid = str(off["id"])
             if oid in active_drive_ids:
-                if off.get("state") == "offloaded":
-                    drive_outputs_governance.delete_offloaded_output_row(repo.store, owner_id, oid, remove_thumb=True)
-                continue
+                if is_fresh_live_scan and off.get("state") == "offloaded":
+                    can_self_heal = True
+                    raw_off_at = off.get("offloaded_at")
+                    if isinstance(raw_off_at, str) and raw_off_at.strip():
+                        try:
+                            off_dt = datetime.fromisoformat(raw_off_at.strip().replace("Z", "+00:00"))
+                            if off_dt.tzinfo is None:
+                                off_dt = off_dt.replace(tzinfo=timezone.utc)
+                            # Require scan timestamp strictly newer than offloaded_at (1s clock margin)
+                            if float(cached_at or 0.0) <= off_dt.timestamp() + 1.0:
+                                can_self_heal = False
+                        except ValueError:
+                            can_self_heal = False
+                    if can_self_heal:
+                        drive_outputs_governance.delete_offloaded_output_row(
+                            repo.store, owner_id, oid, remove_thumb=True
+                        )
+                        continue
+                if not is_fresh_live_scan:
+                    # Stale snapshot still holds the pre-offload Drive entry; prefer the newer offloaded row
+                    merged_items = [m for m in merged_items if str(m.get("id")) != oid]
+                else:
+                    continue
             active_offloaded_count += 1
             if oid not in imgbed_map and isinstance(off.get("imgbed"), dict):
                 imgbed_map[oid] = off["imgbed"]
@@ -2051,7 +2075,45 @@ def download_native_output_bytes(
     max_bytes: int | None = None,
     drive: DriveStorage | None = None,
 ) -> tuple[dict[str, Any], bytes]:
-    item, storage, owns = resolve_output_item(repo, owner_id, file_id, drive=drive)
+    from app import imgbed_routes
+    from app.integrations.imgbed import ImgBedError
+
+    from . import drive_outputs_governance
+
+    store = getattr(repo, "store", None)
+    resolved_id = (
+        drive_outputs_governance.resolve_output_redirect(store, owner_id, file_id)
+        if store is not None
+        else file_id
+    )
+    offloaded = (
+        drive_outputs_governance.get_offloaded_output(store, owner_id, resolved_id)
+        if store is not None
+        else None
+    )
+    if offloaded is not None:
+        ib = get_native_output_imgbed(store, owner_id, resolved_id) or offloaded.get("imgbed")
+        if not isinstance(ib, dict) or not ib.get("url"):
+            raise APIError(
+                "ASSET_DRIVE_OFFLOADED",
+                "该作品 Drive 原图已释放且缺少有效图床链接，请先拉回 Google Drive 后再使用",
+                409,
+            )
+        limit = max_bytes if max_bytes is not None else settings.max_upload_bytes
+        with imgbed_routes._open_client(store, owner_id) as (ib_client, cfg):
+            allow_auth = imgbed_routes._sites_match(ib.get("base_url"), cfg.get("base_url"))
+            try:
+                raw, _ctype = ib_client.download_file(
+                    str(ib["url"]),
+                    max_bytes=limit,
+                    allow_auth=allow_auth,
+                )
+            except ImgBedError as exc:
+                imgbed_routes._raise_imgbed_error(exc)
+        return offloaded, raw
+
+    item, storage, owns = resolve_output_item(repo, owner_id, resolved_id, drive=drive)
+    effective_id = str(item.get("id") or resolved_id)
     try:
         raw = download_native_output_item_bytes(item, storage, max_bytes=max_bytes)
         if str(item.get("mime") or "") == "image/png":
@@ -2061,7 +2123,7 @@ def download_native_output_bytes(
                 native_output_attribution.backfill_attribution_from_png_bytes(
                     repo,
                     owner_id,
-                    file_id,
+                    effective_id,
                     raw,
                     mime="image/png",
                     drive_account_id=item.get("account_id"),
@@ -2292,6 +2354,7 @@ def extract_native_output_workflow(
     from . import native_output_attribution
 
     item, storage, owns = resolve_output_item(repo, owner_id, file_id, drive=drive)
+    effective_id = str(item.get("id") or file_id)
     try:
         mime = str(item.get("mime") or "")
         filename = str(item.get("filename") or "")
@@ -2305,23 +2368,23 @@ def extract_native_output_workflow(
         try:
             chunks = native_output_attribution.fetch_png_metadata_chunks_via_range(
                 storage,
-                file_id,
+                effective_id,
                 file_size=file_size,
                 require_workflow=True,
             )
         except APIError:
             raise
         except Exception as exc:
-            log.warning("Failed Range PNG metadata read for file_id=%s: %s", file_id, exc)
+            log.warning("Failed Range PNG metadata read for file_id=%s: %s", effective_id, exc)
             raise APIError("DRIVE_READ_FAILED", "读取 PNG 元数据失败，请稍后重试", 502) from exc
 
         if chunks:
             try:
-                if native_output_attribution.needs_png_backfill(repo.store, owner_id, file_id):
+                if native_output_attribution.needs_png_backfill(repo.store, owner_id, effective_id):
                     native_output_attribution.backfill_attribution_from_png_chunks(
                         repo,
                         owner_id,
-                        file_id,
+                        effective_id,
                         chunks,
                         drive_account_id=item.get("account_id"),
                     )
@@ -2331,7 +2394,7 @@ def extract_native_output_workflow(
         workflow_key = item.get("workflow_key")
         workflow_title = item.get("workflow_title")
         try:
-            attr_rec = native_output_attribution.load_attribution_map(repo.store, owner_id).get(file_id)
+            attr_rec = native_output_attribution.load_attribution_map(repo.store, owner_id).get(effective_id)
             if isinstance(attr_rec, dict):
                 workflow_key = attr_rec.get("workflow_key") or workflow_key
                 workflow_title = attr_rec.get("workflow_title") or workflow_title
@@ -2344,8 +2407,10 @@ def extract_native_output_workflow(
                         drive_account_id=item.get("account_id"),
                     )
                     pref_entry = (prefs.get("items") or {}).get(workflow_key)
-                    if isinstance(pref_entry, dict) and pref_entry.get("title"):
-                        workflow_title = str(pref_entry["title"])
+                    if isinstance(pref_entry, dict):
+                        fallback_title = pref_entry.get("display_name") or pref_entry.get("title")
+                        if fallback_title:
+                            workflow_title = str(fallback_title)
         except Exception:
             pass
 
@@ -2358,7 +2423,7 @@ def extract_native_output_workflow(
         ui_graph = raw_workflow if isinstance(raw_workflow, dict) and isinstance(raw_workflow.get("nodes"), list) else None
 
         return {
-            "file_id": file_id,
+            "file_id": effective_id,
             "filename": filename,
             "mime": mime or "image/png",
             "workflow_key": workflow_key,

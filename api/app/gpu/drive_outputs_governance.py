@@ -16,6 +16,7 @@ from app import imgbed_routes
 from app.common import APIError
 from app.config import settings
 from app.db import (
+    DriveCleanupPreviewRow,
     NativeOffloadedOutputRow,
     NativeOutputRedirectRow,
     SettingRow,
@@ -209,7 +210,7 @@ def delete_offloaded_output_record(
         delete_offloaded_output_row(store, owner_id, file_id, remove_thumb=True)
         native_outputs._mutate_favorites(store, owner_id, lambda favs: (favs.discard(file_id) or True) if file_id in favs else False)
         native_outputs.set_native_output_imgbed(store, owner_id, file_id, None)
-        native_outputs.invalidate_native_outputs_cache(owner_id)
+        native_outputs.invalidate_native_outputs_cache(owner_id, store=store, account_id=rec.get("account_id"))
         return {
             "deleted": True,
             "id": file_id,
@@ -284,7 +285,18 @@ def outputs_storage_summary(
     raw_items, resolved_account_id, account_alias, owner_folder, cached_at = _load_drive_outputs_for_account(
         repo, owner_id, account_id=account_id, refresh=refresh, drive=drive
     )
-    offloaded_rows = list_offloaded_outputs(store, owner_id)
+    all_offloaded_rows = list_offloaded_outputs(store, owner_id)
+    if resolved_account_id is not None:
+        from .accounts import AccountService
+
+        default_acct = AccountService.default_account_id(owner_id)
+        offloaded_rows = [
+            r
+            for r in all_offloaded_rows
+            if (r.get("account_id") or default_acct) == resolved_account_id
+        ]
+    else:
+        offloaded_rows = all_offloaded_rows if account_alias is not None else []
     if resolved_account_id is None and account_alias is None and not offloaded_rows:
         return {
             "connected": False,
@@ -524,6 +536,8 @@ def build_outputs_preview(
             older_than_days = int(raw_days)
         except (TypeError, ValueError) as exc:
             raise APIError("VALIDATION_ERROR", "older_than_days 必须为整数", 422) from exc
+        if older_than_days < 0 or older_than_days > 3650:
+            raise APIError("VALIDATION_ERROR", "older_than_days 必须在 0 到 3650 之间", 422)
         cutoff = now - timedelta(days=older_than_days) if older_than_days > 0 else None
 
         target_single_id = str(params.get("file_id") or "").strip() if action == "outputs_offload_single" else ""
@@ -926,6 +940,7 @@ def execute_output_item(
                         rec.state = "offloaded"
                         rec.version += 1
                         rec.updated_at = utcnow()
+            native_outputs.invalidate_native_outputs_cache(owner_id, store=store, account_id=account_id)
             dsg._update_item_state(store, item_id, state="succeeded")
         elif outcome == "failed":
             # Definite non-transport refusal (400/403): Drive file was untouched -> safe to clean up transitional row
@@ -947,15 +962,17 @@ def reconcile_offloaded_output_item(
     store = _store_of(repo)
     row_id = offloaded_row_id(owner_id, file_id)
     if removed:
+        rec_account_id: str | None = None
         with store.db_lock():
             with store.Session.begin() as session:
                 store.begin_immediate(session)
                 rec = session.get(NativeOffloadedOutputRow, row_id)
                 if rec is not None:
+                    rec_account_id = rec.account_id
                     rec.state = "offloaded"
                     rec.version += 1
                     rec.updated_at = utcnow()
-        native_outputs.invalidate_native_outputs_cache(owner_id)
+        native_outputs.invalidate_native_outputs_cache(owner_id, store=store, account_id=rec_account_id)
         dsg._update_item_state(
             store, item_id, state="succeeded", patch={"reconcile_note": "已对账确认 Drive 原图已移除并进入图床托管态"}
         )
@@ -1197,16 +1214,18 @@ def restore_offloaded_output_to_drive(
                 subfolder = str(rdata.get("subfolder") or "")
                 imgbed_rec = rdata.get("imgbed") if isinstance(rdata.get("imgbed"), dict) else None
 
-        if drive is None and account_id:
-            drive_usage.resolve_explicit_drive_account(repo, owner_id, account_id)
-
-        storage = drive or DriveStorage(
-            {"id": f"restore-{file_id}", "owner_id": owner_id},
-            repo,
-            account_id=account_id,
-        )
+        storage: DriveStorage | None = None
         owns_storage = drive is None
+        resolved_acct = account_id
         try:
+            if drive is None and account_id:
+                resolved_acct, _, _ = drive_usage.resolve_explicit_drive_account(repo, owner_id, account_id)
+
+            storage = drive or DriveStorage(
+                {"id": f"restore-{file_id}", "owner_id": owner_id},
+                repo,
+                account_id=resolved_acct,
+            )
             target_folder_id = _ensure_output_subfolder(storage, owner_id, subfolder)
 
             # Timeout retry deduplication: check if a prior timed-out upload already succeeded!
@@ -1264,8 +1283,8 @@ def restore_offloaded_output_to_drive(
                 offloaded_row_id_val=row_id,
             )
             delete_native_pinned_thumb(owner_id, file_id)
-            native_outputs.invalidate_native_outputs_cache(owner_id)
-            drive_usage.invalidate_drive_usage_cache(owner_id, account_id)
+            native_outputs.invalidate_native_outputs_cache(owner_id, store=store, account_id=resolved_acct)
+            drive_usage.invalidate_drive_usage_cache(owner_id, resolved_acct, store=store)
 
             return {
                 "restored": True,
@@ -1290,7 +1309,7 @@ def restore_offloaded_output_to_drive(
                 pass
             raise
         finally:
-            if owns_storage and storage._owns_client:
+            if owns_storage and storage is not None and storage._owns_client:
                 storage.client.close()
 
 
@@ -1312,6 +1331,28 @@ def offload_single_output_to_imgbed(
 
     preview_id = str(body.get("preview_id") or "").strip()
     if preview_id:
+        store = _store_of(repo)
+        with store.db_lock():
+            with store.Session() as session:
+                prow = session.scalar(
+                    select(DriveCleanupPreviewRow).where(
+                        DriveCleanupPreviewRow.id == preview_id,
+                        DriveCleanupPreviewRow.owner_id == owner_id,
+                    )
+                )
+                if prow is not None:
+                    pdata = dict(prow.data or {})
+                    cands = list(pdata.get("candidates") or [])
+                    if (
+                        str(pdata.get("action") or "") != "outputs_offload_single"
+                        or len(cands) != 1
+                        or str(cands[0].get("target_id") or "") != str(file_id)
+                    ):
+                        raise APIError(
+                            "PREVIEW_TARGET_MISMATCH",
+                            "预演批次与当前目标作品不匹配，请重新发起单图释放",
+                            409,
+                        )
         return dsg.execute_cleanup(
             repo,
             owner_id,

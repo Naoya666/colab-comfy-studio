@@ -99,11 +99,12 @@ export function DriveCleanupConfirmModal({
       description={`账号「${preview.account_alias || preview.account_id || '默认盘'}」· 锁定 ${preview.item_count} 项 · 预计 ${formatStorageBytes(preview.estimated_bytes)}（预计配额 ${formatStorageBytes(preview.estimated_quota_bytes)}）`}
       confirmLabel={confirmLabel}
       danger={isDanger}
-      busy={busy || repreviewBusy || expired || preview.item_count === 0}
+      busy={busy || repreviewBusy}
+      confirmDisabled={expired || preview.item_count === 0}
       error={error}
       onCancel={onCancel}
       onConfirm={() => {
-        if (!expired && !busy && !repreviewBusy) onConfirm();
+        if (!expired && preview.item_count > 0 && !busy && !repreviewBusy) onConfirm();
       }}
     >
       <div style={{ display: 'grid', gap: 10 }}>

@@ -452,13 +452,13 @@ def test_native_restart_wait_durable_and_manager_plugin_task():
             state["restart_posts"] += 1
             if state["restart_posts"] == 1:
                 return httpx.Response(409, json={"error": {"code": "NATIVE_BUSY", "message": "Manager 插件归档尚未同步至 Drive"}})
-            return httpx.Response(202, json={"error": None, "data": {"id": "rst-1", "phase": "checking"}})
+            return httpx.Response(202, json={"error": None, "data": {"restart_id": "rst-1"}})
         if path == "/api/gpu/native/status":
             state["status_polls"] += 1
             phase = "syncing" if state["status_polls"] == 1 else "succeeded"
             return httpx.Response(200, json={"error": None, "data": {
                 "instance_id": "inst-99",
-                "native_restart": {"id": "rst-1", "phase": phase},
+                "restart": {"restart_id": "rst-1", "phase": phase},
             }})
         if path == "/comfy/native/v2/manager/queue/task" and request.method == "POST":
             state["mgr_payloads"].append(json.loads(request.content.decode("utf-8")))
@@ -484,7 +484,7 @@ def test_native_restart_wait_durable_and_manager_plugin_task():
         assert state["plug_calls"] == 2
         assert state["restart_posts"] == 2
         assert res["phase"] == "succeeded"
-        assert res["final_restart"]["id"] == "rst-1"
+        assert res["final_restart"]["restart_id"] == "rst-1"
 
         inst_res = studio.native_manager_plugin_task(
             "install",

@@ -87,6 +87,8 @@ _RO_LOCAL = ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotent
 _RO_EXTERNAL = ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=True)
 _MUTATE_CLOUD = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=True)
 _MUTATE_SAFE = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False)
+_MUTATE_DESTRUCTIVE = ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=False)
+_MUTATE_CLOUD_DESTRUCTIVE = ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=True)
 _DESTRUCTIVE = ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=False)
 _DESTRUCTIVE_IDEMPOTENT = ToolAnnotations(
     readOnlyHint=False, destructiveHint=True, idempotentHint=True, openWorldHint=False
@@ -215,11 +217,14 @@ def _make_progress_callback(ctx: Context | None, label: str) -> Callable[[dict[s
 
     def _cb(info: dict[str, Any]) -> None:
         now = time.monotonic()
+        if not isinstance(info, dict):
+            info = {"message": str(info)}
         retry_obj = info.get("allocation_retry") if isinstance(info.get("allocation_retry"), dict) else None
         sig = (
             info.get("state"),
             info.get("stage"),
             info.get("ready"),
+            info.get("done"),
             info.get("total"),
             info.get("queue_position"),
             retry_obj.get("attempt") if retry_obj else None,
@@ -231,13 +236,15 @@ def _make_progress_callback(ctx: Context | None, label: str) -> Callable[[dict[s
         state["step"] += 1
         summary_parts = [
             f"{k}={info[k]}"
-            for k in ("state", "stage", "ready", "total", "gpu_reported", "queue_position")
+            for k in ("state", "stage", "ready", "done", "total", "gpu_reported", "queue_position")
             if info.get(k) is not None
         ]
         if retry_obj and retry_obj.get("attempt") is not None:
             summary_parts.append(f"attempt={retry_obj['attempt']}")
             if retry_obj.get("last_error_code"):
                 summary_parts.append(f"last_err={retry_obj['last_error_code']}")
+        if info.get("message"):
+            summary_parts.append(str(info["message"]))
         msg = f"[{label}] " + (" ".join(summary_parts) if summary_parts else "polling")
 
         async def _notify() -> None:
@@ -885,7 +892,7 @@ def create_mcp_server(
                 "'delete' (admin only: move native:<file_id> to Drive trash), or "
                 "'backfill_attribution' (admin only: scan historical Drive PNGs to backfill workflow attributions & missing covers)."
             ),
-            annotations=_MUTATE_SAFE,
+            annotations=_MUTATE_DESTRUCTIVE,
         )
         async def gallery_manage(
             action: Literal["favorite", "import_reference", "delete", "backfill_attribution"],
@@ -1815,7 +1822,7 @@ def create_mcp_server(
                 "or dict items={'comfy:<path>': {...}} plus add_category/rename_category/delete_category/reorder_categories), "
                 "'delete_warmup' (delete online warmup API workflow), or 'archive' / 'restore' / 'trash' (workspace workflow actions)."
             ),
-            annotations=_MUTATE_SAFE,
+            annotations=_MUTATE_CLOUD_DESTRUCTIVE,
         )
         async def native_workflow_manage(
             action: Literal[
@@ -1970,7 +1977,7 @@ def create_mcp_server(
                 "action='save_fixed_prompts' (save/clear prefix/suffix fixed prompts), "
                 "'preset_create' / 'preset_update' / 'preset_delete' (manage saved parameter presets)."
             ),
-            annotations=_MUTATE_SAFE,
+            annotations=_MUTATE_DESTRUCTIVE,
         )
         async def native_create_config(
             action: Literal["save_fixed_prompts", "preset_create", "preset_update", "preset_delete"],
@@ -2218,8 +2225,8 @@ def create_mcp_server(
             name="models_search_resolve",
             description=(
                 "M1 source discovery: "
-                "action='search' searches Hugging Face & Civitai (with include_nsfw=True by default, "
-                "optional creator/username filter, source filter, and model_type filter); "
+                "action='search' searches Hugging Face, Civitai & Civitai.red (with include_nsfw=True by default, "
+                "optional include_civitai_red, creator/username filter, source filter, model_type filter, and base_model filter); "
                 "action='resolve' verifies a single model URL into downloadable files, exact filenames, sizes, and Early Access flags; "
                 "action='resolve_batch' concurrently verifies multiple urls/items in one call; "
                 "action='search_hf_files' searches weight files inside explicit Hugging Face repo_id/repo_ids by query or filenames."
@@ -2238,9 +2245,11 @@ def create_mcp_server(
             revision: str = "main",
             repo_type: Literal["models", "datasets"] = "models",
             model_type: str | None = None,
+            base_model: str | None = None,
             include_nsfw: bool = True,
+            include_civitai_red: bool = False,
             creator: str | None = None,
-            source: Literal["all", "civitai", "huggingface"] | None = None,
+            source: Literal["all", "civitai", "civitai_red", "huggingface"] | None = None,
             limit: int = 20,
             max_files_per_url: int | None = None,
         ) -> CallToolResult:
@@ -2252,9 +2261,11 @@ def create_mcp_server(
                         return c.search_models(
                             query or "",
                             include_nsfw=include_nsfw,
+                            include_civitai_red=include_civitai_red,
                             creator=creator,
                             source=source,
                             model_type=model_type,
+                            base_model=base_model,
                             limit=limit,
                         )
                     if action == "resolve_batch":
@@ -2392,7 +2403,7 @@ def create_mcp_server(
                 "action='check' checks remote status of model_id; action='update' patches metadata (update_fields); "
                 "action='delete' removes a model_id (optional confirm_references / delete_file). Wait defaults to 180s (capped at 300s)."
             ),
-            annotations=_MUTATE_CLOUD,
+            annotations=_MUTATE_CLOUD_DESTRUCTIVE,
         )
         async def models_ingest(
             action: Literal["add", "prepare", "cancel_task", "deduplicate", "check", "update", "delete"] = "add",
@@ -2560,7 +2571,7 @@ def create_mcp_server(
                 "'key_create' (create API key with name, mode='approved'|'trusted', auto_start, optional workflow), "
                 "'key_update' (toggle auto_start on key_id), and 'key_revoke' (revoke key_id)."
             ),
-            annotations=_MUTATE_CLOUD,
+            annotations=_MUTATE_CLOUD_DESTRUCTIVE,
         )
         async def relay_api_manage(
             action: Literal["native_template", "native_test", "key_create", "key_update", "key_revoke"],
@@ -2581,7 +2592,7 @@ def create_mcp_server(
             prompt: str = "a quiet studio test scene",
             negative: str = "",
             nl: str | None = None,
-            seed: int | str | None = None,
+            seed: int | None = None,
             width: int | None = None,
             height: int | None = None,
             out_path: str | None = None,

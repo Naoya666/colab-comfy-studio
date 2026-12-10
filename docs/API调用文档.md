@@ -105,7 +105,8 @@ Idempotency-Key: <单次业务请求唯一标识，建议 UUID，长度 ≤ 200>
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
 | `GET` | `/api/gpu/native/create/schema` | 解析指定原生工作流的可编辑表单 Schema（提示词、尺寸、采样器、视频参数、参考图、LoRA、前置放大开关、模型选项） |
-| `POST` | `/api/gpu/native/create/upload-image` | 上传参考图至在线原生 ComfyUI `input/` 目录 |
+| `POST` | `/api/gpu/native/create/upload-image` | 上传参考图至在线原生 ComfyUI `input/` 目录（支持本地文件或 `native:<file_id>`） |
+| `POST` | `/api/gpu/native/create/upload-video` | 上传源视频至在线原生 ComfyUI `input/` 目录（用于 `LoadVideo` / MiniMax H3 续写与 SeedVR2 视频修复） |
 | `POST` | `/api/gpu/native/create/prepare` | 一键校验并预热当前快捷创作工作流所需模型 |
 | `POST` | `/api/gpu/native/create/submit` | 注入表单参数并直接向在线原生 ComfyUI 提交生图/视频任务 |
 | `GET` | `/api/gpu/native/create/status` | 查询指定 `prompt_id` 的实时排队、执行进度与产物列表 |
@@ -143,7 +144,7 @@ Idempotency-Key: <单次业务请求唯一标识，建议 UUID，长度 ≤ 200>
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| `GET` | `/api/gpu/native/outputs` | 分页检索 Drive 原生作品，支持关键词、媒体类型、收藏、来源工作流、多选入口（`quick-create`/`canvas`/`relay`）以及按 Studio 时区的 `start_date`/`end_date`（`YYYY-MM-DD`）日期范围筛选（响应含 `local_date`） |
+| `GET` | `/api/gpu/native/outputs` | 分页检索 Drive 原生作品，支持关键词、媒体类型、收藏、存储态（`storage`）、排序（`sort`）、来源工作流、多选入口（`quick-create`/`canvas`/`relay`）以及按 Studio 时区的 `start_date`/`end_date`（`YYYY-MM-DD`）日期范围筛选（响应含 `local_date`） |
 | `GET` | `/api/gpu/native/outputs/{file_id}/workflow` | 通过 HTTP Range 快速提取 Drive PNG 原图内嵌的 ComfyUI API Prompt / UI 画布工作流元数据 |
 | `PATCH` | `/api/gpu/native/outputs/{file_id}` | 更新收藏状态或归因标签 |
 | `GET` | `/api/gpu/native/outputs/{file_id}/thumbnail` | 获取缩略图 |
@@ -153,6 +154,7 @@ Idempotency-Key: <单次业务请求唯一标识，建议 UUID，长度 ≤ 200>
 | `POST` / `GET` | `/api/gpu/native/outputs/batch-download` · `/{ticket_id}` | 批量打包 ZIP 导出（带解压与条目安全护栏） |
 | `POST` | `/api/gpu/native/outputs/{file_id}/import-reference` | 将原生作品导入为参考图素材（`/api/assets`） |
 | `POST` / `DELETE` | `/api/gpu/native/outputs/{file_id}/imgbed/*` · `/batch-imgbed-*` | 单个或批量上传/迁移/删除 CloudFlare-ImgBed 图床外链 |
+| `POST` | `/api/gpu/native/outputs/{file_id}/offload-drive` · `/restore-drive` | 将已上云图床的作品释放 Drive 原图（`drive_offloaded`），或从图床幂等拉回 Google Drive 并维护旧 ID 重定向 |
 
 ---
 
@@ -165,11 +167,12 @@ Idempotency-Key: <单次业务请求唯一标识，建议 UUID，长度 ≤ 200>
 | `GET` | `/api/gpu/model-library` | 查询模型索引列表与分类统计（支持 `q`、`model_type`、`architecture`、`state`） |
 | `POST` | `/api/gpu/model-library/resolve` · `/resolve-batch` | 解析 HF / Civitai / HTTPS 链接或 SHA-256 候选文件 |
 | `POST` | `/api/gpu/model-library/search-hf-files` | 在指定 HF 仓库中按文件名检索权重 |
-| `GET` | `/api/gpu/model-library/search` | 在 HF / Civitai 搜索模型候选 |
+| `GET` | `/api/gpu/model-library/search` | 在 HF / Civitai / `civitai_red` 搜索模型候选（支持 `include_civitai_red`、`base_model`、`model_type`） |
 | `POST` | `/api/gpu/model-library/inspect-workflow` | 静态解析工作流 JSON 的全部模型依赖并比对库内命中/缺失状态 |
 | `POST` | `/api/gpu/model-library/deduplicate` | 库内精确哈希与疑似同款去重检查 |
-| `POST` | `/api/gpu/model-library` | 登记模型入库 |
+| `POST` | `/api/gpu/model-library` | 登记模型入库（支持 `remote_only=true` 仅绑定外部云端引用而不落盘 Drive） |
 | `GET` / `PATCH` / `DELETE` | `/api/gpu/model-library/{model_id}` | 查询详情、编辑路径/标签/外链或删除索引 |
+| `POST` | `/api/gpu/model-library/{model_id}/offload-remote` | 校验外部源可达后卸载 Drive 物理文件并转为 `remote_only` 云端引用 |
 | `POST` | `/api/gpu/model-library/{model_id}/prepare` · `/check` | 触发后台流式/云端入库任务，或核验远端 Drive 文件完整性 |
 | `GET` / `POST` | `/api/gpu/model-library/tasks` · `/{task_id}/cancel` | 查询模型传输队列进度或取消任务 |
 | `POST` | `/api/gpu/model-library/upload-session` | 建立浏览器分块直传 Drive 会话 |
@@ -226,6 +229,7 @@ Idempotency-Key: <单次业务请求唯一标识，建议 UUID，长度 ≤ 200>
 
 | 分类 | 主要路径 | 说明 |
 | --- | --- | --- |
+| **Google Drive 存储治理** | `GET /api/gpu/storage/drive/{accounts,overview,trash,models,outputs/summary,misc}` · `POST /api/gpu/storage/drive/cleanup/{preview,execute}` · `GET /api/gpu/storage/drive/cleanup/jobs/{job_id}` · `POST .../reconcile` | 多 Drive 账号配额全景、回收站/模型/作品/杂项治理预演（`preview_id` TTL 锁单）、幂等清理执行与中断对账恢复 |
 | **本地存储治理** | `POST /api/gpu/storage/local/cleanup/{preview,}` · `/vacuum` · `/snapshot` | 预览/清理宿主机临时与遗留文件、SQLite `VACUUM`、导出快照 |
 | **Telegram Bot** | `POST /api/settings/telegram/test`、`GET /api/settings/telegram/deliveries` | P0 / P1 / P2 分级告警测试与投递日志 |
 | **CloudFlare-ImgBed** | `GET/PUT /api/settings/imgbed`、`POST /api/settings/imgbed/test` | 图床通道配置与连通性测试 |

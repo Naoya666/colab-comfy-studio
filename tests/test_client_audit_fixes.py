@@ -648,3 +648,633 @@ async def test_p2_19_prefs_patch_forwards_account_id_in_cli_and_mcp(monkeypatch,
         )
         assert not is_err2, data2
         assert seen_patches[-1]["account_id"] == "acc-keep"
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# [Audit P0-1] native_restart(wait=True) Backend Keys ("restart" & "restart_id")
+# ──────────────────────────────────────────────────────────────────────────────
+
+
+def test_audit_p0_native_restart_polls_real_backend_keys_and_legacy_fallback():
+    polls = {"n": 0}
+
+    def _real_handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/api/gpu/native/restart" and req.method == "POST":
+            return httpx.Response(202, json={"error": None, "data": {"restart_id": "rst-real-42"}})
+        if req.url.path == "/api/gpu/native/status":
+            polls["n"] += 1
+            if polls["n"] == 1:
+                # Stale older restart entry must be ignored until restart_id matches
+                return httpx.Response(
+                    200,
+                    json={"error": None, "data": {"instance_id": "inst-1", "restart": {"restart_id": "rst-old", "phase": "succeeded"}}},
+                )
+            phase = "restarting" if polls["n"] == 2 else "succeeded"
+            return httpx.Response(
+                200,
+                json={"error": None, "data": {"instance_id": "inst-1", "restart": {"restart_id": "rst-real-42", "phase": phase}}},
+            )
+        return httpx.Response(404, json={"error": {"code": "NOT_FOUND", "message": "not found"}})
+
+    with httpx.Client(base_url="http://mockserver", transport=httpx.MockTransport(_real_handler)) as http:
+        studio = StudioClient("http://mockserver", "tok", client=http)
+        res = studio.native_restart(instance_id="inst-1", wait=True, timeout=5.0, poll_interval=0.01)
+        assert polls["n"] == 3
+        assert res["phase"] == "succeeded"
+        assert res["final_restart"]["restart_id"] == "rst-real-42"
+
+    # Legacy fallback ("native_restart" / "id") remains supported
+    def _legacy_handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/api/gpu/native/restart":
+            return httpx.Response(202, json={"error": None, "data": {"id": "rst-leg-1"}})
+        if req.url.path == "/api/gpu/native/status":
+            return httpx.Response(
+                200,
+                json={"error": None, "data": {"instance_id": "inst-1", "native_restart": {"id": "rst-leg-1", "phase": "succeeded"}}},
+            )
+        return httpx.Response(404, json={"error": {"code": "NOT_FOUND", "message": "not found"}})
+
+    with httpx.Client(base_url="http://mockserver", transport=httpx.MockTransport(_legacy_handler)) as http:
+        studio = StudioClient("http://mockserver", "tok", client=http)
+        res = studio.native_restart(instance_id="inst-1", wait=True, timeout=5.0, poll_interval=0.01)
+        assert res["phase"] == "succeeded"
+        assert res["final_restart"]["id"] == "rst-leg-1"
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# [Audit P0-2] on_progress Structured Dict with REAL CLI & MCP Callbacks
+# ──────────────────────────────────────────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_audit_p0_on_progress_structured_dict_with_real_cli_and_mcp_callbacks(capsys):
+    import anyio
+    from colab_studio_client import mcp_server
+
+    def _make_handler():
+        st = {"plug": 0, "post": 0, "status": 0, "mgr": 0}
+
+        def _handler(req: httpx.Request) -> httpx.Response:
+            p = req.url.path
+            if p == "/api/gpu/native/plugins":
+                st["plug"] += 1
+                return httpx.Response(200, json={"error": None, "data": {"durable": st["plug"] >= 2, "offline": False}})
+            if p == "/api/gpu/native/restart":
+                st["post"] += 1
+                if st["post"] == 1:
+                    return httpx.Response(409, json={"error": {"code": "NATIVE_BUSY", "message": "syncing plugins"}})
+                return httpx.Response(202, json={"error": None, "data": {"restart_id": "rst-prog-1"}})
+            if p == "/api/gpu/native/status":
+                st["status"] += 1
+                phase = "restarting" if st["status"] == 1 else "succeeded"
+                return httpx.Response(
+                    200,
+                    json={"error": None, "data": {"instance_id": "inst-9", "restart": {"restart_id": "rst-prog-1", "phase": phase}}},
+                )
+            if p == "/comfy/native/v2/manager/queue/task":
+                return httpx.Response(200, json={"queued": True})
+            if p == "/comfy/native/v2/manager/queue/start":
+                return httpx.Response(200, json={"started": True})
+            if p == "/comfy/native/v2/manager/queue/status":
+                st["mgr"] += 1
+                if st["mgr"] == 1:
+                    return httpx.Response(200, json={"is_processing": True, "total_count": 2, "done_count": 1})
+                return httpx.Response(200, json={"is_processing": False, "total_count": 2, "done_count": 2})
+            return httpx.Response(404, json={"error": {"code": "NOT_FOUND", "message": "not found"}})
+
+        return _handler
+
+    # 1. Real CLI _make_native_run_logger
+    with httpx.Client(base_url="http://mockserver", transport=httpx.MockTransport(_make_handler())) as http:
+        studio = StudioClient("http://mockserver", "tok", client=http)
+        res = studio.native_restart(
+            instance_id="inst-9",
+            wait=True,
+            wait_for_plugins_durable=True,
+            timeout=5.0,
+            poll_interval=0.01,
+            on_progress=cli._make_native_run_logger("native-restart"),
+        )
+        assert res["phase"] == "succeeded"
+        mgr_res = studio.native_manager_plugin_task(
+            "install",
+            "comfyui-impact-pack",
+            wait=True,
+            timeout=5.0,
+            poll_interval=0.01,
+            on_progress=cli._make_native_run_logger("native-manager"),
+        )
+        assert mgr_res["queue_status"]["done_count"] == 2
+        err_out = capsys.readouterr().err
+        assert "plugins_durable" in err_out
+        assert "restart_busy" in err_out
+        assert "restart:succeeded" in err_out
+        assert "manager:install" in err_out
+
+    # 2. Real MCP _make_progress_callback with dummy async Context
+    recorded: list[tuple[float, Any, str]] = []
+
+    class _DummyCtx:
+        async def report_progress(self, progress: float, total: float | None = None, message: str | None = None) -> None:
+            recorded.append((progress, total, message or ""))
+
+    dummy_ctx = _DummyCtx()
+    with httpx.Client(base_url="http://mockserver", transport=httpx.MockTransport(_make_handler())) as http:
+        studio = StudioClient("http://mockserver", "tok", client=http)
+        restart_cb = mcp_server._make_progress_callback(dummy_ctx, "native:restart")
+        mgr_cb = mcp_server._make_progress_callback(dummy_ctx, "native:plugin_install")
+        res_mcp = await anyio.to_thread.run_sync(
+            lambda: studio.native_restart(
+                instance_id="inst-9",
+                wait=True,
+                wait_for_plugins_durable=True,
+                timeout=5.0,
+                poll_interval=0.01,
+                on_progress=restart_cb,
+            )
+        )
+        assert res_mcp["phase"] == "succeeded"
+        mgr_mcp = await anyio.to_thread.run_sync(
+            lambda: studio.native_manager_plugin_task(
+                "install",
+                "comfyui-impact-pack",
+                wait=True,
+                timeout=5.0,
+                poll_interval=0.01,
+                on_progress=mgr_cb,
+            )
+        )
+        assert mgr_mcp["queue_status"]["done_count"] == 2
+
+    messages = [m for _, _, m in recorded]
+    assert any("plugins_durable" in m for m in messages), messages
+    assert any("restart_busy" in m for m in messages), messages
+    assert any("restart:succeeded" in m for m in messages), messages
+    assert any("manager:install" in m and "done=1" in m for m in messages), messages
+    assert any("manager:install" in m and "done=2" in m for m in messages), messages
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# [Audit P1-3] native_workflows_push Must NOT Swallow 409 Conflicts
+# ──────────────────────────────────────────────────────────────────────────────
+
+
+def test_audit_p1_native_workflows_push_conflict_and_offline_fallback():
+    raw_wf = b'{"1": {"class_type": "SaveImage", "inputs": {}}}'
+
+    # 1. 409 NATIVE_WORKFLOW_EXISTS on online POST must raise immediately without falling back to /import
+    seen_exists: list[str] = []
+
+    def _exists_handler(req: httpx.Request) -> httpx.Response:
+        seen_exists.append(req.url.path)
+        return httpx.Response(409, json={"error": {"code": "NATIVE_WORKFLOW_EXISTS", "message": "already exists"}})
+
+    with httpx.Client(base_url="http://mockserver", transport=httpx.MockTransport(_exists_handler)) as http:
+        studio = StudioClient("http://mockserver", "tok", client=http)
+        with pytest.raises(StudioClientError) as exc_info:
+            studio.native_workflows_push("demo.json", raw_wf, overwrite=False, refresh=False)
+        assert exc_info.value.code == "NATIVE_WORKFLOW_EXISTS"
+        assert exc_info.value.status_code == 409
+        assert seen_exists == ["/api/gpu/native/workflows"]
+
+    # 2. 409 WORKFLOW_CONFLICT on primary /import branch must raise once (no retry)
+    seen_conflict: list[str] = []
+
+    def _conflict_handler(req: httpx.Request) -> httpx.Response:
+        seen_conflict.append(req.url.path)
+        return httpx.Response(409, json={"error": {"code": "WORKFLOW_CONFLICT", "message": "conflict"}})
+
+    with httpx.Client(base_url="http://mockserver", transport=httpx.MockTransport(_conflict_handler)) as http:
+        studio = StudioClient("http://mockserver", "tok", client=http)
+        with pytest.raises(StudioClientError) as exc_info:
+            studio.native_workflows_push("demo.json", raw_wf, target="warmup", overwrite=False, refresh=False)
+        assert exc_info.value.code == "WORKFLOW_CONFLICT"
+        assert seen_conflict == ["/api/gpu/native/workflows/import"]
+
+    # 3. NATIVE_NOT_LOCAL (409) and 503 MUST still fall back to /api/gpu/native/workflows/import
+    for status_code, err_code in ((409, "NATIVE_NOT_LOCAL"), (503, "NATIVE_NOT_READY")):
+        seen_fb: list[str] = []
+
+        def _fb_handler(req: httpx.Request, sc=status_code, ec=err_code) -> httpx.Response:
+            seen_fb.append(req.url.path)
+            if req.url.path == "/api/gpu/native/workflows":
+                return httpx.Response(sc, json={"error": {"code": ec, "message": "offline"}})
+            if req.url.path == "/api/gpu/native/workflows/import":
+                return httpx.Response(
+                    200,
+                    json={"error": None, "data": {"mode": "offline", "source": "comfy", "path": "demo.json"}},
+                )
+            if req.url.path.startswith("/comfy/native/userdata/"):
+                return httpx.Response(200, content=raw_wf, headers={"Content-Type": "application/json"})
+            return httpx.Response(404, json={"error": {"code": "NOT_FOUND", "message": "not found"}})
+
+        with httpx.Client(base_url="http://mockserver", transport=httpx.MockTransport(_fb_handler)) as http:
+            studio = StudioClient("http://mockserver", "tok", client=http)
+            res = studio.native_workflows_push("demo.json", raw_wf, overwrite=False, refresh=False)
+            assert res["via"] == "import:offline"
+            assert seen_fb[:2] == ["/api/gpu/native/workflows", "/api/gpu/native/workflows/import"]
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# [Audit P1-4] Workspace Overview Summary & Offline Categories
+# ──────────────────────────────────────────────────────────────────────────────
+
+
+def test_audit_p1_workspace_overview_summary_and_offline_categories():
+    real_overview = {
+        "drive_connected": True,
+        "drive_account_id": "acc-drive-1",
+        "drive_account_alias": "Main Drive",
+        "offline_writable": True,
+        "lock_reason": None,
+        "cached_at": 1733800000.5,
+        "cache_source": "memory",
+        "cache_stale": False,
+        "cache_refreshing": False,
+        "workflow_categories": ["Illustrious", "Video"],
+        "plugin_state": {
+            "head_generation": "gen-5",
+            "pending_generation": None,
+            "effective_generation": "gen-5",
+            "has_pending_offline_changes": False,
+        },
+        "workflows": {
+            "active": [{"source": "comfy", "path": "demo.json", "display_name": "Demo", "category": "Illustrious"}],
+            "warmup": [{"source": "warmup", "path": "demo.api.json"}],
+            "archived": [],
+        },
+        "plugins": {
+            "active": [{"path": "ComfyUI-Impact-Pack", "archive_size_bytes": 1024}],
+            "disabled": [{"path": "ComfyUI-Disabled"}],
+            "history": [{"generation": "gen-5"}, {"generation": "gen-4"}],
+            "total_active_archive_bytes": 1024,
+            "total_active_import_seconds": 3.25,
+        },
+        "env_caches": {
+            "oversized_threshold_bytes": 1_000_000_000,
+            "current_schema": 3,
+            "total_bytes": 524_288_000,
+            "items": [
+                {
+                    "key": "native-env-v3-cu124",
+                    "schema": 3,
+                    "size_bytes": 524_288_000,
+                    "created_at": 1733799000.0,
+                    "complete": True,
+                    "flags": [],
+                    "gpu_tag": "L4",
+                    "file_ids": ["f1", "f2"],
+                }
+            ],
+        },
+        "orphan_objects": {"orphan_count": 0, "orphan_bytes": 0},
+    }
+
+    summary = service.summarize_workspace_overview(real_overview, full=False)
+    assert summary["drive_connected"] is True
+    assert summary["offline_writable"] is True
+    assert summary["cached_at"] == 1733800000.5
+    assert summary["cache_source"] == "memory"
+    assert summary["cache_stale"] is False
+    assert summary["workflow_categories"] == ["Illustrious", "Video"]
+    assert summary["plugin_state"]["effective_generation"] == "gen-5"
+    assert summary["plugins"]["active"] == 1
+    assert summary["plugins"]["disabled"] == 1
+    assert summary["plugins"]["history"] == 2
+    assert summary["plugins"]["total_active_archive_bytes"] == 1024
+    assert summary["env_caches"]["total_bytes"] == 524_288_000
+    assert summary["env_caches"]["count"] == 1
+    assert summary["env_caches"]["items"][0]["key"] == "native-env-v3-cu124"
+    assert summary["env_caches"]["items"][0]["size_bytes"] == 524_288_000
+    assert "file_ids" not in summary["env_caches"]["items"][0]
+
+    # Legacy list env_caches + legacy categories still work
+    legacy_summary = service.summarize_workspace_overview(
+        {"categories": ["Legacy"], "env_caches": [{"key": "k1", "size": 10, "updated_at": 1, "extra": "drop"}]},
+        full=False,
+    )
+    assert legacy_summary["workflow_categories"] == ["Legacy"]
+    assert legacy_summary["categories"] == ["Legacy"]
+    assert legacy_summary["env_caches"] == [{"key": "k1", "size": 10, "updated_at": 1}]
+
+    # StudioClient.native_workflows_list(offline=True) extracts workflow_categories
+    def _ov_handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/api/gpu/native/workspace/overview":
+            return httpx.Response(200, json={"error": None, "data": real_overview})
+        return httpx.Response(404, json={"error": {"code": "NOT_FOUND", "message": "not found"}})
+
+    with httpx.Client(base_url="http://mockserver", transport=httpx.MockTransport(_ov_handler)) as http:
+        studio = StudioClient("http://mockserver", "tok", client=http)
+        listed = studio.native_workflows_list(offline=True)
+        assert listed["via"] == "workspace_offline"
+        assert listed["categories"] == ["Illustrious", "Video"]
+        assert listed["drive_account_id"] == "acc-drive-1"
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# [Audit P2-6] CLI BrokenPipeError Flush/FD-Close, Restart Exit Code & Civitai.red
+# ──────────────────────────────────────────────────────────────────────────────
+
+
+def test_audit_p2_cli_broken_pipe_restart_exit_code_and_civitai_red_search(monkeypatch, capsys):
+    # 1. BrokenPipeError inside error handler + safe devnull close when fileno() raises OSError
+    opened_fds: list[int] = []
+    closed_fds: list[int] = []
+    monkeypatch.setattr(cli.os, "open", lambda *_a, **_kw: (opened_fds.append(99), 99)[1])
+    monkeypatch.setattr(cli.os, "close", lambda fd: closed_fds.append(fd))
+
+    class _FakeStdout:
+        def fileno(self) -> int:
+            raise OSError("no fileno")
+
+    monkeypatch.setattr(cli.sys, "stdout", _FakeStdout())
+    monkeypatch.setattr(cli, "_emit", lambda *_a, **_kw: (_ for _ in ()).throw(BrokenPipeError("pipe closed")))
+    rc = cli.main(["models", "search"])  # raises StudioClientError -> _emit in except -> BrokenPipeError
+    assert rc == 0
+    assert opened_fds == [99]
+    assert closed_fds == [99]
+    monkeypatch.undo()
+
+    # 2. ccs native restart --wait returns exit code 1 on phase=="failed", 0 on "succeeded"
+    # 3. ccs models search forwards source=civitai_red, include_civitai_red=true, base_model=...
+    search_params: list[dict[str, str]] = []
+    restart_phase = {"val": "failed"}
+
+    def _handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/api/gpu/native/restart":
+            return httpx.Response(202, json={"error": None, "data": {"restart_id": "rst-exit"}})
+        if req.url.path == "/api/gpu/native/status":
+            return httpx.Response(
+                200,
+                json={"error": None, "data": {"instance_id": "inst-1", "restart": {"restart_id": "rst-exit", "phase": restart_phase["val"]}}},
+            )
+        if req.url.path == "/api/gpu/model-library/search":
+            search_params.append(dict(req.url.params))
+            return httpx.Response(200, json={"error": None, "data": {"items": [], "total": 0}})
+        return httpx.Response(404, json={"error": {"code": "NOT_FOUND", "message": "not found"}})
+
+    with httpx.Client(base_url="http://mockserver", transport=httpx.MockTransport(_handler)) as http:
+        studio = StudioClient("http://mockserver", "tok", client=http)
+        rc_fail = cli.main(["native", "restart", "--instance-id", "inst-1", "--wait", "--timeout", "5"], client=studio)
+        assert rc_fail == 1
+        assert json.loads(capsys.readouterr().out)["phase"] == "failed"
+
+        restart_phase["val"] = "succeeded"
+        rc_ok = cli.main(["native", "restart", "--instance-id", "inst-1", "--wait", "--timeout", "5"], client=studio)
+        assert rc_ok == 0
+        assert json.loads(capsys.readouterr().out)["phase"] == "succeeded"
+
+        rc_search = cli.main(
+            [
+                "models",
+                "search",
+                "anime",
+                "--source",
+                "civitai_red",
+                "--include-civitai-red",
+                "--base-model",
+                "Illustrious",
+            ],
+            client=studio,
+        )
+        assert rc_search == 0
+        capsys.readouterr()
+        assert search_params == [
+            {
+                "q": "anime",
+                "include_nsfw": "true",
+                "include_civitai_red": "true",
+                "source": "civitai_red",
+                "base_model": "Illustrious",
+                "limit": "20",
+            }
+        ]
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# [Audit P2-7] canvas.py COMFY_AUTOGROW_V3 Widget Primitives & Dangling Link
+# ──────────────────────────────────────────────────────────────────────────────
+
+
+def test_audit_p2_canvas_autogrow_widget_primitives_and_dangling_widget_link():
+    object_info = {
+        "MultiPromptNode": {
+            "input": {
+                "required": {
+                    "prefix": ["STRING", {"default": "p"}],
+                    "texts": [
+                        "COMFY_AUTOGROW_V3",
+                        {
+                            "template": {
+                                "input": ["STRING", {"default": ""}],
+                                "prefix": "text",
+                                "min": 1,
+                                "max": 8,
+                            }
+                        },
+                    ],
+                    "forced_texts": [
+                        "COMFY_AUTOGROW_V3",
+                        {
+                            "template": {
+                                "input": ["STRING", {"forceInput": True}],
+                                "prefix": "link",
+                                "min": 1,
+                                "max": 4,
+                            }
+                        },
+                    ],
+                },
+            },
+            "input_order": {"required": ["prefix", "texts", "forced_texts"]},
+            "output": ["STRING"],
+            "output_name": ["STRING"],
+        },
+        "WidgetTarget": {
+            "input": {
+                "required": {
+                    "first": ["INT", {"default": 10}],
+                    "broken_widget": ["INT", {"default": 42}],
+                    "after": ["STRING", {"default": "ok"}],
+                }
+            },
+            "input_order": {"required": ["first", "broken_widget", "after"]},
+            "output": ["STRING"],
+            "output_name": ["STRING"],
+        },
+    }
+
+    api_graph = {
+        "1": {
+            "class_type": "MultiPromptNode",
+            "inputs": {
+                "prefix": "style:",
+                "texts.text0": "hello",
+                "texts.text1": "world",
+            },
+        },
+        "2": {
+            "class_type": "WidgetTarget",
+            "inputs": {
+                "first": 7,
+                "broken_widget": ["999", 0],  # dangling link to non-existent node 999
+                "after": "kept",
+            },
+        },
+    }
+
+    res = canvas.api_graph_to_canvas(api_graph, object_info=object_info, include_note=False)
+    by_type = {n["type"]: n for n in res["canvas"]["nodes"]}
+
+    # 1. Primitive autogrow slots preserve scalar values in widgets_values; forceInput stays link-only
+    mp = by_type["MultiPromptNode"]
+    assert mp["widgets_values"] == ["style:", "hello", "world"]
+    assert mp["inputs"] == [
+        {"name": "forced_texts.link0", "label": "link0", "type": "STRING", "shape": 7, "link": None}
+    ]
+
+    # 2. Dangling widget link must NOT leak ["999", 0] into widgets_values
+    wt = by_type["WidgetTarget"]
+    assert wt["widgets_values"] == [7, 42, "kept"]
+    assert ["999", 0] not in wt["widgets_values"]
+    assert wt["inputs"] == [
+        {"name": "broken_widget", "type": "INT", "link": None, "widget": {"name": "broken_widget"}}
+    ]
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# [Audit P2-8] payload_guard.py No Overwrite, O(N) Performance & Pretty Budget
+# ──────────────────────────────────────────────────────────────────────────────
+
+
+def test_audit_p2_payload_guard_overwrite_perf_and_pretty_small_budget(tmp_path):
+    import time
+
+    # 1. Pre-existing "_payload_guard" key cannot overwrite real guard metadata
+    data_with_fake = {
+        "_payload_guard": {"truncated": False, "fake": True},
+        "ok": True,
+        "blob": "x" * 5000,
+    }
+    guarded_fake = payload_guard.enforce_response_budget(
+        data_with_fake,
+        max_bytes=2048,
+        tool_name="test_tool",
+        spill_dir=tmp_path / "spills1",
+    )
+    assert guarded_fake["_payload_guard"]["truncated"] is True
+    assert "fake" not in guarded_fake["_payload_guard"]
+    assert payload_guard.serialized_size_bytes(guarded_fake) <= 2048
+
+    # 2. 500-key dict completes quickly (no O(N^2) serialization blowup)
+    big_500 = {f"NodeClass_{i:04d}": {"input": {"required": {"x": ["INT", {"default": i}] * 1}}, "desc": "d" * 120} for i in range(500)}
+    t0 = time.perf_counter()
+    guarded_500 = payload_guard.enforce_response_budget(
+        big_500,
+        max_bytes=4096,
+        tool_name="native_diagnose",
+        spill_dir=tmp_path / "spills2",
+    )
+    elapsed = time.perf_counter() - t0
+    assert elapsed < 2.0, f"500-key guard took too long: {elapsed:.3f}s"
+    assert payload_guard.serialized_size_bytes(guarded_500) <= 4096
+    assert guarded_500["_payload_guard"]["truncated"] is True
+
+    # 3. pretty=True with budget=2048 and trimmed lists stays strictly <= 2048 bytes
+    pretty_payload = {
+        "ok": True,
+        "total": 20,
+        "items": [{"id": f"item-{i}", "name": f"workflow-{i}.json", "desc": "z" * 120} for i in range(20)],
+        "tasks": [{"id": f"task-{i}", "log": "t" * 100} for i in range(15)],
+    }
+    guarded_pretty = payload_guard.enforce_response_budget(
+        pretty_payload,
+        max_bytes=2048,
+        tool_name="models_list",
+        pretty=True,
+        spill_dir=tmp_path / "spills_with_a_longer_directory_name_for_budget_check",
+    )
+    actual_bytes = payload_guard.serialized_size_bytes(guarded_pretty, pretty=True)
+    assert actual_bytes <= 2048, f"pretty payload overflowed budget: {actual_bytes} > 2048"
+    assert guarded_pretty["_payload_guard"]["returned_bytes"] == actual_bytes
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# [Audit P2-9] native_manager_plugin_task Queue Start Fallback & Grace Period
+# ──────────────────────────────────────────────────────────────────────────────
+
+
+def test_audit_p2_native_manager_plugin_task_queue_start_and_grace():
+    # 1. /v2/manager/queue/start 404 falls back to /manager/queue/start, and waits past initial empty polls
+    calls: list[str] = []
+    status_polls = {"n": 0}
+
+    def _fallback_handler(req: httpx.Request) -> httpx.Response:
+        calls.append(req.url.path)
+        if req.url.path == "/comfy/native/v2/manager/queue/task":
+            return httpx.Response(200, json={"queued": True})
+        if req.url.path == "/comfy/native/v2/manager/queue/start":
+            return httpx.Response(404, json={"error": "not found"})
+        if req.url.path == "/comfy/native/manager/queue/start":
+            return httpx.Response(200, json={"started": True})
+        if req.url.path == "/comfy/native/v2/manager/queue/status":
+            status_polls["n"] += 1
+            if status_polls["n"] <= 2:
+                # Worker hasn't picked up the task yet -> must NOT exit prematurely on poll 1!
+                return httpx.Response(200, json={"is_processing": False, "total_count": 0, "done_count": 0})
+            if status_polls["n"] == 3:
+                return httpx.Response(200, json={"is_processing": True, "total_count": 1, "done_count": 0})
+            return httpx.Response(200, json={"is_processing": False, "total_count": 1, "done_count": 1})
+        return httpx.Response(404, json={"error": "unexpected"})
+
+    with httpx.Client(base_url="http://mockserver", transport=httpx.MockTransport(_fallback_handler)) as http:
+        studio = StudioClient("http://mockserver", "tok", client=http)
+        res = studio.native_manager_plugin_task("install", "ComfyUI-Foo", wait=True, timeout=5.0, poll_interval=0.01)
+        assert "/comfy/native/v2/manager/queue/start" in calls
+        assert "/comfy/native/manager/queue/start" in calls
+        assert status_polls["n"] == 4
+        assert res["queue_status"]["done_count"] == 1
+
+    # 2. Both queue/start endpoints failing raises StudioClientError instead of silently swallowing
+    def _both_fail_handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/comfy/native/v2/manager/queue/task":
+            return httpx.Response(200, json={"queued": True})
+        return httpx.Response(404, json={"error": "missing"})
+
+    with httpx.Client(base_url="http://mockserver", transport=httpx.MockTransport(_both_fail_handler)) as http:
+        studio = StudioClient("http://mockserver", "tok", client=http)
+        with pytest.raises(StudioClientError):
+            studio.native_manager_plugin_task("install", "ComfyUI-Foo", wait=False)
+
+    # 3. Non-404/405 failure on /v2/manager/queue/start raises immediately without fallback
+    def _server_err_handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/comfy/native/v2/manager/queue/task":
+            return httpx.Response(200, json={"queued": True})
+        if req.url.path == "/comfy/native/v2/manager/queue/start":
+            return httpx.Response(503, json={"error": {"code": "NATIVE_NOT_READY", "message": "down"}})
+        return httpx.Response(200, json={"started": True})
+
+    with httpx.Client(base_url="http://mockserver", transport=httpx.MockTransport(_server_err_handler)) as http:
+        studio = StudioClient("http://mockserver", "tok", client=http)
+        with pytest.raises(StudioClientError) as exc_info:
+            studio.native_manager_plugin_task("install", "ComfyUI-Foo", wait=False)
+        assert exc_info.value.status_code == 503
+
+    # 4. Permanently empty queue returns cleanly after grace polls (does not hang until timeout)
+    grace_polls = {"n": 0}
+
+    def _empty_grace_handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/comfy/native/v2/manager/queue/task":
+            return httpx.Response(200, json={"queued": True})
+        if req.url.path == "/comfy/native/v2/manager/queue/start":
+            return httpx.Response(200, json={"started": True})
+        if req.url.path == "/comfy/native/v2/manager/queue/status":
+            grace_polls["n"] += 1
+            return httpx.Response(200, json={"is_processing": False, "total_count": 0, "done_count": 0})
+        return httpx.Response(404, json={"error": "unexpected"})
+
+    with httpx.Client(base_url="http://mockserver", transport=httpx.MockTransport(_empty_grace_handler)) as http:
+        studio = StudioClient("http://mockserver", "tok", client=http)
+        res_empty = studio.native_manager_plugin_task("install", "ComfyUI-Foo", wait=True, timeout=5.0, poll_interval=0.01)
+        assert grace_polls["n"] == 3
+        assert res_empty["queue_status"]["total_count"] == 0

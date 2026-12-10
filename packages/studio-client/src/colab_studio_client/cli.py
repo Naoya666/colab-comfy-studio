@@ -167,20 +167,34 @@ def _make_native_run_logger(prefix: str = "native-run") -> Any:
     printer = _ThrottledProgress(min_interval=10.0)
 
     def _log(p: dict[str, Any]) -> None:
-        pid = str(p.get("prompt_id") or "")[:8]
+        if not isinstance(p, dict):
+            printer.emit(("raw", str(p)), f"[{prefix}] {p}")
+            return
+        ident = str(p.get("prompt_id") or p.get("restart_id") or p.get("node_id") or "")[:8]
         state = p.get("state") or "running"
+        stage = p.get("stage")
         pos = p.get("queue_position")
         pending = p.get("queue_pending")
+        done = p.get("done")
+        total = p.get("total")
         elapsed = p.get("elapsed_s")
+        message = p.get("message")
         parts = [f"state={state}"]
+        if stage:
+            parts.append(f"stage={stage}")
+        if done is not None and total is not None:
+            parts.append(f"{done}/{total}")
         if pos is not None:
             parts.append(f"pos={pos}")
         if pending is not None and state == "queued":
             parts.append(f"pending={pending}")
         if elapsed is not None:
             parts.append(f"elapsed={int(elapsed)}s")
-        sig = (state, pos)
-        printer.emit(sig, f"[{prefix} {pid}] {' '.join(parts)}")
+        if message:
+            parts.append(str(message))
+        sig = (state, stage, pos, done, total)
+        tag = f"{prefix} {ident}" if ident else prefix
+        printer.emit(sig, f"[{tag}] {' '.join(parts)}", force=state in {"succeeded", "failed"})
 
     return _log
 
@@ -333,7 +347,22 @@ def _emit(data: Any, *, compact: bool = False, json_out: str | None = None) -> N
         dest = Path(json_out)
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_text(rendered + "\n", encoding="utf-8")
-    print(rendered)
+    print(rendered, flush=True)
+
+
+def _silence_broken_pipe() -> None:
+    devnull: int | None = None
+    try:
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        os.dup2(devnull, sys.stdout.fileno())
+    except (OSError, ValueError, AttributeError):
+        pass
+    finally:
+        if devnull is not None:
+            try:
+                os.close(devnull)
+            except OSError:
+                pass
 
 
 def _job_wait_exit_code(job: Any) -> int:
@@ -451,9 +480,11 @@ def _cmd_models(client: StudioClient, args: argparse.Namespace) -> Any:
         return client.search_models(
             q,
             include_nsfw=not bool(getattr(args, "no_nsfw", False)),
+            include_civitai_red=bool(getattr(args, "include_civitai_red", False)),
             creator=creator,
             source=getattr(args, "source", None),
             model_type=getattr(args, "model_type", None),
+            base_model=getattr(args, "base_model", None),
             limit=getattr(args, "limit", None),
         )
     if sub == "resolve":
@@ -1081,13 +1112,15 @@ def _cmd_native(client: StudioClient, args: argparse.Namespace) -> Any:
     if sub == "free-memory":
         return client.native_free_memory()
     if sub == "restart":
-        return client.native_restart(
+        res = client.native_restart(
             instance_id=args.instance_id,
             wait=bool(getattr(args, "wait", False)),
             wait_for_plugins_durable=bool(getattr(args, "wait_plugins_durable", False)),
             timeout=float(getattr(args, "timeout", 300.0)),
             on_progress=_make_native_run_logger("native-restart") if getattr(args, "wait", False) or getattr(args, "wait_plugins_durable", False) else None,
         )
+        failed = isinstance(res, dict) and str(res.get("phase") or "").lower() == "failed"
+        return _ExitResult(res, exit_code=1 if failed else 0)
     if sub == "run":
         raw = load_json_file(args.workflow)
         graph = raw["prompt"] if isinstance(raw, dict) and isinstance(raw.get("prompt"), dict) else raw
@@ -1654,14 +1687,29 @@ def build_parser() -> argparse.ArgumentParser:
     p_mi.add_argument("--summary", action="store_true", help="Compact summary mode (default; kept for compatibility)")
     p_mi.add_argument("--full", action="store_true", help="Include raw dependencies array and full uncompacted entries")
     p_mi.add_argument("--include-optional", action="store_true", help="Include disabled / required=false optional LoRA slots in compact output")
-    p_ms = m_sub.add_parser("search", help="Search Hugging Face / Civitai for candidate models (NSFW included by default)")
+    p_ms = m_sub.add_parser("search", help="Search Hugging Face / Civitai / Civitai.red for candidate models (NSFW included by default)")
     p_ms.add_argument("query", nargs="?", default="", help="Search keyword (optional when --creator is provided)")
     p_ms.add_argument("--creator", help="Filter by Civitai username or Hugging Face author")
-    p_ms.add_argument("--source", choices=["all", "civitai", "huggingface"], default="all", help="Upstream source filter")
+    p_ms.add_argument(
+        "--source",
+        choices=["all", "civitai", "civitai_red", "huggingface"],
+        default="all",
+        help="Upstream source filter",
+    )
+    p_ms.add_argument(
+        "--include-civitai-red",
+        action="store_true",
+        help="Also query civitai.red when --source=all",
+    )
     p_ms.add_argument(
         "--type",
         dest="model_type",
         help="Optional Civitai model_type filter (checkpoints, controlnet, embeddings, loras, upscale_models, vae)",
+    )
+    p_ms.add_argument(
+        "--base-model",
+        dest="base_model",
+        help="Optional base model filter (e.g. 'SDXL 1.0', 'Illustrious', 'Pony', 'Flux.1 D')",
     )
     p_ms.add_argument("--no-nsfw", action="store_true", help="Exclude NSFW Civitai results (included by default)")
     p_ms.add_argument("--limit", type=int, default=20, help="Max results per source (1-50, default: 20)")
@@ -2273,18 +2321,21 @@ def main(argv: list[str] | None = None, *, client: StudioClient | None = None) -
             if owns_client and client is not None:
                 client.close()
     except BrokenPipeError:
-        try:
-            devnull = os.open(os.devnull, os.O_WRONLY)
-            os.dup2(devnull, sys.stdout.fileno())
-            os.close(devnull)
-        except OSError:
-            pass
+        _silence_broken_pipe()
         return 0
     except StudioClientError as exc:
-        _emit({"ok": False, **exc.to_dict()}, compact=args.compact, json_out=json_out)
+        try:
+            _emit({"ok": False, **exc.to_dict()}, compact=args.compact, json_out=json_out)
+        except BrokenPipeError:
+            _silence_broken_pipe()
+            return 0
         return 1
     except Exception as exc:
-        _emit({"ok": False, "error": str(exc), "code": "CLI_ERROR"}, compact=args.compact, json_out=json_out)
+        try:
+            _emit({"ok": False, "error": str(exc), "code": "CLI_ERROR"}, compact=args.compact, json_out=json_out)
+        except BrokenPipeError:
+            _silence_broken_pipe()
+            return 0
         return 1
     finally:
         _QUIET_PROGRESS = prev_quiet
