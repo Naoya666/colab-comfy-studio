@@ -140,7 +140,7 @@ test('Phase 1: SettingsPage, DriveStorageGovernance, NativeGalleryPanel, and Gpu
 
   assert.match(driveGov, /不会自动静默回退到其他账号/);
   assert.match(driveGov, /扫描已达分页上限/);
-  assert.match(driveGov, /已核验可清空普通文件/);
+  assert.match(driveGov, /可清空普通文件/);
   assert.match(driveGov, /受限 \/ 不可自动清空/);
 
   assert.match(gallery, /按体积从大到小/);
@@ -168,7 +168,7 @@ test('Phase 2: preview_id countdown, default trash delete mode, reconcile button
   assert.match(driveGov, /确认无引用/);
   assert.match(driveGov, /引用未知/);
   assert.match(driveGov, /立即对账/);
-  assert.match(driveGov, /一键清空可清理文件/);
+  assert.match(driveGov, /一键清空 \(\{cleanableItems\.length\}\)/);
 
   assert.match(drawer, /释放 Drive 文件（保留条目）/);
   assert.match(drawer, /offloadSingleModelRemote/);

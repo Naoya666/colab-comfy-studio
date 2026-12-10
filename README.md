@@ -55,6 +55,12 @@ Colab GPU Studio 是一个基于 **原生 ComfyUI 统一架构（v2）** 的自�
 - **权威 CU 账本、动态费率与两道真熔断**：以 Google 账号实时余额流水为权威基准，按本地自然日（默认 `Asia/Shanghai`）统计今日与历史扣费，自动从历史结算账单计算动态 GPU 小时费率，提供每日 CU + 出图双轴趋势图、按账号/GPU 多维下钻及 Telegram Bot **P0 / P1 / P2** 分级告警；网页直配极简两道真熔断——**今日总上限（温和熔断排空）**与**余额底线（强制熔断止损）**。[CU 账本与两道熔断](docs/CU_ACCOUNTING_AND_FUSES.md)
 - **L0–L3 主动保活与跨机恢复**：默认开启零额外算力成本的 **L0 TFE 保活** 与 **L1/L2 同机链路/挂载/ComfyUI 自愈**；按需设置 `GPU_AUTO_RECOVERY_ENABLED=1` 可启用 **L3 跨机自动重建**（严格遵守原账号、原规格与 CU 熔断边界）。[主动保活与自动恢复设计](docs/specs/GPU_AUTO_RECOVERY.md)
 
+### 6. Colab LoRA 炼丹工作台与原生 Fizgig 修丹（默认隐藏进阶功能）
+
+- **数据集与多引擎批量打标（`#/train/datasets`）**：支持本地多图上传（EXIF 矫正、透明底色合成、去重与 PNG 提示词继承）、作品库同/跨号流式导入、大 ZIP 分片可恢复异步导入、标准同目录 ZIP + `dataset.toml` 导出，以及免 GPU（HF Space WD14 / LLM Vision）与 Colab 批量打标（CPU WD14 v3 / T4 Qwen3-VL / `anima-dual` 规范拼接、增量落库与乐观锁冲突解决）。
+- **三层配方轻炼丹（`#/train/runs`）**：基于锁定提交的 **`shootthesound/Fizgig`（v9.9.5）**，内置 **Anima、Krea-2 RAW、MOSS-Image Base** 共 **6 套角色/画风配方**，默认 `external_first` 并发直拉非蒸馏底模（零 Drive 配额占用，亦可一键外链绑定/缓存至 Drive）；支持 `POOL_TRAINING` 独立单槽隔离、开机向上升配与 `auto` 精度/block-swap 动态重算、8 阶段进度与 Loss 曲线/样图矩阵挑丹、两段式仅复制入库模型库并一键跳转快捷创作试用。
+- **断点续训与同机热切原生 Fizgig（`#/train/fizgig`）**：支持代际 `state/` 核验与 `--resume` 无缝续训（可零等待热复用同规格保留/空闲实例）；支持轻炼丹与原生 Fizgig WebUI（Heatmaps / Repair Studio 逐块修丹）同机双向热切、模型库 LoRA 一键「送入 Repair Studio」及 Sidecar 自动断点续传回盘；原生 Fizgig 强制仅走 Native SSH 与免密代理，单次负载增量 CU 记账并接入两道真熔断。默认在「设置 → 常规」隐藏入口，按需开启。[LoRA 炼丹工作台指南](docs/LORA_TRAINING.md)
+
 ---
 
 ## 系统架构
@@ -69,10 +75,10 @@ Docker Compose 默认由 4 个职责分离的容器协作（共享 `studio-data`
 
 | 服务 | 职责 |
 | --- | --- |
-| `api` | 提供 React 19 前端静态资源、Studio 控制面、原生 ComfyUI HTTP & WebSocket 网关、Native SSH 隧道持有者与内部中继 |
-| `worker` | 消费原生 ComfyUI 启动、图片反推、Colab CPU 传输等调度任务，管理 Colab 运行时引导与生命周期 |
+| `api` | 提供 React 19 前端静态资源、Studio 控制面、原生 ComfyUI HTTP & WebSocket 网关、原生 Fizgig HTTP/SSE 免密网关、Native SSH 隧道持有者与内部中继 |
+| `worker` | 消费原生 ComfyUI 启动、图片反推、Colab CPU 传输、数据集大 ZIP 异步解包、批量打标及 LoRA 轻炼丹 / 原生 Fizgig 调度任务，管理 Colab 运行时引导与生命周期 |
 | `model-worker` | 独立执行模型权重 16 MiB 流式校验直传 Google Drive 与完整性检查（不占 GPU、不占宿主机磁盘） |
-| `watchdog` | 定期巡检 L0 保活心跳、空闲超时、硬时限排空、CU 余额采样、两道熔断回收与 L3 自动恢复 |
+| `watchdog` | 定期巡检 L0 保活心跳、空闲超时、硬时限排空、炼丹优雅收口与大 ZIP 租约回收、CU 余额采样、两道熔断回收与 L3 自动恢复 |
 
 ---
 
@@ -202,6 +208,7 @@ uv run python scripts/offline_server.py --port 18788
 | `GPU_ACTIVE_KEEPALIVE` / `GPU_IN_VM_SELF_HEAL` / `GPU_AUTO_RECOVERY_ENABLED` | `1` / `1` / `0` | L0 活跃保活、L1/L2 同机自愈与 L3 跨机自动重建开关 |
 | `NATIVE_*` 冷启动加速开关组 | `1` | 如 `NATIVE_FAST_SCAN`、`NATIVE_USE_UV`、`NATIVE_ENV_CACHE` 等，可按项置 `0` 回退 |
 | `PROMPT_LIBRARY_PROXY_URL` / `LLM_HTTP_PROXY` / `LLM_ALLOW_PRIVATE_ENDPOINTS` | 空 / 空 / `0` | 提示词图库外部代理、LLM 外发代理与内网端点白名单控制 |
+| `LORA_TRAINING_ENABLED` / `LORA_FIZGIG_PUBLIC_URL` / `LORA_FIZGIG_LISTEN_PORT` | `1` / 空 / `0` | LoRA 炼丹服务端总开关与原生 Fizgig WebUI 独立 HTTPS 域名或本地端口（详见 [LoRA 炼丹指南](docs/LORA_TRAINING.md)） |
 
 ### 备份、恢复与版本升级
 
@@ -261,6 +268,7 @@ CI 通过 GitHub Actions 手动触发（`workflow_dispatch`），执行前后端
 | --- | --- |
 | **升级、账号与预设** | [v1 → v2 升级与数据迁移指南](docs/MIGRATION_V2.md) · [Google Colab 与 Drive 授权配置](docs/OAUTH_SETUP.md) · [凭据健康治理与换号](docs/specs/CREDENTIAL_LIFECYCLE_AND_ACCOUNT_FAILOVER.md) · [内置原生预设工作流](docs/BUILTIN_WORKFLOWS.md) |
 | **原生 ComfyUI 与模型库** | [原生 ComfyUI 部署与接入](docs/NATIVE_COMFYUI.md) · [统一模型库指南](docs/MODEL_LIBRARY.md) · [自定义节点持久化](docs/CUSTOM_NODES_PERSISTENCE.md) · [离线工作区管理](docs/specs/NATIVE_COMFYUI_WORKSPACE_MANAGER.md) · [Native SSH 连接设计](docs/specs/NATIVE_COMFYUI_CONNECTION_AND_NATIVE_SSH.md) · [原生重启设计](docs/specs/NATIVE_COMFYUI_RESTART.md) · [启动优化 V1](docs/specs/NATIVE_COMFYUI_STARTUP_OPTIMIZATION.md) · [启动优化 V2](docs/specs/NATIVE_COMFYUI_STARTUP_OPTIMIZATION_V2.md) |
+| **LoRA 炼丹工作台** | [LoRA 炼丹工作台指南](docs/LORA_TRAINING.md) · [LoRA 炼丹工作台技术设计](docs/specs/LORA_TRAINING_STUDIO.md) · [分阶段实施与验收追踪](docs/specs/LORA_TRAINING_STUDIO_PROGRESS.md) |
 | **提示词、反推与 LLM** | [内置 LLM 提示词助手设计](docs/specs/BUILTIN_LLM_PROMPT_ASSISTANT.md) · [图片提示词反推设计](docs/specs/IMAGE_PROMPT_REVERSE.md) · [图片反推体验增强](docs/specs/IMAGE_REVERSE_UX_ENHANCEMENT.md) |
 | **算力、账本与容灾** | [权威 CU 账本与两道熔断](docs/CU_ACCOUNTING_AND_FUSES.md) · [Google Drive 存储治理设计](docs/specs/GOOGLE_DRIVE_STORAGE_GOVERNANCE.md) · [主动保活与 L0–L3 自动恢复](docs/specs/GPU_AUTO_RECOVERY.md) · [Colab 运行时执行协议](docs/RUNTIME_PROTOCOL.md) |
 | **API 与 Agent** | [Studio HTTP API 调用文档](docs/API调用文档.md) · [Agent CLI 指南 (`ccs`)](docs/AGENT_CLI.md) · [Agent MCP 指南 (`ccs-mcp`)](docs/AGENT_MCP.md) · [独立客户端包 (`colab-studio-client`)](packages/studio-client/README.md) |
@@ -272,4 +280,5 @@ CI 通过 GitHub Actions 手动触发（`workflow_dispatch`），执行前后端
 
 - 本项目基于 [TizenryA/colab-gpu-studio](https://github.com/TizenryA/colab-gpu-studio) 持续演进，沿用 [GNU AGPL-3.0](LICENSE) 许可证。
 - 原生 ComfyUI 网关代理与隧道机制参考了 [FireTable/comfy-colab-kit](https://github.com/FireTable/comfy-colab-kit)，其 MIT 许可声明保留于 [docs/licenses/comfy-colab-kit.txt](docs/licenses/comfy-colab-kit.txt)。
-- ComfyUI、ComfyUI-Manager、第三方自定义节点与各模型权重均受其各自独立许可证约束，本仓库不内置第三方模型权重。
+- LoRA 炼丹与原生修丹工作台集成锁定提交的 [shootthesound/Fizgig](https://github.com/shootthesound/Fizgig)（Apache-2.0 许可）。
+- ComfyUI、ComfyUI-Manager、Fizgig、第三方自定义节点与各模型权重均受其各自独立许可证约束，本仓库不内置第三方模型权重。

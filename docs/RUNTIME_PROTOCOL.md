@@ -1,6 +1,6 @@
 # Colab 运行时执行与控制协议
 
-本文档说明 Colab GPU Studio 控制面（`api` / `worker` / `watchdog`）如何通过 Google Colab 官方执行通道安全引导、监控并回收远端 Colab 运行时（覆盖 **原生 ComfyUI**、**自部署图片反推** 与 **Colab CPU 模型云端传输** 三类作业）。
+本文档说明 Colab GPU Studio 控制面（`api` / `worker` / `watchdog`）如何通过 Google Colab 官方执行通道安全引导、监控并回收远端 Colab 运行时（覆盖 **原生 ComfyUI**、**自部署图片反推**、**Colab CPU 模型云端传输**、**数据集批量打标** 与 **LoRA 轻炼丹 / 原生 Fizgig** 五类受控作业）。
 
 ---
 
@@ -17,19 +17,21 @@
 
 调度器在向远端 Colab 运行时下发执行前，先在本地数据库持久化租约（`lease`）、UUID4 `runtime_id` 与固定 `execution_id`：
 
-1. **受控引导载体**：仅下发仓库内审定的 Python 模块（`runtime_worker.py` 以及对应子模块 `native_runtime.py`、`node_persistence.py`、`reverse_worker.py`、`model_transfer_worker.py`）与不可变任务快照（Base64 JSON），**绝不执行调用方传入的任意代码或 Shell**；
+1. **受控引导载体**：仅下发仓库内审定的 Python 模块（`runtime_worker.py` 以及对应子模块 `native_runtime.py`、`node_persistence.py`、`reverse_worker.py`、`model_transfer_worker.py`、`caption_batch_worker.py`、`train_worker.py`）与不可变任务快照（Base64 JSON），**绝不执行调用方传入的任意代码或 Shell**；
 2. **独占锁防重入**：远端创建 `/content/ai-studio/<execution-id>/`，以原子 `O_CREAT | O_EXCL` 写锁、落盘 `payload.json` 与 `marker.json`，通过 `Popen([sys.executable, worker, payload], shell=False)` 异步拉起子进程；
 3. **幂等恢复**：若网络抖动导致控制面未收到初始响应，调度器凭数据库内已持久化的 `execution_id` 发起只读探针（`poll`）检查 `status.json` / `meta.json`，不会重复启动第二个工作进程。
 
 ---
 
-## 3. 三类受控远端作业
+## 3. 五类受控远端作业
 
 | 作业类型 | 远端入口模块 | 职责说明 |
 | --- | --- | --- |
 | **原生 ComfyUI（`native_comfy`）** | `native_runtime.py` + `node_persistence.py` | 挂载 Google Drive（rclone VFS）、恢复校验后的自定义节点归档与 `env-cache`、启动锁定 commit 的官方 ComfyUI（`--listen 127.0.0.1 --port 8188 --enable-manager`）、运行本地 SSD 模型预热（支持 6 路并发 Range 206）与 L1/L2 同机自愈看门狗 |
 | **自部署图片反推（`image_reverse`）** | `reverse_worker.py` | 在 Colab CPU/GPU（或借用空闲原生实例）上运行 WD14 v3 / JoyCaption Beta One / Qwen-VL，返回标签/自然语言结果并销毁原图 |
 | **Colab CPU 模型云端传输（`model_transfer_colab`）** | `model_transfer_worker.py` | 使用无 GPU 的 Colab CPU 实例高速下载 HF/Civitai/HTTPS 权重、计算 SHA-256 并分块直写 Google Drive 模型库 |
+| **数据集批量打标（`dataset_caption`）** | `caption_batch_worker.py` | 在独立 Colab CPU/T4（或借用空闲原生实例，严禁复用 `POOL_TRAINING`）上常驻运行 WD14 ONNX / `llama-server` / `anima-dual`，通过可重放 `pending_results.jsonl` + `acked_seq` 逐批落库，严格确认末批入库、子进程退出且临时图清空后释放或归还实例 |
+| **LoRA 轻炼丹 / 原生 Fizgig（`lora_train` / `fizgig_native`）** | `train_worker.py` | 运行在独占的 `POOL_TRAINING` 槽位：以锁定 40 位 SHA 的 `shootthesound/Fizgig` + `uv` 装机、SSD 余量预检与单文件并发 Range 底模预热，支持 Headless CLI 分步预缓存/训练/`.pause_requested` 早停/`--resume` 续训与原生 WebUI（`127.0.0.1:8081`）双形态同机热复用（切换前经 `active_child.pid` 清理前序进程组释放显存），并由 `OutputSyncSidecar` 通过控制面按需签发的 Google Drive Resumable Upload URL（支持断点偏移探测）将 Checkpoint、样图与代际 `state/` 增量回传 Drive（详见 [LoRA 炼丹工作台指南](LORA_TRAINING.md)） |
 
 ---
 
@@ -43,6 +45,6 @@
 
 ## 5. 安全边界与生命周期清理
 
-- **最小凭据暴露**：运行时仅接收短期访问令牌；所有日志脱敏处理，不记录 OAuth 令牌、模型来源 API Key 或隧道密钥。
-- **回环绑定**：Colab 实例上的 ComfyUI（`8188`）与 rclone RC 仅监听 `127.0.0.1`，所有外部流量必须经过 Studio 控制面鉴权与 Native SSH / Cloudflare Access 加密隧道。
-- **权威清理**：`Scheduler` 与 `watchdog` 是租约、熔断与远端 runtime 销毁的唯一权威；远端原生守护进程亦内置 20 分钟失联保护，在连续确认队列与 Drive 同步均空闲后尝试自行释放（`google.colab.runtime.unassign()`），防止控制面极端宕机时长期空耗 CU。
+- **最小凭据暴露**：运行时仅接收短期访问令牌；所有日志脱敏处理，不记录 OAuth 令牌、模型来源 API Key 或隧道密钥。原生 Fizgig 启动 `fizgig.py --web` 前还会彻底清除实例内的 Drive Access Token，仅由外部 `OutputSyncSidecar` 使用白名单 Resumable Session URL 回传产物。
+- **回环绑定**：Colab 实例上的 ComfyUI（`8188`）、rclone RC 与原生 Fizgig WebUI（`8081`）均仅监听 `127.0.0.1`，所有外部流量必须经过 Studio 控制面鉴权与加密隧道（原生 ComfyUI 支持 Native SSH / Cloudflare Access；原生 Fizgig 强制仅走 Native SSH 并由 `fizgig_proxy` 执行一次性 handoff JTI 防重放与 `Cookie: fizgig_session` 服务端免密注入）。
+- **权威清理**：`Scheduler` 与 `watchdog` 是租约、熔断与远端 runtime 销毁的唯一权威；远端原生 ComfyUI 与炼丹守护进程亦内置 20 分钟失联保护，在确认空闲或完成安全收口后尝试自行释放（`google.colab.runtime.unassign()`），防止控制面极端宕机时长期空耗 CU。

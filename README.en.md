@@ -43,6 +43,11 @@ Fresh deployments keep real GPUs disabled by default (`GPU_REAL_ENABLED=0`). Aft
 - **Authoritative CU Ledger, Untracked Runtime Reconciliation & Two Real Fuses**: Tracks real Google account balance deltas by local calendar day (`STUDIO_TIMEZONE`), reconciles untracked external/orphan Colab runtimes (read-only alerts under the unified `Monitor` tab), computes dynamic hourly GPU rates from settled sessions, renders dual-axis daily CU + output charts, sends P0/P1/P2 Telegram alerts, and enforces two real fuses configured in the UI: **Daily CU Soft Cap** (drains gracefully) and **Account Balance Hard Floor** (immediate stop-loss) ([CU Accounting & Fuses](docs/CU_ACCOUNTING_AND_FUSES.md)).
 - **L0–L3 Keepalive & Recovery**: Default-on **L0** TFE keepalive and **L1/L2** in-VM tunnel/mount/ComfyUI self-heal, plus opt-in **L3** cross-VM auto-recovery (`GPU_AUTO_RECOVERY_ENABLED=1`) within strict account, spec, and fuse boundaries ([Auto-Recovery Spec](docs/specs/GPU_AUTO_RECOVERY.md)).
 
+### 6. Colab LoRA Training Studio & Native Fizgig Workbench (Opt-in UI)
+- **Datasets & Multi-Engine Batch Captioning (`#/train/datasets`)**: Local multi-image upload (EXIF orientation, RGBA background compositing, SHA-256 deduplication, PNG prompt inheritance), same/cross-account gallery streaming import, resumable chunked ZIP import & standard ZIP + `dataset.toml` export, plus GPU-free (HF Space WD14 / LLM Vision) and Colab batch captioning (CPU WD14 v3, T4 Qwen3-VL, `anima-dual`) with incremental `acked_seq` persistence and optimistic-lock conflict resolution.
+- **3-Layer Recipe Light Training (`#/train/runs`)**: Powered by pinned **`shootthesound/Fizgig` (`v9.9.5`)** with **6 recipes across Anima, Krea-2 RAW, and MOSS-Image Base**, `external_first` concurrent Range downloads (zero Drive quota, with optional one-click Drive binding), isolated single-slot `POOL_TRAINING`, upward-only allocation retry with dynamic `auto` precision/block-swap recalculation, live Loss/sample matrix picking, and two-phase copy-only promotion to the Unified Model Library.
+- **Resumable Checkpoints & Same-VM Native Fizgig Hot-Switch (`#/train/fizgig`)**: Generational `state/` verification and zero-wait warm-reuse `--resume`, bidirectional same-VM hot-switching between Headless CLI and Native Fizgig WebUI (Heatmaps / Repair Studio over Native SSH only), one-click "Send to Repair Studio" from Model Library LoRAs, and automatic resumable Drive sync via `OutputSyncSidecar`. Hidden by default under **Settings → General** ([LoRA Training Guide](docs/LORA_TRAINING.md)).
+
 ---
 
 ## Architecture
@@ -145,6 +150,7 @@ Run end-to-end local Playwright browser verification with `uv run python scripts
 
 - **Setup & Migration**: [v1 → v2 Migration](docs/MIGRATION_V2.md) · [OAuth & Drive Setup](docs/OAUTH_SETUP.md) · [Built-in Native Presets](docs/BUILTIN_WORKFLOWS.md)
 - **Native ComfyUI & Models**: [Native ComfyUI Guide](docs/NATIVE_COMFYUI.md) · [Unified Model Library](docs/MODEL_LIBRARY.md) · [Custom Nodes Persistence](docs/CUSTOM_NODES_PERSISTENCE.md) · [Runtime Protocol](docs/RUNTIME_PROTOCOL.md)
+- **LoRA Training Studio**: [LoRA Training Guide](docs/LORA_TRAINING.md) · [LoRA Training Spec](docs/specs/LORA_TRAINING_STUDIO.md) · [Implementation & Verification Tracker](docs/specs/LORA_TRAINING_STUDIO_PROGRESS.md)
 - **Compute & Billing**: [CU Ledger & Fuses](docs/CU_ACCOUNTING_AND_FUSES.md) · [Auto-Recovery Spec](docs/specs/GPU_AUTO_RECOVERY.md) · [Credential Failover Spec](docs/specs/CREDENTIAL_LIFECYCLE_AND_ACCOUNT_FAILOVER.md)
 - **APIs & Agents**: [Studio HTTP API](docs/API调用文档.md) · [Agent CLI (`ccs`)](docs/AGENT_CLI.md) · [Agent MCP (`ccs-mcp`)](docs/AGENT_MCP.md) · [`colab-studio-client`](packages/studio-client/README.md)
 - **Security, Releases & Archive**: [Security Policy](SECURITY.md) · [Release Checklist](docs/GITHUB_RELEASE.md) · [Archived v1 Design Docs & Release Notes](docs/archive/README.md)
@@ -155,4 +161,5 @@ Run end-to-end local Playwright browser verification with `uv run python scripts
 
 - Evolved from [TizenryA/colab-gpu-studio](https://github.com/TizenryA/colab-gpu-studio) under the [GNU AGPL-3.0](LICENSE) license.
 - Native ComfyUI proxy and tunnel design references [FireTable/comfy-colab-kit](https://github.com/FireTable/comfy-colab-kit) (MIT notice preserved in [docs/licenses/comfy-colab-kit.txt](docs/licenses/comfy-colab-kit.txt)).
-- ComfyUI, ComfyUI-Manager, third-party custom nodes, and model weights remain subject to their own licenses. No model weights are bundled in this repository.
+- LoRA Training Studio integrates a pinned commit of [shootthesound/Fizgig](https://github.com/shootthesound/Fizgig) (Apache-2.0).
+- ComfyUI, ComfyUI-Manager, Fizgig, third-party custom nodes, and model weights remain subject to their own licenses. No model weights are bundled in this repository.

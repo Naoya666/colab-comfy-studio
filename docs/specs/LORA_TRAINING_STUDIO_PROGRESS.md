@@ -2,8 +2,8 @@
 
 > **对应技术设计定稿**：[LORA_TRAINING_STUDIO.md](./LORA_TRAINING_STUDIO.md)（v3.2）  
 > **起始代码基线**：`main @ 4da43ce`（Alembic 基线 `0016_drive_storage_governance`）  
-> **当前 Alembic 进度**：`0018_lora_training_runs`（步骤 1.1–1.3、阶段 2 前置 PoC 与阶段 2 步骤 2.1–2.3 已全部完成）  
-> **最后更新**：2026-12-10
+> **当前 Alembic 进度**：`0018_lora_training_runs`（阶段 0、阶段 1 步骤 1.1–1.3、阶段 2 前置 PoC、阶段 2 步骤 2.1–2.3 与阶段 3 批次 3.1–3.3 已全部完成）  
+> **最后更新**：2026-12-11
 
 ---
 
@@ -32,7 +32,7 @@
 | **步骤 2.1（P2-A）** | `0018` 迁移、`POOL_TRAINING` 单实例槽位与进程互斥、开机接入全局抢卡（`allocation_retry` 仅向上升配）、实例中心统一续期权威源反转、单次负载 CU 增量切段、`cu_guard` 温和/强制熔断、L0 保活、P1 通知 | `0018` | **已完成** | 通过 | 已随 2.3 真机联调通过 | 2026-12-10 |
 | **步骤 2.2（P2-B）** | `FizgigBackend`、`train_worker.py`（双模式 + 双通道凭据分离 + Output Sync Sidecar + L1/L2 守护）、Native SSH 通用隧道改造、`fizgig_proxy.py`、两段式仅复制入库与独立清理 | `0018` | **已完成** | 通过 | 已随 2.3 真机联调通过 | 2026-12-10 |
 | **步骤 2.3（P2-C）** | 前端炼丹状态条、轻炼丹三层表单与运行/挑丹详情、原生 Fizgig 控制台、实例中心/顶栏/创作页联动、离线 Mock 故障注入全量回归与真实 Colab 双路径验收 | `0018` | **已完成** | 通过 | **通过**：`bero`（`s妈妈的ultra` + `T4`）路径 A & 路径 B 全链路通过并零实例残留 | 2026-12-10 |
-| **阶段 3（P3）** | Krea-2 RAW & MOSS-Image Base 4 套配方、原生一键底模预设、跨架构续训与 Repair Studio 闭环打磨、文档更新与全仓回归 | `0018` | **进行中（3.1 & 3.2 已完成）** | 3.1/3.2 通过 | **通过（3.2）**：`bero`（`s妈妈的ultra` + `L4`）Krea-2 RAW、MOSS-Image Base、原生 Fizgig & Repair Studio 及同机热复用 `--resume` 全通并零残留 | 2026-12-10 |
+| **阶段 3（P3）** | Krea-2 RAW & MOSS-Image Base 4 套配方、原生一键底模预设、跨架构续训与 Repair Studio 闭环打磨、文档更新与全仓回归 | `0018` | **已完成** | 通过（全仓 5 项回归全绿） | **通过（3.2）**：`bero`（`s妈妈的ultra` + `L4`）Krea-2 RAW、MOSS-Image Base、原生 Fizgig & Repair Studio 及同机热复用 `--resume` 全通并零残留 | 2026-12-11 |
 
 ---
 
@@ -224,12 +224,12 @@
 
 ---
 
-### 阶段 3：Krea-2 & MOSS-Image 配方扩展 + 修丹闭环打磨 + 文档与全仓回归 — 🔄 进行中（批次 3.1 & 3.2 已完成）
+### 阶段 3：Krea-2 & MOSS-Image 配方扩展 + 修丹闭环打磨 + 文档与全仓回归 — ✅ 已完成
 
 #### 实施项
 - [x] **（批次 3.1）** 核对冻结 `shootthesound/Fizgig @ f5fec2bbfdb226c921944696fe3f3b6a05468a1c`（`v9.9.5`）源码契约，`FizgigBackend` & `train_recipes.py` 接入 Krea-2 RAW（`Comfy-Org/Krea-2` `krea2_raw_bf16.safetensors` + L4 `auto` INT8 / 实测调优 8 块 block-swap + `--speed_lora` `krea2_turbo_lora_rank_64_bf16.safetensors` 预览）与 MOSS-Image Base（`moss_image_base_bf16.safetensors` + `qwen3.5_9b_int8_convrot.safetensors` 禁用不兼容 `w4a8_gptq` + 显式 `--family moss_image` + `--family_option lownoise_pct=11:7:40:8:3`）4 套配方、`POST /api/gpu/train/presets/{arch}/bind-models` 原生一键底模预设及 `train_worker` 大文件 HEAD 探测并发 range 下载/可选组件容错
 - [x] **（批次 3.1）** 打磨 Krea-2 / MOSS-Image `--resume` 断点续训体验（按架构显存门槛屏蔽 T4、补齐账号/保留时长/追加 Epoch 提示、支持 `retained_idle`/空闲 `fizgig_native` 零等待同机热复用续训）及「挑丹卡片 / 模型库 LoRA（`ModelDetailDrawer` + 行菜单） → 一键送入原生 Fizgig Repair Studio（自动匹配架构底模预设与 ≥24G 显卡）」快捷链路
-- [ ] **（批次 3.3）** 编写 `docs/LORA_TRAINING.md`，更新 `README.md` 与 `docs/RUNTIME_PROTOCOL.md` 索引
+- [x] **（批次 3.3）** 编写用户与运维指南 `docs/LORA_TRAINING.md`（纳入 `T4`/`L4` 真机实测数据、6 套配方与防呆护栏、Native SSH/Nginx 反代、断点续训/热复用与环境变量速查），并同步更新 `README.md`、`README.en.md` 与 `docs/RUNTIME_PROTOCOL.md`（扩展至 5 类受控远端作业）
 
 #### 验收门禁
 - [x] **（批次 3.1 离线回归）**：`uv run ruff check api packages/studio-client/src tests`、`uv run pytest -q tests/test_lora_training_phase3.py ...`（155 passed）、`npm --prefix web run test:contract`、前端 Stage 1–3 单测（16/16 passed）及 `npm --prefix web run build`（`TrainStudioPage` 132.63 kB）全部通过
@@ -237,12 +237,12 @@
   - [x] **Krea-2 RAW 轻炼丹与 `--speed_lora` 8-step Turbo 预览**：`Comfy-Org/Krea-2` 官方 4 文件（~31.8 GiB）经 HEAD 探测并发 range 下载（SSD 余量 `235.6 → 199.5 GiB`）；实测 `auto → int8 + block_swap=8`（较初始 `block_swap=16` `42.4 s/step` 提速 ~3.4× 至 `~12.26 s/step`），峰值显存 **`14.92–14.94 GiB / 24 GiB`**（1024px Turbo 采样期剩余 `10.59 GiB`），Checkpoint / Epoch 状态核验 / 512px WebP 缩略图与断点续传上传零 `Broken pipe` 全通；同机热切原生 Fizgig（`46.7s`–`59.5s`）验证未认证 `401`、一次性 handoff JTI 防重放 `401`、`schema_logged_in=true` 及 `/api/prefs` 全通
   - [x] **MOSS-Image Base 轻炼丹 + 同机热切 Native Fizgig & Repair Studio + 挂起 8081 热复用 `--resume` + 自动释放**：`moss-character`（`--family moss_image`、`qwen3.5_9b_int8_convrot` 9B TE SHA-256 核验与特征预缓存、`--family_option lownoise_pct=11:7:40:8:3`、`int8 + block_swap=8`）2 Epochs 实测全通（`4 checkpoints`、`verified_state_epoch=2`、`sample_thumb_ok=true`，采样期显存占用仅 `4.78 GB / 24 GB`、余量 `16.96 GB`）；同机热复用拉起 Native Fizgig（`87.5s`），经真实 Native SSH + `FizgigGateway` 首连通过（`unauth 401` / `handoff 303` / `replay 401` / `schema_logged_in=true` / `/api/prefs["models"]` 三件套路径完整回填），并完成 MOSS Repair Studio 加载（**42 primary blocks，10.6s 就绪**）与渲染预览（`studio_render_http=200`、`86.1s`、`studio_shown=1`）；随后直接从运行中 Native Fizgig 同机热复用发起 `--resume`（自动终止 `fizgig.py --web` 及 Repair Studio 子进程释放显存、无冲突收口被接管的 WebUI 作业），精准续训至 `verified_state_epoch=2` 并由 `save` 策略自动释放实例（确认 DB 剩余训练实例 `0`、Colab 实盘运行清单 `0`、全部临时 Drive 目录与 `bero:/tmp/stage32_e2e` 均已清空）
   - [x] **3.2 实机加固回写（6 项）**：① Krea-2 L4 默认 `block_swap` 由 `16` 校准为 `8` 并更新步速预估；② `OutputSyncSidecar._upload_file_to_session` 补齐 `_probe_resumable_offset`（`Content-Range: bytes */total`）与 `URLError`/`BrokenPipeError` 断线续传恢复；③ `TrainRunService.resume_run` 支持同规格 `retained_idle` / 空闲 `fizgig_native` 零等待热复用；④ `fizgig_proxy._resolve_upstream` 将 Native SSH 首连等待延长至 `15s`；⑤ `train_worker.py` + `train_vm.py` 记录 `active_child.pid` 并在热复用启动时终止前序 WebUI/Repair Studio 子进程组释放显存与 8081 端口；⑥ `scheduler.py` + `scheduler_train.py` 补齐 `start_training` `MCPTransient` 3 次重试、终态 `_set_state` 同步失败收敛至 `train_runs`/`fizgig_sessions`（不阻断 `allocation_retry`），以及被后续热复用作业接管后的旧 `fizgig_native` 作业无冲突收口（不误报 `InstanceConflict` 且不误删共享租约）；全部补齐离线单测（`tests/test_lora_training_phase3.py` 8/8 通过）
-- [ ] **（批次 3.3）全仓最终回归全绿**：
-  - [ ] `uv run ruff check api packages/studio-client/src tests`
-  - [ ] `uv run pytest -q`
-  - [ ] `npm --prefix web run test:contract`
-  - [ ] `(cd web && node --test tests/*.test.mjs)`
-  - [ ] `npm --prefix web run build`
+- [x] **（批次 3.3）全仓最终回归全绿**（2026-12-11，顺带修正 `web/tests/drive-storage-governance.test.mjs` 2 处因前序 Drive 治理 UI 重设计陈旧的按钮文案正则）：
+  - [x] `uv run ruff check api packages/studio-client/src tests` → **All checks passed!**
+  - [x] `uv run pytest -q` → **1472 passed, 3 subtests passed**
+  - [x] `npm --prefix web run test:contract` → **全部契约检查通过**
+  - [x] `(cd web && node --test tests/*.test.mjs)` → **287/287 passed**
+  - [x] `npm --prefix web run build` → **`tsc -b && vite build` 通过**（`TrainStudioPage` 独立分包 `132.63 kB`）
 
 ---
 
@@ -259,3 +259,4 @@
 | 2026-12-10 | 步骤 2.3（P2-C） | 本地离线测试环境 + `bero` 真机 Colab（`s妈妈的ultra` / `T4`，隔离 DB 快照） | 完成阶段 2 全套前端 UI（常驻 `TrainingStatusStrip`、三层轻炼丹表单与运行/挑丹详情 `TrainRunsPanel`、原生 Fizgig 控制台 `FizgigWorkbench`、`InstanceCenter`/`GpuStatusPopover`/`JobsPage`/`NativeCreatePage` 跨页联动）与 6 大类离线故障注入回归（`tests/test_lora_training_fault_injection.py`）；在 `bero` 真实 Colab 联调中定位并加固了 5 项真实环境问题（Fizgig `cache.py`/`train.py` 真实 CLI 契约对齐、两段式 `uv` 安装与非阻塞 stdout/History 桥接、Google Drive `appProperties` 124 字节上限改用 40 字节 SHA 摘要、`pending_upload_grants` 持久化防 `MCPTransient` 丢凭证、`native_admission` 尊重热复用/显式账号绑定与 30m 强制刷新 Drive Token）；路径 A（Headless `571.9s` / Loss & 采样缩略图 / 同机热切原生 Fizgig / 代理鉴权 & JTI 防重放 / Heatmaps `200` / Repair Studio 28 块加载与 `block_0=0.85` 保存 / Sidecar `17s` 同步 / 一键入库 91.85 MB 840-tensor LoRA）与路径 B（运行中硬上限续期 `+15.3m` / 主动 `save_and_stop` Epoch 2 落盘 / Drive `--resume` Epoch 2→3 续训 / `save` 自动释放剩余 `0` 实例）全部一次跑通并清空临时数据；最终 `ruff`、923 项后端 pytest、前端契约/33 项相关单测与 `tsc -b && vite build` 全绿通过。 |
 | 2026-12-10 | 阶段 3 批次 3.1（配方扩展、一键预设与修丹快捷链路） | 本地离线测试环境 | 对照冻结 Fizgig `f5fec2bbfdb2`（`v9.9.5`）修正 Krea-2 RAW（`krea2_raw_bf16.safetensors` + `krea2_turbo_lora_rank_64_bf16.safetensors`）与 MOSS-Image Base（`moss_image_base_bf16.safetensors` + `qwen3.5_9b_int8_convrot.safetensors` + `flux2-vae_small.safetensors`）官方源并开放全部 6 套配方；`FizgigBackend` 补齐 `--speed_lora`、`--family_option lownoise_pct=11:7:40:8:3`、`--trigger_word`、`nf4` 禁配 `blocks_to_swap`、`INCOMPATIBLE_TEXT_ENCODER` 拦截与 `prefs.json` 预览键；新增 `POST /api/gpu/train/presets/{arch}/bind-models` 一键外链/入 Drive 预设、`train_worker` 大文件 HEAD range 并发下载与可选组件容错；前端打磨轻炼丹/原生 Fizgig 一键底模预设、Krea-2/MOSS 续训显存门槛过滤与 `ModelLibraryPage`/`ModelDetailDrawer` → Repair Studio 跨页直达；`ruff`、151 项后端回归（含 4 项新增 P3 专项测试）、前端契约/16 项 Stage 1–3 单测与 `tsc -b && vite build` 全绿通过。 |
 | 2026-12-10 | 阶段 3 批次 3.2（`bero` 真机 L4 实测与生产加固） | `bero` 真机 Colab（`s妈妈的ultra` / `L4`，隔离 DB 快照）+ 本地离线回归 | 在真实 Colab `L4`（24 GiB）上完成 Krea-2 RAW（`auto → int8 + block_swap=8`，`~12.26 s/step`，峰值 `14.92–14.94 GiB`，8-step Turbo 采样 + 断点续传零 `Broken pipe` + 同机热切 Native Fizgig 46.7s）与 MOSS-Image Base（`moss-character`、`--family moss_image`、9B `qwen3.5_9b_int8_convrot` SHA-256 与特征预缓存、`lownoise_pct=11:7:40:8:3`、2 Epochs 4 checkpoints、`ver_ep=2`、采样显存仅 `4.78 GB` / 余量 `16.96 GB`）全链路验收；同机热复用 Native Fizgig（`87.5s`）经真实 Native SSH + `FizgigGateway` 完成 MOSS Repair Studio（42 blocks、`10.6s` 加载、`86.1s` 渲染 `studio_shown=1`）并直接挂起 8081 同机热复用 `--resume` 精准续训至 `ver_ep=2` 后由 `save` 自动释放（DB 训练实例 `0`、Colab 实盘清单 `0`、Drive 与 `bero:/tmp/stage32_e2e` 均清空）；实机中定位并回写 6 项生产加固（Krea-2 L4 `block_swap=8` 校准、Resumable Upload 偏移探测重传、`resume_run` 零等待热复用、`fizgig_proxy` 15s SSH 首连等待、`active_child.pid` 跨代子进程显存释放、`scheduler` 终态失败同步/`start_training` `MCPTransient` 重试/热复用接管无冲突收口），新增 4 项专项单测（`test_lora_training_phase3.py` 8/8 通过）并通过 155 项 LoRA 炼丹与模型库回归。 |
+| 2026-12-11 | 阶段 3 批次 3.3（文档交付、索引更新与全仓最终回归） | 本地全仓离线回归环境 | 编写用户与运维指南 `docs/LORA_TRAINING.md`（覆盖启用入口、Native SSH 与 Nginx SSE 反代、数据集与批量打标、6 套配方与非蒸馏底模护栏、`T4`/`L4` 实测性能与单 Epoch 步数建议、断点续训/同机热复用/Repair Studio、CU 控费与存储治理及环境变量速查）；同步更新 `README.md`、`README.en.md`、`docs/RUNTIME_PROTOCOL.md`（扩展至 5 类受控远端作业）及本文档；顺带修复 `web/tests/drive-storage-governance.test.mjs` 2 处因前序 UI 重设计陈旧的按钮文案断言；最终全仓 5 项回归全绿：`ruff` 通过、全量 `pytest` `1472 passed, 3 subtests passed`、`test:contract` 通过、全量前端单测 `287/287 passed`、`tsc -b && vite build` 通过（`TrainStudioPage` `132.63 kB`）。 |
