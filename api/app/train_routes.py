@@ -735,8 +735,31 @@ class FizgigSessionCloseBody(BaseModel):
 @router.get("/slot")
 def get_training_slot(request: Request, user=Depends(current_user), st=Depends(get_store)):
     _require_lora_training_enabled()
-    slot = InstanceService(Repository(st)).training_slot_status(user["id"])
-    return ok(slot, request)
+    repo = Repository(st)
+    slot = InstanceService(repo).training_slot_status(user["id"])
+    from .gpu import ccu
+    from .gpu.train_repository import ACTIVE_TRAIN_RUN_STATES, TrainRepository
+
+    train_repo = TrainRepository(st)
+    runs = train_repo.list_train_runs(user["id"], limit=20)
+    active_run = next((r for r in runs if r.get("state") in ACTIVE_TRAIN_RUN_STATES), None)
+    active_session = FizgigSessionService(st, user["id"]).get_active_session()
+    inst = slot.get("active_instance")
+    live_cu_spent = 0.0
+    if isinstance(inst, dict) and inst.get("id"):
+        try:
+            cu_info = ccu.instance_allocated_cu(repo, user["id"], inst["id"])
+            live_cu_spent = round(float(cu_info.get("total_cu") or 0.0), 4)
+        except Exception:
+            live_cu_spent = 0.0
+    enriched = {
+        **slot,
+        "active_run": active_run,
+        "active_session": active_session,
+        "live_cu_spent": live_cu_spent,
+        "fizgig_native_enabled": bool(settings.lora_fizgig_native_enabled),
+    }
+    return ok(enriched, request)
 
 
 @router.get("/recipes")

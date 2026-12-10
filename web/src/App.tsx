@@ -116,6 +116,7 @@ export default function App() {
   const [assetsSubTab, setAssetsSubTab] = useState<AssetsSubTab>(initialRoute.assetsSubTab);
   const [trainSubTab, setTrainSubTab] = useState<TrainSubTab>(initialRoute.trainSubTab || 'datasets');
   const [trainDatasetId, setTrainDatasetId] = useState<string>(initialRoute.trainDatasetId || '');
+  const [trainRunId, setTrainRunId] = useState<string>(initialRoute.trainRunId || '');
   const [showTrainTab, setShowTrainTab] = useState<boolean>(() => loadShowTrainTab());
   const [computeSubTab, setComputeSubTab] = useState<ComputeSubTab>(initialRoute.computeSubTab);
   const [settingsSection, setSettingsSection] = useState<SettingsSection>(initialRoute.settingsSection);
@@ -303,7 +304,7 @@ export default function App() {
     const nextHash = formatHashRoute({
       tab,
       assetsSubTab,
-      ...(tab === '炼丹' ? { trainSubTab, trainDatasetId } : {}),
+      ...(tab === '炼丹' ? { trainSubTab, trainDatasetId, trainRunId } : {}),
       computeSubTab,
       settingsSection,
       ...(tab === '设置' && settingsSection === 'storage' ? { storageTab, storageFocus } : {}),
@@ -316,7 +317,7 @@ export default function App() {
     if (window.location.hash !== nextHash) {
       window.history.pushState(null, '', nextHash);
     }
-  }, [tab, assetsSubTab, trainSubTab, trainDatasetId, computeSubTab, settingsSection, storageTab, storageFocus, detailId, activeGalleryAssetId, galleryPage, isTurningGalleryPage]);
+  }, [tab, assetsSubTab, trainSubTab, trainDatasetId, trainRunId, computeSubTab, settingsSection, storageTab, storageFocus, detailId, activeGalleryAssetId, galleryPage, isTurningGalleryPage]);
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
@@ -327,6 +328,7 @@ export default function App() {
       setAssetsSubTab(parsed.assetsSubTab);
       if (parsed.trainSubTab) setTrainSubTab(parsed.trainSubTab);
       setTrainDatasetId(parsed.trainDatasetId || '');
+      setTrainRunId(parsed.trainRunId || '');
       setComputeSubTab(parsed.computeSubTab);
       setSettingsSection(parsed.settingsSection);
       setStorageTab(parsed.storageTab || 'drive');
@@ -719,6 +721,9 @@ export default function App() {
       navigate('监控');
     } else if (actionTarget.kind === 'native') {
       navigate('原生 ComfyUI');
+    } else if (actionTarget.kind === 'train') {
+      if (actionTarget.subTab) setTrainSubTab(actionTarget.subTab);
+      navigate('炼丹');
     } else if (actionTarget.kind === 'jobs') {
       setComputeSubTab('tasks');
       navigate('监控');
@@ -1047,7 +1052,17 @@ export default function App() {
               onSubTabChange={setTrainSubTab}
               datasetId={trainDatasetId}
               onDatasetIdChange={setTrainDatasetId}
+              runId={trainRunId}
+              onRunIdChange={setTrainRunId}
+              accounts={accounts}
+              balances={usage?.accounts}
               onOpenGallery={() => navigate('作品')}
+              onOpenInstanceCenter={() => { setComputeSubTab('instances'); navigate('监控'); }}
+              onTryLoraInCreate={(modelName) => {
+                navigate('创作');
+                pushToast(`已跳转创作页，可在 LoRA 参数中选用已入库的「${modelName}」`, 'success');
+              }}
+              onRefreshInstances={() => resourceRefresh.current?.()}
               onToast={pushToast}
             />
           )}

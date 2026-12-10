@@ -73,6 +73,7 @@ export interface RouteState {
   assetsSubTab: AssetsSubTab;
   trainSubTab?: TrainSubTab;
   trainDatasetId?: string;
+  trainRunId?: string;
   computeSubTab: ComputeSubTab;
   settingsSection: SettingsSection;
   storageTab?: StorageTab;
@@ -178,6 +179,7 @@ export function parseHashRoute(hash: string): RouteState {
 
   let trainSubTab: TrainSubTab = 'datasets';
   let trainDatasetId = '';
+  let trainRunId = '';
   if (tab === '炼丹') {
     const candidate = sub || params.get('sub') || '';
     if (isTrainSubTab(candidate)) {
@@ -185,12 +187,15 @@ export function parseHashRoute(hash: string): RouteState {
     }
     if (trainSubTab === 'datasets') {
       trainDatasetId = params.get('dataset') || '';
+    } else if (trainSubTab === 'runs') {
+      trainRunId = params.get('run') || '';
     }
   }
   const parsed: RouteState = { tab, assetsSubTab, computeSubTab, settingsSection, jobId, assetId, galleryPage };
   if (tab === '炼丹') {
     parsed.trainSubTab = trainSubTab;
     if (trainDatasetId) parsed.trainDatasetId = trainDatasetId;
+    if (trainRunId) parsed.trainRunId = trainRunId;
   }
   if (storageTab) parsed.storageTab = storageTab;
   if (storageFocus) parsed.storageFocus = storageFocus;
@@ -209,6 +214,8 @@ export function formatHashRoute(state: Omit<RouteState, 'galleryPage'> & { galle
     path = `train/${sub}`;
     if (sub === 'datasets' && state.trainDatasetId) {
       params.set('dataset', state.trainDatasetId);
+    } else if (sub === 'runs' && state.trainRunId) {
+      params.set('run', state.trainRunId);
     }
   }
   if (state.tab === '监控' && state.computeSubTab && state.computeSubTab !== 'instances') {

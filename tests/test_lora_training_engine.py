@@ -156,7 +156,9 @@ def test_recipes_catalog_and_dynamic_precision_recalc(tmp_path: Path):
     )
     assert [name for name, _ in cache_cmds] == ["cache_latents", "cache_text"]
     assert "--stage" in cache_cmds[0][1] and "latents" in cache_cmds[0][1]
+    assert "--model" in cache_cmds[0][1] and model_paths["vae"] in cache_cmds[0][1]
     assert "--stage" in cache_cmds[1][1] and "text" in cache_cmds[1][1]
+    assert "--model" in cache_cmds[1][1] and model_paths["text_encoder"] in cache_cmds[1][1]
 
     train_argv, _ = backend.render_train_command(
         venv_python="/content/ai-studio/fizgig/venv/bin/python",
@@ -166,13 +168,18 @@ def test_recipes_catalog_and_dynamic_precision_recalc(tmp_path: Path):
         dataset_toml_path="/content/ai-studio/fizgig/datasets/ds/dataset.toml",
         output_dir="/content/ai-studio/fizgig/output_loras/trn_1",
         model_paths=model_paths,
-        config=cfg,
+        config={**cfg, "network_type": "lokr", "enable_dop": True},
         actual_spec="L4",
         resume_state_dir="/content/ai-studio/fizgig/resume/state_ep4",
     )
     assert isinstance(train_argv, list)
     assert "--resume" in train_argv
-    assert "--mixed_precision" in train_argv and "bf16" in train_argv
+    assert "--precision" in train_argv and "bf16" in train_argv
+    assert "--mixed_precision" not in train_argv
+    assert "--network_type" in train_argv and "lokr" in train_argv
+    assert "--dop" in train_argv
+    assert "--save_state_on_train_end" in train_argv
+    assert "--training_maps" in train_argv
 
     prefs = backend.render_prefs_json(
         web_session_key="k" * 32,

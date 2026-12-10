@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import logging
 import re
 import time
@@ -31,14 +32,16 @@ from .train_repository import (
     TrainRepository,
     apply_training_stop_control_in_tx,
     downsample_loss_history,
+    handle_training_runtime_missing_in_tx,
     sanitize_tail_log_lines,
 )
 from .train_service import train_sample_thumbs_dir
 
 log = logging.getLogger(__name__)
 
-_DRIVE_TOKEN_REFRESH_SECONDS = 45 * 60
+_DRIVE_TOKEN_REFRESH_SECONDS = 30 * 60
 _EPOCH_FROM_CKPT_RE = re.compile(r"-(\d{3,8})\.safetensors$", re.IGNORECASE)
+_EPOCH_FROM_SAMPLE_RE = re.compile(r"_e(\d{3,8})(?:_(\d{1,3}))?(?:_|\.)", re.IGNORECASE)
 
 TRAIN_STAGE_TEXT = {
     "allocate_gpu": "分配炼丹 GPU 实例",
@@ -118,12 +121,20 @@ class SchedulerTrainMixin:
             account_id=drive_account_id,
         )
 
-    def _train_drive_token(self, job: dict[str, Any], drive_account_id: str | None) -> str | None:
+    def _train_drive_token(self, job: dict[str, Any], drive_account_id: str | None, *, force_refresh: bool = False) -> str | None:
         storage = self._train_drive_storage(job, drive_account_id)
         if storage is None:
             return None
         try:
-            return storage._access_token()
+            tok = storage._access_token()
+            if force_refresh and tok:
+                try:
+                    fresh = storage._access_token(failed_token=tok)
+                    if fresh:
+                        return fresh
+                except Exception:
+                    return tok
+            return tok
         except Exception as exc:
             log.warning("training Drive access token unavailable for job %s (%s)", job.get("id"), type(exc).__name__)
             return None
@@ -232,7 +243,7 @@ class SchedulerTrainMixin:
                     secrets_payload["hf_token"] = tokens["huggingface"]
                 token_issued_at = None
                 if not use_signed_url and self._provider_name(job) == "colab":
-                    tok = self._train_drive_token(job, drive_account_id)
+                    tok = self._train_drive_token(job, drive_account_id, force_refresh=True)
                     if tok:
                         secrets_payload["drive_token"] = tok
                         token_issued_at = self.clock()
@@ -383,9 +394,10 @@ class SchedulerTrainMixin:
                         ds_items.append(entry)
 
                     slug = f"run_{run['id'][:12]}"
+                    ds_image_dir = f"{FIZGIG_REMOTE_ROOT}/datasets/{slug}/dataset"
                     ds_toml_path = f"{FIZGIG_REMOTE_ROOT}/datasets/{slug}/dataset.toml"
                     toml_text = backend.render_dataset_toml(
-                        image_directory=f"{FIZGIG_REMOTE_ROOT}/datasets/{slug}/dataset",
+                        image_directory=ds_image_dir,
                         cache_directory=f"{FIZGIG_REMOTE_ROOT}/cache/{slug}",
                         resolution=int(cfg.get("resolution") or 1024),
                         batch_size=int(cfg.get("batch_size") or 1),
@@ -394,6 +406,43 @@ class SchedulerTrainMixin:
                         dataset_label=str(run.get("name") or slug),
                     )
                     output_dir = f"{FIZGIG_REMOTE_ROOT}/output_loras/{run['id']}"
+                    sample_prompts_list = [str(p).strip() for p in (cfg.get("sample_prompts") or []) if str(p).strip()]
+                    sample_every = int(cfg.get("sample_every_n_epochs") or 0)
+                    sample_prompts_file = (
+                        f"{FIZGIG_REMOTE_ROOT}/datasets/{slug}/sample_prompts.txt"
+                        if (sample_every > 0 and sample_prompts_list)
+                        else None
+                    )
+                    pinned_fid = str(run.get("pinned_state_folder_id") or "").strip() or None
+                    resume_state_dir = f"{FIZGIG_REMOTE_ROOT}/resume/{pinned_fid}" if pinned_fid else None
+                    resume_state_files: list[dict[str, Any]] = []
+                    if pinned_fid and self._provider_name(job) == "colab":
+                        st_storage = self._train_drive_storage(job, drive_account_id)
+                        if st_storage is not None:
+                            try:
+                                resp = st_storage._request(
+                                    "GET",
+                                    f"{st_storage.base_url}/files",
+                                    params={
+                                        "q": f"'{st_storage._q(pinned_fid)}' in parents and trashed=false",
+                                        "fields": "files(id,name,size)",
+                                        "pageSize": "100",
+                                    },
+                                )
+                                listed = st_storage._ensure_ok(resp, "列举续训状态文件")
+                                for fdoc in listed.get("files") or []:
+                                    fid = str(fdoc.get("id") or "").strip()
+                                    fname = str(fdoc.get("name") or "").strip()
+                                    if not fid or not fname:
+                                        continue
+                                    entry = {"filename": fname, "drive_file_id": fid}
+                                    if use_signed_url:
+                                        entry["download_url"] = sign_caption_download_url(
+                                            job["id"], fid, ttl_seconds=ttl, now_epoch=self.clock()
+                                        )
+                                    resume_state_files.append(entry)
+                            finally:
+                                st_storage.close()
                     cache_cmds = backend.render_cache_commands(
                         venv_python=f"{FIZGIG_REMOTE_ROOT}/venv/bin/python",
                         repo_dir=f"{FIZGIG_REMOTE_ROOT}/repo",
@@ -412,23 +461,26 @@ class SchedulerTrainMixin:
                         model_paths=local_model_paths,
                         config=cfg,
                         actual_spec=actual_spec,
-                        resume_state_dir=(
-                            f"{FIZGIG_REMOTE_ROOT}/resume/{run['pinned_state_folder_id']}"
-                            if run.get("pinned_state_folder_id")
-                            else None
-                        ),
+                        sample_prompts_file=sample_prompts_file,
+                        resume_state_dir=resume_state_dir,
                     )
                     worker_payload = {
                         "execution_id": execution_id,
                         "mode": "headless",
                         "run_id": run["id"],
                         "run_name": str(run.get("name") or run["id"]),
+                        "cli_family": runtime_params.get("cli_family") or backend.cli_family(arch),
+                        "dataset_image_dir": ds_image_dir,
                         "repo_url": backend.repo_url,
                         "pinned_commit": backend.pinned_commit,
                         "fizgig_root": FIZGIG_REMOTE_ROOT,
                         "output_dir": output_dir,
                         "base_models": base_models_list,
                         "datasets": [{"dataset_id": run.get("dataset_id"), "slug": slug, "items": ds_items, "dataset_toml": toml_text}],
+                        "sample_prompts_file": sample_prompts_file,
+                        "sample_prompts": sample_prompts_list,
+                        "resume_state_dir": resume_state_dir,
+                        "resume_state_files": resume_state_files,
                         "cache_commands": cache_cmds,
                         "train_command": train_cmd,
                         "config": cfg,
@@ -463,6 +515,11 @@ class SchedulerTrainMixin:
                                 lr.get("drive_file_id")
                                 for lr in (worker_payload.get("imported_loras") or [])
                                 if isinstance(lr, dict)
+                            ),
+                            *(
+                                sf.get("drive_file_id")
+                                for sf in (worker_payload.get("resume_state_files") or [])
+                                if isinstance(sf, dict)
                             ),
                         ]
                         if fid
@@ -588,6 +645,7 @@ class SchedulerTrainMixin:
                     parent_id = folders.get("checkpoints") or folders.get("run") or ""
 
                 if storage is not None and parent_id:
+                    fk_digest = hashlib.sha256(fk.encode("utf-8")).hexdigest()[:40]
                     upload_url = storage.start_resumable_upload(
                         parent_id,
                         fname,
@@ -595,8 +653,8 @@ class SchedulerTrainMixin:
                         size_bytes,
                         app_properties={
                             "studio_run_id": run["id"],
-                            "studio_sha256": sha,
-                            "studio_file_key": fk[:120],
+                            "studio_sha256": sha[:64],
+                            "studio_file_key": fk_digest,
                         },
                     )
                 else:
@@ -722,6 +780,7 @@ class SchedulerTrainMixin:
                             state="ready",
                         )
                         ckpt_by_key[fk] = created_ckpt
+                        existing_ckpts.append(created_ckpt)
                         if isinstance(epoch, int):
                             ckpt_by_epoch[epoch] = created_ckpt
                     synced_set.add(fk)
@@ -741,14 +800,24 @@ class SchedulerTrainMixin:
                         except Exception:
                             thumb_rel = None
                     ep = item.get("epoch")
+                    parsed_prompt_idx = item.get("prompt_index")
+                    sample_fname = str(item.get("filename") or "")
+                    if ep is None and sample_fname:
+                        sm = _EPOCH_FROM_SAMPLE_RE.search(sample_fname)
+                        if sm:
+                            ep = int(sm.group(1))
+                            if parsed_prompt_idx is None and sm.group(2) is not None:
+                                parsed_prompt_idx = int(sm.group(2))
                     target_ckpt = ckpt_by_epoch.get(int(ep)) if isinstance(ep, int) else (existing_ckpts[-1] if existing_ckpts else None)
+                    if target_ckpt is None and existing_ckpts:
+                        target_ckpt = existing_ckpts[-1]
                     if target_ckpt:
                         if kind == "sample":
                             samples = list(target_ckpt.get("samples") or [])
                             samples.append({
-                                "prompt_index": int(item.get("prompt_index") or len(samples)),
+                                "prompt_index": int(parsed_prompt_idx if parsed_prompt_idx is not None else len(samples)),
                                 "drive_file_id": dfid,
-                                "filename": item.get("filename"),
+                                "filename": sample_fname or item.get("filename"),
                                 "thumb_relpath": thumb_rel,
                             })
                             train_repo.update_checkpoint(owner_id, target_ckpt["id"], {"samples": samples})
@@ -757,7 +826,7 @@ class SchedulerTrainMixin:
                             hmaps = list(target_ckpt.get("heatmap_thumbs") or [])
                             hmaps.append({
                                 "drive_file_id": dfid,
-                                "filename": item.get("filename"),
+                                "filename": sample_fname or item.get("filename"),
                                 "thumb_relpath": thumb_rel,
                             })
                             train_repo.update_checkpoint(owner_id, target_ckpt["id"], {"heatmap_thumbs": hmaps})
@@ -766,9 +835,9 @@ class SchedulerTrainMixin:
                         # Buffer sample/heatmap until same-epoch checkpoint finishes uploading
                         pending_samples_by_epoch.setdefault(str(ep), []).append({
                             "_kind": kind,
-                            "prompt_index": int(item.get("prompt_index") or 0),
+                            "prompt_index": int(parsed_prompt_idx or 0),
                             "drive_file_id": dfid,
-                            "filename": item.get("filename"),
+                            "filename": sample_fname or item.get("filename"),
                             "thumb_relpath": thumb_rel,
                         })
                         pending_samples_dirty = True
@@ -777,39 +846,42 @@ class SchedulerTrainMixin:
 
                 elif kind == "state_file":
                     ep = int(item.get("state_epoch") or 0)
+                    state_fname = str(item.get("filename") or "")
                     grant_meta = issued_grants.get(fk) if isinstance(issued_grants.get(fk), dict) else {}
                     folder_id = str(grant_meta.get("parent_folder_id") or f"state_folder_{run['id']}_e{ep}")
-                    if ep not in verified_epochs:
-                        verified_states.append({
-                            "epoch": ep,
-                            "step": item.get("step"),
-                            "drive_folder_id": folder_id,
-                            "files_sha256": sha,
-                            "verified_at": utc_isoformat(utcnow()),
-                        })
-                        verified_epochs.add(ep)
-                    if latest_state_epoch is None or ep >= int(latest_state_epoch):
-                        latest_state_epoch = ep
-                        # Keep only latest 1 verified state on Drive, checking pinned_state_folder_id first!
-                        pinned = train_repo.list_pinned_state_folder_ids(owner_id)
-                        kept_states = []
-                        for st_entry in verified_states:
-                            st_ep = int(st_entry.get("epoch") or 0)
-                            st_fid = str(st_entry.get("drive_folder_id") or "")
-                            if st_ep < ep and st_fid and st_fid not in pinned:
-                                state_folder_to_prune.append(st_fid)
-                            else:
-                                kept_states.append(st_entry)
-                        verified_states = kept_states
-                        train_repo.update_train_run(
-                            owner_id,
-                            run["id"],
-                            {
-                                "verified_states": verified_states,
-                                "latest_verified_state_epoch": ep,
-                                "latest_verified_state_folder_id": folder_id,
-                            },
-                        )
+                    # Fizgig writes & Sidecar uploads `training_state.json` last as the atomic commit marker.
+                    if state_fname == "training_state.json":
+                        if ep not in verified_epochs:
+                            verified_states.append({
+                                "epoch": ep,
+                                "step": item.get("step"),
+                                "drive_folder_id": folder_id,
+                                "files_sha256": sha,
+                                "verified_at": utc_isoformat(utcnow()),
+                            })
+                            verified_epochs.add(ep)
+                        if latest_state_epoch is None or ep >= int(latest_state_epoch):
+                            latest_state_epoch = ep
+                            # Keep only latest 1 verified state on Drive, checking pinned_state_folder_id first!
+                            pinned = train_repo.list_pinned_state_folder_ids(owner_id)
+                            kept_states = []
+                            for st_entry in verified_states:
+                                st_ep = int(st_entry.get("epoch") or 0)
+                                st_fid = str(st_entry.get("drive_folder_id") or "")
+                                if st_ep < ep and st_fid and st_fid not in pinned:
+                                    state_folder_to_prune.append(st_fid)
+                                else:
+                                    kept_states.append(st_entry)
+                            verified_states = kept_states
+                            train_repo.update_train_run(
+                                owner_id,
+                                run["id"],
+                                {
+                                    "verified_states": verified_states,
+                                    "latest_verified_state_epoch": ep,
+                                    "latest_verified_state_folder_id": folder_id,
+                                },
+                            )
                     synced_set.add(fk)
                     new_synced.append(fk)
 
@@ -1000,7 +1072,9 @@ class SchedulerTrainMixin:
         if not is_native_fg and self._provider_name(job) == "colab":
             issued_at = float(job.get("train_drive_token_issued_at") or 0)
             if issued_at > 0 and (now - issued_at) >= _DRIVE_TOKEN_REFRESH_SECONDS:
-                refreshed_token = self._train_drive_token(job, run.get("drive_account_id") or job.get("drive_account_id"))
+                refreshed_token = self._train_drive_token(
+                    job, run.get("drive_account_id") or job.get("drive_account_id"), force_refresh=True
+                )
                 if refreshed_token:
                     job = self._update("jobs", job["id"], {"train_drive_token_issued_at": now}, owner_id)
 
@@ -1013,17 +1087,20 @@ class SchedulerTrainMixin:
                 "command_id": stop_ctrl.get("command_id"),
             }
 
-        pending_grants = job.pop("_pending_upload_grants", None)
+        pending_grants = dict(job.get("pending_upload_grants") or {}) if isinstance(job.get("pending_upload_grants"), dict) else {}
         try:
             result = self._executor(job).poll_training(
                 self._lease_handle(lease),
                 job,
                 control=control_to_send,
-                upload_grants=pending_grants,
+                upload_grants=pending_grants or None,
                 synced_file_keys=job.get("synced_file_keys") or [],
                 verified_latest_state_epoch=run.get("latest_verified_state_epoch"),
                 refreshed_drive_token=refreshed_token,
             )
+            if pending_grants:
+                job = self._update("jobs", job["id"], {"pending_upload_grants": {}}, owner_id)
+                pending_grants = {}
         except Exception as exc:
             tries = int(job.get("poll_retry_count") or 0) + 1
             if isinstance(exc, MCPTransient) and tries <= 5:
@@ -1054,20 +1131,24 @@ class SchedulerTrainMixin:
         expired_grants = result.get("expired_grants") or []
         new_grants = self._sign_upload_grants(job, run, upload_requests, expired_grants)
         if new_grants:
-            # Deliver newly signed grants immediately on a quick follow-up probe
+            merged_grants = {**pending_grants, **new_grants}
+            job = self._update("jobs", job["id"], {"pending_upload_grants": merged_grants}, owner_id)
+            # Deliver newly signed grants immediately on a quick follow-up probe; if transient error occurs,
+            # pending_upload_grants remains persisted and will be redelivered on the next poll tick.
             try:
                 result = self._executor(job).poll_training(
                     self._lease_handle(lease),
                     job,
                     control=control_to_send,
-                    upload_grants=new_grants,
+                    upload_grants=merged_grants,
                     synced_file_keys=synced_keys,
                     verified_latest_state_epoch=latest_ep,
                 )
+                job = self._update("jobs", job["id"], {"pending_upload_grants": {}}, owner_id)
                 if result.get("completed_uploads"):
                     synced_keys, latest_ep = self._process_completed_uploads(job, run, result["completed_uploads"])
-            except Exception:
-                pass
+            except Exception as exc:
+                log.warning("transient error delivering upload grants for job %s (will retry next tick): %s", job["id"], type(exc).__name__)
 
         # Update run metrics, loss_history (<=1000 points), and sanitized tail_log (<=200 lines)
         existing_loss = list(run.get("loss_history") or [])
@@ -1085,12 +1166,33 @@ class SchedulerTrainMixin:
         }
         if isinstance(result.get("progress"), dict):
             run_patch["progress"] = result["progress"]
+        if isinstance(result.get("telemetry"), dict):
+            run_patch["telemetry"] = result["telemetry"]
         if isinstance(result.get("tail_log"), list):
             run_patch["tail_log"] = sanitize_tail_log_lines(result["tail_log"])
         train_repo.update_train_run(owner_id, run["id"], run_patch)
 
         remote_state = str(result.get("state") or "running")
         training_active = bool(result.get("training_active"))
+
+        if remote_state == "runtime_missing":
+            err_code = str(result.get("error_code") or "gpu_runtime_missing")
+            err_msg = str(result.get("error_message") or "Colab 运行时已被上游回收或断开")
+            with self.db_store.db_lock(), self.db_store.Session() as db_sess:
+                self.db_store.begin_immediate(db_sess)
+                handle_training_runtime_missing_in_tx(
+                    db_sess,
+                    owner_id,
+                    instance_id=str(job.get("instance_id") or ""),
+                    job_id=job["id"],
+                    checked_at=now,
+                    error_code=err_code,
+                    error_message=err_msg,
+                )
+                db_sess.commit()
+            if is_native_fg and self._provider_name(job) == "colab":
+                close_ssh_session(lease)
+            return self._begin_failure(job, err_code, err_msg)
 
         # Pin SSH host keys & update Native Fizgig readiness
         if is_native_fg and fg_session:

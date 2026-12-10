@@ -114,7 +114,16 @@ def select_verified_account(repo, job):
 
     owner = job["owner_id"]
     project = job.get("project_id")
+    policy = job.get("execution_policy") if isinstance(job.get("execution_policy"), dict) else {}
     pinned = job.get("requested_account_id")
+    if not pinned and job.get("auto_select_account") is not True:
+        pinned = policy.get("account_id") or job.get("account_id")
+    if not pinned:
+        req_inst_id = policy.get("requested_instance_id") or policy.get("instance_id") or job.get("reused_instance_id")
+        if req_inst_id:
+            inst_row = repo.get("instances", req_inst_id, owner)
+            if isinstance(inst_row, dict) and inst_row.get("account_id"):
+                pinned = str(inst_row["account_id"])
     job_spec = job.get("requested_spec")
     if pinned:
         return pinned, verify_live(repo, owner, pinned)

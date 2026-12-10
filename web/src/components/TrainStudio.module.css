@@ -860,3 +860,724 @@
   from { transform: rotate(0deg); }
   to { transform: rotate(360deg); }
 }
+
+/* ── Stage 2: Status Strip, Light Training & Native Fizgig ─────────────────── */
+
+.statusDotWarn {
+  background: var(--warning);
+}
+
+.statusStripCopy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.statusStripTitleRow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+}
+
+.statusStripActions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.sectionStack {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.recipeGrid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+
+@media (max-width: 900px) {
+  .recipeGrid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 600px) {
+  .recipeGrid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.recipeCard {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  text-align: left;
+  gap: 6px;
+  padding: 12px;
+  border-radius: var(--r-md);
+  border: 1px solid var(--line);
+  background: var(--card-2);
+  color: var(--text);
+  cursor: pointer;
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+
+.recipeCard:hover:not(:disabled) {
+  border-color: var(--line-strong);
+  background: var(--card-3);
+}
+
+.recipeCard[data-selected='true'] {
+  border-color: var(--primary);
+  background: var(--card-3);
+}
+
+.recipeCard[data-disabled='true'] {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.recipeCardHead {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.formGrid2 {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.formGrid3 {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+}
+
+@media (max-width: 780px) {
+  .formGrid2,
+  .formGrid3 {
+    grid-template-columns: 1fr;
+  }
+}
+
+.fieldGroup {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.fieldGroup label {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-2);
+}
+
+.fieldGroup input[type='text'],
+.fieldGroup input[type='number'],
+.fieldGroup select,
+.fieldGroup textarea {
+  width: 100%;
+  padding: 8px 10px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--line);
+  background: var(--bg);
+  color: var(--text);
+  font-size: 13px;
+}
+
+.radioRow {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.radioChip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--line);
+  background: var(--card-2);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.radioChip[data-active='true'] {
+  border-color: var(--primary);
+  background: var(--card-3);
+}
+
+.presetBtnRow {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.checkRow {
+  display: inline-flex;
+  align-items: flex-start;
+  gap: 8px;
+  cursor: pointer;
+}
+
+.checkRow input {
+  margin-top: 2px;
+}
+
+.baseModelGrid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+
+@media (max-width: 780px) {
+  .baseModelGrid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.baseModelCell {
+  padding: 8px 10px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--line);
+  background: var(--card-2);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.baseModelHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 12px;
+}
+
+.estimateStrip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+  padding: 10px 12px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--line);
+  background: var(--card-2);
+  font-size: 13px;
+}
+
+.hotReuseBanner,
+.warnBanner,
+.errorBanner,
+.noticeBanner {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: var(--r-sm);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.hotReuseBanner {
+  border: 1px solid var(--workspace-accent);
+  background: var(--card-2);
+  color: var(--text);
+}
+
+.warnBanner {
+  border: 1px solid var(--warning-line, var(--warning));
+  background: var(--card-2);
+  color: var(--warning);
+}
+
+.errorBanner {
+  border: 1px solid var(--danger);
+  background: var(--card-2);
+  color: var(--danger);
+}
+
+.noticeBanner {
+  border: 1px solid var(--line);
+  background: var(--card-2);
+  color: var(--text-2);
+}
+
+.warnInlineText {
+  font-size: 12px;
+  color: var(--warning);
+}
+
+.advancedDetails {
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  background: var(--card);
+}
+
+.advancedSummary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 12px 14px;
+  cursor: pointer;
+  list-style: none;
+}
+
+.advancedBody {
+  padding: 0 14px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  border-top: 1px solid var(--line);
+  padding-top: 12px;
+}
+
+.submitFooter {
+  display: flex;
+  justify-content: flex-end;
+  gap: 10px;
+}
+
+/* Run List & Detail */
+
+.runListGrid {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.runCard {
+  padding: 12px 14px;
+  border-radius: var(--r-md);
+  border: 1px solid var(--line);
+  background: var(--card);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  cursor: pointer;
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+
+.runCard:hover {
+  border-color: var(--line-strong);
+  background: var(--card-2);
+}
+
+.runCardHead {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.runCardTitle {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.runCardMeta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+  font-size: 12px;
+  color: var(--text-2);
+}
+
+.detailTopGrid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr);
+  gap: 12px;
+}
+
+@media (max-width: 900px) {
+  .detailTopGrid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.telemetryMiniGrid,
+.fizgigLiveGrid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.fizgigLiveGrid {
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+}
+
+.kvBox {
+  padding: 10px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--line);
+  background: var(--card-2);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.kvBox > span {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.kvBox > strong {
+  font-size: 13px;
+  color: var(--text);
+}
+
+.miniMeter {
+  width: 100%;
+  height: 4px;
+  border-radius: 999px;
+  background: var(--line);
+  overflow: hidden;
+}
+
+.miniMeter > span {
+  display: block;
+  height: 100%;
+  background: var(--workspace-accent, var(--text));
+}
+
+.miniMeter > span[data-tone='warn'] {
+  background: var(--warning);
+}
+
+.miniMeter > span[data-tone='danger'] {
+  background: var(--danger);
+}
+
+/* SVG Loss Chart */
+
+.lossChartWrap {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.lossChartMeta {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.lossSvg {
+  width: 100%;
+  height: auto;
+  max-height: 200px;
+  display: block;
+  border-radius: var(--r-sm);
+  background: var(--bg);
+  border: 1px solid var(--line);
+}
+
+.emptyInline {
+  padding: 16px;
+  text-align: center;
+  color: var(--muted);
+  font-size: 13px;
+  border: 1px dashed var(--line);
+  border-radius: var(--r-sm);
+}
+
+/* Checkpoint x Prompt Matrix */
+
+.matrixGroupStack {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.matrixGroup {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.matrixGroupTitle {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 13px;
+}
+
+.matrixScroll {
+  overflow-x: auto;
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+}
+
+.matrixTable {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+
+.matrixTable th,
+.matrixTable td {
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--line);
+  text-align: left;
+  vertical-align: middle;
+}
+
+.matrixTable th {
+  background: var(--card-2);
+  font-weight: 600;
+  color: var(--text-2);
+  white-space: nowrap;
+}
+
+.ckptCellMeta {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 140px;
+}
+
+.pillRow {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.sampleThumbBtn {
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  overflow: hidden;
+  width: 84px;
+  height: 84px;
+  background: var(--card-2);
+  cursor: pointer;
+  display: block;
+}
+
+.sampleThumbBtn:hover {
+  border-color: var(--primary);
+}
+
+.sampleThumbBtn img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.matrixRowActions {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+  min-width: 130px;
+}
+
+.promotedTag {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+  color: var(--workspace-accent, var(--text));
+  font-weight: 500;
+}
+
+.cleanupBox {
+  margin-top: 14px;
+  padding: 12px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--line);
+  background: var(--card-2);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.cleanupHead {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+}
+
+.cleanupChecks {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+/* Native Fizgig Workbench */
+
+.mountSection {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--line);
+  background: var(--card-2);
+}
+
+.mountBlock {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.mountBlockTitle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+}
+
+.chipRow {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.toggleChip {
+  padding: 5px 10px;
+  border-radius: var(--r-full);
+  border: 1px solid var(--line);
+  background: var(--card);
+  color: var(--text);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.toggleChip[data-active='true'] {
+  border-color: var(--primary);
+  background: var(--primary);
+  color: var(--on-primary);
+}
+
+.toggleChip[data-active='true'] span {
+  color: var(--on-primary);
+  opacity: 0.85;
+}
+
+.inlineDetails summary {
+  cursor: pointer;
+}
+
+.actionRowWrap {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.ckptList {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.ckptRowCard {
+  padding: 10px 12px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--line);
+  background: var(--card-2);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.ckptRowInfo {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.ckptRowTitle {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.ckptRowActions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+/* Modals & Lightbox */
+
+.modalBackdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 90;
+  background: var(--overlay, rgba(0, 0, 0, 0.72));
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+}
+
+.modalCard {
+  width: min(520px, 100%);
+  max-height: 90vh;
+  overflow-y: auto;
+  background: var(--card);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-lg);
+  padding: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.modalCard h3 {
+  margin: 0;
+  font-size: 16px;
+}
+
+.modalHeader {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.modalActions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 4px;
+}
+
+.lightboxDialog {
+  width: min(1040px, 96vw);
+  max-height: 92vh;
+  overflow: auto;
+  background: var(--card);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-lg);
+  padding: 14px;
+}

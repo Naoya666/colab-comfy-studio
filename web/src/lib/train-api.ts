@@ -1005,3 +1005,589 @@ export async function cancelCaptionJob(jobId: string): Promise<CaptionRunRecord>
     20000,
   );
 }
+
+// ── Stage 2: Light Training (`lora_train`), Native Fizgig & Artifact Promotion ─
+
+export type TrainRunState =
+  | 'queued'
+  | 'running'
+  | 'stopping'
+  | 'completed'
+  | 'stopped_early'
+  | 'interrupted_resumable'
+  | 'failed'
+  | 'cancelled';
+
+export type FizgigSessionState =
+  | 'starting'
+  | 'ready'
+  | 'training'
+  | 'suspended_for_headless'
+  | 'closing'
+  | 'closed'
+  | 'failed';
+
+export type TrainCheckpointState = 'uploading' | 'ready' | 'promoted' | 'cleaned' | 'upload_aborted';
+
+export interface TrainBaseModelComponent {
+  role: string;
+  category: string;
+  filename: string;
+  label: string;
+  repo_id?: string;
+  repo_path?: string;
+  revision?: string;
+  download_url?: string;
+  approx_gb?: number;
+  optional?: boolean;
+  source_mode?: string;
+  resolved_source?: 'external_url' | 'drive_library' | string;
+  drive_file_id?: string | null;
+  model_library_id?: string | null;
+  drive_ready?: boolean;
+  prefs_key?: string;
+  note?: string;
+}
+
+export interface TrainArchCatalogEntry {
+  arch: string;
+  cli_family: string;
+  label: string;
+  stage: 'p2' | 'p3' | string;
+  available_headless: boolean;
+  available_native: boolean;
+  min_vram_gb: number;
+  min_gpu: string;
+  recommended_gpus: string[];
+  description: string;
+  components: Record<string, TrainBaseModelComponent>;
+}
+
+export interface TrainRecipeItem {
+  id: string;
+  name: string;
+  arch: string;
+  cli_family: string;
+  concept_type: string;
+  stage: 'p2' | 'p3' | string;
+  available: boolean;
+  summary: string;
+  defaults: {
+    network_type: 'lora' | 'lokr' | string;
+    network_dim: number;
+    network_alpha: number;
+    learning_rate: number;
+    optimizer: string;
+    lr_scheduler: string;
+    max_train_epochs: number;
+    num_repeats: number;
+    batch_size: number;
+    save_every_n_epochs: number;
+    sample_every_n_epochs: number;
+    resolution: number;
+    precision_mode: 'auto' | 'bf16' | 'int8' | 'nf4' | string;
+    enable_dop: boolean;
+    block_swap: number | 'auto' | string;
+    save_state: boolean;
+    keep_tokens: number;
+  };
+  recommended_steps_range: [number, number];
+}
+
+export interface TrainCapabilityOption {
+  value: string | number | boolean;
+  enabled: boolean;
+  reason?: string | null;
+}
+
+export interface TrainArchCapabilities {
+  arch: string;
+  gpu_accelerator: string;
+  gpu_vram_gb: number;
+  min_vram_gb: number;
+  gpu_supported: boolean;
+  gpu_unsupported_reason?: string | null;
+  resolutions: TrainCapabilityOption[];
+  precision_modes: TrainCapabilityOption[];
+  effective_auto_precision: string;
+  effective_auto_precision_note?: string | null;
+  network_types: TrainCapabilityOption[];
+  optimizers: TrainCapabilityOption[];
+  lr_schedulers: TrainCapabilityOption[];
+  dop_supported: boolean;
+  block_swap_min: number;
+  block_swap_max: number;
+  recommended_resolution?: number;
+}
+
+export interface TrainRecipesResponse {
+  recipes: TrainRecipeItem[];
+  catalog: Record<string, TrainArchCatalogEntry>;
+  capabilities: Record<string, TrainArchCapabilities>;
+  gpu_spec: { variant: string; accelerator: string; shape: string };
+  fizgig_native_enabled?: boolean;
+  pinned_commit?: string;
+}
+
+export interface TrainSlotInstance {
+  id: string;
+  state: string;
+  active_mode?: 'idle' | 'headless' | 'native_webui' | string;
+  training_active?: boolean;
+  account_id?: string | null;
+  account_alias_snapshot?: string | null;
+  gpu_reported?: string | null;
+  spec?: { variant?: string; accelerator?: string; shape?: string } | null;
+  actual_spec?: { variant?: string; accelerator?: string; shape?: string } | null;
+  retention_mode?: string;
+  retain_idle_minutes?: number | null;
+  idle_deadline_at?: number | string | null;
+  retained_until?: number | string | null;
+  hard_deadline_at?: number | string | null;
+  soft_deadline_epoch?: number | null;
+  current_job_id?: string | null;
+  train_run_id?: string | null;
+  fizgig_session_id?: string | null;
+  version?: number;
+}
+
+export interface TrainingSlotStatus {
+  occupied: boolean;
+  active_instance: TrainSlotInstance | null;
+  active_instance_count: number;
+  active_jobs: Array<{
+    id: string;
+    state: string;
+    job_kind?: string;
+    instance_id?: string | null;
+    allocation_retry_active?: boolean;
+  }>;
+  hot_reusable_for_fizgig: boolean;
+  hot_reusable_for_headless: boolean;
+  active_run?: TrainRunRecord | null;
+  active_session?: FizgigSessionRecord | null;
+  live_cu_spent?: number;
+  fizgig_native_enabled?: boolean;
+}
+
+export interface TrainEstimate {
+  steps_per_epoch: number;
+  total_steps: number;
+  seconds_per_step: number;
+  single_epoch_seconds: number;
+  recommended_max_steps_per_epoch: number;
+  exceeds_graceful_window: boolean;
+  graceful_window_warning?: string | null;
+  estimated_train_minutes: number;
+  estimated_total_minutes: number;
+  hourly_cu_rate: number | null;
+  rate_source?: string | null;
+  estimated_cu: number | null;
+}
+
+export interface TrainRunPreviewResponse {
+  dataset: {
+    id: string;
+    name: string;
+    included_count: number;
+    captioned_count: number;
+    trigger_word: string;
+  };
+  arch: string;
+  recipe_id: string | null;
+  requested_spec: { variant: string; accelerator: string; shape: string };
+  base_models: Record<string, TrainBaseModelComponent>;
+  config: Record<string, unknown>;
+  capabilities: TrainArchCapabilities;
+  runtime_params: Record<string, unknown>;
+  estimate: TrainEstimate;
+  slot: TrainingSlotStatus;
+  can_hot_reuse: boolean;
+  requires_suspend_webui: boolean;
+  hot_reuse_reason?: string | null;
+}
+
+export interface TrainLossPoint {
+  seq?: number;
+  step: number;
+  loss: number;
+}
+
+export interface TrainSampleEntry {
+  prompt_index: number;
+  prompt?: string | null;
+  filename?: string | null;
+  drive_file_id?: string | null;
+  thumb_relpath?: string | null;
+  kind?: 'sample' | 'heatmap' | string;
+}
+
+export interface TrainCheckpointRecord {
+  id: string;
+  owner_id: string;
+  run_id: string;
+  state: TrainCheckpointState;
+  version: number;
+  epoch: number | null;
+  step: number | null;
+  filename: string;
+  lora_name?: string | null;
+  artifact_origin?: 'headless_train' | 'repair_studio' | 'native_train' | string | null;
+  drive_file_id?: string | null;
+  size_bytes?: number | null;
+  sha256?: string | null;
+  promoted_model_id?: string | null;
+  promoted_at?: string | null;
+  cleaned_at?: string | null;
+  samples?: TrainSampleEntry[];
+  heatmaps?: TrainSampleEntry[];
+  created_at: string;
+  updated_at: string;
+}
+
+export interface TrainRunTelemetry {
+  gpu_name?: string;
+  vram_used_bytes?: number;
+  vram_total_bytes?: number;
+  ram_used_bytes?: number;
+  ram_total_bytes?: number;
+  ram_free_bytes?: number;
+  disk_free_bytes?: number;
+  disk_total_bytes?: number;
+  disk_used_bytes?: number;
+  sampled_at?: number;
+}
+
+export interface TrainRunRecord {
+  id: string;
+  owner_id: string;
+  dataset_id: string | null;
+  job_id: string | null;
+  parent_run_id?: string | null;
+  state: TrainRunState;
+  version: number;
+  name: string;
+  run_mode: 'headless' | 'fizgig_native' | string;
+  fizgig_session_id?: string | null;
+  arch: string;
+  recipe_id?: string | null;
+  backend?: string;
+  backend_commit?: string;
+  trigger_word?: string;
+  account_id?: string | null;
+  drive_account_id?: string | null;
+  instance_id?: string | null;
+  requested_spec?: { key?: { variant?: string; accelerator?: string; shape?: string } } | { variant?: string; accelerator?: string; shape?: string } | null;
+  actual_spec?: { variant?: string; accelerator?: string; shape?: string } | null;
+  config?: Record<string, unknown>;
+  runtime_params?: Record<string, unknown>;
+  base_models?: Record<string, TrainBaseModelComponent>;
+  progress?: {
+    stage?: string;
+    current_epoch?: number;
+    total_epochs?: number;
+    current_step?: number;
+    total_steps?: number;
+    loss_ema?: number | null;
+    lr?: number | null;
+    it_per_sec?: number | null;
+  };
+  telemetry?: TrainRunTelemetry | null;
+  loss_history?: TrainLossPoint[];
+  tail_log?: string[];
+  stop_control?: {
+    requested_mode?: 'save_and_stop' | 'force_abort' | null;
+    requested_reason?: string | null;
+    requested_at?: number | null;
+    grace_deadline_epoch?: number | null;
+    ack_at?: number | null;
+    command_id?: string | null;
+  };
+  stop_reason?: string | null;
+  error_code?: string | null;
+  error_message?: string | null;
+  cu_spent?: number;
+  cu_baseline_at_start?: number;
+  verified_states?: Array<{ epoch: number; drive_folder_id: string; verified_at?: string }>;
+  latest_verified_state_epoch?: number | null;
+  latest_verified_state_folder_id?: string | null;
+  pinned_state_folder_id?: string | null;
+  resume_from_epoch?: number | null;
+  resume_from_run_id?: string | null;
+  artifacts_cleaned?: boolean;
+  artifacts_cleaned_at?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface TrainRunDetail extends TrainRunRecord {
+  checkpoints: TrainCheckpointRecord[];
+  job?: Record<string, unknown> | null;
+  instance?: TrainSlotInstance | null;
+}
+
+export interface FizgigMountedLoraRef {
+  source_kind: 'checkpoint' | 'model_library';
+  id: string;
+  run_id?: string;
+  filename?: string;
+  size_bytes?: number;
+}
+
+export interface FizgigSessionPreviewResponse {
+  enabled: boolean;
+  connection_mode: string;
+  public_url: string;
+  public_url_configured: boolean;
+  arch_list: string[];
+  requested_spec: { variant: string; accelerator: string; shape: string };
+  hourly_cu_rate: number | null;
+  rate_source?: string | null;
+  mounted_datasets: Array<{ id: string; name: string; target_arch: string; included_count: number }>;
+  mounted_base_models: Record<string, Record<string, TrainBaseModelComponent>>;
+  mounted_loras: FizgigMountedLoraRef[];
+  sync_state_enabled: boolean;
+  retain_idle_minutes: number;
+  max_runtime_minutes: number;
+  slot: TrainingSlotStatus;
+  can_hot_reuse: boolean;
+  hot_reuse_reason?: string | null;
+  output_sync_notice: string;
+}
+
+export interface FizgigSessionRecord {
+  id: string;
+  owner_id: string;
+  run_id: string;
+  job_id: string | null;
+  instance_id: string | null;
+  lease_id?: string | null;
+  state: FizgigSessionState;
+  version: number;
+  name: string;
+  account_id?: string | null;
+  drive_account_id?: string | null;
+  arch_list: string[];
+  mounted_dataset_ids: string[];
+  mounted_loras: FizgigMountedLoraRef[];
+  requested_spec?: { key?: { variant?: string; accelerator?: string; shape?: string } } | null;
+  actual_spec?: { variant?: string; accelerator?: string; shape?: string } | null;
+  sync_state_enabled: boolean;
+  max_runtime_minutes: number;
+  max_cu_budget?: number | null;
+  remote_port?: number;
+  training_active: boolean;
+  last_proxy_activity_at?: string | null;
+  pending_sync_files: number;
+  synced_checkpoint_count: number;
+  public_url?: string;
+  close_reason?: string | null;
+  instance?: TrainSlotInstance | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface FizgigHandoffResponse {
+  session_id: string;
+  handoff_url: string;
+  public_url: string;
+  ticket: string;
+  expires_in: number;
+}
+
+/** Submit one-time POST handoff ticket to Native Fizgig gateway in a new browser tab. */
+export function submitFizgigHandoff(
+  doc: Document,
+  handoff: Pick<FizgigHandoffResponse, 'handoff_url' | 'ticket'>,
+): void {
+  let policy = doc.querySelector<HTMLMetaElement>('meta[name="referrer"]');
+  if (!policy) {
+    policy = doc.createElement('meta');
+    policy.name = 'referrer';
+    doc.head.append(policy);
+  }
+  policy.content = 'strict-origin-when-cross-origin';
+  const form = doc.createElement('form');
+  form.method = 'POST';
+  form.action = handoff.handoff_url;
+  form.target = '_blank';
+  const input = doc.createElement('input');
+  input.type = 'hidden';
+  input.name = 'ticket';
+  input.value = handoff.ticket;
+  form.append(input);
+  doc.body.append(form);
+  form.submit();
+  form.remove();
+}
+
+export function trainSampleThumbUrl(runId: string, ckptId: string, promptIdx: number): string {
+  const token = sessionToken();
+  const base = `${API_BASE}/api/gpu/train/runs/${encodeURIComponent(runId)}/samples/${encodeURIComponent(ckptId)}/${promptIdx}/thumb`;
+  return token ? `${base}?token=${encodeURIComponent(token)}` : base;
+}
+
+export async function getTrainingSlot(): Promise<TrainingSlotStatus> {
+  return apiFetch<TrainingSlotStatus>('/api/gpu/train/slot');
+}
+
+export async function getTrainRecipes(gpu?: string): Promise<TrainRecipesResponse> {
+  const qs = gpu ? `?gpu=${encodeURIComponent(gpu)}` : '';
+  return apiFetch<TrainRecipesResponse>(`/api/gpu/train/recipes${qs}`);
+}
+
+export async function previewTrainRun(body: Record<string, unknown>): Promise<TrainRunPreviewResponse> {
+  return apiFetch<TrainRunPreviewResponse>(
+    '/api/gpu/train/runs/preview',
+    { method: 'POST', body: JSON.stringify(body) },
+    30000,
+  );
+}
+
+export async function submitTrainRun(
+  body: Record<string, unknown>,
+  idempotencyKey = makeIdempotencyKey('trun'),
+): Promise<TrainRunRecord> {
+  return apiFetch<TrainRunRecord>(
+    '/api/gpu/train/runs',
+    {
+      method: 'POST',
+      headers: { 'Idempotency-Key': idempotencyKey },
+      body: JSON.stringify(body),
+    },
+    60000,
+  );
+}
+
+export async function listTrainRuns(datasetId?: string, limit = 50): Promise<TrainRunRecord[]> {
+  const qs = new URLSearchParams({ limit: String(limit) });
+  if (datasetId) qs.set('dataset_id', datasetId);
+  const res = await apiFetch<{ runs: TrainRunRecord[] }>(`/api/gpu/train/runs?${qs.toString()}`);
+  return res.runs || [];
+}
+
+export async function getTrainRunDetail(runId: string): Promise<TrainRunDetail> {
+  return apiFetch<TrainRunDetail>(`/api/gpu/train/runs/${encodeURIComponent(runId)}`);
+}
+
+export async function stopTrainRun(
+  runId: string,
+  mode: 'save_and_stop' | 'force_abort' = 'save_and_stop',
+): Promise<TrainRunRecord> {
+  return apiFetch<TrainRunRecord>(
+    `/api/gpu/train/runs/${encodeURIComponent(runId)}/stop`,
+    { method: 'POST', body: JSON.stringify({ mode }) },
+    20000,
+  );
+}
+
+export async function resumeTrainRun(
+  runId: string,
+  body: {
+    name?: string;
+    account_id?: string | null;
+    requested_spec?: Record<string, unknown> | null;
+    max_train_epochs?: number;
+    max_cu_budget?: number | null;
+    post_completion_retention?: { mode: 'save' | 'retain'; idle_minutes: number };
+  },
+  idempotencyKey = makeIdempotencyKey('tresume'),
+): Promise<TrainRunRecord> {
+  return apiFetch<TrainRunRecord>(
+    `/api/gpu/train/runs/${encodeURIComponent(runId)}/resume`,
+    {
+      method: 'POST',
+      headers: { 'Idempotency-Key': idempotencyKey },
+      body: JSON.stringify(body),
+    },
+    30000,
+  );
+}
+
+export async function promoteTrainCheckpoint(
+  runId: string,
+  ckptId: string,
+  body: {
+    filename?: string;
+    display_name?: string;
+    relative_path?: string;
+    trigger_words?: string[];
+  } = {},
+  idempotencyKey = makeIdempotencyKey('tpromote'),
+): Promise<{ checkpoint: TrainCheckpointRecord; model: Record<string, unknown>; idempotent: boolean }> {
+  return apiFetch<{ checkpoint: TrainCheckpointRecord; model: Record<string, unknown>; idempotent: boolean }>(
+    `/api/gpu/train/runs/${encodeURIComponent(runId)}/checkpoints/${encodeURIComponent(ckptId)}/promote`,
+    {
+      method: 'POST',
+      headers: { 'Idempotency-Key': idempotencyKey },
+      body: JSON.stringify(body),
+    },
+    120000,
+  );
+}
+
+export async function cleanupTrainRunArtifacts(
+  runId: string,
+  body: { delete_unpromoted_checkpoints: boolean; delete_state: boolean },
+): Promise<{
+  run_id: string;
+  cleaned_checkpoint_ids: string[];
+  cleaned_state_folder_ids: string[];
+  freed_bytes: number;
+  samples_preserved: boolean;
+  promoted_models_preserved: boolean;
+}> {
+  return apiFetch(
+    `/api/gpu/train/runs/${encodeURIComponent(runId)}/cleanup-artifacts`,
+    { method: 'POST', body: JSON.stringify(body) },
+    60000,
+  );
+}
+
+export async function previewFizgigSession(body: Record<string, unknown>): Promise<FizgigSessionPreviewResponse> {
+  return apiFetch<FizgigSessionPreviewResponse>(
+    '/api/gpu/train/fizgig/sessions/preview',
+    { method: 'POST', body: JSON.stringify(body) },
+    30000,
+  );
+}
+
+export async function startFizgigSession(
+  body: Record<string, unknown>,
+  idempotencyKey = makeIdempotencyKey('fzsess'),
+): Promise<FizgigSessionRecord> {
+  return apiFetch<FizgigSessionRecord>(
+    '/api/gpu/train/fizgig/sessions',
+    {
+      method: 'POST',
+      headers: { 'Idempotency-Key': idempotencyKey },
+      body: JSON.stringify(body),
+    },
+    60000,
+  );
+}
+
+export async function getActiveFizgigSession(): Promise<FizgigSessionRecord | null> {
+  const res = await apiFetch<{ session: FizgigSessionRecord | null }>('/api/gpu/train/fizgig/sessions/active');
+  return res.session || null;
+}
+
+export async function getFizgigSession(sessionId: string): Promise<FizgigSessionRecord> {
+  return apiFetch<FizgigSessionRecord>(`/api/gpu/train/fizgig/sessions/${encodeURIComponent(sessionId)}`);
+}
+
+export async function issueFizgigHandoff(sessionId: string): Promise<FizgigHandoffResponse> {
+  return apiFetch<FizgigHandoffResponse>(
+    `/api/gpu/train/fizgig/sessions/${encodeURIComponent(sessionId)}/handoff`,
+    { method: 'POST', body: JSON.stringify({}) },
+    20000,
+  );
+}
+
+export async function closeFizgigSession(sessionId: string, force = false): Promise<FizgigSessionRecord> {
+  return apiFetch<FizgigSessionRecord>(
+    `/api/gpu/train/fizgig/sessions/${encodeURIComponent(sessionId)}/close`,
+    { method: 'POST', body: JSON.stringify({ force }) },
+    30000,
+  );
+}

@@ -229,6 +229,7 @@ const DOMAIN_TONE_CLASS: Record<ReturnType<typeof domainBadgeTone>, string> = {
   native: styles.domainNative,
   reverse: styles.domainCreation,
   cpu: styles.domainCpu,
+  training: styles.domainTraining,
 };
 
 const HISTORY_COLLAPSED_LIMIT = 8;

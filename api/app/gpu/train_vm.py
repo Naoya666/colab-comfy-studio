@@ -12,7 +12,21 @@ import time
 from pathlib import Path
 from typing import Any
 
-from .reverse_vm import _lock, _private_write, _process_alive, _process_stat, _write_private_atomic
+try:
+    from .reverse_vm import _lock, _private_write, _process_stat, _write_private_atomic
+except ImportError:  # Executed standalone on remote Colab VM via `sys.path.insert(0, str(root))`
+    from reverse_vm import _lock, _private_write, _process_stat, _write_private_atomic
+
+
+def _process_alive(pid: int, start_id: Any = None) -> bool:
+    if not isinstance(pid, int) or pid <= 1:
+        return False
+    stat = _process_stat(Path(f"/proc/{pid}/stat"))
+    if stat is None or stat[0] == "Z":
+        return False
+    if start_id is not None and stat[2] != start_id:
+        return False
+    return True
 
 TRAIN_WORK_ROOT = Path("/content/ai-studio/train-executions")
 TRUSTED_TRAIN_FILES = ("train_worker.py",)
@@ -154,6 +168,14 @@ def train_probe(
             status["state"] = "failed"
             status.setdefault("error_code", "train_worker_exited")
             status.setdefault("error_message", "远端训练守护进程意外退出")
+            wlog = root / "worker.log"
+            if wlog.is_file():
+                try:
+                    tail = wlog.read_text(encoding="utf-8", errors="ignore").splitlines()[-30:]
+                    if tail and not status.get("tail_log"):
+                        status["tail_log"] = tail
+                except OSError:
+                    pass
         return status
 
 

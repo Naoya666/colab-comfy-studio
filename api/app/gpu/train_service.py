@@ -396,6 +396,7 @@ class TrainRunService:
         if not created:
             return run_row
 
+        resolved_account_id = explicit_account_id or (active_inst.get("account_id") if active_inst else None)
         job_data = {
             "state": "queued",
             "provider": provider_name,
@@ -403,9 +404,10 @@ class TrainRunService:
             "workflow_key": "tool/lora-train",
             "workflow_version": "1",
             "instance_pool": POOL_TRAINING,
-            "account_id": explicit_account_id or (active_inst.get("account_id") if active_inst else None),
-            "account_selection_mode": "explicit" if explicit_account_id else "auto",
-            "auto_select_account": not bool(explicit_account_id),
+            "account_id": resolved_account_id,
+            "requested_account_id": resolved_account_id,
+            "account_selection_mode": "explicit" if resolved_account_id else "auto",
+            "auto_select_account": not bool(resolved_account_id),
             "drive_account_id": drive_account_id,
             "requested_spec": {"key": spec},
             "initial_requested_spec": {"key": spec},
@@ -625,6 +627,7 @@ class TrainRunService:
             "workflow_version": "1",
             "instance_pool": POOL_TRAINING,
             "account_id": explicit_account_id,
+            "requested_account_id": explicit_account_id,
             "account_selection_mode": "explicit" if explicit_account_id else "auto",
             "auto_select_account": not bool(explicit_account_id),
             "drive_account_id": child_data["drive_account_id"],

@@ -1,6 +1,6 @@
 import type { GpuAccount, GpuInstance } from '../components/AccountDirectory';
 
-export type InstancePool = 'native' | 'reverse' | 'cpu_transfer';
+export type InstancePool = 'native' | 'reverse' | 'cpu_transfer' | 'training';
 
 export function instanceIdOfCard(instance: Pick<GpuInstance, 'id' | 'instance_id'> | null | undefined): string {
   if (!instance) return '';
@@ -33,12 +33,18 @@ export function domainBadgeLabel(
 ): string {
   if (typeof instanceOrPool === 'string' || instanceOrPool == null) {
     const norm = String(instanceOrPool || '').toLowerCase();
+    if (norm === 'training') return '炼丹池';
     if (norm === 'reverse' || norm === 'image_reverse') return '图片反推';
     if (norm === 'cpu_transfer' || norm === 'ephemeral') return 'CPU 传输';
     return '原生 ComfyUI';
   }
   if (isCpuInstance(instanceOrPool)) return 'CPU 传输';
   const norm = String(instanceOrPool.instance_pool || '').toLowerCase();
+  if (norm === 'training') {
+    if (instanceOrPool.active_mode === 'native_webui') return '原生 Fizgig';
+    if (instanceOrPool.active_mode === 'headless') return '轻炼丹';
+    return '炼丹池';
+  }
   if (norm === 'reverse' || norm === 'image_reverse') return '图片反推';
   if (norm === 'cpu_transfer' || norm === 'ephemeral') return 'CPU 传输';
   return '原生 ComfyUI';
@@ -46,15 +52,17 @@ export function domainBadgeLabel(
 
 export function domainBadgeTone(
   instanceOrPool: Partial<GpuInstance> | string | null | undefined,
-): 'native' | 'reverse' | 'cpu' {
+): 'native' | 'reverse' | 'cpu' | 'training' {
   if (typeof instanceOrPool === 'string' || instanceOrPool == null) {
     const norm = String(instanceOrPool || '').toLowerCase();
+    if (norm === 'training') return 'training';
     if (norm === 'cpu_transfer' || norm === 'ephemeral') return 'cpu';
     if (norm === 'reverse' || norm === 'image_reverse') return 'reverse';
     return 'native';
   }
   if (isCpuInstance(instanceOrPool)) return 'cpu';
   const norm = String(instanceOrPool.instance_pool || '').toLowerCase();
+  if (norm === 'training') return 'training';
   if (norm === 'cpu_transfer' || norm === 'ephemeral') return 'cpu';
   if (norm === 'reverse' || norm === 'image_reverse') return 'reverse';
   return 'native';

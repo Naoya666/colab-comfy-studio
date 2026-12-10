@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import os
+import time
 from dataclasses import dataclass
 from typing import Protocol
 
@@ -465,6 +466,7 @@ class MockGPUExecutor:
             "tail_log": [f"[mock-train] started mode={mode} commit={payload.get('pinned_commit', '')[:12]}"],
             "ack_command_id": None,
             "pause_requested_at": None,
+            "pause_requested_ts": None,
             "upload_requests": {},
             "completed_uploads": {},
             "expired_grants": set(),
@@ -477,6 +479,7 @@ class MockGPUExecutor:
             "grant_expired_once": bool(getattr(self, "mock_upload_fault", None) == "grant_expired_once"),
             "upload_always_fail": bool(getattr(self, "mock_upload_fault", None) == "always_fail"),
             "pause_delay_polls": int(getattr(self, "mock_pause_delay_polls", 0)),
+            "pause_delay_seconds": float(getattr(self, "mock_pause_delay_seconds", 0.0) or 0.0),
             "preempt_at_step": getattr(self, "mock_runtime_preempt_at_step", None),
         }
         return res
@@ -557,6 +560,7 @@ class MockGPUExecutor:
                 }
             if req_mode == "save_and_stop" and tr["pause_requested_at"] is None:
                 tr["pause_requested_at"] = tr["tick"]
+                tr["pause_requested_ts"] = time.time()
                 tr["tail_log"].append("[mock-train] received save_and_stop -> wrote .pause_requested")
 
         # Process grants for pending upload requests
@@ -631,6 +635,24 @@ class MockGPUExecutor:
             if tr["current_epoch"] < tr["total_epochs"] and tr["pause_requested_at"] is None:
                 tr["current_epoch"] += 1
                 tr["current_step"] = tr["current_epoch"] * tr["steps_per_epoch"]
+                if tr["preempt_at_step"] is not None and tr["current_step"] >= int(tr["preempt_at_step"]):
+                    MockWorkerSessions.finish(state["runtime"], state["owner_id"], execution_id)
+                    self._active = max(0, self._active - 1)
+                    return {
+                        "execution_id": execution_id,
+                        "mode": "headless",
+                        "state": "runtime_missing",
+                        "stage": "train_loop",
+                        "error_code": "gpu_runtime_missing",
+                        "error_message": f"mock Colab runtime preempted at step {tr['current_step']}",
+                        "training_active": False,
+                        "tail_log": list(tr["tail_log"][-200:]),
+                        "upload_requests": [],
+                        "completed_uploads": [],
+                        "expired_grants": [],
+                        "pending_sync_files": 0,
+                        "ssh_host_pubkeys": tr["ssh_host_pubkeys"],
+                    }
                 loss = round(max(0.02, 0.45 / (tr["current_epoch"] + 1)), 5)
                 tr["metrics_seq"] += 1
                 tr["loss_points"].append({"seq": tr["metrics_seq"], "step": tr["current_step"], "loss": loss})
@@ -693,7 +715,12 @@ class MockGPUExecutor:
         remote_state = "running"
         if tr["pause_requested_at"] is not None:
             stage = "graceful_stopping"
-            if (tr["tick"] - tr["pause_requested_at"]) >= tr["pause_delay_polls"] and pending_cnt == 0:
+            polls_ready = (tr["tick"] - tr["pause_requested_at"]) >= tr["pause_delay_polls"]
+            secs_ready = (
+                tr["pause_delay_seconds"] <= 0
+                or (tr["pause_requested_ts"] is not None and (time.time() - tr["pause_requested_ts"]) >= tr["pause_delay_seconds"])
+            )
+            if polls_ready and secs_ready and pending_cnt == 0:
                 remote_state = "stopped_early"
                 stage = "finalize"
                 MockWorkerSessions.finish(state["runtime"], state["owner_id"], execution_id)
@@ -716,6 +743,15 @@ class MockGPUExecutor:
                 "current_step": tr["current_step"],
                 "total_steps": tr["total_epochs"] * tr["steps_per_epoch"],
                 "loss_ema": tr["loss_points"][-1]["loss"] if tr["loss_points"] else None,
+            },
+            "telemetry": {
+                "vram_used_bytes": int(5.4 * (1024**3)),
+                "vram_total_bytes": int(24.0 * (1024**3)),
+                "ram_used_bytes": int(6.2 * (1024**3)),
+                "ram_total_bytes": int(53.0 * (1024**3)),
+                "disk_free_bytes": int(68.0 * (1024**3)),
+                "disk_total_bytes": int(112.0 * (1024**3)),
+                "sampled_at": time.time(),
             },
             "metrics_seq": tr["metrics_seq"],
             "loss_points": list(tr["loss_points"]),

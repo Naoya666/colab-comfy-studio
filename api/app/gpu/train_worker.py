@@ -20,9 +20,11 @@ import hashlib
 import io
 import json
 import os
+import queue
 import re
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import threading
@@ -68,11 +70,17 @@ _SHA40_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 _STEP_LOSS_RE = re.compile(
     r"(?:epoch\s*[:=]?\s*(?P<epoch>\d+)(?:/(?P<total_epochs>\d+))?)?"
     r".*?(?:step\s*[:=]?\s*(?P<step>\d+)(?:/(?P<total_steps>\d+))?)"
-    r".*?(?:loss\s*[:=]?\s*(?P<loss>[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?\d+)?))",
+    r".*?(?:(?:avr_)?loss\s*[:=]?\s*(?P<loss>[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?\d+)?))",
+    re.IGNORECASE,
+)
+_LOSS_STEP_RE = re.compile(
+    r"(?:epoch\s*[:=]?\s*(?P<epoch>\d+)(?:/(?P<total_epochs>\d+))?)?"
+    r".*?(?:(?:avr_)?loss\s*[:=]?\s*(?P<loss>[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?\d+)?))"
+    r".*?(?:step\s*[:=]?\s*(?P<step>\d+)(?:/(?P<total_steps>\d+))?)",
     re.IGNORECASE,
 )
 _LR_RE = re.compile(r"\blr\s*[:=]\s*([0-9]+(?:\.[0-9]+)?(?:[eE][+-]?\d+)?)", re.IGNORECASE)
-_IT_S_RE = re.compile(r"([0-9]+(?:\.[0-9]+)?)\s*(?:it/s|s/it)", re.IGNORECASE)
+_IT_S_RE = re.compile(r"([0-9]+(?:\.[0-9]+)?)\s*(it/s|s/it|s/step)", re.IGNORECASE)
 _EPOCH_STATE_DIR_RE = re.compile(r".*?-(\d{3,8})-state$")
 _RANGE_END_RE = re.compile(r"bytes\s*=\s*\d+-(\d+)", re.IGNORECASE)
 
@@ -175,7 +183,17 @@ def build_sanitized_webui_env(
         upper = key.upper()
         if any(
             marker in upper
-            for marker in ("DRIVE_TOKEN", "GOOGLE_TOKEN", "OAUTH", "REFRESH_TOKEN", "HF_TOKEN", "HUGGING_FACE", "CIVITAI")
+            for marker in (
+                "DRIVE_TOKEN",
+                "DRIVE_ACCESS",
+                "ACCESS_TOKEN",
+                "GOOGLE_TOKEN",
+                "OAUTH",
+                "REFRESH_TOKEN",
+                "HF_TOKEN",
+                "HUGGING_FACE",
+                "CIVITAI",
+            )
         ):
             env.pop(key, None)
     env["PYTHONNOUSERSITE"] = "1"
@@ -293,28 +311,66 @@ def ensure_fizgig_environment(
     req_file = repo_dir / "requirements.txt"
     if req_file.is_file():
         filtered = _filter_requirements_lines(req_file.read_text(encoding="utf-8", errors="ignore").splitlines())
-        filtered_req = fizgig_root / "requirements.pruned.txt"
-        filtered_req.write_text("\n".join(filtered) + "\n", encoding="utf-8")
-        if uv_bin:
+        extra_index_urls: list[str] = []
+        torch_lines: list[str] = []
+        rest_lines: list[str] = []
+        for line in filtered:
+            if line.startswith("--extra-index-url") or line.startswith("--index-url"):
+                parts = line.split(None, 1)
+                if len(parts) == 2 and parts[1].strip():
+                    extra_index_urls.append(parts[1].strip())
+                continue
+            pkg_name = re.split(r"[<>=!~;\[\s@]", line, maxsplit=1)[0].strip().lower().replace("_", "-")
+            if pkg_name in {"torch", "torchvision", "torchaudio"}:
+                torch_lines.append(line)
+            else:
+                rest_lines.append(line)
+
+        def _run_install(cmd: list[str], step_label: str) -> None:
             if log_cb:
-                log_cb("[env] installing pruned Fizgig dependencies via uv (T4 OOM-safe)")
-            subprocess.run(
-                [uv_bin, "pip", "install", "--python", str(venv_python), "-r", str(filtered_req)],
-                check=True,
+                log_cb(f"[env] {step_label}")
+            proc = subprocess.run(
+                cmd,
                 env=install_env,
                 capture_output=True,
                 text=True,
                 timeout=600,
             )
-        else:
-            subprocess.run(
-                [str(venv_python), "-m", "pip", "install", "--no-cache-dir", "-r", str(filtered_req)],
-                check=True,
-                env=install_env,
-                capture_output=True,
-                text=True,
-                timeout=600,
-            )
+            if proc.returncode != 0:
+                tail_err = ((proc.stderr or "") + "\n" + (proc.stdout or "")).strip().splitlines()[-12:]
+                raise RuntimeError(f"{step_label} failed (rc={proc.returncode}): {' | '.join(tail_err)}")
+
+        if torch_lines:
+            torch_req = fizgig_root / "requirements.torch.txt"
+            torch_req.write_text("\n".join(torch_lines) + "\n", encoding="utf-8")
+            if uv_bin:
+                cmd = [uv_bin, "pip", "install", "--python", str(venv_python)]
+                for idx_url in extra_index_urls:
+                    cmd.extend(["--extra-index-url", idx_url])
+                if extra_index_urls:
+                    cmd.extend(["--index-strategy", "unsafe-best-match"])
+                cmd.extend(["-r", str(torch_req)])
+                _run_install(cmd, "installing torch/torchvision via uv (CUDA index, OOM-safe)")
+            else:
+                cmd = [str(venv_python), "-m", "pip", "install", "--no-cache-dir"]
+                for idx_url in extra_index_urls:
+                    cmd.extend(["--extra-index-url", idx_url])
+                cmd.extend(["-r", str(torch_req)])
+                _run_install(cmd, "installing torch/torchvision via pip")
+
+        if rest_lines:
+            filtered_req = fizgig_root / "requirements.pruned.txt"
+            filtered_req.write_text("\n".join(rest_lines) + "\n", encoding="utf-8")
+            if uv_bin:
+                _run_install(
+                    [uv_bin, "pip", "install", "--python", str(venv_python), "-r", str(filtered_req)],
+                    "installing pruned Fizgig dependencies via uv (PyPI)",
+                )
+            else:
+                _run_install(
+                    [str(venv_python), "-m", "pip", "install", "--no-cache-dir", "-r", str(filtered_req)],
+                    "installing pruned Fizgig dependencies via pip",
+                )
 
     _atomic_json(marker, {"commit": pinned_commit.lower(), "installed_at": time.time()})
     return repo_dir, venv_python
@@ -512,6 +568,7 @@ class OutputSyncSidecar:
         max_sync_file_bytes: int = 4096 * 1024 * 1024,
         artifact_origin_default: str = "headless_train",
         http_put_fn=None,
+        log_cb=None,
     ):
         self.output_dir = Path(output_dir)
         self.work_dir = Path(work_dir)
@@ -519,6 +576,7 @@ class OutputSyncSidecar:
         self.max_sync_file_bytes = int(max_sync_file_bytes)
         self.artifact_origin_default = artifact_origin_default
         self._http_put_fn = http_put_fn
+        self._log_cb = log_cb
 
         self._lock = threading.Lock()
         self._observations: dict[str, tuple[int, int, int]] = {}  # rel_path -> (size, mtime_ns, stable_ticks)
@@ -561,6 +619,8 @@ class OutputSyncSidecar:
             return None
         if parts[0] == "imported":
             return None  # Pre-mounted LoRAs for Repair Studio are inputs, not new outputs
+        if self.artifact_origin_default == "native_train" and len(parts) > 1 and parts[0].startswith("trn_"):
+            return None  # Headless run outputs already synced by their own run worker
 
         # Check if inside a *-state/ directory
         for p in parts[:-1]:
@@ -590,6 +650,8 @@ class OutputSyncSidecar:
             if classified is None:
                 continue
             kind, state_epoch, state_dir_name = classified
+            if kind == "state_file" and not (path.parent / "training_state.json").is_file():
+                continue  # Wait until Fizgig writes the atomic commit marker
             try:
                 st = path.stat()
             except OSError:
@@ -720,6 +782,13 @@ class OutputSyncSidecar:
                 and fk not in self._acked_keys
                 and fk not in self._in_progress
             ]
+        # Upload `training_state.json` last within a state directory so the commit marker arrives after weights/optimizer
+        candidates.sort(
+            key=lambda item: (
+                1 if (item[1].get("kind") == "state_file" and item[1].get("filename") == "training_state.json") else 0,
+                str(item[1].get("rel_path") or ""),
+            )
+        )
 
         for file_key, req, grant in candidates:
             upload_url = grant.get("upload_url") if isinstance(grant, dict) else None
@@ -760,8 +829,11 @@ class OutputSyncSidecar:
             except PermissionError:
                 with self._lock:
                     self._expired_grants.add(file_key)
-            except Exception:
-                pass
+                if self._log_cb:
+                    self._log_cb(f"[sidecar] grant expired for {req['rel_path']}, requesting fresh grant")
+            except Exception as exc:
+                if self._log_cb:
+                    self._log_cb(f"[sidecar] upload error for {req['rel_path']}: {exc}")
             finally:
                 with self._lock:
                     self._in_progress.discard(file_key)
@@ -875,6 +947,55 @@ class TrainWorkerRunner:
         self._state = "running"
         self._error_code: str | None = None
         self._error_message: str | None = None
+        self._last_telemetry_ts: float = 0.0
+        self._cached_telemetry: dict[str, Any] = {}
+
+    def _sample_telemetry(self) -> dict[str, Any]:
+        now = time.time()
+        if self._cached_telemetry and (now - self._last_telemetry_ts) < 10.0:
+            return dict(self._cached_telemetry)
+        snap: dict[str, Any] = {"sampled_at": now}
+        try:
+            disk_target = self.fizgig_root if self.fizgig_root.exists() else Path("/")
+            usage = shutil.disk_usage(disk_target)
+            snap["disk_total_bytes"] = int(usage.total)
+            snap["disk_free_bytes"] = int(usage.free)
+            snap["disk_used_bytes"] = int(usage.used)
+        except Exception:
+            pass
+        try:
+            meminfo: dict[str, int] = {}
+            for line in Path("/proc/meminfo").read_text(encoding="utf-8", errors="ignore").splitlines():
+                parts = line.split(":")
+                if len(parts) == 2:
+                    key = parts[0].strip()
+                    vals = parts[1].strip().split()
+                    if vals and vals[0].isdigit():
+                        meminfo[key] = int(vals[0]) * 1024
+            if "MemTotal" in meminfo and "MemAvailable" in meminfo:
+                snap["ram_total_bytes"] = meminfo["MemTotal"]
+                snap["ram_free_bytes"] = meminfo["MemAvailable"]
+                snap["ram_used_bytes"] = max(0, meminfo["MemTotal"] - meminfo["MemAvailable"])
+        except Exception:
+            pass
+        try:
+            out = subprocess.check_output(
+                ["nvidia-smi", "--query-gpu=name,memory.used,memory.total", "--format=csv,noheader,nounits"],
+                text=True,
+                timeout=3,
+                stderr=subprocess.DEVNULL,
+            ).strip()
+            if out:
+                parts = [p.strip() for p in out.splitlines()[0].split(",")]
+                if len(parts) >= 3:
+                    snap["gpu_name"] = parts[0]
+                    snap["vram_used_bytes"] = int(float(parts[1]) * 1024 * 1024)
+                    snap["vram_total_bytes"] = int(float(parts[2]) * 1024 * 1024)
+        except Exception:
+            pass
+        self._cached_telemetry = snap
+        self._last_telemetry_ts = now
+        return dict(snap)
 
     def _log(self, msg: str) -> None:
         cleaned = sanitize_log_line(msg)
@@ -944,6 +1065,7 @@ class TrainWorkerRunner:
             "state": self._state,
             "stage": self.progress.get("stage"),
             "progress": dict(self.progress),
+            "telemetry": self._sample_telemetry(),
             "metrics_seq": self.metrics_seq,
             "loss_points": self.loss_points[-100:],
             "tail_log": self.tail_log[-MAX_TAIL_LOG_LINES:],
@@ -961,7 +1083,7 @@ class TrainWorkerRunner:
         _atomic_json(self.work_dir / "status.json", doc)
 
     def _parse_training_line(self, line: str) -> None:
-        m = _STEP_LOSS_RE.search(line)
+        m = _STEP_LOSS_RE.search(line) or _LOSS_STEP_RE.search(line)
         if not m:
             return
         step = int(m.group("step"))
@@ -979,7 +1101,12 @@ class TrainWorkerRunner:
             self.progress["lr"] = float(lr_m.group(1))
         it_m = _IT_S_RE.search(line)
         if it_m:
-            self.progress["it_per_sec"] = float(it_m.group(1))
+            val = float(it_m.group(1))
+            unit = (it_m.group(2) or "").lower()
+            if unit in {"s/it", "s/step"} and val > 0:
+                self.progress["it_per_sec"] = round(1.0 / val, 4)
+            else:
+                self.progress["it_per_sec"] = val
         self.metrics_seq += 1
         self.loss_points.append({"seq": self.metrics_seq, "step": step, "loss": round(loss, 6)})
         if len(self.loss_points) > 500:
@@ -1016,7 +1143,95 @@ class TrainWorkerRunner:
             staged_dirs.append(ds_root)
         return staged_dirs
 
+    @staticmethod
+    def _start_line_reader(proc: subprocess.Popen) -> queue.Queue[str | None]:
+        q: queue.Queue[str | None] = queue.Queue()
+
+        def _reader() -> None:
+            try:
+                if proc.stdout:
+                    for raw in iter(proc.stdout.readline, ""):
+                        q.put(raw)
+            except Exception:
+                pass
+            finally:
+                q.put(None)
+
+        threading.Thread(target=_reader, daemon=True, name="train-stdout-reader").start()
+        return q
+
+    def _stage_resume_state(self) -> None:
+        resume_dir_raw = self.payload.get("resume_state_dir")
+        state_files = self.payload.get("resume_state_files") or []
+        if not resume_dir_raw or not state_files:
+            return
+        resume_dir = Path(str(resume_dir_raw))
+        resume_dir.mkdir(parents=True, exist_ok=True)
+        for item in state_files:
+            fname = Path(str(item.get("filename") or "")).name
+            if not fname:
+                continue
+            dest = resume_dir / fname
+            if dest.is_file() and dest.stat().st_size > 0:
+                continue
+            signed_url = item.get("download_url")
+            file_id = item.get("drive_file_id")
+            if signed_url:
+                _download_stream_to_file(str(signed_url), dest)
+            elif file_id:
+                tok = self._read_drive_token()
+                if not tok:
+                    raise RuntimeError("resume_state_download_missing_token")
+                url = f"https://www.googleapis.com/drive/v3/files/{quote(str(file_id), safe='')}?alt=media"
+                _download_stream_to_file(url, dest, {"Authorization": f"Bearer {tok}"})
+        self._log(f"[resume] staged {len(state_files)} state files into {resume_dir}")
+
+    def _record_fizgig_history(self, repo_dir: Path, *, result: str, started_at: float) -> None:
+        """Register headless run in Fizgig `user_data/runs.json` for seamless 5s hot-switch Heatmaps & Loss inspection."""
+        try:
+            user_data_dir = repo_dir / "user_data"
+            user_data_dir.mkdir(parents=True, exist_ok=True)
+            runs_path = user_data_dir / "runs.json"
+            existing: list[dict[str, Any]] = []
+            if runs_path.is_file():
+                try:
+                    loaded = json.loads(runs_path.read_text(encoding="utf-8"))
+                    if isinstance(loaded, list):
+                        existing = loaded
+                except (OSError, ValueError):
+                    existing = []
+            run_id = str(self.payload.get("run_id") or self.execution_id)
+            lora_name = re.sub(r"[^A-Za-z0-9._-]+", "_", str(self.payload.get("run_name") or run_id).strip()).strip("._-")[:80] or "lora_run"
+            entry = {
+                "id": run_id,
+                "source": "headless",
+                "family": str(self.payload.get("cli_family") or "anima"),
+                "lora": lora_name,
+                "output_dir": str(self.output_dir),
+                "image_folder": str(self.payload.get("dataset_image_dir") or ""),
+                "values": dict(self.payload.get("config") or {}),
+                "started_at": started_at,
+                "ended_at": time.time(),
+                "result": result,
+                "progress": dict(self.progress),
+            }
+            existing = [r for r in existing if not (isinstance(r, dict) and r.get("id") == run_id)]
+            existing.append(entry)
+            _atomic_json(runs_path, existing[-300:])
+        except Exception:
+            pass
+
     def _run_headless(self, repo_dir: Path, venv_python: Path) -> None:
+        started_at = time.time()
+        # Stage sample prompts file & resume state files before cache/train
+        sp_file = self.payload.get("sample_prompts_file")
+        sp_list = self.payload.get("sample_prompts") or []
+        if sp_file and sp_list:
+            sp_path = Path(str(sp_file))
+            sp_path.parent.mkdir(parents=True, exist_ok=True)
+            sp_path.write_text("\n".join(str(p).strip() for p in sp_list if str(p).strip()) + "\n", encoding="utf-8")
+        self._stage_resume_state()
+
         self._emit_status(stage="cache_features", training_active=True)
         cache_cmds = self.payload.get("cache_commands") or []
         train_cmd = self.payload.get("train_command") or []
@@ -1041,11 +1256,17 @@ class TrainWorkerRunner:
                 start_new_session=True,
             )
             self.active_proc = proc
-            while proc.poll() is None:
-                if proc.stdout:
-                    line = proc.stdout.readline()
-                    if line:
-                        self._log(line)
+            line_q = self._start_line_reader(proc)
+            eof = False
+            while proc.poll() is None or not eof:
+                try:
+                    item = line_q.get(timeout=0.5)
+                    if item is None:
+                        eof = True
+                    else:
+                        self._log(item)
+                except queue.Empty:
+                    pass
                 ctrl = self._read_control()
                 if ctrl and ctrl.get("requested_mode") == "force_abort":
                     self.ack_command_id = ctrl.get("command_id")
@@ -1064,6 +1285,7 @@ class TrainWorkerRunner:
             sync_state_enabled=bool(self.payload.get("sync_state_enabled", True)),
             max_sync_file_bytes=int(self.payload.get("max_sync_file_bytes") or 4096 * 1024 * 1024),
             artifact_origin_default="headless_train",
+            log_cb=self._log,
         )
         self.sidecar.start()
 
@@ -1079,13 +1301,22 @@ class TrainWorkerRunner:
             start_new_session=True,
         )
         self.active_proc = proc
+        line_q = self._start_line_reader(proc)
+        eof = False
         pause_written = False
-        while proc.poll() is None:
-            if proc.stdout:
-                line = proc.stdout.readline()
-                if line:
-                    self._log(line)
-                    self._parse_training_line(line)
+        while proc.poll() is None or not eof:
+            drained = 0
+            while drained < 32:
+                try:
+                    item = line_q.get(timeout=0.5 if drained == 0 else 0.0)
+                except queue.Empty:
+                    break
+                if item is None:
+                    eof = True
+                    break
+                self._log(item)
+                self._parse_training_line(item)
+                drained += 1
             self._process_sync_acks()
             ctrl = self._read_control()
             if ctrl:
@@ -1126,6 +1357,11 @@ class TrainWorkerRunner:
         if proc.returncode != 0 and not pause_written:
             raise RuntimeError(f"train_process_failed: rc={proc.returncode}")
         final_state = "stopped_early" if pause_written else "completed"
+        self._record_fizgig_history(
+            repo_dir,
+            result="paused" if pause_written else "finished",
+            started_at=started_at,
+        )
         self._emit_status(stage="finalize", state=final_state, training_active=False)
 
     def _run_native_webui(self, repo_dir: Path, venv_python: Path) -> None:
@@ -1144,6 +1380,7 @@ class TrainWorkerRunner:
             sync_state_enabled=bool(self.payload.get("sync_state_enabled", False)),
             max_sync_file_bytes=int(self.payload.get("max_sync_file_bytes") or 4096 * 1024 * 1024),
             artifact_origin_default="native_train",
+            log_cb=self._log,
         )
         self.sidecar.start()
 
@@ -1154,6 +1391,7 @@ class TrainWorkerRunner:
             user_data_dir=user_data_dir,
             venv_dir=self.fizgig_root / "venv",
         )
+        remote_port = int(self.payload.get("remote_port") or 8081)
         webui_cmd = self.payload.get("webui_command") or [
             str(venv_python),
             str(repo_dir / "fizgig.py"),
@@ -1161,11 +1399,11 @@ class TrainWorkerRunner:
             "--host",
             "127.0.0.1",
             "--port",
-            str(int(self.payload.get("remote_port") or 8081)),
+            str(remote_port),
         ]
 
         def _spawn_webui() -> subprocess.Popen:
-            return subprocess.Popen(
+            p = subprocess.Popen(
                 webui_cmd,
                 cwd=str(repo_dir),
                 env=webui_env,
@@ -1175,9 +1413,30 @@ class TrainWorkerRunner:
                 start_new_session=True,
             )
 
+            def _drain(proc_ref: subprocess.Popen) -> None:
+                try:
+                    if proc_ref.stdout:
+                        for raw in iter(proc_ref.stdout.readline, ""):
+                            self._log(raw)
+                except Exception:
+                    pass
+
+            threading.Thread(target=_drain, args=(p,), daemon=True, name="fizgig-webui-stdout").start()
+            return p
+
         proc = _spawn_webui()
         self.active_proc = proc
-        self._log("[webui] started fizgig.py --web on 127.0.0.1:8081 (zero Drive tokens in env)")
+        self._log(f"[webui] started fizgig.py --web on 127.0.0.1:{remote_port} (zero Drive tokens in env)")
+        # Wait until 127.0.0.1:<port> accepts TCP connections before signalling ready
+        ready_deadline = time.monotonic() + 45.0
+        while time.monotonic() < ready_deadline:
+            if proc.poll() is not None:
+                raise RuntimeError(f"fizgig_webui_exited_on_boot: rc={proc.returncode}")
+            try:
+                with socket.create_connection(("127.0.0.1", remote_port), timeout=1.0):
+                    break
+            except OSError:
+                time.sleep(0.4)
         self._emit_status(stage="native_ready", state="ready", training_active=False)
 
         while True:

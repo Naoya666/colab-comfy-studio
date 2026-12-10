@@ -125,8 +125,15 @@ export interface GpuInstance {
   account_id?: string | null;
   account_alias_snapshot?: string;
   provider?: 'mock' | 'colab' | string;
-  instance_pool?: 'native' | 'creation' | 'ephemeral' | string;
+  instance_pool?: 'native' | 'creation' | 'ephemeral' | 'reverse' | 'cpu_transfer' | 'training' | string;
   state?: string;
+  active_mode?: 'idle' | 'headless' | 'native_webui' | string;
+  training_active?: boolean;
+  train_run_id?: string | null;
+  fizgig_session_id?: string | null;
+  soft_deadline_epoch?: number | null;
+  actual_spec?: { variant?: string; accelerator?: string; shape?: string; [key: string]: unknown } | null;
+  version?: number;
   lifecycle?: string;
   retention_mode?: string;
   retain_idle_minutes?: number | null;

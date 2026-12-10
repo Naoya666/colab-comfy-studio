@@ -1,6 +1,18 @@
+import { useCallback, useState } from 'react';
 import { Database, Flame, Terminal } from 'lucide-react';
 import type { TrainSubTab } from '../lib/route-state';
+import type { CuAccount } from '../lib/gpu-api';
+import {
+  getTrainingSlot,
+  type FizgigMountedLoraRef,
+  type TrainingSlotStatus,
+} from '../lib/train-api';
+import { useSmartPoll } from '../lib/smart-poll';
+import type { GpuAccount } from '../components/AccountDirectory';
 import { DatasetWorkbench } from '../components/DatasetWorkbench';
+import { FizgigWorkbench } from '../components/FizgigWorkbench';
+import { TrainingStatusStrip } from '../components/TrainingStatusStrip';
+import { TrainRunsPanel } from '../components/TrainRunsPanel';
 import { Segmented } from '../components/ui';
 import styles from '../components/TrainStudio.module.css';
 
@@ -9,28 +21,82 @@ export function TrainStudioPage({
   onSubTabChange,
   datasetId,
   onDatasetIdChange,
+  runId = '',
+  onRunIdChange,
+  accounts = [],
+  balances,
   onOpenGallery,
+  onOpenInstanceCenter,
+  onTryLoraInCreate,
+  onRefreshInstances,
   onToast,
 }: {
   subTab: TrainSubTab;
   onSubTabChange: (next: TrainSubTab) => void;
   datasetId: string;
   onDatasetIdChange: (id: string) => void;
+  runId?: string;
+  onRunIdChange?: (id: string) => void;
+  accounts?: GpuAccount[];
+  balances?: CuAccount[];
   onOpenGallery?: () => void;
+  onOpenInstanceCenter?: () => void;
+  onTryLoraInCreate?: (modelName: string) => void;
+  onRefreshInstances?: () => void;
   onToast?: (message: string, tone?: 'info' | 'success' | 'warning' | 'error') => void;
 }) {
+  const [slot, setSlot] = useState<TrainingSlotStatus | null>(null);
+  const [localRunId, setLocalRunId] = useState(runId);
+  const [pendingRepairLora, setPendingRepairLora] = useState<FizgigMountedLoraRef | null>(null);
+
+  const effectiveRunId = onRunIdChange ? runId : localRunId;
+  const setEffectiveRunId = useCallback((nextId: string) => {
+    if (onRunIdChange) onRunIdChange(nextId);
+    else setLocalRunId(nextId);
+  }, [onRunIdChange]);
+
+  const pollSlot = useCallback(async (signal?: AbortSignal) => {
+    try {
+      const next = await getTrainingSlot();
+      if (!signal?.aborted) setSlot(next);
+    } catch {
+      // keep last known slot state on transient error
+    }
+  }, []);
+
+  useSmartPoll(pollSlot, {
+    enabled: true,
+    active: Boolean(slot?.occupied),
+    activeMs: 4000,
+    idleMs: 12000,
+  });
+
+  const handleRefreshSlot = useCallback(() => {
+    void pollSlot();
+    onRefreshInstances?.();
+  }, [pollSlot, onRefreshInstances]);
+
+  const handleOpenFizgig = useCallback((loraToMount?: FizgigMountedLoraRef) => {
+    if (loraToMount) setPendingRepairLora(loraToMount);
+    onSubTabChange('fizgig');
+  }, [onSubTabChange]);
+
+  const handleOpenRunDetail = useCallback((targetRunId: string) => {
+    setEffectiveRunId(targetRunId);
+    onSubTabChange('runs');
+  }, [setEffectiveRunId, onSubTabChange]);
+
   return (
     <div className={styles.trainShell} data-train-studio>
-      {/* Top Training Compute Status Strip */}
-      <div className={styles.statusStrip} aria-label="炼丹算力状态条">
-        <div className={styles.statusStripLeft}>
-          <span className={styles.statusDot} aria-hidden />
-          <div className="small">
-            <strong>炼丹算力池（training）</strong>
-            <span className="muted"> · 当前无活跃训练实例（0 CU/h，阶段 1 数据集工作台零 GPU 运行）</span>
-          </div>
-        </div>
-      </div>
+      {/* Top Persistent Training Compute Status Strip (shared across all 3 sub-views) */}
+      <TrainingStatusStrip
+        slot={slot}
+        onRefresh={handleRefreshSlot}
+        onOpenFizgigTab={() => onSubTabChange('fizgig')}
+        onOpenRunDetail={handleOpenRunDetail}
+        onOpenInstanceCenter={onOpenInstanceCenter}
+        onToast={onToast}
+      />
 
       {/* Sub-tab Switcher */}
       <div className={styles.subTabBar}>
@@ -56,29 +122,32 @@ export function TrainStudioPage({
       )}
 
       {subTab === 'runs' && (
-        <div className={styles.placeholderCard}>
-          <Flame size={28} strokeWidth={1.5} className="muted" aria-hidden />
-          <strong>轻炼丹与产物库（阶段 2 开放）</strong>
-          <p className="muted small" style={{ maxWidth: 440, margin: 0 }}>
-            当前已完成阶段 1.1 数据集工作台；待大 ZIP 导入导出、Colab 批量打标及 Fizgig 双形态 PoC 验收后，将在此提供 Anima / Krea-2 / MOSS-Image 三层配方、在线 Loss 曲线、可控早停续训与网格挑丹入库。
-          </p>
-          <button type="button" className="button secondary small" onClick={() => onSubTabChange('datasets')}>
-            前往数据集工作台
-          </button>
-        </div>
+        <TrainRunsPanel
+          accounts={accounts}
+          balances={balances}
+          slot={slot}
+          selectedRunId={effectiveRunId}
+          onSelectRunId={setEffectiveRunId}
+          onRefreshSlot={handleRefreshSlot}
+          onOpenFizgig={handleOpenFizgig}
+          onOpenInstanceCenter={onOpenInstanceCenter}
+          onTryLoraInCreate={onTryLoraInCreate}
+          onToast={onToast}
+        />
       )}
 
       {subTab === 'fizgig' && (
-        <div className={styles.placeholderCard}>
-          <Terminal size={28} strokeWidth={1.5} className="muted" aria-hidden />
-          <strong>原生 Fizgig 交互工作台（阶段 2 开放）</strong>
-          <p className="muted small" style={{ maxWidth: 440, margin: 0 }}>
-            阶段 2 将经 Native SSH 隧道与 Studio 鉴权反代直连原生 Fizgig WebUI，支持 Heatmaps、Repair Studio 分块修丹与 Sidecar 自动同步回 Drive。
-          </p>
-          <button type="button" className="button secondary small" onClick={() => onSubTabChange('datasets')}>
-            先准备数据集
-          </button>
-        </div>
+        <FizgigWorkbench
+          accounts={accounts}
+          balances={balances}
+          slot={slot}
+          pendingRepairLora={pendingRepairLora}
+          onConsumePendingRepairLora={() => setPendingRepairLora(null)}
+          onRefreshSlot={handleRefreshSlot}
+          onOpenInstanceCenter={onOpenInstanceCenter}
+          onTryLoraInCreate={onTryLoraInCreate}
+          onToast={onToast}
+        />
       )}
     </div>
   );

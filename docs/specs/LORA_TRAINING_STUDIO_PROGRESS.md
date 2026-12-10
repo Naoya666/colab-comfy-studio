@@ -2,7 +2,7 @@
 
 > **对应技术设计定稿**：[LORA_TRAINING_STUDIO.md](./LORA_TRAINING_STUDIO.md)（v3.2）  
 > **起始代码基线**：`main @ 4da43ce`（Alembic 基线 `0016_drive_storage_governance`）  
-> **当前 Alembic 进度**：`0018_lora_training_runs`（步骤 1.1–1.3、阶段 2 前置 PoC 与步骤 2.1–2.2 已全部完成）  
+> **当前 Alembic 进度**：`0018_lora_training_runs`（步骤 1.1–1.3、阶段 2 前置 PoC 与阶段 2 步骤 2.1–2.3 已全部完成）  
 > **最后更新**：2026-12-10
 
 ---
@@ -29,9 +29,9 @@
 | **步骤 1.2（P1-PR2）** | 大 ZIP 分片可恢复异步导入（`chunks/<idx>.part` + `complete` 互斥 + `worker` 租约 + `watchdog` 回收）与标准同目录 ZIP + `dataset.toml` 受控导出 | `0017` | **已完成** | 通过 | 已用候选 Fizgig `f1b2db92b513114219986be078851f2d8acbd6d4` 实测验证导出包解析通过 | 2026-12-10 |
 | **步骤 1.3（P1-PR3）** | Colab 批量打标闭环（`caption_batch_worker.py`、CPU WD14 / T4 `llama-server`、`anima-dual`、借用 `native` 二选一、可重放 `acked_seq`、严格末批收口与二次乐观锁） | `0017` | **已完成** | 通过 | **通过**：`bero`（`s妈妈的ultra`）CPU WD14 30 张（150.8s）& T4 Qwen3-VL 20 张（412.5s）增量落库并自动释放 VM | 2026-12-10 |
 | **阶段 2 前置 PoC 门禁** | 真实 Colab `T4`/`L4` 双形态实测：锁定 40 位 `LORA_FIZGIG_COMMIT`、`uv` 依赖、Anima CLI 闭环、Native WebUI `8081` 鉴权协议、`prefs.json` 注入、热切显存释放 | — | **已完成** | 不适用 | **通过**：`bero`（`s妈妈的ultra` + `T4`/`L4`）7 项实测全通并释放全部 PoC 实例 | 2026-12-10 |
-| **步骤 2.1（P2-A）** | `0018` 迁移、`POOL_TRAINING` 单实例槽位与进程互斥、开机接入全局抢卡（`allocation_retry` 仅向上升配）、实例中心统一续期权威源反转、单次负载 CU 增量切段、`cu_guard` 温和/强制熔断、L0 保活、P1 通知 | `0018` | **已完成** | 通过 | 待随 2.3 联调 | 2026-12-10 |
-| **步骤 2.2（P2-B）** | `FizgigBackend`、`train_worker.py`（双模式 + 双通道凭据分离 + Output Sync Sidecar + L1/L2 守护）、Native SSH 通用隧道改造、`fizgig_proxy.py`、两段式仅复制入库与独立清理 | `0018` | **已完成** | 通过 | 待随 2.3 联调 | 2026-12-10 |
-| **步骤 2.3（P2-C）** | 前端炼丹状态条、轻炼丹三层表单与运行/挑丹详情、原生 Fizgig 控制台、实例中心/顶栏/创作页联动、离线 Mock 故障注入全量回归 | `0018` | 待开始 | 待验证 | **强验收**：`bero`（`s妈妈的ultra` + `T4`/`L4`）路径 A/B | — |
+| **步骤 2.1（P2-A）** | `0018` 迁移、`POOL_TRAINING` 单实例槽位与进程互斥、开机接入全局抢卡（`allocation_retry` 仅向上升配）、实例中心统一续期权威源反转、单次负载 CU 增量切段、`cu_guard` 温和/强制熔断、L0 保活、P1 通知 | `0018` | **已完成** | 通过 | 已随 2.3 真机联调通过 | 2026-12-10 |
+| **步骤 2.2（P2-B）** | `FizgigBackend`、`train_worker.py`（双模式 + 双通道凭据分离 + Output Sync Sidecar + L1/L2 守护）、Native SSH 通用隧道改造、`fizgig_proxy.py`、两段式仅复制入库与独立清理 | `0018` | **已完成** | 通过 | 已随 2.3 真机联调通过 | 2026-12-10 |
+| **步骤 2.3（P2-C）** | 前端炼丹状态条、轻炼丹三层表单与运行/挑丹详情、原生 Fizgig 控制台、实例中心/顶栏/创作页联动、离线 Mock 故障注入全量回归与真实 Colab 双路径验收 | `0018` | **已完成** | 通过 | **通过**：`bero`（`s妈妈的ultra` + `T4`）路径 A & 路径 B 全链路通过并零实例残留 | 2026-12-10 |
 | **阶段 3（P3）** | Krea-2 RAW & MOSS-Image Base 4 套配方、原生一键底模预设、跨架构续训与 Repair Studio 闭环打磨、文档更新与全仓回归 | `0018` | 待开始 | 待验证 | **强验收**：`bero`（`s妈妈的ultra` + `L4`） | — |
 
 ---
@@ -153,7 +153,7 @@
 
 ---
 
-### 阶段 2：轻炼丹闭环（Anima + 续训）+ 原生 Fizgig 工作台 + 同机热复用（`0018_lora_training_runs.py`）— 🔄 进行中
+### 阶段 2：轻炼丹闭环（Anima + 续训）+ 原生 Fizgig 工作台 + 同机热复用（`0018_lora_training_runs.py`）— ✅ 已完成
 
 #### 步骤 2.1（P2-A）：数据库 `0018`、四池单实例热复用底座、开机全局抢卡、CU 切段与止损/续期 — ✅ 已完成
 
@@ -200,12 +200,27 @@
 - `uv run pytest -q tests/test_lora_training_engine.py tests/test_lora_training_foundation.py tests/test_lora_dataset_caption.py tests/test_lora_dataset_zip.py tests/test_lora_datasets.py tests/test_allocation_retry.py tests/test_telegram_notify.py tests/test_drive_storage_governance.py tests/test_local_storage_governance.py tests/test_model_library.py tests/test_migrate_v2_db.py tests/test_release_audit_fixes.py tests/test_native_ssh.py tests/gpu/` → **739 passed, 3 subtests passed**
 - `uv run pytest -q tests/test_weak_api_access.py tests/test_native_comfy.py` → **178 passed**
 
-#### 步骤 2.3：前端炼丹面板与原生 Fizgig 控制台 + 全量验证
-- [ ] 前端：顶部常驻「炼丹算力状态条」、轻炼丹三层表单与运行/挑丹详情页（`StageTimelineBar`、`RuntimeTelemetryCard`、SVG Loss 曲线、脱敏日志、Checkpoint × Prompt 矩阵、`GalleryViewer` 灯箱）、原生 Fizgig 控制台（含 5 秒热切与送入 Repair Studio）、`InstanceCenter` / `GpuStatusPopover` / `NativeCreatePage` 联动
-- [ ] 离线 Mock 仿真钩子与 6 大类故障注入自动化回归（四池隔离/热复用/开机全局抢卡仅向上升配与升配后 `auto` 精度重算、续期权威源反转与引用锁、反代安全与无 Token 边界、止损超时与增量 CU 预算、凭据过期重建 Session URL、两段式入库与清理 `409`）
-- [ ] **`bero` 真机端到端验收**（账号优先 `s妈妈的ultra`，规格 `T4`/`L4`）：
-  - [ ] **路径 A（轻炼丹 + 热切）**：Anima Headless 外链直拉底模 + 完成后保留 15 分钟 → 在线看 Loss/样图/日志 → 完成后 5 秒热切原生 Fizgig 看 Heatmaps 并在 Repair Studio 调块保存 → Sidecar 自动同步回 Drive → 一键入库模型库并在原生 ComfyUI 出图生效
-  - [ ] **路径 B（续期、早停与续训）**：运行中在实例中心延长硬时限 → 主动保存早停 → 从 `latest_verified_state` 一键 `--resume` 续训 → 空闲超时或手动关闭自动释放 VM
+#### 步骤 2.3（P2-C）：前端炼丹面板与原生 Fizgig 控制台 + 全量验证 — ✅ 已完成
+
+##### 已交付文件清单
+- **前端核心与状态管理**：`web/src/lib/route-state.ts`（支持 `#/train/runs?run=<id>`）、`web/src/lib/train-api.ts`（阶段 2 全量 TypeScript 契约、API 客户端与 `submitFizgigHandoff` 隐藏 POST 表单交接）、`web/src/lib/train-studio-helpers.ts`（8 阶段时间轴构造、纯 SVG Loss 曲线几何、Checkpoint × Prompt 矩阵分组与状态标签）、`web/src/components/TrainingStatusStrip.tsx`（跨三子页常驻「炼丹算力状态条」、热切/打开/早停/续期/安全释放快捷动作）、`web/src/components/TrainRunsPanel.tsx`（轻炼丹三层渐进表单、CU/优雅窗口预估预警、运行与挑丹详情、`StageTimelineBar`、运行时遥测、纯 SVG Loss 曲线、脱敏尾部日志、Checkpoint × Prompt 矩阵、`GalleryViewer` 灯箱对比、一键入库模型库 +「去创作页试用 ↗」、送入 Repair Studio、`--resume` 续训弹窗与 opt-in 独立清理）、`web/src/components/FizgigWorkbench.tsx`（原生 Fizgig 启动/5 秒热切、保留时长预设、底模/数据集/LoRA 预挂载、`sync_state_enabled` 默认关开关、POST handoff 新标签打开、Sidecar 实时产物列表与一键入库）、`web/src/pages/TrainStudioPage.tsx`、`web/src/components/TrainStudio.module.css`
+- **跨页面联动**：`web/src/lib/gpu-api.ts`、`web/src/components/AccountDirectory.tsx`、`web/src/lib/instance-display.ts`、`web/src/components/v020.module.css`、`web/src/components/InstanceCenter.tsx`（`training` 池标识、完成后保留切换与 `extend_hard_deadline` 顺延）、`web/src/components/InstanceWorkbench.tsx`、`web/src/lib/job-stage-rows.ts`、`web/src/lib/gpu-status-summary.ts`、`web/src/pages/JobsPage.tsx`（`轻炼丹` / `原生 Fizgig` 筛选与任务卡）、`web/src/App.tsx`
+- **后端联动与真机联调加固**：`api/app/presenters.py`、`api/app/train_routes.py`（丰富 `GET /api/gpu/train/slot` 活跃运行/会话与实时 CU 增量）、`api/app/gpu/compute.py`（Mock 仿真暂停延迟、步数抢占 `runtime_missing` 与遥测钩子）、`api/app/gpu/train_fizgig_backend.py`（严格对齐冻结 `Fizgig @ f5fec2bbfdb2` 真实 CLI：`cache.py --model --skip_existing`、`train.py --precision/--network_type/--dop/--save_state_on_train_end/--training_maps/--sample_width/--sample_height`）、`api/app/gpu/train_worker.py`（两段式 `uv` 安装、`sample_prompts.txt` 与 `--resume` 状态下载、Fizgig 双序 Loss 日志解析、非阻塞子进程 stdout 队列读取、`user_data/runs.json` 历史桥接、Native WebUI TCP 就绪探活与 stdout 排水、`OutputSyncSidecar` 原子 `training_state.json` 末位提交顺序与 `trn_*` 过滤、WebUI 凭据剥离加固与遥测采集）、`api/app/gpu/train_vm.py`（远端单文件独立导入与退出日志回传）、`api/app/gpu/scheduler_train.py`（`appProperties.studio_file_key` 40 字节 SHA 摘要严守 Google Drive 124 字节上限、`pending_upload_grants` 持久化防 `MCPTransient` 丢凭证、采样图 `_eNNNNNN_PP_` 挂载、`training_state.json` 原子核验提交、强制刷新 Drive Token 30 分钟续签）、`api/app/gpu/native_admission.py`、`api/app/gpu/fizgig_session_service.py`、`api/app/gpu/train_service.py`（显式/热复用账号绑定与 `requested_account_id` 传递）
+- **自动化测试**：`tests/test_lora_training_fault_injection.py`（6 大类故障注入全量回归）、`tests/test_lora_training_engine.py`（对齐真实 Fizgig CLI 契约断言）、`web/tests/train-studio-stage2.test.mjs`（阶段 2 前端纯函数与跨页联动单测）
+
+##### 验收清单（全部已通过）
+- [x] 前端：顶部常驻「炼丹算力状态条」、轻炼丹三层表单与运行/挑丹详情页（`StageTimelineBar`、运行时遥测、SVG Loss 曲线、脱敏日志、Checkpoint × Prompt 矩阵、`GalleryViewer` 灯箱）、原生 Fizgig 控制台（含热切、POST handoff 与送入 Repair Studio）、`InstanceCenter` / `GpuStatusPopover` / `JobsPage` / `NativeCreatePage` 联动
+- [x] 离线 Mock 仿真钩子与 6 大类故障注入自动化回归（四池隔离/热复用/开机全局抢卡仅向上升配与升配后 `auto` 精度重算、续期权威源反转与 `pinned_state_folder_id` 引用锁、反代安全/JTI 防重放与无 Token 边界、止损超时与增量 CU 预算、凭据过期重建 Session URL、两段式入库与清理 `409`）
+- [x] **`bero` 真机端到端验收**（显式账号 `s妈妈的ultra`，规格 `T4`，隔离 DB 快照零影响线上）：
+  - [x] **路径 A（轻炼丹 + 热切 + Repair Studio + Sidecar + 提升入库）**：Anima Headless（`external_first` 外部直下底模、`768px` T4 强制 `int8` 峰值显存 `4.6 GB` + 完成后保留 15 分钟）全量跑通（`571.9s`），在线采集 `loss_points=2`、`tail_log=114` 行、采样图 WebP 缩略图可读（`sample_thumb_ok=true`）、3 份 Checkpoint 与 Epoch 2 代际 state 核验 `ready`，完成后实例保持 `retained_idle`；同机热复用（warm reuse 环境 + 底模缓存零重下）拉起原生 Fizgig（`44.9s`–`52.2s`），经真实 Native SSH + `FizgigGateway` 验证未认证 `401` / 一次性 handoff JTI 防重放 `401` / 无密码登录 `schema_logged_in=true` / 历史与 Heatmaps `GET /api/runs/train_maps` `200`（3 epochs × 3 keys）/ `prefs.json` 单文件识别 / Repair Studio 加载全部 28 个 Anima Block（`11.5s`）并执行 `block_0` 权重 `0.85` 微调保存（`rescaled_blocks: ["block_0"]`, `840/840 keys`）→ Output Sync Sidecar `17s` 内自动同步 `e2e_stage23_repaired.safetensors` 回 Drive → 一键两段式仅复制提升入库 `model_library`（`loras`, `ready`）并实测校验 Drive 产物 safetensors 头有效（`91,855,000 bytes` / `840` LoRA tensors，结合 PoC-2 同架构 Anima 原生 ComfyUI `LoraLoaderModelOnly` 出图验证可用）
+  - [x] **路径 B（续期、早停与续训 + 自动释放零残留）**：4-epoch Anima 运行中经实例中心 API 调用 `extend_hard_deadline=True` 成功顺延硬上限 `+15.3m` 且 `soft_deadline_epoch` 同步顺延 `+15.3m` → Epoch 1 state 核验后主动下发 `save_and_stop`，优雅退出至 `stopped_early`（`latest_verified_state_epoch=2`）→ 释放旧实例后从 Drive `latest_verified_state` 发起一键 `--resume`（Epoch 2 → 3，`post_completion=save`），新 VM 自动拉回 state 精准续训至 `verified_state_ep=3` 并自动释放实例（确认 `Remaining non-deleted instances: 0`，临时 Drive 数据与 `bero:/tmp/stage23_e2e` 均已清空）
+
+##### 已执行的回归命令与实测结果（2026-12-10）
+- `uv run ruff check api packages/studio-client/src tests` → **All checks passed!**
+- `uv run pytest -q tests/test_lora_training_fault_injection.py tests/test_lora_training_engine.py tests/test_lora_training_foundation.py tests/test_lora_dataset_caption.py tests/test_lora_dataset_zip.py tests/test_lora_datasets.py tests/test_allocation_retry.py tests/test_telegram_notify.py tests/test_drive_storage_governance.py tests/test_local_storage_governance.py tests/test_model_library.py tests/test_migrate_v2_db.py tests/test_release_audit_fixes.py tests/test_native_ssh.py tests/test_weak_api_access.py tests/test_native_comfy.py tests/gpu/` → **923 passed, 3 subtests passed**
+- `npm --prefix web run test:contract` → **全部契约检查通过**
+- `(cd web && node --test tests/train-studio-stage1.test.mjs tests/train-studio-stage2.test.mjs tests/instance-renewal.test.mjs tests/gpu-status-popover.test.mjs)` → **33/33 passed**
+- `npm --prefix web run build` → **`tsc -b && vite build` 通过**（`TrainStudioPage` 独立分包 `129.57 kB`）
 
 ---
 
@@ -237,3 +252,4 @@
 | 2026-12-10 | 阶段 2 前置 PoC 门禁（Fizgig 双形态） | `bero` 真机 Colab（`s妈妈的ultra`，隔离 DB 快照，`T4` + `L4`） | 完成全部 7 项实测并回填冻结定案表：锁定 `shootthesound/Fizgig @ f5fec2bbfdb226c921944696fe3f3b6a05468a1c`（`v9.9.5`）；发现 T4 12 GiB 容器 `uv` 并发 OOM 并定案 `UV_CONCURRENT_DOWNLOADS=2 UV_CONCURRENT_INSTALLS=1 UV_NO_CACHE=1` + `DISABLE_CUDA=1`（裁剪 8 项桌面/冗余依赖后冷装 L4 `52.9s` / T4 `~85s`）；验证 Anima 分步预缓存、`1024×1024` 短训收敛（L4 `bf16` `2.05 s/step` 训练峰值 `5.34 GiB` / 采样 `6.72 GiB`；T4 发现 `auto` 误选模拟 `bf16` 27.5 s/step 而 `int8` 快 1.53× 达 `18.03 s/step` / `7.38 GiB`、`768px int8` `8.48 s/step` / `4.2 GB`）、原生 ComfyUI `anima-base-t2i` 肉眼确认 LoRA 生效（`mean_abs_diff=15.15`）、`.pause_requested` 早停（存盘退出开销 `~2.4s`，`state/` `133 MiB`）与 `--resume` 精准续训；经真实 Native SSH + Starlette 反代锁死 WebUI 鉴权协议（`X-Fizgig-Token` + `Cookie: fizgig_session=HMAC(web_session_key, FIZGIG_PASSWORD)`，纯 HTTP + SSE 无 WS）与 `fizgig_proxy` 免密注入、`prefs.json` 本地单文件免下载识别、Heatmaps 与 Repair Studio 渲染/保存；验证同机热切挂起 `1.03s` 释放显存 `2509 MiB → 0 MiB`（`studio_worker.py` 无残留）与 `2.27s` 重载 `prefs.json` 拉起 8081；两台 PoC 实例（`poc-t4-36a9a14c`、`poc-l4-009cbf6d`）与临时文件均已释放清空。 |
 | 2026-12-10 | 步骤 2.1（P2-A） | 本地离线测试环境 | 完成 `0018_lora_training_runs` 双向迁移与阶段 2 `LORA_*` 配置（冻结 40 位 `LORA_FIZGIG_COMMIT`）、`TrainRepository` 阶段 2 模型/方法、`account_lifecycle` & `model_library` & `drive_storage_governance` & `dataset_service` 联动、`POOL_TRAINING` 单实例槽位（含抢卡排队期占槽）/进程互斥热复用/完成路径 `instance.data` 权威源反转/`retention()` 与 `extend_hard_deadline` 顺延 `soft_deadline_epoch`/`runtime_missing` 转 `interrupted_resumable` 或 `failed`、`allocation_retry` 方案 B（仅向上升配 + 架构显存门槛 + `fizgig_native` 强制 `native_ssh` 账号过滤 + `actual_spec`/`account_id` 回写）、`ccu.py` 单次负载增量 CU 切段（`cu_baseline_at_start` + 未结算插值）、`cu_guard.py` 温和 `save_and_stop` 与余额底线 P0 抢占 `force_abort`、L0 TFE 活跃/保留保活及 Telegram P1 `lora_training` 通知；`ruff` 与 730 项后端 pytest（含 12 项新增阶段 2.1 专项测试）全绿通过。 |
 | 2026-12-10 | 步骤 2.2（P2-B） | 本地离线测试环境 | 完成 `train_recipes.py`（`external_first` 底模目录、6 套配方、动态费率 CU 与单 epoch 240s 预警）、`train_fizgig_backend.py`（`FizgigBackend`、`moss -> moss_image` 映射、`dataset.toml`/`prefs.json` 合成、按 `actual_spec` 动态重算 `auto` 精度/`block_swap`、T4 强制 `int8`/升配 L4 切 `bf16`、`shell=False` 参数数组渲染与能力矩阵二次强校验）、`train_worker.py` & `train_vm.py`（40 位 SHA `uv` 安装、SSD ≥10 GiB 预检、双形态执行、启动 WebUI 前清除全部 Drive Token、`OutputSyncSidecar` 2 周期防读半截 + Resumable Session URL 续传与 401/410 重签 + 本地旧 `state/` 清理 + L1/L2 看门狗）、Native SSH 通用隧道改造（`native_connection`/`native_ssh`/`native_relay`/`port_listeners`/`api_access`，`_refresh_idle` 按 `service_kind` 分发绝不误调 `/queue`）、`fizgig_proxy.py` & `fizgig_session_service.py`（鉴权、`owner_id` 校验、handoff JTI 防重放、PoC-4 Cookie 免密注入、SSE 流式转发与 30s 节流活跃心跳）、`scheduler_train.py` & `scheduler_watchdog.py` 状态机（持久化 `stop_control` 重投、P0/P1/P2/P3 止损、批签去重 Resumable Upload URL、乱序样图挂载、代际 `state/epoch-N` 原子切换与 `pinned_state_folder_id` 续训引用锁）、`model_library.copy_and_register_from_drive_file`（两段式仅复制 + `.safetensors` 魔数头/SHA-256 核验 + 幂等入库 `loras`）、`train_service.py` 独立 `cleanup-artifacts`（`409` 护栏）、`local_storage.py` `train_sample_thumbs` 清理与 `train_routes.py` 阶段 2 全量 API；`ruff`、739 项后端回归（含 9 项新增步骤 2.2 专项测试）及 178 项 Native Comfy / 弱鉴权回归全绿通过。 |
+| 2026-12-10 | 步骤 2.3（P2-C） | 本地离线测试环境 + `bero` 真机 Colab（`s妈妈的ultra` / `T4`，隔离 DB 快照） | 完成阶段 2 全套前端 UI（常驻 `TrainingStatusStrip`、三层轻炼丹表单与运行/挑丹详情 `TrainRunsPanel`、原生 Fizgig 控制台 `FizgigWorkbench`、`InstanceCenter`/`GpuStatusPopover`/`JobsPage`/`NativeCreatePage` 跨页联动）与 6 大类离线故障注入回归（`tests/test_lora_training_fault_injection.py`）；在 `bero` 真实 Colab 联调中定位并加固了 5 项真实环境问题（Fizgig `cache.py`/`train.py` 真实 CLI 契约对齐、两段式 `uv` 安装与非阻塞 stdout/History 桥接、Google Drive `appProperties` 124 字节上限改用 40 字节 SHA 摘要、`pending_upload_grants` 持久化防 `MCPTransient` 丢凭证、`native_admission` 尊重热复用/显式账号绑定与 30m 强制刷新 Drive Token）；路径 A（Headless `571.9s` / Loss & 采样缩略图 / 同机热切原生 Fizgig / 代理鉴权 & JTI 防重放 / Heatmaps `200` / Repair Studio 28 块加载与 `block_0=0.85` 保存 / Sidecar `17s` 同步 / 一键入库 91.85 MB 840-tensor LoRA）与路径 B（运行中硬上限续期 `+15.3m` / 主动 `save_and_stop` Epoch 2 落盘 / Drive `--resume` Epoch 2→3 续训 / `save` 自动释放剩余 `0` 实例）全部一次跑通并清空临时数据；最终 `ruff`、923 项后端 pytest、前端契约/33 项相关单测与 `tsc -b && vite build` 全绿通过。 |

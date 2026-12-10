@@ -52,6 +52,7 @@ export type GpuStatusActionTarget =
   | { kind: 'job'; jobId: string; label: string }
   | { kind: 'jobs'; label: string }
   | { kind: 'native'; label: string }
+  | { kind: 'train'; subTab?: 'datasets' | 'runs' | 'fizgig'; label: string }
   | { kind: 'gallery'; label: string }
   | { kind: 'models'; label: string };
 
@@ -219,6 +220,22 @@ function isReverseJob(job: GpuJob): boolean {
   return job.job_kind === 'image_reverse';
 }
 
+function isCaptionJob(job: GpuJob): boolean {
+  return job.job_kind === 'dataset_caption';
+}
+
+function isLoraTrainJob(job: GpuJob): boolean {
+  return job.job_kind === 'lora_train' || job.lora_train === true || job.workflow_key === 'tool/lora-train';
+}
+
+function isFizgigNativeJob(job: GpuJob): boolean {
+  return job.job_kind === 'fizgig_native' || job.fizgig_native === true || job.workflow_key === 'tool/fizgig-native';
+}
+
+function isTrainingInstance(instance: GpuInstance): boolean {
+  return String(instance.instance_pool || '').toLowerCase() === 'training';
+}
+
 function isNativeInstance(instance: GpuInstance): boolean {
   return String(instance.instance_pool || '').toLowerCase() === 'native' || instance.native_comfy === true;
 }
@@ -264,6 +281,15 @@ function resolveWorkflowLabel(job: GpuJob | undefined, workflows: GpuWorkflow[])
   if (isReverseJob(job)) {
     const modelLabel = job.reverse_request?.model_label || '图片反推';
     return `图片反推 · ${modelLabel}`;
+  }
+  if (isCaptionJob(job)) {
+    return `批量打标 · ${job.caption_request?.dataset_name || job.caption_request?.engine_label || '数据集'}`;
+  }
+  if (isLoraTrainJob(job)) {
+    return `轻炼丹 · ${job.train_summary?.run_name || 'LoRA 训练'}`;
+  }
+  if (isFizgigNativeJob(job)) {
+    return `原生 Fizgig · ${job.train_summary?.run_name || '交互工作台'}`;
   }
   if (job.prep) return '环境 / 模型预热';
   const key = job.workflow_key || '';
@@ -329,16 +355,21 @@ export function formatRecentNativeWorkflowRow(recent?: RecentNativeWorkflow | nu
 
 function jobDomainLabel(job: GpuJob): string {
   if (isNativeJob(job)) return '原生 ComfyUI';
+  if (isLoraTrainJob(job)) return '轻炼丹';
+  if (isFizgigNativeJob(job)) return '原生 Fizgig';
+  if (isCaptionJob(job)) return '批量打标';
   if (job.workflow_key === 'system/cuda-smoke') return 'CUDA 冒烟';
   if (job.workflow_smoke === true) return '工作流冒烟';
   if (isReverseJob(job)) return '图片反推';
   if (job.prep) return '环境预热';
+  if (String(job.instance_pool || '').toLowerCase() === 'training') return '炼丹池';
   if (String(job.instance_pool || '').toLowerCase() === 'ephemeral') return '冒烟域';
   return '创作池';
 }
 
 function recoveryPoolLabel(pool?: string | null): string {
   if (pool === 'native') return '原生 ComfyUI';
+  if (pool === 'training') return '炼丹池';
   if (pool === 'creation') return '创作池';
   return pool || 'GPU 实例';
 }
@@ -1242,9 +1273,65 @@ function buildInstanceTrack(
         active: true,
       },
       rows,
-      primaryAction: { kind: 'job', jobId: boundJob.id, label: '查看任务日志' },
+      primaryAction: isTrainingInstance(inst) || isLoraTrainJob(boundJob) || isFizgigNativeJob(boundJob)
+        ? { kind: 'train', subTab: isFizgigNativeJob(boundJob) ? 'fizgig' : 'runs', label: isFizgigNativeJob(boundJob) ? '打开原生 Fizgig' : '查看炼丹进度' }
+        : { kind: 'job', jobId: boundJob.id, label: '查看任务日志' },
       secondaryAction: { kind: 'compute', label: '运行监控' },
       needsCountdownTick: hasIdleDeadline,
+      sortDeadline: toEpochSeconds(idleDeadline) ?? undefined,
+    };
+  }
+
+  // 4b. Training pool instance (retained_idle / ready / busy / releasing without bound job)
+  if (isTrainingInstance(inst) && !boundJob) {
+    const isRetained = state === 'retained_idle';
+    const isReleasing = state === 'releasing';
+    const isNativeWebui = inst.active_mode === 'native_webui';
+    const domainLabel = isNativeWebui ? '原生 Fizgig' : '炼丹池';
+    const statusText = isReleasing
+      ? '释放中'
+      : isRetained
+        ? '热保留待命'
+        : isNativeWebui
+          ? (inst.training_active ? '原生训练中' : '工作台在线')
+          : readableState(inst.state);
+    const headline = isReleasing
+      ? `正在释放炼丹实例（${gpuFull}）`
+      : isRetained
+        ? `热保留待命${idleLong ? ` · 剩 ${idleLong}` : ''} · 可 5 秒热切原生 Fizgig`
+        : isNativeWebui
+          ? `原生 Fizgig 在线${idleLong ? ` · 空闲回收剩 ${idleLong}` : ''}`
+          : `炼丹实例 ${statusText}`;
+    const detailBanner = isRetained
+      ? `炼丹池 ${gpuFull} 正在热保留待命${idleLong ? `（约 ${idleLong} 后释放）` : ''}，可 5 秒热切原生 Fizgig 或 0 等待复用续训。`
+      : `炼丹池 ${gpuFull}（${domainLabel}）${statusText}，期间持续消耗 Colab CU。`;
+    const rows: GpuStatusRow[] = [
+      { key: 'env', label: '运行环境', value: account ? `${gpuFull} · ${account}` : gpuFull, tone: isRetained ? 'warning' : 'accent' },
+      ...timingRows,
+    ];
+    const retPct = isRetained ? retentionProgressPercent(inst, nowSec) : null;
+    return {
+      id: `inst:${id}`,
+      kind: 'instance',
+      resourceType: 'gpu',
+      tone: isRetained ? 'retained' : 'live',
+      pulsing: isReleasing || Boolean(inst.training_active),
+      priority: isRetained ? 60 : 35,
+      domainLabel,
+      specShort,
+      account,
+      statusText,
+      countdownLabel,
+      countdownTone,
+      headline,
+      detailBanner,
+      progress: isRetained
+        ? { percent: retPct, indeterminate: false, active: retPct !== null }
+        : { percent: null, indeterminate: isReleasing || Boolean(inst.training_active), active: isReleasing || Boolean(inst.training_active) },
+      rows,
+      primaryAction: { kind: 'train', subTab: isNativeWebui || isRetained ? 'fizgig' : 'runs', label: isNativeWebui ? '打开原生 Fizgig' : '打开炼丹工作台' },
+      secondaryAction: { kind: 'compute', label: '实例续期' },
+      needsCountdownTick: hasTimedClock,
       sortDeadline: toEpochSeconds(idleDeadline) ?? undefined,
     };
   }

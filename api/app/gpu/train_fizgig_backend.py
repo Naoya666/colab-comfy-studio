@@ -305,12 +305,14 @@ class FizgigBackend(TrainerBackend):
         # Mixed precision & quantization flags mapped cleanly for Fizgig CLI
         mixed_precision = "bf16" if effective_precision == "bf16" else "fp16"
         quantization = effective_precision if effective_precision in {"int8", "nf4"} else None
+        cli_precision = effective_precision if effective_precision in {"bf16", "int8", "nf4", "hqq"} else "int8"
 
         return {
             "arch": norm_arch,
             "cli_family": self.cli_family(norm_arch),
             "accelerator": accel,
             "effective_precision": effective_precision,
+            "cli_precision": cli_precision,
             "mixed_precision": mixed_precision,
             "quantization": quantization,
             "effective_block_swap": effective_block_swap,
@@ -578,8 +580,9 @@ class FizgigBackend(TrainerBackend):
                 "latents",
                 "--dataset_config",
                 str(dataset_toml_path),
-                "--vae",
+                "--model",
                 str(vae_path),
+                "--skip_existing",
             ]
             commands.append(("cache_latents", latents_cmd))
 
@@ -596,8 +599,9 @@ class FizgigBackend(TrainerBackend):
                 "text",
                 "--dataset_config",
                 str(dataset_toml_path),
-                "--text_encoder",
+                "--model",
                 str(te_path),
+                "--skip_existing",
             ]
             commands.append(("cache_text", text_cmd))
 
@@ -630,6 +634,15 @@ class FizgigBackend(TrainerBackend):
             raise APIError("BASE_MODEL_MISSING", "缺少必需的单文件底模路径（dit/vae/text_encoder）", 422)
 
         safe_name = _sanitize_run_name(run_name)
+        cli_precision = str(runtime_params.get("cli_precision") or runtime_params.get("effective_precision") or "bf16")
+        if cli_precision not in {"auto", "bf16", "int8", "nf4", "hqq"}:
+            cli_precision = "int8"
+        network_type = str(config.get("network_type") or "lora").strip().lower()
+        if network_type not in {"lora", "lokr"}:
+            network_type = "lora"
+        sample_seed = int(config.get("sample_seed") or 42)
+        resolution = int(config.get("resolution") or 768)
+
         argv: list[str] = [
             str(venv_python),
             train_script,
@@ -647,6 +660,8 @@ class FizgigBackend(TrainerBackend):
             str(output_dir),
             "--output_name",
             safe_name,
+            "--network_type",
+            network_type,
             "--network_dim",
             str(int(config.get("network_dim") or 16)),
             "--network_alpha",
@@ -661,26 +676,23 @@ class FizgigBackend(TrainerBackend):
             str(int(config.get("max_train_epochs") or 16)),
             "--save_every_n_epochs",
             str(int(config.get("save_every_n_epochs") or 4)),
-            "--mixed_precision",
-            str(runtime_params["mixed_precision"]),
+            "--precision",
+            cli_precision,
             "--seed",
-            str(int(config.get("sample_seed") or 42)),
+            str(sample_seed),
         ]
-
-        if str(config.get("network_type") or "lora").lower() == "lokr":
-            argv.extend(["--network_module", "lycoris.kohya", "--network_args", "algo=lokr"])
-
-        if runtime_params.get("quantization"):
-            argv.extend(["--quantize", str(runtime_params["quantization"])])
 
         if int(runtime_params.get("effective_block_swap") or 0) > 0:
             argv.extend(["--blocks_to_swap", str(int(runtime_params["effective_block_swap"]))])
 
         if config.get("enable_dop"):
-            argv.append("--enable_dop")
+            argv.append("--dop")
 
         if config.get("save_state", True):
-            argv.append("--save_state")
+            argv.extend(["--save_state", "--save_state_on_train_end"])
+
+        if config.get("training_maps", True):
+            argv.append("--training_maps")
 
         sample_every = int(config.get("sample_every_n_epochs") or 0)
         if sample_every > 0 and sample_prompts_file:
@@ -689,6 +701,12 @@ class FizgigBackend(TrainerBackend):
                 str(sample_every),
                 "--sample_prompts",
                 str(sample_prompts_file),
+                "--sample_seed",
+                str(sample_seed),
+                "--sample_width",
+                str(resolution),
+                "--sample_height",
+                str(resolution),
             ])
 
         if resume_state_dir:

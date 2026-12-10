@@ -84,6 +84,7 @@ function poolLabel(pool?: string): string {
     native: '原生 ComfyUI',
     reverse: '反推运行时',
     cpu_transfer: 'CPU 传输',
+    training: '炼丹池',
   } as Record<string, string>)[String(pool || 'native')] || String(pool);
 }
 
@@ -139,6 +140,7 @@ const DOMAIN_TONE_CLASS: Record<ReturnType<typeof domainBadgeTone>, string> = {
   native: styles.domainNative,
   reverse: styles.domainCreation,
   cpu: styles.domainCpu,
+  training: styles.domainTraining,
 };
 
 export function InstanceCenter({
@@ -159,6 +161,7 @@ export function InstanceCenter({
   const currentWorkbench = workbench ? instances.find((item) => instanceId(item) === instanceId(workbench)) || workbench : null;
   const [confirm, setConfirm] = useState<{ action: Action; instance: GpuInstance } | null>(null);
   const [retainMinutes, setRetainMinutes] = useState(DEFAULT_RENEWAL_MINUTES);
+  const [trainingRetMode, setTrainingRetMode] = useState<'save' | 'retain'>('retain');
   const [extendHardDeadline, setExtendHardDeadline] = useState(false);
 
   useBodyScrollLock(Boolean(confirm || authLostInstance));
@@ -305,7 +308,12 @@ export function InstanceCenter({
 
   function openRenewalModal(instance: GpuInstance) {
     setError('');
-    setRetainMinutes(DEFAULT_RENEWAL_MINUTES);
+    setRetainMinutes(
+      instance.instance_pool === 'training' && typeof instance.retain_idle_minutes === 'number' && instance.retain_idle_minutes > 0
+        ? Math.min(60, Math.max(5, instance.retain_idle_minutes))
+        : DEFAULT_RENEWAL_MINUTES,
+    );
+    setTrainingRetMode(instance.retention_mode === 'save' ? 'save' : 'retain');
     setExtendHardDeadline(false);
     setConfirm({ action: 'retain', instance });
   }
@@ -352,28 +360,37 @@ export function InstanceCenter({
     setBusy(`${action}:${id}`); setError(''); setStatus('正在等待服务端确认…');
     try {
       if (action === 'retain') {
-        const minutes = Math.floor(retainMinutes);
-        if (!Number.isFinite(minutes) || minutes < 1 || minutes > MAX_RENEWAL_MINUTES) {
+        const isTrainingPool = instance.instance_pool === 'training';
+        const effectiveRetMode: 'save' | 'retain' = isTrainingPool ? trainingRetMode : 'retain';
+        const minutes = effectiveRetMode === 'save' ? 0 : Math.floor(retainMinutes);
+        if (effectiveRetMode === 'retain' && (!Number.isFinite(minutes) || minutes < 1 || minutes > MAX_RENEWAL_MINUTES)) {
           setError(`请输入 1 ~ ${MAX_RENEWAL_MINUTES} 之间的续期分钟数。`);
           setBusy(null);
           return;
         }
-        const shouldExtendHard = Boolean(renewalPreview?.exceedsHardDeadline && extendHardDeadline);
+        const shouldExtendHard = Boolean(
+          (isTrainingPool && extendHardDeadline)
+          || (renewalPreview?.exceedsHardDeadline && extendHardDeadline),
+        );
         const version = typeof instance.version === 'number' && Number.isFinite(instance.version) ? instance.version : 0;
-        const keySuffix = `${version}:${minutes}:${shouldExtendHard ? 1 : 0}`;
+        const keySuffix = `${version}:${effectiveRetMode}:${minutes}:${shouldExtendHard ? 1 : 0}`;
         const result = await setInstanceRetention(id, {
-          retention_mode: 'retain',
+          retention_mode: effectiveRetMode,
           idle_minutes: minutes,
-          extend_mode: 'extend',
+          ...(isTrainingPool && instance.state !== 'retained_idle'
+            ? { extend_mode: 'reset' as const }
+            : { extend_mode: 'extend' as const }),
           extend_hard_deadline: shouldExtendHard,
           expected_version: version,
         }, keyFor(action, id, keySuffix)) as unknown as GpuInstance;
         clearKey(action, id, keySuffix);
         updateAfterWrite(
           result,
-          shouldExtendHard
-            ? `已确认续期 ${minutes} 分钟，并同步顺延会话上限。`
-            : `已确认续期 ${minutes} 分钟。`,
+          effectiveRetMode === 'save'
+            ? (shouldExtendHard ? '已改为完成后立即释放，并顺延会话硬上限。' : '已改为完成后立即释放。')
+            : shouldExtendHard
+              ? `已确认续期 ${minutes} 分钟，并同步顺延会话上限。`
+              : `已确认续期 ${minutes} 分钟。`,
         );
       } else {
         const result = await stopInstance(id, keyFor(action, id)) as unknown as GpuInstance;
@@ -628,30 +645,66 @@ export function InstanceCenter({
                 )}
               </div>
             )}
-            <div className={styles.renewalPresetRow} role="group" aria-label="快捷续期时长">
-              {RENEWAL_PRESETS.map((preset) => (
+            {confirmInstance.instance_pool === 'training' && (
+              <div className={styles.renewalPresetRow} role="group" aria-label="炼丹完成后策略">
                 <button
-                  key={preset.minutes}
                   type="button"
                   className={styles.renewalPresetBtn}
-                  data-selected={retainMinutes === preset.minutes ? 'true' : 'false'}
-                  onClick={() => { setRetainMinutes(preset.minutes); setError(''); }}
+                  data-selected={trainingRetMode === 'save' ? 'true' : 'false'}
+                  onClick={() => { setTrainingRetMode('save'); setError(''); }}
                 >
-                  {preset.label}
+                  完成后立即释放
                 </button>
-              ))}
-            </div>
-            <label className={styles.field}>
-              <span>自定义续期时长（分钟，在当前空闲回收时间基础上延长）</span>
-              <input
-                type="number"
-                min={1}
-                max={MAX_RENEWAL_MINUTES}
-                step={1}
-                value={retainMinutes}
-                onChange={(event) => { setRetainMinutes(Number(event.target.value) || 0); setError(''); }}
-              />
-            </label>
+                <button
+                  type="button"
+                  className={styles.renewalPresetBtn}
+                  data-selected={trainingRetMode === 'retain' ? 'true' : 'false'}
+                  onClick={() => { setTrainingRetMode('retain'); setError(''); }}
+                >
+                  完成后保留 / 空闲续期
+                </button>
+              </div>
+            )}
+            {(confirmInstance.instance_pool !== 'training' || trainingRetMode === 'retain') && (
+              <>
+                <div className={styles.renewalPresetRow} role="group" aria-label="快捷续期时长">
+                  {RENEWAL_PRESETS.map((preset) => (
+                    <button
+                      key={preset.minutes}
+                      type="button"
+                      className={styles.renewalPresetBtn}
+                      data-selected={retainMinutes === preset.minutes ? 'true' : 'false'}
+                      onClick={() => { setRetainMinutes(preset.minutes); setError(''); }}
+                    >
+                      {preset.label}
+                    </button>
+                  ))}
+                </div>
+                <label className={styles.field}>
+                  <span>自定义续期时长（分钟，在当前空闲回收时间基础上延长）</span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={MAX_RENEWAL_MINUTES}
+                    step={1}
+                    value={retainMinutes}
+                    onChange={(event) => { setRetainMinutes(Number(event.target.value) || 0); setError(''); }}
+                  />
+                </label>
+              </>
+            )}
+            {confirmInstance.instance_pool === 'training' && !renewalPreview?.exceedsHardDeadline && (
+              <div className={styles.renewalHardBox} role="status">
+                <label className={styles.renewalCheckbox}>
+                  <input
+                    type="checkbox"
+                    checked={extendHardDeadline}
+                    onChange={(event) => { setExtendHardDeadline(event.target.checked); setError(''); }}
+                  />
+                  <span>同时顺延炼丹会话硬上限（并同步延展提前早停触发线）</span>
+                </label>
+              </div>
+            )}
             {renewalPreview?.exceedsHardDeadline && (
               <div className={styles.renewalHardBox} role="status">
                 <span>
@@ -691,7 +744,9 @@ export function InstanceCenter({
             className={confirm.action === 'stop' ? styles.buttonDanger : styles.button}
             disabled={
               Boolean(busy)
-              || (confirm.action === 'retain' && (!renewalPreview?.valid || renewalPreview.hasNoEffect))
+              || (confirm.action === 'retain'
+                && confirmInstance.instance_pool !== 'training'
+                && (!renewalPreview?.valid || renewalPreview.hasNoEffect))
             }
             onClick={() => void submitAction()}
           >

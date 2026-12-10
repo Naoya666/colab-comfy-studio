@@ -1193,6 +1193,12 @@
   border-color: var(--v-border);
 }
 
+.domainTraining {
+  color: #f6c478;
+  background: rgba(246, 196, 120, 0.14);
+  border-color: rgba(246, 196, 120, 0.42);
+}
+
 .transferProgress {
   display: flex;
   flex-wrap: wrap;

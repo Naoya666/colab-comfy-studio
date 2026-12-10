@@ -37,6 +37,12 @@ def public_job(job):
         "caption_run_id",
         "caption_request",
         "caption_summary",
+        "train_run_id",
+        "fizgig_session_id",
+        "lora_train",
+        "fizgig_native",
+        "max_cu_budget",
+        "reused_instance_id",
         "cu_accounting_mode",
         "borrowed_native_session_id",
         "estimated_reference_cu",
@@ -125,6 +131,16 @@ def public_job(job):
     )
     result["workflow_smoke"] = job.get("workflow_smoke") is True or snapshot.get("workflow_smoke") is True
     result["resolved_params"] = snapshot.get("resolved_params", {})
+    if job.get("job_kind") in {"lora_train", "fizgig_native"} or snapshot.get("lora_train") or snapshot.get("fizgig_native"):
+        result["train_summary"] = {
+            "train_run_id": job.get("train_run_id") or snapshot.get("train_run_id"),
+            "fizgig_session_id": job.get("fizgig_session_id") or snapshot.get("fizgig_session_id"),
+            "run_name": snapshot.get("run_name"),
+            "arch": snapshot.get("arch"),
+            "arch_list": snapshot.get("arch_list"),
+            "dataset_id": snapshot.get("dataset_id"),
+            "resume_from_epoch": snapshot.get("resume_from_epoch"),
+        }
     # The requested Colab spec is shown separately from the GPU the worker actually measured.
     requested = (job.get("requested_spec") or (job.get("execution_policy") or {}).get("requested_spec")
                  or ((job.get("snapshot") or {}).get("manifest") or {}).get("compute_spec"))
