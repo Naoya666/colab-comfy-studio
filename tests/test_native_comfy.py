@@ -2336,6 +2336,36 @@ async def test_native_state_route_fails_closed_fast_during_boot_scan_without_dup
     assert (await ns["bind_restart"](reboot_request, reboot_handler)).status == 200
     assert forwarded == [reboot_request]
 
+    # Sticky startup/dependency error with durable=True and backup_failed=False must NOT mark busy or block restart
+    ns["REBOOT_ID"] = None
+    forwarded.clear()
+    fake_persistence.status = lambda *, use_cache=False: {
+        "durable": True,
+        "backup_failed": False,
+        "error": "Manager dependency restore failed",
+    }
+    resp_dep_err = await handler(SimpleNamespace())
+    assert resp_dep_err.data["busy"] is False
+    assert resp_dep_err.data["busy_reason"] is None
+    assert resp_dep_err.data["plugins"]["error"] == "Manager dependency restore failed"
+    assert (await ns["bind_restart"](reboot_request, reboot_handler)).status == 200
+    assert forwarded == [reboot_request]
+
+    # Genuine backup failure (backup_failed=True) MUST still mark busy and block restart with 423
+    ns["REBOOT_ID"] = None
+    forwarded.clear()
+    fake_persistence.status = lambda *, use_cache=False: {
+        "durable": True,
+        "backup_failed": True,
+        "error": "upload failed",
+    }
+    resp_backup_err = await handler(SimpleNamespace())
+    assert resp_backup_err.data["busy"] is True
+    assert resp_backup_err.data["busy_reason"] == "plugins"
+    refused_backup = await ns["bind_restart"](reboot_request, reboot_handler)
+    assert refused_backup.status == 423
+    assert not forwarded and ns["REBOOT_ID"] is None
+
 
 def test_mcp_poll_inlines_small_artifacts_without_second_chunk_roundtrip(monkeypatch, tmp_path):
     import contextlib
@@ -2967,4 +2997,136 @@ def test_watchdog_cleans_unprotected_native_lease_even_with_future_idle_deadline
     assert cleaned
     assert repo.get("leases", "lease-wd", "owner")["state"] == "deleted"
     assert repo.get("instances", "inst-wd", "owner")["state"] == "deleted"
+    store.engine.dispose()
+
+
+def test_sticky_plugin_error_does_not_refresh_idle_or_block_reclaim(tmp_path, monkeypatch):
+    from app.db import Store
+    from app.gpu import runtime_worker
+    from app.gpu.repository import Repository
+
+    store = Store(f"sqlite:///{tmp_path / 'native-plugin-error-idle.db'}")
+    repo = Repository(store)
+    t0 = 1_795_000_000.0
+    idle_deadline = t0 + 120 * 60.0
+    hard_deadline = t0 + 720 * 60.0
+
+    inst = repo.create(
+        "instances",
+        "owner",
+        {
+            "state": "retained_idle",
+            "instance_pool": "native",
+            "provider": "colab",
+            "account_id": "acc-1",
+            "lease_id": "lease-plugerr",
+            "native_comfy": True,
+            "native_ready": True,
+            "retain_idle_minutes": 120.0,
+            "idle_deadline_at": idle_deadline,
+            "hard_deadline_at": hard_deadline,
+        },
+        record_id="inst-plugerr",
+    )
+    lease = repo.create(
+        "leases",
+        "owner",
+        {
+            "state": "idle",
+            "provider": "colab",
+            "account_id": "acc-1",
+            "owner_job_id": "job-plugerr",
+            "instance_id": inst["id"],
+            "native_comfy": True,
+            "native_ready": True,
+            "native_last_busy": t0,
+            "native_last_write": t0,
+            "native_idle_minutes": 120,
+            "idle_deadline_at": idle_deadline,
+            "deadline_epoch": hard_deadline,
+            "hard_deadline_at": hard_deadline,
+        },
+        record_id="lease-plugerr",
+    )
+
+    state_payload = {
+        "busy": True,
+        "busy_reason": "plugins",
+        "lease_id": lease["id"],
+        "plugins": {
+            "durable": True,
+            "backup_failed": False,
+            "error": "Manager dependency restore failed",
+        },
+    }
+
+    def handler(request):
+        if request.url.path == "/queue":
+            return httpx.Response(200, json={"queue_running": [], "queue_pending": []})
+        assert request.url.path == "/studio_native/state"
+        return httpx.Response(200, json=state_payload)
+
+    real_client = httpx.Client
+    monkeypatch.setenv("GPU_REAL_ENABLED", "1")
+    monkeypatch.setattr(native, "backend_for", lambda *_: ("https://native.example", {}))
+    monkeypatch.setattr(native, "keepalive_lease", lambda *a, **kw: None)
+    monkeypatch.setattr(
+        native.httpx,
+        "Client",
+        lambda **kwargs: real_client(transport=httpx.MockTransport(handler), **kwargs),
+    )
+
+    # 1. Older runtime reporting busy_reason="plugins" with durable=True & backup_failed=False
+    #    must be treated as idle (both normal and fresh=True probes).
+    assert native.busy_state_for(repo, "owner", fresh=False) == ("idle", None)
+    assert native.busy_state_for(repo, "owner", fresh=True) == ("idle", None)
+
+    # 2. Mid-idle poll does NOT bump native_last_busy or idle_deadline_at even when native_last_write is set.
+    assert native.protect_lease(repo, repo.get("leases", lease["id"], "owner"), clock=lambda: t0 + 3600.0, check_remote=False) is True
+    saved_lease = repo.get("leases", lease["id"], "owner")
+    saved_inst = repo.get("instances", inst["id"], "owner")
+    assert saved_lease["native_last_busy"] == pytest.approx(t0)
+    assert saved_lease["idle_deadline_at"] == pytest.approx(idle_deadline)
+    assert saved_inst["idle_deadline_at"] == pytest.approx(idle_deadline)
+
+    # 3. Genuine unsynced/failed backup (durable=False, backup_failed=True) STILL retains lease
+    #    to protect unsaved plugin edits, WITHOUT extending idle_deadline_at.
+    state_payload["plugins"] = {"durable": False, "backup_failed": True, "error": "upload failed"}
+    assert native.busy_state_for(repo, "owner", fresh=False) == ("busy", "plugins")
+    assert native.busy_state_for(repo, "owner", fresh=True) == ("busy", "plugins_unsynced")
+    assert native.protect_lease(repo, repo.get("leases", lease["id"], "owner"), clock=lambda: t0 + 4200.0, check_remote=False) is True
+    saved_lease = repo.get("leases", lease["id"], "owner")
+    assert saved_lease["native_last_busy"] == pytest.approx(t0)
+    assert saved_lease["idle_deadline_at"] == pytest.approx(idle_deadline)
+
+    # 4. Once durable=True & backup_failed=False again (even with sticky error), idle expiry reclaims the lease.
+    state_payload["plugins"] = {"durable": True, "backup_failed": False, "error": "Manager dependency restore failed"}
+    assert native.protect_lease(repo, repo.get("leases", lease["id"], "owner"), clock=lambda: idle_deadline + 1.0, check_remote=False) is False
+    assert repo.get("leases", lease["id"], "owner")["native_draining"] is True
+
+    # 5. Local loopback drain check on Colab VM also permits sticky dependency error when durable=True.
+    monkeypatch.setattr(runtime_worker, "_native_open_writes", lambda _m: False)
+    monkeypatch.setattr(runtime_worker, "_local_rclone_unsynced_reason", lambda: None)
+    monkeypatch.setattr(
+        runtime_worker,
+        "_http_json",
+        lambda url, timeout=5: (
+            {"queue_running": [], "queue_pending": []}
+            if url.endswith("/queue")
+            else {"busy": False, "plugins": {"durable": True, "backup_failed": False, "error": "dep failed"}}
+        ),
+    )
+    assert runtime_worker._local_native_sync_check(tmp_path) == (True, None)
+
+    monkeypatch.setattr(
+        runtime_worker,
+        "_http_json",
+        lambda url, timeout=5: (
+            {"queue_running": [], "queue_pending": []}
+            if url.endswith("/queue")
+            else {"busy": False, "plugins": {"durable": True, "backup_failed": True, "error": "upload failed"}}
+        ),
+    )
+    ok, reason = runtime_worker._local_native_sync_check(tmp_path)
+    assert ok is False and reason == "plugins_not_durable:upload failed"
     store.engine.dispose()

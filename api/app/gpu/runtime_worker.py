@@ -4320,7 +4320,7 @@ def _local_native_sync_check(native_root: Path) -> tuple[bool, str | None]:
             return False, f"native_state_busy:{state.get('busy_reason') or 'unknown'}"
         plugins = state.get("plugins")
         if isinstance(plugins, dict):
-            if plugins.get("durable") is not True or plugins.get("error"):
+            if plugins.get("durable") is not True or plugins.get("backup_failed") is True:
                 return False, f"plugins_not_durable:{plugins.get('error') or 'pending'}"
     except Exception as exc:
         return False, f"native_state_probe_failed:{type(exc).__name__}"

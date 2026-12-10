@@ -151,7 +151,7 @@ def probe(check_plugins=True):
             pending = read(root / "plugins-pending.json", {})
             status = read(root / "plugins-status.json", {})
             nodes = Path(read(config)["comfy"]) / "custom_nodes"
-            if status.get("error") or pending.get("source") != digest(inventory(nodes)):
+            if status.get("durable") is False or status.get("backup_failed") or pending.get("source") != digest(inventory(nodes)):
                 return {**metrics, "busy": True, "busy_reason": "plugins"}
         def rpc(path):
             with urlopen(Request("http://127.0.0.1:5572/" + path, data=b"{}", headers={"Content-Type":"application/json"}), timeout=5) as r:
@@ -226,7 +226,7 @@ async def state(request):
             except TypeError:
                 return PERSISTENCE.status()
         result["plugins"] = await asyncio.to_thread(_plugin_status)
-        if not result["busy"] and (not result["plugins"].get("durable") or result["plugins"].get("error")):
+        if not result["busy"] and (not result["plugins"].get("durable") or result["plugins"].get("backup_failed")):
             result.update(busy=True, busy_reason="plugins")
     result.update(boot_id=BOOT_ID, lease_id=LEASE_ID, reboot_id=REBOOT_ID)
     heal_file = ROOT / "self-heal-status.json"
@@ -298,7 +298,7 @@ async def bind_restart(request, handler):
             except TypeError:
                 return PERSISTENCE.status()
         plugins = await asyncio.to_thread(_reboot_status)
-        if not plugins.get("durable") or plugins.get("error"):
+        if not plugins.get("durable") or plugins.get("backup_failed"):
             return web.json_response({"error": "Manager 插件归档尚未同步至 Drive"}, status=423)
     if REBOOT_ID:
         return web.json_response({"error": "Manager 已受理重启"}, status=409)

@@ -124,8 +124,9 @@ def test_dependency_error_is_not_a_backup_failure(native_health):
     _, state, alerts, poll = native_health
     state.update(busy=True, busy_reason="plugins", plugins={"durable": True, "error": "dependency install failed"})
     poll(1_000)
-    poll(1_600)
+    current = poll(1_600)
     assert alerts == []
+    assert current["native_last_busy"] == 1_000
 
 
 @pytest.mark.parametrize(("failure", "message"), [

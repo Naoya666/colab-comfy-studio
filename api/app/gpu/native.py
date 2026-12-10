@@ -567,10 +567,10 @@ def busy_state(client=None, *, repo=None, owner="owner", state_payload=None, fre
                 return "unknown", "lease_identity"
             if not isinstance(state_payload, dict):
                 return "unknown", "state_malformed"
+            plugins = state_payload.get("plugins")
             if fresh:
-                plugins = state_payload.get("plugins")
                 if isinstance(plugins, dict):
-                    if plugins.get("durable") is False or plugins.get("error"):
+                    if plugins.get("durable") is False or plugins.get("backup_failed") is True:
                         return "busy", "plugins_unsynced"
                 rclone = state_payload.get("rclone")
                 if isinstance(rclone, dict):
@@ -580,6 +580,17 @@ def busy_state(client=None, *, repo=None, owner="owner", state_payload=None, fre
             if flag is False:
                 return "idle", None
             reason = state_payload.get("busy_reason")
+            # Sticky startup/dependency plugin errors leave plugins.durable=True and
+            # backup_failed=False; older runtimes still report busy_reason="plugins".
+            # Do not treat an already-durable plugin error as active work.
+            if (
+                flag is True
+                and reason == "plugins"
+                and isinstance(plugins, dict)
+                and plugins.get("durable") is True
+                and plugins.get("backup_failed") is not True
+            ):
+                return "idle", None
             if flag is True and reason != "unknown":
                 return "busy", str(reason) if reason is not None else None
             return "unknown", str(reason or "unknown")
@@ -1707,11 +1718,16 @@ def protect_lease(repo, lease, clock=time.time, *, check_remote=True, provider_f
                 now_ts = clock()
                 inherited_idle = lease.get("idle_deadline_at")
                 skip_clock_bump = (
-                    busy_reason in {"model_preparation", "plugins"}
-                    and inherited_idle is not None
-                    and lease.get("native_last_busy") is not None
+                    lease.get("native_last_busy") is not None
                     and float(lease.get("native_last_busy") or 0) < now_ts
-                    and lease.get("native_last_write") is None
+                    and (
+                        busy_reason == "plugins"
+                        or (
+                            busy_reason == "model_preparation"
+                            and inherited_idle is not None
+                            and lease.get("native_last_write") is None
+                        )
+                    )
                 )
                 patch = {"native_last_upstream_busy": True}
                 if not skip_clock_bump:
