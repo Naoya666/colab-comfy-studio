@@ -1351,6 +1351,7 @@ export function NativeWorkflowImportModal({
               onSelectFile={handleSelectFile}
               onSubmitUrl={handleSubmitUrl}
               onSubmitPaste={handleSubmitPaste}
+              onClearError={() => setParseError('')}
             />
           ) : (
             <form id="native-wf-import-form" className={orgStyles.formStack} onSubmit={(e) => void handleImport(e)}>

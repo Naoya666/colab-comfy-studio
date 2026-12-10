@@ -4173,7 +4173,8 @@
 .wfImportUrlRow {
   flex-wrap: wrap;
 }
-.wfImportUrlRow input {
+.wfImportUrlRow > input,
+.wfImportUrlRow > .depInlineUrlField {
   flex: 1 1 220px;
 }
 .wfImportPreview {
@@ -4568,13 +4569,63 @@
   gap: 8px;
   min-width: 0;
 }
-.depInlineUrlForm input {
+.depInlineUrlForm > input {
   flex: 1;
   min-width: 0;
   min-height: 34px;
   padding: 5px 10px;
   font-size: 0.84rem;
   border-radius: 10px;
+}
+.depInlineUrlField {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: 1;
+  min-width: 0;
+  min-height: 34px;
+  padding: 0 4px 0 10px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--card-2);
+  transition: border-color 0.12s;
+}
+.depInlineUrlField:focus-within {
+  border-color: var(--text);
+}
+.depInlineUrlField[data-disabled="true"] {
+  opacity: 0.6;
+}
+.depInlineUrlField input {
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: 32px;
+  padding: 4px 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  font-size: 0.84rem;
+}
+.depInlineUrlField input:focus {
+  border: 0;
+}
+.depInlineUrlClear {
+  display: inline-grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--r-full);
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  flex: none;
+  transition: background 0.12s, color 0.12s;
+}
+.depInlineUrlClear:hover {
+  background: var(--card-3);
+  color: var(--text);
 }
 .depInlineUrlForm button {
   flex: none;
@@ -6143,6 +6194,7 @@
 
 @media (max-width: 799px) {
   .cuDateField input, .modelSearchBox input, .depInlineUrlForm input { font-size: 16px; }
+  .depInlineUrlClear { width: 32px; height: 32px; }
 }
 
 /* GPU Auto-Recovery banners & local model restore bar */

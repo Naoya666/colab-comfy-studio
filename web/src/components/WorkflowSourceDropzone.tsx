@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { FileCode2, Link2, Loader2, Upload } from 'lucide-react';
+import { FileCode2, Link2, Loader2, Upload, X } from 'lucide-react';
 import {
   isCoveredByOtherModal,
   isEditableTarget,
@@ -26,6 +26,7 @@ export interface WorkflowSourceDropzoneProps {
   onSelectFile: (file: File, meta?: { source?: FileDropSource }) => void | Promise<void>;
   onSubmitUrl: (url: string) => boolean | void | Promise<boolean | void>;
   onSubmitPaste: (text: string) => boolean | void | Promise<boolean | void>;
+  onClearError?: () => void;
 }
 
 export function WorkflowSourceDropzone({
@@ -44,9 +45,12 @@ export function WorkflowSourceDropzone({
   onSelectFile,
   onSubmitUrl,
   onSubmitPaste,
+  onClearError,
 }: WorkflowSourceDropzoneProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const urlInputRef = useRef<HTMLInputElement>(null);
+  const pasteInputRef = useRef<HTMLTextAreaElement>(null);
   const [dragActive, setDragActive] = useState(false);
   const [mode, setMode] = useState<SecondaryMode>('none');
   const [urlText, setUrlText] = useState('');
@@ -108,6 +112,20 @@ export function WorkflowSourceDropzone({
       setPasteText('');
       setMode('none');
     }
+  }
+
+  function clearUrl() {
+    if (busy) return;
+    setUrlText('');
+    onClearError?.();
+    urlInputRef.current?.focus();
+  }
+
+  function clearPaste() {
+    if (busy) return;
+    setPasteText('');
+    onClearError?.();
+    pasteInputRef.current?.focus();
   }
 
   return (
@@ -180,16 +198,37 @@ export function WorkflowSourceDropzone({
       {mode === 'url' && (
         <div className={styles.depSubPanel}>
           <form className={`${styles.depInlineUrlForm} ${styles.wfImportUrlRow}`} onSubmit={(e) => void submitUrl(e)}>
-            <input
-              type="url"
-              inputMode="url"
-              autoFocus
-              aria-label="工作流 JSON 或 PNG 原图 HTTPS 链接"
-              placeholder={urlPlaceholder}
-              value={urlText}
-              disabled={busy}
-              onChange={(e) => setUrlText(e.target.value)}
-            />
+            <div className={styles.depInlineUrlField} data-disabled={busy ? 'true' : undefined}>
+              <input
+                ref={urlInputRef}
+                type="url"
+                inputMode="url"
+                autoFocus
+                aria-label="工作流 JSON 或 PNG 原图 HTTPS 链接"
+                placeholder={urlPlaceholder}
+                value={urlText}
+                disabled={busy}
+                onChange={(e) => setUrlText(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Escape' && urlText && !busy) {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    clearUrl();
+                  }
+                }}
+              />
+              {urlText.length > 0 && !busy && (
+                <button
+                  type="button"
+                  className={styles.depInlineUrlClear}
+                  aria-label="清空链接"
+                  title="清空链接"
+                  onClick={clearUrl}
+                >
+                  <X size={14} aria-hidden />
+                </button>
+              )}
+            </div>
             <button
               type="submit"
               className="button small"
@@ -207,6 +246,7 @@ export function WorkflowSourceDropzone({
       {mode === 'paste' && (
         <div className={styles.depSubPanel}>
           <textarea
+            ref={pasteInputRef}
             className={styles.code}
             aria-label={pasteLabel}
             placeholder={pastePlaceholder}
@@ -223,6 +263,16 @@ export function WorkflowSourceDropzone({
             >
               {busy ? pasteBusyLabel : pasteSubmitLabel}
             </button>
+            {pasteText.length > 0 && !busy && (
+              <button
+                type="button"
+                className="button secondary small"
+                onClick={clearPaste}
+              >
+                <X size={13} aria-hidden />
+                清空
+              </button>
+            )}
           </div>
         </div>
       )}

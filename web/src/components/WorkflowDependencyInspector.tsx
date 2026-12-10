@@ -762,6 +762,7 @@ export function WorkflowDependencyInspector({
           onSelectFile={handleFile}
           onSubmitUrl={handleUrlSubmit}
           onSubmitPaste={handlePasteSubmit}
+          onClearError={() => setError('')}
         />
       )}
 

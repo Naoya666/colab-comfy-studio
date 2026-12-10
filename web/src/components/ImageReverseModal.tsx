@@ -907,6 +907,7 @@ export function ImageReverseModal({
             setFreeResult(true);
             setError('');
           }}
+          onClearError={() => setError('')}
         />
 
         {/* 计算来源选择：自部署 / HF Space vs LLM 视觉 API（免 GPU） */}

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { FolderOpen, Image as ImageIcon, ImageUp, Link2, Loader2, RefreshCw, Sparkles } from 'lucide-react';
+import { FolderOpen, Image as ImageIcon, ImageUp, Link2, Loader2, RefreshCw, Sparkles, X } from 'lucide-react';
 import {
   isCoveredByOtherModal,
   isEditableTarget,
@@ -31,6 +31,7 @@ export interface ImageSourceDropzoneProps {
   onSelectAsset: (assetId: string, label?: string) => void | Promise<void>;
   onSelectReference?: () => void | Promise<void>;
   onReadEmbedded?: () => void;
+  onClearError?: () => void;
 }
 
 export function ImageSourceDropzone({
@@ -48,9 +49,11 @@ export function ImageSourceDropzone({
   onSelectAsset,
   onSelectReference,
   onReadEmbedded,
+  onClearError,
 }: ImageSourceDropzoneProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const urlInputRef = useRef<HTMLInputElement>(null);
   const [dragActive, setDragActive] = useState(false);
   const [mode, setMode] = useState<SecondaryMode>('none');
   const [urlText, setUrlText] = useState('');
@@ -78,6 +81,13 @@ export function ImageSourceDropzone({
   async function handleUrlSubmit(event: React.FormEvent) {
     event.preventDefault();
     await handleUrlValue(urlText);
+  }
+
+  function clearUrl() {
+    if (busy) return;
+    setUrlText('');
+    onClearError?.();
+    urlInputRef.current?.focus();
   }
 
   const handlersRef = useRef({ busy, handleFile, handleUrlValue });
@@ -292,16 +302,37 @@ export function ImageSourceDropzone({
           {mode === 'url' && (
             <div className={styles.depSubPanel}>
               <form className={`${styles.depInlineUrlForm} ${styles.wfImportUrlRow}`} onSubmit={(e) => void handleUrlSubmit(e)}>
-                <input
-                  type="url"
-                  inputMode="url"
-                  autoFocus
-                  aria-label="图片 URL"
-                  placeholder="https:// 图片直链地址"
-                  value={urlText}
-                  disabled={busy}
-                  onChange={(e) => setUrlText(e.target.value)}
-                />
+                <div className={styles.depInlineUrlField} data-disabled={busy ? 'true' : undefined}>
+                  <input
+                    ref={urlInputRef}
+                    type="url"
+                    inputMode="url"
+                    autoFocus
+                    aria-label="图片 URL"
+                    placeholder="https:// 图片直链地址"
+                    value={urlText}
+                    disabled={busy}
+                    onChange={(e) => setUrlText(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Escape' && urlText && !busy) {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        clearUrl();
+                      }
+                    }}
+                  />
+                  {urlText.length > 0 && !busy && (
+                    <button
+                      type="button"
+                      className={styles.depInlineUrlClear}
+                      aria-label="清空链接"
+                      title="清空链接"
+                      onClick={clearUrl}
+                    >
+                      <X size={14} aria-hidden />
+                    </button>
+                  )}
+                </div>
                 <button
                   type="submit"
                   className="button small"

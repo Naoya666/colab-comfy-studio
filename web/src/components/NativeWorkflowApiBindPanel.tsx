@@ -888,6 +888,7 @@ export function NativeWorkflowApiBindPanel({
             onSelectFile={handleSelectFile}
             onSubmitUrl={handleSubmitUrl}
             onSubmitPaste={handleSubmitPaste}
+            onClearError={() => setError('')}
           />
         ) : (
           <div className={orgStyles.coverPreviewRow} style={{ justifyContent: 'space-between', alignItems: 'center' }}>

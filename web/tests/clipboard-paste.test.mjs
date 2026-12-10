@@ -253,3 +253,39 @@ test('WorkflowSourceDropzone and ImageSourceDropzone wire capture-phase window p
   assert.match(imgDropzone, /window\.addEventListener\('paste',\s*handleWindowPaste,\s*true\)/);
   assert.doesNotMatch(reverseModal, /onPaste=\{\(event\)/);
 });
+
+test('WorkflowSourceDropzone and ImageSourceDropzone provide quick URL clear action and wire onClearError', () => {
+  const read = (rel) => fs.readFileSync(fileURLToPath(new URL(rel, import.meta.url)), 'utf8');
+  const wfDropzone = read('../src/components/WorkflowSourceDropzone.tsx');
+  const imgDropzone = read('../src/components/ImageSourceDropzone.tsx');
+  const depInspector = read('../src/components/WorkflowDependencyInspector.tsx');
+  const nativeModals = read('../src/components/NativeWorkflowModals.tsx');
+  const apiBindPanel = read('../src/components/NativeWorkflowApiBindPanel.tsx');
+  const reverseModal = read('../src/components/ImageReverseModal.tsx');
+  const css = read('../src/gpu.module.css');
+
+  for (const src of [wfDropzone, imgDropzone]) {
+    assert.match(src, /className=\{styles\.depInlineUrlField\}/);
+    assert.match(src, /className=\{styles\.depInlineUrlClear\}/);
+    assert.match(src, /aria-label="清空链接"/);
+    assert.match(src, /urlText\.length > 0 && !busy/);
+    assert.match(src, /urlInputRef\.current\?\.focus\(\)/);
+    assert.match(src, /onClearError\?\.\(\)/);
+    assert.match(src, /e\.key === 'Escape' && urlText && !busy/);
+  }
+
+  // Paste JSON mode also supports quick clear
+  assert.match(wfDropzone, /pasteText\.length > 0 && !busy/);
+  assert.match(wfDropzone, /pasteInputRef\.current\?\.focus\(\)/);
+
+  // Parent panels clear stale error messages when user clears URL/paste input
+  assert.match(depInspector, /onClearError=\{\(\) => setError\(''\)\}/);
+  assert.match(nativeModals, /onClearError=\{\(\) => setParseError\(''\)\}/);
+  assert.match(apiBindPanel, /onClearError=\{\(\) => setError\(''\)\}/);
+  assert.match(reverseModal, /onClearError=\{\(\) => setError\(''\)\}/);
+
+  // Responsive layout & touch-friendly clear button styling
+  assert.match(css, /\.wfImportUrlRow > \.depInlineUrlField\s*\{\s*flex:\s*1 1 220px;/);
+  assert.match(css, /\.depInlineUrlField\s*\{/);
+  assert.match(css, /\.depInlineUrlClear\s*\{/);
+});
