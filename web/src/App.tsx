@@ -48,7 +48,10 @@ import {
   type ComputeSubTab,
   type MainTab,
   type SettingsSection,
+  type StorageFocus,
+  type StorageTab,
 } from './lib/route-state';
+import { listDriveStorageAccounts, type DriveQuotaAlert } from './lib/drive-storage';
 import {
   instanceIdOf, keyId, record, uniqueBy,
 } from './lib/create-runtime-prefs';
@@ -106,6 +109,9 @@ export default function App() {
   const [assetsSubTab, setAssetsSubTab] = useState<AssetsSubTab>(initialRoute.assetsSubTab);
   const [computeSubTab, setComputeSubTab] = useState<ComputeSubTab>(initialRoute.computeSubTab);
   const [settingsSection, setSettingsSection] = useState<SettingsSection>(initialRoute.settingsSection);
+  const [storageTab, setStorageTab] = useState<StorageTab>(initialRoute.storageTab || 'drive');
+  const [storageFocus, setStorageFocus] = useState<StorageFocus | undefined>(initialRoute.storageFocus);
+  const [driveQuotaAlerts, setDriveQuotaAlerts] = useState<DriveQuotaAlert[]>([]);
   const [pendingModelInspect, setPendingModelInspect] = useState<PendingWorkflowDependencyInspect | null>(null);
   const [pendingNativeImport, setPendingNativeImport] = useState<PendingNativeWorkflowImport | null>(null);
   const [initialCreateWorkflow, setInitialCreateWorkflow] = useState<{ source: 'comfy' | 'warmup'; path: string } | null>(null);
@@ -270,6 +276,7 @@ export default function App() {
       assetsSubTab,
       computeSubTab,
       settingsSection,
+      ...(tab === '设置' && settingsSection === 'storage' ? { storageTab, storageFocus } : {}),
       jobId: tab === '监控' && computeSubTab === 'tasks' ? detailId : '',
       assetId: activeGalleryAssetId,
       galleryPage: tab === '作品' ? galleryPage : 1,
@@ -279,7 +286,7 @@ export default function App() {
     if (window.location.hash !== nextHash) {
       window.history.pushState(null, '', nextHash);
     }
-  }, [tab, assetsSubTab, computeSubTab, settingsSection, detailId, activeGalleryAssetId, galleryPage, isTurningGalleryPage]);
+  }, [tab, assetsSubTab, computeSubTab, settingsSection, storageTab, storageFocus, detailId, activeGalleryAssetId, galleryPage, isTurningGalleryPage]);
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
@@ -290,6 +297,8 @@ export default function App() {
       setAssetsSubTab(parsed.assetsSubTab);
       setComputeSubTab(parsed.computeSubTab);
       setSettingsSection(parsed.settingsSection);
+      setStorageTab(parsed.storageTab || 'drive');
+      setStorageFocus(parsed.storageFocus);
       setDetailId(parsed.jobId);
       setPendingGalleryAssetId(parsed.assetId);
       setGalleryPage(parsed.galleryPage);
@@ -341,6 +350,27 @@ export default function App() {
       window.removeEventListener('gpu-auth-expired', expire);
       window.removeEventListener('storage', syncLogout);
     };
+  }, []);
+
+  useEffect(() => {
+    if (!loggedIn) {
+      setDriveQuotaAlerts([]);
+      return;
+    }
+    const controller = new AbortController();
+    listDriveStorageAccounts(controller.signal)
+      .then((res) => {
+        if (!controller.signal.aborted) setDriveQuotaAlerts(res.quota_alerts || []);
+      })
+      .catch(() => {});
+    return () => controller.abort();
+  }, [loggedIn, loginRefresh]);
+
+  const openDriveStorage = useCallback((focus?: StorageFocus) => {
+    setSettingsSection('storage');
+    setStorageTab('drive');
+    setStorageFocus(focus);
+    setTab('设置');
   }, []);
 
   useEffect(() => {
@@ -799,7 +829,9 @@ export default function App() {
             workflows={[]}
             recoveryPlans={recoveryPlans}
             accounts={accounts}
+            driveQuotaAlerts={driveQuotaAlerts}
             onOpenAccounts={() => { setSettingsSection('accounts'); navigate('设置'); }}
+            onOpenDriveStorage={() => openDriveStorage()}
             onToggle={toggleGpuStatus}
             onClose={closeGpuStatus}
             onAction={handleGpuStatusAction}
@@ -948,6 +980,7 @@ export default function App() {
                 onToast={pushToast}
                 onBatchDelete={gs.batchRemoveNative}
                 onBatchDownload={gs.batchDownloadNative}
+                onOpenStorageGovernance={() => openDriveStorage('outputs')}
               />
 
               {desktop && (
@@ -1024,6 +1057,13 @@ export default function App() {
               accountsLoaded={accountsLoaded}
               section={settingsSection}
               onSectionChange={setSettingsSection}
+              storageTab={storageTab}
+              onStorageTabChange={(next) => {
+                setStorageTab(next);
+                if (next !== 'drive') setStorageFocus(undefined);
+              }}
+              storageFocus={storageFocus}
+              onOpenNativeWorkspace={() => navigate('原生 ComfyUI')}
               onLocalStorageMutated={() => {
                 void refreshJobs();
                 if (detailId) setDetailRefresh((value) => value + 1);

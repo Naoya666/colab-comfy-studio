@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Bell,
   ChevronLeft,
+  Cloud,
   Cpu,
   HardDrive,
   LogOut,
@@ -12,9 +13,10 @@ import {
   SlidersHorizontal,
   Sun,
 } from 'lucide-react';
+import { DriveStorageGovernance } from '../components/DriveStorageGovernance';
 import { LocalStorageGovernance } from '../components/LocalStorageGovernance';
 import type { GpuSettings, GpuSpecKey, GpuUsage } from '../lib/gpu-api';
-import type { SettingsSection } from '../lib/route-state';
+import type { SettingsSection, StorageFocus, StorageTab } from '../lib/route-state';
 import { GoogleOAuthSetup } from '../components/GoogleOAuthSetup';
 import { AccountDirectory, type GpuAccount } from '../components/AccountDirectory';
 import { GpuOrderSettings } from '../components/GpuOrderSettings';
@@ -62,7 +64,7 @@ const SETTINGS_NAV_ITEMS: readonly SettingsNavItem[] = [
     id: 'storage',
     label: '存储与维护',
     shortLabel: '存储',
-    description: '查看本地磁盘占用、执行安全清理与 SQLite 数据库维护。',
+    description: '统一治理 Google Drive 主存储配额、回收站与 VPS 本地磁盘和数据库维护。',
     icon: HardDrive,
   },
   {
@@ -104,6 +106,10 @@ export function SettingsPanel({
   accountsLoaded = false,
   section = 'accounts',
   onSectionChange,
+  storageTab,
+  onStorageTabChange,
+  storageFocus,
+  onOpenNativeWorkspace,
   onLocalStorageMutated,
   onAccountsChange,
   onGpuOrderChange,
@@ -121,11 +127,21 @@ export function SettingsPanel({
   accountsLoaded?: boolean;
   section?: SettingsSection;
   onSectionChange?: (section: SettingsSection) => void;
+  storageTab?: StorageTab;
+  onStorageTabChange?: (tab: StorageTab) => void;
+  storageFocus?: StorageFocus;
+  onOpenNativeWorkspace?: () => void;
   onLocalStorageMutated?: () => void;
   onAccountsChange?: (accounts: GpuAccount[]) => void;
   onGpuOrderChange?: (orderedSpecs: GpuSpecKey[]) => void;
 }) {
   const [localSection, setLocalSection] = useState<SettingsSection>(section);
+  const [localStorageTab, setLocalStorageTab] = useState<StorageTab>(storageTab || 'drive');
+  const activeStorageTab: StorageTab = onStorageTabChange ? (storageTab || 'drive') : localStorageTab;
+  const setActiveStorageTab = (next: StorageTab) => {
+    if (onStorageTabChange) onStorageTabChange(next);
+    else setLocalStorageTab(next);
+  };
   const [oauthConfigured, setOauthConfigured] = useState(false);
   const [oauthOpen, setOauthOpen] = useState(false);
   const [orderedSpecs, setOrderedSpecs] = useState<GpuSpecKey[] | undefined>(undefined);
@@ -352,11 +368,32 @@ export function SettingsPanel({
               hidden={activeSection !== 'storage'}
               style={activeSection === 'storage' ? undefined : { display: 'none' }}
             >
-              <LocalStorageGovernance
-                canEdit={canEditGuard}
-                compact={!desktop}
-                onMutated={onLocalStorageMutated}
-              />
+              <div className={styles.gallerySourceBar}>
+                <Segmented<StorageTab>
+                  ariaLabel="存储介质切换"
+                  value={activeStorageTab}
+                  onChange={setActiveStorageTab}
+                  options={[
+                    { value: 'drive', label: 'Google Drive 存储', icon: <Cloud size={15} strokeWidth={1.6} aria-hidden /> },
+                    { value: 'local', label: '本地磁盘与数据库', icon: <HardDrive size={15} strokeWidth={1.6} aria-hidden /> },
+                  ]}
+                />
+              </div>
+              {activeStorageTab === 'drive' ? (
+                <DriveStorageGovernance
+                  canEdit={canEditGuard}
+                  compact={!desktop}
+                  focus={storageFocus}
+                  onOpenAccounts={() => selectSection('accounts')}
+                  onOpenNativeWorkspace={onOpenNativeWorkspace}
+                />
+              ) : (
+                <LocalStorageGovernance
+                  canEdit={canEditGuard}
+                  compact={!desktop}
+                  onMutated={onLocalStorageMutated}
+                />
+              )}
             </div>
           )}
 

@@ -17,8 +17,14 @@ export interface LibraryModel {
   tags?: string[];
   trigger_words?: string[];
   drive_file_id?: string;
+  drive_account_id?: string | null;
   managed_file?: boolean;
+  version?: number;
   reference_count?: number;
+  reference_state?: 'referenced' | 'unreferenced' | 'unknown';
+  reference_unknown_reason?: string | null;
+  can_offload_remote?: boolean;
+  offload_blocked_reason?: string | null;
   source?: string;
   source_url?: string | null;
   original_source_url?: string | null;

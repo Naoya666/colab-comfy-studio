@@ -328,8 +328,21 @@ class ModelLibrary:
                 return _maybe_mark_remote_only(existing)
             raise
 
+    def reference_analysis(self, *, account_id: str | None = None, force_refresh: bool = False) -> dict:
+        from .drive_storage_governance import analyze_model_references
+
+        return analyze_model_references(
+            self.repo,
+            self.owner,
+            account_id=account_id,
+            models=self.models(),
+            force_refresh=force_refresh,
+        )
+
     def references(self, ident):
-        return []
+        analysis = self.reference_analysis()
+        entry = (analysis.get("by_model") or {}).get(ident) or {}
+        return list(entry.get("active_references") or [])
 
     def reference_counts(self):
         return {}
@@ -338,6 +351,8 @@ class ModelLibrary:
         model = self.get(ident)
         if action not in {"prepare", "verify"}:
             raise ModelError("未知模型任务操作")
+        if model.get("state") == "offloading":
+            raise ModelError("该模型正在卸载 Drive 物理文件或等待对账，暂时不能启动下载或校验任务")
         if action == "verify" and model.get("state") == "remote_only" and not model.get("drive_file_id"):
             raise ModelError("该模型仅绑定外部链接、尚未写入 Drive，请先执行「缓存到 Drive」")
         with self.repo.store.admission_lock() as acquired:

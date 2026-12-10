@@ -192,6 +192,51 @@ def delete_pinned_thumb(asset: dict) -> None:
     target.unlink(missing_ok=True)
 
 
+def native_pinned_thumb_root() -> Path:
+    """Durable root for thumbnails of drive_offloaded native outputs (protected from thumb_cache cleanup)."""
+    root = (settings.data_dir / "native-thumbs-pinned").resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    return root
+
+
+def native_pinned_thumb_path(owner_id: str, file_id: str) -> Path:
+    owner_hash = hashlib.sha256(str(owner_id or "").encode("utf-8")).hexdigest()[:20]
+    file_hash = hashlib.sha256(str(file_id or "").encode("utf-8")).hexdigest()[:32]
+    root = native_pinned_thumb_root()
+    target = (root / owner_hash / f"{file_hash}.webp").resolve()
+    if not target.is_relative_to(root):
+        raise ValueError("非法原生作品缩略图路径")
+    return target
+
+
+def write_native_pinned_thumb_from_bytes(owner_id: str, file_id: str, image_bytes: bytes) -> Path:
+    """Generate and atomically persist a 480px WebP thumbnail (quality 82) for a drive_offloaded output."""
+    target = native_pinned_thumb_path(owner_id, file_id)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with Image.open(io.BytesIO(image_bytes)) as image:
+        image.thumbnail((480, 480))
+        buf = io.BytesIO()
+        mode = "RGBA" if image.mode in {"RGBA", "LA"} else "RGB"
+        image.convert(mode).save(buf, "WEBP", quality=82)
+        webp = buf.getvalue()
+    tmp = target.with_name(f"{target.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        tmp.write_bytes(webp)
+        tmp.replace(target)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+    return target
+
+
+def delete_native_pinned_thumb(owner_id: str, file_id: str) -> None:
+    try:
+        target = native_pinned_thumb_path(owner_id, file_id)
+    except ValueError:
+        return
+    target.unlink(missing_ok=True)
+
+
 def restore_asset_image_bytes(asset: dict, content: bytes) -> dict:
     """Validate downloaded image bytes and atomically restore them to the asset's local storage_key."""
     if not content or len(content) > settings.max_upload_bytes:

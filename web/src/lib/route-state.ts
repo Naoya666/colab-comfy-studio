@@ -2,6 +2,20 @@ export type MainTab = '创作' | '原生 ComfyUI' | '资产' | '作品' | '监�
 export type AssetsSubTab = 'workflows' | 'models';
 export type ComputeSubTab = 'instances' | 'tasks' | 'billing' | 'guard';
 export type SettingsSection = 'accounts' | 'compute' | 'integrations' | 'storage' | 'general';
+export type StorageTab = 'drive' | 'local';
+export type StorageFocus = 'models' | 'outputs' | 'trash' | 'misc';
+
+export const STORAGE_TABS: readonly StorageTab[] = ['drive', 'local'] as const;
+const STORAGE_TAB_SET = new Set<string>(STORAGE_TABS);
+export function isStorageTab(value: string | null | undefined): value is StorageTab {
+  return Boolean(value && STORAGE_TAB_SET.has(value));
+}
+
+export const STORAGE_FOCUSES: readonly StorageFocus[] = ['models', 'outputs', 'trash', 'misc'] as const;
+const STORAGE_FOCUS_SET = new Set<string>(STORAGE_FOCUSES);
+export function isStorageFocus(value: string | null | undefined): value is StorageFocus {
+  return Boolean(value && STORAGE_FOCUS_SET.has(value));
+}
 
 export const ASSETS_SUB_TABS: readonly AssetsSubTab[] = [
   'workflows',
@@ -46,6 +60,8 @@ export interface RouteState {
   assetsSubTab: AssetsSubTab;
   computeSubTab: ComputeSubTab;
   settingsSection: SettingsSection;
+  storageTab?: StorageTab;
+  storageFocus?: StorageFocus;
   jobId: string;
   assetId: string;
   galleryPage: number;
@@ -112,10 +128,22 @@ export function parseHashRoute(hash: string): RouteState {
     }
   }
   let settingsSection: SettingsSection = 'accounts';
+  let storageTab: StorageTab | undefined;
+  let storageFocus: StorageFocus | undefined;
   if (tab === '设置') {
     const candidate = sub || params.get('section') || '';
     if (isSettingsSection(candidate)) {
       settingsSection = candidate;
+    }
+    if (settingsSection === 'storage') {
+      const rawTab = params.get('tab');
+      const rawFocus = params.get('focus');
+      if (isStorageTab(rawTab)) {
+        storageTab = rawTab;
+      }
+      if (isStorageFocus(rawFocus)) {
+        storageFocus = rawFocus;
+      }
     }
   }
   const jobId = tab === '监控' && computeSubTab === 'tasks' ? params.get('job') || '' : '';
@@ -131,7 +159,10 @@ export function parseHashRoute(hash: string): RouteState {
     }
   }
 
-  return { tab, assetsSubTab, computeSubTab, settingsSection, jobId, assetId, galleryPage };
+  const parsed: RouteState = { tab, assetsSubTab, computeSubTab, settingsSection, jobId, assetId, galleryPage };
+  if (storageTab) parsed.storageTab = storageTab;
+  if (storageFocus) parsed.storageFocus = storageFocus;
+  return parsed;
 }
 
 export function formatHashRoute(state: Omit<RouteState, 'galleryPage'> & { galleryPage?: number }): string {
@@ -146,6 +177,14 @@ export function formatHashRoute(state: Omit<RouteState, 'galleryPage'> & { galle
   }
   if (state.tab === '设置' && state.settingsSection && state.settingsSection !== 'accounts') {
     path = `settings/${state.settingsSection}`;
+  }
+  if (state.tab === '设置' && state.settingsSection === 'storage') {
+    if (state.storageTab === 'local') {
+      params.set('tab', 'local');
+    } else if (state.storageFocus) {
+      params.set('tab', state.storageTab || 'drive');
+      params.set('focus', state.storageFocus);
+    }
   }
   if (state.tab === '监控' && state.computeSubTab === 'tasks' && state.jobId) {
     params.set('job', state.jobId);

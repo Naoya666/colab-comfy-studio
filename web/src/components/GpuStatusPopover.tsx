@@ -2,6 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { createPortal } from 'react-dom';
 import { ChevronDown, Cpu, X } from 'lucide-react';
 import type { GpuAccount, GpuInstance } from './AccountDirectory';
+import type { DriveQuotaAlert } from '../lib/drive-storage';
 import type { GpuJob, GpuSettings, GpuUsage, GpuWorkflow, RecoveryPlan } from '../lib/gpu-api';
 import {
   buildGpuStatusSummary,
@@ -21,7 +22,9 @@ export interface GpuStatusPopoverProps {
   workflows: GpuWorkflow[];
   recoveryPlans?: RecoveryPlan[];
   accounts?: GpuAccount[];
+  driveQuotaAlerts?: DriveQuotaAlert[];
   onOpenAccounts?: () => void;
+  onOpenDriveStorage?: () => void;
   onToggle: () => void;
   onClose: () => void;
   onAction: (action: GpuStatusActionTarget) => void;
@@ -56,7 +59,9 @@ export function GpuStatusPopover({
   workflows,
   recoveryPlans = [],
   accounts = [],
+  driveQuotaAlerts = [],
   onOpenAccounts,
+  onOpenDriveStorage,
   onToggle,
   onClose,
   onAction,
@@ -214,6 +219,36 @@ export function GpuStatusPopover({
         <ul>{affected.map(item => <li key={item.key}>{item.label}</li>)}</ul>
         {onOpenAccounts && <button type="button" className="button secondary" onClick={() => { onClose(); onOpenAccounts(); }}>查看账号</button>}
       </div>}
+
+      {driveQuotaAlerts.length > 0 && (
+        <div
+          className={styles.banner}
+          data-tone={driveQuotaAlerts.some((a) => a.level === 'danger') ? 'danger' : 'warning'}
+          role="status"
+          aria-label="Google Drive 配额预警"
+        >
+          <strong>Google Drive 空间预警</strong>
+          <ul>
+            {driveQuotaAlerts.map((alert) => (
+              <li key={alert.account_id}>
+                {alert.alias} 已用 {alert.usage_percent.toFixed(1)}%
+              </li>
+            ))}
+          </ul>
+          {onOpenDriveStorage && (
+            <button
+              type="button"
+              className="button secondary"
+              onClick={() => {
+                onClose();
+                onOpenDriveStorage();
+              }}
+            >
+              前往空间治理
+            </button>
+          )}
+        </div>
+      )}
 
       {isMultiTrack ? (
         <>

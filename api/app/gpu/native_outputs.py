@@ -1237,6 +1237,9 @@ def _public_output_item(
         "content_url": item["content_url"],
         "account_id": item.get("account_id"),
         "account_alias": item.get("account_alias"),
+        "storage_state": item.get("storage_state") or "on_drive",
+        "offloaded_at": item.get("offloaded_at"),
+        "offload_upload_mode": item.get("offload_upload_mode"),
     }
 
 
@@ -1403,6 +1406,8 @@ def list_native_outputs(
     subfolder: str = "",
     workflow_key: str = "",
     origin: str = "all",
+    storage: str = "all",
+    sort: str = "newest",
     start_date: str | None = None,
     end_date: str | None = None,
     drive: DriveStorage | None = None,
@@ -1410,6 +1415,7 @@ def list_native_outputs(
     from . import native_output_attribution
 
     tz = ZoneInfo(settings.studio_timezone)
+    storage_filter = str(storage or "all").strip()
     local_date = datetime.now(tz).date().isoformat()
     start_day = (start_date or "").strip() or None
     end_day = (end_date or "").strip() or None
@@ -1427,6 +1433,9 @@ def list_native_outputs(
                 "items": [],
                 "total": 0,
                 "total_all": 0,
+                "filtered_total_bytes": 0,
+                "drive_total_bytes": 0,
+                "offloaded_count": 0,
                 "subfolders": [],
                 "workflow_counts": [],
                 "origin_counts": {"create": 0, "canvas": 0, "external": 0, "unknown": 0},
@@ -1473,16 +1482,40 @@ def list_native_outputs(
                 syncing = False
         favorites = _load_favorites(repo.store, owner_id)
         imgbed_map = load_native_output_imgbed_map(repo.store, owner_id)
-        attr_map = native_output_attribution.bind_and_resolve_attributions(
-            repo, owner_id, raw_items, drive_account_id=account_id,
+
+        # Merge drive_offloaded records (active Drive takes precedence & self-heals redundant offloaded rows)
+        from . import drive_outputs_governance
+
+        active_drive_ids = {str(r["id"]) for r in raw_items}
+        offloaded_rows = drive_outputs_governance.list_offloaded_outputs(repo.store, owner_id)
+        merged_items: list[dict[str, Any]] = list(raw_items)
+        active_offloaded_count = 0
+        for off in offloaded_rows:
+            oid = str(off["id"])
+            if oid in active_drive_ids:
+                if off.get("state") == "offloaded":
+                    drive_outputs_governance.delete_offloaded_output_row(repo.store, owner_id, oid, remove_thumb=True)
+                continue
+            active_offloaded_count += 1
+            if oid not in imgbed_map and isinstance(off.get("imgbed"), dict):
+                imgbed_map[oid] = off["imgbed"]
+            merged_items.append(off)
+
+        merged_items.sort(
+            key=lambda r: (str(r.get("modified_at") or r.get("created_at") or ""), str(r.get("id") or "")),
+            reverse=True,
         )
-        subfolders = sorted({row["subfolder"] for row in raw_items if row.get("subfolder")})
+
+        attr_map = native_output_attribution.bind_and_resolve_attributions(
+            repo, owner_id, merged_items, drive_account_id=account_id,
+        )
+        subfolders = sorted({row["subfolder"] for row in merged_items if row.get("subfolder")})
 
         # Compute summary counts across all outputs for filter dropdowns
         wf_counter: dict[str, dict[str, Any]] = {}
         unassigned_wf_count = 0
         origin_counts = {"create": 0, "canvas": 0, "external": 0, "unknown": 0}
-        for row in raw_items:
+        for row in merged_items:
             attr = attr_map.get(row["id"]) or {}
             wkey = attr.get("workflow_key")
             if isinstance(wkey, str) and wkey:
@@ -1521,7 +1554,7 @@ def list_native_outputs(
         except ValueError:
             origin_mode, origin_set = ("all", None)
         filtered = []
-        for row in raw_items:
+        for row in merged_items:
             is_fav = row["id"] in favorites
             is_imgbed = row["id"] in imgbed_map
             attr = attr_map.get(row["id"]) or {}
@@ -1565,7 +1598,23 @@ def list_native_outputs(
                     continue
             if q and q not in f"{row['filename']} {row['subfolder']} {row_wf_title} {row_wf_key} {row_api_key}".lower():
                 continue
-            filtered.append(_public_output_item(row, favorites, imgbed_map, attr_map))
+            item_pub = _public_output_item(row, favorites, imgbed_map, attr_map)
+            item_storage = item_pub.get("storage_state") or "on_drive"
+            if storage_filter == "on_drive" and item_storage != "on_drive":
+                continue
+            if storage_filter == "offloaded" and item_storage != "drive_offloaded":
+                continue
+            filtered.append(item_pub)
+        if sort == "largest":
+            filtered.sort(
+                key=lambda item: (
+                    -int(item.get("size") or 0),
+                    str(item.get("modified_at") or item.get("created_at") or ""),
+                    str(item.get("id") or ""),
+                )
+            )
+        drive_total_bytes = sum(max(0, int(row.get("size") or 0)) for row in raw_items)
+        filtered_total_bytes = sum(max(0, int(item.get("size") or 0)) for item in filtered)
         bounded_limit = max(1, min(int(limit), 200))
         bounded_offset = max(0, int(offset))
         page = filtered[bounded_offset : bounded_offset + bounded_limit]
@@ -1575,7 +1624,10 @@ def list_native_outputs(
             "account_alias": account_alias,
             "items": page,
             "total": len(filtered),
-            "total_all": len(raw_items),
+            "total_all": len(merged_items),
+            "filtered_total_bytes": filtered_total_bytes,
+            "drive_total_bytes": drive_total_bytes,
+            "offloaded_count": active_offloaded_count,
             "subfolders": subfolders,
             "workflow_counts": workflow_counts,
             "origin_counts": origin_counts,
@@ -1593,6 +1645,9 @@ def list_native_outputs(
             "items": [],
             "total": 0,
             "total_all": 0,
+            "filtered_total_bytes": 0,
+            "drive_total_bytes": 0,
+            "offloaded_count": 0,
             "subfolders": [],
             "workflow_counts": [],
             "origin_counts": {"create": 0, "canvas": 0, "external": 0, "unknown": 0},
@@ -1614,8 +1669,11 @@ def resolve_output_item(
     *,
     drive: DriveStorage | None = None,
 ) -> tuple[dict[str, Any], DriveStorage, bool]:
-    """Verify that file_id resides inside AI-Studio/<owner>/native-comfy/output/."""
-    items, storage, owns = resolve_output_items(repo, owner_id, [file_id], drive=drive)
+    """Verify that file_id resides inside AI-Studio/<owner>/native-comfy/output/ (resolving redirects)."""
+    from . import drive_outputs_governance
+
+    resolved_id = drive_outputs_governance.resolve_output_redirect(getattr(repo, "store", repo), owner_id, file_id)
+    items, storage, owns = resolve_output_items(repo, owner_id, [resolved_id], drive=drive)
     return items[0], storage, owns
 
 
@@ -1666,17 +1724,42 @@ def set_native_output_favorite(
     *,
     drive: DriveStorage | None = None,
 ) -> dict[str, Any]:
-    item, storage, owns = resolve_output_item(repo, owner_id, file_id, drive=drive)
+    from . import drive_outputs_governance
+
+    resolved_id = drive_outputs_governance.resolve_output_redirect(repo.store, owner_id, file_id)
+    offloaded = drive_outputs_governance.get_offloaded_output(repo.store, owner_id, resolved_id)
+    if offloaded is not None:
+        def _toggle_off(fav_set: set[str]) -> bool:
+            if favorite:
+                if resolved_id in fav_set:
+                    return False
+                fav_set.add(resolved_id)
+                return True
+            if resolved_id not in fav_set:
+                return False
+            fav_set.discard(resolved_id)
+            return True
+
+        favs = _mutate_favorites(repo.store, owner_id, _toggle_off)
+        imgbed_map = load_native_output_imgbed_map(repo.store, owner_id)
+        if resolved_id not in imgbed_map and isinstance(offloaded.get("imgbed"), dict):
+            imgbed_map[resolved_id] = offloaded["imgbed"]
+        from . import native_output_attribution
+
+        attr_map = native_output_attribution.load_attribution_map(repo.store, owner_id)
+        return _public_output_item(offloaded, favs, imgbed_map, attr_map)
+
+    item, storage, owns = resolve_output_item(repo, owner_id, resolved_id, drive=drive)
     try:
         def _toggle(fav_set: set[str]) -> bool:
             if favorite:
-                if file_id in fav_set:
+                if resolved_id in fav_set:
                     return False
-                fav_set.add(file_id)
+                fav_set.add(resolved_id)
                 return True
-            if file_id not in fav_set:
+            if resolved_id not in fav_set:
                 return False
-            fav_set.discard(file_id)
+            fav_set.discard(resolved_id)
             return True
 
         favs = _mutate_favorites(repo.store, owner_id, _toggle)
@@ -1792,8 +1875,19 @@ def get_native_output_thumbnail(
     *,
     drive: DriveStorage | None = None,
 ) -> tuple[bytes, str]:
+    from app.storage import native_pinned_thumb_path
+
+    from . import drive_outputs_governance
+
     if not FILE_ID_RE.fullmatch(file_id or ""):
         raise APIError("INVALID_FILE_ID", "无效的原生作品文件 ID", 400)
+    resolved_id = drive_outputs_governance.resolve_output_redirect(getattr(repo, "store", repo), owner_id, file_id)
+    pinned = native_pinned_thumb_path(owner_id, resolved_id)
+    if pinned.is_file():
+        offloaded = drive_outputs_governance.get_offloaded_output(getattr(repo, "store", repo), owner_id, resolved_id)
+        if offloaded is not None:
+            return pinned.read_bytes(), "image/webp"
+    file_id = resolved_id
     # Fast path: verify the owner's current Drive binding first, then serve from the
     # matching account's directory cache / persisted SQLite snapshot + local disk thumbnail
     # without opening DriveStorage or scanning Google Drive.
@@ -2039,44 +2133,77 @@ def trash_native_output(
     owner_id: str,
     file_id: str,
     *,
+    permanent: bool = False,
+    delete_imgbed: bool = False,
     drive: DriveStorage | None = None,
 ) -> dict[str, Any]:
-    item, storage, owns = resolve_output_item(repo, owner_id, file_id, drive=drive)
-    try:
-        _verify_output_parent_chain(storage, owner_id, file_id)
-        response = storage._request(
-            "PATCH",
-            f"{storage.base_url}/files/{quote(file_id, safe='')}",
-            json_body={"trashed": True},
-            params={"fields": "id,trashed"},
-            retryable=False,
+    from . import drive_outputs_governance
+
+    resolved_id = drive_outputs_governance.resolve_output_redirect(repo.store, owner_id, file_id)
+    offloaded = drive_outputs_governance.get_offloaded_output(repo.store, owner_id, resolved_id)
+    if offloaded is not None:
+        return drive_outputs_governance.delete_offloaded_output_record(
+            repo, owner_id, resolved_id, delete_imgbed=delete_imgbed
         )
-        if response.status_code != 404:
-            storage._ensure_ok(response, "移入回收站")
+
+    item, storage, owns = resolve_output_item(repo, owner_id, resolved_id, drive=drive)
+    try:
+        _verify_output_parent_chain(storage, owner_id, resolved_id)
+        if delete_imgbed:
+            from app import imgbed_routes
+            from app.integrations.imgbed import ImgBedError
+
+            fresh_imgbed = get_native_output_imgbed(repo.store, owner_id, resolved_id)
+            if isinstance(fresh_imgbed, dict) and fresh_imgbed.get("remote_id"):
+                with imgbed_routes._open_client(repo.store, owner_id) as (ib_client, cfg):
+                    imgbed_routes._assert_matching_site(fresh_imgbed, cfg, action_label="删除图床副本")
+                    try:
+                        ib_client.delete_file(str(fresh_imgbed["remote_id"]))
+                    except ImgBedError as exc:
+                        imgbed_routes._raise_imgbed_error(exc)
+
+        if permanent:
+            response = storage._request(
+                "DELETE",
+                f"{storage.base_url}/files/{quote(resolved_id, safe='')}",
+                retryable=False,
+            )
+            if response.status_code not in {200, 204, 404}:
+                storage._ensure_ok(response, "永久删除")
+        else:
+            response = storage._request(
+                "PATCH",
+                f"{storage.base_url}/files/{quote(resolved_id, safe='')}",
+                json_body={"trashed": True},
+                params={"fields": "id,trashed"},
+                retryable=False,
+            )
+            if response.status_code != 404:
+                storage._ensure_ok(response, "移入回收站")
         def _discard_fav(fav_set: set[str]) -> bool:
-            if file_id in fav_set:
-                fav_set.discard(file_id)
+            if resolved_id in fav_set:
+                fav_set.discard(resolved_id)
                 return True
             return False
 
         _mutate_favorites(repo.store, owner_id, _discard_fav)
-        set_native_output_imgbed(repo.store, owner_id, file_id, None)
+        set_native_output_imgbed(repo.store, owner_id, resolved_id, None)
         try:
             from . import native_output_attribution
 
-            native_output_attribution.delete_file_attributions(repo.store, owner_id, [file_id])
+            native_output_attribution.delete_file_attributions(repo.store, owner_id, [resolved_id])
         except Exception:
             pass
-        _clear_thumbs(owner_id, file_id)
+        _clear_thumbs(owner_id, resolved_id)
         _remove_item_from_cached_snapshot(
             repo.store,
             owner_id,
             item.get("account_id"),
             item.get("account_alias"),
-            file_id,
+            resolved_id,
         )
         invalidate_drive_usage_cache(owner_id)
-        return {"deleted": True, "id": file_id, "filename": item["filename"]}
+        return {"deleted": True, "id": resolved_id, "filename": item["filename"], "permanent": permanent}
     finally:
         if owns and storage._owns_client:
             storage.client.close()

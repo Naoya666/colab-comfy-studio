@@ -1225,6 +1225,13 @@ export function NativeWorkspaceManager({
                     </p>
                   </div>
                   <div className="actions">
+                    <a
+                      href="#/settings/storage?tab=drive&focus=misc"
+                      className="button ghost small"
+                      title="前往设置中的 Google Drive 全局空间治理中心"
+                    >
+                      前往全局 Drive 空间治理
+                    </a>
                     {!confirmClearAllCache ? (
                       <button
                         type="button"

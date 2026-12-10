@@ -6,6 +6,12 @@ import {
   apiMessage, assetUrl, fetchNativeOutputBytes, pullAssetFromImgBedToLocal,
   type GalleryAsset, type GpuJob, type GpuWorkflow, type NativeOutputAsset,
 } from '../lib/gpu-api';
+import {
+  DEFAULT_DRIVE_DELETE_MODE,
+  offloadSingleNativeOutput,
+  restoreNativeOutputToDrive,
+  type DriveDeleteMode,
+} from '../lib/drive-storage';
 import { extractPromptText } from '../lib/create-runtime-prefs';
 import {
   loadImageDownloadMode,
@@ -29,7 +35,7 @@ import type { PendingNativeWorkflowImport } from '../lib/native-workflows-api';
 import { WorkflowInspectModal } from './WorkflowInspectModal';
 import { GalleryDownloadButton } from './GalleryDownloadButton';
 import { ImageActionSplitButton } from './ImageActionSplitButton';
-import type { ToastItem } from './Feedback';
+import { ConfirmDialog, type ToastItem } from './Feedback';
 import { JsonCodeBlock } from './JsonCodeBlock';
 import { ImgBedAssetModal } from './ImgBedAssetModal';
 import {
@@ -157,6 +163,11 @@ export function GalleryViewer({
   const [importingDraft, setImportingDraft] = useState(false);
   const [imgbedModalOpen, setImgbedModalOpen] = useState(false);
   const [pullingLocal, setPullingLocal] = useState(false);
+  const [restoringDrive, setRestoringDrive] = useState(false);
+  const [offloadModalOpen, setOffloadModalOpen] = useState(false);
+  const [offloadDeleteMode, setOffloadDeleteMode] = useState<DriveDeleteMode>(DEFAULT_DRIVE_DELETE_MODE);
+  const [offloadAllowStripped, setOffloadAllowStripped] = useState(false);
+  const [offloadingDrive, setOffloadingDrive] = useState(false);
   const [downloadMode, setDownloadMode] = useState<ImageDownloadMode>(() => loadImageDownloadMode());
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [lightbox, setLightbox] = useState(false);
@@ -532,8 +543,11 @@ export function GalleryViewer({
 
   const title = item.asset.filename || item.asset.id;
   const studioOffloaded = item.kind === 'studio' && Boolean(item.asset.local_offloaded);
+  const nativeOffloaded = item.kind === 'native' && item.asset.storage_state === 'drive_offloaded';
+  const nativeOffloadStripped = nativeOffloaded && item.asset.offload_upload_mode === 'stripped';
   const studioImgBed = item.kind === 'studio' ? (item.asset.imgbed || null) : null;
   const nativeImgBed = item.kind === 'native' ? (item.asset.imgbed || null) : null;
+  const nativeImgBedIsStripped = nativeImgBed?.upload_mode === 'stripped';
   const mediaSrc = item.kind === 'studio'
     ? (studioOffloaded ? (studioImgBed?.url || assetUrl(item.asset, true)) : assetUrl(item.asset))
     : item.asset.content_url;
@@ -559,6 +573,68 @@ export function GalleryViewer({
       onToast(`拉回本地失败：${msg}`, 'error');
     } finally {
       setPullingLocal(false);
+    }
+  }
+
+  async function handleRestoreNativeToDrive() {
+    if (item.kind !== 'native' || restoringDrive) return;
+    setRestoringDrive(true);
+    onError('');
+    try {
+      const res = await restoreNativeOutputToDrive(item.asset.id);
+      onNativeAssetUpdated?.({
+        ...item.asset,
+        id: res.new_file_id || item.asset.id,
+        storage_state: 'on_drive',
+        offloaded_at: null,
+        offload_upload_mode: null,
+      });
+      onToast(
+        res.already_restored ? '作品已在 Google Drive 中' : '已从图床拉回 Google Drive',
+        'success',
+      );
+    } catch (cause) {
+      const msg = apiMessage(cause);
+      onError(msg);
+      onToast(`拉回 Google Drive 失败：${msg}`, 'error');
+    } finally {
+      setRestoringDrive(false);
+    }
+  }
+
+  async function handleConfirmOffloadNativeDrive() {
+    if (item.kind !== 'native' || offloadingDrive) return;
+    setOffloadingDrive(true);
+    onError('');
+    try {
+      const job = await offloadSingleNativeOutput(item.asset.id, {
+        expected_account_id: item.asset.account_id || undefined,
+        expected_drive_file_id: item.asset.id,
+        delete_mode: offloadDeleteMode,
+        allow_stripped: nativeImgBedIsStripped ? offloadAllowStripped : false,
+        confirmed: true,
+      });
+      if (job.state === 'needs_reconcile') {
+        throw new Error('远端删除状态待对账，请前往「设置 → 存储与维护 → Google Drive」执行对账');
+      }
+      if (job.succeeded_count === 0) {
+        const reason = job.items[0]?.skip_reason || job.error_summary || '远端图床校验未通过，已保留 Drive 原图';
+        throw new Error(reason);
+      }
+      setOffloadModalOpen(false);
+      onNativeAssetUpdated?.({
+        ...item.asset,
+        storage_state: 'drive_offloaded',
+        offloaded_at: new Date().toISOString(),
+        offload_upload_mode: nativeImgBedIsStripped ? 'stripped' : 'original',
+      });
+      onToast('已释放 Drive 原图，当前保留图床托管态', 'success');
+    } catch (cause) {
+      const msg = apiMessage(cause);
+      onError(msg);
+      onToast(`释放 Drive 原图失败：${msg}`, 'error');
+    } finally {
+      setOffloadingDrive(false);
     }
   }
 
@@ -1228,6 +1304,32 @@ export function GalleryViewer({
                 {nativeImgBed ? '图床管理（已上云）' : '图床管理'}
               </button>
             )}
+            {nativeOffloaded && (
+              <button
+                className="button small"
+                type="button"
+                disabled={restoringDrive}
+                title={nativeOffloadStripped ? '拉回无工作流元数据的图床副本到 Google Drive' : '将图床托管的原图幂等拉回 Google Drive'}
+                onClick={() => void handleRestoreNativeToDrive()}
+              >
+                <CloudDownload size={14} strokeWidth={1.6} aria-hidden />
+                {restoringDrive ? '拉回中…' : '拉回 Google Drive'}
+              </button>
+            )}
+            {isImage && !nativeOffloaded && nativeImgBed?.remote_id && (
+              <button
+                className="button secondary small"
+                type="button"
+                onClick={() => {
+                  setOffloadDeleteMode(DEFAULT_DRIVE_DELETE_MODE);
+                  setOffloadAllowStripped(false);
+                  setOffloadModalOpen(true);
+                }}
+              >
+                <Cloud size={14} strokeWidth={1.6} aria-hidden />
+                释放 Drive 原图
+              </button>
+            )}
             {(onImportNativeReference || onUpscaleNativeOutput) && (mime.startsWith('image/') || mime.startsWith('video/')) ? (
               <ImageActionSplitButton
                 itemKey={`native:${item.asset.id}`}
@@ -1357,6 +1459,54 @@ export function GalleryViewer({
         />
       )}
 
+      {item.kind === 'native' && isImage && (
+        <ConfirmDialog
+          open={offloadModalOpen}
+          title="释放 Drive 原图并转为仅图床托管？"
+          description="系统将先实际下载并校验图床远端图片完整性，通过后再释放 Google Drive 原图，作品页将继续保留缩略图、收藏与浏览能力。"
+          confirmLabel={offloadDeleteMode === 'permanent' ? '确认永久释放原图' : '确认移入回收站并托管'}
+          danger={offloadDeleteMode === 'permanent'}
+          busy={offloadingDrive || (nativeImgBedIsStripped && !offloadAllowStripped)}
+          onCancel={() => { if (!offloadingDrive) setOffloadModalOpen(false); }}
+          onConfirm={() => void handleConfirmOffloadNativeDrive()}
+        >
+          <div style={{ display: 'grid', gap: 8 }}>
+            {nativeImgBedIsStripped && (
+              <label style={{ display: 'flex', gap: 8, fontSize: 13, cursor: 'pointer' }}>
+                <input
+                  type="checkbox"
+                  checked={offloadAllowStripped}
+                  onChange={(e) => setOffloadAllowStripped(e.target.checked)}
+                />
+                <span>
+                  <strong>独立确认（去元数据副本）</strong>：该图以 stripped 模式上传到图床，释放 Drive 原图后拉回仅能恢复不含 ComfyUI 工作流元数据的副本。
+                </span>
+              </label>
+            )}
+            <fieldset style={{ border: '1px solid var(--border)', borderRadius: 8, padding: '8px 10px', margin: 0, display: 'grid', gap: 6 }}>
+              <legend className="small muted">删除方式（默认移入回收站）</legend>
+              <label style={{ display: 'flex', gap: 8, fontSize: 13, cursor: 'pointer' }}>
+                <input
+                  type="radio"
+                  name="native-offload-mode"
+                  checked={offloadDeleteMode === 'trash'}
+                  onChange={() => setOffloadDeleteMode('trash')}
+                />
+                <span>移入回收站（默认，30 天可恢复，暂不释放配额）</span>
+              </label>
+              <label style={{ display: 'flex', gap: 8, fontSize: 13, cursor: 'pointer' }}>
+                <input
+                  type="radio"
+                  name="native-offload-mode"
+                  checked={offloadDeleteMode === 'permanent'}
+                  onChange={() => setOffloadDeleteMode('permanent')}
+                />
+                <span>永久删除（立即释放 Drive 配额，不可恢复）</span>
+              </label>
+            </fieldset>
+          </div>
+        </ConfirmDialog>
+      )}
       {item.kind === 'native' && isImage && (
         <ImgBedAssetModal
           kind="native"

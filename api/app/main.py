@@ -55,6 +55,7 @@ from .recovery_routes import router as recovery_router
 from .reverse_routes import hf_settings_router as reverse_hf_settings_router
 from .reverse_routes import router as reverse_router
 from .reverse_stage import sweep_stages
+from .drive_storage_routes import router as drive_storage_router
 from .storage_routes import router as local_storage_router
 from .studio_sessions import (
     is_https_site,
@@ -88,6 +89,12 @@ async def lifespan(app):
     settings.data_dir.mkdir(parents=True, exist_ok=True)
     sweep_stages(app.state.store)
     reconcile_llm_on_startup(app.state.store)
+    from .gpu.drive_storage_governance import reconcile_drive_governance_on_startup
+
+    try:
+        reconcile_drive_governance_on_startup(app.state.store)
+    except Exception:
+        logging.getLogger(__name__).warning("Drive governance startup reconcile failed", exc_info=True)
     from .gpu import native_relay, native_ssh
     from .port_listeners import PortListenerManager
 
@@ -699,6 +706,7 @@ app.include_router(reverse_router)
 app.include_router(reverse_hf_settings_router)
 app.include_router(oauth_config_router)
 app.include_router(model_library_router)
+app.include_router(drive_storage_router)
 app.include_router(local_storage_router)
 app.include_router(telegram_router)
 app.include_router(imgbed_router)

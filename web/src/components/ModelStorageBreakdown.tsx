@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react';
-import { HardDrive, RefreshCw } from 'lucide-react';
+import { ExternalLink, HardDrive, RefreshCw } from 'lucide-react';
 import { apiMessage } from '../lib/gpu-api';
 import {
   bytesLabel,
@@ -65,6 +65,14 @@ export function ModelStorageBreakdown({
       <div className={styles.cardHead}>
         <h2><HardDrive size={16} strokeWidth={1.6} aria-hidden />空间占用拆解</h2>
         <div className={styles.cardAside}>
+          <a
+            href="#/settings/storage?tab=drive&focus=models"
+            className="button ghost small"
+            title="前往设置中的 Google Drive 存储空间治理中心管理模型与配额"
+          >
+            <ExternalLink size={13} aria-hidden />
+            前往空间治理
+          </a>
           <button
             type="button"
             className="button secondary small"

@@ -131,6 +131,55 @@ class StudioOidcLogoutRow(Base):
     )
 
 
+class NativeOffloadedOutputRow(CommonMixin, Base):
+    __tablename__ = "native_offloaded_outputs"
+
+    account_id: Mapped[str | None] = mapped_column(String(128), index=True, nullable=True)
+    file_id: Mapped[str] = mapped_column(String(200), nullable=False)
+    source_created_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    __table_args__ = (
+        Index("uq_native_offloaded_owner_file", "owner_id", "file_id", unique=True),
+        Index("ix_native_offloaded_owner_source_created", "owner_id", "source_created_at"),
+    )
+
+
+class NativeOutputRedirectRow(CommonMixin, Base):
+    __tablename__ = "native_output_redirects"
+
+    old_file_id: Mapped[str] = mapped_column(String(200), nullable=False)
+    new_file_id: Mapped[str] = mapped_column(String(200), nullable=False)
+    __table_args__ = (
+        Index("uq_native_redirect_owner_old", "owner_id", "old_file_id", unique=True),
+    )
+
+
+class DriveCleanupPreviewRow(CommonMixin, Base):
+    __tablename__ = "drive_cleanup_previews"
+
+    account_id: Mapped[str | None] = mapped_column(String(128), index=True, nullable=True)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True, nullable=False)
+
+
+class DriveCleanupJobRow(CommonMixin, Base):
+    __tablename__ = "drive_cleanup_jobs"
+
+    account_id: Mapped[str | None] = mapped_column(String(128), index=True, nullable=True)
+    preview_id: Mapped[str] = mapped_column(String(64), index=True, nullable=False)
+    idempotency_key: Mapped[str] = mapped_column(String(200), nullable=False)
+    __table_args__ = (
+        Index("uq_drive_cleanup_owner_idempotency", "owner_id", "idempotency_key", unique=True),
+    )
+
+
+class DriveCleanupItemRow(CommonMixin, Base):
+    __tablename__ = "drive_cleanup_items"
+
+    job_id: Mapped[str] = mapped_column(String(64), index=True, nullable=False)
+    __table_args__ = (
+        Index("ix_drive_cleanup_items_job_state", "job_id", "state"),
+    )
+
+
 MODELS.update(
     {
         "users": UserRow,
@@ -145,6 +194,11 @@ MODELS.update(
         "llm_presets": LlmPresetRow,
         "llm_generations": LlmGenerationRow,
         "llm_stages": LlmStageRow,
+        "native_offloaded_outputs": NativeOffloadedOutputRow,
+        "native_output_redirects": NativeOutputRedirectRow,
+        "drive_cleanup_previews": DriveCleanupPreviewRow,
+        "drive_cleanup_jobs": DriveCleanupJobRow,
+        "drive_cleanup_items": DriveCleanupItemRow,
     }
 )
 

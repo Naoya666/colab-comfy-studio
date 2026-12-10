@@ -594,3 +594,35 @@ def test_local_storage_reclaims_e2ee_bin_staging_and_protects_active(file_db_cli
     assert not (artifacts_dir / f"{orphan_key}.json").exists()
     assert (artifacts_dir / f"{active_key}.e2ee.bin").exists()
     assert (artifacts_dir / f"{active_key}.e2ee.json").exists()
+
+
+def test_local_storage_counts_native_thumbs_pinned_and_protects_from_thumb_cache_cleanup(file_db_client):
+    from app.storage import write_native_pinned_thumb_from_bytes
+
+    client, _store, data_dir, headers, _user_headers = file_db_client
+    png_raw = _make_png_with_workflow_and_color()
+
+    pinned = write_native_pinned_thumb_from_bytes("owner", "offloaded-file-1", png_raw)
+    assert pinned.is_file()
+    pinned_size = pinned.stat().st_size
+    assert pinned_size > 0
+
+    # Seed a normal native-thumb-cache file to confirm thumb_cache cleans regular cache without touching pinned
+    owner_hash = hashlib.sha256(b"owner").hexdigest()[:20]
+    cache_dir = data_dir / "native-thumb-cache" / owner_hash
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    cache_file = cache_dir / "cached.webp"
+    cache_file.write_bytes(b"W" * 512)
+
+    ov = client.get("/api/gpu/storage/local", headers=headers).json()["data"]
+    assert ov["pinned_thumb_bytes"] >= pinned_size
+
+    res = client.post(
+        "/api/gpu/storage/local/cleanup",
+        json={"action": "thumb_cache", "confirmed": True},
+        headers=headers,
+    ).json()["data"]
+    assert res["deleted_count"] >= 1
+    assert not cache_file.exists()
+    assert pinned.is_file()
+    assert res["overview"]["pinned_thumb_bytes"] >= pinned_size

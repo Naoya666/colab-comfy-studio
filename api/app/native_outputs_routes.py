@@ -12,7 +12,7 @@ from typing import Any
 from urllib.parse import quote
 
 import httpx
-from fastapi import APIRouter, Depends, Query, Request
+from fastapi import APIRouter, Depends, Header, Query, Request
 from fastapi.responses import Response, StreamingResponse
 from starlette.background import BackgroundTask
 
@@ -29,7 +29,7 @@ from .batch_zip import (
     unique_zip_entry_name,
     write_zip_bytes_entry,
 )
-from .common import APIError, current_user, get_store, ok
+from .common import APIError, admin, current_user, get_store, ok
 from .config import settings
 from .db import utc_isoformat, utcnow
 from .gpu import native_outputs
@@ -124,6 +124,8 @@ async def list_outputs(
     subfolder: str = "",
     workflow_key: str = "",
     origin: str = "all",
+    storage: str = "all",
+    sort: str = "newest",
     start_date: LocalDate | None = None,
     end_date: LocalDate | None = None,
     user=Depends(current_user),
@@ -134,6 +136,10 @@ async def list_outputs(
         raise APIError("VALIDATION_ERROR", "无效的收藏筛选", 422)
     if imgbed not in {"all", "only", "not_uploaded"}:
         raise APIError("VALIDATION_ERROR", "无效的图床筛选", 422)
+    if storage not in {"all", "on_drive", "offloaded"}:
+        raise APIError("VALIDATION_ERROR", "无效的存储状态筛选", 422)
+    if sort not in {"newest", "largest"}:
+        raise APIError("VALIDATION_ERROR", "无效的排序方式", 422)
     if start_date and end_date and start_date > end_date:
         raise APIError("INVALID_DATE_RANGE", "起始日期不能晚于终止日期", 422)
     try:
@@ -154,6 +160,8 @@ async def list_outputs(
         subfolder=subfolder,
         workflow_key=workflow_key,
         origin=origin,
+        storage=storage,
+        sort=sort,
         start_date=start_date.isoformat() if start_date else None,
         end_date=end_date.isoformat() if end_date else None,
     )
@@ -805,7 +813,60 @@ async def output_content(
     strip_metadata: bool = False,
     user=Depends(current_user),
 ):
+    from .gpu import drive_outputs_governance
+
     repo = request.app.state.repo
+    st = getattr(request.app.state, "store", None) or getattr(repo, "store", None)
+    resolved_id = (
+        await asyncio.to_thread(
+            drive_outputs_governance.resolve_output_redirect, st, user["id"], file_id
+        )
+        if st is not None
+        else file_id
+    )
+    offloaded = (
+        await asyncio.to_thread(
+            drive_outputs_governance.get_offloaded_output, st, user["id"], resolved_id
+        )
+        if st is not None
+        else None
+    )
+    if offloaded is not None:
+        def _fetch_offloaded():
+            ib = native_outputs.get_native_output_imgbed(st, user["id"], resolved_id) or offloaded.get("imgbed")
+            if not isinstance(ib, dict) or not ib.get("url"):
+                raise APIError("IMGBED_NOT_UPLOADED", "该托管作品缺少有效的图床链接", 404)
+            with imgbed_routes._open_client(st, user["id"]) as (ib_client, cfg):
+                allow_auth = imgbed_routes._sites_match(ib.get("base_url"), cfg.get("base_url"))
+                try:
+                    raw_bytes, _ctype = ib_client.download_file(
+                        str(ib["url"]),
+                        max_bytes=settings.max_upload_bytes,
+                        allow_auth=allow_auth,
+                    )
+                except ImgBedError as exc:
+                    imgbed_routes._raise_imgbed_error(exc)
+            mime = str(offloaded.get("mime") or "image/png")
+            fname = str(offloaded.get("filename") or f"{resolved_id}.png")
+            if strip_metadata and is_strippable_image_mime(mime):
+                raw_bytes = strip_image_metadata(raw_bytes, mime)
+                fname = clean_download_filename(fname)
+            return raw_bytes, mime, fname
+
+        raw_bytes, mime, fname = await asyncio.to_thread(_fetch_offloaded)
+        return Response(
+            raw_bytes,
+            media_type=mime,
+            headers={
+                "Cache-Control": "private, max-age=3600",
+                "Vary": "Cookie, Authorization",
+                "Content-Disposition": content_disposition_header(
+                    fname, disposition="attachment" if download else "inline"
+                ),
+            },
+        )
+
+    file_id = resolved_id
     item, storage, owns = await asyncio.to_thread(
         native_outputs.resolve_output_item, repo, user["id"], file_id,
     )
@@ -1128,8 +1189,17 @@ async def delete_native_output_from_imgbed(
     user=Depends(current_user),
     st=Depends(get_store),
 ):
+    from .gpu import drive_outputs_governance
+
     def _run():
-        item, storage, owns = native_outputs.resolve_output_item(request.app.state.repo, user["id"], file_id)
+        resolved_id = drive_outputs_governance.resolve_output_redirect(st, user["id"], file_id)
+        if drive_outputs_governance.get_offloaded_output(st, user["id"], resolved_id) is not None:
+            raise APIError(
+                "OFFLOADED_IMGBED_PROTECTED",
+                "该作品 Drive 原图已释放，当前仅由外部图床托管；为避免留下空壳记录，请先「拉回 Google Drive」或连同作品记录一并删除。",
+                409,
+            )
+        item, storage, owns = native_outputs.resolve_output_item(request.app.state.repo, user["id"], resolved_id)
         try:
             with asset_mutation_lock(user["id"], f"native:{file_id}"):
                 fresh_imgbed = native_outputs.get_native_output_imgbed(st, user["id"], file_id)
@@ -1175,10 +1245,54 @@ async def import_reference(
     return ok(asset, request, 201)
 
 
+@router.post("/{file_id}/offload-drive")
+async def offload_native_output_drive(
+    file_id: str,
+    body: dict,
+    request: Request,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+    user=Depends(current_user),
+):
+    from .gpu import drive_outputs_governance
+
+    admin(user)
+    if not isinstance(body, dict):
+        raise APIError("VALIDATION_ERROR", "请求体必须为 JSON 对象", 422)
+    job, http_status = await asyncio.to_thread(
+        drive_outputs_governance.offload_single_output_to_imgbed,
+        request.app.state.repo,
+        user["id"],
+        file_id,
+        body=body,
+        idempotency_key=str(idempotency_key or ""),
+    )
+    return ok(job, request, status=http_status)
+
+
+@router.post("/{file_id}/restore-drive")
+async def restore_native_output_drive(
+    file_id: str,
+    request: Request,
+    user=Depends(current_user),
+):
+    from .gpu import drive_outputs_governance
+
+    admin(user)
+    result = await asyncio.to_thread(
+        drive_outputs_governance.restore_offloaded_output_to_drive,
+        request.app.state.repo,
+        user["id"],
+        file_id,
+    )
+    return ok(result, request)
+
+
 @router.delete("/{file_id}")
 async def delete_output(
     file_id: str,
     request: Request,
+    permanent: bool = Query(default=False),
+    delete_imgbed: bool = Query(default=False),
     user=Depends(current_user),
 ):
     result = await asyncio.to_thread(
@@ -1186,6 +1300,8 @@ async def delete_output(
         request.app.state.repo,
         user["id"],
         file_id,
+        permanent=permanent,
+        delete_imgbed=delete_imgbed,
     )
     from .gpu import native_workflow_prefs
 

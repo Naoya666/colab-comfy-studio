@@ -3,6 +3,7 @@ import {
   Check,
   ChevronDown,
   ChevronUp,
+  CloudOff,
   Copy,
   HardDrive,
   RefreshCw,
@@ -11,6 +12,11 @@ import {
   X,
 } from 'lucide-react';
 import { apiMessage } from '../lib/gpu-api';
+import {
+  DEFAULT_DRIVE_DELETE_MODE,
+  offloadSingleModelRemote,
+  type DriveDeleteMode,
+} from '../lib/drive-storage';
 import { useBodyScrollLock } from '../lib/modal-scroll-lock';
 import {
   ACTIVE_MODEL_STATES,
@@ -27,7 +33,10 @@ import {
 import { ConfirmDialog } from './Feedback';
 import styles from '../gpu.module.css';
 
-type LibraryModelDetail = LibraryModel & { references?: { workflow_id: string }[] };
+type LibraryModelDetail = LibraryModel & {
+  references?: { workflow_id: string; path?: string; source?: string }[];
+  archived_references?: { workflow_id: string; path?: string; source?: string }[];
+};
 
 export function ModelDetailDrawer({
   model,
@@ -62,7 +71,8 @@ export function ModelDetailDrawer({
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const [copiedField, setCopiedField] = useState<string | null>(null);
-  const [confirmAction, setConfirmAction] = useState<'remove_index' | 'delete_file' | null>(null);
+  const [confirmAction, setConfirmAction] = useState<'remove_index' | 'delete_file' | 'offload_remote' | null>(null);
+  const [offloadDeleteMode, setOffloadDeleteMode] = useState<DriveDeleteMode>(DEFAULT_DRIVE_DELETE_MODE);
   const [registerOpen, setRegisterOpen] = useState(false);
   const [regKey, setRegKey] = useState('');
   const [regLicense, setRegLicense] = useState('');
@@ -141,6 +151,13 @@ export function ModelDetailDrawer({
         ? 'danger'
         : 'warn';
   const canDeletePhysical = Boolean(activeModel.drive_file_id && activeModel.managed_file && !isActiveTask);
+  const canOffloadRemote = Boolean(
+    detail?.id === model.id
+      ? detail.can_offload_remote && !isActiveTask
+      : activeModel.can_offload_remote && !isActiveTask,
+  );
+  const refState = detail?.id === model.id ? detail.reference_state : activeModel.reference_state;
+  const refUnknownReason = detail?.id === model.id ? detail.reference_unknown_reason : activeModel.reference_unknown_reason;
   const refCount = detail?.id === model.id ? (detail.references?.length || 0) : (model.reference_count || 0);
 
   async function copyText(key: string, value: string) {
@@ -222,6 +239,28 @@ export function ModelDetailDrawer({
       setRegLicense('');
       setRegVram('');
     }, '已登记为未启用模型，请在工作流配置中关联该标识并完成审核与真实 GPU 验证');
+  }
+
+  async function executeOffloadRemote() {
+    if (!detail || !detail.drive_file_id) return;
+    setConfirmAction(null);
+    await runAction(async () => {
+      const job = await offloadSingleModelRemote(detail.id, {
+        expected_account_id: detail.drive_account_id || undefined,
+        expected_drive_file_id: detail.drive_file_id!,
+        expected_version: detail.version ?? 0,
+        delete_mode: offloadDeleteMode,
+        confirmed: true,
+      });
+      if (job.state === 'needs_reconcile') {
+        throw new Error('远端删除状态待对账，请前往「设置 → 存储与维护 → Google Drive」执行对账');
+      }
+      if (job.failed_count > 0) {
+        throw new Error(job.error_summary || '释放 Drive 文件失败');
+      }
+    }, offloadDeleteMode === 'permanent'
+      ? `已永久释放「${titles.primary}」的 Drive 物理文件并转为云端引用`
+      : `已将「${titles.primary}」的 Drive 文件移入回收站并转为云端引用`);
   }
 
   async function executeDelete(deleteFile: boolean) {
@@ -461,21 +500,33 @@ export function ModelDetailDrawer({
             )}
           </section>
 
-          {/* Workflow References */}
+          {/* Workflow References (3-state) */}
           <section className={styles.drawerSection}>
             <div className={styles.storageRowHead}>
               <h4>工作流引用</h4>
-              <span className="muted small">{refCount} 个</span>
+              <span className={`pill ${refState === 'unreferenced' ? '' : refState === 'unknown' ? 'warn' : ''}`}>
+                {refState === 'referenced'
+                  ? `活跃引用 ${refCount}`
+                  : refState === 'unreferenced'
+                    ? '确认无引用'
+                    : refState === 'unknown'
+                      ? '引用未知'
+                      : `${refCount} 个`}
+              </span>
             </div>
             {detail && detail.id === model.id ? (
               detail.references && detail.references.length > 0 ? (
                 <div className={styles.depMetaRow}>
                   {detail.references.map((r) => (
-                    <span key={r.workflow_id} className={styles.depTag}>{r.workflow_id}</span>
+                    <span key={`${r.source || ''}:${r.workflow_id}`} className={styles.depTag}>
+                      {r.path || r.workflow_id}
+                    </span>
                   ))}
                 </div>
+              ) : refState === 'unknown' ? (
+                <p className="muted small">引用状态未知：{refUnknownReason || '部分工作流无法完成自动解析'}</p>
               ) : (
-                <p className="muted small">暂无工作流引用此模型。</p>
+                <p className="muted small">本次完整工作流扫描确认无活跃工作流引用此模型。</p>
               )
             ) : (
               <p className="muted small">正在加载引用列表…</p>
@@ -565,6 +616,21 @@ export function ModelDetailDrawer({
                     : '该模型为外部导入或历史缓存文件，仅支持移除索引；物理文件请在 Google Drive 中手动管理。'}
                 </p>
                 <div className="actions">
+                  {activeModel.drive_file_id && (
+                    <button
+                      type="button"
+                      className="button secondary small"
+                      disabled={busy || !canOffloadRemote}
+                      title={!canOffloadRemote ? (detail?.offload_blocked_reason || '需具备有效外部来源且为托管 ready 状态') : undefined}
+                      onClick={() => {
+                        setOffloadDeleteMode(DEFAULT_DRIVE_DELETE_MODE);
+                        setConfirmAction('offload_remote');
+                      }}
+                    >
+                      <CloudOff size={13} aria-hidden />
+                      释放 Drive 文件（保留条目）
+                    </button>
+                  )}
                   <button
                     type="button"
                     className="button danger small"
@@ -590,6 +656,39 @@ export function ModelDetailDrawer({
         </div>
       </aside>
     </div>
+
+        <ConfirmDialog
+          open={confirmAction === 'offload_remote'}
+          title="释放 Drive 物理文件并转为云端引用？"
+          description={`将释放「${titles.primary}」（${bytesLabel(activeModel.size)}）在 Google Drive 上的权重文件，保留模型库记录、标签、触发词与外部下载源，状态转为 remote_only。`}
+          confirmLabel={offloadDeleteMode === 'permanent' ? '确认永久释放' : '确认移入回收站并转云端'}
+          danger={offloadDeleteMode === 'permanent'}
+          busy={busy}
+          onCancel={() => setConfirmAction(null)}
+          onConfirm={() => void executeOffloadRemote()}
+        >
+          <fieldset style={{ border: '1px solid var(--border)', borderRadius: 8, padding: '8px 10px', margin: 0, display: 'grid', gap: 6 }}>
+            <legend className="small muted">删除方式（默认移入回收站）</legend>
+            <label style={{ display: 'flex', gap: 8, fontSize: 13, cursor: 'pointer' }}>
+              <input
+                type="radio"
+                name="model-offload-mode"
+                checked={offloadDeleteMode === 'trash'}
+                onChange={() => setOffloadDeleteMode('trash')}
+              />
+              <span>移入回收站（默认，30 天可恢复，暂不释放配额）</span>
+            </label>
+            <label style={{ display: 'flex', gap: 8, fontSize: 13, cursor: 'pointer' }}>
+              <input
+                type="radio"
+                name="model-offload-mode"
+                checked={offloadDeleteMode === 'permanent'}
+                onChange={() => setOffloadDeleteMode('permanent')}
+              />
+              <span>永久删除（立即释放 Drive 配额，不可恢复）</span>
+            </label>
+          </fieldset>
+        </ConfirmDialog>
 
         <ConfirmDialog
           open={confirmAction === 'remove_index'}

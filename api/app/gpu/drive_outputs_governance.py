@@ -1,0 +1,1350 @@
+"""Google Drive Native ComfyUI outputs storage governance, Way-A ImgBed offload, and idempotent Drive restore."""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import uuid
+from datetime import datetime, timedelta, timezone
+from typing import Any
+
+from PIL import Image
+from sqlalchemy import select
+
+from app import imgbed_routes
+from app.common import APIError
+from app.config import settings
+from app.db import (
+    NativeOffloadedOutputRow,
+    NativeOutputRedirectRow,
+    SettingRow,
+    utc_isoformat,
+    utcnow,
+)
+from app.integrations.imgbed import ImgBedError
+from app.storage import (
+    ALLOWED as ALLOWED_MEDIA_MIMES,
+)
+from app.storage import (
+    asset_mutation_lock,
+    delete_native_pinned_thumb,
+    write_native_pinned_thumb_from_bytes,
+)
+
+from . import drive_storage_governance as dsg
+from . import drive_usage, native_output_attribution, native_outputs
+from .drive import DriveStorage
+
+_VALID_AGE_DAYS = frozenset({0, 7, 14, 30, 60, 90})
+
+
+def _store_of(repo):
+    return getattr(repo, "store", repo)
+
+
+def offloaded_row_id(owner_id: str, file_id: str) -> str:
+    digest = hashlib.sha256(f"{owner_id}\0{file_id}".encode("utf-8")).hexdigest()[:32]
+    return f"nfo_{digest}"
+
+
+def redirect_row_id(owner_id: str, old_file_id: str) -> str:
+    digest = hashlib.sha256(f"{owner_id}\0{old_file_id}".encode("utf-8")).hexdigest()[:32]
+    return f"nfr_{digest}"
+
+
+def _parse_iso_dt(raw: Any) -> datetime | None:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        dt = datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+
+
+def _imgbed_upload_mode(rec: dict[str, Any] | None) -> str:
+    if not isinstance(rec, dict):
+        return "original"
+    raw = str(rec.get("upload_mode") or rec.get("mode") or "original").strip().lower()
+    return "stripped" if raw == "stripped" else "original"
+
+
+# ---------------------------------------------------------------------------
+# Offloaded Output Persistence & Redirect Resolution
+# ---------------------------------------------------------------------------
+
+
+def resolve_output_redirect(store, owner_id: str, file_id: str, *, max_hops: int = 5) -> str:
+    """Resolve old_file_id -> new_file_id chain created when offloaded outputs are restored to Drive."""
+    current = str(file_id or "").strip()
+    if not current or not hasattr(store, "Session"):
+        return current
+    visited: set[str] = {current}
+    with store.db_lock():
+        with store.Session() as session:
+            for _ in range(max_hops):
+                row = session.scalar(
+                    select(NativeOutputRedirectRow).where(
+                        NativeOutputRedirectRow.owner_id == owner_id,
+                        NativeOutputRedirectRow.old_file_id == current,
+                    )
+                )
+                if row is None or not row.new_file_id or row.new_file_id in visited:
+                    break
+                current = row.new_file_id
+                visited.add(current)
+    return current
+
+
+def list_offloaded_outputs(store, owner_id: str) -> list[dict[str, Any]]:
+    if not hasattr(store, "Session"):
+        return []
+    with store.db_lock():
+        with store.Session() as session:
+            rows = session.scalars(
+                select(NativeOffloadedOutputRow)
+                .where(
+                    NativeOffloadedOutputRow.owner_id == owner_id,
+                    NativeOffloadedOutputRow.state.in_(("offloaded", "offloading")),
+                )
+                .order_by(NativeOffloadedOutputRow.source_created_at.desc())
+            ).all()
+            return [_offloaded_row_to_dict(r) for r in rows]
+
+
+def get_offloaded_output(store, owner_id: str, file_id: str) -> dict[str, Any] | None:
+    if not hasattr(store, "Session"):
+        return None
+    with store.db_lock():
+        with store.Session() as session:
+            row = session.scalar(
+                select(NativeOffloadedOutputRow).where(
+                    NativeOffloadedOutputRow.owner_id == owner_id,
+                    NativeOffloadedOutputRow.file_id == file_id,
+                )
+            )
+            return _offloaded_row_to_dict(row) if row is not None else None
+
+
+def _offloaded_row_to_dict(row: NativeOffloadedOutputRow) -> dict[str, Any]:
+    data = dict(row.data or {})
+    fid = row.file_id
+    imgbed = data.get("imgbed") if isinstance(data.get("imgbed"), dict) else None
+    upload_mode = _imgbed_upload_mode(imgbed)
+    return {
+        "row_id": row.id,
+        "id": fid,
+        "file_id": fid,
+        "account_id": row.account_id,
+        "account_alias": data.get("account_alias"),
+        "state": row.state,
+        "storage_state": "drive_offloaded",
+        "offloaded_at": data.get("offloaded_at"),
+        "offload_delete_mode": data.get("offload_delete_mode"),
+        "offload_upload_mode": upload_mode,
+        "filename": data.get("filename") or f"{fid}.png",
+        "subfolder": data.get("subfolder") or "",
+        "path": data.get("path") or data.get("filename") or fid,
+        "mime": data.get("mime") or "image/png",
+        "size": int(data.get("original_size") or data.get("size") or 0),
+        "width": data.get("width"),
+        "height": data.get("height"),
+        "md5": data.get("md5"),
+        "created_at": data.get("created_at") or utc_isoformat(row.source_created_at),
+        "modified_at": data.get("modified_at") or data.get("created_at") or utc_isoformat(row.source_created_at),
+        "pinned_thumb_key": data.get("pinned_thumb_key"),
+        "imgbed": imgbed,
+        "restore_attempt_token": data.get("restore_attempt_token"),
+        "thumbnail_url": f"/api/gpu/native/outputs/{fid}/thumbnail",
+        "content_url": f"/api/gpu/native/outputs/{fid}/content",
+    }
+
+
+def delete_offloaded_output_row(store, owner_id: str, file_id: str, *, remove_thumb: bool = True) -> bool:
+    deleted = False
+    with store.db_lock():
+        with store.Session.begin() as session:
+            store.begin_immediate(session)
+            row = session.scalar(
+                select(NativeOffloadedOutputRow).where(
+                    NativeOffloadedOutputRow.owner_id == owner_id,
+                    NativeOffloadedOutputRow.file_id == file_id,
+                )
+            )
+            if row is not None:
+                session.delete(row)
+                deleted = True
+    if remove_thumb:
+        delete_native_pinned_thumb(owner_id, file_id)
+    return deleted
+
+
+def delete_offloaded_output_record(
+    repo,
+    owner_id: str,
+    file_id: str,
+    *,
+    delete_imgbed: bool = False,
+) -> dict[str, Any]:
+    """Delete a drive_offloaded output record (and optionally its remote ImgBed copy)."""
+    store = _store_of(repo)
+    with asset_mutation_lock(owner_id, f"native:{file_id}"):
+        rec = get_offloaded_output(store, owner_id, file_id)
+        if rec is None:
+            raise APIError("NOT_FOUND", "托管作品记录不存在", 404)
+        imgbed_deleted = False
+        if delete_imgbed:
+            fresh_imgbed = native_outputs.get_native_output_imgbed(store, owner_id, file_id) or rec.get("imgbed")
+            if isinstance(fresh_imgbed, dict) and fresh_imgbed.get("remote_id"):
+                with imgbed_routes._open_client(store, owner_id) as (client, cfg):
+                    imgbed_routes._assert_matching_site(
+                        fresh_imgbed, cfg, action_label="删除远端图床副本", allow_force_unlink_hint=False
+                    )
+                    try:
+                        client.delete_file(str(fresh_imgbed["remote_id"]))
+                        imgbed_deleted = True
+                    except ImgBedError as exc:
+                        imgbed_routes._raise_imgbed_error(exc)
+        delete_offloaded_output_row(store, owner_id, file_id, remove_thumb=True)
+        native_outputs._mutate_favorites(store, owner_id, lambda favs: (favs.discard(file_id) or True) if file_id in favs else False)
+        native_outputs.set_native_output_imgbed(store, owner_id, file_id, None)
+        native_outputs.invalidate_native_outputs_cache(owner_id)
+        return {
+            "deleted": True,
+            "id": file_id,
+            "storage_state": "drive_offloaded",
+            "imgbed_deleted": imgbed_deleted,
+        }
+
+
+# ---------------------------------------------------------------------------
+# Outputs Storage Portrait (GET /api/gpu/storage/drive/outputs/summary)
+# ---------------------------------------------------------------------------
+
+
+def _load_drive_outputs_for_account(
+    repo,
+    owner_id: str,
+    *,
+    account_id: str | None = None,
+    refresh: bool = False,
+    drive: DriveStorage | None = None,
+) -> tuple[list[dict[str, Any]], str | None, str | None, str | None, float]:
+    """Load Drive native outputs via incremental cache for the strictly resolved account."""
+    if drive is not None:
+        resolved_account_id = drive.account_id
+        account_alias = resolved_account_id or "默认 Drive 账号"
+        storage = drive
+        owns = False
+    else:
+        resolved_account_id, account_alias, _ = drive_usage.resolve_explicit_drive_account(
+            repo, owner_id, account_id
+        )
+        if resolved_account_id is None and account_alias is None:
+            return [], None, None, None, 0.0
+        storage = DriveStorage(
+            {"id": "outputs-gov", "owner_id": owner_id},
+            repo,
+            account_id=resolved_account_id,
+        )
+        owns = True
+
+    try:
+        owner_folder = drive_usage._find_owner_folder_readonly(storage, owner_id)
+        if native_outputs._scan_output_tree is not native_outputs._DEFAULT_SCAN_OUTPUT_TREE:
+            raw_items, _, cached_at = native_outputs._scan_output_tree(
+                storage, owner_id, resolved_account_id, account_alias, force_refresh=refresh
+            )
+        else:
+            hydrated = native_outputs._hydrate_cache_for_key(
+                _store_of(repo), owner_id, resolved_account_id, account_alias
+            )
+            if not refresh and hydrated is not None:
+                cached_at, raw_items, _, _ = hydrated
+            else:
+                raw_items, _, cached_at = native_outputs._scan_output_tree(
+                    storage, owner_id, resolved_account_id, account_alias, force_refresh=refresh
+                )
+        return list(raw_items), resolved_account_id, account_alias, owner_folder, float(cached_at or 0.0)
+    finally:
+        if owns and storage._owns_client:
+            storage.client.close()
+
+
+def outputs_storage_summary(
+    repo,
+    owner_id: str,
+    *,
+    account_id: str | None = None,
+    refresh: bool = False,
+    drive: DriveStorage | None = None,
+) -> dict[str, Any]:
+    store = _store_of(repo)
+    raw_items, resolved_account_id, account_alias, owner_folder, cached_at = _load_drive_outputs_for_account(
+        repo, owner_id, account_id=account_id, refresh=refresh, drive=drive
+    )
+    offloaded_rows = list_offloaded_outputs(store, owner_id)
+    if resolved_account_id is None and account_alias is None and not offloaded_rows:
+        return {
+            "connected": False,
+            "account_id": None,
+            "account_alias": None,
+            "scanned_at": None,
+            "totals": {
+                "drive_count": 0,
+                "drive_bytes": 0,
+                "image_count": 0,
+                "image_bytes": 0,
+                "video_count": 0,
+                "video_bytes": 0,
+                "favorited_count": 0,
+                "favorited_bytes": 0,
+                "unfavorited_count": 0,
+                "unfavorited_bytes": 0,
+                "imgbed_original_count": 0,
+                "imgbed_original_bytes": 0,
+                "imgbed_stripped_count": 0,
+                "imgbed_stripped_bytes": 0,
+                "offloaded_count": 0,
+                "offloaded_original_bytes": 0,
+            },
+            "by_month": [],
+            "by_workflow": [],
+            "by_subfolder": [],
+            "top_largest": [],
+        }
+
+    favorites = native_outputs._load_favorites(store, owner_id)
+    imgbed_map = native_outputs.load_native_output_imgbed_map(store, owner_id)
+    attr_map = native_output_attribution.bind_and_resolve_attributions(
+        repo, owner_id, raw_items, drive_account_id=resolved_account_id
+    )
+
+    totals = {
+        "drive_count": len(raw_items),
+        "drive_bytes": 0,
+        "image_count": 0,
+        "image_bytes": 0,
+        "video_count": 0,
+        "video_bytes": 0,
+        "favorited_count": 0,
+        "favorited_bytes": 0,
+        "unfavorited_count": 0,
+        "unfavorited_bytes": 0,
+        "imgbed_original_count": 0,
+        "imgbed_original_bytes": 0,
+        "imgbed_stripped_count": 0,
+        "imgbed_stripped_bytes": 0,
+        "offloaded_count": len(offloaded_rows),
+        "offloaded_original_bytes": sum(int(r.get("size") or 0) for r in offloaded_rows),
+    }
+
+    months: dict[str, dict[str, Any]] = {}
+    workflows: dict[str, dict[str, Any]] = {}
+    subfolders: dict[str, dict[str, Any]] = {}
+    enriched_for_top: list[dict[str, Any]] = []
+
+    for row in raw_items:
+        fid = str(row["id"])
+        size = max(0, int(row.get("size") or 0))
+        mime = str(row.get("mime") or "")
+        is_img = mime.startswith("image/")
+        is_vid = mime.startswith("video/")
+        is_fav = fid in favorites
+        ib = imgbed_map.get(fid)
+        ib_mode = _imgbed_upload_mode(ib) if isinstance(ib, dict) and ib.get("url") else None
+        attr = attr_map.get(fid) or {}
+        wkey = str(attr.get("workflow_key") or "__unassigned__")
+        wtitle = str(attr.get("workflow_title") or ("未归属工作流" if wkey == "__unassigned__" else wkey))
+        sub = str(row.get("subfolder") or "(根目录)")
+        raw_ts = str(row.get("modified_at") or row.get("created_at") or "")
+        month = raw_ts[:7] if len(raw_ts) >= 7 and raw_ts[4] == "-" else "未知月份"
+
+        totals["drive_bytes"] += size
+        if is_img:
+            totals["image_count"] += 1
+            totals["image_bytes"] += size
+        elif is_vid:
+            totals["video_count"] += 1
+            totals["video_bytes"] += size
+
+        if is_fav:
+            totals["favorited_count"] += 1
+            totals["favorited_bytes"] += size
+        else:
+            totals["unfavorited_count"] += 1
+            totals["unfavorited_bytes"] += size
+
+        if is_img and ib_mode == "original":
+            totals["imgbed_original_count"] += 1
+            totals["imgbed_original_bytes"] += size
+        elif is_img and ib_mode == "stripped":
+            totals["imgbed_stripped_count"] += 1
+            totals["imgbed_stripped_bytes"] += size
+
+        m_entry = months.setdefault(month, {"month": month, "count": 0, "bytes": 0, "image_count": 0, "video_count": 0})
+        m_entry["count"] += 1
+        m_entry["bytes"] += size
+        if is_img:
+            m_entry["image_count"] += 1
+        elif is_vid:
+            m_entry["video_count"] += 1
+
+        w_entry = workflows.setdefault(wkey, {"workflow_key": wkey, "workflow_title": wtitle, "count": 0, "bytes": 0})
+        w_entry["count"] += 1
+        w_entry["bytes"] += size
+
+        s_entry = subfolders.setdefault(sub, {"subfolder": sub, "count": 0, "bytes": 0})
+        s_entry["count"] += 1
+        s_entry["bytes"] += size
+
+        enriched_for_top.append(
+            {
+                "id": fid,
+                "filename": row.get("filename"),
+                "subfolder": row.get("subfolder") or "",
+                "path": row.get("path") or row.get("filename"),
+                "mime": mime,
+                "size": size,
+                "favorite": is_fav,
+                "modified_at": row.get("modified_at") or row.get("created_at"),
+                "workflow_key": None if wkey == "__unassigned__" else wkey,
+                "workflow_title": wtitle,
+                "imgbed_mode": ib_mode,
+                "thumbnail_url": row.get("thumbnail_url") or f"/api/gpu/native/outputs/{fid}/thumbnail",
+            }
+        )
+
+    enriched_for_top.sort(key=lambda r: (-int(r["size"]), str(r.get("modified_at") or "")))
+    by_month = sorted(months.values(), key=lambda x: x["month"], reverse=True)
+    by_workflow = sorted(workflows.values(), key=lambda x: (-int(x["bytes"]), -int(x["count"])))
+    by_subfolder = sorted(subfolders.values(), key=lambda x: (-int(x["bytes"]), -int(x["count"])))
+
+    return {
+        "connected": True,
+        "account_id": resolved_account_id,
+        "account_alias": account_alias,
+        "owner_folder_id": owner_folder,
+        "scanned_at": cached_at,
+        "totals": totals,
+        "by_month": by_month,
+        "by_workflow": by_workflow,
+        "by_subfolder": by_subfolder,
+        "top_largest": enriched_for_top[:50],
+    }
+
+
+# ---------------------------------------------------------------------------
+# Strategy Previews (4 output governance actions)
+# ---------------------------------------------------------------------------
+
+
+def build_outputs_preview(
+    repo,
+    owner_id: str,
+    *,
+    account_id: str | None,
+    action: str,
+    delete_mode: str,
+    params: dict[str, Any],
+    drive: DriveStorage | None = None,
+) -> dict[str, Any]:
+    store = _store_of(repo)
+    raw_items, resolved_account_id, _, owner_folder_id, _ = _load_drive_outputs_for_account(
+        repo, owner_id, account_id=account_id, refresh=False, drive=drive
+    )
+    favorites = native_outputs._load_favorites(store, owner_id)
+    imgbed_map = native_outputs.load_native_output_imgbed_map(store, owner_id)
+    attr_map = native_output_attribution.bind_and_resolve_attributions(
+        repo, owner_id, raw_items, drive_account_id=resolved_account_id
+    )
+
+    candidates: list[dict[str, Any]] = []
+    warnings: list[str] = []
+    protected_skipped_count = 0
+    extra_meta: dict[str, Any] = {}
+    now = utcnow()
+
+    if action == "outputs_unfavorited_by_age":
+        raw_days = params.get("older_than_days", 30)
+        try:
+            older_than_days = int(raw_days)
+        except (TypeError, ValueError) as exc:
+            raise APIError("VALIDATION_ERROR", "older_than_days 必须为整数", 422) from exc
+        if older_than_days < 0 or older_than_days > 3650:
+            raise APIError("VALIDATION_ERROR", "older_than_days 范围无效", 422)
+        media_type = str(params.get("media_type") or "all").strip()
+        if media_type not in {"all", "image", "video"}:
+            raise APIError("VALIDATION_ERROR", "media_type 无效", 422)
+        wf_filter = str(params.get("workflow_key") or "").strip()
+        sub_filter = str(params.get("subfolder") or "").strip()
+        cutoff = now - timedelta(days=older_than_days) if older_than_days > 0 else None
+
+        for row in raw_items:
+            fid = str(row["id"])
+            mime = str(row.get("mime") or "")
+            if media_type == "image" and not mime.startswith("image/"):
+                continue
+            if media_type == "video" and not mime.startswith("video/"):
+                continue
+            if sub_filter and str(row.get("subfolder") or "") != sub_filter:
+                continue
+            attr = attr_map.get(fid) or {}
+            if wf_filter == "__unassigned__":
+                if attr.get("workflow_key"):
+                    continue
+            elif wf_filter and attr.get("workflow_key") != wf_filter:
+                continue
+            if fid in favorites:
+                protected_skipped_count += 1
+                continue
+            if cutoff is not None:
+                dt = _parse_iso_dt(row.get("modified_at") or row.get("created_at"))
+                if dt is None or dt > cutoff:
+                    continue
+            size = max(0, int(row.get("size") or 0))
+            candidates.append(
+                {
+                    "target_id": fid,
+                    "drive_file_id": fid,
+                    "label": str(row.get("path") or row.get("filename") or fid),
+                    "bytes": size,
+                    "quota_bytes": size,
+                    "md5": row.get("md5"),
+                    "version": 0,
+                }
+            )
+
+    elif action in {"outputs_offload_imgbed", "outputs_offload_single"}:
+        include_favorited = bool(params.get("include_favorited", False))
+        allow_stripped = bool(params.get("allow_stripped", False))
+        raw_days = params.get("older_than_days", 0)
+        try:
+            older_than_days = int(raw_days)
+        except (TypeError, ValueError) as exc:
+            raise APIError("VALIDATION_ERROR", "older_than_days 必须为整数", 422) from exc
+        cutoff = now - timedelta(days=older_than_days) if older_than_days > 0 else None
+
+        target_single_id = str(params.get("file_id") or "").strip() if action == "outputs_offload_single" else ""
+        if action == "outputs_offload_single" and not target_single_id:
+            raise APIError("VALIDATION_ERROR", "缺少 file_id", 422)
+
+        stripped_excluded_count = 0
+        stripped_included_count = 0
+
+        for row in raw_items:
+            fid = str(row["id"])
+            if target_single_id and fid != target_single_id:
+                continue
+            mime = str(row.get("mime") or "")
+            if not mime.startswith("image/"):
+                if target_single_id:
+                    raise APIError("VALIDATION_ERROR", "仅支持对图片作品执行图床托管释放", 422)
+                continue
+            ib = imgbed_map.get(fid)
+            if not isinstance(ib, dict) or not ib.get("url") or not ib.get("remote_id"):
+                if target_single_id:
+                    raise APIError("IMGBED_NOT_UPLOADED", "该作品尚未上传到外部图床，无法释放 Drive 原图", 409)
+                continue
+            if action == "outputs_offload_imgbed" and not include_favorited and fid in favorites:
+                protected_skipped_count += 1
+                continue
+            if cutoff is not None:
+                dt = _parse_iso_dt(row.get("modified_at") or row.get("created_at"))
+                if dt is None or dt > cutoff:
+                    continue
+            mode = _imgbed_upload_mode(ib)
+            if mode == "stripped" and not allow_stripped:
+                stripped_excluded_count += 1
+                if target_single_id:
+                    raise APIError(
+                        "STRIPPED_CONFIRMATION_REQUIRED",
+                        "该图片以去元数据（stripped）模式上传到图床，拉回 Drive 时仅能恢复不含 ComfyUI 工作流元数据的副本；请勾选独立确认 allow_stripped=true 后重试",
+                        409,
+                    )
+                continue
+            if mode == "stripped":
+                stripped_included_count += 1
+            size = max(0, int(row.get("size") or 0))
+            candidates.append(
+                {
+                    "target_id": fid,
+                    "drive_file_id": fid,
+                    "label": str(row.get("path") or row.get("filename") or fid),
+                    "bytes": size,
+                    "quota_bytes": size,
+                    "md5": row.get("md5"),
+                    "version": 0,
+                    "upload_mode": mode,
+                }
+            )
+
+        if target_single_id and not candidates:
+            raise APIError("NOT_FOUND", "作品不存在或已不在 Google Drive 中", 404)
+
+        extra_meta["stripped_excluded_count"] = stripped_excluded_count
+        extra_meta["stripped_included_count"] = stripped_included_count
+        if stripped_excluded_count > 0:
+            warnings.append(
+                f"另有 {stripped_excluded_count} 张去元数据（stripped）上传的作品已默认排除；如需一并释放请单独勾选确认，且拉回时仅能恢复无工作流副本。"
+            )
+        if stripped_included_count > 0:
+            warnings.append(
+                f"本次包含 {stripped_included_count} 张去元数据（stripped）图床副本：释放 Drive 原图后，后续拉回 Google Drive 仅能恢复不含 ComfyUI 工作流元数据的副本。"
+            )
+        warnings.append("执行前将逐项实际下载并核验图床远端图片解码与一致性；远端不可用或校验失败的作品将自动跳过并保留 Drive 原图。")
+
+    elif action == "outputs_by_selection":
+        raw_ids = params.get("file_ids")
+        if not isinstance(raw_ids, list) or not raw_ids:
+            raise APIError("VALIDATION_ERROR", "请至少指定一个作品文件 ID", 422)
+        by_id = {str(r["id"]): r for r in raw_items}
+        fav_hit = 0
+        for raw_fid in dict.fromkeys(str(i).strip() for i in raw_ids if str(i).strip()):
+            row = by_id.get(raw_fid)
+            if not row:
+                protected_skipped_count += 1
+                continue
+            if raw_fid in favorites:
+                fav_hit += 1
+            size = max(0, int(row.get("size") or 0))
+            candidates.append(
+                {
+                    "target_id": raw_fid,
+                    "drive_file_id": raw_fid,
+                    "label": str(row.get("path") or row.get("filename") or raw_fid),
+                    "bytes": size,
+                    "quota_bytes": size,
+                    "md5": row.get("md5"),
+                    "version": 0,
+                }
+            )
+        if fav_hit > 0:
+            warnings.append(f"注意：所选项目中包含 {fav_hit} 件已收藏作品，确认后将被一并清理！")
+
+    if delete_mode == "trash":
+        warnings.append("默认「移入回收站」暂不释放 Drive 配额，确认后可在「Studio 回收站」统一彻底清空。")
+    else:
+        warnings.append("已选择「永久删除」：将立即释放 Google Drive 配额且不可从回收站恢复。")
+
+    return {
+        "candidates": candidates,
+        "warnings": warnings,
+        "protected_skipped_count": protected_skipped_count,
+        "owner_folder_id": owner_folder_id,
+        "extra_meta": extra_meta,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Remote ImgBed Verification & Way-A Safe Offload Execution
+# ---------------------------------------------------------------------------
+
+
+def _verify_and_download_imgbed_copy(
+    store,
+    owner_id: str,
+    *,
+    imgbed_rec: dict[str, Any],
+    original_item: dict[str, Any],
+    upload_mode: str,
+) -> tuple[bytes | None, dict[str, Any] | None, str | None]:
+    """Actually download remote ImgBed copy and verify HTTP 200, Pillow decode, dimensions, and original hash/size.
+
+    Returns (bytes, verify_meta, error_reason). On any verification failure returns (None, None, reason).
+    """
+    url = str(imgbed_rec.get("url") or "").strip()
+    if not url:
+        return None, None, "缺少图床远端链接，已保留 Drive 原图"
+
+    try:
+        with imgbed_routes._open_client(store, owner_id) as (client, cfg):
+            allow_auth = imgbed_routes._sites_match(imgbed_rec.get("base_url"), cfg.get("base_url"))
+            if not allow_auth and imgbed_rec.get("base_url") and cfg.get("base_url"):
+                return None, None, "图床记录所属站点与当前配置不一致，已保留 Drive 原图"
+            content, _ctype = client.download_file(
+                url,
+                max_bytes=settings.max_upload_bytes,
+                allow_auth=allow_auth,
+            )
+    except (ImgBedError, APIError) as exc:
+        msg = getattr(exc, "message", str(exc))
+        return None, None, f"图床远端下载核验失败（{msg[:100]}），已保留 Drive 原图"
+    except Exception as exc:
+        return None, None, f"图床远端核验异常（{str(exc)[:100]}），已保留 Drive 原图"
+
+    if not content:
+        return None, None, "图床远端返回空文件，已保留 Drive 原图"
+
+    try:
+        with Image.open(io.BytesIO(content)) as im:
+            im.verify()
+        with Image.open(io.BytesIO(content)) as im:
+            width, height = im.size
+            detected_mime = Image.MIME.get(im.format)
+    except Exception:
+        return None, None, "图床远端文件无法解码为有效图片，已保留 Drive 原图"
+
+    if not detected_mime or detected_mime not in ALLOWED_MEDIA_MIMES or not detected_mime.startswith("image/"):
+        return None, None, f"图床远端图片格式不受支持（{detected_mime or 'unknown'}），已保留 Drive 原图"
+
+    server_compress = bool(imgbed_rec.get("server_compress"))
+    orig_w = original_item.get("width")
+    orig_h = original_item.get("height")
+    if not server_compress and orig_w and orig_h:
+        if int(orig_w) != int(width) or int(orig_h) != int(height):
+            return None, None, "图床远端图片尺寸与原作品不一致，已保留 Drive 原图"
+
+    remote_md5 = hashlib.md5(content).hexdigest()
+    remote_sha256 = hashlib.sha256(content).hexdigest()
+
+    if upload_mode == "original" and not server_compress:
+        orig_md5 = str(original_item.get("md5") or "").strip().lower()
+        orig_size = int(original_item.get("size") or 0)
+        if orig_md5 and remote_md5 != orig_md5:
+            return None, None, "远端内容与原图哈希不一致，已保留 Drive 原图"
+        if not orig_md5 and orig_size > 0 and len(content) != orig_size:
+            return None, None, "远端内容与原图大小不一致，已保留 Drive 原图"
+
+    verify_meta = {
+        "verified_at": utc_isoformat(utcnow()),
+        "verified_sha256": remote_sha256,
+        "verified_md5": remote_md5,
+        "verified_size": len(content),
+        "verified_dimensions": [int(width), int(height)],
+        "detected_mime": detected_mime,
+    }
+    return content, verify_meta, None
+
+
+def execute_output_item(
+    repo,
+    owner_id: str,
+    *,
+    job_id: str,
+    account_id: str | None,
+    owner_folder_id: str | None,
+    action: str,
+    delete_mode: str,
+    params: dict[str, Any],
+    item_id: str,
+    item_data: dict[str, Any],
+    storage: DriveStorage,
+) -> None:
+    store = _store_of(repo)
+    file_id = str(item_data.get("drive_file_id") or item_data.get("target_id") or "")
+    remote_op = str(item_data.get("remote_op") or ("permanent_delete" if delete_mode == "permanent" else "trash"))
+
+    if action in {"outputs_unfavorited_by_age", "outputs_by_selection"}:
+        with asset_mutation_lock(owner_id, f"native:{file_id}"):
+            if action == "outputs_unfavorited_by_age":
+                if file_id in native_outputs._load_favorites(store, owner_id):
+                    dsg._update_item_state(
+                        store,
+                        item_id,
+                        state="skipped",
+                        patch={"skip_reason": "作品在预演后被加入收藏，已保护跳过"},
+                    )
+                    return
+
+            remote_state, _ = dsg._probe_drive_file_state(storage, file_id, owner_folder_id=owner_folder_id)
+            if remote_state == "uncertain":
+                dsg._update_item_state(
+                    store,
+                    item_id,
+                    state="uncertain_reconcile",
+                    patch={"attempt_count": 1, "last_error": "执行前无法确认作品文件状态，待对账"},
+                )
+                return
+            if remote_state != "active":
+                dsg._update_item_state(store, item_id, state="skipped", patch={"skip_reason": "作品文件已不在活跃目录中"})
+                return
+
+            dsg._update_item_state(store, item_id, state="in_progress", patch={"attempt_count": 1})
+            outcome, msg = dsg._remote_delete_or_trash(
+                storage, file_id, remote_op=remote_op, owner_folder_id=owner_folder_id
+            )
+            if outcome == "succeeded":
+                native_outputs._mutate_favorites(store, owner_id, lambda favs: (favs.discard(file_id) or True) if file_id in favs else False)
+                native_outputs.set_native_output_imgbed(store, owner_id, file_id, None)
+                from . import native_workflow_prefs
+
+                try:
+                    native_workflow_prefs.clear_cover_asset(repo, owner_id, f"native:{file_id}")
+                except Exception:
+                    pass
+                dsg._update_item_state(store, item_id, state="succeeded")
+            elif outcome == "failed":
+                dsg._update_item_state(store, item_id, state="failed", patch={"last_error": msg})
+            else:
+                dsg._update_item_state(store, item_id, state="uncertain_reconcile", patch={"last_error": msg})
+        return
+
+    # outputs_offload_imgbed / outputs_offload_single (Way A: drive_offloaded)
+    allow_stripped = bool(params.get("allow_stripped", False))
+    include_favorited = bool(params.get("include_favorited", False))
+
+    with asset_mutation_lock(owner_id, f"native:{file_id}"):
+        if action == "outputs_offload_imgbed" and not include_favorited:
+            if file_id in native_outputs._load_favorites(store, owner_id):
+                dsg._update_item_state(
+                    store,
+                    item_id,
+                    state="skipped",
+                    patch={"skip_reason": "作品在预演后被加入收藏，已保护跳过"},
+                )
+                return
+
+        fresh_imgbed = native_outputs.get_native_output_imgbed(store, owner_id, file_id)
+        if not isinstance(fresh_imgbed, dict) or not fresh_imgbed.get("url") or not fresh_imgbed.get("remote_id"):
+            dsg._update_item_state(
+                store,
+                item_id,
+                state="skipped",
+                patch={"skip_reason": "作品已取消图床绑定，已保留 Drive 原图"},
+            )
+            return
+
+        upload_mode = _imgbed_upload_mode(fresh_imgbed)
+        if upload_mode == "stripped" and not allow_stripped:
+            dsg._update_item_state(
+                store,
+                item_id,
+                state="skipped",
+                patch={"skip_reason": "未勾选允许去元数据（stripped）释放，已保留 Drive 原图"},
+            )
+            return
+
+        # Locate latest metadata from active Drive snapshot
+        raw_items, _, account_alias, _, _ = _load_drive_outputs_for_account(
+            repo, owner_id, account_id=account_id, refresh=False, drive=storage
+        )
+        orig_item = next((r for r in raw_items if str(r.get("id")) == file_id), None)
+        if orig_item is None:
+            dsg._update_item_state(
+                store,
+                item_id,
+                state="skipped",
+                patch={"skip_reason": "作品原图已不在 Drive 活跃目录中"},
+            )
+            return
+
+        # Mandatory real remote verification (download + Pillow verify + dims + original md5/size)
+        remote_bytes, verify_meta, verify_err = _verify_and_download_imgbed_copy(
+            store,
+            owner_id,
+            imgbed_rec=fresh_imgbed,
+            original_item=orig_item,
+            upload_mode=upload_mode,
+        )
+        if verify_err or remote_bytes is None or verify_meta is None:
+            dsg._update_item_state(
+                store,
+                item_id,
+                state="skipped",
+                patch={"skip_reason": verify_err or "图床远端校验失败，已保留 Drive 原图", "remote_unverified": True},
+            )
+            return
+
+        # Step 1: Atomically write 480px WebP pinned thumbnail (reusing verified remote bytes!)
+        try:
+            thumb_path = write_native_pinned_thumb_from_bytes(owner_id, file_id, remote_bytes)
+        except Exception as exc:
+            dsg._update_item_state(
+                store,
+                item_id,
+                state="failed",
+                patch={"last_error": f"写入固定缩略图失败：{str(exc)[:120]}"},
+            )
+            return
+
+        # Step 2: Persist transitional native_offloaded_outputs(state="offloading") BEFORE touching Drive
+        row_id = offloaded_row_id(owner_id, file_id)
+        now = utcnow()
+        src_created = _parse_iso_dt(orig_item.get("created_at") or orig_item.get("modified_at")) or now
+        offload_payload = {
+            "filename": orig_item.get("filename"),
+            "subfolder": orig_item.get("subfolder") or "",
+            "path": orig_item.get("path") or orig_item.get("filename"),
+            "mime": orig_item.get("mime") or verify_meta["detected_mime"],
+            "original_size": int(orig_item.get("size") or 0),
+            "width": orig_item.get("width") or verify_meta["verified_dimensions"][0],
+            "height": orig_item.get("height") or verify_meta["verified_dimensions"][1],
+            "md5": orig_item.get("md5"),
+            "created_at": orig_item.get("created_at"),
+            "modified_at": orig_item.get("modified_at"),
+            "account_alias": account_alias,
+            "offloaded_at": utc_isoformat(now),
+            "offload_delete_mode": delete_mode,
+            "pinned_thumb_key": thumb_path.name,
+            "imgbed": {
+                **fresh_imgbed,
+                "upload_mode": upload_mode,
+                **verify_meta,
+            },
+            "offload_job_id": job_id,
+        }
+        with store.db_lock():
+            with store.Session.begin() as session:
+                store.begin_immediate(session)
+                existing = session.get(NativeOffloadedOutputRow, row_id)
+                if existing is None:
+                    session.add(
+                        NativeOffloadedOutputRow(
+                            id=row_id,
+                            owner_id=owner_id,
+                            account_id=account_id,
+                            file_id=file_id,
+                            state="offloading",
+                            source_created_at=src_created,
+                            data=offload_payload,
+                            version=0,
+                            created_at=now,
+                            updated_at=now,
+                        )
+                    )
+                else:
+                    existing.account_id = account_id
+                    existing.state = "offloading"
+                    existing.data = offload_payload
+                    existing.version += 1
+                    existing.updated_at = now
+
+        dsg._update_item_state(store, item_id, state="in_progress", patch={"attempt_count": 1})
+
+        # Step 3: Delete/trash original on Google Drive
+        outcome, msg = dsg._remote_delete_or_trash(
+            storage, file_id, remote_op=remote_op, owner_folder_id=owner_folder_id
+        )
+        if outcome == "succeeded":
+            with store.db_lock():
+                with store.Session.begin() as session:
+                    store.begin_immediate(session)
+                    rec = session.get(NativeOffloadedOutputRow, row_id)
+                    if rec is not None:
+                        rec.state = "offloaded"
+                        rec.version += 1
+                        rec.updated_at = utcnow()
+            dsg._update_item_state(store, item_id, state="succeeded")
+        elif outcome == "failed":
+            # Definite non-transport refusal (400/403): Drive file was untouched -> safe to clean up transitional row
+            delete_offloaded_output_row(store, owner_id, file_id, remove_thumb=True)
+            dsg._update_item_state(store, item_id, state="failed", patch={"last_error": msg})
+        else:
+            # Transport timeout / 5xx / ambiguous 404 -> NEVER delete native_offloaded_outputs!
+            dsg._update_item_state(store, item_id, state="uncertain_reconcile", patch={"last_error": msg})
+
+
+def reconcile_offloaded_output_item(
+    repo,
+    owner_id: str,
+    *,
+    item_id: str,
+    file_id: str,
+    removed: bool,
+) -> None:
+    store = _store_of(repo)
+    row_id = offloaded_row_id(owner_id, file_id)
+    if removed:
+        with store.db_lock():
+            with store.Session.begin() as session:
+                store.begin_immediate(session)
+                rec = session.get(NativeOffloadedOutputRow, row_id)
+                if rec is not None:
+                    rec.state = "offloaded"
+                    rec.version += 1
+                    rec.updated_at = utcnow()
+        native_outputs.invalidate_native_outputs_cache(owner_id)
+        dsg._update_item_state(
+            store, item_id, state="succeeded", patch={"reconcile_note": "已对账确认 Drive 原图已移除并进入图床托管态"}
+        )
+    else:
+        delete_offloaded_output_row(store, owner_id, file_id, remove_thumb=True)
+        dsg._update_item_state(
+            store,
+            item_id,
+            state="failed",
+            patch={"last_error": "对账确认 Drive 原图未被删除，已取消托管记录（可安全重试）", "reconcile_note": "remote_still_present"},
+        )
+
+
+# ---------------------------------------------------------------------------
+# Idempotent Restore from ImgBed back to Google Drive + Old-ID Redirects
+# ---------------------------------------------------------------------------
+
+
+def _find_restored_file_by_token(
+    storage: DriveStorage,
+    parent_folder_id: str,
+    restore_token: str,
+) -> dict[str, Any] | None:
+    q = (
+        f"'{storage._q(parent_folder_id)}' in parents and trashed = false "
+        f"and appProperties has {{ key='studio_restore_token' and value='{storage._q(restore_token)}' }}"
+    )
+    resp = dsg._drive_request_with_backoff(
+        storage,
+        "GET",
+        storage.base_url + "/files",
+        params={"q": q, "pageSize": "5", "fields": "files(id,name,mimeType,size,md5Checksum,modifiedTime,createdTime,appProperties)"},
+    )
+    if resp is None or resp.status_code != 200:
+        return None
+    files = (storage._json(resp).get("files") or [])
+    return files[0] if files and isinstance(files[0], dict) else None
+
+
+def _upload_image_multipart_with_app_properties(
+    storage: DriveStorage,
+    *,
+    parent_folder_id: str,
+    filename: str,
+    mime: str,
+    content: bytes,
+    app_properties: dict[str, str],
+) -> dict[str, Any]:
+    boundary = f"studio_restore_{uuid.uuid4().hex}"
+    meta = {
+        "name": filename,
+        "parents": [parent_folder_id],
+        "mimeType": mime,
+        "appProperties": app_properties,
+    }
+    body = (
+        f"--{boundary}\r\n"
+        "Content-Type: application/json; charset=UTF-8\r\n\r\n"
+        f"{json.dumps(meta, ensure_ascii=False)}\r\n"
+        f"--{boundary}\r\n"
+        f"Content-Type: {mime}\r\n\r\n"
+    ).encode("utf-8") + content + f"\r\n--{boundary}--\r\n".encode("utf-8")
+
+    resp = storage._request(
+        "POST",
+        storage.upload_url + "/files",
+        params={"uploadType": "multipart", "fields": "id,name,mimeType,size,md5Checksum,modifiedTime,createdTime,appProperties"},
+        content=body,
+        headers={"Content-Type": f"multipart/related; boundary={boundary}"},
+        retryable=False,
+    )
+    return storage._ensure_ok(resp, "作品拉回 Drive 上传")
+
+
+def _ensure_output_subfolder(storage: DriveStorage, owner_id: str, subfolder: str) -> str:
+    root_id = storage._folder("AI-Studio", "root")
+    owner_fid = storage._folder(owner_id, root_id)
+    nc_fid = storage._folder("native-comfy", owner_fid)
+    out_fid = storage._folder("output", nc_fid)
+    current = out_fid
+    for seg in [s.strip() for s in str(subfolder or "").replace("\\", "/").split("/") if s.strip() and s.strip() not in {".", ".."}]:
+        current = storage._folder(seg, current)
+    return current
+
+
+def _migrate_output_metadata_atomic(
+    store,
+    owner_id: str,
+    *,
+    old_file_id: str,
+    new_file_id: str,
+    offloaded_row_id_val: str,
+) -> None:
+    """Atomically migrate favorites, imgbed, attribution, workflow covers and insert redirect in one transaction."""
+    now = utcnow()
+    fav_key = native_outputs._favorites_key(owner_id)
+    imgbed_key = native_outputs._imgbed_map_key(owner_id)
+    old_cover_ref = f"native:{old_file_id}"
+    new_cover_ref = f"native:{new_file_id}"
+
+    with store.db_lock():
+        with store.Session.begin() as session:
+            store.begin_immediate(session)
+
+            # 1. Favorites
+            fav_row = session.scalar(select(SettingRow).where(SettingRow.id == fav_key, SettingRow.owner_id == owner_id))
+            if fav_row is not None and isinstance(fav_row.data, dict):
+                ids = fav_row.data.get("ids")
+                if isinstance(ids, dict) and ids.get(old_file_id):
+                    next_ids = dict(ids)
+                    next_ids.pop(old_file_id, None)
+                    next_ids[new_file_id] = True
+                    fav_row.data = {**fav_row.data, "ids": next_ids}
+                    fav_row.version += 1
+                    fav_row.updated_at = now
+
+            # 2. ImgBed mapping
+            ib_row = session.scalar(select(SettingRow).where(SettingRow.id == imgbed_key, SettingRow.owner_id == owner_id))
+            if ib_row is not None and isinstance(ib_row.data, dict):
+                items = ib_row.data.get("items")
+                if isinstance(items, dict) and old_file_id in items:
+                    next_items = dict(items)
+                    rec = next_items.pop(old_file_id)
+                    next_items[new_file_id] = rec
+                    ib_row.data = {**ib_row.data, "items": next_items}
+                    ib_row.version += 1
+                    ib_row.updated_at = now
+
+            # 3. Attributions & workflow covers stored in settings
+            owner_settings = session.scalars(select(SettingRow).where(SettingRow.owner_id == owner_id)).all()
+            for srow in owner_settings:
+                sid = str(srow.id or "")
+                sdata = srow.data if isinstance(srow.data, dict) else None
+                if not sdata:
+                    continue
+                if sid.startswith("native-output-attribution"):
+                    items = sdata.get("items")
+                    if isinstance(items, dict) and old_file_id in items:
+                        next_items = dict(items)
+                        next_items[new_file_id] = next_items.pop(old_file_id)
+                        srow.data = {**sdata, "items": next_items}
+                        srow.version += 1
+                        srow.updated_at = now
+                elif sid.startswith("native-workflow-prefs-"):
+                    items = sdata.get("items")
+                    if isinstance(items, dict):
+                        changed = False
+                        next_items = {}
+                        for k, val in items.items():
+                            if isinstance(val, dict):
+                                vcopy = dict(val)
+                                if vcopy.get("cover_asset_id") == old_cover_ref:
+                                    vcopy["cover_asset_id"] = new_cover_ref
+                                    changed = True
+                                if isinstance(vcopy.get("presets"), list):
+                                    new_presets = []
+                                    for p in vcopy["presets"]:
+                                        if isinstance(p, dict) and p.get("cover_asset_id") == old_cover_ref:
+                                            new_presets.append({**p, "cover_asset_id": new_cover_ref})
+                                            changed = True
+                                        else:
+                                            new_presets.append(p)
+                                    vcopy["presets"] = new_presets
+                                next_items[k] = vcopy
+                            else:
+                                next_items[k] = val
+                        if changed:
+                            srow.data = {**sdata, "items": next_items}
+                            srow.version += 1
+                            srow.updated_at = now
+
+            # 4. Insert/update native_output_redirects(old_file_id -> new_file_id)
+            rid = redirect_row_id(owner_id, old_file_id)
+            existing_redir = session.get(NativeOutputRedirectRow, rid)
+            if existing_redir is None:
+                session.add(
+                    NativeOutputRedirectRow(
+                        id=rid,
+                        owner_id=owner_id,
+                        old_file_id=old_file_id,
+                        new_file_id=new_file_id,
+                        state="active",
+                        data={"old_file_id": old_file_id, "new_file_id": new_file_id},
+                        version=0,
+                        created_at=now,
+                        updated_at=now,
+                    )
+                )
+            else:
+                existing_redir.new_file_id = new_file_id
+                existing_redir.updated_at = now
+
+            # 5. Delete native_offloaded_outputs row
+            off_row = session.get(NativeOffloadedOutputRow, offloaded_row_id_val)
+            if off_row is not None:
+                session.delete(off_row)
+
+
+def restore_offloaded_output_to_drive(
+    repo,
+    owner_id: str,
+    file_id: str,
+    *,
+    drive: DriveStorage | None = None,
+) -> dict[str, Any]:
+    """Idempotently restore a drive_offloaded image from ImgBed back into Google Drive."""
+    store = _store_of(repo)
+
+    with asset_mutation_lock(owner_id, f"native:{file_id}"):
+        # Check if already restored & redirected
+        redirected = resolve_output_redirect(store, owner_id, file_id)
+        if redirected != file_id:
+            return {
+                "restored": False,
+                "already_restored": True,
+                "old_file_id": file_id,
+                "new_file_id": redirected,
+                "reused_existing_upload": False,
+            }
+
+        row_id = offloaded_row_id(owner_id, file_id)
+        with store.db_lock():
+            with store.Session.begin() as session:
+                store.begin_immediate(session)
+                rec = session.get(NativeOffloadedOutputRow, row_id)
+                if rec is None:
+                    raise APIError("NOT_FOUND", "该作品未处于图床托管态，无需拉回 Google Drive", 404)
+                rdata = dict(rec.data or {})
+                token = str(rdata.get("restore_attempt_token") or "").strip()
+                if not token:
+                    token = uuid.uuid4().hex
+                    rdata["restore_attempt_token"] = token
+                rec.state = "restoring"
+                rec.data = rdata
+                rec.version += 1
+                rec.updated_at = utcnow()
+                account_id = rec.account_id
+                filename = str(rdata.get("filename") or f"{file_id}.png")
+                subfolder = str(rdata.get("subfolder") or "")
+                imgbed_rec = rdata.get("imgbed") if isinstance(rdata.get("imgbed"), dict) else None
+
+        if drive is None and account_id:
+            drive_usage.resolve_explicit_drive_account(repo, owner_id, account_id)
+
+        storage = drive or DriveStorage(
+            {"id": f"restore-{file_id}", "owner_id": owner_id},
+            repo,
+            account_id=account_id,
+        )
+        owns_storage = drive is None
+        try:
+            target_folder_id = _ensure_output_subfolder(storage, owner_id, subfolder)
+
+            # Timeout retry deduplication: check if a prior timed-out upload already succeeded!
+            existing_remote = _find_restored_file_by_token(storage, target_folder_id, token)
+            reused = False
+            if existing_remote is not None and existing_remote.get("id"):
+                new_file_id = str(existing_remote["id"])
+                reused = True
+            else:
+                fresh_imgbed = native_outputs.get_native_output_imgbed(store, owner_id, file_id) or imgbed_rec
+                if not isinstance(fresh_imgbed, dict) or not fresh_imgbed.get("url"):
+                    raise APIError("IMGBED_NOT_UPLOADED", "缺少图床远端链接，无法拉回 Google Drive", 409)
+                with imgbed_routes._open_client(store, owner_id) as (client, cfg):
+                    allow_auth = imgbed_routes._sites_match(fresh_imgbed.get("base_url"), cfg.get("base_url"))
+                    try:
+                        content, _ctype = client.download_file(
+                            str(fresh_imgbed["url"]),
+                            max_bytes=settings.max_upload_bytes,
+                            allow_auth=allow_auth,
+                        )
+                    except ImgBedError as exc:
+                        imgbed_routes._raise_imgbed_error(exc)
+                # Strict Pillow image verification
+                try:
+                    with Image.open(io.BytesIO(content)) as im:
+                        im.verify()
+                    with Image.open(io.BytesIO(content)) as im:
+                        detected_mime = Image.MIME.get(im.format)
+                except Exception as exc:
+                    raise APIError("IMGBED_INVALID_IMAGE", f"拉回文件不是有效图片：{exc}", 422) from exc
+                if not detected_mime or detected_mime not in ALLOWED_MEDIA_MIMES or not detected_mime.startswith("image/"):
+                    raise APIError("IMGBED_INVALID_IMAGE", f"不支持的图片格式：{detected_mime or 'unknown'}", 422)
+
+                uploaded = _upload_image_multipart_with_app_properties(
+                    storage,
+                    parent_folder_id=target_folder_id,
+                    filename=filename,
+                    mime=detected_mime,
+                    content=content,
+                    app_properties={
+                        "studio_restore_token": token,
+                        "studio_origin_file_id": file_id,
+                    },
+                )
+                new_file_id = str(uploaded.get("id") or "")
+                if not new_file_id:
+                    raise APIError("DRIVE_UPLOAD_FAILED", "拉回 Google Drive 未返回新文件 ID", 502)
+
+            # Atomic migration of metadata + redirect + delete offloaded row
+            _migrate_output_metadata_atomic(
+                store,
+                owner_id,
+                old_file_id=file_id,
+                new_file_id=new_file_id,
+                offloaded_row_id_val=row_id,
+            )
+            delete_native_pinned_thumb(owner_id, file_id)
+            native_outputs.invalidate_native_outputs_cache(owner_id)
+            drive_usage.invalidate_drive_usage_cache(owner_id, account_id)
+
+            return {
+                "restored": True,
+                "already_restored": False,
+                "old_file_id": file_id,
+                "new_file_id": new_file_id,
+                "reused_existing_upload": reused,
+                "upload_mode": _imgbed_upload_mode(imgbed_rec),
+            }
+        except Exception:
+            # Revert state from 'restoring' back to 'offloaded' while preserving restore_attempt_token for idempotent retry!
+            try:
+                with store.db_lock():
+                    with store.Session.begin() as session:
+                        store.begin_immediate(session)
+                        rec = session.get(NativeOffloadedOutputRow, row_id)
+                        if rec is not None and rec.state == "restoring":
+                            rec.state = "offloaded"
+                            rec.version += 1
+                            rec.updated_at = utcnow()
+            except Exception:
+                pass
+            raise
+        finally:
+            if owns_storage and storage._owns_client:
+                storage.client.close()
+
+
+def offload_single_output_to_imgbed(
+    repo,
+    owner_id: str,
+    file_id: str,
+    *,
+    body: dict[str, Any],
+    idempotency_key: str,
+    drive: DriveStorage | None = None,
+) -> tuple[dict[str, Any], int]:
+    """Single-output offload using preview_id OR explicit fingerprint + confirmed=true."""
+    if body.get("confirmed") is not True:
+        raise APIError("CONFIRMATION_REQUIRED", "释放原图操作必须明确确认 confirmed=true", 422)
+    idem = str(idempotency_key or "").strip()
+    if not idem:
+        raise APIError("IDEMPOTENCY_KEY_REQUIRED", "写操作必须提供 Idempotency-Key 请求头", 422)
+
+    preview_id = str(body.get("preview_id") or "").strip()
+    if preview_id:
+        return dsg.execute_cleanup(
+            repo,
+            owner_id,
+            preview_id=preview_id,
+            confirmed=True,
+            idempotency_key=idem,
+            drive=drive,
+            force_sync=True,
+        )
+
+    expected_file_id = str(body.get("expected_drive_file_id") or "").strip()
+    if expected_file_id != file_id:
+        raise APIError("FINGERPRINT_MISMATCH", "作品文件指纹不匹配，请刷新后重试", 409)
+
+    delete_mode = str(body.get("delete_mode") or "trash").strip().lower()
+    allow_stripped = bool(body.get("allow_stripped", False))
+    expected_account_id = body.get("expected_account_id")
+
+    preview = dsg.preview_cleanup(
+        repo,
+        owner_id,
+        account_id=str(expected_account_id or "") or None,
+        action="outputs_offload_single",
+        delete_mode=delete_mode,
+        params={"file_id": file_id, "allow_stripped": allow_stripped},
+        drive=drive,
+    )
+    return dsg.execute_cleanup(
+        repo,
+        owner_id,
+        preview_id=preview["preview_id"],
+        confirmed=True,
+        idempotency_key=idem,
+        drive=drive,
+        force_sync=True,
+    )

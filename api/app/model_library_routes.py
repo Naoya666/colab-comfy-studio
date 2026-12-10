@@ -2,7 +2,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Header, Request
 
 from .common import APIError, admin, current_user, get_store, ok
 from .config import settings
@@ -30,14 +30,33 @@ def public_task(task):
 
 
 @router.get("/model-library")
-def list_models(q: str = "", model_type: str = "", architecture: str = "", state: str = "", user=Depends(current_user), st=Depends(get_store)):
+def list_models(
+    q: str = "",
+    model_type: str = "",
+    architecture: str = "",
+    state: str = "",
+    include_references: bool = False,
+    user=Depends(current_user),
+    st=Depends(get_store),
+):
     with library(st, user) as lib:
         models = lib.models()
+        ref_analysis = lib.reference_analysis() if include_references else None
+        ref_by_model = (ref_analysis or {}).get("by_model") or {}
         ref_counts = lib.reference_counts()
         visible = [m for m in models if (not q or q.lower() in f"{m['display_name']} {m['filename']}".lower())
                    and (not model_type or m["model_type"] == model_type)
                    and (not architecture or m["architecture"] == architecture) and (not state or m["state"] == state)]
         physical = {m["drive_file_id"]: m.get("size") or 0 for m in models if m.get("drive_file_id")}
+        items_out = []
+        for m in visible:
+            entry = {**m, "external_source": external_source(m), "reference_count": ref_counts.get(m["id"], 0)}
+            if include_references:
+                ri = ref_by_model.get(m["id"]) or {}
+                entry["reference_state"] = ri.get("reference_state", "unknown")
+                entry["reference_count"] = int(ri.get("reference_count", 0))
+                entry["reference_unknown_reason"] = ri.get("reference_unknown_reason")
+            items_out.append(entry)
         return ok({
             "statistics": {
                 "count": len(models),
@@ -57,7 +76,7 @@ def list_models(q: str = "", model_type: str = "", architecture: str = "", state
                     for t in directories()
                 },
             },
-            "items": [{**m, "external_source": external_source(m), "reference_count": ref_counts.get(m["id"], 0)} for m in visible],
+            "items": items_out,
             "types": directories(),
         })
 
@@ -311,9 +330,55 @@ def add(body: dict, user=Depends(current_user), st=Depends(get_store)):
 
 @router.get("/model-library/{model_id}")
 def detail(model_id: str, user=Depends(current_user), st=Depends(get_store)):
+    from .gpu import drive_storage_governance
+
     with library(st, user) as lib:
         row = lib.get(model_id)
-        return ok({**row, "external_source": external_source(row), "references": lib.references(model_id)})
+        all_models = lib.models()
+        active_downloads = drive_storage_governance._active_model_download_ids(lib.repo, user["id"])
+        can_offload, blocked_reason = drive_storage_governance.evaluate_model_offload_eligibility(
+            row, all_models=all_models, active_download_ids=active_downloads
+        )
+        ref_analysis = drive_storage_governance.analyze_model_references(
+            lib.repo, user["id"], models=all_models
+        )
+        ri = (ref_analysis.get("by_model") or {}).get(model_id) or {}
+        return ok({
+            **row,
+            "external_source": external_source(row),
+            "references": list(ri.get("active_references") or []),
+            "archived_references": list(ri.get("archived_references") or []),
+            "reference_state": ri.get("reference_state", "unknown"),
+            "reference_count": int(ri.get("reference_count", 0)),
+            "reference_unknown_reason": ri.get("reference_unknown_reason"),
+            "can_offload_remote": can_offload,
+            "offload_blocked_reason": blocked_reason,
+        })
+
+
+@router.post("/model-library/{model_id}/offload-remote")
+def offload_model_remote(
+    model_id: str,
+    body: dict,
+    request: Request,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+    user=Depends(current_user),
+    st=Depends(get_store),
+):
+    from .gpu import drive_storage_governance
+
+    admin(user)
+    if not isinstance(body, dict):
+        raise APIError("MODEL_LIBRARY_ERROR", "请求体必须是 JSON 对象", 422)
+    repo = Repository(st)
+    job, http_status = drive_storage_governance.offload_single_model_to_remote(
+        repo,
+        user["id"],
+        model_id,
+        body=body,
+        idempotency_key=str(idempotency_key or ""),
+    )
+    return ok(job, request, status=http_status)
 
 
 @router.patch("/model-library/{model_id}")

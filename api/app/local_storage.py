@@ -29,6 +29,7 @@ from .storage import (
     asset_path,
     create_pinned_thumb_from_path,
     delete_asset_file,
+    native_pinned_thumb_root,
     pinned_thumb_dir,
 )
 
@@ -575,7 +576,7 @@ def _build_local_storage_state(st, owner_id: str, *, now: float | None = None) -
         if not any(item[0].name.startswith(f"{gid}_") for gid in llm_running_ids)
     ]
     llm_generations_terminal = [g for g in llm_generations_all if g.get("state") != "running"]
-    pinned_thumb_files = _iter_regular_files(pinned_thumb_dir())
+    pinned_thumb_files = _iter_regular_files(pinned_thumb_dir()) + _iter_regular_files(native_pinned_thumb_root())
     pinned_thumb_bytes = sum(sz for _, sz, _ in pinned_thumb_files)
     gpu_result_files, gpu_result_dirs = _scan_gpu_results(owner_id, protections["active_job_ids"])
     temp_orphans = _scan_temp_and_orphans(

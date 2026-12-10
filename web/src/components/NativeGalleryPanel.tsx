@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Calendar, Check, CheckSquare, ChevronDown, ChevronLeft, ChevronRight, Cloud, CloudOff, CloudUpload, Film, Folder, Globe, Image as ImageIcon, Loader2, Play, RefreshCw, Search, SlidersHorizontal, Sparkles, Star, Trash2, Workflow, X } from 'lucide-react';
+import { ArrowDownWideNarrow, Calendar, Check, CheckSquare, ChevronDown, ChevronLeft, ChevronRight, Cloud, CloudOff, CloudUpload, Film, Folder, Globe, HardDrive, Image as ImageIcon, Loader2, Play, RefreshCw, Search, SlidersHorizontal, Sparkles, Star, Trash2, Workflow, X } from 'lucide-react';
 import {
   apiMessage,
   backfillNativeOutputAttributions,
@@ -78,8 +78,10 @@ function buildGalleryFilterSignature(
   startDate: string,
   endDate: string,
   pageSize: GalleryPageSize,
+  sort: 'newest' | 'largest',
+  storage: 'all' | 'on_drive' | 'offloaded',
 ): string {
-  return JSON.stringify([filter, query.trim(), subfolder, workflowFilter, originKey, startDate, endDate, pageSize]);
+  return JSON.stringify([filter, query.trim(), subfolder, workflowFilter, originKey, startDate, endDate, pageSize, sort, storage]);
 }
 
 function buildGalleryCacheKey(filterSignature: string, pageNum: number): string {
@@ -130,6 +132,7 @@ export function NativeGalleryPanel({
   onToast,
   onBatchDelete,
   onBatchDownload,
+  onOpenStorageGovernance,
 }: {
   inspectedId?: string;
   initialAssetId?: string;
@@ -152,8 +155,11 @@ export function NativeGalleryPanel({
   onToast?: (message: string, tone?: 'info' | 'success' | 'error') => void;
   onBatchDelete?: (ids: string[]) => Promise<{ removedIds: string[]; error?: string }>;
   onBatchDownload?: (ids: string[], mode: ImageDownloadMode) => Promise<{ error?: string }>;
+  onOpenStorageGovernance?: () => void;
 }) {
   const [filter, setFilter] = useState<Filter>('all');
+  const [sort, setSort] = useState<'newest' | 'largest'>('newest');
+  const [storageFilter, setStorageFilter] = useState<'all' | 'on_drive' | 'offloaded'>('all');
   const [query, setQuery] = useState('');
   const [subfolder, setSubfolder] = useState('');
   const [localWorkflowFilter, setLocalWorkflowFilter] = useState('');
@@ -194,8 +200,8 @@ export function NativeGalleryPanel({
   const originCacheKey = isOriginFiltered ? selectedOrigins.join(',') : 'all';
   const isDateFiltered = Boolean(startDate || endDate);
   const filterSignature = useMemo(
-    () => buildGalleryFilterSignature(filter, query, subfolder, workflowFilter, originCacheKey, startDate, endDate, pageSize),
-    [filter, query, subfolder, workflowFilter, originCacheKey, startDate, endDate, pageSize],
+    () => buildGalleryFilterSignature(filter, query, subfolder, workflowFilter, originCacheKey, startDate, endDate, pageSize, sort, storageFilter),
+    [filter, query, subfolder, workflowFilter, originCacheKey, startDate, endDate, pageSize, sort, storageFilter],
   );
   const cacheKey = useMemo(
     () => buildGalleryCacheKey(filterSignature, currentPage),
@@ -277,6 +283,8 @@ export function NativeGalleryPanel({
         subfolder,
         workflowKey: workflowFilter,
         origin: isOriginFiltered ? selectedOrigins : 'all',
+        storage: storageFilter,
+        sort,
         startDate,
         endDate,
       });
@@ -335,6 +343,8 @@ export function NativeGalleryPanel({
     query,
     selectedOrigins,
     setCurrentPage,
+    sort,
+    storageFilter,
     startDate,
     subfolder,
     workflowFilter,
@@ -851,11 +861,27 @@ export function NativeGalleryPanel({
           <ImageIcon size={19} strokeWidth={1.6} aria-hidden />
           原生作品
           {page?.connected && <span className="pill">{page.total}</span>}
+          {page?.connected && typeof page.filtered_total_bytes === 'number' && page.filtered_total_bytes > 0 && (
+            <span className="pill muted" title={`Drive 原生作品总占用 ${bytesLabel(page.drive_total_bytes)}`}>
+              {bytesLabel(page.filtered_total_bytes)}
+            </span>
+          )}
           {backgroundSyncing && !loading && (
             <span className={`pill muted ${styles.nativeSyncBadgeDesktop}`}>后台同步中…</span>
           )}
         </h2>
         <div className={`${styles.titleActions} ${styles.nativeGalleryActions}`}>
+          {onOpenStorageGovernance && page?.connected && (
+            <button
+              type="button"
+              className={`button ghost small ${styles.nativeActionIconBtn}`}
+              title="前往设置中的 Google Drive 空间治理中心"
+              onClick={onOpenStorageGovernance}
+            >
+              <HardDrive size={14} aria-hidden />
+              <span className={styles.nativeActionLabelMobileHide}>空间治理</span>
+            </button>
+          )}
           <button
             type="button"
             className={`button secondary small ${styles.nativeActionIconBtn}`}
@@ -1037,6 +1063,36 @@ export function NativeGalleryPanel({
               {chip('imgbed', '已上云', <Cloud size={13} strokeWidth={1.8} aria-hidden />)}
             </div>
             <div className={`${styles.filterRight} ${styles.mobileCollapsibleFilters}`} data-open={mobileFiltersOpen}>
+              <label className={`small muted ${styles.filterSelectWrap}`}>
+                <Cloud size={13} aria-hidden />
+                <select
+                  aria-label="按存储位置筛选"
+                  className={styles.miniSelect}
+                  value={storageFilter}
+                  onChange={(e) => {
+                    const v = e.target.value;
+                    setStorageFilter(v === 'on_drive' || v === 'offloaded' ? v : 'all');
+                  }}
+                >
+                  <option value="all">全部存储</option>
+                  <option value="on_drive">在 Google Drive</option>
+                  <option value="offloaded">
+                    仅图床托管{page?.offloaded_count ? ` (${page.offloaded_count})` : ''}
+                  </option>
+                </select>
+              </label>
+              <label className={`small muted ${styles.filterSelectWrap}`}>
+                <ArrowDownWideNarrow size={13} aria-hidden />
+                <select
+                  aria-label="作品排序方式"
+                  className={styles.miniSelect}
+                  value={sort}
+                  onChange={(e) => setSort(e.target.value === 'largest' ? 'largest' : 'newest')}
+                >
+                  <option value="newest">最新优先</option>
+                  <option value="largest">按体积从大到小</option>
+                </select>
+              </label>
               <div className={`${styles.mobileOnlyFilterBlock} ${styles.galleryMobileDateBlock}`}>
                 <div className={styles.originMultiHead}>
                   <span>日期范围</span>
@@ -1303,7 +1359,19 @@ export function NativeGalleryPanel({
                         {isVideo ? <Film size={12} strokeWidth={1.8} aria-hidden /> : <ImageIcon size={12} strokeWidth={1.8} aria-hidden />}
                         {isVideo ? '视频' : '图片'}
                       </span>
-                      {asset.imgbed?.remote_id && (
+                      {asset.storage_state === 'drive_offloaded' ? (
+                        <span
+                          className={styles.tileCloudBadge}
+                          title={
+                            asset.offload_upload_mode === 'stripped'
+                              ? '仅图床托管（去元数据副本，不含工作流元数据）'
+                              : '仅图床托管（Drive 原图已释放，可随时拉回）'
+                          }
+                        >
+                          <Cloud size={11} strokeWidth={2} aria-hidden />
+                          仅图床托管{asset.offload_upload_mode === 'stripped' ? ' · 无工作流副本' : ''}
+                        </span>
+                      ) : asset.imgbed?.remote_id ? (
                         <span
                           className={styles.tileCloudBadge}
                           title={`已上传图床：/${asset.imgbed.folder || ''}`}
@@ -1311,7 +1379,7 @@ export function NativeGalleryPanel({
                           <Cloud size={11} strokeWidth={2} aria-hidden />
                           已上云
                         </span>
-                      )}
+                      ) : null}
                       {batchMode && (
                         <button
                           type="button"

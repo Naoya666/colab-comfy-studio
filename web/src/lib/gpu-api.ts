@@ -1475,6 +1475,9 @@ export interface NativeOutputAsset {
   content_url: string;
   account_id?: string | null;
   account_alias?: string | null;
+  storage_state?: 'on_drive' | 'drive_offloaded';
+  offloaded_at?: string | null;
+  offload_upload_mode?: 'original' | 'stripped' | null;
 }
 
 export interface NativeOutputsPage {
@@ -1484,6 +1487,9 @@ export interface NativeOutputsPage {
   items: NativeOutputAsset[];
   total: number;
   total_all: number;
+  filtered_total_bytes?: number;
+  drive_total_bytes?: number;
+  offloaded_count?: number;
   subfolders: string[];
   workflow_counts?: NativeOutputWorkflowCount[];
   origin_counts?: { create: number; canvas: number; external: number; unknown: number };
@@ -1506,6 +1512,8 @@ export function getNativeOutputs({
   subfolder = '',
   workflowKey = '',
   origin = 'all',
+  storage = 'all',
+  sort = 'newest',
   startDate = '',
   endDate = '',
 }: {
@@ -1519,6 +1527,8 @@ export function getNativeOutputs({
   subfolder?: string;
   workflowKey?: string;
   origin?: NativeOutputOriginFilter;
+  storage?: 'all' | 'on_drive' | 'offloaded';
+  sort?: 'newest' | 'largest';
   startDate?: string;
   endDate?: string;
 } = {}, signal?: AbortSignal) {
@@ -1529,6 +1539,8 @@ export function getNativeOutputs({
     favorite,
   });
   if (imgbed !== 'all') query.set('imgbed', imgbed);
+  if (storage !== 'all') query.set('storage', storage);
+  if (sort !== 'newest') query.set('sort', sort);
   if (refresh) query.set('refresh', 'true');
   if (q.trim()) query.set('q', q.trim());
   if (subfolder) query.set('subfolder', subfolder);
@@ -1564,6 +1576,9 @@ export interface NativeOutputBackfillResult {
   has_more: boolean;
   account_id?: string | null;
   account_alias?: string | null;
+  storage_state?: 'on_drive' | 'drive_offloaded';
+  offloaded_at?: string | null;
+  offload_upload_mode?: 'original' | 'stripped' | null;
 }
 
 export const backfillNativeOutputAttributions = (body: {
