@@ -749,3 +749,259 @@ export async function exportTrainDatasetZip(
 
   return { filename, size: blob.size };
 }
+
+// ── Batch Dataset Captioning (Stage 1.3) ─────────────────────────────────────
+
+export type CaptionEngineKey =
+  | 'wd14-swinv2-v3'
+  | 'wd14-eva02-large-v3'
+  | 'qwen3-vl-8b-instruct-q4'
+  | 'qwen25-vl-7b-captioner-relaxed-q4'
+  | 'joycaption-beta-one-q4'
+  | 'anima-dual'
+  | 'hf_space_wd14'
+  | 'llm_api';
+
+export interface CaptionEngineOption {
+  engine: CaptionEngineKey;
+  label: string;
+  kind: 'wd14' | 'vlm' | 'dual' | 'free_cloud';
+  min_compute: 'cpu' | 'gpu' | 'cloud';
+  min_vram_gb: number;
+  recommended_spec: { variant: string; accelerator: string; shape: string };
+  wd14_model_key: string | null;
+  vlm_model_key: string | null;
+  target_arches: string[];
+  est_seconds_per_image: number;
+  description: string;
+}
+
+export interface CaptionPromptTemplate {
+  id: string;
+  label: string;
+  system_prompt: string;
+  user_prompt: string;
+}
+
+export interface CaptionComputeOption {
+  target_mode: 'create_new' | 'reuse_instance' | 'hf_space' | 'llm_api';
+  target_instance_id?: string;
+  instance_pool: string;
+  borrowed_native?: boolean;
+  effective_spec: { variant: string; accelerator: string; shape: string };
+  accelerator?: string;
+  account_id?: string | null;
+  instance_label?: string | null;
+  selectable: boolean;
+  cached_model_hit?: boolean;
+  hourly_rate?: number | null;
+  rate_source?: string | null;
+  estimated_minutes?: number;
+  lifecycle?: 'save' | 'retain';
+  retain_idle_minutes?: number;
+  warning?: string | null;
+  overkill_hint?: string | null;
+  reason?: string;
+  reason_code?: string;
+  will_shorten_lifetime?: boolean;
+  shortening_reasons?: string[];
+  idle_deadline_at?: number | null;
+  space_url?: string;
+  llm_provider_id?: string | null;
+  llm_provider_name?: string | null;
+  llm_model?: string | null;
+}
+
+export interface CaptionPreviewResponse {
+  dataset_id: string;
+  engine: CaptionEngineKey;
+  provider: string;
+  target_summary: {
+    mode: string;
+    resume_from_run_id: string | null;
+    retry_failed: boolean;
+    target_count: number;
+    total_included_count?: number;
+    already_captioned_count?: number;
+    skipped_completed_count?: number;
+    held_conflict_count?: number;
+    skipped_failed_count?: number;
+    requeued_failed_count?: number;
+    unacked_count?: number;
+  };
+  estimated_minutes: number;
+  max_borrow_images: number;
+  download_channel: string;
+  recommendation: {
+    target_mode: 'create_new' | 'reuse_instance' | 'hf_space' | 'llm_api';
+    target_instance_id: string | null;
+    reason: string;
+  };
+  create_new: CaptionComputeOption;
+  reusable_instances: CaptionComputeOption[];
+  engines: CaptionEngineOption[];
+  prompt_templates: CaptionPromptTemplate[];
+  dataset_default_prompt: string;
+  llm_vision_providers?: Array<{ id: string; name: string; model: string }>;
+}
+
+export interface CaptionConflictItem {
+  item_id: string;
+  filename: string;
+  seq: number;
+  expected_version: number;
+  conflict_version: number;
+  live_version?: number;
+  current_caption: string;
+  live_caption?: string;
+  stale_since_conflict?: boolean;
+  proposed_caption: string;
+  proposed_wd14_tags?: string | null;
+  proposed_vlm_caption?: string | null;
+  proposed_caption_source?: string;
+  resolved: boolean;
+  resolution?: 'accept_new' | 'keep_manual' | null;
+  resolved_at?: string | null;
+  thumb_url?: string;
+}
+
+export interface CaptionFailedItem {
+  item_id: string;
+  filename: string;
+  seq: number;
+  error: string;
+}
+
+export interface CaptionRunRecord {
+  id: string;
+  owner_id: string;
+  dataset_id: string;
+  job_id: string | null;
+  state: 'queued' | 'running' | 'completed' | 'partial_interrupted' | 'cancelled' | 'failed';
+  version: number;
+  engine: CaptionEngineKey;
+  engine_label?: string;
+  provider?: string;
+  overwrite_mode?: string;
+  resume_from_run_id?: string | null;
+  prompt_template?: string;
+  target_mode?: string;
+  borrowed_native?: boolean;
+  acked_seq: number;
+  final_seq: number | null;
+  total_count: number;
+  completed_count: number;
+  conflict_count: number;
+  failed_count: number;
+  unacked_count: number;
+  four_states: {
+    total_count: number;
+    completed_count: number;
+    resolved_keep_manual_count: number;
+    conflict_count: number;
+    total_conflict_records: number;
+    failed_count: number;
+    unacked_count: number;
+    unacked_item_ids: string[];
+    failed_item_ids: string[];
+    conflict_item_ids: string[];
+  };
+  conflict_items: CaptionConflictItem[];
+  failed_items: CaptionFailedItem[];
+  tail_log: string[];
+  stage?: string | null;
+  stage_progress?: number | null;
+  stage_detail?: string | null;
+  job_state?: string | null;
+  job_stage?: string | null;
+  job_stage_progress?: number | null;
+  job_stage_detail?: string | null;
+  job_error_code?: string | null;
+  job_error_message?: string | null;
+  cancel_requested?: boolean;
+  can_resume?: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CaptionPreviewParams {
+  engine: CaptionEngineKey;
+  provider?: string;
+  account_id?: string | null;
+  lifecycle?: 'save' | 'retain';
+  retain_idle_minutes?: number;
+  overwrite_mode?: 'uncaptioned_only' | 'overwrite_all';
+  item_ids?: string[];
+  resume_from_run_id?: string | null;
+  retry_failed?: boolean;
+  llm_provider_id?: string | null;
+}
+
+export interface CaptionSubmitParams extends CaptionPreviewParams {
+  target_mode: 'create_new' | 'reuse_instance' | 'hf_space' | 'llm_api';
+  target_instance_id?: string | null;
+  confirm_lifetime_shortening?: boolean;
+  prompt_template?: string;
+  custom_user_prompt?: string;
+  save_prompt_to_dataset?: boolean;
+  prepend_trigger?: boolean;
+  wd14_general_threshold?: number;
+  wd14_character_threshold?: number;
+}
+
+export async function previewDatasetCaption(
+  datasetId: string,
+  params: CaptionPreviewParams,
+): Promise<CaptionPreviewResponse> {
+  return apiFetch<CaptionPreviewResponse>(
+    `/api/gpu/train/datasets/${encodeURIComponent(datasetId)}/caption/preview`,
+    { method: 'POST', body: JSON.stringify(params) },
+    30000,
+  );
+}
+
+export async function submitDatasetCaptionJob(
+  datasetId: string,
+  params: CaptionSubmitParams,
+  idempotencyKey: string,
+): Promise<CaptionRunRecord> {
+  return apiFetch<CaptionRunRecord>(
+    `/api/gpu/train/datasets/${encodeURIComponent(datasetId)}/caption/jobs`,
+    {
+      method: 'POST',
+      headers: { 'Idempotency-Key': idempotencyKey },
+      body: JSON.stringify(params),
+    },
+    30000,
+  );
+}
+
+export async function listDatasetCaptionRuns(datasetId: string, limit = 10): Promise<CaptionRunRecord[]> {
+  const res = await apiFetch<{ runs: CaptionRunRecord[] }>(
+    `/api/gpu/train/datasets/${encodeURIComponent(datasetId)}/caption/runs?limit=${limit}`,
+  );
+  return res.runs || [];
+}
+
+export async function getCaptionRun(runId: string): Promise<CaptionRunRecord> {
+  return apiFetch<CaptionRunRecord>(`/api/gpu/train/caption/runs/${encodeURIComponent(runId)}`);
+}
+
+export async function resolveCaptionConflicts(
+  runId: string,
+  resolutions: Array<{ item_id: string; decision: 'accept_new' | 'keep_manual'; expected_version?: number }>,
+): Promise<CaptionRunRecord & { accepted_count: number; kept_count: number; dataset: TrainDataset }> {
+  return apiFetch<CaptionRunRecord & { accepted_count: number; kept_count: number; dataset: TrainDataset }>(
+    `/api/gpu/train/caption/runs/${encodeURIComponent(runId)}/resolve-conflicts`,
+    { method: 'POST', body: JSON.stringify({ resolutions }) },
+    30000,
+  );
+}
+
+export async function cancelCaptionJob(jobId: string): Promise<CaptionRunRecord> {
+  return apiFetch<CaptionRunRecord>(
+    `/api/gpu/train/caption/jobs/${encodeURIComponent(jobId)}/cancel`,
+    { method: 'POST' },
+    20000,
+  );
+}

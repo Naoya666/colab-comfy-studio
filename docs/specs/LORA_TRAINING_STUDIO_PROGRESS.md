@@ -2,7 +2,7 @@
 
 > **对应技术设计定稿**：[LORA_TRAINING_STUDIO.md](./LORA_TRAINING_STUDIO.md)（v3.2）  
 > **起始代码基线**：`main @ 4da43ce`（Alembic 基线 `0016_drive_storage_governance`）  
-> **当前 Alembic 进度**：`0017_lora_datasets`（步骤 1.1 与 1.2 已完成，未提交 commit / 工作区就绪）  
+> **当前 Alembic 进度**：`0017_lora_datasets`（步骤 1.1、1.2 与 1.3 已全部完成，阶段 1 闭环就绪）  
 > **最后更新**：2026-12-10
 
 ---
@@ -27,7 +27,7 @@
 | **阶段 0** | 基线回归检查 + 阶段 1 `LORA_*` 配置骨架 | — | **已完成** | 通过 | 不适用 | 2026-12-10 |
 | **步骤 1.1（P1-PR1）** | `0017` 迁移、数据集基础 CRUD/多图上传/作品库同跨号导入、标签乐观锁与批处理、`0016` 存储治理与账号生命周期保护、前端默认隐藏开关与数据集工作台 | `0017` | **已完成** | 通过 | 待随 P1 联调 | 2026-12-10 |
 | **步骤 1.2（P1-PR2）** | 大 ZIP 分片可恢复异步导入（`chunks/<idx>.part` + `complete` 互斥 + `worker` 租约 + `watchdog` 回收）与标准同目录 ZIP + `dataset.toml` 受控导出 | `0017` | **已完成** | 通过 | 已用候选 Fizgig `f1b2db92b513114219986be078851f2d8acbd6d4` 实测验证导出包解析通过 | 2026-12-10 |
-| **步骤 1.3（P1-PR3）** | Colab 批量打标闭环（`caption_batch_worker.py`、CPU WD14 / T4 `llama-server`、`anima-dual`、借用 `native` 二选一、可重放 `acked_seq`、严格末批收口与二次乐观锁） | `0017` | 待开始 | 待验证 | 待 `bero`（`s妈妈的ultra` + `CPU`/`T4`）冒烟 | — |
+| **步骤 1.3（P1-PR3）** | Colab 批量打标闭环（`caption_batch_worker.py`、CPU WD14 / T4 `llama-server`、`anima-dual`、借用 `native` 二选一、可重放 `acked_seq`、严格末批收口与二次乐观锁） | `0017` | **已完成** | 通过 | **通过**：`bero`（`s妈妈的ultra`）CPU WD14 30 张（150.8s）& T4 Qwen3-VL 20 张（412.5s）增量落库并自动释放 VM | 2026-12-10 |
 | **阶段 2 前置 PoC 门禁** | 真实 Colab `T4`/`L4` 双形态实测：锁定 40 位 `LORA_FIZGIG_COMMIT`、`uv` 依赖、Anima CLI 闭环、Native WebUI `8081` 鉴权协议、`prefs.json` 注入、热切显存释放 | — | 待开始 | 不适用 | **强门禁**：`bero`（`s妈妈的ultra` + `T4`/`L4`） | — |
 | **步骤 2.1（P2-A）** | `0018` 迁移、`POOL_TRAINING` 单实例槽位与进程互斥、实例中心统一续期权威源反转、单次负载 CU 增量切段、`cu_guard` 温和/强制熔断、L0 保活、P1 通知 | `0018` | 待开始 | 待验证 | 待随 2.3 联调 | — |
 | **步骤 2.2（P2-B）** | `FizgigBackend`、`train_worker.py`（双模式 + 双通道凭据分离 + Output Sync Sidecar + L1/L2 守护）、Native SSH 通用隧道改造、`fizgig_proxy.py`、两段式仅复制入库与独立清理 | `0018` | 待开始 | 待验证 | 待随 2.3 联调 | — |
@@ -97,21 +97,33 @@
 
 ---
 
-### 步骤 1.3（P1-PR3）：Colab 批量打标闭环（`dataset_caption`）— ⬜ 待开始
+### 步骤 1.3（P1-PR3）：Colab 批量打标闭环（`dataset_caption`）— ✅ 已完成
 
-#### 实施项
-- [ ] `api/app/gpu/caption_batch_worker.py` 并注册至 `api/app/gpu/runtime_worker.py`：CPU WD14 v3（复用 `reverse_models.py`）/ T4 常驻 `llama-server` / `anima-dual` 规范拼接（`<trigger>, <wd14_tags>. <vlm_caption>`）
-- [ ] 双通道下载凭据（公网签名只读流式端点优先；内网受控 Worker 短期无 Refresh `drive.file` token 超 45 分钟轮询刷新）
-- [ ] 算力分配预检 `POST .../caption/preview`：独立 `CPU`/`T4`（默认跑完即毁）或借用空闲 `native`（复用 `reverse_borrow.py` 互斥围栏，严禁选择/复用 `POOL_TRAINING`）
-- [ ] 提交/查询/冲突解决/取消 API：`POST .../caption/jobs`（`Idempotency-Key`）、`GET /api/gpu/train/caption/runs/{run_id}`、`POST .../resolve-conflicts`（二次乐观锁）、`POST .../caption/jobs/{job_id}/cancel`
-- [ ] 可重放 `pending_results.jsonl` + `acked_seq`、严格末批收口顺序（`acked_seq == final_seq` → 确认子进程含 `llama-server` 退出且临时图清空 → 才释放/归还实例）、续跑四态划分与同事务乐观锁冲突写入
-- [ ] 前端批量打标确认弹窗、实时进度/尾部日志、冲突二选一解决面板及 `JobsPage.tsx` 任务筛选联动
+#### 已交付文件清单
+- **远端批量打标 Worker 与 VM 协议**：`api/app/gpu/caption_batch_worker.py`（CPU 常驻 WD14 ONNX 子进程 / T4 常驻 `llama-server`、`anima-dual` 规范拼接 `<trigger>, <wd14_tags>. <vlm_caption>`、脱敏 `tail_log`、可重放 `pending_results.jsonl` 与收口等待）、`api/app/gpu/reverse_vm.py`（`caption_launch` / `caption_probe` / `caption_cancel` 与按 `acked_seq` 裁剪及临时文件/凭据清理）、`api/app/gpu/runtime_worker.py`（注册受控模块与 teardown 进程清理）
+- **仓储、服务与路由**：`api/app/gpu/train_repository.py`（`train_caption_runs` 幂等创建、同事务乐观锁批量落库与 `acked_seq` 推进、`resolve_caption_conflicts_atomic` 二次乐观锁）、`api/app/gpu/caption_service.py`（引擎目录、三套去偏提示词模板、公网 HMAC 签名只读流式下载与任务结束即吊销 / 内网短期令牌双通道、算力推荐预检与严格排除 `POOL_TRAINING`、四态续跑、免 GPU `hf_space_wd14`/`llm_api` 通道）、`api/app/train_routes.py`
+- **调度器、MCP、Mock、实例池与账本联动**：`api/app/gpu/scheduler_caption.py`（严格末批收口顺序 `acked_seq == final_seq` → `process_exited && input_cleaned` → 释放/归还、超 45 分钟内网令牌刷新）、`api/app/gpu/scheduler.py`、`api/app/gpu/scheduler_reverse.py`、`api/app/gpu/mcp.py`、`api/app/gpu/compute.py`、`api/app/gpu/instances.py`、`api/app/gpu/ccu.py`、`api/app/presenters.py`、`api/app/telegram_notify.py`
+- **前端**：`web/src/lib/train-api.ts`、`web/src/components/DatasetCaptionModal.tsx`、`web/src/components/DatasetWorkbench.tsx`、`web/src/components/TrainStudio.module.css`、`web/src/lib/gpu-api.ts`、`web/src/lib/job-stage-rows.ts`、`web/src/pages/JobsPage.tsx`（新增 `打标` 筛选与卡片进度展示）
+- **自动化测试**：`tests/test_lora_dataset_caption.py`、`web/tests/train-studio-stage1.test.mjs`
 
-#### 验收门禁
-- [ ] 离线测试：末批收口顺序、重复回报幂等、控制面重启恢复、单图与批处理编辑并发冲突 + `resolve-conflicts` 二次乐观锁、`reverse_borrow` 互斥围栏零破坏
-- [ ] **`bero` 真机冒烟**（账号优先 `s妈妈的ultra`）：
-  - [ ] `CPU` 实例跑 WD14 扫 30 张图增量落库并自动释放实例
-  - [ ] `T4` 实例跑 Qwen3-VL 扫 20 张图增量落库并自动释放实例
+#### 实施项与验收门禁（全部已通过）
+- [x] `api/app/gpu/caption_batch_worker.py` 并注册至 `api/app/gpu/runtime_worker.py`：CPU WD14 v3（复用 `reverse_models.py`）/ T4 常驻 `llama-server` / `anima-dual` 规范拼接（`<trigger>, <wd14_tags>. <vlm_caption>`）
+- [x] 双通道下载凭据（公网签名只读流式端点优先；内网受控 Worker 短期无 Refresh `drive.file` token 超 45 分钟轮询刷新）
+- [x] 算力分配预检 `POST .../caption/preview`：独立 `CPU`/`T4`（默认跑完即毁）或借用空闲 `native`（复用 `reverse_borrow.py` 互斥围栏，严禁选择/复用 `POOL_TRAINING`）
+- [x] 提交/查询/冲突解决/取消 API：`POST .../caption/jobs`（`Idempotency-Key`）、`GET /api/gpu/train/caption/runs/{run_id}`、`POST .../resolve-conflicts`（二次乐观锁）、`POST .../caption/jobs/{job_id}/cancel`
+- [x] 可重放 `pending_results.jsonl` + `acked_seq`、严格末批收口顺序（`acked_seq == final_seq` → 确认子进程含 `llama-server` 退出且临时图清空 → 才释放/归还实例）、续跑四态划分与同事务乐观锁冲突写入
+- [x] 前端批量打标确认弹窗、实时进度/尾部日志、冲突二选一解决面板及 `JobsPage.tsx` 任务筛选联动
+- [x] 离线测试：末批收口顺序、重复回报幂等、控制面重启恢复、单图与批处理编辑并发冲突 + `resolve-conflicts` 二次乐观锁、`reverse_borrow` 互斥围栏零破坏
+- [x] **`bero` 真机冒烟**（账号 `s妈妈的ultra`，隔离 DB 快照零影响线上）：
+  - [x] `CPU` 实例跑 WD14（`wd14-swinv2-v3`）扫 30 张图增量落库（`acked_seq` 逐张推进至 `30/30`，总耗时 `150.8s`），严格收口后自动释放实例（剩余 `0` 台）并清理临时数据集
+  - [x] `T4` 实例跑 Qwen3-VL（`qwen3-vl-8b-instruct-q4` 常驻 `llama-server`）扫 20 张图增量落库（`acked_seq` 逐张推进至 `20/20`，总耗时 `412.5s`，常驻推理约 5.5s/张），严格收口后自动释放实例（剩余 `0` 台）并清理临时数据集
+
+#### 已执行的回归命令与实测结果（2026-12-10）
+- `uv run ruff check api packages/studio-client/src tests` → **All checks passed!**
+- `uv run pytest -q tests/test_lora_dataset_caption.py tests/test_lora_dataset_zip.py tests/test_lora_datasets.py tests/test_drive_storage_governance.py tests/test_local_storage_governance.py tests/test_frontend_enhancements.py tests/test_model_library.py tests/gpu/` → **637 passed, 3 subtests passed**
+- `npm --prefix web run test:contract` → **全部契约检查通过**
+- `(cd web && node --test tests/*.test.mjs)` → **278/278 passed**
+- `npm --prefix web run build` → **`tsc -b && vite build` 通过**（`TrainStudioPage` 独立分包 52.55 kB）
 
 ---
 
@@ -191,3 +203,4 @@
 | :--- | :--- | :--- | :--- |
 | 2026-12-10 | 阶段 0 + 步骤 1.1（P1-PR1） | 本地离线测试环境 | 完成 `0017` 迁移、数据集基础层、Drive 存储治理与账号生命周期保护、前端默认隐藏开关与数据集工作台；`ruff`、620+18 后端 pytest、274 前端单测、契约检查与 Vite 构建全绿。 |
 | 2026-12-10 | 步骤 1.2（P1-PR2） | 本地离线测试环境 + 候选 Fizgig 实测 | 完成三步大 ZIP 分片可恢复异步导入（`chunks/<idx>.part`、`complete` 互斥、`worker` 租约、`watchdog` 过期与崩溃回收、防 Zip Bomb/路径穿越/符号链接）、标准同目录 ZIP + `dataset.toml` 受控导出与前端 UI；候选 `shootthesound/Fizgig @ f1b2db92b513114219986be078851f2d8acbd6d4` 实测 `ConfigSanitizer` + `retrieve_text_encoder_output_cache_batches()` 解析导出包通过；`ruff`、627 后端 pytest、276 前端单测、契约检查与 Vite 构建全绿。 |
+| 2026-12-10 | 步骤 1.3（P1-PR3） | 本地离线测试环境 + `bero` 真机 Colab（`s妈妈的ultra`） | 完成 Colab 批量打标全闭环：`caption_batch_worker.py`（CPU 常驻 WD14 / T4 常驻 `llama-server` / `anima-dual` 规范拼接）、双通道下载凭据（公网 HMAC 签名只读流式 + 内网 45m 轮询刷新短期令牌）、算力预检与原生借用互斥围栏（严禁 `POOL_TRAINING`）、可重放 `pending_results.jsonl` + `acked_seq`、严格末批收口与二次乐观锁冲突解决、前端确认弹窗/实时进度/冲突面板与 `JobsPage` 筛选联动；离线 `ruff`、637 后端 pytest、278 前端单测、契约检查与 Vite 构建全绿；`bero` 真机 `s妈妈的ultra` 实测 CPU WD14 30 张（150.8s）与 T4 Qwen3-VL 20 张（412.5s）增量落库、自动释放 VM（剩余 0 台）并清理临时数据集全部通过。 |

@@ -268,6 +268,78 @@ def build_reverse_cancel_code(execution_id):
     return _reverse_vm_code(execution_id, "_result = reverse_cancel(_root)")
 
 
+def build_caption_launch_code(execution_id, payload, *, secrets=None):
+    execution_id = _uuid4(execution_id)
+    files = {
+        name: base64.b64encode(Path(__file__).with_name(name).read_bytes()).decode()
+        for name in ("caption_batch_worker.py", "reverse_worker.py", "reverse_models.py", "runtime_worker.py")
+    }
+    return _reverse_vm_code(execution_id, f"""
+import base64
+try:
+    sweep_reverse_inputs(_root.parent)
+    _result = caption_launch(
+        _root,
+        {{k: base64.b64decode(v) for k, v in {files!r}.items()}},
+        json.loads(base64.b64decode({_b64_json(payload)!r})),
+        json.loads(base64.b64decode({_b64_json(secrets or {})!r})),
+    )
+except Exception:
+    _result = {{"execution_id": _root.name, "error": "caption_launch_failed"}}
+""")
+
+
+def build_caption_poll_code(
+    execution_id,
+    *,
+    after_seq: int = 0,
+    acked_seq: int | None = None,
+    finish: bool = False,
+    refreshed_drive_token: str | None = None,
+):
+    req = {
+        "after_seq": int(after_seq or 0),
+        "acked_seq": int(acked_seq) if acked_seq is not None else None,
+        "finish": bool(finish),
+        "refreshed_drive_token": refreshed_drive_token,
+    }
+    return _reverse_vm_code(execution_id, f"""
+import base64
+_req = json.loads(base64.b64decode({_b64_json(req)!r}))
+_status = caption_probe(
+    _root,
+    after_seq=_req["after_seq"],
+    acked_seq=_req["acked_seq"],
+    finish=_req["finish"],
+    refreshed_drive_token=_req["refreshed_drive_token"],
+)
+_result = {{key: _status[key] for key in (
+    "state", "execution_id", "error_code", "error_message", "stage", "timings",
+    "stage_started", "process_exited", "input_cleaned", "marker",
+    "final_seq", "processed_count", "total_count", "has_more_results",
+) if key in _status}}
+_prog = _status.get("stage_progress")
+if isinstance(_prog, (int, float)) and not isinstance(_prog, bool) and 0 <= float(_prog) <= 100:
+    _result["stage_progress"] = round(float(_prog), 1)
+_detail = _status.get("stage_detail")
+if isinstance(_detail, str) and _detail.strip():
+    _result["stage_detail"] = _detail.strip()[:200]
+_pending = _status.get("pending_results")
+if isinstance(_pending, list):
+    _result["pending_results"] = _pending
+_tlog = _status.get("tail_log")
+if isinstance(_tlog, list):
+    _result["tail_log"] = [str(x)[:400] for x in _tlog[-100:]]
+_cached = _status.get("cached_reverse_models")
+if isinstance(_cached, list):
+    _result["cached_reverse_models"] = [v for v in _cached[:64] if isinstance(v, str) and len(v) <= 128]
+""")
+
+
+def build_caption_cancel_code(execution_id):
+    return _reverse_vm_code(execution_id, "_result = caption_cancel(_root)")
+
+
 def build_reverse_poll_code(execution_id):
     return _reverse_vm_code(execution_id, """
 _status = reverse_probe(_root)
@@ -1145,6 +1217,49 @@ class MCPGPUExecutor:
         result = self._exec_code_on_handle(handle, session, str(uuid.uuid4()), build_reverse_cancel_code(execution_id))
         if not isinstance(result, dict) or result.get("execution_id") != execution_id:
             raise MCPError("反推取消状态无效")
+        return result
+
+    def start_caption(self, handle, job, execution_id, payload, *, secrets=None):
+        session = self._session(handle, job["id"])
+        code = build_caption_launch_code(execution_id, payload, secrets=secrets)
+        result = self._exec_code_on_handle(handle, session, execution_id, code)
+        if (
+            not isinstance(result, dict)
+            or result.get("execution_id") != execution_id
+            or not (result.get("existing") or result.get("started"))
+        ):
+            raise MCPError("批量打标启动状态无效")
+        return result
+
+    def poll_caption(
+        self,
+        handle,
+        job,
+        *,
+        after_seq: int = 0,
+        acked_seq: int | None = None,
+        finish: bool = False,
+        refreshed_drive_token: str | None = None,
+    ):
+        execution_id = _uuid4(job.get("execution_id"))
+        session = self._session(handle, job["id"])
+        code = build_caption_poll_code(
+            execution_id,
+            after_seq=after_seq,
+            acked_seq=acked_seq,
+            finish=finish,
+            refreshed_drive_token=refreshed_drive_token,
+        )
+        result = self._exec_code_on_handle(handle, session, str(uuid.uuid4()), code)
+        if not isinstance(result, dict) or result.get("execution_id") not in {None, execution_id}:
+            raise MCPError("批量打标状态响应无效")
+        return result
+
+    def cancel_caption_execution(self, handle, job, execution_id):
+        session = self._session(handle, job["id"])
+        result = self._exec_code_on_handle(handle, session, str(uuid.uuid4()), build_caption_cancel_code(execution_id))
+        if not isinstance(result, dict) or result.get("execution_id") != execution_id:
+            raise MCPError("批量打标取消状态无效")
         return result
 
     def start(

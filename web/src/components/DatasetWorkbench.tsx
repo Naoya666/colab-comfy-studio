@@ -3,6 +3,8 @@ import {
   AlertTriangle,
   ArrowLeft,
   Check,
+  ChevronDown,
+  ChevronUp,
   Download,
   FileArchive,
   FolderPlus,
@@ -13,7 +15,9 @@ import {
   RotateCcw,
   Search,
   Sparkles,
+  Square,
   Tag,
+  Terminal,
   Trash2,
   Upload,
   X,
@@ -22,19 +26,25 @@ import { ApiError, apiMessage } from '../lib/gpu-api';
 import { bytesLabel } from '../lib/model-library';
 import {
   batchEditDatasetCaptions,
+  cancelCaptionJob,
   cancelZipDatasetImport,
   createTrainDataset,
   deleteTrainDataset,
   deleteTrainDatasetItem,
   exportTrainDatasetZip,
+  getCaptionRun,
   getTrainDatasetDetail,
   getZipDatasetImport,
+  listDatasetCaptionRuns,
   listTrainDatasets,
   listZipDatasetImports,
+  resolveCaptionConflicts,
   updateTrainDataset,
   updateTrainDatasetItem,
   uploadTrainDatasetFiles,
   uploadZipWithResume,
+  type CaptionConflictItem,
+  type CaptionRunRecord,
   type TrainConceptType,
   type TrainDataset,
   type TrainDatasetDetail,
@@ -43,6 +53,7 @@ import {
   type TrainTargetArch,
   type ZipUploadProgress,
 } from '../lib/train-api';
+import { DatasetCaptionModal } from './DatasetCaptionModal';
 import { ConfirmDialog } from './Feedback';
 import styles from './TrainStudio.module.css';
 
@@ -139,6 +150,17 @@ export function DatasetWorkbench({
   const [confirmDeleteDataset, setConfirmDeleteDataset] = useState<TrainDataset | null>(null);
   const [confirmDeleteItem, setConfirmDeleteItem] = useState<TrainDatasetItem | null>(null);
 
+  // Batch dataset captioning (Stage 1.3)
+  const [captionModalOpen, setCaptionModalOpen] = useState(false);
+  const [captionResumeTarget, setCaptionResumeTarget] = useState<CaptionRunRecord | null>(null);
+  const [captionRun, setCaptionRun] = useState<CaptionRunRecord | null>(null);
+  const [captionLogOpen, setCaptionLogOpen] = useState(false);
+  const [conflictPanelOpen, setConflictPanelOpen] = useState(false);
+  const [resolvingConflictId, setResolvingConflictId] = useState('');
+  const [conflictError, setConflictError] = useState('');
+  const [cancellingCaption, setCancellingCaption] = useState(false);
+  const lastAckedSeqRef = useRef<number>(0);
+
   const fetchList = useCallback(async () => {
     setLoadingList(true);
     setListError('');
@@ -199,6 +221,18 @@ export function DatasetWorkbench({
           setZipError('');
         })
         .catch(() => {});
+      void listDatasetCaptionRuns(selectedDatasetId, 5)
+        .then((runs) => {
+          const relevant = runs.find(
+            (r) => r.state === 'queued' || r.state === 'running' || r.conflict_count > 0 || r.can_resume,
+          ) || runs[0] || null;
+          setCaptionRun(relevant);
+          lastAckedSeqRef.current = relevant?.acked_seq ?? 0;
+          if (relevant && relevant.conflict_count > 0) {
+            void getCaptionRun(relevant.id).then(setCaptionRun).catch(() => {});
+          }
+        })
+        .catch(() => {});
     } else {
       zipAbortRef.current?.abort();
       setDetail(null);
@@ -207,8 +241,92 @@ export function DatasetWorkbench({
       setZipFileRef(null);
       setZipUploadProgress(null);
       setZipError('');
+      setCaptionRun(null);
+      setCaptionModalOpen(false);
+      setCaptionResumeTarget(null);
+      setConflictPanelOpen(false);
+      setConflictError('');
     }
   }, [selectedDatasetId, fetchDetail]);
+
+  // Poll active batch caption run status
+  useEffect(() => {
+    if (!selectedDatasetId || !captionRun) return;
+    if (captionRun.state !== 'queued' && captionRun.state !== 'running') return;
+    let cancelled = false;
+    const timer = window.setInterval(() => {
+      void getCaptionRun(captionRun.id)
+        .then((fresh) => {
+          if (cancelled) return;
+          setCaptionRun(fresh);
+          if (fresh.acked_seq > lastAckedSeqRef.current) {
+            lastAckedSeqRef.current = fresh.acked_seq;
+            void fetchDetail(selectedDatasetId);
+          }
+          if (fresh.state === 'completed') {
+            const msg = fresh.conflict_count > 0
+              ? `批量打标完成：落库 ${fresh.completed_count} 张，另有 ${fresh.conflict_count} 张存在人工编辑冲突待确认`
+              : `批量打标完成：已落库 ${fresh.completed_count} 张`;
+            onToast?.(msg, fresh.conflict_count > 0 ? 'warning' : 'success');
+            if (fresh.conflict_count > 0) setConflictPanelOpen(true);
+            void fetchDetail(selectedDatasetId);
+          } else if (fresh.state === 'partial_interrupted' || fresh.state === 'failed') {
+            onToast?.(
+              `批量打标中断：已安全落库 ${fresh.completed_count} 张，可点击「续跑未完成项」继续`,
+              'warning',
+            );
+            void fetchDetail(selectedDatasetId);
+          } else if (fresh.state === 'cancelled') {
+            onToast?.(`批量打标已取消（已保留 ${fresh.completed_count} 张已落库标注）`, 'info');
+            void fetchDetail(selectedDatasetId);
+          }
+        })
+        .catch(() => {});
+    }, 2500);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [selectedDatasetId, captionRun?.id, captionRun?.state, fetchDetail, onToast]);
+
+  async function handleCancelCaptionRun() {
+    if (!captionRun?.job_id || cancellingCaption) return;
+    setCancellingCaption(true);
+    try {
+      const updated = await cancelCaptionJob(captionRun.job_id);
+      setCaptionRun(updated);
+      onToast?.('已请求取消批量打标，等待远端安全收口…', 'info');
+    } catch (err) {
+      onToast?.(apiMessage(err), 'error');
+    } finally {
+      setCancellingCaption(false);
+    }
+  }
+
+  async function handleResolveConflicts(
+    items: Array<{ item_id: string; decision: 'accept_new' | 'keep_manual'; expected_version?: number }>,
+    label: string,
+  ) {
+    if (!captionRun || !items.length) return;
+    setResolvingConflictId(items.length === 1 ? items[0].item_id : '__bulk__');
+    setConflictError('');
+    try {
+      const updated = await resolveCaptionConflicts(captionRun.id, items);
+      setCaptionRun(updated);
+      onToast?.(`${label}成功（采用新标 ${updated.accepted_count}，保留人工 ${updated.kept_count}）`, 'success');
+      if (selectedDatasetId) void fetchDetail(selectedDatasetId);
+    } catch (err) {
+      if (err instanceof ApiError && err.code === 'VERSION_CONFLICT') {
+        setConflictError('检测到该条目在冲突产生后又被手工修改，已拒绝静默覆盖。已为您刷新最新版本，请再次确认。');
+        void getCaptionRun(captionRun.id).then(setCaptionRun).catch(() => {});
+        if (selectedDatasetId) void fetchDetail(selectedDatasetId);
+      } else {
+        setConflictError(apiMessage(err));
+      }
+    } finally {
+      setResolvingConflictId('');
+    }
+  }
 
   // Poll async ZIP extraction status while queued / processing
   useEffect(() => {
@@ -755,9 +873,22 @@ export function DatasetWorkbench({
               />
               <span className="small muted">继承 PNG 提示词</span>
             </label>
+            {ds && (
+              <button
+                type="button"
+                className="button primary small"
+                disabled={ds.included_count === 0}
+                onClick={() => {
+                  setCaptionResumeTarget(null);
+                  setCaptionModalOpen(true);
+                }}
+              >
+                <Sparkles size={14} aria-hidden /> Colab 批量打标
+              </button>
+            )}
             <button
               type="button"
-              className="button primary small"
+              className="button secondary small"
               disabled={uploading}
               onClick={() => fileInputRef.current?.click()}
             >
@@ -868,6 +999,225 @@ export function DatasetWorkbench({
           </div>
         )}
       </div>
+
+      {/* Live Batch Caption Progress Banner */}
+      {captionRun && (() => {
+        const isActive = captionRun.state === 'queued' || captionRun.state === 'running';
+        const pct = captionRun.total_count > 0
+          ? Math.min(100, Math.round((captionRun.acked_seq / captionRun.total_count) * 100))
+          : 0;
+        const captionStateLabels: Record<string, string> = {
+          queued: '排队等待算力',
+          running: '批量打标运行中',
+          completed: '批量打标已完成',
+          partial_interrupted: '部分中断（可续跑）',
+          cancelled: '已取消',
+          failed: '执行失败',
+        };
+        const unresolvedConflicts: CaptionConflictItem[] = (captionRun.conflict_items || []).filter((c) => !c.resolved);
+        return (
+          <section className={styles.importBanner} aria-label="批量打标进度与状态">
+            <div className={styles.importBannerHeader}>
+              <div className={styles.importBannerTitle}>
+                {isActive
+                  ? <Loader2 size={14} className={styles.spin} aria-hidden />
+                  : <Sparkles size={14} aria-hidden />}
+                <span>批量打标：{captionRun.engine_label || captionRun.engine}</span>
+                <span className={styles.healthPill}>
+                  {captionStateLabels[captionRun.state] || captionRun.state}
+                </span>
+                {captionRun.borrowed_native && (
+                  <span className={styles.badge}>借用原生实例</span>
+                )}
+              </div>
+              <div className={styles.headerActions}>
+                {unresolvedConflicts.length > 0 && (
+                  <button
+                    type="button"
+                    className="button secondary small"
+                    onClick={() => {
+                      const next = !conflictPanelOpen;
+                      setConflictPanelOpen(next);
+                      if (next) void getCaptionRun(captionRun.id).then(setCaptionRun).catch(() => {});
+                    }}
+                  >
+                    <AlertTriangle size={13} aria-hidden /> 处理人工冲突 ({unresolvedConflicts.length})
+                  </button>
+                )}
+                {captionRun.can_resume && ds && (
+                  <button
+                    type="button"
+                    className="button primary small"
+                    onClick={() => {
+                      setCaptionResumeTarget(captionRun);
+                      setCaptionModalOpen(true);
+                    }}
+                  >
+                    <RotateCcw size={13} aria-hidden /> 续跑未完成项
+                  </button>
+                )}
+                {isActive && captionRun.job_id && (
+                  <button
+                    type="button"
+                    className="button danger small"
+                    disabled={cancellingCaption || captionRun.cancel_requested}
+                    onClick={() => void handleCancelCaptionRun()}
+                  >
+                    <Square size={13} aria-hidden /> {captionRun.cancel_requested ? '正在安全收口…' : '取消打标'}
+                  </button>
+                )}
+                {(captionRun.tail_log || []).length > 0 && (
+                  <button
+                    type="button"
+                    className="button ghost small"
+                    onClick={() => setCaptionLogOpen((v) => !v)}
+                  >
+                    <Terminal size={13} aria-hidden /> 日志
+                    {captionLogOpen ? <ChevronUp size={13} aria-hidden /> : <ChevronDown size={13} aria-hidden />}
+                  </button>
+                )}
+                {!isActive && unresolvedConflicts.length === 0 && (
+                  <button
+                    type="button"
+                    className="button ghost small"
+                    onClick={() => setCaptionRun(null)}
+                    aria-label="收起打标状态栏"
+                  >
+                    <X size={13} aria-hidden />
+                  </button>
+                )}
+              </div>
+            </div>
+
+            <div className={styles.progressTrack}>
+              <div className={styles.progressFill} style={{ width: `${pct}%` }} />
+            </div>
+
+            <div className={styles.importBannerMeta}>
+              <span>已确认 {captionRun.acked_seq} / {captionRun.total_count} 张 ({pct}%)</span>
+              <span>已落库 {captionRun.completed_count}</span>
+              {captionRun.conflict_count > 0 && (
+                <span style={{ color: 'var(--warning)' }}>冲突待确认 {captionRun.conflict_count}</span>
+              )}
+              {captionRun.failed_count > 0 && (
+                <span style={{ color: 'var(--danger)' }}>失败 {captionRun.failed_count}</span>
+              )}
+              {captionRun.unacked_count > 0 && <span>未确认 {captionRun.unacked_count}</span>}
+              {captionRun.job_stage_detail && <span>{captionRun.job_stage_detail}</span>}
+            </div>
+
+            {captionRun.job_error_message && (
+              <div className={styles.importBannerError}>{captionRun.job_error_message}</div>
+            )}
+
+            {captionLogOpen && (captionRun.tail_log || []).length > 0 && (
+              <pre className={styles.captionTailLog}>
+                {(captionRun.tail_log || []).join('\n')}
+              </pre>
+            )}
+
+            {conflictPanelOpen && unresolvedConflicts.length > 0 && (
+              <div className={styles.conflictPanel} role="region" aria-label="批量打标人工编辑冲突解决面板">
+                <div className={styles.importBannerHeader}>
+                  <div className={styles.importBannerTitle}>
+                    <AlertTriangle size={14} aria-hidden />
+                    <span>检测到 {unresolvedConflicts.length} 张图片在打标期间被人工或批处理修改（未静默覆盖）</span>
+                  </div>
+                  <div className={styles.headerActions}>
+                    <button
+                      type="button"
+                      className="button secondary small"
+                      disabled={Boolean(resolvingConflictId)}
+                      onClick={() => void handleResolveConflicts(
+                        unresolvedConflicts.map((c) => ({
+                          item_id: c.item_id,
+                          decision: 'keep_manual',
+                        })),
+                        '全部保留人工版',
+                      )}
+                    >
+                      全部保留人工版
+                    </button>
+                    <button
+                      type="button"
+                      className="button primary small"
+                      disabled={Boolean(resolvingConflictId)}
+                      onClick={() => void handleResolveConflicts(
+                        unresolvedConflicts.map((c) => ({
+                          item_id: c.item_id,
+                          decision: 'accept_new',
+                          expected_version: c.live_version ?? c.conflict_version,
+                        })),
+                        '全部采用新标',
+                      )}
+                    >
+                      全部采用新标
+                    </button>
+                  </div>
+                </div>
+
+                {conflictError && (
+                  <div className="status error" role="alert">{conflictError}</div>
+                )}
+
+                {unresolvedConflicts.map((c) => {
+                  const busy = resolvingConflictId === c.item_id || resolvingConflictId === '__bulk__';
+                  const ver = c.live_version ?? c.conflict_version;
+                  return (
+                    <div key={c.item_id} className={styles.conflictItemCard}>
+                      <div className={styles.importBannerHeader}>
+                        <strong>{c.filename}</strong>
+                        <span className="muted small">
+                          快照 v{c.expected_version} → 当前 v{ver}
+                          {c.stale_since_conflict ? '（冲突后再次被修改）' : ''}
+                        </span>
+                      </div>
+                      <div className={styles.conflictCompareGrid}>
+                        <div>
+                          <div className="muted small" style={{ marginBottom: 4 }}>当前人工版本（v{ver}）</div>
+                          <div className={styles.conflictCaptionBox}>
+                            {(c.live_caption ?? c.current_caption) || '（空白）'}
+                          </div>
+                        </div>
+                        <div>
+                          <div className="muted small" style={{ marginBottom: 4 }}>批量打标新版本</div>
+                          <div className={styles.conflictCaptionBox}>
+                            {c.proposed_caption || '（空白）'}
+                          </div>
+                        </div>
+                      </div>
+                      <div className="actions" style={{ justifyContent: 'flex-end' }}>
+                        <button
+                          type="button"
+                          className="button secondary small"
+                          disabled={busy}
+                          onClick={() => void handleResolveConflicts(
+                            [{ item_id: c.item_id, decision: 'keep_manual' }],
+                            '保留人工版',
+                          )}
+                        >
+                          保留人工版
+                        </button>
+                        <button
+                          type="button"
+                          className="button primary small"
+                          disabled={busy}
+                          onClick={() => void handleResolveConflicts(
+                            [{ item_id: c.item_id, decision: 'accept_new', expected_version: ver }],
+                            '采用新标',
+                          )}
+                        >
+                          采用新标
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </section>
+        );
+      })()}
 
       {/* Chunked ZIP Import Progress Banner */}
       {(zipImport || zipUploading) && (() => {
@@ -1229,6 +1579,24 @@ export function DatasetWorkbench({
             )}
           </aside>
         </div>
+      )}
+
+      {ds && (
+        <DatasetCaptionModal
+          open={captionModalOpen}
+          dataset={ds}
+          resumeRun={captionResumeTarget}
+          onClose={() => {
+            setCaptionModalOpen(false);
+            setCaptionResumeTarget(null);
+          }}
+          onSubmitted={(run) => {
+            setCaptionRun(run);
+            lastAckedSeqRef.current = run.acked_seq ?? 0;
+            setCaptionLogOpen(false);
+          }}
+          onToast={onToast}
+        />
       )}
 
       <ConfirmDialog

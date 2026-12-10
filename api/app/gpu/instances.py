@@ -28,7 +28,8 @@ from .hashing import digest
 POOL_NATIVE = "native"
 POOL_REVERSE = "reverse"
 POOL_CPU_TRANSFER = "cpu_transfer"
-VALID_POOLS = frozenset({POOL_NATIVE, POOL_REVERSE, POOL_CPU_TRANSFER})
+POOL_TRAINING = "training"
+VALID_POOLS = frozenset({POOL_NATIVE, POOL_REVERSE, POOL_CPU_TRANSFER, POOL_TRAINING})
 
 
 def job_pool(job: Mapping | None) -> str:
@@ -51,7 +52,7 @@ def job_pool(job: Mapping | None) -> str:
         or job.get("model_id") == "system-model-transfer"
     ):
         return POOL_CPU_TRANSFER
-    if job.get("job_kind") == "image_reverse":
+    if job.get("job_kind") in {"image_reverse", "dataset_caption"}:
         return POOL_REVERSE
     return POOL_NATIVE
 
@@ -714,14 +715,20 @@ class InstanceService:
         if not ok_lease or (data.get("lease_id") is None and provider == "colab"):
             return False
         actual = self._instance_spec(data)
-        if job.get("job_kind") == "image_reverse":
+        if job.get("job_kind") in {"image_reverse", "dataset_caption"}:
             from .reverse_models import (
                 MODELS,
                 check_reverse_models_compute_eligibility,
                 reverse_job_model_keys,
             )
+            from .scheduler_caption import caption_job_model_keys
 
-            job_models = [MODELS[key] for key in reverse_job_model_keys(job)]
+            model_keys = (
+                caption_job_model_keys(job)
+                if job.get("job_kind") == "dataset_caption"
+                else reverse_job_model_keys(job)
+            )
+            job_models = [MODELS[key] for key in model_keys]
             if not actual or not check_reverse_models_compute_eligibility(job_models, actual)[0]:
                 return False
             from .specs import spec_key
@@ -1268,7 +1275,7 @@ class InstanceService:
                     raise InstanceConflict("指定实例所属账号当前不可用")
                 if not self._compatible(session, instance, job, self._account_id(account), allow_busy=False):
                     raise InstanceConflict("指定实例不兼容或已被占用")
-                if job.get("job_kind") == "image_reverse":
+                if job.get("job_kind") in {"image_reverse", "dataset_caption"}:
                     lease = self._find(session, "leases", data.get("lease_id"), instance.owner_id)
                     shortened, _ = evaluate_lifetime_shortening(
                         data, is_busy=False, new_lifecycle=policy["lifecycle"],

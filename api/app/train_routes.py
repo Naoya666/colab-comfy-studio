@@ -7,10 +7,16 @@ import uuid
 from typing import Annotated
 
 from fastapi import APIRouter, Body, Depends, File, Form, Header, Query, Request, Response, UploadFile
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 from .common import APIError, current_user, get_store, ok
 from .config import settings
+from .gpu.caption_service import (
+    CaptionService,
+    open_drive_readonly_stream,
+    resolve_signed_download_context,
+)
 from .gpu.dataset_service import DatasetService
 
 router = APIRouter(prefix="/api/gpu/train", tags=["lora-training"])
@@ -79,6 +85,50 @@ class InitZipImportBody(BaseModel):
 
 class ExportDatasetZipBody(BaseModel):
     include_excluded: bool = False
+
+
+class CaptionPreviewBody(BaseModel):
+    engine: str = Field(default="wd14-swinv2-v3", min_length=1, max_length=64)
+    wd14_model_key: str | None = Field(default=None, max_length=64)
+    vlm_model_key: str | None = Field(default=None, max_length=64)
+    provider: str | None = Field(default=None, max_length=32)
+    account_id: str | None = Field(default=None, max_length=128)
+    compute_spec: dict | None = None
+    lifecycle: str = Field(default="save")
+    retain_idle_minutes: int = Field(default=0, ge=0, le=15)
+    overwrite_mode: str = Field(default="uncaptioned_only")
+    item_ids: list[str] | None = None
+    resume_from_run_id: str | None = Field(default=None, max_length=80)
+    retry_failed: bool = False
+    llm_provider_id: str | None = Field(default=None, max_length=128)
+
+
+class CaptionSubmitBody(CaptionPreviewBody):
+    target_mode: str = Field(default="create_new")
+    target_instance_id: str | None = Field(default=None, max_length=128)
+    confirm_lifetime_shortening: bool = False
+    max_runtime_minutes: int | None = Field(default=None, ge=10, le=240)
+    prompt_template: str = Field(default="style_debias", max_length=64)
+    custom_system_prompt: str | None = Field(default=None, max_length=4000)
+    custom_user_prompt: str | None = Field(default=None, max_length=4000)
+    save_prompt_to_dataset: bool = False
+    prepend_trigger: bool = False
+    wd14_general_threshold: float = Field(default=0.35, ge=0.0, le=1.0)
+    wd14_character_threshold: float = Field(default=0.85, ge=0.0, le=1.0)
+    wd14_general_mcut: bool = False
+    wd14_character_mcut: bool = False
+    wd14_keep_rating: bool = False
+    wd14_replace_underscores: bool = True
+
+
+class ResolveConflictItem(BaseModel):
+    item_id: str = Field(..., min_length=1, max_length=80)
+    decision: str = Field(..., pattern="^(accept_new|keep_manual)$")
+    expected_version: int | None = Field(default=None, ge=0)
+
+
+class ResolveCaptionConflictsBody(BaseModel):
+    resolutions: list[ResolveConflictItem] = Field(..., min_length=1, max_length=500)
 
 
 @router.get("/datasets")
@@ -463,3 +513,124 @@ def export_dataset_zip(
     svc = DatasetService(st, user["id"])
     include_excluded = bool(body.include_excluded) if body is not None else False
     return svc.export_dataset_zip(dataset_id, include_excluded=include_excluded)
+
+
+# ── Batch Dataset Captioning (`dataset_caption`) ─────────────────────────────
+
+
+@router.post("/datasets/{dataset_id}/caption/preview")
+def preview_dataset_caption(
+    dataset_id: str,
+    body: CaptionPreviewBody,
+    request: Request,
+    user=Depends(current_user),
+    st=Depends(get_store),
+):
+    _require_lora_training_enabled()
+    svc = CaptionService(st, user["id"])
+    return ok(svc.preview(dataset_id, body.model_dump(exclude_none=True)), request)
+
+
+@router.post("/datasets/{dataset_id}/caption/jobs")
+def submit_dataset_caption_job(
+    dataset_id: str,
+    body: CaptionSubmitBody,
+    request: Request,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+    user=Depends(current_user),
+    st=Depends(get_store),
+):
+    _require_lora_training_enabled()
+    svc = CaptionService(st, user["id"])
+    result = svc.submit(
+        dataset_id,
+        body.model_dump(exclude_none=True),
+        idempotency_key=str(idempotency_key or ""),
+    )
+    return ok(result, request, 202)
+
+
+@router.get("/datasets/{dataset_id}/caption/runs")
+def list_dataset_caption_runs(
+    dataset_id: str,
+    request: Request,
+    limit: int = Query(default=20, ge=1, le=100),
+    user=Depends(current_user),
+    st=Depends(get_store),
+):
+    _require_lora_training_enabled()
+    svc = CaptionService(st, user["id"])
+    return ok({"runs": svc.list_runs(dataset_id, limit=limit)}, request)
+
+
+@router.get("/caption/runs/{run_id}")
+def get_caption_run(
+    run_id: str,
+    request: Request,
+    user=Depends(current_user),
+    st=Depends(get_store),
+):
+    _require_lora_training_enabled()
+    svc = CaptionService(st, user["id"])
+    return ok(svc.get_run(run_id), request)
+
+
+@router.post("/caption/runs/{run_id}/resolve-conflicts")
+def resolve_caption_conflicts(
+    run_id: str,
+    body: ResolveCaptionConflictsBody,
+    request: Request,
+    user=Depends(current_user),
+    st=Depends(get_store),
+):
+    _require_lora_training_enabled()
+    svc = CaptionService(st, user["id"])
+    return ok(
+        svc.resolve_conflicts(run_id, [item.model_dump() for item in body.resolutions]),
+        request,
+    )
+
+
+@router.post("/caption/jobs/{job_id}/cancel")
+def cancel_caption_job(
+    job_id: str,
+    request: Request,
+    user=Depends(current_user),
+    st=Depends(get_store),
+):
+    _require_lora_training_enabled()
+    svc = CaptionService(st, user["id"])
+    return ok(svc.cancel_job(job_id), request)
+
+
+@router.get("/caption/internal-download/{job_id}/{file_id}")
+def internal_caption_download(
+    job_id: str,
+    file_id: str,
+    request: Request,
+    exp: int = Query(...),
+    sig: str = Query(..., min_length=16, max_length=128),
+    st=Depends(get_store),
+):
+    """HMAC-signed, job_id+file_id-bound zero-disk read-only streaming proxy for Colab caption worker."""
+    _require_lora_training_enabled()
+    owner_id, drive_account_id = resolve_signed_download_context(
+        st,
+        job_id,
+        file_id,
+        exp=exp,
+        sig=sig,
+    )
+    status_code, headers, chunk_iter = open_drive_readonly_stream(
+        st,
+        owner_id,
+        drive_account_id,
+        file_id,
+        range_header=request.headers.get("range"),
+    )
+    return StreamingResponse(
+        chunk_iter,
+        status_code=status_code,
+        headers=headers,
+        media_type=headers.get("Content-Type", "application/octet-stream"),
+    )

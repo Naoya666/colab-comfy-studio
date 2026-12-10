@@ -557,6 +557,8 @@ def _kind(instance, job):
     snapshot = job.get("snapshot") or {}
     if instance.get("native_comfy") or snapshot.get("native_comfy"):
         return "native_comfy"
+    if job.get("job_kind") == "dataset_caption":
+        return "dataset_caption"
     if instance.get("model_transfer") or job.get("model_transfer"):
         return "model_transfer"
     if job.get("prep"):

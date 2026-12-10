@@ -283,6 +283,151 @@ class MockGPUExecutor:
             self._active = max(0, self._active - 1)
         return {"execution_id": execution_id, "process_exited": True, "input_cleaned": True}
 
+    def start_caption(self, handle, job, execution_id, payload, *, secrets=None):
+        res = self.start(handle, job, execution_id)
+        state = self._executions[execution_id]
+        items = list(payload.get("items") or [])
+        engine = str(payload.get("engine") or "wd14-swinv2-v3")
+        trigger = str(payload.get("trigger_word") or "").strip()
+        prepend = bool(payload.get("prepend_trigger", False))
+        from .caption_batch_worker import format_anima_dual_caption, format_single_caption
+
+        results = []
+        for idx, item in enumerate(items, start=1):
+            iid = str(item.get("item_id") or "")
+            fname = str(item.get("filename") or iid)
+            if engine == "anima-dual":
+                wd14 = f"1girl, solo, {fname.rsplit('.', 1)[0]}"
+                vlm = f"A detailed illustration featuring {fname.rsplit('.', 1)[0]} in soft lighting."
+                cap = format_anima_dual_caption(trigger, wd14, vlm)
+                results.append({"seq": idx, "item_id": iid, "caption": cap, "wd14_tags": wd14, "vlm_caption": vlm, "error": None})
+            elif engine.startswith("wd14"):
+                wd14 = f"1girl, solo, tag_{idx}"
+                cap = format_single_caption(trigger, wd14, prepend_trigger=prepend)
+                results.append({"seq": idx, "item_id": iid, "caption": cap, "wd14_tags": wd14, "vlm_caption": None, "error": None})
+            else:
+                vlm = f"Mock VLM caption #{idx} for {fname}."
+                cap = format_single_caption(trigger, vlm, prepend_trigger=prepend)
+                results.append({"seq": idx, "item_id": iid, "caption": cap, "wd14_tags": None, "vlm_caption": vlm, "error": None})
+
+        state["caption"] = {
+            "payload": payload,
+            "secrets": secrets or {},
+            "all_results": results,
+            "produced": 0,
+            "acked_seq": 0,
+            "finish_received": False,
+            "exit_delay_polls": int(getattr(self, "caption_exit_delay_polls", 0)),
+            "batch_step": max(1, int(getattr(self, "caption_batch_step", 2))),
+            "fail_after_seq": getattr(self, "caption_fail_after_seq", None),
+            "refreshed_tokens": [],
+            "tail_log": [f"[mock] started {engine} for {len(items)} items"],
+        }
+        return res
+
+    def poll_caption(
+        self,
+        handle,
+        job,
+        *,
+        after_seq: int = 0,
+        acked_seq: int | None = None,
+        finish: bool = False,
+        refreshed_drive_token: str | None = None,
+    ):
+        self.poll_calls += 1
+        execution_id = job.get("execution_id")
+        state = self._executions.get(execution_id)
+        if state is None:
+            raise ComputeError("mock execution is not recoverable")
+        if state.get("owner_id") != job.get("owner_id") or state.get("runtime") != handle.get("runtime_name"):
+            raise ComputeError("mock execution owner or runtime mismatch")
+        from .mock_sessions import MockWorkerSessions
+
+        MockWorkerSessions.validate_poll(state["runtime"], state["owner_id"], execution_id)
+        cap = state["caption"]
+        if acked_seq is not None:
+            cap["acked_seq"] = max(cap["acked_seq"], int(acked_seq))
+        if refreshed_drive_token:
+            cap["refreshed_tokens"].append(refreshed_drive_token)
+        if finish:
+            cap["finish_received"] = True
+
+        all_res = cap["all_results"]
+        total = len(all_res)
+        fail_after = cap["fail_after_seq"]
+        if cap["produced"] < total and not state["failed"]:
+            cap["produced"] = min(total, cap["produced"] + cap["batch_step"])
+            cap["tail_log"].append(f"[mock] produced {cap['produced']}/{total}")
+            if fail_after is not None and cap["produced"] >= int(fail_after):
+                cap["produced"] = int(fail_after)
+                state["failed"] = True
+
+        available = [r for r in all_res[: cap["produced"]] if r["seq"] > int(after_seq or 0)]
+        page_limit = int(getattr(self, "caption_page_limit", 50))
+        batch = available[:page_limit]
+        has_more = len(available) > len(batch)
+
+        if state["failed"] or self.fail_on_poll:
+            MockWorkerSessions.finish(state["runtime"], state["owner_id"], execution_id)
+            self._active = max(0, self._active - 1)
+            return {
+                "execution_id": execution_id,
+                "state": "failed",
+                "error_code": "caption_worker_failed",
+                "error_message": "mock caption worker crashed",
+                "stage": "caption_infer",
+                "final_seq": cap["produced"],
+                "pending_results": batch,
+                "has_more_results": has_more,
+                "tail_log": list(cap["tail_log"][-100:]),
+                "process_exited": True,
+                "input_cleaned": True,
+            }
+
+        done_producing = cap["produced"] >= total
+        final_seq = total if done_producing else None
+        process_exited = False
+        input_cleaned = False
+        remote_state = "running"
+        if done_producing:
+            remote_state = "draining"
+            if cap["finish_received"] and cap["acked_seq"] >= total:
+                if cap["exit_delay_polls"] > 0:
+                    cap["exit_delay_polls"] -= 1
+                else:
+                    process_exited = True
+                    input_cleaned = True
+                    remote_state = "completed"
+                    MockWorkerSessions.finish(state["runtime"], state["owner_id"], execution_id)
+                    self._active = max(0, self._active - 1)
+        return {
+            "execution_id": execution_id,
+            "state": remote_state,
+            "stage": "caption_draining" if done_producing else "caption_infer",
+            "stage_progress": round(cap["produced"] / max(1, total) * 100.0, 1),
+            "stage_detail": f"模拟打标进度：{cap['produced']}/{total}",
+            "final_seq": final_seq,
+            "pending_results": batch,
+            "has_more_results": has_more,
+            "tail_log": list(cap["tail_log"][-100:]),
+            "process_exited": process_exited,
+            "input_cleaned": input_cleaned,
+            "cached_reverse_models": list((job.get("caption_request") or {}).get("model_keys") or []),
+        }
+
+    def cancel_caption_execution(self, handle, job, execution_id):
+        from .mock_sessions import MockWorkerSessions
+
+        if getattr(self, "caption_cancel_block_once", False):
+            self.caption_cancel_block_once = False
+            return {"execution_id": execution_id, "process_exited": False, "input_cleaned": False}
+        state = self._executions.get(execution_id)
+        if state is not None and state["owner_id"] == job["owner_id"] and state["runtime"] == handle.get("runtime_name"):
+            MockWorkerSessions.finish(state["runtime"], state["owner_id"], execution_id)
+            self._active = max(0, self._active - 1)
+        return {"execution_id": execution_id, "process_exited": True, "input_cleaned": True}
+
     def poll(self, handle: dict, job: dict) -> dict:
         self.poll_calls += 1
         state = self._executions.get(job.get("execution_id"))
@@ -495,7 +640,7 @@ def _is_builtin_mcp_job(job: dict) -> bool:
     }
     if any(
         isinstance(value, str)
-        and value in {"system", "prep", "system-prep", "cuda-prep", "system-cuda-smoke", "system-cuda-prep", "image_reverse"}
+        and value in {"system", "prep", "system-prep", "cuda-prep", "system-cuda-smoke", "system-cuda-prep", "image_reverse", "dataset_caption"}
         for value in values
     ):
         return True

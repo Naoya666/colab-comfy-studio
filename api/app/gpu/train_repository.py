@@ -1150,6 +1150,471 @@ class TrainRepository:
                 session.commit()
         return reclaimed
 
+    # ── Batch Caption Runs (`train_caption_runs`) ─────────────────────────────
+
+    def create_caption_run_atomic(
+        self,
+        owner_id: str,
+        dataset_id: str,
+        *,
+        run_id: str | None = None,
+        job_id: str | None = None,
+        idempotency_key: str | None = None,
+        request_hash: str | None = None,
+        data: dict[str, Any],
+        state: str = "queued",
+    ) -> tuple[dict[str, Any], bool]:
+        """Atomically create a batch caption run with DB-level Idempotency-Key deduplication."""
+        rid = run_id or f"tcap_{uuid.uuid4().hex[:24]}"
+        norm_idem = idempotency_key.strip() if isinstance(idempotency_key, str) and idempotency_key.strip() else None
+        now = utcnow()
+        payload = copy.deepcopy(data)
+        payload.setdefault("acked_seq", 0)
+        payload.setdefault("final_seq", None)
+        payload.setdefault("completed_item_ids", [])
+        payload.setdefault("conflict_items", [])
+        payload.setdefault("failed_items", [])
+        payload.setdefault("tail_log", [])
+        if request_hash is not None:
+            payload["request_hash"] = request_hash
+
+        with self.store.db_lock(), self.store.Session() as session:
+            self.store.begin_immediate(session)
+            ds = session.get(TrainDatasetRow, dataset_id)
+            if ds is None or ds.owner_id != owner_id or ds.state == "deleted":
+                raise APIError("NOT_FOUND", "数据集不存在或已删除", 404)
+
+            if norm_idem is not None:
+                existing = session.scalars(
+                    select(TrainCaptionRunRow).where(
+                        TrainCaptionRunRow.owner_id == owner_id,
+                        TrainCaptionRunRow.idempotency_key == norm_idem,
+                    )
+                ).first()
+                if existing is not None:
+                    existing_hash = (existing.data or {}).get("request_hash")
+                    if request_hash and existing_hash and existing_hash != request_hash:
+                        raise APIError("IDEMPOTENCY_CONFLICT", "相同幂等键不能用于不同批量打标参数", 409)
+                    if existing.dataset_id != dataset_id:
+                        raise APIError("IDEMPOTENCY_CONFLICT", "相同幂等键不能用于不同数据集", 409)
+                    return _serialize_row(existing), False  # type: ignore[return-value]
+
+            row = TrainCaptionRunRow(
+                id=rid,
+                owner_id=owner_id,
+                dataset_id=dataset_id,
+                job_id=job_id,
+                idempotency_key=norm_idem,
+                state=state,
+                version=0,
+                data=payload,
+                created_at=now,
+                updated_at=now,
+            )
+            session.add(row)
+            try:
+                session.commit()
+            except IntegrityError as exc:
+                session.rollback()
+                if norm_idem is not None:
+                    existing = session.scalars(
+                        select(TrainCaptionRunRow).where(
+                            TrainCaptionRunRow.owner_id == owner_id,
+                            TrainCaptionRunRow.idempotency_key == norm_idem,
+                        )
+                    ).first()
+                    if existing is not None:
+                        existing_hash = (existing.data or {}).get("request_hash")
+                        if request_hash and existing_hash and existing_hash != request_hash:
+                            raise APIError("IDEMPOTENCY_CONFLICT", "相同幂等键不能用于不同批量打标参数", 409) from exc
+                        return _serialize_row(existing), False  # type: ignore[return-value]
+                raise APIError("IDEMPOTENCY_CONFLICT", "批量打标任务创建冲突，请重试", 409) from exc
+            return _serialize_row(row), True  # type: ignore[return-value]
+
+    def get_caption_run(self, owner_id: str, run_id: str) -> dict[str, Any] | None:
+        with self.store.db_lock(), self.store.Session() as session:
+            row = session.get(TrainCaptionRunRow, run_id)
+            if row is None or row.owner_id != owner_id:
+                return None
+            return _serialize_row(row)
+
+    def get_caption_run_by_job(self, owner_id: str, job_id: str) -> dict[str, Any] | None:
+        with self.store.db_lock(), self.store.Session() as session:
+            row = session.scalars(
+                select(TrainCaptionRunRow).where(
+                    TrainCaptionRunRow.owner_id == owner_id,
+                    TrainCaptionRunRow.job_id == job_id,
+                )
+            ).first()
+            return _serialize_row(row)
+
+    def list_caption_runs(
+        self,
+        owner_id: str,
+        dataset_id: str,
+        *,
+        limit: int = 20,
+    ) -> list[dict[str, Any]]:
+        with self.store.db_lock(), self.store.Session() as session:
+            rows = session.scalars(
+                select(TrainCaptionRunRow)
+                .where(
+                    TrainCaptionRunRow.owner_id == owner_id,
+                    TrainCaptionRunRow.dataset_id == dataset_id,
+                )
+                .order_by(TrainCaptionRunRow.created_at.desc(), TrainCaptionRunRow.id.desc())
+                .limit(max(1, min(int(limit), 100)))
+            ).all()
+            return [_serialize_row(r) for r in rows if r is not None]
+
+    def update_caption_run(
+        self,
+        owner_id: str,
+        run_id: str,
+        patch: dict[str, Any],
+        *,
+        state: str | None = None,
+        job_id: str | None = None,
+    ) -> dict[str, Any] | None:
+        with self.store.db_lock(), self.store.Session() as session:
+            self.store.begin_immediate(session)
+            row = session.get(TrainCaptionRunRow, run_id)
+            if row is None or row.owner_id != owner_id:
+                return None
+            data = dict(row.data or {})
+            for k, v in patch.items():
+                if k not in _RESERVED and k not in {"dataset_id", "job_id", "idempotency_key"}:
+                    data[k] = copy.deepcopy(v)
+            row.data = data
+            if state is not None:
+                row.state = state
+            if job_id is not None:
+                row.job_id = job_id
+            row.version = int(row.version or 0) + 1
+            row.updated_at = utcnow()
+            session.commit()
+            return _serialize_row(row)
+
+    def apply_caption_results_batch_atomic(
+        self,
+        owner_id: str,
+        run_id: str,
+        results: list[dict[str, Any]],
+        *,
+        tail_log: list[str] | None = None,
+        stage: str | None = None,
+        stage_progress: float | None = None,
+        stage_detail: str | None = None,
+        final_seq: int | None = None,
+        caption_source: str | None = None,
+        execution_id: str | None = None,
+        state: str | None = None,
+    ) -> dict[str, Any]:
+        """Atomically apply batch caption results with optimistic-lock conflict protection and acked_seq advance.
+
+        Skips any ``seq <= acked_seq`` so repeated polls or control-plane restarts are 100% idempotent.
+        """
+        now = utcnow()
+        now_iso = utc_isoformat(now)
+        with self.store.db_lock(), self.store.Session() as session:
+            self.store.begin_immediate(session)
+            run_row = session.get(TrainCaptionRunRow, run_id)
+            if run_row is None or run_row.owner_id != owner_id:
+                raise APIError("NOT_FOUND", "批量打标记录不存在", 404)
+            ds_row = session.get(TrainDatasetRow, run_row.dataset_id)
+
+            data = dict(run_row.data or {})
+            acked_seq = int(data.get("acked_seq") or 0)
+            target_items = list(data.get("target_items") or [])
+            expected_by_id: dict[str, dict[str, Any]] = {
+                str(t.get("item_id")): t for t in target_items if isinstance(t, dict) and t.get("item_id")
+            }
+            completed_ids: list[str] = list(data.get("completed_item_ids") or [])
+            completed_set = set(completed_ids)
+            conflict_items: list[dict[str, Any]] = [
+                dict(c) for c in (data.get("conflict_items") or []) if isinstance(c, dict)
+            ]
+            conflict_idx = {str(c.get("item_id")): idx for idx, c in enumerate(conflict_items) if c.get("item_id")}
+            failed_items: list[dict[str, Any]] = [
+                dict(f) for f in (data.get("failed_items") or []) if isinstance(f, dict)
+            ]
+            failed_idx = {str(f.get("item_id")): idx for idx, f in enumerate(failed_items) if f.get("item_id")}
+
+            engine_source = caption_source or f"caption:{data.get('engine') or 'auto'}"
+            sorted_results = sorted(
+                (r for r in results if isinstance(r, dict) and isinstance(r.get("seq"), int)),
+                key=lambda r: int(r["seq"]),
+            )
+
+            applied_count = 0
+            conflict_count = 0
+            failed_count = 0
+            items_modified = False
+
+            for rec in sorted_results:
+                seq = int(rec["seq"])
+                if seq <= acked_seq:
+                    continue
+                item_id = str(rec.get("item_id") or "")
+                target_meta = expected_by_id.get(item_id)
+                filename = str((target_meta or {}).get("filename") or item_id)
+                err = rec.get("error")
+
+                if err:
+                    entry = {
+                        "item_id": item_id,
+                        "filename": filename,
+                        "seq": seq,
+                        "error": str(err)[:300],
+                    }
+                    if item_id in failed_idx:
+                        failed_items[failed_idx[item_id]] = entry
+                    else:
+                        failed_idx[item_id] = len(failed_items)
+                        failed_items.append(entry)
+                    failed_count += 1
+                    acked_seq = seq
+                    continue
+
+                item_row = session.get(TrainDatasetItemRow, item_id) if item_id else None
+                if (
+                    item_row is None
+                    or item_row.owner_id != owner_id
+                    or item_row.dataset_id != run_row.dataset_id
+                    or item_row.state != "ready"
+                ):
+                    entry = {
+                        "item_id": item_id,
+                        "filename": filename,
+                        "seq": seq,
+                        "error": "条目不存在或已删除",
+                    }
+                    if item_id in failed_idx:
+                        failed_items[failed_idx[item_id]] = entry
+                    else:
+                        failed_idx[item_id] = len(failed_items)
+                        failed_items.append(entry)
+                    failed_count += 1
+                    acked_seq = seq
+                    continue
+
+                proposed_caption = str(rec.get("caption") or "").strip()
+                proposed_wd14 = rec.get("wd14_tags")
+                proposed_vlm = rec.get("vlm_caption")
+                expected_ver = int((target_meta or {}).get("expected_version", item_row.version or 0))
+                current_ver = int(item_row.version or 0)
+                item_data = dict(item_row.data or {})
+
+                if current_ver != expected_ver:
+                    # Optimistic lock conflict: NEVER silently overwrite manual or batch edits
+                    conflict_entry = {
+                        "item_id": item_id,
+                        "filename": str(item_data.get("filename") or filename),
+                        "seq": seq,
+                        "expected_version": expected_ver,
+                        "conflict_version": current_ver,
+                        "current_caption": str(item_data.get("caption") or ""),
+                        "proposed_caption": proposed_caption,
+                        "proposed_wd14_tags": proposed_wd14,
+                        "proposed_vlm_caption": proposed_vlm,
+                        "proposed_caption_source": engine_source,
+                        "resolved": False,
+                        "resolution": None,
+                        "resolved_at": None,
+                    }
+                    if item_id in conflict_idx:
+                        conflict_items[conflict_idx[item_id]] = conflict_entry
+                    else:
+                        conflict_idx[item_id] = len(conflict_items)
+                        conflict_items.append(conflict_entry)
+                    conflict_count += 1
+                    acked_seq = seq
+                    continue
+
+                item_data["caption"] = proposed_caption
+                item_data["caption_source"] = engine_source if proposed_caption else "empty"
+                item_data["caption_updated_at"] = now_iso
+                if proposed_wd14 is not None:
+                    if isinstance(proposed_wd14, list):
+                        item_data["wd14_tags"] = [str(t).strip() for t in proposed_wd14 if str(t).strip()]
+                    else:
+                        item_data["wd14_tags"] = [t.strip() for t in str(proposed_wd14).split(",") if t.strip()]
+                if proposed_vlm is not None:
+                    item_data["vlm_caption"] = str(proposed_vlm).strip()
+                item_row.data = item_data
+                item_row.version = current_ver + 1
+                item_row.updated_at = now
+                items_modified = True
+                applied_count += 1
+                if item_id not in completed_set:
+                    completed_set.add(item_id)
+                    completed_ids.append(item_id)
+                if item_id in failed_idx:
+                    failed_items = [f for f in failed_items if str(f.get("item_id")) != item_id]
+                    failed_idx = {str(f.get("item_id")): idx for idx, f in enumerate(failed_items)}
+                acked_seq = seq
+
+            if items_modified and ds_row is not None and ds_row.state != "deleted":
+                session.flush()
+                _recompute_dataset_summary_in_session(session, owner_id, ds_row)
+
+            data["acked_seq"] = acked_seq
+            data["completed_item_ids"] = completed_ids
+            data["conflict_items"] = conflict_items
+            data["failed_items"] = failed_items
+            if final_seq is not None:
+                data["final_seq"] = int(final_seq)
+            if execution_id is not None:
+                data["execution_id"] = execution_id
+            if tail_log is not None:
+                data["tail_log"] = [str(line)[:400] for line in tail_log[-100:]]
+            if stage is not None:
+                data["stage"] = stage
+            if stage_progress is not None:
+                data["stage_progress"] = round(float(stage_progress), 1)
+            if stage_detail is not None:
+                data["stage_detail"] = str(stage_detail)[:200]
+
+            run_row.data = data
+            if state is not None:
+                run_row.state = state
+            run_row.version = int(run_row.version or 0) + 1
+            run_row.updated_at = now
+            session.commit()
+            return {
+                "run": _serialize_row(run_row),
+                "acked_seq": acked_seq,
+                "applied_count": applied_count,
+                "conflict_count": conflict_count,
+                "failed_count": failed_count,
+            }
+
+    def resolve_caption_conflicts_atomic(
+        self,
+        owner_id: str,
+        run_id: str,
+        resolutions: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        """Resolve batch caption conflicts with a secondary optimistic lock on accept_new."""
+        if not resolutions:
+            raise APIError("VALIDATION_ERROR", "请至少选择一条冲突解决项", 422)
+        now = utcnow()
+        now_iso = utc_isoformat(now)
+        with self.store.db_lock(), self.store.Session() as session:
+            self.store.begin_immediate(session)
+            run_row = session.get(TrainCaptionRunRow, run_id)
+            if run_row is None or run_row.owner_id != owner_id:
+                raise APIError("NOT_FOUND", "批量打标记录不存在", 404)
+            ds_row = session.get(TrainDatasetRow, run_row.dataset_id)
+            if ds_row is None or ds_row.owner_id != owner_id or ds_row.state == "deleted":
+                raise APIError("NOT_FOUND", "数据集不存在或已删除", 404)
+
+            data = dict(run_row.data or {})
+            conflict_items: list[dict[str, Any]] = [
+                dict(c) for c in (data.get("conflict_items") or []) if isinstance(c, dict)
+            ]
+            conflict_map = {str(c.get("item_id")): idx for idx, c in enumerate(conflict_items) if c.get("item_id")}
+            completed_ids: list[str] = list(data.get("completed_item_ids") or [])
+            completed_set = set(completed_ids)
+
+            accepted_count = 0
+            kept_count = 0
+            items_modified = False
+
+            for res in resolutions:
+                item_id = str(res.get("item_id") or "").strip()
+                decision = str(res.get("decision") or "").strip()
+                if decision not in {"accept_new", "keep_manual"}:
+                    raise APIError("VALIDATION_ERROR", f"不支持的冲突解决策略：{decision}", 422)
+                if item_id not in conflict_map:
+                    raise APIError("NOT_FOUND", f"冲突条目 {item_id} 不存在", 404)
+                cidx = conflict_map[item_id]
+                conflict = dict(conflict_items[cidx])
+                if conflict.get("resolved"):
+                    if conflict.get("resolution") == decision:
+                        continue
+                    raise APIError("CONFLICT_ALREADY_RESOLVED", f"冲突条目 {item_id} 已被处理", 409)
+
+                if decision == "accept_new":
+                    raw_exp = res.get("expected_version")
+                    if raw_exp is None or isinstance(raw_exp, bool):
+                        raise APIError(
+                            "VALIDATION_ERROR",
+                            f"采用新标必须提供条目 {item_id} 的 expected_version 以执行二次乐观锁校验",
+                            422,
+                        )
+                    expected_ver = int(raw_exp)
+                    item_row = session.get(TrainDatasetItemRow, item_id)
+                    if (
+                        item_row is None
+                        or item_row.owner_id != owner_id
+                        or item_row.dataset_id != run_row.dataset_id
+                        or item_row.state != "ready"
+                    ):
+                        raise APIError("NOT_FOUND", f"数据集条目 {item_id} 不存在或已删除", 404)
+                    current_ver = int(item_row.version or 0)
+                    if current_ver != expected_ver:
+                        raise APIError(
+                            "VERSION_CONFLICT",
+                            f"条目 {conflict.get('filename') or item_id} 在冲突产生后已被再次手工修改（当前版本 v{current_ver}，提交版本 v{expected_ver}），请刷新后重试",
+                            409,
+                            detail={
+                                "item_id": item_id,
+                                "current_version": current_ver,
+                                "expected_version": expected_ver,
+                                "current_caption": str((item_row.data or {}).get("caption") or ""),
+                            },
+                        )
+                    item_data = dict(item_row.data or {})
+                    proposed_caption = str(conflict.get("proposed_caption") or "").strip()
+                    item_data["caption"] = proposed_caption
+                    item_data["caption_source"] = (
+                        str(conflict.get("proposed_caption_source") or "caption:auto")
+                        if proposed_caption
+                        else "empty"
+                    )
+                    item_data["caption_updated_at"] = now_iso
+                    if conflict.get("proposed_wd14_tags") is not None:
+                        raw_w = conflict["proposed_wd14_tags"]
+                        if isinstance(raw_w, list):
+                            item_data["wd14_tags"] = [str(t).strip() for t in raw_w if str(t).strip()]
+                        else:
+                            item_data["wd14_tags"] = [t.strip() for t in str(raw_w).split(",") if t.strip()]
+                    if conflict.get("proposed_vlm_caption") is not None:
+                        item_data["vlm_caption"] = str(conflict["proposed_vlm_caption"]).strip()
+                    item_row.data = item_data
+                    item_row.version = current_ver + 1
+                    item_row.updated_at = now
+                    items_modified = True
+                    accepted_count += 1
+                    if item_id not in completed_set:
+                        completed_set.add(item_id)
+                        completed_ids.append(item_id)
+                else:
+                    kept_count += 1
+
+                conflict["resolved"] = True
+                conflict["resolution"] = decision
+                conflict["resolved_at"] = now_iso
+                conflict_items[cidx] = conflict
+
+            if items_modified:
+                session.flush()
+                _recompute_dataset_summary_in_session(session, owner_id, ds_row)
+
+            data["conflict_items"] = conflict_items
+            data["completed_item_ids"] = completed_ids
+            run_row.data = data
+            run_row.version = int(run_row.version or 0) + 1
+            run_row.updated_at = now
+            session.commit()
+            return {
+                "run": _serialize_row(run_row),
+                "dataset": _serialize_row(ds_row),
+                "accepted_count": accepted_count,
+                "kept_count": kept_count,
+            }
+
 
 def compute_tag_frequencies(items: list[dict[str, Any]], *, top_n: int = 60) -> list[dict[str, Any]]:
     """Compute top comma-separated tag frequencies across ready items."""

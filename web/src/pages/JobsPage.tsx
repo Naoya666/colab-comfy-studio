@@ -67,7 +67,7 @@ export function TasksPanel({
   onClearHistory?: (request: JobClearRequest) => Promise<void> | void;
 }) {
   const [filter, setFilter] = useState<Filter>('all');
-  const [jobKind, setJobKind] = useState<'all' | 'reverse' | 'prompts'>('all');
+  const [jobKind, setJobKind] = useState<'all' | 'reverse' | 'caption' | 'prompts'>('all');
   const [query, setQuery] = useState('');
   const [llmItems, setLlmItems] = useState<LlmGeneration[]>([]);
   const [llmLoading, setLlmLoading] = useState(false);
@@ -228,12 +228,14 @@ export function TasksPanel({
   const filtered = useMemo(() => uniqueJobs.filter((job) => {
     const s = stateOf(job);
     const reverse = job.job_kind === 'image_reverse';
+    const caption = job.job_kind === 'dataset_caption';
     if (jobKind === 'reverse' && !reverse) return false;
+    if (jobKind === 'caption' && !caption) return false;
     if (filter === 'running' && !isActive(job)) return false;
     if (filter === 'completed' && !DONE.includes(s)) return false;
     if (filter === 'failed' && !FAILED.includes(s)) return false;
     if (!['all', 'running', 'completed', 'failed'].includes(filter) && job.state !== filter) return false;
-    return `${job.workflow_key || ''} ${wfName(job.workflow_key)} ${job.id} ${job.batch_id || ''} ${job.reverse_request?.model_label || ''} ${job.reverse_request?.tag_model_label || ''} ${job.reverse_result?.prompt_text || ''} ${job.reverse_result?.caption_text || ''} ${job.reverse_result?.tags_text || ''}`.toLowerCase().includes(query.toLowerCase());
+    return `${job.workflow_key || ''} ${wfName(job.workflow_key)} ${job.id} ${job.batch_id || ''} ${job.reverse_request?.model_label || ''} ${job.reverse_request?.tag_model_label || ''} ${job.reverse_result?.prompt_text || ''} ${job.reverse_result?.caption_text || ''} ${job.reverse_result?.tags_text || ''} ${job.caption_request?.dataset_name || ''} ${job.caption_request?.engine_label || ''} ${job.caption_request?.engine || ''}`.toLowerCase().includes(query.toLowerCase());
   }), [uniqueJobs, filter, jobKind, query, wfName]);
 
   const entries = useMemo<JobDisplayEntry[]>(() => {
@@ -396,11 +398,15 @@ export function TasksPanel({
     const jobKey = String(job.id || job.job_id || `job-${index}`);
     const s = stateOf(job);
     const reverse = job.job_kind === 'image_reverse';
+    const caption = job.job_kind === 'dataset_caption';
     const systemJob = isSystemJob(job);
     const stagePct = typeof job.stage_progress === 'number' && Number.isFinite(job.stage_progress)
       ? Math.max(0, Math.min(100, Math.round(job.stage_progress)))
       : null;
-    const pct = reverse && stagePct !== null ? stagePct : progressPercent(job.progress);
+    const captionPct = caption && job.caption_summary?.total_count
+      ? Math.min(100, Math.round(((job.caption_summary.acked_seq || 0) / job.caption_summary.total_count) * 100))
+      : null;
+    const pct = caption ? (captionPct ?? stagePct ?? 0) : reverse && stagePct !== null ? stagePct : progressPercent(job.progress);
     const done = DONE.includes(s);
     const running = RUNNING.includes(s);
     const failed = FAILED.includes(s);
@@ -426,18 +432,21 @@ export function TasksPanel({
       : [
         accountSnapshot ? `账号 ${accountSnapshot}` : '',
         String(job.instance_label || instanceId.slice(0, 8)),
-        job.reverse_request?.effective_spec.variant === 'VARIANT_CPU' ? 'CPU' : gpuLabel(job),
+        (job.reverse_request?.effective_spec.variant === 'VARIANT_CPU' || job.caption_request?.effective_spec?.variant === 'VARIANT_CPU') ? 'CPU' : gpuLabel(job),
         instanceId ? job.instance_deleted_reason === 'provider_runtime_missing' ? '已回收' : readableState(job.instance_state || '未知')
           : terminalStates.has(s) ? '未分配机器' : '等待分配机器',
       ].filter(Boolean).join(' · ');
-    const liveInstance = !job.reverse_request?.borrowed_native && canRetainJobInstance(job);
+    const liveInstance = !job.reverse_request?.borrowed_native && !job.caption_request?.borrowed_native && canRetainJobInstance(job);
     const retained = liveInstance && Boolean(job.retained_until || job.instance_state === 'retained_idle');
     const isTerminal = terminalStates.has(s);
 
     const metaSummary = [
-      reverse && job.reverse_request ? formatReverseStyleLabel(job.reverse_request)
-        : systemJob ? '系统任务' : video ? '视频' : '图片',
-      reverse && isHfSpace ? '云端免费' : reverse && job.reverse_request?.borrowed_native ? '复用原生实例' : reverse ? '独立 Colab 实例' : '',
+      caption
+        ? `${job.caption_request?.dataset_name || '炼丹数据集'}${job.caption_summary?.total_count ? ` (${job.caption_summary.acked_seq ?? 0}/${job.caption_summary.total_count} 张)` : ''}`
+        : reverse && job.reverse_request ? formatReverseStyleLabel(job.reverse_request)
+          : systemJob ? '系统任务' : video ? '视频' : '图片',
+      caption && job.caption_request?.borrowed_native ? '借用原生实例'
+        : reverse && isHfSpace ? '云端免费' : reverse && job.reverse_request?.borrowed_native ? '复用原生实例' : reverse ? '独立 Colab 实例' : '',
       size,
       job.provider === 'mock' ? '模拟' : job.provider === 'colab' ? 'Colab' : isHfSpace ? 'HF Space' : '',
       `创建于 ${formatDateTime(job.created_at)}`,
@@ -469,9 +478,12 @@ export function TasksPanel({
             <div className={styles.jobTitleRow}>
               <div className={styles.jobTitleMain}>
                 <strong title={job.workflow_key ? `${wfName(job.workflow_key)} (${job.workflow_key})` : job.id}>
-                  {reverse ? formatReverseModelLabel(job.reverse_request) : job.workflow_key ? wfName(job.workflow_key) : `任务 ${job.id.slice(0, 8)}`}
+                  {caption
+                    ? `${job.caption_request?.engine_label || job.caption_request?.engine || '批量打标'}`
+                    : reverse ? formatReverseModelLabel(job.reverse_request) : job.workflow_key ? wfName(job.workflow_key) : `任务 ${job.id.slice(0, 8)}`}
                 </strong>
                 <span className={styles.jobBadges}>
+                  {caption && <span className="pill">批量打标</span>}
                   {reverse && <span className="pill">图片反推</span>}
                   {retained && <span className="pill">已保留</span>}
                   <span className={`pill ${done ? 'solid' : failed ? 'danger' : ''}`}>{jobStateLabel(job.state)}</span>
@@ -487,7 +499,7 @@ export function TasksPanel({
                   </button>
                 ) : (
                   <>
-                    {!reverse && onRetry && (
+                    {!reverse && !caption && onRetry && (
                       <button className="button secondary small" type="button" onClick={() => onRetry(job.id)}>
                         <RotateCcw size={13} strokeWidth={1.8} aria-hidden />{failed ? '重试' : '再来一次'}
                       </button>
@@ -727,7 +739,7 @@ export function TasksPanel({
 
       <div className={styles.tasksToolbarRow}>
         <div className={`${styles.chipRow} ${styles.desktopFilterKindRow}`} role="group" aria-label="任务类型">
-          {([['all', '全部'], ['reverse', '反推'], ['prompts', '提示词']] as const).map(([key, label]) =>
+          {([['all', '全部'], ['reverse', '反推'], ['caption', '打标'], ['prompts', '提示词']] as const).map(([key, label]) =>
             <button key={key} type="button" className={styles.chip} data-active={jobKind === key}
               aria-pressed={jobKind === key} onClick={() => { setJobKind(key); setLimit(30); }}>{label}</button>)}
         </div>
@@ -774,7 +786,7 @@ export function TasksPanel({
           <div className={styles.mobileOnlyFilterBlock}>
             <span className={styles.mobileFilterLabel}>任务类型</span>
             <div className={styles.chipRow} role="group" aria-label="任务类型">
-              {([['all', '全部'], ['reverse', '反推'], ['prompts', '提示词']] as const).map(([key, label]) => (
+              {([['all', '全部'], ['reverse', '反推'], ['caption', '打标'], ['prompts', '提示词']] as const).map(([key, label]) => (
                 <button
                   key={key}
                   type="button"
@@ -823,7 +835,7 @@ export function TasksPanel({
         <div className={styles.mobileActiveFilters}>
           {jobKind !== 'all' && (
             <button type="button" className={styles.activeFilterPill} onClick={() => setJobKind('all')}>
-              <span>类型: {jobKind === 'reverse' ? '反推' : '提示词'}</span>
+              <span>类型: {jobKind === 'reverse' ? '反推' : jobKind === 'caption' ? '打标' : '提示词'}</span>
               <X size={11} aria-hidden />
             </button>
           )}

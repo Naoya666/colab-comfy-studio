@@ -44,6 +44,13 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode, urljoin, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
 
+TRUSTED_WORKER_MODULES = frozenset({
+    "runtime_worker.py",
+    "reverse_worker.py",
+    "reverse_models.py",
+    "reverse_vm.py",
+    "caption_batch_worker.py",
+})
 MAX_OUTPUT_BYTES = 100 * 1024 * 1024
 COMFY_REPO = "https://github.com/comfyanonymous/ComfyUI"
 NATIVE_SERVICE_MARKER = Path("/content/ai-studio/native/state.json")
@@ -4748,8 +4755,16 @@ def run_teardown(payload: dict, root: Path, *, home_dir: Path | None = None, mou
 
         if not clean_native_only:
             for pid, sid in _scan_matching_pids(
-                lambda _p, cmd, _cwd: "--reverse-cache-upload" in cmd and any(
-                    Path(arg).name == "reverse_worker.py" and Path(arg).is_relative_to(studio_root) for arg in cmd
+                lambda _p, cmd, _cwd: (
+                    "--reverse-cache-upload" in cmd
+                    and any(
+                        Path(arg).name == "reverse_worker.py" and Path(arg).is_relative_to(studio_root) for arg in cmd
+                    )
+                )
+                or any(
+                    Path(arg).name in {"caption_batch_worker.py", "llama-server"}
+                    and Path(arg).is_relative_to(studio_root)
+                    for arg in cmd
                 ),
             ):
                 _stop_pid_verified(pid, sid, grace_seconds=5.0)

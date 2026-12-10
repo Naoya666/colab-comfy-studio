@@ -307,3 +307,76 @@ test('uploadZipWithResume retries failed chunk and skips already received chunks
     else globalThis.window = origWindow;
   }
 });
+
+test('Stage 1.3 wires DatasetCaptionModal, live progress/conflict panel, and JobsPage caption filter', () => {
+  const workbenchSrc = readSrc('components/DatasetWorkbench.tsx');
+  assert.match(workbenchSrc, /Colab 批量打标/);
+  assert.match(workbenchSrc, /DatasetCaptionModal/);
+  assert.match(workbenchSrc, /处理人工冲突/);
+  assert.match(workbenchSrc, /续跑未完成项/);
+  assert.match(workbenchSrc, /VERSION_CONFLICT/);
+  assert.match(workbenchSrc, /采用新标/);
+  assert.match(workbenchSrc, /保留人工版/);
+
+  const modalSrc = readSrc('components/DatasetCaptionModal.tsx');
+  assert.match(modalSrc, /wd14-swinv2-v3/);
+  assert.match(modalSrc, /qwen3-vl-8b-instruct-q4/);
+  assert.match(modalSrc, /anima-dual/);
+  assert.match(modalSrc, /借用空闲原生 ComfyUI 实例/);
+  assert.match(modalSrc, /previewDatasetCaption/);
+  assert.match(modalSrc, /submitDatasetCaptionJob/);
+
+  const jobsSrc = readSrc('pages/JobsPage.tsx');
+  assert.match(jobsSrc, /\['caption', '打标'\]/);
+  assert.match(jobsSrc, /dataset_caption/);
+});
+
+test('Stage 1.3 train-api batch caption client sends Idempotency-Key and expected_version cleanly', async () => {
+  const origFetch = globalThis.fetch;
+  const origWindow = globalThis.window;
+  globalThis.window = {
+    localStorage: { getItem: () => null },
+    setTimeout: globalThis.setTimeout.bind(globalThis),
+    clearTimeout: globalThis.clearTimeout.bind(globalThis),
+  };
+  const calls = [];
+
+  globalThis.fetch = async (url, init = {}) => {
+    const headersObj = {};
+    if (init.headers) {
+      for (const [k, v] of new Headers(init.headers).entries()) {
+        headersObj[k.toLowerCase()] = v;
+      }
+    }
+    calls.push({ url: String(url), method: init.method || 'GET', headers: headersObj, body: init.body });
+    return new Response(JSON.stringify({ data: { id: 'tcap_1', state: 'queued' } }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  };
+
+  try {
+    await mod.previewDatasetCaption('tds_1', { engine: 'wd14-swinv2-v3' });
+    await mod.submitDatasetCaptionJob(
+      'tds_1',
+      { engine: 'anima-dual', target_mode: 'create_new' },
+      'idem-key-123',
+    );
+    await mod.resolveCaptionConflicts('tcap_1', [
+      { item_id: 'tdi_1', decision: 'accept_new', expected_version: 3 },
+    ]);
+    await mod.cancelCaptionJob('job_1');
+
+    assert.equal(calls.length, 4);
+    assert.ok(calls[0].url.endsWith('/api/gpu/train/datasets/tds_1/caption/preview'));
+    assert.ok(calls[1].url.endsWith('/api/gpu/train/datasets/tds_1/caption/jobs'));
+    assert.equal(calls[1].headers['idempotency-key'], 'idem-key-123');
+    assert.ok(calls[2].url.endsWith('/api/gpu/train/caption/runs/tcap_1/resolve-conflicts'));
+    assert.match(String(calls[2].body), /"expected_version":3/);
+    assert.ok(calls[3].url.endsWith('/api/gpu/train/caption/jobs/job_1/cancel'));
+  } finally {
+    globalThis.fetch = origFetch;
+    if (origWindow === undefined) delete globalThis.window;
+    else globalThis.window = origWindow;
+  }
+});

@@ -1146,6 +1146,7 @@ def _pool_label(pool: str | None) -> str:
         "reverse": "图片反推",
         "cpu_transfer": "CPU 模型传输",
         "image_reverse": "图片反推",
+        "dataset_caption": "批量打标",
     }.get(str(pool or ""), str(pool or "GPU"))
 
 

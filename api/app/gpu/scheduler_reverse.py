@@ -215,15 +215,21 @@ class SchedulerReverseMixin:
             if job and job.get("state") not in {"completed", "failed", "failed_final", "cancelled"}:
                 continue
             execution = lease.get("reverse_borrow_execution_id")
-            if execution and not (job or {}).get("reverse_execution_exited") and lease.get("state") != "deleted":
+            exited_flag = (job or {}).get("reverse_execution_exited") or (job or {}).get("caption_execution_exited")
+            if execution and not exited_flag and lease.get("state") != "deleted":
                 if not lease.get("handle"):
                     continue
                 try:
                     adapter_job = job or {"id": job_id, "owner_id": lease["owner_id"],
                                           "account_id": lease.get("account_id"), "provider": lease.get("provider")}
-                    result = self._executor(adapter_job).cancel_reverse_execution(
-                        self._lease_handle(lease), adapter_job, execution,
-                    )
+                    if adapter_job.get("job_kind") == "dataset_caption":
+                        result = self._executor(adapter_job).cancel_caption_execution(
+                            self._lease_handle(lease), adapter_job, execution,
+                        )
+                    else:
+                        result = self._executor(adapter_job).cancel_reverse_execution(
+                            self._lease_handle(lease), adapter_job, execution,
+                        )
                     if result.get("process_exited") is not True or result.get("input_cleaned") is not True:
                         continue
                 except Exception:

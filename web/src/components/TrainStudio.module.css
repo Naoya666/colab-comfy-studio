@@ -623,3 +623,240 @@
   color: var(--danger);
   word-break: break-word;
 }
+
+/* Batch Caption Modal, Progress Banner & Conflict Panel */
+.captionModalCard {
+  max-width: 720px;
+}
+
+.modalHeader {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.modalHeader h3 {
+  margin: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 16px;
+}
+
+.modalFooter {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+}
+
+.captionModalBody {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.captionSection {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.captionSectionHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.captionSectionTitle {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.captionEngineGroup {
+  display: flex;
+  flex-direction: column;
+}
+
+.captionEngineGrid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+@media (max-width: 600px) {
+  .captionEngineGrid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.captionOptionCard,
+.captionComputeCard {
+  text-align: left;
+  width: 100%;
+  padding: 10px 12px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--line);
+  background: var(--card-2);
+  color: var(--text);
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+
+.captionOptionCard:hover:not(:disabled),
+.captionComputeCard:hover:not(:disabled) {
+  border-color: var(--line-strong);
+}
+
+.captionOptionCard[data-active='true'],
+.captionComputeCard[data-active='true'] {
+  border-color: var(--primary);
+  background: var(--card-3);
+}
+
+.captionOptionCard:disabled,
+.captionComputeCard:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.captionOptionHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 13px;
+}
+
+.badgeAccent {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  background: var(--primary);
+  color: var(--on-primary);
+}
+
+.captionPromptBox {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--line);
+  background: var(--card-2);
+}
+
+.fieldRow {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+@media (max-width: 600px) {
+  .fieldRow {
+    grid-template-columns: 1fr;
+  }
+}
+
+.captionNotice,
+.captionRecommendBanner {
+  padding: 10px 12px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--line);
+  background: var(--card-2);
+  font-size: 12px;
+  color: var(--text);
+}
+
+.captionChoiceList {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.captionWarnText {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+  color: var(--warning);
+}
+
+.captionTailLog {
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--line);
+  background: var(--bg);
+  color: var(--text-2);
+  font-size: 11px;
+  line-height: 1.45;
+  max-height: 160px;
+  overflow-y: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+.conflictPanel {
+  background: var(--card);
+  border: 1px solid var(--warning-line);
+  border-radius: var(--r-md);
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.conflictItemCard {
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  background: var(--card-2);
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.conflictCompareGrid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+@media (max-width: 680px) {
+  .conflictCompareGrid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.conflictCaptionBox {
+  padding: 8px 10px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--line);
+  background: var(--card);
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--text);
+  word-break: break-word;
+}
+
+.spin {
+  animation: trainSpin 1s linear infinite;
+}
+
+@keyframes trainSpin {
+  from { transform: rotate(0deg); }
+  to { transform: rotate(360deg); }
+}

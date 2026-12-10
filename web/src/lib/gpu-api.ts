@@ -475,6 +475,27 @@ export interface GpuJob {
   job_kind?: string;
   reverse_request?: ReverseRequestInfo;
   reverse_result?: ReverseResult;
+  caption_run_id?: string;
+  caption_request?: {
+    dataset_id?: string;
+    dataset_name?: string;
+    engine?: string;
+    engine_label?: string;
+    borrowed_native?: boolean;
+    total_count?: number;
+    effective_spec?: { variant?: string; accelerator?: string; shape?: string };
+  };
+  caption_summary?: {
+    dataset_id?: string;
+    dataset_name?: string;
+    engine?: string;
+    engine_label?: string;
+    total_count?: number;
+    acked_seq?: number;
+    completed_count?: number;
+    conflict_count?: number;
+    failed_count?: number;
+  };
   cu_accounting_mode?: 'session_proportional' | 'native_session_reference' | 'external_free';
   borrowed_native_session_id?: string;
   estimated_reference_cu?: number | null;
