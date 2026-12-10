@@ -1,6 +1,6 @@
 # Colab LoRA 炼丹工作台（原生 Fizgig 基底 + 轻炼丹面板）技术设计方案
 
-> **基线版本**：本文档基于 `main` 分支提交 `e2232c9`（v2 原生 ComfyUI 统一架构，Alembic 基线 `0016_drive_storage_governance`）编写，为 **v3 架构修订稿**。本稿全量承袭 v2 静态审计确立的安全边界、止损优先级与一致性不变量，并将训练底座由 `sd-scripts + musubi-tuner` 双脚本后端升级为与「原生 ComfyUI 基底 + 轻创作台」对称的 **「原生 Fizgig 基底 + 轻炼丹面板」** 单引擎双形态架构。方案严格遵循项目既有工程原则：受控远端执行（[RUNTIME_PROTOCOL.md](../RUNTIME_PROTOCOL.md)）、宿主机零大模型/零原图囤积（[local_storage.py](../../api/app/local_storage.py)）、算力与 Google Drive 长期存储解耦（[MODEL_LIBRARY.md](../MODEL_LIBRARY.md)）、权威 CU 账本与两道熔断（[CU_ACCOUNTING_AND_FUSES.md](../CU_ACCOUNTING_AND_FUSES.md)）、控制面代签可续传上传会话（[model_transfer_worker.py](../../api/app/gpu/model_transfer_worker.py)）、主机公钥锁定的 Colab SSH 端口转发（[native_ssh.py](../../api/app/gpu/native_ssh.py)）及原生借用互斥围栏（[reverse_borrow.py](../../api/app/gpu/reverse_borrow.py)）。
+> **基线版本**：本文档基于 `main` 分支提交 `e2232c9`（v2 原生 ComfyUI 统一架构，Alembic 基线 `0016_drive_storage_governance`）编写，为 **v3.1 实施前定稿**。本稿全量承袭 v2 静态审计确立的安全边界、止损优先级与一致性不变量，采用与「原生 ComfyUI 基底 + 轻创作台」对称的 **「原生 Fizgig 基底 + 轻炼丹面板」单引擎双形态 + 同池单实例热复用** 架构，并补齐了与 Drive 存储治理（`0016`）、实例中心统一续期、成熟 L0/L1/L2 保活体系、大文件分片异步导入、Native SSH 通用隧道及前端黑白极简 UI 规范的全部集成契约。方案严格遵循项目既有工程原则：受控远端执行（[RUNTIME_PROTOCOL.md](../RUNTIME_PROTOCOL.md)）、宿主机零大模型/零原图囤积（[local_storage.py](../../api/app/local_storage.py)）、算力与 Google Drive 长期存储解耦（[MODEL_LIBRARY.md](../MODEL_LIBRARY.md)）、权威 CU 账本与两道熔断（[CU_ACCOUNTING_AND_FUSES.md](../CU_ACCOUNTING_AND_FUSES.md)）、控制面代签可续传上传会话（[model_transfer_worker.py](../../api/app/gpu/model_transfer_worker.py)）、主机公钥锁定的 Colab SSH 端口转发（[native_ssh.py](../../api/app/gpu/native_ssh.py)）及原生借用互斥围栏（[reverse_borrow.py](../../api/app/gpu/reverse_borrow.py)）。
 
 ---
 
@@ -18,14 +18,15 @@ Colab GPU Studio 在创作侧已经验证了 **「原生 ComfyUI 基底 + 轻创
 
 | 维度 | 已确认决策 |
 | :--- | :--- |
-| **首批目标底模架构** | 由 Fizgig 单引擎原生覆盖当前主力三类现代 DiT 架构：**Anima**（阶段 2 打样）、**Krea-2**、**MOSS-Image**（阶段 3），并天然预留 **MiniMax H3**（已在 [native_presets.py](../../api/app/gpu/native_presets.py#L152-L160) 收录）等架构的零额外引擎扩展能力。全系直接复用统一模型库中的 **ComfyUI 单文件 `.safetensors`**（`--dit` / `--text_encoder` / `--vae`）。 |
-| **单引擎双形态架构** | 保留 `TrainerBackend` 抽象，统一收敛到单一受控上游 **`shootthesound/Fizgig`**（Apache-2.0，锁定 40 位 commit SHA 与 `uv` 依赖锁文件），提供严格解耦的两种运行形态：<br>1. **轻炼丹托管模式（`lora_train`）**：仅调用 Fizgig 官方 **Headless CLI**（`python -m fizgig.families.cache` / `train --family ...`），**不逆向或强耦合 `src/fizgig/web/server.py` 内部私有 HTTP 接口**；跑完/早停/熔断立即销毁 VM，CU 成本最低；<br>2. **原生 Fizgig 交互模式（`fizgig_native`）**：受控启动 `python fizgig.py --web --host 127.0.0.1 --port 8081`，自动注入预热后的模型库单文件与数据集到 `prefs.json`，经 `native_ssh`（远端 `8081`）+ Studio 鉴权反代打开完整原生 Fizgig WebUI；同机 Sidecar 监听输出目录实时同步产物回 Drive。 |
-| **阶段 2 前置双形态 PoC 门禁** | 在阶段 2 正式编码前，先完成一次真实 Colab（T4 与 L4）双形态实测 PoC，验收：① `uv` 锁定依赖冷启动安装耗时；② Anima Headless CLI 有限 Loss、验证样图、`.pause_requested` 早停耗时、`.safetensors` 落盘及在原生 ComfyUI 中加载生效；③ `--web --host 127.0.0.1 --port 8081` 经 SSH 隧道反代、`Host`/密码校验、自动 `prefs.json` 注入单文件底模、Heatmaps 与 Repair Studio 正常可用。 |
-| **数据集准备方式** | 在 **Studio 网页一站式完成**：支持从「原生作品库」多选导入（预检区分同 Drive 账号 `files.copy` 与跨 Drive 账号 16 MiB 受控流式传输，可选继承正向提示词）、本地多图上传、以及本地 ZIP 批量导入（自动配对同名 `.txt`）。同时保留**一键导出标准数据集 ZIP（图片与同名 `.txt` 同目录 + Fizgig/Kohya 通用 `dataset.toml`）**与导入外部 LoRA 的互操作能力。 |
+| **首批目标底模架构与底模来源** | 由 Fizgig 单引擎原生覆盖当前主力三类现代 DiT 架构：**Anima**（阶段 2 打样）、**Krea-2**、**MOSS-Image**（阶段 3），并天然预留 **MiniMax H3**（已在 [native_presets.py](../../api/app/gpu/native_presets.py#L152-L160) 收录）等架构的零额外引擎扩展能力。底模来源策略与现有原生 ComfyUI 完全一致：全系直接复用统一模型库单文件 `.safetensors`（`--dit` / `--text_encoder` / `--vae`），**用户可选导入 Google Drive 或仅绑定远端链接，默认优先从外部链接直拉（`external_first`）**并自动复用模型库已配置的 HF Token。 |
+| **单引擎双形态与同池热复用** | 保留 `TrainerBackend` 抽象，统一收敛到单一受控上游 **`shootthesound/Fizgig`**（Apache-2.0，锁定 40 位 commit SHA 与 `uv` 依赖锁文件），提供严格解耦的两种运行形态，并采用 **方案 C：同池单实例槽位 + 进程级互斥按需热复用**：<br>1. **轻炼丹托管模式（`lora_train`）**：仅调用 Fizgig 官方 **Headless CLI**（`python -m fizgig.families.cache` / `train --family ...`），**不逆向或强耦合 `src/fizgig/web/server.py` 内部私有 HTTP 接口**；<br>2. **原生 Fizgig 交互模式（`fizgig_native`）**：受控启动 `python fizgig.py --web --host 127.0.0.1 --port 8081`，自动注入预热后的底模与数据集到 `prefs.json`，**仅经 Native SSH（远端 `8081`）+ Studio 鉴权反代打开**（不适配已半废弃的 Cloudflare Tunnel）；同机 Sidecar 监听输出目录实时同步产物回 Drive；<br>3. **同机热复用（进程互斥）**：同用户 `POOL_TRAINING` 最多同时存在 **1 台**活跃实例（只允许同时跑 **1 个** `lora_train`），两形态共享同一套 `/content/ai-studio/fizgig/`（venv + 本地 SSD 底模 + 数据集）；轻炼丹完成后若处于保留期可 5 秒热切进原生 Fizgig（免重装/免重下底模），空闲原生 Fizgig 亦可按需挂起 8081 进程释放显存供轻炼丹热复用。 |
+| **阶段 2 前置双形态 PoC 门禁** | 在阶段 2 正式编码前，先完成一次真实 Colab（T4 与 L4）双形态实测 PoC，验收：① `uv` 锁定依赖冷启动安装耗时；② Anima Headless CLI 有限 Loss、验证样图、`.pause_requested` 早停耗时、`.safetensors` 落盘及在原生 ComfyUI 中加载生效；③ `--web --host 127.0.0.1 --port 8081` 经 Native SSH 反代、精确鉴权协议（Basic/Token/Cookie）免密注入、`prefs.json` 注入单文件底模、Heatmaps 与 Repair Studio 正常可用；④ 同机 Headless ↔ Native WebUI 切换时的显存释放与配置重载。 |
+| **数据集准备方式** | 在 **Studio 网页一站式完成**：支持从「原生作品库」多选导入（预检区分同 Drive 账号 `files.copy` 与跨 Drive 账号 16 MiB 受控流式传输，可选继承正向提示词）、本地多图上传、以及**本地大 ZIP 分片上传 + 异步导入**（每片 ≤ 64 MiB，绕开 `main.py` 默认 100 MiB 请求体上限与前置反代限制，自动配对同名 `.txt`）。同时保留**一键导出标准数据集 ZIP（图片与同名 `.txt` 同目录 + Fizgig/Kohya 通用 `dataset.toml`）**与导入外部 LoRA 的互操作能力。 |
 | **批量打标策略** | 以 **Colab 自部署算力为主**：WD14 v3 默认跑在低价 **Colab CPU**，JoyCaption / Qwen-VL 默认跑在 **Colab T4**（常驻 `llama-server` 批量连续推理）；保留免 GPU 通道作为备选。采用**可重放待确认结果日志 + 条目版本乐观锁**防漏标与并发编辑冲突。 |
-| **GPU 实例与四池隔离** | 原有 `native`、`reverse`、`cpu_transfer` 保持不变，新增独立 **`training`** 池：<br>1. **炼丹与原生 Fizgig（`training`）**：承载 `lora_train` 与 `fizgig_native`，严格独占，绝不与 ComfyUI 混跑，绝不被 `reverse` 借用；<br>2. **批量打标（`dataset_caption`）**：归入 `reverse` 体系，采用**显式二选一确认**——新建独立低价实例（CPU / T4，跑完即毁）或借用当前空闲的 `native` 原生实例（复用 `reverse_borrow.py` 互斥围栏），绝不复用 `training` 实例。 |
-| **止损、交互空闲回收与凭据机制** | 1. 硬优先级不变：**`余额底线强制熔断 / 绝对硬时限 > 优雅存盘与上传窗口（固定超时封顶） > 正常训练 / 交互会话`**；<br>2. Headless 与原生模式均采用 `.pause_requested` 触发安全存盘（配方通过控制单 epoch 步数保证早停在上传窗口内完成）；原生交互模式额外叠加 **双信号空闲自动回收**（无活跃训练子进程 且 反代空闲超 `idle_retention_minutes` 即同步后毁机）；<br>3. 绝不向 Colab 下发 Refresh Token，多小时产物与状态同步全部经由控制面代签的 **Google Drive Resumable Upload Session URL** 完成；<br>4. 首版**关闭** Drive 可执行 `venv` 归档缓存，规避 Colab 镜像 ABI 漂移与校验风险。 |
-| **产物入库、修丹与清理边界** | 无论 Headless 炼丹产出还是原生 Fizgig / Repair Studio 导出产物，均统一归集至 `train_runs` / `train_checkpoints`：支持**「仅复制（绝不 move）并核验目标 → 幂等提交模型库 `ready` → 独立且默认不勾选的显式清理」**，并支持从任意检查点或已入库 LoRA **一键送入原生 Fizgig Repair Studio 二次精修**。 |
+| **GPU 实例、四池隔离与显式选号** | 原有 `native`、`reverse`、`cpu_transfer` 保持不变，新增独立 **`training`** 池：<br>1. **炼丹与原生 Fizgig（`training`）**：同用户**单实例槽位**（最多 1 台活跃 VM，同时仅允许 1 个活跃 `lora_train` 或 1 个 `fizgig_native` 活跃负载），支持像原生 ComfyUI 一样**显式指定 Colab 计算账号**，严格独占，绝不与 ComfyUI 混跑，绝不被 `reverse` 借用；<br>2. **批量打标（`dataset_caption`）**：归入 `reverse` 体系，采用**显式二选一确认**——新建独立低价实例（CPU / T4，跑完即毁）或借用当前空闲的 `native` 原生实例（复用 `reverse_borrow.py` 互斥围栏），绝不复用 `training` 实例。 |
+| **生命周期、续期、保活与止损机制** | 1. **任务驱动 + 灵活保留 + 实例中心统一续期**：活跃训练期绝不按空闲计时回收；轻炼丹默认「跑完即毁（`save`，0 分钟）」，但支持发单时或运行中随时改为「完成后保留 N 分钟（`retain`，如 15/30/60 分钟）」以便热切原生 Fizgig；安全兜底硬时限与空闲倒计时均无缝接入既有 **「监控 → 实例中心」统一续期（`PATCH /api/gpu/instances/{id}/retention`，含 `extend_hard_deadline`）**；<br>2. **接入既有成熟保活体系**：为 `POOL_TRAINING` 启用控制面 **L0 活跃态 TFE `keep-alive`** 与同机 **L1/L2 守护看门狗**，仅不启用自动无人 L3 跨机换卡（防止失控烧卡，意外抢占后按已核验状态转 `interrupted_resumable`）；<br>3. **四级止损硬优先级不变**：**`余额底线强制熔断 / 绝对硬时限 > 优雅存盘与上传窗口（固定超时封顶） > 正常训练 / 交互会话`**；原生交互态无训练子进程且代理空闲超阈值自动同步毁机；<br>4. 绝不向 Colab 下发 Refresh Token，全部经控制面代签 **Google Drive Resumable Upload Session URL** 完成；首版关闭 Drive 可执行 `venv` 缓存。 |
+| **产物入库、存储治理与清理边界** | 无论 Headless 炼丹产出还是原生 Fizgig / Repair Studio 导出产物，均统一归集至 `train_runs` / `train_checkpoints`：支持**「仅复制（绝不 move）并核验目标 → 幂等提交模型库 `model_type="loras"` `ready` → 独立且默认不勾选的显式清理」**；同时必须联动 `0016` Drive 存储治理将 `datasets/` 与 `training-runs/` 纳入独立分类与 `protected_roots`，防止被当作 `studio_other` 残留误删。 |
+| **前端入口与 CLI/MCP 范围** | 1. **前端独立一级 Tab + 默认隐藏开关**：桌面与移动端均设独立一级 Tab **`炼丹`**，因属进阶功能**默认关闭**，在「设置 → 常规」打开后显示入口（**该开关仅控制前端入口可见性，不在后端做能力限制**）；<br>2. **首版不接入 CLI / MCP**：v1（P1–P3）仅覆盖 Web 与 HTTP API，暂不接入 `ccs` CLI（`packages/studio-client`）与 MCP（`api/app/mcp_server.py`），待功能完善后再评估。 |
 
 ---
 
@@ -51,7 +52,7 @@ flowchart TB
         Borrow["reverse_borrow.py\n复用原生ComfyUI互斥围栏"]
         Sched["scheduler.py + cu_guard.py + watchdog\n四池调度 / 上传会话签发 / 双态空闲回收 / 止损仲裁"]
         ModLib["model_library.py\n仅复制核验归档入库 (loras)"]
-        DB[("SQLite / Postgres\n0017: train_datasets / train_dataset_items / train_caption_runs\n0018: train_runs / train_checkpoints / fizgig_sessions")]
+        DB[("SQLite / Postgres\n0017: train_datasets / items / imports / caption_runs\n0018: train_runs / checkpoints / fizgig_sessions")]
     end
 
     subgraph Drive["Google Drive (drive.file 长期存储)"]
@@ -62,7 +63,7 @@ flowchart TB
 
     subgraph Colab["Google Colab 远端执行层"]
         CapVM["批量打标运行时 (POOL_REVERSE 或借用 POOL_NATIVE)\ncaption_batch_worker.py\nCPU WD14 / T4 llama-server + 待确认结果日志"]
-        TrainVM["独立炼丹运行时 (POOL_TRAINING)\ntrain_worker.py (独立 venv, 锁定 Fizgig SHA)\n模式A: Headless CLI (families.cache/train)\n模式B: fizgig.py --web 127.0.0.1:8081 + Output Sync Sidecar"]
+        TrainVM["单实例槽位炼丹运行时 (POOL_TRAINING, 进程互斥热复用)\ntrain_worker.py (独立 venv, 锁定 Fizgig SHA, L1/L2看门狗)\n模式A: Headless CLI (families.cache/train)\n模式B: fizgig.py --web 127.0.0.1:8081 + Output Sync Sidecar"]
     end
 
     Gallery --> DSUI
@@ -108,7 +109,7 @@ VALID_POOLS = frozenset({POOL_NATIVE, POOL_REVERSE, POOL_CPU_TRANSFER, POOL_TRAI
 | **`native`** | `native_comfy` | T4 / L4 / A100 | 空闲时可被单图反推与 `dataset_caption` 临时借用（受 `reverse_borrow.fence` 保护） | 长驻空闲超时回收 + L0/L1/L2/L3 |
 | **`reverse`** | `image_reverse`、`dataset_caption` | CPU (WD14) / T4 (VLM) | 同池内短保留实例可被后续反推/打标复用 | 默认批量打标跑完即毁（`idle_retention_minutes=0`），可选短保留 5–15 分钟；不触发 L3 |
 | **`cpu_transfer`** | `model_transfer` | CPU | 不可复用/借用 | 传输完即毁；不触发 L3 |
-| **`training`** | `lora_train`（轻炼丹 Headless）<br>`fizgig_native`（原生 Fizgig 交互） | T4 / L4 / A100 / H100 | **严格独占，绝不被任何其他池复用或借用**；同一用户最多同时活跃 1 个 `fizgig_native` 会话（可按配置调整） | 开启 L0 活跃态 TFE 保活；<br>• `lora_train`：完成后/早停后/熔断后**立即销毁**；<br>• `fizgig_native`：采用**双信号空闲超时回收**（无活跃训练子进程且代理空闲超阈值自动同步并销毁）+ 20 分钟失联自保；<br>• **均不自动触发 L3 换机**（由用户显式一键续训，防止失控烧卡） |
+| **`training`** | `lora_train`（轻炼丹 Headless）<br>`fizgig_native`（原生 Fizgig 交互） | T4 / L4 / A100 / H100 | **对外严格独占，绝不被任何其他池复用或借用**；<br>**池内采用单实例槽位 + 进程互斥热复用**：同用户最多 1 台活跃 VM（同时最多 1 个 `lora_train`），轻炼丹与原生 Fizgig 共用 `/content/ai-studio/fizgig/` venv 与本地 SSD 底模/数据集，按需热切换但严禁同时运行两路显存负载 | **任务驱动活跃期 + 灵活保留 + 实例中心统一续期 + L0/L1/L2 保活**：<br>• 活跃训练期间（`lora_train` 或 `fizgig_native` `training_active=true`）不计空闲，接入控制面 L0 TFE `keep-alive` 与同机 L1/L2 守护看门狗；<br>• `lora_train` 默认跑完即毁（`save`），可设完成后保留 N 分钟（`retain`）转入 `retained_idle` 供 5 秒热切原生 Fizgig；<br>• `fizgig_native` 无训练且代理空闲超阈值自动同步毁机（叠加 20 分钟失联自保）；<br>• 运行中与空闲态均支持经「监控 → 实例中心」统一修改保留策略与延长硬时限（`extend_hard_deadline`）；<br>• **不自动触发 L3 跨机换卡**（意外抢占按已核验 state 转 `interrupted_resumable` 由用户显式一键续训） |
 
 ### 2.3 核心系统不变量
 
@@ -122,8 +123,8 @@ VALID_POOLS = frozenset({POOL_NATIVE, POOL_REVERSE, POOL_CPU_TRANSFER, POOL_TRAI
 6. **止损优先级绝对权威**：任何情况下遵循 **`余额底线强制熔断 / 绝对硬时限 > 优雅存盘与上传窗口 > 正常训练 / 交互会话`**；优雅上传超期必须立刻回收 VM 止损，绝不因 Drive 故障或长 epoch 无限拖住实例空烧 CU。
 7. **无长效凭据外泄**：绝不向 Colab VM 传递 Google OAuth Refresh Token；多小时产物与状态同步（包括原生 Fizgig Output Sync Sidecar）全部经由控制面按需签发的 **Google Drive Resumable Upload Session URL** 完成，下载短令牌由控制面按需刷新。
 8. **续训输入不可变与状态代际提交**：`lora_train` 提交时冻结不可变 `manifest.json`，被引用原图受软删保护；训练状态按代际目录 `state/epoch-<N>/`（或 `state/step-<N>/`）上传并核验完整后才切换活跃指针，绝不就地覆写上一代有效状态。
-9. **入库与清理严格解耦**：挑丹或 Repair Studio 成品入库强制先**仅复制**至 `models/by-sha256/` 并核验后幂等提交 `ready`；清理中间产物为独立且默认不勾选的显式动作，且拒绝清理活跃训练/会话或被续训引用的产物。
-10. **分期平滑升级与离线可测**：阶段 1（`0017`）与阶段 2（`0018`）使用独立 Alembic revision；在 `GPU_REAL_ENABLED=0` 离线 Mock 模式下，全部核心路径（含故障注入、反代鉴权与双态空闲回收）均可零真 GPU 自动化验证。
+9. **入库、存储治理与清理严格解耦**：挑丹或 Repair Studio 成品入库强制先**仅复制**至 `models/by-sha256/` 并核验后幂等提交 `model_type="loras"` `ready`；清理中间产物为独立且默认不勾选的显式动作，且拒绝清理活跃训练/会话或被续训引用的产物；同时 `datasets/` 与 `training-runs/` 必须纳入 `0016` Drive 存储治理的独立分类与 `protected_roots`，严禁被 `studio_other_cleanup` 误删，活跃/可续训底模同步纳入模型引用保护。
+10. **分期平滑升级、启动对账与离线可测**：阶段 1（`0017`）与阶段 2（`0018`）使用独立 Alembic revision 并为写接口落库数据库级 `idempotency_key` 唯一索引；API/Worker 启动时自动执行炼丹残留目录、僵尸导入与在途会话对账；在 `GPU_REAL_ENABLED=0` 离线 Mock 模式下，全部核心路径（含故障注入、反代鉴权、单实例热复用与续期/回收）均可零真 GPU 自动化验证。
 
 ---
 
@@ -134,6 +135,8 @@ VALID_POOLS = frozenset({POOL_NATIVE, POOL_REVERSE, POOL_CPU_TRANSFER, POOL_TRAI
 沿用 [db.py](../../api/app/db.py) 的 `CommonMixin`（`id`, `owner_id`, `state`, `version`, `data` JSON, `created_at`, `updated_at`，全部按 `owner_id` 隔离），紧接 `0016_drive_storage_governance.py` 拆分为两次独立 Alembic 迁移：
 
 #### 阶段 1 迁移：`migrations/versions/0017_lora_datasets.py`
+
+> **数据库级幂等与一致性约定**：参考 [db.py](../../api/app/db.py#L82-L96) 的 `LlmGenerationRow`，凡要求 `Idempotency-Key` 的主任务表（`train_dataset_imports`、`train_caption_runs`、`train_runs`、`fizgig_sessions`）均增设 `idempotency_key: Mapped[str | None] = mapped_column(String(200), nullable=True)` 及局部唯一索引 `(owner_id, idempotency_key) WHERE idempotency_key IS NOT NULL`；`train_datasets` 的汇总计数（`image_count` / `included_count` / `captioned_count` / `total_bytes`）与条目变更在同一数据库事务内原子更新，并支持按需对账重算防漂移。
 
 1. **`train_datasets`（炼丹数据集）**
    - `id`：`str(64)`（`tds_<uuid>`），`owner_id`（索引），`state`：`"ready"` / `"importing"` / `"deleting"`
@@ -159,19 +162,24 @@ VALID_POOLS = frozenset({POOL_NATIVE, POOL_REVERSE, POOL_CPU_TRANSFER, POOL_TRAI
 
 2. **`train_dataset_items`（数据集图片与标注条目）**
    - `id`：`str(64)`（`tdi_<uuid>`），`owner_id`（索引），`dataset_id`（索引），`sha256`（复合索引 `(owner_id, dataset_id, sha256)`）
-   - `version`：`int`（**每次标注或状态变更自增，用于批量打标落库的乐观锁冲突保护**）
+   - `version`：`int`（**每次单图编辑、批量标签精修或状态变更均自增，用于批量打标落库的乐观锁冲突保护**）
    - `state`：`"ready"` / `"pending_upload"` / `"soft_deleted"` / `"deleted"`（被活跃或可续训 `manifest.json` 引用的条目删除时置 `soft_deleted` 并保留 Drive 原图直至引用解除）
    - `data`（JSON）：包含 `filename`、`mime`、`width`、`height`、`size_bytes`、`drive_file_id`、`source_kind`、`source_account_id`、`source_asset_id`、`included`、`caption`、`caption_source`、`caption_updated_at`、`wd14_tags`、`vlm_caption`、`quality_warnings`。
 
-3. **`train_caption_runs`（批量打标批次进度与确认游标）**
-   - `id`：`str(64)`（`tcap_<uuid>`），`owner_id`（索引），`dataset_id`（索引），`job_id`（索引，关联 `gpu_jobs.id`）
+3. **`train_dataset_imports`（大 ZIP 分片上传与异步导入作业）**
+   - `id`：`str(64)`（`tdimp_<uuid>`），`owner_id`（索引），`dataset_id`（索引），`idempotency_key`（局部唯一索引）
+   - `state`：`"uploading_chunks"` / `"queued"` / `"processing"` / `"completed"` / `"failed"` / `"cancelled"`
+   - `data`（JSON）：包含 `source_kind`（`"zip_chunked" | "gallery_batch"`）、`total_bytes`、`chunk_size_bytes`、`received_chunks`、`processed_count`、`imported_count`、`deduped_count`、`skipped_count`、`error_message`。
+
+4. **`train_caption_runs`（批量打标批次进度与确认游标）**
+   - `id`：`str(64)`（`tcap_<uuid>`），`owner_id`（索引），`dataset_id`（索引），`job_id`（索引，关联 `gpu_jobs.id`），`idempotency_key`（局部唯一索引）
    - `state`：`"queued"` / `"running"` / `"completed"` / `"partial_interrupted"` / `"cancelled"` / `"failed"`
-   - `data`（JSON）：包含 `execution_id`、`engine`、`overwrite_mode`、`target_items`（`[{item_id, expected_version}]`）、`acked_seq`、`completed_item_ids`、`conflict_items`、`failed_items`。
+   - `data`（JSON）：包含 `execution_id`、`engine`、`overwrite_mode`、`target_items`（`[{item_id, expected_version}]`）、`acked_seq`、`completed_item_ids`、`conflict_items`、`failed_items`、`tail_log`。
 
 #### 阶段 2 迁移：`migrations/versions/0018_lora_training_runs.py`
 
-4. **`train_runs`（LoRA 训练与产物归集记录，统一覆盖轻炼丹与原生 Fizgig 产物）**
-   - `id`：`str(64)`（`trn_<uuid>`），`owner_id`（索引），`dataset_id`（索引，可为空——如纯 Repair Studio 修丹会话），`job_id`（索引，关联 `gpu_jobs.id`），`parent_run_id`（`str(64) | None`，续训或二次修丹来源）
+5. **`train_runs`（LoRA 训练与产物归集记录，统一覆盖轻炼丹与原生 Fizgig 产物）**
+   - `id`：`str(64)`（`trn_<uuid>`），`owner_id`（索引），`dataset_id`（索引，可为空——如纯 Repair Studio 修丹会话），`job_id`（索引，关联 `gpu_jobs.id`），`parent_run_id`（`str(64) | None`，续训或二次修丹来源），`idempotency_key`（局部唯一索引）
    - `state`：`"queued"` / `"running"` / `"stopping"` / `"completed"` / `"stopped_early"` / `"interrupted_resumable"` / `"failed"` / `"cancelled"`
    - `data`（JSON）：
      ```json
@@ -185,9 +193,9 @@ VALID_POOLS = frozenset({POOL_NATIVE, POOL_REVERSE, POOL_CPU_TRANSFER, POOL_TRAI
        "backend_commit": "<pinned-40-char-sha>",
        "trigger_word": "artist_alpha_watercolor",
        "base_models": {
-         "dit": {"model_id": "ml_xxx", "filename": "anima-base-v1.0.safetensors", "sha256": "...", "source_mode": "library"},
-         "text_encoder": {"model_id": "ml_yyy", "filename": "qwen_3_06b_base.safetensors", "sha256": "...", "source_mode": "library"},
-         "vae": {"model_id": "ml_zzz", "filename": "qwen_image_vae.safetensors", "sha256": "...", "source_mode": "library"}
+         "dit": {"model_id": "ml_xxx", "filename": "anima-base-v1.0.safetensors", "sha256": "...", "source_mode": "external_first"},
+         "text_encoder": {"model_id": "ml_yyy", "filename": "qwen_3_06b_base.safetensors", "sha256": "...", "source_mode": "external_first"},
+         "vae": {"model_id": "ml_zzz", "filename": "qwen_image_vae.safetensors", "sha256": "...", "source_mode": "external_first"}
        },
        "manifest": {
          "drive_file_id": "<manifest_json_drive_file_id>",
@@ -212,9 +220,11 @@ VALID_POOLS = frozenset({POOL_NATIVE, POOL_REVERSE, POOL_CPU_TRANSFER, POOL_TRAI
          "enable_dop": true,
          "block_swap": "auto",
          "save_state": true,
+         "post_completion_retention": {"mode": "save", "idle_minutes": 0},
          "max_cu_budget": 15.0,
-         "max_runtime_minutes": 180
+         "max_runtime_minutes": 360
        },
+       "account_id": "acct_colab_xxx",
        "requested_spec": {"variant": "VARIANT_GPU", "accelerator": "T4", "shape": "SHAPE_STANDARD"},
        "drive_run_folder_id": "<google_drive_folder_id>",
        "stop_control": {
@@ -237,6 +247,7 @@ VALID_POOLS = frozenset({POOL_NATIVE, POOL_REVERSE, POOL_CPU_TRANSFER, POOL_TRAI
          "vram_used_gb": 11.8
        },
        "loss_history": [{"step": 50, "loss": 0.28}, {"step": 100, "loss": 0.21}],
+       "tail_log": ["[epoch 8/16] step=688 loss=0.142 lr=4.2e-5"],
        "verified_states": [
          {"epoch": 4, "step": 344, "drive_folder_id": "<fid_e4>", "files_sha256": "...", "verified_at": "..."},
          {"epoch": 8, "step": 688, "drive_folder_id": "<fid_e8>", "files_sha256": "...", "verified_at": "..."}
@@ -247,25 +258,28 @@ VALID_POOLS = frozenset({POOL_NATIVE, POOL_REVERSE, POOL_CPU_TRANSFER, POOL_TRAI
        "cu_spent": 1.85
      }
      ```
+   - **JSON 膨胀约束**：`loss_history` 最多保留 **1000 个降采样点**（超出后按均匀步长合并），`tail_log` 仅保留脱敏后的最后 **200 行**（单行 ≤ 512 字节，剔除所有查询串/令牌）。
 
-5. **`train_checkpoints`（训练检查点、Repair Studio 精修成品与验证样图索引）**
-   - `id`：`str(64)`（`tck_<uuid>`），`owner_id`（索引），`run_id`（索引），`step`（索引）
-   - `state`：`"uploading"` / `"ready"` / `"promoted"` / `"cleaned"`
-   - `data`（JSON）：含 `artifact_origin`（`"headless_train" | "native_train" | "repair_studio" | "native_export"`）、`epoch`、`filename`、`drive_file_id`、`size_bytes`、`sha256`、`samples`（`prompt_index`、`prompt`、`seed`、`drive_file_id`、`thumb_relpath`）、`heatmap_thumbs`（可选：热力图缩略图索引）、`promoted_model_id`、`promote_idempotency_key`、`cleaned_at`。
+6. **`train_checkpoints`（训练检查点、Repair Studio 精修成品与验证样图索引）**
+   - `id`：`str(64)`（`tck_<uuid>`），`owner_id`（索引），`run_id`（索引），`step`（**`int | None`，`nullable=True`，索引**——允许 Repair Studio 导出产物无训练步数）
+   - `state`：`"uploading"` / `"ready"` / `"promoted"` / `"upload_aborted"` / `"cleaned"`
+   - `data`（JSON）：含 `artifact_origin`（`"headless_train" | "native_train" | "repair_studio" | "native_export"`）、`lora_name`（原生会话产出多个不同名 LoRA 时用于分组展示）、`epoch`、`filename`、`drive_file_id`、`size_bytes`、`sha256`、`samples`（`prompt_index`、`prompt`、`seed`、`drive_file_id`、`thumb_relpath`）、`heatmap_thumbs`（可选：热力图缩略图索引）、`promoted_model_id`、`promote_idempotency_key`、`cleaned_at`。
 
-6. **`fizgig_sessions`（原生 Fizgig 交互工作台会话）**
-   - `id`：`str(64)`（`fzs_<uuid>`），`owner_id`（索引），`run_id`（索引，关联归集产物用的 `train_runs.id`），`job_id`（索引），`instance_id`（索引），`lease_id`（索引）
-   - `state`：`"starting"` / `"preparing"` / `"ready"` / `"training"` / `"draining"` / `"closed"` / `"failed"`
+7. **`fizgig_sessions`（原生 Fizgig 交互工作台会话）**
+   - `id`：`str(64)`（`fzs_<uuid>`），`owner_id`（索引），`run_id`（索引，关联归集产物用的 `train_runs.id`），`job_id`（索引），`instance_id`（索引），`lease_id`（索引），`idempotency_key`（局部唯一索引）
+   - `state`：`"starting"` / `"preparing"` / `"ready"` / `"training"` / `"suspended_for_headless"` / `"draining"` / `"closed"` / `"failed"`
    - `data`（JSON）：
      ```json
      {
+       "account_id": "acct_colab_xxx",
+       "reused_from_instance_id": null,
        "arch_list": ["anima"],
        "mounted_dataset_ids": ["tds_xxx"],
        "mounted_base_models": {"anima": {"dit": "ml_xxx", "text_encoder": "ml_yyy", "vae": "ml_zzz"}},
        "mounted_loras": [{"source_kind": "checkpoint", "id": "tck_xxx", "filename": "artist_alpha-e08.safetensors"}],
        "requested_spec": {"variant": "VARIANT_GPU", "accelerator": "L4", "shape": "SHAPE_STANDARD"},
-       "idle_retention_minutes": 15,
-       "max_runtime_minutes": 240,
+       "sync_state_enabled": false,
+       "max_runtime_minutes": 360,
        "max_cu_budget": 20.0,
        "remote_port": 8081,
        "webui_auth_mode": "gateway_session",
@@ -277,14 +291,15 @@ VALID_POOLS = frozenset({POOL_NATIVE, POOL_REVERSE, POOL_CPU_TRANSFER, POOL_TRAI
        "close_reason": null
      }
      ```
+   - **单一事实源**：原生 Fizgig 会话的空闲保留时长与硬时限统一以关联 `gpu_instances` 记录（`retention_mode` / `retain_idle_minutes` / `hard_deadline_at`）为唯一权威源，在「监控 → 实例中心」与炼丹顶部状态条共享同一套续期接口。
 
-7. **与既有 `gpu_jobs` 的协同**
+8. **与既有 `gpu_jobs` 的协同**
    - 新增三个 `job_kind`：`dataset_caption`（`workflow_key = "tool/dataset-caption"`）、`lora_train`（`workflow_key = "tool/lora-train"`）与 `fizgig_native`（`workflow_key = "tool/fizgig-native"`）；
    - 严禁使用 `system/` 前缀，确保在 [JobsPage.tsx](../../web/src/pages/JobsPage.tsx) 正常展示并完整纳入 CU 账本。
 
 ---
 
-### 3.2 Google Drive 存储布局
+### 3.2 Google Drive 存储布局与 `0016` 存储治理联动
 
 绑定统一模型库使用的长期存储 Drive 账号（`model_library.storage_settings().account_id`，仅需既有 `drive.file` 权限），在 `AI-Studio/<owner>/` 下新增 2 个隔离顶层目录（**首版不建 `training-env-cache/`**）：
 
@@ -295,7 +310,7 @@ AI-Studio/<owner>/
   datasets/                            # 新增：炼丹数据集原图存储
     <dataset_id>/
       images/<item_id>.<ext>           # 不可变原图文件
-      meta.json                        # 轻量灾备元数据快照
+      meta.json                        # 轻量灾备元数据快照（批量导入/关键修改后节流刷新，防高频写 Drive 限流）
   training-runs/                       # 新增：轻炼丹与原生 Fizgig 运行产物（统一归集）
     <run_id>/
       manifest.json                    # 提交/挂载时冻结的输入清单（图片/哈希/caption/底模/Fizgig commit）
@@ -308,12 +323,18 @@ AI-Studio/<owner>/
         epoch-000008/                  # 切换成功后再异步清理更老代际
 ```
 
-### 3.3 VPS 本地轻量存储与存储治理扩展
+#### 与 Drive 存储治理（`0016`）与存储账号锁定的必选联动（阶段 1 即落地）
+1. **防止 `studio_other_cleanup` 误删**：在 [drive_usage.py](../../api/app/gpu/drive_usage.py#L30-L39) 与 `_classify_path`（`L149-L166`）中新增 `train_datasets`（`datasets/`）与 `train_runs`（`training-runs/`）两个独立存储分类；同步在 [drive_storage_governance.py](../../api/app/gpu/drive_storage_governance.py#L1279-L1287) 将 `protected_roots` 扩展为 `{"models", "native-comfy", "datasets", "training-runs"}`，确保 `datasets/` 与 `training-runs/` 永远不会落入“其他 Studio 残留”被绕过引用保护清空（由炼丹工作台专属清理接口治理）。
+2. **底模引用保护**：`drive_storage_governance.py` 的模型引用分析补充扫描活跃或可续训 `train_runs` 与活跃 `fizgig_sessions` 所引用的 `base_models`，避免非蒸馏训练底模因未出现在 ComfyUI 工作流中被误判为未引用模型。
+3. **存储账号切换锁定**：对齐 [model_library.py](../../api/app/gpu/model_library.py#L115)，当用户已存在未删除的 `train_datasets` 或活跃/可续训 `train_runs` 时，禁止直接切换统一模型库 Drive 存储账号；读取数据集与训练产物时始终按记录自身的 `drive_account_id` 访问。
+
+### 3.3 VPS 本地轻量存储、存储治理与启动对账
 
 - `data_dir/dataset-thumbs/<owner_hash>/<dataset_id>/<item_id>.webp`（400px 去 EXIF 缩略图）
 - `data_dir/train-sample-thumbs/<owner_hash>/<run_id>/e<epoch>_p<idx>.webp`（512px 去 EXIF 验证样图与热力图预览）
-- `data_dir/train-import-tmp/`（ZIP 导入流式解压临时目录，单请求结束后 `finally` 立即物理删除，纳入 `temp_and_orphans` 兜底清理）
+- `data_dir/train-import-tmp/<import_id>/`（大 ZIP 分片拼接与流式解压临时目录，单导入作业结束后 `finally` 立即物理删除，纳入 `temp_and_orphans` 兜底清理）
 - 在 [local_storage.py](../../api/app/local_storage.py#L49-L58) 的 `_CLEANUP_ACTIONS` 新增 `train_sample_thumbs`，严格执行「先删盘、后写库」与 `Cache-Control: private, no-store`。
+- **VPS 启动对账（Startup Reconciliation）**：参照 [main.py](../../api/app/main.py#L90-L105) 的 `sweep_stages` / `reconcile_drive_governance_on_startup`，API/Worker 启动时执行 `reconcile_training_on_startup(store)`：① 清理 `train-import-tmp/` 下无活跃作业的孤儿目录并将重启中断的 `train_dataset_imports` 标 `failed`；② 对重启前停留在 `uploading` 且对应 `run` 已终态的 `train_checkpoints` 标记 `upload_aborted`；③ 触发在途 `stop_control` 重投检查与失联 `fizgig_sessions` 状态收敛。
 
 ---
 
@@ -327,15 +348,21 @@ AI-Studio/<owner>/
      - **同 Drive 账号**：走服务端 Drive API `files.copy` 零流量复制；
      - **跨 Drive 账号**：预检显式标注 `cross_account_count` 与预计传输体积。当 `LORA_DATASET_ALLOW_CROSS_ACCOUNT_IMPORT=1`（默认开启）时，由控制面按 **16 MiB 分块流式转发**（从源账号下载流直接写入目标账号 Drive Resumable Upload，**零 VPS 落盘**，受单次数量上限 `100` 与并发锁保护）；当该开关设为 `0` 时，预检明确拒绝跨账号条目并提示原因。
    - 支持勾选「继承 PNG 元数据中的正向提示词作为初始标注草稿」。
-2. **本地多图上传**：
-   - 单图上限 `32 MiB`，硬像素上限 `64 MP`（Pillow 魔数与尺寸校验），流式计算 SHA-256 集内查重 → 直传 Drive → 落盘 400px WebP 缩略图 → 立即丢弃原图缓冲。
-3. **本地 ZIP 批量导入**：
-   - 防 Zip Bomb 护栏：单 ZIP 上限默认 `2 GiB`、最大条目数 `2000`、最大解压总字节 `4 GiB`、异常压缩比拒绝、严格拒绝绝对路径 / `../` / 符号链接、忽略 `__MACOSX` 与隐藏文件；
-   - 仅放行 `.png/.jpg/.jpeg/.webp` 与同目录同主文件名 `.txt`（UTF-8，上限 `16 KiB`）自动配对为初始 `caption`，集内同 SHA-256 自动去重。
+2. **本地多图上传与图片标准化契约**：
+   - 单图上限 `32 MiB`，硬像素上限 `64 MP`（Pillow 魔数与尺寸校验，**显式拒绝动图 WebP/GIF**）；
+   - **标准化预处理**：生成缩略图与读取尺寸前强制执行 `ImageOps.exif_transpose()` 矫正 EXIF 旋转方向；若输入为带透明通道的 RGBA/LA/P PNG，记录 `has_alpha=true` 并在预览/训练读取时按数据集可配底色（默认白底 `#FFFFFF`，可选黑底）合成 RGB；
+   - 流式计算 SHA-256 集内查重 → 直传 Drive → 落盘 400px WebP 缩略图 → 立即丢弃原图缓冲。
+3. **本地 ZIP 分片上传 + 异步安全导入（绕开 `100 MiB` 请求体与反代超时限制）**：
+   - 鉴于 [main.py:160-170](../../api/app/main.py#L160-L170) 的 `security_context` 默认强制校验 `Content-Length <= settings.max_upload_bytes`（`100 MiB`）且 Cloudflare/Nginx 等前置反代通常限制单请求体 `≤ 100 MiB` 与读写超时，大 ZIP 不采用单体 2 GiB 同步请求，而是采用 **三步分片异步导入**：
+     1. `POST /api/gpu/train/datasets/{id}/import/zip/init`（幂等创建 `train_dataset_imports` 记录，校验总包体积 ≤ `LORA_DATASET_MAX_ZIP_MB` 默认 `2048 MiB` 与临时盘空间）；
+     2. `PUT /api/gpu/train/datasets/{id}/import/zip/{import_id}/chunks/{chunk_idx}`（每片默认 ≤ `LORA_DATASET_UPLOAD_CHUNK_MB = 64 MiB`，可断片重试，零内存堆积直写 `train-import-tmp/<import_id>/archive.zip`）；
+     3. `POST /api/gpu/train/datasets/{id}/import/zip/{import_id}/complete` 触发后台异步导入任务（校验总大小与分片完整后流式解压上传 Drive，前端轮询 `GET .../imports/{import_id}` 看进度或取消，结束后 `finally` 物理删除临时目录）。
+   - 防 Zip Bomb 护栏：最大条目数 `2000`、最大解压总字节 `4 GiB`、异常压缩比拒绝、严格拒绝绝对路径 / `../` / 符号链接、忽略 `__MACOSX` 与隐藏文件；仅放行静态 `.png/.jpg/.jpeg/.webp` 与同目录同主文件名 `.txt`（UTF-8，上限 `16 KiB`）自动配对为初始 `caption`，集内同 SHA-256 自动去重。
 
-### 4.2 标签精修工具条与标准 ZIP 导出契约
+### 4.2 标签精修工具条、并发锁与标准 ZIP 导出契约
 
-- **触发词与词频治理**：支持 `trigger_word` + `keep_tokens` 一键幂等前置；统计全集英文逗号分隔 tag 词频 TOP 列表，支持一键全集移除指定高频特征词（炼角色去偏利器）；支持批量查找替换、追加前后缀、单图 `included` 开关与分辨率/长宽比体检。
+- **触发词与词频治理**：支持 `trigger_word` + `keep_tokens` 一键幂等前置；统计全集英文逗号分隔 tag 词频 TOP 列表，支持一键全集移除指定高频特征词（炼角色去偏利器）；支持批量查找替换、追加前后缀、单图 `included` 开关与分辨率/长宽比体检；**`batch-caption-edit` 批处理必须对每条实际发生改动的条目原子递增 `version`**，确保与在途 `dataset_caption` 批量打标并发时自动进入 `conflict_items` 而不静默覆盖。
+- **`anima-dual` 双模态标注拼接契约**：使用 `anima-dual` 串联打标时，统一产出规范格式：`<trigger_word>, <wd14_tags_comma_separated>. <vlm_natural_language>`（若 `trigger_word` 为空则省略前置；`keep_tokens` 默认覆盖前置触发词及前 N 个核心标签），同时保留原始 `wd14_tags` 与 `vlm_caption` 字段供二次重排与词频统计解析。
 - **标准 ZIP 导出布局与临时盘预算（`POST /api/gpu/train/datasets/{id}/export-zip`）**：
   - **目录结构严格兼容 Fizgig 与 Kohya 生态**：图片与同名 `.txt` **位于同一目录**，根目录提供可直接被 `fizgig.families.cache / train` 读取的标准 `dataset.toml`（`[general]` + `[[datasets]]`）：
     ```text
@@ -402,17 +429,22 @@ AI-Studio/<owner>/
 
 ### 5.2 阶段 2 编码前强制双形态 PoC 门禁
 
-在正式编写阶段 2 代码前，必须在真实 Colab（T4 与 L4）上用锁定 commit 的 `shootthesound/Fizgig` 跑通一次双形态短跑 PoC，实测并冻结以下 6 项定案：
+在正式编写阶段 2 代码前，必须在真实 Colab（T4 与 L4）上用锁定 commit 的 `shootthesound/Fizgig` 跑通一次双形态短跑 PoC，实测并冻结以下 7 项定案：
 1. **锁版本与冷启动耗时**：确定 `shootthesound/Fizgig` 40 位 commit SHA 与 `uv` 依赖锁文件，实测 Colab 全新实例装环境耗时（验证是否需要裁剪桌面端 `pywebview`/GTK 等无用依赖）；
 2. **Headless CLI Anima 闭环**：实测 `python -m fizgig.families.cache --family anima` + `train --family anima` 的有限 Loss 收敛、定时采样图生成、`.safetensors` 落盘，以及在原生 ComfyUI `anima-base-t2i` 工作流中肉眼确认 LoRA 生效；
 3. **早停与续训实测**：实测写入 `.pause_requested` 后从触发到当前 epoch 结束写盘退出所需耗时（据此定案轻炼丹配方每 epoch 的步数上限，确保不超优雅上传窗口），并实测 `--resume <state_dir>` 续训的 epoch/step 续接与剩余进度准确性；
-4. **原生 WebUI 反代闭环**：实测 `fizgig.py --web --host 127.0.0.1 --port 8081` 通过 `native_ssh` 端口转发与独立 Host/端口反代打开，验证 `Host` 头与 `FIZGIG_PASSWORD` 鉴权机制，确认页面静态资源、实时日志流、Heatmaps 与 **Repair Studio** 预览/保存全功能正常；
+4. **原生 WebUI 反代与精确鉴权协议**：实测 `fizgig.py --web --host 127.0.0.1 --port 8081` 经 Native SSH 端口转发与独立 Host/端口反代打开，**明确 Fizgig WebUI 的精确鉴权形态（HTTP Basic / Header Token / 表单登录签 Cookie）并冻结 `fizgig_proxy` 免密注入方案**，确认页面静态资源、实时日志流、Heatmaps 与 **Repair Studio** 预览/保存全功能正常；
 5. **`prefs.json` 单文件模型库免下载注入**：验证预写入 `prefs.json` 指向本地 SSD 预热的 ComfyUI 单文件 `.safetensors` 后，原生 Fizgig WebUI 启动即识别模型就绪，无需重复从 HF 下载；
-6. **T4 / L4 显存定案**：实测 Anima 在 T4（16GB）与 L4（24GB）上 `auto` / 显式精度档位下的显存峰值与采样显存峰值。
+6. **同机双形态热切与显存回收**：验证同一台 Colab VM 上「Headless CLI 完成后原地拉起 `fizgig.py --web :8081`」及「空闲 `fizgig.py --web` 暂停释放显存 → 执行 Headless CLI → 恢复 WebUI」两种切换路径的显存释放干净度与 `prefs.json` 重载行为；
+7. **T4 / L4 显存定案**：实测 Anima 在 T4（16GB）与 L4（24GB）上 `auto` / 显式精度档位下的显存峰值与采样显存峰值。
 
-### 5.3 目标架构训练底模目录、显存护栏与能力矩阵
+### 5.3 目标架构训练底模目录、来源策略与能力矩阵
 
-对照 [native_presets.py](../../api/app/gpu/native_presets.py#L53-L160) 维护训练底模白名单 `TRAIN_BASE_MODEL_CATALOG`（严格区分训练用底模与蒸馏推理底模，全系复用单文件 `.safetensors`）：
+对照 [native_presets.py](../../api/app/gpu/native_presets.py#L53-L160) 维护训练底模白名单 `TRAIN_BASE_MODEL_CATALOG`（严格区分训练用非蒸馏底模与蒸馏推理底模，全系复用单文件 `.safetensors`）。
+
+- **与原生 ComfyUI 完全一致的底模获取与绑定策略**：
+  - 用户可将训练底模（含 Krea-2 RAW、MOSS-Image Base、`--speed_lora`）通过既有模型库入口**导入 Google Drive**，或**仅绑定远端外链（不占 Drive 配额）**；
+  - 远端 Colab 训练机预热底模时**默认采用 `external_first`（优先从外部链接 `range6` 并发直拉到本地 SSD，自动复用 `model_library.tokens()` 中已配置的 HF Token）**，若外链不可用且已入 Drive 则自动回退 Drive 下载，支持与原生 ComfyUI 相同的 `drive_first` / `external_first` 偏好设置。
 
 | 架构 (`family`) | 阶段 | 训练用 DiT 底模（推荐） | 配套 TE / VAE | 最低 / 推荐 GPU | 服务端强制能力约束（`capabilities`） |
 | :--- | :---: | :--- | :--- | :--- | :--- |
@@ -437,21 +469,28 @@ AI-Studio/<owner>/
 ### 5.5 轻炼丹三层参数表单与能力驱动校验
 
 - **第 1 层（场景配方卡片）**：选定 6 套配方之一，自动拉取对应 `arch × gpu` 能力矩阵（页面同时提供「想用热力图 / Repair Studio / LoRA Isolation / Slider？→ 切换到原生 Fizgig 工作台」快捷引导）。
-- **第 2 层（核心必填/常显区，7 项）**：数据集、训练底模、产物名称与触发词、总 epoch（含预估总步数与单 epoch 预计耗时提示）与保存/采样间隔、验证采样提示词（1–4 条固定 Seed）、目标 GPU（按显存门槛过滤 + 动态费率 CU 预估）、单次任务护栏（单次 CU 软预算 + 单次最大运行时长）。
+- **第 2 层（核心必填/常显区，8 项）**：数据集、训练底模（标明 `外链直拉` 或 `Drive 就绪`，支持一键绑外链）、产物名称与触发词、总 epoch（含预估总步数与单 epoch 预计耗时提示）与保存/采样间隔、验证采样提示词（1–4 条固定 Seed）、**Colab 计算账号（显式选号，复用 `AccountSelectOptions`）+ 目标 GPU（按显存门槛过滤 + 动态费率 CU 预估）**、**完成后实例策略（默认 `跑完即毁 save`，可选 `完成后保留 15/30/60 分钟 retain` 便于热切原生 Fizgig）**、安全护栏（可选单次 CU 软预算 + 安全硬时限上限，运行中可于实例中心随时续期）。
 - **第 3 层（高级参数折叠区）**：`network_type`（`lora` / `lokr`）、`network_dim` / `network_alpha`、优化器与调度器、`resolution` / `batch_size` / `num_repeats`、`enable_dop`（DOP 防遗忘）、`precision_mode`（`auto` / `int8` / `nf4` / `fp16` / `bf16`）、`block_swap`、`save_state`。前后端共享同一份能力契约，提交时服务端二次强校验拒绝非法组合。
 
 ---
 
-## 6. 双形态远端协议、原生 Fizgig 反代、止损契约与同步闭环
+## 6. 双形态远端协议、同机热复用、生命周期与止损闭环
 
-### 6.1 形态 A：轻炼丹托管作业状态机（`lora_train`）
+### 6.1 同池单实例热复用状态机与形态 A（`lora_train`）
+
+`POOL_TRAINING` 对同一用户实行 **单实例槽位 + 进程级互斥按需热复用**（最多 1 台活跃 VM，同时最多 1 个活跃 `lora_train`）：
+- 远端实例维护 `active_mode: "idle" | "headless" | "native_webui"`，两种形态共享 `/content/ai-studio/fizgig/`（锁定 `uv` venv + 本地 SSD 已预热的底模与数据集缓存）；
+- **轻炼丹 → 原生 Fizgig 无缝热切**：当 `lora_train` 完成后，若用户设定了完成后保留策略（`retention_mode="retain"` 且 `idle_minutes > 0`，或运行中在实例中心临时改为保留），实例不立即销毁而转入 `retained_idle`；此时用户点击「在原生 Fizgig 中打开 / 送入 Repair Studio」，控制面向同一台 VM 下发切换指令——**零重装、零重下底模、数秒内拉起 `fizgig.py --web 127.0.0.1:8081` 并复用/建立 Native SSH 隧道**；
+- **空闲原生 Fizgig → 轻炼丹热复用**：若当前存在同规格且 `training_active == false` 的 `fizgig_native` 实例，用户在轻炼丹面板发起新训练时，预检显式提供「0 等待复用当前炼丹热机」选项；确认后控制面挂起远端 8081 WebUI（释放 Repair Studio 等潜在显存占用，会话标 `suspended_for_headless`）→ 执行 Headless CLI → 训练结束后按策略销毁或恢复 `native_webui` 空闲态；
+- **不同规格/不复用**：若新任务请求的 GPU 规格或显式计算账号与当前空闲热机不一致，需先显式释放当前空闲实例再分配新机（不静默同时开两台 `POOL_TRAINING` VM）。
 
 ```mermaid
 stateDiagram-v2
-    [*] --> allocate_gpu: 提交轻炼丹任务 (POOL_TRAINING)
+    [*] --> allocate_gpu: 提交轻炼丹 (无同规格热机)
+    [*] --> fetch_models: 复用同规格 retained_idle / 空闲原生热机 (挂起8081)
     allocate_gpu --> prepare_env: 分配独立 VM 成功
-    prepare_env --> fetch_models: uv 锁定依赖安装 Fizgig (首版无 Drive venv 缓存)
-    fetch_models --> fetch_dataset: range6 拉取单文件 DiT/TE/VAE 到本地 SSD
+    prepare_env --> fetch_models: uv 锁定依赖安装 Fizgig
+    fetch_models --> fetch_dataset: external_first + range6 补齐缺失底模到 SSD
     fetch_dataset --> cache_features: 按不可变 manifest.json 拉图并生成 dataset.toml
     cache_features --> train_loop: 执行 fizgig.families.cache 预缓存 Latent/TE
     train_loop --> graceful_stopping: 用户早停 / 温和熔断 / 单次预算 / 距硬时限缓冲 -> 写 .pause_requested
@@ -459,49 +498,74 @@ stateDiagram-v2
     graceful_stopping --> finalize_cleanup: epoch 边界存盘上传完成 或 优雅上传窗口到期强制截断
     train_loop --> force_teardown: 余额底线强制熔断 / 到达绝对硬时限 / 用户强停
     graceful_stopping --> force_teardown: 优雅窗口期间触发余额底线或到达绝对硬时限
-    finalize_cleanup --> [*]: 核验产物 -> 释放 VM -> 发 Telegram 通知
+    finalize_cleanup --> retained_idle: 策略为完成后保留 (可 5 秒热切原生 Fizgig 或续期)
+    finalize_cleanup --> [*]: 策略为跑完即毁 -> 核验产物 -> 释放 VM -> 发通知
+    retained_idle --> [*]: 空闲超时 / 用户手动释放
     force_teardown --> [*]: 立即强制释放 VM 止损 (保留上一已核验检查点)
 ```
 
-### 6.2 形态 B：原生 Fizgig 交互工作台协议（`fizgig_native`）
+### 6.2 形态 B：原生 Fizgig 交互工作台协议（`fizgig_native`，仅走 Native SSH）
 
-复刻现有原生 ComfyUI 的成熟隧道、反代与治理模型，同时补齐 Colab 无持久盘的自动化预置与产物同步：
+复刻现有原生 ComfyUI 的成熟 Native SSH 隧道、鉴权反代与治理模型（**明确仅支持 Native SSH，不适配已半废弃的 Cloudflare Tunnel**）：
 
 #### 1. 启动前免配置预置（Zero-Friction Bootstrap）
-1. **环境安装**：在 `/content/ai-studio/fizgig/venv` 中使用 `uv` 按锁定依赖安装指定 40 位 commit 的 `shootthesound/Fizgig`（跳过无用的桌面 `pywebview` 依赖，保留完整 WebUI 与训练/修丹引擎）。
-2. **底模与数据集预热**：
-   - 底模走统一模型库 `drive_first` / `external_first` + `range6` 并发拉取至 `/content/ai-studio/fizgig/models/` 并校验 SHA-256；
+1. **环境安装（冷启 / 热切免重装）**：冷启时在 `/content/ai-studio/fizgig/venv` 中使用 `uv` 按锁定依赖安装指定 40 位 commit 的 `shootthesound/Fizgig`（跳过无用的桌面 `pywebview` 依赖）；热切复用已有 `POOL_TRAINING` 实例时直接跳过安装。
+2. **底模与数据集预热（按本地缓存增量补齐）**：
+   - 底模遵循与原生 ComfyUI 一致的 **`external_first`（默认外链直拉，复用 `model_library.tokens()` HF Token，失败且已入 Drive 则回退 Drive）** + `range6` 并发拉取至 `/content/ai-studio/fizgig/models/` 并校验 SHA-256（本地已存在同 SHA-256 文件则直接命中零重下）；
    - 选定数据集按快照拉取原图并落地同目录 `.txt` 与标准 `dataset.toml` 至 `/content/ai-studio/fizgig/datasets/<slug>/`；
    - 若用户是从已有检查点或模型库 LoRA 点「送入 Repair Studio 修丹」，自动将该 `.safetensors` 预拉至 `/content/ai-studio/fizgig/output_loras/imported/`。
-3. **自动合成 `prefs.json`**：启动 `fizgig.py` 前，由 `train_worker.py` 写入锁定结构的 `prefs.json`（配置 `web_port = 8081`、各已选架构的 `dit`/`text_encoder`/`vae` 本地单文件路径、默认数据集/输出目录路径、以及按当前 GPU 自动匹配的基础加速项），用户打开 WebUI 即可直接开训或进 Repair Studio，无需在 Preferences 手工配路径或重下底模。
+3. **自动合成并锁定 `prefs.json`**：启动 `fizgig.py` 前，由 `train_worker.py` 写入锁定结构的 `prefs.json`（配置 `web_port = 8081`、各已选架构的 `dit`/`text_encoder`/`vae` 本地单文件路径、默认数据集与输出根目录 `/content/ai-studio/fizgig/output_loras/`、以及按当前 GPU 自动匹配的基础加速项），用户打开 WebUI 即可直接开训或进 Repair Studio，且 Studio 前端明示：**仅落在默认输出根目录内的产物会被 Sidecar 自动同步回 Drive**。
 
-#### 2. 隧道转发与独立 Host/端口鉴权反代（复用 `native_ssh` + `native_proxy`）
-1. **回环绑定**：远端仅以 `python fizgig.py --web --host 127.0.0.1 --port 8081` 启动（结合控制面生成的一次性随机 `FIZGIG_PASSWORD`），绝不监听公网接口。
-2. **通用化 Native SSH 端口转发**：扩展 [native_ssh.py](../../api/app/gpu/native_ssh.py#L319)，将硬编码远端端口 `8188` 抽象为 `remote_port: int = 8188`，使原生 Fizgig 会话可直接复用同一套主机公钥锁定（`known_hosts`）、WebSocket-over-SSH 桥接与断线重连池转发远端 `127.0.0.1:8081`。
+#### 2. 仅 Native SSH 隧道转发与独立 Host/端口鉴权反代（完整改造范围）
+1. **仅走 Native SSH（无 Cloudflare Tunnel 降级）**：远端仅以 `python fizgig.py --web --host 127.0.0.1 --port 8081` 启动（结合控制面生成的一次性随机 `FIZGIG_PASSWORD`），绝不监听公网接口。若所选 Colab 账号返回 `NATIVE_SSH_FORBIDDEN (403)` 或 `NATIVE_SSH_UNSUPPORTED (404)`，直接返回清晰可操作错误，引导切换支持 Native SSH 的账号，**不降级或引入 Cloudflare Tunnel**。
+2. **通用化 Native SSH 隧道基建（补齐既有强耦合点）**：
+   - [native_connection.py](../../api/app/gpu/native_connection.py#L20-L35)：扩展 `NativeSshSessionRef` 携带 `service_kind`（`"comfy" | "fizgig"`）与 `remote_port`（`8188` / `8081`）；
+   - [native_ssh.py](../../api/app/gpu/native_ssh.py#L81-L101)：泛化 `session_snapshot()` 放行 `POOL_TRAINING` + `fizgig_native` 租约；参数化 `forward_local_port(..., remote_port)`（`L319`）；**重写 `_refresh_idle()`（`L416-L443`）按 `service_kind` 分发探活逻辑**——对 `comfy` 沿用 `/queue` + `/studio_native/state`，对 `fizgig` 仅在控制面观测 `training_active == false` 且无活跃流时允许在 proxy token 临期前平滑轮换 SSH 隧道，彻底避免误调 ComfyUI `/queue` 报 404 导致长会话断连；
+   - [native_relay.py](../../api/app/gpu/native_relay.py#L38-L42)：扩展内部中继仅放行 Fizgig 必要的健康探针路由；
+   - [port_listeners.py](../../api/app/port_listeners.py#L52-L68) 与 [api_access.py](../../api/app/api_access.py#L216-L230)：`_DedicatedPortASGI` 按 `self.kind`（`"native"` vs `"fizgig"`）分别路由至 `dispatch_native_scope` / `dispatch_fizgig_scope`，支持独立端口环境变量 `LORA_FIZGIG_LISTEN_PORT`（`LORA_FIZGIG_PUBLIC_URL` 留空时启用本地独立端口模式，Docker 部署补充对应端口映射说明）。
 3. **独立 Host / 端口反代（`fizgig_proxy.py`）**：
-   - 鉴于 Fizgig WebUI 为根路径 `/` 设计，优先采用与原生 ComfyUI 一致的 **独立子域名（`LORA_FIZGIG_PUBLIC_URL`，如 `https://fizgig.studio.example.com`）或本地独立端口映射**，延续 [native_proxy.py](../../api/app/native_proxy.py#L1-L5) 的 **零前端重写（no frontend rewriting）** 策略，完整支持流式响应、大文件上传与 WebSocket/SSE；
-   - **严格鉴权**：反代入口复用 Studio 会话鉴权与一次性交接令牌（handoff JTI），强校验 `current_user.id == session.owner_id`，转发至本地 SSH 监听端口时由网关规范 `Host: 127.0.0.1:8081` 并自动注入/透传一次性 `FIZGIG_PASSWORD` 凭据（用户无需手动抄密码），同时屏蔽私有头与敏感响应头。
-   - **活跃心跳打点**：反代每次放行有效用户请求时，异步节流刷新 `fizgig_sessions.data.last_proxy_activity_at`（如每 30 秒最多写库一次），作为空闲回收判活依据之一。
+   - 优先支持独立子域名（`LORA_FIZGIG_PUBLIC_URL`）或本地独立端口（`LORA_FIZGIG_LISTEN_PORT`），延续 [native_proxy.py](../../api/app/native_proxy.py#L1-L5) 的 **零前端重写** 策略，完整支持流式响应、大文件上传与 WebSocket/SSE；
+   - 严格鉴权：复用 Studio 会话鉴权与一次性交接令牌（handoff JTI），强校验 `current_user.id == session.owner_id`；转发至本地 SSH 端口时由网关规范 `Host: 127.0.0.1:8081` 并按 5.2 PoC 定案的协议自动注入一次性 `FIZGIG_PASSWORD`（免用户手抄密码）；
+   - 活跃心跳打点：反代每次放行有效用户请求时，异步节流刷新 `fizgig_sessions.data.last_proxy_activity_at`（每 30 秒最多写库一次）。
 
-#### 3. 同机 Output Sync Sidecar（零 Refresh Token 实时回传 Drive）
-- 无论是 Headless 还是原生 Fizgig 模式，均在同机伴随运行受控的 **Output Sync Sidecar**（内嵌于 `train_worker.py` 主循环）：
-  1. 定时扫描 `/content/ai-studio/fizgig/output_loras/` 下的 `.safetensors`、样图 `.png`、热力图与 `-state/` 代际目录；
-  2. **防读半截保护**：仅当文件尺寸与 `mtime` 连续两个探测周期稳定（且非 `.tmp`/`.partial`），计算 SHA-256 并在 `status.json` 声明 `upload_requests`；
-  3. **控制面代签可续传上传会话**：严格遵循 [model_transfer_worker.py:1-6](../../api/app/gpu/model_transfer_worker.py#L1-L6) 安全模式，**绝不向 Colab VM 下发 Refresh Token**；控制面刷新 OAuth 后签发目标 Drive 目录的 **Resumable Upload Session URL** 写回 `upload_grants.json`；Sidecar 仅允许向白名单 Google 域名分块直传，遇 401/404/410 自动申请重建 Session URL；
-  4. 控制面核验回传文件的 Drive 大小与 SHA-256 后实时写入 `train_checkpoints`，**用户在原生 Fizgig 里刚训出第 4 个 epoch 或刚在 Repair Studio 点完保存，几秒后 Studio 轻面板就能直接看到并一键入库**。
+#### 3. 控制面 ↔ Colab 远端 Wire Contract 与 Output Sync Sidecar
+- **传输通道与轮询契约**：延续 [RUNTIME_PROTOCOL.md](../RUNTIME_PROTOCOL.md) 的受控 Jupyter/MCP 原子文件探针（轮询周期：训练中每 `5–10s`，原生空闲态每 `15s`；单次 `status.json` 严格控制在 `≤ 256 KiB`）：
+  1. **增量指标与排错日志**：远端按单调 `metrics_seq` 增量回报 `loss_points`（控制面合并并降采样至最多 1000 点）与脱敏后 `tail_log`（最后 200 行，自动剥离 URL 查询串与令牌）；
+  2. **缩略图远端预生成**：验证样图 `.png` 与热力图由远端 Sidecar 顺手生成 512px 去 EXIF WebP 缩略图（通常 `< 40 KiB`）随探针内联/分块回传 VPS 落盘 `train-sample-thumbs/`，原图直传 Drive，避免 VPS 回拉大图耗带宽；
+  3. **Drive 只读短令牌热刷新**：批量打标、轻炼丹与长时间原生会话若耗时超过 45 分钟，控制面在轮询周期将刷新后的短期只读令牌原子写入远端 `drive_read_token.json`（含 `expires_at`），远端拉取前自动重载。
+- **Output Sync Sidecar（零 Refresh Token 批量续传 + 本地盘与 Drive 配额防护）**：
+  1. 定时扫描 `/content/ai-studio/fizgig/output_loras/` 下的 `.safetensors`、样图 `.png`、热力图与 `-state/` 代际目录（**原生 Fizgig 默认 `sync_state_enabled=false`，防误开全微调或高频存盘撑爆用户 Drive 配额，可在控制台显式勾选开启**）；单文件超 `LORA_FIZGIG_MAX_SYNC_FILE_MB`（默认 `4096 MiB`）时跳过自动同步并在前端告警提示；
+  2. **防读半截保护**：文件尺寸与 `mtime` 连续两个探测周期稳定（且非 `.tmp`/`.partial`）后计算 SHA-256，按唯一 `file_key`（相对路径 + SHA-256）在 `status.json` 批量声明 `upload_requests`；
+  3. **控制面批签去重与核验回收**：控制面先检查用户 Drive 剩余配额，按 `file_key` 去重签发目标 Drive 目录的 **Resumable Upload Session URL** 写回 `upload_grants.json`（严禁下发 Refresh Token；在途上传跨多个轮询周期不重复签发）；Sidecar 仅向白名单 Google 域名分块直传，遇 401/404/410 标记 `grant_expired` 触发控制面重建 Session URL；上传完毕回报 `drive_file_id`，控制面核验 Drive 侧 `size` 与 `sha256Checksum` 无误后落库 `train_checkpoints` 并回传 `synced_file_keys`；
+  4. **动态磁盘余量与本地旧代际清理**：虽 Colab L4 等实例本地盘可达 ~240 GiB，仍实行启动前动态 `disk_usage` 校验（保留 ≥ `10 GiB` 安全余量）；Sidecar 收到 `synced_file_keys` 确认回执后，自动清理远端本地早于最新一代的已同步 `-state/` 目录，确保长跑多次存盘绝不 `ENOSPC`。
 
-### 6.3 止损契约、双态空闲回收与优先级仲裁（阶段 2 必落地）
+### 6.3 任务驱动生命周期、实例中心统一续期、保活与止损契约（阶段 2 必落地）
 
-精确衔接 [cu_guard.py](../../api/app/gpu/cu_guard.py#L263-L310) 与 [scheduler.py](../../api/app/gpu/scheduler.py)：
+精确衔接 [cu_guard.py](../../api/app/gpu/cu_guard.py#L263-L310)、[instances.py](../../api/app/gpu/instances.py#L1528-L1593)、[ccu.py](../../api/app/gpu/ccu.py#L556-L570)、[recovery.py](../../api/app/gpu/recovery.py) 与 [scheduler.py](../../api/app/gpu/scheduler.py)：
 
-1. **四级硬优先级（高位永远抢占低位）**：
+1. **任务驱动生命周期 + 灵活保留 + 实例中心统一续期**：
+   - **活跃任务驱动（不按空闲误杀）**：炼丹属长周期任务，只要实例上存在运行中的 `lora_train` 或 `fizgig_native` 内 `training_active == true`，**不触发空闲超时回收**；
+   - **完成后灵活保留**：轻炼丹提交时支持选择完成后策略——默认 **跑完即毁（`save`，`idle_minutes=0`）**，亦可选 **完成后保留（`retain`，`idle_minutes=15/30/60`，上限 `LORA_TRAIN_MAX_POST_IDLE_MINUTES=60`）**，完成后实例进入 `retained_idle` 态供 5 秒热切原生 Fizgig 或继续复训；
+   - **无缝复用「监控 → 实例中心」统一续期（`PATCH /api/gpu/instances/{instance_id}/retention`）**：
+     - 扩展 `InstanceService.retention()` 支持 `POOL_TRAINING`（不仅限于 `native`）：
+       - **运行中随时改策略**：即使发单时选了「跑完即毁」，训练中途看效果不错可随时在实例中心或炼丹状态条将其改为「完成后保留 30 分钟」；
+       - **空闲态续期**：在 `retained_idle` 或 `fizgig_native` 空闲倒计时期间，随时以 `extend_mode="extend"` 追加保留分钟数；
+       - **动态延长安全硬上限**：`max_runtime_minutes`（默认 `360` 分钟）作为防失控安全兜底上限而非写死配额；当长训练比预期耗时更久时，用户在实例中心续期弹窗勾选 **`extend_hard_deadline=true`** 即可动态拉长 `hard_deadline_at`（不超过 Colab 物理上限）并同步顺延 `soft_deadline_epoch = hard_deadline_epoch - lead_minutes`。
+2. **接入项目既有成熟保活体系（L0 + L1 + L2，不自动 L3）**：
+   - **L0（控制面活跃保活）**：为 `POOL_TRAINING` 实例（运行中或保留空闲期）开启与 `POOL_NATIVE` 同等的控制面活跃态 TFE `keep-alive` 心跳；
+   - **L1 / L2（同机守护自愈）**：`train_worker.py` 内嵌同机看门狗——`fizgig_native` 模式下对 `fizgig.py --web` 异常闪退（非 OOM/非确定性参数错）与 Output Sync Sidecar 异常执行有上限的 L1/L2 同机拉起；
+   - **不做自动 L3 跨机换卡**：避免无人值守自动重开高价卡失控烧 CU；当 Colab 物理 VM 被意外抢占/回收（`runtime missing`）时，调度器检查 `latest_verified_state_epoch`——存在已核验代际状态则迁移为 `interrupted_resumable` 并推 Telegram P1 通知供一键续训，尚无已核验状态则迁移为 `failed`。
+3. **CU 账本与单次预算统计口径**：
+   - 在 [ccu.py](../../api/app/gpu/ccu.py#L556-L570) 的 `_kind()` 中新增识别 `lora_train`、`fizgig_native`、`dataset_caption` 独立会话类别；
+   - 鉴于 Colab `/tun/m/ccu-info` 为账号级余额且 `worker.py` 每 60 秒 tick 一次，当同账号并发运行原生 ComfyUI 与炼丹实例时，单次任务 **`max_cu_budget` 软预算严格以「本训练实例归属的 CCU 分摊值（实时未结算区间按实例运行时长 × 动态费率插值）」为判定源**，避免同账号其他实例消耗误触发炼丹早停。
+4. **四级止损硬优先级（高位永远抢占低位）**：
    - **P0（最高，立即强停）**：**余额底线强制熔断**、**到达绝对硬时限 `hard_deadline_epoch`**、**用户显式点击「立即强停」** → 无论处于训练、交互还是优雅存盘上传阶段，立刻终止远端进程并强制释放 VM 止损，保留上一个已核验的 `ready` 检查点。
    - **P1（优雅存盘与收尾窗口）**：**用户点击「保存并早停 / 安全关闭会话」**、**今日 CU 上限温和熔断**（在 `cu_guard.py` 中对 `POOL_TRAINING` 专设分支：立即置 `stop_control.requested_mode="save_and_stop"`，绝不傻等自然跑完）、**触及单次 CU 软预算**、**到达 `soft_deadline_epoch = hard_deadline_epoch - LORA_TRAIN_GRACEFUL_STOP_LEAD_MINUTES`**：
      - 若正在运行训练/缓存子进程（`training_active == true`）：Worker 向当前输出目录写入 `.pause_requested` 触发 epoch 边界安全存盘 + 完整同步至 Drive；
      - 若为原生 Fizgig 空闲交互态（`training_active == false`）：先向前端/会话广播 `draining` 提示并把在途新文件同步完 Drive，随即收尾退出。
-   - **P2（优雅上传窗口封顶）**：进入 `stopping` / `draining` 后，计算 `grace_deadline_epoch = min(now + LORA_TRAIN_GRACEFUL_UPLOAD_TIMEOUT_SECONDS, hard_deadline_epoch)`（默认 `360` 秒 / 6 分钟）。若窗口内完成存盘并全部核验上传，正常释放 VM；**若窗口到期仍未结束（例如单 epoch 过长或 Drive 故障卡死），调度器直接强制释放 VM 止损**，未核验完成文件标 `upload_aborted`，确保上一个已核验 `ready` 检查点完好无损。
-   - **P3（原生 Fizgig 双信号空闲自动回收）**：仅适用于 `fizgig_native`——当且仅当 **远端无活跃训练/缓存子进程（`training_active == false`）** 且 **距离 `last_proxy_activity_at` 已超过 `idle_retention_minutes`（默认 `15` 分钟，可选 `5..60` 分钟）** 时，自动触发一次最终产物同步并优雅销毁 VM（叠加远端 20 分钟控制面失联自保 `unassign()`），杜绝交互会话忘记关闭导致空烧 CU。
-2. **持久化停止指令与控制面重启幂等**：
+   - **P2（优雅上传窗口封顶）**：进入 `stopping` / `draining` 后，计算 `grace_deadline_epoch = min(now + LORA_TRAIN_GRACEFUL_UPLOAD_TIMEOUT_SECONDS, hard_deadline_epoch)`（默认 `360` 秒 / 6 分钟）。若窗口内完成存盘并全部核验上传，按策略释放 VM；**若窗口到期仍未结束（例如单 epoch 过长或 Drive 故障卡死），调度器直接强制释放 VM 止损**，未核验完成文件标 `upload_aborted`，确保上一个已核验 `ready` 检查点完好无损。
+   - **P3（空闲自动回收）**：当且仅当 **无活跃训练/缓存子进程（`training_active == false`）** 且 **`retained_idle` 倒计时到期，或 `fizgig_native` 距离 `last_proxy_activity_at` 超过实例 `retain_idle_minutes`（默认 `15` 分钟，可在实例中心续期）** 时，自动触发一次最终产物同步并优雅销毁 VM（叠加远端 20 分钟控制面失联自保 `unassign()`）。
+5. **持久化停止指令与控制面重启幂等**：
    - 停止意图持久化于 `train_runs.data.stop_control`（含 `requested_mode`、`requested_reason`、`requested_at`、`grace_deadline_epoch`、`ack_at`）；
    - 调度器每次轮询检查到 `requested_mode != None` 且 `ack_at == None` 时，幂等重投远端 `control.json`（含唯一 `command_id`），直到 Worker 回传 `ack_command_id`；VPS 重启后无缝续投并严格执行各截止时间回收。
 
@@ -519,7 +583,7 @@ stateDiagram-v2
    - **网格挑丹**：详情页展示 `Checkpoint × 验证提示词` 二维矩阵（含 Repair Studio 导出版本与可选热力图预览）及 Loss 曲线；
    - **两段式可恢复入库（`POST /api/gpu/train/runs/{run_id}/checkpoints/{ckpt_id}/promote`，强制 `Idempotency-Key`）**：
      - 步骤 A（仅复制，绝不 move）：Drive 内复制至 `models/by-sha256/<prefix>/<sha256>`，校验 `.safetensors` 魔数头、大小与校验和；
-     - 步骤 B（幂等提交 DB）：事务写入 `gpu_model_library`（`category="loras"`、`state="ready"`、`architecture=run.arch`、`trigger_words=[run.trigger_word]`、`source_kind="studio_training"`、`training_run_id=run_id`）并置 `train_checkpoints.state="promoted"`；步骤 A 成功而 B 失败时，相同 `Idempotency-Key` 重试直接复用已核验对象完成提交；
+     - 步骤 B（幂等提交 DB）：事务写入 `gpu_model_library`（**对齐 [model_library.py:229-262](../../api/app/gpu/model_library.py#L229-L262) 实际字段**：`model_type="loras"`、`relative_path`、`filename`、`drive_account_id`、`drive_file_id`、`sha256`、`size`、`state="ready"`、`architecture=run.arch`、`trigger_words=[run.trigger_word]`、`source_kind="studio_training"`、`training_run_id=run_id`）并置 `train_checkpoints.state="promoted"`；步骤 A 成功而 B 失败时，相同 `Idempotency-Key` 重试直接复用已核验对象完成提交；
    - **一键送入 Repair Studio 修丹**：在任意已就绪检查点或已入库 LoRA 卡片点击「在原生 Fizgig 中精修」，自动以该 LoRA + 对应底模为初始挂载拉起 `fizgig_native` 会话，修完另存的新 `.safetensors` 自动回传至新/关联 `train_run` 供再次挑丹入库；
    - **独立且默认不勾选的显式清理（`POST /api/gpu/train/runs/{run_id}/cleanup-artifacts`）**：
      - 活跃训练/活跃原生会话，或存在被子 `train_run` 引用的续训状态时直接返回 `409 Conflict`；
@@ -533,7 +597,7 @@ stateDiagram-v2
 
 | 模块路径 | 阶段 | 职责说明 |
 | :--- | :---: | :--- |
-| `migrations/versions/0017_lora_datasets.py` | P1 | 新增 `train_datasets`、`train_dataset_items`、`train_caption_runs` |
+| `migrations/versions/0017_lora_datasets.py` | P1 | 新增 `train_datasets`、`train_dataset_items`、`train_dataset_imports`、`train_caption_runs`（含 `idempotency_key` 局部唯一索引） |
 | `migrations/versions/0018_lora_training_runs.py` | P2 | 新增 `train_runs`、`train_checkpoints`、`fizgig_sessions` |
 | `api/app/gpu/train_repository.py` | P1/P2 | 炼丹与原生 Fizgig 会话 ORM 模型、乐观锁更新与事务仓储方法 |
 | `api/app/gpu/dataset_service.py` | P1 | 数据集 CRUD、作品库同/跨号预检与导入、多图/ZIP 护栏导入、缩略图、词频/批量标签工具、同目录标准 ZIP + `dataset.toml` 受控导出 |
@@ -546,17 +610,19 @@ stateDiagram-v2
 | `api/app/train_routes.py` | P1/P2 | FastAPI 路由注册与权限/幂等校验 |
 
 #### 既有模块最小侵入集成点
-- [api/app/gpu/instances.py](../../api/app/gpu/instances.py#L28-L74)：新增 `POOL_TRAINING = "training"`，更新 `job_pool` / `instance_pool_of` 识别 `lora_train` 与 `fizgig_native`；
-- [api/app/gpu/native_ssh.py](../../api/app/gpu/native_ssh.py#L319)：将 `forward_local_port("127.0.0.1", 0, "127.0.0.1", 8188)` 参数化为支持指定 `remote_port`（`8188` 供 ComfyUI，`8081` 供原生 Fizgig），复用现有主机公钥锁定与连接池；
-- [api/app/gpu/cu_guard.py](../../api/app/gpu/cu_guard.py#L263-L310)：针对 `POOL_TRAINING` 区分 `soft` 温和熔断（立即下发 `save_and_stop` 与上传窗口）与 `hard` 余额底线强制熔断（抢占一切立即强停释放）；
-- [api/app/gpu/scheduler.py](../../api/app/gpu/scheduler.py) & [api/app/gpu/scheduler_watchdog.py](../../api/app/gpu/scheduler_watchdog.py)：新增 `dataset_caption` 确认游标同步、`lora_train` 与 `fizgig_native` 停止指令重投、上传会话签发、双信号空闲超时回收、`soft_deadline` / `grace_deadline` / `hard_deadline` 仲裁与 L0 保活；
+- [api/app/gpu/instances.py](../../api/app/gpu/instances.py#L28-L74) & `retention()`（`L1528-L1593`）：新增 `POOL_TRAINING = "training"`，更新 `job_pool` / `instance_pool_of` 识别 `lora_train` 与 `fizgig_native`；强制单用户单活跃槽位与 `active_mode` 进程互斥；扩展 `retention()` 支持 `POOL_TRAINING` 的完成后保留策略调整、空闲态续期与 `extend_hard_deadline`（同步后移 `soft_deadline_epoch`）；
+- [api/app/gpu/drive_usage.py](../../api/app/gpu/drive_usage.py#L30-L166) & [api/app/gpu/drive_storage_governance.py](../../api/app/gpu/drive_storage_governance.py#L1279-L1287)：新增 `train_datasets` / `train_runs` 独立存储分类，将 `datasets` 与 `training-runs` 加入 `protected_roots` 防止 `studio_other_cleanup` 误删，并在模型引用分析中纳入活跃/可续训训练底模；
+- [api/app/gpu/native_connection.py](../../api/app/gpu/native_connection.py#L20-L35)、[api/app/gpu/native_ssh.py](../../api/app/gpu/native_ssh.py#L81-L443) & [api/app/gpu/native_relay.py](../../api/app/gpu/native_relay.py#L38-L42)：通用化 `NativeSshSessionRef`（携带 `service_kind` / `remote_port`）、`session_snapshot()` 与按服务区分的 `_refresh_idle()` 探活，仅走 Native SSH（不适配 CF 隧道）；
+- [api/app/port_listeners.py](../../api/app/port_listeners.py#L52-L68) & [api/app/api_access.py](../../api/app/api_access.py#L216-L230)：`_DedicatedPortASGI` 按 `self.kind` 分发 `native` / `fizgig` 独立本地端口监听，扩展网关匹配支持 `kind="fizgig"`；
+- [api/app/gpu/ccu.py](../../api/app/gpu/ccu.py#L556-L570) & [api/app/gpu/cu_guard.py](../../api/app/gpu/cu_guard.py#L263-L310)：`ccu._kind()` 识别 `lora_train` / `fizgig_native` / `dataset_caption`，提供单实例分摊 CU 预算判定；`cu_guard` 对 `POOL_TRAINING` 区分 `soft` 温和熔断（立即下发 `save_and_stop`）与 `hard` 余额底线强制熔断（抢占一切立即强停释放）；
+- [api/app/gpu/scheduler.py](../../api/app/gpu/scheduler.py) & [api/app/gpu/scheduler_watchdog.py](../../api/app/gpu/scheduler_watchdog.py)：新增 `dataset_caption` 确认游标同步、`lora_train` 与 `fizgig_native` 停止指令重投、热复用切换、批签上传会话、Drive 只读短令牌刷新、空闲/硬时限仲裁、L0 TFE 保活与意外抢占转 `interrupted_resumable`；
 - [api/app/gpu/runtime_worker.py](../../api/app/gpu/runtime_worker.py)：注册受控模块 `caption_batch_worker.py` 与 `train_worker.py`；
-- [api/app/gpu/model_library.py](../../api/app/gpu/model_library.py)：新增 `copy_and_register_from_drive_file(...)`（仅复制不 move，核验后幂等落库 `ready`）；
-- [api/app/local_storage.py](../../api/app/local_storage.py#L49-L58)、[api/app/telegram_notify.py](../../api/app/telegram_notify.py) & [api/app/main.py](../../api/app/main.py)：存储治理、P1 通知与路由/反代挂载。
+- [api/app/gpu/model_library.py](../../api/app/gpu/model_library.py#L115-L262)：新增 `copy_and_register_from_drive_file(...)`（仅复制不 move，核验后幂等落库 `model_type="loras"` `ready`）；存在数据集或活跃/可续训 run 时锁定存储账号切换；
+- [api/app/local_storage.py](../../api/app/local_storage.py#L49-L58)、[api/app/telegram_notify.py](../../api/app/telegram_notify.py) & [api/app/main.py](../../api/app/main.py#L90-L171)：本地缩略图清理、P1 通知、分片上传路由体长控制、启动对账（`reconcile_training_on_startup`）及路由/反代挂载。
 
 ### 7.2 核心 HTTP API 契约
 
-全部端点要求 `current_user` 登录鉴权与 `owner_id` 严格归属校验；涉及算力派发、会话开关、入库与清理的写接口强制要求 `Idempotency-Key`：
+全部端点要求 `current_user` 登录鉴权与 `owner_id` 严格归属校验；涉及算力派发、异步导入、会话开关、入库与清理的写接口强制要求 `Idempotency-Key`（对应数据库级局部唯一索引）。**用户设置里的「显示炼丹工作台」开关仅控制前端入口显隐，不在后端拒绝正常鉴权后的炼丹 API 请求**（运维级总开关仍可通过 `LORA_TRAINING_ENABLED` 控制）。
 
 | 分类 | 方法与路径 | 说明 |
 | :--- | :--- | :--- |
@@ -564,45 +630,69 @@ stateDiagram-v2
 | | `GET/PATCH/DELETE /api/gpu/train/datasets/{id}` | 详情（含分页图、词频、体检）/ 修改 / 删除（受引用条目软删保护） |
 | | `POST /api/gpu/train/datasets/{id}/import/gallery/preview` | 作品库导入预检（识别同账号 vs 跨账号条目与传输策略） |
 | | `POST /api/gpu/train/datasets/{id}/import/gallery` | 执行作品库导入（同号 `files.copy`，跨号受控流式转发或按配置拒绝） |
-| | `POST /api/gpu/train/datasets/{id}/import/files` | 本地多图上传 |
-| | `POST /api/gpu/train/datasets/{id}/import/zip` | 本地 ZIP 安全导入（同目录 `.txt` 自动配对与去重） |
+| | `POST /api/gpu/train/datasets/{id}/import/files` | 本地多图上传（含 EXIF 方向矫正、RGBA 合成策略与动图拒绝） |
+| | `POST /api/gpu/train/datasets/{id}/import/zip/init` | 幂等初始化大 ZIP 分片异步导入作业（校验总大小与临时盘空间） |
+| | `PUT /api/gpu/train/datasets/{id}/import/zip/{import_id}/chunks/{idx}` | 上传单个 ZIP 分片（≤ 64 MiB，支持断片重试） |
+| | `POST /api/gpu/train/datasets/{id}/import/zip/{import_id}/complete` | 提交异步解包与 Drive 导入，配合 `GET/DELETE .../imports/{import_id}` 查进度或取消 |
 | | `PATCH /api/gpu/train/datasets/{id}/items/{item_id}` | 更新单图标注或 `included`（校验乐观锁 `expected_version`） |
-| | `POST /api/gpu/train/datasets/{id}/items/batch-caption-edit` | 批量触发词前置 / 删除高频词 / 查找替换 / 排除 |
+| | `POST /api/gpu/train/datasets/{id}/items/batch-caption-edit` | 批量触发词前置 / 删除高频词 / 查找替换 / 排除（逐条递增 `version`） |
 | | `GET /api/gpu/train/datasets/{id}/items/{item_id}/thumb` | 获取 400px 私有 WebP 缩略图 |
 | | `POST /api/gpu/train/datasets/{id}/export-zip` | 受控并发流式导出标准 ZIP（图片与 `.txt` 同目录 + `dataset.toml`） |
 | **批量打标** | `POST /api/gpu/train/datasets/{id}/caption/preview` | 预检待标项、返回候选算力列表（独立 CPU/T4 vs 空闲 `native` 借用）与推荐 |
 | | `POST /api/gpu/train/datasets/{id}/caption/jobs` | 幂等提交 `dataset_caption` 作业（支持续跑未确认项） |
-| | `GET /api/gpu/train/caption/runs/{run_id}` | 查看批量打标进度、已确认数与人工编辑冲突项列表 |
+| | `GET /api/gpu/train/caption/runs/{run_id}` | 查看批量打标进度、已确认数、人工编辑冲突项列表与脱敏尾部日志 |
 | | `POST /api/gpu/train/caption/runs/{run_id}/resolve-conflicts` | 解决批量打标与人工编辑冲突项（采用新标或保留人工版） |
 | | `POST /api/gpu/train/caption/jobs/{job_id}/cancel` | 取消在途批量打标（保留已确认落库结果并释放实例/围栏） |
-| **轻炼丹托管** | `GET /api/gpu/train/recipes` | 返回 6 套配方、训练底模目录与按 `arch × gpu` 生成的 `capabilities` 矩阵 |
-| | `POST /api/gpu/train/runs/preview` | 二次校验参数与互斥约束、单 epoch 预计耗时、SSD 预估与动态费率 CU 区间 |
-| | `POST /api/gpu/train/runs` | 幂等冻结 `manifest.json` 并提交 Headless `lora_train` 作业 |
-| | `GET /api/gpu/train/runs` & `GET /api/gpu/train/runs/{run_id}` | 列表与详情（8 阶段状态、止损状态、Loss 曲线、检查点/样图/热力图） |
+| **轻炼丹托管** | `GET /api/gpu/train/recipes` | 返回 6 套配方、训练底模目录（支持外链优先）与按 `arch × gpu` 生成的 `capabilities` 矩阵 |
+| | `POST /api/gpu/train/runs/preview` | 二次校验参数与互斥约束、显式账号/同规格热机复用检测、单 epoch 耗时与动态 CU 预估 |
+| | `POST /api/gpu/train/runs` | 幂等冻结 `manifest.json` 并提交 Headless `lora_train`（支持指定账号、完成后保留策略与复用空闲热机） |
+| | `GET /api/gpu/train/runs` & `GET /api/gpu/train/runs/{run_id}` | 列表与详情（8 阶段状态、止损状态、Loss 曲线、脱敏 `tail_log`、检查点/样图/热力图） |
 | | `POST /api/gpu/train/runs/{run_id}/stop` | 幂等持久化停止指令（`save_and_stop` 写 `.pause_requested` 或 `force_abort`） |
 | | `POST /api/gpu/train/runs/{run_id}/resume` | 幂等从 `latest_verified_state` 派生新 `train_run` 续训 |
-| **原生 Fizgig 工作台** | `POST /api/gpu/train/fizgig/sessions/preview` | 预检挂载数据集、单文件底模、待修 LoRA 的 SSD 占用与动态 CU 费率 |
-| | `POST /api/gpu/train/fizgig/sessions` | 幂等启动 `fizgig_native` 交互会话（同步创建归集用 `train_run`） |
-| | `GET /api/gpu/train/fizgig/sessions/active` & `GET /api/gpu/train/fizgig/sessions/{id}` | 查询会话状态、隧道就绪态、训练中/空闲倒计时与 Sidecar 已同步产物数 |
+| **原生 Fizgig 工作台** | `POST /api/gpu/train/fizgig/sessions/preview` | 预检显式账号、挂载数据集/底模/待修 LoRA、是否可热复用当前 `retained_idle` 实例与动态 CU 费率 |
+| | `POST /api/gpu/train/fizgig/sessions` | 幂等启动或热切 `fizgig_native` 会话（同步创建/关联 `train_run`，仅走 Native SSH） |
+| | `GET /api/gpu/train/fizgig/sessions/active` & `GET /api/gpu/train/fizgig/sessions/{id}` | 查询会话状态、SSH 隧道就绪态、训练中/空闲倒计时与 Sidecar 已同步产物数 |
 | | `POST /api/gpu/train/fizgig/sessions/{id}/handoff` | 签发一次性短时交接令牌，返回可直接打开原生 Fizgig WebUI 的鉴权入口 URL |
-| | `PATCH /api/gpu/train/fizgig/sessions/{id}/retention` | 动态调整空闲回收保留时长（`5..60` 分钟） |
 | | `POST /api/gpu/train/fizgig/sessions/{id}/close` | 优雅关闭（若在训先写 `.pause_requested` 同步完再毁机；支持 `force=true` 强停） |
+| **实例续期（复用既有）** | `PATCH /api/gpu/instances/{instance_id}/retention` | 统一调整 `POOL_TRAINING` 完成后保留策略、空闲倒计时续期（`extend_mode="extend"`）与延长硬时限（`extend_hard_deadline=true`） |
 | **产物入库与清理** | `GET /api/gpu/train/runs/{run_id}/samples/{ckpt_id}/{prompt_idx}/thumb` | 获取验证样图或热力图缩略图 |
-| | `POST /api/gpu/train/runs/{run_id}/checkpoints/{ckpt_id}/promote` | 幂等入库（仅复制核验后提交模型库 `ready`，不隐式清理） |
+| | `POST /api/gpu/train/runs/{run_id}/checkpoints/{ckpt_id}/promote` | 幂等入库（仅复制核验后提交模型库 `model_type="loras"` `ready`，不隐式清理） |
 | | `POST /api/gpu/train/runs/{run_id}/cleanup-artifacts` | 显式独立清理未入库中间检查点与未被引用的代际 `state` |
 
 ---
 
-## 8. 前端信息架构与交互流设计
+## 8. 前端 UI 样式体系、信息架构与交互流设计
 
-1. **导航与路由**：在 [route-state.ts](../../web/src/lib/route-state.ts#L1-L24) 与 [App.tsx](../../web/src/App.tsx#L73-L82) 的「资产」内扩展为 **`工作流 / 模型库 / 炼丹`** 三子页签，炼丹内部提供三视角路由：
-   - `#/assets/train/datasets`：**数据集工作台**（上传 / 作品库导入 / ZIP 导入导出 / Colab 批量打标 / 词频精修 / 编辑冲突解决）；
-   - `#/assets/train/runs`：**轻炼丹任务与产物库**（三层能力驱动表单 / 8 阶段进度 / Loss 曲线 / 网格挑丹 / 一键入库 / 一键送入 Repair Studio）；
-   - `#/assets/train/fizgig`：**原生 Fizgig 工作台**（对标 [NativeComfyPage.tsx](../../web/src/pages/NativeComfyPage.tsx)——顶部控制台负责选数据集、选架构底模、勾选要带入 Repair Studio 的已有 LoRA、选 GPU 与空闲回收时长、展示实时 CU 消耗与 Sidecar 同步状态、以及「新标签打开原生 Fizgig / 安全关闭会话」按钮）。
-2. **双形态自然衔接**：
-   - 轻炼丹表单提供高级玩法入口提示，允许把当前选中的数据集与底模一键带到「原生 Fizgig 工作台」开机；
-   - 原生 Fizgig 会话产出的任何检查点与 Repair Studio 另存成品，均实时出现在「轻炼丹任务与产物库」的对应 `train_run` 详情页中，支持统一挑丹与一键入统一模型库。
-3. **跨页联动**：[NativeGalleryPanel.tsx](../../web/src/components/NativeGalleryPanel.tsx) 多选加入数据集；[JobsPage.tsx](../../web/src/pages/JobsPage.tsx) 筛选增加 `打标 / 轻炼丹 / 原生 Fizgig`；顶栏 `GpuStatusPopover` 展示 `training` 池状态与原生 Fizgig 空闲倒计时；挑丹入库后快捷跳转 [NativeCreatePage.tsx](../../web/src/pages/NativeCreatePage.tsx) 试用。
+### 8.1 视觉规范与组件复用原则
+- **沿用既有黑白极简设计语言**：严格使用 [styles.css](../../web/src/styles.css#L1-L64) 的 CSS 变量（`--bg`、`--card/--card-2/--card-3`、`--line/--line-strong`、`--primary/--on-primary`、`--workspace-accent`、`--warning`、`--danger`），全量兼容暗色与 `[data-theme="light"]` / `system` 亮色主题。
+- **独立 CSS Modules**：新增 `web/src/components/TrainStudio.module.css`（及必要子模块 CSS），**不再继续向 227 KB 的 `gpu.module.css` 追加新大块样式**。
+- **最大化复用既有成熟组件**：
+  - 基础原语：`Card`、`Segmented`、`InfoTip`（[ui.tsx](../../web/src/components/ui.tsx)）、`ConfirmDialog`、`ToastStack`；
+  - 算力与监控：`AccountSelectOptions`（显式选 Colab 计算账号）、`WorkflowGpuSelection`（GPU 规格与动态 CU 费率）、`StageTimelineBar`（8 阶段炼丹时间轴）、`RuntimeTelemetryCard`（VRAM/RAM/SSD 遥测条）、`InstanceCenter` 统一续期弹窗；
+  - 标注与看图：`TagCapsuleEditor`（高频词胶囊删除/标签编辑）、`GalleryViewer`（挑丹矩阵样图与热力图灯箱放大对比）、纯 SVG Loss 折线图（同 `CuDailyChart` 轻量风格，不引入重型图表库）。
+
+### 8.2 导航入口与「默认隐藏」前端偏好开关
+1. **独立一级 Tab（桌面 + 移动统一）**：在 [route-state.ts](../../web/src/lib/route-state.ts#L1-L94) 与 [App.tsx](../../web/src/App.tsx#L73-L82) 新增一级 Tab **`炼丹`**，路由统一采用：
+   - `#/train/datasets`：**数据集工作台**；
+   - `#/train/runs`：**轻炼丹任务与产物库**；
+   - `#/train/fizgig`：**原生 Fizgig 工作台**。
+2. **默认关闭的前端入口开关**：
+   - 在「设置 → 常规（`#/settings/general`）」新增用户偏好开关 **「显示炼丹工作台（进阶功能）」**，**默认关闭（`false`）**；
+   - 关闭时：桌面顶栏与移动底栏隐藏「炼丹」Tab，且作品库隐藏「加入数据集」快捷动作，保持普通生图用户界面简洁；开启后立即展示完整入口；
+   - **权限边界**：该开关**仅控制前端 UI 入口可见性，不在后端做任何能力限制**（若用户通过直接 URL 访问或调用 API，后端正常按登录态与 `owner_id` 放行）。
+
+### 8.3 炼丹工作台四块核心页面布局
+1. **顶部常驻「炼丹算力状态条」（跨 3 个子视图共享）**：
+   - 紧凑单行发丝框卡片，展示当前唯一 `POOL_TRAINING` 实例槽位状态（无实例 0 CU / 轻炼丹 Epoch 进度 / 原生 Fizgig 就绪与空闲倒计时 / `retained_idle` 热保留倒计时）、账号与 GPU 规格、实时 CU 消耗，以及快捷操作按钮（「打开原生 Fizgig ↗」「续期 / 改保留」「保存早停」「安全释放」）。
+2. **视图 1：数据集工作台（`#/train/datasets`）**：
+   - **列表态**：3–4 列网格卡片（2×2 拼图封面 + 架构徽标 + 图数/已标比例条 + 体积 + 快捷新建/导出）；
+   - **详情态（桌面左密集网格 + 右侧检查器，移动单栏 + 底部抽屉）**：顶部动作条（触发词 + `keep_tokens`、作品库/本地多图/ZIP 分片上传三按钮、白色主按钮「Colab 批量打标」、次按钮「导出 ZIP」、体检与冲突提醒条）；可折叠词频 TOP 胶囊云条；400px WebP 缩略图网格，点击单图在右侧精修 `caption` 或二选一解决批量打标冲突。
+3. **视图 2：轻炼丹面板与产物库（`#/train/runs`）**：
+   - **新建炼丹表单（三层渐进披露卡片）**：第 1 层 2×3 配方单选卡（附跳转原生 Fizgig 提示）→ 第 2 层核心常显卡（数据集、底模外链/Drive 状态、产物名/触发词、Epoch 与步数换算、验证 Prompt、显式 Colab 账号 + GPU 规格 + CU 预估、完成后策略 `跑完即毁 / 短保留 N 分钟`、软预算与安全硬上限；若检测到同规格空闲热机显示「0 等待热复用」提示）→ 第 3 层原生折叠卡高级参数（不合法组合置灰并挂 `InfoTip`）；
+   - **运行与挑丹详情态**：顶部 `StageTimelineBar` + `RuntimeTelemetryCard` + 止损按钮（「保存并早停」/「立即强停」）+ 快捷「续期/改保留」；中部纯 SVG Loss 曲线 + 可折叠脱敏尾部日志；下部 **Checkpoint × Sample Prompt 二维挑丹矩阵**（标明 `轻炼丹 / Repair Studio / 原生训练` 与 `lora_name` 分组，样图点开 `GalleryViewer` 对比，行尾提供「入库模型库」「送入 Repair Studio」「从此代续训」，底部独立提供默认不勾选的「清理未入库中间产物」）。
+4. **视图 3：原生 Fizgig 工作台（`#/train/fizgig`）**：
+   - **严格对标 [NativeComfyPage.tsx](../../web/src/pages/NativeComfyPage.tsx)**：主控卡选择显式 Colab 计算账号、GPU 规格、空闲回收预设（`5 / 15 / 30 / 60m`）、开机预挂载清单（数据集 + 架构底模 + 可选待修 LoRA）及「同步 `-state/`（默认关）」开关；未开机显示「预检并启动原生 Fizgig」，存在 `retained_idle` 热机时显示 **「5 秒热切至原生 Fizgig（免重装/免重下底模）」**，就绪后提供白色主按钮 **「新标签打开原生 Fizgig ↗」**、实时 Sidecar 同步计数与下方实时同步产物一键入库列表。
+5. **跨页联动**：[NativeGalleryPanel.tsx](../../web/src/components/NativeGalleryPanel.tsx)（前端开关开启时）支持多选加入数据集；[JobsPage.tsx](../../web/src/pages/JobsPage.tsx) 筛选增加 `打标 / 轻炼丹 / 原生 Fizgig`；[InstanceCenter.tsx](../../web/src/components/InstanceCenter.tsx) 支持展示 `training` 池标签并直接对炼丹实例进行保留策略修改、空闲续期与延长硬时限；顶栏 `GpuStatusPopover` 展示 `training` 池状态；挑丹入库后快捷跳转 [NativeCreatePage.tsx](../../web/src/pages/NativeCreatePage.tsx) 试用。
 
 ---
 
@@ -610,26 +700,32 @@ stateDiagram-v2
 
 ### 9.1 安全清单
 - **Drive 最小权限与零长效凭据外泄**：仅需既有 `drive.file` 权限；Colab VM（无论轻模式还是原生 Fizgig 模式）永不接触 Refresh Token，上传仅限白名单 Google 域名与控制面代签的 Resumable Session URL；
-- **原生 Fizgig 隔离与鉴权**：`fizgig.py --web` 仅绑定回环 `127.0.0.1:8081`，必须经主机公钥锁定的 SSH 隧道与 Studio 鉴权反代访问，严格绑定 `owner_id`，并支持 `LORA_FIZGIG_NATIVE_ENABLED` 独立关闭；
-- **ZIP 与跨号流式防护**：严格防 Zip Bomb、路径穿越与符号链接；跨账号作品导入仅走受控流式转发（零落盘、限单次数量与并发）；
-- **轻模式零 Shell 注入**：`train_worker.py` 与 `caption_batch_worker.py` 全部使用参数数组（`shell=False`），文本内容仅写入 TOML/JSON 数据文件；
+- **原生 Fizgig 隔离与鉴权**：`fizgig.py --web` 仅绑定回环 `127.0.0.1:8081`，**仅经主机公钥锁定的 Native SSH 隧道**与 Studio 鉴权反代访问，严格绑定 `owner_id`，并支持 `LORA_FIZGIG_NATIVE_ENABLED` 独立关闭；
+- **ZIP 分片、Drive 存储治理与跨号流式防护**：严格防 Zip Bomb、路径穿越、符号链接与动图上传；大 ZIP 分片落盘与重启孤儿目录自动清理；`datasets/` 与 `training-runs/` 纳入 `0016` `protected_roots` 防残留清理误删；跨账号作品导入仅走受控流式转发（零落盘、限单次数量与并发）；
+- **轻模式零 Shell 注入与日志脱敏**：`train_worker.py` 与 `caption_batch_worker.py` 全部使用参数数组（`shell=False`），文本内容仅写入 TOML/JSON 数据文件；`tail_log` 回传前剥离所有查询串与凭据；
 - **权重与校验**：仅放行通过 `.safetensors` 魔数头与 SHA-256 校验的产物入库模型库。
 
 ### 9.2 新增环境变量（`.env.example` & `api/app/config.py`）
 
+> 注：前端是否默认显示「炼丹」入口由用户设置中的前端偏好开关控制（默认关，仅控 UI 入口）；下表环境变量用于服务端运维配置与安全上限控制。
+
 | 环境变量 | 默认值 | 说明 |
 | :--- | :--- | :--- |
-| `LORA_TRAINING_ENABLED` | `1` | 炼丹总开关（`0` 隐藏入口并拒绝炼丹 API） |
+| `LORA_TRAINING_ENABLED` | `1` | 服务端运维级总开关（默认 `1`；设为 `0` 时服务端全局禁用炼丹路由） |
 | `LORA_FIZGIG_NATIVE_ENABLED` | `1` | 原生 Fizgig 交互工作台独立开关（`0` 仅保留轻炼丹 Headless 模式，关闭 8081 反代） |
 | `LORA_FIZGIG_COMMIT` | `<pinned-40-sha>` | 经 PoC 验收锁定的 `shootthesound/Fizgig` 40 位 commit SHA |
-| `LORA_FIZGIG_PUBLIC_URL` | `""` | 原生 Fizgig 独立反代域名（如 `https://fizgig.example.com`；留空时仅允许本地/独立端口模式） |
+| `LORA_FIZGIG_PUBLIC_URL` | `""` | 原生 Fizgig 独立反代域名（如 `https://fizgig.example.com`；留空时使用本地独立端口） |
+| `LORA_FIZGIG_LISTEN_PORT` | `0` | 原生 Fizgig 本地独立反代端口（`0` 关闭；如 `8791`，由 `PortListenerManager` 托管，Docker 需同步映射） |
 | `LORA_FIZGIG_IDLE_RETENTION_MINUTES` | `15` | 原生 Fizgig 无训练且无代理访问时的默认空闲自动回收分钟数（`5..60`） |
-| `LORA_TRAIN_MAX_RUNTIME_MINUTES` | `360` | 单次炼丹/原生会话默认绝对硬时限上限（分钟，`30..720`） |
-| `LORA_TRAIN_GRACEFUL_STOP_LEAD_MINUTES` | `10` | 距绝对硬时限提前触发 `.pause_requested` 的缓冲分钟数 |
+| `LORA_TRAIN_MAX_POST_IDLE_MINUTES` | `60` | 轻炼丹完成后保留（`retained_idle`）单次可选最大分钟数（实例中心可按需续期） |
+| `LORA_TRAIN_MAX_RUNTIME_MINUTES` | `360` | 单次炼丹/原生会话默认安全硬时限上限（分钟，`30..720`，运行中可在实例中心勾选 `extend_hard_deadline` 延展） |
+| `LORA_TRAIN_GRACEFUL_STOP_LEAD_MINUTES` | `10` | 距安全硬时限提前触发 `.pause_requested` 的缓冲分钟数 |
 | `LORA_TRAIN_GRACEFUL_UPLOAD_TIMEOUT_SECONDS` | `360` | 进入优雅停止后的存盘上传截止窗口上限（秒），超时强收 VM |
+| `LORA_FIZGIG_MAX_SYNC_FILE_MB` | `4096` | Sidecar 单文件自动回传 Drive 的体积上限（MiB，防原生全微调误传撑爆配额） |
 | `LORA_TRAIN_ENV_CACHE_ENABLED` | `0` | **首版默认关闭** Drive 可执行 `venv` 缓存（待锁文件/ABI/校验契约完备后再评估） |
 | `LORA_DATASET_MAX_IMAGES` | `500` | 单数据集最大图片数 |
-| `LORA_DATASET_MAX_ZIP_MB` | `2048` | 本地 ZIP 导入单包体积上限（MiB） |
+| `LORA_DATASET_MAX_ZIP_MB` | `2048` | 本地 ZIP 分片导入单包体积上限（MiB） |
+| `LORA_DATASET_UPLOAD_CHUNK_MB` | `64` | 本地 ZIP 分片上传单片体积上限（MiB，适配 `main.py` 与前置反代 100 MiB 限制） |
 | `LORA_DATASET_MAX_EXPORT_MB` | `4096` | 标准 ZIP 导出单包体积上限（MiB）与临时盘预算基线 |
 | `LORA_DATASET_EXPORT_MAX_CONCURRENCY` | `2` | 全局同时导出 ZIP 的最大并发数（单用户固定为 `1`） |
 | `LORA_DATASET_ALLOW_CROSS_ACCOUNT_IMPORT` | `1` | `1` 允许跨 Drive 账号作品走 16 MiB 流式转发导入；`0` 预检直接拒绝 |
@@ -638,41 +734,55 @@ stateDiagram-v2
 
 ---
 
-## 10. 分期实施路线与自动化验收标准
+## 10. 分期实施路线、离线 Mock 契约与自动化验收标准
+
+> **首版范围边界**：P1–P3 阶段聚焦 Web 工作台与 HTTP API 闭环，**暂不接入 `ccs` CLI（`packages/studio-client`）与 MCP（`api/app/mcp_server.py`）**，待功能充分稳定后再统一规划 CLI/MCP 暴露。
+
+### 10.0 离线 Mock 仿真契约（`GPU_REAL_ENABLED=0`）
+为保证全部高危边界零真 GPU 可回归，扩展现有 Mock Provider 与测试夹具支持以下仿真钩子：
+- `mock_train_profile`：可编程推进 8 阶段进度、增量 `loss_points`、验证样图缩略图、`tail_log` 与代际 `state/epoch-N` 产出；
+- `mock_pause_delay_seconds` / `mock_upload_fault`：注入 `.pause_requested` 延迟、Drive 上传持续失败（触发 360s 优雅窗口截断）与分块 401/410 触发 Session URL 重建；
+- `mock_runtime_preempt_at_step`：模拟 Colab 意外抢占（`runtime missing`），验证按是否存在已核验 state 分别转 `interrupted_resumable` 或 `failed`；
+- `mock_fizgig_http_server`：本地环回测试桩模拟 `127.0.0.1:8081` HTTP/SSE/WS 与鉴权头检验，覆盖 `fizgig_proxy` 鉴权、handoff JTI 防重放、热切挂起/恢复与双信号空闲回收。
 
 ### 阶段 1：一站式数据集工作台 + Colab 批量打标（迁移 `0017_lora_datasets.py`）
 - **交付范围**：
-  - `0017_lora_datasets.py`、`dataset_service.py`、`caption_batch_worker.py`、数据集与批量打标路由及前端工作台；
-  - 作品库导入（含同/跨号预检）、多图/ZIP 安全导入、标准同目录 ZIP + `dataset.toml` 导出（含并发与临时盘清理）；
-  - Colab CPU WD14 与 T4 常驻 `llama-server` 批量打标、原生借用二选一、可重放待确认日志与条目乐观锁冲突保护。
+  - `0017_lora_datasets.py`（含 `train_dataset_imports` 与 `idempotency_key` 唯一索引）、`dataset_service.py`、`caption_batch_worker.py`、数据集与批量打标路由及前端工作台（含「设置 → 常规」默认关闭的入口开关）；
+  - `0016` Drive 存储治理联动（`drive_usage` 独立分类、`protected_roots` 保护 `datasets/` 与 `training-runs/`、存在数据集时锁定存储账号切换）与 `reconcile_training_on_startup`；
+  - 作品库导入（含同/跨号预检）、多图标准化导入（EXIF 矫正/RGBA 合成/拒动图）、大 ZIP 分片异步安全导入、标准同目录 ZIP + `dataset.toml` 导出（含并发与临时盘清理）；
+  - Colab CPU WD14 与 T4 常驻 `llama-server` 批量打标（含 `anima-dual` 规范拼接）、原生借用二选一、可重放待确认日志与条目乐观锁冲突保护（含 `batch-caption-edit` 递增 `version`）。
 - **验收门禁**：
-  - **离线自动化测试覆盖**：ZIP 攻击边界（Zip Bomb / 路径穿越 / 去重 / 配对）、跨 Drive 账号作品导入与拒绝分支、导出临时盘上限与客户端断开清理、批量打标轮询落后多批次/重复回报/控制面重启恢复/并发人工编辑冲突保护、原生借用互斥围栏冲突；
+  - **离线自动化测试覆盖**：ZIP 攻击边界（Zip Bomb / 路径穿越 / 去重 / 配对 / 分片断点重试与重启清理）、`drive_storage_governance` `studio_other_cleanup` 不误删 `datasets/`、跨 Drive 账号作品导入与拒绝分支、导出临时盘上限与客户端断开清理、批量打标轮询落后多批次/重复回报/控制面重启恢复/与单图及批处理编辑并发冲突保护、原生借用互斥围栏冲突、前端开关默认关闭不阻断后端 API；
   - **真实 Colab 冒烟**：CPU WD14 扫 30 张图、T4 Qwen3-VL 扫 20 张图增量落库并自动释放实例；用真实 Fizgig CLI 读取导出的 ZIP 包验证 `dataset.toml` 与同目录 `.txt` 可直接解析。
 
 ### 阶段 2 前置门禁：Fizgig 双形态 Colab 实测 PoC（编码前必过）
-- 使用锁定 commit 的 `shootthesound/Fizgig` 在真实 Colab T4 与 L4 上完成第 5.2 节全部 6 项验收：
+- 使用锁定 commit 的 `shootthesound/Fizgig` 在真实 Colab T4 与 L4 上完成第 5.2 节全部 7 项验收：
   1. `uv` 冷启动装环境耗时与精简依赖锁文件定案；
   2. Headless CLI 跑通 Anima 短训、有限 Loss、采样出图、`.pause_requested` 早停耗时、`--resume` 续训，并在原生 ComfyUI 确认 LoRA 生效；
-  3. `--web --host 127.0.0.1 --port 8081` 经 `native_ssh` + 独立 Host/端口反代跑通原生 WebUI、`prefs.json` 注入单文件模型库、Heatmaps 与 Repair Studio 导出。
+  3. `--web --host 127.0.0.1 --port 8081` 经 Native SSH + 独立 Host/端口反代跑通原生 WebUI、**锁定精确鉴权协议与免密注入方案**、`prefs.json` 注入单文件模型库、Heatmaps 与 Repair Studio 导出；
+  4. 同机 Headless ↔ Native WebUI 热切时的显存释放与配置重载。
 
-### 阶段 2：轻炼丹闭环（Anima）+ 原生 Fizgig 工作台（迁移 `0018_lora_training_runs.py`）
+### 阶段 2：轻炼丹闭环（Anima）+ 原生 Fizgig 工作台 + 同机热复用（迁移 `0018_lora_training_runs.py`）
 - **交付范围**：
-  - `0018_lora_training_runs.py`、`POOL_TRAINING` 池隔离、`FizgigBackend`、`train_worker.py`（Headless CLI + Native WebUI 双模式与 Output Sync Sidecar）、`native_ssh.py` 端口参数化、`fizgig_proxy.py`、`fizgig_session_service.py`、`cu_guard.py` 训练池温和/强制熔断联动；
-  - Anima 角色/画风轻炼丹配方、原生 Fizgig 控制台（挂载数据集/底模/待修 LoRA、独立反代打开、双信号空闲回收）、在线 Loss/样图、两段式仅复制挑丹入库与独立清理接口。
+  - `0018_lora_training_runs.py`、`POOL_TRAINING` 单实例槽位与方案 C 热复用、`FizgigBackend`、`train_worker.py`（Headless CLI + Native WebUI 双模式、Output Sync Sidecar、L1/L2 同机看门狗与本地旧 state 清理）；
+  - Native SSH 通用隧道改造（`native_connection.py` / `native_ssh.py` / `native_relay.py` / `port_listeners.py` / `api_access.py`，仅走 Native SSH 不适配 CF 隧道）、`fizgig_proxy.py`、`fizgig_session_service.py`；
+  - 实例中心统一续期联动（`instances.retention` 支持 `POOL_TRAINING` 完成后保留策略、空闲续期与 `extend_hard_deadline`）、`ccu.py` 记账与单实例预算口径、`cu_guard.py` 温和/强制熔断、L0 TFE 保活；
+  - Anima 角色/画风轻炼丹配方（底模默认 `external_first`）、原生 Fizgig 控制台、在线 Loss/样图/脱敏尾部日志、两段式仅复制挑丹入库（`model_type="loras"`）与独立清理接口。
 - **验收门禁**：
   - **离线自动化测试覆盖**：
-    - 四池硬隔离（确认 `training` 不可被 `reverse` 借用，且单用户原生 Fizgig 会话互斥）；
-    - **原生 Fizgig 代理与安全边界**：未登录/跨 `owner_id` 拒绝访问、一次性 handoff JTI 防重放、`LORA_FIZGIG_NATIVE_ENABLED=0` 拒绝启动与代理、双信号空闲回收（`training_active=true` 时不误杀，空闲超阈值自动同步释放）；
-    - **止损故障注入**：Drive 持续上传失败触发优雅窗口超时强制回收、VPS 重启后停止指令幂等重投、保存上传期间触发余额底线强制熔断立即抢占回收；
-    - **凭据过期模拟**：首次保存前 OAuth 过期、Sidecar 分块上传期间 401/410 触发控制面重建 Resumable Upload Session；
+    - **四池硬隔离与单实例槽位热复用**：确认 `training` 不可被 `reverse` 借用；同用户最多 1 个活跃 `lora_train` 且最多 1 台活跃 `POOL_TRAINING` VM；验证 `lora_train → retained_idle → fizgig_native` 热切与空闲 `fizgig_native → 挂起 8081 → lora_train` 进程互斥；
+    - **生命周期、续期与保活**：验证运行中在实例中心把 `save` 改为 `retain`、空闲态续期、`extend_hard_deadline` 顺延 `soft_deadline_epoch`、L0 保活触发、以及 `runtime missing` 按是否存在已核验 state 正确迁移为 `interrupted_resumable` 或 `failed`；
+    - **原生 Fizgig 代理与安全边界**：未登录/跨 `owner_id` 拒绝访问、一次性 handoff JTI 防重放、SSH `403/404` 清晰报错且不走 CF 降级、`_refresh_idle` 不误调 ComfyUI `/queue`、`LORA_FIZGIG_NATIVE_ENABLED=0` 拒绝启动与代理、双信号空闲回收（`training_active=true` 时不误杀）；
+    - **止损故障注入与单实例预算**：Drive 持续上传失败触发优雅窗口超时强制回收、VPS 重启后停止指令幂等重投、保存上传期间触发余额底线强制熔断立即抢占回收、同账号并发原生 ComfyUI 时 `max_cu_budget` 仅按本炼丹实例分摊计算；
+    - **凭据过期与存储治理**：首次保存前 OAuth 过期、Sidecar 分块上传期间 401/410 触发重建 Session URL、`drive_storage_governance` 保护 `training-runs/` 与活跃训练底模；
     - **入库与清理边界**：Drive 复制成功后 DB 写入失败幂等重试、重复入库幂等、活跃训练/活跃原生会话/被续训引用状态下清理返回 `409`。
   - **真实 Colab 端到端**：
-    - 路径 A（轻炼丹）：发起 Anima Headless 炼丹 → 在线看 Loss/样图 → 验证主动早停与自然跑完各一次 → 自动释放 VM → 挑丹入库并在原生 ComfyUI 创作页出图生效；
-    - 路径 B（原生 Fizgig）：一键挂载数据集与已训 LoRA 启动原生 Fizgig → 浏览器经鉴权反代打开原生 WebUI → 查看 Heatmaps 并在 Repair Studio 调块保存新权重 → 确认 Sidecar 自动同步回 Drive 且可在 Studio 一键入库 → 验证空闲超时或手动关闭自动释放 VM。
+    - 路径 A（轻炼丹 + 热切）：显式选号发起 Anima Headless 炼丹（外链直拉底模 + 选完成后保留 15 分钟）→ 在线看 Loss/样图/尾部日志 → 完成后 5 秒热切进原生 Fizgig 看 Heatmaps 并在 Repair Studio 调块保存新权重 → 确认 Sidecar 自动同步回 Drive 且可在 Studio 一键入库并在原生 ComfyUI 出图生效；
+    - 路径 B（续期与早停）：验证运行中通过「监控 → 实例中心」延长硬时限与主动早停各一次，确认空闲超时或手动关闭自动释放 VM。
 
 ### 阶段 3：横向扩展 Krea-2 & MOSS-Image 配方 + 断点续训全开 + 修丹闭环打磨
 - **交付范围**：
-  - 在 `FizgigBackend` 接入 Krea-2 RAW（含 L4 `auto` 量化 + `--speed_lora` 预览）与 MOSS-Image Base（含 9B TE 预缓存与推荐调度）4 套轻炼丹配方及原生工作台一键底模预设；
+  - 在 `FizgigBackend` 接入 Krea-2 RAW（含 L4 `auto` 量化 + `--speed_lora` 预览）与 MOSS-Image Base（含 9B TE 预缓存与推荐调度）4 套轻炼丹配方及原生工作台一键底模预设（默认外链绑定 + 可选入 Drive）；
   - 开放显式「从已核验代际 `state/epoch-<N>/` 断点续训」（`--resume`）与「挑丹卡片 / 模型库 LoRA → 一键送入原生 Fizgig Repair Studio 精修」快捷链路；
   - 同步补充用户文档（`docs/LORA_TRAINING.md`）并更新 `README.md` 与 `docs/RUNTIME_PROTOCOL.md` 索引。
 - **验收门禁**：
