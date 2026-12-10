@@ -891,6 +891,21 @@ def _run_opencv_pip(command: list[str], env: dict) -> None:
         raise RuntimeError(f'LayerStyle OpenCV {command[4]} failed: {detail[-600:]}')
 
 
+_PIP_RESOLVER_WARNING_RE = re.compile(
+    r"(?im)^ERROR:\s*pip's dependency resolver does not currently take into account.*$"
+)
+
+
+def _strip_pip_resolver_conflict_warnings(log: str) -> str:
+    """Remove pip's non-fatal post-install dependency-resolver banner before ERROR scanning.
+
+    Colab base images frequently ship pre-installed system packages (e.g. bigframes, cudf)
+    whose version pins conflict with venv packages even when pip exits 0. Real venv-scoped
+    compatibility is enforced immediately afterward by ``_run_pip_check()``.
+    """
+    return _PIP_RESOLVER_WARNING_RE.sub("", log)
+
+
 def _run_pip_check(
     py_bin: str, env: dict, venv_dir: Path | None, *,
     timeout: int | None = None, opencv_aliases: set[tuple[str, str]] | None = None,
@@ -1266,6 +1281,8 @@ class Persistence:
         if plugins is None or not env_flag('NATIVE_FAST_SCAN', True):
             plugins = inventory(self.nodes)
         if not plugins:
+            (self.root / 'plugin-errors.json').unlink(missing_ok=True)
+            self.error = None
             return None
         protected = protect_environment(self.root)
         key = self._dependency_key(plugins, protected)
@@ -1368,7 +1385,11 @@ class Persistence:
                 raise RuntimeError('Manager dependency restore could not finish: ' + type(exc).__name__) from None
             log = result.stdout + '\n' + result.stderr
             # Manager versions can swallow execute_install_script's False return value.
-            if result.returncode or re.search(r'(?im)(?:^ERROR:|Traceback|installation failed|Failed to install|\[ERROR\])', log):
+            # Strip pip's post-install dependency-resolver banner (Colab pre-installed system
+            # packages like bigframes trigger `ERROR: pip's dependency resolver...` even on
+            # exit 0); actual venv compatibility is checked below by `_run_pip_check()`.
+            filtered_log = _strip_pip_resolver_conflict_warnings(log) if result.returncode == 0 else log
+            if result.returncode or re.search(r'(?im)(?:^ERROR:|Traceback|installation failed|Failed to install|\[ERROR\])', filtered_log):
                 error = {'plugins': [p['path'] for p in plugins], 'error': 'Manager dependency restore failed; see local plugin-dependencies.log',
                          'detail': SECRET.sub(b'[redacted]', log.encode()).decode(errors='replace')[-3000:]}
                 atomic(self.root / 'plugin-errors.json', error)
@@ -1526,10 +1547,13 @@ class Persistence:
             self.publish_json(manifest, 'history/' + manifest['generation'] + '.json')
             self.publish_json(manifest, 'pending.json')
             atomic(self.root / 'plugins-pending.json', {'source': fingerprint, 'manifest': manifest})
-        if self.boot == fingerprint and (not self.manifest or self.manifest['generation'] != manifest['generation']):
-            self.publish_json(manifest, 'head.json')
-            atomic(self.root / 'plugins-verified.json', manifest)
-            self.manifest = manifest
+        if self.boot == fingerprint:
+            if not self.manifest or self.manifest['generation'] != manifest['generation']:
+                self.publish_json(manifest, 'head.json')
+                atomic(self.root / 'plugins-verified.json', manifest)
+                self.manifest = manifest
+            (self.root / 'plugin-errors.json').unlink(missing_ok=True)
+            self.error = None
         return True
 
     _INV_CACHE_TTL_SECONDS = 60.0

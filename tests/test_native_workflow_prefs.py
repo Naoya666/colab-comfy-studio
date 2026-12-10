@@ -285,3 +285,13 @@ def test_http_routes_merge_prefs_and_record_last_prepared_at(tmp_path: Path, mon
         assert ws_by_path["Krea2-Turbo.json"]["category"] == "Krea2"
         assert ws_by_path["Krea2-Turbo.json"]["favorite"] is True
         assert ws_by_path["Anima-原始备份.json"]["hidden"] is True
+
+        # update_prefs also accepts the {"comfy:<path>": {...}} dict format returned by prefs_get
+        patched_dict = native_workflow_prefs.update_prefs(
+            repo,
+            "owner",
+            {"items": {"comfy:Krea2-Turbo.json": {"display_name": "Krea2 Dict Patch", "favorite": False}}},
+            drive_account_id="acc-drive-1",
+        )
+        assert patched_dict["items"]["comfy:Krea2-Turbo.json"]["display_name"] == "Krea2 Dict Patch"
+        assert patched_dict["items"]["comfy:Krea2-Turbo.json"]["favorite"] is False

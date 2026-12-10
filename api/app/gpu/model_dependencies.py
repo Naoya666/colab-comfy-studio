@@ -796,15 +796,18 @@ def scan(workflow, *, node_types=None, include_hints=False):
     if include_hints:
         known_node_refs = set()
         known_global_refs = set()
+        widget_node_dirs: set[tuple[str, str]] = set()
         for d in dependencies:
             if d["status"] == "manual_review":
                 continue
+            norm_dir = directory_map.get(d["model_type"], d["model_type"])
             known_node_refs.add((d["node_id"], d["reference"]))
-            known_global_refs.add((d["reference"], directory_map.get(d["model_type"], d["model_type"])))
+            known_global_refs.add((d["reference"], norm_dir))
+            widget_node_dirs.add((d["node_id"], norm_dir))
             if d.get("raw_reference"):
                 known_node_refs.add((d["node_id"], d["raw_reference"]))
                 known_global_refs.add((d["raw_reference"], "ultralytics"))
-                known_global_refs.add((d["raw_reference"], directory_map.get(d["model_type"], d["model_type"])))
+                known_global_refs.add((d["raw_reference"], norm_dir))
         resolved_unknown_nodes = set()
 
         # Fallback 1: explicit node properties.models & top-level workflow.models metadata.
@@ -827,20 +830,24 @@ def scan(workflow, *, node_types=None, include_hints=False):
             for name, hint_items in grouped.items():
                 first_dir = next((h.get("directory") for h in hint_items if isinstance(h.get("directory"), str)), None)
                 category = _resolve_hint_category(first_dir, directory_map, node_type=node_type, field="properties.models", ref=name)
+                cat_dir = directory_map.get(category, category)
+                is_stale = (node_id, cat_dir) in widget_node_dirs
                 append(
                     node_id,
                     node_type,
                     "properties.models",
                     name,
                     category,
-                    not bypassed,
+                    False if is_stale else (not bypassed),
                     bypassed=bypassed,
                     detected_via="metadata",
                 )
                 dep = dependencies[-1]
+                if is_stale:
+                    dep["stale_metadata"] = True
                 _apply_hint_metadata(dep, hint_items)
                 known_node_refs.add((node_id, name))
-                known_global_refs.add((name, directory_map.get(category, category)))
+                known_global_refs.add((name, cat_dir))
                 resolved_unknown_nodes.add(node_id)
 
         if isinstance(global_hints, list):

@@ -82,6 +82,8 @@ def build_native_st_template(
     graph: Mapping[str, Mapping[str, Any]],
     *,
     placeholders: Mapping[str, bool] | None = None,
+    include_nl: bool = False,
+    prompt_placeholder: str | None = None,
 ) -> dict[str, Any]:
     """Turn a working ComfyUI API graph into a SillyTavern / Native Relay placeholder template."""
     enabled = {
@@ -92,6 +94,11 @@ def build_native_st_template(
         "height": True,
         **(dict(placeholders) if isinstance(placeholders, Mapping) else {}),
     }
+    pos_marker = (
+        prompt_placeholder.strip()
+        if isinstance(prompt_placeholder, str) and prompt_placeholder.strip()
+        else ("%prompt%\n%nl%" if (include_nl or enabled.get("nl")) else "%prompt%")
+    )
     template = copy.deepcopy(dict(graph))
     prompt_roles = _find_prompt_roles(template)
     ordered_nodes = sorted(template.items(), key=lambda kv: (int(kv[0]) if kv[0].isdigit() else 10**9, kv[0]))
@@ -113,7 +120,9 @@ def build_native_st_template(
                 role = prompt_roles.get(nid) or ("negative" if _NEGATIVE_TITLE_RE.search(title) else "positive")
                 if role == "positive" and enabled.get("prompt") and "%prompt%" not in bindings:
                     bindings["%prompt%"] = {"node": nid, "class_type": cls, "input": text_field, "original": inputs[text_field]}
-                    inputs[text_field] = "%prompt%"
+                    if "%nl%" in pos_marker:
+                        bindings["%nl%"] = {"node": nid, "class_type": cls, "input": text_field, "original": inputs[text_field]}
+                    inputs[text_field] = pos_marker
                 elif role == "negative" and enabled.get("negative_prompt") and "%negative_prompt%" not in bindings:
                     bindings["%negative_prompt%"] = {"node": nid, "class_type": cls, "input": text_field, "original": inputs[text_field]}
                     inputs[text_field] = "%negative_prompt%"

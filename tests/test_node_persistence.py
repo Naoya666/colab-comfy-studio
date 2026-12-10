@@ -1086,3 +1086,80 @@ def test_pip_check_ignores_unrelated_system_packages_but_fails_closed_for_venv_a
     ok, detail = p._run_pip_check('python', {}, None)
     assert ok is False and 'holidays' in detail
 
+
+def test_pip_resolver_warning_not_fatal_and_stale_plugin_errors_cleared(tmp_path, monkeypatch):
+    root = tmp_path / 'native'
+    comfy = tmp_path / 'ComfyUI'
+    nodes = comfy / 'custom_nodes'
+    user = tmp_path / 'user'
+    root.mkdir()
+    nodes.mkdir(parents=True)
+    user.mkdir()
+
+    # 1. Helper strips only pip's post-install resolver banner, preserving real ERROR lines
+    banner_log = (
+        "Successfully installed foo-1.0\n"
+        "ERROR: pip's dependency resolver does not currently take into account all the packages that are installed. "
+        "This behaviour is the source of the following dependency conflicts.\n"
+        "bigframes 2.53.0 requires python-dateutil<3,>=2.8.2, but you have python-dateutil 4.0.0 which is incompatible.\n"
+    )
+    cleaned = p._strip_pip_resolver_conflict_warnings(banner_log)
+    assert 'ERROR:' not in cleaned
+
+    real_err_log = "ERROR: Could not find a version that satisfies the requirement nonexistent-pkg==99.0\n"
+    assert 'ERROR:' in p._strip_pip_resolver_conflict_warnings(real_err_log)
+
+    # 2. dependencies() with restore-dependencies returning 0 + bigframes resolver banner succeeds
+    plug = nodes / 'demo_plugin'
+    plug.mkdir()
+    (plug / '__init__.py').write_text('NODE_CLASS_MAPPINGS = {}\n')
+    (plug / 'requirements.txt').write_text('foo==1.0\n')
+    (root / 'plugin-errors.json').write_text('{"error": "stale error"}')
+
+    pers = p.Persistence(root, comfy, user)
+    monkeypatch.setenv('NATIVE_BATCH_PLUGIN_PIP', '0')
+    monkeypatch.setattr(p, 'protect_environment', lambda _r: {'torch': '2.10.0'})
+    monkeypatch.setattr(p, '_resolve_manager_cli', lambda *_a, **_kw: tmp_path / 'cm-cli.py')
+    monkeypatch.setattr(p, '_run_pip_check', lambda *_a, **_kw: (True, ''))
+    monkeypatch.setattr(
+        p.subprocess,
+        'run',
+        lambda *_a, **_kw: SimpleNamespace(returncode=0, stdout=banner_log, stderr=''),
+    )
+    dep_key = pers.dependencies()
+    assert dep_key is not None
+    assert not (root / 'plugin-errors.json').exists()
+
+    # 3. Genuine ERROR line still fails even when Manager swallows exit code (returncode=0)
+    (root / 'plugin-dependencies.json').unlink(missing_ok=True)
+    monkeypatch.setattr(
+        p.subprocess,
+        'run',
+        lambda *_a, **_kw: SimpleNamespace(returncode=0, stdout='', stderr=real_err_log),
+    )
+    with pytest.raises(RuntimeError, match='Manager dependency restore failed'):
+        pers.dependencies()
+    assert (root / 'plugin-errors.json').exists()
+
+    # 4. Removing all plugins and calling dependencies() clears stale plugin-errors.json
+    import shutil
+    shutil.rmtree(plug)
+    pers.error = 'stale'
+    assert pers.dependencies() is None
+    assert not (root / 'plugin-errors.json').exists()
+    assert pers.error is None
+
+    # 5. tick() converging back to boot fingerprint clears stale plugin-errors.json
+    (root / 'plugin-errors.json').write_text('{"error": "stale rollback error"}')
+    pers.error = 'stale rollback error'
+    cur_plugins = p.inventory(nodes)
+    cur_fp = p.digest(cur_plugins)
+    pers.boot = cur_fp
+    pers.previous = cur_fp
+    pers.stable_since = 0.0
+    pers.manifest = {'schema': 1, 'plugins': cur_plugins, 'generation': cur_fp}
+    (root / 'plugins-pending.json').write_text(json.dumps({'source': cur_fp, 'manifest': pers.manifest}))
+    assert pers.tick(busy=False, now=100.0) is True
+    assert not (root / 'plugin-errors.json').exists()
+    assert pers.error is None
+

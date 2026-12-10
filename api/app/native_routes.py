@@ -590,7 +590,12 @@ async def check_native_api_workflow(body: dict, request: Request, user=Depends(c
     generated = None
     graph = raw_workflow
     if body.get("generate_template") is True:
-        generated = build_native_st_template(raw_workflow, placeholders=body.get("placeholders"))
+        generated = build_native_st_template(
+            raw_workflow,
+            placeholders=body.get("placeholders"),
+            include_nl=bool(body.get("include_nl")),
+            prompt_placeholder=body.get("prompt_placeholder") if isinstance(body.get("prompt_placeholder"), str) else None,
+        )
         graph = generated["template"]
 
     markers = _collect_markers(graph)
@@ -2529,6 +2534,8 @@ async def export_native_workflow_tavern(
     path: str = Query(...),
     source: str = Query(default="comfy"),
     include_fixed_prompts: bool = Query(default=True),
+    include_nl: bool = Query(default=False),
+    prompt_placeholder: str | None = Query(default=None),
     account_id: str | None = Query(default=None),
     user=Depends(current_user),
 ):
@@ -2553,6 +2560,8 @@ async def export_native_workflow_tavern(
         custom_fields=custom_fields,
         fixed_prompts=fixed_prompts,
         include_fixed_prompts=include_fixed_prompts,
+        include_nl=include_nl,
+        prompt_placeholder=prompt_placeholder,
     )
     pref_key = native_workflow_prefs.workflow_key(source, relpath)
     title = (
@@ -3838,5 +3847,10 @@ async def delete_native_create_preset(
         preset_id,
         drive_account_id=drive_account_id,
     )
-    return ok({"deleted": deleted, "id": preset_id}, request)
+    payload: dict[str, Any] = {"deleted": deleted, "id": preset_id, "path": norm_path, "source": source}
+    if not deleted:
+        prefs = await asyncio.to_thread(native_workflow_prefs.load_prefs, repo, user["id"], drive_account_id)
+        key = native_workflow_prefs.workflow_key(source, norm_path)
+        payload["reason"] = "preset_not_found" if key in (prefs.get("items") or {}) else "workflow_not_found"
+    return ok(payload, request)
 

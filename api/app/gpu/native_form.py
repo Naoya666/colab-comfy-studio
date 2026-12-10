@@ -2037,18 +2037,27 @@ def build_tavern_template(
     custom_fields: list[dict[str, Any]] | None = None,
     fixed_prompts: Mapping[str, Any] | None = None,
     include_fixed_prompts: bool = True,
+    include_nl: bool = False,
+    prompt_placeholder: str | None = None,
 ) -> dict[str, Any]:
     """Convert an executable ComfyUI API graph into a SillyTavern placeholder template JSON.
 
     Replaces auto-detected positive/negative prompts, width, height, and seed inputs with
     SillyTavern standard markers (`%prompt%`, `%negative_prompt%`, `%width%`, `%height%`, `%seed%`).
+    When ``include_nl=True``, injects ``%prompt%\\n%nl%`` for dual-channel Tavern plugins unless
+    an explicit ``prompt_placeholder`` is provided.
     """
     extracted = inspect_api_graph_form(graph, custom_fields=custom_fields)
     fields = extracted["fields"]
     patched = copy.deepcopy(dict(graph))
 
+    pos_marker = (
+        prompt_placeholder.strip()
+        if isinstance(prompt_placeholder, str) and prompt_placeholder.strip()
+        else ("%prompt%\n%nl%" if include_nl else "%prompt%")
+    )
     marker_by_key = {
-        "positive_prompt": "%prompt%",
+        "positive_prompt": pos_marker,
         "negative_prompt": "%negative_prompt%",
         "width": "%width%",
         "height": "%height%",

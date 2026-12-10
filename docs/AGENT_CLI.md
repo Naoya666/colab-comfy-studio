@@ -42,7 +42,7 @@ uv run ccs status
 |---|---|
 | 全局预检 | `uv run ccs status`、`accounts list --idle-only` |
 | 原生快捷创作（推荐日常生图） | `uv run ccs create schema demo.json`、`create run demo.json --set positive="..." --image image=./ref.png --prep --out ./out`、`create status <pid> --wait`、`create fixed-prompts` / `create presets` |
-| 13 套内置原生预设 | `uv run ccs native presets list`、`native presets import <preset_id>` |
+| 15 套内置原生预设 | `uv run ccs native presets list`、`native presets import <preset_id>` |
 | M1 模型盘点与去重 | `uv run ccs models inspect wf.json`、`models search <词>`、`models resolve <url>`、`models drive-usage` |
 | M2 模型入库与维护 | `uv run ccs models add --url <url> --type loras --wait`、`models check <id>`、`models update <id> ...`、`models delete <id>` |
 | M3 原生跑通 | `uv run ccs native start --gpu L4 --storage local --wait`、`native prep wf.json --wait`（或 `--ref comfy:demo.json`）、`native run wf.json --prep --out ./out` |

@@ -1305,12 +1305,15 @@ def test_search_civitai_nsfw_creator_filters_and_rich_metadata():
         ("civitai.com", {"limit": "10", "nsfw": "false", "username": "12snow", "types": "LORA"})
     ]
 
-    # 3. Source="all" with model_type filters Civitai only and warns that Hugging Face was skipped.
+    # 3. Source="all" with model_type filters Civitai and keeps HF keyword search with a warning.
     seen.clear()
     cands_all_typed, warnings_all_typed = sources.search_with_warnings("ashima", source="all", model_type="loras")
-    assert len(cands_all_typed) == 1
-    assert cands_all_typed[0]["source"] == "civitai"
-    assert seen == [("civitai.com", {"limit": "20", "nsfw": "true", "query": "ashima", "types": "LORA"})]
+    assert len(cands_all_typed) == 2
+    assert {c["source"] for c in cands_all_typed} == {"civitai", "huggingface"}
+    assert seen == [
+        ("civitai.com", {"limit": "20", "nsfw": "true", "query": "ashima", "types": "LORA"}),
+        ("huggingface.co", {"limit": "20", "search": "ashima"}),
+    ]
     assert len(warnings_all_typed) == 1 and "Hugging Face" in warnings_all_typed[0]
 
     # 4. Explicit Hugging Face + model_type or unknown model_type fails fast without sending unfiltered requests.
@@ -1614,10 +1617,11 @@ def test_search_civitai_red_base_model_dedup_and_token_forwarding():
         ("huggingface", "https://huggingface.co/org/style-lora"),
     ]
 
-    # 3. base_model on source="all" skips HF with warning; on source="huggingface" fails fast.
+    # 3. base_model on source="all" keeps HF keyword search with warning; on source="huggingface" fails fast.
     seen.clear()
     typed_base, base_warnings = sources.search_with_warnings("style", source="all", base_model="Illustrious")
-    assert len(typed_base) == 1
+    assert len(typed_base) == 2
+    assert {c["source"] for c in typed_base} == {"civitai", "huggingface"}
     assert any("Hugging Face" in w and "底模" in w for w in base_warnings)
     with pytest.raises(ModelError, match="底模"):
         sources.search_with_warnings("style", source="huggingface", base_model="Illustrious")
@@ -1696,3 +1700,133 @@ def test_civitai_com_404_auto_fallback_to_red_and_short_hash_resolve():
         sources.resolve({"sha256": "abcde12345"})
     with pytest.raises(ModelError, match="8–64"):
         sources.resolve({"hash": "not-a-hash"})
+
+
+def test_civitai_obfuscated_nsfw_filename_recovery():
+    """When Civitai version/hash APIs obfuscate NSFW filenames as LoRA.safetensors, recover real name via /models/{id}."""
+    obfuscated_version = {
+        "id": 90012,
+        "modelId": 80012,
+        "name": "v2",
+        "baseModel": "Illustrious",
+        "model": {"name": "Z3 Style", "type": "LORA", "nsfw": True},
+        "files": [
+            {
+                "id": 30012,
+                "name": "LoRA.safetensors",
+                "sizeKB": 4096,
+                "hashes": {"SHA256": HASH.upper(), "AutoV2": "DEADBEEF01"},
+                "downloadUrl": "https://civitai.com/api/download/models/90012",
+            }
+        ],
+    }
+    parent_model = {
+        "id": 80012,
+        "name": "Z3 Style",
+        "type": "LORA",
+        "nsfw": True,
+        "modelVersions": [
+            {
+                "id": 90012,
+                "name": "v2",
+                "baseModel": "Illustrious",
+                "files": [
+                    {
+                        "id": 30012,
+                        "name": "z3-V2_purged.safetensors",
+                        "sizeKB": 4096,
+                        "hashes": {"SHA256": HASH.upper()},
+                        "downloadUrl": "https://civitai.com/api/download/models/90012",
+                    }
+                ],
+            }
+        ],
+    }
+
+    def handler(request):
+        if request.url.path == "/api/v1/model-versions/90012":
+            return httpx.Response(200, json=obfuscated_version)
+        if request.url.path == "/api/v1/model-versions/by-hash/DEADBEEF01":
+            return httpx.Response(200, json=obfuscated_version)
+        if request.url.path == "/api/v1/models/80012":
+            return httpx.Response(200, json=parent_model)
+        return httpx.Response(404)
+
+    sources = Sources(source_http(handler, {"civitai": "key"}))
+
+    # Version URL recovers real filename instead of LoRA.safetensors
+    by_ver = sources.resolve({"url": "https://civitai.com/models/80012?modelVersionId=90012"})
+    assert len(by_ver) == 1
+    assert by_ver[0]["filename"] == "z3-V2_purged.safetensors"
+
+    # Hash lookup also recovers real filename
+    by_hash = sources.resolve({"hash": "DEADBEEF01"})
+    assert len(by_hash) == 1
+    assert by_hash[0]["filename"] == "z3-V2_purged.safetensors"
+
+
+def test_search_accepts_diffusion_models_and_hf_only_types():
+    seen = []
+
+    def handler(request):
+        host = request.headers["host"]
+        seen.append((host, dict(request.url.params)))
+        if host == "civitai.com":
+            return httpx.Response(200, json={"items": [{"id": 11, "name": "Anima UNet", "type": "Checkpoint", "modelVersions": []}]})
+        if host == "huggingface.co":
+            return httpx.Response(200, json=[{"id": "org/anima-preview"}])
+        return httpx.Response(404)
+
+    sources = Sources(source_http(handler))
+
+    # diffusion_models maps cleanly instead of 422 and searches both Civitai + HF
+    cands, warnings = sources.search_with_warnings("anima", source="all", model_type="diffusion_models")
+    assert {c["source"] for c in cands} == {"civitai", "huggingface"}
+    assert ("civitai.com", {"limit": "20", "nsfw": "true", "query": "anima", "types": "Checkpoint"}) in seen
+    assert any("Hugging Face" in w for w in warnings)
+
+    # HF-only types (text_encoders) skip Civitai type filter and search HF cleanly
+    seen.clear()
+    te_cands, te_warnings = sources.search_with_warnings("qwen3", source="all", model_type="text_encoders")
+    assert len(te_cands) == 1 and te_cands[0]["source"] == "huggingface"
+    assert any("text_encoders" in w for w in te_warnings)
+
+
+def test_inspect_downgrades_stale_properties_models_on_known_loader():
+    from app.gpu.model_dependencies import inspect_workflow
+
+    canvas_wf = {
+        "nodes": [
+            {
+                "id": 1,
+                "type": "UNETLoader",
+                "mode": 0,
+                "widgets_values": ["anima-preview2.safetensors", "default"],
+                "properties": {
+                    "models": [
+                        {"name": "krea2_turbo_old.safetensors", "directory": "diffusion_models", "url": "https://huggingface.co/old/repo/resolve/main/krea2_turbo_old.safetensors"}
+                    ]
+                },
+            },
+            {
+                "id": 2,
+                "type": "UnknownCustomModelNode",
+                "mode": 0,
+                "widgets_values": [],
+                "properties": {
+                    "models": [
+                        {"name": "custom_required.safetensors", "directory": "loras"}
+                    ]
+                },
+            },
+        ],
+        "links": [],
+    }
+    report = inspect_workflow(canvas_wf, [])
+    by_ref = {d["reference"]: d for d in report["dependencies"]}
+    assert by_ref["anima-preview2.safetensors"]["required"] is True
+    assert by_ref["krea2_turbo_old.safetensors"]["required"] is False
+    assert by_ref["krea2_turbo_old.safetensors"].get("stale_metadata") is True
+    # Unrecognized custom node still trusts its properties.models as required
+    assert by_ref["custom_required.safetensors"]["required"] is True
+    assert not by_ref["custom_required.safetensors"].get("stale_metadata")

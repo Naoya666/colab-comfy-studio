@@ -8,7 +8,7 @@ from .common import APIError, admin, current_user, get_store, ok
 from .config import settings
 from .gpu.model_dependencies import directories
 from .gpu.model_library import ModelLibrary, external_source
-from .gpu.model_sources import ModelError, SourceHTTP, Sources
+from .gpu.model_sources import ModelError, SourceHTTP, Sources, is_civitai_obfuscated_filename
 from .gpu.repository import Repository
 
 router = APIRouter(prefix="/api/gpu")
@@ -324,6 +324,14 @@ def add(body: dict, user=Depends(current_user), st=Depends(get_store)):
             }
             if not selected[0].get("expected_sha256") and body.get("expected_sha256"):
                 preserved["expected_sha256"] = body["expected_sha256"]
+            if (
+                body.get("source") == "civitai"
+                and is_civitai_obfuscated_filename(selected[0].get("filename"))
+                and isinstance(body.get("filename"), str)
+                and body["filename"].strip()
+                and not is_civitai_obfuscated_filename(body["filename"])
+            ):
+                preserved["filename"] = body["filename"].strip()
             body = {**selected[0], **preserved}
         return ok(lib.add(body), status=201)
 

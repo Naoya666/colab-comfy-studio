@@ -363,6 +363,44 @@ def summarize_native_queue(q: Any, *, full: bool = False) -> dict[str, Any]:
     return out
 
 
+def summarize_native_plugins(data: Any, *, full: bool = False) -> Any:
+    """Compact ``native_plugins`` output by stripping bulky ``history`` snapshots unless ``full=True``."""
+    if full or not isinstance(data, dict):
+        return data
+
+    def _compact_studio(studio: Any) -> Any:
+        if not isinstance(studio, dict):
+            return studio
+        out = dict(studio)
+        manifest = out.get("manifest")
+        if isinstance(manifest, dict):
+            m_compact = {k: v for k, v in manifest.items() if k != "snapshot"}
+            plugins_list = manifest.get("plugins")
+            if isinstance(plugins_list, list):
+                m_compact["plugin_count"] = len(plugins_list)
+            out["manifest"] = m_compact
+        raw_history = out.pop("history", None)
+        if isinstance(raw_history, list):
+            out["history_count"] = len(raw_history)
+            out["recent_history"] = [
+                {
+                    "generation": h.get("generation"),
+                    "backed_up_at": h.get("backed_up_at"),
+                    "plugin_count": len(h.get("plugins") or []) if isinstance(h.get("plugins"), list) else h.get("plugin_count"),
+                }
+                for h in raw_history[:3]
+                if isinstance(h, dict)
+            ]
+        return out
+
+    res = dict(data)
+    if "studio" in res:
+        res["studio"] = _compact_studio(res["studio"])
+    elif "history" in res or "manifest" in res:
+        res = _compact_studio(res)
+    return res
+
+
 def summarize_native_history(hist: Any, *, full: bool = False) -> Any:
     if full or not isinstance(hist, dict):
         return hist

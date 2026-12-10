@@ -93,7 +93,7 @@ Idempotency-Key: <单次业务请求唯一标识，建议 UUID，长度 ≤ 200>
 | `POST` | `/api/gpu/native/workflows/fetch-url` | 从远程 URL 抓取 ComfyUI 工作流 JSON / PNG |
 | `POST` | `/api/gpu/native/workflows/import` | 导入工作流（支持在线推送与离线写 Drive，自动兼容 API 与画布格式） |
 | `GET` / `PATCH` | `/api/gpu/native/workflow-prefs` | 读写工作流可视化元数据（显示名、架构分类、封面、描述、收藏、归档、LLM 提示词备注等） |
-| `GET` | `/api/gpu/native/presets` | 列出 13 套内置原生 ComfyUI 预设工作流（核心 8 套 + 进阶 5 套，含局部重绘预设） |
+| `GET` | `/api/gpu/native/presets` | 列出 15 套内置原生 ComfyUI 预设工作流（核心 8 套 + 进阶 7 套，含局部重绘、视频续写与视频放大预设） |
 | `POST` | `/api/gpu/native/presets/{preset_id}/import` | 一键导入指定内置预设到 Drive 工作流目录 |
 | `POST` / `DELETE` | `/api/gpu/native/workflows/bind-api` | 绑定 / 解绑工作流的 API 版本快照（支持直传 JSON、捕获运行、或 `source_asset_id` 从历史 PNG 提取并可选 `set_cover_if_empty` 补全空封面） |
 | `GET` | `/api/gpu/native/workflows/export-tavern` | 导出 SillyTavern 原生中继模板（含占位符与固定提示词） |

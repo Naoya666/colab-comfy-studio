@@ -266,3 +266,239 @@ def test_cli_models_add_remote_only_skips_prepare_and_wait_treats_terminal(capsy
         wait_res = studio.wait_library_models(["m-virt-1"], timeout=5.0, poll_interval=0.01)
         assert wait_res["all_ready"] is True
         assert wait_res["summary"]["ready"] == 1
+
+
+def test_cli_long_inline_json_and_broken_pipe_and_create_presets_args(monkeypatch, capsys):
+    # 1. Long inline JSON (>300 chars) must not trigger OSError (Errno 36: File name too long)
+    long_text = "masterpiece, " + ("detailed_tag_" * 30)
+    long_json = json.dumps({"positive": {"enabled": True, "text": long_text, "position": "prefix"}})
+    assert len(long_json) > 300
+    parsed = cli._load_json_arg(long_json)
+    assert parsed["positive"]["text"] == long_text
+
+    # 2. BrokenPipeError exits 0 cleanly without secondary traceback
+    def _boom_emit(*_a, **_kw):
+        raise BrokenPipeError("broken pipe")
+
+    monkeypatch.setattr(cli, "_emit", _boom_emit)
+    rc = cli.main(["config", "show"])
+    assert rc == 0
+
+    # 3. create presets update & delete accept <path> --preset-id, <path> <preset_id>, and legacy <preset_id> <path.json>
+    import httpx
+    monkeypatch.undo()
+    recorded: list[tuple[str, str, str, dict[str, Any]]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8")) if request.content else {}
+        recorded.append((request.method, request.url.path, str(request.url.params), body))
+        if request.method == "PATCH":
+            return httpx.Response(200, json={"error": None, "data": {"id": "p1", "name": "ok"}})
+        if request.method == "DELETE":
+            return httpx.Response(200, json={"error": None, "data": {"deleted": True, "id": "p1"}})
+        return httpx.Response(404, json={"error": {"code": "NOT_FOUND", "message": "not found"}})
+
+    with httpx.Client(base_url="http://studio.local", transport=httpx.MockTransport(handler)) as http:
+        studio = StudioClient("http://studio.local", "tok", client=http)
+        # Canonical: <path> --preset-id <id>
+        assert cli.main(["create", "presets", "delete", "demo.json", "--preset-id", "p1"], client=studio) == 0
+        # Canonical positional: <path> <preset_id>
+        assert cli.main(["create", "presets", "update", "demo.json", "p1", "--json", '{"name":"ok"}'], client=studio) == 0
+        # Legacy positional: <preset_id> <path.json>
+        assert cli.main(["create", "presets", "delete", "p1", "demo.json"], client=studio) == 0
+
+    capsys.readouterr()
+    assert len(recorded) == 3
+    for method, path, params, body in recorded:
+        assert path == "/api/gpu/native/create/presets/p1"
+        if method == "PATCH":
+            assert body.get("path") == "demo.json"
+        else:
+            assert "path=demo.json" in params
+
+
+def test_canvas_expands_comfy_autogrow_v3_slots():
+    object_info = {
+        "OptionProvider": {
+            "input": {"required": {}},
+            "output": ["OPTIONS"],
+            "output_name": ["options"],
+        },
+        "ClownsharKSampler_Beta": {
+            "input": {
+                "required": {"steps": ["INT", {"default": 20}]},
+                "optional": {
+                    "options_group": [
+                        "COMFY_AUTOGROW_V3",
+                        {
+                            "template": {
+                                "input": ["OPTIONS", {"forceInput": True}],
+                                "prefix": "options",
+                                "min": 1,
+                                "max": 8,
+                            }
+                        },
+                    ],
+                },
+            },
+            "input_order": {"required": ["steps"], "optional": ["options_group"]},
+            "output": ["LATENT"],
+            "output_name": ["LATENT"],
+        },
+    }
+
+    # Case 1: Unconnected autogrow emits min=1 expanded slot with shape=7 & label
+    api_unconnected = {
+        "1": {"class_type": "ClownsharKSampler_Beta", "inputs": {"steps": 25}},
+    }
+    res1 = canvas.api_graph_to_canvas(api_unconnected, object_info=object_info, include_note=False)
+    node1 = res1["canvas"]["nodes"][0]
+    assert node1["inputs"] == [
+        {"name": "options_group.options0", "label": "options0", "type": "OPTIONS", "shape": 7, "link": None}
+    ]
+    assert node1["widgets_values"] == [25]
+
+    # Case 2: Connected options0 links properly and appends trailing free slot options1
+    api_connected = {
+        "1": {"class_type": "OptionProvider", "inputs": {}},
+        "2": {
+            "class_type": "ClownsharKSampler_Beta",
+            "inputs": {"steps": 25, "options_group.options0": ["1", 0]},
+        },
+    }
+    res2 = canvas.api_graph_to_canvas(api_connected, object_info=object_info, include_note=False)
+    by_type = {n["type"]: n for n in res2["canvas"]["nodes"]}
+    sampler = by_type["ClownsharKSampler_Beta"]
+    assert len(sampler["inputs"]) == 2
+    assert sampler["inputs"][0]["name"] == "options_group.options0"
+    assert sampler["inputs"][0]["label"] == "options0"
+    assert sampler["inputs"][0]["shape"] == 7
+    assert sampler["inputs"][0]["link"] is not None
+    assert sampler["inputs"][1] == {
+        "name": "options_group.options1",
+        "label": "options1",
+        "type": "OPTIONS",
+        "shape": 7,
+        "link": None,
+    }
+
+
+def test_summarize_native_plugins_and_cli_pagination(capsys):
+    import httpx
+
+    big_plugins = {
+        "offline": False,
+        "studio": {
+            "durable": True,
+            "pending_generation": "gen-2",
+            "manifest": {"generation": "gen-2", "plugins": [{"path": "foo"}], "snapshot": {"huge": "x" * 10000}},
+            "history": [
+                {"generation": f"gen-{i}", "backed_up_at": 1000 + i, "plugins": [{"path": "foo"}], "snapshot": {"k": "v" * 2000}}
+                for i in range(10)
+            ],
+        },
+        "live_installed": {"foo": {"ver": "1.0"}},
+    }
+    compact = service.summarize_native_plugins(big_plugins, full=False)
+    assert "history" not in compact["studio"]
+    assert compact["studio"]["history_count"] == 10
+    assert len(compact["studio"]["recent_history"]) == 3
+    assert "snapshot" not in compact["studio"]["manifest"]
+    assert compact["studio"]["manifest"]["plugin_count"] == 1
+
+    full_out = service.summarize_native_plugins(big_plugins, full=True)
+    assert len(full_out["studio"]["history"]) == 10
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/gpu/instances":
+            return httpx.Response(200, json={"error": None, "data": [
+                {"id": f"inst-{i}", "state": "deleted", "runtime_deleted": True} for i in range(5)
+            ]})
+        if request.url.path == "/api/gpu/native/workflows":
+            return httpx.Response(200, json={"error": None, "data": {
+                "workflows": [
+                    {"path": "anime_v1.json", "display_name": "Anime V1", "category": "Illustrious"},
+                    {"path": "anime_v2.json", "display_name": "Anime V2", "category": "Illustrious"},
+                    {"path": "video_h3.json", "display_name": "MiniMax Video", "category": "Video"},
+                ]
+            }})
+        return httpx.Response(404, json={"error": {"code": "NOT_FOUND", "message": "not found"}})
+
+    with httpx.Client(base_url="http://studio.local", transport=httpx.MockTransport(handler)) as http:
+        studio = StudioClient("http://studio.local", "tok", client=http)
+        assert cli.main(["instances", "list", "--all", "--limit", "2", "--offset", "1"], client=studio) == 0
+        inst_out = json.loads(capsys.readouterr().out)
+        assert inst_out["total"] == 5
+        assert [x["id"] for x in inst_out["instances"]] == ["inst-1", "inst-2"]
+
+        assert cli.main(["native", "workflows", "list", "--q", "anime", "--limit", "1", "--offset", "1"], client=studio) == 0
+        wf_out = json.loads(capsys.readouterr().out)
+        assert wf_out["total"] == 2
+        assert [w["path"] for w in wf_out["workflows"]] == ["anime_v2.json"]
+
+
+def test_native_restart_wait_durable_and_manager_plugin_task():
+    import httpx
+
+    state = {"plug_calls": 0, "restart_posts": 0, "status_polls": 0, "mgr_polls": 0, "mgr_payloads": []}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/api/gpu/native/plugins":
+            state["plug_calls"] += 1
+            durable = state["plug_calls"] >= 2
+            return httpx.Response(200, json={"error": None, "data": {"durable": durable, "offline": False}})
+        if path == "/api/gpu/native/restart" and request.method == "POST":
+            state["restart_posts"] += 1
+            if state["restart_posts"] == 1:
+                return httpx.Response(409, json={"error": {"code": "NATIVE_BUSY", "message": "Manager 插件归档尚未同步至 Drive"}})
+            return httpx.Response(202, json={"error": None, "data": {"id": "rst-1", "phase": "checking"}})
+        if path == "/api/gpu/native/status":
+            state["status_polls"] += 1
+            phase = "syncing" if state["status_polls"] == 1 else "succeeded"
+            return httpx.Response(200, json={"error": None, "data": {
+                "instance_id": "inst-99",
+                "native_restart": {"id": "rst-1", "phase": phase},
+            }})
+        if path == "/comfy/native/v2/manager/queue/task" and request.method == "POST":
+            state["mgr_payloads"].append(json.loads(request.content.decode("utf-8")))
+            return httpx.Response(200, json={"queued": True})
+        if path == "/comfy/native/v2/manager/queue/start":
+            return httpx.Response(200, json={"started": True})
+        if path == "/comfy/native/v2/manager/queue/status":
+            state["mgr_polls"] += 1
+            if state["mgr_polls"] == 1:
+                return httpx.Response(200, json={"is_processing": True, "total_count": 1, "done_count": 0})
+            return httpx.Response(200, json={"is_processing": False, "total_count": 1, "done_count": 1})
+        return httpx.Response(404, json={"error": {"code": "NOT_FOUND", "message": "not found"}})
+
+    with httpx.Client(base_url="http://studio.local", transport=httpx.MockTransport(handler)) as http:
+        studio = StudioClient("http://studio.local", "tok", client=http)
+        res = studio.native_restart(
+            instance_id="inst-99",
+            wait=True,
+            wait_for_plugins_durable=True,
+            timeout=10.0,
+            poll_interval=0.01,
+        )
+        assert state["plug_calls"] == 2
+        assert state["restart_posts"] == 2
+        assert res["phase"] == "succeeded"
+        assert res["final_restart"]["id"] == "rst-1"
+
+        inst_res = studio.native_manager_plugin_task(
+            "install",
+            "comfyui-impact-pack",
+            wait=True,
+            timeout=10.0,
+            poll_interval=0.01,
+        )
+        assert inst_res["action"] == "install"
+        assert inst_res["queue_status"]["done_count"] == 1
+        assert state["mgr_payloads"][0]["kind"] == "install"
+        assert state["mgr_payloads"][0]["params"]["id"] == "comfyui-impact-pack"
+
+        uninst_res = studio.native_manager_plugin_task("uninstall", "comfyui-impact-pack", wait=False)
+        assert uninst_res["action"] == "uninstall"
+        assert state["mgr_payloads"][1]["kind"] == "uninstall"
+        assert state["mgr_payloads"][1]["params"]["node_name"] == "comfyui-impact-pack"

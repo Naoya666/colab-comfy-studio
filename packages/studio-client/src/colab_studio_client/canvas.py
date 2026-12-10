@@ -445,6 +445,7 @@ def _schema_from_object_info(cls: str, object_info: Mapping[str, Any] | None) ->
     inp_root = spec.get("input") if isinstance(spec.get("input"), Mapping) else {}
     inp_order_root = spec.get("input_order") if isinstance(spec.get("input_order"), Mapping) else {}
     inputs: list[tuple[str, str, bool, bool, Any]] = []
+    autogrow_specs: dict[str, dict[str, Any]] = {}
     for section in ("required", "optional"):
         entries = inp_root.get(section)
         if not isinstance(entries, Mapping):
@@ -470,6 +471,31 @@ def _schema_from_object_info(cls: str, object_info: Mapping[str, Any] | None) ->
                 continue
             kind = raw_def[0]
             meta = raw_def[1] if len(raw_def) > 1 and isinstance(raw_def[1], Mapping) else {}
+            if kind == "COMFY_AUTOGROW_V3" and isinstance(meta.get("template"), Mapping):
+                tmpl = meta["template"]
+                tmpl_input = tmpl.get("input")
+                if isinstance(tmpl_input, (list, tuple)) and tmpl_input:
+                    t_kind = tmpl_input[0]
+                    slot_type = "COMBO" if isinstance(t_kind, (list, tuple)) else (str(t_kind) if isinstance(t_kind, str) else "*")
+                elif isinstance(tmpl_input, str) and tmpl_input.strip():
+                    slot_type = tmpl_input.strip()
+                else:
+                    slot_type = "*"
+                prefix = str(tmpl.get("prefix") or name)
+                raw_names = tmpl.get("names")
+                fixed_names = [str(n) for n in raw_names if isinstance(n, str) and n.strip()] if isinstance(raw_names, list) else None
+                min_slots = int(tmpl.get("min") if isinstance(tmpl.get("min"), int) and not isinstance(tmpl.get("min"), bool) else 1)
+                max_slots = int(tmpl.get("max") if isinstance(tmpl.get("max"), int) and not isinstance(tmpl.get("max"), bool) else 64)
+                autogrow_specs[str(name)] = {
+                    "group": str(name),
+                    "prefix": prefix,
+                    "names": fixed_names,
+                    "min": max(0, min_slots),
+                    "max": max(1, max_slots),
+                    "slot_type": slot_type,
+                }
+                inputs.append((str(name), "COMFY_AUTOGROW_V3", False, False, None))
+                continue
             force_input = bool(meta.get("forceInput"))
             if isinstance(kind, (list, tuple)):
                 type_str = "COMBO"
@@ -506,7 +532,7 @@ def _schema_from_object_info(cls: str, object_info: Mapping[str, Any] | None) ->
             else type_str
         )
         outputs.append((out_name, type_str))
-    return {"inputs": inputs, "outputs": outputs}
+    return {"inputs": inputs, "outputs": outputs, "autogrow": autogrow_specs}
 
 
 def _classify_stage(cls: str) -> str:
@@ -748,32 +774,61 @@ def api_graph_to_canvas(
         node = graph[raw_id]
         raw_inputs = node.get("inputs") or {}
         schema = node_schemas[raw_id]
+        autogrow_map: dict[str, dict[str, Any]] = schema.get("autogrow") or {}
         schema_input_names = {entry[0] for entry in schema["inputs"]}
 
         built_inputs: list[dict[str, Any]] = []
         widgets_values: list[Any] = []
 
-        # Process inputs in schema order first, then any extra keys from API graph.
-        ordered_specs: list[tuple[str, str, bool, bool, Any]] = [
-            (
-                str(entry[0]),
-                str(entry[1]),
-                bool(entry[2]),
-                bool(entry[3]),
-                entry[4] if len(entry) >= 5 else None,
+        # Process inputs in schema order first, expanding COMFY_AUTOGROW_V3 slots cleanly.
+        ordered_specs: list[tuple[str, str, bool, bool, Any, dict[str, Any] | None]] = []
+        for entry in schema["inputs"]:
+            ename = str(entry[0])
+            etype = str(entry[1])
+            if etype == "COMFY_AUTOGROW_V3" and ename in autogrow_map:
+                ag = autogrow_map[ename]
+                slot_type = str(ag.get("slot_type") or "*")
+                fixed_names = ag.get("names")
+                if isinstance(fixed_names, list) and fixed_names:
+                    labels = list(fixed_names)
+                else:
+                    prefix = str(ag.get("prefix") or ename)
+                    min_cnt = max(1, int(ag.get("min") or 0))
+                    max_cnt = max(min_cnt, int(ag.get("max") or 64))
+                    highest_idx = -1
+                    key_prefix = f"{ename}.{prefix}"
+                    for rk in raw_inputs:
+                        if isinstance(rk, str) and rk.startswith(key_prefix):
+                            suffix = rk[len(key_prefix):]
+                            if suffix.isdigit():
+                                highest_idx = max(highest_idx, int(suffix))
+                    slot_count = min(max_cnt, max(min_cnt, highest_idx + 2 if highest_idx >= 0 else min_cnt))
+                    labels = [f"{prefix}{i}" for i in range(slot_count)]
+                for lbl in labels:
+                    full_name = f"{ename}.{lbl}"
+                    schema_input_names.add(full_name)
+                    ordered_specs.append((full_name, slot_type, False, False, None, {"label": lbl, "shape": 7}))
+                continue
+            ordered_specs.append(
+                (
+                    ename,
+                    etype,
+                    bool(entry[2]),
+                    bool(entry[3]),
+                    entry[4] if len(entry) >= 5 else None,
+                    None,
+                )
             )
-            for entry in schema["inputs"]
-        ]
         for extra_k, extra_v in raw_inputs.items():
             if extra_k not in schema_input_names:
-                ordered_specs.append((str(extra_k), "*", not _is_link(extra_v), False, None))
+                ordered_specs.append((str(extra_k), "*", not _is_link(extra_v), False, None, None))
 
         last_present_widget_idx = -1
-        for idx, (spec_name, _spec_type, spec_is_widget, _spec_is_seed, _spec_default) in enumerate(ordered_specs):
+        for idx, (spec_name, _spec_type, spec_is_widget, _spec_is_seed, _spec_default, _spec_extra) in enumerate(ordered_specs):
             if spec_is_widget and spec_name in raw_inputs:
                 last_present_widget_idx = idx
 
-        for idx, (name, type_str, is_widget, is_seed_control, default_val) in enumerate(ordered_specs):
+        for idx, (name, type_str, is_widget, is_seed_control, default_val, slot_extra) in enumerate(ordered_specs):
             has_val = name in raw_inputs
             val = raw_inputs.get(name)
             if has_val and _is_link(val):
@@ -789,6 +844,8 @@ def api_graph_to_canvas(
                     links.append([link_id, id_map[src_raw], src_slot, id_map[raw_id], target_slot_idx, link_type])
                     out_slot_links.setdefault((src_raw, src_slot), []).append(link_id)
                     slot_obj: dict[str, Any] = {"name": name, "type": link_type, "link": link_id}
+                    if slot_extra:
+                        slot_obj.update(slot_extra)
                     if is_widget:
                         slot_obj["widget"] = {"name": name}
                         # Keep placeholder widget value slot aligned for converted widgets.
@@ -808,8 +865,11 @@ def api_graph_to_canvas(
                     if is_seed_control:
                         widgets_values.append(seed_control)
             else:
-                # Unconnected link slot (e.g. optional link input)
-                built_inputs.append({"name": name, "type": type_str, "link": None})
+                # Unconnected link slot (e.g. optional link input or COMFY_AUTOGROW_V3 slot)
+                slot_obj = {"name": name, "type": type_str, "link": None}
+                if slot_extra:
+                    slot_obj.update(slot_extra)
+                built_inputs.append(slot_obj)
 
         node_inputs_built[raw_id] = built_inputs
         node_widgets_built[raw_id] = widgets_values

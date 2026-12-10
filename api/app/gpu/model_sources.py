@@ -954,8 +954,31 @@ class SourceHTTP:
 
 CIVITAI_TYPES = {"Checkpoint": "checkpoints", "LORA": "loras", "LoCon": "loras", "DoRA": "loras", "VAE": "vae",
                  "TextualInversion": "embeddings", "Controlnet": "controlnet", "Upscaler": "upscale_models"}
+_CIVITAI_OBFUSCATED_STEMS = frozenset({
+    "lora",
+    "locon",
+    "dora",
+    "checkpoint",
+    "vae",
+    "textualinversion",
+    "controlnet",
+    "upscaler",
+    "hypernetwork",
+    "poses",
+    "wildcards",
+    "other",
+})
+
+
+def is_civitai_obfuscated_filename(name: str | None) -> bool:
+    """Return True when Civitai replaced a real NSFW filename with a generic type placeholder (e.g. LoRA.safetensors)."""
+    if not isinstance(name, str) or not name.strip():
+        return False
+    return PurePosixPath(name.strip()).stem.lower() in _CIVITAI_OBFUSCATED_STEMS
 CIVITAI_SEARCH_TYPE_MAP = {
     "checkpoints": "Checkpoint",
+    "diffusion_models": "Checkpoint",
+    "unet": "Checkpoint",
     "loras": "LORA",
     "locon": "LoCon",
     "dora": "DoRA",
@@ -963,7 +986,18 @@ CIVITAI_SEARCH_TYPE_MAP = {
     "embeddings": "TextualInversion",
     "controlnet": "Controlnet",
     "upscale_models": "Upscaler",
+    "hypernetworks": "Hypernetwork",
 }
+_HF_ONLY_SEARCH_TYPES = frozenset({
+    "text_encoders",
+    "clip",
+    "clip_vision",
+    "audio_encoders",
+    "latent_upscale_models",
+    "style_models",
+    "gligen",
+    "diffusers",
+})
 
 
 _HF_META_CACHE_TTL = 60.0
@@ -1145,13 +1179,80 @@ class Sources:
                 return size, digest
         return None, None
 
+    def _recover_civitai_version_filenames(self, version: dict[str, Any], *, host: str) -> dict[str, Any]:
+        """When Civitai's version API obfuscates NSFW filenames (e.g. ``LoRA.safetensors``),
+        look up the parent ``/api/v1/models/{modelId}`` record to restore the real filename.
+        """
+        raw_files = version.get("files") or []
+        if not any(isinstance(f, dict) and is_civitai_obfuscated_filename(f.get("name")) for f in raw_files):
+            return version
+        model_id = version.get("modelId")
+        if not model_id or not str(model_id).isdigit():
+            return version
+        civitai_host = normalize_civitai_host(host) or "civitai.com"
+        model_doc = None
+        for cand_host in ((civitai_host, "civitai.red") if civitai_host == "civitai.com" else (civitai_host,)):
+            try:
+                fetched = self.http.json(f"https://{cand_host}/api/v1/models/{model_id}")
+                if isinstance(fetched, dict):
+                    model_doc = fetched
+                    break
+            except ModelError:
+                continue
+        if not model_doc:
+            return version
+        version_id = str(version.get("id") or "")
+        matched_ver = next(
+            (v for v in (model_doc.get("modelVersions") or []) if isinstance(v, dict) and str(v.get("id") or "") == version_id),
+            None,
+        )
+        if not matched_ver:
+            return version
+        by_file_id: dict[str, str] = {}
+        by_sha256: dict[str, str] = {}
+        for mf in matched_ver.get("files") or []:
+            if not isinstance(mf, dict):
+                continue
+            mname = mf.get("name")
+            if not isinstance(mname, str) or not mname.strip() or is_civitai_obfuscated_filename(mname):
+                continue
+            if mf.get("id") is not None:
+                by_file_id[str(mf["id"])] = mname
+            msha = (mf.get("hashes") or {}).get("SHA256")
+            if isinstance(msha, str) and msha.strip():
+                by_sha256[msha.strip().lower()] = mname
+        if not by_file_id and not by_sha256:
+            return version
+        patched_files = []
+        changed = False
+        for f in raw_files:
+            if not isinstance(f, dict) or not is_civitai_obfuscated_filename(f.get("name")):
+                patched_files.append(f)
+                continue
+            real_name = by_file_id.get(str(f.get("id") or ""))
+            if not real_name:
+                fsha = (f.get("hashes") or {}).get("SHA256")
+                if isinstance(fsha, str) and fsha.strip():
+                    real_name = by_sha256.get(fsha.strip().lower())
+            if real_name:
+                patched_files.append({**f, "name": real_name})
+                changed = True
+            else:
+                patched_files.append(f)
+        if not changed:
+            return version
+        patched = {**version, "files": patched_files}
+        if not patched.get("model") and isinstance(model_doc, dict):
+            patched["model"] = model_doc
+        return patched
+
     def _fetch_civitai_by_hash(self, value: str) -> tuple[dict[str, Any], str]:
         try:
             version = self.http.json("https://civitai.com/api/v1/model-versions/by-hash/" + value)
-            return version, "civitai.com"
+            return self._recover_civitai_version_filenames(version, host="civitai.com"), "civitai.com"
         except SourceNotFound:
             version = self.http.json("https://civitai.red/api/v1/model-versions/by-hash/" + value)
-            return version, "civitai.red"
+            return self._recover_civitai_version_filenames(version, host="civitai.red"), "civitai.red"
 
     @staticmethod
     def _civitai_file_matches_short_hash(file_entry: dict[str, Any], query_lower: str) -> bool:
@@ -1232,6 +1333,7 @@ class Sources:
                         raise
                     version = self.http.json(f"https://civitai.red/api/v1/model-versions/{version_id}")
                     resolved_host = "civitai.red"
+                version = self._recover_civitai_version_filenames(version, host=resolved_host)
                 files = self.civitai_version(
                     version,
                     host=resolved_host,
@@ -1613,11 +1715,15 @@ class Sources:
             raise ModelError("source 仅支持 all、civitai、civitai_red 或 huggingface")
         clean_type = model_type.strip().lower() if isinstance(model_type, str) and model_type.strip() else None
         mapped_civitai_type: str | None = None
+        is_hf_only_type = False
         if clean_type is not None:
             mapped_civitai_type = CIVITAI_SEARCH_TYPE_MAP.get(clean_type)
             if not mapped_civitai_type:
-                supported = "、".join(sorted(CIVITAI_SEARCH_TYPE_MAP))
-                raise ModelError(f"不支持的 model_type 类型筛选「{clean_type}」，仅支持：{supported}")
+                if clean_type in _HF_ONLY_SEARCH_TYPES:
+                    is_hf_only_type = True
+                else:
+                    supported = "、".join(sorted(set(CIVITAI_SEARCH_TYPE_MAP) | _HF_ONLY_SEARCH_TYPES))
+                    raise ModelError(f"不支持的 model_type 类型筛选「{clean_type}」，仅支持：{supported}")
             if norm_source == "huggingface":
                 raise ModelError(
                     f"Hugging Face 搜索不支持按 model_type（{clean_type}）筛选，请去掉 model_type 或改用 source=civitai"
@@ -1650,7 +1756,13 @@ class Sources:
         if clean_base_model:
             civitai_params["baseModels"] = clean_base_model
 
-        if norm_source in {"all", "civitai"}:
+        if is_hf_only_type and norm_source in {"all", "civitai", "civitai_red"}:
+            warnings.append(
+                f"Civitai 无原生 {clean_type} 分类筛选，已跳过 Civitai 类型过滤"
+                + ("并保留 Hugging Face 关键词搜索" if norm_source == "all" else "")
+            )
+
+        if norm_source in {"all", "civitai"} and not is_hf_only_type:
             enabled_sources += 1
             try:
                 for model_id_str, item in self._search_civitai_host("civitai.com", "civitai", civitai_params):
@@ -1661,7 +1773,7 @@ class Sources:
                 errors.append(str(exc))
                 warnings.append(f"Civitai 暂不可用：{exc}")
 
-        if norm_source == "civitai_red" or (norm_source == "all" and include_civitai_red):
+        if (norm_source == "civitai_red" or (norm_source == "all" and include_civitai_red)) and not is_hf_only_type:
             enabled_sources += 1
             try:
                 for model_id_str, item in self._search_civitai_host("civitai.red", "civitai_red", civitai_params):
@@ -1682,37 +1794,36 @@ class Sources:
                 if clean_base_model is not None:
                     reasons.append(f"底模（{clean_base_model}）")
                 warnings.append(
-                    f"Hugging Face 不支持按{'与'.join(reasons)}筛选，已跳过 Hugging Face 仅搜索 Civitai"
+                    f"Hugging Face 不支持按{'与'.join(reasons)}筛选，以下 Hugging Face 结果仅按关键词匹配"
                 )
-            else:
-                enabled_sources += 1
-                try:
-                    hf_params: dict[str, Any] = {"limit": eff_limit}
-                    if clean_query:
-                        hf_params["search"] = clean_query
-                    if clean_creator:
-                        hf_params["author"] = clean_creator
-                    hf = self.http.json("https://huggingface.co/api/models?" + urlencode(hf_params))
-                    for m in (hf if isinstance(hf, list) else []):
-                        if not (isinstance(m, dict) and m.get("id")):
-                            continue
-                        item = {
-                            "name": m["id"],
-                            "source": "huggingface",
-                            "url": "https://huggingface.co/" + m["id"],
-                        }
-                        if isinstance(m.get("author"), str) and m["author"].strip():
-                            item["creator"] = m["author"].strip()
-                        if isinstance(m.get("downloads"), int):
-                            item["downloads"] = m["downloads"]
-                        if isinstance(m.get("likes"), int):
-                            item["likes"] = m["likes"]
-                        if m.get("gated"):
-                            item["gated"] = m["gated"]
-                        candidates.append(item)
-                except ModelError as exc:
-                    errors.append(str(exc))
-                    warnings.append(f"Hugging Face 暂不可用：{exc}")
+            enabled_sources += 1
+            try:
+                hf_params: dict[str, Any] = {"limit": eff_limit}
+                if clean_query:
+                    hf_params["search"] = clean_query
+                if clean_creator:
+                    hf_params["author"] = clean_creator
+                hf = self.http.json("https://huggingface.co/api/models?" + urlencode(hf_params))
+                for m in (hf if isinstance(hf, list) else []):
+                    if not (isinstance(m, dict) and m.get("id")):
+                        continue
+                    item = {
+                        "name": m["id"],
+                        "source": "huggingface",
+                        "url": "https://huggingface.co/" + m["id"],
+                    }
+                    if isinstance(m.get("author"), str) and m["author"].strip():
+                        item["creator"] = m["author"].strip()
+                    if isinstance(m.get("downloads"), int):
+                        item["downloads"] = m["downloads"]
+                    if isinstance(m.get("likes"), int):
+                        item["likes"] = m["likes"]
+                    if m.get("gated"):
+                        item["gated"] = m["gated"]
+                    candidates.append(item)
+            except ModelError as exc:
+                errors.append(str(exc))
+                warnings.append(f"Hugging Face 暂不可用：{exc}")
 
         if enabled_sources and len(errors) == enabled_sources:
             raise ModelError(errors[0])

@@ -778,6 +778,11 @@ class StudioClient:
         instance_id: str | None = None,
         *,
         idempotency_key: str | None = None,
+        wait: bool = False,
+        wait_for_plugins_durable: bool = False,
+        timeout: float = 300.0,
+        poll_interval: float = 2.5,
+        on_progress: Callable[[str], None] | None = None,
     ) -> dict[str, Any]:
         target_id = instance_id
         if not target_id:
@@ -785,12 +790,157 @@ class StudioClient:
             target_id = status.get("instance_id")
         if not target_id:
             raise StudioClientError("当前没有可重启的原生 ComfyUI 实例（缺少 instance_id）", code="NATIVE_NOT_READY")
-        return self.request_json(
+
+        deadline = time.monotonic() + max(5.0, float(timeout))
+        if wait_for_plugins_durable:
+            while True:
+                plug = self.native_plugins(include_live=False)
+                studio_plug = plug.get("studio") if isinstance(plug, dict) else None
+                durable = studio_plug.get("durable") if isinstance(studio_plug, dict) else True
+                if durable is not False:
+                    break
+                if time.monotonic() >= deadline:
+                    raise StudioClientError(
+                        "等待插件归档同步至 Drive（durable=true）超时",
+                        code="WAIT_TIMEOUT",
+                        detail={"plugins": studio_plug},
+                        retryable=True,
+                    )
+                if on_progress:
+                    on_progress("waiting for plugins archive durable=true")
+                time.sleep(min(poll_interval, max(0.2, deadline - time.monotonic())))
+
+        req_key = idempotency_key or f"native-restart-{uuid.uuid4()}"
+        submitted: dict[str, Any] | None = None
+        while True:
+            try:
+                submitted = self.request_json(
+                    "POST",
+                    "/api/gpu/native/restart",
+                    json_body={"instance_id": str(target_id)},
+                    headers={"Idempotency-Key": req_key},
+                )
+                break
+            except StudioClientError as exc:
+                if (
+                    wait_for_plugins_durable
+                    and exc.status_code == 409
+                    and exc.code == "NATIVE_BUSY"
+                    and time.monotonic() < deadline
+                ):
+                    if on_progress:
+                        on_progress(f"restart busy ({exc.message}), retrying...")
+                    time.sleep(min(poll_interval, max(0.2, deadline - time.monotonic())))
+                    continue
+                raise
+
+        if not wait:
+            return submitted
+
+        restart_id = submitted.get("id") or submitted.get("restart_id") if isinstance(submitted, dict) else None
+        last_phase: str | None = None
+        while True:
+            st = self.native_status()
+            op = st.get("native_restart") if isinstance(st, dict) else None
+            phase = op.get("phase") if isinstance(op, dict) else None
+            same_op = (not restart_id) or (isinstance(op, dict) and op.get("id") == restart_id)
+            if same_op and phase != last_phase:
+                last_phase = phase
+                if on_progress and phase:
+                    on_progress(f"restart phase={phase}")
+            if same_op and phase in {"succeeded", "failed"}:
+                return {"restart": submitted, "final_restart": op, "phase": phase, "status": st}
+            if time.monotonic() >= deadline:
+                raise StudioClientError(
+                    "等待原生 ComfyUI 重启完成超时",
+                    code="WAIT_TIMEOUT",
+                    detail={"restart": submitted, "last_restart": op},
+                    retryable=True,
+                )
+            time.sleep(min(poll_interval, max(0.2, deadline - time.monotonic())))
+
+    def native_manager_plugin_task(
+        self,
+        action: str,
+        node_id: str,
+        *,
+        version: str = "latest",
+        selected_version: str | None = None,
+        channel: str = "default",
+        mode: str = "remote",
+        wait: bool = False,
+        timeout: float = 180.0,
+        poll_interval: float = 2.0,
+        on_progress: Callable[[str], None] | None = None,
+    ) -> dict[str, Any]:
+        """Install or uninstall a ComfyUI-Manager custom node online via ``/comfy/native/v2/manager/queue/task``."""
+        norm_action = action.strip().lower()
+        if norm_action not in {"install", "uninstall"}:
+            raise StudioClientError("action 仅支持 install 或 uninstall", code="CLI_INPUT")
+        clean_id = str(node_id or "").strip()
+        if not clean_id:
+            raise StudioClientError("必须提供插件 ID 或仓库标识（plugin_id）", code="CLI_INPUT")
+        ui_id = f"studio-{uuid.uuid4().hex[:12]}"
+        client_id = f"studio-agent-{uuid.uuid4().hex[:8]}"
+        if norm_action == "install":
+            params: dict[str, Any] = {
+                "id": clean_id,
+                "version": version or "latest",
+                "selected_version": selected_version or version or "latest",
+                "repository": clean_id if clean_id.startswith(("http://", "https://")) else "",
+                "channel": channel or "default",
+                "mode": mode or "remote",
+            }
+        else:
+            params = {
+                "node_name": clean_id,
+                "is_unknown": False,
+            }
+        payload = {
+            "kind": norm_action,
+            "params": params,
+            "client_id": client_id,
+            "ui_id": ui_id,
+        }
+        submitted = self.request_json(
             "POST",
-            "/api/gpu/native/restart",
-            json_body={"instance_id": str(target_id)},
-            headers={"Idempotency-Key": idempotency_key or f"native-restart-{uuid.uuid4()}"},
+            "/comfy/native/v2/manager/queue/task",
+            json_body=payload,
+            unwrap_envelope=False,
         )
+        # Ensure queue worker is started (ComfyUI-Manager v4 may require /queue/start)
+        try:
+            self.request_json("GET", "/comfy/native/v2/manager/queue/start", unwrap_envelope=False)
+        except StudioClientError:
+            pass
+        if not wait:
+            return {"action": norm_action, "plugin_id": clean_id, "ui_id": ui_id, "submitted": submitted}
+        deadline = time.monotonic() + max(5.0, float(timeout))
+        last_status: Any = None
+        while True:
+            q_stat = self.request_json("GET", "/comfy/native/v2/manager/queue/status", unwrap_envelope=False)
+            last_status = q_stat
+            is_proc = bool(q_stat.get("is_processing")) if isinstance(q_stat, dict) else False
+            total_cnt = int(q_stat.get("total_count") or 0) if isinstance(q_stat, dict) else 0
+            done_cnt = int(q_stat.get("done_count") or 0) if isinstance(q_stat, dict) else 0
+            if on_progress:
+                on_progress(f"manager {norm_action}: processing={is_proc} ({done_cnt}/{total_cnt})")
+            if not is_proc and (total_cnt == 0 or done_cnt >= total_cnt):
+                return {
+                    "action": norm_action,
+                    "plugin_id": clean_id,
+                    "ui_id": ui_id,
+                    "submitted": submitted,
+                    "queue_status": q_stat,
+                }
+            if time.monotonic() >= deadline:
+                raise StudioClientError(
+                    f"等待 ComfyUI Manager {norm_action} 超时",
+                    code="WAIT_TIMEOUT",
+                    detail={"plugin_id": clean_id, "queue_status": last_status},
+                    retryable=True,
+                )
+            time.sleep(min(poll_interval, max(0.2, deadline - time.monotonic())))
 
     def native_storage(self) -> dict[str, Any]:
         return self.request_json("GET", "/api/gpu/native/storage")
@@ -927,6 +1077,8 @@ class StudioClient:
         *,
         source: str = "comfy",
         include_fixed_prompts: bool = True,
+        include_nl: bool = False,
+        prompt_placeholder: str | None = None,
         account_id: str | None = None,
     ) -> dict[str, Any]:
         params: dict[str, Any] = {
@@ -934,6 +1086,10 @@ class StudioClient:
             "source": source,
             "include_fixed_prompts": "true" if include_fixed_prompts else "false",
         }
+        if include_nl:
+            params["include_nl"] = "true"
+        if prompt_placeholder and prompt_placeholder.strip():
+            params["prompt_placeholder"] = prompt_placeholder.strip()
         if account_id:
             params["account_id"] = account_id
         return self.request_json("GET", "/api/gpu/native/workflows/export-tavern", params=params)
@@ -1877,12 +2033,18 @@ class StudioClient:
         check_live_nodes: bool = True,
         generate_template: bool = False,
         placeholders: dict[str, bool] | None = None,
+        include_nl: bool = False,
+        prompt_placeholder: str | None = None,
     ) -> dict[str, Any]:
         body: dict[str, Any] = {
             "workflow": workflow,
             "check_live_nodes": check_live_nodes,
             "generate_template": generate_template,
         }
+        if include_nl:
+            body["include_nl"] = True
+        if prompt_placeholder and prompt_placeholder.strip():
+            body["prompt_placeholder"] = prompt_placeholder.strip()
         if key_id:
             body["key_id"] = key_id
         if placeholders is not None:

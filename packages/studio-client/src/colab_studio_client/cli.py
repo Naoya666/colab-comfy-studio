@@ -52,6 +52,7 @@ from .service import (
     summarize_native_api_check,
     summarize_native_api_template,
     summarize_native_history,
+    summarize_native_plugins,
     summarize_native_presets,
     summarize_native_queue,
     summarize_native_status,
@@ -759,11 +760,27 @@ def _cmd_native(client: StudioClient, args: argparse.Namespace) -> Any:
     if sub in {"workflows", "workflow"}:
         wf_sub = args.native_workflows_cmd
         if wf_sub == "list":
-            return client.native_workflows_list(
+            raw = client.native_workflows_list(
                 refresh=args.refresh,
                 offline=bool(getattr(args, "offline", False)),
                 account_id=getattr(args, "account_id", None),
             )
+            q_str = (getattr(args, "query", None) or "").strip().lower()
+            lim = getattr(args, "limit", None)
+            off = max(0, int(getattr(args, "offset", 0) or 0))
+            if (q_str or lim is not None or off > 0) and isinstance(raw, dict) and isinstance(raw.get("workflows"), list):
+                rows = raw["workflows"]
+                if q_str:
+                    rows = [
+                        w for w in rows
+                        if isinstance(w, dict) and q_str in (
+                            f"{w.get('path') or ''} {w.get('display_name') or ''} {w.get('category') or ''}".lower()
+                        )
+                    ]
+                total = len(rows)
+                sliced = rows[off: off + max(1, int(lim))] if lim is not None else rows[off:]
+                return {**raw, "workflows": sliced, "total": total, "offset": off, "limit": lim}
+            return raw
         if wf_sub == "fingerprint":
             return list_native_workflow_fingerprints(
                 client,
@@ -881,6 +898,8 @@ def _cmd_native(client: StudioClient, args: argparse.Namespace) -> Any:
                 args.path,
                 source=args.source,
                 include_fixed_prompts=not args.no_fixed_prompts,
+                include_nl=bool(getattr(args, "include_nl", False)),
+                prompt_placeholder=getattr(args, "prompt_placeholder", None),
                 account_id=args.account_id,
             )
             if args.out and isinstance(res, dict) and isinstance(res.get("template"), dict):
@@ -1024,7 +1043,10 @@ def _cmd_native(client: StudioClient, args: argparse.Namespace) -> Any:
             return {"saved_to": str(out_path.resolve()), "node_count": len(data) if isinstance(data, dict) else 0}
         return data
     if sub == "plugins":
-        return client.native_plugins(include_live=not args.no_live)
+        return summarize_native_plugins(
+            client.native_plugins(include_live=not args.no_live),
+            full=bool(getattr(args, "full", False)),
+        )
     if sub == "logs":
         return client.native_logs(tail=args.tail, raw=args.raw)
     if sub == "queue":
@@ -1059,7 +1081,13 @@ def _cmd_native(client: StudioClient, args: argparse.Namespace) -> Any:
     if sub == "free-memory":
         return client.native_free_memory()
     if sub == "restart":
-        return client.native_restart(instance_id=args.instance_id)
+        return client.native_restart(
+            instance_id=args.instance_id,
+            wait=bool(getattr(args, "wait", False)),
+            wait_for_plugins_durable=bool(getattr(args, "wait_plugins_durable", False)),
+            timeout=float(getattr(args, "timeout", 300.0)),
+            on_progress=_make_native_run_logger("native-restart") if getattr(args, "wait", False) or getattr(args, "wait_plugins_durable", False) else None,
+        )
     if sub == "run":
         raw = load_json_file(args.workflow)
         graph = raw["prompt"] if isinstance(raw, dict) and isinstance(raw.get("prompt"), dict) else raw
@@ -1142,6 +1170,8 @@ def _cmd_native_api(client: StudioClient, args: argparse.Namespace) -> Any:
             check_live_nodes=not args.no_live_check,
             generate_template=True,
             placeholders=placeholders,
+            include_nl=bool(getattr(args, "include_nl", False)),
+            prompt_placeholder=getattr(args, "prompt_placeholder", None),
         )
         saved_to: str | None = None
         if args.out and isinstance(result.get("template"), dict):
@@ -1210,13 +1240,43 @@ def _cmd_native_api(client: StudioClient, args: argparse.Namespace) -> Any:
 
 
 def _load_json_arg(raw: str) -> Any:
-    p = Path(raw)
-    if p.is_file():
-        return load_json_file(p)
+    stripped = raw.lstrip()
+    if stripped.startswith(("{", "[")):
+        try:
+            return json.loads(raw)
+        except ValueError as exc:
+            raise StudioClientError(f"无效的 JSON 参数：{exc}", code="CLI_INPUT") from exc
+    try:
+        p = Path(raw)
+        if p.is_file():
+            return load_json_file(p)
+    except OSError:
+        pass
     try:
         return json.loads(raw)
     except ValueError as exc:
         raise StudioClientError(f"无效的 JSON 参数或不存在的文件：{raw}", code="CLI_INPUT") from exc
+
+
+def _resolve_create_preset_args(args: argparse.Namespace) -> tuple[str, str]:
+    """Resolve ``(path, preset_id)`` for ``ccs create presets update|delete``.
+
+    Canonical order matches ``create``: ``<path> --preset-id <id>`` or ``<path> <preset_id>``.
+    For backward compatibility with the older ``<preset_id> <path.json>`` positional order,
+    swap automatically when the second positional ends with ``.json`` and the first does not.
+    """
+    first = str(args.path or "").strip()
+    opt_pid = str(getattr(args, "preset_id", None) or "").strip()
+    pos_pid = str(getattr(args, "preset_id_pos", None) or "").strip()
+    if opt_pid:
+        if pos_pid:
+            raise StudioClientError("不能同时传位置 preset_id 与 --preset-id", code="CLI_INPUT")
+        return first, opt_pid
+    if not pos_pid:
+        raise StudioClientError("请提供 preset_id（推荐：ccs create presets update/delete <path> --preset-id <id>）", code="CLI_INPUT")
+    if pos_pid.lower().endswith(".json") and not first.lower().endswith(".json"):
+        return pos_pid, first
+    return first, pos_pid
 
 
 def _cmd_create(client: StudioClient, args: argparse.Namespace) -> Any:
@@ -1249,12 +1309,14 @@ def _cmd_create(client: StudioClient, args: argparse.Namespace) -> Any:
             doc = _load_json_arg(args.json)
             if not isinstance(doc, dict):
                 raise StudioClientError("--json 必须为 JSON 对象", code="CLI_INPUT")
+            wf_path, pid = _resolve_create_preset_args(args)
             return client.native_create_preset_update(
-                args.preset_id, args.path, doc, source=args.source, account_id=args.account_id
+                pid, wf_path, doc, source=args.source, account_id=args.account_id
             )
         if p_sub == "delete":
+            wf_path, pid = _resolve_create_preset_args(args)
             return client.native_create_preset_delete(
-                args.preset_id, args.path, source=args.source, account_id=args.account_id
+                pid, wf_path, source=args.source, account_id=args.account_id
             )
         raise StudioClientError("未知的 create presets 子命令")
     if sub == "status":
@@ -1522,7 +1584,13 @@ def _cmd_instances(client: StudioClient, args: argparse.Namespace) -> Any:
         rows = client.list_instances()
         if not getattr(args, "include_all", False):
             rows = [r for r in rows if isinstance(r, dict) and not r.get("runtime_deleted") and r.get("state") != "deleted"]
-        return {"instances": rows}
+        total = len(rows)
+        off = max(0, int(getattr(args, "offset", 0) or 0))
+        lim = getattr(args, "limit", None)
+        if lim is not None or off > 0:
+            rows = rows[off: off + max(1, int(lim))] if lim is not None else rows[off:]
+            return {"total": total, "offset": off, "limit": lim, "instances": rows}
+        return {"total": total, "instances": rows}
     if sub == "stop":
         return client.stop_instance(
             args.instance_id,
@@ -1688,6 +1756,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_nwl.add_argument("--refresh", action="store_true", help="Refresh workflow cache before listing")
     p_nwl.add_argument("--offline", action="store_true", help="Read directly from offline Drive workspace overview")
     p_nwl.add_argument("--account-id", help="Optional Drive account ID")
+    p_nwl.add_argument("--q", dest="query", help="Filter workflows by path/display_name/category substring")
+    p_nwl.add_argument("--limit", type=int, default=None, help="Page size limit")
+    p_nwl.add_argument("--offset", type=int, default=0, help="Pagination offset (default: 0)")
     p_nwfp = nw_sub.add_parser("fingerprint", help="List or compare lightweight model/LoRA recipe fingerprints across saved Native ComfyUI workflows")
     p_nwfp.add_argument("--refresh", action="store_true", help="Refresh workflow cache before listing")
     p_nwfp.add_argument("--compare", help="Compare a local workflow JSON against saved Native ComfyUI workflows to detect duplicates/overlaps")
@@ -1745,6 +1816,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_nwtav.add_argument("path")
     p_nwtav.add_argument("--source", choices=["comfy", "warmup"], default="comfy")
     p_nwtav.add_argument("--no-fixed-prompts", action="store_true")
+    p_nwtav.add_argument("--include-nl", action="store_true", help="Emit dual-channel %%prompt%%\\n%%nl%% placeholder")
+    p_nwtav.add_argument("--prompt-placeholder", help="Custom positive prompt placeholder (overrides --include-nl)")
     p_nwtav.add_argument("--account-id")
     p_nwtav.add_argument("-o", "--out", help="Write exported template JSON to local file")
     p_nwpref = nw_sub.add_parser("prefs", help="Get or patch Native workflow preferences (display_name, category, favorite, cover, etc.)")
@@ -1827,8 +1900,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_noi.add_argument("--node", action="append", help="Filter by node class_type (repeatable)")
     p_noi.add_argument("--keys-only", action="store_true", help="Only list available node class names")
     p_noi.add_argument("-o", "--out")
-    p_npl = n_sub.add_parser("plugins", help="List persisted Studio plugins and live ComfyUI-Manager extensions")
+    p_npl = n_sub.add_parser("plugins", help="List persisted Studio plugins and live ComfyUI-Manager extensions (compact by default; pass --full for full history)")
     p_npl.add_argument("--no-live", action="store_true", help="Skip live /v2/customnode/installed query")
+    p_npl.add_argument("--full", action="store_true", help="Include full persisted plugin history snapshots")
     p_nlog = n_sub.add_parser("logs", help="Tail recent ComfyUI runtime logs via /internal/logs/raw")
     p_nlog.add_argument("--tail", type=int, default=200, help="Number of trailing lines to return (default: 200)")
     p_nlog.add_argument("--raw", action="store_true", help="Include raw structured log entries")
@@ -1849,6 +1923,9 @@ def build_parser() -> argparse.ArgumentParser:
     n_sub.add_parser("free-memory", help="Free VRAM and node cache on native ComfyUI")
     p_nres = n_sub.add_parser("restart", help="Restart ComfyUI process on active native instance")
     p_nres.add_argument("--instance-id", help="Optional instance ID (auto-detected from native status if omitted)")
+    p_nres.add_argument("--wait", action="store_true", help="Poll until restart completes (succeeded/failed)")
+    p_nres.add_argument("--wait-plugins-durable", action="store_true", help="Wait for plugin archive durable=true and retry 409 busy before restarting")
+    p_nres.add_argument("--timeout", "--wait-seconds", dest="timeout", type=float, default=300.0)
     p_nr = n_sub.add_parser("run", help="Run an API graph on native ComfyUI and download outputs")
     p_nr.add_argument("workflow")
     p_nr.add_argument("--prep", action="store_true", help="Prepare models on local SSD before submitting prompt")
@@ -1866,6 +1943,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_nat.add_argument("-o", "--out")
     p_nat.add_argument("--no-prompt", action="store_true")
     p_nat.add_argument("--no-negative", action="store_true")
+    p_nat.add_argument("--include-nl", action="store_true", help="Emit dual-channel %%prompt%%\\n%%nl%% placeholder")
+    p_nat.add_argument("--prompt-placeholder", help="Custom positive prompt placeholder (overrides --include-nl)")
     p_nat.add_argument("--no-seed", action="store_true")
     p_nat.add_argument("--no-width", action="store_true")
     p_nat.add_argument("--no-height", action="store_true")
@@ -1952,15 +2031,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_crpr_c.add_argument("--json", required=True)
     p_crpr_c.add_argument("--source", choices=["comfy", "warmup"], default="comfy")
     p_crpr_c.add_argument("--account-id")
-    p_crpr_u = crpr_sub.add_parser("update", help="Update a parameter preset")
-    p_crpr_u.add_argument("preset_id")
-    p_crpr_u.add_argument("path")
+    p_crpr_u = crpr_sub.add_parser("update", help="Update a parameter preset (<path> --preset-id <id> or <path> <preset_id>)")
+    p_crpr_u.add_argument("path", help="Workflow relative path (consistent with 'create')")
+    p_crpr_u.add_argument("preset_id_pos", nargs="?", help="Preset ID (positional, optional if --preset-id is given)")
+    p_crpr_u.add_argument("--preset-id", dest="preset_id", help="Preset ID to update")
     p_crpr_u.add_argument("--json", required=True)
     p_crpr_u.add_argument("--source", choices=["comfy", "warmup"], default="comfy")
     p_crpr_u.add_argument("--account-id")
-    p_crpr_d = crpr_sub.add_parser("delete", help="Delete a parameter preset")
-    p_crpr_d.add_argument("preset_id")
-    p_crpr_d.add_argument("path")
+    p_crpr_d = crpr_sub.add_parser("delete", help="Delete a parameter preset (<path> --preset-id <id> or <path> <preset_id>)")
+    p_crpr_d.add_argument("path", help="Workflow relative path (consistent with 'create')")
+    p_crpr_d.add_argument("preset_id_pos", nargs="?", help="Preset ID (positional, optional if --preset-id is given)")
+    p_crpr_d.add_argument("--preset-id", dest="preset_id", help="Preset ID to delete")
     p_crpr_d.add_argument("--source", choices=["comfy", "warmup"], default="comfy")
     p_crpr_d.add_argument("--account-id")
 
@@ -2083,6 +2164,8 @@ def build_parser() -> argparse.ArgumentParser:
     i_sub = p_i.add_subparsers(dest="instances_cmd", required=True)
     p_il = i_sub.add_parser("list", help="List active GPU instances (pass --all for deleted history)")
     p_il.add_argument("--all", dest="include_all", action="store_true", help="Include deleted historical instances")
+    p_il.add_argument("--limit", type=int, default=None, help="Page size limit")
+    p_il.add_argument("--offset", type=int, default=0, help="Pagination offset (default: 0)")
     p_is = i_sub.add_parser("stop", help="Stop an instance")
     p_is.add_argument("instance_id")
     p_is.add_argument("--idempotency-key", default=None, help="Optional fixed Idempotency-Key for safe stop retries")
@@ -2189,6 +2272,14 @@ def main(argv: list[str] | None = None, *, client: StudioClient | None = None) -
         finally:
             if owns_client and client is not None:
                 client.close()
+    except BrokenPipeError:
+        try:
+            devnull = os.open(os.devnull, os.O_WRONLY)
+            os.dup2(devnull, sys.stdout.fileno())
+            os.close(devnull)
+        except OSError:
+            pass
+        return 0
     except StudioClientError as exc:
         _emit({"ok": False, **exc.to_dict()}, compact=args.compact, json_out=json_out)
         return 1

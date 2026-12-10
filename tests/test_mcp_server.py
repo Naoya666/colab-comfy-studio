@@ -590,3 +590,48 @@ async def test_mcp_v2_offline_workflows_and_presets(monkeypatch, tmp_path):
         pr_res = await mcp.read_resource("studio://native/presets")
         pr_payload = json.loads(pr_res[0].content)
         assert pr_payload["total"] >= 11
+
+
+@pytest.mark.asyncio
+async def test_mcp_all_tool_schemas_flattened_no_nullable_anyof():
+    """Every MCP tool parameter schema must expose explicit top-level type (no [T, null] anyOf)."""
+    mcp = create_mcp_server(base_url="http://testserver", token="tok", profile="admin", toolsets="all")
+    listed = await mcp.list_tools()
+    assert len(listed) >= 33
+
+    def _walk(node, path):
+        if isinstance(node, list):
+            for idx, item in enumerate(node):
+                _walk(item, f"{path}[{idx}]")
+            return
+        if not isinstance(node, dict):
+            return
+        if "anyOf" in node:
+            branches = node["anyOf"]
+            assert not any(
+                isinstance(b, dict) and b.get("type") == "null" and len(b) == 1
+                for b in branches
+            ), f"Unflattened null branch in {path}: {node}"
+            assert len(branches) > 1, f"Single-branch anyOf not flattened in {path}: {node}"
+        for k, v in node.items():
+            _walk(v, f"{path}.{k}")
+
+    by_name = {t.name: t.inputSchema for t in listed}
+    for name, schema in by_name.items():
+        _walk(schema, name)
+        props = schema.get("properties") or {}
+        for pname, pspec in props.items():
+            assert "type" in pspec or "anyOf" in pspec, f"{name}.{pname} missing type/anyOf: {pspec}"
+
+    # Verify previously failing object/array fields now carry explicit top-level type
+    assert by_name["native_create_config"]["properties"]["fixed_prompts"]["type"] == "object"
+    assert by_name["native_create_config"]["properties"]["preset"]["type"] == "object"
+    assert by_name["native_workflow_manage"]["properties"]["prefs_patch"]["type"] == "object"
+    assert by_name["native_workflow_manage"]["properties"]["items"]["type"] == "array"
+    assert by_name["native_create_run"]["properties"]["values"]["type"] == "object"
+    assert by_name["models_ingest"]["properties"]["items"]["type"] == "array"
+    assert by_name["models_ingest"]["properties"]["update_fields"]["type"] == "object"
+    assert by_name["native_api_to_canvas"]["properties"]["workflow"]["type"] == "object"
+    # Multi-type union (seed: int | str | None) preserves integer/string without null branch
+    seed_schema = by_name["relay_api_manage"]["properties"]["seed"]
+    assert {b.get("type") for b in seed_schema["anyOf"]} == {"integer", "string"}

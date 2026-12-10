@@ -392,3 +392,38 @@ def test_http_remote_only_virtual_model_roundtrip_and_upgrade(client, monkeypatc
     prep = c.post(f"/api/gpu/model-library/{row['id']}/prepare", json={"action": "prepare"})
     assert prep.status_code == 202
     assert prep.json()["data"]["state"] == "pending"
+
+
+def test_http_civitai_obfuscated_filename_preserves_client_name(client, monkeypatch):
+    """When Civitai still returns obfuscated LoRA.safetensors on re-resolve, preserve safe client filename."""
+    from app.gpu import model_library as ml
+
+    sha = "a" * 64
+    obfuscated_opt = {
+        "display_name": "Kardia Style",
+        "filename": "LoRA.safetensors",
+        "model_type": "loras",
+        "architecture": "Illustrious",
+        "source": "civitai",
+        "source_url": "https://civitai.com/models/555?modelVersionId=777",
+        "download_url": "https://civitai.com/api/download/models/777",
+        "expected_sha256": sha,
+        "expected_size": None,
+        "source_identity": {"model_id": 555, "version_id": 777, "file_id": 999},
+    }
+    monkeypatch.setattr(ml.ModelLibrary, "resolve", lambda self, body: [dict(obfuscated_opt)])
+
+    c, _ = client
+    created = c.post(
+        "/api/gpu/model-library",
+        json={
+            **obfuscated_opt,
+            "filename": "kardia-000009.safetensors",
+            "relative_path": "kardia-000009.safetensors",
+            "remote_only": True,
+        },
+    )
+    assert created.status_code == 201, created.text
+    row = created.json()["data"]
+    assert row["filename"] == "kardia-000009.safetensors"
+    assert row["relative_path"] == "kardia-000009.safetensors"

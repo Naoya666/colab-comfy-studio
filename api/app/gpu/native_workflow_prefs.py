@@ -586,6 +586,15 @@ def update_prefs(
     parsed_items: list[dict[str, Any]] = []
     if "items" in payload and payload["items"] is not None:
         raw_items = payload["items"]
+        if isinstance(raw_items, dict):
+            # Also accept the {"comfy:<path>": {...}} dict shape returned by GET /workflow-prefs.
+            converted_items: list[dict[str, Any]] = []
+            for k, v in raw_items.items():
+                if not isinstance(k, str) or ":" not in k or not isinstance(v, dict):
+                    raise APIError("WORKFLOW_PREFS_INVALID", "items 字典格式需为 {'comfy:<path>': {...}}", 422)
+                src_k, path_k = k.split(":", 1)
+                converted_items.append({"source": src_k, "path": path_k, **v})
+            raw_items = converted_items
         if not isinstance(raw_items, list) or len(raw_items) > 500:
             raise APIError("WORKFLOW_PREFS_INVALID", "items 必须为至多 500 项的数组", 422)
         for row in raw_items:

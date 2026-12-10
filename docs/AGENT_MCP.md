@@ -43,7 +43,7 @@ uv run ccs config set \
 
 | 档位 | 说明 |
 |---|---|
-| `readonly` | 只读查询：状态、账号、离线/在线工作流列表与内容、快捷创作 Schema、13 套内置预设、原生作品画廊与 PNG 工作流提取、反推目录、任务与实例查询、原生排障与存储概览、模型盘点/搜索/解析 |
+| `readonly` | 只读查询：状态、账号、离线/在线工作流列表与内容、快捷创作 Schema、15 套内置预设、原生作品画廊与 PNG 工作流提取、反推目录、任务与实例查询、原生排障与存储概览、模型盘点/搜索/解析 |
 | `generate`（默认） | 含 `readonly` + 原生开机（`native_start`）、快捷创作生图与续等（`native_create_run`，含参考图上传与按需模型预热）、画廊收藏/转参考图（`gallery_manage`）、图片反推（`image_reverse_run`）、取消任务（`job_cancel`） |
 | `admin` | 含 `generate` + M1–M3 模型入库与运维、原始图直跑/预热（`native_run`/`native_prep`）、工作流导入/推送/预设导入/API 绑定/Prefs/回收站（`native_workflow_push`/`native_workflow_manage`）、快捷创作固定提示词与预设配置（`native_create_config`）、原生控制与 SSD/工作区清理（`native_control`）、画廊删除与归因回填、原生中继酒馆 API 模板/测试/Key 管理（`relay_api_manage`）、实例停止（`instance_manage`） |
 
@@ -162,7 +162,7 @@ uv run ccs mcp --profile admin --toolsets all --image-max-dim 1024
 | `generate` / `native` | `native_start` / `native_create_run` | `generate` | 启动原生 ComfyUI（含多账号策略与 standby 复用）与原生快捷创作一站式出图/参考图上传/模型预热/续等/中断 |
 | `native` | `native_diagnose` / `native_api_to_canvas` / `native_wait` | `readonly` | 无 SSH 排障（queue/logs/plugins/object_info/history/storage/workspace）、API 转画布与 prompt 续等 |
 | `native` | `native_prep` / `native_run` | `admin` | 原生本地 SSD 模型预热与原始 ComfyUI API 图直跑 |
-| `native` | `native_workflow_push` / `native_workflow_manage` / `native_create_config` | `admin` | 在线/离线工作流推送与导入、13 套内置预设一键导入、API 绑定/解绑（含历史 PNG 提取绑定）、Prefs、回收站、快捷创作固定提示词与参数预设 |
+| `native` | `native_workflow_push` / `native_workflow_manage` / `native_create_config` | `admin` | 在线/离线工作流推送与导入、15 套内置预设一键导入、API 绑定/解绑（含历史 PNG 提取绑定）、Prefs、回收站、快捷创作固定提示词与参数预设 |
 | `native` | `native_control` | `admin` | 清显存、中断、队列清理、重启、本地 SSD 清理、工作区插件运维/回滚、环境缓存与孤立对象清理 |
 | `onboarding` | `models_list` / `models_inspect` / `models_search_resolve` / `models_wait` | `readonly` | M1 模型盘点（精确 + 模糊重复检测、Drive 用量）、搜索/验链与并发等待 |
 | `onboarding` | `models_ingest` | `admin` | M2 单条/批量模型入库、重试准备、取消任务、安全去重、远端校验、元数据更新与删除 |
@@ -176,7 +176,7 @@ uv run ccs mcp --profile admin --toolsets all --image-max-dim 1024
 - `studio://instances`：活跃 GPU 实例列表
 - `studio://reverse/catalog`：图片反推模型目录与 HF Space 配置
 - `studio://native/workflows`：离线可用的原生 Drive 工作流与工作区概览
-- `studio://native/presets`：13 套零插件内置原生工作流预设及安装状态
+- `studio://native/presets`：15 套零插件内置原生工作流预设及安装状态
 
 ### Prompts（内置 SOP 模板）
 

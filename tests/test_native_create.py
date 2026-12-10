@@ -543,3 +543,48 @@ def test_extended_extraction_cache_paired_api_fixed_prompts_and_presets(tmp_path
     assert p_del.status_code == 200
     assert p_del.json()["data"]["deleted"] is True
 
+    # Deleting a missing preset/workflow returns an explicit reason rather than silent false
+    p_del_missing = client.delete(
+        "/api/gpu/native/create/presets/nonexistent-id",
+        headers=headers,
+        params={"source": "warmup", "path": "nonexistent.json"},
+    )
+    assert p_del_missing.status_code == 200
+    assert p_del_missing.json()["data"]["deleted"] is False
+    assert p_del_missing.json()["data"]["reason"] == "workflow_not_found"
+
+
+def test_tavern_and_native_template_include_nl_dual_channel():
+    from app.gpu import native_form, native_template
+
+    graph = {
+        "1": {"class_type": "CLIPTextEncode", "inputs": {"text": "old positive", "clip": ["9", 1]}},
+        "2": {"class_type": "CLIPTextEncode", "inputs": {"text": "old negative", "clip": ["9", 1]}, "_meta": {"title": "Negative Prompt"}},
+        "3": {"class_type": "EmptyLatentImage", "inputs": {"width": 1024, "height": 1024, "batch_size": 1}},
+        "4": {
+            "class_type": "KSampler",
+            "inputs": {"positive": ["1", 0], "negative": ["2", 0], "latent_image": ["3", 0], "seed": 12345, "steps": 20, "cfg": 7.0},
+        },
+    }
+
+    # 1. native_form.build_tavern_template with include_nl=True & fixed_prompts
+    built_nl = native_form.build_tavern_template(
+        graph,
+        fixed_prompts={"positive": {"enabled": True, "prefix": "masterpiece", "suffix": "best quality", "separator": "comma"}},
+        include_fixed_prompts=True,
+        include_nl=True,
+    )
+    assert built_nl["template"]["1"]["inputs"]["text"] == "masterpiece, %prompt%\n%nl%, best quality"
+    assert "%prompt%\n%nl%" in built_nl["replaced"]
+
+    # Custom prompt_placeholder overrides include_nl
+    built_custom = native_form.build_tavern_template(
+        graph, include_fixed_prompts=False, include_nl=True, prompt_placeholder="%prompt%, %nl%"
+    )
+    assert built_custom["template"]["1"]["inputs"]["text"] == "%prompt%, %nl%"
+
+    # 2. native_template.build_native_st_template with include_nl=True
+    st_nl = native_template.build_native_st_template(graph, include_nl=True)
+    assert st_nl["template"]["1"]["inputs"]["text"] == "%prompt%\n%nl%"
+    assert "%prompt%" in st_nl["bindings"] and "%nl%" in st_nl["bindings"]
+

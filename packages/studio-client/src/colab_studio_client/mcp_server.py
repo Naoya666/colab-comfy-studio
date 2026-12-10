@@ -66,6 +66,7 @@ from .service import (
     summarize_native_api_check,
     summarize_native_api_template,
     summarize_native_history,
+    summarize_native_plugins,
     summarize_native_presets,
     summarize_native_queue,
     summarize_native_status,
@@ -978,7 +979,7 @@ def create_mcp_server(
             description=(
                 "Read saved Native ComfyUI workflows (works both online and offline via Drive cache): "
                 "action='list' (paginated list with query/offline), 'pull' (download/read workflow JSON by name), "
-                "'fingerprint' (model/LoRA recipe fingerprints & comparison), 'presets' (13 built-in zero-plugin presets), "
+                "'fingerprint' (model/LoRA recipe fingerprints & comparison), 'presets' (15 built-in zero-plugin presets), "
                 "'overview' (offline Drive workspace overview), 'export_tavern' (export SillyTavern placeholder template), "
                 "or 'fetch_url' (fetch & inspect a remote HTTPS workflow JSON/PNG URL)."
             ),
@@ -993,6 +994,8 @@ def create_mcp_server(
             account_id: str | None = None,
             refresh: bool = False,
             include_fixed_prompts: bool = True,
+            include_nl: bool = False,
+            prompt_placeholder: str | None = None,
             out_path: str | None = None,
             compare_path: str | None = None,
             compare_workflow: dict[str, Any] | None = None,
@@ -1033,6 +1036,8 @@ def create_mcp_server(
                             name,
                             source=source,
                             include_fixed_prompts=include_fixed_prompts,
+                            include_nl=include_nl,
+                            prompt_placeholder=prompt_placeholder,
                             account_id=account_id,
                         )
                         if out_path and isinstance(res, dict) and isinstance(res.get("template"), dict):
@@ -1410,7 +1415,7 @@ def create_mcp_server(
                     if action == "logs":
                         return c.native_logs(tail=tail)
                     if action == "plugins":
-                        return c.native_plugins(include_live=include_live_plugins)
+                        return summarize_native_plugins(c.native_plugins(include_live=include_live_plugins), full=full)
                     if action == "storage":
                         return c.native_storage()
                     if action == "workspace":
@@ -1803,9 +1808,11 @@ def create_mcp_server(
             description=(
                 "Manage Native ComfyUI Drive workflows (works online & offline): "
                 "action='import' (import local JSON, inline workflow, or HTTPS url with optional auto canvas conversion & API binding), "
-                "'import_preset' (one-click import one of the 13 built-in zero-plugin presets by preset_id), "
+                "'import_preset' (one-click import one of the 15 built-in zero-plugin presets by preset_id), "
                 "'bind_api' (bind API graph from file/inline/warmup_path/use_captured/source_asset_id PNG), "
-                "'unbind_api' (unbind API graph), 'prefs_get' / 'prefs_patch' (display_name/category/cover/favorite/pinned nodes), "
+                "'unbind_api' (unbind API graph), 'prefs_get' / 'prefs_patch' "
+                "(prefs_patch accepts items=[{'source':'comfy','path':'...','display_name':...,'category':...,'favorite':...}] "
+                "or dict items={'comfy:<path>': {...}} plus add_category/rename_category/delete_category/reorder_categories), "
                 "'delete_warmup' (delete online warmup API workflow), or 'archive' / 'restore' / 'trash' (workspace workflow actions)."
             ),
             annotations=_MUTATE_SAFE,
@@ -2002,8 +2009,10 @@ def create_mcp_server(
             name="native_control",
             description=(
                 "Control an active Native ComfyUI instance or maintain its Drive workspace: "
-                "action='free_memory', 'interrupt', 'queue_clear', 'queue_delete' (pass delete_ids), 'restart', "
+                "action='free_memory', 'interrupt', 'queue_clear', 'queue_delete' (pass delete_ids), "
+                "'restart' (supports wait=True & wait_for_plugins_durable=True), "
                 "'cleanup_storage' (clean local SSD models/caches via cleanup_options), "
+                "'plugin_install' / 'plugin_uninstall' (online ComfyUI-Manager queue task by plugin_id; supports wait=True), "
                 "'plugin_action' (pass plugin_action in 'disable' | 'enable' | 'remove' | 'purge_disabled' & plugin_paths), "
                 "'plugin_rollback' (pass generation), "
                 "'clean_env_cache' (pass env_cache_keys or delete_all=True), or 'clean_orphans' (dry_run=True by default)."
@@ -2018,6 +2027,8 @@ def create_mcp_server(
                 "queue_delete",
                 "restart",
                 "cleanup_storage",
+                "plugin_install",
+                "plugin_uninstall",
                 "plugin_action",
                 "plugin_rollback",
                 "clean_env_cache",
@@ -2027,6 +2038,10 @@ def create_mcp_server(
             delete_ids: list[str] | None = None,
             instance_id: str | None = None,
             cleanup_options: dict[str, Any] | None = None,
+            plugin_id: str | None = None,
+            plugin_version: str = "latest",
+            plugin_channel: str = "default",
+            plugin_mode: str = "remote",
             plugin_action: Literal["disable", "enable", "remove", "purge_disabled"] | None = None,
             plugin_paths: list[str] | None = None,
             force_in_use: bool = False,
@@ -2035,9 +2050,16 @@ def create_mcp_server(
             delete_all: bool = False,
             keep_history: int | None = None,
             dry_run: bool = True,
+            wait: bool = False,
+            wait_for_plugins_durable: bool = False,
+            wait_seconds: float | None = None,
             account_id: str | None = None,
+            ctx: Context | None = None,
         ) -> CallToolResult:
             try:
+                timeout = _wait_budget(wait_seconds, default=DEFAULT_LONG_WAIT_SECONDS)
+                on_progress = _make_progress_callback(ctx, f"native:{action}")
+
                 def _work(c: StudioClient) -> dict[str, Any]:
                     if action == "free_memory":
                         return c.native_free_memory()
@@ -2053,6 +2075,19 @@ def create_mcp_server(
                         if not isinstance(cleanup_options, dict) or not cleanup_options:
                             raise StudioClientError("cleanup_storage 需要提供 cleanup_options 字典", code="CLI_INPUT")
                         return c.native_storage_cleanup(cleanup_options)
+                    if action in {"plugin_install", "plugin_uninstall"}:
+                        if not plugin_id:
+                            raise StudioClientError(f"{action} 需要提供 plugin_id", code="CLI_INPUT")
+                        return c.native_manager_plugin_task(
+                            "install" if action == "plugin_install" else "uninstall",
+                            plugin_id,
+                            version=plugin_version,
+                            channel=plugin_channel,
+                            mode=plugin_mode,
+                            wait=wait,
+                            timeout=timeout,
+                            on_progress=on_progress,
+                        )
                     if action == "plugin_action":
                         if not plugin_action or not plugin_paths:
                             raise StudioClientError("plugin_action 需要提供 plugin_action 与 plugin_paths", code="CLI_INPUT")
@@ -2071,7 +2106,13 @@ def create_mcp_server(
                         return c.native_workspace_cleanup_orphans(
                             keep_history=keep_history, dry_run=dry_run, account_id=account_id
                         )
-                    return c.native_restart(instance_id=instance_id)
+                    return c.native_restart(
+                        instance_id=instance_id,
+                        wait=wait,
+                        wait_for_plugins_durable=wait_for_plugins_durable,
+                        timeout=timeout,
+                        on_progress=on_progress,
+                    )
 
                 return _reply(await _run(_work), tool_name="native_control")
             except Exception as exc:
@@ -2534,6 +2575,8 @@ def create_mcp_server(
             include_seed: bool = True,
             include_width: bool = True,
             include_height: bool = True,
+            include_nl: bool = False,
+            prompt_placeholder: str | None = None,
             check_live_nodes: bool = True,
             prompt: str = "a quiet studio test scene",
             negative: str = "",
@@ -2589,6 +2632,8 @@ def create_mcp_server(
                                 "width": include_width,
                                 "height": include_height,
                             },
+                            include_nl=include_nl,
+                            prompt_placeholder=prompt_placeholder,
                         )
                         saved_to: str | None = None
                         if out_path and isinstance(res.get("template"), dict):
@@ -2730,7 +2775,7 @@ def create_mcp_server(
     @mcp.resource(
         "studio://native/presets",
         name="Built-in Native Presets",
-        description="13 zero-plugin built-in Native ComfyUI preset workflows and their installed state.",
+        description="15 zero-plugin built-in Native ComfyUI preset workflows and their installed state.",
         mime_type="application/json",
     )
     async def resource_native_presets() -> str:
@@ -2810,7 +2855,49 @@ def create_mcp_server(
             "5. Export/verify the Native Relay SillyTavern template via `native_workflows_read(action='export_tavern', ...)` or `relay_api_manage(action='native_template', ...)` + `relay_api_check(kind='native', action='check', ...)`, then run E2E `relay_api_manage(action='native_test', ...)` and inspect the image.\n"
         )
 
+    _flatten_mcp_tool_schemas(mcp)
     return mcp
+
+
+def _flatten_nullable_schema(node: Any) -> Any:
+    """Flatten Pydantic v2 single-nullable ``anyOf: [T, {"type": "null"}]`` into top-level ``T``.
+
+    Strict MCP hosts (e.g. Gemini / Antigravity function-calling converters) reject
+    object/array parameters whose JSON Schema lacks a top-level ``type`` key.
+    Preserves ``default``, ``title``, ``description``, and genuine multi-type unions
+    (stripping only the redundant ``{"type": "null"}`` branch).
+    """
+    if isinstance(node, list):
+        return [_flatten_nullable_schema(item) for item in node]
+    if not isinstance(node, dict):
+        return node
+    out = {k: _flatten_nullable_schema(v) for k, v in node.items()}
+    any_of = out.get("anyOf")
+    if isinstance(any_of, list) and any_of:
+        non_null = [
+            branch
+            for branch in any_of
+            if not (isinstance(branch, dict) and branch.get("type") == "null" and len(branch) == 1)
+        ]
+        if len(non_null) == 1 and isinstance(non_null[0], dict):
+            target = dict(non_null[0])
+            out.pop("anyOf", None)
+            # Outer metadata (default, title, description, etc.) overrides inner defaults.
+            merged = {**target, **out}
+            return merged
+        if 1 < len(non_null) < len(any_of):
+            out["anyOf"] = non_null
+    return out
+
+
+def _flatten_mcp_tool_schemas(mcp: FastMCP) -> None:
+    tool_manager = getattr(mcp, "_tool_manager", None)
+    if tool_manager is None or not hasattr(tool_manager, "list_tools"):
+        return
+    for tool in tool_manager.list_tools():
+        params = getattr(tool, "parameters", None)
+        if isinstance(params, dict):
+            tool.parameters = _flatten_nullable_schema(params)
 
 
 def run_stdio_server(
