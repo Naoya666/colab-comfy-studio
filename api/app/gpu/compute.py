@@ -428,6 +428,316 @@ class MockGPUExecutor:
             self._active = max(0, self._active - 1)
         return {"execution_id": execution_id, "process_exited": True, "input_cleaned": True}
 
+    def start_training(self, handle, job, execution_id, payload, *, secrets=None):
+        import hashlib
+
+        res = self.start(handle, job, execution_id)
+        state = self._executions[execution_id]
+        mode = str(payload.get("mode") or "headless")
+        profile = dict(getattr(self, "mock_train_profile", None) or {})
+        total_epochs = int(profile.get("total_epochs") or (payload.get("config") or {}).get("max_train_epochs") or 4)
+        steps_per_epoch = int(profile.get("steps_per_epoch") or 4)
+        run_name = str(payload.get("run_name") or "mock_lora")
+        ckpt_sha = hashlib.sha256(f"mock-ckpt-{execution_id}".encode()).hexdigest()
+        state_sha = hashlib.sha256(f"mock-state-{execution_id}".encode()).hexdigest()
+
+        default_pubkeys = profile.get("ssh_host_pubkeys")
+        if not default_pubkeys:
+            try:
+                import asyncssh
+
+                default_pubkeys = [asyncssh.generate_private_key("ssh-ed25519").export_public_key("openssh").decode("ascii").strip()]
+            except Exception:
+                default_pubkeys = []
+
+        state["training"] = {
+            "mode": mode,
+            "payload": payload,
+            "secrets": dict(secrets or {}),
+            "run_name": run_name,
+            "tick": 0,
+            "total_epochs": total_epochs,
+            "steps_per_epoch": steps_per_epoch,
+            "current_epoch": 0,
+            "current_step": 0,
+            "metrics_seq": 0,
+            "loss_points": [],
+            "tail_log": [f"[mock-train] started mode={mode} commit={payload.get('pinned_commit', '')[:12]}"],
+            "ack_command_id": None,
+            "pause_requested_at": None,
+            "upload_requests": {},
+            "completed_uploads": {},
+            "expired_grants": set(),
+            "acked_file_keys": set(),
+            "ckpt_sha": ckpt_sha,
+            "state_sha": state_sha,
+            "refreshed_tokens": [],
+            "training_active": mode == "headless",
+            "ssh_host_pubkeys": list(default_pubkeys),
+            "grant_expired_once": bool(getattr(self, "mock_upload_fault", None) == "grant_expired_once"),
+            "upload_always_fail": bool(getattr(self, "mock_upload_fault", None) == "always_fail"),
+            "pause_delay_polls": int(getattr(self, "mock_pause_delay_polls", 0)),
+            "preempt_at_step": getattr(self, "mock_runtime_preempt_at_step", None),
+        }
+        return res
+
+    def poll_training(
+        self,
+        handle,
+        job,
+        *,
+        control=None,
+        upload_grants=None,
+        synced_file_keys=None,
+        verified_latest_state_epoch=None,
+        refreshed_drive_token=None,
+    ):
+        import base64
+
+        self.poll_calls += 1
+        execution_id = job.get("execution_id")
+        state = self._executions.get(execution_id)
+        if state is None:
+            raise ComputeError("mock execution is not recoverable")
+        if state.get("owner_id") != job.get("owner_id") or state.get("runtime") != handle.get("runtime_name"):
+            raise ComputeError("mock execution owner or runtime mismatch")
+        from .mock_sessions import MockWorkerSessions
+
+        MockWorkerSessions.validate_poll(state["runtime"], state["owner_id"], execution_id)
+        tr = state["training"]
+        tr["tick"] += 1
+        if refreshed_drive_token:
+            tr["refreshed_tokens"].append(refreshed_drive_token)
+
+        # Apply sync acks
+        for fk in list(synced_file_keys or []):
+            tr["acked_file_keys"].add(str(fk))
+            tr["completed_uploads"].pop(str(fk), None)
+            tr["upload_requests"].pop(str(fk), None)
+            tr["expired_grants"].discard(str(fk))
+
+        # Apply control command
+        ctrl = control if isinstance(control, dict) else {}
+        req_mode = ctrl.get("requested_mode")
+        cmd_id = ctrl.get("command_id")
+        if req_mode and cmd_id:
+            tr["ack_command_id"] = cmd_id
+            if req_mode == "force_abort":
+                MockWorkerSessions.finish(state["runtime"], state["owner_id"], execution_id)
+                self._active = max(0, self._active - 1)
+                return {
+                    "execution_id": execution_id,
+                    "mode": tr["mode"],
+                    "state": "stopped" if tr["mode"] == "headless" else "closed",
+                    "stage": "stopped",
+                    "ack_command_id": tr["ack_command_id"],
+                    "training_active": False,
+                    "tail_log": list(tr["tail_log"][-200:]),
+                    "upload_requests": [],
+                    "completed_uploads": [],
+                    "expired_grants": [],
+                    "pending_sync_files": 0,
+                    "ssh_host_pubkeys": tr["ssh_host_pubkeys"],
+                }
+            if req_mode == "suspend_webui":
+                tr["training_active"] = False
+                return {
+                    "execution_id": execution_id,
+                    "mode": tr["mode"],
+                    "state": "suspended",
+                    "stage": "suspended",
+                    "ack_command_id": tr["ack_command_id"],
+                    "training_active": False,
+                    "tail_log": list(tr["tail_log"][-200:]),
+                    "upload_requests": [],
+                    "completed_uploads": [],
+                    "expired_grants": [],
+                    "pending_sync_files": 0,
+                    "ssh_host_pubkeys": tr["ssh_host_pubkeys"],
+                }
+            if req_mode == "save_and_stop" and tr["pause_requested_at"] is None:
+                tr["pause_requested_at"] = tr["tick"]
+                tr["tail_log"].append("[mock-train] received save_and_stop -> wrote .pause_requested")
+
+        # Process grants for pending upload requests
+        if isinstance(upload_grants, dict):
+            for fk, grant in upload_grants.items():
+                if fk not in tr["upload_requests"] or fk in tr["completed_uploads"] or fk in tr["acked_file_keys"]:
+                    continue
+                if tr["upload_always_fail"]:
+                    continue
+                if tr["grant_expired_once"]:
+                    tr["grant_expired_once"] = False
+                    tr["expired_grants"].add(fk)
+                    continue
+                req = tr["upload_requests"][fk]
+                tr["expired_grants"].discard(fk)
+                tr["completed_uploads"][fk] = {
+                    "file_key": fk,
+                    "rel_path": req["rel_path"],
+                    "filename": req["filename"],
+                    "kind": req["kind"],
+                    "size_bytes": req["size_bytes"],
+                    "sha256": req["sha256"],
+                    "drive_file_id": f"mock_drv_{req['sha256'][:12]}",
+                    "artifact_origin": req.get("artifact_origin"),
+                    **({"epoch": req["epoch"]} if "epoch" in req else {}),
+                    **({"step": req["step"]} if "step" in req else {}),
+                    **({"prompt_index": req["prompt_index"]} if "prompt_index" in req else {}),
+                    **({"state_epoch": req["state_epoch"], "state_dir_name": req["state_dir_name"]} if "state_epoch" in req else {}),
+                    **({"thumb_b64": req["thumb_b64"]} if "thumb_b64" in req else {}),
+                }
+
+        # Native WebUI mode
+        if tr["mode"] == "native_webui":
+            if tr["pause_requested_at"] is not None:
+                if not tr["upload_requests"] and not tr["completed_uploads"]:
+                    MockWorkerSessions.finish(state["runtime"], state["owner_id"], execution_id)
+                    self._active = max(0, self._active - 1)
+                    return {
+                        "execution_id": execution_id,
+                        "mode": "native_webui",
+                        "state": "closed",
+                        "stage": "closed",
+                        "ack_command_id": tr["ack_command_id"],
+                        "training_active": False,
+                        "tail_log": list(tr["tail_log"][-200:]),
+                        "upload_requests": [],
+                        "completed_uploads": [],
+                        "expired_grants": [],
+                        "pending_sync_files": 0,
+                        "ssh_host_pubkeys": tr["ssh_host_pubkeys"],
+                    }
+            return {
+                "execution_id": execution_id,
+                "mode": "native_webui",
+                "state": "training" if tr["training_active"] else "ready",
+                "stage": "training" if tr["training_active"] else "native_ready",
+                "ack_command_id": tr["ack_command_id"],
+                "training_active": bool(tr["training_active"]),
+                "tail_log": list(tr["tail_log"][-200:]),
+                "upload_requests": list(tr["upload_requests"].values()),
+                "completed_uploads": list(tr["completed_uploads"].values()),
+                "expired_grants": sorted(tr["expired_grants"]),
+                "pending_sync_files": len(tr["upload_requests"]),
+                "ssh_host_pubkeys": tr["ssh_host_pubkeys"],
+            }
+
+        # Headless mode progression
+        if tr["tick"] == 1:
+            stage = "cache_features"
+        else:
+            stage = "train_loop"
+            if tr["current_epoch"] < tr["total_epochs"] and tr["pause_requested_at"] is None:
+                tr["current_epoch"] += 1
+                tr["current_step"] = tr["current_epoch"] * tr["steps_per_epoch"]
+                loss = round(max(0.02, 0.45 / (tr["current_epoch"] + 1)), 5)
+                tr["metrics_seq"] += 1
+                tr["loss_points"].append({"seq": tr["metrics_seq"], "step": tr["current_step"], "loss": loss})
+                tr["tail_log"].append(
+                    f"[epoch {tr['current_epoch']}/{tr['total_epochs']}] step={tr['current_step']} loss={loss}"
+                )
+                # Emit checkpoint + state + sample upload requests at epoch boundary
+                ep = tr["current_epoch"]
+                ckpt_rel = f"{tr['run_name']}-{ep:06d}.safetensors"
+                ckpt_sha = tr["ckpt_sha"][:-2] + f"{ep:02x}"
+                ckpt_fk = f"{ckpt_rel}:{ckpt_sha}"
+                if ckpt_fk not in tr["acked_file_keys"] and ckpt_fk not in tr["completed_uploads"]:
+                    tr["upload_requests"][ckpt_fk] = {
+                        "file_key": ckpt_fk,
+                        "rel_path": ckpt_rel,
+                        "filename": ckpt_rel,
+                        "kind": "checkpoint",
+                        "mime": "application/octet-stream",
+                        "size_bytes": 1024,
+                        "sha256": ckpt_sha,
+                        "epoch": ep,
+                        "step": tr["current_step"],
+                        "artifact_origin": "headless_train",
+                    }
+                state_rel = f"{tr['run_name']}-{ep:06d}-state/training_state.json"
+                state_sha = tr["state_sha"][:-2] + f"{ep:02x}"
+                state_fk = f"{state_rel}:{state_sha}"
+                if state_fk not in tr["acked_file_keys"] and state_fk not in tr["completed_uploads"]:
+                    tr["upload_requests"][state_fk] = {
+                        "file_key": state_fk,
+                        "rel_path": state_rel,
+                        "filename": "training_state.json",
+                        "kind": "state_file",
+                        "mime": "application/json",
+                        "size_bytes": 256,
+                        "sha256": state_sha,
+                        "state_epoch": ep,
+                        "state_dir_name": f"{tr['run_name']}-{ep:06d}-state",
+                        "artifact_origin": "headless_train",
+                    }
+                sample_rel = f"samples/epoch{ep:04d}_p0.png"
+                sample_sha = ckpt_sha[::-1]
+                sample_fk = f"{sample_rel}:{sample_sha}"
+                if sample_fk not in tr["acked_file_keys"] and sample_fk not in tr["completed_uploads"]:
+                    tr["upload_requests"][sample_fk] = {
+                        "file_key": sample_fk,
+                        "rel_path": sample_rel,
+                        "filename": f"epoch{ep:04d}_p0.png",
+                        "kind": "sample",
+                        "mime": "image/png",
+                        "size_bytes": 128,
+                        "sha256": sample_sha,
+                        "epoch": ep,
+                        "prompt_index": 0,
+                        "thumb_b64": base64.b64encode(b"RIFFmockwebp").decode("ascii"),
+                        "artifact_origin": "headless_train",
+                    }
+
+        pending_cnt = len(tr["upload_requests"]) + len(tr["completed_uploads"])
+        remote_state = "running"
+        if tr["pause_requested_at"] is not None:
+            stage = "graceful_stopping"
+            if (tr["tick"] - tr["pause_requested_at"]) >= tr["pause_delay_polls"] and pending_cnt == 0:
+                remote_state = "stopped_early"
+                stage = "finalize"
+                MockWorkerSessions.finish(state["runtime"], state["owner_id"], execution_id)
+                self._active = max(0, self._active - 1)
+        elif tr["current_epoch"] >= tr["total_epochs"] and pending_cnt == 0:
+            remote_state = "completed"
+            stage = "finalize"
+            MockWorkerSessions.finish(state["runtime"], state["owner_id"], execution_id)
+            self._active = max(0, self._active - 1)
+
+        return {
+            "execution_id": execution_id,
+            "mode": "headless",
+            "state": remote_state,
+            "stage": stage,
+            "progress": {
+                "stage": stage,
+                "current_epoch": tr["current_epoch"],
+                "total_epochs": tr["total_epochs"],
+                "current_step": tr["current_step"],
+                "total_steps": tr["total_epochs"] * tr["steps_per_epoch"],
+                "loss_ema": tr["loss_points"][-1]["loss"] if tr["loss_points"] else None,
+            },
+            "metrics_seq": tr["metrics_seq"],
+            "loss_points": list(tr["loss_points"]),
+            "tail_log": list(tr["tail_log"][-200:]),
+            "ack_command_id": tr["ack_command_id"],
+            "training_active": remote_state == "running",
+            "upload_requests": list(tr["upload_requests"].values()),
+            "completed_uploads": list(tr["completed_uploads"].values()),
+            "expired_grants": sorted(tr["expired_grants"]),
+            "pending_sync_files": len(tr["upload_requests"]),
+            "ssh_host_pubkeys": tr["ssh_host_pubkeys"],
+        }
+
+    def cancel_training_execution(self, handle, job, execution_id):
+        from .mock_sessions import MockWorkerSessions
+
+        state = self._executions.get(execution_id)
+        if state is not None and state["owner_id"] == job["owner_id"] and state["runtime"] == handle.get("runtime_name"):
+            MockWorkerSessions.finish(state["runtime"], state["owner_id"], execution_id)
+            self._active = max(0, self._active - 1)
+        return {"execution_id": execution_id, "process_exited": True}
+
     def poll(self, handle: dict, job: dict) -> dict:
         self.poll_calls += 1
         state = self._executions.get(job.get("execution_id"))

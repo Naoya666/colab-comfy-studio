@@ -225,6 +225,31 @@ def match_gateway_route(
     raw_path: bytes = scope.get("raw_path") or quote(path, safe="/").encode("ascii")
     query_bytes: bytes = scope.get("query_string", b"")
 
+    if kind == "fizgig":
+        host_matched = False
+        if not dedicated_port and dedicated_host_url:
+            parsed_target = urlsplit(dedicated_host_url)
+            target_host = (parsed_target.hostname or "").lower()
+            target_port = parsed_target.port or (
+                443 if parsed_target.scheme == "https" else 80 if parsed_target.scheme == "http" else None
+            )
+            raw_host = next((v.decode("latin1").strip().lower() for k, v in scope.get("headers", []) if k == b"host"), "")
+            parsed_req_host = urlsplit(f"{parsed_target.scheme or 'http'}://{raw_host}") if raw_host else None
+            req_host = (parsed_req_host.hostname or "").lower() if parsed_req_host else ""
+            req_port = (
+                parsed_req_host.port
+                if parsed_req_host and parsed_req_host.port is not None
+                else (443 if parsed_target.scheme == "https" else 80 if parsed_target.scheme == "http" else None)
+            )
+            host_matched = bool(target_host and req_host == target_host and req_port == target_port)
+        if dedicated_port or host_matched:
+            return {
+                "entry": "port" if dedicated_port else "host",
+                "route_token": None,
+                "scope": scope,
+            }
+        return None
+
     token_prefixes = _CREATION_TOKEN_PREFIXES if kind == "creation" else _NATIVE_TOKEN_PREFIXES
     open_prefix = _CREATION_OPEN_PREFIX if kind == "creation" else _NATIVE_OPEN_PREFIX
 

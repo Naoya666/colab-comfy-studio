@@ -544,4 +544,10 @@ class SchedulerWatchdogMixin:
             recovered += reclaim_stale_zip_imports(self.db_store, now_epoch=self.clock())
         except Exception:  # noqa: BLE001 - isolate dataset import reclaim from GPU watchdog
             pass
+        try:
+            from .scheduler_train import reconcile_training_watchdog
+
+            recovered += reconcile_training_watchdog(self.db_store, now_epoch=self.clock())
+        except Exception:  # noqa: BLE001 - isolate training reconcile from GPU watchdog
+            pass
         return {"acquired": True, "recovered": recovered}

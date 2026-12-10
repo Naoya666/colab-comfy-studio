@@ -646,6 +646,227 @@ class ModelLibrary:
                 raise ModelError("模型库正在执行其他变更操作，请稍后重试")
             return _execute()
 
+    def _read_drive_prefix_bytes(self, drive, file_id: str, max_bytes: int = 64) -> bytes:
+        """Read first <=64 bytes of a Drive file using HTTP Range for .safetensors magic header validation."""
+        response = drive._request(
+            "GET",
+            f"{drive.base_url}/files/{quote(file_id, safe='')}",
+            params={"alt": "media"},
+            headers={"Range": f"bytes=0-{max(0, int(max_bytes) - 1)}", "Accept": "application/octet-stream"},
+        )
+        if response.status_code not in (200, 206):
+            raise ModelError(f"无法读取待入库权重头部以核验格式（HTTP {response.status_code}）")
+        return bytes(response.content[:max_bytes])
+
+    def _find_by_sha_object(self, drive, parent_folder_id: str, sha: str, expected_size: int | None = None) -> dict | None:
+        query = f"'{drive._q(parent_folder_id)}' in parents and trashed = false and name = '{sha}'"
+        response = drive._request(
+            "GET",
+            drive.base_url + "/files",
+            params={"q": query, "pageSize": "10", "fields": f"files({FIELDS})"},
+        )
+        data = drive._ensure_ok(response, "模型去重查询")
+        for entry in data.get("files") or []:
+            if not isinstance(entry, dict) or entry.get("trashed"):
+                continue
+            remote_sha = str(entry.get("sha256Checksum") or (entry.get("appProperties") or {}).get("studio_sha256") or "").lower()
+            try:
+                remote_size = int(entry.get("size") or 0)
+            except (TypeError, ValueError):
+                remote_size = 0
+            if remote_sha and remote_sha != sha:
+                continue
+            if expected_size is not None and remote_size > 0 and remote_size != expected_size:
+                continue
+            if entry.get("id"):
+                return entry
+        return None
+
+    def copy_and_register_from_drive_file(
+        self,
+        *,
+        source_file_id: str,
+        filename_value: str,
+        display_name: str | None = None,
+        relative_path_value: str | None = None,
+        architecture: str = "anima",
+        trigger_words: list[str] | None = None,
+        expected_sha256: str | None = None,
+        expected_size: int | None = None,
+        training_run_id: str | None = None,
+        training_checkpoint_id: str | None = None,
+        drive_account_id: str | None = None,
+        idempotency_key: str | None = None,
+        verify_prefix: bool = True,
+    ) -> dict:
+        """Two-phase idempotent LoRA promotion: COPY-only to models/by-sha256 + verify -> DB ready.
+
+        Never moves or deletes the source checkpoint in ``training-runs/``.
+        If Phase A (Drive copy) succeeds and Phase B (DB commit) fails, retrying with the same
+        ``idempotency_key`` (or same sha256) reuses the already-copied verified Drive object.
+        """
+        if not isinstance(source_file_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,200}", source_file_id):
+            raise ModelError("源 Drive 文件 ID 无效")
+        clean_name = filename(filename_value, model_type="loras")
+        if PurePosixPath(clean_name).suffix.lower() != ".safetensors":
+            raise ModelError("炼丹入库仅允许 .safetensors 安全权重文件")
+        model_rel_path = relative_path(relative_path_value or clean_name)
+        if PurePosixPath(model_rel_path).name != clean_name:
+            raise ModelError("模型相对路径必须以文件名结尾")
+
+        target_account = drive_account_id or self.storage_account()
+        if drive_account_id and self._drive is None:
+            drive = DriveStorage(
+                {"id": "model-library-promote", "owner_id": self.owner},
+                self.repo,
+                account_id=drive_account_id,
+                timeout=httpx.Timeout(30.0, read=180.0, write=180.0),
+            )
+            owns_drive = True
+        else:
+            drive = self.drive
+            owns_drive = False
+
+        try:
+            # Phase A: Inspect source, validate .safetensors header + size + sha256, COPY (never move)
+            src_resp = drive._request(
+                "GET",
+                f"{drive.base_url}/files/{quote(source_file_id, safe='')}",
+                params={"fields": FIELDS},
+            )
+            src_meta = drive._ensure_ok(src_resp, "源检查点读取")
+            if src_meta.get("trashed"):
+                raise ModelError("源检查点文件已在 Drive 中被删除")
+            try:
+                src_size = int(src_meta.get("size") or expected_size or 0)
+            except (TypeError, ValueError) as exc:
+                raise ModelError("源检查点文件大小无效") from exc
+            if src_size <= 0:
+                raise ModelError("源检查点文件为空，无法入库")
+            if expected_size is not None and src_size != int(expected_size):
+                raise ModelError(f"源检查点大小不匹配（预期 {expected_size}，实际 {src_size}）")
+
+            remote_sha = str(src_meta.get("sha256Checksum") or "").strip().lower()
+            exp_sha = str(expected_sha256 or "").strip().lower()
+            if exp_sha and not SHA.fullmatch(exp_sha):
+                raise ModelError("预期 SHA-256 格式无效")
+            if remote_sha and exp_sha and remote_sha != exp_sha:
+                raise ModelError("源检查点 SHA-256 校验不匹配")
+            resolved_sha = remote_sha or exp_sha
+            if not resolved_sha or not SHA.fullmatch(resolved_sha):
+                raise ModelError("缺少有效的 SHA-256 校验值，无法入库模型库")
+
+            if verify_prefix:
+                import struct
+
+                prefix = self._read_drive_prefix_bytes(drive, source_file_id, 64)
+                validate_weight_prefix(prefix, clean_name, src_size, model_type="loras")
+                if len(prefix) < 9:
+                    raise ModelError("无效的 .safetensors 文件头（文件过短）")
+                header_len = struct.unpack("<Q", prefix[:8])[0]
+                if header_len <= 0 or header_len > 100 * 1024 * 1024 or (8 + header_len) > src_size:
+                    raise ModelError("无效的 .safetensors 魔数头长度，已拒绝入库")
+                if prefix[8:9] != b"{":
+                    raise ModelError("无效的 .safetensors JSON 头部起始标记，已拒绝入库")
+
+            # Ensure AI-Studio/<owner>/models/by-sha256/<sha[:2]>/
+            models_root = drive.model_cache()["folder_id"]
+            by_sha_root = (
+                drive._cached_folder("by-sha256", "by-sha256", models_root)
+                if hasattr(drive, "_cached_folder")
+                else drive._folder("by-sha256", models_root)
+            )
+            prefix_dir = (
+                drive._cached_folder(f"by-sha256/{resolved_sha[:2]}", resolved_sha[:2], by_sha_root)
+                if hasattr(drive, "_cached_folder")
+                else drive._folder(resolved_sha[:2], by_sha_root)
+            )
+
+            copied = self._find_by_sha_object(drive, prefix_dir, resolved_sha, expected_size=src_size)
+            if copied is None:
+                copied = drive.copy_file_to_folder(
+                    source_file_id,
+                    prefix_dir,
+                    resolved_sha,
+                    app_properties={
+                        "studio_sha256": resolved_sha,
+                        "studio_source_kind": "studio_training",
+                        **({"training_run_id": str(training_run_id)} if training_run_id else {}),
+                    },
+                )
+            copied_id = copied.get("id")
+            if not isinstance(copied_id, str) or not copied_id:
+                raise ModelError("Drive 复制检查点未返回有效文件 ID")
+            copied_size = int(copied.get("size") or src_size)
+            copied_sha = str(copied.get("sha256Checksum") or resolved_sha).lower()
+            if copied_size != src_size or copied_sha != resolved_sha:
+                raise ModelError("复制后的模型库文件大小或 SHA-256 核验失败")
+
+            # Phase B: Idempotent DB commit into gpu_model_library (model_type="loras", state="ready")
+            clean_triggers = [
+                str(t).strip()[:200]
+                for t in (trigger_words or [])
+                if isinstance(t, str) and t.strip()
+            ][:100]
+            seed = (
+                f"promote:{self.owner}:{idempotency_key}"
+                if idempotency_key
+                else f"promote:{self.owner}:{target_account}:loras:{model_rel_path}:{resolved_sha}"
+            )
+            record_id = hashlib.sha256(seed.encode("utf-8")).hexdigest()
+            existing = self.repo.get("model_library", record_id, self.owner)
+            if existing is not None:
+                return existing
+
+            row = {
+                "display_name": str(display_name or clean_name)[:300],
+                "filename": clean_name,
+                "model_type": "loras",
+                "relative_path": model_rel_path,
+                "drive_account_id": target_account,
+                "drive_file_id": copied_id,
+                "architecture": str(architecture or "anima")[:120],
+                "expected_sha256": resolved_sha,
+                "sha256": resolved_sha,
+                "expected_size": src_size,
+                "size": src_size,
+                "md5": copied.get("md5Checksum") or src_meta.get("md5Checksum"),
+                "source": "drive",
+                "source_kind": "studio_training",
+                "training_run_id": training_run_id,
+                "training_checkpoint_id": training_checkpoint_id,
+                "source_url": None,
+                "original_source_url": None,
+                "download_url": None,
+                "source_identity": {},
+                "state": "ready",
+                "error": None,
+                "version_name": "",
+                "trigger_words": clean_triggers,
+                "tags": ["lora-training"],
+                "last_used_at": None,
+                "managed_file": True,
+                "legacy_target": None,
+            }
+            try:
+                created = self.repo.create("model_library", self.owner, row, record_id=record_id)
+            except ValueError:
+                existing = self.repo.get("model_library", record_id, self.owner)
+                if existing is not None:
+                    return existing
+                raise
+
+            try:
+                from .drive_usage import invalidate_drive_usage_cache
+
+                invalidate_drive_usage_cache(self.owner)
+            except Exception:
+                pass
+            return created
+        finally:
+            if owns_drive:
+                drive.close()
+
 
 def max_file_bytes():
     return int(os.getenv("MODEL_LIBRARY_MAX_FILE_BYTES", str(150 * 1024**3)))

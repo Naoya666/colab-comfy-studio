@@ -296,13 +296,18 @@ def resolve_signed_download_context(
         data = dict(row.data or {})
         owner_id = row.owner_id
         state = str(row.state or "")
-    if data.get("job_kind") != "dataset_caption":
+    job_kind = data.get("job_kind")
+    if job_kind not in {"dataset_caption", "lora_train", "fizgig_native"}:
         raise APIError("CAPTION_DOWNLOAD_FORBIDDEN", "任务类型不匹配", 403)
     if state not in {"loading", "running"} or data.get("cancel_requested"):
-        raise APIError("CAPTION_DOWNLOAD_REVOKED", "批量打标任务已结束，下载链接已吊销", 403)
-    allowed_ids = data.get("caption_allowed_file_ids") or []
+        raise APIError("CAPTION_DOWNLOAD_REVOKED", "任务已结束，下载链接已吊销", 403)
+    allowed_ids = (
+        data.get("caption_allowed_file_ids")
+        if job_kind == "dataset_caption"
+        else data.get("train_allowed_file_ids")
+    ) or []
     if file_id not in allowed_ids:
-        raise APIError("CAPTION_DOWNLOAD_FORBIDDEN", "文件不在当前批量打标任务允许清单内", 403)
+        raise APIError("CAPTION_DOWNLOAD_FORBIDDEN", "文件不在当前任务允许清单内", 403)
     drive_account_id = str(data.get("drive_account_id") or "")
     return owner_id, drive_account_id
 

@@ -1278,6 +1278,9 @@ class NativeHostMiddleware:
                 gateway = getattr(self.studio_app.state, "_native_gateway", None)
                 if gateway is not None:
                     await gateway.close()
+                fg_gateway = getattr(self.studio_app.state, "_fizgig_gateway", None)
+                if fg_gateway is not None:
+                    await fg_gateway.close()
         if scope["type"] in {"http", "websocket"}:
             path = _normalized_gateway_path(scope)
             if path == "/_internal/native-ssh" or path.startswith("/_internal/native-ssh/"):
@@ -1287,4 +1290,10 @@ class NativeHostMiddleware:
             handled = await dispatch_native_scope(self.studio_app, scope, receive, send, dedicated_port=False)
             if handled:
                 return
+            if scope["type"] == "http":
+                from .fizgig_proxy import dispatch_fizgig_scope
+
+                fg_handled = await dispatch_fizgig_scope(self.studio_app, scope, receive, send, dedicated_port=False)
+                if fg_handled:
+                    return
         return await self.app(scope, receive, send)

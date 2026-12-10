@@ -9,15 +9,23 @@ MODES = (SSH, CLOUDFLARE)
 START_TIMEOUT = 60
 
 
-def resolve_lease_connection_mode(record: Mapping | None) -> str:
-    record = record or {}
+def is_fizgig_lease(record: Mapping | None) -> bool:
+    if not isinstance(record, Mapping):
+        return False
     snapshot = record.get("snapshot") if isinstance(record.get("snapshot"), Mapping) else {}
-    if (
-        record.get("job_kind") == "fizgig_native"
+    return bool(
+        record.get("service_kind") == "fizgig"
+        or record.get("job_kind") == "fizgig_native"
         or record.get("workflow_key") == "tool/fizgig-native"
         or record.get("fizgig_native") is True
         or snapshot.get("fizgig_native") is True
-    ):
+    )
+
+
+def resolve_lease_connection_mode(record: Mapping | None) -> str:
+    record = record or {}
+    snapshot = record.get("snapshot") if isinstance(record.get("snapshot"), Mapping) else {}
+    if is_fizgig_lease(record):
         return SSH
     mode = (record.get("native_connection_mode")
             or (record.get("execution_policy") or {}).get("native_connection_mode")
@@ -30,12 +38,36 @@ class NativeSshSessionRef:
     lease_id: str
     domain_generation: int
     native_bootstrap_job_id: str
+    service_kind: str = "comfy"
+    remote_port: int = 8188
 
     @classmethod
     def from_lease(cls, lease):
-        if resolve_lease_connection_mode(lease) == SSH and lease.get("native_bootstrap_job_id"):
-            return cls(lease["id"], int(lease.get("domain_generation") or 0), lease["native_bootstrap_job_id"])
-        return None
+        if not isinstance(lease, Mapping):
+            return None
+        if resolve_lease_connection_mode(lease) != SSH:
+            return None
+        bootstrap_id = lease.get("native_bootstrap_job_id") or (
+            lease.get("owner_job_id") if is_fizgig_lease(lease) else None
+        )
+        if not bootstrap_id:
+            return None
+        is_fizgig = is_fizgig_lease(lease)
+        service_kind = "fizgig" if is_fizgig else "comfy"
+        default_port = 8081 if is_fizgig else 8188
+        raw_port = lease.get("remote_port")
+        remote_port = int(raw_port) if isinstance(raw_port, int) and not isinstance(raw_port, bool) and 1 <= raw_port <= 65535 else default_port
+        return cls(
+            lease["id"],
+            int(lease.get("domain_generation") or 0),
+            str(bootstrap_id),
+            service_kind=service_kind,
+            remote_port=remote_port,
+        )
+
+    @property
+    def identity_tuple(self) -> tuple[str, int, str]:
+        return (self.lease_id, self.domain_generation, self.native_bootstrap_job_id)
 
     @property
     def path(self):

@@ -15,7 +15,7 @@ import httpx
 from websockets.asyncio.client import connect
 from websockets.exceptions import InvalidStatus
 
-from .native_connection import NativeProbe, NativeSshSessionRef, startup_deadline
+from .native_connection import NativeProbe, NativeSshSessionRef, is_fizgig_lease, startup_deadline
 
 with warnings.catch_warnings():
     warnings.filterwarnings("ignore", message=r"DSA is deprecated.*")
@@ -80,7 +80,13 @@ class NoRedirectConnect(connect):
 
 def session_snapshot(repo, ref):
     lease = repo.get("leases", ref.lease_id)
-    if not lease or not lease.get("native_comfy") or NativeSshSessionRef.from_lease(lease) != ref:
+    if not lease:
+        return None, None
+    is_fizgig = is_fizgig_lease(lease)
+    if not lease.get("native_comfy") and not is_fizgig:
+        return None, None
+    lease_ref = NativeSshSessionRef.from_lease(lease)
+    if lease_ref is None or lease_ref.identity_tuple != ref.identity_tuple:
         return None, None
     owner = lease["owner_id"]
     instance = repo.get("instances", lease["instance_id"], owner) if lease.get("instance_id") else None
@@ -91,6 +97,15 @@ def session_snapshot(repo, ref):
             or lease.get("force_stop") or instance.get("force_stop")
             or (instance.get("state") == "transferring" and transfer.get("from_pool") == "native")):
         return None, None
+    if is_fizgig:
+        if lease.get("fizgig_ready") or lease.get("native_ready"):
+            return lease, None
+        job = repo.get("jobs", ref.native_bootstrap_job_id, owner)
+        if (not job or job.get("state") != "running" or job.get("cancel_requested")
+                or job.get("lease_id") != ref.lease_id
+                or not is_fizgig_lease(job)):
+            return None, None
+        return lease, startup_deadline(job, lease)
     if lease.get("native_ready"):
         return lease, None
     job = repo.get("jobs", ref.native_bootstrap_job_id, owner)
@@ -166,7 +181,8 @@ class ColabSshTunnelManager:
             lease, deadline = await self._snapshot(ref)
             if not lease:
                 return STALE, None
-            if not lease.get("native_ready") and deadline is None:
+            ref = NativeSshSessionRef.from_lease(lease) or ref
+            if not (lease.get("native_ready") or lease.get("fizgig_ready")) and deadline is None:
                 return NativeProbe("pending"), None
             if deadline is not None:
                 wait_timeout = min(wait_timeout, deadline - time.time())
@@ -316,7 +332,11 @@ class ColabSshTunnelManager:
                     "colab-runtime", sock=sock, username="root", client_keys=[key], known_hosts=known_hosts,
                     config=None, agent_path=None, keepalive_interval=20, keepalive_count_max=2,
                 )
-                listener = await conn.forward_local_port("127.0.0.1", 0, "127.0.0.1", 8188)
+                target_port = int(
+                    lease.get("remote_port")
+                    or (8081 if is_fizgig_lease(lease) else (ref.remote_port or 8188))
+                )
+                listener = await conn.forward_local_port("127.0.0.1", 0, "127.0.0.1", target_port)
             entry = SshTunnelEntry(ref, lease["owner_id"], lease["account_id"], time.time(),
                                    expires, ws, conn, listener, pumps)
             ready = True
@@ -398,7 +418,12 @@ class ColabSshTunnelManager:
             lease, _ = await self._snapshot(ref)
             if lease:
                 return False
-            await self._close(ref)
+            matching = [
+                cand for cand in set(self.entries) | set(self.attempts)
+                if cand.identity_tuple == ref.identity_tuple
+            ]
+            for cand in matching or [ref]:
+                await self._close(cand)
             return True
 
     async def _reconcile(self):
@@ -421,7 +446,36 @@ class ColabSshTunnelManager:
 
         async with self._lock(ref):
             lease, _ = await self._snapshot(ref)
-            if not lease or not lease.get("native_ready") or entry.active_streams or active_writes(lease, time.time()):
+            if not lease or entry.active_streams:
+                return
+            if is_fizgig_lease(lease) or ref.service_kind == "fizgig":
+                # Dispatch by service_kind (Spec §6.2.2): NEVER probe ComfyUI /queue on Fizgig 8081.
+                if not (lease.get("fizgig_ready") or lease.get("native_ready")) or lease.get("native_draining"):
+                    return
+                instance = (
+                    await asyncio.to_thread(self.repo.get, "instances", lease["instance_id"], lease["owner_id"])
+                    if lease.get("instance_id")
+                    else None
+                )
+                if isinstance(instance, dict) and instance.get("training_active") is True:
+                    return
+                if hasattr(self.repo, "store"):
+                    from .train_repository import TrainRepository
+
+                    def _session_training_active() -> bool:
+                        sess = TrainRepository(self.repo.store).get_active_fizgig_session(lease["owner_id"])
+                        return bool(sess and (sess.get("training_active") is True or sess.get("state") == "training"))
+
+                    if await asyncio.to_thread(_session_training_active):
+                        return
+                lease, _ = await self._snapshot(ref)
+                if lease and not entry.active_streams:
+                    await self._dispose(entry)
+                    self.entries.pop(ref, None)
+                    log.info("Native SSH rotated idle fizgig lease=%s generation=%d", ref.lease_id, ref.domain_generation)
+                return
+
+            if not lease.get("native_ready") or active_writes(lease, time.time()):
                 return
             try:
                 async with httpx.AsyncClient(trust_env=False, timeout=3) as client:

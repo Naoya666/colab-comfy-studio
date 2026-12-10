@@ -18,6 +18,11 @@ from .gpu.caption_service import (
     resolve_signed_download_context,
 )
 from .gpu.dataset_service import DatasetService
+from .gpu.fizgig_session_service import FizgigSessionService
+from .gpu.instances import InstanceService
+from .gpu.repository import Repository
+from .gpu.train_service import TrainRunService
+from .studio_sessions import read_studio_session
 
 router = APIRouter(prefix="/api/gpu/train", tags=["lora-training"])
 
@@ -634,3 +639,316 @@ def internal_caption_download(
         headers=headers,
         media_type=headers.get("Content-Type", "application/octet-stream"),
     )
+
+
+# ── Stage 2: Light Training (`lora_train`), Native Fizgig & Artifact Promotion ─
+
+
+class TrainRunPreviewBody(BaseModel):
+    dataset_id: str = Field(..., min_length=1, max_length=80)
+    recipe_id: str | None = Field(default=None, max_length=64)
+    arch: str | None = Field(default=None, max_length=32)
+    account_id: str | None = Field(default=None, max_length=128)
+    requested_spec: dict | None = None
+    compute_spec: dict | None = None
+    download_priority: str | None = Field(default="external_first", max_length=32)
+    base_model_overrides: dict | None = None
+    config: dict | None = None
+    network_type: str | None = None
+    network_dim: int | None = None
+    network_alpha: int | None = None
+    learning_rate: float | None = None
+    optimizer: str | None = None
+    lr_scheduler: str | None = None
+    max_train_epochs: int | None = None
+    num_repeats: int | None = None
+    batch_size: int | None = None
+    save_every_n_epochs: int | None = None
+    sample_every_n_epochs: int | None = None
+    sample_prompts: list[str] | None = None
+    sample_seed: int | None = None
+    resolution: int | None = None
+    precision_mode: str | None = None
+    enable_dop: bool | None = None
+    block_swap: int | str | None = None
+    save_state: bool | None = None
+    keep_tokens: int | None = None
+    post_completion_retention: dict | None = None
+    max_cu_budget: float | None = None
+    max_runtime_minutes: int | None = None
+
+
+class TrainRunSubmitBody(TrainRunPreviewBody):
+    name: str | None = Field(default=None, max_length=80)
+    trigger_word: str | None = Field(default=None, max_length=120)
+    allow_hot_reuse: bool = True
+
+
+class TrainRunStopBody(BaseModel):
+    mode: str = Field(default="save_and_stop", pattern="^(save_and_stop|force_abort)$")
+
+
+class TrainRunResumeBody(BaseModel):
+    name: str | None = Field(default=None, max_length=80)
+    account_id: str | None = Field(default=None, max_length=128)
+    requested_spec: dict | None = None
+    max_train_epochs: int | None = Field(default=None, ge=1, le=200)
+    max_cu_budget: float | None = None
+    post_completion_retention: dict | None = None
+
+
+class PromoteCheckpointBody(BaseModel):
+    filename: str | None = Field(default=None, max_length=200)
+    display_name: str | None = Field(default=None, max_length=300)
+    relative_path: str | None = Field(default=None, max_length=300)
+    trigger_words: list[str] | None = None
+
+
+class CleanupArtifactsBody(BaseModel):
+    delete_unpromoted_checkpoints: bool = True
+    delete_state: bool = True
+
+
+class FizgigSessionPreviewBody(BaseModel):
+    arch_list: list[str] = Field(default_factory=lambda: ["anima"])
+    account_id: str | None = Field(default=None, max_length=128)
+    requested_spec: dict | None = None
+    compute_spec: dict | None = None
+    mounted_dataset_ids: list[str] = Field(default_factory=list)
+    base_model_overrides: dict | None = None
+    mounted_loras: list[dict] = Field(default_factory=list)
+    sync_state_enabled: bool = False
+    retain_idle_minutes: int | None = Field(default=None, ge=5, le=60)
+    max_runtime_minutes: int | None = Field(default=None, ge=30, le=720)
+    max_cu_budget: float | None = None
+
+
+class FizgigSessionStartBody(FizgigSessionPreviewBody):
+    name: str | None = Field(default=None, max_length=80)
+    allow_hot_reuse: bool = True
+
+
+class FizgigSessionCloseBody(BaseModel):
+    force: bool = False
+
+
+@router.get("/slot")
+def get_training_slot(request: Request, user=Depends(current_user), st=Depends(get_store)):
+    _require_lora_training_enabled()
+    slot = InstanceService(Repository(st)).training_slot_status(user["id"])
+    return ok(slot, request)
+
+
+@router.get("/recipes")
+def get_train_recipes(
+    request: Request,
+    gpu: str | None = Query(default=None, max_length=32),
+    user=Depends(current_user),
+    st=Depends(get_store),
+):
+    _require_lora_training_enabled()
+    svc = TrainRunService(st, user["id"])
+    return ok(svc.recipes(gpu_spec=gpu), request)
+
+
+@router.post("/runs/preview")
+def preview_train_run(
+    body: TrainRunPreviewBody,
+    request: Request,
+    user=Depends(current_user),
+    st=Depends(get_store),
+):
+    _require_lora_training_enabled()
+    svc = TrainRunService(st, user["id"])
+    return ok(svc.preview_run(body.model_dump(exclude_none=True)), request)
+
+
+@router.post("/runs")
+def submit_train_run(
+    body: TrainRunSubmitBody,
+    request: Request,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+    user=Depends(current_user),
+    st=Depends(get_store),
+):
+    _require_lora_training_enabled()
+    svc = TrainRunService(st, user["id"])
+    run = svc.submit_run(body.model_dump(exclude_none=True), idempotency_key=str(idempotency_key or ""))
+    return ok(run, request, 202)
+
+
+@router.get("/runs")
+def list_train_runs(
+    request: Request,
+    dataset_id: str | None = Query(default=None),
+    limit: int = Query(default=50, ge=1, le=200),
+    user=Depends(current_user),
+    st=Depends(get_store),
+):
+    _require_lora_training_enabled()
+    svc = TrainRunService(st, user["id"])
+    return ok({"runs": svc.list_runs(dataset_id=dataset_id, limit=limit)}, request)
+
+
+@router.get("/runs/{run_id}")
+def get_train_run_detail(
+    run_id: str,
+    request: Request,
+    user=Depends(current_user),
+    st=Depends(get_store),
+):
+    _require_lora_training_enabled()
+    svc = TrainRunService(st, user["id"])
+    return ok(svc.get_run_detail(run_id), request)
+
+
+@router.post("/runs/{run_id}/stop")
+def stop_train_run(
+    run_id: str,
+    body: TrainRunStopBody | None = Body(default=None),
+    request: Request = None,  # type: ignore[assignment]
+    user=Depends(current_user),
+    st=Depends(get_store),
+):
+    _require_lora_training_enabled()
+    svc = TrainRunService(st, user["id"])
+    mode = body.mode if body is not None else "save_and_stop"
+    return ok(svc.stop_run(run_id, mode=mode), request)
+
+
+@router.post("/runs/{run_id}/resume")
+def resume_train_run(
+    run_id: str,
+    body: TrainRunResumeBody | None = Body(default=None),
+    request: Request = None,  # type: ignore[assignment]
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+    user=Depends(current_user),
+    st=Depends(get_store),
+):
+    _require_lora_training_enabled()
+    svc = TrainRunService(st, user["id"])
+    payload = body.model_dump(exclude_none=True) if body is not None else {}
+    return ok(svc.resume_run(run_id, payload, idempotency_key=str(idempotency_key or "")), request, 202)
+
+
+@router.get("/runs/{run_id}/samples/{ckpt_id}/{prompt_idx}/thumb")
+def get_train_sample_thumb(
+    run_id: str,
+    ckpt_id: str,
+    prompt_idx: int,
+    user=Depends(current_user),
+    st=Depends(get_store),
+):
+    _require_lora_training_enabled()
+    svc = TrainRunService(st, user["id"])
+    thumb = svc.read_sample_thumb(run_id, ckpt_id, prompt_idx)
+    return Response(content=thumb, media_type="image/webp", headers={"Cache-Control": "private, no-store"})
+
+
+@router.post("/runs/{run_id}/checkpoints/{ckpt_id}/promote")
+def promote_train_checkpoint(
+    run_id: str,
+    ckpt_id: str,
+    body: PromoteCheckpointBody | None = Body(default=None),
+    request: Request = None,  # type: ignore[assignment]
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+    user=Depends(current_user),
+    st=Depends(get_store),
+):
+    _require_lora_training_enabled()
+    svc = TrainRunService(st, user["id"])
+    payload = body.model_dump(exclude_none=True) if body is not None else {}
+    return ok(svc.promote_checkpoint(run_id, ckpt_id, payload, idempotency_key=str(idempotency_key or "")), request)
+
+
+@router.post("/runs/{run_id}/cleanup-artifacts")
+def cleanup_train_run_artifacts(
+    run_id: str,
+    body: CleanupArtifactsBody | None = Body(default=None),
+    request: Request = None,  # type: ignore[assignment]
+    user=Depends(current_user),
+    st=Depends(get_store),
+):
+    _require_lora_training_enabled()
+    svc = TrainRunService(st, user["id"])
+    del_ckpts = body.delete_unpromoted_checkpoints if body is not None else True
+    del_state = body.delete_state if body is not None else True
+    return ok(
+        svc.cleanup_artifacts(run_id, delete_unpromoted_checkpoints=del_ckpts, delete_state=del_state),
+        request,
+    )
+
+
+@router.post("/fizgig/sessions/preview")
+def preview_fizgig_session(
+    body: FizgigSessionPreviewBody,
+    request: Request,
+    user=Depends(current_user),
+    st=Depends(get_store),
+):
+    _require_lora_training_enabled()
+    svc = FizgigSessionService(st, user["id"])
+    return ok(svc.preview(body.model_dump(exclude_none=True)), request)
+
+
+@router.post("/fizgig/sessions")
+def start_fizgig_session(
+    body: FizgigSessionStartBody,
+    request: Request,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+    user=Depends(current_user),
+    st=Depends(get_store),
+):
+    _require_lora_training_enabled()
+    svc = FizgigSessionService(st, user["id"])
+    return ok(svc.start_session(body.model_dump(exclude_none=True), idempotency_key=str(idempotency_key or "")), request, 202)
+
+
+@router.get("/fizgig/sessions/active")
+def get_active_fizgig_session(
+    request: Request,
+    user=Depends(current_user),
+    st=Depends(get_store),
+):
+    _require_lora_training_enabled()
+    svc = FizgigSessionService(st, user["id"])
+    return ok({"session": svc.get_active_session()}, request)
+
+
+@router.get("/fizgig/sessions/{session_id}")
+def get_fizgig_session_detail(
+    session_id: str,
+    request: Request,
+    user=Depends(current_user),
+    st=Depends(get_store),
+):
+    _require_lora_training_enabled()
+    svc = FizgigSessionService(st, user["id"])
+    return ok(svc.get_session(session_id), request)
+
+
+@router.post("/fizgig/sessions/{session_id}/handoff")
+def issue_fizgig_handoff(
+    session_id: str,
+    request: Request,
+    user=Depends(current_user),
+    st=Depends(get_store),
+):
+    _require_lora_training_enabled()
+    studio_claims = read_studio_session(st, request.cookies.get("studio_session", ""))
+    svc = FizgigSessionService(st, user["id"])
+    return ok(svc.issue_handoff(session_id, studio_session_claims=studio_claims), request)
+
+
+@router.post("/fizgig/sessions/{session_id}/close")
+def close_fizgig_session(
+    session_id: str,
+    body: FizgigSessionCloseBody | None = Body(default=None),
+    request: Request = None,  # type: ignore[assignment]
+    user=Depends(current_user),
+    st=Depends(get_store),
+):
+    _require_lora_training_enabled()
+    svc = FizgigSessionService(st, user["id"])
+    force = bool(body.force) if body is not None else False
+    return ok(svc.close_session(session_id, force=force), request)

@@ -1262,6 +1262,57 @@ class MCPGPUExecutor:
             raise MCPError("批量打标取消状态无效")
         return result
 
+    def start_training(self, handle, job, execution_id, payload, *, secrets=None):
+        from .train_vm import build_train_launch_code
+
+        session = self._session(handle, job["id"])
+        code = build_train_launch_code(execution_id, payload, secrets=secrets)
+        result = self._exec_code_on_handle(handle, session, execution_id, code)
+        if (
+            not isinstance(result, dict)
+            or result.get("execution_id") != execution_id
+            or not (result.get("existing") or result.get("started"))
+        ):
+            raise MCPError("炼丹任务启动状态无效")
+        return result
+
+    def poll_training(
+        self,
+        handle,
+        job,
+        *,
+        control=None,
+        upload_grants=None,
+        synced_file_keys=None,
+        verified_latest_state_epoch=None,
+        refreshed_drive_token=None,
+    ):
+        from .train_vm import build_train_probe_code
+
+        execution_id = _uuid4(job.get("execution_id"))
+        session = self._session(handle, job["id"])
+        code = build_train_probe_code(
+            execution_id,
+            control=control,
+            upload_grants=upload_grants,
+            synced_file_keys=synced_file_keys,
+            verified_latest_state_epoch=verified_latest_state_epoch,
+            refreshed_drive_token=refreshed_drive_token,
+        )
+        result = self._exec_code_on_handle(handle, session, str(uuid.uuid4()), code)
+        if not isinstance(result, dict) or result.get("execution_id") not in {None, execution_id}:
+            raise MCPError("炼丹任务状态响应无效")
+        return result
+
+    def cancel_training_execution(self, handle, job, execution_id):
+        from .train_vm import build_train_cancel_code
+
+        session = self._session(handle, job["id"])
+        result = self._exec_code_on_handle(handle, session, str(uuid.uuid4()), build_train_cancel_code(execution_id))
+        if not isinstance(result, dict) or result.get("execution_id") != execution_id:
+            raise MCPError("炼丹任务取消状态无效")
+        return result
+
     def start(
         self, handle: dict, job: dict, execution_id: str, *, check_allowed: Callable[[], None] | None = None,
     ) -> dict:

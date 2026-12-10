@@ -63,6 +63,11 @@ class _DedicatedPortASGI:
                 elif msg["type"] == "lifespan.shutdown":
                     await send({"type": "lifespan.shutdown.complete"})
                     return
+        if self.kind == "fizgig":
+            from .fizgig_proxy import dispatch_fizgig_scope
+
+            await dispatch_fizgig_scope(self.studio_app, scope, receive, send, dedicated_port=True)
+            return
         from .native_proxy import dispatch_native_scope
 
         await dispatch_native_scope(self.studio_app, scope, receive, send, dedicated_port=True)
@@ -189,10 +194,17 @@ class PortListenerManager:
 
     async def start_from_store(self, store, owner: str = "owner") -> None:
         from . import native_api
+        from .config import settings
 
         n_pol = native_api.policy(store, owner)
         if n_pol.get("listen_port"):
             await self.apply("native", n_pol["listen_port"], allow_lan=bool(n_pol.get("allow_lan")), strict=False)
+        if (
+            settings.lora_training_enabled
+            and settings.lora_fizgig_native_enabled
+            and int(settings.lora_fizgig_listen_port or 0) > 0
+        ):
+            await self.apply("fizgig", int(settings.lora_fizgig_listen_port), allow_lan=False, strict=False)
 
     async def _stop_unlocked(self, kind: str) -> None:
         item = self._listeners.pop(kind, None)

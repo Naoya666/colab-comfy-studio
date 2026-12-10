@@ -50,6 +50,8 @@ TRUSTED_WORKER_MODULES = frozenset({
     "reverse_models.py",
     "reverse_vm.py",
     "caption_batch_worker.py",
+    "train_worker.py",
+    "train_vm.py",
 })
 MAX_OUTPUT_BYTES = 100 * 1024 * 1024
 COMFY_REPO = "https://github.com/comfyanonymous/ComfyUI"

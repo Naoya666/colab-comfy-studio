@@ -51,6 +51,7 @@ _CLEANUP_ACTIONS = frozenset({
     "preview_cache",
     "reverse_thumbs",
     "llm_thumbs",
+    "train_sample_thumbs",
     "llm_history",
     "temp_and_orphans",
     "diagnostics",
@@ -305,6 +306,16 @@ def _scan_llm_thumbs(owner_id: str) -> list[tuple[Path, int, float]]:
     return [
         (fp, sz, mtime)
         for fp, sz, mtime in _iter_regular_files(llm_thumb_root)
+        if fp.name.endswith(".webp")
+    ]
+
+
+def _scan_train_sample_thumbs(owner_id: str) -> list[tuple[Path, int, float]]:
+    owner_hash = hashlib.sha256(owner_id.encode()).hexdigest()
+    root = settings.data_dir.resolve() / "train-sample-thumbs" / owner_hash
+    return [
+        (fp, sz, mtime)
+        for fp, sz, mtime in _iter_regular_files(root)
         if fp.name.endswith(".webp")
     ]
 
@@ -623,6 +634,7 @@ def _build_local_storage_state(st, owner_id: str, *, now: float | None = None) -
         item for item in _scan_llm_thumbs(owner_id)
         if not any(item[0].name.startswith(f"{gid}_") for gid in llm_running_ids)
     ]
+    train_sample_thumb_files = _scan_train_sample_thumbs(owner_id)
     llm_generations_terminal = [g for g in llm_generations_all if g.get("state") != "running"]
     pinned_thumb_files = _iter_regular_files(pinned_thumb_dir()) + _iter_regular_files(native_pinned_thumb_root())
     pinned_thumb_bytes = sum(sz for _, sz, _ in pinned_thumb_files)
@@ -665,6 +677,7 @@ def _build_local_storage_state(st, owner_id: str, *, now: float | None = None) -
     preview_limit_mb = max(1, int(settings.native_preview_cache_mb))
     reverse_thumb_bytes = sum(sz for _, sz, _ in reverse_thumb_files)
     llm_thumb_bytes = sum(sz for _, sz, _ in llm_thumb_files)
+    train_sample_thumb_bytes = sum(sz for _, sz, _ in train_sample_thumb_files)
     temp_bytes = temp_orphans["total_bytes"]
     db_bytes = db_info["total_bytes"]
 
@@ -734,6 +747,14 @@ def _build_local_storage_state(st, owner_id: str, *, now: float | None = None) -
             "cleanable": True,
         },
         {
+            "key": "train_sample_thumbs",
+            "label": "炼丹样图与热力图缩略图",
+            "description": "炼丹工作台验证样图与热力图的 512px 去 EXIF 私有缩略图，清理后不影响 Drive 原图与模型",
+            "bytes": train_sample_thumb_bytes,
+            "count": len(train_sample_thumb_files),
+            "cleanable": True,
+        },
+        {
             "key": "temp_and_orphans",
             "label": "临时与孤立残留",
             "description": "已结束任务的产物中转分块、过期 LLM 临时附图、非活跃模型传输临时目录与孤立磁盘文件",
@@ -761,6 +782,7 @@ def _build_local_storage_state(st, owner_id: str, *, now: float | None = None) -
         + preview_bytes
         + reverse_thumb_bytes
         + llm_thumb_bytes
+        + train_sample_thumb_bytes
         + temp_bytes
         + diag_bytes
         + db_info["reclaimable_bytes"]
@@ -796,6 +818,7 @@ def _build_local_storage_state(st, owner_id: str, *, now: float | None = None) -
         "preview_files": preview_files,
         "reverse_thumb_files": reverse_thumb_files,
         "llm_thumb_files": llm_thumb_files,
+        "train_sample_thumb_files": train_sample_thumb_files,
         "llm_generations_terminal": llm_generations_terminal,
         "temp_orphans": temp_orphans,
         "protected_asset_ids": protected_asset_ids,
@@ -895,6 +918,12 @@ def preview_local_storage_cleanup(
         reclaimable_bytes = sum(sz for _, sz, _ in files)
         samples = [{"name": fp.name, "bytes": sz, "kind": "llm_thumb"} for fp, sz, _ in files[:8]]
         warnings.append("仅清理提示词助手附图历史缩略图，保留生成文本与历史记录。")
+    elif action == "train_sample_thumbs":
+        files = state["train_sample_thumb_files"]
+        item_count = len(files)
+        reclaimable_bytes = sum(sz for _, sz, _ in files)
+        samples = [{"name": fp.name, "bytes": sz, "kind": "train_sample_thumb"} for fp, sz, _ in files[:8]]
+        warnings.append("仅清理本地 512px 炼丹验证样图与热力图缩略图，不影响 Google Drive 原图与模型。")
     elif action == "llm_history":
         gens = state["llm_generations_terminal"]
         item_count = len(gens)
@@ -1062,6 +1091,18 @@ def execute_local_storage_cleanup(
                 pass
         if failed_count > 0:
             skipped_reasons.append(f"有 {failed_count} 张反推缩略图未能删除，已保留原任务标记待重试。")
+
+    elif action == "train_sample_thumbs":
+        owner_hash = hashlib.sha256(owner_id.encode()).hexdigest()
+        thumb_root = settings.data_dir.resolve() / "train-sample-thumbs" / owner_hash
+        for fp, sz, _ in state["train_sample_thumb_files"]:
+            try:
+                fp.unlink(missing_ok=True)
+                deleted_count += 1
+                freed_bytes += sz
+                _prune_empty_dirs(fp.parent, stop_at=thumb_root)
+            except OSError:
+                skipped_count += 1
 
     elif action == "llm_thumbs":
         deleted_names: set[str] = set()

@@ -133,7 +133,7 @@ class SchedulerInstancesMixin:
             from .native_connection import SSH, resolve_lease_connection_mode
 
             allocation_job = self._instance_job(job)
-            if resolve_lease_connection_mode(job) == SSH:
+            if self._provider_name(job) == "colab" and resolve_lease_connection_mode(job) == SSH:
                 from . import native_admission
 
                 account, version = native_admission.select_verified_account(self.store, job)

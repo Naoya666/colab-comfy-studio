@@ -48,6 +48,7 @@ from .scheduler_caption import (
 )
 from .scheduler_instances import SchedulerError, SchedulerInstancesMixin
 from .scheduler_reverse import SchedulerReverseMixin, borrowed_native, is_reverse
+from .scheduler_train import TRAIN_STAGE_TEXT, SchedulerTrainMixin, is_training_job
 from .scheduler_watchdog import ACTIVE_STATES, TERMINAL_STATES, SchedulerWatchdogMixin
 
 MAX_OUTPUT_BYTES = 100 * 1024 * 1024
@@ -66,6 +67,7 @@ _STAGE_TEXT = {
     "reverse_free_memory": "正在释放 ComfyUI 显存和内存",
     "reverse_infer": "正在执行图片反推",
     **CAPTION_STAGE_TEXT,
+    **TRAIN_STAGE_TEXT,
     "native_environment": "初始化原生 ComfyUI 和节点依赖",
     "native_system": "安装系统依赖与传输组件",
     "native_drive": "挂载 Google Drive 持久化目录",
@@ -104,7 +106,7 @@ _PREP_TEXT = {
 }
 
 
-class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin, SchedulerReverseMixin, SchedulerCaptionMixin):
+class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin, SchedulerReverseMixin, SchedulerCaptionMixin, SchedulerTrainMixin):
     """Advance one persisted phase per tick; never hold the lock over adapter I/O."""
 
     def __init__(
@@ -843,7 +845,7 @@ class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin, SchedulerRevers
         from .native_connection import SSH, resolve_lease_connection_mode
 
         ssh_version = None
-        if resolve_lease_connection_mode(job) == SSH:
+        if self._provider_name(job) == "colab" and resolve_lease_connection_mode(job) == SSH:
             from . import native_admission
 
             verified_acct = job.get("native_ssh_verified_account")
@@ -1490,6 +1492,8 @@ class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin, SchedulerRevers
             return self._reverse_start(job)
         if is_caption(job):
             return self._caption_start(job)
+        if is_training_job(job):
+            return self._training_start(job)
         lease = self._lease(job)
         if not lease:
             return self._begin_failure(job, "gpu_lease_missing", "GPU lease is missing")
@@ -1740,6 +1744,8 @@ class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin, SchedulerRevers
             return self._reverse_poll(job, _STAGE_TEXT)
         if is_caption(job):
             return self._caption_poll(job, _STAGE_TEXT)
+        if is_training_job(job):
+            return self._training_poll(job, _STAGE_TEXT)
         if float(job.get('poll_retry_at') or 0) > self.clock():
             return job
         lease = self._lease(job)

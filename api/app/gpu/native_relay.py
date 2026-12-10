@@ -37,7 +37,8 @@ SIGNED_HEADERS = ("x-studio-internal-ts", "x-studio-internal-nonce", "x-studio-i
 FORWARDED_HEADERS = {"accept", "content-type", "x-studio-model-channel", "x-studio-restart-id", "x-studio-restart-lease", "x-studio-restart-boot"}
 GET_PATHS = re.compile(
     r"(?:system_stats|queue|studio_native/(?:state|plugin-telemetry|models/(?:inventory|prepare/[^/]+))"
-    r"|object_info(?:/[^/]+)?|models/[^/]+|(?:v2/)?manager/queue/status)"
+    r"|object_info(?:/[^/]+)?|models/[^/]+|(?:v2/)?manager/queue/status"
+    r"|api/(?:schema|prefs))"
 )
 POST_PATHS = re.compile(r"(?:studio_native/(?:index|models/(?:catalog|prepare|restore))|(?:v2/)?manager/reboot|free)")
 
