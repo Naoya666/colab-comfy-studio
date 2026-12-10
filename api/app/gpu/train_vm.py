@@ -32,16 +32,7 @@ TRAIN_WORK_ROOT = Path("/content/ai-studio/train-executions")
 TRUSTED_TRAIN_FILES = ("train_worker.py",)
 
 
-def _terminate_marker_process(root: Path) -> bool:
-    marker = root / "marker.json"
-    if not marker.is_file():
-        return True
-    try:
-        meta = json.loads(marker.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return True
-    pid = meta.get("pid")
-    start_id = meta.get("start_id")
+def _kill_pid_group(pid: int, *, start_id: Any = None, grace_seconds: float = 4.0) -> bool:
     if not isinstance(pid, int) or pid <= 1:
         return True
     if not _process_alive(pid, start_id):
@@ -53,7 +44,7 @@ def _terminate_marker_process(root: Path) -> bool:
             os.kill(pid, signal.SIGTERM)
         except OSError:
             pass
-    deadline = time.monotonic() + 4.0
+    deadline = time.monotonic() + grace_seconds
     while time.monotonic() < deadline:
         if not _process_alive(pid, start_id):
             return True
@@ -68,11 +59,46 @@ def _terminate_marker_process(root: Path) -> bool:
     return not _process_alive(pid, start_id)
 
 
+def _terminate_marker_process(root: Path) -> bool:
+    child_pid_file = root / "active_child.pid"
+    if child_pid_file.is_file():
+        try:
+            child_pid = int(child_pid_file.read_text(encoding="utf-8").strip())
+            _kill_pid_group(child_pid, grace_seconds=3.0)
+        except (OSError, ValueError):
+            pass
+        try:
+            child_pid_file.unlink(missing_ok=True)
+        except OSError:
+            pass
+    marker = root / "marker.json"
+    if not marker.is_file():
+        return True
+    try:
+        meta = json.loads(marker.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return True
+    return _kill_pid_group(meta.get("pid"), start_id=meta.get("start_id"), grace_seconds=4.0)
+
+
+def _terminate_prior_executions(root: Path) -> None:
+    """Terminate any lingering prior worker/WebUI process groups on the same VM during hot-reuse."""
+    parent = root.parent
+    if not parent.is_dir():
+        return
+    for other in sorted(parent.iterdir()):
+        if other == root or not other.is_dir():
+            continue
+        if (other / "marker.json").is_file() or (other / "active_child.pid").is_file():
+            _terminate_marker_process(other)
+
+
 def train_launch(root: Path, files: dict[str, bytes], payload: dict[str, Any], secrets: dict[str, Any]) -> dict[str, Any]:
     with _lock(root):
         marker = root / "marker.json"
         if (root / ".train-cancelled").exists() or marker.exists():
             return {"execution_id": root.name, "existing": True}
+        _terminate_prior_executions(root)
         _private_write(
             marker,
             json.dumps({"execution_id": root.name, "state": "reserved", "kind": payload.get("mode") or "headless"}).encode(),

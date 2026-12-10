@@ -1040,10 +1040,13 @@ export interface TrainBaseModelComponent {
   download_url?: string;
   approx_gb?: number;
   optional?: boolean;
+  default_enabled_headless?: boolean;
+  default_enabled_native?: boolean;
   source_mode?: string;
   resolved_source?: 'external_url' | 'drive_library' | string;
   drive_file_id?: string | null;
   model_library_id?: string | null;
+  in_drive?: boolean;
   drive_ready?: boolean;
   prefs_key?: string;
   note?: string;
@@ -1090,6 +1093,8 @@ export interface TrainRecipeItem {
     block_swap: number | 'auto' | string;
     save_state: boolean;
     keep_tokens: number;
+    use_speed_lora_preview?: boolean;
+    moss_lownoise_schedule?: string;
   };
   recommended_steps_range: [number, number];
 }
@@ -1102,6 +1107,7 @@ export interface TrainCapabilityOption {
 
 export interface TrainArchCapabilities {
   arch: string;
+  cli_family?: string;
   gpu_accelerator: string;
   gpu_vram_gb: number;
   min_vram_gb: number;
@@ -1115,18 +1121,41 @@ export interface TrainArchCapabilities {
   optimizers: TrainCapabilityOption[];
   lr_schedulers: TrainCapabilityOption[];
   dop_supported: boolean;
+  force_precache?: boolean;
+  supports_speed_lora_preview?: boolean;
+  default_use_speed_lora_preview?: boolean;
+  default_moss_lownoise_schedule?: string;
   block_swap_min: number;
   block_swap_max: number;
   recommended_resolution?: number;
+  warnings?: string[];
 }
 
 export interface TrainRecipesResponse {
   recipes: TrainRecipeItem[];
   catalog: Record<string, TrainArchCatalogEntry>;
-  capabilities: Record<string, TrainArchCapabilities>;
+  base_model_catalog?: Record<string, TrainArchCatalogEntry>;
+  capabilities: Record<string, Record<string, TrainArchCapabilities> | TrainArchCapabilities>;
+  selected_capabilities?: Record<string, TrainArchCapabilities>;
   gpu_spec: { variant: string; accelerator: string; shape: string };
   fizgig_native_enabled?: boolean;
   pinned_commit?: string;
+}
+
+export interface BindBaseModelPresetResult {
+  arch: string;
+  mode: 'remote_only' | 'import_drive';
+  bound_count: number;
+  queued_count: number;
+  already_ready_count: number;
+  items: Array<{
+    role: string;
+    filename: string;
+    model_id: string | null;
+    state: string | null;
+    task_id: string | null;
+  }>;
+  components: Record<string, TrainBaseModelComponent>;
 }
 
 export interface TrainSlotInstance {
@@ -1330,6 +1359,7 @@ export interface FizgigMountedLoraRef {
   source_kind: 'checkpoint' | 'model_library';
   id: string;
   run_id?: string;
+  arch?: string;
   filename?: string;
   size_bytes?: number;
 }
@@ -1436,6 +1466,17 @@ export async function getTrainRecipes(gpu?: string): Promise<TrainRecipesRespons
   return apiFetch<TrainRecipesResponse>(`/api/gpu/train/recipes${qs}`);
 }
 
+export async function bindTrainBaseModelPreset(
+  arch: string,
+  body: { mode?: 'remote_only' | 'import_drive'; include_optional?: boolean; roles?: string[] } = {},
+): Promise<BindBaseModelPresetResult> {
+  return apiFetch<BindBaseModelPresetResult>(
+    `/api/gpu/train/presets/${encodeURIComponent(arch)}/bind-models`,
+    { method: 'POST', body: JSON.stringify(body) },
+    30000,
+  );
+}
+
 export async function previewTrainRun(body: Record<string, unknown>): Promise<TrainRunPreviewResponse> {
   return apiFetch<TrainRunPreviewResponse>(
     '/api/gpu/train/runs/preview',
@@ -1490,6 +1531,10 @@ export async function resumeTrainRun(
     max_train_epochs?: number;
     max_cu_budget?: number | null;
     post_completion_retention?: { mode: 'save' | 'retain'; idle_minutes: number };
+    use_speed_lora_preview?: boolean;
+    sample_every_n_epochs?: number;
+    sample_prompts?: string[];
+    moss_lownoise_schedule?: string;
   },
   idempotencyKey = makeIdempotencyKey('tresume'),
 ): Promise<TrainRunRecord> {

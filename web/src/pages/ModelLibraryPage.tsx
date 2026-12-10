@@ -12,6 +12,7 @@ import {
   Search,
   Settings,
   ShieldCheck,
+  Sparkles,
   Square,
   Trash2,
   X,
@@ -90,11 +91,13 @@ export function ModelLibraryPage({
   balances,
   pendingInspect,
   onConsumePendingInspect,
+  onSendLoraToRepairStudio,
 }: {
   accounts?: ModelStorageAccountOption[];
   balances?: AccountBalanceLike[];
   pendingInspect?: PendingWorkflowDependencyInspect | null;
   onConsumePendingInspect?: () => void;
+  onSendLoraToRepairStudio?: (model: LibraryModel) => void;
 } = {}) {
   const [catalog, setCatalog] = useState<Catalog | null>(null);
   const [tasks, setTasks] = useState<ModelTask[]>([]);
@@ -1151,6 +1154,22 @@ export function ModelLibraryPage({
                             >
                               详情与引用
                             </button>
+                            {onSendLoraToRepairStudio
+                              && m.model_type === 'loras'
+                              && (m.state === 'ready' || m.state === 'remote_only')
+                              && !isActive && (
+                                <button
+                                  type="button"
+                                  role="menuitem"
+                                  onClick={() => {
+                                    setOpenMenuId(null);
+                                    onSendLoraToRepairStudio(m);
+                                  }}
+                                >
+                                  <Sparkles size={13} aria-hidden />
+                                  送入 Repair Studio
+                                </button>
+                            )}
                             <button
                               type="button"
                               role="menuitem"
@@ -1274,6 +1293,7 @@ export function ModelLibraryPage({
         onClose={() => setDetailId(null)}
         onRefresh={refresh}
         onProgress={setProgress}
+        onSendLoraToRepairStudio={onSendLoraToRepairStudio}
       />
 
       {/* Single Row Delete Confirmation */}

@@ -673,6 +673,8 @@ class TrainRunPreviewBody(BaseModel):
     block_swap: int | str | None = None
     save_state: bool | None = None
     keep_tokens: int | None = None
+    use_speed_lora_preview: bool | None = None
+    moss_lownoise_schedule: str | None = Field(default=None, max_length=64)
     post_completion_retention: dict | None = None
     max_cu_budget: float | None = None
     max_runtime_minutes: int | None = None
@@ -695,6 +697,16 @@ class TrainRunResumeBody(BaseModel):
     max_train_epochs: int | None = Field(default=None, ge=1, le=200)
     max_cu_budget: float | None = None
     post_completion_retention: dict | None = None
+    use_speed_lora_preview: bool | None = None
+    sample_every_n_epochs: int | None = Field(default=None, ge=0, le=200)
+    sample_prompts: list[str] | None = None
+    moss_lownoise_schedule: str | None = Field(default=None, max_length=64)
+
+
+class BindBaseModelPresetBody(BaseModel):
+    mode: str = Field(default="remote_only", pattern="^(remote_only|import_drive)$")
+    include_optional: bool = False
+    roles: list[str] | None = None
 
 
 class PromoteCheckpointBody(BaseModel):
@@ -716,6 +728,7 @@ class FizgigSessionPreviewBody(BaseModel):
     compute_spec: dict | None = None
     mounted_dataset_ids: list[str] = Field(default_factory=list)
     base_model_overrides: dict | None = None
+    include_optional_roles: list[str] = Field(default_factory=list)
     mounted_loras: list[dict] = Field(default_factory=list)
     sync_state_enabled: bool = False
     retain_idle_minutes: int | None = Field(default=None, ge=5, le=60)
@@ -772,6 +785,26 @@ def get_train_recipes(
     _require_lora_training_enabled()
     svc = TrainRunService(st, user["id"])
     return ok(svc.recipes(gpu_spec=gpu), request)
+
+
+@router.post("/presets/{arch}/bind-models")
+def bind_train_base_model_preset(
+    arch: str,
+    body: BindBaseModelPresetBody | None = Body(default=None),
+    request: Request = None,  # type: ignore[assignment]
+    user=Depends(current_user),
+    st=Depends(get_store),
+):
+    _require_lora_training_enabled()
+    svc = TrainRunService(st, user["id"])
+    payload = body or BindBaseModelPresetBody()
+    result = svc.bind_preset_models(
+        arch,
+        mode=payload.mode,
+        include_optional=payload.include_optional,
+        roles=payload.roles,
+    )
+    return ok(result, request)
 
 
 @router.post("/runs/preview")

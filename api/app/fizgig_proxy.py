@@ -179,7 +179,10 @@ class FizgigGateway:
         manager = getattr(self.studio_app.state, "native_ssh_tunnels", None)
         if ref is None or manager is None:
             raise APIError("NATIVE_SSH_UNAVAILABLE", "原生 Fizgig 仅支持 Native SSH 隧道，当前服务不可用", 503)
-        result, entry = await manager.ensure_tunnel(ref)
+        try:
+            result, entry = await manager.ensure_tunnel(ref, wait_timeout=15.0)
+        except TypeError:
+            result, entry = await manager.ensure_tunnel(ref)
         if entry is None:
             raise APIError(
                 result.error_code or "NATIVE_SSH_PENDING",

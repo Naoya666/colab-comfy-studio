@@ -17,6 +17,7 @@ import {
 import { apiMessage, type CuAccount } from '../lib/gpu-api';
 import { libraryApi, type LibraryModel } from '../lib/model-library';
 import {
+  bindTrainBaseModelPreset,
   closeFizgigSession,
   getActiveFizgigSession,
   getTrainRecipes,
@@ -43,6 +44,8 @@ import {
   fizgigSessionStateLabel,
   formatBytesCompact,
   formatCountdownShort,
+  inferTrainArchFromModel,
+  normalizeTrainArch,
   TRAIN_GPU_SPECS,
 } from '../lib/train-studio-helpers';
 import {
@@ -89,13 +92,15 @@ export function FizgigWorkbench({
   const [datasets, setDatasets] = useState<TrainDataset[]>([]);
   const [recipesData, setRecipesData] = useState<TrainRecipesResponse | null>(null);
   const [libraryLoras, setLibraryLoras] = useState<LibraryModel[]>([]);
-  const [recentCheckpoints, setRecentCheckpoints] = useState<Array<TrainCheckpointRecord & { run_name?: string }>>([]);
+  const [recentCheckpoints, setRecentCheckpoints] = useState<Array<TrainCheckpointRecord & { run_name?: string; run_arch?: string }>>([]);
 
   // Launch form state
   const [selectedAccountId, setSelectedAccountId] = useState<string | null>(null);
   const [accountStrategy, setAccountStrategy] = useState<AccountSelectionStrategy>(DEFAULT_GPU_ACCOUNT_STRATEGY);
   const [selectedAccel, setSelectedAccel] = useState<string>('L4');
   const [archList, setArchList] = useState<string[]>(['anima']);
+  const [includeOptionalRoles, setIncludeOptionalRoles] = useState<string[]>([]);
+  const [bindingArchKey, setBindingArchKey] = useState<string>('');
   const [selectedDatasetIds, setSelectedDatasetIds] = useState<string[]>([]);
   const [mountedLoras, setMountedLoras] = useState<FizgigMountedLoraRef[]>([]);
   const [idleMinutes, setIdleMinutes] = useState<number>(15);
@@ -111,7 +116,7 @@ export function FizgigWorkbench({
   const [promotingId, setPromotingId] = useState('');
   const [nowSec, setNowSec] = useState(() => Math.floor(Date.now() / 1000));
 
-  // Accept incoming "送入 Repair Studio" LoRA mount request
+  // Accept incoming "送入 Repair Studio" LoRA mount request & align architecture preset
   useEffect(() => {
     if (!pendingRepairLora) return;
     setMountedLoras((prev) => {
@@ -120,6 +125,16 @@ export function FizgigWorkbench({
       }
       return [...prev, pendingRepairLora];
     });
+    const matchedArch = normalizeTrainArch(pendingRepairLora.arch);
+    if (matchedArch) {
+      setArchList((prev) => {
+        if (prev.includes(matchedArch)) return prev;
+        if (prev.length === 1 && prev[0] === 'anima' && matchedArch !== 'anima') {
+          return [matchedArch];
+        }
+        return [...prev, matchedArch];
+      });
+    }
     onConsumePendingRepairLora?.();
   }, [pendingRepairLora, onConsumePendingRepairLora]);
 
@@ -141,13 +156,13 @@ export function FizgigWorkbench({
       setLibraryLoras(loras);
 
       // Load checkpoints from up to 4 most recent completed/stopped runs for Repair Studio picker
-      const ckptRows: Array<TrainCheckpointRecord & { run_name?: string }> = [];
+      const ckptRows: Array<TrainCheckpointRecord & { run_name?: string; run_arch?: string }> = [];
       for (const r of runs.slice(0, 4)) {
         try {
           const detail = await getTrainRunDetail(r.id);
           for (const ckpt of detail.checkpoints || []) {
             if (ckpt.state === 'ready' || ckpt.state === 'promoted') {
-              ckptRows.push({ ...ckpt, run_name: detail.name });
+              ckptRows.push({ ...ckpt, run_name: detail.name, run_arch: detail.arch });
             }
           }
         } catch {
@@ -221,14 +236,16 @@ export function FizgigWorkbench({
   ), [accounts]);
   const eligibleAccountCount = useMemo(() => accountItems.filter((a) => !a.disabled).length, [accountItems]);
 
+  const catalogMap = useMemo(
+    () => recipesData?.base_model_catalog || recipesData?.catalog || {},
+    [recipesData],
+  );
+
   // Minimum VRAM needed by selected architectures
-  const minVramNeeded = useMemo(() => {
-    const catalog = recipesData?.catalog || {};
-    return Math.max(
-      15,
-      ...archList.map((a) => catalog[a]?.min_vram_gb ?? (a === 'anima' ? 15 : 24)),
-    );
-  }, [archList, recipesData]);
+  const minVramNeeded = useMemo(() => Math.max(
+    15,
+    ...archList.map((a) => catalogMap[a]?.min_vram_gb ?? (a === 'anima' ? 15 : 24)),
+  ), [archList, catalogMap]);
 
   // Ensure selected GPU satisfies min VRAM
   useEffect(() => {
@@ -255,7 +272,8 @@ export function FizgigWorkbench({
         account_id: selectedAccountId || undefined,
         requested_spec: selectedSpecObj,
         mounted_dataset_ids: selectedDatasetIds,
-        mounted_loras: mountedLoras.map((l) => ({ source_kind: l.source_kind, id: l.id })),
+        include_optional_roles: includeOptionalRoles,
+        mounted_loras: mountedLoras.map((l) => ({ source_kind: l.source_kind, id: l.id, arch: l.arch })),
         sync_state_enabled: syncStateEnabled,
         retain_idle_minutes: idleMinutes,
         max_runtime_minutes: maxRuntimeMinutes,
@@ -274,6 +292,7 @@ export function FizgigWorkbench({
     selectedAccountId,
     selectedSpecObj,
     selectedDatasetIds,
+    includeOptionalRoles,
     mountedLoras,
     syncStateEnabled,
     idleMinutes,
@@ -312,6 +331,36 @@ export function FizgigWorkbench({
     });
   }
 
+  function toggleOptionalRole(key: string) {
+    setIncludeOptionalRoles((prev) => (prev.includes(key) ? prev.filter((x) => x !== key) : [...prev, key]));
+  }
+
+  async function handleBindArchPreset(arch: string, mode: 'remote_only' | 'import_drive') {
+    const busyKey = `${arch}:${mode}`;
+    if (bindingArchKey) return;
+    setBindingArchKey(busyKey);
+    try {
+      const res = await bindTrainBaseModelPreset(arch, { mode, include_optional: false });
+      const refreshed = await getTrainRecipes(selectedAccel).catch(() => null);
+      if (refreshed) setRecipesData(refreshed);
+      if (mode === 'remote_only') {
+        onToast?.(`已将 ${arch.toUpperCase()} 一键底模预设（${res.bound_count} 个组件）以仅外链方式登记到模型库（不占 Drive）`, 'success');
+      } else {
+        onToast?.(
+          res.queued_count > 0
+            ? `已将 ${res.queued_count} 个 ${arch.toUpperCase()} 底模加入 Drive 后台缓存队列（${res.already_ready_count} 个已就绪）`
+            : `${arch.toUpperCase()} 底模预设已全部在 Drive 中就绪`,
+          'success',
+        );
+      }
+      void runPreview();
+    } catch (cause) {
+      onToast?.(`底模预设操作失败：${apiMessage(cause)}`, 'error');
+    } finally {
+      setBindingArchKey('');
+    }
+  }
+
   async function handleStartSession() {
     if (busy) return;
     setBusy('start');
@@ -322,7 +371,8 @@ export function FizgigWorkbench({
         account_id: selectedAccountId || undefined,
         requested_spec: selectedSpecObj,
         mounted_dataset_ids: selectedDatasetIds,
-        mounted_loras: mountedLoras.map((l) => ({ source_kind: l.source_kind, id: l.id })),
+        include_optional_roles: includeOptionalRoles,
+        mounted_loras: mountedLoras.map((l) => ({ source_kind: l.source_kind, id: l.id, arch: l.arch })),
         sync_state_enabled: syncStateEnabled,
         retain_idle_minutes: idleMinutes,
         max_runtime_minutes: maxRuntimeMinutes,
@@ -626,12 +676,12 @@ export function FizgigWorkbench({
             <div className={styles.mountBlock}>
               <div className={styles.mountBlockTitle}>
                 <HardDrive size={14} aria-hidden />
-                <strong>1. 开机预置架构底模（自动写入 prefs.json，默认外链直拉）</strong>
+                <strong>1. 开机预置架构底模（一键底模预设 · 自动写入 prefs.json，默认外链直拉）</strong>
               </div>
               <div className={styles.chipRow}>
                 {(['anima', 'krea2', 'moss'] as const).map((arch) => {
                   const active = archList.includes(arch);
-                  const entry = recipesData?.catalog?.[arch];
+                  const entry = catalogMap[arch];
                   return (
                     <button
                       key={arch}
@@ -646,6 +696,79 @@ export function FizgigWorkbench({
                   );
                 })}
               </div>
+              {archList.map((arch) => {
+                const entry = catalogMap[arch];
+                const comps = preview?.mounted_base_models?.[arch] || entry?.components || {};
+                const compEntries = Object.entries(comps);
+                if (compEntries.length === 0) return null;
+                return (
+                  <div
+                    key={arch}
+                    style={{
+                      marginTop: 8,
+                      padding: '8px 10px',
+                      borderRadius: 10,
+                      border: '1px solid var(--border-subtle, rgba(128,128,128,0.22))',
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: 6,
+                    }}
+                  >
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 6 }}>
+                      <strong className="small">{entry?.label || arch.toUpperCase()} 预设组件</strong>
+                      <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                        <button
+                          type="button"
+                          className="button ghost small"
+                          disabled={Boolean(bindingArchKey)}
+                          onClick={() => void handleBindArchPreset(arch, 'remote_only')}
+                        >
+                          {bindingArchKey === `${arch}:remote_only` ? '绑定中…' : '一键绑定外链（不占 Drive）'}
+                        </button>
+                        <button
+                          type="button"
+                          className="button ghost small"
+                          disabled={Boolean(bindingArchKey)}
+                          onClick={() => void handleBindArchPreset(arch, 'import_drive')}
+                        >
+                          {bindingArchKey === `${arch}:import_drive` ? '入队中…' : '可选缓存至 Drive'}
+                        </button>
+                      </div>
+                    </div>
+                    <div className={styles.baseModelGrid}>
+                      {compEntries.map(([role, comp]) => {
+                        const optKey = `${arch}:${role}`;
+                        const isOptionalOffByDefault = Boolean(comp.optional && !comp.default_enabled_native);
+                        const enabled = !isOptionalOffByDefault || includeOptionalRoles.includes(optKey);
+                        const inDrive = Boolean(comp.in_drive || comp.drive_ready || comp.resolved_source === 'drive_library');
+                        return (
+                          <div key={role} className={styles.baseModelCell} style={!enabled ? { opacity: 0.65 } : undefined}>
+                            <div className={styles.baseModelHead}>
+                              <strong>{comp.label || comp.filename}</strong>
+                              <span className="pill">
+                                {isOptionalOffByDefault ? (enabled ? '已选附加 · ' : '可选未挂 · ') : (comp.optional ? '预览加速 · ' : '')}
+                                {inDrive ? 'Drive 就绪' : '外链直拉'}
+                              </span>
+                            </div>
+                            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
+                              <span className="muted small">{comp.filename}{comp.approx_gb ? ` · ~${comp.approx_gb} GB` : ''}</span>
+                              {isOptionalOffByDefault && (
+                                <button
+                                  type="button"
+                                  className="button ghost small"
+                                  onClick={() => toggleOptionalRole(optKey)}
+                                >
+                                  {enabled ? '取消挂载' : '挂载预览'}
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                );
+              })}
             </div>
 
             <div className={styles.mountBlock}>
@@ -712,6 +835,7 @@ export function FizgigWorkbench({
                             source_kind: 'checkpoint',
                             id: ckpt.id,
                             run_id: ckpt.run_id,
+                            arch: ckpt.run_arch,
                             filename: ckpt.filename,
                           })}
                         >
@@ -721,6 +845,7 @@ export function FizgigWorkbench({
                     })}
                     {libraryLoras.slice(0, 12).map((model) => {
                       const active = mountedLoras.some((m) => m.source_kind === 'model_library' && m.id === model.id);
+                      const inferred = inferTrainArchFromModel(model) || undefined;
                       return (
                         <button
                           key={model.id}
@@ -730,6 +855,7 @@ export function FizgigWorkbench({
                           onClick={() => toggleMountedLora({
                             source_kind: 'model_library',
                             id: model.id,
+                            arch: inferred,
                             filename: model.filename,
                           })}
                         >

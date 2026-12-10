@@ -261,3 +261,63 @@ export function formatBytesCompact(bytes: number | null | undefined): string {
   if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
   return `${bytes} B`;
 }
+
+export function normalizeTrainArch(raw: string | null | undefined): 'anima' | 'krea2' | 'moss' | null {
+  const s = String(raw || '').trim().toLowerCase();
+  if (!s) return null;
+  if (s === 'anima' || s.includes('anima')) return 'anima';
+  if (s === 'krea2' || s === 'krea-2' || s.includes('krea')) return 'krea2';
+  if (s === 'moss' || s === 'moss_image' || s === 'moss-image' || s.includes('moss')) return 'moss';
+  return null;
+}
+
+export function inferTrainArchFromModel(model: {
+  architecture?: string | null;
+  filename?: string | null;
+  display_name?: string | null;
+  tags?: string[] | null;
+}): 'anima' | 'krea2' | 'moss' | null {
+  const fromArch = normalizeTrainArch(model.architecture);
+  if (fromArch) return fromArch;
+  const hay = [
+    model.filename || '',
+    model.display_name || '',
+    ...(model.tags || []),
+  ].join(' ');
+  return normalizeTrainArch(hay);
+}
+
+export function minVramForArch(arch: string | null | undefined): number {
+  const norm = normalizeTrainArch(arch);
+  if (norm === 'krea2' || norm === 'moss') return 24;
+  return 15;
+}
+
+export function defaultGpuForArch(arch: string | null | undefined, currentAccel?: string | null): string {
+  const minVram = minVramForArch(arch);
+  const current = TRAIN_GPU_SPECS.find((g) => g.accelerator === String(currentAccel || '').toUpperCase());
+  if (current && current.vramGb >= minVram) return current.accelerator;
+  const fallback = TRAIN_GPU_SPECS.find((g) => g.vramGb >= minVram);
+  return fallback ? fallback.accelerator : 'L4';
+}
+
+export function resolveArchCapabilities(
+  recipesData: {
+    selected_capabilities?: Record<string, unknown>;
+    capabilities?: Record<string, unknown>;
+  } | null | undefined,
+  arch: string,
+  accel: string,
+): Record<string, unknown> | null {
+  if (!recipesData) return null;
+  const sel = recipesData.selected_capabilities?.[arch];
+  if (sel && typeof sel === 'object') return sel as Record<string, unknown>;
+  const raw = recipesData.capabilities?.[arch];
+  if (!raw || typeof raw !== 'object') return null;
+  const rec = raw as Record<string, unknown>;
+  if ('gpu_accelerator' in rec || 'precision_modes' in rec || 'allowed_precisions' in rec) {
+    return rec;
+  }
+  const nested = rec[String(accel || 'L4').toUpperCase()];
+  return nested && typeof nested === 'object' ? (nested as Record<string, unknown>) : null;
+}

@@ -111,6 +111,61 @@ class SchedulerTrainMixin:
     def _train_repo(self) -> TrainRepository:
         return TrainRepository(self.db_store)
 
+    def _sync_training_terminal_failure(
+        self,
+        job: dict[str, Any],
+        outcome: str,
+        code: str,
+        message: str,
+    ) -> None:
+        """Keep `train_runs` & `fizgig_sessions` synchronized when the underlying GPU job fails/cancels."""
+        if not is_training_job(job):
+            return
+        owner_id = str(job.get("owner_id") or "")
+        if not owner_id:
+            return
+        try:
+            train_repo = self._train_repo()
+            run_id = job.get("train_run_id") or (job.get("snapshot") or {}).get("train_run_id")
+            if run_id:
+                run = train_repo.get_train_run(owner_id, str(run_id))
+                if run and run.get("state") not in {
+                    "completed",
+                    "failed",
+                    "cancelled",
+                    "stopped",
+                    "stopped_early",
+                    "interrupted_resumable",
+                }:
+                    target_state = "cancelled" if outcome == "cancelled" else "failed"
+                    train_repo.update_train_run(
+                        owner_id,
+                        str(run_id),
+                        {
+                            "error_code": code,
+                            "error_message": message,
+                            "stop_reason": run.get("stop_reason") or code,
+                            "finished_at": run.get("finished_at") or utcnow().isoformat(),
+                        },
+                        state=target_state,
+                    )
+            sess_id = job.get("fizgig_session_id") or (job.get("snapshot") or {}).get("fizgig_session_id")
+            if sess_id:
+                sess = train_repo.get_fizgig_session(owner_id, str(sess_id))
+                if sess and sess.get("state") not in {"closed", "failed", "suspended_for_headless"}:
+                    target_sess_state = "closed" if outcome == "cancelled" else "failed"
+                    train_repo.update_fizgig_session(
+                        owner_id,
+                        str(sess_id),
+                        {
+                            "error_code": code,
+                            "error_message": message,
+                        },
+                        state=target_sess_state,
+                    )
+        except Exception as exc:
+            log.warning("failed to sync training terminal failure for job %s: %s", job.get("id"), exc)
+
     def _train_drive_storage(self, job: dict[str, Any], drive_account_id: str | None) -> DriveStorage | None:
         if self._provider_name(job) != "colab" or not drive_account_id:
             return None
@@ -267,6 +322,8 @@ class SchedulerTrainMixin:
                     lease = self._update("leases", lease["id"], lease_patch, owner_id)
 
                     mounted_bm = fg_session.get("mounted_base_models") or {}
+                    include_opt_roles = set(fg_session.get("include_optional_roles") or [])
+                    seen_bm_filenames: set[str] = set()
                     for a_name, comp_map in mounted_bm.items():
                         if not isinstance(comp_map, dict):
                             continue
@@ -274,12 +331,23 @@ class SchedulerTrainMixin:
                         for role, entry in comp_map.items():
                             if not isinstance(entry, dict) or not entry.get("filename"):
                                 continue
+                            is_opt = bool(entry.get("optional", False))
+                            if (
+                                is_opt
+                                and not entry.get("default_enabled_native")
+                                and role not in include_opt_roles
+                                and f"{a_name}:{role}" not in include_opt_roles
+                            ):
+                                continue
                             bm_spec = dict(entry)
                             if use_signed_url and bm_spec.get("drive_file_id"):
                                 bm_spec["signed_drive_url"] = sign_caption_download_url(
                                     job["id"], str(bm_spec["drive_file_id"]), ttl_seconds=ttl, now_epoch=self.clock()
                                 )
-                            base_models_list.append(bm_spec)
+                            fname_key = str(bm_spec["filename"]).strip().lower()
+                            if fname_key not in seen_bm_filenames:
+                                seen_bm_filenames.add(fname_key)
+                                base_models_list.append(bm_spec)
                             model_paths_by_arch[a_name][role] = f"{FIZGIG_REMOTE_ROOT}/models/{bm_spec['filename']}"
 
                     # Datasets for native Fizgig
@@ -359,10 +427,23 @@ class SchedulerTrainMixin:
                 else:
                     # Headless `lora_train` mode
                     bm_map = run.get("base_models") or {}
+                    sample_prompts_list = [str(p).strip() for p in (cfg.get("sample_prompts") or []) if str(p).strip()]
+                    sample_every = int(cfg.get("sample_every_n_epochs") or 0)
+                    want_speed_lora = bool(
+                        runtime_params.get("use_speed_lora_preview")
+                        and sample_every > 0
+                        and sample_prompts_list
+                    )
                     local_model_paths: dict[str, str] = {}
                     for role, entry in bm_map.items():
                         if not isinstance(entry, dict) or not entry.get("filename"):
                             continue
+                        is_opt = bool(entry.get("optional", False))
+                        if is_opt:
+                            if role == "speed_lora" and want_speed_lora:
+                                pass
+                            else:
+                                continue
                         bm_spec = dict(entry)
                         if use_signed_url and bm_spec.get("drive_file_id"):
                             bm_spec["signed_drive_url"] = sign_caption_download_url(
@@ -406,8 +487,6 @@ class SchedulerTrainMixin:
                         dataset_label=str(run.get("name") or slug),
                     )
                     output_dir = f"{FIZGIG_REMOTE_ROOT}/output_loras/{run['id']}"
-                    sample_prompts_list = [str(p).strip() for p in (cfg.get("sample_prompts") or []) if str(p).strip()]
-                    sample_every = int(cfg.get("sample_every_n_epochs") or 0)
                     sample_prompts_file = (
                         f"{FIZGIG_REMOTE_ROOT}/datasets/{slug}/sample_prompts.txt"
                         if (sample_every > 0 and sample_prompts_list)
@@ -463,6 +542,7 @@ class SchedulerTrainMixin:
                         actual_spec=actual_spec,
                         sample_prompts_file=sample_prompts_file,
                         resume_state_dir=resume_state_dir,
+                        trigger_word=str(run.get("trigger_word") or ""),
                     )
                     worker_payload = {
                         "execution_id": execution_id,
@@ -530,6 +610,13 @@ class SchedulerTrainMixin:
                 job = self._update("jobs", job["id"], job_patch, owner_id)
             except APIError as exc:
                 return self._begin_failure(job, exc.code, exc.message)
+            except MCPTransient as exc:
+                retries = int(job.get("train_start_retries") or 0) + 1
+                if retries <= 3:
+                    log.warning("training start transient retry %d/3 for job %s: %s", retries, job.get("id"), exc)
+                    return self._update("jobs", job["id"], {"train_start_retries": retries}, owner_id)
+                log.warning("training start failed after retries for job %s: %s", job.get("id"), exc)
+                return self._begin_failure(job, "train_start_failed", f"炼丹任务启动失败：{self._safe_error(exc)}")
             except Exception as exc:
                 log.warning("training start failed for job %s: %s", job.get("id"), exc)
                 return self._begin_failure(job, "train_start_failed", f"炼丹任务启动失败：{self._safe_error(exc)}")

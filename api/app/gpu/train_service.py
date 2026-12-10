@@ -23,6 +23,7 @@ from .model_library import ModelLibrary
 from .repository import Repository
 from .train_fizgig_backend import FizgigBackend
 from .train_recipes import (
+    bind_base_model_preset_to_library,
     estimate_training_cu,
     get_recipe,
     list_recipes_payload,
@@ -61,6 +62,24 @@ class TrainRunService:
     def recipes(self, *, gpu_spec: Mapping[str, Any] | str | None = None) -> dict[str, Any]:
         self._require_enabled()
         return list_recipes_payload(self.repo, self.owner_id, gpu_spec=gpu_spec)
+
+    def bind_preset_models(
+        self,
+        arch: str,
+        *,
+        mode: str = "remote_only",
+        include_optional: bool = False,
+        roles: list[str] | None = None,
+    ) -> dict[str, Any]:
+        self._require_enabled()
+        return bind_base_model_preset_to_library(
+            self.repo,
+            self.owner_id,
+            arch,
+            mode=mode,
+            include_optional=include_optional,
+            roles=roles,
+        )
 
     def _resolve_spec(self, raw_spec: Mapping[str, Any] | str | None, arch: str) -> dict[str, Any]:
         min_vram = TRAINING_ARCH_MIN_VRAM_GB.get(normalize_arch(arch), 15)
@@ -112,6 +131,8 @@ class TrainRunService:
             "block_swap",
             "save_state",
             "keep_tokens",
+            "use_speed_lora_preview",
+            "moss_lownoise_schedule",
             "post_completion_retention",
             "max_cu_budget",
             "max_runtime_minutes",
@@ -516,6 +537,7 @@ class TrainRunService:
 
         inst_svc = InstanceService(self.repo, config=GpuConfig.from_env(), clock=self.clock)
         slot = inst_svc.training_slot_status(self.owner_id)
+        active_inst = slot.get("active_instance")
         if slot["occupied"] and not slot.get("hot_reusable_for_headless"):
             raise APIError("TRAINING_SLOT_OCCUPIED", "当前已有活跃炼丹任务占用训练槽位，请先等待结束或释放", 409)
 
@@ -555,13 +577,41 @@ class TrainRunService:
                 cfg["max_cu_budget"] = float(body["max_cu_budget"])
             if body.get("post_completion_retention") is not None:
                 cfg["post_completion_retention"] = dict(body["post_completion_retention"])
+            if body.get("use_speed_lora_preview") is not None:
+                cfg["use_speed_lora_preview"] = bool(body["use_speed_lora_preview"])
+            if body.get("sample_every_n_epochs") is not None:
+                cfg["sample_every_n_epochs"] = int(body["sample_every_n_epochs"])
+            if body.get("sample_prompts") is not None:
+                cfg["sample_prompts"] = list(body["sample_prompts"])
+            if body.get("moss_lownoise_schedule") is not None:
+                cfg["moss_lownoise_schedule"] = str(body["moss_lownoise_schedule"]).strip()
 
             spec = self._resolve_spec(body.get("requested_spec") or pdata.get("requested_spec"), arch)
             validated_cfg = self.backend.validate_config(arch, cfg, spec, base_models=pdata.get("base_models"))
             runtime_params = self.backend.resolve_runtime_params(arch, validated_cfg, spec)
 
             explicit_account_id = str(body.get("account_id") or pdata.get("account_id") or "").strip() or None
+            reuse_instance_id: str | None = None
+            if slot["occupied"]:
+                inst_spec = (active_inst or {}).get("actual_spec") or (active_inst or {}).get("spec")
+                _, inst_canon = rates.normalize_rate_spec(inst_spec)
+                same_spec = inst_canon == spec
+                same_acct = (not explicit_account_id) or ((active_inst or {}).get("account_id") == explicit_account_id)
+                if slot.get("hot_reusable_for_headless") and active_inst and same_spec and same_acct and bool(body.get("allow_hot_reuse", True)):
+                    reuse_instance_id = active_inst["id"]
+                else:
+                    raise APIError(
+                        "TRAINING_SLOT_OCCUPIED",
+                        "当前已有不同规格或账号的炼丹实例占用槽位，请先释放后再发起续训",
+                        409,
+                    )
+            cu_baseline = 0.0
+            if reuse_instance_id:
+                cu_baseline = float(
+                    ccu.instance_allocated_cu(self.repo, self.owner_id, reuse_instance_id, now=now_epoch).get("total_cu") or 0.0
+                )
             child_name = str(body.get("name") or f"{pdata.get('name') or 'lora'}_resume")[:80]
+            remaining_epochs = max(1, int(validated_cfg["max_train_epochs"]) - int(state_epoch))
 
             child_data = {
                 "name": child_name,
@@ -576,14 +626,16 @@ class TrainRunService:
                 "manifest": copy.deepcopy(pdata.get("manifest") or {}),
                 "config": validated_cfg,
                 "runtime_params": runtime_params,
-                "account_id": explicit_account_id,
+                "account_id": explicit_account_id or ((active_inst or {}).get("account_id") if reuse_instance_id else None),
                 "drive_account_id": pdata.get("drive_account_id"),
                 "requested_spec": {"key": spec},
-                "actual_spec": None,
-                "cu_baseline_at_start": 0.0,
+                "actual_spec": ((active_inst or {}).get("actual_spec") or (active_inst or {}).get("spec")) if reuse_instance_id else None,
+                "instance_id": reuse_instance_id,
+                "cu_baseline_at_start": round(cu_baseline, 6),
                 "pinned_state_folder_id": str(state_folder_id),
                 "resume_from_epoch": int(state_epoch),
                 "resume_from_run_id": parent_run_id,
+                "resume_remaining_epochs": remaining_epochs,
                 "stop_control": {
                     "requested_mode": None,
                     "requested_reason": None,
@@ -638,9 +690,10 @@ class TrainRunService:
             "max_cu_budget": validated_cfg.get("max_cu_budget"),
             "train_run_id": child_run_id,
             "lora_train": True,
+            "reused_instance_id": reuse_instance_id,
             "execution_policy": {
                 "provider": provider_name,
-                "account_id": explicit_account_id,
+                "account_id": explicit_account_id or ((active_inst or {}).get("account_id") if reuse_instance_id else None),
                 "instance_pool": POOL_TRAINING,
                 "lifecycle": ret_pol["mode"],
                 "retention_mode": ret_pol["mode"],
@@ -648,7 +701,9 @@ class TrainRunService:
                 "max_runtime_minutes": validated_cfg["max_runtime_minutes"],
                 "arch": arch,
                 "min_vram_gb": TRAINING_ARCH_MIN_VRAM_GB.get(arch, 15),
-                "reuse_action": "new",
+                "reuse_action": "reuse" if reuse_instance_id else "new",
+                "instance_id": reuse_instance_id,
+                "requested_instance_id": reuse_instance_id,
             },
             "snapshot": {
                 "lora_train": True,

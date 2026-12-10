@@ -15,6 +15,7 @@ from app.config import settings
 from . import rates
 from .train_recipes import (
     FORBIDDEN_DISTILLED_BASE_MODELS,
+    INCOMPATIBLE_TEXT_ENCODERS,
     TRAIN_BASE_MODEL_CATALOG,
     get_arch_catalog,
     normalize_arch,
@@ -34,7 +35,7 @@ FAMILY_CLI_MAP: dict[str, str] = {
     "moss_image": "moss_image",
 }
 
-# Frozen PoC-5 prefs.json key mapping for single-file base models
+# Frozen PoC-5 + Phase 3 prefs.json key mapping for single-file base models
 PREFS_MODEL_KEYS: dict[str, dict[str, str]] = {
     "anima": {
         "dit": "anima_dit",
@@ -42,19 +43,32 @@ PREFS_MODEL_KEYS: dict[str, dict[str, str]] = {
         "text_encoder": "anima_text_encoder",
         "turbo_dit": "anima_turbo_dit",
         "turbo_lora": "anima_turbo_lora",
+        "speed_lora": "anima_turbo_lora",
+        "preview_dit": "anima_turbo_dit",
     },
     "krea2": {
         "dit": "krea2_raw_dit",
         "vae": "krea2_vae",
         "text_encoder": "krea2_text_encoder",
+        "speed_lora": "krea2_turbo_lora",
+        "turbo_lora": "krea2_turbo_lora",
+        "preview_dit": "krea2_turbo_dit",
+        "turbo_dit": "krea2_turbo_dit",
     },
     "moss": {
         "dit": "moss_image_dit",
         "vae": "moss_image_vae",
         "text_encoder": "moss_image_text_encoder",
+        "speed_lora": "moss_image_turbo_lora",
+        "turbo_lora": "moss_image_turbo_lora",
+        "preview_dit": "moss_image_sft_dit",
         "sft_dit": "moss_image_sft_dit",
+        "look_lora": "moss_image_sft_look_lora",
     },
 }
+
+DEFAULT_MOSS_LOWNOISE_SCHEDULE = "11:7:40:8:3"
+_MOSS_LOWNOISE_RE = re.compile(r"^\d{1,2}(?::\d{1,3}){0,4}$")
 
 VALID_NETWORK_TYPES = frozenset({"lora", "lokr"})
 VALID_OPTIMIZERS = frozenset({"adamw8bit", "adamw", "prodigy", "adafactor"})
@@ -174,44 +188,64 @@ class FizgigBackend(TrainerBackend):
                 resolved_auto_block_swap = 0
                 disabled_reasons["bf16"] = "T4（Turing sm_75）无原生硬件 BF16，软件模拟极慢（27.5 s/step），已禁用；自动模式固定使用硬件 INT8"
                 warnings.append("T4 自动精度将强制使用 INT8（实测快 1.53× 且省 1.9 GiB 显存），默认推荐 768×768 分辨率")
+                auto_precision_note = "T4 自动精度固定使用 INT8（避开无硬件 BF16 慢路径），推荐 768px"
             else:
                 allowed_precisions = ["auto", "bf16", "int8", "nf4", "fp16"]
                 resolved_auto_precision = "bf16"
                 default_resolution = 1024
                 resolved_auto_block_swap = 0
+                auto_precision_note = f"{accel} 自动精度使用原生 BF16（无 block-swap 开销）"
             force_precache = False
             default_precache = True
             supports_dop = True
+            supports_speed_lora_preview = False
+            default_use_speed_lora_preview = False
+            default_moss_lownoise_schedule = ""
+            block_swap_max = 28
             allowed_network_types = ["lora", "lokr"]
         elif norm_arch == "krea2":
-            # Krea-2 12B requires >= L4 (24 GiB); on L4 forbid raw bf16 OOM
+            # Krea-2 12B requires >= L4 (24 GiB); on L4 forbid raw bf16 OOM (Fizgig measured 28.9 GB)
             if is_l4:
                 allowed_precisions = ["auto", "int8", "nf4"]
                 resolved_auto_precision = "int8"
-                resolved_auto_block_swap = 16
-                disabled_reasons["bf16"] = "L4（24 GiB）全载 Krea-2 12B 原生 BF16 容易 OOM，已限制使用 auto（INT8/NF4 + block-swap）"
+                resolved_auto_block_swap = 8
+                disabled_reasons["bf16"] = "L4（24 GiB）全载 Krea-2 12B 原生 BF16 峰值 ~28.9 GiB 容易 OOM，已限制使用 auto（INT8 + 8 块 block-swap）或 NF4"
+                warnings.append("L4 将强制分步预缓存 Qwen3-VL 4B TE，并使用 INT8 + 8 块 block-swap（实测峰值 ~14.9 GiB）与 Turbo Speed LoRA 加速 8–10 步预览采样")
+                auto_precision_note = "L4 自动精度解析为 INT8 + 8 块 block-swap（实测峰值 ~14.9 GiB、~7.5 s/step），预览自动启用 Turbo Speed LoRA"
             else:
                 allowed_precisions = ["auto", "bf16", "int8", "nf4"]
                 resolved_auto_precision = "bf16"
                 resolved_auto_block_swap = 0
+                auto_precision_note = f"{accel} 自动精度使用原生 BF16（0 block-swap），预览可选 Turbo Speed LoRA"
             default_resolution = 1024
             force_precache = True
             default_precache = True
             supports_dop = True
+            supports_speed_lora_preview = True
+            default_use_speed_lora_preview = True
+            default_moss_lownoise_schedule = ""
+            block_swap_max = 28
             allowed_network_types = ["lora", "lokr"]
         else:  # moss
             if is_l4:
                 allowed_precisions = ["auto", "int8", "nf4", "bf16"]
                 resolved_auto_precision = "int8"
                 resolved_auto_block_swap = 8
+                warnings.append("MOSS-Image 将强制分步预缓存 9B Qwen3.5 TE（预缓存后自动卸载），并启用推荐 Clean-end share 时间步调度（11:7:40:8:3）")
+                auto_precision_note = "L4 自动精度解析为 INT8 + 8 块 block-swap，并启用 MOSS 推荐时间步调度"
             else:
                 allowed_precisions = ["auto", "bf16", "int8", "nf4"]
                 resolved_auto_precision = "bf16"
                 resolved_auto_block_swap = 0
+                auto_precision_note = f"{accel} 自动精度使用原生 BF16，并启用 MOSS 推荐时间步调度"
             default_resolution = 1024
             force_precache = True
             default_precache = True
             supports_dop = True
+            supports_speed_lora_preview = True
+            default_use_speed_lora_preview = False
+            default_moss_lownoise_schedule = DEFAULT_MOSS_LOWNOISE_SCHEDULE
+            block_swap_max = 42
             allowed_network_types = ["lora", "lokr"]
 
         supported = bool(supported_vram and catalog.get("available_headless"))
@@ -219,32 +253,64 @@ class FizgigBackend(TrainerBackend):
         if not supported_vram:
             reason = f"{catalog['label']} 最低需要 {min_vram} GiB 显存（当前 {accel} 仅 {vram_gb} GiB）"
         elif not catalog.get("available_headless"):
-            reason = f"{catalog['label']} 轻炼丹配方将在阶段 3 开放（当前可在原生 Fizgig 工作台挂载尝鲜）"
+            reason = f"{catalog['label']} 轻炼丹配方尚未开放（当前可在原生 Fizgig 工作台挂载尝鲜）"
+
+        all_precisions = ["auto", "bf16", "int8", "nf4", "fp16"]
+        precision_modes = [
+            {
+                "value": p,
+                "enabled": p in allowed_precisions,
+                "reason": disabled_reasons.get(p) if p not in allowed_precisions else None,
+            }
+            for p in all_precisions
+            if p in allowed_precisions or p in disabled_reasons
+        ]
+        network_types_opts = [{"value": nt, "enabled": True, "reason": None} for nt in allowed_network_types]
+        optimizer_opts = [{"value": opt, "enabled": True, "reason": None} for opt in sorted(VALID_OPTIMIZERS)]
+        scheduler_opts = [{"value": sch, "enabled": True, "reason": None} for sch in sorted(VALID_LR_SCHEDULERS)]
+        resolution_opts = [{"value": res, "enabled": True, "reason": None} for res in sorted(VALID_RESOLUTIONS)]
 
         return {
             "arch": norm_arch,
             "cli_family": self.cli_family(norm_arch),
             "accelerator": accel,
+            "gpu_accelerator": accel,
             "gpu_vram_gb": vram_gb,
             "min_vram_gb": min_vram,
             "supported": supported,
+            "gpu_supported": supported,
+            "gpu_unsupported_reason": reason,
             "supported_vram": supported_vram,
             "available_headless": bool(catalog.get("available_headless")),
             "available_native": bool(catalog.get("available_native")),
             "reason": reason,
             "allowed_precisions": allowed_precisions,
+            "precision_modes": precision_modes,
             "default_precision": "auto",
             "resolved_auto_precision": resolved_auto_precision,
+            "effective_auto_precision": resolved_auto_precision,
+            "effective_auto_precision_note": auto_precision_note,
             "allowed_network_types": allowed_network_types,
+            "network_types": network_types_opts,
             "allowed_optimizers": sorted(VALID_OPTIMIZERS),
+            "optimizers": optimizer_opts,
             "allowed_lr_schedulers": sorted(VALID_LR_SCHEDULERS),
+            "lr_schedulers": scheduler_opts,
             "allowed_resolutions": sorted(VALID_RESOLUTIONS),
+            "resolutions": resolution_opts,
             "default_resolution": default_resolution,
+            "recommended_resolution": default_resolution,
             "force_precache": force_precache,
             "default_precache": default_precache,
             "supports_dop": supports_dop,
+            "dop_supported": supports_dop,
+            "supports_speed_lora_preview": supports_speed_lora_preview,
+            "default_use_speed_lora_preview": default_use_speed_lora_preview,
+            "default_moss_lownoise_schedule": default_moss_lownoise_schedule,
             "default_block_swap": "auto",
             "resolved_auto_block_swap": resolved_auto_block_swap,
+            "block_swap_min": 0,
+            "block_swap_max": block_swap_max,
             "recommended_max_steps_per_epoch": {
                 "768": recommended_max_steps_per_epoch(norm_arch, accel, 768),
                 "1024": recommended_max_steps_per_epoch(norm_arch, accel, 1024),
@@ -288,6 +354,12 @@ class FizgigBackend(TrainerBackend):
             except (TypeError, ValueError):
                 effective_block_swap = int(caps["resolved_auto_block_swap"])
 
+        # Fizgig train.py forbids combining --blocks_to_swap with NF4 quantization
+        if effective_precision == "nf4":
+            effective_block_swap = 0
+        else:
+            effective_block_swap = min(int(caps.get("block_swap_max", 64)), effective_block_swap)
+
         # Dynamic caption augmentation disables static TE caching (Spec §5.3)
         dynamic_caption_aug = bool(
             config.get("caption_dropout_rate")
@@ -307,6 +379,22 @@ class FizgigBackend(TrainerBackend):
         quantization = effective_precision if effective_precision in {"int8", "nf4"} else None
         cli_precision = effective_precision if effective_precision in {"bf16", "int8", "nf4", "hqq"} else "int8"
 
+        use_speed_lora_preview = (
+            bool(config.get("use_speed_lora_preview", caps.get("default_use_speed_lora_preview", False)))
+            if caps.get("supports_speed_lora_preview")
+            else False
+        )
+        family_options: dict[str, str] = {}
+        moss_lownoise_schedule = ""
+        if norm_arch == "moss":
+            raw_sched = config.get("moss_lownoise_schedule")
+            if raw_sched is None:
+                moss_lownoise_schedule = str(caps.get("default_moss_lownoise_schedule") or DEFAULT_MOSS_LOWNOISE_SCHEDULE)
+            else:
+                moss_lownoise_schedule = str(raw_sched).strip()
+            if moss_lownoise_schedule:
+                family_options["lownoise_pct"] = moss_lownoise_schedule
+
         return {
             "arch": norm_arch,
             "cli_family": self.cli_family(norm_arch),
@@ -319,6 +407,9 @@ class FizgigBackend(TrainerBackend):
             "cache_latents": cache_latents,
             "cache_text": cache_text,
             "dynamic_caption_aug": dynamic_caption_aug,
+            "use_speed_lora_preview": use_speed_lora_preview,
+            "moss_lownoise_schedule": moss_lownoise_schedule,
+            "family_options": family_options,
             "recalculated_from_spec": accel,
         }
 
@@ -341,12 +432,16 @@ class FizgigBackend(TrainerBackend):
         if not allow_p3_arch and not caps.get("available_headless"):
             raise APIError("ARCH_NOT_YET_ENABLED", caps.get("reason") or "该架构轻炼丹尚未开放", 422)
 
-        # Reject distilled inference-only base models in light mode without training adapter
+        # Reject distilled inference-only base models & incompatible text encoder builds (Spec §5.3)
         if isinstance(base_models, Mapping):
             dit_entry = base_models.get("dit")
             dit_filename = str((dit_entry or {}).get("filename") or "").strip().lower() if isinstance(dit_entry, Mapping) else ""
             if dit_filename in FORBIDDEN_DISTILLED_BASE_MODELS and not config.get("training_adapter"):
                 raise APIError("DISTILLED_BASE_FORBIDDEN", FORBIDDEN_DISTILLED_BASE_MODELS[dit_filename], 422)
+            te_entry = base_models.get("text_encoder")
+            te_filename = str((te_entry or {}).get("filename") or "").strip().lower() if isinstance(te_entry, Mapping) else ""
+            if (norm_arch, te_filename) in INCOMPATIBLE_TEXT_ENCODERS:
+                raise APIError("INCOMPATIBLE_TEXT_ENCODER", INCOMPATIBLE_TEXT_ENCODERS[(norm_arch, te_filename)], 422)
 
         cfg = copy.deepcopy(dict(config))
         network_type = str(cfg.get("network_type") or "lora").strip().lower()
@@ -451,6 +546,25 @@ class FizgigBackend(TrainerBackend):
                     422,
                 )
 
+        use_speed_lora_preview = (
+            bool(cfg.get("use_speed_lora_preview", caps.get("default_use_speed_lora_preview", False)))
+            if caps.get("supports_speed_lora_preview")
+            else False
+        )
+        moss_lownoise_schedule = ""
+        if norm_arch == "moss":
+            raw_sched = cfg.get("moss_lownoise_schedule")
+            if raw_sched is None:
+                moss_lownoise_schedule = DEFAULT_MOSS_LOWNOISE_SCHEDULE
+            else:
+                moss_lownoise_schedule = str(raw_sched).strip()
+            if moss_lownoise_schedule and not _MOSS_LOWNOISE_RE.fullmatch(moss_lownoise_schedule):
+                raise APIError(
+                    "VALIDATION_ERROR",
+                    "moss_lownoise_schedule 格式无效（示例：11:7:40:8:3 或 40，留空则使用模型默认时间步分布）",
+                    422,
+                )
+
         normalized = {
             "network_type": network_type,
             "network_dim": network_dim,
@@ -474,6 +588,8 @@ class FizgigBackend(TrainerBackend):
             "cache_latents": True if caps["force_precache"] else bool(cfg.get("cache_latents", True)),
             "cache_text": True if caps["force_precache"] else bool(cfg.get("cache_text", True)),
             "dynamic_caption_aug": bool(cfg.get("dynamic_caption_aug", False)),
+            "use_speed_lora_preview": use_speed_lora_preview,
+            "moss_lownoise_schedule": moss_lownoise_schedule,
             "post_completion_retention": {"mode": ret_mode, "idle_minutes": ret_idle},
             "max_cu_budget": max_cu_budget,
             "max_runtime_minutes": max_runtime_minutes,
@@ -621,6 +737,7 @@ class FizgigBackend(TrainerBackend):
         actual_spec: Mapping[str, Any] | str | None,
         sample_prompts_file: str | None = None,
         resume_state_dir: str | None = None,
+        trigger_word: str | None = None,
     ) -> tuple[list[str], dict[str, Any]]:
         """Render ``shell=False`` argv array for ``src/fizgig/families/train.py``."""
         runtime_params = self.resolve_runtime_params(arch, config, actual_spec)
@@ -682,7 +799,11 @@ class FizgigBackend(TrainerBackend):
             str(sample_seed),
         ]
 
-        if int(runtime_params.get("effective_block_swap") or 0) > 0:
+        clean_trigger = str(trigger_word or config.get("trigger_word") or "").strip()
+        if clean_trigger:
+            argv.extend(["--trigger_word", clean_trigger])
+
+        if int(runtime_params.get("effective_block_swap") or 0) > 0 and cli_precision != "nf4":
             argv.extend(["--blocks_to_swap", str(int(runtime_params["effective_block_swap"]))])
 
         if config.get("enable_dop"):
@@ -693,6 +814,10 @@ class FizgigBackend(TrainerBackend):
 
         if config.get("training_maps", True):
             argv.append("--training_maps")
+
+        for opt_k, opt_v in (runtime_params.get("family_options") or {}).items():
+            if opt_k and opt_v:
+                argv.extend(["--family_option", f"{opt_k}={opt_v}"])
 
         sample_every = int(config.get("sample_every_n_epochs") or 0)
         if sample_every > 0 and sample_prompts_file:
@@ -708,6 +833,9 @@ class FizgigBackend(TrainerBackend):
                 "--sample_height",
                 str(resolution),
             ])
+            speed_lora_path = model_paths.get("speed_lora")
+            if runtime_params.get("use_speed_lora_preview") and speed_lora_path:
+                argv.extend(["--speed_lora", str(speed_lora_path)])
 
         if resume_state_dir:
             argv.extend(["--resume", str(resume_state_dir)])

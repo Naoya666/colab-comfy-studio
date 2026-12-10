@@ -69,6 +69,7 @@ class FizgigSessionService:
                     "source_kind": "checkpoint",
                     "id": ckpt["id"],
                     "run_id": ckpt["run_id"],
+                    "arch": (run or {}).get("arch") or item.get("arch"),
                     "filename": ckpt.get("filename") or f"{ckpt['id']}.safetensors",
                     "drive_file_id": ckpt.get("drive_file_id"),
                     "drive_account_id": (run or {}).get("drive_account_id"),
@@ -82,6 +83,7 @@ class FizgigSessionService:
                 out.append({
                     "source_kind": "model_library",
                     "id": row["id"],
+                    "arch": row.get("architecture") or item.get("arch"),
                     "filename": row.get("filename") or f"{row['id']}.safetensors",
                     "drive_file_id": row.get("drive_file_id"),
                     "drive_account_id": row.get("drive_account_id"),
@@ -163,6 +165,9 @@ class FizgigSessionService:
         idle_minutes = int(body.get("retain_idle_minutes") or settings.lora_fizgig_idle_retention_minutes)
         idle_minutes = max(5, min(60, idle_minutes))
 
+        include_optional_roles = [
+            str(r).strip() for r in (body.get("include_optional_roles") or []) if isinstance(r, str) and r.strip()
+        ]
         return {
             "enabled": True,
             "connection_mode": SSH,
@@ -174,6 +179,7 @@ class FizgigSessionService:
             "rate_source": rate_info.get("rate_source"),
             "mounted_datasets": datasets,
             "mounted_base_models": base_models_by_arch,
+            "include_optional_roles": include_optional_roles,
             "mounted_loras": mounted_loras,
             "sync_state_enabled": bool(body.get("sync_state_enabled", False)),
             "retain_idle_minutes": idle_minutes,
@@ -358,6 +364,7 @@ class FizgigSessionService:
             "arch_list": preview["arch_list"],
             "mounted_dataset_ids": mounted_dataset_ids,
             "mounted_base_models": mounted_base_models,
+            "include_optional_roles": preview.get("include_optional_roles") or [],
             "mounted_loras": preview["mounted_loras"],
             "requested_spec": {"key": spec},
             "actual_spec": (active_inst.get("actual_spec") or active_inst.get("spec")) if active_inst else None,

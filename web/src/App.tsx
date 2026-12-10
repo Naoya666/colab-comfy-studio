@@ -56,6 +56,8 @@ import {
   loadShowTrainTab,
   TRAIN_TAB_PREF_EVENT,
 } from './lib/train-prefs';
+import type { FizgigMountedLoraRef } from './lib/train-api';
+import { inferTrainArchFromModel } from './lib/train-studio-helpers';
 import { listDriveStorageAccounts, type DriveQuotaAlert } from './lib/drive-storage';
 import {
   instanceIdOf, keyId, record, uniqueBy,
@@ -117,6 +119,7 @@ export default function App() {
   const [trainSubTab, setTrainSubTab] = useState<TrainSubTab>(initialRoute.trainSubTab || 'datasets');
   const [trainDatasetId, setTrainDatasetId] = useState<string>(initialRoute.trainDatasetId || '');
   const [trainRunId, setTrainRunId] = useState<string>(initialRoute.trainRunId || '');
+  const [pendingRepairLora, setPendingRepairLora] = useState<FizgigMountedLoraRef | null>(null);
   const [showTrainTab, setShowTrainTab] = useState<boolean>(() => loadShowTrainTab());
   const [computeSubTab, setComputeSubTab] = useState<ComputeSubTab>(initialRoute.computeSubTab);
   const [settingsSection, setSettingsSection] = useState<SettingsSection>(initialRoute.settingsSection);
@@ -998,6 +1001,22 @@ export default function App() {
                   balances={usage?.accounts}
                   pendingInspect={pendingModelInspect}
                   onConsumePendingInspect={() => setPendingModelInspect(null)}
+                  onSendLoraToRepairStudio={showTrainTab ? (model) => {
+                    const inferredArch = inferTrainArchFromModel(model) || undefined;
+                    setPendingRepairLora({
+                      source_kind: 'model_library',
+                      id: model.id,
+                      arch: inferredArch,
+                      filename: model.filename,
+                      size_bytes: model.size ?? model.expected_size ?? undefined,
+                    });
+                    setTrainSubTab('fizgig');
+                    navigate('炼丹');
+                    pushToast(
+                      `已将模型库 LoRA「${model.display_name || model.filename}」挂载到原生 Fizgig Repair Studio${inferredArch ? `（已自动匹配 ${inferredArch.toUpperCase()} 底模预设）` : ''}`,
+                      'success',
+                    );
+                  } : undefined}
                 />
               )}
             </div>
@@ -1056,6 +1075,8 @@ export default function App() {
               onRunIdChange={setTrainRunId}
               accounts={accounts}
               balances={usage?.accounts}
+              externalRepairLora={pendingRepairLora}
+              onConsumeExternalRepairLora={() => setPendingRepairLora(null)}
               onOpenGallery={() => navigate('作品')}
               onOpenInstanceCenter={() => { setComputeSubTab('instances'); navigate('监控'); }}
               onTryLoraInCreate={(modelName) => {

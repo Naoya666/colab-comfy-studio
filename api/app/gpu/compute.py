@@ -432,6 +432,20 @@ class MockGPUExecutor:
     def start_training(self, handle, job, execution_id, payload, *, secrets=None):
         import hashlib
 
+        from .mock_sessions import MockWorkerSessions
+
+        runtime_name = handle.get("runtime_name")
+        if runtime_name:
+            for prev_eid, prev_st in list(self._executions.items()):
+                if (
+                    prev_eid != execution_id
+                    and prev_st.get("runtime") == runtime_name
+                    and prev_st.get("owner_id") == job.get("owner_id")
+                    and (prev_st.get("training") or {}).get("mode") == "native_webui"
+                ):
+                    MockWorkerSessions.finish(runtime_name, prev_st["owner_id"], prev_eid)
+                    self._active = max(0, self._active - 1)
+
         res = self.start(handle, job, execution_id)
         state = self._executions[execution_id]
         mode = str(payload.get("mode") or "headless")

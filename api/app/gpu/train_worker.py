@@ -32,7 +32,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlsplit
 from urllib.request import Request, urlopen
 
@@ -432,6 +432,22 @@ def _download_range_parallel(
     return total_size
 
 
+def _probe_remote_range_size(url: str, headers: dict[str, str], timeout: float = 20.0) -> int | None:
+    """Issue a lightweight HEAD probe to discover Content-Length when Accept-Ranges: bytes is supported."""
+    try:
+        req = Request(url, headers=dict(headers), method="HEAD")
+        with urlopen(req, timeout=timeout) as resp:
+            accept = str(resp.headers.get("Accept-Ranges") or "").lower()
+            raw_len = resp.headers.get("Content-Length")
+            if raw_len and "bytes" in accept:
+                size = int(raw_len)
+                if size >= 64 * 1024 * 1024:
+                    return size
+    except Exception:
+        return None
+    return None
+
+
 def prefetch_base_models(
     models_dir: Path,
     model_specs: list[dict[str, Any]],
@@ -448,6 +464,7 @@ def prefetch_base_models(
         fname = Path(str(spec.get("filename") or "")).name
         if not role or not fname:
             continue
+        is_optional = bool(spec.get("optional", False))
         target = models_dir / fname
         expected_sha = str(spec.get("sha256") or "").strip().lower() or None
         expected_size = spec.get("size")
@@ -481,15 +498,18 @@ def prefetch_base_models(
         for source in order:
             try:
                 if source == "external" and ext_url:
-                    hdrs: dict[str, str] = {"User-Agent": "ColabGPUStudio/2.2"}
+                    hdrs: dict[str, str] = {"User-Agent": "ColabGPUStudio/3.1"}
                     host = (urlsplit(str(ext_url)).hostname or "").lower()
                     if hf_token and (host == "huggingface.co" or host.endswith(".huggingface.co")):
                         hdrs["Authorization"] = f"Bearer {hf_token}"
                     if log_cb:
                         log_cb(f"[models] downloading {fname} from external")
-                    if expected_size and int(expected_size) >= 64 * 1024 * 1024:
+                    range_size = int(expected_size) if (expected_size and int(expected_size) >= 64 * 1024 * 1024) else None
+                    if range_size is None and float(spec.get("approx_gb") or 0.0) >= 0.4:
+                        range_size = _probe_remote_range_size(str(ext_url), hdrs)
+                    if range_size and range_size >= 64 * 1024 * 1024:
                         try:
-                            _download_range_parallel(str(ext_url), target, int(expected_size), hdrs)
+                            _download_range_parallel(str(ext_url), target, range_size, hdrs)
                         except Exception:
                             _download_stream_to_file(str(ext_url), target, hdrs)
                     else:
@@ -517,6 +537,10 @@ def prefetch_base_models(
                 continue
 
         if not downloaded:
+            if is_optional:
+                if log_cb:
+                    log_cb(f"[models] optional {fname} skipped ({last_err})")
+                continue
             raise RuntimeError(f"base_model_download_failed ({fname}): {last_err}")
 
         if expected_sha:
@@ -716,10 +740,41 @@ class OutputSyncSidecar:
             if old_rel not in current_rel:
                 self._observations.pop(old_rel, None)
 
+    def _probe_resumable_offset(self, upload_url: str, total_size: int) -> tuple[int | None, dict[str, Any] | None]:
+        """Query Google Drive resumable upload session offset (PUT Content-Length: 0, Content-Range: bytes */total)."""
+        headers = {
+            "Content-Length": "0",
+            "Content-Range": f"bytes */{total_size}",
+        }
+        if self._http_put_fn is not None:
+            status_code, resp_headers, resp_body = self._http_put_fn(upload_url, b"", headers)
+        else:
+            req = Request(upload_url, data=b"", headers=headers, method="PUT")
+            try:
+                with urlopen(req, timeout=60) as resp:
+                    status_code = int(resp.status)
+                    resp_headers = dict(resp.headers.items())
+                    resp_body = resp.read()
+            except HTTPError as err:
+                status_code = int(err.code)
+                resp_headers = dict(err.headers.items()) if err.headers else {}
+                resp_body = err.read() if err.fp else b""
+        if status_code in (200, 201):
+            payload = json.loads(resp_body.decode("utf-8")) if resp_body else {}
+            return total_size, (payload if isinstance(payload, dict) else {})
+        if status_code == 308:
+            rng = resp_headers.get("Range") or resp_headers.get("range") or ""
+            m = _RANGE_END_RE.search(rng)
+            return (int(m.group(1)) + 1 if m else 0), None
+        if status_code in EXPIRED_GRANT_STATUSES:
+            raise PermissionError(f"grant_expired:{status_code}")
+        return None, None
+
     def _upload_file_to_session(self, path: Path, upload_url: str, mime: str, total_size: int) -> dict[str, Any]:
         if not is_allowed_google_upload_url(upload_url):
             raise RuntimeError("untrusted upload URL rejected by sidecar")
         offset = 0
+        chunk_retries = 0
         with path.open("rb") as fh:
             while offset < total_size:
                 fh.seek(offset)
@@ -732,24 +787,37 @@ class OutputSyncSidecar:
                     "Content-Length": str(len(chunk)),
                     "Content-Range": f"bytes {offset}-{end}/{total_size}",
                 }
-                if self._http_put_fn is not None:
-                    status_code, resp_headers, resp_body = self._http_put_fn(upload_url, chunk, headers)
-                else:
-                    req = Request(upload_url, data=chunk, headers=headers, method="PUT")
-                    try:
-                        with urlopen(req, timeout=180) as resp:
-                            status_code = int(resp.status)
-                            resp_headers = dict(resp.headers.items())
-                            resp_body = resp.read()
-                    except HTTPError as err:
-                        status_code = int(err.code)
-                        resp_headers = dict(err.headers.items()) if err.headers else {}
-                        resp_body = err.read() if err.fp else b""
+                try:
+                    if self._http_put_fn is not None:
+                        status_code, resp_headers, resp_body = self._http_put_fn(upload_url, chunk, headers)
+                    else:
+                        req = Request(upload_url, data=chunk, headers=headers, method="PUT")
+                        try:
+                            with urlopen(req, timeout=180) as resp:
+                                status_code = int(resp.status)
+                                resp_headers = dict(resp.headers.items())
+                                resp_body = resp.read()
+                        except HTTPError as err:
+                            status_code = int(err.code)
+                            resp_headers = dict(err.headers.items()) if err.headers else {}
+                            resp_body = err.read() if err.fp else b""
+                except (URLError, OSError, TimeoutError) as net_err:
+                    chunk_retries += 1
+                    if chunk_retries > 5:
+                        raise RuntimeError(f"upload_network_failed: {net_err}") from net_err
+                    time.sleep(min(8.0, 1.5 * chunk_retries))
+                    probed_offset, completed_doc = self._probe_resumable_offset(upload_url, total_size)
+                    if completed_doc is not None:
+                        return completed_doc
+                    if probed_offset is not None:
+                        offset = probed_offset
+                    continue
 
                 if status_code in (200, 201):
                     payload = json.loads(resp_body.decode("utf-8")) if resp_body else {}
                     return payload if isinstance(payload, dict) else {}
                 if status_code == 308:
+                    chunk_retries = 0
                     rng = resp_headers.get("Range") or resp_headers.get("range") or ""
                     m = _RANGE_END_RE.search(rng)
                     offset = int(m.group(1)) + 1 if m else end + 1
@@ -757,7 +825,15 @@ class OutputSyncSidecar:
                 if status_code in EXPIRED_GRANT_STATUSES:
                     raise PermissionError(f"grant_expired:{status_code}")
                 if status_code in RETRYABLE_UPLOAD_STATUSES:
-                    time.sleep(1.5)
+                    chunk_retries += 1
+                    if chunk_retries > 5:
+                        raise RuntimeError(f"upload_failed:HTTP {status_code}")
+                    time.sleep(min(8.0, 1.5 * chunk_retries))
+                    probed_offset, completed_doc = self._probe_resumable_offset(upload_url, total_size)
+                    if completed_doc is not None:
+                        return completed_doc
+                    if probed_offset is not None:
+                        offset = probed_offset
                     continue
                 raise RuntimeError(f"upload_failed:HTTP {status_code}")
         raise RuntimeError("upload_incomplete")
@@ -1412,6 +1488,10 @@ class TrainWorkerRunner:
                 text=True,
                 start_new_session=True,
             )
+            try:
+                (self.work_dir / "active_child.pid").write_text(f"{p.pid}\n", encoding="utf-8")
+            except OSError:
+                pass
 
             def _drain(proc_ref: subprocess.Popen) -> None:
                 try:
@@ -1440,12 +1520,21 @@ class TrainWorkerRunner:
         self._emit_status(stage="native_ready", state="ready", training_active=False)
 
         while True:
+            if getattr(self, "_sigterm_received", False):
+                _kill_process_group(proc, grace_seconds=2.0)
+                self.sidecar.stop(wait=False)
+                self._emit_status(stage="suspended", state="suspended", training_active=False)
+                return
             self._process_sync_acks()
             ctrl = self._read_control()
             training_active = _detect_fizgig_training_active(proc)
 
             # L1/L2 in-VM self-heal watchdog for unexpected WebUI crash (non-OOM)
             if proc.poll() is not None:
+                if getattr(self, "_sigterm_received", False):
+                    self.sidecar.stop(wait=False)
+                    self._emit_status(stage="suspended", state="suspended", training_active=False)
+                    return
                 rc = proc.returncode
                 if rc not in (0, -9, 137) and self.webui_restarts < L1_MAX_WEBUI_RESTARTS:
                     self.webui_restarts += 1
@@ -1505,6 +1594,17 @@ class TrainWorkerRunner:
             time.sleep(2.0)
 
     def run(self) -> int:
+        self._sigterm_received = False
+
+        def _on_sigterm(_signum: int, _frame: Any) -> None:
+            self._sigterm_received = True
+            _kill_process_group(self.active_proc, grace_seconds=2.0)
+
+        try:
+            signal.signal(signal.SIGTERM, _on_sigterm)
+        except (ValueError, OSError):
+            pass
+
         try:
             self._emit_status(stage="prepare_env", state="running", training_active=False)
             min_free = self.payload.get("min_ssd_free_bytes")

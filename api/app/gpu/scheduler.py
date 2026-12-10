@@ -244,6 +244,10 @@ class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin, SchedulerRevers
             message = _PREP_TEXT.get(message, message.replace("GPU", "CPU"))
         if state in TERMINAL_STATES:
             self._reverse_delete_input(job)
+        if state in {"failed", "cancelled"} and is_training_job(job):
+            err_code = str(patch.get("error_code") or job.get("error_code") or state)
+            err_msg = str(patch.get("error_message") or job.get("error_message") or message or "")
+            self._sync_training_terminal_failure(job, state, err_code, err_msg)
         return self.store.transition_job(
             job["id"], job.get("owner_id"), state, message, patch, self.clock(),
             expected_state=job.get("state"), expected_execution_id=job.get("execution_id"),
@@ -2580,6 +2584,23 @@ class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin, SchedulerRevers
             lease.get("state"), lease, job, instance_state=(instance or {}).get("state"),
         ))
         final_state = job.get("cleanup_final_state") or job.get("requested_outcome") or "failed"
+        if isinstance(instance, dict) and instance.get("current_job_id") not in {None, job["id"]}:
+            # Successor job has already taken over this warm instance & shared lease
+            # (e.g., headless lora_train hot-reusing an idle fizgig_native VM).
+            # Settle the superseded job without mutating the instance or deleting the shared lease.
+            if job.get("execution_id"):
+                self._update(
+                    "executions",
+                    job["execution_id"],
+                    {"state": final_state, "finished_at": self.clock()},
+                    job.get("owner_id"),
+                )
+            return self._finish_cleanup(
+                job,
+                final_state,
+                "GPU cleanup completed; instance handed off to successor job",
+                runtime_deleted=False,
+            )
         owns_instance = bool(
             instance is None
             or instance.get("current_job_id") in {None, job["id"]}

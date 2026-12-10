@@ -8,6 +8,7 @@ import {
   HardDrive,
   RefreshCw,
   ShieldCheck,
+  Sparkles,
   Trash2,
   X,
 } from 'lucide-react';
@@ -49,6 +50,7 @@ export function ModelDetailDrawer({
   onClose,
   onRefresh,
   onProgress,
+  onSendLoraToRepairStudio,
 }: {
   model: LibraryModel | null;
   task?: ModelTask;
@@ -60,6 +62,7 @@ export function ModelDetailDrawer({
   onClose: () => void;
   onRefresh: () => Promise<void>;
   onProgress: (message: string) => void;
+  onSendLoraToRepairStudio?: (model: LibraryModel) => void;
 }) {
   const [detail, setDetail] = useState<LibraryModelDetail | null>(null);
   const [loading, setLoading] = useState(false);
@@ -389,6 +392,23 @@ export function ModelDetailDrawer({
               <HardDrive size={13} aria-hidden />
               检查 Drive
             </button>
+            {onSendLoraToRepairStudio
+              && activeModel.model_type === 'loras'
+              && (activeModel.state === 'ready' || activeModel.state === 'remote_only')
+              && !isActiveTask && (
+                <button
+                  type="button"
+                  className="button small"
+                  disabled={busy}
+                  onClick={() => {
+                    onClose();
+                    onSendLoraToRepairStudio(activeModel);
+                  }}
+                >
+                  <Sparkles size={13} aria-hidden />
+                  送入 Repair Studio
+                </button>
+            )}
           </div>
 
           {isActiveTask && task && (

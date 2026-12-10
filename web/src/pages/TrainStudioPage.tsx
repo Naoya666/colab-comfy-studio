@@ -25,6 +25,8 @@ export function TrainStudioPage({
   onRunIdChange,
   accounts = [],
   balances,
+  externalRepairLora = null,
+  onConsumeExternalRepairLora,
   onOpenGallery,
   onOpenInstanceCenter,
   onTryLoraInCreate,
@@ -39,6 +41,8 @@ export function TrainStudioPage({
   onRunIdChange?: (id: string) => void;
   accounts?: GpuAccount[];
   balances?: CuAccount[];
+  externalRepairLora?: FizgigMountedLoraRef | null;
+  onConsumeExternalRepairLora?: () => void;
   onOpenGallery?: () => void;
   onOpenInstanceCenter?: () => void;
   onTryLoraInCreate?: (modelName: string) => void;
@@ -48,6 +52,12 @@ export function TrainStudioPage({
   const [slot, setSlot] = useState<TrainingSlotStatus | null>(null);
   const [localRunId, setLocalRunId] = useState(runId);
   const [pendingRepairLora, setPendingRepairLora] = useState<FizgigMountedLoraRef | null>(null);
+
+  const effectiveRepairLora = externalRepairLora || pendingRepairLora;
+  const consumeRepairLora = useCallback(() => {
+    if (externalRepairLora) onConsumeExternalRepairLora?.();
+    else setPendingRepairLora(null);
+  }, [externalRepairLora, onConsumeExternalRepairLora]);
 
   const effectiveRunId = onRunIdChange ? runId : localRunId;
   const setEffectiveRunId = useCallback((nextId: string) => {
@@ -141,8 +151,8 @@ export function TrainStudioPage({
           accounts={accounts}
           balances={balances}
           slot={slot}
-          pendingRepairLora={pendingRepairLora}
-          onConsumePendingRepairLora={() => setPendingRepairLora(null)}
+          pendingRepairLora={effectiveRepairLora}
+          onConsumePendingRepairLora={consumeRepairLora}
           onRefreshSlot={handleRefreshSlot}
           onOpenInstanceCenter={onOpenInstanceCenter}
           onTryLoraInCreate={onTryLoraInCreate}

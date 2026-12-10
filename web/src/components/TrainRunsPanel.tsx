@@ -23,6 +23,7 @@ import {
 } from 'lucide-react';
 import { apiMessage, type CuAccount, type NativeOutputAsset } from '../lib/gpu-api';
 import {
+  bindTrainBaseModelPreset,
   cleanupTrainRunArtifacts,
   getTrainRecipes,
   getTrainRunDetail,
@@ -35,6 +36,7 @@ import {
   submitTrainRun,
   trainSampleThumbUrl,
   type FizgigMountedLoraRef,
+  type TrainArchCapabilities,
   type TrainCheckpointRecord,
   type TrainDataset,
   type TrainLossPoint,
@@ -50,9 +52,12 @@ import {
   buildTrainStageTimeline,
   checkpointOriginLabel,
   computeLossChartGeometry,
+  defaultGpuForArch,
   extractSpecAccelerator,
   formatBytesCompact,
   groupCheckpointsForMatrix,
+  minVramForArch,
+  resolveArchCapabilities,
   TRAIN_GPU_SPECS,
   trainRunStateLabel,
 } from '../lib/train-studio-helpers';
@@ -223,6 +228,9 @@ export function TrainRunsPanel({
   const [saveEveryN, setSaveEveryN] = useState<number>(4);
   const [saveState, setSaveState] = useState<boolean>(true);
   const [keepTokens, setKeepTokens] = useState<number>(1);
+  const [useSpeedLoraPreview, setUseSpeedLoraPreview] = useState<boolean>(false);
+  const [mossLownoiseSchedule, setMossLownoiseSchedule] = useState<string>('11:7:40:8:3');
+  const [bindingPresetMode, setBindingPresetMode] = useState<'' | 'remote_only' | 'import_drive'>('');
 
   const [preview, setPreview] = useState<TrainRunPreviewResponse | null>(null);
   const [previewError, setPreviewError] = useState('');
@@ -239,6 +247,8 @@ export function TrainRunsPanel({
   const [resumeModalOpen, setResumeModalOpen] = useState(false);
   const [resumeTargetEpochs, setResumeTargetEpochs] = useState<number>(24);
   const [resumeAccel, setResumeAccel] = useState<string>('L4');
+  const [resumeAccountId, setResumeAccountId] = useState<string | null>(null);
+  const [resumeAccountStrategy, setResumeAccountStrategy] = useState<AccountSelectionStrategy>(DEFAULT_GPU_ACCOUNT_STRATEGY);
   const [resumeCuBudget, setResumeCuBudget] = useState<string>('');
   const [resumeRetMode, setResumeRetMode] = useState<'save' | 'retain'>('save');
   const [resumeRetMinutes, setResumeRetMinutes] = useState<number>(15);
@@ -343,6 +353,21 @@ export function TrainRunsPanel({
     setBlockSwap(String(d.block_swap));
     setSaveState(d.save_state);
     setKeepTokens(d.keep_tokens);
+    setUseSpeedLoraPreview(Boolean(d.use_speed_lora_preview ?? recipe.arch === 'krea2'));
+    setMossLownoiseSchedule(
+      d.moss_lownoise_schedule !== undefined
+        ? String(d.moss_lownoise_schedule)
+        : (recipe.arch === 'moss' ? '11:7:40:8:3' : ''),
+    );
+    const nextAccel = defaultGpuForArch(recipe.arch, selectedAccel);
+    if (nextAccel !== selectedAccel) {
+      setSelectedAccel(nextAccel);
+      onToast?.(`${recipe.name} 最低需要 ${minVramForArch(recipe.arch)} GiB 显存，已自动切换至 ${nextAccel}`, 'info');
+    }
+    const ds = datasets.find((item) => item.id === datasetId);
+    if (ds && (!runName || /_(?:anima|krea2|moss)$/.test(runName))) {
+      setRunName(`${ds.name}_${recipe.arch}`.slice(0, 60));
+    }
   }
 
   const selectedRecipe = useMemo(
@@ -350,8 +375,11 @@ export function TrainRunsPanel({
     [recipesData, recipeId],
   );
   const selectedArch = selectedRecipe?.arch || 'anima';
-  const archCaps = recipesData?.capabilities?.[selectedArch] || null;
-  const minVramNeeded = archCaps?.min_vram_gb ?? (selectedArch === 'anima' ? 15 : 24);
+  const archCaps = useMemo(
+    () => resolveArchCapabilities(recipesData, selectedArch, selectedAccel) as TrainArchCapabilities | null,
+    [recipesData, selectedArch, selectedAccel],
+  );
+  const minVramNeeded = archCaps?.min_vram_gb ?? minVramForArch(selectedArch);
   const selectedSpecObj = useMemo(
     () => (TRAIN_GPU_SPECS.find((g) => g.accelerator === selectedAccel) || TRAIN_GPU_SPECS[1]).spec,
     [selectedAccel],
@@ -407,6 +435,8 @@ export function TrainRunsPanel({
       block_swap: parsedBlockSwap,
       save_state: saveState,
       keep_tokens: keepTokens,
+      use_speed_lora_preview: useSpeedLoraPreview,
+      moss_lownoise_schedule: selectedArch === 'moss' ? mossLownoiseSchedule.trim() : undefined,
       post_completion_retention: {
         mode: postRetMode,
         idle_minutes: postRetMode === 'retain' ? postRetMinutes : 0,
@@ -420,8 +450,8 @@ export function TrainRunsPanel({
     selectedAccountId, selectedSpecObj, networkType, networkDim, networkAlpha,
     learningRate, optimizer, lrScheduler, maxTrainEpochs, numRepeats, batchSize,
     saveEveryN, sampleEveryN, parsedPrompts, sampleSeed, resolution, precisionMode,
-    enableDop, blockSwap, saveState, keepTokens, postRetMode, postRetMinutes,
-    maxCuBudget, maxRuntimeMinutes,
+    enableDop, blockSwap, saveState, keepTokens, useSpeedLoraPreview, mossLownoiseSchedule,
+    postRetMode, postRetMinutes, maxCuBudget, maxRuntimeMinutes,
   ]);
 
   useEffect(() => {
@@ -522,7 +552,10 @@ export function TrainRunsPanel({
     const savedEp = detail.latest_verified_state_epoch ?? 0;
     const prevMax = Number((detail.config as Record<string, unknown> | undefined)?.max_train_epochs || 16);
     setResumeTargetEpochs(Math.max(savedEp + 4, prevMax));
-    setResumeAccel(extractSpecAccelerator(detail.actual_spec || detail.requested_spec));
+    const prevAccel = extractSpecAccelerator(detail.actual_spec || detail.requested_spec);
+    setResumeAccel(defaultGpuForArch(detail.arch, prevAccel));
+    setResumeAccountId(detail.account_id || null);
+    setResumeAccountStrategy(DEFAULT_GPU_ACCOUNT_STRATEGY);
     setResumeCuBudget('');
     setResumeRetMode('save');
     setResumeRetMinutes(15);
@@ -536,6 +569,7 @@ export function TrainRunsPanel({
       const specObj = (TRAIN_GPU_SPECS.find((g) => g.accelerator === resumeAccel) || TRAIN_GPU_SPECS[1]).spec;
       const parsedBudget = Number(resumeCuBudget);
       const child = await resumeTrainRun(detail.id, {
+        account_id: resumeAccountId || undefined,
         max_train_epochs: resumeTargetEpochs,
         requested_spec: specObj,
         max_cu_budget: Number.isFinite(parsedBudget) && parsedBudget > 0 ? parsedBudget : undefined,
@@ -555,6 +589,30 @@ export function TrainRunsPanel({
       onToast?.(`发起续训失败：${apiMessage(cause)}`, 'error');
     } finally {
       setBusyAction('');
+    }
+  }
+
+  async function handleBindPresetModels(mode: 'remote_only' | 'import_drive') {
+    if (bindingPresetMode) return;
+    setBindingPresetMode(mode);
+    try {
+      const res = await bindTrainBaseModelPreset(selectedArch, { mode, include_optional: false });
+      const refreshed = await getTrainRecipes(selectedAccel).catch(() => null);
+      if (refreshed) setRecipesData(refreshed);
+      if (mode === 'remote_only') {
+        onToast?.(`已将 ${selectedArch.toUpperCase()} 底模预设（${res.bound_count} 个组件）以仅外链方式登记到模型库（0 Drive 配额）`, 'success');
+      } else {
+        onToast?.(
+          res.queued_count > 0
+            ? `已加入 ${res.queued_count} 个 ${selectedArch.toUpperCase()} 底模至 Drive 后台缓存队列（已有 ${res.already_ready_count} 个就绪）`
+            : `${selectedArch.toUpperCase()} 底模预设已全部在 Google Drive 中就绪`,
+          'success',
+        );
+      }
+    } catch (cause) {
+      onToast?.(`底模预设绑定失败：${apiMessage(cause)}`, 'error');
+    } finally {
+      setBindingPresetMode('');
     }
   }
 
@@ -626,7 +684,12 @@ export function TrainRunsPanel({
   if (viewMode === 'create') {
     const recipes = recipesData?.recipes || [];
     const selectedDataset = datasets.find((d) => d.id === datasetId) || null;
-    const baseModels = preview?.base_models || recipesData?.catalog?.[selectedArch]?.components || {};
+    const catalogMap = recipesData?.base_model_catalog || recipesData?.catalog || {};
+    const baseModels = preview?.base_models || catalogMap[selectedArch]?.components || {};
+    const visibleBaseModels = Object.entries(baseModels).filter(([role, comp]) => {
+      if (!comp.optional) return true;
+      return role === 'speed_lora' && useSpeedLoraPreview;
+    });
     const caps = preview?.capabilities || archCaps;
 
     return (
@@ -739,17 +802,51 @@ export function TrainRunsPanel({
           </div>
 
           {/* Base Models Resolution Strip */}
-          {Object.keys(baseModels).length > 0 && (
-            <div className={styles.baseModelGrid}>
-              {Object.entries(baseModels).map(([role, comp]) => (
-                <div key={role} className={styles.baseModelCell}>
-                  <div className={styles.baseModelHead}>
-                    <strong>{comp.label || comp.filename}</strong>
-                    <span className="pill">{comp.resolved_source === 'drive_library' ? 'Drive 命中' : '外链直拉'}</span>
-                  </div>
-                  <span className="muted small">{comp.filename}{comp.approx_gb ? ` · ~${comp.approx_gb} GB` : ''}</span>
+          {visibleBaseModels.length > 0 && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
+                <span className="small muted">
+                  当前架构（{selectedArch.toUpperCase()}）训练底模预设 · 预计本地 SSD 约{' '}
+                  <strong>
+                    {visibleBaseModels.reduce((acc, [, c]) => acc + Number(c.approx_gb || 0), 0).toFixed(1)} GB
+                  </strong>
+                </span>
+                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                  <button
+                    type="button"
+                    className="button ghost small"
+                    disabled={Boolean(bindingPresetMode)}
+                    onClick={() => void handleBindPresetModels('remote_only')}
+                  >
+                    {bindingPresetMode === 'remote_only' ? '绑定中…' : '一键绑定外链到模型库'}
+                  </button>
+                  <button
+                    type="button"
+                    className="button ghost small"
+                    disabled={Boolean(bindingPresetMode)}
+                    onClick={() => void handleBindPresetModels('import_drive')}
+                  >
+                    {bindingPresetMode === 'import_drive' ? '入队中…' : '可选缓存至 Drive'}
+                  </button>
                 </div>
-              ))}
+              </div>
+              <div className={styles.baseModelGrid}>
+                {visibleBaseModels.map(([role, comp]) => {
+                  const inDrive = Boolean(comp.in_drive || comp.drive_ready || comp.resolved_source === 'drive_library');
+                  return (
+                    <div key={role} className={styles.baseModelCell}>
+                      <div className={styles.baseModelHead}>
+                        <strong>{comp.label || comp.filename}</strong>
+                        <span className="pill">
+                          {comp.optional ? '预览加速 · ' : ''}
+                          {inDrive ? 'Drive 就绪' : '外链直拉'}
+                        </span>
+                      </div>
+                      <span className="muted small">{comp.filename}{comp.approx_gb ? ` · ~${comp.approx_gb} GB` : ''}</span>
+                    </div>
+                  );
+                })}
+              </div>
             </div>
           )}
 
@@ -1146,8 +1243,46 @@ export function TrainRunsPanel({
                   />
                   <span className="small">保存代际 state（支持断点续训）</span>
                 </label>
+                {caps?.supports_speed_lora_preview && (
+                  <label className={styles.checkRow}>
+                    <input
+                      type="checkbox"
+                      checked={useSpeedLoraPreview}
+                      onChange={(e) => setUseSpeedLoraPreview(e.target.checked)}
+                    />
+                    <span className="small">
+                      预览采样挂载 <code>--speed_lora</code>（8–10 步加速采样，不参与训练）
+                    </span>
+                  </label>
+                )}
               </div>
             </div>
+
+            {selectedArch === 'moss' && (
+              <div className={styles.formGrid2}>
+                <div className={styles.fieldGroup}>
+                  <label htmlFor="adv-moss-sched">
+                    MOSS-Image Clean-end share 时间步调度（<code>lownoise_pct</code>）
+                    <InfoTip
+                      label="MOSS 时间步调度说明"
+                      text="Fizgig 推荐默认 11:7:40:8:3（前 7 Epoch 保持 11% 低噪占比，第 8 Epoch 切至 40% 且每 3 Epoch 回落一次防过拟合），留空则退回原版 11% 分布。"
+                    />
+                  </label>
+                  <input
+                    id="adv-moss-sched"
+                    type="text"
+                    value={mossLownoiseSchedule}
+                    placeholder="11:7:40:8:3"
+                    onChange={(e) => setMossLownoiseSchedule(e.target.value)}
+                  />
+                </div>
+                <div className={styles.fieldGroup} style={{ justifyContent: 'flex-end' }}>
+                  <span className="muted small">
+                    CLI 将自动映射为 <code>--family moss_image</code> 并强制分步预缓存 9B Qwen3.5 TE 后卸载释放显存。
+                  </span>
+                </div>
+              </div>
+            )}
           </div>
         </details>
 
@@ -1479,6 +1614,7 @@ export function TrainRunsPanel({
                                         source_kind: 'checkpoint',
                                         id: ckpt.id,
                                         run_id: detail.id,
+                                        arch: detail.arch,
                                         filename: ckpt.filename,
                                         size_bytes: ckpt.size_bytes ?? undefined,
                                       })}
@@ -1577,9 +1713,14 @@ export function TrainRunsPanel({
         {resumeModalOpen && (
           <div className={styles.modalBackdrop} role="presentation" onClick={() => { if (!busyAction) setResumeModalOpen(false); }}>
             <section className={styles.modalCard} role="dialog" aria-modal="true" aria-label="从代际状态续训" onClick={(e) => e.stopPropagation()}>
-              <h3>从 Epoch {detail.latest_verified_state_epoch} 派生断点续训</h3>
+              <h3>从 Epoch {detail.latest_verified_state_epoch} 派生断点续训（{detail.arch.toUpperCase()}）</h3>
               <p className="muted small" style={{ margin: 0 }}>
-                将复用冻结的 <code>manifest.json</code> 并通过 <code>--resume</code> 精准接续优化器与 RNG 状态；提交时会在数据库事务内锁定源状态防止被误清理。
+                将复用冻结的 <code>manifest.json</code> 并通过 <code>--resume</code> 精准接续优化器与 RNG 状态；本次续训预计追加{' '}
+                <strong>+{Math.max(1, resumeTargetEpochs - (detail.latest_verified_state_epoch ?? 0))} Epochs</strong>
+                {detail.arch === 'krea2' || detail.arch === 'moss'
+                  ? `（${detail.arch.toUpperCase()} 最低需要 ${minVramForArch(detail.arch)} GiB 显存，新机将自动重新预缓存特征并从断点续跑）`
+                  : ''}
+                ；提交时会在数据库事务内锁定源状态防止被误清理。
               </p>
               <div className={styles.formGrid2}>
                 <div className={styles.fieldGroup}>
@@ -1594,32 +1735,72 @@ export function TrainRunsPanel({
                   />
                 </div>
                 <div className={styles.fieldGroup}>
-                  <label htmlFor="resume-gpu">GPU 规格</label>
+                  <label htmlFor="resume-gpu">GPU 规格（≥ {minVramForArch(detail.arch)} GB）</label>
                   <select id="resume-gpu" value={resumeAccel} onChange={(e) => setResumeAccel(e.target.value)}>
-                    {TRAIN_GPU_SPECS.map((g) => (
-                      <option key={g.accelerator} value={g.accelerator}>{g.label}</option>
-                    ))}
+                    {TRAIN_GPU_SPECS.map((g) => {
+                      const tooSmall = g.vramGb < minVramForArch(detail.arch);
+                      return (
+                        <option key={g.accelerator} value={g.accelerator} disabled={tooSmall}>
+                          {g.label}{tooSmall ? `（低于 ${minVramForArch(detail.arch)} GB 门槛）` : ''}
+                        </option>
+                      );
+                    })}
                   </select>
                 </div>
               </div>
               <div className={styles.formGrid2}>
                 <div className={styles.fieldGroup}>
+                  <label htmlFor="resume-account">Colab 计算账号（默认继承原任务）</label>
+                  <select
+                    id="resume-account"
+                    value={encodeAccountSelectValue(resumeAccountId, resumeAccountStrategy, DEFAULT_GPU_ACCOUNT_STRATEGY)}
+                    onChange={(e) => {
+                      const decoded = decodeAccountSelectValue(e.target.value, DEFAULT_GPU_ACCOUNT_STRATEGY);
+                      setResumeAccountId(decoded.accountId);
+                      setResumeAccountStrategy(decoded.strategy);
+                    }}
+                  >
+                    <AccountSelectOptions
+                      accounts={accountItems}
+                      eligibleCount={eligibleAccountCount}
+                      selectedAccountId={resumeAccountId}
+                      selectedStrategy={resumeAccountStrategy}
+                      balances={balances}
+                      forceShowAutoOption
+                    />
+                  </select>
+                </div>
+                <div className={styles.fieldGroup}>
                   <label htmlFor="resume-cu">本轮新增 CU 预算（可选）</label>
                   <input id="resume-cu" type="number" min={0.5} step={0.5} value={resumeCuBudget} onChange={(e) => setResumeCuBudget(e.target.value)} placeholder="留空继承原设定" />
                 </div>
-                <div className={styles.fieldGroup}>
-                  <label>完成后策略</label>
-                  <div className={styles.radioRow}>
-                    <label className={styles.radioChip} data-active={resumeRetMode === 'save' ? 'true' : undefined}>
-                      <input type="radio" name="resume-ret" checked={resumeRetMode === 'save'} onChange={() => setResumeRetMode('save')} />
-                      跑完即毁
-                    </label>
-                    <label className={styles.radioChip} data-active={resumeRetMode === 'retain' ? 'true' : undefined}>
-                      <input type="radio" name="resume-ret" checked={resumeRetMode === 'retain'} onChange={() => setResumeRetMode('retain')} />
-                      保留 {resumeRetMinutes}m
-                    </label>
-                  </div>
+              </div>
+              <div className={styles.fieldGroup}>
+                <label>完成后策略</label>
+                <div className={styles.radioRow}>
+                  <label className={styles.radioChip} data-active={resumeRetMode === 'save' ? 'true' : undefined}>
+                    <input type="radio" name="resume-ret" checked={resumeRetMode === 'save'} onChange={() => setResumeRetMode('save')} />
+                    跑完即毁
+                  </label>
+                  <label className={styles.radioChip} data-active={resumeRetMode === 'retain' ? 'true' : undefined}>
+                    <input type="radio" name="resume-ret" checked={resumeRetMode === 'retain'} onChange={() => setResumeRetMode('retain')} />
+                    保留 {resumeRetMinutes}m
+                  </label>
                 </div>
+                {resumeRetMode === 'retain' && (
+                  <div className={styles.presetBtnRow} style={{ marginTop: 6 }}>
+                    {[5, 15, 30, 60].map((m) => (
+                      <button
+                        key={m}
+                        type="button"
+                        className={resumeRetMinutes === m ? 'button small' : 'button secondary small'}
+                        onClick={() => setResumeRetMinutes(m)}
+                      >
+                        {m}m
+                      </button>
+                    ))}
+                  </div>
+                )}
               </div>
               <div className={styles.modalActions}>
                 <button type="button" className="button secondary small" disabled={Boolean(busyAction)} onClick={() => setResumeModalOpen(false)}>取消</button>
