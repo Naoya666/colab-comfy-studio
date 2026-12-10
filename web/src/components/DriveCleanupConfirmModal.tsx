@@ -118,15 +118,16 @@ export function DriveCleanupConfirmModal({
             gap: 8,
             padding: '8px 10px',
             borderRadius: 8,
-            border: '1px solid var(--border)',
+            border: '1px solid var(--line)',
+            background: 'var(--bg)',
             fontSize: 12,
           }}
         >
-          <span>
+          <span style={{ overflowWrap: 'anywhere' }}>
             <Clock size={13} aria-hidden style={{ verticalAlign: '-2px', marginRight: 4 }} />
             预演批次 <code>{preview.preview_id.slice(0, 14)}…</code> ·{' '}
             {expired ? (
-              <strong style={{ color: 'var(--danger, #ef4444)' }}>已过期，请重新预演</strong>
+              <strong style={{ color: 'var(--danger)' }}>已过期，请重新预演</strong>
             ) : (
               <span>有效期剩余 <strong>{formatCountdown(secondsLeft)}</strong></span>
             )}
@@ -148,7 +149,7 @@ export function DriveCleanupConfirmModal({
         {supportsModeSwitch && (
           <fieldset
             style={{
-              border: '1px solid var(--border)',
+              border: '1px solid var(--line)',
               borderRadius: 8,
               padding: '8px 10px',
               margin: 0,
@@ -179,7 +180,7 @@ export function DriveCleanupConfirmModal({
                 onChange={() => onChangeDeleteMode?.('permanent')}
               />
               <span>
-                <strong style={{ color: 'var(--danger, #ef4444)' }}>永久删除（立即释放 Drive 配额）</strong>
+                <strong style={{ color: 'var(--danger)' }}>永久删除（立即释放 Drive 配额）</strong>
                 <div className="muted small">绕过回收站直接删除，立即释放 Google Drive 配额，操作不可恢复。</div>
               </span>
             </label>
@@ -201,29 +202,29 @@ export function DriveCleanupConfirmModal({
               gap: 4,
               padding: '8px 10px',
               borderRadius: 8,
-              border: '1px solid color-mix(in srgb, var(--warn, #f59e0b) 45%, var(--border))',
-              background: 'color-mix(in srgb, var(--warn, #f59e0b) 10%, transparent)',
+              border: '1px solid var(--warning-line)',
+              background: 'var(--warning-bg)',
               fontSize: 12,
             }}
           >
             {preview.warnings.map((w, idx) => (
               <div key={idx} style={{ display: 'flex', gap: 6, alignItems: 'flex-start' }}>
                 <AlertTriangle size={14} aria-hidden style={{ flex: 'none', marginTop: 1 }} />
-                <span>{w}</span>
+                <span style={{ overflowWrap: 'anywhere' }}>{w}</span>
               </div>
             ))}
           </div>
         )}
 
         {preview.samples.length > 0 && (
-          <div style={{ maxHeight: 160, overflowY: 'auto', border: '1px solid var(--border)', borderRadius: 8, padding: '6px 10px' }}>
+          <div style={{ maxHeight: 160, overflowY: 'auto', border: '1px solid var(--line)', background: 'var(--bg)', borderRadius: 8, padding: '6px 10px' }}>
             <div className="muted small" style={{ marginBottom: 4 }}>
               候选样本（共 {preview.item_count} 项，执行仅可缩小绝不扩大）：
             </div>
-            <ul style={{ margin: 0, paddingLeft: 16, fontSize: 12, display: 'grid', gap: 2 }}>
+            <ul style={{ margin: 0, paddingLeft: 16, fontSize: 12, display: 'grid', gap: 4 }}>
               {preview.samples.slice(0, 10).map((s) => (
-                <li key={s.id}>
-                  <code>{s.label}</code> · {formatStorageBytes(s.bytes)}
+                <li key={s.id} style={{ overflowWrap: 'anywhere' }}>
+                  <code style={{ wordBreak: 'break-all' }}>{s.label}</code> · {formatStorageBytes(s.bytes)}
                   {s.upload_mode ? ` · ${s.upload_mode === 'stripped' ? '去元数据副本' : '原图'}` : ''}
                 </li>
               ))}

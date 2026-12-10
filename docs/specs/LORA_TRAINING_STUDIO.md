@@ -23,7 +23,7 @@ Colab GPU Studio 在创作侧已经验证了 **「原生 ComfyUI 基底 + 轻创
 | **阶段 2 前置双形态 PoC 门禁** | 在阶段 2 正式编码前，先完成一次真实 Colab（T4 与 L4）双形态实测 PoC，验收：① `uv` 锁定依赖冷启动安装耗时；② Anima Headless CLI 有限 Loss、验证样图、`.pause_requested` 早停耗时、`.safetensors` 落盘及在原生 ComfyUI 中加载生效；③ `--web --host 127.0.0.1 --port 8081` 经 Native SSH 反代、精确鉴权协议（Basic/Token/Cookie）免密注入、`prefs.json` 注入单文件底模、Heatmaps 与 Repair Studio 正常可用；④ 同机 Headless ↔ Native WebUI 切换时的显存释放与配置重载。 |
 | **数据集准备方式** | 在 **Studio 网页一站式完成**：支持从「原生作品库」多选导入（预检区分同 Drive 账号 `files.copy` 与跨 Drive 账号 16 MiB 受控流式传输，可选继承正向提示词）、本地多图上传、以及**本地大 ZIP 分片上传 + 异步导入**（每片 ≤ 64 MiB，绕开 `main.py` 默认 100 MiB 请求体上限与前置反代限制，自动配对同名 `.txt`）。同时保留**一键导出标准数据集 ZIP（图片与同名 `.txt` 同目录 + Fizgig/Kohya 通用 `dataset.toml`）**与导入外部 LoRA 的互操作能力。 |
 | **批量打标策略** | 以 **Colab 自部署算力为主**：WD14 v3 默认跑在低价 **Colab CPU**，JoyCaption / Qwen-VL 默认跑在 **Colab T4**（常驻 `llama-server` 批量连续推理）；保留免 GPU 通道作为备选。采用**可重放待确认结果日志 + 条目版本乐观锁**防漏标与并发编辑冲突。 |
-| **GPU 实例、四池隔离与显式选号** | 原有 `native`、`reverse`、`cpu_transfer` 保持不变，新增独立 **`training`** 池：<br>1. **炼丹与原生 Fizgig（`training`）**：同用户**单实例槽位**（最多 1 台活跃 VM，同时仅允许 1 个活跃 `lora_train` 或 1 个 `fizgig_native` 活跃负载），支持像原生 ComfyUI 一样**显式指定 Colab 计算账号**，严格独占，绝不与 ComfyUI 混跑，绝不被 `reverse` 借用；<br>2. **批量打标（`dataset_caption`）**：归入 `reverse` 体系，采用**显式二选一确认**——新建独立低价实例（CPU / T4，跑完即毁）或借用当前空闲的 `native` 原生实例（复用 `reverse_borrow.py` 互斥围栏），绝不复用 `training` 实例。 |
+| **GPU 实例、四池隔离与显式选号** | 原有 `native`、`reverse`、`cpu_transfer` 保持不变，新增独立 **`training`** 池：<br>1. **炼丹与原生 Fizgig（`training`）**：同用户**单实例槽位**（最多 1 台活跃 VM，同时仅允许 1 个活跃 `lora_train` 或 1 个 `fizgig_native` 活跃负载），支持像原生 ComfyUI 一样**显式指定 Colab 计算账号**（或自动选号），严格独占，绝不与 ComfyUI 混跑，绝不被 `reverse` 借用；**开机初始分配接入全局自动排队抢卡（`allocation_retry.py`），支持按全局 GPU 优先级表仅向上升配并在拿到实际 GPU 后动态重算 `auto` 精度/块交换/费率**（运行中仍不做自动 L3 跨机换卡）；<br>2. **批量打标（`dataset_caption`）**：归入 `reverse` 体系，采用**显式二选一确认**——新建独立低价实例（CPU / T4，跑完即毁）或借用当前空闲的 `native` 原生实例（复用 `reverse_borrow.py` 互斥围栏），绝不复用 `training` 实例。 |
 | **生命周期、续期、保活与止损机制** | 1. **任务驱动 + 灵活保留 + 实例中心统一续期**：活跃训练期绝不按空闲计时回收；轻炼丹默认「跑完即毁（`save`，0 分钟）」，但支持发单时或运行中随时改为「完成后保留 N 分钟（`retain`，如 15/30/60 分钟）」以便热切原生 Fizgig；安全兜底硬时限与空闲倒计时均无缝接入既有 **「监控 → 实例中心」统一续期（`PATCH /api/gpu/instances/{id}/retention`，含 `extend_hard_deadline`）**；<br>2. **接入既有成熟保活体系**：为 `POOL_TRAINING` 启用控制面 **L0 活跃态 TFE `keep-alive`** 与同机 **L1/L2 守护看门狗**，仅不启用自动无人 L3 跨机换卡（防止失控烧卡，意外抢占后按已核验状态转 `interrupted_resumable`）；<br>3. **四级止损硬优先级不变**：**`余额底线强制熔断 / 绝对硬时限 > 优雅存盘与上传窗口（固定超时封顶） > 正常训练 / 交互会话`**；原生交互态无训练子进程且代理空闲超阈值自动同步毁机；<br>4. 绝不向 Colab 下发 Refresh Token，全部经控制面代签 **Google Drive Resumable Upload Session URL** 完成；首版关闭 Drive 可执行 `venv` 缓存。 |
 | **产物入库、存储治理与清理边界** | 无论 Headless 炼丹产出还是原生 Fizgig / Repair Studio 导出产物，均统一归集至 `train_runs` / `train_checkpoints`：支持**「仅复制（绝不 move）并核验目标 → 幂等提交模型库 `model_type="loras"` `ready` → 独立且默认不勾选的显式清理」**；同时必须联动 `0016` Drive 存储治理将 `datasets/` 与 `training-runs/` 纳入独立分类与 `protected_roots`，防止被当作 `studio_other` 残留误删。 |
 | **前端入口与 CLI/MCP 范围** | 1. **前端独立一级 Tab + 默认隐藏开关**：桌面与移动端均设独立一级 Tab **`炼丹`**，因属进阶功能**默认关闭**，在「设置 → 常规」打开后显示入口（**该开关仅控制前端入口可见性，不在后端做能力限制**）；<br>2. **首版不接入 CLI / MCP**：v1（P1–P3）仅覆盖 Web 与 HTTP API，暂不接入 `ccs` CLI（`packages/studio-client`）与 MCP（`api/app/mcp_server.py`），待功能完善后再评估。 |
@@ -109,7 +109,7 @@ VALID_POOLS = frozenset({POOL_NATIVE, POOL_REVERSE, POOL_CPU_TRANSFER, POOL_TRAI
 | **`native`** | `native_comfy` | T4 / L4 / A100 | 空闲时可被单图反推与 `dataset_caption` 临时借用（受 `reverse_borrow.fence` 保护） | 长驻空闲超时回收 + L0/L1/L2/L3 |
 | **`reverse`** | `image_reverse`、`dataset_caption` | CPU (WD14) / T4 (VLM) | 同池内短保留实例可被后续反推/打标复用 | 默认批量打标跑完即毁（`idle_retention_minutes=0`），可选短保留 5–15 分钟；不触发 L3 |
 | **`cpu_transfer`** | `model_transfer` | CPU | 不可复用/借用 | 传输完即毁；不触发 L3 |
-| **`training`** | `lora_train`（轻炼丹 Headless）<br>`fizgig_native`（原生 Fizgig 交互） | T4 / L4 / A100 / H100 | **对外严格独占，绝不被任何其他池复用或借用**；<br>**池内采用单实例槽位 + 进程互斥热复用**：同用户最多 1 台活跃 VM（同时最多 1 个 `lora_train`），轻炼丹与原生 Fizgig 共用 `/content/ai-studio/fizgig/` venv 与本地 SSD 底模/数据集，按需热切换但严禁同时运行两路显存负载 | **任务驱动活跃期 + 灵活保留 + 实例中心统一续期 + L0/L1/L2 保活**：<br>• 活跃训练期间（`lora_train` 或 `fizgig_native` `training_active=true`）不计空闲，接入控制面 L0 TFE `keep-alive` 与同机 L1/L2 守护看门狗；<br>• `lora_train` 默认跑完即毁（`save`），可设完成后保留 N 分钟（`retain`）转入 `retained_idle` 供 5 秒热切原生 Fizgig；<br>• `fizgig_native` 无训练且代理空闲超阈值自动同步毁机（叠加 20 分钟失联自保）；<br>• 运行中与空闲态均支持经「监控 → 实例中心」统一修改保留策略与延长硬时限（`extend_hard_deadline`）；<br>• **不自动触发 L3 跨机换卡**（意外抢占按已核验 state 转 `interrupted_resumable` 由用户显式一键续训） |
+| **`training`** | `lora_train`（轻炼丹 Headless）<br>`fizgig_native`（原生 Fizgig 交互） | T4 / L4 / A100 / H100 | **对外严格独占，绝不被任何其他池复用或借用**；<br>**池内采用单实例槽位 + 进程互斥热复用**：同用户最多 1 台活跃 VM（同时最多 1 个 `lora_train`），轻炼丹与原生 Fizgig 共用 `/content/ai-studio/fizgig/` venv 与本地 SSD 底模/数据集，按需热切换但严禁同时运行两路显存负载 | **开机全局抢卡（仅向上升配）+ 任务驱动活跃期 + 灵活保留 + 实例中心统一续期 + L0/L1/L2 保活**：<br>• 新建独立 GPU 实例的初始开机分配失败接入全局自动排队抢卡（`allocation_retry.py`），按全局 GPU 顺序表**仅允许向上升配**（显式选号仅在指定账号重试，自动选号可轮换候选账号；`fizgig_native` 仅筛选支持 Native SSH 账号），拿到实际 GPU 后按实卡动态重算 `auto` 精度/`block_swap`/费率；<br>• 活跃训练期间（`lora_train` 或 `fizgig_native` `training_active=true`）不计空闲，接入控制面 L0 TFE `keep-alive` 与同机 L1/L2 守护看门狗；<br>• `lora_train` 默认跑完即毁（`save`），可设完成后保留 N 分钟（`retain`）转入 `retained_idle` 供 5 秒热切原生 Fizgig；<br>• `fizgig_native` 无训练且代理空闲超阈值自动同步毁机（叠加 20 分钟失联自保）；<br>• 运行中与空闲态均支持经「监控 → 实例中心」统一修改保留策略与延长硬时限（`extend_hard_deadline`）；<br>• **不自动触发 L3 跨机换卡**（运行中意外抢占仍按已核验 state 转 `interrupted_resumable` 由用户显式一键续训） |
 
 ### 2.3 核心系统不变量
 
@@ -495,12 +495,13 @@ AI-Studio/<owner>/
 - **轻炼丹 → 原生 Fizgig 无缝热切**：当 `lora_train` 完成后，若用户设定了完成后保留策略（`retention_mode="retain"` 且 `idle_minutes > 0`，或运行中在实例中心临时改为保留），实例不立即销毁而转入 `retained_idle`；此时用户点击「在原生 Fizgig 中打开 / 送入 Repair Studio」，控制面向同一台 VM 下发切换指令——**零重装、零重下底模、数秒内拉起 `fizgig.py --web 127.0.0.1:8081` 并复用/建立 Native SSH 隧道**；
 - **空闲原生 Fizgig → 轻炼丹热复用**：若当前存在同规格且 `training_active == false` 的 `fizgig_native` 实例，用户在轻炼丹面板发起新训练时，预检显式提供「0 等待复用当前炼丹热机」选项；确认后控制面挂起远端 8081 WebUI（释放 Repair Studio 等潜在显存占用，会话标 `suspended_for_headless`）→ 执行 Headless CLI → 训练结束后按策略销毁或恢复 `native_webui` 空闲态；
 - **不同规格/不复用**：若新任务请求的 GPU 规格或显式计算账号与当前空闲热机不一致，需先显式释放当前空闲实例再分配新机（不静默同时开两台 `POOL_TRAINING` VM）。
+- **开机初始分配接入全局抢卡（支持向上升配）**：新建独立 GPU 实例（非热复用）在开机拿到卡之前遇到上游繁忙/无卡等可重试失败时，接入既有 `allocation_retry.py` 全局自动排队抢卡（排队期间继续占用 `POOL_TRAINING` 单活跃槽位，取消时立即释放）；按全局 GPU 优先级表**仅允许向上升配**（如 T4 → L4 → A100，严禁降配至低于目标架构门槛的规格）；拿到实际 GPU 后同步持久化 `actual_spec` 与最终 `account_id`，并由 `FizgigBackend` 按**实际 GPU 规格**动态重算自适应参数（如 `precision_mode="auto"` 从 T4 `int8` 自动升为 L4/A100 原生 `bf16`、`block_swap="auto"`、预览采样与动态 CU 费率插值，同时保留 `manifest.json` 冻结的数据集与核心超参不变）。
 
 ```mermaid
 stateDiagram-v2
-    [*] --> allocate_gpu: 提交轻炼丹 (无同规格热机)
+    [*] --> allocate_gpu: 提交轻炼丹 (无同规格热机；开机失败走全局抢卡，可向上升配)
     [*] --> fetch_models: 复用同规格 retained_idle / 空闲原生热机 (挂起8081)
-    allocate_gpu --> prepare_env: 分配独立 VM 成功
+    allocate_gpu --> prepare_env: 分配独立 VM 成功 (按 actual_spec 动态重算 auto 精度/费率)
     prepare_env --> fetch_models: uv 锁定依赖安装 Fizgig
     fetch_models --> fetch_dataset: external_first + range6 补齐缺失底模到 SSD
     fetch_dataset --> cache_features: 按不可变 manifest.json 拉图并生成 dataset.toml
@@ -568,10 +569,11 @@ stateDiagram-v2
        - **运行中随时改策略**：即使发单时选了「跑完即毁」，训练中途看效果不错可随时在实例中心或炼丹状态条将其改为「完成后保留 30 分钟」；
        - **空闲态续期**：在 `retained_idle` 或 `fizgig_native` 空闲倒计时期间，随时以 `extend_mode="extend"` 追加保留分钟数；
        - **动态延长安全硬上限**：`max_runtime_minutes`（默认 `360` 分钟）作为防失控安全兜底上限而非写死配额；当长训练比预期耗时更久时，用户在实例中心续期弹窗勾选 **`extend_hard_deadline=true`** 即可动态拉长 `hard_deadline_at`（不超过 Colab 物理上限）并同步顺延 `soft_deadline_epoch = hard_deadline_epoch - lead_minutes`。
-2. **接入项目既有成熟保活体系（L0 + L1 + L2，不自动 L3）**：
+2. **接入项目既有开机全局抢卡与成熟保活体系（开机 `allocation_retry` + 运行中 L0/L1/L2，不自动 L3）**：
+   - **开机初始分配全局抢卡（仅限拿卡前，可向上升配）**：在 [allocation_retry.py](../../api/app/gpu/allocation_retry.py#L291-L420) 的 `is_retry_eligible_job()` 中将 `POOL_TRAINING` 纳入抢卡白名单（仅限新建独立 GPU 实例、且 `allocation_confirmed_ready != True`、非热复用路径）；在 `build_candidate_specs()` 中对 `POOL_TRAINING` 实行**仅向上升配**策略（`[initial_spec, *higher_specs_from_global_gpu_pool]`，过滤低于架构最低显存门槛的规格）；遵循既有账号边界——显式选号仅在该账号重试不跨号、自动选号可轮换候选账号、`fizgig_native` 叠加 `native_ssh` 账号过滤并将 `NATIVE_SSH_FORBIDDEN`/`UNSUPPORTED` 归入 `account_fatal`；每次升配成功拿到卡后写回 `actual_spec` 并由 `FizgigBackend` 按实卡重算 `auto` 精度/`block_swap`/费率（如 T4 `int8` 升配 L4 自动切原生 `bf16`）；排队抢卡期间同样占用 `POOL_TRAINING` 单活跃槽位并支持随时取消；
    - **L0（控制面活跃保活）**：为 `POOL_TRAINING` 实例（运行中或保留空闲期）开启与 `POOL_NATIVE` 同等的控制面活跃态 TFE `keep-alive` 心跳；
    - **L1 / L2（同机守护自愈）**：`train_worker.py` 内嵌同机看门狗——`fizgig_native` 模式下对 `fizgig.py --web` 异常闪退（非 OOM/非确定性参数错）与 Output Sync Sidecar 异常执行有上限的 L1/L2 同机拉起；
-   - **不做自动 L3 跨机换卡**：避免无人值守自动重开高价卡失控烧 CU；当 Colab 物理 VM 被意外抢占/回收（`runtime missing`）时，调度器检查 `latest_verified_state_epoch`——存在已核验代际状态则迁移为 `interrupted_resumable` 并推 Telegram P1 通知供一键续训（P2 即开放 Anima 基础 `--resume` 闭环），尚无已核验状态则迁移为 `failed`。
+   - **不做自动 L3 跨机换卡**：一旦开机就绪进入训练/交互阶段，仍严禁无人值守自动跨机换卡（防止长训失控烧 CU）；当 Colab 物理 VM 在运行中被意外抢占/回收（`runtime missing`）时，调度器检查 `latest_verified_state_epoch`——存在已核验代际状态则迁移为 `interrupted_resumable` 并推 Telegram P1 通知供一键续训（P2 即开放 Anima 基础 `--resume` 闭环），尚无已核验状态则迁移为 `failed`。
 3. **CU 账本与同 VM 热复用下的单次负载预算切段**：
    - 在 [ccu.py](../../api/app/gpu/ccu.py#L556-L570) 的 `_kind()` 中新增识别 `lora_train`、`fizgig_native`、`dataset_caption` 独立会话类别；
    - 鉴于 [ccu.py:690](../../api/app/gpu/ccu.py#L690) 按 `instance-lifetime:{instance.id}` 整台 VM 建账，在方案 C 同一 VM 热复用跑多轮训练/交互时，每轮 `train_run` 与 `fizgig_session` 启动时必须在事务内记录 **`cu_baseline_at_start`**（当前该实例累计分摊 CU）；单次任务的 **`max_cu_budget` 软预算严格按 `当前实例分摊 CU（含未结算时长 × 动态费率插值） - cu_baseline_at_start` 的本轮增量判定**，既不受同账号并发原生 ComfyUI 干扰，也不把同一 VM 上一轮训练或空闲期的消耗错算进下一轮。
@@ -629,6 +631,7 @@ stateDiagram-v2
 #### 既有模块最小侵入集成点
 - [api/app/gpu/account_lifecycle.py](../../api/app/gpu/account_lifecycle.py#L55-L108)：在 `_inventory()` 存储绑定清单中，P1 纳入未删除 `train_datasets` 计数，P2 纳入未清理 `train_runs` 与活跃 `fizgig_sessions` 计数，覆盖存储账号切换、换绑、归档、删除与断连恢复；
 - [api/app/gpu/instances.py](../../api/app/gpu/instances.py#L28-L74)、完成路径（`L1355-L1445`）& `retention()`（`L1528-L1593`）：新增 `POOL_TRAINING = "training"`，强制单用户单活跃槽位与 `active_mode` 进程互斥；完成路径对 `POOL_TRAINING` 强制以 `instance.data` 的实时保留策略为唯一权威源（不让旧 `job.policy` 覆盖运行中续期修改）；扩展 `retention()` 支持完成后保留、空闲续期与 `extend_hard_deadline`；
+- [api/app/gpu/allocation_retry.py](../../api/app/gpu/allocation_retry.py#L291-L420)：扩展 `is_retry_eligible_job()` 纳入 `POOL_TRAINING`（仅新建独立 GPU 实例开机分配阶段，排除热复用），扩展 `build_candidate_specs()` 为 `POOL_TRAINING` 启用按全局 GPU 优先级表**仅向上升配**与架构显存门槛过滤，并对 `fizgig_native` 复用 `native_ssh` 账号过滤；升配拿卡后回写 `actual_spec` 供 `FizgigBackend` 动态重算 `auto` 精度/`block_swap`/费率；
 - [api/app/gpu/drive_usage.py](../../api/app/gpu/drive_usage.py#L30-L166) & [api/app/gpu/drive_storage_governance.py](../../api/app/gpu/drive_storage_governance.py#L1279-L1287)：新增 `train_datasets` / `train_runs` 独立存储分类，将 `datasets` 与 `training-runs` 加入 `protected_roots` 防止 `studio_other_cleanup` 误删，并在模型引用分析中纳入活跃/可续训训练底模；
 - [api/app/gpu/native_connection.py](../../api/app/gpu/native_connection.py#L20-L35)、[api/app/gpu/native_ssh.py](../../api/app/gpu/native_ssh.py#L81-L443) & [api/app/gpu/native_relay.py](../../api/app/gpu/native_relay.py#L38-L42)：通用化 `NativeSshSessionRef`（携带 `service_kind` / `remote_port`）、`session_snapshot()` 与按服务区分的 `_refresh_idle()` 探活，仅走 Native SSH（不适配 CF 隧道）；
 - [api/app/port_listeners.py](../../api/app/port_listeners.py#L52-L68) & [api/app/api_access.py](../../api/app/api_access.py#L216-L230)：`_DedicatedPortASGI` 按 `self.kind` 分发 `native` / `fizgig` 独立本地端口监听，扩展网关匹配支持 `kind="fizgig"`；
@@ -786,13 +789,13 @@ stateDiagram-v2
 
 ### 阶段 2：轻炼丹闭环（Anima + 基础续训）+ 原生 Fizgig 工作台 + 同机热复用（迁移 `0018_lora_training_runs.py`）
 - **交付范围**：
-  - `0018_lora_training_runs.py`（持久化 `drive_account_id`、`cu_baseline_at_start`、`pinned_state_folder_id`）、`account_lifecycle` 纳入训练记录、`POOL_TRAINING` 单实例槽位与方案 C 热复用、`FizgigBackend`（分步缓存与架构名映射）、`train_worker.py`（Headless CLI + Native WebUI 双模式、上传/下载凭据分离、Output Sync Sidecar、L1/L2 同机看门狗与本地旧 state 清理）；
+  - `0018_lora_training_runs.py`（持久化 `drive_account_id`、`actual_spec`、`cu_baseline_at_start`、`pinned_state_folder_id`）、`account_lifecycle` 纳入训练记录、`POOL_TRAINING` 单实例槽位与方案 C 热复用、`allocation_retry.py` 接入 `POOL_TRAINING`（开机全局抢卡 + 仅向上升配 + 拿卡后按实卡重算 `auto` 精度/费率）、`FizgigBackend`（分步缓存、架构名映射与按 `actual_spec` 渲染）、`train_worker.py`（Headless CLI + Native WebUI 双模式、上传/下载凭据分离、Output Sync Sidecar、L1/L2 同机看门狗与本地旧 state 清理）；
   - Native SSH 通用隧道改造（`native_connection.py` / `native_ssh.py` / `native_relay.py` / `port_listeners.py` / `api_access.py`，仅走 Native SSH 不适配 CF 隧道）、`fizgig_proxy.py`、`fizgig_session_service.py`；
   - 实例中心统一续期联动（`instances.py` 完成路径强制以 `instance.data` 为权威源 + `retention()` 支持 `POOL_TRAINING` 完成后保留/空闲续期/`extend_hard_deadline`）、`ccu.py` 按单次负载增量切段记账、`cu_guard.py` 温和/强制熔断、L0 TFE 保活；
   - **Anima 轻炼丹与基础 `--resume` 断点续训闭环**（事务锁定 `pinned_state_folder_id` 防清理竞态）、原生 Fizgig 控制台、在线 Loss/样图/脱敏尾部日志、两段式仅复制挑丹入库（`model_type="loras"`）与独立清理接口。
 - **验收门禁**：
   - **离线自动化测试覆盖**：
-    - **四池硬隔离与单实例槽位热复用**：确认 `training` 不可被 `reverse` 借用；同用户最多 1 个活跃 `lora_train` 且最多 1 台活跃 `POOL_TRAINING` VM；验证 `lora_train → retained_idle → fizgig_native` 热切与空闲 `fizgig_native → 挂起 8081 → lora_train` 进程互斥；
+    - **四池硬隔离、单实例槽位热复用与开机全局抢卡**：确认 `training` 不可被 `reverse` 借用；同用户最多 1 个活跃 `lora_train` 且最多 1 台活跃 `POOL_TRAINING` VM（抢卡排队态同样占槽，取消即释放）；验证 `lora_train → retained_idle → fizgig_native` 热切与空闲 `fizgig_native → 挂起 8081 → lora_train` 进程互斥；验证 `POOL_TRAINING` 开机 503/无卡进入 `allocation_retry` 仅向上升配（显式选号不跨号、自动选号轮换候选号、`fizgig_native` 过滤无 SSH 账号、热复用不进抢卡），以及 T4 升配 L4 后 `precision_mode="auto"` 自动重算为原生 `bf16` 并同步更新 `actual_spec` 与费率；
     - **生命周期、续期、保活与续训引用锁**：验证运行中在实例中心把 `save` 改为 `retain` 不会被旧 `job.policy` 覆盖、优雅窗口超时截断直达强毁绝不进 `retained_idle`、空闲态续期、`extend_hard_deadline` 顺延 `soft_deadline_epoch`、L0 保活触发、`runtime missing` 按已核验 state 迁移为 `interrupted_resumable` 或 `failed`，以及子任务排队期间 `pinned_state_folder_id` 锁定源代际防被清理；
     - **原生 Fizgig 代理与安全边界**：未登录/跨 `owner_id` 拒绝访问、一次性 handoff JTI 防重放、`fizgig.py --web` 进程环境无任何 Drive Access Token、SSH `403/404` 清晰报错且不走 CF 降级、`_refresh_idle` 不误调 ComfyUI `/queue`、`LORA_FIZGIG_NATIVE_ENABLED=0` 拒绝启动与代理、双信号空闲回收（`training_active=true` 时不误杀）；
     - **止损故障注入与单次负载 CU 预算**：Drive 持续上传失败触发优雅窗口超时强制回收、VPS 重启后停止指令幂等重投、保存上传期间触发余额底线强制熔断立即抢占回收、同一 VM 热复用第二轮训练及同账号并发原生 ComfyUI 时 `max_cu_budget` 仅按本轮增量 CU 判定；

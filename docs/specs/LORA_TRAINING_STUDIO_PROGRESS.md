@@ -29,7 +29,7 @@
 | **步骤 1.2（P1-PR2）** | 大 ZIP 分片可恢复异步导入（`chunks/<idx>.part` + `complete` 互斥 + `worker` 租约 + `watchdog` 回收）与标准同目录 ZIP + `dataset.toml` 受控导出 | `0017` | **已完成** | 通过 | 已用候选 Fizgig `f1b2db92b513114219986be078851f2d8acbd6d4` 实测验证导出包解析通过 | 2026-12-10 |
 | **步骤 1.3（P1-PR3）** | Colab 批量打标闭环（`caption_batch_worker.py`、CPU WD14 / T4 `llama-server`、`anima-dual`、借用 `native` 二选一、可重放 `acked_seq`、严格末批收口与二次乐观锁） | `0017` | **已完成** | 通过 | **通过**：`bero`（`s妈妈的ultra`）CPU WD14 30 张（150.8s）& T4 Qwen3-VL 20 张（412.5s）增量落库并自动释放 VM | 2026-12-10 |
 | **阶段 2 前置 PoC 门禁** | 真实 Colab `T4`/`L4` 双形态实测：锁定 40 位 `LORA_FIZGIG_COMMIT`、`uv` 依赖、Anima CLI 闭环、Native WebUI `8081` 鉴权协议、`prefs.json` 注入、热切显存释放 | — | **已完成** | 不适用 | **通过**：`bero`（`s妈妈的ultra` + `T4`/`L4`）7 项实测全通并释放全部 PoC 实例 | 2026-12-10 |
-| **步骤 2.1（P2-A）** | `0018` 迁移、`POOL_TRAINING` 单实例槽位与进程互斥、实例中心统一续期权威源反转、单次负载 CU 增量切段、`cu_guard` 温和/强制熔断、L0 保活、P1 通知 | `0018` | 待开始 | 待验证 | 待随 2.3 联调 | — |
+| **步骤 2.1（P2-A）** | `0018` 迁移、`POOL_TRAINING` 单实例槽位与进程互斥、开机接入全局抢卡（`allocation_retry` 仅向上升配）、实例中心统一续期权威源反转、单次负载 CU 增量切段、`cu_guard` 温和/强制熔断、L0 保活、P1 通知 | `0018` | 待开始 | 待验证 | 待随 2.3 联调 | — |
 | **步骤 2.2（P2-B）** | `FizgigBackend`、`train_worker.py`（双模式 + 双通道凭据分离 + Output Sync Sidecar + L1/L2 守护）、Native SSH 通用隧道改造、`fizgig_proxy.py`、两段式仅复制入库与独立清理 | `0018` | 待开始 | 待验证 | 待随 2.3 联调 | — |
 | **步骤 2.3（P2-C）** | 前端炼丹状态条、轻炼丹三层表单与运行/挑丹详情、原生 Fizgig 控制台、实例中心/顶栏/创作页联动、离线 Mock 故障注入全量回归 | `0018` | 待开始 | 待验证 | **强验收**：`bero`（`s妈妈的ultra` + `T4`/`L4`）路径 A/B | — |
 | **阶段 3（P3）** | Krea-2 RAW & MOSS-Image Base 4 套配方、原生一键底模预设、跨架构续训与 Repair Studio 闭环打磨、文档更新与全仓回归 | `0018` | 待开始 | 待验证 | **强验收**：`bero`（`s妈妈的ultra` + `L4`） | — |
@@ -155,15 +155,16 @@
 
 ### 阶段 2：轻炼丹闭环（Anima + 续训）+ 原生 Fizgig 工作台 + 同机热复用（`0018_lora_training_runs.py`）— ⬜ 待开始
 
-#### 步骤 2.1：数据库 `0018`、四池单实例热复用底座、CU 切段与止损/续期
-- [ ] `migrations/versions/0018_lora_training_runs.py`（`train_runs`、`train_checkpoints`、`fizgig_sessions`，含 `drive_account_id`、`cu_baseline_at_start`、`pinned_state_folder_id` 与局部唯一索引）
+#### 步骤 2.1：数据库 `0018`、四池单实例热复用底座、开机全局抢卡、CU 切段与止损/续期
+- [ ] `migrations/versions/0018_lora_training_runs.py`（`train_runs`、`train_checkpoints`、`fizgig_sessions`，含 `drive_account_id`、`actual_spec`、`cu_baseline_at_start`、`pinned_state_folder_id` 与局部唯一索引）
 - [ ] `account_lifecycle.py` 纳入未清理 `train_runs` 与活跃 `fizgig_sessions`；`drive_storage_governance.py` 模型引用分析纳入活跃/可续训训练底模
-- [ ] `instances.py` 新增 `POOL_TRAINING`，单用户单活跃槽位与 `active_mode` 进程互斥；完成路径以 `instance.data` 为权威源（不被旧 `job.policy` 覆盖）；`retention()` 支持完成后保留、空闲续期与 `extend_hard_deadline`
+- [ ] `instances.py` 新增 `POOL_TRAINING`，单用户单活跃槽位（含抢卡排队期占槽）与 `active_mode` 进程互斥；完成路径以 `instance.data` 为权威源（不被旧 `job.policy` 覆盖）；`retention()` 支持完成后保留、空闲续期与 `extend_hard_deadline`
+- [ ] `allocation_retry.py` 接入 `POOL_TRAINING`（方案 B）：仅对新建独立 GPU 实例的开机初始分配生效（排除热复用、运行中仍不做 L3 跨机换卡）；按全局 GPU 优先级表**仅向上升配**并过滤架构最低显存门槛（显式选号仅在该账号重试、自动选号可轮换、`fizgig_native` 复用 `native_ssh` 账号过滤）；升配拿卡后回写 `actual_spec` 与最终 `account_id`
 - [ ] `ccu.py` 识别 `lora_train` / `fizgig_native` / `dataset_caption` 并按 `cu_baseline_at_start` 单次负载增量切段；`cu_guard.py` 温和熔断（`save_and_stop`）与余额底线 P0 强停；L0 TFE 保活；Telegram P1 通知
 
 #### 步骤 2.2：Fizgig 双形态引擎、Native SSH 通用反代与产物入库闭环
 - [ ] `train_recipes.py`（底模目录 `external_first` + Anima 配方 + 动态费率 CU 预估）
-- [ ] `train_fizgig_backend.py`（`FizgigBackend`、`dataset.toml`/`prefs.json` 合成、Headless CLI 参数数组渲染 `shell=False`、能力矩阵二次强校验）
+- [ ] `train_fizgig_backend.py`（`FizgigBackend`、`dataset.toml`/`prefs.json` 合成、按 `actual_spec` 动态重算 `auto` 精度/`block_swap`——如 T4 强制 `int8`、升配 L4/A100 切原生 `bf16`、Headless CLI 参数数组渲染 `shell=False`、能力矩阵二次强校验）
 - [ ] `train_worker.py`（`uv` 锁定安装、SSD 动态余量预检 ≥10 GiB、底模增量预热、Headless CLI / Native WebUI 双模式、启动 WebUI 前清空任何 Drive Access Token、Output Sync Sidecar Resumable Upload 续传、L1/L2 同机看门狗、本地旧 `state/` 清理）
 - [ ] Native SSH 通用隧道改造（仅 Native SSH，无 CF 降级）：`native_connection.py`、`native_ssh.py`（`_refresh_idle()` 按 `service_kind` 分发不误调 `/queue`）、`native_relay.py`、`port_listeners.py`、`api_access.py`
 - [ ] `fizgig_proxy.py` 与 `fizgig_session_service.py`（鉴权、owner 校验、handoff JTI 防重放、按 PoC 方案免密注入、30s 节流刷新 `last_proxy_activity_at`）
@@ -172,7 +173,7 @@
 
 #### 步骤 2.3：前端炼丹面板与原生 Fizgig 控制台 + 全量验证
 - [ ] 前端：顶部常驻「炼丹算力状态条」、轻炼丹三层表单与运行/挑丹详情页（`StageTimelineBar`、`RuntimeTelemetryCard`、SVG Loss 曲线、脱敏日志、Checkpoint × Prompt 矩阵、`GalleryViewer` 灯箱）、原生 Fizgig 控制台（含 5 秒热切与送入 Repair Studio）、`InstanceCenter` / `GpuStatusPopover` / `NativeCreatePage` 联动
-- [ ] 离线 Mock 仿真钩子与 6 大类故障注入自动化回归（四池隔离与热复用、续期权威源反转与引用锁、反代安全与无 Token 边界、止损超时与增量 CU 预算、凭据过期重建 Session URL、两段式入库与清理 `409`）
+- [ ] 离线 Mock 仿真钩子与 6 大类故障注入自动化回归（四池隔离/热复用/开机全局抢卡仅向上升配与升配后 `auto` 精度重算、续期权威源反转与引用锁、反代安全与无 Token 边界、止损超时与增量 CU 预算、凭据过期重建 Session URL、两段式入库与清理 `409`）
 - [ ] **`bero` 真机端到端验收**（账号优先 `s妈妈的ultra`，规格 `T4`/`L4`）：
   - [ ] **路径 A（轻炼丹 + 热切）**：Anima Headless 外链直拉底模 + 完成后保留 15 分钟 → 在线看 Loss/样图/日志 → 完成后 5 秒热切原生 Fizgig 看 Heatmaps 并在 Repair Studio 调块保存 → Sidecar 自动同步回 Drive → 一键入库模型库并在原生 ComfyUI 出图生效
   - [ ] **路径 B（续期、早停与续训）**：运行中在实例中心延长硬时限 → 主动保存早停 → 从 `latest_verified_state` 一键 `--resume` 续训 → 空闲超时或手动关闭自动释放 VM
