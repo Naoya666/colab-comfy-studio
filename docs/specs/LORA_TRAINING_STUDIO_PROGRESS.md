@@ -28,7 +28,7 @@
 | **步骤 1.1（P1-PR1）** | `0017` 迁移、数据集基础 CRUD/多图上传/作品库同跨号导入、标签乐观锁与批处理、`0016` 存储治理与账号生命周期保护、前端默认隐藏开关与数据集工作台 | `0017` | **已完成** | 通过 | 待随 P1 联调 | 2026-12-10 |
 | **步骤 1.2（P1-PR2）** | 大 ZIP 分片可恢复异步导入（`chunks/<idx>.part` + `complete` 互斥 + `worker` 租约 + `watchdog` 回收）与标准同目录 ZIP + `dataset.toml` 受控导出 | `0017` | **已完成** | 通过 | 已用候选 Fizgig `f1b2db92b513114219986be078851f2d8acbd6d4` 实测验证导出包解析通过 | 2026-12-10 |
 | **步骤 1.3（P1-PR3）** | Colab 批量打标闭环（`caption_batch_worker.py`、CPU WD14 / T4 `llama-server`、`anima-dual`、借用 `native` 二选一、可重放 `acked_seq`、严格末批收口与二次乐观锁） | `0017` | **已完成** | 通过 | **通过**：`bero`（`s妈妈的ultra`）CPU WD14 30 张（150.8s）& T4 Qwen3-VL 20 张（412.5s）增量落库并自动释放 VM | 2026-12-10 |
-| **阶段 2 前置 PoC 门禁** | 真实 Colab `T4`/`L4` 双形态实测：锁定 40 位 `LORA_FIZGIG_COMMIT`、`uv` 依赖、Anima CLI 闭环、Native WebUI `8081` 鉴权协议、`prefs.json` 注入、热切显存释放 | — | 待开始 | 不适用 | **强门禁**：`bero`（`s妈妈的ultra` + `T4`/`L4`） | — |
+| **阶段 2 前置 PoC 门禁** | 真实 Colab `T4`/`L4` 双形态实测：锁定 40 位 `LORA_FIZGIG_COMMIT`、`uv` 依赖、Anima CLI 闭环、Native WebUI `8081` 鉴权协议、`prefs.json` 注入、热切显存释放 | — | **已完成** | 不适用 | **通过**：`bero`（`s妈妈的ultra` + `T4`/`L4`）7 项实测全通并释放全部 PoC 实例 | 2026-12-10 |
 | **步骤 2.1（P2-A）** | `0018` 迁移、`POOL_TRAINING` 单实例槽位与进程互斥、实例中心统一续期权威源反转、单次负载 CU 增量切段、`cu_guard` 温和/强制熔断、L0 保活、P1 通知 | `0018` | 待开始 | 待验证 | 待随 2.3 联调 | — |
 | **步骤 2.2（P2-B）** | `FizgigBackend`、`train_worker.py`（双模式 + 双通道凭据分离 + Output Sync Sidecar + L1/L2 守护）、Native SSH 通用隧道改造、`fizgig_proxy.py`、两段式仅复制入库与独立清理 | `0018` | 待开始 | 待验证 | 待随 2.3 联调 | — |
 | **步骤 2.3（P2-C）** | 前端炼丹状态条、轻炼丹三层表单与运行/挑丹详情、原生 Fizgig 控制台、实例中心/顶栏/创作页联动、离线 Mock 故障注入全量回归 | `0018` | 待开始 | 待验证 | **强验收**：`bero`（`s妈妈的ultra` + `T4`/`L4`）路径 A/B | — |
@@ -127,29 +127,29 @@
 
 ---
 
-### 阶段 2 前置门禁：Fizgig 双形态 Colab 实测 PoC — ⬜ 待开始（阶段 2 编码前强门禁）
+### 阶段 2 前置门禁：Fizgig 双形态 Colab 实测 PoC — ✅ 已完成（阶段 2 编码准入放行）
 
-> **执行环境**：`ssh bero` 登录 `bero` 服务器，优先使用 **`s妈妈的ultra`**，在 **`T4` 与 `L4`** 实例上完成以下 7 项实测并回填冻结定案表。
+> **执行环境**：`ssh bero` 登录 `bero` 服务器（隔离 DB 快照 `/tmp/poc_studio.db`，零影响线上 `/data/studio.db`），显式选用 **`s妈妈的ultra`**，先后在真实 Colab **`T4`（15 GiB, Driver `580.82.07`, Python `3.13.18`）** 与 **`L4`（24 GiB, Driver `580.82.07`, Python `3.13.18`）** 上完成全部 7 项实测并确认两台 PoC 实例均已释放、临时文件已清空。
 
-#### 7 项实测验收清单
-- [ ] **PoC-1**：确定 `shootthesound/Fizgig` 40 位 commit SHA 与精简 `uv` 依赖锁（验证裁剪 `pywebview`/GTK），记录全新 Colab 冷启动安装耗时
-- [ ] **PoC-2**：Headless CLI 跑通 Anima 分步预缓存（`cache_latents` + `cache_text`）与 `train --family anima` 短训（有限 Loss 收敛、定时验证样图、`.safetensors` 落盘），并在原生 ComfyUI `anima-base-t2i` 工作流肉眼确认 LoRA 生效
-- [ ] **PoC-3**：实测写入 `.pause_requested` 后到当前 epoch 结束写盘退出耗时（据此冻结配方单 epoch 步数上限 ≤ `360s` 窗口），并实测 `--resume <state_dir>` 续训的 epoch/step 续接准确性
-- [ ] **PoC-4**：实测 `fizgig.py --web --host 127.0.0.1 --port 8081` 经 Native SSH 转发与独立 Host/端口反代打开，**明确精确鉴权协议（HTTP Basic / Header Token / 表单 Cookie）并定案 `fizgig_proxy` 免密注入方案**，确认静态资源、实时日志流、Heatmaps 与 Repair Studio 正常
-- [ ] **PoC-5**：验证预写入 `prefs.json` 指向本地 SSD 预热单文件 `.safetensors` 后，原生 Fizgig 启动即识别底模就绪，无需重复从 HF 下载
-- [ ] **PoC-6**：实测同机双形态热切（Headless 完原地拉起 8081；空闲 8081 挂起释显存 → 跑 Headless → 恢复 8081）的显存释放干净度与 `prefs.json` 重载
-- [ ] **PoC-7**：实测 Anima 在 `T4`（16GB）与 `L4`（24GB）上 `auto`/显式精度下的训练与采样显存峰值
+#### 7 项实测验收清单（全部已通过）
+- [x] **PoC-1**：锁定 `shootthesound/Fizgig` 40 位 commit SHA `f5fec2bbfdb226c921944696fe3f3b6a05468a1c`（`v9.9.5`）与精简 `uv` 依赖（裁剪 `pywebview`/`triton-windows`/`soundfile`/`imageio-ffmpeg`/`ai-edge-litert`/`insightface`/`onnxruntime`/`timm` 8 项，`hqq` 必须 `DISABLE_CUDA=1`）；实测发现 T4 12 GiB 无 Swap 容器默认高并发解压 CUDA 13.4 wheel 会触发容器 OOM，加入 `UV_CONCURRENT_DOWNLOADS=2 UV_CONCURRENT_INSTALLS=1 UV_NO_CACHE=1` 后内存稳定 ~1.1 GiB，冷装总耗时 **L4 `52.9s` / T4 `~85s`**，`torch==2.15.0+cu134` 与 `bitsandbytes==0.50.2` 在 Colab Driver `580.82.07` 上 CUDA 实测通过（同时发现不可在 repo 根目录直接执行 `python -c`，需非 repo `cwd` 防 `fizgig.py` 遮蔽 `fizgig` 包）
+- [x] **PoC-2**：Headless CLI 跑通 Anima 分步预缓存（`src/fizgig/families/cache.py --family anima --stage latents` 与 `--stage text`）与 `src/fizgig/families/train.py --family anima` 短训（L4 12 epochs / 96 步 Loss 从 `0.0061` 有限收敛至 `0.0024–0.0046`，定时生成 `1024×1024` 样图与 Training Maps，`.safetensors` 落盘）；在真实原生 ComfyUI `anima-base-t2i` 工作流中以同 Prompt/同 Seed（`42`）对比 Base 与挂载 `LoraLoaderModelOnly(poc_l4_anima.safetensors, strength_model=1.0)` 出图，像素均值差 `mean_abs_diff=15.15`，肉眼确认画面明显受红金网格圆环 LoRA 风格驱动且零报错
+- [x] **PoC-3**：在 T4（`768×768`，4 steps/epoch）epoch 2 起始写入 `.pause_requested`，实测走完 epoch 2 并在边界写出完整 `poc_pause-000002-state`（`133 MiB`：`lora.safetensors` 88M + `optimizer.pt` 46M + `rng.pt` + `training_state.json`）后以 `rc=0` 退出总耗时 **`61.2s`**（存盘与退出开销仅 **`~2.4s`**）；随后 `--resume poc_pause-000002-state --max_train_epochs 4` 精确从 `epoch 3 / step 9` 续训至 `epoch 4 / step 16`（无重复 epoch，完整产出 `000003`/`000004` 与终版权重，`rc=0`）
+- [x] **PoC-4**：实测 `FIZGIG_PASSWORD=<rand> python fizgig.py --web --host 127.0.0.1 --port 8081` 经真实 Colab Native SSH（主机公钥锁定 `asyncssh`）+ Starlette 反代打开；**实测锁死精确鉴权协议（无 WebSocket，纯 HTTP + SSE + Byte-Range；页内 `X-Fizgig-Token` 防 CSRF + `Cookie: fizgig_session=HMAC-SHA256(prefs.web_session_key, FIZGIG_PASSWORD)`）并定案 `fizgig_proxy` 免密注入方案**；验证无 Token 返回 `403`、无 Cookie 返回 `401`、错密返回 `401` 并限流 `429`、代理注入 Cookie 后 `/` `/app.js` `/style.css`、`/api/schema`（`logged_in=true`）、SSE `/api/log`（`text/event-stream`）、Heatmaps（`/api/runs/train_maps`）及 Repair Studio（`/api/studio/load` 8s 就绪、`/api/studio/render` 产出 `baseline_2.png`/`tweaked_2.png`、`/api/studio/save` 导出有效 840-tensor `.safetensors`）全通
+- [x] **PoC-5**：预写入 `user_data/prefs.json`（`anima_dit`/`anima_vae`/`anima_text_encoder`/`lora_output_dir`/`cache_dir`/`web_port`/`web_session_key`/`update_check="0"`）指向 `/content/ai-studio/fizgig/models/*.safetensors` 后，`/api/prefs` 与 Repair Studio 启动即识别单文件底模就绪（8s 直接本地加载 INT8 + Qwen-Image VAE，零 HF 重复下载）
+- [x] **PoC-6**：实测同机双形态热切（Headless 完原地拉起 8081 仅 ~1s；空闲 WebUI + Repair Studio 驻留显存 `2509 MiB` → `SIGTERM` 挂起 `fizgig.py --web` 耗时 `1.03s` 且 `studio_worker.py` 无残留，显存回落至 `133 MiB → 0 MiB` → 原地跑完 Headless CLI 显存归 `0 MiB` → 更新 `prefs.json` 热重启 8081 耗时 **`2.27s`** 且 `/api/prefs` 立即生效重载）
+- [x] **PoC-7**：实测 Anima 在 `T4`（15 GiB）与 `L4`（24 GiB）上 `auto`/`bf16`/`int8`/`nf4` 全部精度档位下的训练与 `1024×1024` 采样显存峰值及步速，发现 T4 `auto` 误选软件模拟 `bf16`（27.5 s/step）而 `int8` 利用硬件 Tensor Core 快 1.53× 且省 1.9 GiB，据此完成双卡精度定案
 
-#### PoC 冻结定案表（实测后回填）
+#### PoC 冻结定案表（2026-12-10 实测冻结）
 
 | 定案项 | 实测结论 / 冻结值 | 实测日期与实例 |
 | :--- | :--- | :--- |
-| `LORA_FIZGIG_COMMIT`（40 位 SHA） | _待实测回填_ | — |
-| `uv` 冷启动装机耗时（裁减项） | _待实测回填_ | — |
-| `.pause_requested` 早停耗时 & 单 epoch 步数建议上限 | _待实测回填_ | — |
-| Native WebUI 精确鉴权协议 & 免密注入方案 | _待实测回填_ | — |
-| `prefs.json` 关键键名与单文件底模路径结构 | _待实测回填_ | — |
-| `T4` / `L4` 显存峰值 & Anima 稳态精度档位 | _待实测回填_ | — |
+| `LORA_FIZGIG_COMMIT`（40 位 SHA） | **`f5fec2bbfdb226c921944696fe3f3b6a05468a1c`**（`shootthesound/Fizgig` `v9.9.5`） | 2026-12-10 (`T4` + `L4`) |
+| `uv` 冷启动装机耗时（裁减项） | **L4 `52.9s`**（clone 7.2s + venv 0.2s + torch 38.3s + rest 7.1s）/ **T4 `~85s`**；裁剪 8 项桌面/冗余包（`pywebview`、`triton-windows`、`soundfile`、`imageio-ffmpeg`、`ai-edge-litert`、`insightface`、`onnxruntime`、`timm`）；**必选环境变量**：`DISABLE_CUDA=1`（`hqq`）+ `UV_CONCURRENT_DOWNLOADS=2 UV_CONCURRENT_INSTALLS=1 UV_NO_CACHE=1`（防 T4 12 GiB 容器 OOM）；Headless CLI 必须使用非 repo 根目录作 `cwd`（防 `fizgig.py` 遮蔽包名） | 2026-12-10 (`T4` + `L4`, Driver `580.82.07`, Py `3.13.18`) |
+| `.pause_requested` 早停耗时 & 单 epoch 步数建议上限 | 写入 `.pause_requested` 至当前 epoch 边界存盘退出额外开销仅 **`~2.4s`**（`state/` 目录约 `133 MiB`，4 步 768px 总计 `61.2s`）；`--resume <state_dir>` epoch/step 续接 100% 准确。<br>**单 epoch 步数上限（确保 ≤ `240s` 落入 `360s` 优雅窗口）**：**L4**（`1024px bf16` `2.05 s/step`）建议 **≤ `100` 步/epoch**；**T4**（`1024px int8` `18.0 s/step` / `768px int8` `8.5 s/step`）建议 **`1024px` ≤ `12` 步 / `768px` ≤ `24` 步** | 2026-12-10 (`T4` + `L4`) |
+| Native WebUI 精确鉴权协议 & 免密注入方案 | **精确协议（纯 HTTP + SSE `/api/log` + Byte-Range，无 WebSocket）**：① `GET /` 注入进程随机 `TOKEN`，`/api/*` 强校验 `X-Fizgig-Token`（或 `?t=`，缺省 `403`）；② 设 `FIZGIG_PASSWORD` 时强校验 `Cookie: fizgig_session=HMAC-SHA256(prefs.web_session_key, FIZGIG_PASSWORD)`（缺省 `401`，错密 `401` + IP 退避 `429`）。<br>**免密注入定案**：控制面每会话生成随机 `FIZGIG_PASSWORD`（≥8 位）与 `web_session_key`（≥24 位），预写 `web_session_key` 入 `user_data/prefs.json`；`fizgig_proxy` 经 Studio 登录与 `owner_id` 校验后，转发至 Native SSH 隧道时统一改写 `Host: 127.0.0.1:8081` 并注入 `Cookie: fizgig_session=<HMAC>`（剥离客户端原始 `Cookie` 与上游 `Set-Cookie`，浏览器零接触密码与上游会话）；实测全功能（含 SSE / Heatmaps / Repair Studio）直入无登录弹窗 | 2026-12-10 (`T4` 经真实 Native SSH + Starlette 反代) |
+| `prefs.json` 关键键名与单文件底模路径结构 | 路径 `<repo>/user_data/prefs.json`（支持 `FIZGIG_USER_DATA`，每次请求实时读盘；热重启 `2.27s` 重载）。<br>**单文件底模键名**：Anima = `anima_dit` / `anima_vae` / `anima_text_encoder`（可选 `anima_turbo_dit` / `anima_turbo_lora`）；Krea-2 = `krea2_raw_dit` / `krea2_vae` / `krea2_text_encoder`；MOSS-Image = `moss_image_dit` / `moss_image_vae` / `moss_image_text_encoder` / `moss_image_sft_dit`。<br>**通用控制键**：`lora_output_dir`、`cache_dir`、`web_port`（`"8081"`）、`web_session_key`、`update_check`（`"0"`） | 2026-12-10 (`T4`) |
+| `T4` / `L4` 显存峰值 & Anima 稳态精度档位 | **L4（24 GiB, Ada `sm_89`，首选推荐）**：`cache_latents` `2.05 GiB` / `cache_text` `2.48 GiB`；`1024×1024` **`bf16`（`auto`）训练峰值 `5.34 GiB`（`2.05 s/step`）、含 `1024×1024` 采样峰值 `6.72 GiB`**；`int8` `3.88 GiB`（`2.90 s/step`）；`nf4` `3.09 GiB`（`2.35 s/step`）→ **冻结档位：`auto`（原生 `bf16`）**。<br>**T4（15 GiB, Turing `sm_75`，无原生 bf16）**：`cache_latents` `6.81 GiB`（1024px）/ `4.01 GiB`（768px）、`cache_text` `2.38 GiB`；`1024×1024` `bf16`（`auto` 误选）`9.27 GiB`（`27.5 s/step`）、**`int8` `7.38 GiB`（`18.03 s/step`，快 1.53×）**、`nf4` `6.72 GiB`（`28.38 s/step`）；`768×768 int8` 仅 **`4.2 GB`（`8.48 s/step`）**，`1024×1024` 采样峰值 **`7.03 GiB`**（自动 CPU 暂存 DiT 解码）→ **冻结档位：服务端对 T4 显式强制 `int8`（覆盖 `auto`）并默认建议 `768px`** | 2026-12-10 (`T4` + `L4`) |
 
 ---
 
@@ -204,3 +204,4 @@
 | 2026-12-10 | 阶段 0 + 步骤 1.1（P1-PR1） | 本地离线测试环境 | 完成 `0017` 迁移、数据集基础层、Drive 存储治理与账号生命周期保护、前端默认隐藏开关与数据集工作台；`ruff`、620+18 后端 pytest、274 前端单测、契约检查与 Vite 构建全绿。 |
 | 2026-12-10 | 步骤 1.2（P1-PR2） | 本地离线测试环境 + 候选 Fizgig 实测 | 完成三步大 ZIP 分片可恢复异步导入（`chunks/<idx>.part`、`complete` 互斥、`worker` 租约、`watchdog` 过期与崩溃回收、防 Zip Bomb/路径穿越/符号链接）、标准同目录 ZIP + `dataset.toml` 受控导出与前端 UI；候选 `shootthesound/Fizgig @ f1b2db92b513114219986be078851f2d8acbd6d4` 实测 `ConfigSanitizer` + `retrieve_text_encoder_output_cache_batches()` 解析导出包通过；`ruff`、627 后端 pytest、276 前端单测、契约检查与 Vite 构建全绿。 |
 | 2026-12-10 | 步骤 1.3（P1-PR3） | 本地离线测试环境 + `bero` 真机 Colab（`s妈妈的ultra`） | 完成 Colab 批量打标全闭环：`caption_batch_worker.py`（CPU 常驻 WD14 / T4 常驻 `llama-server` / `anima-dual` 规范拼接）、双通道下载凭据（公网 HMAC 签名只读流式 + 内网 45m 轮询刷新短期令牌）、算力预检与原生借用互斥围栏（严禁 `POOL_TRAINING`）、可重放 `pending_results.jsonl` + `acked_seq`、严格末批收口与二次乐观锁冲突解决、前端确认弹窗/实时进度/冲突面板与 `JobsPage` 筛选联动；离线 `ruff`、637 后端 pytest、278 前端单测、契约检查与 Vite 构建全绿；`bero` 真机 `s妈妈的ultra` 实测 CPU WD14 30 张（150.8s）与 T4 Qwen3-VL 20 张（412.5s）增量落库、自动释放 VM（剩余 0 台）并清理临时数据集全部通过。 |
+| 2026-12-10 | 阶段 2 前置 PoC 门禁（Fizgig 双形态） | `bero` 真机 Colab（`s妈妈的ultra`，隔离 DB 快照，`T4` + `L4`） | 完成全部 7 项实测并回填冻结定案表：锁定 `shootthesound/Fizgig @ f5fec2bbfdb226c921944696fe3f3b6a05468a1c`（`v9.9.5`）；发现 T4 12 GiB 容器 `uv` 并发 OOM 并定案 `UV_CONCURRENT_DOWNLOADS=2 UV_CONCURRENT_INSTALLS=1 UV_NO_CACHE=1` + `DISABLE_CUDA=1`（裁剪 8 项桌面/冗余依赖后冷装 L4 `52.9s` / T4 `~85s`）；验证 Anima 分步预缓存、`1024×1024` 短训收敛（L4 `bf16` `2.05 s/step` 训练峰值 `5.34 GiB` / 采样 `6.72 GiB`；T4 发现 `auto` 误选模拟 `bf16` 27.5 s/step 而 `int8` 快 1.53× 达 `18.03 s/step` / `7.38 GiB`、`768px int8` `8.48 s/step` / `4.2 GB`）、原生 ComfyUI `anima-base-t2i` 肉眼确认 LoRA 生效（`mean_abs_diff=15.15`）、`.pause_requested` 早停（存盘退出开销 `~2.4s`，`state/` `133 MiB`）与 `--resume` 精准续训；经真实 Native SSH + Starlette 反代锁死 WebUI 鉴权协议（`X-Fizgig-Token` + `Cookie: fizgig_session=HMAC(web_session_key, FIZGIG_PASSWORD)`，纯 HTTP + SSE 无 WS）与 `fizgig_proxy` 免密注入、`prefs.json` 本地单文件免下载识别、Heatmaps 与 Repair Studio 渲染/保存；验证同机热切挂起 `1.03s` 释放显存 `2509 MiB → 0 MiB`（`studio_worker.py` 无残留）与 `2.27s` 重载 `prefs.json` 拉起 8081；两台 PoC 实例（`poc-t4-36a9a14c`、`poc-l4-009cbf6d`）与临时文件均已释放清空。 |
