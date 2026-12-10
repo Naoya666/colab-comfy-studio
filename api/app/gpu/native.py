@@ -1151,7 +1151,7 @@ def _lease_identity(lease):
 
 
 def _smart_keepalive_allowed(repo, lease, now):
-    from .instances import POOL_NATIVE, POOL_REVERSE, instance_pool_of
+    from .instances import POOL_NATIVE, POOL_REVERSE, POOL_TRAINING, instance_pool_of
 
     instance_id = lease.get("instance_id")
     instance = repo.get("instances", instance_id, lease["owner_id"]) if instance_id else None
@@ -1176,6 +1176,9 @@ def _smart_keepalive_allowed(repo, lease, now):
             return False
     elif pool == POOL_NATIVE:
         if not (instance.get("native_bootstrap_failed") is True and not instance.get("native_ready") and mode == "retain"):
+            return False
+    elif pool == POOL_TRAINING:
+        if mode not in {"smart", "retain"}:
             return False
     else:
         return False

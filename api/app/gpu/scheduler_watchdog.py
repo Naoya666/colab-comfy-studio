@@ -500,7 +500,7 @@ class SchedulerWatchdogMixin:
             )
             if lease.get('state')=='idle' and not stopping and self.clock()<min(
                     float(lease.get('idle_deadline_at') or 0),float(lease.get('deadline_epoch') or 0)):
-                from .instances import POOL_NATIVE, POOL_REVERSE, instance_pool_of
+                from .instances import POOL_NATIVE, POOL_REVERSE, POOL_TRAINING, instance_pool_of
 
                 pool = instance_pool_of(instance) if instance else None
                 standby_keepalive_eligible = bool(
@@ -511,6 +511,7 @@ class SchedulerWatchdogMixin:
                     and (
                         (pool == POOL_REVERSE and not lease.get("native_comfy") and instance.get("retention_mode") in {"smart", "retain"})
                         or (pool == POOL_NATIVE and instance.get("native_bootstrap_failed") is True and instance.get("retention_mode") == "retain")
+                        or (pool == POOL_TRAINING and instance.get("retention_mode") in {"smart", "retain"})
                     )
                 )
                 if standby_keepalive_eligible:

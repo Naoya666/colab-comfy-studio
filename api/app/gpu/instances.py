@@ -21,6 +21,7 @@ from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 
 from app.common import APIError
+from app.config import settings
 from app.db import utc_isoformat
 
 from .hashing import digest
@@ -30,6 +31,46 @@ POOL_REVERSE = "reverse"
 POOL_CPU_TRANSFER = "cpu_transfer"
 POOL_TRAINING = "training"
 VALID_POOLS = frozenset({POOL_NATIVE, POOL_REVERSE, POOL_CPU_TRANSFER, POOL_TRAINING})
+VALID_TRAINING_MODES = frozenset({"idle", "headless", "native_webui"})
+_ACTIVE_TRAINING_JOB_STATES = frozenset({
+    "queued",
+    "validating",
+    "waiting_for_capacity",
+    "allocating",
+    "preparing",
+    "loading",
+    "running",
+    "uploading",
+    "cleaning_up",
+    "cleanup_pending",
+})
+_TRAINING_NO_RETAIN_STOP_REASONS = frozenset({
+    "cu_budget_reached",
+    "cu_budget_exceeded",
+    "soft_daily_limit",
+    "hard_balance_floor",
+    "grace_timeout",
+    "grace_window_timeout",
+    "hard_deadline_reached",
+    "force_abort",
+    "runtime_missing",
+})
+_TRAINING_VOLUNTARY_EARLY_STOP_REASONS = frozenset({
+    "user_save_and_stop",
+    "stopped_early",
+})
+_COLAB_PHYSICAL_MAX_SECONDS = 24.0 * 3600.0
+
+
+def _is_fizgig_native_job(job: Mapping | None) -> bool:
+    if not isinstance(job, Mapping):
+        return False
+    snapshot = job.get("snapshot") if isinstance(job.get("snapshot"), Mapping) else {}
+    return bool(
+        job.get("job_kind") == "fizgig_native"
+        or job.get("workflow_key") == "tool/fizgig-native"
+        or snapshot.get("fizgig_native") is True
+    )
 
 
 def job_pool(job: Mapping | None) -> str:
@@ -52,6 +93,13 @@ def job_pool(job: Mapping | None) -> str:
         or job.get("model_id") == "system-model-transfer"
     ):
         return POOL_CPU_TRANSFER
+    if (
+        job.get("job_kind") in {"lora_train", "fizgig_native"}
+        or job.get("workflow_key") in {"tool/lora-train", "tool/fizgig-native"}
+        or snapshot.get("lora_train") is True
+        or snapshot.get("fizgig_native") is True
+    ):
+        return POOL_TRAINING
     if job.get("job_kind") in {"image_reverse", "dataset_caption"}:
         return POOL_REVERSE
     return POOL_NATIVE
@@ -263,6 +311,8 @@ class InstanceService:
         "native_bootstrap_failed", "native_bootstrap_error", "ephemeral_standby", "quarantine_reason",
         "model_transfer", "current_model_task_id", "current_model_filename",
         "auth_lost_at", "remote_delete_unconfirmed", "auth_loss_acknowledged_at",
+        "active_mode", "training_active", "actual_spec", "soft_deadline_epoch",
+        "fizgig_session_id", "train_run_id", "suspended_fizgig_session_id",
     }
 
     def __init__(self, repo, clock=time.time, config=None):
@@ -696,7 +746,15 @@ class InstanceService:
         ):
             return False
         is_idle = instance.state in self._IDLE_STATES and data.get("current_job_id") is None
-        if not is_idle:
+        is_training_idle_webui = (
+            allow_busy
+            and ipool == POOL_TRAINING
+            and instance.state in {"ready", "busy", "retained_idle"}
+            and data.get("active_mode") == "native_webui"
+            and data.get("training_active") is not True
+            and not _is_fizgig_native_job(job)
+        )
+        if not is_idle and not is_training_idle_webui:
             return False
 
         now = self.clock()
@@ -709,6 +767,28 @@ class InstanceService:
                 return False
             ok_lease, _ = self._lease_is_reusable_idle(session, instance, data, now)
             return ok_lease
+
+        if ipool == POOL_TRAINING:
+            if data.get("hard_deadline_at") is not None and now >= float(data["hard_deadline_at"]):
+                return False
+            mode = data.get("active_mode") or "idle"
+            if mode == "headless":
+                return False
+            if mode == "native_webui":
+                if data.get("training_active") is True or _is_fizgig_native_job(job):
+                    return False
+            else:
+                ok_lease, _ = self._lease_is_reusable_idle(session, instance, data, now)
+                if not ok_lease or (data.get("lease_id") is None and provider == "colab"):
+                    return False
+            actual = self._instance_spec(data)
+            req_spec = self._job_requested_spec(job)
+            if actual and req_spec:
+                from .specs import spec_key
+
+                if spec_key(actual) != spec_key(req_spec):
+                    return False
+            return True
 
         # Reverse pool compatibility
         ok_lease, _ = self._lease_is_reusable_idle(session, instance, data, now)
@@ -738,11 +818,26 @@ class InstanceService:
 
     def _claim_existing(self, session, instance, job, account, key, stable_id, reason):
         data = self._data(instance)
-        if data.get("current_job_id") not in {None, job.get("id")}:
+        pool = self._instance_pool(session, instance)
+        is_training_webui_hot_reuse = bool(
+            pool == POOL_TRAINING
+            and data.get("active_mode") == "native_webui"
+            and data.get("training_active") is not True
+            and not _is_fizgig_native_job(job)
+        )
+        if not is_training_webui_hot_reuse and data.get("current_job_id") not in {None, job.get("id")}:
             raise InstanceConflict("实例已被其他任务占用")
         now = self.clock()
         policy = self._job_policy(job)
-        pool = self._instance_pool(session, instance)
+        if pool == POOL_TRAINING:
+            cur_mode = data.get("active_mode") or "idle"
+            if cur_mode == "headless" and data.get("current_job_id") not in {None, job.get("id")}:
+                raise InstanceConflict("当前炼丹实例正在运行 Headless 训练，进程互斥禁止并发复用")
+            if cur_mode == "native_webui":
+                if data.get("training_active") is True:
+                    raise InstanceConflict("当前原生 Fizgig 正在执行训练任务，进程互斥禁止并发复用")
+                if _is_fizgig_native_job(job):
+                    raise InstanceConflict("当前已有活跃的原生 Fizgig 会话")
         is_native_standby_retry = bool(
             pool == POOL_NATIVE and (data.get("native_bootstrap_failed") or job.get("native_standby_retry"))
         )
@@ -751,13 +846,18 @@ class InstanceService:
         claimed_task_deadline = None
         if lease_id:
             lease = self._find(session, "leases", lease_id, instance.owner_id)
-            if lease is None or lease.state != "idle":
+            expected_lease_states = ("idle", "active") if is_training_webui_hot_reuse else ("idle",)
+            if lease is None or lease.state not in expected_lease_states:
                 raise InstanceConflict("实例租约已不可复用")
             lease_data = self._data(lease)
-            if lease_data.get("current_job_id") not in {None, job.get("id")} or lease_data.get("cleanup_claim_token"):
+            if (
+                not is_training_webui_hot_reuse
+                and lease_data.get("current_job_id") not in {None, job.get("id")}
+            ) or lease_data.get("cleanup_claim_token"):
                 raise InstanceConflict("实例租约已被占用或正在清理")
             if (
                 not lease_data.get("native_ready")
+                and not is_training_webui_hot_reuse
                 and lease_data.get("idle_deadline_at") is not None
                 and now >= float(lease_data["idle_deadline_at"])
             ):
@@ -828,7 +928,7 @@ class InstanceService:
                 .where(
                     type(lease).id == lease.id,
                     type(lease).version == expected_lease_ver,
-                    type(lease).state == "idle",
+                    type(lease).state.in_(expected_lease_states),
                 )
                 .values(**lease_values)
             )
@@ -853,6 +953,41 @@ class InstanceService:
             runtime_deleted=False,
             idle_deadline_at=None,
         )
+        if pool == POOL_TRAINING:
+            is_fizgig = _is_fizgig_native_job(job)
+            if is_training_webui_hot_reuse:
+                sess_id = data.get("fizgig_session_id")
+                data["suspended_fizgig_session_id"] = sess_id
+                if sess_id:
+                    from .train_repository import FizgigSessionRow
+
+                    srow = session.get(FizgigSessionRow, sess_id)
+                    if srow is not None and srow.owner_id == instance.owner_id:
+                        sdata = copy.deepcopy(srow.data if isinstance(srow.data, dict) else {})
+                        sdata["training_active"] = False
+                        sdata["suspended_by_job_id"] = job["id"]
+                        srow.state = "suspended_for_headless"
+                        srow.data = sdata
+                        srow.version = int(srow.version or 0) + 1
+                        srow.updated_at = self._utcnow()
+            data["active_mode"] = "native_webui" if is_fizgig else "headless"
+            data["training_active"] = not is_fizgig
+            if job.get("train_run_id"):
+                data["train_run_id"] = job["train_run_id"]
+            if job.get("fizgig_session_id"):
+                data["fizgig_session_id"] = job["fizgig_session_id"]
+            new_mode = "retain" if is_fizgig else (policy.get("lifecycle") or job.get("lifecycle") or "save")
+            data["retention_mode"] = new_mode
+            if new_mode in {"retain", "smart"}:
+                default_idle = float(settings.lora_fizgig_idle_retention_minutes) if is_fizgig else 15.0
+                req_idle = policy.get("retain_idle_minutes")
+                if req_idle is None:
+                    req_idle = job.get("retain_idle_minutes")
+                if req_idle is None:
+                    req_idle = data.get("retain_idle_minutes") or default_idle
+                data["retain_idle_minutes"] = max(1.0, float(req_idle))
+            elif new_mode == "save":
+                data["retain_idle_minutes"] = 0.0
         if is_native_standby_retry:
             new_hard = (
                 float(job["hard_deadline_at"])
@@ -884,10 +1019,16 @@ class InstanceService:
     def _create_instance(self, session, job, account, key, stable_id, reason):
         model = self._model("instances")
         now = self._utcnow()
+        clock_now = float(self.clock())
         policy = self._job_policy(job)
         pool = job_pool(job)
-        retention_mode = "save" if pool == POOL_CPU_TRANSFER else (
-            "retain" if pool == POOL_NATIVE else (job.get("lifecycle") or policy.get("lifecycle") or "save")
+        is_fizgig = pool == POOL_TRAINING and _is_fizgig_native_job(job)
+        retention_mode = (
+            "save"
+            if pool == POOL_CPU_TRANSFER
+            else "retain"
+            if (pool == POOL_NATIVE or is_fizgig)
+            else (policy.get("lifecycle") or job.get("lifecycle") or "save")
         )
         payload = {
             "account_id": self._account_id(account),
@@ -900,15 +1041,42 @@ class InstanceService:
             "runtime_spec_requested": job.get("requested_spec") or policy.get("requested_spec"),
             "retention_mode": retention_mode,
             "selection_reason": reason,
-            "allocation_requested_at": self.clock(),
+            "allocation_requested_at": clock_now,
             "generation": 0,
             "manual_stop_requested": False,
             "runtime_deleted": False,
-            "last_seen_at": self.clock(),
+            "last_seen_at": clock_now,
         }
-        if retention_mode in {"smart", "retain"} and policy.get("retain_idle_minutes") is not None:
-            payload["retain_idle_minutes"] = float(policy["retain_idle_minutes"])
-        if job.get("hard_deadline_at") is not None:
+        if retention_mode in {"smart", "retain"}:
+            req_idle = policy.get("retain_idle_minutes")
+            if req_idle is None:
+                req_idle = job.get("retain_idle_minutes")
+            if req_idle is None and is_fizgig:
+                req_idle = settings.lora_fizgig_idle_retention_minutes
+            if req_idle is not None:
+                payload["retain_idle_minutes"] = float(req_idle)
+        if pool == POOL_TRAINING:
+            payload["active_mode"] = "native_webui" if is_fizgig else "headless"
+            payload["training_active"] = not is_fizgig
+            if job.get("train_run_id"):
+                payload["train_run_id"] = job["train_run_id"]
+            if job.get("fizgig_session_id"):
+                payload["fizgig_session_id"] = job["fizgig_session_id"]
+            hard_at = (
+                float(job["hard_deadline_at"])
+                if job.get("hard_deadline_at") is not None
+                else clock_now
+                + float(
+                    job.get("max_runtime_minutes")
+                    or policy.get("max_runtime_minutes")
+                    or settings.lora_train_max_runtime_minutes
+                )
+                * 60.0
+            )
+            payload["hard_deadline_at"] = hard_at
+            lead_sec = float(settings.lora_train_graceful_stop_lead_minutes) * 60.0
+            payload["soft_deadline_epoch"] = max(clock_now, hard_at - lead_sec)
+        elif job.get("hard_deadline_at") is not None:
             payload["hard_deadline_at"] = float(job["hard_deadline_at"])
         for rec_key in (
             "recovery_group_id",
@@ -1243,6 +1411,93 @@ class InstanceService:
                 reason = "requested_account" if requested_account else ("allocation_retry" if retry_target_account else account_strategy)
                 return self._create_instance(session, job, account, key, stable_id, reason)
 
+            # 2.5) Training pool: single active slot per owner (including allocation-retry queue) + process-mutex hot reuse.
+            if pool == POOL_TRAINING:
+                training_instances = [
+                    r
+                    for r in self._rows(session, "instances", owner_id)
+                    if r.id != stable_id
+                    and r.state != "deleted"
+                    and self._instance_pool(session, r) == POOL_TRAINING
+                ]
+                active_training_jobs = [
+                    j
+                    for j in self._rows(session, "jobs", owner_id)
+                    if j.id != job.get("id")
+                    and j.state in _ACTIVE_TRAINING_JOB_STATES
+                    and job_pool(self._data(j)) == POOL_TRAINING
+                ]
+                if requested_instance:
+                    instance = session.scalar(select(model).where(model.id == requested_instance, model.owner_id == owner_id))
+                    if instance is None or self._instance_pool(session, instance) != POOL_TRAINING:
+                        raise AllocationError("指定炼丹实例不存在或不属于训练池")
+                    data = self._data(instance)
+                    if instance.state in {"unknown", "cleanup_pending", "deleted", "releasing", "quarantined", "transferring"}:
+                        raise AllocationError("指定炼丹实例当前不可用")
+                    if requested_account and data.get("account_id") != account_id:
+                        raise AllocationError("指定炼丹实例与计算账号冲突")
+                    if data.get("active_mode") == "native_webui" and data.get("training_active") is True:
+                        raise InstanceConflict("当前原生 Fizgig 正在训练中，进程互斥禁止并发热复用该实例")
+                    allow_suspended_job_id = (
+                        data.get("current_job_id")
+                        if (
+                            data.get("active_mode") == "native_webui"
+                            and data.get("training_active") is not True
+                            and not _is_fizgig_native_job(job)
+                        )
+                        else None
+                    )
+                    blocking_jobs = [j for j in active_training_jobs if j.id != allow_suspended_job_id]
+                    if blocking_jobs:
+                        raise APIError(
+                            "TRAINING_SLOT_OCCUPIED",
+                            "当前已有其他排队或运行中的炼丹任务，同用户仅允许 1 个活跃炼丹槽位",
+                            409,
+                        )
+                    account = next((a for a in accounts if self._account_id(a) == data.get("account_id")), None)
+                    if account is None:
+                        raise InstanceConflict("指定炼丹实例所属计算账号当前不可用")
+                    if not self._compatible(session, instance, job, self._account_id(account), allow_busy=bool(allow_suspended_job_id)):
+                        raise InstanceConflict("指定炼丹实例规格不兼容、正在训练或进程互斥不可复用")
+                    return self._claim_existing(session, instance, job, account, key, stable_id, "requested_instance")
+
+                if active_training_jobs:
+                    raise APIError(
+                        "TRAINING_SLOT_OCCUPIED",
+                        "当前已有排队或运行中的炼丹/原生 Fizgig 任务（含抢卡排队期），同用户仅允许 1 个活跃炼丹槽位",
+                        409,
+                    )
+                if training_instances:
+                    if reuse_action != "new" and len(training_instances) == 1:
+                        cand = training_instances[0]
+                        cdata = self._data(cand)
+                        if (
+                            cand.state in self._IDLE_STATES
+                            and (cdata.get("active_mode") or "idle") == "idle"
+                            and (not requested_account or cdata.get("account_id") == account_id)
+                        ):
+                            account = next((a for a in accounts if self._account_id(a) == cdata.get("account_id")), None)
+                            if account is not None and self._compatible(session, cand, job, self._account_id(account), allow_busy=False):
+                                return self._claim_existing(session, cand, job, account, key, stable_id, "reuse_idle")
+                    raise APIError(
+                        "TRAINING_SLOT_OCCUPIED",
+                        "当前已存在炼丹实例槽位（规格或账号不同，或实例忙/正在释放），请先显式释放当前炼丹实例后再新建",
+                        409,
+                    )
+                account = self._select_create_account(
+                    session,
+                    create_accounts or accounts,
+                    owner_id,
+                    project_id,
+                    requested_account,
+                    retry_target_account,
+                    job=job,
+                    strategy=account_strategy,
+                    provider=provider,
+                )
+                reason = "requested_account" if requested_account else ("allocation_retry" if retry_target_account else account_strategy)
+                return self._create_instance(session, job, account, key, stable_id, reason)
+
             # 3) Reverse pool: dedicated Colab image-reverse runtime (explicit reuse or idle reuse, else create).
             if reuse_action == "new":
                 account = self._select_create_account(
@@ -1347,6 +1602,120 @@ class InstanceService:
     def job_busy(self, job):
         return self._transition(job, "busy", "job started")
 
+    def training_slot_status(self, owner: str) -> dict[str, Any]:
+        """Inspect the single POOL_TRAINING slot for an owner (active instances & retry-queued jobs)."""
+        with self.store.db_lock(), self.store.Session() as session:
+            active_instances = [
+                self.public(self._dict_fast(r))
+                for r in self._rows(session, "instances", owner)
+                if r.state != "deleted" and self._instance_pool(session, r) == POOL_TRAINING
+            ]
+            active_jobs = [
+                {
+                    "id": j.id,
+                    "state": j.state,
+                    "job_kind": (j.data or {}).get("job_kind"),
+                    "instance_id": (j.data or {}).get("instance_id"),
+                    "allocation_retry_active": bool(
+                        isinstance((j.data or {}).get("allocation_retry"), Mapping)
+                        and (j.data or {})["allocation_retry"].get("active")
+                    ),
+                }
+                for j in self._rows(session, "jobs", owner)
+                if j.state in _ACTIVE_TRAINING_JOB_STATES and job_pool(self._data(j)) == POOL_TRAINING
+            ]
+            inst = active_instances[0] if active_instances else None
+            occupied = bool(active_instances or active_jobs)
+            hot_reusable_for_fizgig = bool(
+                inst
+                and not active_jobs
+                and inst.get("state") in self._IDLE_STATES
+                and (inst.get("active_mode") or "idle") == "idle"
+            )
+            hot_reusable_for_headless = bool(
+                inst
+                and (
+                    (not active_jobs and inst.get("state") in self._IDLE_STATES and (inst.get("active_mode") or "idle") == "idle")
+                    or (
+                        inst.get("active_mode") == "native_webui"
+                        and inst.get("training_active") is not True
+                        and inst.get("state") in {"ready", "busy", "retained_idle"}
+                    )
+                )
+            )
+            return {
+                "occupied": occupied,
+                "active_instance": inst,
+                "active_instance_count": len(active_instances),
+                "active_jobs": active_jobs,
+                "hot_reusable_for_fizgig": hot_reusable_for_fizgig,
+                "hot_reusable_for_headless": hot_reusable_for_headless,
+            }
+
+    def set_training_mode(
+        self,
+        owner: str,
+        instance_id: str,
+        new_mode: str,
+        *,
+        training_active: bool | None = None,
+        job_id: str | None = None,
+        fizgig_session_id: str | None = None,
+        train_run_id: str | None = None,
+        allow_suspend_idle_webui: bool = False,
+    ) -> dict[str, Any]:
+        """Atomically transition POOL_TRAINING ``active_mode`` with process-level mutex enforcement."""
+        if new_mode not in VALID_TRAINING_MODES:
+            raise AllocationError(f"无效的训练运行模式: {new_mode}")
+        with self._admission(), self._tx() as session:
+            instance = self._find(session, "instances", instance_id, owner)
+            if instance is None:
+                raise KeyError(instance_id)
+            if self._instance_pool(session, instance) != POOL_TRAINING:
+                raise AllocationError("仅 POOL_TRAINING 实例支持 active_mode 进程互斥切换")
+            if instance.state in {"deleted", "releasing", "cleanup_pending", "quarantined", "unknown"}:
+                raise InstanceConflict("实例已进入释放或不可用状态，无法切换运行模式")
+            data = self._data(instance)
+            cur_mode = data.get("active_mode") or "idle"
+            cur_training_active = bool(data.get("training_active"))
+
+            if new_mode == "headless":
+                if cur_mode == "headless" and job_id is not None and data.get("current_job_id") not in {None, job_id}:
+                    raise InstanceConflict("已有活跃 Headless 训练进程占用该实例")
+                if cur_mode == "native_webui":
+                    if cur_training_active:
+                        raise InstanceConflict("原生 Fizgig 正在训练中，禁止并发启动 Headless 训练")
+                    if not allow_suspend_idle_webui:
+                        raise InstanceConflict("需先挂起空闲原生 Fizgig WebUI 后才能启动 Headless 训练")
+                    data["suspended_fizgig_session_id"] = data.get("fizgig_session_id")
+            elif new_mode == "native_webui":
+                if cur_mode == "headless" and (cur_training_active or data.get("current_job_id") not in {None, job_id}):
+                    raise InstanceConflict("当前正在运行 Headless 训练，进程互斥禁止同时拉起原生 Fizgig WebUI")
+
+            data["active_mode"] = new_mode
+            if new_mode == "idle":
+                data["training_active"] = False
+            elif training_active is not None:
+                data["training_active"] = bool(training_active)
+            elif new_mode == "headless":
+                data["training_active"] = True
+            if fizgig_session_id is not None:
+                data["fizgig_session_id"] = fizgig_session_id
+            if train_run_id is not None:
+                data["train_run_id"] = train_run_id
+            data["last_seen_at"] = self.clock()
+            self._set(instance, data, state=instance.state, session=session)
+            self._emit(
+                session,
+                owner,
+                instance.project_id,
+                instance.id,
+                job_id or data.get("current_job_id"),
+                instance.state,
+                f"training mode switched: {cur_mode} -> {new_mode}",
+            )
+            return self.public(self._dict(instance))
+
     def complete(self, job, success=True):
         from .colab import RUNTIME_MISSING
 
@@ -1363,7 +1732,11 @@ class InstanceService:
             if pool == POOL_NATIVE and job_pool(job) != POOL_NATIVE:
                 pool = job_pool(job)
             policy = self._job_policy(job)
-            mode = policy.get("lifecycle") or job.get("lifecycle") or data.get("retention_mode") or "save"
+            if pool == POOL_TRAINING:
+                # Authoritative source inversion (Spec §6.3): instance.data is the sole source of truth for POOL_TRAINING.
+                mode = data.get("retention_mode") or policy.get("lifecycle") or job.get("lifecycle") or "save"
+            else:
+                mode = policy.get("lifecycle") or job.get("lifecycle") or data.get("retention_mode") or "save"
 
             lease_id = data.get("lease_id") or job.get("lease_id")
             lease = self._find(session, "leases", lease_id, instance.owner_id) if lease_id else None
@@ -1405,10 +1778,30 @@ class InstanceService:
                 or past_hard
             )
 
+            training_stop_reason = str(job.get("stop_reason") or data.get("stop_reason") or "").strip()
+            training_no_retain = bool(
+                pool == POOL_TRAINING
+                and (
+                    hard_terminate
+                    or data.get("cu_fuse") is not None
+                    or job.get("grace_timeout_exceeded") is True
+                    or data.get("grace_timeout_exceeded") is True
+                    or training_stop_reason in _TRAINING_NO_RETAIN_STOP_REASONS
+                )
+            )
+            training_voluntary_stop = bool(
+                pool == POOL_TRAINING
+                and not training_no_retain
+                and training_stop_reason in _TRAINING_VOLUNTARY_EARLY_STOP_REASONS
+            )
+
             if pool == POOL_CPU_TRANSFER:
                 mode = "save"
             elif pool == POOL_NATIVE or data.get("native_comfy"):
                 mode = "save" if (manual_stop or force_stopped or remote_missing or unstarted_vm or unconfirmed_allocation) else "retain"
+            elif pool == POOL_TRAINING:
+                if training_no_retain or (not success and not training_voluntary_stop):
+                    mode = "save"
             elif hard_terminate:
                 mode = "save"
 
@@ -1419,6 +1812,20 @@ class InstanceService:
                     (success or bool(data.get("native_comfy")))
                     and not (manual_stop or force_stopped or remote_missing or unstarted_vm or unconfirmed_allocation or past_hard)
                 )
+            elif pool == POOL_TRAINING:
+                raw_train_mins = data.get("retain_idle_minutes")
+                if raw_train_mins is None:
+                    raw_train_mins = policy.get("retain_idle_minutes")
+                try:
+                    train_mins_val = float(raw_train_mins) if raw_train_mins is not None else 0.0
+                except (TypeError, ValueError):
+                    train_mins_val = 0.0
+                retain = (
+                    (success or training_voluntary_stop)
+                    and not training_no_retain
+                    and mode in {"retain", "smart"}
+                    and train_mins_val > 0.0
+                )
             else:
                 retain = (not hard_terminate) and (mode in {"retain", "smart"})
 
@@ -1427,17 +1834,31 @@ class InstanceService:
                 data.pop("busy_renewal_job_id", None) == job.get("id") and job.get("id") is not None
             )
             data.update(current_job_id=None, last_seen_at=self.clock(), retention_mode=mode, instance_pool=pool)
+            if pool == POOL_TRAINING:
+                data.update(active_mode="idle", training_active=False)
             if not (pool == POOL_NATIVE or data.get("native_comfy")):
                 data.update(idle_deadline_at=None, retention_reserved=0.0)
             if retain:
-                minutes = (
-                    policy.get("retain_idle_minutes")
-                    or data.get("retain_idle_minutes")
-                    or self._cfg("default_idle_minutes", self._cfg("max_idle_minutes", 15))
-                )
-                minutes = max(1.0, float(minutes))
-                if not (pool == POOL_NATIVE or data.get("native_comfy")) and not job.get("generation_timeouts"):
-                    minutes = min(30.0, minutes)
+                if pool == POOL_TRAINING:
+                    raw_inst_mins = data.get("retain_idle_minutes")
+                    minutes = (
+                        float(raw_inst_mins)
+                        if isinstance(raw_inst_mins, (int, float)) and not isinstance(raw_inst_mins, bool) and float(raw_inst_mins) > 0
+                        else float(
+                            policy.get("retain_idle_minutes")
+                            or settings.lora_fizgig_idle_retention_minutes
+                        )
+                    )
+                    minutes = max(1.0, minutes)
+                else:
+                    minutes = (
+                        policy.get("retain_idle_minutes")
+                        or data.get("retain_idle_minutes")
+                        or self._cfg("default_idle_minutes", self._cfg("max_idle_minutes", 15))
+                    )
+                    minutes = max(1.0, float(minutes))
+                    if not (pool == POOL_NATIVE or data.get("native_comfy")) and not job.get("generation_timeouts"):
+                        minutes = min(30.0, minutes)
                 now = self.clock()
                 if (
                     job.get("recovery_source") == "auto_recovery"
@@ -1584,6 +2005,7 @@ class InstanceService:
             lease = self._find(session, "leases", data["lease_id"], owner) if data.get("lease_id") else None
             lease_data = self._data(lease) if lease is not None else {}
             is_native = pool == POOL_NATIVE or bool(data.get("native_comfy"))
+            is_training = pool == POOL_TRAINING
             if mode in {"retain", "smart"} and (
                 data.get("manual_stop_requested")
                 or data.get("native_draining")
@@ -1597,7 +2019,14 @@ class InstanceService:
                 or (lease is not None and lease.state in {"deleted", "releasing", "deleting", "quarantined"})
             ):
                 raise InstanceConflict("实例正在释放，暂不可续期")
-            if not lease_data.get("generation_timeouts") and not is_native and minutes > float(self._cfg("max_idle_minutes", 30)):
+            if is_training:
+                max_post_idle = max(
+                    float(settings.lora_train_max_post_idle_minutes),
+                    float(self._cfg("max_idle_minutes", 30)),
+                )
+                if extend_mode == "reset" and mode in {"retain", "smart"} and minutes > max_post_idle:
+                    raise AllocationError(f"炼丹完成后保留时长不能超过 {int(max_post_idle)} 分钟")
+            elif not lease_data.get("generation_timeouts") and not is_native and minutes > float(self._cfg("max_idle_minutes", 30)):
                 raise AllocationError("idle retention exceeds configured limit")
 
             def _valid_epoch(val) -> float | None:
@@ -1606,19 +2035,27 @@ class InstanceService:
                 return None
 
             hard_sources = [data.get("hard_deadline_at"), lease_data.get("hard_deadline_at")]
-            if is_native or not lease_data.get("generation_timeouts"):
+            if is_native or is_training or not lease_data.get("generation_timeouts"):
                 hard_sources.append(lease_data.get("deadline_epoch"))
             hard_candidates = [v for v in (_valid_epoch(raw) for raw in hard_sources) if v is not None]
             hard = min(hard_candidates) if hard_candidates else None
             hard_extended = False
             event_msg = "retention updated"
+            now = float(self.clock())
+            training_physical_cap: float | None = None
+            if is_training:
+                anchor = (
+                    _valid_epoch(data.get("vm_allocated_at"))
+                    or _valid_epoch(data.get("allocation_requested_at"))
+                    or now
+                )
+                training_physical_cap = anchor + _COLAB_PHYSICAL_MAX_SECONDS
 
             if mode in {"retain", "smart"}:
                 if data.get("provider") == "colab":
                     from .cu_guard import CuGuardService
                     guard = CuGuardService(self.repo, self.clock)
                     guard.filter_accounts(guard.state_in(session, owner), [data.get("account_id")])
-                now = float(self.clock())
                 current_idle: float | None = None
                 if extend_mode == "extend":
                     if is_native and lease is not None:
@@ -1652,10 +2089,24 @@ class InstanceService:
                     raw_deadline = now + minutes * 60.0
 
                 if hard is not None:
-                    if extend_hard and raw_deadline > hard:
-                        hard = raw_deadline
-                        hard_extended = True
-                        deadline = raw_deadline
+                    if extend_hard and is_training and instance.state == "busy" and extend_mode == "extend":
+                        cand_hard = max(hard, now) + minutes * 60.0
+                        if training_physical_cap is not None:
+                            cand_hard = min(cand_hard, training_physical_cap)
+                        if cand_hard > hard:
+                            hard = cand_hard
+                            hard_extended = True
+                        deadline = min(raw_deadline, hard)
+                    elif extend_hard and raw_deadline > hard:
+                        cand_hard = (
+                            min(raw_deadline, training_physical_cap)
+                            if training_physical_cap is not None
+                            else raw_deadline
+                        )
+                        if cand_hard > hard:
+                            hard = cand_hard
+                            hard_extended = True
+                        deadline = min(raw_deadline, hard)
                     else:
                         deadline = min(raw_deadline, hard)
                 else:
@@ -1669,8 +2120,13 @@ class InstanceService:
                 data["retention_mode"] = mode
                 if instance.state == "busy" and data.get("current_job_id"):
                     data["busy_renewal_job_id"] = data.get("current_job_id")
+                soft_deadline: float | None = None
                 if hard_extended:
                     data["hard_deadline_at"] = hard
+                    if is_training:
+                        lead_sec = float(settings.lora_train_graceful_stop_lead_minutes) * 60.0
+                        soft_deadline = max(now, hard - lead_sec)
+                        data["soft_deadline_epoch"] = soft_deadline
                 state = (
                     instance.state
                     if (
@@ -1701,10 +2157,14 @@ class InstanceService:
                         if hard_extended:
                             lease_data["hard_deadline_at"] = hard
                             lease_data["deadline_epoch"] = max(float(lease_data.get("deadline_epoch") or 0), hard)
+                            if soft_deadline is not None:
+                                lease_data["soft_deadline_epoch"] = soft_deadline
                         self._set(lease, lease_data, session=session)
                     elif hard_extended and lease.state not in {"deleted", "releasing", "deleting"}:
                         lease_data["hard_deadline_at"] = hard
                         lease_data["deadline_epoch"] = max(float(lease_data.get("deadline_epoch") or 0), hard)
+                        if soft_deadline is not None:
+                            lease_data["soft_deadline_epoch"] = soft_deadline
                         self._set(lease, lease_data, session=session)
 
                 if hard_extended:
@@ -1728,8 +2188,22 @@ class InstanceService:
                             if prev is not None and hard > prev:
                                 jdata[field] = hard
                                 changed = True
+                        if soft_deadline is not None:
+                            jdata["soft_deadline_epoch"] = soft_deadline
+                            changed = True
                         if changed:
                             self._set(jrow, jdata, session=session)
+                    if is_training and soft_deadline is not None:
+                        from .train_repository import sync_training_deadlines_in_tx
+
+                        sync_training_deadlines_in_tx(
+                            session,
+                            owner,
+                            hard_deadline_at=hard,
+                            soft_deadline_epoch=soft_deadline,
+                            instance_id=id,
+                            job_ids=linked_job_ids,
+                        )
 
                 if extend_mode == "extend":
                     mins_label = int(minutes) if float(minutes).is_integer() else round(minutes, 1)
@@ -1740,6 +2214,48 @@ class InstanceService:
                     )
             else:
                 data.update(retention_mode="save", idle_deadline_at=None, retention_reserved=0.0)
+                if is_training:
+                    data["retain_idle_minutes"] = 0.0
+                    if extend_hard and instance.state == "busy" and hard is not None and minutes > 0:
+                        cand_hard = max(hard, now) + minutes * 60.0
+                        if training_physical_cap is not None:
+                            cand_hard = min(cand_hard, training_physical_cap)
+                        if cand_hard > hard:
+                            hard = cand_hard
+                            hard_extended = True
+                            lead_sec = float(settings.lora_train_graceful_stop_lead_minutes) * 60.0
+                            soft_deadline = max(now, hard - lead_sec)
+                            data["hard_deadline_at"] = hard
+                            data["soft_deadline_epoch"] = soft_deadline
+                            if lease is not None and lease.state not in {"deleted", "releasing", "deleting"}:
+                                lease_data["hard_deadline_at"] = hard
+                                lease_data["deadline_epoch"] = max(float(lease_data.get("deadline_epoch") or 0), hard)
+                                lease_data["soft_deadline_epoch"] = soft_deadline
+                                self._set(lease, lease_data, session=session)
+                            linked_job_ids = {
+                                jid
+                                for jid in (lease_data.get("owner_job_id"), data.get("current_job_id"))
+                                if isinstance(jid, str) and jid
+                            }
+                            for jid in linked_job_ids:
+                                jrow = self._find(session, "jobs", jid, owner)
+                                if jrow is not None:
+                                    jdata = self._data(jrow)
+                                    jdata["hard_deadline_at"] = hard
+                                    jdata["deadline_epoch"] = max(float(jdata.get("deadline_epoch") or 0), hard)
+                                    jdata["soft_deadline_epoch"] = soft_deadline
+                                    self._set(jrow, jdata, session=session)
+                            from .train_repository import sync_training_deadlines_in_tx
+
+                            sync_training_deadlines_in_tx(
+                                session,
+                                owner,
+                                hard_deadline_at=hard,
+                                soft_deadline_epoch=soft_deadline,
+                                instance_id=id,
+                                job_ids=linked_job_ids,
+                            )
+                            event_msg = "已顺延安全硬时限上限"
                 if pool == POOL_NATIVE and data.get("current_job_id") is None:
                     data.update(manual_stop_requested=True, native_draining=True)
                     if lease is not None and lease.state != "deleted":
@@ -2285,6 +2801,18 @@ class InstanceService:
         self._emit(session, owner, instance.project_id, instance.id, job_id, "deleted",
                    RUNTIME_MISSING_MESSAGE, reason=RUNTIME_MISSING, source="colab_inspect",
                    checked_at=checked_at, lease_id=lease.id)
+        if pool == POOL_TRAINING:
+            from .train_repository import handle_training_runtime_missing_in_tx
+
+            handle_training_runtime_missing_in_tx(
+                session,
+                owner,
+                instance_id=instance.id,
+                job_id=job_id,
+                checked_at=checked_at,
+                error_code=RUNTIME_MISSING,
+                error_message=RUNTIME_MISSING_MESSAGE,
+            )
         return ccu.close_instance_session(self.repo, owner, instance.id, checked_at, RUNTIME_MISSING, session=session)
 
     # ---- accounting, events and safe reads ----------------------------------------

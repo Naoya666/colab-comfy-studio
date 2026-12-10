@@ -1467,6 +1467,15 @@ class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin, SchedulerRevers
                                 },
                                 job["owner_id"],
                             )
+            else:
+                from .instances import POOL_TRAINING, job_pool
+
+                if job_pool(job) == POOL_TRAINING:
+                    from . import allocation_retry
+
+                    allocation_retry.sync_training_allocation_result(
+                        self.store, job, actual_spec=reported or job.get("requested_spec")
+                    )
             if job.get("recovery_plan_id") and job.get("instance_id"):
                 from . import recovery
 

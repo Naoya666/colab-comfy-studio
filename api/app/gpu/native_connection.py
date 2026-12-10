@@ -11,9 +11,17 @@ START_TIMEOUT = 60
 
 def resolve_lease_connection_mode(record: Mapping | None) -> str:
     record = record or {}
+    snapshot = record.get("snapshot") if isinstance(record.get("snapshot"), Mapping) else {}
+    if (
+        record.get("job_kind") == "fizgig_native"
+        or record.get("workflow_key") == "tool/fizgig-native"
+        or record.get("fizgig_native") is True
+        or snapshot.get("fizgig_native") is True
+    ):
+        return SSH
     mode = (record.get("native_connection_mode")
             or (record.get("execution_policy") or {}).get("native_connection_mode")
-            or (record.get("snapshot") or {}).get("native_connection_mode"))
+            or snapshot.get("native_connection_mode"))
     return mode if mode in MODES else CLOUDFLARE
 
 

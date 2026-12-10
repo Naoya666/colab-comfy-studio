@@ -89,8 +89,19 @@ class Settings(BaseSettings):
     llm_allowed_private_hosts: str = ""
     llm_http_proxy: str = ""
     llm_trust_env_proxy: bool = False
-    # LoRA Training Studio (Stage 1+ dataset & training operational guardrails)
+    # LoRA Training Studio (Stage 1+ dataset & Stage 2+ training operational guardrails)
     lora_training_enabled: bool = True
+    lora_fizgig_native_enabled: bool = True
+    lora_fizgig_commit: str = "f5fec2bbfdb226c921944696fe3f3b6a05468a1c"
+    lora_fizgig_public_url: str = ""
+    lora_fizgig_listen_port: int = Field(default=0, ge=0, le=65535)
+    lora_fizgig_idle_retention_minutes: int = Field(default=15, ge=5, le=60)
+    lora_train_max_post_idle_minutes: int = Field(default=60, ge=1, le=240)
+    lora_train_max_runtime_minutes: int = Field(default=360, ge=30, le=720)
+    lora_train_graceful_stop_lead_minutes: int = Field(default=10, ge=1, le=60)
+    lora_train_graceful_upload_timeout_seconds: int = Field(default=360, ge=30, le=1800)
+    lora_fizgig_max_sync_file_mb: int = Field(default=4096, ge=64, le=32768)
+    lora_train_env_cache_enabled: bool = False
     lora_dataset_max_images: int = Field(default=500, ge=1, le=5000)
     lora_dataset_max_zip_mb: int = Field(default=2048, ge=16, le=16384)
     lora_dataset_upload_chunk_mb: int = Field(default=64, ge=1, le=100)
@@ -99,6 +110,13 @@ class Settings(BaseSettings):
     lora_dataset_allow_cross_account_import: bool = True
     lora_caption_batch_flush_size: int = Field(default=5, ge=1, le=100)
     lora_caption_max_borrow_images: int = Field(default=80, ge=1, le=500)
+
+    @field_validator("lora_fizgig_listen_port")
+    @classmethod
+    def validate_fizgig_listen_port(cls, port: int) -> int:
+        if 0 < port < 1024:
+            raise ValueError("LORA_FIZGIG_LISTEN_PORT must be zero or at least 1024")
+        return port
 
 
 if os.getenv("STUDIO_OFFLINE_TEST") == "1":

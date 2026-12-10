@@ -557,7 +557,14 @@ def _kind(instance, job):
     snapshot = job.get("snapshot") or {}
     if instance.get("native_comfy") or snapshot.get("native_comfy"):
         return "native_comfy"
-    if job.get("job_kind") == "dataset_caption":
+    job_kind = job.get("job_kind")
+    if job_kind == "lora_train" or snapshot.get("lora_train") is True or job.get("workflow_key") == "tool/lora-train":
+        return "lora_train"
+    if job_kind == "fizgig_native" or snapshot.get("fizgig_native") is True or job.get("workflow_key") == "tool/fizgig-native":
+        return "fizgig_native"
+    if instance.get("instance_pool") == "training" or job.get("instance_pool") == "training":
+        return "fizgig_native" if instance.get("active_mode") == "native_webui" else "lora_train"
+    if job_kind == "dataset_caption":
         return "dataset_caption"
     if instance.get("model_transfer") or job.get("model_transfer"):
         return "model_transfer"
@@ -764,6 +771,131 @@ def gpu_label(spec):
     if accel in {"NONE", "CPU"} or spec.get("variant") in {"CPU", "VARIANT_CPU"}:
         return "CPU"
     return accel or "未知规格"
+
+
+def instance_allocated_cu_in_tx(
+    session,
+    owner: str,
+    instance_id: str | None,
+    *,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Return this instance's prorated actual CU plus unsettled-duration dynamic-rate interpolation.
+
+    Only considers this instance's own ``instance-lifetime:{instance_id}`` segment, so
+    concurrent workloads on other VMs of the same Colab account (e.g. Native ComfyUI)
+    never contaminate the training workload's CU reading.
+    """
+    moment = float(time.time() if now is None else now)
+    if not owner or not instance_id:
+        return {
+            "total_cu": 0.0,
+            "actual_cu": 0.0,
+            "unsettled_estimated_cu": 0.0,
+            "unit_rate": None,
+            "segment_exists": False,
+        }
+    row = session.get(GpuInstanceUsageSegmentRow, _session_id(owner, instance_id))
+    if row is None or row.owner_id != owner or not (row.data or {}).get("session_kind"):
+        return {
+            "total_cu": 0.0,
+            "actual_cu": 0.0,
+            "unsettled_estimated_cu": 0.0,
+            "unit_rate": None,
+            "segment_exists": False,
+        }
+    data = row.data or {}
+    actual_cu = max(0.0, float(data.get("actual_cu") or 0.0))
+    unit_rate = data.get("unit_rate")
+    if unit_rate is None and data.get("spec_key"):
+        dyn_rates = dynamic_rate_map(None, owner, session=session, now=moment)
+        unit_rate = minute_rate(data.get("spec_key"), dynamic_rates=dyn_rates)
+    rate_val = float(unit_rate) if isinstance(unit_rate, (int, float)) and not isinstance(unit_rate, bool) and float(unit_rate) > 0 else None
+
+    unsettled_estimated_cu = 0.0
+    if row.state == "open" and rate_val is not None:
+        started_at = float(data.get("started_at") or moment)
+        snap = setting(session, _snapshot_key(owner, row.account_id)) if row.account_id else {}
+        settled_anchor = started_at
+        if actual_cu > 0.0:
+            raw_changed = snap.get("last_balance_changed_at") or snap.get("sampled_at")
+            if isinstance(raw_changed, (int, float)) and not isinstance(raw_changed, bool):
+                settled_anchor = max(started_at, float(raw_changed))
+        unsettled_seconds = max(0.0, moment - settled_anchor)
+        unsettled_estimated_cu = round((unsettled_seconds / 60.0) * rate_val, 6)
+
+    total_cu = round(actual_cu + unsettled_estimated_cu, 6)
+    return {
+        "total_cu": total_cu,
+        "actual_cu": round(actual_cu, 6),
+        "unsettled_estimated_cu": unsettled_estimated_cu,
+        "unit_rate": rate_val,
+        "segment_exists": True,
+    }
+
+
+def instance_allocated_cu(
+    repo,
+    owner: str,
+    instance_id: str | None,
+    *,
+    now: float | None = None,
+) -> dict[str, Any]:
+    with repo.store.db_lock(), repo.store.Session() as session:
+        return instance_allocated_cu_in_tx(session, owner, instance_id, now=now)
+
+
+def workload_incremental_cu_in_tx(
+    session,
+    owner: str,
+    instance_id: str | None,
+    *,
+    cu_baseline_at_start: float = 0.0,
+    max_cu_budget: float | None = None,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Compute incremental CU spent by a single workload on a (possibly hot-reused) VM.
+
+    ``incremental_cu = max(0.0, current_instance_allocated_cu - cu_baseline_at_start)``
+    """
+    snap = instance_allocated_cu_in_tx(session, owner, instance_id, now=now)
+    try:
+        baseline = max(0.0, float(cu_baseline_at_start or 0.0))
+    except (TypeError, ValueError):
+        baseline = 0.0
+    incremental_cu = round(max(0.0, float(snap["total_cu"]) - baseline), 6)
+    budget = float(max_cu_budget) if isinstance(max_cu_budget, (int, float)) and not isinstance(max_cu_budget, bool) else None
+    budget_exceeded = bool(budget is not None and budget >= 0.0 and incremental_cu >= budget)
+    return {
+        "total_instance_cu": snap["total_cu"],
+        "cu_baseline_at_start": round(baseline, 6),
+        "incremental_cu": incremental_cu,
+        "actual_cu": snap["actual_cu"],
+        "unsettled_estimated_cu": snap["unsettled_estimated_cu"],
+        "unit_rate": snap["unit_rate"],
+        "max_cu_budget": budget,
+        "budget_exceeded": budget_exceeded,
+    }
+
+
+def workload_incremental_cu(
+    repo,
+    owner: str,
+    instance_id: str | None,
+    *,
+    cu_baseline_at_start: float = 0.0,
+    max_cu_budget: float | None = None,
+    now: float | None = None,
+) -> dict[str, Any]:
+    with repo.store.db_lock(), repo.store.Session() as session:
+        return workload_incremental_cu_in_tx(
+            session,
+            owner,
+            instance_id,
+            cu_baseline_at_start=cu_baseline_at_start,
+            max_cu_budget=max_cu_budget,
+            now=now,
+        )
 
 
 def close_instance_session(repo, owner, instance_id, ended_at, reason, *, session=None):

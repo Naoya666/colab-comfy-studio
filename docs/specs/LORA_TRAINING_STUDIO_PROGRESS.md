@@ -2,7 +2,7 @@
 
 > **对应技术设计定稿**：[LORA_TRAINING_STUDIO.md](./LORA_TRAINING_STUDIO.md)（v3.2）  
 > **起始代码基线**：`main @ 4da43ce`（Alembic 基线 `0016_drive_storage_governance`）  
-> **当前 Alembic 进度**：`0017_lora_datasets`（步骤 1.1、1.2 与 1.3 已全部完成，阶段 1 闭环就绪）  
+> **当前 Alembic 进度**：`0018_lora_training_runs`（步骤 1.1–1.3、阶段 2 前置 PoC 与步骤 2.1 已全部完成）  
 > **最后更新**：2026-12-10
 
 ---
@@ -29,7 +29,7 @@
 | **步骤 1.2（P1-PR2）** | 大 ZIP 分片可恢复异步导入（`chunks/<idx>.part` + `complete` 互斥 + `worker` 租约 + `watchdog` 回收）与标准同目录 ZIP + `dataset.toml` 受控导出 | `0017` | **已完成** | 通过 | 已用候选 Fizgig `f1b2db92b513114219986be078851f2d8acbd6d4` 实测验证导出包解析通过 | 2026-12-10 |
 | **步骤 1.3（P1-PR3）** | Colab 批量打标闭环（`caption_batch_worker.py`、CPU WD14 / T4 `llama-server`、`anima-dual`、借用 `native` 二选一、可重放 `acked_seq`、严格末批收口与二次乐观锁） | `0017` | **已完成** | 通过 | **通过**：`bero`（`s妈妈的ultra`）CPU WD14 30 张（150.8s）& T4 Qwen3-VL 20 张（412.5s）增量落库并自动释放 VM | 2026-12-10 |
 | **阶段 2 前置 PoC 门禁** | 真实 Colab `T4`/`L4` 双形态实测：锁定 40 位 `LORA_FIZGIG_COMMIT`、`uv` 依赖、Anima CLI 闭环、Native WebUI `8081` 鉴权协议、`prefs.json` 注入、热切显存释放 | — | **已完成** | 不适用 | **通过**：`bero`（`s妈妈的ultra` + `T4`/`L4`）7 项实测全通并释放全部 PoC 实例 | 2026-12-10 |
-| **步骤 2.1（P2-A）** | `0018` 迁移、`POOL_TRAINING` 单实例槽位与进程互斥、开机接入全局抢卡（`allocation_retry` 仅向上升配）、实例中心统一续期权威源反转、单次负载 CU 增量切段、`cu_guard` 温和/强制熔断、L0 保活、P1 通知 | `0018` | 待开始 | 待验证 | 待随 2.3 联调 | — |
+| **步骤 2.1（P2-A）** | `0018` 迁移、`POOL_TRAINING` 单实例槽位与进程互斥、开机接入全局抢卡（`allocation_retry` 仅向上升配）、实例中心统一续期权威源反转、单次负载 CU 增量切段、`cu_guard` 温和/强制熔断、L0 保活、P1 通知 | `0018` | **已完成** | 通过 | 待随 2.3 联调 | 2026-12-10 |
 | **步骤 2.2（P2-B）** | `FizgigBackend`、`train_worker.py`（双模式 + 双通道凭据分离 + Output Sync Sidecar + L1/L2 守护）、Native SSH 通用隧道改造、`fizgig_proxy.py`、两段式仅复制入库与独立清理 | `0018` | 待开始 | 待验证 | 待随 2.3 联调 | — |
 | **步骤 2.3（P2-C）** | 前端炼丹状态条、轻炼丹三层表单与运行/挑丹详情、原生 Fizgig 控制台、实例中心/顶栏/创作页联动、离线 Mock 故障注入全量回归 | `0018` | 待开始 | 待验证 | **强验收**：`bero`（`s妈妈的ultra` + `T4`/`L4`）路径 A/B | — |
 | **阶段 3（P3）** | Krea-2 RAW & MOSS-Image Base 4 套配方、原生一键底模预设、跨架构续训与 Repair Studio 闭环打磨、文档更新与全仓回归 | `0018` | 待开始 | 待验证 | **强验收**：`bero`（`s妈妈的ultra` + `L4`） | — |
@@ -153,14 +153,27 @@
 
 ---
 
-### 阶段 2：轻炼丹闭环（Anima + 续训）+ 原生 Fizgig 工作台 + 同机热复用（`0018_lora_training_runs.py`）— ⬜ 待开始
+### 阶段 2：轻炼丹闭环（Anima + 续训）+ 原生 Fizgig 工作台 + 同机热复用（`0018_lora_training_runs.py`）— 🔄 进行中
 
-#### 步骤 2.1：数据库 `0018`、四池单实例热复用底座、开机全局抢卡、CU 切段与止损/续期
-- [ ] `migrations/versions/0018_lora_training_runs.py`（`train_runs`、`train_checkpoints`、`fizgig_sessions`，含 `drive_account_id`、`actual_spec`、`cu_baseline_at_start`、`pinned_state_folder_id` 与局部唯一索引）
-- [ ] `account_lifecycle.py` 纳入未清理 `train_runs` 与活跃 `fizgig_sessions`；`drive_storage_governance.py` 模型引用分析纳入活跃/可续训训练底模
-- [ ] `instances.py` 新增 `POOL_TRAINING`，单用户单活跃槽位（含抢卡排队期占槽）与 `active_mode` 进程互斥；完成路径以 `instance.data` 为权威源（不被旧 `job.policy` 覆盖）；`retention()` 支持完成后保留、空闲续期与 `extend_hard_deadline`
-- [ ] `allocation_retry.py` 接入 `POOL_TRAINING`（方案 B）：仅对新建独立 GPU 实例的开机初始分配生效（排除热复用、运行中仍不做 L3 跨机换卡）；按全局 GPU 优先级表**仅向上升配**并过滤架构最低显存门槛（显式选号仅在该账号重试、自动选号可轮换、`fizgig_native` 复用 `native_ssh` 账号过滤）；升配拿卡后回写 `actual_spec` 与最终 `account_id`
-- [ ] `ccu.py` 识别 `lora_train` / `fizgig_native` / `dataset_caption` 并按 `cu_baseline_at_start` 单次负载增量切段；`cu_guard.py` 温和熔断（`save_and_stop`）与余额底线 P0 强停；L0 TFE 保活；Telegram P1 通知
+#### 步骤 2.1（P2-A）：数据库 `0018`、四池单实例热复用底座、开机全局抢卡、CU 切段与止损/续期 — ✅ 已完成
+
+##### 已交付文件清单
+- **配置与迁移**：`api/app/config.py`、`.env.example`（补齐阶段 2 `LORA_*` 配置与冻结 40 位 `LORA_FIZGIG_COMMIT=f5fec2bbfdb226c921944696fe3f3b6a05468a1c`）、`migrations/versions/0018_lora_training_runs.py`
+- **仓储与生命周期/治理联动**：`api/app/gpu/train_repository.py`（`TrainRunRow` / `TrainCheckpointRow` / `FizgigSessionRow`、Loss ≤1000 降采样、脱敏 `tail_log` ≤200 行、`stop_control` 优先级与事务写入、`actual_spec`/截止时间/抢占收口联动、`list_pinned_state_folder_ids`、`list_referenced_base_model_refs`、`list_referenced_dataset_item_ids`）、`api/app/gpu/account_lifecycle.py`、`api/app/gpu/model_library.py`、`api/app/gpu/drive_storage_governance.py`、`api/app/gpu/dataset_service.py`
+- **训练池热复用、开机全局抢卡、CU 切段、止损、L0 保活与 P1 通知**：`api/app/gpu/instances.py`、`api/app/gpu/allocation_retry.py`、`api/app/gpu/native_connection.py`、`api/app/gpu/scheduler.py`、`api/app/gpu/ccu.py`、`api/app/gpu/cu_guard.py`、`api/app/gpu/native.py`、`api/app/gpu/scheduler_watchdog.py`、`api/app/telegram_notify.py`
+- **自动化测试**：`tests/test_lora_training_foundation.py`（12 项完整覆盖迁移、存储治理与账号生命周期保护、单槽/互斥/热复用、权威源反转与硬时限续期、抢占转 `interrupted_resumable`、开机向上升配与 `actual_spec` 回写、单次负载 CU 增量切段、温和/强制熔断、L0 保活与 P1 通知）
+
+##### 验收清单（全部已通过）
+- [x] `migrations/versions/0018_lora_training_runs.py`（`train_runs`、`train_checkpoints`、`fizgig_sessions`，含 `drive_account_id`、`actual_spec`、`cu_baseline_at_start`、`pinned_state_folder_id` 与局部唯一索引，支持 `0017 ↔ 0018` 双向迁移）
+- [x] `account_lifecycle.py` 纳入未清理 `train_runs` 与活跃 `fizgig_sessions`（含计算账号占槽保护）并联动 `model_library.save_storage()`；`drive_storage_governance.py` 模型引用分析纳入活跃/可续训训练底模与原生挂载 LoRA；`dataset_service.py` 接入活跃/可续训 `manifest.referenced_item_ids` 软删保护
+- [x] `instances.py` 新增 `POOL_TRAINING`，单用户单活跃槽位（含抢卡排队期占槽，取消即释放）与 `active_mode` 进程互斥（`lora_train → retained_idle → fizgig_native` 与空闲 `fizgig_native → 挂起 8081 → lora_train`）；完成路径以 `instance.data` 为权威源（不被旧 `job.policy` 覆盖，优雅超时/熔断/预算耗尽直达 `releasing`）；`retention()` 支持完成后保留、空闲续期与 `extend_hard_deadline` 顺延 `soft_deadline_epoch`；`runtime_missing` 按是否存在已核验 state 分别转 `interrupted_resumable` 或 `failed`（不触发 L3）
+- [x] `allocation_retry.py` 接入 `POOL_TRAINING`（方案 B）：仅对新建独立 GPU 实例的开机初始分配生效（排除热复用与已就绪运行中实例）；按全局 GPU 优先级表**仅向上升配**并过滤架构最低显存门槛（显式选号仅在该账号重试、自动选号可轮换、`fizgig_native` 强制 `native_ssh` 账号过滤且 `NATIVE_SSH_FORBIDDEN`/`UNSUPPORTED` 归入 `account_fatal`）；升配拿卡后回写 `actual_spec` 与最终 `account_id` 至 `gpu_jobs`/`gpu_instances`/`train_runs`/`fizgig_sessions`
+- [x] `ccu.py` 识别 `lora_train` / `fizgig_native` / `dataset_caption` 并按 `cu_baseline_at_start` 单次负载增量切段（含未结算时长动态费率插值且不受同号并发原生 ComfyUI 干扰）；`cu_guard.py` 温和熔断立即下发 `save_and_stop` 与余额底线 P0 抢占 `force_abort` 强停；L0 TFE 保活覆盖活跃与 `retained_idle` 训练租约；Telegram 新增 P1 `lora_training` 通知
+
+##### 已执行的回归命令与实测结果（2026-12-10）
+- `uv run ruff check api packages/studio-client/src tests` → **All checks passed!**
+- `uv run pytest -v tests/test_lora_training_foundation.py` → **12 passed**
+- `uv run pytest -q tests/test_lora_training_foundation.py tests/test_lora_dataset_caption.py tests/test_lora_dataset_zip.py tests/test_lora_datasets.py tests/test_allocation_retry.py tests/test_telegram_notify.py tests/test_drive_storage_governance.py tests/test_local_storage_governance.py tests/test_model_library.py tests/test_migrate_v2_db.py tests/test_release_audit_fixes.py tests/test_native_ssh.py tests/gpu/` → **730 passed, 3 subtests passed**
 
 #### 步骤 2.2：Fizgig 双形态引擎、Native SSH 通用反代与产物入库闭环
 - [ ] `train_recipes.py`（底模目录 `external_first` + Anima 配方 + 动态费率 CU 预估）
@@ -206,3 +219,4 @@
 | 2026-12-10 | 步骤 1.2（P1-PR2） | 本地离线测试环境 + 候选 Fizgig 实测 | 完成三步大 ZIP 分片可恢复异步导入（`chunks/<idx>.part`、`complete` 互斥、`worker` 租约、`watchdog` 过期与崩溃回收、防 Zip Bomb/路径穿越/符号链接）、标准同目录 ZIP + `dataset.toml` 受控导出与前端 UI；候选 `shootthesound/Fizgig @ f1b2db92b513114219986be078851f2d8acbd6d4` 实测 `ConfigSanitizer` + `retrieve_text_encoder_output_cache_batches()` 解析导出包通过；`ruff`、627 后端 pytest、276 前端单测、契约检查与 Vite 构建全绿。 |
 | 2026-12-10 | 步骤 1.3（P1-PR3） | 本地离线测试环境 + `bero` 真机 Colab（`s妈妈的ultra`） | 完成 Colab 批量打标全闭环：`caption_batch_worker.py`（CPU 常驻 WD14 / T4 常驻 `llama-server` / `anima-dual` 规范拼接）、双通道下载凭据（公网 HMAC 签名只读流式 + 内网 45m 轮询刷新短期令牌）、算力预检与原生借用互斥围栏（严禁 `POOL_TRAINING`）、可重放 `pending_results.jsonl` + `acked_seq`、严格末批收口与二次乐观锁冲突解决、前端确认弹窗/实时进度/冲突面板与 `JobsPage` 筛选联动；离线 `ruff`、637 后端 pytest、278 前端单测、契约检查与 Vite 构建全绿；`bero` 真机 `s妈妈的ultra` 实测 CPU WD14 30 张（150.8s）与 T4 Qwen3-VL 20 张（412.5s）增量落库、自动释放 VM（剩余 0 台）并清理临时数据集全部通过。 |
 | 2026-12-10 | 阶段 2 前置 PoC 门禁（Fizgig 双形态） | `bero` 真机 Colab（`s妈妈的ultra`，隔离 DB 快照，`T4` + `L4`） | 完成全部 7 项实测并回填冻结定案表：锁定 `shootthesound/Fizgig @ f5fec2bbfdb226c921944696fe3f3b6a05468a1c`（`v9.9.5`）；发现 T4 12 GiB 容器 `uv` 并发 OOM 并定案 `UV_CONCURRENT_DOWNLOADS=2 UV_CONCURRENT_INSTALLS=1 UV_NO_CACHE=1` + `DISABLE_CUDA=1`（裁剪 8 项桌面/冗余依赖后冷装 L4 `52.9s` / T4 `~85s`）；验证 Anima 分步预缓存、`1024×1024` 短训收敛（L4 `bf16` `2.05 s/step` 训练峰值 `5.34 GiB` / 采样 `6.72 GiB`；T4 发现 `auto` 误选模拟 `bf16` 27.5 s/step 而 `int8` 快 1.53× 达 `18.03 s/step` / `7.38 GiB`、`768px int8` `8.48 s/step` / `4.2 GB`）、原生 ComfyUI `anima-base-t2i` 肉眼确认 LoRA 生效（`mean_abs_diff=15.15`）、`.pause_requested` 早停（存盘退出开销 `~2.4s`，`state/` `133 MiB`）与 `--resume` 精准续训；经真实 Native SSH + Starlette 反代锁死 WebUI 鉴权协议（`X-Fizgig-Token` + `Cookie: fizgig_session=HMAC(web_session_key, FIZGIG_PASSWORD)`，纯 HTTP + SSE 无 WS）与 `fizgig_proxy` 免密注入、`prefs.json` 本地单文件免下载识别、Heatmaps 与 Repair Studio 渲染/保存；验证同机热切挂起 `1.03s` 释放显存 `2509 MiB → 0 MiB`（`studio_worker.py` 无残留）与 `2.27s` 重载 `prefs.json` 拉起 8081；两台 PoC 实例（`poc-t4-36a9a14c`、`poc-l4-009cbf6d`）与临时文件均已释放清空。 |
+| 2026-12-10 | 步骤 2.1（P2-A） | 本地离线测试环境 | 完成 `0018_lora_training_runs` 双向迁移与阶段 2 `LORA_*` 配置（冻结 40 位 `LORA_FIZGIG_COMMIT`）、`TrainRepository` 阶段 2 模型/方法、`account_lifecycle` & `model_library` & `drive_storage_governance` & `dataset_service` 联动、`POOL_TRAINING` 单实例槽位（含抢卡排队期占槽）/进程互斥热复用/完成路径 `instance.data` 权威源反转/`retention()` 与 `extend_hard_deadline` 顺延 `soft_deadline_epoch`/`runtime_missing` 转 `interrupted_resumable` 或 `failed`、`allocation_retry` 方案 B（仅向上升配 + 架构显存门槛 + `fizgig_native` 强制 `native_ssh` 账号过滤 + `actual_spec`/`account_id` 回写）、`ccu.py` 单次负载增量 CU 切段（`cu_baseline_at_start` + 未结算插值）、`cu_guard.py` 温和 `save_and_stop` 与余额底线 P0 抢占 `force_abort`、L0 TFE 活跃/保留保活及 Telegram P1 `lora_training` 通知；`ruff` 与 730 项后端 pytest（含 12 项新增阶段 2.1 专项测试）全绿通过。 |

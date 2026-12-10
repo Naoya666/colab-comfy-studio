@@ -1,4 +1,4 @@
-"""LoRA Training Studio ORM models and transactional repository (Stage 1: datasets)."""
+"""LoRA Training Studio ORM models and transactional repository (Stages 1 & 2)."""
 
 from __future__ import annotations
 
@@ -7,9 +7,9 @@ import re
 import time
 import uuid
 from collections import Counter
-from typing import Any, Callable
+from typing import Any, Callable, Mapping
 
-from sqlalchemy import Index, String, func, select, text
+from sqlalchemy import Index, Integer, String, func, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -68,11 +68,64 @@ class TrainCaptionRunRow(CommonMixin, Base):
     )
 
 
+class TrainRunRow(CommonMixin, Base):
+    __tablename__ = "train_runs"
+    dataset_id: Mapped[str | None] = mapped_column(String(64), index=True, nullable=True)
+    job_id: Mapped[str | None] = mapped_column(String(64), index=True, nullable=True)
+    parent_run_id: Mapped[str | None] = mapped_column(String(64), index=True, nullable=True)
+    idempotency_key: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    __table_args__ = (
+        Index("ix_train_runs_owner_created", "owner_id", "created_at"),
+        Index("ix_train_runs_owner_state", "owner_id", "state"),
+        Index(
+            "uq_train_runs_owner_idempotency",
+            "owner_id",
+            "idempotency_key",
+            unique=True,
+            sqlite_where=text("idempotency_key IS NOT NULL"),
+            postgresql_where=text("idempotency_key IS NOT NULL"),
+        ),
+    )
+
+
+class TrainCheckpointRow(CommonMixin, Base):
+    __tablename__ = "train_checkpoints"
+    run_id: Mapped[str] = mapped_column(String(64), index=True, nullable=False)
+    step: Mapped[int | None] = mapped_column(Integer, index=True, nullable=True)
+    __table_args__ = (
+        Index("ix_train_checkpoints_run_state", "run_id", "state"),
+        Index("ix_train_checkpoints_run_step", "run_id", "step"),
+    )
+
+
+class FizgigSessionRow(CommonMixin, Base):
+    __tablename__ = "fizgig_sessions"
+    run_id: Mapped[str | None] = mapped_column(String(64), index=True, nullable=True)
+    job_id: Mapped[str | None] = mapped_column(String(64), index=True, nullable=True)
+    instance_id: Mapped[str | None] = mapped_column(String(64), index=True, nullable=True)
+    lease_id: Mapped[str | None] = mapped_column(String(64), index=True, nullable=True)
+    idempotency_key: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    __table_args__ = (
+        Index("ix_fizgig_sessions_owner_state", "owner_id", "state"),
+        Index(
+            "uq_fizgig_sessions_owner_idempotency",
+            "owner_id",
+            "idempotency_key",
+            unique=True,
+            sqlite_where=text("idempotency_key IS NOT NULL"),
+            postgresql_where=text("idempotency_key IS NOT NULL"),
+        ),
+    )
+
+
 TRAIN_MODELS = {
     "train_datasets": TrainDatasetRow,
     "train_dataset_items": TrainDatasetItemRow,
     "train_dataset_imports": TrainDatasetImportRow,
     "train_caption_runs": TrainCaptionRunRow,
+    "train_runs": TrainRunRow,
+    "train_checkpoints": TrainCheckpointRow,
+    "fizgig_sessions": FizgigSessionRow,
 }
 TRAIN_TABLES = [model.__table__ for model in TRAIN_MODELS.values()]
 
@@ -98,7 +151,17 @@ def _serialize_row(row) -> dict[str, Any] | None:
     for k, v in data.items():
         if k not in _RESERVED:
             out[k] = copy.deepcopy(v)
-    for col in ("dataset_id", "sha256", "job_id", "idempotency_key"):
+    for col in (
+        "dataset_id",
+        "sha256",
+        "job_id",
+        "parent_run_id",
+        "run_id",
+        "step",
+        "instance_id",
+        "lease_id",
+        "idempotency_key",
+    ):
         if hasattr(row, col):
             out[col] = getattr(row, col)
     return out
@@ -160,6 +223,502 @@ def _recompute_dataset_summary_in_session(session, owner_id: str, dataset_row: T
 
 ACTIVE_IMPORT_STATES = frozenset({"uploading_chunks", "queued", "processing"})
 TERMINAL_IMPORT_STATES = frozenset({"completed", "failed", "cancelled", "expired"})
+
+ACTIVE_TRAIN_RUN_STATES = frozenset({"queued", "running", "stopping"})
+RESUMABLE_TRAIN_RUN_STATES = frozenset({"interrupted_resumable", "stopped_early"})
+TERMINAL_TRAIN_RUN_STATES = frozenset({"completed", "stopped_early", "interrupted_resumable", "failed", "cancelled"})
+
+ACTIVE_FIZGIG_SESSION_STATES = frozenset({
+    "starting",
+    "preparing",
+    "ready",
+    "training",
+    "suspended_for_headless",
+    "draining",
+})
+TERMINAL_FIZGIG_SESSION_STATES = frozenset({"closed", "failed"})
+
+MAX_LOSS_HISTORY_POINTS = 1000
+MAX_TAIL_LOG_LINES = 200
+MAX_TAIL_LOG_LINE_BYTES = 512
+
+# Minimum GPU VRAM (GiB) per target training architecture (Spec §5.3 & PoC-7)
+TRAINING_ARCH_MIN_VRAM_GB: dict[str, int] = {
+    "anima": 15,
+    "krea2": 24,
+    "moss": 24,
+    "moss_image": 24,
+    "minimax_h3": 24,
+}
+
+GPU_VRAM_GB: dict[str, int] = {
+    "T4": 15,
+    "V100": 16,
+    "P100": 16,
+    "L4": 24,
+    "G4": 24,
+    "A100": 40,
+    "H100": 80,
+}
+
+_SENSITIVE_LOG_RE = re.compile(
+    r"(?:(?:[?&](?:access_token|token|key|sig|signature|upload_id|X-Goog-Signature|auth)=[^&\s]+)|(?:Bearer\s+[A-Za-z0-9._\-+/=]+))",
+    re.IGNORECASE,
+)
+
+
+def downsample_loss_history(points: list[dict[str, Any]], *, max_points: int = MAX_LOSS_HISTORY_POINTS) -> list[dict[str, Any]]:
+    """Keep loss_history bounded to at most max_points via uniform-stride averaging."""
+    if len(points) <= max_points:
+        return list(points)
+    if max_points <= 1:
+        return list(points[-1:])
+    stride = len(points) / float(max_points)
+    merged: list[dict[str, Any]] = []
+    for idx in range(max_points):
+        start = int(idx * stride)
+        end = max(start + 1, int((idx + 1) * stride))
+        bucket = points[start:end]
+        if not bucket:
+            continue
+        last = bucket[-1]
+        losses = [float(p["loss"]) for p in bucket if isinstance(p.get("loss"), (int, float))]
+        entry = dict(last)
+        if losses:
+            entry["loss"] = round(sum(losses) / len(losses), 6)
+        merged.append(entry)
+    return merged
+
+
+def sanitize_tail_log_lines(lines: list[Any], *, max_lines: int = MAX_TAIL_LOG_LINES) -> list[str]:
+    """Redact query tokens/credentials and cap line length & count."""
+    cleaned: list[str] = []
+    for raw in lines[-max_lines:]:
+        line = _SENSITIVE_LOG_RE.sub("[REDACTED]", str(raw or "")).replace("\r", "").strip()
+        if not line:
+            continue
+        encoded = line.encode("utf-8", errors="ignore")
+        if len(encoded) > MAX_TAIL_LOG_LINE_BYTES:
+            line = encoded[:MAX_TAIL_LOG_LINE_BYTES].decode("utf-8", errors="ignore")
+        cleaned.append(line)
+    return cleaned[-max_lines:]
+
+
+def training_min_vram_gb(job_or_config: Mapping[str, Any] | None) -> int:
+    """Resolve minimum VRAM requirement (GiB) for a training job or session."""
+    if not isinstance(job_or_config, Mapping):
+        return 15
+    snapshot = job_or_config.get("snapshot") if isinstance(job_or_config.get("snapshot"), Mapping) else {}
+    policy = job_or_config.get("execution_policy") if isinstance(job_or_config.get("execution_policy"), Mapping) else {}
+    for candidate in (
+        job_or_config.get("min_vram_gb"),
+        snapshot.get("min_vram_gb"),
+        policy.get("min_vram_gb"),
+    ):
+        if isinstance(candidate, (int, float)) and not isinstance(candidate, bool) and candidate > 0:
+            return int(candidate)
+    arches: list[str] = []
+    for raw in (
+        job_or_config.get("arch"),
+        snapshot.get("arch"),
+        policy.get("arch"),
+    ):
+        if isinstance(raw, str) and raw.strip():
+            arches.append(raw.strip().lower())
+    for raw_list in (
+        job_or_config.get("arch_list"),
+        snapshot.get("arch_list"),
+        policy.get("arch_list"),
+    ):
+        if isinstance(raw_list, (list, tuple)):
+            for item in raw_list:
+                if isinstance(item, str) and item.strip():
+                    arches.append(item.strip().lower())
+    if not arches:
+        return 15
+    return max(TRAINING_ARCH_MIN_VRAM_GB.get(arch, 15) for arch in arches)
+
+
+def spec_meets_training_vram(spec: Mapping[str, Any] | None, min_vram_gb: int) -> bool:
+    """Return True if a GPU spec satisfies the architecture minimum VRAM threshold."""
+    if not isinstance(spec, Mapping):
+        return False
+    inner = spec.get("key") if isinstance(spec.get("key"), Mapping) else spec
+    if not isinstance(inner, Mapping):
+        return False
+    if str(inner.get("variant") or "").upper() != "VARIANT_GPU":
+        return False
+    accel = str(inner.get("accelerator") or "").upper()
+    vram = GPU_VRAM_GB.get(accel)
+    if vram is None:
+        return True
+    return vram >= int(min_vram_gb)
+
+
+def is_uncleaned_train_run_row(row: TrainRunRow) -> bool:
+    """Return True if a train_run still holds active work, resumable state, or uncleaned Drive artifacts."""
+    if row.state == "deleted":
+        return False
+    data = row.data if isinstance(row.data, dict) else {}
+    if row.state in ACTIVE_TRAIN_RUN_STATES:
+        return True
+    if row.state == "interrupted_resumable":
+        return True
+    if row.state == "stopped_early" and data.get("latest_verified_state_folder_id") and not data.get("artifacts_cleaned"):
+        return True
+    if data.get("artifacts_cleaned") is True:
+        return False
+    return bool(data.get("drive_run_folder_id")) or row.state in {"completed", "stopped_early"}
+
+
+def is_resumable_or_active_train_run_row(row: TrainRunRow) -> bool:
+    """Return True if a train_run is active or can still be resumed from a verified state."""
+    if row.state in ACTIVE_TRAIN_RUN_STATES:
+        return True
+    data = row.data if isinstance(row.data, dict) else {}
+    if row.state == "interrupted_resumable":
+        return True
+    if row.state == "stopped_early" and data.get("latest_verified_state_folder_id") and not data.get("artifacts_cleaned"):
+        return True
+    return False
+
+
+def _default_stop_control() -> dict[str, Any]:
+    return {
+        "requested_mode": None,
+        "requested_reason": None,
+        "requested_at": None,
+        "grace_deadline_epoch": None,
+        "ack_at": None,
+        "command_id": None,
+    }
+
+
+def apply_training_stop_control_in_tx(
+    session,
+    owner_id: str,
+    *,
+    mode: str,
+    reason: str,
+    now: float,
+    grace_deadline_epoch: float | None = None,
+    run_id: str | None = None,
+    job_id: str | None = None,
+    instance_id: str | None = None,
+) -> dict[str, list[str]]:
+    """Atomically persist stop_control onto matching active train_runs & fizgig_sessions.
+
+    Enforces stop priority: ``force_abort`` always preempts ``save_and_stop`` and
+    is never downgraded back to ``save_and_stop``.
+    """
+    if mode not in {"save_and_stop", "force_abort"}:
+        raise ValueError(f"unsupported stop mode: {mode}")
+    updated_runs: list[str] = []
+    updated_sessions: list[str] = []
+    ts_now = utcnow()
+
+    run_stmt = select(TrainRunRow).where(
+        TrainRunRow.owner_id == owner_id,
+        TrainRunRow.state.in_(tuple(ACTIVE_TRAIN_RUN_STATES)),
+    )
+    for row in session.scalars(run_stmt).all():
+        rdata = copy.deepcopy(row.data if isinstance(row.data, dict) else {})
+        matched = (
+            (run_id is not None and row.id == run_id)
+            or (job_id is not None and row.job_id == job_id)
+            or (instance_id is not None and rdata.get("instance_id") == instance_id)
+        )
+        if not matched:
+            continue
+        sc = dict(rdata.get("stop_control") or _default_stop_control())
+        existing_mode = sc.get("requested_mode")
+        if existing_mode == "force_abort" and mode != "force_abort":
+            continue
+        if existing_mode == mode and sc.get("requested_reason") == reason:
+            if grace_deadline_epoch is not None and (
+                sc.get("grace_deadline_epoch") is None
+                or float(grace_deadline_epoch) < float(sc["grace_deadline_epoch"])
+            ):
+                sc["grace_deadline_epoch"] = float(grace_deadline_epoch)
+                rdata["stop_control"] = sc
+                row.data = rdata
+                row.version = int(row.version or 0) + 1
+                row.updated_at = ts_now
+                updated_runs.append(row.id)
+            continue
+        sc.update(
+            requested_mode=mode,
+            requested_reason=reason,
+            requested_at=float(now),
+            grace_deadline_epoch=(
+                float(now) if mode == "force_abort" else (float(grace_deadline_epoch) if grace_deadline_epoch is not None else sc.get("grace_deadline_epoch"))
+            ),
+            ack_at=None,
+            command_id=f"cmd-{uuid.uuid4().hex[:12]}",
+        )
+        rdata["stop_control"] = sc
+        rdata["stop_reason"] = reason
+        row.state = "stopping"
+        row.data = rdata
+        row.version = int(row.version or 0) + 1
+        row.updated_at = ts_now
+        updated_runs.append(row.id)
+
+    sess_stmt = select(FizgigSessionRow).where(
+        FizgigSessionRow.owner_id == owner_id,
+        FizgigSessionRow.state.in_(tuple(ACTIVE_FIZGIG_SESSION_STATES)),
+    )
+    for srow in session.scalars(sess_stmt).all():
+        sdata = copy.deepcopy(srow.data if isinstance(srow.data, dict) else {})
+        matched = (
+            (run_id is not None and srow.run_id == run_id)
+            or (job_id is not None and srow.job_id == job_id)
+            or (instance_id is not None and srow.instance_id == instance_id)
+        )
+        if not matched:
+            continue
+        sc = dict(sdata.get("stop_control") or _default_stop_control())
+        if sc.get("requested_mode") == "force_abort" and mode != "force_abort":
+            continue
+        sc.update(
+            requested_mode=mode,
+            requested_reason=reason,
+            requested_at=float(now),
+            grace_deadline_epoch=(
+                float(now) if mode == "force_abort" else (float(grace_deadline_epoch) if grace_deadline_epoch is not None else sc.get("grace_deadline_epoch"))
+            ),
+            ack_at=None,
+            command_id=f"cmd-{uuid.uuid4().hex[:12]}",
+        )
+        sdata["stop_control"] = sc
+        sdata["close_reason"] = reason
+        if mode == "force_abort":
+            sdata["force_stop"] = True
+        srow.state = "draining"
+        srow.data = sdata
+        srow.version = int(srow.version or 0) + 1
+        srow.updated_at = ts_now
+        updated_sessions.append(srow.id)
+
+    return {"runs": updated_runs, "sessions": updated_sessions}
+
+
+def sync_training_allocation_in_tx(
+    session,
+    owner_id: str,
+    job_id: str,
+    *,
+    actual_spec: Mapping[str, Any] | None = None,
+    account_id: str | None = None,
+    instance_id: str | None = None,
+    lease_id: str | None = None,
+    unit_rate: float | None = None,
+) -> dict[str, list[str]]:
+    """Write back resolved actual_spec and final account_id after allocation/upgrade."""
+    updated_runs: list[str] = []
+    updated_sessions: list[str] = []
+    ts_now = utcnow()
+    spec_copy = copy.deepcopy(dict(actual_spec)) if isinstance(actual_spec, Mapping) else None
+
+    for row in session.scalars(
+        select(TrainRunRow).where(TrainRunRow.owner_id == owner_id, TrainRunRow.job_id == job_id)
+    ).all():
+        rdata = copy.deepcopy(row.data if isinstance(row.data, dict) else {})
+        changed = False
+        if spec_copy is not None and rdata.get("actual_spec") != spec_copy:
+            rdata["actual_spec"] = copy.deepcopy(spec_copy)
+            changed = True
+        if account_id and rdata.get("account_id") != account_id:
+            rdata["account_id"] = account_id
+            changed = True
+        if instance_id and rdata.get("instance_id") != instance_id:
+            rdata["instance_id"] = instance_id
+            changed = True
+        if unit_rate is not None and rdata.get("unit_rate") != unit_rate:
+            rdata["unit_rate"] = unit_rate
+            changed = True
+        if changed:
+            row.data = rdata
+            row.version = int(row.version or 0) + 1
+            row.updated_at = ts_now
+            updated_runs.append(row.id)
+
+    for srow in session.scalars(
+        select(FizgigSessionRow).where(FizgigSessionRow.owner_id == owner_id, FizgigSessionRow.job_id == job_id)
+    ).all():
+        sdata = copy.deepcopy(srow.data if isinstance(srow.data, dict) else {})
+        changed = False
+        if spec_copy is not None and sdata.get("actual_spec") != spec_copy:
+            sdata["actual_spec"] = copy.deepcopy(spec_copy)
+            changed = True
+        if account_id and sdata.get("account_id") != account_id:
+            sdata["account_id"] = account_id
+            changed = True
+        if instance_id and srow.instance_id != instance_id:
+            srow.instance_id = instance_id
+            sdata["instance_id"] = instance_id
+            changed = True
+        if lease_id and srow.lease_id != lease_id:
+            srow.lease_id = lease_id
+            sdata["lease_id"] = lease_id
+            changed = True
+        if changed:
+            srow.data = sdata
+            srow.version = int(srow.version or 0) + 1
+            srow.updated_at = ts_now
+            updated_sessions.append(srow.id)
+
+    return {"runs": updated_runs, "sessions": updated_sessions}
+
+
+def sync_training_deadlines_in_tx(
+    session,
+    owner_id: str,
+    *,
+    hard_deadline_at: float,
+    soft_deadline_epoch: float,
+    instance_id: str | None = None,
+    job_ids: set[str] | None = None,
+) -> dict[str, list[str]]:
+    """Synchronize extended hard/soft deadlines onto linked active train_runs and fizgig_sessions."""
+    updated_runs: list[str] = []
+    updated_sessions: list[str] = []
+    jids = set(job_ids or ())
+    ts_now = utcnow()
+
+    for row in session.scalars(
+        select(TrainRunRow).where(
+            TrainRunRow.owner_id == owner_id,
+            TrainRunRow.state.in_(tuple(ACTIVE_TRAIN_RUN_STATES)),
+        )
+    ).all():
+        rdata = copy.deepcopy(row.data if isinstance(row.data, dict) else {})
+        if (row.job_id and row.job_id in jids) or (instance_id and rdata.get("instance_id") == instance_id):
+            rdata["hard_deadline_at"] = float(hard_deadline_at)
+            rdata["soft_deadline_epoch"] = float(soft_deadline_epoch)
+            row.data = rdata
+            row.version = int(row.version or 0) + 1
+            row.updated_at = ts_now
+            updated_runs.append(row.id)
+
+    for srow in session.scalars(
+        select(FizgigSessionRow).where(
+            FizgigSessionRow.owner_id == owner_id,
+            FizgigSessionRow.state.in_(tuple(ACTIVE_FIZGIG_SESSION_STATES)),
+        )
+    ).all():
+        if (srow.job_id and srow.job_id in jids) or (instance_id and srow.instance_id == instance_id):
+            sdata = copy.deepcopy(srow.data if isinstance(srow.data, dict) else {})
+            sdata["hard_deadline_at"] = float(hard_deadline_at)
+            sdata["soft_deadline_epoch"] = float(soft_deadline_epoch)
+            srow.data = sdata
+            srow.version = int(srow.version or 0) + 1
+            srow.updated_at = ts_now
+            updated_sessions.append(srow.id)
+
+    return {"runs": updated_runs, "sessions": updated_sessions}
+
+
+def handle_training_runtime_missing_in_tx(
+    session,
+    owner_id: str,
+    *,
+    instance_id: str,
+    job_id: str | None,
+    checked_at: float,
+    error_code: str = "colab_runtime_missing",
+    error_message: str = "Colab 运行时已被上游回收或断开",
+) -> dict[str, Any]:
+    """Converge active POOL_TRAINING runs/sessions when Colab reclaims the VM (no L3)."""
+    from app import telegram_notify
+
+    ts_now = utcnow()
+    resumable_runs: list[str] = []
+    failed_runs: list[str] = []
+    closed_sessions: list[str] = []
+    aborted_checkpoints: list[str] = []
+
+    for row in session.scalars(
+        select(TrainRunRow).where(
+            TrainRunRow.owner_id == owner_id,
+            TrainRunRow.state.in_(tuple(ACTIVE_TRAIN_RUN_STATES)),
+        )
+    ).all():
+        rdata = copy.deepcopy(row.data if isinstance(row.data, dict) else {})
+        if not ((job_id and row.job_id == job_id) or rdata.get("instance_id") == instance_id):
+            continue
+        has_verified_state = bool(
+            rdata.get("latest_verified_state_folder_id")
+            and rdata.get("latest_verified_state_epoch") is not None
+        )
+        next_state = "interrupted_resumable" if has_verified_state else "failed"
+        rdata["stop_reason"] = "runtime_missing"
+        rdata["interrupted_at"] = float(checked_at)
+        if not has_verified_state:
+            rdata["error_code"] = error_code
+            rdata["error_message"] = error_message
+        row.state = next_state
+        row.data = rdata
+        row.version = int(row.version or 0) + 1
+        row.updated_at = ts_now
+        if has_verified_state:
+            resumable_runs.append(row.id)
+        else:
+            failed_runs.append(row.id)
+
+        for ckpt in session.scalars(
+            select(TrainCheckpointRow).where(
+                TrainCheckpointRow.owner_id == owner_id,
+                TrainCheckpointRow.run_id == row.id,
+                TrainCheckpointRow.state == "uploading",
+            )
+        ).all():
+            ckdata = copy.deepcopy(ckpt.data if isinstance(ckpt.data, dict) else {})
+            ckdata["abort_reason"] = "runtime_missing"
+            ckpt.state = "upload_aborted"
+            ckpt.data = ckdata
+            ckpt.version = int(ckpt.version or 0) + 1
+            ckpt.updated_at = ts_now
+            aborted_checkpoints.append(ckpt.id)
+
+        telegram_notify.notify_training_event_in_tx(
+            session,
+            owner_id,
+            status=next_state,
+            run_id=row.id,
+            name=str(rdata.get("name") or row.id),
+            arch=rdata.get("arch"),
+            spec=rdata.get("actual_spec") or rdata.get("requested_spec"),
+            verified_epoch=rdata.get("latest_verified_state_epoch"),
+            cu_spent=rdata.get("cu_spent"),
+            reason=error_message,
+            now=checked_at,
+        )
+
+    for srow in session.scalars(
+        select(FizgigSessionRow).where(
+            FizgigSessionRow.owner_id == owner_id,
+            FizgigSessionRow.state.in_(tuple(ACTIVE_FIZGIG_SESSION_STATES)),
+        )
+    ).all():
+        if not (srow.instance_id == instance_id or (job_id and srow.job_id == job_id)):
+            continue
+        sdata = copy.deepcopy(srow.data if isinstance(srow.data, dict) else {})
+        sdata["close_reason"] = "runtime_missing"
+        sdata["closed_at"] = float(checked_at)
+        sdata["training_active"] = False
+        srow.state = "closed"
+        srow.data = sdata
+        srow.version = int(srow.version or 0) + 1
+        srow.updated_at = ts_now
+        closed_sessions.append(srow.id)
+
+    return {
+        "resumable_runs": resumable_runs,
+        "failed_runs": failed_runs,
+        "closed_sessions": closed_sessions,
+        "aborted_checkpoints": aborted_checkpoints,
+    }
 
 
 class TrainRepository:
@@ -1614,6 +2173,529 @@ class TrainRepository:
                 "accepted_count": accepted_count,
                 "kept_count": kept_count,
             }
+
+    # ── Stage 2: Training Runs, Checkpoints & Fizgig Sessions ─────────────────
+
+    def create_train_run(
+        self,
+        owner_id: str,
+        data: dict[str, Any],
+        *,
+        dataset_id: str | None = None,
+        job_id: str | None = None,
+        parent_run_id: str | None = None,
+        idempotency_key: str | None = None,
+        state: str = "queued",
+        run_id: str | None = None,
+    ) -> tuple[dict[str, Any], bool]:
+        """Idempotently create a train_runs record. Returns ``(record, created)``."""
+        key = str(idempotency_key).strip() if isinstance(idempotency_key, str) and idempotency_key.strip() else None
+        rid = run_id or f"trn_{uuid.uuid4().hex[:24]}"
+        payload = copy.deepcopy(data)
+        payload.setdefault("drive_account_id", None)
+        payload.setdefault("actual_spec", None)
+        payload.setdefault("cu_baseline_at_start", 0.0)
+        payload.setdefault("pinned_state_folder_id", None)
+        payload.setdefault("stop_control", _default_stop_control())
+        payload.setdefault("verified_states", [])
+        payload.setdefault("latest_verified_state_epoch", None)
+        payload.setdefault("latest_verified_state_folder_id", None)
+        payload.setdefault("loss_history", [])
+        payload.setdefault("tail_log", [])
+        payload.setdefault("stop_reason", None)
+        payload.setdefault("cu_spent", 0.0)
+        if isinstance(payload.get("loss_history"), list):
+            payload["loss_history"] = downsample_loss_history(payload["loss_history"])
+        if isinstance(payload.get("tail_log"), list):
+            payload["tail_log"] = sanitize_tail_log_lines(payload["tail_log"])
+        now = utcnow()
+        with self.store.db_lock(), self.store.Session() as session:
+            self.store.begin_immediate(session)
+            if key is not None:
+                existing = session.scalar(
+                    select(TrainRunRow).where(
+                        TrainRunRow.owner_id == owner_id,
+                        TrainRunRow.idempotency_key == key,
+                    )
+                )
+                if existing is not None:
+                    return _serialize_row(existing), False  # type: ignore[return-value]
+            row = TrainRunRow(
+                id=rid,
+                owner_id=owner_id,
+                dataset_id=dataset_id,
+                job_id=job_id,
+                parent_run_id=parent_run_id,
+                idempotency_key=key,
+                state=state,
+                version=0,
+                data=payload,
+                created_at=now,
+                updated_at=now,
+            )
+            session.add(row)
+            try:
+                session.commit()
+            except IntegrityError:
+                session.rollback()
+                if key is not None:
+                    existing = session.scalar(
+                        select(TrainRunRow).where(
+                            TrainRunRow.owner_id == owner_id,
+                            TrainRunRow.idempotency_key == key,
+                        )
+                    )
+                    if existing is not None:
+                        return _serialize_row(existing), False  # type: ignore[return-value]
+                raise
+            return _serialize_row(row), True  # type: ignore[return-value]
+
+    def get_train_run(self, owner_id: str, run_id: str) -> dict[str, Any] | None:
+        with self.store.db_lock(), self.store.Session() as session:
+            row = session.get(TrainRunRow, run_id)
+            if row is None or row.owner_id != owner_id:
+                return None
+            return _serialize_row(row)
+
+    def get_train_run_by_job(self, owner_id: str, job_id: str) -> dict[str, Any] | None:
+        with self.store.db_lock(), self.store.Session() as session:
+            row = session.scalar(
+                select(TrainRunRow).where(
+                    TrainRunRow.owner_id == owner_id,
+                    TrainRunRow.job_id == job_id,
+                )
+            )
+            return _serialize_row(row)
+
+    def list_train_runs(self, owner_id: str, *, dataset_id: str | None = None, limit: int = 100) -> list[dict[str, Any]]:
+        with self.store.db_lock(), self.store.Session() as session:
+            stmt = select(TrainRunRow).where(TrainRunRow.owner_id == owner_id, TrainRunRow.state != "deleted")
+            if dataset_id is not None:
+                stmt = stmt.where(TrainRunRow.dataset_id == dataset_id)
+            stmt = stmt.order_by(TrainRunRow.created_at.desc(), TrainRunRow.id.desc()).limit(max(1, int(limit)))
+            return [_serialize_row(r) for r in session.scalars(stmt).all() if r is not None]
+
+    def update_train_run(
+        self,
+        owner_id: str,
+        run_id: str,
+        patch: dict[str, Any],
+        *,
+        state: str | None = None,
+        job_id: str | None = None,
+    ) -> dict[str, Any] | None:
+        with self.store.db_lock(), self.store.Session() as session:
+            self.store.begin_immediate(session)
+            row = session.get(TrainRunRow, run_id)
+            if row is None or row.owner_id != owner_id:
+                return None
+            data = copy.deepcopy(row.data if isinstance(row.data, dict) else {})
+            for k, v in patch.items():
+                if k not in _RESERVED:
+                    data[k] = copy.deepcopy(v)
+            if isinstance(data.get("loss_history"), list):
+                data["loss_history"] = downsample_loss_history(data["loss_history"])
+            if isinstance(data.get("tail_log"), list):
+                data["tail_log"] = sanitize_tail_log_lines(data["tail_log"])
+            row.data = data
+            if state is not None:
+                row.state = state
+            if job_id is not None:
+                row.job_id = job_id
+            row.version = int(row.version or 0) + 1
+            row.updated_at = utcnow()
+            session.commit()
+            return _serialize_row(row)
+
+    def set_stop_control_atomic(
+        self,
+        owner_id: str,
+        run_id: str,
+        *,
+        mode: str,
+        reason: str,
+        now: float | None = None,
+        grace_deadline_epoch: float | None = None,
+    ) -> dict[str, Any] | None:
+        ts = float(time.time() if now is None else now)
+        with self.store.db_lock(), self.store.Session() as session:
+            self.store.begin_immediate(session)
+            row = session.get(TrainRunRow, run_id)
+            if row is None or row.owner_id != owner_id:
+                return None
+            apply_training_stop_control_in_tx(
+                session,
+                owner_id,
+                mode=mode,
+                reason=reason,
+                now=ts,
+                grace_deadline_epoch=grace_deadline_epoch,
+                run_id=run_id,
+            )
+            session.commit()
+            session.refresh(row)
+            return _serialize_row(row)
+
+    def create_checkpoint(
+        self,
+        owner_id: str,
+        run_id: str,
+        data: dict[str, Any],
+        *,
+        step: int | None = None,
+        state: str = "uploading",
+        checkpoint_id: str | None = None,
+    ) -> dict[str, Any]:
+        cid = checkpoint_id or f"tck_{uuid.uuid4().hex[:24]}"
+        payload = copy.deepcopy(data)
+        now = utcnow()
+        with self.store.db_lock(), self.store.Session() as session:
+            self.store.begin_immediate(session)
+            row = TrainCheckpointRow(
+                id=cid,
+                owner_id=owner_id,
+                run_id=run_id,
+                step=step,
+                state=state,
+                version=0,
+                data=payload,
+                created_at=now,
+                updated_at=now,
+            )
+            session.add(row)
+            session.commit()
+            return _serialize_row(row)  # type: ignore[return-value]
+
+    def get_checkpoint(self, owner_id: str, checkpoint_id: str) -> dict[str, Any] | None:
+        with self.store.db_lock(), self.store.Session() as session:
+            row = session.get(TrainCheckpointRow, checkpoint_id)
+            if row is None or row.owner_id != owner_id:
+                return None
+            return _serialize_row(row)
+
+    def list_checkpoints(self, owner_id: str, run_id: str) -> list[dict[str, Any]]:
+        with self.store.db_lock(), self.store.Session() as session:
+            rows = session.scalars(
+                select(TrainCheckpointRow)
+                .where(
+                    TrainCheckpointRow.owner_id == owner_id,
+                    TrainCheckpointRow.run_id == run_id,
+                )
+                .order_by(TrainCheckpointRow.step.asc(), TrainCheckpointRow.created_at.asc(), TrainCheckpointRow.id.asc())
+            ).all()
+            return [_serialize_row(r) for r in rows if r is not None]
+
+    def update_checkpoint(
+        self,
+        owner_id: str,
+        checkpoint_id: str,
+        patch: dict[str, Any],
+        *,
+        state: str | None = None,
+    ) -> dict[str, Any] | None:
+        with self.store.db_lock(), self.store.Session() as session:
+            self.store.begin_immediate(session)
+            row = session.get(TrainCheckpointRow, checkpoint_id)
+            if row is None or row.owner_id != owner_id:
+                return None
+            data = copy.deepcopy(row.data if isinstance(row.data, dict) else {})
+            for k, v in patch.items():
+                if k not in _RESERVED:
+                    data[k] = copy.deepcopy(v)
+            row.data = data
+            if state is not None:
+                row.state = state
+            row.version = int(row.version or 0) + 1
+            row.updated_at = utcnow()
+            session.commit()
+            return _serialize_row(row)
+
+    def create_fizgig_session(
+        self,
+        owner_id: str,
+        data: dict[str, Any],
+        *,
+        run_id: str | None = None,
+        job_id: str | None = None,
+        instance_id: str | None = None,
+        lease_id: str | None = None,
+        idempotency_key: str | None = None,
+        state: str = "starting",
+        session_id: str | None = None,
+    ) -> tuple[dict[str, Any], bool]:
+        """Idempotently create a fizgig_sessions record. Returns ``(record, created)``."""
+        key = str(idempotency_key).strip() if isinstance(idempotency_key, str) and idempotency_key.strip() else None
+        sid = session_id or f"fzs_{uuid.uuid4().hex[:24]}"
+        payload = copy.deepcopy(data)
+        payload.setdefault("drive_account_id", None)
+        payload.setdefault("actual_spec", None)
+        payload.setdefault("cu_baseline_at_start", 0.0)
+        payload.setdefault("reused_from_instance_id", None)
+        payload.setdefault("sync_state_enabled", False)
+        payload.setdefault("remote_port", 8081)
+        payload.setdefault("webui_auth_mode", "gateway_session")
+        payload.setdefault("training_active", False)
+        payload.setdefault("pending_sync_files", 0)
+        payload.setdefault("synced_checkpoint_count", 0)
+        payload.setdefault("close_reason", None)
+        now = utcnow()
+        with self.store.db_lock(), self.store.Session() as session:
+            self.store.begin_immediate(session)
+            if key is not None:
+                existing = session.scalar(
+                    select(FizgigSessionRow).where(
+                        FizgigSessionRow.owner_id == owner_id,
+                        FizgigSessionRow.idempotency_key == key,
+                    )
+                )
+                if existing is not None:
+                    return _serialize_row(existing), False  # type: ignore[return-value]
+            row = FizgigSessionRow(
+                id=sid,
+                owner_id=owner_id,
+                run_id=run_id,
+                job_id=job_id,
+                instance_id=instance_id,
+                lease_id=lease_id,
+                idempotency_key=key,
+                state=state,
+                version=0,
+                data=payload,
+                created_at=now,
+                updated_at=now,
+            )
+            session.add(row)
+            try:
+                session.commit()
+            except IntegrityError:
+                session.rollback()
+                if key is not None:
+                    existing = session.scalar(
+                        select(FizgigSessionRow).where(
+                            FizgigSessionRow.owner_id == owner_id,
+                            FizgigSessionRow.idempotency_key == key,
+                        )
+                    )
+                    if existing is not None:
+                        return _serialize_row(existing), False  # type: ignore[return-value]
+                raise
+            return _serialize_row(row), True  # type: ignore[return-value]
+
+    def get_fizgig_session(self, owner_id: str, session_id: str) -> dict[str, Any] | None:
+        with self.store.db_lock(), self.store.Session() as session:
+            row = session.get(FizgigSessionRow, session_id)
+            if row is None or row.owner_id != owner_id:
+                return None
+            return _serialize_row(row)
+
+    def get_active_fizgig_session(self, owner_id: str) -> dict[str, Any] | None:
+        with self.store.db_lock(), self.store.Session() as session:
+            row = session.scalar(
+                select(FizgigSessionRow)
+                .where(
+                    FizgigSessionRow.owner_id == owner_id,
+                    FizgigSessionRow.state.in_(tuple(ACTIVE_FIZGIG_SESSION_STATES)),
+                )
+                .order_by(FizgigSessionRow.created_at.desc(), FizgigSessionRow.id.desc())
+            )
+            return _serialize_row(row)
+
+    def get_fizgig_session_by_job(self, owner_id: str, job_id: str) -> dict[str, Any] | None:
+        with self.store.db_lock(), self.store.Session() as session:
+            row = session.scalar(
+                select(FizgigSessionRow).where(
+                    FizgigSessionRow.owner_id == owner_id,
+                    FizgigSessionRow.job_id == job_id,
+                )
+            )
+            return _serialize_row(row)
+
+    def get_fizgig_session_by_instance(
+        self, owner_id: str, instance_id: str, *, active_only: bool = True
+    ) -> dict[str, Any] | None:
+        with self.store.db_lock(), self.store.Session() as session:
+            stmt = select(FizgigSessionRow).where(
+                FizgigSessionRow.owner_id == owner_id,
+                FizgigSessionRow.instance_id == instance_id,
+            )
+            if active_only:
+                stmt = stmt.where(FizgigSessionRow.state.in_(tuple(ACTIVE_FIZGIG_SESSION_STATES)))
+            stmt = stmt.order_by(FizgigSessionRow.created_at.desc(), FizgigSessionRow.id.desc())
+            return _serialize_row(session.scalar(stmt))
+
+    def list_fizgig_sessions(self, owner_id: str, *, limit: int = 50) -> list[dict[str, Any]]:
+        with self.store.db_lock(), self.store.Session() as session:
+            rows = session.scalars(
+                select(FizgigSessionRow)
+                .where(FizgigSessionRow.owner_id == owner_id)
+                .order_by(FizgigSessionRow.created_at.desc(), FizgigSessionRow.id.desc())
+                .limit(max(1, int(limit)))
+            ).all()
+            return [_serialize_row(r) for r in rows if r is not None]
+
+    def update_fizgig_session(
+        self,
+        owner_id: str,
+        session_id: str,
+        patch: dict[str, Any],
+        *,
+        state: str | None = None,
+        instance_id: str | None = None,
+        lease_id: str | None = None,
+    ) -> dict[str, Any] | None:
+        with self.store.db_lock(), self.store.Session() as session:
+            self.store.begin_immediate(session)
+            row = session.get(FizgigSessionRow, session_id)
+            if row is None or row.owner_id != owner_id:
+                return None
+            data = copy.deepcopy(row.data if isinstance(row.data, dict) else {})
+            for k, v in patch.items():
+                if k not in _RESERVED:
+                    data[k] = copy.deepcopy(v)
+            row.data = data
+            if state is not None:
+                row.state = state
+            if instance_id is not None:
+                row.instance_id = instance_id
+            if lease_id is not None:
+                row.lease_id = lease_id
+            row.version = int(row.version or 0) + 1
+            row.updated_at = utcnow()
+            session.commit()
+            return _serialize_row(row)
+
+    def count_uncleaned_train_runs(self, owner_id: str, *, drive_account_id: str | None = None) -> int:
+        with self.store.db_lock(), self.store.Session() as session:
+            rows = session.scalars(
+                select(TrainRunRow).where(
+                    TrainRunRow.owner_id == owner_id,
+                    TrainRunRow.state != "deleted",
+                )
+            ).all()
+            matched = [r for r in rows if is_uncleaned_train_run_row(r)]
+            if drive_account_id is None:
+                return len(matched)
+            return sum(
+                1
+                for r in matched
+                if isinstance(r.data, dict) and r.data.get("drive_account_id") == drive_account_id
+            )
+
+    def count_active_fizgig_sessions(self, owner_id: str, *, drive_account_id: str | None = None) -> int:
+        with self.store.db_lock(), self.store.Session() as session:
+            rows = session.scalars(
+                select(FizgigSessionRow).where(
+                    FizgigSessionRow.owner_id == owner_id,
+                    FizgigSessionRow.state.in_(tuple(ACTIVE_FIZGIG_SESSION_STATES)),
+                )
+            ).all()
+            if drive_account_id is None:
+                return len(rows)
+            return sum(
+                1
+                for r in rows
+                if isinstance(r.data, dict) and r.data.get("drive_account_id") == drive_account_id
+            )
+
+    def list_pinned_state_folder_ids(self, owner_id: str) -> set[str]:
+        """Return Drive state folder IDs pinned by active/queued child resume train_runs."""
+        with self.store.db_lock(), self.store.Session() as session:
+            rows = session.scalars(
+                select(TrainRunRow).where(
+                    TrainRunRow.owner_id == owner_id,
+                    TrainRunRow.state.in_(tuple(ACTIVE_TRAIN_RUN_STATES)),
+                )
+            ).all()
+            pinned: set[str] = set()
+            for r in rows:
+                fid = (r.data or {}).get("pinned_state_folder_id") if isinstance(r.data, dict) else None
+                if isinstance(fid, str) and fid.strip():
+                    pinned.add(fid.strip())
+            return pinned
+
+    def list_referenced_dataset_item_ids(self, owner_id: str, dataset_id: str | None = None) -> set[str]:
+        """Return item IDs referenced by active or resumable train_run manifests (soft-delete guard)."""
+        with self.store.db_lock(), self.store.Session() as session:
+            stmt = select(TrainRunRow).where(
+                TrainRunRow.owner_id == owner_id,
+                TrainRunRow.state.in_(tuple(ACTIVE_TRAIN_RUN_STATES | RESUMABLE_TRAIN_RUN_STATES)),
+            )
+            if dataset_id is not None:
+                stmt = stmt.where(TrainRunRow.dataset_id == dataset_id)
+            rows = session.scalars(stmt).all()
+            refs: set[str] = set()
+            for row in rows:
+                if not is_resumable_or_active_train_run_row(row):
+                    continue
+                data = row.data if isinstance(row.data, dict) else {}
+                manifest = data.get("manifest") if isinstance(data.get("manifest"), dict) else {}
+                for iid in manifest.get("referenced_item_ids") or ():
+                    if isinstance(iid, str) and iid.strip():
+                        refs.add(iid.strip())
+            return refs
+
+    def list_referenced_base_model_refs(self, owner_id: str) -> list[tuple[str, dict[str, Any]]]:
+        """Return ``(model_id, ref_entry)`` pairs referenced by active/resumable train_runs & active fizgig_sessions."""
+        refs: list[tuple[str, dict[str, Any]]] = []
+        with self.store.db_lock(), self.store.Session() as session:
+            run_rows = session.scalars(
+                select(TrainRunRow).where(
+                    TrainRunRow.owner_id == owner_id,
+                    TrainRunRow.state.in_(tuple(ACTIVE_TRAIN_RUN_STATES | RESUMABLE_TRAIN_RUN_STATES)),
+                )
+            ).all()
+            for row in run_rows:
+                if not is_resumable_or_active_train_run_row(row):
+                    continue
+                data = row.data if isinstance(row.data, dict) else {}
+                base_models = data.get("base_models") if isinstance(data.get("base_models"), dict) else {}
+                run_name = str(data.get("name") or row.id)
+                ref_entry = {
+                    "workflow_id": row.id,
+                    "source": "lora_train",
+                    "path": f"train-run:{run_name}",
+                }
+                seen_in_run: set[str] = set()
+                for val in base_models.values():
+                    mid = val.get("model_id") if isinstance(val, dict) else (val if isinstance(val, str) else None)
+                    if isinstance(mid, str) and mid.strip() and mid.strip() not in seen_in_run:
+                        seen_in_run.add(mid.strip())
+                        refs.append((mid.strip(), ref_entry))
+
+            sess_rows = session.scalars(
+                select(FizgigSessionRow).where(
+                    FizgigSessionRow.owner_id == owner_id,
+                    FizgigSessionRow.state.in_(tuple(ACTIVE_FIZGIG_SESSION_STATES)),
+                )
+            ).all()
+            for srow in sess_rows:
+                sdata = srow.data if isinstance(srow.data, dict) else {}
+                ref_entry = {
+                    "workflow_id": srow.id,
+                    "source": "fizgig_native",
+                    "path": f"fizgig-session:{srow.id}",
+                }
+                seen_in_sess: set[str] = set()
+                mounted_base = sdata.get("mounted_base_models") if isinstance(sdata.get("mounted_base_models"), dict) else {}
+                for arch_val in mounted_base.values():
+                    if isinstance(arch_val, dict):
+                        for val in arch_val.values():
+                            mid = val.get("model_id") if isinstance(val, dict) else (val if isinstance(val, str) else None)
+                            if isinstance(mid, str) and mid.strip() and mid.strip() not in seen_in_sess:
+                                seen_in_sess.add(mid.strip())
+                                refs.append((mid.strip(), ref_entry))
+                    elif isinstance(arch_val, str) and arch_val.strip() and arch_val.strip() not in seen_in_sess:
+                        seen_in_sess.add(arch_val.strip())
+                        refs.append((arch_val.strip(), ref_entry))
+                for lora in sdata.get("mounted_loras") or ():
+                    if not isinstance(lora, dict):
+                        continue
+                    if lora.get("source_kind") == "model_library":
+                        mid = lora.get("model_id") or lora.get("id")
+                        if isinstance(mid, str) and mid.strip() and mid.strip() not in seen_in_sess:
+                            seen_in_sess.add(mid.strip())
+                            refs.append((mid.strip(), ref_entry))
+        return refs
 
 
 def compute_tag_frequencies(items: list[dict[str, Any]], *, top_n: int = 60) -> list[dict[str, Any]]:

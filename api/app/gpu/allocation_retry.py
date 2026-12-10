@@ -23,7 +23,7 @@ from app.db import utcnow
 from .colab import _HIGH_MEM_ONLY_ACCELERATORS
 from .compute import GpuConfig
 from .cu_guard import CuGuardService
-from .instances import POOL_NATIVE, POOL_REVERSE, job_pool
+from .instances import POOL_NATIVE, POOL_REVERSE, POOL_TRAINING, job_pool
 from .rates import dynamic_rate_map, length_factor, minute_rate, mode_param
 from .rates import estimate as estimate_units
 from .repository import GpuAccountRow, GpuCredentialRow, GpuEventRow, GpuExecutionRow, GpuJobRow, GpuLeaseRow
@@ -71,6 +71,7 @@ GLOBAL_FATAL_CODES = frozenset({
     "gpu_execution_prepare_failed",
     "creation_lease_unavailable",
     "reverse_stage_queue_timeout",
+    "TRAINING_SLOT_OCCUPIED",
 })
 
 CREDENTIAL_FATAL_CODES = frozenset({
@@ -83,6 +84,8 @@ ACCOUNT_FATAL_CODES = CREDENTIAL_FATAL_CODES | frozenset({
     "CU_BALANCE_FLOOR_REACHED",
     "NATIVE_SSH_CU_REQUIRED",
     "NATIVE_SSH_CLI_REQUIRED",
+    "NATIVE_SSH_FORBIDDEN",
+    "NATIVE_SSH_UNSUPPORTED",
     "ACCOUNT_UNAVAILABLE",
     "ACCOUNT_NOT_FOUND",
     "ACCOUNT_DISABLED",
@@ -253,6 +256,21 @@ def is_reverse_job(job: Mapping[str, Any]) -> bool:
     return isinstance(job, Mapping) and job.get("job_kind") == "image_reverse"
 
 
+def is_training_job(job: Mapping[str, Any]) -> bool:
+    return isinstance(job, Mapping) and job_pool(job) == POOL_TRAINING
+
+
+def is_fizgig_native_job(job: Mapping[str, Any]) -> bool:
+    if not isinstance(job, Mapping):
+        return False
+    snapshot = job.get("snapshot") if isinstance(job.get("snapshot"), Mapping) else {}
+    return bool(
+        job.get("job_kind") == "fizgig_native"
+        or job.get("workflow_key") == "tool/fizgig-native"
+        or snapshot.get("fizgig_native") is True
+    )
+
+
 def is_smoke_job(job: Mapping[str, Any]) -> bool:
     if not isinstance(job, Mapping):
         return False
@@ -268,6 +286,10 @@ def is_smoke_job(job: Mapping[str, Any]) -> bool:
 
 
 def _notification_pool(job: Mapping[str, Any]) -> str:
+    if is_fizgig_native_job(job):
+        return "fizgig_native"
+    if is_training_job(job):
+        return "lora_train"
     if is_reverse_job(job):
         return "image_reverse"
     return job_pool(job)
@@ -302,9 +324,19 @@ def is_retry_eligible_job(job: Mapping[str, Any]) -> bool:
     if job.get("allocation_confirmed_ready") is True:
         return False
     pool = job_pool(job)
-    if pool not in {POOL_NATIVE, POOL_REVERSE}:
+    if pool not in {POOL_NATIVE, POOL_REVERSE, POOL_TRAINING}:
         return False
-    if is_reverse_job(job):
+    if pool == POOL_TRAINING:
+        if (
+            job.get("hot_reuse") is True
+            or policy.get("hot_reuse") is True
+            or job.get("reused_from_instance_id")
+            or policy.get("reused_from_instance_id")
+        ):
+            return False
+        if not _is_gpu_requested_spec(job):
+            return False
+    elif is_reverse_job(job):
         req = job.get("reverse_request") if isinstance(job.get("reverse_request"), Mapping) else {}
         if req.get("borrowed_native") is True or req.get("target_mode") == "reuse_instance":
             return False
@@ -412,18 +444,33 @@ def build_candidate_specs(
     ordered_rest = [entry[2] for entry in rest_entries]
 
     reverse = is_reverse_job(job)
+    training = is_training_job(job)
     reverse_models: list[dict[str, Any]] = []
     if reverse:
         from .reverse_models import MODELS, check_reverse_models_compute_eligibility, reverse_job_model_keys
 
         reverse_models = [MODELS[k] for k in reverse_job_model_keys(job) if k in MODELS]
 
-    candidates: list[dict[str, str]] = [initial] if initial else []
+    min_training_vram = 0
+    if training:
+        from .train_repository import spec_meets_training_vram, training_min_vram_gb
+
+        min_training_vram = training_min_vram_gb(job)
+
+    candidates: list[dict[str, str]] = []
+    if initial is not None:
+        if not training or spec_meets_training_vram(initial, min_training_vram):
+            candidates.append(initial)
     for candidate in ordered_rest:
         if reverse:
             if initial is not None and compare_specs(candidate, initial, order_table) != "higher":
                 continue
             if reverse_models and not check_reverse_models_compute_eligibility(reverse_models, {"key": candidate})[0]:
+                continue
+        elif training:
+            if initial is not None and compare_specs(candidate, initial, order_table) != "higher":
+                continue
+            if not spec_meets_training_vram(candidate, min_training_vram):
                 continue
         candidates.append(candidate)
     return candidates
@@ -491,7 +538,7 @@ def _resolve_candidate_accounts_in_tx(
     from .native_connection import SSH, resolve_lease_connection_mode
     from .repository import GpuAllocationCursorRow
 
-    native_ssh = resolve_lease_connection_mode(job) == SSH
+    native_ssh = resolve_lease_connection_mode(job) == SSH or is_fizgig_native_job(job)
     strategy = extract_job_strategy(job)
     acct_rows = session.scalars(select(GpuAccountRow).where(GpuAccountRow.owner_id == owner_id)).all()
     alias_map: dict[str, str] = {}
@@ -830,6 +877,48 @@ def mark_reconciling(
     return repo.update("jobs", job["id"], {"allocation_retry": state}, job.get("owner_id"))
 
 
+def sync_training_allocation_result(
+    repo,
+    job: Mapping[str, Any],
+    *,
+    actual_spec: Mapping[str, Any] | None = None,
+) -> None:
+    """Persist resolved actual_spec and final account_id back to instance, train_runs & fizgig_sessions."""
+    if not is_training_job(job):
+        return
+    owner_id = job.get("owner_id")
+    job_id = job.get("id")
+    if not owner_id or not job_id:
+        return
+    norm = _normalize_spec_dict(actual_spec or job.get("actual_spec") or job.get("requested_spec"))
+    account_id = job.get("account_id")
+    instance_id = job.get("instance_id")
+    lease_id = job.get("lease_id")
+    unit_rate = job.get("unit_rate")
+    store = _base_store(repo)
+    if norm is not None and job.get("actual_spec") != norm and hasattr(repo, "update"):
+        repo.update("jobs", job_id, {"actual_spec": copy.deepcopy(norm)}, owner_id)
+    if instance_id and norm is not None and hasattr(repo, "get") and hasattr(repo, "update"):
+        inst = repo.get("instances", instance_id, owner_id)
+        if inst is not None and inst.get("actual_spec") != norm:
+            repo.update("instances", instance_id, {"actual_spec": copy.deepcopy(norm)}, owner_id)
+    if hasattr(store, "db_lock") and hasattr(store, "Session"):
+        from .train_repository import sync_training_allocation_in_tx
+
+        with store.db_lock(), store.Session.begin() as session:
+            store.begin_immediate(session)
+            sync_training_allocation_in_tx(
+                session,
+                owner_id,
+                job_id,
+                actual_spec=norm,
+                account_id=account_id if isinstance(account_id, str) and account_id else None,
+                instance_id=instance_id if isinstance(instance_id, str) and instance_id else None,
+                lease_id=lease_id if isinstance(lease_id, str) and lease_id else None,
+                unit_rate=float(unit_rate) if isinstance(unit_rate, (int, float)) and not isinstance(unit_rate, bool) else None,
+            )
+
+
 def mark_succeeded(
     repo,
     job: dict[str, Any],
@@ -849,16 +938,29 @@ def mark_succeeded(
     state["next_account_alias"] = None
     state["cu_unverified_retries"] = 0
     state["cu_unverified_since"] = None
+    norm_actual: dict[str, str] | None = None
     if actual_spec:
         norm = _normalize_spec_dict(actual_spec)
         if norm:
             state["current_spec"] = norm
+            norm_actual = norm
+    if norm_actual is None and isinstance(state.get("current_spec"), Mapping):
+        norm_actual = _normalize_spec_dict(state.get("current_spec"))
     if job.get("account_id"):
         state["current_account_id"] = job["account_id"]
     if job.get("account_alias_snapshot"):
         state["current_account_alias"] = job["account_alias_snapshot"]
     state["updated_at"] = now
-    updated = repo.update("jobs", job["id"], {"allocation_retry": state}, job.get("owner_id"))
+    job_patch: dict[str, Any] = {"allocation_retry": state}
+    if norm_actual is not None:
+        job_patch["actual_spec"] = copy.deepcopy(norm_actual)
+    updated = repo.update("jobs", job["id"], job_patch, job.get("owner_id"))
+    if is_training_job(updated) and updated.get("owner_id"):
+        sync_training_allocation_result(
+            repo,
+            updated,
+            actual_spec=norm_actual or _normalize_spec_dict(updated.get("requested_spec")),
+        )
     if (int(state.get("retries_used") or 0) > 0 or int(state.get("attempt") or 1) > 1) and job.get("owner_id"):
         from app import telegram_notify
 
@@ -945,6 +1047,13 @@ def _recalculate_cost_fields(repo, session, owner_id: str, jdata: Mapping[str, A
     if pool == POOL_NATIVE:
         rate = minute_rate({"key": next_spec}, fallback_rate=cfg.unit_rate, dynamic_rates=dyn_rates)
         return {"unit_rate": rate}
+    if pool == POOL_TRAINING:
+        from app.config import settings
+
+        rate = minute_rate({"key": next_spec}, fallback_rate=cfg.unit_rate, dynamic_rates=dyn_rates)
+        cap = int(jdata.get("max_runtime_minutes") or settings.lora_train_max_runtime_minutes)
+        units = round(rate * cap, 4) if rate is not None else None
+        return {"unit_rate": rate, "estimated_units": units}
     if is_reverse_job(jdata) or jdata.get("system_smoke") is True or (
         isinstance(jdata.get("snapshot"), Mapping) and jdata["snapshot"].get("system_smoke") is True
     ):

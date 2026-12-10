@@ -295,6 +295,22 @@ def analyze_model_references(
     scan_error: str | None = None
     scanned_workflow_count = 0
 
+    # Stage 2: protect base models / LoRAs referenced by active/resumable train_runs & active fizgig_sessions
+    training_ref_pairs: list[tuple[str, dict[str, Any]]] = []
+    if hasattr(repo, "store"):
+        from .train_repository import TrainRepository
+
+        training_ref_pairs = TrainRepository(repo.store).list_referenced_base_model_refs(owner_id)
+        for mid, ref_entry in training_ref_pairs:
+            if mid in active_refs:
+                active_refs[mid].append(ref_entry)
+    training_refs_digest = digest(
+        sorted(
+            (mid, str(ref.get("workflow_id") or ""), str(ref.get("source") or ""))
+            for mid, ref in training_ref_pairs
+        )
+    )
+
     if workflow_docs is not None:
         # Direct injection path (used in tests or pre-loaded callers)
         for wf in workflow_docs:
@@ -392,7 +408,13 @@ def analyze_model_references(
                             for src, m in tasks
                         )
                     )
-                    cache_key = (owner_id, str(resolved_account_id or "default"), wf_digest, models_digest)
+                    cache_key = (
+                        owner_id,
+                        str(resolved_account_id or "default"),
+                        wf_digest,
+                        models_digest,
+                        training_refs_digest,
+                    )
                     if not force_refresh and not scan_truncated:
                         with _REF_CACHE_LOCK:
                             cached = _REF_CACHE.get(cache_key)

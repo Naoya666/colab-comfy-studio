@@ -115,6 +115,13 @@ EVENT_CATALOG: tuple[dict[str, Any], ...] = (
         "label": "模型库后台下载 / 校验 / 上传 Drive 结果",
         "description": "从 Hugging Face / Civitai / 外链下载并校验上传 Drive 完成或失败。",
     },
+    {
+        "key": "lora_training",
+        "priority": "P1",
+        "default": True,
+        "label": "LoRA 炼丹进展 / 抢占可续训 / 原生 Fizgig 就绪",
+        "description": "轻炼丹完成、早停、失败、Colab 抢占转可续训（interrupted_resumable），或原生 Fizgig 工作台启动就绪/失败时通知。",
+    },
     # P2 — 默认不勾选：任务产出与定时摘要
     {
         "key": "batch_summary",
@@ -1145,6 +1152,9 @@ def _pool_label(pool: str | None) -> str:
         "native": "原生 ComfyUI",
         "reverse": "图片反推",
         "cpu_transfer": "CPU 模型传输",
+        "training": "LoRA 炼丹",
+        "lora_train": "轻炼丹",
+        "fizgig_native": "原生 Fizgig",
         "image_reverse": "图片反推",
         "dataset_caption": "批量打标",
     }.get(str(pool or ""), str(pool or "GPU"))
@@ -1163,6 +1173,7 @@ def notify_cu_fuse_in_tx(
     balance: float | None = None,
     min_balance: float | None = None,
     native: bool = False,
+    pool: str | None = None,
     dedupe_key: str | None = None,
     now: float | None = None,
 ) -> dict[str, Any] | None:
@@ -1178,7 +1189,8 @@ def notify_cu_fuse_in_tx(
         lim_txt = f" / 上限 {daily_limit:g} CU" if daily_limit is not None else ""
         lines.append(("今日实耗", f"{today_cu:g} CU{lim_txt}"))
     if instance_id:
-        lines.append(("实例", f"{instance_id[:12]}（{'原生 ComfyUI' if native else '创作实例'}）"))
+        inst_kind = "炼丹实例" if pool == "training" else ("原生 ComfyUI" if native else "创作实例")
+        lines.append(("实例", f"{instance_id[:12]}（{inst_kind}）"))
     return enqueue_in_tx(
         session,
         owner_id,
@@ -1539,17 +1551,164 @@ def notify_allocation_retry(
             ("停止原因", reason or "抢卡未能获得可用 GPU"),
         ]
         dedupe = f"alloc_retry_stop:{job_id}"
+    link_target = (
+        "train/fizgig"
+        if pool == "fizgig_native"
+        else "train/runs"
+        if pool in {"training", "lora_train"}
+        else "native"
+        if pool == "native"
+        else "jobs"
+    )
     kwargs = dict(
         dedupe_key=dedupe,
         cooldown_seconds=3600,
         project_id=project_id,
-        link_url=_site_link("native" if pool == "native" else "jobs"),
+        link_url=_site_link(link_target),
         link_label="查看任务状态",
         now=now,
     )
     if session is not None:
         return enqueue_in_tx(session, owner_id, "allocation_retry", title, lines, **kwargs)
     return enqueue(store_or_repo, owner_id, "allocation_retry", title, lines, **kwargs)
+
+
+def _training_event_payload(
+    *,
+    status: str,
+    run_id: str | None = None,
+    session_id: str | None = None,
+    name: str | None = None,
+    arch: str | None = None,
+    spec: Any = None,
+    verified_epoch: int | None = None,
+    cu_spent: float | None = None,
+    reason: str | None = None,
+    fizgig_url: str | None = None,
+) -> tuple[str, list[tuple[str, Any]], str, str, str]:
+    target_id = run_id or session_id or "training"
+    is_fizgig = status in {"fizgig_ready", "fizgig_failed"} or (session_id is not None and run_id is None)
+    title_map = {
+        "completed": "LoRA 炼丹已完成",
+        "stopped_early": "LoRA 炼丹已安全保存并早停",
+        "interrupted_resumable": "LoRA 炼丹被抢占中断（可一键续训）",
+        "failed": "LoRA 炼丹失败",
+        "fizgig_ready": "原生 Fizgig 工作台已就绪",
+        "fizgig_failed": "原生 Fizgig 工作台启动失败",
+    }
+    title = title_map.get(status, f"LoRA 炼丹状态变更（{status}）")
+    lines: list[tuple[str, Any]] = []
+    if name:
+        lines.append(("任务名称", name))
+    if arch:
+        lines.append(("底模架构", arch))
+    if spec is not None:
+        lines.append(("GPU 规格", _spec_text(spec)))
+    if status == "interrupted_resumable" and verified_epoch is not None:
+        lines.append(("可续训状态", f"已核验至 Epoch {verified_epoch}，可在炼丹详情页一键 --resume 续训"))
+    if cu_spent is not None:
+        try:
+            lines.append(("本轮消耗", f"{float(cu_spent):.3f} CU"))
+        except (TypeError, ValueError):
+            pass
+    if reason:
+        lines.append(("说明", reason))
+    dedupe = f"lora_train:{target_id}:{status}"
+    if is_fizgig:
+        link_url = fizgig_url or _site_link("train/fizgig")
+        link_label = "打开原生 Fizgig" if (status == "fizgig_ready" and fizgig_url) else "前往原生 Fizgig 工作台"
+    else:
+        link_url = _site_link("train/runs")
+        link_label = "前往炼丹工作台续训" if status == "interrupted_resumable" else "查看炼丹详情"
+    return title, lines, dedupe, link_url, link_label
+
+
+def notify_training_event_in_tx(
+    session,
+    owner_id: str,
+    *,
+    status: str,
+    run_id: str | None = None,
+    session_id: str | None = None,
+    name: str | None = None,
+    arch: str | None = None,
+    spec: Any = None,
+    verified_epoch: int | None = None,
+    cu_spent: float | None = None,
+    reason: str | None = None,
+    fizgig_url: str | None = None,
+    project_id: str | None = None,
+    now: float | None = None,
+) -> dict[str, Any] | None:
+    title, lines, dedupe, link_url, link_label = _training_event_payload(
+        status=status,
+        run_id=run_id,
+        session_id=session_id,
+        name=name,
+        arch=arch,
+        spec=spec,
+        verified_epoch=verified_epoch,
+        cu_spent=cu_spent,
+        reason=reason,
+        fizgig_url=fizgig_url,
+    )
+    return enqueue_in_tx(
+        session,
+        owner_id,
+        "lora_training",
+        title,
+        lines,
+        dedupe_key=dedupe,
+        cooldown_seconds=3600,
+        project_id=project_id,
+        link_url=link_url,
+        link_label=link_label,
+        now=now,
+    )
+
+
+def notify_training_event(
+    store_or_repo,
+    owner_id: str,
+    *,
+    status: str,
+    run_id: str | None = None,
+    session_id: str | None = None,
+    name: str | None = None,
+    arch: str | None = None,
+    spec: Any = None,
+    verified_epoch: int | None = None,
+    cu_spent: float | None = None,
+    reason: str | None = None,
+    fizgig_url: str | None = None,
+    project_id: str | None = None,
+    now: float | None = None,
+) -> dict[str, Any] | None:
+    title, lines, dedupe, link_url, link_label = _training_event_payload(
+        status=status,
+        run_id=run_id,
+        session_id=session_id,
+        name=name,
+        arch=arch,
+        spec=spec,
+        verified_epoch=verified_epoch,
+        cu_spent=cu_spent,
+        reason=reason,
+        fizgig_url=fizgig_url,
+    )
+    return enqueue(
+        store_or_repo,
+        owner_id,
+        "lora_training",
+        title,
+        lines,
+        dedupe_key=dedupe,
+        cooldown_seconds=3600,
+        project_id=project_id,
+        link_url=link_url,
+        link_label=link_label,
+        now=now,
+    )
 
 
 def notify_auto_recovery_in_tx(
@@ -1842,6 +2001,9 @@ def notify_instance_bill_in_tx(
 ) -> dict[str, Any] | None:
     kind_label = {
         "native_comfy": "原生 ComfyUI",
+        "lora_train": "轻炼丹",
+        "fizgig_native": "原生 Fizgig",
+        "dataset_caption": "批量打标",
         "single_job": "单任务实例",
         "smart_reuse": "复用实例",
         "multi_domain": "跨域复用实例",

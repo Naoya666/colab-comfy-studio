@@ -598,10 +598,8 @@ class DatasetService:
         return updated
 
     def _referenced_item_ids(self, dataset_id: str) -> set[str]:
-        """Placeholder hook for Stage 2 active/resumable train_run manifest item references."""
-        # Stage 2 (`0018_lora_training_runs`) will inspect active/resumable train_runs here.
-        del dataset_id
-        return set()
+        """Return item IDs referenced by active or resumable train_run manifests."""
+        return self.train_repo.list_referenced_dataset_item_ids(self.owner_id, dataset_id)
 
     def delete_dataset(
         self,

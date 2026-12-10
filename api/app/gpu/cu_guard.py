@@ -8,6 +8,7 @@ import uuid
 from sqlalchemy import select
 
 from app.common import APIError
+from app.config import settings
 from app.db import utcnow
 
 from . import ccu
@@ -225,14 +226,23 @@ class CuGuardService:
                         or data.get("native_comfy")
                         or (lease and (lease.data or {}).get("native_comfy"))
                     )
+                    is_training = data.get("instance_pool") == "training"
                     lease_data = self.repo._row(lease) if lease and lease.owner_id == owner and lease.state != "deleted" else None
                     ssh_drain = resolve_lease_connection_mode(lease_data) == SSH
                     if forced and lease_data and NativeSshSessionRef.from_lease(lease_data) and not lease_data.get("force_stop"):
                         disconnected.append(lease_data)
+                    now_ts = float(self.clock())
+                    grace_deadline: float | None = None
+                    if is_training and not forced:
+                        hard_dl = data.get("hard_deadline_at")
+                        raw_grace = now_ts + float(settings.lora_train_graceful_upload_timeout_seconds)
+                        grace_deadline = min(raw_grace, float(hard_dl)) if isinstance(hard_dl, (int, float)) else raw_grace
                     if data.get("cu_fuse") == level:
                         inst_patch = {}
                         if native and not data.get("native_draining"):
                             inst_patch["native_draining"] = True
+                        if is_training and data.get("retention_mode") != "save":
+                            inst_patch["retention_mode"] = "save"
                         if not forced and not ssh_drain and instance.state == "retained_idle":
                             instance.state = "releasing"
                             inst_patch.update(state="releasing", cu_fuse_previous_state="retained_idle")
@@ -243,6 +253,19 @@ class CuGuardService:
                                 manual_stop_requested=True,
                                 fuse_forced_stop=True,
                                 force_stop=True,
+                            )
+                        if is_training:
+                            from .train_repository import apply_training_stop_control_in_tx
+
+                            apply_training_stop_control_in_tx(
+                                session,
+                                owner,
+                                mode="force_abort" if forced else "save_and_stop",
+                                reason=level,
+                                now=now_ts,
+                                grace_deadline_epoch=now_ts if forced else grace_deadline,
+                                job_id=job_id,
+                                instance_id=instance.id,
                             )
                         if inst_patch:
                             instance.data = {**data, **inst_patch, "state": instance.state}
@@ -261,6 +284,20 @@ class CuGuardService:
                                 lease.version += 1
                         continue
                     patch = {"cu_fuse": level}
+                    if is_training:
+                        patch["retention_mode"] = "save"
+                        from .train_repository import apply_training_stop_control_in_tx
+
+                        apply_training_stop_control_in_tx(
+                            session,
+                            owner,
+                            mode="force_abort" if forced else "save_and_stop",
+                            reason=level,
+                            now=now_ts,
+                            grace_deadline_epoch=now_ts if forced else grace_deadline,
+                            job_id=job_id,
+                            instance_id=instance.id,
+                        )
                     if forced:
                         patch.update(manual_stop_requested=True, fuse_forced_stop=True, force_stop=True)
                         if job_id:
@@ -288,8 +325,15 @@ class CuGuardService:
                                       **({"native_draining": True} if native else {}),
                                       **({"force_stop": True} if forced else {})}
                         lease.version += 1
-                    message = "触发余额底线强制熔断，立即停止实例止损" if forced else (
-                        "触发今日 CU 上限温和熔断，原生 ComfyUI 队列排空后释放实例" if native
+                    message = (
+                        "触发余额底线强制熔断，立即强停炼丹实例止损"
+                        if (forced and is_training)
+                        else "触发余额底线强制熔断，立即停止实例止损"
+                        if forced
+                        else "触发今日 CU 上限温和熔断，已向炼丹实例下发保存并早停指令（save_and_stop），存盘上传后释放实例"
+                        if is_training
+                        else "触发今日 CU 上限温和熔断，原生 ComfyUI 队列排空后释放实例"
+                        if native
                         else "触发今日 CU 上限温和熔断，当前任务完成后释放实例"
                     )
                     session.add(GpuEventRow(id=uuid.uuid4().hex, owner_id=owner, project_id=instance.project_id,
@@ -308,6 +352,7 @@ class CuGuardService:
                         balance=(hard_info or {}).get("balance"),
                         min_balance=state.get("min_balance_cu"),
                         native=native,
+                        pool=data.get("instance_pool"),
                         dedupe_key=f"cu_fuse_inst:{level}:{instance.id}",
                         now=self.clock(),
                     )

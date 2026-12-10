@@ -118,9 +118,16 @@ class ModelLibrary:
             if hasattr(self.repo, "store"):
                 from .train_repository import TrainRepository
 
-                dataset_count = TrainRepository(self.repo.store).count_active_datasets(self.owner)
+                train_repo = TrainRepository(self.repo.store)
+                dataset_count = train_repo.count_active_datasets(self.owner)
                 if dataset_count > 0:
                     raise ModelError(f"已有 {dataset_count} 个炼丹数据集存储于当前 Drive，不能直接切换存储账号")
+                run_count = train_repo.count_uncleaned_train_runs(self.owner)
+                if run_count > 0:
+                    raise ModelError(f"已有 {run_count} 条未清理的炼丹记录存储于当前 Drive，不能直接切换存储账号")
+                session_count = train_repo.count_active_fizgig_sessions(self.owner)
+                if session_count > 0:
+                    raise ModelError(f"已有 {session_count} 个活跃的原生 Fizgig 会话绑定当前 Drive，不能直接切换存储账号")
         ident = hashlib.sha256(f"model-storage:{self.owner}".encode()).hexdigest()
         data = {"kind": "model_library_storage", "account_id": resolved}
         if old.get("id"):

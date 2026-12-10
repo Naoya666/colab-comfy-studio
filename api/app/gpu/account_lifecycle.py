@@ -34,7 +34,14 @@ from .repository import (
     GpuOperationRow,
     ModelLibraryRow,
 )
-from .train_repository import TrainDatasetRow
+from .train_repository import (
+    ACTIVE_FIZGIG_SESSION_STATES,
+    ACTIVE_TRAIN_RUN_STATES,
+    FizgigSessionRow,
+    TrainDatasetRow,
+    TrainRunRow,
+    is_uncleaned_train_run_row,
+)
 
 _COMPUTE_BINDINGS = {"native_api", "model_transfer"}
 _COPY_FIELDS = {"drive_account_id", "allow_allocation", "workflows"}
@@ -79,6 +86,22 @@ def _inventory(session, owner, account_id, accounts):
             TrainDatasetRow.state != "deleted",
         )
     ).all()
+    uncleaned_runs = [
+        row
+        for row in session.scalars(
+            select(TrainRunRow).where(
+                TrainRunRow.owner_id == owner,
+                TrainRunRow.state != "deleted",
+            )
+        ).all()
+        if is_uncleaned_train_run_row(row)
+    ]
+    active_fizgig_sessions = session.scalars(
+        select(FizgigSessionRow).where(
+            FizgigSessionRow.owner_id == owner,
+            FizgigSessionRow.state.in_(tuple(ACTIVE_FIZGIG_SESSION_STATES)),
+        )
+    ).all()
     if account_id in {storage_id, resolved}:
         count = session.scalar(select(func.count()).select_from(ModelLibraryRow).where(ModelLibraryRow.owner_id == owner)) or 0
         dataset_count = sum(
@@ -86,17 +109,33 @@ def _inventory(session, owner, account_id, accounts):
             for ds in active_datasets
             if (ds.data or {}).get("drive_account_id") in {None, "", storage_id, resolved, account_id}
         )
+        run_count = sum(
+            1
+            for run in uncleaned_runs
+            if (run.data or {}).get("drive_account_id") in {None, "", storage_id, resolved, account_id}
+        )
+        session_count = sum(
+            1
+            for sess in active_fizgig_sessions
+            if (sess.data or {}).get("drive_account_id") in {None, "", storage_id, resolved, account_id}
+        )
         reasons = []
         if count:
             reasons.append(f"已有 {count} 项模型索引")
         if dataset_count:
             reasons.append(f"已有 {dataset_count} 个炼丹数据集")
+        if run_count:
+            reasons.append(f"已有 {run_count} 条未清理的炼丹记录")
+        if session_count:
+            reasons.append(f"已有 {session_count} 个活跃的原生 Fizgig 会话")
         block_reason = f"{'且'.join(reasons)}，须先迁移或清理后再解绑" if reasons else None
         targets["model_library_storage"] = storage
         bindings.append({"kind": "model_library_storage", "label": "模型库与炼丹 Google Drive 存储账号",
                          "storage": "gpu_files", "record_id": ident, "purpose": "drive",
                          "model_count": count, "dataset_count": dataset_count,
-                         "supports_auto_pool": False, "blocking": (count > 0 or dataset_count > 0),
+                         "train_run_count": run_count, "fizgig_session_count": session_count,
+                         "supports_auto_pool": False,
+                         "blocking": (count > 0 or dataset_count > 0 or run_count > 0 or session_count > 0),
                          **({"block_reason": block_reason} if block_reason else {})})
     else:
         bound_datasets = [
@@ -116,6 +155,68 @@ def _inventory(session, owner, account_id, accounts):
                 "blocking": True,
                 "block_reason": f"已有 {ds_count} 个炼丹数据集存储在此 Drive 账号，须先迁移或删除数据集",
             })
+        bound_runs = [
+            run for run in uncleaned_runs
+            if (run.data or {}).get("drive_account_id") == account_id
+        ]
+        if bound_runs:
+            r_count = len(bound_runs)
+            bindings.append({
+                "kind": "train_runs",
+                "label": "炼丹产物 Google Drive 存储绑定",
+                "storage": "train_runs",
+                "record_id": bound_runs[0].id,
+                "purpose": "drive",
+                "train_run_count": r_count,
+                "supports_auto_pool": False,
+                "blocking": True,
+                "block_reason": f"已有 {r_count} 条未清理的炼丹记录存储在此 Drive 账号，须先清理产物后再解绑",
+            })
+        bound_sessions = [
+            sess for sess in active_fizgig_sessions
+            if (sess.data or {}).get("drive_account_id") == account_id
+        ]
+        if bound_sessions:
+            s_count = len(bound_sessions)
+            bindings.append({
+                "kind": "fizgig_sessions",
+                "label": "原生 Fizgig 会话 Google Drive 存储绑定",
+                "storage": "fizgig_sessions",
+                "record_id": bound_sessions[0].id,
+                "purpose": "drive",
+                "fizgig_session_count": s_count,
+                "supports_auto_pool": False,
+                "blocking": True,
+                "block_reason": f"已有 {s_count} 个活跃的原生 Fizgig 会话绑定此 Drive 账号，请先关闭会话",
+            })
+    active_compute_train_runs = sum(
+        1
+        for run in uncleaned_runs
+        if run.state in ACTIVE_TRAIN_RUN_STATES and (run.data or {}).get("account_id") == account_id
+    )
+    active_compute_fizgig = sum(
+        1
+        for sess in active_fizgig_sessions
+        if (sess.data or {}).get("account_id") == account_id
+    )
+    if active_compute_train_runs or active_compute_fizgig:
+        parts = []
+        if active_compute_train_runs:
+            parts.append(f"{active_compute_train_runs} 个活跃炼丹任务")
+        if active_compute_fizgig:
+            parts.append(f"{active_compute_fizgig} 个活跃原生 Fizgig 会话")
+        bindings.append({
+            "kind": "training_compute_active",
+            "label": "活跃炼丹/原生 Fizgig 算力占用",
+            "storage": "train_runs",
+            "record_id": account_id,
+            "purpose": "colab",
+            "active_train_runs": active_compute_train_runs,
+            "active_fizgig_sessions": active_compute_fizgig,
+            "supports_auto_pool": False,
+            "blocking": True,
+            "block_reason": f"此算力账号仍有 {'、'.join(parts)} 正在运行或排队，请先停止后再归档",
+        })
     dependents = [
         {"account_id": row.id, "alias": (row.data or {}).get("alias") or row.id}
         for row in accounts.values()
@@ -159,13 +260,16 @@ def protect_library_storage(service, account_id):
 
 def _check_library(inventory):
     for item in inventory["bindings"]:
-        if item["kind"] in {"model_library_storage", "train_datasets"} and item.get("blocking"):
+        if item["kind"] in {"model_library_storage", "train_datasets", "train_runs", "fizgig_sessions"} and item.get("blocking"):
             reason = item.get("block_reason") or "模型库已有模型索引，请先迁移文件与索引"
             raise APIError("MODEL_LIBRARY_STORAGE_IN_USE", reason, 409)
 
 
 def _check_archive(inventory, *, clear_bindings=False):
-    if inventory["active_instances"] or inventory["active_leases"]:
+    if inventory["active_instances"] or inventory["active_leases"] or any(
+        item["kind"] == "training_compute_active" and item.get("blocking")
+        for item in inventory["bindings"]
+    ):
         raise APIError("ACCOUNT_HAS_ACTIVE_RESOURCES", "账号仍有活动资源，请先确认释放或核销凭证隔离实例", 409)
     _check_library(inventory)
     if inventory["drive_dependents"]:
