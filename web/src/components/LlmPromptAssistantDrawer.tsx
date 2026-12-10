@@ -9,6 +9,7 @@ import {
   History,
   ImagePlus,
   Images,
+  Layers,
   Send,
   SlidersHorizontal,
   Sparkles,
@@ -46,6 +47,7 @@ import {
 } from '../lib/llm-api';
 import { extractClipboardFiles } from '../lib/clipboard-paste';
 import { isAnyMossLayoutJson } from '../lib/moss-layout';
+import { containsMixedPrompt, parseMultiPrompts } from '../lib/prompt-parser';
 import { useBodyScrollLock } from '../lib/modal-scroll-lock';
 import { formatDateTime, keyId } from '../lib/ui-helpers';
 import { LlmPresetEditorModal } from './LlmPresetEditorModal';
@@ -83,6 +85,7 @@ export interface LlmPromptAssistantDrawerProps {
   initialAsset?: GalleryAsset | null;
   onClearInitialAsset?: () => void;
   onBackfill: (payload: LlmBackfillPayload) => boolean | void;
+  onOpenBatchParser?: (rawText: string) => void;
   onSaveToPromptLibrary?: (positive: string, negative: string) => void;
   onOpenSettings?: () => void;
   onClose: () => void;
@@ -101,6 +104,7 @@ export function LlmPromptAssistantDrawer({
   initialAsset,
   onClearInitialAsset,
   onBackfill,
+  onOpenBatchParser,
   onSaveToPromptLibrary,
   onOpenSettings,
   onClose,
@@ -622,6 +626,23 @@ export function LlmPromptAssistantDrawer({
   const isMossLayoutOutput = Boolean(
     isJsonOutput && allowMossLayout && !isJsonWorkflow && isAnyMossLayoutJson(activeGen?.parsed?.json_output ?? editPositive),
   );
+  const batchParsePreview = useMemo(() => {
+    if (isJsonOutput || isMossLayoutOutput) {
+      return { count: 0, hasMixed: false, sourceText: '' };
+    }
+    const rawTrimmed = streamRaw.trim();
+    const editTrimmed = editPositive.trim();
+    if (!rawTrimmed && !editTrimmed) {
+      return { count: 0, hasMixed: false, sourceText: '' };
+    }
+    const rawItems = rawTrimmed ? parseMultiPrompts(rawTrimmed) : [];
+    const editItems = editTrimmed ? parseMultiPrompts(editTrimmed) : [];
+    const useRaw = rawItems.length > editItems.length || (!editTrimmed && Boolean(rawTrimmed));
+    const sourceText = useRaw ? rawTrimmed : editTrimmed;
+    const count = useRaw ? rawItems.length : editItems.length;
+    const hasMixed = containsMixedPrompt(sourceText);
+    return { count, hasMixed, sourceText };
+  }, [isJsonOutput, isMossLayoutOutput, streamRaw, editPositive]);
   const imageAssets = gallery.filter((a) => a.mime.startsWith('image/') && a.local_offloaded !== true);
 
   const drawerNode = (
@@ -1044,9 +1065,19 @@ export function LlmPromptAssistantDrawer({
                           </>
                         ) : (
                           <>
+                            {onOpenBatchParser && batchParsePreview.count >= 2 && (
+                              <button
+                                type="button"
+                                className="button small"
+                                onClick={() => onOpenBatchParser(batchParsePreview.sourceText)}
+                              >
+                                <Layers size={13} aria-hidden />
+                                解析为批量任务（{batchParsePreview.count} 镜）
+                              </button>
+                            )}
                             <button
                               type="button"
-                              className="button small"
+                              className={onOpenBatchParser && batchParsePreview.count >= 2 ? 'button secondary small' : 'button small'}
                               disabled={!backfillCompat.canBackfill || (!applyPositive && !applyNegative)}
                               onClick={() => handleBackfillClick('replace')}
                             >
@@ -1060,6 +1091,17 @@ export function LlmPromptAssistantDrawer({
                             >
                               追加到表单
                             </button>
+                            {onOpenBatchParser && batchParsePreview.count < 2 && batchParsePreview.sourceText && (
+                              <button
+                                type="button"
+                                className="button secondary small"
+                                title="将回复送入混排分镜解析器，提取参数或微调后提交"
+                                onClick={() => onOpenBatchParser(batchParsePreview.sourceText)}
+                              >
+                                <Layers size={13} aria-hidden />
+                                {batchParsePreview.hasMixed ? '解析混排参数' : '分镜 / 批量解析'}
+                              </button>
+                            )}
                           </>
                         )}
                         {onSaveToPromptLibrary && !isJsonOutput && editPositive.trim() && (

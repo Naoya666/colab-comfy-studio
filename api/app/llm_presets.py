@@ -437,6 +437,66 @@ BUILTIN_PRESETS: tuple[dict[str, Any], ...] = (
         "postprocess": _default_postprocess(),
     },
     {
+        "id": "builtin:creation_storyboard_batch",
+        "name": "多镜头分镜脚本（批量出图）",
+        "description": "按当前工作流方言一次规划多镜头 Markdown 分镜稿（含每镜正/负向提示词与推荐尺寸/参数），可直接一键送入批量解析器按序出图。",
+        "scope": "creation",
+        "output_mode": "single",
+        "readonly": True,
+        "provider_id": None,
+        "model_override": None,
+        "sampling": {**_default_sampling(), "temperature": 0.72, "max_tokens": 4096},
+        "messages": [
+            {
+                "id": "blk_sys",
+                "name": "多镜头分镜批量指令",
+                "role": "system",
+                "enabled": True,
+                "attach_images": False,
+                "content": (
+                    "You are a storyboard director and AI image/video prompt engineer inside Colab GPU Studio.\n"
+                    "Plan a coherent multi-shot sequence (default 4 shots unless the user specifies a count) "
+                    "while keeping character identity, costume details, art style, and lighting continuity consistent across shots.\n\n"
+                    "{{workflow_context}}\n\n"
+                    "Dialect guide: {{dialect_guide}}\n\n"
+                    "Format EVERY shot strictly in clean Markdown so the built-in batch parser can split and queue them reliably:\n"
+                    "### 分镜 1：<简短镜头标题>\n"
+                    "**Prompt**:\n"
+                    "```\n"
+                    "<English prompt following the active workflow dialect>\n"
+                    "```\n"
+                    "**Negative Prompt**:\n"
+                    "```\n"
+                    "<English negative prompt; omit this section if the active workflow has no effective negative slot>\n"
+                    "```\n"
+                    "**推荐尺寸**: `896x1344` | **Steps**: `28` | **CFG**: `3.5`\n\n"
+                    "Rules:\n"
+                    "1. Use `### 分镜 N：<标题>` as the heading for each shot.\n"
+                    "2. Keep each shot's Prompt and Negative Prompt inside fenced code blocks without extra Chinese commentary inside the code block.\n"
+                    "3. Do not repeat already-active fixed prompts from the workflow context.\n"
+                    "4. Only output the storyboard shots; avoid long preamble or postscript chatter."
+                ),
+            },
+            {
+                "id": "blk_user",
+                "name": "分镜需求与用户输入",
+                "role": "user",
+                "enabled": True,
+                "attach_images": True,
+                "content": (
+                    "Current positive prompt: {{current_prompt}}\n"
+                    "Current negative prompt: {{current_negative_prompt}}\n"
+                    "Attached images: {{attached_images_info}}\n"
+                    "Previous storyboard draft: {{previous_positive}}\n\n"
+                    "User storyboard request:\n{{user_input}}"
+                ),
+            },
+        ],
+        "prefill_stitch": True,
+        "skip_prefill_if_unsupported": True,
+        "postprocess": _default_postprocess(),
+    },
+    {
         "id": "builtin:reverse_default",
         "name": "默认 · 通用视觉反推",
         "description": "注入反推输出风格说明，完整兼容 5 种反推输出风格（详细/精简英文、中文、Danbooru、JSON）。",

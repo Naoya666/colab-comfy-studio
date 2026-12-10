@@ -3466,6 +3466,234 @@ async def submit_native_create(body: dict, request: Request, user=Depends(curren
     )
 
 
+@router.post("/create/submit-batch", status_code=201)
+async def submit_native_create_batch(body: dict, request: Request, user=Depends(current_user)):
+    """Patch an API-format Native workflow and sequentially submit multiple distinct prompt/parameter items."""
+    if not isinstance(body, dict):
+        raise APIError("VALIDATION_ERROR", "请求体格式无效", 422)
+    source = str(body.get("source") or "warmup").strip()
+    if source not in {"comfy", "warmup"}:
+        raise APIError("WORKSPACE_INVALID_SOURCE", "仅支持 comfy 或 warmup 目录中的工作流", 422)
+    relpath = _normalize_native_workflow_path(body.get("path"))
+    base_values = body.get("base_values") if isinstance(body.get("base_values"), dict) else {}
+    default_randomize_seed = _require_bool(body, "randomize_seed", True)
+    continue_on_error = _require_bool(body, "continue_on_error", False)
+    account_id = _optional_account_id(body)
+
+    raw_items = body.get("items")
+    if not isinstance(raw_items, list) or not raw_items:
+        raise APIError("VALIDATION_ERROR", "items 必须为非空数组", 422)
+    if len(raw_items) > 50:
+        raise APIError("VALIDATION_ERROR", "单次批量分镜提交最多支持 50 条任务", 422)
+
+    normalized_entries: list[dict[str, Any]] = []
+    total_prompts = 0
+    for entry_idx, raw_entry in enumerate(raw_items):
+        if not isinstance(raw_entry, dict):
+            raise APIError("VALIDATION_ERROR", f"第 {entry_idx + 1} 条批量任务格式无效", 422)
+        entry_values = raw_entry.get("values") if isinstance(raw_entry.get("values"), dict) else {}
+        try:
+            entry_count = int(raw_entry.get("batch_count", 1))
+        except (TypeError, ValueError) as exc:
+            raise APIError("VALIDATION_ERROR", f"第 {entry_idx + 1} 条任务的 batch_count 必须为 1~20 的整数", 422) from exc
+        if entry_count < 1 or entry_count > 20:
+            raise APIError("VALIDATION_ERROR", f"第 {entry_idx + 1} 条任务的 batch_count 限制为 1~20", 422)
+        total_prompts += entry_count
+        if total_prompts > 60:
+            raise APIError("VALIDATION_ERROR", "单次批量分镜总提交张数不能超过 60 张", 422)
+        raw_rand = raw_entry.get("randomize_seed")
+        entry_randomize = raw_rand if isinstance(raw_rand, bool) else default_randomize_seed
+        raw_title = raw_entry.get("title")
+        entry_title = str(raw_title).strip()[:120] if isinstance(raw_title, str) and raw_title.strip() else f"分镜 {entry_idx + 1}"
+        normalized_entries.append({
+            "index": entry_idx,
+            "title": entry_title,
+            "values": {**base_values, **entry_values},
+            "batch_count": entry_count,
+            "randomize_seed": entry_randomize,
+        })
+
+    repo = request.app.state.repo
+    lease = await asyncio.to_thread(_require_ready_native_lease, repo, user["id"])
+    api_graph, _origin, _drive_account_id, pref_item, _bound_path = await _load_executable_api_for_workflow(
+        request, repo, user["id"], source=source, path=relpath, account_id=account_id
+    )
+    if api_graph is None:
+        raise APIError("WORKFLOW_NOT_API_FORMAT", "该工作流尚未绑定可执行 API 格式，无法直接通过表单提交", 422)
+
+    pref_key = native_workflow_prefs.workflow_key(source, relpath)
+    wf_title = (
+        str(pref_item.get("display_name")).strip()
+        if isinstance(pref_item.get("display_name"), str) and pref_item["display_name"].strip()
+        else native_workflow_prefs.default_workflow_title(relpath)
+    )
+    custom_fields = list(pref_item.get("form_fields") or [])
+    extracted = native_form.inspect_api_graph_form(
+        api_graph,
+        custom_fields=custom_fields,
+        preset_id=pref_item.get("preset_id"),
+    )
+    fields = extracted["fields"]
+    video_profile = extracted.get("video_profile") or {}
+
+    client_id = f"studio-batch-{uuid4().hex[:12]}"
+    submitted: list[dict[str, Any]] = []
+    failed_items: list[dict[str, Any]] = []
+    first_error: APIError | None = None
+
+    write_id = uuid4().hex
+    await asyncio.to_thread(native.begin_write, repo, lease, write_id=write_id)
+    try:
+        base, auth = await native.backend_async(repo, user["id"], lease, request.app)
+        submit_object_info: dict[str, Any] | None = None
+        async with _http_client(request.app) as client:
+            if video_profile.get("has_save_video"):
+                try:
+                    sv_info, any_ok = await _fetch_scoped_object_info(
+                        client,
+                        base,
+                        auth,
+                        ["SaveVideo"],
+                        per_node_timeout=4.0,
+                        total_timeout=5.0,
+                    )
+                    if any_ok and sv_info:
+                        submit_object_info = sv_info
+                except Exception:
+                    submit_object_info = None
+                if submit_object_info is None:
+                    try:
+                        submit_object_info = await asyncio.to_thread(
+                            native_workflow_prefs.load_cached_object_info,
+                            repo,
+                            user["id"],
+                            _drive_account_id,
+                        )
+                    except Exception:
+                        submit_object_info = None
+
+            stop_batch = False
+            for entry in normalized_entries:
+                if stop_batch:
+                    break
+                studio_meta = {
+                    "workflow_key": pref_key,
+                    "workflow_title": wf_title,
+                    "origin": "create_batch",
+                    "batch_title": entry["title"],
+                }
+                for sub_idx in range(entry["batch_count"]):
+                    force_random = bool(entry["randomize_seed"]) or sub_idx > 0
+                    patched_graph, resolved_vals, used_seed = native_form.apply_form_values(
+                        api_graph,
+                        fields,
+                        entry["values"],
+                        randomize_seed=force_random,
+                        object_info=submit_object_info,
+                    )
+                    item_err: APIError | None = None
+                    res_json: dict[str, Any] | None = None
+                    try:
+                        resp = await client.post(
+                            f"{base.rstrip('/')}/prompt",
+                            headers={**auth, "Content-Type": "application/json"},
+                            json={
+                                "prompt": patched_graph,
+                                "client_id": client_id,
+                                "extra_data": {"extra_pnginfo": {"studio_meta": studio_meta}},
+                            },
+                            timeout=30.0,
+                        )
+                    except httpx.HTTPError:
+                        item_err = APIError(
+                            "NATIVE_PROMPT_FAILED",
+                            "提交原生 ComfyUI 连接失败，请确认实例在线后重试",
+                            502,
+                            retryable=True,
+                        )
+                    else:
+                        if resp.status_code >= 400:
+                            detail_msg = f"提交原生 ComfyUI 失败（HTTP {resp.status_code}）"
+                            try:
+                                err_body = resp.json()
+                                if isinstance(err_body, dict):
+                                    err_obj = err_body.get("error")
+                                    if isinstance(err_obj, dict) and err_obj.get("message"):
+                                        detail_msg = f"ComfyUI 拒绝执行：{err_obj['message']}"
+                                    node_errs = err_body.get("node_errors")
+                                    if isinstance(node_errs, dict) and node_errs:
+                                        first_nid, first_info = next(iter(node_errs.items()))
+                                        detail_msg += f"（节点 #{first_nid}：{first_info.get('class_type', '')} 参数校验失败）"
+                            except Exception:
+                                pass
+                            item_err = APIError("NATIVE_PROMPT_REJECTED", detail_msg, 422 if resp.status_code == 400 else 502)
+                        else:
+                            try:
+                                parsed_json = resp.json()
+                            except ValueError:
+                                item_err = APIError(
+                                    "NATIVE_PROMPT_FAILED",
+                                    "原生 ComfyUI 提交返回了无效响应",
+                                    502,
+                                    retryable=True,
+                                )
+                            else:
+                                if not isinstance(parsed_json, dict) or not str(parsed_json.get("prompt_id") or ""):
+                                    item_err = APIError("NATIVE_PROMPT_FAILED", "原生 ComfyUI 未返回有效的 prompt_id", 502)
+                                else:
+                                    res_json = parsed_json
+
+                    if item_err is not None:
+                        if first_error is None:
+                            first_error = item_err
+                        failed_items.append({
+                            "item_index": entry["index"],
+                            "title": entry["title"],
+                            "error": item_err.message,
+                        })
+                        if not continue_on_error:
+                            stop_batch = True
+                        break
+
+                    assert res_json is not None
+                    prompt_id = str(res_json.get("prompt_id") or "")
+                    await asyncio.to_thread(
+                        native_output_attribution.record_prompt_attribution,
+                        repo.store,
+                        user["id"],
+                        prompt_id,
+                        workflow_key=pref_key,
+                        workflow_title=wf_title,
+                        origin="create_batch",
+                    )
+                    submitted.append({
+                        "prompt_id": prompt_id,
+                        "number": res_json.get("number"),
+                        "used_seed": used_seed,
+                        "resolved_values": resolved_vals,
+                        "item_index": entry["index"],
+                        "title": entry["title"],
+                    })
+    finally:
+        await asyncio.to_thread(native.update_write, repo, lease, write_id, finished=True)
+
+    if not submitted and first_error is not None:
+        raise first_error
+
+    return ok(
+        {
+            "client_id": client_id,
+            "source": source,
+            "path": relpath,
+            "items": submitted,
+            "failed_items": failed_items,
+            "partial": bool(failed_items),
+        },
+        request,
+        201,
+    )
+
+
 def _media_kind_for_filename(filename: str) -> str:
     low = filename.lower()
     for ext in _VIDEO_EXTS:

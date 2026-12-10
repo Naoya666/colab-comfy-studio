@@ -7,7 +7,7 @@
     "dev": "vite",
     "build": "tsc -b && vite build",
     "typecheck": "tsc -b --pretty false",
-    "test:contract": "node scripts/gpu-contract-check.mjs && node scripts/gpu-diagnostics-check.mjs && node scripts/moss-layout-check.mjs",
+    "test:contract": "node scripts/gpu-contract-check.mjs && node scripts/gpu-diagnostics-check.mjs && node scripts/moss-layout-check.mjs && node scripts/prompt-parser-check.mjs",
     "preview": "vite preview"
   },
   "dependencies": {

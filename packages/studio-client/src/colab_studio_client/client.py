@@ -1351,6 +1351,29 @@ class StudioClient:
             body["account_id"] = account_id
         return self.request_json("POST", "/api/gpu/native/create/submit", json_body=body)
 
+    def native_create_submit_batch(
+        self,
+        path: str,
+        items: list[dict[str, Any]],
+        *,
+        source: str = "comfy",
+        base_values: dict[str, Any] | None = None,
+        randomize_seed: bool = True,
+        continue_on_error: bool = False,
+        account_id: str | None = None,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {
+            "source": source,
+            "path": normalize_native_workflow_path(path, ensure_json_ext=True),
+            "base_values": dict(base_values or {}),
+            "items": list(items),
+            "randomize_seed": bool(randomize_seed),
+            "continue_on_error": bool(continue_on_error),
+        }
+        if account_id:
+            body["account_id"] = account_id
+        return self.request_json("POST", "/api/gpu/native/create/submit-batch", json_body=body)
+
     def native_create_status(self, prompt_ids: list[str] | str) -> dict[str, Any]:
         if isinstance(prompt_ids, str):
             joined = prompt_ids.strip()

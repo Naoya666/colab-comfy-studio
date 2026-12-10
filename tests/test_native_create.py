@@ -588,3 +588,167 @@ def test_tavern_and_native_template_include_nl_dual_channel():
     assert st_nl["template"]["1"]["inputs"]["text"] == "%prompt%\n%nl%"
     assert "%prompt%" in st_nl["bindings"] and "%nl%" in st_nl["bindings"]
 
+
+def test_native_create_submit_batch_sequential_and_partial_failure(tmp_path: Path, monkeypatch):
+    _repo, headers = _setup(tmp_path, monkeypatch)
+
+    wf_graph = {
+        "1": {"class_type": "CLIPTextEncode", "inputs": {"text": "default pos", "clip": ["9", 1]}},
+        "2": {"class_type": "CLIPTextEncode", "inputs": {"text": "default neg", "clip": ["9", 1]}, "_meta": {"title": "Negative Prompt"}},
+        "3": {"class_type": "EmptyLatentImage", "inputs": {"width": 1024, "height": 1024, "batch_size": 1}},
+        "4": {
+            "class_type": "KSampler",
+            "inputs": {
+                "positive": ["1", 0],
+                "negative": ["2", 0],
+                "latent_image": ["3", 0],
+                "seed": 100,
+                "steps": 24,
+                "cfg": 3.5,
+                "sampler_name": "euler",
+                "scheduler": "simple",
+                "denoise": 1.0,
+            },
+        },
+    }
+    monkeypatch.setattr(
+        native_workspace,
+        "read_workflow_content",
+        lambda _repo, _owner, *, source, path, account_id=None: {
+            "source": source,
+            "path": path,
+            "workflow": wf_graph,
+            "drive_account_id": "acc-1",
+            "source_origin": "drive",
+        },
+    )
+    monkeypatch.setattr(native, "begin_write", lambda *_a, **_kw: None)
+    monkeypatch.setattr(native, "update_write", lambda *_a, **_kw: None)
+    monkeypatch.setattr(
+        native,
+        "active_lease",
+        lambda _repo, _owner: {"id": "lease-batch", "native_ready": True, "native_drive_account_id": "acc-1"},
+    )
+
+    async def fake_backend(_repo, _owner, _lease, _app):
+        return "https://live-comfy.example.test", {"X-Test": "1"}
+
+    monkeypatch.setattr(native, "backend_async", fake_backend)
+
+    submitted_payloads: list[dict] = []
+    fail_on_call: dict[str, int | None] = {"idx": None}
+
+    class FakeResp:
+        def __init__(self, status_code: int, body: dict):
+            self.status_code = status_code
+            self._body = body
+
+        def json(self):
+            return self._body
+
+    class FakeClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, url, headers=None, json=None, timeout=None):
+            call_num = len(submitted_payloads)
+            if fail_on_call["idx"] is not None and call_num == fail_on_call["idx"]:
+                return FakeResp(400, {"error": {"message": "bad prompt tensor"}})
+            submitted_payloads.append(json)
+            return FakeResp(200, {"prompt_id": f"batch-pid-{call_num + 1}", "number": call_num + 1})
+
+    monkeypatch.setattr(native_routes, "_http_client", lambda _app: FakeClient())
+    client = TestClient(studio_app)
+
+    # 1. Validation: empty items -> 422
+    bad_empty = client.post(
+        "/api/gpu/native/create/submit-batch",
+        headers=headers,
+        json={"source": "warmup", "path": "storyboard_api.json", "items": []},
+    )
+    assert bad_empty.status_code == 422
+
+    # 2. Validation: total prompt count > 60 -> 422
+    bad_limit = client.post(
+        "/api/gpu/native/create/submit-batch",
+        headers=headers,
+        json={
+            "source": "warmup",
+            "path": "storyboard_api.json",
+            "items": [{"values": {"positive_prompt": f"shot {i}"}, "batch_count": 20} for i in range(4)],
+        },
+    )
+    assert bad_limit.status_code == 422
+
+    # 3. Happy path: 2 distinct shots, shot 1 fixed seed=777 x2, shot 2 custom size + randomized seed
+    resp = client.post(
+        "/api/gpu/native/create/submit-batch",
+        headers=headers,
+        json={
+            "source": "warmup",
+            "path": "storyboard_api.json",
+            "base_values": {"negative_prompt": "lowres, blurry"},
+            "randomize_seed": True,
+            "items": [
+                {
+                    "title": "分镜 1 · 林间庭院",
+                    "values": {"positive_prompt": "courtyard sunset", "width": 896, "height": 1280, "seed": 777},
+                    "batch_count": 2,
+                    "randomize_seed": False,
+                },
+                {
+                    "title": "分镜 2 · 逆光回眸",
+                    "values": {"positive_prompt": "backlit portrait", "width": 832, "height": 1248, "steps": 32, "cfg": 3.2},
+                    "batch_count": 1,
+                },
+            ],
+        },
+    )
+    assert resp.status_code == 201, resp.text
+    data = resp.json()["data"]
+    assert data["partial"] is False
+    assert data["failed_items"] == []
+    assert len(data["items"]) == 3
+    assert data["items"][0]["title"] == "分镜 1 · 林间庭院"
+    assert data["items"][0]["used_seed"] == 777
+    assert data["items"][1]["used_seed"] != 777
+    assert data["items"][2]["title"] == "分镜 2 · 逆光回眸"
+    assert data["items"][2]["item_index"] == 1
+    assert submitted_payloads[0]["prompt"]["1"]["inputs"]["text"] == "courtyard sunset"
+    assert submitted_payloads[0]["prompt"]["2"]["inputs"]["text"] == "lowres, blurry"
+    assert submitted_payloads[0]["prompt"]["3"]["inputs"]["width"] == 896
+    assert submitted_payloads[2]["prompt"]["1"]["inputs"]["text"] == "backlit portrait"
+    assert submitted_payloads[2]["prompt"]["4"]["inputs"]["steps"] == 32
+    assert submitted_payloads[2]["extra_data"]["extra_pnginfo"]["studio_meta"]["origin"] == "create_batch"
+    assert submitted_payloads[2]["extra_data"]["extra_pnginfo"]["studio_meta"]["batch_title"] == "分镜 2 · 逆光回眸"
+
+    # 4. Partial failure: shot 1 succeeds, shot 2 rejected -> returns 201 with partial=True & failed_items
+    submitted_payloads.clear()
+    fail_on_call["idx"] = 1
+    part_resp = client.post(
+        "/api/gpu/native/create/submit-batch",
+        headers=headers,
+        json={
+            "source": "warmup",
+            "path": "storyboard_api.json",
+            "items": [
+                {"title": "镜头 A", "values": {"positive_prompt": "shot a"}},
+                {"title": "镜头 B", "values": {"positive_prompt": "shot b"}},
+                {"title": "镜头 C", "values": {"positive_prompt": "shot c"}},
+            ],
+        },
+    )
+    assert part_resp.status_code == 201, part_resp.text
+    pdata = part_resp.json()["data"]
+    assert pdata["partial"] is True
+    assert len(pdata["items"]) == 1
+    assert pdata["items"][0]["title"] == "镜头 A"
+    assert len(pdata["failed_items"]) == 1
+    assert pdata["failed_items"][0]["item_index"] == 1
+    assert pdata["failed_items"][0]["title"] == "镜头 B"
+    assert "bad prompt tensor" in pdata["failed_items"][0]["error"]
+
+

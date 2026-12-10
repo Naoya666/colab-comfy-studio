@@ -70,6 +70,7 @@ export type NativeSessionRun = {
   id: string;
   promptId: string;
   workflowTitle: string;
+  batchLabel?: string;
   workflowSource: 'comfy' | 'warmup';
   workflowPath: string;
   createdAt: number;
@@ -151,12 +152,16 @@ export const NativeCreateResults = memo(function NativeCreateResults({
   const failedRun = !activeRun ? runs.find((r) => r.state === 'failed') || null : null;
   const completedCount = runs.filter((r) => r.state === 'completed').length;
 
+  const activeTitle = activeRun?.batchLabel
+    ? `${activeRun.batchLabel} · ${activeRun.workflowTitle}`
+    : activeRun?.workflowTitle || '';
+
   const statusLine = activeRun
     ? activeRun.state === 'running'
-      ? `正在生成 · ${activeRun.workflowTitle}`
+      ? `正在生成 · ${activeTitle}`
       : activeRun.queuePosition
-        ? `排队第 ${activeRun.queuePosition} 位 · ${activeRun.workflowTitle}`
-        : `已入队等待执行 · ${activeRun.workflowTitle}`
+        ? `排队第 ${activeRun.queuePosition} 位 · ${activeTitle}`
+        : `已入队等待执行 · ${activeTitle}`
     : failedRun
       ? failedRun.error
         ? ''
@@ -252,9 +257,14 @@ export const NativeCreateResults = memo(function NativeCreateResults({
             {activeRun && <Loader2 size={13} className={styles.spin} aria-hidden />}
             {statusLine}
           </span>
-          {activeEntry?.run.usedSeed != null && (
-            <span className="pill">Seed {activeEntry.run.usedSeed}</span>
-          )}
+          <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+            {activeEntry?.run.batchLabel && (
+              <span className="pill solid">{activeEntry.run.batchLabel}</span>
+            )}
+            {activeEntry?.run.usedSeed != null && (
+              <span className="pill">Seed {activeEntry.run.usedSeed}</span>
+            )}
+          </div>
         </div>
       )}
 

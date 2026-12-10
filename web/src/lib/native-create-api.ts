@@ -120,6 +120,8 @@ export type NativeCreateSubmittedItem = {
   number?: number | null;
   used_seed?: number | null;
   resolved_values: Record<string, unknown>;
+  item_index?: number;
+  title?: string;
 };
 
 export type NativeCreateSubmitResponse = {
@@ -127,6 +129,28 @@ export type NativeCreateSubmitResponse = {
   source: 'comfy' | 'warmup';
   path: string;
   items: NativeCreateSubmittedItem[];
+};
+
+export type NativeCreateBatchItemInput = {
+  title?: string;
+  values: Record<string, unknown>;
+  batch_count?: number;
+  randomize_seed?: boolean;
+};
+
+export type NativeCreateBatchFailedItem = {
+  item_index: number;
+  title?: string;
+  error: string;
+};
+
+export type NativeCreateBatchSubmitResponse = {
+  client_id: string;
+  source: 'comfy' | 'warmup';
+  path: string;
+  items: NativeCreateSubmittedItem[];
+  failed_items: NativeCreateBatchFailedItem[];
+  partial: boolean;
 };
 
 export type NativeCreateOutputItem = {
@@ -277,6 +301,24 @@ export async function submitNativeCreate(body: {
     method: 'POST',
     body: JSON.stringify(body),
   });
+}
+
+export async function submitNativeCreateBatch(body: {
+  source: 'comfy' | 'warmup';
+  path: string;
+  base_values?: Record<string, unknown>;
+  items: NativeCreateBatchItemInput[];
+  randomize_seed?: boolean;
+  continue_on_error?: boolean;
+}): Promise<NativeCreateBatchSubmitResponse> {
+  return apiFetch<NativeCreateBatchSubmitResponse>(
+    '/api/gpu/native/create/submit-batch',
+    {
+      method: 'POST',
+      body: JSON.stringify(body),
+    },
+    120000,
+  );
 }
 
 export async function getNativeCreateStatus(

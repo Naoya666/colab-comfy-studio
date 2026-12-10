@@ -58,6 +58,12 @@ import { JsonPromptEditor } from '../components/JsonPromptEditor';
 import { MaskEditorModal } from '../components/MaskEditorModal';
 import { MossLayoutModal } from '../components/MossLayoutModal';
 import {
+  PromptBatchParserModal,
+  type BatchApplySinglePayload,
+  type BatchSubmitEntryPayload,
+  type BatchSubmitOutcome,
+} from '../components/PromptBatchParserModal';
+import {
   NativeParamForm,
   NativeImageFieldsForm,
   type MaskEditorLaunchRequest,
@@ -116,6 +122,8 @@ import {
   type MossLayoutReferenceImage,
 } from '../lib/moss-layout';
 import { extractClipboardFiles, isCoveredByOtherModal } from '../lib/clipboard-paste';
+import { detectMossVariantFromMeta } from '../lib/prompt-batch-params';
+import { containsMixedPrompt, parseMultiPrompts } from '../lib/prompt-parser';
 import type { WorkspaceOverview, WorkspaceWorkflowItem } from '../lib/native-workspace';
 import {
   bindNativeWorkflowApi,
@@ -136,6 +144,7 @@ import {
   prepareNativeCreateModels,
   saveNativeCreateFixedPrompts,
   submitNativeCreate,
+  submitNativeCreateBatch,
   updateNativeCreatePreset,
   uploadNativeCreateImageFile,
   uploadNativeCreateStudioAsset,
@@ -383,6 +392,11 @@ export function NativeCreatePage({
   const [activeReverseSource, setActiveReverseSource] = useState<ReverseLaunchSource | null>(null);
   const [activeReverseJob, setActiveReverseJob] = useState<GpuJob | null>(null);
   const [llmOpen, setLlmOpen] = useState(false);
+  const [batchParser, setBatchParser] = useState<{ open: boolean; initialText: string }>({
+    open: false,
+    initialText: '',
+  });
+  const [dismissedMixedPrompt, setDismissedMixedPrompt] = useState('');
   const [mossLayoutModal, setMossLayoutModal] = useState<{
     open: boolean;
     initialTab: 'inspector' | 'ai';
@@ -884,7 +898,30 @@ export function NativeCreatePage({
       }),
     );
   }, [selectedRef?.path, schema?.preset_id, schema?.available_inputs, selectedTitle]);
+  const mossVariant = useMemo(
+    () =>
+      detectMossVariantFromMeta(
+        selectedRef?.path,
+        schema?.preset_id,
+        selectedTitle,
+        (schema?.available_inputs || [])
+          .map((inp) => (typeof inp.default === 'string' ? inp.default : ''))
+          .filter(Boolean),
+      ),
+    [selectedRef?.path, schema?.preset_id, schema?.available_inputs, selectedTitle],
+  );
   const isLayoutPrompt = useMemo(() => isMossLayoutPrompt(currentPositive), [currentPositive]);
+  const mixedPromptBanner = useMemo(() => {
+    if (promptIsJson || isLayoutPrompt) return null;
+    const raw = currentPositive.trim();
+    if (!raw || raw === dismissedMixedPrompt) return null;
+    if (!containsMixedPrompt(raw)) return null;
+    const parsed = parseMultiPrompts(raw);
+    if (!parsed.length) return null;
+    const hasParsedParams = parsed.some((it) => Object.keys(it.params || {}).length > 0 || Boolean(it.negative_prompt));
+    if (parsed.length < 2 && !hasParsedParams) return null;
+    return { count: parsed.length, raw };
+  }, [promptIsJson, isLayoutPrompt, currentPositive, dismissedMixedPrompt]);
   const parsedMossLayout = useMemo(
     () => (isLayoutPrompt ? parseMossLayoutPrompt(currentPositive, curW, curH) : null),
     [isLayoutPrompt, currentPositive, curW, curH],
@@ -1497,6 +1534,63 @@ export function NativeCreatePage({
     [imageFields, h3Mode, videoProfile, h3RefImages.length, h3Keyframes.length, handleUploadH3MediaFile, updateH3RefImages, updateH3Keyframes, handleUploadImageFile, onToast],
   );
 
+  const ensureNativeModelsPrepared = useCallback(
+    async (
+      ref: SelectedWorkflowRef,
+      valuesForPrep: Record<string, unknown>,
+      onStatus: (text: string) => void,
+    ): Promise<boolean> => {
+      onStatus('正在检查工作流所需模型…');
+      let prep: NativeModelPrepResult = await prepareNativeCreateModels({
+        source: ref.source,
+        path: ref.path,
+        values: valuesForPrep,
+      });
+      const formatPrepProgress = (res: NativeModelPrepResult): string => {
+        const models = res.models || [];
+        const active = models.find((m) => m.state === 'downloading') || models.find((m) => m.state === 'pending');
+        if (!active) return '正在准备所需模型…';
+        const doneCount = models.filter((m) => m.state === 'ready').length;
+        const totalBytes = Number(active.total_bytes || active.size || 0);
+        const curBytes = Number(active.bytes || 0);
+        const pct = totalBytes > 0 && curBytes > 0 ? ` ${Math.min(99, Math.round((curBytes / totalBytes) * 100))}%` : '';
+        const srcLabel = active.source === 'drive' ? '从 Drive 拉取' : active.source === 'external' ? '从公开外链下载' : '准备中';
+        return `准备模型 (${doneCount}/${models.length})：${active.name || '模型'} · ${srcLabel}${pct}`;
+      };
+      if (prep.id && (!prep.state || prep.state === 'preparing')) {
+        const prepId = prep.id;
+        onStatus(formatPrepProgress(prep));
+        const startedAt = Date.now();
+        let isFirstPoll = true;
+        while (isFirstPoll || prep.state === 'preparing') {
+          if (!mountedRef.current) return false;
+          if (Date.now() - startedAt > 25 * 60 * 1000) {
+            throw new Error('模型下载等待超时，请检查 Colab 实例状态后重试');
+          }
+          const delayMs = isFirstPoll && (!prep.state || !(prep.models && prep.models.length > 0)) ? 200 : 1200;
+          isFirstPoll = false;
+          await new Promise((resolve) => window.setTimeout(resolve, delayMs));
+          if (!mountedRef.current) return false;
+          prep = await getNativeModelPreparationStatus(prepId);
+          if (!mountedRef.current) return false;
+          if (prep.state === 'preparing') {
+            onStatus(formatPrepProgress(prep));
+          }
+        }
+      }
+      if (!mountedRef.current) return false;
+      if (prep.state !== 'ready') {
+        const failures = (prep.models || []).filter((m) => m.state !== 'ready');
+        const detail = prep.message
+          || failures.map((m) => `${m.category || 'model'}/${m.name || ''}：${m.error || m.state}`).join('；')
+          || '模型准备失败，请检查模型库与网络连接';
+        throw new Error(detail);
+      }
+      return true;
+    },
+    [],
+  );
+
   // Submit generation (auto-prepares missing preset/local models + Fixed Prompts auto-composition!)
   const handleSubmit = useCallback(async () => {
     if (!selectedRef || !schema?.runnable || submitting) return;
@@ -1522,53 +1616,8 @@ export function NativeCreatePage({
         );
       }
 
-      // Step 1: Auto-prepare required models (downloads missing preset models from bound HF URLs if not in Drive)
-      setPrepStatusText('正在检查工作流所需模型…');
-      let prep: NativeModelPrepResult = await prepareNativeCreateModels({
-        source: selectedRef.source,
-        path: selectedRef.path,
-        values: submitValues,
-      });
-      const formatPrepProgress = (res: NativeModelPrepResult): string => {
-        const models = res.models || [];
-        const active = models.find((m) => m.state === 'downloading') || models.find((m) => m.state === 'pending');
-        if (!active) return '正在准备所需模型…';
-        const doneCount = models.filter((m) => m.state === 'ready').length;
-        const totalBytes = Number(active.total_bytes || active.size || 0);
-        const curBytes = Number(active.bytes || 0);
-        const pct = totalBytes > 0 && curBytes > 0 ? ` ${Math.min(99, Math.round((curBytes / totalBytes) * 100))}%` : '';
-        const srcLabel = active.source === 'drive' ? '从 Drive 拉取' : active.source === 'external' ? '从公开外链下载' : '准备中';
-        return `准备模型 (${doneCount}/${models.length})：${active.name || '模型'} · ${srcLabel}${pct}`;
-      };
-      if (prep.id && (!prep.state || prep.state === 'preparing')) {
-        const prepId = prep.id;
-        setPrepStatusText(formatPrepProgress(prep));
-        const startedAt = Date.now();
-        let isFirstPoll = true;
-        while (isFirstPoll || prep.state === 'preparing') {
-          if (!mountedRef.current) return;
-          if (Date.now() - startedAt > 25 * 60 * 1000) {
-            throw new Error('模型下载等待超时，请检查 Colab 实例状态后重试');
-          }
-          const delayMs = isFirstPoll && (!prep.state || !(prep.models && prep.models.length > 0)) ? 200 : 1200;
-          isFirstPoll = false;
-          await new Promise((resolve) => window.setTimeout(resolve, delayMs));
-          if (!mountedRef.current) return;
-          prep = await getNativeModelPreparationStatus(prepId);
-          if (!mountedRef.current) return;
-          if (prep.state === 'preparing') {
-            setPrepStatusText(formatPrepProgress(prep));
-          }
-        }
-      }
-      if (!mountedRef.current) return;
-      if (prep.state !== 'ready') {
-        const failures = (prep.models || []).filter((m) => m.state !== 'ready');
-        const detail = prep.message
-          || failures.map((m) => `${m.category || 'model'}/${m.name || ''}：${m.error || m.state}`).join('；')
-          || '模型准备失败，请检查模型库与网络连接';
-        throw new Error(detail);
-      }
+      const ready = await ensureNativeModelsPrepared(selectedRef, submitValues, setPrepStatusText);
+      if (!ready) return;
 
       setPrepStatusText('模型就绪，正在提交任务…');
       const res = await submitNativeCreate({
@@ -1597,7 +1646,7 @@ export function NativeCreatePage({
       if (res.items[0]?.used_seed != null) {
         setLastUsedSeed(res.items[0].used_seed);
       }
-      setRuns((prev) => [...createdRuns, ...prev].slice(0, 40));
+      setRuns((prev) => [...createdRuns, ...prev].slice(0, Math.max(40, Math.min(100, createdRuns.length + 20))));
       if (onRefreshUsage) void Promise.resolve(onRefreshUsage()).catch(() => {});
       onToast(
         res.items.length > 1
@@ -1623,11 +1672,166 @@ export function NativeCreatePage({
     negativeField,
     promptIsJson,
     fixedPrompts,
+    ensureNativeModelsPrepared,
     batchCount,
     randomizeSeed,
     onRefreshUsage,
     onToast,
   ]);
+
+  const handleBatchApplySingle = useCallback(
+    (payload: BatchApplySinglePayload) => {
+      setFormValues((prev) => ({ ...prev, ...payload.values }));
+      setScratch((prev) => ({
+        ...prev,
+        positive: payload.positive,
+        negative: payload.negative,
+      }));
+      setBatchCount(payload.count);
+      setRandomizeSeed(payload.randomizeSeed);
+      onToast(`已将「${payload.title}」填入创作表单`, 'success');
+    },
+    [onToast],
+  );
+
+  const handleBatchSubmit = useCallback(
+    async ({
+      entries,
+      applyFixedPrompts,
+      onProgress,
+    }: {
+      entries: BatchSubmitEntryPayload[];
+      applyFixedPrompts: boolean;
+      onProgress?: (text: string) => void;
+    }): Promise<BatchSubmitOutcome> => {
+      if (!selectedRef || !schema?.runnable) {
+        throw new Error('当前工作流尚未绑定可执行 API，无法直接提交');
+      }
+      if (!nativeOnlineReady) {
+        throw new Error('原生 ComfyUI 尚未就绪，请先前往「原生 ComfyUI」启动实例。');
+      }
+      if (!entries.length) {
+        return { submittedCount: 0, failedEntryIndices: [] };
+      }
+
+      const composedEntries = entries.map((entry) => {
+        const nextValues: Record<string, unknown> = { ...entry.values };
+        if (applyFixedPrompts && positiveField && !promptIsJson) {
+          const rawPos = String(nextValues[positiveField.key] ?? '');
+          nextValues[positiveField.key] = isMossLayoutPrompt(rawPos)
+            ? composeFixedPromptIntoMossLayout(rawPos, fixedPrompts.positive)
+            : composePrompt(rawPos, fixedPrompts.positive);
+        }
+        if (applyFixedPrompts && negativeField) {
+          nextValues[negativeField.key] = composePrompt(
+            String(nextValues[negativeField.key] ?? ''),
+            fixedPrompts.negative,
+          );
+        }
+        return {
+          title: entry.title,
+          values: nextValues,
+          batch_count: entry.batch_count,
+          randomize_seed: entry.randomize_seed,
+        };
+      });
+
+      setSubmitting(true);
+      setSubmitError('');
+      try {
+        const ready = await ensureNativeModelsPrepared(selectedRef, composedEntries[0].values, (text) => {
+          setPrepStatusText(text);
+          onProgress?.(text);
+        });
+        if (!ready) {
+          return { submittedCount: 0, failedEntryIndices: entries.map((_, idx) => idx) };
+        }
+
+        const submitMsg = `模型就绪，正在按序提交 ${composedEntries.length} 条分镜至原生 ComfyUI…`;
+        setPrepStatusText(submitMsg);
+        onProgress?.(submitMsg);
+
+        const res = await submitNativeCreateBatch({
+          source: selectedRef.source,
+          path: selectedRef.path,
+          base_values: formValues,
+          items: composedEntries,
+          randomize_seed: randomizeSeed,
+        });
+
+        const wfTitle = schema.display_name || nativeWorkflowTitle({ path: selectedRef.path, display_name: null });
+        const now = Date.now();
+        const createdRuns: NativeSessionRun[] = res.items.map((item, idx) => ({
+          id: `${item.prompt_id}-${idx}`,
+          promptId: item.prompt_id,
+          workflowTitle: wfTitle,
+          batchLabel: item.title || undefined,
+          workflowSource: selectedRef.source,
+          workflowPath: selectedRef.path,
+          createdAt: now + idx,
+          usedSeed: item.used_seed ?? null,
+          resolvedValues: item.resolved_values,
+          state: 'queued',
+          queuePosition: null,
+          error: null,
+          outputs: [],
+        }));
+        if (res.items[0]?.used_seed != null) {
+          setLastUsedSeed(res.items[0].used_seed);
+        }
+        if (createdRuns.length > 0) {
+          setRuns((prev) =>
+            [...createdRuns, ...prev].slice(0, Math.max(40, Math.min(100, createdRuns.length + 20))),
+          );
+          if (onRefreshUsage) void Promise.resolve(onRefreshUsage()).catch(() => {});
+        }
+
+        const failedList = res.failed_items || [];
+        if (failedList.length === 0) {
+          onToast(
+            `已按序提交 ${composedEntries.length} 条分镜（共 ${res.items.length} 张）至原生 ComfyUI`,
+            'success',
+          );
+          return { submittedCount: res.items.length, failedEntryIndices: [] };
+        }
+
+        const firstFailedIdx = failedList[0]?.item_index ?? 0;
+        const failedIndices: number[] = [];
+        for (let i = firstFailedIdx; i < composedEntries.length; i++) {
+          failedIndices.push(i);
+        }
+        const errMsg = failedList.map((f) => `${f.title || `第 ${f.item_index + 1} 条`}：${f.error}`).join('；');
+        onToast(`已入队 ${res.items.length} 张，部分分镜提交失败`, 'warning');
+        return {
+          submittedCount: res.items.length,
+          failedEntryIndices: failedIndices,
+          errorMessage: errMsg,
+        };
+      } catch (cause) {
+        const msg = apiMessage(cause);
+        setSubmitError(msg);
+        onToast(msg, 'error');
+        throw new Error(msg);
+      } finally {
+        setSubmitting(false);
+        setPrepStatusText('');
+      }
+    },
+    [
+      selectedRef,
+      schema,
+      nativeOnlineReady,
+      positiveField,
+      negativeField,
+      promptIsJson,
+      fixedPrompts,
+      ensureNativeModelsPrepared,
+      formValues,
+      randomizeSeed,
+      onRefreshUsage,
+      onToast,
+    ],
+  );
 
   const handleInterrupt = useCallback(async () => {
     if (interrupting) return;
@@ -2287,6 +2491,20 @@ export function NativeCreatePage({
                     <button
                       className={promptLibStyles.promptActionBtn}
                       type="button"
+                      title="解析多镜头 Markdown 分镜稿 / 混排提示词与参数，支持逐条微调后按序批量提交"
+                      onClick={() =>
+                        setBatchParser({
+                          open: true,
+                          initialText: containsMixedPrompt(currentPositive) ? currentPositive : '',
+                        })
+                      }
+                    >
+                      <Layers size={14} aria-hidden />
+                      分镜 / 批量
+                    </button>
+                    <button
+                      className={promptLibStyles.promptActionBtn}
+                      type="button"
                       onClick={() => setPromptModal({ kind: 'library', target: 'positive' })}
                     >
                       <BookOpen size={14} aria-hidden />
@@ -2380,6 +2598,35 @@ export function NativeCreatePage({
                     if (schema?.runnable && nativeOnlineReady && !submitting) void handleSubmit();
                   }}
                 />
+                {mixedPromptBanner && (
+                  <div className={createStyles.mossBanner} role="status">
+                    <span className={createStyles.mossBannerTitle}>
+                      <Layers size={14} aria-hidden />
+                      <strong>
+                        {mixedPromptBanner.count >= 2
+                          ? `检测到 ${mixedPromptBanner.count} 条混排分镜/提示词`
+                          : '检测到带参数的混排提示词格式'}
+                      </strong>
+                      <span className="muted">可一键拆分正负词与参数并按序批量出图</span>
+                    </span>
+                    <div className="actions" style={{ gap: 6 }}>
+                      <button
+                        type="button"
+                        className="button small"
+                        onClick={() => setBatchParser({ open: true, initialText: mixedPromptBanner.raw })}
+                      >
+                        用批量解析器拆分
+                      </button>
+                      <button
+                        type="button"
+                        className="button ghost small"
+                        onClick={() => setDismissedMixedPrompt(mixedPromptBanner.raw)}
+                      >
+                        忽略
+                      </button>
+                    </div>
+                  </div>
+                )}
                 {isLayoutPrompt ? (
                   <>
                     <div className={createStyles.mossBanner}>
@@ -3155,6 +3402,10 @@ export function NativeCreatePage({
         initialAsset={null}
         onClearInitialAsset={() => {}}
         onBackfill={handleLlmBackfill}
+        onOpenBatchParser={(rawText) => {
+          setLlmOpen(false);
+          setBatchParser({ open: true, initialText: rawText });
+        }}
         onSaveToPromptLibrary={(pos, neg) => void handleSaveFavorite(pos, neg)}
         onOpenSettings={onOpenSettings}
         onClose={() => {
@@ -3259,6 +3510,29 @@ export function NativeCreatePage({
           onToast={onToast}
         />
       )}
+
+      <PromptBatchParserModal
+        open={batchParser.open}
+        initialText={batchParser.initialText}
+        fields={schema?.fields || []}
+        formValues={formValues}
+        defaultCount={batchCount}
+        defaultRandomizeSeed={randomizeSeed}
+        isVideo={Boolean(h3Mode || isSeedvr2Video || videoFields.length > 0)}
+        mossVariant={mossVariant}
+        hasActiveFixedPrompts={activeFixedCount > 0}
+        canSubmitNow={Boolean(schema?.runnable && nativeOnlineReady)}
+        submitBlockedReason={
+          !schema?.runnable
+            ? '当前工作流尚未绑定可执行 API'
+            : !nativeOnlineReady
+              ? '原生 ComfyUI 尚未启动，请先启动实例'
+              : ''
+        }
+        onClose={() => setBatchParser((prev) => ({ ...prev, open: false }))}
+        onApplySingle={handleBatchApplySingle}
+        onSubmitBatch={handleBatchSubmit}
+      />
 
       <ConfirmDialog
         open={Boolean(deletingPreset)}
