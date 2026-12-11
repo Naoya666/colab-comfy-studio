@@ -22,6 +22,7 @@ import {
   Upload,
   Wifi,
   X,
+  ZoomIn,
 } from 'lucide-react';
 import { apiMessage, getNativeOutputs, type NativeOutputAsset } from '../lib/gpu-api';
 import {
@@ -41,6 +42,7 @@ import {
   type ExtractedWorkflow,
 } from '../lib/png-workflow';
 import { validateWorkflowUrlInput } from '../lib/workflow-import';
+import { WorkflowCoverLightbox } from './WorkflowCoverLightbox';
 import type { WorkspaceWorkflowItem } from '../lib/native-workspace';
 import {
   bindNativeWorkflowApi,
@@ -90,6 +92,7 @@ export function NativeWorkflowMetadataForm({
   const [llmNotes, setLlmNotes] = useState(workflow.llm_prompt_notes || '');
   const [coverAssetId, setCoverAssetId] = useState(workflow.cover_asset_id || '');
   const [coverBroken, setCoverBroken] = useState(false);
+  const [coverPreviewOpen, setCoverPreviewOpen] = useState(false);
   const [favorite, setFavorite] = useState(Boolean(workflow.favorite));
   const [hidden, setHidden] = useState(Boolean(workflow.hidden));
   const [coverSearch, setCoverSearch] = useState('');
@@ -323,16 +326,28 @@ export function NativeWorkflowMetadataForm({
   }
 
   return (
+    <>
     <form className={orgStyles.formStack} onSubmit={(e) => void handleSubmit(e)}>
           {/* Cover preview + quick toggles */}
           <div className={orgStyles.coverPreviewRow}>
-            <div className={orgStyles.coverBox}>
-              {currentCoverUrl ? (
+            {currentCoverUrl && coverAssetId ? (
+              <button
+                type="button"
+                className={`${orgStyles.coverBox} ${orgStyles.coverZoomBtn}`}
+                title="点击放大查看封面"
+                aria-label={`放大查看「${previewTitle}」封面`}
+                onClick={() => setCoverPreviewOpen(true)}
+              >
                 <img src={currentCoverUrl} alt="" onError={() => setCoverBroken(true)} />
-              ) : (
+                <span className={orgStyles.coverZoomHint} aria-hidden>
+                  <ZoomIn size={11} />
+                </span>
+              </button>
+            ) : (
+              <div className={orgStyles.coverBox}>
                 <div className={orgStyles.coverFallback} data-tone={tone}>{initial}</div>
-              )}
-            </div>
+              </div>
+            )}
             <div style={{ flex: '1 1 auto', minWidth: 0, display: 'grid', gap: 6 }}>
               <strong style={{ fontSize: '0.88rem', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                 {previewTitle}
@@ -575,6 +590,12 @@ export function NativeWorkflowMetadataForm({
             </button>
           </div>
         </form>
+      <WorkflowCoverLightbox
+        coverAssetId={coverPreviewOpen ? coverAssetId : null}
+        title={previewTitle}
+        onClose={() => setCoverPreviewOpen(false)}
+      />
+    </>
   );
 }
 

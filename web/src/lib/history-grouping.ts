@@ -45,7 +45,7 @@ export interface GalleryStack {
   createdAt: string;
 }
 
-function toTimestamp(value?: string | number | null): number {
+export function toTimestamp(value?: string | number | null): number {
   if (value === null || value === undefined || value === '') return 0;
   if (typeof value === 'number') return value < 1e12 ? value * 1000 : value;
   const num = Number(value);
@@ -133,16 +133,22 @@ export function groupJobsByBatch(jobs: GpuJob[]): JobDisplayEntry[] {
   return entries;
 }
 
+export interface TimelineBucket<T> {
+  key: DateBucketKey;
+  label: string;
+  entries: T[];
+}
+
 /**
  * Pin all active entries and group up to historyLimit history entries by date.
  */
-export function partitionJobEntries(
-  entries: JobDisplayEntry[],
+export function partitionTimelineEntries<T extends { latestCreatedAt: string; allTerminal: boolean }>(
+  entries: T[],
   nowMs: number = Date.now(),
   historyLimit: number = Infinity,
-): { active: JobDisplayEntry[]; buckets: JobDateBucket[] } {
-  const active: JobDisplayEntry[] = [];
-  const byBucket: Record<DateBucketKey, JobDisplayEntry[]> = {
+): { active: T[]; buckets: TimelineBucket<T>[] } {
+  const active: T[] = [];
+  const byBucket: Record<DateBucketKey, T[]> = {
     today: [],
     yesterday: [],
     older: [],
@@ -158,11 +164,22 @@ export function partitionJobEntries(
     }
   }
 
-  const buckets: JobDateBucket[] = (['today', 'yesterday', 'older'] as const)
+  const buckets: TimelineBucket<T>[] = (['today', 'yesterday', 'older'] as const)
     .filter((key) => byBucket[key].length > 0)
     .map((key) => ({ key, label: BUCKET_LABELS[key], entries: byBucket[key] }));
 
   return { active, buckets };
+}
+
+/**
+ * Pin all active entries and group up to historyLimit history entries by date.
+ */
+export function partitionJobEntries(
+  entries: JobDisplayEntry[],
+  nowMs: number = Date.now(),
+  historyLimit: number = Infinity,
+): { active: JobDisplayEntry[]; buckets: JobDateBucket[] } {
+  return partitionTimelineEntries(entries, nowMs, historyLimit);
 }
 
 /**

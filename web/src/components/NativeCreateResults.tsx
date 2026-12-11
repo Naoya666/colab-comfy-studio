@@ -1,4 +1,4 @@
-import { memo, useMemo, useState, type CSSProperties } from 'react';
+import { memo, useMemo, useState, type CSSProperties, type RefObject } from 'react';
 import {
   AlertCircle,
   ArrowUpRight,
@@ -107,6 +107,7 @@ export const NativeCreateResults = memo(function NativeCreateResults({
   onEditMossLayout,
   onReverseOutput,
   onUseOutputAsReference,
+  containerRef,
 }: {
   runs: NativeSessionRun[];
   hasImageField: boolean;
@@ -126,6 +127,7 @@ export const NativeCreateResults = memo(function NativeCreateResults({
   onEditMossLayout?: (entry: NativeOutputEntry) => void;
   onReverseOutput: (output: NativeCreateOutputItem) => void;
   onUseOutputAsReference?: (output: NativeCreateOutputItem) => void;
+  containerRef?: RefObject<HTMLElement | null>;
 }) {
   const [selectedKey, setSelectedKey] = useState('');
 
@@ -230,7 +232,12 @@ export const NativeCreateResults = memo(function NativeCreateResults({
   }
 
   return (
-    <section className={`${styles.card} ${styles.createResults}`} aria-label="结果预览">
+    <section
+      ref={containerRef}
+      className={`${styles.card} ${styles.createResults}`}
+      style={{ scrollMarginTop: 72 }}
+      aria-label="结果预览"
+    >
       <div className={styles.cardHead}>
         <h2>结果预览</h2>
         <div className="actions" style={{ gap: 8 }}>

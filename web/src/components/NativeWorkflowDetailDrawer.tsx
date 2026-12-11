@@ -18,6 +18,7 @@ import {
   Star,
   Trash2,
   X,
+  ZoomIn,
 } from 'lucide-react';
 import { isCoveredByOtherModal } from '../lib/clipboard-paste';
 import { useBodyScrollLock } from '../lib/modal-scroll-lock';
@@ -32,6 +33,7 @@ import {
 } from '../lib/native-workflows-api';
 import { NativeWorkflowApiBindPanel } from './NativeWorkflowApiBindPanel';
 import { NativeWorkflowMetadataForm } from './NativeWorkflowModals';
+import { WorkflowCoverLightbox } from './WorkflowCoverLightbox';
 import orgStyles from './WorkflowOrganizer.module.css';
 import styles from '../gpu.module.css';
 
@@ -111,6 +113,7 @@ export function NativeWorkflowDetailDrawer({
     initialTab === 'api' && !canBindApi ? 'overview' : initialTab;
   const [activeTab, setActiveTab] = useState<WorkflowDetailDrawerTab>(resolvedInitialTab);
   const [coverBroken, setCoverBroken] = useState(false);
+  const [coverPreviewOpen, setCoverPreviewOpen] = useState(false);
   const drawerRef = useRef<HTMLElement | null>(null);
 
   useEffect(() => {
@@ -159,13 +162,24 @@ export function NativeWorkflowDetailDrawer({
       >
         {/* Header */}
         <header className={orgStyles.detailDrawerHead}>
-          <div className={orgStyles.coverBox}>
-            {coverUrl ? (
+          {coverUrl && workflow.cover_asset_id ? (
+            <button
+              type="button"
+              className={`${orgStyles.coverBox} ${orgStyles.coverZoomBtn}`}
+              title="点击放大查看封面"
+              aria-label={`放大查看「${title}」封面`}
+              onClick={() => setCoverPreviewOpen(true)}
+            >
               <img src={coverUrl} alt="" onError={() => setCoverBroken(true)} />
-            ) : (
+              <span className={orgStyles.coverZoomHint} aria-hidden>
+                <ZoomIn size={11} />
+              </span>
+            </button>
+          ) : (
+            <div className={orgStyles.coverBox}>
               <div className={orgStyles.coverFallback} data-tone={tone}>{initial}</div>
-            )}
-          </div>
+            </div>
+          )}
           <div className={orgStyles.detailDrawerHeadInfo}>
             <h2 title={title}>{title}</h2>
             <span className={orgStyles.wfKeyLine} title={workflow.path}>{workflow.path}</span>
@@ -496,6 +510,11 @@ export function NativeWorkflowDetailDrawer({
           )}
         </div>
       </aside>
+      <WorkflowCoverLightbox
+        coverAssetId={coverPreviewOpen ? workflow.cover_asset_id : null}
+        title={title}
+        onClose={() => setCoverPreviewOpen(false)}
+      />
     </div>
   );
 }

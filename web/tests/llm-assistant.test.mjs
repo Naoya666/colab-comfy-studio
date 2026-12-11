@@ -188,3 +188,48 @@ test('LLM assistant drawer, preset editor, and provider modal use valid theme to
   assert.match(globalCss, /\.status\.warn\b/);
   assert.match(globalCss, /\.status\.ok\b/);
 });
+
+test('Rules of Hooks regression guard, ErrorBoundary, merged JobsPage prompts, mobile generate dock, and workflow cover lightbox', () => {
+  const drawer = read('src/components/LlmPromptAssistantDrawer.tsx');
+  const chart = read('src/components/CuBreakdownChart.tsx');
+  const mainTsx = read('src/main.tsx');
+  const jobs = read('src/pages/JobsPage.tsx');
+  const createPage = read('src/pages/NativeCreatePage.tsx');
+  const detailDrawer = read('src/components/NativeWorkflowDetailDrawer.tsx');
+  const wfModals = read('src/components/NativeWorkflowModals.tsx');
+
+  // No hook may appear after the early `if (!open) return null;` in LlmPromptAssistantDrawer
+  const drawerEarlyReturn = drawer.indexOf('if (!open) return null;');
+  assert.ok(drawerEarlyReturn > 0, 'expected early return in LlmPromptAssistantDrawer');
+  assert.doesNotMatch(
+    drawer.slice(drawerEarlyReturn),
+    /^\s*(?:const\s+.*=\s*)?use(?:State|Effect|Memo|Callback|Ref|Context|Reducer|LayoutEffect)\s*\(/m,
+    'LlmPromptAssistantDrawer must not call React hooks after `if (!open) return null;`',
+  );
+
+  // No hook may appear after `if (!buckets.length) return null;` in CuBreakdownChart
+  const chartEarlyReturn = chart.indexOf('if (!buckets.length) return null;');
+  assert.ok(chartEarlyReturn > 0, 'expected early return in CuBreakdownChart');
+  assert.doesNotMatch(
+    chart.slice(chartEarlyReturn),
+    /^\s*(?:const\s+.*=\s*)?use(?:State|Effect|Memo|Callback|Ref|Context|Reducer|LayoutEffect)\s*\(/m,
+    'CuBreakdownChart must not call React hooks after `if (!buckets.length) return null;`',
+  );
+
+  // Top-level ErrorBoundary protects against white-screen render crashes
+  assert.match(mainTsx, /<ErrorBoundary>/);
+
+  // JobsPage merges LLM prompt history into the "all" timeline while keeping cleanup isolated
+  assert.match(jobs, /partitionTimelineEntries/);
+  assert.match(jobs, /清理已结束提示词历史/);
+  assert.match(jobs, /kind:\s*'llm'/);
+
+  // Mobile floating generate dock on NativeCreatePage with clickable "启动原生" when offline
+  assert.match(createPage, /styles\.mobileCreateDock/);
+  assert.match(createPage, /启动原生/);
+
+  // Workflow cover lightbox wired into detail drawer, metadata form, and create page current workflow card
+  assert.match(detailDrawer, /<WorkflowCoverLightbox/);
+  assert.match(wfModals, /<WorkflowCoverLightbox/);
+  assert.match(createPage, /<WorkflowCoverLightbox/);
+});

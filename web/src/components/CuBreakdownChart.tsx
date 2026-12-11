@@ -247,14 +247,10 @@ export function CuBreakdownChart({
     });
   }, [buckets, visibleSeries, mode, padL, plotW, plotH, baselineY, scale.yMax]);
 
-  if (!buckets.length) return null;
-
   const activeIdx = hoveredIdx ?? touchPinnedIdx;
-  const activeBucket = activeIdx !== null ? buckets[activeIdx] ?? null : null;
-  const activeX = activeIdx !== null ? xAt(activeIdx) : null;
 
   const activeRows = useMemo(() => {
-    if (activeIdx === null) return [];
+    if (activeIdx === null || !buckets.length) return [];
     const items = visibleSeries
       .map(s => ({
         key: s.key,
@@ -269,14 +265,13 @@ export function CuBreakdownChart({
       ...item,
       pct: total > 0 ? (item.value / total) * 100 : 0,
     }));
-  }, [activeIdx, visibleSeries]);
-
-  const activeBucketTotal = activeRows.reduce((acc, item) => acc + item.value, 0);
+  }, [activeIdx, buckets.length, visibleSeries]);
 
   // X-axis tick selection: crisp reference-style ticks for 24h view, adaptive spacing for multi-day.
   const xTickIndices = useMemo(() => {
     const n = buckets.length;
-    if (n <= 1) return [0];
+    if (n === 0) return [];
+    if (n === 1) return [0];
     if (granularity === 'hour' && n === 24) {
       return isNarrow ? [0, 12, 23] : [0, 6, 12, 18, 23];
     }
@@ -293,6 +288,12 @@ export function CuBreakdownChart({
     }
     return indices;
   }, [buckets.length, granularity, isNarrow, plotW]);
+
+  if (!buckets.length) return null;
+
+  const activeBucket = activeIdx !== null ? buckets[activeIdx] ?? null : null;
+  const activeX = activeIdx !== null ? xAt(activeIdx) : null;
+  const activeBucketTotal = activeRows.reduce((acc, item) => acc + item.value, 0);
 
   function toggleSeries(key: string) {
     setHiddenKeys((prev) => {

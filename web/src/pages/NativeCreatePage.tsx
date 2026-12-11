@@ -26,6 +26,7 @@ import {
   Wifi,
   WifiOff,
   X,
+  ZoomIn,
 } from 'lucide-react';
 import {
   apiMessage,
@@ -57,6 +58,7 @@ import { FixedPromptPanel } from '../components/FixedPromptPanel';
 import { JsonPromptEditor } from '../components/JsonPromptEditor';
 import { MaskEditorModal } from '../components/MaskEditorModal';
 import { MossLayoutModal } from '../components/MossLayoutModal';
+import { WorkflowCoverLightbox } from '../components/WorkflowCoverLightbox';
 import {
   PromptBatchParserModal,
   type BatchApplySinglePayload,
@@ -411,6 +413,8 @@ export function NativeCreatePage({
   });
   const [maskEditorReq, setMaskEditorReq] = useState<MaskEditorLaunchRequest | null>(null);
   const [brokenCovers, setBrokenCovers] = useState<Set<string>>(() => new Set());
+  const [coverLightbox, setCoverLightbox] = useState<{ assetId: string; title: string } | null>(null);
+  const resultsAnchorRef = useRef<HTMLElement | null>(null);
   const [promptModal, setPromptModal] = useState<
     | { kind: 'library'; target: 'positive' | 'negative' }
     | { kind: 'posewear'; target: 'positive' | 'negative' }
@@ -2259,13 +2263,16 @@ export function NativeCreatePage({
               </div>
             }
           >
-            <button
-              type="button"
-              className={styles.wfCard}
-              onClick={() => setWfPickerOpen(true)}
-            >
-              <span className={styles.wfThumb} style={{ padding: 0, overflow: 'hidden' }}>
-                {selectedCoverUrl ? (
+            <div className={styles.wfCard}>
+              {selectedCoverUrl && selectedCoverId ? (
+                <button
+                  type="button"
+                  className={`${styles.wfThumb} ${orgStyles.coverZoomBtn}`}
+                  style={{ padding: 0, overflow: 'hidden', position: 'relative', border: 0 }}
+                  title="点击放大查看工作流封面"
+                  aria-label={`放大查看「${selectedTitle}」封面`}
+                  onClick={() => setCoverLightbox({ assetId: selectedCoverId, title: selectedTitle })}
+                >
                   <img
                     src={selectedCoverUrl}
                     alt=""
@@ -2276,7 +2283,18 @@ export function NativeCreatePage({
                       }
                     }}
                   />
-                ) : (
+                  <span className={orgStyles.coverZoomHint} aria-hidden>
+                    <ZoomIn size={10} />
+                  </span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className={styles.wfThumb}
+                  style={{ padding: 0, overflow: 'hidden', border: 0, cursor: 'pointer' }}
+                  aria-label="切换工作流"
+                  onClick={() => setWfPickerOpen(true)}
+                >
                   <span
                     className={orgStyles.coverFallback}
                     data-tone={nativeCoverTone(selectedCategory, selectedRef?.path)}
@@ -2284,9 +2302,13 @@ export function NativeCreatePage({
                   >
                     {nativeCoverInitial(selectedTitle, selectedCategory)}
                   </span>
-                )}
-              </span>
-              <span className={styles.wfBody} style={{ flex: 1 }}>
+                </button>
+              )}
+              <button
+                type="button"
+                className={styles.wfBodyBtn}
+                onClick={() => setWfPickerOpen(true)}
+              >
                 <span className={styles.wfName}>
                   <strong>{selectedTitle}</strong>
                   {selectedCategory && <span className={orgStyles.miniBadge}>{selectedCategory}</span>}
@@ -2299,8 +2321,8 @@ export function NativeCreatePage({
                 <small className="muted">
                   {selectedSubtitle || (loadingOverview ? '正在加载工作流…' : '点击选择原生 ComfyUI 工作流')}
                 </small>
-              </span>
-            </button>
+              </button>
+            </div>
 
             {quickSwitchWorkflows.length > 1 && (
               <div className={orgStyles.quickStrip} aria-label="常用工作流快捷切换">
@@ -3187,17 +3209,6 @@ export function NativeCreatePage({
             </details>
           )}
 
-          {/* 移动端底部提交卡 */}
-          {!desktop && (
-            <Card
-              icon={<Play size={17} strokeWidth={1.6} aria-hidden />}
-              title="开始生成"
-            >
-              {prepStatusText && <p className="status" role="status">{prepStatusText}</p>}
-              {submitError && <p className="status error" role="alert">{submitError}</p>}
-              {submitButton}
-            </Card>
-          )}
         </section>
 
         {/* 桌面端吸底提交栏（与 main 完全一致） */}
@@ -3220,6 +3231,7 @@ export function NativeCreatePage({
 
       {/* ─────────────── RIGHT COLUMN: STICKY MAIN-GRADE PREVIEW CANVAS ─────────────── */}
       <NativeCreateResults
+        containerRef={resultsAnchorRef}
         runs={runs}
         hasImageField={imageFields.length > 0 || Boolean(h3Mode)}
         workflowTitle={selectedRef ? selectedTitle : undefined}
@@ -3240,7 +3252,104 @@ export function NativeCreatePage({
         onUseOutputAsReference={(out) => void useOutputAsReference(out)}
       />
 
+      {/* 移动端底部悬浮生成条（方案 A：随时一键生成 / 启动原生 / 跳转结果预览） */}
+      {!desktop && (
+        <div className={styles.mobileCreateDock} role="region" aria-label="快捷生成栏">
+          {prepStatusText && (
+            <p className={`status ${styles.mobileCreateDockStatus}`} role="status">
+              {prepStatusText}
+            </p>
+          )}
+          {submitError && (
+            <p className={`status error ${styles.mobileCreateDockStatus}`} role="alert">
+              {submitError}
+            </p>
+          )}
+          <div className={styles.mobileCreateDockRow}>
+            <div className={styles.mobileCreateDockInfo}>
+              <button
+                type="button"
+                className={styles.mobileCreateDockJump}
+                onClick={() => resultsAnchorRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' })}
+              >
+                {activePromptIds.length > 0 ? (
+                  <>
+                    <Loader2 size={13} className={styles.spin} aria-hidden />
+                    <span>生成中 ({activePromptIds.length})</span>
+                  </>
+                ) : (
+                  <>
+                    <ImageIcon size={13} aria-hidden />
+                    <span>{runs.length > 0 ? `结果 (${runs.length})` : '结果预览'}</span>
+                  </>
+                )}
+              </button>
+              <span className={styles.mobileCreateDockMeta}>
+                {widthField && heightField ? `${batchCount}张 · ${curW}×${curH}` : `${batchCount}张`}
+              </span>
+            </div>
+            <div className={styles.mobileCreateDockActions}>
+              {activePromptIds.length > 0 && (
+                <button
+                  type="button"
+                  className="button danger small"
+                  disabled={interrupting}
+                  onClick={() => void handleInterrupt()}
+                >
+                  <Square size={12} aria-hidden />
+                  {interrupting ? '中断中' : '中断'}
+                </button>
+              )}
+              {nativeOnlineReady ? (
+                <button
+                  type="button"
+                  className="button small"
+                  disabled={submitting || !schema?.runnable}
+                  onClick={() => void handleSubmit()}
+                >
+                  {submitting ? (
+                    <>
+                      <Loader2 size={14} className={styles.spin} aria-hidden />
+                      {prepStatusText ? '准备模型…' : '提交中…'}
+                    </>
+                  ) : (
+                    <>
+                      <Play size={14} aria-hidden />
+                      {batchCount > 1 ? `立即生成 ${batchCount} 张` : '立即生成'}
+                    </>
+                  )}
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="button small"
+                  onClick={onOpenNative}
+                >
+                  {nativeStarting ? (
+                    <>
+                      <Loader2 size={14} className={styles.spin} aria-hidden />
+                      查看进度
+                    </>
+                  ) : (
+                    <>
+                      <Wifi size={14} aria-hidden />
+                      启动原生
+                    </>
+                  )}
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* ─────────────── MODALS & DRAWERS ─────────────── */}
+      <WorkflowCoverLightbox
+        coverAssetId={coverLightbox?.assetId ?? null}
+        title={coverLightbox?.title}
+        onClose={() => setCoverLightbox(null)}
+      />
+
       {wfPickerOpen && (
         <NativeCreateWorkflowPickerModal
           workflows={allSelectableWorkflows}

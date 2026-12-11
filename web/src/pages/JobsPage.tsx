@@ -17,7 +17,14 @@ import { formatDateTime, jobSize, progressPercent, readableState, terminalStates
 import { jobStageLabel, jobStateLabel } from '../lib/job-stage-rows';
 import { formatAllocationRetryHeadline } from '../lib/allocation-retry-copy';
 import { canRetainJobInstance, gpuLabel } from '../lib/gpu-label';
-import { groupJobsByBatch, partitionJobEntries, type DateBucketKey, type JobBatchEntry, type JobDisplayEntry } from '../lib/history-grouping';
+import {
+  groupJobsByBatch,
+  partitionTimelineEntries,
+  toTimestamp,
+  type DateBucketKey,
+  type JobBatchEntry,
+  type JobDisplayEntry,
+} from '../lib/history-grouping';
 import { isSystemJob } from '../lib/project-label';
 import { workflowTitle } from '../lib/workflow-copy';
 import { ConfirmDialog } from '../components/Feedback';
@@ -30,6 +37,20 @@ const FAILED = ['failed', 'failed_final', 'cancelled', 'cancelled_local', 'block
 
 type Filter = 'all' | 'running' | 'completed' | 'failed' | string;
 export type JobClearRequest = { scope?: 'all_terminal' | 'failed_cancelled' | 'mock'; jobIds?: string[]; includeSystem?: boolean };
+
+type LlmDisplayEntry = {
+  kind: 'llm';
+  key: string;
+  item: LlmGeneration;
+  latestCreatedAt: string;
+  allTerminal: boolean;
+};
+
+type TimelineDisplayEntry = JobDisplayEntry | LlmDisplayEntry;
+
+type PendingClearAction =
+  | { kind: 'gpu'; title: string; description: string; request: JobClearRequest }
+  | { kind: 'llm'; title: string; description: string };
 
 export function TasksPanel({
   jobs,
@@ -86,7 +107,7 @@ export function TasksPanel({
   });
   const [cleanupMenuOpen, setCleanupMenuOpen] = useState(false);
   const [mobileFiltersOpen, setMobileFiltersOpen] = useState(false);
-  const [pendingClear, setPendingClear] = useState<{ title: string; description: string; request: JobClearRequest } | null>(null);
+  const [pendingClear, setPendingClear] = useState<PendingClearAction | null>(null);
   const [failedReverseThumbs, setFailedReverseThumbs] = useState<Set<string>>(() => new Set());
   const [failedThumbs, setFailedThumbs] = useState<Set<string>>(() => new Set());
   const llmDetailReqIdRef = useRef<string>('');
@@ -106,8 +127,6 @@ export function TasksPanel({
     try {
       const res = await listLlmGenerations(
         {
-          q: query.trim() || null,
-          state: ['running', 'completed', 'failed', 'cancelled'].includes(filter) ? filter : null,
           limit: 100,
         },
         signal,
@@ -118,14 +137,13 @@ export function TasksPanel({
     } finally {
       if (!signal?.aborted) setLlmLoading(false);
     }
-  }, [query, filter]);
+  }, []);
 
   useEffect(() => {
-    if (jobKind !== 'prompts') return;
     const controller = new AbortController();
     void loadLlmHistory(controller.signal);
     return () => controller.abort();
-  }, [jobKind, loadLlmHistory]);
+  }, [loadLlmHistory]);
 
   async function toggleLlmDetail(item: LlmGeneration) {
     if (expandedLlmId === item.id) {
@@ -164,9 +182,8 @@ export function TasksPanel({
     }
   }
 
-  async function handleClearLlmHistory() {
+  async function executeClearLlmHistory() {
     if (llmClearing) return;
-    if (!window.confirm('确定清理所有已结束的提示词助手历史及附图缩略图吗？')) return;
     setLlmClearing(true);
     setLlmError('');
     setLlmNotice('');
@@ -179,6 +196,15 @@ export function TasksPanel({
     } finally {
       setLlmClearing(false);
     }
+  }
+
+  function requestClearLlmHistory() {
+    if (llmClearing || llmCounts.terminal === 0) return;
+    setPendingClear({
+      kind: 'llm',
+      title: '清理已结束提示词历史？',
+      description: `将清理 ${llmCounts.terminal} 条已结束的 AI 提示词助手记录及其附图缩略图（运行中的记录会被跳过，不影响 GPU 任务记录）。`,
+    });
   }
 
   const stateOf = (job: GpuJob) => String(job.state || 'queued').toLowerCase();
@@ -212,6 +238,53 @@ export function TasksPanel({
     mockTerminal: uniqueJobs.filter((j) => j.provider === 'mock' && terminalStates.has(stateOf(j))).length,
   }), [uniqueJobs]);
 
+  const llmCounts = useMemo(() => ({
+    total: llmItems.length,
+    running: llmItems.filter((item) => item.state === 'running').length,
+    completed: llmItems.filter((item) => item.state === 'completed').length,
+    failed: llmItems.filter((item) => item.state === 'failed' || item.state === 'cancelled').length,
+    terminal: llmItems.filter((item) => item.state !== 'running').length,
+  }), [llmItems]);
+
+  const headerCounts = useMemo(() => {
+    if (jobKind === 'prompts') {
+      return {
+        total: llmCounts.total,
+        running: llmCounts.running,
+        completed: llmCounts.completed,
+        failed: llmCounts.failed,
+      };
+    }
+    if (jobKind === 'all') {
+      return {
+        total: uniqueJobs.length + llmCounts.total,
+        running: counts.running + llmCounts.running,
+        completed: counts.completed + llmCounts.completed,
+        failed: counts.failed + llmCounts.failed,
+      };
+    }
+    return {
+      total: uniqueJobs.length,
+      running: counts.running,
+      completed: counts.completed,
+      failed: counts.failed,
+    };
+  }, [jobKind, uniqueJobs.length, counts, llmCounts]);
+
+  const filteredLlmItems = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    return llmItems.filter((item) => {
+      if (filter === 'running' && item.state !== 'running') return false;
+      if (filter === 'completed' && item.state !== 'completed') return false;
+      if (filter === 'failed' && item.state !== 'failed' && item.state !== 'cancelled') return false;
+      if (!['all', 'running', 'completed', 'failed'].includes(filter) && item.state !== filter) return false;
+      if (!q) return true;
+      return `${item.id} ${item.preset_name} ${item.workflow_key} ${item.workflow_title} ${item.provider_name} ${item.model} ${item.user_input} ${item.parsed?.positive || ''} ${item.error_message || ''}`
+        .toLowerCase()
+        .includes(q);
+    });
+  }, [llmItems, filter, query]);
+
   const workflowByKey = useMemo(() => {
     const map = new Map<string, GpuWorkflow>();
     for (const wf of workflows) {
@@ -242,7 +315,8 @@ export function TasksPanel({
     return `${job.workflow_key || ''} ${wfName(job.workflow_key)} ${job.id} ${job.batch_id || ''} ${job.reverse_request?.model_label || ''} ${job.reverse_request?.tag_model_label || ''} ${job.reverse_result?.prompt_text || ''} ${job.reverse_result?.caption_text || ''} ${job.reverse_result?.tags_text || ''} ${job.caption_request?.dataset_name || ''} ${job.caption_request?.engine_label || ''} ${job.caption_request?.engine || ''} ${job.train_summary?.run_name || ''} ${job.train_summary?.arch || ''}`.toLowerCase().includes(query.toLowerCase());
   }), [uniqueJobs, filter, jobKind, query, wfName]);
 
-  const entries = useMemo<JobDisplayEntry[]>(() => {
+  const gpuEntries = useMemo<JobDisplayEntry[]>(() => {
+    if (jobKind === 'prompts') return [];
     if (!stackBatches) {
       return filtered.map((job, index) => ({
         kind: 'single' as const,
@@ -253,9 +327,38 @@ export function TasksPanel({
       }));
     }
     return groupJobsByBatch(filtered);
-  }, [filtered, stackBatches]);
+  }, [filtered, stackBatches, jobKind]);
 
-  const { active: activeEntries, buckets } = partitionJobEntries(entries, Date.now(), limit);
+  const llmEntries = useMemo<LlmDisplayEntry[]>(() => {
+    if (jobKind !== 'all' && jobKind !== 'prompts') return [];
+    return filteredLlmItems.map((item) => ({
+      kind: 'llm' as const,
+      key: `llm:${item.id}`,
+      item,
+      latestCreatedAt: item.created_at || '',
+      allTerminal: item.state !== 'running',
+    }));
+  }, [filteredLlmItems, jobKind]);
+
+  const entries = useMemo<TimelineDisplayEntry[]>(() => {
+    if (jobKind === 'prompts') return llmEntries;
+    if (jobKind !== 'all' || llmEntries.length === 0) return gpuEntries;
+    return [...gpuEntries, ...llmEntries].sort(
+      (a, b) => toTimestamp(b.latestCreatedAt) - toTimestamp(a.latestCreatedAt),
+    );
+  }, [jobKind, gpuEntries, llmEntries]);
+
+  const { active: activeEntries, buckets } = partitionTimelineEntries(entries, Date.now(), limit);
+  const availableStates = useMemo(() => {
+    const set = new Set<string>();
+    if (jobKind !== 'prompts') {
+      for (const job of uniqueJobs) set.add(job.state || 'queued');
+    }
+    if (jobKind === 'all' || jobKind === 'prompts') {
+      for (const item of llmItems) set.add(item.state);
+    }
+    return [...set];
+  }, [jobKind, uniqueJobs, llmItems]);
   const hasMultiBatches = useMemo(() => {
     const seen = new Map<string, number>();
     for (const job of filtered) {
@@ -297,11 +400,16 @@ export function TasksPanel({
   }
 
   async function confirmClear() {
-    if (!pendingClear || !onClearHistory) return;
-    const req = pendingClear.request;
+    if (!pendingClear) return;
+    const action = pendingClear;
     setPendingClear(null);
     setCleanupMenuOpen(false);
-    await onClearHistory(req);
+    if (action.kind === 'llm') {
+      await executeClearLlmHistory();
+      return;
+    }
+    if (!onClearHistory) return;
+    await onClearHistory(action.request);
   }
 
   const chip = (value: Filter, label: string) => (
@@ -653,6 +761,7 @@ export function TasksPanel({
                 className="button ghost small"
                 disabled={clearingHistory}
                 onClick={() => setPendingClear({
+                  kind: 'gpu',
                   title: '清理本批次记录？',
                   description: `将从任务列表隐藏这 ${terminalJobIds.length} 条已结束记录；已生成的作品和 CU 账单不受影响。`,
                   request: { jobIds: terminalJobIds },
@@ -673,9 +782,118 @@ export function TasksPanel({
     );
   }
 
-  function renderEntry(entry: JobDisplayEntry, index: number) {
+  function renderLlmCard(item: LlmGeneration) {
+    const isOpen = expandedLlmId === item.id;
+    const detail = isOpen && expandedLlmDetail?.id === item.id ? expandedLlmDetail : item;
+    return (
+      <article key={`llm:${item.id}`} className={styles.card} style={{ padding: 12, display: 'grid', gap: 8 }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 8, flexWrap: 'wrap' }}>
+          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+            <Sparkles size={14} aria-hidden />
+            <span className="pill">AI 提示词</span>
+            <span className={item.state === 'completed' ? 'pill solid' : 'pill'}>
+              {item.state === 'completed' ? '已完成' : item.state === 'running' ? '生成中' : item.state === 'cancelled' ? '已停止' : '失败'}
+            </span>
+            <span className="pill">{item.preset_name}</span>
+            {item.workflow_key && <span className="pill">{item.workflow_title || item.workflow_key}</span>}
+            <span className="muted small">{item.provider_name} · {item.model}</span>
+            {item.usage?.total_tokens != null && (
+              <span className="pill">
+                {item.usage.total_tokens} tok
+                {item.usage.prompt_tokens != null ? ` (${item.usage.prompt_tokens}+${item.usage.completion_tokens ?? 0})` : ''}
+              </span>
+            )}
+          </div>
+          <span className="muted small">{formatDateTime(item.created_at ?? undefined)}</span>
+        </div>
+
+        {item.user_input && (
+          <div className="muted small">指令：{item.user_input}</div>
+        )}
+
+        <div style={{ fontSize: 13, lineHeight: 1.5, whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}>
+          {item.parsed?.positive || item.error_message || '（无输出）'}
+        </div>
+
+        {item.attached_images.length > 0 && (
+          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+            {item.attached_images.map((img) =>
+              img.thumb_url ? (
+                <img
+                  key={img.index}
+                  src={img.thumb_url}
+                  alt={img.label}
+                  style={{ width: 48, height: 48, objectFit: 'cover', borderRadius: 6 }}
+                />
+              ) : null,
+            )}
+          </div>
+        )}
+
+        <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+          <button type="button" className="button secondary small" onClick={() => void toggleLlmDetail(item)}>
+            {isOpen ? '收起详情' : '查看详情'}
+          </button>
+          {item.parsed?.positive && (
+            <button
+              type="button"
+              className="button secondary small"
+              onClick={() => {
+                void navigator.clipboard.writeText(item.parsed.positive)
+                  .then(() => setLlmNotice('已复制正向提示词。'))
+                  .catch(() => setLlmError('复制失败'));
+              }}
+            >
+              <Copy size={13} aria-hidden />复制正向
+            </button>
+          )}
+          {item.state !== 'running' && (
+            <button type="button" className="button ghost small" onClick={() => void handleDeleteLlmItem(item.id)}>
+              <Trash2 size={13} aria-hidden />删除
+            </button>
+          )}
+        </div>
+
+        {isOpen && (
+          <div style={{ display: 'grid', gap: 8, paddingTop: 6, borderTop: '1px solid var(--line)' }}>
+            {detail.parsed?.negative && (
+              <div>
+                <div className="muted small">负向提示词：</div>
+                <pre style={{ margin: '4px 0 0', whiteSpace: 'pre-wrap', wordBreak: 'break-word', fontSize: 12 }}>
+                  {detail.parsed.negative}
+                </pre>
+              </div>
+            )}
+            {detail.thinking && (
+              <details className="foldable">
+                <summary className="small">思考过程（{detail.thinking.length} 字）</summary>
+                <pre style={{ margin: '6px 0 0', whiteSpace: 'pre-wrap', wordBreak: 'break-word', fontSize: 12 }}>
+                  {detail.thinking}
+                </pre>
+              </details>
+            )}
+            {detail.raw_output && (
+              <details className="foldable">
+                <summary className="small muted">原始输出（{detail.raw_output.length} 字）</summary>
+                <pre style={{ margin: '6px 0 0', whiteSpace: 'pre-wrap', wordBreak: 'break-word', fontSize: 12 }}>
+                  {detail.raw_output}
+                </pre>
+              </details>
+            )}
+          </div>
+        )}
+      </article>
+    );
+  }
+
+  function renderEntry(entry: TimelineDisplayEntry, index: number) {
+    if (entry.kind === 'llm') return renderLlmCard(entry.item);
     return entry.kind === 'batch' ? renderBatchCard(entry) : renderJobCard(entry.job, index);
   }
+
+  const canClearGpu = Boolean(onClearHistory && counts.terminal > 0);
+  const canClearLlm = llmCounts.terminal > 0;
+  const canOpenCleanup = canClearGpu || canClearLlm;
 
   return (
     <div className={styles.stack}>
@@ -686,33 +904,41 @@ export function TasksPanel({
           <h2><Zap size={20} strokeWidth={1.6} aria-hidden />任务记录</h2>
         )}
         <div className={styles.titleActions}>
-          {onClearHistory && counts.terminal > 0 && (
+          {canOpenCleanup && (
             <button
               className="button secondary small"
               type="button"
-              disabled={clearingHistory}
+              disabled={clearingHistory || llmClearing}
               aria-expanded={cleanupMenuOpen}
               onClick={() => setCleanupMenuOpen((open) => !open)}
             >
               <Eraser size={14} strokeWidth={1.7} aria-hidden />清理历史
             </button>
           )}
-          <button className="button secondary small" type="button" onClick={onRefresh}>
-            <RefreshCw size={14} strokeWidth={1.8} aria-hidden className={refreshing ? styles.spin : undefined} />{refreshing ? '刷新中' : '刷新'}
+          <button
+            className="button secondary small"
+            type="button"
+            onClick={() => {
+              onRefresh();
+              void loadLlmHistory();
+            }}
+          >
+            <RefreshCw size={14} strokeWidth={1.8} aria-hidden className={refreshing || llmLoading ? styles.spin : undefined} />{refreshing || llmLoading ? '刷新中' : '刷新'}
           </button>
         </div>
       </div>
 
-      {cleanupMenuOpen && onClearHistory && counts.terminal > 0 && (
+      {cleanupMenuOpen && canOpenCleanup && (
         <div className={styles.cleanupBar} role="region" aria-label="历史清理选项">
-          <span className="muted small">仅隐藏任务列表记录，作品库和 CU 账单会保留：</span>
+          <span className="muted small">GPU 任务与提示词助手历史分开清理，作品库和 CU 账单会保留：</span>
           <div className="actions">
-            {counts.failed > 0 && (
+            {canClearGpu && counts.failed > 0 && (
               <button
                 type="button"
                 className="button secondary small"
                 disabled={clearingHistory}
                 onClick={() => setPendingClear({
+                  kind: 'gpu',
                   title: '清理失败和已取消任务？',
                   description: `将隐藏 ${counts.failed} 条失败/已取消的任务记录。`,
                   request: { scope: 'failed_cancelled', includeSystem: showSystemJobs },
@@ -721,12 +947,13 @@ export function TasksPanel({
                 清理失败/取消 ({counts.failed})
               </button>
             )}
-            {counts.mockTerminal > 0 && (
+            {canClearGpu && counts.mockTerminal > 0 && (
               <button
                 type="button"
                 className="button secondary small"
                 disabled={clearingHistory}
                 onClick={() => setPendingClear({
+                  kind: 'gpu',
                   title: '清理离线模拟任务？',
                   description: `将隐藏 ${counts.mockTerminal} 条已结束的模拟任务记录。`,
                   request: { scope: 'mock', includeSystem: showSystemJobs },
@@ -735,23 +962,38 @@ export function TasksPanel({
                 清理模拟任务 ({counts.mockTerminal})
               </button>
             )}
-            <button
-              type="button"
-              className="button danger small"
-              disabled={clearingHistory}
-              onClick={() => setPendingClear({
-                title: '清理全部已结束任务？',
-                description: `将隐藏 ${counts.terminal} 条已结束任务（进行中的任务不受影响），已生成的作品和账单会保留。`,
-                request: { scope: 'all_terminal', includeSystem: showSystemJobs },
-              })}
-            >
-              清理全部已结束 ({counts.terminal})
-            </button>
+            {canClearGpu && (
+              <button
+                type="button"
+                className="button danger small"
+                disabled={clearingHistory}
+                onClick={() => setPendingClear({
+                  kind: 'gpu',
+                  title: '清理全部已结束任务？',
+                  description: `将隐藏 ${counts.terminal} 条已结束 GPU 任务（进行中的任务和提示词记录不受影响），已生成的作品和账单会保留。`,
+                  request: { scope: 'all_terminal', includeSystem: showSystemJobs },
+                })}
+              >
+                清理已结束任务 ({counts.terminal})
+              </button>
+            )}
+            {canClearLlm && (
+              <button
+                type="button"
+                className="button secondary small"
+                disabled={llmClearing}
+                onClick={requestClearLlmHistory}
+              >
+                清理已结束提示词历史 ({llmCounts.terminal})
+              </button>
+            )}
           </div>
         </div>
       )}
 
       {error && <p className="status error" role="alert">{error}</p>}
+      {llmError && <p className="status error" role="alert">{llmError}</p>}
+      {llmNotice && <p className="status ok" role="status">{llmNotice}</p>}
 
       <div className={styles.tasksToolbarRow}>
         <div className={`${styles.chipRow} ${styles.desktopFilterKindRow}`} role="group" aria-label="任务类型">
@@ -793,10 +1035,10 @@ export function TasksPanel({
 
       <div className={styles.filterBar}>
         <div className={`${styles.chipRow} ${styles.mobileChipScroll}`}>
-          {chip('all', `全部 ${uniqueJobs.length}`)}
-          {chip('running', `进行中 ${counts.running}`)}
-          {chip('completed', `已完成 ${counts.completed}`)}
-          {counts.failed > 0 && chip('failed', `失败/取消 ${counts.failed}`)}
+          {chip('all', `全部 ${headerCounts.total}`)}
+          {chip('running', `进行中 ${headerCounts.running}`)}
+          {chip('completed', `已完成 ${headerCounts.completed}`)}
+          {headerCounts.failed > 0 && chip('failed', `失败/取消 ${headerCounts.failed}`)}
         </div>
         <div className={`${styles.filterRight} ${styles.mobileCollapsibleFilters}`} data-open={mobileFiltersOpen}>
           <div className={styles.mobileOnlyFilterBlock}>
@@ -842,7 +1084,7 @@ export function TasksPanel({
           )}
           <select aria-label="按状态筛选" className={styles.miniSelect} value={isCustomStateFilter ? filter : ''} onChange={(e) => setFilter(e.target.value || 'all')}>
             <option value="">更多状态</option>
-            {[...new Set(uniqueJobs.map((job) => job.state || 'queued'))].map((state) => <option value={state} key={state}>{jobStateLabel(state)}</option>)}
+            {availableStates.map((state) => <option value={state} key={state}>{jobStateLabel(state)}</option>)}
           </select>
         </div>
       </div>
@@ -879,161 +1121,46 @@ export function TasksPanel({
         </div>
       )}
 
-      {jobKind === 'prompts' ? (
-        <div className={styles.stack}>
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-            <span className="muted small">
-              共 {llmItems.length} 条 AI 提示词助手记录（独立于 GPU 任务队列，不消耗 CU）
-            </span>
-            <div style={{ display: 'flex', gap: 6 }}>
+      {jobKind === 'prompts' && (
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+          <span className="muted small">
+            共 {filteredLlmItems.length} 条 AI 提示词助手记录（独立于 GPU 任务队列，不消耗 CU）
+          </span>
+          <div style={{ display: 'flex', gap: 6 }}>
+            <button
+              type="button"
+              className="button secondary small"
+              disabled={llmLoading}
+              onClick={() => void loadLlmHistory()}
+            >
+              <RefreshCw size={13} className={llmLoading ? styles.spin : undefined} aria-hidden />刷新
+            </button>
+            {canClearLlm && (
               <button
                 type="button"
                 className="button secondary small"
-                disabled={llmLoading}
-                onClick={() => void loadLlmHistory()}
+                disabled={llmClearing}
+                onClick={requestClearLlmHistory}
               >
-                <RefreshCw size={13} className={llmLoading ? styles.spin : undefined} aria-hidden />刷新
+                <Eraser size={13} aria-hidden />
+                {llmClearing ? '清理中…' : '批量清理已结束'}
               </button>
-              {llmItems.some((item) => item.state !== 'running') && (
-                <button
-                  type="button"
-                  className="button secondary small"
-                  disabled={llmClearing}
-                  onClick={() => void handleClearLlmHistory()}
-                >
-                  <Eraser size={13} aria-hidden />
-                  {llmClearing ? '清理中…' : '批量清理已结束'}
-                </button>
-              )}
-            </div>
+            )}
           </div>
-          {llmError && <p className="status error" role="alert">{llmError}</p>}
-          {llmNotice && <p className="status ok" role="status">{llmNotice}</p>}
-          {llmLoading && llmItems.length === 0 ? (
-            <p className="muted small">正在加载提示词历史…</p>
-          ) : llmItems.length === 0 ? (
-            <div className="empty">
-              <strong>暂无提示词助手历史</strong>
-              <span>在「创作」页点击「AI 助手」生成提示词后，历史记录会保存在这里。</span>
-            </div>
-          ) : (
-            <div className={styles.list}>
-              {llmItems.map((item) => {
-                const isOpen = expandedLlmId === item.id;
-                const detail = isOpen && expandedLlmDetail?.id === item.id ? expandedLlmDetail : item;
-                return (
-                  <article key={item.id} className={styles.card} style={{ padding: 12, display: 'grid', gap: 8 }}>
-                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 8, flexWrap: 'wrap' }}>
-                      <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
-                        <Sparkles size={14} aria-hidden />
-                        <span className={item.state === 'completed' ? 'pill solid' : 'pill'}>
-                          {item.state === 'completed' ? '已完成' : item.state === 'running' ? '生成中' : item.state === 'cancelled' ? '已停止' : '失败'}
-                        </span>
-                        <span className="pill">{item.preset_name}</span>
-                        {item.workflow_key && <span className="pill">{item.workflow_title || item.workflow_key}</span>}
-                        <span className="muted small">{item.provider_name} · {item.model}</span>
-                        {item.usage?.total_tokens != null && (
-                          <span className="pill">
-                            {item.usage.total_tokens} tok
-                            {item.usage.prompt_tokens != null ? ` (${item.usage.prompt_tokens}+${item.usage.completion_tokens ?? 0})` : ''}
-                          </span>
-                        )}
-                      </div>
-                      <span className="muted small">{formatDateTime(item.created_at ?? undefined)}</span>
-                    </div>
-
-                    {item.user_input && (
-                      <div className="muted small">指令：{item.user_input}</div>
-                    )}
-
-                    <div style={{ fontSize: 13, lineHeight: 1.5, whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}>
-                      {item.parsed?.positive || item.error_message || '（无输出）'}
-                    </div>
-
-                    {item.attached_images.length > 0 && (
-                      <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                        {item.attached_images.map((img) =>
-                          img.thumb_url ? (
-                            <img
-                              key={img.index}
-                              src={img.thumb_url}
-                              alt={img.label}
-                              style={{ width: 48, height: 48, objectFit: 'cover', borderRadius: 6 }}
-                            />
-                          ) : null,
-                        )}
-                      </div>
-                    )}
-
-                    <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                      <button type="button" className="button secondary small" onClick={() => void toggleLlmDetail(item)}>
-                        {isOpen ? '收起详情' : '查看详情'}
-                      </button>
-                      {item.parsed?.positive && (
-                        <button
-                          type="button"
-                          className="button secondary small"
-                          onClick={() => {
-                            void navigator.clipboard.writeText(item.parsed.positive)
-                              .then(() => setLlmNotice('已复制正向提示词。'))
-                              .catch(() => setLlmError('复制失败'));
-                          }}
-                        >
-                          <Copy size={13} aria-hidden />复制正向
-                        </button>
-                      )}
-                      {item.state !== 'running' && (
-                        <button type="button" className="button ghost small" onClick={() => void handleDeleteLlmItem(item.id)}>
-                          <Trash2 size={13} aria-hidden />删除
-                        </button>
-                      )}
-                    </div>
-
-                    {isOpen && (
-                      <div style={{ display: 'grid', gap: 8, paddingTop: 6, borderTop: '1px solid var(--line)' }}>
-                        {detail.parsed?.negative && (
-                          <div>
-                            <div className="muted small">负向提示词：</div>
-                            <pre style={{ margin: '4px 0 0', whiteSpace: 'pre-wrap', wordBreak: 'break-word', fontSize: 12 }}>
-                              {detail.parsed.negative}
-                            </pre>
-                          </div>
-                        )}
-                        {detail.thinking && (
-                          <details className="foldable">
-                            <summary className="small">思考过程（{detail.thinking.length} 字）</summary>
-                            <pre style={{ margin: '6px 0 0', whiteSpace: 'pre-wrap', wordBreak: 'break-word', fontSize: 12 }}>
-                              {detail.thinking}
-                            </pre>
-                          </details>
-                        )}
-                        {detail.raw_output && (
-                          <details className="foldable">
-                            <summary className="small muted">原始输出（{detail.raw_output.length} 字）</summary>
-                            <pre style={{ margin: '6px 0 0', whiteSpace: 'pre-wrap', wordBreak: 'break-word', fontSize: 12 }}>
-                              {detail.raw_output}
-                            </pre>
-                          </details>
-                        )}
-                      </div>
-                    )}
-                  </article>
-                );
-              })}
-            </div>
-          )}
         </div>
-      ) : (
-      <>
-      {counts.running > 0 && filter !== 'running' && (
+      )}
+
+      {headerCounts.running > 0 && filter !== 'running' && (
         <button type="button" className={styles.banner} onClick={() => setFilter('running')}>
           <Loader size={16} strokeWidth={1.6} aria-hidden className={styles.spin} />
-          <span><strong>{counts.running} 个任务</strong>正在排队或运行</span>
+          <span><strong>{headerCounts.running} 个任务</strong>正在排队或运行</span>
           <ChevronRight size={16} strokeWidth={1.6} aria-hidden />
         </button>
       )}
 
-      {entries.length ? (
+      {jobKind === 'prompts' && llmLoading && llmItems.length === 0 ? (
+        <p className="muted small">正在加载提示词历史…</p>
+      ) : entries.length ? (
         <div className={styles.list}>
           {activeEntries.length > 0 && (
             <div className={styles.list}>
@@ -1070,19 +1197,19 @@ export function TasksPanel({
         </div>
       ) : (
         <div className="empty">
-          <strong>还没有任务记录</strong>
+          <strong>{jobKind === 'prompts' ? '暂无提示词助手历史' : '还没有任务记录'}</strong>
           <span>
-            {jobKind === 'reverse'
-              ? '在图片预览或「创作」页发起反推后，记录会显示在这里。'
-              : '图片反推、AI 提示词助手及系统运维任务记录会显示在这里。'}
+            {jobKind === 'prompts'
+              ? '在「创作」页点击「AI 助手」生成提示词后，历史记录会保存在这里。'
+              : jobKind === 'reverse'
+                ? '在图片预览或「创作」页发起反推后，记录会显示在这里。'
+                : '图片反推、AI 提示词助手及系统运维任务记录会显示在这里。'}
           </span>
         </div>
       )}
 
       {entries.length - activeEntries.length > limit && (
         <button className="button secondary block" type="button" onClick={() => setLimit(limit + 30)}>加载更多任务</button>
-      )}
-      </>
       )}
 
       <ConfirmDialog
@@ -1091,7 +1218,7 @@ export function TasksPanel({
         description={pendingClear?.description}
         confirmLabel="确认清理"
         danger
-        busy={clearingHistory}
+        busy={clearingHistory || llmClearing}
         onCancel={() => setPendingClear(null)}
         onConfirm={() => void confirmClear()}
       />

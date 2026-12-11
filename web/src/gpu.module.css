@@ -73,8 +73,10 @@
 
 /* ───── 工作流卡 ───── */
 .wfCard { display: flex; align-items: center; gap: 12px; width: 100%; padding: 10px; text-align: left; border: 1px solid var(--line); border-radius: var(--r-md); background: var(--bg); }
-.wfThumb { display: grid; place-items: center; width: 46px; height: 46px; border-radius: 10px; background: var(--card-2); color: var(--text-2); }
+.wfThumb { display: grid; place-items: center; width: 46px; height: 46px; flex: none; border-radius: 10px; background: var(--card-2); color: var(--text-2); }
 .wfBody { display: grid; gap: 2px; min-width: 0; }
+.wfBodyBtn { display: grid; gap: 2px; min-width: 0; flex: 1; border: 0; padding: 0; background: transparent; color: inherit; text-align: left; cursor: pointer; }
+.wfBodyBtn small { overflow: hidden; text-overflow: ellipsis; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
 .wfName { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .wfName strong { font-size: 0.92rem; font-weight: 600; overflow-wrap: anywhere; }
 .wfBody small { overflow: hidden; text-overflow: ellipsis; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
@@ -9319,6 +9321,89 @@
     min-height: 34px;
     padding: 0 10px;
     font-size: 0.78rem;
+    white-space: nowrap;
+  }
+
+  .createColumns {
+    padding-bottom: 84px;
+  }
+
+  .mobileCreateDock {
+    position: fixed;
+    z-index: 36;
+    left: 10px;
+    right: 10px;
+    bottom: calc(var(--nav-h) + var(--safe-b) + 8px);
+    display: grid;
+    gap: 6px;
+    padding: 8px 10px;
+    border: 1px solid var(--line-strong);
+    border-radius: var(--r-lg);
+    background: color-mix(in srgb, var(--card) 94%, transparent);
+    backdrop-filter: blur(12px);
+    -webkit-backdrop-filter: blur(12px);
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.18);
+  }
+
+  .mobileCreateDockStatus {
+    margin: 0;
+    font-size: 0.75rem;
+    line-height: 1.35;
+    padding: 5px 8px;
+  }
+
+  .mobileCreateDockRow {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    min-width: 0;
+  }
+
+  .mobileCreateDockInfo {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    flex: 1 1 auto;
+  }
+
+  .mobileCreateDockJump {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    min-height: 36px;
+    padding: 0 9px;
+    border: 1px solid var(--line);
+    border-radius: var(--r-md);
+    background: var(--bg);
+    color: var(--text);
+    font-size: 0.78rem;
+    font-weight: 500;
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+
+  .mobileCreateDockMeta {
+    font-size: 0.75rem;
+    color: var(--muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    min-width: 0;
+  }
+
+  .mobileCreateDockActions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+
+  .mobileCreateDockActions :global(.button) {
+    min-height: 36px;
+    padding: 0 13px;
+    font-size: 0.82rem;
     white-space: nowrap;
   }
 }

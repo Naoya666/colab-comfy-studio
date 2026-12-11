@@ -371,6 +371,34 @@
   display: block;
 }
 
+.coverZoomBtn {
+  padding: 0;
+  cursor: zoom-in;
+  transition: transform 0.14s ease, border-color 0.14s ease;
+}
+
+.coverZoomBtn:hover {
+  border-color: var(--line-strong);
+}
+
+.coverZoomBtn:active {
+  transform: scale(0.97);
+}
+
+.coverZoomHint {
+  position: absolute;
+  right: 3px;
+  bottom: 3px;
+  width: 18px;
+  height: 18px;
+  border-radius: 999px;
+  display: grid;
+  place-items: center;
+  background: rgba(15, 23, 42, 0.62);
+  color: #fff;
+  pointer-events: none;
+}
+
 .coverFallback {
   width: 100%;
   height: 100%;

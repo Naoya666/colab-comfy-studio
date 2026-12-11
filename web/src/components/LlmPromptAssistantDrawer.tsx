@@ -310,6 +310,32 @@ export function LlmPromptAssistantDrawer({
     setApplyNegative(backfillCompat.allowNegative && Boolean(editNegative.trim()));
   }, [backfillCompat.allowNegative, editNegative]);
 
+  const isDualOutput =
+    activeGen?.output_mode === 'dual'
+    || (activeGen == null && dryContext?.resolved_output_mode === 'dual')
+    || Boolean(editNegative.trim());
+  const isJsonOutput = activeGen?.output_mode === 'workflow_json' || (!activeGen && isJsonWorkflow);
+  const isMossLayoutOutput = Boolean(
+    isJsonOutput && allowMossLayout && !isJsonWorkflow && isAnyMossLayoutJson(activeGen?.parsed?.json_output ?? editPositive),
+  );
+  const batchParsePreview = useMemo(() => {
+    if (!open || isJsonOutput || isMossLayoutOutput) {
+      return { count: 0, hasMixed: false, sourceText: '' };
+    }
+    const rawTrimmed = streamRaw.trim();
+    const editTrimmed = editPositive.trim();
+    if (!rawTrimmed && !editTrimmed) {
+      return { count: 0, hasMixed: false, sourceText: '' };
+    }
+    const rawItems = rawTrimmed ? parseMultiPrompts(rawTrimmed) : [];
+    const editItems = editTrimmed ? parseMultiPrompts(editTrimmed) : [];
+    const useRaw = rawItems.length > editItems.length || (!editTrimmed && Boolean(rawTrimmed));
+    const sourceText = useRaw ? rawTrimmed : editTrimmed;
+    const count = useRaw ? rawItems.length : editItems.length;
+    const hasMixed = containsMixedPrompt(sourceText);
+    return { count, hasMixed, sourceText };
+  }, [open, isJsonOutput, isMossLayoutOutput, streamRaw, editPositive]);
+
   if (!open) return null;
 
   const maxImages = config?.defaults.max_attached_images ?? 4;
@@ -618,31 +644,6 @@ export function LlmPromptAssistantDrawer({
     }
   }
 
-  const isDualOutput =
-    activeGen?.output_mode === 'dual'
-    || (activeGen == null && dryContext?.resolved_output_mode === 'dual')
-    || Boolean(editNegative.trim());
-  const isJsonOutput = activeGen?.output_mode === 'workflow_json' || (!activeGen && isJsonWorkflow);
-  const isMossLayoutOutput = Boolean(
-    isJsonOutput && allowMossLayout && !isJsonWorkflow && isAnyMossLayoutJson(activeGen?.parsed?.json_output ?? editPositive),
-  );
-  const batchParsePreview = useMemo(() => {
-    if (isJsonOutput || isMossLayoutOutput) {
-      return { count: 0, hasMixed: false, sourceText: '' };
-    }
-    const rawTrimmed = streamRaw.trim();
-    const editTrimmed = editPositive.trim();
-    if (!rawTrimmed && !editTrimmed) {
-      return { count: 0, hasMixed: false, sourceText: '' };
-    }
-    const rawItems = rawTrimmed ? parseMultiPrompts(rawTrimmed) : [];
-    const editItems = editTrimmed ? parseMultiPrompts(editTrimmed) : [];
-    const useRaw = rawItems.length > editItems.length || (!editTrimmed && Boolean(rawTrimmed));
-    const sourceText = useRaw ? rawTrimmed : editTrimmed;
-    const count = useRaw ? rawItems.length : editItems.length;
-    const hasMixed = containsMixedPrompt(sourceText);
-    return { count, hasMixed, sourceText };
-  }, [isJsonOutput, isMossLayoutOutput, streamRaw, editPositive]);
   const imageAssets = gallery.filter((a) => a.mime.startsWith('image/') && a.local_offloaded !== true);
 
   const drawerNode = (
