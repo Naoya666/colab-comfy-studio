@@ -750,5 +750,3 @@ def test_native_create_submit_batch_sequential_and_partial_failure(tmp_path: Pat
     assert pdata["failed_items"][0]["item_index"] == 1
     assert pdata["failed_items"][0]["title"] == "镜头 B"
     assert "bad prompt tensor" in pdata["failed_items"][0]["error"]
-
-

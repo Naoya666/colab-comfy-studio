@@ -1,8 +1,11 @@
 # Colab LoRA 炼丹工作台 — 实施计划、完成情况与验收追踪
 
-> **对应技术设计定稿**：[LORA_TRAINING_STUDIO.md](./LORA_TRAINING_STUDIO.md)（v3.2）  
-> **起始代码基线**：`main @ 4da43ce`（Alembic 基线 `0016_drive_storage_governance`）  
-> **当前 Alembic 进度**：`0018_lora_training_runs`（阶段 0、阶段 1 步骤 1.1–1.3、阶段 2 前置 PoC、阶段 2 步骤 2.1–2.3 与阶段 3 批次 3.1–3.3 已全部完成）  
+> **对应技术设计定稿**：[LORA_TRAINING_STUDIO.md](./LORA_TRAINING_STUDIO.md)（v3.2）
+>
+> **起始代码基线**：`main @ 4da43ce`（Alembic 基线 `0016_drive_storage_governance`）
+>
+> **当前 Alembic 进度**：`0018_lora_training_runs`（阶段 0、阶段 1 步骤 1.1–1.3、阶段 2 前置 PoC、阶段 2 步骤 2.1–2.3 与阶段 3 批次 3.1–3.3 已全部完成）
+>
 > **最后更新**：2026-12-11
 
 ---

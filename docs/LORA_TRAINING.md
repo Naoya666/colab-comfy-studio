@@ -113,7 +113,8 @@ server {
 | **Krea-2 RAW × L4** | `1024×1024` | **`int8` + `block_swap=8`** + `--speed_lora` | `14.92–14.94 GiB` | 剩余 **`10.59 GiB`**（8-step Turbo） | `~7.5–12.3 s/step` | **≤ 28 步/epoch** |
 | **MOSS-Image Base × L4** | `1024×1024` | **`int8` + `block_swap=8`** + `lownoise_pct=11:7:40:8:3` | 9B TE 预缓存后卸载，主循环低载 | 采样占用 **`4.78 GiB`**（剩余 **`16.96 GiB`**） | `~4.5 s/step` | **≤ 48 步/epoch** |
 
-> **为什么关注单 Epoch 步数上限？**  
+> **为什么关注单 Epoch 步数上限？**
+>
 > 早停（`.pause_requested`）、硬时限提前收口与温和 CU 熔断都会等待当前 Epoch 结束并在边界保存完整可续训 `state/`（存盘耗时仅 ~2.4s），随后在 `LORA_TRAIN_GRACEFUL_UPLOAD_TIMEOUT_SECONDS`（默认 `360s`）内完成上传与退出。将单 Epoch 控制在 `240s` 内可确保任何早停/熔断都能从容落盘零白练。数据集较大时，可降低 `num_repeats` 并适当提高 `max_train_epochs`。
 
 ### 3.4 挑丹、入库模型库与产物清理
@@ -221,14 +222,9 @@ AI-Studio/<owner>/
 
 ## 7. 常见问题排查
 
-- **看不到「炼丹」导航入口？**  
-  默认出于界面简洁在前端隐藏：请前往 **「设置 → 常规」** 开启 **「显示炼丹工作台（进阶功能）」**，并确认 `.env` 中 `LORA_TRAINING_ENABLED=1`。
-- **无法在浏览器打开原生 Fizgig WebUI？**  
-  检查是否已配置 `LORA_FIZGIG_PUBLIC_URL`（公网 HTTPS 域名反代到 `8788`）或 `LORA_FIZGIG_LISTEN_PORT`（本地独立端口），并确认所选 Colab 账号已通过 **Colab CLI 授权**（支持 Native SSH，且配置了公网反代时确保已设置 `proxy_buffering off`）。
-- **选择 Krea-2 或 MOSS-Image 时提示显存不足或 T4 置灰？**  
-  Krea-2 RAW（12B DiT）与 MOSS-Image Base（5B DiT + 9B TE）最低显存门槛为 **24 GiB（`L4` / `A100` / `H100`）**；15 GiB 的 `T4` 仅推荐用于 Anima（768px `int8`）与 VLM 批量打标。
-- **提示「单 Epoch 预计超过优雅早停窗口」？**  
-  适当降低 `num_repeats`（增加 `max_train_epochs` 保持总步数不变），或升级到 `L4`/`A100`（如 Anima T4 改用 `768×768`），使单 Epoch 耗时控制在 `240s` 以内。
-- **训练中途遇到 Colab 回收 / 抢占怎么办？**  
-  只要至少完成过一个 Checkpoint 周期的 `state/` 核验，运行状态会自动变为 **`interrupted_resumable`**，直接在运行详情页点击 **「断点续训」** 即可从已验证的最近 Epoch 无缝续练。
+- **看不到「炼丹」导航入口？** 默认出于界面简洁在前端隐藏：请前往 **「设置 → 常规」** 开启 **「显示炼丹工作台（进阶功能）」**，并确认 `.env` 中 `LORA_TRAINING_ENABLED=1`。
+- **无法在浏览器打开原生 Fizgig WebUI？** 检查是否已配置 `LORA_FIZGIG_PUBLIC_URL`（公网 HTTPS 域名反代到 `8788`）或 `LORA_FIZGIG_LISTEN_PORT`（本地独立端口），并确认所选 Colab 账号已通过 **Colab CLI 授权**（支持 Native SSH，且配置了公网反代时确保已设置 `proxy_buffering off`）。
+- **选择 Krea-2 或 MOSS-Image 时提示显存不足或 T4 置灰？** Krea-2 RAW（12B DiT）与 MOSS-Image Base（5B DiT + 9B TE）最低显存门槛为 **24 GiB（`L4` / `A100` / `H100`）**；15 GiB 的 `T4` 仅推荐用于 Anima（768px `int8`）与 VLM 批量打标。
+- **提示「单 Epoch 预计超过优雅早停窗口」？** 适当降低 `num_repeats`（增加 `max_train_epochs` 保持总步数不变），或升级到 `L4`/`A100`（如 Anima T4 改用 `768×768`），使单 Epoch 耗时控制在 `240s` 以内。
+- **训练中途遇到 Colab 回收 / 抢占怎么办？** 只要至少完成过一个 Checkpoint 周期的 `state/` 核验，运行状态会自动变为 **`interrupted_resumable`**，直接在运行详情页点击 **「断点续训」** 即可从已验证的最近 Epoch 无缝续练。
 - **更多底层协议与设计细节**：参见 [技术设计定稿](specs/LORA_TRAINING_STUDIO.md)、[分阶段验收记录](specs/LORA_TRAINING_STUDIO_PROGRESS.md) 与 [Colab 运行时执行协议](RUNTIME_PROTOCOL.md)。

@@ -914,6 +914,3 @@ def test_phase3_handoff_cleanup_from_fizgig_native_to_headless_resume(tmp_path: 
     resumed_final = t_repo.get_train_run(seed["owner_id"], resumed["id"])
     assert resumed_final is not None and resumed_final["state"] == "completed"
     assert resumed_final["instance_id"] == inst_id
-
-
-
